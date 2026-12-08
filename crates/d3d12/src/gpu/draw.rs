@@ -20,11 +20,11 @@ use anaconda_memory::{
 use anaconda_pipeline::launch::StageMap;
 use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
 use anaconda_shader::{
-    fxc_takes, shape_table_entries, tables_in_buffers, COMPUTE_REGIONS, COMPUTE_STOPS, ENTRY,
-    GEOMETRY_PROFILE, GEOMETRY_STOPS, IMAGE_REGISTER, MEMORY1_REGISTER, PIXEL_PROFILE, PIXEL_STOPS,
-    PROFILE, SHAPE_ARGS_REGISTER, SHAPE_ROWS_REGISTER, VERTEX_PROFILE, VERTEX_STOPS,
-    WAVES_REGISTER, WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER,
-    WRITABLE_MEMORY_REGISTERS,
+    fxc_takes, shape_table_entries, tables_in_buffers, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST,
+    COMPUTE_STOPS, ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS, IMAGE_REGISTER, MEMORY1_REGISTER,
+    PIXEL_PROFILE, PIXEL_STOPS, PROFILE, SHAPE_ARGS_REGISTER, SHAPE_ROWS_REGISTER, VERTEX_PROFILE,
+    VERTEX_STOPS, WAVES_REGISTER, WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER,
+    WRITABLE_MEMORY_REGISTER, WRITABLE_MEMORY_REGISTERS,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, CString};
@@ -262,11 +262,23 @@ pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, Stri
 /// then a compute program's writable `memory` and `memory1` (u1, u2),
 /// `stops` (u3) and writable `memory2` (u4), a compute entry's
 /// `shape_rows` and `shape_args` (t5, t6) when its shape tables are read
-/// from a buffer, then a compute program's writable `memory3` to
-/// `memory7` (u5 to u9, [`COMPUTE_WRITABLE_MEMORY_ROOTS`]), each seen by
-/// every stage, as a compute root signature's are. 31 of the 64 dwords a
-/// root signature holds.
-pub fn compute_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
+/// from a buffer, each seen by every stage, as a compute root signature's
+/// are: 21 of the 64 dwords a root signature holds. For a compute entry
+/// given more than three of its `regions` (a wide one,
+/// `anaconda_shader::lower_compute_wide`), then each later region's
+/// writable buffer, `memory3` to `memory7` (u5 to u9,
+/// [`COMPUTE_WRITABLE_MEMORY_ROOTS`]): 31 dwords with eight.
+///
+/// Panics when `regions` is not [`COMPUTE_REGIONS_FIRST`] to
+/// [`COMPUTE_REGIONS`].
+pub fn compute_root_signature(
+    device: &ID3D12Device,
+    regions: usize,
+) -> Result<ID3D12RootSignature, String> {
+    assert!(
+        (COMPUTE_REGIONS_FIRST..=COMPUTE_REGIONS).contains(&regions),
+        "a compute entry of {regions} regions"
+    );
     let parameter = |kind, register: u8| D3D12_ROOT_PARAMETER {
         ParameterType: kind,
         Anonymous: D3D12_ROOT_PARAMETER_0 {
@@ -286,7 +298,7 @@ pub fn compute_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignatu
     // COMPUTE_WRITABLE_MEMORY_ROOT, COMPUTE_WRITABLE_MEMORY1_ROOT,
     // COMPUTE_STOPS_ROOT, COMPUTE_WRITABLE_MEMORY2_ROOT,
     // COMPUTE_SHAPE_ROWS_ROOT and COMPUTE_SHAPE_ARGS_ROOT, then the later
-    // regions' (COMPUTE_WRITABLE_MEMORY_ROOTS).
+    // regions' a wide entry is given (COMPUTE_WRITABLE_MEMORY_ROOTS).
     let mut parameters = vec![
         parameter(uav, 0),
         parameter(srv, 0),
@@ -300,7 +312,8 @@ pub fn compute_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignatu
         parameter(srv, SHAPE_ROWS_REGISTER),
         parameter(srv, SHAPE_ARGS_REGISTER),
     ];
-    for (n, &register) in WRITABLE_MEMORY_REGISTERS.iter().enumerate().skip(3) {
+    let later = WRITABLE_MEMORY_REGISTERS.iter().enumerate().take(regions);
+    for (n, &register) in later.skip(COMPUTE_REGIONS_FIRST) {
         assert_eq!(parameters.len(), COMPUTE_WRITABLE_MEMORY_ROOTS[n] as usize);
         parameters.push(parameter(uav, register));
     }
@@ -860,7 +873,7 @@ impl DrawPipelines {
             root_signature(&device)
         });
         let compute_root = match &root {
-            Ok(_) => compute_root_signature(&device),
+            Ok(_) => compute_root_signature(&device, COMPUTE_REGIONS_FIRST),
             Err(e) => Err(e.clone()),
         };
         if !shader_model_6(&device) {

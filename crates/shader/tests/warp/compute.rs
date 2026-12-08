@@ -21,7 +21,7 @@
 //! as `anaconda_wave::group::Group` runs them, in both lowerings, by FXC
 //! and by DXC (§12.4 step 35).
 
-use super::{compile, root_signature, run_writing, turn};
+use super::{compile, run_writing, turn, wide_root_signature};
 use crate::corpus::compute::{
     appended, counted_by_reason, head, interpreted_groups, interpreted_threads, interpreted_within,
     many_instances, region_images, region_wave, regions_interpreted, stopped_by_reason, Group,
@@ -37,8 +37,9 @@ use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::{require_dxc, require_gpu};
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_shader::{
-    lower_compute, lower_compute_shared, memory_image, shape_table_entries, DrawStop, Lowered,
-    Region, Stop, COMPUTE_REGIONS, ENTRY, FXC_SHAPE_ENTRIES, PROFILE, STATIC_SHAPE_BYTES,
+    lower_compute, lower_compute_shared, lower_compute_wide, memory_image, shape_table_entries,
+    DrawStop, Lowered, Region, Stop, COMPUTE_REGIONS, ENTRY, FXC_SHAPE_ENTRIES, PROFILE,
+    STATIC_SHAPE_BYTES,
 };
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::memory::Memory;
@@ -64,20 +65,21 @@ fn pass(gpu: &GpuContext, lowered: &Lowered, code: &[u8]) -> [Vec<u32>; 3] {
 /// As [`pass`], of a group entry whose groups are `waves` waves: the
 /// `waves` buffer holds as many states a group (§12.4 step 35).
 fn group_pass(gpu: &GpuContext, lowered: &Lowered, code: &[u8], waves: usize) -> [Vec<u32>; 3] {
-    let root = root_signature(gpu);
+    let given = lowered.memory_regions();
+    let root = wide_root_signature(gpu, given);
     let memory = memory();
     let mut regions = [Region::NONE; COMPUTE_REGIONS];
     regions[0] = Region::of(&memory);
     let launch = lowered
         .layout
-        .compute_launch(&head(), &regions, 0, GROUP_SGPR);
+        .compute_launch(&head(), &regions[..given], 0, GROUP_SGPR);
     let groups = GROUPS as usize;
     let before = vec![0; groups * waves * lowered.layout.wave_dwords()];
     let image = memory_image(&memory);
     let stops = lowered.draw_stop_slots();
     run_writing(
         gpu,
-        &root,
+        (&root, lowered.memory_regions()),
         code,
         &before,
         &[&image],
@@ -294,17 +296,19 @@ fn a_compute_pass_counts_each_stopped_wave_by_its_reason() {
 /// Dwords bound after the first region, which no write may reach.
 const PAST_FIRST: [u32; 4] = [0x5e47_1001; 4];
 
-/// `program` run on WARP from [`region_wave`] over [`REGIONS`], each
-/// bound to its own view, the first followed by [`PAST_FIRST`], compared
-/// with the interpreter's run ([`regions_interpreted`]): the outcome, the
-/// SGPRs and every region's dwords after.
-fn regions_as_interpreted(program: &[u32]) {
+/// `program` lowered by `lowering` and run on WARP from [`region_wave`]
+/// over as many of [`REGIONS`] as its entry is given, each bound to its
+/// own view, the first followed by [`PAST_FIRST`], compared with the
+/// interpreter's run over all of them ([`regions_interpreted`]): the
+/// outcome, the SGPRs and every bound region's dwords after.
+fn regions_as_interpreted(program: &[u32], lowering: fn(&[u32], u32) -> Lowered) {
     let _turn = turn();
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
-    let root = root_signature(&gpu);
-    let lowered = lower_compute(program, STEP_LIMIT);
+    let lowered = lowering(program, STEP_LIMIT);
+    let regions = lowered.memory_regions();
+    let root = wide_root_signature(&gpu, regions);
     let code = compile(&lowered.hlsl, PROFILE).unwrap();
     let code = blob_bytes(&code);
     let wave = region_wave();
@@ -312,13 +316,13 @@ fn regions_as_interpreted(program: &[u32]) {
     // The state entry reads only the block's tail: its regions' headers.
     let launch = lowered
         .layout
-        .compute_launch(&Wave64::new(), &REGIONS, 0, GROUP_SGPR);
+        .compute_launch(&Wave64::new(), &REGIONS[..regions], 0, GROUP_SGPR);
     let mut images = region_images();
     images[0].extend(PAST_FIRST);
-    let bound: Vec<&[u32]> = images.iter().map(Vec::as_slice).collect();
+    let bound: Vec<&[u32]> = images[..regions].iter().map(Vec::as_slice).collect();
     let mut written = run_writing(
         &gpu,
-        &root,
+        (&root, regions),
         code,
         &before,
         &bound,
@@ -338,6 +342,7 @@ fn regions_as_interpreted(program: &[u32]) {
     lowered.layout.load(&written[0], &mut shader);
     assert_eq!(shader.sgprs, ran.sgprs, "SGPRs");
     written.pop();
+    assert_eq!(written.len(), 1 + regions);
     for (n, (written, want)) in written[1..].iter().zip(&want).enumerate() {
         assert_eq!(written, want, "region {n}");
     }
@@ -345,12 +350,15 @@ fn regions_as_interpreted(program: &[u32]) {
 
 #[test]
 fn writes_reach_the_region_that_gives_their_address_each_through_its_own_view() {
-    regions_as_interpreted(THREE_REGION_WRITES);
+    regions_as_interpreted(THREE_REGION_WRITES, lower_compute);
+    // The wide entry's loops: still the first region that gives an
+    // address wins (§12.4 step 46).
+    regions_as_interpreted(THREE_REGION_WRITES, lower_compute_wide);
 }
 
 #[test]
 fn a_wave_reads_the_last_region_and_writes_it_and_the_first_in_place() {
-    regions_as_interpreted(LAST_REGION_COPY);
+    regions_as_interpreted(LAST_REGION_COPY, lower_compute_wide);
 }
 
 /// Steps enough for every [`many_instances`] program here.

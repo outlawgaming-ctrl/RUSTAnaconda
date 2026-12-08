@@ -511,7 +511,8 @@ pub struct MeshPass {
 
 /// The host pipeline and shader inputs of a dispatch
 /// ([`Resolve::compute`]), bound over
-/// [`draw::compute_root_signature`](super::draw::compute_root_signature).
+/// [`draw::compute_root_signature`](super::draw::compute_root_signature)
+/// of its entry's regions.
 pub struct ComputeArguments {
     /// The compute program's pipeline state and that root signature, kept
     /// until the GPU has run the list.
@@ -529,8 +530,14 @@ pub struct ComputeArguments {
     /// one fewer than `anaconda_shader::COMPUTE_REGIONS`: each the buffer
     /// placed over it, in the common state outside the dispatch, and its
     /// GPU address, bound in order at the roots after the first in
-    /// [`COMPUTE_WRITABLE_MEMORY_ROOTS`].
+    /// [`COMPUTE_WRITABLE_MEMORY_ROOTS`]. Fewer than `regions`.
     pub more: Vec<(ID3D12Resource, u64)>,
+    /// The regions the pipeline's entry is given
+    /// (`anaconda_shader::Lowered::memory_regions`): three, or eight for a
+    /// wide entry (docs/shader-draw-form.md §12.4 step 46). That many of
+    /// [`COMPUTE_WRITABLE_MEMORY_ROOTS`] are bound, as many as its root
+    /// signature has.
+    pub regions: usize,
     /// The buffer the waves of each pass run in, at [`COMPUTE_WAVES_ROOT`]:
     /// in the unordered access state, held by the resolver until
     /// [`Resolve::ran`], as large as the largest pass needs.
@@ -2003,14 +2010,15 @@ impl Recorder<'_> {
             region,
             memory,
             more,
+            regions,
             waves,
             stops,
             passes,
             slots_passed_over,
         } = arguments;
-        // The resolver gives at most COMPUTE_REGIONS; any past them would
-        // go unbound.
-        debug_assert!(more.len() < COMPUTE_REGIONS);
+        // The resolver gives at most the entry's regions; any past them
+        // would go unbound.
+        debug_assert!(more.len() < regions && regions <= COMPUTE_REGIONS);
         // A region not given is bound to the first again: the launch block
         // gives it 0 dwords, so no read reaches it.
         let bound: [u64; COMPUTE_REGIONS] = std::array::from_fn(|n| match n {
@@ -2058,7 +2066,11 @@ impl Recorder<'_> {
             list.SetComputeRootUnorderedAccessView(COMPUTE_WAVES_ROOT, at);
             // A region not given has 0 dwords in the launch block: no read
             // reaches the first bound again.
-            for (root, at) in COMPUTE_WRITABLE_MEMORY_ROOTS.into_iter().zip(bound) {
+            for (root, at) in COMPUTE_WRITABLE_MEMORY_ROOTS
+                .into_iter()
+                .zip(bound)
+                .take(regions)
+            {
                 list.SetComputeRootUnorderedAccessView(root, at);
             }
             list.SetComputeRootUnorderedAccessView(COMPUTE_STOPS_ROOT, stops);

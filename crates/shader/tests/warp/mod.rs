@@ -24,7 +24,8 @@ use anaconda_harness::require_gpu;
 use anaconda_measure::HatchTally;
 use anaconda_shader::{
     lower, lower_compute, lower_lane, lower_lane_fetching, ColourTarget, Launch, Linkage, Lowered,
-    PixelLaunch, Region, Slot, COMPUTE_REGIONS, ENTRY, PIXEL_PROFILE, PROFILE, VERTEX_PROFILE,
+    PixelLaunch, Region, Slot, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, ENTRY, PIXEL_PROFILE,
+    PROFILE, VERTEX_PROFILE,
 };
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::export::ColourFormat;
@@ -205,7 +206,7 @@ fn every_writing_program_leaves_each_wave_and_its_memory_as_the_interpreter_does
         let code = compiled.code(&lowered.hlsl, PROFILE).unwrap();
         let [states, memory, _]: [Vec<u32>; 3] = run_writing(
             &gpu,
-            &root,
+            (&root, lowered.memory_regions()),
             blob_bytes(&code),
             before,
             &[image],
@@ -394,9 +395,16 @@ fn report(times: &[Timed]) {
 }
 
 /// The root signature of a lowered shader: the run's
-/// (`anaconda_d3d12::gpu::draw::compute_root_signature`).
+/// (`anaconda_d3d12::gpu::draw::compute_root_signature`), for an entry of
+/// three regions at most, every one but a wide compute entry.
 fn root_signature(gpu: &GpuContext) -> ID3D12RootSignature {
-    anaconda_d3d12::gpu::draw::compute_root_signature(gpu.device()).unwrap()
+    wide_root_signature(gpu, COMPUTE_REGIONS_FIRST)
+}
+
+/// As [`root_signature`], for an entry of `regions` regions
+/// (`Lowered::memory_regions`).
+fn wide_root_signature(gpu: &GpuContext, regions: usize) -> ID3D12RootSignature {
+    anaconda_d3d12::gpu::draw::compute_root_signature(gpu.device(), regions).unwrap()
 }
 
 /// `hlsl` compiled for `profile` the way the run compiles its draw
@@ -504,11 +512,12 @@ fn run(
     }
 }
 
-/// Runs a compute program's compiled `code` ([`lower_compute`]) for
-/// `waves` threads over the states `before`, with `images` bound writable
-/// as the first memory regions in order, each region after them bound to
-/// the first's buffer again, as the run binds a region not given (its
-/// header gives 0 dwords), the shape tables' image and rows
+/// Runs a compute program's compiled `code` ([`lower_compute`]) of
+/// `regions` regions (`Lowered::memory_regions`) over `root`, made for as
+/// many, for `waves` threads over the states `before`, with `images`
+/// bound writable as the first memory regions in order, each region after
+/// them bound to the first's buffer again, as the run binds a region not
+/// given (its header gives 0 dwords), the shape tables' image and rows
 /// (`Lowered::shape_image`) bound as buffers when not empty, the `launch`
 /// block, and a `stops` buffer of `stops` zeroed dwords, and gives back
 /// the states, each image and the stops in that order: each filled, run
@@ -516,7 +525,7 @@ fn run(
 #[allow(clippy::too_many_arguments)]
 fn run_writing(
     gpu: &GpuContext,
-    root: &ID3D12RootSignature,
+    (root, regions): (&ID3D12RootSignature, usize),
     code: &[u8],
     before: &[u32],
     images: &[&[u32]],
@@ -525,7 +534,7 @@ fn run_writing(
     waves: usize,
     stops: usize,
 ) -> Vec<Vec<u32>> {
-    assert!((1..=COMPUTE_REGIONS).contains(&images.len()));
+    assert!((1..=regions).contains(&images.len()) && regions <= COMPUTE_REGIONS);
     let device = gpu.device();
     let pipeline = pipeline(gpu, root, code);
     let tables = (!tables.is_empty()).then(|| ShapeTableBuffer::new(device, tables, rows).unwrap());
@@ -539,7 +548,7 @@ fn run_writing(
         unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
             .unwrap();
     let (states, counts) = (&written[0], &written[written.len() - 1]);
-    let regions = &written[1..=images.len()];
+    let given = &written[1..=images.len()];
     // SAFETY: every resource recorded lives until the GPU has run the list.
     unsafe {
         for buffer in &written {
@@ -549,8 +558,8 @@ fn run_writing(
         list.SetPipelineState(&pipeline);
         list.SetComputeRootUnorderedAccessView(WAVES, states.buffer.GetGPUVirtualAddress());
         list.SetComputeRootShaderResourceView(LAUNCH, launch.GetGPUVirtualAddress());
-        for (n, root) in WRITABLE_MEMORY.into_iter().enumerate() {
-            let region = regions.get(n).unwrap_or(&regions[0]);
+        for (n, root) in WRITABLE_MEMORY.into_iter().enumerate().take(regions) {
+            let region = given.get(n).unwrap_or(&given[0]);
             list.SetComputeRootUnorderedAccessView(root, region.buffer.GetGPUVirtualAddress());
         }
         list.SetComputeRootUnorderedAccessView(STOPS, counts.buffer.GetGPUVirtualAddress());

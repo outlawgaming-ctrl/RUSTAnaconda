@@ -1647,6 +1647,7 @@ impl Resolve for DrawResolver {
             region,
             memory,
             more: opened.collect(),
+            regions: COMPUTE_REGIONS_FIRST,
             waves,
             stops,
             passes,
