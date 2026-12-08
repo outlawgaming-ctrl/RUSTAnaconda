@@ -324,7 +324,12 @@ impl ReadDescriptor {
     /// ([`BufferView::from_descriptor`]), or `None` for bytes the host did
     /// not write.
     fn recorded(&self) -> Option<BufferView> {
-        let bytes: Vec<u8> = self.raw.iter().flat_map(|d| d.to_le_bytes()).collect();
+        // On the stack: it is asked more than once for each descriptor of
+        // every dispatch whose tables are read.
+        let mut bytes = [0u8; DESCRIPTOR_BYTES];
+        for (dword, out) in self.raw.iter().zip(bytes.chunks_exact_mut(WORD_BYTES)) {
+            out.copy_from_slice(&dword.to_le_bytes());
+        }
         BufferView::from_descriptor(&bytes)
     }
 
@@ -856,7 +861,10 @@ mod tests {
         let read = TableRead::of(0, 0xabc0, Some(&bytes), &targets, true);
         let descriptors = read.descriptors.as_ref().unwrap();
         assert_eq!(descriptors[0].writable_view(), None, "read-only");
-        assert!(descriptors[1].writable_view().is_some());
+        // The dwords read back in order: the record it was made from.
+        let writable = BufferView::from_descriptor(&record(0x20_0ff0, 4, true));
+        assert!(writable.is_some());
+        assert_eq!(descriptors[1].writable_view(), writable);
         assert_eq!(read.writes, Some(vec![0x20_0000]));
         // Not logged, its buffers are not checked, but its writes are named.
         let unlogged = TableRead::of(0, 0xabc0, Some(&bytes), &targets, false);
