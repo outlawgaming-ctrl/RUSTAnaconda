@@ -270,7 +270,9 @@ impl Written {
     }
 
     /// [`Self::refused`] for [`Writes::Unknown`]: every open buffer is
-    /// stale, and each not already so by unknown work is returned.
+    /// stale, and each not already so by unknown work is returned. Only
+    /// tests read the list; replay drops it, and it holds only the buffers
+    /// newly staled, not every open one.
     fn stale_unknown(&mut self) -> Vec<u64> {
         let newly = std::mem::take(&mut self.open_not_unknown_stale);
         for address in &newly {
@@ -800,7 +802,7 @@ mod tests {
     fn replay_state_is_exactly_the_walk_s_over_mixed_sequences() {
         const SEEDS: u64 = 64;
         const STEPS_EACH: usize = 400;
-        /// Addresses a step picks from; the last is never opened.
+        /// Addresses a step picks from.
         const ADDRESSES: [u64; 5] = [BUFFER, OTHER, 0x1000_0000, 0x2000_0000, 0x10];
         const ACCESSES: [u32; 3] = [0, UAV, INDIRECT];
         for seed in 0..SEEDS {

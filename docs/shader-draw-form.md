@@ -2970,8 +2970,12 @@ compute, and drawn from what the waves exported.
      a `Vec`. `WriteTargets::seen_argument` looks up the writable views
      only for a barrier's mark.
    - The compile workers run at normal priority again: step 17's
-     below-normal priority came with the start-up regression and is
-     reverted.
+     below-normal priority is reverted as the suspect for the start-up
+     regression. It is a suspect by elimination only: the run meant to
+     isolate it was not made first, and its mechanism is not shown. The
+     revert may also give back part of the late-run fps gain seen with
+     step 17. The next run checks both start-up time and late fps, and
+     decides whether the revert stays.
 
    Proof: compiled and unit tested (the new `Written` against the old
    walk over 64 seeded sequences of barriers that open, close and
@@ -2980,7 +2984,8 @@ compute, and drawn from what the waves exported.
    seen failing when the set's update in `stops_read` is removed; a
    second unknown refusal visits nothing; a reopened buffer, and one
    staled by named writes, is visited again; each unknown writer is
-   shown once; the counts and their text, busy forms included; a
+   shown once, and only while a buffer is open, seen failing without
+   that check; the counts and their text, busy forms included; a
    writable view read back equal to its record), and clippy-clean for a
    Windows target. Not run on Windows CI, WARP or in the game; the speed
    is not measured here.

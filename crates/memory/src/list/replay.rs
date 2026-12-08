@@ -5298,6 +5298,16 @@ mod tests {
     }
 
     #[test]
+    fn work_a_list_did_not_record_shows_no_writer_while_no_buffer_is_open() {
+        let mut r = Recording::new();
+        r.mark(0x1a);
+        let mut host = Fake::default();
+        replay(&[&r], &mut host);
+        assert!(host.staled.is_empty());
+        assert!(host.every_open.is_empty(), "it stales nothing");
+    }
+
+    #[test]
     fn each_writer_of_a_stale_buffer_is_shown_and_a_stopped_one_too() {
         // Two refused writers name the argument's buffer: both are shown.
         let mut r = Recording::new();
