@@ -44,7 +44,7 @@ use crate::{
     ColourTarget, DrawError, Launch, Linkage, Lowered, PixelLaunch, Setup, Stop, PARAMETERS_OUT,
 };
 use anaconda_pipeline::dxbc::{self, PartError, DXBC_TAG};
-use anaconda_pipeline::launch::{self as sgprs, LaunchRefusal, StageMap};
+use anaconda_pipeline::launch::{self as sgprs, LaunchRefusal, SourceKind, StageMap};
 use anaconda_pipeline::InputElement;
 use anaconda_rdna::layout::{vop3, vop3_sources, LITERAL};
 use anaconda_wave::export::ColourFormat;
@@ -1250,6 +1250,27 @@ pub fn compute_launch_line(container: &[u8]) -> String {
         Err(why) => format!("launch not taken: {why}"),
     };
     format!("threads a group {threads}, user SGPRs {user_sgprs}, rows {rows}, {launch}")
+}
+
+/// Whether a dispatch of the compute program `container` holds reaches
+/// only descriptors in the first `descriptors_read` of its root tables:
+/// its launch rows are read and taken, no row is of a kind whose contents
+/// are not known (kind 5 reaches the whole view heap), and every table
+/// slot they name is below `descriptors_read`. What it may write is then
+/// named by the writable views the queue reads in its tables
+/// (docs/shader-draw-form.md §12.4 step 16). `false` when the container
+/// or its rows cannot be read.
+pub fn compute_writes_named(container: &[u8], descriptors_read: usize) -> bool {
+    let Ok(shader) = read(container) else {
+        return false;
+    };
+    let evidence = &shader.evidence;
+    let (Ok(map), Ok(slots)) = (evidence.compute_launch_sgprs(), evidence.table_slots()) else {
+        return false;
+    };
+    let unknown = |source: &sgprs::Source| matches!(source.kind, SourceKind::Unknown { .. });
+    let read = |&(_, slot): &(u8, u16)| usize::from(slot) < descriptors_read;
+    !map.sources.iter().any(unknown) && slots.iter().all(read)
 }
 
 /// A compute program's `container`'s user-SGPR table rows, raw, for a

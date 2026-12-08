@@ -1639,6 +1639,27 @@ fn a_compute_program_of_a_partial_wave_a_group_gets_its_entry() {
 }
 
 #[test]
+fn a_program_s_writes_are_named_only_when_its_rows_reach_no_further_than_read() {
+    const READ: usize = 8;
+    let named = |user_sgprs, rows: &[[u32; TABLE_ROW_DWORDS]]| {
+        compute_writes_named(
+            &compute_container_with_rows(&[ENDPGM], user_sgprs, rows),
+            READ,
+        )
+    };
+    // Slots 0 and 7 of a table at s4, a constant at s5.
+    let slot = |n: u32| [3, n * 8, 1, 0, 4];
+    assert!(named(6, &[slot(0), slot(7), [0, 0, 1, 0, 0x105]]));
+    assert!(named(4, &[]), "no rows: no table");
+    assert!(!named(6, &[slot(0), slot(8)]), "slot 8 is past those read");
+    // Kind 5 reaches the whole view heap.
+    assert!(!named(6, &[slot(0), [5, 0, 1, 0, 5]]));
+    // Rows not taken, or no container.
+    assert!(!named(4, &[slot(0), [0, 0, 1, 0, 0x105]]), "past the SGPRs");
+    assert!(!compute_writes_named(b"DXBC", READ));
+}
+
+#[test]
 fn a_ds_nop_is_not_an_lds_access() {
     let program = [DS_NOP[0], DS_NOP[1], ENDPGM];
     let one_wave = psv0(PSV0_INFO_SIZE, [64, 1, 1]);
