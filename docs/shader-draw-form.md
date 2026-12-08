@@ -3491,8 +3491,12 @@ compute, and drawn from what the waves exported.
    (`cs_6_0`, `vs_6_0`, `ps_6_0`, `gs_6_0`), into DXIL for the same root
    signatures; every other entry by FXC as before. The choice is made in
    `compiled`, by the text's length alone, so it is the same every run
-   and both the compile workers and the in-line path follow it; the
-   queue, its classes and the workers did not change. `-O0` is the level
+   and both the compile workers and the in-line path follow it. In the
+   compile queue an entry DXC will compile ranks as the shortest of its
+   class: a replay run showed the large entry queued behind 546 FXC
+   entries and still waiting after 390 s, so DXC never ran; the classes
+   and the workers did not change. DXC is loaded at the first large
+   entry queued, so its rank and its compile agree. `-O0` is the level
    that finishes soonest, and is exact: no hatch. **DXC is not linked and
    not shipped:** `dxcompiler.dll` is loaded at run time by full path,
    `dxil.dll` from the same folder before it, and `DxcCreateInstance` is

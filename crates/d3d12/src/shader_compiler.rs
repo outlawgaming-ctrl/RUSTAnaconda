@@ -44,6 +44,18 @@ pub fn uses_dxc(length: usize, least: usize) -> bool {
     least != 0 && length >= least
 }
 
+/// The length a queued entry of `length` bytes is ranked by: one that
+/// DXC compiles ranks as the shortest. DXC takes such an entry in seconds,
+/// where the shortest-first order would hold it behind every smaller FXC
+/// entry, so a large compute program never compiled within a run.
+pub fn queue_length(length: usize, goes_to_dxc: bool) -> usize {
+    if goes_to_dxc {
+        0
+    } else {
+        length
+    }
+}
+
 /// The shader model 6.0 profile DXC compiles an FXC `profile`'s entry
 /// for, or none for a profile with no such mapping (left to FXC).
 pub fn dxc_profile(profile: &str) -> Option<&'static str> {
@@ -146,6 +158,12 @@ mod tests {
         assert!(!uses_dxc(0, 0), "0 sends no entry to DXC");
         assert!(!uses_dxc(usize::MAX, 0), "0 sends no entry to DXC");
         assert!(uses_dxc(1, 1), "1 sends every entry to DXC");
+    }
+
+    #[test]
+    fn an_entry_dxc_compiles_ranks_first_in_the_queue() {
+        assert_eq!(queue_length(DXC_LEAST_BYTES, true), 0);
+        assert_eq!(queue_length(DXC_LEAST_BYTES, false), DXC_LEAST_BYTES);
     }
 
     #[test]

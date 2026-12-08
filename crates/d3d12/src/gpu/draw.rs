@@ -9,7 +9,7 @@ use super::blit::{blob_bytes, blob_text};
 use super::dxc;
 use super::replay::{Pipeline, WavesPipeline};
 use crate::compile_queue::{reply, try_again, Class, CompileQueue, JobOver, Reply};
-use crate::shader_compiler::{dxc_profile, uses_dxc};
+use crate::shader_compiler::{dxc_profile, queue_length, uses_dxc};
 use anaconda_memory::list::replay::Unresolved;
 use anaconda_memory::list::resolve::DrawFacts;
 use anaconda_memory::{Descriptions, DrawPipeline, KeyBytes};
@@ -1153,8 +1153,7 @@ fn key(p: &DrawPipeline<'_>) -> PipelineKey {
 /// FXC, which may never finish, so a line says so at its start.
 fn compiled(hlsl: &str, profile: &'static str) -> Code {
     dump(hlsl, profile);
-    let target = dxc_profile(profile).filter(|_| uses_dxc(hlsl.len(), dxc::least_bytes()));
-    if let Some(target) = target {
+    if let Some(target) = dxc_target(hlsl, profile) {
         match dxc::loaded() {
             Ok(dxc) => {
                 let started = Instant::now();
@@ -1199,11 +1198,17 @@ struct Queued {
     workers: usize,
 }
 
+/// The 6.0 profile DXC compiles `hlsl` for, when it goes to DXC by its
+/// length; the same choice for the queue and the compile.
+fn dxc_target(hlsl: &str, profile: &str) -> Option<&'static str> {
+    dxc_profile(profile).filter(|_| uses_dxc(hlsl.len(), dxc::least_bytes()))
+}
+
 /// Starts compiling `hlsl` for `profile` on a worker; its code comes on
 /// the receiver, and the job is over once it can be received or the
 /// worker stopped. Workers take compute entries (`class`) first, then the
 /// shortest queued entry, so a small entry does not wait behind every
-/// large one queued before it.
+/// large one queued before it; an entry DXC compiles ranks as the shortest.
 fn aside(hlsl: String, profile: &'static str, class: Class) -> (Receiver<Code>, JobOver) {
     let jobs = JOBS.get_or_init(|| {
         let queued = Queued {
@@ -1227,6 +1232,9 @@ fn aside(hlsl: String, profile: &'static str, class: Class) -> (Receiver<Code>, 
         }
         jobs
     });
+    // Loads DXC once, at the first large entry, so the rank matches the compile.
+    let goes_to_dxc = dxc_target(&hlsl, profile).is_some() && dxc::loaded().is_ok();
+    let length = queue_length(hlsl.len(), goes_to_dxc);
     let (done, code, over) = reply();
     let (queue, queued) = &**jobs;
     // With no worker live (none started, or all stopped) `done` is
@@ -1235,7 +1243,7 @@ fn aside(hlsl: String, profile: &'static str, class: Class) -> (Receiver<Code>, 
     if queue.workers > 0 {
         queue
             .jobs
-            .push(class, hlsl.len(), (hlsl, profile, done), Instant::now());
+            .push(class, length, (hlsl, profile, done), Instant::now());
         queued.notify_one();
     }
     (code, over)
