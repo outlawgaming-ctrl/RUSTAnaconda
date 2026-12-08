@@ -386,3 +386,50 @@ fn a_typed_store_checks_every_lane_before_it_writes_and_adds_its_helpers_once() 
     assert_eq!(refusals(&wave)[0], READ_ONLY);
     assert!(!own_text(&wave).contains("typed_store("));
 }
+
+/// `image_gather4_l v[4:7], v[0:2], s[8:15], s[16:19] dmask:0x1
+/// dim:SQ_RSRC_IMG_2D` and its `_l_o` form with the offset first.
+const GATHER_L: [u32; 2] = [0xf110_0108, 0x0082_0400];
+const GATHER_L_O: [u32; 2] = [0xf150_0108, 0x0082_0400];
+
+#[test]
+fn a_gather_is_lowered_with_the_far_depth_in_a_compute_program_alone() {
+    use anaconda_wave::image::{GATHER_NOT_GIVEN, SAMPLER_FORM};
+    for words in [GATHER_L, GATHER_L_O] {
+        let program = program(&words);
+        let compute = lower_compute(&program, STEP_LIMIT);
+        assert!(
+            !compute
+                .stops()
+                .iter()
+                .any(|stop| matches!(stop, Stop::NotLowered { .. })),
+            "{words:#x?}"
+        );
+        assert_eq!(refusals(&compute), [SAMPLER_FORM]);
+        assert!(compute.depth_assumed());
+        assert_eq!(compute.image(), None);
+        assert!(compute.approximations().is_empty(), "no sample");
+        let entry = compute.compute_waves(GROUP_THREADS).unwrap();
+        assert!(!entry.contains("image0") && !entry.contains("LAUNCH_IMAGE"));
+        let text = own_text(&compute);
+        assert!(text.contains(&format!("lane_result[lane] = {}u;", FAR_DEPTH_BITS)));
+        // Every other form's waves are given no value, and stop there.
+        for read_only in [
+            lower(&program, STEP_LIMIT),
+            lower_lane(&program, STEP_LIMIT),
+        ] {
+            let found = refusals(&read_only);
+            // The lane form then refuses a lane it was not launched with.
+            assert!(
+                found.starts_with(&[SAMPLER_FORM, GATHER_NOT_GIVEN]),
+                "{found:?}"
+            );
+            assert!(!read_only.depth_assumed());
+        }
+    }
+    assert!(!lower_compute(&program(&[]), STEP_LIMIT).depth_assumed());
+}
+
+/// `anaconda_wave::image::FAR_DEPTH`, which the entry writes as a
+/// literal.
+const FAR_DEPTH_BITS: u32 = anaconda_wave::image::FAR_DEPTH;

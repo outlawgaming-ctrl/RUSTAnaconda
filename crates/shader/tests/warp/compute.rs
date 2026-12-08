@@ -8,13 +8,14 @@
 //! the entry's `stops`; and writes to each of three regions, each bound
 //! to its own view. The group and append passes run again with groups of one
 //! thread (a partial wave): each group writes one element, and its other
-//! lanes nothing.
+//! lanes nothing. A pass whose gathers read the assumed far depth runs
+//! as the interpreter runs it, whole and partial.
 
 use super::{compile, root_signature, run_writing, turn};
 use crate::corpus::compute::{
     appended, head, interpreted_threads, three_region_images, three_region_wave,
-    three_regions_interpreted, APPEND_ENTRIES, GROUPS, GROUP_APPENDS, GROUP_BARRIER, GROUP_SGPR,
-    GROUP_WRITES, THREE_REGIONS, THREE_REGION_WRITES,
+    three_regions_interpreted, APPEND_ENTRIES, GROUPS, GROUP_APPENDS, GROUP_BARRIER, GROUP_GATHERS,
+    GROUP_SGPR, GROUP_WRITES, THREE_REGIONS, THREE_REGION_WRITES,
 };
 use crate::corpus::{memory, STEP_LIMIT};
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
@@ -56,7 +57,7 @@ fn a_compute_pass_leaves_each_wave_and_the_memory_as_launch_and_the_interpreter_
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
-    group_writes_as_interpreted(&gpu, GROUP_THREADS);
+    pass_as_interpreted(&gpu, GROUP_WRITES, GROUP_THREADS);
 }
 
 #[test]
@@ -67,7 +68,7 @@ fn a_one_thread_pass_stores_one_element_a_group_as_the_interpreter_does() {
             .and_then(|adapter| GpuContext::new(&adapter)));
     // The interpreter's memory is checked to differ by one dword a group
     // (`a_one_thread_group_writes_one_element_and_its_other_lanes_nothing`).
-    group_writes_as_interpreted(&gpu, 1);
+    pass_as_interpreted(&gpu, GROUP_WRITES, 1);
 }
 
 #[test]
@@ -77,16 +78,27 @@ fn a_pass_of_a_partial_high_dword_stores_as_the_interpreter_does() {
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
     // 33 threads: EXEC's low dword whole, its high dword lane 32 alone.
-    group_writes_as_interpreted(&gpu, 33);
+    pass_as_interpreted(&gpu, GROUP_WRITES, 33);
 }
 
-/// Checks a WARP pass of [`GROUP_WRITES`] in groups of `threads` threads
+#[test]
+fn a_gather_pass_reads_the_far_depth_as_the_interpreter_does() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    // A whole wave, then a partial one, as the differential test checks.
+    pass_as_interpreted(&gpu, GROUP_GATHERS, GROUP_THREADS);
+    pass_as_interpreted(&gpu, GROUP_GATHERS, 17);
+}
+
+/// Checks a WARP pass of `program` in groups of `threads` threads
 /// against the interpreter: each wave's registers and outcome, and the
-/// memory after.
-fn group_writes_as_interpreted(gpu: &GpuContext, threads: usize) {
-    let lowered = lower_compute(GROUP_WRITES, STEP_LIMIT);
+/// memory after; no wave stops.
+fn pass_as_interpreted(gpu: &GpuContext, program: &[u32], threads: usize) {
+    let lowered = lower_compute(program, STEP_LIMIT);
     let [after, memory, stops] = pass(gpu, &lowered, threads);
-    let (expected, written) = interpreted_threads(GROUP_WRITES, threads);
+    let (expected, written) = interpreted_threads(program, threads);
     let states = after.chunks_exact(lowered.layout.wave_dwords());
     assert_eq!(states.len(), expected.len());
     let tally = HatchTally::new();

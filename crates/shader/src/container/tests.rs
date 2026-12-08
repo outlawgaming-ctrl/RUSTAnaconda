@@ -1760,6 +1760,33 @@ fn a_named_slot_the_program_reads_no_buffer_from_is_a_non_buffer_slot() {
     );
 }
 
+/// `image_gather4_l v[0:3], v[4:6], s[8:15], s[16:19] dmask:0x1`: a
+/// gather through the T# at s8.
+const GATHER_S8: [u32; 2] = [0xf110_0108, 0x0082_0004];
+
+#[test]
+fn a_gather_s_slot_is_a_non_buffer_slot_and_its_entry_assumes_the_depth() {
+    let made = |program: &[u32]| {
+        let program = [program, &[ENDPGM]].concat();
+        // A table at s4 naming slots 0 and 2, a constant at s5.
+        let rows = [[3, 0, 1, 0, 4], [3, 0x10, 1, 0, 4], [0, 0, 1, 0, 0x105]];
+        compute_entry(&compute_container_with_rows(&program, 6, &rows))
+    };
+    let store = [&table_v_sharp(0)[..], &STORE_S8].concat();
+    let gather = [&TABLE_T_SHARP_SLOT_2[..], &GATHER_S8, &store].concat();
+    let entry = made(&gather).unwrap();
+    assert_eq!(entry.non_buffer_slots, [(0, 2)]);
+    assert!(entry.depth_assumed);
+    let line = compute_line(&Ok(entry));
+    assert!(
+        line.starts_with("compute entry made (") && line.ends_with(", gathers assumed far depth)"),
+        "{line}"
+    );
+    let plain = made(&store).unwrap();
+    assert!(!plain.depth_assumed);
+    assert!(!compute_line(&Ok(plain)).contains("gathers"));
+}
+
 #[test]
 fn a_ds_nop_is_not_an_lds_access() {
     let program = [DS_NOP[0], DS_NOP[1], ENDPGM];

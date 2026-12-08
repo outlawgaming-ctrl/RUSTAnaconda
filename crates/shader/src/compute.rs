@@ -46,10 +46,14 @@ pub const WRITABLE_MEMORY2_REGISTER: u8 = 4;
 /// three regions as UAVs; its only other entry is
 /// [`compute_waves`](Lowered::compute_waves). Every store and atomic is
 /// among its [`approximations`](Lowered::approximations): the lanes'
-/// order is the interpreter's choice.
+/// order is the interpreter's choice. Its waves are given
+/// `anaconda_wave::image::FAR_DEPTH` as every texel an image gather reads,
+/// as `anaconda_wave::compute::launch` gives it
+/// ([`depth_assumed`](Lowered::depth_assumed)).
 pub fn lower_compute(program: &[u32], step_limit: u32) -> Lowered {
     let mut emitter = Emitter::new(program, LANES);
     emitter.writable = true;
+    emitter.gather_assumed = Some(anaconda_wave::image::FAR_DEPTH);
     lowered(emitter, step_limit)
 }
 
@@ -165,7 +169,8 @@ impl Lowered {
     /// Refused for a program lowered with read-only memory
     /// ([`DrawError::ReadOnly`]), and for one that samples
     /// ([`DrawError::ComputeImage`]): the image is bound for the pixel
-    /// stage only. Refused for a group of no threads or of more than one
+    /// stage only. A gather reads no image, so it is not refused here.
+    /// Refused for a group of no threads or of more than one
     /// wave's ([`DrawError::GroupThreads`]).
     pub fn compute_waves(&self, threads: usize) -> Result<String, DrawError> {
         if !self.writable {

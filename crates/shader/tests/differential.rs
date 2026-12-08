@@ -218,6 +218,36 @@ fn a_compute_pass_writes_each_groups_bytes_in_lane_order() {
 }
 
 #[test]
+fn a_gather_pass_reads_the_far_depth_and_counts_every_thread_visible() {
+    use anaconda_wave::image::FAR_DEPTH;
+    use corpus::compute::{interpreted_threads, GROUP_GATHERS};
+    // What the WARP pass is compared with: in a partial group, the
+    // gathers' eight VGPRs of each active lane hold the far depth, the
+    // lanes past the group's threads what they were launched with, and
+    // VCC is the launch EXEC: every thread's box is visible.
+    const THREADS: usize = 17;
+    let (waves, _) = interpreted_threads(GROUP_GATHERS, THREADS);
+    for (group, (launched, ran, ended)) in waves.iter().enumerate() {
+        assert!(ended.is_ok(), "group {group}: {ended:?}");
+        assert_eq!(ran.vcc, launched.exec, "group {group}: VCC");
+        for reg in 4..12 {
+            for lane in 0..LANES {
+                let want = if lane < THREADS {
+                    FAR_DEPTH
+                } else {
+                    launched.vgpr(reg, lane)
+                };
+                assert_eq!(
+                    ran.vgpr(reg, lane),
+                    want,
+                    "group {group}, v{reg} lane {lane}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn an_append_pass_counts_every_thread_and_lists_each_once() {
     use corpus::compute::{
         appended, interpreted, APPEND_COUNT_BYTE, APPEND_ENTRIES, GROUP_APPENDS,

@@ -2455,6 +2455,7 @@ pub(crate) mod tests {
             table_slots: Vec::new(),
             non_buffer_slots: Vec::new(),
             wave_dwords: 9,
+            depth_assumed: false,
         };
         let mut entries = COMPUTE_ENTRIES.lock().unwrap();
         entries.insert(PROGRAM, entry);
@@ -2484,6 +2485,7 @@ pub(crate) mod tests {
             table_slots: Vec::new(),
             non_buffer_slots: Vec::new(),
             wave_dwords: 1,
+            depth_assumed: false,
         };
         let mut entries = ComputeEntries::new();
         assert_eq!(entries.left(), (0, 0));
