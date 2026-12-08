@@ -225,6 +225,12 @@ pub struct Lowered {
     /// [`WRITABLE_MEMORY_REGISTER`] and [`WRITABLE_MEMORY1_REGISTER`]
     /// instead, and a third ([`COMPUTE_REGIONS`]) as `memory2` at
     /// [`WRITABLE_MEMORY2_REGISTER`], and writes them.
+    ///
+    /// For a program whose waves share a group ([`Lowered::shares_group`],
+    /// §12.4 step 35) this entry runs each wave alone and once: it neither
+    /// clears the LDS's written bits nor goes on from a barrier, so a wave
+    /// that meets one is left at it and reads as a bad status. Such a
+    /// program runs through [`Lowered::compute_waves`] only.
     pub hlsl: String,
     /// Where the shader keeps a wave's registers.
     pub layout: Layout,

@@ -195,6 +195,54 @@ pub const GROUP_FLAGS: &[u32] = &[
     0x0700_0004,
     0xbf81_0000,
 ];
+
+/// A group-shared program of the two-offset forms: each thread `t` writes
+/// `t` to LDS dword `t` and `4t` to dword `t + 1`
+/// (v_lshlrev_b32 v1, 2, v0; ds_write2_b32 v1, v0, v1 offset1:1), so the
+/// lanes' order decides each dword; waits; reads dwords `t % 64` and
+/// `t % 64 + 64` (v_and_b32 v5, 0xfc, v1;
+/// ds_read2st64_b32 v[3:4], v5 offset1:1); then reads at byte -4 plus 4,
+/// which carries past 32 bits (v_mov_b32 v7, -4;
+/// ds_read_b32 v8, v7 offset:4): every wave that gets there stops
+/// (`anaconda_wave::lds::PAST_SIZE`). In a group of one wave, lane 1's
+/// dword 65 was never written: the wave stops at the read
+/// (`anaconda_wave::lds::UNWRITTEN`).
+pub const GROUP_PAIRS: &[u32] = &[
+    0x3402_0082,
+    0xd838_0100,
+    0x0001_0001,
+    0xbf8a_0000,
+    0x360a_02ff,
+    0x0000_00fc,
+    0xd8e0_0100,
+    0x0300_0005,
+    0x7e0e_02c4,
+    0xd8d8_0004,
+    0x0800_0007,
+    0xbf81_0000,
+];
+
+/// The step limit [`GROUP_WAITS`] is also run with: wave 0 meets it as it
+/// goes on from the barrier, after wave 1 has stopped.
+pub const GROUP_WAITS_STEP_LIMIT: u32 = 5;
+
+/// A group-shared program in which only wave 0 waits
+/// (v_mov_b32 v1, 0; v_readfirstlane_b32 s0, v0; s_cmp_eq_u32 s0, 0; s_cbranch_scc0 2;
+/// s_barrier; v_mov_b32 v1, 1), then every wave reads LDS byte v1
+/// (ds_read_b32 v2, v1): wave 0 at byte 1 stops
+/// (`anaconda_wave::lds::UNALIGNED`), the others, at byte 0, which no wave
+/// wrote, stop too (`anaconda_wave::lds::UNWRITTEN`), while wave 0 waits.
+pub const GROUP_WAITS: &[u32] = &[
+    0x7e02_0280,
+    0x7e00_0500,
+    0xbf06_8000,
+    0xbf84_0002,
+    0xbf8a_0000,
+    0x7e02_0281,
+    0xd8d8_0000,
+    0x0200_0001,
+    0xbf81_0000,
+];
 /// The VOP2 opcode field's shift.
 const VOP2_OP_SHIFT: u32 = 25;
 /// The VOP2 destination field's shift.

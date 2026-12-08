@@ -2185,7 +2185,7 @@ else if (byte < offset || index >= LDS_DWORDS)
 {{
 why = {past}u;
 }}
-else if (reads && !lane_bit(uint2(lds_written[index / {DWORD_BITS}u], 0u), index % {DWORD_BITS}u))
+else if (reads && !lane_bit(uint2(lds_written[min(index, LDS_DWORDS - 1u) / {DWORD_BITS}u], 0u), index % {DWORD_BITS}u))
 {{
 why = {unwritten}u;
 }}

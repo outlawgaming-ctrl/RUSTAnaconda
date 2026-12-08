@@ -25,8 +25,9 @@ use super::{compile, root_signature, run_writing, turn};
 use crate::corpus::compute::{
     appended, head, interpreted_groups, interpreted_threads, interpreted_within, many_instances,
     three_region_images, three_region_wave, three_regions_interpreted, Group, APPEND_ENTRIES,
-    GROUPS, GROUP_APPENDS, GROUP_EXCHANGE, GROUP_FLAGS, GROUP_GATHERS, GROUP_SGPR, GROUP_STOPS,
-    GROUP_WRITES, REFUSED_SINE, THREE_REGIONS, THREE_REGION_WRITES,
+    GROUPS, GROUP_APPENDS, GROUP_EXCHANGE, GROUP_FLAGS, GROUP_GATHERS, GROUP_PAIRS, GROUP_SGPR,
+    GROUP_STOPS, GROUP_WAITS, GROUP_WAITS_STEP_LIMIT, GROUP_WRITES, REFUSED_SINE, THREE_REGIONS,
+    THREE_REGION_WRITES,
 };
 use crate::corpus::{memory, STEP_LIMIT};
 use anaconda_d3d12::gpu::blit::blob_bytes;
@@ -424,20 +425,27 @@ const GROUP_PASS_THREADS: [usize; 3] = [LANES, 2 * LANES, 2 * LANES + 9];
 
 /// Checks WARP passes of each group-shared program of the corpus, in the
 /// lowering and the shared-function lowering, in groups of each of
-/// [`GROUP_PASS_THREADS`], against `anaconda_wave::group::Group`'s runs
+/// [`GROUP_PASS_THREADS`], each at its step limit, against
+/// `anaconda_wave::group::Group`'s runs
 /// (§12.4 step 35), each entry compiled by `compile`.
 fn group_passes_as_interpreted(gpu: &GpuContext, compile: impl Fn(&str) -> Vec<u8>) {
-    for program in [GROUP_EXCHANGE, GROUP_FLAGS] {
+    for (program, step_limit) in [
+        (GROUP_EXCHANGE, STEP_LIMIT),
+        (GROUP_FLAGS, STEP_LIMIT),
+        (GROUP_PAIRS, STEP_LIMIT),
+        (GROUP_WAITS, STEP_LIMIT),
+        (GROUP_WAITS, GROUP_WAITS_STEP_LIMIT),
+    ] {
         for lowered in [
-            lower_compute(program, STEP_LIMIT),
-            lower_compute_shared(program, STEP_LIMIT),
+            lower_compute(program, step_limit),
+            lower_compute_shared(program, step_limit),
         ] {
             assert!(lowered.shares_group() && lowered.lds_assumed());
             for threads in GROUP_PASS_THREADS {
                 let code = compile(&lowered.compute_waves(threads).unwrap());
                 let waves = threads.div_ceil(LANES);
                 let passed = group_pass(gpu, &lowered, &code, waves);
-                let interpreted = interpreted_groups(program, threads, STEP_LIMIT);
+                let interpreted = interpreted_groups(program, threads, step_limit);
                 compared(&lowered, &passed, interpreted);
             }
         }

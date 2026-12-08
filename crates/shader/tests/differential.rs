@@ -301,6 +301,54 @@ fn a_group_pass_shares_its_lds_across_its_waves_from_barrier_to_barrier() {
 }
 
 #[test]
+fn a_group_pass_stops_at_its_two_offset_and_waiting_refusals() {
+    use anaconda_wave::lds::{PAST_SIZE, UNALIGNED, UNWRITTEN};
+    use corpus::compute::{interpreted_groups, GROUP_PAIRS, GROUP_WAITS, GROUP_WAITS_STEP_LIMIT};
+    // What the WARP group passes of the two-offset forms, the refusals
+    // and a wave stopping while another waits are compared with (§12.4
+    // step 35).
+    let refused = |ended: &Result<u64, Error>, offset: usize, want: Refusal| matches!(ended, Err(Error::Refused { offset: at, refusal, .. }) if *at == offset && *refusal == want);
+    let limited = |ended: &Result<u64, Error>| matches!(ended, Err(Error::StepLimit { .. }));
+    for program in [GROUP_PAIRS, GROUP_WAITS] {
+        let lowered = anaconda_shader::lower_compute(program, GROUP_WAITS_STEP_LIMIT);
+        assert!(lowered.shares_group() && lowered.lds_assumed());
+        assert!(lowered.compute_waves(2 * LANES + 9).is_ok());
+    }
+    let (alone, _) = interpreted_groups(GROUP_PAIRS, LANES, corpus::STEP_LIMIT);
+    for (n, (_, _, ended)) in alone.iter().enumerate() {
+        assert!(refused(ended, 6, UNWRITTEN), "wave {n}: {ended:?}");
+    }
+    for threads in [2 * LANES, 2 * LANES + 9] {
+        let (waves, _) = interpreted_groups(GROUP_PAIRS, threads, corpus::STEP_LIMIT);
+        for (n, (_, ran, ended)) in waves.iter().enumerate() {
+            assert!(refused(ended, 9, PAST_SIZE), "wave {n}: {ended:?}");
+            // Dword 1: lane 1 wrote 1 after lane 0 wrote 0. Dword 64:
+            // wave 1's lane 0 wrote 64 after wave 0's lane 63 wrote 252.
+            assert_eq!(ran.vgpr(3, 1), 1, "wave {n}");
+            assert_eq!(ran.vgpr(4, 0), 64, "wave {n}");
+        }
+    }
+    for threads in [LANES, 2 * LANES] {
+        // Wave 0 of each group waits; wave 1 does not.
+        let first = |n: usize| n % threads.div_ceil(LANES) == 0;
+        let (waves, _) = interpreted_groups(GROUP_WAITS, threads, corpus::STEP_LIMIT);
+        for (n, (_, _, ended)) in waves.iter().enumerate() {
+            let want = if first(n) { UNALIGNED } else { UNWRITTEN };
+            assert!(refused(ended, 6, want), "wave {n}: {ended:?}");
+        }
+        let (waves, _) = interpreted_groups(GROUP_WAITS, threads, GROUP_WAITS_STEP_LIMIT);
+        for (n, (_, _, ended)) in waves.iter().enumerate() {
+            let stopped = if first(n) {
+                limited(ended)
+            } else {
+                refused(ended, 6, UNWRITTEN)
+            };
+            assert!(stopped, "wave {n}: {ended:?}");
+        }
+    }
+}
+
+#[test]
 fn a_gather_pass_reads_the_far_depth_and_counts_every_thread_visible() {
     use anaconda_wave::image::FAR_DEPTH;
     use corpus::compute::{interpreted_threads, GROUP_GATHERS};

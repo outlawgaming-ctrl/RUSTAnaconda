@@ -142,7 +142,9 @@ impl Status {
     pub(crate) const NOT_RUN: u32 = u32::MAX;
     /// The step limit was reached.
     pub(crate) const STEP_LIMIT: u32 = u32::MAX - 1;
-    /// Still running: the shader's loop variable, never stored.
+    /// Still running: the shader's loop variable, and a compute group's
+    /// wave between its turns (§12.4 step 35); never left once the entry
+    /// ends.
     pub(crate) const RUNNING: u32 = u32::MAX - 2;
     /// The program counter named no instruction the shader has: what a
     /// turn's status starts as, before the counter's case replaces it.

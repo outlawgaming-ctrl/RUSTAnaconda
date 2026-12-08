@@ -3864,7 +3864,9 @@ compute, and drawn from what the waves exported.
     and the whole part are in the survey's evidence line. A program with
     neither LDS nor a barrier in a group of one wave lowers to the same
     text as before (pinned by digest), so its entries and compiled caches
-    do not change. `ANACONDA_PARTIAL_WRITERS` and
+    do not change. A group-shared program's `Lowered::hlsl`, one wave a
+    thread with no barrier resumed, is not used: its dispatches run
+    through `compute_waves`. `ANACONDA_PARTIAL_WRITERS` and
     `GroupSharedPassSkipped` stay for groups past four waves, deleted in
     the step after a run shows the hatch at 0.
 
@@ -3879,7 +3881,11 @@ compute, and drawn from what the waves exported.
     lowering's text, refusals in the interpreter's order, the group entry
     and the pinned entries; container entries of one to four waves and
     the refusal past them; replay's and the queue's count), corpus group
-    programs checked on the interpreter, and clippy-clean for a Windows
+    programs checked on the interpreter (the exchange, the flags, the
+    two-offset forms ending at a read whose address carries past 32 bits,
+    and one wave waiting while the others stop at an unaligned or
+    unwritten read, also at a step limit met as it goes on from the
+    barrier), and clippy-clean for a Windows
     target. The WARP passes of the group programs in both lowerings by
     FXC and DXC, against `Group::run`, and a two-wave dispatch through
     the resolver, run only in Windows CI: neither compiled nor run here.
