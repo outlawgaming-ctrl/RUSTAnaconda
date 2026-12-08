@@ -28,7 +28,7 @@ use anaconda_wave::{Error, Refusal, Wave64, LANES};
 /// Instructions in the interpreter's tests when this was written; the
 /// corpus reads them from that file's source, and a change of its layout
 /// must not quietly drop any.
-const INTERPRETER_INSTRUCTIONS: usize = 467;
+const INTERPRETER_INSTRUCTIONS: usize = 684;
 /// How the function of a shader's first instruction shape starts.
 const INSTRUCTIONS: &str = "uint2 shape_";
 

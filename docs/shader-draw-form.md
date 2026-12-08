@@ -3987,7 +3987,13 @@ compute, and drawn from what the waves exported.
     lowering reads the field before the float unit's input and places
     the float unit's value the same way. Every other float opcode with
     SDWA, a compare, an SDWA clamp or output modifier and a source abs
-    or neg stay refused. **24-bit multiply:** `v_mul_u32_u24` (the low 32
+    or neg stay refused (the decoder drops abs and neg bits on opcodes
+    that take neither, these conversions among them, as before). Two
+    parts rest on the ISA guide's field definitions, the same for every
+    opcode, and not on hardware: a sign-extended field read by the
+    unsigned conversion, and a float result written to part of a dword
+    (as the integer opcodes' placement does). The stop seen uses
+    neither: a word select, zero-extended, into a whole dword. **24-bit multiply:** `v_mul_u32_u24` (the low 32
     bits of the product of the sources' low 24 bits), the next opcode
     those programs reach that was refused, runs in the interpreter and
     the lowering. **DXC threshold:** those programs' HLSL is 0.88 to
@@ -4001,13 +4007,15 @@ compute, and drawn from what the waves exported.
     a sign-extended byte select read as unsigned, a signed word, and a
     word destination over a kept word, worked out by hand, seen failing
     with the conversions refused SDWA, and an SDWA byte conversion still
-    refused, seen failing with every float opcode taken; the lowered
-    conversion's select and placement in both forms, seen failing
-    without the placement; the 24-bit multiply in both encodings and at
+    refused, seen failing with every float opcode taken; a conversion's
+    SDWA clamp and omod refused, each seen failing without its check;
+    the lowered conversion's select and placement in the draw, lane and
+    both compute forms, seen failing without the placement; the 24-bit multiply in both encodings and at
     its edges, seen failing without its table entry; the threshold and
     its switch default), and clippy-clean for a Windows target. The new
-    interpreter lines join the differential corpus, so Windows CI runs
-    them on WARP; not run here. Every distinct instruction form of the
+    interpreter lines join the differential corpus, whose floor is now
+    the 684 lines it reads, so Windows CI runs them on WARP; not run
+    here. Every distinct instruction form of the
     three programs, assembled apart from the title and checked one by
     one against the interpreter and the compute lowering, is run or
     lowered but for the LDS instructions and `s_barrier` in a compute

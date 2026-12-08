@@ -1049,6 +1049,8 @@ pub(crate) mod tests {
         for lowered in [
             lower(CONVERTED_HIGH_WORD_TO_LOW, STEP_LIMIT),
             lower_lane(CONVERTED_HIGH_WORD_TO_LOW, STEP_LIMIT),
+            lower_compute(CONVERTED_HIGH_WORD_TO_LOW, STEP_LIMIT),
+            lower_compute_shared(CONVERTED_HIGH_WORD_TO_LOW, STEP_LIMIT),
         ] {
             let not_lowered = |stop: &Stop| matches!(stop, Stop::NotLowered { .. });
             assert!(

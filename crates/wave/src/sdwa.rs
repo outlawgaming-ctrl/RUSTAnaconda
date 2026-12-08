@@ -16,7 +16,15 @@
 //! form `sext`, not abs and neg), and the float result is placed as an
 //! integer result is. Every other float opcode, a compare and every other
 //! kind with SDWA stay refused, as do a reserved select, an SDWA clamp or
-//! output modifier, and a source abs or neg.
+//! output modifier, and a source abs or neg. (The decoder keeps abs and
+//! neg only on opcodes that take them, and these conversions take
+//! neither, so on them those bits are dropped before this check.)
+//!
+//! Two parts of the conversions' SDWA rest on the ISA guide's field
+//! definitions, which are the same for every opcode, and not on a check
+//! on hardware: a sign-extended field read by the unsigned conversion,
+//! and a float result written to part of a dword. The integer opcodes'
+//! placement rests on the same definitions.
 
 use crate::access::DWORD_BITS;
 use crate::vector::Lanewise;

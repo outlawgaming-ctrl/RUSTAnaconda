@@ -4430,7 +4430,7 @@ const FMA_VCC_LO: Line = ("v_fma_f32 v1, v0, v2, vcc_lo", &[0xd54b0001, 0x01aa05
 #[test]
 fn float_modifiers_not_applied_are_refused_whatever_the_wave_holds() {
     let dpp = Refusal::Modifier("DPP on an opcode that refuses a value");
-    let cases: [(Line, Refusal); 13] = [
+    let cases: [(Line, Refusal); 15] = [
         (FLOAT_ADD_DPP, dpp),
         // A byte made a float takes no modifier: its clamp, omod, DPP and
         // SDWA forms.
@@ -4461,6 +4461,21 @@ fn float_modifiers_not_applied_are_refused_whatever_the_wave_holds() {
                 &[0x7e0222f9, 0x00060600],
             ),
             Refusal::Modifier("sdwa"),
+        ),
+        // A conversion that takes SDWA still refuses its clamp and omod.
+        (
+            (
+                "v_cvt_f32_u32_sdwa v1, v0 clamp dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD",
+                &[0x7e020cf9, 0x00062600],
+            ),
+            Refusal::Modifier("clamp"),
+        ),
+        (
+            (
+                "v_cvt_f32_u32_sdwa v1, v0 mul:2 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD",
+                &[0x7e020cf9, 0x00064600],
+            ),
+            Refusal::Modifier("omod"),
         ),
         // A third source that names no value is refused before a lane
         // runs.
