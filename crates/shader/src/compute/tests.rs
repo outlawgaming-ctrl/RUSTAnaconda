@@ -1,5 +1,5 @@
 use super::*;
-use crate::{lower, lower_lane, Launch, Stop, COMPUTE_REGIONS};
+use crate::{lower, lower_lane, Launch, Stop, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST};
 use anaconda_rdna::{decode_wave, Wave};
 use anaconda_wave::memory::ADD_TID;
 use anaconda_wave::memory::{DESCRIPTOR, NOT_GIVEN, OOB_MODE, STRADDLES, SWIZZLED};
@@ -129,16 +129,32 @@ fn a_store_writes_each_lanes_dwords_from_its_data_registers_after_every_check() 
         format!("RWByteAddressBuffer memory : register(u{WRITABLE_MEMORY_REGISTER});"),
         format!("RWByteAddressBuffer memory1 : register(u{WRITABLE_MEMORY1_REGISTER});"),
         format!("RWByteAddressBuffer memory2 : register(u{WRITABLE_MEMORY2_REGISTER});"),
-        format!("static const uint MEMORY_REGIONS = {COMPUTE_REGIONS}u;"),
+        format!("static const uint MEMORY_REGIONS = {COMPUTE_REGIONS_FIRST}u;"),
         "return memory.Load(index * DWORD_BYTES);".to_string(),
         "return memory2.Load(index * DWORD_BYTES);".to_string(),
         "memory1.Store(place.x * DWORD_BYTES, value);".to_string(),
         "else if (place.y == PLACE_THIRD)".to_string(),
         "memory2.Store(place.x * DWORD_BYTES, value);".to_string(),
+    ] {
+        assert!(hlsl.contains(&line), "{line}");
+    }
+    assert!(!hlsl.contains("StructuredBuffer<uint> memory "));
+}
+
+#[test]
+fn a_wide_entry_declares_and_reaches_the_eighth_region_and_the_default_none_past_the_third() {
+    let words = [&STORE_X2[..], &ADD_GLC].concat();
+    let wide = lower_compute_wide(&program(&words), STEP_LIMIT);
+    let hlsl = &wide.hlsl;
+    for line in [
+        format!("static const uint MEMORY_REGIONS = {COMPUTE_REGIONS}u;"),
+        "RWByteAddressBuffer memory2 : register(u4);".to_string(),
+        "else if (place.y == PLACE_THIRD)".to_string(),
         // The eighth region, the last: u9, after stops and memory2 to
         // memory6.
         "RWByteAddressBuffer memory7 : register(u9);".to_string(),
         "return memory7.Load(index * DWORD_BYTES);".to_string(),
+        "static const uint PLACE_REGION3 = 6u;".to_string(),
         "static const uint PLACE_REGION7 = 10u;".to_string(),
         "else if (place.y == PLACE_REGION7)".to_string(),
         "memory7.Store(place.x * DWORD_BYTES, value);".to_string(),
@@ -146,13 +162,71 @@ fn a_store_writes_each_lanes_dwords_from_its_data_registers_after_every_check() 
         "n == 7u ? PLACE_REGION7 : PLACE_FIRST;".to_string(),
         "n == 7u ? memory7_load(n == 7u ? index : 0u) : memory_load(n == 0u ? index : 0u);"
             .to_string(),
+        "[unroll] for (uint n = MEMORY_REGIONS; n > 0u; n--)".to_string(),
     ] {
         assert!(hlsl.contains(&line), "{line}");
     }
+    // The atomic's function reaches the eighth region last.
+    assert!(wide.program.contains(
+        "else if (place.y == PLACE_REGION7)\n{\nmemory7.InterlockedAdd(place.x * DWORD_BYTES, value, old);\n}\nreturn old;"
+    ));
     assert_eq!(COMPUTE_REGIONS, 8);
     assert_eq!(WRITABLE_MEMORY_REGISTERS, [1, 2, 4, 5, 6, 7, 8, 9]);
     assert!(!hlsl.contains("memory8"), "no ninth region");
-    assert!(!hlsl.contains("StructuredBuffer<uint> memory "));
+    assert!(
+        !hlsl.contains("third_index"),
+        "the default's reads are not kept"
+    );
+    assert!(wide.program.starts_with(crate::PRELUDE_WIDE));
+    let entry = wide.compute_waves(GROUP_THREADS).unwrap();
+    assert!(entry.contains("RWByteAddressBuffer memory7 : register(u9);"));
+    assert_eq!(wide.memory_regions(), COMPUTE_REGIONS);
+    // The default entry of the same program: three regions, and none of
+    // the wide entry's region text.
+    let default = lower_compute(&program(&words), STEP_LIMIT);
+    assert_eq!(default.memory_regions(), COMPUTE_REGIONS_FIRST);
+    assert_eq!(lower(&program(&words), STEP_LIMIT).memory_regions(), 2);
+    let entry = default.compute_waves(GROUP_THREADS).unwrap();
+    for text in [&default.hlsl, &entry] {
+        for wide_only in [
+            "n == 2u",
+            "region_load",
+            "region_header",
+            "PLACE_REGION3",
+            "memory3",
+            "[unroll] for (uint n = MEMORY_REGIONS",
+        ] {
+            assert!(!text.contains(wide_only), "{wide_only}");
+        }
+    }
+}
+
+#[test]
+fn the_wide_and_default_entries_agree_on_what_a_dispatch_shares() {
+    // A store and an atomic, a gather, an LDS read with a barrier, and a
+    // program shared whatever its size: what `ComputeFacts` keeps of the
+    // default entry serves the wide one's dispatches too.
+    let programs = [
+        [&STORE_X2[..], &ADD_GLC].concat(),
+        program(&GATHER_L),
+        [&LDS_WRITE_READ2[..], &[BARRIER, ENDPGM]].concat(),
+        program(&CMPSWAP_GLC),
+    ];
+    for words in &programs {
+        let default = lower_compute(words, STEP_LIMIT);
+        let wide = lower_compute_wide(words, STEP_LIMIT);
+        assert_eq!(wide.stops(), default.stops(), "{words:#x?}");
+        assert_eq!(wide.layout.wave_dwords(), default.layout.wave_dwords());
+        assert_eq!(wide.shape_image(), default.shape_image());
+        assert_eq!(wide.depth_assumed(), default.depth_assumed());
+        assert_eq!(wide.past_bound_zero(), default.past_bound_zero());
+        assert_eq!(wide.lds_assumed(), default.lds_assumed());
+        assert_eq!(wide.shares_group(), default.shares_group());
+        assert_eq!(
+            wide.compute_waves(GROUP_THREADS).is_ok(),
+            default.compute_waves(GROUP_THREADS).is_ok()
+        );
+    }
 }
 
 #[test]
@@ -181,12 +255,9 @@ fn each_atomic_runs_its_own_function_once_and_returns_with_glc() {
         assert_eq!(own.matches(&declared).count(), 1, "{function}");
         assert!(own.contains(call), "{call}");
     }
-    // Each atomic reaches each region, the eighth last.
+    // Each atomic reaches each of the three regions.
     assert!(own.contains(
         "else if (place.y == PLACE_THIRD)\n{\nmemory2.InterlockedAdd(place.x * DWORD_BYTES, value, old);"
-    ));
-    assert!(own.contains(
-        "else if (place.y == PLACE_REGION7)\n{\nmemory7.InterlockedAdd(place.x * DWORD_BYTES, value, old);\n}\nreturn old;"
     ));
     assert!(own.contains("return asuint(signed_old);"));
     let layout = &lowered.layout;
@@ -288,12 +359,10 @@ fn a_compute_entry_without_lds_or_barrier_is_what_it_was() {
 }
 
 /// [`a_compute_entry_without_lds_or_barrier_is_what_it_was`]'s digest,
-/// moved only by the prelude's 24-bit multiply (step 37), then by the
-/// regions from three to [`COMPUTE_REGIONS`]: their declarations, readers,
-/// places, store and atomic branches, and `mem_dword` and `mem_place`
-/// over them, `region_load` reading every other region at index 0 (step
-/// 46).
-const PINNED_ENTRIES: u64 = 13_338_692_370_320_497_805;
+/// moved only by the prelude's 24-bit multiply (step 37). A default entry
+/// is given three regions, as before step 46; only a wide one
+/// ([`lower_compute_wide`]) is given more.
+const PINNED_ENTRIES: u64 = 2_055_670_204_638_256_535;
 
 #[test]
 fn a_group_entry_launches_each_wave_and_runs_them_from_barrier_to_barrier() {
@@ -595,3 +664,21 @@ fn a_scalar_load_through_a_descriptor_reads_0_wholly_past_its_bound_and_says_so(
     // A pointer load has no bound.
     assert!(!lower(&program(&POINTER_ONE), STEP_LIMIT).past_bound_zero());
 }
+
+#[test]
+fn a_draw_entry_and_a_mesh_entry_are_what_they_were_before_wide_entries() {
+    // A load, read through mem_dword: the whole entries, prelude and
+    // memory declarations included.
+    let words = program(&[0xe030_1000, 0x8000_0801]);
+    let draw = lower_lane(&words, STEP_LIMIT)
+        .vertex(&Launch::default())
+        .unwrap();
+    let mesh = lower(&words, STEP_LIMIT).mesh_waves().unwrap();
+    let all = draw + &mesh;
+    assert_eq!(crate::tests::digest(&all), PINNED_DRAW_ENTRIES, "{all}");
+}
+
+/// [`a_draw_entry_and_a_mesh_entry_are_what_they_were_before_wide_entries`]'s
+/// digest, computed on the text before step 46: no draw or mesh entry
+/// changed with the wide compute entries.
+const PINNED_DRAW_ENTRIES: u64 = 10_001_185_404_642_329_849;

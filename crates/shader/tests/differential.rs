@@ -538,7 +538,7 @@ fn the_last_region_copy_is_what_it_says_and_reads_and_writes_the_eighth_region()
         "s_endpgm",
     ];
     assert_eq!(said(LAST_REGION_COPY), said_here);
-    let lowered = anaconda_shader::lower_compute(LAST_REGION_COPY, corpus::STEP_LIMIT);
+    let lowered = anaconda_shader::lower_compute_wide(LAST_REGION_COPY, corpus::STEP_LIMIT);
     for stop in lowered.stops() {
         assert!(!matches!(stop, Stop::NotLowered { .. }), "{stop}");
     }

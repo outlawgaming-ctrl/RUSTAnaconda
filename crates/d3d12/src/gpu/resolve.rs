@@ -127,7 +127,7 @@ use anaconda_memory::list::{IndexBuffer, PlanChanged};
 use anaconda_memory::Descriptions;
 use anaconda_pipeline::launch::{SourceKind, SGPR_FILE};
 use anaconda_shader::{
-    compute_pass_launch, draw_launch, mesh_pass_launch, ImageSite, Region, COMPUTE_REGIONS,
+    compute_pass_launch, draw_launch, mesh_pass_launch, ImageSite, Region, COMPUTE_REGIONS_FIRST,
 };
 use anaconda_texture::Description;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -1458,7 +1458,7 @@ impl Resolve for DrawResolver {
             let given = dispatch_regions(
                 given,
                 &buffers,
-                COMPUTE_REGIONS,
+                COMPUTE_REGIONS_FIRST,
                 |at| self.writable_region(at),
                 |r| (r.base, r.len),
             )
@@ -1518,7 +1518,7 @@ impl Resolve for DrawResolver {
             }
         })?;
         let (base, len) = (given[0].region.base, given[0].region.len);
-        let regions: [Region; COMPUTE_REGIONS] = std::array::from_fn(|n| {
+        let regions: [Region; COMPUTE_REGIONS_FIRST] = std::array::from_fn(|n| {
             given.get(n).map_or(Region::NONE, |g| Region {
                 base: g.region.base,
                 dwords: g.region.dwords,

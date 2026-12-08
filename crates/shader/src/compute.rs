@@ -22,7 +22,7 @@
 use crate::draw::{COUNT_STOP, FIRST_REASON_SLOT, STEP_LIMIT_SLOT};
 use crate::emit::{written_regions, Emitter};
 use crate::state::{Slot, LAUNCH_FIRST_GROUP, LAUNCH_GROUP_SGPR, SLOTS};
-use crate::{indented, lowered, DrawError, Lowered, COMPUTE_REGIONS};
+use crate::{indented, lowered, DrawError, Lowered, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST};
 use anaconda_wave::access::DWORD_BITS;
 use anaconda_wave::compute::{launch_exec, GROUP_THREADS, THREAD_VGPR};
 use anaconda_wave::memory::DWORD_BYTES;
@@ -76,8 +76,8 @@ pub const WRITABLE_MEMORY_REGISTERS: [u8; COMPUTE_REGIONS] = {
 /// As [`lower`](crate::lower), for the waves of a compute program, which
 /// are given writable memory (`Wave64::writable`): its stores and atomics
 /// are lowered where the other forms stop at them
-/// (`Wave64::group_refusal`). Its shader ([`Lowered::hlsl`]) binds the
-/// [`COMPUTE_REGIONS`] regions as UAVs; its only other entry is
+/// (`Wave64::group_refusal`). Its shader ([`Lowered::hlsl`]) binds
+/// [`COMPUTE_REGIONS_FIRST`] regions as UAVs; its only other entry is
 /// [`compute_waves`](Lowered::compute_waves). Every store and atomic is
 /// among its [`approximations`](Lowered::approximations): the lanes'
 /// order is the interpreter's choice. Its waves are given
@@ -90,7 +90,24 @@ pub const WRITABLE_MEMORY_REGISTERS: [u8; COMPUTE_REGIONS] = {
 /// ([`shares_group`](Lowered::shares_group)); a program with neither
 /// lowers as it always did.
 pub fn lower_compute(program: &[u32], step_limit: u32) -> Lowered {
-    lowered(compute_emitter(program, false), step_limit)
+    lowered(
+        compute_emitter(program, false, COMPUTE_REGIONS_FIRST),
+        step_limit,
+    )
+}
+
+/// As [`lower_compute`], given [`COMPUTE_REGIONS`] regions: the wide
+/// entry of a program a dispatch of which wants more than
+/// [`COMPUTE_REGIONS_FIRST`] (docs/shader-draw-form.md §12.4 step 46). Its
+/// regions after the third are bound at the later
+/// [`WRITABLE_MEMORY_REGISTERS`], their headers follow the third's in the
+/// launch block (`Layout::compute_launch`), and each memory access tests
+/// every region, so it costs about three times the default entry to
+/// compile. It agrees with [`lower_compute`]'s on everything else a
+/// dispatch shares: the stops, the layout, the shape tables and what it
+/// assumes.
+pub fn lower_compute_wide(program: &[u32], step_limit: u32) -> Lowered {
+    lowered(compute_emitter(program, false, COMPUTE_REGIONS), step_limit)
 }
 
 /// As [`lower_compute`], with cases alike in all but their literals
@@ -99,15 +116,20 @@ pub fn lower_compute(program: &[u32], step_limit: u32) -> Lowered {
 /// to, for tests of that form on small programs.
 #[doc(hidden)]
 pub fn lower_compute_shared(program: &[u32], step_limit: u32) -> Lowered {
-    lowered(compute_emitter(program, true), step_limit)
+    lowered(
+        compute_emitter(program, true, COMPUTE_REGIONS_FIRST),
+        step_limit,
+    )
 }
 
-/// An emitter for `program` as a compute program's, sharing functions
-/// whatever its size when `share_always`, its shape tables read from
-/// buffers when large (`crate::STATIC_SHAPE_BYTES`).
-fn compute_emitter(program: &[u32], share_always: bool) -> Emitter<'_> {
+/// An emitter for `program` as a compute program's, given `regions`
+/// memory regions, sharing functions whatever its size when
+/// `share_always`, its shape tables read from buffers when large
+/// (`crate::STATIC_SHAPE_BYTES`).
+fn compute_emitter(program: &[u32], share_always: bool, regions: usize) -> Emitter<'_> {
     let mut emitter = Emitter::new(program, LANES);
     emitter.writable = true;
+    emitter.regions = regions;
     emitter.gather_assumed = Some(anaconda_wave::image::FAR_DEPTH);
     emitter.share_always = share_always;
     emitter.lds_dwords = Some(LDS_ASSUMED_BYTES / DWORD_BYTES as u32);
@@ -116,10 +138,11 @@ fn compute_emitter(program: &[u32], share_always: bool) -> Emitter<'_> {
 }
 
 /// The writable memory regions' declarations, before the program: the
-/// [`COMPUTE_REGIONS`] regions, each at its register
+/// first `regions` regions, each at its register
 /// ([`WRITABLE_MEMORY_REGISTERS`]), their dword readers, as
-/// [`read_memory`](crate::read_memory)'s, the functions that find a
-/// region by its number (`crate::region_functions`), and `memory_store`,
+/// [`READ_MEMORY`](crate::READ_MEMORY)'s, for a wide entry the functions
+/// that find a region by its number (`crate::region_functions`), and
+/// `memory_store`,
 /// which writes a dword where `mem_place` (prelude.hlsl) put it, and
 /// `memory_merge`, which writes some of its bits (a typed store's channel,
 /// store.hlsl). The atomics are the emitter's
@@ -127,11 +150,11 @@ fn compute_emitter(program: &[u32], share_always: bool) -> Emitter<'_> {
 // shortcut: a dword's byte offset is its index times 4 in 32 bits, so a
 // region of 4 GiB or more wraps; such a region is past what a D3D12 view
 // of a buffer reaches today. Split the region when one is seen.
-pub(crate) fn written_memory() -> String {
-    let store = region_branches(false, |buffer| {
+pub(crate) fn written_memory(regions: usize) -> String {
+    let store = region_branches(regions, false, |buffer| {
         format!("{buffer}.Store(place.x * DWORD_BYTES, value);\n")
     });
-    let merge = region_branches(true, |buffer| {
+    let merge = region_branches(regions, true, |buffer| {
         format!(
             "{buffer}.InterlockedAnd(place.x * DWORD_BYTES, ~mask, old);\n\
              {buffer}.InterlockedOr(place.x * DWORD_BYTES, value & mask, old);\n"
@@ -139,7 +162,7 @@ pub(crate) fn written_memory() -> String {
     });
     let mut declarations = String::new();
     let mut loads = String::new();
-    for ((_, buffer), register) in written_regions().zip(WRITABLE_MEMORY_REGISTERS) {
+    for ((_, buffer), register) in written_regions(regions).zip(WRITABLE_MEMORY_REGISTERS) {
         let _ = writeln!(
             declarations,
             "RWByteAddressBuffer {buffer} : register(u{register});"
@@ -149,13 +172,19 @@ pub(crate) fn written_memory() -> String {
             "\nuint {buffer}_load(uint index)\n{{\nreturn {buffer}.Load(index * DWORD_BYTES);\n}}\n"
         );
     }
-    let regions = crate::region_functions(COMPUTE_REGIONS);
+    // At the default count the text is the one entries had before the
+    // wide count (step 46), byte for byte, so the compilers' and drivers'
+    // caches of those entries stay warm.
+    let (which, functions) = match regions {
+        COMPUTE_REGIONS_FIRST => ("three ", String::new()),
+        _ => ("", crate::region_functions(regions)),
+    };
     format!(
         "
 // The memory regions a wave is given.
-static const uint MEMORY_REGIONS = {COMPUTE_REGIONS}u;
-// The dwords of the memory regions, raw, read and written in place.
-{declarations}{loads}{regions}
+static const uint MEMORY_REGIONS = {regions}u;
+// The dwords of the {which}memory regions, raw, read and written in place.
+{declarations}{loads}{functions}
 // Writes `value` to the dword at `place` (mem_place's form); nothing where
 // it names no region.
 void memory_store(uint2 place, uint value)
@@ -184,12 +213,12 @@ memory_store(place, value);
     )
 }
 
-/// One branch for each region a write may name (`emit::written_regions`),
-/// in its order, each running `statement` of its buffer's name; the first is
+/// One branch for each of the first `regions` a write may name
+/// (`emit::written_regions`), in their order, each running `statement` of its buffer's name; the first is
 /// an `else if` when `after_if`, as each other is.
-fn region_branches(after_if: bool, statement: impl Fn(&str) -> String) -> String {
+fn region_branches(regions: usize, after_if: bool, statement: impl Fn(&str) -> String) -> String {
     let mut text = String::new();
-    for (n, (place, buffer)) in written_regions().enumerate() {
+    for (n, (place, buffer)) in written_regions(regions).enumerate() {
         let other = if n == 0 && !after_if { "" } else { "else " };
         text += &format!(
             "{other}if (place.y == {place})\n{{\n{}}}\n",
@@ -269,7 +298,7 @@ impl Lowered {
             }
         }
         text += crate::COMPUTE_STATE;
-        text += &written_memory();
+        text += &written_memory(self.regions);
         let _ = writeln!(
             text,
             "RWStructuredBuffer<uint> stops : register(u{COMPUTE_STOPS});"

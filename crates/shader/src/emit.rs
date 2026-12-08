@@ -36,7 +36,7 @@ use crate::state::{
     EXPORTS_DONE, LAUNCH_BUFFER, LAUNCH_BUFFER_STRIDE, LAUNCH_BUFFER_VERTICES, M0, PRIM_MASK, SCC,
     VCC,
 };
-use crate::{Cost, COMPUTE_REGIONS};
+use crate::{Cost, COMPUTE_REGIONS_FIRST};
 use anaconda_rdna::table::Field;
 use anaconda_rdna::{
     decode_wave, Encoding, InputMods, Instruction, Modifiers, Operand, Value, Wave,
@@ -140,18 +140,19 @@ pub(crate) fn region_buffer(n: usize) -> String {
     }
 }
 
-/// Each region's place after the third a compute program's waves are
-/// given, and its value, numbered on from [`PLACES`].
-pub(crate) fn later_places() -> impl Iterator<Item = (String, usize)> {
-    (REGION_PLACES.len()..COMPUTE_REGIONS)
+/// Each region's place after the third of the first `regions` a compute
+/// program's waves are given, and its value, numbered on from [`PLACES`]:
+/// none for a default entry (`crate::COMPUTE_REGIONS_FIRST`).
+pub(crate) fn later_places(regions: usize) -> impl Iterator<Item = (String, usize)> {
+    (REGION_PLACES.len()..regions)
         .map(|n| (region_place(n), PLACES.len() + n - REGION_PLACES.len()))
 }
 
-/// Each memory region a write may name, by its place and its buffer, in
-/// the order `mem_place` (prelude.hlsl) gives them: a compute program's
-/// (`compute::written_memory`).
-pub(crate) fn written_regions() -> impl Iterator<Item = (String, String)> {
-    (0..COMPUTE_REGIONS).map(|n| (region_place(n), region_buffer(n)))
+/// Each of the first `regions` memory regions a write may name, by its
+/// place and its buffer, in the order `mem_place` (prelude.hlsl) gives
+/// them: a compute program's (`compute::written_memory`).
+pub(crate) fn written_regions(regions: usize) -> impl Iterator<Item = (String, String)> {
+    (0..regions).map(|n| (region_place(n), region_buffer(n)))
 }
 
 /// The refusals an indexed lane load's descriptor brings, numbered from 1
@@ -479,6 +480,10 @@ pub(crate) struct Emitter<'a> {
     /// Whether the waves are given writable memory (`Wave64::writable`, a
     /// compute program's): stores and atomics are lowered, not stopped.
     pub(crate) writable: bool,
+    /// The memory regions writable waves are given
+    /// (`crate::COMPUTE_REGIONS_FIRST`, or `crate::COMPUTE_REGIONS` for a
+    /// wide entry, §12.4 step 46); the stores and atomics reach each.
+    pub(crate) regions: usize,
     /// The value every texel an image gather reads is assumed to hold, if
     /// the waves are given one (`Wave64::gather_assumed`).
     pub(crate) gather_assumed: Option<u32>,
@@ -529,6 +534,7 @@ impl<'a> Emitter<'a> {
             image_site: None,
             barycentrics: None,
             writable: false,
+            regions: COMPUTE_REGIONS_FIRST,
             gather_assumed: None,
             gathers: false,
             share_always: false,
@@ -549,6 +555,7 @@ impl<'a> Emitter<'a> {
             pixel_quads: self.pixel_quads,
             barycentrics: self.barycentrics,
             writable: self.writable,
+            regions: self.regions,
             gather_assumed: self.gather_assumed,
             share_always: self.share_always,
             lds_dwords: self.lds_dwords,
@@ -1236,7 +1243,7 @@ impl<'a> Emitter<'a> {
         };
         let out = if signed { "signed_old" } else { "old" };
         let mut text = format!("\n{declaration}\n{{\n{old}");
-        for (n, (region, buffer)) in written_regions().enumerate() {
+        for (n, (region, buffer)) in written_regions(self.regions).enumerate() {
             let other = if n == 0 { "" } else { "else " };
             text += &format!(
                 "{other}if (place.y == {region})\n{{\n{buffer}.{method}(place.x * DWORD_BYTES, {value}, {out});\n}}\n"

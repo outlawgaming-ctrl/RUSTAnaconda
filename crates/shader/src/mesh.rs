@@ -139,7 +139,7 @@ impl Lowered {
             let _ = writeln!(text, "static const uint {name} = {value}u;");
         }
         text += crate::COMPUTE_STATE;
-        text += &crate::read_memory();
+        text += crate::READ_MEMORY;
         text += &self.program;
         text += "
 [numthreads(1, 1, 1)]

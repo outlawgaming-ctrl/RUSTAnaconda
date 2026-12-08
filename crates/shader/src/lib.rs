@@ -69,9 +69,9 @@ pub use anaconda_wave::export::ColourFormat;
 pub use anaconda_wave::image::ImageSite;
 pub use anaconda_wave::mesh::GROUP_WAVES;
 pub use compute::{
-    lower_compute, lower_compute_shared, COMPUTE_GROUP_WAVES, COMPUTE_STOPS, LDS_ASSUMED_BYTES,
-    WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER,
-    WRITABLE_MEMORY_REGISTERS,
+    lower_compute, lower_compute_shared, lower_compute_wide, COMPUTE_GROUP_WAVES, COMPUTE_STOPS,
+    LDS_ASSUMED_BYTES, WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER,
+    WRITABLE_MEMORY_REGISTER, WRITABLE_MEMORY_REGISTERS,
 };
 pub use draw::{
     draw_stop_names, fourth_barycentrics, rectangle, triangle, ColourTarget, DrawError, DrawStop,
@@ -224,8 +224,24 @@ const NO_REASON: &str = "(not a reason)";
 /// text a lowered shader and a setup geometry entry share
 /// (docs/shader-draw-form.md §11.5).
 pub(crate) const FLOAT: &str = include_str!("float.hlsl");
-/// The helpers every lowered shader starts with.
-const PRELUDE: &str = concat!(include_str!("float.hlsl"), include_str!("prelude.hlsl"));
+/// The helpers every lowered shader starts with, its memory reads
+/// (`regions.hlsl`) for at most three regions.
+const PRELUDE: &str = concat!(
+    include_str!("float.hlsl"),
+    include_str!("prelude.hlsl"),
+    include_str!("regions.hlsl"),
+    include_str!("prelude_rest.hlsl")
+);
+/// [`PRELUDE`] for a wide compute entry ([`lower_compute_wide`]): its
+/// memory reads loop over every region (`regions_wide.hlsl`). The prelude
+/// is in three files so that [`PRELUDE`] stays the text every other entry
+/// had before the wide count, byte for byte (§12.4 step 46).
+const PRELUDE_WIDE: &str = concat!(
+    include_str!("float.hlsl"),
+    include_str!("prelude.hlsl"),
+    include_str!("regions_wide.hlsl"),
+    include_str!("prelude_rest.hlsl")
+);
 /// Spaces a nested block is indented by.
 const INDENT: usize = 4;
 
@@ -297,6 +313,8 @@ pub struct Lowered {
     image: Option<ImageSite>,
     /// Whether the waves were given writable memory ([`lower_compute`]).
     writable: bool,
+    /// The memory regions the waves are given ([`Lowered::memory_regions`]).
+    regions: usize,
     /// Whether an image gather was lowered with an assumed result.
     depth_assumed: bool,
     /// Whether a scalar load through a descriptor was lowered, which
@@ -517,12 +535,13 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     for (name, value) in PLACES {
         let _ = writeln!(text, "static const uint {name} = {value}u;");
     }
-    for (name, value) in later_places() {
+    for (name, value) in later_places(emitter.regions) {
         let _ = writeln!(text, "static const uint {name} = {value}u;");
     }
     text += &float_constants();
     text += &emit::typed_constants();
-    let mut program = String::from(PRELUDE);
+    let wide = emitter.writable && emitter.regions > COMPUTE_REGIONS_FIRST;
+    let mut program = String::from(if wide { PRELUDE_WIDE } else { PRELUDE });
     if emitter.image_site.is_some() {
         program += &sample::image_text();
     }
@@ -548,7 +567,12 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     }
     program += RUN_END;
 
-    let memory = memory_state(emitter.writable);
+    let regions = if emitter.writable {
+        emitter.regions
+    } else {
+        READ_REGIONS
+    };
+    let memory = memory_state(emitter.writable, regions);
     Lowered {
         hlsl: indented(&(text.clone() + COMPUTE_STATE + &memory + &program + COMPUTE_MAIN)),
         head: text,
@@ -560,6 +584,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         fetches: emitter.fetches,
         image: emitter.image_site,
         writable: emitter.writable,
+        regions,
         depth_assumed: emitter.gathers,
         past_bound_zero: emitter.past_bound_zero,
         lds: emitter.lds,
@@ -572,48 +597,48 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
 }
 
 /// The memory regions' declarations and readers, before the program:
-/// read-only ([`read_memory`]) or, for waves given writable memory,
-/// [`compute::written_memory`].
-fn memory_state(writable: bool) -> String {
+/// read-only ([`READ_MEMORY`]) or, for waves given writable memory,
+/// [`compute::written_memory`] of `regions`.
+fn memory_state(writable: bool, regions: usize) -> String {
     if writable {
-        compute::written_memory()
+        compute::written_memory(regions)
     } else {
-        read_memory()
+        READ_MEMORY.to_string()
     }
 }
 
-/// The regions every entry but a compute program's is given.
+/// The regions every entry but a compute program's is given
+/// ([`READ_MEMORY`]).
 const READ_REGIONS: usize = 2;
 
-/// The two memory regions of every entry but a compute program's,
-/// read-only, their dword readers, and the functions prelude.hlsl's
-/// `mem_dword` finds a region by ([`region_functions`]).
-pub(crate) fn read_memory() -> String {
-    format!(
-        "
+pub(crate) const READ_MEMORY: &str = "
 // The memory regions a wave is given.
-static const uint MEMORY_REGIONS = {READ_REGIONS}u;
+static const uint MEMORY_REGIONS = 2u;
 // The dwords of the first memory region every wave is given.
 StructuredBuffer<uint> memory : register(t0);
 // The dwords of the second region, as `memory`.
 StructuredBuffer<uint> memory1 : register(t3);
 
 uint memory_load(uint index)
-{{
+{
 return memory[index];
-}}
-
-uint memory1_load(uint index)
-{{
-return memory1[index];
-}}
-{}",
-        region_functions(READ_REGIONS)
-    )
 }
 
-/// The functions by which prelude.hlsl's `mem_dword` and `mem_place` take
-/// region `n` of the first `regions`: where its header is in the launch
+uint memory1_load(uint index)
+{
+return memory1[index];
+}
+
+// No third region: mem_dword reads none past MEMORY_REGIONS.
+uint memory2_load(uint index)
+{
+return 0u;
+}
+";
+
+/// The functions by which a wide compute entry's `mem_dword` and
+/// `mem_place` (regions_wide.hlsl) take region `n` of the first
+/// `regions`: where its header is in the launch
 /// block (`state::launch_region`), the place a write to it is given
 /// (`emit::region_place`), and its dword at an index (its buffer's
 /// `_load`). Each is one expression of `n`, which the callers' unrolled
@@ -965,6 +990,15 @@ impl Lowered {
     /// dispatch of such a program counts `Hatch::LdsSizeAssumed`.
     pub fn lds_assumed(&self) -> bool {
         self.lds
+    }
+
+    /// The memory regions the waves are given, each bound as its own
+    /// buffer and given a header in the launch block: 2 for every entry
+    /// but a compute program's, [`COMPUTE_REGIONS_FIRST`] for
+    /// [`lower_compute`]'s and [`COMPUTE_REGIONS`] for
+    /// [`lower_compute_wide`]'s.
+    pub fn memory_regions(&self) -> usize {
+        self.regions
     }
 
     /// Whether the waves of a group share an LDS or wait at a barrier
@@ -1577,18 +1611,22 @@ pub(crate) mod tests {
         )));
         assert!(hlsl.contains("uint2(launch[header], launch[header + 1u])"));
         assert!(hlsl.contains("index < launch[header + 2u]"));
-        assert!(hlsl.contains("region_index(region_header(n - 1u), address)"));
+        assert!(hlsl.contains("region_index(LAUNCH_REGION, address)"));
+        assert!(hlsl.contains("region_index(LAUNCH_REGION1, address)"));
         let at2 = state::LAUNCH_REGION2;
         assert!(hlsl.contains(&format!("static const uint LAUNCH_REGION2 = {at2}u;")));
+        assert!(hlsl.contains(
+            "MEMORY_REGIONS > 2u ? region_index(LAUNCH_REGION2, address) : uint2(0u, 0u)"
+        ));
         assert!(hlsl.contains("static const uint MEMORY_REGIONS = 2u;"));
-        // Two regions: the first's header and reader when n is not 1.
-        assert!(hlsl.contains("return n == 1u ? LAUNCH_REGION1 : LAUNCH_REGION;"));
-        assert!(hlsl.contains("return n == 1u ? memory1_load(n == 1u ? index : 0u) : memory_load(n == 0u ? index : 0u);"));
         assert!(
-            hlsl.contains("value = at.y != 0u ? region_load(n - 1u, at.x) : value;"),
-            "no header in t0 or t3, and the first region last, so it wins"
+            hlsl.contains(
+                "first.y != 0u ? memory_load(first.x) : second.y != 0u ? memory1_load(second.x) : memory2_load(third.x)"
+            ),
+            "no header in t0 or t3, and the first region first"
         );
-        assert!(!hlsl.contains("n == 2u"), "a draw has no third region");
+        // Only a wide compute entry finds a region by its number.
+        assert!(!hlsl.contains("region_load"));
         assert!(hlsl.contains("return memory[index];"));
         assert!(hlsl.contains("return memory1[index];"));
         // The draw entries declare the block once, with the prelude.
