@@ -3486,7 +3486,8 @@ compute, and drawn from what the waves exported.
    text, unchanged, compiles with DXC 1.9 for `cs_6_0` in 283 s at -O3
    and 34 s at -O0; an entry of 100 KB takes under a second with either.
    **The rule:** an entry whose HLSL is at least
-   `ANACONDA_DXC_LEAST_BYTES` (1 MiB by default; 0 none, 1 every entry)
+   `ANACONDA_DXC_LEAST_BYTES` (1 MiB by default, 512 KiB since step 37;
+   0 none, 1 every entry)
    is compiled by DXC at `-HV 2021 -O0 -Gis` for the 6.0 profile of its stage
    (`cs_6_0`, `vs_6_0`, `ps_6_0`, `gs_6_0`), into DXIL for the same root
    signatures; every other entry by FXC as before. The choice is made in
@@ -3971,3 +3972,45 @@ compute, and drawn from what the waves exported.
     buffer case that must be made). Not run in the game: the next run
     tells whether the refused programs log `host pipeline made`, and the
     measure of the dispatch cost of programs made in both forms.
+37. Built, SDWA on the integer-to-float conversions, the 24-bit multiply
+    and a lower DXC threshold (after a run in which compute programs that
+    use LDS got pipelines and dispatches). **SDWA conversions:** every
+    wave of those programs stopped at `v_cvt_f32_u32_sdwa` with a
+    `src0_sel:WORD_1` select, refused `Modifier("sdwa")`, because SDWA
+    was taken only on lane-wise integer opcodes. `v_cvt_f32_u32` and
+    `v_cvt_f32_i32` read an integer source (LLVM gives their SDWA form
+    `sext`, not abs and neg), so `sdwa::SubDword::of` now takes them too
+    (`sdwa::INTEGER_SOURCE_FLOATS`): the source's byte, word or dword is
+    read zero- or sign-extended, as for an integer opcode, before the
+    conversion, and the float result is placed in the destination's
+    field with its unused bits padded, sign-extended or kept. The
+    lowering reads the field before the float unit's input and places
+    the float unit's value the same way. Every other float opcode with
+    SDWA, a compare, an SDWA clamp or output modifier and a source abs
+    or neg stay refused. **24-bit multiply:** `v_mul_u32_u24` (the low 32
+    bits of the product of the sources' low 24 bits), the next opcode
+    those programs reach that was refused, runs in the interpreter and
+    the lowering. **DXC threshold:** those programs' HLSL is 0.88 to
+    0.92 MB, under the 1 MiB default of `ANACONDA_DXC_LEAST_BYTES`, so
+    FXC got them and did not finish in 600 s; with the threshold at
+    500,000 bytes DXC compiled each in about 5.5 s. The default is now
+    512 KiB (`DXC_LEAST_BYTES`). No switch is added and no hatch: the
+    conversions that round are counted as before.
+
+    Proof: compiled and unit tested (the conversions with a word select,
+    a sign-extended byte select read as unsigned, a signed word, and a
+    word destination over a kept word, worked out by hand, seen failing
+    with the conversions refused SDWA, and an SDWA byte conversion still
+    refused, seen failing with every float opcode taken; the lowered
+    conversion's select and placement in both forms, seen failing
+    without the placement; the 24-bit multiply in both encodings and at
+    its edges, seen failing without its table entry; the threshold and
+    its switch default), and clippy-clean for a Windows target. The new
+    interpreter lines join the differential corpus, so Windows CI runs
+    them on WARP; not run here. Every distinct instruction form of the
+    three programs, assembled apart from the title and checked one by
+    one against the interpreter and the compute lowering, is run or
+    lowered but for the LDS instructions and `s_barrier` in a compute
+    wave (step 35's). Not run in the game: the next run says whether
+    those programs' waves get past the conversion, and which value or
+    instruction stops them next.
