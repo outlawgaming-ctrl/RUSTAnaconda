@@ -1466,7 +1466,7 @@ static COMPUTE_TALLY: Mutex<ComputeTally> = Mutex::new(ComputeTally::new());
 /// a tally is logged instead ([`ComputeTally`]); a dumped program's raw
 /// rows are logged too (plan D). The pipeline returned says too what a
 /// refused dispatch of it may write ([`program_writes`],
-/// docs/shader-draw-form.md §12.4 step 16).
+/// docs/shader-draw-form.md §12.4 step 18).
 fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputePipeline, Vec<String>) {
     first_seen_unlocked(&COMPUTE_FORMS, program, |&program| {
         let entry = compute_entry(code);

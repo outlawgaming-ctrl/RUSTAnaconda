@@ -317,7 +317,7 @@ pub enum Hatch {
     /// read from such a buffer. A buffer a barrier marked counts as no
     /// mark for the bytes of an argument that no writable view read from a
     /// dispatch's root table overlaps (docs/shader-draw-form.md §12.4 step
-    /// 16): nothing shows the title's GPU writes them through a view the
+    /// 18): nothing shows the title's GPU writes them through a view the
     /// host never saw. Removed when a run shows the argument's layout and
     /// GPU-written memory is tracked whole (docs/design.md §5 step 6).
     ComputeIndirectAssumed,
@@ -326,7 +326,7 @@ pub enum Hatch {
     /// (`ANACONDA_PARTIAL_WRITERS`: a group-shared cull pass that writes
     /// only part of what it names) names through a writable view in its
     /// root tables, refused while the buffer was open
-    /// (docs/shader-draw-form.md §12.4 step 16). The buffer is not left
+    /// (docs/shader-draw-form.md §12.4 step 18). The buffer is not left
     /// stale for it: the read goes ahead with the bytes the made work left.
     /// Every other refused writer stales what it names. Counted once per
     /// such read. Removed by the group form, compute replay plan step C8

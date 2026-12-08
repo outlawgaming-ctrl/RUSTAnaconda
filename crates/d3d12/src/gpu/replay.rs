@@ -1365,7 +1365,7 @@ fn index_format(format: IndexFormat) -> DXGI_FORMAT {
 /// call replay never saw), refused as `why` (`None`: made, and a wave of
 /// it stopped), the first time that writer stales it, for its first
 /// writers ([`FirstStalings`]): what still stales an indirect argument's
-/// buffer (docs/shader-draw-form.md §12.4 step 16).
+/// buffer (docs/shader-draw-form.md §12.4 step 18).
 fn log_staling(
     logged: &mut FirstStalings,
     buffer: u64,

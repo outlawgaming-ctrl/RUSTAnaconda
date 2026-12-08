@@ -28,7 +28,7 @@
 //! ([`WantedTables::writers`]): a refused dispatch whose tables were read
 //! may write only the buffers the host's writable records in them overlap
 //! ([`TableRead::writes`]), so replay leaves only those stale
-//! (docs/shader-draw-form.md §12.4 step 16). Each writable record read is
+//! (docs/shader-draw-form.md §12.4 step 18). Each writable record read is
 //! kept in [`WriteTargets`] for the run: an indirect argument no such
 //! view overlaps is read as the CPU's.
 
@@ -189,7 +189,7 @@ impl WriteTargets {
     }
 
     /// An indirect compute dispatch's `argument` as the title's GPU is seen
-    /// to write it (docs/shader-draw-form.md §12.4 step 16): a buffer
+    /// to write it (docs/shader-draw-form.md §12.4 step 18): a buffer
     /// barrier's mark holds only where a writable view read so far
     /// overlaps its three counts; elsewhere it is [`Writer::Unseen`], the
     /// CPU's unless work whose writes are not known stales its buffer
@@ -443,7 +443,7 @@ pub struct WantedTables {
     /// Every other dispatch not after a mark, by command index, with the
     /// compute root tables bound: replay refuses it, and leaves stale only
     /// the buffers its tables' writable views name (docs/shader-draw-form.md
-    /// §12.4 step 16).
+    /// §12.4 step 18).
     pub writers: Vec<(usize, BTreeMap<u32, u64>)>,
 }
 
@@ -465,7 +465,7 @@ pub struct WantedTables {
 ///   are read (compute replay plan C7), so its tables are read too;
 /// - each other dispatch not after a mark: replay refuses it, and what it
 ///   may write is named by its tables (docs/shader-draw-form.md §12.4
-///   step 16).
+///   step 18).
 pub fn wanted_tables(
     recording: &Recording,
     first: &mut FirstDispatches,

@@ -21,7 +21,7 @@
 //! order), is not ordered at all.
 //!
 //! A refused dispatch stales only what it may write ([`Writes`],
-//! docs/shader-draw-form.md §12.4 step 16): the open buffers its root
+//! docs/shader-draw-form.md §12.4 step 18): the open buffers its root
 //! tables' writable views name when its tables were read and its program
 //! reaches no descriptor past them, every open buffer otherwise (a mark,
 //! tables not read, a row kind that reaches the whole view heap). A
@@ -48,7 +48,7 @@ pub enum Writer {
     Copy,
     /// Only buffer barrier records, but no writable view read from a
     /// dispatch's root table overlaps the argument's bytes
-    /// (docs/shader-draw-form.md §12.4 step 16): read as the CPU's
+    /// (docs/shader-draw-form.md §12.4 step 18): read as the CPU's
     /// (`Hatch::ComputeIndirectAssumed`), unless work whose writes are not
     /// known left its buffer stale, which may have written it through a
     /// view the host never read. Then it is read as [`Writer::Barrier`].
@@ -258,7 +258,7 @@ impl Written {
 }
 
 /// What a refused dispatch may have written (docs/shader-draw-form.md
-/// §12.4 step 16).
+/// §12.4 step 18).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Writes {
     /// Not known: it came after a mark, its tables were not read whole, or

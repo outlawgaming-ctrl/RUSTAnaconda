@@ -46,7 +46,7 @@
 //! taken as GPU-written only where a writable view read from a dispatch's
 //! root table so far overlaps its counts; elsewhere it is the CPU's,
 //! counted `Hatch::ComputeIndirectAssumed` when made
-//! (docs/shader-draw-form.md §12.4 step 16). Each argument read from a
+//! (docs/shader-draw-form.md §12.4 step 18). Each argument read from a
 //! buffer a refused group-shared dispatch named while open counts
 //! `Hatch::ComputePartialWriter`.
 //!
@@ -328,7 +328,7 @@ fn find_arguments(recording: &mut Recording) {
 
 /// Takes each indirect compute dispatch's argument in `recording` as
 /// `targets` shows its GPU writes it ([`WriteTargets::compute_argument`],
-/// docs/shader-draw-form.md §12.4 step 16): a barrier's mark only where a
+/// docs/shader-draw-form.md §12.4 step 18): a barrier's mark only where a
 /// writable view read so far overlaps its counts. A mesh dispatch's is
 /// kept as marked: read as the CPU's before its writer's tables were
 /// read, it would draw from bytes the title's GPU writes.
@@ -374,7 +374,7 @@ static ROOT_SIGNATURES_SAID: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 /// plan D). So are those of every other dispatch not after a mark: what a
 /// refused one may write is named by its tables' writable views, each
 /// kept in the write targets for the run (docs/shader-draw-form.md §12.4
-/// step 16). A table read for several dispatches of the execute's list is
+/// step 18). A table read for several dispatches of the execute's list is
 /// read from title memory once.
 fn read_dispatch_tables(recording: &mut Recording) {
     let wanted = {

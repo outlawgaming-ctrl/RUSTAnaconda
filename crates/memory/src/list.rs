@@ -176,12 +176,12 @@ pub struct ComputePipeline {
     /// Whether its compute entry was made, and if not, why.
     pub form: ComputeForm,
     /// What a refused dispatch of it may write (docs/shader-draw-form.md
-    /// §12.4 step 16).
+    /// §12.4 step 18).
     pub writes: ProgramWrites,
 }
 
 /// What a refused dispatch of a compute program may write, by its code
-/// (docs/shader-draw-form.md §12.4 step 16).
+/// (docs/shader-draw-form.md §12.4 step 18).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProgramWrites {
     /// Not known: its rows or its code were not read, a row is a root

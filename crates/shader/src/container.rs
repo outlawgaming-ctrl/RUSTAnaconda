@@ -1261,7 +1261,7 @@ pub fn compute_launch_line(container: &[u8]) -> String {
 /// bytes (`provenance::writes_within_tables`). The slots the rows name
 /// bound nothing: a program loads at its own offsets from the table's
 /// address. What it may write is then named by the writable views the
-/// queue reads in its tables (docs/shader-draw-form.md §12.4 step 16).
+/// queue reads in its tables (docs/shader-draw-form.md §12.4 step 18).
 /// `false` when the container or its rows cannot be read.
 pub fn compute_writes_named(container: &[u8], read_bytes: u64) -> bool {
     let Ok(shader) = read(container) else {

@@ -850,7 +850,7 @@ fn writes_memory(name: &str) -> bool {
 /// through a buffer descriptor loaded whole off one of the launch SGPRs
 /// `tables` (each a descriptor table's address), at a static offset that
 /// ends within the table's first `reach` bytes (docs/shader-draw-form.md
-/// §12.4 step 16): then what the program may write is named by those
+/// §12.4 step 18): then what the program may write is named by those
 /// bytes. `false` for anything the pass cannot follow: an instruction not
 /// decoded, a jump or call to a register, a path behind a call with no
 /// callee linked, a flat, global or scalar write, or a buffer write

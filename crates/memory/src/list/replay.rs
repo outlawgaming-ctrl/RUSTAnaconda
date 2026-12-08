@@ -575,7 +575,7 @@ pub struct Executed {
     /// Indirect arguments read from a buffer a refused dispatch of a
     /// group-shared program named while it was open
     /// (`Hatch::ComputePartialWriter`, docs/shader-draw-form.md §12.4 step
-    /// 16). Kept after a host failure: the read happened.
+    /// 18). Kept after a host failure: the read happened.
     pub partial_writer_reads: u64,
     /// Times the host submitted its work so far and waited for it to run,
     /// so a fresh indirect argument could be read on the CPU
@@ -1309,7 +1309,7 @@ pub trait Host {
     /// or not, by a dispatch of compute `program` (`None`: none bound, or
     /// a list call replay never saw), refused as `why` (`None`: made, and a
     /// wave of it stopped): a host may log every writer that stales a
-    /// buffer (docs/shader-draw-form.md §12.4 step 16).
+    /// buffer (docs/shader-draw-form.md §12.4 step 18).
     fn staled(&mut self, _buffer: u64, _program: Option<usize>, _why: Option<Unresolved>) {}
     /// Reads the three u32 group counts at title address `at`, on the
     /// CPU: when `after_work`, only once the work it made so far has run
@@ -1744,7 +1744,7 @@ fn refuse_dispatch(
 
 /// What the dispatch at command `index` of `recording`, refused as `why`
 /// under the state `bound` holds, may have written
-/// (docs/shader-draw-form.md §12.4 step 16): unknown after a mark, when a
+/// (docs/shader-draw-form.md §12.4 step 18): unknown after a mark, when a
 /// slot it names holds no host record ([`Unresolved::ComputeDescriptor`]),
 /// under no program or one whose writes are not named by its tables
 /// ([`ProgramWrites::Unknown`]), or when a table bound for it was not read

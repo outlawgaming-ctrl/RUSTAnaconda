@@ -354,7 +354,7 @@ fn unordered_made(this: *const Object, words: Words) -> Option<BufferView> {
 /// [`unordered_made`], noted in the write targets by its descriptor: a
 /// descriptor whose last creation was not served holds bytes that do not
 /// name the buffer the title's GPU writes through it
-/// (docs/shader-draw-form.md §12.4 step 16).
+/// (docs/shader-draw-form.md §12.4 step 18).
 fn unordered_noted(this: *const Object, words: Words) -> Option<BufferView> {
     let made = unordered_made(this, words);
     // A null handle names no descriptor a table can hold.
