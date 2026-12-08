@@ -3821,3 +3821,67 @@ compute, and drawn from what the waves exported.
     named writes, the whole `MeshIndirectStale by first staler` tally,
     and the write slots and first made dispatch lines of each program
     still logged `(stopped, writes unknown)`.
+
+35. Built, the group-shared form (after the run of step 34). A compute
+    program whose waves share LDS or wait at `s_barrier`, or whose group
+    is more than one wave, was refused `ComputeGroupShared` and its
+    dispatches never made. **Form:** one host thread still runs one
+    guest group (`[numthreads(1, 1, 1)]`), and now runs each of its waves
+    in turn, from barrier to barrier, as the interpreter's
+    `anaconda_wave::group::Group` runs them: each wave still running, in
+    ascending order, runs until it ends, stops or has run a barrier; then
+    the waves at a barrier go on, until none is left running. A wave that
+    ended or stopped is not waited for, and the step limit is each
+    wave's own. The group's LDS is a `groupshared` array, private to the
+    guest group with one thread a host group, so no host sync intrinsic
+    is used. One fixed schedule on both sides: the lowered form matches
+    the interpreter bit for bit even for a program that races between
+    barriers. A group of up to four waves (`COMPUTE_GROUP_WAVES`) is
+    made; a larger one is still refused `GroupShared` (a `shortcut:`).
+    **Launch:** wave `w` of a group gets EXEC from the threads left for
+    it and `v0 = 64 * w + lane` (`compute::launch_wave`), under the
+    assumed launch `ComputeLaunchAssumed` already counts; its state is
+    `x * waves + w` in the `waves` buffer, which the host sizes by
+    `waves_a_group`. **LDS instructions:** the seven a group-shared
+    program was seen to use, `ds_write_b32`, `ds_write2_b32`,
+    `ds_write2st64_b32`, `ds_read_b32`, `ds_read2_b32`,
+    `ds_read2st64_b32` and `ds_or_b32` (no return), each lane in
+    ascending order, every lane's places checked first; a read reads
+    every lane before it writes a destination. **Refused by name:** an
+    address not a multiple of 4 (`lds::UNALIGNED`), at or past the LDS
+    size, the sum taken wide (`PAST_SIZE`), a read of a dword no wave of
+    the group wrote (`UNWRITTEN`, from a written bit a dword kept on both
+    sides, so the lowered form refuses it too, where the plan let it read
+    what the host left), a `ds_write2*` with equal offsets
+    (`SAME_OFFSETS`, whatever the wave holds), `gds`, and every other
+    `ds_*` opcode. Outside a group every LDS access and a writable wave's
+    barrier stay refused as before. Two lanes of one write meeting at a
+    dword write in lane order, counted as stores are. **LDS size:** no
+    container field is known, so 32 KiB, the most a D3D compute shader
+    declares, is assumed; each made dispatch of a program that uses its
+    LDS counts `Hatch::LdsSizeAssumed`. **Evidence (L0):** the launch
+    line logs the `PSV0` runtime info past the threads; the stage record
+    and the whole part are in the survey's evidence line. A program with
+    neither LDS nor a barrier in a group of one wave lowers to the same
+    text as before (pinned by digest), so its entries and compiled caches
+    do not change. `ANACONDA_PARTIAL_WRITERS` and
+    `GroupSharedPassSkipped` stay for groups past four waves, deleted in
+    the step after a run shows the hatch at 0.
+
+    Proof: compiled and unit tested (each of the seven forms with its
+    encoding from the disassembly, the read into its own address
+    register, the `st64` scale, each refusal changing nothing, the lane
+    order count, refusals outside a group; group runs of one, two and two
+    and a partial wave, an exchange that fails without its barrier, the
+    flag pattern that reads short without the second barrier, a wave
+    that ends or stops while another waits, the step limit per wave, and
+    memory a wave stores seen by the other after the barrier; the
+    lowering's text, refusals in the interpreter's order, the group entry
+    and the pinned entries; container entries of one to four waves and
+    the refusal past them; replay's and the queue's count), corpus group
+    programs checked on the interpreter, and clippy-clean for a Windows
+    target. The WARP passes of the group programs in both lowerings by
+    FXC and DXC, against `Group::run`, and a two-wave dispatch through
+    the resolver, run only in Windows CI: neither compiled nor run here.
+    Not run in the game: the next run's hatch counts, and whether the
+    desktop driver makes the group entries, say whether the form holds.
