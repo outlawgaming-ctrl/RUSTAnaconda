@@ -354,6 +354,22 @@ const LANEWISE_CASES: &[LanewiseCase] = &[
         None,
     ),
     (
+        ("v_bfrev_b32_e32 v1, v0", &[0x7e027100]),
+        Some([
+            0x28000000, 0x00000001, 0x84000000, 0xffffffff, 0x28000000, 0x00000001, 0x84000000,
+            0xffffffff,
+        ]),
+        None,
+    ),
+    (
+        ("v_bfrev_b32_e32 v1, -2", &[0x7e0270c2]),
+        Some([
+            0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff,
+            0x7fffffff,
+        ]),
+        None,
+    ),
+    (
         ("v_add_nc_u32_e32 v1, v0, v2", &[0x4a020500]),
         Some([
             0x00000012, 0x00000000, 0x80000111, 0xffffffff, 0x00000012, 0x00000000, 0x80000111,
@@ -2973,6 +2989,17 @@ const INTEGER_EDGES: &[(Line, &[EdgeCase])] = &[
             (PERM_HIGH, PERM_LOW, 0x0d0c_0c0d, 0xff00_00ff),
             (PERM_HIGH, PERM_LOW, 0x0007_0401, 0xa27f_c17f),
             (PERM_HIGH, PERM_LOW, 0x1080_0e05, 0xffff_ff90),
+        ],
+    ),
+    (
+        ("v_bfrev_b32_e64 v1, v0", &[0xd5b80001, 0x00000100]),
+        &[
+            (0, 0, 0, 0),
+            (1, 0, 0, 0x8000_0000),
+            (0x8000_0000, 0, 0, 1),
+            (0xffff_ffff, 0, 0, 0xffff_ffff),
+            (0x0001_0000, 0, 0, 0x0000_8000),
+            (0x1234_5678, 0, 0, 0x1e6a_2c48),
         ],
     ),
     (

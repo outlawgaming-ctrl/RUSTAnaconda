@@ -276,6 +276,8 @@ fn pack_halves(a: u32, b: u32) -> u32 {
 pub const LANEWISE: &[(&str, Lanewise)] = &[
     ("v_mov_b32", Lanewise::Value(|a, _| a)),
     ("v_not_b32", Lanewise::Value(|a, _| !a)),
+    // S0 with its 32 bits in reverse order, as `s_brev_b32`.
+    ("v_bfrev_b32", Lanewise::Value(|a, _| a.reverse_bits())),
     ("v_add_nc_u32", Lanewise::Value(u32::wrapping_add)),
     ("v_sub_nc_u32", Lanewise::Value(u32::wrapping_sub)),
     ("v_subrev_nc_u32", Lanewise::Value(|a, b| b.wrapping_sub(a))),
