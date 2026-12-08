@@ -15,6 +15,7 @@ use list::resolve::FetchFacts;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
+use std::sync::{Mutex, TryLockError};
 
 pub mod list;
 
@@ -140,37 +141,68 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
 /// What a host GPU's replay has cost and holds so far in a run, for the
 /// run's measure line (docs/shader-draw-form.md §12.4): each a running
 /// total or read off a small structure, so gathering them walks no large
-/// map.
+/// map. A count behind a lock that was held as the report ran is `None`,
+/// said `busy`: the report at the time limit must end a run whose replay
+/// is stuck, so it never waits on one ([`if_free`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HostCounters {
     /// Host lists closed and submitted early so a dispatch could write a
-    /// region the list's draws read.
-    pub list_splits: u64,
+    /// region the list's draws read; `None` when an execute held the
+    /// replay.
+    pub list_splits: Option<u64>,
     /// Entries queued for the compile workers now.
     pub compile_queue_depth: usize,
     /// The longest an entry waited, or has waited, in that queue.
     pub longest_compile_wait: std::time::Duration,
-    /// Bytes of HLSL held by the keys of the entries compiled or
-    /// compiling, of the made draw pipelines, and of the descriptions
-    /// waiting for their entries.
-    pub compiled_key_bytes: usize,
-    pub made_key_bytes: usize,
-    pub aside_key_bytes: usize,
+    /// The bytes the draw pipelines' keys hold; `None` when a pipeline was
+    /// being made.
+    pub key_bytes: Option<KeyBytes>,
+}
+
+/// The bytes of text the host draw pipelines' keys hold, their entries'
+/// HLSL and their formats: running totals, so the measure line walks no
+/// map.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyBytes {
+    /// The entries compiled or compiling, once each.
+    pub compiled: usize,
+    /// The made pipelines' keys.
+    pub made: usize,
+    /// The keys of descriptions waiting for their entries.
+    pub aside: usize,
 }
 
 impl fmt::Display for HostCounters {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.list_splits {
+            Some(splits) => write!(f, "list splits {splits}, ")?,
+            None => write!(f, "list splits busy, ")?,
+        }
         write!(
             f,
-            "list splits {}, compile queue {} deep, longest compile wait {} ms, \
-             key bytes compiled {} made {} aside {}",
-            self.list_splits,
+            "compile queue {} deep, longest compile wait {} ms, key bytes ",
             self.compile_queue_depth,
             self.longest_compile_wait.as_millis(),
-            self.compiled_key_bytes,
-            self.made_key_bytes,
-            self.aside_key_bytes
-        )
+        )?;
+        match self.key_bytes {
+            Some(KeyBytes {
+                compiled,
+                made,
+                aside,
+            }) => write!(f, "compiled {compiled} made {made} aside {aside}"),
+            None => write!(f, "busy"),
+        }
+    }
+}
+
+/// What `read` makes of the value `lock` guards, when no one holds it,
+/// also after a panic poisoned it; `None`, without waiting, when it is
+/// held.
+pub fn if_free<T, R>(lock: &Mutex<T>, read: impl FnOnce(&T) -> R) -> Option<R> {
+    match lock.try_lock() {
+        Ok(held) => Some(read(&held)),
+        Err(TryLockError::Poisoned(poisoned)) => Some(read(&poisoned.into_inner())),
+        Err(TryLockError::WouldBlock) => None,
     }
 }
 
@@ -429,19 +461,43 @@ mod tests {
 
     #[test]
     fn host_counters_read_as_one_measure_fragment() {
-        let counters = HostCounters {
-            list_splits: 4,
+        let mut counters = HostCounters {
+            list_splits: Some(4),
             compile_queue_depth: 12,
             longest_compile_wait: std::time::Duration::from_millis(1500),
-            compiled_key_bytes: 100,
-            made_key_bytes: 60,
-            aside_key_bytes: 7,
+            key_bytes: Some(KeyBytes {
+                compiled: 100,
+                made: 60,
+                aside: 7,
+            }),
         };
         assert_eq!(
             counters.to_string(),
             "list splits 4, compile queue 12 deep, longest compile wait 1500 ms, \
              key bytes compiled 100 made 60 aside 7"
         );
+        counters.list_splits = None;
+        counters.key_bytes = None;
+        assert_eq!(
+            counters.to_string(),
+            "list splits busy, compile queue 12 deep, longest compile wait 1500 ms, \
+             key bytes busy"
+        );
+    }
+
+    #[test]
+    fn a_held_lock_is_not_waited_on() {
+        let lock = Mutex::new(5);
+        let held = lock.lock().unwrap();
+        assert_eq!(if_free(&lock, |n| *n), None, "held: not waited on");
+        drop(held);
+        assert_eq!(if_free(&lock, |n| *n + 1), Some(6));
+        let poisoned = std::panic::catch_unwind(|| {
+            let _held = lock.lock().unwrap();
+            panic!("poisons the lock");
+        });
+        assert!(poisoned.is_err() && lock.is_poisoned());
+        assert_eq!(if_free(&lock, |n| *n), Some(5), "poisoned is still read");
     }
 
     const A: ResourceId = ResourceId(1);

@@ -21,12 +21,13 @@ use crate::options::Opening;
 use anaconda_memory::list::replay::{refuse_all, Executed, Frame};
 use anaconda_memory::list::Recording;
 use anaconda_memory::{
-    AddressMap, Descriptions, DrawPipeline, Freed, GpuMemory, HostCounters, Placement, ResourceId,
+    if_free, AddressMap, Descriptions, DrawPipeline, Freed, GpuMemory, HostCounters, KeyBytes,
+    Placement, ResourceId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12Device, ID3D12Device3, ID3D12Heap, ID3D12Resource, D3D12_RESOURCE_FLAGS,
@@ -532,24 +533,25 @@ impl GpuMemory for TitleHeaps {
     }
 
     fn counters(&self) -> Option<HostCounters> {
-        // The replay lock before the pipelines', as everywhere.
-        let list_splits = self.replay.as_ref().map_or(0, |replayer| {
-            let replayer = replayer.lock().unwrap_or_else(PoisonError::into_inner);
-            replayer.list_splits()
-        });
-        let key_bytes = self.draws.as_ref().map(|draws| {
-            let draws = draws.lock().unwrap_or_else(PoisonError::into_inner);
-            draws.key_bytes()
-        });
-        let key_bytes = key_bytes.unwrap_or_default();
+        // Never waits: an execute holds the replay lock through its fence
+        // waits and a pipeline made at creation holds the draws' through
+        // FXC, and the report at the time limit must end a stuck run.
+        let list_splits = self
+            .replay
+            .as_ref()
+            .map_or(Some(0), |replayer| if_free(replayer, Replayer::list_splits));
+        let key_bytes = self
+            .draws
+            .as_ref()
+            .map_or(Some(KeyBytes::default()), |draws| {
+                if_free(draws, DrawPipelines::key_bytes)
+            });
         let (compile_queue_depth, longest_compile_wait) = compile_queue_counts();
         Some(HostCounters {
             list_splits,
             compile_queue_depth,
             longest_compile_wait,
-            compiled_key_bytes: key_bytes.compiled,
-            made_key_bytes: key_bytes.made,
-            aside_key_bytes: key_bytes.aside,
+            key_bytes,
         })
     }
 

@@ -9,7 +9,7 @@ use super::replay::{Pipeline, WavesPipeline};
 use crate::compile_queue::{reply, try_again, CompileQueue, JobOver, Reply};
 use anaconda_memory::list::replay::Unresolved;
 use anaconda_memory::list::resolve::DrawFacts;
-use anaconda_memory::{Descriptions, DrawPipeline};
+use anaconda_memory::{Descriptions, DrawPipeline, KeyBytes};
 use anaconda_pipeline::launch::StageMap;
 use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
 use anaconda_shader::{
@@ -620,21 +620,9 @@ pub struct DrawPipelines {
     /// Each compute program asked for ([`compute`](DrawPipelines::compute)):
     /// its pipeline, or why it has none, or its entry compiling aside.
     computes: HashMap<usize, Computed>,
-    /// The bytes of HLSL the keys of `compiled`, `made` and the
-    /// descriptions aside hold, kept as they change.
+    /// The bytes of text (HLSL and formats) the keys of `compiled`,
+    /// `made` and the descriptions aside hold, kept as they change.
     key_bytes: KeyBytes,
-}
-
-/// The bytes of HLSL [`DrawPipelines`]' keys hold, for the run's measure
-/// line: running totals, so the line walks no map.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct KeyBytes {
-    /// The entries compiled or compiling, once each.
-    pub compiled: usize,
-    /// The made pipelines' keys.
-    pub made: usize,
-    /// The keys of descriptions waiting for their entries.
-    pub aside: usize,
 }
 
 /// The bytes of text `key` holds: its entries' HLSL and its formats.
@@ -703,7 +691,7 @@ impl DrawPipelines {
         }
     }
 
-    /// The bytes of HLSL their keys hold now.
+    /// The bytes of text (HLSL and formats) their keys hold now.
     pub fn key_bytes(&self) -> KeyBytes {
         self.key_bytes
     }
