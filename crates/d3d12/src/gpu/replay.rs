@@ -771,13 +771,18 @@ struct Pending {
 
 impl Replayer {
     /// A replayer on `gpu`'s queue that asks `resolve` what a recording
-    /// does not name.
-    pub fn new(gpu: Arc<GpuContext>, resolve: Box<dyn Resolve>) -> Result<Replayer, String> {
+    /// does not name, taking work whose writes are not known under the old
+    /// rule when `unknown_stales` (`ANACONDA_UNKNOWN_STALES_ARGUMENTS`).
+    pub fn new(
+        gpu: Arc<GpuContext>,
+        resolve: Box<dyn Resolve>,
+        unknown_stales: bool,
+    ) -> Result<Replayer, String> {
         Ok(Replayer {
             commands: Commands::new(gpu.device(), REPLAY_SLOTS)?,
             event: Event::new()?,
             resolve,
-            stale: Stale::default(),
+            stale: Stale::with_unknown_stales(unknown_stales),
             failed: None,
             gpu,
             logged: HashSet::new(),

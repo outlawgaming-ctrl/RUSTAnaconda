@@ -356,6 +356,20 @@ pub enum Hatch {
     /// `ComputeIndirectAssumed` or `MeshIndirectAssumed`. Removed when
     /// GPU-written memory is tracked whole (docs/design.md §5 step 6).
     IndirectUnseenPastUnknown,
+    /// An indirect argument a writable view read from a dispatch's root
+    /// table reaches, none of whose bytes is stale, read from a buffer that
+    /// work whose writes are not known ran over while it was open
+    /// (docs/shader-draw-form.md §12.4 step 47): a mark, a refused or
+    /// stopped dispatch of unknown writes, or work before the buffer's
+    /// first barrier record. Such work is taken to write only through the
+    /// writable views its own tables showed the queue. It is wrong when
+    /// the argument's producer wrote it through a view no table read
+    /// showed (one refused after a mark): the read then takes what an
+    /// earlier frame left there. `ANACONDA_UNKNOWN_STALES_ARGUMENTS=1`
+    /// refuses such reads instead. Counted once per such read, made or of
+    /// a count of 0. Removed when GPU-written memory is tracked whole
+    /// (docs/design.md §5 step 6).
+    IndirectSeenPastUnknown,
     /// A frame wait (device method 80, op 2) kept a shorter interval than
     /// the one the title set, because `ANACONDA_FRAME_HZ` asked for more
     /// frames a second. Frames may then run ahead of the title's own
@@ -412,7 +426,7 @@ impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 50] = [
+    pub const ALL: [Hatch; 51] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -458,6 +472,7 @@ impl Hatch {
         Hatch::ComputeIndirectAssumed,
         Hatch::ComputePartialWriter,
         Hatch::IndirectUnseenPastUnknown,
+        Hatch::IndirectSeenPastUnknown,
         Hatch::FrameIntervalShortened,
         Hatch::DepthPyramidAssumed,
         Hatch::GroupSharedPassSkipped,

@@ -132,7 +132,8 @@ fn title_gpu(
         false,
     )?)?);
     let device = gpu.device().clone();
-    let heaps = TitleHeaps::with_opening(device, options.title_memory);
+    let heaps = TitleHeaps::with_opening(device, options.title_memory)
+        .with_unknown_stales_arguments(options.unknown_stales_arguments);
     let heaps = if options.draw_pipelines {
         heaps.with_draw_pipelines()
     } else {

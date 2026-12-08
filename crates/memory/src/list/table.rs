@@ -582,6 +582,15 @@ impl TableRead {
         Some(writes)
     }
 
+    /// Every writable view in its slots, each in every buffer marked
+    /// GPU-written it overlaps, whatever slots a program stores through:
+    /// what a dispatch whose writes are not known is taken to write
+    /// (docs/shader-draw-form.md §12.4 step 47). A slot unknown, or past a
+    /// [`SlotMask`]'s bits, shows none.
+    pub fn writes_seen(&self) -> impl Iterator<Item = ViewWrite> + '_ {
+        self.slot_writes.iter().map(|&(_, view)| view)
+    }
+
     /// The writable views among its descriptors, in slot order: none when
     /// they were not read.
     pub fn writable_views(&self) -> impl Iterator<Item = BufferView> + '_ {
@@ -1394,6 +1403,35 @@ mod tests {
         for mask in [SlotMask::NONE, SLOT_1, SLOT_4, ALL_SLOTS] {
             assert_eq!(unread.writes_through(mask), None, "{mask:#x}");
         }
+    }
+
+    #[test]
+    fn writes_seen_lists_every_writable_view_whatever_the_mask() {
+        let mut targets = WriteTargets::default();
+        targets.add_gpu_written(0x10_0000, 0x1000);
+        targets.add_gpu_written(0x20_0000, 0x1000);
+        // Slot 1 over one buffer, slot 2 a title-written V#, slot 4 over
+        // the end of one buffer and the start of the next.
+        let bytes = table_bytes(&[
+            vec![0; DESCRIPTOR_BYTES],
+            record(0x10_0000, 4, true),
+            v_sharp(0x30_0000, 0x10),
+            vec![0; DESCRIPTOR_BYTES],
+            record(0x10_0ff8, 4, true),
+        ]);
+        targets.add_gpu_written(0x10_1000, 0x1000);
+        let read = TableRead::of(0, 0xabc0, Some(&bytes), &targets, false);
+        assert!(read.unknown_slots.contains(2));
+        let seen: Vec<ViewWrite> = read.writes_seen().collect();
+        let expected = record_writes(&[
+            (0x10_0000, 0x10_0000),
+            (0x10_0000, 0x10_0ff8),
+            (0x10_1000, 0x10_0ff8),
+        ]);
+        assert_eq!(Some(seen), expected);
+        // Unread: none.
+        let unread = TableRead::of(0, 0xabc0, None, &targets, false);
+        assert_eq!(unread.writes_seen().count(), 0);
     }
 
     #[test]

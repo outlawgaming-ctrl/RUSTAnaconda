@@ -239,6 +239,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "With ANACONDA_DRAW_RESOLVE, the number of made draws to probe: for the first made draw of each of the first that many descriptions, log one line on its targets (format, size), the blend state its host pipeline sets and, for a draw that samples, the T# base, the host texture it bound and whether a made draw wrote it; then copy five texels (centre and quarters) of each target and of the sampled texture right after the draw and log their raw bytes. Evidence only: what is drawn does not change. 0: off.",
     },
     Switch {
+        name: "ANACONDA_UNKNOWN_STALES_ARGUMENTS",
+        kind: Kind::Compare { delete_in_step: 6 },
+        default: Default::Flag(false),
+        doc: "1: the old rule for indirect arguments past work whose writes are not known (a mark, a refused or stopped dispatch of unknown writes, work before a buffer's first barrier record): an argument a writable view reaches is refused as stale while such work has run over its open buffer. Off (the default), such work is taken to write only through the writable views its own tables showed, and an argument none of whose bytes is stale is read and counted Hatch::IndirectSeenPastUnknown (docs/shader-draw-form.md §12.4 step 47). Kept to compare frames against; deleted in step 6, when GPU-written memory is tracked whole.",
+    },
+    Switch {
         name: "ANACONDA_PARTIAL_WRITERS",
         kind: Kind::Hatch { delete_in_step: 5 },
         default: Default::Text(""),
