@@ -3821,3 +3821,19 @@ compute, and drawn from what the waves exported.
     named writes, the whole `MeshIndirectStale by first staler` tally,
     and the write slots and first made dispatch lines of each program
     still logged `(stopped, writes unknown)`.
+
+36. Built, the DXC optimization level picked by a switch (after the
+    run of step 34). Large compute entries compiled by DXC at
+    `-O0` are refused by the driver at pipeline creation with
+    `E_OUTOFMEMORY` while video and system memory are far from full, and
+    size alone does not decide which: one entry fails where a slightly
+    larger one is made. `ANACONDA_DXC_OPTIMIZE` (default 0, `-O0`) picks
+    `-O1` to `-O3` instead, to test whether the driver makes those
+    pipelines from optimized DXIL. If it does, the default moves; the
+    entries measured take about as long to compile at `-O3` and give
+    about a quarter less DXIL.
+
+    Proof: compiled and unit tested (the flag of each level, a level past
+    the highest, the registered default), and clippy-clean for a Windows
+    target. Not run in the game: the next run, with the switch at 3, gives
+    the count of compute pipelines refused `E_OUTOFMEMORY`.

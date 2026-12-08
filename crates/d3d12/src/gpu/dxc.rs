@@ -8,7 +8,8 @@
 //! [`crate::shader_compiler`].
 
 use crate::shader_compiler::{
-    folders, is_signed, kits_bin, newest_first, DXCOMPILER, DXC_DIR_SWITCH, DXC_LEAST_BYTES, DXIL,
+    dxc_optimization_flag, folders, is_signed, kits_bin, newest_first, DXCOMPILER, DXC_DIR_SWITCH,
+    DXC_LEAST_BYTES, DXC_OPTIMIZE_SWITCH, DXIL,
 };
 use anaconda_switch::Switches;
 use std::path::{Path, PathBuf};
@@ -17,8 +18,8 @@ use windows::core::{s, w, Error, Interface, HSTRING, PCWSTR};
 use windows::Win32::Foundation::FARPROC;
 use windows::Win32::Graphics::Direct3D::Dxc::{
     CLSID_DxcCompiler, DxcBuffer, DxcCreateInstanceProc, IDxcBlob, IDxcBlobUtf8, IDxcCompiler3,
-    IDxcIncludeHandler, IDxcResult, DXC_ARG_IEEE_STRICTNESS, DXC_ARG_OPTIMIZATION_LEVEL0,
-    DXC_CP_UTF8, DXC_OUT_ERRORS, DXC_OUT_OBJECT,
+    IDxcIncludeHandler, IDxcResult, DXC_ARG_IEEE_STRICTNESS, DXC_CP_UTF8, DXC_OUT_ERRORS,
+    DXC_OUT_OBJECT,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
@@ -77,6 +78,17 @@ pub fn least_bytes() -> usize {
         Switches::from_env().map_or(DXC_LEAST_BYTES, |switches| {
             usize::try_from(switches.count(LEAST_BYTES_SWITCH)).unwrap_or(usize::MAX)
         })
+    })
+}
+
+/// DXC's optimization flag (`ANACONDA_DXC_OPTIMIZE`), read once; `-O0`
+/// when the environment does not parse, which the host has already
+/// refused at start.
+fn optimization_flag() -> &'static HSTRING {
+    static FLAG: OnceLock<HSTRING> = OnceLock::new();
+    FLAG.get_or_init(|| {
+        let level = Switches::from_env().map_or(0, |s| s.count(DXC_OPTIMIZE_SWITCH));
+        HSTRING::from(dxc_optimization_flag(level))
     })
 }
 
@@ -150,7 +162,7 @@ impl Dxc {
     }
 
     /// Compiles the `entry` of `hlsl` for the shader model 6 `profile` at
-    /// `-O0` with IEEE strictness and HLSL 2021, into a signed DXIL container; the error
+    /// the `ANACONDA_DXC_OPTIMIZE` level (`-O0` by default) with IEEE strictness and HLSL 2021, into a signed DXIL container; the error
     /// holds the compiler's messages, or says the container is unsigned.
     /// Runs on a thread of its own with a [`DXC_STACK_BYTES`] stack,
     /// joined before it returns.
@@ -190,7 +202,7 @@ impl Dxc {
             // divide guards need, and older defaults differ.
             w!("-HV"),
             w!("2021"),
-            DXC_ARG_OPTIMIZATION_LEVEL0,
+            PCWSTR(optimization_flag().as_ptr()),
             DXC_ARG_IEEE_STRICTNESS,
         ];
         let source = DxcBuffer {

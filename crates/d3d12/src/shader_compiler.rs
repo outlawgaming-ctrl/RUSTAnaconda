@@ -14,6 +14,22 @@ use std::path::{Path, PathBuf};
 /// 3 times larger.
 pub const DXC_LEAST_BYTES: usize = 1 << 20;
 
+/// The switch that picks DXC's optimization level.
+pub const DXC_OPTIMIZE_SWITCH: &str = "ANACONDA_DXC_OPTIMIZE";
+
+/// DXC's optimization flags, by level: `-O0` is the default, the others
+/// are there to test whether the driver builds pipelines from optimized
+/// DXIL that it refuses unoptimized (`E_OUTOFMEMORY` seen on large
+/// compute entries at `-O0`).
+const DXC_OPTIMIZATION_FLAGS: [&str; 4] = ["-O0", "-O1", "-O2", "-O3"];
+
+/// DXC's optimization flag for `level` (`ANACONDA_DXC_OPTIMIZE`); levels
+/// past the highest take the highest.
+pub fn dxc_optimization_flag(level: u64) -> &'static str {
+    let last = DXC_OPTIMIZATION_FLAGS.len() - 1;
+    DXC_OPTIMIZATION_FLAGS[usize::try_from(level).map_or(last, |l| l.min(last))]
+}
+
 /// The switch that names DXC's folder.
 pub const DXC_DIR_SWITCH: &str = "ANACONDA_DXC_DIR";
 
@@ -269,5 +285,16 @@ mod tests {
         container[0] = b'X';
         assert!(is_signed(&container).is_err(), "wrong magic");
         assert!(is_signed(&[]).is_err());
+    }
+    #[test]
+    fn optimization_flag_by_level() {
+        assert_eq!(dxc_optimization_flag(0), "-O0");
+        assert_eq!(dxc_optimization_flag(3), "-O3");
+        assert_eq!(dxc_optimization_flag(9), "-O3");
+        let switch = REGISTRY
+            .iter()
+            .find(|s| s.name == DXC_OPTIMIZE_SWITCH)
+            .expect("registered");
+        assert_eq!(switch.default, Default::Count(0));
     }
 }

@@ -278,7 +278,13 @@ pub const REGISTRY: &[Switch] = &[
         name: "ANACONDA_DXC_LEAST_BYTES",
         kind: Kind::Performance,
         default: Default::Count(1_048_576),
-        doc: "A host entry whose HLSL is at least this many bytes, or whose shape tables are more than FXC's immediate constant buffer takes (docs/shader-draw-form.md §12.4 step 31), compiles with DXC at -O0 (shader model 6.0) instead of FXC, which does not finish on very large entries. 0: none. 1: every entry, to compare the two compilers' frames.",
+        doc: "A host entry whose HLSL is at least this many bytes, or whose shape tables are more than FXC's immediate constant buffer takes (docs/shader-draw-form.md §12.4 step 31), compiles with DXC (shader model 6.0, at the ANACONDA_DXC_OPTIMIZE level) instead of FXC, which does not finish on very large entries. 0: none. 1: every entry, to compare the two compilers' frames.",
+    },
+    Switch {
+        name: "ANACONDA_DXC_OPTIMIZE",
+        kind: Kind::Performance,
+        default: Default::Count(0),
+        doc: "DXC's optimization level for the entries it compiles (docs/shader-draw-form.md §12.4 step 36): 0 is -O0, 1-3 are -O1 to -O3, larger takes -O3. Tests whether the driver builds pipelines from optimized DXIL that it refuses at -O0.",
     },
     Switch {
         name: "ANACONDA_REQUIRE_DXC",
