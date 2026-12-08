@@ -848,17 +848,30 @@ mod tests {
         }
     }
 
-    /// The freshness of an argument a view reaches in `buffer`, with a
-    /// read past work whose writes are not known
-    /// ([`Written::seen_past_unknown`], counted) taken as
-    /// [`Freshness::Stale`]: so one answer holds under both rules for such
-    /// work, which the old rule refuses and the default reads and counts.
+    /// The freshness of an argument a view reaches in `buffer`.
     fn of(written: &Written, buffer: u64) -> Freshness {
+        written.freshness(&argument(buffer, Writer::Barrier))
+    }
+
+    /// [`of`], and whether that argument is read past work whose writes
+    /// are not known ([`Written::seen_past_unknown`], counted).
+    fn past(written: &Written, buffer: u64) -> (Freshness, bool) {
         let argument = argument(buffer, Writer::Barrier);
-        match written.seen_past_unknown(&argument) {
-            true => Freshness::Stale,
-            false => written.freshness(&argument),
-        }
+        (
+            written.freshness(&argument),
+            written.seen_past_unknown(&argument),
+        )
+    }
+
+    /// Each rule for work whose writes are not known, none followed yet,
+    /// with what [`past`] gives for an argument such work ran over, none
+    /// of whose bytes is stale: refused stale under the old rule, read
+    /// and counted under the default.
+    fn rules() -> [(Written, (Freshness, bool)); 2] {
+        [
+            (old_rule(), (Freshness::Stale, false)),
+            (Written::default(), (Freshness::Fresh, true)),
+        ]
     }
 
     /// No buffer followed yet, under the old rule for work whose writes
@@ -923,52 +936,56 @@ mod tests {
 
     #[test]
     fn a_refused_dispatch_leaves_every_open_buffer_stale_until_reopened() {
-        let mut written = Written::default();
-        written.barrier(record(BUFFER, 0, UAV));
-        written.barrier(record(OTHER, 0, INDIRECT));
-        written.made(None, &Writes::Unknown(Vec::new()));
-        written.refused(&Writes::Unknown(Vec::new()), REFUSER);
-        assert_eq!(of(&written, BUFFER), Freshness::Stale);
-        assert_eq!(of(&written, OTHER), Freshness::Fresh, "it was closed");
-        // An unordered access barrier between writes does not reopen it.
-        written.barrier(record(BUFFER, UAV, UAV));
-        written.made(None, &Writes::Unknown(Vec::new()));
-        assert_eq!(of(&written, BUFFER), Freshness::Stale);
-        written.barrier(record(BUFFER, UAV, INDIRECT));
-        assert_eq!(of(&written, BUFFER), Freshness::Stale, "closing keeps it");
-        written.barrier(record(BUFFER, INDIRECT, UAV));
-        assert_eq!(of(&written, BUFFER), Freshness::Fresh, "opened again");
+        for (mut written, unknown) in rules() {
+            written.barrier(record(BUFFER, 0, UAV));
+            written.barrier(record(OTHER, 0, INDIRECT));
+            written.made(None, &Writes::Unknown(Vec::new()));
+            written.refused(&Writes::Unknown(Vec::new()), REFUSER);
+            assert_eq!(past(&written, BUFFER), unknown);
+            let fresh = (Freshness::Fresh, false);
+            assert_eq!(past(&written, OTHER), fresh, "it was closed");
+            // An unordered access barrier between writes does not reopen it.
+            written.barrier(record(BUFFER, UAV, UAV));
+            written.made(None, &Writes::Unknown(Vec::new()));
+            assert_eq!(past(&written, BUFFER), unknown);
+            written.barrier(record(BUFFER, UAV, INDIRECT));
+            assert_eq!(past(&written, BUFFER), unknown, "closing keeps it");
+            written.barrier(record(BUFFER, INDIRECT, UAV));
+            assert_eq!(past(&written, BUFFER), fresh, "opened again");
+        }
     }
 
     #[test]
     fn a_made_dispatch_that_stopped_leaves_the_buffers_open_for_it_stale() {
-        let mut written = Written::default();
-        written.barrier(record(BUFFER, 0, UAV));
-        written.barrier(record(OTHER, 0, UAV));
-        written.made(None, &Writes::Unknown(Vec::new()));
-        written.barrier(record(OTHER, UAV, INDIRECT));
-        written.made(None, &Writes::Unknown(Vec::new()));
-        written.barrier(record(BUFFER, UAV, INDIRECT));
-        assert_eq!(of(&written, BUFFER), Freshness::Fresh, "not read yet");
-        // Only the second stopped: OTHER was closed by then.
-        written.stops_read(&[false, true]);
-        assert_eq!(of(&written, BUFFER), Freshness::Stale);
-        assert_eq!(of(&written, OTHER), Freshness::Fresh);
-        // Read once: a later read reaches no earlier dispatch.
-        written.barrier(record(BUFFER, INDIRECT, UAV));
-        written.stops_read(&[true]);
-        assert_eq!(of(&written, BUFFER), Freshness::Fresh, "opened again");
-        // Opened again after the dispatch ran: its stop is the old
-        // opening's.
-        written.made(None, &Writes::Unknown(Vec::new()));
-        written.barrier(record(BUFFER, UAV, INDIRECT));
-        written.barrier(record(BUFFER, INDIRECT, UAV));
-        written.stops_read(&[true]);
-        assert_eq!(of(&written, BUFFER), Freshness::Fresh);
-        // Stops not given are unknown: taken as stopped.
-        written.made(None, &Writes::Unknown(Vec::new()));
-        written.stops_read(&[]);
-        assert_eq!(of(&written, BUFFER), Freshness::Stale);
+        let fresh = (Freshness::Fresh, false);
+        for (mut written, unknown) in rules() {
+            written.barrier(record(BUFFER, 0, UAV));
+            written.barrier(record(OTHER, 0, UAV));
+            written.made(None, &Writes::Unknown(Vec::new()));
+            written.barrier(record(OTHER, UAV, INDIRECT));
+            written.made(None, &Writes::Unknown(Vec::new()));
+            written.barrier(record(BUFFER, UAV, INDIRECT));
+            assert_eq!(past(&written, BUFFER), fresh, "not read yet");
+            // Only the second stopped: OTHER was closed by then.
+            written.stops_read(&[false, true]);
+            assert_eq!(past(&written, BUFFER), unknown);
+            assert_eq!(past(&written, OTHER), fresh);
+            // Read once: a later read reaches no earlier dispatch.
+            written.barrier(record(BUFFER, INDIRECT, UAV));
+            written.stops_read(&[true]);
+            assert_eq!(past(&written, BUFFER), fresh, "opened again");
+            // Opened again after the dispatch ran: its stop is the old
+            // opening's.
+            written.made(None, &Writes::Unknown(Vec::new()));
+            written.barrier(record(BUFFER, UAV, INDIRECT));
+            written.barrier(record(BUFFER, INDIRECT, UAV));
+            written.stops_read(&[true]);
+            assert_eq!(past(&written, BUFFER), fresh);
+            // Stops not given are unknown: taken as stopped.
+            written.made(None, &Writes::Unknown(Vec::new()));
+            written.stops_read(&[]);
+            assert_eq!(past(&written, BUFFER), unknown);
+        }
     }
 
     #[test]
@@ -1025,12 +1042,13 @@ mod tests {
 
     #[test]
     fn a_buffer_first_seen_open_is_stale() {
-        let mut written = Written::default();
-        written.barrier(record(BUFFER, UAV, INDIRECT));
-        assert_eq!(of(&written, BUFFER), Freshness::Stale);
-        let mut written = Written::default();
-        written.barrier(record(BUFFER, UAV, UAV));
-        assert_eq!(of(&written, BUFFER), Freshness::Stale);
+        for (rule, unknown) in rules() {
+            for after in [INDIRECT, UAV] {
+                let mut written = rule.clone();
+                written.barrier(record(BUFFER, UAV, after));
+                assert_eq!(past(&written, BUFFER), unknown);
+            }
+        }
     }
 
     #[test]
@@ -1068,13 +1086,14 @@ mod tests {
 
     #[test]
     fn a_refused_dispatch_whose_writes_are_unknown_stales_every_open_buffer() {
-        let mut written = Written::default();
-        written.barrier(record(BUFFER, 0, UAV));
-        written.barrier(record(OTHER, 0, UAV));
-        let staled = written.refused(&Writes::Unknown(Vec::new()), REFUSER);
-        assert_eq!(staled, [BUFFER, OTHER]);
-        assert_eq!(of(&written, BUFFER), Freshness::Stale);
-        assert_eq!(of(&written, OTHER), Freshness::Stale);
+        for (mut written, unknown) in rules() {
+            written.barrier(record(BUFFER, 0, UAV));
+            written.barrier(record(OTHER, 0, UAV));
+            let staled = written.refused(&Writes::Unknown(Vec::new()), REFUSER);
+            assert_eq!(staled, [BUFFER, OTHER]);
+            assert_eq!(past(&written, BUFFER), unknown);
+            assert_eq!(past(&written, OTHER), unknown);
+        }
     }
 
     #[test]
@@ -1104,10 +1123,18 @@ mod tests {
         assert_eq!(of(&written, BUFFER), Freshness::Partial);
         written.barrier(record(BUFFER, INDIRECT, UAV));
         assert_eq!(of(&written, BUFFER), Freshness::Fresh);
-        // Stale wins over partial.
+        // Stale wins over partial, under the old rule; the default reads
+        // it partial, past the unknown work.
         written.refused(&Writes::Partly(vec![BUFFER]), REFUSER);
-        written.refused(&Writes::Unknown(Vec::new()), REFUSER);
-        assert_eq!(of(&written, BUFFER), Freshness::Stale);
+        let mut old = written.clone();
+        old.unknown_stales = true;
+        for (mut written, read) in [
+            (old, (Freshness::Stale, false)),
+            (written, (Freshness::Partial, true)),
+        ] {
+            written.refused(&Writes::Unknown(Vec::new()), REFUSER);
+            assert_eq!(past(&written, BUFFER), read);
+        }
         // Named while closed: nothing.
         let mut closed = Written::default();
         closed.barrier(record(BUFFER, 0, INDIRECT));
@@ -1161,7 +1188,8 @@ mod tests {
         // A made dispatch whose wave stopped is work not known too.
         written.made(Some(7), &Writes::Unknown(Vec::new()));
         assert_eq!(written.stops_read(&[true]), [(BUFFER, (Some(7), UNKNOWN))]);
-        assert_eq!(of(&written, BUFFER), Freshness::Stale);
+        // Read past and counted under the default rule.
+        assert_eq!(past(&written, BUFFER), (Freshness::Fresh, true));
         assert_eq!(unseen(&written), Freshness::Cpu);
         assert!(risked(&written));
         // Seen open before its first record, and partly written: the same.
@@ -1277,51 +1305,53 @@ mod tests {
 
     #[test]
     fn a_second_unknown_refusal_visits_no_buffer_and_changes_nothing() {
-        let mut written = Written::default();
-        written.barrier(record(BUFFER, 0, UAV));
-        written.barrier(record(OTHER, 0, UAV));
-        assert_eq!(
-            written.refused(&Writes::Unknown(Vec::new()), REFUSER),
-            [BUFFER, OTHER]
-        );
-        let after_first = written.clone();
-        assert!(written
-            .refused(&Writes::Unknown(Vec::new()), REFUSER)
-            .is_empty());
-        assert_eq!(
-            written.buffers, after_first.buffers,
-            "marking again changes nothing"
-        );
-        assert_eq!(of(&written, BUFFER), Freshness::Stale);
-        assert_eq!(of(&written, OTHER), Freshness::Stale);
+        for (mut written, unknown) in rules() {
+            written.barrier(record(BUFFER, 0, UAV));
+            written.barrier(record(OTHER, 0, UAV));
+            assert_eq!(
+                written.refused(&Writes::Unknown(Vec::new()), REFUSER),
+                [BUFFER, OTHER]
+            );
+            let after_first = written.clone();
+            assert!(written
+                .refused(&Writes::Unknown(Vec::new()), REFUSER)
+                .is_empty());
+            assert_eq!(
+                written.buffers, after_first.buffers,
+                "marking again changes nothing"
+            );
+            assert_eq!(past(&written, BUFFER), unknown);
+            assert_eq!(past(&written, OTHER), unknown);
+        }
     }
 
     #[test]
     fn a_reopened_buffer_is_staled_again_by_the_next_unknown_refusal() {
-        let mut written = Written::default();
-        written.barrier(record(BUFFER, 0, UAV));
-        written.barrier(record(OTHER, 0, UAV));
-        written.refused(&Writes::Unknown(Vec::new()), REFUSER);
-        // Closed and opened again: fresh, and visited again.
-        written.barrier(record(BUFFER, UAV, INDIRECT));
-        assert!(
-            written
+        for (mut written, unknown) in rules() {
+            written.barrier(record(BUFFER, 0, UAV));
+            written.barrier(record(OTHER, 0, UAV));
+            written.refused(&Writes::Unknown(Vec::new()), REFUSER);
+            // Closed and opened again: fresh, and visited again.
+            written.barrier(record(BUFFER, UAV, INDIRECT));
+            assert!(
+                written
+                    .refused(&Writes::Unknown(Vec::new()), REFUSER)
+                    .is_empty(),
+                "closed"
+            );
+            written.barrier(record(BUFFER, INDIRECT, UAV));
+            assert_eq!(past(&written, BUFFER), (Freshness::Fresh, false));
+            assert_eq!(
+                written.refused(&Writes::Unknown(Vec::new()), REFUSER),
+                [BUFFER]
+            );
+            assert_eq!(past(&written, BUFFER), unknown);
+            // An unordered access barrier between writes is no reopening.
+            written.barrier(record(BUFFER, UAV, UAV));
+            assert!(written
                 .refused(&Writes::Unknown(Vec::new()), REFUSER)
-                .is_empty(),
-            "closed"
-        );
-        written.barrier(record(BUFFER, INDIRECT, UAV));
-        assert_eq!(of(&written, BUFFER), Freshness::Fresh);
-        assert_eq!(
-            written.refused(&Writes::Unknown(Vec::new()), REFUSER),
-            [BUFFER]
-        );
-        assert_eq!(of(&written, BUFFER), Freshness::Stale);
-        // An unordered access barrier between writes is no reopening.
-        written.barrier(record(BUFFER, UAV, UAV));
-        assert!(written
-            .refused(&Writes::Unknown(Vec::new()), REFUSER)
-            .is_empty());
+                .is_empty());
+        }
     }
 
     #[test]
@@ -1341,7 +1371,11 @@ mod tests {
         written.barrier(record(BUFFER, INDIRECT, UAV));
         written.made(None, &Writes::Unknown(Vec::new()));
         written.stops_read(&[true]);
-        assert_eq!(of(&written, BUFFER), Freshness::Stale);
+        // The default reads past it, counted; the old rule refuses it.
+        assert_eq!(past(&written, BUFFER), (Freshness::Fresh, true));
+        let mut old = written.clone();
+        old.unknown_stales = true;
+        assert_eq!(past(&old, BUFFER), (Freshness::Stale, false));
         assert!(written
             .refused(&Writes::Unknown(Vec::new()), REFUSER)
             .is_empty());
@@ -1494,13 +1528,13 @@ mod tests {
     fn a_refused_writer_stales_only_the_bytes_its_views_name() {
         let mut written = Written::default();
         written.barrier(record(BUFFER, 0, UAV));
-        let views = vec![view(BUFFER, BUFFER + 0x100, 0x120)];
+        let views = vec![view(BUFFER, BUFFER + 0x100, 0x100)];
         assert_eq!(written.refused(&Writes::Named(views), REFUSER), [BUFFER]);
         let inside = argument_at(BUFFER, BUFFER + 0x1c0);
         assert_eq!(written.freshness(&inside), Freshness::Stale);
         // Elsewhere in the same buffer: fresh, before and after the view.
         assert_eq!(of(&written, BUFFER), Freshness::Fresh);
-        let after = argument_at(BUFFER, BUFFER + 0x220);
+        let after = argument_at(BUFFER, BUFFER + 0x200);
         assert_eq!(written.freshness(&after), Freshness::Fresh);
         assert_eq!(staler(&written, BUFFER), None);
     }

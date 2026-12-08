@@ -195,10 +195,10 @@ mod tests {
     #[test]
     fn the_same_view_refused_again_adds_nothing() {
         let mut stale = StaleBytes::default();
-        stale.insert(0x40, 0x120, FIRST).unwrap();
+        stale.insert(0x40, 0x100, FIRST).unwrap();
         let before = stale.clone();
-        assert_eq!(stale.insert(0x40, 0x120, FIRST), Ok(0));
-        assert_eq!(stale.insert(0x40, 0x120, SECOND), Ok(0));
+        assert_eq!(stale.insert(0x40, 0x100, FIRST), Ok(0));
+        assert_eq!(stale.insert(0x40, 0x100, SECOND), Ok(0));
         assert_eq!(stale, before);
     }
 
