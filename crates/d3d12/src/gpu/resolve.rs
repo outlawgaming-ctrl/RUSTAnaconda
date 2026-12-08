@@ -900,7 +900,6 @@ impl Inner {
         Some((texture, D3D12_RESOURCE_STATES(state as i32)))
     }
 
-    /// `made`'s value, or `None` with its error logged the first time.
     /// [`Unresolved::Arguments`] for `what`, refused by the check `why`,
     /// its line said once for each subject and cause.
     fn arguments_refused(&mut self, what: Subject, why: ArgumentsRefusal) -> Unresolved {
@@ -910,6 +909,7 @@ impl Inner {
         Unresolved::Arguments
     }
 
+    /// `made`'s value, or `None` with its error logged the first time.
     fn logged_ok<T>(&mut self, made: Result<T, String>) -> Option<T> {
         made.map_err(|e| self.log_once(e)).ok()
     }
@@ -1338,7 +1338,7 @@ impl Resolve for DrawResolver {
             .ok_or_else(|| inner.arguments_refused(what, ArgumentsRefusal::WaveCount))?;
         let bytes = compute_waves_bytes(waves, facts.wave_dwords)
             .ok_or_else(|| inner.arguments_refused(what, ArgumentsRefusal::WavesBytes))?;
-        let waves = self.waves(&mut inner, bytes)?;
+        let waves = self.waves(&mut inner, what, bytes)?;
         let mut passes = Vec::new();
         for (first, groups) in compute_passes(groups) {
             let block = compute_pass_launch(&sgprs, regions, first, group_sgpr);
@@ -1757,7 +1757,7 @@ impl DrawResolver {
                 let bytes = waves_bytes(pass, wave_dwords).ok_or_else(|| {
                     inner.arguments_refused(subject, ArgumentsRefusal::WavesBytes)
                 })?;
-                Some(self.waves(&mut inner, bytes)?)
+                Some(self.waves(&mut inner, subject, bytes)?)
             }
             _ => None,
         };
@@ -1840,9 +1840,15 @@ impl DrawResolver {
     }
 
     /// The `waves` buffer, made or grown now to hold `bytes`, a pass of a
-    /// mesh draw or a dispatch, in the unordered access state;
-    /// [`Unresolved::Arguments`] when it cannot be made (logged once).
-    fn waves(&self, inner: &mut Inner, bytes: u64) -> Result<ID3D12Resource, Unresolved> {
+    /// mesh draw or a dispatch, `what`, in the unordered access state;
+    /// [`Unresolved::Arguments`] when it cannot be made, the device's
+    /// error logged once and `what`'s refusal once for each subject.
+    fn waves(
+        &self,
+        inner: &mut Inner,
+        what: Subject,
+        bytes: u64,
+    ) -> Result<ID3D12Resource, Unresolved> {
         if let Some((buffer, held)) = &inner.waves {
             if *held >= bytes {
                 return Ok(buffer.clone());
@@ -1858,7 +1864,9 @@ impl DrawResolver {
             None,
         )
         .map_err(|e| format!("the waves buffer of {bytes} bytes: {e}"));
-        let buffer = inner.logged_ok(made).ok_or(Unresolved::Arguments)?;
+        let buffer = inner
+            .logged_ok(made)
+            .ok_or_else(|| inner.arguments_refused(what, ArgumentsRefusal::WavesBuffer))?;
         if let Some((old, _)) = inner.waves.replace((buffer.clone(), bytes)) {
             inner.retired.push(old);
         }

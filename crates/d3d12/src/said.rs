@@ -125,6 +125,9 @@ pub enum ArgumentsRefusal {
     WaveCount,
     /// The bytes of a pass's wave states past `u64`.
     WavesBytes,
+    /// The waves buffer for a pass's wave states could not be made: the
+    /// device's error is its own line.
+    WavesBuffer,
     /// No room in the launch ring for a pass's launch block.
     LaunchRing,
     /// No room in the stops ring for the stop slots.
@@ -136,6 +139,7 @@ impl fmt::Display for ArgumentsRefusal {
         f.write_str(match self {
             ArgumentsRefusal::WaveCount => "a pass's waves count past 64 bits",
             ArgumentsRefusal::WavesBytes => "a pass's wave states are past 64 bits of bytes",
+            ArgumentsRefusal::WavesBuffer => "the waves buffer could not be made",
             ArgumentsRefusal::LaunchRing => "the launch ring has no room for a pass's block",
             ArgumentsRefusal::StopsRing => "the stops ring has no room for the stop slots",
         })
@@ -275,6 +279,10 @@ mod tests {
             (
                 ArgumentsRefusal::WavesBytes,
                 "a pass's wave states are past 64 bits of bytes",
+            ),
+            (
+                ArgumentsRefusal::WavesBuffer,
+                "the waves buffer could not be made",
             ),
             (
                 ArgumentsRefusal::StopsRing,
