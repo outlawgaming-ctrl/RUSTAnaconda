@@ -374,13 +374,24 @@ pub enum Hatch {
     /// replayed and its image bound to the compute entry
     /// (docs/shader-draw-form.md §12.4 step 24).
     DepthPyramidAssumed,
+    /// A dispatch refused only because its program is group shared (its
+    /// waves share LDS), of a program the owner names in
+    /// `ANACONDA_PARTIAL_WRITERS`, whose writes are not known (its tables
+    /// not read whole, a descriptor the host did not write, the view heap,
+    /// or code writes its tables do not name): taken to have written
+    /// nothing, so it stales no buffer and later readers take the bytes
+    /// the made work left (docs/shader-draw-form.md §12.4 step 28). The
+    /// risk is wrong counts or lists, so missing or extra draws, not a
+    /// fault. Counted once per skipped dispatch. Removed with the switch by
+    /// the group form, compute replay plan step C8 (LDS replay).
+    GroupSharedPassSkipped,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 47] = [
+    pub const ALL: [Hatch; 48] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -428,6 +439,7 @@ impl Hatch {
         Hatch::IndirectUnseenPastUnknown,
         Hatch::FrameIntervalShortened,
         Hatch::DepthPyramidAssumed,
+        Hatch::GroupSharedPassSkipped,
     ];
 
     /// The hatch's position in [`Self::ALL`].

@@ -29,7 +29,11 @@
 //! pass that writes part of what it names) stales nothing: each later
 //! read of a buffer it named while open is [`Freshness::Partial`], counted
 //! `Hatch::ComputePartialWriter` until the group form is replayed (compute
-//! replay plan C8).
+//! replay plan C8). That is [`Writes::Partly`], for a program the owner
+//! named a partial writer whose writes its tables name. One the owner
+//! named whose writes nothing names is [`Writes::Skipped`] (§12.4 step
+//! 28): taken to have written nothing, each such dispatch counted
+//! `Hatch::GroupSharedPassSkipped`.
 
 use super::barrier::{BufferEntry, ACCESS_UNORDERED_ACCESS};
 use super::replay::Unresolved;
@@ -254,6 +258,7 @@ impl Written {
         match writes {
             Writes::Unknown => self.refused_unknown += 1,
             Writes::Named(_) | Writes::Partly(_) => self.refused_named += 1,
+            Writes::Skipped => {}
         }
         match writes {
             Writes::Unknown => self.stale_unknown(),
@@ -266,6 +271,7 @@ impl Written {
                 }
                 Vec::new()
             }
+            Writes::Skipped => Vec::new(),
         }
     }
 
@@ -377,6 +383,11 @@ pub enum Writes {
     /// some of what it names. They are not left stale; each read of one
     /// is [`Freshness::Partial`].
     Partly(Vec<u64>),
+    /// Not known, but its program is group-shared and the owner named it a
+    /// partial writer: taken to have written nothing, so it stales and
+    /// marks nothing (docs/shader-draw-form.md §12.4 step 28). Replay
+    /// counts each such dispatch `Hatch::GroupSharedPassSkipped`.
+    Skipped,
 }
 
 /// How many distinct writers a run each buffer is logged as left stale
@@ -599,6 +610,18 @@ mod tests {
     }
 
     #[test]
+    fn a_skipped_pass_leaves_every_open_buffer_fresh_and_counts_no_refusal() {
+        let mut written = Written::default();
+        written.barrier(record(BUFFER, 0, UAV));
+        written.barrier(record(OTHER, 0, UAV));
+        assert!(written.refused(&Writes::Skipped).is_empty());
+        assert_eq!(of(&written, BUFFER), Freshness::Fresh);
+        assert_eq!(of(&written, OTHER), Freshness::Fresh);
+        let counts = written.counts();
+        assert_eq!((counts.refused_unknown, counts.refused_named), (0, 0));
+    }
+
+    #[test]
     fn a_partial_writer_leaves_its_buffer_read_as_partial_until_reopened() {
         let mut written = Written::default();
         written.barrier(record(BUFFER, 0, UAV));
@@ -767,6 +790,7 @@ mod tests {
                 }
                 Vec::new()
             }
+            Writes::Skipped => Vec::new(),
         };
         whole.retain(|address| {
             let Some(opened) = buffers.get_mut(address) else {
@@ -830,9 +854,10 @@ mod tests {
                     _ => {
                         let named: Vec<u64> =
                             (0..steps.below(3)).map(|_| pick(&mut steps)).collect();
-                        let writes = match steps.below(3) {
+                        let writes = match steps.below(4) {
                             0 => Writes::Unknown,
                             1 => Writes::Named(named),
+                            2 => Writes::Skipped,
                             _ => Writes::Partly(named),
                         };
                         let shown = new.refused(&writes);

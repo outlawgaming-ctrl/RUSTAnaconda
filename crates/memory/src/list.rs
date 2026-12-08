@@ -224,6 +224,12 @@ pub enum ProgramWrites {
     /// it leaves what it names fresh, each later read counted
     /// `Hatch::ComputePartialWriter`.
     Partly,
+    /// Not known, as [`ProgramWrites::Unknown`], but the owner has named it
+    /// a partial writer (`ANACONDA_PARTIAL_WRITERS`): a dispatch of it
+    /// refused only for its group-shared form stales nothing, each counted
+    /// `Hatch::GroupSharedPassSkipped` (docs/shader-draw-form.md §12.4
+    /// step 28).
+    PartlyUnknown,
 }
 
 /// What the api side made of a compute program (compute replay plan C3,

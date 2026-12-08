@@ -78,14 +78,15 @@ pub fn dispatch_tables(bound: &Bound) -> BTreeMap<u32, u64> {
 /// The bound view heap's start, when the queue reads its first records
 /// for a dispatch with the state `bound` holds: its program's launch
 /// names the heap ([`super::ComputePipeline::view_heap`]) and its writes
-/// may be named by them. A program whose writes are not known gets no
+/// may be named by them. A program whose writes are not known (a partial
+/// writer's among them, [`ProgramWrites::PartlyUnknown`]) gets no
 /// heap read: it could name nothing, and the heap's first records are
 /// not records it is shown to use, so their writable views are kept out
 /// of [`WriteTargets`].
 pub fn view_heap_read(bound: &Bound) -> Option<u64> {
-    let names_heap = bound
-        .compute
-        .is_some_and(|c| c.view_heap && c.writes != ProgramWrites::Unknown);
+    let names_heap = bound.compute.is_some_and(|c| {
+        c.view_heap && matches!(c.writes, ProgramWrites::Named | ProgramWrites::Partly)
+    });
     bound.view_heap.filter(|_| names_heap)
 }
 
@@ -1076,6 +1077,8 @@ mod tests {
             direct, // 6: a program that does not name it
             under_writing(ProgramWrites::Unknown, true),
             direct, // 8: its writes cannot be named by the heap's records
+            under_writing(ProgramWrites::PartlyUnknown, true),
+            direct, // 10: nor a partial writer's whose writes are not known
         ]);
         let (first, meshes) = (&mut FirstDispatches::new(), &mut FirstMeshIndirects::new());
         let wanted = wanted_tables(&r, first, meshes);
@@ -1087,7 +1090,8 @@ mod tests {
                 (2, tables.clone()),
                 (4, with_heap.clone()),
                 (6, tables.clone()),
-                (8, tables)
+                (8, tables.clone()),
+                (10, tables)
             ]
         );
         assert_eq!(wanted.logged[0].tables, BTreeMap::from([(0, 0x100)]));

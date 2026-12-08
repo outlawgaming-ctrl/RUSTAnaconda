@@ -6,7 +6,7 @@
 
 use super::blit::{blob_bytes, blob_text};
 use super::replay::{Pipeline, WavesPipeline};
-use crate::compile_queue::{reply, try_again, CompileQueue, JobOver, Reply};
+use crate::compile_queue::{reply, try_again, Class, CompileQueue, JobOver, Reply};
 use anaconda_memory::list::replay::Unresolved;
 use anaconda_memory::list::resolve::DrawFacts;
 use anaconda_memory::{Descriptions, DrawPipeline, KeyBytes};
@@ -894,7 +894,7 @@ impl DrawPipelines {
                     .expect("waited for");
                 return self.compute_from(program, root, code, facts);
             }
-            Computed::Entry(hlsl, facts) => (aside(hlsl, PROFILE).0, facts),
+            Computed::Entry(hlsl, facts) => (aside(hlsl, PROFILE, Class::Compute).0, facts),
             Computed::Aside(done, facts) => (done, facts),
         };
         let code = match done.try_recv() {
@@ -1057,7 +1057,7 @@ impl DrawPipelines {
             match wait {
                 true => Compile::Done(compiled(hlsl, profile)),
                 false => {
-                    let (done, over) = aside(hlsl.to_string(), profile);
+                    let (done, over) = aside(hlsl.to_string(), profile, Class::Draw);
                     Compile::Aside(done, over)
                 }
             }
@@ -1130,9 +1130,9 @@ fn compiled(hlsl: &str, profile: &'static str) -> Code {
 /// A compile worker's job: an entry, its profile, and where its code goes.
 type Job = (String, &'static str, Reply<Code>);
 
-/// The compile workers' queued jobs, shortest entry first, with how many
-/// workers live to take them, and the signal that wakes a worker when one
-/// is queued.
+/// The compile workers' queued jobs, compute entries first, then the
+/// shortest entry, with how many workers live to take them, and the
+/// signal that wakes a worker when one is queued.
 type Jobs = (Mutex<Queued>, Condvar);
 
 /// The queued jobs and the live workers, under one lock: a job is queued
@@ -1144,9 +1144,10 @@ struct Queued {
 
 /// Starts compiling `hlsl` for `profile` on a worker; its code comes on
 /// the receiver, and the job is over once it can be received or the
-/// worker stopped. Workers take the shortest queued entry first, so a
-/// small entry does not wait behind every large one queued before it.
-fn aside(hlsl: String, profile: &'static str) -> (Receiver<Code>, JobOver) {
+/// worker stopped. Workers take compute entries (`class`) first, then the
+/// shortest queued entry, so a small entry does not wait behind every
+/// large one queued before it.
+fn aside(hlsl: String, profile: &'static str, class: Class) -> (Receiver<Code>, JobOver) {
     let jobs = JOBS.get_or_init(|| {
         let queued = Queued {
             jobs: CompileQueue::new(),
@@ -1177,7 +1178,7 @@ fn aside(hlsl: String, profile: &'static str) -> (Receiver<Code>, JobOver) {
     if queue.workers > 0 {
         queue
             .jobs
-            .push(hlsl.len(), (hlsl, profile, done), Instant::now());
+            .push(class, hlsl.len(), (hlsl, profile, done), Instant::now());
         queued.notify_one();
     }
     (code, over)
@@ -1204,7 +1205,8 @@ fn lock_queued(queue: &Mutex<Queued>) -> std::sync::MutexGuard<'_, Queued> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// A compile worker: takes the shortest queued entry, blocking while none
+/// A compile worker: takes the first queued entry (compute first, then
+/// the shortest), blocking while none
 /// is queued, compiles it and sends its code. When it stops (a panic in
 /// the compiler) and was the last, the queued jobs are dropped, so they are
 /// over and their receivers say the worker stopped rather than wait for

@@ -1,7 +1,7 @@
-//! The order the shader compile workers take queued entries in: the
-//! shortest text first, so a small entry is not left behind many large
-//! ones for the whole run, and entries of the same length in the order
-//! they were queued, so the order is the same every run; and how a job's
+//! The order the shader compile workers take queued entries in: compute
+//! entries first ([`Class`]), then the shortest text, so a small entry is
+//! not left behind many large ones for the whole run, and entries of the
+//! same class and length in the order they were queued, so the order is the same every run; and how a job's
 //! answer comes back ([`Reply`]), with whether the job is over
 //! ([`JobOver`]). The queue also says how deep it is and the longest a
 //! job has waited in it, for the run's measure line. Pure logic, tested
@@ -14,10 +14,23 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Queued jobs, each with the length of the text it compiles.
+/// What a queued entry is for, declared in the order the workers take
+/// them. A dispatch refused while its program compiles leaves the buffers
+/// it may write stale, so every later read of them is refused; a draw
+/// refused while its pipeline compiles costs only that draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Class {
+    /// A compute program's entry.
+    Compute,
+    /// A draw pipeline's entry, a mesh pipeline's waves entry included.
+    Draw,
+}
+
+/// Queued jobs, each with its class and the length of the text it
+/// compiles.
 #[derive(Debug)]
 pub struct CompileQueue<J> {
-    /// The jobs, least (shortest, then earliest) on top.
+    /// The jobs, least (compute, then shortest, then earliest) on top.
     queued: BinaryHeap<Reverse<Queued<J>>>,
     /// How many jobs were ever queued: the next job's sequence number.
     pushed: u64,
@@ -28,6 +41,8 @@ pub struct CompileQueue<J> {
 /// One queued job and what orders it.
 #[derive(Debug)]
 struct Queued<J> {
+    /// What the job is for: compute jobs go first.
+    class: Class,
     /// The length of the job's text, in bytes.
     length: usize,
     /// When it was queued, among all jobs: ties go to the earlier.
@@ -39,8 +54,8 @@ struct Queued<J> {
 
 impl<J> Queued<J> {
     /// What the queue orders by.
-    fn rank(&self) -> (usize, u64) {
-        (self.length, self.sequence)
+    fn rank(&self) -> (Class, usize, u64) {
+        (self.class, self.length, self.sequence)
     }
 }
 
@@ -75,11 +90,13 @@ impl<J> CompileQueue<J> {
         }
     }
 
-    /// Queues `job`, whose text is `length` bytes long, at `now`.
-    pub fn push(&mut self, length: usize, job: J, now: Instant) {
+    /// Queues `job`, of `class`, whose text is `length` bytes long, at
+    /// `now`.
+    pub fn push(&mut self, class: Class, length: usize, job: J, now: Instant) {
         let sequence = self.pushed;
         self.pushed += 1;
         self.queued.push(Reverse(Queued {
+            class,
             length,
             sequence,
             queued_at: now,
@@ -87,7 +104,8 @@ impl<J> CompileQueue<J> {
         }));
     }
 
-    /// The shortest queued job, the earliest queued of equal ones, taken
+    /// The first queued compute job, else draw job: the shortest of its
+    /// class, the earliest queued of equal ones, taken
     /// off the queue at `now`; None when it is empty.
     pub fn pop(&mut self, now: Instant) -> Option<J> {
         let Reverse(queued) = self.queued.pop()?;
@@ -193,10 +211,10 @@ mod tests {
     fn a_short_entry_queued_last_is_taken_first() {
         let mut queue = CompileQueue::new();
         let now = Instant::now();
-        queue.push(90_000, "large", now);
-        queue.push(40_000, "middle", now);
-        queue.push(70_000, "larger", now);
-        queue.push(500, "small", now);
+        queue.push(Class::Draw, 90_000, "large", now);
+        queue.push(Class::Draw, 40_000, "middle", now);
+        queue.push(Class::Draw, 70_000, "larger", now);
+        queue.push(Class::Draw, 500, "small", now);
         assert_eq!(drained(&mut queue), ["small", "middle", "larger", "large"]);
         assert_eq!(queue.pop(now), None);
     }
@@ -206,7 +224,7 @@ mod tests {
         let mut queue = CompileQueue::new();
         let now = Instant::now();
         for job in ["first", "second", "third", "fourth"] {
-            queue.push(1000, job, now);
+            queue.push(Class::Draw, 1000, job, now);
         }
         assert_eq!(drained(&mut queue), ["first", "second", "third", "fourth"]);
     }
@@ -215,12 +233,36 @@ mod tests {
     fn an_entry_queued_after_some_were_taken_still_goes_by_its_length() {
         let mut queue = CompileQueue::new();
         let now = Instant::now();
-        queue.push(300, "a", now);
-        queue.push(200, "b", now);
+        queue.push(Class::Draw, 300, "a", now);
+        queue.push(Class::Draw, 200, "b", now);
         assert_eq!(queue.pop(now), Some("b"));
-        queue.push(300, "c", now);
-        queue.push(100, "d", now);
+        queue.push(Class::Draw, 300, "c", now);
+        queue.push(Class::Draw, 100, "d", now);
         assert_eq!(drained(&mut queue), ["d", "a", "c"]);
+    }
+
+    #[test]
+    fn a_compute_entry_is_taken_before_every_draw_entry() {
+        let mut queue = CompileQueue::new();
+        let now = Instant::now();
+        queue.push(Class::Draw, 500, "small draw", now);
+        queue.push(Class::Draw, 40_000, "large draw", now);
+        queue.push(Class::Compute, 90_000, "compute", now);
+        assert_eq!(drained(&mut queue), ["compute", "small draw", "large draw"]);
+    }
+
+    #[test]
+    fn compute_entries_go_shortest_first_among_themselves() {
+        let mut queue = CompileQueue::new();
+        let now = Instant::now();
+        queue.push(Class::Compute, 9000, "large", now);
+        queue.push(Class::Draw, 10, "draw", now);
+        queue.push(Class::Compute, 300, "first small", now);
+        queue.push(Class::Compute, 300, "second small", now);
+        assert_eq!(
+            drained(&mut queue),
+            ["first small", "second small", "large", "draw"]
+        );
     }
 
     #[test]
@@ -251,8 +293,8 @@ mod tests {
         let start = Instant::now();
         let at = |seconds| start + Duration::from_secs(seconds);
         let mut queue = CompileQueue::new();
-        queue.push(900, "large", at(0));
-        queue.push(100, "small", at(2));
+        queue.push(Class::Draw, 900, "large", at(0));
+        queue.push(Class::Draw, 100, "small", at(2));
         assert_eq!(queue.len(), 2);
         assert_eq!(
             queue.longest_wait(at(2)),
@@ -266,7 +308,7 @@ mod tests {
         assert_eq!(queue.pop(at(9)), Some("large"));
         assert!(queue.is_empty());
         // Taken, its wait is kept; a later short one does not lower it.
-        queue.push(10, "tiny", at(20));
+        queue.push(Class::Draw, 10, "tiny", at(20));
         assert_eq!(queue.pop(at(21)), Some("tiny"));
         assert_eq!(queue.longest_wait(at(30)), Duration::from_secs(9));
     }
