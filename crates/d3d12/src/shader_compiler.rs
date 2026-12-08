@@ -11,12 +11,14 @@
 
 use std::path::{Path, PathBuf};
 
-/// The default of `ANACONDA_DXC_LEAST_BYTES`: an entry of at least this
-/// many bytes of HLSL is compiled by DXC. Every entry measured to compile
-/// with FXC is about 15 times smaller. Compute entries of 0.88 to 0.92 MB
-/// never finished under FXC in 600 s, where DXC compiled each in about
-/// 5.5 s, so the threshold sits below them (§12.4 step 37).
-pub const DXC_LEAST_BYTES: usize = 1 << 19;
+/// The default of `ANACONDA_DXC_LEAST_BYTES`: every entry is compiled by
+/// DXC when it is available (§12.4 step 42). FXC takes tens of seconds on
+/// a mid-sized entry and minutes on a large one, where DXC takes seconds;
+/// with FXC on the small entries a few long compiles held the queue, and a
+/// title run made fewer pipelines and fewer frames than with DXC on all.
+/// FXC stays the compiler where DXC is not found, and for every entry
+/// under a larger threshold.
+pub const DXC_LEAST_BYTES: usize = 1;
 
 /// The switch that names DXC's folder.
 pub const DXC_DIR_SWITCH: &str = "ANACONDA_DXC_DIR";
@@ -160,9 +162,10 @@ mod tests {
 
     #[test]
     fn dxc_takes_entries_from_the_threshold_up_and_none_at_0() {
-        assert!(!uses_dxc(DXC_LEAST_BYTES - 1, true, DXC_LEAST_BYTES));
-        assert!(uses_dxc(DXC_LEAST_BYTES, true, DXC_LEAST_BYTES));
-        assert!(uses_dxc(DXC_LEAST_BYTES + 1, true, DXC_LEAST_BYTES));
+        const LEAST: usize = 1 << 19;
+        assert!(!uses_dxc(LEAST - 1, true, LEAST));
+        assert!(uses_dxc(LEAST, true, LEAST));
+        assert!(uses_dxc(LEAST + 1, true, LEAST));
         assert!(!uses_dxc(0, true, 0), "0 sends no entry to DXC");
         assert!(!uses_dxc(usize::MAX, true, 0), "0 sends no entry to DXC");
         assert!(uses_dxc(1, true, 1), "1 sends every entry to DXC");
@@ -170,7 +173,7 @@ mod tests {
 
     #[test]
     fn dxc_takes_a_small_entry_whose_shape_tables_fxc_does_not() {
-        assert!(uses_dxc(1, false, DXC_LEAST_BYTES));
+        assert!(uses_dxc(1, false, 1 << 19));
         assert!(!uses_dxc(1, false, 0), "0 sends no entry to DXC");
     }
 
