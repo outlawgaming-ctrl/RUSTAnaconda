@@ -34,7 +34,7 @@ use anaconda_measure::Hatch;
 use anaconda_memory::list as recorded;
 use anaconda_memory::list::resolve::{FetchFacts, FetchInput};
 use anaconda_memory::list::table::TABLE_READ_BYTES;
-use anaconda_memory::list::PlanChanged;
+use anaconda_memory::list::{MeshGap, PlanChanged};
 use anaconda_memory::{ComputeProgram, Descriptions, DrawPipeline, MeshPipeline};
 use anaconda_native::with_run;
 use anaconda_pipeline::launch::{combined, Launch, LaunchRefusal};
@@ -513,22 +513,24 @@ fn of_read(stage: Stage, address: u64, len: u64, code: Option<Vec<u8>>) -> (Stri
 /// A line per shader of the pipeline stream of `size` bytes at `address`,
 /// or the one line that says why the stream gives no pipeline; when its
 /// draw entries are made, the number of its description and whether the
-/// host carries its state; and whether it is a mesh pipeline: one whose
-/// stream holds the console's primitive shader record (§12), whose
-/// entries are its mesh entry (`anaconda_shader::container::mesh_entry`)
-/// in place of a vertex entry, and the pixel entry linked to it.
+/// host carries its state; and, for a mesh pipeline with no description,
+/// why ([`MeshGap`], §12.4 step 25). A mesh pipeline is one whose stream
+/// holds the console's primitive shader record (§12), whose entries are
+/// its mesh entry (`anaconda_shader::container::mesh_entry`) in place of a
+/// vertex entry, and the pixel entry linked to it; a described one says so
+/// in its description ([`recorded::Pipeline::mesh`]).
 pub(crate) fn of_stream(
     address: u64,
     size: u64,
-) -> (Vec<String>, Option<recorded::Pipeline>, bool) {
+) -> (Vec<String>, Option<recorded::Pipeline>, Option<MeshGap>) {
     let Some(stream) = title_bytes(address, size) else {
-        return (vec!["no readable pipeline stream".to_string()], None, false);
+        return (vec!["no readable pipeline stream".to_string()], None, None);
     };
     let pipeline = match parse(&stream) {
         Ok(pipeline) => pipeline,
         Err(error) => {
             let line = format!("pipeline stream not parsed: {error}");
-            return (vec![line], None, false);
+            return (vec![line], None, None);
         }
     };
     let mut lines = Vec::new();
@@ -584,7 +586,7 @@ pub(crate) fn of_stream(
         Some(primitive) => (Some(primitive), None),
         None => (vertex, layout),
     };
-    let mut bound = None;
+    let (mut bound, mut gap) = (None, None);
     match vertex.zip(pixel) {
         Some((vertex, pixel)) => {
             let (line, described) = of_draw(vertex, pixel, layout.as_ref(), &state, mesh);
@@ -602,11 +604,17 @@ pub(crate) fn of_stream(
                 mesh,
                 depth_unnamed: depth_unnamed(&pipeline),
             });
+            if mesh && bound.is_none() {
+                gap = Some(MeshGap::EntriesRefused);
+            }
         }
-        None if mesh => lines.push(MESH_LINE.to_string()),
+        None if mesh => {
+            lines.push(MESH_LINE.to_string());
+            gap = Some(MeshGap::NoPixelShader);
+        }
         None => {}
     }
-    (lines, bound, mesh)
+    (lines, bound, gap)
 }
 
 /// What a mesh pipeline's draw line starts with.
@@ -1827,7 +1835,7 @@ pub(crate) mod tests {
 
         // A null or empty stream is not read, and one cut short names no
         // code.
-        let unread = (vec!["no readable pipeline stream".to_string()], None, false);
+        let unread = (vec!["no readable pipeline stream".to_string()], None, None);
         assert_eq!(of_stream(0, 8), unread);
         assert_eq!(of_stream(stream_at, 0), unread);
         let (cut, _, _) = of_stream(stream_at, 12);
@@ -1997,8 +2005,8 @@ pub(crate) mod tests {
             .1
             .is_some());
         let stream = as_mesh(described.clone());
-        let (lines, bound, mesh) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
-        assert!(mesh);
+        let (lines, bound, gap) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
+        assert_eq!(gap, Some(MeshGap::EntriesRefused), "its entries failed");
         assert_eq!(bound, None, "no description");
         assert!(
             lines[0].starts_with("Primitive shader of 0x8 bytes"),
@@ -2011,11 +2019,16 @@ pub(crate) mod tests {
         );
         // With no pixel shader it is a mesh pipeline with no entries.
         let alone = shader_record(PRIMITIVE_SHADER, &DESCRIBED_CODE);
-        let (lines, bound, mesh) = of_stream(alone.as_ptr() as u64, alone.len() as u64);
-        assert!(mesh && bound.is_none());
+        let (lines, bound, gap) = of_stream(alone.as_ptr() as u64, alone.len() as u64);
+        assert_eq!(gap, Some(MeshGap::NoPixelShader));
+        assert!(bound.is_none());
         assert_eq!(lines.last().map(String::as_str), Some(MESH_LINE));
-        let (_, _, mesh) = of_stream(described.as_ptr() as u64, described.len() as u64);
-        assert!(!mesh, "a vertex shader's pipeline is not");
+        let (_, _, gap) = of_stream(described.as_ptr() as u64, described.len() as u64);
+        assert_eq!(gap, None, "a vertex shader's pipeline is not a mesh one");
+        // A vertex shader with no pixel shader is no mesh pipeline either.
+        let vertex = shader_record(VERTEX_SHADER, &DESCRIBED_CODE);
+        let (_, bound, gap) = of_stream(vertex.as_ptr() as u64, vertex.len() as u64);
+        assert_eq!((bound, gap), (None, None));
     }
 
     /// Code no other test names, whose mesh entries [`described_mesh`]
@@ -2065,8 +2078,8 @@ pub(crate) mod tests {
     fn a_mesh_pipeline_whose_entries_are_made_is_described_as_mesh() {
         let mut stream = described_mesh();
         stream.extend(state_records(CULL_NONE));
-        let (lines, bound, mesh) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
-        assert!(mesh);
+        let (lines, bound, gap) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
+        assert_eq!(gap, None, "described, so no gap");
         let bound = bound.expect("a description");
         assert!(bound.mesh, "its bind is a mesh pipeline's");
         assert!(
@@ -2096,8 +2109,8 @@ pub(crate) mod tests {
         // The same code as a vertex shader is other entries: not described
         // from the mesh ones.
         let graphics = graphics_stream(&MESH_CODE, FLOAT4, 0);
-        let (_, bound, mesh) = of_stream(graphics.as_ptr() as u64, graphics.len() as u64);
-        assert!(!mesh && bound.is_none(), "{bound:?}");
+        let (_, bound, gap) = of_stream(graphics.as_ptr() as u64, graphics.len() as u64);
+        assert!(gap.is_none() && bound.is_none(), "{bound:?}");
     }
 
     /// The stream's primitive topology type record, as D3D12 numbers it.

@@ -167,6 +167,21 @@ pub struct Pipeline {
     pub depth_unnamed: bool,
 }
 
+/// Why a mesh pipeline has no description ([`Command::MeshPipeline`]), as
+/// its creation found it (docs/shader-draw-form.md §12.4 step 25). Replay
+/// refuses its mesh dispatches by a name for each, so a run tells which
+/// fix would draw them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeshGap {
+    /// Its stream holds the primitive shader record and no pixel shader:
+    /// a depth-only pass. No draw entries were tried.
+    NoPixelShader,
+    /// Its draw entries were refused: no readable code, a target format
+    /// with no export format, a blend the entries cannot make, or the mesh
+    /// or pixel entry not made. Creation logs which, once a pipeline.
+    EntriesRefused,
+}
+
 /// A bound compute pipeline (compute replay plan C3): its program's number,
 /// one for each distinct code, and what the api side made of the program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -499,8 +514,9 @@ pub enum Command {
     /// unbinds the graphics pipeline as [`Command::NoPipeline`] does; a
     /// draw after it and a mesh dispatch after it are refused by name. A
     /// mesh pipeline whose entries were made binds as
-    /// [`Command::Pipeline`], with [`Pipeline::mesh`] set.
-    MeshPipeline,
+    /// [`Command::Pipeline`], with [`Pipeline::mesh`] set. It carries why
+    /// the pipeline has no description.
+    MeshPipeline(MeshGap),
     /// Slot 32 (PC slot 28), `SetDescriptorHeaps(u32 count, *const *heap)`:
     /// the heaps by id, in order, `None` past the count, and the start of
     /// the CBV/SRV/UAV heap among them, its title address, `None` when
@@ -897,6 +913,9 @@ pub struct Bound {
     /// described ([`Pipeline::mesh`]), or one whose entries were not made
     /// ([`Command::MeshPipeline`]), with `pipeline` `None`.
     pub mesh: bool,
+    /// Why the bound mesh pipeline has no description: `Some` after
+    /// [`Command::MeshPipeline`], `None` after every other slot 25 bind.
+    pub mesh_gap: Option<MeshGap>,
     /// The graphics root signature's id, bound by slot 34.
     pub graphics_root_signature: Option<u64>,
     /// The compute root signature's id, bound by slot 33.
@@ -976,12 +995,19 @@ impl Bound {
             // unbinds the other.
             Command::Pipeline(pipeline) => {
                 (self.pipeline, self.mesh) = (Some(pipeline), pipeline.mesh);
+                (self.mesh_gap, self.compute) = (None, None);
+            }
+            Command::NoPipeline => {
+                (self.pipeline, self.mesh, self.mesh_gap) = (None, false, None);
                 self.compute = None;
             }
-            Command::NoPipeline => (self.pipeline, self.mesh, self.compute) = (None, false, None),
-            Command::MeshPipeline => (self.pipeline, self.mesh, self.compute) = (None, true, None),
+            Command::MeshPipeline(gap) => {
+                (self.pipeline, self.mesh, self.mesh_gap) = (None, true, Some(gap));
+                self.compute = None;
+            }
             Command::ComputePipeline(compute) => {
-                (self.pipeline, self.mesh, self.compute) = (None, false, Some(compute))
+                (self.pipeline, self.mesh, self.mesh_gap) = (None, false, None);
+                self.compute = Some(compute);
             }
             Command::DescriptorHeaps { ids, view_heap } => {
                 (self.descriptor_heaps, self.view_heap) = (ids, view_heap)
@@ -1932,7 +1958,7 @@ mod tests {
     #[test]
     fn a_compute_pipeline_unbinds_the_graphics_one_and_the_reverse() {
         let (_, mut bound) = drawable();
-        bound.apply(Command::MeshPipeline);
+        bound.apply(Command::MeshPipeline(MeshGap::NoPixelShader));
         bound.apply(compute(7));
         assert_eq!(bound.compute_program(), Some(7));
         assert!(bound.pipeline.is_none() && !bound.mesh, "graphics unbound");
@@ -1940,7 +1966,10 @@ mod tests {
         bound.apply(Command::Pipeline(PIPELINE));
         assert_eq!(bound.compute_program(), None, "a graphics bind unbinds");
         assert_eq!(draw_refusal(&bound, 0), None);
-        for unbind in [Command::NoPipeline, Command::MeshPipeline] {
+        for unbind in [
+            Command::NoPipeline,
+            Command::MeshPipeline(MeshGap::EntriesRefused),
+        ] {
             bound.apply(compute(8));
             bound.apply(unbind);
             assert_eq!(bound.compute_program(), None, "{unbind:?} unbinds");
@@ -1985,7 +2014,7 @@ mod tests {
         assert_eq!(draw_refusal(&bound, 0), Some(Refusal::NoPipeline));
         bound.apply(Command::Pipeline(PIPELINE));
         assert_eq!(draw_refusal(&bound, 0), None, "a later bind draws");
-        bound.apply(Command::MeshPipeline);
+        bound.apply(Command::MeshPipeline(MeshGap::NoPixelShader));
         assert!(
             bound.mesh && bound.pipeline.is_none(),
             "a mesh bind unbinds"
@@ -2002,6 +2031,30 @@ mod tests {
             bound.mesh && bound.pipeline == Some(mesh),
             "a described mesh pipeline binds as itself"
         );
+    }
+
+    #[test]
+    fn a_mesh_gap_holds_until_the_next_pipeline_bind() {
+        let unbinds = [
+            Command::Pipeline(PIPELINE),
+            Command::Pipeline(Pipeline {
+                mesh: true,
+                ..PIPELINE
+            }),
+            Command::NoPipeline,
+            compute(7),
+        ];
+        for gap in [MeshGap::NoPixelShader, MeshGap::EntriesRefused] {
+            for unbind in unbinds {
+                let mut bound = Bound::default();
+                bound.apply(Command::MeshPipeline(gap));
+                assert_eq!(bound.mesh_gap, Some(gap));
+                bound.apply(Command::Topology(Topology::TriangleList));
+                assert_eq!(bound.mesh_gap, Some(gap), "other state keeps it");
+                bound.apply(unbind);
+                assert_eq!(bound.mesh_gap, None, "{unbind:?} clears it");
+            }
+        }
     }
 
     #[test]

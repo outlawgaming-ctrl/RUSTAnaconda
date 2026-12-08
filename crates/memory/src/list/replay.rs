@@ -52,8 +52,10 @@
 //! binds ([`Bindings`], decoded as a draw's is) and its groups
 //! (docs/shader-draw-form.md §12.4 step 4). It is counted with the draws,
 //! and refused by name under no mesh pipeline ([`Unresolved::MeshNotBound`]),
-//! under one whose entries were not made ([`Unresolved::MeshUndescribed`]),
-//! and with groups in y or z ([`Unresolved::MeshGroups`]). An indirect mesh
+//! under one with no pixel shader ([`Unresolved::MeshNoPixel`]) or whose
+//! entries were refused ([`Unresolved::MeshUndescribed`]), as its bind
+//! carries ([`super::MeshGap`], step 25), and with groups in y or z
+//! ([`Unresolved::MeshGroups`]). An indirect mesh
 //! dispatch (slot 61) is made as a direct one, from the group counts the
 //! host reads in command order where the queue found them
 //! ([`Recording::argument`], [`Host::read_argument`], compute replay plan
@@ -71,7 +73,10 @@
 //! replay does not order ([`Unresolved::MeshIndirectGpuWritten`]) or that
 //! a refused dispatch left stale ([`Unresolved::MeshIndirectStale`]), past
 //! [`super::DISPATCH_GROUPS_MAX`] ([`Unresolved::MeshIndirectRange`]),
-//! then a direct dispatch's reasons. A draw call under a mesh pipeline is
+//! then a direct dispatch's reasons; one refused for its count is counted
+//! again by the pipeline reason it would meet next
+//! ([`Executed::mesh_indirect_pipelines`]), so a run shows what a count
+//! that reads would still refuse. A draw call under a mesh pipeline is
 //! refused ([`Unresolved::MeshPipeline`]). A draw under
 //! the console's rectangle list is handed to the host as a triangle list,
 //! three vertices a rectangle, for a rectangle pipeline's geometry entry to
@@ -126,10 +131,11 @@ use super::indirect::{Argument, Freshness, Writer, Writes, Written, WrittenCount
 use super::table::TableRead;
 use super::target::{bound_targets, Target, TargetKind};
 use super::{
-    draw_refusal, indexed_draw_refusal, u32_at, Bound, Command, ComputeForm, IndexBuffer,
-    PlanChanged, ProgramWrites, Recording, Refusal, RootView, Span, Topology, VertexBuffer,
-    BLEND_FACTOR_BYTES, CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, RECT_BYTES, RENDER_TARGETS_MAX,
-    ROOT_CONSTANTS_MAX, ROOT_CONSTANT_BYTES, VIEWPORTS_MAX, VIEWPORT_BYTES, WORD_BYTES,
+    draw_refusal, indexed_draw_refusal, u32_at, Bound, Command, ComputeForm, IndexBuffer, MeshGap,
+    Pipeline, PlanChanged, ProgramWrites, Recording, Refusal, RootView, Span, Topology,
+    VertexBuffer, BLEND_FACTOR_BYTES, CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, RECT_BYTES,
+    RENDER_TARGETS_MAX, ROOT_CONSTANTS_MAX, ROOT_CONSTANT_BYTES, VIEWPORTS_MAX, VIEWPORT_BYTES,
+    WORD_BYTES,
 };
 use anaconda_pipeline::{TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE};
 use std::collections::BTreeMap;
@@ -341,9 +347,12 @@ pub enum Unresolved {
     /// [`super::DISPATCH_GROUPS_MAX`] in x, y or z: slot 129 serves no
     /// such count, so the bytes are most likely not one.
     MeshIndirectRange,
-    /// A mesh dispatch under a mesh pipeline whose draw entries were not
-    /// made ([`Command::MeshPipeline`]): no pixel shader, or an entry
-    /// refused (logged once a pipeline).
+    /// A mesh dispatch under a mesh pipeline whose stream has no pixel
+    /// shader ([`MeshGap::NoPixelShader`]): a depth-only pass, for which no
+    /// draw entries are made (docs/shader-draw-form.md §12.4 step 25).
+    MeshNoPixel,
+    /// A mesh dispatch under a mesh pipeline whose draw entries were
+    /// refused ([`MeshGap::EntriesRefused`], logged once a pipeline).
     MeshUndescribed,
     /// A draw (slot 12 or 13) while a mesh pipeline is bound: how the
     /// console draws a pipeline whose vertex stage is its primitive shader
@@ -414,6 +423,7 @@ impl Unresolved {
         Unresolved::MeshIndirectGpuWritten,
         Unresolved::MeshIndirectStale,
         Unresolved::MeshIndirectRange,
+        Unresolved::MeshNoPixel,
         Unresolved::MeshUndescribed,
         Unresolved::MeshPipeline,
         Unresolved::MeshNotBound,
@@ -602,6 +612,14 @@ pub struct Executed {
     /// Stop reasons the made draws reached, one for each reason of each
     /// draw (`Hatch::ShaderStopped`).
     pub stops_reached: u64,
+    /// The indirect mesh dispatches refused for their count (in
+    /// [`Self::draws_refused`] as `MeshIndirect*`), by the pipeline reason
+    /// that would refuse them next ([`mesh_pipeline`]): a second view of
+    /// dispatches already counted once, not more refusals. One under a
+    /// described mesh pipeline adds nothing. It says whether a count that
+    /// reads would draw (docs/shader-draw-form.md §12.4 step 25). Kept
+    /// after a host failure: it describes the recorded state.
+    pub mesh_indirect_pipelines: Tally,
 }
 
 impl Executed {
@@ -1231,7 +1249,13 @@ impl MeshIndirectRefused<'_> {
         let bound = Bound::fold(&commands[..self.at.min(commands.len())]);
         let pipeline = match bound.pipeline {
             Some(p) if p.mesh => format!("mesh pipeline description {}", p.description),
-            _ if bound.mesh => "a mesh pipeline not described".to_string(),
+            _ if bound.mesh => format!(
+                "a mesh pipeline not described: {}",
+                match bound.mesh_gap {
+                    Some(MeshGap::NoPixelShader) => "no pixel shader",
+                    Some(MeshGap::EntriesRefused) | None => "entries refused",
+                }
+            ),
             Some(p) => format!("pipeline description {}, not a mesh one", p.description),
             None => "no pipeline".to_string(),
         };
@@ -1528,6 +1552,12 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                         }
                         Err(why) => {
                             executed.draws_refused.add(why);
+                            // A host that failed to read refused it, not its count.
+                            if why != Unresolved::Host {
+                                if let Err(next) = mesh_pipeline(&bound) {
+                                    executed.mesh_indirect_pipelines.add(next);
+                                }
+                            }
                             shown_refusal(why).then_some(why)
                         }
                     };
@@ -2144,13 +2174,26 @@ fn decode_draw(
     })
 }
 
+/// The described mesh pipeline `bound` holds for a mesh dispatch, or why
+/// there is none: no mesh pipeline bound ([`Unresolved::MeshNotBound`]),
+/// one with no pixel shader ([`Unresolved::MeshNoPixel`]) or one whose
+/// entries were refused ([`Unresolved::MeshUndescribed`]).
+fn mesh_pipeline(bound: &Bound) -> Result<Pipeline, Unresolved> {
+    if !bound.mesh {
+        return Err(Unresolved::MeshNotBound);
+    }
+    bound.pipeline.ok_or(match bound.mesh_gap {
+        Some(MeshGap::NoPixelShader) => Unresolved::MeshNoPixel,
+        Some(MeshGap::EntriesRefused) | None => Unresolved::MeshUndescribed,
+    })
+}
+
 /// The mesh draw of a mesh dispatch of `[x, y, z]` groups with the state
 /// `bound` holds in `recording` (docs/shader-draw-form.md §12.4 step 4;
 /// an indirect dispatch's groups are first checked by [`indirect_groups`],
 /// step 6),
-/// or the first reason it cannot be decoded: no mesh pipeline bound
-/// ([`Unresolved::MeshNotBound`]), one whose entries were not made
-/// ([`Unresolved::MeshUndescribed`]), groups in y or z
+/// or the first reason it cannot be decoded: its pipeline's
+/// ([`mesh_pipeline`]), groups in y or z
 /// ([`Unresolved::MeshGroups`]), the state's ([`draw_refusal`], whose
 /// start instance rule does not apply), what it binds
 /// ([`decode_bindings`]), with, where a draw's topology is checked, a
@@ -2161,10 +2204,7 @@ fn decode_mesh(
     bound: &Bound,
     [x, y, z]: [u32; 3],
 ) -> Result<MeshDraw, Unresolved> {
-    if !bound.mesh {
-        return Err(Unresolved::MeshNotBound);
-    }
-    let pipeline = bound.pipeline.ok_or(Unresolved::MeshUndescribed)?;
+    let pipeline = mesh_pipeline(bound)?;
     if (y, z) != (1, 1) {
         return Err(Unresolved::MeshGroups);
     }
@@ -2424,7 +2464,9 @@ mod tests {
         depth_desc, entry, render_target_desc, texture_desc, COLOR_FORMAT, DEPTH_FORMAT,
     };
     use super::super::target::{TargetView, DSV_TEXTURE2D, ENTRY_BYTES};
-    use super::super::{Pipeline, RenderTargets, DISPATCH_GROUPS_MAX, VERTEX_BUFFER_VIEW_BYTES};
+    use super::super::{
+        MeshGap, Pipeline, RenderTargets, DISPATCH_GROUPS_MAX, VERTEX_BUFFER_VIEW_BYTES,
+    };
     use super::*;
     use anaconda_pipeline::launch::{Source, SourceKind, StageMap};
     use anaconda_pipeline::root_signature::Descriptor;
@@ -3923,7 +3965,7 @@ mod tests {
         for unbind in [
             None,
             Some(Command::NoPipeline),
-            Some(Command::MeshPipeline),
+            Some(Command::MeshPipeline(MeshGap::EntriesRefused)),
             Some(pipeline(DESCRIPTION)),
         ] {
             let build = |_: &mut Recording| match unbind {
@@ -4136,7 +4178,14 @@ mod tests {
             buffer: 0xd659c4000,
         };
         let mesh = Command::DispatchMesh { x: 40, y: 1, z: 1 };
-        let mut r = drawn(|_| vec![Command::MeshPipeline, mesh, mesh_indirect, DRAW]);
+        let mut r = drawn(|_| {
+            vec![
+                Command::MeshPipeline(MeshGap::EntriesRefused),
+                mesh,
+                mesh_indirect,
+                DRAW,
+            ]
+        });
         // A graphics bind after the mesh one: its draw is made again.
         r.push(pipeline(DESCRIPTION));
         r.push(DRAW);
@@ -4144,6 +4193,13 @@ mod tests {
         let executed = replay(&[&r], &mut host);
         assert_eq!(executed.draws_refused.of(Unresolved::MeshUndescribed), 1);
         assert_eq!(executed.draws_refused.of(Unresolved::MeshIndirect), 1);
+        assert_eq!(
+            executed
+                .mesh_indirect_pipelines
+                .of(Unresolved::MeshUndescribed),
+            1,
+            "the count refusal hides the pipeline's"
+        );
         assert_eq!(
             executed.draws_refused.of(Unresolved::MeshPipeline),
             2,
@@ -4232,10 +4288,21 @@ mod tests {
             refused(vec![Command::NoPipeline, mesh(4, 1, 1)]),
             Unresolved::MeshNotBound
         );
-        // A mesh pipeline whose entries were not made, over its groups.
+        // A mesh pipeline whose entries were not made, over its groups,
+        // by why.
         assert_eq!(
-            refused(vec![Command::MeshPipeline, mesh(4, 2, 1)]),
+            refused(vec![
+                Command::MeshPipeline(MeshGap::EntriesRefused),
+                mesh(4, 2, 1)
+            ]),
             Unresolved::MeshUndescribed
+        );
+        assert_eq!(
+            refused(vec![
+                Command::MeshPipeline(MeshGap::NoPixelShader),
+                mesh(4, 2, 1)
+            ]),
+            Unresolved::MeshNoPixel
         );
         // Groups in y or z, over the state.
         for (y, z) in [(2, 1), (1, 2)] {
@@ -4369,14 +4436,112 @@ mod tests {
     /// A list that opens [`MESH_BUFFER`] for unordered access, dispatches
     /// once, closes it, and reads its count for a mesh dispatch.
     fn written_then_read() -> Recording {
+        written_then_read_under(mesh_pipeline(DESCRIPTION, TOPOLOGY_TRIANGLE))
+    }
+
+    /// [`written_then_read`] with `bind` in place of its mesh pipeline.
+    fn written_then_read_under(bind: Command) -> Recording {
         let mut r = mesh_bound();
         r.push(compute(4));
         push_buffer_barrier(&mut r, &[access(MESH_BUFFER, 0, 0x10)]);
         r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
         push_buffer_barrier(&mut r, &[access(MESH_BUFFER, 0x10, 0x200)]);
-        r.push(mesh_pipeline(DESCRIPTION, TOPOLOGY_TRIANGLE));
+        r.push(bind);
         push_indirect(&mut r, Some(Writer::Barrier));
         r
+    }
+
+    #[test]
+    fn a_count_refused_indirect_mesh_dispatch_is_counted_again_by_its_pipeline() {
+        let binds = [
+            (mesh_pipeline(DESCRIPTION, TOPOLOGY_TRIANGLE), None),
+            (pipeline(DESCRIPTION), Some(Unresolved::MeshNotBound)),
+            (
+                Command::MeshPipeline(MeshGap::NoPixelShader),
+                Some(Unresolved::MeshNoPixel),
+            ),
+            (
+                Command::MeshPipeline(MeshGap::EntriesRefused),
+                Some(Unresolved::MeshUndescribed),
+            ),
+        ];
+        for (bind, next) in binds {
+            let under = |writer| {
+                let mut r = mesh_bound();
+                r.push(bind);
+                push_indirect(&mut r, writer);
+                r
+            };
+            // The host makes no dispatch, so the writer leaves it stale.
+            let stale = written_then_read_under(bind);
+            let past = [DISPATCH_GROUPS_MAX + 1, 1, 1];
+            for (r, counts, why) in [
+                (under(None), [6, 1, 1], Unresolved::MeshIndirect),
+                (
+                    under(Some(Writer::Copy)),
+                    [6, 1, 1],
+                    Unresolved::MeshIndirectGpuWritten,
+                ),
+                (stale, [6, 1, 1], Unresolved::MeshIndirectStale),
+                (
+                    under(Some(Writer::Cpu)),
+                    past,
+                    Unresolved::MeshIndirectRange,
+                ),
+            ] {
+                let executed = replay(&[&r], &mut holding(counts));
+                assert_eq!(executed.draws_refused.total(), 1, "{bind:?}");
+                assert_eq!(executed.draws_refused.of(why), 1, "{bind:?}");
+                let pipelines = executed.mesh_indirect_pipelines;
+                assert_eq!(pipelines.total(), u64::from(next.is_some()), "{bind:?}");
+                if let Some(next) = next {
+                    assert_eq!(pipelines.of(next), 1, "{bind:?}");
+                }
+                assert_eq!(
+                    executed.host_failed().mesh_indirect_pipelines,
+                    pipelines,
+                    "kept after a host failure"
+                );
+            }
+        }
+        // One refused for a mark is not refused for its count.
+        let mut marked = bound();
+        marked.push(Command::MeshPipeline(MeshGap::NoPixelShader));
+        marked.mark(129);
+        push_indirect(&mut marked, Some(Writer::Copy));
+        let executed = replay(&[&marked], &mut Fake::default());
+        assert_eq!(executed.draws_refused.of(Unresolved::Marked), 1);
+        assert_eq!(executed.mesh_indirect_pipelines.total(), 0);
+        // One whose read the host failed is not refused for its count.
+        let mut unread = mesh_bound();
+        unread.push(Command::MeshPipeline(MeshGap::NoPixelShader));
+        push_indirect(&mut unread, Some(Writer::Cpu));
+        let executed = refuse_all(&[&unread]);
+        assert_eq!(executed.draws_refused.of(Unresolved::Host), 1);
+        assert_eq!(executed.mesh_indirect_pipelines.total(), 0);
+    }
+
+    #[test]
+    fn the_mesh_indirect_line_names_the_mesh_gap() {
+        for (gap, said) in [
+            (MeshGap::NoPixelShader, "no pixel shader"),
+            (MeshGap::EntriesRefused, "entries refused"),
+        ] {
+            let mut r = Recording::new();
+            r.push(Command::MeshPipeline(gap));
+            let line = MeshIndirectRefused {
+                buffer: 0x1000,
+                offset: 0,
+                why: Unresolved::MeshIndirectStale,
+                recording: &r,
+                since: 0,
+                at: 1,
+            }
+            .to_string();
+            let named =
+                format!("refused as MeshIndirectStale; a mesh pipeline not described: {said}, ");
+            assert!(line.contains(&named), "{line}");
+        }
     }
 
     #[test]
@@ -4917,10 +5082,15 @@ mod tests {
         let mut graphics = bound();
         push_indirect(&mut graphics, Some(Writer::Cpu));
         assert_eq!(refused(graphics), Unresolved::MeshNotBound);
-        let mut undescribed = bound();
-        undescribed.push(Command::MeshPipeline);
-        push_indirect(&mut undescribed, Some(Writer::Cpu));
-        assert_eq!(refused(undescribed), Unresolved::MeshUndescribed);
+        for (gap, why) in [
+            (MeshGap::EntriesRefused, Unresolved::MeshUndescribed),
+            (MeshGap::NoPixelShader, Unresolved::MeshNoPixel),
+        ] {
+            let mut undescribed = bound();
+            undescribed.push(Command::MeshPipeline(gap));
+            push_indirect(&mut undescribed, Some(Writer::Cpu));
+            assert_eq!(refused(undescribed), why);
+        }
         // After a mark.
         let mut marked = mesh_bound();
         marked.mark(129);

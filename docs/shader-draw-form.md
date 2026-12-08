@@ -2264,7 +2264,8 @@ compute, and drawn from what the waves exported.
 1. **Record mesh work (built).** A stream with the primitive record is a
    mesh pipeline: it gets no draw entries (its code is not lowered as a
    vertex shader), and its slot 25 bind is recorded as
-   `Command::MeshPipeline`, which unbinds the graphics pipeline. Slot 129
+   `Command::MeshPipeline` (since step 25 with why it has no description,
+   `MeshGap`), which unbinds the graphics pipeline. Slot 129
    records `Command::DispatchMesh`, with slot 14's group count rules, and
    slot 61 with one mesh dispatch argument records
    `Command::DispatchMeshIndirect`. Replay counts both with the draws,
@@ -2322,7 +2323,8 @@ compute, and drawn from what the waves exported.
    Replay decodes `DispatchMesh` into a `MeshDraw` (the draw's bindings,
    shared through `Bindings`, and the group count) and calls `Host::mesh`,
    refusing in order: no described mesh pipeline bound
-   (`MeshNotBound`), undescribed (`MeshUndescribed`), `y` or `z` not 1
+   (`MeshNotBound`), undescribed (since step 25 by why: `MeshNoPixel` for
+   no pixel shader, `MeshUndescribed` for refused entries), `y` or `z` not 1
    (`MeshGroups`), then the draw's own state and binding reasons. An
    indirect dispatch is made as step 6 says; `MeshDispatch` is left for a
    described pipeline the host makes no mesh draw for. On the host,
@@ -3258,3 +3260,36 @@ compute, and drawn from what the waves exported.
    the cull program's entry once the code behind its gathers is lowered,
    and the value-dependent stops before its gathers, which a game run's
    stops table shows.
+25. Built, evidence only: the cause of an undescribed mesh pipeline. A
+   mesh pipeline has no description for one of two causes, both found at
+   its creation (`shaders::of_stream`): its stream holds no pixel shader,
+   so no draw entries are tried, or its draw entries were refused (no
+   readable code, a target format with no export format, a blend the
+   entries cannot make, or the mesh or pixel entry not made; the creation
+   line names which, once a pipeline). The bind carries which
+   (`Command::MeshPipeline(MeshGap)`, kept in `Bound::mesh_gap` until the
+   next pipeline bind), and replay refuses a mesh dispatch under it by
+   name: `MeshNoPixel` for no pixel shader, `MeshUndescribed` for refused
+   entries. Their sum is what `MeshUndescribed` alone counted before. The
+   pipeline checks are one function (`mesh_pipeline`), which an indirect
+   mesh dispatch refused for its count (`MeshIndirect`,
+   `MeshIndirectGpuWritten`, `MeshIndirectStale`, `MeshIndirectRange`)
+   also asks: `Executed::mesh_indirect_pipelines` counts it again by the
+   pipeline reason it would meet next (`MeshNotBound`, `MeshNoPixel`,
+   `MeshUndescribed`; nothing under a described mesh pipeline). That is a
+   second view of dispatches the draws line already counts, not more
+   refusals; the replayer logs its run total as `count-refused indirect
+   mesh dispatches by pipeline refused so far`. The refused indirect line
+   says the gap (`a mesh pipeline not described: no pixel shader` or
+   `...: entries refused`). No dispatch is made that was not made before,
+   and every refused one is still counted `Hatch::DrawDropped`; the next
+   run tells which fix draws the undescribed ones, a depth-only mesh draw
+   or the pixel entry's link.
+
+   Proof: compiled and unit tested (each gap at creation, at the bind and
+   in the fold, seen failing without one bind's clear; each gap refused
+   direct and indirect; each count refusal under each bind counted again
+   by its pipeline, seen failing without the tally; a marked dispatch
+   or one whose read the host failed adds nothing, seen failing without
+   the host check; the line names the gap), and clippy-clean for a Windows
+   target. Not run in the game.

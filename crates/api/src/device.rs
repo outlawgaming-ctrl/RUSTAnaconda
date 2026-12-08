@@ -1221,9 +1221,11 @@ struct Pipeline {
     /// A compute pipeline's program number and form (`shaders::of_compute`),
     /// which its bind records; `None` when its code was not read.
     program: Option<anaconda_memory::list::ComputePipeline>,
-    /// Its stream holds the console's primitive shader record: a mesh
-    /// pipeline, drawn by mesh dispatches (docs/shader-draw-form.md §12).
-    mesh: bool,
+    /// Set when its stream holds the console's primitive shader record (a
+    /// mesh pipeline, drawn by mesh dispatches, docs/shader-draw-form.md
+    /// §12) and it has no description: why not, which its bind records
+    /// (§12.4 step 25). A described mesh pipeline says so in `description`.
+    mesh_gap: Option<anaconda_memory::list::MeshGap>,
 }
 
 /// The console's pipeline-state creation from a description `(desc, 0, 0,
@@ -1250,7 +1252,7 @@ extern "win64" fn create_pipeline_state(
         description: None,
         compute: true,
         program,
-        mesh: false,
+        mesh_gap: None,
     })
 }
 
@@ -1269,7 +1271,7 @@ extern "win64" fn create_pipeline_state_stream(
     let [size, stream] = bytes(desc.cast::<[u8; 16]>()).map_or([0; 2], |b| {
         [0, 8].map(|o| u64::from_le_bytes(b[o..o + 8].try_into().unwrap()))
     });
-    let (lines, description, mesh) = shaders::of_stream(stream, size);
+    let (lines, description, mesh_gap) = shaders::of_stream(stream, size);
     for line in lines {
         eprintln!("[shader] {line}");
     }
@@ -1279,7 +1281,7 @@ extern "win64" fn create_pipeline_state_stream(
         description,
         compute: false,
         program: None,
-        mesh,
+        mesh_gap,
     })
 }
 
