@@ -16,7 +16,7 @@ mod mesh;
 mod resolve;
 
 use crate::corpus;
-use anaconda_d3d12::gpu::blit::{buffer_desc, committed, transition};
+use anaconda_d3d12::gpu::blit::{blob_bytes, buffer_desc, committed, transition};
 use anaconda_d3d12::gpu::event::Event;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
@@ -209,7 +209,8 @@ fn every_writing_program_leaves_each_wave_and_its_memory_as_the_interpreter_does
         // is bound at each, as a root view needs a buffer.
         let no_region = memory_image(&Default::default());
         let images = [image, &no_region, &no_region];
-        let [states, memory, ..] = run_writing(&gpu, &root, &code, before, images, launch, 1, 1);
+        let [states, memory, ..] =
+            run_writing(&gpu, &root, blob_bytes(&code), before, images, launch, 1, 1);
         (states, memory)
     });
 }
@@ -376,12 +377,8 @@ fn compile(hlsl: &str, profile: &str) -> Result<ID3DBlob, String> {
 
 /// Compiled compute `code` as a pipeline, as the run makes a mesh
 /// pipeline's (`anaconda_d3d12::gpu::draw::compute_pipeline`).
-fn pipeline(gpu: &GpuContext, root: &ID3D12RootSignature, code: &ID3DBlob) -> ID3D12PipelineState {
-    // SAFETY: the blob's bytes live as long as it.
-    let bytes = unsafe {
-        std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize())
-    };
-    anaconda_d3d12::gpu::draw::compute_pipeline(gpu.device(), root, bytes).unwrap()
+fn pipeline(gpu: &GpuContext, root: &ID3D12RootSignature, code: &[u8]) -> ID3D12PipelineState {
+    anaconda_d3d12::gpu::draw::compute_pipeline(gpu.device(), root, code).unwrap()
 }
 
 /// Runs a lowered shader's compiled `code` on the `waves` waves of
@@ -401,7 +398,7 @@ fn run(
     waves: usize,
 ) -> Vec<u32> {
     let device = gpu.device();
-    let pipeline = pipeline(gpu, root, code);
+    let pipeline = pipeline(gpu, root, blob_bytes(code));
     let bytes = std::mem::size_of_val(before);
     let all = D3D12_RANGE {
         Begin: 0,
@@ -486,7 +483,7 @@ fn run(
 fn run_writing(
     gpu: &GpuContext,
     root: &ID3D12RootSignature,
-    code: &ID3DBlob,
+    code: &[u8],
     before: &[u32],
     [image, image1, image2]: [&[u32]; 3],
     launch: &[u32],

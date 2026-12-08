@@ -83,6 +83,18 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   checked so a zero or unusable rate (period zero or over an hour) is an
   error instead of a busy loop or an overflow.
 
+## DirectX Shader Compiler (run-time tool only)
+
+- Project: https://github.com/microsoft/DirectXShaderCompiler (DXC:
+  `dxcompiler.dll` and `dxil.dll`, as installed with the user's Windows SDK)
+- Licence: nothing of DXC is copied, linked or shipped, so no licence text
+  is kept.
+- Use: the host loads `dxcompiler.dll` at run time, when present on the
+  user's machine, by full path (`crates/d3d12/src/gpu/dxc.rs`), to compile
+  entries too large for FXC (docs/shader-draw-form.md §12.4 step 30). No
+  DXC source or header is used; the interface definitions are the
+  `windows` crate's.
+
 ## LLVM llvm-mc (tool only)
 
 - Project: https://llvm.org (the LLVM MC assembler and disassembler,
