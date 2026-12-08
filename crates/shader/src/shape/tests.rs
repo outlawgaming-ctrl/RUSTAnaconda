@@ -6,35 +6,10 @@ use std::collections::BTreeMap;
 
 /// `s_endpgm`.
 const ENDPGM: u32 = 0xbf81_0000;
-/// The VOP2 opcode field's shift.
-const VOP2_OP_SHIFT: u32 = 25;
-/// `v_add_f32`'s VOP2 opcode.
-const V_ADD_F32: u32 = 3;
-/// `v_add_nc_u32`'s VOP2 opcode.
-const V_ADD_NC_U32: u32 = 0x25;
-/// The first VGPR as a VOP2 source 0.
-const VGPR_SOURCE: u32 = 256;
-/// The float inline constants 0.5, 1.0, 2.0 and 4.0 as a source 0.
-const FLOAT_CONSTANTS: [u32; 4] = [240, 242, 244, 246];
 
-/// `v_<op> v<dst>, <src0>, v<src1>` in the VOP2 encoding.
-fn vop2(op: u32, dst: u32, src0: u32, src1: u32) -> u32 {
-    op << VOP2_OP_SHIFT | dst << 17 | src1 << 9 | src0
-}
-
-/// A program of `count` float additions and as many integer additions,
-/// each of a register pair of its own among the first 16 VGPRs, then
-/// `s_endpgm`: many cases of one float shape and of one lane shape.
+/// The corpus's program of `count` float and integer additions.
 fn many_instances(count: u32) -> Vec<u32> {
-    let mut program = Vec::new();
-    for i in 0..count {
-        let (dst, src) = (i % 16, (i + 5) % 16);
-        let constant = FLOAT_CONSTANTS[(i % 4) as usize];
-        program.push(vop2(V_ADD_F32, dst, constant, src));
-        program.push(vop2(V_ADD_NC_U32, 16 + dst, VGPR_SOURCE + src, 16 + src));
-    }
-    program.push(ENDPGM);
-    program
+    crate::corpus::compute::many_instances(count, None)
 }
 
 /// The cases `emitter` reaches, by dword, as [`shaped`] takes them.

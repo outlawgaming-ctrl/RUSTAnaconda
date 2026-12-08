@@ -154,6 +154,40 @@ fn the_helper_programs_reach_each_refusal_for_helpers_and_run_whole() {
 }
 
 #[test]
+fn the_many_case_programs_end_or_stop_at_their_refusal_with_tables_by_the_addition() {
+    // What the WARP shape tests (docs/shader-draw-form.md §12.4 step 31)
+    // take as given: each wave runs every addition, then ends or stops at
+    // the refusal, and the shape tables grow with each addition.
+    use anaconda_shader::{lower_compute, shape_table_entries};
+    use corpus::compute::{interpreted_within, many_instances, REFUSED_SINE};
+    /// Additions of each kind.
+    const COUNT: u32 = 40;
+    /// More steps than the programs take.
+    const LIMIT: u32 = 1000;
+    let instructions = 2 * COUNT;
+    let (ended, _) = interpreted_within(&many_instances(COUNT, None), GROUP_THREADS, LIMIT);
+    for (_, ran, end) in &ended {
+        assert_eq!(*end, Ok(u64::from(instructions + 1)));
+        assert_ne!(ran.vgpr(1, 0), 0, "a float sum");
+    }
+    let stopping = many_instances(COUNT, Some(REFUSED_SINE));
+    let (stopped, _) = interpreted_within(&stopping, GROUP_THREADS, LIMIT);
+    for (_, _, end) in &stopped {
+        let at = instructions as usize;
+        assert!(
+            matches!(end, Err(Error::Refused { offset, .. }) if *offset == at),
+            "{end:?}"
+        );
+    }
+    let entries = |count| {
+        let lowered = lower_compute(&many_instances(count, Some(REFUSED_SINE)), LIMIT);
+        shape_table_entries(&lowered.hlsl)
+    };
+    let grown: Vec<usize> = (1..=COUNT).map(entries).collect();
+    assert!(grown.windows(2).all(|w| w[0] < w[1]), "{grown:?}");
+}
+
+#[test]
 fn the_writing_programs_lower_as_compute_programs_and_reach_each_outcome() {
     use anaconda_wave::memory::{
         DESCRIPTOR, FORMAT, SOFFSET_RANGE, STORE_VALUE, STRADDLES, UNALIGNED,

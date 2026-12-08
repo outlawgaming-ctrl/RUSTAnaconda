@@ -12,12 +12,17 @@
 //! as the interpreter runs it, whole and partial.
 //! The group pass compiled by DXC leaves what FXC's and the interpreter's
 //! do (docs/shader-draw-form.md §12.4 step 30); it skips without DXC.
+//! A program of many cases of one float shape and of one lane shape, with
+//! the largest shape tables FXC is given, runs as the interpreter runs it
+//! by both compilers, ending or stopped by a refusal; one past those
+//! tables, by DXC (§12.4 step 31).
 
 use super::{compile, root_signature, run_writing, turn};
 use crate::corpus::compute::{
-    appended, head, interpreted_threads, three_region_images, three_region_wave,
-    three_regions_interpreted, APPEND_ENTRIES, GROUPS, GROUP_APPENDS, GROUP_BARRIER, GROUP_GATHERS,
-    GROUP_SGPR, GROUP_WRITES, THREE_REGIONS, THREE_REGION_WRITES,
+    appended, head, interpreted_threads, interpreted_within, many_instances, three_region_images,
+    three_region_wave, three_regions_interpreted, APPEND_ENTRIES, GROUPS, GROUP_APPENDS,
+    GROUP_BARRIER, GROUP_GATHERS, GROUP_SGPR, GROUP_WRITES, REFUSED_SINE, THREE_REGIONS,
+    THREE_REGION_WRITES,
 };
 use crate::corpus::{memory, STEP_LIMIT};
 use anaconda_d3d12::gpu::blit::blob_bytes;
@@ -27,10 +32,12 @@ use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::{require_dxc, require_gpu};
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_shader::{
-    lower_compute, memory_image, DrawStop, Lowered, Region, Stop, ENTRY, PROFILE,
+    lower_compute, memory_image, shape_table_entries, DrawStop, Lowered, Region, Stop, ENTRY,
+    FXC_SHAPE_ENTRIES, PROFILE,
 };
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::{Wave64, LANES};
+use std::collections::BTreeMap;
 
 /// `lowered`'s compute entry for groups of `threads` threads, compiled
 /// by FXC.
@@ -124,15 +131,37 @@ fn pass_of_as_interpreted(
     threads: usize,
     code: &[u8],
 ) -> [Vec<u32>; 3] {
+    let passed = left_as_interpreted(gpu, program, lowered, threads, code, STEP_LIMIT);
+    let [_, _, stops] = &passed;
+    assert!(stops.iter().all(|count| *count == 0), "{stops:?}");
+    passed
+}
+
+/// Checks a WARP pass of `lowered`, `program` lowered with `step_limit`,
+/// compiled to `code`, in groups of `threads` threads against the
+/// interpreter: each wave's registers and outcome (its steps or its
+/// stop), the memory after, and the stops counted by reason. Gives what
+/// the pass left.
+fn left_as_interpreted(
+    gpu: &GpuContext,
+    program: &[u32],
+    lowered: &Lowered,
+    threads: usize,
+    code: &[u8],
+    step_limit: u32,
+) -> [Vec<u32>; 3] {
     let passed = pass(gpu, lowered, code);
     let [after, memory, stops] = &passed;
-    let (expected, written) = interpreted_threads(program, threads);
+    let (expected, written) = interpreted_within(program, threads, step_limit);
     let states = after.chunks_exact(lowered.layout.wave_dwords());
     assert_eq!(states.len(), expected.len());
     let tally = HatchTally::new();
+    let mut stopped: BTreeMap<String, u32> = BTreeMap::new();
     for (group, ((launched, ran, ended), state)) in expected.iter().zip(states).enumerate() {
         let at = format!("group {group} of the pass");
-        assert!(ended.is_ok(), "{at}: {ended:?}");
+        if let Err(stop) = ended {
+            *stopped.entry(format!("{stop:?}")).or_default() += 1;
+        }
         let outcome = lowered.outcome(state, &tally);
         assert_eq!(outcome, ended.clone().map_err(Stop::Program), "{at}");
         let mut shader = launched.clone();
@@ -149,8 +178,17 @@ fn pass_of_as_interpreted(
         }
     }
     assert_eq!(*memory, written.dwords, "the memory after the pass");
-    assert!(stops.iter().all(|count| *count == 0), "{stops:?}");
-    assert_eq!(tally.get(Hatch::ShaderStopped), 0);
+    let groups_stopped: u32 = stopped.values().sum();
+    assert_eq!(tally.get(Hatch::ShaderStopped), u64::from(groups_stopped));
+    let counted = lowered.draw_outcome(stops, &HatchTally::new());
+    let counted: BTreeMap<String, u32> = counted
+        .into_iter()
+        .map(|(stop, count)| match stop {
+            DrawStop::Program(Stop::Program(e)) => (format!("{e:?}"), count),
+            other => panic!("not the interpreter's stop: {other:?}"),
+        })
+        .collect();
+    assert_eq!(counted, stopped, "the stops counted by reason");
     passed
 }
 
@@ -276,4 +314,85 @@ fn writes_reach_the_region_that_gives_their_address_each_through_its_own_view() 
     );
     assert_eq!(written1, want1, "the second region");
     assert_eq!(written2, want2, "the third region");
+}
+
+/// Steps enough for every [`many_instances`] program here.
+const MANY_STEP_LIMIT: u32 = 10_000;
+
+/// The most float and integer additions [`many_instances`] holds,
+/// followed by `last`, whose lowering's shape tables FXC is given
+/// ([`FXC_SHAPE_ENTRIES`]), found by halving: the tables grow with each
+/// addition (checked in the differential tests).
+fn most_fxc_takes(last: Option<u32>) -> u32 {
+    let entries = |count| {
+        let lowered = lower_compute(&many_instances(count, last), MANY_STEP_LIMIT);
+        shape_table_entries(&lowered.hlsl)
+    };
+    // Each addition adds two rows: the tables are past FXC's by then.
+    let (mut taken, mut past) = (1, FXC_SHAPE_ENTRIES as u32 / 2);
+    assert!(entries(taken) <= FXC_SHAPE_ENTRIES);
+    assert!(entries(past) > FXC_SHAPE_ENTRIES);
+    while past - taken > 1 {
+        let middle = (taken + past) / 2;
+        if entries(middle) <= FXC_SHAPE_ENTRIES {
+            taken = middle;
+        } else {
+            past = middle;
+        }
+    }
+    taken
+}
+
+/// Checks [`many_instances`] of `count` additions then `last` on WARP
+/// against the interpreter, compiled by FXC when `by_fxc` and by DXC, and
+/// that both leave the same.
+fn many_instances_as_interpreted(gpu: &GpuContext, count: u32, last: Option<u32>, by_fxc: bool) {
+    let program = many_instances(count, last);
+    let lowered = lower_compute(&program, MANY_STEP_LIMIT);
+    let fxc_takes = shape_table_entries(&lowered.hlsl) <= FXC_SHAPE_ENTRIES;
+    assert_eq!(fxc_takes, by_fxc, "the route by the shape tables");
+    let check = |code: &[u8]| {
+        left_as_interpreted(
+            gpu,
+            &program,
+            &lowered,
+            GROUP_THREADS,
+            code,
+            MANY_STEP_LIMIT,
+        )
+    };
+    let fxc_left = by_fxc.then(|| check(&fxc_code(&lowered, GROUP_THREADS)));
+    let dxc = require_dxc!(dxc::loaded());
+    let hlsl = lowered.compute_waves(GROUP_THREADS).unwrap();
+    let target = dxc_profile(PROFILE).unwrap();
+    let dxc_left = check(&dxc.compile(&hlsl, ENTRY, target).unwrap());
+    if let Some(fxc_left) = fxc_left {
+        assert_eq!(
+            dxc_left, fxc_left,
+            "the waves, memory and stops by DXC and by FXC"
+        );
+    }
+}
+
+#[test]
+fn many_cases_of_a_shape_at_the_largest_fxc_tables_run_as_the_interpreter_by_both() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    // Every wave stops at the refusal after the additions; without it,
+    // the program ends and its steps are compared.
+    let most = most_fxc_takes(Some(REFUSED_SINE));
+    many_instances_as_interpreted(&gpu, most, Some(REFUSED_SINE), true);
+    many_instances_as_interpreted(&gpu, most, None, true);
+}
+
+#[test]
+fn many_cases_of_a_shape_past_the_fxc_tables_run_as_the_interpreter_by_dxc() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let past = most_fxc_takes(Some(REFUSED_SINE)) + 1;
+    many_instances_as_interpreted(&gpu, past, Some(REFUSED_SINE), false);
 }
