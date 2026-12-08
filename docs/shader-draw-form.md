@@ -4025,3 +4025,50 @@ compute, and drawn from what the waves exported.
     wave (step 35's). Not run in the game: the next run says whether
     those programs' waves get past the conversion, and which value or
     instruction stops them next.
+
+38. Built, a table slot of zeros read as a buffer of no bytes (after a
+    run in which a compute program's dispatches were refused
+    `ComputeDescriptor` for root table 0 slot 0 holding eight zero
+    dwords, a slot its survey does not list as read as no buffer, and
+    that refusal, as the first staler of the mesh argument buffers, kept
+    them stale about 700,000 times). **The rule:** a slot of eight zero
+    dwords is a V# of base 0 and `num_records` 0 whose word 3 of 0 is
+    `OOB_SELECT` 0 with a stride of 0, so every index is out of range:
+    every dword a lane load reads through it is 0 (each channel select
+    is 0) and every dword a store writes is dropped (the RDNA 1.0 ISA
+    guide's §8.1.5.1 "Range Checking" and Mesa's gfx10 rules, as the
+    wave already reads them; step 34 named such a store as writing
+    nothing). So `dispatch_buffers` passes such a slot over: it names no
+    buffer and needs no region, and the lowered program reads the zeros
+    off the table as the interpreter does. No host view is made for it:
+    a compute program reads its buffers' descriptors from title memory,
+    not from host views. Only all eight dwords zero qualify; any other
+    descriptor the host did not write is still refused, and so are zeros
+    in a slot an unordered-access view creation the host did not serve
+    last named (`TableRead::unknown_slots`), as the title's GPU writes a
+    buffer there that the zeros do not name. Writes through the slot are
+    named as nothing, as in step 34, so a made dispatch stales nothing
+    through it. Exact by the ISA, so no hatch and no switch; it is a
+    miss only under step 33's named shortcuts (zeros copied from an
+    unserved descriptor, and a shader-resource view creation not served,
+    which is not tracked). **Evidence:** a draw or dispatch refused
+    `Arguments` now logs, once for each subject and cause, which check
+    refused it: `compute program N: arguments refused: <cause>` (or
+    `description N: ...` for a draw), the
+    cause one of a pass's wave count or its wave states' bytes past 64
+    bits, or no room in the launch or stops ring
+    (`said::ArgumentsRefusal`). A waves buffer that cannot be made is
+    logged as before.
+
+    Proof: compiled and unit tested (a slot of zeros taken as no buffer
+    beside a host record, seen failing without the check; zeros an
+    unserved creation named still refused, seen failing without that
+    test; one nonzero dword still refused; lane loads through an
+    all-zero descriptor reading 0 in the interpreter; the arguments
+    lines once for each subject and cause, and their texts), and
+    clippy-clean for a Windows target. A corpus flow of lane loads
+    through an all-zero descriptor lowers here; it is run against the
+    interpreter only on WARP on Windows CI, not here. Not run in the
+    game: the next run says whether that program's dispatches are made,
+    whether the mesh argument buffers stop being staled by it, and what
+    refuses or stops them next.
