@@ -63,6 +63,38 @@ pub const PLAIN_LOAD: &[u32] = &[
     ENDPGM,
 ];
 
+/// A bounded descriptor of 12 bytes whose base is 0x200 bytes below the
+/// worlds' memory, then s_buffer_load_dwordx4 s[8:11], s[0:3], 0x8: the
+/// first dword is in bound and outside the memory, a later one is past the
+/// bound, and the first dword's reason is the stop (see [`FLOWS`]).
+pub const SCALAR_BELOW_THEN_PAST: &[u32] = &[
+    0xbe80_03ff,
+    0xffff_fd00,
+    0xbe81_0381,
+    0xbe82_038c,
+    0xbe83_03ff,
+    0x3101_4fac,
+    0xf428_0200,
+    0xfa00_0008,
+    ENDPGM,
+];
+
+/// A bounded descriptor of 0 bytes at the worlds' memory's base plus one,
+/// then the load of [`SCALAR_BELOW_THEN_PAST`]: the address is not
+/// dword-aligned and past the bound, and the bound is the stop (see
+/// [`FLOWS`]).
+pub const SCALAR_UNALIGNED_PAST: &[u32] = &[
+    0xbe80_03ff,
+    0xffff_ff01,
+    0xbe81_0381,
+    0xbe82_0380,
+    0xbe83_03ff,
+    0x3101_4fac,
+    0xf428_0200,
+    0xfa00_0008,
+    ENDPGM,
+];
+
 /// Puts the worlds' memory's address in s[2:3] as a pointer, reads 16
 /// dwords from 0xf8 (across the low dword's carry) into s[4:19], then the
 /// last two over the pointer itself (see [`FLOWS`]).
@@ -304,6 +336,10 @@ pub const FLOWS: &[&[u32]] = &[
         0xfa00_0008,
         ENDPGM,
     ],
+    // A scalar load's two causes in one load: the first dword's wins,
+    // the bound before the address.
+    SCALAR_BELOW_THEN_PAST,
+    SCALAR_UNALIGNED_PAST,
     // A descriptor as the title writes one (run 123): s0 = 0xffffff00,
     // s1 = 0x100001 (stride 16), s2 = 30 records, s3 = 0x2403c (another
     // format and channel selects, which a scalar load does not look at),

@@ -3470,8 +3470,10 @@ compute, and drawn from what the waves exported.
    raw descriptor, a raw bound, a structured record and as a typed load,
    seen failing with the old check; each scalar cause and their order;
    the differential stop-name test seen failing with the old lowering,
-   and a corpus flow of the plain load on every world), and clippy-clean
-   for a Windows target. The HLSL is compiled only by FXC and run only on
+   a corpus flow of the plain load on every world, and corpus flows of
+   both scalar orders, so WARP compares them too; a check that the
+   prelude defines every opcode function the lowering calls, seen failing
+   without `v_bfrev_b32`), and clippy-clean for a Windows target. The HLSL is compiled only by FXC and run only on
    WARP on Windows CI; neither has run it. Not run in the game: the next
    run tells how many stopped dispatches still stale the argument
    buffers and which scalar-load cause each stop is.

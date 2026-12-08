@@ -18,7 +18,7 @@ use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::fetch::FETCH_RANGE;
 use anaconda_wave::float;
 use anaconda_wave::launch::{packing_difference, CROSSES_UNLAUNCHED, LANE_NOT_LAUNCHED};
-use anaconda_wave::memory::{DWORD_BYTES, NOT_GIVEN};
+use anaconda_wave::memory::{DWORD_BYTES, NOT_GIVEN, SCALAR_PAST_BOUND};
 use anaconda_wave::scalar::{
     extracted_signed, field_width, EXEC_OPS, FIELD_WIDTH, PURE, SIGNED_FIELD_END,
 };
@@ -41,6 +41,7 @@ fn the_corpus_is_the_interpreters_tests_and_every_program_lowers() {
         "{read} programs read from the interpreter's tests"
     );
     let mut named = String::new();
+    let mut helpers = String::new();
     for program in &programs {
         let lowered = lower(program, corpus::STEP_LIMIT);
         let lane_form = lower_lane(program, corpus::STEP_LIMIT);
@@ -52,8 +53,11 @@ fn the_corpus_is_the_interpreters_tests_and_every_program_lowers() {
         }
         // Only the program's own instructions: the helpers before them
         // define every name.
-        let (_, instructions) = lowered.hlsl.split_once(INSTRUCTIONS).unwrap_or_default();
+        let (before, instructions) = lowered.hlsl.split_once(INSTRUCTIONS).unwrap_or_default();
         named += instructions;
+        if helpers.is_empty() {
+            helpers = before.to_string();
+        }
     }
     // Every opcode of the interpreter's tables is run by some program, as
     // a call of the shader function of its name.
@@ -64,8 +68,17 @@ fn the_corpus_is_the_interpreters_tests_and_every_program_lowers() {
         .iter()
         .filter(|(_, op)| !matches!(op, Lanewise::Select));
     let tables = tables.chain(functions.map(|(name, _)| *name));
+    // A called name the helpers do not define is found only when the
+    // shader is compiled, which no Linux test does: each is defined at the
+    // start of a line, as a function is.
+    let defines = |name: &str| {
+        helpers.lines().any(|line| {
+            !line.starts_with(char::is_whitespace) && line.contains(&format!(" {name}("))
+        })
+    };
     for name in tables {
         assert!(named.contains(&format!(" {name}(")), "{name}: no program");
+        assert!(defines(name), "{name}: no helper defines it");
     }
     for (name, _) in COMPARES {
         assert!(
@@ -725,6 +738,22 @@ fn every_world_reads_the_same_dwords_in_each_lane_by_a_plain_load() {
         for lane in (0..LANES).filter(|lane| exec >> lane & 1 == 1) {
             let read: Vec<u32> = (4..8).map(|reg| wave.vgpr(reg, lane)).collect();
             assert_eq!(read, dwords[4..8], "world {index} lane {lane}");
+        }
+    }
+}
+
+#[test]
+fn every_world_stops_a_scalar_load_at_its_first_dword_s_reason() {
+    let cases = [
+        (corpus::SCALAR_BELOW_THEN_PAST, NOT_GIVEN),
+        (corpus::SCALAR_UNALIGNED_PAST, SCALAR_PAST_BOUND),
+    ];
+    for (program, want) in cases {
+        for (index, mut wave) in corpus::worlds().into_iter().enumerate() {
+            match wave.run(program, u64::from(corpus::STEP_LIMIT)) {
+                Err(Error::Refused { refusal, .. }) => assert_eq!(refusal, want, "world {index}"),
+                other => panic!("world {index}: {other:?}"),
+            }
         }
     }
 }
