@@ -1,0 +1,244 @@
+//! Resolve log lines said once each, keyed on what they are about rather
+//! than on their text, so a draw or dispatch refused or made again does
+//! not format its line only to find it said (docs/shader-draw-form.md
+//! §12.4). Pure logic, tested headless; the resolver that logs is in the
+//! D3D12 code.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::sync::Arc;
+
+/// What a made draw's or dispatch's lines name it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Subject {
+    /// A draw of the api's pipeline description with this number.
+    Description(usize),
+    /// A dispatch of the compute program with this number.
+    Program(usize),
+}
+
+impl fmt::Display for Subject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Subject::Description(n) => write!(f, "description {n}"),
+            Subject::Program(n) => write!(f, "compute program {n}"),
+        }
+    }
+}
+
+/// A title memory range of `bytes` at `base`, as a refusal names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Span {
+    /// Its first byte's title address.
+    pub base: u64,
+    /// Its length in bytes.
+    pub bytes: u64,
+}
+
+impl fmt::Display for Span {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:#x}+{:#x}", self.base, self.bytes)
+    }
+}
+
+/// Why a dispatch is given no writable region for its memory.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RegionRefusal {
+    /// No root table its launch rows name is bound.
+    NoTable,
+    /// No region holds the address.
+    NotHeld(u64),
+    /// The region could not be opened, and the device's reason.
+    NotOpened(String),
+    /// The region is placed without unordered access, and why: the
+    /// region's own reason, shared, not copied a refusal.
+    Unordered(Span, Arc<str>),
+    /// The region is over 4 GiB.
+    Over4GiB(Span),
+    /// A named buffer lies in neither region the launch block gives.
+    Neither {
+        /// The buffer, its root table and slot.
+        buffer: Span,
+        parameter: u8,
+        slot: u16,
+        /// The table's region, and the second region with the slot that
+        /// gives it.
+        first: Span,
+        second: Span,
+        second_slot: u16,
+    },
+}
+
+impl fmt::Display for RegionRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RegionRefusal::NoTable => write!(f, "no bound table names a region"),
+            RegionRefusal::NotHeld(address) => write!(f, "no region holds {address:#x}"),
+            RegionRefusal::NotOpened(why) => write!(f, "{why}"),
+            RegionRefusal::Unordered(region, why) => write!(
+                f,
+                "the region {region} is placed without unordered access, so no dispatch writes it: {why}"
+            ),
+            RegionRefusal::Over4GiB(region) => write!(f, "the region {region} is over 4 GiB"),
+            RegionRefusal::Neither {
+                buffer,
+                parameter,
+                slot,
+                first,
+                second,
+                second_slot,
+            } => write!(
+                f,
+                "the buffer {buffer} of root table {parameter} slot {slot} is in neither the table's region {first} nor {second}, which slot {second_slot} gives"
+            ),
+        }
+    }
+}
+
+/// What a resolve line said once is about.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Said {
+    /// A compute program refused for a slot that holds no host view.
+    Descriptor(usize),
+    /// A compute program's first made dispatch.
+    Made(usize),
+    /// A compute program refused for its group number's SGPR, past the
+    /// file.
+    GroupSgpr(usize),
+    /// A compute program whose launch SGPRs a dispatch could not fill:
+    /// its first such dispatch only, as for a descriptor.
+    LaunchSgprs(usize),
+    /// A description whose second memory region was not given: its first
+    /// table handle only.
+    SecondRegion(usize),
+    /// A compute program refused for its memory, and why.
+    Memory(usize, RegionRefusal),
+    /// A made draw or dispatch that reached no stop.
+    Unreached(Subject),
+}
+
+impl fmt::Display for Said {
+    /// The text the line was once keyed on: for a refusal for memory and
+    /// a stop not reached, the line itself.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Said::Descriptor(program) => write!(f, "descriptor {program}"),
+            Said::Made(program) => write!(f, "made {}", Subject::Program(*program)),
+            Said::GroupSgpr(program) => write!(f, "group SGPR {program}"),
+            Said::LaunchSgprs(program) => write!(f, "launch SGPRs {program}"),
+            Said::SecondRegion(description) => write!(f, "second region {description}"),
+            Said::Memory(program, why) => {
+                write!(f, "{}: memory: {why}", Subject::Program(*program))
+            }
+            Said::Unreached(subject) => write!(f, "{subject}: no stop reached"),
+        }
+    }
+}
+
+/// The keys said so far in a run.
+#[derive(Debug, Default)]
+pub struct SaidOnce {
+    said: HashSet<Said>,
+}
+
+impl SaidOnce {
+    /// The line `line` makes of `key` the first time `key` is said; None
+    /// after, with `line` not called.
+    pub fn first(&mut self, key: Said, line: impl FnOnce(&Said) -> String) -> Option<String> {
+        if self.said.contains(&key) {
+            return None;
+        }
+        let made = line(&key);
+        self.said.insert(key);
+        Some(made)
+    }
+
+    /// Whether `key` is said now for the first time, for a line made from
+    /// more than the key.
+    pub fn first_time(&mut self, key: Said) -> bool {
+        self.said.insert(key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusing_twice_formats_once() {
+        let mut said = SaidOnce::default();
+        let mut formatted = 0;
+        let mut refuse = |why: RegionRefusal| {
+            said.first(Said::Memory(3, why), |key| {
+                formatted += 1;
+                format!("{key:?}")
+            })
+        };
+        assert!(refuse(RegionRefusal::NotHeld(0x1000)).is_some());
+        assert!(refuse(RegionRefusal::NotHeld(0x1000)).is_none());
+        assert!(refuse(RegionRefusal::NotHeld(0x2000)).is_some(), "another");
+        assert_eq!(formatted, 2);
+        // Another program, or another kind of line, is its own key.
+        assert!(said
+            .first(Said::Memory(4, RegionRefusal::NoTable), |_| String::new())
+            .is_some());
+        assert!(said.first(Said::Descriptor(3), |_| String::new()).is_some());
+        assert!(said
+            .first(Said::Descriptor(3), |_| unreachable!())
+            .is_none());
+        assert!(said.first_time(Said::Made(3)));
+        assert!(!said.first_time(Said::Made(3)), "said once only");
+        assert!(said.first_time(Said::LaunchSgprs(3)), "its own key");
+    }
+
+    #[test]
+    fn refusals_and_subjects_read_as_their_lines_did() {
+        let span = |base, bytes| Span { base, bytes };
+        let said = [
+            (RegionRefusal::NoTable, "no bound table names a region"),
+            (RegionRefusal::NotHeld(0x40), "no region holds 0x40"),
+            (RegionRefusal::NotOpened("no heap".into()), "no heap"),
+            (
+                RegionRefusal::Unordered(span(0x1000, 0x200), "a render target".into()),
+                "the region 0x1000+0x200 is placed without unordered access, so no dispatch \
+                 writes it: a render target",
+            ),
+            (
+                RegionRefusal::Over4GiB(span(0x1000, 1 << 33)),
+                "the region 0x1000+0x200000000 is over 4 GiB",
+            ),
+            (
+                RegionRefusal::Neither {
+                    buffer: span(0x9000, 0x10),
+                    parameter: 2,
+                    slot: 4,
+                    first: span(0x1000, 0x100),
+                    second: span(0x5000, 0x100),
+                    second_slot: 1,
+                },
+                "the buffer 0x9000+0x10 of root table 2 slot 4 is in neither the table's region \
+                 0x1000+0x100 nor 0x5000+0x100, which slot 1 gives",
+            ),
+        ];
+        for (refusal, line) in said {
+            assert_eq!(refusal.to_string(), line);
+        }
+        assert_eq!(Subject::Description(7).to_string(), "description 7");
+        assert_eq!(Subject::Program(3).to_string(), "compute program 3");
+        let lines = [
+            (Said::Descriptor(3), "descriptor 3"),
+            (Said::Made(3), "made compute program 3"),
+            (
+                Said::Memory(3, RegionRefusal::NotHeld(0x40)),
+                "compute program 3: memory: no region holds 0x40",
+            ),
+            (
+                Said::Unreached(Subject::Description(7)),
+                "description 7: no stop reached",
+            ),
+        ];
+        for (said, line) in lines {
+            assert_eq!(said.to_string(), line);
+        }
+    }
+}

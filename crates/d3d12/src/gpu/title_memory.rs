@@ -14,14 +14,15 @@
 
 use super::blit::buffer_desc;
 use super::context::GpuContext;
-use super::draw::DrawPipelines;
+use super::draw::{compile_queue_counts, DrawPipelines};
 use super::replay::{Replayer, Resolve};
 use super::resolve::DrawResolver;
 use crate::options::Opening;
 use anaconda_memory::list::replay::{refuse_all, Executed, Frame};
 use anaconda_memory::list::Recording;
 use anaconda_memory::{
-    AddressMap, Descriptions, DrawPipeline, Freed, GpuMemory, Placement, ResourceId,
+    if_free, AddressMap, Descriptions, DrawPipeline, Freed, GpuMemory, HostCounters, KeyBytes,
+    Placement, ResourceId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
@@ -44,8 +45,9 @@ pub struct TitleMemory {
     buffer: ID3D12Resource,
     size: u64,
     /// Why the buffer was placed without unordered access, so no dispatch
-    /// writes it; `None` when it allows it.
-    writes_refused: Option<String>,
+    /// writes it; `None` when it allows it. Shared, so a dispatch refused
+    /// for it takes the reason without a copy.
+    writes_refused: Option<Arc<str>>,
 }
 
 /// A buffer in a heap opened over existing memory must allow cross-adapter
@@ -123,14 +125,14 @@ impl TitleMemory {
             _heap: heap,
             buffer,
             size,
-            writes_refused,
+            writes_refused: writes_refused.map(Arc::from),
         })
     }
 
     /// Why the buffer was placed without unordered access, so no dispatch
     /// may write it; `None` when it allows unordered access.
-    pub fn writes_refused(&self) -> Option<&str> {
-        self.writes_refused.as_deref()
+    pub fn writes_refused(&self) -> Option<&Arc<str>> {
+        self.writes_refused.as_ref()
     }
 
     /// The buffer over the whole region: byte `n` is the title's byte at
@@ -230,7 +232,7 @@ impl Held {
 
     /// Why the region at `base` was placed without unordered access, so
     /// no dispatch may write it; `None` when it allows it or is not open.
-    pub(crate) fn writes_refused(&self, base: u64) -> Option<&str> {
+    pub(crate) fn writes_refused(&self, base: u64) -> Option<&Arc<str>> {
         self.regions.get(&base)?.writes_refused()
     }
 
@@ -254,7 +256,7 @@ struct Region {
 
 impl Region {
     /// Why the open buffer over the region takes no unordered access.
-    fn writes_refused(&self) -> Option<&str> {
+    fn writes_refused(&self) -> Option<&Arc<str>> {
         self.opened.as_ref()?.writes_refused()
     }
 
@@ -528,6 +530,29 @@ impl GpuMemory for TitleHeaps {
         let mut replay = self.replay.as_ref()?.lock().unwrap();
         let (texture, state) = self.resolver.as_ref()?.shown()?;
         Some(replay.read_back(&texture, state))
+    }
+
+    fn counters(&self) -> Option<HostCounters> {
+        // Never waits: an execute holds the replay lock through its fence
+        // waits and a pipeline made at creation holds the draws' through
+        // FXC, and the report at the time limit must end a stuck run.
+        let list_splits = self
+            .replay
+            .as_ref()
+            .map_or(Some(0), |replayer| if_free(replayer, Replayer::list_splits));
+        let key_bytes = self
+            .draws
+            .as_ref()
+            .map_or(Some(KeyBytes::default()), |draws| {
+                if_free(draws, DrawPipelines::key_bytes)
+            });
+        let (compile_queue_depth, longest_compile_wait) = compile_queue_counts();
+        Some(HostCounters {
+            list_splits,
+            compile_queue_depth,
+            longest_compile_wait,
+            key_bytes,
+        })
     }
 
     fn execute(&self, lists: &[&Recording]) -> Executed {

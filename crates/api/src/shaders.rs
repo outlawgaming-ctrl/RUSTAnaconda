@@ -52,7 +52,7 @@ use anaconda_shader::input::{
 };
 use anaconda_shader::{rectangle, triangle, ColourFormat, DrawError, GeometryStop};
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// Where the console's compute pipeline description keeps its shader's
@@ -114,18 +114,32 @@ pub(crate) fn title_bytes(address: u64, len: u64) -> Option<Vec<u8>> {
 #[cfg(windows)]
 pub(crate) fn title_writable(address: u64, len: u64) -> bool {
     use windows_sys::Win32::System::Memory::{
-        VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READWRITE,
-        PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READWRITE, PAGE_WRITECOPY,
+        PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READWRITE, PAGE_WRITECOPY,
     };
     const WRITABLE: u32 =
         PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    committed_pages_pass(address, len, |p| p & WRITABLE != 0 && p & PAGE_GUARD == 0)
+}
+
+/// Whether all `len` bytes at `address` are committed title memory the
+/// CPU may read: not `PAGE_NOACCESS`, not a guard page.
+#[cfg(windows)]
+fn title_readable(address: u64, len: u64) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_GUARD, PAGE_NOACCESS};
+    committed_pages_pass(address, len, |p| p & (PAGE_NOACCESS | PAGE_GUARD) == 0)
+}
+
+/// Whether every page of the `len` bytes at `address` is committed and its
+/// protection passes `ok`: asked of the working set first
+/// ([`resident_pages`]), then region by region.
+#[cfg(windows)]
+fn committed_pages_pass(address: u64, len: u64, ok: impl Fn(u32) -> bool) -> bool {
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
     let Some(end) = address.checked_add(len) else {
         return false;
     };
-    if let Some(writable) =
-        resident_pages(address, end, |p| p & WRITABLE != 0 && p & PAGE_GUARD == 0)
-    {
-        return writable;
+    if let Some(passes) = resident_pages(address, end, &ok) {
+        return passes;
     }
     let mut at = address;
     while at < end {
@@ -134,11 +148,7 @@ pub(crate) fn title_writable(address: u64, len: u64) -> bool {
         let size = std::mem::size_of_val(&info);
         // SAFETY: a query only, into a buffer of `size` bytes.
         let got = unsafe { VirtualQuery(at as *const _, &mut info, size) };
-        if got == 0
-            || info.State != MEM_COMMIT
-            || info.Protect & PAGE_GUARD != 0
-            || info.Protect & WRITABLE == 0
-        {
+        if got == 0 || info.State != MEM_COMMIT || !ok(info.Protect) {
             return false;
         }
         let region_end = (info.BaseAddress as u64).saturating_add(info.RegionSize as u64);
@@ -155,6 +165,52 @@ pub(crate) fn title_writable(address: u64, len: u64) -> bool {
 #[cfg(not(windows))]
 pub(crate) fn title_writable(address: u64, _len: u64) -> bool {
     address != 0
+}
+
+/// As on Windows, for the tests elsewhere: they name only their own
+/// arrays, so any address past the first page, which no system maps, is
+/// readable.
+#[cfg(not(windows))]
+fn title_readable(address: u64, _len: u64) -> bool {
+    address >= PAGE_BYTES
+}
+
+/// Pages of title memory found readable or not, each asked once while
+/// this is kept: the tables an execute reads lie side by side in a ring,
+/// so most share a page, and a check costs a system call where a copy
+/// through the system costs one per read and a buffer.
+#[derive(Debug, Default)]
+pub(crate) struct TitlePages {
+    /// Whether each page asked about, by page number, is readable.
+    readable: HashMap<u64, bool>,
+}
+
+impl TitlePages {
+    /// The `N` bytes of title memory at `address`, copied once out of
+    /// place, when every page of them is readable; None, and nothing read,
+    /// when one is not or `N` is 0. One copy: the title may write the
+    /// bytes meanwhile, and a decode of them must see each byte once.
+    // shortcut: a page found readable is taken as readable while this is
+    // kept, and the bytes are read unordered with the title's writes; keep
+    // one only for the reads of one execute, which the title does not free
+    // under it.
+    pub(crate) fn read<const N: usize>(&mut self, address: u64) -> Option<[u8; N]> {
+        let last = address.checked_add(N.checked_sub(1)? as u64)? / PAGE_BYTES;
+        for page in address / PAGE_BYTES..=last {
+            let readable = self
+                .readable
+                .entry(page)
+                .or_insert_with(|| title_readable(page * PAGE_BYTES, PAGE_BYTES));
+            if !*readable {
+                return None;
+            }
+        }
+        // SAFETY: every page of the bytes is committed and readable, found
+        // so while this is kept (the shortcut above); a byte array has no
+        // alignment, and a volatile read is not assumed to see memory no
+        // one else writes.
+        Some(unsafe { std::ptr::read_volatile(address as *const [u8; N]) })
+    }
 }
 
 /// Writes `bytes` into title memory at `address`, and says whether all of
@@ -213,7 +269,7 @@ const RESIDENT_PAGES_MAX: u64 = 16;
 /// which costs milliseconds over a title's large views (run 189: most of
 /// the execute thread, at a check per value write).
 #[cfg(windows)]
-fn resident_pages(address: u64, end: u64, ok: impl Fn(u32) -> bool) -> Option<bool> {
+fn resident_pages(address: u64, end: u64, ok: &impl Fn(u32) -> bool) -> Option<bool> {
     use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     /// `PSAPI_WORKING_SET_EX_INFORMATION`: the address and its flags.
@@ -1064,7 +1120,7 @@ impl Descriptions for Described {
         let entry = COMPUTE_ENTRIES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&program)
+            .take(program)
             .ok_or_else(|| format!("no compute entry for program {program}, or taken before"))?;
         Ok(ComputeProgram {
             hlsl: entry.hlsl,
@@ -1290,7 +1346,57 @@ static COMPUTE_FORMS: Mutex<BTreeMap<usize, recorded::ComputeForm>> = Mutex::new
 
 /// Each made compute entry ([`compute_form`]) the host has not taken yet
 /// ([`Described::compute`]), by its program's number.
-static COMPUTE_ENTRIES: Mutex<BTreeMap<usize, ComputeEntry>> = Mutex::new(BTreeMap::new());
+static COMPUTE_ENTRIES: Mutex<ComputeEntries> = Mutex::new(ComputeEntries::new());
+
+/// Made compute entries by program number, with the bytes of HLSL they
+/// hold kept as they change, so the run's measure line walks no map.
+#[derive(Debug)]
+struct ComputeEntries {
+    by_program: BTreeMap<usize, ComputeEntry>,
+    hlsl_bytes: usize,
+}
+
+impl ComputeEntries {
+    /// None yet.
+    const fn new() -> ComputeEntries {
+        ComputeEntries {
+            by_program: BTreeMap::new(),
+            hlsl_bytes: 0,
+        }
+    }
+
+    /// Keeps `entry` as compute program `program`'s, in place of any
+    /// before.
+    fn insert(&mut self, program: usize, entry: ComputeEntry) {
+        self.hlsl_bytes += entry.hlsl.len();
+        if let Some(before) = self.by_program.insert(program, entry) {
+            self.hlsl_bytes -= before.hlsl.len();
+        }
+    }
+
+    /// Compute program `program`'s entry, taken out; None when none is
+    /// kept.
+    fn take(&mut self, program: usize) -> Option<ComputeEntry> {
+        let entry = self.by_program.remove(&program)?;
+        self.hlsl_bytes -= entry.hlsl.len();
+        Some(entry)
+    }
+
+    /// How many entries are kept, and the bytes of HLSL they hold.
+    fn left(&self) -> (usize, usize) {
+        (self.by_program.len(), self.hlsl_bytes)
+    }
+}
+
+/// How many made compute entries the host has not taken, and the bytes of
+/// HLSL they hold, for the run's measure line: entries of programs the
+/// host never asks for stay held for the run.
+pub fn compute_entries_left() -> (usize, usize) {
+    COMPUTE_ENTRIES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .left()
+}
 
 /// Compute programs whose entry and launch lines are logged whatever they
 /// are; after them only a made program's, or one the dump switch names.
@@ -1569,6 +1675,21 @@ pub(crate) mod tests {
         // SAFETY: the allocation above, no longer used.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
+
+    /// Bytes are read in place where every page is readable; the first
+    /// page, an empty read and one past the address space read nothing.
+    #[test]
+    fn title_pages_read_in_place_only_where_readable() {
+        let held: [u8; 40] = std::array::from_fn(|i| i as u8);
+        let at = held.as_ptr() as u64;
+        let mut pages = TitlePages::default();
+        assert_eq!(pages.read::<40>(at), Some(held));
+        assert_eq!(pages.read::<2>(at + 8), Some([8, 9]));
+        assert_eq!(pages.read::<8>(0x10), None, "the first page");
+        assert_eq!(pages.read::<0>(at), None, "no bytes");
+        assert_eq!(pages.read::<4>(u64::MAX - 1), None, "past the top");
+    }
+
     use crate::device::PIPELINE_DESC_BYTES;
     use anaconda_pipeline::TOPOLOGY_LINE;
     use anaconda_shader::input::SignatureElement;
@@ -2248,7 +2369,9 @@ pub(crate) mod tests {
             table_slots: Vec::new(),
             wave_dwords: 9,
         };
-        COMPUTE_ENTRIES.lock().unwrap().insert(PROGRAM, entry);
+        let mut entries = COMPUTE_ENTRIES.lock().unwrap();
+        entries.insert(PROGRAM, entry);
+        drop(entries);
         let program = ComputeProgram {
             hlsl: "entry".to_string(),
             launch,
@@ -2258,6 +2381,31 @@ pub(crate) mod tests {
         };
         assert_eq!(Described.compute(PROGRAM), Ok(program));
         assert!(Described.compute(PROGRAM).is_err(), "taken");
+    }
+
+    #[test]
+    fn compute_entries_keep_the_bytes_of_hlsl_they_hold() {
+        let entry = |hlsl: &str| ComputeEntry {
+            hlsl: hlsl.to_string(),
+            stops: Vec::new(),
+            stop_names: Vec::new(),
+            launch: anaconda_pipeline::launch::StageMap {
+                user_sgprs: 0,
+                sources: Vec::new(),
+            },
+            table_slots: Vec::new(),
+            wave_dwords: 1,
+        };
+        let mut entries = ComputeEntries::new();
+        assert_eq!(entries.left(), (0, 0));
+        entries.insert(1, entry("abcd"));
+        entries.insert(2, entry("ef"));
+        assert_eq!(entries.left(), (2, 6));
+        entries.insert(1, entry("g"));
+        assert_eq!(entries.left(), (2, 3), "replaced");
+        assert_eq!(entries.take(2).map(|e| e.hlsl), Some("ef".to_string()));
+        assert!(entries.take(2).is_none(), "taken");
+        assert_eq!(entries.left(), (1, 1));
     }
 
     #[test]

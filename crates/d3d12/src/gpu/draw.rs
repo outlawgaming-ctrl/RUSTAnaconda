@@ -6,10 +6,10 @@
 
 use super::blit::{blob_bytes, blob_text};
 use super::replay::{Pipeline, WavesPipeline};
-use crate::compile_queue::CompileQueue;
+use crate::compile_queue::{reply, try_again, CompileQueue, JobOver, Reply};
 use anaconda_memory::list::replay::Unresolved;
 use anaconda_memory::list::resolve::DrawFacts;
-use anaconda_memory::{Descriptions, DrawPipeline};
+use anaconda_memory::{Descriptions, DrawPipeline, KeyBytes};
 use anaconda_pipeline::launch::StageMap;
 use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
 use anaconda_shader::{
@@ -19,10 +19,9 @@ use anaconda_shader::{
 };
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::{Interface, PCSTR};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::{
@@ -557,24 +556,21 @@ fn stencil_ops(ops: &StencilOps) -> D3D12_DEPTH_STENCILOP_DESC {
 /// An entry's compiled code, or FXC's refusal.
 type Code = Result<Vec<u8>, String>;
 
-/// An entry being compiled aside, or done.
+/// An entry being compiled aside, with whether its job is over, or done.
 enum Compile {
-    Aside(Receiver<Code>),
+    Aside(Receiver<Code>, JobOver),
     Done(Code),
 }
 
 /// What a description's pipeline came to: its number here or why it has
 /// none, or the key it is made from once its entries are compiled aside,
-/// with the [`FINISHED`] count it was last tried at.
+/// with whether each entry it waits on is over. It is tried again only
+/// once one of its own entries is over, so its draws are refused without
+/// copying or hashing its entries' text at every other entry's finish.
 enum Described {
     Made(Result<usize, String>),
-    Aside(Box<PipelineKey>, usize),
+    Aside(Box<PipelineKey>, Vec<JobOver>),
 }
-
-/// How many entries the compile workers have finished: a description
-/// waiting on them is tried again only once this moves, so its draws are
-/// refused without copying its entries' text each time.
-static FINISHED: AtomicUsize = AtomicUsize::new(0);
 
 /// The refusal a [`Descriptions::make`] callback gives for a pipeline
 /// whose entries are still compiling aside: never a compiler's message.
@@ -624,6 +620,16 @@ pub struct DrawPipelines {
     /// Each compute program asked for ([`compute`](DrawPipelines::compute)):
     /// its pipeline, or why it has none, or its entry compiling aside.
     computes: HashMap<usize, Computed>,
+    /// The bytes of text (HLSL and formats) the keys of `compiled`,
+    /// `made` and the descriptions aside hold, kept as they change.
+    key_bytes: KeyBytes,
+}
+
+/// The bytes of text `key` holds: its entries' HLSL and its formats.
+fn key_bytes(key: &PipelineKey) -> usize {
+    let (vertex, geometry, pixel, formats, _, _, waves) = key;
+    let text = |hlsl: &Option<String>| hlsl.as_ref().map_or(0, String::len);
+    vertex.len() + text(geometry) + pixel.len() + text(waves) + std::mem::size_of_val(&formats[..])
 }
 
 /// What a compute program's dispatches need besides its pipeline (compute
@@ -681,7 +687,13 @@ impl DrawPipelines {
             described: HashMap::new(),
             facts: HashMap::new(),
             computes: HashMap::new(),
+            key_bytes: KeyBytes::default(),
         }
+    }
+
+    /// The bytes of text (HLSL and formats) their keys hold now.
+    pub fn key_bytes(&self) -> KeyBytes {
+        self.key_bytes
     }
 
     /// These pipelines, with [`described`](DrawPipelines::described)
@@ -706,15 +718,22 @@ impl DrawPipelines {
         let made_before = self.pipelines.len();
         let made = match self.described.get_mut(&description) {
             Some(Described::Made(made)) => made.clone(),
-            Some(Described::Aside(key, tried)) => {
-                let finished = FINISHED.load(Ordering::Acquire);
-                if finished == *tried {
+            Some(Described::Aside(_, waiting)) => {
+                if !try_again(waiting) {
                     return Err(Unresolved::PipelineCompiling);
                 }
-                *tried = finished;
-                let key = key.clone();
-                match self.finish(&key, false) {
-                    Ok(None) => return Err(Unresolved::PipelineCompiling),
+                let Some(Described::Aside(key, _)) = self.described.remove(&description) else {
+                    unreachable!("matched above");
+                };
+                self.key_bytes.aside -= key_bytes(&key);
+                let mut waiting = Vec::new();
+                match self.finish(&key, false, &mut waiting) {
+                    Ok(None) => {
+                        self.key_bytes.aside += key_bytes(&key);
+                        self.described
+                            .insert(description, Described::Aside(key, waiting));
+                        return Err(Unresolved::PipelineCompiling);
+                    }
                     made => {
                         let made = made.map(|n| n.expect("not None"));
                         self.note_made(description, &made);
@@ -725,17 +744,16 @@ impl DrawPipelines {
             None => {
                 let mut facts = None;
                 let mut aside = None;
-                // Read before any entry starts: one finishing meanwhile is
-                // then tried at the next draw.
-                let finished = FINISHED.load(Ordering::Acquire);
                 let wait = !self.aside;
                 let made = descriptions.make(description, &mut |p| {
                     facts = Some(DrawFacts::of(p));
                     let key = key(p);
-                    match self.finish(&key, wait)? {
+                    // An entry over meanwhile is tried at the next draw.
+                    let mut waiting = Vec::new();
+                    match self.finish(&key, wait, &mut waiting)? {
                         Some(n) => Ok(n),
                         None => {
-                            aside = Some(key);
+                            aside = Some((key, waiting));
                             Err(COMPILING.into())
                         }
                     }
@@ -743,10 +761,12 @@ impl DrawPipelines {
                 if let Some(facts) = facts {
                     self.facts.insert(description, facts);
                 }
-                if let (Some(key), Err(COMPILING)) = (aside, made.as_ref().map_err(String::as_str))
+                if let (Some((key, waiting)), Err(COMPILING)) =
+                    (aside, made.as_ref().map_err(String::as_str))
                 {
+                    self.key_bytes.aside += key_bytes(&key);
                     self.described
-                        .insert(description, Described::Aside(Box::new(key), finished));
+                        .insert(description, Described::Aside(Box::new(key), waiting));
                     return Err(Unresolved::PipelineCompiling);
                 }
                 self.note_made(description, &made);
@@ -841,10 +861,12 @@ impl DrawPipelines {
                 return (computed, Err(Unresolved::PipelineNotMade));
             }
             Computed::Entry(hlsl, facts) if !self.aside => {
-                let code = self.code(&hlsl, PROFILE, true).expect("waited for");
+                let code = self
+                    .code(&hlsl, PROFILE, true, &mut Vec::new())
+                    .expect("waited for");
                 return self.compute_from(program, root, code, facts);
             }
-            Computed::Entry(hlsl, facts) => (aside(hlsl, PROFILE), facts),
+            Computed::Entry(hlsl, facts) => (aside(hlsl, PROFILE).0, facts),
             Computed::Aside(done, facts) => (done, facts),
         };
         let code = match done.try_recv() {
@@ -900,13 +922,20 @@ impl DrawPipelines {
     /// `pipeline`'s number, made now if it is new, waiting for its
     /// entries' compiles.
     pub fn make(&mut self, pipeline: &DrawPipeline<'_>) -> Result<usize, String> {
-        Ok(self.finish(&key(pipeline), true)?.expect("waited for"))
+        let made = self.finish(&key(pipeline), true, &mut Vec::new())?;
+        Ok(made.expect("waited for"))
     }
 
     /// The number of the pipeline `key` makes, made now if it is new; None
     /// while an entry is compiling aside, which `wait` false starts and
-    /// does not wait for.
-    fn finish(&mut self, key: &PipelineKey, wait: bool) -> Result<Option<usize>, String> {
+    /// does not wait for, with whether each such entry's job is over added
+    /// to `waiting`.
+    fn finish(
+        &mut self,
+        key: &PipelineKey,
+        wait: bool,
+        waiting: &mut Vec<JobOver>,
+    ) -> Result<Option<usize>, String> {
         let root = self.root.as_ref().map_err(Clone::clone)?.clone();
         if let Some(&n) = self.made.get(key) {
             return Ok(Some(n));
@@ -919,12 +948,14 @@ impl DrawPipelines {
         let started = Instant::now();
         // Each entry is started before any is waited for, so they compile
         // side by side.
-        let vs = self.code(vertex, VERTEX_PROFILE, wait);
+        let vs = self.code(vertex, VERTEX_PROFILE, wait, waiting);
         let gs = geometry
             .as_ref()
-            .map(|hlsl| self.code(hlsl, GEOMETRY_PROFILE, wait));
-        let ps = self.code(pixel, PIXEL_PROFILE, wait);
-        let cs = waves.as_ref().map(|hlsl| self.code(hlsl, PROFILE, wait));
+            .map(|hlsl| self.code(hlsl, GEOMETRY_PROFILE, wait, waiting));
+        let ps = self.code(pixel, PIXEL_PROFILE, wait, waiting);
+        let cs = waves
+            .as_ref()
+            .map(|hlsl| self.code(hlsl, PROFILE, wait, waiting));
         let (Some(vs), Some(ps)) = (vs, ps) else {
             return Ok(None);
         };
@@ -970,26 +1001,42 @@ impl DrawPipelines {
         );
         self.pipelines.push((made, waves));
         self.made.insert(key.clone(), n);
+        self.key_bytes.made += key_bytes(key);
         Ok(Some(n))
     }
 
     /// `hlsl` compiled for `profile`: compiled now if it is new and `wait`,
     /// else started on a worker; None while it compiles aside and not
-    /// `wait`.
-    fn code(&mut self, hlsl: &str, profile: &'static str, wait: bool) -> Option<Code> {
+    /// `wait`, with whether its job is over added to `waiting`.
+    fn code(
+        &mut self,
+        hlsl: &str,
+        profile: &'static str,
+        wait: bool,
+        waiting: &mut Vec<JobOver>,
+    ) -> Option<Code> {
         let key = (hlsl.to_string(), profile);
-        let compile = self.compiled.entry(key).or_insert_with(|| match wait {
-            true => Compile::Done(compiled(hlsl, profile)),
-            false => Compile::Aside(aside(hlsl.to_string(), profile)),
+        let compile = self.compiled.entry(key).or_insert_with(|| {
+            self.key_bytes.compiled += hlsl.len();
+            match wait {
+                true => Compile::Done(compiled(hlsl, profile)),
+                false => {
+                    let (done, over) = aside(hlsl.to_string(), profile);
+                    Compile::Aside(done, over)
+                }
+            }
         });
-        if let Compile::Aside(done) = compile {
+        if let Compile::Aside(done, over) = compile {
             let code = match wait {
                 // Not in line behind the workers' other entries: compiled
                 // here unless already done; the worker's copy is dropped.
                 true => done.try_recv().unwrap_or_else(|_| compiled(hlsl, profile)),
                 false => match done.try_recv() {
                     Ok(code) => code,
-                    Err(TryRecvError::Empty) => return None,
+                    Err(TryRecvError::Empty) => {
+                        waiting.push(over.clone());
+                        return None;
+                    }
                     Err(TryRecvError::Disconnected) => Err("the compile worker stopped".into()),
                 },
             };
@@ -997,7 +1044,7 @@ impl DrawPipelines {
         }
         match compile {
             Compile::Done(code) => Some(code.clone()),
-            Compile::Aside(_) => unreachable!("done above"),
+            Compile::Aside(..) => unreachable!("done above"),
         }
     }
 }
@@ -1045,7 +1092,7 @@ fn compiled(hlsl: &str, profile: &'static str) -> Code {
 }
 
 /// A compile worker's job: an entry, its profile, and where its code goes.
-type Job = (String, &'static str, Sender<Code>);
+type Job = (String, &'static str, Reply<Code>);
 
 /// The compile workers' queued jobs, shortest entry first, with how many
 /// workers live to take them, and the signal that wakes a worker when one
@@ -1060,10 +1107,10 @@ struct Queued {
 }
 
 /// Starts compiling `hlsl` for `profile` on a worker; its code comes on
-/// the receiver. Workers take the shortest queued entry first, so a small
-/// entry does not wait behind every large one queued before it.
-fn aside(hlsl: String, profile: &'static str) -> Receiver<Code> {
-    static JOBS: OnceLock<Arc<Jobs>> = OnceLock::new();
+/// the receiver, and the job is over once it can be received or the
+/// worker stopped. Workers take the shortest queued entry first, so a
+/// small entry does not wait behind every large one queued before it.
+fn aside(hlsl: String, profile: &'static str) -> (Receiver<Code>, JobOver) {
     let jobs = JOBS.get_or_init(|| {
         let queued = Queued {
             jobs: CompileQueue::new(),
@@ -1086,16 +1133,31 @@ fn aside(hlsl: String, profile: &'static str) -> Receiver<Code> {
         }
         jobs
     });
-    let (done, code) = mpsc::channel();
+    let (done, code, over) = reply();
     let (queue, queued) = &**jobs;
     // With no worker live (none started, or all stopped) `done` is
-    // dropped: the receiver then says the worker stopped.
+    // dropped: the job is over and the receiver says the worker stopped.
     let mut queue = lock_queued(queue);
     if queue.workers > 0 {
-        queue.jobs.push(hlsl.len(), (hlsl, profile, done));
+        queue
+            .jobs
+            .push(hlsl.len(), (hlsl, profile, done), Instant::now());
         queued.notify_one();
     }
-    code
+    (code, over)
+}
+
+/// The compile workers' queue, made with the workers at the first entry
+/// compiled aside.
+static JOBS: OnceLock<Arc<Jobs>> = OnceLock::new();
+
+/// How many entries are queued for the compile workers, and the longest
+/// one waited or has waited to be taken; none before the first.
+pub fn compile_queue_counts() -> (usize, Duration) {
+    JOBS.get().map_or((0, Duration::ZERO), |jobs| {
+        let queue = lock_queued(&jobs.0);
+        (queue.jobs.len(), queue.jobs.longest_wait(Instant::now()))
+    })
 }
 
 /// The compile queue's state, also after a worker panicked holding its
@@ -1108,8 +1170,9 @@ fn lock_queued(queue: &Mutex<Queued>) -> std::sync::MutexGuard<'_, Queued> {
 
 /// A compile worker: takes the shortest queued entry, blocking while none
 /// is queued, compiles it and sends its code. When it stops (a panic in
-/// the compiler) and was the last, the queued jobs are dropped, so their
-/// receivers say the worker stopped rather than wait for ever.
+/// the compiler) and was the last, the queued jobs are dropped, so they are
+/// over and their receivers say the worker stopped rather than wait for
+/// ever.
 fn compile_worker(jobs: &Jobs) {
     struct Leaving<'a>(&'a Mutex<Queued>);
     impl Drop for Leaving<'_> {
@@ -1117,19 +1180,19 @@ fn compile_worker(jobs: &Jobs) {
             let mut queue = lock_queued(self.0);
             queue.workers -= 1;
             if queue.workers == 0 {
-                while queue.jobs.pop().is_some() {}
-                // Descriptions waiting on a dropped job try again.
-                FINISHED.fetch_add(1, Ordering::Release);
+                let now = Instant::now();
+                while queue.jobs.pop(now).is_some() {}
             }
         }
     }
     let (queue, queued) = jobs;
     let _leaving = Leaving(queue);
+    below_normal_priority();
     loop {
         let (hlsl, profile, done) = {
             let mut queue = lock_queued(queue);
             loop {
-                if let Some(job) = queue.jobs.pop() {
+                if let Some(job) = queue.jobs.pop(Instant::now()) {
                     break job;
                 }
                 queue = queued
@@ -1138,8 +1201,21 @@ fn compile_worker(jobs: &Jobs) {
             }
         };
         // The pipelines may be gone: nothing waits then.
-        let _ = done.send(compiled(&hlsl, profile));
-        FINISHED.fetch_add(1, Ordering::Release);
+        done.send(compiled(&hlsl, profile));
+    }
+}
+
+/// Runs the calling compile worker below normal priority, so the title's
+/// threads and the replay take a core before FXC does (run 227 against
+/// 228: work on the workers reached the frame rate). A refusal is logged
+/// and the worker runs on at normal priority.
+fn below_normal_priority() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    // SAFETY: the pseudo handle of the calling thread, always valid.
+    if let Err(e) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) } {
+        eprintln!("[graphics] a compile worker keeps normal priority: {e}");
     }
 }
 

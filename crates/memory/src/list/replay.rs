@@ -744,7 +744,7 @@ impl std::ops::Deref for MeshDraw {
 /// the program's launch SGPRs from the arguments
 /// ([`super::resolve::dispatch_sgprs`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ComputeDispatch {
+pub struct ComputeDispatch<'a> {
     /// The compute program's number; its entry was made
     /// ([`super::ComputeForm::Waves`]).
     pub program: usize,
@@ -762,8 +762,9 @@ pub struct ComputeDispatch {
     /// What the queue read of the bound tables at the execute
     /// (`Recording::dispatch_tables`), empty when it read none: where the
     /// host finds the buffers the program's table slots name
-    /// ([`super::resolve::dispatch_buffers`]).
-    pub tables_read: Vec<TableRead>,
+    /// ([`super::resolve::dispatch_buffers`]). Borrowed from the
+    /// recording: most dispatches handed over are refused.
+    pub tables_read: &'a [TableRead],
 }
 
 /// The index buffer of an indexed [`Draw`] and where its indices start.
@@ -1283,7 +1284,7 @@ pub trait Host {
     fn clear_depth_stencil(&mut self, clear: &DepthStencilClear) -> Result<(), Unresolved>;
     /// Makes `dispatch`. No host makes one yet (compute replay plan C4):
     /// by default it is refused as [`Unresolved::Compute`].
-    fn dispatch(&mut self, _dispatch: &ComputeDispatch) -> Result<(), Unresolved> {
+    fn dispatch(&mut self, _dispatch: &ComputeDispatch<'_>) -> Result<(), Unresolved> {
         Err(Unresolved::Compute)
     }
     /// Sees `dispatch`, which replay or the host refused: a host may log
@@ -1678,12 +1679,12 @@ fn compute_program(bound: &Bound) -> Result<usize, Unresolved> {
 /// ([`Unresolved::Payload`]). The x groups are handed on as given: slot 14
 /// recorded only counts D3D12 takes, and an indirect count past them is
 /// refused when read.
-fn decode_dispatch(
-    (recording, index): (&Recording, usize),
+fn decode_dispatch<'a>(
+    (recording, index): (&'a Recording, usize),
     bound: &Bound,
     program: usize,
     groups: [u32; 3],
-) -> Result<ComputeDispatch, Unresolved> {
+) -> Result<ComputeDispatch<'a>, Unresolved> {
     if groups[1] != 1 || groups[2] != 1 {
         return Err(Unresolved::ComputeGroups);
     }
@@ -1694,9 +1695,7 @@ fn decode_dispatch(
         tables: bound.compute_tables.clone(),
         constants,
         groups,
-        tables_read: recording
-            .dispatch_tables(index)
-            .map_or_else(Vec::new, <[_]>::to_vec),
+        tables_read: recording.dispatch_tables(index).unwrap_or_default(),
     })
 }
 
@@ -2448,7 +2447,7 @@ mod tests {
         clear_answers: Vec<Result<(), Unresolved>>,
         barrier_answers: Vec<Result<(), Unresolved>>,
         /// Each dispatch that decoded whole.
-        computes: Vec<ComputeDispatch>,
+        computes: Vec<ComputeDispatch<'static>>,
         /// The launch map it fills a dispatch's SGPRs by, making it when
         /// they fill; with none it makes no dispatch, as no host yet does.
         dispatch_map: Option<StageMap>,
@@ -2501,8 +2500,13 @@ mod tests {
             self.clear_answers.get(next).copied().unwrap_or(Ok(()))
         }
 
-        fn dispatch(&mut self, dispatch: &ComputeDispatch) -> Result<(), Unresolved> {
-            self.computes.push(dispatch.clone());
+        fn dispatch(&mut self, dispatch: &ComputeDispatch<'_>) -> Result<(), Unresolved> {
+            // Kept past the recording it borrows from: test memory only.
+            let tables_read = Box::leak(dispatch.tables_read.to_vec().into_boxed_slice());
+            self.computes.push(ComputeDispatch {
+                tables_read,
+                ..dispatch.clone()
+            });
             let made = match &self.dispatch_map {
                 Some(map) => dispatch_sgprs(map, dispatch).map(drop),
                 None => Err(Unresolved::Compute),
@@ -3659,7 +3663,7 @@ mod tests {
             tables: BTreeMap::from([(0, 0x1_0000_0040)]),
             constants: BTreeMap::from([(1, vec![7, 0x10])]),
             groups: [3, 1, 1],
-            tables_read: Vec::new(),
+            tables_read: &[],
         };
         // A host that makes none refuses it as `Compute`, and is shown it.
         let mut host = Fake::default();
@@ -3681,6 +3685,26 @@ mod tests {
         let failed = executed.host_failed();
         assert_eq!(failed.dispatches_made, 0);
         assert_eq!(failed.dispatches_refused.of(Unresolved::Host), 1);
+    }
+
+    #[test]
+    fn a_dispatch_hands_the_host_the_tables_read_for_it_and_no_other() {
+        use super::super::table::TableRead;
+        let mut r = Recording::new();
+        r.push(compute(5));
+        r.push(Command::ComputeRootTable {
+            index: 0,
+            handle: 0x40,
+        });
+        r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+        r.push(Command::Dispatch { x: 2, y: 1, z: 1 });
+        let read = |handle| TableRead::of(0, handle, Some(&[0; 256]), None);
+        // Command 1 is not a dispatch: its read is no dispatch's.
+        r.set_dispatch_tables(vec![(1, vec![read(0x80)]), (2, vec![read(0x40)])]);
+        let mut host = Fake::default();
+        replay(&[&r], &mut host);
+        let tables_read: Vec<_> = host.computes.iter().map(|c| c.tables_read).collect();
+        assert_eq!(tables_read, [&[read(0x40)][..], &[]]);
     }
 
     #[test]

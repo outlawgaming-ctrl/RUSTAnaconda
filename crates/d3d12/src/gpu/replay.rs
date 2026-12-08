@@ -264,7 +264,7 @@ pub trait Resolve: Send + Sync {
     /// plan C4): its passes' launch blocks, the `waves` buffer they run
     /// in, its `stops` and the title region it writes; or why there are
     /// none: [`Unresolved::Compute`] when the resolver makes no dispatches.
-    fn compute(&self, dispatch: &ComputeDispatch) -> Result<ComputeArguments, Unresolved> {
+    fn compute(&self, dispatch: &ComputeDispatch<'_>) -> Result<ComputeArguments, Unresolved> {
         let _ = dispatch;
         Err(Unresolved::Compute)
     }
@@ -344,7 +344,7 @@ impl<R: Resolve + ?Sized> Resolve for Arc<R> {
         (**self).mesh_arguments(mesh)
     }
 
-    fn compute(&self, dispatch: &ComputeDispatch) -> Result<ComputeArguments, Unresolved> {
+    fn compute(&self, dispatch: &ComputeDispatch<'_>) -> Result<ComputeArguments, Unresolved> {
         (**self).compute(dispatch)
     }
 
@@ -667,6 +667,9 @@ pub struct Replayer {
     indirect_refused: Tally,
     /// The kinds of indirect dispatch whose first count of 0 was logged.
     empty_logged: BTreeSet<IndirectKind>,
+    /// Host lists split so far in the run
+    /// ([`Recorder::split_before_writing`]).
+    list_splits: u64,
 }
 
 impl Replayer {
@@ -688,7 +691,14 @@ impl Replayer {
             mesh_indirects_logged: FirstMeshIndirects::default(),
             indirect_refused: Tally::default(),
             empty_logged: BTreeSet::new(),
+            list_splits: 0,
         })
+    }
+
+    /// Host lists split so far in the run, so a dispatch could write a
+    /// region its list's draws read.
+    pub fn list_splits(&self) -> u64 {
+        self.list_splits
     }
 
     /// Replays `lists` in order into one host list and returns once the
@@ -717,6 +727,7 @@ impl Replayer {
             empty_logged: &mut self.empty_logged,
             submitted: None,
             unwaited: Vec::new(),
+            splits: 0,
         };
         let executed = replay(lists, &mut recorder, &mut self.stale);
         // `kept` lives past the wait: to the end of this call, or in
@@ -727,8 +738,10 @@ impl Replayer {
             failed,
             probes,
             unwaited,
+            splits,
             ..
         } = recorder;
+        self.list_splits += splits;
         self.log_new(&executed);
         log_totals(
             "draws",
@@ -1103,6 +1116,8 @@ struct Recorder<'a> {
     /// order: a fresh indirect argument is read only after a flush, which
     /// reads whether each stopped.
     unwaited: Vec<u64>,
+    /// Lists this execute split ([`Recorder::split_before_writing`]).
+    splits: u64,
 }
 
 /// What [`Recorder::set_draw_state`] sets of one draw or mesh pass.
@@ -1152,6 +1167,7 @@ impl Recorder<'_> {
         if self.list.is_none() || !reads_in(&self.read, start, bytes) {
             return Ok(());
         }
+        self.splits += 1;
         self.submit_open()
     }
 
@@ -1380,7 +1396,7 @@ impl Host for Recorder<'_> {
         Ok(())
     }
 
-    fn dispatch(&mut self, dispatch: &ComputeDispatch) -> Result<(), Unresolved> {
+    fn dispatch(&mut self, dispatch: &ComputeDispatch<'_>) -> Result<(), Unresolved> {
         let stops = self.dispatch_on_host(dispatch)?;
         self.unwaited.push(stops);
         Ok(())
@@ -1621,7 +1637,7 @@ impl Recorder<'_> {
     ///
     /// The `waves` buffer is not cleared: each wave's thread fills its
     /// whole state from the launch block before it runs.
-    fn dispatch_on_host(&mut self, dispatch: &ComputeDispatch) -> Result<u64, Unresolved> {
+    fn dispatch_on_host(&mut self, dispatch: &ComputeDispatch<'_>) -> Result<u64, Unresolved> {
         let arguments = self.resolve.compute(dispatch)?;
         self.split_before_writing(&arguments.region)?;
         if let Some((region1, _)) = &arguments.region1 {

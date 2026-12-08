@@ -52,15 +52,17 @@ use super::list::{self, List, POINTER_BYTES, VALUE_BYTES};
 use super::{
     is_kind, trace, unserved, Object, EXECUTE_COMMAND_LISTS, LIST_KIND, QUEUE_KIND, S_OK, TOKENS,
 };
-use crate::shaders::{title_bytes, title_write};
+use crate::shaders::{title_bytes, title_write, TitlePages};
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::list::replay::{Executed, FirstDispatches, FirstMeshIndirects};
-use anaconda_memory::list::table::{wanted_tables, TableRead, WriteTargets, TABLE_READ_BYTES};
+use anaconda_memory::list::table::{
+    wanted_tables, TableRead, TablesToRead, WriteTargets, TABLE_READ_BYTES,
+};
 use anaconda_memory::list::{Command, Recording};
 use anaconda_memory::GpuMemory;
 use anaconda_native::{with_run, RunContext};
 use anaconda_pipeline::root_signature::RootLayout;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, PoisonError};
@@ -341,8 +343,7 @@ fn read_dispatch_tables(recording: &mut Recording) {
             .unwrap_or_else(PoisonError::into_inner);
         wanted_tables(recording, &mut first, &mut first_meshes)
     };
-    let taken = wanted.logged;
-    for dispatch in &taken {
+    for dispatch in &wanted.logged {
         if let Some(signature) = dispatch.root_signature {
             log_root_signature_once(signature);
         }
@@ -350,29 +351,30 @@ fn read_dispatch_tables(recording: &mut Recording) {
             list::log_program_dispatch_argument(dispatch.program, arguments, offset);
         }
     }
-    // By command index, for replay's lookup; a dispatch both logged and
-    // made is read once.
-    let wanted: BTreeMap<_, _> = taken
-        .into_iter()
-        .map(|d| (d.index, d.tables))
-        .chain(wanted.meshes)
-        .chain(wanted.made)
-        .collect();
     let targets = super::write_targets();
+    let mut pages = TitlePages::default();
     let read = wanted
+        .by_command()
         .into_iter()
-        .map(|(index, tables)| (index, read_tables(tables, &targets)))
+        .map(|(index, wanted)| (index, read_tables(wanted, &targets, &mut pages)))
         .collect();
     drop(targets);
     recording.set_dispatch_tables(read);
 }
 
-/// Each of `tables`, by root parameter index and handle, read from title
-/// memory now and checked against `targets`.
-fn read_tables(tables: BTreeMap<u32, u64>, targets: &WriteTargets) -> Vec<TableRead> {
-    let read = tables.into_iter().map(|(table, handle)| {
-        let bytes = title_bytes(handle, TABLE_READ_BYTES);
-        TableRead::of(table, handle, bytes.as_deref(), targets)
+/// Each of `wanted`'s tables, by root parameter index and handle, copied
+/// once from title memory now, through `pages`; checked against
+/// `targets` when the read is logged. A table on a page not readable is
+/// unread.
+fn read_tables(
+    wanted: TablesToRead,
+    targets: &WriteTargets,
+    pages: &mut TitlePages,
+) -> Vec<TableRead> {
+    let targets = wanted.logged.then_some(targets);
+    let read = wanted.tables.into_iter().map(|(table, handle)| {
+        let bytes = pages.read::<{ TABLE_READ_BYTES as usize }>(handle);
+        TableRead::of(table, handle, bytes.as_ref().map(|b| &b[..]), targets)
     });
     read.collect()
 }
@@ -750,7 +752,20 @@ mod tests {
         }
         let gpu = Fake::default();
         hand_over(&gpu, &[list(&commands)], &HatchTally::new());
-        assert_eq!(gpu.dispatch_tables.lock().unwrap()[0], Some(read));
+        let unlogged = gpu.dispatch_tables.lock().unwrap()[0].clone().unwrap();
+        // Not logged, so not checked against the write targets: the same
+        // bytes, said unchecked, never as checked with no candidate.
+        let raw = |r: &[TableRead]| {
+            let descriptors = r[0].descriptors.clone().unwrap();
+            descriptors.iter().map(|d| d.raw).collect::<Vec<_>>()
+        };
+        assert_eq!(raw(&unlogged), raw(&read));
+        let line = unlogged[0].to_string();
+        assert!(
+            line.contains(&format!("[{at:#x}+0xc writes unchecked raw")),
+            "{line}"
+        );
+        assert!(!line.contains("writes candidate"), "{line}");
         let mut unmade = commands;
         unmade[0] = Command::ComputePipeline(ComputePipeline {
             program,
@@ -759,6 +774,27 @@ mod tests {
         let gpu = Fake::default();
         hand_over(&gpu, &[list(&unmade)], &HatchTally::new());
         assert_eq!(*gpu.dispatch_tables.lock().unwrap(), [None]);
+    }
+
+    #[test]
+    fn a_table_on_an_unmapped_page_is_unread_not_a_fault() {
+        // A program number no other test logs, so the cap is this test's.
+        let program = usize::MAX - 0xc0c;
+        // In the first page, which no system maps.
+        let handle = 0x10;
+        let commands = [
+            Command::ComputePipeline(ComputePipeline {
+                program,
+                form: ComputeForm::Waves,
+            }),
+            Command::ComputeRootTable { index: 1, handle },
+            Command::Dispatch { x: 1, y: 1, z: 1 },
+        ];
+        let gpu = Fake::default();
+        hand_over(&gpu, &[list(&commands)], &HatchTally::new());
+        let read = gpu.dispatch_tables.lock().unwrap()[0].clone().unwrap();
+        assert_eq!(read, [TableRead::of(1, handle, None, None)]);
+        assert_eq!(read[0].to_string(), "1 at 0x10: unread");
     }
 
     #[test]
