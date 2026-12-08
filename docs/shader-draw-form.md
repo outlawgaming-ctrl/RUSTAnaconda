@@ -3585,11 +3585,12 @@ compute, and drawn from what the waves exported.
    statements with the same values, so steps, stops and their order are
    unchanged; nothing is skipped: no switch, no hatch. The float unit's
    second run calls the same shape at the same dword. **The route:** each
-   entry's first line gives its shape tables' entries
+   entry's first line gives the entries of its shape tables and of its
+   instructions' own tables, lane patterns and fetch tables
    (`shape_table_entries`). FXC puts a table indexed at run time in its
    immediate constant buffer, at most 4096 entries of one element each,
    so an entry with more than `FXC_SHAPE_ENTRIES` (3072, a quarter left
-   for the lowering's other tables) goes to DXC, as one of at least
+   for the prelude's fixed tables) goes to DXC, as one of at least
    `ANACONDA_DXC_LEAST_BYTES` does; 0 there still sends none. A
    synthetic program of 1,201 instructions (300 each of `v_add_f32`,
    `v_mul_f32`, `v_mov_b32`, `s_add_u32`) went from 1,554,202 to 194,477
@@ -3612,10 +3613,11 @@ compute, and drawn from what the waves exported.
    label rule seen failing when removed; comments out of the key and on
    the rows; a dword with no case reading row 0, the row past the end
    seen failing when removed; the numbering by first dword; a program of
-   600 additions under 400 KB; the first line's count; the route by the
+   467 additions under 400 KB; the first line's count, a DPP lane table included; the route by the
    tables and its 0), and clippy-clean for a Windows target. Written for
    Windows CI, which has not run them: the program of many float and
-   lane cases with the largest tables FXC is given, ending and stopped by
+   lane cases, its stop numbers read from the argument table, with the
+   largest tables FXC is given, ending and stopped by
    a refusal, by FXC and by DXC, and one past those tables by DXC, each
    leaving the waves, memory, steps and stops by reason the interpreter
    leaves; the existing compares run the shaped form. Not run in the

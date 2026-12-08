@@ -136,7 +136,7 @@ pub const GROUP_GATHERS: &[u32] = &[
 /// memory.
 pub const GROUP_BARRIER: &[u32] = &[0xbf8a_0000, 0xbf81_0000];
 
-/// `v_sin_f32 v0, s1`: refused whatever the wave holds.
+/// `v_sin_f32 v0, v1`: refused whatever the wave holds.
 pub const REFUSED_SINE: u32 = 0x7e00_6b01;
 /// The VOP2 opcode field's shift.
 const VOP2_OP_SHIFT: u32 = 25;
@@ -163,11 +163,14 @@ fn vop2(op: u32, dst: u32, src0: u32, src1: u32) -> u32 {
     op << VOP2_OP_SHIFT | dst << VOP2_DST_SHIFT | src1 << VOP2_SRC1_SHIFT | src0
 }
 
-/// `count` float additions of a constant (v_add_f32) and as many integer
-/// additions (v_add_nc_u32), each pair of registers its own among 16, then
-/// `last`, if any, and `s_endpgm`: many cases of one float shape and of
-/// one lane shape (docs/shader-draw-form.md §12.4 step 31). The floats
-/// stay small sums of the constants from 0: exact, never denormal.
+/// `count` float additions of a constant (v_add_f32), each followed by an
+/// integer addition (v_add_nc_u32), and every third by a second, each pair
+/// of registers its own among 16, then `last`, if any, and `s_endpgm`:
+/// many cases of one float shape and of one lane shape
+/// (docs/shader-draw-form.md §12.4 step 31). The extra integer additions,
+/// which do not stop, move the float additions' dwords against their stop
+/// numbers, so those and the next dword come from the argument table. The
+/// floats stay small sums of the constants from 0: exact, never denormal.
 pub fn many_instances(count: u32, last: Option<u32>) -> Vec<u32> {
     let mut program = Vec::new();
     for i in 0..count {
@@ -175,7 +178,11 @@ pub fn many_instances(count: u32, last: Option<u32>) -> Vec<u32> {
         let constant = FLOAT_CONSTANTS[i as usize % FLOAT_CONSTANTS.len()];
         program.push(vop2(V_ADD_F32, dst, constant, src));
         let int = |reg| reg + CYCLED;
-        program.push(vop2(V_ADD_NC_U32, int(dst), VGPR_SOURCE + src, int(src)));
+        let sum = vop2(V_ADD_NC_U32, int(dst), VGPR_SOURCE + src, int(src));
+        program.push(sum);
+        if i % 3 == 0 {
+            program.push(sum);
+        }
     }
     program.extend(last);
     program.push(ENDPGM);

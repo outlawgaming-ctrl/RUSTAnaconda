@@ -328,7 +328,8 @@ fn most_fxc_takes(last: Option<u32>) -> u32 {
         let lowered = lower_compute(&many_instances(count, last), MANY_STEP_LIMIT);
         shape_table_entries(&lowered.hlsl)
     };
-    // Each addition adds two rows: the tables are past FXC's by then.
+    // Each addition adds two rows or more: the tables are past FXC's by
+    // then.
     let (mut taken, mut past) = (1, FXC_SHAPE_ENTRIES as u32 / 2);
     assert!(entries(taken) <= FXC_SHAPE_ENTRIES);
     assert!(entries(past) > FXC_SHAPE_ENTRIES);

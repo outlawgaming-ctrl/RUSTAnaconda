@@ -1208,11 +1208,13 @@ fn key(p: &DrawPipeline<'_>) -> PipelineKey {
 
 /// `hlsl` compiled for `profile` now, dumped and logged: by DXC for its
 /// stage's 6.0 profile when the text is at least
-/// `ANACONDA_DXC_LEAST_BYTES` long or its shape tables are more than FXC
+/// `ANACONDA_DXC_LEAST_BYTES` long or its tables are more than FXC
 /// takes, and DXC is available, else by FXC. The choice is by the text
 /// alone (its length and first line), so the same every run, for the
 /// workers and the in-line path alike. Without DXC a large entry goes to
-/// FXC, which may never finish, so a line says so at its start.
+/// FXC, which may never finish, and one whose tables FXC does not take
+/// fails to compile ("does not compile"); a line says so at its start.
+/// With the threshold 0 every entry goes to FXC, with no such line.
 fn compiled(hlsl: &str, profile: &'static str) -> Code {
     dump(hlsl, profile);
     if let Some(target) = dxc_target(hlsl, profile) {

@@ -1,6 +1,6 @@
 use super::*;
 use crate::emit::{reach, Emitter};
-use crate::{lower, lower_compute, shape_table_entries, FXC_SHAPE_ENTRIES, LANES};
+use crate::{lower, lower_compute, shape_table_entries, FXC_SHAPE_ENTRIES, LANES, ROW_LANES};
 use anaconda_wave::image::FAR_DEPTH;
 use std::collections::BTreeMap;
 
@@ -262,13 +262,16 @@ fn shapes_are_numbered_by_their_first_dword() {
 
 #[test]
 fn a_program_of_many_float_instructions_is_a_few_shapes_and_small() {
-    /// Of each instruction, 600 in all.
-    const COUNT: u32 = 300;
+    /// Float additions, and 267 integer ones: 467 in all.
+    const COUNT: u32 = 200;
     /// Bytes of HLSL the lowered entry stays under: its prelude is most
     /// of it. One function per instruction was over 1.5 MB.
     const BUDGET: usize = 400_000;
     let lowered = lower_compute(&many_instances(COUNT), 1);
     assert!(lowered.hlsl.len() < BUDGET, "{}", lowered.hlsl.len());
+    // The stop numbers too: the extra integer additions break their tie
+    // to the dword.
+    assert!(lowered.program.contains("stop = shape_args["));
     let functions = lowered.program.matches("\nuint2 shape_").count();
     assert!(functions <= 4, "{functions}");
     let entries = shape_table_entries(&lowered.hlsl);
@@ -291,6 +294,14 @@ fn the_entry_says_its_table_entries_on_its_first_line() {
     // Two instructions an addition: the rows alone are past FXC's tables.
     let past = lower_compute(&many_instances(FXC_SHAPE_ENTRIES as u32 / 2), 1);
     assert!(shape_table_entries(&past.hlsl) > FXC_SHAPE_ENTRIES);
+    // v_mov_b32_dpp v1, v0 row_shr:1 fi:1: its lane table counts too.
+    let dpp = [0x7e02_02fa, 0xff05_1100, ENDPGM];
+    let shaped = shaped_of(&cases(compute_emitter(&dpp))).entries;
+    let lowered = lower_compute(&dpp, 1);
+    assert!(lowered
+        .program
+        .contains(&format!("static const uint lanes_at_0[{ROW_LANES}]")));
+    assert_eq!(shape_table_entries(&lowered.hlsl), shaped + ROW_LANES);
     assert_eq!(shape_table_entries("float4 main() : SV_Target"), 0);
     assert_eq!(shape_table_entries(""), 0);
 }

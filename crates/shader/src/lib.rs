@@ -124,19 +124,20 @@ pub const FLOAT_ALIASES: &[(&str, &str)] = &[
     ("v_interp_p1_f32", "v_fma_f32"),
     ("v_interp_p2_f32", "v_fma_f32"),
 ];
-/// The most entries the shape tables of an entry FXC compiles may hold
+/// The most entries the tables that grow with the program, the shape
+/// tables and the instructions' own, of an entry FXC compiles may hold
 /// ([`shape_table_entries`]); an entry over it goes to DXC. FXC puts a
 /// table indexed at run time in the immediate constant buffer, 4096
 /// entries of 16 bytes at most, one entry per element; this leaves a
-/// quarter for the lowering's other tables.
+/// quarter for the prelude's fixed tables.
 pub const FXC_SHAPE_ENTRIES: usize = 3072;
 /// How a lowered entry's first line starts: the entries of its shape
-/// tables follow.
+/// tables and its instructions' tables follow.
 const SHAPE_ENTRIES_LINE: &str = "static const uint SHAPE_TABLE_ENTRIES = ";
 
-/// The entries of the shape tables, rows and arguments, of `hlsl`, an
-/// entry of a lowered program, as its first line gives them: 0 for other
-/// text. Reading one line, so cheap enough for every compile.
+/// The entries of the shape tables, rows and arguments, and of the
+/// instructions' tables (lane patterns, fetch tables) of `hlsl`, an entry
+/// of a lowered program, as its first line gives them: 0 for other text. Reading one line, so cheap enough for every compile.
 pub fn shape_table_entries(hlsl: &str) -> usize {
     let first = hlsl.lines().next().unwrap_or_default();
     first
@@ -144,6 +145,22 @@ pub fn shape_table_entries(hlsl: &str) -> usize {
         .and_then(|rest| rest.strip_suffix("u;"))
         .and_then(|n| n.parse().ok())
         .unwrap_or(0)
+}
+
+/// The elements of the constant arrays `text` declares, one a line as
+/// `static const <type> <name>[<count>] = ...`.
+fn array_entries(text: &str) -> usize {
+    text.lines()
+        .filter(|line| line.starts_with("static const "))
+        .filter_map(|line| {
+            line.split_once('[')?
+                .1
+                .split_once("] =")?
+                .0
+                .parse::<usize>()
+                .ok()
+        })
+        .sum()
 }
 
 /// The profile the lowered shader compiles for: no host wave operations
@@ -349,7 +366,8 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         0
     };
     // First, where the compile reads it (shape_table_entries).
-    let mut text = format!("{SHAPE_ENTRIES_LINE}{}u;\n", shaped.entries);
+    let entries = shaped.entries + array_entries(&emitter.tables);
+    let mut text = format!("{SHAPE_ENTRIES_LINE}{entries}u;\n");
     for (name, value) in [
         ("LANES", LANES),
         ("HELD", launched),
@@ -584,8 +602,8 @@ run();
 /// number, [`shape`]), which gives where the wave goes next and whether it
 /// stops; the case of the shape `shape_rows` gives the dword `pc` takes
 /// that pair, and a dword with no instruction reads shape 0, which has no
-/// case, as does one past the table. The switch is marked `[forcecase]`, a switch in the
-/// compiled code. Left to choose, FXC tries to flatten it and fails
+/// case, as does one past the table. The switch is marked `[forcecase]`,
+/// a switch in the compiled code. Left to choose, FXC tries to flatten it and fails
 /// ("internal error: l-value expected") on programs with several
 /// conditional branches, and on an assignment from inside a block of a case
 /// to a variable the loop carries. Marked `[branch]`, a chain of ifs, it

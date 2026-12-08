@@ -160,11 +160,12 @@ fn the_many_case_programs_end_or_stop_at_their_refusal_with_tables_by_the_additi
     // the refusal, and the shape tables grow with each addition.
     use anaconda_shader::{lower_compute, shape_table_entries};
     use corpus::compute::{interpreted_within, many_instances, REFUSED_SINE};
-    /// Additions of each kind.
+    /// Float additions.
     const COUNT: u32 = 40;
     /// More steps than the programs take.
     const LIMIT: u32 = 1000;
-    let instructions = 2 * COUNT;
+    // An integer addition after each float one, a second after every third.
+    let instructions = 2 * COUNT + COUNT.div_ceil(3);
     let (ended, _) = interpreted_within(&many_instances(COUNT, None), GROUP_THREADS, LIMIT);
     for (_, ran, end) in &ended {
         assert_eq!(*end, Ok(u64::from(instructions + 1)));
