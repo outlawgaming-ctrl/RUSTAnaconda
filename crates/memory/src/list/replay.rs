@@ -342,7 +342,7 @@ pub enum Unresolved {
     /// such count, so the bytes are most likely not one.
     MeshIndirectRange,
     /// A mesh dispatch under a mesh pipeline whose draw entries were not
-    /// made ([`Command::MeshPipeline`]): no pixel shader, or an entry
+    /// made ([`Command::MeshPipeline(MeshGap::EntriesRefused)`]): no pixel shader, or an entry
     /// refused (logged once a pipeline).
     MeshUndescribed,
     /// A draw (slot 12 or 13) while a mesh pipeline is bound: how the
@@ -2424,7 +2424,9 @@ mod tests {
         depth_desc, entry, render_target_desc, texture_desc, COLOR_FORMAT, DEPTH_FORMAT,
     };
     use super::super::target::{TargetView, DSV_TEXTURE2D, ENTRY_BYTES};
-    use super::super::{Pipeline, RenderTargets, DISPATCH_GROUPS_MAX, VERTEX_BUFFER_VIEW_BYTES};
+    use super::super::{
+        MeshGap, Pipeline, RenderTargets, DISPATCH_GROUPS_MAX, VERTEX_BUFFER_VIEW_BYTES,
+    };
     use super::*;
     use anaconda_pipeline::launch::{Source, SourceKind, StageMap};
     use anaconda_pipeline::root_signature::Descriptor;
@@ -3923,7 +3925,7 @@ mod tests {
         for unbind in [
             None,
             Some(Command::NoPipeline),
-            Some(Command::MeshPipeline),
+            Some(Command::MeshPipeline(MeshGap::EntriesRefused)),
             Some(pipeline(DESCRIPTION)),
         ] {
             let build = |_: &mut Recording| match unbind {
@@ -4136,7 +4138,14 @@ mod tests {
             buffer: 0xd659c4000,
         };
         let mesh = Command::DispatchMesh { x: 40, y: 1, z: 1 };
-        let mut r = drawn(|_| vec![Command::MeshPipeline, mesh, mesh_indirect, DRAW]);
+        let mut r = drawn(|_| {
+            vec![
+                Command::MeshPipeline(MeshGap::EntriesRefused),
+                mesh,
+                mesh_indirect,
+                DRAW,
+            ]
+        });
         // A graphics bind after the mesh one: its draw is made again.
         r.push(pipeline(DESCRIPTION));
         r.push(DRAW);
@@ -4234,7 +4243,10 @@ mod tests {
         );
         // A mesh pipeline whose entries were not made, over its groups.
         assert_eq!(
-            refused(vec![Command::MeshPipeline, mesh(4, 2, 1)]),
+            refused(vec![
+                Command::MeshPipeline(MeshGap::EntriesRefused),
+                mesh(4, 2, 1)
+            ]),
             Unresolved::MeshUndescribed
         );
         // Groups in y or z, over the state.
@@ -4918,7 +4930,7 @@ mod tests {
         push_indirect(&mut graphics, Some(Writer::Cpu));
         assert_eq!(refused(graphics), Unresolved::MeshNotBound);
         let mut undescribed = bound();
-        undescribed.push(Command::MeshPipeline);
+        undescribed.push(Command::MeshPipeline(MeshGap::EntriesRefused));
         push_indirect(&mut undescribed, Some(Writer::Cpu));
         assert_eq!(refused(undescribed), Unresolved::MeshUndescribed);
         // After a mark.

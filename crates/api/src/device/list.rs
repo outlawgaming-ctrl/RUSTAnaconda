@@ -950,8 +950,12 @@ fn pipeline_state(on: bool, this: *const List, words: Words) -> u32 {
                 ..
             }) => Some(Command::Pipeline(*d)),
             // A mesh pipeline whose entries were not made: its mesh
-            // dispatches are recorded, and refused by replay (§12).
-            Some(p) if p.mesh => Some(Command::MeshPipeline),
+            // dispatches are recorded, and refused by replay by why
+            // (§12, §12.4 step 25).
+            Some(Pipeline {
+                mesh_gap: Some(gap),
+                ..
+            }) => Some(Command::MeshPipeline(*gap)),
             _ => {
                 // Not a pipeline, or a graphics pipeline whose draw entries
                 // were not made: the call stays unserved, and the unbind is
@@ -1746,7 +1750,7 @@ mod tests {
         depth_desc, entry, render_target_desc, texture_desc, COLOR_FORMAT, DEPTH_FORMAT,
     };
     use anaconda_memory::list::target::{Target, TargetKind, DSV_TEXTURE2D};
-    use anaconda_memory::list::ARENA_BYTES_MAX;
+    use anaconda_memory::list::{MeshGap, ARENA_BYTES_MAX};
     use anaconda_pipeline::root_signature::{Descriptor, Register};
 
     /// A list as the creator makes it, alive for the process.
@@ -1861,7 +1865,7 @@ mod tests {
             }),
             compute: false,
             program: None,
-            mesh: false,
+            mesh_gap: None,
         });
         for pipeline in &pipelines {
             let p: *const c_void = (pipeline as *const Pipeline).cast();
@@ -1874,7 +1878,7 @@ mod tests {
             description: None,
             compute: false,
             program: None,
-            mesh: false,
+            mesh_gap: None,
         };
         let u: *const c_void = (&undescribed as *const Pipeline).cast();
         assert_eq!(pipeline_state(true, l, w(&[u as usize])), E_NOTIMPL);
@@ -1901,7 +1905,7 @@ mod tests {
             description: None,
             compute: true,
             program,
-            mesh: false,
+            mesh_gap: None,
         });
         for compute in [&numbered, &unread] {
             let c = compute as *const Pipeline as usize;
@@ -1924,18 +1928,22 @@ mod tests {
 
     #[test]
     fn a_mesh_pipeline_is_served_as_a_mesh_bind() {
-        let l = list();
-        let mesh = Pipeline {
+        let gaps = [MeshGap::NoPixelShader, MeshGap::EntriesRefused];
+        let [no_pixel, refused] = gaps.map(|gap| Pipeline {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
             description: None,
             compute: false,
             program: None,
-            mesh: true,
-        };
-        let m = &mesh as *const Pipeline as usize;
-        assert_eq!(pipeline_state(true, l, w(&[m])), S_OK);
-        assert_eq!(commands(l), [Command::MeshPipeline]);
+            mesh_gap: Some(gap),
+        });
+        let l = list();
+        for mesh in [&no_pixel, &refused] {
+            let m = mesh as *const Pipeline as usize;
+            assert_eq!(pipeline_state(true, l, w(&[m])), S_OK);
+        }
+        assert_eq!(commands(l), gaps.map(Command::MeshPipeline), "its gap");
         assert_eq!(marked(l), (0, None), "a mesh pipeline does not mark");
+        let m = &no_pixel as *const Pipeline as usize;
         let off = list();
         assert_eq!(pipeline_state(false, off, w(&[m])), E_NOTIMPL);
         assert_eq!(marked(off).1, Some(SET_PIPELINE_STATE));
@@ -1953,7 +1961,7 @@ mod tests {
             description: Some(made),
             compute: false,
             program: None,
-            mesh: true,
+            mesh_gap: None,
         };
         let l = list();
         let d = &described as *const Pipeline as usize;
@@ -2008,7 +2016,7 @@ mod tests {
             description,
             compute: false,
             program: None,
-            mesh: false,
+            mesh_gap: None,
         });
         let address = |p: &Pipeline| p as *const Pipeline as usize;
         let before = calls(SET_PIPELINE_STATE);

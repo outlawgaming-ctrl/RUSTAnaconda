@@ -129,7 +129,7 @@ pub fn draw_dump(
             c,
             Command::Pipeline(_)
                 | Command::NoPipeline
-                | Command::MeshPipeline
+                | Command::MeshPipeline(_)
                 | Command::ComputePipeline(_)
         )
     });
@@ -509,7 +509,7 @@ mod tests {
         depth_desc, entry, render_target_desc, texture_desc, COLOR_FORMAT, DEPTH_FORMAT,
     };
     use super::super::target::{TargetKind, TargetView, DSV_TEXTURE2D, ENTRY_BYTES};
-    use super::super::{Pipeline, RenderTargets, Topology};
+    use super::super::{MeshGap, Pipeline, RenderTargets, Topology};
     use super::*;
     use anaconda_pipeline::root_signature::Descriptor;
     use anaconda_pipeline::{TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE};
@@ -576,7 +576,7 @@ mod tests {
         );
         let mut mesh = Recording::new();
         mesh.push(pipeline(9));
-        mesh.push(Command::MeshPipeline);
+        mesh.push(Command::MeshPipeline(MeshGap::NoPixelShader));
         let fresh = Mutex::new(Dumps::new());
         assert_eq!(dump(&fresh, &mesh), None, "a mesh bind unbinds");
         assert_eq!(
