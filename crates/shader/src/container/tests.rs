@@ -1956,6 +1956,19 @@ fn a_view_heap_program_s_write_slots_are_named_only_through_heap_records_read() 
     assert!(!compute_writes(b"DXBC", READ).view_heap);
 }
 
+#[test]
+fn a_store_through_a_heap_record_at_a_run_time_index_is_not_known() {
+    // A table at s4, a constant at s5, the view heap's base at s6.
+    let rows = [[3, 0, 1, 0, 4], [0, 0, 1, 0, 0x105], [5, 0, 1, 0, 6]];
+    // `s_load_dwordx4 s[8:11], s[6:7], s9`: the record's offset is in a
+    // register, so which record is not known (§12.4 step 43).
+    let run_time_record = [0xf408_0203, 0x1200_0000];
+    let program = [&run_time_record[..], &STORE_S8, &[ENDPGM]].concat();
+    let writes = compute_writes(&compute_container_with_rows(&program, 7, &rows), 0x100);
+    assert!(writes.view_heap);
+    assert_eq!(writes.slots, Err(WritesUnknown::NotOffATable));
+}
+
 /// `s_load_dwordx8 s[8:15], s[4:5], 0x40`: a T# off slot 2 of the table
 /// at s4.
 const TABLE_T_SHARP_SLOT_2: [u32; 2] = [0xf40c_0202, 0xfa00_0040];

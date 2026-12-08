@@ -25,8 +25,9 @@ use super::draw::{
 use super::mesh::{meshlets, triangles};
 use super::turn;
 use crate::corpus::compute::{
-    TABLE_STORES, TABLE_STORES_CONSTANT_SGPR, TABLE_STORES_RECORD, TABLE_STORES_TABLE_SGPR,
-    TABLE_STORES_USER_SGPRS,
+    HEAP_LOADS, HEAP_LOADS_HEAP_SGPR, HEAP_LOADS_INDEX, HEAP_LOADS_INDEX_SGPR,
+    HEAP_LOADS_TABLE_SGPR, HEAP_LOADS_USER_SGPRS, TABLE_STORES, TABLE_STORES_CONSTANT_SGPR,
+    TABLE_STORES_RECORD, TABLE_STORES_TABLE_SGPR, TABLE_STORES_USER_SGPRS,
 };
 use crate::corpus::mesh::{self, FIRST_GROUP, GROUPS, MESH_GROUP};
 use crate::corpus::{PIXEL_SHAPE, STEP_LIMIT, VERTEX_FROM_SGPRS};
@@ -60,7 +61,7 @@ use anaconda_shader::{
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::export::ColourFormat;
 use anaconda_wave::fetch::{Fetch, Format, Input, FLOAT_BYTES};
-use anaconda_wave::memory::Memory;
+use anaconda_wave::memory::{Memory, RAW_BOUNDED};
 use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
@@ -1708,27 +1709,34 @@ fn dwords_at(address: u64, bytes: usize) -> Vec<u32> {
 /// [`TABLE_STORES`]' entry as program 0, its launch map a table at s4 and
 /// one root constant at s5, its rows naming table 0's `slots`.
 fn stores(slots: Vec<(u8, u16)>) -> Counts {
-    let lowered = lower_compute(TABLE_STORES, STEP_LIMIT);
+    let launch = StageMap {
+        user_sgprs: TABLE_STORES_USER_SGPRS,
+        sources: vec![
+            Source {
+                first: TABLE_STORES_TABLE_SGPR,
+                kind: SourceKind::Table { parameter: 0 },
+            },
+            Source {
+                first: TABLE_STORES_CONSTANT_SGPR,
+                kind: SourceKind::Constants {
+                    parameter: 1,
+                    count: 1,
+                },
+            },
+        ],
+    };
+    lowered_program(TABLE_STORES, launch, slots)
+}
+
+/// `program`'s entry as program 0, with its launch map and its rows
+/// naming table 0's `slots`.
+fn lowered_program(program: &[u32], launch: StageMap, slots: Vec<(u8, u16)>) -> Counts {
+    let lowered = lower_compute(program, STEP_LIMIT);
     Counts(ComputeProgram {
         hlsl: lowered.compute_waves(GROUP_THREADS).unwrap(),
-        launch: StageMap {
-            user_sgprs: TABLE_STORES_USER_SGPRS,
-            sources: vec![
-                Source {
-                    first: TABLE_STORES_TABLE_SGPR,
-                    kind: SourceKind::Table { parameter: 0 },
-                },
-                Source {
-                    first: TABLE_STORES_CONSTANT_SGPR,
-                    kind: SourceKind::Constants {
-                        parameter: 1,
-                        count: 1,
-                    },
-                },
-            ],
-        },
+        launch,
         table_slots: slots,
-        program: TABLE_STORES.to_vec(),
+        program: program.to_vec(),
         wave_dwords: lowered.layout.wave_dwords(),
         waves_a_group: 1,
         stop_names: draw_stop_names(lowered.stops()),
@@ -1862,6 +1870,167 @@ fn a_dispatch_whose_buffer_shares_the_tables_region_is_made() {
     assert_eq!(executed.dispatches_made, 1, "{executed:?}");
     assert_eq!(gpu.queue().timeline().sent(), sent + 1);
     assert_stored(&dwords_at(target, STORE_BYTES));
+}
+
+/// Where [`HEAP_LOADS`]' source dword lies in the title's allocation,
+/// and its value.
+const HEAP_SOURCE_AT: usize = 0x1000;
+const HEAP_SOURCE: u32 = 0xfeed_1234;
+
+/// [`HEAP_LOADS`]' entry as program 0: root table 0 at s4, the view heap
+/// at s5 and root constant 1, the record's index, at s6; its rows name
+/// table 0's slot 0.
+fn heap_loads() -> Counts {
+    let launch = StageMap {
+        user_sgprs: HEAP_LOADS_USER_SGPRS,
+        sources: vec![
+            Source {
+                first: HEAP_LOADS_TABLE_SGPR,
+                kind: SourceKind::Table { parameter: 0 },
+            },
+            Source {
+                first: HEAP_LOADS_HEAP_SGPR,
+                kind: SourceKind::ViewHeap,
+            },
+            Source {
+                first: HEAP_LOADS_INDEX_SGPR,
+                kind: SourceKind::Constants {
+                    parameter: 1,
+                    count: 1,
+                },
+            },
+        ],
+    };
+    lowered_program(HEAP_LOADS, launch, vec![(0, 0)])
+}
+
+/// A list that binds [`heap_loads`] with root table 0 at `table`, the
+/// view heap `heap` and root constant 1 [`HEAP_LOADS_INDEX`], and
+/// dispatches one group; with the table read as the queue reads it at the
+/// execute. Its writes are not known: the heap's records are not read.
+fn heap_load_list(table: u64, heap: ViewHeap) -> Recording {
+    let mut r = Recording::new();
+    r.push(Command::DescriptorHeaps {
+        ids: [Some(1), None],
+        view_heap: Some(heap),
+    });
+    r.push(Command::ComputePipeline(recorded::ComputePipeline {
+        program: 0,
+        form: recorded::ComputeForm::Waves,
+        writes: anaconda_memory::list::ProgramWrites::Unknown,
+        view_heap: true,
+        depth_assumed: false,
+        past_bound_zero: false,
+        lds_assumed: false,
+    }));
+    r.push(Command::ComputeRootSignature(1));
+    r.push(Command::ComputeRootTable {
+        index: 0,
+        handle: table,
+    });
+    let values = r.copy(&HEAP_LOADS_INDEX.to_le_bytes()).unwrap();
+    r.push(Command::ComputeRootConstants { index: 1, values });
+    r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+    let bytes = dwords_at(table, TABLE_READ_BYTES as usize);
+    let bytes: Vec<u8> = bytes.iter().flat_map(|d| d.to_le_bytes()).collect();
+    let read = TableRead::of(0, table, Some(&bytes), &WriteTargets::new(), false);
+    let index = r.commands().len() - 1;
+    r.set_dispatch_tables(vec![(index, vec![read])]);
+    r
+}
+
+/// Writes into `heap`'s record [`HEAP_LOADS_INDEX`] a raw bounded V# of
+/// the one dword at `source`, as the title writes one.
+fn write_heap_record(heap: &Allocation, source: u64) {
+    let v_sharp = [source as u32, (source >> 32) as u32, 4, RAW_BOUNDED];
+    let at = heap.address() + u64::from(HEAP_LOADS_INDEX) * DESCRIPTOR_BYTES as u64;
+    // SAFETY: the record lies in the test's allocation, not yet shared.
+    unsafe { std::ptr::copy_nonoverlapping(v_sharp.as_ptr(), at as *mut u32, v_sharp.len()) };
+}
+
+/// The title of [`heap_loads`], its source dword set, its table at
+/// [`STORE_TABLE_AT`] naming `target` in slot 0, and the heap in `heap`
+/// with its record naming the source; the heap's span and the table.
+fn heap_title(gpu: &Arc<GpuContext>, target: &Allocation, heap: &Allocation) -> (Title, ViewHeap) {
+    let title = Title::of(gpu, heap_loads(), BTreeSet::new(), |dwords| {
+        dwords.fill(UNTOUCHED);
+        dwords[HEAP_SOURCE_AT / 4] = HEAP_SOURCE;
+    });
+    target.commit(title.heaps());
+    write_table(
+        title.host as u64 + STORE_TABLE_AT as u64,
+        &[store_record(target.address())],
+    );
+    write_heap_record(heap, title.host as u64 + HEAP_SOURCE_AT as u64);
+    let span = ViewHeap {
+        start: heap.address(),
+        bytes: ALLOCATION_BYTES as u64,
+    };
+    (title, span)
+}
+
+/// What this proves (§12.4 step 43): a dispatch whose launch names the
+/// view heap, the heap in a commit of its own, is given the heap's commit
+/// as its second region and its buffer's as the third; the wave loads the
+/// heap record at a run-time index (a root constant, past the records the
+/// queue reads on the CPU) through the heap SGPR's low half, loads the
+/// dword that record names in the table's region, and stores it through
+/// table slot 0. Counted made with no stop; the heap and the table's
+/// region are unchanged.
+#[test]
+fn a_dispatch_loads_a_heap_record_at_a_run_time_index_from_the_heaps_region() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Made first, so freed after the heaps.
+    let (target, heap) = (Allocation::of(STORE_PATTERN), Allocation::of(0));
+    let (title, span) = heap_title(&gpu, &target, &heap);
+    heap.commit(title.heaps());
+    let (heap_before, title_before) = (
+        dwords_at(heap.address(), ALLOCATION_BYTES),
+        dwords_at(title.host as u64, HOST_BYTES),
+    );
+    let table = title.host as u64 + STORE_TABLE_AT as u64;
+    let executed = title.execute(&heap_load_list(table, span));
+    assert_eq!(
+        executed,
+        Executed {
+            dispatches_made: 1,
+            ..Executed::default()
+        }
+    );
+    let stored = dwords_at(target.address(), STORE_BYTES);
+    assert_eq!(stored[0], HEAP_SOURCE, "the dword the heap record names");
+    assert!(stored[1..].iter().all(|&d| d == STORE_PATTERN));
+    assert!(dwords_at(heap.address(), ALLOCATION_BYTES) == heap_before);
+    assert!(dwords_at(title.host as u64, HOST_BYTES) == title_before);
+}
+
+/// What this proves (§12.4 step 43): with the heap in memory never
+/// committed as title memory, the dispatch is refused as `Memory`, nothing
+/// recorded, and its buffer unchanged.
+#[test]
+fn a_dispatch_whose_heap_has_no_region_is_refused_as_memory() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    let (target, heap) = (Allocation::of(STORE_PATTERN), Allocation::of(0));
+    let (title, span) = heap_title(&gpu, &target, &heap);
+    let table = title.host as u64 + STORE_TABLE_AT as u64;
+    let executed = title.execute(&heap_load_list(table, span));
+    assert_eq!(executed.dispatches_made, 0, "{executed:?}");
+    assert_eq!(
+        executed.dispatches_refused.of(Unresolved::Memory),
+        1,
+        "{executed:?}"
+    );
+    assert!(dwords_at(target.address(), STORE_BYTES)
+        .iter()
+        .all(|&d| d == STORE_PATTERN));
 }
 
 /// What this proves: a named slot that holds a free-list link, not a view
