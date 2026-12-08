@@ -3700,3 +3700,53 @@ compute, and drawn from what the waves exported.
    those flows; neither has run it here. Not run in the game, and not
    checked against the console: the next run's count and the mesh draws
    made say whether a zero is enough there.
+
+33. Built, writes named by the slots a program stores through (after the
+   run of step 32). A stopped made dispatch, or a refused one, staled
+   every open buffer whenever any of the first eight descriptors of any
+   table it binds failed step 18's test, even a slot the program only
+   reads: a title-written typed descriptor, or an image view the host
+   did not serve. **Write slots:** each buffer store of a compute
+   program goes through a descriptor loaded whole off a table, or off
+   the view heap's base, at a fixed offset. The slots those offsets fall
+   in are the program's write slots: `writes_within_tables` returns
+   them as one mask over every table and the heap (`Some(0)` for a
+   program that writes no buffer), and `None` where it returned `false`,
+   or for a store whose offset starts no slot (a host record starts its
+   slot). The pipeline carries the mask (`write_slots`, 0 when its
+   writes are not known). **Tested and named by slot:** a table read
+   keeps the slots whose writes are not known (a buffer descriptor the
+   host did not write, an unserved view creation naming the slot, a slot
+   not read) and each slot's writable record's GPU-written buffers.
+   `writes_through(mask)` is not known when the table was not read or a
+   write slot is unknown, else the buffers the writable records in the
+   write slots overlap. A dispatch's writes are known when every write
+   slot it reads is known, and it may write only what those slots name;
+   other slots are neither tested nor named. Every writable record still
+   feeds the write targets. Exact under the two shortcuts already named
+   (an image write writes no buffer; a descriptor copied from an
+   unserved one is not followed); no switch, no hatch. **Evidence:** a
+   stop kept as unknown logs `(stopped, writes unknown)` in place of
+   `(stopped)`, through both stop paths, so a run tells a too-wide named
+   write set from an unknown one with one grep. Limit: a write slot that
+   holds no host record (a typed store through a title-written
+   descriptor, an unserved view) still stales every open buffer; one
+   mask serves every table, so a slot one table is stored through is
+   tested in every table the program binds.
+
+   Proof: compiled and unit tested (write slots of one store, of two
+   stores and through the heap; no store giving an empty mask; an offset
+   that starts no slot giving none, seen failing without the test; each
+   former not-named case giving none; per-slot naming, mask 0, a
+   title-written descriptor outside and inside the mask, an unserved
+   creation in and out of a write slot, seen failing with the old
+   whole-table test, a slot past those read, seen failing without it,
+   an unread table for every mask; through replay, a stopped dispatch
+   with write slot 4 and a title-written descriptor in slot 1 staling
+   only what slot 4 names, seen failing without the mask, and with that
+   descriptor in slot 4 every open buffer; the log's three texts and the
+   unknown flag through both stop paths, seen failing with the flag
+   forced to named), and clippy-clean for a Windows target. Not run in
+   the game: the next run gives the counts of mesh draws made and of
+   `MeshIndirectStale`, and the `(stopped, writes unknown)` lines for
+   the mesh argument buffers.
