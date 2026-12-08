@@ -133,8 +133,8 @@ fn subtract_with_borrow(a: u32, b: u32, borrow: bool) -> (u32, bool) {
     (difference, first || second)
 }
 
-/// The bits of a 24-bit multiply's sources that it reads (`v_mad_u32_u24`,
-/// `v_mad_i32_i24`): 23:0.
+/// The bits of a 24-bit multiply's sources that it reads (`v_mul_u32_u24`,
+/// `v_mad_u32_u24`, `v_mad_i32_i24`): 23:0.
 const MULTIPLY_24_BITS: u32 = 24;
 
 /// Source `a`'s low 24 bits, as an unsigned number.
@@ -319,6 +319,10 @@ pub const LANEWISE: &[(&str, Lanewise)] = &[
     (
         "v_add3_u32",
         Lanewise::Three(|a, b, c| a.wrapping_add(b).wrapping_add(c)),
+    ),
+    (
+        "v_mul_u32_u24",
+        Lanewise::Value(|a, b| low_24(a).wrapping_mul(low_24(b))),
     ),
     (
         "v_mad_u32_u24",

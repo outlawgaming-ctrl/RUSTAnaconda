@@ -469,6 +469,14 @@ const LANEWISE_CASES: &[LanewiseCase] = &[
         None,
     ),
     (
+        ("v_mul_u32_u24_e64 v1, v0, v2", &[0xd50b0001, 0x00020500]),
+        Some([
+            0x13ffffd8, 0x00000000, 0x00001ef0, 0x00000000, 0x13ffffd8, 0x00000000, 0x00001ef0,
+            0x00000000,
+        ]),
+        None,
+    ),
+    (
         ("v_mad_u32_u24 v1, v0, v2, v0", &[0xd5430001, 0x04020500]),
         Some([
             0x13ffffec, 0x80000000, 0x00001f11, 0xffffffff, 0x13ffffec, 0x80000000, 0x00001f11,
@@ -3084,6 +3092,14 @@ const INTEGER_EDGES: &[(Line, &[EdgeCase])] = &[
             (0x0100_0002, 0x0300_0003, 1, 7),
             (0x00ff_ffff, 2, 0xffff_ffff, 0x01ff_fffd),
             (0, 0xffff_ffff, 5, 5),
+        ],
+    ),
+    (
+        ("v_mul_u32_u24_e32 v1, v0, v2", &[0x16020500]),
+        &[
+            (0xffff_ffff, 0xffff_ffff, 0, 0xfe00_0001),
+            (0x0100_0002, 0x0300_0003, 0, 6),
+            (0x00ff_ffff, 2, 0, 0x01ff_fffe),
         ],
     ),
     (
