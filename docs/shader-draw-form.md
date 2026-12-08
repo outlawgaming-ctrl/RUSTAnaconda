@@ -3894,15 +3894,16 @@ compute, and drawn from what the waves exported.
     the resolver, run only in Windows CI: neither compiled nor run here.
     Not run in the game: the next run's hatch counts, and whether the
     desktop driver makes the group entries, say whether the form holds.
-36. Built, large shape tables read from buffers (after the run of step
-    34). Some compute programs got no host pipeline: the driver refused
+36. Built before its gate ran on hardware, so on an unverified
+    hypothesis: large shape tables read from buffers (after the run of
+    step 34). Some compute programs got no host pipeline: the driver refused
     `CreateComputePipelineState` with `E_OUTOFMEMORY` for their
     DXC-compiled `cs_6_0` entries, with video and system memory far from
-    full, and `-O3` (a third less DXIL) changed nothing. Over the DXC
+    full, and `-O3` (about a quarter less DXIL) changed nothing. Over the DXC
     compute entries of one run, the bytes of `static const` arrays split
-    the made from the refused exactly: every made entry held at most
-    about 62 KB of them, every refused one at least about 81 KB, each with
-    one array over 64 KiB; HLSL length, DXIL size and entry count did not
+    the made from the refused exactly: every made entry held under
+    64 KiB of them, every refused one more, each refused one with one
+    array over 64 KiB; HLSL length, DXIL size and entry count did not
     split them. **Hypothesis, not verified:** the driver keeps a shader's
     constant arrays in a bank of about 64 KiB and reports a larger one as
     out of memory; whether the cap is per array or in total is not known.
@@ -3932,14 +3933,19 @@ compute, and drawn from what the waves exported.
     same in both forms, so the route to DXC does not move. **Not split
     arrays:** several arrays each under the cap help only if the cap is
     per array, and turn the hottest read into a chain of range tests.
-    **Refused before FXC:** an entry whose tables FXC does not take
-    (`fxc_takes`) is refused before FXC, without DXC or with
-    `ANACONDA_DXC_LEAST_BYTES=0`: FXC would accept a buffered entry and
-    might never finish. The result is as before, no pipeline, counted as
-    any refused dispatch is; no switch, no hatch. **Evidence:** a refused
+    **Refused before FXC:** an entry whose tables are in buffers
+    (`tables_in_buffers`, by its `shape_rows` declaration) is refused
+    before FXC, without DXC or with `ANACONDA_DXC_LEAST_BYTES=0`: FXC
+    would accept it and might never finish. Such an entry got no pipeline
+    before either (its static tables were past FXC's), so the result is
+    the same, counted as any refused dispatch is; no switch, no hatch.
+    Every static entry, of any stage, goes to FXC without DXC as before,
+    however large its tables. **Evidence:** a refused
     compute pipeline's line ends with `(code of N bytes; tables: R rows
     and A args in buffers, S static entries)`. Limits: the cap is
-    bracketed, not measured; the instructions' own tables stay static
+    bracketed, not measured; a remade device cannot upload the tables
+    again, as the api hands each entry (its HLSL included) over once, a
+    limit older than this step; the instructions' own tables stay static
     and unbounded; the GPU cost of reading the tables from an upload
     heap is not measured.
 
@@ -3950,12 +3956,14 @@ compute, and drawn from what the waves exported.
     entries buffer, seen failing with the emitter's flag off; the entry
     carries the image through `compute_entry` and the api counts and
     releases its bytes; `fxc_takes` at FXC's limit, seen failing with
-    `<`), and clippy-clean for a Windows target. Written for Windows CI,
+    `<`; `tables_in_buffers` true for a buffered entry only and false
+    for a static one past FXC's tables, seen failing both with the
+    declaration misspelt and with `fxc_takes` added), and clippy-clean for a Windows target. Written for Windows CI,
     which has not run them: on WARP, a many-instances program past the
     static bound running from buffers as the interpreter does, and a
     program with tables in buffers handed through the descriptions and
-    dispatched by the recorder counting in the title region (the binds
-    not yet seen failing when removed). Written for the PC, ignored and
+    dispatched by the recorder counting in the title region, skipped
+    without DXC (the binds not yet seen failing when removed). Written for the PC, ignored and
     not run: the gate (`crates/d3d12/tests/dxc_tables.rs`, a work-folder
     entry with its tables edited into buffers by hand must get a
     pipeline on the hardware adapter) and the probe (synthetic entries

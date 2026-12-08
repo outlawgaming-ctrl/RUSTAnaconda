@@ -104,8 +104,8 @@ fn constant_arrays_of_each_size_get_a_pipeline_or_not() {
         .map(|n| vec![pair(n)])
         .collect();
     cases.extend([16_000, 16_384, 16_385, 32_768].map(|n| vec![single(n)]));
-    // About the largest pattern a driver made: a uint2 of 21 KB and a
-    // uint of 40 KB.
+    // A uint2 and a uint array together, in round sizes near the
+    // largest pattern a driver made.
     cases.push(vec![pair(2_700), single(10_000)]);
     // Each under 64 KiB, together over it: per array or in total.
     cases.push(vec![pair(6_000), pair(6_000)]);
