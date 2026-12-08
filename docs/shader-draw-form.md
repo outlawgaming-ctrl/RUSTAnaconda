@@ -2831,7 +2831,8 @@ compute, and drawn from what the waves exported.
    not a scan. Each run report adds a `[measure] replay:` line: dispatches
    made, indirect flushes, list splits, compile queue depth and longest
    wait, key bytes held by the compiled entries, made pipelines and
-   descriptions aside, and compute entries left with their HLSL bytes,
+   descriptions aside, and compute entries left with their HLSL bytes
+   (and, since step 26, their program bytes),
    all running totals (`HostCounters`). The report never waits on the
    replay or pipeline lock: a count behind one held is said `busy`, so a
    stuck replay still ends at the time limit. What is made or refused and
@@ -3293,3 +3294,41 @@ compute, and drawn from what the waves exported.
    or one whose read the host failed adds nothing, seen failing without
    the host check; the line names the gap), and clippy-clean for a Windows
    target. Not run in the game.
+26. Built, cost only: the non-buffer slot survey off the pipeline's
+   creation. Step 22's survey of which named table slots a compute
+   program never reads a buffer descriptor from
+   (`container::non_buffer_slots`: a second surveying emitter, reach and
+   provenance pass over the whole program) ran in `compute_entry`, inside
+   the title's own pipeline-create call. A run measured describing the
+   compute programs about 3.5 times slower with it, and loading stalled.
+   The entry now carries the program's dwords instead
+   (`ComputeEntry::program`, through `ComputeProgram` to `ComputeFacts`),
+   and replay surveys a program once, kept in `ComputeFacts::surveyed`,
+   at its first dispatch refused without the survey
+   (`list::resolve::with_non_buffer_slots`): a named slot read that holds
+   no buffer view, or a region refused for the dispatch's buffers. A
+   table not read or the table's own region refused asks no survey, as
+   the slots cannot lift them. Until a program is surveyed a buffer view
+   in a slot it reads no buffer from is taken as a buffer, as before
+   step 22 (a region opened for it, listed in the first made dispatch's
+   line and read back), and a region the first attempt opened stays open
+   when the dispatch is made again; once surveyed every dispatch passes
+   over it as step 22 does. A region refused for any of the dispatch's
+   buffers asks the survey, as a slot read as no buffer can hold the
+   buffer refused or one given a region before it: each such program pays
+   one survey, on the replay thread inside the title's execute call. Each
+   survey logs one line with its time and slots, so the next run shows
+   how many programs paid it and what it cost. The program's dwords are
+   held for the run (moved, not copied, from the parsed container): the
+   measure line counts them while the entries wait for the host (`program
+   bytes`); once taken they stay in `ComputeFacts`, not counted.
+   The provenance pass also finds a load site's dword by its number, not
+   by a search of the site map at each descriptor read. Results are
+   otherwise unchanged.
+
+   Proof: compiled and unit tested (the survey's slots from the entry's
+   program as before; the survey made only on a liftable refusal, once
+   known passed at once, a survey naming no slot leaving the refusal;
+   the entries' program bytes counted as they are kept, replaced and
+   taken), and clippy-clean for a Windows target. Not run in the game: the next
+   run tells the load time.

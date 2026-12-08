@@ -645,14 +645,31 @@ pub struct ComputeFacts {
     /// The descriptor table slots its launch rows name, root parameter and
     /// slot, once each: where a dispatch's buffers are read from.
     pub table_slots: Vec<(u8, u16)>,
-    /// The slots of `table_slots` the program never reads a buffer
-    /// descriptor from: passed over whatever it holds.
-    pub non_buffer_slots: Vec<(u8, u16)>,
+    /// The program's dwords, surveyed for [`ComputeFacts::non_buffer_slots`].
+    pub program: Vec<u32>,
+    /// The survey's slots once made: none until a dispatch needs it.
+    pub surveyed: OnceLock<Vec<(u8, u16)>>,
     /// Dwords of one wave's state.
     pub wave_dwords: usize,
     /// What each slot of the entry's `stops` buffer counts, as a draw's
     /// vertex names are kept; the second list is empty.
     pub stop_names: Arc<[Vec<String>; 2]>,
+}
+
+impl ComputeFacts {
+    /// The slots of `table_slots` the program never reads a buffer
+    /// descriptor from (`anaconda_shader::container::non_buffer_slots`),
+    /// passed over whatever they hold: surveyed at the first call, kept
+    /// for the rest.
+    pub fn non_buffer_slots(&self) -> &[(u8, u16)] {
+        self.surveyed.get_or_init(|| {
+            anaconda_shader::container::non_buffer_slots(
+                &self.program,
+                &self.launch,
+                &self.table_slots,
+            )
+        })
+    }
 }
 
 /// What a compute program's host pipeline came to.
@@ -832,7 +849,8 @@ impl DrawPipelines {
                     let facts = ComputeFacts {
                         launch: entry.launch,
                         table_slots: entry.table_slots,
-                        non_buffer_slots: entry.non_buffer_slots,
+                        program: entry.program,
+                        surveyed: OnceLock::new(),
                         wave_dwords: entry.wave_dwords,
                         stop_names: Arc::new([entry.stop_names, Vec::new()]),
                     };

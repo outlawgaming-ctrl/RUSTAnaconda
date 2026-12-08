@@ -106,8 +106,8 @@ use anaconda_memory::list::resolve::{
     dispatch_table_address, draw_work, fetch_assumed_line, fetch_buffer, fetch_view, image_address,
     launch_sgprs, made_line, memory_address, mesh_passes, mesh_work, placeholder, probe_line,
     region_refusal, resource_description, stops_reached, table_address, table_shadowed,
-    target_refusal, vertex_line, waves_bytes, DrawFacts, ProbedImage, RegionsRefusal, SlotBuffer,
-    COMPUTE_GROUPS_PER_PASS, MESH_GROUPS_PER_PASS,
+    target_refusal, vertex_line, waves_bytes, with_non_buffer_slots, DescriptorRefusal, DrawFacts,
+    ProbedImage, RegionsRefusal, SlotBuffer, COMPUTE_GROUPS_PER_PASS, MESH_GROUPS_PER_PASS,
 };
 use anaconda_memory::list::shader_view::{image_base, sampled};
 use anaconda_memory::list::target::{
@@ -122,6 +122,7 @@ use anaconda_shader::{
 use anaconda_texture::Description;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 
@@ -1216,8 +1217,58 @@ impl Resolve for DrawResolver {
                 );
             }
         })?;
-        let buffers = dispatch_buffers(&facts.table_slots, &facts.non_buffer_slots, dispatch)
-            .map_err(|refusal| {
+        // Buffers, then regions for them; a step refused is why the
+        // dispatch is refused.
+        enum Refused {
+            Descriptor(DescriptorRefusal),
+            Table(RegionRefusal),
+            Regions(RegionRefusal),
+        }
+        let attempt = |non_buffer: &[(u8, u16)]| {
+            let buffers = dispatch_buffers(&facts.table_slots, non_buffer, dispatch)
+                .map_err(Refused::Descriptor)?;
+            let address = dispatch_table_address(launch, dispatch)
+                .ok_or(Refused::Table(RegionRefusal::NoTable))?;
+            let first = self.writable_region(address).map_err(Refused::Table)?;
+            // Each named buffer the table's region does not hold is given
+            // the region at its address, up to the regions the launch
+            // block holds.
+            let given = dispatch_regions(
+                first,
+                &buffers,
+                COMPUTE_REGIONS,
+                |at| self.writable_region(at),
+                |r, view| r.holds(view.address, view.bytes()),
+            )
+            .map_err(|refusal| Refused::Regions(regions_refusal(refusal)))?;
+            Ok((buffers, address, given))
+        };
+        // The slots read as no buffer lift a slot read that holds no buffer
+        // view, or a region opened for a buffer view in one; not a table
+        // not read nor the table's own region.
+        let liftable = |refused: &Refused| match refused {
+            Refused::Descriptor(refusal) => refusal.raw.is_some(),
+            Refused::Table(_) => false,
+            Refused::Regions(_) => true,
+        };
+        let made = with_non_buffer_slots(
+            facts.surveyed.get().map(Vec::as_slice),
+            || {
+                // Once a program (`surveyed`), so each survey's cost is a
+                // line of the run.
+                let started = Instant::now();
+                let slots = facts.non_buffer_slots();
+                eprintln!(
+                    "[graphics] resolve: compute program {program}: surveyed in {:?} for slots read as no buffer: {slots:?}",
+                    started.elapsed()
+                );
+                slots
+            },
+            liftable,
+            attempt,
+        );
+        let (buffers, address, given) = made.map_err(|refused| match refused {
+            Refused::Descriptor(refusal) => {
                 // Keyed on the program, so another slot or value logs no more.
                 let mut inner = self.inner.lock().unwrap();
                 let said = inner.said.first(Said::Descriptor(program), |_| {
@@ -1227,32 +1278,20 @@ impl Resolve for DrawResolver {
                     eprintln!("[graphics] resolve: {line}");
                 }
                 Unresolved::ComputeDescriptor
-            })?;
-        // The line is made only the first time the program is refused for
-        // this reason.
-        let memory_refused = |why: RegionRefusal| {
-            let mut inner = self.inner.lock().unwrap();
-            if let Some(line) = inner
-                .said
-                .first(Said::Memory(program, why), Said::to_string)
-            {
-                eprintln!("[graphics] resolve: {line}");
             }
-            Unresolved::Memory
-        };
-        let address = dispatch_table_address(launch, dispatch)
-            .ok_or_else(|| memory_refused(RegionRefusal::NoTable))?;
-        let first = self.writable_region(address).map_err(memory_refused)?;
-        // Each named buffer the table's region does not hold is given the
-        // region at its address, up to the regions the launch block holds.
-        let given = dispatch_regions(
-            first,
-            &buffers,
-            COMPUTE_REGIONS,
-            |at| self.writable_region(at),
-            |r, view| r.holds(view.address, view.bytes()),
-        )
-        .map_err(|refusal| memory_refused(regions_refusal(refusal)))?;
+            // The line is made only the first time the program is refused
+            // for this reason.
+            Refused::Table(why) | Refused::Regions(why) => {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(line) = inner
+                    .said
+                    .first(Said::Memory(program, why), Said::to_string)
+                {
+                    eprintln!("[graphics] resolve: {line}");
+                }
+                Unresolved::Memory
+            }
+        })?;
         let (base, len) = (given[0].region.base, given[0].region.len);
         let regions: [Region; COMPUTE_REGIONS] = std::array::from_fn(|n| {
             given.get(n).map_or(Region::NONE, |g| Region {

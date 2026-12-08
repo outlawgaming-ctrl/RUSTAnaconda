@@ -234,7 +234,7 @@ pub struct SlotBuffer {
 /// A slot past those read is left to the wave, which stops at a read
 /// outside its regions, counted. A slot of `non_buffer`, which the
 /// program never reads a buffer descriptor from
-/// (`anaconda_shader::ComputeEntry::non_buffer_slots`), is passed over
+/// (`anaconda_shader::container::non_buffer_slots`), is passed over
 /// once its table was read, whatever it holds: an image's T# there is the
 /// image instruction's to take or refuse by its own name, not this
 /// check's, and a buffer view there is memory the program reads no
@@ -278,6 +278,38 @@ pub fn dispatch_buffers(
         });
     }
     Ok(buffers)
+}
+
+/// What `attempt` makes of a dispatch given the slots it passes over as
+/// no buffer's ([`dispatch_buffers`]' `non_buffer`): `known` when the
+/// program's non-buffer slots were already surveyed, otherwise none. Only
+/// when that is refused for a reason `liftable` says those slots can lift
+/// is the program surveyed (`survey`, as
+/// `anaconda_shader::container::non_buffer_slots`, kept by the caller so
+/// it runs once a program) and, if it names any slot, `attempt` made again
+/// with them. The survey costs about a lowering of the whole program, so
+/// it is not made for the many programs no dispatch needs it for
+/// (docs/shader-draw-form.md §12.4 step 26).
+pub fn with_non_buffer_slots<'a, T, E>(
+    known: Option<&'a [(u8, u16)]>,
+    survey: impl FnOnce() -> &'a [(u8, u16)],
+    liftable: impl Fn(&E) -> bool,
+    mut attempt: impl FnMut(&[(u8, u16)]) -> Result<T, E>,
+) -> Result<T, E> {
+    if let Some(non_buffer) = known {
+        return attempt(non_buffer);
+    }
+    match attempt(&[]) {
+        Err(refusal) if liftable(&refusal) => {
+            let non_buffer = survey();
+            if non_buffer.is_empty() {
+                Err(refusal)
+            } else {
+                attempt(non_buffer)
+            }
+        }
+        made => made,
+    }
 }
 
 /// A memory region a dispatch's waves are given ([`dispatch_regions`]),
@@ -1925,8 +1957,9 @@ mod tests {
         assert!(dispatch_buffers(&[(1, 0)], &[], &read_dispatch(&[target])).is_err());
     }
 
-    #[test]
-    fn a_named_slot_holding_an_image_passes_only_when_the_program_reads_no_buffer_there() {
+    /// An image's descriptor (a T#) of a one-texel texture: what a slot an
+    /// image instruction reads holds.
+    fn image_descriptor() -> [u8; 32] {
         use super::super::shader_view::fixture::texture_view_desc;
         use super::super::shader_view::{TextureView, R8G8B8A8_UNORM};
         use super::super::target::fixture::texture_desc;
@@ -1934,9 +1967,14 @@ mod tests {
         const IMAGE_AT: u64 = 0x4_0000_0000;
         let view = texture_view_desc(R8G8B8A8_UNORM);
         let desc = texture_desc(R8G8B8A8_UNORM, 1, 1);
-        let image = TextureView::checked(RESOURCE, IMAGE_AT, &view, &desc)
+        TextureView::checked(RESOURCE, IMAGE_AT, &view, &desc)
             .unwrap()
-            .descriptor();
+            .descriptor()
+    }
+
+    #[test]
+    fn a_named_slot_holding_an_image_passes_only_when_the_program_reads_no_buffer_there() {
+        let image = image_descriptor();
         let target = record(BUFFER_AT, 0x400);
         let dispatch = read_dispatch(&[target, image]);
         let named = [(0, 0), (0, 1)];
@@ -1965,6 +2003,49 @@ mod tests {
         let mut unread = read_dispatch(&[target, image]);
         unread.tables_read = &[];
         assert!(dispatch_buffers(&[(0, 1)], &[(0, 1)], &unread).is_err());
+    }
+
+    #[test]
+    fn the_non_buffer_slots_are_surveyed_only_when_a_dispatch_is_refused_without_them() {
+        use std::cell::Cell;
+        let image = image_descriptor();
+        let target = record(BUFFER_AT, 0x400);
+        let named = [(0, 0), (0, 1)];
+        let surveys = Cell::new(0);
+        let lazily = |dispatch: &ComputeDispatch<'_>, survey: &'static [(u8, u16)]| {
+            with_non_buffer_slots(
+                None,
+                || {
+                    surveys.set(surveys.get() + 1);
+                    survey
+                },
+                |refusal: &DescriptorRefusal| refusal.raw.is_some(),
+                |non_buffer| dispatch_buffers(&named, non_buffer, dispatch),
+            )
+        };
+        // Every named slot a buffer's: no survey.
+        let buffers = lazily(&read_dispatch(&[target, target]), &[(0, 1)]).unwrap();
+        assert_eq!((buffers.len(), surveys.get()), (2, 0));
+        // An image in a slot read as no buffer: surveyed, then passed over.
+        let images = read_dispatch(&[target, image]);
+        let buffers = lazily(&images, &[(0, 1)]).unwrap();
+        assert_eq!((buffers.len(), buffers[0].slot, surveys.get()), (1, 0, 1));
+        // Surveyed to name no slot: refused as without it.
+        let refusal = lazily(&images, &[]).unwrap_err();
+        assert_eq!((refusal.slot, surveys.get()), (1, 2));
+        // A refusal the slots cannot lift (a table not read): no survey.
+        let mut unread = read_dispatch(&[target, image]);
+        unread.tables_read = &[];
+        assert!(lazily(&unread, &[(0, 1)]).is_err());
+        assert_eq!(surveys.get(), 2);
+        // Once known, the slots are passed at once and no survey is made.
+        let known = with_non_buffer_slots(
+            Some(&[(0, 1)]),
+            || unreachable!("surveyed again"),
+            |_: &DescriptorRefusal| true,
+            |non_buffer| dispatch_buffers(&named, non_buffer, &images),
+        );
+        assert_eq!(known.unwrap().len(), 1);
     }
 
     /// Made-up regions as `(base, bytes)`, far apart: the table's, then

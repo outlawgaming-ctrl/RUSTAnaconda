@@ -1048,12 +1048,12 @@ pub struct ComputeEntry {
     /// once each ([`Evidence::table_slots`]): the only slots a dispatch
     /// reads its buffers from.
     pub table_slots: Vec<(u8, u16)>,
-    /// The slots of `table_slots` the program is shown never to read a
-    /// buffer descriptor from ([`non_buffer_slots`]): a dispatch passes
-    /// over one whatever it holds (an image's T#, a buffer view it opens
-    /// no region for), where it refuses any other slot holding no buffer
-    /// view (`anaconda_memory::list::resolve::dispatch_buffers`).
-    pub non_buffer_slots: Vec<(u8, u16)>,
+    /// The program's dwords, from which [`non_buffer_slots`] tells the
+    /// slots of `table_slots` it never reads a buffer descriptor from.
+    /// That survey is not made here, at the pipeline's creation, but at
+    /// replay, once a program's dispatch is refused for a reason the slots
+    /// can lift (`anaconda_memory::list::resolve::with_non_buffer_slots`).
+    pub program: Vec<u32>,
     /// Dwords of one wave's state in the `waves` buffer
     /// ([`Layout::wave_dwords`](crate::Layout::wave_dwords)): one wave a
     /// group.
@@ -1185,16 +1185,15 @@ pub fn compute_entry(container: &[u8]) -> Result<ComputeEntry, ComputeNotMade> {
         // At most GROUP_THREADS, checked above, so it fits.
         .compute_waves(x as usize)
         .map_err(|e| undescribed(format!("not made: {e}")))?;
-    let non_buffer_slots = non_buffer_slots(&shader.program, &launch, &table_slots);
     Ok(ComputeEntry {
         hlsl,
         stops: lowered.stops().to_vec(),
         stop_names: crate::draw_stop_names(lowered.stops()),
         launch,
         table_slots,
-        non_buffer_slots,
         wave_dwords: lowered.layout.wave_dwords(),
         depth_assumed: lowered.depth_assumed(),
+        program: shader.program,
     })
 }
 
@@ -1203,8 +1202,16 @@ pub fn compute_entry(container: &[u8]) -> Result<ComputeEntry, ComputeNotMade> {
 /// the provenance pass (`provenance::table_slots_read_as_buffers`): none
 /// when the pass cannot tell where a buffer descriptor comes from. A slot
 /// read only by an image instruction is among them; that instruction
-/// stops the wave by its own name when the lowering does not run it.
-fn non_buffer_slots(
+/// stops the wave by its own name when the lowering does not run it: a
+/// dispatch passes over such a slot whatever it holds (an image's T#, a
+/// buffer view it opens no region for), where it refuses any other slot
+/// holding no buffer view (`anaconda_memory::list::resolve::dispatch_buffers`).
+///
+/// It surveys the whole program, as costly as its lowering, so it is
+/// asked only when a dispatch is refused without it (docs/shader-draw-form.md
+/// §12.4 step 26), with a [`ComputeEntry`]'s `program`, `launch` and
+/// `table_slots`.
+pub fn non_buffer_slots(
     program: &[u32],
     launch: &StageMap,
     table_slots: &[(u8, u16)],
