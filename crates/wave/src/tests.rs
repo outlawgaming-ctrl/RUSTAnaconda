@@ -3549,14 +3549,15 @@ fn vcc_and_exec_tests_read_all_64_bits() {
 const BARRIER: Line = ("s_barrier", &[0xbf8a0000]);
 
 #[test]
-fn a_barrier_changes_nothing_while_lds_stays_refused_and_writes_outside_a_writable_wave() {
+fn a_barrier_changes_nothing_while_lds_stays_refused_outside_a_group_and_writes_outside_a_writable_wave(
+) {
     let mut wave = source_wave();
     let before = snapshot(&wave);
     assert_eq!(run(&mut wave, &[BARRIER, ENDPGM]), Ok(2));
     assert!(snapshot(&wave) == before, "a barrier writes no register");
     // The barrier is exact only while no wave can see another's LDS or
-    // memory writes (`Control::of`): LDS must stay refused until it is a
-    // real one.
+    // memory writes (`Control::of`): LDS stays refused outside a group,
+    // whose waves wait at a real one (`crate::group`).
     let lds: [Line; 2] = [
         ("ds_read_b32 v1, v0", &[0xd8d80000, 0x01000000]),
         ("ds_write_b32 v0, v1", &[0xd8340000, 0x00000100]),
@@ -3586,8 +3587,8 @@ fn a_barrier_changes_nothing_while_lds_stays_refused_and_writes_outside_a_writab
 /// Every opcode the decoder knows in the memory encodings, swept: each one
 /// that reaches LDS (every DS instruction but the three lane exchanges) or
 /// writes memory (a store or an atomic) must stay refused in a new wave,
-/// whose memory is read-only, or the barrier that runs as nothing is no
-/// longer exact. `anaconda-shader` lowers by the same `Wave64::refusal`,
+/// whose memory is read-only and which is in no group, or the barrier
+/// that runs as nothing is no longer exact. `anaconda-shader` lowers by the same `Wave64::refusal`,
 /// so its shaders keep stopping at every such access.
 #[test]
 fn every_shared_access_the_decoder_knows_stays_refused_for_the_barrier() {

@@ -218,7 +218,8 @@ impl Wave64 {
             "ds_swizzle_b32" => self.swizzle(inst, offset),
             "ds_bpermute_b32" => self.backward_permute(inst, offset),
             "ds_permute_b32" => self.forward_permute(inst, offset),
-            _ => Err(Refusal::Opcode),
+            // The LDS's own instructions, refused in a wave with none.
+            _ => self.lds_access(inst, name),
         }
     }
 

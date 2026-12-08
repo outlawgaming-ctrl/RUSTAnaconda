@@ -1,12 +1,13 @@
 //! A compute dispatch's wave as the host launches it (compute replay plan
 //! C2, section 2.3).
 //!
-//! A group is one wave of 1 to [`GROUP_THREADS`] threads: thread `t` of
-//! the group is lane `t`, and the lanes past the group's threads are not
-//! in EXEC at launch, so they load, store and write nothing. The wave is
-//! given writable memory ([`Wave64::writable`]), so it runs stores and
-//! atomics ([`store`]) and refuses `s_barrier` and LDS, which a group of
-//! one wave never needs.
+//! A wave holds 1 to [`GROUP_THREADS`] threads of its group: thread `t`
+//! of wave `w` is lane `t - 64 * w`, and the lanes past the group's
+//! threads are not in EXEC at launch, so they load, store and write
+//! nothing. The wave is given writable memory ([`Wave64::writable`]), so
+//! it runs stores and atomics ([`store`]). Launched alone ([`launch`]) it
+//! refuses `s_barrier` and LDS; a group's waves run together share both
+//! ([`crate::group`]).
 //!
 //! Where the wave finds its group's number and its threads' numbers is
 //! not seen on the console yet: no compute program's code was read when
@@ -22,11 +23,7 @@
 
 use crate::{Wave64, LANES, SGPRS};
 
-/// The most threads a group: one wave's lanes.
-// shortcut: groups of at most one wave of one dimension; a group of more
-// threads, or of two or three dimensions, is refused by name where the
-// dispatch is decoded (plan step C3) until a program that needs it is
-// seen.
+/// The most threads a wave of a group holds: its lanes.
 pub const GROUP_THREADS: usize = LANES;
 /// The VGPR that holds each lane's thread number in its group.
 pub const THREAD_VGPR: u8 = 0;
@@ -62,14 +59,34 @@ pub fn launch_exec(threads: usize) -> u64 {
 /// Panics when `group_sgpr` is not an SGPR, or `threads` is 0 or more
 /// than [`GROUP_THREADS`].
 pub fn launch(head: &Wave64, group_sgpr: usize, group: u32, threads: usize) -> Wave64 {
+    launch_wave(head, group_sgpr, group, threads, 0)
+}
+
+/// As [`launch`], wave `wave` of a group of `threads` threads, of as
+/// many waves as its threads fill ([`crate::group`]): EXEC
+/// [`launch_exec`] of the threads left for it, and [`THREAD_VGPR`] of
+/// lane `l` set to `64 * wave + l`. That the console numbers a group's
+/// threads so is assumed, as the rest of the launch is
+/// (`Hatch::ComputeLaunchAssumed`).
+///
+/// Panics when `group_sgpr` is not an SGPR, or `wave` is not a wave of
+/// the group.
+pub fn launch_wave(
+    head: &Wave64,
+    group_sgpr: usize,
+    group: u32,
+    threads: usize,
+    wave: usize,
+) -> Wave64 {
     assert!(group_sgpr < SGPRS, "s{group_sgpr} is not an SGPR");
+    let left = threads.saturating_sub(wave * LANES).min(GROUP_THREADS);
     let mut launched = head.clone();
     launched.writable = true;
     launched.gather_assumed = Some(crate::image::FAR_DEPTH);
-    launched.exec = launch_exec(threads);
+    launched.exec = launch_exec(left);
     launched.sgprs[group_sgpr] = group;
     for lane in 0..LANES {
-        launched.set_vgpr(THREAD_VGPR, lane, lane as u32);
+        launched.set_vgpr(THREAD_VGPR, lane, (wave * LANES + lane) as u32);
     }
     launched
 }
