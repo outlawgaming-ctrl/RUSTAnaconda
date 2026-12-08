@@ -80,14 +80,93 @@ pub const SCALAR_BELOW_THEN_PAST: &[u32] = &[
 ];
 
 /// A bounded descriptor of 0 bytes at the worlds' memory's base plus one,
-/// then the load of [`SCALAR_BELOW_THEN_PAST`]: the address is not
-/// dword-aligned and past the bound, and the bound is the stop (see
-/// [`FLOWS`]).
+/// then the load of [`SCALAR_BELOW_THEN_PAST`]: every dword is past the
+/// bound, so each reads 0 and no address is formed, unaligned as it would
+/// be (§12.4 step 32, see [`FLOWS`]).
 pub const SCALAR_UNALIGNED_PAST: &[u32] = &[
     0xbe80_03ff,
     0xffff_ff01,
     0xbe81_0381,
     0xbe82_0380,
+    0xbe83_03ff,
+    0x3101_4fac,
+    0xf428_0200,
+    0xfa00_0008,
+    ENDPGM,
+];
+
+/// The worlds' memory as a bounded descriptor of 16 bytes, then
+/// s_buffer_load_dwordx4 s[8:11], s[0:3], 0x8: two dwords inside the
+/// bound, two past it, which read 0 (§12.4 step 32, see [`FLOWS`]).
+pub const SCALAR_PARTLY_PAST: &[u32] = &[
+    0xbe80_03ff,
+    0xffff_ff00,
+    0xbe81_0381,
+    0xbe82_0390,
+    0xbe83_03ff,
+    0x3101_4fac,
+    0xf428_0200,
+    0xfa00_0008,
+    ENDPGM,
+];
+
+/// The worlds' memory as a bounded descriptor of 24 bytes, s12 =
+/// 0xffffffe0, then s_buffer_load_dwordx2 s[4:5], s[0:3], s12
+/// offset:0x10: both dwords far past the bound, below 4 GiB, read 0
+/// (§12.4 step 32, see [`FLOWS`]).
+pub const SCALAR_SGPR_PAST: &[u32] = &[
+    0xbe80_03ff,
+    0xffff_ff00,
+    0xbe81_0381,
+    0xbe82_0398,
+    0xbe83_03ff,
+    0x3101_4fac,
+    0xbe8c_03ff,
+    0xffff_ffe0,
+    0xf424_0100,
+    0x1800_0010,
+    ENDPGM,
+];
+
+/// As [`SCALAR_SGPR_PAST`] with s12 = 0xfffffff0: the offset sum reaches
+/// 4 GiB, which stays refused (see [`FLOWS`]).
+pub const SCALAR_PAST_4_GIB: &[u32] = &[
+    0xbe80_03ff,
+    0xffff_ff00,
+    0xbe81_0381,
+    0xbe82_0398,
+    0xbe83_03ff,
+    0x3101_4fac,
+    0xbe8c_03ff,
+    0xffff_fff0,
+    0xf424_0100,
+    0x1800_0010,
+    ENDPGM,
+];
+
+/// The worlds' memory as a bounded descriptor of 16 bytes, then
+/// s_buffer_load_dword s4, s[0:3], 0x100: one dword past the bound, which
+/// reads 0 through the load's operand (§12.4 step 32, see [`FLOWS`]).
+pub const SCALAR_ONE_PAST: &[u32] = &[
+    0xbe80_03ff,
+    0xffff_ff00,
+    0xbe81_0381,
+    0xbe82_0390,
+    0xbe83_03ff,
+    0x3101_4fac,
+    0xf420_0100,
+    0xfa00_0100,
+    ENDPGM,
+];
+
+/// The worlds' memory as a bounded descriptor of 23 bytes, then
+/// s_buffer_load_dwordx4 s[8:11], s[0:3], 0x8: the last dword straddles
+/// the bound, which stays refused (see [`FLOWS`]).
+pub const SCALAR_STRADDLE: &[u32] = &[
+    0xbe80_03ff,
+    0xffff_ff00,
+    0xbe81_0381,
+    0xbe82_0397,
     0xbe83_03ff,
     0x3101_4fac,
     0xf428_0200,
@@ -325,21 +404,16 @@ pub const FLOWS: &[&[u32]] = &[
         0xfa00_0008,
         ENDPGM,
     ],
-    &[
-        0xbe80_03ff,
-        0xffff_ff00,
-        0xbe81_0381,
-        0xbe82_0397,
-        0xbe83_03ff,
-        0x3101_4fac,
-        0xf428_0200,
-        0xfa00_0008,
-        ENDPGM,
-    ],
+    SCALAR_STRADDLE,
     // A scalar load's two causes in one load: the first dword's wins,
-    // the bound before the address.
+    // the bound before the address. Dwords wholly past the bound read 0
+    // (§12.4 step 32), but past 4 GiB of offset.
     SCALAR_BELOW_THEN_PAST,
     SCALAR_UNALIGNED_PAST,
+    SCALAR_PARTLY_PAST,
+    SCALAR_SGPR_PAST,
+    SCALAR_PAST_4_GIB,
+    SCALAR_ONE_PAST,
     // A descriptor as the title writes one (run 123): s0 = 0xffffff00,
     // s1 = 0x100001 (stride 16), s2 = 30 records, s3 = 0x2403c (another
     // format and channel selects, which a scalar load does not look at),

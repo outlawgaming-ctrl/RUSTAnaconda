@@ -1570,56 +1570,129 @@ fn a_wide_scalar_load_reads_a_run_of_dwords_into_a_run_of_sgprs() {
     assert_eq!(wave.sgprs[8..12], [0x5002, 0x5003, 0x5004, 0x5005]);
 }
 
+/// A wave whose s[0:3] is a bounded descriptor of `bytes` bytes at the
+/// tests' memory, with s[4..20] set to a value no load reads, so that a
+/// zero read is seen written.
+fn bounded(bytes: u32) -> Wave64 {
+    let mut wave = memory_wave();
+    let high = (MEMORY_BASE >> u32::BITS) as u32;
+    wave.sgprs[..4].copy_from_slice(&[MEMORY_BASE as u32, high, bytes, RAW_BOUNDED]);
+    wave.sgprs[4..20].fill(UNTOUCHED);
+    wave
+}
+
 #[test]
-fn a_bounded_descriptor_reads_within_its_bytes_and_refuses_past_them() {
+fn a_bounded_descriptor_reads_within_its_bytes_and_zero_wholly_past_them() {
     assert_eq!(
         RAW_BOUNDED, 0x3101_4fac,
         "raw dwords, the byte offset checked"
     );
-    let bounded = |bytes: u32| {
-        let mut wave = memory_wave();
-        let high = (MEMORY_BASE >> u32::BITS) as u32;
-        wave.sgprs[..4].copy_from_slice(&[MEMORY_BASE as u32, high, bytes, RAW_BOUNDED]);
-        wave
-    };
-    // Bytes 8 to 24: inside a bound of 24, past one of 23.
-    let mut wave = bounded(24);
-    run(&mut wave, &[LOAD_X4_AT_8, ENDPGM]).unwrap();
-    assert_eq!(wave.sgprs[8..12], [0x5002, 0x5003, 0x5004, 0x5005]);
-    for bytes in [23, 8, 0] {
+    // Bytes 8 to 24: all inside a bound of 24, two of four inside one of
+    // 16, none inside 8 or 0. Each dword past is 0, and counted.
+    let cases: [(u32, [u32; 4], u64); 4] = [
+        (24, [0x5002, 0x5003, 0x5004, 0x5005], 0),
+        (16, [0x5002, 0x5003, 0, 0], 2),
+        (8, [0; 4], 4),
+        (0, [0; 4], 4),
+    ];
+    for (bytes, want, zeroed) in cases {
         let mut wave = bounded(bytes);
-        let before = snapshot(&wave);
-        assert_eq!(
-            refusal(run(&mut wave, &[LOAD_X4_AT_8, ENDPGM])),
-            SCALAR_PAST_BOUND,
-            "{bytes}"
-        );
-        assert!(snapshot(&wave) == before, "{bytes} wrote");
+        run(&mut wave, &[LOAD_X4_AT_8, ENDPGM]).unwrap();
+        assert_eq!(wave.sgprs[8..12], want, "{bytes}");
+        assert_eq!(wave.past_bound_zeroed, zeroed, "{bytes}");
     }
-    // Each dword in order, the bound before the memory: a first dword
-    // outside the memory is not given though a later one is past the
-    // bound; an unaligned base past the bound is past the bound.
-    let mut below = bounded(12);
-    below.sgprs[0] = (MEMORY_BASE as u32).wrapping_sub(0x200);
-    let mut unaligned = bounded(0);
-    unaligned.sgprs[0] += 1;
-    for (mut wave, want) in [(below, NOT_GIVEN), (unaligned, SCALAR_PAST_BOUND)] {
-        let before = snapshot(&wave);
-        assert_eq!(refusal(run(&mut wave, &[LOAD_X4_AT_8, ENDPGM])), want);
-        assert!(snapshot(&wave) == before, "{want:?} wrote");
-    }
-    // With a stride the bound is the records times it: 2 of 16 bytes hold
-    // bytes 8 to 24, 1 does not.
-    for (records, read) in [(2, true), (1, false)] {
-        let mut wave = bounded(records);
-        wave.sgprs[1] |= 16 << 16;
-        let result = run(&mut wave, &[LOAD_X4_AT_8, ENDPGM]);
-        assert_eq!(result.is_ok(), read, "{records} records");
-    }
+    // A two-dword load half past the bound.
+    let mut wave = bounded(4);
+    run(&mut wave, &[LOAD_X2, ENDPGM]).unwrap();
+    assert_eq!(wave.sgprs[4..6], [0x5000, 0]);
+    assert_eq!(wave.past_bound_zeroed, 1);
+    // A bound that is not a multiple of 4: the dword across it is refused
+    // (the guides disagree there), and nothing is written or counted.
+    let mut wave = bounded(23);
+    let before = snapshot(&wave);
+    assert_eq!(
+        refusal(run(&mut wave, &[LOAD_X4_AT_8, ENDPGM])),
+        SCALAR_PAST_BOUND
+    );
+    assert!(snapshot(&wave) == before, "a straddle wrote");
+    assert_eq!(wave.past_bound_zeroed, 0);
     // A swizzled one is not read.
     let mut wave = bounded(24);
     wave.sgprs[1] |= 1 << 31;
     assert_eq!(refusal(run(&mut wave, &[LOAD_X4_AT_8, ENDPGM])), DESCRIPTOR);
+}
+
+#[test]
+fn a_dword_past_the_bound_forms_no_address_but_one_inside_still_must() {
+    // An unaligned base wholly past the bound reads zeros: no address is
+    // formed, so its alignment is not looked at.
+    let mut unaligned = bounded(0);
+    unaligned.sgprs[0] += 1;
+    run(&mut unaligned, &[LOAD_X4_AT_8, ENDPGM]).unwrap();
+    assert_eq!(unaligned.sgprs[8..12], [0; 4]);
+    // Each dword in order: a first dword inside the bound and outside the
+    // memory is not given though a later one is past the bound.
+    let mut below = bounded(12);
+    below.sgprs[0] = (MEMORY_BASE as u32).wrapping_sub(0x200);
+    let before = snapshot(&below);
+    assert_eq!(refusal(run(&mut below, &[LOAD_X4_AT_8, ENDPGM])), NOT_GIVEN);
+    assert!(snapshot(&below) == before, "a refused load wrote");
+    assert_eq!(below.past_bound_zeroed, 0, "a refused load counted");
+}
+
+#[test]
+fn a_stride_widens_a_scalar_load_s_bound_to_the_records_times_it() {
+    // 2 records of 16 bytes hold bytes 8 to 24; 1 holds two of the dwords.
+    let cases: [(u32, [u32; 4]); 2] = [
+        (2, [0x5002, 0x5003, 0x5004, 0x5005]),
+        (1, [0x5002, 0x5003, 0, 0]),
+    ];
+    for (records, want) in cases {
+        let mut wave = bounded(records);
+        wave.sgprs[1] |= 16 << 16;
+        run(&mut wave, &[LOAD_X4_AT_8, ENDPGM]).unwrap();
+        assert_eq!(wave.sgprs[8..12], want, "{records} records");
+    }
+}
+
+/// `s_buffer_load_dwordx2 s[4:5], s[0:3], s12 offset:0x10`.
+const LOAD_X2_SGPR: Line = (
+    "s_buffer_load_dwordx2 s[4:5], s[0:3], s12 offset:0x10",
+    &[0xf4240100, 0x18000010],
+);
+
+#[test]
+fn an_sgpr_offset_far_past_the_bound_reads_zeros_but_one_past_4_gib_is_refused() {
+    let mut wave = bounded(24);
+    wave.sgprs[12] = 0xffff_ffe0;
+    run(&mut wave, &[LOAD_X2_SGPR, ENDPGM]).unwrap();
+    assert_eq!(wave.sgprs[4..6], [0, 0]);
+    assert_eq!(wave.past_bound_zeroed, 2);
+    // The immediate plus the SGPR at 4 GiB and past: whether the console
+    // wraps the sum is not stated.
+    for register in [0xffff_fff0, 0xffff_fff4, 0xffff_fffc] {
+        let mut wave = bounded(24);
+        wave.sgprs[12] = register;
+        let before = snapshot(&wave);
+        assert_eq!(
+            refusal(run(&mut wave, &[LOAD_X2_SGPR, ENDPGM])),
+            SCALAR_PAST_BOUND,
+            "{register:#x}"
+        );
+        assert!(snapshot(&wave) == before, "{register:#x} wrote");
+    }
+}
+
+#[test]
+fn a_one_dword_load_past_the_bound_writes_0_through_its_operand() {
+    let mut wave = bounded(0x100);
+    run(&mut wave, &[LOAD_0X100, ENDPGM]).unwrap();
+    assert_eq!(wave.sgprs[4], 0);
+    assert_eq!(wave.past_bound_zeroed, 1);
+    let mut wave = bounded(0x104);
+    run(&mut wave, &[LOAD_0X100, ENDPGM]).unwrap();
+    assert_eq!(wave.sgprs[4], 0x5040);
+    assert_eq!(wave.past_bound_zeroed, 0);
 }
 
 #[test]

@@ -151,6 +151,10 @@ pub struct Wave64 {
     /// Instructions whose result the lane order decided: two active
     /// lanes wrote one dword ([`store`]). An approximation, counted.
     pub lane_order_chosen: u64,
+    /// Dwords of scalar loads that lay wholly past their descriptor's
+    /// bound and read 0 ([`memory`]): the zero is the RDNA3 and RDNA4
+    /// guides' rule, so an approximation, counted.
+    pub past_bound_zeroed: u64,
     /// How many lanes the wave was launched with, from lane 0: all 64, or
     /// fewer for the wave of a draw's one vertex or pixel (see [`launch`]).
     pub launched: usize,
@@ -270,6 +274,7 @@ impl Wave64 {
             memory: memory::Memory::default(),
             writable: false,
             lane_order_chosen: 0,
+            past_bound_zeroed: 0,
             launched: LANES,
             pixel_quads: false,
             image: None,

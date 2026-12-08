@@ -14,8 +14,9 @@
 //! 1, no bound, every record) and the one the host writes for a title's
 //! buffer view (a stride of 0 and a bound of `num_records` bytes, checked
 //! on the byte offset alone, `OOB_SELECT_RAW`, as Mesa's RADV writes a
-//! storage buffer for gfx10). A read past the bound is refused, not read
-//! as 0: what the console returns there is not established. How the
+//! storage buffer for gfx10). A lane read past the bound is refused, not
+//! read as 0: what the console returns there is not established (a scalar
+//! load's is read as 0, below). How the
 //! hardware reads through any other shape is not established here, so it
 //! is refused.
 //!
@@ -79,11 +80,17 @@
 //! to `s_load_dwordx16`). Only a canonical pointer is read: its upper 16
 //! bits clear, as the descriptor's base has them, and dword-aligned.
 //! Every dword is read before any is written, so a refused load writes
-//! nothing. A scalar load names each cause of a dword not read on its
-//! own, so that a stop says which: past its descriptor's bound
-//! ([`SCALAR_PAST_BOUND`]), at an address that is not dword-aligned
-//! ([`SCALAR_UNALIGNED`]), or in no memory the wave was given
-//! ([`NOT_GIVEN`]). Each dword is checked in order, the bound first.
+//! nothing. A dword of a load through a descriptor that lies wholly at or
+//! past the bound reads 0, and no address is formed for it: the RDNA 2
+//! ISA guide's §7.5 says only that the read "is not performed" for such
+//! a dword, checked per dword; the RDNA3 and RDNA4 guides' §8.4.1 say an
+//! out-of-range dword returns zero (docs/shader-draw-form.md §12.4 step
+//! 32). Each such dword is counted ([`Wave64::past_bound_zeroed`]). A
+//! scalar load names each cause of a dword not read on its own, so that
+//! a stop says which: one that straddles its descriptor's bound or lies
+//! past 4 GiB ([`SCALAR_PAST_BOUND`]), at an address that is not
+//! dword-aligned ([`SCALAR_UNALIGNED`]), or in no memory the wave was
+//! given ([`NOT_GIVEN`]). Each dword is checked in order, the bound first.
 
 use crate::access::{first_sgpr, Register};
 use crate::store::LaneWrite;
@@ -169,11 +176,15 @@ pub const DESCRIPTOR: Refusal =
 pub const NOT_GIVEN: Refusal =
     Refusal::Unestablished("a load from memory the wave was not given, or not dword-aligned");
 
-/// What it gives a scalar load through a descriptor of a dword that ends
-/// past the descriptor's bound. Told apart from [`NOT_GIVEN`] so that a
-/// stop says which; what the console reads there is not established.
-pub const SCALAR_PAST_BOUND: Refusal =
-    Refusal::Unestablished("a scalar load past its descriptor's bound");
+/// What it gives a scalar load through a descriptor of a dword that
+/// straddles the descriptor's bound, or lies at or past 4 GiB of offset.
+/// Told apart from [`NOT_GIVEN`] so that a stop says which. A dword wholly
+/// past the bound reads 0 (docs/shader-draw-form.md §12.4 step 32); for
+/// one that straddles a bound not a multiple of 4 the guides disagree,
+/// and whether the console wraps a 32-bit offset sum is not stated.
+pub const SCALAR_PAST_BOUND: Refusal = Refusal::Unestablished(
+    "a scalar load of a dword that straddles its descriptor's bound or lies past 4 GiB",
+);
 /// What it gives a scalar load from an address that is not dword-aligned:
 /// [`NOT_GIVEN`]'s other cause, told apart for a scalar load.
 pub const SCALAR_UNALIGNED: Refusal =
@@ -589,6 +600,20 @@ impl Buffer {
             Ok(self.base + at)
         } else {
             Err(NOT_GIVEN)
+        }
+    }
+
+    /// The address of the dword at byte `at` a scalar load reads, or
+    /// `None` when the dword lies wholly at or past the bound: it reads 0
+    /// and no address is formed (§12.4 step 32). A dword that straddles
+    /// the bound, or one at or past 4 GiB, is [`SCALAR_PAST_BOUND`].
+    pub fn scalar_dword_at(&self, at: u64) -> Result<Option<u64>, Refusal> {
+        match self.bound {
+            None => Ok(Some(self.base + at)),
+            // Whether the console wraps a 32-bit offset sum is not stated.
+            Some(_) if at > u64::from(u32::MAX) => Err(SCALAR_PAST_BOUND),
+            Some(bound) if at >= u64::from(bound) => Ok(None),
+            Some(_) => self.dword_at(at).map(Some).map_err(|_| SCALAR_PAST_BOUND),
         }
     }
 }
@@ -1307,12 +1332,15 @@ impl Wave64 {
         };
         let offset = load.offset_in(&self.sgprs);
         // Each dword's reason by name, the bound's first, so that a stop
-        // says which (§12.4 step 29).
+        // says which (§12.4 step 29). A dword wholly past the bound reads
+        // 0 (§12.4 step 32).
+        let mut zeroed = 0;
         let read = (0..u64::from(load.count))
             .map(|i| {
-                let address = buffer
-                    .dword_at(offset + i * DWORD_BYTES)
-                    .map_err(|_| SCALAR_PAST_BOUND)?;
+                let Some(address) = buffer.scalar_dword_at(offset + i * DWORD_BYTES)? else {
+                    zeroed += 1;
+                    return Ok(0);
+                };
                 self.memory
                     .dword(address)
                     .ok_or(match address % DWORD_BYTES {
@@ -1321,6 +1349,7 @@ impl Wave64 {
                     })
             })
             .collect::<Result<Vec<u32>, Refusal>>()?;
+        self.past_bound_zeroed += zeroed;
         match load.run() {
             Some(first) => self.store_sgprs(first, &read),
             None => {
