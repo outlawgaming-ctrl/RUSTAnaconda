@@ -788,6 +788,12 @@ run 63, run 68, run 69, run 78, run 83, run 88 or run 92:
 | device 21 | `CreateDepthStencilView(resource, *const D3D12_DEPTH_STENCIL_VIEW_DESC, CPU handle by value)`, the PC slot, as device 20; run 86 read its one call site and all 256 logged calls come from it, under the same argument shapes; served for no flags with a 2D texture view (dimension 3, 33 calls) or a 2D texture array view (dimension 4, 222 calls, mip, first slice and slice count in the PC layout), the slices inside the resource's array; flags 1, 2 or 3 (one to three calls each) and the multisampled form (one call) stay unserved; the other checks, the record and the count are device 20's, except that a depth view may also be a depth format of its typeless resource's family (R32G8X24_TYPELESS as D32_FLOAT_S8X24_UINT, which run 94 logged on description 3's depth target, and R32, R24G8 and R16 typeless as D32_FLOAT, D24_UNORM_S8_UINT and D16_UNORM; first-draw PR O) |
 | device 70 | a buffer view at an address, `(*const D3D12_RESOURCE_DESC, *const view description, *mut descriptor)`, no stack argument; two call sites read in run 78, a third at load is not; served for the two forms those sites build only: a structured view and a raw view of dwords over a plain buffer, the elements filling the buffer, the buffer's bytes readable (at most 64 KiB) and the descriptor writable; the host writes its own 32-byte record into the descriptor, and each view made counts `Hatch::GraphicsNotServed` until a root table is decoded; the first four served calls, and each served call of a frame logged in order, name their callers, so a run shows a call from the unread site that passed the checks |
 
+The frame wait, device method 80's op 2, keeps the interval the title sets
+at device slot 78, on a host clock until step 3. `ANACONDA_FRAME_HZ=N` makes
+each wait last at most 1/N s, only ever shorter than the title's interval
+and each such wait counted as `Hatch::FrameIntervalShortened`, to measure how
+fast the host can go; frames then run ahead of the title's own timing.
+
 Call-site notes, run logs and argument values stay out of git (DATA-RULES).
 Code and docs cite run numbers, slot numbers and proven signatures only. A
 slot's signature is added to this section in the change that serves it, with
