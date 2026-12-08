@@ -91,6 +91,7 @@ use super::replay::{
     self, Arguments, ComputeArguments, MeshArguments, MeshPass, Pipeline, Resolve,
 };
 use super::title_memory::{self, Held};
+use crate::said::{RegionRefusal, Said, SaidOnce, Span, Subject};
 use crate::upload_ring::UploadRing;
 use anaconda_memory::list::barrier::{
     STATE_DEPTH_WRITE, STATE_PIXEL_SHADER_RESOURCE, STATE_RENDER_TARGET, STATE_UNORDERED_ACCESS,
@@ -216,6 +217,8 @@ struct Inner {
     /// The draws since the last [`Resolve::ran`], each by its stop ring
     /// piece and what its slots count.
     pending: Vec<Pending>,
+    /// Where each of `pending` is in it, by its stop ring piece.
+    pending_at: HashMap<u64, usize>,
     /// Each buffer of a compute program's first made dispatch since the
     /// last [`Resolve::ran`], read back there and logged once (compute
     /// replay plan D): the line's head and the buffer's address.
@@ -224,6 +227,9 @@ struct Inner {
     executes: u64,
     /// Every line logged, so each is logged once.
     logged: HashSet<String>,
+    /// What the lines keyed on what they are about were said of, so a
+    /// line said before is not formatted again.
+    said: SaidOnce,
     /// The mesh passes' `waves` buffer and its bytes, grown to the largest
     /// pass yet.
     waves: Option<(ID3D12Resource, u64)>,
@@ -398,9 +404,11 @@ impl DrawResolver {
                 launch,
                 stops,
                 pending: Vec::new(),
+                pending_at: HashMap::new(),
                 readbacks: Vec::new(),
                 executes: 0,
                 logged: HashSet::new(),
+                said: SaidOnce::default(),
                 fill: false,
                 filled: HashSet::new(),
                 by_address: HashMap::new(),
@@ -643,19 +651,18 @@ impl DrawResolver {
     /// The region of title memory at `address` opened for a dispatch to
     /// write, or why not: no region holds it, it cannot be opened, it is
     /// placed without unordered access, or it is over 4 GiB.
-    fn writable_region(&self, address: u64) -> Result<WritableRegion, String> {
+    fn writable_region(&self, address: u64) -> Result<WritableRegion, RegionRefusal> {
         // The held lock is let go before the caller logs through `inner`.
         let mut held = self.held.lock().unwrap();
         let (buffer, base, len) = held
-            .opened_at(&self.device, address)?
-            .ok_or_else(|| format!("no region holds {address:#x}"))?;
+            .opened_at(&self.device, address)
+            .map_err(RegionRefusal::NotOpened)?
+            .ok_or(RegionRefusal::NotHeld(address))?;
+        let span = Span { base, bytes: len };
         if let Some(why) = held.writes_refused(base) {
-            return Err(format!(
-                "the region {base:#x}+{len:#x} is placed without unordered access, so no dispatch writes it: {why}"
-            ));
+            return Err(RegionRefusal::Unordered(span, why.to_string()));
         }
-        let dwords = region_dwords(len)
-            .ok_or_else(|| format!("the region {base:#x}+{len:#x} is over 4 GiB"))?;
+        let dwords = region_dwords(len).ok_or(RegionRefusal::Over4GiB(span))?;
         Ok(WritableRegion {
             buffer,
             base,
@@ -820,9 +827,17 @@ impl Inner {
 
     /// Logs `line` unless it was logged before.
     fn log_once(&mut self, line: String) {
-        if self.logged.insert(line.clone()) {
+        if !self.logged.contains(&line) {
             eprintln!("[graphics] resolve: {line}");
+            self.logged.insert(line);
         }
+    }
+
+    /// Keeps `pending`, a made draw's or dispatch's, for the next
+    /// [`Resolve::ran`], found by its stop ring piece.
+    fn push_pending(&mut self, pending: Pending) {
+        self.pending_at.insert(pending.at, self.pending.len());
+        self.pending.push(pending);
     }
 }
 
@@ -838,7 +853,7 @@ struct Pending {
     at: u64,
     /// What its lines name it: its pipeline description, or its compute
     /// program.
-    what: String,
+    what: Subject,
     /// The stage of each of its `stops` buffers, in their order.
     stages: [&'static str; 3],
     /// Dwords of each `stops` buffer, in that order in the piece: a
@@ -851,7 +866,7 @@ struct Pending {
 impl Pending {
     /// One line for each stop reason `counts`, the piece read back, says
     /// lanes reached, by stage, so a run ranks what waves hit first, with
-    /// that reason's lane count.
+    /// that reason's lane count; none when no stop was reached.
     fn reached(&self, counts: &[u32]) -> Vec<(String, u32)> {
         let mut lines = Vec::new();
         let mut from = 0;
@@ -869,9 +884,6 @@ impl Pending {
                 lines.push((format!("{}: {name} stopped at {reason}", self.what), count));
             }
             from += slots;
-        }
-        if lines.is_empty() {
-            lines.push((format!("{}: no stop reached", self.what), 0));
         }
         lines
     }
@@ -1139,18 +1151,28 @@ impl Resolve for DrawResolver {
         let buffers = dispatch_buffers(&facts.table_slots, dispatch).map_err(|refusal| {
             // Keyed on the program, so another slot or value logs no more.
             let mut inner = self.inner.lock().unwrap();
-            if inner.logged.insert(format!("descriptor {program}")) {
-                eprintln!("[graphics] resolve: compute program {program}: {refusal}");
+            let said = inner.said.first(Said::Descriptor(program), |_| {
+                format!("compute program {program}: {refusal}")
+            });
+            if let Some(line) = said {
+                eprintln!("[graphics] resolve: {line}");
             }
             Unresolved::ComputeDescriptor
         })?;
-        let memory_refused = |why: String| {
-            let line = format!("compute program {program}: memory: {why}");
-            self.inner.lock().unwrap().log_once(line);
+        // The line is made only the first time the program is refused for
+        // this reason.
+        let memory_refused = |why: RegionRefusal| {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(line) = inner
+                .said
+                .first(Said::Memory(program, why), Said::to_string)
+            {
+                inner.log_once(line);
+            }
             Unresolved::Memory
         };
         let address = dispatch_table_address(launch, dispatch)
-            .ok_or_else(|| memory_refused("no bound table names a region".to_string()))?;
+            .ok_or_else(|| memory_refused(RegionRefusal::NoTable))?;
         let first = self.writable_region(address).map_err(memory_refused)?;
         // Region 1 holds the named buffers that region 0 does not; one
         // region more is all the launch block gives.
@@ -1168,18 +1190,23 @@ impl Resolve for DrawResolver {
                     .iter()
                     .find(|b| !second.holds(b.view.address, b.view.bytes()))
                 {
-                    return Err(memory_refused(format!(
-                        "the buffer {:#x}+{:#x} of root table {} slot {} is in neither the table's region {:#x}+{:#x} nor {:#x}+{:#x}, which slot {} gives",
-                        other.view.address,
-                        other.view.bytes(),
-                        other.parameter,
-                        other.slot,
-                        first.base,
-                        first.len,
-                        second.base,
-                        second.len,
-                        from.slot
-                    )));
+                    return Err(memory_refused(RegionRefusal::Neither {
+                        buffer: Span {
+                            base: other.view.address,
+                            bytes: other.view.bytes(),
+                        },
+                        parameter: other.parameter,
+                        slot: other.slot,
+                        first: Span {
+                            base: first.base,
+                            bytes: first.len,
+                        },
+                        second: Span {
+                            base: second.base,
+                            bytes: second.len,
+                        },
+                        second_slot: from.slot,
+                    }));
                 }
                 Some((second, (from.parameter, from.slot)))
             }
@@ -1218,8 +1245,12 @@ impl Resolve for DrawResolver {
             .stops
             .write(&vec![0; slots])
             .ok_or(Unresolved::Arguments)?;
-        let what = format!("compute program {program}");
-        if inner.logged.insert(format!("made {what}")) {
+        let what = Subject::Program(program);
+        if inner
+            .said
+            .first(Said::Made(program), |_| String::new())
+            .is_some()
+        {
             let region1 = match &second {
                 Some((r, (parameter, slot))) => format!(
                     "region 1 {:#x}+{:#x} from root table {parameter} slot {slot}",
@@ -1257,7 +1288,7 @@ impl Resolve for DrawResolver {
                 (head, b.view.address)
             }));
         }
-        inner.pending.push(Pending {
+        inner.push_pending(Pending {
             at: stops_at,
             what,
             stages: COMPUTE_STAGES,
@@ -1352,10 +1383,10 @@ impl Resolve for DrawResolver {
 
     fn stopped(&self, stops: u64) -> bool {
         let inner = self.inner.lock().unwrap();
-        let piece = inner
-            .pending
-            .iter()
-            .find(|p| inner.stops.address + p.at == stops);
+        let piece = stops
+            .checked_sub(inner.stops.address)
+            .and_then(|at| inner.pending_at.get(&at))
+            .map(|&n| &inner.pending[n]);
         // A piece not pending is not known to have run: taken as stopped.
         piece.map_or(true, |p| {
             let counts = inner.stops.read(p.at, p.stop_slots.iter().sum());
@@ -1366,11 +1397,23 @@ impl Resolve for DrawResolver {
     fn ran(&self) -> u64 {
         let mut inner = self.inner.lock().unwrap();
         let pending = std::mem::take(&mut inner.pending);
+        inner.pending_at.clear();
         let mut reached = 0;
         for draw in &pending {
             let counts = inner.stops.read(draw.at, draw.stop_slots.iter().sum());
             reached += stops_reached(&counts);
-            for (line, lanes) in draw.reached(&counts) {
+            let lines = draw.reached(&counts);
+            // Made only the first time: most draws and dispatches stop
+            // nowhere, at every execute.
+            if lines.is_empty() {
+                if let Some(line) = inner
+                    .said
+                    .first(Said::Unreached(draw.what), Said::to_string)
+                {
+                    eprintln!("[graphics] resolve: {line} (0 lanes, first draw)");
+                }
+            }
+            for (line, lanes) in lines {
                 // Logged once a reason; the first draw's count says how
                 // many lanes ran (millions: the pixel entry ran screen-wide).
                 if inner.logged.insert(line.clone()) {
@@ -1620,9 +1663,9 @@ impl DrawResolver {
                 eprintln!("[graphics] resolve: {line}");
             }
         }
-        inner.pending.push(Pending {
+        inner.push_pending(Pending {
             at: stops_at,
-            what: format!("description {}", draw.description),
+            what: Subject::Description(draw.description),
             stages: DRAW_STAGES,
             stop_slots: facts.stop_slots,
             stop_names: facts.stop_names.clone(),
@@ -1706,7 +1749,7 @@ mod tests {
     fn each_reached_slot_is_named_by_its_stage_and_reason() {
         let pending = Pending {
             at: 0,
-            what: "description 7".to_string(),
+            what: Subject::Description(7),
             stages: DRAW_STAGES,
             stop_slots: [3, 2, 1],
             stop_names: Arc::new([
@@ -1723,13 +1766,10 @@ mod tests {
                 ("description 7: geometry stopped at slot 0".to_string(), 9),
             ]
         );
-        assert_eq!(
-            pending.reached(&[0; 6]),
-            [("description 7: no stop reached".to_string(), 0)]
-        );
+        assert_eq!(pending.reached(&[0; 6]), []);
         let dispatch = Pending {
             at: 0,
-            what: "compute program 3".to_string(),
+            what: Subject::Program(3),
             stages: COMPUTE_STAGES,
             stop_slots: [3, 0, 0],
             stop_names: Arc::new([vec!["a".to_string(), "b".to_string()], Vec::new()]),
