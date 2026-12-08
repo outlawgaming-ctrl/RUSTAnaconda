@@ -1172,6 +1172,8 @@ impl Descriptions for Described {
             wave_dwords: entry.wave_dwords,
             waves_a_group: entry.waves_a_group,
             stop_names: entry.stop_names,
+            shape_image: entry.shape_image,
+            shape_rows: entry.shape_rows,
         })
     }
 }
@@ -1422,14 +1424,15 @@ static COMPUTE_FORMS: Mutex<BTreeMap<usize, recorded::ComputePipeline>> =
 /// ([`Described::compute`]), by its program's number.
 static COMPUTE_ENTRIES: Mutex<ComputeEntries> = Mutex::new(ComputeEntries::new());
 
-/// Made compute entries by program number, with the bytes of HLSL and of
-/// program dwords they hold kept as they change, so the run's measure line
-/// walks no map.
+/// Made compute entries by program number, with the bytes of HLSL, of
+/// program dwords and of shape tables for buffers they hold kept as they
+/// change, so the run's measure line walks no map.
 #[derive(Debug)]
 struct ComputeEntries {
     by_program: BTreeMap<usize, ComputeEntry>,
     hlsl_bytes: usize,
     program_bytes: usize,
+    table_bytes: usize,
 }
 
 impl ComputeEntries {
@@ -1439,6 +1442,7 @@ impl ComputeEntries {
             by_program: BTreeMap::new(),
             hlsl_bytes: 0,
             program_bytes: 0,
+            table_bytes: 0,
         }
     }
 
@@ -1447,9 +1451,11 @@ impl ComputeEntries {
     fn insert(&mut self, program: usize, entry: ComputeEntry) {
         self.hlsl_bytes += entry.hlsl.len();
         self.program_bytes += std::mem::size_of_val(entry.program.as_slice());
+        self.table_bytes += std::mem::size_of_val(entry.shape_image.as_slice());
         if let Some(before) = self.by_program.insert(program, entry) {
             self.hlsl_bytes -= before.hlsl.len();
             self.program_bytes -= std::mem::size_of_val(before.program.as_slice());
+            self.table_bytes -= std::mem::size_of_val(before.shape_image.as_slice());
         }
     }
 
@@ -1459,21 +1465,24 @@ impl ComputeEntries {
         let entry = self.by_program.remove(&program)?;
         self.hlsl_bytes -= entry.hlsl.len();
         self.program_bytes -= std::mem::size_of_val(entry.program.as_slice());
+        self.table_bytes -= std::mem::size_of_val(entry.shape_image.as_slice());
         Some(entry)
     }
 
-    /// How many entries are kept, and the bytes of HLSL and of program
-    /// dwords they hold.
-    fn left(&self) -> (usize, usize, usize) {
-        (self.by_program.len(), self.hlsl_bytes, self.program_bytes)
+    /// How many entries are kept, and the bytes of HLSL, of program dwords
+    /// and of shape tables for buffers they hold.
+    fn left(&self) -> (usize, usize, usize, usize) {
+        let bytes = (self.hlsl_bytes, self.program_bytes, self.table_bytes);
+        (self.by_program.len(), bytes.0, bytes.1, bytes.2)
     }
 }
 
 /// How many made compute entries the host has not taken, and the bytes of
-/// HLSL and of program dwords (kept for replay's slot survey) they hold,
-/// for the run's measure line: entries of programs the host never asks for
-/// stay held for the run.
-pub fn compute_entries_left() -> (usize, usize, usize) {
+/// HLSL, of program dwords (kept for replay's slot survey) and of shape
+/// tables the host uploads to buffers (§12.4 step 36) they hold, for the
+/// run's measure line: entries of programs the host never asks for stay
+/// held for the run.
+pub fn compute_entries_left() -> (usize, usize, usize, usize) {
     COMPUTE_ENTRIES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -2721,6 +2730,8 @@ pub(crate) mod tests {
             depth_assumed: false,
             past_bound_zero: false,
             lds_assumed: false,
+            shape_image: vec![3, 0, 0, 0, 7],
+            shape_rows: 2,
         };
         let mut entries = COMPUTE_ENTRIES.lock().unwrap();
         entries.insert(PROGRAM, entry);
@@ -2733,6 +2744,8 @@ pub(crate) mod tests {
             wave_dwords: 9,
             waves_a_group: 1,
             stop_names: vec!["the step limit".to_string()],
+            shape_image: vec![3, 0, 0, 0, 7],
+            shape_rows: 2,
         };
         assert_eq!(Described.compute(PROGRAM), Ok(program));
         assert!(Described.compute(PROGRAM).is_err(), "taken");
@@ -2740,7 +2753,7 @@ pub(crate) mod tests {
 
     #[test]
     fn compute_entries_keep_the_bytes_of_hlsl_and_program_they_hold() {
-        let entry = |hlsl: &str, dwords: usize| ComputeEntry {
+        let entry = |hlsl: &str, dwords: usize, tables: usize| ComputeEntry {
             hlsl: hlsl.to_string(),
             stops: Vec::new(),
             stop_names: Vec::new(),
@@ -2755,17 +2768,21 @@ pub(crate) mod tests {
             depth_assumed: false,
             past_bound_zero: false,
             lds_assumed: false,
+            shape_image: vec![0; tables],
+            shape_rows: tables / 2,
         };
         let mut entries = ComputeEntries::new();
-        assert_eq!(entries.left(), (0, 0, 0));
-        entries.insert(1, entry("abcd", 3));
-        entries.insert(2, entry("ef", 2));
-        assert_eq!(entries.left(), (2, 6, 20));
-        entries.insert(1, entry("g", 1));
-        assert_eq!(entries.left(), (2, 3, 12), "replaced");
+        assert_eq!(entries.left(), (0, 0, 0, 0));
+        entries.insert(1, entry("abcd", 3, 4));
+        entries.insert(2, entry("ef", 2, 0));
+        assert_eq!(entries.left(), (2, 6, 20, 16));
+        entries.insert(1, entry("g", 1, 2));
+        assert_eq!(entries.left(), (2, 3, 12, 8), "replaced");
         assert_eq!(entries.take(2).map(|e| e.hlsl), Some("ef".to_string()));
         assert!(entries.take(2).is_none(), "taken");
-        assert_eq!(entries.left(), (1, 1, 4));
+        assert_eq!(entries.left(), (1, 1, 4, 8));
+        assert!(entries.take(1).is_some());
+        assert_eq!(entries.left(), (0, 0, 0, 0), "all released");
     }
 
     #[test]

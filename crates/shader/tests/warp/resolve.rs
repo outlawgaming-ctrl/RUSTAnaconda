@@ -987,6 +987,8 @@ fn counts_of(program: &[u32], threads: usize) -> Counts {
         wave_dwords: lowered.layout.wave_dwords(),
         waves_a_group: threads.div_ceil(GROUP_THREADS),
         stop_names: draw_stop_names(lowered.stops()),
+        shape_image: lowered.shape_image().0.to_vec(),
+        shape_rows: lowered.shape_image().1,
     })
 }
 
@@ -1624,6 +1626,8 @@ fn stores(slots: Vec<(u8, u16)>) -> Counts {
         wave_dwords: lowered.layout.wave_dwords(),
         waves_a_group: 1,
         stop_names: draw_stop_names(lowered.stops()),
+        shape_image: lowered.shape_image().0.to_vec(),
+        shape_rows: lowered.shape_image().1,
     })
 }
 

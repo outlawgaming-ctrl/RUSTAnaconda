@@ -1072,6 +1072,12 @@ pub struct ComputeEntry {
     /// ([`Lowered::lds_assumed`]): each made dispatch of it counts
     /// `Hatch::LdsSizeAssumed`.
     pub lds_assumed: bool,
+    /// The values of the shape tables the entry reads from buffers, rows
+    /// then arguments
+    /// ([`Lowered::shape_image`]): empty when its text holds them.
+    pub shape_image: Vec<u32>,
+    /// The rows at the start of `shape_image`; 0 when it is empty.
+    pub shape_rows: usize,
 }
 
 /// Why a compute program has no [`ComputeEntry`]: the two ways replay
@@ -1166,6 +1172,8 @@ pub fn compute_entry(container: &[u8]) -> Result<ComputeEntry, ComputeNotMade> {
         depth_assumed: lowered.depth_assumed(),
         past_bound_zero: lowered.past_bound_zero(),
         lds_assumed: lowered.lds_assumed(),
+        shape_image: lowered.shape_image().0.to_vec(),
+        shape_rows: lowered.shape_image().1,
         program: shader.program,
     })
 }
