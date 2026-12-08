@@ -1592,6 +1592,7 @@ fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputePipeline, Vec<
             form,
             writes,
             view_heap: code_writes.view_heap,
+            write_slots: code_writes.slots.unwrap_or(0),
             depth_assumed,
             past_bound_zero,
         };

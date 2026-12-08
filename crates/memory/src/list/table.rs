@@ -27,8 +27,9 @@
 //! The tables of every other dispatch not after a mark are read too
 //! ([`WantedTables::writers`]): a refused dispatch whose tables were read
 //! may write only the buffers the host's writable records in them overlap
-//! ([`TableRead::writes`]), so replay leaves only those stale
-//! (docs/shader-draw-form.md §12.4 step 18). Each writable record read is
+//! ([`TableRead::writes_through`]), so replay leaves only those stale
+//! (docs/shader-draw-form.md §12.4 step 18), and of those only the records
+//! in the slots its program stores through (step 33). Each writable record read is
 //! kept in [`WriteTargets`] for the run: an indirect argument no such
 //! view overlaps is read as the CPU's.
 //!
@@ -55,6 +56,10 @@ pub const DESCRIPTORS_READ: usize = 8;
 
 /// The bytes read of each table.
 pub const TABLE_READ_BYTES: u64 = (DESCRIPTORS_READ * DESCRIPTOR_BYTES) as u64;
+
+// A slot mask ([`super::ComputePipeline::write_slots`]) holds a bit for
+// each descriptor read.
+const _: () = assert!(DESCRIPTORS_READ <= u8::BITS as usize);
 
 /// The root parameter index the view heap's read is kept under among a
 /// dispatch's table reads: past every root parameter D3D12 has, so no
@@ -415,14 +420,16 @@ pub struct TableRead {
     /// Its first [`DESCRIPTORS_READ`] descriptors, `None` when its bytes
     /// could not be read.
     pub descriptors: Option<Vec<ReadDescriptor>>,
-    /// The title addresses of the buffers marked GPU-written that a
-    /// writable view among `descriptors` overlaps, lowest first, once
-    /// each: what a dispatch may write through the table's first
-    /// descriptors. `None` when that is not known: its bytes could not be
-    /// read, one of them is a buffer descriptor the host did not write
-    /// ([`ReadDescriptor::writes_known`]), or an unordered-access view
-    /// creation the host did not serve last named one of them.
-    pub writes: Option<Vec<u64>>,
+    /// The slots, a bit for each, through which what a dispatch may write
+    /// is not known: each holds a buffer descriptor the host did not
+    /// write ([`ReadDescriptor::writes_known`]), an unordered-access view
+    /// creation the host did not serve last named it, or it was not read
+    /// (every slot when the table's bytes could not be read).
+    pub unknown_slots: u8,
+    /// Each slot holding a writable view, with each buffer marked
+    /// GPU-written the view overlaps, in slot order: what a dispatch may
+    /// write through that slot.
+    pub slot_writes: Vec<(u8, u64)>,
 }
 
 impl TableRead {
@@ -462,17 +469,39 @@ impl TableRead {
                 })
                 .collect::<Vec<_>>()
         });
-        let unserved = targets.unserved_in(handle, TABLE_READ_BYTES);
-        let writes = descriptors
-            .as_deref()
-            .filter(|read| !unserved && read.iter().all(ReadDescriptor::writes_known))
-            .map(|read| written_through(read, targets));
+        let (unknown_slots, slot_writes) = match descriptors.as_deref() {
+            Some(read) => slots_written(handle, read, targets),
+            None => (u8::MAX, Vec::new()),
+        };
         TableRead {
             index,
             handle,
             descriptors,
-            writes,
+            unknown_slots,
+            slot_writes,
         }
+    }
+
+    /// The title addresses of the buffers marked GPU-written that a
+    /// writable view in the slots of `slots`, a bit for each, overlaps,
+    /// lowest first, once each: what a dispatch that stores only through
+    /// those slots may write through the table. `None` when that is not
+    /// known: the table was not read, or one of those slots is unknown
+    /// ([`Self::unknown_slots`]). Other slots are neither tested nor
+    /// named (docs/shader-draw-form.md §12.4 step 33).
+    pub fn writes_through(&self, slots: u8) -> Option<Vec<u64>> {
+        if self.descriptors.is_none() || self.unknown_slots & slots != 0 {
+            return None;
+        }
+        let mut writes: Vec<u64> = self
+            .slot_writes
+            .iter()
+            .filter(|(slot, _)| slots & slot_bit(*slot) != 0)
+            .map(|&(_, buffer)| buffer)
+            .collect();
+        writes.sort_unstable();
+        writes.dedup();
+        Some(writes)
     }
 
     /// The writable views among its descriptors, in slot order: none when
@@ -483,17 +512,58 @@ impl TableRead {
     }
 }
 
-/// The buffers marked GPU-written in `targets` that a writable view among
-/// `descriptors` overlaps, lowest first, once each.
-fn written_through(descriptors: &[ReadDescriptor], targets: &WriteTargets) -> Vec<u64> {
-    let mut writes: Vec<u64> = descriptors
-        .iter()
-        .filter_map(ReadDescriptor::writable_view)
-        .flat_map(|view| targets.gpu_written_in(view.address, view.bytes()))
-        .collect();
-    writes.sort_unstable();
-    writes.dedup();
-    writes
+#[cfg(test)]
+impl TableRead {
+    /// A read of table `index` at `handle` whose slot 0 names `writes`,
+    /// every slot known; unread when `None`.
+    pub(crate) fn naming(index: u32, handle: u64, writes: Option<Vec<u64>>) -> TableRead {
+        TableRead {
+            index,
+            handle,
+            descriptors: writes.as_ref().map(|_| Vec::new()),
+            unknown_slots: if writes.is_some() { 0 } else { u8::MAX },
+            slot_writes: writes
+                .unwrap_or_default()
+                .into_iter()
+                .map(|b| (0, b))
+                .collect(),
+        }
+    }
+}
+
+/// The bit of `slot` in a slot mask.
+fn slot_bit(slot: u8) -> u8 {
+    1 << slot
+}
+
+/// [`TableRead::unknown_slots`] and [`TableRead::slot_writes`] of the
+/// `descriptors` read from the table at `handle`, by `targets`. A slot
+/// past those read is unknown.
+fn slots_written(
+    handle: u64,
+    descriptors: &[ReadDescriptor],
+    targets: &WriteTargets,
+) -> (u8, Vec<(u8, u64)>) {
+    // Each slot is looked up only when one of them is unserved.
+    let any_unserved = targets.unserved_in(handle, TABLE_READ_BYTES);
+    let slot_bytes = DESCRIPTOR_BYTES as u64;
+    let mut unknown = 0;
+    let mut writes = Vec::new();
+    for slot in 0..DESCRIPTORS_READ as u8 {
+        let Some(descriptor) = descriptors.get(usize::from(slot)) else {
+            unknown |= slot_bit(slot);
+            continue;
+        };
+        let at = handle.saturating_add(u64::from(slot) * slot_bytes);
+        if !descriptor.writes_known() || any_unserved && targets.unserved_in(at, slot_bytes) {
+            unknown |= slot_bit(slot);
+        }
+        if let Some(view) = descriptor.writable_view() {
+            let buffers = targets.gpu_written_in(view.address, view.bytes());
+            writes.extend(buffers.into_iter().map(|buffer| (slot, buffer)));
+        }
+    }
+    (unknown, writes)
 }
 
 impl fmt::Display for TableRead {
@@ -888,13 +958,30 @@ mod tests {
         view.descriptor().to_vec()
     }
 
+    /// Every slot of a table, for a dispatch that may store through any.
+    const ALL_SLOTS: u8 = u8::MAX;
+
+    /// `descriptors`, then zeros to [`TABLE_READ_BYTES`].
+    fn table_bytes(descriptors: &[Vec<u8>]) -> Vec<u8> {
+        let mut bytes = descriptors.concat();
+        bytes.resize(TABLE_READ_BYTES as usize, 0);
+        bytes
+    }
+
+    /// `bytes` with `descriptor` in `slot`.
+    fn with_slot(bytes: &[u8], slot: usize, descriptor: &[u8]) -> Vec<u8> {
+        let mut with = bytes.to_vec();
+        with[slot * DESCRIPTOR_BYTES..][..DESCRIPTOR_BYTES].copy_from_slice(descriptor);
+        with
+    }
+
     #[test]
     fn only_a_writable_record_names_what_a_dispatch_may_write() {
         let mut targets = WriteTargets::default();
         targets.add_gpu_written(0x10_0000, 0x1000);
         targets.add_gpu_written(0x20_0000, 0x1000);
         targets.add_gpu_written(0x30_0000, 0x1000);
-        let bytes = [
+        let bytes = table_bytes(&[
             // Read-only: dword 4 holds the read-only tag.
             record(0x10_0000, 4, false),
             // Writable, up to the end of one buffer.
@@ -902,8 +989,7 @@ mod tests {
             // Nothing, and an image's descriptor: no buffer.
             vec![0; DESCRIPTOR_BYTES],
             image_descriptor(),
-        ]
-        .concat();
+        ]);
         let read = TableRead::of(0, 0xabc0, Some(&bytes), &targets, true);
         let descriptors = read.descriptors.as_ref().unwrap();
         assert_eq!(descriptors[0].writable_view(), None, "read-only");
@@ -911,33 +997,29 @@ mod tests {
         let writable = BufferView::from_descriptor(&record(0x20_0ff0, 4, true));
         assert!(writable.is_some());
         assert_eq!(descriptors[1].writable_view(), writable);
-        assert_eq!(read.writes, Some(vec![0x20_0000]));
+        assert_eq!(read.writes_through(ALL_SLOTS), Some(vec![0x20_0000]));
         // Not logged, its buffers are not checked, but its writes are named.
         let unlogged = TableRead::of(0, 0xabc0, Some(&bytes), &targets, false);
-        assert_eq!(unlogged.writes, read.writes);
+        assert_eq!(unlogged.writes_through(ALL_SLOTS), Some(vec![0x20_0000]));
         // A V# the title wrote itself, or a handle number: not the host's
         // record, so what is written through it is not known.
         for unrecorded in [v_sharp(0x30_0000, 0x10), v_sharp(0x98, 0)] {
-            let with = [bytes.clone(), unrecorded].concat();
+            let with = with_slot(&bytes, 4, &unrecorded);
             let read = TableRead::of(0, 0xabc0, Some(&with), &targets, true);
             assert_eq!(read.descriptors.as_ref().unwrap()[4].writable_view(), None);
-            assert_eq!(read.writes, None, "not the host's");
+            assert_eq!(read.writes_through(ALL_SLOTS), None, "not the host's");
         }
         // An unordered-access view the host did not make named one of its
         // descriptors: its bytes may be an older record.
         targets.view_created(0xabc0 + 0xe0, false);
-        assert_eq!(
-            TableRead::of(0, 0xabc0, Some(&bytes), &targets, true).writes,
-            None
-        );
-        assert!(
-            TableRead::of(0, 0xabc0 + 0x100, Some(&bytes), &targets, true)
-                .writes
-                .is_some()
-        );
+        let writes = |handle| {
+            TableRead::of(0, handle, Some(&bytes), &targets, true).writes_through(ALL_SLOTS)
+        };
+        assert_eq!(writes(0xabc0), None);
+        assert!(writes(0xabc0 + 0x100).is_some());
         targets.view_created(0xabc0 + 0xe0, true);
         assert!(TableRead::of(0, 0xabc0, Some(&bytes), &targets, true)
-            .writes
+            .writes_through(ALL_SLOTS)
             .is_some());
         let views: Vec<_> = read
             .writable_views()
@@ -945,13 +1027,73 @@ mod tests {
             .collect();
         assert_eq!(views, [(0x20_0ff0, 0x10)]);
         // Overlapping two marked buffers: both, once each.
-        let across = [record(0x20_0ff8, 4, true), record(0x20_0ff8, 4, true)].concat();
+        let across = table_bytes(&[record(0x20_0ff8, 4, true), record(0x20_0ff8, 4, true)]);
         targets.add_gpu_written(0x20_1000, 0x1000);
         let read = TableRead::of(0, 0xabc0, Some(&across), &targets, true);
-        assert_eq!(read.writes, Some(vec![0x20_0000, 0x20_1000]));
+        assert_eq!(
+            read.writes_through(ALL_SLOTS),
+            Some(vec![0x20_0000, 0x20_1000])
+        );
         let unread = TableRead::of(0, 0xabc0, None, &targets, true);
         assert_eq!(unread.writable_views().count(), 0);
-        assert_eq!(unread.writes, None);
+        assert_eq!(unread.writes_through(ALL_SLOTS), None);
+    }
+
+    #[test]
+    fn only_the_slots_a_program_stores_through_are_tested_and_named() {
+        const SLOT_1: u8 = 1 << 1;
+        const SLOT_4: u8 = 1 << 4;
+        let mut targets = WriteTargets::default();
+        targets.add_gpu_written(0x10_0000, 0x1000);
+        targets.add_gpu_written(0x20_0000, 0x1000);
+        // A writable record in slot 1 and one in slot 4.
+        let bytes = table_bytes(&[
+            vec![0; DESCRIPTOR_BYTES],
+            record(0x10_0000, 4, true),
+            vec![0; DESCRIPTOR_BYTES],
+            vec![0; DESCRIPTOR_BYTES],
+            record(0x20_0000, 4, true),
+        ]);
+        let read = |bytes: &[u8], targets: &WriteTargets| {
+            TableRead::of(0, 0xabc0, Some(bytes), targets, false)
+        };
+        let named = read(&bytes, &targets);
+        // A writable record outside the mask is not named.
+        assert_eq!(named.writes_through(SLOT_4), Some(vec![0x20_0000]));
+        assert_eq!(named.writes_through(SLOT_1), Some(vec![0x10_0000]));
+        assert_eq!(
+            named.writes_through(SLOT_1 | SLOT_4),
+            Some(vec![0x10_0000, 0x20_0000])
+        );
+        // Mask 0: a program that stores through no slot writes nothing.
+        assert_eq!(named.writes_through(0), Some(Vec::new()));
+        // A title-written V# in a slot outside the mask no longer hides
+        // the writes; in a write slot it still does.
+        let title_written = with_slot(&bytes, 2, &v_sharp(0x30_0000, 0x10));
+        let read_title = read(&title_written, &targets);
+        assert_eq!(read_title.unknown_slots, 1 << 2);
+        assert_eq!(read_title.writes_through(SLOT_4), Some(vec![0x20_0000]));
+        assert_eq!(read_title.writes_through(SLOT_4 | 1 << 2), None);
+        let over_store = with_slot(&bytes, 4, &v_sharp(0x30_0000, 0x10));
+        assert_eq!(read(&over_store, &targets).writes_through(SLOT_4), None);
+        // An unserved creation in a write slot: not known; in another
+        // slot it is not tested.
+        let mut unserved = targets.clone();
+        unserved.view_created(0xabc0 + 4 * DESCRIPTOR_BYTES as u64, false);
+        assert_eq!(read(&bytes, &unserved).writes_through(SLOT_4), None);
+        assert_eq!(
+            read(&bytes, &unserved).writes_through(SLOT_1),
+            Some(vec![0x10_0000])
+        );
+        // A slot past those read is not known.
+        let short = read(&bytes[..2 * DESCRIPTOR_BYTES], &targets);
+        assert_eq!(short.writes_through(SLOT_1), Some(vec![0x10_0000]));
+        assert_eq!(short.writes_through(SLOT_4), None);
+        // An unread table is not known for any mask.
+        let unread = TableRead::of(0, 0xabc0, None, &targets, false);
+        for mask in [0, SLOT_1, SLOT_4, ALL_SLOTS] {
+            assert_eq!(unread.writes_through(mask), None, "{mask:#x}");
+        }
     }
 
     #[test]
@@ -1019,6 +1161,7 @@ mod tests {
                 form,
                 writes: crate::list::ProgramWrites::Named,
                 view_heap: false,
+                write_slots: u8::MAX,
                 depth_assumed: false,
                 past_bound_zero: false,
             })
@@ -1055,6 +1198,7 @@ mod tests {
                 form: ComputeForm::Undescribed,
                 writes,
                 view_heap,
+                write_slots: u8::MAX,
                 depth_assumed: false,
                 past_bound_zero: false,
             })
@@ -1106,7 +1250,11 @@ mod tests {
             false,
         );
         assert_eq!(read.to_string(), "view heap at 0x70000000: unread");
-        assert_eq!(read.writes, None, "unread: its writes are not known");
+        assert_eq!(
+            read.writes_through(u8::MAX),
+            None,
+            "unread: its writes are not known"
+        );
     }
 
     /// A recording of `commands`.
@@ -1274,6 +1422,7 @@ mod tests {
             form: ComputeForm::Waves,
             writes: crate::list::ProgramWrites::Unknown,
             view_heap: false,
+            write_slots: 0,
             depth_assumed: false,
             past_bound_zero: false,
         });
@@ -1315,6 +1464,7 @@ mod tests {
                 form,
                 writes: crate::list::ProgramWrites::Unknown,
                 view_heap: false,
+                write_slots: 0,
                 depth_assumed: false,
                 past_bound_zero: false,
             })
@@ -1359,6 +1509,7 @@ mod tests {
             form: ComputeForm::Waves,
             writes: crate::list::ProgramWrites::Unknown,
             view_heap: false,
+            write_slots: 0,
             depth_assumed: false,
             past_bound_zero: false,
         });

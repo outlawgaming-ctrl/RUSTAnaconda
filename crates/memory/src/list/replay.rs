@@ -1883,8 +1883,10 @@ fn refuse_dispatch(
 /// ([`ProgramWrites::Unknown`]), under one whose launch names the view
 /// heap when none is bound, or when a table bound for it (the view heap's
 /// first records among them, §12.4 step 21) was not read or its writes
-/// there are not known ([`TableRead::writes`]); else the buffers its
-/// tables' writable views overlap, in part for a program the owner named
+/// there are not known ([`TableRead::writes_through`]): a slot its
+/// program stores through holds no host record (§12.4 step 33); else the
+/// buffers its tables' writable views in those slots overlap, in part for
+/// a program the owner named
 /// a partial writer ([`ProgramWrites::Partly`]). A dispatch refused only
 /// for its group-shared form, of a program the owner named a partial
 /// writer, whose writes would be unknown is skipped instead
@@ -1923,8 +1925,10 @@ fn writes_named((recording, index): (&Recording, usize), bound: &Bound, unknown:
     let tables = recording.dispatch_tables(index);
     let named = tables.and_then(|tables| {
         let read_whole = tables.len() == wanted;
-        let writes = tables.iter().map(|table| table.writes.as_deref());
-        let writes: Option<Vec<&[u64]>> = writes.collect();
+        let writes = tables
+            .iter()
+            .map(|table| table.writes_through(compute.write_slots));
+        let writes: Option<Vec<Vec<u64>>> = writes.collect();
         writes.filter(|_| read_whole).map(|writes| writes.concat())
     });
     match (compute.writes, named) {
@@ -3900,6 +3904,7 @@ mod tests {
             form,
             writes: ProgramWrites::Unknown,
             view_heap: false,
+            write_slots: 0,
             depth_assumed: false,
             past_bound_zero: false,
         })
@@ -4174,7 +4179,8 @@ mod tests {
             index: 1,
             handle: 0xabc0,
             descriptors: None,
-            writes: None,
+            unknown_slots: u8::MAX,
+            slot_writes: Vec::new(),
         };
         r.set_dispatch_tables(vec![(1, vec![unread])]);
         let mut host = Fake::default();
@@ -4989,7 +4995,8 @@ mod tests {
             index: 1,
             handle: 0xabc0,
             descriptors: None,
-            writes: None,
+            unknown_slots: u8::MAX,
+            slot_writes: Vec::new(),
         };
         r.set_dispatch_tables(vec![(at, vec![unread])]);
         let mesh = MeshIndirectRefused {
@@ -5467,6 +5474,16 @@ mod tests {
     /// [`written_through_tables`] with `tables` root tables bound for the
     /// writer, only the first read.
     fn written_through(writer: Command, writes: Option<Vec<u64>>, tables: u32) -> Recording {
+        let read = super::super::table::TableRead::naming(0, 0xabc0, writes);
+        written_through_read(writer, read, tables)
+    }
+
+    /// [`written_through`] with its first table read as `table`.
+    fn written_through_read(
+        writer: Command,
+        table: super::super::table::TableRead,
+        tables: u32,
+    ) -> Recording {
         let mut r = Recording::new();
         r.push(writer);
         for index in 0..tables {
@@ -5483,12 +5500,6 @@ mod tests {
         push_buffer_barrier(&mut r, &closed);
         r.push(compute(2));
         push_compute_indirect(&mut r, Writer::Barrier);
-        let table = super::super::table::TableRead {
-            index: 0,
-            handle: 0xabc0,
-            descriptors: None,
-            writes,
-        };
         r.set_dispatch_tables(vec![(dispatch, vec![table])]);
         r
     }
@@ -5500,6 +5511,7 @@ mod tests {
             form,
             writes,
             view_heap: false,
+            write_slots: u8::MAX,
             depth_assumed: false,
             past_bound_zero: false,
         })
@@ -5582,6 +5594,49 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_dispatch_tests_and_names_only_the_slots_its_program_stores_through() {
+        const STORE_SLOT: u8 = 4;
+        const TITLE_SLOT: u8 = 1;
+        let stopping = || Fake {
+            stop_answers: vec![true],
+            ..making([3, 1, 1])
+        };
+        let writer = Command::ComputePipeline(super::super::ComputePipeline {
+            write_slots: 1 << STORE_SLOT,
+            ..match named_writer(ComputeForm::Waves) {
+                Command::ComputePipeline(pipeline) => pipeline,
+                _ => unreachable!("a compute pipeline"),
+            }
+        });
+        // A title-written descriptor in `title_slot`, a writable record
+        // over the other buffer in the store slot and one over the
+        // argument's buffer in slot 0.
+        let read = |title_slot: u8| super::super::table::TableRead {
+            index: 0,
+            handle: 0xabc0,
+            descriptors: Some(Vec::new()),
+            unknown_slots: 1 << title_slot,
+            slot_writes: vec![(0, COMPUTE_BUFFER), (STORE_SLOT, OTHER_BUFFER)],
+        };
+        // Outside the store slot: only what the store slot names is stale,
+        // and the argument is read.
+        let r = written_through_read(writer, read(TITLE_SLOT), 1);
+        let mut host = stopping();
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(host.reads, [(COMPUTE_AT, true)]);
+        assert_eq!(executed.dispatches_made, 2);
+        assert_eq!(host.staled, [(OTHER_BUFFER, Some(1), None)]);
+        // In the store slot: not known, so every open buffer.
+        let r = written_through_read(writer, read(STORE_SLOT), 1);
+        let mut host = stopping();
+        let executed = replay(&[&r], &mut host);
+        let stale = Unresolved::ComputeIndirectStale;
+        assert_eq!(executed.dispatches_refused.of(stale), 1);
+        let both = [COMPUTE_BUFFER, OTHER_BUFFER].map(|b| (b, Some(1), None));
+        assert_eq!(host.staled, both);
+    }
+
+    #[test]
     fn a_refused_dispatch_whose_writes_are_unknown_stales_every_open_buffer() {
         let unknown_writer = [(Some(1), Unresolved::ComputeUndescribed)];
         let cases = [
@@ -5625,12 +5680,7 @@ mod tests {
     /// naming no buffer, and the heap's first records read as `heap`
     /// (none kept when `None`).
     fn written_through_heap(heap_bound: bool, heap: Option<Option<Vec<u64>>>) -> Recording {
-        let read = |index, handle, writes| super::super::table::TableRead {
-            index,
-            handle,
-            descriptors: None,
-            writes,
-        };
+        let read = super::super::table::TableRead::naming;
         let mut r = Recording::new();
         r.push(Command::DescriptorHeaps {
             ids: [Some(1), None],
@@ -5641,6 +5691,7 @@ mod tests {
             form: ComputeForm::Undescribed,
             writes: ProgramWrites::Named,
             view_heap: true,
+            write_slots: u8::MAX,
             depth_assumed: false,
             past_bound_zero: false,
         }));
@@ -5763,6 +5814,7 @@ mod tests {
             form: ComputeForm::GroupShared,
             writes: ProgramWrites::PartlyUnknown,
             view_heap: true,
+            write_slots: 0,
             depth_assumed: false,
             past_bound_zero: false,
         });
@@ -5845,12 +5897,7 @@ mod tests {
         r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
         r.push(writer(ComputeForm::Undescribed, ProgramWrites::Unknown));
         r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
-        let table = super::super::table::TableRead {
-            index: 0,
-            handle: 0xabc0,
-            descriptors: None,
-            writes: Some(vec![COMPUTE_BUFFER]),
-        };
+        let table = super::super::table::TableRead::naming(0, 0xabc0, Some(vec![COMPUTE_BUFFER]));
         r.set_dispatch_tables(vec![(first, vec![table])]);
         let mut host = Fake::default();
         replay(&[&r], &mut host);

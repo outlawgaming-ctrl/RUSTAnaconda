@@ -886,6 +886,7 @@ mod tests {
                 form: ComputeForm::Waves,
                 writes: anaconda_memory::list::ProgramWrites::Unknown,
                 view_heap: false,
+                write_slots: 0,
                 depth_assumed: false,
                 past_bound_zero: false,
             }),
@@ -937,6 +938,7 @@ mod tests {
             form: ComputeForm::Undescribed,
             writes: anaconda_memory::list::ProgramWrites::Unknown,
             view_heap: false,
+            write_slots: 0,
             depth_assumed: false,
             past_bound_zero: false,
         });
@@ -965,6 +967,7 @@ mod tests {
                 form: ComputeForm::Waves,
                 writes: anaconda_memory::list::ProgramWrites::Unknown,
                 view_heap: false,
+                write_slots: 0,
                 depth_assumed: false,
                 past_bound_zero: false,
             }),

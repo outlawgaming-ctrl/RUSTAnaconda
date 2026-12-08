@@ -1146,7 +1146,7 @@ pub(super) mod tests {
         .descriptor();
         let writes = || {
             let targets = super::super::write_targets();
-            TableRead::of(0, d as u64, Some(&record), &targets, false).writes
+            TableRead::of(0, d as u64, Some(&record), &targets, false).writes_through(1)
         };
         assert_eq!(writes(), None);
         // The same call with nothing wrong is served.

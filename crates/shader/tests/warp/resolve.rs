@@ -1048,6 +1048,7 @@ fn count_list(table: Option<u64>, groups: [u32; 3]) -> Recording {
         form: recorded::ComputeForm::Waves,
         writes: anaconda_memory::list::ProgramWrites::Unknown,
         view_heap: false,
+        write_slots: 0,
         depth_assumed: false,
         past_bound_zero: false,
     }));
@@ -1149,6 +1150,7 @@ fn heap_count_list(table: u64, view_heap: Option<u64>) -> Recording {
         form: recorded::ComputeForm::Waves,
         writes: anaconda_memory::list::ProgramWrites::Unknown,
         view_heap: true,
+        write_slots: 0,
         depth_assumed: false,
         past_bound_zero: false,
     }));
@@ -1604,6 +1606,7 @@ fn store_list(table: u64) -> Recording {
         form: recorded::ComputeForm::Waves,
         writes: anaconda_memory::list::ProgramWrites::Unknown,
         view_heap: false,
+        write_slots: 0,
         depth_assumed: false,
         past_bound_zero: false,
     }));
