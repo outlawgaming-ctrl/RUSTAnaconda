@@ -787,6 +787,10 @@ fn every_world_reads_0_for_a_scalar_load_s_dwords_wholly_past_its_bound() {
         (corpus::SCALAR_ONE_PAST, 4..5, 0, 1),
     ];
     for (program, sgprs, inside, zeroed) in cases {
+        // The lowered program says it may zero-fill, for its dispatches
+        // to be counted (`Hatch::ScalarLoadPastBoundZero`); WARP compares
+        // what it leaves ([`warp`]).
+        assert!(lower(program, corpus::STEP_LIMIT).past_bound_zero());
         for (index, mut wave) in corpus::worlds().into_iter().enumerate() {
             let dwords = wave.memory.dwords.clone();
             wave.run(program, u64::from(corpus::STEP_LIMIT))

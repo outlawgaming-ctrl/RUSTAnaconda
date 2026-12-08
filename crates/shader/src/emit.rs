@@ -457,6 +457,9 @@ pub(crate) struct Emitter<'a> {
     /// Whether cases alike in all but their literals share a function
     /// whatever the program's size (`crate::SHARE_LEAST_BYTES`).
     pub(crate) share_always: bool,
+    /// Whether a scalar load through a descriptor was lowered, whose
+    /// dwords wholly past the bound read 0 (§12.4 step 32).
+    pub(crate) past_bound_zero: bool,
 }
 
 impl<'a> Emitter<'a> {
@@ -485,6 +488,7 @@ impl<'a> Emitter<'a> {
             gather_assumed: None,
             gathers: false,
             share_always: false,
+            past_bound_zero: false,
         }
     }
 
@@ -655,7 +659,7 @@ impl<'a> Emitter<'a> {
             Encoding::Ds => self.data_share(at, inst, name),
             Encoding::Vintrp => self.interpolated(inst, name),
             Encoding::Exp => self.exported(inst),
-            Encoding::Smem => scalar_load(inst, name),
+            Encoding::Smem => self.scalar_load(inst, name),
             Encoding::Mubuf | Encoding::Mtbuf => match LaneWrite::of(inst, name) {
                 // A write the refusal above let through: the wave's memory
                 // is writable.
@@ -2361,60 +2365,67 @@ refused = 1u;
     )
 }
 
-/// An SMEM instruction: the dwords its base and offset name, from the
-/// wave's memory, all read before any is written. EXEC is not looked at.
-fn scalar_load(inst: &Instruction, name: &str) -> Option<Body> {
-    let load = ScalarLoad::of(inst, name).ok()?;
-    let (mut compute, refusal) = match load.base {
-        ScalarBase::Descriptor(first) => (
-            format!("uint4 base = scalar_descriptor({first}u);\n"),
-            DESCRIPTOR,
-        ),
-        ScalarBase::Pointer(first) => (
-            format!("uint3 pointer = pointer_base({first}u);\nuint4 base = uint4(pointer, 0u);\n"),
-            LOAD_POINTER,
-        ),
-    };
-    let step = u32::try_from(DWORD_BYTES).ok()?;
-    let (offset, count) = (load.offset, load.count);
-    // One loop, not a line a dword: FXC's time grows with each inlined
-    // read (run 122's dwordx16 loads stalled the first compile). It fills
-    // a local array, so no SGPR is written at a run-time index: that turns
-    // the whole state into an indexed array (run 125's compile took ~20 s).
-    // The SGPR offset's two low bits are dropped (`ScalarLoad::offset_in`).
-    let register = load.soffset.map_or("0u".to_string(), |s| {
-        format!("(single({s}u).x & ~{}u)", step - 1)
-    });
-    compute += &format!("uint2 start = add_pair(uint2({offset}u, 0u), {register});\n");
-    // Each dword's reason is told apart as the interpreter's
-    // (`Wave64::scalar_memory`): the bound first, then an unaligned
-    // address, then memory not given; the first dword's that fails wins.
-    let refusals = vec![refusal, NOT_GIVEN, SCALAR_PAST_BOUND, SCALAR_UNALIGNED];
-    let number = |refusal| refusal_number(&refusals, refusal);
-    let (descriptor, not_given, past, unaligned) = (
-        number(refusal),
-        number(NOT_GIVEN),
-        number(SCALAR_PAST_BOUND),
-        number(SCALAR_UNALIGNED),
+impl Emitter<'_> {
+    /// An SMEM instruction: the dwords its base and offset name, from the
+    /// wave's memory, all read before any is written. EXEC is not looked at.
+    /// A dword through a descriptor wholly past its bound reads 0
+    /// (`buffer_past`, §12.4 step 32), so the program is marked
+    /// [`Emitter::past_bound_zero`].
+    fn scalar_load(&mut self, inst: &Instruction, name: &str) -> Option<Body> {
+        let load = ScalarLoad::of(inst, name).ok()?;
+        let (mut compute, refusal) = match load.base {
+            ScalarBase::Descriptor(first) => {
+                self.past_bound_zero = true;
+                (
+                    format!("uint4 base = scalar_descriptor({first}u);\n"),
+                    DESCRIPTOR,
+                )
+            }
+            ScalarBase::Pointer(first) => (
+                format!(
+                    "uint3 pointer = pointer_base({first}u);\nuint4 base = uint4(pointer, 0u);\n"
+                ),
+                LOAD_POINTER,
+            ),
+        };
+        let step = u32::try_from(DWORD_BYTES).ok()?;
+        let (offset, count) = (load.offset, load.count);
+        // One loop, not a line a dword: FXC's time grows with each inlined
+        // read (run 122's dwordx16 loads stalled the first compile). It fills
+        // a local array, so no SGPR is written at a run-time index: that turns
+        // the whole state into an indexed array (run 125's compile took ~20 s).
+        // The SGPR offset's two low bits are dropped (`ScalarLoad::offset_in`).
+        let register = load.soffset.map_or("0u".to_string(), |s| {
+            format!("(single({s}u).x & ~{}u)", step - 1)
+        });
+        compute += &format!("uint2 start = add_pair(uint2({offset}u, 0u), {register});\n");
+        // Each dword's reason is told apart as the interpreter's
+        // (`Wave64::scalar_memory`): wholly past the bound reads 0 with none,
+        // then a straddle or a pair offset, then an unaligned address, then
+        // memory not given; the first dword's that fails wins.
+        let refusals = vec![refusal, NOT_GIVEN, SCALAR_PAST_BOUND, SCALAR_UNALIGNED];
+        let number = |refusal| refusal_number(&refusals, refusal);
+        let (descriptor, not_given, past, unaligned) = (
+            number(refusal),
+            number(NOT_GIVEN),
+            number(SCALAR_PAST_BOUND),
+            number(SCALAR_UNALIGNED),
+        );
+        compute += &format!(
+        "uint loaded[{count}];\nuint why = 0u;\n[loop] for (uint i = 0u; i < {count}u; i++)\n{{\nuint2 at = add_pair(start, {step}u * i);\nuint2 d = buffer_dword(base, at);\nbool zeroed = buffer_past(base, at);\nloaded[i] = zeroed ? 0u : d.x;\nuint reason = zeroed ? 0u : !buffer_holds(base, at, DWORD_BYTES) ? {past}u : (byte_address(base.xy, at).x & 3u) != 0u ? {unaligned}u : d.y == 0u ? {not_given}u : 0u;\nif (why == 0u)\n{{\nwhy = reason;\n}}\n}}\nrefused = base.z == 0u ? {descriptor}u : why;\n"
     );
-    compute += &format!(
-        "uint loaded[{count}];\nuint why = 0u;\n[loop] for (uint i = 0u; i < {count}u; i++)\n{{\nuint2 at = add_pair(start, {step}u * i);\nuint2 d = buffer_dword(base, at);\nloaded[i] = d.x;\nuint reason = !buffer_holds(base, at, DWORD_BYTES) ? {past}u : (byte_address(base.xy, at).x & 3u) != 0u ? {unaligned}u : d.y == 0u ? {not_given}u : 0u;\nif (why == 0u)\n{{\nwhy = reason;\n}}\n}}\nrefused = base.z == 0u ? {descriptor}u : why;\n"
-    );
-    let commit = match load.run() {
-        Some(first) => (0..usize::from(count))
-            .map(|i| format!("st({}u, loaded[{i}]);\n", first + i))
-            .collect(),
-        None => write(
-            inst,
-            inst.operands.first()?,
-            "uint2(buffer_dword(base, start).x, 0u)",
-        )?,
-    };
-    Some(Body {
-        compute,
-        commit,
-        refusals,
-    })
+        let commit = match load.run() {
+            Some(first) => (0..usize::from(count))
+                .map(|i| format!("st({}u, loaded[{i}]);\n", first + i))
+                .collect(),
+            None => write(inst, inst.operands.first()?, "uint2(loaded[0], 0u)")?,
+        };
+        Some(Body {
+            compute,
+            commit,
+            refusals,
+        })
+    }
 }
 
 /// The number a body's `refused` gives `refusal` among `refusals`,

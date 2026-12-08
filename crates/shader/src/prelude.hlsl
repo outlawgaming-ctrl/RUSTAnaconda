@@ -188,6 +188,15 @@ bool buffer_holds(uint4 buffer, uint2 at, uint bytes)
         || (at.y == 0u && at.x <= buffer.w && buffer.w - at.x >= bytes);
 }
 
+// Whether the dword at byte `at` (a pair) of a scalar load's buffer
+// `buffer` (scalar_descriptor's form) lies wholly at or past its bound:
+// it reads 0 and forms no address (anaconda_wave::memory::
+// Buffer::scalar_dword_at). An offset of 4 GiB or more is not.
+bool buffer_past(uint4 buffer, uint2 at)
+{
+    return buffer.z == 2u && at.y == 0u && at.x >= buffer.w;
+}
+
 // The address of byte `at` (a pair) from `base` (a pair).
 uint2 byte_address(uint2 base, uint2 at)
 {
