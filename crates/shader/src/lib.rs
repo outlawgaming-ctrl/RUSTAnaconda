@@ -617,7 +617,9 @@ return memory1[index];
 /// block (`state::launch_region`), the place a write to it is given
 /// (`emit::region_place`), and its dword at an index (its buffer's
 /// `_load`). Each is one expression of `n`, which the callers' unrolled
-/// loops give as a literal.
+/// loops give as a literal. A root view has no bounds and a select may run
+/// every side, so `region_load` reads each other region at index 0, not
+/// at region n's index, even if the compiler does not fold `n`.
 pub(crate) fn region_functions(regions: usize) -> String {
     let chain = |of: &dyn Fn(usize) -> String| {
         let mut text = String::new();
@@ -658,7 +660,7 @@ return {};
 ",
         chain(&header),
         chain(&region_place),
-        chain(&|n| format!("{}_load(index)", region_buffer(n)))
+        chain(&|n| format!("{}_load(n == {n}u ? index : 0u)", region_buffer(n)))
     )
 }
 
@@ -1581,7 +1583,7 @@ pub(crate) mod tests {
         assert!(hlsl.contains("static const uint MEMORY_REGIONS = 2u;"));
         // Two regions: the first's header and reader when n is not 1.
         assert!(hlsl.contains("return n == 1u ? LAUNCH_REGION1 : LAUNCH_REGION;"));
-        assert!(hlsl.contains("return n == 1u ? memory1_load(index) : memory_load(index);"));
+        assert!(hlsl.contains("return n == 1u ? memory1_load(n == 1u ? index : 0u) : memory_load(n == 0u ? index : 0u);"));
         assert!(
             hlsl.contains("value = at.y != 0u ? region_load(n - 1u, at.x) : value;"),
             "no header in t0 or t3, and the first region last, so it wins"

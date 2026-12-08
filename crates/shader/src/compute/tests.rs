@@ -144,7 +144,8 @@ fn a_store_writes_each_lanes_dwords_from_its_data_registers_after_every_check() 
         "memory7.Store(place.x * DWORD_BYTES, value);".to_string(),
         "n == 7u ? LAUNCH_REGION2 + 15u : LAUNCH_REGION;".to_string(),
         "n == 7u ? PLACE_REGION7 : PLACE_FIRST;".to_string(),
-        "n == 7u ? memory7_load(index) : memory_load(index);".to_string(),
+        "n == 7u ? memory7_load(n == 7u ? index : 0u) : memory_load(n == 0u ? index : 0u);"
+            .to_string(),
     ] {
         assert!(hlsl.contains(&line), "{line}");
     }
@@ -290,8 +291,9 @@ fn a_compute_entry_without_lds_or_barrier_is_what_it_was() {
 /// moved only by the prelude's 24-bit multiply (step 37), then by the
 /// regions from three to [`COMPUTE_REGIONS`]: their declarations, readers,
 /// places, store and atomic branches, and `mem_dword` and `mem_place`
-/// over them (step 46).
-const PINNED_ENTRIES: u64 = 8_989_178_235_069_743_307;
+/// over them, `region_load` reading every other region at index 0 (step
+/// 46).
+const PINNED_ENTRIES: u64 = 13_338_692_370_320_497_805;
 
 #[test]
 fn a_group_entry_launches_each_wave_and_runs_them_from_barrier_to_barrier() {

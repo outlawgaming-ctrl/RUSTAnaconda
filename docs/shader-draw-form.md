@@ -4684,7 +4684,9 @@ compute, and drawn from what the waves exported.
     above the prelude with the declarations; `mem_dword` and `mem_place`
     (prelude.hlsl) loop over `MEMORY_REGIONS` with `[unroll]`, the last
     region first, so the first region that gives an address wins as
-    before. A draw's and a mesh pass's two read-only regions use the same
+    before. `region_load` reads each region but `n` at index 0, so a
+    compiler that does not fold `n` still reads no root view past its
+    region. A draw's and a mesh pass's two read-only regions use the same
     functions for two. The places after `PLACE_THIRD` are
     `PLACE_REGION3` to `PLACE_REGION7`, numbered on from the others, and
     the store, merge and atomic branches reach every region. **The
@@ -4693,7 +4695,8 @@ compute, and drawn from what the waves exported.
     zero for a draw, a mesh pass and each region a dispatch is not
     given. **The binding:** the compute root signature has one root UAV
     a region, those after the third appended after the shape tables'
-    (`COMPUTE_WRITABLE_MEMORY_ROOTS`), 31 of 64 dwords; the replay binds
+    (`COMPUTE_WRITABLE_MEMORY_ROOTS`, pinned at compile time), 31 of 64
+    dwords; the replay binds
     a region not given to the first region's buffer, as before (its
     header gives 0 dwords, so no read reaches it). **The resolver:**
     unchanged; it already passes `COMPUTE_REGIONS` to `dispatch_regions`,
@@ -4709,8 +4712,9 @@ compute, and drawn from what the waves exported.
     as many regions as a program's dispatches want. Expected: programs
     refused `PastMost` with six regions or fewer are made; counts move
     from `Memory` to made or to the next stop; more commits are opened
-    and made resident a dispatch, to be measured with `anaconda-measure`
-    in that run.
+    and made resident a dispatch, and each draw's and mesh pass's launch
+    block carries the 60 bytes more in the launch ring, both to be
+    measured with `anaconda-measure` in that run.
 
     Proof: compiled and unit tested (the launch block's eight headers in
     order, the compute HLSL declaring and reaching the eighth region in
@@ -4724,4 +4728,9 @@ compute, and drawn from what the waves exported.
     interpreter), and clippy-clean for a Windows target. Written for
     WARP in Windows CI, not run here: that program and the three-region
     writes with all eight regions bound, each to its own view, compared
-    with the interpreter. Not run in the game.
+    with the interpreter; a dispatch through the resolver and the replay
+    with its table and seven buffers, eight regions, storing through the
+    last; and the table with a buffer in each of eight slots, one region
+    too many, its unread slots passed over by the survey. Not run in the
+    game. The differential programs of compute replay plan D are not
+    written in this step.
