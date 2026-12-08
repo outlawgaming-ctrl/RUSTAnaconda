@@ -1583,16 +1583,14 @@ fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputePipeline, Vec<
         }
         lines.extend(tally);
         let code_writes = compute_writes(code, TABLE_READ_BYTES);
-        let writes = program_writes(
-            code_writes.slots.is_some(),
-            partial_writers().contains(&program),
-        );
+        let (writes, write_slots) =
+            program_writes(code_writes.slots, partial_writers().contains(&program));
         let pipeline = recorded::ComputePipeline {
             program,
             form,
             writes,
             view_heap: code_writes.view_heap,
-            write_slots: code_writes.slots.unwrap_or(0),
+            write_slots,
             depth_assumed,
             past_bound_zero,
         };
@@ -1604,14 +1602,16 @@ fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputePipeline, Vec<
 /// when `named`, in part when the owner `accepted` it as a partial writer
 /// (`ANACONDA_PARTIAL_WRITERS`); else not known, an accepted one's marked
 /// so, since replay skips its dispatches refused for their group-shared
-/// form (docs/shader-draw-form.md §12.4 step 28).
-fn program_writes(named: bool, accepted: bool) -> recorded::ProgramWrites {
-    match (named, accepted) {
+/// form (docs/shader-draw-form.md §12.4 step 28). With it the mask of
+/// the table slots it stores through, `slots`, or 0 when not named (step 33).
+fn program_writes(slots: Option<u8>, accepted: bool) -> (recorded::ProgramWrites, u8) {
+    let writes = match (slots.is_some(), accepted) {
         (false, false) => recorded::ProgramWrites::Unknown,
         (false, true) => recorded::ProgramWrites::PartlyUnknown,
         (true, false) => recorded::ProgramWrites::Named,
         (true, true) => recorded::ProgramWrites::Partly,
-    }
+    };
+    (writes, slots.unwrap_or(0))
 }
 
 /// Switch naming the compute programs the owner accepts as partial
@@ -2757,10 +2757,12 @@ pub(crate) mod tests {
     #[test]
     fn a_program_is_a_partial_writer_only_when_accepted_named_or_not() {
         use recorded::ProgramWrites::{Named, Partly, PartlyUnknown, Unknown};
-        assert_eq!(program_writes(false, false), Unknown);
-        assert_eq!(program_writes(false, true), PartlyUnknown, "not named");
-        assert_eq!(program_writes(true, false), Named);
-        assert_eq!(program_writes(true, true), Partly);
+        const SLOTS: u8 = 0b1_0010;
+        assert_eq!(program_writes(None, false), (Unknown, 0));
+        assert_eq!(program_writes(None, true), (PartlyUnknown, 0), "not named");
+        assert_eq!(program_writes(Some(SLOTS), false), (Named, SLOTS));
+        assert_eq!(program_writes(Some(SLOTS), true), (Partly, SLOTS));
+        assert_eq!(program_writes(Some(0), false), (Named, 0), "no write");
     }
 
     #[test]

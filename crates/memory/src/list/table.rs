@@ -28,10 +28,10 @@
 //! ([`WantedTables::writers`]): a refused dispatch whose tables were read
 //! may write only the buffers the host's writable records in them overlap
 //! ([`TableRead::writes_through`]), so replay leaves only those stale
-//! (docs/shader-draw-form.md §12.4 step 18), and of those only the records
-//! in the slots its program stores through (step 33). Each writable record read is
-//! kept in [`WriteTargets`] for the run: an indirect argument no such
-//! view overlaps is read as the CPU's.
+//! (docs/shader-draw-form.md §12.4 step 18), and of those only the
+//! records in the slots its program stores through (step 33). Each
+//! writable record read is kept in [`WriteTargets`] for the run: an
+//! indirect argument no such view overlaps is read as the CPU's.
 //!
 //! A dispatch whose program's launch names the view heap's base (a kind 5
 //! row) has the bound view heap's first records read the same way, as one
@@ -538,7 +538,7 @@ fn slot_bit(slot: u8) -> u8 {
 
 /// [`TableRead::unknown_slots`] and [`TableRead::slot_writes`] of the
 /// `descriptors` read from the table at `handle`, by `targets`. A slot
-/// past those read is unknown.
+/// past those read is unknown, and its writes are not listed.
 fn slots_written(
     handle: u64,
     descriptors: &[ReadDescriptor],
@@ -557,6 +557,8 @@ fn slots_written(
         let at = handle.saturating_add(u64::from(slot) * slot_bytes);
         if !descriptor.writes_known() || any_unserved && targets.unserved_in(at, slot_bytes) {
             unknown |= slot_bit(slot);
+            // An unknown slot's writes are never named: no walk for them.
+            continue;
         }
         if let Some(view) = descriptor.writable_view() {
             let buffers = targets.gpu_written_in(view.address, view.bytes());

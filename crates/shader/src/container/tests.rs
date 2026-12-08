@@ -1689,6 +1689,10 @@ fn a_program_s_write_slots_are_named_only_when_each_write_goes_through_a_table_s
     assert_eq!(slots(&[both, store_at(0x10)].concat(), 6, &rows), None);
     // The rows name slot 0 only, but the program loads past those read.
     assert_eq!(slots(&store_at(0x100), 6, &rows), None);
+    // A read long enough for it, but its slot is past the mask's bits.
+    let past = [&store_at(0x100)[..], &[ENDPGM]].concat();
+    let past = compute_container_with_rows(&past, 6, &rows);
+    assert_eq!(compute_writes(&past, 2 * READ).slots, None, "slot 8");
     assert_eq!(slots(&STORE_S0, 6, &rows), None, "a V# not from a table");
     // A V# loaded off s0, which no table row fills.
     let off_s0 = [0xf408_0200, 0xfa00_0020];

@@ -1068,6 +1068,9 @@ pub(super) mod tests {
     /// Where the test buffer's title memory is. Nothing reads it.
     const BUFFER_AT: u64 = 0xd_6000_0000;
 
+    /// The slot mask of a table's first record: a store through slot 0.
+    const SLOT_0: u8 = 1 << 0;
+
     #[test]
     fn an_unordered_view_of_a_host_buffer_writes_a_writable_record() {
         let (run, hatches) = run(Some(Replays(true)));
@@ -1146,7 +1149,7 @@ pub(super) mod tests {
         .descriptor();
         let writes = || {
             let targets = super::super::write_targets();
-            TableRead::of(0, d as u64, Some(&record), &targets, false).writes_through(1)
+            TableRead::of(0, d as u64, Some(&record), &targets, false).writes_through(SLOT_0)
         };
         assert_eq!(writes(), None);
         // The same call with nothing wrong is served.
