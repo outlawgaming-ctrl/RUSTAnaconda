@@ -2989,3 +2989,47 @@ compute, and drawn from what the waves exported.
    writable view read back equal to its record), and clippy-clean for a
    Windows target. Not run on Windows CI, WARP or in the game; the speed
    is not measured here.
+21. Built, row kind 5 is the view heap's base (after run 228, step 18
+   follow-up). A compute program's kind 5 launch row is read as the
+   bound CBV/SRV/UAV heap's start (`SourceKind::ViewHeap`, from
+   `launch::compute_stage` only; a graphics stage's kind 5 and every kind
+   6 stay `SourceKind::Unknown`, 0, as before). Slot 32 now records that
+   heap's start beside the heap ids (`Command::DescriptorHeaps`,
+   `Bound::view_heap`), and a dispatch carries it
+   (`ComputeDispatch::view_heap`). `dispatch_sgprs` writes its low half
+   into the row's SGPR, as a table's SGPR takes its handle's; with no
+   view heap bound the dispatch is refused by name
+   (`Unresolved::ViewHeapUnbound`) rather than launched with 0. That a
+   kind 5 row holds the heap's base is read from the programs' code,
+   which loads descriptors at offsets from it as from a table; it is not
+   read from a source. A program whose launch names the heap
+   (`ComputePipeline::view_heap`, `compute_names_view_heap`) may now
+   have its writes named: `compute_writes_named` takes the heap's SGPR as
+   it takes a table's, so every write must go through a V# loaded whole
+   off it at a fixed offset within the 256 bytes the queue reads. For
+   such a program the queue reads the bound heap's first eight records
+   as one more table (`table::dispatch_tables`, at `VIEW_HEAP_INDEX`, a
+   parameter index no root parameter has, logged as `view heap at A`),
+   and a refused dispatch stales only the buffers the writable records
+   among its tables and those heap records name. Its writes stay unknown
+   when no view heap is bound, when the heap's records were not read, or
+   when one of them is not a record the host wrote (the step 18 rules).
+   A V# loaded off the heap at an offset the program computes, as from a
+   root constant times 32, is not followed, so such a program's writes
+   stay unknown: the programs this step was written for load so, and the
+   heap's records past the first eight are not read. The made dispatch's
+   wave reads the heap through its regions; a heap outside them stops
+   the wave, counted as any other read outside them. Nothing new is
+   logged for the records a program reads off the heap. The extra heap
+   reads are not measured with `anaconda-measure`. Proof: compiled and
+   unit tested (the compute stage's kind 5 row is the view heap and a
+   graphics stage's is not; the SGPR takes the heap start's low half and
+   a dispatch with no heap bound, or a draw naming one, is refused; slot
+   32 keeps the view heap's start and a sampler heap alone keeps none; a
+   heap program writing through a record within those read is named,
+   one past them or without the heap row is not; the queue reads the
+   heap only for a heap program with one bound; a refused heap writer
+   stales only what its heap records name, and both buffers when the
+   heap is unbound, unread or holds a record the host did not write,
+   the unbound check seen failing when removed), and clippy-clean for a
+   Windows target. Not run on Windows CI, WARP or in the game.
