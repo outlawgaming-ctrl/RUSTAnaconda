@@ -581,9 +581,9 @@ fn log_refused(description: usize, why: Unresolved) {
         eprintln!("[graphics] replay: description {description}: a draw refused: {why:?}");
     }
 }
-
-/// Adds `new` to the run's `refused` `what` (draws, dispatches or barrier
-/// records) and, each time the total passes a power of two or a late step
+/// Adds `new` to the run's `refused` `what` (draws, dispatches, barrier
+/// records or the pipeline view of count-refused indirect mesh dispatches)
+/// and, each time the total passes a power of two or a late step
 /// ([`passed_log_mark`]), logs them ([`log_refused_totals`]): a run that
 /// refuses millions logs a few dozen lines, not thousands (run 226), and
 /// its last line is at most a step behind.
@@ -669,6 +669,11 @@ pub struct Replayer {
     barriers_refused: Tally,
     /// Dispatches refused so far in the run, by reason.
     dispatches_refused: Tally,
+    /// Indirect mesh dispatches refused for their count so far in the run,
+    /// by the pipeline reason they would meet next
+    /// (`Executed::mesh_indirect_pipelines`): a second view of draws
+    /// [`Self::refused`] counts, not more.
+    mesh_indirect_pipelines: Tally,
     /// How many refused dispatches of each compute program were logged.
     dispatches_logged: FirstDispatches,
     /// How many refused indirect mesh dispatches were logged.
@@ -727,6 +732,7 @@ impl Replayer {
             refused: Tally::default(),
             barriers_refused: Tally::default(),
             dispatches_refused: Tally::default(),
+            mesh_indirect_pipelines: Tally::default(),
             dispatches_logged: FirstDispatches::default(),
             mesh_indirects_logged: FirstMeshIndirects::default(),
             indirect_refused: Tally::default(),
@@ -824,6 +830,12 @@ impl Replayer {
             "barrier records",
             &mut self.barriers_refused,
             &executed.barriers_refused,
+            None,
+        );
+        log_totals(
+            "count-refused indirect mesh dispatches by pipeline",
+            &mut self.mesh_indirect_pipelines,
+            &executed.mesh_indirect_pipelines,
             None,
         );
         let result = match (failed, list) {
