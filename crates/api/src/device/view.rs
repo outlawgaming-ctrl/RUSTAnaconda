@@ -188,7 +188,7 @@ pub(super) extern "win64" fn create_unordered_access_view(
     s4: usize,
 ) -> u32 {
     let words = [a, b, c, s0, s1, s2, s3, s4];
-    let made = with_run(|run| counted_in(run, || unordered_made(this, words))).flatten();
+    let made = with_run(|run| counted_in(run, || unordered_noted(this, words))).flatten();
     serve(
         CREATE_UNORDERED_ACCESS_VIEW,
         made.map(|v| unordered_line(&v, words[3])),
@@ -349,6 +349,20 @@ fn unordered_made(this: *const Object, words: Words) -> Option<BufferView> {
     // must be there to read back, not only to write.
     title_bytes(descriptor, DESCRIPTOR_BYTES as u64)?;
     title_write(descriptor, &made.descriptor()).then_some(made)
+}
+
+/// [`unordered_made`], noted in the write targets by its descriptor: a
+/// descriptor whose last creation was not served holds bytes that do not
+/// name the buffer the title's GPU writes through it
+/// (docs/shader-draw-form.md §12.4 step 16).
+fn unordered_noted(this: *const Object, words: Words) -> Option<BufferView> {
+    let made = unordered_made(this, words);
+    // A null handle names no descriptor a table can hold.
+    let descriptor = words[3] as u64;
+    if descriptor != 0 {
+        super::write_targets().view_created(descriptor, made.is_some());
+    }
+    made
 }
 
 /// A descriptor heap's memory: where it starts, how many descriptors it
@@ -1030,6 +1044,7 @@ pub(super) mod tests {
         );
     }
 
+    use anaconda_memory::list::table::TableRead;
     use anaconda_memory::list::view::fixture::{unordered_desc, R32_TYPELESS, UNORDERED_RAW};
 
     /// A slot 19 call as the vtable entry makes it, in `run`.
@@ -1037,7 +1052,7 @@ pub(super) mod tests {
         let [a, b, c, d] = words;
         let words = [a, b, c, d, 7, 7, 7, 7];
         let made =
-            counted_in(run, || unordered_made(this, words)).map(|v| unordered_line(&v, words[3]));
+            counted_in(run, || unordered_noted(this, words)).map(|v| unordered_line(&v, words[3]));
         serve(CREATE_UNORDERED_ACCESS_VIEW, made, this, words)
     }
 
@@ -1110,9 +1125,25 @@ pub(super) mod tests {
         for tally in [&hatches, &off_hatches] {
             assert_eq!(tally.get(Hatch::GraphicsNotServed), 0, "no view made");
         }
+        // A table at it, even one read as holding a record: what is
+        // written through it is not known.
+        let record = BufferView {
+            address: BUFFER_AT,
+            elements: 1,
+            stride: 4,
+            format_code: 0,
+            writable: false,
+        }
+        .descriptor();
+        let writes = || {
+            let targets = super::super::write_targets();
+            TableRead::of(0, d as u64, Some(&record), &targets, false).writes
+        };
+        assert_eq!(writes(), None);
         // The same call with nothing wrong is served.
         assert_eq!(call_unordered(&on, device(), [r, 0, v, d]), S_OK);
         assert_ne!(descriptor, free_slot());
+        assert!(writes().is_some(), "served since");
     }
 
     #[cfg(windows)]

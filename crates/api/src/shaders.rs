@@ -1464,9 +1464,9 @@ static COMPUTE_TALLY: Mutex<ComputeTally> = Mutex::new(ComputeTally::new());
 /// `ANACONDA_SHADER_SURVEY` (compute replay plan E). Past the first
 /// programs both lines are kept to the made ones and the dumped ones, and
 /// a tally is logged instead ([`ComputeTally`]); a dumped program's raw
-/// rows are logged too (plan D). The pipeline returned says too whether
-/// its rows reach only descriptors the queue reads of its tables
-/// (`compute_writes_named`, docs/shader-draw-form.md §12.4 step 16).
+/// rows are logged too (plan D). The pipeline returned says too what a
+/// refused dispatch of it may write ([`program_writes`],
+/// docs/shader-draw-form.md §12.4 step 16).
 fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputePipeline, Vec<String>) {
     first_seen_unlocked(&COMPUTE_FORMS, program, |&program| {
         let entry = compute_entry(code);
@@ -1499,13 +1499,47 @@ fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputePipeline, Vec<
             ));
         }
         lines.extend(tally);
-        let writes_named = compute_writes_named(code, TABLE_READ_BYTES);
+        let writes = program_writes(
+            compute_writes_named(code, TABLE_READ_BYTES),
+            partial_writers().contains(&program),
+        );
         let pipeline = recorded::ComputePipeline {
             program,
             form,
-            writes_named,
+            writes,
         };
         (pipeline, lines)
+    })
+}
+
+/// What a refused dispatch of a program may write: what its tables name
+/// when `named`, in part when the owner `accepted` it as a partial writer
+/// (`ANACONDA_PARTIAL_WRITERS`); else not known.
+fn program_writes(named: bool, accepted: bool) -> recorded::ProgramWrites {
+    match (named, accepted) {
+        (false, _) => recorded::ProgramWrites::Unknown,
+        (true, false) => recorded::ProgramWrites::Named,
+        (true, true) => recorded::ProgramWrites::Partly,
+    }
+}
+
+/// Switch naming the compute programs the owner accepts as partial
+/// writers.
+const PARTIAL_WRITERS_SWITCH: &str = "ANACONDA_PARTIAL_WRITERS";
+
+/// The compute programs [`PARTIAL_WRITERS_SWITCH`] names, read once. A
+/// value that does not parse is logged and names none.
+fn partial_writers() -> &'static BTreeSet<usize> {
+    static PARTIAL: OnceLock<BTreeSet<usize>> = OnceLock::new();
+    PARTIAL.get_or_init(|| {
+        let Ok(switches) = anaconda_switch::Switches::from_env() else {
+            return BTreeSet::new();
+        };
+        let text = switches.text(PARTIAL_WRITERS_SWITCH).unwrap_or("");
+        anaconda_switch::numbers(PARTIAL_WRITERS_SWITCH, text).unwrap_or_else(|e| {
+            eprintln!("[shader] {e}; no compute program is a partial writer");
+            BTreeSet::new()
+        })
     })
 }
 
@@ -2420,12 +2454,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_program_is_a_partial_writer_only_when_accepted_and_its_writes_named() {
+        use recorded::ProgramWrites::{Named, Partly, Unknown};
+        assert_eq!(program_writes(false, false), Unknown);
+        assert_eq!(program_writes(false, true), Unknown, "not named");
+        assert_eq!(program_writes(true, false), Named);
+        assert_eq!(program_writes(true, true), Partly);
+    }
+
+    #[test]
     fn a_compute_program_s_first_lines_say_its_entry_and_its_launch() {
         // A number no other test gives, so this test sees the first lines.
         let program = usize::MAX - 0xe;
         let (pipeline, lines) = compute_form(program, b"DXBC");
         assert_eq!(pipeline.form, recorded::ComputeForm::Undescribed);
-        assert!(!pipeline.writes_named, "its rows were not read");
+        assert_eq!(
+            pipeline.writes,
+            recorded::ProgramWrites::Unknown,
+            "its rows were not read"
+        );
         assert_eq!(lines.len(), 2, "{lines:?}");
         let entry = format!("compute program {program}: compute entry undescribed: not read: ");
         assert!(lines[0].starts_with(&entry), "{lines:?}");

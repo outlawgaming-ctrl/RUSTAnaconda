@@ -322,13 +322,15 @@ pub enum Hatch {
     /// GPU-written memory is tracked whole (docs/design.md §5 step 6).
     ComputeIndirectAssumed,
     /// An indirect argument read from a buffer that a refused dispatch of a
-    /// group-shared compute program (one whose group's waves share LDS)
-    /// names through a writable view in its root tables, refused while the
-    /// buffer was open (docs/shader-draw-form.md §12.4 step 16). Such a
-    /// program, a cull pass, writes only part of what it names, so the
-    /// buffer is not left stale for it: the read goes ahead with the bytes
-    /// the made work left. Counted once per such read. Removed by the group
-    /// form, compute replay plan step C8 (LDS replay).
+    /// compute program the owner accepts as a partial writer
+    /// (`ANACONDA_PARTIAL_WRITERS`: a group-shared cull pass that writes
+    /// only part of what it names) names through a writable view in its
+    /// root tables, refused while the buffer was open
+    /// (docs/shader-draw-form.md §12.4 step 16). The buffer is not left
+    /// stale for it: the read goes ahead with the bytes the made work left.
+    /// Every other refused writer stales what it names. Counted once per
+    /// such read. Removed by the group form, compute replay plan step C8
+    /// (LDS replay).
     ComputePartialWriter,
 }
 

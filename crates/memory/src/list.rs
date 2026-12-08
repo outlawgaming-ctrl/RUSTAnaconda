@@ -175,13 +175,27 @@ pub struct ComputePipeline {
     pub program: usize,
     /// Whether its compute entry was made, and if not, why.
     pub form: ComputeForm,
-    /// Whether every descriptor its launch rows name lies in the first
-    /// [`table::DESCRIPTORS_READ`] of a root table, and no row is of a
-    /// kind that may reach the whole view heap: then a refused dispatch of
-    /// it writes only through the writable views the queue reads in its
-    /// tables (docs/shader-draw-form.md §12.4 step 16). `false` when its
-    /// rows were not read.
-    pub writes_named: bool,
+    /// What a refused dispatch of it may write (docs/shader-draw-form.md
+    /// §12.4 step 16).
+    pub writes: ProgramWrites,
+}
+
+/// What a refused dispatch of a compute program may write, by its code
+/// (docs/shader-draw-form.md §12.4 step 16).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgramWrites {
+    /// Not known: its rows or its code were not read, a row is a root
+    /// view's or of a kind that may reach the whole view heap, or a write
+    /// it reaches goes through a descriptor not loaded off a table within
+    /// the bytes the queue reads ([`table::TABLE_READ_BYTES`]).
+    Unknown,
+    /// Only through the writable views the queue reads in its tables.
+    Named,
+    /// As [`ProgramWrites::Named`], but the owner has named it as a
+    /// partial writer (`ANACONDA_PARTIAL_WRITERS`): a refused dispatch of
+    /// it leaves what it names fresh, each later read counted
+    /// `Hatch::ComputePartialWriter`.
+    Partly,
 }
 
 /// What the api side made of a compute program (compute replay plan C3,
@@ -1182,7 +1196,7 @@ mod fixtures {
         Command::ComputePipeline(ComputePipeline {
             program,
             form: ComputeForm::Waves,
-            writes_named: false,
+            writes: crate::list::ProgramWrites::Unknown,
         })
     }
 

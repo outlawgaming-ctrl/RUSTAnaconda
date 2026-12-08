@@ -392,16 +392,21 @@ fn read_dispatch_tables(recording: &mut Recording) {
             list::log_program_dispatch_argument(dispatch.program, arguments, offset);
         }
     }
-    let mut targets = super::write_targets();
+    let wanted = wanted.by_command();
+    // Each distinct table's bytes, copied once through `pages` before the
+    // write targets are locked: other threads mark buffers while title
+    // memory is read.
     let mut pages = TitlePages::default();
+    let bytes: BTreeMap<u64, Option<TableBytes>> = wanted
+        .values()
+        .flat_map(|wanted| wanted.tables.values())
+        .map(|&handle| (handle, pages.read(handle)))
+        .collect();
+    let mut targets = super::write_targets();
     let mut held = BTreeMap::new();
     let read: Vec<_> = wanted
-        .by_command()
         .into_iter()
-        .map(|(index, wanted)| {
-            let read = read_tables(wanted, &mut held, &targets, &mut pages);
-            (index, read)
-        })
+        .map(|(index, wanted)| (index, read_tables(wanted, &bytes, &mut held, &targets)))
         .collect();
     held.values()
         .for_each(|table| targets.add_writable_views(table));
@@ -409,24 +414,29 @@ fn read_dispatch_tables(recording: &mut Recording) {
     recording.set_dispatch_tables(read);
 }
 
-/// Each of `wanted`'s tables, by root parameter index and handle, copied
-/// once from title memory now, through `pages`, unless `held` holds it
-/// from an earlier dispatch of the same list; each read is kept in
-/// `held`. Checked against `targets` when the read is logged, and what a
-/// dispatch may write through it named from them always. A table on a
-/// page not readable is unread.
+/// A root table's first bytes, as the queue reads them.
+type TableBytes = [u8; TABLE_READ_BYTES as usize];
+
+/// Each of `wanted`'s tables, by root parameter index and handle, from the
+/// `bytes` copied of its handle, unless `held` holds it from an earlier
+/// dispatch of the same list; each read is kept in `held`. Checked against
+/// `targets` when the read is logged, and what a dispatch may write
+/// through it named from them always. A table on a page not readable is
+/// unread.
+// shortcut: each dispatch gets its own copy of its tables' reads; share
+// them (an index into the list's reads) if a measure shows the copies
+// cost.
 fn read_tables(
     wanted: TablesToRead,
+    bytes: &BTreeMap<u64, Option<TableBytes>>,
     held: &mut BTreeMap<(u32, u64, bool), TableRead>,
     targets: &WriteTargets,
-    pages: &mut TitlePages,
 ) -> Vec<TableRead> {
     let logged = wanted.logged;
     let read = wanted.tables.into_iter().map(|(table, handle)| {
         let read = held.entry((table, handle, logged)).or_insert_with(|| {
-            let bytes = pages.read::<{ TABLE_READ_BYTES as usize }>(handle);
-            let bytes = bytes.as_ref().map(|b| &b[..]);
-            TableRead::of(table, handle, bytes, targets, logged)
+            let bytes = bytes.get(&handle).and_then(Option::as_ref);
+            TableRead::of(table, handle, bytes.map(|b| &b[..]), targets, logged)
         });
         read.clone()
     });
@@ -711,7 +721,9 @@ mod tests {
 
     #[test]
     fn an_execute_finds_each_indirect_argument_with_its_buffer_s_mark() {
-        let held = [5u32, 1, 1];
+        // Leaked: the run-wide write targets keep a view over it, so no
+        // other test may be handed its address.
+        let held: &'static [u32; 3] = Box::leak(Box::new([5, 1, 1]));
         let at = held.as_ptr() as u64;
         let arguments = argument_buffer(at);
         let mesh = |offset| Command::DispatchMeshIndirect {
@@ -742,7 +754,7 @@ mod tests {
             .mark_gpu_written(super::super::WrittenBy::Barrier);
         let gpu = Fake::default();
         hand_over(&gpu, &[l], &HatchTally::new());
-        let marked = [found(Writer::Barrier), found(Writer::Cpu), None];
+        let marked = [found(Writer::Barrier), found(Writer::Unseen), None];
         assert_eq!(
             *gpu.arguments.lock().unwrap(),
             marked,
@@ -799,7 +811,7 @@ mod tests {
             Command::ComputePipeline(ComputePipeline {
                 program,
                 form: ComputeForm::Waves,
-                writes_named: false,
+                writes: anaconda_memory::list::ProgramWrites::Unknown,
             }),
             Command::ComputeRootTable { index: 2, handle },
             Command::Dispatch { x: 1, y: 1, z: 1 },
@@ -847,7 +859,7 @@ mod tests {
         unmade[0] = Command::ComputePipeline(ComputePipeline {
             program,
             form: ComputeForm::Undescribed,
-            writes_named: false,
+            writes: anaconda_memory::list::ProgramWrites::Unknown,
         });
         let gpu = Fake::default();
         hand_over(&gpu, &[list(&unmade)], &HatchTally::new());
@@ -872,7 +884,7 @@ mod tests {
             Command::ComputePipeline(ComputePipeline {
                 program,
                 form: ComputeForm::Waves,
-                writes_named: false,
+                writes: anaconda_memory::list::ProgramWrites::Unknown,
             }),
             Command::ComputeRootTable { index: 1, handle },
             Command::Dispatch { x: 1, y: 1, z: 1 },

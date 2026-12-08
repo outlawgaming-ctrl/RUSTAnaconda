@@ -781,7 +781,9 @@ impl Replayer {
                 // wrote is stale for the next execute's reads.
                 let stopped: Vec<bool> =
                     unwaited.iter().map(|&s| self.resolve.stopped(s)).collect();
-                self.stale.stops_read(&stopped);
+                for (buffer, program) in self.stale.stops_read(&stopped) {
+                    log_staling(&mut self.stalings_logged, buffer, program, None);
+                }
                 Executed {
                     stops_reached: self.resolve.ran(),
                     ..executed
@@ -1359,6 +1361,24 @@ fn index_format(format: IndexFormat) -> DXGI_FORMAT {
     }
 }
 
+/// Logs `buffer` left stale by compute `program` (`None`: none, or a list
+/// call replay never saw), refused as `why` (`None`: made, and a wave of
+/// it stopped), the first time that writer stales it, for its first
+/// writers ([`FirstStalings`]): what still stales an indirect argument's
+/// buffer (docs/shader-draw-form.md §12.4 step 16).
+fn log_staling(
+    logged: &mut FirstStalings,
+    buffer: u64,
+    program: Option<usize>,
+    why: Option<Unresolved>,
+) {
+    if logged.take(buffer, (program, why)) {
+        let program = program.map_or("none".to_string(), |p| p.to_string());
+        let why = why.map_or("stopped".to_string(), |why| format!("{why:?}"));
+        eprintln!("[graphics] replay: buffer at {buffer:#x} staled by program {program} ({why})");
+    }
+}
+
 impl Host for Recorder<'_> {
     fn draw(&mut self, draw: &Draw) -> Result<Made, Unresolved> {
         let made = self.draw_on_host(draw);
@@ -1466,16 +1486,10 @@ impl Host for Recorder<'_> {
         }
     }
 
-    /// Logs each buffer's first stalings, with the program and reason of
-    /// the refused dispatch that left it stale: what still stales an
-    /// indirect argument's buffer (docs/shader-draw-form.md §12.4 step 16).
-    fn staled(&mut self, buffer: u64, program: Option<usize>, why: Unresolved) {
-        if self.stalings_logged.take(buffer) {
-            let program = program.map_or("none".to_string(), |p| p.to_string());
-            eprintln!(
-                "[graphics] replay: buffer at {buffer:#x} staled by program {program} ({why:?})"
-            );
-        }
+    /// Logs each buffer's first distinct writers that leave it stale
+    /// ([`log_staling`]).
+    fn staled(&mut self, buffer: u64, program: Option<usize>, why: Option<Unresolved>) {
+        log_staling(self.stalings_logged, buffer, program, why);
     }
 
     /// Takes the log slot the queue took for an indirect mesh dispatch
