@@ -111,6 +111,9 @@ use crate::upload_ring::UploadRing;
 use anaconda_memory::list::barrier::{
     STATE_DEPTH_WRITE, STATE_PIXEL_SHADER_RESOURCE, STATE_RENDER_TARGET, STATE_UNORDERED_ACCESS,
 };
+use anaconda_memory::list::evidence::{
+    heap_record_said, heap_records, record_bytes, BufferSummary, HEAP_RECORD_DWORDS,
+};
 use anaconda_memory::list::replay::{
     Barrier, Bindings, ComputeDispatch, Draw, MeshDraw, Unresolved,
 };
@@ -130,6 +133,7 @@ use anaconda_memory::list::table::tables_said;
 use anaconda_memory::list::target::{
     Target, TargetKind, TargetView, DSV_TEXTURE2D, DSV_TEXTURE2DARRAY, RTV_TEXTURE2D,
 };
+use anaconda_memory::list::view::DESCRIPTOR_BYTES;
 use anaconda_memory::list::ViewHeap;
 use anaconda_memory::list::{IndexBuffer, PlanChanged};
 use anaconda_memory::Descriptions;
@@ -139,7 +143,7 @@ use anaconda_shader::{
     COMPUTE_REGIONS_FIRST,
 };
 use anaconda_texture::Description;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -247,6 +251,15 @@ struct Inner {
     /// last [`Resolve::ran`], read back there and logged once (compute
     /// replay plan D): the line's head and the buffer's address.
     readbacks: Vec<(String, u64)>,
+    /// Each distinct buffer of a dumped compute program's first made
+    /// dispatch, summarized whole there (docs/shader-draw-form.md §12.4
+    /// step 49): the line's head, and the buffer's address, bytes and
+    /// record bytes ([`record_bytes`]).
+    summaries: Vec<(String, u64, u64, usize)>,
+    /// The view heap records a dumped compute program's first made
+    /// dispatch may index by its root constants, read there: the program,
+    /// its heap and its constants ([`DrawResolver::log_heap_records`]).
+    heap_reads: Vec<(Subject, ViewHeap, BTreeMap<u32, Vec<u32>>)>,
     /// The executes run, the fence the rings close and retire with.
     executes: u64,
     /// Every line logged, so each is logged once.
@@ -436,6 +449,8 @@ impl DrawResolver {
                 pending: Vec::new(),
                 pending_at: HashMap::new(),
                 readbacks: Vec::new(),
+                summaries: Vec::new(),
+                heap_reads: Vec::new(),
                 executes: 0,
                 logged: HashSet::new(),
                 said: SaidOnce::default(),
@@ -540,7 +555,26 @@ impl DrawResolver {
     /// dword, no region holds them all, or not every page is readable. Read without the
     /// title's ordering, so a value may be torn or stale.
     fn title_dwords<const N: usize>(&self, at: u64) -> Result<((u64, u64), [u32; N]), String> {
-        let bytes = N as u64 * DWORD_BYTES;
+        let (region, dwords) = self.title_words(at, N)?;
+        let dwords = dwords.try_into().expect("N dwords read");
+        Ok((region, dwords))
+    }
+
+    /// [`DrawResolver::title_dwords`] of `count` dwords.
+    fn title_words(&self, at: u64, count: usize) -> Result<((u64, u64), Vec<u32>), String> {
+        let region = self.title_readable(at, count)?;
+        // SAFETY: `title_readable` checked every page of the dwords.
+        let dwords = (0..count)
+            .map(|n| unsafe { (at as *const u32).add(n).read_volatile() })
+            .collect();
+        Ok((region, dwords))
+    }
+
+    /// The held region of title memory whose `count` dwords at `at` are
+    /// all readable pages, or why not. Inside a title allocation the title
+    /// keeps while it binds tables in it, they may then be read.
+    fn title_readable(&self, at: u64, count: usize) -> Result<(u64, u64), String> {
+        let bytes = count as u64 * DWORD_BYTES;
         if at % DWORD_BYTES != 0 {
             // A `u32` read off its alignment is undefined behaviour.
             return Err(format!("{at:#x} is not dword-aligned"));
@@ -552,13 +586,7 @@ impl DrawResolver {
             Some(_) if !title_memory::readable(at, bytes) => {
                 Err(format!("not all {bytes} bytes are readable pages"))
             }
-            Some(region) => {
-                // SAFETY: inside a title allocation the title keeps while it
-                // binds tables in it, every page checked readable.
-                let dwords =
-                    std::array::from_fn(|n| unsafe { (at as *const u32).add(n).read_volatile() });
-                Ok((region, dwords))
-            }
+            Some(region) => Ok(region),
         }
     }
 
@@ -744,6 +772,61 @@ impl DrawResolver {
         for line in lines.into_iter().flatten() {
             eprintln!("[graphics] resolve: compute program {program}: {line} (evidence)");
         }
+    }
+
+    /// Logs, after the first made dispatch of a dumped `what` whose launch
+    /// names the view `heap`, the heap records its root `constants` may
+    /// index ([`heap_records`]): each one's raw dwords and whether the host
+    /// wrote it (docs/shader-draw-form.md §12.4 step 49). Read unordered with the
+    /// title, evidence only. Takes the held lock, so not under `inner`.
+    fn log_heap_records(&self, what: Subject, heap: ViewHeap, constants: &BTreeMap<u32, Vec<u32>>) {
+        let records = heap.bytes / DESCRIPTOR_BYTES as u64;
+        let (indexes, more) = heap_records(constants, records);
+        let said: Vec<_> = indexes
+            .iter()
+            .map(|index| {
+                let at = heap.start + u64::from(index.record) * DESCRIPTOR_BYTES as u64;
+                match self.title_dwords::<HEAP_RECORD_DWORDS>(at) {
+                    Ok((_, dwords)) => heap_record_said(index, &dwords),
+                    Err(why) => format!("record {} not read: {why}", index.record),
+                }
+            })
+            .collect();
+        eprintln!(
+            "[graphics] resolve: {what}: first made dispatch: view heap {} records by root constant: [{}], {more} more not read (evidence)",
+            heap_span(heap),
+            said.join("; ")
+        );
+    }
+
+    /// Logs the summary of the buffer of `bytes` at `address`, up to
+    /// [`SUMMARY_BYTES_MAX`] from its start, read as records of `record`
+    /// bytes ([`BufferSummary`]), with how long the read took: one dword at
+    /// a time, so no copy of the buffer is held. Takes the held lock, so
+    /// not under `inner`.
+    fn log_summary(&self, head: &str, address: u64, bytes: u64, record: usize) {
+        let read = bytes.min(SUMMARY_BYTES_MAX);
+        let whole = if read < bytes {
+            format!("its first {read:#x} of {bytes:#x} bytes")
+        } else {
+            format!("its {bytes:#x} bytes")
+        };
+        let count = (read / DWORD_BYTES) as usize;
+        let started = Instant::now();
+        let line = match self.title_readable(address, count) {
+            Ok(_) => {
+                // SAFETY: `title_readable` checked every page of the dwords.
+                let dwords =
+                    (0..count).map(|n| unsafe { (address as *const u32).add(n).read_volatile() });
+                let summary = BufferSummary::of(dwords, record);
+                format!(
+                    "{head}: {whole}: {summary} (read in {} us)",
+                    started.elapsed().as_micros()
+                )
+            }
+            Err(why) => format!("{head}: {whole} not read: {why}"),
+        };
+        eprintln!("[graphics] resolve: {line}");
     }
 
     /// The region of title memory at `address` opened for a dispatch to
@@ -1046,6 +1129,9 @@ const TABLE_LOGGED_DWORDS: usize = 32;
 /// Dwords read back from each buffer of a compute program's first made
 /// dispatch: one of the smallest program's 32-byte elements.
 const READBACK_DWORDS: usize = 8;
+/// The most bytes of such a buffer summarized ([`BufferSummary`]), from
+/// its start: once a program, but a view may span a whole heap.
+const SUMMARY_BYTES_MAX: u64 = 64 << 20;
 
 impl Inner {
     /// How many host textures were made, or tried, for the title resource
@@ -1665,13 +1751,40 @@ impl Resolve for DrawResolver {
                 said.join(", "),
                 tables_said(dispatch.tables_read, &facts.table_slots)
             );
-            inner.readbacks.extend(buffers.iter().map(|b| {
-                let head = format!(
-                    "{what}: after its first made dispatch, root table {} slot {} buffer at {:#x}",
-                    b.parameter, b.slot, b.view.address
+            let heads: Vec<_> = buffers
+                .iter()
+                .map(|b| {
+                    format!(
+                        "{what}: after its first made dispatch, root table {} slot {} buffer at {:#x}",
+                        b.parameter, b.slot, b.view.address
+                    )
+                })
+                .collect();
+            inner.readbacks.extend(
+                heads
+                    .iter()
+                    .zip(&buffers)
+                    .map(|(head, b)| (head.clone(), b.view.address)),
+            );
+            // Whole buffers only under the dump switch: a summary reads up
+            // to `SUMMARY_BYTES_MAX` a buffer, each address once.
+            if facts.dumped {
+                let mut summarized = HashSet::new();
+                inner.summaries.extend(
+                    heads
+                        .into_iter()
+                        .zip(&buffers)
+                        .filter(|(_, b)| summarized.insert(b.view.address))
+                        .map(|(head, b)| {
+                            (head, b.view.address, b.view.bytes(), record_bytes(&b.view))
+                        }),
                 );
-                (head, b.view.address)
-            }));
+                if let Some(heap) = named_heap {
+                    inner
+                        .heap_reads
+                        .push((what, heap, dispatch.constants.clone()));
+                }
+            }
         }
         inner.push_pending(Pending {
             at: stops_at,
@@ -1830,6 +1943,8 @@ impl Resolve for DrawResolver {
         inner.retired.clear();
         // Read with `inner` let go: `title_dwords` takes the held lock.
         let readbacks = std::mem::take(&mut inner.readbacks);
+        let summaries = std::mem::take(&mut inner.summaries);
+        let heap_reads = std::mem::take(&mut inner.heap_reads);
         drop(inner);
         for (head, address) in readbacks {
             let line = match self.title_dwords::<READBACK_DWORDS>(address) {
@@ -1837,6 +1952,12 @@ impl Resolve for DrawResolver {
                 Err(why) => format!("{head} not read: {why}"),
             };
             eprintln!("[graphics] resolve: {line}");
+        }
+        for (head, address, bytes, record) in summaries {
+            self.log_summary(&head, address, bytes, record);
+        }
+        for (what, heap, constants) in heap_reads {
+            self.log_heap_records(what, heap, &constants);
         }
         reached
     }

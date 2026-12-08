@@ -67,11 +67,12 @@ use anaconda_memory::list::indirect::{
     FirstStalings, FirstUnknownWriters, StaledBy, Staler, WrittenCounts,
 };
 use anaconda_memory::list::replay::{
-    mesh_stale_said, passed_log_mark, refuse_all, replay, ArgumentRead, Barrier, Bindings, Clear,
-    ComputeDispatch, DepthStencilClear, Dispatch, Draw, Executed, FirstDispatches,
-    FirstMeshIndirects, Frame, Host, IndirectKind, Made, MeshDraw, MeshIndirectRefused, Stale,
-    Tally, Unresolved, COMPUTE_STALE_BY, MARKED_DISPATCHES, MARKED_REFUSED, MARKED_SLOTS,
-    MESH_STALE_BY, STATE_REFUSED, VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
+    indirect_empty_said, mesh_stale_said, passed_log_mark, refuse_all, replay, ArgumentRead,
+    Barrier, Bindings, Clear, ComputeDispatch, DepthStencilClear, Dispatch, Draw, Executed,
+    FirstDispatches, FirstMeshIndirects, Frame, Host, IndirectKind, Made, MeshDraw,
+    MeshIndirectRefused, MeshRead, Stale, Tally, Unresolved, COMPUTE_STALE_BY, MARKED_DISPATCHES,
+    MARKED_REFUSED, MARKED_SLOTS, MESH_STALE_BY, STATE_REFUSED, VIEWPORT_BOUNDS_MAX,
+    VIEWPORT_BOUNDS_MIN,
 };
 use anaconda_memory::list::resolve::{differing_texels, probe_points, texels_line, PROBE_POINTS};
 use anaconda_memory::list::target::Target;
@@ -613,6 +614,10 @@ fn log_some(line: String) {
     }
 }
 
+/// The indirect mesh reads of an x not 0 logged in a run
+/// ([`Host::mesh_read`]).
+const MESH_READS_LOGGED: u32 = 32;
+
 /// Logs, once a run for each description and reason, why the host
 /// refused a draw of `description` that decoded whole: which step of the
 /// resolver each description reaches.
@@ -634,11 +639,12 @@ fn log_totals(
     refused: &mut Tally,
     new: &Tally,
     marked: Option<&[AtomicU64; MARKED_SLOTS]>,
+    also: &str,
 ) {
     let before = refused.total();
     refused.merge(new);
     if passed_log_mark(before, refused.total()) {
-        log_refused_totals(what, refused, marked);
+        log_refused_totals(what, refused, marked, also);
     }
 }
 
@@ -646,8 +652,13 @@ fn log_totals(
 /// [`Unresolved::State`] ones of draws split by kind and the
 /// [`Unresolved::Marked`] ones split by the list slot `marked` counts them
 /// by: which gap drops the most work (run 140: 75,778 dropped, each reason
-/// logged once).
-fn log_refused_totals(what: &str, refused: &Tally, marked: Option<&[AtomicU64; MARKED_SLOTS]>) {
+/// logged once). The line ends with `also`.
+fn log_refused_totals(
+    what: &str,
+    refused: &Tally,
+    marked: Option<&[AtomicU64; MARKED_SLOTS]>,
+    also: &str,
+) {
     let mut reasons: Vec<_> = refused.reasons().collect();
     reasons.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
     let reasons: Vec<_> = reasons
@@ -680,7 +691,7 @@ fn log_refused_totals(what: &str, refused: &Tally, marked: Option<&[AtomicU64; M
         _ => String::new(),
     };
     eprintln!(
-        "[graphics] replay: {what} refused so far {}: {}; State by kind: {}; Marked by list slot: {}{mesh_stale}",
+        "[graphics] replay: {what} refused so far {}: {}; State by kind: {}; Marked by list slot: {}{mesh_stale}{also}",
         refused.total(),
         reasons.join(", "),
         state.join(", "),
@@ -727,6 +738,17 @@ pub struct Replayer {
     /// (`Executed::mesh_indirect_pipelines`): a second view of draws
     /// [`Self::refused`] counts, not more.
     mesh_indirect_pipelines: Tally,
+    /// Direct mesh dispatches refused so far in the run, by reason: a view
+    /// of draws [`Self::refused`] counts, apart from other draws.
+    mesh_direct_refused: Tally,
+    /// Indirect mesh dispatches refused so far in the run, by reason, as
+    /// [`Self::mesh_direct_refused`].
+    mesh_indirect_refused: Tally,
+    /// Indirect dispatches whose count read 0 so far in the run, and the
+    /// mesh ones among them.
+    indirect_empty: (u64, u64),
+    /// Indirect mesh reads of an x not 0 logged so far in the run.
+    mesh_reads_logged: u32,
     /// How many refused dispatches of each compute program were logged.
     dispatches_logged: FirstDispatches,
     /// How many refused indirect mesh dispatches were logged.
@@ -805,6 +827,10 @@ impl Replayer {
             barriers_refused: Tally::default(),
             dispatches_refused: Tally::default(),
             mesh_indirect_pipelines: Tally::default(),
+            mesh_direct_refused: Tally::default(),
+            mesh_indirect_refused: Tally::default(),
+            indirect_empty: (0, 0),
+            mesh_reads_logged: 0,
             dispatches_logged: FirstDispatches::default(),
             mesh_indirects_logged: FirstMeshIndirects::default(),
             indirect_refused: Tally::default(),
@@ -887,6 +913,7 @@ impl Replayer {
             probes: Vec::new(),
             dispatches_logged: &mut self.dispatches_logged,
             mesh_indirects_logged: &mut self.mesh_indirects_logged,
+            mesh_reads_logged: &mut self.mesh_reads_logged,
             indirect_refused: &mut self.indirect_refused,
             empty_logged: &mut self.empty_logged,
             stalings_logged: &mut self.stalings_logged,
@@ -916,29 +943,50 @@ impl Replayer {
         } = recorder;
         self.list_splits += splits;
         self.log_new(&executed);
+        self.indirect_empty.0 += executed.indirect_empty;
+        self.indirect_empty.1 += executed.mesh_indirect_empty;
+        let (empty, mesh_empty) = self.indirect_empty;
         log_totals(
             "draws",
             &mut self.refused,
             &executed.draws_refused,
             Some(&MARKED_REFUSED),
+            &indirect_empty_said(empty, mesh_empty),
         );
         log_totals(
             "dispatches",
             &mut self.dispatches_refused,
             &executed.dispatches_refused,
             Some(&MARKED_DISPATCHES),
+            "",
         );
         log_totals(
             "barrier records",
             &mut self.barriers_refused,
             &executed.barriers_refused,
             None,
+            "",
         );
         log_totals(
             "count-refused indirect mesh dispatches by pipeline",
             &mut self.mesh_indirect_pipelines,
             &executed.mesh_indirect_pipelines,
             None,
+            "",
+        );
+        log_totals(
+            "direct mesh dispatches",
+            &mut self.mesh_direct_refused,
+            &executed.mesh_direct_refused,
+            None,
+            "",
+        );
+        log_totals(
+            "indirect mesh dispatches",
+            &mut self.mesh_indirect_refused,
+            &executed.mesh_indirect_refused,
+            None,
+            "",
         );
         let result = match (failed, list) {
             // The begin failed, so no list is open and nothing was made.
@@ -1352,6 +1400,9 @@ struct Recorder<'a> {
     /// How many refused indirect mesh dispatches were logged, across the
     /// replayer's executes.
     mesh_indirects_logged: &'a mut FirstMeshIndirects,
+    /// How many indirect mesh reads of an x not 0 were logged, across the
+    /// replayer's executes.
+    mesh_reads_logged: &'a mut u32,
     /// Indirect arguments refused across the replayer's executes, by
     /// reason.
     indirect_refused: &'a mut Tally,
@@ -1726,6 +1777,19 @@ impl Host for Recorder<'_> {
     fn empty_indirect(&mut self, at: u64, kind: IndirectKind) {
         if self.empty_logged.insert(kind) {
             eprintln!("[graphics] replay: an indirect {kind:?} dispatch at {at:#x} read a count of 0: nothing runs");
+        }
+    }
+
+    /// Logs the run's first [`MESH_READS_LOGGED`] indirect mesh reads of
+    /// an x not 0, with what became of each (docs/shader-draw-form.md
+    /// §12.4 step 49).
+    fn mesh_read(&mut self, read: &MeshRead) {
+        if *self.mesh_reads_logged < MESH_READS_LOGGED {
+            *self.mesh_reads_logged += 1;
+            eprintln!(
+                "[graphics] replay: {} of {MESH_READS_LOGGED}: {read}",
+                self.mesh_reads_logged
+            );
         }
     }
 

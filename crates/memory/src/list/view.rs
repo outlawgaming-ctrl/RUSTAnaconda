@@ -184,7 +184,7 @@ mod in_unordered {
 
 /// Field offsets in the record: the buffer descriptor's four words, then
 /// what it does not hold. The dword at 24 is reserved, written 0.
-mod record {
+pub(super) mod record {
     pub const BASE_LOW: usize = 0;
     pub const BASE_HIGH_AND_STRIDE: usize = 4;
     pub const RECORDS: usize = 8;

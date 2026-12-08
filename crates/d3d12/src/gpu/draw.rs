@@ -1087,7 +1087,7 @@ impl DrawPipelines {
                 };
                 self.key_bytes.aside -= key_bytes(&key);
                 let mut waiting = Vec::new();
-                match self.finish(&key, false, &mut waiting) {
+                match self.finish(&key, Some(description), false, &mut waiting) {
                     Ok(None) => {
                         self.key_bytes.aside += key_bytes(&key);
                         self.described
@@ -1110,7 +1110,7 @@ impl DrawPipelines {
                     let key = key(p);
                     // An entry over meanwhile is tried at the next draw.
                     let mut waiting = Vec::new();
-                    match self.finish(&key, wait, &mut waiting)? {
+                    match self.finish(&key, Some(description), wait, &mut waiting)? {
                         Some(n) => Ok(n),
                         None => {
                             aside = Some((key, waiting));
@@ -1443,17 +1443,19 @@ impl DrawPipelines {
     /// `pipeline`'s number, made now if it is new, waiting for its
     /// entries' compiles.
     pub fn make(&mut self, pipeline: &DrawPipeline<'_>) -> Result<usize, String> {
-        let made = self.finish(&key(pipeline), true, &mut Vec::new())?;
+        let made = self.finish(&key(pipeline), None, true, &mut Vec::new())?;
         Ok(made.expect("waited for"))
     }
 
     /// The number of the pipeline `key` makes, made now if it is new; None
     /// while an entry is compiling aside, which `wait` false starts and
     /// does not wait for, with whether each such entry's job is over added
-    /// to `waiting`.
+    /// to `waiting`. The made line names `description`, the one a draw
+    /// asked for, `None` for a pipeline made at creation.
     fn finish(
         &mut self,
         key: &PipelineKey,
+        description: Option<usize>,
         wait: bool,
         waiting: &mut Vec<JobOver>,
     ) -> Result<Option<usize>, String> {
@@ -1540,8 +1542,11 @@ impl DrawPipelines {
         let driver = started.elapsed() - compiled;
         self.draw_driver.add(driver);
         // A draw waits for both: a run tells a compile stall from GPU time.
+        let asked = description.map_or("made at creation".to_string(), |d| {
+            format!("for description {d}")
+        });
         eprintln!(
-            "[graphics] host pipeline {n}: compiled in {} ms ({} + {} chars), made in {} ms",
+            "[graphics] host pipeline {n}: compiled in {} ms ({} + {} chars), made in {} ms, {asked}",
             compiled.as_millis(),
             vertex.len(),
             pixel.as_ref().map_or(0, String::len),
