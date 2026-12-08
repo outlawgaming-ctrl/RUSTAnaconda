@@ -4670,67 +4670,96 @@ compute, and drawn from what the waves exported.
     refused `Memory`, counted 0. Written and compiled for Windows, not
     yet run on WARP (CI on Windows runs it); not run in the game.
 
-46. Built, compute waves are given up to eight memory regions (after a
-    run in which dispatches were refused `Memory` `PastMost` because
-    their programs wanted five or six regions: tables' commits, the view
-    heap's commit and buffer commits, past the three given; a refused
-    dispatch stales what it writes). **The count:** `COMPUTE_REGIONS` is
-    8, and everything that named three regions is generated from it.
-    **The shader:** one `RWByteAddressBuffer` a region, `memory` and
-    `memory1` at u1 and u2, then `memory2` to `memory7` at u4 to u9,
-    after `stops`, so no register moved (`WRITABLE_MEMORY_REGISTERS`);
-    their `memoryN_load` readers; `region_header`, `region_place` and
-    `region_load`, one expression of a region's number each, written
-    above the prelude with the declarations; `mem_dword` and `mem_place`
-    (prelude.hlsl) loop over `MEMORY_REGIONS` with `[unroll]`, the last
-    region first, so the first region that gives an address wins as
-    before. `region_load` reads each region but `n` at index 0, so a
-    compiler that does not fold `n` still reads no root view past its
-    region. A draw's and a mesh pass's two read-only regions use the same
-    functions for two. The places after `PLACE_THIRD` are
-    `PLACE_REGION3` to `PLACE_REGION7`, numbered on from the others, and
-    the store, merge and atomic branches reach every region. **The
-    launch block:** the headers of the regions after the third follow
-    `LAUNCH_REGION2`, before `LAUNCH_SITES`: 15 dwords more a block, all
-    zero for a draw, a mesh pass and each region a dispatch is not
-    given. **The binding:** the compute root signature has one root UAV
-    a region, those after the third appended after the shape tables'
-    (`COMPUTE_WRITABLE_MEMORY_ROOTS`, pinned at compile time), 31 of 64
-    dwords; the replay binds
-    a region not given to the first region's buffer, as before (its
-    header gives 0 dwords, so no read reaches it). **The resolver:**
-    unchanged; it already passes `COMPUTE_REGIONS` to `dispatch_regions`,
-    and step 43's low-half checks (`Shadowed`, `BufferShadowed`) cover
-    every region given. No switch and no hatch: nothing is skipped or
-    approximated. **Cost:** the HLSL of the corpus's 821 compute entries
-    grew from 77,957,682 to 80,475,111 bytes (3.2%, about 3 KB an
-    entry, the same for any program size: the largest grew from
-    1,329,935 to 1,332,954 bytes). Each memory access now tests eight
-    headers where it tested three; DXC and FXC compile time and DXIL
-    size were not measured (no compiler on the machine that built the
-    step), and are owed from the next run: if they grow much, emit only
-    as many regions as a program's dispatches want. Expected: programs
-    refused `PastMost` with six regions or fewer are made; counts move
-    from `Memory` to made or to the next stop; more commits are opened
-    and made resident a dispatch, and each draw's and mesh pass's launch
-    block carries the 60 bytes more in the launch ring, both to be
-    measured with `anaconda-measure` in that run.
+46. Built, a compute program's dispatches are given up to eight memory
+    regions, by an eight-region entry made only for a program that asks
+    for one. **Why:** a run refused dispatches `Memory` `PastMost`
+    because their programs wanted five or six regions (tables' commits,
+    the view heap's commit and buffer commits, past the three given); a
+    refused dispatch stales what it writes. The first form of this step
+    gave every compute entry eight regions. That about tripled FXC and
+    DXC compile time, in a game run and in Windows CI (the WARP
+    differential test of every writing program went past the job's
+    limit), changed the text of every entry, draw and mesh entries
+    included, and so left every driver cache cold, while most programs
+    need three regions or fewer. **The count:** `COMPUTE_REGIONS_FIRST`
+    is 3 and `COMPUTE_REGIONS` is 8; the count is a parameter of the
+    compute lowering (`lower_compute` and `lower_compute_shared` give
+    three, `lower_compute_wide` eight; `Lowered::memory_regions`).
+    **The default entry:** the text from before this step, byte for
+    byte: the compute entries' pinned digest is back to its old value,
+    and a pin of a whole draw entry and mesh entry was computed with the
+    old sources; prelude.hlsl is split into prelude.hlsl, regions.hlsl
+    and prelude_rest.hlsl, whose concatenation is the old file, and
+    `READ_MEMORY` is a constant again. Its compute root signature is the
+    old one (eleven parameters, 21 dwords), which mesh passes' waves
+    pipelines also use, and its launch block, like a draw's and a mesh
+    pass's, ends after the third header as before. **The wide entry:**
+    one `RWByteAddressBuffer` a region, `memory` and `memory1` at u1 and
+    u2, then `memory2` to `memory7` at u4 to u9, after `stops`
+    (`WRITABLE_MEMORY_REGISTERS`); their `memoryN_load` readers;
+    `region_header`, `region_place` and `region_load`, one expression of
+    a region's number each; `mem_dword` and `mem_place`
+    (regions_wide.hlsl, the only prelude text kept twice) loop over
+    `MEMORY_REGIONS` with `[unroll]`, the last region first, so the
+    first region that gives an address wins; `region_load` reads each
+    region but `n` at index 0, so a compiler that does not fold `n`
+    reads no root view past its region; places `PLACE_REGION3` to
+    `PLACE_REGION7`, and store, merge and atomic branches to every
+    region. Its launch block holds the headers of the regions after the
+    third after `LAUNCH_REGION2`; its root signature appends their UAVs
+    after the shape tables' (`COMPUTE_WRITABLE_MEMORY_ROOTS`, pinned at
+    compile time), 31 of 64 dwords. **On demand:** a dispatch is given
+    at most its entry's regions. Refused `PastMost` at three after the
+    slot survey (`wants_wider`), its line logged once as before, it
+    starts the program's wide entry (`DrawPipelines::widen`): a compile
+    worker lowers it from the dwords the host keeps for the survey and
+    the threads the entry was made for (`compute_entry_wide`), never on
+    the title's thread, compiles it and makes its pipeline, ranked as
+    the default entry and urgent when a mesh draw marked the program.
+    Meanwhile its dispatches that want more are refused
+    `PipelineCompiling`; if it is not made they are refused `Memory`.
+    Once made, a dispatch is given up to eight regions and runs on the
+    wide entry only when given more than three: a dispatch that fits in
+    three keeps the default entry. Without compiles aside (tests) the
+    wide entry is made in line and the dispatch attempted again. The
+    wide state is kept per program, not per text. **No switch and no
+    hatch:** nothing is skipped, forced or approximated that was not
+    before; a refused dispatch is counted as it was. **Cost:** the
+    default entry costs what it did before this step: same text, same
+    bytecode, warm driver caches. The wide entry, over the shader
+    crate's test corpus (821 programs, `compute_waves(64)`), is 76.7 MB
+    of HLSL as default entries and 79.7 MB as wide ones, about 3.6 KB an
+    entry more for any program size (the first form's measurement of the
+    corpus's 821 compute entries: 77,957,682 to 80,475,111 bytes), and
+    compiles about three times as long as its default entry; a widened
+    program pays for both compiles, once, on a worker. Owed from the
+    next run: how many programs are widened, their wide compile times,
+    and `anaconda-measure` before and after. **Not taken:** a loop over
+    the headers that is not unrolled, with one switch for the load
+    (fewer tests to compile, more run time; a candidate for the wide
+    entry only if its compiles hurt); a UAV array indexed with
+    `NonUniformResourceIndex` (needs shader model 5.1, and the FXC
+    profile is 5.0); sizing the wide entry by the slots a program names
+    (the rows give only an upper bound, and each size is one more shape
+    to prove on WARP).
 
-    Proof: compiled and unit tested (the launch block's eight headers in
-    order, the compute HLSL declaring and reaching the eighth region in
-    reads, places, stores and atomics, a draw's HLSL with two regions
-    only; the pinned compute entries' digest moved, its text diffed
-    before and after to show only region code changed; `dispatch_regions`
-    giving four to eight regions in order, refusing a ninth `PastMost`
-    with its buffer, seen failing with the bound loosened, and opening
-    none for a buffer an earlier region holds; a corpus program that
-    reads the eighth region and writes it and the first, run by the
-    interpreter), and clippy-clean for a Windows target. Written for
-    WARP in Windows CI, not run here: that program and the three-region
-    writes with all eight regions bound, each to its own view, compared
-    with the interpreter; a dispatch through the resolver and the replay
-    with its table and seven buffers, eight regions, storing through the
-    last; and the table with a buffer in each of eight slots, one region
-    too many, its unread slots passed over by the survey. Not run in the
-    game. The differential programs of compute replay plan D are not
-    written in this step.
+    Proof: compiled and unit tested (the launch block of three and of
+    eight regions; the default compute text with no region past the
+    third and the wide one declaring and reaching the eighth in reads,
+    places, stores and atomics; the two lowerings agreeing on stops,
+    layout, shape tables and assumptions; `compute_entry_wide` equal to
+    the wide lowering's entry and refusing what it refuses;
+    `wants_wider`; `dispatch_regions` giving four to eight regions and
+    refusing a ninth; a corpus program that reads the eighth region and
+    writes it and the first, run by the interpreter), every corpus
+    program's draw, mesh and compute text compared with the text before
+    this step and found identical, and clippy-clean for a Windows
+    target. Written for WARP in Windows CI, not run here: the
+    three-region writes on the default and the wide entry and the
+    last-region program on the wide one, each region bound to its own
+    view, compared with the interpreter; a dispatch through the resolver
+    and the replay storing through its eighth region, in line, which
+    widens the program; the same compiled aside, refused as compiling
+    until the wide entry is made while a three-region dispatch of the
+    program is made; and the table with a buffer in each of eight slots,
+    its unread slots passed over by the survey. Not run in the game.
