@@ -12,10 +12,11 @@
 //! check or not readable when it is made is served all the same and
 //! counted `Hatch::ViewOverUncheckedBytes` (docs/shader-draw-form.md §12.4
 //! step 50): on the console a view is an address and a size, and the
-//! replay checks what a dispatch may touch through it when it is used. The title does not read the result. A third call site, at
-//! load, is not read: a call from it is served only if it passes every
-//! check, and the first [`trace::LOGGED`] served calls, and each served
-//! call of a frame logged in order, name their callers so a run shows it.
+//! replay checks what a dispatch may touch through it when it is used.
+//! The title does not read the result. A third call site, at load, is not
+//! read: a call from it is served only if it passes every check, and the
+//! first [`trace::LOGGED`] served calls, and each served call of a frame
+//! logged in order, name their callers so a run shows it.
 //!
 //! The host writes its own 32-byte record into the descriptor. The title
 //! copies descriptors into its root tables itself, so the record reaches
@@ -383,7 +384,8 @@ pub(super) enum Refused {
     PastCap,
     /// The view's bytes are not all readable title memory.
     NotReadable,
-    /// The descriptor could not be written.
+    /// Every other check passes when run again for the log, so the
+    /// descriptor write is what is left; not an observed write failure.
     Descriptor,
 }
 
@@ -397,7 +399,7 @@ impl std::fmt::Display for Refused {
             Refused::Form => "form not taken",
             Refused::PastCap => "past the cap",
             Refused::NotReadable => "bytes not readable",
-            Refused::Descriptor => "descriptor not writable",
+            Refused::Descriptor => "descriptor not writable (all other checks pass now)",
         })
     }
 }
@@ -1045,6 +1047,12 @@ pub(super) mod tests {
         let view = view_desc(6, 0, address(&buffer) as u64);
         let words = w([at(&resource), at(&view), unmapped as usize]);
         assert_eq!(call(&run, device(), words), E_NOTIMPL);
+        assert_eq!(hatches.get(Hatch::GraphicsNotServed), 1);
+        // Nor is one over unchecked bytes, and it is not counted as made.
+        let view = view_desc(6, 0, unmapped);
+        let words = w([at(&resource), at(&view), unmapped as usize]);
+        assert_eq!(call(&run, device(), words), E_NOTIMPL);
+        assert_eq!(hatches.get(Hatch::ViewOverUncheckedBytes), 1);
         assert_eq!(hatches.get(Hatch::GraphicsNotServed), 1);
     }
 
