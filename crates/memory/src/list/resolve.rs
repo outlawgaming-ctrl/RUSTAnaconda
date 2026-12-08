@@ -237,9 +237,10 @@ pub struct SlotBuffer {
 /// no record the host wrote (a free-list link, an image's T#) or whose
 /// table was not read. A slot of eight zero dwords ([`NULL_DESCRIPTOR`])
 /// is a buffer of no bytes and is passed over, as no region is needed for
-/// it, unless an unordered-access view creation the host did not serve
-/// last named it ([`TableRead::unknown_slots`]). Slots the rows do not name are never looked
-/// at: a table lies in a ring, and its neighbours' descriptors follow it.
+/// it, unless a view creation of any kind the host did not serve last
+/// named it ([`TableRead::unserved_slots`]). Slots the rows do not name
+/// are never looked at: a table lies in a ring, and its neighbours'
+/// descriptors follow it.
 /// A slot past those read is left to the wave, which stops at a read
 /// outside its regions, counted. A slot of `non_buffer`, which the
 /// program never reads a buffer descriptor from
@@ -280,7 +281,7 @@ pub fn dispatch_buffers(
         // Zeros are a buffer of no bytes, which needs no region; unless an
         // unserved view creation last named the slot, so the title's GPU
         // reads a buffer there that the zeros do not name.
-        let unserved = read.is_some_and(|read| read.unknown_slots >> slot & 1 != 0);
+        let unserved = read.is_some_and(|read| read.slot_unserved(slot));
         if raw == NULL_DESCRIPTOR && !unserved {
             continue;
         }
@@ -1999,6 +2000,24 @@ mod tests {
         assert_eq!(
             dispatch_buffers(&[(0, 1)], &[], &unserved).unwrap().len(),
             1
+        );
+        // So are zeros an unserved buffer or shader-resource view creation
+        // left: the title's GPU reads a buffer there. Served since, the
+        // zeros the title then leaves are a null buffer again.
+        let mut targets = WriteTargets::new();
+        targets.read_view_created(TABLE_AT, false);
+        let unserved_read = |targets: &WriteTargets| {
+            let mut dispatch = read_dispatch(&[]);
+            let read = TableRead::of(0, TABLE_AT, Some(&bytes), targets, false);
+            dispatch.tables_read = Box::leak(Box::new([read]));
+            dispatch
+        };
+        let refusal = dispatch_buffers(&[(0, 0)], &[], &unserved_read(&targets)).unwrap_err();
+        assert_eq!((refusal.slot, refusal.raw), (0, Some([0; 8])));
+        targets.read_view_created(TABLE_AT, true);
+        assert_eq!(
+            dispatch_buffers(&[(0, 0)], &[], &unserved_read(&targets)).unwrap(),
+            []
         );
     }
 

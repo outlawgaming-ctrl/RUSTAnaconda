@@ -4044,28 +4044,39 @@ compute, and drawn from what the waves exported.
     a compute program reads its buffers' descriptors from title memory,
     not from host views. Only all eight dwords zero qualify; any other
     descriptor the host did not write is still refused, and so are zeros
-    in a slot an unordered-access view creation the host did not serve
-    last named (`TableRead::unknown_slots`), as the title's GPU writes a
-    buffer there that the zeros do not name. Writes through the slot are
-    named as nothing, as in step 34, so a made dispatch stales nothing
-    through it. Exact by the ISA, so no hatch and no switch; it is a
-    miss only under step 33's named shortcuts (zeros copied from an
-    unserved descriptor, and a shader-resource view creation not served,
-    which is not tracked). **Evidence:** a draw or dispatch refused
+    in a slot that a view creation of any kind the host did not serve
+    last named (`TableRead::unserved_slots`), as the title's GPU uses a
+    view there that the zeros do not name. Buffer and shader-resource
+    view creations are now noted for this by their descriptor
+    (`WriteTargets::read_view_created`), apart from the unordered-access
+    ones step 18 notes, so what is known to be written through a table
+    does not change. Writes through the slot are named as nothing, as in
+    step 34, so a made dispatch stales nothing through it. Exact by the
+    ISA once the zeros are known to be the title's own, so no hatch and
+    no switch; it is a miss only under step 18's named shortcut (zeros
+    copied from an unserved descriptor are not followed). Two forms
+    through such a slot still stop the wave, counted, as before this
+    step for any slot: a typed load from the descriptor's format, as
+    format 0 is no format the interpreter reads (`FORMAT`), and an
+    atomic with `glc`, whose out-of-range return is not given
+    (`ATOMIC_RETURN`). **Evidence:** a draw or dispatch refused
     `Arguments` now logs, once for each subject and cause, which check
     refused it: `compute program N: arguments refused: <cause>` (or
-    `description N: ...` for a draw), the
-    cause one of a pass's wave count or its wave states' bytes past 64
-    bits, or no room in the launch or stops ring
-    (`said::ArgumentsRefusal`). A waves buffer that cannot be made is
-    logged as before.
+    `description N: ...` for a draw), the cause one of a pass's wave
+    count or its wave states' bytes past 64 bits, a waves buffer that
+    cannot be made (whose device error is still its own line), or no
+    room in the launch or stops ring (`said::ArgumentsRefusal`).
 
     Proof: compiled and unit tested (a slot of zeros taken as no buffer
     beside a host record, seen failing without the check; zeros an
-    unserved creation named still refused, seen failing without that
-    test; one nonzero dword still refused; lane loads through an
-    all-zero descriptor reading 0 in the interpreter; the arguments
-    lines once for each subject and cause, and their texts), and
+    unserved unordered-access, buffer or shader-resource view creation
+    named still refused, seen failing without that test; a failed buffer
+    view creation noted unserved and a served one clearing it, seen
+    failing without the note; one nonzero dword still refused; lane
+    loads through an all-zero descriptor reading 0 in the interpreter,
+    and a typed load or returning atomic through one refused; the
+    arguments lines once for each subject and cause, and their texts),
+    and
     clippy-clean for a Windows target. A corpus flow of lane loads
     through an all-zero descriptor lowers here; it is run against the
     interpreter only on WARP on Windows CI, not here. Not run in the
