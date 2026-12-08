@@ -46,6 +46,23 @@ pub const READ_MEMORY: &[u32] = &[
     ENDPGM,
 ];
 
+/// Builds the worlds' raw descriptor in s[0:3], then reads with a plain
+/// lane load (neither `offen` nor `idxen`): buffer_load_dwordx4 v[4:7],
+/// off, s[0:3], 0 offset:16, every active lane dwords 4 to 7 (see
+/// [`FLOWS`]).
+pub const PLAIN_LOAD: &[u32] = &[
+    0xbe80_03ff,
+    0xffff_ff00,
+    0xbe81_03ff,
+    0x0001_0001,
+    0xbe82_03c1,
+    0xbe83_03ff,
+    0x1101_4fac,
+    0xe038_0010,
+    0x8000_0400,
+    ENDPGM,
+];
+
 /// Puts the worlds' memory's address in s[2:3] as a pointer, reads 16
 /// dwords from 0xf8 (across the low dword's carry) into s[4:19], then the
 /// last two over the pointer itself (see [`FLOWS`]).
@@ -449,6 +466,20 @@ pub const FLOWS: &[&[u32]] = &[
         0x0000_03f0,
         0xe038_1000,
         0x8000_0401,
+        ENDPGM,
+    ],
+    // A plain lane load, then the same at offset:0x3fc, past the end.
+    PLAIN_LOAD,
+    &[
+        0xbe80_03ff,
+        0xffff_ff00,
+        0xbe81_03ff,
+        0x0001_0001,
+        0xbe82_03c1,
+        0xbe83_03ff,
+        0x1101_4fac,
+        0xe038_03fc,
+        0x8000_0400,
         ENDPGM,
     ],
     // Indexed lane loads through a structured descriptor of the worlds'

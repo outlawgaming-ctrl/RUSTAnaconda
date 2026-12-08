@@ -28,7 +28,7 @@ use anaconda_wave::{Error, Refusal, Wave64, LANES};
 /// Instructions in the interpreter's tests when this was written; the
 /// corpus reads them from that file's source, and a change of its layout
 /// must not quietly drop any.
-const INTERPRETER_INSTRUCTIONS: usize = 462;
+const INTERPRETER_INSTRUCTIONS: usize = 467;
 /// How the function of a shader's first instruction starts.
 const INSTRUCTIONS: &str = "uint2 at_";
 
@@ -712,6 +712,20 @@ fn every_world_reads_its_memory_through_the_pointer_it_builds() {
             .unwrap_or_else(|e| panic!("world {index}: {e}"));
         assert_eq!(wave.sgprs[4..20], dwords[0x3e..0x4e], "world {index}");
         assert_eq!(wave.sgprs[2..4], dwords[0xfe..], "world {index}");
+    }
+}
+
+#[test]
+fn every_world_reads_the_same_dwords_in_each_lane_by_a_plain_load() {
+    for (index, mut wave) in corpus::worlds().into_iter().enumerate() {
+        let dwords = wave.memory.dwords.clone();
+        let exec = wave.exec;
+        wave.run(corpus::PLAIN_LOAD, u64::from(corpus::STEP_LIMIT))
+            .unwrap_or_else(|e| panic!("world {index}: {e}"));
+        for lane in (0..LANES).filter(|lane| exec >> lane & 1 == 1) {
+            let read: Vec<u32> = (4..8).map(|reg| wave.vgpr(reg, lane)).collect();
+            assert_eq!(read, dwords[4..8], "world {index} lane {lane}");
+        }
     }
 }
 

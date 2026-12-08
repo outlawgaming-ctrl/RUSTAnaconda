@@ -38,9 +38,11 @@
 //! out when `offset >= num_records`), so that dword is refused by name.
 //! Mode 2, a swizzled buffer, an added thread id and an out-of-range
 //! dword whose channel select is 1 (which reads 1, not 0) are refused by
-//! name. A lane load refuses an SGPR offset and the plain form (neither
-//! `offen` nor `idxen`); the writes run both ([`store`](crate::store),
-//! [`soffset_place`]).
+//! name. A lane load in the plain form (neither `offen` nor `idxen`)
+//! reads no address VGPR: every active lane reads at the instruction's own
+//! offset, range-checked as any load without `idxen`, as the writes place
+//! it ([`store`](crate::store)). A lane load refuses an SGPR offset, which
+//! the writes run ([`soffset_place`]).
 //!
 //! A lane access without `idxen` through a descriptor of neither raw shape
 //! (a host view's structured or typed record, which has a stride and its
@@ -1003,8 +1005,8 @@ pub enum TypedFrom {
     Instruction(Typed),
 }
 
-/// A `buffer_load_dword` to `x4` with `offen`, `idxen` or both: what each
-/// active lane reads and where it goes.
+/// A `buffer_load_dword` to `x4`, or a typed load, with `offen`, `idxen`,
+/// both or neither: what each active lane reads and where it goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LaneLoad {
     /// The first VGPR written.
@@ -1027,9 +1029,10 @@ pub struct LaneLoad {
 impl LaneLoad {
     /// The load of MUBUF or MTBUF instruction `inst`, named `name`, or why
     /// it is not run: other opcodes (stores, bytes, shorts, half-float
-    /// results), neither `offen` nor an index (`idxen`), the cache and LDS
-    /// modifiers, an SGPR offset (`soffset` other than 0), and an MTBUF
-    /// format not read ([`FORMAT`]).
+    /// results), the cache and LDS modifiers, an SGPR offset (`soffset`
+    /// other than 0), and an MTBUF format not read ([`FORMAT`]). With
+    /// neither `offen` nor `idxen` no address VGPR is read: each lane's
+    /// offset is the instruction's and its index 0.
     pub fn of(inst: &Instruction, name: &str) -> Result<LaneLoad, Refusal> {
         let named = |loads: &[(&str, u8)]| loads.iter().find(|(n, _)| *n == name).map(|(_, d)| *d);
         let (dwords, typed) = match (named(&LANE_LOADS), named(&TYPED_LOADS)) {
@@ -1040,12 +1043,9 @@ impl LaneLoad {
         let Modifiers::Buffer(m) = inst.modifiers else {
             return Err(Refusal::Opcode);
         };
-        // The plain form and an SGPR offset are run for writes only
-        // (`store`); a load refuses them as it did before they were.
-        if !m.offen && !m.idxen {
-            return Err(Refusal::Modifier("offen"));
-        }
         let place = LanePlace::of(inst, &m, dwords, false)?;
+        // An SGPR offset is run for writes only (`store`); its range rule
+        // for a load is not established.
         if place.soffset.is_some() {
             return Err(Refusal::Operand);
         }
