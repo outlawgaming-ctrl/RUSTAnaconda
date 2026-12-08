@@ -201,9 +201,9 @@ pub fn reply<T>() -> (Reply<T>, Receiver<T>, JobOver) {
 
 /// Jobs started once a text, each answer shared by every asker of that
 /// text: two compute programs with the same entry queue one compile, and
-/// one stalled job holds one worker, not two. A text is a key only while
-/// its job runs, so no text is kept after it is done; the same text asked
-/// for after that starts a new job.
+/// one stalled job holds one worker, not two. A text is a key until its
+/// job's answer is first taken, so no text is kept after that; the same
+/// text asked for after that starts a new job.
 #[derive(Debug)]
 pub struct Shared<T> {
     slots: Vec<Slot<T>>,

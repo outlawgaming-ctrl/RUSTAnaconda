@@ -3519,13 +3519,17 @@ compute, and drawn from what the waves exported.
    line is logged when the driver work starts for an entry DXC compiled,
    for a draw pipeline too. A compute entry with the same text as one
    still compiling shares its job, so one stall holds one worker, and a
-   line says so; the text is a key only while its job runs, so a later
-   one compiles again. Limits: entries between
+   line says so; the text is a key until its answer is first taken, so a
+   later one compiles again, and a text whose answer is never taken stays
+   for the run (counted in the compiled key bytes). Limits: entries between
    100 KB and 1 MiB are not measured with either compiler; the GPU speed
    of unoptimized DXIL and the driver's time to make a pipeline from it
    (now on the "host pipeline made" line) are not measured; a draw
    pipeline, and a mesh pipeline's compute pipeline, is still made on the
-   replay thread; a driver call that never returns holds one worker for
+   replay thread; with draw pipelines made at creation
+   (`ANACONDA_DRAW_PIPELINES`), a draw pipeline from a large entry waits
+   on the title's own thread, holding the lock the replay thread needs;
+   a driver call that never returns holds one worker for
    the run; the in-line path (no compiles aside) still waits; whether the
    driver holds a lock that also blocks the replay thread's own pipelines
    is not known; DXIL leaves an unsigned divide by
@@ -3554,5 +3558,5 @@ compute, and drawn from what the waves exported.
    tested here (the shared job, its answer for every asker, a stopped
    worker, and the text freed when done; the freeing seen failing when
    removed), clippy-clean for a Windows target; on WARP, in Windows CI
-   only, a second program with the same entry gets its pipeline; not run
-   in the game.
+   only, a second program with the same entry gets its pipeline (that it
+   shares the job is shown only by the unit tests); not run in the game.

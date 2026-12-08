@@ -926,7 +926,7 @@ impl DrawPipelines {
             }
             Computed::Entry(hlsl, facts) => {
                 // Taken before the text moves to the worker.
-                let large = dxc_target(&hlsl, PROFILE).is_some();
+                let large = goes_to_dxc(&hlsl, PROFILE);
                 if !self.aside {
                     let code = self
                         .code(&hlsl, PROFILE, true, &mut Vec::new())
@@ -1069,7 +1069,7 @@ impl DrawPipelines {
         ];
         if entries
             .into_iter()
-            .any(|(hlsl, profile)| hlsl.is_some_and(|hlsl| dxc_target(hlsl, profile).is_some()))
+            .any(|(hlsl, profile)| hlsl.is_some_and(|hlsl| goes_to_dxc(hlsl, profile)))
         {
             eprintln!(
                 "[graphics] host pipeline {}: making it from entries DXC compiled",
@@ -1265,11 +1265,18 @@ fn dxc_target(hlsl: &str, profile: &str) -> Option<&'static str> {
     dxc_profile(profile).filter(|_| uses_dxc(hlsl.len(), dxc::least_bytes()))
 }
 
+/// Whether DXC compiles `hlsl` for `profile`: its target, and DXC loaded
+/// (once, at the first large entry); without DXC, FXC compiles it.
+fn goes_to_dxc(hlsl: &str, profile: &str) -> bool {
+    dxc_target(hlsl, profile).is_some() && dxc::loaded().is_ok()
+}
+
 /// Starts compiling `hlsl` for `profile` on a worker, which then runs
 /// `then` on the code; its answer comes on the receiver, and the job is
-/// over once it can be received or the worker stopped. Workers take compute entries (`class`) first, then the
-/// shortest queued entry, so a small entry does not wait behind every
-/// large one queued before it; an entry DXC compiles ranks as the shortest.
+/// over once it can be received or the worker stopped. Workers take
+/// compute entries (`class`) first, then the shortest queued entry, so a
+/// small entry does not wait behind every large one queued before it; an
+/// entry DXC compiles ranks as the shortest.
 fn aside<T: Send + 'static>(
     hlsl: Arc<str>,
     profile: &'static str,
@@ -1298,9 +1305,8 @@ fn aside<T: Send + 'static>(
         }
         jobs
     });
-    // Loads DXC once, at the first large entry, so the rank matches the compile.
-    let goes_to_dxc = dxc_target(&hlsl, profile).is_some() && dxc::loaded().is_ok();
-    let length = queue_length(hlsl.len(), goes_to_dxc);
+    // The rank matches the compile.
+    let length = queue_length(hlsl.len(), goes_to_dxc(&hlsl, profile));
     let (done, answer, over) = reply();
     // The pipelines may be gone: nothing waits then.
     let job: Job = Box::new(move || done.send(then(compiled(&hlsl, profile))));
@@ -1337,9 +1343,9 @@ fn lock_queued(queue: &Mutex<Queued>) -> std::sync::MutexGuard<'_, Queued> {
 }
 
 /// A compile worker: takes the first queued entry (compute first, then
-/// the shortest), blocking while none
-/// is queued, and runs its job: compiles it and sends its answer. When it stops (a panic in
-/// the compiler) and was the last, the queued jobs are dropped, so they are
+/// the shortest), blocking while none is queued, and runs its job:
+/// compiles it and sends its answer. When it stops (a panic in the
+/// compiler) and was the last, the queued jobs are dropped, so they are
 /// over and their receivers say the worker stopped rather than wait for
 /// ever.
 fn compile_worker(jobs: &Jobs) {

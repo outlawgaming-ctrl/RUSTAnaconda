@@ -987,7 +987,8 @@ fn counts() -> Counts {
 /// refused as compiling until its entry is done; then its pipeline is
 /// made, by the dispatch that waited for it, and found by the next. A
 /// second program with the same entry, asked for while it compiles, gets
-/// a pipeline from the same job. On WARP.
+/// its pipeline; that it shares the job is shown by the unit tests. On
+/// WARP.
 #[test]
 fn compute_pipelines_compiled_aside_refuse_dispatches_until_done() {
     let _turn = turn();
