@@ -105,11 +105,12 @@ impl WriteTargets {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TableDescriptor {
     /// A buffer descriptor: its base address, the bytes it bounds, and
-    /// which [`WriteTargets`] those overlap.
+    /// which [`WriteTargets`] those overlap; `None` when the read was not
+    /// checked against them, which its line says.
     Buffer {
         base: u64,
         bytes: u64,
-        overlaps: Overlaps,
+        overlaps: Option<Overlaps>,
     },
     /// Not a buffer descriptor (an image's, or a swizzled buffer).
     NotBuffer,
@@ -126,6 +127,10 @@ impl fmt::Display for TableDescriptor {
             return write!(f, "not a buffer");
         };
         write!(f, "{base:#x}+{bytes:#x}")?;
+        // Unchecked is not "no candidate": the line says which it is.
+        let Some(overlaps) = overlaps else {
+            return write!(f, " writes unchecked");
+        };
         let kinds: Vec<_> = [
             (overlaps.gpu_written, "GPU-written"),
             (overlaps.mesh_arguments, "mesh arguments"),
@@ -194,9 +199,7 @@ impl TableRead {
                             TableDescriptor::Buffer {
                                 base: buffer.base,
                                 bytes,
-                                overlaps: targets.map_or_else(Overlaps::default, |t| {
-                                    t.overlaps(buffer.base, bytes)
-                                }),
+                                overlaps: targets.map(|t| t.overlaps(buffer.base, bytes)),
                             }
                         }
                         Err(_) => TableDescriptor::NotBuffer,
@@ -332,7 +335,9 @@ pub struct TablesToRead {
     pub tables: BTreeMap<u32, u64>,
     /// Whether its read is logged, so its buffers are checked against the
     /// [`WriteTargets`]: a logged dispatch or mesh dispatch, not one only
-    /// taken for making.
+    /// taken for making. The replayer counts its own first dispatches,
+    /// refused ones only, so it may log a dispatch read only for making:
+    /// its buffers then say they were not checked.
     pub logged: bool,
 }
 
@@ -478,18 +483,30 @@ mod tests {
         );
         let unread = TableRead::of(0, 0x10, None, Some(&targets));
         assert_eq!(unread.to_string(), "0 at 0x10: unread");
-        // Unchecked, the same bytes decode the same, with no candidate.
+        // Unchecked, the same bytes decode the same, and each buffer says
+        // it was not checked rather than read as one with no candidate.
         let unchecked = TableRead::of(2, 0xabc0, Some(&bytes), None);
+        let line = unchecked.to_string();
         let descriptors = unchecked.descriptors.unwrap();
         assert_eq!(
             descriptors[0].decoded,
             TableDescriptor::Buffer {
                 base: 0xd659c4000,
                 bytes: 0x400,
-                overlaps: Overlaps::default()
+                overlaps: None
             }
         );
-        assert_eq!(descriptors[2..], read.descriptors.unwrap()[2..]);
+        assert_eq!(descriptors[1].decoded, TableDescriptor::NotBuffer);
+        let checked = read.descriptors.unwrap();
+        for (unchecked, checked) in descriptors.iter().zip(&checked) {
+            assert_eq!(unchecked.raw, checked.raw);
+        }
+        assert!(
+            line.starts_with("2 at 0xabc0: [0xd659c4000+0x400 writes unchecked raw ["),
+            "{line}"
+        );
+        assert!(line.contains("0x2000+0x40 writes unchecked raw"), "{line}");
+        assert!(!line.contains("writes candidate"), "{line}");
     }
 
     #[test]

@@ -362,8 +362,8 @@ fn read_dispatch_tables(recording: &mut Recording) {
     recording.set_dispatch_tables(read);
 }
 
-/// Each of `wanted`'s tables, by root parameter index and handle, read in
-/// place from title memory now, through `pages`; checked against
+/// Each of `wanted`'s tables, by root parameter index and handle, copied
+/// once from title memory now, through `pages`; checked against
 /// `targets` when the read is logged. A table on a page not readable is
 /// unread.
 fn read_tables(
@@ -373,11 +373,8 @@ fn read_tables(
 ) -> Vec<TableRead> {
     let targets = wanted.logged.then_some(targets);
     let read = wanted.tables.into_iter().map(|(table, handle)| {
-        pages
-            .read(handle, TABLE_READ_BYTES, |bytes| {
-                TableRead::of(table, handle, Some(bytes), targets)
-            })
-            .unwrap_or_else(|| TableRead::of(table, handle, None, targets))
+        let bytes = pages.read::<{ TABLE_READ_BYTES as usize }>(handle);
+        TableRead::of(table, handle, bytes.as_ref().map(|b| &b[..]), targets)
     });
     read.collect()
 }
@@ -757,11 +754,18 @@ mod tests {
         hand_over(&gpu, &[list(&commands)], &HatchTally::new());
         let unlogged = gpu.dispatch_tables.lock().unwrap()[0].clone().unwrap();
         // Not logged, so not checked against the write targets: the same
-        // bytes, with no candidate.
-        let descriptors = |r: &[TableRead]| r[0].descriptors.clone().unwrap();
-        assert_eq!(descriptors(&unlogged)[1..], descriptors(&read)[1..]);
-        assert_eq!(descriptors(&unlogged)[0].raw, descriptors(&read)[0].raw);
-        assert!(!unlogged[0].to_string().contains("writes candidate"));
+        // bytes, said unchecked, never as checked with no candidate.
+        let raw = |r: &[TableRead]| {
+            let descriptors = r[0].descriptors.clone().unwrap();
+            descriptors.iter().map(|d| d.raw).collect::<Vec<_>>()
+        };
+        assert_eq!(raw(&unlogged), raw(&read));
+        let line = unlogged[0].to_string();
+        assert!(
+            line.contains(&format!("[{at:#x}+0xc writes unchecked raw")),
+            "{line}"
+        );
+        assert!(!line.contains("writes candidate"), "{line}");
         let mut unmade = commands;
         unmade[0] = Command::ComputePipeline(ComputePipeline {
             program,

@@ -186,22 +186,16 @@ pub(crate) struct TitlePages {
 }
 
 impl TitlePages {
-    /// What `read` makes of the `len` bytes of title memory at `address`,
-    /// read in place, when every page of them is readable; None, and
-    /// nothing read, when one is not or `len` is 0 or past
-    /// [`MOST_COPIED`].
+    /// The `N` bytes of title memory at `address`, copied once out of
+    /// place, when every page of them is readable; None, and nothing read,
+    /// when one is not or `N` is 0. One copy: the title may write the
+    /// bytes meanwhile, and a decode of them must see each byte once.
     // shortcut: a page found readable is taken as readable while this is
     // kept, and the bytes are read unordered with the title's writes; keep
     // one only for the reads of one execute, which the title does not free
     // under it.
-    pub(crate) fn read<R>(
-        &mut self,
-        address: u64,
-        len: u64,
-        read: impl FnOnce(&[u8]) -> R,
-    ) -> Option<R> {
-        let bytes = copied_len(len)?;
-        let last = address.checked_add(len - 1)? / PAGE_BYTES;
+    pub(crate) fn read<const N: usize>(&mut self, address: u64) -> Option<[u8; N]> {
+        let last = address.checked_add(N.checked_sub(1)? as u64)? / PAGE_BYTES;
         for page in address / PAGE_BYTES..=last {
             let readable = self
                 .readable
@@ -212,10 +206,10 @@ impl TitlePages {
             }
         }
         // SAFETY: every page of the bytes is committed and readable, found
-        // so while this is kept (the shortcut above).
-        Some(read(unsafe {
-            std::slice::from_raw_parts(address as *const u8, bytes)
-        }))
+        // so while this is kept (the shortcut above); a byte array has no
+        // alignment, and a volatile read is not assumed to see memory no
+        // one else writes.
+        Some(unsafe { std::ptr::read_volatile(address as *const [u8; N]) })
     }
 }
 
@@ -1689,12 +1683,11 @@ pub(crate) mod tests {
         let held: [u8; 40] = std::array::from_fn(|i| i as u8);
         let at = held.as_ptr() as u64;
         let mut pages = TitlePages::default();
-        let sum = |bytes: &[u8]| bytes.iter().map(|&b| u32::from(b)).sum::<u32>();
-        assert_eq!(pages.read(at, 40, sum), Some((0..40).sum()));
-        assert_eq!(pages.read(at + 8, 2, <[u8]>::to_vec), Some(vec![8, 9]));
-        assert_eq!(pages.read(0x10, 8, sum), None, "the first page");
-        assert_eq!(pages.read(at, 0, sum), None, "no bytes");
-        assert_eq!(pages.read(u64::MAX - 1, 4, sum), None, "past the top");
+        assert_eq!(pages.read::<40>(at), Some(held));
+        assert_eq!(pages.read::<2>(at + 8), Some([8, 9]));
+        assert_eq!(pages.read::<8>(0x10), None, "the first page");
+        assert_eq!(pages.read::<0>(at), None, "no bytes");
+        assert_eq!(pages.read::<4>(u64::MAX - 1), None, "past the top");
     }
 
     use crate::device::PIPELINE_DESC_BYTES;
