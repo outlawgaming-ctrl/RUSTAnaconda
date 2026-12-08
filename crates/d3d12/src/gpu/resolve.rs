@@ -116,8 +116,8 @@ use anaconda_memory::list::replay::{
 };
 use anaconda_memory::list::resolve::{
     compute_passes, compute_waves_bytes, dispatch_buffers, dispatch_regions, dispatch_sgprs,
-    dispatch_table_address, draw_work, fetch_assumed_line, fetch_buffer, fetch_view, heap_region,
-    image_address, launch_sgprs, made_line, memory_address, mesh_passes, mesh_work,
+    dispatch_table_address, draw_work, entry_regions, fetch_assumed_line, fetch_buffer, fetch_view,
+    heap_region, image_address, launch_sgprs, made_line, memory_address, mesh_passes, mesh_work,
     named_slots_line, named_view_heap, placeholder, probe_line, region_refusal, regions_wanted,
     regions_wanted_line, resource_description, stops_reached, straddling_line, table_address,
     table_shadowed, target_refusal, vertex_line, wanted_addresses, wants_wider, waves_bytes,
@@ -1563,9 +1563,15 @@ impl Resolve for DrawResolver {
         let (base, len) = (given[0].region.base, given[0].region.len);
         // A dispatch that fits in three regions runs on the default entry,
         // also once the wide one is made.
-        let (pipeline, count) = match wide {
-            Some(wide) if given.len() > COMPUTE_REGIONS_FIRST => (wide, COMPUTE_REGIONS),
-            _ => (pipeline, COMPUTE_REGIONS_FIRST),
+        let count = entry_regions(
+            given.len(),
+            wide.is_some(),
+            COMPUTE_REGIONS_FIRST,
+            COMPUTE_REGIONS,
+        );
+        let pipeline = match wide {
+            Some(wide) if count == COMPUTE_REGIONS => wide,
+            _ => pipeline,
         };
         debug_assert!(given.len() <= count, "regions past the entry's");
         let regions: Vec<Region> = (0..count)

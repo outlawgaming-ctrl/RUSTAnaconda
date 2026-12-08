@@ -504,6 +504,19 @@ pub fn wants_wider<R, E>(refusal: &RegionsRefusal<R, E>, most: usize, widest: us
     matches!(refusal, RegionsRefusal::PastMost { .. }) && most < widest
 }
 
+/// The regions of the entry a dispatch `given` regions runs on: `widest`,
+/// the wide entry's, only when it is made (`wide_made`) and the dispatch
+/// was given more than `first`, the default entry's; `first` otherwise,
+/// so a dispatch that fits in the default entry keeps it once the wide
+/// one is made (docs/shader-draw-form.md §12.4 step 46).
+pub fn entry_regions(given: usize, wide_made: bool, first: usize, widest: usize) -> usize {
+    if wide_made && given > first {
+        widest
+    } else {
+        first
+    }
+}
+
 /// The memory regions a dispatch's waves are given (compute replay plan
 /// D), at most `most`: `given`, the region of the table the launch
 /// names and the view heap's when it has one ([`heap_region`]), then,
@@ -2915,6 +2928,23 @@ mod tests {
             RegionsRefusal::BufferShadowed { buffer, region: 0 },
         ] {
             assert!(!wants_wider(&other, 3, COMPUTE_MOST));
+        }
+    }
+
+    #[test]
+    fn only_a_dispatch_past_the_first_regions_runs_on_a_made_wide_entry() {
+        const FIRST: usize = 3;
+        for given in 1..=FIRST {
+            assert_eq!(entry_regions(given, true, FIRST, COMPUTE_MOST), FIRST);
+            assert_eq!(entry_regions(given, false, FIRST, COMPUTE_MOST), FIRST);
+        }
+        for given in FIRST + 1..=COMPUTE_MOST {
+            assert_eq!(
+                entry_regions(given, true, FIRST, COMPUTE_MOST),
+                COMPUTE_MOST
+            );
+            // Not made: only a dispatch given at most the first is made.
+            assert_eq!(entry_regions(given, false, FIRST, COMPUTE_MOST), FIRST);
         }
     }
 
