@@ -458,6 +458,41 @@ pub static MARKED_REFUSED: [AtomicU64; MARKED_SLOTS] = [const { AtomicU64::new(0
 pub static MARKED_DISPATCHES: [AtomicU64; MARKED_SLOTS] =
     [const { AtomicU64::new(0) }; MARKED_SLOTS];
 
+/// Mesh draws refused as [`Unresolved::MeshIndirectStale`] in this
+/// process, by the kind of the work that first left their argument's
+/// buffer stale since it was last opened ([`StaledBy::kind`]; the last
+/// entry: none kept, [`MESH_STALE_NOT_KEPT`]): what to serve first so
+/// mesh draws are made (docs/shader-draw-form.md §12.4 step 34).
+pub static MESH_STALE_BY: [AtomicU64; StaledBy::KINDS + 1] =
+    [const { AtomicU64::new(0) }; StaledBy::KINDS + 1];
+
+/// The entry of [`MESH_STALE_BY`] for a stale buffer whose first staler
+/// was not kept: never, as every staling keeps one, so a count here is a
+/// bug the line shows.
+pub const MESH_STALE_NOT_KEPT: usize = StaledBy::KINDS;
+
+/// Counts in [`MESH_STALE_BY`] one mesh draw refused for its argument's
+/// buffer, first left stale by `staler`.
+fn count_mesh_stale(staler: Option<Staler>) {
+    let kind = staler.map_or(MESH_STALE_NOT_KEPT, |(_, by)| by.kind());
+    MESH_STALE_BY[kind].fetch_add(1, Ordering::Relaxed);
+}
+
+/// `counts`, [`MESH_STALE_BY`]'s form, by first staler, most first, each
+/// as its log text and count: a refusal's reason, `stopped`, `stopped,
+/// writes unknown`, `before its first record`, `not kept`.
+pub fn mesh_stale_said(counts: &[AtomicU64; StaledBy::KINDS + 1]) -> String {
+    let named = StaledBy::all().map(|by| (by.to_string(), by.kind()));
+    let named = named.chain([("not kept".to_string(), MESH_STALE_NOT_KEPT)]);
+    let mut said: Vec<_> = named
+        .map(|(name, kind)| (name, counts[kind].load(Ordering::Relaxed)))
+        .filter(|&(_, n)| n != 0)
+        .collect();
+    said.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+    let said: Vec<_> = said.iter().map(|(name, n)| format!("{name} {n}")).collect();
+    said.join(", ")
+}
+
 /// Counts one refusal after a mark at list `slot` in `counts`: a slot
 /// past the last entry counts in the last.
 fn count_marked(counts: &[AtomicU64; MARKED_SLOTS], slot: usize) {
@@ -1417,6 +1452,12 @@ pub trait Host {
     /// Sees an indirect dispatch replay refuses as `why` for its argument,
     /// which lies at `at` when the queue found it: a host may log it.
     fn refused_indirect(&mut self, _at: Option<u64>, _why: Unresolved) {}
+    /// Sees an indirect mesh dispatch refused as
+    /// [`Unresolved::MeshIndirectStale`], whose arguments `buffer` was first
+    /// left stale by `staler` since it was last opened (`None`: not kept):
+    /// a host may log each first staler once (docs/shader-draw-form.md
+    /// §12.4 step 34).
+    fn mesh_indirect_stale(&mut self, _buffer: u64, _staler: Option<Staler>) {}
     /// Sees an indirect dispatch of `kind` whose count at `at` read 0, so
     /// nothing runs: a host may log it.
     fn empty_indirect(&mut self, _at: u64, _kind: IndirectKind) {}
@@ -1742,7 +1783,7 @@ fn stale_refused(
     (program, why): (Option<usize>, Unresolved),
     host: &mut dyn Host,
 ) {
-    let staled = written.refused(writes);
+    let staled = written.refused(writes, (program, StaledBy::Refused(why)));
     if *writes == Writes::Unknown {
         if written.any_open() {
             host.staled_every_open(program, why);
@@ -2009,11 +2050,20 @@ fn indirect_counts(
 ) -> Result<Option<[u32; 3]>, Unresolved> {
     let argument = recording.argument(index);
     let counts = argument.ok_or(names.not_read).and_then(|argument| {
+        // A stale mesh argument is counted by its first staler, and shown.
+        let stale = |written: &Written, host: &mut dyn Host| {
+            if names.kind == IndirectKind::Mesh {
+                let staler = written.first_staler(argument.buffer);
+                count_mesh_stale(staler);
+                host.mesh_indirect_stale(argument.buffer, staler);
+            }
+            names.stale
+        };
         let freshness = written.freshness(&argument);
         let after_work = match freshness {
             Freshness::Cpu => false,
             Freshness::Fresh | Freshness::Partial => true,
-            Freshness::Stale => return Err(names.stale),
+            Freshness::Stale => return Err(stale(written, host)),
             Freshness::Unordered => return Err(names.unordered),
         };
         let read = host.read_argument(argument.at, after_work)?;
@@ -2023,7 +2073,7 @@ fn indirect_counts(
                 host.staled(buffer, program, by);
             }
             if written.freshness(&argument) == Freshness::Stale {
-                return Err(names.stale);
+                return Err(stale(written, host));
             }
         }
         let counts = read.counts.ok_or(names.not_read)?;
@@ -2726,6 +2776,9 @@ mod tests {
         /// Each writer of unknown writes shown as staling every open
         /// buffer.
         every_open: Vec<(Option<usize>, Unresolved)>,
+        /// Each mesh arguments buffer shown refused stale, with its first
+        /// staler.
+        mesh_stale: Vec<(u64, Option<Staler>)>,
         /// What it refuses a dispatch for with no `dispatch_map`:
         /// [`Unresolved::Compute`] when `None`.
         dispatch_refused: Option<Unresolved>,
@@ -2792,6 +2845,10 @@ mod tests {
 
         fn refused_indirect(&mut self, at: Option<u64>, why: Unresolved) {
             self.indirect_refusals.push((at, why));
+        }
+
+        fn mesh_indirect_stale(&mut self, buffer: u64, staler: Option<Staler>) {
+            self.mesh_stale.push((buffer, staler));
         }
 
         fn empty_indirect(&mut self, at: u64, kind: IndirectKind) {
@@ -4651,6 +4708,12 @@ mod tests {
         assert_eq!(host.reads, [(MESH_AT, true)], "the wait reads the stops");
         assert_eq!(executed.draws_refused.of(Unresolved::MeshIndirectStale), 1);
         assert_eq!(executed.draws_made, 0);
+        // Shown with the stop that first left it stale: its program's
+        // writes are not known.
+        let stopped = StaledBy::Stopped {
+            writes_unknown: true,
+        };
+        assert_eq!(host.mesh_stale, [(MESH_BUFFER, Some((Some(4), stopped)))]);
         // Stale for a later execute too.
         let mut later = mesh_bound();
         push_indirect(&mut later, Some(Writer::Barrier));
@@ -4674,14 +4737,42 @@ mod tests {
     }
 
     #[test]
+    fn the_mesh_stale_tally_names_each_first_staler_most_first() {
+        let counts = [const { AtomicU64::new(0) }; StaledBy::KINDS + 1];
+        assert_eq!(mesh_stale_said(&counts), "", "none yet");
+        let unknown_stop = StaledBy::Stopped {
+            writes_unknown: true,
+        };
+        for (by, n) in [
+            (StaledBy::Refused(Unresolved::Marked).kind(), 3),
+            (unknown_stop.kind(), 5),
+            (StaledBy::BeforeFirstRecord.kind(), 1),
+            (MESH_STALE_NOT_KEPT, 2),
+        ] {
+            counts[by].store(n, Ordering::Relaxed);
+        }
+        assert_eq!(
+            mesh_stale_said(&counts),
+            "stopped, writes unknown 5, Marked 3, not kept 2, before its first record 1"
+        );
+    }
+
+    #[test]
     fn a_count_whose_writer_was_refused_is_stale_and_never_read() {
         let r = written_then_read();
         // This host makes no dispatch: the writer is refused.
         let mut host = holding([6, 1, 1]);
+        let by = StaledBy::Refused(Unresolved::Compute);
+        let counted = || MESH_STALE_BY[by.kind()].load(Ordering::Relaxed);
+        let before = counted();
         let executed = replay(&[&r], &mut host);
         assert_eq!(executed.dispatches_refused.of(Unresolved::Compute), 1);
         assert_eq!(executed.draws_refused.of(Unresolved::MeshIndirectStale), 1);
         assert!(host.reads.is_empty(), "stale bytes are not read");
+        // Counted, and shown, under the refusal that first left it stale,
+        // whose writes are not known. Other tests count in parallel.
+        assert!(counted() > before);
+        assert_eq!(host.mesh_stale, [(MESH_BUFFER, Some((Some(4), by)))]);
         assert_eq!(
             host.indirect_refusals,
             [(Some(MESH_AT), Unresolved::MeshIndirectStale)]
