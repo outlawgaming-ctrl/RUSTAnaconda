@@ -55,17 +55,25 @@ pub enum RegionRefusal {
     Unordered(Span, Arc<str>),
     /// The region is over 4 GiB.
     Over4GiB(Span),
-    /// A named buffer lies in neither region the launch block gives.
-    Neither {
+    /// A named buffer lies in none of the regions given, which are
+    /// already the most the launch block holds
+    /// (`anaconda_shader::COMPUTE_REGIONS`).
+    PastMost {
         /// The buffer, its root table and slot.
         buffer: Span,
         parameter: u8,
         slot: u16,
-        /// The table's region, and the second region with the slot that
-        /// gives it.
-        first: Span,
-        second: Span,
-        second_slot: u16,
+        /// The regions given, the table's first.
+        regions: Vec<Span>,
+    },
+    /// The region opened at a named buffer does not hold all of it.
+    Straddles {
+        /// The buffer, its root table and slot.
+        buffer: Span,
+        parameter: u8,
+        slot: u16,
+        /// The region opened at its address.
+        region: Span,
     },
 }
 
@@ -80,16 +88,30 @@ impl fmt::Display for RegionRefusal {
                 "the region {region} is placed without unordered access, so no dispatch writes it: {why}"
             ),
             RegionRefusal::Over4GiB(region) => write!(f, "the region {region} is over 4 GiB"),
-            RegionRefusal::Neither {
+            RegionRefusal::PastMost {
                 buffer,
                 parameter,
                 slot,
-                first,
-                second,
-                second_slot,
+                regions,
+            } => {
+                write!(
+                    f,
+                    "the buffer {buffer} of root table {parameter} slot {slot} is in none of the {} regions a dispatch is given:",
+                    regions.len()
+                )?;
+                for region in regions {
+                    write!(f, " {region}")?;
+                }
+                Ok(())
+            }
+            RegionRefusal::Straddles {
+                buffer,
+                parameter,
+                slot,
+                region,
             } => write!(
                 f,
-                "the buffer {buffer} of root table {parameter} slot {slot} is in neither the table's region {first} nor {second}, which slot {second_slot} gives"
+                "the buffer {buffer} of root table {parameter} slot {slot} runs past the region {region} opened at it"
             ),
         }
     }
@@ -214,16 +236,28 @@ mod tests {
                 "the region 0x1000+0x200000000 is over 4 GiB",
             ),
             (
-                RegionRefusal::Neither {
+                RegionRefusal::PastMost {
                     buffer: span(0x9000, 0x10),
                     parameter: 2,
                     slot: 4,
-                    first: span(0x1000, 0x100),
-                    second: span(0x5000, 0x100),
-                    second_slot: 1,
+                    regions: vec![
+                        span(0x1000, 0x100),
+                        span(0x5000, 0x100),
+                        span(0x7000, 0x100),
+                    ],
                 },
-                "the buffer 0x9000+0x10 of root table 2 slot 4 is in neither the table's region \
-                 0x1000+0x100 nor 0x5000+0x100, which slot 1 gives",
+                "the buffer 0x9000+0x10 of root table 2 slot 4 is in none of the 3 regions a \
+                 dispatch is given: 0x1000+0x100 0x5000+0x100 0x7000+0x100",
+            ),
+            (
+                RegionRefusal::Straddles {
+                    buffer: span(0x50f0, 0x20),
+                    parameter: 2,
+                    slot: 1,
+                    region: span(0x5000, 0x100),
+                },
+                "the buffer 0x50f0+0x20 of root table 2 slot 1 runs past the region \
+                 0x5000+0x100 opened at it",
             ),
         ];
         for (refusal, line) in said {

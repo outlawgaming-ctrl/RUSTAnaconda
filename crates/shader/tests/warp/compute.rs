@@ -5,16 +5,16 @@
 //! with the interpreter's after every group; a pass whose groups append
 //! to one list (compute replay plan S), compared in what any order of its
 //! groups gives alike; then a program whose every wave stops, counted in
-//! the entry's `stops`; and writes to each of two regions, each bound to
-//! its own view. The group and append passes run again with groups of one
+//! the entry's `stops`; and writes to each of three regions, each bound
+//! to its own view. The group and append passes run again with groups of one
 //! thread (a partial wave): each group writes one element, and its other
 //! lanes nothing.
 
 use super::{compile, root_signature, run_writing, turn};
 use crate::corpus::compute::{
-    appended, head, interpreted_threads, two_region_images, two_region_wave,
-    two_regions_interpreted, APPEND_ENTRIES, GROUPS, GROUP_APPENDS, GROUP_BARRIER, GROUP_SGPR,
-    GROUP_WRITES, TWO_REGIONS, TWO_REGION_WRITES,
+    appended, head, interpreted_threads, three_region_images, three_region_wave,
+    three_regions_interpreted, APPEND_ENTRIES, GROUPS, GROUP_APPENDS, GROUP_BARRIER, GROUP_SGPR,
+    GROUP_WRITES, THREE_REGIONS, THREE_REGION_WRITES,
 };
 use crate::corpus::{memory, STEP_LIMIT};
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
@@ -33,7 +33,7 @@ fn pass(gpu: &GpuContext, lowered: &Lowered, threads: usize) -> [Vec<u32>; 3] {
     let root = root_signature(gpu);
     let code = compile(&lowered.compute_waves(threads).unwrap(), PROFILE).unwrap();
     let memory = memory();
-    let regions = [Region::of(&memory), Region::NONE];
+    let regions = [Region::of(&memory), Region::NONE, Region::NONE];
     let launch = lowered
         .layout
         .compute_launch(&head(), regions, 0, GROUP_SGPR);
@@ -41,12 +41,12 @@ fn pass(gpu: &GpuContext, lowered: &Lowered, threads: usize) -> [Vec<u32>; 3] {
     let before = vec![0; groups * lowered.layout.wave_dwords()];
     let image = memory_image(&memory);
     let stops = lowered.draw_stop_slots();
-    // The launch block's second header gives no dwords: one is bound
-    // there, as a root view needs a buffer.
+    // The launch block's second and third headers give no dwords: one is
+    // bound at each, as a root view needs a buffer.
     let no_region = memory_image(&Default::default());
-    let [states, memory, _, stops] = run_writing(
-        gpu, &root, &code, &before, &image, &no_region, &launch, groups, stops,
-    );
+    let images = [image.as_slice(), &no_region, &no_region];
+    let [states, memory, _, _, stops] =
+        run_writing(gpu, &root, &code, &before, images, &launch, groups, stops);
     [states, memory, stops]
 }
 
@@ -182,18 +182,20 @@ fn writes_reach_the_region_that_gives_their_address_each_through_its_own_view() 
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
     let root = root_signature(&gpu);
-    let lowered = lower_compute(TWO_REGION_WRITES, STEP_LIMIT);
+    let lowered = lower_compute(THREE_REGION_WRITES, STEP_LIMIT);
     let code = compile(&lowered.hlsl, PROFILE).unwrap();
-    let wave = two_region_wave();
+    let wave = three_region_wave();
     let before = lowered.layout.store(&wave);
+    // The state entry reads only the block's tail: its regions' headers.
     let launch = lowered
         .layout
-        .launch(&Wave64::new(), TWO_REGIONS, None, None);
-    let [first, second] = two_region_images();
+        .compute_launch(&Wave64::new(), THREE_REGIONS, 0, GROUP_SGPR);
+    let [first, second, third] = three_region_images();
     let first = [first.as_slice(), &PAST_FIRST].concat();
-    let [after, written, written1, _] =
-        run_writing(&gpu, &root, &code, &before, &first, &second, &launch, 1, 1);
-    let (ran, ended, [want, want1]) = two_regions_interpreted();
+    let images = [first.as_slice(), &second, &third];
+    let [after, written, written1, written2, _] =
+        run_writing(&gpu, &root, &code, &before, images, &launch, 1, 1);
+    let (ran, ended, [want, want1, want2]) = three_regions_interpreted();
     let tally = HatchTally::new();
     assert_eq!(
         lowered.outcome(&after, &tally),
@@ -208,4 +210,5 @@ fn writes_reach_the_region_that_gives_their_address_each_through_its_own_view() 
         "the first region"
     );
     assert_eq!(written1, want1, "the second region");
+    assert_eq!(written2, want2, "the third region");
 }

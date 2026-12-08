@@ -278,13 +278,13 @@ fn a_one_thread_group_writes_one_element_and_its_other_lanes_nothing() {
 }
 
 #[test]
-fn the_two_region_writes_are_what_they_say_and_write_each_region() {
-    use corpus::compute::{two_region_images, two_regions_interpreted, TWO_REGION_WRITES};
+fn the_three_region_writes_are_what_they_say_and_write_each_region() {
+    use corpus::compute::{three_region_images, three_regions_interpreted, THREE_REGION_WRITES};
     // The hand encodings, as the decoder reads them.
     let mut text = Vec::new();
     let mut at = 0;
-    while at < TWO_REGION_WRITES.len() {
-        let (inst, dwords) = decode_wave(TWO_REGION_WRITES, at, Wave::Wave64).unwrap();
+    while at < THREE_REGION_WRITES.len() {
+        let (inst, dwords) = decode_wave(THREE_REGION_WRITES, at, Wave::Wave64).unwrap();
         text.push(inst.to_string());
         at += dwords;
     }
@@ -296,23 +296,26 @@ fn the_two_region_writes_are_what_they_say_and_write_each_region() {
         "buffer_store_dword v4, v1, s[0:3], 0 offen offset:260",
         "buffer_atomic_add v5, v1, s[0:3], 0 offen offset:264",
         "buffer_store_dword v6, v1, s[0:3], 0 offen offset:8",
+        "buffer_store_dword v7, v1, s[0:3], 0 offen offset:516",
         "s_endpgm",
     ];
     assert_eq!(text, said);
-    let lowered = anaconda_shader::lower_compute(TWO_REGION_WRITES, corpus::STEP_LIMIT);
+    let lowered = anaconda_shader::lower_compute(THREE_REGION_WRITES, corpus::STEP_LIMIT);
     for stop in lowered.stops() {
         assert!(!matches!(stop, Stop::NotLowered { .. }), "{stop}");
     }
     // What the WARP run is compared with: each write lands in the one
     // region that gives its address, and nothing else changes.
-    let (ran, ended, [first, second]) = two_regions_interpreted();
+    let (ran, ended, [first, second, third]) = three_regions_interpreted();
     assert!(ended.is_ok(), "{ended:?}");
-    let [mut want_first, mut want_second] = two_region_images();
+    let [mut want_first, mut want_second, mut want_third] = three_region_images();
     want_second[1] = ran.vgpr(4, 0);
     want_second[2] += ran.vgpr(5, 0);
     want_first[2] = ran.vgpr(6, 0);
+    want_third[1] = ran.vgpr(7, 0);
     assert_eq!(first, want_first, "the first region");
     assert_eq!(second, want_second, "the second region");
+    assert_eq!(third, want_third, "the third region");
 }
 
 #[test]

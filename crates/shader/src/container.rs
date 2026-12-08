@@ -1048,6 +1048,12 @@ pub struct ComputeEntry {
     /// once each ([`Evidence::table_slots`]): the only slots a dispatch
     /// reads its buffers from.
     pub table_slots: Vec<(u8, u16)>,
+    /// The slots of `table_slots` the program is shown never to read a
+    /// buffer descriptor from ([`non_buffer_slots`]): a dispatch passes
+    /// over one whatever it holds (an image's T#, a buffer view it opens
+    /// no region for), where it refuses any other slot holding no buffer
+    /// view (`anaconda_memory::list::resolve::dispatch_buffers`).
+    pub non_buffer_slots: Vec<(u8, u16)>,
     /// Dwords of one wave's state in the `waves` buffer
     /// ([`Layout::wave_dwords`](crate::Layout::wave_dwords)): one wave a
     /// group.
@@ -1175,14 +1181,54 @@ pub fn compute_entry(container: &[u8]) -> Result<ComputeEntry, ComputeNotMade> {
         // At most GROUP_THREADS, checked above, so it fits.
         .compute_waves(x as usize)
         .map_err(|e| undescribed(format!("not made: {e}")))?;
+    let non_buffer_slots = non_buffer_slots(&shader.program, &launch, &table_slots);
     Ok(ComputeEntry {
         hlsl,
         stops: lowered.stops().to_vec(),
         stop_names: crate::draw_stop_names(lowered.stops()),
         launch,
         table_slots,
+        non_buffer_slots,
         wave_dwords: lowered.layout.wave_dwords(),
     })
+}
+
+/// The slots of `table_slots` (root parameter and slot) that `program`,
+/// launched as `launch` says, never reads a buffer descriptor from, by
+/// the provenance pass (`provenance::table_slots_read_as_buffers`): none
+/// when the pass cannot tell where a buffer descriptor comes from. A slot
+/// read only by an image instruction is among them; that instruction
+/// stops the wave by its own name when the lowering does not run it.
+fn non_buffer_slots(
+    program: &[u32],
+    launch: &StageMap,
+    table_slots: &[(u8, u16)],
+) -> Vec<(u8, u16)> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let parameters: BTreeMap<usize, u8> = launch
+        .sources
+        .iter()
+        .filter_map(|source| match source.kind {
+            SourceKind::Table { parameter } => Some((usize::from(source.first), parameter)),
+            _ => None,
+        })
+        .collect();
+    let tables = parameters.keys().copied().collect();
+    let mut emitter = crate::emit::Emitter::surveying(program);
+    let cases = crate::emit::reach(&mut emitter);
+    let Some(read) = crate::provenance::table_slots_read_as_buffers(&cases, &tables) else {
+        return Vec::new();
+    };
+    // A slot past 64 Ki descriptors is no slot the rows name.
+    let buffer_slots: BTreeSet<(u8, u16)> = read
+        .into_iter()
+        .filter_map(|(sgpr, slot)| Some((*parameters.get(&sgpr)?, u16::try_from(slot).ok()?)))
+        .collect();
+    table_slots
+        .iter()
+        .filter(|slot| !buffer_slots.contains(slot))
+        .copied()
+        .collect()
 }
 
 /// The threads a group `evidence`'s `PSV0` part holds ([`group_threads`]),

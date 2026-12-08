@@ -101,15 +101,25 @@ pub(crate) const NO_LANE: u32 = u32::MAX;
 
 /// Where `mem_place`, `buffer_place` and `indexed_place` (prelude.hlsl)
 /// put a written dword, as their y: no region gives it, the first region,
-/// the second, out of range and not written, or out of range and
-/// straddling `num_records` bytes. lib.rs defines each as the `PLACE_`
-/// constant of its name.
-pub(crate) const PLACES: [(&str, usize); 5] = [
+/// the second, out of range and not written, out of range and straddling
+/// `num_records` bytes, or the third region (a compute program's only).
+/// lib.rs defines each as the `PLACE_` constant of its name.
+pub(crate) const PLACES: [(&str, usize); 6] = [
     ("PLACE_NOT_GIVEN", 0),
     ("PLACE_FIRST", 1),
     ("PLACE_SECOND", 2),
     ("PLACE_DROPPED", 3),
     ("PLACE_STRADDLES", 4),
+    ("PLACE_THIRD", 5),
+];
+
+/// Each memory region a write may name, by its place and its buffer, in
+/// the order `mem_place` (prelude.hlsl) gives them: a compute program's
+/// (`compute::written_memory`).
+pub(crate) const WRITTEN_REGIONS: [(&str, &str); 3] = [
+    ("PLACE_FIRST", "memory"),
+    ("PLACE_SECOND", "memory1"),
+    ("PLACE_THIRD", "memory2"),
 ];
 
 /// The refusals an indexed lane load's descriptor brings, numbered from 1
@@ -1154,8 +1164,8 @@ impl<'a> Emitter<'a> {
         };
         let out = if signed { "signed_old" } else { "old" };
         let mut text = format!("\n{declaration}\n{{\n{old}");
-        for (region, buffer) in [("PLACE_FIRST", "memory"), ("PLACE_SECOND", "memory1")] {
-            let other = if region == "PLACE_FIRST" { "" } else { "else " };
+        for (n, (region, buffer)) in WRITTEN_REGIONS.into_iter().enumerate() {
+            let other = if n == 0 { "" } else { "else " };
             text += &format!(
                 "{other}if (place.y == {region})\n{{\n{buffer}.{method}(place.x * DWORD_BYTES, {value}, {out});\n}}\n"
             );

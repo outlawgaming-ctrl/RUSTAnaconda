@@ -144,11 +144,13 @@ pub fn interpreted_threads(program: &[u32], threads: usize) -> (Vec<Group>, Memo
     (waves, memory)
 }
 
-/// Two regions in different 4 GiB spans whose 32-bit addresses do not
-/// overlap: the first's low halves run from 0, the second's from
-/// [`SECOND_LOW`], so each address of [`TWO_REGION_WRITES`] is given by
-/// one region only.
-pub const TWO_REGIONS: [Region; 2] = [
+/// Three regions, as many as a compute program's waves are given
+/// (`anaconda_shader::COMPUTE_REGIONS`), in different 4 GiB spans whose
+/// 32-bit addresses do not overlap: the first's low halves run from 0,
+/// the second's from [`SECOND_LOW`] and the third's from [`THIRD_LOW`],
+/// so each address of [`THREE_REGION_WRITES`] is given by one region
+/// only.
+pub const THREE_REGIONS: [Region; 3] = [
     Region {
         base: 0x1_0000_0000,
         dwords: REGION_DWORDS as u32,
@@ -157,14 +159,21 @@ pub const TWO_REGIONS: [Region; 2] = [
         base: 0x2_0000_0000 + SECOND_LOW as u64,
         dwords: REGION_DWORDS as u32,
     },
+    Region {
+        base: 0x3_0000_0000 + THIRD_LOW as u64,
+        dwords: REGION_DWORDS as u32,
+    },
 ];
-/// Dwords in each of [`TWO_REGIONS`].
+/// Dwords in each of [`THREE_REGIONS`].
 const REGION_DWORDS: usize = 8;
 /// The low half of the second region's base.
 const SECOND_LOW: usize = 0x100;
-/// Where the second region's dwords start in the one run of memory the
-/// interpreter is given.
+/// The low half of the third region's base.
+const THIRD_LOW: usize = 0x200;
+/// Where the second and third regions' dwords start in the one run of
+/// memory the interpreter is given.
 const SECOND_AT: usize = SECOND_LOW / DWORD_BYTES as usize;
+const THIRD_AT: usize = THIRD_LOW / DWORD_BYTES as usize;
 /// The value lane 0's VGPR n is given is this plus n.
 const VGPR_VALUES: u32 = 0xa0;
 
@@ -172,8 +181,9 @@ const VGPR_VALUES: u32 = 0xa0;
 /// [`GROUP_WRITES`] does, so each address is a 32-bit one widened against
 /// the region's base), then from lane 0 alone, at its offset v1 of 0,
 /// writes the second region (a store of v4 at 260 and an atomic add of
-/// v5 at 264, without glc) and the first (a store of v6 at 8).
-pub const TWO_REGION_WRITES: &[u32] = &[
+/// v5 at 264, without glc), the first (a store of v6 at 8) and the third
+/// (a store of v7 at 516).
+pub const THREE_REGION_WRITES: &[u32] = &[
     0xbe80_0380, // s_mov_b32 s0, 0
     0xbe81_03ff, // s_mov_b32 s1, 0x10000
     0x0001_0000,
@@ -186,45 +196,48 @@ pub const TWO_REGION_WRITES: &[u32] = &[
     0x8000_0501,
     0xe070_1008, // buffer_store_dword v6, v1, s[0:3], 0 offen offset:8
     0x8000_0601,
+    0xe070_1204, // buffer_store_dword v7, v1, s[0:3], 0 offen offset:516
+    0x8000_0701,
     0xbf81_0000, // s_endpgm
 ];
 
-/// Each of [`TWO_REGIONS`]' dwords before the program runs.
-pub fn two_region_images() -> [Vec<u32>; 2] {
+/// Each of [`THREE_REGIONS`]' dwords before the program runs.
+pub fn three_region_images() -> [Vec<u32>; 3] {
     let image = |from: u32| (from..).take(REGION_DWORDS).collect();
-    [image(0x100), image(0x200)]
+    [image(0x100), image(0x200), image(0x300)]
 }
 
-/// The wave [`TWO_REGION_WRITES`] runs on: lane 0 alone, with v4 to v6
+/// The wave [`THREE_REGION_WRITES`] runs on: lane 0 alone, with v4 to v7
 /// set, its memory writable.
-pub fn two_region_wave() -> Wave64 {
+pub fn three_region_wave() -> Wave64 {
     let mut wave = Wave64::new();
     wave.exec = 1;
     wave.writable = true;
-    for reg in 4..=6 {
+    for reg in 4..=7 {
         wave.set_vgpr(reg, 0, VGPR_VALUES + u32::from(reg));
     }
     wave
 }
 
-/// [`two_region_wave`] as the interpreter runs [`TWO_REGION_WRITES`] on
-/// it, how the run ended, and each region's dwords after. The
+/// [`three_region_wave`] as the interpreter runs [`THREE_REGION_WRITES`]
+/// on it, how the run ended, and each region's dwords after. The
 /// interpreter holds one run of memory, so it is given one from the first
-/// region's base over both regions' low halves, and each region is read
+/// region's base over the regions' low halves, and each region is read
 /// back from where its low half falls in it.
-pub fn two_regions_interpreted() -> (Wave64, Result<u64, Error>, [Vec<u32>; 2]) {
-    let [first, second] = two_region_images();
-    let mut dwords = vec![0; SECOND_AT + REGION_DWORDS];
-    dwords[..REGION_DWORDS].copy_from_slice(&first);
-    dwords[SECOND_AT..].copy_from_slice(&second);
-    let mut wave = two_region_wave();
+pub fn three_regions_interpreted() -> (Wave64, Result<u64, Error>, [Vec<u32>; 3]) {
+    let at = [0, SECOND_AT, THIRD_AT];
+    let mut dwords = vec![0; THIRD_AT + REGION_DWORDS];
+    for (from, image) in at.iter().zip(three_region_images()) {
+        dwords[*from..from + REGION_DWORDS].copy_from_slice(&image);
+    }
+    let mut wave = three_region_wave();
     wave.memory = Memory {
-        base: TWO_REGIONS[0].base,
+        base: THREE_REGIONS[0].base,
         dwords,
     };
-    let ended = wave.run(TWO_REGION_WRITES, u64::from(STEP_LIMIT));
+    let ended = wave.run(THREE_REGION_WRITES, u64::from(STEP_LIMIT));
     let after = &wave.memory.dwords;
-    let regions = [after[..REGION_DWORDS].to_vec(), after[SECOND_AT..].to_vec()];
+    let regions = at.map(|from| after[from..from + REGION_DWORDS].to_vec());
     (wave, ended, regions)
 }
 

@@ -232,11 +232,18 @@ pub struct SlotBuffer {
 /// whose table was not read. Slots the rows do not name are never looked
 /// at: a table lies in a ring, and its neighbours' descriptors follow it.
 /// A slot past those read is left to the wave, which stops at a read
-/// outside its regions, counted.
+/// outside its regions, counted. A slot of `non_buffer`, which the
+/// program never reads a buffer descriptor from
+/// (`anaconda_shader::ComputeEntry::non_buffer_slots`), is passed over
+/// once its table was read, whatever it holds: an image's T# there is the
+/// image instruction's to take or refuse by its own name, not this
+/// check's, and a buffer view there is memory the program reads no
+/// buffer from, so no region is opened for it.
 // shortcut: slots past the first eight are not checked; read more of each
 // table when a program names one.
 pub fn dispatch_buffers(
     slots: &[(u8, u16)],
+    non_buffer: &[(u8, u16)],
     dispatch: &ComputeDispatch<'_>,
 ) -> Result<Vec<SlotBuffer>, DescriptorRefusal> {
     let mut buffers = Vec::new();
@@ -256,12 +263,14 @@ pub fn dispatch_buffers(
             slot,
             raw,
         };
-        let bytes: Vec<u8> = raw
-            .ok_or(refusal)?
-            .iter()
-            .flat_map(|d| d.to_le_bytes())
-            .collect();
-        let view = BufferView::from_descriptor(&bytes).ok_or(refusal)?;
+        let raw = raw.ok_or(refusal)?;
+        if non_buffer.contains(&(parameter, slot)) {
+            continue;
+        }
+        let bytes: Vec<u8> = raw.iter().flat_map(|d| d.to_le_bytes()).collect();
+        let Some(view) = BufferView::from_descriptor(&bytes) else {
+            return Err(refusal);
+        };
         buffers.push(SlotBuffer {
             parameter,
             slot,
@@ -269,6 +278,83 @@ pub fn dispatch_buffers(
         });
     }
     Ok(buffers)
+}
+
+/// A memory region a dispatch's waves are given ([`dispatch_regions`]),
+/// of the opener's type, and the named buffer it was opened for: none for
+/// the first, the table's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GivenRegion<R> {
+    /// The region.
+    pub region: R,
+    /// The buffer it was opened at, or `None` for the table's region.
+    pub opened_for: Option<SlotBuffer>,
+}
+
+/// Why [`dispatch_regions`] gives a dispatch no regions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegionsRefusal<R, E> {
+    /// A region could not be opened, for the opener's reason.
+    Open(E),
+    /// The buffer lies in none of the `regions` given, which are already
+    /// the most a dispatch is given.
+    PastMost {
+        /// The buffer.
+        buffer: SlotBuffer,
+        /// The regions given, in order.
+        regions: Vec<R>,
+    },
+    /// The region opened at the buffer's address does not hold all of it.
+    Straddles {
+        /// The buffer.
+        buffer: SlotBuffer,
+        /// The region opened at its address.
+        region: R,
+    },
+}
+
+/// The memory regions a dispatch's waves are given (compute replay plan
+/// D), at most `most`: `first`, the region of the table the launch
+/// names, then, for each of `buffers` in order that no region given so
+/// far `holds`, the region `open` gives at its address. A buffer is then
+/// read and written in the first region that holds it, as the lowering's
+/// `mem_place` (anaconda-shader's prelude) finds it. Refused when a
+/// region cannot be opened, when one more would be past `most`, or when
+/// the region opened at a buffer does not hold it whole.
+pub fn dispatch_regions<R, E>(
+    first: R,
+    buffers: &[SlotBuffer],
+    most: usize,
+    mut open: impl FnMut(u64) -> Result<R, E>,
+    holds: impl Fn(&R, &BufferView) -> bool,
+) -> Result<Vec<GivenRegion<R>>, RegionsRefusal<R, E>> {
+    let mut given = vec![GivenRegion {
+        region: first,
+        opened_for: None,
+    }];
+    for buffer in buffers {
+        if given.iter().any(|g| holds(&g.region, &buffer.view)) {
+            continue;
+        }
+        if given.len() >= most {
+            return Err(RegionsRefusal::PastMost {
+                buffer: *buffer,
+                regions: given.into_iter().map(|g| g.region).collect(),
+            });
+        }
+        let region = open(buffer.view.address).map_err(RegionsRefusal::Open)?;
+        if !holds(&region, &buffer.view) {
+            return Err(RegionsRefusal::Straddles {
+                buffer: *buffer,
+                region,
+            });
+        }
+        given.push(GivenRegion {
+            region,
+            opened_for: Some(*buffer),
+        });
+    }
+    Ok(given)
 }
 
 /// The handle of the first table `sources` names that `tables` binds.
@@ -1786,7 +1872,7 @@ mod tests {
         let target = record(BUFFER_AT, 0x400);
         let neighbour = record(BUFFER_AT + 0x10_0000, 4);
         let dispatch = read_dispatch(&[target, neighbour]);
-        let buffers = dispatch_buffers(&[(0, 0)], &dispatch).unwrap();
+        let buffers = dispatch_buffers(&[(0, 0)], &[], &dispatch).unwrap();
         assert_eq!(buffers.len(), 1);
         assert_eq!((buffers[0].parameter, buffers[0].slot), (0, 0));
         assert_eq!(
@@ -1795,15 +1881,15 @@ mod tests {
         );
         // Both, when both are named; none when none is.
         assert_eq!(
-            dispatch_buffers(&[(0, 0), (0, 1)], &dispatch)
+            dispatch_buffers(&[(0, 0), (0, 1)], &[], &dispatch)
                 .unwrap()
                 .len(),
             2
         );
-        assert_eq!(dispatch_buffers(&[], &dispatch).unwrap(), []);
+        assert_eq!(dispatch_buffers(&[], &[], &dispatch).unwrap(), []);
         // A slot past those read is not looked at.
         let past = DESCRIPTORS_READ as u16;
-        assert_eq!(dispatch_buffers(&[(0, past)], &dispatch).unwrap(), []);
+        assert_eq!(dispatch_buffers(&[(0, past)], &[], &dispatch).unwrap(), []);
     }
 
     #[test]
@@ -1813,7 +1899,7 @@ mod tests {
         let mut link = [0u8; 32];
         link[0] = 0x63;
         let dispatch = read_dispatch(&[link, target]);
-        let refusal = dispatch_buffers(&[(0, 0), (0, 1)], &dispatch).unwrap_err();
+        let refusal = dispatch_buffers(&[(0, 0), (0, 1)], &[], &dispatch).unwrap_err();
         assert_eq!((refusal.parameter, refusal.slot), (0, 0));
         assert_eq!(refusal.raw.unwrap()[0], 0x63);
         assert_eq!(
@@ -1823,19 +1909,155 @@ mod tests {
         );
         // Zeros, and the slot after the one named, which is fine.
         let zeros = read_dispatch(&[[0; 32], target]);
-        assert!(dispatch_buffers(&[(0, 0)], &zeros).is_err());
-        assert!(dispatch_buffers(&[(0, 1)], &zeros).is_ok());
+        assert!(dispatch_buffers(&[(0, 0)], &[], &zeros).is_err());
+        assert!(dispatch_buffers(&[(0, 1)], &[], &zeros).is_ok());
         // A table not read, or read at another handle, or another parameter.
         let mut unread = read_dispatch(&[target]);
         unread.tables_read = &[];
-        let refusal = dispatch_buffers(&[(0, 0)], &unread).unwrap_err();
+        let refusal = dispatch_buffers(&[(0, 0)], &[], &unread).unwrap_err();
         assert_eq!(refusal.raw, None);
         assert!(refusal
             .to_string()
             .ends_with("its table was not read at the execute"));
         let mut moved = read_dispatch(&[target]);
         moved.tables.insert(0, TABLE_AT + 0x100);
-        assert!(dispatch_buffers(&[(0, 0)], &moved).is_err());
-        assert!(dispatch_buffers(&[(1, 0)], &read_dispatch(&[target])).is_err());
+        assert!(dispatch_buffers(&[(0, 0)], &[], &moved).is_err());
+        assert!(dispatch_buffers(&[(1, 0)], &[], &read_dispatch(&[target])).is_err());
+    }
+
+    #[test]
+    fn a_named_slot_holding_an_image_passes_only_when_the_program_reads_no_buffer_there() {
+        use super::super::shader_view::fixture::texture_view_desc;
+        use super::super::shader_view::{TextureView, R8G8B8A8_UNORM};
+        use super::super::target::fixture::texture_desc;
+        const RESOURCE: u64 = 0x7000_2000;
+        const IMAGE_AT: u64 = 0x4_0000_0000;
+        let view = texture_view_desc(R8G8B8A8_UNORM);
+        let desc = texture_desc(R8G8B8A8_UNORM, 1, 1);
+        let image = TextureView::checked(RESOURCE, IMAGE_AT, &view, &desc)
+            .unwrap()
+            .descriptor();
+        let target = record(BUFFER_AT, 0x400);
+        let dispatch = read_dispatch(&[target, image]);
+        let named = [(0, 0), (0, 1)];
+        // Read as no buffer: passed over, the buffer beside it still taken.
+        let buffers = dispatch_buffers(&named, &[(0, 1)], &dispatch).unwrap();
+        assert_eq!(buffers.len(), 1);
+        assert_eq!((buffers[0].slot, buffers[0].view.address), (0, BUFFER_AT));
+        // Not shown to be read as no buffer: refused, as before.
+        let refusal = dispatch_buffers(&named, &[], &dispatch).unwrap_err();
+        assert_eq!((refusal.parameter, refusal.slot), (0, 1));
+        // The other slot is still checked.
+        assert_eq!(
+            dispatch_buffers(&named, &[(0, 0)], &dispatch)
+                .unwrap_err()
+                .slot,
+            1
+        );
+        // A buffer view in a slot read as no buffer is passed over too: no
+        // region is opened for memory the program reads no buffer from.
+        let two = read_dispatch(&[target, target]);
+        assert_eq!(dispatch_buffers(&named, &named, &two).unwrap(), []);
+        let buffers = dispatch_buffers(&named, &[(0, 1)], &two).unwrap();
+        assert_eq!(buffers.len(), 1);
+        assert_eq!(buffers[0].slot, 0);
+        // A table not read is refused whatever the slot holds.
+        let mut unread = read_dispatch(&[target, image]);
+        unread.tables_read = &[];
+        assert!(dispatch_buffers(&[(0, 1)], &[(0, 1)], &unread).is_err());
+    }
+
+    /// Made-up regions as `(base, bytes)`, far apart: the table's, then
+    /// three more.
+    const REGIONS: [(u64, u64); 4] = [
+        (0x1_0000_0000, 0x1000),
+        (0x2_0000_0000, 0x1000),
+        (0x3_0000_0000, 0x1000),
+        (0x4_0000_0000, 0x1000),
+    ];
+    /// The most regions the tests give a dispatch.
+    const MOST: usize = 3;
+
+    /// The buffer at `slot` of table 0: four 32-byte elements at `at`.
+    fn slot_buffer(slot: u16, at: u64) -> SlotBuffer {
+        SlotBuffer {
+            parameter: 0,
+            slot,
+            view: BufferView::from_descriptor(&record(at, 4)).unwrap(),
+        }
+    }
+
+    /// The made-up region that holds `address`, or why none is opened.
+    fn open(address: u64) -> Result<(u64, u64), String> {
+        REGIONS
+            .into_iter()
+            .find(|&(base, bytes)| (base..base + bytes).contains(&address))
+            .ok_or_else(|| format!("no region holds {address:#x}"))
+    }
+
+    fn holds(&(base, bytes): &(u64, u64), view: &BufferView) -> bool {
+        view.address >= base && view.address + view.bytes() <= base + bytes
+    }
+
+    fn regions(buffers: &[SlotBuffer]) -> RegionsResult {
+        dispatch_regions(REGIONS[0], buffers, MOST, open, holds)
+    }
+    type RegionsResult = Result<Vec<GivenRegion<(u64, u64)>>, RegionsRefusal<(u64, u64), String>>;
+
+    #[test]
+    fn a_dispatch_is_given_a_region_for_each_buffer_the_others_do_not_hold() {
+        let in_table = slot_buffer(0, REGIONS[0].0 + 0x100);
+        let second = slot_buffer(1, REGIONS[1].0);
+        let third = slot_buffer(2, REGIONS[2].0 + 0x200);
+        let again = slot_buffer(3, REGIONS[1].0 + 0x400);
+        let given = regions(&[in_table, second, third, again]).unwrap();
+        let said: Vec<_> = given.iter().map(|g| (g.region, g.opened_for)).collect();
+        assert_eq!(
+            said,
+            [
+                (REGIONS[0], None),
+                (REGIONS[1], Some(second)),
+                (REGIONS[2], Some(third)),
+            ],
+            "a buffer in a region given opens none"
+        );
+        assert_eq!(regions(&[]).unwrap().len(), 1, "the table's alone");
+    }
+
+    #[test]
+    fn a_buffer_past_the_most_regions_is_refused_by_its_slot() {
+        let buffers: Vec<_> = (1..=3)
+            .map(|n| slot_buffer(n, REGIONS[n as usize].0))
+            .collect();
+        match regions(&buffers) {
+            Err(RegionsRefusal::PastMost { buffer, regions }) => {
+                assert_eq!(buffer, buffers[2], "the fourth region's buffer");
+                assert_eq!(regions, REGIONS[..MOST]);
+            }
+            other => panic!("{other:?}"),
+        }
+        // One fewer region allowed refuses the third.
+        let fewer = dispatch_regions(REGIONS[0], &buffers, MOST - 1, open, holds);
+        assert!(matches!(fewer, Err(RegionsRefusal::PastMost { buffer, .. }) if buffer.slot == 2));
+    }
+
+    #[test]
+    fn a_region_not_opened_or_not_holding_its_buffer_is_refused() {
+        let nowhere = slot_buffer(1, 0x9_0000_0000);
+        assert_eq!(
+            regions(&[nowhere]),
+            Err(RegionsRefusal::Open(
+                "no region holds 0x900000000".to_string()
+            ))
+        );
+        // The buffer starts in the second region and runs past its end.
+        let straddling = slot_buffer(2, REGIONS[1].0 + REGIONS[1].1 - 0x20);
+        assert_eq!(
+            regions(&[straddling]),
+            Err(RegionsRefusal::Straddles {
+                buffer: straddling,
+                region: REGIONS[1],
+            })
+        );
     }
 }

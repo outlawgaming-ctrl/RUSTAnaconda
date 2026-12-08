@@ -79,9 +79,11 @@
 //!   pipeline ([`DrawPipelines::compute`]), its launch SGPRs from its
 //!   root tables and constants
 //!   ([`anaconda_memory::list::resolve::dispatch_sgprs`]), the title
-//!   region of the first table its launch map names as its one memory
+//!   region of the first table its launch map names as its first memory
 //!   region, written in place ([`Unresolved::Memory`] when there is none
-//!   or it is over 4 GiB), one launch block for each of its passes
+//!   or it is over 4 GiB), the regions of the named buffers that one
+//!   does not hold, up to `COMPUTE_REGIONS` in all ([`dispatch_regions`];
+//!   `Memory` past them), one launch block for each of its passes
 //!   ([`compute_passes`], [`compute_pass_launch`]), the shared `waves`
 //!   buffer and a piece of the stop ring, read as a draw's is.
 
@@ -100,12 +102,12 @@ use anaconda_memory::list::replay::{
     Barrier, Bindings, ComputeDispatch, Draw, MeshDraw, Unresolved,
 };
 use anaconda_memory::list::resolve::{
-    compute_passes, compute_waves_bytes, dispatch_buffers, dispatch_sgprs, dispatch_table_address,
-    draw_work, fetch_assumed_line, fetch_buffer, fetch_view, image_address, launch_sgprs,
-    made_line, memory_address, mesh_passes, mesh_work, placeholder, probe_line, region_refusal,
-    resource_description, stops_reached, table_address, table_shadowed, target_refusal,
-    vertex_line, waves_bytes, DrawFacts, ProbedImage, COMPUTE_GROUPS_PER_PASS,
-    MESH_GROUPS_PER_PASS,
+    compute_passes, compute_waves_bytes, dispatch_buffers, dispatch_regions, dispatch_sgprs,
+    dispatch_table_address, draw_work, fetch_assumed_line, fetch_buffer, fetch_view, image_address,
+    launch_sgprs, made_line, memory_address, mesh_passes, mesh_work, placeholder, probe_line,
+    region_refusal, resource_description, stops_reached, table_address, table_shadowed,
+    target_refusal, vertex_line, waves_bytes, DrawFacts, ProbedImage, RegionsRefusal, SlotBuffer,
+    COMPUTE_GROUPS_PER_PASS, MESH_GROUPS_PER_PASS,
 };
 use anaconda_memory::list::shader_view::{image_base, sampled};
 use anaconda_memory::list::target::{
@@ -114,7 +116,9 @@ use anaconda_memory::list::target::{
 use anaconda_memory::list::{IndexBuffer, PlanChanged};
 use anaconda_memory::Descriptions;
 use anaconda_pipeline::launch::{SourceKind, SGPR_FILE};
-use anaconda_shader::{compute_pass_launch, draw_launch, mesh_pass_launch, ImageSite, Region};
+use anaconda_shader::{
+    compute_pass_launch, draw_launch, mesh_pass_launch, ImageSite, Region, COMPUTE_REGIONS,
+};
 use anaconda_texture::Description;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -782,12 +786,53 @@ struct WritableRegion {
 }
 
 impl WritableRegion {
+    /// Its title address and bytes, as a refusal names them.
+    fn span(&self) -> Span {
+        Span {
+            base: self.base,
+            bytes: self.len,
+        }
+    }
+
     /// Whether the `bytes` at `address` are all inside it.
     fn holds(&self, address: u64, bytes: u64) -> bool {
         address >= self.base
             && address
                 .checked_add(bytes)
                 .is_some_and(|end| end <= self.base + self.len)
+    }
+}
+
+/// The refusal a resolve line names for `refusal`, a
+/// [`dispatch_regions`] one over writable regions.
+fn regions_refusal(refusal: RegionsRefusal<WritableRegion, RegionRefusal>) -> RegionRefusal {
+    let named = |b: SlotBuffer| {
+        let span = Span {
+            base: b.view.address,
+            bytes: b.view.bytes(),
+        };
+        (span, b.parameter, b.slot)
+    };
+    match refusal {
+        RegionsRefusal::Open(why) => why,
+        RegionsRefusal::PastMost { buffer, regions } => {
+            let (buffer, parameter, slot) = named(buffer);
+            RegionRefusal::PastMost {
+                buffer,
+                parameter,
+                slot,
+                regions: regions.iter().map(WritableRegion::span).collect(),
+            }
+        }
+        RegionsRefusal::Straddles { buffer, region } => {
+            let (buffer, parameter, slot) = named(buffer);
+            RegionRefusal::Straddles {
+                buffer,
+                parameter,
+                slot,
+                region: region.span(),
+            }
+        }
     }
 }
 
@@ -1173,17 +1218,18 @@ impl Resolve for DrawResolver {
                 );
             }
         })?;
-        let buffers = dispatch_buffers(&facts.table_slots, dispatch).map_err(|refusal| {
-            // Keyed on the program, so another slot or value logs no more.
-            let mut inner = self.inner.lock().unwrap();
-            let said = inner.said.first(Said::Descriptor(program), |_| {
-                format!("compute program {program}: {refusal}")
-            });
-            if let Some(line) = said {
-                eprintln!("[graphics] resolve: {line}");
-            }
-            Unresolved::ComputeDescriptor
-        })?;
+        let buffers = dispatch_buffers(&facts.table_slots, &facts.non_buffer_slots, dispatch)
+            .map_err(|refusal| {
+                // Keyed on the program, so another slot or value logs no more.
+                let mut inner = self.inner.lock().unwrap();
+                let said = inner.said.first(Said::Descriptor(program), |_| {
+                    format!("compute program {program}: {refusal}")
+                });
+                if let Some(line) = said {
+                    eprintln!("[graphics] resolve: {line}");
+                }
+                Unresolved::ComputeDescriptor
+            })?;
         // The line is made only the first time the program is refused for
         // this reason.
         let memory_refused = |why: RegionRefusal| {
@@ -1199,54 +1245,23 @@ impl Resolve for DrawResolver {
         let address = dispatch_table_address(launch, dispatch)
             .ok_or_else(|| memory_refused(RegionRefusal::NoTable))?;
         let first = self.writable_region(address).map_err(memory_refused)?;
-        // Region 1 holds the named buffers that region 0 does not; one
-        // region more is all the launch block gives.
-        let outside: Vec<_> = buffers
-            .iter()
-            .filter(|b| !first.holds(b.view.address, b.view.bytes()))
-            .collect();
-        let second = match outside.first() {
-            None => None,
-            Some(from) => {
-                let second = self
-                    .writable_region(from.view.address)
-                    .map_err(memory_refused)?;
-                if let Some(other) = outside
-                    .iter()
-                    .find(|b| !second.holds(b.view.address, b.view.bytes()))
-                {
-                    return Err(memory_refused(RegionRefusal::Neither {
-                        buffer: Span {
-                            base: other.view.address,
-                            bytes: other.view.bytes(),
-                        },
-                        parameter: other.parameter,
-                        slot: other.slot,
-                        first: Span {
-                            base: first.base,
-                            bytes: first.len,
-                        },
-                        second: Span {
-                            base: second.base,
-                            bytes: second.len,
-                        },
-                        second_slot: from.slot,
-                    }));
-                }
-                Some((second, (from.parameter, from.slot)))
-            }
-        };
-        let (base, len) = (first.base, first.len);
-        let regions = [
-            Region {
-                base,
-                dwords: first.dwords,
-            },
-            second.as_ref().map_or(Region::NONE, |(r, _)| Region {
-                base: r.base,
-                dwords: r.dwords,
-            }),
-        ];
+        // Each named buffer the table's region does not hold is given the
+        // region at its address, up to the regions the launch block holds.
+        let given = dispatch_regions(
+            first,
+            &buffers,
+            COMPUTE_REGIONS,
+            |at| self.writable_region(at),
+            |r, view| r.holds(view.address, view.bytes()),
+        )
+        .map_err(|refusal| memory_refused(regions_refusal(refusal)))?;
+        let (base, len) = (given[0].region.base, given[0].region.len);
+        let regions: [Region; COMPUTE_REGIONS] = std::array::from_fn(|n| {
+            given.get(n).map_or(Region::NONE, |g| Region {
+                base: g.region.base,
+                dwords: g.region.dwords,
+            })
+        });
         let groups = dispatch.groups[0];
         let mut inner = self.inner.lock().unwrap();
         // Made before any ring space is taken: it is what can fail. A
@@ -1272,12 +1287,23 @@ impl Resolve for DrawResolver {
             .ok_or(Unresolved::Arguments)?;
         let what = Subject::Program(program);
         if inner.said.first_time(Said::Made(program)) {
-            let region1 = match &second {
-                Some((r, (parameter, slot))) => format!(
-                    "region 1 {:#x}+{:#x} from root table {parameter} slot {slot}",
-                    r.base, r.len
-                ),
-                None => "no region 1".to_string(),
+            let more: Vec<_> = given
+                .iter()
+                .enumerate()
+                .filter_map(|(n, g)| {
+                    let from = g.opened_for?;
+                    Some(format!(
+                        "region {n} {} from root table {} slot {}",
+                        g.region.span(),
+                        from.parameter,
+                        from.slot
+                    ))
+                })
+                .collect();
+            let more = if more.is_empty() {
+                "no region 1".to_string()
+            } else {
+                more.join(", ")
             };
             let said: Vec<_> = buffers
                 .iter()
@@ -1297,7 +1323,7 @@ impl Resolve for DrawResolver {
                 })
                 .collect();
             eprintln!(
-                "[graphics] resolve: {what}: first made dispatch: groups {groups} in {} passes, region 0 {base:#x}+{len:#x} from the table at {address:#x}, {region1}, buffers [{}]",
+                "[graphics] resolve: {what}: first made dispatch: groups {groups} in {} passes, region 0 {base:#x}+{len:#x} from the table at {address:#x}, {more}, buffers [{}]",
                 passes.len(),
                 said.join(", ")
             );
@@ -1317,19 +1343,19 @@ impl Resolve for DrawResolver {
             stop_names: facts.stop_names.clone(),
         });
         let stops = inner.stops.address + stops_at;
-        // SAFETY: live buffers: these clones hold them, and no free closes
-        // their heaps while the execute holds the replay lock.
-        let memory = unsafe { first.buffer.GetGPUVirtualAddress() };
-        let region1 = second.map(|(r, _)| {
-            // SAFETY: as above.
-            let at = unsafe { r.buffer.GetGPUVirtualAddress() };
-            (r.buffer, at)
+        let mut opened = given.into_iter().map(|g| {
+            // SAFETY: live buffers: these clones hold them, and no free
+            // closes their heaps while the execute holds the replay lock.
+            let at = unsafe { g.region.buffer.GetGPUVirtualAddress() };
+            (g.region.buffer, at)
         });
+        // `dispatch_regions` gives the table's region first, always.
+        let (region, memory) = opened.next().ok_or(Unresolved::Memory)?;
         Ok(ComputeArguments {
             pipeline,
-            region: first.buffer,
+            region,
             memory,
-            region1,
+            more: opened.collect(),
             waves,
             stops,
             passes,

@@ -3057,3 +3057,63 @@ compute, and drawn from what the waves exported.
    heap is unbound, unread or holds a record the host did not write,
    the unbound check seen failing when removed), and clippy-clean for a
    Windows target. Not run on Windows CI, WARP or in the game.
+22. Built, image slots and a third region (after run 228 plan, PR C).
+   A compute program's rows can name a table slot that holds an image's
+   T#: the program loads it with a scalar load and reads it in an image
+   instruction only. `dispatch_buffers` refused every named slot holding
+   no host buffer view, so such a dispatch was refused as
+   `ComputeDescriptor` before any wave ran. The provenance pass now names
+   the table slots a buffer instruction reads its descriptor from
+   (`table_slots_read_as_buffers`): a descriptor loaded whole off a
+   table SGPR at a static offset names the slots it covers, and one
+   loaded off any other launch SGPR (a root constant, a kind 5 row) is
+   taken to be in no table slot. That is a shortcut: it assumes no
+   launch SGPR that is no table aliases a table's records. Once the view
+   heap's base is in its own launch SGPR (the kind 5 view heap, compute
+   replay plan PR B), a load off it can read a named slot's record; a
+   slot there that holds no buffer is then refused by the wave, counted,
+   not read wrong. Revisit it then. Where the pass cannot place a buffer descriptor (an
+   offset register off a table, a base that is no launch SGPR, a
+   descriptor not loaded, a path the pass does not follow) every slot
+   may be a buffer's. The named slots outside that set are the entry's
+   `non_buffer_slots`, carried to the resolver; `dispatch_buffers`
+   passes over such a slot whatever it holds, so no region is opened for
+   a buffer view there, and checks every other slot as before (a table
+   not read is still refused). An image instruction the lowering does
+   not run (its T# not traced, or point-filtered) still stops the wave by
+   its own name. A traced bilinear sample is lowered, and a compute
+   program with one is refused whole at pipeline creation as
+   `ComputeImage` ("a compute program samples an image"), before any
+   slot is checked. So the acceptance run looks for both
+   `ComputeDescriptor` and that refusal for the program. A dispatch is also given up to three memory regions
+   (`COMPUTE_REGIONS`), not two: `dispatch_regions` gives the table's
+   region, then for each named buffer no region given holds the region
+   at its address, and refuses a buffer past the third
+   (`RegionRefusal::PastMost`, naming its slot and the regions) or one
+   that runs past the region opened at it (`Straddles`), each as
+   `Memory`. The third region's header follows the group's SGPR in the
+   launch block (`LAUNCH_REGION2`), all zero for draws and mesh passes;
+   a compute program binds it writable as `memory2` (u4, root parameter
+   8 after `stops`), and `mem_dword`, `mem_place`, the stores, the
+   merges and the atomics reach it after the first two. A draw's and a
+   mesh pass's entries are given two regions (`MEMORY_REGIONS`), so
+   their reads never test the third. The interpreter still holds one run
+   of memory; a test gives it one over the three regions' low halves.
+   Proof: compiled and unit tested (a named slot holding a host-written
+   T# passes when the program reads no buffer there and is refused when
+   it may; the provenance pass's slots for an image-only slot, a buffer
+   slot, a descriptor off another launch SGPR, one in launch SGPRs and
+   one at an offset register; a third region resolves, a fourth is
+   refused by its slot, a straddling buffer and a region not opened are
+   refused; the launch block's third header; the lowering's third
+   region in reads, stores, merges and atomics; the three-region
+   program checked against the decoder and the interpreter), the slot
+   rule checked offline against two title programs' code (not kept), and
+   clippy-clean for a Windows target with the three-region WARP test,
+   which runs on Windows CI only. Not compiled by FXC, not run on WARP
+   or in the game. Still open: slot 2's contents confirmed from the full
+   log, not only the offline reading; the HLSL (`mem_dword`'s nested
+   select, `memory2` at u4, root parameter 8) on FXC and WARP through
+   Windows CI; and an `anaconda-measure` before/after run, which needs
+   the game: every launch block, draws' and mesh passes' included, grew
+   by the third region's three dwords.

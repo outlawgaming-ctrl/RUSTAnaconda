@@ -900,7 +900,7 @@ fn argument(title: &Title, writer: Writer) -> Argument {
 
 /// A counting compute program, synthetic encodings: builds a raw
 /// descriptor whose base is the table's low half, `s8`, in s[0:3]
-/// (`s_mov_b32 s0, s8`, then as `TWO_REGION_WRITES` does), then every
+/// (`s_mov_b32 s0, s8`, then as `THREE_REGION_WRITES` does), then every
 /// lane adds 1 to the dword at that address (`v_mov_b32_e32 v1, 0`,
 /// `v_mov_b32_e32 v2, 1`, `buffer_atomic_add v2, v1, s[0:3], 0 offen`),
 /// `s_endpgm`: a pass leaves 64 times its groups there.
@@ -964,6 +964,7 @@ fn counts() -> Counts {
             }],
         },
         table_slots: Vec::new(),
+        non_buffer_slots: Vec::new(),
         wave_dwords: lowered.layout.wave_dwords(),
         stop_names: draw_stop_names(lowered.stops()),
     })
@@ -1488,6 +1489,7 @@ fn stores(slots: Vec<(u8, u16)>) -> Counts {
             ],
         },
         table_slots: slots,
+        non_buffer_slots: Vec::new(),
         wave_dwords: lowered.layout.wave_dwords(),
         stop_names: draw_stop_names(lowered.stops()),
     })
@@ -1621,22 +1623,27 @@ fn a_dispatch_whose_buffer_shares_the_tables_region_is_made() {
 /// recorded, and the buffer is unchanged; two named slots whose buffers
 /// lie in two regions besides the table's refuse it as `Memory`.
 #[test]
-fn a_dispatch_whose_slots_name_no_record_or_three_regions_is_refused() {
+fn a_dispatch_whose_slots_name_no_record_or_four_regions_is_refused() {
     let _turn = turn();
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
     let gpu = Arc::new(gpu);
     // Made first, so freed after the heaps.
-    let (first, second) = (Allocation::of(STORE_PATTERN), Allocation::of(STORE_PATTERN));
+    let (first, second, third) = (
+        Allocation::of(STORE_PATTERN),
+        Allocation::of(STORE_PATTERN),
+        Allocation::of(STORE_PATTERN),
+    );
     let title = Title::of(
         &gpu,
-        stores(vec![(0, 0), (0, 1)]),
+        stores(vec![(0, 0), (0, 1), (0, 2)]),
         BTreeSet::new(),
         |dwords| dwords.fill(UNTOUCHED),
     );
     first.commit(title.heaps());
     second.commit(title.heaps());
+    third.commit(title.heaps());
     let table = title.host as u64 + STORE_TABLE_AT as u64;
     // A free-list link, as the title leaves a descriptor no view filled.
     let mut link = [0u8; DESCRIPTOR_BYTES];
@@ -1655,12 +1662,13 @@ fn a_dispatch_whose_slots_name_no_record_or_three_regions_is_refused() {
     assert_eq!(gpu.queue().timeline().sent(), sent, "nothing submitted");
     let untouched = vec![STORE_PATTERN; STORE_BYTES / 4];
     assert!(dwords_at(first.address(), STORE_BYTES) == untouched);
-    // Two records in two regions past the table's.
+    // Three records in three regions past the table's: one past the most.
     write_table(
         table,
         &[
             store_record(first.address()),
             store_record(second.address()),
+            store_record(third.address()),
         ],
     );
     let executed = title.execute(&store_list(table));
@@ -1671,4 +1679,5 @@ fn a_dispatch_whose_slots_name_no_record_or_three_regions_is_refused() {
     );
     assert!(dwords_at(first.address(), STORE_BYTES) == untouched);
     assert!(dwords_at(second.address(), STORE_BYTES) == untouched);
+    assert!(dwords_at(third.address(), STORE_BYTES) == untouched);
 }

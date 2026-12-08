@@ -53,6 +53,7 @@ use anaconda_d3d12::gpu::draw::{
     COMPUTE_LAUNCH_ROOT as LAUNCH, COMPUTE_MEMORY1_ROOT as MEMORY1, COMPUTE_MEMORY_ROOT as MEMORY,
     COMPUTE_STOPS_ROOT as STOPS, COMPUTE_WAVES_ROOT as WAVES,
     COMPUTE_WRITABLE_MEMORY1_ROOT as WRITABLE_MEMORY1,
+    COMPUTE_WRITABLE_MEMORY2_ROOT as WRITABLE_MEMORY2,
     COMPUTE_WRITABLE_MEMORY_ROOT as WRITABLE_MEMORY,
 };
 use draw::Counter;
@@ -204,11 +205,11 @@ fn every_writing_program_leaves_each_wave_and_its_memory_as_the_interpreter_does
     assert!(refused.is_empty(), "{}", refused.join("\n"));
     corpus::check_writing(|lowered, before, image, launch| {
         let code = compiled.code(&lowered.hlsl, PROFILE).unwrap();
-        // The launch block's second header gives no dwords: one is bound
-        // there, as a root view needs a buffer.
+        // The launch block's second and third headers give no dwords: one
+        // is bound at each, as a root view needs a buffer.
         let no_region = memory_image(&Default::default());
-        let [states, memory, ..] =
-            run_writing(&gpu, &root, &code, before, image, &no_region, launch, 1, 1);
+        let images = [image, &no_region, &no_region];
+        let [states, memory, ..] = run_writing(&gpu, &root, &code, before, images, launch, 1, 1);
         (states, memory)
     });
 }
@@ -476,29 +477,29 @@ fn run(
 }
 
 /// Runs a compute program's compiled `code` ([`lower_compute`]) for
-/// `waves` threads over the states `before`, with `image` bound writable
-/// as the first memory region and `image1` as the second, the `launch`
-/// block, and a `stops` buffer of `stops` zeroed dwords, and gives back
-/// the states, the two images and the stops: each filled, run in place,
-/// and read back.
+/// `waves` threads over the states `before`, with `images` bound writable
+/// as the three memory regions in order, the `launch` block, and a
+/// `stops` buffer of `stops` zeroed dwords, and gives back the states,
+/// the three images and the stops: each filled, run in place, and read
+/// back.
 #[allow(clippy::too_many_arguments)]
 fn run_writing(
     gpu: &GpuContext,
     root: &ID3D12RootSignature,
     code: &ID3DBlob,
     before: &[u32],
-    image: &[u32],
-    image1: &[u32],
+    [image, image1, image2]: [&[u32]; 3],
     launch: &[u32],
     waves: usize,
     stops: usize,
-) -> [Vec<u32>; 4] {
+) -> [Vec<u32>; 5] {
     let device = gpu.device();
     let pipeline = pipeline(gpu, root, code);
     let written = [
         Counter::filled(device, before),
         Counter::filled(device, image),
         Counter::filled(device, image1),
+        Counter::filled(device, image2),
         Counter::new(device, stops),
     ];
     let launch = uploaded(device, launch);
@@ -507,7 +508,7 @@ fn run_writing(
     let list: ID3D12GraphicsCommandList =
         unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
             .unwrap();
-    let [states, memory, memory1, counts] = &written;
+    let [states, memory, memory1, memory2, counts] = &written;
     // SAFETY: every resource recorded lives until the GPU has run the list.
     unsafe {
         for buffer in &written {
@@ -524,6 +525,10 @@ fn run_writing(
         list.SetComputeRootUnorderedAccessView(
             WRITABLE_MEMORY1,
             memory1.buffer.GetGPUVirtualAddress(),
+        );
+        list.SetComputeRootUnorderedAccessView(
+            WRITABLE_MEMORY2,
+            memory2.buffer.GetGPUVirtualAddress(),
         );
         list.SetComputeRootUnorderedAccessView(STOPS, counts.buffer.GetGPUVirtualAddress());
         list.Dispatch(waves as u32, 1, 1);
