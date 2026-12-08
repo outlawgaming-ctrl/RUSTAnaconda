@@ -4281,9 +4281,16 @@ compute, and drawn from what the waves exported.
     that holds a V# the title wrote itself, with a bound, is now the
     buffer of the bytes it bounds (`BufferView::bounded`), unless an
     unserved view creation last named the slot; a bound of 0, as a handle
-    number decodes, is still refused. That is what the console's wave
-    reads, so no hatch; a made dispatch may store through it in place,
-    within its regions, and replay takes its writes as not known.
+    number decodes, is a buffer of no bytes (step 40). That is what the
+    console's wave reads, so no hatch; a made dispatch may store through
+    it in place, within its regions, and replay takes its writes as not
+    known. A slot past the first eight that holds an image's T# (or a
+    swizzled buffer) is passed over with no region, as every slot past
+    eight was before: a run showed programs whose survey of non-buffer
+    slots cannot tell (it then names none) refused for an image in a
+    slot past eight millions of times, where they were made before. Under
+    eight such a slot is still refused until the survey names it (a
+    named shortcut: the survey should say when it cannot tell).
     **Evidence:** the first dispatch of each program
     `ANACONDA_DUMP_COMPUTE` names that the host takes, made or refused,
     logs once each named buffer slot's dwords and the held commit of its

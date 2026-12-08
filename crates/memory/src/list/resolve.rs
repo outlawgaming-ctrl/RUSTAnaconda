@@ -300,6 +300,22 @@ pub fn dispatch_buffers(
         if descriptor.names_no_bytes() && !unserved {
             continue;
         }
+        // An image's T# (or a swizzled buffer's) past the first eight
+        // slots is passed over with no region, as every slot past them was
+        // before step 41: an image instruction takes it or stops by its
+        // own name, and a buffer access through it reads outside the
+        // wave's regions and stops, counted. Under eight it is still
+        // refused until the survey names the slot.
+        // shortcut: the survey returns no slots both when it finds none
+        // and when it cannot tell, so past eight an image is not refused;
+        // make the survey say "cannot tell" and refuse by it, then drop
+        // the slot bound here.
+        if descriptor.decoded == TableDescriptor::NotBuffer
+            && usize::from(slot) >= super::table::DESCRIPTORS_READ
+            && !unserved
+        {
+            continue;
+        }
         let bytes: Vec<u8> = descriptor
             .raw
             .iter()
@@ -2263,11 +2279,15 @@ mod tests {
         // (step 40), passed over with no region.
         let handle = read_slots(10, &[(8, title_v_sharp(0x98, 0))]);
         assert_eq!(dispatch_buffers(&[(0, 8)], &[], &handle).unwrap(), []);
-        // An image's descriptor: no buffer, refused.
+        // An image's descriptor past the first eight slots: passed over
+        // with no region, as before every named slot was read; under
+        // eight still refused until the survey names the slot.
         let mut image = [0u8; 32];
         image[12..16].copy_from_slice(&(2u32 << 30).to_le_bytes());
-        let image = read_slots(10, &[(8, image)]);
-        assert!(dispatch_buffers(&[(0, 8)], &[], &image).is_err());
+        let past_eight = read_slots(10, &[(8, image)]);
+        assert_eq!(dispatch_buffers(&[(0, 8)], &[], &past_eight).unwrap(), []);
+        let under_eight = read_slots(10, &[(7, image)]);
+        assert!(dispatch_buffers(&[(0, 7)], &[], &under_eight).is_err());
         // Named last by a creation the host did not serve: refused.
         let mut targets = WriteTargets::new();
         targets.view_created(TABLE_AT + 8 * 32, false);
