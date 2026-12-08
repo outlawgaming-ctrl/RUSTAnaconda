@@ -1255,7 +1255,8 @@ extern "win64" fn create_pipeline_state_stream(
 // one output; give each output its own when a title sets more than one
 // (step 3).
 /// The frame clock's interval in microseconds: the title's
-/// `set_frame_interval`, 30 Hz until it sets one.
+/// `set_frame_interval`, 30 Hz until it sets one. A frame wait may keep a
+/// shorter one under [`FRAME_HZ_SWITCH`].
 static FRAME_MICROS: AtomicU64 = AtomicU64::new(33_333);
 /// When the next frame-token wait may return.
 static NEXT_FRAME: Mutex<Option<Instant>> = Mutex::new(None);
@@ -1284,15 +1285,17 @@ fn frame_hz() -> u64 {
     })
 }
 
-/// The interval a frame wait keeps, in microseconds: the title's, or the
-/// one `hz` asks for when that is shorter. `hz` 0 keeps the title's, and a
-/// rate never lengthens it, so the switch cannot slow the title down.
-fn frame_micros(title_micros: u64, hz: u64) -> u64 {
+/// The interval `hz` asks a frame wait to keep, in microseconds, when it
+/// is shorter than the title's; `None` keeps the title's. `hz` 0 asks for
+/// nothing, and a rate never lengthens the interval, so the switch cannot
+/// slow the title down. One answer for the wait that counts the hatch and
+/// the log line that names it, so the two cannot disagree.
+fn shortened_frame_micros(title_micros: u64, hz: u64) -> Option<u64> {
     if hz == 0 {
-        return title_micros;
+        return None;
     }
     let asked = (MICROS_PER_SECOND / hz).max(MIN_FRAME_MICROS);
-    title_micros.min(asked)
+    (asked < title_micros).then_some(asked)
 }
 
 /// When a frame wait asked `now` returns, and when the next one may: one
@@ -1330,10 +1333,13 @@ extern "win64" fn device_80(
             trace::mark(DEVICE_KIND, DEVICE_80, this as usize, &[]);
             with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
             let title_micros = FRAME_MICROS.load(Ordering::Relaxed);
-            let micros = frame_micros(title_micros, frame_hz());
-            if micros < title_micros {
-                with_run(|r| r.hatches.add(Hatch::FrameIntervalShortened));
-            }
+            let micros = match shortened_frame_micros(title_micros, frame_hz()) {
+                Some(shorter) => {
+                    with_run(|r| r.hatches.add(Hatch::FrameIntervalShortened));
+                    shorter
+                }
+                None => title_micros,
+            };
             let interval = Duration::from_micros(micros);
             let due = {
                 let mut next = NEXT_FRAME.lock().unwrap_or_else(|e| e.into_inner());
@@ -1999,11 +2005,11 @@ extern "win64" fn set_frame_interval(
     if micros > 0 {
         FRAME_MICROS.store(u64::from(micros), Ordering::Relaxed);
         let hz = frame_hz();
-        let kept = frame_micros(u64::from(micros), hz);
-        if kept < u64::from(micros) {
+        if let Some(kept) = shortened_frame_micros(u64::from(micros), hz) {
             eprintln!(
                 "[graphics] frame interval kept at {kept} us, not {micros} us: \
-                 {FRAME_HZ_SWITCH}={hz}, counted as FrameIntervalShortened"
+                 {FRAME_HZ_SWITCH}={hz}, each frame wait so shortened counts \
+                 FrameIntervalShortened"
             );
         }
     }
@@ -2610,22 +2616,24 @@ mod tests {
     #[test]
     fn the_frame_rate_switch_only_ever_shortens_the_titles_interval() {
         const TITLE: u64 = 33_333;
-        // Off: the title's interval.
-        assert_eq!(frame_micros(TITLE, 0), TITLE);
-        // Faster than the title: 1/N s.
-        assert_eq!(frame_micros(TITLE, 60), 16_666);
-        assert_eq!(frame_micros(TITLE, 31), 32_258);
-        // The title's own rate, which rounds to its interval: unchanged.
-        assert_eq!(frame_micros(TITLE, 30), TITLE);
-        // Slower than the title: never slows it down.
-        assert_eq!(frame_micros(TITLE, 1), TITLE);
-        assert_eq!(frame_micros(TITLE, 29), TITLE);
+        // Off: the title's interval, not shortened, so no hatch.
+        assert_eq!(shortened_frame_micros(TITLE, 0), None);
+        // Faster than the title: 1/N s, shortened.
+        assert_eq!(shortened_frame_micros(TITLE, 60), Some(16_666));
+        assert_eq!(shortened_frame_micros(TITLE, 31), Some(32_258));
+        // The title's own rate, which rounds to its interval: not shortened.
+        assert_eq!(shortened_frame_micros(TITLE, 30), None);
+        // Slower than the title: never slows it down, not shortened.
+        assert_eq!(shortened_frame_micros(TITLE, 1), None);
+        assert_eq!(shortened_frame_micros(TITLE, 29), None);
         // Past a million a second, and the largest rate: the floor, not 0.
-        assert_eq!(frame_micros(TITLE, MICROS_PER_SECOND), MIN_FRAME_MICROS);
-        assert_eq!(frame_micros(TITLE, MICROS_PER_SECOND + 1), MIN_FRAME_MICROS);
-        assert_eq!(frame_micros(TITLE, u64::MAX), MIN_FRAME_MICROS);
-        // An interval already below the floor is the title's, kept.
-        assert_eq!(frame_micros(0, u64::MAX), 0);
+        let floor = Some(MIN_FRAME_MICROS);
+        assert_eq!(shortened_frame_micros(TITLE, MICROS_PER_SECOND), floor);
+        assert_eq!(shortened_frame_micros(TITLE, MICROS_PER_SECOND + 1), floor);
+        assert_eq!(shortened_frame_micros(TITLE, u64::MAX), floor);
+        // An interval already at or below the floor is the title's, kept.
+        assert_eq!(shortened_frame_micros(MIN_FRAME_MICROS, u64::MAX), None);
+        assert_eq!(shortened_frame_micros(0, u64::MAX), None);
     }
 
     #[test]
