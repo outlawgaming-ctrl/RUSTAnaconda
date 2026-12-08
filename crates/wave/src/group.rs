@@ -51,10 +51,15 @@ impl Group {
     /// group from its first dword, and gives how each wave's run ended,
     /// as [`Wave64::run`] gives it: the instructions it ran, or why it
     /// stopped.
+    ///
+    /// The waves share the first wave's memory as they share the LDS:
+    /// each turn sees every write made before it, and each wave holds the
+    /// memory as the run left it.
     pub fn run(&mut self, program: &[u32], step_limit: u64) -> Vec<Result<u64, Error>> {
         let code = jump::Code::main(program);
         let mut runs: Vec<Resume> = self.waves.iter().map(|_| Resume::new(&code)).collect();
         let mut ended: Vec<Option<Result<u64, Error>>> = vec![None; self.waves.len()];
+        let mut memory = std::mem::take(&mut self.waves[0].memory);
         loop {
             let mut waiting = false;
             for ((wave, run), ended) in self.waves.iter_mut().zip(&mut runs).zip(&mut ended) {
@@ -62,7 +67,9 @@ impl Group {
                     continue;
                 }
                 wave.lds = Some(std::mem::take(&mut self.lds));
+                std::mem::swap(&mut wave.memory, &mut memory);
                 let turn = wave.run_to_barrier(&code, run, step_limit);
+                std::mem::swap(&mut wave.memory, &mut memory);
                 self.lds = wave.lds.take().expect("the group's LDS, kept by its wave");
                 match turn {
                     Ok(None) => waiting = true,
@@ -71,6 +78,9 @@ impl Group {
                 }
             }
             if !waiting {
+                for wave in &mut self.waves {
+                    wave.memory = memory.clone();
+                }
                 return ended.into_iter().flatten().collect();
             }
         }
@@ -231,6 +241,41 @@ mod tests {
             );
         }
         assert_eq!(stopping.waves[0].vgpr(1, 0), 1);
+    }
+
+    #[test]
+    fn a_wave_loads_what_the_other_stored_before_the_barrier() {
+        use crate::memory::{Memory, RAW_BOUNDED};
+        const DWORDS: u32 = 128;
+        let mut head = Wave64::new();
+        head.sgprs[..4].copy_from_slice(&[0, 0, DWORDS * 4, RAW_BOUNDED]);
+        head.memory = Memory {
+            base: 0,
+            dwords: vec![0; DWORDS as usize],
+        };
+        let program = program(&[
+            ADDRESS,
+            (
+                "buffer_store_dword v0, v1, s[0:3], 0 offen",
+                &[0xe0701000, 0x80000001],
+            ),
+            BARRIER,
+            PARTNER,
+            (
+                "buffer_load_dword v3, v2, s[0:3], 0 offen",
+                &[0xe0301000, 0x80000302],
+            ),
+            ENDPGM,
+        ]);
+        let mut group = Group::launch(&head, GROUP_SGPR, 0, 128, LDS_DWORDS);
+        assert_eq!(group.run(&program, STEP_LIMIT), [Ok(6), Ok(6)]);
+        for (w, wave) in group.waves.iter().enumerate() {
+            assert_eq!(wave.memory.dwords, (0..DWORDS).collect::<Vec<_>>());
+            for lane in 0..LANES {
+                let thread = 64 * w + lane;
+                assert_eq!(wave.vgpr(3, lane), (thread ^ 64) as u32, "thread {thread}");
+            }
+        }
     }
 
     #[test]
