@@ -61,7 +61,7 @@ use anaconda_memory::list::barrier::{
     GROUP_RECORDS_AT, LAYOUT_AT, RESOURCE_AT, SUBRESOURCES_AT, SYNC_AT, TEXTURE_BARRIER_BYTES,
     TEXTURE_GROUP,
 };
-use anaconda_memory::list::indirect::FirstStalings;
+use anaconda_memory::list::indirect::{FirstStalings, FirstUnknownWriters, WrittenCounts};
 use anaconda_memory::list::replay::{
     passed_log_mark, refuse_all, replay, ArgumentRead, Barrier, Bindings, Clear, ComputeDispatch,
     DepthStencilClear, Dispatch, Draw, Executed, FirstDispatches, FirstMeshIndirects, Frame, Host,
@@ -673,6 +673,8 @@ pub struct Replayer {
     list_splits: u64,
     /// How many times each buffer was logged as left stale.
     stalings_logged: FirstStalings,
+    /// The writers of unknown writes logged as staling every open buffer.
+    unknown_writers_logged: FirstUnknownWriters,
 }
 
 impl Replayer {
@@ -696,6 +698,7 @@ impl Replayer {
             empty_logged: BTreeSet::new(),
             list_splits: 0,
             stalings_logged: FirstStalings::default(),
+            unknown_writers_logged: FirstUnknownWriters::default(),
         })
     }
 
@@ -703,6 +706,12 @@ impl Replayer {
     /// region its list's draws read.
     pub fn list_splits(&self) -> u64 {
         self.list_splits
+    }
+
+    /// The indirect argument buffers replay follows and the refusals that
+    /// staled them, so far in the run ([`Stale::written_counts`]).
+    pub fn written_counts(&self) -> WrittenCounts {
+        self.stale.written_counts()
     }
 
     /// Replays `lists` in order into one host list and returns once the
@@ -730,6 +739,7 @@ impl Replayer {
             indirect_refused: &mut self.indirect_refused,
             empty_logged: &mut self.empty_logged,
             stalings_logged: &mut self.stalings_logged,
+            unknown_writers_logged: &mut self.unknown_writers_logged,
             submitted: None,
             unwaited: Vec::new(),
             splits: 0,
@@ -1119,6 +1129,9 @@ struct Recorder<'a> {
     /// How many times each buffer was logged as left stale, across the
     /// replayer's executes.
     stalings_logged: &'a mut FirstStalings,
+    /// The writers of unknown writes logged as staling every open buffer,
+    /// across the replayer's executes.
+    unknown_writers_logged: &'a mut FirstUnknownWriters,
     /// The fence value of the last list this execute submitted before its
     /// end ([`Recorder::submit_open`]).
     submitted: Option<u64>,
@@ -1490,6 +1503,16 @@ impl Host for Recorder<'_> {
     /// ([`log_staling`]).
     fn staled(&mut self, buffer: u64, program: Option<usize>, why: Option<Unresolved>) {
         log_staling(self.stalings_logged, buffer, program, why);
+    }
+
+    /// Logs each writer of unknown writes once, as staling every open
+    /// buffer, for its first writers ([`FirstUnknownWriters`]): one line,
+    /// not one per buffer (docs/shader-draw-form.md §12.4 step 20).
+    fn staled_every_open(&mut self, program: Option<usize>, why: Unresolved) {
+        if self.unknown_writers_logged.take(program, why) {
+            let program = program.map_or("none".to_string(), |p| p.to_string());
+            eprintln!("[graphics] replay: program {program} ({why:?}) stales every open buffer");
+        }
     }
 
     /// Takes the log slot the queue took for an indirect mesh dispatch

@@ -96,6 +96,14 @@ impl Ranges {
         self.widest = self.widest.max(bytes);
     }
 
+    /// How many it holds, and the widest ever held.
+    fn counts(&self) -> RangeCounts {
+        RangeCounts {
+            entries: self.widths.len(),
+            widest: self.widest,
+        }
+    }
+
     /// The first bytes of the ranges that the `bytes` at `base` overlap,
     /// lowest first: none when `bytes` is 0.
     fn overlapping(&self, base: u64, bytes: u64) -> impl Iterator<Item = u64> + '_ {
@@ -105,6 +113,38 @@ impl Ranges {
             .range(from..end)
             .filter(move |&(&at, &len)| bytes != 0 && base < at.saturating_add(len))
             .map(|(&at, _)| at)
+    }
+}
+
+/// How many ranges of one kind [`WriteTargets`] holds, and the widest
+/// ever held, in bytes: a lookup scans back that far.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RangeCounts {
+    /// Ranges held, one per first byte.
+    pub entries: usize,
+    /// The widest range ever held, in bytes.
+    pub widest: u64,
+}
+
+/// What [`WriteTargets`] holds, for the run's measure line
+/// (docs/shader-draw-form.md §12.4 step 20): read off its maps' lengths
+/// and running maxima, so reading it walks nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TargetCounts {
+    /// The writable views read from root tables.
+    pub writable_views: RangeCounts,
+    /// The buffers marked GPU-written.
+    pub gpu_written: RangeCounts,
+}
+
+impl fmt::Display for TargetCounts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [views, written] = [self.writable_views, self.gpu_written];
+        write!(
+            f,
+            "writable views {} widest {} bytes, GPU-written buffers {} widest {} bytes",
+            views.entries, views.widest, written.entries, written.widest
+        )
     }
 }
 
@@ -123,6 +163,15 @@ impl WriteTargets {
             mesh_arguments: Ranges::new(),
             writable_views: Ranges::new(),
             unserved_views: BTreeSet::new(),
+        }
+    }
+
+    /// How many writable views and GPU-written buffers it holds, and the
+    /// widest of each.
+    pub fn counts(&self) -> TargetCounts {
+        TargetCounts {
+            writable_views: self.writable_views.counts(),
+            gpu_written: self.gpu_written.counts(),
         }
     }
 
@@ -199,9 +248,9 @@ impl WriteTargets {
     /// GPU-written after; nothing logs that change. A copy's mark is kept: the copy landed out of order either way. Both
     /// kinds take three u32 counts, so one width serves them.
     pub fn seen_argument(&self, argument: Argument) -> Argument {
-        let unseen = !self.writable(argument.at, MESH_ARGUMENT_BYTES);
+        // Only a barrier's mark is tested: the lookup is skipped for the rest.
         match argument.writer {
-            Writer::Barrier if unseen => Argument {
+            Writer::Barrier if !self.writable(argument.at, MESH_ARGUMENT_BYTES) => Argument {
                 writer: Writer::Unseen,
                 ..argument
             },
@@ -275,7 +324,12 @@ impl ReadDescriptor {
     /// ([`BufferView::from_descriptor`]), or `None` for bytes the host did
     /// not write.
     fn recorded(&self) -> Option<BufferView> {
-        let bytes: Vec<u8> = self.raw.iter().flat_map(|d| d.to_le_bytes()).collect();
+        // On the stack: it is asked more than once for each descriptor of
+        // every dispatch whose tables are read.
+        let mut bytes = [0u8; DESCRIPTOR_BYTES];
+        for (dword, out) in self.raw.iter().zip(bytes.chunks_exact_mut(WORD_BYTES)) {
+            out.copy_from_slice(&dword.to_le_bytes());
+        }
         BufferView::from_descriptor(&bytes)
     }
 
@@ -647,6 +701,33 @@ mod tests {
     }
 
     #[test]
+    fn its_counts_are_the_entries_held_and_the_widest_ever() {
+        let mut targets = WriteTargets::default();
+        assert_eq!(targets.counts(), TargetCounts::default());
+        targets.add_gpu_written(0x1000, 0x100);
+        targets.add_gpu_written(0x2000, 0x40);
+        // Narrowed in place: still one entry, and the widest ever stays.
+        targets.add_gpu_written(0x1000, 0x10);
+        targets.writable_views.insert(0x3000, 0x20, true);
+        targets.add_mesh_arguments(0x4000, 0x1000);
+        let counts = TargetCounts {
+            writable_views: RangeCounts {
+                entries: 1,
+                widest: 0x20,
+            },
+            gpu_written: RangeCounts {
+                entries: 2,
+                widest: 0x100,
+            },
+        };
+        assert_eq!(targets.counts(), counts);
+        assert_eq!(
+            counts.to_string(),
+            "writable views 1 widest 32 bytes, GPU-written buffers 2 widest 256 bytes"
+        );
+    }
+
+    #[test]
     fn a_table_reads_its_first_descriptors_as_buffers_and_marks_candidates() {
         let mut targets = WriteTargets::default();
         targets.add_mesh_arguments(0xd659c4000, 0x400);
@@ -780,7 +861,10 @@ mod tests {
         let read = TableRead::of(0, 0xabc0, Some(&bytes), &targets, true);
         let descriptors = read.descriptors.as_ref().unwrap();
         assert_eq!(descriptors[0].writable_view(), None, "read-only");
-        assert!(descriptors[1].writable_view().is_some());
+        // The dwords read back in order: the record it was made from.
+        let writable = BufferView::from_descriptor(&record(0x20_0ff0, 4, true));
+        assert!(writable.is_some());
+        assert_eq!(descriptors[1].writable_view(), writable);
         assert_eq!(read.writes, Some(vec![0x20_0000]));
         // Not logged, its buffers are not checked, but its writes are named.
         let unlogged = TableRead::of(0, 0xabc0, Some(&bytes), &targets, false);
