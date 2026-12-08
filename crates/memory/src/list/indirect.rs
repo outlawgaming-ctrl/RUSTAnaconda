@@ -563,6 +563,7 @@ impl FirstUnknownWriters {
 
 #[cfg(test)]
 mod tests {
+    use super::super::fixtures::Steps;
     use super::*;
 
     /// The program and reason the tests' refusals are made under.
@@ -1053,23 +1054,6 @@ mod tests {
         whole.sort_unstable();
         whole.dedup();
         whole
-    }
-
-    /// A small linear congruential generator (Knuth's MMIX constants):
-    /// a fixed, repeatable sequence with no dependency.
-    struct Steps(u64);
-
-    impl Steps {
-        const MULTIPLIER: u64 = 6_364_136_223_846_793_005;
-        const INCREMENT: u64 = 1_442_695_040_888_963_407;
-
-        fn below(&mut self, bound: u64) -> u64 {
-            self.0 = self
-                .0
-                .wrapping_mul(Self::MULTIPLIER)
-                .wrapping_add(Self::INCREMENT);
-            (self.0 >> 33) % bound
-        }
     }
 
     #[test]
