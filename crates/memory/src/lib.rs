@@ -155,6 +155,9 @@ pub struct HostCounters {
     /// staled them ([`WrittenCounts`]); `None` when an execute held the
     /// replay.
     pub written: Option<WrittenCounts>,
+    /// The waits for the GPU to run each execute's host list; `None` when
+    /// an execute held the replay.
+    pub gpu_waits: Option<GpuWaits>,
     /// Entries queued for the compile workers now.
     pub compile_queue_depth: usize,
     /// The longest an entry waited, or has waited, in that queue.
@@ -162,6 +165,56 @@ pub struct HostCounters {
     /// The bytes the draw pipelines' keys hold; `None` when a pipeline was
     /// being made.
     pub key_bytes: Option<KeyBytes>,
+}
+
+/// The waits for the GPU to run the host lists of the title's executes
+/// (docs/shader-draw-form.md §9.6, §12.4): how many, their total and the
+/// longest, so a run says how much of the queue thread's time is the GPU's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuWaits {
+    /// Waits taken.
+    pub count: u64,
+    /// Their total time.
+    pub total: std::time::Duration,
+    /// The longest one.
+    pub longest: std::time::Duration,
+    /// Waits of [`SLOW_GPU_WAIT`] or more.
+    pub slow: u64,
+}
+
+/// A wait for the GPU this long or longer is logged with what its execute
+/// held (run 233's loading lists took 80 to 130 ms each).
+pub const SLOW_GPU_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The most slow waits logged in a run, so a slow loading phase does not
+/// flood the log.
+pub const SLOW_GPU_WAITS_LOGGED: u64 = 32;
+
+impl GpuWaits {
+    /// Counts one wait that took `waited`; true when it is slow and one of
+    /// the first [`SLOW_GPU_WAITS_LOGGED`] slow ones, so it is logged.
+    pub fn add(&mut self, waited: std::time::Duration) -> bool {
+        self.count += 1;
+        self.total += waited;
+        self.longest = self.longest.max(waited);
+        if waited < SLOW_GPU_WAIT {
+            return false;
+        }
+        self.slow += 1;
+        self.slow <= SLOW_GPU_WAITS_LOGGED
+    }
+}
+
+impl fmt::Display for GpuWaits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "GPU waits {} totalling {} ms, longest {} ms",
+            self.count,
+            self.total.as_millis(),
+            self.longest.as_millis()
+        )
+    }
 }
 
 /// The bytes of text the host draw pipelines' keys hold, their entries'
@@ -182,6 +235,10 @@ impl fmt::Display for HostCounters {
         match self.list_splits {
             Some(splits) => write!(f, "list splits {splits}, ")?,
             None => write!(f, "list splits busy, ")?,
+        }
+        match self.gpu_waits {
+            Some(waits) => write!(f, "{waits}, ")?,
+            None => write!(f, "GPU waits busy, ")?,
         }
         match self.written {
             Some(written) => write!(f, "{written}, ")?,
@@ -481,6 +538,12 @@ mod tests {
                 refused_unknown: 20,
                 refused_named: 5,
             }),
+            gpu_waits: Some(GpuWaits {
+                count: 2,
+                total: std::time::Duration::from_micros(130_900),
+                longest: std::time::Duration::from_micros(110_400),
+                slow: 2,
+            }),
             compile_queue_depth: 12,
             longest_compile_wait: std::time::Duration::from_millis(1500),
             key_bytes: Some(KeyBytes {
@@ -491,17 +554,43 @@ mod tests {
         };
         assert_eq!(
             counters.to_string(),
-            "list splits 4, buffers open 3 (most 9), refusals of unknown writes 20 of named \
+            "list splits 4, GPU waits 2 totalling 130 ms, longest 110 ms, buffers open 3 \
+             (most 9), refusals of unknown writes 20 of named \
              writes 5, compile queue 12 deep, longest compile wait 1500 ms, \
              key bytes compiled 100 made 60 aside 7"
         );
         counters.list_splits = None;
         counters.written = None;
+        counters.gpu_waits = None;
         counters.key_bytes = None;
         assert_eq!(
             counters.to_string(),
-            "list splits busy, buffers busy, compile queue 12 deep, longest compile wait \
+            "list splits busy, GPU waits busy, buffers busy, compile queue 12 deep, longest compile wait \
              1500 ms, key bytes busy"
+        );
+    }
+
+    #[test]
+    fn gpu_waits_keep_their_total_and_longest_and_log_the_first_slow_ones() {
+        let mut waits = GpuWaits::default();
+        let short = SLOW_GPU_WAIT - std::time::Duration::from_micros(1);
+        assert!(!waits.add(short), "under the bound: not logged");
+        assert!(waits.add(SLOW_GPU_WAIT), "at the bound: logged");
+        for _ in 1..SLOW_GPU_WAITS_LOGGED {
+            assert!(waits.add(SLOW_GPU_WAIT * 2));
+        }
+        assert!(!waits.add(SLOW_GPU_WAIT * 3), "past the cap: not logged");
+        assert_eq!(waits.count, SLOW_GPU_WAITS_LOGGED + 2);
+        assert_eq!(waits.slow, SLOW_GPU_WAITS_LOGGED + 1);
+        assert_eq!(waits.longest, SLOW_GPU_WAIT * 3);
+        let total = short + SLOW_GPU_WAIT * (2 * SLOW_GPU_WAITS_LOGGED as u32 + 2);
+        assert_eq!(waits.total, total);
+        assert_eq!(
+            waits.to_string(),
+            format!(
+                "GPU waits 34 totalling {} ms, longest 150 ms",
+                total.as_millis()
+            )
         );
     }
 

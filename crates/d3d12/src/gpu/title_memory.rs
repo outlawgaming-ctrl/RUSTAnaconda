@@ -541,10 +541,16 @@ impl GpuMemory for TitleHeaps {
             .as_ref()
             .map_or(Some(Default::default()), |replayer| {
                 if_free(replayer, |replayer| {
-                    (replayer.list_splits(), replayer.written_counts())
+                    (
+                        replayer.list_splits(),
+                        replayer.written_counts(),
+                        replayer.gpu_waits(),
+                    )
                 })
             });
-        let (list_splits, written) = (replay.map(|(s, _)| s), replay.map(|(_, w)| w));
+        let list_splits = replay.map(|(splits, ..)| splits);
+        let written = replay.map(|(_, written, _)| written);
+        let gpu_waits = replay.map(|(.., waits)| waits);
         let key_bytes = self
             .draws
             .as_ref()
@@ -555,6 +561,7 @@ impl GpuMemory for TitleHeaps {
         Some(HostCounters {
             list_splits,
             written,
+            gpu_waits,
             compile_queue_depth,
             longest_compile_wait,
             key_bytes,

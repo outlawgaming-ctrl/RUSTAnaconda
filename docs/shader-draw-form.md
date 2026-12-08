@@ -3123,3 +3123,14 @@ compute, and drawn from what the waves exported.
    Windows CI; and an `anaconda-measure` before/after run, which needs
    the game: every launch block, draws' and mesh passes' included, grew
    by the third region's three dwords.
+23. Built, cost only (after the profile of run 233; there is no step 22
+   on main yet, so this is numbered past it). What is made or refused
+   and every hatch count are unchanged.
+   - The wait for each execute's host list to run is timed
+     (`GpuWaits`): the `[measure] replay:` line adds `GPU waits N
+     totalling T ms, longest L ms` (`GPU waits busy` while an execute
+     holds the replay). A wait of `SLOW_GPU_WAIT` (50 ms) or more logs
+     what its execute made (`Executed::slow_wait_line`: draws,
+     dispatches, mesh draws, probed textures and list splits), for the
+     first `SLOW_GPU_WAITS_LOGGED` (32) of a run. The indirect flushes'
+     waits and the capture's read-back are not in the count.

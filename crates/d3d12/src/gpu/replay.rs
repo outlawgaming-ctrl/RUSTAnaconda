@@ -74,11 +74,13 @@ use anaconda_memory::list::{
     IndexBuffer, IndexFormat, Recording, Refusal, Topology, MESH_ARGUMENT_BYTES,
     RENDER_TARGETS_MAX, VIEWPORTS_MAX,
 };
+use anaconda_memory::GpuWaits;
 use anaconda_shader::{GROUP_VERTICES, GROUP_WAVES};
 use std::collections::{BTreeSet, HashSet};
 use std::mem::{offset_of, size_of, ManuallyDrop};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::{
@@ -679,6 +681,8 @@ pub struct Replayer {
     stalings_logged: FirstStalings,
     /// The writers of unknown writes logged as staling every open buffer.
     unknown_writers_logged: FirstUnknownWriters,
+    /// The waits for each execute's host list to run, so far in the run.
+    gpu_waits: GpuWaits,
 }
 
 impl Replayer {
@@ -703,7 +707,13 @@ impl Replayer {
             list_splits: 0,
             stalings_logged: FirstStalings::default(),
             unknown_writers_logged: FirstUnknownWriters::default(),
+            gpu_waits: GpuWaits::default(),
         })
+    }
+
+    /// The waits for each execute's host list to run, so far in the run.
+    pub fn gpu_waits(&self) -> GpuWaits {
+        self.gpu_waits
     }
 
     /// Host lists split so far in the run, so a dispatch could write a
@@ -785,11 +795,17 @@ impl Replayer {
             (Some(e), _) => Err(e),
             // No list open: nothing was made, or a flush submitted it all
             // and waited for it.
-            (None, None) => Ok(()),
-            (None, Some(_)) => self.submit(),
+            (None, None) => Ok(None),
+            (None, Some(_)) => self
+                .submit_list()
+                .and_then(|value| self.wait_timed(value))
+                .map(Some),
         };
         match result {
-            Ok(()) => {
+            Ok(waited) => {
+                if let Some(waited) = waited {
+                    self.count_wait(waited, &executed, probes.len(), splits);
+                }
                 probes.iter().for_each(log_texels);
                 // Read before `ran` frees them: a buffer a stopped dispatch
                 // wrote is stale for the next execute's reads.
@@ -932,12 +948,33 @@ impl Replayer {
         // SAFETY: the list is open; the texture and buffer outlive the
         // wait in `submit`, and the texture is in `state`.
         unsafe { record_copies(&list, texture, state, buffer, &[(footprint, None)]) };
-        self.submit()
+        let value = self.submit_list()?;
+        self.gpu.queue().timeline().wait(value, &mut self.event)
     }
 
-    /// Closes the list begun, submits it and blocks until the GPU has run
-    /// it.
-    fn submit(&mut self) -> Result<(), String> {
+    /// Blocks until the GPU reaches `value`, timed: how long it took.
+    // shortcut: blocks the title's execute until the GPU is done, so a
+    // signal made after it is true; let frames overlap (more
+    // REPLAY_SLOTS, the wait at the fence the title asks for) once
+    // frame time is measured (§9.6).
+    fn wait_timed(&mut self, value: u64) -> Result<Duration, String> {
+        let start = Instant::now();
+        self.gpu.queue().timeline().wait(value, &mut self.event)?;
+        Ok(start.elapsed())
+    }
+
+    /// Counts a wait of `waited` for the host list of `executed`, which
+    /// copied `probes` textures and was split `splits` times, and logs it
+    /// when it is one of the first slow ones.
+    fn count_wait(&mut self, waited: Duration, executed: &Executed, probes: usize, splits: u64) {
+        if self.gpu_waits.add(waited) {
+            let line = executed.slow_wait_line(waited, probes, splits);
+            eprintln!("[graphics] replay: {line}");
+        }
+    }
+
+    /// Closes the list begun and submits it: the fence value it signals.
+    fn submit_list(&mut self) -> Result<u64, String> {
         let list = self
             .commands
             .close()?
@@ -946,11 +983,7 @@ impl Replayer {
         let queue = self.gpu.queue();
         let value = queue.submit(vec![list])?.value;
         self.commands.submitted(value);
-        // shortcut: blocks the title's execute until the GPU is done, so a
-        // signal made after it is true; let frames overlap (more
-        // REPLAY_SLOTS, the wait at the fence the title asks for) once
-        // frame time is measured (§9.6).
-        queue.timeline().wait(value, &mut self.event)
+        Ok(value)
     }
 }
 
