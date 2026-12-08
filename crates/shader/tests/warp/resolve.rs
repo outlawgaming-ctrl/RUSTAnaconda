@@ -31,9 +31,10 @@ use crate::corpus::compute::{
 use crate::corpus::mesh::{self, FIRST_GROUP, GROUPS, MESH_GROUP};
 use crate::corpus::{PIXEL_SHAPE, STEP_LIMIT, VERTEX_FROM_SGPRS};
 use anaconda_d3d12::gpu::draw::DrawPipelines;
+use anaconda_d3d12::gpu::dxc;
 use anaconda_d3d12::gpu::title_memory::TitleHeaps;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
-use anaconda_harness::require_gpu;
+use anaconda_harness::{require_dxc, require_gpu};
 use anaconda_memory::list::barrier::{BufferEntry, ACCESS_UNORDERED_ACCESS};
 use anaconda_memory::list::indirect::{Argument, Writer};
 use anaconda_memory::list::replay::{Executed, Unresolved};
@@ -1202,6 +1203,8 @@ fn a_dispatch_of_an_entry_with_tables_in_buffers_writes_its_count() {
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
+    // Its tables in buffers compile only by DXC.
+    let _dxc = require_dxc!(dxc::loaded());
     let gpu = Arc::new(gpu);
     let title = Title::of(&gpu, far_counts(), BTreeSet::new(), |dwords| {
         dwords.fill(UNTOUCHED);
