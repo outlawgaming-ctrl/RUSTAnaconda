@@ -1219,8 +1219,9 @@ fn a_mesh_pipeline_raised_while_it_compiles_is_counted_wanted_until_made() {
 /// compiled already, a mesh description is refused as compiling while
 /// its waves' job runs, and once a draw finds that job over it is made
 /// with its waves' compute state, the graphics state the only create on
-/// the calling thread: the waves' one is made on the compile worker. On
-/// WARP.
+/// the calling thread: the waves' one is made on the compile worker. A
+/// raise to `MeshRefused` reaches the waves' job's mark: with the other
+/// entries done, only that mark can flag the description. On WARP.
 #[test]
 fn a_mesh_pipeline_is_refused_while_its_waves_are_made_aside() {
     let _turn = turn();
@@ -1239,6 +1240,16 @@ fn a_mesh_pipeline_is_refused_while_its_waves_are_made_aside() {
     });
     assert!(made.is_ok(), "no waves pipeline not made: {:?}", made.err());
     assert_eq!(calling(&draws), 1, "its graphics state");
+    draws.mesh_tiers();
+    // Starts the waves' job; its mark is looked up before any draw takes
+    // the job's answer.
+    draws.urgent_described(MESH, Tier::MeshRefused, &described);
+    let counts = draws.counts(&none, &none);
+    assert_eq!(
+        (counts.flagged, counts.started_by_mark),
+        (1, 1),
+        "the waves' mark raised"
+    );
     assert_eq!(
         draws.described(MESH, &described).map(|_| ()),
         Err(Unresolved::PipelineCompiling),

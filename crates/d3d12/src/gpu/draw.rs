@@ -1628,8 +1628,9 @@ impl DrawPipelines {
                         waited.as_millis()
                     );
                 }
-                Err(e) => eprintln!(
-                    "[graphics] description {description}: wanted mesh pipeline not made after {} ms: {e}",
+                // Why is the line above: the refusal's facts are long.
+                Err(_) => eprintln!(
+                    "[graphics] description {description}: wanted mesh pipeline not made after {} ms",
                     waited.as_millis()
                 ),
             }
@@ -1790,7 +1791,10 @@ impl DrawPipelines {
     /// never waits for the driver over it (§12.4 step 55); None while that
     /// job runs and not `wait`, with whether it is over added to
     /// `waiting`. A create on the calling thread is counted in
-    /// `calling_creates`.
+    /// `calling_creates`, timed without the compile; a compile refusal
+    /// counts none. The state is kept by text even when the graphics
+    /// create of the description that asked for it is refused: another
+    /// description may share the text, and the worker's time is spent.
     fn waves(
         &mut self,
         hlsl: &str,
@@ -1801,9 +1805,11 @@ impl DrawPipelines {
         let mut took = None;
         let device = &self.device;
         let mut in_line = || {
+            let code = compiled(hlsl, PROFILE, None);
+            let created = code.is_ok();
             let creating = Instant::now();
-            let state = waves_state(device, root, compiled(hlsl, PROFILE, None), None);
-            took = Some(creating.elapsed());
+            let state = waves_state(device, root, code, None);
+            took = created.then(|| creating.elapsed());
             state
         };
         if !self.waves.contains_key(hlsl) {

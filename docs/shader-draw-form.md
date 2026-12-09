@@ -5255,7 +5255,15 @@ compute, and drawn from what the waves exported.
     `PipelineCompiling` until the job is over; `urgent_described` still
     finds the job's mark, so the mesh tiers raise it. With `wait`
     (pipelines made at creation, or without `compile_aside`) it is made
-    in line and counted in `CallingCreates`. `Compile` is generic over
+    in line and counted in `CallingCreates`, timed without its compile;
+    a compile refusal counts no create. Known cost: the waves' job now
+    starts with the other entries, before the graphics create, so a
+    description whose graphics state the driver refuses still costs a
+    worker the waves' create (before, the refusal came first), and the
+    state stays kept by its text. It is kept, not dropped: another
+    description may share the text, and dropping it would make that one
+    pay the create again. The refused line prints the refusal's facts
+    once; the wanted line after it no longer repeats them. `Compile` is generic over
     its answer, and `Compile::answer` serves both entries and waves.
     Log line: `[graphics] mesh waves: compute state made in C ms from B
     bytes, on a compile worker` (or `in line`). The graphics state stays
@@ -5266,7 +5274,9 @@ compute, and drawn from what the waves exported.
     (with its vertex and pixel entries compiled, a mesh description
     refused `PipelineCompiling` while its waves' job runs, then made
     with waves, its graphics state the only calling-thread create; the
-    old path would count two) is compiled for Windows but not run here.
+    old path would count two; a raise to `MeshRefused` flags the
+    description through the waves' job's mark alone, with the tiers on)
+    is compiled for Windows but not run here.
     Not run in the game. What a run must show: no watchdog exception
     with `ANACONDA_MESH_TIERS=1`, `calling-thread creates` with 0 slow,
     and the final measure line with pipeline counts, not `pipelines
