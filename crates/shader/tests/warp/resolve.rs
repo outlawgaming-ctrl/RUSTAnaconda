@@ -1168,8 +1168,9 @@ fn an_urgent_mark_starts_a_compute_entry_and_flags_it() {
 /// `MeshRefused` while it compiles aside is counted wanted and waiting
 /// once, however often it is raised; once a draw of it finds it made it
 /// is counted made with its wait, and no longer waiting; a raise after
-/// that counts nothing. With `ANACONDA_MESH_TIERS` off (the default) the
-/// entries are stored as urgent and the wanted counters count the same. A raise
+/// that counts nothing. With the tiers off, as `DrawPipelines::new` leaves
+/// them (`ANACONDA_MESH_TIERS` unset), the entries are stored as urgent and
+/// the wanted counters count the same. A raise
 /// to `Urgent` alone counts nothing wanted. On WARP.
 #[test]
 fn a_mesh_pipeline_raised_while_it_compiles_is_counted_wanted_until_made() {
@@ -1182,8 +1183,8 @@ fn a_mesh_pipeline_raised_while_it_compiles_is_counted_wanted_until_made() {
     for tiers_on in [true, false] {
         let mut draws = DrawPipelines::new(gpu.device().clone());
         draws.compile_aside();
-        if !tiers_on {
-            draws.mesh_tiers_as_urgent();
+        if tiers_on {
+            draws.mesh_tiers();
         }
         let wanted = |draws: &DrawPipelines| {
             let counts = draws.counts(&none, &none);

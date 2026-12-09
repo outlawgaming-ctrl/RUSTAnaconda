@@ -4992,8 +4992,14 @@ compute, and drawn from what the waves exported.
     thread or where a compute entry or description is described. The
     two new tiers are opt-in: only `ANACONDA_MESH_TIERS=1` (performance
     switch, default off) keeps them above `Urgent`. Off, both are stored
-    as `Urgent`, the order before this step, so the default runs as
-    before. Why off: with it on, the title's own hang watchdog ended the
+    as `Urgent`: the old order as the compare switch
+    `ANACONDA_MESH_TIERS_AS_URGENT=1` gave it, which is not quite the
+    order before this step. A mesh dispatch refused while its pipeline
+    compiles still raises the pipeline's entries to `Urgent` (they stayed
+    at `Rest` before), and a program marked `Urgent` and later raised as
+    a `MeshStaler` is flagged twice. The off state is the default in
+    `DrawPipelines::new`, so any host that builds one gets it; the title
+    host turns the tiers on only under the switch. Why off: with it on, the title's own hang watchdog ended the
     run in every run so far, likely because the waves' compute pipeline
     of a mesh pipeline is made on the replay thread (in
     `DrawPipelines::finish`) and more mesh pipelines are made in a run; a
@@ -5052,5 +5058,7 @@ compute, and drawn from what the waves exported.
     in the next run. Not run on Windows CI, WARP or in the game. The
     turn to opt-in (`ANACONDA_MESH_TIERS`, which replaced the compare
     switch `ANACONDA_MESH_TIERS_AS_URGENT`) is compiled and unit tested
-    (default off, on with 1, a performance switch, its banner line); not
-    run on WARP or in the game.
+    (default off, on with 1, a performance switch, its banner line); the
+    WARP test above now takes its tiers-off pass from `DrawPipelines::new`
+    unchanged, so it also covers that default, but it is not run here.
+    Not run on WARP or in the game.

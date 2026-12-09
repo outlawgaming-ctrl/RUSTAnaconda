@@ -31,7 +31,8 @@ pub const DRAW_PROBE_SWITCH: &str = "ANACONDA_DRAW_PROBE";
 /// writes are not known.
 pub const UNKNOWN_STALES_ARGUMENTS_SWITCH: &str = "ANACONDA_UNKNOWN_STALES_ARGUMENTS";
 /// Switch turning on the compile queue's two mesh tiers of
-/// docs/shader-draw-form.md §12.4 step 51; off, they are stored as urgent.
+/// docs/shader-draw-form.md §12.4 step 51; off (the default), they are
+/// stored as urgent.
 pub const MESH_TIERS_SWITCH: &str = "ANACONDA_MESH_TIERS";
 
 /// How frames reach the window, from [`PRESENTER_SWITCH`].
@@ -133,8 +134,8 @@ pub struct Options {
     pub unknown_stales_arguments: bool,
     /// Whether the compile queue keeps its two mesh tiers of
     /// docs/shader-draw-form.md §12.4 step 51 above urgent, from
-    /// [`MESH_TIERS_SWITCH`]; off, they are stored as urgent, the order
-    /// before that step.
+    /// [`MESH_TIERS_SWITCH`]; off, they are stored as urgent, the old order
+    /// as the compare switch it replaced gave it.
     pub mesh_tiers: bool,
 }
 

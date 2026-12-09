@@ -114,8 +114,8 @@ impl Tier {
         Tier::Rest,
     ];
 
-    /// This tier as the order before step 51 had it: the two mesh tiers
-    /// are `Urgent` (unless `ANACONDA_MESH_TIERS` is on).
+    /// This tier with the two mesh tiers stored as `Urgent`, as they are
+    /// unless `ANACONDA_MESH_TIERS` is on.
     pub fn as_urgent(self) -> Tier {
         self.max(Tier::Urgent)
     }

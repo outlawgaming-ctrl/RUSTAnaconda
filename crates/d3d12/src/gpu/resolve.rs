@@ -488,11 +488,11 @@ impl DrawResolver {
         self.inner.lock().unwrap().refuse_unheld = true;
     }
 
-    /// Stores the two mesh tiers of the compile queue as urgent, the
-    /// order before docs/shader-draw-form.md §12.4 step 51: what runs
-    /// unless `ANACONDA_MESH_TIERS` is on.
-    pub fn mesh_tiers_as_urgent(&self) {
-        self.draws.lock().unwrap().mesh_tiers_as_urgent();
+    /// Keeps the compile queue's two mesh tiers of
+    /// docs/shader-draw-form.md §12.4 step 51 above urgent
+    /// (`ANACONDA_MESH_TIERS`); without this call both are stored as urgent.
+    pub fn mesh_tiers(&self) {
+        self.draws.lock().unwrap().mesh_tiers();
     }
 
     /// Probes the first made draw of each of the first `count` descriptions (`ANACONDA_DRAW_PROBE`):

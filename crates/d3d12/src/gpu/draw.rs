@@ -790,8 +790,9 @@ pub struct DrawPipelines {
     /// and the tier each was raised to, so a wide entry started after the
     /// mark gets that tier too.
     urgent_programs: HashMap<usize, Tier>,
-    /// Whether the two mesh tiers are stored as [`Tier::Urgent`], the
-    /// order before §12.4 step 51 (unless `ANACONDA_MESH_TIERS` is on).
+    /// Whether the two mesh tiers are stored as [`Tier::Urgent`]: true
+    /// (the default) unless [`mesh_tiers`](DrawPipelines::mesh_tiers)
+    /// turned them on (`ANACONDA_MESH_TIERS`, §12.4 step 51).
     tiers_as_urgent: bool,
     /// Each description raised to [`Tier::MeshRefused`] and not made or
     /// refused yet, with when it was first raised (step 51).
@@ -1014,7 +1015,7 @@ impl DrawPipelines {
             compute_urgent: Vec::new(),
             wide: HashMap::new(),
             urgent_programs: HashMap::new(),
-            tiers_as_urgent: false,
+            tiers_as_urgent: true,
             wanted_at: HashMap::new(),
             wanted: 0,
             wanted_made: StageTime::default(),
@@ -1062,14 +1063,13 @@ impl DrawPipelines {
         }
     }
 
-    /// Stores the two mesh tiers as [`Tier::Urgent`] from now, the order
-    /// before docs/shader-draw-form.md §12.4 step 51
-    /// (unless `ANACONDA_MESH_TIERS` is on). The wanted
-    /// mesh pipeline counters and lines stay on, so the old order's waits
-    /// show; the queue's wanted count reads 0, as no job is stored above
-    /// urgent.
-    pub fn mesh_tiers_as_urgent(&mut self) {
-        self.tiers_as_urgent = true;
+    /// Keeps the two mesh tiers of docs/shader-draw-form.md §12.4 step 51
+    /// above [`Tier::Urgent`] from now (`ANACONDA_MESH_TIERS`). Until
+    /// then both are stored as `Urgent`; the wanted mesh pipeline
+    /// counters and lines count either way, and the queue's wanted count
+    /// reads 0 while no job is stored above urgent.
+    pub fn mesh_tiers(&mut self) {
+        self.tiers_as_urgent = false;
     }
 
     /// `tier` as stored in a job's mark: urgent at most unless the tiers are on.
