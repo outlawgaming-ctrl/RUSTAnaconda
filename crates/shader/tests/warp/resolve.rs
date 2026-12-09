@@ -1215,6 +1215,51 @@ fn a_mesh_pipeline_raised_while_it_compiles_is_counted_wanted_until_made() {
     }
 }
 
+/// What this proves (§12.4 step 55): with its vertex and pixel entries
+/// compiled already, a mesh description is refused as compiling while
+/// its waves' job runs, and once a draw finds that job over it is made
+/// with its waves' compute state, the graphics state the only create on
+/// the calling thread: the waves' one is made on the compile worker. On
+/// WARP.
+#[test]
+fn a_mesh_pipeline_is_refused_while_its_waves_are_made_aside() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let described = mesh_described();
+    let mut draws = DrawPipelines::new(gpu.device().clone());
+    draws.compile_aside();
+    let none = HashSet::new();
+    let calling = |draws: &DrawPipelines| draws.counts(&none, &none).calling_creates.count;
+    // The same entries with no waves, made in line: only the waves are left.
+    let made = draws.make(&DrawPipeline {
+        mesh: None,
+        ..mesh_pipeline()
+    });
+    assert!(made.is_ok(), "no waves pipeline not made: {:?}", made.err());
+    assert_eq!(calling(&draws), 1, "its graphics state");
+    assert_eq!(
+        draws.described(MESH, &described).map(|_| ()),
+        Err(Unresolved::PipelineCompiling),
+        "the waves' job runs"
+    );
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let made = loop {
+        match draws.described(MESH, &described) {
+            Err(Unresolved::PipelineCompiling) if std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(5))
+            }
+            made => break made,
+        }
+    };
+    let Ok(pipeline) = made else {
+        panic!("mesh pipeline not made: {:?}", made.err());
+    };
+    assert!(pipeline.waves.is_some(), "made with its waves");
+    assert_eq!(calling(&draws), 2, "and its graphics state alone");
+}
+
 /// A list that binds compute program 0, with root table 0 at `table`
 /// when given, and dispatches `groups`.
 fn count_list(table: Option<u64>, groups: [u32; 3]) -> Recording {
