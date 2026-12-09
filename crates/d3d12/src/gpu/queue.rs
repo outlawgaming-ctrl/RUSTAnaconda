@@ -19,9 +19,11 @@
 use super::context::Health;
 use super::event::Event;
 use super::timeline::Timeline;
+use crate::watch::SLOW;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Instant;
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, D3D12_COMMAND_LIST_TYPE_DIRECT,
     D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAG_NONE,
@@ -198,6 +200,7 @@ fn run(
     value: u64,
 ) -> windows::core::Result<()> {
     let count = lists.len();
+    let started = Instant::now();
     // SAFETY: every list is closed and owned by this job; the queue is
     // live and only this thread submits to it.
     unsafe {
@@ -206,6 +209,15 @@ fn run(
         }
         lists.clear();
         queue.Signal(timeline.fence(), value)?;
+    }
+    // The hang watch times a submission from here on: a submit that blocked
+    // is said apart (docs/shader-draw-form.md §12.4 step 63).
+    let took = started.elapsed();
+    if took >= SLOW {
+        eprintln!(
+            "d3d12: submitting fence value {value} took {} ms",
+            took.as_millis()
+        );
     }
     // A failed note only loses this submission's hang-watch timing.
     if let Err(e) = timeline.signalled(value, count) {

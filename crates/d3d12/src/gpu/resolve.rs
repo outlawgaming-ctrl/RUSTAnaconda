@@ -1423,6 +1423,26 @@ struct Pending {
     /// What it runs, for the lines that name a failed list's last pieces
     /// ([`Resolve::pending_lines`], §12.4 step 61).
     work: PieceWork,
+    /// A draw's or mesh draw's render targets; `None` for a dispatch.
+    targets: Option<usize>,
+    /// Whether it is the first made draw of its description (§12.4 step
+    /// 63).
+    first_made: bool,
+}
+
+/// What a failed list's piece line names `piece` by: its description or
+/// program, a draw's targets, and whether it is its description's first
+/// made draw (docs/shader-draw-form.md §12.4 step 63).
+fn piece_name(piece: &Pending) -> String {
+    let first = if piece.first_made {
+        ", first made draw"
+    } else {
+        ""
+    };
+    match piece.targets {
+        Some(targets) => format!("{}, {targets} targets{first}", piece.what),
+        None => piece.what.to_string(),
+    }
 }
 
 /// What a made dispatch's stop piece says of loads it was not given
@@ -2141,6 +2161,8 @@ impl Resolve for DrawResolver {
                     false => Vec::new(),
                 },
             }),
+            targets: None,
+            first_made: false,
         });
         let stops = inner.stops.address + stops_at;
         // Once a program, at its first made dispatch that found a heap
@@ -2307,10 +2329,18 @@ impl Resolve for DrawResolver {
         std::mem::take(&mut self.inner.lock().unwrap().learned_unreported)
     }
 
-    fn pending_lines(&self, last: usize) -> Vec<String> {
+    fn pending_lines(&self, last: usize, ran: usize) -> Vec<String> {
         let inner = self.inner.lock().unwrap();
-        let pieces: Vec<_> = inner.pending.iter().map(|p| (p.what, p.work)).collect();
-        last_piece_lines(&pieces, last)
+        let pieces: Vec<_> = inner
+            .pending
+            .iter()
+            .map(|p| (piece_name(p), p.work))
+            .collect();
+        last_piece_lines(&pieces, last, ran)
+    }
+
+    fn pending_count(&self) -> usize {
+        self.inner.lock().unwrap().pending.len()
     }
 
     fn ran(&self) -> StopsRead {
@@ -2667,7 +2697,8 @@ impl DrawResolver {
             .stops
             .write(&vec![0; slots])
             .ok_or_else(|| inner.arguments_refused(subject, ArgumentsRefusal::StopsRing))?;
-        if inner.logged.insert(made) {
+        let first_made = inner.logged.insert(made);
+        if first_made {
             let what = match work {
                 Work::Draw(drawn) => draw_work(drawn),
                 Work::Mesh(mesh) => mesh_work(mesh),
@@ -2694,6 +2725,8 @@ impl DrawResolver {
             stop_slots: facts.stop_slots,
             stop_names: facts.stop_names.clone(),
             report: None,
+            targets: Some(draw.targets.len()),
+            first_made,
         });
         if inner.probes_left != 0 {
             inner.last_image = image.map(|(words, _, written)| (image_base(words), written));
@@ -2815,6 +2848,8 @@ mod tests {
                 vec!["d".to_string()],
             ]),
             report: None,
+            targets: Some(3),
+            first_made: true,
         };
         assert_eq!(
             pending.reached(&[0, 5, 1, 0, 2, 9]),
@@ -2837,6 +2872,8 @@ mod tests {
             stop_slots: [3, 0, 0],
             stop_names: Arc::new([vec!["a".to_string(), "b".to_string()], Vec::new()]),
             report: None,
+            targets: None,
+            first_made: false,
         };
         assert_eq!(
             dispatch.reached(&[0, 4, 2]),
@@ -2848,5 +2885,16 @@ mod tests {
                 ),
             ]
         );
+        // A failed list's piece names a draw's targets and first make.
+        assert_eq!(
+            piece_name(&pending),
+            "description 7, 3 targets, first made draw"
+        );
+        let again = Pending {
+            first_made: false,
+            ..pending
+        };
+        assert_eq!(piece_name(&again), "description 7, 3 targets");
+        assert_eq!(piece_name(&dispatch), "compute program 3");
     }
 }

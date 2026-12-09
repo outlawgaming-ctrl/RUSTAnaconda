@@ -323,13 +323,23 @@ pub trait Resolve: Send + Sync {
         0
     }
 
-    /// The last `last` draws and dispatches made since the last
+    /// At most `last` of the draws and dispatches made since the last
     /// [`Resolve::ran`], in list order, a line each naming it and what it
     /// runs: said when the device is lost on the list that holds them
-    /// (docs/shader-draw-form.md §12.4 step 61). By default none.
-    fn pending_lines(&self, last: usize) -> Vec<String> {
-        let _ = last;
+    /// (docs/shader-draw-form.md §12.4 step 61). The first `ran` of them
+    /// were waited for; the others are named first
+    /// (`last_piece_lines`, §12.4 step 63). By default none.
+    fn pending_lines(&self, last: usize, ran: usize) -> Vec<String> {
+        let _ = (last, ran);
         Vec::new()
+    }
+
+    /// How many draws and dispatches were made since the last
+    /// [`Resolve::ran`]: noted after a wait inside an execute, so a failed
+    /// list's lines say which of them ran (§12.4 step 63). By default
+    /// none.
+    fn pending_count(&self) -> usize {
+        0
     }
 
     /// Whether a wave of the made dispatch whose `stops` buffer is at
@@ -417,8 +427,12 @@ impl<R: Resolve + ?Sized> Resolve for Arc<R> {
         (**self).learned_from_stop()
     }
 
-    fn pending_lines(&self, last: usize) -> Vec<String> {
-        (**self).pending_lines(last)
+    fn pending_lines(&self, last: usize, ran: usize) -> Vec<String> {
+        (**self).pending_lines(last, ran)
+    }
+
+    fn pending_count(&self) -> usize {
+        (**self).pending_count()
     }
 
     fn stopped(&self, stops: u64) -> bool {
@@ -874,6 +888,9 @@ struct Pending {
     executed: Executed,
     /// Lists the execute split.
     splits: u64,
+    /// Its made pieces a wait inside it showed to have run
+    /// ([`Resolve::pending_count`]).
+    ran: usize,
 }
 
 impl Replayer {
@@ -997,6 +1014,7 @@ impl Replayer {
             urgent: &mut self.urgent,
             submitted: None,
             unwaited: Vec::new(),
+            ran: 0,
             splits: 0,
             slots_passed_over: 0,
             heap_records: HeapRecordCounts::default(),
@@ -1010,11 +1028,14 @@ impl Replayer {
             failed,
             probes,
             unwaited,
+            ran,
             splits,
             slots_passed_over,
             heap_records,
             ..
         } = recorder;
+        // A failure the recorder saw is logged with its pieces already.
+        let seen_inside = failed.is_some();
         self.list_splits += splits;
         self.log_new(&executed);
         self.indirect_empty.0 += executed.indirect_empty;
@@ -1089,6 +1110,7 @@ impl Replayer {
                     unwaited,
                     executed,
                     splits,
+                    ran,
                 });
                 if value.is_none() {
                     // Nothing in flight: settled now, as before.
@@ -1109,6 +1131,7 @@ impl Replayer {
             Err(e) => {
                 eprintln!("[graphics] replay: {e}; nothing more is replayed in this run");
                 self.log_failed_list(&executed, probes.len(), splits, None);
+                log_pieces_at_end(seen_inside, &*self.resolve, ran);
                 // The GPU may still write them, as `read_back` leaks its buffer.
                 std::mem::forget(probes);
                 self.failed = Some((e, kept));
@@ -1135,6 +1158,7 @@ impl Replayer {
             unwaited,
             executed,
             splits,
+            ran,
         }) = self.pending.take()
         else {
             return;
@@ -1147,6 +1171,7 @@ impl Replayer {
                     eprintln!("[graphics] replay: {e}; nothing more is replayed in this run");
                     let waited = Some(started.elapsed());
                     self.log_failed_list(&executed, probes.len(), splits, waited);
+                    log_failed_pieces(&*self.resolve, ran);
                     // The GPU may still write them, as `read_back` leaks its buffer.
                     std::mem::forget(probes);
                     self.failed = Some((e, kept));
@@ -1316,12 +1341,11 @@ impl Replayer {
         }
     }
 
-    /// Logs what the host list of `executed` that failed held, which
-    /// copied `probes` textures and was split `splits` times, with how long
-    /// its wait ran before it failed when one did, and names its last made
-    /// draws and dispatches (docs/shader-draw-form.md §12.4 step 61): the
-    /// work the GPU was likely running when the device was lost. Called
-    /// before [`Resolve::ran`] frees them.
+    /// Logs what the execute of `executed`, whose host list failed, held,
+    /// which copied `probes` textures and was split `splits` times, with
+    /// how long its wait ran before it failed when one did
+    /// (docs/shader-draw-form.md §12.4 step 61). Its pieces are logged by
+    /// [`log_failed_pieces`].
     fn log_failed_list(
         &self,
         executed: &Executed,
@@ -1336,9 +1360,6 @@ impl Replayer {
             "[graphics] replay: the list that failed {}{waited}",
             executed.held_line(probes, splits)
         );
-        for line in self.resolve.pending_lines(HANG_PIECES_LOGGED) {
-            eprintln!("[graphics] replay: the list that failed: {line}");
-        }
     }
 
     /// Closes the list begun and submits it: the fence value it signals.
@@ -1371,6 +1392,35 @@ impl Drop for Replayer {
             eprintln!("[graphics] replay: on release: {e}");
             std::mem::forget(kept);
         }
+    }
+}
+
+/// Names the made draws and dispatches of the list that failed, the
+/// first `ran` of which a wait showed to have run: the work the GPU was
+/// likely running when the device was lost (docs/shader-draw-form.md
+/// §12.4 steps 61 and 63). Called before [`Resolve::ran`] frees them.
+fn log_failed_pieces(resolve: &dyn Resolve, ran: usize) {
+    for line in resolve.pending_lines(HANG_PIECES_LOGGED, ran) {
+        eprintln!("[graphics] replay: the list that failed: {line}");
+    }
+}
+
+/// Keeps the host failure `e`, seen inside an execute, in `failed` and
+/// logs it with the pieces of the list it was seen on: only the first, so
+/// a failure is logged once (docs/shader-draw-form.md §12.4 step 63).
+fn note_failure(failed: &mut Option<String>, e: String, resolve: &dyn Resolve, ran: usize) {
+    if failed.is_none() {
+        eprintln!("[graphics] replay: {e}, seen inside an execute");
+        log_failed_pieces(resolve, ran);
+        *failed = Some(e);
+    }
+}
+
+/// Logs the pieces of a list that failed at the execute's end, unless
+/// [`note_failure`] logged them where the failure was seen.
+fn log_pieces_at_end(seen_inside: bool, resolve: &dyn Resolve, ran: usize) {
+    if !seen_inside {
+        log_failed_pieces(resolve, ran);
     }
 }
 
@@ -1563,6 +1613,9 @@ struct Recorder<'a> {
     /// order: a fresh indirect argument is read only after a flush, which
     /// reads whether each stopped.
     unwaited: Vec<u64>,
+    /// Made pieces a wait in this execute showed to have run
+    /// ([`Resolve::pending_count`] after it).
+    ran: usize,
     /// Lists this execute split ([`Recorder::split_before_writing`]).
     splits: u64,
     /// Named slots this execute's made dispatches passed over in no held
@@ -1594,10 +1647,7 @@ impl Recorder<'_> {
         if self.list.is_none() {
             match self.commands.begin(self.gpu.queue().timeline()) {
                 Ok(list) => self.list = Some(list.clone()),
-                Err(e) => {
-                    self.failed = Some(e);
-                    return Err(Unresolved::Host);
-                }
+                Err(e) => return Err(self.fail(e)),
             }
         }
         self.list.clone().ok_or(Unresolved::Host)
@@ -1635,11 +1685,20 @@ impl Recorder<'_> {
         }
         if let Some(value) = self.submitted {
             if let Err(e) = self.gpu.queue().timeline().wait(value, self.event) {
-                self.failed = Some(e);
-                return Err(Unresolved::Host);
+                return Err(self.fail(e));
             }
+            self.ran = self.resolve.pending_count();
         }
         Ok(())
+    }
+
+    /// Ends the replay at the host failure `e`, seen inside the execute:
+    /// logged where it is seen, once, with the pieces of the list it was
+    /// seen on (docs/shader-draw-form.md §12.4 step 63). The execute's end
+    /// then says only what the whole execute held.
+    fn fail(&mut self, e: String) -> Unresolved {
+        note_failure(&mut self.failed, e, self.resolve, self.ran);
+        Unresolved::Host
     }
 
     /// Whether a wave of each dispatch made since the last wait stopped, in
@@ -1674,10 +1733,7 @@ impl Recorder<'_> {
                 self.submitted = Some(submitted.value);
                 Ok(())
             }
-            Err(e) => {
-                self.failed = Some(e);
-                Err(Unresolved::Host)
-            }
+            Err(e) => Err(self.fail(e)),
         }
     }
 
@@ -2481,7 +2537,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    use super::{reads_in, Resolve};
+    use super::{log_pieces_at_end, note_failure, reads_in, Resolve};
     use crate::compile_queue::Tier;
 
     /// A resolver that keeps the last program and description marked
@@ -2521,6 +2577,41 @@ mod tests {
             [Some(Tier::Urgent), Some(Tier::MeshRefused)],
             "each tier reaches the resolver"
         );
+    }
+
+    /// A resolver that counts the times its pending pieces are asked for.
+    #[derive(Default)]
+    struct Pieces {
+        asked: AtomicUsize,
+    }
+
+    impl Resolve for Pieces {
+        fn pending_lines(&self, _last: usize, _ran: usize) -> Vec<String> {
+            self.asked.fetch_add(1, Ordering::Relaxed);
+            Vec::new()
+        }
+    }
+
+    /// A failed wait inside an execute logs the pieces where it is seen,
+    /// once, and the execute's end does not repeat them (§12.4 step 63).
+    #[test]
+    fn a_failure_seen_inside_logs_its_pieces_once() {
+        let pieces = Pieces::default();
+        let mut failed = None;
+        note_failure(&mut failed, "first".into(), &pieces, 0);
+        note_failure(&mut failed, "second".into(), &pieces, 0);
+        assert_eq!(failed.as_deref(), Some("first"), "the first is kept");
+        log_pieces_at_end(failed.is_some(), &pieces, 0);
+        assert_eq!(pieces.asked.load(Ordering::Relaxed), 1);
+    }
+
+    /// A failure at the execute's own submit was not seen inside, so the
+    /// end logs its pieces.
+    #[test]
+    fn a_failure_at_the_end_logs_its_pieces() {
+        let pieces = Pieces::default();
+        log_pieces_at_end(false, &pieces, 0);
+        assert_eq!(pieces.asked.load(Ordering::Relaxed), 1);
     }
 
     #[test]

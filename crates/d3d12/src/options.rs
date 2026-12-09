@@ -12,6 +12,8 @@ pub const PRESENTER_SWITCH: &str = "ANACONDA_PRESENTER";
 pub const SYNC_SWITCH: &str = "ANACONDA_D3D12_SYNC";
 /// Switch turning on the debug layer and DRED.
 pub const DEBUG_SWITCH: &str = "ANACONDA_D3D12_DEBUG";
+/// Switch turning on DRED alone, without the debug layer.
+pub const DRED_SWITCH: &str = "ANACONDA_D3D12_DRED";
 /// Switch choosing when the title's GPU-visible commits are opened.
 pub const TITLE_MEMORY_SWITCH: &str = "ANACONDA_TITLE_MEMORY_OPEN";
 /// Switch making host draw pipelines as the title makes graphics pipelines.
@@ -120,6 +122,9 @@ pub struct Options {
     pub sync: SyncMode,
     /// The D3D12 debug layer and DRED, from [`DEBUG_SWITCH`].
     pub debug: bool,
+    /// DRED without the debug layer, from [`DRED_SWITCH`]
+    /// (docs/shader-draw-form.md §12.4 step 63).
+    pub dred: bool,
     /// When the title's GPU-visible commits are opened.
     pub title_memory: Opening,
     /// Whether host draw pipelines are made, from [`DRAW_PIPELINES_SWITCH`].
@@ -184,6 +189,7 @@ impl Options {
             presenter,
             sync,
             debug: switches.flag(DEBUG_SWITCH),
+            dred: switches.flag(DRED_SWITCH),
             title_memory,
             draw_pipelines: switches.flag(DRAW_PIPELINES_SWITCH),
             draw_replay: switches.flag(DRAW_REPLAY_SWITCH),
@@ -277,6 +283,7 @@ mod tests {
                 presenter: PresenterChoice::D3d12,
                 sync: SyncMode::Vsync,
                 debug: false,
+                dred: false,
                 title_memory: Opening::FirstUse,
                 draw_pipelines: false,
                 draw_replay: false,
@@ -300,6 +307,7 @@ mod tests {
             (PRESENTER_SWITCH, "cpu"),
             (SYNC_SWITCH, "tearing"),
             (DEBUG_SWITCH, "1"),
+            (DRED_SWITCH, "1"),
             (TITLE_MEMORY_SWITCH, "commit"),
             (DRAW_PIPELINES_SWITCH, "1"),
             (DRAW_REPLAY_SWITCH, "1"),
@@ -320,6 +328,7 @@ mod tests {
                 presenter: PresenterChoice::Cpu,
                 sync: SyncMode::Tearing,
                 debug: true,
+                dred: true,
                 title_memory: Opening::AtCommit,
                 draw_pipelines: true,
                 draw_replay: true,

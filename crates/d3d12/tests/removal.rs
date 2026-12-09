@@ -13,6 +13,12 @@ use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::ID3D12Device5;
 
 fn warp() -> Result<Arc<GpuContext>, String> {
+    // DRED without the debug layer, so the removal below reads its output
+    // (docs/shader-draw-form.md §12.4 step 63); WARP's lines are not
+    // promised, so only that the read does not crash is checked.
+    if let Err(e) = anaconda_d3d12::enable_dred() {
+        eprintln!("running without DRED: {e}");
+    }
     let adapter = Adapter::enumerate(AdapterKind::Warp, false)?;
     GpuContext::new(&adapter).map(Arc::new)
 }

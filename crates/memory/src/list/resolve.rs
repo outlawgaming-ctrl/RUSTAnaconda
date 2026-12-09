@@ -1744,15 +1744,34 @@ impl fmt::Display for PieceWork {
 /// work most likely in flight when the device was lost.
 pub const HANG_PIECES_LOGGED: usize = 16;
 
-/// One line for each of the last `last` of a list's made `pieces`, in list
-/// order, each what it is named by (a description or compute program) and
-/// what it runs: "piece K of M: WHAT: WORK", K counted from 1.
-pub fn last_piece_lines<W: fmt::Display>(pieces: &[(W, PieceWork)], last: usize) -> Vec<String> {
+/// One line for each of at most `last` of a list's made `pieces`, in
+/// list order, each what it is named by (a description or compute
+/// program) and what it runs: "piece K of M, MARK: WHAT: WORK", K counted
+/// from 1. The first `ran` pieces were shown to have run (a wait for them
+/// returned) and are marked "ran"; the others "not shown to have run".
+/// Every piece not shown to have run is named first, as the budget allows
+/// from the first of them: the GPU stopped in one of them
+/// (docs/shader-draw-form.md §12.4 step 63). Pieces that ran fill the
+/// rest of the budget, the last of them.
+pub fn last_piece_lines<W: fmt::Display>(
+    pieces: &[(W, PieceWork)],
+    last: usize,
+    ran: usize,
+) -> Vec<String> {
     let of = pieces.len();
-    let first = of.saturating_sub(last);
-    (first + 1..)
-        .zip(&pieces[first..])
-        .map(|(k, (what, work))| format!("piece {k} of {of}: {what}: {work}"))
+    let ran = ran.min(of);
+    let first = of.saturating_sub(last).min(ran);
+    let end = (first + last).min(of);
+    (first..end)
+        .map(|k| {
+            let (what, work) = &pieces[k];
+            let mark = if k < ran {
+                "ran"
+            } else {
+                "not shown to have run"
+            };
+            format!("piece {} of {of}, {mark}: {what}: {work}", k + 1)
+        })
         .collect()
 }
 
@@ -2266,21 +2285,44 @@ mod tests {
                 },
             ),
         ];
+        let none_ran = "not shown to have run";
         assert_eq!(
-            last_piece_lines(&pieces, 2),
+            last_piece_lines(&pieces, 2, 0),
             [
-                "piece 2 of 3: description 4: mesh groups 130 in 3 passes",
-                "piece 3 of 3: compute program 5: groups 9 in 1 passes",
-            ]
+                format!("piece 1 of 3, {none_ran}: description 3: draw of 6 vertices, 2 instances"),
+                format!("piece 2 of 3, {none_ran}: description 4: mesh groups 130 in 3 passes"),
+            ],
+            "more pieces not shown to have run than the budget: the first of them"
         );
-        let all = last_piece_lines(&pieces, HANG_PIECES_LOGGED);
+        assert_eq!(
+            last_piece_lines(&pieces, 2, 3),
+            [
+                "piece 2 of 3, ran: description 4: mesh groups 130 in 3 passes",
+                "piece 3 of 3, ran: compute program 5: groups 9 in 1 passes",
+            ],
+            "all ran: the last of them"
+        );
+        assert_eq!(
+            last_piece_lines(&pieces, 2, 2),
+            [
+                "piece 2 of 3, ran: description 4: mesh groups 130 in 3 passes".to_string(),
+                format!("piece 3 of 3, {none_ran}: compute program 5: groups 9 in 1 passes"),
+            ],
+            "a split in the middle: every piece not run, then the last that ran"
+        );
+        assert_eq!(
+            last_piece_lines(&pieces, 2, 1)[0],
+            format!("piece 2 of 3, {none_ran}: description 4: mesh groups 130 in 3 passes"),
+        );
+        let all = last_piece_lines(&pieces, HANG_PIECES_LOGGED, 1);
         assert_eq!(all.len(), 3);
         assert_eq!(
             all[0],
-            "piece 1 of 3: description 3: draw of 6 vertices, 2 instances"
+            "piece 1 of 3, ran: description 3: draw of 6 vertices, 2 instances"
         );
-        assert!(last_piece_lines(&pieces, 0).is_empty());
-        assert!(last_piece_lines::<&str>(&[], HANG_PIECES_LOGGED).is_empty());
+        assert_eq!(last_piece_lines(&pieces, HANG_PIECES_LOGGED, 9).len(), 3);
+        assert!(last_piece_lines(&pieces, 0, 1).is_empty());
+        assert!(last_piece_lines::<&str>(&[], HANG_PIECES_LOGGED, 0).is_empty());
     }
 
     #[test]
