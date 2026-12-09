@@ -1,0 +1,556 @@
+//! The queue's page mappings, queue slot 31 (docs/shader-draw-form.md
+//! §12.4 step 58): the title maps title GPU ranges to pages of a range
+//! the device registered (device slot 74).
+//!
+//! What logged calls show, as `method` logs the words: word 0 (low
+//! dword) is the batch count, word 1 points at the batches, word 2 is the
+//! registered range's address and word 3 (low dword) its page count;
+//! word 4 (low dword) was 0 in every call, meaning not known. A batch is
+//! 24 bytes: a 64 KiB aligned title GPU address, a range count (the
+//! dword after it padding) and a pointer to that many 12-byte range
+//! records. What a record's three dwords mean is not known, so nothing is
+//! mapped: every call is read, checked, logged and refused by a named
+//! reason, its answer still `unserved`'s. Each call counts
+//! `Hatch::PageMappingNotServed`. Step 58b maps once a run's lines show
+//! the record's layout.
+
+use super::list;
+use super::trace;
+use crate::physical::{self, PAGE};
+use anaconda_measure::{Hatch, HatchTally};
+use anaconda_memory::list::{u32_at, u64_at};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Mutex, PoisonError};
+
+/// The queue's page-mapping method.
+pub(super) const QUEUE_PAGE_MAPPINGS: usize = 31;
+
+/// A batch: title GPU address, range count (and a padding dword), and
+/// the pointer to its range records.
+const BATCH_BYTES: usize = 24;
+const BATCH_ADDRESS_AT: usize = 0;
+const BATCH_RANGE_COUNT_AT: usize = 8;
+const BATCH_RANGES_AT: usize = 16;
+
+/// A range record: three dwords whose roles are not known yet.
+const RANGE_BYTES: usize = 12;
+const RANGE_WORDS: usize = RANGE_BYTES / 4;
+
+/// The most batches a call, and ranges a batch, that are read: well above
+/// any count a logged call passed, so only a misread call meets them, and
+/// a call copies at most 256 * 24 bytes of batches and 256 * 256 * 12 of
+/// records.
+const BATCHES_MAX: u32 = 256;
+const RANGES_MAX: u32 = 256;
+
+/// The calls whose batches and ranges are printed, and how many of each a
+/// call and a batch: the rest are counted only.
+const CALLS_LOGGED: u64 = 16;
+const BATCHES_LOGGED: usize = 8;
+const RANGES_LOGGED: usize = 16;
+
+/// The words a queue method is passed after `this`.
+type Words = [usize; trace::ARGS];
+
+/// A call's arguments; the u32 ones are their words' low dwords (a high
+/// half was leftover stack in a logged call).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Call {
+    batches: u32,
+    at: u64,
+    pool: u64,
+    pool_pages: u32,
+    fifth: u32,
+}
+
+impl Call {
+    fn from_words(words: Words) -> Call {
+        Call {
+            batches: words[0] as u32,
+            at: words[1] as u64,
+            pool: words[2] as u64,
+            pool_pages: words[3] as u32,
+            fifth: words[4] as u32,
+        }
+    }
+}
+
+/// One batch: a title GPU address and its range records.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Batch {
+    address: u64,
+    count: u32,
+    at: u64,
+    ranges: Vec<[u32; RANGE_WORDS]>,
+}
+
+impl Batch {
+    /// The batch in `bytes` (one [`BATCH_BYTES`] record), its ranges not
+    /// read yet.
+    fn from_bytes(bytes: &[u8]) -> Batch {
+        Batch {
+            address: u64_at(bytes, BATCH_ADDRESS_AT),
+            count: u32_at(bytes, BATCH_RANGE_COUNT_AT),
+            at: u64_at(bytes, BATCH_RANGES_AT),
+            ranges: Vec::new(),
+        }
+    }
+}
+
+/// Why a call was not served: the first check it failed, or, for a call
+/// that passed them all, that the record layout is not known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Refusal {
+    NoBatches,
+    TooManyBatches,
+    BatchesUnreadable,
+    AddressUnaligned,
+    NoRanges,
+    TooManyRanges,
+    RangesUnreadable,
+    PoolNotRegistered,
+    FifthWordNotZero,
+    RangeLayoutNotKnown,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Refusal::NoBatches => "no batches",
+            Refusal::TooManyBatches => "more batches than are read",
+            Refusal::BatchesUnreadable => "the batches are not readable",
+            Refusal::AddressUnaligned => "a batch's address is not 64 KiB aligned",
+            Refusal::NoRanges => "a batch has no ranges",
+            Refusal::TooManyRanges => "a batch has more ranges than are read",
+            Refusal::RangesUnreadable => "a batch's ranges are not readable",
+            Refusal::PoolNotRegistered => "the pool is not a registered range",
+            Refusal::FifthWordNotZero => "the fifth word is not 0",
+            Refusal::RangeLayoutNotKnown => "the range layout is not known",
+        })
+    }
+}
+
+/// The call's batches, each with its records, when every one is readable
+/// and within the bounds.
+fn read(call: &Call) -> Result<Vec<Batch>, Refusal> {
+    if call.batches == 0 {
+        return Err(Refusal::NoBatches);
+    }
+    if call.batches > BATCHES_MAX {
+        return Err(Refusal::TooManyBatches);
+    }
+    let bytes = list::counted(call.batches, BATCHES_MAX, BATCH_BYTES, call.at)
+        .ok_or(Refusal::BatchesUnreadable)?;
+    let batches = bytes.chunks_exact(BATCH_BYTES).map(Batch::from_bytes);
+    batches
+        .map(|mut batch| {
+            batch.ranges = ranges(&batch)?;
+            Ok(batch)
+        })
+        .collect()
+}
+
+/// The range records of `batch`.
+fn ranges(batch: &Batch) -> Result<Vec<[u32; RANGE_WORDS]>, Refusal> {
+    if batch.address % PAGE != 0 {
+        return Err(Refusal::AddressUnaligned);
+    }
+    if batch.count == 0 {
+        return Err(Refusal::NoRanges);
+    }
+    if batch.count > RANGES_MAX {
+        return Err(Refusal::TooManyRanges);
+    }
+    let bytes = list::counted(batch.count, RANGES_MAX, RANGE_BYTES, batch.at)
+        .ok_or(Refusal::RangesUnreadable)?;
+    let words = |r: &[u8]| [u32_at(r, 0), u32_at(r, 4), u32_at(r, 8)];
+    Ok(bytes.chunks_exact(RANGE_BYTES).map(words).collect())
+}
+
+/// The call's batches as read (none when they could not be) and why it
+/// is refused; `registered` says whether its pool is a registered range.
+fn check(call: &Call, registered: bool) -> (Vec<Batch>, Refusal) {
+    let batches = match read(call) {
+        Ok(batches) => batches,
+        Err(refusal) => return (Vec::new(), refusal),
+    };
+    let refusal = if !registered {
+        Refusal::PoolNotRegistered
+    } else if call.fifth != 0 {
+        Refusal::FifthWordNotZero
+    } else {
+        Refusal::RangeLayoutNotKnown
+    };
+    (batches, refusal)
+}
+
+/// The calls so far: batches and ranges read, and each refusal.
+#[derive(Debug, Default)]
+struct Totals {
+    calls: u64,
+    batches: u64,
+    ranges: u64,
+    refused: BTreeMap<Refusal, u64>,
+}
+
+impl Totals {
+    /// Adds a call; its number, from 1.
+    fn add(&mut self, batches: &[Batch], refusal: Refusal) -> u64 {
+        self.calls += 1;
+        self.batches += batches.len() as u64;
+        self.ranges += batches.iter().map(|b| b.ranges.len() as u64).sum::<u64>();
+        *self.refused.entry(refusal).or_default() += 1;
+        self.calls
+    }
+}
+
+impl fmt::Display for Totals {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "calls {}, batches {}, ranges {}, refused {{",
+            self.calls, self.batches, self.ranges
+        )?;
+        for (n, (refusal, count)) in self.refused.iter().enumerate() {
+            let comma = if n == 0 { "" } else { ", " };
+            write!(f, "{comma}{refusal}: {count}")?;
+        }
+        f.write_str("}")
+    }
+}
+
+/// The calls so far.
+// shortcut: one tally for the process, as `physical`'s table; move it
+// into the run's context when a second run in one process needs its own.
+static TOTALS: Mutex<Totals> = Mutex::new(Totals {
+    calls: 0,
+    batches: 0,
+    ranges: 0,
+    refused: BTreeMap::new(),
+});
+
+/// The lines that print call `number` of frame `frame`: the call, its
+/// first [`BATCHES_LOGGED`] batches and each one's first
+/// [`RANGES_LOGGED`] ranges, with what lies at each batch's address and
+/// what each record's words name as page numbers and as pages of the
+/// pool.
+fn lines(
+    frame: u64,
+    number: u64,
+    call: &Call,
+    registered: bool,
+    batches: &[Batch],
+    refusal: Refusal,
+) -> Vec<String> {
+    let kept = if registered {
+        "registered"
+    } else {
+        "not registered"
+    };
+    let mut out = vec![format!(
+        "frame {frame}: queue page mappings, call {number}: {} batches at {:#x}, pool {:#x}+{:#x} pages ({kept}), fifth word {:#x}: refused: {refusal}",
+        call.batches, call.at, call.pool, call.pool_pages, call.fifth
+    )];
+    for (i, batch) in batches.iter().enumerate().take(BATCHES_LOGGED) {
+        out.push(format!(
+            "  batch {i}: {:#x}: {}, {} ranges at {:#x}",
+            batch.address,
+            physical::place(batch.address),
+            batch.count,
+            batch.at
+        ));
+        for (j, words) in batch.ranges.iter().enumerate().take(RANGES_LOGGED) {
+            out.push(range_line(j, words, call));
+        }
+        if let Some(more) = batch.ranges.len().checked_sub(RANGES_LOGGED + 1) {
+            out.push(format!("    {} more ranges", more + 1));
+        }
+    }
+    if let Some(more) = batches.len().checked_sub(BATCHES_LOGGED + 1) {
+        out.push(format!("  {} more batches", more + 1));
+    }
+    out
+}
+
+/// Range record `j`: its words, whether each is the title's number of an
+/// allocated page, and what each names as a page index of the pool.
+fn range_line(j: usize, words: &[u32; RANGE_WORDS], call: &Call) -> String {
+    let named = words.map(|w| {
+        if physical::page_named(w.into()) {
+            "y"
+        } else {
+            "n"
+        }
+    });
+    let pages = u64::from(call.pool_pages);
+    let pool = words.map(|w| physical::pool_page(call.pool, pages, w.into()).to_string());
+    format!(
+        "    range {j}: [{:#x} {:#x} {:#x}]; as a page number: [{}]; as a pool page: [{}]",
+        words[0],
+        words[1],
+        words[2],
+        named.join(" "),
+        pool.join(", ")
+    )
+}
+
+/// Takes a call of the queue's page mappings: reads and checks it, counts
+/// it in `hatches` and the totals, and prints the first calls and the
+/// totals at calls 1, 2, 4, 8, ... The call is not served: why.
+pub(super) fn take(hatches: &HatchTally, words: Words) -> Refusal {
+    hatches.add(Hatch::PageMappingNotServed);
+    let call = Call::from_words(words);
+    let registered = physical::registered(call.pool, call.pool_pages.into());
+    let (batches, refusal) = check(&call, registered);
+    let (number, totals) = {
+        let mut totals = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let number = totals.add(&batches, refusal);
+        (number, number.is_power_of_two().then(|| totals.to_string()))
+    };
+    if number <= CALLS_LOGGED {
+        let frame = trace::frame();
+        for line in lines(frame, number, &call, registered, &batches, refusal) {
+            eprintln!("[graphics] {line}");
+        }
+    }
+    if let Some(totals) = totals {
+        eprintln!("[graphics] queue page mappings so far: {totals}");
+    }
+    refusal
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A batch's 24 bytes: `address`, `count`, a padding dword, `at`.
+    fn batch(address: u64, count: u32, padding: u32, at: u64) -> [u8; BATCH_BYTES] {
+        let mut b = [0u8; BATCH_BYTES];
+        b[BATCH_ADDRESS_AT..8].copy_from_slice(&address.to_le_bytes());
+        b[BATCH_RANGE_COUNT_AT..12].copy_from_slice(&count.to_le_bytes());
+        b[12..BATCH_RANGES_AT].copy_from_slice(&padding.to_le_bytes());
+        b[BATCH_RANGES_AT..].copy_from_slice(&at.to_le_bytes());
+        b
+    }
+
+    /// `n` range records, record `i` holding `[i, i + 1, i + 2]`.
+    fn records(n: u32) -> Vec<u8> {
+        (0..n)
+            .flat_map(|i| [i, i + 1, i + 2])
+            .flat_map(u32::to_le_bytes)
+            .collect()
+    }
+
+    fn call(batches: u32, at: u64) -> Call {
+        Call {
+            batches,
+            at,
+            pool: 0x40_0000_0000,
+            pool_pages: 4,
+            fifth: 0,
+        }
+    }
+
+    // Synthetic, 64 KiB aligned title GPU addresses.
+    const GPU: u64 = 0x80_0000_0000;
+
+    #[test]
+    fn a_call_s_u32_arguments_are_their_words_low_dwords() {
+        let words = [
+            0xdead_0000_0002,
+            0x1000,
+            0x40_0000_0000,
+            0xbeef_0000_0004,
+            0xffff_0000_0000,
+            7,
+            8,
+            9,
+        ];
+        assert_eq!(
+            Call::from_words(words),
+            Call {
+                batches: 2,
+                at: 0x1000,
+                pool: 0x40_0000_0000,
+                pool_pages: 4,
+                fifth: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn batches_and_their_records_are_read_the_padding_ignored() {
+        let one = records(1);
+        let three = records(3);
+        let mut bytes = Vec::new();
+        bytes.extend(batch(GPU, 1, 0xcccc_cccc, one.as_ptr() as u64));
+        bytes.extend(batch(GPU + PAGE, 3, 0, three.as_ptr() as u64));
+        let (batches, refusal) = check(&call(2, bytes.as_ptr() as u64), true);
+        assert_eq!(refusal, Refusal::RangeLayoutNotKnown);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].address, GPU);
+        assert_eq!(batches[0].ranges, [[0, 1, 2]]);
+        assert_eq!(batches[1].count, 3);
+        assert_eq!(batches[1].ranges, [[0, 1, 2], [1, 2, 3], [2, 3, 4]]);
+        // The first only.
+        let (batches, _) = check(&call(1, bytes.as_ptr() as u64), true);
+        assert_eq!(batches.len(), 1);
+    }
+
+    #[test]
+    fn each_refusal_is_reached() {
+        let one = records(1);
+        let good = batch(GPU, 1, 0, one.as_ptr() as u64);
+        let at = |b: &[u8; BATCH_BYTES]| b.as_ptr() as u64;
+        let refused = |c: Call, registered: bool| check(&c, registered).1;
+        assert_eq!(refused(call(0, at(&good)), true), Refusal::NoBatches);
+        assert_eq!(
+            refused(call(BATCHES_MAX + 1, at(&good)), true),
+            Refusal::TooManyBatches
+        );
+        assert_eq!(refused(call(1, 0), true), Refusal::BatchesUnreadable);
+        let unaligned = batch(GPU + 0x1000, 1, 0, one.as_ptr() as u64);
+        assert_eq!(
+            refused(call(1, at(&unaligned)), true),
+            Refusal::AddressUnaligned
+        );
+        let empty = batch(GPU, 0, 0, one.as_ptr() as u64);
+        assert_eq!(refused(call(1, at(&empty)), true), Refusal::NoRanges);
+        let many = batch(GPU, RANGES_MAX + 1, 0, one.as_ptr() as u64);
+        assert_eq!(refused(call(1, at(&many)), true), Refusal::TooManyRanges);
+        let lost = batch(GPU, 1, 0, 0);
+        assert_eq!(refused(call(1, at(&lost)), true), Refusal::RangesUnreadable);
+        assert_eq!(
+            refused(call(1, at(&good)), false),
+            Refusal::PoolNotRegistered
+        );
+        let fifth = Call {
+            fifth: 1,
+            ..call(1, at(&good))
+        };
+        assert_eq!(refused(fifth, true), Refusal::FifthWordNotZero);
+        assert_eq!(
+            refused(call(1, at(&good)), true),
+            Refusal::RangeLayoutNotKnown
+        );
+        // A refused read keeps no batches.
+        assert!(check(&call(1, at(&lost)), true).0.is_empty());
+    }
+
+    #[test]
+    fn the_bounds_are_inclusive() {
+        let all = records(RANGES_MAX);
+        let full = batch(GPU, RANGES_MAX, 0, all.as_ptr() as u64);
+        let (batches, refusal) = check(&call(1, full.as_ptr() as u64), true);
+        assert_eq!(refusal, Refusal::RangeLayoutNotKnown);
+        assert_eq!(batches[0].ranges.len(), RANGES_MAX as usize);
+        let one = records(1);
+        let bytes: Vec<u8> = (0..BATCHES_MAX)
+            .flat_map(|_| batch(GPU, 1, 0, one.as_ptr() as u64))
+            .collect();
+        let (batches, _) = check(&call(BATCHES_MAX, bytes.as_ptr() as u64), true);
+        assert_eq!(batches.len(), BATCHES_MAX as usize);
+    }
+
+    #[test]
+    fn only_the_first_batches_and_ranges_are_printed() {
+        let many = records(RANGES_LOGGED as u32 + 2);
+        let bytes: Vec<u8> = (0..BATCHES_LOGGED as u64 + 3)
+            .flat_map(|i| {
+                batch(
+                    GPU + i * PAGE,
+                    many.len() as u32 / 12,
+                    0,
+                    many.as_ptr() as u64,
+                )
+            })
+            .collect();
+        let c = call(BATCHES_LOGGED as u32 + 3, bytes.as_ptr() as u64);
+        let (batches, refusal) = check(&c, false);
+        assert_eq!(batches.len(), BATCHES_LOGGED + 3, "all read and counted");
+        let out = lines(5, 1, &c, false, &batches, refusal);
+        let count = |prefix: &str| out.iter().filter(|l| l.starts_with(prefix)).count();
+        assert_eq!(count("  batch "), BATCHES_LOGGED);
+        assert_eq!(count("    range "), BATCHES_LOGGED * RANGES_LOGGED);
+        assert_eq!(count("    2 more ranges"), BATCHES_LOGGED);
+        assert_eq!(out.last().unwrap(), "  3 more batches");
+        assert!(
+            out[0].starts_with(&format!(
+                "frame 5: queue page mappings, call 1: 11 batches at {:#x}, pool 0x4000000000+0x4 pages (not registered), fifth word 0x0: refused: the pool is not a registered range",
+                c.at
+            )),
+            "{}",
+            out[0]
+        );
+        assert_eq!(
+            out[1],
+            format!(
+                "  batch 0: {GPU:#x}: no physical-page range, 18 ranges at {:#x}",
+                many.as_ptr() as u64
+            )
+        );
+        // Record 1's words, 1 to 3: no section names them, and each is
+        // inside the 4-page pool, which no range holds.
+        assert_eq!(
+            out[3],
+            "    range 1: [0x1 0x2 0x3]; as a page number: [n n n]; as a pool page: [not mapped, not mapped, not mapped]"
+        );
+    }
+
+    #[test]
+    fn a_word_past_the_pool_says_so() {
+        let c = call(1, 0);
+        let line = range_line(0, &[3, 4, u32::MAX], &c);
+        assert!(
+            line.ends_with("[not mapped, past the pool, past the pool]"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn totals_count_each_call_batch_range_and_reason() {
+        let mut totals = Totals::default();
+        let b = Batch {
+            address: GPU,
+            count: 2,
+            at: 0,
+            ranges: vec![[0; 3]; 2],
+        };
+        assert_eq!(totals.add(&[b.clone(), b], Refusal::RangeLayoutNotKnown), 1);
+        assert_eq!(totals.add(&[], Refusal::NoBatches), 2);
+        assert_eq!(totals.add(&[], Refusal::NoBatches), 3);
+        assert_eq!(
+            totals.to_string(),
+            "calls 3, batches 2, ranges 4, refused {no batches: 2, the range layout is not known: 1}"
+        );
+    }
+
+    #[test]
+    fn each_call_counts_the_hatch_once() {
+        let hatches = HatchTally::new();
+        let one = records(1);
+        let good = batch(GPU, 1, 0, one.as_ptr() as u64);
+        let words = [1, good.as_ptr() as usize, 0x40_0000_0000, 4, 0, 0, 0, 0];
+        assert_eq!(take(&hatches, words), Refusal::PoolNotRegistered);
+        assert_eq!(take(&hatches, [0; trace::ARGS]), Refusal::NoBatches);
+        assert_eq!(hatches.get(Hatch::PageMappingNotServed), 2);
+        assert_eq!(
+            hatches.get(Hatch::GraphicsNotServed),
+            0,
+            "unserved counts it"
+        );
+    }
+
+    #[test]
+    fn a_call_on_a_registered_pool_ends_in_the_unknown_layout() {
+        // A pool no other test registers.
+        const POOL: u64 = 0x42_0000_0000;
+        physical::register(POOL, 4).unwrap();
+        let hatches = HatchTally::new();
+        let one = records(1);
+        let good = batch(GPU, 1, 0, one.as_ptr() as u64);
+        let words = [1, good.as_ptr() as usize, POOL as usize, 4, 0, 0, 0, 0];
+        assert_eq!(take(&hatches, words), Refusal::RangeLayoutNotKnown);
+    }
+}

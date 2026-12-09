@@ -56,6 +56,7 @@ use std::time::{Duration, Instant};
 
 mod capture;
 mod list;
+mod pages;
 mod queue;
 mod trace;
 mod view;
@@ -2171,6 +2172,7 @@ const fn queue_vtable() -> Vtable {
     v.0[QUEUE_WAIT] = queue_wait as *const ();
     v.0[GET_TIMESTAMP_FREQUENCY] = get_timestamp_frequency as *const ();
     v.0[EXECUTE_COMMAND_LISTS] = queue::execute_command_lists as *const ();
+    v.0[pages::QUEUE_PAGE_MAPPINGS] = queue::queue_page_mappings as *const ();
     v
 }
 

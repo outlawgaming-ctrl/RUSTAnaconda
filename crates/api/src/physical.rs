@@ -11,8 +11,9 @@
 //! into the range's placeholder, split to fit.
 //!
 //! Each view is kept by address with its first page, and each range the
-//! device registers (device slot 74) is kept, for the queue's page
-//! mappings (queue slot 31, docs/shader-draw-form.md §12.4 step 58).
+//! device registers (device slot 74) is kept, so the queue's page
+//! mappings (queue slot 31, docs/shader-draw-form.md §12.4 step 58) can
+//! say what lies at an address.
 
 use anaconda_native::with_run;
 use std::collections::BTreeMap;
@@ -372,6 +373,118 @@ pub(crate) fn register(address: u64, pages: u64) -> Result<Registered, String> {
     Ok(registered_as(&p, address, end))
 }
 
+/// Whether the device registered `pages` pages at `address`.
+pub(crate) fn registered(address: u64, pages: u64) -> bool {
+    physical().pools.contains(&(address, pages))
+}
+
+/// What lies at an address of title memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// In a physical-page range, no view there.
+    Hole {
+        start: u64,
+        end: u64,
+        protection: u32,
+    },
+    /// In a view: the title's number of the page there.
+    View { number: u64 },
+    /// In no physical-page range.
+    NoRange,
+}
+
+impl fmt::Display for Place {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Place::Hole {
+                start,
+                end,
+                protection,
+            } => write!(
+                f,
+                "hole of physical-page range {start:#x}+{:#x}, protection {protection:#x}",
+                end - start
+            ),
+            Place::View { number } => write!(f, "view of page {number:#x}"),
+            Place::NoRange => write!(f, "no physical-page range"),
+        }
+    }
+}
+
+/// What `p` has at `at`.
+fn place_in(p: &Physical, at: u64) -> Place {
+    let Some(r) = p.ranges.iter().find(|r| r.start <= at && at < r.end) else {
+        return Place::NoRange;
+    };
+    match r.views.range(..=at).next_back() {
+        Some((&start, v)) if at - start < v.len => Place::View {
+            number: (v.page + (at - start) / PAGE) * FRAMES_PER_PAGE,
+        },
+        _ => Place::Hole {
+            start: r.start,
+            end: r.end,
+            protection: r.protection,
+        },
+    }
+}
+
+/// What lies at `at`.
+pub(crate) fn place(at: u64) -> Place {
+    place_in(&physical(), at)
+}
+
+/// Whether `number` is the title's number of a page `p` allocated.
+fn page_named_in(p: &Physical, number: u64) -> bool {
+    let page = number / FRAMES_PER_PAGE;
+    number % FRAMES_PER_PAGE == 0
+        && p.sections
+            .iter()
+            .any(|s| s.first <= page && page - s.first < s.count)
+}
+
+/// Whether `number` is the title's number of an allocated page.
+pub(crate) fn page_named(number: u64) -> bool {
+    page_named_in(&physical(), number)
+}
+
+/// Page `index` of a registered range, read as an index into it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PoolPage {
+    /// A view maps it: the title's number of the page there.
+    Mapped(u64),
+    /// Inside the range, no view there.
+    NotMapped,
+    /// At or past the range's end.
+    PastThePool,
+}
+
+impl fmt::Display for PoolPage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PoolPage::Mapped(number) => write!(f, "view of page {number:#x}"),
+            PoolPage::NotMapped => write!(f, "not mapped"),
+            PoolPage::PastThePool => write!(f, "past the pool"),
+        }
+    }
+}
+
+/// Page `index` of the `pages` pages at `pool`, in `p`.
+fn pool_page_in(p: &Physical, pool: u64, pages: u64, index: u64) -> PoolPage {
+    let at = index
+        .checked_mul(PAGE)
+        .and_then(|offset| pool.checked_add(offset));
+    match at.filter(|_| index < pages).map(|at| place_in(p, at)) {
+        None => PoolPage::PastThePool,
+        Some(Place::View { number }) => PoolPage::Mapped(number),
+        Some(_) => PoolPage::NotMapped,
+    }
+}
+
+/// Page `index` of the `pages` pages at `pool`.
+pub(crate) fn pool_page(pool: u64, pages: u64, index: u64) -> PoolPage {
+    pool_page_in(&physical(), pool, pages, index)
+}
+
 pub(crate) const OWN: &[(&str, *const c_void)] = &[
     (
         "xmem.dll!XMemAllocatePhysicalPages",
@@ -595,6 +708,60 @@ mod tests {
     }
 
     #[test]
+    fn a_place_is_a_hole_a_view_or_no_range() {
+        let p = table();
+        let hole = Place::Hole {
+            start: START,
+            end: START + 4 * PAGE,
+            protection: 4,
+        };
+        assert_eq!(place_in(&p, START), hole);
+        // Each page of the view, in the title's numbering (16 to a page).
+        assert_eq!(place_in(&p, START + PAGE), Place::View { number: 3 * 16 });
+        assert_eq!(
+            place_in(&p, START + 3 * PAGE - 1),
+            Place::View { number: 4 * 16 }
+        );
+        assert_eq!(place_in(&p, START + 3 * PAGE), hole, "past the view");
+        assert_eq!(place_in(&p, START + 4 * PAGE), Place::NoRange);
+        assert_eq!(place_in(&p, START - 1), Place::NoRange);
+        assert_eq!(
+            hole.to_string(),
+            "hole of physical-page range 0x5000000000+0x40000, protection 0x4"
+        );
+    }
+
+    #[test]
+    fn a_page_is_named_by_its_first_frame_in_a_section() {
+        let p = table();
+        assert!(page_named_in(&p, 16));
+        assert!(page_named_in(&p, 4 * 16));
+        assert!(!page_named_in(&p, 4 * 16 + 1), "inside a page");
+        assert!(!page_named_in(&p, 0), "page 0 is never given");
+        assert!(!page_named_in(&p, 5 * 16), "past the section");
+        assert!(!page_named_in(&p, !15));
+    }
+
+    #[test]
+    fn a_pool_page_is_mapped_unmapped_or_past_the_pool() {
+        let p = table();
+        assert_eq!(pool_page_in(&p, START, 4, 0), PoolPage::NotMapped);
+        assert_eq!(pool_page_in(&p, START, 4, 2), PoolPage::Mapped(4 * 16));
+        assert_eq!(pool_page_in(&p, START, 4, 4), PoolPage::PastThePool);
+        assert_eq!(pool_page_in(&p, START, 2, 2), PoolPage::PastThePool);
+        // An index whose address passes the address space's end.
+        let far = u64::MAX / PAGE + 1;
+        assert_eq!(
+            pool_page_in(&p, START, u64::MAX, far),
+            PoolPage::PastThePool
+        );
+        assert_eq!(
+            pool_page_in(&p, !(PAGE - 1), u64::MAX, 1),
+            PoolPage::PastThePool
+        );
+    }
+
+    #[test]
     fn a_registered_range_says_what_the_host_holds_over_it() {
         let p = table();
         let whole = registered_as(&p, START, START + 4 * PAGE);
@@ -628,15 +795,18 @@ mod tests {
         assert_eq!(span(last - PAGE, 1), Ok(last));
         // A refused one is not kept.
         assert!(register(0, 1).is_err());
-        assert!(!physical().pools.contains(&(0, 1)));
+        assert!(!registered(0, 1));
     }
 
     #[test]
     fn a_registration_is_kept_once() {
         // An address no other test uses.
         const POOL: u64 = 0x61_0000_0000;
+        assert!(!registered(POOL, 3));
         assert_eq!(register(POOL, 3).map(|r| r.pages), Ok(3));
         assert_eq!(register(POOL, 3).map(|r| r.pages), Ok(3));
+        assert!(registered(POOL, 3));
+        assert!(!registered(POOL, 4), "another size");
         let kept = physical().pools.iter().filter(|&&r| r == (POOL, 3)).count();
         assert_eq!(kept, 1);
     }
