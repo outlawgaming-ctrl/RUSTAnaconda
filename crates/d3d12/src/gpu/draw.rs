@@ -791,7 +791,7 @@ pub struct DrawPipelines {
     /// mark gets that tier too.
     urgent_programs: HashMap<usize, Tier>,
     /// Whether the two mesh tiers are stored as [`Tier::Urgent`], the
-    /// order before §12.4 step 51 (`ANACONDA_MESH_TIERS_AS_URGENT`).
+    /// order before §12.4 step 51 (unless `ANACONDA_MESH_TIERS` is on).
     tiers_as_urgent: bool,
     /// Each description raised to [`Tier::MeshRefused`] and not made or
     /// refused yet, with when it was first raised (step 51).
@@ -1064,7 +1064,7 @@ impl DrawPipelines {
 
     /// Stores the two mesh tiers as [`Tier::Urgent`] from now, the order
     /// before docs/shader-draw-form.md §12.4 step 51
-    /// (`ANACONDA_MESH_TIERS_AS_URGENT`), to compare against. The wanted
+    /// (unless `ANACONDA_MESH_TIERS` is on). The wanted
     /// mesh pipeline counters and lines stay on, so the old order's waits
     /// show; the queue's wanted count reads 0, as no job is stored above
     /// urgent.
@@ -1072,7 +1072,7 @@ impl DrawPipelines {
         self.tiers_as_urgent = true;
     }
 
-    /// `tier` as stored in a job's mark under the compare switch.
+    /// `tier` as stored in a job's mark: urgent at most unless the tiers are on.
     fn stored(&self, tier: Tier) -> Tier {
         if self.tiers_as_urgent {
             tier.as_urgent()

@@ -245,10 +245,10 @@ pub const REGISTRY: &[Switch] = &[
         doc: "1: the old rule for indirect arguments past work whose writes are not known (a mark, a refused or stopped dispatch of unknown writes, work before a buffer's first barrier record): an argument a writable view reaches is refused as stale while such work has run over its open buffer. Off (the default), such work is taken to write only through the writable views its own tables showed, and an argument none of whose bytes is stale is read and counted Hatch::IndirectSeenPastUnknown (docs/shader-draw-form.md §12.4 step 47). Kept to compare frames against; deleted in step 6, when GPU-written memory is tracked whole.",
     },
     Switch {
-        name: "ANACONDA_MESH_TIERS_AS_URGENT",
-        kind: Kind::Compare { delete_in_step: 6 },
+        name: "ANACONDA_MESH_TIERS",
+        kind: Kind::Performance,
         default: Default::Flag(false),
-        doc: "1: the compile queue stores its two mesh tiers (the entries of a mesh pipeline a dispatch was refused for while they compile, and the programs that first left a refused indirect mesh dispatch's arguments stale) as urgent, the order before docs/shader-draw-form.md §12.4 step 51, to compare against. The wanted mesh pipeline counters and log lines stay on, so the old order's waits show; the queue's wanted count reads 0, as no job is stored above urgent. Nothing is skipped: the same jobs run in another order. Deleted in step 6.",
+        doc: "1: the compile queue keeps its two mesh tiers (the entries of a mesh pipeline a dispatch was refused for while they compile, and the programs that first left a refused indirect mesh dispatch's arguments stale) above urgent, the order of docs/shader-draw-form.md §12.4 step 51. 0 (the default): both are stored as urgent, the order before that step. The wanted mesh pipeline counters and log lines count either way; with 0 the queue's wanted count reads 0, as no job is stored above urgent. Nothing is skipped: the same jobs run in another order. Off by default because with it on the title's own hang watchdog ended every run so far, likely as the waves' compute pipeline is made on the replay thread; a later step moves that to a compile worker and turns this on.",
     },
     Switch {
         name: "ANACONDA_PARTIAL_WRITERS",

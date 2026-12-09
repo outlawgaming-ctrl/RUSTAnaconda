@@ -4989,9 +4989,16 @@ compute, and drawn from what the waves exported.
     more, so `flagged` may count it twice; so may a description marked
     `Urgent` by a stale refusal and later raised to `MeshRefused`, so
     `flagged` can pass `marked`. Nothing is added on the title
-    thread or where a compute entry or description is described. Under
-    `ANACONDA_MESH_TIERS_AS_URGENT=1` (compare switch, deleted in step 6)
-    both new tiers are stored as `Urgent`, the order before this step;
+    thread or where a compute entry or description is described. The
+    two new tiers are opt-in: only `ANACONDA_MESH_TIERS=1` (performance
+    switch, default off) keeps them above `Urgent`. Off, both are stored
+    as `Urgent`, the order before this step, so the default runs as
+    before. Why off: with it on, the title's own hang watchdog ended the
+    run in every run so far, likely because the waves' compute pipeline
+    of a mesh pipeline is made on the replay thread (in
+    `DrawPipelines::finish`) and more mesh pipelines are made in a run; a
+    later step moves that create to a compile worker and turns the tiers
+    on. With it off,
     the wanted mesh pipeline counters and lines below stay on, so the old
     order's waits are measured the same way, and the queue's `wanted`
     reads 0, as no job is stored above `Urgent`. No hatch: nothing is skipped or approximated,
@@ -5028,7 +5035,7 @@ compute, and drawn from what the waves exported.
     Proof: compiled, unit tested (a `MeshRefused` draw entry taken before
     urgent compute entries queued earlier, `MeshStaler` between them,
     seen failing with the tier taken out of the rank; a tier never falls;
-    the compare switch's mapping and its registration; a description
+    the switch's mapping and its registration; a description
     raised once; a mesh staler raised to `MeshStaler`, a compute one
     `Urgent`, an urgent program raised once and never lowered, seen
     failing with the mesh tier taken out; the tier reaching the resolver
@@ -5036,10 +5043,14 @@ compute, and drawn from what the waves exported.
     failing with the reason check taken out; the measure line), and
     clippy-clean for a Windows target. A WARP test (a pipeline raised to
     `MeshRefused` counted wanted and waiting once, then made with its
-    wait, the same under the compare switch, `Urgent` alone not wanted)
+    wait, the same with the tiers off, `Urgent` alone not wanted)
     is compiled for Windows but not run here. Not checked by any test:
     a wide entry started after its program's mark gets the mark's tier,
-    and the compare switch's mapping inside `DrawPipelines`. The
+    and the switch's mapping inside `DrawPipelines`. The
     per-refusal cost (one set insert on the replay thread, beside the
     refusal's log line) is not measured; read `GPU waits` and frame time
-    in the next run. Not run on Windows CI, WARP or in the game.
+    in the next run. Not run on Windows CI, WARP or in the game. The
+    turn to opt-in (`ANACONDA_MESH_TIERS`, which replaced the compare
+    switch `ANACONDA_MESH_TIERS_AS_URGENT`) is compiled and unit tested
+    (default off, on with 1, a performance switch, its banner line); not
+    run on WARP or in the game.

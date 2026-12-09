@@ -153,7 +153,7 @@ fn title_gpu(
                 if let Some(resolver) = heaps.resolver().filter(|_| options.unheld_slot_refused) {
                     resolver.refuse_unheld_slots();
                 }
-                if let Some(resolver) = heaps.resolver().filter(|_| options.mesh_tiers_as_urgent) {
+                if let Some(resolver) = heaps.resolver().filter(|_| !options.mesh_tiers) {
                     resolver.mesh_tiers_as_urgent();
                 }
                 if let Some(resolver) = heaps.resolver().filter(|_| options.draw_probe != 0) {

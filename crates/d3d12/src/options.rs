@@ -30,9 +30,9 @@ pub const DRAW_PROBE_SWITCH: &str = "ANACONDA_DRAW_PROBE";
 /// Switch selecting the old rule for indirect arguments past work whose
 /// writes are not known.
 pub const UNKNOWN_STALES_ARGUMENTS_SWITCH: &str = "ANACONDA_UNKNOWN_STALES_ARGUMENTS";
-/// Switch storing the compile queue's two mesh tiers as urgent, the order
-/// before docs/shader-draw-form.md §12.4 step 51.
-pub const MESH_TIERS_AS_URGENT_SWITCH: &str = "ANACONDA_MESH_TIERS_AS_URGENT";
+/// Switch turning on the compile queue's two mesh tiers of
+/// docs/shader-draw-form.md §12.4 step 51; off, they are stored as urgent.
+pub const MESH_TIERS_SWITCH: &str = "ANACONDA_MESH_TIERS";
 
 /// How frames reach the window, from [`PRESENTER_SWITCH`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,10 +131,11 @@ pub struct Options {
     /// [`UNKNOWN_STALES_ARGUMENTS_SWITCH`] (docs/shader-draw-form.md §12.4
     /// step 47).
     pub unknown_stales_arguments: bool,
-    /// Whether the compile queue stores its two mesh tiers as urgent, the
-    /// order before docs/shader-draw-form.md §12.4 step 51, from
-    /// [`MESH_TIERS_AS_URGENT_SWITCH`].
-    pub mesh_tiers_as_urgent: bool,
+    /// Whether the compile queue keeps its two mesh tiers of
+    /// docs/shader-draw-form.md §12.4 step 51 above urgent, from
+    /// [`MESH_TIERS_SWITCH`]; off, they are stored as urgent, the order
+    /// before that step.
+    pub mesh_tiers: bool,
 }
 
 impl Options {
@@ -161,7 +162,7 @@ impl Options {
             unheld_slot_refused: switches.flag(UNHELD_SLOT_REFUSED_SWITCH),
             draw_probe: switches.count(DRAW_PROBE_SWITCH),
             unknown_stales_arguments: switches.flag(UNKNOWN_STALES_ARGUMENTS_SWITCH),
-            mesh_tiers_as_urgent: switches.flag(MESH_TIERS_AS_URGENT_SWITCH),
+            mesh_tiers: switches.flag(MESH_TIERS_SWITCH),
         })
     }
 }
@@ -250,7 +251,7 @@ mod tests {
                 unheld_slot_refused: false,
                 draw_probe: 0,
                 unknown_stales_arguments: false,
-                mesh_tiers_as_urgent: false,
+                mesh_tiers: false,
             })
         );
     }
@@ -269,7 +270,7 @@ mod tests {
             (UNHELD_SLOT_REFUSED_SWITCH, "1"),
             (DRAW_PROBE_SWITCH, "8"),
             (UNKNOWN_STALES_ARGUMENTS_SWITCH, "1"),
-            (MESH_TIERS_AS_URGENT_SWITCH, "1"),
+            (MESH_TIERS_SWITCH, "1"),
         ]);
         assert_eq!(
             Options::from_switches(&s),
@@ -285,7 +286,7 @@ mod tests {
                 unheld_slot_refused: true,
                 draw_probe: 8,
                 unknown_stales_arguments: true,
-                mesh_tiers_as_urgent: true,
+                mesh_tiers: true,
             })
         );
     }
@@ -409,28 +410,18 @@ mod tests {
     }
 
     #[test]
-    fn mesh_tiers_as_urgent_is_an_old_path_off_by_default_with_a_deletion_step() {
+    fn mesh_tiers_are_a_performance_choice_off_by_default() {
         let default = Options::from_switches(&Switches::defaults());
-        assert_eq!(default.map(|o| o.mesh_tiers_as_urgent), Ok(false));
-        let s = switches(&[(MESH_TIERS_AS_URGENT_SWITCH, "1")]);
-        assert_eq!(
-            Options::from_switches(&s).map(|o| o.mesh_tiers_as_urgent),
-            Ok(true)
-        );
+        assert_eq!(default.map(|o| o.mesh_tiers), Ok(false));
+        let s = switches(&[(MESH_TIERS_SWITCH, "1")]);
+        assert_eq!(Options::from_switches(&s).map(|o| o.mesh_tiers), Ok(true));
         let banner = s.banner();
         assert!(
-            banner.contains(
-                "ANACONDA_MESH_TIERS_AS_URGENT=1  old path for comparing, deleted in step 6"
-            ),
+            banner.contains("[switch]   ANACONDA_MESH_TIERS=1\n"),
             "{banner}"
         );
-        let switch = REGISTRY
-            .iter()
-            .find(|s| s.name == MESH_TIERS_AS_URGENT_SWITCH);
-        assert!(matches!(
-            switch.map(|s| s.kind),
-            Some(Kind::Compare { delete_in_step: 6 })
-        ));
+        let switch = REGISTRY.iter().find(|s| s.name == MESH_TIERS_SWITCH);
+        assert_eq!(switch.map(|s| s.kind), Some(Kind::Performance));
     }
 
     #[test]

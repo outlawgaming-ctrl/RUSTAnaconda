@@ -108,7 +108,7 @@ mod tests {
             unheld_slot_refused: false,
             draw_probe: 0,
             unknown_stales_arguments: false,
-            mesh_tiers_as_urgent: false,
+            mesh_tiers: false,
         }
     }
 
