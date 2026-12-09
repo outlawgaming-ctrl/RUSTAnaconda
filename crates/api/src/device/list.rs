@@ -926,10 +926,16 @@ handler!(
 );
 
 fn sample_mask(on: bool, this: *const List, words: Words) -> u32 {
-    // shortcut: only all ones is served, which masks no sample, as a host
-    // pipeline's own sample mask does; serve others once read.
-    let fits = words[0] as u64 == u64::MAX;
-    without_command(on, this, SET_SAMPLE_MASK, words, fits)
+    // Recorded as state, any value (§12.4 step 57): it does no work and
+    // writes nothing, so it marks nothing.
+    // shortcut: replay draws only under all ones, which masks no sample,
+    // as a host pipeline's own sample mask does, and refuses a draw under
+    // any other (`Refusal::SampleMask`); serve others once their bits are
+    // read.
+    let mask = words[0] as u64;
+    record(on, this, SET_SAMPLE_MASK, words, |_| {
+        Some(Command::SampleMask(mask))
+    })
 }
 
 handler!(
@@ -2123,8 +2129,11 @@ mod tests {
         assert_eq!(after_failed, refused(&[&described]));
     }
 
-    #[test]
-    fn an_undescribed_pipeline_leaves_an_open_buffer_fresh() {
+    /// How many times replay staled every open buffer of a list that
+    /// opens a buffer for unordered access, then runs `call`, then, with
+    /// `mark`, is marked at slot `slot`: a mark stales the open buffer
+    /// once, so a check through this sees staling.
+    fn open_buffer_staled(call: impl Fn(*const List), slot: usize, mark: bool) -> usize {
         use recorded::replay::{self, Refuses};
         /// Refuses all, and counts each time every open buffer was staled.
         #[derive(Default)]
@@ -2154,32 +2163,38 @@ mod tests {
         }
         /// A synthetic buffer address.
         const OPEN_BUFFER: u64 = 0x7000_2000;
-        let [undescribed, _] = undescribed_and_described(7);
-        let staled = |mark: bool| {
-            let l = list();
-            {
-                // SAFETY: a list made by `list`.
-                let mut r = unsafe { &*l }.recording();
-                let open = BufferEntry {
-                    address: OPEN_BUFFER,
-                    access: [0, ACCESS_UNORDERED_ACCESS],
-                };
-                let entries = r.copy(&open.to_bytes()).unwrap();
-                r.push(Command::BufferBarrier {
-                    records: 1,
-                    entries,
-                });
-            }
-            let u = &undescribed as *const Pipeline as usize;
-            pipeline_state(true, l, w(&[u]));
-            if mark {
-                super::mark(l, SET_PIPELINE_STATE);
-            }
+        let l = list();
+        {
             // SAFETY: a list made by `list`.
-            let r = unsafe { &*l }.recording();
-            let mut host = Staling::default();
-            replay::replay(&[&r], &mut host, &mut Default::default());
-            host.0
+            let mut r = unsafe { &*l }.recording();
+            let open = BufferEntry {
+                address: OPEN_BUFFER,
+                access: [0, ACCESS_UNORDERED_ACCESS],
+            };
+            let entries = r.copy(&open.to_bytes()).unwrap();
+            r.push(Command::BufferBarrier {
+                records: 1,
+                entries,
+            });
+        }
+        call(l);
+        if mark {
+            super::mark(l, slot);
+        }
+        // SAFETY: a list made by `list`.
+        let r = unsafe { &*l }.recording();
+        let mut host = Staling::default();
+        replay::replay(&[&r], &mut host, &mut Default::default());
+        host.0
+    }
+
+    #[test]
+    fn an_undescribed_pipeline_leaves_an_open_buffer_fresh() {
+        let [undescribed, _] = undescribed_and_described(7);
+        let u = &undescribed as *const Pipeline as usize;
+        let staled = |mark| {
+            let bind = |l| assert_eq!(pipeline_state(true, l, w(&[u])), E_NOTIMPL);
+            open_buffer_staled(bind, SET_PIPELINE_STATE, mark)
         };
         assert_eq!(staled(false), 0, "the failed bind stales nothing");
         // The check sees staling: a mark stales the open buffer.
@@ -3603,8 +3618,6 @@ mod tests {
         refused(state_bytes, &[1, address(&zeros)], SET_STATE_BYTES);
         refused(state_bytes, &[0, address(&[0u32, 8])], SET_STATE_BYTES);
         refused(state_bytes, &[0, 0], SET_STATE_BYTES);
-        served(sample_mask, &[usize::MAX]);
-        refused(sample_mask, &[0xffff], SET_SAMPLE_MASK);
         served(bracket, &[2, 1]);
         served(bracket, &[2, 0]);
         refused(bracket, &[2, 2], CLEAR_BRACKET);
@@ -3613,6 +3626,38 @@ mod tests {
         let off = list();
         assert_eq!(depth_bounds(false, off, w(&[])), E_NOTIMPL);
         assert_eq!(marked(off).1, Some(SET_DEPTH_BOUNDS));
+    }
+
+    #[test]
+    fn a_sample_mask_is_recorded_as_state_and_marks_nothing() {
+        let l = list();
+        assert_eq!(sample_mask(true, l, w(&[0xffff])), S_OK);
+        assert_eq!(sample_mask(true, l, w(&[usize::MAX])), S_OK);
+        assert_eq!(
+            commands(l),
+            [Command::SampleMask(0xffff), Command::SampleMask(u64::MAX)]
+        );
+        assert_eq!(draw(true, l, w(&[3, 1, 0, 0])), S_OK);
+        assert_eq!(marked(l), (0, None));
+        // Recording off: unserved, as every served slot.
+        let off = list();
+        assert_eq!(sample_mask(false, off, w(&[0xffff])), E_NOTIMPL);
+        assert_eq!(marked(off).1, Some(SET_SAMPLE_MASK));
+    }
+
+    #[test]
+    fn a_sample_mask_leaves_an_open_buffer_fresh() {
+        let staled = |mark| {
+            let set = |l| assert_eq!(sample_mask(true, l, w(&[0xf0])), S_OK);
+            open_buffer_staled(set, SET_SAMPLE_MASK, mark)
+        };
+        assert_eq!(
+            staled(false),
+            0,
+            "a buffer open across the call is not stale"
+        );
+        // The check sees staling: a mark stales the open buffer.
+        assert_eq!(staled(true), 1);
     }
 
     /// A list slot no handler serves.

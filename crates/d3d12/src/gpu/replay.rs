@@ -68,9 +68,9 @@ use anaconda_memory::list::indirect::{
     FirstStalings, FirstUnknownWriters, StaledBy, Staler, WrittenCounts,
 };
 use anaconda_memory::list::replay::{
-    indirect_empty_said, mesh_stale_said, passed_log_mark, refuse_all, replay, ArgumentRead,
-    Barrier, Bindings, Clear, ComputeDispatch, DepthStencilClear, Dispatch, Draw, Executed,
-    FirstDispatches, FirstMeshIndirects, Frame, Host, IndirectKind, Made, MeshDraw,
+    indirect_empty_said, mesh_stale_said, passed_log_mark, refuse_all, replay, sample_masks_said,
+    ArgumentRead, Barrier, Bindings, Clear, ComputeDispatch, DepthStencilClear, Dispatch, Draw,
+    Executed, FirstDispatches, FirstMeshIndirects, Frame, Host, IndirectKind, Made, MeshDraw,
     MeshIndirectRefused, MeshRead, Stale, Tally, Unresolved, COMPUTE_STALE_BY, MARKED_DISPATCHES,
     MARKED_REFUSED, MARKED_SLOTS, MESH_STALE_BY, STATE_REFUSED, VIEWPORT_BOUNDS_MAX,
     VIEWPORT_BOUNDS_MIN,
@@ -718,6 +718,7 @@ fn log_refused_totals(
         .map(|(name, n)| (name, n.load(Ordering::Relaxed)))
         .filter(|&(_, n)| n != 0 && what == "draws")
         .map(|(name, n)| format!("{name} {n}"))
+        .chain(sample_masks_said().filter(|_| what == "draws"))
         .collect();
     let marked: Vec<_> = marked
         .into_iter()

@@ -140,14 +140,15 @@ use super::{
     draw_refusal, indexed_draw_refusal, u32_at, Bound, Command, ComputeForm, IndexBuffer, MeshGap,
     Pipeline, PlanChanged, ProgramWrites, Recording, Refusal, RootView, Span, Topology,
     VertexBuffer, BLEND_FACTOR_BYTES, CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, RECT_BYTES,
-    RENDER_TARGETS_MAX, ROOT_CONSTANTS_MAX, ROOT_CONSTANT_BYTES, VIEWPORTS_MAX, VIEWPORT_BYTES,
-    WORD_BYTES,
+    RENDER_TARGETS_MAX, ROOT_CONSTANTS_MAX, ROOT_CONSTANT_BYTES, SAMPLE_MASK_ALL, VIEWPORTS_MAX,
+    VIEWPORT_BYTES, WORD_BYTES,
 };
 use anaconda_pipeline::launch::WRITE_SLOT_TABLES;
 use anaconda_pipeline::{TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 /// The lowest viewport origin D3D12 takes (`D3D12_VIEWPORT_BOUNDS_MIN`).
 pub const VIEWPORT_BOUNDS_MIN: i32 = -32768;
@@ -510,6 +511,42 @@ pub fn mesh_stale_said(counts: &[AtomicU64; StaledBy::KINDS + 1]) -> String {
 /// past the last entry counts in the last.
 fn count_marked(counts: &[AtomicU64; MARKED_SLOTS], slot: usize) {
     counts[slot.min(MARKED_SLOTS - 1)].fetch_add(1, Ordering::Relaxed);
+}
+
+/// How many distinct sample masks [`SAMPLE_MASKS_SET`] keeps.
+pub const SAMPLE_MASKS_KEPT: usize = 4;
+
+/// The first [`SAMPLE_MASKS_KEPT`] distinct sample masks that are not all
+/// ones replayed lists set in this process: what the console's mask was
+/// set to while draws under it were refused ([`Refusal::SampleMask`]), for
+/// the replayer to log. Kept once per replayed mask command, not per
+/// refused draw, so no draw takes its lock.
+pub static SAMPLE_MASKS_SET: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// The distinct sample masks [`SAMPLE_MASKS_SET`] kept, for the
+/// replayer's line of draws refused by kind, or `None` while it holds none.
+pub fn sample_masks_said() -> Option<String> {
+    let kept = SAMPLE_MASKS_SET
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    masks_said(&kept)
+}
+
+/// `masks` in hex, after what they are, or `None` for none.
+fn masks_said(masks: &[u64]) -> Option<String> {
+    let masks: Vec<_> = masks.iter().map(|m| format!("{m:#x}")).collect();
+    (!masks.is_empty()).then(|| format!("sample masks set {}", masks.join(" ")))
+}
+
+/// Keeps `mask`, a replayed sample mask that is not all ones, in
+/// [`SAMPLE_MASKS_SET`] while it has room and does not hold it.
+fn keep_sample_mask(mask: u64) {
+    let mut kept = SAMPLE_MASKS_SET
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if kept.len() < SAMPLE_MASKS_KEPT && !kept.contains(&mask) {
+        kept.push(mask);
+    }
 }
 
 /// [`Unresolved::State`], counting `why` in [`STATE_REFUSED`].
@@ -1928,6 +1965,7 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                     stale.lost = true;
                     stale.buffers.lose();
                 }
+                Command::SampleMask(mask) if mask != SAMPLE_MASK_ALL => keep_sample_mask(mask),
                 _ => {}
             }
             if matches!(
@@ -3465,6 +3503,39 @@ mod tests {
     }
 
     #[test]
+    fn a_draw_under_a_sample_mask_not_all_ones_is_refused_until_all_ones() {
+        /// A synthetic mask, far from any small value another test uses.
+        const MASK: u64 = 0x5a5a_0000_0000_00f0;
+        let mut r = bound();
+        r.push(Command::SampleMask(MASK));
+        r.push(DRAW);
+        let whole = clear(&mut r, &[]);
+        r.push(whole);
+        r.push(Command::SampleMask(crate::list::SAMPLE_MASK_ALL));
+        r.push(DRAW);
+        let kind = Refusal::SampleMask(MASK).kind();
+        let before = STATE_REFUSED[kind].load(Ordering::Relaxed);
+        let mut host = Fake::default();
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(executed.draws_refused.of(Unresolved::State), 1);
+        assert_eq!(executed.draws_refused.of(Unresolved::Marked), 0);
+        assert_eq!((executed.draws_made, executed.clears_made), (1, 1));
+        assert!(STATE_REFUSED[kind].load(Ordering::Relaxed) > before);
+        assert_eq!(Refusal::NAMES[kind], "sample mask");
+        let kept = SAMPLE_MASKS_SET.lock().unwrap().clone();
+        assert!(kept.contains(&MASK) || kept.len() == SAMPLE_MASKS_KEPT);
+        assert!(sample_masks_said().is_some());
+        assert_eq!(masks_said(&[]), None);
+        assert_eq!(
+            masks_said(&[0xf0, 0]).as_deref(),
+            Some("sample masks set 0xf0 0x0")
+        );
+        // A new list starts all ones.
+        let next = drawn(|_| Vec::new());
+        assert_eq!(replay(&[&next], &mut Fake::default()).draws_made, 1);
+    }
+
+    #[test]
     fn a_state_refusal_is_counted_by_its_kind() {
         let kind = Refusal::StartInstance(2).kind();
         assert_eq!(Refusal::NAMES[kind], "start instance");
@@ -4739,6 +4810,18 @@ mod tests {
         let executed = replay(&[&marked], &mut Fake::default());
         assert_eq!(executed.mesh_indirect_refused.of(Unresolved::Marked), 1);
         assert_eq!(executed.mesh_direct_refused.total(), 0);
+    }
+
+    #[test]
+    fn a_mesh_dispatch_under_a_sample_mask_not_all_ones_is_refused_until_all_ones() {
+        let mut r = mesh_bound();
+        r.push(Command::SampleMask(0xf0));
+        r.push(Command::DispatchMesh { x: 2, y: 1, z: 1 });
+        r.push(Command::SampleMask(crate::list::SAMPLE_MASK_ALL));
+        r.push(Command::DispatchMesh { x: 2, y: 1, z: 1 });
+        let executed = replay(&[&r], &mut holding([3, 1, 1]));
+        assert_eq!(executed.mesh_direct_refused.of(Unresolved::State), 1);
+        assert_eq!(executed.draws_made, 1, "{executed:?}");
     }
 
     #[test]
