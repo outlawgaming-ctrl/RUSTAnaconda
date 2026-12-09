@@ -33,6 +33,9 @@ pub const DRAW_PROBE_SWITCH: &str = "ANACONDA_DRAW_PROBE";
 /// Switch selecting the old rule for indirect arguments past work whose
 /// writes are not known.
 pub const UNKNOWN_STALES_ARGUMENTS_SWITCH: &str = "ANACONDA_UNKNOWN_STALES_ARGUMENTS";
+/// Switch making every free of title memory wait for the GPU, as before
+/// docs/shader-draw-form.md §12.4 step 62.
+pub const RELEASE_WAITS_FOR_GPU_SWITCH: &str = "ANACONDA_RELEASE_WAITS_FOR_GPU";
 /// Switch turning on the compile queue's two mesh tiers of
 /// docs/shader-draw-form.md §12.4 step 51; off (the default), they are
 /// stored as urgent.
@@ -145,6 +148,11 @@ pub struct Options {
     /// [`UNKNOWN_STALES_ARGUMENTS_SWITCH`] (docs/shader-draw-form.md §12.4
     /// step 47).
     pub unknown_stales_arguments: bool,
+    /// Whether every free of title memory that touches a held region waits
+    /// for the GPU and every held write, from
+    /// [`RELEASE_WAITS_FOR_GPU_SWITCH`] (docs/shader-draw-form.md §12.4
+    /// step 62).
+    pub release_waits_for_gpu: bool,
     /// Whether the compile queue keeps its two mesh tiers of
     /// docs/shader-draw-form.md §12.4 step 51 above urgent, from
     /// [`MESH_TIERS_SWITCH`]; off, they are stored as urgent, the old order
@@ -185,6 +193,7 @@ impl Options {
             heap_records_not_given: switches.flag(HEAP_RECORDS_NOT_GIVEN_SWITCH),
             draw_probe: switches.count(DRAW_PROBE_SWITCH),
             unknown_stales_arguments: switches.flag(UNKNOWN_STALES_ARGUMENTS_SWITCH),
+            release_waits_for_gpu: switches.flag(RELEASE_WAITS_FOR_GPU_SWITCH),
             mesh_tiers: switches.flag(MESH_TIERS_SWITCH),
             wide_entry_not_first: switches.flag(WIDE_ENTRY_NOT_FIRST_SWITCH),
             learned_regions_not_given: switches.flag(LEARNED_REGIONS_NOT_GIVEN_SWITCH),
@@ -277,6 +286,7 @@ mod tests {
                 heap_records_not_given: false,
                 draw_probe: 0,
                 unknown_stales_arguments: false,
+                release_waits_for_gpu: false,
                 mesh_tiers: false,
                 wide_entry_not_first: false,
                 learned_regions_not_given: false,
@@ -299,6 +309,7 @@ mod tests {
             (HEAP_RECORDS_NOT_GIVEN_SWITCH, "1"),
             (DRAW_PROBE_SWITCH, "8"),
             (UNKNOWN_STALES_ARGUMENTS_SWITCH, "1"),
+            (RELEASE_WAITS_FOR_GPU_SWITCH, "1"),
             (MESH_TIERS_SWITCH, "1"),
             (WIDE_ENTRY_NOT_FIRST_SWITCH, "1"),
             (LEARNED_REGIONS_NOT_GIVEN_SWITCH, "1"),
@@ -318,6 +329,7 @@ mod tests {
                 heap_records_not_given: true,
                 draw_probe: 8,
                 unknown_stales_arguments: true,
+                release_waits_for_gpu: true,
                 mesh_tiers: true,
                 wide_entry_not_first: true,
                 learned_regions_not_given: true,

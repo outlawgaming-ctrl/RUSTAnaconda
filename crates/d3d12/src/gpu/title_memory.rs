@@ -18,7 +18,7 @@ use super::context::GpuContext;
 use super::draw::{compile_queue_counts, DrawPipelines};
 use super::replay::{Replayer, Resolve};
 use super::resolve::DrawResolver;
-use crate::open_slot::{Claim, OpenSlot};
+use crate::open_slot::{release_wait, Claim, OpenSlot, ReleaseWait};
 use crate::options::Opening;
 use anaconda_memory::list::indirect::WrittenCounts;
 use anaconda_memory::list::replay::{refuse_all, Executed, Frame};
@@ -178,6 +178,10 @@ pub struct TitleHeaps {
     /// Whether the replayer takes work whose writes are not known under
     /// the old rule (`ANACONDA_UNKNOWN_STALES_ARGUMENTS`).
     unknown_stales_arguments: bool,
+    /// Whether every free that touches a region waits for all held writes
+    /// and for the GPU, the old rule (`ANACONDA_RELEASE_WAITS_FOR_GPU`,
+    /// docs/shader-draw-form.md §12.4 step 62).
+    release_waits_for_gpu: bool,
     /// The replayer of the title's command lists, which are recorded when
     /// there is one (`ANACONDA_DRAW_REPLAY`). The last field: it keeps the
     /// GPU's queue alive, and so drops after everything made on the device.
@@ -412,18 +416,14 @@ impl Held {
         self.regions.get(&base)?.writes_refused()
     }
 
-    /// What a free of the `len` bytes at `address` touches: no region
-    /// (`None`), regions all closed (`Some(false)`), or one open or being
-    /// opened (`Some(true)`).
-    fn touches_open(&self, address: u64, len: u64) -> Option<bool> {
+    /// What a free of the `len` bytes at `address` waits for, under the
+    /// old rule when `old_rule` ([`release_wait`]).
+    fn release_wait(&self, address: u64, len: u64, old_rule: bool) -> Option<ReleaseWait> {
         let touched = self.map.touched(address, len);
-        (!touched.is_empty()).then(|| {
-            touched.iter().any(|(base, _)| {
-                self.regions
-                    .get(base)
-                    .is_some_and(|r| !r.opened.is_closed())
-            })
-        })
+        let slots = touched
+            .iter()
+            .filter_map(|(base, _)| self.regions.get(base).map(|r| &r.opened));
+        release_wait(slots, old_rule)
     }
 
     /// Closes the heap over the region at `base`, if open: its next use
@@ -498,6 +498,7 @@ impl TitleHeaps {
             resolver: None,
             after_work: None,
             unknown_stales_arguments: false,
+            release_waits_for_gpu: false,
             replay: None,
             replay_seen: Mutex::default(),
             releases: Mutex::default(),
@@ -524,6 +525,15 @@ impl TitleHeaps {
             "the replayer was made under the rule before this"
         );
         self.unknown_stales_arguments = old_rule;
+        self
+    }
+
+    /// These heaps, every free that touches a region waiting for all held
+    /// writes and for the GPU when `old_rule`
+    /// (`ANACONDA_RELEASE_WAITS_FOR_GPU`, docs/shader-draw-form.md §12.4
+    /// step 62).
+    pub fn with_release_waits_for_gpu(mut self, old_rule: bool) -> TitleHeaps {
+        self.release_waits_for_gpu = old_rule;
         self
     }
 
@@ -634,6 +644,41 @@ impl TitleHeaps {
         self.releases.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The rest of [`GpuMemory::release`], with `held` locked and no GPU
+    /// work able to use a heap at the pages: closes the regions the free
+    /// touches, frees with `free`, and lets go of each region freed whole.
+    fn free_regions(
+        &self,
+        held: MutexGuard<'_, Held>,
+        address: u64,
+        len: u64,
+        free: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        let bases: Vec<u64> = held
+            .map
+            .touched(address, len)
+            .iter()
+            .map(|&(base, _)| base)
+            .collect();
+        let mut held = self.held.until_opened(held, &bases);
+        let touched = held.map.touched(address, len);
+        for &(base, _) in &touched {
+            held.close(base);
+        }
+        if !free() {
+            // Refused: every region keeps its pages, and opens again on its
+            // next use.
+            return false;
+        }
+        for (base, how) in touched {
+            if how == Freed::Whole {
+                held.map.unmap(base);
+                held.regions.remove(&base);
+            }
+        }
+        true
+    }
+
     /// [`GpuMemory::finish_work`]: settles the last execute and makes the
     /// held writes, then returns the stop reasons the settled lists reached
     /// that no execute has reported.
@@ -712,53 +757,50 @@ impl GpuMemory for TitleHeaps {
         // A held write may target the pages: it lands before they are
         // freed, never into memory reused after. A write elsewhere never
         // depended on the free, so it is not waited for (§12.4 step 62).
+        let old_rule = self.release_waits_for_gpu;
         if let Some(after_work) = &self.after_work {
             let started = Instant::now();
-            if after_work.finish_over(address, len) {
+            let waited = if old_rule {
+                after_work.finish()
+            } else {
+                after_work.finish_over(address, len)
+            };
+            if waited {
                 self.releases().write_waits.add(started.elapsed());
             }
         }
         let held = self.held.lock().unwrap();
-        let open = held.touches_open(address, len);
-        self.releases().add(open);
-        if open.is_none() {
+        let open = held.release_wait(address, len, false);
+        self.releases()
+            .add(open.map(|wait| wait == ReleaseWait::Idle));
+        let Some(mut wait) = held.release_wait(address, len, old_rule) else {
             // Most frees are of memory the GPU never held: no wait for it,
             // but `held` stays locked, so no commit maps the pages meanwhile.
             return free();
-        }
+        };
         drop(held);
-        // Idle (no GPU work uses a heap) and `held` (no draw opens one
-        // again) until the host has freed the pages.
-        let started = Instant::now();
-        let mut replay = self.replay.as_ref().map(|r| r.lock().unwrap());
-        if let Some(replayer) = &mut replay {
-            self.releases().lock_waits.add(started.elapsed());
-            replayer.settle(WaitCaller::Release);
-        }
-        let held = self.held.lock().unwrap();
-        let bases: Vec<u64> = held
-            .map
-            .touched(address, len)
-            .iter()
-            .map(|&(base, _)| base)
-            .collect();
-        let mut held = self.held.until_opened(held, &bases);
-        let touched = held.map.touched(address, len);
-        for &(base, _) in &touched {
-            held.close(base);
-        }
-        if !free() {
-            // Refused: every region keeps its pages, and opens again on its
-            // next use.
-            return false;
-        }
-        for (base, how) in touched {
-            if how == Freed::Whole {
-                held.map.unmap(base);
-                held.regions.remove(&base);
+        loop {
+            // The replay lock (no execute records) and `held` (no draw
+            // opens a heap) until the host has freed the pages; and, for an
+            // open region, idle: no GPU work uses its heap.
+            let started = Instant::now();
+            let mut replay = self.replay.as_ref().map(|r| r.lock().unwrap());
+            if let Some(replayer) = &mut replay {
+                self.releases().lock_waits.add(started.elapsed());
+                if wait == ReleaseWait::Idle {
+                    replayer.settle(WaitCaller::Release);
+                }
             }
+            let held = self.held.lock().unwrap();
+            if wait == ReleaseWait::LockOnly
+                && held.release_wait(address, len, old_rule) == Some(ReleaseWait::Idle)
+            {
+                // A region opened while no lock was held: wait as for one.
+                wait = ReleaseWait::Idle;
+                continue;
+            }
+            return self.free_regions(held, address, len, free);
         }
-        true
     }
 
     fn region(&self, address: u64) -> Option<(u64, u64)> {

@@ -1221,6 +1221,53 @@ fn the_run_resolver_makes_textures_and_views_for_clears_and_barriers() {
     drop(heaps);
 }
 
+/// What this proves (docs/shader-draw-form.md §12.4 step 62): a free of a
+/// region the GPU never opened, while a list is in flight, takes no wait
+/// for the GPU, and the list's draws are made; with
+/// `ANACONDA_RELEASE_WAITS_FOR_GPU`'s old rule the same free waits for the
+/// list. The waits are read by caller, so the test does not race WARP.
+#[test]
+fn a_region_never_opened_is_freed_without_a_wait_for_the_list_in_flight() {
+    use anaconda_memory::WaitCaller;
+    use windows::Win32::System::Memory::{
+        VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+    };
+    const BYTES: usize = 0x1_0000;
+    let (_turn, gpu) = require_gpu!(warp());
+    for (old_rule, release_waits) in [(false, 0), (true, 1)] {
+        let scene = Scene::new(&gpu);
+        let heaps = TitleHeaps::new(gpu.device().clone())
+            .with_release_waits_for_gpu(old_rule)
+            .with_draw_replay(gpu.clone(), Box::new(scene.resolver()))
+            .unwrap();
+        // SAFETY: a fresh allocation, released by the free below.
+        let region = unsafe { VirtualAlloc(None, BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!region.is_null());
+        let base = region as u64;
+        heaps.commit(base, BYTES as u64).unwrap();
+        let [first, lone] = recordings();
+        let timeline = gpu.queue().timeline();
+        let sent = timeline.sent();
+        let executed = heaps.execute(&[&first, &lone]);
+        assert_eq!(timeline.sent(), sent + 1, "a list in flight");
+        assert!(heaps.release(base, 0, &mut || {
+            // SAFETY: the allocation made above, unused since.
+            unsafe { VirtualFree(region, 0, MEM_RELEASE) }.is_ok()
+        }));
+        assert_eq!(heaps.find(base), None, "the region is let go");
+        // An execute of nothing settles the list and takes the counts.
+        heaps.execute(&[]);
+        let waits = heaps.counters().unwrap().gpu_waits.unwrap();
+        assert_eq!(
+            waits.of(WaitCaller::Release).count,
+            release_waits,
+            "old rule {old_rule}"
+        );
+        assert_eq!(waits.count, 1, "the list is waited for once");
+        assert_eq!((executed.draws_made, executed.clears_made), (1, 1));
+    }
+}
+
 /// What this proves: the run's resolver names an index buffer in title
 /// memory by the GPU address of the buffer over its region, at the same
 /// offset, and names none for one outside a region or past its end.
