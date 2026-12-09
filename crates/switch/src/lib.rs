@@ -287,6 +287,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "1 gives a compute dispatch no region learned from an earlier stop, as before docs/shader-draw-form.md §12.4 step 56, to compare against; the wide entry still reports the address its loads were not given and the lines still say it. 0 gives up to four such held commits a program, counted Hatch::RegionLearnedFromStop.",
     },
     Switch {
+        name: "ANACONDA_QUEUE_PAGE_MAPPINGS_REFUSED",
+        kind: Kind::Compare { delete_in_step: 5 },
+        default: Default::Flag(false),
+        doc: "1 maps nothing at the queue's page mappings (queue slot 31) and refuses every call, as before docs/shader-draw-form.md §12.4 step 60b, to compare against: answered E_NOTIMPL, counted Hatch::PageMappingNotServed once a call. 0 maps and unmaps the title GPU ranges as views of the registered pool's pages, counted Hatch::PageMappingCpuVisible and Hatch::PageMappingSplit.",
+    },
+    Switch {
         name: "ANACONDA_LIST_UNMARKED",
         kind: Kind::Hatch { delete_in_step: 3 },
         default: Default::Text(""),
