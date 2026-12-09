@@ -127,9 +127,11 @@ fn title_gpu(
     use anaconda_d3d12::gpu::replay::Unproven;
     use anaconda_d3d12::gpu::title_memory::TitleHeaps;
     use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
+    // The title's device makes every pipeline, so the debug layer must be
+    // asked for here for `ANACONDA_D3D12_DEBUG` to reach a refusal's line.
     let gpu = Arc::new(GpuContext::new(&Adapter::enumerate(
         AdapterKind::Hardware,
-        false,
+        options.debug,
     )?)?);
     let device = gpu.device().clone();
     let heaps = TitleHeaps::with_opening(device, options.title_memory)

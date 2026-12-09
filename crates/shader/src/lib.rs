@@ -74,9 +74,10 @@ pub use compute::{
     WRITABLE_MEMORY_REGISTER, WRITABLE_MEMORY_REGISTERS,
 };
 pub use draw::{
-    draw_stop_names, fourth_barycentrics, rectangle, triangle, ColourTarget, DrawError, DrawStop,
-    Launch, Linkage, PixelLaunch, Setup, BARYCENTRICS, GEOMETRY_PROFILE, GEOMETRY_STOPS,
-    PARAMETERS_OUT, PIXEL_PROFILE, PIXEL_STOPS, STAGE_REGISTERS, VERTEX_PROFILE, VERTEX_STOPS,
+    declared_parameters, draw_stop_names, fourth_barycentrics, rectangle, triangle, ColourTarget,
+    DrawError, DrawStop, Launch, Linkage, PixelLaunch, Setup, BARYCENTRICS, GEOMETRY_PROFILE,
+    GEOMETRY_STOPS, PARAMETERS_OUT, PIXEL_PROFILE, PIXEL_STOPS, STAGE_REGISTERS, VERTEX_PROFILE,
+    VERTEX_STOPS,
 };
 pub use mesh::{assembly, mesh_stop_names, GROUP_VERTICES, WAVES_REGISTER};
 pub use provenance::{Most, Provenance};

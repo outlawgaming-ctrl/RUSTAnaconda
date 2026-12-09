@@ -16,23 +16,24 @@ use crate::shader_compiler::{dxc_profile, uses_dxc};
 use anaconda_memory::list::replay::Unresolved;
 use anaconda_memory::list::resolve::DrawFacts;
 use anaconda_memory::{
-    CompileCounts, ComputeProgram, Descriptions, DrawPipeline, KeyBytes, PipelineCounts, StageTime,
+    CallingCreates, CompileCounts, ComputeProgram, Descriptions, DrawPipeline, KeyBytes,
+    PipelineCounts, StageTime,
 };
 use anaconda_pipeline::launch::StageMap;
 use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
 use anaconda_shader::container::compute_entry_wide;
 use anaconda_shader::{
-    fxc_takes, shape_table_entries, tables_in_buffers, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST,
-    COMPUTE_STOPS, ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS, IMAGE_REGISTER, MEMORY1_REGISTER,
-    PIXEL_PROFILE, PIXEL_STOPS, PROFILE, SHAPE_ARGS_REGISTER, SHAPE_ROWS_REGISTER, VERTEX_PROFILE,
-    VERTEX_STOPS, WAVES_REGISTER, WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER,
-    WRITABLE_MEMORY_REGISTER, WRITABLE_MEMORY_REGISTERS,
+    declared_parameters, fxc_takes, shape_table_entries, tables_in_buffers, COMPUTE_REGIONS,
+    COMPUTE_REGIONS_FIRST, COMPUTE_STOPS, ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS, IMAGE_REGISTER,
+    MEMORY1_REGISTER, PIXEL_PROFILE, PIXEL_STOPS, PROFILE, SHAPE_ARGS_REGISTER,
+    SHAPE_ROWS_REGISTER, VERTEX_PROFILE, VERTEX_STOPS, WAVES_REGISTER, WRITABLE_MEMORY1_REGISTER,
+    WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER, WRITABLE_MEMORY_REGISTERS,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, CString};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::{Interface, PCSTR};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::{
@@ -706,11 +707,54 @@ fn stencil_ops(ops: &StencilOps) -> D3D12_DEPTH_STENCILOP_DESC {
 /// An entry's compiled code, or the compiler's refusal.
 type Code = Result<Vec<u8>, String>;
 
-/// An entry being compiled aside, with whether its job is over and its
-/// urgent mark, or done.
-enum Compile {
-    Aside(Receiver<Code>, JobOver, Urgent),
-    Done(Code),
+/// An entry being compiled aside (and, for a mesh pipeline's waves, made
+/// a compute state), with whether its job is over and its urgent mark, or
+/// done.
+enum Compile<T = Code> {
+    Aside(Receiver<T>, JobOver, Urgent),
+    Done(T),
+}
+
+impl<T> Compile<T> {
+    /// Its job's urgent mark while it is aside.
+    fn urgent(&self) -> Option<&Urgent> {
+        match self {
+            Compile::Aside(_, _, urgent) => Some(urgent),
+            Compile::Done(_) => None,
+        }
+    }
+}
+
+impl<U: Clone> Compile<Result<U, String>> {
+    /// What the job came to, kept once taken: with `wait`, made now by
+    /// `in_line` if the job is not over (not in line behind the workers'
+    /// other jobs; the worker's answer is dropped); else None while it
+    /// runs, with whether its job is over added to `waiting`.
+    fn answer(
+        &mut self,
+        wait: bool,
+        waiting: &mut Vec<JobOver>,
+        in_line: impl FnOnce() -> Result<U, String>,
+    ) -> Option<Result<U, String>> {
+        if let Compile::Aside(done, over, _) = self {
+            let answer = match wait {
+                true => done.try_recv().unwrap_or_else(|_| in_line()),
+                false => match done.try_recv() {
+                    Ok(answer) => answer,
+                    Err(TryRecvError::Empty) => {
+                        waiting.push(over.clone());
+                        return None;
+                    }
+                    Err(TryRecvError::Disconnected) => Err("the compile worker stopped".into()),
+                },
+            };
+            *self = Compile::Done(answer);
+        }
+        match self {
+            Compile::Done(answer) => Some(answer.clone()),
+            Compile::Aside(..) => unreachable!("done above"),
+        }
+    }
 }
 
 /// What a description's pipeline came to: its number here or why it has
@@ -761,6 +805,10 @@ pub struct DrawPipelines {
     /// Each entry compiled, or the compiler's refusal, so a refused entry
     /// many pipelines share is compiled once; or being compiled aside.
     compiled: HashMap<(String, &'static str), Compile>,
+    /// Each mesh pipeline's waves entry, by its text: its compute state,
+    /// or why it has none; or being compiled and made on a worker
+    /// ([`waves`](DrawPipelines::waves), §12.4 step 55).
+    waves: HashMap<String, Compile<ComputeState>>,
     /// Whether [`described`](DrawPipelines::described) compiles new entries
     /// aside and refuses their draws until done, instead of waiting.
     aside: bool,
@@ -811,9 +859,13 @@ pub struct DrawPipelines {
     key_bytes: KeyBytes,
     /// Programs and descriptions logged with no host pipeline.
     not_made: u64,
-    /// The graphics pipeline states, with a mesh pipeline's waves, made on
-    /// the replay thread ([`finish`](DrawPipelines::finish)).
+    /// The graphics pipeline states made on the calling thread, the
+    /// replay thread in a run ([`finish`](DrawPipelines::finish)); a mesh
+    /// pipeline's waves are made on a compile worker (§12.4 step 55).
     draw_driver: StageTime,
+    /// Each create on the calling thread: those graphics states, and a
+    /// waves state made in line (§12.4 step 53).
+    calling_creates: CallingCreates,
 }
 
 /// The bytes of text `key` holds: its entries' HLSL and its formats.
@@ -1005,6 +1057,7 @@ impl DrawPipelines {
             compute_root,
             compute_root_wide,
             compiled: HashMap::new(),
+            waves: HashMap::new(),
             aside: false,
             made: HashMap::new(),
             pipelines: Vec::new(),
@@ -1024,6 +1077,7 @@ impl DrawPipelines {
             key_bytes: KeyBytes::default(),
             not_made: 0,
             draw_driver: StageTime::default(),
+            calling_creates: CallingCreates::default(),
         }
     }
 
@@ -1045,6 +1099,7 @@ impl DrawPipelines {
             not_made: self.not_made,
             compiled_again: self.compute_states.again(),
             draw_driver: self.draw_driver,
+            calling_creates: self.calling_creates,
             never_queued_programs: indirect_stale.iter().filter(never_asked).count(),
             never_queued_descriptions: mesh_stale.iter().filter(never_described).count(),
             marked: 0,
@@ -1137,16 +1192,22 @@ impl DrawPipelines {
             (Some(vertex), VERTEX_PROFILE),
             (geometry.as_ref(), GEOMETRY_PROFILE),
             (pixel.as_ref(), PIXEL_PROFILE),
-            (waves.as_ref(), PROFILE),
         ];
+        // Once a description: the key's text is copied to look it up.
+        let marks = entries
+            .into_iter()
+            .map(|(hlsl, profile)| {
+                let compile = hlsl.and_then(|hlsl| self.compiled.get(&(hlsl.clone(), profile)));
+                compile.and_then(Compile::urgent)
+            })
+            .chain([waves
+                .as_ref()
+                .and_then(|hlsl| self.waves.get(hlsl))
+                .and_then(Compile::urgent)]);
         let mut compiling = 0;
-        for (hlsl, profile) in entries {
-            // Once a description: the key's text is copied to look it up.
-            let compile = hlsl.and_then(|hlsl| self.compiled.get(&(hlsl.clone(), profile)));
-            if let Some(Compile::Aside(_, _, urgent)) = compile {
-                urgent.raise(stored);
-                compiling += 1;
-            }
+        for urgent in marks.flatten() {
+            urgent.raise(stored);
+            compiling += 1;
         }
         self.flagged += u64::from(compiling > 0);
         self.started_by_mark += u64::from(new);
@@ -1567,8 +1628,9 @@ impl DrawPipelines {
                         waited.as_millis()
                     );
                 }
-                Err(e) => eprintln!(
-                    "[graphics] description {description}: wanted mesh pipeline not made after {} ms: {e}",
+                // Why is the line above: the refusal's facts are long.
+                Err(_) => eprintln!(
+                    "[graphics] description {description}: wanted mesh pipeline not made after {} ms",
                     waited.as_millis()
                 ),
             }
@@ -1615,9 +1677,10 @@ impl DrawPipelines {
         let ps = pixel
             .as_ref()
             .map(|hlsl| self.code(hlsl, PIXEL_PROFILE, wait, waiting));
-        let cs = waves
-            .as_ref()
-            .map(|hlsl| self.code(hlsl, PROFILE, wait, waiting));
+        let cs = match (waves, &compute_root) {
+            (Some(hlsl), Some(root)) => Some(self.waves(hlsl, root, wait, waiting)),
+            _ => None,
+        };
         let Some(vs) = vs else {
             return Ok(None);
         };
@@ -1646,12 +1709,12 @@ impl DrawPipelines {
             samples: *samples,
         };
         // The driver may take minutes over unoptimized DXIL: a line at the
-        // start shows a stall there, not after.
+        // start shows a stall there, not after. The waves' state is made
+        // already, aside unless `wait`.
         let entries = [
             (Some(vertex), VERTEX_PROFILE),
             (geometry.as_ref(), GEOMETRY_PROFILE),
             (pixel.as_ref(), PIXEL_PROFILE),
-            (waves.as_ref(), PROFILE),
         ];
         if entries
             .into_iter()
@@ -1662,6 +1725,7 @@ impl DrawPipelines {
                 self.pipelines.len()
             );
         }
+        let creating = Instant::now();
         let made = self::pipeline(
             &self.device,
             &root,
@@ -1670,11 +1734,12 @@ impl DrawPipelines {
             ps.as_deref(),
             &targets,
             state,
-        )?;
-        let waves = match (&compute_root, &cs) {
-            (Some(root), Some(cs)) => Some(compute_pipeline(&self.device, root, cs)?),
-            _ => None,
-        };
+        );
+        let graphics = creating.elapsed();
+        self.calling_creates.add(graphics);
+        let bytes = [Some(&vs), gs.as_ref(), ps.as_ref()].map(|code| code.map_or(0, Vec::len));
+        let made =
+            made.map_err(|e| format!("{e}; {}", refusal_facts(key, &targets, bytes, graphics)))?;
         let n = self.pipelines.len();
         let driver = started.elapsed() - compiled;
         self.draw_driver.add(driver);
@@ -1687,9 +1752,9 @@ impl DrawPipelines {
             compiled.as_millis(),
             vertex.len(),
             pixel.as_ref().map_or(0, String::len),
-            driver.as_millis()
+            graphics.as_millis()
         );
-        self.pipelines.push((made, waves));
+        self.pipelines.push((made, cs));
         self.made.insert(key.clone(), n);
         self.key_bytes.made += key_bytes(key);
         Ok(Some(n))
@@ -1717,29 +1782,87 @@ impl DrawPipelines {
                 }
             }
         });
-        if let Compile::Aside(done, over, _) = compile {
-            let code = match wait {
-                // Not in line behind the workers' other entries: compiled
-                // here unless already done; the worker's copy is dropped.
-                true => done
-                    .try_recv()
-                    .unwrap_or_else(|_| compiled(hlsl, profile, None)),
-                false => match done.try_recv() {
-                    Ok(code) => code,
-                    Err(TryRecvError::Empty) => {
-                        waiting.push(over.clone());
-                        return None;
-                    }
-                    Err(TryRecvError::Disconnected) => Err("the compile worker stopped".into()),
-                },
-            };
-            *compile = Compile::Done(code);
-        }
-        match compile {
-            Compile::Done(code) => Some(code.clone()),
-            Compile::Aside(..) => unreachable!("done above"),
-        }
+        compile.answer(wait, waiting, || compiled(hlsl, profile, None))
     }
+
+    /// The compute state of a mesh pipeline's waves entry `hlsl` over
+    /// `root`: compiled and made now if it is new and `wait`, else both on
+    /// a compile worker, as a compute program's are, so the calling thread
+    /// never waits for the driver over it (§12.4 step 55); None while that
+    /// job runs and not `wait`, with whether it is over added to
+    /// `waiting`. A create on the calling thread is counted in
+    /// `calling_creates`, timed without the compile; a compile refusal
+    /// counts none. The state is kept by text even when the graphics
+    /// create of the description that asked for it is refused: another
+    /// description may share the text, and the worker's time is spent.
+    fn waves(
+        &mut self,
+        hlsl: &str,
+        root: &ID3D12RootSignature,
+        wait: bool,
+        waiting: &mut Vec<JobOver>,
+    ) -> Option<ComputeState> {
+        let mut took = None;
+        let device = &self.device;
+        let mut in_line = || {
+            let code = compiled(hlsl, PROFILE, None);
+            let created = code.is_ok();
+            let creating = Instant::now();
+            let state = waves_state(device, root, code, None);
+            took = created.then(|| creating.elapsed());
+            state
+        };
+        if !self.waves.contains_key(hlsl) {
+            self.key_bytes.compiled += hlsl.len();
+            let compile = match wait {
+                true => Compile::Done(in_line()),
+                false => {
+                    let (device, root) = (device.clone(), root.clone());
+                    let state = move |code, worker: &Worker| {
+                        waves_state(&device, &root, code, Some(worker))
+                    };
+                    let (done, over, urgent) = aside(hlsl.into(), PROFILE, Class::Draw, state);
+                    Compile::Aside(done, over, urgent)
+                }
+            };
+            self.waves.insert(hlsl.to_string(), compile);
+        }
+        let compile = self.waves.get_mut(hlsl).expect("inserted above");
+        let state = compile.answer(wait, waiting, &mut in_line);
+        if let Some(took) = took {
+            self.calling_creates.add(took);
+        }
+        state
+    }
+}
+
+/// The compute state of a mesh pipeline's waves `code` over `root`,
+/// logged with its time and size. On a `worker`, the driver's time is its
+/// [`Stage::Driver`]. An error is returned, not logged.
+fn waves_state(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    code: Code,
+    worker: Option<&Worker>,
+) -> ComputeState {
+    let cs = code?;
+    if let Some(worker) = worker {
+        worker.enter(Stage::Driver);
+    }
+    let started = Instant::now();
+    let state = compute_pipeline(device, root, &cs)
+        .map_err(|e| format!("the waves: {e} (code of {} bytes)", cs.len()))?;
+    let place = if worker.is_some() {
+        "on a compile worker"
+    } else {
+        "in line"
+    };
+    eprintln!(
+        "[graphics] mesh waves: compute state made in {} ms from {} bytes, {place}",
+        started.elapsed().as_millis(),
+        cs.len()
+    );
+    Ok(state)
 }
 
 /// `code`'s compute pipeline state over `root`, for compute program
@@ -1809,6 +1932,38 @@ fn compute_pipeline_of(
         waves: None,
         tables: facts.tables.clone(),
     }
+}
+
+/// What a graphics pipeline `key` the driver refused was, for its line
+/// (§12.4 step 53): `targets`, the carried state, the vertex, geometry and
+/// pixel code's bytes (`bytes`, 0 for none), the parameters each entry
+/// declares in its `Vertex` and `Linked` structures, in order (the host
+/// matches the stages register for register), and the create's time
+/// `took`. Made only for a refusal.
+fn refusal_facts(
+    key: &PipelineKey,
+    targets: &Targets,
+    bytes: [usize; 3],
+    took: Duration,
+) -> String {
+    let (vertex, geometry, pixel, _, _, state, _) = key;
+    let [vs, gs, ps] = bytes;
+    let vertex_out = declared_parameters(vertex, "Vertex");
+    let pixel_in = pixel
+        .as_deref()
+        .map(|pixel| declared_parameters(pixel, "Linked"));
+    let geometry = geometry.as_deref().map_or(String::new(), |geometry| {
+        format!(
+            ", geometry Vertex {:?} Linked {:?}",
+            declared_parameters(geometry, "Vertex"),
+            declared_parameters(geometry, "Linked")
+        )
+    });
+    format!(
+        "refused in {} ms; code bytes vertex {vs} geometry {gs} pixel {ps}; parameters: vertex \
+         Vertex {vertex_out:?}{geometry}, pixel Linked {pixel_in:?}; {targets:?}; {state:?}",
+        took.as_millis()
+    )
 }
 
 /// What `p` makes a pipeline from.

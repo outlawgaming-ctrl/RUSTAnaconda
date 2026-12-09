@@ -5191,3 +5191,93 @@ compute, and drawn from what the waves exported.
     run on Windows CI, WARP or in the game. The next run should show the
     new span lines, the totals and `HeapRecordPartlyGiven`, programs
     widened and their wide compile times, and which stops remain.
+53. Built, a refused pipeline says what it was, and the calling thread's
+    driver creates are timed (after runs in which the title's own hang
+    watchdog ended the run with the mesh tiers on, and ten mesh
+    pipelines were refused `E_INVALIDARG` with nothing else said). The
+    title's device now asks for the debug layer with
+    `ANACONDA_D3D12_DEBUG=1` (`crates/host/src/title.rs`): before, its
+    flag was off whatever the switch said, so step 51's `; debug layer:`
+    text could never be printed in a title run. Known cost, said in the
+    switch's doc line: with the switch on and no Graphics Tools the
+    title's GPU is not made (`no GPU for the title's memory`).
+    A graphics pipeline the driver refuses now says, built only on the
+    refused path: `refused in T ms; code bytes vertex V geometry G pixel
+    P; parameters: vertex Vertex [..]` (with a geometry entry also
+    `geometry Vertex [..] Linked [..]`) `, pixel Linked [..]; Targets
+    {..}; Carried {..}`. The parameter lists are the `PARAMn` numbers
+    each entry declares in its structure, in order
+    (`anaconda_shader::declared_parameters`, read from the entries'
+    text): the host matches the stages register for register, so two
+    different orders put one parameter in two registers.
+    `DrawPipelines::finish` times the graphics create on its own
+    (`made in G ms`; the waves' state is step 55's) and counts each
+    driver create on the calling thread in `CallingCreates`: every one,
+    those longer than `SLOW_CALLING_CREATE` (1 s), and the longest. The
+    measure line says `calling-thread creates N (S slow, longest L ms)`
+    after `draw driver`. This is the guard for host work on a title
+    thread: about 30 s of it with no title frame ends the run. No hatch:
+    nothing is skipped.
+    Proof: compiled, unit tested (the parameter order read from entry
+    text, setup fields and other structures left out; a create at the
+    limit not slow, one just over it slow, seen failing with the bound
+    moved; the measure line), clippy-clean for a Windows target. Not run
+    on WARP or in the game.
+
+54. Built, every stage declares the handed-on parameters by number (the
+    likely cause of step 53's refusals, the code decides).
+    `Lowered::handed_on()` gave the exported parameters in layout order,
+    the order their slots were first visited, which a branch can put
+    out of parameter order; the vertex and mesh assembly entries
+    declared `Vertex` in that order, the pixel `Linked` in ascending
+    order. It now sorts. Callers: `vertex` and `assembly` declare
+    `Vertex` from it and set fields by name; the rectangle and triangle
+    geometry heads declare `Vertex` from it and copy by name;
+    `container.rs` hands it to the pixel (`Linkage::handed_on`, taken as
+    a set) and keeps it in `DrawEntry::handed_on` for the geometry
+    entries; the api keys pixel entries by it. Only declarations move,
+    and only for programs that export out of order. No switch, no hatch.
+    Proof: unit tested: a vertex, its rectangle head and its pixel, and
+    a mesh assembly entry and its pixel, over slots placed `[PARAM 7,
+    PARAM 2]`, all declare `[2, 7]`; both tests failed before the sort.
+    That this is why the ten were refused is inferred until a run shows
+    none of them refused (step 53's line names both orders if any are).
+
+55. Built, a mesh pipeline's waves' compute state is made on a compile
+    worker. `finish` made it on the calling thread, the replay thread in
+    a run, under the draws lock, and the driver can take many seconds
+    over unoptimized DXIL; with the mesh tiers on, many more mesh
+    pipelines are made in a run, and the title's watchdog ended it. The
+    waves entry now has its own job (`DrawPipelines::waves`, kept by
+    text), queued as its compile was (`Class::Draw`, same rank), whose
+    closure also makes the compute state, as a compute program's jobs do
+    (`Stage::Driver` on the worker). The draw stays refused
+    `PipelineCompiling` until the job is over; `urgent_described` still
+    finds the job's mark, so the mesh tiers raise it. With `wait`
+    (pipelines made at creation, or without `compile_aside`) it is made
+    in line and counted in `CallingCreates`, timed without its compile;
+    a compile refusal counts no create. Known cost: the waves' job now
+    starts with the other entries, before the graphics create, so a
+    description whose graphics state the driver refuses still costs a
+    worker the waves' create (before, the refusal came first), and the
+    state stays kept by its text. It is kept, not dropped: another
+    description may share the text, and dropping it would make that one
+    pay the create again. The refused line prints the refusal's facts
+    once; the wanted line after it no longer repeats them. `Compile` is generic over
+    its answer, and `Compile::answer` serves both entries and waves.
+    Log line: `[graphics] mesh waves: compute state made in C ms from B
+    bytes, on a compile worker` (or `in line`). The graphics state stays
+    on the calling thread (old-order runs: at most tens of ms); step
+    53's counter says whether it must move too. No switch: the old path
+    is the fault, nothing to compare. No hatch.
+    Proof: compiled and clippy-clean for a Windows target. A WARP test
+    (with its vertex and pixel entries compiled, a mesh description
+    refused `PipelineCompiling` while its waves' job runs, then made
+    with waves, its graphics state the only calling-thread create; the
+    old path would count two; a raise to `MeshRefused` flags the
+    description through the waves' job's mark alone, with the tiers on)
+    is compiled for Windows but not run here.
+    Not run in the game. What a run must show: no watchdog exception
+    with `ANACONDA_MESH_TIERS=1`, `calling-thread creates` with 0 slow,
+    and the final measure line with pipeline counts, not `pipelines
+    busy`.
