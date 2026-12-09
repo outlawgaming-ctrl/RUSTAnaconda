@@ -37,6 +37,9 @@ pub const UNKNOWN_STALES_ARGUMENTS_SWITCH: &str = "ANACONDA_UNKNOWN_STALES_ARGUM
 /// docs/shader-draw-form.md §12.4 step 51; off (the default), they are
 /// stored as urgent.
 pub const MESH_TIERS_SWITCH: &str = "ANACONDA_MESH_TIERS";
+/// Switch leaving a wide compute entry's job in its program's tier, as
+/// before docs/shader-draw-form.md §12.4 step 56.
+pub const WIDE_ENTRY_NOT_FIRST_SWITCH: &str = "ANACONDA_WIDE_ENTRY_NOT_FIRST";
 
 /// How frames reach the window, from [`PRESENTER_SWITCH`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,6 +147,10 @@ pub struct Options {
     /// [`MESH_TIERS_SWITCH`]; off, they are stored as urgent, the old order
     /// as the compare switch it replaced gave it.
     pub mesh_tiers: bool,
+    /// Whether a wide compute entry's job stays in its program's tier, not
+    /// first in the compile queue, from [`WIDE_ENTRY_NOT_FIRST_SWITCH`]
+    /// (docs/shader-draw-form.md §12.4 step 56).
+    pub wide_entry_not_first: bool,
 }
 
 impl Options {
@@ -172,6 +179,7 @@ impl Options {
             draw_probe: switches.count(DRAW_PROBE_SWITCH),
             unknown_stales_arguments: switches.flag(UNKNOWN_STALES_ARGUMENTS_SWITCH),
             mesh_tiers: switches.flag(MESH_TIERS_SWITCH),
+            wide_entry_not_first: switches.flag(WIDE_ENTRY_NOT_FIRST_SWITCH),
         })
     }
 }
@@ -262,6 +270,7 @@ mod tests {
                 draw_probe: 0,
                 unknown_stales_arguments: false,
                 mesh_tiers: false,
+                wide_entry_not_first: false,
             })
         );
     }
@@ -282,6 +291,7 @@ mod tests {
             (DRAW_PROBE_SWITCH, "8"),
             (UNKNOWN_STALES_ARGUMENTS_SWITCH, "1"),
             (MESH_TIERS_SWITCH, "1"),
+            (WIDE_ENTRY_NOT_FIRST_SWITCH, "1"),
         ]);
         assert_eq!(
             Options::from_switches(&s),
@@ -299,6 +309,7 @@ mod tests {
                 draw_probe: 8,
                 unknown_stales_arguments: true,
                 mesh_tiers: true,
+                wide_entry_not_first: true,
             })
         );
     }
@@ -451,6 +462,26 @@ mod tests {
         let switch = REGISTRY
             .iter()
             .find(|s| s.name == UNHELD_SLOT_REFUSED_SWITCH);
+        assert!(matches!(
+            switch.map(|s| s.kind),
+            Some(Kind::Compare { delete_in_step: 5 })
+        ));
+    }
+
+    #[test]
+    fn a_wide_entry_not_first_is_an_old_path_off_by_default_with_a_deletion_step() {
+        let default = Options::from_switches(&Switches::defaults());
+        assert_eq!(default.map(|o| o.wide_entry_not_first), Ok(false));
+        let banner = switches(&[(WIDE_ENTRY_NOT_FIRST_SWITCH, "1")]).banner();
+        assert!(
+            banner.contains(
+                "ANACONDA_WIDE_ENTRY_NOT_FIRST=1  old path for comparing, deleted in step 5"
+            ),
+            "{banner}"
+        );
+        let switch = REGISTRY
+            .iter()
+            .find(|s| s.name == WIDE_ENTRY_NOT_FIRST_SWITCH);
         assert!(matches!(
             switch.map(|s| s.kind),
             Some(Kind::Compare { delete_in_step: 5 })

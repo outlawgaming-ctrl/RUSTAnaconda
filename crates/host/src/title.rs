@@ -158,6 +158,9 @@ fn title_gpu(
                 if let Some(resolver) = heaps.resolver().filter(|_| options.mesh_tiers) {
                     resolver.mesh_tiers();
                 }
+                if let Some(resolver) = heaps.resolver().filter(|_| options.wide_entry_not_first) {
+                    resolver.wide_entry_not_first();
+                }
                 if let Some(resolver) = heaps.resolver().filter(|_| options.heap_records_not_given)
                 {
                     resolver.give_no_heap_record_regions();

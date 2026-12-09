@@ -512,6 +512,13 @@ impl DrawResolver {
         self.draws.lock().unwrap().mesh_tiers();
     }
 
+    /// Leaves a wide compute entry's job in its program's tier, as before
+    /// docs/shader-draw-form.md §12.4 step 56
+    /// (`ANACONDA_WIDE_ENTRY_NOT_FIRST`), to compare against.
+    pub fn wide_entry_not_first(&self) {
+        self.draws.lock().unwrap().wide_entry_not_first();
+    }
+
     /// Gives a compute dispatch no region for the buffer a view heap
     /// record at a root constant's index names, as before
     /// docs/shader-draw-form.md §12.4 step 52
