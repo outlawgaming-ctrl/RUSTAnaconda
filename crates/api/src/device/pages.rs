@@ -16,7 +16,7 @@
 
 use super::list;
 use super::trace;
-use crate::physical::{self, PAGE};
+use crate::physical::{self, PoolRefusal, PAGE};
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::list::{u32_at, u64_at};
 use std::collections::BTreeMap;
@@ -37,12 +37,22 @@ const BATCH_RANGES_AT: usize = 16;
 const RANGE_BYTES: usize = 12;
 const RANGE_WORDS: usize = RANGE_BYTES / 4;
 
-/// The most batches a call, and ranges a batch, that are read: well above
-/// any count a logged call passed, so only a misread call meets them, and
-/// a call copies at most 256 * 24 bytes of batches and 256 * 256 * 12 of
-/// records.
-const BATCHES_MAX: u32 = 256;
+/// The most batches a call, and ranges a batch, that are read. The
+/// title's list of commands has no bound of its own, so the batch cap
+/// only stops a misread call: a call copies at most 65,536 * 24 bytes of
+/// batches. The record cap is well above any count a logged batch passed.
+const BATCHES_MAX: u32 = 1 << 16;
 const RANGES_MAX: u32 = 256;
+
+/// A record's kind: map pool pages at the batch's cursor, or unmap pages
+/// there (its pool page word then unused).
+const KIND_MAP: u32 = 1;
+const KIND_UNMAP: u32 = 2;
+
+/// The most pages one batch maps or unmaps: well above what one command
+/// of the title covers, so only a misread batch meets it, and the per-page
+/// pool lookups of a batch stay bounded.
+const BATCH_PAGES_MAX: u64 = 1 << 12;
 
 /// The calls whose batches and ranges are printed, and how many of each a
 /// call and a batch: the rest are counted only.
@@ -115,6 +125,11 @@ pub(super) enum Refusal {
     PoolNotRegistered,
     FifthWordNotZero,
     RangeLayoutNotKnown,
+    KindNotKnown(u32),
+    NoPages,
+    TooManyPages,
+    NotInOneRange,
+    Pool(PoolRefusal),
 }
 
 impl fmt::Display for Refusal {
@@ -130,6 +145,16 @@ impl fmt::Display for Refusal {
             Refusal::PoolNotRegistered => "the pool is not a registered range",
             Refusal::FifthWordNotZero => "the fifth word is not 0",
             Refusal::RangeLayoutNotKnown => "the range layout is not known",
+            Refusal::KindNotKnown(kind) => {
+                return write!(
+                    f,
+                    "a record's kind {kind:#x} is not {KIND_MAP} or {KIND_UNMAP}"
+                )
+            }
+            Refusal::NoPages => "a record has no pages",
+            Refusal::TooManyPages => "a batch has more pages than are served",
+            Refusal::NotInOneRange => "a batch's span is not inside one physical-page range",
+            Refusal::Pool(why) => return why.fmt(f),
         })
     }
 }
@@ -332,6 +357,123 @@ pub(super) fn take(hatches: &HatchTally, words: Words) -> Refusal {
         eprintln!("[graphics] {}", out.join("\n[graphics] "));
     }
     refusal
+}
+
+/// What a range record asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Map,
+    Unmap,
+}
+
+/// A range record, `[kind, first pool page, page count]`: map `count`
+/// pages of the registered pool from page index `first`, or unmap `count`
+/// pages, at the batch's cursor, which then moves on `count` pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Record {
+    kind: Kind,
+    first: u32,
+    count: u32,
+}
+
+impl Record {
+    /// The record the words make, or why they make none.
+    fn from_words([kind, first, count]: [u32; RANGE_WORDS]) -> Result<Record, Refusal> {
+        let kind = match kind {
+            KIND_MAP => Kind::Map,
+            KIND_UNMAP => Kind::Unmap,
+            other => return Err(Refusal::KindNotKnown(other)),
+        };
+        if count == 0 {
+            return Err(Refusal::NoPages);
+        }
+        Ok(Record { kind, first, count })
+    }
+}
+
+/// A run of pages to map (consecutive pages `page..` of one section, at
+/// `at`) or to unmap (from `at`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Run {
+    Map { at: u64, page: u64, pages: u64 },
+    Unmap { at: u64, pages: u64 },
+}
+
+/// A batch's runs, its records in order from `address`, or why the batch
+/// is refused, checked whole before anything is mapped: each record's
+/// kind and count, its pages against [`BATCH_PAGES_MAX`], the span
+/// inside one physical-page range (`in_range(at, pages)`), and each map's
+/// pool pages one run (`pool_run(first, count)` gives its first page).
+fn batch_runs(
+    address: u64,
+    words: &[[u32; RANGE_WORDS]],
+    pool_run: impl Fn(u64, u64) -> Result<u64, PoolRefusal>,
+    in_range: impl Fn(u64, u64) -> bool,
+) -> Result<Vec<Run>, Refusal> {
+    let records = words
+        .iter()
+        .map(|&w| Record::from_words(w))
+        .collect::<Result<Vec<_>, _>>()?;
+    let pages: u64 = records.iter().map(|r| u64::from(r.count)).sum();
+    if pages > BATCH_PAGES_MAX {
+        return Err(Refusal::TooManyPages);
+    }
+    if !in_range(address, pages) {
+        return Err(Refusal::NotInOneRange);
+    }
+    let mut at = address;
+    let mut runs = Vec::with_capacity(records.len());
+    for record in records {
+        let pages = u64::from(record.count);
+        runs.push(match record.kind {
+            Kind::Map => {
+                let page = pool_run(record.first.into(), pages).map_err(Refusal::Pool)?;
+                Run::Map { at, page, pages }
+            }
+            Kind::Unmap => Run::Unmap { at, pages },
+        });
+        // Inside the range `in_range` checked: no overflow.
+        at += pages * PAGE;
+    }
+    Ok(runs)
+}
+
+/// `runs` with each joined to the run before it when it follows on: a map
+/// in address and in pages, an unmap in address; and the maps that follow
+/// on in address only, each a split of one title GPU range into views.
+fn merged(runs: impl IntoIterator<Item = Run>) -> (Vec<Run>, u64) {
+    let mut out: Vec<Run> = Vec::new();
+    let mut splits = 0;
+    for run in runs {
+        match (out.last_mut(), run) {
+            (
+                Some(Run::Map { at, page, pages }),
+                Run::Map {
+                    at: next,
+                    page: next_page,
+                    pages: more,
+                },
+            ) if *at + *pages * PAGE == next => {
+                if *page + *pages == next_page {
+                    *pages += more;
+                } else {
+                    splits += 1;
+                    out.push(run);
+                }
+            }
+            (
+                Some(Run::Unmap { at, pages }),
+                Run::Unmap {
+                    at: next,
+                    pages: more,
+                },
+            ) if *at + *pages * PAGE == next => {
+                *pages += more;
+            }
+            _ => out.push(run),
+        }
+    }
+    (out, splits)
 }
 
 #[cfg(test)]
@@ -603,5 +745,143 @@ mod tests {
         let good = batch(GPU, 1, 0, one.as_ptr() as u64);
         let words = [1, good.as_ptr() as usize, POOL as usize, 4, 0, 0, 0, 0];
         assert_eq!(take(&hatches, words), Refusal::RangeLayoutNotKnown);
+    }
+
+    /// A record's words.
+    fn rec(kind: u32, first: u32, count: u32) -> [u32; RANGE_WORDS] {
+        [kind, first, count]
+    }
+
+    /// Pool page `i` is page `0x100 + i`, for a pool of `POOL_PAGES`.
+    const POOL_PAGES: u64 = 8;
+    fn pool_run(first: u64, count: u64) -> Result<u64, PoolRefusal> {
+        match first.checked_add(count) {
+            Some(end) if end <= POOL_PAGES => Ok(0x100 + first),
+            _ => Err(PoolRefusal::PastThePool),
+        }
+    }
+    fn anywhere(_: u64, _: u64) -> bool {
+        true
+    }
+    fn runs_of(address: u64, words: &[[u32; RANGE_WORDS]]) -> Result<Vec<Run>, Refusal> {
+        batch_runs(address, words, pool_run, anywhere)
+    }
+
+    #[test]
+    fn a_record_maps_pool_pages_at_the_cursor_or_unmaps_there() {
+        assert_eq!(
+            runs_of(GPU, &[rec(1, 3, 1)]),
+            Ok(vec![Run::Map {
+                at: GPU,
+                page: 0x103,
+                pages: 1
+            }])
+        );
+        // Mixed kinds move the cursor by each record's count.
+        let mixed = [rec(2, 0, 3), rec(1, 5, 1), rec(1, 0, 2)];
+        assert_eq!(
+            runs_of(GPU, &mixed),
+            Ok(vec![
+                Run::Unmap { at: GPU, pages: 3 },
+                Run::Map {
+                    at: GPU + 3 * PAGE,
+                    page: 0x105,
+                    pages: 1
+                },
+                Run::Map {
+                    at: GPU + 4 * PAGE,
+                    page: 0x100,
+                    pages: 2
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn a_batch_is_refused_whole_by_its_first_bad_record() {
+        let refused = |words: &[[u32; RANGE_WORDS]]| runs_of(GPU, words).unwrap_err();
+        assert_eq!(
+            refused(&[rec(1, 0, 1), rec(0, 0, 1)]),
+            Refusal::KindNotKnown(0)
+        );
+        assert_eq!(refused(&[rec(3, 0, 1)]), Refusal::KindNotKnown(3));
+        assert_eq!(refused(&[rec(2, 0, 0)]), Refusal::NoPages);
+        assert_eq!(
+            refused(&[rec(1, 7, 1), rec(1, 7, 2)]),
+            Refusal::Pool(PoolRefusal::PastThePool),
+            "the pool's last page, then past it"
+        );
+        assert_eq!(
+            refused(&[rec(0, 0, 1)]).to_string(),
+            "a record's kind 0x0 is not 1 or 2",
+            "printed by value"
+        );
+        // The page cap, at and past it.
+        let max = BATCH_PAGES_MAX as u32;
+        assert!(runs_of(GPU, &[rec(2, 0, max)]).is_ok());
+        assert_eq!(
+            refused(&[rec(2, 0, max), rec(2, 0, 1)]),
+            Refusal::TooManyPages
+        );
+        // The span outside a range.
+        let nowhere = batch_runs(GPU, &[rec(2, 0, 1)], pool_run, |_, _| false);
+        assert_eq!(nowhere, Err(Refusal::NotInOneRange));
+    }
+
+    #[test]
+    fn adjacent_runs_merge_and_a_pool_gap_splits() {
+        let map = |at, page, pages| Run::Map { at, page, pages };
+        // A batch of consecutive records, then a batch that follows on.
+        let one = runs_of(GPU, &[rec(1, 0, 1), rec(1, 1, 1), rec(1, 2, 1)]).unwrap();
+        let two = runs_of(GPU + 3 * PAGE, &[rec(1, 3, 1)]).unwrap();
+        assert_eq!(
+            merged(one.into_iter().chain(two)),
+            (vec![map(GPU, 0x100, 4)], 0)
+        );
+        // Following on in address, not in pool pages: two views, one split.
+        let gap = runs_of(GPU, &[rec(1, 0, 1), rec(1, 5, 1)]).unwrap();
+        assert_eq!(
+            merged(gap),
+            (vec![map(GPU, 0x100, 1), map(GPU + PAGE, 0x105, 1)], 1)
+        );
+        // Not following on in address: no split.
+        let apart = [map(GPU, 0x100, 1), map(GPU + 2 * PAGE, 0x101, 1)];
+        assert_eq!(merged(apart), (apart.to_vec(), 0));
+        // Unmaps that follow on join; an unmap of n pages stays one.
+        let unmaps = [
+            Run::Unmap { at: GPU, pages: 2 },
+            Run::Unmap {
+                at: GPU + 2 * PAGE,
+                pages: 3,
+            },
+        ];
+        assert_eq!(merged(unmaps), (vec![Run::Unmap { at: GPU, pages: 5 }], 0));
+    }
+
+    #[test]
+    fn map_unmap_map_of_one_address_keeps_its_order() {
+        let calls = [
+            runs_of(GPU, &[rec(1, 0, 1)]).unwrap(),
+            runs_of(GPU, &[rec(2, 0, 1)]).unwrap(),
+            runs_of(GPU, &[rec(1, 4, 1)]).unwrap(),
+        ];
+        let (runs, splits) = merged(calls.into_iter().flatten());
+        assert_eq!(splits, 0);
+        assert_eq!(
+            runs,
+            [
+                Run::Map {
+                    at: GPU,
+                    page: 0x100,
+                    pages: 1
+                },
+                Run::Unmap { at: GPU, pages: 1 },
+                Run::Map {
+                    at: GPU,
+                    page: 0x104,
+                    pages: 1
+                },
+            ]
+        );
     }
 }
