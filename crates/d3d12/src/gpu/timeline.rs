@@ -58,13 +58,20 @@ impl Shared {
     fn look(&self, now: Instant) {
         // SAFETY: the fence is live.
         let completed = unsafe { self.fence.GetCompletedValue() };
+        // The fence reads removed once the device is; a removal already
+        // recorded counts too, so the watch's last look always dumps.
+        let removed = completed == FENCE_REMOVED || self.health.recorded().is_some();
         let (slow, late, suspect, dump) = {
             let mut ring = lock(&self.ring);
-            let slow = ring.finished(completed, now);
-            let late = ring.late(now);
-            let suspect = completed == FENCE_REMOVED || !late.is_empty();
-            let dump = if suspect { ring.dump(now) } else { Vec::new() };
-            (slow, late, suspect, dump)
+            if removed {
+                (None, Vec::new(), true, ring.removed(now))
+            } else {
+                let slow = ring.finished(completed, now);
+                let late = ring.late(now);
+                let suspect = !late.is_empty();
+                let dump = if suspect { ring.dump(now) } else { Vec::new() };
+                (slow, late, suspect, dump)
+            }
         };
         if let Some(slow) = slow {
             eprintln!("d3d12: {slow}");
@@ -280,7 +287,11 @@ fn watch(s: &Shared) {
             }
         }
         if s.health.recorded().is_some() {
-            // A removed device finishes nothing more: nothing to watch.
+            // A removed device finishes nothing more: nothing to watch. A
+            // fence wait may have recorded the removal after this wake's
+            // look: one more look dumps the ring then, and `dump_due`
+            // keeps it to once (§12.4 step 61).
+            s.look(Instant::now());
             return;
         }
     }
