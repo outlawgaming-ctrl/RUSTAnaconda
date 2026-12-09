@@ -21,6 +21,7 @@
 //! Everything that can be decided without a GPU (switch parsing, the
 //! compile workers' queue order and which entries are urgent, the order
 //! work held for the GPU is let go, a slow open made with its lock let go,
+//! the commits a heap record's walk skips after a failed open,
 //! the resolve lines said once, which compiler an entry goes to and where
 //! DXC is found, ring sub-allocation, frame slots, fence event bookkeeping,
 //! letterbox placement, the hang watch, present results) is in modules
@@ -34,6 +35,7 @@ pub mod fence_ring;
 pub mod open_slot;
 pub mod options;
 pub mod placement;
+pub mod refused_opens;
 pub mod removal;
 pub mod said;
 pub mod shader_compiler;
