@@ -182,7 +182,7 @@ pub const REGISTRY: &[Switch] = &[
         name: "ANACONDA_D3D12_DEBUG",
         kind: Kind::Debug,
         default: Default::Flag(false),
-        doc: "1: the D3D12 debug layer and DRED (breadcrumbs and page faults logged when the device is removed). Slow.",
+        doc: "1: the D3D12 debug layer and DRED (breadcrumbs and page faults logged when the device is removed), on the title's device too, so a refused pipeline's line names the layer's errors. Slow. Needs Graphics Tools: without them the title runs with no GPU (\"no GPU for the title's memory\").",
     },
     Switch {
         name: "ANACONDA_TITLE_MEMORY_OPEN",
