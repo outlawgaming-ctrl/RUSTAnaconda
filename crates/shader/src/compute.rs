@@ -418,6 +418,21 @@ lds_written[b] = 0u;
         } else {
             ""
         };
+        // A wide entry's miss is one static for all the group's waves:
+        // cleared before each run and reported right after the run that
+        // stopped, so a later wave's miss does not overwrite it (§12.4
+        // step 56).
+        let (clear, report) = match (self.reports_miss(), self.barriers.is_empty()) {
+            (false, _) => ("", ""),
+            (true, true) => (
+                "missed_set = 0u;\n",
+                "if (ld(STATUS) != ENDED)\n{\nreport_miss();\n}\n",
+            ),
+            (true, false) => (
+                "missed_set = 0u;\n",
+                "uint after = ld(STATUS);\nif (after != ENDED && after != AT_BARRIER)\n{\nreport_miss();\n}\n",
+            ),
+        };
         text += &format!(
             "[fastopt] for (uint w = 0u; w < GROUP_WAVES; w++)
 {{
@@ -432,8 +447,8 @@ live = 0u;
 wave_base = (wave.x * GROUP_WAVES + v) * WAVE_DWORDS;
 if (ld(STATUS) == RUNNING)
 {{
-run();
-}}
+{clear}run();
+{report}}}
 {release}}}
 }}
 [fastopt] for (uint e = 0u; e < GROUP_WAVES; e++)
@@ -445,7 +460,7 @@ if (ld(STATUS) != ENDED)
 }}
 }}
 ",
-            stopped = self.stopped_calls()
+            stopped = "count_stop();\n"
         );
         text
     }
@@ -457,7 +472,8 @@ if (ld(STATUS) != ENDED)
         self.regions > COMPUTE_REGIONS_FIRST
     }
 
-    /// What the compute entry calls for a wave that stopped.
+    /// What the one-wave compute entry calls for a wave that stopped; the
+    /// grouped entry reports its miss after the run that stopped.
     fn stopped_calls(&self) -> &'static str {
         if self.reports_miss() {
             "count_stop();\nreport_miss();\n"

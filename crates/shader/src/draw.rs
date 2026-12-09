@@ -299,8 +299,9 @@ pub fn draw_stop_names(stops: &[Stop]) -> Vec<String> {
 }
 
 /// The slots of a `stops` buffer, in [`draw_stop_names`]' order, that
-/// count a load from memory the wave was not given, or not dword-aligned
-/// (`anaconda_wave::memory::NOT_GIVEN`), in a program whose stop table is
+/// count a load from memory the wave was not given, or a non-scalar load
+/// not dword-aligned (`anaconda_wave::memory::NOT_GIVEN`; a scalar load
+/// not aligned stops as `SCALAR_UNALIGNED`), in a program whose stop table is
 /// `stops`, a callee's code run's included: the stops a wide compute
 /// entry's reported address may explain (docs/shader-draw-form.md §12.4
 /// step 56).

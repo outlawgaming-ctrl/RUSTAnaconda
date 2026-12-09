@@ -689,7 +689,7 @@ fn a_wide_entry_reports_its_last_missed_address_after_the_stop_slots_and_no_othe
     // barrier), each in its wide and default entry.
     let alone = [&STORE_X2[..], &ADD_GLC].concat();
     let together = [&LDS_WRITE_READ2[..], &[BARRIER, ENDPGM]].concat();
-    for words in [program(&alone), together] {
+    for (words, grouped) in [(program(&alone), false), (together, true)] {
         let wide = lower_compute_wide(&words, STEP_LIMIT);
         let entry = wide.compute_waves(GROUP_THREADS).unwrap();
         let flag = format!(
@@ -706,10 +706,32 @@ fn a_wide_entry_reports_its_last_missed_address_after_the_stop_slots_and_no_othe
         ] {
             assert!(entry.contains(line), "{line}");
         }
-        // Declared once and called once, after the wave's stop is counted.
+        // Declared once and called once.
         assert_eq!(entry.matches("report_miss()").count(), 2);
-        let (counted, called) = (entry.rfind("count_stop();"), entry.rfind("report_miss();"));
-        assert!(counted < called, "{entry}");
+        let called = entry.rfind("report_miss();").unwrap();
+        if grouped {
+            // The group's waves share the static: cleared before each run,
+            // reported right after the run that stopped, before a later
+            // wave's run can overwrite it.
+            assert_eq!(
+                entry.matches("missed_set = 0u;").count(),
+                2,
+                "declared, cleared"
+            );
+            let cleared = entry.rfind("missed_set = 0u;").unwrap();
+            let ran = cleared + entry[cleared..].find("run();").unwrap();
+            assert!(ran < called, "{entry}");
+            assert!(!entry[ran + 1..called].contains("run();"), "{entry}");
+            assert!(entry.contains("if (after != ENDED && after != AT_BARRIER)"));
+        } else {
+            // After the wave's stop is counted.
+            assert!(entry.rfind("count_stop();").unwrap() < called, "{entry}");
+            assert_eq!(
+                entry.matches("missed_set = 0u;").count(),
+                1,
+                "declared only"
+            );
+        }
         assert_eq!(wide.miss_dwords(), MISS_DWORDS);
         let default = lower_compute(&words, STEP_LIMIT);
         let entry = default.compute_waves(GROUP_THREADS).unwrap();
