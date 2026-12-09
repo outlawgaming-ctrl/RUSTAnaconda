@@ -1903,11 +1903,12 @@ impl DrawPipelines {
     ) -> Option<ComputeState> {
         let mut took = None;
         let device = &self.device;
+        let text = (shape_table_entries(hlsl), hlsl.len());
         let mut in_line = || {
             let code = compiled(hlsl, PROFILE, None);
             let created = code.is_ok();
             let creating = Instant::now();
-            let state = waves_state(device, root, code, None);
+            let state = waves_state(device, root, code, text, None);
             took = created.then(|| creating.elapsed());
             state
         };
@@ -1918,7 +1919,7 @@ impl DrawPipelines {
                 false => {
                     let (device, root) = (device.clone(), root.clone());
                     let state = move |code, worker: &Worker| {
-                        waves_state(&device, &root, code, Some(worker))
+                        waves_state(&device, &root, code, text, Some(worker))
                     };
                     let (done, over, urgent) = aside(hlsl.into(), PROFILE, Class::Draw, state);
                     Compile::Aside(done, over, urgent)
@@ -1936,12 +1937,16 @@ impl DrawPipelines {
 }
 
 /// The compute state of a mesh pipeline's waves `code` over `root`,
-/// logged with its time and size. On a `worker`, the driver's time is its
-/// [`Stage::Driver`]. An error is returned, not logged.
+/// logged with its time and size and its `text`'s static shape table
+/// entries and chars: whether the pipelines that lose the device hold the
+/// largest constant tables (docs/shader-draw-form.md §12.4 step 64). On a
+/// `worker`, the driver's time is its [`Stage::Driver`]. An error is
+/// returned, not logged.
 fn waves_state(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
     code: Code,
+    (entries, chars): (usize, usize),
     worker: Option<&Worker>,
 ) -> ComputeState {
     let cs = code?;
@@ -1957,7 +1962,7 @@ fn waves_state(
         "in line"
     };
     eprintln!(
-        "[graphics] mesh waves: compute state made in {} ms from {} bytes, {place}",
+        "[graphics] mesh waves: compute state made in {} ms from {} bytes, {place}, text of {chars} chars with {entries} static table entries",
         started.elapsed().as_millis(),
         cs.len()
     );

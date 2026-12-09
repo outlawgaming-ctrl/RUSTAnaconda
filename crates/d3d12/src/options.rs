@@ -48,6 +48,10 @@ pub const WIDE_ENTRY_NOT_FIRST_SWITCH: &str = "ANACONDA_WIDE_ENTRY_NOT_FIRST";
 /// Switch giving a compute dispatch no region learned from an earlier
 /// stop, as before docs/shader-draw-form.md §12.4 step 56.
 pub const LEARNED_REGIONS_NOT_GIVEN_SWITCH: &str = "ANACONDA_LEARNED_REGIONS_NOT_GIVEN";
+/// Switch refusing a mesh draw whose targets are the signature every
+/// device loss followed (docs/shader-draw-form.md §12.4 step 64); on by
+/// default.
+pub const MESH_FAULT_GUARD_SWITCH: &str = "ANACONDA_MESH_FAULT_GUARD";
 
 /// How frames reach the window, from [`PRESENTER_SWITCH`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +175,10 @@ pub struct Options {
     /// earlier stop, from [`LEARNED_REGIONS_NOT_GIVEN_SWITCH`]
     /// (docs/shader-draw-form.md §12.4 step 56).
     pub learned_regions_not_given: bool,
+    /// Whether a mesh draw whose targets are the signature every device
+    /// loss followed is refused, from [`MESH_FAULT_GUARD_SWITCH`]
+    /// (docs/shader-draw-form.md §12.4 step 64).
+    pub mesh_fault_guard: bool,
 }
 
 impl Options {
@@ -203,6 +211,7 @@ impl Options {
             mesh_tiers: switches.flag(MESH_TIERS_SWITCH),
             wide_entry_not_first: switches.flag(WIDE_ENTRY_NOT_FIRST_SWITCH),
             learned_regions_not_given: switches.flag(LEARNED_REGIONS_NOT_GIVEN_SWITCH),
+            mesh_fault_guard: switches.flag(MESH_FAULT_GUARD_SWITCH),
         })
     }
 }
@@ -297,6 +306,7 @@ mod tests {
                 mesh_tiers: false,
                 wide_entry_not_first: false,
                 learned_regions_not_given: false,
+                mesh_fault_guard: true,
             })
         );
     }
@@ -321,6 +331,7 @@ mod tests {
             (MESH_TIERS_SWITCH, "1"),
             (WIDE_ENTRY_NOT_FIRST_SWITCH, "1"),
             (LEARNED_REGIONS_NOT_GIVEN_SWITCH, "1"),
+            (MESH_FAULT_GUARD_SWITCH, "0"),
         ]);
         assert_eq!(
             Options::from_switches(&s),
@@ -342,6 +353,7 @@ mod tests {
                 mesh_tiers: true,
                 wide_entry_not_first: true,
                 learned_regions_not_given: true,
+                mesh_fault_guard: false,
             })
         );
     }
@@ -494,6 +506,28 @@ mod tests {
         let switch = REGISTRY
             .iter()
             .find(|s| s.name == UNHELD_SLOT_REFUSED_SWITCH);
+        assert!(matches!(
+            switch.map(|s| s.kind),
+            Some(Kind::Compare { delete_in_step: 5 })
+        ));
+    }
+
+    #[test]
+    fn the_mesh_fault_guard_is_on_by_default_and_its_off_value_has_a_deletion_step() {
+        let default = Options::from_switches(&Switches::defaults());
+        assert_eq!(default.map(|o| o.mesh_fault_guard), Ok(true));
+        let s = switches(&[(MESH_FAULT_GUARD_SWITCH, "0")]);
+        assert_eq!(
+            Options::from_switches(&s).map(|o| o.mesh_fault_guard),
+            Ok(false)
+        );
+        let banner = s.banner();
+        assert!(
+            banner
+                .contains("ANACONDA_MESH_FAULT_GUARD=0  old path for comparing, deleted in step 5"),
+            "{banner}"
+        );
+        let switch = REGISTRY.iter().find(|s| s.name == MESH_FAULT_GUARD_SWITCH);
         assert!(matches!(
             switch.map(|s| s.kind),
             Some(Kind::Compare { delete_in_step: 5 })

@@ -311,6 +311,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "The steps a GPU entry's wave or lane runs before it stops at the step limit (docs/shader-draw-form.md §12.4 step 61). 1 (the default): each kind's built-in limit, proposed and not measured. 0: no limit, as before step 61, to compare against. Any other number: that many steps for every kind, to find an honest program's largest count without a rebuild. A piece with a lane stopped there launches no more of its lanes; each stage of a piece with such lanes counts Hatch::GpuStepLimitHit. Every pipeline is compiled again when the value changes, as the limit is in the entry's text.",
     },
     Switch {
+        name: "ANACONDA_MESH_FAULT_GUARD",
+        kind: Kind::Compare { delete_in_step: 5 },
+        default: Default::Flag(true),
+        doc: "1 (the default) refuses a mesh draw whose bound targets are the one signature every device loss followed (docs/shader-draw-form.md §12.4 step 64), counted Hatch::MeshDrawFaultGuarded. 0 makes it, as before step 64, to compare against and to read the device's own fault lines: expect the device to be lost. Deleted with the guard in the step that fixes the fault.",
+    },
+    Switch {
         name: "ANACONDA_LIST_UNMARKED",
         kind: Kind::Hatch { delete_in_step: 3 },
         default: Default::Text(""),

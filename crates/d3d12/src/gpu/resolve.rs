@@ -128,13 +128,13 @@ use anaconda_memory::list::resolve::{
     compute_passes, compute_waves_bytes, covering, dispatch_buffers, dispatch_regions,
     dispatch_sgprs, dispatch_table_address, draw_work, entry_regions, fetch_assumed_line,
     fetch_buffer, fetch_view, heap_indexes, heap_record_line, heap_record_regions, heap_region,
-    image_address, last_piece_lines, launch_sgprs, made_line, memory_address, mesh_passes,
-    mesh_work, named_slots_line, named_view_heap, placeholder, probe_line, region_refusal,
-    regions_wanted, regions_wanted_line, resource_description, stops_reached, straddling_line,
-    table_address, table_shadowed, target_refusal, vertex_line, wanted_addresses, wants_wider,
-    waves_bytes, with_non_buffer_slots, without_unheld, DescriptorRefusal, DrawFacts, GivenRegion,
-    HeapBuffer, HeapRecordsGiven, OpenedFor, PieceWork, ProbedImage, RegionsRefusal, SlotBuffer,
-    StopsRead, WalkEnd, WantedFor, COMPUTE_GROUPS_PER_PASS, MESH_GROUPS_PER_PASS,
+    image_address, last_piece_lines, launch_sgprs, made_line, memory_address, mesh_fault_guard,
+    mesh_passes, mesh_work, named_slots_line, named_view_heap, placeholder, probe_line,
+    region_refusal, regions_wanted, regions_wanted_line, resource_description, stops_reached,
+    straddling_line, table_address, table_shadowed, target_refusal, vertex_line, wanted_addresses,
+    wants_wider, waves_bytes, with_non_buffer_slots, without_unheld, DescriptorRefusal, DrawFacts,
+    GivenRegion, HeapBuffer, HeapRecordsGiven, OpenedFor, PieceWork, ProbedImage, RegionsRefusal,
+    SlotBuffer, StopsRead, WalkEnd, WantedFor, COMPUTE_GROUPS_PER_PASS, MESH_GROUPS_PER_PASS,
 };
 use anaconda_memory::list::shader_view::{image_base, sampled};
 use anaconda_memory::list::table::tables_said;
@@ -290,6 +290,11 @@ struct Inner {
     /// (`ANACONDA_UNHELD_SLOT_REFUSED`, docs/shader-draw-form.md §12.4
     /// step 48).
     refuse_unheld: bool,
+    /// Whether a mesh draw whose targets are the signature every device
+    /// loss followed is made, not refused as `MeshFaultGuard`
+    /// (`ANACONDA_MESH_FAULT_GUARD=0`, docs/shader-draw-form.md §12.4
+    /// step 64).
+    unguarded: bool,
     /// Whether a compute dispatch is given no region for its heap records'
     /// buffers (`ANACONDA_HEAP_RECORDS_NOT_GIVEN`, docs/shader-draw-form.md
     /// §12.4 step 52).
@@ -488,6 +493,7 @@ impl DrawResolver {
                 said: SaidOnce::default(),
                 fill: false,
                 refuse_unheld: false,
+                unguarded: false,
                 no_heap_records: false,
                 heap_reads_timed: (0, 0, Duration::ZERO, Duration::ZERO),
                 heap_opens_refused: RefusedOpens::default(),
@@ -525,6 +531,14 @@ impl DrawResolver {
     /// §12.4 step 48 (`ANACONDA_UNHELD_SLOT_REFUSED`), to compare against.
     pub fn refuse_unheld_slots(&self) {
         self.inner.lock().unwrap().refuse_unheld = true;
+    }
+
+    /// Makes a mesh draw whose targets are the signature every device loss
+    /// followed, as before docs/shader-draw-form.md §12.4 step 64
+    /// (`ANACONDA_MESH_FAULT_GUARD=0`), to compare against and to read the
+    /// device's fault lines: expect the device to be lost.
+    pub fn unguard_mesh_faults(&self) {
+        self.inner.lock().unwrap().unguarded = true;
     }
 
     /// Keeps the compile queue's two mesh tiers of
@@ -2472,6 +2486,26 @@ impl DrawResolver {
         }
     }
 
+    /// [`Unresolved::MeshFaultGuard`] for a mesh `draw` whose targets are
+    /// the signature every device loss followed, unless the guard is off;
+    /// a line once a description (docs/shader-draw-form.md §12.4 step 64).
+    /// Checked before any ring space or `waves` buffer is taken, and after
+    /// the pipeline is made, so its compile lines stay in the log.
+    fn fault_guarded(&self, draw: &Bindings) -> Result<(), Unresolved> {
+        let Some(why) = mesh_fault_guard(draw) else {
+            return Ok(());
+        };
+        let mut inner = self.inner.lock().unwrap();
+        if inner.unguarded {
+            return Ok(());
+        }
+        inner.log_once(format!(
+            "description {}: mesh draw refused by the fault guard (ANACONDA_MESH_FAULT_GUARD=0 makes it)",
+            draw.description
+        ));
+        Err(why)
+    }
+
     /// [`Resolve::arguments`] and [`Resolve::mesh_arguments`]: a mesh
     /// draw's passes come with its arguments, whose launch block is the
     /// first pass's.
@@ -2487,6 +2521,9 @@ impl DrawResolver {
             .ok_or(Unresolved::Pipeline)?;
         if let Some(why) = target_refusal(&facts, draw) {
             return Err(why);
+        }
+        if matches!(work, Work::Mesh(_)) {
+            self.fault_guarded(draw)?;
         }
         // A mesh draw is made only under a mesh pipeline, which fetches
         // nothing.

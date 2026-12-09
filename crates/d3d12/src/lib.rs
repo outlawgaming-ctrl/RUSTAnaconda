@@ -118,6 +118,7 @@ mod tests {
             mesh_tiers: false,
             wide_entry_not_first: false,
             learned_regions_not_given: false,
+            mesh_fault_guard: true,
         }
     }
 
