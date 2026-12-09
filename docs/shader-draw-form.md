@@ -5977,6 +5977,8 @@ compute, and drawn from what the waves exported.
     ran in lists that finished, and the same textures had been drawn to
     by draws that finished, so the targets, their views and formats are
     not the cause: the pipeline's own code or the memory it reads is.
+    That the mesh draws and not the dispatch lost the device is
+    inference from those lists, not a reading of the device's fault.
     (a) No defect was proven, so nothing is fixed on a guess. Checked by
     reading and holding by construction: target and depth formats
     (`target_refusal`, `host_format` on both sides), the `waves`
@@ -6000,6 +6002,11 @@ compute, and drawn from what the waves exported.
     replay thread: after the pipeline is made, so its compile lines stay
     in the log, and before any ring space or `waves` buffer is taken.
     One line a description says "mesh draw refused by the fault guard".
+    The guarded pipeline, its waves compute state included, is still
+    compiled and created, and its targets' textures and views are made
+    or found as for any draw (CPU objects only); nothing is recorded in
+    a list. No lost run created that pipeline without drawing it, so
+    creation alone is not proven safe.
     Nothing is added to `compute_entry` or the description paths. Each
     such refusal counts `Hatch::MeshDrawFaultGuarded` (and
     `DrawDropped`). `ANACONDA_MESH_FAULT_GUARD` (`Kind::Compare`, on by
@@ -6030,7 +6037,9 @@ compute, and drawn from what the waves exported.
     points at the waves pass, `DrawInstanced` at the assembly, geometry
     or pixel entry; a page fault with no allocation is an index past a
     buffer, with a freed allocation a stale address. If the device is
-    lost with the guard on, another pipeline shares the defect: its
-    first made draw line names the new signature, and if the lost
+    lost with the guard on, either another pipeline shares the defect
+    (its first made draw line names the new signature) or the cause is
+    not the guarded draws: with no new signature, suspect the guarded
+    pipeline's creation or the dispatch in its list. If the lost
     pipelines hold the most table entries the fix is the buffered
     tables for mesh waves entries (step 65).
