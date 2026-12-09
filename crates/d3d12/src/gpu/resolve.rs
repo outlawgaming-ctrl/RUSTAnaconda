@@ -108,7 +108,10 @@ use super::replay::{
 use super::title_memory::{self, SharedHeld};
 use crate::compile_queue::Tier;
 use crate::refused_opens::{RefusedOpens, SKIPPED_TRIES};
-use crate::said::{ArgumentsRefusal, RegionRefusal, Said, SaidOnce, Span, Subject};
+use crate::said::{
+    no_region_line, ArgumentsRefusal, MemoryFrom, RegionRefusal, Said, SaidOnce, Span, Subject,
+    Unheld,
+};
 use crate::upload_ring::UploadRing;
 use anaconda_memory::list::barrier::{
     STATE_DEPTH_WRITE, STATE_PIXEL_SHADER_RESOURCE, STATE_RENDER_TARGET, STATE_UNORDERED_ACCESS,
@@ -779,6 +782,31 @@ impl DrawResolver {
             }
         };
         self.inner.lock().unwrap().log_once(line);
+    }
+
+    /// Logs, once a description, that a draw of `description` was refused
+    /// `Memory` because its memory `address`, taken from where `from`
+    /// finds, lies in no held commit, with what title memory holds there;
+    /// built, `from` included, only the first time.
+    fn no_region_once(&self, description: usize, from: impl FnOnce() -> MemoryFrom, address: u64) {
+        if !self
+            .inner
+            .lock()
+            .unwrap()
+            .said
+            .first_time(Said::NoRegion(description))
+        {
+            return;
+        }
+        let unheld = if address == 0 {
+            Unheld::Null
+        } else if title_memory::readable(address, 1) {
+            Unheld::NoGraphicsCommit
+        } else {
+            Unheld::NotCommitted
+        };
+        let line = no_region_line(description, from(), address, unheld);
+        eprintln!("[graphics] resolve: {line}");
     }
 
     /// Logs compute program `program`'s dispatch refused `Memory` for
@@ -2469,7 +2497,18 @@ impl DrawResolver {
                 let opened = self.held.opened_at(&self.device, address);
                 let (buffer, base, len) = match opened {
                     Ok(Some(opened)) => opened,
-                    Ok(None) => return Err(Unresolved::Memory),
+                    Ok(None) => {
+                        let from = || {
+                            draw.views
+                                .iter()
+                                .find(|(_, v)| Some(v.address) == view)
+                                .map_or(MemoryFrom::FetchedVertexBuffer, |(&index, _)| {
+                                    MemoryFrom::RootView(index)
+                                })
+                        };
+                        self.no_region_once(draw.description, from, address);
+                        return Err(Unresolved::Memory);
+                    }
                     Err(e) => {
                         self.inner.lock().unwrap().log_once(e);
                         return Err(Unresolved::Memory);
@@ -2511,8 +2550,8 @@ impl DrawResolver {
         let first_len = u64::from(region.dwords) * DWORD_BYTES;
         if let Some(handle) = table.filter(|&h| table_shadowed(h, region.base, first_len)) {
             // Keyed on the description, so another handle logs nothing more.
-            let key = format!("table shadowed {}", draw.description);
-            if self.inner.lock().unwrap().logged.insert(key) {
+            let key = Said::TableShadowed(draw.description);
+            if self.inner.lock().unwrap().said.first_time(key) {
                 eprintln!(
                     "[graphics] resolve: description {}: memory: the low half of the table {handle:#x} names a dword of the first region {:#x}+{first_len:#x}, which a wave reads before the table's",
                     draw.description, region.base

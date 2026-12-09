@@ -215,6 +215,12 @@ pub enum Said {
     /// A description whose second memory region was not given: its first
     /// table handle only.
     SecondRegion(usize),
+    /// A description whose draw's memory address lies in no held commit
+    /// (docs/shader-draw-form.md §12.4 step 58): its first such draw only.
+    NoRegion(usize),
+    /// A description whose descriptor table's low half names a dword of
+    /// its first memory region: its first such draw only.
+    TableShadowed(usize),
     /// A compute program refused for its memory, and why.
     Memory(usize, RegionRefusal),
     /// A dumped compute program's evidence of what its tables want
@@ -258,6 +264,8 @@ impl fmt::Display for Said {
             Said::LaunchSgprs(program) => write!(f, "launch SGPRs {program}"),
             Said::ViewHeapUnbound(program) => write!(f, "view heap unbound {program}"),
             Said::SecondRegion(description) => write!(f, "second region {description}"),
+            Said::NoRegion(description) => write!(f, "no region {description}"),
+            Said::TableShadowed(description) => write!(f, "table shadowed {description}"),
             Said::Memory(program, why) => {
                 write!(f, "{}: memory: {why}", Subject::Program(*program))
             }
@@ -270,6 +278,51 @@ impl fmt::Display for Said {
             Said::Arguments(subject, why) => write!(f, "{subject}: arguments refused: {why}"),
         }
     }
+}
+
+/// Where a draw's memory address was taken from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryFrom {
+    /// The root view bound at this root parameter index.
+    RootView(u32),
+    /// The vertex buffer its entry fetches from, with no root view named.
+    FetchedVertexBuffer,
+}
+
+/// What title memory holds at an address no held commit covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unheld {
+    /// The address is 0.
+    Null,
+    /// Committed and readable by the CPU, but in no graphics commit the
+    /// host holds.
+    NoGraphicsCommit,
+    /// Not committed, or not readable by the CPU.
+    NotCommitted,
+}
+
+/// The line said once a description when a draw of `description` is
+/// refused `Memory` because its memory `address`, taken `from`, lies in
+/// no held commit, and what title memory holds there (`unheld`).
+pub fn no_region_line(
+    description: usize,
+    from: MemoryFrom,
+    address: u64,
+    unheld: Unheld,
+) -> String {
+    let from = match from {
+        MemoryFrom::RootView(index) => format!("the root view at parameter {index}"),
+        MemoryFrom::FetchedVertexBuffer => "the fetched vertex buffer".to_string(),
+    };
+    let unheld = match unheld {
+        Unheld::Null => "null",
+        Unheld::NoGraphicsCommit => "committed title memory in no graphics commit",
+        Unheld::NotCommitted => "not committed",
+    };
+    format!(
+        "{}: memory: no held commit holds {address:#x}, from {from}: {unheld}",
+        Subject::Description(description)
+    )
 }
 
 /// The keys said so far in a run.
@@ -464,6 +517,27 @@ mod tests {
         for (said, line) in lines {
             assert_eq!(said.to_string(), line);
         }
+    }
+
+    #[test]
+    fn a_draw_address_in_no_held_commit_says_where_it_came_from_and_what_is_there() {
+        let line = |from, address, unheld| no_region_line(7, from, address, unheld);
+        assert_eq!(
+            line(MemoryFrom::RootView(2), 0, Unheld::Null),
+            "description 7: memory: no held commit holds 0x0, from the root view at parameter 2: null"
+        );
+        assert_eq!(
+            line(MemoryFrom::RootView(0), 0x5000, Unheld::NoGraphicsCommit),
+            "description 7: memory: no held commit holds 0x5000, from the root view at parameter 0: committed title memory in no graphics commit"
+        );
+        assert_eq!(
+            line(MemoryFrom::FetchedVertexBuffer, 0x6000, Unheld::NotCommitted),
+            "description 7: memory: no held commit holds 0x6000, from the fetched vertex buffer: not committed"
+        );
+        let mut said = SaidOnce::default();
+        assert!(said.first_time(Said::NoRegion(7)));
+        assert!(!said.first_time(Said::NoRegion(7)), "once a description");
+        assert!(said.first_time(Said::TableShadowed(7)), "its own key");
     }
 
     #[test]
