@@ -117,9 +117,7 @@ use anaconda_memory::list::evidence::{
     heap_record_said, heap_records, record_bytes, BufferSummary, HeapIndex, HEAP_RECORDS_READ,
     HEAP_RECORD_DWORDS,
 };
-use anaconda_memory::list::learned::{
-    learned_regions, miss_line, LearnedCommits, LearnedCounts, Miss,
-};
+use anaconda_memory::list::learned::{learned_regions, miss_line, LearnedCommits, LearnedCounts};
 use anaconda_memory::list::replay::{
     passed_log_mark, Barrier, Bindings, ComputeDispatch, Draw, MeshDraw, Unresolved,
 };
@@ -308,6 +306,8 @@ struct Inner {
     no_learned: bool,
     /// The run's learned regions so far, for the totals line.
     learned_counts: LearnedCounts,
+    /// `learned_counts`' total when its line was last printed.
+    learned_logged: u64,
     /// Dispatches whose report taught their program a commit since the
     /// last [`Resolve::learned_from_stop`] (`Hatch::RegionLearnedFromStop`).
     learned_unreported: u64,
@@ -491,6 +491,7 @@ impl DrawResolver {
                 learned: LearnedCommits::new(),
                 no_learned: false,
                 learned_counts: LearnedCounts::default(),
+                learned_logged: 0,
                 learned_unreported: 0,
                 filled: HashSet::new(),
                 by_address: HashMap::new(),
@@ -1406,20 +1407,6 @@ struct StopReport {
     given: Vec<(u64, u64)>,
 }
 
-/// What a [`Miss`] is keyed on in a said-once line: its outcome, not its
-/// commit or region.
-fn miss_kind(miss: Miss) -> u8 {
-    match miss {
-        Miss::Learned(_) => 0,
-        Miss::Known(_) => 1,
-        Miss::Replaced(_) => 2,
-        Miss::Unheld => 3,
-        Miss::LowHalf => 4,
-        Miss::Unaligned => 5,
-        Miss::InGiven(_) => 6,
-    }
-}
-
 /// A reported address: its program, the address, and the regions its
 /// dispatch was given, base and bytes.
 type Reported = (usize, u64, Vec<(u64, u64)>);
@@ -1745,9 +1732,10 @@ impl Resolve for DrawResolver {
         // flags take.
         let (refuse_unheld, no_heap_records, learned) = {
             let inner = self.inner.lock().unwrap();
-            let learned = match inner.no_learned {
-                true => Vec::new(),
-                false => inner.learned.of(program).to_vec(),
+            let learned = if inner.no_learned {
+                Vec::new()
+            } else {
+                inner.learned.of(program).to_vec()
             };
             (inner.refuse_unheld, inner.no_heap_records, learned)
         };
@@ -1832,8 +1820,10 @@ impl Resolve for DrawResolver {
             // Then the commits the program's stops named, then the held
             // commits each heap record's buffer runs through, never
             // refused; each lookup takes the held lock alone, as each open
-            // does (docs/shader-draw-form.md §12.4 steps 56 and 52).
-            let taught = learned_regions(
+            // does (docs/shader-draw-form.md §12.4 steps 56 and 52). Both
+            // are timed as the walk.
+            let walking = Instant::now();
+            let mut taught = learned_regions(
                 given,
                 &learned,
                 most,
@@ -1841,9 +1831,7 @@ impl Resolve for DrawResolver {
                 |at| self.heap_record_region(at),
                 |r| (r.base, r.len),
             );
-            let given = taught.given;
-            let taught = (taught.regions, taught.forgotten, taught.wants_more);
-            let walking = Instant::now();
+            let given = std::mem::take(&mut taught.given);
             let given = heap_record_regions(
                 given,
                 &heap_buffers,
@@ -1907,7 +1895,7 @@ impl Resolve for DrawResolver {
         // 52): a second attempt that fails (title memory changed between
         // them) keeps the first.
         let wants_more =
-            matches!(&made, Ok((_, _, walk, _, taught)) if walk.wants_more || taught.2);
+            matches!(&made, Ok((_, _, walk, _, taught)) if walk.wants_more || taught.wants_more);
         if wants_more && wide.is_none() {
             let widened = self.draws.lock().unwrap().widen(program, &facts);
             if let Ok(pipeline) = widened {
@@ -1918,7 +1906,7 @@ impl Resolve for DrawResolver {
                 }
             }
         }
-        let (buffers, address, walk, passed_over, (taught, forgotten, _)) =
+        let (buffers, address, walk, passed_over, taught) =
             made.map_err(|refused| match refused {
                 Refused::Descriptor(refusal) => {
                     // Keyed on the program, so another slot or value logs no more.
@@ -2003,8 +1991,8 @@ impl Resolve for DrawResolver {
             .stops
             .write(&vec![0; slots + miss])
             .ok_or_else(|| inner.arguments_refused(what, ArgumentsRefusal::StopsRing))?;
-        inner.learned_counts.given += taught as u64;
-        for base in forgotten {
+        inner.learned_counts.given += taught.regions as u64;
+        for base in taught.forgotten {
             inner.learned.forget(program, base);
         }
         if inner.said.first_time(Said::Made(program)) {
@@ -2345,6 +2333,15 @@ impl Resolve for DrawResolver {
         let heap_reads = std::mem::take(&mut inner.heap_reads);
         drop(inner);
         self.learn(misses);
+        // Checked at every execute: `given` and `default_stopped` grow
+        // with no report to learn from.
+        let mut inner = self.inner.lock().unwrap();
+        let counts = inner.learned_counts;
+        if passed_log_mark(inner.learned_logged, counts.total()) {
+            inner.learned_logged = counts.total();
+            eprintln!("[graphics] replay: {counts}");
+        }
+        drop(inner);
         for (head, address) in readbacks {
             let line = match self.title_dwords::<READBACK_DWORDS>(address) {
                 Ok((_, dwords)) => format!("{head} reads {dwords:?}"),
@@ -2366,9 +2363,8 @@ impl DrawResolver {
     /// Learns the held commit at each address `misses` reported, by its
     /// program and the regions its dispatch was given
     /// (docs/shader-draw-form.md §12.4 step 56): one held lookup each,
-    /// with `inner` let go; a line once a program and outcome, and the
-    /// totals line at each log mark. Takes the held lock, then `inner`,
-    /// never both.
+    /// with `inner` let go; a line once a program and outcome. Takes the
+    /// held lock, then `inner`, never both.
     fn learn(&self, misses: Vec<Reported>) {
         if misses.is_empty() {
             return;
@@ -2381,13 +2377,15 @@ impl DrawResolver {
                 .collect()
         };
         let mut inner = self.inner.lock().unwrap();
-        let before = inner.learned_counts.total();
         for ((program, address, given), commit) in misses.into_iter().zip(commits) {
             let miss = inner.learned.missed(program, address, &given, |_| commit);
             inner.learned_counts.add(miss);
             // Counted only when later dispatches are given it.
             inner.learned_unreported += u64::from(miss.taught() && !inner.no_learned);
-            if inner.said.first_time(Said::Miss(program, miss_kind(miss))) {
+            if inner
+                .said
+                .first_time(Said::Miss(program, std::mem::discriminant(&miss)))
+            {
                 let kept = inner.learned.of(program).len();
                 eprintln!(
                     "[graphics] resolve: {}: {}",
@@ -2395,10 +2393,6 @@ impl DrawResolver {
                     miss_line(address, miss, kept)
                 );
             }
-        }
-        let counts = inner.learned_counts;
-        if passed_log_mark(before, counts.total()) {
-            eprintln!("[graphics] replay: {counts}");
         }
     }
 

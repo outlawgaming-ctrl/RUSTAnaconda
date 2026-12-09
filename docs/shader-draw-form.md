@@ -5301,8 +5301,12 @@ compute, and drawn from what the waves exported.
     waits longer by the wide jobs' total time.
     (b) The wide `mem_dword` keeps the last address no region gave in a
     static (the last: a load wholly past its bound still asks for its
-    dword). A stopped wave of a wide entry calls `report_miss()` after
-    `count_stop()`, in both forms: the first with a miss takes a flag
+    dword). A stopped wave of a wide entry calls `report_miss()`: in
+    the one-wave form after `count_stop()`; in the grouped form, whose
+    waves share one thread and so the static, `missed_set` is cleared
+    before each wave's `run()` and the report made right after the run
+    that stopped, so a later wave's miss cannot overwrite it. The first
+    with a miss takes a flag
     after the stop slots (`InterlockedCompareExchange`) and writes the
     address's halves after it (`MISS_DWORDS`, 3). Every other entry's
     text is unchanged, its pinned digests too; the wide entry's driver
@@ -5317,7 +5321,8 @@ compute, and drawn from what the waves exported.
     entry's regions sets `wants_more`, one no longer held is forgotten.
     The walk's one-commit step is shared (`give_commit`). Counted:
     `Hatch::RegionLearnedFromStop` once per dispatch whose report was
-    learned or replaced one; plain totals at each log mark (`[graphics]
+    learned or replaced one; plain totals, checked at every execute
+    whether or not a report came in, at each log mark (`[graphics]
     replay: learned regions so far: given N, learned L, replaced R, not
     learnable U; default-entry dispatches stopped for memory not given
     D`), the last being what "widen a program to learn" would serve
@@ -5330,9 +5335,24 @@ compute, and drawn from what the waves exported.
     (Compare, deleted in step 5) gives none and counts no hatch; the
     reports and lines stay. Stores not given are not reported: no run
     asked for it. Cost: on the replay thread, one copy of at most four
-    addresses and at most four held lookups a dispatch, three dwords
-    more read a wide dispatch; on the GPU, one more commit in unordered
-    access per learned region and 12 bytes of stop ring.
+    addresses a dispatch; per learned commit and attempt, two held
+    lookups (`give_commit`, then `heap_record_region`), one `inner`
+    lock and one `writable_region`, the attempt running up to three
+    times (the non-buffer-slot lift, the wide retry): at most 4 times
+    3; timed with the walk in the heap records line (dispatches that
+    read heap records only); three dwords more read a wide dispatch
+    and one `Vec` of its given spans (at most eight); at each execute,
+    one `inner` lock for the totals; on the GPU, one more commit in
+    unordered access per learned region and 12 bytes of stop ring a
+    wide dispatch (`ArgumentsRefusal::StopsRing` may come that much
+    sooner). A learned commit never needed is kept until a fifth
+    replaces it or the title frees it, and comes before the walk, so
+    at eight regions it may push out a walk commit given before (no
+    refusal; watch `HeapRecordPartlyGiven`). Not tested to fail
+    without it, by reasoning only: the `Tier::Wide` raise in `widen`
+    and the `ANACONDA_WIDE_ENTRY_NOT_FIRST` branch. A fetch whose sum
+    wraps the address space stops without calling `mem_dword`, so
+    reports no miss (draw text, pinned, left as it was).
     Not built: coalescing adjacent commits into one region (step 48,
     option 1): title-thread work under open heaps, no help for the
     data-indexed record, and the walk gives the commits once the wide
@@ -5344,8 +5364,12 @@ compute, and drawn from what the waves exported.
     GPU code is compiled for a Windows target only. A WARP test (a wide
     dispatch through a record whose index is data stops and reports;
     the next is given the commit and stores; with the switch it stops
-    both times) is compiled for Windows but not run here. The HLSL was
-    compiled by no FXC or DXC here.
+    both times) is compiled for Windows but not run here; no WARP test
+    covers the grouped form's report (its text is unit tested: cleared
+    before each run, reported before the next). No unaligned-load
+    test: a misaligned scalar load stops as `SCALAR_UNALIGNED`, whose
+    report the host does not take. The HLSL was compiled by no FXC or
+    DXC here.
     Not run in the game. What a run must show: the cull programs'
     `8-region entry made` lines and `widened N (made M, ...)`; their
     `a wave was not given` lines; the stops left and their lanes; the
@@ -5353,4 +5377,5 @@ compute, and drawn from what the waves exported.
     any output dword not 0 and the mesh draws made; and the wanted mesh
     pipeline waits against the run before. Risks: mesh draws may stay 0
     as waves run on to the next stop; wide jobs first delay the rest;
-    a last miss may not be the stopping one (one wasted region of four).
+    a learned commit never needed holds a slot until replaced (watch
+    `HeapRecordPartlyGiven` and widened programs' stops for a rise).
