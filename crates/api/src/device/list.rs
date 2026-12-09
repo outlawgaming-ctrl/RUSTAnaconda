@@ -258,6 +258,17 @@ pub(super) fn unmarked(slot: usize) -> bool {
         .contains(&slot)
 }
 
+/// Whether the unserved call at list `slot` of the list `this` recorded
+/// the unbind it leaves, so its list is not marked: a pipeline bind does
+/// no work and writes no buffer, and with the unbind recorded every later
+/// draw is refused `State` and every dispatch as undescribed, both counted.
+/// Recording off pushes no unbind, so that call still marks.
+pub(super) fn records_its_unset(this: *const List, slot: usize) -> bool {
+    // SAFETY: a list this module made, alive for the process.
+    slot == SET_PIPELINE_STATE
+        && unsafe { &*this }.recording().commands().last() == Some(&Command::NoPipeline)
+}
+
 /// The slots `text` lists, comma-separated. Slot [`BARRIER`] is refused:
 /// an unserved barrier always puts its resources out of step.
 fn unmarked_slots(text: &str) -> Result<BTreeSet<usize>, String> {
@@ -302,7 +313,8 @@ type Words = [usize; trace::ARGS];
 /// only what the title passed, and `unserved` marks the recording, so
 /// replay refuses the work after it. A `command` that makes nothing leaves
 /// the state bound before it, except slot 20's and slot 25's, which push
-/// an unset themselves.
+/// an unset themselves; slot 25's recorded unset leaves the list unmarked
+/// ([`records_its_unset`]).
 fn record(
     on: bool,
     this: *const List,
@@ -1749,6 +1761,7 @@ mod tests {
     use super::*;
     use anaconda_memory::list::barrier::{ACCESS_AT, ACCESS_UNORDERED_ACCESS};
     use anaconda_memory::list::indirect::Writer;
+    use anaconda_memory::list::replay::Unresolved;
     use anaconda_memory::list::target::fixture::{
         depth_desc, entry, render_target_desc, texture_desc, COLOR_FORMAT, DEPTH_FORMAT,
     };
@@ -2056,6 +2069,121 @@ mod tests {
             E_NOTIMPL
         );
         assert!(commands(off).is_empty());
+    }
+
+    /// A graphics pipeline with no description, and one described as
+    /// `description`.
+    fn undescribed_and_described(description: usize) -> [Pipeline; 2] {
+        let described = recorded::Pipeline {
+            description,
+            state_carried: true,
+            topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
+            plan_changed: None,
+            mesh: false,
+            depth_unnamed: false,
+        };
+        [None, Some(described)].map(|description| Pipeline {
+            object: Object::new(&VTABLES[PIPELINE_KIND]),
+            description,
+            compute: false,
+            program: None,
+            mesh_gap: None,
+        })
+    }
+
+    #[test]
+    fn an_undescribed_pipeline_does_not_mark_and_its_draws_are_refused_for_state() {
+        let [undescribed, _] = undescribed_and_described(7);
+        let l = list();
+        let u = &undescribed as *const Pipeline as usize;
+        assert_eq!(pipeline_state(true, l, w(&[u])), E_NOTIMPL);
+        assert_eq!(draw(true, l, w(&[3, 1, 0, 0])), S_OK);
+        assert_eq!(marked(l), (0, None), "the unbind is recorded, not marked");
+        // SAFETY: a list made by `list`.
+        let r = unsafe { &*l }.recording();
+        let executed = recorded::replay::refuse_all(&[&r]);
+        assert_eq!(executed.draws_refused.of(Unresolved::State), 1);
+    }
+
+    #[test]
+    fn a_described_bind_after_an_undescribed_one_draws_as_without_it() {
+        let [undescribed, described] = undescribed_and_described(7);
+        let refused = |binds: &[&Pipeline]| {
+            let l = list();
+            for p in binds {
+                pipeline_state(true, l, w(&[*p as *const Pipeline as usize]));
+            }
+            assert_eq!(draw(true, l, w(&[3, 1, 0, 0])), S_OK);
+            // SAFETY: a list made by `list`.
+            let r = unsafe { &*l }.recording();
+            recorded::replay::refuse_all(&[&r]).draws_refused
+        };
+        let after_failed = refused(&[&undescribed, &described]);
+        assert_eq!(after_failed.of(Unresolved::Marked), 0);
+        assert_eq!(after_failed, refused(&[&described]));
+    }
+
+    #[test]
+    fn an_undescribed_pipeline_leaves_an_open_buffer_fresh() {
+        use recorded::replay::{self, Refuses};
+        /// Refuses all, and counts each time every open buffer was staled.
+        #[derive(Default)]
+        struct Staling(usize);
+        impl replay::Host for Staling {
+            fn draw(&mut self, d: &replay::Draw) -> Result<replay::Made, Unresolved> {
+                Refuses.draw(d)
+            }
+            fn mesh(&mut self, m: &replay::MeshDraw) -> Result<replay::Made, Unresolved> {
+                Refuses.mesh(m)
+            }
+            fn clear(&mut self, c: &replay::Clear) -> Result<(), Unresolved> {
+                Refuses.clear(c)
+            }
+            fn barrier(&mut self, b: &replay::Barrier) -> Result<(), Unresolved> {
+                Refuses.barrier(b)
+            }
+            fn clear_depth_stencil(
+                &mut self,
+                c: &replay::DepthStencilClear,
+            ) -> Result<(), Unresolved> {
+                Refuses.clear_depth_stencil(c)
+            }
+            fn staled_every_open(&mut self, _program: Option<usize>, _why: Unresolved) {
+                self.0 += 1;
+            }
+        }
+        /// A synthetic buffer address.
+        const OPEN_BUFFER: u64 = 0x7000_2000;
+        let [undescribed, _] = undescribed_and_described(7);
+        let staled = |mark: bool| {
+            let l = list();
+            {
+                // SAFETY: a list made by `list`.
+                let mut r = unsafe { &*l }.recording();
+                let open = BufferEntry {
+                    address: OPEN_BUFFER,
+                    access: [0, ACCESS_UNORDERED_ACCESS],
+                };
+                let entries = r.copy(&open.to_bytes()).unwrap();
+                r.push(Command::BufferBarrier {
+                    records: 1,
+                    entries,
+                });
+            }
+            let u = &undescribed as *const Pipeline as usize;
+            pipeline_state(true, l, w(&[u]));
+            if mark {
+                super::mark(l, SET_PIPELINE_STATE);
+            }
+            // SAFETY: a list made by `list`.
+            let r = unsafe { &*l }.recording();
+            let mut host = Staling::default();
+            replay::replay(&[&r], &mut host, &mut Default::default());
+            host.0
+        };
+        assert_eq!(staled(false), 0, "the failed bind stales nothing");
+        // The check sees staling: a mark stales the open buffer.
+        assert_eq!(staled(true), 1);
     }
 
     /// A descriptor holding a view of `kind` over a resource the host made,

@@ -766,7 +766,7 @@ run 63, run 68, run 69, run 78, run 83, run 88 or run 92:
 | list 22 | `RSSetScissorRects(u32 count, *const RECT)` |
 | list 23 | `OMSetBlendFactor(*const [f32; 4])` |
 | list 24 | `OMSetStencilRef(u32 reference)`, read so; call site read in run 92: the title's pre-draw flush, which sends it once after each list is taken and again when its value changes, and reads no result; served with no command for 0 only, every logged value and the reference a host list starts with; any other value stays unserved and marks the list (first-draw PR N) |
-| list 25 | `SetPipelineState(pipeline object)` |
+| list 25 | `SetPipelineState(pipeline object)`; a bind that cannot be served (no description number, or no pipeline object) stays unserved and records the unbind, and since §12.4 step 57 it does not mark the list: a bind does no work and writes no buffer, and the recorded unbind already refuses every later draw for no pipeline and every later dispatch as undescribed. With recording off nothing is recorded and the call marks as before |
 | list 32 | `SetDescriptorHeaps(u32 count, *const *heap)` (PC slot 28); call site read in run 68 |
 | list 33 | `SetComputeRootSignature(root signature object)` (PC slot 29); call site read in run 68 |
 | list 34 | `SetGraphicsRootSignature(root signature object)` (PC slot 30); call site read in run 68 |
@@ -824,7 +824,7 @@ still not served until its call site is read (§9.2 item 1). From slot 32 to
 | list 22 | `RSSetScissorRects` | **settled by run 62**: `(u32 count, *const RECT)` | Served; call site read in run 63. |
 | list 23 | `OMSetBlendFactor` | **settled by run 62**: `(*const [f32; 4])` | Served; call site read in run 63. |
 | list 24 | `OMSetStencilRef` | weak (the logged value fits any method); run 62 still saw only one value; run 68 read the call site: one u32 from title state, not proven, its layout is not known; run 92 read it as the pre-draw flush's stencil state, 0 in every logged call | Served for 0 (first-draw PR N). A nonzero call, or the console packet it stands in for. |
-| list 25 | `SetPipelineState` | **settled by run 62**: `(pipeline object)` | Served; call site read in run 63. Whether run 42's inline pipeline bytes repeat this bind. Run 88 read the call site that binds a compute pipeline (2 logged calls of that form among the method's 15): the pipeline object now records that the description form (compute only) made it, so that bind is served as a graphics unbind and no longer marks the list (`ComputePipeline` with its program's number since §12.4 step 7, `NoPipeline` when its code was not read); a later draw is refused for no pipeline, and the dispatch after it stays refused as compute. A stream pipeline with no description number stays unserved. |
+| list 25 | `SetPipelineState` | **settled by run 62**: `(pipeline object)` | Served; call site read in run 63. Whether run 42's inline pipeline bytes repeat this bind. Run 88 read the call site that binds a compute pipeline (2 logged calls of that form among the method's 15): the pipeline object now records that the description form (compute only) made it, so that bind is served as a graphics unbind and no longer marks the list (`ComputePipeline` with its program's number since §12.4 step 7, `NoPipeline` when its code was not read); a later draw is refused for no pipeline, and the dispatch after it stays refused as compute. A stream pipeline with no description number stays unserved; since §12.4 step 57 its recorded unbind leaves the list unmarked. |
 | list 32 | PC 28 `SetDescriptorHeaps` | **settled by run 62**: `(u32 count, *const *heap)`; **proven by run 68 call site** | Served. |
 | list 33 | PC 29 `SetComputeRootSignature` | **settled by run 62**: `(root signature object)`; **proven by run 68 call site** | Served. No dispatch is served, so nothing reads it yet. |
 | list 34 | PC 30 `SetGraphicsRootSignature` | **settled by run 62**: `(root signature object)`; **proven by run 68 call site** | Served. |
@@ -946,7 +946,8 @@ and no list field set, so no command copies fields.
   served as this unbind; one whose code was read is served as
   `ComputePipeline`, §12.4 step 7; a mesh pipeline is served as
   `MeshPipeline`, §12), and the
-  fold unbinds, so no draw after it uses the pipeline bound before.
+  fold unbinds, so no draw after it uses the pipeline bound before. The
+  recorded unbind does not mark the list (§12.4 step 57).
   `draw_refusal` names why a draw cannot be made: no pipeline, no graphics
   root signature, no targets, a start vertex other than 0, more than one
   instance or a start instance other than 0 (§4), or pipeline state the
