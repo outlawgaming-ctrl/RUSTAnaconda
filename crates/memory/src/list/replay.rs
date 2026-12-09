@@ -460,6 +460,13 @@ pub static MARKED_REFUSED: [AtomicU64; MARKED_SLOTS] = [const { AtomicU64::new(0
 pub static MARKED_DISPATCHES: [AtomicU64; MARKED_SLOTS] =
     [const { AtomicU64::new(0) }; MARKED_SLOTS];
 
+/// Mesh dispatches refused as [`Unresolved::Marked`] in this process, by
+/// the list slot of the mark, as [`MARKED_REFUSED`] counts every draw:
+/// direct ones first, then indirect ones (docs/shader-draw-form.md §12.4
+/// step 58).
+pub static MARKED_MESH: [[AtomicU64; MARKED_SLOTS]; 2] =
+    [const { [const { AtomicU64::new(0) }; MARKED_SLOTS] }; 2];
+
 /// Mesh draws refused as [`Unresolved::MeshIndirectStale`] in this
 /// process, by the kind of the work that first left their argument's
 /// buffer stale since it was last opened ([`StaledBy::kind`]; the last
@@ -1069,9 +1076,8 @@ pub struct DepthStencilClear {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Stale {
     /// Each out-of-step resource, by the title's object, with the layout the
-    /// host resource was left in: the before-layout of its first refused
-    /// record.
-    left: BTreeMap<u64, u32>,
+    /// host resource was left in and why.
+    left: BTreeMap<u64, Left>,
     /// A barrier on resources replay cannot name was not applied, so no
     /// resource is known to be in step for the rest of the run.
     lost: bool,
@@ -1079,6 +1085,18 @@ pub struct Stale {
     /// which a refused dispatch left stale: whether an indirect argument's
     /// bytes may be read (compute replay plan §3.3).
     buffers: Written,
+}
+
+/// Where a refused barrier record left an out-of-step resource, and why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Left {
+    /// The layout the host resource was left in: the before-layout of its
+    /// first refused record.
+    layout: u32,
+    /// Why that record was refused.
+    why: Unresolved,
+    /// That record's after-layout.
+    after: u32,
 }
 
 impl Stale {
@@ -1112,7 +1130,19 @@ impl Stale {
     /// Each out-of-step resource, by the title's object, with the layout
     /// its host resource was left in.
     pub fn left(&self) -> impl Iterator<Item = (u64, u32)> + '_ {
-        self.left.iter().map(|(&r, &l)| (r, l))
+        self.left.iter().map(|(&r, l)| (r, l.layout))
+    }
+
+    /// A line for each out-of-step resource: the layout its host texture
+    /// was left in, and why and to which layout the record that left it
+    /// there was refused (docs/shader-draw-form.md §12.4 step 58).
+    pub fn left_lines(&self) -> impl Iterator<Item = String> + '_ {
+        self.left.iter().map(|(r, l)| {
+            format!(
+                "resource {r:#x} out of step, its host texture left in layout {:#x}: a record to layout {:#x} refused {:?}",
+                l.layout, l.after, l.why
+            )
+        })
     }
 
     /// The host has read the stops of the dispatches it made since it last
@@ -1786,6 +1816,7 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                     executed.draws_refused.add(Unresolved::Marked);
                     let indirect = matches!(command, Command::DispatchMeshIndirect { .. });
                     if indirect || matches!(command, Command::DispatchMesh { .. }) {
+                        count_marked(&MARKED_MESH[usize::from(indirect)], mark.unwrap_or(0));
                         executed.mesh_refused(indirect).add(Unresolved::Marked)
                     }
                 }
@@ -2457,7 +2488,12 @@ fn apply_barrier(
     // A record from undefined keeps no contents, so it can move the host
     // resource from wherever it was left (`HostBarrier::Discard`).
     let discard = before == LAYOUT_UNDEFINED;
-    if let Some(&left) = stale.left.get(&barrier.resource).filter(|_| !discard) {
+    if let Some(left) = stale
+        .left
+        .get(&barrier.resource)
+        .map(|l| l.layout)
+        .filter(|_| !discard)
+    {
         // The host resource stays where it was left: back in step once the
         // title's comes back to it.
         if left == after {
@@ -2501,7 +2537,12 @@ fn apply_barrier(
         // The first refused record's before is the layout the host holds:
         // a later one from undefined does not move it.
         Err(why) if why != Unresolved::Host && before != after => {
-            stale.left.entry(barrier.resource).or_insert(before);
+            let left = Left {
+                layout: before,
+                why,
+                after,
+            };
+            stale.left.entry(barrier.resource).or_insert(left);
         }
         _ => {}
     }
@@ -3403,6 +3444,22 @@ mod tests {
         super::replay(&[&r], &mut host, &mut stale);
         assert_eq!(stale.left().collect::<Vec<_>>(), [(RESOURCE, 2)]);
         stale
+    }
+
+    #[test]
+    fn an_out_of_step_line_names_the_first_refused_record() {
+        let mut stale = out_of_step_by_unordered_access();
+        // A later refused record keeps the first one's reason and layout.
+        let mut r = bound();
+        let unmapped = barrier(&mut r, &[[u32::MAX, 0x1f]]);
+        r.push(unmapped);
+        super::replay(&[&r], &mut Fake::default(), &mut stale);
+        assert_eq!(
+            stale.left_lines().collect::<Vec<_>>(),
+            [format!(
+                "resource {RESOURCE:#x} out of step, its host texture left in layout 0x2: a record to layout 0x3 refused Resource"
+            )]
+        );
     }
 
     #[test]
@@ -4822,6 +4879,23 @@ mod tests {
         let executed = replay(&[&r], &mut holding([3, 1, 1]));
         assert_eq!(executed.mesh_direct_refused.of(Unresolved::State), 1);
         assert_eq!(executed.draws_made, 1, "{executed:?}");
+    }
+
+    #[test]
+    fn a_marked_mesh_dispatch_is_counted_by_the_marks_slot_and_its_kind() {
+        /// A slot no other test marks at.
+        const SLOT: usize = 201;
+        let mut r = mesh_bound();
+        r.mark(SLOT);
+        r.push(Command::DispatchMesh { x: 2, y: 1, z: 1 });
+        r.push(Command::DispatchMesh { x: 2, y: 1, z: 1 });
+        r.push(MESH_INDIRECT);
+        let counted = |indirect: usize| MARKED_MESH[indirect][SLOT].load(Ordering::Relaxed);
+        let before = [counted(0), counted(1)];
+        let executed = replay(&[&r], &mut Fake::default());
+        assert_eq!(executed.mesh_direct_refused.of(Unresolved::Marked), 2);
+        assert_eq!(executed.mesh_indirect_refused.of(Unresolved::Marked), 1);
+        assert_eq!([counted(0), counted(1)], [before[0] + 2, before[1] + 1]);
     }
 
     #[test]

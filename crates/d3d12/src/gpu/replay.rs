@@ -72,7 +72,7 @@ use anaconda_memory::list::replay::{
     ArgumentRead, Barrier, Bindings, Clear, ComputeDispatch, DepthStencilClear, Dispatch, Draw,
     Executed, FirstDispatches, FirstMeshIndirects, Frame, Host, IndirectKind, Made, MeshDraw,
     MeshIndirectRefused, MeshRead, Stale, Tally, Unresolved, COMPUTE_STALE_BY, MARKED_DISPATCHES,
-    MARKED_REFUSED, MARKED_SLOTS, MESH_STALE_BY, STATE_REFUSED, VIEWPORT_BOUNDS_MAX,
+    MARKED_MESH, MARKED_REFUSED, MARKED_SLOTS, MESH_STALE_BY, STATE_REFUSED, VIEWPORT_BOUNDS_MAX,
     VIEWPORT_BOUNDS_MIN,
 };
 use anaconda_memory::list::resolve::{differing_texels, probe_points, texels_line, PROBE_POINTS};
@@ -1036,14 +1036,14 @@ impl Replayer {
             "direct mesh dispatches",
             &mut self.mesh_direct_refused,
             &executed.mesh_direct_refused,
-            None,
+            Some(&MARKED_MESH[0]),
             "",
         );
         log_totals(
             "indirect mesh dispatches",
             &mut self.mesh_indirect_refused,
             &executed.mesh_indirect_refused,
-            None,
+            Some(&MARKED_MESH[1]),
             "",
         );
         let result = match (failed, list) {
@@ -1161,9 +1161,7 @@ impl Replayer {
                 .reasons()
                 .map(move |(why, _)| format!("a {what} refused: {why:?}"))
         });
-        let left = self.stale.left().map(|(r, layout)| {
-            format!("resource {r:#x} out of step, its host texture left in layout {layout:#x}")
-        });
+        let left = self.stale.left_lines();
         let lost = self.stale.lost().then(|| {
             "a barrier call was not recorded: every resource is out of step for the rest of the run"
                 .to_string()
