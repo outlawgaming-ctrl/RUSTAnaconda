@@ -1048,10 +1048,18 @@ method is proven.
   state out of step with the title's for later lists. A record whose
   layouts have no host state is refused (`Unresolved::Layout`). A refused
   record that changes the layout leaves its resource out of step with the
-  title's; the replayer keeps that (`Stale`) across lists and executes.
-  Every later record on an out-of-step resource is refused
-  (`Unresolved::Barrier`) without reaching the host, until one moves the
-  title's resource back to the layout the host's was left in, and every
+  title's; the replayer keeps that (`Stale`) across lists and executes,
+  with the before layout of the first refused record (a later refused
+  record, one from undefined included, does not change it). A later
+  record that moves the title's resource back to the layout the host's
+  was left in brings it back in step without reaching the host. Since
+  §12.4 step 57 a later whole record whose after layout has a host state
+  is handed to the host as `HostBarrier::Discard { after }`: from the
+  state the host holds the resource in, so the resource is back in step
+  once the host applies it (counted `Hatch::BarrierFromHostState`); a
+  host refusal leaves it out of step. Any other later record on an
+  out-of-step resource (part of it, or an after layout with no host state)
+  is refused (`Unresolved::Barrier`) without reaching the host, and every
   draw and clear that decodes whole with a render or depth target on an
   out-of-step resource is refused (`Unresolved::Barrier`). A draw reads
   its other resources from title memory, not from host textures, so their
@@ -1064,7 +1072,8 @@ method is proven.
   resource out of step for the rest of the run. A reset drops only records
   no execute took, which the title never ran either, so it leaves nothing
   out of step. `Executed` counts barriers made and refused, and the queue
-  counts each refused record `Hatch::BarrierNotApplied`.
+  counts each refused record `Hatch::BarrierNotApplied` and each record
+  applied from the host's state `Hatch::BarrierFromHostState`.
 - What a recording cannot name yet comes from a resolver (`Resolve`): the
   host pipeline for a description number, the host view
   behind a title handle, the four buffers of the draw root signature, and
@@ -1240,6 +1249,11 @@ method is proven.
   `DrawDropped`, `PipelineMissing`, `ShaderStopped`, `ShaderApproximate`,
   `PresentFallback`. Draws that waited for a compile are a plain number in
   the run summary, because nothing is skipped.
+- `BarrierFromHostState` (§12.4 step 57): a whole barrier record on an
+  out-of-step resource applied from the host's state to its after state,
+  counted once per record applied. The host's contents are the ones its
+  own barriers kept. No switch: the old rule only refused more. Removed
+  when no resource is left out of step.
 - New `ANACONDA_DRAW_RESOLVE`: `Kind::Hatch { delete_in_step: 4 }` (design §5 step 4: no dropped draws),
   comma-separated description numbers, empty by default, and refused
   without `ANACONDA_DRAW_REPLAY=1`. It turns on `DrawResolver` (§9.6) for those

@@ -128,8 +128,8 @@
 
 use super::barrier::TEXTURE_BARRIER_BYTES;
 use super::barrier::{
-    host_barrier, BufferEntry, HostBarrier, TextureBarrier, BUFFER_ENTRY_BYTES, LAYOUT_UNDEFINED,
-    TEXTURE_BARRIERS_MAX,
+    host_barrier, layout_state, BufferEntry, HostBarrier, TextureBarrier, BUFFER_ENTRY_BYTES,
+    LAYOUT_UNDEFINED, TEXTURE_BARRIERS_MAX,
 };
 use super::indirect::{
     Argument, Freshness, StaledBy, Staler, ViewWrite, Writer, Writes, Written, WrittenCounts,
@@ -614,6 +614,11 @@ pub struct Executed {
     pub barriers_made: u64,
     /// Barrier records not applied, by reason.
     pub barriers_refused: Tally,
+    /// Barrier records of [`Self::barriers_made`] applied from the state
+    /// the host holds their out-of-step resource in, not the title's
+    /// before (`Hatch::BarrierFromHostState`, docs/shader-draw-form.md
+    /// §12.4 step 57).
+    pub barriers_from_host_state: u64,
     /// Made draws whose launch SGPRs are filled in part by assumption: the
     /// primitive mask's SGPR (`Hatch::ShaderApproximate`, §9.9 step 8).
     pub draws_approximate: u64,
@@ -827,6 +832,7 @@ impl Executed {
         self.draws_waited = 0;
         self.clears_made = 0;
         self.barriers_made = 0;
+        self.barriers_from_host_state = 0;
         self.draws_approximate = 0;
         self.draws_fetch_assumed = 0;
         self.draws_interpolation_assumed = 0;
@@ -2374,15 +2380,34 @@ fn apply_barriers(
     };
     for record in records {
         match apply_barrier(record, host, stale) {
-            Ok(()) => executed.barriers_made += 1,
+            Ok(applied) => {
+                executed.barriers_made += 1;
+                if applied == Applied::FromHostState {
+                    executed.barriers_from_host_state += 1;
+                }
+            }
             Err(why) => executed.barriers_refused.add(why),
         }
     }
 }
 
-/// Applies one record on `host` when its resource is in step, and keeps
-/// `stale` up to date.
-fn apply_barrier(record: &[u8], host: &mut dyn Host, stale: &mut Stale) -> Result<(), Unresolved> {
+/// How a barrier record reached the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Applied {
+    /// As the title recorded it.
+    AsRecorded,
+    /// From the state the host holds its out-of-step resource in
+    /// (`Hatch::BarrierFromHostState`).
+    FromHostState,
+}
+
+/// Applies one record on `host` when its resource is in step, or a whole
+/// one from the host's state when it is not, and keeps `stale` up to date.
+fn apply_barrier(
+    record: &[u8],
+    host: &mut dyn Host,
+    stale: &mut Stale,
+) -> Result<Applied, Unresolved> {
     let Some(barrier) = TextureBarrier::of_record(record) else {
         stale.lost = true;
         return Err(Unresolved::Payload);
@@ -2399,8 +2424,22 @@ fn apply_barrier(record: &[u8], host: &mut dyn Host, stale: &mut Stale) -> Resul
         // title's comes back to it.
         if left == after {
             stale.left.remove(&barrier.resource);
+            return Err(Unresolved::Barrier);
         }
-        return Err(Unresolved::Barrier);
+        // A whole record says the resource's state after it: the host moves
+        // it there from the state it holds, which the title's before may
+        // not be. A host refusal leaves it where it was.
+        let state = layout_state(after).filter(|_| barrier.whole());
+        let Some(after) = state else {
+            return Err(Unresolved::Barrier);
+        };
+        let kind = HostBarrier::Discard { after };
+        host.barrier(&Barrier {
+            resource: barrier.resource,
+            kind,
+        })?;
+        stale.left.remove(&barrier.resource);
+        return Ok(Applied::FromHostState);
     }
     let whole = if barrier.whole() {
         Ok(barrier)
@@ -2421,12 +2460,14 @@ fn apply_barrier(record: &[u8], host: &mut dyn Host, stale: &mut Stale) -> Resul
         }
         // After a host failure nothing more reaches the GPU: nothing is out
         // of step on it.
+        // The first refused record's before is the layout the host holds:
+        // a later one from undefined does not move it.
         Err(why) if why != Unresolved::Host && before != after => {
-            stale.left.insert(barrier.resource, before);
+            stale.left.entry(barrier.resource).or_insert(before);
         }
         _ => {}
     }
-    applied
+    applied.map(|()| Applied::AsRecorded)
 }
 
 /// The draw of `numbers` (vertices, instances, start vertex, start
@@ -3263,10 +3304,10 @@ mod tests {
         assert!(!stale.in_step());
 
         // The next execute: a record on the stale resource that does not
-        // bring it back is refused without reaching the host, and so is
-        // the work after it.
+        // bring it back, to a layout with no host state, is refused
+        // without reaching the host, and so is the work after it.
         let mut r = bound();
-        let onward = barrier(&mut r, &[[0x1f, 6]]);
+        let onward = barrier(&mut r, &[[6, 0x1f]]);
         r.push(onward);
         r.push(DRAW);
         let mut host = Fake::default();
@@ -3307,6 +3348,103 @@ mod tests {
         assert_eq!(executed.barriers_refused.of(Unresolved::Resource), 1);
         assert_eq!(executed.draws_refused.of(Unresolved::Barrier), 1);
         assert!(host.draws.is_empty());
+    }
+
+    /// A [`Stale`] that holds [`RESOURCE`] out of step: its record into
+    /// unordered access was refused by the host, which left it in render
+    /// target.
+    fn out_of_step_by_unordered_access() -> Stale {
+        let mut stale = Stale::default();
+        let mut r = bound();
+        let into = barrier(&mut r, &[[2, 3]]);
+        r.push(into);
+        let mut host = Fake {
+            barrier_answers: vec![Err(Unresolved::Resource)],
+            ..Fake::default()
+        };
+        super::replay(&[&r], &mut host, &mut stale);
+        assert_eq!(stale.left().collect::<Vec<_>>(), [(RESOURCE, 2)]);
+        stale
+    }
+
+    #[test]
+    fn a_whole_record_on_an_out_of_step_resource_is_applied_from_the_host_state() {
+        let mut stale = out_of_step_by_unordered_access();
+        // The title moves it on from unordered access to shader resource,
+        // then back to render target, and draws.
+        let mut r = bound();
+        let onward = barrier(&mut r, &[[3, 6], [6, 2]]);
+        r.push(onward);
+        r.push(DRAW);
+        let mut host = Fake::default();
+        let executed = super::replay(&[&r], &mut host, &mut stale);
+        assert!(stale.in_step());
+        assert_eq!(
+            host.barriers,
+            [
+                Barrier {
+                    resource: RESOURCE,
+                    kind: HostBarrier::Discard { after: 0xc0 },
+                },
+                transition(0xc0, 0x4),
+            ],
+            "the first from the host's state, the next as recorded"
+        );
+        assert_eq!(executed.barriers_made, 2);
+        assert_eq!(executed.barriers_from_host_state, 1);
+        assert_eq!(executed.draws_made, 1);
+        // A host failure takes the count back with the barrier.
+        assert_eq!(executed.host_failed().barriers_from_host_state, 0);
+    }
+
+    #[test]
+    fn a_record_from_the_host_state_the_host_refuses_leaves_its_resource_out_of_step() {
+        let mut stale = out_of_step_by_unordered_access();
+        let mut r = bound();
+        let onward = barrier(&mut r, &[[3, 6]]);
+        r.push(onward);
+        r.push(DRAW);
+        let mut host = Fake {
+            barrier_answers: vec![Err(Unresolved::Resource)],
+            ..Fake::default()
+        };
+        let executed = super::replay(&[&r], &mut host, &mut stale);
+        assert_eq!(host.barriers.len(), 1, "asked once");
+        assert_eq!(executed.barriers_refused.of(Unresolved::Resource), 1);
+        assert_eq!(executed.barriers_from_host_state, 0);
+        assert_eq!(executed.draws_refused.of(Unresolved::Barrier), 1);
+        assert_eq!(stale.left().collect::<Vec<_>>(), [(RESOURCE, 2)]);
+    }
+
+    #[test]
+    fn a_refused_record_from_undefined_keeps_the_layout_first_left() {
+        let mut stale = out_of_step_by_unordered_access();
+        // From undefined to a layout with no host state: refused, and the
+        // host still holds the resource in render target.
+        let mut r = bound();
+        let discard = barrier(&mut r, &[[u32::MAX, 0x1f]]);
+        r.push(discard);
+        let executed = super::replay(&[&r], &mut Fake::default(), &mut stale);
+        assert_eq!(executed.barriers_refused.of(Unresolved::Layout), 1);
+        assert_eq!(stale.left().collect::<Vec<_>>(), [(RESOURCE, 2)]);
+    }
+
+    #[test]
+    fn a_partial_or_unmapped_record_on_an_out_of_step_resource_is_refused_unasked() {
+        let mut part = TextureBarrier::of_record(&record(RESOURCE, [3, 6])).unwrap();
+        part.range = [0, 0, 0, 0, 0, 0];
+        let unmapped = record(RESOURCE, [3, 0x1f]);
+        for bytes in [part.to_record().to_vec(), unmapped] {
+            let mut stale = out_of_step_by_unordered_access();
+            let mut r = bound();
+            let span = r.copy(&bytes).unwrap();
+            r.push(Command::Barrier(span));
+            let mut host = Fake::default();
+            let executed = super::replay(&[&r], &mut host, &mut stale);
+            assert!(host.barriers.is_empty(), "{:?}", host.barriers);
+            assert_eq!(executed.barriers_refused.of(Unresolved::Barrier), 1);
+            assert_eq!(stale.left().collect::<Vec<_>>(), [(RESOURCE, 2)]);
+        }
     }
 
     #[test]

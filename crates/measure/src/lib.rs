@@ -456,13 +456,22 @@ pub enum Hatch {
     /// whose address was learned or replaced one. Removed when a run shows
     /// none.
     RegionLearnedFromStop,
+    /// A whole list barrier record (list slot 146) on a resource the host
+    /// holds out of step with the title's barriers, applied from the state
+    /// the host holds it in to the record's after state, not from the
+    /// title's before (docs/shader-draw-form.md §12.4 step 57). The host's
+    /// contents are the ones its own barriers kept, which may not be the
+    /// title's. Counted once per such record applied. Removed when every
+    /// barrier record the title makes is applied, so no resource is left
+    /// out of step.
+    BarrierFromHostState,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 55] = [
+    pub const ALL: [Hatch; 56] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -518,6 +527,7 @@ impl Hatch {
         Hatch::ViewOverUncheckedBytes,
         Hatch::HeapRecordPartlyGiven,
         Hatch::RegionLearnedFromStop,
+        Hatch::BarrierFromHostState,
     ];
 
     /// The hatch's position in [`Self::ALL`].

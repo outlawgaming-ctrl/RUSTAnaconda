@@ -2391,6 +2391,9 @@ impl Recorder<'_> {
     /// [`Host::barrier`].
     fn barrier_on_host(&mut self, barrier: &Barrier) -> Result<(), Unresolved> {
         // Asked before `resource`, which notes the state the barrier leaves.
+        // A made texture always has a noted state (`DrawResolver::view`
+        // notes it before making one), so the `Discard` arm below cannot
+        // fail after `resource` noted the new state.
         let held_in = self.resolve.state(barrier.resource);
         let resource = match self.resolve.resource(barrier).ok_or(Unresolved::Resource)? {
             Held::Made(resource) => resource,

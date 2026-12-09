@@ -167,7 +167,8 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
 /// and each heap record of a made dispatch whose buffer was given regions
 /// for part of its span or none of it (`HeapRecordPartlyGiven`), and each
 /// made dispatch whose stop taught its program a held commit
-/// (`RegionLearnedFromStop`).
+/// (`RegionLearnedFromStop`), and each barrier record applied from the
+/// host's state (`BarrierFromHostState`).
 fn count_hatches(hatches: &HatchTally, executed: &Executed) {
     list::count_dropped(hatches, not_made(executed));
     list::count_unapplied(hatches, executed.barriers_refused.total());
@@ -266,6 +267,11 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
         hatches,
         Hatch::RegionLearnedFromStop,
         executed.regions_learned_from_stop,
+    );
+    list::count(
+        hatches,
+        Hatch::BarrierFromHostState,
+        executed.barriers_from_host_state,
     );
 }
 
@@ -1327,6 +1333,7 @@ mod tests {
             slots_in_no_commit: 5,
             heap_records_partly: 3,
             regions_learned_from_stop: 2,
+            barriers_from_host_state: 6,
             ..Executed::default()
         };
         executed.draws_refused.add(Unresolved::Memory);
@@ -1352,6 +1359,7 @@ mod tests {
         assert_eq!(hatches.get(Hatch::SlotInNoCommitPassedOver), 5);
         assert_eq!(hatches.get(Hatch::HeapRecordPartlyGiven), 3);
         assert_eq!(hatches.get(Hatch::RegionLearnedFromStop), 2);
+        assert_eq!(hatches.get(Hatch::BarrierFromHostState), 6);
         assert_eq!(
             hatches.get(Hatch::DrawDropped),
             1,
