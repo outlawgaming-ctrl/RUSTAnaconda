@@ -12,7 +12,7 @@
 //!
 //! Each view is kept by address with its first page, and each range the
 //! device registers (device slot 74) is kept, so the queue's page
-//! mappings (queue slot 31, docs/shader-draw-form.md §12.4 step 58) can
+//! mappings (queue slot 31, docs/shader-draw-form.md §12.4 step 60) can
 //! say what lies at an address.
 
 use anaconda_native::with_run;

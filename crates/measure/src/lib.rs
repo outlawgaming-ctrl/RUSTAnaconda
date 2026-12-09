@@ -467,8 +467,8 @@ pub enum Hatch {
     BarrierFromHostState,
     /// A call of the queue's page mappings (queue slot 31) refused: the
     /// title GPU ranges it maps are never made on the host, so the GPU
-    /// side does not see them (docs/shader-draw-form.md §12.4 step 58).
-    /// Counted once per call, whatever the reason. Removed when step 58b
+    /// side does not see them (docs/shader-draw-form.md §12.4 step 60).
+    /// Counted once per call, whatever the reason. Removed when step 60b
     /// serves every call a run makes.
     PageMappingNotServed,
 }

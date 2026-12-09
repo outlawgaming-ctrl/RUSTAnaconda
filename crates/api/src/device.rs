@@ -1555,7 +1555,7 @@ fn argument_types(desc: [u8; COMMAND_SIGNATURE_DESC_BYTES]) -> Option<Vec<u32>> 
 }
 
 /// The console's physical-page range registration: taken, kept for the
-/// queue's page mappings (docs/shader-draw-form.md §12.4 step 58) when
+/// queue's page mappings (docs/shader-draw-form.md §12.4 step 60) when
 /// its values make a range, and named with what the host holds there.
 // shortcut: the GPU is not told of the range and `out` is left as the
 // title set it; the translator maps the range for the GPU (step 2).

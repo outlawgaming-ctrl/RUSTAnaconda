@@ -837,7 +837,7 @@ still not served until its call site is read (§9.2 item 1). From slot 32 to
 | list 52 | PC 48 `ClearRenderTargetView` | **settled by run 62**: `(CPU handle by value, *const [f32; 4], u32 rects, *const RECT)`; **proven by run 68 call site** (no rectangles passed) | Served, whole-target form only; the descriptor's bytes are copied at the call, as slot 50's are. A call with rectangles. |
 | list 70, 72, 74, 75 | a meta command name (70), `BuildRaytracingAccelerationStructure` (72), `CopyRaytracingAccelerationStructure` (74), `SetPipelineState1` (75); run 177's call sites read 72 as a timestamp written to memory and 74 as a wait on a 64-bit value (served) | do not fit as logged; candidates like the rest. The title uses ray tracing: `bvh.rs` serves the prebuild sizes of its structure builder. | Call site and four calls. For 72 and 74: the bytes behind the pointers read as build inputs or as structure addresses. For 75: the object kind of the pointer. Call order in a frame. |
 | list 126, 131, 132, 142, 146 | none (the PC list ends at slot 85 in `windows` 0.61.3) | console only; 146 is served for the texture form (§9.2); run 88 read 146's call sites and records (§9.2); the buffer group is served as nothing (`Hatch::BufferBarrierSkipped`) and layout 0x1f stays refused and counted until a later PR; 131 and 132 are called at load only; 126 is called once a frame with a struct argument | Call site, bytes behind pointers, call order. For 146: what layout 0x1f and the buffer group mean, and whether the 3 unproven resources are host-made. |
-| queue 31 | none | console only; a few calls, all before the counted frames, on another queue and thread (run 60); the page mappings (§12.4 step 58): `(u32 batch count, *const batch, u64 registered range address, u32 its page count, u32 fifth)`, the u32 arguments low dwords of their words, the fifth 0 in every logged call; a batch is 24 bytes, `u64` title GPU address (64 KiB aligned), `u32` range count and a padding dword, `u64` pointer to that many 12-byte range records | What a range record's three dwords mean (step 58's range lines); what the fifth argument means. Refused by reason, not served. |
+| queue 31 | none | console only; a few calls, all before the counted frames, on another queue and thread (run 60); the page mappings (§12.4 step 60): `(u32 batch count, *const batch, u64 registered range address, u32 its page count, u32 fifth)`, the u32 arguments low dwords of their words, the fifth 0 in every logged call; a batch is 24 bytes, `u64` title GPU address (64 KiB aligned), `u32` range count and a padding dword, `u64` pointer to that many 12-byte range records | What a range record's three dwords mean (step 60's range lines); what the fifth argument means. Refused by reason, not served. |
 | queue 32 | none | console only; once a frame in run 58; the frame end (`trace::PRESENT_LIKE`), not a partner of queue 31 | Bytes behind both pointers. |
 | queue 35 | none (PC `ExecuteCommandLists` is slot 10) | rdx, r8 fit (count, lists); more than once a frame, several lists in all (run 60); **proven by run 78 call site**: `(u32 count, *const *list, u64 frame token, u32 flags)`; the array's entries are list objects of the same trace; both call sites are logged | Served for the form that submits a frame's lists. What the flags mean. What the other site's load-time list holds. |
 | device 20, 21 | `CreateRenderTargetView`, `CreateDepthStencilView` (same slots) | the device's served slots up to 16 sit at their PC numbers; **proven by run 86 call sites**: `(resource, *const PC description, CPU handle by value)`; one call site each, 256 logged calls each, none with a null description or resource; the handles fall on a 32-byte grid in one range each and are the ones the draw dumps bind | Served for the forms with four or more logged calls. A typed view of a typeless resource. Whether the console resource description's flags allow the view, which is not checked. |
@@ -5484,10 +5484,9 @@ compute, and drawn from what the waves exported.
     not run here. Not run in the game. What a run must show: `wanted
     mesh pipeline made` lines with no dispatch of the description, and
     `waiting` in the wanted counts near the real compile backlog.
-58. Built, the queue's page mappings (queue slot 31) are read, checked,
+60. Built, the queue's page mappings (queue slot 31) are read, checked,
     logged and refused by reason; the device's range registration (device
-    slot 74) is kept. Numbered 58 to match the step's name in the queue;
-    item 57 is another change's. What is certain: the call's layout and
+    slot 74) is kept. What is certain: the call's layout and
     the 24-byte batch (§9 table, queue 31); a range record is 12 bytes
     (consecutive one-range batches point 12 bytes apart), so a batch's
     count is a number of records, not of pages; queue 32 is the frame
@@ -5499,7 +5498,7 @@ compute, and drawn from what the waves exported.
     section views or is a plain commit (aliasing it by a second view
     needs sections); U5, remaps and unmaps, and how many calls a run
     makes. A guessed record layout would map wrong pages that no range
-    check could catch, so nothing is mapped yet: mapping is step 58b.
+    check could catch, so nothing is mapped yet: mapping is step 60b.
     (a) `physical` keeps each view by address with its length and first
     page (in place of the scatter's one-page list; only one-page views
     unmap, as before) and each registered range once, after checking the
@@ -5542,7 +5541,7 @@ compute, and drawn from what the waves exported.
     calls on other threads do not interleave with them.
     Counted: `Hatch::PageMappingNotServed` once per call, whatever the
     reason: a title GPU range the GPU side never gets. Removed when step
-    58b serves every call a run makes.
+    60b serves every call a run makes.
     Cost: none on frames; per call of the first 16, at most 8 times 16
     lines with a few lookups under the `physical` lock each, on the
     calling title thread; per call after, one copy of its batches and
@@ -5560,13 +5559,13 @@ compute, and drawn from what the waves exported.
     (U4); the first calls' batch and range lines (U1, U2, U3); whether
     any batch address is already a view (U5); the totals; and whether
     the cull programs' missed addresses fall inside logged batches.
-    Step 58b (built once the run answers): pages mapped as views of the
+    Step 60b (built once the run answers): pages mapped as views of the
     same sections at the title GPU address, through `physical::map`'s
     body shared, held commits as `map` makes them; a pure `plan` checks
     every batch before the first system call, so a refused call maps
     nothing; unmap and remap through `xmem::free`; a range the CPU may
     not touch still gets a read-write host view, counted
     `Hatch::PageMappingCpuVisible`; `ANACONDA_QUEUE_PAGE_MAPPINGS_REFUSED`
-    (Compare, deleted in step 5; to be registered in 58b) keeps this
+    (Compare, deleted in step 5; to be registered in 60b) keeps this
     step's refusal. If U4 shows a plain commit, a second view is
     impossible and the resolver needs an address translation instead.

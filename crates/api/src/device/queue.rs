@@ -133,7 +133,7 @@ pub(super) extern "win64" fn execute_command_lists(
 }
 
 /// Slot 31, the console queue's page mappings (docs/shader-draw-form.md
-/// §12.4 step 58): read, checked, logged and counted
+/// §12.4 step 60): read, checked, logged and counted
 /// (`Hatch::PageMappingNotServed`) in a run, and answered as any
 /// unserved method, since what the range records mean is not known yet.
 #[allow(clippy::too_many_arguments)]

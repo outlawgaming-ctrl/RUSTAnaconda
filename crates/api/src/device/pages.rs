@@ -1,5 +1,5 @@
 //! The queue's page mappings, queue slot 31 (docs/shader-draw-form.md
-//! §12.4 step 58): the title maps title GPU ranges to pages of a range
+//! §12.4 step 60): the title maps title GPU ranges to pages of a range
 //! the device registered (device slot 74).
 //!
 //! What logged calls show, as `method` logs the words: word 0 (low
@@ -11,7 +11,7 @@
 //! records. What a record's three dwords mean is not known, so nothing is
 //! mapped: every call is read, checked, logged and refused by a named
 //! reason, its answer still `unserved`'s. Each call counts
-//! `Hatch::PageMappingNotServed`. Step 58b maps once a run's lines show
+//! `Hatch::PageMappingNotServed`. Step 60b maps once a run's lines show
 //! the record's layout.
 
 use super::list;
