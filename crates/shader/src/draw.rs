@@ -452,13 +452,28 @@ InterlockedAdd(stops[slot], 1u);
 /// itself, and the piece was already a stopped piece. With no limit
 /// (`u32::MAX`) the slot never counts, so every lane runs. Both draw
 /// entries and both compute entries call it in place of `run()`; a mesh
-/// shader's waves pass has no `stops` buffer and runs every wave.
+/// shader's waves pass has no `stops` buffer and runs every wave. The
+/// slot is read once an invocation: a group pass's waves all follow what
+/// the group saw at its first run, as the interpreter runs a group whole.
 pub(crate) const RUN_UNLESS_LIMITED: &str = "
 // Runs the wave, or leaves it stopped at the step limit unrun once a lane
-// of this piece stopped there.
+// of this piece stopped there before this invocation's first run.
+// 0: not read yet, 1: no lane stopped there, 3: one did.
+static uint limit_seen = 0u;
 void run_unless_limited()
 {
+if (limit_seen == 0u)
+{
 if (stops[STOP_STEP_LIMIT] != 0u)
+{
+limit_seen = 3u;
+}
+else
+{
+limit_seen = 1u;
+}
+}
+if (limit_seen == 3u)
 {
 st(STATUS, STEP_LIMITED);
 }

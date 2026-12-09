@@ -360,11 +360,11 @@ fn a_compute_entry_without_lds_or_barrier_is_what_it_was() {
 
 /// [`a_compute_entry_without_lds_or_barrier_is_what_it_was`]'s digest,
 /// moved only by the prelude's 24-bit multiply (step 37) and the launch
-/// test of step 61 (`RUN_UNLESS_LIMITED` in place of `run();`, the text
+/// test of step 61 (`RUN_UNLESS_LIMITED`, read once an invocation, in place of `run();`, the text
 /// diffed to differ in that alone). A default entry is given three
 /// regions, as before step 46; only a wide one ([`lower_compute_wide`]) is
 /// given more.
-const PINNED_ENTRIES: u64 = 18_349_825_828_428_621_649;
+const PINNED_ENTRIES: u64 = 7_880_791_988_742_986_417;
 
 #[test]
 fn a_group_entry_launches_each_wave_and_runs_them_from_barrier_to_barrier() {
@@ -685,7 +685,7 @@ fn a_draw_entry_and_a_mesh_entry_are_what_they_were_before_wide_entries() {
 /// changed with the wide compute entries. Moved only by the draw entry's
 /// launch test of step 61 (`RUN_UNLESS_LIMITED` in place of `run();`,
 /// the text diffed to differ in that alone).
-const PINNED_DRAW_ENTRIES: u64 = 17_629_447_986_370_210_570;
+const PINNED_DRAW_ENTRIES: u64 = 7_791_197_946_750_593_798;
 
 #[test]
 fn a_wide_entry_reports_its_last_missed_address_after_the_stop_slots_and_no_other_entry_does() {
