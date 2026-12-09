@@ -5016,6 +5016,15 @@ compute, and drawn from what the waves exported.
     wait` with `wanted` above 0, one worker that takes only the two new
     tiers is the follow-up.
 
+    **A refused pipeline says why (after the first run):** a few wanted
+    mesh pipelines, among them one an indirect dispatch with a nonzero
+    count waited on, were refused by the driver with
+    `E_INVALIDARG` and nothing else. With `ANACONDA_D3D12_DEBUG=1` the
+    device has an info queue, so a refused graphics, depth-bounds or
+    compute pipeline's line now ends `; debug layer: <messages>`, the
+    error messages among the queue's last 8 (another thread's can be
+    among them). Without the switch the line is as before.
+
     Proof: compiled, unit tested (a `MeshRefused` draw entry taken before
     urgent compute entries queued earlier, `MeshStaler` between them,
     seen failing with the tier taken out of the rank; a tier never falls;

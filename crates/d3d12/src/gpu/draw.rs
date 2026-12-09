@@ -347,7 +347,7 @@ pub fn compute_pipeline(
     };
     // SAFETY: desc and the code it points to outlive the call.
     unsafe { device.CreateComputePipelineState(&desc) }
-        .map_err(|e| format!("cannot create the compute pipeline: {e}"))
+        .map_err(|e| refused(device, "compute pipeline", &e))
 }
 
 /// The one SRV at [`IMAGE_REGISTER`] a sampling pixel entry reads.
@@ -518,7 +518,63 @@ pub fn pipeline(
     }
     // SAFETY: desc and the blobs it points to outlive the call.
     unsafe { device.CreateGraphicsPipelineState(&desc) }
-        .map_err(|e| format!("cannot create the pipeline: {e}"))
+        .map_err(|e| refused(device, "pipeline", &e))
+}
+
+/// Debug-layer messages read back after a refused creation, at most.
+const DEBUG_MESSAGES_READ: u64 = 8;
+
+/// Why `device` refused to create `what`: the driver's code, then, when the
+/// debug layer runs (the device has an info queue only then), the error
+/// messages among its last few, which name the parameter the code does not.
+/// Other threads' messages can be among them.
+fn refused(device: &ID3D12Device, what: &str, e: &windows::core::Error) -> String {
+    let reasons = device
+        .cast::<ID3D12InfoQueue>()
+        .map(|queue| debug_errors(&queue))
+        .unwrap_or_default();
+    match reasons.as_slice() {
+        [] => format!("cannot create the {what}: {e}"),
+        _ => format!(
+            "cannot create the {what}: {e}; debug layer: {}",
+            reasons.join(" | ")
+        ),
+    }
+}
+
+/// The error and corruption messages among the debug layer's last
+/// [`DEBUG_MESSAGES_READ`] stored ones.
+fn debug_errors(queue: &ID3D12InfoQueue) -> Vec<String> {
+    // SAFETY: queue is live.
+    let count = unsafe { queue.GetNumStoredMessages() };
+    (count.saturating_sub(DEBUG_MESSAGES_READ)..count)
+        .filter_map(|index| {
+            let mut bytes = 0usize;
+            // SAFETY: a null message asks only for its length.
+            unsafe { queue.GetMessage(index, None, &mut bytes) }.ok()?;
+            // u64 words, so the message header in front is aligned.
+            let mut buffer = vec![0u64; bytes.div_ceil(8)];
+            let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
+            // SAFETY: the buffer holds the `bytes` the first call asked for.
+            unsafe { queue.GetMessage(index, Some(message), &mut bytes) }.ok()?;
+            // SAFETY: the call filled the header, and its description
+            // points into the same buffer, which outlives these reads.
+            let message = unsafe { &*message };
+            if message.Severity.0 > D3D12_MESSAGE_SEVERITY_ERROR.0 {
+                return None;
+            }
+            // SAFETY: the description is the message's own bytes, as long
+            // as it says.
+            let text = unsafe {
+                std::slice::from_raw_parts(message.pDescription, message.DescriptionByteLength)
+            };
+            Some(
+                String::from_utf8_lossy(text)
+                    .trim_end_matches('\0')
+                    .to_string(),
+            )
+        })
+        .collect()
 }
 
 /// One subobject of a pipeline state stream, aligned as D3D12 reads them.
@@ -608,7 +664,7 @@ fn bounds_tested(
             desc.SampleDesc,
         ),
     };
-    let device: ID3D12Device2 = device
+    let streamed: ID3D12Device2 = device
         .cast()
         .map_err(|e| format!("cannot create the depth-bounds pipeline: {e}"))?;
     let stream_desc = D3D12_PIPELINE_STATE_STREAM_DESC {
@@ -617,8 +673,8 @@ fn bounds_tested(
     };
     // SAFETY: the stream, the root signature and the blobs `desc` points
     // to outlive the call.
-    unsafe { device.CreatePipelineState(&stream_desc) }
-        .map_err(|e| format!("cannot create the depth-bounds pipeline: {e}"))
+    unsafe { streamed.CreatePipelineState(&stream_desc) }
+        .map_err(|e| refused(device, "depth-bounds pipeline", &e))
 }
 
 /// One render target's blend state as D3D12 takes it.
