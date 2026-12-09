@@ -5817,3 +5817,61 @@ compute, and drawn from what the waves exported.
     adds one buffer read per invocation). The switch is read once, on
     first use, which can be the title thread's first compute entry; it
     is the same one-time read as the shader survey switch.
+62. Built, no wait for the GPU on the title thread at a free of memory
+    the GPU does not hold. Every GPU-visible view of the page mappings
+    (step 60b) is a tracked region, opened or not, so every unmap took
+    `TitleHeaps::idle`, on the title thread with the physical table
+    locked. And before that `release` called `AfterWork::finish`, which
+    blocks until every action held for the GPU's work is made;
+    `hand_over` holds one after every execute, so while a list was in
+    flight every free, even of memory the GPU never held, waited for the
+    GPU, and no counter measured it. At most one list is in flight a
+    call, and the next execute waits for it anyway, so the wait was
+    mostly moved, not added: what the title lost is the CPU work it
+    could have done meanwhile.
+    (a) Measure. `GpuWaits` keeps each wait's caller (`WaitCaller`:
+    finish work, execute, commit, release, read-back, drop); the old
+    "GPU waits N totalling T ms, longest L ms" text stays first, the
+    split follows in brackets. `ReleaseCounts` on the measure line: frees
+    of no held region, of regions all closed, of one open or opening; the
+    frees' waits for held writes, and for the replay lock.
+    (b) `GpuMemory::after_work` takes the title bytes its action writes
+    (`hand_over`: 4 bytes a value, 8 a timestamp or signal;
+    `queue_signal`: none, a host fence). `Completions::last_over` names
+    the newest held action writing into a freed span, and
+    `AfterWork::finish_over` waits only for it and those before it. A
+    length of 0 or a span that wraps waits for everything.
+    (c) `release_wait` in `open_slot.rs`: a free of regions all closed
+    takes the replay lock without a settle (`LockOnly`), checks again
+    under `held` that none opened, and frees; one open or opening idles
+    as before. A host list names a region only through its open heap,
+    and a heap closes only after `idle`, so no list in flight names a
+    closed region. The settled list's `resolve.ran()` may now run after
+    the unmap: its title reads are logs behind a `readable` check, and
+    `learn` learns nothing for an unmapped view. No draw or dispatch
+    changes; nothing is skipped, so no hatch.
+    `ANACONDA_RELEASE_WAITS_FOR_GPU` (`Kind::Compare`, deleted in step
+    5): 1 is the old rule of (b) and (c).
+    Proof: compiled for Linux and for a Windows target; unit tested
+    headless with synthetic values (the measure fragment's text, a wait
+    to its caller's total, a release by what it touched, the span search
+    at the first and last byte and one byte out, the newest named,
+    length 0 and a wrapping span, the title writes' spans, the rule for
+    closed, open, opening, none and the old rule, the switch reaching its
+    option); each guard seen failing without it. The WARP test (a region
+    never opened freed with a list in flight counts no release wait, and
+    one with the switch) is compiled only. Not run on WARP or in the
+    game.
+    What a run must show (once as built, once with the switch): GPU
+    waits by caller, release write waits near 0, release waits only for
+    open regions, and the count of frees of open regions, which says
+    whether the follow-up is worth building: a free of an open region
+    while a list is in flight, deferred to the after-work thread once the
+    list's fence passes. Also compute pipelines made, the driver totals
+    on the workers and on the calling thread, the compile queue's depth
+    and `PipelineCompiling` refusals: waits slow the title but cannot
+    refuse a dispatch, so dispatches made that stay low with release
+    waits near 0 point at the compile side, and one run with
+    `ANACONDA_GPU_STEP_LIMIT=0` says whether step 61's limit in the
+    entries' text is why. No device removal and no title exception,
+    with and without the switch.
