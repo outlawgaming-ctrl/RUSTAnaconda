@@ -76,7 +76,7 @@ use anaconda_memory::list::replay::{
     VIEWPORT_BOUNDS_MIN,
 };
 use anaconda_memory::list::resolve::{
-    differing_texels, probe_points, texels_line, StopsRead, PROBE_POINTS,
+    differing_texels, probe_points, texels_line, StopsRead, HANG_PIECES_LOGGED, PROBE_POINTS,
 };
 use anaconda_memory::list::target::Target;
 use anaconda_memory::list::{
@@ -323,6 +323,15 @@ pub trait Resolve: Send + Sync {
         0
     }
 
+    /// The last `last` draws and dispatches made since the last
+    /// [`Resolve::ran`], in list order, a line each naming it and what it
+    /// runs: said when the device is lost on the list that holds them
+    /// (docs/shader-draw-form.md §12.4 step 61). By default none.
+    fn pending_lines(&self, last: usize) -> Vec<String> {
+        let _ = last;
+        Vec::new()
+    }
+
     /// Whether a wave of the made dispatch whose `stops` buffer is at
     /// that GPU address stopped, once the list that ran it has run and
     /// before [`Resolve::ran`] frees it (compute replay plan §3.3). A
@@ -406,6 +415,10 @@ impl<R: Resolve + ?Sized> Resolve for Arc<R> {
 
     fn learned_from_stop(&self) -> u64 {
         (**self).learned_from_stop()
+    }
+
+    fn pending_lines(&self, last: usize) -> Vec<String> {
+        (**self).pending_lines(last)
     }
 
     fn stopped(&self, stops: u64) -> bool {
@@ -1095,6 +1108,7 @@ impl Replayer {
             }
             Err(e) => {
                 eprintln!("[graphics] replay: {e}; nothing more is replayed in this run");
+                self.log_failed_list(&executed, probes.len(), splits, None);
                 // The GPU may still write them, as `read_back` leaks its buffer.
                 std::mem::forget(probes);
                 self.failed = Some((e, kept));
@@ -1125,10 +1139,13 @@ impl Replayer {
             return;
         };
         if let Some(value) = value {
+            let started = Instant::now();
             match self.wait_timed(value) {
                 Ok(waited) => self.count_wait(waited, &executed, probes.len(), splits),
                 Err(e) => {
                     eprintln!("[graphics] replay: {e}; nothing more is replayed in this run");
+                    let waited = Some(started.elapsed());
+                    self.log_failed_list(&executed, probes.len(), splits, waited);
                     // The GPU may still write them, as `read_back` leaks its buffer.
                     std::mem::forget(probes);
                     self.failed = Some((e, kept));
@@ -1288,6 +1305,31 @@ impl Replayer {
         if self.gpu_waits.add(waited) {
             let line = executed.slow_wait_line(waited, probes, splits);
             eprintln!("[graphics] replay: {line}");
+        }
+    }
+
+    /// Logs what the host list of `executed` that failed held, which
+    /// copied `probes` textures and was split `splits` times, with how long
+    /// its wait ran before it failed when one did, and names its last made
+    /// draws and dispatches (docs/shader-draw-form.md §12.4 step 61): the
+    /// work the GPU was likely running when the device was lost. Called
+    /// before [`Resolve::ran`] frees them.
+    fn log_failed_list(
+        &self,
+        executed: &Executed,
+        probes: usize,
+        splits: u64,
+        waited: Option<Duration>,
+    ) {
+        let waited = waited.map_or(String::new(), |w| {
+            format!(", after a wait of {} ms", w.as_millis())
+        });
+        eprintln!(
+            "[graphics] replay: the list that failed {}{waited}",
+            executed.held_line(probes, splits)
+        );
+        for line in self.resolve.pending_lines(HANG_PIECES_LOGGED) {
+            eprintln!("[graphics] replay: the list that failed: {line}");
         }
     }
 

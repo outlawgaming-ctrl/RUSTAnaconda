@@ -798,8 +798,9 @@ pub struct Executed {
 impl Executed {
     /// The line said of a wait of `waited` for the GPU to run this
     /// execute's host list ([`crate::SLOW_GPU_WAIT`] or more): what the
-    /// list held, with the textures `probes` copied for probing and the
-    /// times it was `splits` (docs/shader-draw-form.md §12.4).
+    /// list held ([`Self::held_line`]), with the textures `probes` copied
+    /// for probing and the times it was `splits` (docs/shader-draw-form.md
+    /// §12.4).
     pub fn slow_wait_line(
         &self,
         waited: std::time::Duration,
@@ -807,12 +808,21 @@ impl Executed {
         splits: u64,
     ) -> String {
         format!(
-            "a GPU wait of {} ms: its execute made {} draws, {} dispatches and {} mesh draws, \
-             probed {probes} textures and split its list {splits} times",
+            "a GPU wait of {} ms: its execute {}",
             waited.as_millis(),
-            self.draws_made,
-            self.dispatches_made,
-            self.draws_mesh_launch_assumed,
+            self.held_line(probes, splits)
+        )
+    }
+
+    /// What this execute's host list held, with the textures `probes`
+    /// copied for probing and the times it was `splits`: said of a slow
+    /// wait for it, and of a list the device was lost on
+    /// (docs/shader-draw-form.md §12.4 step 61).
+    pub fn held_line(&self, probes: usize, splits: u64) -> String {
+        format!(
+            "made {} draws, {} dispatches and {} mesh draws, probed {probes} textures and split \
+             its list {splits} times",
+            self.draws_made, self.dispatches_made, self.draws_mesh_launch_assumed,
         )
     }
 
@@ -2879,6 +2889,11 @@ mod tests {
             executed.slow_wait_line(std::time::Duration::from_micros(110_900), 1, 4),
             "a GPU wait of 110 ms: its execute made 7 draws, 3 dispatches and 2 mesh draws, \
              probed 1 textures and split its list 4 times"
+        );
+        assert_eq!(
+            executed.held_line(0, 2),
+            "made 7 draws, 3 dispatches and 2 mesh draws, probed 0 textures and split its list 2 \
+             times"
         );
     }
 

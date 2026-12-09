@@ -29,6 +29,7 @@ use anaconda_wave::image::ImageSite;
 use anaconda_wave::memory::widened;
 use anaconda_wave::mesh::GROUP_WAVES;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Arc;
 
 /// DXGI_FORMAT_UNKNOWN: no depth target.
@@ -1707,6 +1708,54 @@ impl StopsRead {
     }
 }
 
+/// What a made piece of a host list runs: what a line naming the pieces of
+/// a list that failed says of each (docs/shader-draw-form.md §12.4 step
+/// 61).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PieceWork {
+    /// A draw of `vertices` vertices (or indices) and `instances`
+    /// instances.
+    Draw { vertices: u32, instances: u32 },
+    /// A mesh draw of `groups` groups, run in `passes` host passes.
+    Mesh { groups: u32, passes: usize },
+    /// A compute dispatch of `groups` groups in x, run in `passes` host
+    /// passes.
+    Dispatch { groups: u32, passes: usize },
+}
+
+impl fmt::Display for PieceWork {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            PieceWork::Draw {
+                vertices,
+                instances,
+            } => write!(f, "draw of {vertices} vertices, {instances} instances"),
+            PieceWork::Mesh { groups, passes } => {
+                write!(f, "mesh groups {groups} in {passes} passes")
+            }
+            PieceWork::Dispatch { groups, passes } => {
+                write!(f, "groups {groups} in {passes} passes")
+            }
+        }
+    }
+}
+
+/// The pieces of a failed host list named in the log, its last ones: the
+/// work most likely in flight when the device was lost.
+pub const HANG_PIECES_LOGGED: usize = 16;
+
+/// One line for each of the last `last` of a list's made `pieces`, in list
+/// order, each what it is named by (a description or compute program) and
+/// what it runs: "piece K of M: WHAT: WORK", K counted from 1.
+pub fn last_piece_lines<W: fmt::Display>(pieces: &[(W, PieceWork)], last: usize) -> Vec<String> {
+    let of = pieces.len();
+    let first = of.saturating_sub(last);
+    (first + 1..)
+        .zip(&pieces[first..])
+        .map(|(k, (what, work))| format!("piece {k} of {of}: {what}: {work}"))
+        .collect()
+}
+
 impl std::ops::AddAssign for StopsRead {
     fn add_assign(&mut self, other: StopsRead) {
         self.reached += other.reached;
@@ -2190,6 +2239,48 @@ mod tests {
         assert_eq!(stops_reached(&[]), 0);
         assert_eq!(stops_reached(&[0, 0, 0]), 0);
         assert_eq!(stops_reached(&[0, 7, 0, 1, 0]), 2);
+    }
+
+    #[test]
+    fn a_failed_lists_last_pieces_are_named_with_what_they_run() {
+        let pieces = [
+            (
+                "description 3",
+                PieceWork::Draw {
+                    vertices: 6,
+                    instances: 2,
+                },
+            ),
+            (
+                "description 4",
+                PieceWork::Mesh {
+                    groups: 130,
+                    passes: 3,
+                },
+            ),
+            (
+                "compute program 5",
+                PieceWork::Dispatch {
+                    groups: 9,
+                    passes: 1,
+                },
+            ),
+        ];
+        assert_eq!(
+            last_piece_lines(&pieces, 2),
+            [
+                "piece 2 of 3: description 4: mesh groups 130 in 3 passes",
+                "piece 3 of 3: compute program 5: groups 9 in 1 passes",
+            ]
+        );
+        let all = last_piece_lines(&pieces, HANG_PIECES_LOGGED);
+        assert_eq!(all.len(), 3);
+        assert_eq!(
+            all[0],
+            "piece 1 of 3: description 3: draw of 6 vertices, 2 instances"
+        );
+        assert!(last_piece_lines(&pieces, 0).is_empty());
+        assert!(last_piece_lines::<&str>(&[], HANG_PIECES_LOGGED).is_empty());
     }
 
     #[test]
