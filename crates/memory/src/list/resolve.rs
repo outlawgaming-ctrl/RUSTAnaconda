@@ -16,6 +16,7 @@
 
 use super::evidence::{heap_records, HeapIndex};
 use super::replay::{Bindings, ComputeDispatch, Draw, MeshDraw, Unresolved};
+use super::shader_view::R8G8B8A8_UNORM;
 use super::table::{ReadDescriptor, TableDescriptor, TableRead, DESCRIPTOR_DWORDS};
 use super::target::Target;
 use super::view::{BufferView, DESCRIPTOR_BYTES};
@@ -1617,6 +1618,33 @@ pub fn target_refusal(facts: &DrawFacts, draw: &Bindings) -> Option<Unresolved> 
     (!same).then_some(Unresolved::TargetFormat)
 }
 
+/// `DXGI_FORMAT_R8G8B8A8_UNORM_SRGB`.
+const R8G8B8A8_UNORM_SRGB: u32 = 29;
+/// `DXGI_FORMAT_R16G16_FLOAT`.
+const R16G16_FLOAT: u32 = 34;
+/// `DXGI_FORMAT_D32_FLOAT_S8X24_UINT`.
+const D32_FLOAT_S8X24_UINT: u32 = 20;
+
+/// The colour target formats, in slot order, of the one target signature
+/// every device loss followed (docs/shader-draw-form.md §12.4 step 64).
+pub const FAULT_GUARD_TARGETS: [u32; 3] = [R8G8B8A8_UNORM_SRGB, R8G8B8A8_UNORM, R16G16_FLOAT];
+/// The depth format of that signature.
+pub const FAULT_GUARD_DEPTH: u32 = D32_FLOAT_S8X24_UINT;
+
+/// [`Unresolved::MeshFaultGuard`] when `draw`'s bound targets are exactly
+/// [`FAULT_GUARD_TARGETS`] with a depth target of [`FAULT_GUARD_DEPTH`]:
+/// every device loss followed the first submission of a mesh pipeline
+/// with these targets, and no mesh draw that finished had them
+/// (docs/shader-draw-form.md §12.4 step 64). The formats are pipeline
+/// state, so every draw of that pipeline carries them; the signature
+/// marks the pipeline, not the defect, which is not found yet.
+pub fn mesh_fault_guard(draw: &Bindings) -> Option<Unresolved> {
+    let formats = draw.targets.iter().map(|t| t.view.format);
+    let depth = draw.depth.as_ref().map(|t| t.view.format);
+    let signature = formats.eq(FAULT_GUARD_TARGETS) && depth == Some(FAULT_GUARD_DEPTH);
+    signature.then_some(Unresolved::MeshFaultGuard)
+}
+
 /// The samples of `target`'s resource, as its copied description says.
 fn resource_samples(target: &Target) -> u32 {
     resource_description(target).samples
@@ -2238,6 +2266,61 @@ mod tests {
             target_refusal(&multi, &draw(colour(), None)),
             Some(Unresolved::TargetFormat)
         );
+    }
+
+    #[test]
+    fn only_the_exact_fault_signature_is_guarded() {
+        let colour = |formats: &[u32]| -> Vec<Target> {
+            formats.iter().map(|&f| target(COLOR, f, 1)).collect()
+        };
+        let depth = |format| Some(target(DEPTH, format, 1));
+        let [first, second, third] = FAULT_GUARD_TARGETS;
+        let guarded = draw(colour(&FAULT_GUARD_TARGETS), depth(FAULT_GUARD_DEPTH));
+        assert_eq!(
+            mesh_fault_guard(&guarded.bindings),
+            Some(Unresolved::MeshFaultGuard)
+        );
+        let kept = [
+            (
+                "six targets holding all three",
+                draw(
+                    colour(&[first, second, third, OTHER_COLOR, third, COLOR_FORMAT]),
+                    depth(FAULT_GUARD_DEPTH),
+                ),
+            ),
+            (
+                "the three in another order",
+                draw(colour(&[second, first, third]), depth(FAULT_GUARD_DEPTH)),
+            ),
+            (
+                "the three with no depth",
+                draw(colour(&FAULT_GUARD_TARGETS), None),
+            ),
+            (
+                "the three with another depth",
+                draw(colour(&FAULT_GUARD_TARGETS), depth(OTHER_DEPTH)),
+            ),
+            (
+                "two of the three",
+                draw(colour(&[first, second]), depth(FAULT_GUARD_DEPTH)),
+            ),
+            (
+                "four targets starting with the three",
+                draw(
+                    colour(&[first, second, third, COLOR_FORMAT]),
+                    depth(FAULT_GUARD_DEPTH),
+                ),
+            ),
+            (
+                "one other target with the depth",
+                draw(colour(&[COLOR_FORMAT]), depth(FAULT_GUARD_DEPTH)),
+            ),
+            ("no targets", draw(Vec::new(), None)),
+            ("depth only", draw(Vec::new(), depth(FAULT_GUARD_DEPTH))),
+        ];
+        for (what, d) in kept {
+            assert_eq!(mesh_fault_guard(&d.bindings), None, "{what}");
+        }
     }
 
     #[test]

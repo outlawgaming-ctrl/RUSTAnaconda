@@ -374,6 +374,10 @@ pub enum Unresolved {
     /// group from one launch VGPR as a flat number (docs/shader-draw-form.md
     /// §12.1), and every logged dispatch is `(n, 1, 1)`.
     MeshGroups,
+    /// A mesh draw whose bound targets are the one signature every device
+    /// loss followed ([`super::resolve::mesh_fault_guard`]), refused while
+    /// the guard is on (docs/shader-draw-form.md §12.4 step 64).
+    MeshFaultGuard,
     /// This GPU replays nothing, or a host graphics call failed (logged).
     Host,
 }
@@ -437,6 +441,7 @@ impl Unresolved {
         Unresolved::MeshPipeline,
         Unresolved::MeshNotBound,
         Unresolved::MeshGroups,
+        Unresolved::MeshFaultGuard,
         Unresolved::Host,
     ];
 }
