@@ -106,6 +106,14 @@ pub fn release_wait<'a, T: 'a>(
     })
 }
 
+/// Whether a free that took the locks for `wait` must wait again, as for
+/// an open region: `now` is what the regions it touches wait for once the
+/// locks are held ([`release_wait`] without the old rule), and one of them
+/// opened while no lock was held.
+pub fn opened_meanwhile(wait: ReleaseWait, now: Option<ReleaseWait>) -> bool {
+    wait == ReleaseWait::LockOnly && now == Some(ReleaseWait::Idle)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,5 +187,18 @@ mod tests {
         assert!(slot.is_closed());
         assert_eq!(slot.get(), None);
         assert_eq!(slot.claim(), Claim::Mine);
+    }
+
+    #[test]
+    fn a_free_waits_again_only_for_a_region_opened_after_its_first_look() {
+        use ReleaseWait::{Idle, LockOnly};
+        assert!(opened_meanwhile(LockOnly, Some(Idle)), "opened meanwhile");
+        assert!(!opened_meanwhile(LockOnly, Some(LockOnly)), "still closed");
+        assert!(!opened_meanwhile(LockOnly, None), "freed meanwhile");
+        assert!(!opened_meanwhile(Idle, Some(Idle)), "waited for already");
+        assert!(
+            !opened_meanwhile(Idle, Some(LockOnly)),
+            "waited for already"
+        );
     }
 }

@@ -19,7 +19,7 @@ use super::draw::{compile_queue_counts, DrawPipelines};
 use super::replay::{Replayer, Resolve};
 use super::resolve::DrawResolver;
 use crate::completions::PAGE_BYTES;
-use crate::open_slot::{release_wait, Claim, OpenSlot, ReleaseWait};
+use crate::open_slot::{opened_meanwhile, release_wait, Claim, OpenSlot, ReleaseWait};
 use crate::options::Opening;
 use anaconda_memory::list::indirect::WrittenCounts;
 use anaconda_memory::list::replay::{refuse_all, Executed, Frame};
@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::c_void;
 use std::fmt;
 use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12Device, ID3D12Device3, ID3D12Heap, ID3D12Resource, D3D12_RESOURCE_FLAGS,
@@ -771,35 +771,41 @@ impl GpuMemory for TitleHeaps {
             }
         }
         let held = self.held.lock().unwrap();
-        let open = held.release_wait(address, len, false);
-        self.releases()
-            .add(open.map(|wait| wait == ReleaseWait::Idle));
         let Some(mut wait) = held.release_wait(address, len, old_rule) else {
             // Most frees are of memory the GPU never held: no wait for it,
             // but `held` stays locked, so no commit maps the pages meanwhile.
+            self.releases().add(None);
             return free();
         };
         drop(held);
+        let mut lock_waited = Duration::ZERO;
         loop {
             // The replay lock (no execute records) and `held` (no draw
             // opens a heap) until the host has freed the pages; and, for an
             // open region, idle: no GPU work uses its heap.
             let started = Instant::now();
             let mut replay = self.replay.as_ref().map(|r| r.lock().unwrap());
+            lock_waited += started.elapsed();
             if let Some(replayer) = &mut replay {
-                self.releases().lock_waits.add(started.elapsed());
                 if wait == ReleaseWait::Idle {
                     replayer.settle(WaitCaller::Release);
                 }
             }
             let held = self.held.lock().unwrap();
-            if wait == ReleaseWait::LockOnly
-                && held.release_wait(address, len, old_rule) == Some(ReleaseWait::Idle)
-            {
-                // A region opened while no lock was held: wait as for one.
+            let now = held.release_wait(address, len, false);
+            if opened_meanwhile(wait, now) {
                 wait = ReleaseWait::Idle;
                 continue;
             }
+            // Counted as finally decided, so a free that waited again for a
+            // region opened meanwhile counts as open, and its lock waits as
+            // one.
+            let mut releases = self.releases();
+            releases.add(now.map(|now| now == ReleaseWait::Idle));
+            if replay.is_some() {
+                releases.lock_waits.add(lock_waited);
+            }
+            drop(releases);
             return self.free_regions(held, address, len, free);
         }
     }
