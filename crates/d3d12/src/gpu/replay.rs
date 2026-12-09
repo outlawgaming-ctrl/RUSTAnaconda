@@ -1131,9 +1131,7 @@ impl Replayer {
             Err(e) => {
                 eprintln!("[graphics] replay: {e}; nothing more is replayed in this run");
                 self.log_failed_list(&executed, probes.len(), splits, None);
-                if !seen_inside {
-                    log_failed_pieces(&*self.resolve, ran);
-                }
+                log_pieces_at_end(seen_inside, &*self.resolve, ran);
                 // The GPU may still write them, as `read_back` leaks its buffer.
                 std::mem::forget(probes);
                 self.failed = Some((e, kept));
@@ -1404,6 +1402,25 @@ impl Drop for Replayer {
 fn log_failed_pieces(resolve: &dyn Resolve, ran: usize) {
     for line in resolve.pending_lines(HANG_PIECES_LOGGED, ran) {
         eprintln!("[graphics] replay: the list that failed: {line}");
+    }
+}
+
+/// Keeps the host failure `e`, seen inside an execute, in `failed` and
+/// logs it with the pieces of the list it was seen on: only the first, so
+/// a failure is logged once (docs/shader-draw-form.md §12.4 step 63).
+fn note_failure(failed: &mut Option<String>, e: String, resolve: &dyn Resolve, ran: usize) {
+    if failed.is_none() {
+        eprintln!("[graphics] replay: {e}, seen inside an execute");
+        log_failed_pieces(resolve, ran);
+        *failed = Some(e);
+    }
+}
+
+/// Logs the pieces of a list that failed at the execute's end, unless
+/// [`note_failure`] logged them where the failure was seen.
+fn log_pieces_at_end(seen_inside: bool, resolve: &dyn Resolve, ran: usize) {
+    if !seen_inside {
+        log_failed_pieces(resolve, ran);
     }
 }
 
@@ -1680,11 +1697,7 @@ impl Recorder<'_> {
     /// seen on (docs/shader-draw-form.md §12.4 step 63). The execute's end
     /// then says only what the whole execute held.
     fn fail(&mut self, e: String) -> Unresolved {
-        if self.failed.is_none() {
-            eprintln!("[graphics] replay: {e}, seen inside an execute");
-            log_failed_pieces(self.resolve, self.ran);
-            self.failed = Some(e);
-        }
+        note_failure(&mut self.failed, e, self.resolve, self.ran);
         Unresolved::Host
     }
 
@@ -2524,7 +2537,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    use super::{reads_in, Resolve};
+    use super::{log_pieces_at_end, note_failure, reads_in, Resolve};
     use crate::compile_queue::Tier;
 
     /// A resolver that keeps the last program and description marked
@@ -2564,6 +2577,41 @@ mod tests {
             [Some(Tier::Urgent), Some(Tier::MeshRefused)],
             "each tier reaches the resolver"
         );
+    }
+
+    /// A resolver that counts the times its pending pieces are asked for.
+    #[derive(Default)]
+    struct Pieces {
+        asked: AtomicUsize,
+    }
+
+    impl Resolve for Pieces {
+        fn pending_lines(&self, _last: usize, _ran: usize) -> Vec<String> {
+            self.asked.fetch_add(1, Ordering::Relaxed);
+            Vec::new()
+        }
+    }
+
+    /// A failed wait inside an execute logs the pieces where it is seen,
+    /// once, and the execute's end does not repeat them (§12.4 step 63).
+    #[test]
+    fn a_failure_seen_inside_logs_its_pieces_once() {
+        let pieces = Pieces::default();
+        let mut failed = None;
+        note_failure(&mut failed, "first".into(), &pieces, 0);
+        note_failure(&mut failed, "second".into(), &pieces, 0);
+        assert_eq!(failed.as_deref(), Some("first"), "the first is kept");
+        log_pieces_at_end(failed.is_some(), &pieces, 0);
+        assert_eq!(pieces.asked.load(Ordering::Relaxed), 1);
+    }
+
+    /// A failure at the execute's own submit was not seen inside, so the
+    /// end logs its pieces.
+    #[test]
+    fn a_failure_at_the_end_logs_its_pieces() {
+        let pieces = Pieces::default();
+        log_pieces_at_end(false, &pieces, 0);
+        assert_eq!(pieces.asked.load(Ordering::Relaxed), 1);
     }
 
     #[test]
