@@ -76,13 +76,15 @@ impl Call {
     }
 }
 
-/// One batch: a title GPU address and its range records.
+/// One batch: a title GPU address and its range records, or why they
+/// were not read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Batch {
     address: u64,
     count: u32,
     at: u64,
     ranges: Vec<[u32; RANGE_WORDS]>,
+    refused: Option<Refusal>,
 }
 
 impl Batch {
@@ -94,6 +96,7 @@ impl Batch {
             count: u32_at(bytes, BATCH_RANGE_COUNT_AT),
             at: u64_at(bytes, BATCH_RANGES_AT),
             ranges: Vec::new(),
+            refused: None,
         }
     }
 }
@@ -131,8 +134,9 @@ impl fmt::Display for Refusal {
     }
 }
 
-/// The call's batches, each with its records, when every one is readable
-/// and within the bounds.
+/// The call's batches when they are readable and within the bound, each
+/// with its records or why they were not read: a refused batch is kept,
+/// so its line shows what the title passed.
 fn read(call: &Call) -> Result<Vec<Batch>, Refusal> {
     if call.batches == 0 {
         return Err(Refusal::NoBatches);
@@ -143,12 +147,14 @@ fn read(call: &Call) -> Result<Vec<Batch>, Refusal> {
     let bytes = list::counted(call.batches, BATCHES_MAX, BATCH_BYTES, call.at)
         .ok_or(Refusal::BatchesUnreadable)?;
     let batches = bytes.chunks_exact(BATCH_BYTES).map(Batch::from_bytes);
-    batches
-        .map(|mut batch| {
-            batch.ranges = ranges(&batch)?;
-            Ok(batch)
-        })
-        .collect()
+    let read = |mut batch: Batch| {
+        match ranges(&batch) {
+            Ok(ranges) => batch.ranges = ranges,
+            Err(refusal) => batch.refused = Some(refusal),
+        }
+        batch
+    };
+    Ok(batches.map(read).collect())
 }
 
 /// The range records of `batch`.
@@ -169,13 +175,16 @@ fn ranges(batch: &Batch) -> Result<Vec<[u32; RANGE_WORDS]>, Refusal> {
 }
 
 /// The call's batches as read (none when they could not be) and why it
-/// is refused; `registered` says whether its pool is a registered range.
+/// is refused: the first batch's refusal, if any; `registered` says
+/// whether its pool is a registered range.
 fn check(call: &Call, registered: bool) -> (Vec<Batch>, Refusal) {
     let batches = match read(call) {
         Ok(batches) => batches,
         Err(refusal) => return (Vec::new(), refusal),
     };
-    let refusal = if !registered {
+    let refusal = if let Some(refusal) = batches.iter().find_map(|b| b.refused) {
+        refusal
+    } else if !registered {
         Refusal::PoolNotRegistered
     } else if call.fifth != 0 {
         Refusal::FifthWordNotZero
@@ -253,8 +262,11 @@ fn lines(
         call.batches, call.at, call.pool, call.pool_pages, call.fifth
     )];
     for (i, batch) in batches.iter().enumerate().take(BATCHES_LOGGED) {
+        let refused = batch
+            .refused
+            .map_or(String::new(), |r| format!(": refused: {r}"));
         out.push(format!(
-            "  batch {i}: {:#x}: {}, {} ranges at {:#x}",
+            "  batch {i}: {:#x}: {}, {} ranges at {:#x}{refused}",
             batch.address,
             physical::place(batch.address),
             batch.count,
@@ -297,7 +309,8 @@ fn range_line(j: usize, words: &[u32; RANGE_WORDS], call: &Call) -> String {
 
 /// Takes a call of the queue's page mappings: reads and checks it, counts
 /// it in `hatches` and the totals, and prints the first calls and the
-/// totals at calls 1, 2, 4, 8, ... The call is not served: why.
+/// totals at calls 1, 2, 4, 8, ... in one print, so calls on other threads
+/// do not interleave with its lines. The call is not served: why.
 pub(super) fn take(hatches: &HatchTally, words: Words) -> Refusal {
     hatches.add(Hatch::PageMappingNotServed);
     let call = Call::from_words(words);
@@ -308,14 +321,15 @@ pub(super) fn take(hatches: &HatchTally, words: Words) -> Refusal {
         let number = totals.add(&batches, refusal);
         (number, number.is_power_of_two().then(|| totals.to_string()))
     };
+    let mut out = Vec::new();
     if number <= CALLS_LOGGED {
-        let frame = trace::frame();
-        for line in lines(frame, number, &call, registered, &batches, refusal) {
-            eprintln!("[graphics] {line}");
-        }
+        out = lines(trace::frame(), number, &call, registered, &batches, refusal);
     }
     if let Some(totals) = totals {
-        eprintln!("[graphics] queue page mappings so far: {totals}");
+        out.push(format!("queue page mappings so far: {totals}"));
+    }
+    if !out.is_empty() {
+        eprintln!("[graphics] {}", out.join("\n[graphics] "));
     }
     refusal
 }
@@ -434,8 +448,44 @@ mod tests {
             refused(call(1, at(&good)), true),
             Refusal::RangeLayoutNotKnown
         );
-        // A refused read keeps no batches.
-        assert!(check(&call(1, at(&lost)), true).0.is_empty());
+        // A refused call read keeps no batches.
+        assert!(check(&call(1, 0), true).0.is_empty());
+    }
+
+    #[test]
+    fn a_refused_batch_is_kept_with_its_reason_and_the_first_names_the_call() {
+        let one = records(1);
+        let mut bytes = Vec::new();
+        bytes.extend(batch(GPU, 1, 0, one.as_ptr() as u64));
+        bytes.extend(batch(GPU + 0x1000, 1, 0, one.as_ptr() as u64));
+        bytes.extend(batch(GPU + PAGE, 0, 0, one.as_ptr() as u64));
+        let c = call(3, bytes.as_ptr() as u64);
+        let (batches, refusal) = check(&c, false);
+        assert_eq!(refusal, Refusal::AddressUnaligned);
+        let refused: Vec<_> = batches.iter().map(|b| b.refused).collect();
+        let reasons = [Refusal::AddressUnaligned, Refusal::NoRanges];
+        assert_eq!(refused, [None, Some(reasons[0]), Some(reasons[1])]);
+        assert_eq!(batches[0].ranges, [[0, 1, 2]]);
+        assert!(batches[1].ranges.is_empty());
+        let out = lines(1, 1, &c, false, &batches, refusal);
+        assert!(!out[1].contains("refused"), "{}", out[1]);
+        let unaligned = format!(
+            "  batch 1: {:#x}: no physical-page range, 1 ranges at {:#x}: refused: {}",
+            GPU + 0x1000,
+            one.as_ptr() as u64,
+            reasons[0]
+        );
+        assert_eq!(out[3], unaligned);
+        assert!(
+            out[4].ends_with(": refused: a batch has no ranges"),
+            "{}",
+            out[4]
+        );
+        let mut totals = Totals::default();
+        totals.add(&batches, refusal);
+        assert!(totals
+            .to_string()
+            .starts_with("calls 1, batches 3, ranges 1,"));
     }
 
     #[test]
@@ -516,6 +566,7 @@ mod tests {
             count: 2,
             at: 0,
             ranges: vec![[0; 3]; 2],
+            refused: None,
         };
         assert_eq!(totals.add(&[b.clone(), b], Refusal::RangeLayoutNotKnown), 1);
         assert_eq!(totals.add(&[], Refusal::NoBatches), 2);
