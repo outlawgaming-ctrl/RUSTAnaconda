@@ -40,6 +40,8 @@ pub struct Ring {
     entries: VecDeque<Entry>,
     submitted: u64,
     longest: Duration,
+    /// The dump was logged for a removed device: once a fence's run.
+    dumped: bool,
 }
 
 impl Ring {
@@ -108,6 +110,14 @@ impl Ring {
         self.entries.iter().map(|e| describe(e, now)).collect()
     }
 
+    /// Whether the [`dump`](Ring::dump) is still to be logged for a
+    /// removed device: true the first time only, whichever path recorded
+    /// the removal first (docs/shader-draw-form.md §12.4 step 61), so a
+    /// removal a fence wait saw first still gets its dump, once.
+    pub fn dump_due(&mut self) -> bool {
+        !std::mem::replace(&mut self.dumped, true)
+    }
+
     /// Submissions noted, and those of the kept ones not seen finished.
     pub fn counts(&self) -> (u64, usize) {
         let open = self.entries.iter().filter(|e| e.done.is_none()).count();
@@ -154,6 +164,15 @@ mod tests {
         r.finished(7, t0 + 3 * UNFINISHED);
         assert_eq!(r.counts(), (1, 0));
         assert_eq!(r.oldest_unfinished(), None);
+    }
+
+    #[test]
+    fn a_removed_devices_dump_is_due_once() {
+        let mut r = Ring::default();
+        assert!(r.dump_due());
+        assert!(!r.dump_due(), "once");
+        r.submitted(1, Instant::now(), 1);
+        assert!(!r.dump_due(), "still once after more submissions");
     }
 
     #[test]

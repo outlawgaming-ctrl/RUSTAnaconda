@@ -51,7 +51,8 @@ struct Shared {
 impl Shared {
     /// Notes what the fence reached by `now` in the ring and logs what is
     /// due: a new longest submission, one still unfinished after
-    /// [`UNFINISHED`], or the device's removal with the ring's dump. The
+    /// [`UNFINISHED`], or the device's removal with the ring's dump, once
+    /// whoever recorded the removal ([`Ring::dump_due`]). The
     /// ring is locked only to read it: the submitter locks it after every
     /// signal, so it never waits behind the log or the removal check.
     fn look(&self, now: Instant) {
@@ -71,12 +72,15 @@ impl Shared {
         for line in &late {
             eprintln!("d3d12: {line}");
         }
-        if suspect {
-            let first = self.health.recorded().is_none();
-            if self.health.check("the GPU hang watch").is_some() && first {
-                for line in dump {
-                    eprintln!("d3d12:   {line}");
-                }
+        // Dumped whichever path recorded the removal first: a fence wait
+        // often sees it before the watch does (§12.4 step 61).
+        if suspect
+            && self.health.check("the GPU hang watch").is_some()
+            && lock(&self.ring).dump_due()
+        {
+            eprintln!("d3d12: the device was removed; the last submissions:");
+            for line in dump {
+                eprintln!("d3d12:   {line}");
             }
         }
     }
