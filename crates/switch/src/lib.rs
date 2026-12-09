@@ -275,6 +275,18 @@ pub const REGISTRY: &[Switch] = &[
         doc: "1 gives a compute dispatch no region for the buffer a view-heap record at a root constant's index names, as before docs/shader-draw-form.md §12.4 step 52, to compare against; 0 gives the held commits from its base, counted Hatch::HeapRecordPartlyGiven when that is not its whole span.",
     },
     Switch {
+        name: "ANACONDA_WIDE_ENTRY_NOT_FIRST",
+        kind: Kind::Compare { delete_in_step: 5 },
+        default: Default::Flag(false),
+        doc: "1 leaves a wide compute entry's compile job in its program's tier, as before docs/shader-draw-form.md §12.4 step 56, to compare against; 0 puts it before every other queued job (the wide tier). Nothing is skipped: the same jobs run in another order.",
+    },
+    Switch {
+        name: "ANACONDA_LEARNED_REGIONS_NOT_GIVEN",
+        kind: Kind::Compare { delete_in_step: 5 },
+        default: Default::Flag(false),
+        doc: "1 gives a compute dispatch no region learned from an earlier stop, as before docs/shader-draw-form.md §12.4 step 56, to compare against; the wide entry still reports the address its loads were not given and the lines still say it. 0 gives up to four such held commits a program, counted Hatch::RegionLearnedFromStop.",
+    },
+    Switch {
         name: "ANACONDA_LIST_UNMARKED",
         kind: Kind::Hatch { delete_in_step: 3 },
         default: Default::Text(""),

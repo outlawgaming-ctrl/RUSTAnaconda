@@ -312,6 +312,14 @@ pub trait Resolve: Send + Sync {
         0
     }
 
+    /// Made dispatches whose stop taught their program a held commit
+    /// since the last call (`Hatch::RegionLearnedFromStop`,
+    /// docs/shader-draw-form.md §12.4 step 56), counted by
+    /// [`Resolve::ran`]. By default none.
+    fn learned_from_stop(&self) -> u64 {
+        0
+    }
+
     /// Whether a wave of the made dispatch whose `stops` buffer is at
     /// that GPU address stopped, once the list that ran it has run and
     /// before [`Resolve::ran`] frees it (compute replay plan §3.3). A
@@ -391,6 +399,10 @@ impl<R: Resolve + ?Sized> Resolve for Arc<R> {
 
     fn ran(&self) -> u64 {
         (**self).ran()
+    }
+
+    fn learned_from_stop(&self) -> u64 {
+        (**self).learned_from_stop()
     }
 
     fn stopped(&self, stops: u64) -> bool {
@@ -824,6 +836,9 @@ pub struct Replayer {
     /// Stop reasons reached by lists settled since the last execute
     /// returned, which the next one reports.
     stops_unreported: u64,
+    /// As `stops_unreported`, the dispatches whose stop taught their
+    /// program a held commit (§12.4 step 56).
+    learned_unreported: u64,
 }
 
 /// An execute's host list the GPU may still be running, and what waits
@@ -885,6 +900,7 @@ impl Replayer {
             gpu_waits: GpuWaits::default(),
             pending: None,
             stops_unreported: 0,
+            learned_unreported: 0,
         })
     }
 
@@ -1063,6 +1079,7 @@ impl Replayer {
                 }
                 Executed {
                     stops_reached: std::mem::take(&mut self.stops_unreported),
+                    regions_learned_from_stop: std::mem::take(&mut self.learned_unreported),
                     slots_in_no_commit: slots_passed_over,
                     heap_records_partly: heap_records.partly,
                     heap_record_regions: heap_records.regions,
@@ -1120,6 +1137,7 @@ impl Replayer {
             log_staling(&mut self.stalings_logged, buffer, program, by);
         }
         self.stops_unreported += self.resolve.ran();
+        self.learned_unreported += self.resolve.learned_from_stop();
     }
 
     /// The stop reasons reached by the lists settled since the last

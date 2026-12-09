@@ -235,6 +235,10 @@ pub struct CompileCounts {
     /// Of those, the entries in a tier above urgent: what a refused mesh
     /// dispatch waits on (docs/shader-draw-form.md §12.4 step 51).
     pub queued_wanted: usize,
+    /// Entries queued now in the wide tier: the wide compute entries of
+    /// programs a made dispatch ran short of regions on
+    /// (docs/shader-draw-form.md §12.4 step 56).
+    pub queued_wide: usize,
     /// The longest an entry waited, or has waited, in the queue.
     pub longest_wait: std::time::Duration,
     /// The compile workers' time in FXC, DXC, the driver (a compute
@@ -281,6 +285,10 @@ pub struct PipelineCounts {
     /// Compute programs whose wide entry a dispatch asked for, made or
     /// not (docs/shader-draw-form.md §12.4 step 46).
     pub widened: usize,
+    /// Of those, the wide entries found made: the wait from the first
+    /// dispatch that asked for one to the first that found it made
+    /// (§12.4 step 56).
+    pub wide_made: StageTime,
     /// Mesh pipeline descriptions a dispatch was refused for while their
     /// entries compiled, raised above urgent (§12.4 step 51).
     pub wanted: usize,
@@ -316,7 +324,7 @@ impl fmt::Display for CompileCounts {
                 "not made {}, compiled again {}, draw driver {}, calling-thread creates {} \
                  ({} slow, longest {} ms), never queued {} programs {} descriptions, marked urgent {} ({} flagged, {} started by a mark), \
                  wanted mesh pipelines {} (made {}, longest wait {} ms, waiting {}, longest \
-                 so far {} ms), widened {}",
+                 so far {} ms), widened {} (made {}, longest wait {} ms, queued {})",
                 p.not_made,
                 p.compiled_again,
                 p.draw_driver,
@@ -333,7 +341,10 @@ impl fmt::Display for CompileCounts {
                 p.wanted_made.longest.as_millis(),
                 p.wanted_waiting,
                 p.wanted_longest_waiting.as_millis(),
-                p.widened
+                p.widened,
+                p.wide_made.count,
+                p.wide_made.longest.as_millis(),
+                self.queued_wide
             ),
             None => write!(f, "pipelines busy"),
         }
@@ -563,6 +574,10 @@ pub struct ComputeProgram {
     /// What each slot of the entry's `stops` buffer counts, one name a
     /// slot (`anaconda_shader::draw_stop_names`).
     pub stop_names: Vec<String>,
+    /// The slots of those that count a load from memory not given, the
+    /// same in its wide entry (`anaconda_shader::not_given_stop_slots`,
+    /// docs/shader-draw-form.md §12.4 step 56).
+    pub not_given_stops: Vec<usize>,
     /// The values of the shape tables the entry reads from buffers, each
     /// row's two dwords then the arguments; empty when its text holds them
     /// (`anaconda_shader::Lowered::shape_image`). The host uploads them
@@ -794,6 +809,7 @@ mod tests {
                 queued: [1, 2, 3, 6],
                 queued_urgent: 2,
                 queued_wanted: 1,
+                queued_wide: 1,
                 longest_wait: std::time::Duration::from_millis(1500),
                 stages: [
                     stage(1, 40_000),
@@ -818,6 +834,7 @@ mod tests {
                     flagged: 7,
                     started_by_mark: 6,
                     widened: 2,
+                    wide_made: stage(1, 70_000),
                     wanted: 3,
                     wanted_made: stage(2, 40_000),
                     wanted_waiting: 1,
@@ -842,7 +859,8 @@ mod tests {
              longest 300 ms, calling-thread creates 9 (1 slow, longest 2500 ms), never \
              queued 17 programs 5 descriptions, marked urgent 9 (7 flagged, \
              6 started by a mark), wanted mesh pipelines 3 (made 2, longest wait 40000 ms, \
-             waiting 1, longest so far 9000 ms), widened 2, key bytes compiled 100 made 60 aside 7"
+             waiting 1, longest so far 9000 ms), widened 2 (made 1, longest wait 70000 ms, \
+             queued 1), key bytes compiled 100 made 60 aside 7"
         );
         counters.list_splits = None;
         counters.written = None;

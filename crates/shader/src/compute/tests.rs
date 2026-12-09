@@ -682,3 +682,83 @@ fn a_draw_entry_and_a_mesh_entry_are_what_they_were_before_wide_entries() {
 /// digest, computed on the text before step 46: no draw or mesh entry
 /// changed with the wide compute entries.
 const PINNED_DRAW_ENTRIES: u64 = 10_001_185_404_642_329_849;
+
+#[test]
+fn a_wide_entry_reports_its_last_missed_address_after_the_stop_slots_and_no_other_entry_does() {
+    // Step 56: one program alone and one whose group runs together (a
+    // barrier), each in its wide and default entry.
+    let alone = [&STORE_X2[..], &ADD_GLC].concat();
+    let together = [&LDS_WRITE_READ2[..], &[BARRIER, ENDPGM]].concat();
+    for (words, grouped) in [(program(&alone), false), (together, true)] {
+        let wide = lower_compute_wide(&words, STEP_LIMIT);
+        let entry = wide.compute_waves(GROUP_THREADS).unwrap();
+        let flag = format!(
+            "static const uint STOP_MISS_FLAG = {}u;",
+            wide.draw_stop_slots()
+        );
+        for line in [
+            flag.as_str(),
+            "static uint2 missed = uint2(0u, 0u);",
+            "missed = address;",
+            "void report_miss()",
+            "InterlockedCompareExchange(stops[STOP_MISS_FLAG], 0u, 1u, was);",
+            "stops[STOP_MISS_FLAG + 2u] = missed.y;",
+        ] {
+            assert!(entry.contains(line), "{line}");
+        }
+        // Declared once and called once.
+        assert_eq!(entry.matches("report_miss()").count(), 2);
+        let called = entry.rfind("report_miss();").unwrap();
+        if grouped {
+            // The group's waves share the static: cleared before each run,
+            // reported right after the run that stopped, before a later
+            // wave's run can overwrite it.
+            assert_eq!(
+                entry.matches("missed_set = 0u;").count(),
+                2,
+                "declared, cleared"
+            );
+            let cleared = entry.rfind("missed_set = 0u;").unwrap();
+            let ran = cleared + entry[cleared..].find("run();").unwrap();
+            assert!(ran < called, "{entry}");
+            assert!(!entry[ran + 1..called].contains("run();"), "{entry}");
+            assert!(entry.contains("if (after != ENDED && after != AT_BARRIER)"));
+        } else {
+            // After the wave's stop is counted.
+            assert!(entry.rfind("count_stop();").unwrap() < called, "{entry}");
+            assert_eq!(
+                entry.matches("missed_set = 0u;").count(),
+                1,
+                "declared only"
+            );
+        }
+        assert_eq!(wide.miss_dwords(), MISS_DWORDS);
+        let default = lower_compute(&words, STEP_LIMIT);
+        let entry = default.compute_waves(GROUP_THREADS).unwrap();
+        for wide_only in ["missed", "report_miss", "STOP_MISS_FLAG"] {
+            assert!(!entry.contains(wide_only), "{wide_only}");
+        }
+        assert_eq!(default.miss_dwords(), 0);
+    }
+    assert_eq!(MISS_DWORDS, 3, "a flag, then the address's two halves");
+}
+
+#[test]
+fn the_not_given_stop_slots_are_those_of_a_load_not_given_in_either_entry() {
+    let words = program(&STORE_X2);
+    let default = lower_compute(&words, STEP_LIMIT);
+    let expected: Vec<usize> = (FIRST_REASON_SLOT..)
+        .zip(refusals(&default))
+        .filter(|(_, refusal)| *refusal == NOT_GIVEN)
+        .map(|(slot, _)| slot)
+        .collect();
+    assert_eq!(expected.len(), 1, "{:?}", refusals(&default));
+    let slots = crate::not_given_stop_slots(default.stops());
+    assert_eq!(slots, expected);
+    assert!(slots.iter().all(|&slot| slot < default.draw_stop_slots()));
+    let wide = lower_compute_wide(&words, STEP_LIMIT);
+    assert_eq!(crate::not_given_stop_slots(wide.stops()), slots);
+    // A program that loads nothing has none.
+    let nothing = lower_compute(&program(&[]), STEP_LIMIT);
+    assert!(crate::not_given_stop_slots(nothing.stops()).is_empty());
+}

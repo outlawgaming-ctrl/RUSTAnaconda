@@ -233,6 +233,13 @@ pub enum Said {
     /// open, and why (docs/shader-draw-form.md §12.4 step 52): its first
     /// failure only.
     HeapRecordCommit(u64),
+    /// A compute program's wide entry reported an address its loads were
+    /// not given, and what it taught, by kind (docs/shader-draw-form.md
+    /// §12.4 step 56): its first such report only.
+    Miss(
+        usize,
+        std::mem::Discriminant<anaconda_memory::list::learned::Miss>,
+    ),
     /// A made draw or dispatch that reached no stop.
     Unreached(Subject),
     /// A draw or dispatch whose arguments were refused, and which check
@@ -258,6 +265,7 @@ impl fmt::Display for Said {
             Said::UnheldSlots(program) => write!(f, "unheld slots {program}"),
             Said::HeapRecords(program) => write!(f, "heap records {program}"),
             Said::HeapRecordCommit(base) => write!(f, "heap record commit {base:#x}"),
+            Said::Miss(program, kind) => write!(f, "miss {program} {kind:?}"),
             Said::Unreached(subject) => write!(f, "{subject}: no stop reached"),
             Said::Arguments(subject, why) => write!(f, "{subject}: arguments refused: {why}"),
         }

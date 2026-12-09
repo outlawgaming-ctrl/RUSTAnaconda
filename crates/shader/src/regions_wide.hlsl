@@ -7,6 +7,14 @@
 // for byte, so their compiled code and the drivers' caches of it do not
 // change.
 
+// The last address mem_dword gave nothing for, and whether there is one:
+// the entry reports it once its wave stops (compute.rs, REPORT_MISS;
+// docs/shader-draw-form.md §12.4 step 56). The last, not the first: a
+// load wholly past its bound still asks for its dword and reads 0, and
+// the load that stops the wave is the last one asked.
+static uint2 missed = uint2(0u, 0u);
+static uint missed_set = 0u;
+
 // The dword of the memory at `address`, with y 1 when it is given and
 // dword-aligned, else 0 and 0: from the first region that gives it. The
 // last region is tried first, so an earlier one that gives it replaces
@@ -22,6 +30,11 @@ uint2 mem_dword(uint2 address)
         uint2 at = region_index(region_header(n - 1u), address);
         value = at.y != 0u ? region_load(n - 1u, at.x) : value;
         given |= at.y;
+    }
+    if (given == 0u)
+    {
+        missed = address;
+        missed_set = 1u;
     }
     return given != 0u ? uint2(value, 1u) : uint2(0u, 0u);
 }

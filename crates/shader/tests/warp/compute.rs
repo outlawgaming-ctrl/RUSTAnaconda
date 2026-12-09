@@ -76,7 +76,9 @@ fn group_pass(gpu: &GpuContext, lowered: &Lowered, code: &[u8], waves: usize) ->
     let groups = GROUPS as usize;
     let before = vec![0; groups * waves * lowered.layout.wave_dwords()];
     let image = memory_image(&memory);
-    let stops = lowered.draw_stop_slots();
+    // A wide entry reports a missed address after its stop slots (§12.4
+    // step 56).
+    let stops = lowered.draw_stop_slots() + lowered.miss_dwords();
     run_writing(
         gpu,
         (&root, lowered.memory_regions()),

@@ -112,6 +112,8 @@ mod tests {
             draw_probe: 0,
             unknown_stales_arguments: false,
             mesh_tiers: false,
+            wide_entry_not_first: false,
+            learned_regions_not_given: false,
         }
     }
 

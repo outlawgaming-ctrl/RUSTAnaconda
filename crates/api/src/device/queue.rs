@@ -165,7 +165,9 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
 /// LDS of the assumed size (`LdsSizeAssumed`), and each named slot a made
 /// dispatch passed over in no held commit (`SlotInNoCommitPassedOver`),
 /// and each heap record of a made dispatch whose buffer was given regions
-/// for part of its span or none of it (`HeapRecordPartlyGiven`).
+/// for part of its span or none of it (`HeapRecordPartlyGiven`), and each
+/// made dispatch whose stop taught its program a held commit
+/// (`RegionLearnedFromStop`).
 fn count_hatches(hatches: &HatchTally, executed: &Executed) {
     list::count_dropped(hatches, not_made(executed));
     list::count_unapplied(hatches, executed.barriers_refused.total());
@@ -259,6 +261,11 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
         hatches,
         Hatch::HeapRecordPartlyGiven,
         executed.heap_records_partly,
+    );
+    list::count(
+        hatches,
+        Hatch::RegionLearnedFromStop,
+        executed.regions_learned_from_stop,
     );
 }
 
@@ -1319,6 +1326,7 @@ mod tests {
             dispatches_lds_assumed: 4,
             slots_in_no_commit: 5,
             heap_records_partly: 3,
+            regions_learned_from_stop: 2,
             ..Executed::default()
         };
         executed.draws_refused.add(Unresolved::Memory);
@@ -1343,6 +1351,7 @@ mod tests {
         assert_eq!(hatches.get(Hatch::LdsSizeAssumed), 4);
         assert_eq!(hatches.get(Hatch::SlotInNoCommitPassedOver), 5);
         assert_eq!(hatches.get(Hatch::HeapRecordPartlyGiven), 3);
+        assert_eq!(hatches.get(Hatch::RegionLearnedFromStop), 2);
         assert_eq!(
             hatches.get(Hatch::DrawDropped),
             1,

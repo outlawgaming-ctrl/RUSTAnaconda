@@ -838,6 +838,12 @@ pub struct DrawPipelines {
     /// and the tier each was raised to, so a wide entry started after the
     /// mark gets that tier too.
     urgent_programs: HashMap<usize, Tier>,
+    /// Whether a wide entry's job stays in its program's tier, not
+    /// [`Tier::Wide`] (`ANACONDA_WIDE_ENTRY_NOT_FIRST`, §12.4 step 56).
+    wide_not_first: bool,
+    /// The wide entries found made, each from when its program was
+    /// widened to the first dispatch that found it made (step 56).
+    wide_made: StageTime,
     /// Whether the two mesh tiers are stored as [`Tier::Urgent`]: true
     /// (the default) unless [`mesh_tiers`](DrawPipelines::mesh_tiers)
     /// turned them on (`ANACONDA_MESH_TIERS`, §12.4 step 51).
@@ -895,6 +901,10 @@ pub struct ComputeFacts {
     /// What each slot of the entry's `stops` buffer counts, as a draw's
     /// vertex names are kept; the second list is empty.
     pub stop_names: Arc<[Vec<String>; 2]>,
+    /// The slots of the `stops` buffer that count a load not given, the
+    /// same in its wide entry (`anaconda_shader::not_given_stop_slots`,
+    /// docs/shader-draw-form.md §12.4 step 56).
+    pub not_given_stops: Arc<[usize]>,
     /// The program's shape tables on the GPU, when its entry reads them
     /// from buffers (§12.4 step 36). Kept per program, not per text: two
     /// programs of one text share a pipeline state, each with its tables.
@@ -1014,8 +1024,9 @@ type ComputeState = Result<ID3D12PipelineState, String>;
 
 /// A compute program's wide entry ([`DrawPipelines::widen`]).
 enum Wide {
-    /// Being lowered, compiled and made on a worker, with its job's mark.
-    Compiling(Receiver<ComputeState>, Urgent),
+    /// Being lowered, compiled and made on a worker, with its job's mark
+    /// and when it was asked for.
+    Compiling(Receiver<ComputeState>, Urgent, Instant),
     /// Its pipeline state, or none (logged once).
     Made(Option<ID3D12PipelineState>),
 }
@@ -1068,6 +1079,8 @@ impl DrawPipelines {
             compute_urgent: Vec::new(),
             wide: HashMap::new(),
             urgent_programs: HashMap::new(),
+            wide_not_first: false,
+            wide_made: StageTime::default(),
             tiers_as_urgent: true,
             wanted_at: HashMap::new(),
             wanted: 0,
@@ -1106,6 +1119,7 @@ impl DrawPipelines {
             flagged: self.flagged,
             started_by_mark: self.started_by_mark,
             widened: self.wide.len(),
+            wide_made: self.wide_made,
             wanted: self.wanted,
             wanted_made: self.wanted_made,
             wanted_waiting: self.wanted_at.len(),
@@ -1125,6 +1139,13 @@ impl DrawPipelines {
     /// reads 0 while no job is stored above urgent.
     pub fn mesh_tiers(&mut self) {
         self.tiers_as_urgent = false;
+    }
+
+    /// Leaves a wide entry's job in its program's tier, not
+    /// [`Tier::Wide`], as before docs/shader-draw-form.md §12.4 step 56
+    /// (`ANACONDA_WIDE_ENTRY_NOT_FIRST`), to compare against.
+    pub fn wide_entry_not_first(&mut self) {
+        self.wide_not_first = true;
     }
 
     /// `tier` as stored in a job's mark: urgent at most unless the tiers are on.
@@ -1158,7 +1179,7 @@ impl DrawPipelines {
             self.started_by_mark += u64::from(new);
         }
         // A wide entry compiling: the mesh draw may wait on it too.
-        if let Some(Wide::Compiling(_, urgent)) = self.wide.get(&program) {
+        if let Some(Wide::Compiling(_, urgent, _)) = self.wide.get(&program) {
             urgent.raise(tier);
             self.flagged += 1;
         }
@@ -1372,6 +1393,7 @@ impl DrawPipelines {
                             wave_dwords: entry.wave_dwords,
                             waves_a_group: entry.waves_a_group,
                             stop_names: Arc::new([entry.stop_names, Vec::new()]),
+                            not_given_stops: entry.not_given_stops.into(),
                             tables,
                             dumped: entry.dumped,
                             threads: entry.threads,
@@ -1502,6 +1524,8 @@ impl DrawPipelines {
     /// past the regions of the entry [`compute`](DrawPipelines::compute)
     /// gives. Its first call starts it: lowered from `facts`' dwords
     /// ([`compute_entry_wide`]), compiled and made on a compile worker,
+    /// first in the queue ([`Tier::Wide`], §12.4 step 56) unless
+    /// [`wide_entry_not_first`](DrawPipelines::wide_entry_not_first), else
     /// urgent if the program was marked, and refused as
     /// [`Unresolved::PipelineCompiling`] meanwhile; without
     /// [`compile_aside`](DrawPipelines::compile_aside), made now. Refused
@@ -1519,6 +1543,7 @@ impl DrawPipelines {
             );
             let (dwords, threads, counts) =
                 (facts.program.clone(), facts.threads, facts.table_counts());
+            let asked = Instant::now();
             let lowered = move || {
                 let started = Instant::now();
                 let text = compute_entry_wide(&dwords, threads);
@@ -1530,18 +1555,45 @@ impl DrawPipelines {
             };
             let wide = if self.aside {
                 let (device, root) = (self.device.clone(), root.clone());
-                let state = move |code, hlsl: &str, worker: &Worker| {
+                // When the worker took the job and lowered its text, for the
+                // line its state's closure says on the same worker.
+                let took = Arc::new(OnceLock::new());
+                let lowered_at = took.clone();
+                let state = move |code: Code, hlsl: &str, worker: &Worker| {
+                    let compiled = Instant::now();
                     let (large, tables) = (goes_to_dxc(hlsl, PROFILE), tables_note(hlsl, counts));
-                    compute_state(&device, &root, program, code, large, &tables, Some(worker))
+                    let bytes = code.as_ref().map_or(0, Vec::len);
+                    let state =
+                        compute_state(&device, &root, program, code, large, &tables, Some(worker));
+                    let (taken, lowered) =
+                        lowered_at.get().copied().unwrap_or((compiled, compiled));
+                    eprintln!(
+                        "[graphics] compute program {program}: {}",
+                        wide_entry_line(
+                            state.is_ok(),
+                            [asked, taken, lowered, compiled, Instant::now()],
+                            if large { "DXC" } else { "FXC" },
+                            bytes
+                        )
+                    );
+                    state
                 };
-                let text = move || lowered().map(Arc::from);
+                let text = move || {
+                    let taken = Instant::now();
+                    let text = lowered().map(Arc::from);
+                    let _ = took.set((taken, Instant::now()));
+                    text
+                };
                 let (done, _, urgent) =
                     aside_made(text, facts.rank, PROFILE, Class::Compute, state);
+                if !self.wide_not_first {
+                    urgent.raise(Tier::Wide);
+                }
                 if let Some(&tier) = self.urgent_programs.get(&program) {
                     urgent.raise(tier);
                     self.flagged += 1;
                 }
-                Wide::Compiling(done, urgent)
+                Wide::Compiling(done, urgent, asked)
             } else {
                 let state = lowered().and_then(|hlsl| {
                     let large = goes_to_dxc(&hlsl, PROFILE);
@@ -1550,7 +1602,7 @@ impl DrawPipelines {
                     let tables = tables_note(&hlsl, counts);
                     compute_state(&self.device, &root, program, code, large, &tables, None)
                 });
-                self.wide_made(program, state)
+                self.wide_made(program, state, asked)
             };
             self.wide.insert(program, wide);
         }
@@ -1574,13 +1626,14 @@ impl DrawPipelines {
     pub fn wide_if_made(&mut self, program: usize, facts: &ComputeFacts) -> Option<Pipeline> {
         // Asked of every dispatch: a program never widened returns before
         // any root is cloned.
-        if let Wide::Compiling(done, _) = self.wide.get(&program)? {
+        if let Wide::Compiling(done, _, asked) = self.wide.get(&program)? {
+            let asked = *asked;
             let state = match done.try_recv() {
                 Ok(state) => state,
                 Err(TryRecvError::Empty) => return None,
                 Err(TryRecvError::Disconnected) => Err("the compile worker stopped".into()),
             };
-            let made = self.wide_made(program, state);
+            let made = self.wide_made(program, state, asked);
             self.wide.insert(program, made);
         }
         match self.wide.get(&program)? {
@@ -1593,8 +1646,12 @@ impl DrawPipelines {
     }
 
     /// What compute program `program`'s wide entry comes to from its
-    /// pipeline `state`, a refusal logged.
-    fn wide_made(&mut self, program: usize, state: ComputeState) -> Wide {
+    /// pipeline `state`, a refusal logged; one made counted with its wait
+    /// since it was `asked` for.
+    fn wide_made(&mut self, program: usize, state: ComputeState, asked: Instant) -> Wide {
+        if state.is_ok() {
+            self.wide_made.add(asked.elapsed());
+        }
         Wide::Made(
             state
                 .map_err(|e| {
@@ -1905,6 +1962,24 @@ fn compute_state(
     Ok(state)
 }
 
+/// What a wide compute entry's job came to, for its worker's line
+/// (docs/shader-draw-form.md §12.4 step 56): made or not, then the time
+/// between each two of when it was asked for, taken by the worker,
+/// lowered, compiled and made (`at`), and the compiler and its code's
+/// bytes.
+fn wide_entry_line(made: bool, at: [Instant; 5], compiler: &str, bytes: usize) -> String {
+    let [asked, taken, lowered, compiled, done] = at;
+    let ms = |from: Instant, to: Instant| to.saturating_duration_since(from).as_millis();
+    format!(
+        "{COMPUTE_REGIONS}-region entry {}: waited {} ms, lowered {} ms, compiled {} ms ({compiler}, {bytes} bytes), driver {} ms",
+        if made { "made" } else { "not made" },
+        ms(asked, taken),
+        ms(taken, lowered),
+        ms(lowered, compiled),
+        ms(compiled, done)
+    )
+}
+
 /// What a compute entry's tables are, for the line of a refused pipeline:
 /// the rows and arguments of its shape tables in buffers (`tables`, both
 /// 0 for none, [`ShapeTableBuffer::counts`]), and the entries its first
@@ -2208,6 +2283,7 @@ pub fn compile_queue_counts() -> CompileCounts {
         queued: queue.jobs.counts(),
         queued_urgent: queue.jobs.urgent(),
         queued_wanted: queue.jobs.wanted(),
+        queued_wide: queue.jobs.wide(),
         longest_wait: queue.jobs.longest_wait(now),
         stages: times.stages,
         busy: times.busy,
@@ -2306,5 +2382,17 @@ mod tests {
         assert_eq!(host_depth_bias(-2, d16s8), -512);
         assert_eq!(host_depth_bias(i32::MAX, d16s8), i32::MAX);
         assert_eq!(host_depth_bias(-2, DXGI_FORMAT_D24_UNORM_S8_UINT), -2);
+    }
+
+    #[test]
+    fn a_wide_entry_line_says_each_stage_from_when_it_was_asked() {
+        let asked = Instant::now();
+        let at = |ms| asked + Duration::from_millis(ms);
+        let times = [asked, at(9000), at(9040), at(12_040), at(12_540)];
+        assert_eq!(
+            wide_entry_line(true, times, "DXC", 4096),
+            "8-region entry made: waited 9000 ms, lowered 40 ms, compiled 3000 ms (DXC, 4096 bytes), driver 500 ms"
+        );
+        assert!(wide_entry_line(false, times, "FXC", 0).starts_with("8-region entry not made: "));
     }
 }

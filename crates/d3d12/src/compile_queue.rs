@@ -1,5 +1,7 @@
 //! The order the shader compile workers take queued entries in: by
-//! [`Tier`] first, held in each job's [`Urgent`] mark: the entries of a
+//! [`Tier`] first, held in each job's [`Urgent`] mark: the wide entries
+//! of compute programs a made dispatch ran short of regions on (§12.4
+//! step 56), then the entries of a
 //! mesh pipeline a dispatch is refused for while they compile, then the
 //! programs that write a refused mesh dispatch's arguments, then the rest
 //! of what a mesh draw waits on, then all others
@@ -93,6 +95,11 @@ impl<J> Queued<J> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum Tier {
+    /// The wide entry of a compute program a made dispatch ran short of
+    /// regions on: each of its dispatches stops or is refused until it is
+    /// made (docs/shader-draw-form.md §12.4 step 56). Before the mesh
+    /// tiers: such programs write what mesh draws read.
+    Wide,
     /// An entry of a mesh pipeline a dispatch was refused for while it
     /// compiles: the dispatch would draw now.
     MeshRefused,
@@ -107,7 +114,8 @@ pub enum Tier {
 
 impl Tier {
     /// The tiers by their number, as [`Urgent`] stores them.
-    const ALL: [Tier; 4] = [
+    const ALL: [Tier; 5] = [
+        Tier::Wide,
         Tier::MeshRefused,
         Tier::MeshStaler,
         Tier::Urgent,
@@ -115,9 +123,17 @@ impl Tier {
     ];
 
     /// This tier with the two mesh tiers stored as `Urgent`, as they are
-    /// unless `ANACONDA_MESH_TIERS` is on.
+    /// unless `ANACONDA_MESH_TIERS` is on; [`Tier::Wide`] is kept.
     pub fn as_urgent(self) -> Tier {
-        self.max(Tier::Urgent)
+        match self {
+            Tier::MeshRefused | Tier::MeshStaler => Tier::Urgent,
+            tier => tier,
+        }
+    }
+
+    /// Whether this is one of the two mesh tiers of step 51.
+    fn is_mesh(self) -> bool {
+        matches!(self, Tier::MeshRefused | Tier::MeshStaler)
     }
 }
 
@@ -236,13 +252,22 @@ impl<J> CompileQueue<J> {
             .count()
     }
 
-    /// How many jobs queued now are in a tier above [`Tier::Urgent`]: what
-    /// a refused mesh dispatch waits on (step 51). Walks the queue: for
-    /// the run's measure line.
+    /// How many jobs queued now are in one of the two mesh tiers: what a
+    /// refused mesh dispatch waits on (step 51). Walks the queue: for the
+    /// run's measure line.
     pub fn wanted(&self) -> usize {
         self.queued
             .iter()
-            .filter(|queued| queued.urgent.tier() < Tier::Urgent)
+            .filter(|queued| queued.urgent.tier().is_mesh())
+            .count()
+    }
+
+    /// How many jobs queued now are in [`Tier::Wide`] (step 56). Walks the
+    /// queue: for the run's measure line.
+    pub fn wide(&self) -> usize {
+        self.queued
+            .iter()
+            .filter(|queued| queued.urgent.tier() == Tier::Wide)
             .count()
     }
 
@@ -934,6 +959,67 @@ mod tests {
             "nor below the most pressing"
         );
         assert!(mark.get());
+        mark.raise(Tier::Wide);
+        mark.raise(Tier::MeshRefused);
+        assert_eq!(
+            mark.tier(),
+            Tier::Wide,
+            "a wide job never falls to a mesh tier"
+        );
+    }
+
+    #[test]
+    fn a_wide_entry_queued_last_goes_before_mesh_and_urgent_jobs() {
+        // Step 56: the wide entry of a program a made dispatch ran short
+        // of regions on goes first; among wide jobs the rank is as before.
+        let mut queue = CompileQueue::new();
+        let now = Instant::now();
+        queue.push(
+            Class::Compute,
+            10,
+            true,
+            raised(Tier::Urgent),
+            "urgent",
+            now,
+        );
+        queue.push(
+            Class::Draw,
+            10,
+            true,
+            raised(Tier::MeshRefused),
+            "mesh",
+            now,
+        );
+        queue.push(
+            Class::Compute,
+            500,
+            false,
+            raised(Tier::Wide),
+            "wide long",
+            now,
+        );
+        queue.push(
+            Class::Compute,
+            50,
+            false,
+            raised(Tier::Wide),
+            "wide short",
+            now,
+        );
+        queue.push(
+            Class::Compute,
+            50,
+            false,
+            raised(Tier::Wide),
+            "wide short 2",
+            now,
+        );
+        assert_eq!((queue.wide(), queue.wanted(), queue.urgent()), (3, 1, 5));
+        assert_eq!(
+            drained(&mut queue),
+            ["wide short", "wide short 2", "wide long", "mesh", "urgent"]
+        );
+        assert_eq!(queue.wide(), 0);
     }
 
     #[test]
@@ -942,6 +1028,7 @@ mod tests {
         assert_eq!(Tier::MeshStaler.as_urgent(), Tier::Urgent);
         assert_eq!(Tier::Urgent.as_urgent(), Tier::Urgent);
         assert_eq!(Tier::Rest.as_urgent(), Tier::Rest);
+        assert_eq!(Tier::Wide.as_urgent(), Tier::Wide, "not a mesh tier");
     }
 
     #[test]
