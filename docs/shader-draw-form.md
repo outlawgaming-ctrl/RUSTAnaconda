@@ -5772,7 +5772,11 @@ compute, and drawn from what the waves exported.
     mesh draw's or dispatch's groups and passes). The hang watch logs its
     dump of the last 32 submissions once per timeline whichever path
     recorded the removal; before, a removal a fence wait saw first got
-    no dump.
+    no dump. The watch looks once more before it leaves, so a removal
+    recorded between its look and its exit is dumped too. The dump is
+    taken before the removed fence closes the ring, so the hung
+    submission's line says how long it ran unfinished, not a finish at
+    the watch's look time.
     Proof: compiled for Linux and for a Windows target; unit tested
     headless with synthetic values (a branch-to-self program through
     every entry path holding its kind's limit, `u32::MAX` with the switch
@@ -5781,14 +5785,21 @@ compute, and drawn from what the waves exported.
     holding the launch test once and the mesh waves pass none; the
     stages counted, the geometry buffer's slot 0 not; the hatch counted
     and zeroed on a host failure; the held line and the slow-wait line
-    byte for byte; the last pieces' lines; the dump due once); each guard
-    seen failing without it. Not run on WARP or in the game: the WARP
+    byte for byte; the last pieces' lines; the dump due once; the hung
+    submission dumped unfinished); each guard seen failing without it. Not run on WARP or in the game: the WARP
     test of a branch-to-self draw ending with every covered pixel
     counted is not written, and the replayer's and the watch's new lines
-    are compiled only.
+    are compiled only. The new HLSL (the launch test) is checked by text
+    tests only: no FXC or DXC compile of it ran, so it needs a Windows CI
+    run before it is trusted.
     Open: a device lost under a second after its submit would be a
     fault the driver found, not a timeout, which a step limit does not
-    fix; the dump now says how long the hung submission ran. If a run
+    fix; the dump now says how long the hung submission ran. A mesh
+    shader's waves pass has the limit but no launch test: a runaway mesh
+    program costs every wave of every group the full 65,536 steps, the
+    lanes-times-limit case that can still pass the timeout. The owner
+    picks the fix: a `stops` buffer bound to the waves pass, or a lower
+    mesh limit. If a run
     still loses the device with `GpuStepLimitHit` at 0, an honest
     full-resolution draw (covered pixels times overdraw times honest
     steps) may pass the timeout by itself; the follow-up then bounds a
@@ -5800,4 +5811,6 @@ compute, and drawn from what the waves exported.
     `ANACONDA_GPU_STEP_LIMIT` (a count that stays is a runaway, one that
     falls an honest long program); GPU waits, the longest and the mean,
     and `anaconda-measure` against the local baseline (the launch test
-    adds one buffer read per invocation).
+    adds one buffer read per invocation). The switch is read once, on
+    first use, which can be the title thread's first compute entry; it
+    is the same one-time read as the shader survey switch.
