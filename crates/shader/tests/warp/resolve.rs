@@ -2215,10 +2215,13 @@ fn a_dispatch_loads_a_heap_record_at_a_run_time_index_from_the_heaps_region() {
     );
     let table = title.host as u64 + STORE_TABLE_AT as u64;
     let executed = title.execute(&heap_load_list(table, span));
+    // The record is a V# the title wrote, not a host record, so step 52
+    // gives it no region of its own and counts it not taken.
     assert_eq!(
         executed,
         Executed {
             dispatches_made: 1,
+            heap_records_not_given: 1,
             ..Executed::default()
         }
     );
