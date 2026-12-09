@@ -704,15 +704,17 @@ pub struct Executed {
     /// their buffer in no held commit (`Hatch::SlotInNoCommitPassedOver`,
     /// docs/shader-draw-form.md §12.4 step 48).
     pub slots_in_no_commit: u64,
-    /// View heap records of made dispatches whose buffer was given regions
-    /// for part of its span only (`Hatch::HeapRecordPartlyGiven`,
-    /// docs/shader-draw-form.md §12.4 step 52).
+    /// View heap records of made dispatches, over held memory, whose
+    /// buffer was given regions for part of its span or none of it
+    /// (`Hatch::HeapRecordPartlyGiven`, docs/shader-draw-form.md §12.4
+    /// step 52).
     pub heap_records_partly: u64,
     /// Regions made dispatches were given for the buffers their heap
     /// records name (§12.4 step 52).
     pub heap_record_regions: u64,
     /// Heap records at a made dispatch's root constants not taken as a
-    /// buffer: no host record there, or not read (§12.4 step 52).
+    /// buffer: no host record there, not read, past the records read, or
+    /// a base in no held commit (§12.4 step 52).
     pub heap_records_not_given: u64,
     /// The indirect mesh dispatches refused for their count (in
     /// [`Self::draws_refused`] as `MeshIndirect*`), by the pipeline reason

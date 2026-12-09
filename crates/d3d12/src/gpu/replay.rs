@@ -566,11 +566,12 @@ pub struct ComputeArguments {
 pub struct HeapRecordCounts {
     /// Regions given for the records' buffers.
     pub regions: u64,
-    /// Records whose buffer was given part of its span only
+    /// Records over held memory whose buffer was given part of its span,
+    /// or none of it for a low-half base an earlier region would misread
     /// (`Hatch::HeapRecordPartlyGiven`).
     pub partly: u64,
-    /// Records not taken as a buffer: no host record there, not read, or
-    /// a low-half base an earlier region would misread.
+    /// Records not taken as a buffer: no host record there, not read,
+    /// past the records read, or a base in no held commit.
     pub not_given: u64,
 }
 
@@ -982,15 +983,6 @@ impl Replayer {
             ..
         } = recorder;
         self.list_splits += splits;
-        let before = self.heap_records.total();
-        self.heap_records.add(heap_records);
-        if passed_log_mark(before, self.heap_records.total()) {
-            let so_far = self.heap_records;
-            eprintln!(
-                "[graphics] replay: heap records so far: regions given {}, partly given {}, not taken {}",
-                so_far.regions, so_far.partly, so_far.not_given
-            );
-        }
         self.log_new(&executed);
         self.indirect_empty.0 += executed.indirect_empty;
         self.indirect_empty.1 += executed.mesh_indirect_empty;
@@ -1047,6 +1039,16 @@ impl Replayer {
         };
         match result {
             Ok(value) => {
+                // Summed as `Executed` counts them: not on a host failure.
+                let before = self.heap_records.total();
+                self.heap_records.add(heap_records);
+                if passed_log_mark(before, self.heap_records.total()) {
+                    let so_far = self.heap_records;
+                    eprintln!(
+                        "[graphics] replay: heap records so far: regions given {}, partly given {}, not taken {}",
+                        so_far.regions, so_far.partly, so_far.not_given
+                    );
+                }
                 self.pending = Some(Pending {
                     value,
                     kept,

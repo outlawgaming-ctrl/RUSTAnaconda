@@ -165,7 +165,7 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
 /// LDS of the assumed size (`LdsSizeAssumed`), and each named slot a made
 /// dispatch passed over in no held commit (`SlotInNoCommitPassedOver`),
 /// and each heap record of a made dispatch whose buffer was given regions
-/// for part of its span only (`HeapRecordPartlyGiven`).
+/// for part of its span or none of it (`HeapRecordPartlyGiven`).
 fn count_hatches(hatches: &HatchTally, executed: &Executed) {
     list::count_dropped(hatches, not_made(executed));
     list::count_unapplied(hatches, executed.barriers_refused.total());

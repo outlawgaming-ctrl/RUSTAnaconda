@@ -437,9 +437,11 @@ pub enum Hatch {
     /// used. Counted once per such view made. Removed when a run shows
     /// each such view's buffer in a held commit at its first use.
     ViewOverUncheckedBytes,
-    /// A buffer a view heap record at a root constant's index names, given
-    /// regions for part of its span only: the held commits from its base,
-    /// up to its entry's regions (docs/shader-draw-form.md §12.4 step 52).
+    /// A buffer a view heap record at a root constant's index names, its
+    /// base in held memory, given regions for part of its span only (the
+    /// held commits from its base, up to its entry's regions, a commit not
+    /// opened ending the walk) or none of it (a low-half base an earlier
+    /// region would misread) (docs/shader-draw-form.md §12.4 step 52).
     /// A load past them stops the wave, counted `ShaderStopped`. Counted
     /// once per such record of a made dispatch. Removed when adjacent
     /// pages of one section are one allocation (step 48, option 1) or a

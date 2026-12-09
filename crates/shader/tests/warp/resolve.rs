@@ -2123,18 +2123,69 @@ fn heap_title<'a>(
 /// window nor crosses 4 GiB: a wave reading it by its low half is served
 /// its own bytes, whatever its high half.
 fn clear_of_title<'a>(title: &Title, allocations: &'a [Allocation]) -> &'a Allocation {
-    let clear = |allocation: &&Allocation| {
-        let low = allocation.address() as u32;
-        let offset = u64::from(low.wrapping_sub(title.host as u32));
-        let bytes = ALLOCATION_BYTES as u64;
-        offset >= HOST_BYTES as u64
-            && offset + bytes <= 1 << 32
-            && u64::from(low) + bytes <= 1 << 32
-    };
     allocations
         .iter()
-        .find(clear)
+        .find(|allocation| clear_of(title, allocation.address(), ALLOCATION_BYTES as u64))
         .expect("an allocation clear of the title's window")
+}
+
+/// Whether the low half of the `bytes` bytes at `address` neither lands
+/// in `title`'s window nor crosses 4 GiB.
+fn clear_of(title: &Title, address: u64, bytes: u64) -> bool {
+    let low = address as u32;
+    let offset = u64::from(low.wrapping_sub(title.host as u32));
+    offset >= HOST_BYTES as u64 && offset + bytes <= 1 << 32 && u64::from(low) + bytes <= 1 << 32
+}
+
+/// Tries at finding room for adjacent allocations: another thread may
+/// take the room between its release and the allocations.
+const ADJACENT_TRIES: usize = 16;
+
+impl Allocation {
+    /// The allocation of [`ALLOCATION_BYTES`] at `address`, each dword
+    /// `fill`, or `None` when that room is taken.
+    fn at(address: u64, fill: u32) -> Option<Allocation> {
+        // SAFETY: a fresh allocation at a free address, released in `drop`.
+        let host = unsafe {
+            VirtualAlloc(
+                Some(address as *const std::ffi::c_void),
+                ALLOCATION_BYTES,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        (!host.is_null()).then(|| {
+            let allocation = Allocation(host);
+            allocation.fill(fill);
+            allocation
+        })
+    }
+}
+
+/// `count` allocations, each its own, one starting where the one before
+/// ends, their whole span clear of `title`'s window ([`clear_of`]), each
+/// dword `fill`: room is reserved, released, then taken allocation by
+/// allocation.
+fn adjacent_clear_of_title(title: &Title, count: usize, fill: u32) -> Vec<Allocation> {
+    for _ in 0..ADJACENT_TRIES {
+        let bytes = count * ALLOCATION_BYTES;
+        // SAFETY: a reserve released at once; only its address is kept.
+        let room = unsafe { VirtualAlloc(None, bytes, MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!room.is_null());
+        // SAFETY: the reserve just made.
+        unsafe { VirtualFree(room, 0, MEM_RELEASE) }.unwrap();
+        let base = room as u64;
+        if !clear_of(title, base, bytes as u64) {
+            continue;
+        }
+        let made: Vec<_> = (0..count)
+            .map_while(|n| Allocation::at(base + (n * ALLOCATION_BYTES) as u64, fill))
+            .collect();
+        if made.len() == count {
+            return made;
+        }
+    }
+    panic!("no room for {count} adjacent allocations clear of the title's window");
 }
 
 /// What this proves (§12.4 step 43): a dispatch whose launch names the
@@ -2351,6 +2402,49 @@ fn a_link_at_a_heap_index_is_not_taken_and_the_dispatch_is_made() {
         (0, 1),
         "{executed:?}"
     );
+}
+
+/// What this proves (§12.4 step 52): a heap record whose buffer runs
+/// through two adjacent allocations, each its own commit, is given both,
+/// in order, the default entry's regions full at the second so the
+/// program is widened in line; the third allocation after them, held but
+/// past the record's span, is not given: two regions counted, the record
+/// not partly given.
+#[test]
+fn a_heap_record_through_two_adjacent_allocations_is_given_both() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Made or declared first, so freed after the heaps.
+    let target = Allocation::of(STORE_PATTERN);
+    let run: Vec<Allocation>;
+    let (title, heap) = heap_in_title(&gpu, &target);
+    run = adjacent_clear_of_title(&title, 3, HEAP_SOURCE);
+    for allocation in &run {
+        allocation.commit(title.heaps());
+    }
+    let span_bytes = 2 * ALLOCATION_BYTES as u64;
+    let dwords = (span_bytes / std::mem::size_of::<u32>() as u64) as u32;
+    let desc = unordered_desc(R32_TYPELESS, 0, dwords, 0, UNORDERED_RAW);
+    let record = BufferView::unordered(run[0].address(), span_bytes, &desc)
+        .unwrap()
+        .descriptor();
+    write_heap_record_at(heap.start, HEAP_LOADS_INDEX, record);
+    let table = title.host as u64 + STORE_TABLE_AT as u64;
+    assert_eq!(widened(&title), 0);
+    let executed = title.execute(&heap_load_list(table, heap));
+    assert_eq!(
+        executed,
+        Executed {
+            dispatches_made: 1,
+            heap_record_regions: 2,
+            ..Executed::default()
+        }
+    );
+    assert_eq!(widened(&title), 1);
+    assert_eq!(dwords_at(target.address(), STORE_BYTES)[0], HEAP_SOURCE);
 }
 
 /// Commits the view heap `heap` (spanning `span`) and the first of

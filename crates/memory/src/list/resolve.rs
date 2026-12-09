@@ -628,6 +628,49 @@ pub fn heap_indexes(map: &StageMap, dispatch: &ComputeDispatch<'_>) -> (Vec<Heap
     heap_records(&given, heap.bytes / DESCRIPTOR_BYTES as u64)
 }
 
+/// Where the walk over one heap record's buffer span ended
+/// ([`heap_record_regions`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalkEnd {
+    /// At the span's end: all of it is given.
+    Whole,
+    /// Before it began: a base with a high half of 0 that an earlier
+    /// region would serve at another address, so no region is given.
+    Shadowed,
+    /// Before it began: no given region and no held commit holds the
+    /// base. A constant that is no index may name such a record, so this
+    /// is no hatch: a wave that loads there stops, counted as any stop.
+    Unheld,
+    /// At this byte, in no held commit.
+    Gap(u64),
+    /// At this byte, whose held commit was not opened or did not hold it.
+    NotOpened(u64),
+    /// At this byte, in a held commit, with the entry's regions full.
+    Full(u64),
+}
+
+impl WalkEnd {
+    /// Whether a record whose walk ended here was given part of its span,
+    /// or none of it though it is a host record over held memory
+    /// (`Hatch::HeapRecordPartlyGiven`).
+    pub fn partly(self) -> bool {
+        !matches!(self, WalkEnd::Whole | WalkEnd::Unheld)
+    }
+}
+
+impl std::fmt::Display for WalkEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WalkEnd::Whole => write!(f, "given to its end"),
+            WalkEnd::Shadowed => write!(f, "none given: an earlier region reads its low-half base"),
+            WalkEnd::Unheld => write!(f, "none given: its base is in no held commit"),
+            WalkEnd::Gap(at) => write!(f, "walk ended at {at:#x}, in no held commit"),
+            WalkEnd::NotOpened(at) => write!(f, "walk ended at {at:#x}, its commit not opened"),
+            WalkEnd::Full(at) => write!(f, "walk ended at {at:#x}, the entry's regions full"),
+        }
+    }
+}
+
 /// What [`heap_record_regions`] gave a dispatch for its heap records'
 /// buffers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -636,30 +679,33 @@ pub struct HeapRecordsGiven<R> {
     pub given: Vec<GivenRegion<R>>,
     /// The regions opened for the heap records' buffers.
     pub regions: usize,
-    /// The records whose buffer's span is not wholly in the regions given.
-    pub partly: usize,
-    /// The records given no region because their base, with a high half
-    /// of 0, would be read in an earlier region at another address.
-    pub shadowed: usize,
+    /// Where each buffer's walk ended, in order.
+    pub ends: Vec<WalkEnd>,
     /// Whether a walk ended at `most` regions with a held commit still
     /// wanted: a wider entry would give more.
     pub wants_more: bool,
+}
+
+impl<R> HeapRecordsGiven<R> {
+    /// The records whose walk ended so.
+    pub fn ended(&self, end: impl Fn(WalkEnd) -> bool) -> usize {
+        self.ends.iter().filter(|&&e| end(e)).count()
+    }
 }
 
 /// The regions a dispatch is given for the buffers of its heap records
 /// `buffers` (docs/shader-draw-form.md §12.4 step 52), after `given`, its
 /// table's, view heap's and named buffers' ([`dispatch_regions`]), at
 /// most `most` in all. Each buffer's span is walked from its base: a byte
-/// a given region holds moves on to that region's end; else the region
-/// `open` gives there is added, opened for the record. The walk ends at
-/// the span's end, at a byte in no held commit (`held`), at a region not
-/// opened or not holding that byte, or at `most`; the record is then
-/// counted `partly`, and, at `most` with a held commit still wanted,
-/// `wants_more` is set. A base with a high half of 0 that an earlier
-/// region would serve at another address (the wave widens a low half
-/// against each region in order) gets no region, counted `shadowed`.
+/// a given region holds moves on to that region's end; else, in a held
+/// commit (`held`), the region `open` gives there is added, opened for
+/// the record. Each walk's end is kept ([`WalkEnd`]): at `most` with a
+/// held commit still wanted, `wants_more` is set. A base with a high half
+/// of 0 that an earlier region would serve at another address (the wave
+/// widens a low half against each region in order) gets no region.
 /// Nothing is refused: a byte not given stops the wave that reads it,
-/// counted, as before.
+/// counted, as before. At most one `held` lookup and one `open` per
+/// region given, and one `held` lookup per buffer more.
 pub fn heap_record_regions<R: Clone, E>(
     mut given: Vec<GivenRegion<R>>,
     buffers: &[HeapBuffer],
@@ -668,7 +714,8 @@ pub fn heap_record_regions<R: Clone, E>(
     mut open: impl FnMut(u64) -> Result<R, E>,
     span: impl Fn(&R) -> (u64, u64),
 ) -> HeapRecordsGiven<R> {
-    let (mut regions, mut partly, mut shadowed, mut wants_more) = (0, 0, 0, false);
+    let (mut regions, mut wants_more) = (0, false);
+    let mut ends = Vec::with_capacity(buffers.len());
     for buffer in buffers {
         let (at, bytes) = (buffer.view.address, buffer.view.bytes());
         if at >> u32::BITS == 0 {
@@ -680,13 +727,16 @@ pub fn heap_record_regions<R: Clone, E>(
                 low_span_misreads(at, bytes, base, len)
             });
             if misread {
-                shadowed += 1;
+                ends.push(WalkEnd::Shadowed);
                 continue;
             }
         }
         let end = at.saturating_add(bytes);
         let mut cursor = at;
-        while cursor < end {
+        let ended = loop {
+            if cursor >= end {
+                break WalkEnd::Whole;
+            }
             let holder = given
                 .iter()
                 .map(|g| span(&g.region))
@@ -695,41 +745,53 @@ pub fn heap_record_regions<R: Clone, E>(
                 cursor = base + len;
                 continue;
             }
+            if !held(cursor) {
+                break if cursor == at {
+                    WalkEnd::Unheld
+                } else {
+                    WalkEnd::Gap(cursor)
+                };
+            }
             if given.len() >= most {
-                wants_more |= held(cursor);
-                break;
+                wants_more = true;
+                break WalkEnd::Full(cursor);
             }
-            let Ok(region) = open(cursor) else { break };
+            let opened = open(cursor)
+                .ok()
+                .filter(|r| region_holds(span(r), cursor, 1));
+            let Some(region) = opened else {
+                break WalkEnd::NotOpened(cursor);
+            };
             let (base, len) = span(&region);
-            if !region_holds((base, len), cursor, 1) {
-                break;
-            }
             given.push(GivenRegion {
                 region,
                 opened_for: OpenedFor::HeapRecord(buffer.index),
             });
             regions += 1;
             cursor = base + len;
-        }
-        if cursor < end {
-            partly += 1;
-        }
+        };
+        ends.push(ended);
     }
     HeapRecordsGiven {
         given,
         regions,
-        partly,
-        shadowed,
+        ends,
         wants_more,
     }
 }
 
 /// The line on one heap record's buffer at a program's first dispatch
 /// that found one (docs/shader-draw-form.md §12.4 step 52): the record,
-/// the span it names, the regions `opened` for it, and how the held
-/// commits cover its span ([`covering`]): whether the commits after its
-/// base's are large allocations or many small pages.
-pub fn heap_record_line(buffer: &HeapBuffer, opened: &[(u64, u64)], covers: Covering) -> String {
+/// the span it names, the regions `opened` for it, where its walk
+/// `ended`, and how the held commits cover its span ([`covering`]):
+/// whether the commits after its base's are large allocations or many
+/// small pages.
+pub fn heap_record_line(
+    buffer: &HeapBuffer,
+    opened: &[(u64, u64)],
+    ended: WalkEnd,
+    covers: Covering,
+) -> String {
     let HeapIndex {
         parameter,
         word,
@@ -746,7 +808,7 @@ pub fn heap_record_line(buffer: &HeapBuffer, opened: &[(u64, u64)], covers: Cove
         (None, false) => "contiguous to its end".to_string(),
     };
     format!(
-        "heap record {record} (root constant {parameter}[{word}]) names {at:#x}+{bytes:#x}: regions opened for it [{}]; its span runs through {} held commits, shortest {:#x}, longest {:#x}, {how}",
+        "heap record {record} (root constant {parameter}[{word}]) names {at:#x}+{bytes:#x}: regions opened for it [{}], {ended}; its span runs through {} held commits, shortest {:#x}, longest {:#x}, {how}",
         opened.join(", "),
         covers.commits,
         covers.shortest,
@@ -3832,7 +3894,8 @@ mod tests {
         let buffer = heap_buffer(REGIONS[0].0 + 0x100, 0x100);
         let (walk, opened) = walked(table_given(REGIONS[0]), &[buffer], MOST);
         assert!(opened.is_empty());
-        assert_eq!((walk.regions, walk.partly, walk.given.len()), (0, 0, 1));
+        assert_eq!((walk.regions, walk.given.len()), (0, 1));
+        assert_eq!(walk.ends, [WalkEnd::Whole]);
         assert!(!walk.wants_more);
     }
 
@@ -3848,7 +3911,7 @@ mod tests {
                 opened_for: OpenedFor::HeapRecord(buffer.index),
             })
         );
-        assert_eq!(walk.partly, 0);
+        assert_eq!(walk.ends, [WalkEnd::Whole]);
     }
 
     #[test]
@@ -3857,7 +3920,7 @@ mod tests {
         let (walk, opened) = walked(table_given(REGIONS[0]), &[buffer], COMPUTE_MOST);
         assert_eq!(opened_for_records(&walk), RUN);
         assert_eq!(opened, [RUN[0].0 + 0x800, RUN[1].0, RUN[2].0]);
-        assert_eq!((walk.regions, walk.partly), (3, 0));
+        assert_eq!((walk.regions, &walk.ends[..]), (3, &[WalkEnd::Whole][..]));
     }
 
     #[test]
@@ -3865,7 +3928,7 @@ mod tests {
         let buffer = heap_buffer(RUN[1].0, 0x4000);
         let (walk, _) = walked(table_given(REGIONS[0]), &[buffer], COMPUTE_MOST);
         assert_eq!(opened_for_records(&walk), RUN[1..]);
-        assert_eq!(walk.partly, 1);
+        assert_eq!(walk.ends, [WalkEnd::Gap(RUN[2].0 + RUN[2].1)]);
         assert!(!walk.wants_more, "a gap, not the most");
     }
 
@@ -3874,12 +3937,13 @@ mod tests {
         let buffer = heap_buffer(RUN[0].0, 0x3000);
         let (walk, _) = walked(table_given(REGIONS[0]), &[buffer], 2);
         assert_eq!(opened_for_records(&walk), RUN[..1]);
-        assert_eq!(walk.partly, 1);
+        assert_eq!(walk.ends, [WalkEnd::Full(RUN[1].0)]);
         assert!(walk.wants_more, "the next commit is held");
         // Full at a gap: a wider entry would give nothing more.
         let buffer = heap_buffer(RUN[2].0, 0x2000);
         let (walk, _) = walked(table_given(REGIONS[0]), &[buffer], 2);
-        assert_eq!((walk.regions, walk.partly), (1, 1));
+        assert_eq!(walk.regions, 1);
+        assert_eq!(walk.ends, [WalkEnd::Gap(RUN[2].0 + RUN[2].1)]);
         assert!(!walk.wants_more);
     }
 
@@ -3895,7 +3959,8 @@ mod tests {
             refuse,
             span,
         );
-        assert_eq!((walk.given.len(), walk.regions, walk.partly), (1, 0, 1));
+        assert_eq!((walk.given.len(), walk.regions), (1, 0));
+        assert_eq!(walk.ends, [WalkEnd::NotOpened(RUN[0].0)]);
         // An opener giving a region that does not hold the byte also ends
         // it: the walk could not move on.
         let elsewhere = |_| Ok::<_, String>(REGIONS[2]);
@@ -3907,7 +3972,8 @@ mod tests {
             elsewhere,
             span,
         );
-        assert_eq!((walk.regions, walk.partly), (0, 1));
+        assert_eq!(walk.regions, 0);
+        assert_eq!(walk.ends, [WalkEnd::NotOpened(RUN[0].0)]);
     }
 
     #[test]
@@ -3922,6 +3988,23 @@ mod tests {
         };
         let (walk, opened) = walked(table_given(REGIONS[0]), &[first, second], MOST);
         assert_eq!((walk.regions, opened.len()), (1, 1));
+        assert_eq!(walk.ends, [WalkEnd::Whole, WalkEnd::Whole]);
+    }
+
+    #[test]
+    fn a_heap_record_based_in_no_held_commit_is_unheld_not_partly_given() {
+        let buffer = heap_buffer(RUN[2].0 + RUN[2].1, 0x100);
+        let (walk, opened) = walked(table_given(REGIONS[0]), &[buffer], MOST);
+        assert!(opened.is_empty(), "no open tried");
+        assert_eq!(walk.ends, [WalkEnd::Unheld]);
+        assert!(!WalkEnd::Unheld.partly() && !WalkEnd::Whole.partly());
+        let ends = [
+            WalkEnd::Shadowed,
+            WalkEnd::Gap(1),
+            WalkEnd::NotOpened(1),
+            WalkEnd::Full(1),
+        ];
+        assert!(ends.iter().all(|e| e.partly()));
     }
 
     #[test]
@@ -3932,10 +4015,34 @@ mod tests {
         let open = |_| Ok::<_, String>((0x0, 0x2000));
         let low = heap_buffer(0x900, 0x80);
         let walk = heap_record_regions(given.clone(), &[low], MOST, |_| true, open, span);
-        assert_eq!((walk.regions, walk.shadowed, walk.given.len()), (0, 1, 1));
+        assert_eq!((walk.regions, walk.given.len()), (0, 1));
+        assert_eq!(walk.ends, [WalkEnd::Shadowed]);
         let clear = heap_buffer(0x1000, 0x80);
         let walk = heap_record_regions(given, &[clear], MOST, |_| true, open, span);
-        assert_eq!((walk.regions, walk.shadowed), (1, 0));
+        assert_eq!((walk.regions, &walk.ends[..]), (1, &[WalkEnd::Whole][..]));
+    }
+
+    #[test]
+    fn only_a_region_before_the_one_holding_a_low_base_can_shadow_it() {
+        let low = heap_buffer(0x900, 0x80);
+        // Held by region 0 at its own address; region 1 would misread it,
+        // but the wave widens against region 0 first.
+        let mut given = table_given((0x0, 0x1000));
+        given.push(GivenRegion {
+            region: (0x2_0000_0000, 0x1000),
+            opened_for: OpenedFor::ViewHeap,
+        });
+        let walk = heap_record_regions(given.clone(), &[low], MOST, |_| true, no_open, span);
+        assert_eq!(walk.ends, [WalkEnd::Whole]);
+        // Held by region 1 and misread by region 0, which comes first.
+        given.swap(0, 1);
+        let walk = heap_record_regions(given, &[low], MOST, |_| true, no_open, span);
+        assert_eq!(walk.ends, [WalkEnd::Shadowed]);
+    }
+
+    /// An opener the walk must not call.
+    fn no_open(at: u64) -> Result<(u64, u64), String> {
+        panic!("no region opened at {at:#x}")
     }
 
     /// A launch naming the view heap at s5 and root constants 1's first
@@ -4004,9 +4111,10 @@ mod tests {
         let buffer = heap_buffer(RUN[0].0 + 0x800, 0x4000);
         let covers = covering(buffer.view.address, buffer.view.bytes(), commit_at);
         assert_eq!(
-            heap_record_line(&buffer, &RUN[..2], covers),
+            heap_record_line(&buffer, &RUN[..2], WalkEnd::Full(RUN[2].0), covers),
             "heap record 7 (root constant 1[0]) names 0x500000800+0x4000: regions opened for it \
-             [0x500000000+0x1000, 0x500001000+0x2000]; its span runs through 3 held commits, \
+             [0x500000000+0x1000, 0x500001000+0x2000], walk ended at 0x500003000, the entry's \
+             regions full; its span runs through 3 held commits, \
              shortest 0x1000, longest 0x2000, first byte in none at 0x500004000"
         );
     }
