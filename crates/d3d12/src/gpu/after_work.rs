@@ -80,7 +80,7 @@ impl AfterWork {
     /// (address, bytes), once the GPU has run every submission sent to the
     /// queue so far, after every action held before it: at once when
     /// nothing is held and the GPU has run all of it already.
-    pub fn push(&self, writes: &[(u64, u64)], action: Action) {
+    pub fn push(&self, writes: Vec<(u64, u64)>, action: Action) {
         let mut state = self.shared.lock();
         if state.ended {
             drop(state);
@@ -96,7 +96,7 @@ impl AfterWork {
             action();
             return;
         }
-        state.held.push(after, writes.to_vec(), action);
+        state.held.push(after, writes, action);
         drop(state);
         self.shared.changed.notify_all();
     }
@@ -210,7 +210,7 @@ mod tests {
         let made = Arc::new(AtomicBool::new(false));
         let seen = made.clone();
         after_work.push(
-            &[(0x1_0008, 8)],
+            vec![(0x1_0008, 8)],
             Box::new(move || seen.store(true, Ordering::SeqCst)),
         );
         let other_page = after_work.finish_over(0x2_0000, 0x1000);

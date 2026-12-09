@@ -401,7 +401,7 @@ fn hand_over(gpu: &dyn GpuMemory, lists: &[&List], hatches: &HatchTally) -> Exec
     for _ in 0..writes.values.len() + writes.timestamps.len() {
         hatches.add(Hatch::GraphicsNotServed);
     }
-    gpu.after_work(&writes.spans(), Box::new(move || writes.make()));
+    gpu.after_work(writes.spans(), Box::new(move || writes.make()));
     for recorded in &mut locked {
         recorded.mark_executed();
     }
@@ -1207,7 +1207,7 @@ mod tests {
             Ok(())
         }
 
-        fn after_work(&self, _writes: &[(u64, u64)], action: Box<dyn FnOnce() + Send>) {
+        fn after_work(&self, _writes: Vec<(u64, u64)>, action: Box<dyn FnOnce() + Send>) {
             self.held.lock().unwrap().push(action);
         }
 

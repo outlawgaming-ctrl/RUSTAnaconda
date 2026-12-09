@@ -1149,7 +1149,10 @@ extern "win64" fn queue_signal(this: *const Object, fence: *const Fence, value: 
         fence_signal(at as *const Fence, value);
     };
     // The fence is the host's, not title memory: no title bytes written.
-    let held = with_run(|run| run.gpu().map(|gpu| gpu.after_work(&[], Box::new(signal))));
+    let held = with_run(|run| {
+        run.gpu()
+            .map(|gpu| gpu.after_work(Vec::new(), Box::new(signal)))
+    });
     if held.flatten().is_none() {
         signal();
     }

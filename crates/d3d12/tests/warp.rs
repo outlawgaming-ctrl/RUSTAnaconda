@@ -793,7 +793,7 @@ fn a_recorded_list_is_replayed_into_its_target_and_the_rest_refused() {
     let page = 0u64;
     let at = std::ptr::addr_of!(page) as u64;
     heaps.after_work(
-        &[(at, 8)],
+        vec![(at, 8)],
         Box::new(move || {
             let ran = on.queue().timeline().completed() > sent;
             seen.store(ran, Ordering::SeqCst);

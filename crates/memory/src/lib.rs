@@ -133,7 +133,7 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
     /// bytes): a free of other pages need not wait for it
     /// ([`release`](GpuMemory::release), §12.4 step 62). A GPU that runs
     /// nothing makes it at once.
-    fn after_work(&self, writes: &[(u64, u64)], action: Box<dyn FnOnce() + Send>) {
+    fn after_work(&self, writes: Vec<(u64, u64)>, action: Box<dyn FnOnce() + Send>) {
         let _ = writes;
         action();
     }
@@ -457,8 +457,9 @@ pub const SLOW_GPU_WAIT: std::time::Duration = std::time::Duration::from_millis(
 pub const SLOW_GPU_WAITS_LOGGED: u64 = 32;
 
 impl GpuWaits {
-    /// Counts one wait by `caller` that took `waited`; true when it is slow and one of
-    /// the first [`SLOW_GPU_WAITS_LOGGED`] slow ones, so it is logged.
+    /// Counts one wait by `caller` that took `waited`; true when it is slow
+    /// and one of the first [`SLOW_GPU_WAITS_LOGGED`] slow ones, so it is
+    /// logged.
     pub fn add(&mut self, caller: WaitCaller, waited: std::time::Duration) -> bool {
         self.by_caller[caller as usize].add(waited);
         self.count += 1;

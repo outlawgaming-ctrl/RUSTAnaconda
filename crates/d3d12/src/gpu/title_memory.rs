@@ -882,7 +882,7 @@ impl GpuMemory for TitleHeaps {
         })
     }
 
-    fn after_work(&self, writes: &[(u64, u64)], action: Box<dyn FnOnce() + Send>) {
+    fn after_work(&self, writes: Vec<(u64, u64)>, action: Box<dyn FnOnce() + Send>) {
         match &self.after_work {
             Some(after_work) => after_work.push(writes, action),
             None => action(),
