@@ -749,6 +749,10 @@ pub struct Executed {
     /// Stop reasons the made draws reached, one for each reason of each
     /// draw (`Hatch::ShaderStopped`).
     pub stops_reached: u64,
+    /// Stages of made draws and dispatches that stopped lanes at the GPU
+    /// step limit (`Hatch::GpuStepLimitHit`, docs/shader-draw-form.md §12.4
+    /// step 61), reported with the next execute as `stops_reached` is.
+    pub step_limits_hit: u64,
     /// Named table slots the made dispatches passed over with no region,
     /// their buffer in no held commit (`Hatch::SlotInNoCommitPassedOver`,
     /// docs/shader-draw-form.md §12.4 step 48).
@@ -888,6 +892,7 @@ impl Executed {
         self.dispatches_past_bound_zero = 0;
         self.dispatches_lds_assumed = 0;
         self.stops_reached = 0;
+        self.step_limits_hit = 0;
         self.slots_in_no_commit = 0;
         self.heap_records_partly = 0;
         self.heap_record_regions = 0;
@@ -7580,6 +7585,7 @@ mod tests {
             draws_interpolation_assumed: 1,
             draws_placeholder: 2,
             stops_reached: 4,
+            step_limits_hit: 2,
             slots_in_no_commit: 2,
             heap_records_partly: 1,
             heap_record_regions: 3,
@@ -7601,13 +7607,14 @@ mod tests {
                 failed.draws_interpolation_assumed,
                 failed.draws_placeholder,
                 failed.stops_reached,
+                failed.step_limits_hit,
                 failed.slots_in_no_commit,
                 failed.heap_records_partly,
                 failed.heap_record_regions,
                 failed.heap_records_not_given,
                 failed.regions_learned_from_stop
             ),
-            (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+            (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
             "nothing counted for work not shown to have run"
         );
         assert_eq!(failed.draws_refused.of(Unresolved::Host), 3);

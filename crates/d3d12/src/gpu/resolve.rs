@@ -133,8 +133,8 @@ use anaconda_memory::list::resolve::{
     regions_wanted_line, resource_description, stops_reached, straddling_line, table_address,
     table_shadowed, target_refusal, vertex_line, wanted_addresses, wants_wider, waves_bytes,
     with_non_buffer_slots, without_unheld, DescriptorRefusal, DrawFacts, GivenRegion, HeapBuffer,
-    HeapRecordsGiven, OpenedFor, ProbedImage, RegionsRefusal, SlotBuffer, WalkEnd, WantedFor,
-    COMPUTE_GROUPS_PER_PASS, MESH_GROUPS_PER_PASS,
+    HeapRecordsGiven, OpenedFor, ProbedImage, RegionsRefusal, SlotBuffer, StopsRead, WalkEnd,
+    WantedFor, COMPUTE_GROUPS_PER_PASS, MESH_GROUPS_PER_PASS,
 };
 use anaconda_memory::list::shader_view::{image_base, sampled};
 use anaconda_memory::list::table::tables_said;
@@ -2300,18 +2300,18 @@ impl Resolve for DrawResolver {
         std::mem::take(&mut self.inner.lock().unwrap().learned_unreported)
     }
 
-    fn ran(&self) -> u64 {
+    fn ran(&self) -> StopsRead {
         let mut inner = self.inner.lock().unwrap();
         let pending = std::mem::take(&mut inner.pending);
         inner.pending_at.clear();
-        let mut reached = 0;
+        let mut read = StopsRead::default();
         // The addresses wide dispatches reported, looked up with `inner`
         // let go (§12.4 step 56).
         let mut misses = Vec::new();
         for draw in &pending {
             let slots: usize = draw.stop_slots.iter().sum();
             let counts = inner.stops.read(draw.at, slots);
-            reached += stops_reached(&counts);
+            read += StopsRead::of(&counts, draw.stop_slots);
             // Taken only when a slot of a load not given counted: a wave
             // that stopped for another reason may have missed a load the
             // compiler asked for anyway.
@@ -2388,7 +2388,7 @@ impl Resolve for DrawResolver {
         for (what, heap, constants) in heap_reads {
             self.log_heap_records(what, heap, &constants);
         }
-        reached
+        read
     }
 }
 

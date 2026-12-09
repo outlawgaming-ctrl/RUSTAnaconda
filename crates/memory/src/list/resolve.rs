@@ -1654,6 +1654,66 @@ pub fn stops_reached(counts: &[u32]) -> u64 {
     counts.iter().filter(|&&count| count != 0).count() as u64
 }
 
+/// The slot of a vertex, pixel, mesh or compute `stops` buffer that counts
+/// lanes stopped at the step limit (`anaconda_shader`'s
+/// `draw_stop_names` and `mesh_stop_names` name it first; a test in the
+/// api's queue holds the two together).
+pub const STEP_LIMIT_SLOT: usize = 0;
+
+/// The `stops` buffers of a piece that run a program, so that their
+/// [`STEP_LIMIT_SLOT`] counts the step limit: a draw's vertex (or mesh)
+/// and pixel ones, a dispatch's one. The third, a draw's geometry one,
+/// counts its own reasons from slot 0 (`anaconda_shader::GeometryStop`).
+pub const STEP_LIMITED_STAGES: usize = 2;
+
+/// The stages of a draw or dispatch whose `stops` buffers, read back as
+/// `counts` of `stop_slots` dwords each in order, counted lanes at the
+/// step limit (`Hatch::GpuStepLimitHit`, docs/shader-draw-form.md §12.4
+/// step 61): one for each such stage. A stage with no slots counts none.
+pub fn step_limits_hit(counts: &[u32], stop_slots: [usize; 3]) -> u64 {
+    let firsts = stop_slots.iter().scan(0, |at, &slots| {
+        let first = *at;
+        *at += slots;
+        Some((first, slots))
+    });
+    firsts
+        .take(STEP_LIMITED_STAGES)
+        .filter(|&(first, slots)| {
+            slots > STEP_LIMIT_SLOT && counts.get(first + STEP_LIMIT_SLOT).is_some_and(|&c| c != 0)
+        })
+        .count() as u64
+}
+
+/// What the `stops` buffers of the pieces of settled lists say, for the
+/// next execute to count: the stop reasons reached (`Hatch::ShaderStopped`)
+/// and the stages that hit the step limit (`Hatch::GpuStepLimitHit`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StopsRead {
+    /// Stop reasons reached, one for each reason of each piece
+    /// ([`stops_reached`]).
+    pub reached: u64,
+    /// Stages that stopped lanes at the step limit ([`step_limits_hit`]).
+    pub step_limits_hit: u64,
+}
+
+impl StopsRead {
+    /// What a piece's `stops` buffers, read back as `counts` of
+    /// `stop_slots` dwords each, say.
+    pub fn of(counts: &[u32], stop_slots: [usize; 3]) -> StopsRead {
+        StopsRead {
+            reached: stops_reached(counts),
+            step_limits_hit: step_limits_hit(counts, stop_slots),
+        }
+    }
+}
+
+impl std::ops::AddAssign for StopsRead {
+    fn add_assign(&mut self, other: StopsRead) {
+        self.reached += other.reached;
+        self.step_limits_hit += other.step_limits_hit;
+    }
+}
+
 /// The texels `ANACONDA_DRAW_PROBE` reads of a texture `width` by
 /// `height`: its centre, then the four points at a quarter and three
 /// quarters of each side, row by row.
@@ -2130,6 +2190,41 @@ mod tests {
         assert_eq!(stops_reached(&[]), 0);
         assert_eq!(stops_reached(&[0, 0, 0]), 0);
         assert_eq!(stops_reached(&[0, 7, 0, 1, 0]), 2);
+    }
+
+    #[test]
+    fn each_stage_with_lanes_at_the_step_limit_is_one_hit() {
+        assert_eq!(step_limits_hit(&[], [0, 0, 0]), 0, "no slots");
+        // A dispatch: one stage.
+        assert_eq!(step_limits_hit(&[3, 0, 0], [3, 0, 0]), 1);
+        assert_eq!(step_limits_hit(&[0, 5, 1], [3, 0, 0]), 0, "not slot 0");
+        // A draw: vertex, pixel and geometry; the geometry stage's first
+        // slot is a reason of its own.
+        let draw = [3, 2, 4];
+        assert_eq!(step_limits_hit(&[1, 0, 0, 0, 9, 0, 0, 0, 0], draw), 1);
+        assert_eq!(step_limits_hit(&[1, 0, 0, 0, 9, 0, 0], [3, 2, 0]), 1);
+        assert_eq!(step_limits_hit(&[1, 0, 0, 2, 0, 0, 0, 0, 0], draw), 2);
+        assert_eq!(
+            step_limits_hit(&[0, 0, 0, 0, 0, 7, 0, 0, 0], draw),
+            0,
+            "geometry"
+        );
+        // A pixel stage with no slots points at the geometry's.
+        assert_eq!(step_limits_hit(&[0, 0, 0, 7, 0, 0, 0], [3, 0, 4]), 0);
+        // Counts cut short count what they hold.
+        assert_eq!(step_limits_hit(&[1], draw), 1);
+        let read = StopsRead::of(&[1, 0, 0, 2, 0, 1, 0, 0, 0], draw);
+        assert_eq!(
+            read,
+            StopsRead {
+                reached: 3,
+                step_limits_hit: 2
+            }
+        );
+        let mut total = StopsRead::default();
+        total += read;
+        total += read;
+        assert_eq!((total.reached, total.step_limits_hit), (6, 4));
     }
 
     #[test]

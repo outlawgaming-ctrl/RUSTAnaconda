@@ -1196,10 +1196,10 @@ extern "win64" fn queue_wait(this: *const Object, fence: *const Fence, value: u6
 
 /// Waits for the run's GPU work and the writes held after it
 /// ([`GpuMemory::finish_work`](anaconda_memory::GpuMemory::finish_work)),
-/// counting the stop reasons the lists it settled reached.
+/// counting what the stops of the lists it settled say.
 fn finish_work(run: &RunContext) {
     if let Some(gpu) = run.gpu() {
-        list::count(&run.hatches, Hatch::ShaderStopped, gpu.finish_work());
+        list::count_stops(&run.hatches, gpu.finish_work());
     }
 }
 

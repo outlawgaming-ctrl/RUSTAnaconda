@@ -554,11 +554,14 @@ impl Title {
     }
 
     /// What replaying `lists` made of them, once the GPU has run them
-    /// (`TitleHeaps::settle`), with the stop reasons they reached.
+    /// (`TitleHeaps::settle`), with the stop reasons they reached and the
+    /// stages at the step limit.
     fn execute_all(&self, lists: &[&Recording]) -> Executed {
         let executed = self.heaps().execute(lists);
+        let settled = self.heaps().settle();
         Executed {
-            stops_reached: executed.stops_reached + self.heaps().settle(),
+            stops_reached: executed.stops_reached + settled.reached,
+            step_limits_hit: executed.step_limits_hit + settled.step_limits_hit,
             ..executed
         }
     }

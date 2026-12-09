@@ -75,7 +75,9 @@ use anaconda_memory::list::replay::{
     MARKED_MESH, MARKED_REFUSED, MARKED_SLOTS, MESH_STALE_BY, STATE_REFUSED, VIEWPORT_BOUNDS_MAX,
     VIEWPORT_BOUNDS_MIN,
 };
-use anaconda_memory::list::resolve::{differing_texels, probe_points, texels_line, PROBE_POINTS};
+use anaconda_memory::list::resolve::{
+    differing_texels, probe_points, texels_line, StopsRead, PROBE_POINTS,
+};
 use anaconda_memory::list::target::Target;
 use anaconda_memory::list::{
     IndexBuffer, IndexFormat, Recording, Refusal, Topology, MESH_ARGUMENT_BYTES,
@@ -305,11 +307,12 @@ pub trait Resolve: Send + Sync {
     }
 
     /// Called once the host list of an execute has run, or when nothing
-    /// was submitted: the stop reasons the draws made since the last call
-    /// reached, one for each reason of each draw. The space taken for
-    /// those draws' arguments is free again after it.
-    fn ran(&self) -> u64 {
-        0
+    /// was submitted: what the stops of the draws and dispatches made
+    /// since the last call say, the stop reasons reached (one for each
+    /// reason of each piece) and the stages at the step limit. The space
+    /// taken for those draws' arguments is free again after it.
+    fn ran(&self) -> StopsRead {
+        StopsRead::default()
     }
 
     /// Made dispatches whose stop taught their program a held commit
@@ -397,7 +400,7 @@ impl<R: Resolve + ?Sized> Resolve for Arc<R> {
         (**self).image_heap()
     }
 
-    fn ran(&self) -> u64 {
+    fn ran(&self) -> StopsRead {
         (**self).ran()
     }
 
@@ -834,9 +837,9 @@ pub struct Replayer {
     gpu_waits: GpuWaits,
     /// The last execute's host list, while the GPU may still run it.
     pending: Option<Pending>,
-    /// Stop reasons reached by lists settled since the last execute
-    /// returned, which the next one reports.
-    stops_unreported: u64,
+    /// What the stops of lists settled since the last execute returned
+    /// say, which the next one reports.
+    stops_unreported: StopsRead,
     /// As `stops_unreported`, the dispatches whose stop taught their
     /// program a held commit (§12.4 step 56).
     learned_unreported: u64,
@@ -900,7 +903,7 @@ impl Replayer {
             urgent: UrgentMarks::default(),
             gpu_waits: GpuWaits::default(),
             pending: None,
-            stops_unreported: 0,
+            stops_unreported: StopsRead::default(),
             learned_unreported: 0,
         })
     }
@@ -1078,8 +1081,10 @@ impl Replayer {
                     // Nothing in flight: settled now, as before.
                     self.settle();
                 }
+                let stops = std::mem::take(&mut self.stops_unreported);
                 Executed {
-                    stops_reached: std::mem::take(&mut self.stops_unreported),
+                    stops_reached: stops.reached,
+                    step_limits_hit: stops.step_limits_hit,
                     regions_learned_from_stop: std::mem::take(&mut self.learned_unreported),
                     slots_in_no_commit: slots_passed_over,
                     heap_records_partly: heap_records.partly,
@@ -1141,9 +1146,9 @@ impl Replayer {
         self.learned_unreported += self.resolve.learned_from_stop();
     }
 
-    /// The stop reasons reached by the lists settled since the last
-    /// execute returned, which the next execute would report otherwise.
-    pub fn take_stops(&mut self) -> u64 {
+    /// What the stops of the lists settled since the last execute
+    /// returned say, which the next execute would report otherwise.
+    pub fn take_stops(&mut self) -> StopsRead {
         std::mem::take(&mut self.stops_unreported)
     }
 
