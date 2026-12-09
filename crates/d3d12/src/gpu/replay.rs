@@ -553,6 +553,39 @@ pub struct ComputeArguments {
     /// no held commit (`anaconda_memory::list::resolve::without_unheld`,
     /// `Hatch::SlotInNoCommitPassedOver`).
     pub slots_passed_over: u64,
+    /// What the dispatch's heap records were given
+    /// (docs/shader-draw-form.md §12.4 step 52).
+    pub heap_records: HeapRecordCounts,
+}
+
+/// What a made dispatch's view heap records at its root constants' indexes
+/// were given (docs/shader-draw-form.md §12.4 step 52,
+/// `anaconda_memory::list::resolve::heap_record_regions`), or, summed, an
+/// execute's or a run's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeapRecordCounts {
+    /// Regions given for the records' buffers.
+    pub regions: u64,
+    /// Records whose buffer was given part of its span only
+    /// (`Hatch::HeapRecordPartlyGiven`).
+    pub partly: u64,
+    /// Records not taken as a buffer: no host record there, not read, or
+    /// a low-half base an earlier region would misread.
+    pub not_given: u64,
+}
+
+impl HeapRecordCounts {
+    /// Adds `other`'s counts.
+    fn add(&mut self, other: HeapRecordCounts) {
+        self.regions += other.regions;
+        self.partly += other.partly;
+        self.not_given += other.not_given;
+    }
+
+    /// Every count, summed: whether the totals line is due.
+    fn total(&self) -> u64 {
+        self.regions + self.partly + self.not_given
+    }
 }
 
 /// The GPU addresses of the buffers behind the parameters of
@@ -762,6 +795,9 @@ pub struct Replayer {
     /// Host lists split so far in the run
     /// ([`Recorder::split_before_writing`]).
     list_splits: u64,
+    /// What made dispatches' heap records were given so far in the run
+    /// (docs/shader-draw-form.md §12.4 step 52).
+    heap_records: HeapRecordCounts,
     /// How many times each buffer was logged as left stale.
     stalings_logged: FirstStalings,
     /// The first stalers each mesh arguments buffer was logged refused
@@ -837,6 +873,7 @@ impl Replayer {
             indirect_refused: Tally::default(),
             empty_logged: BTreeSet::new(),
             list_splits: 0,
+            heap_records: HeapRecordCounts::default(),
             stalings_logged: FirstStalings::default(),
             mesh_stalers_logged: FirstStalings::default(),
             compute_stalers_logged: FirstStalings::default(),
@@ -928,6 +965,7 @@ impl Replayer {
             unwaited: Vec::new(),
             splits: 0,
             slots_passed_over: 0,
+            heap_records: HeapRecordCounts::default(),
         };
         let executed = replay(lists, &mut recorder, &mut self.stale);
         // `kept` lives past the wait: in `pending` until the settle, or in
@@ -940,9 +978,19 @@ impl Replayer {
             unwaited,
             splits,
             slots_passed_over,
+            heap_records,
             ..
         } = recorder;
         self.list_splits += splits;
+        let before = self.heap_records.total();
+        self.heap_records.add(heap_records);
+        if passed_log_mark(before, self.heap_records.total()) {
+            let so_far = self.heap_records;
+            eprintln!(
+                "[graphics] replay: heap records so far: regions given {}, partly given {}, not taken {}",
+                so_far.regions, so_far.partly, so_far.not_given
+            );
+        }
         self.log_new(&executed);
         self.indirect_empty.0 += executed.indirect_empty;
         self.indirect_empty.1 += executed.mesh_indirect_empty;
@@ -1014,6 +1062,9 @@ impl Replayer {
                 Executed {
                     stops_reached: std::mem::take(&mut self.stops_unreported),
                     slots_in_no_commit: slots_passed_over,
+                    heap_records_partly: heap_records.partly,
+                    heap_record_regions: heap_records.regions,
+                    heap_records_not_given: heap_records.not_given,
                     ..executed
                 }
             }
@@ -1443,6 +1494,9 @@ struct Recorder<'a> {
     /// Named slots this execute's made dispatches passed over in no held
     /// commit (docs/shader-draw-form.md §12.4 step 48).
     slots_passed_over: u64,
+    /// What this execute's made dispatches' heap records were given
+    /// (docs/shader-draw-form.md §12.4 step 52).
+    heap_records: HeapRecordCounts,
 }
 
 /// What [`Recorder::set_draw_state`] sets of one draw or mesh pass.
@@ -2089,6 +2143,7 @@ impl Recorder<'_> {
             stops,
             passes,
             slots_passed_over,
+            heap_records,
         } = arguments;
         // The resolver gives at most the entry's regions; any past them
         // would go unbound.
@@ -2161,6 +2216,7 @@ impl Recorder<'_> {
         self.kept.push(pipeline);
         // Counted only once the dispatch is made.
         self.slots_passed_over += slots_passed_over;
+        self.heap_records.add(heap_records);
         Ok(stops)
     }
 

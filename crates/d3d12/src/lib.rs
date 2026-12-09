@@ -106,6 +106,7 @@ mod tests {
             draw_resolve: Default::default(),
             placeholder_fill: false,
             unheld_slot_refused: false,
+            heap_records_not_given: false,
             draw_probe: 0,
             unknown_stales_arguments: false,
             mesh_tiers: false,

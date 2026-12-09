@@ -225,6 +225,10 @@ pub enum Said {
     /// over (docs/shader-draw-form.md §12.4 step 48): its first made
     /// dispatch that passed one over.
     UnheldSlots(usize),
+    /// A compute program whose dispatch found a host record at a root
+    /// constant's heap index (docs/shader-draw-form.md §12.4 step 52): its
+    /// first made such dispatch.
+    HeapRecords(usize),
     /// A made draw or dispatch that reached no stop.
     Unreached(Subject),
     /// A draw or dispatch whose arguments were refused, and which check
@@ -248,6 +252,7 @@ impl fmt::Display for Said {
             }
             Said::TablesWanted(program) => write!(f, "tables wanted {program}"),
             Said::UnheldSlots(program) => write!(f, "unheld slots {program}"),
+            Said::HeapRecords(program) => write!(f, "heap records {program}"),
             Said::Unreached(subject) => write!(f, "{subject}: no stop reached"),
             Said::Arguments(subject, why) => write!(f, "{subject}: arguments refused: {why}"),
         }
@@ -446,5 +451,14 @@ mod tests {
         for (said, line) in lines {
             assert_eq!(said.to_string(), line);
         }
+    }
+
+    #[test]
+    fn a_programs_heap_records_are_said_once() {
+        let mut said = SaidOnce::default();
+        assert!(said.first_time(Said::HeapRecords(3)));
+        assert!(!said.first_time(Said::HeapRecords(3)));
+        assert!(said.first_time(Said::HeapRecords(4)), "another program");
+        assert_eq!(Said::HeapRecords(3).to_string(), "heap records 3");
     }
 }

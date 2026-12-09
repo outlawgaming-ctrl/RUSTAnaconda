@@ -269,6 +269,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "1 refuses a buffer view at an address (device slot 70) past 64 KiB or over bytes not readable when it is made, as before docs/shader-draw-form.md §12.4 step 50, to compare against; 0 serves it when its descriptions pass, counted Hatch::ViewOverUncheckedBytes.",
     },
     Switch {
+        name: "ANACONDA_HEAP_RECORDS_NOT_GIVEN",
+        kind: Kind::Compare { delete_in_step: 5 },
+        default: Default::Flag(false),
+        doc: "1 gives a compute dispatch no region for the buffer a view-heap record at a root constant's index names, as before docs/shader-draw-form.md §12.4 step 52, to compare against; 0 gives the held commits from its base, counted Hatch::HeapRecordPartlyGiven when that is not its whole span.",
+    },
+    Switch {
         name: "ANACONDA_LIST_UNMARKED",
         kind: Kind::Hatch { delete_in_step: 3 },
         default: Default::Text(""),
