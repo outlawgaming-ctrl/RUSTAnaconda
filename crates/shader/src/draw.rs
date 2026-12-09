@@ -399,6 +399,7 @@ fn draw_state(lowered: &Lowered, stops: u8) -> String {
     text += crate::READ_MEMORY;
     text += &lowered.program;
     text += COUNT_STOP;
+    text += RUN_UNLESS_LIMITED;
     text += DRAW_HELPERS;
     text
 }
@@ -440,6 +441,31 @@ else if (status != ENDED)
 slot = STOP_FIRST_REASON + status - 1u;
 }
 InterlockedAdd(stops[slot], 1u);
+}
+";
+
+/// Runs the wave unless a lane of its piece already stopped at the step
+/// limit (docs/shader-draw-form.md §12.4 step 61): then it is left stopped
+/// there unrun, so [`COUNT_STOP`] counts it in the same slot and a runaway
+/// piece costs about one lane's run to the limit, not every lane's. The
+/// read races on purpose: a lane that misses the count runs to the limit
+/// itself, and the piece was already a stopped piece. With no limit
+/// (`u32::MAX`) the slot never counts, so every lane runs. Both draw
+/// entries and both compute entries call it in place of `run()`; a mesh
+/// shader's waves pass has no `stops` buffer and runs every wave.
+pub(crate) const RUN_UNLESS_LIMITED: &str = "
+// Runs the wave, or leaves it stopped at the step limit unrun once a lane
+// of this piece stopped there.
+void run_unless_limited()
+{
+if (stops[STOP_STEP_LIMIT] != 0u)
+{
+st(STATUS, STEP_LIMITED);
+}
+else
+{
+run();
+}
 }
 ";
 
@@ -1055,7 +1081,7 @@ impl Lowered {
         if let Some(first) = instance_at {
             let _ = writeln!(text, "st({first}u, instance);");
         }
-        text += "run();\nVertex result;\nbool ok = ld(STATUS) == ENDED;\n";
+        text += "run_unless_limited();\nVertex result;\nbool ok = ld(STATUS) == ENDED;\n";
         // Only pos0 and parameters have a meaning in a vertex.
         refuse_written(&mut text, &others);
         refuse_written(&mut text, &exports(self, Kind::Colour));
@@ -1261,7 +1287,7 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
             };
             let _ = writeln!(text, "st({first}u, linked.{field}[{chan}u]);");
         }
-        text += "run();\nPixel result;\nbool ok = ld(STATUS) == ENDED;\nbool kill = false;\n";
+        text += "run_unless_limited();\nPixel result;\nbool ok = ld(STATUS) == ENDED;\nbool kill = false;\n";
         if targets.is_empty() {
             text += "result.target0 = float4(0.0f, 0.0f, 0.0f, 0.0f);\nok = false;\n";
         }

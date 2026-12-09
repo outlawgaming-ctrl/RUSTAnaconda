@@ -2318,6 +2318,20 @@ fn every_gpu_entry_stops_a_runaway_loop_at_its_kinds_step_limit() {
 }
 
 #[test]
+fn a_draw_or_dispatch_with_a_lane_at_the_step_limit_launches_no_more_lanes() {
+    for (kind, hlsl, _) in branch_to_self_entries(StepLimits::BUILT_IN) {
+        let launched = hlsl.matches("run_unless_limited();").count();
+        let tested = hlsl.matches("if (stops[STOP_STEP_LIMIT] != 0u)").count();
+        if kind == "mesh" {
+            // Its waves pass has no stops buffer: the pixels it draws have.
+            assert_eq!((launched, tested), (0, 0), "{kind}");
+        } else {
+            assert_eq!((launched, tested), (1, 1), "{kind}");
+        }
+    }
+}
+
+#[test]
 fn the_step_limit_switch_keeps_the_built_in_limits_removes_them_or_sets_one_for_all() {
     assert_eq!(
         StepLimits::from_switch(STEP_LIMITS_BUILT_IN),

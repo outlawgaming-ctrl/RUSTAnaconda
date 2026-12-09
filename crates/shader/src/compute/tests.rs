@@ -359,10 +359,12 @@ fn a_compute_entry_without_lds_or_barrier_is_what_it_was() {
 }
 
 /// [`a_compute_entry_without_lds_or_barrier_is_what_it_was`]'s digest,
-/// moved only by the prelude's 24-bit multiply (step 37). A default entry
-/// is given three regions, as before step 46; only a wide one
-/// ([`lower_compute_wide`]) is given more.
-const PINNED_ENTRIES: u64 = 2_055_670_204_638_256_535;
+/// moved only by the prelude's 24-bit multiply (step 37) and the launch
+/// test of step 61 (`RUN_UNLESS_LIMITED` in place of `run();`, the text
+/// diffed to differ in that alone). A default entry is given three
+/// regions, as before step 46; only a wide one ([`lower_compute_wide`]) is
+/// given more.
+const PINNED_ENTRIES: u64 = 18_349_825_828_428_621_649;
 
 #[test]
 fn a_group_entry_launches_each_wave_and_runs_them_from_barrier_to_barrier() {
@@ -680,8 +682,10 @@ fn a_draw_entry_and_a_mesh_entry_are_what_they_were_before_wide_entries() {
 
 /// [`a_draw_entry_and_a_mesh_entry_are_what_they_were_before_wide_entries`]'s
 /// digest, computed on the text before step 46: no draw or mesh entry
-/// changed with the wide compute entries.
-const PINNED_DRAW_ENTRIES: u64 = 10_001_185_404_642_329_849;
+/// changed with the wide compute entries. Moved only by the draw entry's
+/// launch test of step 61 (`RUN_UNLESS_LIMITED` in place of `run();`,
+/// the text diffed to differ in that alone).
+const PINNED_DRAW_ENTRIES: u64 = 17_629_447_986_370_210_570;
 
 #[test]
 fn a_wide_entry_reports_its_last_missed_address_after_the_stop_slots_and_no_other_entry_does() {
@@ -719,9 +723,10 @@ fn a_wide_entry_reports_its_last_missed_address_after_the_stop_slots_and_no_othe
                 "declared, cleared"
             );
             let cleared = entry.rfind("missed_set = 0u;").unwrap();
-            let ran = cleared + entry[cleared..].find("run();").unwrap();
+            let run = "run_unless_limited();";
+            let ran = cleared + entry[cleared..].find(run).unwrap();
             assert!(ran < called, "{entry}");
-            assert!(!entry[ran + 1..called].contains("run();"), "{entry}");
+            assert!(!entry[ran + 1..called].contains(run), "{entry}");
             assert!(entry.contains("if (after != ENDED && after != AT_BARRIER)"));
         } else {
             // After the wave's stop is counted.
@@ -761,4 +766,28 @@ fn the_not_given_stop_slots_are_those_of_a_load_not_given_in_either_entry() {
     // A program that loads nothing has none.
     let nothing = lower_compute(&program(&[]), STEP_LIMIT);
     assert!(crate::not_given_stop_slots(nothing.stops()).is_empty());
+}
+
+#[test]
+fn every_compute_entry_runs_its_waves_only_while_no_lane_of_its_dispatch_hit_the_step_limit() {
+    // Step 61: one wave alone, a group run together (a barrier), and the
+    // wide form of each.
+    let alone = program(&STORE_X2);
+    let together = [&LDS_WRITE_READ2[..], &[BARRIER, ENDPGM]].concat();
+    for words in [alone, together] {
+        for lowered in [
+            lower_compute(&words, STEP_LIMIT),
+            lower_compute_wide(&words, STEP_LIMIT),
+        ] {
+            let entry = lowered.compute_waves(GROUP_THREADS).unwrap();
+            assert!(entry.contains("void run_unless_limited()"));
+            assert!(entry.contains("if (stops[STOP_STEP_LIMIT] != 0u)"));
+            // The helper's own call of the run is the only one left.
+            assert_eq!(entry.matches("run_unless_limited();").count(), 1);
+            assert_eq!(entry.matches(" run();").count(), 1, "{entry}");
+        }
+    }
+    // A mesh shader's waves pass has no stops buffer to read.
+    let mesh = lower(&program(&STORE_X2), STEP_LIMIT).mesh_waves().unwrap();
+    assert!(!mesh.contains("run_unless_limited"));
 }
