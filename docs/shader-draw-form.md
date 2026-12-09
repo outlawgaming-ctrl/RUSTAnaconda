@@ -5513,7 +5513,11 @@ compute, and drawn from what the waves exported.
     fails: no batches, too many, not readable, a batch address not
     64 KiB aligned, no ranges, too many, not readable, the pool not
     registered, the fifth word not 0; a call that passes them all ends in
-    `the range layout is not known`. The queue's slot 31 handler then
+    `the range layout is not known`. A batch refused for its address or
+    ranges is kept with its reason and the rest are still read, so its
+    line shows what the title passed (a count of 0 may be the unmap form,
+    U5); the call's reason is the first batch's. At most 64 ranges are
+    registered; a further one is `not kept`. The queue's slot 31 handler then
     calls `unserved`, so the answer (`E_NOTIMPL`), `GraphicsNotServed`
     and the trace line are as before. No switch: nothing the title sees
     changes.
@@ -5525,7 +5529,8 @@ compute, and drawn from what the waves exported.
     fifth word 0x..: refused: <reason>`, then for each of the first 8
     batches `batch I: 0x..: <hole of physical-page range 0x..+0x..,
     protection 0x.. | view of page 0x.. | no physical-page range>, R
-    ranges at 0x..` (U3; a view there is a remap, U5) and for each of its
+    ranges at 0x..[: refused: <reason>]` (U3; a view there is a remap,
+    U5) and for each of its
     first 16 records `range J: [w0 w1 w2]; as a page number: [y/n x3];
     as a pool page: [view of page 0x.. | not mapped | past the pool x3]`
     (U1, U2: the word that names a page is the one that resolves, the
@@ -5533,7 +5538,8 @@ compute, and drawn from what the waves exported.
     ranges must fit the gap to its neighbour); `N more ranges` and `N
     more batches` past the caps; and at calls 1, 2, 4, 8, ... `queue
     page mappings so far: calls N, batches B, ranges R, refused
-    {reason: count, ..}` (U5's volume).
+    {reason: count, ..}` (U5's volume). A call's lines print at once, so
+    calls on other threads do not interleave with them.
     Counted: `Hatch::PageMappingNotServed` once per call, whatever the
     reason: a title GPU range the GPU side never gets. Removed when step
     58b serves every call a run makes.
@@ -5545,8 +5551,10 @@ compute, and drawn from what the waves exported.
     both bounds at and past their limit, the padding ignored, the log
     caps, the totals, the hatch once a call, slot 31 still answers
     `E_NOTIMPL` and slot 32 is unchanged, the registration's checks and
-    keep-once, each lookup); each bound, the alignment and fifth-word
-    checks, both caps and the pool-end check seen failing without them.
+    keep-once and cap, a refused batch kept with its reason, each
+    lookup); each bound, the alignment and fifth-word checks, both caps,
+    the pool-end check, the registration cap and the kept refused batch
+    seen failing without them.
     The Windows map code is compiled for a Windows target only.
     Not run in the game. What a run must show: the registration line
     (U4); the first calls' batch and range lines (U1, U2, U3); whether
@@ -5559,6 +5567,6 @@ compute, and drawn from what the waves exported.
     nothing; unmap and remap through `xmem::free`; a range the CPU may
     not touch still gets a read-write host view, counted
     `Hatch::PageMappingCpuVisible`; `ANACONDA_QUEUE_PAGE_MAPPINGS_REFUSED`
-    (Compare, deleted in step 5) keeps this step's refusal. If U4 shows a
-    plain commit, a second view is impossible and the resolver needs an
-    address translation instead.
+    (Compare, deleted in step 5; to be registered in 58b) keeps this
+    step's refusal. If U4 shows a plain commit, a second view is
+    impossible and the resolver needs an address translation instead.
