@@ -716,6 +716,11 @@ pub struct Executed {
     /// buffer: no host record there, not read, past the records read, or
     /// a base in no held commit (§12.4 step 52).
     pub heap_records_not_given: u64,
+    /// Made dispatches on a wide compute entry whose stop reported an
+    /// address whose held commit was learned for their program
+    /// (`Hatch::RegionLearnedFromStop`, docs/shader-draw-form.md §12.4
+    /// step 56), reported with the next execute as `stops_reached` is.
+    pub regions_learned_from_stop: u64,
     /// The indirect mesh dispatches refused for their count (in
     /// [`Self::draws_refused`] as `MeshIndirect*`), by the pipeline reason
     /// that would refuse them next ([`mesh_pipeline`]): a second view of
@@ -837,6 +842,7 @@ impl Executed {
         self.heap_records_partly = 0;
         self.heap_record_regions = 0;
         self.heap_records_not_given = 0;
+        self.regions_learned_from_stop = 0;
         self
     }
 }
@@ -7283,6 +7289,7 @@ mod tests {
             heap_records_partly: 1,
             heap_record_regions: 3,
             heap_records_not_given: 2,
+            regions_learned_from_stop: 1,
             ..Executed::default()
         };
         executed.draws_refused.add(Unresolved::State);
@@ -7302,9 +7309,10 @@ mod tests {
                 failed.slots_in_no_commit,
                 failed.heap_records_partly,
                 failed.heap_record_regions,
-                failed.heap_records_not_given
+                failed.heap_records_not_given,
+                failed.regions_learned_from_stop
             ),
-            (0, 0, 0, 0, 0, 0, 0, 0, 0),
+            (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
             "nothing counted for work not shown to have run"
         );
         assert_eq!(failed.draws_refused.of(Unresolved::Host), 3);

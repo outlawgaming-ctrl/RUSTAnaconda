@@ -390,6 +390,62 @@ pub enum OpenedFor {
     /// The buffer of the view heap record a root constant indexes
     /// ([`heap_record_regions`]).
     HeapRecord(HeapIndex),
+    /// A held commit an earlier dispatch's stop on the program's wide
+    /// entry named ([`learned_regions`](super::learned::learned_regions),
+    /// docs/shader-draw-form.md §12.4 step 56).
+    Learned,
+}
+
+/// What [`give_commit`] did for one address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommitGiven {
+    /// A region already given holds it; that region ends here.
+    Held(u64),
+    /// The held commit there was opened and given; it ends here.
+    Opened(u64),
+    /// No held commit holds it.
+    Unheld,
+    /// A held commit holds it, but `most` regions are given.
+    Full,
+    /// A held commit holds it, but it could not be opened there.
+    NotOpened,
+}
+
+/// Gives the region at `at` to a dispatch that has `given`, at most
+/// `most` in all, unless one of `given` holds it: in a held commit
+/// (`held`), the region `open` gives there, opened for `opened_for`. A
+/// heap record's walk takes this step at each byte not given, a learned
+/// commit once at its base (docs/shader-draw-form.md §12.4 steps 52 and
+/// 56). At most one `held` lookup and one `open`.
+pub(crate) fn give_commit<R, E>(
+    given: &mut Vec<GivenRegion<R>>,
+    at: u64,
+    most: usize,
+    held: &impl Fn(u64) -> bool,
+    open: &mut impl FnMut(u64) -> Result<R, E>,
+    span: &impl Fn(&R) -> (u64, u64),
+    opened_for: OpenedFor,
+) -> CommitGiven {
+    let holder = given
+        .iter()
+        .map(|g| span(&g.region))
+        .find(|&region| region_holds(region, at, 1));
+    if let Some((base, len)) = holder {
+        return CommitGiven::Held(base + len);
+    }
+    if !held(at) {
+        return CommitGiven::Unheld;
+    }
+    if given.len() >= most {
+        return CommitGiven::Full;
+    }
+    let opened = open(at).ok().filter(|r| region_holds(span(r), at, 1));
+    let Some(region) = opened else {
+        return CommitGiven::NotOpened;
+    };
+    let (base, len) = span(&region);
+    given.push(GivenRegion { region, opened_for });
+    CommitGiven::Opened(base + len)
 }
 
 /// A memory region a dispatch's waves are given ([`dispatch_regions`]),
@@ -714,6 +770,7 @@ pub fn heap_record_regions<R: Clone, E>(
     mut open: impl FnMut(u64) -> Result<R, E>,
     span: impl Fn(&R) -> (u64, u64),
 ) -> HeapRecordsGiven<R> {
+    use CommitGiven::*;
     let (mut regions, mut wants_more) = (0, false);
     let mut ends = Vec::with_capacity(buffers.len());
     for buffer in buffers {
@@ -737,38 +794,23 @@ pub fn heap_record_regions<R: Clone, E>(
             if cursor >= end {
                 break WalkEnd::Whole;
             }
-            let holder = given
-                .iter()
-                .map(|g| span(&g.region))
-                .find(|&region| region_holds(region, cursor, 1));
-            if let Some((base, len)) = holder {
-                cursor = base + len;
-                continue;
+            let opened_for = OpenedFor::HeapRecord(buffer.index);
+            match give_commit(
+                &mut given, cursor, most, &held, &mut open, &span, opened_for,
+            ) {
+                Held(next) => cursor = next,
+                Opened(next) => {
+                    regions += 1;
+                    cursor = next;
+                }
+                Unheld if cursor == at => break WalkEnd::Unheld,
+                Unheld => break WalkEnd::Gap(cursor),
+                Full => {
+                    wants_more = true;
+                    break WalkEnd::Full(cursor);
+                }
+                NotOpened => break WalkEnd::NotOpened(cursor),
             }
-            if !held(cursor) {
-                break if cursor == at {
-                    WalkEnd::Unheld
-                } else {
-                    WalkEnd::Gap(cursor)
-                };
-            }
-            if given.len() >= most {
-                wants_more = true;
-                break WalkEnd::Full(cursor);
-            }
-            let opened = open(cursor)
-                .ok()
-                .filter(|r| region_holds(span(r), cursor, 1));
-            let Some(region) = opened else {
-                break WalkEnd::NotOpened(cursor);
-            };
-            let (base, len) = span(&region);
-            given.push(GivenRegion {
-                region,
-                opened_for: OpenedFor::HeapRecord(buffer.index),
-            });
-            regions += 1;
-            cursor = base + len;
         };
         ends.push(ended);
     }

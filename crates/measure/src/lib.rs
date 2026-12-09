@@ -447,13 +447,22 @@ pub enum Hatch {
     /// pages of one section are one allocation (step 48, option 1) or a
     /// run shows no stop through such a buffer.
     HeapRecordPartlyGiven,
+    /// A made dispatch on a wide compute entry that stopped at a load
+    /// whose buffer only its waves knew, and reported its address: the
+    /// held commit there is given to the program's later dispatches, up to
+    /// four commits a program, the oldest replaced
+    /// (docs/shader-draw-form.md §12.4 step 56). This dispatch's waves
+    /// stopped, counted `ShaderStopped`. Counted once per such dispatch
+    /// whose address was learned or replaced one. Removed when a run shows
+    /// none.
+    RegionLearnedFromStop,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 54] = [
+    pub const ALL: [Hatch; 55] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -508,6 +517,7 @@ impl Hatch {
         Hatch::SlotInNoCommitPassedOver,
         Hatch::ViewOverUncheckedBytes,
         Hatch::HeapRecordPartlyGiven,
+        Hatch::RegionLearnedFromStop,
     ];
 
     /// The hatch's position in [`Self::ALL`].

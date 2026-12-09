@@ -31,6 +31,7 @@ pub mod copy;
 pub mod dump;
 pub mod evidence;
 pub mod indirect;
+pub mod learned;
 pub mod replay;
 pub mod resolve;
 pub mod shader_view;
