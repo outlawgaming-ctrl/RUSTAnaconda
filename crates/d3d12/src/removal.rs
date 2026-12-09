@@ -91,6 +91,9 @@ impl fmt::Display for Removal {
 /// Most command lists, and most allocations of each kind, DRED's lines
 /// name one by one.
 pub const DRED_NODES_LOGGED: usize = 16;
+/// Most nodes of one DRED list copied out, under the removal's lock: a
+/// bound on the walk's time, and an end to a list that never ends.
+pub const DRED_NODES_WALKED: usize = 4_096;
 /// Operations named on each side of an unfinished list's next one.
 pub const DRED_OPS_AROUND: usize = 8;
 /// Operations a breadcrumb history keeps: a ring, the newest overwriting
@@ -173,6 +176,14 @@ pub fn breadcrumb_lines(lists: &[Breadcrumbs], name: &dyn Fn(u32) -> String) -> 
         }
     }
     out
+}
+
+/// The line saying a walk of DRED's list of `what` stopped at
+/// [`DRED_NODES_WALKED`] nodes, so the counts above it are of those only;
+/// `None` when `walked` is below it.
+pub fn cut_walk_line(what: &str, walked: usize) -> Option<String> {
+    (walked >= DRED_NODES_WALKED)
+        .then(|| format!("DRED: only the first {walked} {what} read; the counts are of those"))
 }
 
 /// `ops` in order, each run of one operation folded: "3 x A, B".
@@ -432,6 +443,16 @@ mod tests {
         assert_eq!(
             lines.last().unwrap(),
             "DRED: 1 more freed allocations not named"
+        );
+    }
+
+    /// A walk that reached its bound says so; one below it says nothing.
+    #[test]
+    fn a_walk_cut_at_its_bound_is_said() {
+        assert_eq!(cut_walk_line("command lists", DRED_NODES_WALKED - 1), None);
+        assert_eq!(
+            cut_walk_line("command lists", DRED_NODES_WALKED).unwrap(),
+            format!("DRED: only the first {DRED_NODES_WALKED} command lists read; the counts are of those")
         );
     }
 }

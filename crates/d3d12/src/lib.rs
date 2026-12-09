@@ -48,7 +48,7 @@ pub mod watch;
 pub mod gpu;
 
 #[cfg(windows)]
-pub use gpu::context::{enable_dred, Adapter, AdapterKind, GpuContext};
+pub use gpu::context::{enable_dred, enable_dred_if_asked, Adapter, AdapterKind, GpuContext};
 #[cfg(windows)]
 pub use gpu::offscreen::Offscreen;
 #[cfg(windows)]
@@ -78,6 +78,7 @@ pub fn attach(link: &Link, options: Options, hatches: Arc<HatchTally>) -> Result
 
 #[cfg(windows)]
 fn attach_d3d12(link: &Link, options: Options, hatches: Arc<HatchTally>) -> Result<(), String> {
+    enable_dred_if_asked(&options);
     match Adapter::enumerate(AdapterKind::Hardware, options.debug) {
         // A failed hand-over is counted by the link.
         Ok(adapter) => link.attach(make_presenter(adapter, options, hatches)),

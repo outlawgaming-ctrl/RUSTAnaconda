@@ -4,7 +4,8 @@
 
 use super::queue::Queue;
 use crate::removal::{
-    breadcrumb_lines, page_fault_lines, Allocation, Breadcrumbs, Removal, BREADCRUMB_RING,
+    breadcrumb_lines, cut_walk_line, page_fault_lines, Allocation, Breadcrumbs, Removal,
+    BREADCRUMB_RING, DRED_NODES_WALKED,
 };
 use std::sync::{Arc, Mutex, PoisonError};
 use windows::core::{Interface, PCWSTR};
@@ -229,6 +230,23 @@ pub fn enable_dred() -> Result<(), String> {
     Ok(())
 }
 
+/// Turns DRED on when `options` ask for it without the debug layer (whose
+/// setup turns it on already), logging whether it is on. Every maker of a
+/// device calls it first: D3D12 gives one device per adapter in a process,
+/// so a device made before it would leave the switch doing nothing.
+pub fn enable_dred_if_asked(options: &crate::Options) {
+    if !options.dred || options.debug {
+        return;
+    }
+    match enable_dred() {
+        Ok(()) => eprintln!("d3d12: DRED on, without the debug layer"),
+        Err(e) => eprintln!(
+            "d3d12: {}=1 but {e}; running without DRED",
+            crate::options::DRED_SWITCH
+        ),
+    }
+}
+
 /// Watches one device for removal and records the first one seen.
 pub struct Health {
     device: ID3D12Device,
@@ -291,18 +309,19 @@ impl Health {
             if let Ok(crumbs) = dred.GetAutoBreadcrumbsOutput() {
                 let mut lists = Vec::new();
                 let mut node: *const D3D12_AUTO_BREADCRUMB_NODE = crumbs.pHeadAutoBreadcrumbNode;
-                while let Some(n) = node.as_ref() {
+                while let Some(n) = node.as_ref().filter(|_| lists.len() < DRED_NODES_WALKED) {
                     lists.push(breadcrumbs(n));
                     node = n.pNext;
                 }
                 out.extend(breadcrumb_lines(&lists, &op_name));
+                out.extend(cut_walk_line("command lists", lists.len()));
             }
             if let Ok(fault) = dred.GetPageFaultAllocationOutput() {
-                out.extend(page_fault_lines(
-                    fault.PageFaultVA,
-                    &allocations(fault.pHeadExistingAllocationNode),
-                    &allocations(fault.pHeadRecentFreedAllocationNode),
-                ));
+                let live = allocations(fault.pHeadExistingAllocationNode);
+                let freed = allocations(fault.pHeadRecentFreedAllocationNode);
+                out.extend(page_fault_lines(fault.PageFaultVA, &live, &freed));
+                out.extend(cut_walk_line("live allocations", live.len()));
+                out.extend(cut_walk_line("freed allocations", freed.len()));
             }
         }
         out
@@ -333,13 +352,14 @@ unsafe fn breadcrumbs(n: &D3D12_AUTO_BREADCRUMB_NODE) -> Breadcrumbs {
     }
 }
 
-/// The allocations of DRED's list from `node`, in order.
+/// The allocations of DRED's list from `node`, in order, at most
+/// [`DRED_NODES_WALKED`].
 ///
 /// # Safety
 /// `node` is null or a node of the output of a live device's DRED.
 unsafe fn allocations(mut node: *const D3D12_DRED_ALLOCATION_NODE) -> Vec<Allocation> {
     let mut out = Vec::new();
-    while let Some(n) = node.as_ref() {
+    while let Some(n) = node.as_ref().filter(|_| out.len() < DRED_NODES_WALKED) {
         out.push(Allocation {
             kind: allocation_kind(n.AllocationType),
             name: wide_name(n.ObjectNameW),
