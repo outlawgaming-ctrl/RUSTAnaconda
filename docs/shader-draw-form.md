@@ -766,7 +766,7 @@ run 63, run 68, run 69, run 78, run 83, run 88 or run 92:
 | list 22 | `RSSetScissorRects(u32 count, *const RECT)` |
 | list 23 | `OMSetBlendFactor(*const [f32; 4])` |
 | list 24 | `OMSetStencilRef(u32 reference)`, read so; call site read in run 92: the title's pre-draw flush, which sends it once after each list is taken and again when its value changes, and reads no result; served with no command for 0 only, every logged value and the reference a host list starts with; any other value stays unserved and marks the list (first-draw PR N) |
-| list 25 | `SetPipelineState(pipeline object)` |
+| list 25 | `SetPipelineState(pipeline object)`; a bind that cannot be served (no description number, or no pipeline object) stays unserved and records the unbind, and since §12.4 step 57 it does not mark the list: a bind does no work and writes no buffer, and the recorded unbind already refuses every later draw for no pipeline and every later dispatch as undescribed. With recording off nothing is recorded and the call marks as before |
 | list 32 | `SetDescriptorHeaps(u32 count, *const *heap)` (PC slot 28); call site read in run 68 |
 | list 33 | `SetComputeRootSignature(root signature object)` (PC slot 29); call site read in run 68 |
 | list 34 | `SetGraphicsRootSignature(root signature object)` (PC slot 30); call site read in run 68 |
@@ -782,7 +782,7 @@ run 63, run 68, run 69, run 78, run 83, run 88 or run 92:
 | list 71 | a value write, `(u64 address, u32 value, u32 0, stack dword 0)`; call site read in run 88: one vtable call site, the value zero-extended from a 32-bit register, the third register zeroed whole, only the low dword of the stack word written, and the result not read; 10 logged calls from four frames agree; served for that form only, the address not null, 4-aligned and in committed memory writable as it stands (not code, read-only data or a guard page; checked again at the write, which never lifts a protection); recorded as `Command::WriteValue`, which binds nothing and is not work; the queue's execute writes the 32-bit value on the CPU after the GPU takes the lists, in list order and call order, so a signal queued after the execute sees it (a shortcut: the write lands at submission, not when the host GPU reaches it, as `queue_signal` completes its fence at once); every write counts `Hatch::GraphicsNotServed` once: one made, since its effect is a reading no run has shown and it lands early; one that cannot be made; and one in a list reset before any execute took it; PC candidate `WriteBufferImmediate` (PC slot 66) by meaning, not by slot; that the CPU reads these values is not proven |
 | list 75 | a console-only bit of the bound pipeline, `(u32 bit)`; call site read in run 92: the title's pre-draw flush, which sends it once after each list is taken and again when its value changes, and reads no result; served with no command for 0 only, every logged value; 1 stays unserved and marks the list (first-draw PR N) |
 | list 126 | three console-only state bytes, `(u32 byte, *const {u32, u32})`; call site read in run 92: the title's pre-draw flush, which sends it once after each list is taken and again when its value changes, and reads no result; served with no command when all three are 0, every logged value and the value the title's list reset stores; any other value, or a struct the host cannot read, stays unserved and marks the list (first-draw PR N) |
-| list 142 | a console-only 64-bit mask, `(u64 mask)`, perhaps a sample or coverage mask; call site read in run 92: the title's pre-draw flush, which sends it once after each list is taken and again when its value changes, and reads no result; served with no command for all ones only, every logged value, which masks nothing as a host pipeline's own sample mask does; any other mask stays unserved and marks the list (first-draw PR N) |
+| list 142 | a console-only 64-bit mask, `(u64 mask)`, perhaps a sample or coverage mask; call site read in run 92: the title's pre-draw flush, which sends it once after each list is taken and again when its value changes, and reads no result; served with no command for all ones only, every logged value, which masks nothing as a host pipeline's own sample mask does; any other mask stayed unserved and marked the list (first-draw PR N). Since §12.4 step 57 every value is recorded as `Command::SampleMask`, a state that does no work and marks nothing; replay refuses a draw or mesh dispatch while the mask is not all ones (`Refusal::SampleMask`, `Unresolved::State`, kind "sample mask"), not a clear or a dispatch, and a list starts all ones. The draws' line by state kind names the first four distinct masks that are not all ones the replayed lists set, kept once per replayed mask command |
 | list 146 | `Barrier(u32 group count, *const D3D12_BARRIER_GROUP)`, console only (the PC list ends at slot 85); call site read in run 68 and run 78 (registers): `(u32 group count, *const group)`, no other argument; run 86 logged 22 calls from four frames, each with one group, 21 of type 1 (texture) with one or two 64-byte records and one of type 2 (buffer); **record shape at the call site: read in run 88**: two twin flush functions call it, each passing the group count and the group array and nothing else; neither tests the result, and the caller skips a count of 0; the count is 1 in all 22 logged calls; 21 groups are of type 1 (texture) with 1 or 2 records at a stride of 0x40, one is of type 2 (buffer) with 8 records at a stride of 0x28, and none is of type 0 (global: the title writes no such group); every texture record has flags 0 and the all-subresources range; layout 0x1f appears only on the frame target, with sync NONE and access NO_ACCESS on its side, and reads as a present-like layout (an inference); of the 9 resources, 6 are marked as host-made and 3 are unproven; the flush clears the count but not the array, so the host reads only the counted groups; it is served only behind `ANACONDA_DRAW_REPLAY` and not yet merged; served form: 1 group of type 1, 1 to 16 records of 64 bytes (the PC `D3D12_TEXTURE_BARRIER`, its offsets asserted against the SDK at build time), copied at the call, each with flags 0, the full subresource range and a resource object the host made; recorded as `Command::Barrier`, which binds nothing and is not work; replay applies each record in command order, after a mark too, as a legacy barrier on the host resource the resolver names (`Resolve::resource`): a transition for layouts 2, 3, 4 and 6 (render target, unordered access, depth write, shader resource), and 3 to 3 as an unordered access barrier; sync and access are not translated, as a legacy barrier is a full sync; every other layout (`Unresolved::Layout`, layout 0x1f among them), a resource the host names none for (`Unresolved::Resource`), a host failure, or a reset before any execute took the record counts `Hatch::BarrierNotApplied` once per record; a refused record leaves its resource out of step across lists and executes (`Stale`): later records on it are refused until the title's layout returns to the host's, and every draw and clear with a target on an out-of-step resource is refused (`Unresolved::Barrier`), counted `Hatch::DrawDropped` for draws; an unserved 146 call also records `Command::LostBarrier`, which puts every resource out of step for the run; a record on part of its resource's subresources (27 of the 35 records run 96 logged in frame 900, most of them one subresource) is recorded as read and refused in replay as `Unresolved::Range`, which leaves only that resource out of step, as the host keeps one state for each resource (first-draw PR R); a buffer group (type 2) whose 1 to 16 records of 0x28 bytes (the PC `D3D12_BUFFER_BARRIER`) each name a host resource object is recorded as `Command::BufferBarrier` and applied as nothing, as the host keeps no state for title buffers, counted `Hatch::BufferBarrierSkipped` once per record (run 143: one unserved buffer group at frame 300 put every resource out of step and refused 11,235 draws); a record from layout undefined (0xffffffff; run 153 logged it with the discard flag, 1, the only other flag taken) moves the host texture from the state the resolver holds it in (`HostBarrier::Discard`) and brings an out-of-step resource back in step; layouts 5, 7 and 8 map to depth read, copy source and copy dest; a texture group holds up to 32 records (run 153 logged 31); a call holds 1 to 4 groups (run 157 logged a buffer group then a texture group in one call), each texture group recorded as its own `Command::Barrier`; global groups and every other form stay unserved and mark the list; layout 0x1f stays refused and counted until a later PR |
 | queue 35 | the console's execute, `(u32 count, *const *list, u64 frame token, u32 flags)`, the flags a dword on the stack; both call sites read (run 63 and run 78) and both logged; served for the form of the site that submits a frame's lists only: its flags, 1 to 256 lists made here, none twice, and a frame token device method 80 handed out; the other site's form (other flags, a list no served method records) stays unserved |
 | device 18 | `CreateShaderResourceView(resource, *const D3D12_SHADER_RESOURCE_VIEW_DESC, CPU handle by value)`, the PC slot, no stack argument; run 132 logged 256 calls, all with the same callers (the call site's code is not read), each handle a 32-byte slot of the title's shader-visible heap; the title copies the descriptor into its root tables itself, so a pixel shader loads the slot's eight dwords as its T#; served for the one form shown on a host-made render target only: a 2D texture view (dimension 4), mapping 0x1688 (the default), most detailed mip 0, one level, plane 0, min LOD clamp 0.0 and the union's last two dwords zero; a `MipLevels` of -1 (all levels) is refused, as no logged call passes it; checks: a resource the host made over title memory by `CreateResourceAtAddress` (a committed resource, in host memory, is refused), its address (`Resource.address`) not 0, a 2D texture of one sample, one slice and one level, the view's format in the T# format table with the resource's format its own or its typeless family's (R8G8B8A8_UNORM, also over R8G8B8A8_TYPELESS, as `GFX10_FORMAT_8_8_8_8_UNORM`, Mesa's value), a T# that holds the view unchanged (base 256-aligned below 2^48, width and height at most 16384), and the 32 bytes at the handle readable and writable; the host writes a real gfx10.3 T# (`anaconda_memory::list::shader_view`, encoded by `anaconda_wave::image::Texture::words`): base the resource's address, width and height, levels 0 to 0, DST_SEL xyzw, type 2D, `RESOURCE_LEVEL` 1 and `SW_MODE` linear, since the texels live in the host's own texture and a resolver finds it by the base address; every other form (buffer views, other dimensions, null resources and other formats among them) stays unserved; each view made counts `Hatch::GraphicsNotServed` until a resolver makes a host view from the T#, and is logged as device 20's |
@@ -824,7 +824,7 @@ still not served until its call site is read (§9.2 item 1). From slot 32 to
 | list 22 | `RSSetScissorRects` | **settled by run 62**: `(u32 count, *const RECT)` | Served; call site read in run 63. |
 | list 23 | `OMSetBlendFactor` | **settled by run 62**: `(*const [f32; 4])` | Served; call site read in run 63. |
 | list 24 | `OMSetStencilRef` | weak (the logged value fits any method); run 62 still saw only one value; run 68 read the call site: one u32 from title state, not proven, its layout is not known; run 92 read it as the pre-draw flush's stencil state, 0 in every logged call | Served for 0 (first-draw PR N). A nonzero call, or the console packet it stands in for. |
-| list 25 | `SetPipelineState` | **settled by run 62**: `(pipeline object)` | Served; call site read in run 63. Whether run 42's inline pipeline bytes repeat this bind. Run 88 read the call site that binds a compute pipeline (2 logged calls of that form among the method's 15): the pipeline object now records that the description form (compute only) made it, so that bind is served as a graphics unbind and no longer marks the list (`ComputePipeline` with its program's number since §12.4 step 7, `NoPipeline` when its code was not read); a later draw is refused for no pipeline, and the dispatch after it stays refused as compute. A stream pipeline with no description number stays unserved. |
+| list 25 | `SetPipelineState` | **settled by run 62**: `(pipeline object)` | Served; call site read in run 63. Whether run 42's inline pipeline bytes repeat this bind. Run 88 read the call site that binds a compute pipeline (2 logged calls of that form among the method's 15): the pipeline object now records that the description form (compute only) made it, so that bind is served as a graphics unbind and no longer marks the list (`ComputePipeline` with its program's number since §12.4 step 7, `NoPipeline` when its code was not read); a later draw is refused for no pipeline, and the dispatch after it stays refused as compute. A stream pipeline with no description number stays unserved; since §12.4 step 57 its recorded unbind leaves the list unmarked. |
 | list 32 | PC 28 `SetDescriptorHeaps` | **settled by run 62**: `(u32 count, *const *heap)`; **proven by run 68 call site** | Served. |
 | list 33 | PC 29 `SetComputeRootSignature` | **settled by run 62**: `(root signature object)`; **proven by run 68 call site** | Served. No dispatch is served, so nothing reads it yet. |
 | list 34 | PC 30 `SetGraphicsRootSignature` | **settled by run 62**: `(root signature object)`; **proven by run 68 call site** | Served. |
@@ -946,7 +946,8 @@ and no list field set, so no command copies fields.
   served as this unbind; one whose code was read is served as
   `ComputePipeline`, §12.4 step 7; a mesh pipeline is served as
   `MeshPipeline`, §12), and the
-  fold unbinds, so no draw after it uses the pipeline bound before.
+  fold unbinds, so no draw after it uses the pipeline bound before. The
+  recorded unbind does not mark the list (§12.4 step 57).
   `draw_refusal` names why a draw cannot be made: no pipeline, no graphics
   root signature, no targets, a start vertex other than 0, more than one
   instance or a start instance other than 0 (§4), or pipeline state the
@@ -1047,10 +1048,18 @@ method is proven.
   state out of step with the title's for later lists. A record whose
   layouts have no host state is refused (`Unresolved::Layout`). A refused
   record that changes the layout leaves its resource out of step with the
-  title's; the replayer keeps that (`Stale`) across lists and executes.
-  Every later record on an out-of-step resource is refused
-  (`Unresolved::Barrier`) without reaching the host, until one moves the
-  title's resource back to the layout the host's was left in, and every
+  title's; the replayer keeps that (`Stale`) across lists and executes,
+  with the before layout of the first refused record (a later refused
+  record, one from undefined included, does not change it). A later
+  record that moves the title's resource back to the layout the host's
+  was left in brings it back in step without reaching the host. Since
+  §12.4 step 57 a later whole record whose after layout has a host state
+  is handed to the host as `HostBarrier::Discard { after }`: from the
+  state the host holds the resource in, so the resource is back in step
+  once the host applies it (counted `Hatch::BarrierFromHostState`); a
+  host refusal leaves it out of step. Any other later record on an
+  out-of-step resource (part of it, or an after layout with no host state)
+  is refused (`Unresolved::Barrier`) without reaching the host, and every
   draw and clear that decodes whole with a render or depth target on an
   out-of-step resource is refused (`Unresolved::Barrier`). A draw reads
   its other resources from title memory, not from host textures, so their
@@ -1063,7 +1072,8 @@ method is proven.
   resource out of step for the rest of the run. A reset drops only records
   no execute took, which the title never ran either, so it leaves nothing
   out of step. `Executed` counts barriers made and refused, and the queue
-  counts each refused record `Hatch::BarrierNotApplied`.
+  counts each refused record `Hatch::BarrierNotApplied` and each record
+  applied from the host's state `Hatch::BarrierFromHostState`.
 - What a recording cannot name yet comes from a resolver (`Resolve`): the
   host pipeline for a description number, the host view
   behind a title handle, the four buffers of the draw root signature, and
@@ -1239,6 +1249,11 @@ method is proven.
   `DrawDropped`, `PipelineMissing`, `ShaderStopped`, `ShaderApproximate`,
   `PresentFallback`. Draws that waited for a compile are a plain number in
   the run summary, because nothing is skipped.
+- `BarrierFromHostState` (§12.4 step 57): a whole barrier record on an
+  out-of-step resource applied from the host's state to its after state,
+  counted once per record applied. The host's contents are the ones its
+  own barriers kept. No switch: the old rule only refused more. Removed
+  when no resource is left out of step.
 - New `ANACONDA_DRAW_RESOLVE`: `Kind::Hatch { delete_in_step: 4 }` (design §5 step 4: no dropped draws),
   comma-separated description numbers, empty by default, and refused
   without `ANACONDA_DRAW_REPLAY=1`. It turns on `DrawResolver` (§9.6) for those
@@ -5379,3 +5394,93 @@ compute, and drawn from what the waves exported.
     as waves run on to the next stop; wide jobs first delay the rest;
     a learned commit never needed holds a slot until replaced (watch
     `HeapRecordPartlyGiven` and widened programs' stops for a rise).
+57. Built, three list refusals removed: a pipeline bind that cannot be
+    described, a barrier record on an out-of-step resource, and a
+    sample mask that is not all ones no longer refuse the mesh draws
+    after them as `Marked` or `Barrier`. A mark also staled every
+    buffer open across it, which refused mesh dispatches as
+    `MeshIndirectStale`.
+    (a) A slot 25 call whose pipeline has no description (or is no
+    pipeline object) already recorded `Command::NoPipeline`; it no
+    longer marks its list (`list::records_its_unset`: slot 25 and the
+    last recorded command is that unbind). A bind does no work and
+    writes no buffer. The answer stays `E_NOTIMPL`, the call stays
+    `GraphicsNotServed` and its late "not served" line is unchanged;
+    draws after it are refused `State` ("no pipeline") and dispatches
+    as undescribed, as before the mark. Recording off records no
+    unbind, so that call still marks. The other slot whose handler
+    pushes an unset (20) is unchanged: no evidence asks for it.
+    (b) A whole barrier record on an out-of-step resource whose after
+    layout has a host state is handed to the host as
+    `HostBarrier::Discard { after }`, which the d3d12 replayer serves
+    from the state it tracks for the texture; applied, the resource is
+    back in step, counted `Hatch::BarrierFromHostState`
+    (`Executed::barriers_from_host_state`); refused by the host, it
+    stays out of step. The hatch counts records, not the draws after
+    them: those sample host contents that may lack the title's writes
+    made while the resource was out of step, such as compute writes in
+    unordered access. A partial record, or one to a layout with no
+    host state, is refused `Barrier` unasked as before; a record back
+    to the layout the host holds is still taken unasked. A refused
+    record from undefined no longer replaces the layout first left.
+    Read for it: a made host texture always has a noted state, so the
+    `Discard` arm cannot fail after `resource` noted the new one.
+    (c) Slot 142 records every value as `Command::SampleMask(u64)`, a
+    state that marks nothing; a list starts all ones. A draw, indexed
+    draw or mesh dispatch under a mask that is not all ones is refused
+    `State`, kind "sample mask" (`Refusal::SampleMask`); clears and
+    dispatches are not. The draws' line by state kind names the first
+    four distinct masks that are not all ones the replayed lists set,
+    kept once per replayed mask command, so no draw takes a lock. On
+    the title's record thread the call pushes one command, as every
+    served state method does, in place of the unserved path.
+    No switch for any of the three: the old paths only refused more.
+    Proof: unit tested headless (each refusal gone, the draws after it
+    refused for their own reason or made, no buffer staled, the
+    host-state record applied, refused and left alone, the first layout
+    kept; each guard seen failing without it). The d3d12 code is
+    compiled for a Windows target only. Not run in the game. What a run
+    must show: in "draws refused so far", Marked by list slot without
+    slots 25 and 142; "no pipeline" and "sample mask" in State by kind
+    (the work moved, not lost); `Barrier` lower in the mesh lines and
+    in "barrier records refused so far", below the partial records
+    alone, as a whole record into unordered access on an out-of-step
+    resource now reaches the host and is refused there, so `Resource`
+    rises in that line; `BarrierNotApplied` lower,
+    `BarrierFromHostState` above 0, `BufferBarrierSkipped` unchanged;
+    no D3D12 error at list close; MeshIndirectStale lower by an amount
+    the tallies cannot predict. Mesh draws made may still be 0: the
+    draws move on to `Memory`.
+58. Built, the evidence the next run must print. (a) A draw refused
+    `Memory` because no held commit holds its memory address logs once
+    a description (`Said::NoRegion`): the root parameter whose view gave
+    the address, or the fetched vertex buffer, the address, and null,
+    committed title memory in no graphics commit, or not committed
+    (`said::no_region_line`). The "table shadowed" line is keyed
+    `Said::TableShadowed`, not a string built at every refusal.
+    (b) `MARKED_MESH` counts marked direct and indirect mesh dispatches
+    by the mark's slot; the two mesh totals lines print their split.
+    (c) An out-of-step resource keeps its first refused record's reason
+    and after layout, and the "out of step" line names them
+    (`Stale::left_lines`). No switch, no hatch: nothing new is skipped.
+    Proof: the line texts and the counts unit tested headless; the
+    resolver branch compiled for a Windows target only. Not run in the
+    game. What a run must show: one `memory: no held commit holds`
+    line a refused description; the mesh lines' `Marked by list slot`;
+    each "out of step" line with `a record to layout ... refused`.
+59. Built, wanted mesh pipelines finished at the execute. A wanted
+    pipeline (§12.4 step 51) was made only when a dispatch reached
+    `Resolve::pipeline`; one refused `Marked`, `MeshIndirectStale` or
+    `Barrier` never asks. `DrawPipelines::finish_wanted`, called once
+    an execute where step 56 logs the learned totals, finishes at most
+    one wanted description whose jobs are over through `described` (no
+    second make path): at most one graphics create an execute, at most
+    eight descriptions looked at, rotating (`compile_queue::next_ready`).
+    Nothing on the title thread, nothing per dispatch. No switch, no
+    hatch: the same pipeline is made sooner. Proof: `next_ready` unit
+    tested headless (the take, the drop, the cap and the rotation, seen
+    failing without the move to the back); a WARP test (made with no
+    draw asking, then found without waiting) compiled for Windows but
+    not run here. Not run in the game. What a run must show: `wanted
+    mesh pipeline made` lines with no dispatch of the description, and
+    `waiting` in the wanted counts near the real compile backlog.

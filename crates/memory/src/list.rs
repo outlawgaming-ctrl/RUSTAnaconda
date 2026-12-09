@@ -108,6 +108,10 @@ pub const MESH_ARGUMENT_BYTES: u64 = 12;
 /// The largest stencil reference: a stencil plane holds 8 bits.
 pub const STENCIL_REF_MAX: u32 = 0xff;
 
+/// The sample mask that masks no sample: a new list's, and a host
+/// pipeline's own.
+pub const SAMPLE_MASK_ALL: u64 = u64::MAX;
+
 /// The most parameters a root signature holds: D3D12 caps it at 64 dwords
 /// and each parameter costs at least one.
 pub const ROOT_PARAMETERS_MAX: u32 = 64;
@@ -596,6 +600,10 @@ pub enum Command {
     /// Slot 70, `OMSetDepthBounds(f32 min, f32 max)`: the bounds' bits,
     /// each in [0, 1], the least first.
     DepthBounds([u32; 2]),
+    /// Slot 142, a console-only 64-bit sample mask, any value
+    /// (docs/shader-draw-form.md §12.4 step 57). All ones masks no sample;
+    /// replay refuses a draw under any other ([`Refusal::SampleMask`]).
+    SampleMask(u64),
     /// Slot 25, `SetPipelineState(pipeline object)`.
     Pipeline(Pipeline),
     /// Slot 25 called with a pipeline the recording cannot describe: a
@@ -1094,6 +1102,10 @@ pub struct Bound {
     /// The depth bounds slot 70 set, as bits: `None`, a new D3D12 list's
     /// 0 to 1, until they are set.
     pub depth_bounds: Option<[u32; 2]>,
+    /// The sample mask slot 142 set, when it is not all ones: `None`, all
+    /// ones, until one is set. Only draws are refused under it: clears and
+    /// dispatches rasterize no samples.
+    pub sample_mask: Option<u64>,
 }
 
 impl Bound {
@@ -1120,6 +1132,9 @@ impl Bound {
             Command::BlendFactor(span) => self.blend_factor = Some(span),
             Command::StencilRef(value) => self.stencil_ref = value,
             Command::DepthBounds(bounds) => self.depth_bounds = Some(bounds),
+            Command::SampleMask(mask) => {
+                self.sample_mask = (mask != SAMPLE_MASK_ALL).then_some(mask)
+            }
             // A pipeline is graphics or compute, so a bind of one kind
             // unbinds the other.
             Command::Pipeline(pipeline) => {
@@ -1261,11 +1276,15 @@ pub enum Refusal {
     /// but names no depth format ([`Pipeline::depth_unnamed`]): the host
     /// pipeline does not test it, where the console may.
     DepthTargetUnnamed,
+    /// A sample mask that is not all ones ([`Command::SampleMask`]): the
+    /// host pipeline masks no sample, and what the console's bits mask is
+    /// not read.
+    SampleMask(u64),
 }
 
 impl Refusal {
     /// How many kinds of refusal there are, payloads aside.
-    pub const KINDS: usize = 7;
+    pub const KINDS: usize = 8;
 
     /// This refusal's kind, payload aside, below [`Refusal::KINDS`].
     pub fn kind(&self) -> usize {
@@ -1277,6 +1296,7 @@ impl Refusal {
             Refusal::BaseVertex(_) => 4,
             Refusal::StartInstance(_) => 5,
             Refusal::DepthTargetUnnamed => 6,
+            Refusal::SampleMask(_) => 7,
         }
     }
 
@@ -1289,6 +1309,7 @@ impl Refusal {
         "base vertex",
         "start instance",
         "depth target unnamed",
+        "sample mask",
     ];
 }
 
@@ -1306,6 +1327,7 @@ impl fmt::Display for Refusal {
             Refusal::DepthTargetUnnamed => {
                 write!(f, "a depth target under a pipeline naming no depth format")
             }
+            Refusal::SampleMask(mask) => write!(f, "sample mask {mask:#x}, not all ones"),
         }
     }
 }
@@ -1330,7 +1352,7 @@ pub fn draw_refusal(bound: &Bound, start_instance: u32) -> Option<Refusal> {
     } else if start_instance != 0 {
         Some(Refusal::StartInstance(start_instance))
     } else {
-        None
+        bound.sample_mask.map(Refusal::SampleMask)
     }
 }
 
@@ -1536,6 +1558,11 @@ mod tests {
         r.push(Command::StencilRef(0xff));
         assert_eq!(Bound::fold(r.commands()).stencil_ref, 0xff);
         assert_eq!(bound.depth_bounds, None, "a new list's");
+        assert_eq!(bound.sample_mask, None, "a new list's: all ones");
+        r.push(Command::SampleMask(0xffff));
+        assert_eq!(Bound::fold(r.commands()).sample_mask, Some(0xffff));
+        r.push(Command::SampleMask(SAMPLE_MASK_ALL));
+        assert_eq!(Bound::fold(r.commands()).sample_mask, None);
         r.push(Command::DepthBounds([0, 0x3f80_0000]));
         assert_eq!(
             Bound::fold(r.commands()).depth_bounds,

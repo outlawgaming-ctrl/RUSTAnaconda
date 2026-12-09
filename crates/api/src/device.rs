@@ -430,7 +430,7 @@ fn not_served(
     if kind == LIST_KIND && is_kind(this as *const c_void, LIST_KIND) {
         if list::unmarked(n) {
             with_run(|r| r.hatches.add(Hatch::ListCallUnmarked));
-        } else {
+        } else if !list::records_its_unset(this as *const list::List, n) {
             list::mark(this as *const list::List, n);
         }
     }

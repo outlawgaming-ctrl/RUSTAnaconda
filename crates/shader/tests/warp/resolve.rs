@@ -1216,6 +1216,41 @@ fn a_mesh_pipeline_raised_while_it_compiles_is_counted_wanted_until_made() {
     }
 }
 
+/// What this proves (§12.4 step 59): a wanted mesh pipeline whose
+/// entries' jobs are over is made by `finish_wanted`, with no draw asking
+/// for it, and counted made; a draw then finds it made without waiting.
+/// While its jobs run, a call finishes nothing or finds it not ready. On
+/// WARP.
+#[test]
+fn a_wanted_mesh_pipeline_is_finished_with_no_draw_asking() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let described = mesh_described();
+    let none = HashSet::new();
+    let mut draws = DrawPipelines::new(gpu.device().clone());
+    draws.compile_aside();
+    assert_eq!(draws.finish_wanted(&described), None, "nothing wanted");
+    draws.urgent_described(MESH, Tier::MeshRefused, &described);
+    let made = |draws: &DrawPipelines| draws.counts(&none, &none).wanted_made.count;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while made(&draws) == 0 && std::time::Instant::now() < until {
+        // Finishes only MESH, and only once its jobs are over.
+        let finished = draws.finish_wanted(&described);
+        assert!(matches!(finished, None | Some(MESH)), "{finished:?}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(made(&draws), 1, "made with no draw asking");
+    assert_eq!(draws.counts(&none, &none).wanted_waiting, 0);
+    assert_eq!(draws.finish_wanted(&described), None, "no longer wanted");
+    let found = draws.described(MESH, &described);
+    let Ok(pipeline) = found else {
+        panic!("mesh pipeline not found: {:?}", found.err());
+    };
+    assert!(!pipeline.waited, "made before the draw");
+}
+
 /// What this proves (§12.4 step 55): with its vertex and pixel entries
 /// compiled already, a mesh description is refused as compiling while
 /// its waves' job runs, and once a draw finds that job over it is made

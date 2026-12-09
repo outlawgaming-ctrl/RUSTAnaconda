@@ -128,8 +128,8 @@
 
 use super::barrier::TEXTURE_BARRIER_BYTES;
 use super::barrier::{
-    host_barrier, BufferEntry, HostBarrier, TextureBarrier, BUFFER_ENTRY_BYTES, LAYOUT_UNDEFINED,
-    TEXTURE_BARRIERS_MAX,
+    host_barrier, layout_state, BufferEntry, HostBarrier, TextureBarrier, BUFFER_ENTRY_BYTES,
+    LAYOUT_UNDEFINED, TEXTURE_BARRIERS_MAX,
 };
 use super::indirect::{
     Argument, Freshness, StaledBy, Staler, ViewWrite, Writer, Writes, Written, WrittenCounts,
@@ -140,14 +140,15 @@ use super::{
     draw_refusal, indexed_draw_refusal, u32_at, Bound, Command, ComputeForm, IndexBuffer, MeshGap,
     Pipeline, PlanChanged, ProgramWrites, Recording, Refusal, RootView, Span, Topology,
     VertexBuffer, BLEND_FACTOR_BYTES, CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, RECT_BYTES,
-    RENDER_TARGETS_MAX, ROOT_CONSTANTS_MAX, ROOT_CONSTANT_BYTES, VIEWPORTS_MAX, VIEWPORT_BYTES,
-    WORD_BYTES,
+    RENDER_TARGETS_MAX, ROOT_CONSTANTS_MAX, ROOT_CONSTANT_BYTES, SAMPLE_MASK_ALL, VIEWPORTS_MAX,
+    VIEWPORT_BYTES, WORD_BYTES,
 };
 use anaconda_pipeline::launch::WRITE_SLOT_TABLES;
 use anaconda_pipeline::{TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 /// The lowest viewport origin D3D12 takes (`D3D12_VIEWPORT_BOUNDS_MIN`).
 pub const VIEWPORT_BOUNDS_MIN: i32 = -32768;
@@ -459,6 +460,13 @@ pub static MARKED_REFUSED: [AtomicU64; MARKED_SLOTS] = [const { AtomicU64::new(0
 pub static MARKED_DISPATCHES: [AtomicU64; MARKED_SLOTS] =
     [const { AtomicU64::new(0) }; MARKED_SLOTS];
 
+/// Mesh dispatches refused as [`Unresolved::Marked`] in this process, by
+/// the list slot of the mark, as [`MARKED_REFUSED`] counts every draw:
+/// direct ones first, then indirect ones (docs/shader-draw-form.md §12.4
+/// step 58).
+pub static MARKED_MESH: [[AtomicU64; MARKED_SLOTS]; 2] =
+    [const { [const { AtomicU64::new(0) }; MARKED_SLOTS] }; 2];
+
 /// Mesh draws refused as [`Unresolved::MeshIndirectStale`] in this
 /// process, by the kind of the work that first left their argument's
 /// buffer stale since it was last opened ([`StaledBy::kind`]; the last
@@ -510,6 +518,42 @@ pub fn mesh_stale_said(counts: &[AtomicU64; StaledBy::KINDS + 1]) -> String {
 /// past the last entry counts in the last.
 fn count_marked(counts: &[AtomicU64; MARKED_SLOTS], slot: usize) {
     counts[slot.min(MARKED_SLOTS - 1)].fetch_add(1, Ordering::Relaxed);
+}
+
+/// How many distinct sample masks [`SAMPLE_MASKS_SET`] keeps.
+pub const SAMPLE_MASKS_KEPT: usize = 4;
+
+/// The first [`SAMPLE_MASKS_KEPT`] distinct sample masks that are not all
+/// ones replayed lists set in this process: what the console's mask was
+/// set to while draws under it were refused ([`Refusal::SampleMask`]), for
+/// the replayer to log. Kept once per replayed mask command, not per
+/// refused draw, so no draw takes its lock.
+pub static SAMPLE_MASKS_SET: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// The distinct sample masks [`SAMPLE_MASKS_SET`] kept, for the
+/// replayer's line of draws refused by kind, or `None` while it holds none.
+pub fn sample_masks_said() -> Option<String> {
+    let kept = SAMPLE_MASKS_SET
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    masks_said(&kept)
+}
+
+/// `masks` in hex, after what they are, or `None` for none.
+fn masks_said(masks: &[u64]) -> Option<String> {
+    let masks: Vec<_> = masks.iter().map(|m| format!("{m:#x}")).collect();
+    (!masks.is_empty()).then(|| format!("sample masks set {}", masks.join(" ")))
+}
+
+/// Keeps `mask`, a replayed sample mask that is not all ones, in
+/// [`SAMPLE_MASKS_SET`] while it has room and does not hold it.
+fn keep_sample_mask(mask: u64) {
+    let mut kept = SAMPLE_MASKS_SET
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if kept.len() < SAMPLE_MASKS_KEPT && !kept.contains(&mask) {
+        kept.push(mask);
+    }
 }
 
 /// [`Unresolved::State`], counting `why` in [`STATE_REFUSED`].
@@ -614,6 +658,11 @@ pub struct Executed {
     pub barriers_made: u64,
     /// Barrier records not applied, by reason.
     pub barriers_refused: Tally,
+    /// Barrier records of [`Self::barriers_made`] applied from the state
+    /// the host holds their out-of-step resource in, not the title's
+    /// before (`Hatch::BarrierFromHostState`, docs/shader-draw-form.md
+    /// §12.4 step 57).
+    pub barriers_from_host_state: u64,
     /// Made draws whose launch SGPRs are filled in part by assumption: the
     /// primitive mask's SGPR (`Hatch::ShaderApproximate`, §9.9 step 8).
     pub draws_approximate: u64,
@@ -827,6 +876,7 @@ impl Executed {
         self.draws_waited = 0;
         self.clears_made = 0;
         self.barriers_made = 0;
+        self.barriers_from_host_state = 0;
         self.draws_approximate = 0;
         self.draws_fetch_assumed = 0;
         self.draws_interpolation_assumed = 0;
@@ -1026,9 +1076,8 @@ pub struct DepthStencilClear {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Stale {
     /// Each out-of-step resource, by the title's object, with the layout the
-    /// host resource was left in: the before-layout of its first refused
-    /// record.
-    left: BTreeMap<u64, u32>,
+    /// host resource was left in and why.
+    left: BTreeMap<u64, Left>,
     /// A barrier on resources replay cannot name was not applied, so no
     /// resource is known to be in step for the rest of the run.
     lost: bool,
@@ -1036,6 +1085,18 @@ pub struct Stale {
     /// which a refused dispatch left stale: whether an indirect argument's
     /// bytes may be read (compute replay plan §3.3).
     buffers: Written,
+}
+
+/// Where a refused barrier record left an out-of-step resource, and why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Left {
+    /// The layout the host resource was left in: the before-layout of its
+    /// first refused record.
+    layout: u32,
+    /// Why that record was refused.
+    why: Unresolved,
+    /// That record's after-layout.
+    after: u32,
 }
 
 impl Stale {
@@ -1069,7 +1130,19 @@ impl Stale {
     /// Each out-of-step resource, by the title's object, with the layout
     /// its host resource was left in.
     pub fn left(&self) -> impl Iterator<Item = (u64, u32)> + '_ {
-        self.left.iter().map(|(&r, &l)| (r, l))
+        self.left.iter().map(|(&r, l)| (r, l.layout))
+    }
+
+    /// A line for each out-of-step resource: the layout its host texture
+    /// was left in, and why and to which layout the record that left it
+    /// there was refused (docs/shader-draw-form.md §12.4 step 58).
+    pub fn left_lines(&self) -> impl Iterator<Item = String> + '_ {
+        self.left.iter().map(|(r, l)| {
+            format!(
+                "resource {r:#x} out of step, its host texture left in layout {:#x}: a record to layout {:#x} refused {:?}",
+                l.layout, l.after, l.why
+            )
+        })
     }
 
     /// The host has read the stops of the dispatches it made since it last
@@ -1743,6 +1816,7 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                     executed.draws_refused.add(Unresolved::Marked);
                     let indirect = matches!(command, Command::DispatchMeshIndirect { .. });
                     if indirect || matches!(command, Command::DispatchMesh { .. }) {
+                        count_marked(&MARKED_MESH[usize::from(indirect)], mark.unwrap_or(0));
                         executed.mesh_refused(indirect).add(Unresolved::Marked)
                     }
                 }
@@ -1922,6 +1996,7 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                     stale.lost = true;
                     stale.buffers.lose();
                 }
+                Command::SampleMask(mask) if mask != SAMPLE_MASK_ALL => keep_sample_mask(mask),
                 _ => {}
             }
             if matches!(
@@ -2374,15 +2449,34 @@ fn apply_barriers(
     };
     for record in records {
         match apply_barrier(record, host, stale) {
-            Ok(()) => executed.barriers_made += 1,
+            Ok(applied) => {
+                executed.barriers_made += 1;
+                if applied == Applied::FromHostState {
+                    executed.barriers_from_host_state += 1;
+                }
+            }
             Err(why) => executed.barriers_refused.add(why),
         }
     }
 }
 
-/// Applies one record on `host` when its resource is in step, and keeps
-/// `stale` up to date.
-fn apply_barrier(record: &[u8], host: &mut dyn Host, stale: &mut Stale) -> Result<(), Unresolved> {
+/// How a barrier record reached the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Applied {
+    /// As the title recorded it.
+    AsRecorded,
+    /// From the state the host holds its out-of-step resource in
+    /// (`Hatch::BarrierFromHostState`).
+    FromHostState,
+}
+
+/// Applies one record on `host` when its resource is in step, or a whole
+/// one from the host's state when it is not, and keeps `stale` up to date.
+fn apply_barrier(
+    record: &[u8],
+    host: &mut dyn Host,
+    stale: &mut Stale,
+) -> Result<Applied, Unresolved> {
     let Some(barrier) = TextureBarrier::of_record(record) else {
         stale.lost = true;
         return Err(Unresolved::Payload);
@@ -2394,13 +2488,32 @@ fn apply_barrier(record: &[u8], host: &mut dyn Host, stale: &mut Stale) -> Resul
     // A record from undefined keeps no contents, so it can move the host
     // resource from wherever it was left (`HostBarrier::Discard`).
     let discard = before == LAYOUT_UNDEFINED;
-    if let Some(&left) = stale.left.get(&barrier.resource).filter(|_| !discard) {
+    if let Some(left) = stale
+        .left
+        .get(&barrier.resource)
+        .map(|l| l.layout)
+        .filter(|_| !discard)
+    {
         // The host resource stays where it was left: back in step once the
         // title's comes back to it.
         if left == after {
             stale.left.remove(&barrier.resource);
+            return Err(Unresolved::Barrier);
         }
-        return Err(Unresolved::Barrier);
+        // A whole record says the resource's state after it: the host moves
+        // it there from the state it holds, which the title's before may
+        // not be. A host refusal leaves it where it was.
+        let state = layout_state(after).filter(|_| barrier.whole());
+        let Some(after) = state else {
+            return Err(Unresolved::Barrier);
+        };
+        let kind = HostBarrier::Discard { after };
+        host.barrier(&Barrier {
+            resource: barrier.resource,
+            kind,
+        })?;
+        stale.left.remove(&barrier.resource);
+        return Ok(Applied::FromHostState);
     }
     let whole = if barrier.whole() {
         Ok(barrier)
@@ -2421,12 +2534,19 @@ fn apply_barrier(record: &[u8], host: &mut dyn Host, stale: &mut Stale) -> Resul
         }
         // After a host failure nothing more reaches the GPU: nothing is out
         // of step on it.
+        // The first refused record's before is the layout the host holds:
+        // a later one from undefined does not move it.
         Err(why) if why != Unresolved::Host && before != after => {
-            stale.left.insert(barrier.resource, before);
+            let left = Left {
+                layout: before,
+                why,
+                after,
+            };
+            stale.left.entry(barrier.resource).or_insert(left);
         }
         _ => {}
     }
-    applied
+    applied.map(|()| Applied::AsRecorded)
 }
 
 /// The draw of `numbers` (vertices, instances, start vertex, start
@@ -3263,10 +3383,10 @@ mod tests {
         assert!(!stale.in_step());
 
         // The next execute: a record on the stale resource that does not
-        // bring it back is refused without reaching the host, and so is
-        // the work after it.
+        // bring it back, to a layout with no host state, is refused
+        // without reaching the host, and so is the work after it.
         let mut r = bound();
-        let onward = barrier(&mut r, &[[0x1f, 6]]);
+        let onward = barrier(&mut r, &[[6, 0x1f]]);
         r.push(onward);
         r.push(DRAW);
         let mut host = Fake::default();
@@ -3309,6 +3429,119 @@ mod tests {
         assert!(host.draws.is_empty());
     }
 
+    /// A [`Stale`] that holds [`RESOURCE`] out of step: its record into
+    /// unordered access was refused by the host, which left it in render
+    /// target.
+    fn out_of_step_by_unordered_access() -> Stale {
+        let mut stale = Stale::default();
+        let mut r = bound();
+        let into = barrier(&mut r, &[[2, 3]]);
+        r.push(into);
+        let mut host = Fake {
+            barrier_answers: vec![Err(Unresolved::Resource)],
+            ..Fake::default()
+        };
+        super::replay(&[&r], &mut host, &mut stale);
+        assert_eq!(stale.left().collect::<Vec<_>>(), [(RESOURCE, 2)]);
+        stale
+    }
+
+    #[test]
+    fn an_out_of_step_line_names_the_first_refused_record() {
+        let mut stale = out_of_step_by_unordered_access();
+        // A later refused record keeps the first one's reason and layout.
+        let mut r = bound();
+        let unmapped = barrier(&mut r, &[[u32::MAX, 0x1f]]);
+        r.push(unmapped);
+        super::replay(&[&r], &mut Fake::default(), &mut stale);
+        assert_eq!(
+            stale.left_lines().collect::<Vec<_>>(),
+            [format!(
+                "resource {RESOURCE:#x} out of step, its host texture left in layout 0x2: a record to layout 0x3 refused Resource"
+            )]
+        );
+    }
+
+    #[test]
+    fn a_whole_record_on_an_out_of_step_resource_is_applied_from_the_host_state() {
+        let mut stale = out_of_step_by_unordered_access();
+        // The title moves it on from unordered access to shader resource,
+        // then back to render target, and draws.
+        let mut r = bound();
+        let onward = barrier(&mut r, &[[3, 6], [6, 2]]);
+        r.push(onward);
+        r.push(DRAW);
+        let mut host = Fake::default();
+        let executed = super::replay(&[&r], &mut host, &mut stale);
+        assert!(stale.in_step());
+        assert_eq!(
+            host.barriers,
+            [
+                Barrier {
+                    resource: RESOURCE,
+                    kind: HostBarrier::Discard { after: 0xc0 },
+                },
+                transition(0xc0, 0x4),
+            ],
+            "the first from the host's state, the next as recorded"
+        );
+        assert_eq!(executed.barriers_made, 2);
+        assert_eq!(executed.barriers_from_host_state, 1);
+        assert_eq!(executed.draws_made, 1);
+        // A host failure takes the count back with the barrier.
+        assert_eq!(executed.host_failed().barriers_from_host_state, 0);
+    }
+
+    #[test]
+    fn a_record_from_the_host_state_the_host_refuses_leaves_its_resource_out_of_step() {
+        let mut stale = out_of_step_by_unordered_access();
+        let mut r = bound();
+        let onward = barrier(&mut r, &[[3, 6]]);
+        r.push(onward);
+        r.push(DRAW);
+        let mut host = Fake {
+            barrier_answers: vec![Err(Unresolved::Resource)],
+            ..Fake::default()
+        };
+        let executed = super::replay(&[&r], &mut host, &mut stale);
+        assert_eq!(host.barriers.len(), 1, "asked once");
+        assert_eq!(executed.barriers_refused.of(Unresolved::Resource), 1);
+        assert_eq!(executed.barriers_from_host_state, 0);
+        assert_eq!(executed.draws_refused.of(Unresolved::Barrier), 1);
+        assert_eq!(stale.left().collect::<Vec<_>>(), [(RESOURCE, 2)]);
+    }
+
+    #[test]
+    fn a_refused_record_from_undefined_keeps_the_layout_first_left() {
+        let mut stale = out_of_step_by_unordered_access();
+        // From undefined to a layout with no host state: refused, and the
+        // host still holds the resource in render target.
+        let mut r = bound();
+        let discard = barrier(&mut r, &[[u32::MAX, 0x1f]]);
+        r.push(discard);
+        let executed = super::replay(&[&r], &mut Fake::default(), &mut stale);
+        assert_eq!(executed.barriers_refused.of(Unresolved::Layout), 1);
+        assert_eq!(stale.left().collect::<Vec<_>>(), [(RESOURCE, 2)]);
+    }
+
+    #[test]
+    fn a_partial_or_unmapped_record_on_an_out_of_step_resource_is_refused_unasked() {
+        let mut part = TextureBarrier::of_record(&record(RESOURCE, [3, 6])).unwrap();
+        part.range = [0, 0, 0, 0, 0, 0];
+        let unmapped = record(RESOURCE, [3, 0x1f]);
+        for bytes in [part.to_record().to_vec(), unmapped] {
+            let mut stale = out_of_step_by_unordered_access();
+            let mut r = bound();
+            let span = r.copy(&bytes).unwrap();
+            r.push(Command::Barrier(span));
+            let mut host = Fake::default();
+            let executed = super::replay(&[&r], &mut host, &mut stale);
+            assert!(host.barriers.is_empty(), "{:?}", host.barriers);
+            assert_eq!(executed.barriers_refused.of(Unresolved::Barrier), 1);
+            assert_eq!(stale.left().collect::<Vec<_>>(), [(RESOURCE, 2)]);
+        }
+    }
+
     #[test]
     fn every_reason_is_listed_once_in_order() {
         for (i, why) in Unresolved::ALL.into_iter().enumerate() {
@@ -3324,6 +3557,39 @@ mod tests {
         sum.merge(&tally);
         assert_eq!(sum.of(Unresolved::Barrier), 4);
         assert_eq!(sum.total(), 6);
+    }
+
+    #[test]
+    fn a_draw_under_a_sample_mask_not_all_ones_is_refused_until_all_ones() {
+        /// A synthetic mask, far from any small value another test uses.
+        const MASK: u64 = 0x5a5a_0000_0000_00f0;
+        let mut r = bound();
+        r.push(Command::SampleMask(MASK));
+        r.push(DRAW);
+        let whole = clear(&mut r, &[]);
+        r.push(whole);
+        r.push(Command::SampleMask(crate::list::SAMPLE_MASK_ALL));
+        r.push(DRAW);
+        let kind = Refusal::SampleMask(MASK).kind();
+        let before = STATE_REFUSED[kind].load(Ordering::Relaxed);
+        let mut host = Fake::default();
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(executed.draws_refused.of(Unresolved::State), 1);
+        assert_eq!(executed.draws_refused.of(Unresolved::Marked), 0);
+        assert_eq!((executed.draws_made, executed.clears_made), (1, 1));
+        assert!(STATE_REFUSED[kind].load(Ordering::Relaxed) > before);
+        assert_eq!(Refusal::NAMES[kind], "sample mask");
+        let kept = SAMPLE_MASKS_SET.lock().unwrap().clone();
+        assert!(kept.contains(&MASK) || kept.len() == SAMPLE_MASKS_KEPT);
+        assert!(sample_masks_said().is_some());
+        assert_eq!(masks_said(&[]), None);
+        assert_eq!(
+            masks_said(&[0xf0, 0]).as_deref(),
+            Some("sample masks set 0xf0 0x0")
+        );
+        // A new list starts all ones.
+        let next = drawn(|_| Vec::new());
+        assert_eq!(replay(&[&next], &mut Fake::default()).draws_made, 1);
     }
 
     #[test]
@@ -4601,6 +4867,35 @@ mod tests {
         let executed = replay(&[&marked], &mut Fake::default());
         assert_eq!(executed.mesh_indirect_refused.of(Unresolved::Marked), 1);
         assert_eq!(executed.mesh_direct_refused.total(), 0);
+    }
+
+    #[test]
+    fn a_mesh_dispatch_under_a_sample_mask_not_all_ones_is_refused_until_all_ones() {
+        let mut r = mesh_bound();
+        r.push(Command::SampleMask(0xf0));
+        r.push(Command::DispatchMesh { x: 2, y: 1, z: 1 });
+        r.push(Command::SampleMask(crate::list::SAMPLE_MASK_ALL));
+        r.push(Command::DispatchMesh { x: 2, y: 1, z: 1 });
+        let executed = replay(&[&r], &mut holding([3, 1, 1]));
+        assert_eq!(executed.mesh_direct_refused.of(Unresolved::State), 1);
+        assert_eq!(executed.draws_made, 1, "{executed:?}");
+    }
+
+    #[test]
+    fn a_marked_mesh_dispatch_is_counted_by_the_marks_slot_and_its_kind() {
+        /// A slot no other test marks at.
+        const SLOT: usize = 201;
+        let mut r = mesh_bound();
+        r.mark(SLOT);
+        r.push(Command::DispatchMesh { x: 2, y: 1, z: 1 });
+        r.push(Command::DispatchMesh { x: 2, y: 1, z: 1 });
+        r.push(MESH_INDIRECT);
+        let counted = |indirect: usize| MARKED_MESH[indirect][SLOT].load(Ordering::Relaxed);
+        let before = [counted(0), counted(1)];
+        let executed = replay(&[&r], &mut Fake::default());
+        assert_eq!(executed.mesh_direct_refused.of(Unresolved::Marked), 2);
+        assert_eq!(executed.mesh_indirect_refused.of(Unresolved::Marked), 1);
+        assert_eq!([counted(0), counted(1)], [before[0] + 2, before[1] + 1]);
     }
 
     #[test]

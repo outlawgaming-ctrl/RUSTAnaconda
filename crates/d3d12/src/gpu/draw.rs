@@ -9,8 +9,8 @@ use super::blit::{blob_bytes, blob_text, uploaded};
 use super::dxc;
 use super::replay::{Pipeline, WavesPipeline};
 use crate::compile_queue::{
-    reply, try_again, workers, Class, CompileQueue, JobOver, Shared, Stage, Tier, Urgent,
-    WorkerTimes,
+    next_ready, reply, try_again, workers, Class, CompileQueue, JobOver, Shared, Stage, Tier,
+    Urgent, WorkerTimes,
 };
 use crate::shader_compiler::{dxc_profile, uses_dxc};
 use anaconda_memory::list::replay::Unresolved;
@@ -29,7 +29,7 @@ use anaconda_shader::{
     SHAPE_ROWS_REGISTER, VERTEX_PROFILE, VERTEX_STOPS, WAVES_REGISTER, WRITABLE_MEMORY1_REGISTER,
     WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER, WRITABLE_MEMORY_REGISTERS,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{c_void, CString};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -767,6 +767,10 @@ enum Described {
     Aside(Box<PipelineKey>, Vec<JobOver>),
 }
 
+/// The wanted descriptions [`DrawPipelines::finish_wanted`] looks at, at
+/// most, in one call: a bounded scan at each execute.
+const WANTED_LOOKED_AT: usize = 8;
+
 /// The refusal a [`Descriptions::make`] callback gives for a pipeline
 /// whose entries are still compiling aside: never a compiler's message.
 const COMPILING: &str = "\0compiling aside";
@@ -851,6 +855,10 @@ pub struct DrawPipelines {
     /// Each description raised to [`Tier::MeshRefused`] and not made or
     /// refused yet, with when it was first raised (step 51).
     wanted_at: HashMap<usize, Instant>,
+    /// The descriptions of `wanted_at` in the order
+    /// [`finish_wanted`](DrawPipelines::finish_wanted) looks at them,
+    /// rotating (§12.4 step 59).
+    wanted_order: VecDeque<usize>,
     /// Descriptions ever raised to [`Tier::MeshRefused`] while aside.
     wanted: usize,
     /// The waits of those made, from their first refusal.
@@ -1083,6 +1091,7 @@ impl DrawPipelines {
             wide_made: StageTime::default(),
             tiers_as_urgent: true,
             wanted_at: HashMap::new(),
+            wanted_order: VecDeque::new(),
             wanted: 0,
             wanted_made: StageTime::default(),
             started_by_mark: 0,
@@ -1234,12 +1243,36 @@ impl DrawPipelines {
         self.started_by_mark += u64::from(new);
         if tier == Tier::MeshRefused && !self.wanted_at.contains_key(&description) {
             self.wanted_at.insert(description, Instant::now());
+            self.wanted_order.push_back(description);
             self.wanted += 1;
             eprintln!(
                 "[graphics] description {description}: a mesh dispatch is refused while it compiles: {compiling} entries still compiling go first ({} wanted so far)",
                 self.wanted
             );
         }
+    }
+
+    /// Finishes at most one wanted mesh pipeline whose entries' jobs are
+    /// over, through [`described`](DrawPipelines::described), so it is
+    /// made (or refused) with no dispatch asking for it: a dispatch
+    /// refused before it reaches its pipeline never asks (§12.4 step 59).
+    /// Looks at up to [`WANTED_LOOKED_AT`] wanted descriptions a call,
+    /// rotating. Called once an execute; returns the description finished.
+    pub fn finish_wanted(&mut self, descriptions: &dyn Descriptions) -> Option<usize> {
+        let (wanted_at, described) = (&self.wanted_at, &self.described);
+        let ready = |d| matches!(described.get(&d), Some(Described::Aside(_, waiting)) if try_again(waiting));
+        let next = next_ready(
+            &mut self.wanted_order,
+            WANTED_LOOKED_AT,
+            |d| wanted_at.contains_key(&d),
+            ready,
+        )?;
+        let _ = self.described(next, descriptions);
+        // Another of its entries still compiles: it stays wanted.
+        if self.wanted_at.contains_key(&next) {
+            self.wanted_order.push_back(next);
+        }
+        Some(next)
     }
 
     /// Logs that compute program `program` has no host pipeline, for

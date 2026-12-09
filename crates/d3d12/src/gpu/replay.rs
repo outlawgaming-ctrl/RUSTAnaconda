@@ -68,11 +68,11 @@ use anaconda_memory::list::indirect::{
     FirstStalings, FirstUnknownWriters, StaledBy, Staler, WrittenCounts,
 };
 use anaconda_memory::list::replay::{
-    indirect_empty_said, mesh_stale_said, passed_log_mark, refuse_all, replay, ArgumentRead,
-    Barrier, Bindings, Clear, ComputeDispatch, DepthStencilClear, Dispatch, Draw, Executed,
-    FirstDispatches, FirstMeshIndirects, Frame, Host, IndirectKind, Made, MeshDraw,
+    indirect_empty_said, mesh_stale_said, passed_log_mark, refuse_all, replay, sample_masks_said,
+    ArgumentRead, Barrier, Bindings, Clear, ComputeDispatch, DepthStencilClear, Dispatch, Draw,
+    Executed, FirstDispatches, FirstMeshIndirects, Frame, Host, IndirectKind, Made, MeshDraw,
     MeshIndirectRefused, MeshRead, Stale, Tally, Unresolved, COMPUTE_STALE_BY, MARKED_DISPATCHES,
-    MARKED_REFUSED, MARKED_SLOTS, MESH_STALE_BY, STATE_REFUSED, VIEWPORT_BOUNDS_MAX,
+    MARKED_MESH, MARKED_REFUSED, MARKED_SLOTS, MESH_STALE_BY, STATE_REFUSED, VIEWPORT_BOUNDS_MAX,
     VIEWPORT_BOUNDS_MIN,
 };
 use anaconda_memory::list::resolve::{differing_texels, probe_points, texels_line, PROBE_POINTS};
@@ -718,6 +718,7 @@ fn log_refused_totals(
         .map(|(name, n)| (name, n.load(Ordering::Relaxed)))
         .filter(|&(_, n)| n != 0 && what == "draws")
         .map(|(name, n)| format!("{name} {n}"))
+        .chain(sample_masks_said().filter(|_| what == "draws"))
         .collect();
     let marked: Vec<_> = marked
         .into_iter()
@@ -1035,14 +1036,14 @@ impl Replayer {
             "direct mesh dispatches",
             &mut self.mesh_direct_refused,
             &executed.mesh_direct_refused,
-            None,
+            Some(&MARKED_MESH[0]),
             "",
         );
         log_totals(
             "indirect mesh dispatches",
             &mut self.mesh_indirect_refused,
             &executed.mesh_indirect_refused,
-            None,
+            Some(&MARKED_MESH[1]),
             "",
         );
         let result = match (failed, list) {
@@ -1160,9 +1161,7 @@ impl Replayer {
                 .reasons()
                 .map(move |(why, _)| format!("a {what} refused: {why:?}"))
         });
-        let left = self.stale.left().map(|(r, layout)| {
-            format!("resource {r:#x} out of step, its host texture left in layout {layout:#x}")
-        });
+        let left = self.stale.left_lines();
         let lost = self.stale.lost().then(|| {
             "a barrier call was not recorded: every resource is out of step for the rest of the run"
                 .to_string()
@@ -2391,6 +2390,9 @@ impl Recorder<'_> {
     /// [`Host::barrier`].
     fn barrier_on_host(&mut self, barrier: &Barrier) -> Result<(), Unresolved> {
         // Asked before `resource`, which notes the state the barrier leaves.
+        // A made texture always has a noted state (`DrawResolver::view`
+        // notes it before making one), so the `Discard` arm below cannot
+        // fail after `resource` noted the new state.
         let held_in = self.resolve.state(barrier.resource);
         let resource = match self.resolve.resource(barrier).ok_or(Unresolved::Resource)? {
             Held::Made(resource) => resource,

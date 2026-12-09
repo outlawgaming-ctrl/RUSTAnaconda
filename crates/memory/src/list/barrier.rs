@@ -320,8 +320,10 @@ pub enum HostBarrier {
     Transition { before: u32, after: u32 },
     /// An unordered access barrier: unordered access before and after.
     Unordered,
-    /// From [`LAYOUT_UNDEFINED`]: from whatever state the host holds the
-    /// resource in to `after`.
+    /// From whatever state the host holds the resource in to `after`: a
+    /// record from [`LAYOUT_UNDEFINED`], or a whole record on a resource
+    /// the host holds out of step with the title's barriers
+    /// (docs/shader-draw-form.md §12.4 step 57).
     Discard { after: u32 },
 }
 
@@ -335,8 +337,9 @@ impl HostBarrier {
     }
 }
 
-/// The legacy state a named layout maps to.
-fn state(layout: u32) -> Option<u32> {
+/// The legacy `D3D12_RESOURCE_STATES` value the named layout `layout`
+/// maps to, or `None` for one with no host state (see [`host_barrier`]).
+pub fn layout_state(layout: u32) -> Option<u32> {
     match layout {
         LAYOUT_RENDER_TARGET => Some(STATE_RENDER_TARGET),
         LAYOUT_UNORDERED_ACCESS => Some(STATE_UNORDERED_ACCESS),
@@ -358,11 +361,11 @@ pub fn host_barrier(barrier: &TextureBarrier) -> Option<HostBarrier> {
         [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS] => Some(HostBarrier::Unordered),
         [before, after] if before == after => None,
         [LAYOUT_UNDEFINED, after] => Some(HostBarrier::Discard {
-            after: state(after)?,
+            after: layout_state(after)?,
         }),
         [before, after] => Some(HostBarrier::Transition {
-            before: state(before)?,
-            after: state(after)?,
+            before: layout_state(before)?,
+            after: layout_state(after)?,
         }),
     }
 }
