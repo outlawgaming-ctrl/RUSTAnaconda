@@ -591,6 +591,9 @@ pub struct ComputeProgram {
     /// (`anaconda_shader::container::compute_entry_wide`,
     /// docs/shader-draw-form.md §12.4 step 46).
     pub threads: usize,
+    /// The step limit `hlsl` was lowered with, which the program's wide
+    /// entry is lowered with too (docs/shader-draw-form.md §12.4 step 61).
+    pub step_limit: u32,
     /// Whether the owner named it for evidence (`ANACONDA_DUMP_COMPUTE`):
     /// its first dispatch the host takes logs what its tables want
     /// (docs/shader-draw-form.md §12.4 step 41).

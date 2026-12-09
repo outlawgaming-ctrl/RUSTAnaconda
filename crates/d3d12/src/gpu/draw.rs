@@ -924,6 +924,10 @@ pub struct ComputeFacts {
     /// (`anaconda_memory::ComputeProgram::threads`): its wide entry is made
     /// for as many (§12.4 step 46).
     pub threads: usize,
+    /// The step limit its entry was lowered with
+    /// (`anaconda_memory::ComputeProgram::step_limit`): its wide entry is
+    /// lowered with the same (§12.4 step 61).
+    pub step_limit: u32,
     /// Its entry's length and whether DXC compiles it, taken before the
     /// text went to a worker: its wide entry's rank in the compile queue.
     /// The wide text is about 3.6 KB longer, so a default entry just
@@ -1430,6 +1434,7 @@ impl DrawPipelines {
                             tables,
                             dumped: entry.dumped,
                             threads: entry.threads,
+                            step_limit: entry.step_limit,
                             rank: (entry.hlsl.len(), goes_to_dxc(&entry.hlsl, PROFILE)),
                         };
                         Computed::Entry(entry.hlsl, Arc::new(facts))
@@ -1574,12 +1579,16 @@ impl DrawPipelines {
             eprintln!(
                 "[graphics] compute program {program}: a dispatch wants more than {COMPUTE_REGIONS_FIRST} regions; making its {COMPUTE_REGIONS}-region entry"
             );
-            let (dwords, threads, counts) =
-                (facts.program.clone(), facts.threads, facts.table_counts());
+            let (dwords, threads, step_limit, counts) = (
+                facts.program.clone(),
+                facts.threads,
+                facts.step_limit,
+                facts.table_counts(),
+            );
             let asked = Instant::now();
             let lowered = move || {
                 let started = Instant::now();
-                let text = compute_entry_wide(&dwords, threads);
+                let text = compute_entry_wide(&dwords, threads, step_limit);
                 eprintln!(
                     "[graphics] compute program {program}: {COMPUTE_REGIONS}-region entry lowered in {} ms",
                     started.elapsed().as_millis()

@@ -628,7 +628,13 @@ fn a_pipelines_draw_entries_are_made_or_say_why_not() {
         report_of(&shader, &pixel, &[ColourFormat::R32; 2]),
         "draw entries: vertex made (runs whole), pixel made (runs whole)"
     );
-    let (_, made) = draw_entries(&shader, &pixel, &[ColourFormat::R32; 2], None);
+    let (_, made) = draw_entries(
+        &shader,
+        &pixel,
+        &[ColourFormat::R32; 2],
+        None,
+        StepLimits::BUILT_IN,
+    );
     let made = made.unwrap();
     assert_eq!(made.unwritten, [1]);
     assert!(made.hlsl.contains("SV_Target0") && !made.hlsl.contains("SV_Target1"));
@@ -642,7 +648,13 @@ fn a_draw_lowers_its_pixel_with_helper_lanes_and_its_vertex_without() {
     let record = pixel_record_for(1, IDENTITY_DWORDS as u32 + quad.len() as u32);
     let pixel = container_of(&fssm_with(&[PIXEL_STAGE], &record, &code(&program), &[]));
     let vertex = container(&[quad[0], quad[1], ENDPGM]);
-    let (vertex, pixel) = draw_entries(&vertex, &pixel, &[ColourFormat::Abgr32], None);
+    let (vertex, pixel) = draw_entries(
+        &vertex,
+        &pixel,
+        &[ColourFormat::Abgr32],
+        None,
+        StepLimits::BUILT_IN,
+    );
     let (vertex, pixel) = (vertex.unwrap(), pixel.unwrap());
     // The pixel's wave has its lane's quad as helpers (§11.2), so the
     // lane move after `s_wqm` runs there; the vertex's has none. (The stop
@@ -656,7 +668,13 @@ fn a_draw_lowers_its_pixel_with_helper_lanes_and_its_vertex_without() {
 fn each_draw_entry_keeps_its_programs_stop_table() {
     let stopping = container(&[FLOAT_SINE, ENDPGM]);
     let whole = patched_pixel(1);
-    let (vertex, pixel) = draw_entries(&stopping, &whole, &[ColourFormat::Abgr32], None);
+    let (vertex, pixel) = draw_entries(
+        &stopping,
+        &whole,
+        &[ColourFormat::Abgr32],
+        None,
+        StepLimits::BUILT_IN,
+    );
     let (vertex, pixel) = (vertex.unwrap(), pixel.unwrap());
     let refused =
         |stop: &Stop| matches!(stop, Stop::Program(e) if e.to_string().contains("v_sin_f32_e32"));
@@ -671,7 +689,13 @@ fn each_draw_entry_carries_its_launch_pair_or_why_not_and_its_stop_slots() {
     let code = code(&[FLOAT_SINE, ENDPGM]);
     let (record, tail) = filled_record(FILLED_RECORD_BYTES, &code);
     let vertex = container_of(&fssm_with(&[VERTEX_SLOT], &record, &code, &tail));
-    let (vertex, pixel) = draw_entries(&vertex, &patched_pixel(1), &[ColourFormat::Abgr32], None);
+    let (vertex, pixel) = draw_entries(
+        &vertex,
+        &patched_pixel(1),
+        &[ColourFormat::Abgr32],
+        None,
+        StepLimits::BUILT_IN,
+    );
     let (vertex, pixel) = (vertex.unwrap(), pixel.unwrap());
     assert_eq!(
         vertex.user_sgprs,
@@ -690,10 +714,16 @@ fn each_draw_entry_carries_its_launch_pair_or_why_not_and_its_stop_slots() {
     let (mut record, tail) = filled_record(FILLED_RECORD_BYTES, &code);
     put(&mut record, USER_SGPR_TABLE.count_at, 3);
     let unread = container_of(&fssm_with(&[VERTEX_SLOT], &record, &code, &tail));
-    let (unread, _) = draw_entries(&unread, &patched_pixel(1), &[ColourFormat::Abgr32], None);
+    let (unread, _) = draw_entries(
+        &unread,
+        &patched_pixel(1),
+        &[ColourFormat::Abgr32],
+        None,
+        StepLimits::BUILT_IN,
+    );
     assert_eq!(unread.unwrap().user_sgprs, Err(LaunchRefusal::NotRead));
     // The stops buffer's dwords are the lowered program's.
-    let lowered = crate::lower_lane(&[FLOAT_SINE, ENDPGM], REPORT_STEP_LIMIT);
+    let lowered = crate::lower_lane(&[FLOAT_SINE, ENDPGM], VERTEX_STEP_LIMIT);
     assert!(!vertex.stops.is_empty());
     assert_eq!(vertex.stop_slots(), lowered.draw_stop_slots());
     assert_eq!(pixel.stop_slots(), 2, "the step limit and no meaning");
@@ -746,11 +776,19 @@ fn one_vertex_half_serves_every_pixel_it_is_paired_with() {
         [None, Some(Ok(Vec::new())), Some(Err("refused".to_string()))];
     for layout in &layouts {
         for vertex in &vertices {
-            let (vertex_half, handed_on) = vertex_entry(vertex, layout.as_ref());
+            let (vertex_half, handed_on) =
+                vertex_entry(vertex, layout.as_ref(), StepLimits::BUILT_IN);
             for pixel in &pixels {
                 for targets in &targets {
-                    let whole = draw_entries(vertex, pixel, targets, layout.as_ref());
-                    let pixel_half = pixel_entry(pixel, targets, 0, handed_on.clone());
+                    let whole = draw_entries(
+                        vertex,
+                        pixel,
+                        targets,
+                        layout.as_ref(),
+                        StepLimits::BUILT_IN,
+                    );
+                    let pixel_half =
+                        pixel_entry(pixel, targets, 0, handed_on.clone(), StepLimits::BUILT_IN);
                     assert_eq!(whole, (vertex_half.clone(), pixel_half));
                 }
             }
@@ -759,7 +797,7 @@ fn one_vertex_half_serves_every_pixel_it_is_paired_with() {
 }
 
 fn report_of(vertex: &[u8], pixel: &[u8], targets: &[ColourFormat]) -> String {
-    let (vertex, pixel) = draw_entries(vertex, pixel, targets, None);
+    let (vertex, pixel) = draw_entries(vertex, pixel, targets, None, StepLimits::BUILT_IN);
     draw_line(vertex.as_ref(), pixel.as_ref())
 }
 
@@ -1197,7 +1235,7 @@ fn a_pixel_entry_lowers_the_export_its_targets_format_patches_in() {
         format!("u, {}u);", crate::state::ExportFlags::of(&how))
     };
     let hlsl = |format| {
-        draw_entries(&vertex, &pixel, &[format], None)
+        draw_entries(&vertex, &pixel, &[format], None, StepLimits::BUILT_IN)
             .1
             .unwrap()
             .hlsl
@@ -1418,9 +1456,9 @@ fn a_primitive_shader_gets_a_mesh_entry_and_any_other_stage_none() {
     let code = code(&program);
     let (record, tail) = filled_record(FILLED_RECORD_BYTES, &code);
     let primitive = container_of(&fssm_with(&[PRIMITIVE_STAGE], &record, &code, &tail));
-    let (made, handed_on) = mesh_entry(&primitive);
+    let (made, handed_on) = mesh_entry(&primitive, StepLimits::BUILT_IN);
     let made = made.unwrap();
-    let lowered = lower(&program, REPORT_STEP_LIMIT);
+    let lowered = lower(&program, MESH_STEP_LIMIT);
     assert_eq!(handed_on, Some(vec![2]));
     assert_eq!(made.handed_on, [2]);
     assert_eq!(made.hlsl, crate::assembly(&lowered).unwrap());
@@ -1441,16 +1479,16 @@ fn a_primitive_shader_gets_a_mesh_entry_and_any_other_stage_none() {
 
     // A vertex shader's container is not a mesh shader's.
     let vertex = container_of(&fssm_with(&[VERTEX_SLOT], &record, &code, &tail));
-    let (refused, handed_on) = mesh_entry(&vertex);
+    let (refused, handed_on) = mesh_entry(&vertex, StepLimits::BUILT_IN);
     assert_eq!(
         refused,
         Err("not made: hardware stage 4, not the primitive stage 8".to_string())
     );
     assert_eq!(handed_on, None);
-    let (not_read, handed_on) = mesh_entry(b"DXBC");
+    let (not_read, handed_on) = mesh_entry(b"DXBC", StepLimits::BUILT_IN);
     assert!(not_read.unwrap_err().starts_with("not read: "));
     assert_eq!(handed_on, None);
-    let (vertex, _) = vertex_entry(&vertex, None);
+    let (vertex, _) = vertex_entry(&vertex, None, StepLimits::BUILT_IN);
     assert_eq!(vertex.unwrap().mesh, None);
 }
 
@@ -1521,8 +1559,12 @@ fn a_compute_entry_carries_the_shape_tables_it_reads_from_buffers() {
     let additions = crate::STATIC_SHAPE_BYTES / 16;
     let program = crate::corpus::compute::many_instances(additions as u32, None);
     let one_wave = psv0(PSV0_INFO_SIZE, [64, 1, 1]);
-    let made = compute_entry(&compute_container(&program, &one_wave)).unwrap();
-    let lowered = crate::lower_compute(&program, REPORT_STEP_LIMIT);
+    let made = compute_entry(
+        &compute_container(&program, &one_wave),
+        StepLimits::BUILT_IN,
+    )
+    .unwrap();
+    let lowered = crate::lower_compute(&program, COMPUTE_STEP_LIMIT);
     let (image, rows) = lowered.shape_image();
     assert!(rows > 0);
     assert_eq!(
@@ -1535,8 +1577,12 @@ fn a_compute_entry_carries_the_shape_tables_it_reads_from_buffers() {
 fn a_compute_program_of_one_wave_a_group_gets_its_entry() {
     let program = [SWIZZLE[0], SWIZZLE[1], ENDPGM];
     let one_wave = psv0(PSV0_INFO_SIZE, [64, 1, 1]);
-    let made = compute_entry(&compute_container(&program, &one_wave)).unwrap();
-    let lowered = crate::lower_compute(&program, REPORT_STEP_LIMIT);
+    let made = compute_entry(
+        &compute_container(&program, &one_wave),
+        StepLimits::BUILT_IN,
+    )
+    .unwrap();
+    let lowered = crate::lower_compute(&program, COMPUTE_STEP_LIMIT);
     assert_eq!(
         made.hlsl,
         lowered
@@ -1563,38 +1609,43 @@ fn a_compute_program_of_one_wave_a_group_gets_its_entry() {
 fn a_group_shared_program_of_one_or_more_waves_gets_its_group_entry() {
     // A barrier, then an LDS read (§12.4 step 35).
     let program = [BARRIER, LDS_READ[0], LDS_READ[1], ENDPGM];
-    let lowered = crate::lower_compute(&program, REPORT_STEP_LIMIT);
+    let lowered = crate::lower_compute(&program, COMPUTE_STEP_LIMIT);
     for (threads, waves) in [(64, 1), (128, 2), (200, 4), (256, 4)] {
         let psv0 = psv0(PSV0_INFO_SIZE, [threads, 1, 1]);
-        let made = compute_entry(&compute_container(&program, &psv0)).unwrap();
+        let made =
+            compute_entry(&compute_container(&program, &psv0), StepLimits::BUILT_IN).unwrap();
         assert_eq!(made.hlsl, lowered.compute_waves(threads as usize).unwrap());
         assert_eq!(made.waves_a_group, waves, "{threads} threads");
         assert!(made.lds_assumed);
         assert!(made.hlsl.contains("groupshared uint lds[LDS_DWORDS];"));
         // Its wide entry, made from what the entry keeps (§12.4 step 46).
         assert_eq!(made.threads, threads as usize);
-        let wide = crate::lower_compute_wide(&program, REPORT_STEP_LIMIT);
+        let wide = crate::lower_compute_wide(&program, COMPUTE_STEP_LIMIT);
         assert_eq!(
-            compute_entry_wide(&made.program, made.threads),
+            compute_entry_wide(&made.program, made.threads, made.step_limit),
             Ok(wide.compute_waves(threads as usize).unwrap())
         );
     }
     // A wide entry for more threads than an entry runs together is
     // refused as compute_waves refuses it.
-    let wide = crate::lower_compute_wide(&program, REPORT_STEP_LIMIT);
+    let wide = crate::lower_compute_wide(&program, COMPUTE_STEP_LIMIT);
     let refused = wide.compute_waves(257).unwrap_err();
     assert_eq!(
-        compute_entry_wide(&program, 257),
+        compute_entry_wide(&program, 257, COMPUTE_STEP_LIMIT),
         Err(format!("not made: {refused}"))
     );
     // A barrier alone shares the group but assumes no LDS size.
     let one_wave = psv0(PSV0_INFO_SIZE, [64, 1, 1]);
-    let made = compute_entry(&compute_container(&[BARRIER, ENDPGM], &one_wave)).unwrap();
+    let made = compute_entry(
+        &compute_container(&[BARRIER, ENDPGM], &one_wave),
+        StepLimits::BUILT_IN,
+    )
+    .unwrap();
     assert!(!made.lds_assumed && made.hlsl.contains("AT_BARRIER"));
     // Groups of more threads than an entry runs together are refused.
     let past = psv0(PSV0_INFO_SIZE, [257, 1, 1]);
     assert_eq!(
-        compute_entry(&compute_container(&program, &past)),
+        compute_entry(&compute_container(&program, &past), StepLimits::BUILT_IN),
         Err(ComputeNotMade::GroupShared(
             "[257, 1, 1] threads a group, more than 4 waves".to_string()
         ))
@@ -1627,7 +1678,7 @@ fn a_compute_program_whose_rows_start_at_s4_gets_its_entry() {
     // SGPRs, so the group's number is in s6.
     let rows = [[3, 0, 1, 0, 4], [3, 8, 1, 0, 4], [0, 0, 1, 0, 0x105]];
     let container = compute_container_with_rows(&[ENDPGM], 6, &rows);
-    let made = compute_entry(&container).unwrap();
+    let made = compute_entry(&container, StepLimits::BUILT_IN).unwrap();
     assert_eq!(made.launch.user_sgprs, 6);
     assert_eq!(
         made.launch.sources,
@@ -1656,7 +1707,7 @@ fn a_compute_program_whose_rows_start_at_s4_gets_its_entry() {
     // Below s4 is refused for compute too.
     let below = compute_container_with_rows(&[ENDPGM], 6, &[[3, 0, 1, 0, 3]]);
     assert_eq!(
-        compute_entry(&below),
+        compute_entry(&below, StepLimits::BUILT_IN),
         Err(ComputeNotMade::Undescribed(
             "launch SGPRs: SGPRs from s3, outside s4 to the 6 user SGPRs or the SGPR file"
                 .to_string()
@@ -1708,10 +1759,11 @@ const GLOBAL_STORE: [u32; 2] = [0xdc70_8000, 0x007d_0402];
 #[test]
 fn a_compute_program_of_a_partial_wave_a_group_gets_its_entry() {
     let program = [SWIZZLE[0], SWIZZLE[1], ENDPGM];
-    let lowered = crate::lower_compute(&program, REPORT_STEP_LIMIT);
+    let lowered = crate::lower_compute(&program, COMPUTE_STEP_LIMIT);
     for threads in [1, 17, 63] {
         let partial = psv0(PSV0_INFO_SIZE, [threads, 1, 1]);
-        let made = compute_entry(&compute_container(&program, &partial)).unwrap();
+        let made =
+            compute_entry(&compute_container(&program, &partial), StepLimits::BUILT_IN).unwrap();
         // The entry launches the group's lanes only.
         assert_eq!(
             made.hlsl,
@@ -1999,7 +2051,11 @@ fn a_named_slot_the_program_reads_no_buffer_from_is_a_non_buffer_slot() {
         let program = [program, &[ENDPGM]].concat();
         // A table at s4 naming slots 0 and 2, a constant at s5.
         let rows = [[3, 0, 1, 0, 4], [3, 0x10, 1, 0, 4], [0, 0, 1, 0, 0x105]];
-        let made = compute_entry(&compute_container_with_rows(&program, 6, &rows)).unwrap();
+        let made = compute_entry(
+            &compute_container_with_rows(&program, 6, &rows),
+            StepLimits::BUILT_IN,
+        )
+        .unwrap();
         assert_eq!(made.table_slots, [(0, 0), (0, 2)]);
         non_buffer_slots(&made.program, &made.launch, &made.table_slots)
     };
@@ -2033,7 +2089,10 @@ fn a_gather_s_slot_is_a_non_buffer_slot_and_its_entry_assumes_the_depth() {
         let program = [program, &[ENDPGM]].concat();
         // A table at s4 naming slots 0 and 2, a constant at s5.
         let rows = [[3, 0, 1, 0, 4], [3, 0x10, 1, 0, 4], [0, 0, 1, 0, 0x105]];
-        compute_entry(&compute_container_with_rows(&program, 6, &rows))
+        compute_entry(
+            &compute_container_with_rows(&program, 6, &rows),
+            StepLimits::BUILT_IN,
+        )
     };
     let store = [&table_v_sharp(0)[..], &STORE_S8].concat();
     let gather = [&TABLE_T_SHARP_SLOT_2[..], &GATHER_S8, &store].concat();
@@ -2057,7 +2116,11 @@ fn a_gather_s_slot_is_a_non_buffer_slot_and_its_entry_assumes_the_depth() {
 fn a_ds_nop_is_not_an_lds_access() {
     let program = [DS_NOP[0], DS_NOP[1], ENDPGM];
     let one_wave = psv0(PSV0_INFO_SIZE, [64, 1, 1]);
-    assert!(compute_entry(&compute_container(&program, &one_wave)).is_ok());
+    assert!(compute_entry(
+        &compute_container(&program, &one_wave),
+        StepLimits::BUILT_IN
+    )
+    .is_ok());
 }
 
 #[test]
@@ -2065,12 +2128,12 @@ fn a_compute_program_is_refused_by_the_first_reason_in_order() {
     let one_wave = psv0(PSV0_INFO_SIZE, [64, 1, 1]);
     let entry = |program: &[u32], psv0: &[u8]| {
         let program = [program, &[ENDPGM]].concat();
-        compute_entry(&compute_container(&program, psv0)).unwrap_err()
+        compute_entry(&compute_container(&program, psv0), StepLimits::BUILT_IN).unwrap_err()
     };
     let undescribed = |why: &str| ComputeNotMade::Undescribed(why.to_string());
     let shared = |why: &str| ComputeNotMade::GroupShared(why.to_string());
     assert!(matches!(
-        compute_entry(b"DXBC"),
+        compute_entry(b"DXBC", StepLimits::BUILT_IN),
         Err(ComputeNotMade::Undescribed(why)) if why.starts_with("not read: ")
     ));
     // No PSV0 part, or one with no threads.
@@ -2080,7 +2143,10 @@ fn a_compute_program_is_refused_by_the_first_reason_in_order() {
     let block = xbch(&shader, shader.len() as u64);
     let part = dxil(&[(XDAT_PACKED_SHADER, &block)]);
     let no_psv0 = dxbc(&[(b"DXIL", &part)]);
-    assert_eq!(compute_entry(&no_psv0), Err(undescribed("no PSV0 part")));
+    assert_eq!(
+        compute_entry(&no_psv0, StepLimits::BUILT_IN),
+        Err(undescribed("no PSV0 part"))
+    );
     assert_eq!(
         entry(&[], &psv0(24, [64, 1, 1])),
         undescribed("a PSV0 runtime info of 24 bytes, too short for the threads a group")
@@ -2107,7 +2173,10 @@ fn a_compute_program_is_refused_by_the_first_reason_in_order() {
     bad_row[..DWORD].copy_from_slice(&0x7fu32.to_le_bytes());
     let shader = fssm_with(&[COMPUTE_TEST_SLOT], &record, &code, &bad_row);
     assert_eq!(
-        compute_entry(&container_with_psv0(&shader, &one_wave)),
+        compute_entry(
+            &container_with_psv0(&shader, &one_wave),
+            StepLimits::BUILT_IN
+        ),
         Err(undescribed(
             "launch SGPRs: row kind 0x7f, which is not known"
         ))
@@ -2119,7 +2188,10 @@ fn a_compute_program_is_refused_by_the_first_reason_in_order() {
     put(&mut record, USER_SGPR_TABLE.count_at, 0);
     let shader = fssm_with(&[COMPUTE_TEST_SLOT], &record, &code, &tail);
     assert_eq!(
-        compute_entry(&container_with_psv0(&shader, &one_wave)),
+        compute_entry(
+            &container_with_psv0(&shader, &one_wave),
+            StepLimits::BUILT_IN
+        ),
         Err(undescribed(&format!(
             "the group's number in s{past}, past the SGPRs"
         )))
@@ -2172,4 +2244,101 @@ fn a_compute_launch_line_says_the_threads_rows_and_launch_made_or_not() {
         "{line}"
     );
     assert!(compute_launch_line(b"DXBC").starts_with("launch not read: "));
+}
+
+/// `s_branch -1`: a branch to itself, a loop that never ends.
+const BRANCH_TO_SELF: u32 = 0xbf82_ffff;
+
+/// The HLSL line that sets a lowered entry's step limit to `limit`.
+fn step_limit_line(limit: u32) -> String {
+    format!("static const uint STEP_LIMIT = {limit}u;")
+}
+
+/// The texts of a branch-to-self program's entries made through each real
+/// entry path with `limits`: vertex, pixel, mesh (its waves' pass), compute
+/// and wide compute, beside the limit each kind should have.
+fn branch_to_self_entries(limits: StepLimits) -> [(&'static str, String, u32); 5] {
+    let looping = [BRANCH_TO_SELF, ENDPGM];
+    let vertex = container(&looping);
+    let pixel_program = [&[BRANCH_TO_SELF][..], &shipped_pixel_program()].concat();
+    let record = pixel_record_for(1, IDENTITY_DWORDS as u32 + 1);
+    let pixel = container_of(&fssm_with(
+        &[PIXEL_STAGE],
+        &record,
+        &code(&pixel_program),
+        &[],
+    ));
+    let (vertex, pixel) = draw_entries(&vertex, &pixel, &[ColourFormat::Abgr32], None, limits);
+    let mesh_code = code(&looping);
+    let (record, tail) = filled_record(FILLED_RECORD_BYTES, &mesh_code);
+    let primitive = container_of(&fssm_with(&[PRIMITIVE_STAGE], &record, &mesh_code, &tail));
+    let mesh = mesh_entry(&primitive, limits).0.unwrap().mesh.unwrap();
+    let one_wave = psv0(PSV0_INFO_SIZE, [64, 1, 1]);
+    let compute = compute_entry(&compute_container(&looping, &one_wave), limits).unwrap();
+    let wide = compute_entry_wide(&compute.program, compute.threads, compute.step_limit).unwrap();
+    [
+        ("vertex", vertex.unwrap().hlsl, limits.vertex),
+        ("pixel", pixel.unwrap().hlsl, limits.pixel),
+        ("mesh", mesh.waves_hlsl, limits.mesh),
+        ("compute", compute.hlsl, limits.compute),
+        ("wide compute", wide, limits.compute),
+    ]
+}
+
+#[test]
+fn every_gpu_entry_stops_a_runaway_loop_at_its_kinds_step_limit() {
+    let built_in = branch_to_self_entries(StepLimits::BUILT_IN);
+    let limits = [
+        VERTEX_STEP_LIMIT,
+        PIXEL_STEP_LIMIT,
+        MESH_STEP_LIMIT,
+        COMPUTE_STEP_LIMIT,
+        COMPUTE_STEP_LIMIT,
+    ];
+    for ((kind, hlsl, limit), built) in built_in.iter().zip(limits) {
+        assert_eq!(*limit, built, "{kind}");
+        assert!(hlsl.contains(&step_limit_line(built)), "{kind}");
+        // The interpreter stops the same loop at exactly that step.
+        assert_eq!(
+            anaconda_wave::Wave64::new().run(&[BRANCH_TO_SELF, ENDPGM], u64::from(built)),
+            Err(anaconda_wave::Error::StepLimit {
+                offset: 0,
+                limit: u64::from(built)
+            }),
+            "{kind}"
+        );
+    }
+    for (kind, hlsl, _) in branch_to_self_entries(StepLimits::from_switch(STEP_LIMITS_OFF)) {
+        assert!(hlsl.contains(&step_limit_line(u32::MAX)), "{kind}");
+    }
+    let asked = 1000;
+    for (kind, hlsl, _) in branch_to_self_entries(StepLimits::from_switch(asked)) {
+        assert!(hlsl.contains(&step_limit_line(asked as u32)), "{kind}");
+    }
+}
+
+#[test]
+fn the_step_limit_switch_keeps_the_built_in_limits_removes_them_or_sets_one_for_all() {
+    assert_eq!(
+        StepLimits::from_switch(STEP_LIMITS_BUILT_IN),
+        StepLimits::BUILT_IN
+    );
+    assert_eq!(
+        StepLimits::from_switch(STEP_LIMITS_OFF),
+        StepLimits::all(u32::MAX)
+    );
+    assert_eq!(StepLimits::from_switch(2), StepLimits::all(2));
+    assert_eq!(
+        StepLimits::from_switch(u64::from(u32::MAX)),
+        StepLimits::all(u32::MAX)
+    );
+    assert_eq!(
+        StepLimits::from_switch(u64::from(u32::MAX) + 1),
+        StepLimits::all(u32::MAX),
+        "past a u32: no limit"
+    );
+    // The one-lane kinds stop sooner than the wave kinds, whose step does
+    // the work of a whole wave.
+    let built_in = StepLimits::BUILT_IN;
+    assert!(built_in.pixel < built_in.mesh && built_in.vertex < built_in.compute);
 }

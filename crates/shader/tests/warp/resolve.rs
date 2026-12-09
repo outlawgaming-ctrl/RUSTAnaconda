@@ -1064,6 +1064,7 @@ fn counts_of(program: &[u32], lowered: &Lowered, threads: usize) -> Counts {
         shape_image: lowered.shape_image().0.to_vec(),
         shape_rows: lowered.shape_image().1,
         threads,
+        step_limit: STEP_LIMIT,
         dumped: false,
     })
 }
@@ -1971,6 +1972,7 @@ fn lowered_program(program: &[u32], launch: StageMap, slots: Vec<(u8, u16)>) -> 
         shape_image: lowered.shape_image().0.to_vec(),
         shape_rows: lowered.shape_image().1,
         threads: GROUP_THREADS,
+        step_limit: STEP_LIMIT,
         dumped: false,
     })
 }

@@ -48,7 +48,7 @@ use anaconda_pipeline::{
 use anaconda_shader::container::{
     compute_entry, compute_launch_line, compute_line, compute_rows_line, compute_writes, draw_line,
     mesh_entry, pixel_entry, report, vertex_entry, ComputeEntry, ComputeNotMade, DrawEntry,
-    InputLayout, VertexInputs,
+    InputLayout, StepLimits, VertexInputs,
 };
 use anaconda_shader::input::{
     format_shape, highest_component, plan, Fetch, InputRecord, InputRefusal,
@@ -521,6 +521,22 @@ fn surveyed() -> bool {
     *SURVEYED.get_or_init(|| {
         anaconda_switch::Switches::from_env()
             .is_ok_and(|switches| switches.flag("ANACONDA_SHADER_SURVEY"))
+    })
+}
+
+/// Switch setting the GPU entries' step limits (docs/shader-draw-form.md
+/// §12.4 step 61).
+const STEP_LIMIT_SWITCH: &str = "ANACONDA_GPU_STEP_LIMIT";
+
+/// The step limits every GPU entry of this run is lowered with, as
+/// [`STEP_LIMIT_SWITCH`] gives them, read once. Switches that do not read
+/// keep the built-in limits: the host has refused them at its start.
+fn step_limits() -> StepLimits {
+    static LIMITS: OnceLock<StepLimits> = OnceLock::new();
+    *LIMITS.get_or_init(|| {
+        anaconda_switch::Switches::from_env().map_or(StepLimits::BUILT_IN, |switches| {
+            StepLimits::from_switch(switches.count(STEP_LIMIT_SWITCH))
+        })
     })
 }
 
@@ -1211,6 +1227,7 @@ impl Descriptions for Described {
             shape_image: entry.shape_image,
             shape_rows: entry.shape_rows,
             threads: entry.threads,
+            step_limit: entry.step_limit,
             dumped: dumped_programs().0.contains(&program),
         })
     }
@@ -1354,14 +1371,15 @@ fn lowered_entries(
     let ((vertex, handed_on), _) = if mesh {
         first_seen_unlocked(&MESHES, vertex.to_vec(), |code| {
             lowered.0 = true;
-            let (entry, handed_on) = mesh_entry(code);
+            let (entry, handed_on) = mesh_entry(code, step_limits());
             ((entry.map(Arc::new), handed_on), Vec::new())
         })
     } else {
         let key = (vertex.to_vec(), layout.map(|(n, _)| *n));
         first_seen_unlocked(&VERTICES, key, |(code, _)| {
             lowered.0 = true;
-            let (entry, handed_on) = vertex_entry(code, layout.map(|(_, layout)| layout));
+            let (entry, handed_on) =
+                vertex_entry(code, layout.map(|(_, layout)| layout), step_limits());
             ((entry.map(Arc::new), handed_on), Vec::new())
         })
     };
@@ -1370,7 +1388,7 @@ fn lowered_entries(
         let (pixel, _) =
             first_seen_unlocked(&PIXELS, key, |(code, formats, integer, handed_on)| {
                 lowered.1 = true;
-                let entry = pixel_entry(code, formats, *integer, handed_on.clone());
+                let entry = pixel_entry(code, formats, *integer, handed_on.clone(), step_limits());
                 (entry.map(Arc::new), Vec::new())
             });
         pixel
@@ -1602,7 +1620,7 @@ static COMPUTE_TALLY: Mutex<ComputeTally> = Mutex::new(ComputeTally::new());
 /// assumed size (§12.4 step 35).
 fn compute_form(program: usize, code: &[u8]) -> (ComputeForm, Vec<String>) {
     first_seen_unlocked(&COMPUTE_FORMS, program, |&program| {
-        let entry = compute_entry(code);
+        let entry = compute_entry(code, step_limits());
         let line = format!("compute program {program}: {}", compute_line(&entry));
         // Read before the entry moves into the host's keeping.
         let depth_assumed = entry.as_ref().is_ok_and(|entry| entry.depth_assumed);
@@ -2835,6 +2853,7 @@ pub(crate) mod tests {
             shape_image: vec![3, 0, 0, 0, 7],
             shape_rows: 2,
             threads: 64,
+            step_limit: 7,
         };
         let mut entries = COMPUTE_ENTRIES.lock().unwrap();
         entries.insert(PROGRAM, entry);
@@ -2851,6 +2870,7 @@ pub(crate) mod tests {
             shape_image: vec![3, 0, 0, 0, 7],
             shape_rows: 2,
             threads: 64,
+            step_limit: 7,
             dumped: false,
         };
         assert_eq!(Described.compute(PROGRAM), Ok(program));
@@ -2877,6 +2897,7 @@ pub(crate) mod tests {
             shape_image: vec![0; tables],
             shape_rows: tables / 2,
             threads: 64,
+            step_limit: 7,
         };
         let mut entries = ComputeEntries::new();
         assert_eq!(entries.left(), (0, 0, 0, 0));
