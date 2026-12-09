@@ -2370,6 +2370,11 @@ impl Resolve for DrawResolver {
             eprintln!("[graphics] replay: {counts}");
         }
         drop(inner);
+        // Once an execute, at most one graphics create (§12.4 step 59).
+        self.draws
+            .lock()
+            .unwrap()
+            .finish_wanted(&*self.descriptions);
         for (head, address) in readbacks {
             let line = match self.title_dwords::<READBACK_DWORDS>(address) {
                 Ok((_, dwords)) => format!("{head} reads {dwords:?}"),

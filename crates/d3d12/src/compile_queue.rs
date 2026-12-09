@@ -21,7 +21,7 @@
 //! tested headless; the workers and their lock are in the D3D12 code.
 
 use std::collections::hash_map::{Entry, RandomState};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -414,6 +414,30 @@ pub fn try_again(waiting: &[JobOver]) -> bool {
     waiting.is_empty() || waiting.iter().any(JobOver::is_over)
 }
 
+/// The first of at most `cap` entries at the front of `order` that is
+/// `ready`, taken out of `order`: each one still `wanted` and not ready
+/// looked at before it goes to the back, so the next call looks past it;
+/// one no longer wanted is dropped (docs/shader-draw-form.md §12.4 step
+/// 59). `None` when none of those looked at is ready.
+pub fn next_ready(
+    order: &mut VecDeque<usize>,
+    cap: usize,
+    wanted: impl Fn(usize) -> bool,
+    ready: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    for _ in 0..cap.min(order.len()) {
+        let next = order.pop_front()?;
+        if !wanted(next) {
+            continue;
+        }
+        if ready(next) {
+            return Some(next);
+        }
+        order.push_back(next);
+    }
+    None
+}
+
 /// Where a worker answers one job: its answer goes on the channel, and the
 /// job's [`JobOver`] is set once the answer is sent or, unanswered, when
 /// this is dropped.
@@ -563,6 +587,38 @@ impl<T: Clone> Default for Shared<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_next_ready_entry_is_taken_and_one_that_waits_goes_to_the_back() {
+        let mut order = VecDeque::from([1, 2, 3, 4]);
+        // 1 waits, 2 is no longer wanted, 3 is ready.
+        let wanted = |d| d != 2;
+        let ready = |d| d == 3 || d == 4;
+        assert_eq!(next_ready(&mut order, 8, wanted, ready), Some(3));
+        assert_eq!(order, [4, 1], "3 taken, 2 dropped, 1 moved back");
+        assert_eq!(next_ready(&mut order, 8, wanted, ready), Some(4));
+        assert_eq!(order, [1]);
+        assert_eq!(next_ready(&mut order, 8, wanted, ready), None);
+        assert_eq!(order, [1], "still wanted");
+    }
+
+    #[test]
+    fn at_most_cap_entries_are_looked_at_a_call_and_the_scan_rotates() {
+        let mut order = VecDeque::from([1, 2, 3]);
+        let looked = std::cell::RefCell::new(Vec::new());
+        let ready = |d| {
+            looked.borrow_mut().push(d);
+            d == 3
+        };
+        assert_eq!(next_ready(&mut order, 2, |_| true, ready), None);
+        assert_eq!(*looked.borrow(), [1, 2], "two looked at");
+        assert_eq!(order, [3, 1, 2], "the next call starts past them");
+        assert_eq!(next_ready(&mut order, 2, |_| true, ready), Some(3));
+        assert_eq!(
+            next_ready(&mut VecDeque::new(), 2, |_| true, |_| true),
+            None
+        );
+    }
 
     /// Every job `queue` holds, in the order the workers take them.
     fn drained(queue: &mut CompileQueue<&'static str>) -> Vec<&'static str> {
