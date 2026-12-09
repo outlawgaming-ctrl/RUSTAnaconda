@@ -195,6 +195,14 @@ fn enable_debug() -> Result<(), String> {
     })?;
     // SAFETY: the interface was just returned.
     unsafe { debug.ok_or("no debug interface")?.EnableDebugLayer() };
+    enable_dred()
+}
+
+/// Turns on DRED's breadcrumbs and page fault reporting, without the
+/// debug layer (docs/shader-draw-form.md §12.4 step 63). The settings are
+/// the process's: call it before the device it is wanted on is made. Its
+/// output is read at a removal ([`Health::check`]).
+pub fn enable_dred() -> Result<(), String> {
     let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
     // SAFETY: out pointer to a local Option.
     unsafe { D3D12GetDebugInterface(&mut dred) }.map_err(|e| format!("no DRED settings: {e}"))?;
@@ -210,21 +218,19 @@ fn enable_debug() -> Result<(), String> {
 /// Watches one device for removal and records the first one seen.
 pub struct Health {
     device: ID3D12Device,
-    debug: bool,
     removal: Mutex<Option<Removal>>,
 }
 
 impl Health {
-    fn new(device: ID3D12Device, debug: bool) -> Health {
+    fn new(device: ID3D12Device) -> Health {
         Health {
             device,
-            debug,
             removal: Mutex::new(None),
         }
     }
 
     /// The device's removal, if it was removed: recorded (and logged, with
-    /// DRED's output when the debug switch is on) the first time, at
+    /// DRED's output when DRED was turned on) the first time, at
     /// `seen_at`.
     pub fn check(&self, seen_at: &str) -> Option<Removal> {
         let mut kept = self.removal.lock().unwrap_or_else(PoisonError::into_inner);
@@ -239,7 +245,8 @@ impl Health {
         let r = Removal {
             code,
             seen_at: seen_at.to_string(),
-            dred: if self.debug { self.dred() } else { Vec::new() },
+            // DRED off, its getters fail and nothing is said.
+            dred: self.dred(),
         };
         eprintln!("d3d12: {r}");
         *kept = Some(r.clone());
@@ -305,14 +312,14 @@ pub struct GpuContext {
 
 impl GpuContext {
     /// Makes a device on `adapter`, with DRED's output in the removal
-    /// record when the adapter was enumerated with the debug layer on.
+    /// record when DRED was turned on before ([`enable_dred`]).
     pub fn new(adapter: &Adapter) -> Result<GpuContext, String> {
         let mut device: Option<ID3D12Device> = None;
         // SAFETY: the adapter is live; out pointer to a local Option.
         unsafe { D3D12CreateDevice(&adapter.adapter, FEATURE_LEVEL, &mut device) }
             .map_err(|e| format!("cannot make a D3D12 device on {}: {e}", adapter.name))?;
         let device = device.ok_or("D3D12CreateDevice gave no device")?;
-        let health = Arc::new(Health::new(device.clone(), adapter.debug));
+        let health = Arc::new(Health::new(device.clone()));
         let queue = Queue::new(&device, health.clone())?;
         Ok(GpuContext {
             adapter: adapter.clone(),

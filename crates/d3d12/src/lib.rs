@@ -3,7 +3,8 @@
 //!
 //! - A `GpuContext` holds one device on an adapter enumerated once and
 //!   passed around (no statics), at the lowest feature level the work
-//!   needs. `ANACONDA_D3D12_DEBUG=1` turns on the debug layer and DRED.
+//!   needs. `ANACONDA_D3D12_DEBUG=1` turns on the debug layer and DRED;
+//!   `ANACONDA_D3D12_DRED=1` turns on DRED alone, without Graphics Tools.
 //! - Each queue has one submitter thread; its timeline fence is waited on
 //!   with `SetEventOnCompletion` and a blocking wait, never a spin, and a
 //!   watch thread per fence logs a submission the GPU has not finished
@@ -47,7 +48,7 @@ pub mod watch;
 pub mod gpu;
 
 #[cfg(windows)]
-pub use gpu::context::{Adapter, AdapterKind, GpuContext};
+pub use gpu::context::{enable_dred, Adapter, AdapterKind, GpuContext};
 #[cfg(windows)]
 pub use gpu::offscreen::Offscreen;
 #[cfg(windows)]
@@ -102,6 +103,7 @@ mod tests {
             presenter,
             sync: SyncMode::Vsync,
             debug: false,
+            dred: false,
             title_memory: Opening::FirstUse,
             draw_pipelines: false,
             draw_replay: false,

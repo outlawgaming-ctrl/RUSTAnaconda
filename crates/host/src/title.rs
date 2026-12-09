@@ -127,6 +127,17 @@ fn title_gpu(
     use anaconda_d3d12::gpu::replay::Unproven;
     use anaconda_d3d12::gpu::title_memory::TitleHeaps;
     use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
+    // DRED's settings are the process's and must precede the device they
+    // are wanted on; without them the run goes on, saying so.
+    if options.dred && !options.debug {
+        match anaconda_d3d12::enable_dred() {
+            Ok(()) => eprintln!("d3d12: DRED on, without the debug layer"),
+            Err(e) => eprintln!(
+                "d3d12: {}=1 but {e}; running without DRED",
+                anaconda_d3d12::options::DRED_SWITCH
+            ),
+        }
+    }
     // The title's device makes every pipeline, so the debug layer must be
     // asked for here for `ANACONDA_D3D12_DEBUG` to reach a refusal's line.
     let gpu = Arc::new(GpuContext::new(&Adapter::enumerate(

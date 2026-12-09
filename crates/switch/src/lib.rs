@@ -182,7 +182,13 @@ pub const REGISTRY: &[Switch] = &[
         name: "ANACONDA_D3D12_DEBUG",
         kind: Kind::Debug,
         default: Default::Flag(false),
-        doc: "1: the D3D12 debug layer and DRED (breadcrumbs and page faults logged when the device is removed), on the title's device too, so a refused pipeline's line names the layer's errors. Slow. Needs Graphics Tools: without them the title runs with no GPU (\"no GPU for the title's memory\").",
+        doc: "1: the D3D12 debug layer and DRED (breadcrumbs and page faults logged when the device is removed), on the title's device too, so a refused pipeline's line names the layer's errors. Slow. Needs Graphics Tools: without them the title runs with no GPU (\"no GPU for the title's memory\"); ANACONDA_D3D12_DRED gives DRED without them.",
+    },
+    Switch {
+        name: "ANACONDA_D3D12_DRED",
+        kind: Kind::Debug,
+        default: Default::Flag(false),
+        doc: "1: DRED's breadcrumbs and page fault reporting without the debug layer, logged when the device is removed. Needs no Graphics Tools; when Windows gives no DRED settings that is logged and the run goes on without. Costs a few percent.",
     },
     Switch {
         name: "ANACONDA_TITLE_MEMORY_OPEN",
