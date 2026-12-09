@@ -21,6 +21,8 @@ use std::ffi::c_void;
 use std::fmt;
 use std::sync::{Mutex, MutexGuard};
 
+mod span;
+
 /// The console's physical page: 64 KiB.
 pub(crate) const PAGE: u64 = 1 << 16;
 /// A page's number is its first 4 KiB frame's: the title keeps `number >>
@@ -547,6 +549,160 @@ pub(crate) fn pool_page(pool: u64, pages: u64, index: u64) -> PoolPage {
     pool_page_in(&physical(), pool, pages, index)
 }
 
+/// Why pages of a registered range cannot be mapped as one view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum PoolRefusal {
+    /// A page at or past the range's end.
+    PastThePool,
+    /// A page no view maps.
+    NotMapped,
+    /// The pages are not consecutive pages of one section.
+    NotOneRun,
+}
+
+impl fmt::Display for PoolRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            PoolRefusal::PastThePool => "a pool page is past the pool",
+            PoolRefusal::NotMapped => "a pool page is not mapped",
+            PoolRefusal::NotOneRun => "the pool pages are not one section's run",
+        })
+    }
+}
+
+/// The page that pages `first..first + count` of the `pool_pages` pages
+/// at `pool` begin with, when they are consecutive pages of one section, so
+/// one view maps them all.
+fn pool_run_in(
+    p: &Physical,
+    pool: u64,
+    pool_pages: u64,
+    first: u64,
+    count: u64,
+) -> Result<u64, PoolRefusal> {
+    let mut start = None;
+    for i in 0..count {
+        let index = first.checked_add(i).ok_or(PoolRefusal::PastThePool)?;
+        let page = match pool_page_in(p, pool, pool_pages, index) {
+            PoolPage::Mapped(number) => number / FRAMES_PER_PAGE,
+            PoolPage::NotMapped => return Err(PoolRefusal::NotMapped),
+            PoolPage::PastThePool => return Err(PoolRefusal::PastThePool),
+        };
+        let page0 = *start.get_or_insert(page);
+        if page != page0 + i {
+            return Err(PoolRefusal::NotOneRun);
+        }
+    }
+    let page0 = start.ok_or(PoolRefusal::NotMapped)?;
+    let one = p
+        .sections
+        .iter()
+        .any(|s| s.first <= page0 && page0 + count <= s.first + s.count);
+    one.then_some(page0).ok_or(PoolRefusal::NotOneRun)
+}
+
+/// Whether `[at, at + pages * PAGE)` lies inside one physical-page range.
+fn in_one_range_in(p: &Physical, at: u64, pages: u64) -> bool {
+    let end = pages.checked_mul(PAGE).and_then(|len| at.checked_add(len));
+    end.is_some_and(|end| p.ranges.iter().any(|r| r.start <= at && end <= r.end))
+}
+
+/// What an unmap of a span did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Unmapped {
+    /// Views unmapped.
+    pub(crate) views: u64,
+    /// Pages of the span those views mapped.
+    pub(crate) pages: u64,
+    /// Views mapped again for the parts of a view outside the span.
+    pub(crate) remade: u64,
+    /// Of those, the views that give the CPU an access the range's
+    /// protection does not.
+    pub(crate) widened: u64,
+}
+
+/// Unmaps `pages` pages from `at`, inside one physical-page range: every
+/// view there is unmapped whole and the parts of it outside the span are
+/// mapped again; pages that are holes already are done.
+fn unmap_span_in(p: &mut Physical, at: u64, pages: u64) -> Result<Unmapped, String> {
+    if pages == 0 {
+        return Ok(Unmapped::default());
+    }
+    let len = pages.checked_mul(PAGE);
+    let end = len.and_then(|len| at.checked_add(len));
+    let i = end
+        .and_then(|end| p.ranges.iter().position(|r| r.start <= at && end <= r.end))
+        .ok_or_else(|| format!("{at:#x}+{pages:#x} pages is not inside one physical-page range"))?;
+    let end = end.unwrap_or(at);
+    let views = &p.ranges[i].views;
+    let starts: Vec<u64> = views
+        .range(..end)
+        .filter(|&(&s, v)| s + v.len > at)
+        .map(|(&s, _)| s)
+        .collect();
+    let mut out = Unmapped::default();
+    for start in starts {
+        let view = unview(&mut p.ranges[i], start)
+            .ok_or_else(|| format!("the view at {start:#x} did not unmap"))?;
+        out.views += 1;
+        out.pages += overlap(at, end, start, start + view.len) / PAGE;
+        for (a, e) in span::trimmed((start, start + view.len), (at, end))
+            .into_iter()
+            .flatten()
+        {
+            let page = view.page + (a - start) / PAGE;
+            out.widened += u64::from(view_run(p, a, page, (e - a) / PAGE, Some(view.host))?);
+            out.remade += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// The host protection of a view the queue's page mappings make:
+/// `PAGE_READWRITE`, since a GPU heap opens only over readable pages.
+const QUEUE_VIEW_PROTECTION: u32 = 0x04;
+
+/// The physical-page table, locked across one call of the queue's page
+/// mappings (docs/shader-draw-form.md §12.4 step 60b), so its checks and
+/// its views see one state.
+pub(crate) struct Table(MutexGuard<'static, Physical>);
+
+/// The physical-page table, locked.
+pub(crate) fn lock() -> Table {
+    Table(physical())
+}
+
+impl Table {
+    /// The first page of the run pages `first..first + count` of the
+    /// `pool_pages` pages at `pool` are, or why they are not one run.
+    pub(crate) fn pool_run(
+        &self,
+        pool: u64,
+        pool_pages: u64,
+        first: u64,
+        count: u64,
+    ) -> Result<u64, PoolRefusal> {
+        pool_run_in(&self.0, pool, pool_pages, first, count)
+    }
+
+    /// Whether `pages` pages from `at` lie inside one physical-page range.
+    pub(crate) fn in_one_range(&self, at: u64, pages: u64) -> bool {
+        in_one_range_in(&self.0, at, pages)
+    }
+
+    /// Maps `pages` pages from `page` at `at` as one read-write view, over
+    /// holes only; whether that gives the CPU an access the range's
+    /// protection does not, or why it was not mapped.
+    pub(crate) fn map_pages(&mut self, at: u64, page: u64, pages: u64) -> Result<bool, String> {
+        view_run(&mut self.0, at, page, pages, Some(QUEUE_VIEW_PROTECTION))
+    }
+
+    /// Unmaps `pages` pages from `at` (see [`unmap_span_in`]).
+    pub(crate) fn unmap_span(&mut self, at: u64, pages: u64) -> Result<Unmapped, String> {
+        unmap_span_in(&mut self.0, at, pages)
+    }
+}
+
 pub(crate) const OWN: &[(&str, *const c_void)] = &[
     (
         "xmem.dll!XMemAllocatePhysicalPages",
@@ -892,6 +1048,92 @@ mod tests {
     }
 
     #[test]
+    fn a_pool_run_is_consecutive_pages_of_one_section() {
+        // The pool is the table's range: pool pages 1 and 2 are pages 3
+        // and 4; pool pages 0 and 3 are holes.
+        let p = table();
+        assert_eq!(pool_run_in(&p, START, 4, 1, 2), Ok(3));
+        assert_eq!(pool_run_in(&p, START, 4, 2, 1), Ok(4), "the last mapped");
+        assert_eq!(
+            pool_run_in(&p, START, 3, 2, 2),
+            Err(PoolRefusal::PastThePool),
+            "one past the pool's end"
+        );
+        assert_eq!(
+            pool_run_in(&p, START, u64::MAX, u64::MAX / PAGE + 1, 1),
+            Err(PoolRefusal::PastThePool),
+            "index times page overflows"
+        );
+        assert_eq!(
+            pool_run_in(&p, START, u64::MAX, u64::MAX, 2),
+            Err(PoolRefusal::PastThePool),
+            "the index overflows"
+        );
+        assert_eq!(pool_run_in(&p, START, 4, 0, 2), Err(PoolRefusal::NotMapped));
+        assert_eq!(pool_run_in(&p, START, 4, 2, 2), Err(PoolRefusal::NotMapped));
+        // Pool pages whose pages are not consecutive.
+        let mut q = table();
+        let view = View {
+            len: PAGE,
+            page: 1,
+            host: 4,
+        };
+        q.ranges[0].views.insert(START + 3 * PAGE, view);
+        q.ranges[0].views.insert(START, view);
+        assert_eq!(
+            pool_run_in(&q, START, 4, 0, 2),
+            Err(PoolRefusal::NotOneRun),
+            "pages 1 and 3"
+        );
+        assert_eq!(pool_run_in(&q, START, 4, 2, 2), Err(PoolRefusal::NotOneRun));
+        // Consecutive pages across two sections.
+        let mut r = table();
+        r.sections[0].count = 3;
+        r.sections.push(Section {
+            first: 4,
+            count: 1,
+            handle: 0,
+        });
+        assert_eq!(pool_run_in(&r, START, 4, 1, 2), Err(PoolRefusal::NotOneRun));
+        assert_eq!(pool_run_in(&r, START, 4, 2, 1), Ok(4));
+    }
+
+    #[test]
+    fn a_span_lies_inside_one_range_or_is_refused() {
+        let mut p = table();
+        p.ranges.push(Range {
+            start: START + 4 * PAGE,
+            end: START + 8 * PAGE,
+            protection: 4,
+            holes: vec![(START + 4 * PAGE, START + 8 * PAGE)],
+            views: BTreeMap::new(),
+        });
+        assert!(in_one_range_in(&p, START, 4));
+        assert!(in_one_range_in(&p, START + 4 * PAGE, 4));
+        assert!(!in_one_range_in(&p, START + 3 * PAGE, 2), "across two");
+        assert!(!in_one_range_in(&p, START, 9));
+        assert!(!in_one_range_in(&p, u64::MAX - PAGE, 2), "overflows");
+        let refused = unmap_span_in(&mut p, START + 3 * PAGE, 2);
+        assert!(refused.unwrap_err().contains("not inside one"));
+    }
+
+    #[test]
+    fn an_unmap_over_holes_only_is_done() {
+        let mut p = table();
+        assert_eq!(unmap_span_in(&mut p, START, 1), Ok(Unmapped::default()));
+        assert_eq!(
+            unmap_span_in(&mut p, START + 3 * PAGE, 1),
+            Ok(Unmapped::default())
+        );
+        // No pages: nothing, not the view around the address.
+        assert_eq!(
+            unmap_span_in(&mut p, START + 2 * PAGE, 0),
+            Ok(Unmapped::default())
+        );
+        assert_eq!(p.ranges[0].views.len(), 1);
+    }
+
+    #[test]
     fn a_registered_range_says_what_the_host_holds_over_it() {
         let p = table();
         let whole = registered_as(&p, START, START + 4 * PAGE);
@@ -1136,6 +1378,65 @@ mod tests {
             assert_eq!(*(base as *const u64), 5);
             assert_eq!(*((base + PAGE) as *const u64), 6);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_pool_pages_map_at_a_second_address_and_unmap_in_part() {
+        // Two host placeholder ranges (MEM_LARGE_PAGES | MEM_PHYSICAL |
+        // MEM_RESERVE): a read-write pool and a range the CPU may not touch.
+        let reserve = |protection| {
+            super::super::xmem::virtual_alloc_for_test(
+                std::ptr::null_mut(),
+                4 << 16,
+                0x2040_2000,
+                0x23,
+                protection,
+            ) as u64
+        };
+        let (pool, gpu) = (reserve(0x4), reserve(0x2001));
+        assert!(pool != 0 && gpu != 0);
+        let mut n = 4;
+        let mut pages = [0u64; 4];
+        assert_eq!(allocate(0x380, &mut n, pages.as_mut_ptr()), 1);
+        assert_eq!(
+            map(pool as *mut c_void, 4, pages.as_ptr()),
+            pool as *mut c_void
+        );
+        let read = |at: u64| {
+            // SAFETY: a mapped page, read by the test that mapped it.
+            unsafe { *(at as *const u64) }
+        };
+        for i in 1..4 {
+            // SAFETY: the pool's read-write pages.
+            unsafe { *((pool + i * PAGE) as *mut u64) = 10 + i };
+        }
+        let mut table = lock();
+        let first = table.pool_run(pool, 4, 1, 3).unwrap();
+        assert_eq!(
+            table.map_pages(gpu, first, 3),
+            Ok(true),
+            "read-write host view"
+        );
+        // The same memory at both addresses.
+        assert_eq!([0, 1, 2].map(|i| read(gpu + i * PAGE)), [11, 12, 13]);
+        // Its middle page unmapped: the rest mapped again, same bytes.
+        let middle = table.unmap_span(gpu + PAGE, 1).unwrap();
+        assert_eq!(
+            middle,
+            Unmapped {
+                views: 1,
+                pages: 1,
+                remade: 2,
+                widened: 2
+            }
+        );
+        assert_eq!([read(gpu), read(gpu + 2 * PAGE)], [11, 13]);
+        // All of it unmapped, then mapped again as one longer run over the
+        // joined holes.
+        assert_eq!(table.unmap_span(gpu, 4).map(|u| u.views), Ok(2));
+        assert_eq!(table.map_pages(gpu, first - 1, 4), Ok(true));
+        assert_eq!([1, 2, 3].map(|i| read(gpu + i * PAGE)), [11, 12, 13]);
     }
 
     #[cfg(windows)]
