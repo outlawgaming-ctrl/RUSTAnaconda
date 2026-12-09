@@ -1,4 +1,5 @@
 use super::*;
+use crate::draw::{declared_parameters, Linkage, PixelLaunch};
 use crate::{lower, lower_lane};
 use anaconda_rdna::EXP_MRT_LAST;
 
@@ -243,6 +244,28 @@ fn the_assembly_entry_draws_a_counted_primitive_and_counts_a_stopped_group() {
     ] {
         assert!(status.contains(line), "{line}");
     }
+}
+
+#[test]
+fn the_assembly_entry_and_its_pixel_declare_parameters_exported_out_of_order_alike() {
+    // Slots placed in visit order, not parameter order.
+    let targets = [
+        EXP_PRIM,
+        EXP_POS_FIRST,
+        EXP_PARAM_FIRST + 7,
+        EXP_PARAM_FIRST + 2,
+    ];
+    let lowered = naming(&[BRANCH_5], &targets.map(Slot::Export));
+    let text = assembly(&lowered).unwrap();
+    let linkage = Linkage {
+        parameters: Vec::new(),
+        handed_on: Some(lowered.handed_on()),
+    };
+    let pixel = lower_lane(&[ENDPGM], STEP_LIMIT)
+        .pixel(&linkage, &[], &PixelLaunch::default())
+        .unwrap();
+    assert_eq!(declared_parameters(&pixel, "Linked"), [2, 7]);
+    assert_eq!(declared_parameters(&text, "Vertex"), [2, 7]);
 }
 
 #[test]

@@ -1074,13 +1074,19 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
     }
 
     /// The parameters [`vertex`](Lowered::vertex) hands on, in order: those
-    /// the program exports.
+    /// the program exports, by number. Every stage declares them in this
+    /// order, as the pixel takes them in: the layout's order is the order
+    /// its slots were first visited, which a branch can put out of order,
+    /// and the host matches the stages register for register (§12.4
+    /// step 54).
     pub fn handed_on(&self) -> Vec<u8> {
         let parameters = exports(self, Kind::Parameter);
-        parameters
+        let mut handed_on: Vec<u8> = parameters
             .iter()
             .map(|(target, _)| target - EXP_PARAM_FIRST)
-            .collect()
+            .collect();
+        handed_on.sort_unstable();
+        handed_on
     }
 
     /// What the pixel entry of this program takes from a setup geometry
@@ -1543,6 +1549,29 @@ mod tests {
                 refused
             );
         }
+    }
+
+    #[test]
+    fn a_vertex_and_its_pixel_declare_parameters_exported_out_of_order_alike() {
+        // Slots placed in visit order, not parameter order.
+        let lowered = naming(&[
+            Slot::Export(EXP_PARAM_FIRST + 7),
+            Slot::Export(EXP_PARAM_FIRST + 2),
+            Slot::Export(EXP_POS_FIRST),
+        ]);
+        let vertex = lowered.vertex(&Launch::default()).unwrap();
+        let linkage = Linkage {
+            parameters: Vec::new(),
+            handed_on: Some(lowered.handed_on()),
+        };
+        let pixel = naming(&[])
+            .pixel(&linkage, &[], &PixelLaunch::default())
+            .unwrap();
+        // The host matches them register for register.
+        assert_eq!(declared_parameters(&pixel, "Linked"), [2, 7]);
+        assert_eq!(declared_parameters(&vertex, "Vertex"), [2, 7]);
+        let rectangle = rectangle(&lowered.handed_on(), None);
+        assert_eq!(declared_parameters(&rectangle, "Vertex"), [2, 7]);
     }
 
     #[test]
