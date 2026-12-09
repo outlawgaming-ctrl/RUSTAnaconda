@@ -5749,10 +5749,13 @@ compute, and drawn from what the waves exported.
     run: once a lane of the draw or dispatch stopped there, a new
     invocation is left stopped at the step limit unrun and counted in the
     same slot. The read races on purpose (a lane that misses it runs to
-    the limit itself). Both draw entries and both compute entries call
-    it; a mesh shader's waves pass has no `stops` buffer, so its waves
-    all run (the pixels it draws have the test). The pinned entry
-    digests moved by this text alone.
+    the limit itself). The slot is read once an invocation. Both draw
+    entries call it. A compute wave runs to its own limit only: in a
+    group pass a launch test left a later group unrun where the group
+    interpreter runs it, and the WARP group-pass tests disagreed, so the
+    compute entries' text is as before. A mesh shader's waves pass has
+    no `stops` buffer, so its waves all run (the pixels it draws have
+    the test). The draw entries' pinned digest moved by this text alone.
     (c) Counted on the host from the stops it already reads after the
     fence wait, no new readback or wait: `Hatch::GpuStepLimitHit` once
     per stage of a made draw or dispatch whose step-limit slot is
@@ -5781,8 +5784,8 @@ compute, and drawn from what the waves exported.
     headless with synthetic values (a branch-to-self program through
     every entry path holding its kind's limit, `u32::MAX` with the switch
     at 0 and the asked value otherwise, the interpreter stopping it at
-    exactly the limit; the switch's values; each draw and compute entry
-    holding the launch test once and the mesh waves pass none; the
+    exactly the limit; the switch's values; each draw entry holding the
+    launch test once and the compute entries and mesh waves pass none; the
     stages counted, the geometry buffer's slot 0 not; the hatch counted
     and zeroed on a host failure; the held line and the slow-wait line
     byte for byte; the last pieces' lines; the dump due once; the hung

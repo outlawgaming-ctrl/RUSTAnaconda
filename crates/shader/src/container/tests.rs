@@ -2322,8 +2322,11 @@ fn a_draw_or_dispatch_with_a_lane_at_the_step_limit_launches_no_more_lanes() {
     for (kind, hlsl, _) in branch_to_self_entries(StepLimits::BUILT_IN) {
         let launched = hlsl.matches("run_unless_limited();").count();
         let tested = hlsl.matches("if (stops[STOP_STEP_LIMIT] != 0u)").count();
-        if kind == "mesh" {
-            // Its waves pass has no stops buffer: the pixels it draws have.
+        if kind == "mesh" || kind.contains("compute") {
+            // A mesh waves pass has no stops buffer: the pixels it draws
+            // have. A compute wave runs at most its own limit: a launch
+            // test there would leave a later group unrun, which the group
+            // interpreter does not do.
             assert_eq!((launched, tested), (0, 0), "{kind}");
         } else {
             assert_eq!((launched, tested), (1, 1), "{kind}");

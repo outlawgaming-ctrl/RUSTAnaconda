@@ -359,12 +359,11 @@ fn a_compute_entry_without_lds_or_barrier_is_what_it_was() {
 }
 
 /// [`a_compute_entry_without_lds_or_barrier_is_what_it_was`]'s digest,
-/// moved only by the prelude's 24-bit multiply (step 37) and the launch
-/// test of step 61 (`RUN_UNLESS_LIMITED`, read once an invocation, in place of `run();`, the text
-/// diffed to differ in that alone). A default entry is given three
+/// moved only by the prelude's 24-bit multiply (step 37); step 61's
+/// launch test is the draw entries' alone. A default entry is given three
 /// regions, as before step 46; only a wide one ([`lower_compute_wide`]) is
 /// given more.
-const PINNED_ENTRIES: u64 = 7_880_791_988_742_986_417;
+const PINNED_ENTRIES: u64 = 2_055_670_204_638_256_535;
 
 #[test]
 fn a_group_entry_launches_each_wave_and_runs_them_from_barrier_to_barrier() {
@@ -723,7 +722,7 @@ fn a_wide_entry_reports_its_last_missed_address_after_the_stop_slots_and_no_othe
                 "declared, cleared"
             );
             let cleared = entry.rfind("missed_set = 0u;").unwrap();
-            let run = "run_unless_limited();";
+            let run = "run();";
             let ran = cleared + entry[cleared..].find(run).unwrap();
             assert!(ran < called, "{entry}");
             assert!(!entry[ran + 1..called].contains(run), "{entry}");
@@ -769,9 +768,10 @@ fn the_not_given_stop_slots_are_those_of_a_load_not_given_in_either_entry() {
 }
 
 #[test]
-fn every_compute_entry_runs_its_waves_only_while_no_lane_of_its_dispatch_hit_the_step_limit() {
-    // Step 61: one wave alone, a group run together (a barrier), and the
-    // wide form of each.
+fn no_compute_entry_skips_a_wave_for_another_waves_step_limit() {
+    // Step 61: each wave stops at its own limit; the launch test is the
+    // draw entries' alone, since a group pass's later groups would be left
+    // unrun where the group interpreter runs them.
     let alone = program(&STORE_X2);
     let together = [&LDS_WRITE_READ2[..], &[BARRIER, ENDPGM]].concat();
     for words in [alone, together] {
@@ -780,14 +780,9 @@ fn every_compute_entry_runs_its_waves_only_while_no_lane_of_its_dispatch_hit_the
             lower_compute_wide(&words, STEP_LIMIT),
         ] {
             let entry = lowered.compute_waves(GROUP_THREADS).unwrap();
-            assert!(entry.contains("void run_unless_limited()"));
-            assert!(entry.contains("if (stops[STOP_STEP_LIMIT] != 0u)"));
-            // The helper's own call of the run is the only one left.
-            assert_eq!(entry.matches("run_unless_limited();").count(), 1);
-            assert_eq!(entry.matches(" run();").count(), 1, "{entry}");
+            assert!(!entry.contains("run_unless_limited"), "{entry}");
         }
     }
-    // A mesh shader's waves pass has no stops buffer to read.
     let mesh = lower(&program(&STORE_X2), STEP_LIMIT).mesh_waves().unwrap();
     assert!(!mesh.contains("run_unless_limited"));
 }

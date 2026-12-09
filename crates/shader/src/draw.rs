@@ -451,10 +451,11 @@ InterlockedAdd(stops[slot], 1u);
 /// read races on purpose: a lane that misses the count runs to the limit
 /// itself, and the piece was already a stopped piece. With no limit
 /// (`u32::MAX`) the slot never counts, so every lane runs. Both draw
-/// entries and both compute entries call it in place of `run()`; a mesh
-/// shader's waves pass has no `stops` buffer and runs every wave. The
-/// slot is read once an invocation: a group pass's waves all follow what
-/// the group saw at its first run, as the interpreter runs a group whole.
+/// entries call it in place of `run()`. A compute wave runs to its own
+/// limit only: a launch test there would leave a later group unrun where
+/// the group interpreter runs it. A mesh shader's waves pass has no
+/// `stops` buffer and runs every wave. The slot is read once an
+/// invocation.
 pub(crate) const RUN_UNLESS_LIMITED: &str = "
 // Runs the wave, or leaves it stopped at the step limit unrun once a lane
 // of this piece stopped there before this invocation's first run.

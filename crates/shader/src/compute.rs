@@ -19,7 +19,7 @@
 //! do; within a wave the lanes write in ascending order, as the
 //! interpreter's do (`anaconda_wave::store`).
 
-use crate::draw::{COUNT_STOP, FIRST_REASON_SLOT, RUN_UNLESS_LIMITED, STEP_LIMIT_SLOT};
+use crate::draw::{COUNT_STOP, FIRST_REASON_SLOT, STEP_LIMIT_SLOT};
 use crate::emit::{written_regions, Emitter};
 use crate::state::{Slot, LAUNCH_FIRST_GROUP, LAUNCH_GROUP_SGPR, SLOTS};
 use crate::{indented, lowered, DrawError, Lowered, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST};
@@ -312,7 +312,6 @@ impl Lowered {
         );
         text += &self.program;
         text += COUNT_STOP;
-        text += RUN_UNLESS_LIMITED;
         if self.reports_miss() {
             text += REPORT_MISS;
         }
@@ -327,7 +326,7 @@ wave_base = wave.x * WAVE_DWORDS;
 ";
             text +=
                 &self.launch_statements("wave.x", ["LAUNCH_EXEC_LOW", "LAUNCH_EXEC_HIGH"], "lane");
-            text += "run_unless_limited();\nif (ld(STATUS) != ENDED)\n{\n";
+            text += "run();\nif (ld(STATUS) != ENDED)\n{\n";
             text += self.stopped_calls();
             text += "}\n}\n";
         }
@@ -448,7 +447,7 @@ live = 0u;
 wave_base = (wave.x * GROUP_WAVES + v) * WAVE_DWORDS;
 if (ld(STATUS) == RUNNING)
 {{
-{clear}run_unless_limited();
+{clear}run();
 {report}}}
 {release}}}
 }}
