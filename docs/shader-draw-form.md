@@ -5882,3 +5882,80 @@ compute, and drawn from what the waves exported.
     `ANACONDA_GPU_STEP_LIMIT=0` says whether step 61's limit in the
     entries' text is why. No device removal and no title exception,
     with and without the switch.
+63. Built, name the hang: DRED without the debug layer, and the list
+    that failed named where it fails. Found from the logs of runs that
+    lost the device, before any code: the loss came milliseconds after
+    the first submission of one mesh pipeline (three full-resolution
+    targets, two groups in one pass), while every earlier submission
+    finished, the longest in well under a second. Windows reports a GPU
+    fault (a page fault or an engine exception) with the same code as a
+    timeout, and its timeout is 2 s by default, so the loss reads as a
+    fault, not a long command; our text for the code said only "a
+    command ran too long". Step 61's lines did print, at the execute's
+    end and under the words "the list that failed": the loss was seen in
+    a wait inside the execute (an indirect flush), which only marked the
+    replay failed, so the rest of the execute was refused for `Host`
+    first. And they named pieces of lists that had already run.
+    (a) `ANACONDA_D3D12_DRED` (`Kind::Debug`, off): DRED's breadcrumbs
+    and page fault reporting without the debug layer, which needs
+    Graphics Tools (that is why `ANACONDA_D3D12_DEBUG=1` gave no GPU).
+    `enable_dred` is split out of the debug layer's setup and called
+    before the title's device is made; when Windows gives no DRED
+    settings that is logged and the run goes on without. Microsoft
+    names no need for Graphics Tools but does not say so outright. DRED
+    is read at every removal: off, its getters fail and nothing is said.
+    Microsoft states a cost of 2 to 5 percent.
+    (b) DRED's lines, from pure functions in `removal.rs`: the count of
+    command lists finished and not; for each unfinished one (at most
+    16) the operations done of its count, the last finished and the
+    next, and eight operations each side, runs folded; the history is
+    read modulo its ring of 65,536. Then the page fault address with
+    each live and recently freed allocation that held it, "no
+    allocation, live or freed, held that address", or "no page fault
+    reported". Operation and allocation names come from the `windows`
+    crate's constants, any other by its number. The removed reason
+    reads "device hung (a command ran too long, or the GPU faulted)".
+    The submit thread logs an `ExecuteCommandLists` and `Signal` that
+    took 250 ms or more, since the hang watch times a submission only
+    from after them: a blocked submit would put a timeout back in play.
+    (c) The recorder's failure sites share `Recorder::fail`, which logs
+    the failure where it is seen, once, with the list's pieces. After
+    each flush wait that returned it notes `Resolve::pending_count`;
+    each piece line says "ran" or "not shown to have run", every piece
+    not shown to have run first in the budget of 16. A draw's line says
+    its render targets and whether it is its description's first made
+    draw. Both lines keep the words "the list that failed" for a grep.
+    No bound was built: the draw at the loss has two groups, draws of
+    over a hundred groups ran before it, and a loss in milliseconds is
+    no long command. A stops buffer and launch test in the mesh waves
+    pass, a groups-per-submission bound and a split after a number of
+    mesh passes wait for evidence that a command runs long. Nothing is
+    skipped or approximated, so no hatch.
+    Proof: compiled for Linux and for a Windows target; unit tested
+    headless with synthetic values (a finished list, a list stopped in
+    the middle, at its first and at its last operation, runs folded, an
+    unknown operation, a history longer than the ring and the window
+    starting at its oldest kept operation, lists past the budget, a
+    fault with live and freed allocations named and not, a fault with
+    none, no fault; the piece lines with none run, all run, a split in
+    the middle and more not run than the budget; the piece names; the
+    switch reaching its option); each bound of the history and the
+    pieces' window seen failing without it. The WARP removal test now
+    turns DRED on and reads its lines without checking them, and the
+    recorder's and DRED's Windows code are compiled only. Not run on
+    WARP or in the game.
+    What a run must show (as built, with `ANACONDA_D3D12_DRED=1`): the
+    line that DRED is on, or that Windows gave no settings; at the
+    removal the "DRED: command list" lines, whose next operation tells
+    the pixel side (`DrawInstanced`) from the waves pass (`Dispatch`);
+    "DRED: page fault at" with its allocations, or "no page fault
+    reported" (a freed allocation is a stale address on our side, none an
+    address never made, no fault the pipeline or the driver); "the list
+    that failed" lines right after the removal, with the pieces not
+    shown to have run and whether the three-target mesh draw is among
+    them as a first made draw; no "submitting fence value" line near the
+    removal. A control run with that description outside
+    `ANACONDA_DRAW_RESOLVE` says whether the loss is its alone. Late fps
+    with and without the switch states its cost here. If DRED does not
+    name the draw, the follow-up submits each description's first made
+    draw in a list of its own.
