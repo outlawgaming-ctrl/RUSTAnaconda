@@ -560,6 +560,25 @@ pub(crate) fn stage_fields<'a>(
     text
 }
 
+/// The parameter numbers structure `name` of entry text `hlsl` declares,
+/// in declaration order (its `PARAMn` semantics, as [`stage_fields`]
+/// writes them): empty for no such structure. A refused pipeline's line
+/// gives the vertex side's `Vertex` and the pixel's `Linked` by it, as
+/// the host matches them register for register.
+pub fn declared_parameters(hlsl: &str, name: &str) -> Vec<u8> {
+    let Some(start) = hlsl.find(&format!("struct {name}\n")) else {
+        return Vec::new();
+    };
+    let body = &hlsl[start..];
+    let body = &body[..body.find("};").unwrap_or(body.len())];
+    body.lines()
+        .filter_map(|line| {
+            let (_, n) = line.trim().strip_suffix(';')?.rsplit_once(": PARAM")?;
+            n.parse().ok()
+        })
+        .collect()
+}
+
 /// The fields a setup geometry entry hands on and an interpolating pixel
 /// takes in.
 fn linked_fields(setup: &Setup) -> String {
@@ -1579,6 +1598,28 @@ mod tests {
         assert!(text.contains(second));
         assert!(rectangle(&[], None)
             .contains("struct Vertex\n{\n    float4 position : SV_Position;\n};"));
+    }
+
+    #[test]
+    fn declared_parameters_are_read_in_declaration_order() {
+        let fields = stage_fields(&[7, 2, 30], None);
+        let text = format!("struct Other\n{{\nuint4 a : PARAM5;\n}};\nstruct Vertex\n{{\n{fields}}};\nuint4 b : PARAM9;\n");
+        assert_eq!(declared_parameters(&text, "Vertex"), [7, 2, 30]);
+        assert_eq!(declared_parameters(&text, "Other"), [5]);
+        assert!(declared_parameters(&text, "Linked").is_empty());
+        // Setup fields and the position are not parameters.
+        let setup = format!(
+            "struct Linked\n{{\n{}}};\n",
+            stage_fields(
+                &[4],
+                Some(&Setup {
+                    read: vec![4],
+                    diff10: vec![(4, 1)],
+                    diff20: vec![(4, 3)],
+                })
+            )
+        );
+        assert_eq!(declared_parameters(&setup, "Linked"), [4]);
     }
 
     /// The fields of structure `name` in `text`, one a line.

@@ -16,23 +16,24 @@ use crate::shader_compiler::{dxc_profile, uses_dxc};
 use anaconda_memory::list::replay::Unresolved;
 use anaconda_memory::list::resolve::DrawFacts;
 use anaconda_memory::{
-    CompileCounts, ComputeProgram, Descriptions, DrawPipeline, KeyBytes, PipelineCounts, StageTime,
+    CallingCreates, CompileCounts, ComputeProgram, Descriptions, DrawPipeline, KeyBytes,
+    PipelineCounts, StageTime,
 };
 use anaconda_pipeline::launch::StageMap;
 use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
 use anaconda_shader::container::compute_entry_wide;
 use anaconda_shader::{
-    fxc_takes, shape_table_entries, tables_in_buffers, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST,
-    COMPUTE_STOPS, ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS, IMAGE_REGISTER, MEMORY1_REGISTER,
-    PIXEL_PROFILE, PIXEL_STOPS, PROFILE, SHAPE_ARGS_REGISTER, SHAPE_ROWS_REGISTER, VERTEX_PROFILE,
-    VERTEX_STOPS, WAVES_REGISTER, WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER,
-    WRITABLE_MEMORY_REGISTER, WRITABLE_MEMORY_REGISTERS,
+    declared_parameters, fxc_takes, shape_table_entries, tables_in_buffers, COMPUTE_REGIONS,
+    COMPUTE_REGIONS_FIRST, COMPUTE_STOPS, ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS, IMAGE_REGISTER,
+    MEMORY1_REGISTER, PIXEL_PROFILE, PIXEL_STOPS, PROFILE, SHAPE_ARGS_REGISTER,
+    SHAPE_ROWS_REGISTER, VERTEX_PROFILE, VERTEX_STOPS, WAVES_REGISTER, WRITABLE_MEMORY1_REGISTER,
+    WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER, WRITABLE_MEMORY_REGISTERS,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, CString};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::{Interface, PCSTR};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::{
@@ -814,6 +815,8 @@ pub struct DrawPipelines {
     /// The graphics pipeline states, with a mesh pipeline's waves, made on
     /// the replay thread ([`finish`](DrawPipelines::finish)).
     draw_driver: StageTime,
+    /// Each of those creates apart, graphics and waves (§12.4 step 53).
+    calling_creates: CallingCreates,
 }
 
 /// The bytes of text `key` holds: its entries' HLSL and its formats.
@@ -1024,6 +1027,7 @@ impl DrawPipelines {
             key_bytes: KeyBytes::default(),
             not_made: 0,
             draw_driver: StageTime::default(),
+            calling_creates: CallingCreates::default(),
         }
     }
 
@@ -1045,6 +1049,7 @@ impl DrawPipelines {
             not_made: self.not_made,
             compiled_again: self.compute_states.again(),
             draw_driver: self.draw_driver,
+            calling_creates: self.calling_creates,
             never_queued_programs: indirect_stale.iter().filter(never_asked).count(),
             never_queued_descriptions: mesh_stale.iter().filter(never_described).count(),
             marked: 0,
@@ -1662,6 +1667,7 @@ impl DrawPipelines {
                 self.pipelines.len()
             );
         }
+        let creating = Instant::now();
         let made = self::pipeline(
             &self.device,
             &root,
@@ -1670,11 +1676,22 @@ impl DrawPipelines {
             ps.as_deref(),
             &targets,
             state,
-        )?;
+        );
+        let graphics = creating.elapsed();
+        self.calling_creates.add(graphics);
+        let bytes = [Some(&vs), gs.as_ref(), ps.as_ref()].map(|code| code.map_or(0, Vec::len));
+        let made =
+            made.map_err(|e| format!("{e}; {}", refusal_facts(key, &targets, bytes, graphics)))?;
+        let creating = Instant::now();
         let waves = match (&compute_root, &cs) {
-            (Some(root), Some(cs)) => Some(compute_pipeline(&self.device, root, cs)?),
+            (Some(root), Some(cs)) => Some(compute_pipeline(&self.device, root, cs)),
             _ => None,
         };
+        let waves_took = creating.elapsed();
+        if waves.is_some() {
+            self.calling_creates.add(waves_took);
+        }
+        let waves = waves.transpose()?;
         let n = self.pipelines.len();
         let driver = started.elapsed() - compiled;
         self.draw_driver.add(driver);
@@ -1683,11 +1700,13 @@ impl DrawPipelines {
             format!("for description {d}")
         });
         eprintln!(
-            "[graphics] host pipeline {n}: compiled in {} ms ({} + {} chars), made in {} ms, {asked}",
+            "[graphics] host pipeline {n}: compiled in {} ms ({} + {} chars), made in {} + {} ms \
+             (graphics + waves), {asked}",
             compiled.as_millis(),
             vertex.len(),
             pixel.as_ref().map_or(0, String::len),
-            driver.as_millis()
+            graphics.as_millis(),
+            waves_took.as_millis()
         );
         self.pipelines.push((made, waves));
         self.made.insert(key.clone(), n);
@@ -1809,6 +1828,38 @@ fn compute_pipeline_of(
         waves: None,
         tables: facts.tables.clone(),
     }
+}
+
+/// What a graphics pipeline `key` the driver refused was, for its line
+/// (§12.4 step 53): `targets`, the carried state, the vertex, geometry and
+/// pixel code's bytes (`bytes`, 0 for none), the parameters each entry
+/// declares in its `Vertex` and `Linked` structures, in order (the host
+/// matches the stages register for register), and the create's time
+/// `took`. Made only for a refusal.
+fn refusal_facts(
+    key: &PipelineKey,
+    targets: &Targets,
+    bytes: [usize; 3],
+    took: Duration,
+) -> String {
+    let (vertex, geometry, pixel, _, _, state, _) = key;
+    let [vs, gs, ps] = bytes;
+    let vertex_out = declared_parameters(vertex, "Vertex");
+    let pixel_in = pixel
+        .as_deref()
+        .map(|pixel| declared_parameters(pixel, "Linked"));
+    let geometry = geometry.as_deref().map_or(String::new(), |geometry| {
+        format!(
+            ", geometry Vertex {:?} Linked {:?}",
+            declared_parameters(geometry, "Vertex"),
+            declared_parameters(geometry, "Linked")
+        )
+    });
+    format!(
+        "refused in {} ms; code bytes vertex {vs} geometry {gs} pixel {ps}; parameters: vertex \
+         Vertex {vertex_out:?}{geometry}, pixel Linked {pixel_in:?}; {targets:?}; {state:?}",
+        took.as_millis()
+    )
 }
 
 /// What `p` makes a pipeline from.
