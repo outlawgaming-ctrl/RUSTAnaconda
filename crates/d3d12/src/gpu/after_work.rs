@@ -107,9 +107,9 @@ impl AfterWork {
         self.finish_through(|held| Some(held.pushed()))
     }
 
-    /// Blocks until every held action that writes any of the `len` bytes
-    /// at `address` has been made, with every action before it: a free of
-    /// those pages waits for no other (docs/shader-draw-form.md §12.4 step
+    /// Blocks until every held action that writes into the pages the `len`
+    /// bytes at `address` touch has been made, with every action before it:
+    /// a free of those pages waits for no other (docs/shader-draw-form.md §12.4 step
     /// 62). A `len` of 0 finishes everything, as [`AfterWork::finish`].
     /// Whether it had to block.
     pub fn finish_over(&self, address: u64, len: u64) -> bool {
@@ -186,5 +186,44 @@ fn make_in_order(gpu: &GpuContext, shared: &Shared, event: &mut Event) {
             action();
         }
         shared.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AfterWork;
+    use crate::gpu::timeline::tests::{warp, Gate};
+    use anaconda_harness::require_gpu;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    /// What this proves (docs/shader-draw-form.md §12.4 step 62): while the
+    /// GPU has not run the work an action follows, a finish over other
+    /// pages returns at once and leaves the action held, and a finish over
+    /// its page waits for it.
+    #[test]
+    fn a_finish_over_other_pages_does_not_wait_for_a_held_write() {
+        let gpu = Arc::new(require_gpu!(warp()));
+        let after_work = AfterWork::new(gpu.clone()).unwrap();
+        let gate = Gate::close(&gpu);
+        gpu.queue().submit(Vec::new()).unwrap();
+        let made = Arc::new(AtomicBool::new(false));
+        let seen = made.clone();
+        after_work.push(
+            &[(0x1_0008, 8)],
+            Box::new(move || seen.store(true, Ordering::SeqCst)),
+        );
+        let other_page = after_work.finish_over(0x2_0000, 0x1000);
+        let made_before_open = made.load(Ordering::SeqCst);
+        gate.open();
+        // Whether this one blocks depends on how soon the thread sees the
+        // gate open; either way the write is made before it returns.
+        after_work.finish_over(0x1_0000, 4);
+        assert!(!other_page, "other pages: no wait");
+        assert!(!made_before_open, "the gate holds the work");
+        assert!(
+            made.load(Ordering::SeqCst),
+            "made before its page's finish returns"
+        );
     }
 }

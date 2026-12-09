@@ -298,7 +298,7 @@ fn watch(s: &Shared) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::Timeline;
     use crate::gpu::context::{Adapter, AdapterKind, GpuContext};
     use crate::gpu::event::{Event, Waited};
@@ -310,7 +310,7 @@ mod tests {
     use windows::Win32::Graphics::Direct3D12::{ID3D12Fence, D3D12_FENCE_FLAG_NONE};
     use windows::Win32::System::Threading::GetCurrentProcess;
 
-    fn warp() -> Result<GpuContext, String> {
+    pub(in crate::gpu) fn warp() -> Result<GpuContext, String> {
         GpuContext::new(&Adapter::enumerate(AdapterKind::Warp, false)?)
     }
 
@@ -322,12 +322,12 @@ mod tests {
     /// until the test opens it. Opened on drop too, so a failed test does
     /// not leave the context's release waiting on the GPU for ever (declare
     /// it after the context, so it drops first).
-    struct Gate {
+    pub(in crate::gpu) struct Gate {
         fence: ID3D12Fence,
     }
 
     impl Gate {
-        fn close(gpu: &GpuContext) -> Gate {
+        pub(in crate::gpu) fn close(gpu: &GpuContext) -> Gate {
             // SAFETY: the device is live.
             let fence: ID3D12Fence =
                 unsafe { gpu.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
@@ -339,7 +339,7 @@ mod tests {
             Gate { fence }
         }
 
-        fn open(&self) {
+        pub(in crate::gpu) fn open(&self) {
             // SAFETY: the fence is live.
             unsafe { self.fence.Signal(OPEN) }.unwrap();
         }

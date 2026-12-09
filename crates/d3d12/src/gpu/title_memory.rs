@@ -18,6 +18,7 @@ use super::context::GpuContext;
 use super::draw::{compile_queue_counts, DrawPipelines};
 use super::replay::{Replayer, Resolve};
 use super::resolve::DrawResolver;
+use crate::completions::PAGE_BYTES;
 use crate::open_slot::{release_wait, Claim, OpenSlot, ReleaseWait};
 use crate::options::Opening;
 use anaconda_memory::list::indirect::WrittenCounts;
@@ -949,9 +950,6 @@ fn allocation_len(address: u64) -> Result<u64, String> {
 /// The most pages [`resident_pages`] asks about; a longer range is
 /// queried by region.
 const RESIDENT_PAGES_MAX: u64 = 16;
-
-/// The bytes of a page.
-const PAGE_BYTES: u64 = 0x1000;
 
 /// Whether every page from `address` to `end` passes `ok` on its
 /// protection, read from the working set: a page there is committed. None

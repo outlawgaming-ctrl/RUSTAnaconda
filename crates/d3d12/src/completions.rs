@@ -59,18 +59,20 @@ impl<A> Completions<A> {
         self.held.front().map(|&(after, _, _)| after)
     }
 
-    /// The ticket of the newest held action that writes any of the `len`
-    /// bytes at `address`; `None` when none does. Actions leave in order,
-    /// so once it is taken every older one is too. A `len` of 0 (a whole
-    /// allocation whose size is not known here) or a span past the end of
-    /// the address space names the newest held action: everything.
+    /// The ticket of the newest held action that writes into a page any of
+    /// the `len` bytes at `address` touch; `None` when none does. A free
+    /// takes whole pages, so a write next to the freed bytes in one of
+    /// them is waited for too. Actions leave in order, so once it is taken
+    /// every older one is too. A `len` of 0 (a whole allocation whose size
+    /// is not known here) or a span past the end of the address space
+    /// names the newest held action: everything.
     pub fn last_over(&self, address: u64, len: u64) -> Option<u64> {
-        let freed = address.checked_add(len).filter(|_| len != 0);
+        let pages = freed_pages(address, len);
         let newest = self.held.iter().rposition(|(_, writes, _)| {
-            freed.map_or(true, |end| {
+            pages.map_or(true, |(start, end)| {
                 writes
                     .iter()
-                    .any(|&(at, bytes)| at < end && address < at.saturating_add(bytes))
+                    .any(|&(at, bytes)| at < end && start < at.saturating_add(bytes))
             })
         })?;
         Some(self.taken + newest as u64 + 1)
@@ -98,6 +100,18 @@ impl<A> Completions<A> {
     pub fn taken_through(&self, ticket: u64) -> bool {
         self.taken >= ticket
     }
+}
+
+/// The bytes of a host page, the least a free of title memory takes.
+pub const PAGE_BYTES: u64 = 0x1000;
+
+/// The pages a free of the `len` bytes at `address` takes, as the start
+/// and end addresses: the bytes rounded out to whole pages. `None` for a
+/// `len` of 0 or a span past the end of the address space.
+fn freed_pages(address: u64, len: u64) -> Option<(u64, u64)> {
+    let end = address.checked_add(len).filter(|_| len != 0)?;
+    let end = end.checked_next_multiple_of(PAGE_BYTES)?;
+    Some((address - address % PAGE_BYTES, end))
 }
 
 #[cfg(test)]
@@ -154,11 +168,11 @@ mod tests {
         assert!(held.taken_through(second));
     }
 
-    /// The freed span of the tests: 16 bytes at 0x1000.
-    const FREED: (u64, u64) = (0x1000, 0x10);
+    /// The freed span of the tests: 16 bytes inside the page at 0x1000.
+    const FREED: (u64, u64) = (0x1010, 0x10);
 
     #[test]
-    fn no_held_write_in_the_span_names_no_ticket() {
+    fn no_held_write_in_the_pages_names_no_ticket() {
         let mut held = Completions::default();
         assert_eq!(held.last_over(FREED.0, FREED.1), None, "nothing held");
         held.push(1, vec![(0x2000, 4)], 'a');
@@ -167,18 +181,34 @@ mod tests {
     }
 
     #[test]
-    fn a_write_at_the_first_or_last_byte_is_found_and_one_byte_out_is_not() {
+    fn a_write_anywhere_in_the_freed_pages_is_found_and_one_byte_out_is_not() {
         let (at, len) = FREED;
         let over = |write: (u64, u64)| {
             let mut held = Completions::default();
             held.push(1, vec![write], 'a');
             held.last_over(at, len)
         };
-        assert_eq!(over((at, 1)), Some(1), "the first byte");
-        assert_eq!(over((at + len - 1, 1)), Some(1), "the last byte");
-        assert_eq!(over((at - 4, 5)), Some(1), "ends on the first byte");
-        assert_eq!(over((at - 4, 4)), None, "ends one byte before");
-        assert_eq!(over((at + len, 8)), None, "starts one byte after");
+        assert_eq!(over((at, 1)), Some(1), "the first freed byte");
+        assert_eq!(over((at + len - 1, 1)), Some(1), "the last freed byte");
+        // A free takes whole pages: a write beside the bytes in their page
+        // lands in memory that goes too.
+        assert_eq!(over((0x1000, 1)), Some(1), "the page's first byte");
+        assert_eq!(over((0x1fff, 1)), Some(1), "the page's last byte");
+        assert_eq!(over((0xffc, 5)), Some(1), "ends on the page's first byte");
+        assert_eq!(over((0xffc, 4)), None, "ends one byte before the page");
+        assert_eq!(over((0x2000, 8)), None, "starts one byte after the page");
+    }
+
+    #[test]
+    fn a_span_over_a_page_bound_takes_both_pages() {
+        let mut held = Completions::default();
+        held.push(1, vec![(0x2ff8, 8)], 'a');
+        assert_eq!(
+            held.last_over(0x1ffc, 8),
+            Some(1),
+            "pages 0x1000 and 0x2000"
+        );
+        assert_eq!(held.last_over(0x1ffc, 4), None, "page 0x1000 only");
     }
 
     #[test]
@@ -206,6 +236,11 @@ mod tests {
             held.last_over(u64::MAX - 4, 8),
             Some(2),
             "wraps: everything"
+        );
+        assert_eq!(
+            held.last_over(u64::MAX - 8, 4),
+            Some(2),
+            "the last page's end wraps: everything"
         );
     }
 }
