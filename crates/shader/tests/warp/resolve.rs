@@ -57,8 +57,8 @@ use anaconda_pipeline::root_signature::Descriptor;
 use anaconda_pipeline::{OPAQUE, TOPOLOGY_TRIANGLE};
 use anaconda_shader::{
     assembly, draw_stop_names, lower, lower_compute, lower_compute_shared, lower_lane,
-    lower_lane_fetching, mesh_stop_names, ColourTarget, Launch, Linkage, Lowered, PixelLaunch,
-    COMPUTE_REGIONS, STATIC_SHAPE_BYTES,
+    lower_lane_fetching, mesh_stop_names, not_given_stop_slots, ColourTarget, Launch, Linkage,
+    Lowered, PixelLaunch, COMPUTE_REGIONS, STATIC_SHAPE_BYTES,
 };
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::export::ColourFormat;
@@ -1060,6 +1060,7 @@ fn counts_of(program: &[u32], lowered: &Lowered, threads: usize) -> Counts {
         wave_dwords: lowered.layout.wave_dwords(),
         waves_a_group: threads.div_ceil(GROUP_THREADS),
         stop_names: draw_stop_names(lowered.stops()),
+        not_given_stops: not_given_stop_slots(lowered.stops()),
         shape_image: lowered.shape_image().0.to_vec(),
         shape_rows: lowered.shape_image().1,
         threads,
@@ -1931,6 +1932,7 @@ fn lowered_program(program: &[u32], launch: StageMap, slots: Vec<(u8, u16)>) -> 
         wave_dwords: lowered.layout.wave_dwords(),
         waves_a_group: 1,
         stop_names: draw_stop_names(lowered.stops()),
+        not_given_stops: not_given_stop_slots(lowered.stops()),
         shape_image: lowered.shape_image().0.to_vec(),
         shape_rows: lowered.shape_image().1,
         threads: GROUP_THREADS,
@@ -2616,6 +2618,132 @@ fn a_heap_record_past_three_regions_runs_on_the_default_entry_until_the_wide_one
         }
     );
     assert_eq!(dwords_at(target.address(), STORE_BYTES)[0], HEAP_SOURCE);
+}
+
+/// `s_load_dword s6, s[4:5], 0x80`: the record's index, read from the
+/// table's region at [`DATA_INDEX_AT`] past the table, over the root
+/// constant's.
+const LOAD_DATA_INDEX: [u32; 2] = [0xf400_0182, 0xfa00_0080];
+/// Bytes past the table where [`data_indexed_heap_loads`] reads its index.
+const DATA_INDEX_AT: u64 = 0x80;
+/// `s_waitcnt lgkmcnt(0)`.
+const WAIT_SCALAR: u32 = 0xbf8c_c07f;
+/// Where [`HEAP_LOADS`] has made s[4:5] the table's address.
+const HEAP_LOADS_TABLE_MADE: usize = 3;
+
+/// [`heap_loads`], its record's index read from data (§12.4 step 56):
+/// after s[4:5] is the table's address it loads s6 from
+/// [`DATA_INDEX_AT`] past the table and waits, so the record the wave
+/// loads is not the one the root constant names, which the host walks.
+fn data_indexed_heap_loads() -> Counts {
+    let program = [
+        &HEAP_LOADS[..HEAP_LOADS_TABLE_MADE],
+        &LOAD_DATA_INDEX[..],
+        &[WAIT_SCALAR],
+        &HEAP_LOADS[HEAP_LOADS_TABLE_MADE..],
+    ]
+    .concat();
+    let Counts(heap_loads) = heap_loads();
+    let launch = heap_loads.launch;
+    lowered_program(&program, launch, vec![(0, 0)])
+}
+
+/// A made-up place above 4 GiB to look for room from, and the step
+/// between tries: a wave names an allocation there by both halves.
+const ABOVE_4_GIB: u64 = 0x7d_0000_0000;
+const ABOVE_4_GIB_STEP: u64 = 0x100_0000;
+
+/// An allocation of [`ALLOCATION_BYTES`] above 4 GiB, each dword `fill`,
+/// at the first free place of [`ADJACENT_TRIES`] from [`ABOVE_4_GIB`].
+fn allocation_above_4_gib(fill: u32) -> Allocation {
+    (0..ADJACENT_TRIES as u64)
+        .find_map(|n| Allocation::at(ABOVE_4_GIB + n * ABOVE_4_GIB_STEP, fill))
+        .expect("room above 4 GiB")
+}
+
+/// The title of [`data_indexed_heap_loads`], its heap in an allocation of
+/// its own, the root constant's record ([`HEAP_LOADS_INDEX`]) naming a
+/// buffer in another (the walk gives it: four regions, so the wide entry)
+/// and the data's record ([`OTHER_INDEX`], read from the table's region)
+/// naming `learned`, which no table slot, root constant or record the
+/// host reads names. Returns the title, the heap's span and the table.
+fn learned_title(
+    gpu: &Arc<GpuContext>,
+    target: &Allocation,
+    heaps: &[Allocation],
+    walked: &[Allocation],
+    learned: &Allocation,
+) -> (Title, ViewHeap, u64) {
+    let title = Title::of(gpu, data_indexed_heap_loads(), BTreeSet::new(), |dwords| {
+        dwords.fill(UNTOUCHED);
+    });
+    target.commit(title.heaps());
+    let table = title.host as u64 + STORE_TABLE_AT as u64;
+    write_table(table, &[store_record(target.address())]);
+    // SAFETY: past the table's one record, in the title's allocation.
+    unsafe { *((table + DATA_INDEX_AT) as *mut u32) = OTHER_INDEX };
+    let heap = clear_of_title(&title, heaps);
+    let span = ViewHeap {
+        start: heap.address(),
+        bytes: ALLOCATION_BYTES as u64,
+    };
+    let walked = four_region_heap_record(&title, span, heap, walked);
+    assert_ne!(walked.address(), learned.address());
+    learned.commit(title.heaps());
+    write_heap_record_at(span.start, OTHER_INDEX, store_record(learned.address()));
+    (title, span, table)
+}
+
+/// What this proves (§12.4 step 56), compiled in line: a dispatch on the
+/// wide entry whose wave loads through a record only the wave reads (its
+/// index is data) stops at that load and reports the address; the held
+/// commit there is learned, and the next dispatch is given it and stores
+/// the loaded dword with no stop, the dispatch counted learned once. With
+/// `give_no_learned_regions` (`ANACONDA_LEARNED_REGIONS_NOT_GIVEN`) a
+/// fresh title's dispatches stop every time and nothing is counted.
+#[test]
+fn a_stopped_wide_dispatch_teaches_its_program_the_commit_it_missed() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    for not_given in [false, true] {
+        // Made first, so freed after the heaps.
+        let target = Allocation::of(STORE_PATTERN);
+        let heaps = [Allocation::of(0), Allocation::of(0)];
+        let walked = [Allocation::of(OTHER_SOURCE), Allocation::of(OTHER_SOURCE)];
+        let learned = allocation_above_4_gib(HEAP_SOURCE);
+        let (title, span, table) = learned_title(&gpu, &target, &heaps, &walked, &learned);
+        if not_given {
+            title.heaps().resolver().unwrap().give_no_learned_regions();
+        }
+        let first = title.execute(&heap_load_list(table, span));
+        assert_eq!(first.dispatches_made, 1, "{first:?}");
+        assert_eq!(first.heap_record_regions, 1, "{first:?}");
+        assert!(first.stops_reached >= 1, "{first:?}");
+        assert_eq!(first.regions_learned_from_stop, 0, "{first:?}");
+        assert_eq!(widened(&title), 1);
+        assert_ne!(dwords_at(target.address(), STORE_BYTES)[0], HEAP_SOURCE);
+        target.fill(STORE_PATTERN);
+        let second = title.execute(&heap_load_list(table, span));
+        if not_given {
+            assert!(second.stops_reached >= 1, "{second:?}");
+            assert_eq!(second.regions_learned_from_stop, 0, "{second:?}");
+            assert_ne!(dwords_at(target.address(), STORE_BYTES)[0], HEAP_SOURCE);
+        } else {
+            assert_eq!(
+                second,
+                Executed {
+                    dispatches_made: 1,
+                    heap_record_regions: 1,
+                    regions_learned_from_stop: 1,
+                    ..Executed::default()
+                }
+            );
+            assert_eq!(dwords_at(target.address(), STORE_BYTES)[0], HEAP_SOURCE);
+        }
+    }
 }
 
 /// A made-up base above 4 GiB that no test commits: a named slot's buffer

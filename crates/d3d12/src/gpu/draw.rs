@@ -901,6 +901,10 @@ pub struct ComputeFacts {
     /// What each slot of the entry's `stops` buffer counts, as a draw's
     /// vertex names are kept; the second list is empty.
     pub stop_names: Arc<[Vec<String>; 2]>,
+    /// The slots of the `stops` buffer that count a load not given, the
+    /// same in its wide entry (`anaconda_shader::not_given_stop_slots`,
+    /// docs/shader-draw-form.md §12.4 step 56).
+    pub not_given_stops: Arc<[usize]>,
     /// The program's shape tables on the GPU, when its entry reads them
     /// from buffers (§12.4 step 36). Kept per program, not per text: two
     /// programs of one text share a pipeline state, each with its tables.
@@ -1389,6 +1393,7 @@ impl DrawPipelines {
                             wave_dwords: entry.wave_dwords,
                             waves_a_group: entry.waves_a_group,
                             stop_names: Arc::new([entry.stop_names, Vec::new()]),
+                            not_given_stops: entry.not_given_stops.into(),
                             tables,
                             dumped: entry.dumped,
                             threads: entry.threads,

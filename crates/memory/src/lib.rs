@@ -574,6 +574,10 @@ pub struct ComputeProgram {
     /// What each slot of the entry's `stops` buffer counts, one name a
     /// slot (`anaconda_shader::draw_stop_names`).
     pub stop_names: Vec<String>,
+    /// The slots of those that count a load from memory not given, the
+    /// same in its wide entry (`anaconda_shader::not_given_stop_slots`,
+    /// docs/shader-draw-form.md §12.4 step 56).
+    pub not_given_stops: Vec<usize>,
     /// The values of the shape tables the entry reads from buffers, each
     /// row's two dwords then the arguments; empty when its text holds them
     /// (`anaconda_shader::Lowered::shape_image`). The host uploads them

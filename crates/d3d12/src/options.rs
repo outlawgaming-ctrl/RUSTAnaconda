@@ -40,6 +40,9 @@ pub const MESH_TIERS_SWITCH: &str = "ANACONDA_MESH_TIERS";
 /// Switch leaving a wide compute entry's job in its program's tier, as
 /// before docs/shader-draw-form.md §12.4 step 56.
 pub const WIDE_ENTRY_NOT_FIRST_SWITCH: &str = "ANACONDA_WIDE_ENTRY_NOT_FIRST";
+/// Switch giving a compute dispatch no region learned from an earlier
+/// stop, as before docs/shader-draw-form.md §12.4 step 56.
+pub const LEARNED_REGIONS_NOT_GIVEN_SWITCH: &str = "ANACONDA_LEARNED_REGIONS_NOT_GIVEN";
 
 /// How frames reach the window, from [`PRESENTER_SWITCH`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,6 +154,10 @@ pub struct Options {
     /// first in the compile queue, from [`WIDE_ENTRY_NOT_FIRST_SWITCH`]
     /// (docs/shader-draw-form.md §12.4 step 56).
     pub wide_entry_not_first: bool,
+    /// Whether a compute dispatch is given no region learned from an
+    /// earlier stop, from [`LEARNED_REGIONS_NOT_GIVEN_SWITCH`]
+    /// (docs/shader-draw-form.md §12.4 step 56).
+    pub learned_regions_not_given: bool,
 }
 
 impl Options {
@@ -180,6 +187,7 @@ impl Options {
             unknown_stales_arguments: switches.flag(UNKNOWN_STALES_ARGUMENTS_SWITCH),
             mesh_tiers: switches.flag(MESH_TIERS_SWITCH),
             wide_entry_not_first: switches.flag(WIDE_ENTRY_NOT_FIRST_SWITCH),
+            learned_regions_not_given: switches.flag(LEARNED_REGIONS_NOT_GIVEN_SWITCH),
         })
     }
 }
@@ -271,6 +279,7 @@ mod tests {
                 unknown_stales_arguments: false,
                 mesh_tiers: false,
                 wide_entry_not_first: false,
+                learned_regions_not_given: false,
             })
         );
     }
@@ -292,6 +301,7 @@ mod tests {
             (UNKNOWN_STALES_ARGUMENTS_SWITCH, "1"),
             (MESH_TIERS_SWITCH, "1"),
             (WIDE_ENTRY_NOT_FIRST_SWITCH, "1"),
+            (LEARNED_REGIONS_NOT_GIVEN_SWITCH, "1"),
         ]);
         assert_eq!(
             Options::from_switches(&s),
@@ -310,6 +320,7 @@ mod tests {
                 unknown_stales_arguments: true,
                 mesh_tiers: true,
                 wide_entry_not_first: true,
+                learned_regions_not_given: true,
             })
         );
     }
@@ -482,6 +493,26 @@ mod tests {
         let switch = REGISTRY
             .iter()
             .find(|s| s.name == WIDE_ENTRY_NOT_FIRST_SWITCH);
+        assert!(matches!(
+            switch.map(|s| s.kind),
+            Some(Kind::Compare { delete_in_step: 5 })
+        ));
+    }
+
+    #[test]
+    fn giving_no_learned_regions_is_an_old_path_off_by_default_with_a_deletion_step() {
+        let default = Options::from_switches(&Switches::defaults());
+        assert_eq!(default.map(|o| o.learned_regions_not_given), Ok(false));
+        let banner = switches(&[(LEARNED_REGIONS_NOT_GIVEN_SWITCH, "1")]).banner();
+        assert!(
+            banner.contains(
+                "ANACONDA_LEARNED_REGIONS_NOT_GIVEN=1  old path for comparing, deleted in step 5"
+            ),
+            "{banner}"
+        );
+        let switch = REGISTRY
+            .iter()
+            .find(|s| s.name == LEARNED_REGIONS_NOT_GIVEN_SWITCH);
         assert!(matches!(
             switch.map(|s| s.kind),
             Some(Kind::Compare { delete_in_step: 5 })
