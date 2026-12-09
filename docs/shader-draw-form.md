@@ -5838,13 +5838,17 @@ compute, and drawn from what the waves exported.
     (b) `GpuMemory::after_work` takes the title bytes its action writes
     (`hand_over`: 4 bytes a value, 8 a timestamp or signal;
     `queue_signal`: none, a host fence). `Completions::last_over` names
-    the newest held action writing into a freed span, and
-    `AfterWork::finish_over` waits only for it and those before it. A
-    length of 0 or a span that wraps waits for everything.
+    the newest held action writing into the pages a free touches (the
+    freed bytes rounded out to 4 KiB host pages, as a decommit frees
+    whole pages), and `AfterWork::finish_over` waits only for it and
+    those before it. A length of 0 or a span that wraps waits for
+    everything.
     (c) `release_wait` in `open_slot.rs`: a free of regions all closed
     takes the replay lock without a settle (`LockOnly`), checks again
-    under `held` that none opened, and frees; one open or opening idles
-    as before. A host list names a region only through its open heap,
+    under `held` that none opened (`opened_meanwhile`; else it idles and
+    looks again), and frees; one open or opening idles as before. A free
+    is counted once, by what it touched at the last look, and its
+    replay-lock waits as one. A host list names a region only through its open heap,
     and a heap closes only after `idle`, so no list in flight names a
     closed region. The settled list's `resolve.ran()` may now run after
     the unmap: its title reads are logs behind a `readable` check, and
@@ -5854,13 +5858,16 @@ compute, and drawn from what the waves exported.
     5): 1 is the old rule of (b) and (c).
     Proof: compiled for Linux and for a Windows target; unit tested
     headless with synthetic values (the measure fragment's text, a wait
-    to its caller's total, a release by what it touched, the span search
-    at the first and last byte and one byte out, the newest named,
-    length 0 and a wrapping span, the title writes' spans, the rule for
-    closed, open, opening, none and the old rule, the switch reaching its
-    option); each guard seen failing without it. The WARP test (a region
-    never opened freed with a list in flight counts no release wait, and
-    one with the switch) is compiled only. Not run on WARP or in the
+    to its caller's total, a release by what it touched, the page search
+    at the freed bytes, the page's first and last byte, one byte out of
+    the page and a span over a page bound, the newest named, length 0
+    and a wrapping span, the title writes' spans, the rule for closed,
+    open, opening, none and the old rule, the look again for a region
+    opened meanwhile, the switch reaching its option); each guard seen
+    failing without it. The WARP tests (a region never opened freed with
+    a list in flight counts no release wait, and one with the switch; a
+    finish over other pages returns while a gated fence holds a write,
+    which a finish over its page then waits for) are compiled only. Not run on WARP or in the
     game.
     What a run must show (once as built, once with the switch): GPU
     waits by caller, release write waits near 0, release waits only for
