@@ -293,6 +293,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "1 maps nothing at the queue's page mappings (queue slot 31) and refuses every call, as before docs/shader-draw-form.md §12.4 step 60b, to compare against: answered E_NOTIMPL, counted Hatch::PageMappingNotServed once a call. 0 maps and unmaps the title GPU ranges as views of the registered pool's pages, counted Hatch::PageMappingCpuVisible, Hatch::PageMappingRemade and Hatch::PageMappingSplit.",
     },
     Switch {
+        name: "ANACONDA_RELEASE_WAITS_FOR_GPU",
+        kind: Kind::Compare { delete_in_step: 5 },
+        default: Default::Flag(false),
+        doc: "1: the old rule for the title's frees of GPU-visible memory, as before docs/shader-draw-form.md §12.4 step 62, to compare against: every free waits for all writes held for the GPU's work, and a free that touches a held region waits for the GPU's last list. 0 (the default): a free waits only for the held writes into its pages, and a free of regions never opened, or closed again, takes the replay lock without a wait for the GPU. Nothing is skipped: no hatch.",
+    },
+    Switch {
         name: "ANACONDA_GPU_STEP_LIMIT",
         kind: Kind::Compare { delete_in_step: 5 },
         default: Default::Count(1),

@@ -75,9 +75,87 @@ impl<T> OpenSlot<T> {
     }
 }
 
+/// What a free of title memory waits for before its pages go
+/// (docs/shader-draw-form.md §12.4 step 62).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseWait {
+    /// The replay lock only, so no execute records meanwhile: a host list
+    /// names a region only through its open heap, and a heap closes only
+    /// once the GPU is idle, so no list in flight names a closed region.
+    LockOnly,
+    /// The replay lock and the GPU's last list: a region is open, or being
+    /// opened, and a list in flight may read it.
+    Idle,
+}
+
+/// What a free that touches regions with the heaps `slots` waits for:
+/// nothing when it touches none, [`ReleaseWait::Idle`] when one is open
+/// or opening or `old_rule` (`ANACONDA_RELEASE_WAITS_FOR_GPU`), else
+/// [`ReleaseWait::LockOnly`].
+pub fn release_wait<'a, T: 'a>(
+    slots: impl IntoIterator<Item = &'a OpenSlot<T>>,
+    old_rule: bool,
+) -> Option<ReleaseWait> {
+    let mut slots = slots.into_iter().peekable();
+    slots.peek()?;
+    let open = slots.any(|slot| !slot.is_closed());
+    Some(if old_rule || open {
+        ReleaseWait::Idle
+    } else {
+        ReleaseWait::LockOnly
+    })
+}
+
+/// Whether a free that took the locks for `wait` must wait again, as for
+/// an open region: `now` is what the regions it touches wait for once the
+/// locks are held ([`release_wait`] without the old rule), and one of them
+/// opened while no lock was held.
+pub fn opened_meanwhile(wait: ReleaseWait, now: Option<ReleaseWait>) -> bool {
+    wait == ReleaseWait::LockOnly && now == Some(ReleaseWait::Idle)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Slots closed, opening and open.
+    fn slots() -> [OpenSlot<u8>; 3] {
+        let mut opening = OpenSlot::default();
+        opening.claim();
+        [OpenSlot::Closed, opening, OpenSlot::Open(1)]
+    }
+
+    #[test]
+    fn a_free_of_closed_regions_takes_the_lock_only() {
+        let closed = [OpenSlot::<u8>::Closed, OpenSlot::Closed];
+        assert_eq!(release_wait(&closed, false), Some(ReleaseWait::LockOnly));
+    }
+
+    #[test]
+    fn a_free_of_an_open_or_opening_region_waits_for_the_gpu() {
+        let [closed, opening, open] = slots();
+        assert_eq!(
+            release_wait([&closed, &open], false),
+            Some(ReleaseWait::Idle)
+        );
+        assert_eq!(
+            release_wait([&opening, &closed], false),
+            Some(ReleaseWait::Idle)
+        );
+    }
+
+    #[test]
+    fn a_free_of_no_region_waits_for_nothing() {
+        let none: [OpenSlot<u8>; 0] = [];
+        assert_eq!(release_wait(&none, false), None);
+        assert_eq!(release_wait(&none, true), None, "nor under the old rule");
+    }
+
+    #[test]
+    fn the_old_rule_waits_for_the_gpu_for_closed_regions_too() {
+        let closed = [OpenSlot::<u8>::Closed];
+        assert_eq!(release_wait(&closed, true), Some(ReleaseWait::Idle));
+    }
 
     #[test]
     fn of_two_callers_one_opens_and_the_other_waits_then_uses_it() {
@@ -109,5 +187,18 @@ mod tests {
         assert!(slot.is_closed());
         assert_eq!(slot.get(), None);
         assert_eq!(slot.claim(), Claim::Mine);
+    }
+
+    #[test]
+    fn a_free_waits_again_only_for_a_region_opened_after_its_first_look() {
+        use ReleaseWait::{Idle, LockOnly};
+        assert!(opened_meanwhile(LockOnly, Some(Idle)), "opened meanwhile");
+        assert!(!opened_meanwhile(LockOnly, Some(LockOnly)), "still closed");
+        assert!(!opened_meanwhile(LockOnly, None), "freed meanwhile");
+        assert!(!opened_meanwhile(Idle, Some(Idle)), "waited for already");
+        assert!(
+            !opened_meanwhile(Idle, Some(LockOnly)),
+            "waited for already"
+        );
     }
 }

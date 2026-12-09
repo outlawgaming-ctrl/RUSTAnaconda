@@ -76,10 +76,11 @@ impl AfterWork {
         })
     }
 
-    /// Makes `action` once the GPU has run every submission sent to the
+    /// Makes `action`, which writes the title bytes `writes` names as
+    /// (address, bytes), once the GPU has run every submission sent to the
     /// queue so far, after every action held before it: at once when
     /// nothing is held and the GPU has run all of it already.
-    pub fn push(&self, action: Action) {
+    pub fn push(&self, writes: Vec<(u64, u64)>, action: Action) {
         let mut state = self.shared.lock();
         if state.ended {
             drop(state);
@@ -95,22 +96,44 @@ impl AfterWork {
             action();
             return;
         }
-        state.held.push(after, action);
+        state.held.push(after, writes, action);
         drop(state);
         self.shared.changed.notify_all();
     }
 
     /// Blocks until every action held when it is called has been made.
-    pub fn finish(&self) {
+    /// Whether it had to block.
+    pub fn finish(&self) -> bool {
+        self.finish_through(|held| Some(held.pushed()))
+    }
+
+    /// Blocks until every held action that writes into the pages the `len`
+    /// bytes at `address` touch has been made, with every action before it:
+    /// a free of those pages waits for no other (docs/shader-draw-form.md §12.4 step
+    /// 62). A `len` of 0 finishes everything, as [`AfterWork::finish`].
+    /// Whether it had to block.
+    pub fn finish_over(&self, address: u64, len: u64) -> bool {
+        self.finish_through(|held| held.last_over(address, len))
+    }
+
+    /// Blocks until the action whose ticket `ticket` reads off the held
+    /// actions has been taken; at once when it names none. Whether it had
+    /// to block.
+    fn finish_through(&self, ticket: impl FnOnce(&Completions<Action>) -> Option<u64>) -> bool {
         let mut state = self.shared.lock();
-        let ticket = state.held.pushed();
+        let Some(ticket) = ticket(&state.held) else {
+            return false;
+        };
+        let mut waited = false;
         while !state.held.taken_through(ticket) && !state.ended {
+            waited = true;
             state = self
                 .shared
                 .changed
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
+        waited
     }
 }
 
@@ -163,5 +186,44 @@ fn make_in_order(gpu: &GpuContext, shared: &Shared, event: &mut Event) {
             action();
         }
         shared.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AfterWork;
+    use crate::gpu::timeline::tests::{warp, Gate};
+    use anaconda_harness::require_gpu;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    /// What this proves (docs/shader-draw-form.md §12.4 step 62): while the
+    /// GPU has not run the work an action follows, a finish over other
+    /// pages returns at once and leaves the action held, and a finish over
+    /// its page waits for it.
+    #[test]
+    fn a_finish_over_other_pages_does_not_wait_for_a_held_write() {
+        let gpu = Arc::new(require_gpu!(warp()));
+        let after_work = AfterWork::new(gpu.clone()).unwrap();
+        let gate = Gate::close(&gpu);
+        gpu.queue().submit(Vec::new()).unwrap();
+        let made = Arc::new(AtomicBool::new(false));
+        let seen = made.clone();
+        after_work.push(
+            vec![(0x1_0008, 8)],
+            Box::new(move || seen.store(true, Ordering::SeqCst)),
+        );
+        let other_page = after_work.finish_over(0x2_0000, 0x1000);
+        let made_before_open = made.load(Ordering::SeqCst);
+        gate.open();
+        // Whether this one blocks depends on how soon the thread sees the
+        // gate open; either way the write is made before it returns.
+        after_work.finish_over(0x1_0000, 4);
+        assert!(!other_page, "other pages: no wait");
+        assert!(!made_before_open, "the gate holds the work");
+        assert!(
+            made.load(Ordering::SeqCst),
+            "made before its page's finish returns"
+        );
     }
 }
