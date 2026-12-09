@@ -101,16 +101,20 @@ impl AfterWork {
     }
 
     /// Blocks until every action held when it is called has been made.
-    pub fn finish(&self) {
+    /// Whether it had to block.
+    pub fn finish(&self) -> bool {
         let mut state = self.shared.lock();
         let ticket = state.held.pushed();
+        let mut waited = false;
         while !state.held.taken_through(ticket) && !state.ended {
+            waited = true;
             state = self
                 .shared
                 .changed
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
+        waited
     }
 }
 

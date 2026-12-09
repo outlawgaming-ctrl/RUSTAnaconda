@@ -83,7 +83,7 @@ use anaconda_memory::list::{
     IndexBuffer, IndexFormat, Recording, Refusal, Topology, MESH_ARGUMENT_BYTES,
     RENDER_TARGETS_MAX, VIEWPORTS_MAX,
 };
-use anaconda_memory::GpuWaits;
+use anaconda_memory::{GpuWaits, WaitCaller};
 use anaconda_shader::{COMPUTE_REGIONS, GROUP_VERTICES, GROUP_WAVES};
 use std::collections::{BTreeSet, HashSet};
 use std::mem::{offset_of, size_of, ManuallyDrop};
@@ -968,7 +968,7 @@ impl Replayer {
     pub fn execute(&mut self, lists: &[&Recording]) -> Executed {
         // The resolver's rings, the staleness and the stops the replay
         // reads are then as they were when an execute blocked to its end.
-        self.settle();
+        self.settle(WaitCaller::Execute);
         if self.failed.is_some() {
             return refuse_all(lists);
         }
@@ -1092,7 +1092,7 @@ impl Replayer {
                 });
                 if value.is_none() {
                     // Nothing in flight: settled now, as before.
-                    self.settle();
+                    self.settle(WaitCaller::Execute);
                 }
                 let stops = std::mem::take(&mut self.stops_unreported);
                 Executed {
@@ -1125,8 +1125,9 @@ impl Replayer {
     /// for the next execute to report, and drops its pipelines. Every
     /// user of the replayer's state calls it first: the next execute, the
     /// frame's read-back, a heap's close ([`super::title_memory`]) and the
-    /// drop. A failed wait ends the replay as a failed submit does.
-    pub fn settle(&mut self) {
+    /// drop. A failed wait ends the replay as a failed submit does. The
+    /// wait is counted as `caller`'s.
+    pub fn settle(&mut self, caller: WaitCaller) {
         let Some(Pending {
             value,
             kept,
@@ -1141,7 +1142,7 @@ impl Replayer {
         if let Some(value) = value {
             let started = Instant::now();
             match self.wait_timed(value) {
-                Ok(waited) => self.count_wait(waited, &executed, probes.len(), splits),
+                Ok(waited) => self.count_wait(caller, waited, &executed, probes.len(), splits),
                 Err(e) => {
                     eprintln!("[graphics] replay: {e}; nothing more is replayed in this run");
                     let waited = Some(started.elapsed());
@@ -1205,7 +1206,7 @@ impl Replayer {
         texture: &ID3D12Resource,
         state: D3D12_RESOURCE_STATES,
     ) -> Result<Frame, String> {
-        self.settle();
+        self.settle(WaitCaller::ReadBack);
         if let Some((e, _)) = &self.failed {
             return Err(format!("nothing is replayed after {e}"));
         }
@@ -1298,11 +1299,18 @@ impl Replayer {
         Ok(start.elapsed())
     }
 
-    /// Counts a wait of `waited` for the host list of `executed`, which
-    /// copied `probes` textures and was split `splits` times, and logs it
-    /// when it is one of the first slow ones.
-    fn count_wait(&mut self, waited: Duration, executed: &Executed, probes: usize, splits: u64) {
-        if self.gpu_waits.add(waited) {
+    /// Counts `caller`'s wait of `waited` for the host list of `executed`,
+    /// which copied `probes` textures and was split `splits` times, and
+    /// logs it when it is one of the first slow ones.
+    fn count_wait(
+        &mut self,
+        caller: WaitCaller,
+        waited: Duration,
+        executed: &Executed,
+        probes: usize,
+        splits: u64,
+    ) {
+        if self.gpu_waits.add(caller, waited) {
             let line = executed.slow_wait_line(waited, probes, splits);
             eprintln!("[graphics] replay: {line}");
         }
@@ -1353,7 +1361,7 @@ impl Drop for Replayer {
         // to its pipelines, allocator or the resolver's resources: wait
         // for it before the fields release them. After a failure, the
         // queue is waited idle below.
-        self.settle();
+        self.settle(WaitCaller::Drop);
         let Some((_, kept)) = self.failed.take() else {
             return;
         };

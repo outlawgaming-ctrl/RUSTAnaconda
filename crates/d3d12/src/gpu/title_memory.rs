@@ -26,12 +26,13 @@ use anaconda_memory::list::resolve::StopsRead;
 use anaconda_memory::list::Recording;
 use anaconda_memory::{
     if_free, AddressMap, CompileCounts, Descriptions, DrawPipeline, Freed, GpuMemory, GpuWaits,
-    HostCounters, KeyBytes, PipelineCounts, Placement, ResourceId,
+    HostCounters, KeyBytes, PipelineCounts, Placement, ReleaseCounts, ResourceId, WaitCaller,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::c_void;
 use std::fmt;
 use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12Device, ID3D12Device3, ID3D12Heap, ID3D12Resource, D3D12_RESOURCE_FLAGS,
@@ -191,6 +192,10 @@ pub struct TitleHeaps {
     /// `busy` for it (docs/shader-draw-form.md §12.4 step 49). Taken after
     /// the replay lock, never before.
     replay_seen: Mutex<ReplaySeen>,
+    /// The frees of title memory and what they waited for, for the
+    /// measure line (docs/shader-draw-form.md §12.4 step 62). Locked only
+    /// to count or copy, after any other lock.
+    releases: Mutex<ReleaseCounts>,
 }
 
 /// The replayer's counts the measure line says, as of its last execute
@@ -407,6 +412,20 @@ impl Held {
         self.regions.get(&base)?.writes_refused()
     }
 
+    /// What a free of the `len` bytes at `address` touches: no region
+    /// (`None`), regions all closed (`Some(false)`), or one open or being
+    /// opened (`Some(true)`).
+    fn touches_open(&self, address: u64, len: u64) -> Option<bool> {
+        let touched = self.map.touched(address, len);
+        (!touched.is_empty()).then(|| {
+            touched.iter().any(|(base, _)| {
+                self.regions
+                    .get(base)
+                    .is_some_and(|r| !r.opened.is_closed())
+            })
+        })
+    }
+
     /// Closes the heap over the region at `base`, if open: its next use
     /// opens it again over the pages it has then. Not while it is opening
     /// ([`SharedHeld::until_opened`]).
@@ -481,6 +500,7 @@ impl TitleHeaps {
             unknown_stales_arguments: false,
             replay: None,
             replay_seen: Mutex::default(),
+            releases: Mutex::default(),
         }
     }
 
@@ -600,13 +620,18 @@ impl TitleHeaps {
     /// Waits until no GPU work can use a heap, and holds it so: the last
     /// execute's list is settled, and the next is not recorded while the
     /// replay lock is held. Take it before closing a heap (the lock order:
-    /// replay, then held).
-    fn idle(&self) -> Option<MutexGuard<'_, Replayer>> {
+    /// replay, then held). The wait is counted as `caller`'s.
+    fn idle(&self, caller: WaitCaller) -> Option<MutexGuard<'_, Replayer>> {
         self.replay.as_ref().map(|r| {
             let mut replayer = r.lock().unwrap();
-            replayer.settle();
+            replayer.settle(caller);
             replayer
         })
+    }
+
+    /// The release counts, to add to.
+    fn releases(&self) -> MutexGuard<'_, ReleaseCounts> {
+        self.releases.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// [`GpuMemory::finish_work`]: settles the last execute and makes the
@@ -614,7 +639,7 @@ impl TitleHeaps {
     /// that no execute has reported.
     pub fn settle(&self) -> StopsRead {
         let stops = self
-            .idle()
+            .idle(WaitCaller::FinishWork)
             .map_or(StopsRead::default(), |mut replayer| replayer.take_stops());
         if let Some(after_work) = &self.after_work {
             after_work.finish();
@@ -661,7 +686,7 @@ impl GpuMemory for TitleHeaps {
                 // open again over them, once no GPU work uses it and no
                 // open of it is under way.
                 drop(held);
-                let _idle = self.idle();
+                let _idle = self.idle(WaitCaller::Commit);
                 let held = self.held.lock().unwrap();
                 self.held.until_opened(held, &[base]).close(base);
             }
@@ -687,10 +712,15 @@ impl GpuMemory for TitleHeaps {
         // A held write may target the pages: it lands before they are
         // freed, never into memory reused after. At once when none is held.
         if let Some(after_work) = &self.after_work {
-            after_work.finish();
+            let started = Instant::now();
+            if after_work.finish() {
+                self.releases().write_waits.add(started.elapsed());
+            }
         }
         let held = self.held.lock().unwrap();
-        if held.map.touched(address, len).is_empty() {
+        let open = held.touches_open(address, len);
+        self.releases().add(open);
+        if open.is_none() {
             // Most frees are of memory the GPU never held: no wait for it,
             // but `held` stays locked, so no commit maps the pages meanwhile.
             return free();
@@ -698,7 +728,12 @@ impl GpuMemory for TitleHeaps {
         drop(held);
         // Idle (no GPU work uses a heap) and `held` (no draw opens one
         // again) until the host has freed the pages.
-        let _idle = self.idle();
+        let started = Instant::now();
+        let mut replay = self.replay.as_ref().map(|r| r.lock().unwrap());
+        if let Some(replayer) = &mut replay {
+            self.releases().lock_waits.add(started.elapsed());
+            replayer.settle(WaitCaller::Release);
+        }
         let held = self.held.lock().unwrap();
         let bases: Vec<u64> = held
             .map
@@ -791,6 +826,7 @@ impl GpuMemory for TitleHeaps {
             list_splits,
             written,
             gpu_waits,
+            releases: *self.releases(),
             compile,
             key_bytes,
         })

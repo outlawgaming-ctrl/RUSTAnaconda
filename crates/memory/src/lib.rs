@@ -179,6 +179,9 @@ pub struct HostCounters {
     /// The waits for the GPU to run each execute's host list; `None` when
     /// the host could not read them without waiting.
     pub gpu_waits: Option<GpuWaits>,
+    /// The title's frees of GPU-visible memory and what they waited for
+    /// (docs/shader-draw-form.md §12.4 step 62).
+    pub releases: ReleaseCounts,
     /// The compile workers' queue and time, and the draw pipelines'
     /// compile counts ([`CompileCounts`]).
     pub compile: CompileCounts,
@@ -381,7 +384,8 @@ impl CallingCreates {
 
 /// The waits for the GPU to run the host lists of the title's executes
 /// (docs/shader-draw-form.md §9.6, §12.4): how many, their total and the
-/// longest, so a run says how much of the queue thread's time is the GPU's.
+/// longest, so a run says how much of the queue thread's time is the GPU's;
+/// and the same split by who waited (§12.4 step 62).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GpuWaits {
     /// Waits taken.
@@ -392,6 +396,52 @@ pub struct GpuWaits {
     pub longest: std::time::Duration,
     /// Waits of [`SLOW_GPU_WAIT`] or more.
     pub slow: u64,
+    /// The same waits by caller, in [`WaitCaller::ALL`]'s order.
+    pub by_caller: [StageTime; WaitCaller::ALL.len()],
+}
+
+/// Who waited for the GPU to run the last execute's host list
+/// (docs/shader-draw-form.md §12.4 step 62): the title thread's time in
+/// each is told apart on the measure line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitCaller {
+    /// A wait for the work so far before an execute or a fence wait
+    /// ([`GpuMemory::finish_work`]).
+    FinishWork,
+    /// The execute itself, when no finish came first.
+    Execute,
+    /// A commit of new pages into a region already open.
+    Commit,
+    /// A free of title memory ([`GpuMemory::release`]).
+    Release,
+    /// The frame's read-back.
+    ReadBack,
+    /// The replayer's drop at the end of the run.
+    Drop,
+}
+
+impl WaitCaller {
+    /// Every caller, in the order the measure line says them.
+    pub const ALL: [WaitCaller; 6] = [
+        WaitCaller::FinishWork,
+        WaitCaller::Execute,
+        WaitCaller::Commit,
+        WaitCaller::Release,
+        WaitCaller::ReadBack,
+        WaitCaller::Drop,
+    ];
+
+    /// Its name on the measure line.
+    pub fn name(self) -> &'static str {
+        match self {
+            WaitCaller::FinishWork => "finish work",
+            WaitCaller::Execute => "execute",
+            WaitCaller::Commit => "commit",
+            WaitCaller::Release => "release",
+            WaitCaller::ReadBack => "read-back",
+            WaitCaller::Drop => "drop",
+        }
+    }
 }
 
 /// A wait for the GPU this long or longer is logged with what its execute
@@ -403,9 +453,10 @@ pub const SLOW_GPU_WAIT: std::time::Duration = std::time::Duration::from_millis(
 pub const SLOW_GPU_WAITS_LOGGED: u64 = 32;
 
 impl GpuWaits {
-    /// Counts one wait that took `waited`; true when it is slow and one of
+    /// Counts one wait by `caller` that took `waited`; true when it is slow and one of
     /// the first [`SLOW_GPU_WAITS_LOGGED`] slow ones, so it is logged.
-    pub fn add(&mut self, waited: std::time::Duration) -> bool {
+    pub fn add(&mut self, caller: WaitCaller, waited: std::time::Duration) -> bool {
+        self.by_caller[caller as usize].add(waited);
         self.count += 1;
         self.total += waited;
         self.longest = self.longest.max(waited);
@@ -414,6 +465,11 @@ impl GpuWaits {
         }
         self.slow += 1;
         self.slow <= SLOW_GPU_WAITS_LOGGED
+    }
+
+    /// The waits `caller` took.
+    pub fn of(&self, caller: WaitCaller) -> StageTime {
+        self.by_caller[caller as usize]
     }
 }
 
@@ -425,6 +481,53 @@ impl fmt::Display for GpuWaits {
             self.count,
             self.total.as_millis(),
             self.longest.as_millis()
+        )?;
+        let mut sep = " (";
+        for caller in WaitCaller::ALL {
+            write!(f, "{sep}{} {}", caller.name(), self.of(caller))?;
+            sep = ", ";
+        }
+        write!(f, ")")
+    }
+}
+
+/// The title's frees of GPU-visible memory ([`GpuMemory::release`]) and
+/// what they waited for (docs/shader-draw-form.md §12.4 step 62): a free
+/// that touches a region the GPU may use waits for it, on the title thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReleaseCounts {
+    /// Frees that touched no held region.
+    pub untracked: u64,
+    /// Frees that touched held regions, every one closed (never opened, or
+    /// closed again).
+    pub closed: u64,
+    /// Frees that touched a region open or being opened.
+    pub open: u64,
+    /// The frees' waits for writes held for the GPU's work to land.
+    pub write_waits: StageTime,
+    /// The frees' waits for the replay lock, which an execute holds.
+    pub lock_waits: StageTime,
+}
+
+impl ReleaseCounts {
+    /// Counts one free: of no region (`None`), or of regions all closed
+    /// (`Some(false)`) or with one open (`Some(true)`).
+    pub fn add(&mut self, open: Option<bool>) {
+        match open {
+            None => self.untracked += 1,
+            Some(false) => self.closed += 1,
+            Some(true) => self.open += 1,
+        }
+    }
+}
+
+impl fmt::Display for ReleaseCounts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "releases untracked {} closed {} open {}, release write waits {}, release lock \
+             waits {}",
+            self.untracked, self.closed, self.open, self.write_waits, self.lock_waits
         )
     }
 }
@@ -452,6 +555,7 @@ impl fmt::Display for HostCounters {
             Some(waits) => write!(f, "{waits}, ")?,
             None => write!(f, "GPU waits busy, ")?,
         }
+        write!(f, "{}, ", self.releases)?;
         match self.written {
             Some(written) => write!(f, "{written}, ")?,
             None => write!(f, "buffers busy, ")?,
@@ -808,7 +912,22 @@ mod tests {
                 total: std::time::Duration::from_micros(130_900),
                 longest: std::time::Duration::from_micros(110_400),
                 slow: 2,
+                by_caller: [
+                    stage(1, 110),
+                    StageTime::default(),
+                    StageTime::default(),
+                    stage(1, 20),
+                    StageTime::default(),
+                    StageTime::default(),
+                ],
             }),
+            releases: ReleaseCounts {
+                untracked: 5,
+                closed: 3,
+                open: 1,
+                write_waits: stage(2, 30),
+                lock_waits: stage(4, 6),
+            },
             compile: CompileCounts {
                 queued: [1, 2, 3, 6],
                 queued_urgent: 2,
@@ -853,7 +972,12 @@ mod tests {
         };
         assert_eq!(
             counters.to_string(),
-            "list splits 4, GPU waits 2 totalling 130 ms, longest 110 ms, buffers open 3 \
+            "list splits 4, GPU waits 2 totalling 130 ms, longest 110 ms (finish work 1 \
+             totalling 110 ms, longest 110 ms, execute 0 totalling 0 ms, longest 0 ms, commit 0 \
+             totalling 0 ms, longest 0 ms, release 1 totalling 20 ms, longest 20 ms, read-back 0 \
+             totalling 0 ms, longest 0 ms, drop 0 totalling 0 ms, longest 0 ms), releases \
+             untracked 5 closed 3 open 1, release write waits 2 totalling 30 ms, longest 30 ms, \
+             release lock waits 4 totalling 6 ms, longest 6 ms, buffers open 3 \
              (most 9), refusals of unknown writes 20 of named \
              writes 5, stale ranges 6 (most 11), range caps hit 1, reopenings 7, compile queue 12 deep (compute 1 DXC 2 FXC, draw 3 DXC 6 FXC, urgent 2, wanted 1), \
              longest compile wait 1500 ms, FXC 1 totalling 40000 ms, longest 40000 ms, \
@@ -870,6 +994,7 @@ mod tests {
         counters.written = None;
         counters.gpu_waits = None;
         counters.key_bytes = None;
+        counters.releases = ReleaseCounts::default();
         counters.compile = CompileCounts {
             queued: [0, 0, 0, 12],
             pipelines: None,
@@ -877,7 +1002,9 @@ mod tests {
         };
         assert_eq!(
             counters.to_string(),
-            "list splits busy, GPU waits busy, buffers busy, compile queue 12 deep (compute 0 \
+            "list splits busy, GPU waits busy, releases untracked 0 closed 0 open 0, release \
+             write waits 0 totalling 0 ms, longest 0 ms, release lock waits 0 totalling 0 ms, \
+             longest 0 ms, buffers busy, compile queue 12 deep (compute 0 \
              DXC 0 FXC, draw 0 DXC 12 FXC, urgent 0, wanted 0), longest compile wait 0 ms, FXC 0 totalling 0 ms, \
              longest 0 ms, DXC 0 totalling 0 ms, longest 0 ms, driver 0 totalling 0 ms, \
              longest 0 ms, idle 0 totalling 0 ms, longest 0 ms, 0 busy (longest 0 ms), \
@@ -908,23 +1035,65 @@ mod tests {
     fn gpu_waits_keep_their_total_and_longest_and_log_the_first_slow_ones() {
         let mut waits = GpuWaits::default();
         let short = SLOW_GPU_WAIT - std::time::Duration::from_micros(1);
-        assert!(!waits.add(short), "under the bound: not logged");
-        assert!(waits.add(SLOW_GPU_WAIT), "at the bound: logged");
+        let at = WaitCaller::FinishWork;
+        assert!(!waits.add(at, short), "under the bound: not logged");
+        assert!(waits.add(at, SLOW_GPU_WAIT), "at the bound: logged");
         for _ in 1..SLOW_GPU_WAITS_LOGGED {
-            assert!(waits.add(SLOW_GPU_WAIT * 2));
+            assert!(waits.add(at, SLOW_GPU_WAIT * 2));
         }
-        assert!(!waits.add(SLOW_GPU_WAIT * 3), "past the cap: not logged");
+        assert!(
+            !waits.add(at, SLOW_GPU_WAIT * 3),
+            "past the cap: not logged"
+        );
         assert_eq!(waits.count, SLOW_GPU_WAITS_LOGGED + 2);
         assert_eq!(waits.slow, SLOW_GPU_WAITS_LOGGED + 1);
         assert_eq!(waits.longest, SLOW_GPU_WAIT * 3);
         let total = short + SLOW_GPU_WAIT * (2 * SLOW_GPU_WAITS_LOGGED as u32 + 2);
         assert_eq!(waits.total, total);
+        assert!(waits.to_string().starts_with(&format!(
+            "GPU waits 34 totalling {} ms, longest 150 ms (",
+            total.as_millis()
+        )));
+    }
+
+    #[test]
+    fn a_wait_goes_to_its_callers_total_and_the_whole_total_only() {
+        let mut waits = GpuWaits::default();
+        let ms = std::time::Duration::from_millis;
+        waits.add(WaitCaller::Release, ms(7));
+        waits.add(WaitCaller::Release, ms(3));
+        waits.add(WaitCaller::Execute, ms(5));
         assert_eq!(
-            waits.to_string(),
-            format!(
-                "GPU waits 34 totalling {} ms, longest 150 ms",
-                total.as_millis()
-            )
+            (waits.count, waits.total, waits.longest),
+            (3, ms(15), ms(7))
+        );
+        let release = StageTime {
+            count: 2,
+            total: ms(10),
+            longest: ms(7),
+        };
+        assert_eq!(waits.of(WaitCaller::Release), release);
+        assert_eq!(waits.of(WaitCaller::Execute), stage(1, 5));
+        for caller in [
+            WaitCaller::FinishWork,
+            WaitCaller::Commit,
+            WaitCaller::ReadBack,
+            WaitCaller::Drop,
+        ] {
+            assert_eq!(waits.of(caller), StageTime::default(), "{caller:?}");
+        }
+    }
+
+    #[test]
+    fn a_release_is_counted_by_what_it_touched() {
+        let mut releases = ReleaseCounts::default();
+        releases.add(None);
+        releases.add(None);
+        releases.add(Some(false));
+        releases.add(Some(true));
+        assert_eq!(
+            (releases.untracked, releases.closed, releases.open),
+            (2, 1, 1)
         );
     }
 
