@@ -789,14 +789,18 @@ fn a_recorded_list_is_replayed_into_its_target_and_the_rest_refused() {
     let list_ran = Arc::new(AtomicBool::new(false));
     let seen = list_ran.clone();
     let on = gpu.clone();
-    heaps.after_work(Box::new(move || {
-        let ran = on.queue().timeline().completed() > sent;
-        seen.store(ran, Ordering::SeqCst);
-    }));
-    // A free waits for the held writes, which may target its pages.
+    // A free waits for a held write into its pages (§12.4 step 62).
     let page = 0u64;
+    let at = std::ptr::addr_of!(page) as u64;
+    heaps.after_work(
+        &[(at, 8)],
+        Box::new(move || {
+            let ran = on.queue().timeline().completed() > sent;
+            seen.store(ran, Ordering::SeqCst);
+        }),
+    );
     let mut made_before_free = false;
-    heaps.release(std::ptr::addr_of!(page) as u64, 8, &mut || {
+    heaps.release(at, 8, &mut || {
         made_before_free = list_ran.load(Ordering::SeqCst);
         true
     });

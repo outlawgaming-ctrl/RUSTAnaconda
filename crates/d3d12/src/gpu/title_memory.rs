@@ -710,10 +710,11 @@ impl GpuMemory for TitleHeaps {
 
     fn release(&self, address: u64, len: u64, free: &mut dyn FnMut() -> bool) -> bool {
         // A held write may target the pages: it lands before they are
-        // freed, never into memory reused after. At once when none is held.
+        // freed, never into memory reused after. A write elsewhere never
+        // depended on the free, so it is not waited for (§12.4 step 62).
         if let Some(after_work) = &self.after_work {
             let started = Instant::now();
-            if after_work.finish() {
+            if after_work.finish_over(address, len) {
                 self.releases().write_waits.add(started.elapsed());
             }
         }
@@ -832,9 +833,9 @@ impl GpuMemory for TitleHeaps {
         })
     }
 
-    fn after_work(&self, action: Box<dyn FnOnce() + Send>) {
+    fn after_work(&self, writes: &[(u64, u64)], action: Box<dyn FnOnce() + Send>) {
         match &self.after_work {
-            Some(after_work) => after_work.push(action),
+            Some(after_work) => after_work.push(writes, action),
             None => action(),
         }
     }

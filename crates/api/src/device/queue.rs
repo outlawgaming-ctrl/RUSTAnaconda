@@ -401,7 +401,7 @@ fn hand_over(gpu: &dyn GpuMemory, lists: &[&List], hatches: &HatchTally) -> Exec
     for _ in 0..writes.values.len() + writes.timestamps.len() {
         hatches.add(Hatch::GraphicsNotServed);
     }
-    gpu.after_work(Box::new(move || writes.make()));
+    gpu.after_work(&writes.spans(), Box::new(move || writes.make()));
     for recorded in &mut locked {
         recorded.mark_executed();
     }
@@ -429,6 +429,16 @@ impl TitleWrites {
             timestamps: recordings.iter().flat_map(|r| r.timestamps()).collect(),
             signals: recordings.iter().flat_map(|r| r.signals()).collect(),
         }
+    }
+
+    /// The title bytes they write, as (address, bytes): a free of other
+    /// pages need not wait for them (docs/shader-draw-form.md §12.4 step
+    /// 62).
+    fn spans(&self) -> Vec<(u64, u64)> {
+        let values = self.values.iter().map(|&(at, _)| (at, VALUE_BYTES));
+        let timestamps = self.timestamps.iter().map(|&at| (at, VALUE64_BYTES));
+        let signals = self.signals.iter().map(|&(at, _)| (at, VALUE64_BYTES));
+        values.chain(timestamps).chain(signals).collect()
     }
 
     /// Makes them: the values, then the timestamps, in ticks of the
@@ -1197,7 +1207,7 @@ mod tests {
             Ok(())
         }
 
-        fn after_work(&self, action: Box<dyn FnOnce() + Send>) {
+        fn after_work(&self, _writes: &[(u64, u64)], action: Box<dyn FnOnce() + Send>) {
             self.held.lock().unwrap().push(action);
         }
 
@@ -1206,6 +1216,24 @@ mod tests {
             held.into_iter().for_each(|action| action());
             anaconda_memory::list::resolve::StopsRead::default()
         }
+    }
+
+    #[test]
+    fn title_writes_name_the_bytes_each_writes() {
+        let writes = TitleWrites {
+            values: vec![(0x100, 7)],
+            timestamps: vec![0x200],
+            signals: vec![(0x300, 9)],
+        };
+        assert_eq!(
+            writes.spans(),
+            [
+                (0x100, VALUE_BYTES),
+                (0x200, VALUE64_BYTES),
+                (0x300, VALUE64_BYTES)
+            ]
+        );
+        assert!(TitleWrites::default().spans().is_empty());
     }
 
     #[test]

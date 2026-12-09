@@ -129,8 +129,12 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
     /// after every action given before it (docs/shader-draw-form.md §12.4
     /// step 23): the title's value writes, timestamps and fence signals,
     /// which the title must not see before the work they follow has run.
-    /// A GPU that runs nothing makes it at once.
-    fn after_work(&self, action: Box<dyn FnOnce() + Send>) {
+    /// `writes` names the title bytes the action writes, as (address,
+    /// bytes): a free of other pages need not wait for it
+    /// ([`release`](GpuMemory::release), §12.4 step 62). A GPU that runs
+    /// nothing makes it at once.
+    fn after_work(&self, writes: &[(u64, u64)], action: Box<dyn FnOnce() + Send>) {
+        let _ = writes;
         action();
     }
 

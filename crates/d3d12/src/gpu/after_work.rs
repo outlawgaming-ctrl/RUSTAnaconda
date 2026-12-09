@@ -76,10 +76,11 @@ impl AfterWork {
         })
     }
 
-    /// Makes `action` once the GPU has run every submission sent to the
+    /// Makes `action`, which writes the title bytes `writes` names as
+    /// (address, bytes), once the GPU has run every submission sent to the
     /// queue so far, after every action held before it: at once when
     /// nothing is held and the GPU has run all of it already.
-    pub fn push(&self, action: Action) {
+    pub fn push(&self, writes: &[(u64, u64)], action: Action) {
         let mut state = self.shared.lock();
         if state.ended {
             drop(state);
@@ -95,7 +96,7 @@ impl AfterWork {
             action();
             return;
         }
-        state.held.push(after, action);
+        state.held.push(after, writes.to_vec(), action);
         drop(state);
         self.shared.changed.notify_all();
     }
@@ -103,8 +104,26 @@ impl AfterWork {
     /// Blocks until every action held when it is called has been made.
     /// Whether it had to block.
     pub fn finish(&self) -> bool {
+        self.finish_through(|held| Some(held.pushed()))
+    }
+
+    /// Blocks until every held action that writes any of the `len` bytes
+    /// at `address` has been made, with every action before it: a free of
+    /// those pages waits for no other (docs/shader-draw-form.md §12.4 step
+    /// 62). A `len` of 0 finishes everything, as [`AfterWork::finish`].
+    /// Whether it had to block.
+    pub fn finish_over(&self, address: u64, len: u64) -> bool {
+        self.finish_through(|held| held.last_over(address, len))
+    }
+
+    /// Blocks until the action whose ticket `ticket` reads off the held
+    /// actions has been taken; at once when it names none. Whether it had
+    /// to block.
+    fn finish_through(&self, ticket: impl FnOnce(&Completions<Action>) -> Option<u64>) -> bool {
         let mut state = self.shared.lock();
-        let ticket = state.held.pushed();
+        let Some(ticket) = ticket(&state.held) else {
+            return false;
+        };
         let mut waited = false;
         while !state.held.taken_through(ticket) && !state.ended {
             waited = true;
