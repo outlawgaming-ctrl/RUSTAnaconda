@@ -12,8 +12,9 @@
 //!
 //! Each view is kept by address with its first page, and each range the
 //! device registers (device slot 74) is kept, so the queue's page
-//! mappings (queue slot 31, docs/shader-draw-form.md §12.4 step 60) can
-//! say what lies at an address.
+//! mappings (queue slot 31, docs/shader-draw-form.md §12.4 steps 60 and
+//! 60b) can map the registered range's pages at a second address and
+//! unmap them, through `Table`.
 
 use anaconda_native::with_run;
 use std::collections::BTreeMap;
@@ -497,20 +498,6 @@ pub(crate) fn place(at: u64) -> Place {
     place_in(&physical(), at)
 }
 
-/// Whether `number` is the title's number of a page `p` allocated.
-fn page_named_in(p: &Physical, number: u64) -> bool {
-    let page = number / FRAMES_PER_PAGE;
-    number % FRAMES_PER_PAGE == 0
-        && p.sections
-            .iter()
-            .any(|s| s.first <= page && page - s.first < s.count)
-}
-
-/// Whether `number` is the title's number of an allocated page.
-pub(crate) fn page_named(number: u64) -> bool {
-    page_named_in(&physical(), number)
-}
-
 /// Page `index` of a registered range, read as an index into it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PoolPage {
@@ -520,16 +507,6 @@ pub(crate) enum PoolPage {
     NotMapped,
     /// At or past the range's end.
     PastThePool,
-}
-
-impl fmt::Display for PoolPage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            PoolPage::Mapped(number) => write!(f, "view of page {number:#x}"),
-            PoolPage::NotMapped => write!(f, "not mapped"),
-            PoolPage::PastThePool => write!(f, "past the pool"),
-        }
-    }
 }
 
 /// Page `index` of the `pages` pages at `pool`, in `p`.
@@ -542,11 +519,6 @@ fn pool_page_in(p: &Physical, pool: u64, pages: u64, index: u64) -> PoolPage {
         Some(Place::View { number }) => PoolPage::Mapped(number),
         Some(_) => PoolPage::NotMapped,
     }
-}
-
-/// Page `index` of the `pages` pages at `pool`.
-pub(crate) fn pool_page(pool: u64, pages: u64, index: u64) -> PoolPage {
-    pool_page_in(&physical(), pool, pages, index)
 }
 
 /// Why pages of a registered range cannot be mapped as one view.
@@ -1015,17 +987,6 @@ mod tests {
             hole.to_string(),
             "hole of physical-page range 0x5000000000+0x40000, protection 0x4"
         );
-    }
-
-    #[test]
-    fn a_page_is_named_by_its_first_frame_in_a_section() {
-        let p = table();
-        assert!(page_named_in(&p, 16));
-        assert!(page_named_in(&p, 4 * 16));
-        assert!(!page_named_in(&p, 4 * 16 + 1), "inside a page");
-        assert!(!page_named_in(&p, 0), "page 0 is never given");
-        assert!(!page_named_in(&p, 5 * 16), "past the section");
-        assert!(!page_named_in(&p, !15));
     }
 
     #[test]

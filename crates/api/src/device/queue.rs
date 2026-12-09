@@ -133,9 +133,9 @@ pub(super) extern "win64" fn execute_command_lists(
 }
 
 /// Slot 31, the console queue's page mappings (docs/shader-draw-form.md
-/// §12.4 step 60): read, checked, logged and counted
-/// (`Hatch::PageMappingNotServed`) in a run, and answered as any
-/// unserved method, since what the range records mean is not known yet.
+/// §12.4 steps 60 and 60b): served in a run, `S_OK` when every batch
+/// was; otherwise (no run, a refusal, or the compare switch) answered as
+/// any unserved method.
 #[allow(clippy::too_many_arguments)]
 pub(super) extern "win64" fn queue_page_mappings(
     this: *const Object,
@@ -149,7 +149,9 @@ pub(super) extern "win64" fn queue_page_mappings(
     s4: usize,
 ) -> u32 {
     let words = [a, b, c, s0, s1, s2, s3, s4];
-    with_run(|run| pages::take(&run.hatches, words));
+    if with_run(|run| pages::take(&run.hatches, words)) == Some(true) {
+        return S_OK;
+    }
     unserved(QUEUE_KIND, pages::QUEUE_PAGE_MAPPINGS, this as usize, words)
 }
 
