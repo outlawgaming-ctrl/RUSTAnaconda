@@ -75,7 +75,7 @@ use super::{
 };
 use crate::shaders::{title_bytes, title_write, TitlePages};
 use anaconda_measure::{Hatch, HatchTally};
-use anaconda_memory::list::replay::{Executed, FirstDispatches, FirstMeshIndirects};
+use anaconda_memory::list::replay::{Executed, FirstDispatches, FirstMeshIndirects, Unresolved};
 use anaconda_memory::list::table::{
     wanted_tables, TableRead, TablesToRead, WriteTargets, DESCRIPTORS_READ,
 };
@@ -192,7 +192,9 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
 /// for part of its span or none of it (`HeapRecordPartlyGiven`), and each
 /// made dispatch whose stop taught its program a held commit
 /// (`RegionLearnedFromStop`), and each barrier record applied from the
-/// host's state (`BarrierFromHostState`).
+/// host's state (`BarrierFromHostState`), and each mesh draw the fault
+/// guard refused (`MeshDrawFaultGuarded`, docs/shader-draw-form.md §12.4
+/// step 64), which is also a draw not made.
 fn count_hatches(hatches: &HatchTally, executed: &Executed) {
     list::count_dropped(hatches, not_made(executed));
     list::count_unapplied(hatches, executed.barriers_refused.total());
@@ -297,6 +299,11 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
         hatches,
         Hatch::BarrierFromHostState,
         executed.barriers_from_host_state,
+    );
+    list::count(
+        hatches,
+        Hatch::MeshDrawFaultGuarded,
+        executed.draws_refused.of(Unresolved::MeshFaultGuard),
     );
 }
 
@@ -651,7 +658,6 @@ mod tests {
     use anaconda_memory::list::barrier::TEXTURE_BARRIER_BYTES;
     use anaconda_memory::list::indirect::{Argument, Writer};
     use anaconda_memory::list::replay::refuse_all;
-    use anaconda_memory::list::replay::Unresolved;
     use anaconda_memory::list::{Command, ComputeForm, ComputePipeline, MESH_ARGUMENT_BYTES};
     use std::sync::Mutex;
 
@@ -1415,11 +1421,24 @@ mod tests {
         assert_eq!(hatches.get(Hatch::HeapRecordPartlyGiven), 3);
         assert_eq!(hatches.get(Hatch::RegionLearnedFromStop), 2);
         assert_eq!(hatches.get(Hatch::BarrierFromHostState), 6);
+        assert_eq!(hatches.get(Hatch::MeshDrawFaultGuarded), 0);
         assert_eq!(
             hatches.get(Hatch::DrawDropped),
             1,
             "the refused draw only, not the empty ones"
         );
+    }
+
+    #[test]
+    fn each_mesh_draw_the_fault_guard_refused_counts_its_hatch_and_a_drop() {
+        let mut executed = Executed::default();
+        executed.draws_refused.add(Unresolved::MeshFaultGuard);
+        executed.draws_refused.add(Unresolved::MeshFaultGuard);
+        executed.draws_refused.add(Unresolved::TargetFormat);
+        let hatches = HatchTally::default();
+        count_hatches(&hatches, &executed);
+        assert_eq!(hatches.get(Hatch::MeshDrawFaultGuarded), 2);
+        assert_eq!(hatches.get(Hatch::DrawDropped), 3);
     }
 
     #[test]

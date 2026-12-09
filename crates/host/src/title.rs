@@ -159,6 +159,9 @@ fn title_gpu(
                 if let Some(resolver) = heaps.resolver().filter(|_| options.unheld_slot_refused) {
                     resolver.refuse_unheld_slots();
                 }
+                if let Some(resolver) = heaps.resolver().filter(|_| !options.mesh_fault_guard) {
+                    resolver.unguard_mesh_faults();
+                }
                 if let Some(resolver) = heaps.resolver().filter(|_| options.mesh_tiers) {
                     resolver.mesh_tiers();
                 }

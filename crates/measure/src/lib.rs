@@ -502,13 +502,22 @@ pub enum Hatch {
     /// compare. The guard stays (design §3): a frame is exact only with
     /// this at 0.
     GpuStepLimitHit,
+    /// A mesh draw not made because its bound targets are the one
+    /// signature every device loss followed (docs/shader-draw-form.md
+    /// §12.4 step 64): the pipeline whose first submission lost the device
+    /// is never submitted, so what it would draw is missing. Counted once
+    /// per such refused draw (it is also counted `DrawDropped`).
+    /// `ANACONDA_MESH_FAULT_GUARD=0` makes it, to compare and to read the
+    /// device's own fault lines. Removed with the guard in the step that
+    /// fixes the fault.
+    MeshDrawFaultGuarded,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 61] = [
+    pub const ALL: [Hatch; 62] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -570,6 +579,7 @@ impl Hatch {
         Hatch::PageMappingSplit,
         Hatch::PageMappingRemade,
         Hatch::GpuStepLimitHit,
+        Hatch::MeshDrawFaultGuarded,
     ];
 
     /// The hatch's position in [`Self::ALL`].

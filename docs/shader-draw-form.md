@@ -5966,3 +5966,80 @@ compute, and drawn from what the waves exported.
     switch states its cost here. If DRED does not name the draw, the
     follow-up submits each description's first made draw in a list of
     its own.
+64. Built, a default-on guard for the mesh draw every device loss
+    followed. Found from the logs before any code: every loss followed
+    the first submission of one mesh pipeline, whose targets are three
+    colour formats (`R8G8B8A8_UNORM_SRGB`, `R8G8B8A8_UNORM`,
+    `R16G16_FLOAT`, in that slot order) and a depth format
+    (`D32_FLOAT_S8X24_UINT`) that no mesh draw that finished shares. Its
+    waves code is the largest seen. In one lost run the list that failed
+    held only draws of that pipeline and one dispatch of a program that
+    ran in lists that finished, and the same textures had been drawn to
+    by draws that finished, so the targets, their views and formats are
+    not the cause: the pipeline's own code or the memory it reads is.
+    That the mesh draws and not the dispatch lost the device is
+    inference from those lists, not a reading of the device's fault.
+    (a) No defect was proven, so nothing is fixed on a guess. Checked by
+    reading and holding by construction: target and depth formats
+    (`target_refusal`, `host_format` on both sides), the `waves`
+    buffer's size and the group and instance counts (one
+    `wave_dwords()` everywhere), an outgrown `waves` buffer freed early
+    (kept until `ran`), the waves pass's root views (all bound), the
+    `stops` slots, corner indices, memory reads (`region_index`) and the
+    image table. Open suspect, not proven: a mesh waves entry keeps its
+    shape tables as constant arrays of any size, where compute entries
+    moved to buffers past `STATIC_SHAPE_BYTES` because a driver
+    mishandled arrays past about 64 KiB; a miscompiled table would give
+    wrong indices into `waves`, an unbounded root UAV. Also open: the
+    pixel side of the first mesh pipeline whose waves end (step 63's
+    cause 2).
+    (b) The guard: `memory::list::resolve::mesh_fault_guard`, pure,
+    refuses as `Unresolved::MeshFaultGuard` a mesh draw whose colour
+    targets are exactly those three formats in that order with a depth
+    target of that format. The formats are pipeline state, so every
+    draw of that pipeline carries them. The resolver checks it in
+    `argued` right after `target_refusal`, mesh draws only, on the
+    replay thread: after the pipeline is made, so its compile lines stay
+    in the log, and before any ring space or `waves` buffer is taken.
+    One line a description says "mesh draw refused by the fault guard".
+    The guarded pipeline, its waves compute state included, is still
+    compiled and created, and its targets' textures and views are made
+    or found as for any draw (CPU objects only); nothing is recorded in
+    a list. No lost run created that pipeline without drawing it, so
+    creation alone is not proven safe.
+    Nothing is added to `compute_entry` or the description paths. Each
+    such refusal counts `Hatch::MeshDrawFaultGuarded` (and
+    `DrawDropped`). `ANACONDA_MESH_FAULT_GUARD` (`Kind::Compare`, on by
+    default, deleted in step 5) at 0 makes the draw, to compare and to
+    read DRED's lines: expect the device to be lost. The guard marks the
+    pipeline, not the defect: another pipeline with the same hidden
+    fault and other targets is not caught.
+    (c) Evidence for the suspect at no risk: the "mesh waves: compute
+    state made" line also gives the waves text's chars and static shape
+    table entries.
+    Proof: compiled for Linux and for a Windows target; unit tested
+    headless with synthetic bindings (the signature refused; six targets
+    holding all three, another order, no depth, another depth, two of
+    the three, four targets starting with the three, one other target
+    with that depth, depth only and no targets kept), the depth and the
+    count conditions each seen failing without them; the switch reaching
+    its option and its registry kind; the queue counting the hatch from
+    the refusals. The resolver's check and the log line are compiled
+    only: the WARP resolver suite binds no depth target, so no WARP test
+    was built. Not run on WARP or in the game.
+    What a run must show (as built, the guard on): no device removed
+    line; the "refused by the fault guard" line once, and
+    `MeshDrawFaultGuarded` above 0; mesh draws made and late fps as in
+    the runs before the loss; the "mesh waves" lines with table entries
+    and chars, saying whether the guarded pipeline holds the most. One
+    run with `ANACONDA_D3D12_DRED=1 ANACONDA_MESH_FAULT_GUARD=0`, only
+    when another loss is accepted: DRED's next operation `Dispatch`
+    points at the waves pass, `DrawInstanced` at the assembly, geometry
+    or pixel entry; a page fault with no allocation is an index past a
+    buffer, with a freed allocation a stale address. If the device is
+    lost with the guard on, either another pipeline shares the defect
+    (its first made draw line names the new signature) or the cause is
+    not the guarded draws: with no new signature, suspect the guarded
+    pipeline's creation or the dispatch in its list. If the lost
+    pipelines hold the most table entries the fix is the buffered
+    tables for mesh waves entries (step 65).
