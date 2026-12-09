@@ -837,7 +837,7 @@ still not served until its call site is read (§9.2 item 1). From slot 32 to
 | list 52 | PC 48 `ClearRenderTargetView` | **settled by run 62**: `(CPU handle by value, *const [f32; 4], u32 rects, *const RECT)`; **proven by run 68 call site** (no rectangles passed) | Served, whole-target form only; the descriptor's bytes are copied at the call, as slot 50's are. A call with rectangles. |
 | list 70, 72, 74, 75 | a meta command name (70), `BuildRaytracingAccelerationStructure` (72), `CopyRaytracingAccelerationStructure` (74), `SetPipelineState1` (75); run 177's call sites read 72 as a timestamp written to memory and 74 as a wait on a 64-bit value (served) | do not fit as logged; candidates like the rest. The title uses ray tracing: `bvh.rs` serves the prebuild sizes of its structure builder. | Call site and four calls. For 72 and 74: the bytes behind the pointers read as build inputs or as structure addresses. For 75: the object kind of the pointer. Call order in a frame. |
 | list 126, 131, 132, 142, 146 | none (the PC list ends at slot 85 in `windows` 0.61.3) | console only; 146 is served for the texture form (§9.2); run 88 read 146's call sites and records (§9.2); the buffer group is served as nothing (`Hatch::BufferBarrierSkipped`) and layout 0x1f stays refused and counted until a later PR; 131 and 132 are called at load only; 126 is called once a frame with a struct argument | Call site, bytes behind pointers, call order. For 146: what layout 0x1f and the buffer group mean, and whether the 3 unproven resources are host-made. |
-| queue 31 | none | console only; a few calls, all before the counted frames, on another queue and thread (run 60); the page mappings (§12.4 steps 60 and 60b): `(u32 batch count, *const batch, u64 registered range address, u32 its page count, u32 fifth)`, the u32 arguments low dwords of their words, the fifth 0 in every logged call and constant 0 at the one call site; a batch is 24 bytes, `u64` title GPU address (64 KiB aligned), `u32` record count and a padding dword, `u64` pointer to that many 12-byte records `[kind, first pool page, page count]`: kind 1 maps pool pages at the batch's cursor, kind 2 unmaps (its pool word 0); the cursor starts at the batch's address and moves on each record's count; **proven by the run's lines and the call site** (step 60b); the title does not read the answer | Served (step 60b), batch by batch. Kind 1 with a count above 1 is inferred (the title writes none). What the fifth argument means. |
+| queue 31 | none | console only; a few calls, all before the counted frames, on another queue and thread (run 60); the page mappings (§12.4 steps 60 and 60b): `(u32 batch count, *const batch, u64 registered range address, u32 its page count, u32 fifth)`, the u32 arguments low dwords of their words, the fifth 0 in every logged call and constant 0 at the one call site; a batch is 24 bytes, `u64` title GPU address (64 KiB aligned), `u32` record count and a padding dword, `u64` pointer to that many 12-byte records `[kind, first pool page, page count]`: kind 1 maps pool pages at the batch's cursor, kind 2 unmaps (its pool word 0); the cursor starts at the batch's address and moves on each record's count; **proven by the run's lines and the call site** (step 60b); the title does not read the answer | Served (step 60b), batch by batch, only in a GPU-visible range and off the pool. Kind 1 with a count above 1 is inferred (the title writes none). What the fifth argument means. |
 | queue 32 | none | console only; once a frame in run 58; the frame end (`trace::PRESENT_LIKE`), not a partner of queue 31 | Bytes behind both pointers. |
 | queue 35 | none (PC `ExecuteCommandLists` is slot 10) | rdx, r8 fit (count, lists); more than once a frame, several lists in all (run 60); **proven by run 78 call site**: `(u32 count, *const *list, u64 frame token, u32 flags)`; the array's entries are list objects of the same trace; both call sites are logged | Served for the form that submits a frame's lists. What the flags mean. What the other site's load-time list holds. |
 | device 20, 21 | `CreateRenderTargetView`, `CreateDepthStencilView` (same slots) | the device's served slots up to 16 sit at their PC numbers; **proven by run 86 call sites**: `(resource, *const PC description, CPU handle by value)`; one call site each, 256 logged calls each, none with a null description or resource; the handles fall on a 32-byte grid in one range each and are the ones the draw dumps bind | Served for the forms with four or more logged calls. A typed view of a typeless resource. Whether the console resource description's flags allow the view, which is not checked. |
@@ -1249,10 +1249,12 @@ method is proven.
   `DrawDropped`, `PipelineMissing`, `ShaderStopped`, `ShaderApproximate`,
   `PresentFallback`. Draws that waited for a compile are a plain number in
   the run summary, because nothing is skipped.
-- `PageMappingCpuVisible` and `PageMappingSplit` (§12.4 step 60b): a host
-  view made read-write over a title GPU range the CPU may not touch, and a
-  title GPU range mapped as two views because its pool pages do not follow
-  on. Both removed in step 60c.
+- `PageMappingCpuVisible`, `PageMappingRemade` and `PageMappingSplit`
+  (§12.4 step 60b): a host view made read-write over a title GPU range the
+  CPU may not touch, a view made again for the pages of a view outside a
+  span unmapped (the host unmaps whole views), and a title GPU range mapped
+  as two views because its pool pages do not follow on. All removed in
+  step 60c.
 - `BarrierFromHostState` (§12.4 step 57): a whole barrier record on an
   out-of-step resource applied from the host's state to its after state,
   counted once per record applied. The host's contents are the ones its
@@ -5610,16 +5612,21 @@ compute, and drawn from what the waves exported.
     beside it (`MEM_COALESCE_PLACEHOLDERS`), so a run fits where slots
     were freed one by one; `Table` holds the lock across a call and
     gives the pool run of pool pages (refused past the pool, over a page
-    no view maps, or not one section's run), whether a span is inside
-    one range, a read-write view of pool pages, and the unmap of a span
-    (a view partly inside is unmapped whole and the rest mapped again;
-    holes are done).
+    no view maps, or not one section's run), the protection of the one
+    range a span is inside, a read-write view of pool pages, and the
+    unmap of a span (a view partly inside is unmapped whole and the rest
+    mapped again; holes are done; what was done is counted also when a
+    view stops it). A view not made puts its hole back, so later maps
+    there are still tried.
     (b) `device/pages.rs`: a call is refused whole as in step 60 (no
     batches, more than 65,536, not readable, the pool not registered,
     the fifth word not 0); each batch is then checked whole before
-    anything is mapped: its address, its records (at most 256), each
-    kind (printed by value) and count, at most 4,096 pages, the span
-    inside one physical-page range, each map's pool pages one run. A
+    anything is mapped: its address, its records (at most 4,096, as
+    each has a page), each kind (printed by value) and count, at most
+    4,096 pages, the span inside one GPU-visible physical-page range and
+    off the pool (so a misread batch cannot unmap memory the title uses
+    through the CPU, nor pool views other runs were read from), each
+    map's pool pages one run. A
     refused batch is skipped, logged and counted and the others are
     served: a change from step 60, which said a refused call maps
     nothing, because each batch is one independent command and the title
@@ -5628,7 +5635,7 @@ compute, and drawn from what the waves exported.
     follows on in address) and apply in order: a map first unmaps any
     view over its span (counted `remapped`), as the console's mapping
     overwrites. A system call that fails stops the call's remaining
-    runs; the views before it stay. The handler answers `S_OK` when
+    runs; the views before it stay and each run not done is counted. The handler answers `S_OK` when
     every batch was served, otherwise as any unserved method.
     Each view is its own host allocation and a held commit
     (`xmem::track` hands it to `GpuMemory::commit`), so the resolver,
@@ -5643,16 +5650,22 @@ compute, and drawn from what the waves exported.
     Lines (stderr): for the first 16 calls, and the first 16 with a
     refusal, `frame F: queue page mappings, call C: B batches at 0x..,
     pool 0x..+0x.. pages (registered), fifth word 0x..: <views mapped
-    M, unmapped U, splits S, batches refused R[; stopped: <why>] |
+    M, unmapped U, remade D, splits S, batches refused R[; stopped, N
+    runs not done: <why>] |
     refused: <reason>>`, then for each of the first 8 batches `batch I:
     0x..: <what lies there now>, R records at 0x.., first [w0 w1 w2], P
     pages[: refused: <reason>]`; at calls 1, 2, 4, 8, ... `queue page
     mappings so far: calls N, batches B, records R, views mapped M,
-    views unmapped U, remapped X, pages mapped now P, splits S, mapped
+    views unmapped U, remade D, remapped X, pages mapped now P, splits
+    S, mapped
     0x.. to 0x.. (or nowhere), refused {reason: count, ..}`.
     Counted: `Hatch::PageMappingNotServed` once per call refused whole,
-    per batch refused and per view that failed; removed when a run shows
-    it at 0. `Hatch::PageMappingCpuVisible` once per view made read-write
+    per batch refused and per run not done after a view failed; removed
+    when a run shows it at 0. `Hatch::PageMappingRemade` once per view
+    made again for the pages of a view outside a span unmapped: between
+    the unmap and the new view the replay lock is free, so a list
+    executed on another thread may find those pages not committed;
+    removed in step 60c. `Hatch::PageMappingCpuVisible` once per view made read-write
     over a range the CPU may not touch (the title could read memory the
     console faults on; it never does); removed in step 60c or step 2.
     `Hatch::PageMappingSplit` once per map that follows on in address
@@ -5662,24 +5675,35 @@ compute, and drawn from what the waves exported.
     compare against.
     Cost on the calling title thread: calls are rare and come in bursts
     of batches. Per call, one copy of the batches and
-    of each batch's records and one `physical` lock; per page a map
+    of each batch's records, one `physical` lock for the checks and the
+    views, and short ones before it (whether the pool is registered) and
+    after it (what lies at each logged batch's address); per page a map
     covers, one view lookup; per view mapped, up to two placeholder
     splits, one `MapViewOfFile3` and one held commit (estimated 10 to
     30 microseconds, not measured; no memory added: views alias the
     pool); per view unmapped, a release that may wait for the GPU once a
     call, one unmap and at most one join. The `physical` lock is held
     through that wait. GPU side: one heap and one placed buffer per view
-    the GPU uses.
+    the GPU uses. `XMemMapPhysicalPagesScatter` (the title's CPU twin
+    path) changes too: each slot unmapped adds one join of placeholders,
+    and the next one-page map there up to two splits; not measured.
     Proof: unit tested headless with synthetic values (the record's
     kinds and count, the cursor over mixed kinds, merging within and
     across batches, a pool gap split and counted, unmaps merged, map,
     unmap, map of one address kept in order, every batch refusal by
     name, the page cap at and past it, pool runs at the last page, past
     it, overflowing, unmapped, across sections and out of order, a span
-    across two ranges, an unmap over holes only, the parts of a view
-    outside a span, holes joined on each side, a run carved over slots
-    freed one by one, the totals and line forms, the switch, batches
-    served or refused one by one); each guard seen failing without it.
+    across two ranges, a span refused outside a GPU-visible range or over
+    the pool, an unmap over holes only, the view an unmap starts in or
+    covers, a view not made leaving its hole, a view that stays stopping
+    the call with each run not done counted, the hatch counts, the parts
+    of a view outside a span, holes joined on each side, a run carved
+    over slots freed one by one, the totals and line forms, the switch,
+    batches served or refused one by one); each guard seen failing
+    without it. Not tested: the `S_OK` answer and one commit and one
+    release per view through a run's GPU memory (no test can make a run
+    current outside `anaconda-native`), and a map over a view counting
+    `remapped` (it needs a view that unmaps, Windows only).
     The Windows mapping tests (bytes of the pool read at the second
     address, a partial unmap keeping the rest, a longer run over joined
     holes, a run over two scattered slots unmapped in turn) are compiled
