@@ -292,6 +292,13 @@ impl Lowered {
         ] {
             let _ = writeln!(text, "static const uint {name} = {value}u;");
         }
+        if self.reports_miss() {
+            let _ = writeln!(
+                text,
+                "static const uint STOP_MISS_FLAG = {}u;",
+                self.draw_stop_slots()
+            );
+        }
         if grouped {
             for (name, value) in [("GROUP_WAVES", waves as u32), ("WHOLE_EXEC", u32::MAX)] {
                 let _ = writeln!(text, "static const uint {name} = {value}u;");
@@ -305,6 +312,9 @@ impl Lowered {
         );
         text += &self.program;
         text += COUNT_STOP;
+        if self.reports_miss() {
+            text += REPORT_MISS;
+        }
         if grouped {
             text += &self.group_main();
         } else {
@@ -316,7 +326,9 @@ wave_base = wave.x * WAVE_DWORDS;
 ";
             text +=
                 &self.launch_statements("wave.x", ["LAUNCH_EXEC_LOW", "LAUNCH_EXEC_HIGH"], "lane");
-            text += "run();\nif (ld(STATUS) != ENDED)\n{\ncount_stop();\n}\n}\n";
+            text += "run();\nif (ld(STATUS) != ENDED)\n{\n";
+            text += self.stopped_calls();
+            text += "}\n}\n";
         }
         Ok(indented(&text))
     }
@@ -429,15 +441,70 @@ run();
 wave_base = (wave.x * GROUP_WAVES + e) * WAVE_DWORDS;
 if (ld(STATUS) != ENDED)
 {{
-count_stop();
+{stopped}}}
 }}
 }}
-}}
-"
+",
+            stopped = self.stopped_calls()
         );
         text
     }
+
+    /// Whether the compute entry reports the last address its loads were
+    /// not given (docs/shader-draw-form.md §12.4 step 56): a wide entry's
+    /// only, so every other entry's text stays as it was, byte for byte.
+    fn reports_miss(&self) -> bool {
+        self.regions > COMPUTE_REGIONS_FIRST
+    }
+
+    /// What the compute entry calls for a wave that stopped.
+    fn stopped_calls(&self) -> &'static str {
+        if self.reports_miss() {
+            "count_stop();\nreport_miss();\n"
+        } else {
+            "count_stop();\n"
+        }
+    }
+
+    /// Dwords the compute entry's `stops` buffer has after its
+    /// [`draw_stop_slots`](Lowered::draw_stop_slots): [`MISS_DWORDS`] for
+    /// a wide entry, which reports an address there, else none.
+    pub fn miss_dwords(&self) -> usize {
+        if self.reports_miss() {
+            MISS_DWORDS
+        } else {
+            0
+        }
+    }
 }
+
+/// Dwords a wide compute entry's `stops` buffer holds after its stop
+/// slots (docs/shader-draw-form.md §12.4 step 56): a flag, then the low
+/// and high halves of the last address a stopped wave's loads were not
+/// given, written whole by the first such wave of the dispatch.
+pub const MISS_DWORDS: usize = 3;
+
+/// A wide compute entry's report of the address its loads were not given
+/// (`missed`, regions_wide.hlsl), once a dispatch: the first stopped wave
+/// with one takes the flag and writes it, so its two halves are one
+/// wave's. A wave that stops without a miss reports nothing.
+const REPORT_MISS: &str = "
+// Reports the last address this wave's loads were not given, once a
+// dispatch, after the stop slots.
+void report_miss()
+{
+if (missed_set != 0u)
+{
+uint was;
+InterlockedCompareExchange(stops[STOP_MISS_FLAG], 0u, 1u, was);
+if (was == 0u)
+{
+stops[STOP_MISS_FLAG + 1u] = missed.x;
+stops[STOP_MISS_FLAG + 2u] = missed.y;
+}
+}
+}
+";
 
 #[cfg(test)]
 mod tests;

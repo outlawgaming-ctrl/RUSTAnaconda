@@ -21,6 +21,8 @@ use anaconda_measure::{Hatch, HatchTally};
 use anaconda_rdna::{EXP_MRT_LAST, EXP_PARAM_FIRST, EXP_POS_FIRST};
 use anaconda_wave::export::{ColourFormat, Kind, SOURCES};
 use anaconda_wave::input::Param;
+use anaconda_wave::memory::NOT_GIVEN;
+use anaconda_wave::Error;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write};
 
@@ -294,6 +296,27 @@ pub fn draw_stop_names(stops: &[Stop]) -> Vec<String> {
     names.extend(stops.iter().map(Stop::to_string));
     debug_assert_eq!(names.len(), stop_slots(stops.len()));
     names
+}
+
+/// The slots of a `stops` buffer, in [`draw_stop_names`]' order, that
+/// count a load from memory the wave was not given, or not dword-aligned
+/// (`anaconda_wave::memory::NOT_GIVEN`), in a program whose stop table is
+/// `stops`, a callee's code run's included: the stops a wide compute
+/// entry's reported address may explain (docs/shader-draw-form.md §12.4
+/// step 56).
+pub fn not_given_stop_slots(stops: &[Stop]) -> Vec<usize> {
+    fn not_given(error: &Error) -> bool {
+        match error {
+            Error::Refused { refusal, .. } => *refusal == NOT_GIVEN,
+            Error::InRun { error, .. } => not_given(error),
+            _ => false,
+        }
+    }
+    (FIRST_REASON_SLOT..)
+        .zip(stops)
+        .filter(|(_, stop)| matches!(stop, Stop::Program(e) if not_given(e)))
+        .map(|(slot, _)| slot)
+        .collect()
 }
 
 /// Why lanes of a draw drew nothing, as the `stops` buffer counts them.
