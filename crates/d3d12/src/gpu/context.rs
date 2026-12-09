@@ -3,15 +3,32 @@
 //! one.
 
 use super::queue::Queue;
-use crate::removal::Removal;
+use crate::removal::{
+    breadcrumb_lines, page_fault_lines, Allocation, Breadcrumbs, Removal, BREADCRUMB_RING,
+};
 use std::sync::{Arc, Mutex, PoisonError};
-use windows::core::Interface;
+use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12CreateDevice, D3D12GetDebugInterface, ID3D12Debug, ID3D12Device,
     ID3D12DeviceRemovedExtendedData, ID3D12DeviceRemovedExtendedDataSettings,
-    D3D12_AUTO_BREADCRUMB_NODE, D3D12_DRED_ENABLEMENT_FORCED_ON,
+    D3D12_AUTO_BREADCRUMB_NODE, D3D12_AUTO_BREADCRUMB_OP_BARRIER,
+    D3D12_AUTO_BREADCRUMB_OP_BEGINSUBMISSION, D3D12_AUTO_BREADCRUMB_OP_CLEARDEPTHSTENCILVIEW,
+    D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW,
+    D3D12_AUTO_BREADCRUMB_OP_CLEARUNORDEREDACCESSVIEW, D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION,
+    D3D12_AUTO_BREADCRUMB_OP_COPYRESOURCE, D3D12_AUTO_BREADCRUMB_OP_COPYTEXTUREREGION,
+    D3D12_AUTO_BREADCRUMB_OP_DISPATCH, D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH,
+    D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED, D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED,
+    D3D12_AUTO_BREADCRUMB_OP_ENDSUBMISSION, D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT,
+    D3D12_AUTO_BREADCRUMB_OP_PRESENT, D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCE,
+    D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER, D3D12_DRED_ALLOCATION_NODE,
+    D3D12_DRED_ALLOCATION_TYPE, D3D12_DRED_ALLOCATION_TYPE_COMMAND_ALLOCATOR,
+    D3D12_DRED_ALLOCATION_TYPE_COMMAND_LIST, D3D12_DRED_ALLOCATION_TYPE_COMMAND_QUEUE,
+    D3D12_DRED_ALLOCATION_TYPE_COMMAND_SIGNATURE, D3D12_DRED_ALLOCATION_TYPE_DESCRIPTOR_HEAP,
+    D3D12_DRED_ALLOCATION_TYPE_FENCE, D3D12_DRED_ALLOCATION_TYPE_HEAP,
+    D3D12_DRED_ALLOCATION_TYPE_PIPELINE_STATE, D3D12_DRED_ALLOCATION_TYPE_QUERY_HEAP,
+    D3D12_DRED_ALLOCATION_TYPE_RESOURCE, D3D12_DRED_ENABLEMENT_FORCED_ON,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, IDXGIAdapter1, IDXGIFactory4, IDXGIFactory6, DXGI_ADAPTER_FLAG_SOFTWARE,
@@ -24,9 +41,6 @@ use windows::Win32::Graphics::Dxgi::{
 /// features in use; an unused one held 0.6 GB elsewhere). The title's D3D12
 /// mapping raises it when it needs more.
 const FEATURE_LEVEL: windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL = D3D_FEATURE_LEVEL_11_0;
-
-/// Most breadcrumb nodes (one per command list) logged from DRED.
-const DRED_NODES_LOGGED: usize = 16;
 
 /// Which adapter to make the device on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,43 +275,164 @@ impl Health {
             .clone()
     }
 
-    /// DRED's breadcrumbs (the last operation of each command list the GPU
-    /// was in) and page fault address.
+    /// DRED's lines: where each command list the GPU had not finished
+    /// stopped, and the page fault with the allocations that held its
+    /// address ([`breadcrumb_lines`], [`page_fault_lines`]). With DRED
+    /// off, its getters fail and nothing is said.
     fn dred(&self) -> Vec<String> {
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData>() else {
             return vec!["DRED: not available on this device".into()];
         };
         let mut out = Vec::new();
-        // SAFETY: DRED's output is valid while the device lives; every node
-        // pointer is followed only while non-null, at most
-        // DRED_NODES_LOGGED times.
+        // SAFETY: DRED's output is valid while the device lives; every
+        // node pointer is followed only while non-null, and a history is
+        // read only up to the ring's length and its node's count.
         unsafe {
             if let Ok(crumbs) = dred.GetAutoBreadcrumbsOutput() {
+                let mut lists = Vec::new();
                 let mut node: *const D3D12_AUTO_BREADCRUMB_NODE = crumbs.pHeadAutoBreadcrumbNode;
-                while !node.is_null() && out.len() < DRED_NODES_LOGGED {
-                    let n = &*node;
-                    let done = if n.pLastBreadcrumbValue.is_null() {
-                        0
-                    } else {
-                        *n.pLastBreadcrumbValue
-                    };
-                    let last = (done < n.BreadcrumbCount && !n.pCommandHistory.is_null())
-                        .then(|| (*n.pCommandHistory.add(done as usize)).0);
-                    out.push(format!(
-                        "DRED: command list at {} of {} operations, next op {last:?}",
-                        done, n.BreadcrumbCount
-                    ));
+                while let Some(n) = node.as_ref() {
+                    lists.push(breadcrumbs(n));
                     node = n.pNext;
                 }
+                out.extend(breadcrumb_lines(&lists, &op_name));
             }
             if let Ok(fault) = dred.GetPageFaultAllocationOutput() {
-                if fault.PageFaultVA != 0 {
-                    out.push(format!("DRED: page fault at {:#x}", fault.PageFaultVA));
-                }
+                out.extend(page_fault_lines(
+                    fault.PageFaultVA,
+                    &allocations(fault.pHeadExistingAllocationNode),
+                    &allocations(fault.pHeadRecentFreedAllocationNode),
+                ));
             }
         }
         out
     }
+}
+
+/// One command list's breadcrumbs, copied out of DRED's node `n`; the
+/// history only for a list the GPU had not finished.
+///
+/// # Safety
+/// `n` is a node of the output of a live device's DRED.
+unsafe fn breadcrumbs(n: &D3D12_AUTO_BREADCRUMB_NODE) -> Breadcrumbs {
+    let done = n.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
+    let kept = n.BreadcrumbCount.min(BREADCRUMB_RING) as usize;
+    let history = if done < n.BreadcrumbCount && !n.pCommandHistory.is_null() {
+        std::slice::from_raw_parts(n.pCommandHistory, kept)
+            .iter()
+            .map(|op| op.0 as u32)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Breadcrumbs {
+        name: wide_name(n.pCommandListDebugNameW),
+        count: n.BreadcrumbCount,
+        done,
+        history,
+    }
+}
+
+/// The allocations of DRED's list from `node`, in order.
+///
+/// # Safety
+/// `node` is null or a node of the output of a live device's DRED.
+unsafe fn allocations(mut node: *const D3D12_DRED_ALLOCATION_NODE) -> Vec<Allocation> {
+    let mut out = Vec::new();
+    while let Some(n) = node.as_ref() {
+        out.push(Allocation {
+            kind: allocation_kind(n.AllocationType),
+            name: wide_name(n.ObjectNameW),
+        });
+        node = n.pNext;
+    }
+    out
+}
+
+/// A debug name DRED gives, if any.
+///
+/// # Safety
+/// `name` is null or a NUL-terminated string that outlives the call.
+unsafe fn wide_name(name: PCWSTR) -> Option<String> {
+    (!name.is_null()).then(|| name.to_string().unwrap_or_else(|e| e.to_string()))
+}
+
+/// The name of a breadcrumb operation the replay records, else its
+/// number.
+fn op_name(op: u32) -> String {
+    let named = [
+        (D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED, "DrawInstanced"),
+        (
+            D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED,
+            "DrawIndexedInstanced",
+        ),
+        (D3D12_AUTO_BREADCRUMB_OP_DISPATCH, "Dispatch"),
+        (D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH, "DispatchMesh"),
+        (D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT, "ExecuteIndirect"),
+        (
+            D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION,
+            "CopyBufferRegion",
+        ),
+        (
+            D3D12_AUTO_BREADCRUMB_OP_COPYTEXTUREREGION,
+            "CopyTextureRegion",
+        ),
+        (D3D12_AUTO_BREADCRUMB_OP_COPYRESOURCE, "CopyResource"),
+        (
+            D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW,
+            "ClearRenderTargetView",
+        ),
+        (
+            D3D12_AUTO_BREADCRUMB_OP_CLEARDEPTHSTENCILVIEW,
+            "ClearDepthStencilView",
+        ),
+        (
+            D3D12_AUTO_BREADCRUMB_OP_CLEARUNORDEREDACCESSVIEW,
+            "ClearUnorderedAccessView",
+        ),
+        (D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER, "ResourceBarrier"),
+        (D3D12_AUTO_BREADCRUMB_OP_BARRIER, "Barrier"),
+        (
+            D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCE,
+            "ResolveSubresource",
+        ),
+        (D3D12_AUTO_BREADCRUMB_OP_BEGINSUBMISSION, "BeginSubmission"),
+        (D3D12_AUTO_BREADCRUMB_OP_ENDSUBMISSION, "EndSubmission"),
+        (D3D12_AUTO_BREADCRUMB_OP_PRESENT, "Present"),
+    ];
+    named
+        .iter()
+        .find(|(known, _)| known.0 as u32 == op)
+        .map_or_else(|| format!("operation {op}"), |(_, name)| name.to_string())
+}
+
+/// The name of a DRED allocation's kind, else its number.
+fn allocation_kind(kind: D3D12_DRED_ALLOCATION_TYPE) -> String {
+    let named = [
+        (D3D12_DRED_ALLOCATION_TYPE_RESOURCE, "resource"),
+        (D3D12_DRED_ALLOCATION_TYPE_HEAP, "heap"),
+        (
+            D3D12_DRED_ALLOCATION_TYPE_DESCRIPTOR_HEAP,
+            "descriptor heap",
+        ),
+        (D3D12_DRED_ALLOCATION_TYPE_PIPELINE_STATE, "pipeline state"),
+        (D3D12_DRED_ALLOCATION_TYPE_COMMAND_LIST, "command list"),
+        (
+            D3D12_DRED_ALLOCATION_TYPE_COMMAND_ALLOCATOR,
+            "command allocator",
+        ),
+        (D3D12_DRED_ALLOCATION_TYPE_COMMAND_QUEUE, "command queue"),
+        (
+            D3D12_DRED_ALLOCATION_TYPE_COMMAND_SIGNATURE,
+            "command signature",
+        ),
+        (D3D12_DRED_ALLOCATION_TYPE_QUERY_HEAP, "query heap"),
+        (D3D12_DRED_ALLOCATION_TYPE_FENCE, "fence"),
+    ];
+    named
+        .iter()
+        .find(|(known, _)| *known == kind)
+        .map_or_else(|| format!("kind {}", kind.0), |(_, name)| name.to_string())
 }
 
 /// A device on an adapter, its direct queue (with the queue's submitter
