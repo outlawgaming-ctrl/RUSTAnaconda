@@ -5394,3 +5394,93 @@ compute, and drawn from what the waves exported.
     as waves run on to the next stop; wide jobs first delay the rest;
     a learned commit never needed holds a slot until replaced (watch
     `HeapRecordPartlyGiven` and widened programs' stops for a rise).
+57. Built, three list refusals removed: a pipeline bind that cannot be
+    described, a barrier record on an out-of-step resource, and a
+    sample mask that is not all ones no longer refuse the mesh draws
+    after them as `Marked` or `Barrier`. A mark also staled every
+    buffer open across it, which refused mesh dispatches as
+    `MeshIndirectStale`.
+    (a) A slot 25 call whose pipeline has no description (or is no
+    pipeline object) already recorded `Command::NoPipeline`; it no
+    longer marks its list (`list::records_its_unset`: slot 25 and the
+    last recorded command is that unbind). A bind does no work and
+    writes no buffer. The answer stays `E_NOTIMPL`, the call stays
+    `GraphicsNotServed` and its late "not served" line is unchanged;
+    draws after it are refused `State` ("no pipeline") and dispatches
+    as undescribed, as before the mark. Recording off records no
+    unbind, so that call still marks. The other slot whose handler
+    pushes an unset (20) is unchanged: no evidence asks for it.
+    (b) A whole barrier record on an out-of-step resource whose after
+    layout has a host state is handed to the host as
+    `HostBarrier::Discard { after }`, which the d3d12 replayer serves
+    from the state it tracks for the texture; applied, the resource is
+    back in step, counted `Hatch::BarrierFromHostState`
+    (`Executed::barriers_from_host_state`); refused by the host, it
+    stays out of step. The hatch counts records, not the draws after
+    them: those sample host contents that may lack the title's writes
+    made while the resource was out of step, such as compute writes in
+    unordered access. A partial record, or one to a layout with no
+    host state, is refused `Barrier` unasked as before; a record back
+    to the layout the host holds is still taken unasked. A refused
+    record from undefined no longer replaces the layout first left.
+    Read for it: a made host texture always has a noted state, so the
+    `Discard` arm cannot fail after `resource` noted the new one.
+    (c) Slot 142 records every value as `Command::SampleMask(u64)`, a
+    state that marks nothing; a list starts all ones. A draw, indexed
+    draw or mesh dispatch under a mask that is not all ones is refused
+    `State`, kind "sample mask" (`Refusal::SampleMask`); clears and
+    dispatches are not. The draws' line by state kind names the first
+    four distinct masks that are not all ones the replayed lists set,
+    kept once per replayed mask command, so no draw takes a lock. On
+    the title's record thread the call pushes one command, as every
+    served state method does, in place of the unserved path.
+    No switch for any of the three: the old paths only refused more.
+    Proof: unit tested headless (each refusal gone, the draws after it
+    refused for their own reason or made, no buffer staled, the
+    host-state record applied, refused and left alone, the first layout
+    kept; each guard seen failing without it). The d3d12 code is
+    compiled for a Windows target only. Not run in the game. What a run
+    must show: in "draws refused so far", Marked by list slot without
+    slots 25 and 142; "no pipeline" and "sample mask" in State by kind
+    (the work moved, not lost); `Barrier` lower in the mesh lines and
+    in "barrier records refused so far", below the partial records
+    alone, as a whole record into unordered access on an out-of-step
+    resource now reaches the host and is refused there, so `Resource`
+    rises in that line; `BarrierNotApplied` lower,
+    `BarrierFromHostState` above 0, `BufferBarrierSkipped` unchanged;
+    no D3D12 error at list close; MeshIndirectStale lower by an amount
+    the tallies cannot predict. Mesh draws made may still be 0: the
+    draws move on to `Memory`.
+58. Built, the evidence the next run must print. (a) A draw refused
+    `Memory` because no held commit holds its memory address logs once
+    a description (`Said::NoRegion`): the root parameter whose view gave
+    the address, or the fetched vertex buffer, the address, and null,
+    committed title memory in no graphics commit, or not committed
+    (`said::no_region_line`). The "table shadowed" line is keyed
+    `Said::TableShadowed`, not a string built at every refusal.
+    (b) `MARKED_MESH` counts marked direct and indirect mesh dispatches
+    by the mark's slot; the two mesh totals lines print their split.
+    (c) An out-of-step resource keeps its first refused record's reason
+    and after layout, and the "out of step" line names them
+    (`Stale::left_lines`). No switch, no hatch: nothing new is skipped.
+    Proof: the line texts and the counts unit tested headless; the
+    resolver branch compiled for a Windows target only. Not run in the
+    game. What a run must show: one `memory: no held commit holds`
+    line a refused description; the mesh lines' `Marked by list slot`;
+    each "out of step" line with `a record to layout ... refused`.
+59. Built, wanted mesh pipelines finished at the execute. A wanted
+    pipeline (§12.4 step 51) was made only when a dispatch reached
+    `Resolve::pipeline`; one refused `Marked`, `MeshIndirectStale` or
+    `Barrier` never asks. `DrawPipelines::finish_wanted`, called once
+    an execute where step 56 logs the learned totals, finishes at most
+    one wanted description whose jobs are over through `described` (no
+    second make path): at most one graphics create an execute, at most
+    eight descriptions looked at, rotating (`compile_queue::next_ready`).
+    Nothing on the title thread, nothing per dispatch. No switch, no
+    hatch: the same pipeline is made sooner. Proof: `next_ready` unit
+    tested headless (the take, the drop, the cap and the rotation, seen
+    failing without the move to the back); a WARP test (made with no
+    draw asking, then found without waiting) compiled for Windows but
+    not run here. Not run in the game. What a run must show: `wanted
+    mesh pipeline made` lines with no dispatch of the description, and
+    `waiting` in the wanted counts near the real compile backlog.
