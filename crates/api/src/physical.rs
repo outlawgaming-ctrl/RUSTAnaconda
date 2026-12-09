@@ -55,7 +55,8 @@ struct Physical {
     next: u64,
     sections: Vec<Section>,
     ranges: Vec<Range>,
-    /// Each range the device registered: (address, pages), once each.
+    /// Each range the device registered: (address, pages), once each, at
+    /// most [`POOLS_MAX`].
     pools: Vec<(u64, u64)>,
 }
 
@@ -361,15 +362,31 @@ fn registered_as(p: &Physical, start: u64, end: u64) -> Registered {
     }
 }
 
+/// The most registrations kept: the title registers a few ranges, so only
+/// a misread call or a runaway loop meets it, and the linear lookup stays
+/// short.
+const POOLS_MAX: usize = 64;
+
+/// Keeps `pool` in `pools` once; refused, with why, when it is new and
+/// [`POOLS_MAX`] are kept.
+fn keep(pools: &mut Vec<(u64, u64)>, pool: (u64, u64)) -> Result<(), String> {
+    if pools.contains(&pool) {
+        return Ok(());
+    }
+    if pools.len() >= POOLS_MAX {
+        return Err(format!("{POOLS_MAX} ranges are registered already"));
+    }
+    pools.push(pool);
+    Ok(())
+}
+
 /// The device's registration of `pages` pages at `address` (device slot
 /// 74): kept once, and what the host holds there; refused, with why,
-/// when the values make no range.
+/// when the values make no range or too many are kept.
 pub(crate) fn register(address: u64, pages: u64) -> Result<Registered, String> {
     let end = span(address, pages)?;
     let mut p = physical();
-    if !p.pools.contains(&(address, pages)) {
-        p.pools.push((address, pages));
-    }
+    keep(&mut p.pools, (address, pages))?;
     Ok(registered_as(&p, address, end))
 }
 
@@ -812,6 +829,18 @@ mod tests {
     }
 
     #[test]
+    fn registrations_are_kept_up_to_the_cap() {
+        let mut pools = Vec::new();
+        for i in 0..POOLS_MAX as u64 {
+            assert_eq!(keep(&mut pools, (i * PAGE, 1)), Ok(()));
+        }
+        assert_eq!(keep(&mut pools, (0, 1)), Ok(()), "a kept one again");
+        let refused = keep(&mut pools, (POOLS_MAX as u64 * PAGE, 1));
+        assert_eq!(refused, Err("64 ranges are registered already".into()));
+        assert_eq!(pools.len(), POOLS_MAX);
+    }
+
+    #[test]
     fn bad_requests_are_refused() {
         assert!(reserve(std::ptr::null_mut(), 1 << 16, 4).is_null());
         assert!(reserve(0x1000 as *mut c_void, 0, 4).is_null());
@@ -860,6 +889,11 @@ mod tests {
         assert_eq!(map(base, 1, pages[3..].as_ptr()), base);
         let order = [pages[1], pages[2], pages[0]];
         assert_eq!(map(second, 3, order.as_ptr()), second);
+        // Each place names the title's number of the page mapped there.
+        let at = |a: *mut c_void, pages: u64| a as u64 + pages * PAGE + 0x1000;
+        assert_eq!(place(at(base, 0)), Place::View { number: pages[3] });
+        let named = [pages[1], pages[2], pages[0]].map(|number| Place::View { number });
+        assert_eq!([0, 1, 2].map(|i| place(at(second, i))), named);
         // SAFETY: four mapped read-write pages.
         unsafe {
             *(base as *mut u64) = 1;
