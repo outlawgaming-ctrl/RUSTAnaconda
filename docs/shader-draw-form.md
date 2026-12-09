@@ -5062,3 +5062,108 @@ compute, and drawn from what the waves exported.
     WARP test above now takes its tiers-off pass from `DrawPipelines::new`
     unchanged, so it also covers that default, but it is not run here.
     Not run on WARP or in the game.
+
+52. Built, a compute dispatch is given the held commits the buffer of a
+    view heap record at a root constant's index runs through (after a
+    run in which step 49's evidence showed such a record to be a host
+    record whose base is the first byte of the ring commit that already
+    holds the tables, its bytes several times that commit, with loads
+    through it at a register offset stopping some waves). **The rule:**
+    on the replay thread, for a program whose launch names the view heap
+    (`named_view_heap`), each root constant the launch rows give it
+    (`SourceKind::Constants`: the first `count` values), below the heap's
+    record count, is taken as a record index (`heap_indexes`, through
+    step 49's `heap_records`: once each, at most 16). Each record is read
+    once a dispatch, before any attempt (`title_dwords`, 32 bytes), and
+    taken only when it is a host record exactly
+    (`BufferView::from_descriptor`). A V# the title wrote there is not
+    taken: for a table slot the host knows whether a view creation it
+    did not serve last named it (step 41); for a heap record it keeps no
+    such record. In each attempt, after the table's, the heap's and the
+    named buffers' regions, `heap_record_regions` walks the record's
+    span from its base: a byte a given region holds moves on to that
+    region's end; otherwise the held commit there is opened
+    (`writable_region`) and given (`OpenedFor::HeapRecord`). The walk
+    ends at the span's end, at a byte in no held commit, at a commit
+    that cannot be opened or opened for unordered access, or when the
+    entry's regions are full. A base with a high half of 0 that an
+    earlier region would serve at another address gets no region. **Never
+    a refusal:** whatever is not given leaves the dispatch made as
+    before; a load outside the regions stops the wave, counted
+    `ShaderStopped`. **Wide entry:** a walk full at the default entry's
+    three regions with a held commit still wanted starts the program's
+    wide entry (`DrawPipelines::widen`); until it is made the dispatch
+    runs on the default entry with what fits, never refused
+    `PipelineCompiling` or `Memory` for it. No shader text changes and no
+    pass runs over the program; nothing runs on `compute_entry` or a
+    description path.
+
+    **What this step likely cannot reach:** the commit holding the
+    record's base is region 0 already, so only loads past that commit
+    gain. The load that stops every wave of one program goes through a
+    descriptor an earlier load of eight dwords read out of memory at an
+    offset computed from data; no root constant names its buffer, so no
+    rule that reads records by root constant on the CPU can give it a
+    region (an inference from the stop names and earlier disassembly
+    notes, not read again). The likely next step: the wide prelude
+    (`regions_wide.hlsl`) reports the first address not given, and the
+    resolver learns that commit per program for later dispatches; not
+    designed here.
+
+    **Cost per dispatch:** only for a program whose launch names the heap
+    and gives it root constants: at most 16 record reads (each one held
+    lock, one lookup, one page-state query, eight dword reads) and at
+    most eight held lookups or opens for the walk. No buffer is read. Not
+    per dispatch: each program widened for this compiles its wide entry
+    once, and each extra region is one more commit moved to unordered
+    access and back around the dispatch, and may split the execute.
+    `anaconda-measure` before and after is owed from the next run.
+
+    **Counted:** `Hatch::HeapRecordPartlyGiven`, once per record of a
+    made dispatch whose span is not wholly given
+    (`ComputeArguments::heap_records`, the recorder,
+    `Executed::heap_records_partly`, zeroed on a host failure,
+    `count_hatches`); removed when adjacent pages of one section are one
+    allocation (step 48, option 1) or a run shows no stop through such a
+    buffer. Plain counts beside it: `Executed::heap_record_regions` and
+    `Executed::heap_records_not_given` (no host record, not read, or a
+    low-half base shadowed). **Switch:** `ANACONDA_HEAP_RECORDS_NOT_GIVEN`,
+    a compare flag off by default, deleted in step 5: 1 gives no such
+    region, as before. Turn it on, or revert, when frame time or execute
+    splits rise against the run before with no stop removed, or when the
+    spans run through hundreds of small commits.
+
+    **Lines:** the first made line names `region N 0x..+0x.. from the heap
+    record I (root constant R[W])`. Once a program, at its first made
+    dispatch that found a host record: `[graphics] resolve: compute
+    program P: heap record I (root constant R[W]) names 0x..+0x..:
+    regions opened for it [...]; its span runs through C held commits,
+    shortest S, longest L, contiguous to its end | first byte in none at
+    G | walk capped; records not taken [...]`: whether the commits after
+    the base are large allocations or 64 KiB scattered pages. Totals at
+    each log mark: `[graphics] replay: heap records so far: regions given
+    N, partly given P, not taken Q`. Once, after the first 1024
+    dispatches that read records: `[graphics] resolve: heap records:
+    1024 dispatches read N records in U us`.
+
+    **Risks:** if the commits after the base are scattered 64 KiB pages,
+    the extra regions serve little and each such program pays a wide
+    compile and more barriers (the fix is then step 48's option 1);
+    programs that work today may be widened; a constant that is no index
+    but equals a host record's index uses a region slot; a wave that runs
+    further may write more of title memory in place before a later stop
+    (writes of such programs stay unknown, as in step 43).
+
+    Proof: compiled, unit tested (the walk: a base in a given region, a
+    base in its own commit, three contiguous commits, a gap, full at the
+    most with and without a held commit next, an opener's refusal, two
+    records over one commit, a shadowed low-half base; each guard seen
+    failing without it; the launch-named indexes; the record line; the
+    hatch's count and its zeroing on a host failure), and clippy-clean for
+    a Windows target, its WARP tests (the record's buffer in an
+    allocation of its own with and without the switch, a record per
+    dispatch, a link not taken, widened in line, and compiled aside made
+    on the default entry until the wide one is made) compiled only. Not
+    run on Windows CI, WARP or in the game. The next run should show the
+    new span lines, the totals and `HeapRecordPartlyGiven`, programs
+    widened and their wide compile times, and which stops remain.
