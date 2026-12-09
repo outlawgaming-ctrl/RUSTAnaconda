@@ -485,13 +485,21 @@ pub enum Hatch {
     /// two views the GPU side sees apart (docs/shader-draw-form.md §12.4
     /// step 60b). Counted once per such split. Removed in step 60c.
     PageMappingSplit,
+    /// A view the queue's page mappings made again for the pages of a view
+    /// that lie outside a span unmapped: the host unmaps whole views, so
+    /// those pages are dropped and mapped again, which the console never
+    /// does, and a list executed on another thread in between finds them
+    /// not committed (docs/shader-draw-form.md §12.4 step 60b). Counted
+    /// once per view made again. Removed in step 60c (tile mappings
+    /// change one page at a time).
+    PageMappingRemade,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 59] = [
+    pub const ALL: [Hatch; 60] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -551,6 +559,7 @@ impl Hatch {
         Hatch::PageMappingNotServed,
         Hatch::PageMappingCpuVisible,
         Hatch::PageMappingSplit,
+        Hatch::PageMappingRemade,
     ];
 
     /// The hatch's position in [`Self::ALL`].

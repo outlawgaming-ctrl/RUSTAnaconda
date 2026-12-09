@@ -290,7 +290,7 @@ pub const REGISTRY: &[Switch] = &[
         name: "ANACONDA_QUEUE_PAGE_MAPPINGS_REFUSED",
         kind: Kind::Compare { delete_in_step: 5 },
         default: Default::Flag(false),
-        doc: "1 maps nothing at the queue's page mappings (queue slot 31) and refuses every call, as before docs/shader-draw-form.md §12.4 step 60b, to compare against: answered E_NOTIMPL, counted Hatch::PageMappingNotServed once a call. 0 maps and unmaps the title GPU ranges as views of the registered pool's pages, counted Hatch::PageMappingCpuVisible and Hatch::PageMappingSplit.",
+        doc: "1 maps nothing at the queue's page mappings (queue slot 31) and refuses every call, as before docs/shader-draw-form.md §12.4 step 60b, to compare against: answered E_NOTIMPL, counted Hatch::PageMappingNotServed once a call. 0 maps and unmaps the title GPU ranges as views of the registered pool's pages, counted Hatch::PageMappingCpuVisible, Hatch::PageMappingRemade and Hatch::PageMappingSplit.",
     },
     Switch {
         name: "ANACONDA_LIST_UNMARKED",
