@@ -57,6 +57,7 @@ use super::draw::{
 };
 use super::event::Event;
 use super::title_memory;
+use crate::compile_queue::Tier;
 use crate::urgent::UrgentMarks;
 use anaconda_memory::list::barrier::{
     self as barrier, HostBarrier, ACCESS_AT, FLAGS_AT, GROUP_BYTES, GROUP_COUNT_AT,
@@ -281,20 +282,20 @@ pub trait Resolve: Send + Sync {
         Err(Unresolved::Compute)
     }
 
-    /// Starts compute program `program`'s pipeline if it is new and marks
-    /// its entry urgent: a mesh draw waits on it (docs/shader-draw-form.md
-    /// §12.4 step 39). A hint: what it comes to is not a dispatch's. By
-    /// default nothing.
-    fn urgent_compute(&self, program: usize) {
-        let _ = program;
+    /// Starts compute program `program`'s pipeline if it is new and
+    /// raises its entry to `tier`: a mesh draw waits on it
+    /// (docs/shader-draw-form.md §12.4 steps 39 and 51). A hint: what it
+    /// comes to is not a dispatch's. By default nothing.
+    fn urgent_compute(&self, program: usize, tier: Tier) {
+        let _ = (program, tier);
     }
 
     /// Starts the pipeline of the description numbered `description` if
-    /// it is new and marks its entries urgent, as
+    /// it is new and raises its entries to `tier`, as
     /// [`Resolve::urgent_compute`]: a mesh draw of it waits on them. By
     /// default nothing.
-    fn urgent_pipeline(&self, description: usize) {
-        let _ = description;
+    fn urgent_pipeline(&self, description: usize, tier: Tier) {
+        let _ = (description, tier);
     }
 
     /// The shader-visible heap that [`Arguments::image`] handles lie in,
@@ -376,12 +377,12 @@ impl<R: Resolve + ?Sized> Resolve for Arc<R> {
         (**self).compute(dispatch)
     }
 
-    fn urgent_compute(&self, program: usize) {
-        (**self).urgent_compute(program)
+    fn urgent_compute(&self, program: usize, tier: Tier) {
+        (**self).urgent_compute(program, tier)
     }
 
-    fn urgent_pipeline(&self, description: usize) {
-        (**self).urgent_pipeline(description)
+    fn urgent_pipeline(&self, description: usize, tier: Tier) {
+        (**self).urgent_pipeline(description, tier)
     }
 
     fn image_heap(&self) -> Option<ID3D12DescriptorHeap> {
@@ -1704,10 +1705,17 @@ impl Host for Recorder<'_> {
         made
     }
 
+    /// A mesh dispatch, direct or indirect; one refused while its
+    /// pipeline compiles raises that pipeline's entries above every other
+    /// job, once a description (docs/shader-draw-form.md §12.4 step 51).
     fn mesh(&mut self, mesh: &MeshDraw) -> Result<Made, Unresolved> {
         let made = self.mesh_on_host(mesh);
         if let Err(why) = made {
             log_refused(mesh.description, why);
+            if self.urgent.mesh_refused(mesh.description, why) {
+                self.resolve
+                    .urgent_pipeline(mesh.description, Tier::MeshRefused);
+            }
         }
         made
     }
@@ -1835,8 +1843,9 @@ impl Host for Recorder<'_> {
     /// are made, refusals of unknown writes among them
     /// (docs/shader-draw-form.md §12.4 steps 34 and 47). A staler not kept
     /// is counted `not kept` in the totals line, not logged. A mesh draw's
-    /// pipeline and a refused first staler are marked urgent, and the
-    /// buffer watched ([`UrgentMarks::argument_stale`], step 39).
+    /// pipeline and a refused first staler are marked urgent, a mesh
+    /// draw's staler above urgent, and the buffer watched
+    /// ([`UrgentMarks::argument_stale`], steps 39 and 51).
     fn indirect_stale(
         &mut self,
         kind: IndirectKind,
@@ -1847,12 +1856,14 @@ impl Host for Recorder<'_> {
         if let Some(description) = description {
             self.mesh_stale_descriptions.insert(description);
         }
-        let marked = self.urgent.argument_stale(buffer, staler, description);
-        if let Some(program) = marked.program {
-            self.resolve.urgent_compute(program);
+        let marked = self
+            .urgent
+            .argument_stale(kind, buffer, staler, description);
+        if let Some((program, tier)) = marked.program {
+            self.resolve.urgent_compute(program, tier);
         }
         if let Some(description) = marked.description {
-            self.resolve.urgent_pipeline(description);
+            self.resolve.urgent_pipeline(description, Tier::Urgent);
         }
         let Some((program, by)) = staler else {
             return;
@@ -1874,7 +1885,7 @@ impl Host for Recorder<'_> {
     /// ([`UrgentMarks::staled_every_open`], step 39).
     fn staled_every_open(&mut self, program: Option<usize>, why: Unresolved) {
         if let Some(program) = self.urgent.staled_every_open(program) {
-            self.resolve.urgent_compute(program);
+            self.resolve.urgent_compute(program, Tier::Urgent);
         }
         if self.unknown_writers_logged.take(program, why) {
             let program = program.map_or("none".to_string(), |p| p.to_string());
@@ -2338,22 +2349,26 @@ mod tests {
     use std::sync::Arc;
 
     use super::{reads_in, Resolve};
+    use crate::compile_queue::Tier;
 
     /// A resolver that keeps the last program and description marked
-    /// urgent, each plus one so 0 is none.
+    /// urgent, each plus one so 0 is none, and the last tier each got.
     #[derive(Default)]
     struct Marks {
         program: AtomicUsize,
         description: AtomicUsize,
+        tiers: std::sync::Mutex<[Option<Tier>; 2]>,
     }
 
     impl Resolve for Marks {
-        fn urgent_compute(&self, program: usize) {
+        fn urgent_compute(&self, program: usize, tier: Tier) {
             self.program.store(program + 1, Ordering::Relaxed);
+            self.tiers.lock().unwrap()[0] = Some(tier);
         }
 
-        fn urgent_pipeline(&self, description: usize) {
+        fn urgent_pipeline(&self, description: usize, tier: Tier) {
             self.description.store(description + 1, Ordering::Relaxed);
+            self.tiers.lock().unwrap()[1] = Some(tier);
         }
     }
 
@@ -2364,10 +2379,15 @@ mod tests {
     fn a_shared_resolver_is_handed_its_urgent_marks() {
         let marks = Arc::new(Marks::default());
         let resolve: Box<dyn Resolve> = Box::new(marks.clone());
-        resolve.urgent_compute(4);
-        resolve.urgent_pipeline(6);
+        resolve.urgent_compute(4, Tier::Urgent);
+        resolve.urgent_pipeline(6, Tier::MeshRefused);
         assert_eq!(marks.program.load(Ordering::Relaxed), 5);
         assert_eq!(marks.description.load(Ordering::Relaxed), 7);
+        assert_eq!(
+            *marks.tiers.lock().unwrap(),
+            [Some(Tier::Urgent), Some(Tier::MeshRefused)],
+            "each tier reaches the resolver"
+        );
     }
 
     #[test]

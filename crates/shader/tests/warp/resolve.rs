@@ -32,6 +32,7 @@ use crate::corpus::compute::{
 };
 use crate::corpus::mesh::{self, FIRST_GROUP, GROUPS, MESH_GROUP};
 use crate::corpus::{PIXEL_SHAPE, STEP_LIMIT, VERTEX_FROM_SGPRS};
+use anaconda_d3d12::compile_queue::Tier;
 use anaconda_d3d12::gpu::draw::DrawPipelines;
 use anaconda_d3d12::gpu::dxc;
 use anaconda_d3d12::gpu::title_memory::TitleHeaps;
@@ -1141,13 +1142,13 @@ fn an_urgent_mark_starts_a_compute_entry_and_flags_it() {
         let counts = computes.counts(&none, &none);
         (counts.flagged, counts.started_by_mark)
     };
-    computes.urgent_compute(0, &program);
+    computes.urgent_compute(0, Tier::Urgent, &program);
     assert_eq!(
         flagged_and_started(&computes),
         (1, 1),
         "started and flagged"
     );
-    computes.urgent_compute(1, &program);
+    computes.urgent_compute(1, Tier::Urgent, &program);
     assert_eq!(flagged_and_started(&computes), (1, 1), "no entry");
     let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
     let made = loop {
@@ -1159,8 +1160,59 @@ fn an_urgent_mark_starts_a_compute_entry_and_flags_it() {
         }
     };
     assert!(made.is_ok(), "compute program 0 not made: {:?}", made.err());
-    computes.urgent_compute(0, &program);
+    computes.urgent_compute(0, Tier::Urgent, &program);
     assert_eq!(flagged_and_started(&computes), (1, 1), "made already");
+}
+
+/// What this proves (§12.4 step 51): a mesh pipeline raised to
+/// `MeshRefused` while it compiles aside is counted wanted and waiting
+/// once, however often it is raised; once a draw of it finds it made it
+/// is counted made with its wait, and no longer waiting; a raise after
+/// that counts nothing. With the tiers off, as `DrawPipelines::new` leaves
+/// them (`ANACONDA_MESH_TIERS` unset), the entries are stored as urgent and
+/// the wanted counters count the same. A raise
+/// to `Urgent` alone counts nothing wanted. On WARP.
+#[test]
+fn a_mesh_pipeline_raised_while_it_compiles_is_counted_wanted_until_made() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let described = mesh_described();
+    let none = HashSet::new();
+    for tiers_on in [true, false] {
+        let mut draws = DrawPipelines::new(gpu.device().clone());
+        draws.compile_aside();
+        if tiers_on {
+            draws.mesh_tiers();
+        }
+        let wanted = |draws: &DrawPipelines| {
+            let counts = draws.counts(&none, &none);
+            (
+                counts.wanted,
+                counts.wanted_made.count,
+                counts.wanted_waiting,
+            )
+        };
+        draws.urgent_described(MESH, Tier::Urgent, &described);
+        assert_eq!(wanted(&draws), (0, 0, 0), "urgent alone is not wanted");
+        draws.urgent_described(MESH, Tier::MeshRefused, &described);
+        draws.urgent_described(MESH, Tier::MeshRefused, &described);
+        assert_eq!(wanted(&draws), (1, 0, 1), "wanted once, waiting");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let made = loop {
+            match draws.described(MESH, &described) {
+                Err(Unresolved::PipelineCompiling) if std::time::Instant::now() < until => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                made => break made,
+            }
+        };
+        assert!(made.is_ok(), "mesh pipeline not made: {:?}", made.err());
+        assert_eq!(wanted(&draws), (1, 1, 0), "made, no longer waiting");
+        draws.urgent_described(MESH, Tier::MeshRefused, &described);
+        assert_eq!(wanted(&draws), (1, 1, 0), "made already");
+    }
 }
 
 /// A list that binds compute program 0, with root table 0 at `table`

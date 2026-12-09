@@ -1,11 +1,15 @@
-//! The order the shader compile workers take queued entries in: urgent
-//! entries first ([`Urgent`]: what a mesh draw waits on), then compute
-//! entries ([`Class`]), then the shortest text, so a small entry is not
-//! left behind many large ones for the whole run, and entries of the same
-//! class and length in the order they were queued. Among entries that are
-//! not urgent the order is the same every run; when an entry turns urgent
-//! depends on the frame that refused its program, so the place of an
-//! urgent one may differ between runs.
+//! The order the shader compile workers take queued entries in: by
+//! [`Tier`] first, held in each job's [`Urgent`] mark: the entries of a
+//! mesh pipeline a dispatch is refused for while they compile, then the
+//! programs that write a refused mesh dispatch's arguments, then the rest
+//! of what a mesh draw waits on, then all others
+//! (docs/shader-draw-form.md §12.4 steps 39 and 51). Within a tier compute
+//! entries go first ([`Class`]), then the shortest text, so a small entry
+//! is not left behind many large ones for the whole run, and entries of
+//! the same class and length in the order they were queued. Among entries
+//! in no tier the order is the same every run; when an entry rises
+//! depends on the frame that refused its program, so the place of a
+//! raised one may differ between runs.
 //!
 //! And how a job's answer comes back ([`Reply`]), with whether the job is
 //! over ([`JobOver`]). The queue also says how deep it is, split by class
@@ -17,7 +21,7 @@
 use std::collections::hash_map::{Entry, RandomState};
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -62,7 +66,7 @@ struct Queued<J> {
     /// Whether DXC compiles it: it then ranks as the shortest
     /// ([`queue_length`]).
     dxc: bool,
-    /// Whether it is urgent, read when a job is taken.
+    /// Its tier, read when a job is taken.
     urgent: Urgent,
     /// When it was queued, among all jobs: ties go to the earlier.
     sequence: u64,
@@ -72,11 +76,11 @@ struct Queued<J> {
 }
 
 impl<J> Queued<J> {
-    /// What the queue orders by, least first: urgent, then compute, then
+    /// What the queue orders by, least first: the tier, then compute, then
     /// the shortest, then the earliest queued.
-    fn rank(&self) -> (bool, Class, usize, u64) {
+    fn rank(&self) -> (Tier, Class, usize, u64) {
         (
-            !self.urgent.get(),
+            self.urgent.tier(),
             self.class,
             queue_length(self.length, self.dxc),
             self.sequence,
@@ -84,20 +88,64 @@ impl<J> Queued<J> {
     }
 }
 
-/// Whether a queued job is urgent: set by whoever holds a clone, at any
-/// time, and read each time the queue picks a job. Set once, it stays.
-#[derive(Clone, Debug, Default)]
-pub struct Urgent(Arc<AtomicBool>);
+/// How pressing a queued job is, declared in the order the workers take
+/// them (docs/shader-draw-form.md §12.4 step 51). A job only rises.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum Tier {
+    /// An entry of a mesh pipeline a dispatch was refused for while it
+    /// compiles: the dispatch would draw now.
+    MeshRefused,
+    /// The entry of a compute program that first left a refused indirect
+    /// mesh dispatch's arguments stale, while it compiles.
+    MeshStaler,
+    /// Anything else a mesh draw may wait on (step 39).
+    Urgent,
+    /// Every other job.
+    Rest,
+}
+
+impl Tier {
+    /// The tiers by their number, as [`Urgent`] stores them.
+    const ALL: [Tier; 4] = [
+        Tier::MeshRefused,
+        Tier::MeshStaler,
+        Tier::Urgent,
+        Tier::Rest,
+    ];
+
+    /// This tier with the two mesh tiers stored as `Urgent`, as they are
+    /// unless `ANACONDA_MESH_TIERS` is on.
+    pub fn as_urgent(self) -> Tier {
+        self.max(Tier::Urgent)
+    }
+}
+
+/// A queued job's [`Tier`]: raised by whoever holds a clone, at any time,
+/// and read each time the queue picks a job. It never falls.
+#[derive(Clone, Debug)]
+pub struct Urgent(Arc<AtomicU8>);
+
+impl Default for Urgent {
+    fn default() -> Urgent {
+        Urgent(Arc::new(AtomicU8::new(Tier::Rest as u8)))
+    }
+}
 
 impl Urgent {
-    /// Marks the job urgent.
-    pub fn set(&self) {
-        self.0.store(true, AtomicOrdering::Relaxed);
+    /// Raises the job to `tier`, if that is more pressing than its own.
+    pub fn raise(&self, tier: Tier) {
+        self.0.fetch_min(tier as u8, AtomicOrdering::Relaxed);
     }
 
-    /// Whether the job is urgent.
+    /// The job's tier.
+    pub fn tier(&self) -> Tier {
+        Tier::ALL[usize::from(self.0.load(AtomicOrdering::Relaxed))]
+    }
+
+    /// Whether the job is in any tier above [`Tier::Rest`].
     pub fn get(&self) -> bool {
-        self.0.load(AtomicOrdering::Relaxed)
+        self.tier() != Tier::Rest
     }
 }
 
@@ -112,8 +160,8 @@ impl<J> CompileQueue<J> {
     }
 
     /// Queues `job`, of `class`, whose text is `length` bytes long and
-    /// which DXC compiles when `dxc`, urgent once `urgent` is set, at
-    /// `now`.
+    /// which DXC compiles when `dxc`, at `now`, ranked by the tier
+    /// `urgent` holds when a job is taken.
     pub fn push(
         &mut self,
         class: Class,
@@ -136,9 +184,10 @@ impl<J> CompileQueue<J> {
         });
     }
 
-    /// The first queued urgent job, else any: of those, the first compute
-    /// job, else draw job, the shortest of its class, the earliest queued
-    /// of equal ones, taken off the queue at `now`; None when it is empty.
+    /// The first queued job of the most pressing [`Tier`]: of those, the
+    /// first compute job, else draw job, the shortest of its class, the
+    /// earliest queued of equal ones, taken off the queue at `now`; None
+    /// when it is empty.
     pub fn pop(&mut self, now: Instant) -> Option<J> {
         let (first, _) = self
             .queued
@@ -178,12 +227,22 @@ impl<J> CompileQueue<J> {
         counts
     }
 
-    /// How many jobs queued now are urgent. Walks the queue: for the run's
-    /// measure line.
+    /// How many jobs queued now are in any tier above [`Tier::Rest`].
+    /// Walks the queue: for the run's measure line.
     pub fn urgent(&self) -> usize {
         self.queued
             .iter()
             .filter(|queued| queued.urgent.get())
+            .count()
+    }
+
+    /// How many jobs queued now are in a tier above [`Tier::Urgent`]: what
+    /// a refused mesh dispatch waits on (step 51). Walks the queue: for
+    /// the run's measure line.
+    pub fn wanted(&self) -> usize {
+        self.queued
+            .iter()
+            .filter(|queued| queued.urgent.tier() < Tier::Urgent)
             .count()
     }
 
@@ -751,7 +810,7 @@ mod tests {
         let mut queue = CompileQueue::new();
         let now = Instant::now();
         let urgent = Urgent::default();
-        urgent.set();
+        urgent.raise(Tier::Urgent);
         queue.push(
             Class::Compute,
             10,
@@ -779,7 +838,7 @@ mod tests {
         queue.push(Class::Compute, 90_000, false, later.clone(), "large", now);
         assert_eq!(queue.pop(now), Some("first"));
         assert_eq!(queue.urgent(), 0);
-        later.set();
+        later.raise(Tier::Urgent);
         assert_eq!(queue.urgent(), 1);
         assert_eq!(drained(&mut queue), ["large", "second"]);
     }
@@ -790,7 +849,7 @@ mod tests {
         let now = Instant::now();
         let urgent = || {
             let urgent = Urgent::default();
-            urgent.set();
+            urgent.raise(Tier::Urgent);
             urgent
         };
         queue.push(Class::Draw, 10, false, Urgent::default(), "draw", now);
@@ -817,6 +876,72 @@ mod tests {
                 "draw"
             ]
         );
+    }
+
+    /// A mark raised to `tier`.
+    fn raised(tier: Tier) -> Urgent {
+        let urgent = Urgent::default();
+        urgent.raise(tier);
+        urgent
+    }
+
+    #[test]
+    fn a_refused_mesh_pipeline_goes_before_urgent_compute_queued_earlier() {
+        // Step 51: within the urgent tier compute went first, so a mesh
+        // pipeline's draw entries waited behind every urgent compute job.
+        let mut queue = CompileQueue::new();
+        let now = Instant::now();
+        let urgent = Tier::Urgent;
+        queue.push(Class::Compute, 10, true, raised(urgent), "compute", now);
+        queue.push(Class::Draw, 10, true, Urgent::default(), "draw", now);
+        queue.push(Class::Compute, 10, true, raised(urgent), "compute 2", now);
+        queue.push(
+            Class::Draw,
+            90_000,
+            false,
+            raised(Tier::MeshRefused),
+            "mesh",
+            now,
+        );
+        queue.push(
+            Class::Compute,
+            10,
+            true,
+            raised(Tier::MeshStaler),
+            "staler",
+            now,
+        );
+        assert_eq!((queue.urgent(), queue.wanted()), (4, 2));
+        assert_eq!(
+            drained(&mut queue),
+            ["mesh", "staler", "compute", "compute 2", "draw"]
+        );
+        assert_eq!((queue.urgent(), queue.wanted()), (0, 0));
+    }
+
+    #[test]
+    fn a_tier_only_rises() {
+        let mark = Urgent::default();
+        assert_eq!((mark.tier(), mark.get()), (Tier::Rest, false));
+        mark.raise(Tier::Urgent);
+        mark.raise(Tier::Rest);
+        assert_eq!(mark.tier(), Tier::Urgent, "never falls to the rest");
+        mark.raise(Tier::MeshRefused);
+        mark.raise(Tier::MeshStaler);
+        assert_eq!(
+            mark.tier(),
+            Tier::MeshRefused,
+            "nor below the most pressing"
+        );
+        assert!(mark.get());
+    }
+
+    #[test]
+    fn as_urgent_stores_the_mesh_tiers_as_urgent_and_keeps_the_others() {
+        assert_eq!(Tier::MeshRefused.as_urgent(), Tier::Urgent);
+        assert_eq!(Tier::MeshStaler.as_urgent(), Tier::Urgent);
+        assert_eq!(Tier::Urgent.as_urgent(), Tier::Urgent);
+        assert_eq!(Tier::Rest.as_urgent(), Tier::Rest);
     }
 
     #[test]

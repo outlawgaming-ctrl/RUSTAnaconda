@@ -106,6 +106,7 @@ use super::replay::{
     self, Arguments, ComputeArguments, MeshArguments, MeshPass, Pipeline, Resolve,
 };
 use super::title_memory::{self, SharedHeld};
+use crate::compile_queue::Tier;
 use crate::said::{ArgumentsRefusal, RegionRefusal, Said, SaidOnce, Span, Subject};
 use crate::upload_ring::UploadRing;
 use anaconda_memory::list::barrier::{
@@ -485,6 +486,13 @@ impl DrawResolver {
     /// §12.4 step 48 (`ANACONDA_UNHELD_SLOT_REFUSED`), to compare against.
     pub fn refuse_unheld_slots(&self) {
         self.inner.lock().unwrap().refuse_unheld = true;
+    }
+
+    /// Keeps the compile queue's two mesh tiers of
+    /// docs/shader-draw-form.md §12.4 step 51 above urgent
+    /// (`ANACONDA_MESH_TIERS`); without this call both are stored as urgent.
+    pub fn mesh_tiers(&self) {
+        self.draws.lock().unwrap().mesh_tiers();
     }
 
     /// Probes the first made draw of each of the first `count` descriptions (`ANACONDA_DRAW_PROBE`):
@@ -1382,16 +1390,16 @@ impl Resolve for DrawResolver {
         draws.described(description, &*self.descriptions)
     }
 
-    fn urgent_compute(&self, program: usize) {
+    fn urgent_compute(&self, program: usize, tier: Tier) {
         let mut draws = self.draws.lock().unwrap();
-        draws.urgent_compute(program, &*self.descriptions);
+        draws.urgent_compute(program, tier, &*self.descriptions);
     }
 
-    fn urgent_pipeline(&self, description: usize) {
+    fn urgent_pipeline(&self, description: usize, tier: Tier) {
         // As `pipeline`: an unproven description gets no pipeline.
         if self.listed.contains(&description) {
             let mut draws = self.draws.lock().unwrap();
-            draws.urgent_described(description, &*self.descriptions);
+            draws.urgent_described(description, tier, &*self.descriptions);
         }
     }
 

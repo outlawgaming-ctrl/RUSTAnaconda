@@ -9,7 +9,8 @@ use super::blit::{blob_bytes, blob_text, uploaded};
 use super::dxc;
 use super::replay::{Pipeline, WavesPipeline};
 use crate::compile_queue::{
-    reply, try_again, workers, Class, CompileQueue, JobOver, Shared, Stage, Urgent, WorkerTimes,
+    reply, try_again, workers, Class, CompileQueue, JobOver, Shared, Stage, Tier, Urgent,
+    WorkerTimes,
 };
 use crate::shader_compiler::{dxc_profile, uses_dxc};
 use anaconda_memory::list::replay::Unresolved;
@@ -346,7 +347,7 @@ pub fn compute_pipeline(
     };
     // SAFETY: desc and the code it points to outlive the call.
     unsafe { device.CreateComputePipelineState(&desc) }
-        .map_err(|e| format!("cannot create the compute pipeline: {e}"))
+        .map_err(|e| refused(device, "compute pipeline", &e))
 }
 
 /// The one SRV at [`IMAGE_REGISTER`] a sampling pixel entry reads.
@@ -517,7 +518,63 @@ pub fn pipeline(
     }
     // SAFETY: desc and the blobs it points to outlive the call.
     unsafe { device.CreateGraphicsPipelineState(&desc) }
-        .map_err(|e| format!("cannot create the pipeline: {e}"))
+        .map_err(|e| refused(device, "pipeline", &e))
+}
+
+/// Debug-layer messages read back after a refused creation, at most.
+const DEBUG_MESSAGES_READ: u64 = 8;
+
+/// Why `device` refused to create `what`: the driver's code, then, when the
+/// debug layer runs (the device has an info queue only then), the error
+/// messages among its last few, which name the parameter the code does not.
+/// Other threads' messages can be among them.
+fn refused(device: &ID3D12Device, what: &str, e: &windows::core::Error) -> String {
+    let reasons = device
+        .cast::<ID3D12InfoQueue>()
+        .map(|queue| debug_errors(&queue))
+        .unwrap_or_default();
+    match reasons.as_slice() {
+        [] => format!("cannot create the {what}: {e}"),
+        _ => format!(
+            "cannot create the {what}: {e}; debug layer: {}",
+            reasons.join(" | ")
+        ),
+    }
+}
+
+/// The error and corruption messages among the debug layer's last
+/// [`DEBUG_MESSAGES_READ`] stored ones.
+fn debug_errors(queue: &ID3D12InfoQueue) -> Vec<String> {
+    // SAFETY: queue is live.
+    let count = unsafe { queue.GetNumStoredMessages() };
+    (count.saturating_sub(DEBUG_MESSAGES_READ)..count)
+        .filter_map(|index| {
+            let mut bytes = 0usize;
+            // SAFETY: a null message asks only for its length.
+            unsafe { queue.GetMessage(index, None, &mut bytes) }.ok()?;
+            // u64 words, so the message header in front is aligned.
+            let mut buffer = vec![0u64; bytes.div_ceil(8)];
+            let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
+            // SAFETY: the buffer holds the `bytes` the first call asked for.
+            unsafe { queue.GetMessage(index, Some(message), &mut bytes) }.ok()?;
+            // SAFETY: the call filled the header, and its description
+            // points into the same buffer, which outlives these reads.
+            let message = unsafe { &*message };
+            if message.Severity.0 > D3D12_MESSAGE_SEVERITY_ERROR.0 {
+                return None;
+            }
+            // SAFETY: the description is the message's own bytes, as long
+            // as it says.
+            let text = unsafe {
+                std::slice::from_raw_parts(message.pDescription, message.DescriptionByteLength)
+            };
+            Some(
+                String::from_utf8_lossy(text)
+                    .trim_end_matches('\0')
+                    .to_string(),
+            )
+        })
+        .collect()
 }
 
 /// One subobject of a pipeline state stream, aligned as D3D12 reads them.
@@ -607,7 +664,7 @@ fn bounds_tested(
             desc.SampleDesc,
         ),
     };
-    let device: ID3D12Device2 = device
+    let streamed: ID3D12Device2 = device
         .cast()
         .map_err(|e| format!("cannot create the depth-bounds pipeline: {e}"))?;
     let stream_desc = D3D12_PIPELINE_STATE_STREAM_DESC {
@@ -616,8 +673,8 @@ fn bounds_tested(
     };
     // SAFETY: the stream, the root signature and the blobs `desc` points
     // to outlive the call.
-    unsafe { device.CreatePipelineState(&stream_desc) }
-        .map_err(|e| format!("cannot create the depth-bounds pipeline: {e}"))
+    unsafe { streamed.CreatePipelineState(&stream_desc) }
+        .map_err(|e| refused(device, "depth-bounds pipeline", &e))
 }
 
 /// One render target's blend state as D3D12 takes it.
@@ -729,9 +786,21 @@ pub struct DrawPipelines {
     /// §12.4 step 46). Keyed by program, not by text.
     // shortcut: two programs of one text each compile their own wide entry; share them through Shared once a run shows such a pair widened.
     wide: HashMap<usize, Wide>,
-    /// The compute programs marked urgent ([`urgent_compute`](DrawPipelines::urgent_compute)),
-    /// so a wide entry started after the mark is urgent too.
-    urgent_programs: HashSet<usize>,
+    /// The compute programs marked urgent ([`urgent_compute`](DrawPipelines::urgent_compute))
+    /// and the tier each was raised to, so a wide entry started after the
+    /// mark gets that tier too.
+    urgent_programs: HashMap<usize, Tier>,
+    /// Whether the two mesh tiers are stored as [`Tier::Urgent`]: true
+    /// (the default) unless [`mesh_tiers`](DrawPipelines::mesh_tiers)
+    /// turned them on (`ANACONDA_MESH_TIERS`, §12.4 step 51).
+    tiers_as_urgent: bool,
+    /// Each description raised to [`Tier::MeshRefused`] and not made or
+    /// refused yet, with when it was first raised (step 51).
+    wanted_at: HashMap<usize, Instant>,
+    /// Descriptions ever raised to [`Tier::MeshRefused`] while aside.
+    wanted: usize,
+    /// The waits of those made, from their first refusal.
+    wanted_made: StageTime,
     /// Compute programs and descriptions whose compile an urgent mark
     /// started, not a dispatch or draw.
     started_by_mark: u64,
@@ -945,7 +1014,11 @@ impl DrawPipelines {
             compute_states: Shared::new(),
             compute_urgent: Vec::new(),
             wide: HashMap::new(),
-            urgent_programs: HashSet::new(),
+            urgent_programs: HashMap::new(),
+            tiers_as_urgent: true,
+            wanted_at: HashMap::new(),
+            wanted: 0,
+            wanted_made: StageTime::default(),
             started_by_mark: 0,
             flagged: 0,
             key_bytes: KeyBytes::default(),
@@ -967,6 +1040,7 @@ impl DrawPipelines {
     ) -> PipelineCounts {
         let never_asked = |program: &&usize| !self.computes.contains_key(program);
         let never_described = |description: &&usize| !self.described.contains_key(description);
+        let now = Instant::now();
         PipelineCounts {
             not_made: self.not_made,
             compiled_again: self.compute_states.again(),
@@ -977,45 +1051,82 @@ impl DrawPipelines {
             flagged: self.flagged,
             started_by_mark: self.started_by_mark,
             widened: self.wide.len(),
+            wanted: self.wanted,
+            wanted_made: self.wanted_made,
+            wanted_waiting: self.wanted_at.len(),
+            wanted_longest_waiting: self
+                .wanted_at
+                .values()
+                .map(|at| now.saturating_duration_since(*at))
+                .max()
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Keeps the two mesh tiers of docs/shader-draw-form.md §12.4 step 51
+    /// above [`Tier::Urgent`] from now (`ANACONDA_MESH_TIERS`). Until
+    /// then both are stored as `Urgent`; the wanted mesh pipeline
+    /// counters and lines count either way, and the queue's wanted count
+    /// reads 0 while no job is stored above urgent.
+    pub fn mesh_tiers(&mut self) {
+        self.tiers_as_urgent = false;
+    }
+
+    /// `tier` as stored in a job's mark: urgent at most unless the tiers are on.
+    fn stored(&self, tier: Tier) -> Tier {
+        if self.tiers_as_urgent {
+            tier.as_urgent()
+        } else {
+            tier
         }
     }
 
     /// Starts compute program `program`'s pipeline if it is new, as its
     /// first dispatch would ([`compute`](DrawPipelines::compute)), and
-    /// marks its entry urgent while it compiles aside: a mesh draw waits on
-    /// it (§12.4 step 39). What it comes to is not this call's: a refusal
-    /// here is no dispatch's. Nothing without
+    /// raises its entry to `tier` while it compiles aside: a mesh draw
+    /// waits on it (§12.4 steps 39 and 51). What it comes to is not this
+    /// call's: a refusal here is no dispatch's. Nothing without
     /// [`compile_aside`](DrawPipelines::compile_aside), where it would
     /// compile on the calling thread.
-    pub fn urgent_compute(&mut self, program: usize, descriptions: &dyn Descriptions) {
+    pub fn urgent_compute(&mut self, program: usize, tier: Tier, descriptions: &dyn Descriptions) {
         if !self.aside {
             return;
         }
+        let tier = self.stored(tier);
         let new = !self.computes.contains_key(&program);
         let _ = self.compute(program, descriptions);
-        self.urgent_programs.insert(program);
+        let kept = self.urgent_programs.entry(program).or_insert(tier);
+        *kept = (*kept).min(tier);
         if let Some(Computed::Aside(slot, _)) = self.computes.get(&program) {
-            self.compute_urgent[*slot].set();
+            self.compute_urgent[*slot].raise(tier);
             self.flagged += 1;
             self.started_by_mark += u64::from(new);
         }
         // A wide entry compiling: the mesh draw may wait on it too.
         if let Some(Wide::Compiling(_, urgent)) = self.wide.get(&program) {
-            urgent.set();
+            urgent.raise(tier);
             self.flagged += 1;
         }
     }
 
     /// Starts description `description`'s pipeline if it is new, as its
     /// first draw would ([`described`](DrawPipelines::described)), and
-    /// marks each of its entries still compiling aside urgent: a mesh draw
-    /// of it waits on them (§12.4 step 39). As
+    /// raises each of its entries still compiling aside to `tier`: a mesh
+    /// draw of it waits on them (§12.4 steps 39 and 51). Raised to
+    /// [`Tier::MeshRefused`] while aside, it is wanted: logged now, and
+    /// again when made ([`note_made`](DrawPipelines::note_made)). As
     /// [`urgent_compute`](DrawPipelines::urgent_compute): the result is
     /// not kept, and nothing without compiling aside.
-    pub fn urgent_described(&mut self, description: usize, descriptions: &dyn Descriptions) {
+    pub fn urgent_described(
+        &mut self,
+        description: usize,
+        tier: Tier,
+        descriptions: &dyn Descriptions,
+    ) {
         if !self.aside {
             return;
         }
+        let stored = self.stored(tier);
         let new = !self.described.contains_key(&description);
         let _ = self.described(description, descriptions);
         let Some(Described::Aside(key, _)) = self.described.get(&description) else {
@@ -1028,17 +1139,25 @@ impl DrawPipelines {
             (pixel.as_ref(), PIXEL_PROFILE),
             (waves.as_ref(), PROFILE),
         ];
-        let mut flagged = false;
+        let mut compiling = 0;
         for (hlsl, profile) in entries {
             // Once a description: the key's text is copied to look it up.
             let compile = hlsl.and_then(|hlsl| self.compiled.get(&(hlsl.clone(), profile)));
             if let Some(Compile::Aside(_, _, urgent)) = compile {
-                urgent.set();
-                flagged = true;
+                urgent.raise(stored);
+                compiling += 1;
             }
         }
-        self.flagged += u64::from(flagged);
+        self.flagged += u64::from(compiling > 0);
         self.started_by_mark += u64::from(new);
+        if tier == Tier::MeshRefused && !self.wanted_at.contains_key(&description) {
+            self.wanted_at.insert(description, Instant::now());
+            self.wanted += 1;
+            eprintln!(
+                "[graphics] description {description}: a mesh dispatch is refused while it compiles: {compiling} entries still compiling go first ({} wanted so far)",
+                self.wanted
+            );
+        }
     }
 
     /// Logs that compute program `program` has no host pipeline, for
@@ -1357,8 +1476,8 @@ impl DrawPipelines {
                 let text = move || lowered().map(Arc::from);
                 let (done, _, urgent) =
                     aside_made(text, facts.rank, PROFILE, Class::Compute, state);
-                if self.urgent_programs.contains(&program) {
-                    urgent.set();
+                if let Some(&tier) = self.urgent_programs.get(&program) {
+                    urgent.raise(tier);
                     self.flagged += 1;
                 }
                 Wide::Compiling(done, urgent)
@@ -1430,11 +1549,29 @@ impl DrawPipelines {
         self.facts.get(&description)
     }
 
-    /// Keeps what description `description` came to, logging a refusal.
+    /// Keeps what description `description` came to, logging a refusal,
+    /// and for a wanted one how long it waited since its first refusal
+    /// (§12.4 step 51).
     fn note_made(&mut self, description: usize, made: &Result<usize, String>) {
         if let Err(e) = made {
             self.not_made += 1;
             eprintln!("[graphics] description {description}: no host pipeline: {e}");
+        }
+        if let Some(at) = self.wanted_at.remove(&description) {
+            let waited = at.elapsed();
+            match made {
+                Ok(_) => {
+                    self.wanted_made.add(waited);
+                    eprintln!(
+                        "[graphics] description {description}: wanted mesh pipeline made {} ms after its first refusal",
+                        waited.as_millis()
+                    );
+                }
+                Err(e) => eprintln!(
+                    "[graphics] description {description}: wanted mesh pipeline not made after {} ms: {e}",
+                    waited.as_millis()
+                ),
+            }
         }
         self.described
             .insert(description, Described::Made(made.clone()));
@@ -1915,6 +2052,7 @@ pub fn compile_queue_counts() -> CompileCounts {
     CompileCounts {
         queued: queue.jobs.counts(),
         queued_urgent: queue.jobs.urgent(),
+        queued_wanted: queue.jobs.wanted(),
         longest_wait: queue.jobs.longest_wait(now),
         stages: times.stages,
         busy: times.busy,

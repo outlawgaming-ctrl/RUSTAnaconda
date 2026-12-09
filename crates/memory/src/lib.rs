@@ -232,6 +232,9 @@ pub struct CompileCounts {
     pub queued: [usize; 4],
     /// Entries queued now that are urgent: what a mesh draw waits on.
     pub queued_urgent: usize,
+    /// Of those, the entries in a tier above urgent: what a refused mesh
+    /// dispatch waits on (docs/shader-draw-form.md §12.4 step 51).
+    pub queued_wanted: usize,
     /// The longest an entry waited, or has waited, in the queue.
     pub longest_wait: std::time::Duration,
     /// The compile workers' time in FXC, DXC, the driver (a compute
@@ -275,6 +278,17 @@ pub struct PipelineCounts {
     /// Compute programs whose wide entry a dispatch asked for, made or
     /// not (docs/shader-draw-form.md §12.4 step 46).
     pub widened: usize,
+    /// Mesh pipeline descriptions a dispatch was refused for while their
+    /// entries compiled, raised above urgent (§12.4 step 51).
+    pub wanted: usize,
+    /// Of those, the ones made: the wait from the first refusal to the
+    /// first dispatch that found it made.
+    pub wanted_made: StageTime,
+    /// Of those, the ones no dispatch has found made yet: still
+    /// compiling, or compiled and not asked for again since.
+    pub wanted_waiting: usize,
+    /// The longest one of those has waited since its first refusal.
+    pub wanted_longest_waiting: std::time::Duration,
 }
 
 impl fmt::Display for CompileCounts {
@@ -284,10 +298,11 @@ impl fmt::Display for CompileCounts {
         write!(
             f,
             "compile queue {} deep (compute {compute_dxc} DXC {compute_fxc} FXC, draw \
-             {draw_dxc} DXC {draw_fxc} FXC, urgent {}), longest compile wait {} ms, \
+             {draw_dxc} DXC {draw_fxc} FXC, urgent {}, wanted {}), longest compile wait {} ms, \
              FXC {fxc}, DXC {dxc}, driver {driver}, idle {idle}, {} busy (longest {} ms), ",
             self.queued.iter().sum::<usize>(),
             self.queued_urgent,
+            self.queued_wanted,
             self.longest_wait.as_millis(),
             self.busy,
             self.longest_busy.as_millis(),
@@ -297,7 +312,8 @@ impl fmt::Display for CompileCounts {
                 f,
                 "not made {}, compiled again {}, draw driver {}, never queued {} programs \
                  {} descriptions, marked urgent {} ({} flagged, {} started by a mark), \
-                 widened {}",
+                 wanted mesh pipelines {} (made {}, longest wait {} ms, waiting {}, longest \
+                 so far {} ms), widened {}",
                 p.not_made,
                 p.compiled_again,
                 p.draw_driver,
@@ -306,6 +322,11 @@ impl fmt::Display for CompileCounts {
                 p.marked,
                 p.flagged,
                 p.started_by_mark,
+                p.wanted,
+                p.wanted_made.count,
+                p.wanted_made.longest.as_millis(),
+                p.wanted_waiting,
+                p.wanted_longest_waiting.as_millis(),
                 p.widened
             ),
             None => write!(f, "pipelines busy"),
@@ -739,6 +760,7 @@ mod tests {
             compile: CompileCounts {
                 queued: [1, 2, 3, 6],
                 queued_urgent: 2,
+                queued_wanted: 1,
                 longest_wait: std::time::Duration::from_millis(1500),
                 stages: [
                     stage(1, 40_000),
@@ -758,6 +780,10 @@ mod tests {
                     flagged: 7,
                     started_by_mark: 6,
                     widened: 2,
+                    wanted: 3,
+                    wanted_made: stage(2, 40_000),
+                    wanted_waiting: 1,
+                    wanted_longest_waiting: std::time::Duration::from_millis(9000),
                 }),
             },
             key_bytes: Some(KeyBytes {
@@ -770,13 +796,14 @@ mod tests {
             counters.to_string(),
             "list splits 4, GPU waits 2 totalling 130 ms, longest 110 ms, buffers open 3 \
              (most 9), refusals of unknown writes 20 of named \
-             writes 5, stale ranges 6 (most 11), range caps hit 1, reopenings 7, compile queue 12 deep (compute 1 DXC 2 FXC, draw 3 DXC 6 FXC, urgent 2), \
+             writes 5, stale ranges 6 (most 11), range caps hit 1, reopenings 7, compile queue 12 deep (compute 1 DXC 2 FXC, draw 3 DXC 6 FXC, urgent 2, wanted 1), \
              longest compile wait 1500 ms, FXC 1 totalling 40000 ms, longest 40000 ms, \
              DXC 2 totalling 9000 ms, longest 9000 ms, driver 2 totalling 100000 ms, \
              longest 100000 ms, idle 5 totalling 7 ms, longest 7 ms, 3 busy (longest \
              60000 ms), not made 4, compiled again 1, draw driver 8 totalling 300 ms, \
              longest 300 ms, never queued 17 programs 5 descriptions, marked urgent 9 (7 flagged, \
-             6 started by a mark), widened 2, key bytes compiled 100 made 60 aside 7"
+             6 started by a mark), wanted mesh pipelines 3 (made 2, longest wait 40000 ms, \
+             waiting 1, longest so far 9000 ms), widened 2, key bytes compiled 100 made 60 aside 7"
         );
         counters.list_splits = None;
         counters.written = None;
@@ -790,7 +817,7 @@ mod tests {
         assert_eq!(
             counters.to_string(),
             "list splits busy, GPU waits busy, buffers busy, compile queue 12 deep (compute 0 \
-             DXC 0 FXC, draw 0 DXC 12 FXC, urgent 0), longest compile wait 0 ms, FXC 0 totalling 0 ms, \
+             DXC 0 FXC, draw 0 DXC 12 FXC, urgent 0, wanted 0), longest compile wait 0 ms, FXC 0 totalling 0 ms, \
              longest 0 ms, DXC 0 totalling 0 ms, longest 0 ms, driver 0 totalling 0 ms, \
              longest 0 ms, idle 0 totalling 0 ms, longest 0 ms, 0 busy (longest 0 ms), \
              pipelines busy, key bytes busy"

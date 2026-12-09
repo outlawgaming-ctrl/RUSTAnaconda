@@ -4967,3 +4967,98 @@ compute, and drawn from what the waves exported.
     over unchecked bytes whose descriptor cannot be written is not
     served and not counted) compiles here and runs only in CI. The
     16-line cap on the logged line is not tested. Not run in the game.
+51. Built, a mesh pipeline a dispatch is refused for compiles first
+    (after a run in which no mesh draw was made: its pipelines' entries
+    were queued as draw entries, and inside the urgent tier compute
+    entries went first, so they waited behind an urgent compute queue
+    that never emptied). The urgent mark is now a level,
+    `compile_queue::Tier`, taken first to last: `MeshRefused`,
+    `MeshStaler`, `Urgent` (step 39), `Rest`; `Queued::rank()` is
+    `(tier, class, length, sequence)`, and a tier only rises
+    (`Urgent::raise`). Nothing else in the order changes.
+    `Recorder::mesh` serves direct and indirect mesh dispatches: one
+    refused `PipelineCompiling` raises its description's entries still
+    compiling to `MeshRefused`, once a description
+    (`UrgentMarks::mesh_refused`, which takes the refusal's reason), so
+    the pipelines' lock is not taken at every refusal. A dispatch refused before its pipeline is asked for
+    (`Barrier`, `Marked`) raises nothing. An indirect mesh dispatch
+    refused stale raises its refused first staler's entry, and its wide
+    entry, to `MeshStaler`; a compute dispatch's staler stays `Urgent`
+    (`UrgentMarks::argument_stale` takes the `IndirectKind`). A program
+    first marked `Urgent` and later seen as a mesh staler is raised once
+    more, so `flagged` may count it twice; so may a description marked
+    `Urgent` by a stale refusal and later raised to `MeshRefused`, so
+    `flagged` can pass `marked`. Nothing is added on the title
+    thread or where a compute entry or description is described. The
+    two new tiers are opt-in: only `ANACONDA_MESH_TIERS=1` (performance
+    switch, default off) keeps them above `Urgent`. Off, both are stored
+    as `Urgent`: the old order as the compare switch
+    `ANACONDA_MESH_TIERS_AS_URGENT=1` gave it, which is not quite the
+    order before this step. A mesh dispatch refused while its pipeline
+    compiles still raises the pipeline's entries to `Urgent` (they stayed
+    at `Rest` before), and a program marked `Urgent` and later raised as
+    a `MeshStaler` is flagged twice. The off state is the default in
+    `DrawPipelines::new`, so any host that builds one gets it; the title
+    host turns the tiers on only under the switch. Why off: with it on, the title's own hang watchdog ended the
+    run in every run so far, likely because the waves' compute pipeline
+    of a mesh pipeline is made on the replay thread (in
+    `DrawPipelines::finish`) and more mesh pipelines are made in a run; a
+    later step moves that create to a compile worker and turns the tiers
+    on. With it off,
+    the wanted mesh pipeline counters and lines below stay on, so the old
+    order's waits are measured the same way, and the queue's `wanted`
+    reads 0, as no job is stored above `Urgent`. No hatch: nothing is skipped or approximated,
+    the same jobs run in another order.
+    Log lines: `[graphics] description D: a mesh dispatch is refused
+    while it compiles: N entries still compiling go first (K wanted so
+    far)`, then `[graphics] description D: wanted mesh pipeline made W ms
+    after its first refusal` or `... not made after W ms: why`. The
+    measure line's queue part ends `urgent U, wanted Q)`, `wanted`
+    counting the jobs queued now above `Urgent` (`urgent` still counts
+    every raised job, so it compares across runs), and after `started by
+    a mark)` it says `wanted mesh pipelines P (made M, longest wait L ms,
+    waiting W, longest so far X ms)`. "Made" is stamped when a dispatch
+    next asks for the pipeline (`note_made`, inside `described`), not
+    when its entries finish: `longest wait` holds the time to the next
+    asking dispatch, and a description no dispatch asks for again stays
+    in `waiting`, its `longest so far` growing.
+    Left out: a running job is not pre-empted and no worker is kept for
+    the new tiers, so a wanted entry waits for the next free worker; the
+    graphics state and the waves' compute state are still made on the
+    replay thread in `finish`. If the next run shows a long `longest
+    wait` with `wanted` above 0, one worker that takes only the two new
+    tiers is the follow-up.
+
+    **A refused pipeline says why (after the first run):** a few wanted
+    mesh pipelines, among them one an indirect dispatch with a nonzero
+    count waited on, were refused by the driver with
+    `E_INVALIDARG` and nothing else. With `ANACONDA_D3D12_DEBUG=1` the
+    device has an info queue, so a refused graphics, depth-bounds or
+    compute pipeline's line now ends `; debug layer: <messages>`, the
+    error messages among the queue's last 8 (another thread's can be
+    among them). Without the switch the line is as before.
+
+    Proof: compiled, unit tested (a `MeshRefused` draw entry taken before
+    urgent compute entries queued earlier, `MeshStaler` between them,
+    seen failing with the tier taken out of the rank; a tier never falls;
+    the switch's mapping and its registration; a description
+    raised once; a mesh staler raised to `MeshStaler`, a compute one
+    `Urgent`, an urgent program raised once and never lowered, seen
+    failing with the mesh tier taken out; the tier reaching the resolver
+    through the shared box; a refusal raised only while compiling, seen
+    failing with the reason check taken out; the measure line), and
+    clippy-clean for a Windows target. A WARP test (a pipeline raised to
+    `MeshRefused` counted wanted and waiting once, then made with its
+    wait, the same with the tiers off, `Urgent` alone not wanted)
+    is compiled for Windows but not run here. Not checked by any test:
+    a wide entry started after its program's mark gets the mark's tier,
+    and the switch's mapping inside `DrawPipelines`. The
+    per-refusal cost (one set insert on the replay thread, beside the
+    refusal's log line) is not measured; read `GPU waits` and frame time
+    in the next run. Not run on Windows CI, WARP or in the game. The
+    turn to opt-in (`ANACONDA_MESH_TIERS`, which replaced the compare
+    switch `ANACONDA_MESH_TIERS_AS_URGENT`) is compiled and unit tested
+    (default off, on with 1, a performance switch, its banner line); the
+    WARP test above now takes its tiers-off pass from `DrawPipelines::new`
+    unchanged, so it also covers that default, but it is not run here.
+    Not run on WARP or in the game.
