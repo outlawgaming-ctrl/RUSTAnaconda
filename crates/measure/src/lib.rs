@@ -493,13 +493,22 @@ pub enum Hatch {
     /// once per view made again. Removed in step 60c (tile mappings
     /// change one page at a time).
     PageMappingRemade,
+    /// A made draw's stage or a made dispatch whose lanes stopped at the
+    /// GPU step limit, or were not launched after one did: what they had
+    /// not done was not done (docs/shader-draw-form.md §12.4 step 61).
+    /// Counted once per stage of a piece whose step-limit slot is nonzero,
+    /// when the piece's stops are read; `ShaderStopped` still counts the
+    /// same stop. `ANACONDA_GPU_STEP_LIMIT=0` removes the limit to
+    /// compare. The guard stays (design §3): a frame is exact only with
+    /// this at 0.
+    GpuStepLimitHit,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 60] = [
+    pub const ALL: [Hatch; 61] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -560,6 +569,7 @@ impl Hatch {
         Hatch::PageMappingCpuVisible,
         Hatch::PageMappingSplit,
         Hatch::PageMappingRemade,
+        Hatch::GpuStepLimitHit,
     ];
 
     /// The hatch's position in [`Self::ALL`].
