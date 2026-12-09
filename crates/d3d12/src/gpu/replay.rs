@@ -75,7 +75,9 @@ use anaconda_memory::list::replay::{
     MARKED_MESH, MARKED_REFUSED, MARKED_SLOTS, MESH_STALE_BY, STATE_REFUSED, VIEWPORT_BOUNDS_MAX,
     VIEWPORT_BOUNDS_MIN,
 };
-use anaconda_memory::list::resolve::{differing_texels, probe_points, texels_line, PROBE_POINTS};
+use anaconda_memory::list::resolve::{
+    differing_texels, probe_points, texels_line, StopsRead, HANG_PIECES_LOGGED, PROBE_POINTS,
+};
 use anaconda_memory::list::target::Target;
 use anaconda_memory::list::{
     IndexBuffer, IndexFormat, Recording, Refusal, Topology, MESH_ARGUMENT_BYTES,
@@ -305,11 +307,12 @@ pub trait Resolve: Send + Sync {
     }
 
     /// Called once the host list of an execute has run, or when nothing
-    /// was submitted: the stop reasons the draws made since the last call
-    /// reached, one for each reason of each draw. The space taken for
-    /// those draws' arguments is free again after it.
-    fn ran(&self) -> u64 {
-        0
+    /// was submitted: what the stops of the draws and dispatches made
+    /// since the last call say, the stop reasons reached (one for each
+    /// reason of each piece) and the stages at the step limit. The space
+    /// taken for those draws' arguments is free again after it.
+    fn ran(&self) -> StopsRead {
+        StopsRead::default()
     }
 
     /// Made dispatches whose stop taught their program a held commit
@@ -318,6 +321,15 @@ pub trait Resolve: Send + Sync {
     /// [`Resolve::ran`]. By default none.
     fn learned_from_stop(&self) -> u64 {
         0
+    }
+
+    /// The last `last` draws and dispatches made since the last
+    /// [`Resolve::ran`], in list order, a line each naming it and what it
+    /// runs: said when the device is lost on the list that holds them
+    /// (docs/shader-draw-form.md §12.4 step 61). By default none.
+    fn pending_lines(&self, last: usize) -> Vec<String> {
+        let _ = last;
+        Vec::new()
     }
 
     /// Whether a wave of the made dispatch whose `stops` buffer is at
@@ -397,12 +409,16 @@ impl<R: Resolve + ?Sized> Resolve for Arc<R> {
         (**self).image_heap()
     }
 
-    fn ran(&self) -> u64 {
+    fn ran(&self) -> StopsRead {
         (**self).ran()
     }
 
     fn learned_from_stop(&self) -> u64 {
         (**self).learned_from_stop()
+    }
+
+    fn pending_lines(&self, last: usize) -> Vec<String> {
+        (**self).pending_lines(last)
     }
 
     fn stopped(&self, stops: u64) -> bool {
@@ -834,9 +850,9 @@ pub struct Replayer {
     gpu_waits: GpuWaits,
     /// The last execute's host list, while the GPU may still run it.
     pending: Option<Pending>,
-    /// Stop reasons reached by lists settled since the last execute
-    /// returned, which the next one reports.
-    stops_unreported: u64,
+    /// What the stops of lists settled since the last execute returned
+    /// say, which the next one reports.
+    stops_unreported: StopsRead,
     /// As `stops_unreported`, the dispatches whose stop taught their
     /// program a held commit (§12.4 step 56).
     learned_unreported: u64,
@@ -900,7 +916,7 @@ impl Replayer {
             urgent: UrgentMarks::default(),
             gpu_waits: GpuWaits::default(),
             pending: None,
-            stops_unreported: 0,
+            stops_unreported: StopsRead::default(),
             learned_unreported: 0,
         })
     }
@@ -1078,8 +1094,10 @@ impl Replayer {
                     // Nothing in flight: settled now, as before.
                     self.settle();
                 }
+                let stops = std::mem::take(&mut self.stops_unreported);
                 Executed {
-                    stops_reached: std::mem::take(&mut self.stops_unreported),
+                    stops_reached: stops.reached,
+                    step_limits_hit: stops.step_limits_hit,
                     regions_learned_from_stop: std::mem::take(&mut self.learned_unreported),
                     slots_in_no_commit: slots_passed_over,
                     heap_records_partly: heap_records.partly,
@@ -1090,6 +1108,7 @@ impl Replayer {
             }
             Err(e) => {
                 eprintln!("[graphics] replay: {e}; nothing more is replayed in this run");
+                self.log_failed_list(&executed, probes.len(), splits, None);
                 // The GPU may still write them, as `read_back` leaks its buffer.
                 std::mem::forget(probes);
                 self.failed = Some((e, kept));
@@ -1120,10 +1139,13 @@ impl Replayer {
             return;
         };
         if let Some(value) = value {
+            let started = Instant::now();
             match self.wait_timed(value) {
                 Ok(waited) => self.count_wait(waited, &executed, probes.len(), splits),
                 Err(e) => {
                     eprintln!("[graphics] replay: {e}; nothing more is replayed in this run");
+                    let waited = Some(started.elapsed());
+                    self.log_failed_list(&executed, probes.len(), splits, waited);
                     // The GPU may still write them, as `read_back` leaks its buffer.
                     std::mem::forget(probes);
                     self.failed = Some((e, kept));
@@ -1141,9 +1163,9 @@ impl Replayer {
         self.learned_unreported += self.resolve.learned_from_stop();
     }
 
-    /// The stop reasons reached by the lists settled since the last
-    /// execute returned, which the next execute would report otherwise.
-    pub fn take_stops(&mut self) -> u64 {
+    /// What the stops of the lists settled since the last execute
+    /// returned say, which the next execute would report otherwise.
+    pub fn take_stops(&mut self) -> StopsRead {
         std::mem::take(&mut self.stops_unreported)
     }
 
@@ -1283,6 +1305,31 @@ impl Replayer {
         if self.gpu_waits.add(waited) {
             let line = executed.slow_wait_line(waited, probes, splits);
             eprintln!("[graphics] replay: {line}");
+        }
+    }
+
+    /// Logs what the host list of `executed` that failed held, which
+    /// copied `probes` textures and was split `splits` times, with how long
+    /// its wait ran before it failed when one did, and names its last made
+    /// draws and dispatches (docs/shader-draw-form.md §12.4 step 61): the
+    /// work the GPU was likely running when the device was lost. Called
+    /// before [`Resolve::ran`] frees them.
+    fn log_failed_list(
+        &self,
+        executed: &Executed,
+        probes: usize,
+        splits: u64,
+        waited: Option<Duration>,
+    ) {
+        let waited = waited.map_or(String::new(), |w| {
+            format!(", after a wait of {} ms", w.as_millis())
+        });
+        eprintln!(
+            "[graphics] replay: the list that failed {}{waited}",
+            executed.held_line(probes, splits)
+        );
+        for line in self.resolve.pending_lines(HANG_PIECES_LOGGED) {
+            eprintln!("[graphics] replay: the list that failed: {line}");
         }
     }
 

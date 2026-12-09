@@ -51,19 +51,27 @@ struct Shared {
 impl Shared {
     /// Notes what the fence reached by `now` in the ring and logs what is
     /// due: a new longest submission, one still unfinished after
-    /// [`UNFINISHED`], or the device's removal with the ring's dump. The
+    /// [`UNFINISHED`], or the device's removal with the ring's dump, once
+    /// whoever recorded the removal ([`Ring::dump_due`]). The
     /// ring is locked only to read it: the submitter locks it after every
     /// signal, so it never waits behind the log or the removal check.
     fn look(&self, now: Instant) {
         // SAFETY: the fence is live.
         let completed = unsafe { self.fence.GetCompletedValue() };
+        // The fence reads removed once the device is; a removal already
+        // recorded counts too, so the watch's last look always dumps.
+        let removed = completed == FENCE_REMOVED || self.health.recorded().is_some();
         let (slow, late, suspect, dump) = {
             let mut ring = lock(&self.ring);
-            let slow = ring.finished(completed, now);
-            let late = ring.late(now);
-            let suspect = completed == FENCE_REMOVED || !late.is_empty();
-            let dump = if suspect { ring.dump(now) } else { Vec::new() };
-            (slow, late, suspect, dump)
+            if removed {
+                (None, Vec::new(), true, ring.removed(now))
+            } else {
+                let slow = ring.finished(completed, now);
+                let late = ring.late(now);
+                let suspect = !late.is_empty();
+                let dump = if suspect { ring.dump(now) } else { Vec::new() };
+                (slow, late, suspect, dump)
+            }
         };
         if let Some(slow) = slow {
             eprintln!("d3d12: {slow}");
@@ -71,12 +79,15 @@ impl Shared {
         for line in &late {
             eprintln!("d3d12: {line}");
         }
-        if suspect {
-            let first = self.health.recorded().is_none();
-            if self.health.check("the GPU hang watch").is_some() && first {
-                for line in dump {
-                    eprintln!("d3d12:   {line}");
-                }
+        // Dumped whichever path recorded the removal first: a fence wait
+        // often sees it before the watch does (§12.4 step 61).
+        if suspect
+            && self.health.check("the GPU hang watch").is_some()
+            && lock(&self.ring).dump_due()
+        {
+            eprintln!("d3d12: the device was removed; the last submissions:");
+            for line in dump {
+                eprintln!("d3d12:   {line}");
             }
         }
     }
@@ -276,7 +287,11 @@ fn watch(s: &Shared) {
             }
         }
         if s.health.recorded().is_some() {
-            // A removed device finishes nothing more: nothing to watch.
+            // A removed device finishes nothing more: nothing to watch. A
+            // fence wait may have recorded the removal after this wake's
+            // look: one more look dumps the ring then, and `dump_due`
+            // keeps it to once (§12.4 step 61).
+            s.look(Instant::now());
             return;
         }
     }

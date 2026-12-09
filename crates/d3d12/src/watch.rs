@@ -40,6 +40,8 @@ pub struct Ring {
     entries: VecDeque<Entry>,
     submitted: u64,
     longest: Duration,
+    /// The dump was logged for a removed device: once a fence's run.
+    dumped: bool,
 }
 
 impl Ring {
@@ -108,6 +110,28 @@ impl Ring {
         self.entries.iter().map(|e| describe(e, now)).collect()
     }
 
+    /// The dump for a device removed by `now`, then every submission
+    /// closed so the watch idles. A removed device's fence reads
+    /// `FENCE_REMOVED`, which is no finish: marking the hung submission
+    /// done at `now` first would print it as finished, so its line keeps
+    /// how long it ran unfinished (docs/shader-draw-form.md §12.4 step 61).
+    /// The longest-yet report is left alone.
+    pub fn removed(&mut self, now: Instant) -> Vec<String> {
+        let dump = self.dump(now);
+        for e in self.entries.iter_mut().filter(|e| e.done.is_none()) {
+            e.done = Some(now);
+        }
+        dump
+    }
+
+    /// Whether the [`dump`](Ring::dump) is still to be logged for a
+    /// removed device: true the first time only, whichever path recorded
+    /// the removal first (docs/shader-draw-form.md §12.4 step 61), so a
+    /// removal a fence wait saw first still gets its dump, once.
+    pub fn dump_due(&mut self) -> bool {
+        !std::mem::replace(&mut self.dumped, true)
+    }
+
     /// Submissions noted, and those of the kept ones not seen finished.
     pub fn counts(&self) -> (u64, usize) {
         let open = self.entries.iter().filter(|e| e.done.is_none()).count();
@@ -154,6 +178,41 @@ mod tests {
         r.finished(7, t0 + 3 * UNFINISHED);
         assert_eq!(r.counts(), (1, 0));
         assert_eq!(r.oldest_unfinished(), None);
+    }
+
+    #[test]
+    fn a_removed_devices_dump_is_due_once() {
+        let mut r = Ring::default();
+        assert!(r.dump_due());
+        assert!(!r.dump_due(), "once");
+        r.submitted(1, Instant::now(), 1);
+        assert!(!r.dump_due(), "still once after more submissions");
+    }
+
+    #[test]
+    fn a_removed_devices_dump_shows_the_hung_submission_unfinished() {
+        let t0 = Instant::now();
+        let mut r = Ring::default();
+        r.submitted(1, t0, 1);
+        r.finished(1, t0 + 10 * MS);
+        r.submitted(2, t0 + 20 * MS, 4);
+        assert_eq!(
+            r.removed(t0 + 2020 * MS),
+            [
+                "GPU submission to fence value 1 (1 command lists) took 10 ms",
+                "GPU submission to fence value 2 (4 command lists) unfinished after 2000 ms",
+            ]
+        );
+        assert_eq!(r.oldest_unfinished(), None, "closed, so the watch idles");
+        r.submitted(3, t0 + 2030 * MS, 1);
+        assert_eq!(
+            r.finished(3, t0 + 2030 * MS + SLOW),
+            Some(format!(
+                "GPU submission to fence value 3 (1 command lists) took {} ms, the longest yet",
+                SLOW.as_millis()
+            )),
+            "the removal set no longest"
+        );
     }
 
     #[test]

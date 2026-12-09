@@ -465,19 +465,50 @@ pub enum Hatch {
     /// barrier record the title makes is applied, so no resource is left
     /// out of step.
     BarrierFromHostState,
-    /// A call of the queue's page mappings (queue slot 31) refused: the
-    /// title GPU ranges it maps are never made on the host, so the GPU
-    /// side does not see them (docs/shader-draw-form.md §12.4 step 60).
-    /// Counted once per call, whatever the reason. Removed when step 60b
-    /// serves every call a run makes.
+    /// A call or batch of the queue's page mappings (queue slot 31) not
+    /// served: the title GPU ranges it maps or unmaps are not changed on
+    /// the host, so the GPU side does not see the change
+    /// (docs/shader-draw-form.md §12.4 steps 60 and 60b). Counted once
+    /// per call refused whole (also under
+    /// `ANACONDA_QUEUE_PAGE_MAPPINGS_REFUSED`), else once per batch
+    /// refused. Removed when a run shows it at 0.
     PageMappingNotServed,
+    /// A view the queue's page mappings made read-write on the host over a
+    /// range whose protection gives the CPU no such access: the title
+    /// could read memory the console faults on (it writes through its CPU
+    /// twin address instead). Counted once per view
+    /// (docs/shader-draw-form.md §12.4 step 60b). Removed in step 60c (a
+    /// reserved buffer with tile mappings needs no host view) or step 2.
+    PageMappingCpuVisible,
+    /// A page the queue's page mappings map right after the run before it
+    /// in address but not in pool pages, so one title GPU range becomes
+    /// two views the GPU side sees apart (docs/shader-draw-form.md §12.4
+    /// step 60b). Counted once per such split. Removed in step 60c.
+    PageMappingSplit,
+    /// A view the queue's page mappings made again for the pages of a view
+    /// that lie outside a span unmapped: the host unmaps whole views, so
+    /// those pages are dropped and mapped again, which the console never
+    /// does, and a list executed on another thread in between finds them
+    /// not committed (docs/shader-draw-form.md §12.4 step 60b). Counted
+    /// once per view made again. Removed in step 60c (tile mappings
+    /// change one page at a time).
+    PageMappingRemade,
+    /// A made draw's stage or a made dispatch whose lanes stopped at the
+    /// GPU step limit, or were not launched after one did: what they had
+    /// not done was not done (docs/shader-draw-form.md §12.4 step 61).
+    /// Counted once per stage of a piece whose step-limit slot is nonzero,
+    /// when the piece's stops are read; `ShaderStopped` still counts the
+    /// same stop. `ANACONDA_GPU_STEP_LIMIT=0` removes the limit to
+    /// compare. The guard stays (design §3): a frame is exact only with
+    /// this at 0.
+    GpuStepLimitHit,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 57] = [
+    pub const ALL: [Hatch; 61] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -535,6 +566,10 @@ impl Hatch {
         Hatch::RegionLearnedFromStop,
         Hatch::BarrierFromHostState,
         Hatch::PageMappingNotServed,
+        Hatch::PageMappingCpuVisible,
+        Hatch::PageMappingSplit,
+        Hatch::PageMappingRemade,
+        Hatch::GpuStepLimitHit,
     ];
 
     /// The hatch's position in [`Self::ALL`].

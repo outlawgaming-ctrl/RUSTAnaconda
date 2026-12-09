@@ -22,6 +22,7 @@ use crate::open_slot::{Claim, OpenSlot};
 use crate::options::Opening;
 use anaconda_memory::list::indirect::WrittenCounts;
 use anaconda_memory::list::replay::{refuse_all, Executed, Frame};
+use anaconda_memory::list::resolve::StopsRead;
 use anaconda_memory::list::Recording;
 use anaconda_memory::{
     if_free, AddressMap, CompileCounts, Descriptions, DrawPipeline, Freed, GpuMemory, GpuWaits,
@@ -611,8 +612,10 @@ impl TitleHeaps {
     /// [`GpuMemory::finish_work`]: settles the last execute and makes the
     /// held writes, then returns the stop reasons the settled lists reached
     /// that no execute has reported.
-    pub fn settle(&self) -> u64 {
-        let stops = self.idle().map_or(0, |mut replayer| replayer.take_stops());
+    pub fn settle(&self) -> StopsRead {
+        let stops = self
+            .idle()
+            .map_or(StopsRead::default(), |mut replayer| replayer.take_stops());
         if let Some(after_work) = &self.after_work {
             after_work.finish();
         }
@@ -800,7 +803,7 @@ impl GpuMemory for TitleHeaps {
         }
     }
 
-    fn finish_work(&self) -> u64 {
+    fn finish_work(&self) -> StopsRead {
         self.settle()
     }
 

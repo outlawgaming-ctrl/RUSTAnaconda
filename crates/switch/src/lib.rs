@@ -287,6 +287,18 @@ pub const REGISTRY: &[Switch] = &[
         doc: "1 gives a compute dispatch no region learned from an earlier stop, as before docs/shader-draw-form.md §12.4 step 56, to compare against; the wide entry still reports the address its loads were not given and the lines still say it. 0 gives up to four such held commits a program, counted Hatch::RegionLearnedFromStop.",
     },
     Switch {
+        name: "ANACONDA_QUEUE_PAGE_MAPPINGS_REFUSED",
+        kind: Kind::Compare { delete_in_step: 5 },
+        default: Default::Flag(false),
+        doc: "1 maps nothing at the queue's page mappings (queue slot 31) and refuses every call, as before docs/shader-draw-form.md §12.4 step 60b, to compare against: answered E_NOTIMPL, counted Hatch::PageMappingNotServed once a call. 0 maps and unmaps the title GPU ranges as views of the registered pool's pages, counted Hatch::PageMappingCpuVisible, Hatch::PageMappingRemade and Hatch::PageMappingSplit.",
+    },
+    Switch {
+        name: "ANACONDA_GPU_STEP_LIMIT",
+        kind: Kind::Compare { delete_in_step: 5 },
+        default: Default::Count(1),
+        doc: "The steps a GPU entry's wave or lane runs before it stops at the step limit (docs/shader-draw-form.md §12.4 step 61). 1 (the default): each kind's built-in limit, proposed and not measured. 0: no limit, as before step 61, to compare against. Any other number: that many steps for every kind, to find an honest program's largest count without a rebuild. A piece with a lane stopped there launches no more of its lanes; each stage of a piece with such lanes counts Hatch::GpuStepLimitHit. Every pipeline is compiled again when the value changes, as the limit is in the entry's text.",
+    },
+    Switch {
         name: "ANACONDA_LIST_UNMARKED",
         kind: Kind::Hatch { delete_in_step: 3 },
         default: Default::Text(""),

@@ -284,12 +284,21 @@ fn three_inputs() -> Result<Option<VertexInputs>, InputRefusal> {
 #[test]
 fn a_draw_entry_is_lowered_with_its_plan_once_the_scan_passes() {
     let layout: InputLayout = Ok(three_layout());
-    let (lowered, fetch) = vertex_lowering(&CALL_THEN_READ_V4, &three_inputs(), Some(&layout));
+    let (lowered, fetch) = vertex_lowering(
+        &CALL_THEN_READ_V4,
+        &three_inputs(),
+        Some(&layout),
+        STEP_LIMIT,
+    );
     assert_eq!(fetch, Some(plan_of(&three_layout())));
     assert_eq!(refusals(&lowered), FETCHED_STOPS);
     // The scan refuses: lowered as today, with the refusal.
-    let (lowered, fetch) =
-        vertex_lowering(&[CALL, READ_S4, ENDPGM], &three_inputs(), Some(&layout));
+    let (lowered, fetch) = vertex_lowering(
+        &[CALL, READ_S4, ENDPGM],
+        &three_inputs(),
+        Some(&layout),
+        STEP_LIMIT,
+    );
     let link_read = InputRefusal::LinkRead {
         at: 1,
         mnemonic: "s_mov_b32",
@@ -297,31 +306,41 @@ fn a_draw_entry_is_lowered_with_its_plan_once_the_scan_passes() {
     assert_eq!(fetch, Some(Err(link_read)));
     assert_eq!(refusals(&lowered), [(0, NO_CALLEE)]);
     let reads_v7 = [CALL, copy_to_v20(7), ENDPGM];
-    let (_, fetch) = vertex_lowering(&reads_v7, &three_inputs(), Some(&layout));
+    let (_, fetch) = vertex_lowering(&reads_v7, &three_inputs(), Some(&layout), STEP_LIMIT);
     let registers = vec!["v7".to_string()];
     assert_eq!(fetch, Some(Err(InputRefusal::FetchReads { registers })));
     // A record with no call at dword 0.
-    let (lowered, fetch) = vertex_lowering(&[ENDPGM], &three_inputs(), Some(&layout));
+    let (lowered, fetch) = vertex_lowering(&[ENDPGM], &three_inputs(), Some(&layout), STEP_LIMIT);
     assert_eq!(fetch, Some(Err(InputRefusal::NoCall)));
     assert!(lowered.stops().is_empty());
     // The plan refuses.
     let unread: InputLayout = Err("not read".to_string());
-    let (lowered, fetch) = vertex_lowering(&CALL_THEN_READ_V4, &three_inputs(), Some(&unread));
+    let (lowered, fetch) = vertex_lowering(
+        &CALL_THEN_READ_V4,
+        &three_inputs(),
+        Some(&unread),
+        STEP_LIMIT,
+    );
     assert_eq!(fetch, Some(Err(InputRefusal::Layout)));
     assert_eq!(refusals(&lowered), [(0, NO_CALLEE)]);
     // Refused inputs: the refusal is said in `inputs` alone.
     let refused_inputs = Err(InputRefusal::Count(9));
-    let (lowered, fetch) = vertex_lowering(&CALL_THEN_READ_V4, &refused_inputs, Some(&layout));
+    let (lowered, fetch) = vertex_lowering(
+        &CALL_THEN_READ_V4,
+        &refused_inputs,
+        Some(&layout),
+        STEP_LIMIT,
+    );
     assert_eq!(fetch, None);
     assert_eq!(refusals(&lowered), [(0, NO_CALLEE)]);
     // A call whose link the lowering refuses: the fetch is not lowered.
     let to_vcc = [CALL_TO_VCC, copy_to_v20(4), ENDPGM];
-    let (lowered, fetch) = vertex_lowering(&to_vcc, &three_inputs(), Some(&layout));
+    let (lowered, fetch) = vertex_lowering(&to_vcc, &three_inputs(), Some(&layout), STEP_LIMIT);
     assert_eq!(fetch, Some(Err(InputRefusal::NoCall)));
     assert_eq!(refusals(&lowered), [(0, LINK_DESTINATION)]);
     // A way back to the call would fetch again from v0 as it is then.
     let again = [CALL_FROM_S8, ZERO_V0, BACK_TO_0];
-    let (lowered, fetch) = vertex_lowering(&again, &three_inputs(), Some(&layout));
+    let (lowered, fetch) = vertex_lowering(&again, &three_inputs(), Some(&layout), STEP_LIMIT);
     let link_read = InputRefusal::LinkRead {
         at: 0,
         mnemonic: "s_swappc_b64",
@@ -352,11 +371,12 @@ fn a_wave_launched_whole_has_no_launch_check_in_its_fetch() {
 
 #[test]
 fn with_no_layout_or_no_record_no_fetch_is_tried() {
-    let (lowered, fetch) = vertex_lowering(&CALL_THEN_READ_V4, &three_inputs(), None);
+    let (lowered, fetch) = vertex_lowering(&CALL_THEN_READ_V4, &three_inputs(), None, STEP_LIMIT);
     assert_eq!(fetch, None);
     assert_eq!(refusals(&lowered), [(0, NO_CALLEE)]);
     let layout: InputLayout = Ok(three_layout());
-    let (lowered, fetch) = vertex_lowering(&CALL_THEN_READ_V4, &Ok(None), Some(&layout));
+    let (lowered, fetch) =
+        vertex_lowering(&CALL_THEN_READ_V4, &Ok(None), Some(&layout), STEP_LIMIT);
     assert_eq!(fetch, None);
     assert_eq!(refusals(&lowered), [(0, NO_CALLEE)]);
 }

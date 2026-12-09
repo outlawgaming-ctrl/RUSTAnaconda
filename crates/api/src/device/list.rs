@@ -61,6 +61,7 @@ use anaconda_memory::list::barrier::{
 use anaconda_memory::list::copy::{Buffer, BufferCopy};
 use anaconda_memory::list::dump::Dumps;
 use anaconda_memory::list::indirect::Argument;
+use anaconda_memory::list::resolve::StopsRead;
 use anaconda_memory::list::target::{TargetView, ENTRY_BYTES};
 use anaconda_memory::list::view::DESCRIPTOR_BYTES;
 use anaconda_memory::list::{
@@ -296,6 +297,15 @@ pub(super) fn count(hatches: &HatchTally, hatch: Hatch, n: u64) {
     for _ in 0..n {
         hatches.add(hatch);
     }
+}
+
+/// Counts what the stops of settled lists say (`GpuMemory::finish_work`):
+/// each reason reached as `Hatch::ShaderStopped`, each stage at the step
+/// limit as `Hatch::GpuStepLimitHit` (docs/shader-draw-form.md §12.4 step
+/// 61).
+pub(super) fn count_stops(hatches: &HatchTally, stops: StopsRead) {
+    count(hatches, Hatch::ShaderStopped, stops.reached);
+    count(hatches, Hatch::GpuStepLimitHit, stops.step_limits_hit);
 }
 
 /// Whether the run's GPU wants the lists recorded.

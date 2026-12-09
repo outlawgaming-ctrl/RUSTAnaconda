@@ -128,13 +128,13 @@ use anaconda_memory::list::resolve::{
     compute_passes, compute_waves_bytes, covering, dispatch_buffers, dispatch_regions,
     dispatch_sgprs, dispatch_table_address, draw_work, entry_regions, fetch_assumed_line,
     fetch_buffer, fetch_view, heap_indexes, heap_record_line, heap_record_regions, heap_region,
-    image_address, launch_sgprs, made_line, memory_address, mesh_passes, mesh_work,
-    named_slots_line, named_view_heap, placeholder, probe_line, region_refusal, regions_wanted,
-    regions_wanted_line, resource_description, stops_reached, straddling_line, table_address,
-    table_shadowed, target_refusal, vertex_line, wanted_addresses, wants_wider, waves_bytes,
-    with_non_buffer_slots, without_unheld, DescriptorRefusal, DrawFacts, GivenRegion, HeapBuffer,
-    HeapRecordsGiven, OpenedFor, ProbedImage, RegionsRefusal, SlotBuffer, WalkEnd, WantedFor,
-    COMPUTE_GROUPS_PER_PASS, MESH_GROUPS_PER_PASS,
+    image_address, last_piece_lines, launch_sgprs, made_line, memory_address, mesh_passes,
+    mesh_work, named_slots_line, named_view_heap, placeholder, probe_line, region_refusal,
+    regions_wanted, regions_wanted_line, resource_description, stops_reached, straddling_line,
+    table_address, table_shadowed, target_refusal, vertex_line, wanted_addresses, wants_wider,
+    waves_bytes, with_non_buffer_slots, without_unheld, DescriptorRefusal, DrawFacts, GivenRegion,
+    HeapBuffer, HeapRecordsGiven, OpenedFor, PieceWork, ProbedImage, RegionsRefusal, SlotBuffer,
+    StopsRead, WalkEnd, WantedFor, COMPUTE_GROUPS_PER_PASS, MESH_GROUPS_PER_PASS,
 };
 use anaconda_memory::list::shader_view::{image_base, sampled};
 use anaconda_memory::list::table::tables_said;
@@ -1420,6 +1420,9 @@ struct Pending {
     stop_names: Arc<[Vec<String>; 2]>,
     /// A dispatch's: what its piece says of loads not given.
     report: Option<StopReport>,
+    /// What it runs, for the lines that name a failed list's last pieces
+    /// ([`Resolve::pending_lines`], §12.4 step 61).
+    work: PieceWork,
 }
 
 /// What a made dispatch's stop piece says of loads it was not given
@@ -2119,6 +2122,10 @@ impl Resolve for DrawResolver {
         inner.push_pending(Pending {
             at: stops_at,
             what,
+            work: PieceWork::Dispatch {
+                groups,
+                passes: passes.len(),
+            },
             stages: COMPUTE_STAGES,
             stop_slots: [slots, 0, 0],
             stop_names: facts.stop_names.clone(),
@@ -2300,18 +2307,24 @@ impl Resolve for DrawResolver {
         std::mem::take(&mut self.inner.lock().unwrap().learned_unreported)
     }
 
-    fn ran(&self) -> u64 {
+    fn pending_lines(&self, last: usize) -> Vec<String> {
+        let inner = self.inner.lock().unwrap();
+        let pieces: Vec<_> = inner.pending.iter().map(|p| (p.what, p.work)).collect();
+        last_piece_lines(&pieces, last)
+    }
+
+    fn ran(&self) -> StopsRead {
         let mut inner = self.inner.lock().unwrap();
         let pending = std::mem::take(&mut inner.pending);
         inner.pending_at.clear();
-        let mut reached = 0;
+        let mut read = StopsRead::default();
         // The addresses wide dispatches reported, looked up with `inner`
         // let go (§12.4 step 56).
         let mut misses = Vec::new();
         for draw in &pending {
             let slots: usize = draw.stop_slots.iter().sum();
             let counts = inner.stops.read(draw.at, slots);
-            reached += stops_reached(&counts);
+            read += StopsRead::of(&counts, draw.stop_slots);
             // Taken only when a slot of a load not given counted: a wave
             // that stopped for another reason may have missed a load the
             // compiler asked for anyway.
@@ -2388,7 +2401,7 @@ impl Resolve for DrawResolver {
         for (what, heap, constants) in heap_reads {
             self.log_heap_records(what, heap, &constants);
         }
-        reached
+        read
     }
 }
 
@@ -2667,6 +2680,16 @@ impl DrawResolver {
         inner.push_pending(Pending {
             at: stops_at,
             what: Subject::Description(draw.description),
+            work: match work {
+                Work::Draw(drawn) => PieceWork::Draw {
+                    vertices: drawn.vertices,
+                    instances: drawn.instances,
+                },
+                Work::Mesh(mesh) => PieceWork::Mesh {
+                    groups: mesh.groups,
+                    passes: launches.len(),
+                },
+            },
             stages: DRAW_STAGES,
             stop_slots: facts.stop_slots,
             stop_names: facts.stop_names.clone(),
@@ -2781,6 +2804,10 @@ mod tests {
         let pending = Pending {
             at: 0,
             what: Subject::Description(7),
+            work: PieceWork::Draw {
+                vertices: 3,
+                instances: 1,
+            },
             stages: DRAW_STAGES,
             stop_slots: [3, 2, 1],
             stop_names: Arc::new([
@@ -2802,6 +2829,10 @@ mod tests {
         let dispatch = Pending {
             at: 0,
             what: Subject::Program(3),
+            work: PieceWork::Dispatch {
+                groups: 2,
+                passes: 1,
+            },
             stages: COMPUTE_STAGES,
             stop_slots: [3, 0, 0],
             stop_names: Arc::new([vec!["a".to_string(), "b".to_string()], Vec::new()]),

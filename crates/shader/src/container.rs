@@ -192,9 +192,89 @@ const EXPORT_SNIPPET_BYTES: u64 = 0x28;
 /// A slot's patch offset when its render target is not written.
 const NO_PATCH: u32 = u32::MAX;
 
+/// A step limit no wave reaches before the GPU's own timeout: every
+/// kind's with the step limit switched off ([`StepLimits::from_switch`]).
+const NO_STEP_LIMIT: u32 = u32::MAX;
 /// The step limit [`report`] lowers with: it reads only what stops a
 /// wave, so no wave runs to it.
-const REPORT_STEP_LIMIT: u32 = u32::MAX;
+const REPORT_STEP_LIMIT: u32 = NO_STEP_LIMIT;
+
+/// The steps a pixel lane runs before it stops at the step limit
+/// (docs/shader-draw-form.md §12.4 step 61). A one-lane step is one
+/// instruction of one pixel. The longest honest pixel program is taken as
+/// a 128-turn march of a 100-instruction body plus its setup. It matters
+/// most of the four, as it runs once per covered pixel. Proposed, not
+/// measured: a limit that cuts an honest program shows as
+/// `Hatch::GpuStepLimitHit` rising with the switch at its default and
+/// falling with a larger value.
+pub const PIXEL_STEP_LIMIT: u32 = 16_384;
+/// The steps a vertex lane runs before it stops at the step limit: the
+/// pixel's, as it is of the same one-lane form and vertex programs are
+/// shorter. Proposed, not measured, as [`PIXEL_STEP_LIMIT`].
+pub const VERTEX_STEP_LIMIT: u32 = PIXEL_STEP_LIMIT;
+/// The steps a mesh wave runs before it stops at the step limit. A wave
+/// step is one instruction of up to 64 lanes, and a wave's loop runs to
+/// its longest lane's count; cull and cluster loops run longer than pixel
+/// loops. Proposed, not measured, as [`PIXEL_STEP_LIMIT`].
+pub const MESH_STEP_LIMIT: u32 = 65_536;
+/// The steps a compute wave runs before it stops at the step limit, in
+/// both of a program's compute entries: as a mesh wave's. Proposed, not
+/// measured, as [`PIXEL_STEP_LIMIT`].
+pub const COMPUTE_STEP_LIMIT: u32 = MESH_STEP_LIMIT;
+
+/// The step limit of each kind of GPU entry (docs/shader-draw-form.md
+/// §12.4 step 61): the steps a wave (compute, mesh) or a lane (vertex,
+/// pixel) runs before it stops with `STEP_LIMITED`, so a runaway loop
+/// ends instead of hanging the GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepLimits {
+    /// A compute program's waves, in its first and its wide entry.
+    pub compute: u32,
+    /// A mesh shader's waves.
+    pub mesh: u32,
+    /// A vertex lane.
+    pub vertex: u32,
+    /// A pixel lane.
+    pub pixel: u32,
+}
+
+/// The value of the step-limit switch that keeps [`StepLimits::BUILT_IN`].
+pub const STEP_LIMITS_BUILT_IN: u64 = 1;
+/// The value of the step-limit switch that removes the limit.
+pub const STEP_LIMITS_OFF: u64 = 0;
+
+impl StepLimits {
+    /// Each kind's own limit.
+    pub const BUILT_IN: StepLimits = StepLimits {
+        compute: COMPUTE_STEP_LIMIT,
+        mesh: MESH_STEP_LIMIT,
+        vertex: VERTEX_STEP_LIMIT,
+        pixel: PIXEL_STEP_LIMIT,
+    };
+
+    /// The same limit `steps` for every kind.
+    pub const fn all(steps: u32) -> StepLimits {
+        StepLimits {
+            compute: steps,
+            mesh: steps,
+            vertex: steps,
+            pixel: steps,
+        }
+    }
+
+    /// The limits the step-limit switch's value `n` gives:
+    /// [`STEP_LIMITS_BUILT_IN`] (its default) keeps [`Self::BUILT_IN`];
+    /// [`STEP_LIMITS_OFF`] no limit, as before step 61; any other `n`
+    /// that many steps for every kind, a value past `u32::MAX` read as no
+    /// limit.
+    pub fn from_switch(n: u64) -> StepLimits {
+        match n {
+            STEP_LIMITS_BUILT_IN => Self::BUILT_IN,
+            STEP_LIMITS_OFF => Self::all(NO_STEP_LIMIT),
+            n => Self::all(u32::try_from(n).unwrap_or(NO_STEP_LIMIT)),
+        }
+    }
+}
 
 /// A console shader out of its container.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -840,7 +920,8 @@ pub type InputLayout = Result<Vec<InputElement>, String>;
 /// formats ([`ConsoleShader::patched_program`]). Given the pipeline's
 /// input `layout`, a vertex shader with an input record is lowered with
 /// its fetch (`vertex_lowering`); with none, as before (vertex fetch
-/// 6b; the api passes one from vertex fetch 7a).
+/// 6b; the api passes one from vertex fetch 7a). Each half stops at its
+/// kind's limit of `limits`.
 // shortcut: the launch map, a one-to-one attribute linkage and slot `n` to
 // target `n` are assumed, not read from the console's pipeline state; read
 // them when a real shader needs them (§8 step 7).
@@ -849,9 +930,10 @@ pub fn draw_entries(
     pixel: &[u8],
     targets: &[ColourFormat],
     layout: Option<&InputLayout>,
+    limits: StepLimits,
 ) -> (Result<DrawEntry, String>, Result<DrawEntry, String>) {
-    let (vertex, handed_on) = vertex_entry(vertex, layout);
-    (vertex, pixel_entry(pixel, targets, 0, handed_on))
+    let (vertex, handed_on) = vertex_entry(vertex, layout, limits);
+    (vertex, pixel_entry(pixel, targets, 0, handed_on, limits))
 }
 
 /// The vertex half of [`draw_entries`]: the entry of the vertex
@@ -859,17 +941,19 @@ pub fn draw_entries(
 /// not made; and what its lowering hands on to the pixel
 /// ([`Lowered::handed_on`]), none when the container is not read. The
 /// two depend on nothing else, so the api lowers each vertex shader once
-/// for every pixel shader it is paired with.
+/// for every pixel shader it is paired with. A lane stops at
+/// [`StepLimits::vertex`] steps of `limits`.
 pub fn vertex_entry(
     container: &[u8],
     layout: Option<&InputLayout>,
+    limits: StepLimits,
 ) -> (Result<DrawEntry, String>, Option<Vec<u8>>) {
     let vertex = read(container)
         .map_err(|error| format!("not read: {error}"))
         .map(|shader| {
             let evidence = &shader.evidence;
             let inputs = evidence.vertex_inputs();
-            let (lowered, fetch) = vertex_lowering(&shader.program, &inputs, layout);
+            let (lowered, fetch) = vertex_lowering(&shader.program, &inputs, layout, limits.vertex);
             ((evidence.launch_sgprs(), inputs, fetch), lowered)
         });
     // The pixel takes in what the vertex hands on (`Linkage::handed_on`).
@@ -887,12 +971,14 @@ pub fn vertex_entry(
 /// The pixel half of [`draw_entries`]: the entry of the pixel `container`
 /// patched for `targets`, those whose bit is set in `integer` integer
 /// targets, taking in what the vertex hands on ([`vertex_entry`]), or why
-/// it is not made.
+/// it is not made. A lane stops at [`StepLimits::pixel`] steps of
+/// `limits`.
 pub fn pixel_entry(
     container: &[u8],
     targets: &[ColourFormat],
     integer: u8,
     handed_on: Option<Vec<u8>>,
+    limits: StepLimits,
 ) -> Result<DrawEntry, String> {
     // The pixel's wave has helper lanes in its lane's quad (§11.2); the
     // vertex's has none.
@@ -911,7 +997,7 @@ pub fn pixel_entry(
             let unwritten = shader
                 .unwritten(targets.len())
                 .map_err(|error| format!("not patched: {error}"))?;
-            let lowered = crate::lower_lane_with(&program, REPORT_STEP_LIMIT, pixel_quads);
+            let lowered = crate::lower_lane_with(&program, limits.pixel, pixel_quads);
             Ok((shader.evidence.launch_sgprs(), lowered, unwritten))
         });
     pixel.and_then(|(user_sgprs, lowered, unwritten)| {
@@ -959,14 +1045,18 @@ pub fn pixel_entry(
 /// ([`crate::lower`]); the entry's `hlsl` is its assembly entry
 /// ([`crate::assembly`]), its `mesh` the compute entry of its waves, and
 /// its stop names [`mesh_stop_names`](crate::mesh_stop_names)'. A mesh
-/// shader has no fetch.
-pub fn mesh_entry(container: &[u8]) -> (Result<DrawEntry, String>, Option<Vec<u8>>) {
+/// shader has no fetch. A wave stops at [`StepLimits::mesh`] steps of
+/// `limits`.
+pub fn mesh_entry(
+    container: &[u8],
+    limits: StepLimits,
+) -> (Result<DrawEntry, String>, Option<Vec<u8>>) {
     let mesh = read(container)
         .map_err(|error| format!("not read: {error}"))
         .and_then(|shader| match shader.hardware_stage {
             PRIMITIVE_STAGE => Ok((
                 shader.evidence.launch_sgprs(),
-                crate::lower(&shader.program, REPORT_STEP_LIMIT),
+                crate::lower(&shader.program, limits.mesh),
             )),
             stage => Err(format!(
                 "not made: hardware stage {stage}, not the primitive stage {PRIMITIVE_STAGE}"
@@ -1081,6 +1171,10 @@ pub struct ComputeEntry {
     /// The threads of a group, all in x: what `hlsl` was made for, and
     /// what [`compute_entry_wide`] makes the program's wide entry for.
     pub threads: usize,
+    /// The step limit `hlsl` was lowered with ([`StepLimits::compute`]),
+    /// which [`compute_entry_wide`] lowers the wide entry with, so both
+    /// entries of a program stop at the same step.
+    pub step_limit: u32,
 }
 
 /// Why a compute program has no [`ComputeEntry`]: the two ways replay
@@ -1114,14 +1208,15 @@ impl fmt::Display for ComputeNotMade {
 /// SGPR past the SGPRs, then the lowering's own refusal of the entry. The
 /// program is lowered given writable memory ([`crate::lower_compute`]),
 /// as a compute group's waves, which share an LDS and wait at barriers
-/// (docs/shader-draw-form.md §12.4 step 35).
+/// (docs/shader-draw-form.md §12.4 step 35), each stopping at
+/// [`StepLimits::compute`] steps of `limits`.
 ///
 /// The hardware stage is not checked: the pipeline is made by the compute
 /// description form. The launch SGPR rows are read from s4
 /// ([`Evidence::compute_launch_sgprs`]), as the title's compute programs'
 /// code shows: the rows end at the user SGPR count, the group's number is
 /// in the SGPR after them and the thread's number in its group in v0.
-pub fn compute_entry(container: &[u8]) -> Result<ComputeEntry, ComputeNotMade> {
+pub fn compute_entry(container: &[u8], limits: StepLimits) -> Result<ComputeEntry, ComputeNotMade> {
     use crate::COMPUTE_GROUP_WAVES;
     use anaconda_wave::compute::GROUP_THREADS;
     let undescribed = ComputeNotMade::Undescribed;
@@ -1144,7 +1239,7 @@ pub fn compute_entry(container: &[u8]) -> Result<ComputeEntry, ComputeNotMade> {
             "{threads:?} threads a group, not one dimension in x"
         )));
     }
-    let lowered = crate::lower_compute(&shader.program, REPORT_STEP_LIMIT);
+    let lowered = crate::lower_compute(&shader.program, limits.compute);
     let launch = shader
         .evidence
         .compute_launch_sgprs()
@@ -1179,19 +1274,25 @@ pub fn compute_entry(container: &[u8]) -> Result<ComputeEntry, ComputeNotMade> {
         shape_rows: lowered.shape_image().1,
         program: shader.program,
         threads: x as usize,
+        step_limit: limits.compute,
     })
 }
 
 /// The wide compute entry of `program`, a [`ComputeEntry::program`], for
-/// groups of `threads` threads ([`ComputeEntry::threads`]): as
+/// groups of `threads` threads ([`ComputeEntry::threads`]) stopping at
+/// `step_limit` ([`ComputeEntry::step_limit`]): as
 /// [`compute_entry`]'s, given [`COMPUTE_REGIONS`](crate::COMPUTE_REGIONS)
 /// regions ([`crate::lower_compute_wide`], docs/shader-draw-form.md
 /// §12.4 step 46), or why the lowering made none. As costly as lowering
 /// the program: for a compile worker, made only for a program whose
 /// dispatch wants more regions than its entry has, never by
 /// [`compute_entry`] on the title's thread.
-pub fn compute_entry_wide(program: &[u32], threads: usize) -> Result<String, String> {
-    crate::lower_compute_wide(program, REPORT_STEP_LIMIT)
+pub fn compute_entry_wide(
+    program: &[u32],
+    threads: usize,
+    step_limit: u32,
+) -> Result<String, String> {
+    crate::lower_compute_wide(program, step_limit)
         .compute_waves(threads)
         .map_err(|e| format!("not made: {e}"))
 }
@@ -1552,12 +1653,14 @@ pub fn compute_line(entry: &Result<ComputeEntry, ComputeNotMade>) -> String {
 /// scan is lowered as with no layout, stopping at dword 0 with
 /// `NO_CALLEE`, beside the refusal. No layout, no record or `inputs`
 /// refused (its refusal is said once, in `inputs`): no fetch is tried.
+/// Either way a lane stops at `step_limit` steps.
 pub(crate) fn vertex_lowering(
     program: &[u32],
     inputs: &Result<Option<VertexInputs>, InputRefusal>,
     layout: Option<&InputLayout>,
+    step_limit: u32,
 ) -> (Lowered, Option<Result<Fetch, InputRefusal>>) {
-    let unfetched = || crate::lower_lane(program, REPORT_STEP_LIMIT);
+    let unfetched = || crate::lower_lane(program, step_limit);
     let Some(layout) = layout else {
         return (unfetched(), None);
     };
@@ -1567,8 +1670,7 @@ pub(crate) fn vertex_lowering(
     let elements = layout.as_deref().ok();
     let fetched = input::plan(record, signature, elements).and_then(|plan| {
         let executable = plan.executable(record);
-        let lowered =
-            crate::lower_lane_behind_call(program, REPORT_STEP_LIMIT, &executable, record)?;
+        let lowered = crate::lower_lane_behind_call(program, step_limit, &executable, record)?;
         Ok((lowered, plan))
     });
     match fetched {

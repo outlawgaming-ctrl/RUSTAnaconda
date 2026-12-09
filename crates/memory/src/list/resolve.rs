@@ -29,6 +29,7 @@ use anaconda_wave::image::ImageSite;
 use anaconda_wave::memory::widened;
 use anaconda_wave::mesh::GROUP_WAVES;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Arc;
 
 /// DXGI_FORMAT_UNKNOWN: no depth target.
@@ -1654,6 +1655,114 @@ pub fn stops_reached(counts: &[u32]) -> u64 {
     counts.iter().filter(|&&count| count != 0).count() as u64
 }
 
+/// The slot of a vertex, pixel, mesh or compute `stops` buffer that counts
+/// lanes stopped at the step limit (`anaconda_shader`'s
+/// `draw_stop_names` and `mesh_stop_names` name it first; a test in the
+/// api's queue holds the two together).
+pub const STEP_LIMIT_SLOT: usize = 0;
+
+/// The `stops` buffers of a piece that run a program, so that their
+/// [`STEP_LIMIT_SLOT`] counts the step limit: a draw's vertex (or mesh)
+/// and pixel ones, a dispatch's one. The third, a draw's geometry one,
+/// counts its own reasons from slot 0 (`anaconda_shader::GeometryStop`).
+pub const STEP_LIMITED_STAGES: usize = 2;
+
+/// The stages of a draw or dispatch whose `stops` buffers, read back as
+/// `counts` of `stop_slots` dwords each in order, counted lanes at the
+/// step limit (`Hatch::GpuStepLimitHit`, docs/shader-draw-form.md §12.4
+/// step 61): one for each such stage. A stage with no slots counts none.
+pub fn step_limits_hit(counts: &[u32], stop_slots: [usize; 3]) -> u64 {
+    let firsts = stop_slots.iter().scan(0, |at, &slots| {
+        let first = *at;
+        *at += slots;
+        Some((first, slots))
+    });
+    firsts
+        .take(STEP_LIMITED_STAGES)
+        .filter(|&(first, slots)| {
+            slots > STEP_LIMIT_SLOT && counts.get(first + STEP_LIMIT_SLOT).is_some_and(|&c| c != 0)
+        })
+        .count() as u64
+}
+
+/// What the `stops` buffers of the pieces of settled lists say, for the
+/// next execute to count: the stop reasons reached (`Hatch::ShaderStopped`)
+/// and the stages that hit the step limit (`Hatch::GpuStepLimitHit`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StopsRead {
+    /// Stop reasons reached, one for each reason of each piece
+    /// ([`stops_reached`]).
+    pub reached: u64,
+    /// Stages that stopped lanes at the step limit ([`step_limits_hit`]).
+    pub step_limits_hit: u64,
+}
+
+impl StopsRead {
+    /// What a piece's `stops` buffers, read back as `counts` of
+    /// `stop_slots` dwords each, say.
+    pub fn of(counts: &[u32], stop_slots: [usize; 3]) -> StopsRead {
+        StopsRead {
+            reached: stops_reached(counts),
+            step_limits_hit: step_limits_hit(counts, stop_slots),
+        }
+    }
+}
+
+/// What a made piece of a host list runs: what a line naming the pieces of
+/// a list that failed says of each (docs/shader-draw-form.md §12.4 step
+/// 61).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PieceWork {
+    /// A draw of `vertices` vertices (or indices) and `instances`
+    /// instances.
+    Draw { vertices: u32, instances: u32 },
+    /// A mesh draw of `groups` groups, run in `passes` host passes.
+    Mesh { groups: u32, passes: usize },
+    /// A compute dispatch of `groups` groups in x, run in `passes` host
+    /// passes.
+    Dispatch { groups: u32, passes: usize },
+}
+
+impl fmt::Display for PieceWork {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            PieceWork::Draw {
+                vertices,
+                instances,
+            } => write!(f, "draw of {vertices} vertices, {instances} instances"),
+            PieceWork::Mesh { groups, passes } => {
+                write!(f, "mesh groups {groups} in {passes} passes")
+            }
+            PieceWork::Dispatch { groups, passes } => {
+                write!(f, "groups {groups} in {passes} passes")
+            }
+        }
+    }
+}
+
+/// The pieces of a failed host list named in the log, its last ones: the
+/// work most likely in flight when the device was lost.
+pub const HANG_PIECES_LOGGED: usize = 16;
+
+/// One line for each of the last `last` of a list's made `pieces`, in list
+/// order, each what it is named by (a description or compute program) and
+/// what it runs: "piece K of M: WHAT: WORK", K counted from 1.
+pub fn last_piece_lines<W: fmt::Display>(pieces: &[(W, PieceWork)], last: usize) -> Vec<String> {
+    let of = pieces.len();
+    let first = of.saturating_sub(last);
+    (first + 1..)
+        .zip(&pieces[first..])
+        .map(|(k, (what, work))| format!("piece {k} of {of}: {what}: {work}"))
+        .collect()
+}
+
+impl std::ops::AddAssign for StopsRead {
+    fn add_assign(&mut self, other: StopsRead) {
+        self.reached += other.reached;
+        self.step_limits_hit += other.step_limits_hit;
+    }
+}
+
 /// The texels `ANACONDA_DRAW_PROBE` reads of a texture `width` by
 /// `height`: its centre, then the four points at a quarter and three
 /// quarters of each side, row by row.
@@ -2130,6 +2239,83 @@ mod tests {
         assert_eq!(stops_reached(&[]), 0);
         assert_eq!(stops_reached(&[0, 0, 0]), 0);
         assert_eq!(stops_reached(&[0, 7, 0, 1, 0]), 2);
+    }
+
+    #[test]
+    fn a_failed_lists_last_pieces_are_named_with_what_they_run() {
+        let pieces = [
+            (
+                "description 3",
+                PieceWork::Draw {
+                    vertices: 6,
+                    instances: 2,
+                },
+            ),
+            (
+                "description 4",
+                PieceWork::Mesh {
+                    groups: 130,
+                    passes: 3,
+                },
+            ),
+            (
+                "compute program 5",
+                PieceWork::Dispatch {
+                    groups: 9,
+                    passes: 1,
+                },
+            ),
+        ];
+        assert_eq!(
+            last_piece_lines(&pieces, 2),
+            [
+                "piece 2 of 3: description 4: mesh groups 130 in 3 passes",
+                "piece 3 of 3: compute program 5: groups 9 in 1 passes",
+            ]
+        );
+        let all = last_piece_lines(&pieces, HANG_PIECES_LOGGED);
+        assert_eq!(all.len(), 3);
+        assert_eq!(
+            all[0],
+            "piece 1 of 3: description 3: draw of 6 vertices, 2 instances"
+        );
+        assert!(last_piece_lines(&pieces, 0).is_empty());
+        assert!(last_piece_lines::<&str>(&[], HANG_PIECES_LOGGED).is_empty());
+    }
+
+    #[test]
+    fn each_stage_with_lanes_at_the_step_limit_is_one_hit() {
+        assert_eq!(step_limits_hit(&[], [0, 0, 0]), 0, "no slots");
+        // A dispatch: one stage.
+        assert_eq!(step_limits_hit(&[3, 0, 0], [3, 0, 0]), 1);
+        assert_eq!(step_limits_hit(&[0, 5, 1], [3, 0, 0]), 0, "not slot 0");
+        // A draw: vertex, pixel and geometry; the geometry stage's first
+        // slot is a reason of its own.
+        let draw = [3, 2, 4];
+        assert_eq!(step_limits_hit(&[1, 0, 0, 0, 9, 0, 0, 0, 0], draw), 1);
+        assert_eq!(step_limits_hit(&[1, 0, 0, 0, 9, 0, 0], [3, 2, 0]), 1);
+        assert_eq!(step_limits_hit(&[1, 0, 0, 2, 0, 0, 0, 0, 0], draw), 2);
+        assert_eq!(
+            step_limits_hit(&[0, 0, 0, 0, 0, 7, 0, 0, 0], draw),
+            0,
+            "geometry"
+        );
+        // A pixel stage with no slots points at the geometry's.
+        assert_eq!(step_limits_hit(&[0, 0, 0, 7, 0, 0, 0], [3, 0, 4]), 0);
+        // Counts cut short count what they hold.
+        assert_eq!(step_limits_hit(&[1], draw), 1);
+        let read = StopsRead::of(&[1, 0, 0, 2, 0, 1, 0, 0, 0], draw);
+        assert_eq!(
+            read,
+            StopsRead {
+                reached: 3,
+                step_limits_hit: 2
+            }
+        );
+        let mut total = StopsRead::default();
+        total += read;
+        total += read;
+        assert_eq!((total.reached, total.step_limits_hit), (6, 4));
     }
 
     #[test]

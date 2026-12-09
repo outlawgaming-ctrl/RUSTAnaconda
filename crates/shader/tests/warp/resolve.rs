@@ -554,11 +554,14 @@ impl Title {
     }
 
     /// What replaying `lists` made of them, once the GPU has run them
-    /// (`TitleHeaps::settle`), with the stop reasons they reached.
+    /// (`TitleHeaps::settle`), with the stop reasons they reached and the
+    /// stages at the step limit.
     fn execute_all(&self, lists: &[&Recording]) -> Executed {
         let executed = self.heaps().execute(lists);
+        let settled = self.heaps().settle();
         Executed {
-            stops_reached: executed.stops_reached + self.heaps().settle(),
+            stops_reached: executed.stops_reached + settled.reached,
+            step_limits_hit: executed.step_limits_hit + settled.step_limits_hit,
             ..executed
         }
     }
@@ -1064,6 +1067,7 @@ fn counts_of(program: &[u32], lowered: &Lowered, threads: usize) -> Counts {
         shape_image: lowered.shape_image().0.to_vec(),
         shape_rows: lowered.shape_image().1,
         threads,
+        step_limit: STEP_LIMIT,
         dumped: false,
     })
 }
@@ -1971,6 +1975,7 @@ fn lowered_program(program: &[u32], launch: StageMap, slots: Vec<(u8, u16)>) -> 
         shape_image: lowered.shape_image().0.to_vec(),
         shape_rows: lowered.shape_image().1,
         threads: GROUP_THREADS,
+        step_limit: STEP_LIMIT,
         dumped: false,
     })
 }

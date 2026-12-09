@@ -133,9 +133,9 @@ pub(super) extern "win64" fn execute_command_lists(
 }
 
 /// Slot 31, the console queue's page mappings (docs/shader-draw-form.md
-/// §12.4 step 60): read, checked, logged and counted
-/// (`Hatch::PageMappingNotServed`) in a run, and answered as any
-/// unserved method, since what the range records mean is not known yet.
+/// §12.4 steps 60 and 60b): served in a run, `S_OK` when every batch
+/// was; otherwise (no run, a refusal, or the compare switch) answered as
+/// any unserved method.
 #[allow(clippy::too_many_arguments)]
 pub(super) extern "win64" fn queue_page_mappings(
     this: *const Object,
@@ -149,7 +149,9 @@ pub(super) extern "win64" fn queue_page_mappings(
     s4: usize,
 ) -> u32 {
     let words = [a, b, c, s0, s1, s2, s3, s4];
-    with_run(|run| pages::take(&run.hatches, words));
+    if with_run(|run| pages::take(&run.hatches, words)) == Some(true) {
+        return S_OK;
+    }
     unserved(QUEUE_KIND, pages::QUEUE_PAGE_MAPPINGS, this as usize, words)
 }
 
@@ -234,6 +236,7 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
         executed.dispatches_made,
     );
     list::count(hatches, Hatch::ShaderStopped, executed.stops_reached);
+    list::count(hatches, Hatch::GpuStepLimitHit, executed.step_limits_hit);
     list::count(hatches, Hatch::IndirectFlush, executed.indirect_flushes);
     list::count(
         hatches,
@@ -343,7 +346,7 @@ fn submitted(this: *const Object, words: Words, last_token: u64) -> Option<Vec<&
 /// memory, the earlier executes' signals included, as they did when an
 /// execute blocked to its end (docs/shader-draw-form.md §12.4 step 23).
 fn hand_over(gpu: &dyn GpuMemory, lists: &[&List], hatches: &HatchTally) -> Executed {
-    list::count(hatches, Hatch::ShaderStopped, gpu.finish_work());
+    list::count_stops(hatches, gpu.finish_work());
     let mut locked: Vec<_> = lists.iter().map(|list| list.recording()).collect();
     // shortcut: each copy lands before any of the lists' draws runs, not
     // in order with them; replay it on the host GPU in order (step 3).
@@ -1198,10 +1201,10 @@ mod tests {
             self.held.lock().unwrap().push(action);
         }
 
-        fn finish_work(&self) -> u64 {
+        fn finish_work(&self) -> anaconda_memory::list::resolve::StopsRead {
             let held = std::mem::take(&mut *self.held.lock().unwrap());
             held.into_iter().for_each(|action| action());
-            0
+            anaconda_memory::list::resolve::StopsRead::default()
         }
     }
 
@@ -1342,6 +1345,7 @@ mod tests {
             dispatches_indirect_assumed: 1,
             dispatches_depth_assumed: 2,
             stops_reached: 2,
+            step_limits_hit: 3,
             indirect_flushes: 2,
             indirect_empty: 5,
             mesh_indirect_empty_assumed: 2,
@@ -1369,6 +1373,7 @@ mod tests {
         assert_eq!(hatches.get(Hatch::MeshIndirectAssumed), 1 + 2);
         assert_eq!(hatches.get(Hatch::ComputeLaunchAssumed), 3);
         assert_eq!(hatches.get(Hatch::ShaderStopped), 2);
+        assert_eq!(hatches.get(Hatch::GpuStepLimitHit), 3);
         assert_eq!(hatches.get(Hatch::IndirectFlush), 2);
         assert_eq!(hatches.get(Hatch::ComputeIndirectAssumed), 1 + 3);
         assert_eq!(hatches.get(Hatch::ComputePartialWriter), 4);
@@ -1386,6 +1391,30 @@ mod tests {
             hatches.get(Hatch::DrawDropped),
             1,
             "the refused draw only, not the empty ones"
+        );
+    }
+
+    #[test]
+    fn settled_stops_count_their_reasons_and_their_stages_at_the_step_limit() {
+        use anaconda_memory::list::resolve::{StopsRead, STEP_LIMIT_SLOT};
+        let hatches = HatchTally::default();
+        let stops = StopsRead {
+            reached: 4,
+            step_limits_hit: 2,
+        };
+        list::count_stops(&hatches, stops);
+        assert_eq!(hatches.get(Hatch::ShaderStopped), 4);
+        assert_eq!(hatches.get(Hatch::GpuStepLimitHit), 2);
+        // The host reads the step limit where the shader counts it, in
+        // every stage that runs a program.
+        let limit = "the step limit";
+        assert_eq!(
+            anaconda_shader::draw_stop_names(&[])[STEP_LIMIT_SLOT],
+            limit
+        );
+        assert_eq!(
+            anaconda_shader::mesh_stop_names(&[])[STEP_LIMIT_SLOT],
+            limit
         );
     }
 
