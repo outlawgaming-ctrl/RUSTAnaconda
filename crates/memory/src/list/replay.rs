@@ -704,6 +704,18 @@ pub struct Executed {
     /// their buffer in no held commit (`Hatch::SlotInNoCommitPassedOver`,
     /// docs/shader-draw-form.md §12.4 step 48).
     pub slots_in_no_commit: u64,
+    /// View heap records of made dispatches, over held memory, whose
+    /// buffer was given regions for part of its span or none of it
+    /// (`Hatch::HeapRecordPartlyGiven`, docs/shader-draw-form.md §12.4
+    /// step 52).
+    pub heap_records_partly: u64,
+    /// Regions made dispatches were given for the buffers their heap
+    /// records name (§12.4 step 52).
+    pub heap_record_regions: u64,
+    /// Heap records at a made dispatch's root constants not taken as a
+    /// buffer: no host record there, not read, past the records read, or
+    /// a base in no held commit (§12.4 step 52).
+    pub heap_records_not_given: u64,
     /// The indirect mesh dispatches refused for their count (in
     /// [`Self::draws_refused`] as `MeshIndirect*`), by the pipeline reason
     /// that would refuse them next ([`mesh_pipeline`]): a second view of
@@ -822,6 +834,9 @@ impl Executed {
         self.dispatches_lds_assumed = 0;
         self.stops_reached = 0;
         self.slots_in_no_commit = 0;
+        self.heap_records_partly = 0;
+        self.heap_record_regions = 0;
+        self.heap_records_not_given = 0;
         self
     }
 }
@@ -7265,6 +7280,9 @@ mod tests {
             draws_placeholder: 2,
             stops_reached: 4,
             slots_in_no_commit: 2,
+            heap_records_partly: 1,
+            heap_record_regions: 3,
+            heap_records_not_given: 2,
             ..Executed::default()
         };
         executed.draws_refused.add(Unresolved::State);
@@ -7281,9 +7299,12 @@ mod tests {
                 failed.draws_interpolation_assumed,
                 failed.draws_placeholder,
                 failed.stops_reached,
-                failed.slots_in_no_commit
+                failed.slots_in_no_commit,
+                failed.heap_records_partly,
+                failed.heap_record_regions,
+                failed.heap_records_not_given
             ),
-            (0, 0, 0, 0, 0, 0),
+            (0, 0, 0, 0, 0, 0, 0, 0, 0),
             "nothing counted for work not shown to have run"
         );
         assert_eq!(failed.draws_refused.of(Unresolved::Host), 3);

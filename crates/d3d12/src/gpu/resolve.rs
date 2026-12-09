@@ -103,38 +103,41 @@
 use super::blit::{buffer_desc, committed, committed_on, shader_visible_heap};
 use super::draw::{host_format, ComputeFacts, DrawPipelines};
 use super::replay::{
-    self, Arguments, ComputeArguments, MeshArguments, MeshPass, Pipeline, Resolve,
+    self, Arguments, ComputeArguments, HeapRecordCounts, MeshArguments, MeshPass, Pipeline, Resolve,
 };
 use super::title_memory::{self, SharedHeld};
 use crate::compile_queue::Tier;
+use crate::refused_opens::{RefusedOpens, SKIPPED_TRIES};
 use crate::said::{ArgumentsRefusal, RegionRefusal, Said, SaidOnce, Span, Subject};
 use crate::upload_ring::UploadRing;
 use anaconda_memory::list::barrier::{
     STATE_DEPTH_WRITE, STATE_PIXEL_SHADER_RESOURCE, STATE_RENDER_TARGET, STATE_UNORDERED_ACCESS,
 };
 use anaconda_memory::list::evidence::{
-    heap_record_said, heap_records, record_bytes, BufferSummary, HEAP_RECORD_DWORDS,
+    heap_record_said, heap_records, record_bytes, BufferSummary, HeapIndex, HEAP_RECORDS_READ,
+    HEAP_RECORD_DWORDS,
 };
 use anaconda_memory::list::replay::{
     Barrier, Bindings, ComputeDispatch, Draw, MeshDraw, Unresolved,
 };
 use anaconda_memory::list::resolve::{
-    compute_passes, compute_waves_bytes, dispatch_buffers, dispatch_regions, dispatch_sgprs,
-    dispatch_table_address, draw_work, entry_regions, fetch_assumed_line, fetch_buffer, fetch_view,
-    heap_region, image_address, launch_sgprs, made_line, memory_address, mesh_passes, mesh_work,
+    compute_passes, compute_waves_bytes, covering, dispatch_buffers, dispatch_regions,
+    dispatch_sgprs, dispatch_table_address, draw_work, entry_regions, fetch_assumed_line,
+    fetch_buffer, fetch_view, heap_indexes, heap_record_line, heap_record_regions, heap_region,
+    image_address, launch_sgprs, made_line, memory_address, mesh_passes, mesh_work,
     named_slots_line, named_view_heap, placeholder, probe_line, region_refusal, regions_wanted,
     regions_wanted_line, resource_description, stops_reached, straddling_line, table_address,
     table_shadowed, target_refusal, vertex_line, wanted_addresses, wants_wider, waves_bytes,
-    with_non_buffer_slots, without_unheld, DescriptorRefusal, DrawFacts, GivenRegion, OpenedFor,
-    ProbedImage, RegionsRefusal, SlotBuffer, WantedFor, COMPUTE_GROUPS_PER_PASS,
-    MESH_GROUPS_PER_PASS,
+    with_non_buffer_slots, without_unheld, DescriptorRefusal, DrawFacts, GivenRegion, HeapBuffer,
+    HeapRecordsGiven, OpenedFor, ProbedImage, RegionsRefusal, SlotBuffer, WalkEnd, WantedFor,
+    COMPUTE_GROUPS_PER_PASS, MESH_GROUPS_PER_PASS,
 };
 use anaconda_memory::list::shader_view::{image_base, sampled};
 use anaconda_memory::list::table::tables_said;
 use anaconda_memory::list::target::{
     Target, TargetKind, TargetView, DSV_TEXTURE2D, DSV_TEXTURE2DARRAY, RTV_TEXTURE2D,
 };
-use anaconda_memory::list::view::DESCRIPTOR_BYTES;
+use anaconda_memory::list::view::{BufferView, DESCRIPTOR_BYTES};
 use anaconda_memory::list::ViewHeap;
 use anaconda_memory::list::{IndexBuffer, PlanChanged};
 use anaconda_memory::Descriptions;
@@ -146,7 +149,7 @@ use anaconda_shader::{
 use anaconda_texture::Description;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 
@@ -283,6 +286,17 @@ struct Inner {
     /// (`ANACONDA_UNHELD_SLOT_REFUSED`, docs/shader-draw-form.md §12.4
     /// step 48).
     refuse_unheld: bool,
+    /// Whether a compute dispatch is given no region for its heap records'
+    /// buffers (`ANACONDA_HEAP_RECORDS_NOT_GIVEN`, docs/shader-draw-form.md
+    /// §12.4 step 52).
+    no_heap_records: bool,
+    /// The first [`HEAP_READS_TIMED`] made dispatches that read heap
+    /// records: how many, the records read, and the time taken to read
+    /// them and to walk their buffers' spans.
+    heap_reads_timed: (u64, u64, Duration, Duration),
+    /// The held commits a heap record's walk could not open, skipped for
+    /// a while (docs/shader-draw-form.md §12.4 step 52).
+    heap_opens_refused: RefusedOpens,
     /// The textures filled in this execute.
     filled: HashSet<TextureKey>,
     /// Each texture made for a target over title memory, by that
@@ -457,6 +471,9 @@ impl DrawResolver {
                 said: SaidOnce::default(),
                 fill: false,
                 refuse_unheld: false,
+                no_heap_records: false,
+                heap_reads_timed: (0, 0, Duration::ZERO, Duration::ZERO),
+                heap_opens_refused: RefusedOpens::default(),
                 filled: HashSet::new(),
                 by_address: HashMap::new(),
                 written: HashSet::new(),
@@ -493,6 +510,14 @@ impl DrawResolver {
     /// (`ANACONDA_MESH_TIERS`); without this call both are stored as urgent.
     pub fn mesh_tiers(&self) {
         self.draws.lock().unwrap().mesh_tiers();
+    }
+
+    /// Gives a compute dispatch no region for the buffer a view heap
+    /// record at a root constant's index names, as before
+    /// docs/shader-draw-form.md §12.4 step 52
+    /// (`ANACONDA_HEAP_RECORDS_NOT_GIVEN`), to compare against.
+    pub fn give_no_heap_record_regions(&self) {
+        self.inner.lock().unwrap().no_heap_records = true;
     }
 
     /// Probes the first made draw of each of the first `count` descriptions (`ANACONDA_DRAW_PROBE`):
@@ -805,6 +830,99 @@ impl DrawResolver {
             heap_span(heap),
             said.join("; ")
         );
+    }
+
+    /// The buffers the view `heap`'s records at `indexes` name, each read
+    /// once (docs/shader-draw-form.md §12.4 step 52), and each record not
+    /// taken, said only when a line is due. Only a host's record exactly
+    /// is taken: a V# the title wrote there is not, as no record says
+    /// whether a view creation the host did not serve last named it. Read
+    /// unordered with the title: a torn record is not exact, or names a
+    /// buffer the wave does not use. Takes the held lock, so not under
+    /// `inner`.
+    fn heap_buffers(
+        &self,
+        heap: ViewHeap,
+        indexes: &[HeapIndex],
+    ) -> (Vec<HeapBuffer>, Vec<NotTaken>) {
+        let mut buffers = Vec::new();
+        let mut not_taken = Vec::new();
+        for &index in indexes {
+            let at = heap.start + u64::from(index.record) * DESCRIPTOR_BYTES as u64;
+            let dwords = match self.title_dwords::<HEAP_RECORD_DWORDS>(at) {
+                Ok((_, dwords)) => dwords,
+                Err(why) => {
+                    not_taken.push(NotTaken::NotRead(index.record, why));
+                    continue;
+                }
+            };
+            let mut bytes = [0u8; DESCRIPTOR_BYTES];
+            for (to, dword) in bytes.chunks_exact_mut(4).zip(dwords) {
+                to.copy_from_slice(&dword.to_le_bytes());
+            }
+            match BufferView::from_descriptor(&bytes) {
+                Some(view) => buffers.push(HeapBuffer { index, view }),
+                None => not_taken.push(NotTaken::NoHostRecord(index, dwords)),
+            }
+        }
+        (buffers, not_taken)
+    }
+
+    /// [`DrawResolver::writable_region`] for a heap record's walk
+    /// (docs/shader-draw-form.md §12.4 step 52): a held commit that could
+    /// not be given is skipped for a while ([`RefusedOpens`]), as each try
+    /// checks every page of its allocation, and why is said once a
+    /// commit. Takes the held lock, then `inner`, never both.
+    fn heap_record_region(&self, at: u64) -> Result<WritableRegion, ()> {
+        let Some(commit) = self.held.lock().unwrap().region_of(at) else {
+            return Err(());
+        };
+        if !self
+            .inner
+            .lock()
+            .unwrap()
+            .heap_opens_refused
+            .try_now(commit)
+        {
+            return Err(());
+        }
+        self.writable_region(at).map_err(|why| {
+            let mut inner = self.inner.lock().unwrap();
+            inner.heap_opens_refused.failed(commit);
+            if inner.said.first_time(Said::HeapRecordCommit(commit.0)) {
+                eprintln!(
+                    "[graphics] resolve: heap record commit {:#x}+{:#x} not given: {why}; skipped for its next {SKIPPED_TRIES} tries",
+                    commit.0, commit.1
+                );
+            }
+        })
+    }
+
+    /// Adds one made dispatch's heap record work, `records` read in
+    /// `read` and their spans walked in `walked`, to the first
+    /// [`HEAP_READS_TIMED`]'s in `timed`, and says their total once they
+    /// are all in.
+    fn time_heap_reads(
+        timed: &mut (u64, u64, Duration, Duration),
+        records: usize,
+        read: Duration,
+        walked: Duration,
+    ) {
+        let (dispatches, records_read, read_total, walk_total) = timed;
+        if *dispatches == HEAP_READS_TIMED {
+            return;
+        }
+        *dispatches += 1;
+        *records_read += records as u64;
+        *read_total += read;
+        *walk_total += walked;
+        if *dispatches == HEAP_READS_TIMED {
+            eprintln!(
+                "[graphics] resolve: heap records: {HEAP_READS_TIMED} made dispatches read {records_read} records in {} us and walked their spans in {} us",
+                read_total.as_micros(),
+                walk_total.as_micros()
+            );
+        }
     }
 
     /// Logs the summary of the buffer of `bytes` at `address`, up to
@@ -1140,6 +1258,29 @@ const READBACK_DWORDS: usize = 8;
 /// The most bytes of such a buffer summarized ([`BufferSummary`]), from
 /// its start: once a program, but a view may span a whole heap.
 const SUMMARY_BYTES_MAX: u64 = 64 << 20;
+/// The made dispatches whose heap record reads and walks are timed, said
+/// once (docs/shader-draw-form.md §12.4 step 52): what they cost.
+const HEAP_READS_TIMED: u64 = 1024;
+
+/// A heap record at a root constant's index not taken as a buffer
+/// (docs/shader-draw-form.md §12.4 step 52), kept unformatted: said only
+/// at a program's first made dispatch that found one.
+enum NotTaken {
+    /// The record at this index was not read, and why.
+    NotRead(u32, String),
+    /// The record's dwords are no host record.
+    NoHostRecord(HeapIndex, [u32; HEAP_RECORD_DWORDS]),
+}
+
+impl NotTaken {
+    /// What the record holds or why it was not read.
+    fn said(&self) -> String {
+        match self {
+            NotTaken::NotRead(record, why) => format!("record {record} not read: {why}"),
+            NotTaken::NoHostRecord(index, dwords) => heap_record_said(index, dwords),
+        }
+    }
+}
 
 impl Inner {
     /// How many host textures were made, or tried, for the title resource
@@ -1526,7 +1667,25 @@ impl Resolve for DrawResolver {
             }
         })?;
         let named_heap = named_view_heap(launch, dispatch);
-        let refuse_unheld = self.inner.lock().unwrap().refuse_unheld;
+        let (refuse_unheld, no_heap_records) = {
+            let inner = self.inner.lock().unwrap();
+            (inner.refuse_unheld, inner.no_heap_records)
+        };
+        // The heap records at the root constants' indexes, read once a
+        // dispatch, before any attempt (docs/shader-draw-form.md §12.4
+        // step 52).
+        let started = Instant::now();
+        let (indexes, past_cap) = match named_heap.filter(|_| !no_heap_records) {
+            Some(_) => heap_indexes(launch, dispatch),
+            None => (Vec::new(), 0),
+        };
+        let (heap_buffers, not_taken) = match named_heap {
+            Some(heap) if !indexes.is_empty() => self.heap_buffers(heap, &indexes),
+            _ => (Vec::new(), Vec::new()),
+        };
+        let heap_read = started.elapsed();
+        // Every attempt's walk, timed with the reads.
+        let heap_walked = std::cell::Cell::new(Duration::ZERO);
         let most = match wide {
             Some(_) => COMPUTE_REGIONS,
             None => COMPUTE_REGIONS_FIRST,
@@ -1590,6 +1749,19 @@ impl Resolve for DrawResolver {
                 let wider = wants_wider(&refusal, most, COMPUTE_REGIONS);
                 Refused::Regions(regions_refusal(refusal), wider)
             })?;
+            // Then the held commits each heap record's buffer runs
+            // through, never refused; each lookup takes the held lock
+            // alone, as each open does.
+            let walking = Instant::now();
+            let given = heap_record_regions(
+                given,
+                &heap_buffers,
+                most,
+                |at| self.held.lock().unwrap().region_of(at).is_some(),
+                |at| self.heap_record_region(at),
+                |r| (r.base, r.len),
+            );
+            heap_walked.set(heap_walked.get() + walking.elapsed());
             Ok((buffers, address, given, passed_over))
         };
         // The slots read as no buffer lift a slot read that holds no buffer
@@ -1638,7 +1810,23 @@ impl Resolve for DrawResolver {
                 Err(why) => return Err(why),
             }
         }
-        let (buffers, address, given, passed_over) = made.map_err(|refused| match refused {
+        // A heap record's buffer past the default entry's regions starts
+        // the wide entry; until it is made the dispatch runs with what
+        // fits, never refused for it (docs/shader-draw-form.md §12.4 step
+        // 52): a second attempt that fails (title memory changed between
+        // them) keeps the first.
+        let wants_more = matches!(&made, Ok((_, _, walk, _)) if walk.wants_more);
+        if wants_more && wide.is_none() {
+            let widened = self.draws.lock().unwrap().widen(program, &facts);
+            if let Ok(pipeline) = widened {
+                wide = Some(pipeline);
+                let again = made_with(COMPUTE_REGIONS);
+                if again.is_ok() {
+                    made = again;
+                }
+            }
+        }
+        let (buffers, address, walk, passed_over) = made.map_err(|refused| match refused {
             Refused::Descriptor(refusal) => {
                 // Keyed on the program, so another slot or value logs no more.
                 let mut inner = self.inner.lock().unwrap();
@@ -1655,6 +1843,16 @@ impl Resolve for DrawResolver {
                 Unresolved::Memory
             }
         })?;
+        // A record given part of its span or none of it, over held memory,
+        // is the hatch; one in no held commit, not taken, or past the
+        // cap is a plain count (docs/shader-draw-form.md §12.4 step 52).
+        let unheld = walk.ended(|end| end == WalkEnd::Unheld);
+        let heap_records = HeapRecordCounts {
+            regions: walk.regions as u64,
+            partly: walk.ended(WalkEnd::partly) as u64,
+            not_given: (not_taken.len() + unheld + past_cap) as u64,
+        };
+        let HeapRecordsGiven { given, ends, .. } = walk;
         let (base, len) = (given[0].region.base, given[0].region.len);
         // A dispatch that fits in three regions runs on the default entry,
         // also once the wide one is made.
@@ -1722,6 +1920,10 @@ impl Resolve for DrawResolver {
                         OpenedFor::Buffer(from) => Some(format!(
                             "region {n} {span} from root table {} slot {}",
                             from.parameter, from.slot
+                        )),
+                        OpenedFor::HeapRecord(index) => Some(format!(
+                            "region {n} {span} from the heap record {} (root constant {}[{}])",
+                            index.record, index.parameter, index.word
                         )),
                     }
                 })
@@ -1802,6 +2004,18 @@ impl Resolve for DrawResolver {
             stop_names: facts.stop_names.clone(),
         });
         let stops = inner.stops.address + stops_at;
+        // Once a program, at its first made dispatch that found a heap
+        // record's buffer: the regions opened for each.
+        let say_heap =
+            !heap_buffers.is_empty() && inner.said.first_time(Said::HeapRecords(program));
+        let heap_opened: Vec<_> = given
+            .iter()
+            .filter(|_| say_heap)
+            .filter_map(|g| match g.opened_for {
+                OpenedFor::HeapRecord(index) => Some((index, (g.region.base, g.region.len))),
+                _ => None,
+            })
+            .collect();
         let mut opened = given.into_iter().map(|g| {
             // SAFETY: live buffers: these clones hold them, and no free
             // closes their heaps while the execute holds the replay lock.
@@ -1815,11 +2029,46 @@ impl Resolve for DrawResolver {
         // step 48).
         let say_unheld =
             !passed_over.is_empty() && inner.said.first_time(Said::UnheldSlots(program));
+        if !indexes.is_empty() {
+            Self::time_heap_reads(
+                &mut inner.heap_reads_timed,
+                indexes.len(),
+                heap_read,
+                heap_walked.get(),
+            );
+        }
         drop(inner);
         if say_unheld {
             eprintln!(
                 "[graphics] resolve: {what}: named slots in no held commit passed over, given no region: {}",
                 unheld_said(&passed_over)
+            );
+        }
+        if say_heap {
+            // At most COVERING_COMMITS_MOST lookups a record, once a
+            // program, under one held lock; said after it.
+            let lines: Vec<_> = {
+                let held = self.held.lock().unwrap();
+                heap_buffers
+                    .iter()
+                    .zip(&ends)
+                    .map(|(b, &ended)| {
+                        let spans: Vec<_> = heap_opened
+                            .iter()
+                            .filter(|(index, _)| *index == b.index)
+                            .map(|&(_, span)| span)
+                            .collect();
+                        let covers =
+                            covering(b.view.address, b.view.bytes(), |at| held.region_of(at));
+                        heap_record_line(b, &spans, ended, covers)
+                    })
+                    .collect()
+            };
+            let not_taken: Vec<_> = not_taken.iter().map(NotTaken::said).collect();
+            eprintln!(
+                "[graphics] resolve: {what}: {}; records not taken [{}]; {past_cap} more indexes past the {HEAP_RECORDS_READ} read",
+                lines.join("; "),
+                not_taken.join("; ")
             );
         }
         Ok(ComputeArguments {
@@ -1832,6 +2081,7 @@ impl Resolve for DrawResolver {
             stops,
             passes,
             slots_passed_over: passed_over.len() as u64,
+            heap_records,
         })
     }
 

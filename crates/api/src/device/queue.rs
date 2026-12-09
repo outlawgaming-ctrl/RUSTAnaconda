@@ -163,7 +163,9 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
 /// program that reads 0 for a scalar dword past its bound
 /// (`ScalarLoadPastBoundZero`), and each made dispatch of a program on an
 /// LDS of the assumed size (`LdsSizeAssumed`), and each named slot a made
-/// dispatch passed over in no held commit (`SlotInNoCommitPassedOver`).
+/// dispatch passed over in no held commit (`SlotInNoCommitPassedOver`),
+/// and each heap record of a made dispatch whose buffer was given regions
+/// for part of its span or none of it (`HeapRecordPartlyGiven`).
 fn count_hatches(hatches: &HatchTally, executed: &Executed) {
     list::count_dropped(hatches, not_made(executed));
     list::count_unapplied(hatches, executed.barriers_refused.total());
@@ -252,6 +254,11 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
         hatches,
         Hatch::SlotInNoCommitPassedOver,
         executed.slots_in_no_commit,
+    );
+    list::count(
+        hatches,
+        Hatch::HeapRecordPartlyGiven,
+        executed.heap_records_partly,
     );
 }
 
@@ -1311,6 +1318,7 @@ mod tests {
             dispatches_past_bound_zero: 1,
             dispatches_lds_assumed: 4,
             slots_in_no_commit: 5,
+            heap_records_partly: 3,
             ..Executed::default()
         };
         executed.draws_refused.add(Unresolved::Memory);
@@ -1334,6 +1342,7 @@ mod tests {
         assert_eq!(hatches.get(Hatch::ScalarLoadPastBoundZero), 1);
         assert_eq!(hatches.get(Hatch::LdsSizeAssumed), 4);
         assert_eq!(hatches.get(Hatch::SlotInNoCommitPassedOver), 5);
+        assert_eq!(hatches.get(Hatch::HeapRecordPartlyGiven), 3);
         assert_eq!(
             hatches.get(Hatch::DrawDropped),
             1,

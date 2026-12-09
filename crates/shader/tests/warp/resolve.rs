@@ -2045,6 +2045,12 @@ fn heap_loads() -> Counts {
 /// dispatches one group; with the table read as the queue reads it at the
 /// execute. Its writes are not known: the heap's records are not read.
 fn heap_load_list(table: u64, heap: ViewHeap) -> Recording {
+    heap_load_list_at(table, heap, HEAP_LOADS_INDEX)
+}
+
+/// As [`heap_load_list`], with root constant 1, the record's index,
+/// `index`.
+fn heap_load_list_at(table: u64, heap: ViewHeap, index: u32) -> Recording {
     let mut r = Recording::new();
     r.push(Command::DescriptorHeaps {
         ids: [Some(1), None],
@@ -2064,7 +2070,7 @@ fn heap_load_list(table: u64, heap: ViewHeap) -> Recording {
         index: 0,
         handle: table,
     });
-    let values = r.copy(&HEAP_LOADS_INDEX.to_le_bytes()).unwrap();
+    let values = r.copy(&index.to_le_bytes()).unwrap();
     r.push(Command::ComputeRootConstants { index: 1, values });
     r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
     let bytes = dwords_at(table, TABLE_READ_BYTES as usize);
@@ -2104,24 +2110,82 @@ fn heap_title<'a>(
         title.host as u64 + STORE_TABLE_AT as u64,
         &[store_record(target.address())],
     );
-    let clear = |heap: &&Allocation| {
-        let low = heap.address() as u32;
-        let offset = u64::from(low.wrapping_sub(title.host as u32));
-        let bytes = ALLOCATION_BYTES as u64;
-        offset >= HOST_BYTES as u64
-            && offset + bytes <= 1 << 32
-            && u64::from(low) + bytes <= 1 << 32
-    };
-    let heap = heaps
-        .iter()
-        .find(clear)
-        .expect("a heap clear of the title's window");
+    let heap = clear_of_title(&title, heaps);
     write_heap_record(heap, title.host as u64 + HEAP_SOURCE_AT as u64);
     let span = ViewHeap {
         start: heap.address(),
         bytes: ALLOCATION_BYTES as u64,
     };
     (title, span, heap)
+}
+
+/// The first of `allocations` whose low half neither lands in `title`'s
+/// window nor crosses 4 GiB: a wave reading it by its low half is served
+/// its own bytes, whatever its high half.
+fn clear_of_title<'a>(title: &Title, allocations: &'a [Allocation]) -> &'a Allocation {
+    allocations
+        .iter()
+        .find(|allocation| clear_of(title, allocation.address(), ALLOCATION_BYTES as u64))
+        .expect("an allocation clear of the title's window")
+}
+
+/// Whether the low half of the `bytes` bytes at `address` neither lands
+/// in `title`'s window nor crosses 4 GiB.
+fn clear_of(title: &Title, address: u64, bytes: u64) -> bool {
+    let low = address as u32;
+    let offset = u64::from(low.wrapping_sub(title.host as u32));
+    offset >= HOST_BYTES as u64 && offset + bytes <= 1 << 32 && u64::from(low) + bytes <= 1 << 32
+}
+
+/// Tries at finding room for adjacent allocations: another thread may
+/// take the room between its release and the allocations.
+const ADJACENT_TRIES: usize = 16;
+
+impl Allocation {
+    /// The allocation of [`ALLOCATION_BYTES`] at `address`, each dword
+    /// `fill`, or `None` when that room is taken.
+    fn at(address: u64, fill: u32) -> Option<Allocation> {
+        // SAFETY: a fresh allocation at a free address, released in `drop`.
+        let host = unsafe {
+            VirtualAlloc(
+                Some(address as *const std::ffi::c_void),
+                ALLOCATION_BYTES,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        (!host.is_null()).then(|| {
+            let allocation = Allocation(host);
+            allocation.fill(fill);
+            allocation
+        })
+    }
+}
+
+/// `count` allocations, each its own, one starting where the one before
+/// ends, their whole span clear of `title`'s window ([`clear_of`]), each
+/// dword `fill`: room is reserved, released, then taken allocation by
+/// allocation.
+fn adjacent_clear_of_title(title: &Title, count: usize, fill: u32) -> Vec<Allocation> {
+    for _ in 0..ADJACENT_TRIES {
+        let bytes = count * ALLOCATION_BYTES;
+        // SAFETY: a reserve released at once; only its address is kept.
+        let room = unsafe { VirtualAlloc(None, bytes, MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!room.is_null());
+        // SAFETY: the reserve just made.
+        unsafe { VirtualFree(room, 0, MEM_RELEASE) }.unwrap();
+        let base = room as u64;
+        if !clear_of(title, base, bytes as u64) {
+            continue;
+        }
+        let made: Vec<_> = (0..count)
+            .map_while(|n| Allocation::at(base + (n * ALLOCATION_BYTES) as u64, fill))
+            .collect();
+        if made.len() == count {
+            return made;
+        }
+    }
+    panic!("no room for {count} adjacent allocations clear of the title's window");
 }
 
 /// What this proves (§12.4 step 43): a dispatch whose launch names the
@@ -2151,10 +2215,13 @@ fn a_dispatch_loads_a_heap_record_at_a_run_time_index_from_the_heaps_region() {
     );
     let table = title.host as u64 + STORE_TABLE_AT as u64;
     let executed = title.execute(&heap_load_list(table, span));
+    // The record is a V# the title wrote, not a host record, so step 52
+    // gives it no region of its own and counts it not taken.
     assert_eq!(
         executed,
         Executed {
             dispatches_made: 1,
+            heap_records_not_given: 1,
             ..Executed::default()
         }
     );
@@ -2188,6 +2255,311 @@ fn a_dispatch_whose_heap_has_no_region_is_refused_as_memory() {
     assert!(dwords_at(target.address(), STORE_BYTES)
         .iter()
         .all(|&d| d == STORE_PATTERN));
+}
+
+/// Where the heap record tests of §12.4 step 52 keep the view heap when
+/// it shares the table's region, and its bytes: past the table and
+/// [`HEAP_SOURCE_AT`], room for the records the tests index.
+const HEAP_IN_TITLE_AT: usize = 0x4000;
+const HEAP_IN_TITLE_BYTES: u64 = 0x800;
+/// A second record index and the dword its buffer holds.
+const OTHER_INDEX: u32 = HEAP_LOADS_INDEX + 1;
+const OTHER_SOURCE: u32 = 0xfeed_5678;
+
+/// Writes `record` at index `index` of the view heap starting at `heap`.
+fn write_heap_record_at(heap: u64, index: u32, record: [u8; DESCRIPTOR_BYTES]) {
+    let at = heap + u64::from(index) * DESCRIPTOR_BYTES as u64;
+    // SAFETY: the record lies in one of the test's allocations, which the
+    // replayer has finished with.
+    unsafe { std::ptr::copy_nonoverlapping(record.as_ptr(), at as *mut u8, record.len()) };
+}
+
+/// The title of [`heap_loads`], its table at [`STORE_TABLE_AT`] naming
+/// `target` in slot 0 and its view heap at [`HEAP_IN_TITLE_AT`], in the
+/// table's region; the title and the heap's span.
+fn heap_in_title(gpu: &Arc<GpuContext>, target: &Allocation) -> (Title, ViewHeap) {
+    let title = Title::of(gpu, heap_loads(), BTreeSet::new(), |dwords| {
+        dwords.fill(UNTOUCHED);
+    });
+    target.commit(title.heaps());
+    write_table(
+        title.host as u64 + STORE_TABLE_AT as u64,
+        &[store_record(target.address())],
+    );
+    let heap = ViewHeap {
+        start: title.host as u64 + HEAP_IN_TITLE_AT as u64,
+        bytes: HEAP_IN_TITLE_BYTES,
+    };
+    (title, heap)
+}
+
+/// What this proves (§12.4 step 52): a dispatch whose heap record, at the
+/// index a root constant gives, is a host record of a buffer in an
+/// allocation of its own that no table slot names, is given that
+/// allocation's commit as a region: the wave loads the dword the record
+/// names and stores it, with no stop, the region counted. With
+/// `give_no_heap_record_regions` (`ANACONDA_HEAP_RECORDS_NOT_GIVEN`) the
+/// same dispatch is made as before step 52, and its wave stops at that
+/// load.
+#[test]
+fn a_dispatch_is_given_the_allocation_its_heap_record_names() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Made first, so freed after the heaps.
+    let target = Allocation::of(STORE_PATTERN);
+    let sources = [Allocation::of(HEAP_SOURCE), Allocation::of(HEAP_SOURCE)];
+    let (title, heap) = heap_in_title(&gpu, &target);
+    let source = clear_of_title(&title, &sources);
+    source.commit(title.heaps());
+    write_heap_record_at(heap.start, HEAP_LOADS_INDEX, store_record(source.address()));
+    let table = title.host as u64 + STORE_TABLE_AT as u64;
+    let executed = title.execute(&heap_load_list(table, heap));
+    assert_eq!(
+        executed,
+        Executed {
+            dispatches_made: 1,
+            heap_record_regions: 1,
+            ..Executed::default()
+        }
+    );
+    assert_eq!(dwords_at(target.address(), STORE_BYTES)[0], HEAP_SOURCE);
+
+    target.fill(STORE_PATTERN);
+    title
+        .heaps()
+        .resolver()
+        .unwrap()
+        .give_no_heap_record_regions();
+    let executed = title.execute(&heap_load_list(table, heap));
+    assert_eq!(executed.dispatches_made, 1, "{executed:?}");
+    assert_eq!(executed.heap_record_regions, 0, "{executed:?}");
+    assert!(executed.stops_reached >= 1, "{executed:?}");
+    assert_ne!(dwords_at(target.address(), STORE_BYTES)[0], HEAP_SOURCE);
+}
+
+/// What this proves (§12.4 step 52): the heap record is read at each
+/// dispatch, so a dispatch whose root constant indexes another record,
+/// over another allocation, loads from its own buffer.
+#[test]
+fn each_dispatch_reads_the_heap_record_its_own_constant_indexes() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Made first, so freed after the heaps.
+    let target = Allocation::of(STORE_PATTERN);
+    let firsts = [Allocation::of(HEAP_SOURCE), Allocation::of(HEAP_SOURCE)];
+    let others = [Allocation::of(OTHER_SOURCE), Allocation::of(OTHER_SOURCE)];
+    let (title, heap) = heap_in_title(&gpu, &target);
+    let table = title.host as u64 + STORE_TABLE_AT as u64;
+    for (index, sources, value) in [
+        (HEAP_LOADS_INDEX, &firsts, HEAP_SOURCE),
+        (OTHER_INDEX, &others, OTHER_SOURCE),
+    ] {
+        let source = clear_of_title(&title, sources);
+        source.commit(title.heaps());
+        write_heap_record_at(heap.start, index, store_record(source.address()));
+        target.fill(STORE_PATTERN);
+        let executed = title.execute(&heap_load_list_at(table, heap, index));
+        assert_eq!(
+            executed,
+            Executed {
+                dispatches_made: 1,
+                heap_record_regions: 1,
+                ..Executed::default()
+            },
+            "record {index}"
+        );
+        assert_eq!(dwords_at(target.address(), STORE_BYTES)[0], value);
+    }
+}
+
+/// What this proves (§12.4 step 52): a free-list link at the index a root
+/// constant gives is no host record: no region is opened for it, it is
+/// counted not taken, and the dispatch is made as before.
+#[test]
+fn a_link_at_a_heap_index_is_not_taken_and_the_dispatch_is_made() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Made first, so freed after the heaps.
+    let target = Allocation::of(STORE_PATTERN);
+    let (title, heap) = heap_in_title(&gpu, &target);
+    let mut link = [0u8; DESCRIPTOR_BYTES];
+    link[0] = 0x63;
+    write_heap_record_at(heap.start, HEAP_LOADS_INDEX, link);
+    let table = title.host as u64 + STORE_TABLE_AT as u64;
+    let executed = title.execute(&heap_load_list(table, heap));
+    assert_eq!(executed.dispatches_made, 1, "{executed:?}");
+    assert_eq!(
+        (
+            executed.heap_record_regions,
+            executed.heap_records_not_given
+        ),
+        (0, 1),
+        "{executed:?}"
+    );
+}
+
+/// What this proves (§12.4 step 52): a heap record whose buffer runs
+/// through two adjacent allocations, each its own commit, is given both,
+/// in order, the default entry's regions full at the second so the
+/// program is widened in line; the third allocation after them, held but
+/// past the record's span, is not given: two regions counted, the record
+/// not partly given.
+#[test]
+fn a_heap_record_through_two_adjacent_allocations_is_given_both() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Made or declared first, so freed after the heaps.
+    let target = Allocation::of(STORE_PATTERN);
+    let run: Vec<Allocation>;
+    let (title, heap) = heap_in_title(&gpu, &target);
+    run = adjacent_clear_of_title(&title, 3, HEAP_SOURCE);
+    for allocation in &run {
+        allocation.commit(title.heaps());
+    }
+    let span_bytes = 2 * ALLOCATION_BYTES as u64;
+    let dwords = (span_bytes / std::mem::size_of::<u32>() as u64) as u32;
+    let desc = unordered_desc(R32_TYPELESS, 0, dwords, 0, UNORDERED_RAW);
+    let record = BufferView::unordered(run[0].address(), span_bytes, &desc)
+        .unwrap()
+        .descriptor();
+    write_heap_record_at(heap.start, HEAP_LOADS_INDEX, record);
+    let table = title.host as u64 + STORE_TABLE_AT as u64;
+    assert_eq!(widened(&title), 0);
+    let executed = title.execute(&heap_load_list(table, heap));
+    assert_eq!(
+        executed,
+        Executed {
+            dispatches_made: 1,
+            heap_record_regions: 2,
+            ..Executed::default()
+        }
+    );
+    assert_eq!(widened(&title), 1);
+    assert_eq!(dwords_at(target.address(), STORE_BYTES)[0], HEAP_SOURCE);
+}
+
+/// Commits the view heap `heap` (spanning `span`) and the first of
+/// `sources` clear of `title`'s window, and writes the heap record at
+/// [`HEAP_LOADS_INDEX`] naming that source: with the table's and slot 0's
+/// buffer's, four regions, one past the default entry's; the source.
+fn four_region_heap_record<'a>(
+    title: &Title,
+    span: ViewHeap,
+    heap: &Allocation,
+    sources: &'a [Allocation],
+) -> &'a Allocation {
+    heap.commit(title.heaps());
+    let source = clear_of_title(title, sources);
+    source.commit(title.heaps());
+    write_heap_record_at(span.start, HEAP_LOADS_INDEX, store_record(source.address()));
+    source
+}
+
+/// What this proves (§12.4 step 52), compiled in line: with the table's,
+/// the heap's and slot 0's buffer's regions filling the default entry, a
+/// heap record's buffer in a fourth allocation widens the program once,
+/// and the dispatch runs on the wide entry: the wave loads the record's
+/// dword with no stop, the record's region counted.
+#[test]
+fn a_heap_record_past_three_regions_widens_the_program() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Made first, so freed after the heaps.
+    let target = Allocation::of(STORE_PATTERN);
+    let heaps = [Allocation::of(0), Allocation::of(0)];
+    let sources = [Allocation::of(HEAP_SOURCE), Allocation::of(HEAP_SOURCE)];
+    let (title, span, heap) = heap_title(&gpu, &target, &heaps);
+    four_region_heap_record(&title, span, heap, &sources);
+    let table = title.host as u64 + STORE_TABLE_AT as u64;
+    assert_eq!(widened(&title), 0);
+    let executed = title.execute(&heap_load_list(table, span));
+    assert_eq!(
+        executed,
+        Executed {
+            dispatches_made: 1,
+            heap_record_regions: 1,
+            ..Executed::default()
+        }
+    );
+    assert_eq!(widened(&title), 1);
+    assert_eq!(dwords_at(target.address(), STORE_BYTES)[0], HEAP_SOURCE);
+}
+
+/// What this proves (§12.4 step 52), compiled aside as the run compiles:
+/// the same dispatch is never refused for its heap record: once its
+/// default entry is made it is made on it with the three regions that
+/// fit, its wave stopping at the record's load, counted partly given,
+/// while the wide entry compiles; once that is made, a later dispatch
+/// loads the record's dword with no stop.
+#[test]
+fn a_heap_record_past_three_regions_runs_on_the_default_entry_until_the_wide_one_is_made() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Made first, so freed after the heaps.
+    let target = Allocation::of(STORE_PATTERN);
+    let heaps = [Allocation::of(0), Allocation::of(0)];
+    let sources = [Allocation::of(HEAP_SOURCE), Allocation::of(HEAP_SOURCE)];
+    let title = Title::of_aside(&gpu, heap_loads(), BTreeSet::new(), |dwords| {
+        dwords.fill(UNTOUCHED);
+    });
+    target.commit(title.heaps());
+    let table = title.host as u64 + STORE_TABLE_AT as u64;
+    write_table(table, &[store_record(target.address())]);
+    let heap = clear_of_title(&title, &heaps);
+    let span = ViewHeap {
+        start: heap.address(),
+        bytes: ALLOCATION_BYTES as u64,
+    };
+    four_region_heap_record(&title, span, heap, &sources);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let replay_until = |done: &dyn Fn(&Executed) -> bool| loop {
+        target.fill(STORE_PATTERN);
+        let executed = title.execute(&heap_load_list(table, span));
+        if done(&executed) || std::time::Instant::now() >= until {
+            break executed;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    // The first made dispatch runs on the default entry and starts the
+    // wide one.
+    let first = replay_until(&|e| e.dispatches_made == 1);
+    assert_eq!(first.dispatches_made, 1, "{first:?}");
+    assert_eq!(
+        first.dispatches_refused.of(Unresolved::PipelineCompiling),
+        0,
+        "{first:?}"
+    );
+    assert_eq!(first.heap_records_partly, 1, "{first:?}");
+    assert!(first.stops_reached >= 1, "{first:?}");
+    assert_eq!(widened(&title), 1);
+    let wide = replay_until(&|e| e.dispatches_made == 1 && e.stops_reached == 0);
+    assert_eq!(
+        wide,
+        Executed {
+            dispatches_made: 1,
+            heap_record_regions: 1,
+            ..Executed::default()
+        }
+    );
+    assert_eq!(dwords_at(target.address(), STORE_BYTES)[0], HEAP_SOURCE);
 }
 
 /// A made-up base above 4 GiB that no test commits: a named slot's buffer

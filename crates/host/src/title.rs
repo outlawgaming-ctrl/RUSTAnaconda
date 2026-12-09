@@ -156,6 +156,10 @@ fn title_gpu(
                 if let Some(resolver) = heaps.resolver().filter(|_| options.mesh_tiers) {
                     resolver.mesh_tiers();
                 }
+                if let Some(resolver) = heaps.resolver().filter(|_| options.heap_records_not_given)
+                {
+                    resolver.give_no_heap_record_regions();
+                }
                 if let Some(resolver) = heaps.resolver().filter(|_| options.draw_probe != 0) {
                     resolver.probe_draws(options.draw_probe);
                 }
