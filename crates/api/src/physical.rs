@@ -34,15 +34,22 @@ struct Section {
     handle: usize,
 }
 
-/// A view mapped into a range: its length and its first page.
+/// A view mapped into a range: its length, its first page and the host
+/// protection it was mapped with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct View {
     len: u64,
     page: u64,
+    host: u32,
 }
 
-/// A physical-page range, the parts of its placeholder not mapped yet,
-/// and its views by address (a one-page view a scatter may unmap).
+/// The base page protections (`PAGE_NOACCESS` to `PAGE_EXECUTE_WRITECOPY`)
+/// in a protection value: what a host view keeps of it.
+const BASE_PROTECTION: u32 = 0xff;
+
+/// A physical-page range, the parts of its placeholder not mapped yet
+/// (each one placeholder; no two touch when the host joins them), and its
+/// views by address.
 struct Range {
     start: u64,
     end: u64,
@@ -163,9 +170,7 @@ extern "win64" fn allocate(_attributes: u64, count: *mut u64, pages: *mut u64) -
 
 /// `XMemMapPhysicalPages(address, count, pages)`: maps the pages, in order,
 /// from `address` in a physical-page range; the address, or null.
-// shortcut: a run of pages is mapped once into a range (only a scatter's
-// one-page slots are unmapped and mapped again), and write-combining is
-// dropped from the view; serve those when a title remaps a run or the
+// shortcut: write-combining is dropped from the view; serve it when the
 // pool's speed is measured.
 extern "win64" fn map(address: *mut c_void, count: u64, pages: *const u64) -> *mut c_void {
     if address.is_null() || pages.is_null() {
@@ -177,41 +182,56 @@ extern "win64" fn map(address: *mut c_void, count: u64, pages: *const u64) -> *m
         return std::ptr::null_mut();
     }
     let pages: Vec<u64> = numbers.iter().map(|n| n / FRAMES_PER_PAGE).collect();
-    let mut guard = physical();
-    let p = &mut *guard;
+    let mut p = physical();
     let mut at = address as u64;
     for (page, n) in runs(&pages) {
-        let Some(section) = p
-            .sections
-            .iter()
-            .find(|s| s.first <= page && page + n <= s.first + s.count)
-        else {
-            return std::ptr::null_mut();
-        };
-        let len = n * PAGE;
-        let Some(range) = p
-            .ranges
-            .iter_mut()
-            .find(|r| r.start <= at && at + len <= r.end)
-        else {
-            return std::ptr::null_mut();
-        };
-        let Some(splits) = carve(&mut range.holes, at, len) else {
-            return std::ptr::null_mut();
-        };
-        let offset = (page - section.first) * PAGE;
-        if !splits.iter().all(|&(a, l)| os::split(a, l))
-            || !os::view(section.handle, at, offset, len, range.protection)
-        {
+        if view_run(&mut p, at, page, n, None).is_err() {
             return std::ptr::null_mut();
         }
-        range.views.insert(at, View { len, page });
-        if super::xmem::gpu_visible(range.protection) {
-            with_run(|r| super::xmem::track(r, at, len));
-        }
-        at += len;
+        at += n * PAGE;
     }
     address
+}
+
+/// Maps the `n` pages from `page` (one section's) at `at`, inside one
+/// physical-page range's holes, as one view with the host protection
+/// `host`, or the range's own when `None`; a GPU-visible range's view is
+/// handed to the run's GPU memory as a held commit. Whether the view gives
+/// the CPU an access the range's protection does not, or why it was not
+/// mapped.
+fn view_run(
+    p: &mut Physical,
+    at: u64,
+    page: u64,
+    n: u64,
+    host: Option<u32>,
+) -> Result<bool, String> {
+    let section = p
+        .sections
+        .iter()
+        .find(|s| s.first <= page && page.checked_add(n).is_some_and(|e| e <= s.first + s.count))
+        .ok_or_else(|| format!("pages {page:#x}+{n:#x} are not one section's"))?;
+    let len = n * PAGE;
+    let range = p
+        .ranges
+        .iter_mut()
+        .find(|r| r.start <= at && at.checked_add(len).is_some_and(|e| e <= r.end))
+        .ok_or_else(|| format!("{at:#x}+{len:#x} is not inside one physical-page range"))?;
+    let splits = carve(&mut range.holes, at, len)
+        .ok_or_else(|| format!("{at:#x}+{len:#x} is not inside one hole"))?;
+    let offset = (page - section.first) * PAGE;
+    let host = host.unwrap_or(range.protection);
+    if !splits.iter().all(|&(a, l)| os::split(a, l)) {
+        return Err(format!("the placeholder at {at:#x} did not split"));
+    }
+    if !os::view(section.handle, at, offset, len, host) {
+        return Err(format!("no view of {len:#x} bytes at {at:#x}"));
+    }
+    range.views.insert(at, View { len, page, host });
+    if super::xmem::gpu_visible(range.protection) {
+        with_run(|r| super::xmem::track(r, at, len));
+    }
+    Ok(host & BASE_PROTECTION != range.protection & BASE_PROTECTION)
 }
 
 /// `XMemMapPhysicalPagesScatter(addresses, count, pages)`: maps page
@@ -280,11 +300,8 @@ pub(crate) fn write_pages(entries: *const u64, offset: u64, data: &[u8]) -> bool
     })
 }
 
-/// Unmaps the one-page view at `at`, its placeholder kept
-/// for the next map; a slot already unmapped is done.
-// shortcut: the freed page's placeholder is not joined to its neighbours,
-// so only one-page maps fit it again, as scatters make; join holes when a
-// run is mapped over unmapped slots.
+/// Unmaps the one-page view at `at` (a scatter's slot); a slot already
+/// unmapped is done.
 fn unmap(at: u64) -> bool {
     let mut p = physical();
     let Some(range) = p.ranges.iter_mut().find(|r| r.start <= at && at < r.end) else {
@@ -296,13 +313,41 @@ fn unmap(at: u64) -> bool {
     if range.views.get(&at).map(|v| v.len) != Some(PAGE) {
         return false;
     }
-    // The view is its own allocation: the GPU lets go of all of it.
-    if !super::xmem::free(at, PAGE, || os::unmap(at)) {
-        return false;
+    unview(range, at).is_some()
+}
+
+/// Unmaps the whole view at `at` in `range` through the run's GPU memory
+/// (the view is its own allocation, so the GPU lets go of all of it), and
+/// joins its placeholder to the holes beside it; the view, or `None` when
+/// there is none or it stays.
+fn unview(range: &mut Range, at: u64) -> Option<View> {
+    let view = *range.views.get(&at)?;
+    if !super::xmem::free(at, view.len, || os::unmap(at)) {
+        return None;
     }
     range.views.remove(&at);
-    range.holes.push((at, at + PAGE));
-    true
+    join(&mut range.holes, (at, at + view.len), os::join);
+    Some(view)
+}
+
+/// The hole `hole` and the holes in `holes` it touches, as one span.
+fn joined(holes: &[(u64, u64)], (start, end): (u64, u64)) -> (u64, u64) {
+    let left = holes.iter().find(|h| h.1 == start).map_or(start, |h| h.0);
+    let right = holes.iter().find(|h| h.0 == end).map_or(end, |h| h.1);
+    (left, right)
+}
+
+/// Adds `hole` to `holes`, joined to the holes it touches when `coalesce`
+/// (the host's join of the placeholders over that span) succeeds: a run
+/// longer than one freed slot then fits where slots were freed one by one.
+fn join(holes: &mut Vec<(u64, u64)>, hole: (u64, u64), coalesce: impl FnOnce(u64, u64) -> bool) {
+    let whole = joined(holes, hole);
+    if whole != hole && coalesce(whole.0, whole.1 - whole.0) {
+        holes.retain(|&(s, e)| e != hole.0 && s != hole.1);
+        holes.push(whole);
+    } else {
+        holes.push(hole);
+    }
 }
 
 /// What the host holds over a range the device registered.
@@ -525,6 +570,11 @@ mod os {
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
+    /// `MEM_COALESCE_PLACEHOLDERS`: with `MEM_RELEASE`, joins side-by-side
+    /// placeholders into one (`windows-sys` keeps it under a feature this
+    /// crate does not need otherwise).
+    const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
+
     /// A page-file section of `bytes`, as a handle value.
     pub(super) fn section(bytes: u64) -> Option<usize> {
         // SAFETY: an unnamed page-file section; the handle lives as long as
@@ -567,7 +617,7 @@ mod os {
                 offset,
                 len as usize,
                 MEM_REPLACE_PLACEHOLDER,
-                protection & 0xff,
+                protection & super::BASE_PROTECTION,
                 std::ptr::null_mut(),
                 0,
             )
@@ -607,6 +657,19 @@ mod os {
         true
     }
 
+    /// Joins the placeholders that make up `[at, at + len)` into one.
+    pub(super) fn join(at: u64, len: u64) -> bool {
+        // SAFETY: placeholders of one range the title reserved, side by
+        // side, with no view among them.
+        unsafe {
+            VirtualFree(
+                at as *mut c_void,
+                len as usize,
+                MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
+            ) != 0
+        }
+    }
+
     /// Unmaps the view at `at`, leaving its placeholder.
     pub(super) fn unmap(at: u64) -> bool {
         // SAFETY: a view mapped here at `at`.
@@ -632,6 +695,9 @@ mod os {
         false
     }
     pub(super) fn view(_: usize, _: u64, _: u64, _: u64, _: u32) -> bool {
+        false
+    }
+    pub(super) fn join(_: u64, _: u64) -> bool {
         false
     }
     pub(super) fn unmap(_: u64) -> bool {
@@ -693,6 +759,52 @@ mod tests {
         assert_eq!(holes, [(0x20_0000, 0x30_0000)]);
     }
 
+    #[test]
+    fn a_freed_hole_is_joined_to_the_holes_it_touches() {
+        let holes = || vec![(0x10_0000, 0x20_0000), (0x40_0000, 0x50_0000)];
+        let joins = |hole| {
+            let mut h = holes();
+            let mut asked = None;
+            join(&mut h, hole, |at, len| {
+                asked = Some((at, len));
+                true
+            });
+            h.sort();
+            (h, asked)
+        };
+        // Neither side: kept alone, no join asked.
+        let (h, asked) = joins((0x28_0000, 0x30_0000));
+        assert_eq!(asked, None);
+        assert_eq!(h[1], (0x28_0000, 0x30_0000));
+        // The left, the right, both.
+        let (h, asked) = joins((0x20_0000, 0x30_0000));
+        assert_eq!(asked, Some((0x10_0000, 0x20_0000)));
+        assert_eq!(h, [(0x10_0000, 0x30_0000), (0x40_0000, 0x50_0000)]);
+        let (h, _) = joins((0x30_0000, 0x40_0000));
+        assert_eq!(h, [(0x10_0000, 0x20_0000), (0x30_0000, 0x50_0000)]);
+        let (h, asked) = joins((0x20_0000, 0x40_0000));
+        assert_eq!(asked, Some((0x10_0000, 0x40_0000)));
+        assert_eq!(h, [(0x10_0000, 0x50_0000)]);
+        // The host refuses the join: the holes stay apart.
+        let mut h = holes();
+        join(&mut h, (0x20_0000, 0x40_0000), |_, _| false);
+        h.sort();
+        assert_eq!(h.len(), 3);
+    }
+
+    #[test]
+    fn a_run_fits_over_slots_freed_one_by_one() {
+        // Two one-page slots freed in turn, between two views.
+        let mut holes = Vec::new();
+        join(&mut holes, (0x10_0000, 0x11_0000), |_, _| true);
+        join(&mut holes, (0x11_0000, 0x12_0000), |_, _| true);
+        assert_eq!(
+            carve(&mut holes, 0x10_0000, 0x2_0000),
+            Some(vec![]),
+            "one hole of two pages"
+        );
+    }
+
     /// A table with one section of pages 1 to 4 and one 4-page range at
     /// `START`: a 2-page view of pages 3 and 4 at its second page, the
     /// rest holes.
@@ -704,6 +816,7 @@ mod tests {
             View {
                 len: 2 * PAGE,
                 page: 3,
+                host: 4,
             },
         );
         Physical {
@@ -988,6 +1101,41 @@ mod tests {
         assert_eq!(map_scatter(mixed.as_ptr(), 2, [page[0]; 2].as_ptr()), 0);
         // SAFETY: the page mapped again in the middle slot.
         unsafe { assert_eq!(*((base + (1 << 16)) as *const u64), 9) };
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_a_run_maps_over_two_slots_unmapped_one_by_one() {
+        // MEM_LARGE_PAGES | MEM_PHYSICAL | MEM_RESERVE: the host's own
+        // placeholder over three pages.
+        let at = super::super::xmem::virtual_alloc_for_test(
+            std::ptr::null_mut(),
+            3 << 16,
+            0x2040_2000,
+            0x23,
+            0x4,
+        );
+        assert!(!at.is_null());
+        let base = at as u64;
+        let mut n = 2;
+        let mut pages = [0u64; 2];
+        assert_eq!(allocate(0x380, &mut n, pages.as_mut_ptr()), 1);
+        let slots = [base, base + PAGE];
+        assert_eq!(map_scatter(slots.as_ptr(), 2, pages.as_ptr()), 1);
+        // SAFETY: two mapped read-write pages.
+        unsafe {
+            *(base as *mut u64) = 5;
+            *((base + PAGE) as *mut u64) = 6;
+        }
+        assert_eq!(map_scatter(slots.as_ptr(), 1, [0].as_ptr()), 1);
+        assert_eq!(map_scatter(slots[1..].as_ptr(), 1, [0].as_ptr()), 1);
+        // One view over both freed slots: their holes were joined.
+        assert_eq!(map(at, 2, pages.as_ptr()), at);
+        // SAFETY: the two pages mapped again, in the same order.
+        unsafe {
+            assert_eq!(*(base as *const u64), 5);
+            assert_eq!(*((base + PAGE) as *const u64), 6);
+        }
     }
 
     #[cfg(windows)]
