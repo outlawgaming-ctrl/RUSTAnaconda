@@ -5727,3 +5727,77 @@ compute, and drawn from what the waves exported.
     reserved buffer over the GPU reserve with tile mappings onto the
     pool's heap (a tile is 64 KiB, as a pool page), so a GPU range is one
     resource whatever pool pages back it, and no host view is needed.
+61. Built, a real GPU step limit and lines that name a hang. Before it
+    every GPU entry was lowered with a step limit of `u32::MAX`, so a
+    runaway loop in a lowered program ran until the driver lost the
+    device, and a lost device's log named no work.
+    (a) The limit. `StepLimits` in `anaconda-shader` gives each kind of
+    entry a named limit, proposed and not measured: a pixel or vertex
+    lane 16,384 steps (one step is one instruction of one lane; taken as
+    a 128-turn loop of a 100-instruction body plus setup), a mesh or
+    compute wave 65,536 (a wave step does the work of up to 64 lanes,
+    and a wave's loop runs to its longest lane's count). The compute
+    limit is kept with the program's entry (`ComputeEntry`,
+    `anaconda_memory::ComputeProgram`, the host's `ComputeFacts`), so
+    its wide entry is lowered with the same. `report` keeps no limit. On
+    the title thread this is the constant change only. The limit is in
+    each entry's text, so every pipeline compiles again once; no on-disk
+    shader cache is keyed by anything but the text.
+    (b) A stopped piece stops launching. A limit alone does not bound a
+    full-screen draw: every covered pixel runs to the limit. The shared
+    `run_unless_limited` reads the piece's step-limit slot before the
+    run: once a lane of the draw or dispatch stopped there, a new
+    invocation is left stopped at the step limit unrun and counted in the
+    same slot. The read races on purpose (a lane that misses it runs to
+    the limit itself). Both draw entries and both compute entries call
+    it; a mesh shader's waves pass has no `stops` buffer, so its waves
+    all run (the pixels it draws have the test). The pinned entry
+    digests moved by this text alone.
+    (c) Counted on the host from the stops it already reads after the
+    fence wait, no new readback or wait: `Hatch::GpuStepLimitHit` once
+    per stage of a made draw or dispatch whose step-limit slot is
+    nonzero. Slot 0 is the step limit in a draw's vertex (or mesh) and
+    pixel buffers and a dispatch's buffer, not in the geometry buffer,
+    which counts its own reasons from slot 0. `Hatch::ShaderStopped`
+    still counts the same stop. `ANACONDA_GPU_STEP_LIMIT`
+    (`Kind::Compare`, deleted in step 5): 1, the default, the built-in
+    limits; 0 no limit and no launch test, as before; any other number
+    that many steps for every kind. A frame is exact only with the hatch
+    at 0.
+    (d) Lines. When a submit or a wait for a list fails, the replayer
+    logs what the list held (the slow-wait line's words, that line
+    unchanged), how long a failed wait ran, and the last 16 draws and
+    dispatches of the list in order, each with its description or
+    compute program and what it runs (a draw's vertices and instances, a
+    mesh draw's or dispatch's groups and passes). The hang watch logs its
+    dump of the last 32 submissions once per timeline whichever path
+    recorded the removal; before, a removal a fence wait saw first got
+    no dump.
+    Proof: compiled for Linux and for a Windows target; unit tested
+    headless with synthetic values (a branch-to-self program through
+    every entry path holding its kind's limit, `u32::MAX` with the switch
+    at 0 and the asked value otherwise, the interpreter stopping it at
+    exactly the limit; the switch's values; each draw and compute entry
+    holding the launch test once and the mesh waves pass none; the
+    stages counted, the geometry buffer's slot 0 not; the hatch counted
+    and zeroed on a host failure; the held line and the slow-wait line
+    byte for byte; the last pieces' lines; the dump due once); each guard
+    seen failing without it. Not run on WARP or in the game: the WARP
+    test of a branch-to-self draw ending with every covered pixel
+    counted is not written, and the replayer's and the watch's new lines
+    are compiled only.
+    Open: a device lost under a second after its submit would be a
+    fault the driver found, not a timeout, which a step limit does not
+    fix; the dump now says how long the hung submission ran. If a run
+    still loses the device with `GpuStepLimitHit` at 0, an honest
+    full-resolution draw (covered pixels times overdraw times honest
+    steps) may pass the timeout by itself; the follow-up then bounds a
+    submission's work (a submit before and after a full-resolution mesh
+    draw, then the draw in scissor bands, each its own submission,
+    counted as list splits). What a run must show: the new lines or no
+    removal; `GpuStepLimitHit` and the step-limit stop lines by
+    description and program, then the same run with a larger
+    `ANACONDA_GPU_STEP_LIMIT` (a count that stays is a runaway, one that
+    falls an honest long program); GPU waits, the longest and the mean,
+    and `anaconda-measure` against the local baseline (the launch test
+    adds one buffer read per invocation).
