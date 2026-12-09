@@ -258,8 +258,8 @@ pub struct PipelineCounts {
     /// Compute entries whose same text was compiled again after its first
     /// job's answer was taken.
     pub compiled_again: u64,
-    /// The graphics pipeline states (with a mesh pipeline's waves) made on
-    /// the replay thread.
+    /// The graphics pipeline states made on the replay thread (a mesh
+    /// pipeline's waves are made on a compile worker, §12.4 step 55).
     pub draw_driver: StageTime,
     /// Each driver create on the calling thread, graphics and waves apart:
     /// the slow ones and the longest (§12.4 step 53).
@@ -313,13 +313,14 @@ impl fmt::Display for CompileCounts {
         match self.pipelines {
             Some(p) => write!(
                 f,
-                "not made {}, compiled again {}, draw driver {}, slow calling-thread \
-                 creates {} (longest {} ms), never queued {} programs {} descriptions, marked urgent {} ({} flagged, {} started by a mark), \
+                "not made {}, compiled again {}, draw driver {}, calling-thread creates {} \
+                 ({} slow, longest {} ms), never queued {} programs {} descriptions, marked urgent {} ({} flagged, {} started by a mark), \
                  wanted mesh pipelines {} (made {}, longest wait {} ms, waiting {}, longest \
                  so far {} ms), widened {}",
                 p.not_made,
                 p.compiled_again,
                 p.draw_driver,
+                p.calling_creates.count,
                 p.calling_creates.slow,
                 p.calling_creates.longest.as_millis(),
                 p.never_queued_programs,
@@ -345,10 +346,13 @@ impl fmt::Display for CompileCounts {
 pub const SLOW_CALLING_CREATE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The driver creates made on the calling thread, not a compile worker:
-/// how many took longer than [`SLOW_CALLING_CREATE`], and the longest.
+/// how many, how many took longer than [`SLOW_CALLING_CREATE`], and the
+/// longest.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CallingCreates {
-    /// Creates longer than [`SLOW_CALLING_CREATE`].
+    /// Creates.
+    pub count: u64,
+    /// Of those, the ones longer than [`SLOW_CALLING_CREATE`].
     pub slow: u64,
     /// The longest create, slow or not.
     pub longest: std::time::Duration,
@@ -357,6 +361,7 @@ pub struct CallingCreates {
 impl CallingCreates {
     /// Counts one create that took `took`.
     pub fn add(&mut self, took: std::time::Duration) {
+        self.count += 1;
         self.longest = self.longest.max(took);
         self.slow += u64::from(took > SLOW_CALLING_CREATE);
     }
@@ -803,6 +808,7 @@ mod tests {
                     compiled_again: 1,
                     draw_driver: stage(8, 300),
                     calling_creates: CallingCreates {
+                        count: 9,
                         slow: 1,
                         longest: std::time::Duration::from_millis(2500),
                     },
@@ -833,8 +839,8 @@ mod tests {
              DXC 2 totalling 9000 ms, longest 9000 ms, driver 2 totalling 100000 ms, \
              longest 100000 ms, idle 5 totalling 7 ms, longest 7 ms, 3 busy (longest \
              60000 ms), not made 4, compiled again 1, draw driver 8 totalling 300 ms, \
-             longest 300 ms, slow calling-thread creates 1 (longest 2500 ms), never queued \
-             17 programs 5 descriptions, marked urgent 9 (7 flagged, \
+             longest 300 ms, calling-thread creates 9 (1 slow, longest 2500 ms), never \
+             queued 17 programs 5 descriptions, marked urgent 9 (7 flagged, \
              6 started by a mark), wanted mesh pipelines 3 (made 2, longest wait 40000 ms, \
              waiting 1, longest so far 9000 ms), widened 2, key bytes compiled 100 made 60 aside 7"
         );
@@ -869,6 +875,7 @@ mod tests {
         assert_eq!(
             creates,
             CallingCreates {
+                count: 3,
                 slow: 1,
                 longest: slow
             }
