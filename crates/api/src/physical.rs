@@ -224,11 +224,26 @@ fn view_run(
         .ok_or_else(|| format!("{at:#x}+{len:#x} is not inside one hole"))?;
     let offset = (page - section.first) * PAGE;
     let host = host.unwrap_or(range.protection);
-    if !splits.iter().all(|&(a, l)| os::split(a, l)) {
-        return Err(format!("the placeholder at {at:#x} did not split"));
-    }
-    if !os::view(section.handle, at, offset, len, host) {
-        return Err(format!("no view of {len:#x} bytes at {at:#x}"));
+    let made = splits.iter().take_while(|&&(a, l)| os::split(a, l)).count();
+    let failed = if made < splits.len() {
+        Some(format!("the placeholder at {at:#x} did not split"))
+    } else if !os::view(section.handle, at, offset, len, host) {
+        Some(format!("no view of {len:#x} bytes at {at:#x}"))
+    } else {
+        None
+    };
+    if let Some(why) = failed {
+        // The span is a hole again, so later maps there are still tried.
+        // With splits planned and none made, the hole carved is the
+        // host's placeholder still whole: joined with no host call.
+        // shortcut: when splits were made and the host refuses to join
+        // them, the holes are kept apart as carved and may not match the
+        // host's placeholders; track each split if a run shows it.
+        let whole = made == 0 && !splits.is_empty();
+        join(&mut range.holes, (at, at + len), |a, l| {
+            whole || os::join(a, l)
+        });
+        return Err(why);
     }
     range.views.insert(at, View { len, page, host });
     if super::xmem::gpu_visible(range.protection) {
@@ -573,10 +588,14 @@ fn pool_run_in(
     one.then_some(page0).ok_or(PoolRefusal::NotOneRun)
 }
 
-/// Whether `[at, at + pages * PAGE)` lies inside one physical-page range.
-fn in_one_range_in(p: &Physical, at: u64, pages: u64) -> bool {
-    let end = pages.checked_mul(PAGE).and_then(|len| at.checked_add(len));
-    end.is_some_and(|end| p.ranges.iter().any(|r| r.start <= at && end <= r.end))
+/// The protection of the one physical-page range `[at, at + pages *
+/// PAGE)` lies inside, or `None` when no one range holds it.
+fn range_protection_in(p: &Physical, at: u64, pages: u64) -> Option<u32> {
+    let end = pages
+        .checked_mul(PAGE)
+        .and_then(|len| at.checked_add(len))?;
+    let range = p.ranges.iter().find(|r| r.start <= at && end <= r.end)?;
+    Some(range.protection)
 }
 
 /// What an unmap of a span did.
@@ -595,27 +614,35 @@ pub(crate) struct Unmapped {
 
 /// Unmaps `pages` pages from `at`, inside one physical-page range: every
 /// view there is unmapped whole and the parts of it outside the span are
-/// mapped again; pages that are holes already are done.
-fn unmap_span_in(p: &mut Physical, at: u64, pages: u64) -> Result<Unmapped, String> {
+/// mapped again; pages that are holes already are done. What was done,
+/// also when a view did not unmap or a part was not mapped again (then
+/// the views after it are not tried), and why it stopped.
+fn unmap_span_in(p: &mut Physical, at: u64, pages: u64) -> (Unmapped, Result<(), String>) {
     if pages == 0 {
-        return Ok(Unmapped::default());
+        return (Unmapped::default(), Ok(()));
     }
     let len = pages.checked_mul(PAGE);
     let end = len.and_then(|len| at.checked_add(len));
-    let i = end
-        .and_then(|end| p.ranges.iter().position(|r| r.start <= at && end <= r.end))
-        .ok_or_else(|| format!("{at:#x}+{pages:#x} pages is not inside one physical-page range"))?;
+    let Some(i) = end.and_then(|end| p.ranges.iter().position(|r| r.start <= at && end <= r.end))
+    else {
+        let why = format!("{at:#x}+{pages:#x} pages is not inside one physical-page range");
+        return (Unmapped::default(), Err(why));
+    };
     let end = end.unwrap_or(at);
     let views = &p.ranges[i].views;
-    let starts: Vec<u64> = views
-        .range(..end)
-        .filter(|&(&s, v)| s + v.len > at)
-        .map(|(&s, _)| s)
+    // Views do not overlap: the one that may begin before `at`, then the
+    // ones that begin inside the span.
+    let before = views.range(..at).next_back();
+    let before = before.filter(|&(&s, v)| s + v.len > at).map(|(&s, _)| s);
+    let starts: Vec<u64> = before
+        .into_iter()
+        .chain(views.range(at..end).map(|(&s, _)| s))
         .collect();
     let mut out = Unmapped::default();
     for start in starts {
-        let view = unview(&mut p.ranges[i], start)
-            .ok_or_else(|| format!("the view at {start:#x} did not unmap"))?;
+        let Some(view) = unview(&mut p.ranges[i], start) else {
+            return (out, Err(format!("the view at {start:#x} did not unmap")));
+        };
         out.views += 1;
         out.pages += overlap(at, end, start, start + view.len) / PAGE;
         for (a, e) in span::trimmed((start, start + view.len), (at, end))
@@ -623,11 +650,14 @@ fn unmap_span_in(p: &mut Physical, at: u64, pages: u64) -> Result<Unmapped, Stri
             .flatten()
         {
             let page = view.page + (a - start) / PAGE;
-            out.widened += u64::from(view_run(p, a, page, (e - a) / PAGE, Some(view.host))?);
+            match view_run(p, a, page, (e - a) / PAGE, Some(view.host)) {
+                Ok(widened) => out.widened += u64::from(widened),
+                Err(why) => return (out, Err(why)),
+            }
             out.remade += 1;
         }
     }
-    Ok(out)
+    (out, Ok(()))
 }
 
 /// The host protection of a view the queue's page mappings make:
@@ -657,9 +687,10 @@ impl Table {
         pool_run_in(&self.0, pool, pool_pages, first, count)
     }
 
-    /// Whether `pages` pages from `at` lie inside one physical-page range.
-    pub(crate) fn in_one_range(&self, at: u64, pages: u64) -> bool {
-        in_one_range_in(&self.0, at, pages)
+    /// The protection of the one physical-page range `pages` pages from
+    /// `at` lie inside, or `None`.
+    pub(crate) fn range_protection(&self, at: u64, pages: u64) -> Option<u32> {
+        range_protection_in(&self.0, at, pages)
     }
 
     /// Maps `pages` pages from `page` at `at` as one read-write view, over
@@ -670,9 +701,28 @@ impl Table {
     }
 
     /// Unmaps `pages` pages from `at` (see [`unmap_span_in`]).
-    pub(crate) fn unmap_span(&mut self, at: u64, pages: u64) -> Result<Unmapped, String> {
+    pub(crate) fn unmap_span(&mut self, at: u64, pages: u64) -> (Unmapped, Result<(), String>) {
         unmap_span_in(&mut self.0, at, pages)
     }
+}
+
+/// Puts a one-page view of page `page` at `at` in the table, as if mapped, so
+/// a test off Windows has a view that does not unmap.
+#[cfg(test)]
+pub(crate) fn insert_view(at: u64, page: u64) {
+    let mut p = physical();
+    let range = p.ranges.iter_mut().find(|r| r.start <= at && at < r.end);
+    let range = range.expect("a range");
+    carve(&mut range.holes, at, PAGE).expect("a hole");
+    let host = range.protection;
+    range.views.insert(
+        at,
+        View {
+            len: PAGE,
+            page,
+            host,
+        },
+    );
 }
 
 pub(crate) const OWN: &[(&str, *const c_void)] = &[
@@ -1069,29 +1119,79 @@ mod tests {
             holes: vec![(START + 4 * PAGE, START + 8 * PAGE)],
             views: BTreeMap::new(),
         });
-        assert!(in_one_range_in(&p, START, 4));
-        assert!(in_one_range_in(&p, START + 4 * PAGE, 4));
-        assert!(!in_one_range_in(&p, START + 3 * PAGE, 2), "across two");
-        assert!(!in_one_range_in(&p, START, 9));
-        assert!(!in_one_range_in(&p, u64::MAX - PAGE, 2), "overflows");
-        let refused = unmap_span_in(&mut p, START + 3 * PAGE, 2);
+        p.ranges[1].protection = 0x2004;
+        assert_eq!(range_protection_in(&p, START, 4), Some(4));
+        assert_eq!(range_protection_in(&p, START + 4 * PAGE, 4), Some(0x2004));
+        assert_eq!(
+            range_protection_in(&p, START + 3 * PAGE, 2),
+            None,
+            "across two"
+        );
+        assert_eq!(range_protection_in(&p, START, 9), None);
+        assert_eq!(
+            range_protection_in(&p, u64::MAX - PAGE, 2),
+            None,
+            "overflows"
+        );
+        let (done, refused) = unmap_span_in(&mut p, START + 3 * PAGE, 2);
+        assert_eq!(done, Unmapped::default());
         assert!(refused.unwrap_err().contains("not inside one"));
     }
 
     #[test]
     fn an_unmap_over_holes_only_is_done() {
         let mut p = table();
-        assert_eq!(unmap_span_in(&mut p, START, 1), Ok(Unmapped::default()));
-        assert_eq!(
-            unmap_span_in(&mut p, START + 3 * PAGE, 1),
-            Ok(Unmapped::default())
-        );
+        let nothing = (Unmapped::default(), Ok(()));
+        assert_eq!(unmap_span_in(&mut p, START, 1), nothing);
+        assert_eq!(unmap_span_in(&mut p, START + 3 * PAGE, 1), nothing);
         // No pages: nothing, not the view around the address.
-        assert_eq!(
-            unmap_span_in(&mut p, START + 2 * PAGE, 0),
-            Ok(Unmapped::default())
-        );
+        assert_eq!(unmap_span_in(&mut p, START + 2 * PAGE, 0), nothing);
         assert_eq!(p.ranges[0].views.len(), 1);
+    }
+
+    #[test]
+    fn an_unmap_finds_the_view_it_starts_in_or_covers_and_stops_where_one_stays() {
+        // Off Windows no view unmaps: the first view the span touches is
+        // the one the unmap stops at, and nothing is counted done.
+        let stopped = |at, pages| {
+            let mut p = table();
+            let (done, why) = unmap_span_in(&mut p, at, pages);
+            assert_eq!(done, Unmapped::default());
+            assert_eq!(p.ranges[0].views.len(), 1, "the view stays");
+            why.unwrap_err()
+        };
+        let at_view = format!("the view at {:#x} did not unmap", START + PAGE);
+        assert_eq!(
+            stopped(START + 2 * PAGE, 1),
+            at_view,
+            "begun before the span"
+        );
+        assert_eq!(stopped(START, 4), at_view, "begun inside the span");
+        assert_eq!(stopped(START + PAGE, 1), at_view, "begun at the span");
+    }
+
+    #[test]
+    fn a_view_that_is_not_made_leaves_its_hole() {
+        // Off Windows the host makes no split and no view.
+        let mut p = table();
+        let holes = |p: &Physical| {
+            let mut h = p.ranges[0].holes.clone();
+            h.sort_unstable();
+            h
+        };
+        let before = holes(&p);
+        let why = view_run(&mut p, START, 1, 1, None).unwrap_err();
+        assert!(why.starts_with("no view"), "{why}");
+        assert_eq!(holes(&p), before, "a hole needing no split");
+        let again = view_run(&mut p, START, 1, 1, None).unwrap_err();
+        assert!(again.starts_with("no view"), "still tried: {again}");
+        // A hole that needs two splits, none made: whole again.
+        p.ranges[0].views.clear();
+        p.ranges[0].holes = vec![(START, START + 4 * PAGE)];
+        let why = view_run(&mut p, START + PAGE, 1, 1, None).unwrap_err();
+        assert!(why.contains("did not split"), "{why}");
+        assert_eq!(holes(&p), [(START, START + 4 * PAGE)]);
+        assert!(p.ranges[0].views.is_empty());
     }
 
     #[test]
@@ -1382,20 +1482,24 @@ mod tests {
         // The same memory at both addresses.
         assert_eq!([0, 1, 2].map(|i| read(gpu + i * PAGE)), [11, 12, 13]);
         // Its middle page unmapped: the rest mapped again, same bytes.
-        let middle = table.unmap_span(gpu + PAGE, 1).unwrap();
+        let middle = table.unmap_span(gpu + PAGE, 1);
         assert_eq!(
             middle,
-            Unmapped {
-                views: 1,
-                pages: 1,
-                remade: 2,
-                widened: 2
-            }
+            (
+                Unmapped {
+                    views: 1,
+                    pages: 1,
+                    remade: 2,
+                    widened: 2
+                },
+                Ok(())
+            )
         );
         assert_eq!([read(gpu), read(gpu + 2 * PAGE)], [11, 13]);
         // All of it unmapped, then mapped again as one longer run over the
         // joined holes.
-        assert_eq!(table.unmap_span(gpu, 4).map(|u| u.views), Ok(2));
+        let (all, made) = table.unmap_span(gpu, 4);
+        assert_eq!((all.views, made), (2, Ok(())));
         assert_eq!(table.map_pages(gpu, first - 1, 4), Ok(true));
         assert_eq!([1, 2, 3].map(|i| read(gpu + i * PAGE)), [11, 12, 13]);
     }

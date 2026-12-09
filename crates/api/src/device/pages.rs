@@ -12,7 +12,8 @@
 //! A mapped run is a view of the pool's own pages at the title GPU
 //! address (`physical::Table`), a held commit as any `XMemMapPhysicalPages`
 //! view of a GPU-visible range; an unmap goes through the run's GPU memory,
-//! which lets the GPU settle first. Each batch is one independent command
+//! which lets the GPU settle first. A batch is served only in a
+//! GPU-visible range and off the pool. Each batch is one independent command
 //! of the title, which does not read the answer, so a batch that fails a
 //! check is skipped, logged and counted (`Hatch::PageMappingNotServed`)
 //! and the others are served.
@@ -20,6 +21,7 @@
 use super::list;
 use super::trace;
 use crate::physical::{self, PoolRefusal, PAGE};
+use crate::xmem;
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::list::{u32_at, u64_at};
 use std::collections::BTreeMap;
@@ -29,23 +31,25 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 /// The queue's page-mapping method.
 pub(super) const QUEUE_PAGE_MAPPINGS: usize = 31;
 
-/// A batch: title GPU address, range count (and a padding dword), and
-/// the pointer to its range records.
+/// A batch: title GPU address, record count (and a padding dword), and
+/// the pointer to its records.
 const BATCH_BYTES: usize = 24;
 const BATCH_ADDRESS_AT: usize = 0;
-const BATCH_RANGE_COUNT_AT: usize = 8;
-const BATCH_RANGES_AT: usize = 16;
+const BATCH_RECORD_COUNT_AT: usize = 8;
+const BATCH_RECORDS_AT: usize = 16;
 
-/// A range record: three dwords whose roles are not known yet.
-const RANGE_BYTES: usize = 12;
-const RANGE_WORDS: usize = RANGE_BYTES / 4;
+/// A record: three dwords, `[kind, first pool page, page count]`
+/// ([`Record`]).
+const RECORD_BYTES: usize = 12;
+const RECORD_WORDS: usize = RECORD_BYTES / 4;
 
-/// The most batches a call, and ranges a batch, that are read. The
+/// The most batches a call, and records a batch, that are read. The
 /// title's list of commands has no bound of its own, so the batch cap
 /// only stops a misread call: a call copies at most 65,536 * 24 bytes of
-/// batches. The record cap is well above any count a logged batch passed.
+/// batches. Each record has at least one page, so a batch with more
+/// records than [`BATCH_PAGES_MAX`] would be refused for its pages anyway.
 const BATCHES_MAX: u32 = 1 << 16;
-const RANGES_MAX: u32 = 256;
+const RECORDS_MAX: u32 = BATCH_PAGES_MAX as u32;
 
 /// A record's kind: map pool pages at the batch's cursor, or unmap pages
 /// there (its pool page word then unused).
@@ -93,26 +97,26 @@ impl Call {
     }
 }
 
-/// One batch: a title GPU address and its range records, or why they
+/// One batch: a title GPU address and its records, or why they
 /// were not read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Batch {
     address: u64,
     count: u32,
     at: u64,
-    ranges: Vec<[u32; RANGE_WORDS]>,
+    records: Vec<[u32; RECORD_WORDS]>,
     refused: Option<Refusal>,
 }
 
 impl Batch {
-    /// The batch in `bytes` (one [`BATCH_BYTES`] record), its ranges not
+    /// The batch in `bytes` (one [`BATCH_BYTES`] entry), its records not
     /// read yet.
     fn from_bytes(bytes: &[u8]) -> Batch {
         Batch {
             address: u64_at(bytes, BATCH_ADDRESS_AT),
-            count: u32_at(bytes, BATCH_RANGE_COUNT_AT),
-            at: u64_at(bytes, BATCH_RANGES_AT),
-            ranges: Vec::new(),
+            count: u32_at(bytes, BATCH_RECORD_COUNT_AT),
+            at: u64_at(bytes, BATCH_RECORDS_AT),
+            records: Vec::new(),
             refused: None,
         }
     }
@@ -126,9 +130,9 @@ pub(super) enum Refusal {
     TooManyBatches,
     BatchesUnreadable,
     AddressUnaligned,
-    NoRanges,
-    TooManyRanges,
-    RangesUnreadable,
+    NoRecords,
+    TooManyRecords,
+    RecordsUnreadable,
     PoolNotRegistered,
     FifthWordNotZero,
     RefusedBySwitch,
@@ -136,6 +140,8 @@ pub(super) enum Refusal {
     NoPages,
     TooManyPages,
     NotInOneRange,
+    NotGpuVisible,
+    OverThePool,
     Pool(PoolRefusal),
     NotMade,
 }
@@ -147,9 +153,9 @@ impl fmt::Display for Refusal {
             Refusal::TooManyBatches => "more batches than are read",
             Refusal::BatchesUnreadable => "the batches are not readable",
             Refusal::AddressUnaligned => "a batch's address is not 64 KiB aligned",
-            Refusal::NoRanges => "a batch has no ranges",
-            Refusal::TooManyRanges => "a batch has more ranges than are read",
-            Refusal::RangesUnreadable => "a batch's ranges are not readable",
+            Refusal::NoRecords => "a batch has no records",
+            Refusal::TooManyRecords => "a batch has more records than are read",
+            Refusal::RecordsUnreadable => "a batch's records are not readable",
             Refusal::PoolNotRegistered => "the pool is not a registered range",
             Refusal::FifthWordNotZero => "the fifth word is not 0",
             Refusal::RefusedBySwitch => "refused by the switch",
@@ -162,6 +168,8 @@ impl fmt::Display for Refusal {
             Refusal::NoPages => "a record has no pages",
             Refusal::TooManyPages => "a batch has more pages than are served",
             Refusal::NotInOneRange => "a batch's span is not inside one physical-page range",
+            Refusal::NotGpuVisible => "a batch's range is not GPU-visible",
+            Refusal::OverThePool => "a batch's span overlaps the pool",
             Refusal::Pool(why) => return why.fmt(f),
             Refusal::NotMade => "a view was not made or unmade",
         })
@@ -182,8 +190,8 @@ fn read(call: &Call) -> Result<Vec<Batch>, Refusal> {
         .ok_or(Refusal::BatchesUnreadable)?;
     let batches = bytes.chunks_exact(BATCH_BYTES).map(Batch::from_bytes);
     let read = |mut batch: Batch| {
-        match ranges(&batch) {
-            Ok(ranges) => batch.ranges = ranges,
+        match read_records(&batch) {
+            Ok(records) => batch.records = records,
             Err(refusal) => batch.refused = Some(refusal),
         }
         batch
@@ -191,21 +199,21 @@ fn read(call: &Call) -> Result<Vec<Batch>, Refusal> {
     Ok(batches.map(read).collect())
 }
 
-/// The range records of `batch`.
-fn ranges(batch: &Batch) -> Result<Vec<[u32; RANGE_WORDS]>, Refusal> {
+/// The records of `batch`.
+fn read_records(batch: &Batch) -> Result<Vec<[u32; RECORD_WORDS]>, Refusal> {
     if batch.address % PAGE != 0 {
         return Err(Refusal::AddressUnaligned);
     }
     if batch.count == 0 {
-        return Err(Refusal::NoRanges);
+        return Err(Refusal::NoRecords);
     }
-    if batch.count > RANGES_MAX {
-        return Err(Refusal::TooManyRanges);
+    if batch.count > RECORDS_MAX {
+        return Err(Refusal::TooManyRecords);
     }
-    let bytes = list::counted(batch.count, RANGES_MAX, RANGE_BYTES, batch.at)
-        .ok_or(Refusal::RangesUnreadable)?;
+    let bytes = list::counted(batch.count, RECORDS_MAX, RECORD_BYTES, batch.at)
+        .ok_or(Refusal::RecordsUnreadable)?;
     let words = |r: &[u8]| [u32_at(r, 0), u32_at(r, 4), u32_at(r, 8)];
-    Ok(bytes.chunks_exact(RANGE_BYTES).map(words).collect())
+    Ok(bytes.chunks_exact(RECORD_BYTES).map(words).collect())
 }
 
 /// The call's batches as read, or why the call is refused whole; a
@@ -227,6 +235,9 @@ fn check(call: &Call, registered: bool) -> Result<Vec<Batch>, Refusal> {
 struct Done {
     views_mapped: u64,
     views_unmapped: u64,
+    /// Views mapped again for the pages of an unmapped view outside the
+    /// span (`Hatch::PageMappingRemade`).
+    remade: u64,
     /// Maps over a span that held views, unmapped first.
     remapped: u64,
     pages_mapped: u64,
@@ -244,7 +255,7 @@ impl Done {
     fn unmapped(&mut self, unmapped: physical::Unmapped) {
         self.views_unmapped += unmapped.views;
         self.pages_unmapped += unmapped.pages;
-        self.views_mapped += unmapped.remade;
+        self.remade += unmapped.remade;
         self.widened += unmapped.widened;
     }
 
@@ -259,22 +270,30 @@ impl Done {
     }
 }
 
+/// Why a call stopped: the view that was not made or unmade, and the
+/// runs not done (that one and the ones after it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Stopped {
+    why: String,
+    runs: u64,
+}
+
 /// Serves `batches` of `call` in `table`: each batch's runs, checked whole
 /// (a refused one keeps its reason and gives none), merged across the
-/// call, then mapped and unmapped in order. What was done, and the view
-/// that failed, with why: the runs after it are not tried, the views
+/// call, then mapped and unmapped in order. What was done, and where it
+/// stopped: the runs after a view that failed are not tried, the views
 /// before it stay.
 fn serve(
     table: &mut physical::Table,
     call: &Call,
     batches: &mut [Batch],
-) -> (Done, Option<String>) {
+) -> (Done, Option<Stopped>) {
     let pool_pages = u64::from(call.pool_pages);
     let mut runs = Vec::new();
     for batch in batches.iter_mut().filter(|b| b.refused.is_none()) {
         let pool_run = |first, count| table.pool_run(call.pool, pool_pages, first, count);
-        let in_range = |at, pages| table.in_one_range(at, pages);
-        match batch_runs(batch.address, &batch.ranges, pool_run, in_range) {
+        let span = |at, pages| span_refusal(table, call, at, pages);
+        match batch_runs(batch.address, &batch.records, pool_run, span) {
             Ok(batch_runs) => runs.extend(batch_runs),
             Err(refusal) => batch.refused = Some(refusal),
         }
@@ -284,26 +303,52 @@ fn serve(
         splits,
         ..Done::default()
     };
-    for run in runs {
+    let count = runs.len() as u64;
+    for (n, run) in (0..).zip(runs) {
         if let Err(why) = apply(table, run, &mut done) {
-            return (done, Some(why));
+            let runs = count - n;
+            return (done, Some(Stopped { why, runs }));
         }
     }
     (done, None)
 }
 
-/// Maps or unmaps `run` in `table`, counted in `done`; a map over views
-/// unmaps them first, as the console's mapping overwrites.
+/// Why `pages` pages from `at` may not be mapped or unmapped by `call`,
+/// or `None`: the span must lie inside one GPU-visible physical-page range
+/// and off the pool, so a misread batch cannot unmap memory the title uses
+/// through the CPU, nor the pool views other batches' runs were read from.
+fn span_refusal(table: &physical::Table, call: &Call, at: u64, pages: u64) -> Option<Refusal> {
+    let Some(protection) = table.range_protection(at, pages) else {
+        return Some(Refusal::NotInOneRange);
+    };
+    if !xmem::gpu_visible(protection) {
+        return Some(Refusal::NotGpuVisible);
+    }
+    // Inside one range: no overflow. The pool is a registered range,
+    // checked when registered.
+    let end = at + pages * PAGE;
+    let pool_end = call.pool + u64::from(call.pool_pages) * PAGE;
+    (at < pool_end && call.pool < end).then_some(Refusal::OverThePool)
+}
+
+/// Maps or unmaps `run` in `table`, counted in `done` also when a view
+/// fails; a map over views unmaps them first, as the console's mapping
+/// overwrites.
 fn apply(table: &mut physical::Table, run: Run, done: &mut Done) -> Result<(), String> {
     match run {
         Run::Map { at, page, pages } => {
-            let over = table.unmap_span(at, pages)?;
+            let (over, made) = table.unmap_span(at, pages);
             done.remapped += u64::from(over.views > 0);
             done.unmapped(over);
+            made?;
             let widened = table.map_pages(at, page, pages)?;
             done.mapped(at, pages, widened);
         }
-        Run::Unmap { at, pages } => done.unmapped(table.unmap_span(at, pages)?),
+        Run::Unmap { at, pages } => {
+            let (unmapped, made) = table.unmap_span(at, pages);
+            done.unmapped(unmapped);
+            made?;
+        }
     }
     Ok(())
 }
@@ -325,10 +370,11 @@ impl Totals {
     fn add(&mut self, batches: &[Batch], done: &Done, refusals: &[Refusal]) -> u64 {
         self.calls += 1;
         self.batches += batches.len() as u64;
-        self.records += batches.iter().map(|b| b.ranges.len() as u64).sum::<u64>();
+        self.records += batches.iter().map(|b| b.records.len() as u64).sum::<u64>();
         let t = &mut self.done;
         t.views_mapped += done.views_mapped;
         t.views_unmapped += done.views_unmapped;
+        t.remade += done.remade;
         t.remapped += done.remapped;
         t.pages_mapped += done.pages_mapped;
         t.pages_unmapped += done.pages_unmapped;
@@ -352,12 +398,13 @@ impl fmt::Display for Totals {
         let d = &self.done;
         write!(
             f,
-            "calls {}, batches {}, records {}, views mapped {}, views unmapped {}, remapped {}, pages mapped now {}, splits {}, mapped ",
+            "calls {}, batches {}, records {}, views mapped {}, views unmapped {}, remade {}, remapped {}, pages mapped now {}, splits {}, mapped ",
             self.calls,
             self.batches,
             self.records,
             d.views_mapped,
             d.views_unmapped,
+            d.remade,
             d.remapped,
             d.pages_mapped.saturating_sub(d.pages_unmapped),
             d.splits,
@@ -385,6 +432,7 @@ static TOTALS: Mutex<Totals> = Mutex::new(Totals {
     done: Done {
         views_mapped: 0,
         views_unmapped: 0,
+        remade: 0,
         remapped: 0,
         pages_mapped: 0,
         pages_unmapped: 0,
@@ -402,18 +450,18 @@ fn outcome(
     refused: Option<Refusal>,
     done: &Done,
     batches: &[Batch],
-    failed: Option<&str>,
+    stopped: Option<&Stopped>,
 ) -> String {
     if let Some(refusal) = refused {
         return format!("refused: {refusal}");
     }
     let skipped = batches.iter().filter(|b| b.refused.is_some()).count();
     let mut out = format!(
-        "views mapped {}, unmapped {}, splits {}, batches refused {skipped}",
-        done.views_mapped, done.views_unmapped, done.splits
+        "views mapped {}, unmapped {}, remade {}, splits {}, batches refused {skipped}",
+        done.views_mapped, done.views_unmapped, done.remade, done.splits
     );
-    if let Some(why) = failed {
-        out.push_str(&format!("; stopped: {why}"));
+    if let Some(Stopped { why, runs }) = stopped {
+        out.push_str(&format!("; stopped, {runs} runs not done: {why}"));
     }
     out
 }
@@ -442,10 +490,10 @@ fn lines(
         let refused = batch
             .refused
             .map_or(String::new(), |r| format!(": refused: {r}"));
-        let first = batch.ranges.first().map_or(String::new(), |w| {
+        let first = batch.records.first().map_or(String::new(), |w| {
             format!(", first [{:#x} {:#x} {:#x}]", w[0], w[1], w[2])
         });
-        let pages: u64 = batch.ranges.iter().map(|w| u64::from(w[2])).sum();
+        let pages: u64 = batch.records.iter().map(|w| u64::from(w[2])).sum();
         out.push(format!(
             "  batch {i}: {:#x}: {}, {} records at {:#x}{first}, {pages} pages{refused}",
             batch.address,
@@ -490,23 +538,16 @@ fn take_as(hatches: &HatchTally, words: Words, switched: bool) -> bool {
         Ok(batches) => (batches, None),
         Err(refusal) => (Vec::new(), Some(refusal)),
     };
-    let (done, failed) = if refused.is_none() {
+    let (done, stopped) = if refused.is_none() {
         serve(&mut physical::lock(), &call, &mut batches)
     } else {
         (Done::default(), None)
     };
     let mut refusals: Vec<Refusal> = refused.into_iter().collect();
     refusals.extend(batches.iter().filter_map(|b| b.refused));
-    refusals.extend(failed.as_ref().map(|_| Refusal::NotMade));
-    for _ in &refusals {
-        hatches.add(Hatch::PageMappingNotServed);
-    }
-    for _ in 0..done.widened {
-        hatches.add(Hatch::PageMappingCpuVisible);
-    }
-    for _ in 0..done.splits {
-        hatches.add(Hatch::PageMappingSplit);
-    }
+    let not_done = stopped.as_ref().map_or(0, |s| s.runs);
+    refusals.extend((0..not_done).map(|_| Refusal::NotMade));
+    count_hatches(hatches, &refusals, &done);
     let (number, logged, totals) = {
         let mut totals = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
         let number = totals.add(&batches, &done, &refusals);
@@ -520,7 +561,7 @@ fn take_as(hatches: &HatchTally, words: Words, switched: bool) -> bool {
     };
     let mut out = Vec::new();
     if logged {
-        let outcome = outcome(refused, &done, &batches, failed.as_deref());
+        let outcome = outcome(refused, &done, &batches, stopped.as_ref());
         out = lines(
             trace::frame(),
             number,
@@ -539,14 +580,30 @@ fn take_as(hatches: &HatchTally, words: Words, switched: bool) -> bool {
     refusals.is_empty()
 }
 
-/// What a range record asks.
+/// Counts in `hatches` what a call skipped or approximated: each of its
+/// `refusals`, and the views `done` made read-write, made again or split.
+fn count_hatches(hatches: &HatchTally, refusals: &[Refusal], done: &Done) {
+    let counts = [
+        (Hatch::PageMappingNotServed, refusals.len() as u64),
+        (Hatch::PageMappingCpuVisible, done.widened),
+        (Hatch::PageMappingRemade, done.remade),
+        (Hatch::PageMappingSplit, done.splits),
+    ];
+    for (hatch, count) in counts {
+        for _ in 0..count {
+            hatches.add(hatch);
+        }
+    }
+}
+
+/// What a record asks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Map,
     Unmap,
 }
 
-/// A range record, `[kind, first pool page, page count]`: map `count`
+/// A record, `[kind, first pool page, page count]`: map `count`
 /// pages of the registered pool from page index `first`, or unmap `count`
 /// pages, at the batch's cursor, which then moves on `count` pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -558,7 +615,7 @@ struct Record {
 
 impl Record {
     /// The record the words make, or why they make none.
-    fn from_words([kind, first, count]: [u32; RANGE_WORDS]) -> Result<Record, Refusal> {
+    fn from_words([kind, first, count]: [u32; RECORD_WORDS]) -> Result<Record, Refusal> {
         let kind = match kind {
             KIND_MAP => Kind::Map,
             KIND_UNMAP => Kind::Unmap,
@@ -582,13 +639,13 @@ enum Run {
 /// A batch's runs, its records in order from `address`, or why the batch
 /// is refused, checked whole before anything is mapped: each record's
 /// kind and count, its pages against [`BATCH_PAGES_MAX`], the span
-/// inside one physical-page range (`in_range(at, pages)`), and each map's
+/// (`span(at, pages)` says why it is refused, if it is), and each map's
 /// pool pages one run (`pool_run(first, count)` gives its first page).
 fn batch_runs(
     address: u64,
-    words: &[[u32; RANGE_WORDS]],
+    words: &[[u32; RECORD_WORDS]],
     pool_run: impl Fn(u64, u64) -> Result<u64, PoolRefusal>,
-    in_range: impl Fn(u64, u64) -> bool,
+    span: impl Fn(u64, u64) -> Option<Refusal>,
 ) -> Result<Vec<Run>, Refusal> {
     let records = words
         .iter()
@@ -598,8 +655,8 @@ fn batch_runs(
     if pages > BATCH_PAGES_MAX {
         return Err(Refusal::TooManyPages);
     }
-    if !in_range(address, pages) {
-        return Err(Refusal::NotInOneRange);
+    if let Some(refusal) = span(address, pages) {
+        return Err(refusal);
     }
     let mut at = address;
     let mut runs = Vec::with_capacity(records.len());
@@ -612,7 +669,7 @@ fn batch_runs(
             }
             Kind::Unmap => Run::Unmap { at, pages },
         });
-        // Inside the range `in_range` checked: no overflow.
+        // Inside the range `span` checked: no overflow.
         at += pages * PAGE;
     }
     Ok(runs)
@@ -664,13 +721,13 @@ mod tests {
     fn batch(address: u64, count: u32, padding: u32, at: u64) -> [u8; BATCH_BYTES] {
         let mut b = [0u8; BATCH_BYTES];
         b[BATCH_ADDRESS_AT..8].copy_from_slice(&address.to_le_bytes());
-        b[BATCH_RANGE_COUNT_AT..12].copy_from_slice(&count.to_le_bytes());
-        b[12..BATCH_RANGES_AT].copy_from_slice(&padding.to_le_bytes());
-        b[BATCH_RANGES_AT..].copy_from_slice(&at.to_le_bytes());
+        b[BATCH_RECORD_COUNT_AT..12].copy_from_slice(&count.to_le_bytes());
+        b[12..BATCH_RECORDS_AT].copy_from_slice(&padding.to_le_bytes());
+        b[BATCH_RECORDS_AT..].copy_from_slice(&at.to_le_bytes());
         b
     }
 
-    /// `n` range records, record `i` holding `[i, i + 1, i + 2]`.
+    /// `n` records, record `i` holding `[i, i + 1, i + 2]`.
     fn records(n: u32) -> Vec<u8> {
         (0..n)
             .flat_map(|i| [i, i + 1, i + 2])
@@ -725,9 +782,9 @@ mod tests {
         let batches = check(&call(2, bytes.as_ptr() as u64), true).unwrap();
         assert_eq!(batches.len(), 2);
         assert_eq!(batches[0].address, GPU);
-        assert_eq!(batches[0].ranges, [[0, 1, 2]]);
+        assert_eq!(batches[0].records, [[0, 1, 2]]);
         assert_eq!(batches[1].count, 3);
-        assert_eq!(batches[1].ranges, [[0, 1, 2], [1, 2, 3], [2, 3, 4]]);
+        assert_eq!(batches[1].records, [[0, 1, 2], [1, 2, 3], [2, 3, 4]]);
         // The first only.
         let batches = check(&call(1, bytes.as_ptr() as u64), true).unwrap();
         assert_eq!(batches.len(), 1);
@@ -764,21 +821,21 @@ mod tests {
         bytes.extend(batch(GPU, 1, 0, one.as_ptr() as u64));
         bytes.extend(batch(GPU + 0x1000, 1, 0, one.as_ptr() as u64));
         bytes.extend(batch(GPU + PAGE, 0, 0, one.as_ptr() as u64));
-        bytes.extend(batch(GPU, RANGES_MAX + 1, 0, one.as_ptr() as u64));
+        bytes.extend(batch(GPU, RECORDS_MAX + 1, 0, one.as_ptr() as u64));
         bytes.extend(batch(GPU, 1, 0, 0));
         let c = call(5, bytes.as_ptr() as u64);
         let batches = check(&c, true).unwrap();
         let refused: Vec<_> = batches.iter().map(|b| b.refused).collect();
         let reasons = [
             Refusal::AddressUnaligned,
-            Refusal::NoRanges,
-            Refusal::TooManyRanges,
-            Refusal::RangesUnreadable,
+            Refusal::NoRecords,
+            Refusal::TooManyRecords,
+            Refusal::RecordsUnreadable,
         ];
         assert_eq!(refused[0], None);
         assert_eq!(refused[1..], reasons.map(Some));
-        assert_eq!(batches[0].ranges, [[0, 1, 2]]);
-        assert!(batches[1].ranges.is_empty());
+        assert_eq!(batches[0].records, [[0, 1, 2]]);
+        assert!(batches[1].records.is_empty());
         let out = lines(1, 1, &c, true, &batches, "served");
         assert!(!out[1].contains("refused"), "{}", out[1]);
         let unaligned = format!(
@@ -789,7 +846,7 @@ mod tests {
         );
         assert_eq!(out[2], unaligned);
         assert!(
-            out[3].ends_with(": refused: a batch has no ranges"),
+            out[3].ends_with(": refused: a batch has no records"),
             "{}",
             out[3]
         );
@@ -797,11 +854,11 @@ mod tests {
 
     #[test]
     fn the_bounds_are_inclusive() {
-        let all = records(RANGES_MAX);
-        let full = batch(GPU, RANGES_MAX, 0, all.as_ptr() as u64);
+        let all = records(RECORDS_MAX);
+        let full = batch(GPU, RECORDS_MAX, 0, all.as_ptr() as u64);
         let batches = check(&call(1, full.as_ptr() as u64), true).unwrap();
         assert_eq!(batches[0].refused, None);
-        assert_eq!(batches[0].ranges.len(), RANGES_MAX as usize);
+        assert_eq!(batches[0].records.len(), RECORDS_MAX as usize);
         let one = records(1);
         let bytes: Vec<u8> = (0..BATCHES_MAX)
             .flat_map(|_| batch(GPU, 1, 0, one.as_ptr() as u64))
@@ -847,7 +904,7 @@ mod tests {
             address: GPU,
             count: 2,
             at: 0,
-            ranges: vec![[0; 3]; 2],
+            records: vec![[0; 3]; 2],
             refused: None,
         };
         let mut done = Done::default();
@@ -871,7 +928,7 @@ mod tests {
         assert_eq!(
             totals.to_string(),
             format!(
-                "calls 3, batches 2, records 4, views mapped 3, views unmapped 1, remapped 1, pages mapped now 2, splits 1, mapped {GPU:#x} to {:#x}, refused {{no batches: 2, a record's kind 0x3 is not 1 or 2: 1}}",
+                "calls 3, batches 2, records 4, views mapped 2, views unmapped 1, remade 1, remapped 1, pages mapped now 2, splits 1, mapped {GPU:#x} to {:#x}, refused {{no batches: 2, a record's kind 0x3 is not 1 or 2: 1}}",
                 GPU + 2 * PAGE
             )
         );
@@ -909,6 +966,92 @@ mod tests {
         assert_eq!(switched.get(Hatch::PageMappingNotServed), 1);
         let defaults = anaconda_switch::Switches::defaults();
         assert!(!defaults.flag(REFUSED_SWITCH), "off by default");
+    }
+
+    #[test]
+    fn each_refusal_and_each_view_made_wide_again_or_split_is_counted() {
+        let hatches = HatchTally::new();
+        let done = Done {
+            widened: 2,
+            remade: 1,
+            splits: 3,
+            ..Done::default()
+        };
+        count_hatches(&hatches, &[Refusal::NoBatches, Refusal::NotMade], &done);
+        let counts = [
+            Hatch::PageMappingNotServed,
+            Hatch::PageMappingCpuVisible,
+            Hatch::PageMappingRemade,
+            Hatch::PageMappingSplit,
+        ]
+        .map(|h| hatches.get(h));
+        assert_eq!(counts, [2, 2, 1, 3]);
+    }
+
+    #[test]
+    fn a_span_is_served_only_in_a_gpu_visible_range_off_the_pool() {
+        // A GPU-visible range whose last two pages are the pool, and a
+        // range the GPU does not see; no other test reserves these.
+        const GPU_RANGE: u64 = 0x47_0000_0000;
+        const CPU_RANGE: u64 = 0x48_0000_0000;
+        for (at, protection) in [(GPU_RANGE, 0x2001), (CPU_RANGE, 0x4)] {
+            let at = at as *mut std::ffi::c_void;
+            assert_eq!(physical::reserve(at, 4 << 16, protection), at);
+        }
+        let c = Call {
+            pool: GPU_RANGE + 2 * PAGE,
+            pool_pages: 2,
+            ..call(1, 0)
+        };
+        let table = physical::lock();
+        let refusal = |at, pages| span_refusal(&table, &c, at, pages);
+        assert_eq!(refusal(GPU_RANGE, 2), None, "up to the pool");
+        assert_eq!(refusal(GPU_RANGE, 3), Some(Refusal::OverThePool));
+        assert_eq!(refusal(GPU_RANGE + 3 * PAGE, 1), Some(Refusal::OverThePool));
+        assert_eq!(refusal(CPU_RANGE, 1), Some(Refusal::NotGpuVisible));
+        assert_eq!(
+            refusal(CPU_RANGE + 4 * PAGE, 1),
+            Some(Refusal::NotInOneRange)
+        );
+    }
+
+    #[test]
+    fn a_view_that_stays_stops_the_call_and_counts_each_run_not_done() {
+        // Off Windows no view unmaps: an unmap over a view stops the call
+        // there; it and the run after it are not done.
+        const POOL: u64 = 0x49_0000_0000;
+        const AT: u64 = 0x4a_0000_0000;
+        physical::register(POOL, 4).unwrap();
+        let at = AT as *mut std::ffi::c_void;
+        assert_eq!(physical::reserve(at, 4 << 16, 0x2001), at);
+        physical::insert_view(AT + PAGE, 1);
+        let unmap = [KIND_UNMAP, 0, 1];
+        let bytes: Vec<u8> = [
+            batch(AT + PAGE, 1, 0, unmap.as_ptr() as u64),
+            batch(AT + 3 * PAGE, 1, 0, unmap.as_ptr() as u64),
+        ]
+        .concat();
+        let c = Call {
+            pool: POOL,
+            ..call(2, bytes.as_ptr() as u64)
+        };
+        let mut batches = check(&c, true).unwrap();
+        let (done, stopped) = serve(&mut physical::lock(), &c, &mut batches);
+        assert_eq!(done, Done::default());
+        let stopped = stopped.unwrap();
+        assert_eq!(stopped.runs, 2);
+        let line = outcome(None, &done, &batches, Some(&stopped));
+        assert!(
+            line.ends_with(&format!(
+                "; stopped, 2 runs not done: the view at {:#x} did not unmap",
+                AT + PAGE
+            )),
+            "{line}"
+        );
+        let words = [2, bytes.as_ptr() as usize, POOL as usize, 4, 0, 0, 0, 0];
+        let hatches = HatchTally::new();
+        assert!(!take_as(&hatches, words, false));
+        assert_eq!(hatches.get(Hatch::PageMappingNotServed), 2);
     }
 
     #[test]
@@ -960,7 +1103,7 @@ mod tests {
     }
 
     /// A record's words.
-    fn rec(kind: u32, first: u32, count: u32) -> [u32; RANGE_WORDS] {
+    fn rec(kind: u32, first: u32, count: u32) -> [u32; RECORD_WORDS] {
         [kind, first, count]
     }
 
@@ -972,10 +1115,10 @@ mod tests {
             _ => Err(PoolRefusal::PastThePool),
         }
     }
-    fn anywhere(_: u64, _: u64) -> bool {
-        true
+    fn anywhere(_: u64, _: u64) -> Option<Refusal> {
+        None
     }
-    fn runs_of(address: u64, words: &[[u32; RANGE_WORDS]]) -> Result<Vec<Run>, Refusal> {
+    fn runs_of(address: u64, words: &[[u32; RECORD_WORDS]]) -> Result<Vec<Run>, Refusal> {
         batch_runs(address, words, pool_run, anywhere)
     }
 
@@ -1011,7 +1154,7 @@ mod tests {
 
     #[test]
     fn a_batch_is_refused_whole_by_its_first_bad_record() {
-        let refused = |words: &[[u32; RANGE_WORDS]]| runs_of(GPU, words).unwrap_err();
+        let refused = |words: &[[u32; RECORD_WORDS]]| runs_of(GPU, words).unwrap_err();
         assert_eq!(
             refused(&[rec(1, 0, 1), rec(0, 0, 1)]),
             Refusal::KindNotKnown(0)
@@ -1036,7 +1179,8 @@ mod tests {
             Refusal::TooManyPages
         );
         // The span outside a range.
-        let nowhere = batch_runs(GPU, &[rec(2, 0, 1)], pool_run, |_, _| false);
+        let nowhere = |_, _| Some(Refusal::NotInOneRange);
+        let nowhere = batch_runs(GPU, &[rec(2, 0, 1)], pool_run, nowhere);
         assert_eq!(nowhere, Err(Refusal::NotInOneRange));
     }
 
