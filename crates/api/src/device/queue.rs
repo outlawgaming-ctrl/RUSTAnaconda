@@ -69,6 +69,7 @@
 //! (first-draw PR K). Not built yet: queue waits that hold work.
 
 use super::list::{self, List, POINTER_BYTES, VALUE_BYTES};
+use super::pages;
 use super::{
     is_kind, trace, unserved, Object, EXECUTE_COMMAND_LISTS, LIST_KIND, QUEUE_KIND, S_OK, TOKENS,
 };
@@ -129,6 +130,27 @@ pub(super) extern "win64" fn execute_command_lists(
         }
         None => unserved(QUEUE_KIND, EXECUTE_COMMAND_LISTS, this as usize, words),
     }
+}
+
+/// Slot 31, the console queue's page mappings (docs/shader-draw-form.md
+/// §12.4 step 60): read, checked, logged and counted
+/// (`Hatch::PageMappingNotServed`) in a run, and answered as any
+/// unserved method, since what the range records mean is not known yet.
+#[allow(clippy::too_many_arguments)]
+pub(super) extern "win64" fn queue_page_mappings(
+    this: *const Object,
+    a: usize,
+    b: usize,
+    c: usize,
+    s0: usize,
+    s1: usize,
+    s2: usize,
+    s3: usize,
+    s4: usize,
+) -> u32 {
+    let words = [a, b, c, s0, s1, s2, s3, s4];
+    with_run(|run| pages::take(&run.hatches, words));
+    unserved(QUEUE_KIND, pages::QUEUE_PAGE_MAPPINGS, this as usize, words)
 }
 
 /// Hands the lists the call submits to the GPU of `run`, when that GPU
@@ -1386,6 +1408,29 @@ mod tests {
         assert_eq!(
             VTABLES[QUEUE_KIND].0[EXECUTE_COMMAND_LISTS],
             execute_command_lists as *const ()
+        );
+    }
+
+    #[test]
+    fn slot_31_takes_the_page_mappings_and_still_answers_not_implemented() {
+        // No run is current in a test: the call is answered as before.
+        let queue = object(QUEUE_KIND) as *const Object;
+        let calls = || super::super::tests::calls(QUEUE_KIND, pages::QUEUE_PAGE_MAPPINGS);
+        let before = calls();
+        assert_eq!(
+            queue_page_mappings(queue, 0, 0, 0, 0, 0, 0, 0, 0),
+            E_NOTIMPL
+        );
+        assert!(calls() > before, "counted as an unserved call");
+        assert_eq!(
+            VTABLES[QUEUE_KIND].0[pages::QUEUE_PAGE_MAPPINGS],
+            queue_page_mappings as *const ()
+        );
+        // The frame end next to it is not taken.
+        assert_eq!(
+            VTABLES[QUEUE_KIND].0[trace::PRESENT_LIKE],
+            super::super::kind_vtable::<QUEUE_KIND>().0[trace::PRESENT_LIKE],
+            "still the plain unserved method"
         );
     }
 }

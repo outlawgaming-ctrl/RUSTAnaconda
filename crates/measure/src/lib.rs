@@ -465,13 +465,19 @@ pub enum Hatch {
     /// barrier record the title makes is applied, so no resource is left
     /// out of step.
     BarrierFromHostState,
+    /// A call of the queue's page mappings (queue slot 31) refused: the
+    /// title GPU ranges it maps are never made on the host, so the GPU
+    /// side does not see them (docs/shader-draw-form.md §12.4 step 60).
+    /// Counted once per call, whatever the reason. Removed when step 60b
+    /// serves every call a run makes.
+    PageMappingNotServed,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 56] = [
+    pub const ALL: [Hatch; 57] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -528,6 +534,7 @@ impl Hatch {
         Hatch::HeapRecordPartlyGiven,
         Hatch::RegionLearnedFromStop,
         Hatch::BarrierFromHostState,
+        Hatch::PageMappingNotServed,
     ];
 
     /// The hatch's position in [`Self::ALL`].

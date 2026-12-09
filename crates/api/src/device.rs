@@ -56,6 +56,7 @@ use std::time::{Duration, Instant};
 
 mod capture;
 mod list;
+mod pages;
 mod queue;
 mod trace;
 mod view;
@@ -1553,7 +1554,9 @@ fn argument_types(desc: [u8; COMMAND_SIGNATURE_DESC_BYTES]) -> Option<Vec<u32>> 
     Some(types.map(|a| anaconda_memory::list::u32_at(a, 0)).collect())
 }
 
-/// The console's physical-page range registration: taken and named.
+/// The console's physical-page range registration: taken, kept for the
+/// queue's page mappings (docs/shader-draw-form.md §12.4 step 60) when
+/// its values make a range, and named with what the host holds there.
 // shortcut: the GPU is not told of the range and `out` is left as the
 // title set it; the translator maps the range for the GPU (step 2).
 extern "win64" fn register_page_range(
@@ -1563,8 +1566,24 @@ extern "win64" fn register_page_range(
     _out: *mut c_void,
 ) -> u32 {
     with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
-    eprintln!("[graphics] physical page range at {address:#x}, {pages:#x} pages, registered");
+    eprintln!(
+        "[graphics] physical page range at {address:#x}, {pages:#x} pages, {}",
+        registration_line(address, pages)
+    );
     S_OK
+}
+
+/// What the registration of `pages` pages at `address` kept, and what the
+/// host holds there: whether its first page is CPU-readable tells a plain
+/// commit from a range with no views.
+fn registration_line(address: u64, pages: u64) -> String {
+    match crate::physical::register(address, pages) {
+        Ok(held) => format!(
+            "registered: {held}, first page CPU-readable: {}",
+            shaders::title_readable(address, crate::physical::PAGE)
+        ),
+        Err(why) => format!("not kept: {why}"),
+    }
 }
 
 /// A texture computer: the object, then the description it was made for.
@@ -2153,6 +2172,7 @@ const fn queue_vtable() -> Vtable {
     v.0[QUEUE_WAIT] = queue_wait as *const ();
     v.0[GET_TIMESTAMP_FREQUENCY] = get_timestamp_frequency as *const ();
     v.0[EXECUTE_COMMAND_LISTS] = queue::execute_command_lists as *const ();
+    v.0[pages::QUEUE_PAGE_MAPPINGS] = queue::queue_page_mappings as *const ();
     v
 }
 
@@ -3064,9 +3084,15 @@ mod tests {
         let range: extern "win64" fn(*const Object, u64, u64, *mut c_void) -> u32 =
             unsafe { std::mem::transmute(slot(device, REGISTER_PAGE_RANGE)) };
         assert_eq!(
-            range(&DEVICE, 0xdd_4780_0000, 0x185c0, std::ptr::null_mut()),
+            range(&DEVICE, 0x70_0000_0000, 8, std::ptr::null_mut()),
             S_OK
         );
+        // A registration that makes no range is still taken, not kept.
+        assert_eq!(
+            range(&DEVICE, 0x70_0000_1000, 8, std::ptr::null_mut()),
+            S_OK
+        );
+        assert!(registration_line(0, 8).starts_with("not kept: "));
     }
 
     #[test]

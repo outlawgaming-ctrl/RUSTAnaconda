@@ -9,13 +9,20 @@
 //! each allocation is a section of the page file: a page number names a
 //! 64 KiB piece of one section, and a mapping maps views of the sections
 //! into the range's placeholder, split to fit.
+//!
+//! Each view is kept by address with its first page, and each range the
+//! device registers (device slot 74) is kept, so the queue's page
+//! mappings (queue slot 31, docs/shader-draw-form.md §12.4 step 60) can
+//! say what lies at an address.
 
 use anaconda_native::with_run;
+use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::fmt;
+use std::sync::{Mutex, MutexGuard};
 
 /// The console's physical page: 64 KiB.
-const PAGE: u64 = 1 << 16;
+pub(crate) const PAGE: u64 = 1 << 16;
 /// A page's number is its first 4 KiB frame's: the title keeps `number >>
 /// 4` and gives back `(number >> 4) << 4` (run 43c), so numbers step by 16.
 const FRAMES_PER_PAGE: u64 = PAGE >> 12;
@@ -27,20 +34,30 @@ struct Section {
     handle: usize,
 }
 
+/// A view mapped into a range: its length and its first page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct View {
+    len: u64,
+    page: u64,
+}
+
 /// A physical-page range, the parts of its placeholder not mapped yet,
-/// and the one-page views a scatter mapped, which a scatter may unmap.
+/// and its views by address (a one-page view a scatter may unmap).
 struct Range {
     start: u64,
     end: u64,
     protection: u32,
     holes: Vec<(u64, u64)>,
-    single: Vec<u64>,
+    views: BTreeMap<u64, View>,
 }
 
 struct Physical {
     next: u64,
     sections: Vec<Section>,
     ranges: Vec<Range>,
+    /// Each range the device registered: (address, pages), once each, at
+    /// most [`POOLS_MAX`].
+    pools: Vec<(u64, u64)>,
 }
 
 /// The process's physical pages and ranges.
@@ -52,7 +69,13 @@ static PHYSICAL: Mutex<Physical> = Mutex::new(Physical {
     next: 1,
     sections: Vec::new(),
     ranges: Vec::new(),
+    pools: Vec::new(),
 });
+
+/// The table, a poisoned lock taken as it stands.
+fn physical() -> MutexGuard<'static, Physical> {
+    PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Runs of consecutive page numbers in `pages`: (first page, count).
 fn runs(pages: &[u64]) -> Vec<(u64, u64)> {
@@ -96,13 +119,13 @@ pub(crate) fn reserve(address: *mut c_void, size: usize, protection: u32) -> *mu
     if start == 0 || size == 0 {
         return std::ptr::null_mut();
     }
-    let mut p = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut p = physical();
     p.ranges.push(Range {
         start,
         end,
         protection,
         holes: vec![(start, end)],
-        single: Vec::new(),
+        views: BTreeMap::new(),
     });
     address
 }
@@ -123,7 +146,7 @@ extern "win64" fn allocate(_attributes: u64, count: *mut u64, pages: *mut u64) -
         unsafe { *count = 0 };
         return 0;
     };
-    let mut p = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut p = physical();
     let first = p.next;
     p.next += n;
     p.sections.push(Section {
@@ -154,7 +177,7 @@ extern "win64" fn map(address: *mut c_void, count: u64, pages: *const u64) -> *m
         return std::ptr::null_mut();
     }
     let pages: Vec<u64> = numbers.iter().map(|n| n / FRAMES_PER_PAGE).collect();
-    let mut guard = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = physical();
     let p = &mut *guard;
     let mut at = address as u64;
     for (page, n) in runs(&pages) {
@@ -182,6 +205,7 @@ extern "win64" fn map(address: *mut c_void, count: u64, pages: *const u64) -> *m
         {
             return std::ptr::null_mut();
         }
+        range.views.insert(at, View { len, page });
         if super::xmem::gpu_visible(range.protection) {
             with_run(|r| super::xmem::track(r, at, len));
         }
@@ -212,14 +236,7 @@ extern "win64" fn map_scatter(addresses: *const u64, count: u64, pages: *const u
         let done = if *page == 0 {
             unmap(at)
         } else {
-            let mapped = !map(at as *mut c_void, 1, page).is_null();
-            if mapped {
-                let mut p = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(r) = p.ranges.iter_mut().find(|r| r.start <= at && at < r.end) {
-                    r.single.push(at);
-                }
-            }
-            mapped
+            !map(at as *mut c_void, 1, page).is_null()
         };
         all &= done;
     }
@@ -246,7 +263,7 @@ fn pieces(offset: u64, len: u64) -> impl Iterator<Item = (u64, u64, std::ops::Ra
 /// page between requests: run 85). `false`, with the pieces before it
 /// written, at a page no allocation holds.
 pub(crate) fn write_pages(entries: *const u64, offset: u64, data: &[u8]) -> bool {
-    let p = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+    let p = physical();
     pieces(offset, data.len() as u64).all(|(i, at, range)| {
         // SAFETY: the title's page-number table, one entry per page the
         // request covers.
@@ -263,29 +280,226 @@ pub(crate) fn write_pages(entries: *const u64, offset: u64, data: &[u8]) -> bool
     })
 }
 
-/// Unmaps the one-page view a scatter mapped at `at`, its placeholder kept
+/// Unmaps the one-page view at `at`, its placeholder kept
 /// for the next map; a slot already unmapped is done.
 // shortcut: the freed page's placeholder is not joined to its neighbours,
 // so only one-page maps fit it again, as scatters make; join holes when a
 // run is mapped over unmapped slots.
 fn unmap(at: u64) -> bool {
-    let mut p = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut p = physical();
     let Some(range) = p.ranges.iter_mut().find(|r| r.start <= at && at < r.end) else {
         return false;
     };
     if range.holes.iter().any(|&(s, e)| s <= at && at < e) {
         return true;
     }
-    let Some(i) = range.single.iter().position(|&s| s == at) else {
+    if range.views.get(&at).map(|v| v.len) != Some(PAGE) {
         return false;
-    };
+    }
     // The view is its own allocation: the GPU lets go of all of it.
     if !super::xmem::free(at, PAGE, || os::unmap(at)) {
         return false;
     }
-    range.single.swap_remove(i);
+    range.views.remove(&at);
     range.holes.push((at, at + PAGE));
     true
+}
+
+/// What the host holds over a range the device registered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Registered {
+    /// The range's pages.
+    pub(crate) pages: u64,
+    /// Its pages inside physical-page ranges.
+    pub(crate) in_ranges: u64,
+    /// Its pages a view maps.
+    pub(crate) mapped: u64,
+}
+
+impl fmt::Display for Registered {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} of {} pages in physical-page ranges, {} mapped",
+            self.in_ranges, self.pages, self.mapped
+        )
+    }
+}
+
+/// The end of `pages` pages from `address`, when the title's values make
+/// a range: not null, 64 KiB aligned, at least one page, inside the
+/// address space.
+fn span(address: u64, pages: u64) -> Result<u64, String> {
+    if address == 0 {
+        return Err("the address is null".into());
+    }
+    if address % PAGE != 0 {
+        return Err(format!("{address:#x} is not 64 KiB aligned"));
+    }
+    if pages == 0 {
+        return Err("no pages".into());
+    }
+    pages
+        .checked_mul(PAGE)
+        .and_then(|bytes| address.checked_add(bytes))
+        .ok_or_else(|| format!("{pages:#x} pages from {address:#x} pass the address space's end"))
+}
+
+/// The bytes `[start, end)` and `[a, b)` share.
+fn overlap(start: u64, end: u64, a: u64, b: u64) -> u64 {
+    end.min(b).saturating_sub(start.max(a))
+}
+
+/// What `p` holds over `[start, end)`.
+fn registered_as(p: &Physical, start: u64, end: u64) -> Registered {
+    let in_ranges = p.ranges.iter().map(|r| overlap(start, end, r.start, r.end));
+    let mapped = p.ranges.iter().flat_map(|r| &r.views);
+    let mapped = mapped.map(|(&at, v)| overlap(start, end, at, at + v.len));
+    Registered {
+        pages: (end - start) / PAGE,
+        in_ranges: in_ranges.sum::<u64>() / PAGE,
+        mapped: mapped.sum::<u64>() / PAGE,
+    }
+}
+
+/// The most registrations kept: the title registers a few ranges, so only
+/// a misread call or a runaway loop meets it, and the linear lookup stays
+/// short.
+const POOLS_MAX: usize = 64;
+
+/// Keeps `pool` in `pools` once; refused, with why, when it is new and
+/// [`POOLS_MAX`] are kept.
+fn keep(pools: &mut Vec<(u64, u64)>, pool: (u64, u64)) -> Result<(), String> {
+    if pools.contains(&pool) {
+        return Ok(());
+    }
+    if pools.len() >= POOLS_MAX {
+        return Err(format!("{POOLS_MAX} ranges are registered already"));
+    }
+    pools.push(pool);
+    Ok(())
+}
+
+/// The device's registration of `pages` pages at `address` (device slot
+/// 74): kept once, and what the host holds there; refused, with why,
+/// when the values make no range or too many are kept.
+pub(crate) fn register(address: u64, pages: u64) -> Result<Registered, String> {
+    let end = span(address, pages)?;
+    let mut p = physical();
+    keep(&mut p.pools, (address, pages))?;
+    Ok(registered_as(&p, address, end))
+}
+
+/// Whether the device registered `pages` pages at `address`.
+pub(crate) fn registered(address: u64, pages: u64) -> bool {
+    physical().pools.contains(&(address, pages))
+}
+
+/// What lies at an address of title memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// In a physical-page range, no view there.
+    Hole {
+        start: u64,
+        end: u64,
+        protection: u32,
+    },
+    /// In a view: the title's number of the page there.
+    View { number: u64 },
+    /// In no physical-page range.
+    NoRange,
+}
+
+impl fmt::Display for Place {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Place::Hole {
+                start,
+                end,
+                protection,
+            } => write!(
+                f,
+                "hole of physical-page range {start:#x}+{:#x}, protection {protection:#x}",
+                end - start
+            ),
+            Place::View { number } => write!(f, "view of page {number:#x}"),
+            Place::NoRange => write!(f, "no physical-page range"),
+        }
+    }
+}
+
+/// What `p` has at `at`.
+fn place_in(p: &Physical, at: u64) -> Place {
+    let Some(r) = p.ranges.iter().find(|r| r.start <= at && at < r.end) else {
+        return Place::NoRange;
+    };
+    match r.views.range(..=at).next_back() {
+        Some((&start, v)) if at - start < v.len => Place::View {
+            number: (v.page + (at - start) / PAGE) * FRAMES_PER_PAGE,
+        },
+        _ => Place::Hole {
+            start: r.start,
+            end: r.end,
+            protection: r.protection,
+        },
+    }
+}
+
+/// What lies at `at`.
+pub(crate) fn place(at: u64) -> Place {
+    place_in(&physical(), at)
+}
+
+/// Whether `number` is the title's number of a page `p` allocated.
+fn page_named_in(p: &Physical, number: u64) -> bool {
+    let page = number / FRAMES_PER_PAGE;
+    number % FRAMES_PER_PAGE == 0
+        && p.sections
+            .iter()
+            .any(|s| s.first <= page && page - s.first < s.count)
+}
+
+/// Whether `number` is the title's number of an allocated page.
+pub(crate) fn page_named(number: u64) -> bool {
+    page_named_in(&physical(), number)
+}
+
+/// Page `index` of a registered range, read as an index into it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PoolPage {
+    /// A view maps it: the title's number of the page there.
+    Mapped(u64),
+    /// Inside the range, no view there.
+    NotMapped,
+    /// At or past the range's end.
+    PastThePool,
+}
+
+impl fmt::Display for PoolPage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PoolPage::Mapped(number) => write!(f, "view of page {number:#x}"),
+            PoolPage::NotMapped => write!(f, "not mapped"),
+            PoolPage::PastThePool => write!(f, "past the pool"),
+        }
+    }
+}
+
+/// Page `index` of the `pages` pages at `pool`, in `p`.
+fn pool_page_in(p: &Physical, pool: u64, pages: u64, index: u64) -> PoolPage {
+    let at = index
+        .checked_mul(PAGE)
+        .and_then(|offset| pool.checked_add(offset));
+    match at.filter(|_| index < pages).map(|at| place_in(p, at)) {
+        None => PoolPage::PastThePool,
+        Some(Place::View { number }) => PoolPage::Mapped(number),
+        Some(_) => PoolPage::NotMapped,
+    }
+}
+
+/// Page `index` of the `pages` pages at `pool`.
+pub(crate) fn pool_page(pool: u64, pages: u64, index: u64) -> PoolPage {
+    pool_page_in(&physical(), pool, pages, index)
 }
 
 pub(crate) const OWN: &[(&str, *const c_void)] = &[
@@ -479,6 +693,153 @@ mod tests {
         assert_eq!(holes, [(0x20_0000, 0x30_0000)]);
     }
 
+    /// A table with one section of pages 1 to 4 and one 4-page range at
+    /// `START`: a 2-page view of pages 3 and 4 at its second page, the
+    /// rest holes.
+    const START: u64 = 0x50_0000_0000;
+    fn table() -> Physical {
+        let mut views = BTreeMap::new();
+        views.insert(
+            START + PAGE,
+            View {
+                len: 2 * PAGE,
+                page: 3,
+            },
+        );
+        Physical {
+            next: 5,
+            sections: vec![Section {
+                first: 1,
+                count: 4,
+                handle: 0,
+            }],
+            ranges: vec![Range {
+                start: START,
+                end: START + 4 * PAGE,
+                protection: 4,
+                holes: vec![(START, START + PAGE), (START + 3 * PAGE, START + 4 * PAGE)],
+                views,
+            }],
+            pools: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_place_is_a_hole_a_view_or_no_range() {
+        let p = table();
+        let hole = Place::Hole {
+            start: START,
+            end: START + 4 * PAGE,
+            protection: 4,
+        };
+        assert_eq!(place_in(&p, START), hole);
+        // Each page of the view, in the title's numbering (16 to a page).
+        assert_eq!(place_in(&p, START + PAGE), Place::View { number: 3 * 16 });
+        assert_eq!(
+            place_in(&p, START + 3 * PAGE - 1),
+            Place::View { number: 4 * 16 }
+        );
+        assert_eq!(place_in(&p, START + 3 * PAGE), hole, "past the view");
+        assert_eq!(place_in(&p, START + 4 * PAGE), Place::NoRange);
+        assert_eq!(place_in(&p, START - 1), Place::NoRange);
+        assert_eq!(
+            hole.to_string(),
+            "hole of physical-page range 0x5000000000+0x40000, protection 0x4"
+        );
+    }
+
+    #[test]
+    fn a_page_is_named_by_its_first_frame_in_a_section() {
+        let p = table();
+        assert!(page_named_in(&p, 16));
+        assert!(page_named_in(&p, 4 * 16));
+        assert!(!page_named_in(&p, 4 * 16 + 1), "inside a page");
+        assert!(!page_named_in(&p, 0), "page 0 is never given");
+        assert!(!page_named_in(&p, 5 * 16), "past the section");
+        assert!(!page_named_in(&p, !15));
+    }
+
+    #[test]
+    fn a_pool_page_is_mapped_unmapped_or_past_the_pool() {
+        let p = table();
+        assert_eq!(pool_page_in(&p, START, 4, 0), PoolPage::NotMapped);
+        assert_eq!(pool_page_in(&p, START, 4, 2), PoolPage::Mapped(4 * 16));
+        assert_eq!(pool_page_in(&p, START, 4, 4), PoolPage::PastThePool);
+        assert_eq!(pool_page_in(&p, START, 2, 2), PoolPage::PastThePool);
+        // An index whose address passes the address space's end.
+        let far = u64::MAX / PAGE + 1;
+        assert_eq!(
+            pool_page_in(&p, START, u64::MAX, far),
+            PoolPage::PastThePool
+        );
+        assert_eq!(
+            pool_page_in(&p, !(PAGE - 1), u64::MAX, 1),
+            PoolPage::PastThePool
+        );
+    }
+
+    #[test]
+    fn a_registered_range_says_what_the_host_holds_over_it() {
+        let p = table();
+        let whole = registered_as(&p, START, START + 4 * PAGE);
+        assert_eq!(
+            whole,
+            Registered {
+                pages: 4,
+                in_ranges: 4,
+                mapped: 2
+            }
+        );
+        // Half over the range, starting on the view's second page.
+        let half = registered_as(&p, START + 2 * PAGE, START + 6 * PAGE);
+        assert_eq!((half.in_ranges, half.mapped), (2, 1));
+        let none = registered_as(&p, 0x10_0000, 0x30_0000);
+        assert_eq!((none.pages, none.in_ranges, none.mapped), (0x20, 0, 0));
+        assert_eq!(
+            whole.to_string(),
+            "4 of 4 pages in physical-page ranges, 2 mapped"
+        );
+    }
+
+    #[test]
+    fn a_registration_that_makes_no_range_is_refused() {
+        assert_eq!(span(0, 1), Err("the address is null".into()));
+        assert!(span(START + 0x1000, 1).unwrap_err().contains("not 64 KiB"));
+        assert_eq!(span(START, 0), Err("no pages".into()));
+        assert!(span(START, u64::MAX / PAGE + 1).is_err(), "bytes overflow");
+        let last = !(PAGE - 1);
+        assert!(span(last, 1).is_err(), "the end overflows");
+        assert_eq!(span(last - PAGE, 1), Ok(last));
+        // A refused one is not kept.
+        assert!(register(0, 1).is_err());
+        assert!(!registered(0, 1));
+    }
+
+    #[test]
+    fn a_registration_is_kept_once() {
+        // An address no other test uses.
+        const POOL: u64 = 0x61_0000_0000;
+        assert!(!registered(POOL, 3));
+        assert_eq!(register(POOL, 3).map(|r| r.pages), Ok(3));
+        assert_eq!(register(POOL, 3).map(|r| r.pages), Ok(3));
+        assert!(registered(POOL, 3));
+        assert!(!registered(POOL, 4), "another size");
+        let kept = physical().pools.iter().filter(|&&r| r == (POOL, 3)).count();
+        assert_eq!(kept, 1);
+    }
+
+    #[test]
+    fn registrations_are_kept_up_to_the_cap() {
+        let mut pools = Vec::new();
+        for i in 0..POOLS_MAX as u64 {
+            assert_eq!(keep(&mut pools, (i * PAGE, 1)), Ok(()));
+        }
+        assert_eq!(keep(&mut pools, (0, 1)), Ok(()), "a kept one again");
+        let refused = keep(&mut pools, (POOLS_MAX as u64 * PAGE, 1));
+        assert_eq!(refused, Err("64 ranges are registered already".into()));
+        assert_eq!(pools.len(), POOLS_MAX);
+    }
+
     #[test]
     fn bad_requests_are_refused() {
         assert!(reserve(std::ptr::null_mut(), 1 << 16, 4).is_null());
@@ -528,6 +889,11 @@ mod tests {
         assert_eq!(map(base, 1, pages[3..].as_ptr()), base);
         let order = [pages[1], pages[2], pages[0]];
         assert_eq!(map(second, 3, order.as_ptr()), second);
+        // Each place names the title's number of the page mapped there.
+        let at = |a: *mut c_void, pages: u64| a as u64 + pages * PAGE + 0x1000;
+        assert_eq!(place(at(base, 0)), Place::View { number: pages[3] });
+        let named = [pages[1], pages[2], pages[0]].map(|number| Place::View { number });
+        assert_eq!([0, 1, 2].map(|i| place(at(second, i))), named);
         // SAFETY: four mapped read-write pages.
         unsafe {
             *(base as *mut u64) = 1;
