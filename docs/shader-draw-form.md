@@ -6154,7 +6154,7 @@ compute, and drawn from what the waves exported.
     `DrawTextRebuilt`, `DrawTextLost` and `ComputeEntryRebuilt` and their
     cost; the objects kept by kind, to choose what to free next; pipeline
     create time no worse than before.
-67. Stages 67.0, 67.0a, 67.1 and 67.8 built, 67.3 begun, the first
+67. Stages 67.0, 67.0a, 67.1, 67.8 and 67.9 built, 67.3 begun, the first
     slices of 67.5 and 67.6 built: what the device and the run say about
     GPU-first memory (design §2.1, §2.5), measured before any home moves,
     the gate and pure half of the queue's tile mappings, card-memory twins
@@ -6618,3 +6618,59 @@ compute, and drawn from what the waves exported.
     What a run must show: at a cap set under the run's known commit, the
     shed line and then the stop line, with its report; no shed or stop at
     0; at a cap above the run's peak, frames equal to the run without it.
+    (67.9) The pool touch census, `ANACONDA_POOL_TOUCH_CENSUS`
+    (`Kind::Debug`, default off; deleted in step 67.12 of the pool plan,
+    or with the plan): the first slice of moving the queue's page pool's
+    GPU copy to card memory, which measures before anything moves (design
+    §2.1, §2.5). It asks no new thing of the driver: no D3D12 call, no
+    protection change, no handler, and `ANACONDA_QUEUE_TILE_MAPPINGS`
+    stays off. On, a `[measure] pool touch:` line follows the sections
+    line at each memory line, sampled after the memory line is read. The
+    physical-page table is copied without waiting (`busy` while held) and
+    let go; then each view is asked which of its 4 KiB pages are in the
+    working set (`anaconda_watch::query_working_set`, the one working-set
+    query, shared now with the shader and title-memory readers), trimmed
+    with `VirtualUnlock` (on memory not locked it takes the pages out of
+    the working set, contents kept, answering `ERROR_NOT_LOCKED`), and
+    asked again. `anaconda_memory::touch` rolls the answers up per 64 KiB
+    pool page, a page touched when any 4 KiB part of it is present through
+    any view, and names each view by its range: the registered pool, a
+    GPU-visible range, or neither (the title's CPU slots). A frame that
+    stayed through the last trim is no touch; a newly mapped page is not
+    cold. The line reads `sample N of V views in T ms (R refused), live
+    X, touched Y (pool range a, CPU slots b, GPU ranges c), host wrote W,
+    present after trim: pool range d, CPU slots e, GPU ranges f, cold for
+    1/2/4/8 lines g/h/i/j; title private commit P in K allocations, the
+    rest of private commit Q`. `host wrote` is the pool pages
+    `physical::write_pages` wrote with no view since the last line;
+    `refused` counts views whose query or trim the OS refused. The last
+    part splits the process's private commit: `crates/api/src/xmem.rs`
+    keeps the addresses `XMemVirtualAlloc` and `XMemAlloc` gave the title
+    (one branch when the census is off), forgets one the title releases,
+    and at the line sums the committed private regions of each live
+    allocation (`VirtualQuery`). The title's C runtime heap is the host's
+    process heap and is in the rest, with the Rust heap, the driver, the
+    compiler and the title's image; the page pool is shared commit, not
+    private.
+    How to read it, over two runs of one scene and length, off then on:
+    off, the frames, memory line and hatch counts are unchanged; on, the
+    run ends, no device is removed and frames are the same, and the
+    sample time and frame-time cost of the soft faults are stated. A cold
+    set at 8 lines that is a large part of `live` means a trim can return
+    real RAM (build 67.10); a small one means the CPU keeps touching the
+    pool (stop). GPU-range bytes still present after the trim mean the
+    driver pins pages under opened heaps (67.11 is needed before any
+    saving); none means views alone can be trimmed. Touches mostly
+    through GPU ranges mean host readers are the cost (move them to the
+    pool view in 67.10). Limits: a read and a write look the same; the
+    trim changes timing and lowers the next memory line's resident
+    figures; a driver that copies through the user address shows as a
+    CPU touch; the first line has no trim before it, so its touches are
+    every present page.
+    Proof: compiled for Linux and for a Windows target; the roll-up
+    (aliases, a 4 KiB touch, cold runs, new and vanished views, frames
+    kept through a trim, no input), the views' kinds, the line's text and
+    the busy table unit tested headless. The Windows test of two views of
+    one section (a write named by its view's kind only, the bytes the same
+    after the trim) and the working-set test are compiled only. Not run
+    on Windows, on hardware or in the game; nothing measured.
