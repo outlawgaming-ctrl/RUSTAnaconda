@@ -504,6 +504,9 @@ pub struct Shared<T> {
     hasher: RandomState,
     /// Jobs started for a text whose earlier job's answer was taken.
     again: u64,
+    /// The slots whose job may still run, in the order
+    /// [`sweep`](Shared::sweep) looks at them, rotating.
+    running: VecDeque<usize>,
 }
 
 /// One job: running, with where its answer comes and its text, or done.
@@ -523,6 +526,7 @@ impl<T: Clone> Shared<T> {
             done: HashSet::new(),
             hasher: RandomState::new(),
             again: 0,
+            running: VecDeque::new(),
         }
     }
 
@@ -545,6 +549,7 @@ impl<T: Clone> Shared<T> {
                     self.again += 1;
                 }
                 self.slots.push(Slot::Waiting(start(text.clone()), text));
+                self.running.push_back(slot);
                 new.insert(slot);
                 (slot, true)
             }
@@ -575,6 +580,29 @@ impl<T: Clone> Shared<T> {
             self.done.insert(self.hasher.hash_one(&text));
         }
         Some(answer)
+    }
+
+    /// Takes the answers of up to `looked_at` jobs that are over, so their
+    /// texts are let go with no later asker (docs/shader-draw-form.md
+    /// §12.4 step 67.13): a program compiled and never dispatched again
+    /// would keep its text for the run. A job still running goes to the
+    /// back; a job whose sender is gone gets `stopped()`. Returns how many
+    /// were taken.
+    pub fn sweep(&mut self, looked_at: usize, stopped: impl Fn() -> T) -> usize {
+        let mut taken = 0;
+        for _ in 0..looked_at.min(self.running.len()) {
+            let Some(slot) = self.running.pop_front() else {
+                break;
+            };
+            if !matches!(self.slots[slot], Slot::Waiting(..)) {
+                continue;
+            }
+            match self.answer(slot, &stopped) {
+                Some(_) => taken += 1,
+                None => self.running.push_back(slot),
+            }
+        }
+        taken
     }
 
     /// The bytes of text held as keys now: those of the jobs running.
@@ -1225,5 +1253,19 @@ mod tests {
         assert_eq!(shared.answer(slot, || 9), Some(9));
         assert_eq!(shared.answer(slot, || unreachable!("kept")), Some(9));
         assert_eq!(shared.text_bytes(), 0);
+    }
+
+    #[test]
+    fn a_sweep_lets_go_of_finished_texts_with_no_asker() {
+        let mut shared = Shared::new();
+        let mut starts = 0;
+        let (a, _, a_sender) = started(&mut shared, "a", &mut starts);
+        let (_, _, _b_sender) = started(&mut shared, "bb", &mut starts);
+        a_sender.unwrap().send(5).unwrap();
+        assert_eq!(shared.sweep(8, || 0), 1, "a is over, bb runs");
+        assert_eq!(shared.text_bytes(), 2);
+        assert_eq!(shared.answer(a, || 0), Some(5), "kept for its asker");
+        assert_eq!(shared.sweep(8, || 0), 0, "bb still runs");
+        assert_eq!(shared.sweep(0, || 0), 0);
     }
 }
