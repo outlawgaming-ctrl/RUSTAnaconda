@@ -6125,8 +6125,9 @@ compute, and drawn from what the waves exported.
     `DrawTextRebuilt`, `DrawTextLost` and `ComputeEntryRebuilt` and their
     cost; the objects kept by kind, to choose what to free next; pipeline
     create time no worse than before.
-67. Stages 67.0 and 67.1 built: what the device and the run say about
-    GPU-first memory (design §2.1, §2.5), measured before any home moves.
+67. Stages 67.0 and 67.1 built, 67.3 begun: what the device and the run
+    say about GPU-first memory (design §2.1, §2.5), measured before any
+    home moves, and the gate and pure half of the queue's tile mappings.
     (67.0) At device creation one `[graphics] device memory` line: GPU
     upload heaps (`D3D12_FEATURE_D3D12_OPTIONS16`, `GPUUploadHeapSupported`;
     "not reported" when the runtime predates the query, the Agility SDK
@@ -6137,9 +6138,9 @@ compute, and drawn from what the waves exported.
     (`IDXGIAdapter3::QueryVideoMemoryInfo`). The memory line of step 66
     gains `VRAM budget` and `VRAM usage` (local). A WARP test, where the
     device has upload heaps, maps a placed buffer in one, writes it on the
-    CPU and checks what the GPU copies out; then maps a reserved buffer's
-    tile onto the same heap and says what it reads, without failing on a
-    refusal. Without support it says so and passes.
+    CPU and checks what the GPU copies out. Without support it says so and
+    passes. (A reserved buffer's tiles on such a heap moved to the 67.3
+    probe.)
     (67.1) `anaconda_memory::sections`: per 2 MiB section, the kinds of
     access the host sees, and the sections counted by class as they
     change. GPU reads where the resolver opens a draw's memory, second
@@ -6181,3 +6182,67 @@ compute, and drawn from what the waves exported.
     on hardware or in the game; nothing measured.
     What a run must show: the device line on the owner's machine; the
     class table after load, to choose stage 67.2 onwards.
+    (67.3, begun) The queue's page mappings (queue slot 31) as tile
+    mappings: each title GPU range a reserved buffer, the pool a heap
+    whose tile n is pool page n, a batch one `UpdateTileMappings` call, an
+    unmap null tiles. Where the pool's CPU side lives, from the title's
+    set-up (step 60b, §1.2 and §1.3 of its plan): the title reserves the
+    pool range itself (a physical-page reserve at no address), maps the
+    pool's pages into it in order, and maps the same pages again at CPU
+    twin addresses of its own, where it writes the GPU ranges' bytes. So
+    the CPU sees pool pages through page-file section views at several
+    title-held addresses, which a D3D12 `Map` pointer cannot be: whatever
+    heap the GPU reads, the CPU side stays the section, a RAM twin, and a
+    GPU upload heap buys the pool nothing a default heap does not. Homes,
+    in order: the pool's own section opened in place (system RAM, no
+    copy, no twin to keep: ends step 60b's views, splits and remade views,
+    but GPU reads stay in RAM); a default heap with the section as its
+    twin, exact only once CPU writes are copied in by write watching of
+    section views and GPU writes read back before CPU reads (stage 67.5,
+    design §2.2, §2.3); a GPU upload heap, the same twin rule.
+    Built: `anaconda_memory::tiles` (pure): `tile_runs` turns a call's
+    checked page operations into tile runs in the title's order, joining
+    neighbours that follow on (a pool gap is a new run, not a split; the
+    call applies runs first to last, a later one winning, as the console's
+    mapping does); `check` refuses no runs, an empty run, a run past the
+    resource or the heap or `u32`, a run onto no heap. `gpu::tiles`:
+    `update_tiles` checks the runs, then makes the call on the queue's
+    submitter thread as a job in channel order (`Queue::in_order`), after
+    every list sent before it and before every list sent after, so no
+    caller touches the raw queue; `probe` tries each home on two synthetic
+    tiles and every reserved-buffer flag set the home takes (cross-adapter
+    only over the opened heap): a tile onto heap tile 1 (offset not 0) and
+    a second tile onto the same heap tile, both read by the GPU; a CPU
+    write after mapping read through the tile; a GPU write through a tile
+    read by the CPU; a null unmap that reads 0 and leaves the other tile;
+    a GPU write to a null tile dropped (reads 0, the heap untouched); one
+    list writing through the heap's placed buffer and reading through the
+    tile, and one the other way, with aliasing barriers between (D3D12
+    asks for one between two resources over one memory; the pool's placed
+    buffer and the reserved buffers will be used in one list); an unmap
+    that leaves the heap alone; and, when the debug layer runs, no error
+    it stored meanwhile. Each home is `works` (with the flags),
+    `not supported`, or `WRONG` (taken but a property failed: the gate
+    fails). `ANACONDA_QUEUE_TILE_MAPPINGS` (compare, default off, default
+    on in 67.6, deleted in design step 9): on, the title's device runs the
+    probe at start and prints one `[graphics] queue tile mappings:` line,
+    and each call is still served as step 60b's views, counted
+    `Hatch::PageMappingNotTiled`; off, nothing changes and no probe runs.
+    Not built: the reserved buffer per title GPU range and its answer at
+    `use_at`, the pool heap's tile-mapped path in `pages.rs`, and the
+    aliasing barrier on the replay's lists; the twin homes wait for 67.5.
+    Proof: compiled for Linux and for a Windows target; the pure logic
+    unit tested headless (one map and one unmap, coalescing, pool and tile
+    gaps, map-unmap-map order, each refusal at and one past its bound),
+    each guard removed on purpose and its test seen failing; the switch's
+    registration, its default and the hatch's count once a call served
+    under it unit tested. The WARP tests (the probe; the probe with the
+    debug layer and on hardware, ignored by default; an unmap's place
+    between two submitted lists with no wait; refusals before anything is
+    sent) are compiled only. Not run on WARP, on hardware or in the game;
+    nothing measured.
+    What a run must show: `cargo test -p anaconda-d3d12 --test tiles --
+    --include-ignored` on the owner's machine, the hardware line per home,
+    with `ANACONDA_D3D12_DEBUG=1` too; one run with the switch on, its
+    `[graphics] queue tile mappings:` line, and `PageMappingNotTiled`
+    equal to the calls served.
