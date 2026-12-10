@@ -5,7 +5,7 @@
 //! chosen from.
 
 use anaconda_loader::Executable;
-use anaconda_measure::memory::{host_rss, rust_heap, Holder, MemoryLine};
+use anaconda_measure::memory::{host_rss, rust_heap, Holder, MemoryLine, VideoMemory};
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::HostCounters;
 use anaconda_native::{load, Outcome, Patching, Placement};
@@ -48,6 +48,11 @@ pub struct MemoryLines {
 /// What the host GPU's replay has cost and holds so far, read when the
 /// run is reported; `None` with no host GPU.
 type HostCounts = Arc<dyn Fn() -> Option<HostCounters> + Send + Sync>;
+
+/// The OS's budget for the host GPU's adapter and what the process uses
+/// of it (design §2.5, step 67.0), read when a memory line is written;
+/// `None` with no host GPU.
+type VramCounts = Arc<dyn Fn() -> Option<VideoMemory> + Send + Sync>;
 
 /// Loads and runs the executable at `path`, its stubs under `policy`
 /// writing their first calls to `sink`, placed as `placement` says, its
@@ -93,32 +98,37 @@ pub fn run(
     #[cfg(not(windows))]
     let _ = gpu;
     #[cfg(not(windows))]
-    let host_counts: HostCounts = Arc::new(|| None);
+    let (host_counts, vram): (HostCounts, VramCounts) = (Arc::new(|| None), Arc::new(|| None));
     #[cfg(windows)]
-    let host_counts: HostCounts = match title_gpu(gpu) {
-        Ok(gpu) => {
+    let (host_counts, vram): (HostCounts, VramCounts) = match title_gpu(gpu) {
+        Ok((gpu, adapter)) => {
             loaded.set_gpu(Arc::clone(&gpu));
-            Arc::new(move || gpu.counters())
+            (
+                Arc::new(move || gpu.counters()),
+                Arc::new(move || adapter.video_memory()),
+            )
         }
         Err(e) => {
             eprintln!("no GPU for the title's memory, its GPU commits are counted: {e}");
-            Arc::new(|| None)
+            (Arc::new(|| None), Arc::new(|| None))
         }
     };
-    let lines_counts = Arc::clone(&host_counts);
+    let (lines_counts, lines_vram) = (Arc::clone(&host_counts), Arc::clone(&vram));
     let MemoryLines { every, write } = memory;
     anaconda_api::memory_line_every(
         every,
-        Box::new(move |frame| write(&memory_line(Some(frame), lines_counts()).to_string())),
+        Box::new(move |frame| {
+            write(&memory_line(Some(frame), lines_counts(), lines_vram()).to_string())
+        }),
     );
     if let Some((after, report)) = limit {
         let (stubs, hatches) = (Arc::clone(&stubs), Arc::clone(&hatches));
-        let host_counts = Arc::clone(&host_counts);
+        let (host_counts, vram) = (Arc::clone(&host_counts), Arc::clone(&vram));
         std::thread::spawn(move || {
             std::thread::sleep(after);
             let host = host_counts();
             let counters = counters_text(&hatches, host);
-            let memory = memory_line(None, host).to_string();
+            let memory = memory_line(None, host, vram()).to_string();
             report(at_limit(after, &stubs, &hatches, counters, memory));
             // The title's threads cannot be stopped one by one: the process ends.
             std::process::exit(1);
@@ -136,7 +146,7 @@ pub fn run(
         stubs: stubs.report_text(),
         hatches: hatch_text(&hatches),
         counters: counters_text(&hatches, host),
-        memory: memory_line(None, host).to_string(),
+        memory: memory_line(None, host, vram()).to_string(),
     })
 }
 
@@ -145,11 +155,13 @@ pub fn run(
 /// says. With lists recorded, the context (its queue, submit thread and
 /// fence watch) lives for the run, owned by the heaps' replayer, which
 /// resolves the descriptions `ANACONDA_DRAW_RESOLVE` lists and nothing
-/// else (docs/shader-draw-form.md §9.9 step 11, first-draw PR K).
+/// else (docs/shader-draw-form.md §9.9 step 11, first-draw PR K). The
+/// adapter comes back too, for the memory line's budget: a clone of the
+/// context would stop a removed device being made again.
 #[cfg(windows)]
 fn title_gpu(
     options: anaconda_d3d12::Options,
-) -> Result<Arc<dyn anaconda_memory::GpuMemory>, String> {
+) -> Result<(Arc<dyn anaconda_memory::GpuMemory>, anaconda_d3d12::Adapter), String> {
     use anaconda_d3d12::gpu::replay::Unproven;
     use anaconda_d3d12::gpu::title_memory::TitleHeaps;
     use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
@@ -158,10 +170,8 @@ fn title_gpu(
     anaconda_d3d12::enable_dred_if_asked(&options);
     // The title's device makes every pipeline, so the debug layer must be
     // asked for here for `ANACONDA_D3D12_DEBUG` to reach a refusal's line.
-    let gpu = Arc::new(GpuContext::new(&Adapter::enumerate(
-        AdapterKind::Hardware,
-        options.debug,
-    )?)?);
+    let adapter = Adapter::enumerate(AdapterKind::Hardware, options.debug)?;
+    let gpu = Arc::new(GpuContext::new(&adapter)?);
     let device = gpu.device().clone();
     let heaps = TitleHeaps::with_opening(device, options.title_memory)
         .with_unknown_stales_arguments(options.unknown_stales_arguments)
@@ -171,7 +181,7 @@ fn title_gpu(
     } else {
         heaps
     };
-    Ok(Arc::new(
+    let heaps: Arc<dyn anaconda_memory::GpuMemory> = Arc::new(
         match (options.draw_replay, options.draw_resolve.is_empty()) {
             (true, false) => {
                 let heaps = heaps.with_compiles_aside().with_draw_resolve(
@@ -212,7 +222,8 @@ fn title_gpu(
             (true, true) => heaps.with_draw_replay(gpu, Box::new(Unproven))?,
             (false, _) => heaps,
         },
-    ))
+    );
+    Ok((heaps, adapter))
 }
 
 fn outcome_text(outcome: &Outcome) -> String {
@@ -246,10 +257,15 @@ fn at_limit(
 
 /// The `[measure] memory` line at `frame` (`None` at the end of a run):
 /// resident memory, the Rust heap and each large holder of host memory,
-/// with the host GPU's figures from `host` (none without one). Every
-/// figure is a running total or read with no wait, so the line can be
-/// taken on the title thread.
-fn memory_line(frame: Option<u64>, host: Option<HostCounters>) -> MemoryLine {
+/// with the host GPU's figures from `host` and its adapter's card memory
+/// budget and usage from `vram` (none without one). Every figure is a
+/// running total or read with no wait, so the line can be taken on the
+/// title thread.
+fn memory_line(
+    frame: Option<u64>,
+    host: Option<HostCounters>,
+    vram: Option<VideoMemory>,
+) -> MemoryLine {
     let bytes = |n: usize| Holder::Bytes(n as u64);
     let resources = anaconda_api::resource_counts();
     let mut holders = vec![
@@ -288,6 +304,12 @@ fn memory_line(frame: Option<u64>, host: Option<HostCounters>) -> MemoryLine {
                 keys.map_or(Holder::Busy, |k| bytes(k.aside)),
             ),
             ("host text queued", bytes(host.compile.queued_text_bytes)),
+        ]);
+    }
+    if let Some(vram) = vram {
+        holders.extend([
+            ("VRAM budget", Holder::Bytes(vram.local.budget)),
+            ("VRAM usage", Holder::Bytes(vram.local.usage)),
         ]);
     }
     MemoryLine {
@@ -387,7 +409,7 @@ mod tests {
 
     #[test]
     fn the_memory_line_names_the_host_gpu_holders_only_with_one() {
-        let line = memory_line(Some(600), None).to_string();
+        let line = memory_line(Some(600), None, None).to_string();
         assert!(
             line.starts_with("[measure] memory: frame 600, host ")
                 && line.contains(", committed resources ")
@@ -397,14 +419,32 @@ mod tests {
                 && line.contains(", draw texts dropped ")
                 && line.contains(", compute entries left ")
                 && !line.contains("host text")
-                && !line.contains("host keys"),
+                && !line.contains("host keys")
+                && !line.contains("VRAM"),
             "{line}"
         );
-        let line = memory_line(None, Some(HostCounters::default())).to_string();
+        let line = memory_line(None, Some(HostCounters::default()), None).to_string();
         assert!(
             line.starts_with("[measure] memory: end, ")
                 && line.contains(", host compute text compiling busy, host keys aside busy, ")
                 && line.ends_with(", host text queued 0 KiB"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn the_memory_line_gives_the_card_memory_budget_and_usage_when_read() {
+        use anaconda_measure::memory::{Segment, BYTES_PER_MIB};
+        let vram = VideoMemory {
+            local: Segment {
+                budget: 8 * BYTES_PER_MIB,
+                usage: 3 * BYTES_PER_MIB,
+            },
+            non_local: Segment::default(),
+        };
+        let line = memory_line(Some(600), None, Some(vram)).to_string();
+        assert!(
+            line.ends_with(", VRAM budget 8.0 MiB, VRAM usage 3.0 MiB"),
             "{line}"
         );
     }
