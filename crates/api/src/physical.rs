@@ -16,6 +16,7 @@
 //! 60b) can map the registered range's pages at a second address and
 //! unmap them, through `Table`.
 
+use anaconda_measure::memory::Holder;
 use anaconda_native::with_run;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -68,10 +69,6 @@ struct Physical {
     /// Each range the device registered: (address, pages), once each, at
     /// most [`POOLS_MAX`].
     pools: Vec<(u64, u64)>,
-    /// The views over each page that has one, by page number: views alias
-    /// (step 60b maps a pool page at many addresses), so the memory line
-    /// counts a page once (step 67.8).
-    viewed: BTreeMap<u64, u32>,
 }
 
 /// The process's physical pages and ranges.
@@ -84,7 +81,6 @@ static PHYSICAL: Mutex<Physical> = Mutex::new(Physical {
     sections: Vec::new(),
     ranges: Vec::new(),
     pools: Vec::new(),
-    viewed: BTreeMap::new(),
 });
 
 /// The table, a poisoned lock taken as it stands.
@@ -92,37 +88,40 @@ fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Counts one more view over pages `page..page + n` in `viewed`: the bytes
-/// of those no view covered before.
-fn cover(viewed: &mut BTreeMap<u64, u32>, page: u64, n: u64) -> u64 {
-    let newly = (page..page + n)
-        .filter(|&p| {
-            let views = viewed.entry(p).or_insert(0);
-            *views += 1;
-            *views == 1
-        })
-        .count();
-    newly as u64 * PAGE
+/// The views mapped in `p`, the bytes of the distinct pages they cover
+/// (views alias: step 60b maps a pool page at many addresses, so a page
+/// counts once, step 67.8) and the bytes they map. Worked out when the
+/// memory line is written, so mapping and unmapping pay nothing for it.
+fn page_views_in(p: &Physical) -> Holder {
+    let mut runs: Vec<(u64, u64)> = p
+        .ranges
+        .iter()
+        .flat_map(|r| r.views.values())
+        .map(|v| (v.page, v.page + v.len / PAGE))
+        .collect();
+    runs.sort_unstable();
+    let mut covered = 0;
+    let mut end = 0;
+    for &(first, last) in &runs {
+        covered += last.saturating_sub(first.max(end));
+        end = end.max(last);
+    }
+    Holder::Views {
+        count: runs.len() as u64,
+        covered: covered * PAGE,
+        mapped: p
+            .ranges
+            .iter()
+            .flat_map(|r| r.views.values())
+            .map(|v| v.len)
+            .sum(),
+    }
 }
 
-/// Counts one view fewer over pages `page..page + n` in `viewed`, which
-/// [`cover`] counted: the bytes of those no view covers now.
-fn uncover(viewed: &mut BTreeMap<u64, u32>, page: u64, n: u64) -> u64 {
-    let dropped = (page..page + n)
-        .filter(|p| {
-            let Some(views) = viewed.get_mut(p) else {
-                debug_assert!(false, "page {p:#x} uncovered twice");
-                return false;
-            };
-            *views -= 1;
-            let last = *views == 0;
-            if last {
-                viewed.remove(p);
-            }
-            last
-        })
-        .count();
-    dropped as u64 * PAGE
+/// The title's page views for the memory line: [`Holder::Busy`] while
+/// another thread holds the table, as the line never waits.
+pub fn page_views() -> Holder {
+    anaconda_memory::if_free(&PHYSICAL, page_views_in).unwrap_or(Holder::Busy)
 }
 
 /// Runs of consecutive page numbers in `pages`: (first page, count).
@@ -284,8 +283,6 @@ fn view_run(
         return Err(why);
     }
     range.views.insert(at, View { len, page, host });
-    let newly = cover(&mut p.viewed, page, n);
-    anaconda_measure::memory::TITLE_PAGE_VIEWS.add(len, newly);
     if super::xmem::gpu_visible(range.protection) {
         with_run(|r| super::xmem::track(r, at, len));
     }
@@ -361,8 +358,7 @@ pub(crate) fn write_pages(entries: *const u64, offset: u64, data: &[u8]) -> bool
 /// Unmaps the one-page view at `at` (a scatter's slot); a slot already
 /// unmapped is done.
 fn unmap(at: u64) -> bool {
-    let mut guard = physical();
-    let p = &mut *guard;
+    let mut p = physical();
     let Some(range) = p.ranges.iter_mut().find(|r| r.start <= at && at < r.end) else {
         return false;
     };
@@ -372,21 +368,19 @@ fn unmap(at: u64) -> bool {
     if range.views.get(&at).map(|v| v.len) != Some(PAGE) {
         return false;
     }
-    unview(range, &mut p.viewed, at).is_some()
+    unview(range, at).is_some()
 }
 
 /// Unmaps the whole view at `at` in `range` through the run's GPU memory
 /// (the view is its own allocation, so the GPU lets go of all of it), and
-/// joins its placeholder to the holes beside it, counting it off its pages
-/// in `viewed`; the view, or `None` when there is none or it stays.
-fn unview(range: &mut Range, viewed: &mut BTreeMap<u64, u32>, at: u64) -> Option<View> {
+/// joins its placeholder to the holes beside it; the view, or `None` when
+/// there is none or it stays.
+fn unview(range: &mut Range, at: u64) -> Option<View> {
     let view = *range.views.get(&at)?;
     if !super::xmem::free(at, view.len, || os::unmap(at)) {
         return None;
     }
     range.views.remove(&at);
-    let dropped = uncover(viewed, view.page, view.len / PAGE);
-    anaconda_measure::memory::TITLE_PAGE_VIEWS.remove(view.len, dropped);
     join(&mut range.holes, (at, at + view.len), os::join);
     Some(view)
 }
@@ -683,7 +677,7 @@ fn unmap_span_in(p: &mut Physical, at: u64, pages: u64) -> (Unmapped, Result<(),
         .collect();
     let mut out = Unmapped::default();
     for start in starts {
-        let Some(view) = unview(&mut p.ranges[i], &mut p.viewed, start) else {
+        let Some(view) = unview(&mut p.ranges[i], start) else {
             return (out, Err(format!("the view at {start:#x} did not unmap")));
         };
         out.views += 1;
@@ -766,8 +760,6 @@ pub(crate) fn insert_view(at: u64, page: u64) {
             host,
         },
     );
-    let newly = cover(&mut p.viewed, page, 1);
-    anaconda_measure::memory::TITLE_PAGE_VIEWS.add(PAGE, newly);
 }
 
 pub(crate) const OWN: &[(&str, *const c_void)] = &[
@@ -1057,23 +1049,38 @@ mod tests {
                 views,
             }],
             pools: Vec::new(),
-            viewed: BTreeMap::from([(3, 1), (4, 1)]),
         }
     }
 
     #[test]
     fn aliased_views_cover_a_page_once() {
-        let mut viewed = BTreeMap::new();
-        // Page 7 at two addresses, then pages 6 to 8 over it.
-        assert_eq!(cover(&mut viewed, 7, 1), PAGE);
-        assert_eq!(cover(&mut viewed, 7, 1), 0, "an alias");
-        assert_eq!(cover(&mut viewed, 6, 3), 2 * PAGE, "an overlap");
-        // One alias unmapped: page 7 is still viewed.
-        assert_eq!(uncover(&mut viewed, 7, 1), 0);
-        assert_eq!(uncover(&mut viewed, 6, 3), 2 * PAGE);
-        // Its last view unmapped: the page is dropped.
-        assert_eq!(uncover(&mut viewed, 7, 1), PAGE);
-        assert!(viewed.is_empty());
+        let mut p = table();
+        let views = |count, covered, mapped| Holder::Views {
+            count,
+            covered: covered * PAGE,
+            mapped: mapped * PAGE,
+        };
+        // The table's one view, of pages 3 and 4.
+        assert_eq!(page_views_in(&p), views(1, 2, 2));
+        let at = |slot| START + slot * PAGE;
+        let view = |page, n| View {
+            len: n * PAGE,
+            page,
+            host: 4,
+        };
+        // Page 4 again at a second address: an alias.
+        p.ranges[0].views.insert(at(0), view(4, 1));
+        assert_eq!(page_views_in(&p), views(2, 2, 3));
+        // Pages 2 to 4 over both, and page 1 apart.
+        p.ranges[0].views.insert(at(3), view(2, 3));
+        p.ranges[0].views.insert(at(6), view(1, 1));
+        assert_eq!(page_views_in(&p), views(4, 4, 7));
+        // The views over pages 3 and 4 unmapped: page 4 is still viewed.
+        p.ranges[0].views.remove(&(START + PAGE));
+        p.ranges[0].views.remove(&at(3));
+        assert_eq!(page_views_in(&p), views(2, 2, 2));
+        p.ranges[0].views.clear();
+        assert_eq!(page_views_in(&p), views(0, 0, 0));
     }
 
     #[test]

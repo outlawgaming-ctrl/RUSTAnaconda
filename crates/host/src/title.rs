@@ -7,7 +7,7 @@
 use anaconda_loader::Executable;
 use anaconda_measure::memory::{
     biggest, cap_step, cap_stop_text, host_resident_split, host_rss, rust_heap, size_text, CapStep,
-    Holder, MemoryLine, VideoMemory, TITLE_HEAPS_OPENED, TITLE_PAGE_VIEWS,
+    Holder, MemoryLine, VideoMemory, TITLE_HEAPS_OPENED,
 };
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::HostCounters;
@@ -438,10 +438,12 @@ fn ram_cap(
     }
 }
 
-/// Whether the memory line's holder `name` keeps system RAM of the host's
-/// own: not the commit split it is ranked against, the GPU's committed
-/// resources or the card's memory. The title's page views rank by the pool
-/// pages they cover, each once however many views alias it.
+/// Whether the memory line's holder `name` keeps system RAM the cap's stop
+/// names among the biggest: not the commit split it is ranked against, the
+/// GPU's committed resources or the card's memory. The title's page views
+/// are the title's own memory, which the host cannot shed, and rank by the
+/// pages they cover, each once however many views alias it: at most the
+/// commit of their sections, which is charged when a section is made.
 fn holds_ram(name: &str) -> bool {
     const NOT_RAM: [&str; 5] = [
         "private ",
@@ -521,7 +523,7 @@ fn memory_line(
         ]);
     }
     holders.extend([
-        ("title page views", TITLE_PAGE_VIEWS.holder()),
+        ("title page views", anaconda_api::page_views()),
         ("title heaps opened", TITLE_HEAPS_OPENED.holder()),
         ("committed resources", Holder::Bytes(resources.live)),
         ("committed made", Holder::Bytes(resources.made)),
