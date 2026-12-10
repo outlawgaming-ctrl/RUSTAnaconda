@@ -491,13 +491,14 @@ fn ram_cap(
 /// pages they cover, each once however many views alias it: at most the
 /// commit of their sections, which is charged when a section is made.
 fn holds_ram(name: &str) -> bool {
-    const NOT_RAM: [&str; 6] = [
+    const NOT_RAM: [&str; 7] = [
         "private ",
         "shared ",
         "committed made",
         "VRAM ",
         "game memory in VRAM",
         "pool in VRAM",
+        "pool trimmed from RAM",
     ];
     !NOT_RAM.iter().any(|prefix| name.starts_with(prefix))
 }
@@ -548,9 +549,13 @@ fn memory_text(
         .map_or(String::new(), |p| p.to_string());
     // The pool touch census's line, only while it is on and only at a
     // frame's line: none at the end of a run or a stop (step 67.9).
+    // Refused while the pool is keyed: its trim would upset the pool's.
+    let pool_on = host.and_then(|h| h.pool).is_some();
     let touch = frame
         .and_then(|_| {
-            anaconda_api::pool_touch_line(|| host_resident_split().map(|s| s.private_commit))
+            anaconda_api::pool_touch_line(pool_on, || {
+                host_resident_split().map(|s| s.private_commit)
+            })
         })
         .map_or(String::new(), |line| format!("\n{line}"));
     format!("{memory}\n{sections}{twins}{homes}{pool}{touch}")
@@ -658,13 +663,18 @@ fn memory_line(
             holders.push(("game memory in VRAM", Holder::Bytes(twins + homes + chunks)));
         }
         if let Some(pool) = pool {
-            holders.push((
-                "pool in VRAM",
-                Holder::Objects {
-                    count: pool.twin_chunks,
-                    bytes: pool.twin_bytes,
-                },
-            ));
+            // The RAM the trim gave back, each page once however many
+            // views alias it (step 67.12).
+            holders.extend([
+                (
+                    "pool in VRAM",
+                    Holder::Objects {
+                        count: pool.twin_chunks,
+                        bytes: pool.twin_bytes,
+                    },
+                ),
+                ("pool trimmed from RAM", Holder::Bytes(pool.trimmed_bytes)),
+            ]);
         }
         if let Some(twins) = host.twins {
             holders.push(("VRAM twins", Holder::Bytes(twins.twin_bytes)));
@@ -915,6 +925,7 @@ mod tests {
             used_bytes: 2 << 20,
             twin_chunks: 1,
             twin_bytes: 2 << 20,
+            trimmed_bytes: 1 << 20,
             ..Default::default()
         };
         let on = HostCounters {
@@ -925,7 +936,10 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         // Its chunk twins join the memory line as card memory.
         assert!(
-            lines[0].ends_with(", game memory in VRAM 2.0 MiB, pool in VRAM 1 kept in 2.0 MiB"),
+            lines[0].ends_with(
+                ", game memory in VRAM 2.0 MiB, pool in VRAM 1 kept in 2.0 MiB, \
+                 pool trimmed from RAM 1.0 MiB"
+            ),
             "{text}"
         );
         assert!(lines[1].ends_with(&pool.to_string()), "{text}");
@@ -1041,6 +1055,7 @@ mod tests {
             "VRAM twins",
             "game memory in VRAM",
             "pool in VRAM",
+            "pool trimmed from RAM",
         ] {
             assert!(!holds_ram(name), "{name}");
         }

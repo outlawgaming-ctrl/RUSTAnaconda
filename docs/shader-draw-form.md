@@ -6683,7 +6683,7 @@ compute, and drawn from what the waves exported.
     shed line and then the stop line, with its report; no shed or stop at
     0; at a cap above the run's peak, frames equal to the run without it.
     (67.9) The pool touch census, `ANACONDA_POOL_TOUCH_CENSUS`
-    (`Kind::Debug`, default off; deleted in step 67.12 of the pool plan,
+    (`Kind::Debug`, default off; deleted in step 67.13 of the pool plan,
     or with the plan): the first slice of moving the queue's page pool's
     GPU copy to card memory, which measures before anything moves (design
     §2.1, §2.5). It asks no new thing of the driver: no D3D12 call, no
@@ -6943,3 +6943,51 @@ compute, and drawn from what the waves exported.
     twin, a CPU write through either lands, a GPU write keeps the chunk
     in RAM; `skipped:` with no upload heaps) are compiled only. Not run
     on Windows, on hardware or in the game; nothing measured.
+    (67.12) The RAM under quiet twinned pages given back, under the same
+    switch (design §2.5). `anaconda_watch::guard` now holds the
+    working-set trim (`VirtualUnlock`, contents kept) and query, moved
+    from the 67.9 census, which calls them. The pool's watch keeps, per
+    fed page of a twinned chunk, whether the trim took it out, how many
+    samples in a row found it clean (a dirty mark, a clean or a pin
+    starts again) and how many times it came back. A `pool-trim` thread
+    owned by `TitleHeaps`, woken every 64 copy jobs and joined on drop,
+    samples the watch: a page clean for 8 samples is trimmed in every
+    alias, read-only ones too, and in the chunk's host view; a page out
+    that is present again counts as come back, and at its second return
+    it is kept in the working set for the run (all three numbers are
+    `shortcut:` guesses). Each chunk is trimmed under the watch's lock,
+    so it cannot leave, and no heap can open over its aliases, while its
+    pages are trimmed; a write meanwhile waits in the handler. Nothing
+    is discarded: a trimmed page comes back by a fault with its bytes. A
+    refused trim or query leaves its pages counted as not trimmed
+    (`PoolTrimRefused`, also when the thread does not start); a trim
+    that unlocked locked pages stops trimming for the run with one loud
+    line (`PoolTrimUnlocked`). The census samples nothing while the
+    switch is on, counted `PoolCensusSkipped`, and its deletion moves to
+    step 67.13 (an open decision of the owner's). The memory line gains
+    `pool trimmed from RAM` (the pool pages out of the working set at the
+    last sample, each once however many views alias it; not ranked as
+    RAM held, and stale by at most one sample after a chunk leaves), and
+    the sections line ends with the same bytes, the pages that came back
+    and those kept, and the trims refused and stopped. Together with
+    67.10 and 67.11 the memory line reads, while the switch is on: `game
+    memory in VRAM` (twins, homes and chunk twins), `pool in VRAM` (chunk
+    twins and their card bytes) and `pool trimmed from RAM`; the sections
+    line the keys, the used and written chunks, the twins, feeds, copies,
+    jobs, faults, chunks kept by reason, and the trim's counts.
+    Proof: compiled for Linux and for a Windows target; the trim policy
+    (listed after its quiet samples and not before, a dirty mark, a
+    clean or a pin starting the count again, out pages listed to check
+    and not to trim, a page that came back its most never listed again,
+    a chunk that left dropped, a page dirtied after the sample not
+    trimmed, runs over every alias and the host view), the counts, the
+    hatch table, the census's refusal and both lines unit tested
+    headless, and each guard of the policy removed once and its test
+    seen failing. The Windows tests of the trim and the query (two views
+    of one page trimmed together keep their bytes, a read brings a page
+    back, a locked page answers unlocked) and the WARP test (a quiet
+    twinned page trimmed through both aliases keeps its bytes and its
+    twin, is counted back after a read, and a write after the trim
+    faults once and lands; `skipped:` with no upload heaps) are compiled
+    only. Not run on Windows, on hardware or in the game; nothing
+    measured.

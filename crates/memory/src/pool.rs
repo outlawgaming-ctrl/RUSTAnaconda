@@ -541,6 +541,16 @@ impl fmt::Display for PoolSeen {
             self.copied_bytes,
             self.jobs,
             self.faults
+        )?;
+        write!(
+            f,
+            ", pool trimmed from RAM {:#x} bytes, came back {} pages, kept {} pages, \
+             trims refused {}, trim stopped {}",
+            self.trimmed_bytes,
+            self.came_back,
+            self.kept_pages,
+            self.trim_refused,
+            self.trim_unlocked
         )
     }
 }
@@ -728,7 +738,8 @@ mod tests {
              of 0x800000 bytes, GPU-written 6 of 0x200000 bytes by 5 views, pool twins 2 of \
              0x400000 bytes, fed 0x20000, copied 0x10000 in 7 jobs, write faults 9, kept: \
              unavailable 1, crossed 2, no section 3, GPU-written 4, spilled 5, hot 6, protect \
-             refused 7, unseen reads 8, read refused 9, copy failed 10"
+             refused 7, unseen reads 8, read refused 9, copy failed 10, pool trimmed from RAM \
+             0x30000 bytes, came back 11 pages, kept 12 pages, trims refused 13, trim stopped 1"
         );
     }
 

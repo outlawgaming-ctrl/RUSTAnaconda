@@ -639,15 +639,17 @@ pub enum Hatch {
     /// 67.9) skipped work: the line was busy (a title thread held the
     /// physical-page table or the census), or the OS refused a view's
     /// working-set query or trim, so that view's pages are neither touched
-    /// nor cold that line. Counted once per busy line and per refused view.
-    /// Removed with the switch in step 67.12.
+    /// nor cold that line, or `ANACONDA_POOL_VRAM` is on, whose own trim
+    /// the census would upset (step 67.12). Counted once per busy or
+    /// refused line and per refused view. Removed with the switch in step
+    /// 67.13.
     PoolCensusSkipped,
     /// A pool touch census's `VirtualUnlock` of a view succeeded: the
     /// view's pages were locked (no host code locks any, so a driver did),
     /// and the call unlocked them instead of trimming them, forcing a
     /// change of their state. It is the direct sign that something pins
     /// pool pages. Counted once per view per line. Removed with the switch
-    /// in step 67.12.
+    /// in step 67.13.
     PoolCensusUnlocked,
     /// A host graphics pipeline state let go past `ANACONDA_PIPELINES_KEPT`
     /// was made again when a draw asked for it, on the replay thread, from
