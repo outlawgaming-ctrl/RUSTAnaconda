@@ -290,17 +290,27 @@ fn memory_line(frame: Option<u64>, host: Option<HostCounters>) -> MemoryLine {
 /// The measure line on what the replay cost and holds (docs/shader-draw-form.md
 /// §12.4): dispatches made and indirect flushes from their hatches, the
 /// host GPU's counts (`host`, none without one), the compute entries
-/// the host has not taken with their HLSL, program and shape table bytes, and the writable views and GPU-written buffers
+/// the host has not taken with their HLSL, program, shape table and code
+/// bytes and how many were dropped for the bound and lowered again, and
+/// the writable views and GPU-written buffers
 /// the queue holds (`busy` while a thread holds them). Each is a running
 /// total: the line walks no large map.
 fn counters_text(hatches: &HatchTally, host: Option<HostCounters>) -> String {
-    let (entries, hlsl, program, tables) = anaconda_api::compute_entries_left();
+    let anaconda_api::ComputeEntriesLeft {
+        entries,
+        hlsl,
+        program,
+        tables,
+        code,
+        evicted,
+        rebuilt,
+    } = anaconda_api::compute_entries_left();
     let targets = anaconda_api::write_target_counts()
         .map_or("write targets busy".to_string(), |counts| {
             counts.to_string()
         });
     format!(
-        "[measure] replay: dispatches made {}, indirect flushes {}, {}, compute entries left {entries} holding {hlsl} HLSL bytes, {program} program bytes and {tables} shape table bytes, {targets}",
+        "[measure] replay: dispatches made {}, indirect flushes {}, {}, compute entries left {entries} holding {hlsl} HLSL bytes, {program} program bytes, {tables} shape table bytes and {code} code bytes, {evicted} dropped for the bound and {rebuilt} lowered again, {targets}",
         hatches.get(Hatch::ComputeLaunchAssumed),
         hatches.get(Hatch::IndirectFlush),
         host.map_or("no host GPU counts".to_string(), |c| c.to_string())
@@ -407,8 +417,9 @@ mod tests {
         );
         assert!(
             line.contains(" HLSL bytes, ")
-                && line.contains(" program bytes and ")
-                && line.contains(" shape table bytes, writable views ")
+                && line.contains(" program bytes, ")
+                && line.contains(" shape table bytes and ")
+                && line.contains(" lowered again, writable views ")
                 && line.ends_with(" bytes"),
             "{line}"
         );

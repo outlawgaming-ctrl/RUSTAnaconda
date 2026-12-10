@@ -317,6 +317,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "The steps a GPU entry's wave or lane runs before it stops at the step limit (docs/shader-draw-form.md §12.4 step 61). 1 (the default): each kind's built-in limit, proposed and not measured. 0: no limit, as before step 61, to compare against. Any other number: that many steps for every kind, to find an honest program's largest count without a rebuild. A piece with a lane stopped there launches no more of its lanes; each stage of a piece with such lanes counts Hatch::GpuStepLimitHit. Every pipeline is compiled again when the value changes, as the limit is in the entry's text.",
     },
     Switch {
+        name: "ANACONDA_COMPUTE_ENTRIES_MIB",
+        kind: Kind::Performance,
+        default: Default::Count(256),
+        doc: "The most MiB of made compute entries the host has not taken that are kept (docs/shader-draw-form.md §12.4 step 66); past it the oldest are dropped and lowered again if a dispatch needs them, counted Hatch::ComputeEntryRebuilt. The newest entry is always kept, so one larger than the bound is too. 0 means the default. Both settings draw the same frames.",
+    },
+    Switch {
         name: "ANACONDA_MESH_FAULT_GUARD",
         kind: Kind::Compare { delete_in_step: 5 },
         default: Default::Flag(true),

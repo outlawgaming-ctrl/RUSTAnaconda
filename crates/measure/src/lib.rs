@@ -518,13 +518,20 @@ pub enum Hatch {
     /// resource. Removed when views carry what they need and the address
     /// table of design §2.1 replaces the object (step 67).
     ResourceKeptPastRelease,
+    /// An untaken compute entry dropped to stay under
+    /// `ANACONDA_COMPUTE_ENTRIES_MIB` was lowered a second time when the
+    /// host took it: the lowering ran twice, the second time on the thread
+    /// that asked (docs/shader-draw-form.md §12.4 step 66). Counted once
+    /// per such take. Removed when entries are lowered at first dispatch or
+    /// a run shows none.
+    ComputeEntryRebuilt,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 63] = [
+    pub const ALL: [Hatch; 64] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -588,6 +595,7 @@ impl Hatch {
         Hatch::GpuStepLimitHit,
         Hatch::MeshDrawFaultGuarded,
         Hatch::ResourceKeptPastRelease,
+        Hatch::ComputeEntryRebuilt,
     ];
 
     /// The hatch's position in [`Self::ALL`].

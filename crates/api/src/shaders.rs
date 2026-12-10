@@ -56,7 +56,7 @@ use anaconda_shader::input::{
 use anaconda_shader::{rectangle, triangle, ColourFormat, DrawError, GeometryStop};
 use sha2::{Digest, Sha256};
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// Where the console's compute pipeline description keeps its shader's
@@ -1258,27 +1258,46 @@ impl Descriptions for Described {
     /// host keeps what it makes of it, so the entry's text is not kept
     /// twice (rule 19).
     fn compute(&self, program: usize) -> Result<ComputeProgram, String> {
-        let entry = COMPUTE_ENTRIES
+        let taken = COMPUTE_ENTRIES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take(program)
             .ok_or_else(|| format!("no compute entry for program {program}, or taken before"))?;
-        Ok(ComputeProgram {
-            hlsl: entry.hlsl,
-            launch: entry.launch,
-            table_slots: entry.table_slots,
-            program: entry.program,
-            wave_dwords: entry.wave_dwords,
-            waves_a_group: entry.waves_a_group,
-            stop_names: entry.stop_names,
-            not_given_stops: anaconda_shader::not_given_stop_slots(&entry.stops),
-            shape_image: entry.shape_image,
-            shape_rows: entry.shape_rows,
-            threads: entry.threads,
-            step_limit: entry.step_limit,
-            dumped: dumped_programs().0.contains(&program),
-        })
+        taken_program(program, taken)
     }
+}
+
+/// The host's form of compute program `program`'s `taken` entry; an entry
+/// dropped for the bound is lowered again here, on the caller's thread.
+fn taken_program(program: usize, taken: Taken) -> Result<ComputeProgram, String> {
+    let entry = match taken {
+        Taken::Made(entry) => *entry,
+        // Dropped for the bound: lowered again here, with the lock
+        // free. The lowering is deterministic, so a failure is a bug,
+        // said and not panicked on.
+        Taken::Evicted(code) => {
+            with_run(|r| r.hatches.add(Hatch::ComputeEntryRebuilt));
+            compute_entry(&code, step_limits()).map_err(|e| {
+                let line = compute_line(&Err(e));
+                format!("compute program {program}: second lowering failed: {line}")
+            })?
+        }
+    };
+    Ok(ComputeProgram {
+        hlsl: entry.hlsl,
+        launch: entry.launch,
+        table_slots: entry.table_slots,
+        program: entry.program,
+        wave_dwords: entry.wave_dwords,
+        waves_a_group: entry.waves_a_group,
+        stop_names: entry.stop_names,
+        not_given_stops: anaconda_shader::not_given_stop_slots(&entry.stops),
+        shape_image: entry.shape_image,
+        shape_rows: entry.shape_rows,
+        threads: entry.threads,
+        step_limit: entry.step_limit,
+        dumped: dumped_programs().0.contains(&program),
+    })
 }
 
 /// The render targets `entries` drawing with `state` leave unwritten: the
@@ -1543,15 +1562,94 @@ pub(crate) type ComputeForm = (recorded::ComputePipeline, recorded::ProgramSlots
 /// ([`Described::compute`]), by its program's number.
 static COMPUTE_ENTRIES: Mutex<ComputeEntries> = Mutex::new(ComputeEntries::new());
 
-/// Made compute entries by program number, with the bytes of HLSL, of
-/// program dwords and of shape tables for buffers they hold kept as they
-/// change, so the run's measure line walks no map.
+/// Switch bounding the MiB of untaken compute entries kept
+/// (docs/shader-draw-form.md §12.4 step 66).
+const COMPUTE_ENTRIES_SWITCH: &str = "ANACONDA_COMPUTE_ENTRIES_MIB";
+
+/// The MiB [`COMPUTE_ENTRIES_SWITCH`] keeps by default, also read for a
+/// value of 0: there is no unbounded setting, so no old path to keep.
+const COMPUTE_ENTRIES_MIB_DEFAULT: u64 = 256;
+
+/// Bytes in a MiB.
+const BYTES_PER_MIB: u64 = 1 << 20;
+
+/// The bytes of untaken compute entries kept for a switch value of `mib`.
+fn entries_bound_of(mib: u64) -> usize {
+    let mib = if mib == 0 {
+        COMPUTE_ENTRIES_MIB_DEFAULT
+    } else {
+        mib
+    };
+    usize::try_from(mib.saturating_mul(BYTES_PER_MIB)).unwrap_or(usize::MAX)
+}
+
+/// The bytes of untaken compute entries this run keeps, as
+/// [`COMPUTE_ENTRIES_SWITCH`] gives them, read once. Switches that do not
+/// read keep the default: the host has refused them at its start.
+fn entries_bound() -> usize {
+    static BOUND: OnceLock<usize> = OnceLock::new();
+    *BOUND.get_or_init(|| {
+        let mib = anaconda_switch::Switches::from_env().map_or(COMPUTE_ENTRIES_MIB_DEFAULT, |s| {
+            s.count(COMPUTE_ENTRIES_SWITCH)
+        });
+        entries_bound_of(mib)
+    })
+}
+
+/// An untaken compute program's entry, or its code alone once the entry
+/// was dropped for the bound, to lower it again when the host asks.
+#[derive(Debug)]
+enum Untaken {
+    Made(Box<ComputeEntry>, Arc<[u8]>),
+    Evicted(Arc<[u8]>),
+}
+
+/// What [`ComputeEntries::take`] gives: the made entry, or the code of an
+/// entry dropped for the bound, to be lowered again.
+#[derive(Debug)]
+enum Taken {
+    Made(Box<ComputeEntry>),
+    Evicted(Arc<[u8]>),
+}
+
+/// How many made compute entries the host has not taken and what they
+/// hold, for the run's measure lines ([`compute_entries_left`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ComputeEntriesLeft {
+    /// Made entries kept.
+    pub entries: usize,
+    /// Bytes of HLSL they hold.
+    pub hlsl: usize,
+    /// Bytes of program dwords they hold, kept for replay's slot survey.
+    pub program: usize,
+    /// Bytes of shape tables the host uploads to buffers (§12.4 step 36).
+    pub tables: usize,
+    /// Bytes of title code kept to lower an entry again, made or dropped.
+    pub code: usize,
+    /// Entries dropped for the bound so far.
+    pub evicted: u64,
+    /// Dropped entries the host asked for, lowered a second time.
+    pub rebuilt: u64,
+}
+
+/// Untaken compute entries by program number, kept under a bound of bytes
+/// (docs/shader-draw-form.md §12.4 step 66), with the bytes they hold kept
+/// as they change, so the run's measure line walks no map.
 #[derive(Debug)]
 struct ComputeEntries {
-    by_program: BTreeMap<usize, ComputeEntry>,
-    hlsl_bytes: usize,
-    program_bytes: usize,
-    table_bytes: usize,
+    by_program: BTreeMap<usize, Untaken>,
+    /// The programs whose entry is made, oldest insert first.
+    order: VecDeque<usize>,
+    left: ComputeEntriesLeft,
+}
+
+/// The bytes of HLSL, program dwords and shape tables `entry` holds.
+fn entry_bytes(entry: &ComputeEntry) -> (usize, usize, usize) {
+    (
+        entry.hlsl.capacity(),
+        std::mem::size_of_val(entry.program.as_slice()),
+        std::mem::size_of_val(entry.shape_image.as_slice()),
+    )
 }
 
 impl ComputeEntries {
@@ -1559,62 +1657,118 @@ impl ComputeEntries {
     const fn new() -> ComputeEntries {
         ComputeEntries {
             by_program: BTreeMap::new(),
-            hlsl_bytes: 0,
-            program_bytes: 0,
-            table_bytes: 0,
+            order: VecDeque::new(),
+            left: ComputeEntriesLeft {
+                entries: 0,
+                hlsl: 0,
+                program: 0,
+                tables: 0,
+                code: 0,
+                evicted: 0,
+                rebuilt: 0,
+            },
         }
     }
 
-    /// Keeps `entry` as compute program `program`'s, in place of any
-    /// before.
-    fn insert(&mut self, program: usize, entry: ComputeEntry) {
-        self.hlsl_bytes += entry.hlsl.capacity();
-        self.program_bytes += std::mem::size_of_val(entry.program.as_slice());
-        self.table_bytes += std::mem::size_of_val(entry.shape_image.as_slice());
-        if let Some(before) = self.by_program.insert(program, entry) {
-            self.hlsl_bytes -= before.hlsl.capacity();
-            self.program_bytes -= std::mem::size_of_val(before.program.as_slice());
-            self.table_bytes -= std::mem::size_of_val(before.shape_image.as_slice());
+    /// The bytes the made entries hold.
+    fn made_bytes(&self) -> usize {
+        self.left.hlsl + self.left.program + self.left.tables
+    }
+
+    /// Counts `entry`'s bytes in (`sign` true) or out.
+    fn count(&mut self, entry: &ComputeEntry, sign: bool) {
+        let (hlsl, program, tables) = entry_bytes(entry);
+        let left = &mut self.left;
+        if sign {
+            (left.hlsl, left.program, left.tables) = (
+                left.hlsl + hlsl,
+                left.program + program,
+                left.tables + tables,
+            );
+            left.entries += 1;
+        } else {
+            (left.hlsl, left.program, left.tables) = (
+                left.hlsl - hlsl,
+                left.program - program,
+                left.tables - tables,
+            );
+            left.entries -= 1;
         }
     }
 
-    /// Compute program `program`'s entry, taken out; None when none is
-    /// kept.
-    fn take(&mut self, program: usize) -> Option<ComputeEntry> {
-        let entry = self.by_program.remove(&program)?;
-        self.hlsl_bytes -= entry.hlsl.capacity();
-        self.program_bytes -= std::mem::size_of_val(entry.program.as_slice());
-        self.table_bytes -= std::mem::size_of_val(entry.shape_image.as_slice());
-        Some(entry)
+    /// Takes compute program `program`'s entry or code out, with its
+    /// bytes; None when none is kept.
+    fn remove(&mut self, program: usize) -> Option<Taken> {
+        let untaken = self.by_program.remove(&program)?;
+        Some(match untaken {
+            Untaken::Made(entry, code) => {
+                self.count(&entry, false);
+                self.left.code -= code.len();
+                // shortcut: a linear scan of the made programs, a few
+                // thousand at most and on a take, not a create; keep a
+                // position map if a run shows takes in the profile.
+                if let Some(at) = self.order.iter().position(|&p| p == program) {
+                    self.order.remove(at);
+                }
+                Taken::Made(entry)
+            }
+            Untaken::Evicted(code) => {
+                self.left.code -= code.len();
+                Taken::Evicted(code)
+            }
+        })
     }
 
-    /// How many entries are kept, and the bytes of HLSL, of program dwords
-    /// and of shape tables for buffers they hold.
-    fn left(&self) -> (usize, usize, usize, usize) {
-        let bytes = (self.hlsl_bytes, self.program_bytes, self.table_bytes);
-        (self.by_program.len(), bytes.0, bytes.1, bytes.2)
+    /// Keeps `entry`, lowered from `code`, as compute program `program`'s,
+    /// in place of any before; then drops the oldest made entries, keeping
+    /// their code, until those left hold at most `bound` bytes. The entry
+    /// just kept is never dropped, so one larger than the bound stays.
+    fn insert(&mut self, program: usize, entry: ComputeEntry, code: Arc<[u8]>, bound: usize) {
+        self.remove(program);
+        self.count(&entry, true);
+        self.left.code += code.len();
+        self.by_program
+            .insert(program, Untaken::Made(Box::new(entry), code));
+        self.order.push_back(program);
+        while self.made_bytes() > bound && self.order.len() > 1 {
+            let oldest = self.order.pop_front().expect("more than one");
+            let Some(Untaken::Made(entry, code)) = self.by_program.remove(&oldest) else {
+                unreachable!("the order holds only made programs");
+            };
+            self.count(&entry, false);
+            self.by_program.insert(oldest, Untaken::Evicted(code));
+            self.left.evicted += 1;
+        }
+    }
+
+    /// Compute program `program`'s entry, or the code of an entry dropped
+    /// for the bound (counted rebuilt: the caller lowers it again), taken
+    /// out; None when none is kept.
+    fn take(&mut self, program: usize) -> Option<Taken> {
+        let taken = self.remove(program)?;
+        if matches!(taken, Taken::Evicted(_)) {
+            self.left.rebuilt += 1;
+        }
+        Some(taken)
     }
 }
 
-/// How many made compute entries the host has not taken, and the bytes of
-/// HLSL, of program dwords (kept for replay's slot survey) and of shape
-/// tables the host uploads to buffers (§12.4 step 36) they hold, for the
-/// run's measure line: entries of programs the host never asks for stay
-/// held for the run.
-pub fn compute_entries_left() -> (usize, usize, usize, usize) {
+/// How many made compute entries the host has not taken and what they
+/// hold, for the run's measure line: entries of programs the host never
+/// asks for stay held for the run, up to [`COMPUTE_ENTRIES_SWITCH`].
+pub fn compute_entries_left() -> ComputeEntriesLeft {
     COMPUTE_ENTRIES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .left()
+        .left
 }
 
-/// The bytes the untaken compute entries hold, their HLSL, program dwords
-/// and shape tables together, for the `[measure] memory` line; `None`,
-/// without waiting, while another thread holds them.
+/// The bytes the untaken compute entries hold, their HLSL, program dwords,
+/// shape tables and kept code together, for the `[measure] memory` line;
+/// `None`, without waiting, while another thread holds them.
 pub fn compute_entries_bytes() -> Option<usize> {
     anaconda_memory::if_free(&COMPUTE_ENTRIES, |entries| {
-        let (_, hlsl, program, tables) = entries.left();
-        hlsl + program + tables
+        entries.made_bytes() + entries.left.code
     })
 }
 
@@ -1700,7 +1854,7 @@ fn compute_form(program: usize, code: &[u8]) -> (ComputeForm, Vec<String>) {
                 COMPUTE_ENTRIES
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .insert(program, entry);
+                    .insert(program, entry, Arc::from(code), entries_bound());
                 recorded::ComputeForm::Waves
             }
             Err(ComputeNotMade::Undescribed(_)) => recorded::ComputeForm::Undescribed,
@@ -2940,7 +3094,7 @@ pub(crate) mod tests {
             step_limit: 7,
         };
         let mut entries = COMPUTE_ENTRIES.lock().unwrap();
-        entries.insert(PROGRAM, entry);
+        entries.insert(PROGRAM, entry, code_of(1), usize::MAX);
         drop(entries);
         let program = ComputeProgram {
             hlsl: "entry".to_string(),
@@ -2961,9 +3115,10 @@ pub(crate) mod tests {
         assert!(Described.compute(PROGRAM).is_err(), "taken");
     }
 
-    #[test]
-    fn compute_entries_keep_the_bytes_of_hlsl_and_program_they_hold() {
-        let entry = |hlsl: &str, dwords: usize, tables: usize| ComputeEntry {
+    /// A synthetic compute entry of `hlsl`, `dwords` program dwords and
+    /// `tables` shape table dwords.
+    fn sized_entry(hlsl: &str, dwords: usize, tables: usize) -> ComputeEntry {
+        ComputeEntry {
             hlsl: hlsl.to_string(),
             stops: Vec::new(),
             stop_names: Vec::new(),
@@ -2982,19 +3137,94 @@ pub(crate) mod tests {
             shape_rows: tables / 2,
             threads: 64,
             step_limit: 7,
-        };
+        }
+    }
+
+    /// Synthetic code of `len` bytes.
+    fn code_of(len: usize) -> Arc<[u8]> {
+        vec![0xA5; len].into()
+    }
+
+    /// `left` as (entries, hlsl, program, tables, code).
+    fn sums(left: ComputeEntriesLeft) -> (usize, usize, usize, usize, usize) {
+        (
+            left.entries,
+            left.hlsl,
+            left.program,
+            left.tables,
+            left.code,
+        )
+    }
+
+    #[test]
+    fn compute_entries_keep_the_bytes_of_hlsl_and_program_they_hold() {
+        let all = usize::MAX;
         let mut entries = ComputeEntries::new();
-        assert_eq!(entries.left(), (0, 0, 0, 0));
-        entries.insert(1, entry("abcd", 3, 4));
-        entries.insert(2, entry("ef", 2, 0));
-        assert_eq!(entries.left(), (2, 6, 20, 16));
-        entries.insert(1, entry("g", 1, 2));
-        assert_eq!(entries.left(), (2, 3, 12, 8), "replaced");
-        assert_eq!(entries.take(2).map(|e| e.hlsl), Some("ef".to_string()));
+        assert_eq!(entries.left, ComputeEntriesLeft::default());
+        entries.insert(1, sized_entry("abcd", 3, 4), code_of(5), all);
+        entries.insert(2, sized_entry("ef", 2, 0), code_of(1), all);
+        assert_eq!(sums(entries.left), (2, 6, 20, 16, 6));
+        entries.insert(1, sized_entry("g", 1, 2), code_of(3), all);
+        assert_eq!(sums(entries.left), (2, 3, 12, 8, 4), "replaced");
+        assert_eq!(entries.order, [2, 1], "no program twice");
+        let Some(Taken::Made(taken)) = entries.take(2) else {
+            panic!("made");
+        };
+        assert_eq!(taken.hlsl, "ef");
         assert!(entries.take(2).is_none(), "taken");
-        assert_eq!(entries.left(), (1, 1, 4, 8));
+        assert_eq!(sums(entries.left), (1, 1, 4, 8, 3));
         assert!(entries.take(1).is_some());
-        assert_eq!(entries.left(), (0, 0, 0, 0), "all released");
+        assert_eq!(entries.left, ComputeEntriesLeft::default(), "all released");
+        assert!(entries.order.is_empty());
+    }
+
+    #[test]
+    fn past_the_bound_the_oldest_compute_entries_are_dropped_for_their_code() {
+        // Each entry holds 4 HLSL + 4 program + 0 table bytes.
+        const EACH: usize = 8;
+        let mut entries = ComputeEntries::new();
+        for program in 0..3 {
+            entries.insert(program, sized_entry("abcd", 1, 0), code_of(2), 2 * EACH);
+        }
+        assert_eq!(entries.left.evicted, 1, "the oldest went");
+        assert_eq!(sums(entries.left), (2, 8, 8, 0, 6), "its code is kept");
+        assert!(entries.made_bytes() <= 2 * EACH);
+        assert_eq!(entries.order, [1, 2]);
+        let Some(Taken::Evicted(code)) = entries.take(0) else {
+            panic!("dropped for the bound");
+        };
+        assert_eq!(code.len(), 2);
+        assert_eq!(entries.left.rebuilt, 1);
+        assert!(entries.take(0).is_none(), "taken");
+        assert!(matches!(entries.take(1), Some(Taken::Made(_))));
+        assert_eq!(entries.left.rebuilt, 1, "a made take is no rebuild");
+    }
+
+    #[test]
+    fn the_newest_compute_entry_is_kept_even_alone_above_the_bound() {
+        let mut entries = ComputeEntries::new();
+        entries.insert(7, sized_entry("abcd", 1, 0), code_of(1), 1);
+        assert_eq!(entries.left.entries, 1);
+        entries.insert(8, sized_entry("abcd", 1, 0), code_of(1), 1);
+        assert_eq!((entries.left.entries, entries.left.evicted), (1, 1));
+        assert_eq!(entries.order, [8]);
+    }
+
+    #[test]
+    fn a_bound_of_no_mib_is_the_default() {
+        let default = entries_bound_of(COMPUTE_ENTRIES_MIB_DEFAULT);
+        assert_eq!(entries_bound_of(0), default);
+        assert_eq!(entries_bound_of(1), 1 << 20);
+        assert_eq!(entries_bound_of(u64::MAX), usize::MAX, "saturated");
+    }
+
+    #[test]
+    fn an_evicted_compute_entry_is_lowered_again_when_the_host_takes_it() {
+        // Not a container: the second lowering is refused, and said.
+        let refused = taken_program(3, Taken::Evicted(code_of(4))).unwrap_err();
+        assert!(refused.contains("second lowering failed"), "{refused}");
+        let made = taken_program(3, Taken::Made(Box::new(sized_entry("x", 1, 0))));
+        assert_eq!(made.map(|p| p.hlsl), Ok("x".to_string()));
     }
 
     #[test]
