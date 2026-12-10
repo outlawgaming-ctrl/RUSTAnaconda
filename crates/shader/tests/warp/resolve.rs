@@ -1183,9 +1183,11 @@ fn a_mesh_pipeline_raised_while_it_compiles_is_counted_wanted_until_made() {
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
-    let described = mesh_described();
     let none = HashSet::new();
     for tiers_on in [true, false] {
+        // Fresh texts each pass: a host cache releases the texts it
+        // compiled, and a second cache cannot compile released ones.
+        let described = mesh_described();
         let mut draws = DrawPipelines::new(gpu.device().clone());
         draws.compile_aside();
         if tiers_on {
