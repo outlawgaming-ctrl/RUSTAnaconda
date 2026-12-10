@@ -52,6 +52,10 @@ pub struct ViewSample {
     pub page: u64,
     pub before: Vec<u16>,
     pub after: Vec<u16>,
+    /// The OS refused the view's query or trim: its masks are unread, so
+    /// its pages are held out of the cold set (counted as not quiet), not
+    /// counted untouched.
+    pub refused: bool,
 }
 
 /// What one sample found, in bytes.
@@ -67,10 +71,16 @@ pub struct Rollup {
     /// ([`Alias::ALL`] order); a page touched through two kinds counts in
     /// both.
     pub touched_by: [u64; 3],
-    /// Frames still in the working set after the trim, by kind of view.
+    /// Bytes of 4 KiB frames still in the working set after the trim, by
+    /// kind of view, summed per view: a frame present through two aliases
+    /// counts twice, so this is not comparable with the distinct pages.
     pub kept_by: [u64; 3],
+    /// Distinct pool pages with any frame still present after the trim,
+    /// through any view.
+    pub kept: u64,
     /// Distinct pool pages untouched for at least each of [`COLD_AFTER`]
-    /// samples in a row.
+    /// samples in a row. A page with a frame the trim left, or seen through
+    /// a refused view, is never cold: a trim could not hand it back.
     pub cold: [u64; 4],
 }
 
@@ -90,7 +100,9 @@ impl Census {
     /// Takes one sample of `views` and rolls it up per pool page.
     pub fn sample(&mut self, views: &[ViewSample]) -> Rollup {
         self.samples += 1;
-        let mut touched: HashMap<u64, [bool; 3]> = HashMap::new();
+        // By pool page: touched through each kind, a frame the trim left,
+        // and a refused view.
+        let mut touched: HashMap<u64, ([bool; 3], bool, bool)> = HashMap::new();
         let mut kept = HashMap::new();
         let mut kept_by = [0u64; 3];
         for view in views {
@@ -98,8 +110,10 @@ impl Census {
             for (i, (&before, &after)) in pages.enumerate() {
                 let at = view.at + i as u64 * POOL_PAGE_BYTES;
                 let stayed = self.kept.get(&at).copied().unwrap_or(0);
-                let by = touched.entry(view.page + i as u64).or_default();
+                let (by, left, refused) = touched.entry(view.page + i as u64).or_default();
                 by[view.alias.index()] |= before & !stayed != 0;
+                *left |= after != 0;
+                *refused |= view.refused;
                 if after != 0 {
                     kept.insert(at, after);
                     kept_by[view.alias.index()] += u64::from(after.count_ones()) * FRAME_BYTES;
@@ -114,17 +128,19 @@ impl Census {
             kept_by,
             ..Rollup::default()
         };
-        for (&page, by) in &touched {
+        for (&page, &(by, left, refused)) in &touched {
             let any = by.iter().any(|&t| t);
+            let held = left || refused;
             // A page that was not mapped at the last sample is new: not cold.
             let run = match quiet.get(&page) {
-                Some(&run) if !any => run + 1,
+                Some(&run) if !any && !held => run + 1,
                 _ => 0,
             };
+            rollup.kept += u64::from(left) * POOL_PAGE_BYTES;
             if any {
                 rollup.touched += POOL_PAGE_BYTES;
             }
-            for (count, &t) in rollup.touched_by.iter_mut().zip(by) {
+            for (count, t) in rollup.touched_by.iter_mut().zip(by) {
                 *count += u64::from(t) * POOL_PAGE_BYTES;
             }
             for (count, &after) in rollup.cold.iter_mut().zip(&COLD_AFTER) {
@@ -149,6 +165,7 @@ mod tests {
             page,
             before: before.to_vec(),
             after: after.to_vec(),
+            refused: false,
         }
     }
 
@@ -233,14 +250,29 @@ mod tests {
         let first = census.sample(&pinned);
         assert_eq!(first.kept_by, [0, 0, 16 * FRAME_BYTES]);
         assert_eq!(first.touched, PAGE);
-        // Still present only because the trim left them: not a touch.
+        // Still present only because the trim left them: not a touch, and
+        // not cold either, as a trim cannot hand them back.
         let second = census.sample(&pinned);
         assert_eq!(second.touched, 0);
-        assert_eq!(second.cold, [PAGE, 0, 0, 0]);
+        assert_eq!(second.kept, PAGE);
+        assert_eq!(second.cold, [0; 4]);
         // A frame that came back after a trim that removed it is a touch.
         let mut census = Census::default();
         census.sample(&[view(Alias::Gpu, 0x40_0000, 9, &[0b11], &[0b01])]);
         let back = census.sample(&[view(Alias::Gpu, 0x40_0000, 9, &[0b11], &[0b01])]);
         assert_eq!(back.touched_by, [0, 0, PAGE]);
+    }
+
+    #[test]
+    fn a_refused_view_s_page_is_neither_touched_nor_cold() {
+        let mut census = Census::default();
+        let quiet = [view(Alias::Pool, 0, 5, &[0], &[0])];
+        census.sample(&quiet);
+        assert_eq!(census.sample(&quiet).cold, [PAGE, 0, 0, 0]);
+        let mut refused = view(Alias::Pool, 0, 5, &[0], &[0]);
+        refused.refused = true;
+        let rollup = census.sample(&[refused]);
+        assert_eq!(rollup.touched, 0);
+        assert_eq!(rollup.cold, [0; 4], "its run starts again");
     }
 }

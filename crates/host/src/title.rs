@@ -477,9 +477,9 @@ fn stopped(
 /// then the `[measure] sections` line of what the run did with each 2 MiB
 /// section of GPU-visible memory (step 67.1): both read running totals
 /// only. While `ANACONDA_POOL_TOUCH_CENSUS` is on, the `[measure] pool
-/// touch` line follows (step 67.9), sampled after the memory line is
-/// read, so its trim lowers the next line's resident figures, not this
-/// one's.
+/// touch` line follows at a frame's line (step 67.9), sampled after the
+/// memory line is read, so its trim lowers the next line's resident
+/// figures, not this one's.
 fn memory_text(
     frame: Option<u64>,
     host: Option<HostCounters>,
@@ -495,8 +495,12 @@ fn memory_text(
     let homes = host
         .and_then(|h| h.homes)
         .map_or(String::new(), |h| h.to_string());
-    // The pool touch census's line, only while it is on (step 67.9).
-    let touch = anaconda_api::pool_touch_line(|| host_resident_split().map(|s| s.private_commit))
+    // The pool touch census's line, only while it is on and only at a
+    // frame's line: none at the end of a run or a stop (step 67.9).
+    let touch = frame
+        .and_then(|_| {
+            anaconda_api::pool_touch_line(|| host_resident_split().map(|s| s.private_commit))
+        })
         .map_or(String::new(), |line| format!("\n{line}"));
     format!("{memory}\n{sections}{twins}{homes}{touch}")
 }

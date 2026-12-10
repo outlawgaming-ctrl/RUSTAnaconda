@@ -342,9 +342,6 @@ fn pieces(offset: u64, len: u64) -> impl Iterator<Item = (u64, u64, std::ops::Ra
 /// page between requests: run 85). `false`, with the pieces before it
 /// written, at a page no allocation holds.
 pub(crate) fn write_pages(entries: *const u64, offset: u64, data: &[u8]) -> bool {
-    if census::on() {
-        census::host_wrote(pieces(offset, data.len() as u64).count() as u64);
-    }
     let p = physical();
     pieces(offset, data.len() as u64).all(|(i, at, range)| {
         // SAFETY: the title's page-number table, one entry per page the
@@ -355,10 +352,15 @@ pub(crate) fn write_pages(entries: *const u64, offset: u64, data: &[u8]) -> bool
             .sections
             .iter()
             .find(|s| number % FRAMES_PER_PAGE == 0 && s.first <= page && page < s.first + s.count);
-        section.is_some_and(|s| {
+        let wrote = section.is_some_and(|s| {
             let bytes = &data[range.start as usize..range.end as usize];
             os::write(s.handle, (page - s.first) * PAGE, at, bytes)
-        })
+        });
+        // Only a piece written counts (step 67.9).
+        if wrote && census::on() {
+            census::host_wrote(1);
+        }
+        wrote
     })
 }
 

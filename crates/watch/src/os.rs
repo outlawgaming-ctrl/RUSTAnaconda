@@ -104,8 +104,6 @@ impl WriteWatch {
     }
 }
 
-// An expected list of dirty ranges often holds one range.
-#[allow(clippy::single_range_in_vec_init)]
 /// Fills each of `pages` from the working set of this process, one call
 /// for them all; `false` when the OS refuses the query, the records then
 /// unread. Touches none of the pages.

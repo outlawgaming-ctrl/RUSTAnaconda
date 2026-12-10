@@ -257,6 +257,9 @@ fn home_free_len(run: &RunContext, address: u64, size: u64, free_type: u32) -> O
 /// while the pool touch census is on (docs/shader-draw-form.md §12.4 step
 /// 67.9), so its line can split the process's private commit into the
 /// title's and the rest. An address inside an allocation stands for it.
+/// A lower bound: the title's own calls to the kernel's `VirtualAlloc`
+/// (not hooked), allocations served by a home, its C runtime heap and its
+/// image are not here.
 // shortcut: one set for the process, as the census is one.
 static TITLE_ALLOCATIONS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 
@@ -281,19 +284,29 @@ fn title_released(address: u64) {
 /// The title's private commit: the committed private bytes of every live
 /// allocation it was given, and how many there are; `None` while a title
 /// thread holds the set. Addresses kept are folded into their allocation's
-/// base, and ones no allocation holds any more are dropped.
+/// base, and ones no allocation holds any more are dropped; one the title
+/// released meanwhile stays released.
 pub(crate) fn title_commit() -> Option<(u64, u64)> {
     let kept = anaconda_memory::if_free(&TITLE_ALLOCATIONS, BTreeSet::clone)?;
-    let bases: BTreeSet<u64> = kept
-        .iter()
-        .filter_map(|&a| os::allocation_base(a))
-        .collect();
+    let found: Vec<(u64, Option<u64>)> =
+        kept.iter().map(|&a| (a, os::allocation_base(a))).collect();
+    let bases: BTreeSet<u64> = found.iter().filter_map(|&(_, base)| base).collect();
     let bytes = bases.iter().map(|&base| os::private_commit(base)).sum();
     if let Ok(mut held) = TITLE_ALLOCATIONS.try_lock() {
-        held.retain(|a| !kept.contains(a));
-        held.extend(&bases);
+        fold(&mut held, &found);
     }
     Some((bytes, bases.len() as u64))
+}
+
+/// Replaces each address of `found` still in `held` by its allocation's
+/// base, or drops it when it has none; an address no longer held was
+/// released after it was read, so its base is not put back.
+fn fold(held: &mut BTreeSet<u64>, found: &[(u64, Option<u64>)]) {
+    for &(address, base) in found {
+        if held.remove(&address) {
+            held.extend(base);
+        }
+    }
 }
 
 /// Whether the import `name` (`dll!function`) is the kernel's
@@ -507,6 +520,19 @@ mod tests {
     use anaconda_measure::HatchTally;
     use anaconda_memory::GpuMemory;
     use std::sync::Arc;
+
+    #[test]
+    fn a_fold_puts_back_no_base_of_an_address_released_meanwhile() {
+        let mut held = BTreeSet::from([0x10_1000, 0x20_0000]);
+        // 0x30_0000 was released after the copy; 0x20_0000 is gone.
+        let found = [
+            (0x10_1000, Some(0x10_0000)),
+            (0x20_0000, None),
+            (0x30_0000, Some(0x30_0000)),
+        ];
+        fold(&mut held, &found);
+        assert_eq!(held, BTreeSet::from([0x10_0000]));
+    }
 
     #[test]
     fn the_title_s_start_up_requests_keep_only_host_flags() {

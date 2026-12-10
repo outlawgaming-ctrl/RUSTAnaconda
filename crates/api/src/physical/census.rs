@@ -12,12 +12,21 @@
 //! the pages out of the working set and keeps their contents, answering
 //! `ERROR_NOT_LOCKED`), and asked again. A view unmapped meanwhile reads as
 //! not present, and a trim of an address that holds something else by then
-//! only trims it. No GPU call is made, no protection changed and no handler
-//! installed.
+//! only trims it. A trim that succeeds has unlocked pages someone locked
+//! (no host code locks any, so a driver did): it is counted apart, as
+//! `Hatch::PoolCensusUnlocked`. No GPU call is made, no protection changed
+//! and no handler installed.
+//!
+//! Leaving the working set is not the same as freeing RAM: a page a driver
+//! pins by locking its physical frame can leave the working set and keep
+//! its RAM. So the line also reads the system's available RAM before and
+//! after the sample.
 
 use super::{Physical, PAGE, PHYSICAL};
 use anaconda_measure::memory::size_text;
+use anaconda_measure::Hatch;
 use anaconda_memory::touch::{Alias, Census, Rollup, ViewSample, COLD_AFTER, POOL_PAGE_BYTES};
+use anaconda_native::with_run;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, TryLockError};
 use std::time::Instant;
@@ -96,22 +105,45 @@ struct Found {
     views: usize,
     /// Views whose query or trim the OS refused.
     refused: usize,
+    /// Views whose trim unlocked pages someone had locked.
+    unlocked: usize,
     host_written: u64,
-    millis: u128,
+    /// The system's available RAM before and after the sample, when read.
+    available: Option<(u64, u64)>,
+}
+
+/// What a trim did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trim {
+    /// The pages were not locked: they left the working set.
+    Trimmed,
+    /// The pages were locked: the call unlocked them, and trimmed nothing.
+    Unlocked,
+    /// The OS refused the call.
+    Refused,
+}
+
+/// What [`sample`] found: the roll-up, the views refused and unlocked.
+struct Sampled {
+    rollup: Rollup,
+    refused: usize,
+    unlocked: usize,
 }
 
 /// Samples, trims and samples again each of `views`, and rolls the samples
 /// up in `census`.
-fn sample(census: &mut Census, views: &[Seen]) -> (Rollup, usize) {
-    let mut refused = 0;
+fn sample(census: &mut Census, views: &[Seen]) -> Sampled {
+    let (mut refused, mut unlocked) = (0, 0);
     let mut buffer = Vec::new();
     let samples: Vec<ViewSample> = views
         .iter()
         .map(|v| {
             let before = os::present(v.at, v.len, &mut buffer);
-            let trimmed = os::trim(v.at, v.len);
+            let trim = os::trim(v.at, v.len);
             let after = os::present(v.at, v.len, &mut buffer);
-            refused += usize::from(before.is_none() || after.is_none() || !trimmed);
+            let no = before.is_none() || after.is_none() || trim == Trim::Refused;
+            refused += usize::from(no);
+            unlocked += usize::from(trim == Trim::Unlocked);
             let pages = (v.len / PAGE) as usize;
             ViewSample {
                 alias: v.alias,
@@ -119,16 +151,20 @@ fn sample(census: &mut Census, views: &[Seen]) -> (Rollup, usize) {
                 page: v.page,
                 before: before.unwrap_or_else(|| vec![0; pages]),
                 after: after.unwrap_or_else(|| vec![0; pages]),
+                refused: no,
             }
         })
         .collect();
-    (census.sample(&samples), refused)
+    Sampled {
+        rollup: census.sample(&samples),
+        refused,
+        unlocked,
+    }
 }
 
 /// Runs one census, or `None` while another thread holds the table or the
 /// census.
 fn census() -> Option<Found> {
-    let start = Instant::now();
     let views = anaconda_memory::if_free(&PHYSICAL, views_in)?;
     let mut held = match CENSUS.try_lock() {
         Ok(held) => held,
@@ -136,14 +172,32 @@ fn census() -> Option<Found> {
         Err(TryLockError::WouldBlock) => return None,
     };
     let census = held.get_or_insert_with(Census::default);
-    let (rollup, refused) = sample(census, &views);
+    let before = os::available();
+    let sampled = sample(census, &views);
+    let after = os::available();
     Some(Found {
-        rollup,
+        rollup: sampled.rollup,
         views: views.len(),
-        refused,
+        refused: sampled.refused,
+        unlocked: sampled.unlocked,
         host_written: HOST_WRITTEN.swap(0, Ordering::Relaxed) * PAGE,
-        millis: start.elapsed().as_millis(),
+        available: before.zip(after),
     })
+}
+
+/// Counts in the run what a census skipped or forced: one
+/// `PoolCensusSkipped` for a busy census and each refused view, one
+/// `PoolCensusUnlocked` for each view whose trim unlocked pages.
+fn count_hatches(found: Option<&Found>) {
+    let (skipped, unlocked) = found.map_or((1, 0), |f| (f.refused, f.unlocked));
+    with_run(|r| {
+        for _ in 0..skipped {
+            r.hatches.add(Hatch::PoolCensusSkipped);
+        }
+        for _ in 0..unlocked {
+            r.hatches.add(Hatch::PoolCensusUnlocked);
+        }
+    });
 }
 
 /// The `[measure] pool touch` line for the memory line, with the
@@ -151,9 +205,12 @@ fn census() -> Option<Found> {
 /// it; `None`, asking nothing, while the census is off.
 pub fn pool_touch_line(private_commit: impl FnOnce() -> Option<u64>) -> Option<String> {
     on().then(|| {
+        let start = Instant::now();
         let found = census();
+        count_hatches(found.as_ref());
         let title = super::super::xmem::title_commit();
-        line(found, title, private_commit())
+        let private = private_commit();
+        line(found, title, private, start.elapsed().as_millis())
     })
 }
 
@@ -169,9 +226,15 @@ fn by_kind(bytes: [u64; 3]) -> String {
 }
 
 /// The line's text, from a census (`None`: busy), the title's private
-/// commit and its allocations (`None`: busy) and the process's.
-fn line(found: Option<Found>, title: Option<(u64, u64)>, private: Option<u64>) -> String {
-    let mut out = String::from("[measure] pool touch: ");
+/// commit and its allocations (`None`: busy), the process's, and the
+/// milliseconds the whole line took.
+fn line(
+    found: Option<Found>,
+    title: Option<(u64, u64)>,
+    private: Option<u64>,
+    millis: u128,
+) -> String {
+    let mut out = format!("[measure] pool touch: in {millis} ms, ");
     match found {
         None => out.push_str("busy"),
         Some(f) => {
@@ -179,26 +242,34 @@ fn line(found: Option<Found>, title: Option<(u64, u64)>, private: Option<u64>) -
             let cold: Vec<String> = r.cold.iter().map(|&b| size_text(b)).collect();
             let after: Vec<String> = COLD_AFTER.iter().map(u32::to_string).collect();
             out.push_str(&format!(
-                "sample {} of {} views in {} ms ({} refused), live {}, touched {} ({}), host wrote {}, present after trim: {}, cold for {} lines {}",
+                "sample {} of {} views ({} refused, {} unlocked), pages live {}, touched {} ({}), host wrote {}, left by the trim {}, cold for {} lines {}; frames present after trim, per view: {}",
                 r.sample,
                 f.views,
-                f.millis,
                 f.refused,
+                f.unlocked,
                 size_text(r.live),
                 size_text(r.touched),
                 by_kind(r.touched_by),
                 size_text(f.host_written),
-                by_kind(r.kept_by),
+                size_text(r.kept),
                 after.join("/"),
                 cold.join("/"),
+                by_kind(r.kept_by),
             ));
+            if let Some((before, after)) = f.available {
+                out.push_str(&format!(
+                    "; available RAM {} before the sample, {} after",
+                    size_text(before),
+                    size_text(after)
+                ));
+            }
         }
     }
     match title {
         None => out.push_str("; title private commit busy"),
         Some((bytes, count)) => {
             out.push_str(&format!(
-                "; title private commit {} in {count} allocations",
+                "; title private commit at least {} in {count} allocations",
                 size_text(bytes)
             ));
             if let Some(private) = private {
@@ -214,11 +285,15 @@ fn line(found: Option<Found>, title: Option<(u64, u64)>, private: Option<u64>) -
 
 #[cfg(windows)]
 mod os {
+    use super::Trim;
     use anaconda_memory::touch::{FRAME_BYTES, POOL_PAGE_BYTES};
     use anaconda_watch::{query_working_set, WorkingSetPage};
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_LOCKED};
     use windows_sys::Win32::System::Memory::VirtualUnlock;
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetPerformanceInfo, PERFORMANCE_INFORMATION,
+    };
 
     /// The most records one working-set query asks about.
     const QUERY_PAGES: usize = 4096;
@@ -229,6 +304,7 @@ mod os {
     /// at `at`, in batches through `buffer`; `None` when a query was
     /// refused.
     pub(super) fn present(at: u64, len: u64, buffer: &mut Vec<WorkingSetPage>) -> Option<Vec<u16>> {
+        debug_assert_eq!(len % POOL_PAGE_BYTES, 0, "a view is whole pool pages");
         let frames = len / FRAME_BYTES;
         let mut masks = vec![0u16; (len / POOL_PAGE_BYTES) as usize];
         let mut first = 0;
@@ -249,14 +325,34 @@ mod os {
         Some(masks)
     }
 
-    /// Takes the `len` bytes at `at` out of the working set, contents kept;
-    /// whether the OS did (it answers `ERROR_NOT_LOCKED` when it did).
-    pub(super) fn trim(at: u64, len: u64) -> bool {
+    /// Takes the `len` bytes at `at` out of the working set, contents kept
+    /// (the OS answers `ERROR_NOT_LOCKED` when it did); a success means
+    /// the pages were locked and are now unlocked, not trimmed.
+    pub(super) fn trim(at: u64, len: u64) -> Trim {
         // SAFETY: an address range only; nothing is read or written, and an
         // address no longer mapped is refused.
         let unlocked = unsafe { VirtualUnlock(at as *const c_void, len as usize) };
+        if unlocked != 0 {
+            return Trim::Unlocked;
+        }
         // SAFETY: reads this thread's last error.
-        unlocked != 0 || unsafe { GetLastError() } == ERROR_NOT_LOCKED
+        if unsafe { GetLastError() } == ERROR_NOT_LOCKED {
+            Trim::Trimmed
+        } else {
+            Trim::Refused
+        }
+    }
+
+    /// The system's available RAM (free, zeroed and standby pages), or
+    /// `None` when the OS does not say.
+    pub(super) fn available() -> Option<u64> {
+        // SAFETY: zeroes are a valid PERFORMANCE_INFORMATION.
+        let mut info: PERFORMANCE_INFORMATION = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of_val(&info) as u32;
+        info.cb = size;
+        // SAFETY: a query into a buffer of `size` bytes.
+        let read = unsafe { K32GetPerformanceInfo(&mut info, size) };
+        (read != 0).then(|| (info.PhysicalAvailable as u64).saturating_mul(info.PageSize as u64))
     }
 }
 
@@ -267,8 +363,12 @@ mod os {
         Some(vec![0; (len / super::PAGE) as usize])
     }
 
-    pub(super) fn trim(_: u64, _: u64) -> bool {
-        true
+    pub(super) fn trim(_: u64, _: u64) -> super::Trim {
+        super::Trim::Trimmed
+    }
+
+    pub(super) fn available() -> Option<u64> {
+        None
     }
 }
 
@@ -348,19 +448,19 @@ mod tests {
     #[test]
     fn aliased_views_count_their_pages_once() {
         let mut census = Census::default();
-        let (rollup, refused) = sample(&mut census, &views_in(&table()));
+        let sampled = sample(&mut census, &views_in(&table()));
         // Pages 1 to 4 in the pool, 2 in a slot, 1 and 2 and 3 at GPU
         // addresses: four distinct pages.
-        assert_eq!(rollup.live, 4 * PAGE);
-        assert_eq!(refused, 0);
+        assert_eq!(sampled.rollup.live, 4 * PAGE);
+        assert_eq!((sampled.refused, sampled.unlocked), (0, 0));
     }
 
     #[test]
     fn the_line_says_busy_and_the_rest_of_private_commit() {
-        let text = line(None, Some((3 << 20, 2)), Some(10 << 20));
+        let text = line(None, Some((3 << 20, 2)), Some(10 << 20), 1);
         assert_eq!(
             text,
-            "[measure] pool touch: busy; title private commit 3.0 MiB in 2 allocations, the rest of private commit 7.0 MiB"
+            "[measure] pool touch: in 1 ms, busy; title private commit at least 3.0 MiB in 2 allocations, the rest of private commit 7.0 MiB"
         );
         let found = Found {
             rollup: Rollup {
@@ -369,17 +469,19 @@ mod tests {
                 touched: PAGE,
                 touched_by: [0, PAGE, 0],
                 kept_by: [0, 0, 2 * PAGE],
+                kept: PAGE,
                 cold: [3 * PAGE, 0, 0, 0],
             },
             views: 4,
             refused: 1,
+            unlocked: 1,
             host_written: PAGE,
-            millis: 5,
+            available: Some((2 << 20, 3 << 20)),
         };
-        let text = line(Some(found), None, Some(1));
+        let text = line(Some(found), None, Some(1), 5);
         assert_eq!(
             text,
-            "[measure] pool touch: sample 2 of 4 views in 5 ms (1 refused), live 256 KiB, touched 64 KiB (pool range 0 KiB, CPU slots 64 KiB, GPU ranges 0 KiB), host wrote 64 KiB, present after trim: pool range 0 KiB, CPU slots 0 KiB, GPU ranges 128 KiB, cold for 1/2/4/8 lines 192 KiB/0 KiB/0 KiB/0 KiB; title private commit busy"
+            "[measure] pool touch: in 5 ms, sample 2 of 4 views (1 refused, 1 unlocked), pages live 256 KiB, touched 64 KiB (pool range 0 KiB, CPU slots 64 KiB, GPU ranges 0 KiB), host wrote 64 KiB, left by the trim 64 KiB, cold for 1/2/4/8 lines 192 KiB/0 KiB/0 KiB/0 KiB; frames present after trim, per view: pool range 0 KiB, CPU slots 0 KiB, GPU ranges 128 KiB; available RAM 2.0 MiB before the sample, 3.0 MiB after; title private commit busy"
         );
     }
 
@@ -392,7 +494,7 @@ mod tests {
     }
 
     #[test]
-    fn the_census_is_busy_and_trims_nothing_while_the_table_is_held() {
+    fn the_census_is_busy_while_the_table_is_held() {
         let held = super::super::physical();
         assert!(census().is_none());
         drop(held);
@@ -439,12 +541,15 @@ mod tests {
         ];
         let mut census = Census::default();
         // The first sample trims both views.
-        let (_, refused) = sample(&mut census, &views);
-        assert_eq!(refused, 0);
+        assert_eq!(sample(&mut census, &views).refused, 0);
         // SAFETY: the first view's read-write page.
         unsafe { (first as *mut u64).write_volatile(0x5eed) };
-        let (rollup, refused) = sample(&mut census, &views);
-        assert_eq!(refused, 0);
+        let Sampled {
+            rollup,
+            refused,
+            unlocked,
+        } = sample(&mut census, &views);
+        assert_eq!((refused, unlocked), (0, 0));
         assert_eq!(rollup.live, PAGE);
         assert_eq!(rollup.touched_by, [PAGE, 0, 0], "only the view written");
         assert_eq!(rollup.kept_by, [0, 0, 0], "both views trimmed");
