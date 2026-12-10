@@ -23,7 +23,11 @@ use std::ffi::c_void;
 use std::fmt;
 use std::sync::{Mutex, MutexGuard};
 
+mod census;
 mod span;
+
+pub(crate) use census::on as census_on;
+pub use census::pool_touch_line;
 
 /// The console's physical page: 64 KiB.
 pub(crate) const PAGE: u64 = 1 << 16;
@@ -348,10 +352,15 @@ pub(crate) fn write_pages(entries: *const u64, offset: u64, data: &[u8]) -> bool
             .sections
             .iter()
             .find(|s| number % FRAMES_PER_PAGE == 0 && s.first <= page && page < s.first + s.count);
-        section.is_some_and(|s| {
+        let wrote = section.is_some_and(|s| {
             let bytes = &data[range.start as usize..range.end as usize];
             os::write(s.handle, (page - s.first) * PAGE, at, bytes)
-        })
+        });
+        // Only a piece written counts (step 67.9).
+        if wrote && census::on() {
+            census::host_wrote(1);
+        }
+        wrote
     })
 }
 

@@ -625,13 +625,27 @@ pub enum Hatch {
     /// commit split that time, so the cap did not act. Counted once per
     /// skipped check. Removed with [`Hatch::RamCapShed`].
     RamCapUnread,
+    /// A pool touch census (`ANACONDA_POOL_TOUCH_CENSUS`, §12.4 step
+    /// 67.9) skipped work: the line was busy (a title thread held the
+    /// physical-page table or the census), or the OS refused a view's
+    /// working-set query or trim, so that view's pages are neither touched
+    /// nor cold that line. Counted once per busy line and per refused view.
+    /// Removed with the switch in step 67.12.
+    PoolCensusSkipped,
+    /// A pool touch census's `VirtualUnlock` of a view succeeded: the
+    /// view's pages were locked (no host code locks any, so a driver did),
+    /// and the call unlocked them instead of trimming them, forcing a
+    /// change of their state. It is the direct sign that something pins
+    /// pool pages. Counted once per view per line. Removed with the switch
+    /// in step 67.12.
+    PoolCensusUnlocked,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 81] = [
+    pub const ALL: [Hatch; 83] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -713,6 +727,8 @@ impl Hatch {
         Hatch::RamCapShed,
         Hatch::RamCapStopped,
         Hatch::RamCapUnread,
+        Hatch::PoolCensusSkipped,
+        Hatch::PoolCensusUnlocked,
     ];
 
     /// The hatch's position in [`Self::ALL`].

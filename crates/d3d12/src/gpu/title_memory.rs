@@ -1914,39 +1914,24 @@ const RESIDENT_PAGES_MAX: u64 = 16;
 /// then queries by region. `VirtualQuery` sizes the region it answers for,
 /// which costs milliseconds over a title's large views (run 189).
 fn resident_pages(address: u64, end: u64, ok: impl Fn(u32) -> bool) -> Option<bool> {
-    use windows::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
-    use windows::Win32::System::Threading::GetCurrentProcess;
-    /// `PSAPI_WORKING_SET_EX_INFORMATION`: the address and its flags.
-    #[repr(C)]
-    struct Page {
-        at: usize,
-        flags: usize,
-    }
+    use anaconda_watch::{query_working_set, WorkingSetPage};
     let first = address / PAGE_BYTES;
     let last = end.checked_sub(1)? / PAGE_BYTES;
     if last - first >= RESIDENT_PAGES_MAX {
         return None;
     }
-    let mut pages: Vec<Page> = (first..=last)
-        .map(|p| Page {
-            at: (p * PAGE_BYTES) as usize,
-            flags: 0,
-        })
+    let mut pages: Vec<WorkingSetPage> = (first..=last)
+        .map(|p| WorkingSetPage::at(p * PAGE_BYTES))
         .collect();
-    let bytes = (pages.len() * size_of::<Page>()) as u32;
-    // SAFETY: `pages` is an array of the records the call fills, of `bytes`.
-    let read =
-        unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), pages.as_mut_ptr().cast(), bytes) };
-    if !read.as_bool() {
+    if !query_working_set(&mut pages) {
         return None;
     }
     let mut all = true;
     for page in &pages {
-        // Bit 0 is Valid; Win32Protection is the 11 bits from bit 4.
-        if page.flags & 1 == 0 {
+        if !page.present() {
             return None;
         }
-        all &= ok(((page.flags >> 4) & 0x7ff) as u32);
+        all &= ok(page.protection());
     }
     Some(all)
 }

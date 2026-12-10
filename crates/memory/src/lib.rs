@@ -23,6 +23,7 @@ pub mod list;
 pub mod sections;
 mod text;
 pub mod tiles;
+pub mod touch;
 pub mod twins;
 
 pub use text::{

@@ -314,7 +314,7 @@ pub const REGISTRY: &[Switch] = &[
         name: "ANACONDA_QUEUE_TILE_MAPPINGS",
         kind: Kind::Compare { delete_in_step: 9 },
         default: Default::Flag(false),
-        doc: "1 asks for the queue's page mappings (queue slot 31) as tile mappings of reserved buffers onto the pool's heap (docs/shader-draw-form.md §12.4 step 67.3): the tile probe runs once at start, each home on a device of its own made before the title's, and prints one [graphics] line (a home that removes its device is a driver reset on hardware, so turn it on only in runs agreed to in advance); until the tile path is built, each call is still served as views of the pool, counted Hatch::PageMappingNotTiled. 0 (the default) is the step 60b path, unchanged, and runs no probe. Default on in step 67.6; deleted with the views path's switch in design step 9.",
+        doc: "1 asks for the queue's page mappings (queue slot 31) as tile mappings of reserved buffers onto the pool's heap (docs/shader-draw-form.md §12.4 step 67.3): the tile probe runs once at start, each home on a device of its own made before the title's, and prints one [graphics] line (a home that removes its device is a driver reset on hardware, so turn it on only in runs agreed to in advance); until the tile path is built, each call is still served as views of the pool, counted Hatch::PageMappingNotTiled. 0 (the default) is the step 60b path, unchanged, and runs no probe. Stays off by default: no stage of the pool plan turns it on, and a tile design needs its own safety case agreed with the owner first. Deleted with the views path's switch in design step 9.",
     },
     Switch {
         name: "ANACONDA_VRAM_TWINS",
@@ -327,6 +327,12 @@ pub const REGISTRY: &[Switch] = &[
         kind: Kind::Performance,
         default: Default::Count(10240),
         doc: "The most MiB of title memory the card-memory twins of ANACONDA_VRAM_TWINS and the upload homes of ANACONDA_UPLOAD_HOMES may hold together (docs/shader-draw-form.md §12.4 steps 67.5 and 67.6; docs/design.md §2.5), so a run can test a smaller card or leave room for other work. The card's own budget, less 1 GiB, still holds under any value. A region past it keeps system RAM, counted Hatch::TwinSpilled or Hatch::UploadHomeSpilled. 0 sets no cap but the card's budget. Frames are the same under any value.",
+    },
+    Switch {
+        name: "ANACONDA_POOL_TOUCH_CENSUS",
+        kind: Kind::Debug,
+        default: Default::Flag(false),
+        doc: "1 adds a [measure] pool touch line after each frame's memory line of a title run (docs/shader-draw-form.md §12.4 step 67.9; docs/design.md §2.1, §2.5): for every view of the title's physical pages it asks the working set which 4 KiB pages are present, trims the view with VirtualUnlock (contents kept in the page file), and asks again; the line gives the distinct pool pages live, touched since the last line in all and through the pool range, the CPU slots and the GPU ranges, the pages the host wrote with no view, the pages the trim left and the pages untouched for 1, 2, 4 and 8 lines (a page the trim left is never cold), the 4 KiB frames present after the trim by kind of view (summed per view, so aliases count more than once), the system's available RAM before and after the sample, and a lower bound on the title's own private commit (its XMemVirtualAlloc and XMemAlloc allocations, live) against the rest of the process's. A page out of the working set is not proof its RAM is free, as a driver can lock its frames outside the working set: the available-RAM figures are the check. A VirtualUnlock that succeeds unlocked pages a driver locked; it is counted Hatch::PoolCensusUnlocked, and a busy line or a refused view Hatch::PoolCensusSkipped. The trim costs soft faults and the sample runs on the thread that writes the line, so frame times are not comparable with it on; what is drawn is the same. It makes no GPU call. 0 (the default): nothing is sampled, trimmed or kept. Deleted in step 67.12 of the pool plan, or with the plan.",
     },
     Switch {
         name: "ANACONDA_RAM_MIB",
