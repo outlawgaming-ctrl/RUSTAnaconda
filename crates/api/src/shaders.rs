@@ -558,15 +558,34 @@ fn step_limits() -> StepLimits {
 /// The line for `stage`'s code in title memory; and, the first time that
 /// code is seen, the lines that go before it: in a run that surveys its
 /// shaders, its survey (docs/shader-draw-form.md §10), then its evidence.
-fn of_code(stage: Stage, address: u64, len: u64) -> (String, Vec<String>) {
-    of_read(stage, address, len, title_bytes(address, len))
+/// The code is read and hashed here, once: what is read is given back
+/// with its hash, for the pipeline's entries, `None` when unreadable.
+fn of_code(stage: Stage, at: Blob) -> (String, Vec<String>, Shader) {
+    let read = title_bytes(at.address, at.len).map(|code| {
+        let hash = CodeHash::of(&code);
+        (code, hash)
+    });
+    let code = read.as_ref().map(|(code, hash)| (code.as_slice(), *hash));
+    let (line, first) = of_read(stage, at.address, at.len, code);
+    (line, first, (at, read))
 }
 
-/// As [`of_code`], for the `code` already read from `address`.
-fn of_read(stage: Stage, address: u64, len: u64, code: Option<Vec<u8>>) -> (String, Vec<String>) {
-    let (outcome, first) = code.map_or(("no readable code".to_string(), Vec::new()), |code| {
-        first_seen_unlocked(&REPORTS, CodeHash::of(&code), |_| report(&code, surveyed()))
-    });
+/// A shader as a pipeline's stream names it: where its code is, and the
+/// code read there with its hash, `None` when unreadable.
+type Shader = (Blob, Option<(Vec<u8>, CodeHash)>);
+
+/// As [`of_code`], for the `code` already read from `address`, with its
+/// hash.
+fn of_read(
+    stage: Stage,
+    address: u64,
+    len: u64,
+    code: Option<(&[u8], CodeHash)>,
+) -> (String, Vec<String>) {
+    let (outcome, first) = code.map_or(
+        ("no readable code".to_string(), Vec::new()),
+        |(code, hash)| first_seen_unlocked(&REPORTS, hash, |_| report(code, surveyed())),
+    );
     let first = first.into_iter();
     (
         format!("{stage:?} shader of {len:#x} bytes at {address:#x}: {outcome}"),
@@ -617,19 +636,19 @@ pub(crate) fn of_stream(
                 stage,
                 code: Some(code),
             } => {
-                let (line, first) = of_code(*stage, code.address, code.len);
+                let (line, first, shader) = of_code(*stage, *code);
                 // The first-seen lines first: they open the shader's mention
                 // in the log.
                 lines.extend(first);
                 lines.push(line);
                 match stage {
-                    Stage::Vertex => vertex = Some(*code),
+                    Stage::Vertex => vertex = Some(shader),
                     // The console's own record stands where the vertex
                     // shader does (run 53c). Its code is a mesh shader: a
                     // group of two whole waves, each lane a vertex and a
                     // primitive, which one lane alone cannot run (§12).
-                    Stage::Primitive => primitive = Some(*code),
-                    Stage::Pixel => pixel = Some(*code),
+                    Stage::Primitive => primitive = Some(shader),
+                    Stage::Pixel => pixel = Some(shader),
                     _ => {}
                 }
             }
@@ -738,14 +757,36 @@ struct Held {
 }
 
 impl Held {
-    /// `entry` held, its texts moved out of it.
-    fn new(mut entry: DrawEntry) -> Arc<Held> {
-        let text = Arc::new(ShaderText::new(std::mem::take(&mut entry.hlsl)));
+    /// `entry` held, its texts moved out of it, never dropped for the
+    /// bound.
+    #[cfg(test)]
+    fn new(entry: DrawEntry) -> Arc<Held> {
+        Held::kept(entry, None)
+    }
+
+    /// `entry` held, its texts moved out of it; with `again`, kept under
+    /// [`draw_text_bound`] and lowered again when dropped for it.
+    fn kept(mut entry: DrawEntry, again: Option<Relower>) -> Arc<Held> {
+        let hlsl = std::mem::take(&mut entry.hlsl);
         let waves = entry
             .mesh
             .as_mut()
-            .map(|mesh| Arc::new(ShaderText::new(std::mem::take(&mut mesh.waves_hlsl))));
-        Arc::new(Held { entry, text, waves })
+            .map(|mesh| std::mem::take(&mut mesh.waves_hlsl));
+        let text = |text: String, pick: fn(DrawEntry) -> Option<String>| match &again {
+            Some(again) => {
+                let again = Arc::clone(again);
+                let rebuild = Box::new(move || again().and_then(pick));
+                ShaderText::rebuildable(text, rebuild, draw_text_bound())
+            }
+            None => Arc::new(ShaderText::new(text)),
+        };
+        let text_of = text(hlsl, |entry| Some(entry.hlsl));
+        let waves = waves.map(|waves| text(waves, |entry| entry.mesh.map(|m| m.waves_hlsl)));
+        Arc::new(Held {
+            entry,
+            text: text_of,
+            waves,
+        })
     }
 }
 
@@ -926,8 +967,8 @@ impl Draws {
 /// `mesh` pipeline the vertex code is its primitive shader's; with no
 /// `pixel` code, the pipeline draws depth and stencil only.
 fn of_draw(
-    vertex: Blob,
-    pixel: Option<Blob>,
+    vertex: Shader,
+    pixel: Option<Shader>,
     layout: Option<&(usize, InputLayout)>,
     state: &State,
     mesh: bool,
@@ -1340,8 +1381,8 @@ fn unwritten_masked(carried: &Carried, unwritten: &[u8]) -> Carried {
 /// with them under the same lock, so a pipeline made at once on another
 /// thread cannot claim them. They are lowered with the lock free.
 fn entries_of(
-    vertex: Blob,
-    pixel: Option<Blob>,
+    vertex: Shader,
+    pixel: Option<Shader>,
     layout: Option<&(usize, InputLayout)>,
     state: &State,
     mesh: bool,
@@ -1367,29 +1408,36 @@ fn entries_of(
         &state.targets
     };
     let no_code = "draw entries: no readable code";
-    let vertex = title_bytes(vertex.address, vertex.len).ok_or(no_code)?;
-    let pixel = pixel
-        .map(|pixel| title_bytes(pixel.address, pixel.len).ok_or(no_code))
-        .transpose()?;
+    let read = |(at, read): Shader| read.map(|(bytes, hash)| (at, bytes, hash)).ok_or(no_code);
+    let vertex = read(vertex)?;
+    let pixel = pixel.map(read).transpose()?;
     let formats: Option<Vec<_>> = targets.iter().map(|&f| export_format(f)).collect();
     let formats = formats.ok_or_else(|| {
         format!("draw entries: a target format of {targets:?} has no export format")
     })?;
     let lock = || DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
-    let key = (
-        CodeHash::of(&vertex),
-        pixel.as_deref().map(CodeHash::of),
-        targets.clone(),
-        mesh,
-    );
+    let key = (vertex.2, pixel.as_ref().map(|p| p.2), targets.clone(), mesh);
     let seen = lock().entries.get(&key).cloned();
     // Lowered with the lock free, so other threads' pipelines are not held
     // behind it (run 119: up to 16,466 new pairs in the long tick).
     let mut lowerings = None;
     let made = seen.is_none().then(|| {
         let integer = integer_targets(targets);
-        let (made, lowered) =
-            lowered_entries(&vertex, pixel.as_deref(), &formats, integer, layout, mesh);
+        fn code((at, bytes, hash): &(Blob, Vec<u8>, CodeHash)) -> ReadCode<'_> {
+            ReadCode {
+                at: *at,
+                bytes,
+                hash: *hash,
+            }
+        }
+        let (made, lowered) = lowered_entries(
+            code(&vertex),
+            pixel.as_ref().map(code),
+            &formats,
+            integer,
+            layout,
+            mesh,
+        );
         lowerings = Some(lowered);
         made
     });
@@ -1432,8 +1480,8 @@ fn entries_of(
 ///
 /// [`draw_entries`]: anaconda_shader::container::draw_entries
 fn lowered_entries(
-    vertex: &[u8],
-    pixel: Option<&[u8]>,
+    vertex: ReadCode<'_>,
+    pixel: Option<ReadCode<'_>>,
     formats: &[ColourFormat],
     integer: u8,
     layout: Option<&(usize, InputLayout)>,
@@ -1441,28 +1489,44 @@ fn lowered_entries(
 ) -> (Result<Arc<Entries>, String>, (bool, bool)) {
     let mut lowered = (false, false);
     let ((vertex, handed_on), _) = if mesh {
-        first_seen_unlocked(&MESHES, CodeHash::of(vertex), |_| {
+        first_seen_unlocked(&MESHES, vertex.hash, |_| {
             lowered.0 = true;
-            let (entry, handed_on) = mesh_entry(vertex, step_limits());
-            ((entry.map(Held::new), handed_on), Vec::new())
+            let lower = |code: &[u8]| mesh_entry(code, step_limits());
+            let (entry, handed_on) = lower(vertex.bytes);
+            let again = relower(vertex, move |code| lower(code).0.ok());
+            (
+                (entry.map(|e| Held::kept(e, Some(again))), handed_on),
+                Vec::new(),
+            )
         })
     } else {
-        let key = (CodeHash::of(vertex), layout.map(|(n, _)| *n));
+        let key = (vertex.hash, layout.map(|(n, _)| *n));
         first_seen_unlocked(&VERTICES, key, |_| {
             lowered.0 = true;
-            let (entry, handed_on) =
-                vertex_entry(vertex, layout.map(|(_, layout)| layout), step_limits());
-            ((entry.map(Held::new), handed_on), Vec::new())
+            let layout = layout.map(|(_, layout)| layout.clone());
+            let (entry, handed_on) = vertex_entry(vertex.bytes, layout.as_ref(), step_limits());
+            let again = relower(vertex, move |code| {
+                vertex_entry(code, layout.as_ref(), step_limits()).0.ok()
+            });
+            (
+                (entry.map(|e| Held::kept(e, Some(again))), handed_on),
+                Vec::new(),
+            )
         })
     };
     let pixel = pixel.map(|pixel| {
-        let key = (CodeHash::of(pixel), formats.to_vec(), integer, handed_on);
-        let (pixel, _) = first_seen_unlocked(&PIXELS, key, |(_, formats, integer, handed_on)| {
+        let key = (pixel.hash, formats.to_vec(), integer, handed_on);
+        let (made, _) = first_seen_unlocked(&PIXELS, key, |(_, formats, integer, handed_on)| {
             lowered.1 = true;
-            let entry = pixel_entry(pixel, formats, *integer, handed_on.clone(), step_limits());
-            (entry.map(Held::new), Vec::new())
+            let (formats, integer, handed_on) = (formats.clone(), *integer, handed_on.clone());
+            let lower = move |code: &[u8]| {
+                pixel_entry(code, &formats, integer, handed_on.clone(), step_limits())
+            };
+            let entry = lower(pixel.bytes);
+            let again = relower(pixel, move |code| lower(code).ok());
+            (entry.map(|e| Held::kept(e, Some(again))), Vec::new())
         });
-        pixel
+        made
     });
     let made = match (vertex, pixel) {
         (Ok(vertex), None) => Ok(Arc::new(entries(vertex, None))),
@@ -1475,10 +1539,60 @@ fn lowered_entries(
     (made, lowered)
 }
 
+/// Shader code read from the title for a pipeline: where it was read,
+/// the bytes, and their hash.
+#[derive(Clone, Copy)]
+struct ReadCode<'a> {
+    at: Blob,
+    bytes: &'a [u8],
+    hash: CodeHash,
+}
+
+/// Lowers a half again from its `code`, read again from the title: for a
+/// text dropped for [`draw_text_bound`] that the host asks for. `None`,
+/// counted `Hatch::DrawTextLost`, when the code there is gone or is no
+/// longer the code of that hash; else counted `Hatch::DrawTextRebuilt`.
+/// The lowering is deterministic, so the same code gives the same text.
+type Relower = Arc<dyn Fn() -> Option<DrawEntry> + Send + Sync>;
+
+/// The [`Relower`] of `code` by `lower`.
+fn relower(
+    code: ReadCode<'_>,
+    lower: impl Fn(&[u8]) -> Option<DrawEntry> + Send + Sync + 'static,
+) -> Relower {
+    let (at, hash) = (code.at, code.hash);
+    Arc::new(move || {
+        let read = title_bytes(at.address, at.len).filter(|code| CodeHash::of(code) == hash);
+        let entry = read.and_then(|code| lower(&code));
+        let hatch = if entry.is_some() {
+            Hatch::DrawTextRebuilt
+        } else {
+            Hatch::DrawTextLost
+        };
+        with_run(|r| r.hatches.add(hatch));
+        entry
+    })
+}
+
+/// Switch bounding the MiB of draw entry text kept (docs/shader-draw-form.md
+/// §12.4 step 66).
+const DRAW_TEXT_SWITCH: &str = "ANACONDA_DRAW_TEXT_MIB";
+
+/// The MiB [`DRAW_TEXT_SWITCH`] keeps by default, also read for 0.
+const DRAW_TEXT_MIB_DEFAULT: u64 = 512;
+
+/// The bytes of draw entry text this run keeps ([`ShaderText::rebuildable`])
+/// as [`DRAW_TEXT_SWITCH`] gives them, read once.
+fn draw_text_bound() -> usize {
+    static BOUND: OnceLock<usize> = OnceLock::new();
+    *BOUND.get_or_init(|| mib_bound(DRAW_TEXT_SWITCH, DRAW_TEXT_MIB_DEFAULT))
+}
+
 /// Bytes of HLSL the draw entries made so far hold until the host has
-/// compiled them, for the `[measure] memory` line (§12.4 step 66).
-pub fn draw_text_bytes() -> usize {
-    anaconda_memory::shader_text_bytes()
+/// compiled them, and what the bound on them did, for the `[measure]
+/// memory` line (§12.4 step 66).
+pub fn draw_text_counts() -> anaconda_memory::TextCounts {
+    anaconda_memory::text_counts()
 }
 
 /// The line on the draw entry halves lowered and shared so far, once every
@@ -1537,10 +1651,9 @@ fn integer_targets(targets: &[u32]) -> u8 {
 /// by the hash of its code.
 static COMPUTE_PROGRAMS: Mutex<BTreeMap<CodeHash, usize>> = Mutex::new(BTreeMap::new());
 
-/// The number of `code` in `programs`, given it now when it is new, and
-/// whether it is.
-fn program_number(programs: &mut BTreeMap<CodeHash, usize>, code: &[u8]) -> (usize, bool) {
-    let hash = CodeHash::of(code);
+/// The number of the code of `hash` in `programs`, given it now when it
+/// is new, and whether it is.
+fn program_number(programs: &mut BTreeMap<CodeHash, usize>, hash: CodeHash) -> (usize, bool) {
     if let Some(&number) = programs.get(&hash) {
         return (number, false);
     }
@@ -1573,27 +1686,25 @@ const COMPUTE_ENTRIES_MIB_DEFAULT: u64 = 256;
 /// Bytes in a MiB.
 const BYTES_PER_MIB: u64 = 1 << 20;
 
-/// The bytes of untaken compute entries kept for a switch value of `mib`.
-fn entries_bound_of(mib: u64) -> usize {
-    let mib = if mib == 0 {
-        COMPUTE_ENTRIES_MIB_DEFAULT
-    } else {
-        mib
-    };
+/// The bytes kept for a switch value of `mib`, `default` MiB for 0.
+fn bound_of(mib: u64, default: u64) -> usize {
+    let mib = if mib == 0 { default } else { mib };
     usize::try_from(mib.saturating_mul(BYTES_PER_MIB)).unwrap_or(usize::MAX)
 }
 
+/// The bytes the MiB switch `name` keeps, `default` MiB for 0. Switches
+/// that do not read keep the default: the host has refused them at its
+/// start.
+fn mib_bound(name: &str, default: u64) -> usize {
+    let mib = anaconda_switch::Switches::from_env().map_or(default, |s| s.count(name));
+    bound_of(mib, default)
+}
+
 /// The bytes of untaken compute entries this run keeps, as
-/// [`COMPUTE_ENTRIES_SWITCH`] gives them, read once. Switches that do not
-/// read keep the default: the host has refused them at its start.
+/// [`COMPUTE_ENTRIES_SWITCH`] gives them, read once.
 fn entries_bound() -> usize {
     static BOUND: OnceLock<usize> = OnceLock::new();
-    *BOUND.get_or_init(|| {
-        let mib = anaconda_switch::Switches::from_env().map_or(COMPUTE_ENTRIES_MIB_DEFAULT, |s| {
-            s.count(COMPUTE_ENTRIES_SWITCH)
-        });
-        entries_bound_of(mib)
-    })
+    *BOUND.get_or_init(|| mib_bound(COMPUTE_ENTRIES_SWITCH, COMPUTE_ENTRIES_MIB_DEFAULT))
 }
 
 /// An untaken compute program's entry, or its code alone once the entry
@@ -1850,7 +1961,10 @@ fn compute_form(program: usize, code: &[u8]) -> (ComputeForm, Vec<String>) {
         let past_bound_zero = entry.as_ref().is_ok_and(|entry| entry.past_bound_zero);
         let lds_assumed = entry.as_ref().is_ok_and(|entry| entry.lds_assumed);
         let form = match entry {
-            Ok(entry) => {
+            Ok(mut entry) => {
+                // Lowered into twice its length: kept for long, so only
+                // what it holds (§12.4 step 66).
+                entry.hlsl.shrink_to_fit();
                 COMPUTE_ENTRIES
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -2019,11 +2133,13 @@ pub(crate) fn of_compute(description: &[u8]) -> (String, Option<ComputeForm>) {
     let code = field(COMPUTE_CODE_AT).zip(field(COMPUTE_CODE_AT + 8));
     let (address, len) = code.unwrap_or_default();
     let code = title_bytes(address, len);
-    let program = code.as_deref().map(|code| {
+    // Hashed once, for the program's number and the report.
+    let hash = code.as_deref().map(CodeHash::of);
+    let program = code.as_deref().zip(hash).map(|(code, hash)| {
         let mut programs = COMPUTE_PROGRAMS
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let (number, new) = program_number(&mut programs, code);
+        let (number, new) = program_number(&mut programs, hash);
         if new {
             dump_compute(number, code);
         }
@@ -2031,7 +2147,7 @@ pub(crate) fn of_compute(description: &[u8]) -> (String, Option<ComputeForm>) {
     });
     let form = program.zip(code.as_deref());
     let form = form.map(|(program, code)| compute_form(program, code));
-    let (line, first) = of_read(Stage::Compute, address, len, code);
+    let (line, first) = of_read(Stage::Compute, address, len, code.as_deref().zip(hash));
     // shortcut: the caller logs the one line it is given, so the first-seen
     // lines go out here under the caller's tag; return them all and print
     // them at the caller when the device module is next changed.
@@ -3050,14 +3166,32 @@ pub(crate) mod tests {
     #[test]
     fn each_distinct_compute_program_has_one_number() {
         let mut programs = BTreeMap::new();
-        assert_eq!(program_number(&mut programs, b"one"), (0, true));
-        assert_eq!(program_number(&mut programs, b"two"), (1, true));
-        assert_eq!(program_number(&mut programs, b"one"), (0, false));
-        assert_eq!(program_number(&mut programs, b"three"), (2, true));
+        assert_eq!(
+            program_number(&mut programs, CodeHash::of(b"one")),
+            (0, true)
+        );
+        assert_eq!(
+            program_number(&mut programs, CodeHash::of(b"two")),
+            (1, true)
+        );
+        assert_eq!(
+            program_number(&mut programs, CodeHash::of(b"one")),
+            (0, false)
+        );
+        assert_eq!(
+            program_number(&mut programs, CodeHash::of(b"three")),
+            (2, true)
+        );
         // Codes alike but for their last byte are two programs: the key is
         // a hash of all the code, not of a prefix.
-        assert_eq!(program_number(&mut programs, b"thref"), (3, true));
-        assert_eq!(program_number(&mut programs, b"three"), (2, false));
+        assert_eq!(
+            program_number(&mut programs, CodeHash::of(b"thref")),
+            (3, true)
+        );
+        assert_eq!(
+            program_number(&mut programs, CodeHash::of(b"three")),
+            (2, false)
+        );
         // Through the descriptions: the same code at two addresses is one
         // program, other code another. Other tests number programs too, so
         // only sameness is asserted.
@@ -3212,19 +3346,89 @@ pub(crate) mod tests {
 
     #[test]
     fn a_bound_of_no_mib_is_the_default() {
-        let default = entries_bound_of(COMPUTE_ENTRIES_MIB_DEFAULT);
-        assert_eq!(entries_bound_of(0), default);
-        assert_eq!(entries_bound_of(1), 1 << 20);
-        assert_eq!(entries_bound_of(u64::MAX), usize::MAX, "saturated");
+        let bound = |mib| bound_of(mib, COMPUTE_ENTRIES_MIB_DEFAULT);
+        let default = bound(COMPUTE_ENTRIES_MIB_DEFAULT);
+        assert_eq!(bound(0), default);
+        assert_eq!(bound(1), 1 << 20);
+        assert_eq!(bound(u64::MAX), usize::MAX, "saturated");
     }
 
     #[test]
     fn an_evicted_compute_entry_is_lowered_again_when_the_host_takes_it() {
         // Not a container: the second lowering is refused, and said.
-        let refused = taken_program(3, Taken::Evicted(code_of(4))).unwrap_err();
+        let hatches = Arc::new(anaconda_measure::HatchTally::new());
+        let run = anaconda_native::RunContext::new(0, Arc::clone(&hatches), None);
+        let refused = anaconda_native::with_current(&run, || {
+            taken_program(3, Taken::Evicted(code_of(4))).unwrap_err()
+        });
         assert!(refused.contains("second lowering failed"), "{refused}");
-        let made = taken_program(3, Taken::Made(Box::new(sized_entry("x", 1, 0))));
+        assert_eq!(hatches.get(Hatch::ComputeEntryRebuilt), 1, "counted");
+        let made = anaconda_native::with_current(&run, || {
+            taken_program(3, Taken::Made(Box::new(sized_entry("x", 1, 0))))
+        });
         assert_eq!(made.map(|p| p.hlsl), Ok("x".to_string()));
+        assert_eq!(
+            hatches.get(Hatch::ComputeEntryRebuilt),
+            1,
+            "a made one is not"
+        );
+    }
+
+    /// A draw entry of `text`, a mesh entry's with `waves` when given.
+    fn text_entry(text: &str, waves: Option<&str>) -> DrawEntry {
+        DrawEntry {
+            hlsl: text.to_string(),
+            stops: Vec::new(),
+            stop_names: Vec::new(),
+            handed_on: Vec::new(),
+            user_sgprs: Err(LaunchRefusal::NotRead),
+            inputs: Ok(None),
+            setup: None,
+            fetch: None,
+            image: None,
+            unwritten: Vec::new(),
+            mesh: waves.map(|waves| anaconda_shader::container::MeshEntry {
+                waves_hlsl: waves.to_string(),
+                wave_dwords: 4,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_half_is_lowered_again_only_from_the_same_code_and_counted() {
+        static CODE: [u8; 8] = *b"relower!";
+        let hatches = Arc::new(anaconda_measure::HatchTally::new());
+        let run = anaconda_native::RunContext::new(0, Arc::clone(&hatches), None);
+        let again = relower(read_code(&CODE), |code| {
+            (code == CODE).then(|| text_entry("vertex", Some("waves")))
+        });
+        let made = anaconda_native::with_current(&run, || again());
+        assert_eq!(made.map(|entry| entry.hlsl), Some("vertex".to_string()));
+        assert_eq!(hatches.get(Hatch::DrawTextRebuilt), 1);
+        // Code of another hash at the address is not lowered.
+        let mut other = read_code(&CODE);
+        other.hash = CodeHash::of(b"other");
+        let lost = relower(other, |_| {
+            unreachable!("code of another hash is not lowered")
+        });
+        assert!(anaconda_native::with_current(&run, || lost()).is_none());
+        assert_eq!(hatches.get(Hatch::DrawTextLost), 1);
+    }
+
+    #[test]
+    fn a_held_entry_s_texts_are_each_made_again_from_their_own_part() {
+        static CODE: [u8; 8] = *b"heldtext";
+        let again = relower(read_code(&CODE), |_| Some(text_entry("v2", Some("w2"))));
+        let held = Held::kept(text_entry("v2", Some("w2")), Some(again));
+        let before = anaconda_memory::text_counts();
+        // A newer text over a bound of 0 drops both of these.
+        let newer = ShaderText::rebuildable("newest", Box::new(|| None), 0);
+        assert_eq!(text_of(&held.text), "v2");
+        assert_eq!(text_of(held.waves.as_ref().unwrap()), "w2");
+        let after = anaconda_memory::text_counts();
+        assert!(after.evicted >= before.evicted + 2, "{after:?}");
+        assert!(after.rebuilt >= before.rebuilt + 2, "{after:?}");
+        drop(newer);
     }
 
     #[test]
@@ -3578,10 +3782,23 @@ pub(crate) mod tests {
         );
     }
 
+    /// `code`, as a pipeline's stream would have it read.
+    fn read_code(code: &'static [u8]) -> ReadCode<'static> {
+        ReadCode {
+            at: Blob {
+                address: code.as_ptr() as u64,
+                len: code.len() as u64,
+            },
+            bytes: code,
+            hash: CodeHash::of(code),
+        }
+    }
+
     #[test]
     fn a_half_is_lowered_once_for_every_pair_that_shares_it() {
         // Code no other test names, so no other test lowers its halves.
         let (vertex, pixel, other) = (b"halves v", b"halves p", b"halves o");
+        let (vertex, pixel, other) = (read_code(vertex), read_code(pixel), read_code(other));
         let one = [ColourFormat::Abgr32];
         let (made, lowered) = lowered_entries(vertex, Some(pixel), &one, 0, None, false);
         let line = made.expect_err("not containers");

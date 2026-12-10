@@ -27,8 +27,8 @@ use anaconda_memory::list::resolve::StopsRead;
 use anaconda_memory::list::Recording;
 use anaconda_memory::{
     if_free, AddressMap, CompileCounts, Descriptions, DrawPipeline, Freed, GpuMemory, GpuWaits,
-    HostCounters, KeyBytes, PipelineCounts, Placement, ReleaseCounts, Released, ResourceId,
-    WaitCaller,
+    HostCounters, KeyBytes, PipelineCounts, Placement, ReleaseCounts, ReleaseQueue, Released,
+    ResourceId, WaitCaller,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::c_void;
@@ -202,11 +202,11 @@ pub struct TitleHeaps {
     /// measure line (docs/shader-draw-form.md §12.4 step 62). Locked only
     /// to count or copy, after any other lock.
     releases: Mutex<ReleaseCounts>,
-    /// The committed resources the title released for good since the last
-    /// execute or settle, let go of at the next ([`TitleHeaps::let_go`],
-    /// docs/shader-draw-form.md §12.4 step 66). Locked only to push or
-    /// take, after any other lock.
-    released: Mutex<Vec<Released>>,
+    /// The committed resources the title released for good, let go of
+    /// once the execute after their release has settled
+    /// ([`TitleHeaps::let_go`], docs/shader-draw-form.md §12.4 step 66).
+    /// Locked only to push or take, after any other lock.
+    released: Mutex<ReleaseQueue>,
 }
 
 /// The replayer's counts the measure line says, as of its last execute
@@ -687,13 +687,13 @@ impl TitleHeaps {
         true
     }
 
-    /// Lets go of the resources released since the last call, with
+    /// Lets go of the resources released before the last execute, with
     /// `replayer` settled, so the GPU has run every list that could name
-    /// them: replay's state for them goes now, and their records and
+    /// them ([`ReleaseQueue`]): replay's state for them goes now, and their records and
     /// memory once every held write queued before them is made
     /// (docs/shader-draw-form.md §12.4 step 66). Never waits.
     fn let_go(&self, replayer: &mut Replayer) {
-        let released = std::mem::take(&mut *lock_released(&self.released));
+        let released = lock_released(&self.released).due();
         if released.is_empty() {
             return;
         }
@@ -939,6 +939,9 @@ impl GpuMemory for TitleHeaps {
                 // execute's lists can name a new one at their address.
                 replayer.settle(WaitCaller::Execute);
                 self.let_go(&mut replayer);
+                // Those released since the last execute may be named by
+                // lists recorded before their release: kept past this one.
+                lock_released(&self.released).executing();
                 let executed = replayer.execute(lists);
                 self.replay_seen
                     .lock()
@@ -953,7 +956,7 @@ impl GpuMemory for TitleHeaps {
 
 /// The released resources queued, also after a panic poisoned the lock:
 /// a push or a take leaves the list whole.
-fn lock_released(released: &Mutex<Vec<Released>>) -> MutexGuard<'_, Vec<Released>> {
+fn lock_released(released: &Mutex<ReleaseQueue>) -> MutexGuard<'_, ReleaseQueue> {
     released.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

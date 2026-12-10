@@ -38,11 +38,11 @@ use anaconda_loader::imports::ImportDll;
 use anaconda_native::HostTable;
 
 pub use device::{
-    capture_frames, memory_line_every, resource_counts, write_target_counts, MemoryLineWriter,
-    ResourceCounts,
+    capture_frames, memory_line_every, objects_kept, resource_counts, write_target_counts,
+    MemoryLineWriter, ResourceCounts,
 };
 pub use shaders::{
-    compute_entries_bytes, compute_entries_left, draw_text_bytes, ComputeEntriesLeft, Described,
+    compute_entries_bytes, compute_entries_left, draw_text_counts, ComputeEntriesLeft, Described,
 };
 
 mod audio;

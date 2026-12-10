@@ -138,6 +138,10 @@ pub fn size_text(bytes: u64) -> String {
 pub enum Holder {
     /// Its bytes.
     Bytes(u64),
+    /// Objects kept: how many, and their bytes.
+    Objects { count: u64, bytes: u64 },
+    /// A count of events, such as texts dropped for a bound.
+    Count(u64),
     /// Behind a lock another thread held: the line never waits for one.
     Busy,
 }
@@ -174,6 +178,10 @@ impl fmt::Display for MemoryLine {
         for (name, holder) in &self.holders {
             match holder {
                 Holder::Bytes(bytes) => write!(f, ", {name} {}", size_text(*bytes))?,
+                Holder::Objects { count, bytes } => {
+                    write!(f, ", {name} {count} kept in {}", size_text(*bytes))?
+                }
+                Holder::Count(count) => write!(f, ", {name} {count}")?,
                 Holder::Busy => write!(f, ", {name} busy")?,
             }
         }
@@ -248,13 +256,22 @@ mod tests {
             heap: 2 * BYTES_PER_MIB,
             holders: vec![
                 ("committed resources", Holder::Bytes(BYTES_PER_MIB / 2)),
+                (
+                    "pipeline state",
+                    Holder::Objects {
+                        count: 3,
+                        bytes: 3 * BYTES_PER_KIB,
+                    },
+                ),
+                ("draw texts dropped", Holder::Count(7)),
                 ("host text aside", Holder::Busy),
             ],
         };
         assert_eq!(
             line.to_string(),
             "[measure] memory: frame 1200, host 3.0 MiB resident, Rust heap 2.0 MiB, \
-             committed resources 512 KiB, host text aside busy"
+             committed resources 512 KiB, pipeline state 3 kept in 3 KiB, draw texts dropped 7, \
+             host text aside busy"
         );
     }
 

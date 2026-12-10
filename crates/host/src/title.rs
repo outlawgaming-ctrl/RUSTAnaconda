@@ -259,12 +259,23 @@ fn memory_line(frame: Option<u64>, host: Option<HostCounters>) -> MemoryLine {
             "committed waiting to free",
             Holder::Bytes(resources.waiting),
         ),
-        ("draw text", bytes(anaconda_api::draw_text_bytes())),
+    ];
+    let text = anaconda_api::draw_text_counts();
+    holders.extend([
+        ("draw text", bytes(text.live)),
+        ("draw texts dropped", Holder::Count(text.evicted)),
+        ("lowered again", Holder::Count(text.rebuilt)),
+        ("lost", Holder::Count(text.lost)),
         (
             "compute entries left",
             anaconda_api::compute_entries_bytes().map_or(Holder::Busy, bytes),
         ),
-    ];
+    ]);
+    holders.extend(
+        anaconda_api::objects_kept()
+            .into_iter()
+            .map(|(kind, count, bytes)| (kind, Holder::Objects { count, bytes })),
+    );
     if let Some(host) = host {
         let keys = host.key_bytes;
         holders.extend([
@@ -383,6 +394,7 @@ mod tests {
                 && line.contains(", committed made ")
                 && line.contains(", committed waiting to free ")
                 && line.contains(", draw text ")
+                && line.contains(", draw texts dropped ")
                 && line.contains(", compute entries left ")
                 && !line.contains("host text")
                 && !line.contains("host keys"),

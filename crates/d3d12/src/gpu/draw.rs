@@ -794,9 +794,16 @@ type PipelineKey = (
 /// compile: vertex, geometry, pixel and waves.
 type Texts = [Option<Arc<ShaderText>>; 4];
 
-/// The refusal of an entry whose text was dropped before it was compiled:
-/// a text is released only once its entry is compiled, so this is a bug.
-const TEXT_DROPPED: &str = "the entry's text was dropped before it was compiled";
+/// The refusal of an entry whose text is gone before it was compiled: a
+/// text is released only once its entry is compiled, so this is a bug or
+/// a text dropped for the bound whose title code is gone
+/// (`Hatch::DrawTextLost`).
+const TEXT_DROPPED: &str = "the entry's text was dropped before it was compiled, or dropped for \
+     the bound and not lowered again";
+
+/// What a refusal's facts say for the parameters of an entry whose text
+/// was already released, its entry compiled for another pipeline.
+const TEXT_RELEASED: &str = "text released";
 
 /// Where an entry's text is read when it must be compiled.
 #[derive(Clone, Copy)]
@@ -1330,10 +1337,11 @@ impl DrawPipelines {
         eprintln!("[graphics] compute program {program}: no host pipeline: {why}");
     }
 
-    /// The bytes their keys hold now, and the compute texts compiling.
+    /// The bytes their keys hold now, and the compute texts compiling:
+    /// those are counted where they are, so the kept `compiled` is unused.
     pub fn key_bytes(&self) -> KeyBytes {
         KeyBytes {
-            compiled: self.key_bytes.compiled + self.compute_states.text_bytes(),
+            compiled: self.compute_states.text_bytes(),
             ..self.key_bytes
         }
     }
@@ -2186,23 +2194,28 @@ fn refusal_facts(
 ) -> String {
     let [vertex, geometry, pixel, _] = texts;
     let [vs, gs, ps] = bytes;
-    // A text another pipeline's compile released reads as no parameters.
+    // A text another pipeline's compile released says so, rather than
+    // reading as no parameters.
     let declared = |text: &Arc<ShaderText>, name| {
-        text.text()
-            .map_or(Vec::new(), |text| declared_parameters(&text, name))
+        text.text().map_or(TEXT_RELEASED.to_string(), |text| {
+            format!("{:?}", declared_parameters(&text, name))
+        })
     };
-    let vertex_out = vertex.as_ref().map(|v| declared(v, "Vertex"));
-    let pixel_in = pixel.as_ref().map(|pixel| declared(pixel, "Linked"));
+    let none = || "None".to_string();
+    let vertex_out = vertex.as_ref().map_or_else(none, |v| declared(v, "Vertex"));
+    let pixel_in = pixel
+        .as_ref()
+        .map_or_else(none, |pixel| declared(pixel, "Linked"));
     let geometry = geometry.as_ref().map_or(String::new(), |geometry| {
         format!(
-            ", geometry Vertex {:?} Linked {:?}",
+            ", geometry Vertex {} Linked {}",
             declared(geometry, "Vertex"),
             declared(geometry, "Linked")
         )
     });
     format!(
         "refused in {} ms; code bytes vertex {vs} geometry {gs} pixel {ps}; parameters: vertex \
-         Vertex {vertex_out:?}{geometry}, pixel Linked {pixel_in:?}; {targets:?}; {state:?}",
+         Vertex {vertex_out}{geometry}, pixel Linked {pixel_in}; {targets:?}; {state:?}",
         took.as_millis()
     )
 }

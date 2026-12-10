@@ -6,8 +6,9 @@
 //! references in its record, and after its last release a committed one's
 //! record and memory go once the host GPU is done with it; a resource over
 //! title memory is kept (docs/shader-draw-form.md §12.4 step 66). Every
-//! other object lives as long as the process. The device serves the creations runs 21 and 22 showed, at the
-//! PC device's slots where their arguments match its shape:
+//! other object lives as long as the process. The device serves the
+//! creations the first runs showed, at the PC device's slots where their
+//! arguments match its shape:
 //! `CreateCommandQueue` (slot 8), `CreateCommandAllocator` (9) and
 //! `CreateFence` (36); and slot 48, which the console's device uses as
 //! another queue creation with the queue interface. Each gives a new object
@@ -580,7 +581,7 @@ fn made_as<T: 'static>(
         return E_POINTER;
     }
     with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
-    let object: &'static T = Box::leak(Box::new(typed(Object::new(&VTABLES[kind]))));
+    let object: &'static T = kept(kind, typed(Object::new(&VTABLES[kind])));
     eprintln!(
         "[graphics] {} {:p} made for interface {:02x?}, {detail}",
         KINDS[kind],
@@ -590,6 +591,42 @@ fn made_as<T: 'static>(
     // SAFETY: the title's out-pointer, not null.
     unsafe { *out = (object as *const T).cast() };
     S_OK
+}
+
+/// Objects made for the title and kept for the run, by kind ([`KINDS`]):
+/// how many, and their bytes. Process counters, as the title's create
+/// calls carry no host state (coding rule 16); added at each create, so
+/// the `[measure] memory` line walks nothing (§12.4 step 66).
+static KEPT_OBJECTS: [AtomicU64; KINDS.len()] = [const { AtomicU64::new(0) }; KINDS.len()];
+static KEPT_BYTES: [AtomicU64; KINDS.len()] = [const { AtomicU64::new(0) }; KINDS.len()];
+
+/// Counts a `kind` object of `bytes` kept for the run.
+fn count_kept(kind: usize, bytes: usize) {
+    KEPT_OBJECTS[kind].fetch_add(1, Ordering::Relaxed);
+    KEPT_BYTES[kind].fetch_add(bytes as u64, Ordering::Relaxed);
+}
+
+/// `object`, a `kind` object, kept for the run and counted.
+// shortcut: every object but a committed resource lives as long as the
+// process (one page each, `OBJECT_BYTES`); give them a reference count as
+// resources have when the count shows them grow in a run.
+fn kept<T>(kind: usize, object: T) -> &'static T {
+    count_kept(kind, std::mem::size_of::<T>());
+    Box::leak(Box::new(object))
+}
+
+/// Each kind of object kept for the run so far with how many and their
+/// bytes, for the `[measure] memory` line; kinds with none left out. A
+/// resource here is one over title memory, kept past its last release
+/// (`Hatch::ResourceKeptPastRelease`); committed ones are freed.
+pub fn objects_kept() -> Vec<(&'static str, u64, u64)> {
+    (0..KINDS.len())
+        .map(|kind| {
+            let count = KEPT_OBJECTS[kind].load(Ordering::Relaxed);
+            (KINDS[kind], count, KEPT_BYTES[kind].load(Ordering::Relaxed))
+        })
+        .filter(|&(_, count, _)| count != 0)
+        .collect()
 }
 
 /// A resource at a fixed address: the object, then what its methods
@@ -790,6 +827,11 @@ fn release(word: u64) -> Releasing {
     }
     let resource = live.remove(&word).expect("looked up under the same lock");
     drop(live);
+    // Its address can be reused once it is freed: a buffer made there then
+    // must not read as the GPU-written or mesh arguments one it was.
+    if resource.gpu_written() || resource.mesh_arguments.load(Ordering::Relaxed) {
+        write_targets().released(resource.address, resource.width());
+    }
     let bytes = resource.memory.map_or(0, |memory| memory.size() as u64);
     RESOURCE_BYTES_LIVE.fetch_sub(bytes, Ordering::Relaxed);
     RESOURCE_BYTES_WAITING.fetch_add(bytes, Ordering::Relaxed);
@@ -969,6 +1011,8 @@ extern "win64" fn create_resource_at_address(
     );
     let desc = bytes(desc).unwrap_or([0; RESOURCE_DESC_BYTES]);
     let resource = Resource::register(Resource::new(address, desc, true, None));
+    // Kept for the run, even past its last release.
+    count_kept(RESOURCE_KIND, std::mem::size_of::<Resource>());
     // SAFETY: the title's out-pointer, not null.
     unsafe { *out = resource.cast() };
     S_OK
@@ -1220,11 +1264,14 @@ extern "win64" fn create_descriptor_heap(
             increment: descriptor_bytes(heap_type),
         },
     );
-    let heap: &'static Heap = Box::leak(Box::new(Heap {
-        object: Object::new(&VTABLES[HEAP_KIND]),
-        desc: desc.desc,
-        start,
-    }));
+    let heap: &'static Heap = kept(
+        HEAP_KIND,
+        Heap {
+            object: Object::new(&VTABLES[HEAP_KIND]),
+            desc: desc.desc,
+            start,
+        },
+    );
     // SAFETY: the title's out-pointer, not null.
     unsafe { *out = (heap as *const Heap).cast() };
     S_OK
@@ -1336,10 +1383,13 @@ extern "win64" fn create_fence(
         "[graphics] fence made for interface {:02x?}, initial {initial:#x}, flags {flags:#x}",
         bytes(iid)
     );
-    let fence: &'static Fence = Box::leak(Box::new(Fence {
-        object: Object::new(&VTABLES[FENCE_KIND]),
-        value: AtomicU64::new(initial),
-    }));
+    let fence: &'static Fence = kept(
+        FENCE_KIND,
+        Fence {
+            object: Object::new(&VTABLES[FENCE_KIND]),
+            value: AtomicU64::new(initial),
+        },
+    );
     // SAFETY: the title's out-pointer, not null.
     unsafe { *out = (fence as *const Fence).cast() };
     S_OK
@@ -1854,10 +1904,13 @@ extern "win64" fn xg_create_texture_computer(
         KINDS[TEXTURE_COMPUTER_KIND],
         bytes(desc)
     );
-    let computer: &'static TextureComputer = Box::leak(Box::new(TextureComputer {
-        object: Object::new(&VTABLES[TEXTURE_COMPUTER_KIND]),
-        desc: bytes(desc).unwrap_or([0; DESCRIPTION_BYTES]),
-    }));
+    let computer: &'static TextureComputer = kept(
+        TEXTURE_COMPUTER_KIND,
+        TextureComputer {
+            object: Object::new(&VTABLES[TEXTURE_COMPUTER_KIND]),
+            desc: bytes(desc).unwrap_or([0; DESCRIPTION_BYTES]),
+        },
+    );
     // SAFETY: the title's out-pointer, not null.
     unsafe { *out = (computer as *const TextureComputer).cast() };
     S_OK
@@ -3187,6 +3240,50 @@ mod tests {
         assert!(view::host_resource(word).is_none(), "released for good");
         // Other tests free at the same time: at least.
         assert!(resource_counts().freed >= before.freed + TEXTURE_256_BYTES);
+    }
+
+    #[test]
+    fn a_released_buffer_is_forgotten_as_a_write_target() {
+        // A 256-byte buffer.
+        let mut desc = [0u8; RESOURCE_DESC_BYTES];
+        (desc[0], desc[17]) = (1, 1);
+        let mut r = std::ptr::null();
+        assert_eq!(committed(0, &desc, 0, &[0; 16], &mut r), S_OK);
+        let this: *const Object = r.cast();
+        let resource = live_resource(this as u64).unwrap();
+        let (address, width) = (resource.address, resource.width());
+        assert_eq!(width, 0x100);
+        resource.mark_gpu_written(WrittenBy::Barrier);
+        resource.note_mesh_arguments();
+        drop(resource);
+        let overlaps = || write_targets().overlaps(address, width);
+        assert!(overlaps().gpu_written && overlaps().mesh_arguments);
+        assert_eq!(release_in(None, this), 0);
+        assert_eq!(
+            overlaps(),
+            anaconda_memory::list::table::Overlaps::default(),
+            "a buffer made at its address starts unmarked"
+        );
+    }
+
+    #[test]
+    fn every_object_kept_for_the_run_is_counted_by_kind() {
+        let kept = || {
+            objects_kept()
+                .into_iter()
+                .find(|&(kind, _, _)| kind == KINDS[QUERY_HEAP_KIND])
+                .map_or((0, 0), |(_, count, bytes)| (count, bytes))
+        };
+        let before = kept();
+        let mut out = std::ptr::null();
+        assert_eq!(
+            made(QUERY_HEAP_KIND, &[0; 16], String::new(), &mut out),
+            S_OK
+        );
+        let after = kept();
+        // Other tests make objects at the same time: at least.
+        assert!(after.0 > before.0, "{after:?}");
+        assert!(after.1 >= before.1 + OBJECT_BYTES as u64, "{after:?}");
     }
 
     #[test]

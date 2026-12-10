@@ -1231,11 +1231,13 @@ impl Drop for DropFlag {
 }
 
 /// What this proves (docs/shader-draw-form.md §12.4 step 66): a resource
-/// the title released for good is let go of at the next settle, not
-/// before: its host texture goes, its record is dropped then, and a later
-/// execute that names the same object makes a new texture. On WARP.
+/// the title released for good is let go of once the execute after its
+/// release has settled, not before, so a list recorded before the release
+/// and executed after it still finds its texture: then its host texture
+/// goes, its record is dropped, and a later execute that names the same
+/// object makes a new texture. On WARP.
 #[test]
-fn a_released_resource_s_texture_goes_at_the_next_settle() {
+fn a_released_resource_s_texture_goes_once_the_next_execute_settles() {
     let (_turn, gpu) = require_gpu!(warp());
     let heaps = TitleHeaps::new(gpu.device().clone())
         .with_draw_resolve(gpu.clone(), Arc::new(NoDescriptions), [KNOWN].into())
@@ -1254,7 +1256,20 @@ fn a_released_resource_s_texture_goes_at_the_next_settle() {
     assert!(!dropped.load(Ordering::SeqCst), "queued, not dropped");
     assert!(heaps.host_target(TITLE_RESOURCE).is_some());
     heaps.finish_work();
-    assert!(dropped.load(Ordering::SeqCst), "dropped once settled");
+    assert!(
+        !dropped.load(Ordering::SeqCst),
+        "no execute since the release"
+    );
+    // A list recorded before the release, executed after it.
+    heaps.execute(&[&resolved_recording()]);
+    let kept = heaps.host_target(TITLE_RESOURCE).expect("still there");
+    assert_eq!(first.as_raw(), kept.as_raw());
+    drop(kept);
+    heaps.finish_work();
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "dropped once that execute settled"
+    );
     assert!(heaps.host_target(TITLE_RESOURCE).is_none());
     heaps.execute(&[&resolved_recording()]);
     let again = heaps.host_target(TITLE_RESOURCE).expect("made again");
