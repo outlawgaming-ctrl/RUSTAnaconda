@@ -24,8 +24,8 @@ use std::sync::Arc;
 
 mod watch;
 pub use watch::{
-    Alias, Cleaned, Fault, PageSpan, TrimSample, Watch, COLD_SAMPLES, HOT_JOBS, RETURNS_MOST,
-    TRIM_EVERY_JOBS,
+    Alias, Cleaned, Fault, PageSpan, TrimSample, Watch, COLD_SAMPLES, HOT_JOBS, HOT_WINDOW,
+    RETURNS_MOST, TRIM_EVERY_JOBS,
 };
 
 /// The pages in one chunk: 2 MiB, the grain of [`crate::sections`].
@@ -290,7 +290,8 @@ pub enum PoolKept {
     /// buffer or host view was refused (`Hatch::TwinSpilled`). Once a
     /// chunk.
     Spilled,
-    /// Dirty in [`HOT_JOBS`] jobs in a row (`Hatch::PoolTwinHot`). Once a
+    /// Dirty in [`HOT_JOBS`] of the last [`HOT_WINDOW`] jobs
+    /// (`Hatch::PoolTwinHot`). Once a
     /// chunk.
     Hot,
     /// The OS refused a protection change (`Hatch::PoolProtectRefused`).

@@ -27,6 +27,10 @@ pub const READS_MOST: usize = 1024;
 /// (`Hatch::TwinReadsCollapsed`).
 pub const ENDED_MOST: usize = 4096;
 
+/// The bytes of a title's `OVERLAPPED` (x64), which the kernel writes at
+/// a read's end.
+pub const OVERLAPPED_BYTES: u64 = 32;
+
 /// What [`PendingReads::issue`] did with a read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Issued {
@@ -237,15 +241,25 @@ impl PendingReads {
     /// The spans of the reads in flight now, after the reads `done` says
     /// ended are moved to the ended (still listed for the twins' next
     /// sweep): what a kernel call may still write, so no page of them is
-    /// write-protected (docs/shader-draw-form.md §12.4 step 67.11). `None`
-    /// once tracking has stopped. Takes nothing a sweep would list.
+    /// write-protected (docs/shader-draw-form.md §12.4 step 67.11), the
+    /// `OVERLAPPED` of each too, as the kernel writes its status there.
+    /// `None` once tracking has stopped. Takes nothing a sweep would list.
     pub fn in_flight(&self, done: impl Fn(u64) -> Option<bool>) -> Option<Vec<Range<u64>>> {
         let mut state = self.lock();
         if state.off {
             return None;
         }
         self.settle(&mut state, &done);
-        Some(state.in_flight.iter().map(|r| r.span.clone()).collect())
+        let overlapped = |r: &Read| {
+            (r.overlapped != 0).then(|| r.overlapped..r.overlapped.saturating_add(OVERLAPPED_BYTES))
+        };
+        Some(
+            state
+                .in_flight
+                .iter()
+                .flat_map(|r| std::iter::once(r.span.clone()).chain(overlapped(r)))
+                .collect(),
+        )
     }
 
     /// The ended-list collapses since the last call, for
@@ -327,7 +341,8 @@ mod tests {
         reads.returned(b, true);
         assert_eq!(
             reads.in_flight(|_| Some(false)),
-            Some(vec![4 * PAGE..5 * PAGE])
+            Some(vec![4 * PAGE..5 * PAGE, 0x40..0x40 + OVERLAPPED_BYTES]),
+            "its OVERLAPPED too"
         );
         // Ended now: no longer in flight, still swept once.
         assert_eq!(reads.in_flight(|_| Some(true)), Some(vec![]));

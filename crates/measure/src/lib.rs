@@ -700,8 +700,8 @@ pub enum Hatch {
     /// told (no GPU at the allocation): kept on the per-view path (§12.4
     /// step 67.11). Counted once per view. Expected 0.
     PoolChunkNoSection,
-    /// A pool chunk's twin was dirty in 8 jobs in a row: the CPU writes it
-    /// every frame, so it leaves for the per-view path in system RAM
+    /// A pool chunk's twin was dirty in 16 of the last 64 copy jobs: the
+    /// CPU writes it about every frame, so it leaves for the per-view path in system RAM
     /// (§12.4 step 67.11). Counted once per chunk. Removed with
     /// residency in design step 9.
     PoolTwinHot,

@@ -6917,7 +6917,8 @@ compute, and drawn from what the waves exported.
     opens, counted: GPU-written (`TwinGpuWritten`), a GPU-used view
     across two chunks (`PoolChunkCrossed`), over the budget or the cap,
     or refused (`TwinSpilled`), a protection refused
-    (`PoolProtectRefused`), dirty in 8 jobs in a row (`PoolTwinHot`), or
+    (`PoolProtectRefused`), dirty in 16 of the last 64 jobs
+    (`PoolTwinHot`), or
     the copy job not sent (`TwinCopyFailed`). A GPU-visible view of no
     known section is counted `PoolChunkNoSection`. The whole path is off
     for the run, counted, with no upload heaps, heaps opened at commit or
@@ -6991,3 +6992,21 @@ compute, and drawn from what the waves exported.
     faults once and lands; `skipped:` with no upload heaps) are compiled
     only. Not run on Windows, on hardware or in the game; nothing
     measured.
+    (67.11 and 67.12, after review) A twin's copy lock is held from the
+    take of its pages to the end of their copy, by the feed and the job,
+    so an older copy never lands over a newer one. A fault the watch
+    does not answer whose page is writable now (its alias freed, or the
+    watch given back, while it waited) is made again
+    (`guard::writable_now`). A GPU-visible pool view is keyed under the
+    same hold as its commit, and a commit refused drops its key. A twin
+    the watch does not know turns the path off (`PoolVramUnavailable`)
+    rather than bind unfed. A use of pages the route knows fed takes no
+    watch lock. The job runs at every execute with lists, twins or not,
+    so pins never outgrow one execute's reads; once read tracking stops
+    it copies every twin whole. A value write leaves every chunk it
+    lands in. A new alias of a fed clean page is protected at its map
+    rather than marked dirty. A read also pins its `OVERLAPPED`. Hot is
+    16 dirty jobs of the last 64, not 8 in a row. A trim sample lists
+    about 64 MiB at most, and a refused trim waits its quiet samples
+    again. Known risk, not fixed: a title thread suspended inside the
+    handler holds the watch's lock (no spin, rule 22).

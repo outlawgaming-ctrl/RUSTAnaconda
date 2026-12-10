@@ -35,8 +35,9 @@ use anaconda_memory::list::Recording;
 use anaconda_memory::pool::{
     page_bits, Alias, ChunkKey, ChunkSpan, Keyed, Pool, PoolCounts, PoolKept, PoolView, Section,
 };
-use anaconda_memory::reads::{Issued, PendingReads, READS_MOST};
+use anaconda_memory::reads::{Issued, PendingReads, OVERLAPPED_BYTES, READS_MOST};
 use anaconda_memory::sections::{run_sections, Access};
+use anaconda_memory::touch::POOL_PAGE_BYTES;
 pub use anaconda_memory::twins::Use;
 use anaconda_memory::twins::{fits, within_cap, Bound, Kept, Twin, TwinCounts};
 use anaconda_memory::{
@@ -530,6 +531,10 @@ struct Chunk {
     kept: Option<PoolKept>,
     /// A caller is feeding its twin: others wait.
     feeding: bool,
+    /// Pages its twin is known to hold, as the watch last said: a use of
+    /// these alone binds the twin with no watch lock taken. The watch's
+    /// fed pages only grow until the chunk leaves, so this never says more.
+    fed: u32,
 }
 
 impl PoolTwins {
@@ -537,11 +542,12 @@ impl PoolTwins {
     /// `counted`: every alias is made writable first, then its twin is
     /// retired, so a heap may open over its aliases after.
     fn leave(&mut self, key: ChunkKey, why: PoolKept, counted: bool) {
-        pool_vram::unwatch(key);
         let chunk = self.chunks.entry(key).or_default();
         if chunk.kept.is_some() {
+            // Left before, its pages writable then: no watch lock again.
             return;
         }
+        pool_vram::unwatch(key);
         chunk.kept = Some(why);
         if counted {
             self.maker.counts.kept(why);
@@ -592,6 +598,8 @@ enum PoolRoute {
     Make(ChunkKey, Section, Arc<PoolMaker>),
     /// Feed the twin these pages, with the lock let go.
     Feed(ChunkKey, u32, Arc<PoolTwin>),
+    /// The watch holds no twin of the chunk: the path is off for the run.
+    Unwatched,
 }
 
 /// The twins' bookkeeping under the held lock: short lists, so an execute
@@ -764,8 +772,12 @@ impl SharedHeld {
                         let fed = pool_vram::feed(key, pages, &twin);
                         std::mem::forget(unwinding);
                         let mut held = self.lock().unwrap();
-                        held.pool_fed(key, fed);
+                        held.pool_fed(key, pages, fed);
                         self.open_ended.notify_all();
+                        held
+                    }
+                    PoolRoute::Unwatched => {
+                        held.pool_off(PoolKept::Unavailable);
                         held
                     }
                 };
@@ -965,12 +977,19 @@ impl Held {
             Claim::Ready(twin) => twin.clone(),
         };
         let pages = page_bits(at.offset, region.len);
-        let unfed = pool_vram::watch()
-            .as_ref()
-            .map_or(0, |w| w.unfed(key, pages));
-        if unfed != 0 {
-            chunk.feeding = true;
-            return Some(PoolRoute::Feed(key, unfed, twin));
+        if pages & !chunk.fed != 0 {
+            // A twin the watch does not know would be bound unfed.
+            let Some(unfed) = pool_vram::watch()
+                .as_ref()
+                .and_then(|w| w.unfed(key, pages))
+            else {
+                return Some(PoolRoute::Unwatched);
+            };
+            if unfed != 0 {
+                chunk.feeding = true;
+                return Some(PoolRoute::Feed(key, unfed, twin));
+            }
+            chunk.fed |= pages;
         }
         Some(PoolRoute::Ready(Opened {
             buffer: twin.buffer().clone(),
@@ -978,6 +997,19 @@ impl Held {
             base,
             len: region.len,
         }))
+    }
+
+    /// The key of the GPU-visible pool view `view`; `None` when the pool
+    /// is not keyed, or the view lies in no section known, counted then.
+    fn pool_key(&self, view: &PoolView) -> Option<Keyed> {
+        let pool = self.pool.as_ref()?;
+        let keyed = pool.keys.key(view);
+        if keyed.is_none() {
+            if let Some(twins) = &pool.twins {
+                twins.maker.counts.kept(PoolKept::NoSection);
+            }
+        }
+        keyed
     }
 
     /// The pool's chunk twins, when the path runs.
@@ -1009,8 +1041,7 @@ impl Held {
             Err(why) => {
                 chunk.card.opened(None);
                 if why == PoolKept::Unavailable {
-                    eprintln!("[graphics] pool in VRAM: every pool view keeps its own heap in system RAM for the run");
-                    twins.off(why);
+                    self.pool_off(why);
                 } else {
                     twins.leave(key, why, true);
                 }
@@ -1018,17 +1049,28 @@ impl Held {
         }
     }
 
-    /// Takes what a feed of chunk `key` did: the bytes copied, or why the
-    /// chunk leaves.
-    fn pool_fed(&mut self, key: ChunkKey, fed: Result<u64, PoolKept>) {
+    /// The pool's twins are off for the run for `why` (once, logged).
+    fn pool_off(&mut self, why: PoolKept) {
+        if self.pool_twins().is_some_and(|t| t.off(why)) {
+            eprintln!("[graphics] pool in VRAM: every pool view keeps its own heap in system RAM for the run");
+        }
+    }
+
+    /// Takes what a feed of the pages `pages` of chunk `key` did: the
+    /// bytes copied, or why the chunk leaves, or the path is off.
+    fn pool_fed(&mut self, key: ChunkKey, pages: u32, fed: Result<u64, PoolKept>) {
         let Some(twins) = self.pool_twins() else {
             return;
         };
         if let Some(chunk) = twins.chunks.get_mut(&key) {
             chunk.feeding = false;
+            if fed.is_ok() {
+                chunk.fed |= pages;
+            }
         }
         match fed {
             Ok(bytes) => twins.maker.counts.fed(bytes),
+            Err(PoolKept::Unavailable) => self.pool_off(PoolKept::Unavailable),
             Err(why) => twins.leave(key, why, true),
         }
     }
@@ -1473,7 +1515,8 @@ impl TitleHeaps {
     /// before its lists are recorded: drops retired twins, makes the
     /// chunks the last job found hot or unprotectable leave, and sends the
     /// job that copies the dirty pages of every twin in ahead of the
-    /// lists. With no list, no job: the pages stay dirty for the next.
+    /// lists; sent with no twin too, as it also drops the pins of reads
+    /// that ended. With no list, no job: the pages stay dirty for the next.
     /// The chunks kept in RAM since the last one, by [`PoolKept::ALL`],
     /// for the execute's hatches (docs/shader-draw-form.md §12.4 step
     /// 67.11).
@@ -1494,7 +1537,7 @@ impl TitleHeaps {
             );
             let mut held = self.held.lock().unwrap();
             let twins = held.pool_twins_now(leaving);
-            if !lists.is_empty() && !twins.is_empty() {
+            if !lists.is_empty() {
                 let job = pool_vram::job(
                     twins,
                     self.reads.clone(),
@@ -1984,6 +2027,63 @@ impl TitleHeaps {
         }
         stops
     }
+
+    /// [`GpuMemory::commit`], and for the GPU-visible pool view `view`
+    /// its region keyed by chunk under the same hold of `held`, so no use
+    /// finds the view unkeyed (step 67.10). A region that fails keeps no
+    /// key: an old key would name pages that are gone.
+    fn commit_keyed(&self, address: u64, view: Option<&PoolView>) -> Result<(), String> {
+        // Refused here, as when every commit opened at once, rather than
+        // only at the GPU's first use: the device cannot open any.
+        self.device
+            .cast::<ID3D12Device3>()
+            .map_err(|e| format!("the device cannot open heaps over existing memory: {e}"))?;
+        let base = allocation_base(address)?;
+        let len = allocation_len(base)?;
+        let mut held = self.held.lock().unwrap();
+        // A view is an allocation of its own, so its region's base.
+        let keyed = view.filter(|v| v.at == base).map(|v| held.pool_key(v));
+        if let Some(region) = held.regions.get_mut(&base) {
+            // An allocation keeps its size; another size means a free was
+            // missed, and the old heap would name pages that are gone.
+            if region.len != len {
+                region.pool = None;
+                return Err(format!(
+                    "the allocation at {base:#x} now spans {len:#x} bytes, not the {:#x} held",
+                    region.len
+                ));
+            }
+            if let Some(keyed) = keyed {
+                region.pool = keyed;
+            }
+            if !region.opened.is_closed() {
+                // New pages in an allocation already open: close it, to
+                // open again over them, once no GPU work uses it and no
+                // open of it is under way.
+                drop(held);
+                let _idle = self.idle(WaitCaller::Commit);
+                let held = self.held.lock().unwrap();
+                self.held.until_opened(held, &[base]).close(base);
+            }
+            return Ok(());
+        }
+        let mut region = Region {
+            base,
+            len,
+            opened: OpenSlot::Closed,
+            twin: Twin::None,
+            pool: keyed.flatten(),
+        };
+        if self.opening == Opening::AtCommit {
+            // Not mapped yet, so no other caller sees it opening.
+            region.opened = OpenSlot::Open(open_region(&self.device, base, len)?);
+        }
+        held.map
+            .map(base, len, ResourceId(base), 0)
+            .map_err(|e| e.to_string())?;
+        held.regions.insert(base, region);
+        Ok(())
+    }
 }
 
 impl Drop for TitleHeaps {
@@ -2029,50 +2129,7 @@ impl GpuMemory for TitleHeaps {
     /// a whole allocation only, once all of it is committed: a commit inside
     /// one held already is in it.
     fn commit(&self, address: u64, _len: u64) -> Result<(), String> {
-        // Refused here, as when every commit opened at once, rather than
-        // only at the GPU's first use: the device cannot open any.
-        self.device
-            .cast::<ID3D12Device3>()
-            .map_err(|e| format!("the device cannot open heaps over existing memory: {e}"))?;
-        let base = allocation_base(address)?;
-        let len = allocation_len(base)?;
-        let mut held = self.held.lock().unwrap();
-        if let Some(region) = held.regions.get(&base) {
-            // An allocation keeps its size; another size means a free was
-            // missed, and the old heap would name pages that are gone.
-            if region.len != len {
-                return Err(format!(
-                    "the allocation at {base:#x} now spans {len:#x} bytes, not the {:#x} held",
-                    region.len
-                ));
-            }
-            if !region.opened.is_closed() {
-                // New pages in an allocation already open: close it, to
-                // open again over them, once no GPU work uses it and no
-                // open of it is under way.
-                drop(held);
-                let _idle = self.idle(WaitCaller::Commit);
-                let held = self.held.lock().unwrap();
-                self.held.until_opened(held, &[base]).close(base);
-            }
-            return Ok(());
-        }
-        let mut region = Region {
-            base,
-            len,
-            opened: OpenSlot::Closed,
-            twin: Twin::None,
-            pool: None,
-        };
-        if self.opening == Opening::AtCommit {
-            // Not mapped yet, so no other caller sees it opening.
-            region.opened = OpenSlot::Open(open_region(&self.device, base, len)?);
-        }
-        held.map
-            .map(base, len, ResourceId(base), 0)
-            .map_err(|e| e.to_string())?;
-        held.regions.insert(base, region);
-        Ok(())
+        self.commit_keyed(address, None)
     }
 
     fn release(&self, address: u64, len: u64, free: &mut dyn FnMut() -> bool) -> bool {
@@ -2118,7 +2175,9 @@ impl GpuMemory for TitleHeaps {
                 let freed = free();
                 if let (false, Some(alias)) = (freed, removed) {
                     if let Some(w) = pool_vram::watch().as_mut() {
+                        // Writable and unwatched meanwhile: left so, dirty.
                         w.add_alias(address, alias);
+                        w.dirty_alias(address);
                     }
                 }
                 freed
@@ -2205,27 +2264,19 @@ impl GpuMemory for TitleHeaps {
                     page: view.page,
                     writable: view.writable,
                 };
-                w.add_alias(view.at, alias);
+                // Protected under the same hold, so no write through the
+                // new view is missed; refused, it stays writable, dirty.
+                let protect = w.add_alias(view.at, alias);
+                if !pool_vram::protect_all(&protect, false) {
+                    pool_vram::protect_all(&protect, true);
+                    w.dirty_alias(view.at);
+                }
             }
         }
         if !view.gpu_visible {
             return Ok(());
         }
-        self.commit(view.at, view.len)?;
-        let mut held = self.held.lock().unwrap();
-        let held = &mut *held;
-        if let Some(pool) = &held.pool {
-            // A view is an allocation of its own, so its region's base.
-            if let Some(region) = held.regions.get_mut(&view.at) {
-                region.pool = pool.keys.key(&view);
-                if region.pool.is_none() {
-                    if let Some(twins) = &pool.twins {
-                        twins.maker.counts.kept(PoolKept::NoSection);
-                    }
-                }
-            }
-        }
-        Ok(())
+        self.commit_keyed(view.at, Some(&view))
     }
 
     fn pool_written(&self, page: u64, _offset: u64, _len: u64) {
@@ -2286,9 +2337,14 @@ impl GpuMemory for TitleHeaps {
         let issued = reads.issue(at, bytes, overlapped, overlapped_done);
         if self.pool_on && bytes != 0 {
             // The kernel's write into a read-only page would fail with no
-            // fault to catch: the span stays writable while it is in flight.
+            // fault to catch: the span, and the `OVERLAPPED` the kernel
+            // writes its status to, stay writable while it is in flight.
             if let Some(w) = pool_vram::watch().as_mut() {
                 pool_vram::protect_all(&w.pin(at..at.saturating_add(bytes)), true);
+                if overlapped != 0 {
+                    let status = overlapped..overlapped.saturating_add(OVERLAPPED_BYTES);
+                    pool_vram::protect_all(&w.pin(status), true);
+                }
             }
         }
         match issued {
@@ -2412,12 +2468,20 @@ impl GpuMemory for TitleHeaps {
         if self.pool_on {
             // As for a twin, below: the chunk keeps RAM.
             let mut held = self.held.lock().unwrap();
-            for &(address, _) in &writes {
-                let key = pool_vram::watch()
-                    .as_ref()
-                    .and_then(|w| w.chunk_at(address));
-                if let (Some((key, _)), Some(twins)) = (key, held.pool_twins()) {
-                    twins.leave(key, PoolKept::GpuWritten, true);
+            for &(address, bytes) in &writes {
+                // Every page it lands in: a write across a chunk's end
+                // names both chunks.
+                let last = address.saturating_add(bytes.max(1) - 1);
+                let keys: Vec<ChunkKey> = pool_vram::watch().as_ref().map_or(Vec::new(), |w| {
+                    (address / POOL_PAGE_BYTES..=last / POOL_PAGE_BYTES)
+                        .filter_map(|page| w.chunk_at((page * POOL_PAGE_BYTES).max(address)))
+                        .map(|(key, _)| key)
+                        .collect()
+                });
+                if let Some(twins) = held.pool_twins() {
+                    for key in keys {
+                        twins.leave(key, PoolKept::GpuWritten, true);
+                    }
                 }
             }
         }

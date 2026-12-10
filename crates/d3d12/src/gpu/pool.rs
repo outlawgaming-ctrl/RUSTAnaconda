@@ -18,10 +18,21 @@
 //! alias and the host view, contents kept, so their RAM can go; a page
 //! used again comes back by a fault, and is counted.
 //!
-//! Lock order: replay, making, held, [`POOL_WATCH`], the pending reads'
-//! own lock. The handler takes [`POOL_WATCH`] and nothing else; no thread
-//! writes title memory while it holds it, and every protection change of
-//! an alias is made under it, so a fault and a clean never interleave.
+//! Lock order: replay, making, held, a twin's copy lock, [`POOL_WATCH`],
+//! the pending reads' own lock. The handler takes [`POOL_WATCH`] and
+//! nothing else; no thread writes title memory while it holds it, and
+//! every protection change of an alias is made under it, so a fault and a
+//! clean never interleave. A twin's copy lock is held from the take of its
+//! pages to the end of their copy, so a feed and a job never copy one
+//! page at once, the older bytes last.
+//!
+//! Known risk: a title thread suspended (`SuspendThread`) while it holds
+//! [`POOL_WATCH`] in the handler, for the microseconds of one fault, makes
+//! every other pool fault, the job and the trim wait until it is resumed;
+//! should the title never resume it before writing a fed page, the process
+//! hangs. The handler waits on the lock rather than spin with
+//! `try_lock` (coding rule 22); a lock-free dirty mark is the fix should a
+//! run show the hang.
 
 use super::context::Adapter;
 use super::queue::InOrder;
@@ -62,14 +73,15 @@ pub(crate) fn watch() -> MutexGuard<'static, Option<Watch>> {
 /// The write-fault handler's question: a write in a writable alias is
 /// made writable again (and its page marked, if fed); anything else is
 /// not ours.
+/// A fault not ours whose page is writable now is stale: it waited on the
+/// lock while its alias was restored and removed (a free) or the watch
+/// was given back (the heaps' drop), so the write is made once more.
 fn on_write(address: u64) -> bool {
     let mut watch = watch();
-    let Some(watch) = watch.as_mut() else {
-        return false;
-    };
-    match watch.fault(address) {
+    let fault = watch.as_mut().map_or(Fault::NotOurs, |w| w.fault(address));
+    match fault {
         Fault::Restore(span) => guard::protect(span.start, span.end - span.start, true).is_ok(),
-        Fault::NotOurs => false,
+        Fault::NotOurs => guard::writable_now(address),
     }
 }
 
@@ -178,6 +190,10 @@ pub(crate) struct PoolTwin {
     view: HostView,
     /// The chunk's bytes (a section's last chunk may be short).
     bytes: u64,
+    /// Held from a take of its pages to the end of their copy, by a feed
+    /// and by the job: without it, a feed's copy of a page could land
+    /// after a job's newer copy of it, leaving the page clean and stale.
+    copying: Mutex<()>,
 }
 
 impl PoolTwin {
@@ -197,9 +213,9 @@ impl PoolTwin {
     }
 
     /// Copies the pages `pages` (one bit each) from the host view into the
-    /// twin; the bytes copied. No lock is held: a write meanwhile faults
-    /// and is copied again.
-    pub(crate) fn copy(&self, pages: u32) -> u64 {
+    /// twin; the bytes copied. The caller holds `copying` but not the
+    /// watch: a write meanwhile faults and is copied again.
+    fn copy(&self, pages: u32) -> u64 {
         let to = self.memory.mapped().expect("an upload heap is mapped");
         let mut copied = 0;
         for run in page_runs(pages) {
@@ -224,15 +240,16 @@ impl PoolTwin {
 }
 
 /// Feeds the twin of chunk `key` the pages `pages`: protected first in
-/// every writable alias, then copied with no lock held. `Err` when the OS
-/// refused a protection: the chunk is to leave.
+/// every writable alias, then copied with the watch let go. `Err` when
+/// the OS refused a protection, so the chunk is to leave, or when the
+/// watch holds no twin of it, so the path is off.
 pub(crate) fn feed(key: ChunkKey, pages: u32, twin: &PoolTwin) -> Result<u64, PoolKept> {
+    let _copying = lock(&twin.copying);
     let taken = {
         let mut watch = watch();
-        let Some(w) = watch.as_mut() else {
-            return Ok(0);
+        let Some((taken, protect)) = watch.as_mut().and_then(|w| w.feed(key, pages)) else {
+            return Err(PoolKept::Unavailable);
         };
-        let (taken, protect) = w.feed(key, pages);
         if !protect_all(&protect, false) {
             protect_all(&protect, true);
             return Err(PoolKept::ProtectRefused);
@@ -304,15 +321,20 @@ impl PoolMaker {
             memory,
             view,
             bytes,
+            copying: Mutex::new(()),
         })
     }
 }
 
 /// The copy job of one execute, for [`Queue::in_order`]: on the submitter
 /// thread, before the execute's lists, it sets the pins to the reads in
-/// flight, then for each twinned chunk takes its dirty pages, protects
+/// flight (also with no twin, so the pins never grow past one execute's
+/// reads), then for each twinned chunk takes its dirty pages, protects
 /// them and copies them in. A chunk whose protection was refused or that
-/// is hot is put in `leaving` for the next execute.
+/// is hot is put in `leaving` for the next execute. Once read tracking
+/// has stopped, every chunk is leaving and nothing says which pages a
+/// read wrote: each twin is copied whole, protecting nothing, so this
+/// execute's lists read no stale page.
 ///
 /// [`Queue::in_order`]: super::queue::Queue::in_order
 pub(crate) fn job(
@@ -323,26 +345,36 @@ pub(crate) fn job(
     trim: Option<Arc<TrimSignal>>,
 ) -> InOrder {
     Box::new(move |_queue| {
+        let tracking = {
+            let mut watch = watch();
+            let Some(w) = watch.as_mut() else {
+                return;
+            };
+            // Inside the watch's lock: a read issued after this pins its
+            // span after the job lets go.
+            let spans = match reads.as_ref() {
+                Some(reads) => reads.in_flight(overlapped_done),
+                None => Some(Vec::new()),
+            };
+            let tracking = spans.is_some();
+            w.set_pins(spans.unwrap_or_default());
+            tracking
+        };
+        if twins.is_empty() {
+            return;
+        }
         let mut copied = 0;
-        let mut first = true;
         for (key, twin) in twins {
+            let _copying = lock(&twin.copying);
+            if !tracking {
+                copied += twin.copy(u32::MAX);
+                continue;
+            }
             let cleaned = {
                 let mut watch = watch();
                 let Some(w) = watch.as_mut() else {
                     return;
                 };
-                if first {
-                    first = false;
-                    // Inside the watch's lock: a read issued after this
-                    // pins its span after the job lets go.
-                    match reads.as_ref().map(|r| r.in_flight(overlapped_done)) {
-                        Some(Some(spans)) => w.set_pins(spans),
-                        // Tracking stopped: every chunk is leaving; protect
-                        // nothing more meanwhile.
-                        Some(None) => return,
-                        None => w.set_pins(Vec::new()),
-                    }
-                }
                 let cleaned = w.clean(key);
                 if !protect_all(&cleaned.protect, false) {
                     protect_all(&cleaned.protect, true);
@@ -506,8 +538,12 @@ pub(crate) fn trim_sample(counts: &PoolCounts) -> bool {
                 w.trimmed(key, bits);
             }
             // Pages trimmed through some views only come back on use:
-            // nothing is lost, they are only not counted.
-            Trim::Refused => counts.trim_refused(),
+            // nothing is lost, they are only not counted, and wait their
+            // quiet samples again before the next try.
+            Trim::Refused => {
+                counts.trim_refused();
+                w.trim_refused(key, bits);
+            }
             Trim::Unlocked => {
                 eprintln!(
                     "[graphics] pool in VRAM: a trim found pool pages locked and unlocked \
