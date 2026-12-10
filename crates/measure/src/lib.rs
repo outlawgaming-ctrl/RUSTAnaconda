@@ -682,6 +682,36 @@ pub enum Hatch {
     /// Counted once per refused dispatch. Removed when a run shows none, or
     /// with the bound.
     ComputeCompileDeferred,
+    /// `ANACONDA_POOL_VRAM` is on and the pool cannot be kept in card
+    /// memory: the device makes no GPU upload heaps, the adapter is
+    /// integrated, heaps open at commit, or the write-fault handler did not
+    /// install (docs/shader-draw-form.md §12.4 step 67.11). Every pool view
+    /// keeps the per-view path in system RAM. Counted once per run.
+    /// Removed with the per-view path in design step 9.
+    PoolVramUnavailable,
+    /// A pool view the GPU used lies across two chunks, so each chunk it
+    /// touches keeps the per-view path in system RAM (§12.4 step 67.11).
+    /// Counted once per chunk. Removed when a run shows it at 0 or chunks
+    /// follow the views.
+    PoolChunkCrossed,
+    /// A GPU-visible pool view of pages whose allocation the GPU was never
+    /// told (no GPU at the allocation): kept on the per-view path (§12.4
+    /// step 67.11). Counted once per view. Expected 0.
+    PoolChunkNoSection,
+    /// A pool chunk's twin was dirty in 8 jobs in a row: the CPU writes it
+    /// every frame, so it leaves for the per-view path in system RAM
+    /// (§12.4 step 67.11). Counted once per chunk. Removed with
+    /// residency in design step 9.
+    PoolTwinHot,
+    /// The OS refused a page protection change over a pool chunk with a
+    /// twin: the chunk leaves for the per-view path (§12.4 step 67.11).
+    /// Counted once per chunk. Expected 0.
+    PoolProtectRefused,
+    /// A file read of the title's was refused with `ERROR_NOACCESS` while
+    /// the pool had twins, which a protected page left unpinned would
+    /// cause: every chunk leaves for the per-view path for the run (§12.4
+    /// step 67.11). Counted once per run. Expected 0.
+    PoolReadRefused,
 }
 
 impl Hatch {
@@ -780,6 +810,12 @@ impl Hatch {
         Hatch::CompiledCodeReread,
         Hatch::CompiledCodeSpillFailed,
         Hatch::ComputeCompileDeferred,
+        Hatch::PoolVramUnavailable,
+        Hatch::PoolChunkCrossed,
+        Hatch::PoolChunkNoSection,
+        Hatch::PoolTwinHot,
+        Hatch::PoolProtectRefused,
+        Hatch::PoolReadRefused,
     ];
 
     /// The hatch's position in [`Self::ALL`].

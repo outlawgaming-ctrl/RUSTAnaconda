@@ -806,6 +806,10 @@ pub struct Executed {
     /// the last execute, taken as ended
     /// (`Hatch::TwinOverlappedUnreadable`, step 67.5b).
     pub twins_overlapped_unreadable: u64,
+    /// Pool chunks kept in system RAM since the last execute, by
+    /// [`crate::pool::PoolKept::ALL`], with `ANACONDA_POOL_VRAM` on
+    /// (docs/shader-draw-form.md §12.4 step 67.11).
+    pub pool_kept: [u64; crate::pool::PoolKept::ALL.len()],
     /// The indirect mesh dispatches refused for their count (in
     /// [`Self::draws_refused`] as `MeshIndirect*`), by the pipeline reason
     /// that would refuse them next ([`mesh_pipeline`]): a second view of

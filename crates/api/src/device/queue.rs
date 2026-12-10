@@ -81,6 +81,7 @@ use anaconda_memory::list::table::{
 };
 use anaconda_memory::list::view::DESCRIPTOR_BYTES;
 use anaconda_memory::list::{Command, Recording};
+use anaconda_memory::pool::PoolKept;
 use anaconda_memory::GpuMemory;
 use anaconda_native::{with_run, RunContext};
 use anaconda_pipeline::root_signature::RootLayout;
@@ -315,11 +316,31 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
         Hatch::TwinOverlappedUnreadable,
         executed.twins_overlapped_unreadable,
     );
+    for (why, &n) in PoolKept::ALL.iter().zip(&executed.pool_kept) {
+        list::count(hatches, pool_hatch(*why), n);
+    }
     list::count(
         hatches,
         Hatch::MeshDrawFaultGuarded,
         executed.draws_refused.of(Unresolved::MeshFaultGuard),
     );
+}
+
+/// The hatch a pool chunk kept in system RAM for `why` counts
+/// (docs/shader-draw-form.md §12.4 step 67.11): the twins' own where the
+/// reason is theirs.
+fn pool_hatch(why: PoolKept) -> Hatch {
+    match why {
+        PoolKept::Unavailable => Hatch::PoolVramUnavailable,
+        PoolKept::Crossed => Hatch::PoolChunkCrossed,
+        PoolKept::NoSection => Hatch::PoolChunkNoSection,
+        PoolKept::GpuWritten => Hatch::TwinGpuWritten,
+        PoolKept::Spilled => Hatch::TwinSpilled,
+        PoolKept::Hot => Hatch::PoolTwinHot,
+        PoolKept::ProtectRefused => Hatch::PoolProtectRefused,
+        PoolKept::UnseenReads => Hatch::TwinUnseenReads,
+        PoolKept::ReadRefused => Hatch::PoolReadRefused,
+    }
 }
 
 /// The lists a call on the queue `this` submits, in the title's order,
@@ -1416,6 +1437,7 @@ mod tests {
             twins_unseen_reads: 5,
             twins_reads_collapsed: 6,
             twins_overlapped_unreadable: 7,
+            pool_kept: [1, 2, 3, 4, 5, 6, 7, 8, 9],
             ..Executed::default()
         };
         executed.draws_refused.add(Unresolved::Memory);
@@ -1443,11 +1465,18 @@ mod tests {
         assert_eq!(hatches.get(Hatch::HeapRecordPartlyGiven), 3);
         assert_eq!(hatches.get(Hatch::RegionLearnedFromStop), 2);
         assert_eq!(hatches.get(Hatch::BarrierFromHostState), 6);
-        assert_eq!(hatches.get(Hatch::TwinSpilled), 1);
+        // The pool's own reasons add to the twins' where they share one.
+        assert_eq!(hatches.get(Hatch::TwinSpilled), 1 + 5);
         assert_eq!(hatches.get(Hatch::TwinNotWatched), 2);
-        assert_eq!(hatches.get(Hatch::TwinGpuWritten), 3);
+        assert_eq!(hatches.get(Hatch::TwinGpuWritten), 3 + 4);
         assert_eq!(hatches.get(Hatch::TwinCopyFailed), 4);
-        assert_eq!(hatches.get(Hatch::TwinUnseenReads), 5);
+        assert_eq!(hatches.get(Hatch::TwinUnseenReads), 5 + 8);
+        assert_eq!(hatches.get(Hatch::PoolVramUnavailable), 1);
+        assert_eq!(hatches.get(Hatch::PoolChunkCrossed), 2);
+        assert_eq!(hatches.get(Hatch::PoolChunkNoSection), 3);
+        assert_eq!(hatches.get(Hatch::PoolTwinHot), 6);
+        assert_eq!(hatches.get(Hatch::PoolProtectRefused), 7);
+        assert_eq!(hatches.get(Hatch::PoolReadRefused), 9);
         assert_eq!(hatches.get(Hatch::TwinReadsCollapsed), 6);
         assert_eq!(hatches.get(Hatch::TwinOverlappedUnreadable), 7);
         assert_eq!(hatches.get(Hatch::MeshDrawFaultGuarded), 0);
