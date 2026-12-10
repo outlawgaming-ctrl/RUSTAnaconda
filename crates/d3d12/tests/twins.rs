@@ -102,6 +102,9 @@ fn execute(heaps: &TitleHeaps) -> Executed {
     executed
 }
 
+/// Frees a region made by [`region`]. Every buffer a use answered must be
+/// dropped first: a buffer placed over the region holds its heap open, and
+/// the OS refuses to release pages a heap is open over (`E_INVALIDARG`).
 fn free(at: *mut u8) {
     // SAFETY: an allocation made by `region`; no heap is open over it.
     unsafe { VirtualFree(at.cast::<c_void>(), 0, MEM_RELEASE) }.unwrap();
@@ -172,6 +175,7 @@ fn a_drawn_region_gets_a_twin_and_the_cpu_writes_reach_it() {
         [0x11]
     );
 
+    drop(in_place);
     assert!(heaps.release(base, 0, &mut || {
         free(at);
         true
@@ -200,6 +204,7 @@ fn a_dispatch_s_write_keeps_the_region_in_ram() {
     let seen = heaps.counters().unwrap().twins.unwrap();
     assert_eq!((seen.twins, seen.twin_bytes), (0, 0));
     assert_eq!(execute(&heaps).twins_gpu_written, 0, "counted once");
+    drop((in_place, written, read));
     drop(heaps);
     free(at);
 }
@@ -223,6 +228,7 @@ fn an_unwatched_region_and_one_over_the_budget_keep_the_in_place_path() {
         );
         let (again, _) = heaps.use_at(base).unwrap().unwrap();
         assert_eq!(again, in_place);
+        drop((in_place, again));
         drop(heaps);
         free(at);
     }
@@ -279,6 +285,7 @@ fn a_file_opened_for_unseen_reads_lets_every_twin_go_for_the_run() {
         second_in_place
     );
     assert_eq!(execute(&heaps).twins_unseen_reads, 0, "counted once");
+    drop((in_place, second_in_place));
     drop(heaps);
     free(first);
     free(second);
