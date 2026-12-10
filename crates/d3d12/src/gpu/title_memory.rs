@@ -1544,6 +1544,10 @@ impl GpuMemory for TitleHeaps {
         Some(self.make_home(homes, len))
     }
 
+    fn homes_memory(&self) -> bool {
+        self.homes.is_some()
+    }
+
     fn homed(&self, address: u64) -> bool {
         self.held.lock().unwrap().home_of(address).is_some()
     }

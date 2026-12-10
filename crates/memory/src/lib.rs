@@ -100,6 +100,13 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
         None
     }
 
+    /// Whether this GPU homes title memory at all: a commit of the shape a
+    /// home takes that the title did not declare write-combined is then
+    /// counted as kept in system RAM.
+    fn homes_memory(&self) -> bool {
+        false
+    }
+
     /// Whether `address` lies in memory [`allocate`](GpuMemory::allocate)
     /// gave and the title has not released.
     fn homed(&self, address: u64) -> bool {

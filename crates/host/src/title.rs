@@ -200,7 +200,12 @@ fn title_gpu(
     }
     let twins = options.vram_twins && vram_twins(&gpu);
     let device = gpu.device().clone();
-    let heaps = TitleHeaps::with_opening(device, options.title_memory)
+    let heaps = TitleHeaps::with_opening(device, options.title_memory);
+    let heaps = match options.upload_homes.then(|| upload_homes(&gpu)).flatten() {
+        Some(available) => heaps.with_upload_homes(available, Some(adapter.clone())),
+        None => heaps,
+    };
+    let heaps = heaps
         .with_vram_twins(twins)
         .with_twin_cap(options.vram_cap_bytes)
         .with_unknown_stales_arguments(options.unknown_stales_arguments)
@@ -272,6 +277,23 @@ fn vram_twins(gpu: &anaconda_d3d12::GpuContext) -> bool {
     found.is_ok()
 }
 
+/// Whether `gpu`'s upload homes are available (`ANACONDA_UPLOAD_HOMES`,
+/// docs/shader-draw-form.md §12.4 step 67.6): the homes' probe, run once
+/// before the title; `None` on an integrated adapter, where system memory
+/// is the card's, so nothing is homed or counted. One `[graphics]` line
+/// says which.
+#[cfg(windows)]
+fn upload_homes(gpu: &anaconda_d3d12::GpuContext) -> Option<bool> {
+    use anaconda_d3d12::gpu::homes::{probe, probe_line};
+    if gpu.integrated() == Some(true) {
+        eprintln!("[graphics] upload homes: not used: the adapter shares system memory");
+        return None;
+    }
+    let found = probe(gpu);
+    eprintln!("[graphics] {}", probe_line(&found));
+    Some(found.is_ok())
+}
+
 fn outcome_text(outcome: &Outcome) -> String {
     match outcome {
         Outcome::Exited(code) => format!("the title exited with {code:#x}"),
@@ -315,7 +337,14 @@ fn memory_text(
     let twins = host
         .and_then(|h| h.twins)
         .map_or(String::new(), |t| t.to_string());
-    format!("{}\n{sections}{twins}", memory_line(frame, host, vram))
+    // The upload homes follow, only while they are on.
+    let homes = host
+        .and_then(|h| h.homes)
+        .map_or(String::new(), |h| h.to_string());
+    format!(
+        "{}\n{sections}{twins}{homes}",
+        memory_line(frame, host, vram)
+    )
 }
 
 /// The `[measure] memory` line at `frame` (`None` at the end of a run):
@@ -391,6 +420,9 @@ fn memory_line(
         ]);
         if let Some(twins) = host.twins {
             holders.push(("VRAM twins", Holder::Bytes(twins.twin_bytes)));
+        }
+        if let Some(homes) = host.homes {
+            holders.push(("VRAM homes", Holder::Bytes(homes.home_bytes)));
         }
     }
     if let Some(vram) = vram {
@@ -553,6 +585,25 @@ mod tests {
         assert!(lines[0].ends_with(", VRAM twins 3.0 MiB"), "{text}");
         assert!(lines[1].ends_with(&twins.to_string()), "{text}");
         assert!(lines[1].contains(", twins 2 of 0x300000 bytes"), "{text}");
+    }
+
+    #[test]
+    fn the_homes_end_the_sections_line_and_join_the_memory_line_only_when_on() {
+        let off = memory_text(None, Some(HostCounters::default()), None);
+        assert!(!off.contains("homes"), "{off}");
+        let homes = anaconda_memory::homes::HomesSeen {
+            homes: 1,
+            home_bytes: 2 << 20,
+            ..Default::default()
+        };
+        let on = HostCounters {
+            homes: Some(homes),
+            ..HostCounters::default()
+        };
+        let text = memory_text(None, Some(on), None);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].ends_with(", VRAM homes 2.0 MiB"), "{text}");
+        assert!(lines[1].ends_with(&homes.to_string()), "{text}");
     }
 
     #[test]

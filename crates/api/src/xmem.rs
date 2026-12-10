@@ -14,8 +14,8 @@
 use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
 use anaconda_memory::homes::{
-    GRAPHICS_PROTECTION, MEM_COMMIT, MEM_PHYSICAL, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
-    PAGE_WRITECOMBINE,
+    wanted, HomeKept, Wanted, GRAPHICS_PROTECTION, MEM_COMMIT, MEM_PHYSICAL, MEM_RESERVE,
+    MEM_RESERVE_PLACEHOLDER, PAGE_WRITECOMBINE,
 };
 use anaconda_memory::sections::{run_sections, Placed};
 use anaconda_native::{with_run, HostTable, RunContext};
@@ -101,6 +101,10 @@ extern "win64" fn x_mem_virtual_alloc(
         };
         return super::physical::reserve(at, size, protection);
     }
+    let homed = with_run(|r| home(r, address as u64, size as u64, allocation, protection));
+    if let Some(at) = homed.flatten() {
+        return at as *mut c_void;
+    }
     let gpu = gpu_visible(protection) && allocation & MEM_COMMIT != 0;
     let write_combined = protection & PAGE_WRITECOMBINE != 0;
     let host_reserve_only = host_reserve_only(address.is_null(), allocation, protection);
@@ -132,6 +136,45 @@ extern "win64" fn x_mem_virtual_alloc(
         run_sections().reserved_by_host(size as u64);
     }
     memory
+}
+
+/// The answer to an `XMemVirtualAlloc` that `run`'s GPU serves from card
+/// memory (docs/shader-draw-form.md §12.4 step 67.6), before any OS call:
+/// a request inside a home (committed for its life, so a commit there
+/// answers its address and anything else 0, as the OS answers for memory
+/// it did not allocate), or a new home. `None` sends the request to the OS
+/// as before; a wanted home refused is counted by its reason.
+fn home(run: &RunContext, address: u64, len: u64, allocation: u32, protection: u32) -> Option<u64> {
+    let gpu = run.gpu()?;
+    if address != 0 && gpu.homed(address) {
+        return Some(if allocation & MEM_COMMIT != 0 {
+            address
+        } else {
+            0
+        });
+    }
+    match wanted(address, len, allocation, protection) {
+        Wanted::No => None,
+        Wanted::NotDeclared => {
+            if gpu.homes_memory() {
+                run.hatches.add(Hatch::UploadHomeNotDeclared);
+            }
+            None
+        }
+        Wanted::Home => match gpu.allocate(len)? {
+            Ok(at) => {
+                run_sections().committed(at, len, Placed::ByHost, true);
+                Some(at)
+            }
+            Err(why) => {
+                run.hatches.add(match why {
+                    HomeKept::NotAvailable => Hatch::UploadHomeNotAvailable,
+                    HomeKept::Spilled => Hatch::UploadHomeSpilled,
+                });
+                None
+            }
+        },
+    }
 }
 
 /// `XMemAlloc(size, attributes)`: zeroed, committed read-write host memory,
@@ -208,7 +251,15 @@ pub(crate) fn free(address: u64, len: u64, host: impl FnOnce() -> bool) -> bool 
 /// run has none.
 fn release(run: &RunContext, address: u64, len: u64, host: &mut dyn FnMut() -> bool) -> bool {
     match run.gpu() {
-        Some(gpu) => gpu.release(address, len, host),
+        Some(gpu) => {
+            // A decommit of a home keeps its card memory, zeroed.
+            let decommit = len != 0 && gpu.homed(address);
+            let freed = gpu.release(address, len, host);
+            if freed && decommit {
+                run.hatches.add(Hatch::UploadHomeDecommitKept);
+            }
+            freed
+        }
         None => host(),
     }
 }
@@ -399,6 +450,117 @@ mod tests {
             self.2.lock().unwrap().push((address, len));
             free()
         }
+    }
+
+    /// Homes memory as a fake card: hands out `next` while it holds
+    /// fewer than `room` homes, then refuses with `refusal`.
+    #[derive(Debug)]
+    struct Homes {
+        on: bool,
+        room: usize,
+        refusal: HomeKept,
+        made: std::sync::Mutex<Vec<u64>>,
+    }
+
+    /// A fake home's address and its bytes.
+    const HOME_AT: u64 = 0x7000_0000;
+    const HOME_BYTES: u64 = 0x2_0000;
+    /// A write-combined, GPU-visible protection and a coherent one.
+    const WRITE_COMBINED: u32 = 0x2_0404;
+    const COHERENT: u32 = 0x2_2004;
+
+    impl Homes {
+        fn new(on: bool, room: usize, refusal: HomeKept) -> Homes {
+            Homes {
+                on,
+                room,
+                refusal,
+                made: Default::default(),
+            }
+        }
+    }
+
+    impl GpuMemory for Homes {
+        fn commit(&self, _: u64, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn allocate(&self, _: u64) -> Option<Result<u64, HomeKept>> {
+            if !self.on {
+                return None;
+            }
+            let mut made = self.made.lock().unwrap();
+            if made.len() >= self.room {
+                return Some(Err(self.refusal));
+            }
+            let at = HOME_AT + made.len() as u64 * HOME_BYTES;
+            made.push(at);
+            Some(Ok(at))
+        }
+
+        fn homes_memory(&self) -> bool {
+            self.on
+        }
+
+        fn homed(&self, address: u64) -> bool {
+            let made = self.made.lock().unwrap();
+            made.iter()
+                .any(|&at| (at..at + HOME_BYTES).contains(&address))
+        }
+
+        fn release(&self, _: u64, _: u64, _: &mut dyn FnMut() -> bool) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_wanted_home_is_made_by_the_gpu_or_counted_by_why_not() {
+        let hatches = Arc::new(HatchTally::new());
+        let gpu = Arc::new(Homes::new(true, 1, HomeKept::Spilled));
+        let run = RunContext::new(0, Arc::clone(&hatches), Some(gpu.clone()));
+        let before = run_sections().line(None);
+        assert_eq!(home(&run, 0, 0x1000, 0x3000, WRITE_COMBINED), Some(HOME_AT));
+        assert_ne!(run_sections().line(None), before, "counted host-placed");
+        // The second: no room, so the OS's, counted once.
+        assert_eq!(home(&run, 0, 0x1000, 0x3000, WRITE_COMBINED), None);
+        assert_eq!(hatches.get(Hatch::UploadHomeSpilled), 1);
+        // Not write-combined: kept in system RAM, counted.
+        assert_eq!(home(&run, 0, 0x1000, 0x3000, COHERENT), None);
+        assert_eq!(hatches.get(Hatch::UploadHomeNotDeclared), 1);
+        // Not a home's shape: nothing asked, nothing counted.
+        assert_eq!(home(&run, 0, 0x1000, 0x2000, WRITE_COMBINED), None);
+        assert_eq!(gpu.made.lock().unwrap().len(), 1);
+        // Inside a home: a commit answers its address, a reserve none.
+        assert_eq!(
+            home(&run, HOME_AT + 0x1000, 0x1000, 0x1000, COHERENT),
+            Some(HOME_AT + 0x1000)
+        );
+        assert_eq!(home(&run, HOME_AT, 0x1000, 0x2000, COHERENT), Some(0));
+        // A decommit of a home is counted; a release is not.
+        assert!(release(&run, HOME_AT, 0x1000, &mut || false));
+        assert!(release(&run, HOME_AT, 0, &mut || false));
+        assert_eq!(hatches.get(Hatch::UploadHomeDecommitKept), 1);
+        assert_eq!(hatches.get(Hatch::UploadHomeNotAvailable), 0);
+    }
+
+    #[test]
+    fn a_gpu_that_homes_nothing_counts_nothing() {
+        let hatches = Arc::new(HatchTally::new());
+        let off = Arc::new(Homes::new(false, 1, HomeKept::Spilled));
+        let run = RunContext::new(0, Arc::clone(&hatches), Some(off));
+        assert_eq!(home(&run, 0, 0x1000, 0x3000, WRITE_COMBINED), None);
+        assert_eq!(home(&run, 0, 0x1000, 0x3000, COHERENT), None);
+        let unavailable = Arc::new(Homes::new(true, 0, HomeKept::NotAvailable));
+        let refused = RunContext::new(0, Arc::clone(&hatches), Some(unavailable));
+        assert_eq!(home(&refused, 0, 0x1000, 0x3000, WRITE_COMBINED), None);
+        assert_eq!(hatches.get(Hatch::UploadHomeNotAvailable), 1);
+        assert_eq!(
+            hatches.get(Hatch::UploadHomeNotDeclared),
+            0,
+            "only while on"
+        );
+        let bare = RunContext::new(0, Arc::clone(&hatches), None);
+        assert_eq!(home(&bare, 0, 0x1000, 0x3000, WRITE_COMBINED), None);
     }
 
     #[test]
