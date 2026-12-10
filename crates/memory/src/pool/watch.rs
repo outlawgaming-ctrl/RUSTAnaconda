@@ -87,23 +87,33 @@ pub struct Watch {
 }
 
 impl Watch {
-    /// The title allocated `section`.
+    /// The title allocated `section`. Kept in page order, so a page's
+    /// section is found by a binary search.
     pub fn section(&mut self, section: Section) {
-        self.sections.push(section);
+        let at = self.sections.partition_point(|s| s.first < section.first);
+        self.sections.insert(at, section);
     }
 
-    /// The chunk of pool page `page` and the page's bit in it.
-    fn chunk_of(&self, page: u64) -> Option<(ChunkKey, u32)> {
-        let section = self
-            .sections
-            .iter()
-            .find(|s| s.first <= page && page - s.first < s.pages)?;
+    /// The chunk of pool page `page`, its bit in it, and the page after
+    /// the chunk's last in its section.
+    fn chunk_span_of(&self, page: u64) -> Option<(ChunkKey, u32, u64)> {
+        let at = self.sections.partition_point(|s| s.first <= page);
+        let section = self.sections[..at].last()?;
         let offset = page - section.first;
+        if offset >= section.pages {
+            return None;
+        }
         let key = ChunkKey {
             section_first: section.first,
             index: offset / CHUNK_PAGES,
         };
-        Some((key, 1 << (offset % CHUNK_PAGES)))
+        let end = (page - offset % CHUNK_PAGES + CHUNK_PAGES).min(section.first + section.pages);
+        Some((key, 1 << (offset % CHUNK_PAGES), end))
+    }
+
+    /// The chunk of pool page `page` and the page's bit in it.
+    fn chunk_of(&self, page: u64) -> Option<(ChunkKey, u32)> {
+        self.chunk_span_of(page).map(|(key, bit, _)| (key, bit))
     }
 
     /// The pages of chunk `key`, as pool page numbers.
@@ -112,13 +122,20 @@ impl Watch {
         first..first + CHUNK_PAGES
     }
 
-    /// The chunks `alias` covers, each once.
+    /// The chunks `alias` covers, each once, found a chunk at a time.
     fn alias_chunks(&self, alias: &Alias) -> Vec<ChunkKey> {
-        let mut keys: Vec<ChunkKey> = alias
-            .pages()
-            .filter_map(|page| self.chunk_of(page).map(|(key, _)| key))
-            .collect();
-        keys.dedup();
+        let pages = alias.pages();
+        let mut keys = Vec::new();
+        let mut page = pages.start;
+        while page < pages.end {
+            match self.chunk_span_of(page) {
+                Some((key, _, end)) => {
+                    keys.push(key);
+                    page = end;
+                }
+                None => page += 1,
+            }
+        }
         keys
     }
 
@@ -178,9 +195,12 @@ impl Watch {
             return Vec::new();
         }
         let chunk = self.chunk_pages(key);
+        let pages = alias.pages();
         let mut spans: Vec<Range<u64>> = Vec::new();
-        for page in alias.pages() {
-            if !chunk.contains(&page) || bits & 1 << (page - chunk.start) == 0 {
+        // Only the pages the alias and the chunk share: a large CPU view
+        // spans many chunks.
+        for page in pages.start.max(chunk.start)..pages.end.min(chunk.end) {
+            if bits & 1 << (page - chunk.start) == 0 {
                 continue;
             }
             let start = at + (page - alias.page) * POOL_PAGE_BYTES;
@@ -206,7 +226,7 @@ impl Watch {
 
     /// The bits of chunk `key` under a pin, in any alias.
     fn pinned(&self, key: ChunkKey) -> u32 {
-        let Some(ats) = self.by_chunk.get(&key) else {
+        let Some(ats) = self.by_chunk.get(&key).filter(|_| !self.pins.is_empty()) else {
             return 0;
         };
         let chunk = self.chunk_pages(key);
@@ -260,7 +280,9 @@ impl Watch {
     /// clean, and the spans to make read-only before they are copied. The
     /// chunk is hot after [`HOT_JOBS`] dirty jobs in a row.
     pub fn clean(&mut self, key: ChunkKey) -> Cleaned {
-        let pinned = self.pinned(key);
+        // Most chunks are clean at most jobs: no alias is walked for them.
+        let dirty = self.chunks.get(&key).map_or(0, |pages| pages.dirty);
+        let pinned = if dirty != 0 { self.pinned(key) } else { 0 };
         let Some(pages) = self.chunks.get_mut(&key) else {
             return Cleaned::default();
         };
@@ -272,9 +294,14 @@ impl Watch {
             0
         };
         let hot = pages.hot >= HOT_JOBS;
+        let protect = if taken != 0 {
+            self.spans(key, taken)
+        } else {
+            Vec::new()
+        };
         Cleaned {
             pages: taken,
-            protect: self.spans(key, taken),
+            protect,
             hot,
         }
     }
@@ -567,6 +594,40 @@ mod tests {
             Fault::Restore(0x100_0000 + PAGE..0x100_0000 + 2 * PAGE)
         });
         assert_eq!(w.faults(), 0, "no longer marked");
+    }
+
+    #[test]
+    fn an_alias_over_a_short_last_chunk_and_the_next_section_names_both() {
+        let mut w = Watch::default();
+        // Added out of order: kept in page order.
+        w.section(Section {
+            first: 41,
+            pages: 4,
+            handle: 0,
+        });
+        w.section(Section {
+            first: 1,
+            pages: 40,
+            handle: 0,
+        });
+        let alias = Alias {
+            len: 4 * PAGE,
+            page: 39,
+            writable: true,
+        };
+        let short = ChunkKey {
+            section_first: 1,
+            index: 1,
+        };
+        let next = ChunkKey {
+            section_first: 41,
+            index: 0,
+        };
+        assert_eq!(w.alias_chunks(&alias), [short, next]);
+        assert_eq!(w.chunk_of(40), Some((short, 1 << 7)));
+        assert_eq!(w.chunk_of(41), Some((next, 1)));
+        assert_eq!(w.chunk_of(45), None);
+        assert_eq!(w.chunk_of(0), None);
     }
 
     #[test]
