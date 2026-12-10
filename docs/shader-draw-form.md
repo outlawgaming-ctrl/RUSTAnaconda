@@ -6151,9 +6151,11 @@ compute, and drawn from what the waves exported.
     `DrawTextRebuilt`, `DrawTextLost` and `ComputeEntryRebuilt` and their
     cost; the objects kept by kind, to choose what to free next; pipeline
     create time no worse than before.
-67. Stages 67.0 and 67.1 built, 67.3 begun: what the device and the run
-    say about GPU-first memory (design §2.1, §2.5), measured before any
-    home moves, and the gate and pure half of the queue's tile mappings.
+67. Stages 67.0 and 67.1 built, 67.3 begun, 67.5's first slice built:
+    what the device and the run say about GPU-first memory (design §2.1,
+    §2.5), measured before any home moves, the gate and pure half of the
+    queue's tile mappings, and card-memory twins of memory only draws
+    read.
     (67.0) At device creation one `[graphics] device memory` line: GPU
     upload heaps (`D3D12_FEATURE_D3D12_OPTIONS16`, `GPUUploadHeapSupported`;
     "not reported" when the runtime predates the query, the Agility SDK
@@ -6285,3 +6287,75 @@ compute, and drawn from what the waves exported.
     with `ANACONDA_D3D12_DEBUG=1` too; one run with the switch on, its
     `[graphics] queue tile mappings:` line, and `PageMappingNotTiled`
     equal to the calls served.
+    (67.5, first slice) Card-memory twins of title memory that only draws
+    read, behind `ANACONDA_VRAM_TWINS` (`Kind::Compare`, off; default on
+    and deleted at 67.6, in design step 9; design §2.2, §2.5). A held
+    region that is a plain commit, write-watched, read by a draw (memory,
+    second region or index buffer) and never given to a dispatch or named
+    by a value write gets a default-heap buffer of its length. Draws bind
+    it in place of the buffer over the title's pages: `opened_at` answers
+    it, so the resolver's four callers change by one argument, read or
+    write. The title's pages stay the truth and stay opened in place, as
+    the source of the copies.
+    Dirty tracking is the OS's write watch: with the switch on the title's
+    reserves are made with `MEM_WRITE_WATCH`, and before each execute a
+    job on the queue's submitter thread, in queue order before the
+    execute's lists (`Queue::in_order`), reads and resets each twin's
+    written pages (`GetWriteWatch` with the reset flag), joins them into
+    runs (neighbours, then gaps up to 64 KiB, then 64 KiB and 2 MiB grain
+    past 64 runs) and copies each run from the in-place buffer to the twin
+    on the GPU. A new twin is reset and copied whole; an address array
+    that comes back full is a whole copy too. The reset precedes the copy,
+    so a write during the copy is copied again next time. The execute's
+    settle also waits for the job's fence value, so no heap closes or
+    frees under a copy. The copies run on the direct queue, not a copy
+    queue.
+    Not twinned, kept on the in-place path and counted: a region a
+    dispatch is given or a value write names (`Hatch::TwinGpuWritten`; a
+    twin made before is retired at that use), since a twin the GPU writes
+    needs the tracked readback of §2.3, which is not built (67.5b); a
+    section view or other memory `GetWriteWatch` does not take
+    (`Hatch::TwinNotWatched`): `MapViewOfFile3` has no write-watch flag,
+    so the physical-page views and the queue's page pool wait for page
+    protection over every alias or for tile homes (67.5c); a region that
+    does not fit the local budget less a 1 GiB reserve
+    (`QueryVideoMemoryInfo`, asked when a twin is first wanted), or whose
+    buffer is refused (`Hatch::TwinSpilled`). A watch read that fails
+    copies the region whole and retires its twin
+    (`Hatch::TwinWatchFailed`); a copy list that cannot be recorded ends
+    the replay rather than leave a twin stale. A start-up probe on host
+    memory decides whether the device opens a heap over write-watched
+    memory and the watch and copy behave; without it no twin is made and
+    no reserve is changed. An integrated adapter makes none.
+    Limits: system RAM is not reduced; a region is one buffer, so one GPU
+    write keeps all of it in RAM; a twin stays until its region closes or
+    is freed, and nothing moves when the budget shrinks (design step 9);
+    a reserve committed in parts closes its region at each commit, so its
+    twin is made again and copied whole; after each reset the first write
+    of a page takes one soft fault on the writing thread; a tool that uses
+    write watch on the same memory would hide writes; twin creation and
+    the budget query run on the executing title thread, once per twin,
+    timed. Left: 67.5b (GPU-written regions with tracked readback), 67.5c
+    (views and the pool), homes per 2 MiB section inside one region, a
+    copy queue, pages never written left out of the first copy, eviction
+    (design step 9), committed resources (67.2).
+    The memory line gains `VRAM twins`; the sections line gains the twins,
+    bytes and copies in, dirty pages by level, whole copies and the
+    regions kept in RAM by reason, with their bytes.
+    Proof: compiled for Linux and for a Windows target; the pure logic
+    (the bind table, coalescing, the budget rule, the counts) unit tested
+    headless, each guard removed on purpose and its test seen failing; the
+    reserve flag, the switch's registration and the hatch counts unit
+    tested. The Windows write-watch tests (`crates/api/tests/write_watch.rs`:
+    a write listed, the reset flag, a full array, a buffered and an
+    unbuffered file read into a watched page, a section view refused, an
+    unwatched reserve refused) and the WARP tests
+    (`crates/d3d12/tests/twins.rs`) are compiled only. Not run on Windows,
+    on hardware or in the game; nothing measured.
+    What a run must show: the write-watch tests passing, the file reads
+    above all, as the title's `ReadFile` writes title memory from the
+    kernel; the WARP tests; on real hardware the `[graphics] VRAM twins:`
+    line; the three kept-in-RAM counts and their bytes, to see how much of
+    the draw-read memory the slice reaches; bytes copied in per frame
+    against the twins' bytes; `TwinWatchFailed` at 0; frame time and GPU
+    waits against the run with the switch off; frames equal to that run.
