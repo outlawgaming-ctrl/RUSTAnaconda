@@ -21,6 +21,9 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+mod watch;
+pub use watch::{Alias, Cleaned, Fault, Watch, HOT_JOBS};
+
 /// The pages in one chunk: 2 MiB, the grain of [`crate::sections`].
 // shortcut: a guess; the step 67.10 counts of a run say what card memory
 // it costs, and a smaller chunk is one constant away.
@@ -233,6 +236,62 @@ enum Joined {
     Written,
 }
 
+/// Why a pool chunk keeps the per-view path in system RAM for the run, in
+/// place of a card-memory twin (step 67.11). Each is one hatch, which the
+/// host's execute counts (`anaconda_api`'s table).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PoolKept {
+    /// The switch is on and the path cannot run: no GPU upload heaps, an
+    /// integrated adapter, heaps opened at commit, or no fault handler.
+    /// Once a run (`Hatch::PoolVramUnavailable`).
+    Unavailable,
+    /// A view the GPU used lies across two chunks: each keeps RAM
+    /// (`Hatch::PoolChunkCrossed`). Once a chunk.
+    Crossed,
+    /// A GPU-visible view of pages of no section the GPU was told
+    /// (`Hatch::PoolChunkNoSection`). Once a view.
+    NoSection,
+    /// A dispatch or a value write names the chunk
+    /// (`Hatch::TwinGpuWritten`). Once a chunk.
+    GpuWritten,
+    /// Its twin is past the card's budget or `ANACONDA_VRAM_MIB`, or a
+    /// buffer or host view was refused (`Hatch::TwinSpilled`). Once a
+    /// chunk.
+    Spilled,
+    /// Dirty in [`HOT_JOBS`] jobs in a row (`Hatch::PoolTwinHot`). Once a
+    /// chunk.
+    Hot,
+    /// The OS refused a protection change (`Hatch::PoolProtectRefused`).
+    /// Once a chunk.
+    ProtectRefused,
+    /// More file reads were in flight than the host tracks: every chunk
+    /// leaves for the run (`Hatch::TwinUnseenReads`). Once a run.
+    UnseenReads,
+    /// A served file read was refused over a pool page: every chunk
+    /// leaves for the run (`Hatch::PoolReadRefused`). Once a run.
+    ReadRefused,
+}
+
+impl PoolKept {
+    /// Every reason, in [`Self::index`] order.
+    pub const ALL: [PoolKept; 9] = [
+        PoolKept::Unavailable,
+        PoolKept::Crossed,
+        PoolKept::NoSection,
+        PoolKept::GpuWritten,
+        PoolKept::Spilled,
+        PoolKept::Hot,
+        PoolKept::ProtectRefused,
+        PoolKept::UnseenReads,
+        PoolKept::ReadRefused,
+    ];
+
+    /// Its position in [`Self::ALL`].
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
 /// The pool's running totals: atomics, so the measure line never waits for
 /// the held lock.
 #[derive(Debug, Default)]
@@ -245,6 +304,16 @@ pub struct PoolCounts {
     written_views: AtomicU64,
     written_chunks: AtomicU64,
     written_bytes: AtomicU64,
+    twin_chunks: AtomicU64,
+    twin_bytes: AtomicU64,
+    fed_bytes: AtomicU64,
+    copied_bytes: AtomicU64,
+    jobs: AtomicU64,
+    faults: AtomicU64,
+    /// Chunks kept by reason, running.
+    kept: [AtomicU64; PoolKept::ALL.len()],
+    /// The same, not yet taken for the hatches.
+    kept_new: [AtomicU64; PoolKept::ALL.len()],
 }
 
 /// Adds `n` to `counter`.
@@ -253,6 +322,51 @@ fn add(counter: &AtomicU64, n: u64) {
 }
 
 impl PoolCounts {
+    /// A chunk twin of `bytes` was made.
+    pub fn twin_made(&self, bytes: u64) {
+        add(&self.twin_chunks, 1);
+        add(&self.twin_bytes, bytes);
+    }
+
+    /// A chunk twin of `bytes` was let go of.
+    pub fn twin_gone(&self, bytes: u64) {
+        self.twin_chunks.fetch_sub(1, Ordering::Relaxed);
+        self.twin_bytes.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
+    /// The card bytes the chunk twins hold now.
+    pub fn twin_bytes(&self) -> u64 {
+        self.twin_bytes.load(Ordering::Relaxed)
+    }
+
+    /// A feed copied `bytes` into a twin.
+    pub fn fed(&self, bytes: u64) {
+        add(&self.fed_bytes, bytes);
+    }
+
+    /// A job copied `bytes` into the twins.
+    pub fn job(&self, bytes: u64) {
+        add(&self.jobs, 1);
+        add(&self.copied_bytes, bytes);
+    }
+
+    /// The watch's write faults are `faults` in all.
+    pub fn faults(&self, faults: u64) {
+        self.faults.fetch_max(faults, Ordering::Relaxed);
+    }
+
+    /// A chunk (or for a run-wide reason, the pool) keeps RAM for `why`.
+    pub fn kept(&self, why: PoolKept) {
+        add(&self.kept[why.index()], 1);
+        add(&self.kept_new[why.index()], 1);
+    }
+
+    /// The kept counts since the last call, by [`PoolKept::ALL`], for the
+    /// execute's hatches.
+    pub fn take_kept(&self) -> [u64; PoolKept::ALL.len()] {
+        std::array::from_fn(|i| self.kept_new[i].swap(0, Ordering::Relaxed))
+    }
+
     /// The totals now.
     pub fn seen(&self) -> PoolSeen {
         let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
@@ -265,6 +379,13 @@ impl PoolCounts {
             written_views: load(&self.written_views),
             written_chunks: load(&self.written_chunks),
             written_bytes: load(&self.written_bytes),
+            twin_chunks: load(&self.twin_chunks),
+            twin_bytes: load(&self.twin_bytes),
+            fed_bytes: load(&self.fed_bytes),
+            copied_bytes: load(&self.copied_bytes),
+            jobs: load(&self.jobs),
+            faults: load(&self.faults),
+            kept: std::array::from_fn(|i| load(&self.kept[i])),
         }
     }
 }
@@ -287,6 +408,17 @@ pub struct PoolSeen {
     pub written_views: u64,
     pub written_chunks: u64,
     pub written_bytes: u64,
+    /// Chunks with a card-memory twin now, and their bytes (step 67.11).
+    pub twin_chunks: u64,
+    pub twin_bytes: u64,
+    /// Bytes copied into twins at a first use, and by the jobs, with the
+    /// jobs run and the write faults taken.
+    pub fed_bytes: u64,
+    pub copied_bytes: u64,
+    pub jobs: u64,
+    pub faults: u64,
+    /// Chunks kept in RAM by reason, by [`PoolKept::ALL`].
+    pub kept: [u64; PoolKept::ALL.len()],
 }
 
 impl fmt::Display for PoolSeen {
@@ -306,6 +438,21 @@ impl fmt::Display for PoolSeen {
             self.written_chunks,
             self.written_bytes,
             self.written_views
+        )?;
+        let [unavailable, crossed, no_section, gpu_written, spilled, hot, protect, unseen, read] =
+            self.kept;
+        write!(
+            f,
+            ", pool twins {} of {:#x} bytes, fed {:#x}, copied {:#x} in {} jobs, \
+             write faults {}, kept: unavailable {unavailable}, crossed {crossed}, \
+             no section {no_section}, GPU-written {gpu_written}, spilled {spilled}, hot {hot}, \
+             protect refused {protect}, unseen reads {unseen}, read refused {read}",
+            self.twin_chunks,
+            self.twin_bytes,
+            self.fed_bytes,
+            self.copied_bytes,
+            self.jobs,
+            self.faults
         )
     }
 }
@@ -474,11 +621,48 @@ mod tests {
             written_views: 5,
             written_chunks: 6,
             written_bytes: 0x20_0000,
+            twin_chunks: 2,
+            twin_bytes: 0x40_0000,
+            fed_bytes: 0x2_0000,
+            copied_bytes: 0x1_0000,
+            jobs: 7,
+            faults: 9,
+            kept: [1, 2, 3, 4, 5, 6, 7, 8, 9],
         };
         assert_eq!(
             seen.to_string(),
             ", pool views keyed 3 (across a chunk 1, of no section 2), pool chunks GPU-used 4 \
-             of 0x800000 bytes, GPU-written 6 of 0x200000 bytes by 5 views"
+             of 0x800000 bytes, GPU-written 6 of 0x200000 bytes by 5 views, pool twins 2 of \
+             0x400000 bytes, fed 0x20000, copied 0x10000 in 7 jobs, write faults 9, kept: \
+             unavailable 1, crossed 2, no section 3, GPU-written 4, spilled 5, hot 6, protect \
+             refused 7, unseen reads 8, read refused 9"
         );
+    }
+
+    #[test]
+    fn kept_counts_run_and_are_taken_once_for_the_hatches() {
+        let counts = PoolCounts::default();
+        counts.kept(PoolKept::Hot);
+        counts.kept(PoolKept::Hot);
+        counts.kept(PoolKept::Unavailable);
+        let taken = counts.take_kept();
+        assert_eq!(taken[PoolKept::Hot.index()], 2);
+        assert_eq!(taken[PoolKept::Unavailable.index()], 1);
+        assert_eq!(counts.take_kept(), [0; PoolKept::ALL.len()]);
+        assert_eq!(counts.seen().kept[PoolKept::Hot.index()], 2, "running");
+        counts.twin_made(0x20_0000);
+        counts.twin_made(0x1_0000);
+        counts.twin_gone(0x20_0000);
+        assert_eq!(
+            (counts.seen().twin_chunks, counts.twin_bytes()),
+            (1, 0x1_0000)
+        );
+    }
+
+    #[test]
+    fn every_reason_sits_at_its_index() {
+        for (i, why) in PoolKept::ALL.iter().enumerate() {
+            assert_eq!(why.index(), i);
+        }
     }
 }
