@@ -231,9 +231,9 @@ pub struct DrawResolver {
 /// What the resolver makes and keeps.
 struct Inner {
     /// Each traced target resource's host texture, or `None` when making
-    /// it failed (logged once).
-    // shortcut: a host texture is kept for the run after the title
-    // releases its resource; free it when resource release is served.
+    /// it failed (logged once). A committed resource's go when the title
+    /// releases it for good ([`Resolve::released`]); those over title
+    /// memory stay (`Hatch::ResourceKeptPastRelease`).
     textures: HashMap<TextureKey, Option<ID3D12Resource>>,
     /// The state each title resource is in: the one the title's barriers
     /// left it in, noted before its host texture is made, or the one that
@@ -329,6 +329,9 @@ struct Inner {
     /// Each sampled texture's SRV slot in the image heap, by texture and
     /// view format.
     srvs: HashMap<(TextureKey, u32), u32>,
+    /// Slots of the image heap whose texture was released, given out
+    /// again before a new one.
+    free_srvs: Vec<u32>,
     /// Made draws still to probe (`ANACONDA_DRAW_PROBE`), and how many
     /// were.
     probes_left: u64,
@@ -506,6 +509,7 @@ impl DrawResolver {
                 by_address: HashMap::new(),
                 written: HashSet::new(),
                 srvs: HashMap::new(),
+                free_srvs: Vec::new(),
                 probes_left: 0,
                 probed: 0,
                 probed_descriptions: HashSet::new(),
@@ -712,7 +716,10 @@ impl DrawResolver {
         let slot = match inner.srvs.get(&(key, format)) {
             Some(&slot) => slot,
             None => {
-                let slot = u32::try_from(inner.srvs.len()).unwrap_or(u32::MAX);
+                let slot = inner
+                    .free_srvs
+                    .pop()
+                    .unwrap_or_else(|| u32::try_from(inner.srvs.len()).unwrap_or(u32::MAX));
                 if slot >= IMAGE_VIEWS {
                     return Err(format!("the image heap's {IMAGE_VIEWS} views are taken"));
                 }
@@ -1359,6 +1366,33 @@ impl NotTaken {
 }
 
 impl Inner {
+    /// Drops every texture, view and image slot made for the title's
+    /// `resource`, which it released for good. Every texture of a resource
+    /// has its state noted first, so a resource with none has nothing to
+    /// drop and no map is walked for it.
+    fn released(&mut self, resource: u64) {
+        if self.states.remove(&resource).is_none() {
+            return;
+        }
+        let of = |key: &TextureKey| key.0 == resource;
+        self.textures.retain(|key, _| !of(key));
+        self.views.retain(|(key, _), _| !of(key));
+        self.filled.retain(|key| !of(key));
+        self.written.retain(|key| !of(key));
+        self.by_address.retain(|_, key| !of(key));
+        if self.shown.is_some_and(|key| of(&key)) {
+            self.shown = None;
+        }
+        let free = &mut self.free_srvs;
+        self.srvs.retain(|(key, _), slot| {
+            let keep = !of(key);
+            if !keep {
+                free.push(*slot);
+            }
+            keep
+        });
+    }
+
     /// How many host textures were made, or tried, for the title resource
     /// object `resource`.
     fn made_for(&self, resource: u64) -> usize {
@@ -1649,6 +1683,10 @@ fn shader_view(
 }
 
 impl Resolve for DrawResolver {
+    fn released(&self, resource: u64) {
+        self.inner.lock().unwrap().released(resource);
+    }
+
     fn pipeline(&self, description: usize) -> Result<Pipeline, Unresolved> {
         if !self.listed.contains(&description) {
             return Err(Unresolved::Pipeline);

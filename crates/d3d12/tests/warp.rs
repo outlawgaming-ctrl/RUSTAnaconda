@@ -1221,6 +1221,47 @@ fn the_run_resolver_makes_textures_and_views_for_clears_and_barriers() {
     drop(heaps);
 }
 
+/// Sets its flag when dropped: stands in for a released resource's record.
+struct DropFlag(Arc<AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// What this proves (docs/shader-draw-form.md §12.4 step 66): a resource
+/// the title released for good is let go of at the next settle, not
+/// before: its host texture goes, its record is dropped then, and a later
+/// execute that names the same object makes a new texture. On WARP.
+#[test]
+fn a_released_resource_s_texture_goes_at_the_next_settle() {
+    let (_turn, gpu) = require_gpu!(warp());
+    let heaps = TitleHeaps::new(gpu.device().clone())
+        .with_draw_resolve(gpu.clone(), Arc::new(NoDescriptions), [KNOWN].into())
+        .unwrap();
+    heaps.execute(&[&resolved_recording()]);
+    let first = heaps
+        .host_target(TITLE_RESOURCE)
+        .expect("made at the clear");
+    let dropped = Arc::new(AtomicBool::new(false));
+    heaps.resource_released(anaconda_memory::Released {
+        resource: TITLE_RESOURCE,
+        address: 0,
+        bytes: 0,
+        keep: Box::new(DropFlag(Arc::clone(&dropped))),
+    });
+    assert!(!dropped.load(Ordering::SeqCst), "queued, not dropped");
+    assert!(heaps.host_target(TITLE_RESOURCE).is_some());
+    heaps.finish_work();
+    assert!(dropped.load(Ordering::SeqCst), "dropped once settled");
+    assert!(heaps.host_target(TITLE_RESOURCE).is_none());
+    heaps.execute(&[&resolved_recording()]);
+    let again = heaps.host_target(TITLE_RESOURCE).expect("made again");
+    assert_ne!(first.as_raw(), again.as_raw());
+    drop(heaps);
+}
+
 /// What this proves (docs/shader-draw-form.md §12.4 step 62): a free of a
 /// region the GPU never opened, while a list is in flight, takes no wait
 /// for the GPU, and the list's draws are made; with

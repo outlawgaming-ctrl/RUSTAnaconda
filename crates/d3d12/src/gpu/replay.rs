@@ -83,7 +83,7 @@ use anaconda_memory::list::{
     IndexBuffer, IndexFormat, Recording, Refusal, Topology, MESH_ARGUMENT_BYTES,
     RENDER_TARGETS_MAX, VIEWPORTS_MAX,
 };
-use anaconda_memory::{GpuWaits, WaitCaller};
+use anaconda_memory::{GpuWaits, Released, WaitCaller};
 use anaconda_shader::{COMPUTE_REGIONS, GROUP_VERTICES, GROUP_WAVES};
 use std::collections::{BTreeSet, HashSet};
 use std::mem::{offset_of, size_of, ManuallyDrop};
@@ -323,6 +323,14 @@ pub trait Resolve: Send + Sync {
         0
     }
 
+    /// Lets go of what is kept for the title's `resource`, which it
+    /// released for good: called with no host list in flight, so nothing
+    /// submitted can still use it (docs/shader-draw-form.md §12.4 step 66).
+    /// By default nothing is kept.
+    fn released(&self, resource: u64) {
+        let _ = resource;
+    }
+
     /// At most `last` of the draws and dispatches made since the last
     /// [`Resolve::ran`], in list order, a line each naming it and what it
     /// runs: said when the device is lost on the list that holds them
@@ -425,6 +433,10 @@ impl<R: Resolve + ?Sized> Resolve for Arc<R> {
 
     fn learned_from_stop(&self) -> u64 {
         (**self).learned_from_stop()
+    }
+
+    fn released(&self, resource: u64) {
+        (**self).released(resource)
     }
 
     fn pending_lines(&self, last: usize, ran: usize) -> Vec<String> {
@@ -982,6 +994,26 @@ impl Replayer {
     /// submitted nothing at its end). After a host failure, logged once,
     /// every draw, clear and barrier that reaches the host is refused for
     /// [`Unresolved::Host`].
+    /// Lets go of what replay keeps for each resource in `released`, the
+    /// committed resources the title released for good, and gives back
+    /// what keeps their records and memory, to drop once every held write
+    /// before them is made. Called with the last execute settled, so the
+    /// GPU has run every list that could name them. After a failure only
+    /// the replay's own state goes: what the GPU holds is left, as its
+    /// state is unknown.
+    pub fn released(&mut self, released: Vec<Released>) -> Vec<Box<dyn Send>> {
+        released
+            .into_iter()
+            .map(|r| {
+                self.stale.released(r.resource, r.address);
+                if self.failed.is_none() {
+                    self.resolve.released(r.resource);
+                }
+                r.keep
+            })
+            .collect()
+    }
+
     pub fn execute(&mut self, lists: &[&Recording]) -> Executed {
         // The resolver's rings, the staleness and the stops the replay
         // reads are then as they were when an execute blocked to its end.

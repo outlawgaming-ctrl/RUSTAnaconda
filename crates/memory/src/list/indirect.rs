@@ -338,6 +338,17 @@ impl Written {
         };
     }
 
+    /// Forgets the buffer at `address`, which the title released for good
+    /// (docs/shader-draw-form.md §12.4 step 66): a buffer made later at the
+    /// same address starts as one never named. The high-water marks stay.
+    pub fn released(&mut self, address: u64) {
+        if let Some(opened) = self.buffers.remove(&address) {
+            self.stale_ranges -= opened.stale.len();
+        }
+        self.open.remove(&address);
+        self.open_not_unknown_stale.remove(&address);
+    }
+
     /// What it follows so far, for the run's measure line.
     pub fn counts(&self) -> WrittenCounts {
         WrittenCounts {
@@ -783,6 +794,28 @@ mod tests {
             StaledBy::Refused(Unresolved::Marked).kind(),
             Unresolved::Marked as usize
         );
+    }
+
+    #[test]
+    fn a_released_buffer_is_forgotten_and_another_kept() {
+        let mut written = old_rule();
+        written.barrier(record(BUFFER, 0, UAV));
+        written.barrier(record(OTHER, 0, UAV));
+        let unknown = (None, StaledBy::Refused(Unresolved::Marked));
+        written.refused(&Writes::Unknown(Vec::new()), unknown);
+        assert_eq!(written.counts().open, 2);
+        written.released(BUFFER);
+        assert_eq!(written.counts().open, 1);
+        assert_eq!(written.counts().open_most, 2, "a high-water mark stays");
+        assert_eq!(staler(&written, BUFFER), None, "as never named");
+        assert_eq!(staler(&written, OTHER), Some(unknown));
+        // A buffer made again there starts afresh.
+        written.barrier(record(BUFFER, 0, UAV));
+        assert_eq!(staler(&written, BUFFER), None);
+        // Releasing one never named changes nothing.
+        let before = written.clone();
+        written.released(0x5000_0000);
+        assert_eq!(written, before);
     }
 
     #[test]
