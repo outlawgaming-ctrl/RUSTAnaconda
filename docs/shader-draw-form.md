@@ -6440,7 +6440,20 @@ compute, and drawn from what the waves exported.
     holds it. The call makes a zeroed heap of the length rounded to 64
     KiB, one buffer across it with unordered access, and one `Map` for its
     life (`TitleMemory::upload`), and returns the pointer; no system RAM,
-    no heap opened over RAM and no twin exist for it. The region is born
+    no heap opened over RAM and no twin exist for it. The title may assume
+    its allocation is 64 KiB-aligned, but a device may map an upload heap
+    at any page (WARP, a UMA device, maps 0x2000 past a 64 KiB boundary,
+    and placed buffers sit at 64 KiB heap offsets, so no placement fixes
+    that): where the map is off the grain the heap is made again 64 KiB
+    longer (`homes::padded`) and the title gets the first aligned address
+    in the mapping (`homes::home_in`). The held region then starts at the
+    mapped pointer, the buffer's byte 0, so every GPU offset stays an
+    address less the region's base; the title-facing home (the address
+    and length returned, `homed`, `region`, the frees and their zeroing,
+    the host CPU reads counted) is the aligned address and the rounded
+    length, ending where the region does, and the heap's whole size is
+    what the home counts on the card, judged again against the budget and
+    the cap once padded. The region is born
     open in the held map, so `opened_at` answers its buffer with no caller
     changed; `close` skips a home, `bind_twin` answers it before any twin
     state changes, and the title RAM opened gauge and `opened()` leave it
@@ -6464,8 +6477,8 @@ compute, and drawn from what the waves exported.
     home `Hatch::UploadHomeNotAvailable`. An integrated adapter homes
     nothing. Kept in system RAM and counted: no upload heaps or the probe
     failed (`UploadHomeNotAvailable`); past the budget or the cap, or the
-    heap, buffer or map refused, or a pointer not 64 KiB-aligned
-    (`UploadHomeSpilled`); the home's shape not declared write-combined
+    heap, buffer or map refused, or a padded heap past the budget or the
+    cap (`UploadHomeSpilled`); the home's shape not declared write-combined
     (`UploadHomeNotDeclared`, a design-rule RAM home, counted as
     `TwinGpuWritten` is); a decommit of a home is
     `UploadHomeDecommitKept`. The sections line splits host-placed commits
@@ -6496,7 +6509,8 @@ compute, and drawn from what the waves exported.
     capture tool may miss CPU writes to a home (`TrackWrite` is not
     called).
     Proof: compiled for Linux and for a Windows target; the pure logic
-    (the request rule at each bound, rounding, alignment, the free table,
+    (the request rule at each bound, rounding, alignment, the aligned home
+    inside a padded mapping, the free table,
     the counts and their line), `XMemVirtualAlloc` and `VirtualFree` over
     a fake GPU, the lines, the switch's registration and the options unit
     tested headless, each guard removed on purpose and its test seen
