@@ -311,6 +311,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "1 asks for the queue's page mappings (queue slot 31) as tile mappings of reserved buffers onto the pool's heap (docs/shader-draw-form.md §12.4 step 67.3): the tile probe runs once at start, each home on a device of its own made before the title's, and prints one [graphics] line (a home that removes its device is a driver reset on hardware, so turn it on only in runs agreed to in advance); until the tile path is built, each call is still served as views of the pool, counted Hatch::PageMappingNotTiled. 0 (the default) is the step 60b path, unchanged, and runs no probe. Default on in step 67.6; deleted with the views path's switch in design step 9.",
     },
     Switch {
+        name: "ANACONDA_VRAM_TWINS",
+        kind: Kind::Compare { delete_in_step: 9 },
+        default: Default::Flag(false),
+        doc: "1 keeps a card-memory twin of each write-watched title commit that only draws read (docs/shader-draw-form.md §12.4 step 67, stage 67.5; docs/design.md §2.2, §2.5): draws bind the twin, and before each execute the pages the CPU wrote since the last one, found by GetWriteWatch, are copied in on the GPU. Title reserves are made with MEM_WRITE_WATCH once a start-up probe passes; an integrated adapter makes no twin. A region the GPU writes, one the OS does not watch, or one over the VRAM budget keeps the in-place path, counted Hatch::TwinGpuWritten, Hatch::TwinNotWatched and Hatch::TwinSpilled; a failed watch read, Hatch::TwinWatchFailed. 0 (the default): every region is opened in place in system RAM, to compare against. Default on and deleted at stage 67.6, in design step 9.",
+    },
+    Switch {
         name: "ANACONDA_RELEASE_WAITS_FOR_GPU",
         kind: Kind::Compare { delete_in_step: 5 },
         default: Default::Flag(false),

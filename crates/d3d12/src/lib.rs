@@ -121,6 +121,7 @@ mod tests {
             learned_regions_not_given: false,
             mesh_fault_guard: true,
             queue_tile_mappings: false,
+            vram_twins: false,
         }
     }
 

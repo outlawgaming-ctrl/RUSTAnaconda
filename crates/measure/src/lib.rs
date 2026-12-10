@@ -544,13 +544,36 @@ pub enum Hatch {
     /// through a reserved buffer's tiles. Counted once per call served so.
     /// Removed when the tile path serves every call, or with the switch.
     PageMappingNotTiled,
+    /// A write-watched title region that draws read kept in system RAM
+    /// while `ANACONDA_VRAM_TWINS` asks for a card-memory twin: it did not
+    /// fit the card's budget less the reserve, or its buffer was refused
+    /// (docs/design.md §2.5; docs/shader-draw-form.md §12.4 step 67.5).
+    /// Counted once per region per open. Removed when residency (design
+    /// step 9) moves regions.
+    TwinSpilled,
+    /// A title region that draws read and the OS does not write-watch (a
+    /// section view, a placeholder, a reserve made before the switch), so
+    /// it keeps the in-place path with `ANACONDA_VRAM_TWINS` on (§12.4
+    /// step 67.5). Counted once per region per open. Removed at stage
+    /// 67.5c, with page protection or tile homes for views.
+    TwinNotWatched,
+    /// A title region a dispatch is given or a value write names, so it
+    /// keeps the in-place path with `ANACONDA_VRAM_TWINS` on: a twin the
+    /// GPU writes needs the tracked readback of design §2.3 (§12.4 step
+    /// 67.5). A twin made before is retired. Counted once per region per
+    /// open. Removed at stage 67.5b.
+    TwinGpuWritten,
+    /// A watch read of a twin's region failed or listed a page outside
+    /// it: the region was copied whole and left the twins (§12.4 step
+    /// 67.5). Removed when a run shows it at 0.
+    TwinWatchFailed,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 67] = [
+    pub const ALL: [Hatch; 71] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -618,6 +641,10 @@ impl Hatch {
         Hatch::DrawTextRebuilt,
         Hatch::DrawTextLost,
         Hatch::PageMappingNotTiled,
+        Hatch::TwinSpilled,
+        Hatch::TwinNotWatched,
+        Hatch::TwinGpuWritten,
+        Hatch::TwinWatchFailed,
     ];
 
     /// The hatch's position in [`Self::ALL`].
