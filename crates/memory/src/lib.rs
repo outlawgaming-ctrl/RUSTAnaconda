@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex, TryLockError};
 
 pub mod homes;
 pub mod list;
+pub mod reads;
 pub mod sections;
 mod text;
 pub mod tiles;
@@ -166,11 +167,29 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
         false
     }
 
-    /// The title opened a file overlapped or unbuffered: the OS may write
-    /// such a read into title memory past its write watch, so no
-    /// card-memory twin can be trusted from now on (docs/shader-draw-form.md
-    /// §12.4 step 67.5). Nothing to do for a GPU that keeps no twins.
+    /// The title's file reads can no longer be tracked
+    /// ([`reads::Issued::Full`]): the OS may write such a read into title
+    /// memory past its write watch, so no card-memory twin can be trusted
+    /// from now on (docs/shader-draw-form.md §12.4 step 67.5b). Nothing to
+    /// do for a GPU that keeps no twins.
     fn reads_unseen(&self) {}
+
+    /// The title is about to issue a file read of `bytes` into `at`, with
+    /// its `OVERLAPPED` at `overlapped` (0 for none): the read's id for
+    /// [`read_returned`](GpuMemory::read_returned), or `None` when it is
+    /// not tracked (no twins kept, or tracking stopped). Told before the OS
+    /// call, so the twins list the span across every watch reset until the
+    /// read has ended (docs/shader-draw-form.md §12.4 step 67.5b).
+    fn read_issued(&self, at: u64, bytes: u64, overlapped: u64) -> Option<u64> {
+        let _ = (at, bytes, overlapped);
+        None
+    }
+
+    /// The read call of `id` returned: still `pending` (overlapped), or
+    /// ended.
+    fn read_returned(&self, id: u64, pending: bool) {
+        let _ = (id, pending);
+    }
 
     /// Replays the title's recorded `lists`, in order, and says what
     /// became of each draw, clear and dispatch
