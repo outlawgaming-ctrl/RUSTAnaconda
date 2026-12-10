@@ -598,9 +598,9 @@ pub enum Hatch {
     /// `ANACONDA_UPLOAD_HOMES` in design step 9.
     UploadHomeNotAvailable,
     /// A title commit an upload home was wanted for kept system RAM: past
-    /// the card's budget or `ANACONDA_VRAM_MIB`, or its heap, buffer or map
-    /// was refused, or the pointer was not 64 KiB-aligned. Counted once
-    /// per commit. Removed with residency (design step 9).
+    /// the card's budget or `ANACONDA_VRAM_MIB` (with the padding a map
+    /// off the 64 KiB grain needs), or its heap, buffer or map was
+    /// refused. Counted once per commit. Removed with residency (design step 9).
     UploadHomeSpilled,
     /// A GPU-visible reserve and commit at no address, the shape an upload
     /// home takes, that the title did not declare `PAGE_WRITECOMBINE`: kept

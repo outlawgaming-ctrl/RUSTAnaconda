@@ -25,7 +25,7 @@ use crate::open_slot::{opened_meanwhile, release_wait, Claim, OpenSlot, ReleaseW
 use crate::options::Opening;
 use anaconda_measure::memory::TITLE_HEAPS_OPENED;
 use anaconda_memory::homes::{
-    aligned, freed, rounded, HomeCounts, HomeFree, HomeKept, HOME_ALIGNMENT,
+    aligned, freed, home_in, padded, rounded, HomeCounts, HomeFree, HomeKept,
 };
 use anaconda_memory::list::indirect::WrittenCounts;
 use anaconda_memory::list::replay::{refuse_all, Executed, Frame};
@@ -70,9 +70,19 @@ pub struct TitleMemory {
     /// Counts the heap in [`TITLE_HEAPS_OPENED`] while it is open; `None`
     /// for an upload home, which holds card memory, not the title's RAM.
     _opened: Option<HeapCounted>,
-    /// The CPU address of an upload home's bytes, mapped for the heap's
-    /// life ([`TitleMemory::upload`]); `None` for a heap over title RAM.
-    mapped: Option<u64>,
+    /// Where an upload home is mapped for the heap's life
+    /// ([`TitleMemory::upload`]); `None` for a heap over title RAM.
+    mapped: Option<UploadMap>,
+}
+
+/// Where the CPU sees an upload home's heap.
+#[derive(Clone, Copy)]
+struct UploadMap {
+    /// The CPU address of the buffer's byte 0, from `Map`.
+    at: u64,
+    /// The title's address of the home: the first aligned address at or
+    /// after `at` ([`home_in`]), buffer byte `home - at`.
+    home: u64,
 }
 
 /// A heap's bytes in [`TITLE_HEAPS_OPENED`], uncounted on drop.
@@ -190,14 +200,39 @@ impl TitleMemory {
         })
     }
 
-    /// A zeroed GPU upload heap of `len` bytes, card memory the CPU writes
-    /// through [`Self::mapped`] (docs/shader-draw-form.md §12.4 step 67.6),
-    /// with one buffer across it that takes unordered access, so a
-    /// dispatch writes it as it writes title RAM opened in place. Refused
-    /// when the heap, the buffer or the map is, or when the mapped address
-    /// is not aligned as `VirtualAlloc` aligns an allocation, which the
-    /// title may assume.
+    /// A zeroed GPU upload heap holding a home of `len` bytes, card memory
+    /// the CPU writes at [`Self::home`] (docs/shader-draw-form.md §12.4
+    /// step 67.6), with one buffer across it that takes unordered access,
+    /// so a dispatch writes it as it writes title RAM opened in place. The
+    /// home is aligned as `VirtualAlloc` aligns an allocation, which the
+    /// title may assume: where the device maps the heap off that grain,
+    /// the heap is made again [`padded`] and the home starts at the first
+    /// aligned address in it, so [`Self::size`] is the card bytes held.
+    /// Refused when a heap, its buffer or its map is.
     pub fn upload(device: &ID3D12Device, len: u64) -> Result<TitleMemory, String> {
+        let exact = TitleMemory::upload_heap(device, len)?;
+        if exact.mapped.is_some_and(|m| aligned(m.at)) {
+            return Ok(exact);
+        }
+        drop(exact);
+        let padded_len =
+            padded(len).ok_or_else(|| format!("a {len:#x}-byte upload home cannot be padded"))?;
+        let memory = TitleMemory::upload_heap(device, padded_len)?;
+        let mapped = memory.mapped.expect("an upload heap is mapped").at;
+        let home = home_in(mapped, padded_len, len).ok_or_else(|| {
+            format!(
+                "no aligned {len:#x}-byte home in the {padded_len:#x} bytes mapped at {mapped:#x}"
+            )
+        })?;
+        Ok(TitleMemory {
+            mapped: Some(UploadMap { at: mapped, home }),
+            ..memory
+        })
+    }
+
+    /// A zeroed GPU upload heap of `len` bytes with a buffer across it,
+    /// mapped; its home is the mapped address, aligned or not.
+    fn upload_heap(device: &ID3D12Device, len: u64) -> Result<TitleMemory, String> {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: len,
             Properties: D3D12_HEAP_PROPERTIES {
@@ -227,9 +262,9 @@ impl TitleMemory {
         unsafe { buffer.Map(0, Some(&D3D12_RANGE::default()), Some(&mut mapped)) }
             .map_err(|e| format!("cannot map a {len:#x}-byte GPU upload buffer: {e}"))?;
         let mapped = mapped as u64;
-        if mapped == 0 || !aligned(mapped) {
+        if mapped == 0 {
             return Err(format!(
-                "a GPU upload buffer is mapped at {mapped:#x}, not {HOME_ALIGNMENT:#x}-aligned"
+                "a {len:#x}-byte GPU upload buffer is mapped at null"
             ));
         }
         Ok(TitleMemory {
@@ -238,14 +273,23 @@ impl TitleMemory {
             size: len,
             writes_refused: None,
             _opened: None,
-            mapped: Some(mapped),
+            mapped: Some(UploadMap {
+                at: mapped,
+                home: mapped,
+            }),
         })
     }
 
-    /// The CPU address of an upload home's bytes; `None` for a heap opened
-    /// over title RAM.
+    /// The CPU address of an upload home's buffer byte 0; `None` for a
+    /// heap opened over title RAM.
     pub fn mapped(&self) -> Option<u64> {
-        self.mapped
+        self.mapped.map(|m| m.at)
+    }
+
+    /// The title's address of an upload home, aligned: buffer byte
+    /// `home - mapped`. `None` for a heap opened over title RAM.
+    pub fn home(&self) -> Option<u64> {
+        self.mapped.map(|m| m.home)
     }
 
     /// Why the buffer was placed without unordered access, so no dispatch
@@ -255,7 +299,9 @@ impl TitleMemory {
     }
 
     /// The buffer over the whole region: byte `n` is the title's byte at
-    /// `address + n`.
+    /// `address + n`, or for an upload home the byte at
+    /// [`Self::mapped`]` + n`, before the home where the map is not
+    /// aligned.
     pub fn buffer(&self) -> &ID3D12Resource {
         &self.buffer
     }
@@ -633,12 +679,13 @@ impl Held {
         Some((region.base, region.len))
     }
 
-    /// The base and bytes of the upload home that holds `address`, if one
-    /// does.
+    /// The title's address and bytes of the upload home that holds
+    /// `address`, if one does: not its region's, which starts at the
+    /// heap's mapped byte 0, before the home where the map is not aligned.
     fn home_of(&self, address: u64) -> Option<(u64, u64)> {
         let at = self.map.find(address)?;
-        let region = self.regions.get(&at.resource.0)?;
-        region.is_home().then_some((region.base, region.len))
+        let (home, len) = self.regions.get(&at.resource.0)?.home()?;
+        (home..home + len).contains(&address).then_some((home, len))
     }
 
     /// The upload homes' counts, when `address` lies in a home: the
@@ -654,8 +701,9 @@ impl Held {
     fn forget(&mut self, base: u64) {
         self.map.unmap(base);
         if let Some(region) = self.regions.remove(&base) {
-            if let (true, Some(counts)) = (region.is_home(), &self.homes) {
-                counts.gone(region.len);
+            let heap = region.opened.get().filter(|m| m.home().is_some());
+            if let (Some(heap), Some(counts)) = (heap, &self.homes) {
+                counts.gone(heap.size());
             }
         }
     }
@@ -845,7 +893,14 @@ impl Region {
     /// Whether the region is an upload home: card memory with no RAM
     /// behind it, open for its life.
     fn is_home(&self) -> bool {
-        self.opened.get().is_some_and(|m| m.mapped().is_some())
+        self.home().is_some()
+    }
+
+    /// An upload home's title address and bytes, which end where the
+    /// region does; `None` for title RAM.
+    fn home(&self) -> Option<(u64, u64)> {
+        let home = self.opened.get()?.home()?;
+        Some((home, self.base + self.len - home))
     }
 
     /// Why the open buffer over the region takes no unordered access.
@@ -1019,9 +1074,11 @@ impl TitleHeaps {
                     .and_then(Adapter::video_memory)
                     .map(|v| (v.local.budget, v.local.usage)),
             };
-            let fitted = budget.is_some_and(|(budget, usage)| fits(budget, usage, len, 0))
-                && within_cap(self.vram_cap, self.card_bytes(), len, 0);
-            if !fitted {
+            let fitted = |bytes| {
+                budget.is_some_and(|(budget, usage)| fits(budget, usage, bytes, 0))
+                    && within_cap(self.vram_cap, self.card_bytes(), bytes, 0)
+            };
+            if !fitted(len) {
                 return Err(HomeKept::Spilled);
             }
             let started = Instant::now();
@@ -1029,21 +1086,32 @@ impl TitleHeaps {
                 eprintln!("[graphics] upload homes: {why}; the commit stays in system RAM");
                 HomeKept::Spilled
             })?;
+            // A heap padded for a map off the grain holds more card memory
+            // than the home: judged and counted as it is.
+            let card = memory.size();
+            if card > len && !fitted(card) {
+                return Err(HomeKept::Spilled);
+            }
+            // The region starts at the buffer's byte 0, so a GPU offset is
+            // an address less its base, as for title RAM; the title sees
+            // the home, which ends where the region does.
             let base = memory.mapped().expect("an upload home is mapped");
+            let home = memory.home().expect("an upload home is mapped");
+            let region_len = home - base + len;
             let mut held = self.held.lock().unwrap();
-            if let Err(e) = held.map.map(base, len, ResourceId(base), 0) {
+            if let Err(e) = held.map.map(base, region_len, ResourceId(base), 0) {
                 eprintln!("[graphics] upload homes: {e}; the commit stays in system RAM");
                 return Err(HomeKept::Spilled);
             }
             let region = Region {
                 base,
-                len,
+                len: region_len,
                 opened: OpenSlot::Open(memory),
                 twin: Twin::None,
             };
             held.regions.insert(base, region);
-            homes.counts.made(len, started.elapsed());
-            Ok(base)
+            homes.counts.made(card, started.elapsed());
+            Ok(home)
         });
         if let Err(why) = made {
             homes.counts.kept(why, rounded_len.unwrap_or(len));
@@ -1372,9 +1440,14 @@ impl TitleHeaps {
             return false;
         }
         for (base, how) in touched {
-            // Only a release (length 0) lets go of a home; a decommit of
-            // all of it keeps it, zeroed.
-            if how == Freed::Whole && (len == 0 || held.home_of(base).is_none()) {
+            // Only a release (length 0) at the home lets go of a home,
+            // though its region starts before it where its map is off the
+            // grain; a decommit of all of it keeps it, zeroed.
+            let forgotten = match held.regions.get(&base).and_then(Region::home) {
+                Some((home, _)) => len == 0 && address == home,
+                None => how == Freed::Whole,
+            };
+            if forgotten {
                 held.forget(base);
             }
         }
@@ -1596,8 +1669,11 @@ impl GpuMemory for TitleHeaps {
         self.homes.is_some() && self.held.lock().unwrap().home_of(address).is_some()
     }
 
+    /// A home's title address and bytes, as the title allocated it;
+    /// otherwise the committed region's.
     fn region(&self, address: u64) -> Option<(u64, u64)> {
-        self.held.lock().unwrap().region_of(address)
+        let held = self.held.lock().unwrap();
+        held.home_of(address).or_else(|| held.region_of(address))
     }
 
     fn draw_pipeline(&self, pipeline: &DrawPipeline<'_>) -> Option<Result<usize, String>> {

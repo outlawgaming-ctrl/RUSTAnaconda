@@ -38,6 +38,17 @@ fn pattern(round: u8, at: usize) -> u8 {
     (at.wrapping_mul(7) % 251) as u8 ^ round.wrapping_mul(0x5b)
 }
 
+/// The title's address of `home`, aligned.
+fn home_at(home: &TitleMemory) -> u64 {
+    home.home().expect("an upload home")
+}
+
+/// Where the home starts in its buffer: past the bytes before it where the
+/// heap is mapped off the grain.
+fn buffer_offset(home: &TitleMemory) -> u64 {
+    home_at(home) - home.mapped().expect("an upload home")
+}
+
 /// The home's `len` bytes from `offset`, as the CPU sees them through the
 /// pointer.
 ///
@@ -46,14 +57,14 @@ fn pattern(round: u8, at: usize) -> u8 {
 /// `home` is an upload home of at least `offset + len` bytes the GPU is
 /// done writing.
 unsafe fn cpu_bytes(home: &TitleMemory, offset: usize, len: usize) -> Vec<u8> {
-    let at = home.mapped().expect("an upload home") as usize + offset;
+    let at = home_at(home) as usize + offset;
     // SAFETY: the caller's contract.
     unsafe { std::slice::from_raw_parts(at as *const u8, len) }.to_vec()
 }
 
 /// Whether the device's GPU upload heaps can be title homes, step by step:
-/// P1 a home is made, its buffer with unordered access, mapped 64
-/// KiB-aligned, and the GPU reads it zeroed; P2 what the CPU writes is
+/// P1 a home is made, its buffer with unordered access, at a 64
+/// KiB-aligned address in the mapping, and the GPU reads it zeroed; P2 what the CPU writes is
 /// what a GPU copy reads, and what the GPU writes is what the CPU reads;
 /// P3 the same again after those lists ran; P4 the OS says every mapped
 /// page is committed and readable, as the host's guards ask; P5 an
@@ -75,17 +86,18 @@ pub fn probe(gpu: &GpuContext) -> Result<(), String> {
     )
     .map_err(|e| format!("P2: {e}"))?;
     let checked = (|| {
-        let zeroed = read_back(gpu, home.buffer(), 0, PROBE_BYTES as usize)?;
+        let offset = buffer_offset(&home);
+        let zeroed = read_back(gpu, home.buffer(), offset, PROBE_BYTES as usize)?;
         if zeroed.iter().any(|&b| b != 0) {
             return Err("P1: a new home does not read zero on the GPU".to_string());
         }
         for (round, step) in [(1u8, "P2"), (2, "P3")] {
-            let base = home.mapped().expect("an upload home") as *mut u8;
+            let base = home_at(&home) as *mut u8;
             for at in 0..HALF {
                 // SAFETY: the first half of the home, which no list uses now.
                 unsafe { base.add(at).write_volatile(pattern(round, at)) };
             }
-            let read = read_back(gpu, home.buffer(), 0, HALF)?;
+            let read = read_back(gpu, home.buffer(), offset, HALF)?;
             if read
                 .iter()
                 .enumerate()
@@ -98,8 +110,14 @@ pub fn probe(gpu: &GpuContext) -> Result<(), String> {
             // SAFETY: both buffers live past the wait; on a failure they
             // are leaked below.
             run_once(gpu, |list| unsafe {
-                list.CopyBufferRegion(&between, 0, home.buffer(), 0, HALF as u64);
-                list.CopyBufferRegion(home.buffer(), HALF as u64, &between, 0, HALF as u64);
+                list.CopyBufferRegion(&between, 0, home.buffer(), offset, HALF as u64);
+                list.CopyBufferRegion(
+                    home.buffer(),
+                    offset + HALF as u64,
+                    &between,
+                    0,
+                    HALF as u64,
+                );
             })?;
             // SAFETY: the home is 64 KiB; the list that wrote it has run.
             let written = unsafe { cpu_bytes(&home, HALF, HALF) };
@@ -113,7 +131,7 @@ pub fn probe(gpu: &GpuContext) -> Result<(), String> {
                 ));
             }
         }
-        let mapped = home.mapped().expect("an upload home");
+        let mapped = home_at(&home);
         if !readable(mapped, PROBE_BYTES) {
             return Err(
                 "P4: the OS does not say the mapped pages are committed and readable".into(),
@@ -147,7 +165,7 @@ fn file_read(gpu: &GpuContext, home: &TitleMemory) -> Result<(), String> {
     let read = read_unbuffered(&path, home);
     let _ = std::fs::remove_file(&path);
     read?;
-    let seen = read_back(gpu, home.buffer(), 0, FILE_BYTES)?;
+    let seen = read_back(gpu, home.buffer(), buffer_offset(home), FILE_BYTES)?;
     if seen != bytes {
         return Err("the GPU reads other bytes than the file read into the home".into());
     }
@@ -170,7 +188,7 @@ fn read_unbuffered(path: &std::path::Path, home: &TitleMemory) -> Result<(), Str
         )
     }
     .map_err(|e| format!("cannot open {} unbuffered: {e}", path.display()))?;
-    let at = home.mapped().expect("an upload home") as *mut u8;
+    let at = home_at(home) as *mut u8;
     // SAFETY: the home's first FILE_BYTES, which no list uses now.
     let into = unsafe { std::slice::from_raw_parts_mut(at, FILE_BYTES) };
     let mut overlapped = OVERLAPPED::default();
