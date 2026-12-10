@@ -14,6 +14,8 @@ use std::io;
 use std::ops::Range;
 
 #[cfg(windows)]
+pub mod guard;
+#[cfg(windows)]
 mod os;
 #[cfg(windows)]
 pub use os::{overlapped_done, query_working_set, watched, WriteWatch};
