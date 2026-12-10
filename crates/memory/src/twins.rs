@@ -446,8 +446,10 @@ impl fmt::Display for TwinsSeen {
             self.whole_copies,
             self.whole_bytes,
         )?;
-        for (why, (count, bytes)) in Kept::ALL.iter().zip(self.kept) {
-            write!(f, ", {} {count} of {bytes:#x} bytes", why.name())?;
+        write!(f, ", kept in RAM")?;
+        for (i, (why, (count, bytes))) in Kept::ALL.iter().zip(self.kept).enumerate() {
+            let lead = if i == 0 { ":" } else { "," };
+            write!(f, "{lead} {} {count} of {bytes:#x} bytes", why.name())?;
         }
         write!(
             f,
@@ -661,7 +663,7 @@ mod tests {
             seen.to_string(),
             ", twins 1 of 0x20000 bytes (made 2), copied in 0x22000 bytes in 2 copies \
              (most 0x2000 in one execute), dirty pages 2 in 1 blocks and 1 sections, \
-             whole copies 1 of 0x20000 bytes, GPU-written 1 of 0x4000 bytes, \
+             whole copies 1 of 0x20000 bytes, kept in RAM: GPU-written 1 of 0x4000 bytes, \
              not watched 0 of 0x0 bytes, spilled 1 of 0x8000 bytes, \
              watch failed 0 of 0x0 bytes, copy jobs 2 ms, twins made in 2 ms"
         );

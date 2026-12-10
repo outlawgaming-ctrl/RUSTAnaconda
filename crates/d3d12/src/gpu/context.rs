@@ -537,6 +537,8 @@ pub struct GpuContext {
     health: Arc<Health>,
     /// The device makes GPU upload heaps (step 67.0).
     upload_heaps: bool,
+    /// Whether the adapter is UMA; `None` when the device did not say.
+    integrated: Option<bool>,
 }
 
 impl GpuContext {
@@ -558,6 +560,7 @@ impl GpuContext {
             queue,
             health,
             upload_heaps: memory.upload_heaps == UploadHeaps::Supported,
+            integrated: memory.integrated,
         })
     }
 
@@ -613,6 +616,12 @@ impl GpuContext {
     /// writes through a mapped pointer (design §2.1, step 67.0).
     pub fn gpu_upload_heaps(&self) -> bool {
         self.upload_heaps
+    }
+
+    /// Whether the adapter is UMA (an integrated GPU, or WARP), its card
+    /// memory system memory; `None` when the device did not say.
+    pub fn integrated(&self) -> Option<bool> {
+        self.integrated
     }
 }
 
