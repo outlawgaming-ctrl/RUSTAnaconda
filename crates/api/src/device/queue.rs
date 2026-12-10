@@ -319,6 +319,12 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
     for (why, &n) in PoolKept::ALL.iter().zip(&executed.pool_kept) {
         list::count(hatches, pool_hatch(*why), n);
     }
+    list::count(hatches, Hatch::PoolTrimRefused, executed.pool_trim_refused);
+    list::count(
+        hatches,
+        Hatch::PoolTrimUnlocked,
+        executed.pool_trim_unlocked,
+    );
     list::count(
         hatches,
         Hatch::MeshDrawFaultGuarded,
@@ -1439,6 +1445,8 @@ mod tests {
             twins_reads_collapsed: 6,
             twins_overlapped_unreadable: 7,
             pool_kept: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            pool_trim_refused: 11,
+            pool_trim_unlocked: 1,
             ..Executed::default()
         };
         executed.draws_refused.add(Unresolved::Memory);
@@ -1478,6 +1486,8 @@ mod tests {
         assert_eq!(hatches.get(Hatch::PoolTwinHot), 6);
         assert_eq!(hatches.get(Hatch::PoolProtectRefused), 7);
         assert_eq!(hatches.get(Hatch::PoolReadRefused), 9);
+        assert_eq!(hatches.get(Hatch::PoolTrimRefused), 11);
+        assert_eq!(hatches.get(Hatch::PoolTrimUnlocked), 1);
         assert_eq!(hatches.get(Hatch::TwinReadsCollapsed), 6);
         assert_eq!(hatches.get(Hatch::TwinOverlappedUnreadable), 7);
         assert_eq!(hatches.get(Hatch::MeshDrawFaultGuarded), 0);

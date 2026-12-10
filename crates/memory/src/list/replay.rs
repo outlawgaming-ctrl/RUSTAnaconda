@@ -810,6 +810,11 @@ pub struct Executed {
     /// [`crate::pool::PoolKept::ALL`], with `ANACONDA_POOL_VRAM` on
     /// (docs/shader-draw-form.md §12.4 step 67.11).
     pub pool_kept: [u64; crate::pool::PoolKept::ALL.len()],
+    /// The pool's trims refused since the last execute, by chunk and
+    /// sample (`Hatch::PoolTrimRefused`), and whether trimming stopped
+    /// for locked pages (`Hatch::PoolTrimUnlocked`, step 67.12).
+    pub pool_trim_refused: u64,
+    pub pool_trim_unlocked: u64,
     /// The indirect mesh dispatches refused for their count (in
     /// [`Self::draws_refused`] as `MeshIndirect*`), by the pipeline reason
     /// that would refuse them next ([`mesh_pipeline`]): a second view of

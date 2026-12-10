@@ -12,6 +12,12 @@
 //! it dirty and makes it writable again, and the copy job before the next
 //! execute's lists copies the dirty pages in and protects them again.
 //!
+//! Step 67.12: every [`TRIM_EVERY_JOBS`] jobs, a thread of its own
+//! ([`Trimmer`]) samples the watch and takes the pages of twinned chunks
+//! the CPU left alone out of the working set with `VirtualUnlock` in every
+//! alias and the host view, contents kept, so their RAM can go; a page
+//! used again comes back by a fault, and is counted.
+//!
 //! Lock order: replay, making, held, [`POOL_WATCH`], the pending reads'
 //! own lock. The handler takes [`POOL_WATCH`] and nothing else; no thread
 //! writes title memory while it holds it, and every protection change of
@@ -22,16 +28,18 @@ use super::queue::InOrder;
 use super::title_memory::TitleMemory;
 use anaconda_memory::homes::HomeCounts;
 use anaconda_memory::pool::{
-    page_runs, ChunkKey, Fault, PoolCounts, PoolKept, Section, Watch, CHUNK_PAGES,
+    page_runs, ChunkKey, Fault, PoolCounts, PoolKept, Section, Watch, CHUNK_PAGES, TRIM_EVERY_JOBS,
 };
 use anaconda_memory::reads::PendingReads;
 use anaconda_memory::touch::POOL_PAGE_BYTES;
 use anaconda_memory::twins::{fits, within_cap, TwinCounts};
 use anaconda_watch::guard;
-use anaconda_watch::overlapped_done;
+use anaconda_watch::{overlapped_done, Trim};
 use std::ffi::c_void;
 use std::ops::Range;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Resource};
 use windows::Win32::System::Memory::{
@@ -312,6 +320,7 @@ pub(crate) fn job(
     reads: Option<Arc<PendingReads>>,
     counts: Arc<PoolCounts>,
     leaving: Arc<Mutex<Vec<(ChunkKey, PoolKept)>>>,
+    trim: Option<Arc<TrimSignal>>,
 ) -> InOrder {
     Box::new(move |_queue| {
         let mut copied = 0;
@@ -348,7 +357,172 @@ pub(crate) fn job(
             }
         }
         counts.job(copied);
+        if let Some(trim) = trim {
+            trim.job_done();
+        }
     })
+}
+
+/// What wakes the trim thread: the jobs since its last sample, and its
+/// stop.
+pub(crate) struct TrimSignal {
+    jobs: AtomicU32,
+    /// `(due, stop)`.
+    state: Mutex<(bool, bool)>,
+    wake: Condvar,
+}
+
+impl TrimSignal {
+    /// A copy job ran: every [`TRIM_EVERY_JOBS`]th wakes the thread.
+    fn job_done(&self) {
+        if self.jobs.fetch_add(1, Ordering::Relaxed) % TRIM_EVERY_JOBS == TRIM_EVERY_JOBS - 1 {
+            lock(&self.state).0 = true;
+            self.wake.notify_one();
+        }
+    }
+
+    /// Waits for a sample to be due; `false` once the thread is to stop.
+    fn wait(&self) -> bool {
+        let mut state = lock(&self.state);
+        while !state.0 && !state.1 {
+            state = self
+                .wake
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        state.0 = false;
+        !state.1
+    }
+}
+
+/// The `pool-trim` thread, stopped and joined on drop. Never a title
+/// thread; it sleeps until a job wakes it.
+pub(crate) struct Trimmer {
+    signal: Arc<TrimSignal>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Trimmer {
+    /// Starts the thread, counting into `counts`; why not when the OS
+    /// refused it.
+    pub(crate) fn start(counts: Arc<PoolCounts>) -> Result<Trimmer, String> {
+        let signal = Arc::new(TrimSignal {
+            jobs: AtomicU32::new(0),
+            state: Mutex::new((false, false)),
+            wake: Condvar::new(),
+        });
+        let woken = signal.clone();
+        let thread = std::thread::Builder::new()
+            .name("pool-trim".into())
+            .spawn(move || {
+                while woken.wait() {
+                    if !trim_sample(&counts) {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("the trim thread did not start: {e}"))?;
+        Ok(Trimmer {
+            signal,
+            thread: Some(thread),
+        })
+    }
+
+    /// What the copy jobs wake it with.
+    pub(crate) fn signal(&self) -> Arc<TrimSignal> {
+        self.signal.clone()
+    }
+}
+
+impl Drop for Trimmer {
+    fn drop(&mut self) {
+        lock(&self.signal.state).1 = true;
+        self.signal.wake.notify_one();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// One trim sample: asks whether the pages out came back, then trims the
+/// quiet ones, a chunk at a time under [`POOL_WATCH`], so no chunk leaves
+/// (and no heap opens over its aliases) while its pages are trimmed, and
+/// no write is lost: a fed clean page is read-only in every writable
+/// alias, so a write meanwhile waits in the handler. `false` once a trim
+/// unlocked locked pages: trimming stops for the run.
+pub(crate) fn trim_sample(counts: &PoolCounts) -> bool {
+    let sample = match watch().as_mut() {
+        Some(w) => w.trim_sample(),
+        None => return false,
+    };
+    let mut buffer = Vec::new();
+    for (key, bits) in sample.check {
+        let mut watch = watch();
+        let Some(w) = watch.as_mut() else {
+            return false;
+        };
+        let (bits, spans) = w.to_check(key, bits);
+        let mut present = 0u32;
+        let mut refused = false;
+        for span in &spans {
+            match guard::present(span.at, span.len(), &mut buffer) {
+                Some(masks) => {
+                    for (page, mask) in (span.first..).zip(masks) {
+                        if mask != 0 {
+                            present |= 1 << page;
+                        }
+                    }
+                }
+                None => refused = true,
+            }
+        }
+        if refused {
+            counts.trim_refused();
+        }
+        // A page seen present is back, whatever another query answered.
+        let (back, kept) = w.came_back(key, bits & present);
+        counts.came_back(back.count_ones(), kept.count_ones());
+    }
+    for (key, bits) in sample.trim {
+        let mut watch = watch();
+        let Some(w) = watch.as_mut() else {
+            return false;
+        };
+        let (bits, spans) = w.to_trim(key, bits);
+        if bits == 0 {
+            continue;
+        }
+        let mut worst = Trim::Trimmed;
+        for span in &spans {
+            match guard::trim(span.at, span.len()) {
+                Trim::Trimmed => {}
+                Trim::Refused if worst == Trim::Trimmed => worst = Trim::Refused,
+                Trim::Refused => {}
+                Trim::Unlocked => worst = Trim::Unlocked,
+            }
+        }
+        match worst {
+            Trim::Trimmed => {
+                w.trimmed(key, bits);
+            }
+            // Pages trimmed through some views only come back on use:
+            // nothing is lost, they are only not counted.
+            Trim::Refused => counts.trim_refused(),
+            Trim::Unlocked => {
+                eprintln!(
+                    "[graphics] pool in VRAM: a trim found pool pages locked and unlocked \
+                     them; no more pool pages are trimmed this run"
+                );
+                counts.trim_unlocked();
+                counts.trimmed(w.out_pages());
+                return false;
+            }
+        }
+    }
+    if let Some(w) = watch().as_ref() {
+        counts.trimmed(w.out_pages());
+    }
+    true
 }
 
 /// The lock, also after a panic poisoned it.

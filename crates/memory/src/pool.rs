@@ -346,6 +346,13 @@ pub struct PoolCounts {
     copied_bytes: AtomicU64,
     jobs: AtomicU64,
     faults: AtomicU64,
+    trimmed_bytes: AtomicU64,
+    came_back: AtomicU64,
+    kept_pages: AtomicU64,
+    trim_refused: AtomicU64,
+    trim_unlocked: AtomicU64,
+    /// The trim's refusals and stop, not yet taken for the hatches.
+    trim_new: [AtomicU64; 2],
     /// Chunks kept by reason, running.
     kept: [AtomicU64; PoolKept::ALL.len()],
     /// The same, not yet taken for the hatches.
@@ -397,6 +404,37 @@ impl PoolCounts {
         add(&self.kept_new[why.index()], 1);
     }
 
+    /// The trim's sample left `pages` pool pages out of the working set,
+    /// each once however many views alias it.
+    pub fn trimmed(&self, pages: u64) {
+        self.trimmed_bytes
+            .store(pages.saturating_mul(POOL_PAGE_BYTES), Ordering::Relaxed);
+    }
+
+    /// `back` trimmed pages came back, `kept` of them now kept for the run.
+    pub fn came_back(&self, back: u32, kept: u32) {
+        add(&self.came_back, back.into());
+        add(&self.kept_pages, kept.into());
+    }
+
+    /// The OS refused a trim or a query of one chunk's pages.
+    pub fn trim_refused(&self) {
+        add(&self.trim_refused, 1);
+        add(&self.trim_new[0], 1);
+    }
+
+    /// A trim unlocked locked pages: trimming stops for the run.
+    pub fn trim_unlocked(&self) {
+        add(&self.trim_unlocked, 1);
+        add(&self.trim_new[1], 1);
+    }
+
+    /// The trim's refusals and stops since the last call, for the
+    /// execute's hatches.
+    pub fn take_trim(&self) -> [u64; 2] {
+        std::array::from_fn(|i| self.trim_new[i].swap(0, Ordering::Relaxed))
+    }
+
     /// The kept counts since the last call, by [`PoolKept::ALL`], for the
     /// execute's hatches.
     pub fn take_kept(&self) -> [u64; PoolKept::ALL.len()] {
@@ -421,6 +459,11 @@ impl PoolCounts {
             copied_bytes: load(&self.copied_bytes),
             jobs: load(&self.jobs),
             faults: load(&self.faults),
+            trimmed_bytes: load(&self.trimmed_bytes),
+            came_back: load(&self.came_back),
+            kept_pages: load(&self.kept_pages),
+            trim_refused: load(&self.trim_refused),
+            trim_unlocked: load(&self.trim_unlocked),
             kept: std::array::from_fn(|i| load(&self.kept[i])),
         }
     }
@@ -453,6 +496,14 @@ pub struct PoolSeen {
     pub copied_bytes: u64,
     pub jobs: u64,
     pub faults: u64,
+    /// Bytes of pool pages out of the working set by the trim at its last
+    /// sample (step 67.12), the pages that came back after a trim and
+    /// those kept for the run, and the trims refused and stopped.
+    pub trimmed_bytes: u64,
+    pub came_back: u64,
+    pub kept_pages: u64,
+    pub trim_refused: u64,
+    pub trim_unlocked: u64,
     /// Chunks kept in RAM by reason, by [`PoolKept::ALL`].
     pub kept: [u64; PoolKept::ALL.len()],
 }
@@ -664,6 +715,11 @@ mod tests {
             copied_bytes: 0x1_0000,
             jobs: 7,
             faults: 9,
+            trimmed_bytes: 0x3_0000,
+            came_back: 11,
+            kept_pages: 12,
+            trim_refused: 13,
+            trim_unlocked: 1,
             kept: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
         };
         assert_eq!(
@@ -694,6 +750,23 @@ mod tests {
             (counts.seen().twin_chunks, counts.twin_bytes()),
             (1, 0x1_0000)
         );
+    }
+
+    #[test]
+    fn trim_counts_run_and_their_hatches_are_taken_once() {
+        let counts = PoolCounts::default();
+        counts.trimmed(3);
+        counts.trimmed(2);
+        counts.came_back(4, 1);
+        counts.trim_refused();
+        counts.trim_refused();
+        counts.trim_unlocked();
+        assert_eq!(counts.take_trim(), [2, 1]);
+        assert_eq!(counts.take_trim(), [0, 0]);
+        let seen = counts.seen();
+        assert_eq!(seen.trimmed_bytes, 2 * POOL_PAGE_BYTES, "the last sample's");
+        assert_eq!((seen.came_back, seen.kept_pages), (4, 1));
+        assert_eq!((seen.trim_refused, seen.trim_unlocked), (2, 1), "running");
     }
 
     #[test]

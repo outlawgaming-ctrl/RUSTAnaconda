@@ -17,7 +17,7 @@ use super::blit::buffer_desc;
 use super::context::Adapter;
 use super::context::GpuContext;
 use super::draw::{compile_queue_counts, DrawPipelines};
-use super::pool::{self as pool_vram, PoolMaker, PoolTwin};
+use super::pool::{self as pool_vram, PoolMaker, PoolTwin, Trimmer};
 use super::replay::{Replayer, Resolve};
 use super::resolve::{region_dwords, DrawResolver};
 use super::twins::{self, Copier, CopyIn, MadeTwin};
@@ -403,6 +403,9 @@ pub struct TitleHeaps {
     /// Chunks the copy job found hot or could not protect, to leave the
     /// twin path at the next execute.
     pool_leaving: Arc<Mutex<Vec<(ChunkKey, PoolKept)>>>,
+    /// The thread that trims the RAM under quiet twinned pages, while the
+    /// pool's twins are on (step 67.12).
+    pool_trim: Option<Trimmer>,
     /// The title's file reads, when the twins or the pool's twins track
     /// them (step 67.5b, 67.11).
     reads: Option<Arc<PendingReads>>,
@@ -1317,6 +1320,7 @@ impl TitleHeaps {
             pool: None,
             pool_on: false,
             pool_leaving: Arc::default(),
+            pool_trim: None,
             reads: None,
             making: Arc::default(),
         }
@@ -1435,6 +1439,14 @@ impl TitleHeaps {
             }
             None => {
                 self.pool_on = true;
+                match Trimmer::start(counts.clone()) {
+                    Ok(trimmer) => self.pool_trim = Some(trimmer),
+                    // The twins run as in step 67.11, their RAM kept.
+                    Err(why) => {
+                        eprintln!("[graphics] pool in VRAM: {why}; no pool page is trimmed");
+                        counts.trim_refused();
+                    }
+                }
                 self.reads
                     .get_or_insert_with(|| Arc::new(PendingReads::new(Arc::default())));
                 Some(PoolTwins {
@@ -1488,6 +1500,7 @@ impl TitleHeaps {
                     self.reads.clone(),
                     counts.clone(),
                     self.pool_leaving.clone(),
+                    self.pool_trim.as_ref().map(Trimmer::signal),
                 );
                 if let Err(why) = replayer.gpu().queue().in_order(job) {
                     // Without the copies the twins would be stale: every
@@ -1500,6 +1513,16 @@ impl TitleHeaps {
             }
         }
         counts.take_kept()
+    }
+
+    /// Runs `n` samples of the pool's trim on the calling thread now, as
+    /// the trim thread would after `n` waits: for tests.
+    pub fn pool_trim_samples(&self, n: u8) {
+        if let (true, Some(counts)) = (self.pool_on, &self.pool) {
+            for _ in 0..n {
+                pool_vram::trim_sample(counts);
+            }
+        }
     }
 
     /// These heaps, their upload homes judged against a card budget of
@@ -1968,6 +1991,8 @@ impl Drop for TitleHeaps {
         // Every page the pool's watch protected is writable again before
         // anything else goes: title threads may still write them.
         if self.pool_on {
+            // The trim thread first: it holds the watch while it trims.
+            self.pool_trim = None;
             pool_vram::unclaim();
         }
         // shortcut: homes still held are leaked, as title threads may still
@@ -2444,8 +2469,12 @@ impl GpuMemory for TitleHeaps {
                     self.twins_before_lists(&mut replayer, lists);
                 let pool_kept = self.pool_before_lists(&mut replayer, lists);
                 let executed = replayer.execute(lists);
+                let [pool_trim_refused, pool_trim_unlocked] =
+                    self.pool.as_ref().map_or([0; 2], |p| p.take_trim());
                 let executed = Executed {
                     pool_kept,
+                    pool_trim_refused,
+                    pool_trim_unlocked,
                     twins_spilled: executed.twins_spilled + spilled,
                     twins_not_watched: executed.twins_not_watched + not_watched,
                     twins_gpu_written: executed.twins_gpu_written + gpu_written,

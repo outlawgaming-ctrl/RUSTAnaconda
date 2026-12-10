@@ -712,13 +712,25 @@ pub enum Hatch {
     /// cause: every chunk leaves for the per-view path for the run (§12.4
     /// step 67.11). Counted once per run. Expected 0.
     PoolReadRefused,
+    /// The OS refused to trim pool pages of a twinned chunk from the
+    /// working set, or to say which are in it: those pages are not counted
+    /// trimmed and keep their RAM until a later sample
+    /// (docs/shader-draw-form.md §12.4 step 67.12). Counted once per
+    /// chunk per sample. Expected 0. Removed with residency in design
+    /// step 9.
+    PoolTrimRefused,
+    /// A trim of pool pages found pages someone had locked, and unlocked
+    /// them: no host code locks any, so trimming stops for the run, with
+    /// one loud line (§12.4 step 67.12). Counted once per run. Expected 0.
+    /// Removed with residency in design step 9.
+    PoolTrimUnlocked,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 91] = [
+    pub const ALL: [Hatch; 93] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -816,6 +828,8 @@ impl Hatch {
         Hatch::PoolTwinHot,
         Hatch::PoolProtectRefused,
         Hatch::PoolReadRefused,
+        Hatch::PoolTrimRefused,
+        Hatch::PoolTrimUnlocked,
     ];
 
     /// The hatch's position in [`Self::ALL`].
