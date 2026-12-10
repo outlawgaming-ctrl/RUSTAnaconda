@@ -995,7 +995,7 @@ impl Held {
         match made {
             Ok(twin) if open && chunk.kept.is_none() => {
                 if let Some(w) = pool_vram::watch().as_mut() {
-                    w.twin(key);
+                    w.twin(key, twin.host_at());
                 }
                 chunk.card.opened(Some(Arc::new(twin)));
             }

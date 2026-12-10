@@ -23,7 +23,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 mod watch;
-pub use watch::{Alias, Cleaned, Fault, Watch, HOT_JOBS};
+pub use watch::{
+    Alias, Cleaned, Fault, PageSpan, TrimSample, Watch, COLD_SAMPLES, HOT_JOBS, RETURNS_MOST,
+    TRIM_EVERY_JOBS,
+};
 
 /// The pages in one chunk: 2 MiB, the grain of [`crate::sections`].
 // shortcut: a guess; the step 67.10 counts of a run say what card memory

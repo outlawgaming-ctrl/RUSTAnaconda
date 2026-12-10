@@ -178,6 +178,11 @@ impl PoolTwin {
         self.memory.buffer()
     }
 
+    /// The address of its read-only host view.
+    pub(crate) fn host_at(&self) -> u64 {
+        self.view.at
+    }
+
     /// The card bytes it holds.
     pub(crate) fn card_bytes(&self) -> u64 {
         self.memory.size()

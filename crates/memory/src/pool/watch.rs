@@ -10,6 +10,12 @@
 //! dirty and makes that alias's page writable again. The OS calls are the
 //! caller's: each method answers the title spans to protect or restore,
 //! one span inside one alias, as one OS call cannot span two views.
+//!
+//! Step 67.12 adds the trim policy (design §2.5): a fed page left clean
+//! for [`COLD_SAMPLES`] samples is listed to leave the working set
+//! ([`Watch::trim_sample`]), and a page out of it that is present again is
+//! listed to check, so it counts as come back ([`Watch::came_back`]).
+//! A page that came back [`RETURNS_MOST`] times is kept for the run.
 
 use super::{ChunkKey, Section, CHUNK_PAGES};
 use crate::touch::POOL_PAGE_BYTES;
@@ -20,6 +26,19 @@ use std::ops::Range;
 /// (`Hatch::PoolTwinHot`): a chunk the CPU writes every frame costs a
 /// fault and a copy per page per frame, more than its RAM.
 pub const HOT_JOBS: u8 = 8;
+
+/// Trim samples in a row that found a fed page clean before it is listed
+/// to leave the working set.
+// shortcut: a guess, as are the two below; the 67.12 counts of a PC run
+// (pages that came back, pages kept) say whether to move them.
+pub const COLD_SAMPLES: u8 = 8;
+
+/// Times a trimmed page may come back before it is kept in the working
+/// set for the run: a page the CPU keeps using costs a fault each time.
+pub const RETURNS_MOST: u8 = 2;
+
+/// Copy jobs between two trim samples.
+pub const TRIM_EVERY_JOBS: u32 = 64;
 
 /// One view of the pool's pages, at a title address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +68,67 @@ struct Pages {
     dirty: u32,
     /// Jobs in a row that found any page dirty.
     hot: u8,
+    /// Out of the working set by a trim, not seen back since.
+    out: u32,
+    /// Per page, trim samples in a row that found it clean.
+    quiet: [u8; CHUNK_PAGES as usize],
+    /// Per page, times it came back after a trim.
+    returns: [u8; CHUNK_PAGES as usize],
+    /// The address of the chunk's read-only host view, which maps
+    /// its pages too; 0 for none.
+    host: u64,
+}
+
+impl Pages {
+    /// Zeroes the quiet samples of the pages `bits`.
+    fn stir(&mut self, bits: u32) {
+        for page in set_bits(bits) {
+            self.quiet[page] = 0;
+        }
+    }
+
+    /// The pages kept in the working set for the run.
+    fn kept(&self) -> u32 {
+        (0..CHUNK_PAGES as usize)
+            .filter(|&page| self.returns[page] >= RETURNS_MOST)
+            .fold(0, |bits, page| bits | 1 << page)
+    }
+}
+
+/// The numbers of the bits set in `bits`, lowest first.
+fn set_bits(bits: u32) -> impl Iterator<Item = usize> {
+    (0..u32::BITS as usize).filter(move |&page| bits & 1 << page != 0)
+}
+
+/// What a trim sample lists, per twinned chunk: page bits, never empty.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrimSample {
+    /// Pages out of the working set: to ask whether they came back.
+    pub check: Vec<(ChunkKey, u32)>,
+    /// Pages clean for [`COLD_SAMPLES`] samples: to trim.
+    pub trim: Vec<(ChunkKey, u32)>,
+}
+
+/// One run of a chunk's pages in one mapping (an alias or the host view):
+/// `pages` pool pages at address `at`, the first being the chunk's
+/// page `first`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageSpan {
+    pub at: u64,
+    pub pages: u32,
+    pub first: u32,
+}
+
+impl PageSpan {
+    /// Its bytes.
+    pub fn len(&self) -> u64 {
+        u64::from(self.pages) * POOL_PAGE_BYTES
+    }
+
+    /// Whether it holds no page.
+    pub fn is_empty(&self) -> bool {
+        self.pages == 0
+    }
 }
 
 /// What a write fault is to the watch.
@@ -84,6 +164,8 @@ pub struct Watch {
     /// Title spans a kernel call may write now: never protected.
     pins: Vec<Range<u64>>,
     faults: u64,
+    /// Pages out of the working set by the trim, over every chunk.
+    out: u64,
 }
 
 impl Watch {
@@ -249,9 +331,10 @@ impl Watch {
         bits
     }
 
-    /// Chunk `key` has a twin now, holding nothing yet.
-    pub fn twin(&mut self, key: ChunkKey) {
-        self.chunks.entry(key).or_default();
+    /// Chunk `key` has a twin now, holding nothing yet, fed from the host
+    /// view at `host` (0 for none).
+    pub fn twin(&mut self, key: ChunkKey, host: u64) {
+        self.chunks.entry(key).or_default().host = host;
     }
 
     /// The pages of `bits` the twin of chunk `key` does not hold; none for
@@ -288,6 +371,7 @@ impl Watch {
         };
         let taken = pages.dirty & !pinned;
         pages.dirty &= !taken;
+        pages.stir(taken);
         pages.hot = if taken != 0 {
             pages.hot.saturating_add(1)
         } else {
@@ -397,9 +481,128 @@ impl Watch {
     /// restore in every writable alias.
     pub fn leave(&mut self, key: ChunkKey) -> Vec<Range<u64>> {
         match self.chunks.remove(&key) {
-            Some(pages) => self.spans(key, pages.fed),
+            Some(pages) => {
+                self.out -= u64::from(pages.out.count_ones());
+                self.spans(key, pages.fed)
+            }
             None => Vec::new(),
         }
+    }
+
+    /// One trim sample: every fed page that is clean and not kept counts
+    /// one more quiet sample, a dirty one none (the clean that takes it
+    /// zeroes its count); lists the pages out of the
+    /// working set to check, and those quiet for [`COLD_SAMPLES`] to trim.
+    pub fn trim_sample(&mut self) -> TrimSample {
+        let mut sample = TrimSample::default();
+        for (&key, pages) in &mut self.chunks {
+            if pages.out != 0 {
+                sample.check.push((key, pages.out));
+            }
+            let quiet = pages.fed & !pages.dirty & !pages.out & !pages.kept();
+            let mut cold = 0;
+            for page in set_bits(quiet) {
+                pages.quiet[page] = pages.quiet[page].saturating_add(1);
+                if pages.quiet[page] >= COLD_SAMPLES {
+                    cold |= 1 << page;
+                }
+            }
+            if cold != 0 {
+                sample.trim.push((key, cold));
+            }
+        }
+        sample
+    }
+
+    /// Of the pages `bits` of chunk `key`, those still fit to trim (fed,
+    /// clean, not out, not kept), and their runs in every alias and the
+    /// host view; none once the chunk left.
+    pub fn to_trim(&self, key: ChunkKey, bits: u32) -> (u32, Vec<PageSpan>) {
+        let Some(pages) = self.chunks.get(&key) else {
+            return (0, Vec::new());
+        };
+        let bits = bits & pages.fed & !pages.dirty & !pages.out & !pages.kept();
+        (bits, self.page_spans(key, pages.host, bits))
+    }
+
+    /// Of the pages `bits` of chunk `key`, those still out, and their runs
+    /// in every alias and the host view.
+    pub fn to_check(&self, key: ChunkKey, bits: u32) -> (u32, Vec<PageSpan>) {
+        let Some(pages) = self.chunks.get(&key) else {
+            return (0, Vec::new());
+        };
+        let bits = bits & pages.out;
+        (bits, self.page_spans(key, pages.host, bits))
+    }
+
+    /// The trim took the pages `bits` of chunk `key` out of the working
+    /// set: the pages newly out.
+    pub fn trimmed(&mut self, key: ChunkKey, bits: u32) -> u32 {
+        let Some(pages) = self.chunks.get_mut(&key) else {
+            return 0;
+        };
+        let new = bits & pages.fed & !pages.out;
+        pages.out |= new;
+        self.out += u64::from(new.count_ones());
+        new
+    }
+
+    /// The pages `bits` of chunk `key` are in the working set again: the
+    /// pages that came back, and of those the pages now kept for the run.
+    pub fn came_back(&mut self, key: ChunkKey, bits: u32) -> (u32, u32) {
+        let Some(pages) = self.chunks.get_mut(&key) else {
+            return (0, 0);
+        };
+        let back = bits & pages.out;
+        pages.out &= !back;
+        pages.stir(back);
+        let mut kept = 0;
+        for page in set_bits(back) {
+            pages.returns[page] = pages.returns[page].saturating_add(1);
+            if pages.returns[page] == RETURNS_MOST {
+                kept |= 1 << page;
+            }
+        }
+        self.out -= u64::from(back.count_ones());
+        (back, kept)
+    }
+
+    /// Pool pages out of the working set by the trim now, each once
+    /// however many views alias it.
+    pub fn out_pages(&self) -> u64 {
+        self.out
+    }
+
+    /// The runs of the pages `bits` of chunk `key` in every alias, read-only
+    /// ones too, and in the host view at `host` (0 for none).
+    fn page_spans(&self, key: ChunkKey, host: u64, bits: u32) -> Vec<PageSpan> {
+        let chunk = self.chunk_pages(key);
+        let mut spans: Vec<PageSpan> = Vec::new();
+        let mut push = |at: u64, bit: u32| match spans.last_mut() {
+            Some(s) if s.at + s.len() == at && s.first + s.pages == bit => s.pages += 1,
+            _ => spans.push(PageSpan {
+                at,
+                pages: 1,
+                first: bit,
+            }),
+        };
+        let ats = self.by_chunk.get(&key).map_or(&[][..], Vec::as_slice);
+        for at in ats {
+            let alias = &self.aliases[at];
+            let pages = alias.pages();
+            for page in pages.start.max(chunk.start)..pages.end.min(chunk.end) {
+                let bit = (page - chunk.start) as u32;
+                if bits & 1 << bit != 0 {
+                    push(at + (page - alias.page) * POOL_PAGE_BYTES, bit);
+                }
+            }
+        }
+        if host != 0 {
+            for bit in set_bits(bits) {
+                push(host + bit as u64 * POOL_PAGE_BYTES, bit as u32);
+            }
+        }
+        spans
     }
 
     /// Every chunk with a twin.
@@ -415,6 +618,8 @@ mod tests {
     use super::*;
 
     const PAGE: u64 = POOL_PAGE_BYTES;
+    /// The chunk's host view.
+    const HOST: u64 = 0x900_0000;
     /// Chunk 0 of the section from page 1.
     const KEY: ChunkKey = ChunkKey {
         section_first: 1,
@@ -448,7 +653,7 @@ mod tests {
     fn a_feed_protects_every_writable_alias_of_the_pages_it_takes() {
         let mut w = watch();
         assert_eq!(w.feed(KEY, 0b11), (0, vec![]), "no twin yet");
-        w.twin(KEY);
+        w.twin(KEY, HOST);
         assert_eq!(w.unfed(KEY, 0b11), 0b11);
         let (taken, protect) = w.feed(KEY, 0b01);
         assert_eq!(taken, 0b01);
@@ -463,7 +668,7 @@ mod tests {
     #[test]
     fn a_fault_in_a_writable_alias_of_a_fed_page_marks_it_and_answers_its_span() {
         let mut w = watch();
-        w.twin(KEY);
+        w.twin(KEY, HOST);
         w.feed(KEY, 0b01);
         assert_eq!(
             w.fault(0x200_0010),
@@ -479,7 +684,7 @@ mod tests {
     #[test]
     fn a_fault_on_an_unfed_page_restores_and_marks_nothing() {
         let mut w = watch();
-        w.twin(KEY);
+        w.twin(KEY, HOST);
         w.feed(KEY, 0b01);
         assert_eq!(
             w.fault(0x100_0000 + PAGE + 4),
@@ -492,7 +697,7 @@ mod tests {
     #[test]
     fn a_fault_in_a_read_only_alias_or_in_none_is_not_ours() {
         let mut w = watch();
-        w.twin(KEY);
+        w.twin(KEY, HOST);
         w.feed(KEY, 0b11);
         assert_eq!(w.fault(0x300_0000), Fault::NotOurs, "read-only");
         assert_eq!(w.fault(0x100_0000 + 2 * PAGE), Fault::NotOurs, "past it");
@@ -503,7 +708,7 @@ mod tests {
     #[test]
     fn a_new_alias_of_a_fed_page_marks_it_dirty() {
         let mut w = watch();
-        w.twin(KEY);
+        w.twin(KEY, HOST);
         w.feed(KEY, 0b11);
         w.add_alias(
             0x400_0000,
@@ -521,7 +726,7 @@ mod tests {
     #[test]
     fn a_removed_alias_is_restored_and_never_protected_again() {
         let mut w = watch();
-        w.twin(KEY);
+        w.twin(KEY, HOST);
         w.feed(KEY, 0b11);
         assert_eq!(
             w.remove_alias(0x100_0000),
@@ -537,7 +742,7 @@ mod tests {
     #[test]
     fn a_pinned_page_is_restored_kept_dirty_and_not_cleaned_until_unpinned() {
         let mut w = watch();
-        w.twin(KEY);
+        w.twin(KEY, HOST);
         w.feed(KEY, 0b01);
         let restore = w.pin(0x100_0000 + 8..0x100_0000 + PAGE + 8);
         assert_eq!(restore, [0x100_0000..0x100_0000 + PAGE], "fed page only");
@@ -552,7 +757,7 @@ mod tests {
     #[test]
     fn a_pin_added_after_the_pins_are_set_survives_them() {
         let mut w = watch();
-        w.twin(KEY);
+        w.twin(KEY, HOST);
         w.feed(KEY, 0b01);
         w.set_pins(vec![0x200_0000..0x200_0000 + 8]);
         w.pin(0x100_0000..0x100_0000 + 8);
@@ -562,7 +767,7 @@ mod tests {
     #[test]
     fn hot_rises_only_on_dirty_jobs_in_a_row() {
         let mut w = watch();
-        w.twin(KEY);
+        w.twin(KEY, HOST);
         w.feed(KEY, 0b01);
         for _ in 1..HOT_JOBS {
             w.written(1);
@@ -580,7 +785,7 @@ mod tests {
     #[test]
     fn leave_lists_every_writable_alias_to_restore_and_forgets_the_chunk() {
         let mut w = watch();
-        w.twin(KEY);
+        w.twin(KEY, HOST);
         w.feed(KEY, 0b10);
         assert_eq!(
             w.leave(KEY),
@@ -635,11 +840,148 @@ mod tests {
         let mut w = watch();
         assert_eq!(w.chunk_at(0x200_0000 + PAGE), Some((KEY, 0b10)));
         assert_eq!(w.chunk_at(0x200_0000 + 2 * PAGE), None);
-        w.twin(KEY);
+        w.twin(KEY, HOST);
         w.written(2);
         assert_eq!(w.clean(KEY).pages, 0, "unfed: nothing to copy");
         w.feed(KEY, 0b10);
         w.written(2);
         assert_eq!(w.clean(KEY).pages, 0b10);
+    }
+
+    /// Runs `n` trim samples; the last one's lists.
+    fn samples(w: &mut Watch, n: u8) -> TrimSample {
+        (0..n).map(|_| w.trim_sample()).last().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_fed_page_is_listed_to_trim_after_its_quiet_samples_not_before() {
+        let mut w = watch();
+        w.twin(KEY, HOST);
+        w.feed(KEY, 0b11);
+        // Unfed pages of the chunk are never listed.
+        assert_eq!(samples(&mut w, COLD_SAMPLES - 1), TrimSample::default());
+        assert_eq!(w.trim_sample().trim, [(KEY, 0b11)]);
+        assert_eq!(w.trim_sample().trim, [(KEY, 0b11)], "until trimmed");
+    }
+
+    #[test]
+    fn a_dirty_mark_a_clean_or_a_pin_starts_the_quiet_count_again() {
+        let mut w = watch();
+        w.twin(KEY, HOST);
+        w.feed(KEY, 0b11);
+        samples(&mut w, COLD_SAMPLES - 1);
+        // Written and cleaned between two samples.
+        w.written(1);
+        w.clean(KEY);
+        // Pinned: dirty while the pin holds.
+        w.pin(0x200_0000 + PAGE..0x200_0000 + PAGE + 1);
+        assert_eq!(w.trim_sample().trim, [], "both pages stirred");
+        assert_eq!(samples(&mut w, COLD_SAMPLES - 1).trim, [(KEY, 0b01)]);
+        assert_eq!(w.trim_sample().trim, [(KEY, 0b01)], "the pinned one waits");
+        w.set_pins(Vec::new());
+        w.clean(KEY);
+        assert_eq!(samples(&mut w, COLD_SAMPLES).trim, [(KEY, 0b11)]);
+    }
+
+    #[test]
+    fn a_trimmed_page_is_listed_to_check_not_to_trim_and_counted_once() {
+        let mut w = watch();
+        w.twin(KEY, HOST);
+        w.feed(KEY, 0b11);
+        samples(&mut w, COLD_SAMPLES);
+        let (bits, _) = w.to_trim(KEY, 0b11);
+        assert_eq!(w.trimmed(KEY, bits), 0b11);
+        assert_eq!(w.trimmed(KEY, bits), 0, "once");
+        assert_eq!(w.out_pages(), 2);
+        let sample = w.trim_sample();
+        assert_eq!((sample.check, sample.trim), (vec![(KEY, 0b11)], vec![]));
+        assert_eq!(w.to_trim(KEY, 0b11).0, 0, "out: not trimmed again");
+        assert_eq!(w.came_back(KEY, 0b01), (0b01, 0));
+        assert_eq!(w.came_back(KEY, 0b01), (0, 0), "back once");
+        assert_eq!(w.out_pages(), 1);
+        assert_eq!(w.to_check(KEY, 0b11).0, 0b10);
+    }
+
+    #[test]
+    fn a_page_that_came_back_its_most_is_kept_and_never_listed_again() {
+        let mut w = watch();
+        w.twin(KEY, HOST);
+        w.feed(KEY, 0b01);
+        for round in 1..=RETURNS_MOST {
+            assert_eq!(samples(&mut w, COLD_SAMPLES).trim, [(KEY, 0b01)]);
+            w.trimmed(KEY, 0b01);
+            let kept = if round == RETURNS_MOST { 0b01 } else { 0 };
+            assert_eq!(w.came_back(KEY, 0b01), (0b01, kept));
+        }
+        assert_eq!(samples(&mut w, 2 * COLD_SAMPLES), TrimSample::default());
+        assert_eq!(w.to_trim(KEY, 0b01).0, 0);
+    }
+
+    #[test]
+    fn a_page_of_a_chunk_that_left_is_dropped_from_every_list() {
+        let mut w = watch();
+        w.twin(KEY, HOST);
+        w.feed(KEY, 0b11);
+        samples(&mut w, COLD_SAMPLES);
+        w.trimmed(KEY, 0b01);
+        w.leave(KEY);
+        assert_eq!(w.out_pages(), 0, "its out pages leave the count");
+        assert_eq!(w.trim_sample(), TrimSample::default());
+        assert_eq!(w.to_trim(KEY, 0b11), (0, vec![]));
+        assert_eq!(w.to_check(KEY, 0b11), (0, vec![]));
+        assert_eq!(w.trimmed(KEY, 0b10), 0);
+        assert_eq!(w.came_back(KEY, 0b01), (0, 0));
+    }
+
+    #[test]
+    fn a_page_dirtied_after_the_sample_is_not_trimmed() {
+        let mut w = watch();
+        w.twin(KEY, HOST);
+        w.feed(KEY, 0b11);
+        let listed = samples(&mut w, COLD_SAMPLES).trim;
+        w.written(2);
+        assert_eq!(w.to_trim(KEY, listed[0].1).0, 0b01);
+    }
+
+    #[test]
+    fn page_spans_cover_every_alias_and_the_host_view_joined_by_page() {
+        let mut w = watch();
+        w.twin(KEY, HOST);
+        w.feed(KEY, 0b11);
+        let (_, spans) = w.to_trim(KEY, 0b11);
+        let span = |at, pages, first| PageSpan { at, pages, first };
+        assert_eq!(
+            spans,
+            [
+                span(0x100_0000, 2, 0),
+                span(0x200_0000, 2, 0),
+                span(0x300_0000, 2, 0),
+                span(HOST, 2, 0),
+            ]
+        );
+        // Two aliases side by side in the title's addresses but of pages
+        // apart are two runs.
+        let mut w = Watch::default();
+        w.section(Section {
+            first: 1,
+            pages: 40,
+            handle: 0,
+        });
+        for (at, page) in [(0x100_0000, 1), (0x100_0000 + PAGE, 5)] {
+            w.add_alias(
+                at,
+                Alias {
+                    len: PAGE,
+                    page,
+                    writable: true,
+                },
+            );
+        }
+        w.twin(KEY, 0);
+        w.feed(KEY, 0b1_0001);
+        assert_eq!(
+            w.to_trim(KEY, 0b1_0001).1,
+            [span(0x100_0000, 1, 0), span(0x100_0000 + PAGE, 1, 4)]
+        );
     }
 }
