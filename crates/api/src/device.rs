@@ -39,6 +39,7 @@
 //! so each object holds zeroed room for such fields after its vtable.
 
 pub use capture::capture_frames;
+pub use memory_line::{memory_line_every, MemoryLineWriter};
 
 use crate::shaders;
 use anaconda_loader::imports::{slots, ImportDll};
@@ -56,6 +57,7 @@ use std::time::{Duration, Instant};
 
 mod capture;
 mod list;
+mod memory_line;
 mod pages;
 mod queue;
 mod trace;
@@ -606,6 +608,30 @@ struct Resource {
     mesh_arguments: AtomicBool,
 }
 
+/// The host memory of committed resources so far in a run, for the
+/// `[measure] memory` line (docs/shader-draw-form.md §12.4 step 66).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResourceCounts {
+    /// Bytes of every committed resource made in the run.
+    pub made: u64,
+    /// Bytes of the committed resources the host still holds memory for.
+    pub live: u64,
+}
+
+/// [`ResourceCounts::made`] and [`ResourceCounts::live`]. Process
+/// counters, as [`UNMET_WAITS`] and [`MARKS`] are: the title's create and
+/// release calls carry no host state (coding rule 16).
+static RESOURCE_BYTES_MADE: AtomicU64 = AtomicU64::new(0);
+static RESOURCE_BYTES_LIVE: AtomicU64 = AtomicU64::new(0);
+
+/// What committed resources hold now, read with no lock.
+pub fn resource_counts() -> ResourceCounts {
+    ResourceCounts {
+        made: RESOURCE_BYTES_MADE.load(Ordering::Relaxed),
+        live: RESOURCE_BYTES_LIVE.load(Ordering::Relaxed),
+    }
+}
+
 /// Why a buffer is taken as one the title's GPU may write: a bit each in
 /// [`Resource::gpu_written`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -862,6 +888,8 @@ fn committed(
     if address == 0 {
         return E_OUTOFMEMORY;
     }
+    RESOURCE_BYTES_MADE.fetch_add(size, Ordering::Relaxed);
+    RESOURCE_BYTES_LIVE.fetch_add(size, Ordering::Relaxed);
     with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
     eprintln!(
         "[graphics] committed resource made at {address:#x} ({size:#x} bytes) for interface \
@@ -2961,10 +2989,15 @@ mod tests {
 
         let null = std::ptr::null();
         let mut r = null;
+        let before = resource_counts();
         assert_eq!(
             create(&DEVICE, null, 8, &desc, 0, null, null, 0, null, &[0; 16], &mut r),
             S_OK
         );
+        // Other tests make resources at the same time: differences, at least.
+        let after = resource_counts();
+        assert!(after.made >= before.made + 0x4_0000);
+        assert!(after.live >= before.live + 0x4_0000);
         let address = get_gpu_virtual_address(r.cast());
         assert_eq!(address % 0x1_0000, 0);
         // SAFETY: slot 10's signature.

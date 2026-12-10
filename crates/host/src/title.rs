@@ -5,7 +5,9 @@
 //! chosen from.
 
 use anaconda_loader::Executable;
+use anaconda_measure::memory::{host_rss, rust_heap, Holder, MemoryLine};
 use anaconda_measure::{Hatch, HatchTally};
+use anaconda_memory::HostCounters;
 use anaconda_native::{load, Outcome, Patching, Placement};
 use anaconda_scan::isa::HostIsa;
 use anaconda_scan::{plan, scan, Caps};
@@ -29,17 +31,30 @@ pub struct Ended {
     /// What the replay cost and holds, as one measure line
     /// ([`counters_text`]).
     pub counters: String,
+    /// The memory held at the end, as one `[measure] memory` line
+    /// ([`memory_line`]).
+    pub memory: String,
+}
+
+/// The periodic `[measure] memory` lines of a run
+/// (docs/shader-draw-form.md §12.4 step 66).
+pub struct MemoryLines {
+    /// Frames between two lines; 0 for none but the one at the end.
+    pub every: u64,
+    /// Where a line is written.
+    pub write: Box<dyn Fn(&str) + Send + Sync>,
 }
 
 /// What the host GPU's replay has cost and holds so far, read when the
 /// run is reported; `None` with no host GPU.
-type HostCounts = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+type HostCounts = Arc<dyn Fn() -> Option<HostCounters> + Send + Sync>;
 
 /// Loads and runs the executable at `path`, its stubs under `policy`
 /// writing their first calls to `sink`, placed as `placement` says, its
 /// package drive served from `game_dir` when given, its GPU memory opened
-/// and its draw pipelines made as `gpu` says, and ended at `limit` if it is
-/// still going.
+/// and its draw pipelines made as `gpu` says, its memory written as
+/// `memory` says, and ended at `limit` if it is still going.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     path: &Path,
     policy: Policy,
@@ -47,6 +62,7 @@ pub fn run(
     sink: Sink,
     game_dir: Option<&Path>,
     gpu: anaconda_d3d12::Options,
+    memory: MemoryLines,
     limit: Option<Limit>,
 ) -> Result<Ended, String> {
     let at = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
@@ -82,20 +98,28 @@ pub fn run(
     let host_counts: HostCounts = match title_gpu(gpu) {
         Ok(gpu) => {
             loaded.set_gpu(Arc::clone(&gpu));
-            Arc::new(move || gpu.counters().map(|c| c.to_string()))
+            Arc::new(move || gpu.counters())
         }
         Err(e) => {
             eprintln!("no GPU for the title's memory, its GPU commits are counted: {e}");
             Arc::new(|| None)
         }
     };
+    let lines_counts = Arc::clone(&host_counts);
+    let MemoryLines { every, write } = memory;
+    anaconda_api::memory_line_every(
+        every,
+        Box::new(move |frame| write(&memory_line(Some(frame), lines_counts()).to_string())),
+    );
     if let Some((after, report)) = limit {
         let (stubs, hatches) = (Arc::clone(&stubs), Arc::clone(&hatches));
         let host_counts = Arc::clone(&host_counts);
         std::thread::spawn(move || {
             std::thread::sleep(after);
-            let counters = counters_text(&hatches, host_counts());
-            report(at_limit(after, &stubs, &hatches, counters));
+            let host = host_counts();
+            let counters = counters_text(&hatches, host);
+            let memory = memory_line(None, host).to_string();
+            report(at_limit(after, &stubs, &hatches, counters, memory));
             // The title's threads cannot be stopped one by one: the process ends.
             std::process::exit(1);
         });
@@ -106,11 +130,13 @@ pub fn run(
     // image (run 41); freeing it would fault them before the report. The
     // process ends after the report, as at the time limit.
     std::mem::forget(loaded);
+    let host = host_counts();
     Ok(Ended {
         outcome: outcome_text(&outcome),
         stubs: stubs.report_text(),
         hatches: hatch_text(&hatches),
-        counters: counters_text(&hatches, host_counts()),
+        counters: counters_text(&hatches, host),
+        memory: memory_line(None, host).to_string(),
     })
 }
 
@@ -198,8 +224,14 @@ fn outcome_text(outcome: &Outcome) -> String {
 }
 
 /// A run's report at its time limit, `after`, as it stands, with its
-/// measure line `counters`.
-fn at_limit(after: Duration, stubs: &StubLog, hatches: &HatchTally, counters: String) -> Ended {
+/// measure line `counters` and memory line `memory`.
+fn at_limit(
+    after: Duration,
+    stubs: &StubLog,
+    hatches: &HatchTally,
+    counters: String,
+    memory: String,
+) -> Ended {
     Ended {
         outcome: format!(
             "the run stopped: still going after {} s (ANACONDA_RUN_SECONDS)",
@@ -208,6 +240,46 @@ fn at_limit(after: Duration, stubs: &StubLog, hatches: &HatchTally, counters: St
         stubs: stubs.report_text(),
         hatches: hatch_text(hatches),
         counters,
+        memory,
+    }
+}
+
+/// The `[measure] memory` line at `frame` (`None` at the end of a run):
+/// resident memory, the Rust heap and each large holder of host memory,
+/// with the host GPU's figures from `host` (none without one). Every
+/// figure is a running total or read with no wait, so the line can be
+/// taken on the title thread.
+fn memory_line(frame: Option<u64>, host: Option<HostCounters>) -> MemoryLine {
+    let bytes = |n: usize| Holder::Bytes(n as u64);
+    let resources = anaconda_api::resource_counts();
+    let mut holders = vec![
+        ("committed resources", Holder::Bytes(resources.live)),
+        ("committed made", Holder::Bytes(resources.made)),
+        ("draw text", bytes(anaconda_api::draw_text_bytes())),
+        (
+            "compute entries left",
+            anaconda_api::compute_entries_bytes().map_or(Holder::Busy, bytes),
+        ),
+    ];
+    if let Some(host) = host {
+        let keys = host.key_bytes;
+        holders.extend([
+            (
+                "host text compiling",
+                keys.map_or(Holder::Busy, |k| bytes(k.compiled)),
+            ),
+            (
+                "host text aside",
+                keys.map_or(Holder::Busy, |k| bytes(k.aside)),
+            ),
+            ("host text queued", bytes(host.compile.queued_text_bytes)),
+        ]);
+    }
+    MemoryLine {
+        frame,
+        resident: host_rss(),
+        heap: rust_heap() as u64,
+        holders,
     }
 }
 
@@ -217,7 +289,7 @@ fn at_limit(after: Duration, stubs: &StubLog, hatches: &HatchTally, counters: St
 /// the host has not taken with their HLSL, program and shape table bytes, and the writable views and GPU-written buffers
 /// the queue holds (`busy` while a thread holds them). Each is a running
 /// total: the line walks no large map.
-fn counters_text(hatches: &HatchTally, host: Option<String>) -> String {
+fn counters_text(hatches: &HatchTally, host: Option<HostCounters>) -> String {
     let (entries, hlsl, program, tables) = anaconda_api::compute_entries_left();
     let targets = anaconda_api::write_target_counts()
         .map_or("write targets busy".to_string(), |counts| {
@@ -227,7 +299,7 @@ fn counters_text(hatches: &HatchTally, host: Option<String>) -> String {
         "[measure] replay: dispatches made {}, indirect flushes {}, {}, compute entries left {entries} holding {hlsl} HLSL bytes, {program} program bytes and {tables} shape table bytes, {targets}",
         hatches.get(Hatch::ComputeLaunchAssumed),
         hatches.get(Hatch::IndirectFlush),
-        host.as_deref().unwrap_or("no host GPU counts")
+        host.map_or("no host GPU counts".to_string(), |c| c.to_string())
     )
 }
 
@@ -271,7 +343,13 @@ mod tests {
         let stubs = StubLog::with_sink(Policy::Log, Box::new(|_| ()));
         let hatches = HatchTally::new();
         hatches.add(Hatch::GraphicsNotServed);
-        let ended = at_limit(Duration::from_secs(300), &stubs, &hatches, "c".into());
+        let ended = at_limit(
+            Duration::from_secs(300),
+            &stubs,
+            &hatches,
+            "c".into(),
+            "m".into(),
+        );
         assert!(
             ended.outcome.contains("still going after 300 s"),
             "{}",
@@ -279,6 +357,28 @@ mod tests {
         );
         assert_eq!(ended.hatches, "GraphicsNotServed 1\n");
         assert_eq!(ended.counters, "c");
+        assert_eq!(ended.memory, "m");
+    }
+
+    #[test]
+    fn the_memory_line_names_the_host_gpu_holders_only_with_one() {
+        let line = memory_line(Some(600), None).to_string();
+        assert!(
+            line.starts_with("[measure] memory: frame 600, host ")
+                && line.contains(", committed resources ")
+                && line.contains(", committed made ")
+                && line.contains(", draw text ")
+                && line.contains(", compute entries left ")
+                && !line.contains("host text"),
+            "{line}"
+        );
+        let line = memory_line(None, Some(HostCounters::default())).to_string();
+        assert!(
+            line.starts_with("[measure] memory: end, ")
+                && line.contains(", host text compiling busy, host text aside busy, ")
+                && line.ends_with(", host text queued 0 KiB"),
+            "{line}"
+        );
     }
 
     #[test]
@@ -288,12 +388,15 @@ mod tests {
             hatches.add(Hatch::ComputeLaunchAssumed);
         }
         hatches.add(Hatch::IndirectFlush);
-        let line = counters_text(&hatches, Some("list splits 2".into()));
+        let host = HostCounters {
+            list_splits: Some(2),
+            ..HostCounters::default()
+        };
+        let line = counters_text(&hatches, Some(host));
         assert!(
             line.starts_with(
-                "[measure] replay: dispatches made 3, indirect flushes 1, list splits 2, \
-                 compute entries left "
-            ),
+                "[measure] replay: dispatches made 3, indirect flushes 1, list splits 2, "
+            ) && line.contains(", compute entries left "),
             "{line}"
         );
         assert!(
@@ -316,6 +419,10 @@ mod tests {
             Box::new(|_| ()),
             None,
             anaconda_d3d12::Options::from_switches(&anaconda_switch::Switches::defaults()).unwrap(),
+            MemoryLines {
+                every: 0,
+                write: Box::new(|_| ()),
+            },
             None,
         )
         .err()

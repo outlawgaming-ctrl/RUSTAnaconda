@@ -107,6 +107,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "Seconds after which a title run still going is ended with its full report (outcome, stubs, hatches, memory), so a run that waits forever still reports. 0: no limit.",
     },
     Switch {
+        name: "ANACONDA_MEMORY_LINE_FRAMES",
+        kind: Kind::Debug,
+        default: Default::Count(600),
+        doc: "Frames between two [measure] memory lines of a title run: resident memory, the Rust heap and the bytes each large holder keeps. 0: only the line at the end.",
+    },
+    Switch {
         name: "ANACONDA_IMAGE_BASE",
         kind: Kind::Debug,
         default: Default::Choice(&["preferred", "moved"]),

@@ -56,6 +56,7 @@ use anaconda_shader::input::{
 use anaconda_shader::{rectangle, triangle, ColourFormat, DrawError, GeometryStop};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// Where the console's compute pipeline description keeps its shader's
@@ -1372,7 +1373,7 @@ fn lowered_entries(
         first_seen_unlocked(&MESHES, vertex.to_vec(), |code| {
             lowered.0 = true;
             let (entry, handed_on) = mesh_entry(code, step_limits());
-            ((entry.map(Arc::new), handed_on), Vec::new())
+            ((entry.map(counted), handed_on), Vec::new())
         })
     } else {
         let key = (vertex.to_vec(), layout.map(|(n, _)| *n));
@@ -1380,7 +1381,7 @@ fn lowered_entries(
             lowered.0 = true;
             let (entry, handed_on) =
                 vertex_entry(code, layout.map(|(_, layout)| layout), step_limits());
-            ((entry.map(Arc::new), handed_on), Vec::new())
+            ((entry.map(counted), handed_on), Vec::new())
         })
     };
     let pixel = pixel.map(|pixel| {
@@ -1389,7 +1390,7 @@ fn lowered_entries(
             first_seen_unlocked(&PIXELS, key, |(code, formats, integer, handed_on)| {
                 lowered.1 = true;
                 let entry = pixel_entry(code, formats, *integer, handed_on.clone(), step_limits());
-                (entry.map(Arc::new), Vec::new())
+                (entry.map(counted), Vec::new())
             });
         pixel
     });
@@ -1402,6 +1403,27 @@ fn lowered_entries(
         )),
     };
     (made, lowered)
+}
+
+/// Bytes of HLSL the draw entry halves made so far hold, the mesh entries'
+/// waves text with them, for the `[measure] memory` line
+/// (docs/shader-draw-form.md §12.4 step 66). A process counter, as the
+/// halves are made on the title's job threads with no host state passed
+/// (coding rule 16).
+// shortcut: counts each half lowered, so two threads that lower the same
+// half at once count it twice; replaced by the shared text's own count.
+static DRAW_TEXT_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// A half lowered, its text counted in [`DRAW_TEXT_BYTES`].
+fn counted(entry: DrawEntry) -> Arc<DrawEntry> {
+    let waves = entry.mesh.as_ref().map_or(0, |m| m.waves_hlsl.capacity());
+    DRAW_TEXT_BYTES.fetch_add(entry.hlsl.capacity() + waves, Ordering::Relaxed);
+    Arc::new(entry)
+}
+
+/// Bytes of HLSL the draw entry halves made so far hold.
+pub fn draw_text_bytes() -> usize {
+    DRAW_TEXT_BYTES.load(Ordering::Relaxed)
 }
 
 /// The line on the draw entry halves lowered and shared so far, once every
@@ -1509,11 +1531,11 @@ impl ComputeEntries {
     /// Keeps `entry` as compute program `program`'s, in place of any
     /// before.
     fn insert(&mut self, program: usize, entry: ComputeEntry) {
-        self.hlsl_bytes += entry.hlsl.len();
+        self.hlsl_bytes += entry.hlsl.capacity();
         self.program_bytes += std::mem::size_of_val(entry.program.as_slice());
         self.table_bytes += std::mem::size_of_val(entry.shape_image.as_slice());
         if let Some(before) = self.by_program.insert(program, entry) {
-            self.hlsl_bytes -= before.hlsl.len();
+            self.hlsl_bytes -= before.hlsl.capacity();
             self.program_bytes -= std::mem::size_of_val(before.program.as_slice());
             self.table_bytes -= std::mem::size_of_val(before.shape_image.as_slice());
         }
@@ -1523,7 +1545,7 @@ impl ComputeEntries {
     /// kept.
     fn take(&mut self, program: usize) -> Option<ComputeEntry> {
         let entry = self.by_program.remove(&program)?;
-        self.hlsl_bytes -= entry.hlsl.len();
+        self.hlsl_bytes -= entry.hlsl.capacity();
         self.program_bytes -= std::mem::size_of_val(entry.program.as_slice());
         self.table_bytes -= std::mem::size_of_val(entry.shape_image.as_slice());
         Some(entry)
@@ -1547,6 +1569,16 @@ pub fn compute_entries_left() -> (usize, usize, usize, usize) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .left()
+}
+
+/// The bytes the untaken compute entries hold, their HLSL, program dwords
+/// and shape tables together, for the `[measure] memory` line; `None`,
+/// without waiting, while another thread holds them.
+pub fn compute_entries_bytes() -> Option<usize> {
+    anaconda_memory::if_free(&COMPUTE_ENTRIES, |entries| {
+        let (_, hlsl, program, tables) = entries.left();
+        hlsl + program + tables
+    })
 }
 
 /// Compute programs whose entry and launch lines are logged whatever they

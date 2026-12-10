@@ -10,7 +10,13 @@
 //! ```
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Bytes in a KiB and a MiB, for [`size_text`].
+pub const BYTES_PER_KIB: u64 = 1 << 10;
+/// Bytes in a MiB.
+pub const BYTES_PER_MIB: u64 = 1 << 20;
 
 /// The system allocator, counting the bytes it hands out and takes back.
 pub struct Counting;
@@ -114,6 +120,70 @@ pub fn host_rss() -> Option<u64> {
     None
 }
 
+/// `bytes` in KiB below 1 MiB and in MiB to a tenth above, so a small heap
+/// and small growth still show.
+pub fn size_text(bytes: u64) -> String {
+    if bytes < BYTES_PER_MIB {
+        format!("{} KiB", bytes / BYTES_PER_KIB)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / BYTES_PER_MIB as f64)
+    }
+}
+
+/// What one large holder of host memory keeps, for a [`MemoryLine`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Holder {
+    /// Its bytes.
+    Bytes(u64),
+    /// Behind a lock another thread held: the line never waits for one.
+    Busy,
+}
+
+/// One `[measure] memory` line (docs/shader-draw-form.md §12.4 step 66):
+/// resident memory, the Rust heap and the bytes each named holder keeps,
+/// each figure a running total kept where the holder adds or removes, so
+/// the line walks no map.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemoryLine {
+    /// The frame it was taken at; `None` for the line at the end of a run.
+    pub frame: Option<u64>,
+    /// Resident memory of the process, when the system says.
+    pub resident: Option<u64>,
+    /// Bytes the Rust heap holds ([`rust_heap`]).
+    pub heap: u64,
+    /// Each large holder by name.
+    pub holders: Vec<(&'static str, Holder)>,
+}
+
+impl fmt::Display for MemoryLine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[measure] memory: ")?;
+        match self.frame {
+            Some(frame) => write!(f, "frame {frame}")?,
+            None => write!(f, "end")?,
+        }
+        let resident = self.resident.map_or("?".to_string(), size_text);
+        write!(
+            f,
+            ", host {resident} resident, Rust heap {}",
+            size_text(self.heap)
+        )?;
+        for (name, holder) in &self.holders {
+            match holder {
+                Holder::Bytes(bytes) => write!(f, ", {name} {}", size_text(*bytes))?,
+                Holder::Busy => write!(f, ", {name} busy")?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether frame `frame` gets a memory line when one is taken every
+/// `every` frames; never when `every` is 0.
+pub fn due(frame: u64, every: u64) -> bool {
+    every != 0 && frame % every == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,6 +227,54 @@ mod tests {
             grown && rust_heap() < before + NOISE
         });
         assert!(clean);
+    }
+
+    #[test]
+    fn sizes_show_below_a_mib() {
+        assert_eq!(size_text(0), "0 KiB");
+        assert_eq!(size_text(BYTES_PER_MIB - 1), "1023 KiB");
+        assert_eq!(size_text(BYTES_PER_MIB), "1.0 MiB");
+        assert_eq!(size_text(BYTES_PER_MIB * 3 / 2), "1.5 MiB");
+    }
+
+    #[test]
+    fn a_memory_line_names_its_frame_and_holders() {
+        let line = MemoryLine {
+            frame: Some(1200),
+            resident: Some(3 * BYTES_PER_MIB),
+            heap: 2 * BYTES_PER_MIB,
+            holders: vec![
+                ("committed resources", Holder::Bytes(BYTES_PER_MIB / 2)),
+                ("host text aside", Holder::Busy),
+            ],
+        };
+        assert_eq!(
+            line.to_string(),
+            "[measure] memory: frame 1200, host 3.0 MiB resident, Rust heap 2.0 MiB, \
+             committed resources 512 KiB, host text aside busy"
+        );
+    }
+
+    #[test]
+    fn the_end_line_has_no_frame_and_may_have_no_holders() {
+        let line = MemoryLine {
+            heap: BYTES_PER_KIB,
+            ..MemoryLine::default()
+        };
+        assert_eq!(
+            line.to_string(),
+            "[measure] memory: end, host ? resident, Rust heap 1 KiB"
+        );
+    }
+
+    #[test]
+    fn a_line_is_due_every_n_frames_and_never_at_zero() {
+        assert!(!due(600, 0));
+        assert!(!due(0, 0));
+        assert!(due(1, 1) && due(2, 1));
+        assert!(due(600, 600) && due(1200, 600));
+        assert!(!due(599, 600) && !due(601, 600));
+        assert!(due(0, 600));
     }
 
     #[test]

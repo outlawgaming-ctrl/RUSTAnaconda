@@ -2332,6 +2332,7 @@ pub fn compile_queue_counts() -> CompileCounts {
         queued_wanted: queue.jobs.wanted(),
         queued_wide: queue.jobs.wide(),
         longest_wait: queue.jobs.longest_wait(now),
+        queued_text_bytes: queue.jobs.text_bytes(),
         stages: times.stages,
         busy: times.busy,
         longest_busy: times.longest_busy,

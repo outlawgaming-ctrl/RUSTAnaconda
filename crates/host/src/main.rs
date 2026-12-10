@@ -5,7 +5,7 @@ use anaconda_host::log::Log;
 use anaconda_host::synthetic::{self, Options};
 use anaconda_host::title;
 use anaconda_host::{log_dir, Run, BUILD};
-use anaconda_measure::memory::{host_rss, rust_heap, Counting};
+use anaconda_measure::memory::{host_rss, rust_heap, Counting, MemoryLine};
 use anaconda_measure::{compare, utc_now, Slack, Summary};
 use anaconda_native::Placement;
 use anaconda_stub::Policy;
@@ -20,9 +20,6 @@ use std::sync::Arc;
 /// declaring one would clash with any other binary that links it.
 #[global_allocator]
 static ALLOC: Counting = Counting;
-
-const BYTES_PER_KIB: u64 = 1 << 10;
-const BYTES_PER_MIB: u64 = 1 << 20;
 
 const USAGE: &str = "\
 usage:
@@ -172,6 +169,11 @@ fn title_run(switches: Switches, log: &Arc<Log>, args: &[String]) -> Result<Exit
         }
         anaconda_api::capture_frames(spec);
     }
+    let memory_log = Arc::clone(log);
+    let memory = title::MemoryLines {
+        every: switches.count("ANACONDA_MEMORY_LINE_FRAMES"),
+        write: Box::new(move |line| memory_log.line(line)),
+    };
     let ended = title::run(
         Path::new(path),
         policy,
@@ -179,6 +181,7 @@ fn title_run(switches: Switches, log: &Arc<Log>, args: &[String]) -> Result<Exit
         Box::new(move |line| stub_log.line(line)),
         switches.text("ANACONDA_GAME_DIR").map(Path::new),
         gpu,
+        memory,
         limit,
     )?;
     report(log, &ended);
@@ -191,42 +194,20 @@ fn title_run(switches: Switches, log: &Arc<Log>, args: &[String]) -> Result<Exit
 
 /// Writes a title run's end to the log, and its outcome to stdout.
 fn report(log: &Log, ended: &title::Ended) {
-    for text in [&ended.outcome, &ended.stubs, &ended.hatches] {
+    for text in [&ended.outcome, &ended.stubs, &ended.hatches, &ended.memory] {
         log.line(text);
     }
-    log.line(&memory_line());
     log.line(&ended.counters);
     println!("{}", ended.outcome);
 }
 
-/// The memory held at the end of the run, for the log.
+/// The memory held at the end of a synthetic run, for the log.
 fn memory_line() -> String {
-    let rss = host_rss().map_or("?".into(), size_text);
-    format!(
-        "[measure] host {rss} resident, Rust heap {}",
-        size_text(rust_heap() as u64)
-    )
-}
-
-/// `bytes` in KiB below 1 MiB and in MiB to a tenth above, so a small heap
-/// and small growth still show.
-fn size_text(bytes: u64) -> String {
-    if bytes < BYTES_PER_MIB {
-        format!("{} KiB", bytes / BYTES_PER_KIB)
-    } else {
-        format!("{:.1} MiB", bytes as f64 / BYTES_PER_MIB as f64)
+    MemoryLine {
+        frame: None,
+        resident: host_rss(),
+        heap: rust_heap() as u64,
+        holders: Vec::new(),
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sizes_show_below_a_mib() {
-        assert_eq!(size_text(0), "0 KiB");
-        assert_eq!(size_text(BYTES_PER_MIB - 1), "1023 KiB");
-        assert_eq!(size_text(BYTES_PER_MIB), "1.0 MiB");
-        assert_eq!(size_text(BYTES_PER_MIB * 3 / 2), "1.5 MiB");
-    }
+    .to_string()
 }

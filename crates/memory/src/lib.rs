@@ -249,6 +249,8 @@ pub struct CompileCounts {
     pub queued_wide: usize,
     /// The longest an entry waited, or has waited, in the queue.
     pub longest_wait: std::time::Duration,
+    /// Bytes of text the queued entries compile (§12.4 step 66).
+    pub queued_text_bytes: usize,
     /// The compile workers' time in FXC, DXC, the driver (a compute
     /// pipeline state) and idle, in that order.
     pub stages: [StageTime; 4],
@@ -939,6 +941,7 @@ mod tests {
                 queued_wanted: 1,
                 queued_wide: 1,
                 longest_wait: std::time::Duration::from_millis(1500),
+                queued_text_bytes: 0,
                 stages: [
                     stage(1, 40_000),
                     stage(2, 9000),

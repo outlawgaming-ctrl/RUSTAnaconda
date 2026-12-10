@@ -231,6 +231,7 @@ pub(super) fn seen(kind: usize, n: usize) -> Seen {
         // The call ends the frame before it: frame n's calls come after
         // the nth present-like call.
         super::capture::presented(frame - 1);
+        super::memory_line::presented(frame);
         if ORDER_FRAMES.contains(&frame) {
             ORDERED.store(0, Ordering::Relaxed);
             print_counts(frame);

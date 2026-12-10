@@ -56,6 +56,9 @@ pub struct CompileQueue<J> {
     pushed: u64,
     /// The longest a job taken off the queue waited in it.
     longest_wait: Duration,
+    /// Bytes of text the queued jobs compile, kept as jobs come and go, for
+    /// the `[measure] memory` line (§12.4 step 66).
+    text_bytes: usize,
 }
 
 /// One queued job and what orders it.
@@ -172,6 +175,7 @@ impl<J> CompileQueue<J> {
             queued: Vec::new(),
             pushed: 0,
             longest_wait: Duration::ZERO,
+            text_bytes: 0,
         }
     }
 
@@ -189,6 +193,7 @@ impl<J> CompileQueue<J> {
     ) {
         let sequence = self.pushed;
         self.pushed += 1;
+        self.text_bytes += length;
         self.queued.push(Queued {
             class,
             length,
@@ -213,9 +218,15 @@ impl<J> CompileQueue<J> {
         // The order is by rank alone, so where the last job moves to does
         // not matter.
         let queued = self.queued.swap_remove(first);
+        self.text_bytes -= queued.length;
         let waited = now.saturating_duration_since(queued.queued_at);
         self.longest_wait = self.longest_wait.max(waited);
         Some(queued.job)
+    }
+
+    /// Bytes of text the queued jobs compile.
+    pub fn text_bytes(&self) -> usize {
+        self.text_bytes
     }
 
     /// How many jobs are queued.
@@ -624,6 +635,21 @@ mod tests {
     fn drained(queue: &mut CompileQueue<&'static str>) -> Vec<&'static str> {
         let now = Instant::now();
         std::iter::from_fn(|| queue.pop(now)).collect()
+    }
+
+    #[test]
+    fn queued_text_bytes_rise_at_a_push_and_fall_when_taken() {
+        let mut queue = CompileQueue::new();
+        let now = Instant::now();
+        queue.push(Class::Draw, 300, false, Urgent::default(), "a", now);
+        queue.push(Class::Compute, 20, true, Urgent::default(), "b", now);
+        assert_eq!(queue.text_bytes(), 320);
+        queue.pop(now);
+        assert!([300, 20].contains(&queue.text_bytes()));
+        queue.pop(now);
+        assert_eq!(queue.text_bytes(), 0);
+        assert_eq!(queue.pop(now), None);
+        assert_eq!(queue.text_bytes(), 0);
     }
 
     #[test]
