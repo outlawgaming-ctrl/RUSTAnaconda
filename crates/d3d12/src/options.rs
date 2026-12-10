@@ -65,6 +65,9 @@ pub const VRAM_MIB_SWITCH: &str = "ANACONDA_VRAM_MIB";
 /// Switch homing title memory in GPU upload heaps
 /// (docs/shader-draw-form.md §12.4 step 67.6).
 pub const UPLOAD_HOMES_SWITCH: &str = "ANACONDA_UPLOAD_HOMES";
+/// Switch keeping the title's physical pool in card memory by chunk
+/// (docs/shader-draw-form.md §12.4 step 67.10).
+pub const POOL_VRAM_SWITCH: &str = "ANACONDA_POOL_VRAM";
 /// Bytes in one MiB, for [`VRAM_MIB_SWITCH`].
 const BYTES_PER_MIB: u64 = 1 << 20;
 
@@ -212,6 +215,10 @@ pub struct Options {
     /// upload heaps, from [`UPLOAD_HOMES_SWITCH`] (docs/shader-draw-form.md
     /// §12.4 step 67.6): the title's device runs the homes' probe at start.
     pub upload_homes: bool,
+    /// Whether the title's physical pool is kept in card memory by chunk,
+    /// from [`POOL_VRAM_SWITCH`] (docs/shader-draw-form.md §12.4 step
+    /// 67.10): in that step its views are only keyed and counted.
+    pub pool_vram: bool,
 }
 
 impl Options {
@@ -251,6 +258,7 @@ impl Options {
                 .count(VRAM_MIB_SWITCH)
                 .saturating_mul(BYTES_PER_MIB),
             upload_homes: switches.flag(UPLOAD_HOMES_SWITCH),
+            pool_vram: switches.flag(POOL_VRAM_SWITCH),
         })
     }
 }
@@ -350,6 +358,7 @@ mod tests {
                 vram_twins: false,
                 vram_cap_bytes: 10240 * BYTES_PER_MIB,
                 upload_homes: false,
+                pool_vram: false,
             })
         );
     }
@@ -379,6 +388,7 @@ mod tests {
             (VRAM_TWINS_SWITCH, "1"),
             (VRAM_MIB_SWITCH, "6144"),
             (UPLOAD_HOMES_SWITCH, "1"),
+            (POOL_VRAM_SWITCH, "1"),
         ]);
         assert_eq!(
             Options::from_switches(&s),
@@ -405,6 +415,7 @@ mod tests {
                 vram_twins: true,
                 vram_cap_bytes: 6144 * BYTES_PER_MIB,
                 upload_homes: true,
+                pool_vram: true,
             })
         );
     }

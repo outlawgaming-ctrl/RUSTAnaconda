@@ -6155,13 +6155,14 @@ compute, and drawn from what the waves exported.
     `DrawTextRebuilt`, `DrawTextLost` and `ComputeEntryRebuilt` and their
     cost; the objects kept by kind, to choose what to free next; pipeline
     create time no worse than before.
-67. Stages 67.0, 67.0a, 67.1, 67.8, 67.9 and 67.13 built, 67.3 begun, the first
-    slices of 67.5 and 67.6 built: what the device and the run say about
-    GPU-first memory (design §2.1, §2.5), measured before any home moves,
-    the gate and pure half of the queue's tile mappings, card-memory twins
-    of memory only draws read, upload homes of write-combined memory the
-    host places, and a hard cap on the host's system RAM. The default-on
-    stage the older text below called 67.6 is 67.7.
+67. Stages 67.0, 67.0a, 67.1, 67.8, 67.9, 67.10 and 67.13 built, 67.3 begun,
+    the first slices of 67.5 and 67.6 built: what the device and the run
+    say about GPU-first memory (design §2.1, §2.5), measured before any
+    home moves, the gate and pure half of the queue's tile mappings,
+    card-memory twins of memory only draws read, upload homes of
+    write-combined memory the host places, a hard cap on the host's
+    system RAM, the host's own caches bounded and the pool keyed by chunk. The default-on stage the
+    older text below called 67.6 is 67.7.
     (67.0) At device creation one `[graphics] device memory` line: GPU
     upload heaps (`D3D12_FEATURE_D3D12_OPTIONS16`, `GPUUploadHeapSupported`;
     "not reported" when the runtime predates the query, the Agility SDK
@@ -6850,3 +6851,45 @@ compute, and drawn from what the waves exported.
     Not run on Windows, on hardware or in the game: the real pipeline
     count, remake rate and time at 8192, spilled bytes and the heap's fall
     are not measured.
+    (67.10) The pool keyed by chunk, `ANACONDA_POOL_VRAM`
+    (`Kind::Performance`, default off; default on in step 67.13 once a PC
+    run passes the gate of 67.12; the per-view path for pool views is
+    deleted in design step 9): the plumbing for keeping the queue's page
+    pool in card memory by chunk, with no change to what the GPU sees
+    (design §2.1). The owner skipped the 67.9 measuring run, so this
+    stage counts what that run would have sized. `GpuMemory` gains
+    `pool_section`, `pool_view` and `pool_written`, each with a default
+    that is the path before it, so `crates/api` reads no switch:
+    `physical::allocate` tells each section, `view_run` every view (CPU
+    slots too, with its first pool page and whether its host protection
+    is read-write) through `xmem::track_view`, and `write_pages` each
+    piece it wrote, by page. `anaconda_memory::pool` is the pure half: a
+    page names a page of one section, a section's pages group into 2 MiB
+    chunks (`CHUNK_PAGES` 32, a guess the counts check; a section's last
+    chunk may be short), and a view is keyed by the chunks it covers and
+    its offset in the first. With the switch on, `TitleHeaps` keeps the
+    sections, keys each GPU-visible view's region, and at the first
+    GPU use of each region (and its first write) adds its chunks to the
+    used (and written) set; every view still opens its own heap over
+    system RAM. `Opened` became a struct with the buffer byte that holds
+    the region's base (`at`, 0 for every buffer made today), so a buffer
+    that holds a whole chunk can answer for each alias in 67.11; a
+    dispatch refuses a region that starts inside its buffer. The
+    `[measure] sections` line ends, while on, with `pool views keyed K
+    (across a chunk C, of no section N), pool chunks GPU-used U of B
+    bytes, GPU-written W of X bytes by V views`: `B` is the card memory
+    chunk twins of every used chunk would take, `C` and `W` what 67.11
+    must keep in RAM. One `[graphics]` line at start says whether the
+    device makes the GPU upload heaps the later stages need (the homes'
+    probe, run once for both). Nothing is skipped, so no hatch; tile
+    mappings are not touched.
+    Proof: compiled for Linux and for a Windows target; the chunk
+    arithmetic (a page's section and chunk, a short last chunk, a view
+    inside one chunk and across two, a view of no one section, `u64`
+    bounds), the counts (three aliases of one page give one chunk, a
+    view counted once and its write once), the view's fields, the
+    no-GPU count and the line unit tested headless. The Windows test of
+    the calls from `allocate`, `map`, `map_pages`, `unmap_span` and
+    `write_pages` and the WARP test (two aliases of one page open two
+    heaps and count one chunk) are compiled only. Not run on Windows, on
+    hardware or in the game; nothing measured.

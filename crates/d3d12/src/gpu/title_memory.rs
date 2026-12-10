@@ -31,6 +31,7 @@ use anaconda_memory::list::indirect::WrittenCounts;
 use anaconda_memory::list::replay::{refuse_all, Executed, Frame};
 use anaconda_memory::list::resolve::StopsRead;
 use anaconda_memory::list::Recording;
+use anaconda_memory::pool::{Keyed, Pool, PoolCounts, PoolView, Section};
 use anaconda_memory::reads::{Issued, PendingReads, READS_MOST};
 use anaconda_memory::sections::{run_sections, Access};
 pub use anaconda_memory::twins::Use;
@@ -390,6 +391,9 @@ pub struct TitleHeaps {
     /// The most bytes twins and upload homes together may hold on the card
     /// (`ANACONDA_VRAM_MIB`), 0 for no cap but the card's budget.
     vram_cap: u64,
+    /// The pool's counts, when its views are keyed by chunk
+    /// (`ANACONDA_POOL_VRAM`, [`TitleHeaps::with_pool_vram`]).
+    pool: Option<Arc<PoolCounts>>,
 }
 
 /// What the heaps keep for the upload homes beyond each region
@@ -476,6 +480,9 @@ pub(crate) struct Held {
     twins: Option<HeldTwins>,
     /// The upload homes' counts; `None` while they are off.
     homes: Option<Arc<HomeCounts>>,
+    /// The title's physical pool keyed by chunk; `None` while it is not
+    /// (docs/shader-draw-form.md §12.4 step 67.10).
+    pool: Option<Pool>,
 }
 
 /// The twins' bookkeeping under the held lock: short lists, so an execute
@@ -644,6 +651,7 @@ impl SharedHeld {
             };
             match found {
                 Found::Ready(opened) => {
+                    held.pool_used(base, used);
                     held.log_writes_refused(base);
                     return Ok(Some(held.bind_twin(opened, used)));
                 }
@@ -750,6 +758,17 @@ impl Held {
             if let (Some(heap), Some(counts)) = (heap, &self.homes) {
                 counts.gone(heap.size());
             }
+        }
+    }
+
+    /// Counts the GPU's use of the region at `base` as `used` in the
+    /// pool's chunks, when it is a keyed pool view.
+    fn pool_used(&mut self, base: u64, used: Use) {
+        let (Some(pool), Some(region)) = (&mut self.pool, self.regions.get_mut(&base)) else {
+            return;
+        };
+        if let Some(keyed) = &mut region.pool {
+            pool.used(keyed, used);
         }
     }
 
@@ -937,6 +956,9 @@ struct Region {
     opened: OpenSlot<TitleMemory>,
     /// Its card-memory twin (docs/shader-draw-form.md §12.4 step 67.5).
     twin: Twin<MadeTwin>,
+    /// Where it lies in the pool, when it is a view of physical pages
+    /// keyed by chunk (step 67.10).
+    pool: Option<Keyed>,
 }
 
 impl Region {
@@ -1013,6 +1035,7 @@ impl TitleHeaps {
             twins: None,
             homes: None,
             vram_cap: 0,
+            pool: None,
         }
     }
 
@@ -1086,6 +1109,19 @@ impl TitleHeaps {
             making: Mutex::new(()),
             skews: AtomicBool::new(false),
         });
+        self
+    }
+
+    /// These heaps, keying the title's physical pool views by chunk when
+    /// `on` (`ANACONDA_POOL_VRAM`, docs/shader-draw-form.md §12.4 step
+    /// 67.10): each GPU-visible view still opens its own heap, and the
+    /// chunks the GPU uses and writes are counted for the sections line.
+    pub fn with_pool_vram(mut self, on: bool) -> TitleHeaps {
+        if on {
+            let pool = Pool::default();
+            self.pool = Some(pool.counts().clone());
+            self.held.lock().unwrap().pool = Some(pool);
+        }
         self
     }
 
@@ -1167,6 +1203,7 @@ impl TitleHeaps {
                 len: region_len,
                 opened: OpenSlot::Open(memory),
                 twin: Twin::None,
+                pool: None,
             };
             held.regions.insert(base, region);
             homes.counts.made(card, started.elapsed());
@@ -1620,6 +1657,7 @@ impl GpuMemory for TitleHeaps {
             len,
             opened: OpenSlot::Closed,
             twin: Twin::None,
+            pool: None,
         };
         if self.opening == Opening::AtCommit {
             // Not mapped yet, so no other caller sees it opening.
@@ -1714,6 +1752,31 @@ impl GpuMemory for TitleHeaps {
             drop(releases);
             return self.free_regions(held, address, len, free);
         }
+    }
+
+    fn pool_section(&self, section: Section) {
+        if let Some(pool) = &mut self.held.lock().unwrap().pool {
+            pool.section(section);
+        }
+    }
+
+    /// A GPU-visible view is a commit, as before; with the pool keyed its
+    /// region also learns its chunks. A view the CPU alone sees is nothing
+    /// to the GPU yet.
+    fn pool_view(&self, view: PoolView) -> Result<(), String> {
+        if !view.gpu_visible {
+            return Ok(());
+        }
+        self.commit(view.at, view.len)?;
+        let mut held = self.held.lock().unwrap();
+        let held = &mut *held;
+        if let Some(pool) = &held.pool {
+            // A view is an allocation of its own, so its region's base.
+            if let Some(region) = held.regions.get_mut(&view.at) {
+                region.pool = pool.key(&view);
+            }
+        }
+        Ok(())
     }
 
     fn allocate(&self, len: u64) -> Option<Result<u64, HomeKept>> {
@@ -1849,6 +1912,7 @@ impl GpuMemory for TitleHeaps {
             key_bytes,
             twins: self.twins.as_ref().map(|t| t.counts.seen()),
             homes: self.homes.as_ref().map(|h| h.counts.seen()),
+            pool: self.pool.as_ref().map(|counts| counts.seen()),
         })
     }
 
@@ -2082,6 +2146,7 @@ mod tests {
             len: 0x1000,
             opened: OpenSlot::Closed,
             twin: Default::default(),
+            pool: None,
         };
         held.regions.insert(0x1000, region);
         assert_eq!(held.open_unordered(0x1000), None, "held, closed");

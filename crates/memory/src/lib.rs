@@ -367,6 +367,9 @@ pub struct HostCounters {
     /// The upload homes of title memory (docs/shader-draw-form.md §12.4
     /// step 67.6); `None` when homes are off.
     pub homes: Option<homes::HomesSeen>,
+    /// The title's physical pool keyed by chunk (docs/shader-draw-form.md
+    /// §12.4 step 67.10); `None` when it is not keyed.
+    pub pool: Option<pool::PoolSeen>,
 }
 
 /// How long a stage of the shader compile work took in a run: how many
@@ -1232,6 +1235,7 @@ mod tests {
             }),
             twins: None,
             homes: None,
+            pool: None,
         };
         assert_eq!(
             counters.to_string(),

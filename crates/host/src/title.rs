@@ -283,11 +283,19 @@ fn title_gpu(
     let twins = options.vram_twins && vram_twins(&gpu);
     let device = gpu.device().clone();
     let heaps = TitleHeaps::with_opening(device, options.title_memory);
-    let heaps = match options.upload_homes.then(|| upload_homes(&gpu)).flatten() {
+    // One probe serves the homes and the pool's later stages.
+    let upload_heaps = (options.upload_homes || options.pool_vram)
+        .then(|| upload_homes(&gpu))
+        .flatten();
+    let heaps = match upload_heaps.filter(|_| options.upload_homes) {
         Some(available) => heaps.with_upload_homes(available, Some(adapter.clone())),
         None => heaps,
     };
+    if options.pool_vram {
+        eprintln!("[graphics] {}", pool_vram_line(upload_heaps));
+    }
     let heaps = heaps
+        .with_pool_vram(options.pool_vram)
         .with_vram_twins(twins)
         .with_twin_cap(options.vram_cap_bytes)
         .with_unknown_stales_arguments(options.unknown_stales_arguments)
@@ -374,6 +382,22 @@ fn upload_homes(gpu: &anaconda_d3d12::GpuContext) -> Option<bool> {
     let found = probe(gpu);
     eprintln!("[graphics] {}", probe_line(&found));
     Some(found.is_ok())
+}
+
+/// What `ANACONDA_POOL_VRAM` does in this run (docs/shader-draw-form.md
+/// §12.4 step 67.10), given whether the device makes GPU upload heaps
+/// (`None` on an integrated adapter), which its later stages need.
+#[cfg(windows)]
+fn pool_vram_line(upload_heaps: Option<bool>) -> String {
+    let later = match upload_heaps {
+        Some(true) => "the device makes them",
+        Some(false) => "the device makes none",
+        None => "not used: the adapter shares system memory",
+    };
+    format!(
+        "pool in VRAM: stage 67.10 keys and counts the pool's views only; \
+         GPU upload heaps for the later stages: {later}"
+    )
 }
 
 fn outcome_text(outcome: &Outcome) -> String {
@@ -508,6 +532,10 @@ fn memory_text(
     let homes = host
         .and_then(|h| h.homes)
         .map_or(String::new(), |h| h.to_string());
+    // The pool's chunks follow, only while its views are keyed.
+    let pool = host
+        .and_then(|h| h.pool)
+        .map_or(String::new(), |p| p.to_string());
     // The pool touch census's line, only while it is on and only at a
     // frame's line: none at the end of a run or a stop (step 67.9).
     let touch = frame
@@ -515,7 +543,7 @@ fn memory_text(
             anaconda_api::pool_touch_line(|| host_resident_split().map(|s| s.private_commit))
         })
         .map_or(String::new(), |line| format!("\n{line}"));
-    format!("{memory}\n{sections}{twins}{homes}{touch}")
+    format!("{memory}\n{sections}{twins}{homes}{pool}{touch}")
 }
 
 /// The `[measure] memory` line at `frame` (`None` at the end of a run):
@@ -852,6 +880,27 @@ mod tests {
         );
         assert!(lines[1].ends_with(&twins.to_string()), "{text}");
         assert!(lines[1].contains(", twins 2 of 0x300000 bytes"), "{text}");
+    }
+
+    #[test]
+    fn the_pool_ends_the_sections_line_only_while_keyed() {
+        let off = memory_text(None, Some(HostCounters::default()), None);
+        assert!(!off.contains("pool"), "{off}");
+        let pool = anaconda_memory::pool::PoolSeen {
+            keyed: 3,
+            used_chunks: 1,
+            used_bytes: 2 << 20,
+            ..Default::default()
+        };
+        let on = HostCounters {
+            pool: Some(pool),
+            ..HostCounters::default()
+        };
+        let text = memory_text(None, Some(on), None);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(!lines[0].contains("pool"), "{text}");
+        assert!(lines[1].ends_with(&pool.to_string()), "{text}");
+        assert!(lines[1].contains(", pool views keyed 3 "), "{text}");
     }
 
     #[test]

@@ -347,6 +347,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "1 homes title GPU memory in card memory the CPU writes straight into, GPU upload heaps (docs/shader-draw-form.md §12.4 step 67.6; docs/design.md §2.1, §2.5): an XMemVirtualAlloc that reserves and commits at no address, GPU-visible and declared PAGE_WRITECOMBINE, gets the heap's mapped pointer and no system RAM. A start-up probe runs once on the title's device and prints one [graphics] line; an integrated adapter homes nothing. A wanted home the device cannot make (no upload heaps, probe failed) keeps system RAM, counted Hatch::UploadHomeNotAvailable; one past the card's budget or ANACONDA_VRAM_MIB, or refused, Hatch::UploadHomeSpilled; one not declared write-combined, Hatch::UploadHomeNotDeclared; a decommit of a home is zeroed and kept, Hatch::UploadHomeDecommitKept. 0 (the default): every region keeps its system RAM home, to compare against. Deleted in design step 9, with residency.",
     },
     Switch {
+        name: "ANACONDA_POOL_VRAM",
+        kind: Kind::Performance,
+        default: Default::Flag(false),
+        doc: "1 keeps the title's physical page pool in card memory by chunk, system RAM only its spill (docs/shader-draw-form.md §12.4 step 67, stages 67.10 to 67.12; docs/design.md §2.1, §2.5). Truth is keyed by the pool page, not the address: a page number names a 64 KiB piece of one page-file section, a section's pages group into 2 MiB chunks, and every view of a page names its chunk. In stage 67.10 it keys and counts only, with no change to what the GPU sees: each GPU-visible pool view still opens its own heap over system RAM, and the [measure] sections line ends with the views keyed, the views across a chunk and those of no known section, the distinct chunks the GPU used with their bytes (the card memory a chunk twin of each would take) and the chunks the GPU wrote. The later stages need GPU upload heaps and a discrete adapter; one [graphics] line at start says whether the device has them. It never uses tile mappings. Nothing is skipped or approximated in stage 67.10, so it counts no hatch. 0 (the default): the pool's views are not keyed, as before. Default on in step 67.13 once a PC run passes the gate of stage 67.12; the per-view path for pool views is deleted in design step 9.",
+    },
+    Switch {
         name: "ANACONDA_RELEASE_WAITS_FOR_GPU",
         kind: Kind::Compare { delete_in_step: 5 },
         default: Default::Flag(false),
