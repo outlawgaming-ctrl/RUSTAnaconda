@@ -35,6 +35,7 @@ pub mod completions;
 pub mod device_memory;
 pub mod fence_event;
 pub mod fence_ring;
+pub mod host_heap;
 pub mod open_slot;
 pub mod options;
 pub mod placement;

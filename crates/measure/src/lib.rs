@@ -649,13 +649,46 @@ pub enum Hatch {
     /// pool pages. Counted once per view per line. Removed with the switch
     /// in step 67.12.
     PoolCensusUnlocked,
+    /// A host graphics pipeline state let go past `ANACONDA_PIPELINES_KEPT`
+    /// was made again when a draw asked for it, on the replay thread, from
+    /// its entries' kept code (docs/shader-draw-form.md §12.4 step 67.13):
+    /// the driver's create ran twice. Counted once per remake, taken from
+    /// the host's counts when they are read. Removed when a run shows the
+    /// cap is never reached, or with the cap.
+    PipelineRemade,
+    /// A draw refused because a pipeline state let go could not be made
+    /// again (its code was not read back from the spill file, step 67.13).
+    /// It is tried again at the next draw. Counted once per refused draw.
+    /// Expected 0. Removed with `PipelineRemade`.
+    PipelineNotRemade,
+    /// An execute that ended with more pipeline states kept than
+    /// `ANACONDA_PIPELINES_KEPT`, as it drew all of them: the cap did not
+    /// hold (step 67.13). Counted once per such execute. Removed with
+    /// `PipelineRemade`.
+    PipelinesOverKept,
+    /// Compiled draw entry code read back from the spill file past
+    /// `ANACONDA_COMPILED_CODE_MIB` (step 67.13): a file read on the replay
+    /// thread in place of memory. Counted once per blob read. Removed when a
+    /// run shows none, or with the bound.
+    CompiledCodeReread,
+    /// The compiled code's spill file could not be made or written: from
+    /// then on all compiled code stays in memory, past
+    /// `ANACONDA_COMPILED_CODE_MIB` (step 67.13). Counted once per run.
+    /// Expected 0. Removed with the bound.
+    CompiledCodeSpillFailed,
+    /// A new compute program's entry not taken while the compute texts
+    /// compiling were over `ANACONDA_COMPILE_TEXT_MIB` (step 67.13): its
+    /// dispatch was refused as compiling, so it is missing from that frame.
+    /// Counted once per refused dispatch. Removed when a run shows none, or
+    /// with the bound.
+    ComputeCompileDeferred,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 85] = [
+    pub const ALL: [Hatch; 91] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -741,6 +774,12 @@ impl Hatch {
         Hatch::RamCapUnread,
         Hatch::PoolCensusSkipped,
         Hatch::PoolCensusUnlocked,
+        Hatch::PipelineRemade,
+        Hatch::PipelineNotRemade,
+        Hatch::PipelinesOverKept,
+        Hatch::CompiledCodeReread,
+        Hatch::CompiledCodeSpillFailed,
+        Hatch::ComputeCompileDeferred,
     ];
 
     /// The hatch's position in [`Self::ALL`].
@@ -778,6 +817,12 @@ impl HatchTally {
         // Relaxed: each count is independent and only its total matters; the
         // atomic add itself loses no update.
         self.counts[hatch.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records `n` uses of `hatch`: for counts kept as running totals
+    /// elsewhere and taken as they grow.
+    pub fn add_many(&self, hatch: Hatch, n: u64) {
+        self.counts[hatch.index()].fetch_add(n, Ordering::Relaxed);
     }
 
     /// Uses of `hatch` not yet absorbed.

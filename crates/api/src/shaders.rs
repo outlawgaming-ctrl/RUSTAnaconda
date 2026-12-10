@@ -1565,8 +1565,9 @@ struct ReadCode<'a> {
 /// lowered ([`kept_code`]), as the title may since have freed or reused its
 /// own: for a text dropped for [`draw_text_bound`] that the host asks for.
 /// Counted `Hatch::DrawTextRebuilt`, or `Hatch::DrawTextLost` when the
-/// lowering fails. The lowering is deterministic, so the same code gives
-/// the same text.
+/// lowering fails, in the run it was made in: a compile worker, in no run,
+/// may lower it (step 67.13). The lowering is deterministic, so the same
+/// code gives the same text.
 type Relower = Arc<dyn Fn() -> Option<DrawEntry> + Send + Sync>;
 
 /// The [`Relower`] of `code` by `lower`.
@@ -1575,6 +1576,7 @@ fn relower(
     lower: impl Fn(&[u8]) -> Option<DrawEntry> + Send + Sync + 'static,
 ) -> Relower {
     let kept = kept_code(code);
+    let made_in = with_run(|r| Arc::clone(&r.hatches));
     Arc::new(move || {
         let entry = lower(kept.bytes());
         let hatch = if entry.is_some() {
@@ -1582,7 +1584,12 @@ fn relower(
         } else {
             Hatch::DrawTextLost
         };
-        with_run(|r| r.hatches.add(hatch));
+        match &made_in {
+            Some(hatches) => hatches.add(hatch),
+            None => {
+                with_run(|r| r.hatches.add(hatch));
+            }
+        }
         entry
     })
 }
@@ -1631,7 +1638,7 @@ fn kept_code(code: ReadCode<'_>) -> Arc<KeptCode> {
 const DRAW_TEXT_SWITCH: &str = "ANACONDA_DRAW_TEXT_MIB";
 
 /// The MiB [`DRAW_TEXT_SWITCH`] keeps by default, also read for 0.
-const DRAW_TEXT_MIB_DEFAULT: u64 = 512;
+const DRAW_TEXT_MIB_DEFAULT: u64 = 192;
 
 /// The bytes of draw entry text this run keeps ([`ShaderText::rebuildable`])
 /// as [`DRAW_TEXT_SWITCH`] gives them, read once.
@@ -1733,7 +1740,7 @@ const COMPUTE_ENTRIES_SWITCH: &str = "ANACONDA_COMPUTE_ENTRIES_MIB";
 
 /// The MiB [`COMPUTE_ENTRIES_SWITCH`] keeps by default, also read for a
 /// value of 0: there is no unbounded setting, so no old path to keep.
-const COMPUTE_ENTRIES_MIB_DEFAULT: u64 = 256;
+const COMPUTE_ENTRIES_MIB_DEFAULT: u64 = 96;
 
 /// Bytes in a MiB.
 const BYTES_PER_MIB: u64 = 1 << 20;
@@ -3565,6 +3572,16 @@ pub(crate) mod tests {
         assert_eq!(hatches.get(Hatch::DrawTextRebuilt), 1);
         assert_eq!(hatches.get(Hatch::DrawTextLost), 0);
         drop(newer);
+    }
+
+    #[test]
+    fn a_text_lowered_again_off_any_run_counts_in_the_run_it_was_made_in() {
+        let hatches = Arc::new(anaconda_measure::HatchTally::new());
+        let run = anaconda_native::RunContext::new(0, Arc::clone(&hatches), None);
+        let code = *b"\0 lowered on a worker";
+        let lost = anaconda_native::with_current(&run, || relower(read_code(&code), lowered_from));
+        assert!(std::thread::spawn(move || lost()).join().unwrap().is_none());
+        assert_eq!(hatches.get(Hatch::DrawTextLost), 1);
     }
 
     #[test]

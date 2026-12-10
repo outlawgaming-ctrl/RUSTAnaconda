@@ -143,8 +143,19 @@ pub fn run(
     let (host_counts, vram): (HostCounts, VramCounts) = match title_gpu(gpu) {
         Ok((gpu, adapter)) => {
             loaded.set_gpu(Arc::clone(&gpu));
+            let tally = Arc::clone(&hatches);
+            let seen = std::sync::Mutex::new(anaconda_memory::HostCaches::default());
             (
-                Arc::new(move || gpu.counters()),
+                Arc::new(move || {
+                    let counts = gpu.counters();
+                    if let Some(keys) = counts.and_then(|c| c.key_bytes) {
+                        let mut seen = seen
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        count_cache_hatches(&tally, keys.host, &mut seen);
+                    }
+                    counts
+                }),
                 Arc::new(move || adapter.video_memory()),
             )
         }
@@ -440,7 +451,9 @@ fn ram_cap(
 
 /// Whether the memory line's holder `name` keeps system RAM the cap's stop
 /// names among the biggest: not the commit split it is ranked against, the
-/// GPU's committed resources or the card's memory. The title's page views
+/// running total of committed resources ever made, or the card's memory.
+/// The committed resources live are Rust heap, so they rank (step 67.13).
+/// The title's page views
 /// are the title's own memory, which the host cannot shed, and rank by the
 /// pages they cover, each once however many views alias it: at most the
 /// commit of their sections, which is charged when a section is made.
@@ -448,7 +461,7 @@ fn holds_ram(name: &str) -> bool {
     const NOT_RAM: [&str; 5] = [
         "private ",
         "shared ",
-        "committed ",
+        "committed made",
         "VRAM ",
         "game memory in VRAM",
     ];
@@ -576,6 +589,25 @@ fn memory_line(
             ),
             ("host text queued", bytes(host.compile.queued_text_bytes)),
         ]);
+        // The host's own caches under their bounds (step 67.13).
+        let caches = keys.map(|k| k.host);
+        holders.extend([
+            (
+                "host pipelines",
+                caches.map_or(Holder::Busy, |c| Holder::Count(c.pipelines as u64)),
+            ),
+            (
+                "host compute states",
+                caches.map_or(Holder::Busy, |c| Holder::Count(c.compute_states as u64)),
+            ),
+            (
+                "host compiled code",
+                caches.map_or(Holder::Busy, |c| Holder::Objects {
+                    count: c.code_entries as u64,
+                    bytes: c.code_bytes as u64,
+                }),
+            ),
+        ]);
         if host.twins.is_some() || host.homes.is_some() {
             // Title memory in card memory; a twin's region keeps its system
             // RAM copy too, a home's does not.
@@ -634,6 +666,46 @@ fn counters_text(hatches: &HatchTally, host: Option<HostCounters>) -> String {
     )
 }
 
+/// Counts as hatches what the host's own caches did since `seen`, then
+/// keeps `now` as seen (docs/shader-draw-form.md §12.4 step 67.13): the
+/// caches are on the replay side, which reaches no tally, and keep running
+/// totals, taken here whenever the host's counts are read.
+#[cfg(any(windows, test))]
+fn count_cache_hatches(
+    hatches: &HatchTally,
+    now: anaconda_memory::HostCaches,
+    seen: &mut anaconda_memory::HostCaches,
+) {
+    let totals = [
+        (
+            Hatch::PipelineRemade,
+            now.pipelines_remade.count,
+            seen.pipelines_remade.count,
+        ),
+        (
+            Hatch::PipelineNotRemade,
+            now.remake_failed,
+            seen.remake_failed,
+        ),
+        (Hatch::PipelinesOverKept, now.over_kept, seen.over_kept),
+        (Hatch::CompiledCodeReread, now.code_reread, seen.code_reread),
+        (
+            Hatch::CompiledCodeSpillFailed,
+            now.code_spill_failed,
+            seen.code_spill_failed,
+        ),
+        (
+            Hatch::ComputeCompileDeferred,
+            now.compute_deferred,
+            seen.compute_deferred,
+        ),
+    ];
+    for (hatch, now, before) in totals {
+        hatches.add_many(hatch, now.saturating_sub(before));
+    }
+    *seen = now;
+}
+
 fn hatch_text(hatches: &HatchTally) -> String {
     Hatch::ALL
         .into_iter()
@@ -645,6 +717,30 @@ fn hatch_text(hatches: &HatchTally) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anaconda_memory::HostCaches;
+
+    #[test]
+    fn host_cache_totals_are_counted_as_hatches_once_as_they_grow() {
+        let hatches = HatchTally::new();
+        let mut seen = HostCaches::default();
+        let mut now = HostCaches {
+            over_kept: 2,
+            code_reread: 3,
+            compute_deferred: 1,
+            ..HostCaches::default()
+        };
+        now.pipelines_remade.add(Duration::from_millis(1));
+        count_cache_hatches(&hatches, now, &mut seen);
+        now.code_reread = 5;
+        count_cache_hatches(&hatches, now, &mut seen);
+        count_cache_hatches(&hatches, now, &mut seen);
+        assert_eq!(hatches.get(Hatch::PipelineRemade), 1);
+        assert_eq!(hatches.get(Hatch::PipelinesOverKept), 2);
+        assert_eq!(hatches.get(Hatch::CompiledCodeReread), 5);
+        assert_eq!(hatches.get(Hatch::ComputeCompileDeferred), 1);
+        assert_eq!(hatches.get(Hatch::CompiledCodeSpillFailed), 0);
+        assert_eq!(hatches.get(Hatch::PipelineNotRemade), 0);
+    }
     use anaconda_stub::Unimplemented;
 
     #[test]
@@ -711,7 +807,10 @@ mod tests {
         assert!(
             line.starts_with("[measure] memory: end, ")
                 && line.contains(", host compute text compiling busy, host keys aside busy, ")
-                && line.ends_with(", host text queued 0 KiB"),
+                && line.contains(", host text queued 0 KiB, ")
+                && line.ends_with(
+                    ", host pipelines busy, host compute states busy, host compiled code busy"
+                ),
             "{line}"
         );
     }
@@ -855,10 +954,12 @@ mod tests {
             .collect();
         assert!(ram.contains(&"draw text"), "{ram:?}");
         assert!(ram.contains(&"title page views"), "{ram:?}");
+        assert!(ram.contains(&"committed resources"), "{ram:?}");
+        assert!(ram.contains(&"host compiled code"), "{ram:?}");
         for name in [
             "private commit",
             "shared resident",
-            "committed resources",
+            "committed made",
             "VRAM twins",
             "game memory in VRAM",
         ] {
