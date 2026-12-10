@@ -1631,7 +1631,7 @@ fn kept_code(code: ReadCode<'_>) -> Arc<KeptCode> {
 const DRAW_TEXT_SWITCH: &str = "ANACONDA_DRAW_TEXT_MIB";
 
 /// The MiB [`DRAW_TEXT_SWITCH`] keeps by default, also read for 0.
-const DRAW_TEXT_MIB_DEFAULT: u64 = 512;
+const DRAW_TEXT_MIB_DEFAULT: u64 = 192;
 
 /// The bytes of draw entry text this run keeps ([`ShaderText::rebuildable`])
 /// as [`DRAW_TEXT_SWITCH`] gives them, read once.
@@ -1733,7 +1733,7 @@ const COMPUTE_ENTRIES_SWITCH: &str = "ANACONDA_COMPUTE_ENTRIES_MIB";
 
 /// The MiB [`COMPUTE_ENTRIES_SWITCH`] keeps by default, also read for a
 /// value of 0: there is no unbounded setting, so no old path to keep.
-const COMPUTE_ENTRIES_MIB_DEFAULT: u64 = 256;
+const COMPUTE_ENTRIES_MIB_DEFAULT: u64 = 96;
 
 /// Bytes in a MiB.
 const BYTES_PER_MIB: u64 = 1 << 20;

@@ -6093,7 +6093,8 @@ compute, and drawn from what the waves exported.
     entries and made pipelines are keyed by its SHA-256, hashed when the
     host first asks, and the text is dropped once its entries are
     compiled. The texts not yet compiled are kept under
-    `ANACONDA_DRAW_TEXT_MIB` (`Kind::Performance`, 512; 0 reads as 512):
+    `ANACONDA_DRAW_TEXT_MIB` (`Kind::Performance`, 192 since step 67.13,
+    512 before; 0 reads as the default):
     past it the oldest are dropped, and one the host then asks for is
     lowered again on the thread that asked: `Hatch::DrawTextRebuilt`.
     (66c) It is lowered from a copy of the title's code kept when the half
@@ -6112,8 +6113,8 @@ compute, and drawn from what the waves exported.
     where the code is read for the pipeline and passed down, not by a
     copy of the code.
     (e) Made compute entries the host has not taken are kept up to
-    `ANACONDA_COMPUTE_ENTRIES_MIB` (`Kind::Performance`, 256; 0 reads as
-    256), their text shrunk to its length. Past it the oldest are dropped
+    `ANACONDA_COMPUTE_ENTRIES_MIB` (`Kind::Performance`, 96 since step
+    67.13, 256 before; 0 reads as the default), their text shrunk to its length. Past it the oldest are dropped
     and only their code kept; one the host then takes is lowered again on
     the thread that asked, `Hatch::ComputeEntryRebuilt`. The newest is
     never dropped.
@@ -6154,7 +6155,7 @@ compute, and drawn from what the waves exported.
     `DrawTextRebuilt`, `DrawTextLost` and `ComputeEntryRebuilt` and their
     cost; the objects kept by kind, to choose what to free next; pipeline
     create time no worse than before.
-67. Stages 67.0, 67.0a, 67.1, 67.8 and 67.9 built, 67.3 begun, the first
+67. Stages 67.0, 67.0a, 67.1, 67.8, 67.9 and 67.13 built, 67.3 begun, the first
     slices of 67.5 and 67.6 built: what the device and the run say about
     GPU-first memory (design §2.1, §2.5), measured before any home moves,
     the gate and pure half of the queue's tile mappings, card-memory twins
@@ -6768,3 +6769,66 @@ compute, and drawn from what the waves exported.
     The plan's WARP test of a draw surviving a trim under an opened heap
     is not written. Not run on Windows, on hardware or in the game;
     nothing measured.
+    (67.13) The host's own heap under a bound. The pool moves to card
+    memory in 67.10 to 67.12; this stage cuts the host's own RAM, by
+    bounding the caches it can rebuild, default on. Read of the last
+    memory line: the named holders overlap (a queued compile job held the
+    same text `draw text` and `host compute text compiling` count, and a
+    draw text dropped for its bound stayed alive in the queue, uncounted),
+    `committed resources` are Rust heap, and `pipeline state N kept` is
+    the title's pipeline records (one page each, never freed), not host
+    pipeline states, whose count was on no line.
+    (a) Named: the counters line's key bytes add `host pipelines` (kept,
+    dropped, made again with the creates' time, executes over the cap),
+    `host compute states` (compute, mesh waves and wide states made),
+    `host compiled code` (blobs and bytes in memory, bytes spilled, read
+    back, spill refused) and `compute compiles deferred`; the memory line
+    names host pipelines, host compute states and host compiled code. The
+    RAM cap's biggest holders now rank committed resources (only the
+    running `committed made` total is left out).
+    (b) Compiled draw entry code is shared (`Arc<[u8]>`), not copied for
+    each pipeline made from it, and kept in memory up to
+    `ANACONDA_COMPILED_CODE_MIB` (`Kind::Performance`, 128); past it the
+    least recently used goes to a spill file of the run in the system's
+    temporary folder, only appended to and deleted at exit, and is read
+    back when a pipeline is made from it. Spilled, not dropped: an
+    entry's text is released for good once compiled, so a dropped blob
+    could not be compiled again. A blob the file refuses stays in memory,
+    counted.
+    (c) Host graphics pipeline states are capped by
+    `ANACONDA_PIPELINES_KEPT` (`Kind::Performance`, 8192). Once an execute
+    the least recently asked-for past the cap are let go, never one asked
+    for in that execute; one asked for again is made again on the asking
+    thread from its kept key and code, and its draw counts as one that
+    waited. Every draw, mesh draw and dispatch keeps a clone of its state
+    in the execute's `kept` until the settle after its fence, so letting
+    go of the cache's handle frees a state only after its last use.
+    Compute, waves and wide states are counted, not capped: their code is
+    not kept, so making one again means a full compile.
+    (d) Compile texts under bounds: a draw compile job holds the
+    `ShaderText` and reads its text when a worker takes it, so queued
+    draw text is under `ANACONDA_DRAW_TEXT_MIB` and one dropped meanwhile
+    is lowered again on the worker (counted in the memory line's `lowered
+    again`; the `DrawTextRebuilt` hatch is counted only on a run's
+    threads). A new compute program is not taken from the api side while
+    the compute text compiling is over `ANACONDA_COMPILE_TEXT_MIB`
+    (`Kind::Performance`, 128): its dispatch is refused as compiling, as
+    one compiling is, until texts go; a program marked urgent for a mesh
+    draw is always taken. Each execute a bounded sweep takes the answers
+    of a few compute jobs that are over, so a program compiled and never
+    dispatched again lets go of its text.
+    (e) Defaults lowered: `ANACONDA_DRAW_TEXT_MIB` 512 to 192,
+    `ANACONDA_COMPUTE_ENTRIES_MIB` 256 to 96. Every setting draws the
+    same frames; lower bounds cost more lowering, made-again pipelines
+    and read-backs, which the lines count.
+    Not in this stage: the stop names a description copies from its
+    halves are still copied (sharing them changes the facts type the
+    resolver reads), the title's pipeline records are not freed or their
+    releases counted (a bind dereferences the title's pointer with no
+    registry check), and the 67.8 shed does not drop compiled code.
+    Proof: compiled for Linux and for a Windows target; the pipeline cap's
+    choice, the code store with its spill file, the compute text sweep,
+    the counters line and the memory line's holders unit tested headless.
+    Not run on Windows, on hardware or in the game: the real pipeline
+    count, remake rate and time at 8192, spilled bytes and the heap's fall
+    are not measured.

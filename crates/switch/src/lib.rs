@@ -361,13 +361,13 @@ pub const REGISTRY: &[Switch] = &[
     Switch {
         name: "ANACONDA_COMPUTE_ENTRIES_MIB",
         kind: Kind::Performance,
-        default: Default::Count(256),
+        default: Default::Count(96),
         doc: "The most MiB of made compute entries the host has not taken that are kept (docs/shader-draw-form.md §12.4 step 66); past it the oldest are dropped and lowered again if a dispatch needs them, counted Hatch::ComputeEntryRebuilt. The newest entry is always kept, so one larger than the bound is too. 0 means the default. Both settings draw the same frames.",
     },
     Switch {
         name: "ANACONDA_DRAW_TEXT_MIB",
         kind: Kind::Performance,
-        default: Default::Count(512),
+        default: Default::Count(192),
         doc: "The most MiB of draw entry text the host keeps before it is compiled (docs/shader-draw-form.md §12.4 step 66); past it the oldest texts are dropped and lowered again from a copy of the title's code kept for them (counted apart, outside this bound) if a draw needs them, counted Hatch::DrawTextRebuilt, or Hatch::DrawTextLost when that lowering fails. The newest text is always kept. 0 means the default. Both settings draw the same frames.",
     },
     Switch {
