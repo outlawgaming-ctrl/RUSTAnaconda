@@ -6305,8 +6305,8 @@ compute, and drawn from what the waves exported.
     the gate goes on), or `WRONG` (taken but a property failed: the gate
     fails). A removal on a device of the probe's own is still a driver
     reset on hardware, so the switch is turned on only in runs
-    agreed to in advance. `ANACONDA_QUEUE_TILE_MAPPINGS` (compare, default off, default
-    on in 67.7, deleted in design step 9): on, the probe runs at start,
+    agreed to in advance. `ANACONDA_QUEUE_TILE_MAPPINGS` (compare, default off and kept
+    off, deleted in design step 9): on, the probe runs at start,
     before the title's device is made, and prints one
     `[graphics] queue tile mappings:` line,
     and each call is still served as step 60b's views, counted
