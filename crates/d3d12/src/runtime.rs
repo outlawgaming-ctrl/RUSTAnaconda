@@ -199,6 +199,24 @@ pub fn selected() -> &'static Selection {
     })
 }
 
+/// Calls the C runtime's `rand_s` once, so it finds its system random
+/// source before the SDK loads. Once the SDK's runtime was loaded, a first
+/// `rand_s` (XInput's input host seeding a hash) could no longer find that
+/// source (error 127) and the C runtime ended the process in a fast fail;
+/// found once, it is kept for the process.
+#[cfg(windows)]
+fn prime_crt_random() {
+    extern "C" {
+        fn rand_s(value: *mut u32) -> i32;
+    }
+    let mut value = 0u32;
+    // SAFETY: an out pointer to a local.
+    let error = unsafe { rand_s(&mut value) };
+    if error != 0 {
+        eprintln!("[graphics] rand_s refused before the Agility SDK (errno {error})");
+    }
+}
+
 /// Applies the SDK at `path` to the process's D3D12.
 #[cfg(windows)]
 fn apply(path: &CStr) -> Result<(), String> {
@@ -207,6 +225,7 @@ fn apply(path: &CStr) -> Result<(), String> {
         CLSID_D3D12SDKConfiguration, D3D12GetInterface, ID3D12DeviceFactory,
         ID3D12SDKConfiguration1,
     };
+    prime_crt_random();
     let mut configuration: Option<ID3D12SDKConfiguration1> = None;
     // SAFETY: a CLSID constant and an out pointer to a local Option.
     unsafe { D3D12GetInterface(&CLSID_D3D12SDKConfiguration, &mut configuration) }
