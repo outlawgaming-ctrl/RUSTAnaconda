@@ -107,15 +107,21 @@ fn h2_a_home_is_aligned_zeroed_rounded_and_used_in_place() {
         "past the rounded end"
     );
     assert_eq!(heaps.region(at), Some((at, 2 * HOME_ALIGNMENT)));
-    let (buffer, offset) = heaps.use_at(at + 5).unwrap().unwrap();
-    assert_eq!(offset, 5);
+    // Where the device maps the heap off the grain, the home starts past
+    // byte 0 of its buffer: each use is offset from there.
+    let (buffer, offset) = heaps.use_at(at).unwrap().unwrap();
+    assert_eq!(heaps.use_at(at + 5).unwrap().unwrap().1, offset + 5);
+    // A heap padded for that holds one block more of card memory, counted.
+    let padding = if offset == 0 { 0 } else { HOME_ALIGNMENT };
+    let homes = heaps.counters().unwrap().homes.unwrap();
+    assert_eq!(homes.home_bytes, 2 * HOME_ALIGNMENT + padding);
     assert_eq!(heaps.opened(), 0, "a home is not title RAM opened");
     assert_eq!(TITLE_HEAPS_OPENED.holder(), opened_before);
-    let seen = read_back(&gpu, &buffer, 0, ASKED as usize).unwrap();
+    let seen = read_back(&gpu, &buffer, offset, ASKED as usize).unwrap();
     assert!(seen.iter().all(|&b| b == 0), "zeroed");
     // SAFETY: inside the home.
     unsafe { ((at + 9) as *mut u8).write_volatile(0x5a) };
-    assert_eq!(read_back(&gpu, &buffer, 9, 1).unwrap(), [0x5a]);
+    assert_eq!(read_back(&gpu, &buffer, offset + 9, 1).unwrap(), [0x5a]);
     drop(buffer);
     assert!(heaps.release(at, 0, &mut || panic!("no host free for a home")));
 }
@@ -130,10 +136,10 @@ fn h3_a_gpu_write_is_what_the_cpu_reads() {
     let at = home(&heaps);
     let into = HOME_ALIGNMENT;
     let source = uploaded(gpu.device(), &[0x3c3c_3c3c; 4]).unwrap();
-    let (buffer, _) = heaps.used_at(at, Use::Write).unwrap().unwrap();
+    let (buffer, offset) = heaps.used_at(at, Use::Write).unwrap().unwrap();
     // SAFETY: both buffers live past the wait.
     run_once(&gpu, |list| unsafe {
-        list.CopyBufferRegion(&buffer, into, &source, 0, 16)
+        list.CopyBufferRegion(&buffer, offset + into, &source, 0, 16)
     })
     .unwrap();
     assert_eq!(cpu(at + into, 16), [0x3c; 16]);

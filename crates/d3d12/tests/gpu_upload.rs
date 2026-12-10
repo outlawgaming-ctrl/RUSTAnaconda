@@ -43,9 +43,9 @@ fn pattern() -> Vec<u32> {
         .collect()
 }
 
-/// The first tile of `buffer` as the GPU reads it, as dwords.
-fn gpu_read(gpu: &GpuContext, buffer: &ID3D12Resource) -> Result<Vec<u32>, String> {
-    let bytes = read_back(gpu, buffer, 0, TILE as usize)?;
+/// The tile of `buffer` from byte `offset` as the GPU reads it, as dwords.
+fn gpu_read(gpu: &GpuContext, buffer: &ID3D12Resource, offset: u64) -> Result<Vec<u32>, String> {
+    let bytes = read_back(gpu, buffer, offset, TILE as usize)?;
     Ok(bytes
         .chunks(4)
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -55,7 +55,8 @@ fn gpu_read(gpu: &GpuContext, buffer: &ID3D12Resource) -> Result<Vec<u32>, Strin
 /// What this proves: where GPU upload heaps exist, the CPU writes card
 /// memory through the mapped pointer of an upload home's buffer
 /// (`TitleMemory::upload`, step 67.6) and the GPU reads those bytes with
-/// no copy between.
+/// no copy between, at the 64 KiB-aligned home the title would get even
+/// where the device maps the heap off that grain.
 #[test]
 fn a_gpu_upload_heap_holds_what_the_cpu_wrote_for_the_gpu() {
     let (_turn, gpu) = require_gpu!(warp());
@@ -65,12 +66,14 @@ fn a_gpu_upload_heap_holds_what_the_cpu_wrote_for_the_gpu() {
     }
     let home = TitleMemory::upload(gpu.device(), TILE).unwrap();
     let written = pattern();
-    let mapped = home.mapped().expect("an upload home is mapped") as *mut u32;
+    let at = home.home().expect("an upload home is mapped");
+    assert_eq!(at % TILE, 0, "the home is aligned");
+    let offset = at - home.mapped().expect("an upload home is mapped");
     // SAFETY: the home is one tile, mapped for its life; the CPU reads
     // nothing of it (write-combined on a discrete card).
-    unsafe { std::ptr::copy_nonoverlapping(written.as_ptr(), mapped, written.len()) };
+    unsafe { std::ptr::copy_nonoverlapping(written.as_ptr(), at as *mut u32, written.len()) };
     assert!(
-        gpu_read(&gpu, home.buffer()).unwrap() == written,
+        gpu_read(&gpu, home.buffer(), offset).unwrap() == written,
         "the GPU read other bytes"
     );
     eprintln!("GPU upload heaps: supported; a placed buffer's CPU writes read back on the GPU");
