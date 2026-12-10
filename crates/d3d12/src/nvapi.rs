@@ -91,6 +91,9 @@ mod windows_part {
         GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
     };
 
+    // The library loaded and the conventions assumed are x86-64's only.
+    const _: () = assert!(cfg!(target_pointer_width = "64"));
+
     /// `nvapi_QueryInterface`.
     type QueryInterface = unsafe extern "C" fn(id: u32) -> *mut c_void;
     /// `NvAPI_Initialize` (`nvapi.h`).
@@ -137,7 +140,9 @@ mod windows_part {
         let query_interface = unsafe { GetProcAddress(module, s!("nvapi_QueryInterface")) }
             .ok_or("nvapi64.dll has no query interface")?;
         // SAFETY: the export takes an id and gives an address (see the
-        // module's comment).
+        // module's comment). x86-64 only (asserted at the top of this
+        // module): there every `extern "C"` call has one convention; a
+        // 32-bit build would need `nvapi.dll` and its conventions.
         let query_interface: QueryInterface = unsafe { std::mem::transmute(query_interface) };
         // SAFETY: the export's own signature; any id may be asked.
         let address = |id| unsafe { query_interface(id) };

@@ -2,8 +2,8 @@
 //! (docs/shader-draw-form.md §12.4 step 67.14), on WARP: with the vendor's
 //! library not allowed it is GPU upload heaps or none, naming the switch;
 //! allowed, the choice never panics, whatever library the machine has
-//! (WARP is never the vendor's device, so its query refuses it), and says
-//! its line.
+//! (WARP is never the vendor's adapter, so the library is never asked),
+//! and says its line.
 
 #![cfg(windows)]
 

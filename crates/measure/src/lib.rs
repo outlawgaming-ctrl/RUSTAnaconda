@@ -730,9 +730,11 @@ pub enum Hatch {
     /// The run's card memory the CPU writes is the vendor's CPU-visible
     /// video memory in upload-type heaps (docs/shader-draw-form.md §12.4
     /// step 67.14): a home there takes no GPU write, so a dispatch into one
-    /// is refused (said once per program). Counted once per run. Removed
-    /// when the OS offers GPU upload heaps on every supported system, or
-    /// homes written by dispatches are routed elsewhere.
+    /// is refused (said once per program). Counted once per run, once the
+    /// homes' probe passed. Not removed in design step 9 with the
+    /// comparison switch: the vendor path stays while any supported system
+    /// offers no GPU upload heaps; removed when homes written by
+    /// dispatches are routed elsewhere.
     CardMemoryReadOnly,
 }
 

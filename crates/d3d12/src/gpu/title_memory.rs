@@ -1663,7 +1663,9 @@ impl TitleHeaps {
                 HomeKept::Spilled
             })?;
             // A heap padded for a map off the grain holds more card memory
-            // than the home: judged and counted as it is.
+            // than the home: judged and counted as it is against budget and
+            // cap; not against the vendor's free bytes again, as the padding
+            // is one 64 KiB grain, far inside the reserve.
             let card = memory.size();
             if card > len {
                 homes.skews.store(true, Ordering::Relaxed);

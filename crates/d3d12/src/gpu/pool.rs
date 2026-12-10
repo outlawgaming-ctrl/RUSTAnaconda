@@ -316,7 +316,9 @@ impl PoolMaker {
             PoolKept::Spilled
         };
         let memory = TitleMemory::upload(&self.device, self.card, bytes).map_err(refused)?;
-        // A heap padded for a map off the grain holds more: judged as is.
+        // A heap padded for a map off the grain holds more: judged as is
+        // against budget and cap; not against the vendor's free bytes
+        // again, as the padding is one 64 KiB grain, far inside the reserve.
         if memory.size() > bytes && !fitted(memory.size()) {
             return Err(PoolKept::Spilled);
         }

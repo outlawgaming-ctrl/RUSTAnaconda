@@ -84,6 +84,11 @@ type HostCounts = Arc<dyn Fn() -> Option<HostCounters> + Send + Sync>;
 /// `None` with no host GPU.
 type VramCounts = Arc<dyn Fn() -> Option<VideoMemory> + Send + Sync>;
 
+/// The end-of-run line on the vendor's CPU-visible video memory, given the
+/// run's host counters, its newline first (docs/shader-draw-form.md §12.4
+/// step 67.14); empty off that path.
+type VidmemEnd = Arc<dyn Fn(Option<HostCounters>) -> String + Send + Sync>;
+
 /// Loads and runs the executable at `path`, its stubs under `policy`
 /// writing their first calls to `sink`, placed as `placement` says, its
 /// package drive served from `game_dir` when given, its GPU memory opened
@@ -135,35 +140,43 @@ pub fn run(
     let _ = gpu;
     #[cfg(not(windows))]
     let (host_counts, vram): (HostCounts, VramCounts) = (Arc::new(|| None), Arc::new(|| None));
+    #[cfg(not(windows))]
+    let vidmem_end: VidmemEnd = Arc::new(|_| String::new());
     // The runtime the title's device runs on; a wanted SDK not used is
     // counted in the run's tally (step 67.0a).
     #[cfg(windows)]
     anaconda_d3d12::runtime::selected().count(&hatches);
     #[cfg(windows)]
-    let (host_counts, vram): (HostCounts, VramCounts) = match title_gpu(gpu, &hatches) {
-        Ok((gpu, adapter)) => {
-            loaded.set_gpu(Arc::clone(&gpu));
-            let tally = Arc::clone(&hatches);
-            let seen = std::sync::Mutex::new(anaconda_memory::HostCaches::default());
-            (
-                Arc::new(move || {
-                    let counts = gpu.counters();
-                    if let Some(keys) = counts.and_then(|c| c.key_bytes) {
-                        let mut seen = seen
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        count_cache_hatches(&tally, keys.host, &mut seen);
-                    }
-                    counts
-                }),
-                Arc::new(move || adapter.video_memory()),
-            )
-        }
-        Err(e) => {
-            eprintln!("no GPU for the title's memory, its GPU commits are counted: {e}");
-            (Arc::new(|| None), Arc::new(|| None))
-        }
-    };
+    let (host_counts, vram, vidmem_end): (HostCounts, VramCounts, VidmemEnd) =
+        match title_gpu(gpu, &hatches) {
+            Ok((gpu, adapter, vidmem_end)) => {
+                loaded.set_gpu(Arc::clone(&gpu));
+                let tally = Arc::clone(&hatches);
+                let seen = std::sync::Mutex::new(anaconda_memory::HostCaches::default());
+                (
+                    Arc::new(move || {
+                        let counts = gpu.counters();
+                        if let Some(keys) = counts.and_then(|c| c.key_bytes) {
+                            let mut seen = seen
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            count_cache_hatches(&tally, keys.host, &mut seen);
+                        }
+                        counts
+                    }),
+                    Arc::new(move || adapter.video_memory()),
+                    vidmem_end,
+                )
+            }
+            Err(e) => {
+                eprintln!("no GPU for the title's memory, its GPU commits are counted: {e}");
+                (
+                    Arc::new(|| None),
+                    Arc::new(|| None),
+                    Arc::new(|_| String::new()),
+                )
+            }
+        };
     let (lines_counts, lines_vram) = (Arc::clone(&host_counts), Arc::clone(&vram));
     let MemoryLines {
         every,
@@ -199,6 +212,7 @@ pub fn run(
     if let Some((after, report)) = limit {
         let (stubs, hatches) = (Arc::clone(&stubs), Arc::clone(&hatches));
         let (host_counts, vram) = (Arc::clone(&host_counts), Arc::clone(&vram));
+        let vidmem_end = Arc::clone(&vidmem_end);
         std::thread::spawn(move || {
             std::thread::sleep(after);
             if !first_to_end() {
@@ -206,7 +220,7 @@ pub fn run(
             }
             let host = host_counts();
             let counters = counters_text(&hatches, host);
-            let memory = memory_text(None, host, vram());
+            let memory = memory_text(None, host, vram()) + &vidmem_end(host);
             let reason = format!(
                 "still going after {} s (ANACONDA_RUN_SECONDS)",
                 after.as_secs()
@@ -234,7 +248,7 @@ pub fn run(
         stubs: stubs.report_text(),
         hatches: hatch_text(&hatches),
         counters: counters_text(&hatches, host),
-        memory: memory_text(None, host, vram()),
+        memory: memory_text(None, host, vram()) + &vidmem_end(host),
     })
 }
 
@@ -250,7 +264,14 @@ pub fn run(
 fn title_gpu(
     options: anaconda_d3d12::Options,
     hatches: &HatchTally,
-) -> Result<(Arc<dyn anaconda_memory::GpuMemory>, anaconda_d3d12::Adapter), String> {
+) -> Result<
+    (
+        Arc<dyn anaconda_memory::GpuMemory>,
+        anaconda_d3d12::Adapter,
+        VidmemEnd,
+    ),
+    String,
+> {
     use anaconda_d3d12::gpu::replay::Unproven;
     use anaconda_d3d12::gpu::title_memory::TitleHeaps;
     use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
@@ -288,6 +309,7 @@ fn title_gpu(
     let card = (options.upload_homes || options.pool_vram)
         .then(|| upload_homes(&gpu, options.nvapi_cpu_vidmem, hatches))
         .flatten();
+    let vidmem_end = vidmem_end(&gpu, card.flatten());
     let heaps = match card.filter(|_| options.upload_homes) {
         Some(card) => heaps.with_upload_homes(card, Some(adapter.clone())),
         None => heaps,
@@ -349,7 +371,34 @@ fn title_gpu(
             (false, _) => heaps,
         },
     );
-    Ok((heaps, adapter))
+    Ok((heaps, adapter, vidmem_end))
+}
+
+/// The end-of-run line on the vendor's memory when homes and chunk twins
+/// are made in it (`path`), its free bytes read now as the start's: the
+/// probe proved one heap landed, this says whether the run's did.
+#[cfg(windows)]
+fn vidmem_end(
+    gpu: &anaconda_d3d12::GpuContext,
+    path: Option<anaconda_d3d12::card_memory::CardPath>,
+) -> VidmemEnd {
+    use anaconda_d3d12::card_memory::{end_line, CardPath};
+    if path != Some(CardPath::VendorVidmem) {
+        return Arc::new(|_| String::new());
+    }
+    let device = gpu.device().clone();
+    let free = move || {
+        anaconda_d3d12::nvapi::loaded()
+            .map_err(String::from)
+            .and_then(|n| n.vidmem(&device))
+    };
+    let start = free();
+    Arc::new(move |host: Option<HostCounters>| {
+        let held = host.map_or(0, |h| {
+            h.homes.map_or(0, |h| h.home_bytes) + h.pool.map_or(0, |p| p.twin_bytes)
+        });
+        format!("\n{}", end_line(&start, &free(), held))
+    })
 }
 
 /// Whether `gpu` keeps card-memory twins of title memory
@@ -377,7 +426,7 @@ fn vram_twins(gpu: &anaconda_d3d12::GpuContext) -> bool {
 /// or the probe failed; `None` on an integrated adapter, where system
 /// memory is the card's, so nothing is asked, homed or counted. A
 /// `[graphics]` line says each; the vendor's memory, which takes no GPU
-/// write, is counted in `hatches`.
+/// write, is counted in `hatches` once its probe passed.
 #[cfg(windows)]
 fn upload_homes(
     gpu: &anaconda_d3d12::GpuContext,
@@ -391,9 +440,11 @@ fn upload_homes(
     }
     let card = gpu.card_memory(vendor_on);
     eprintln!("[graphics] {card}");
-    card.count(hatches);
     let found = probe(gpu, &card);
     eprintln!("[graphics] {}", probe_line(&found));
+    if let Ok(path) = found {
+        path.count(hatches);
+    }
     Some(found.ok())
 }
 
