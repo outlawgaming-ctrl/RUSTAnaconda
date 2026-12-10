@@ -86,5 +86,12 @@ Thumbs.db
 .vscode/
 __pycache__/
 
+# Agility SDK, fetched by tools/agility-sdk/fetch.py (never in git)
+/agility-sdk/
+/D3D12/
+*.nupkg
+*.dll
+*.pdb
+
 # --- Claude Code kit (tools/claude-kit): local code map, rebuilt per session ---
 /graphify-out/
