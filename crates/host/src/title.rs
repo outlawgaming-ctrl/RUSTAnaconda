@@ -373,7 +373,7 @@ fn outcome_text(outcome: &Outcome) -> String {
     }
 }
 
-/// Checks the host's commit against `cap` bytes every [`RAM_CAP_CHECK`]
+/// Checks the host's resident memory against `cap` bytes every [`RAM_CAP_CHECK`]
 /// (§12.4 step 67.8): over it, drops what can be made again and writes one
 /// line; still over it at the next check, reports the run to `on_cap` and
 /// ends the process. Returns only when another thread is ending the run.
@@ -395,7 +395,7 @@ fn ram_cap(
             hatches.add(Hatch::RamCapUnread);
             continue;
         };
-        match cap_step(cap, split.commit(), shed_last) {
+        match cap_step(cap, split.resident(), shed_last) {
             CapStep::Under => shed_last = false,
             CapStep::Near => {}
             CapStep::Shed => {
@@ -403,8 +403,8 @@ fn ram_cap(
                 let entries = anaconda_api::shed_compute_entries();
                 hatches.add(Hatch::RamCapShed);
                 write(&format!(
-                    "[measure] {RAM_CAP_SWITCH}: host commit {} (private {}, shared {}) over the cap {}: dropped {} of draw text and {} of compute entries",
-                    size_text(split.commit()),
+                    "[measure] {RAM_CAP_SWITCH}: host resident memory {} (commit: private {}, shared {}) over the cap {}: dropped {} of draw text and {} of compute entries",
+                    size_text(split.resident()),
                     size_text(split.private_commit),
                     size_text(split.shared_commit),
                     size_text(cap),

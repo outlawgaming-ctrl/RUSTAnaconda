@@ -6606,30 +6606,24 @@ compute, and drawn from what the waves exported.
     rebuild fails is lost and can change what is drawn), so a run never
     takes the machine's memory: system RAM is only a spill (design §2.1,
     §2.5). What
-    is capped is the host process's commit, private and shared
-    (`ResidentSplit::commit`), not resident memory: resident memory counts
-    a page once per view, so the page pool's aliased views overstate it,
-    and the OS can trim it, while commit is what the system runs out of.
-    Shared commit is in, as the page pool is a `SEC_COMMIT` page-file
-    section and charged as shared commit. That shared commit stays
-    nearly constant after start, so that the cap acts on private growth,
-    is not yet checked: if the display driver charges the sections behind
-    card memory (twins, homes, committed resources) to the process's
-    shared commit, moving data to the GPU would push the run toward the
-    cap. The shed line and the stop text give private and shared commit
-    apart, so a run can compare shared commit against `committed
-    resources` and `game memory in VRAM`; if it grows with them, the cap
-    falls back to private commit alone (one line in
-    `ResidentSplit::commit`). No fixed default fits
+    is capped is the host process's resident memory
+    (`ResidentSplit::resident`): its private working set, plus its shared
+    working set held to its shared commit, since the page pool's aliased
+    views count a page once per view in the working set but its section
+    is committed once. It was first the commit, private and shared; a run
+    showed the title commits its whole memory at start (the page pool's
+    `SEC_COMMIT` section and its own reserves), so a cap on commit ended
+    the run before any frame while a fraction of it was in RAM. The shed
+    line and the stop text still give private and shared commit apart. No fixed default fits
     every machine, so the run script sets it. While it is set, a thread
-    of its own (`ram cap`, never a title thread) reads the commit split
-    every 250 ms, one system call a check (`anaconda_measure::memory::
+    of its own (`ram cap`, never a title thread) reads the resident and commit
+    split every 250 ms, one system call a check (`anaconda_measure::memory::
     cap_step`). Over the cap, it drops what can be made again: every kept
     rebuildable draw text (`anaconda_memory::shed_text`, as the step 66
     bound evicts) and every made compute entry the host has not taken
     (`anaconda_api::shed_compute_entries`, its code kept), counted
     `Hatch::RamCapShed`, with one `[measure] ANACONDA_RAM_MIB:` line of
-    the commit (private and shared), the cap and the bytes dropped. Still
+    resident memory, the commit (private and shared), the cap and the bytes dropped. Still
     over it at the next check, the run is ended through the time limit's
     path, its full report then `process::exit(1)`, counted
     `Hatch::RamCapStopped`; its outcome names the commit and the cap in

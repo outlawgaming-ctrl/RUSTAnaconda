@@ -166,6 +166,16 @@ impl ResidentSplit {
     pub fn commit(&self) -> u64 {
         self.private_commit.saturating_add(self.shared_commit)
     }
+
+    /// Bytes in RAM now: the private working set and the shared one,
+    /// the shared part held to its commit, as each alias of a page-pool
+    /// page counts once in the working set however many views map it.
+    /// What `ANACONDA_RAM_MIB` caps (§12.4 step 67.8): commit is charged
+    /// when the title reserves its memory at start, before it is used.
+    pub fn resident(&self) -> u64 {
+        self.private_resident
+            .saturating_add(self.shared_resident.min(self.shared_commit))
+    }
 }
 
 /// What a check of the host's commit against its cap calls for
@@ -229,18 +239,21 @@ pub fn cap_stop_text(
     heap: u64,
     biggest: &[(&'static str, u64)],
 ) -> String {
-    let commit = split.commit();
+    let resident = split.resident();
     let holders = biggest
         .iter()
         .map(|(name, bytes)| format!("{name} {}", size_text(*bytes)))
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "host commit {commit} bytes ({}) is over the cap {cap} bytes ({} MiB, ANACONDA_RAM_MIB) \
-         after dropping what can be made again: private commit {}, shared commit {}, \
-         Rust heap {}; biggest holders: {holders}",
-        size_text(commit),
+        "host resident memory {resident} bytes ({}) is over the cap {cap} bytes ({} MiB, \
+         ANACONDA_RAM_MIB) after dropping what can be made again: private resident {}, \
+         shared resident {}, private commit {}, shared commit {}, Rust heap {}; \
+         biggest holders: {holders}",
+        size_text(resident),
         cap / BYTES_PER_MIB,
+        size_text(split.private_resident),
+        size_text(split.shared_resident),
         size_text(split.private_commit),
         size_text(split.shared_commit),
         size_text(heap),
@@ -608,6 +621,28 @@ mod tests {
     }
 
     #[test]
+    fn resident_holds_the_shared_part_to_its_commit() {
+        let split = ResidentSplit {
+            private_resident: 3,
+            shared_resident: 10,
+            private_commit: 100,
+            shared_commit: 4,
+        };
+        // Aliased views count a shared page once per view: held to commit.
+        assert_eq!(split.resident(), 7);
+        let split = ResidentSplit {
+            shared_resident: 2,
+            ..split
+        };
+        assert_eq!(split.resident(), 5);
+        let split = ResidentSplit {
+            private_resident: u64::MAX,
+            ..split
+        };
+        assert_eq!(split.resident(), u64::MAX, "saturated");
+    }
+
+    #[test]
     fn the_biggest_holders_come_largest_first_with_counts_left_out() {
         let holders = [
             ("a", Holder::Bytes(5)),
@@ -624,9 +659,10 @@ mod tests {
     #[test]
     fn the_stop_text_names_the_cap_the_bytes_and_the_holders() {
         let split = ResidentSplit {
-            private_commit: 3 * BYTES_PER_MIB,
+            private_resident: 3 * BYTES_PER_MIB,
+            shared_resident: 2 * BYTES_PER_MIB,
+            private_commit: 5 * BYTES_PER_MIB,
             shared_commit: BYTES_PER_MIB,
-            ..ResidentSplit::default()
         };
         let text = cap_stop_text(
             2 * BYTES_PER_MIB,
@@ -636,9 +672,10 @@ mod tests {
         );
         assert_eq!(
             text,
-            "host commit 4194304 bytes (4.0 MiB) is over the cap 2097152 bytes (2 MiB, \
-             ANACONDA_RAM_MIB) after dropping what can be made again: private commit 3.0 MiB, \
-             shared commit 1.0 MiB, Rust heap 512 KiB; biggest holders: draw text 1.0 MiB"
+            "host resident memory 4194304 bytes (4.0 MiB) is over the cap 2097152 bytes \
+             (2 MiB, ANACONDA_RAM_MIB) after dropping what can be made again: private \
+             resident 3.0 MiB, shared resident 2.0 MiB, private commit 5.0 MiB, shared commit \
+             1.0 MiB, Rust heap 512 KiB; biggest holders: draw text 1.0 MiB"
         );
     }
 
