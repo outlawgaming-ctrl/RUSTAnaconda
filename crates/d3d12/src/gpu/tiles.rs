@@ -876,7 +876,7 @@ pub fn probe_on_own_device(adapter: &Adapter, home: Home) -> Found {
 /// A removal here is still a removal on the card: on hardware it is a
 /// driver reset that disturbs every program on the GPU, which is why
 /// `ANACONDA_QUEUE_TILE_MAPPINGS`, which runs it, stays off by default
-/// and is not turned on in a run without the owner's consent.
+/// and is not turned on in a run without consent for that run.
 pub fn probe(adapter: &Adapter) -> Vec<(Home, Found)> {
     Home::ALL
         .iter()
