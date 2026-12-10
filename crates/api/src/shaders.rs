@@ -35,7 +35,9 @@ use anaconda_memory::list as recorded;
 use anaconda_memory::list::resolve::{FetchFacts, FetchInput};
 use anaconda_memory::list::table::SLOTS_READ_MOST;
 use anaconda_memory::list::{MeshGap, PlanChanged};
-use anaconda_memory::{ComputeProgram, Descriptions, DrawPipeline, MeshPipeline, ShaderText};
+use anaconda_memory::{
+    ComputeProgram, Descriptions, DrawPipeline, KeptCode, MeshPipeline, ShaderText,
+};
 use anaconda_native::with_run;
 use anaconda_pipeline::launch::{
     combined, Launch, LaunchRefusal, SlotMask, SlotsNamed, WriteSlots,
@@ -362,8 +364,8 @@ pub(crate) fn title_write(address: u64, bytes: &[u8]) -> bool {
 
 /// The SHA-256 of a shader's code, which keys the caches of what was made
 /// from it (docs/design.md §2.5, step 66), so a cache holds 32 bytes for
-/// each code and not a copy of the code. The code itself is read from the
-/// title again when it is next needed.
+/// each code and not a copy of the code. Only a draw half whose text may
+/// be dropped keeps a copy, once for every half of it ([`kept_code`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct CodeHash([u8; 32]);
 
@@ -775,7 +777,7 @@ impl Held {
         let text = |text: String, pick: fn(DrawEntry) -> Option<String>| match &again {
             Some(again) => {
                 let again = Arc::clone(again);
-                let rebuild = Box::new(move || again().and_then(pick));
+                let rebuild = Arc::new(move || again().and_then(pick));
                 ShaderText::rebuildable(text, rebuild, draw_text_bound())
             }
             None => Arc::new(ShaderText::new(text)),
@@ -1423,12 +1425,8 @@ fn entries_of(
     let mut lowerings = None;
     let made = seen.is_none().then(|| {
         let integer = integer_targets(targets);
-        fn code((at, bytes, hash): &(Blob, Vec<u8>, CodeHash)) -> ReadCode<'_> {
-            ReadCode {
-                at: *at,
-                bytes,
-                hash: *hash,
-            }
+        fn code((_, bytes, hash): &(Blob, Vec<u8>, CodeHash)) -> ReadCode<'_> {
+            ReadCode { bytes, hash: *hash }
         }
         let (made, lowered) = lowered_entries(
             code(&vertex),
@@ -1539,20 +1537,20 @@ fn lowered_entries(
     (made, lowered)
 }
 
-/// Shader code read from the title for a pipeline: where it was read,
-/// the bytes, and their hash.
+/// Shader code read from the title for a pipeline: the bytes and their
+/// hash.
 #[derive(Clone, Copy)]
 struct ReadCode<'a> {
-    at: Blob,
     bytes: &'a [u8],
     hash: CodeHash,
 }
 
-/// Lowers a half again from its `code`, read again from the title: for a
-/// text dropped for [`draw_text_bound`] that the host asks for. `None`,
-/// counted `Hatch::DrawTextLost`, when the code there is gone or is no
-/// longer the code of that hash; else counted `Hatch::DrawTextRebuilt`.
-/// The lowering is deterministic, so the same code gives the same text.
+/// Lowers a half again from a copy of its code kept when it was first
+/// lowered ([`kept_code`]), as the title may since have freed or reused its
+/// own: for a text dropped for [`draw_text_bound`] that the host asks for.
+/// Counted `Hatch::DrawTextRebuilt`, or `Hatch::DrawTextLost` when the
+/// lowering fails. The lowering is deterministic, so the same code gives
+/// the same text.
 type Relower = Arc<dyn Fn() -> Option<DrawEntry> + Send + Sync>;
 
 /// The [`Relower`] of `code` by `lower`.
@@ -1560,10 +1558,9 @@ fn relower(
     code: ReadCode<'_>,
     lower: impl Fn(&[u8]) -> Option<DrawEntry> + Send + Sync + 'static,
 ) -> Relower {
-    let (at, hash) = (code.at, code.hash);
+    let kept = kept_code(code);
     Arc::new(move || {
-        let read = title_bytes(at.address, at.len).filter(|code| CodeHash::of(code) == hash);
-        let entry = read.and_then(|code| lower(&code));
+        let entry = lower(kept.bytes());
         let hatch = if entry.is_some() {
             Hatch::DrawTextRebuilt
         } else {
@@ -1572,6 +1569,45 @@ fn relower(
         with_run(|r| r.hatches.add(hatch));
         entry
     })
+}
+
+/// The code kept for lowering again, by hash, shared by every half lowered
+/// from it; an entry whose code is gone is pruned once the map has grown to
+/// [`KeptCodes::prune_at`].
+#[derive(Default)]
+struct KeptCodes {
+    codes: HashMap<CodeHash, std::sync::Weak<KeptCode>>,
+    prune_at: usize,
+}
+
+/// Entries [`KeptCodes`] holds before its first pruning.
+const KEPT_CODES_PRUNED_FROM: usize = 1024;
+
+/// The kept copy of `code`: the one another half of it keeps, or a new
+/// one. Not bounded by [`draw_text_bound`]: a bound would drop code that a
+/// text needs again, which is the loss this keeps from happening; the code
+/// is dropped with the last text made from it to be released, and is
+/// counted on the `[measure] memory` line (§12.4 step 66).
+fn kept_code(code: ReadCode<'_>) -> Arc<KeptCode> {
+    static KEPT: OnceLock<Mutex<KeptCodes>> = OnceLock::new();
+    let mut kept = KEPT
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(live) = kept
+        .codes
+        .get(&code.hash)
+        .and_then(std::sync::Weak::upgrade)
+    {
+        return live;
+    }
+    if kept.codes.len() >= kept.prune_at {
+        kept.codes.retain(|_, code| code.strong_count() > 0);
+        kept.prune_at = (2 * kept.codes.len()).max(KEPT_CODES_PRUNED_FROM);
+    }
+    let made = Arc::new(KeptCode::new(code.bytes));
+    kept.codes.insert(code.hash, Arc::downgrade(&made));
+    made
 }
 
 /// Switch bounding the MiB of draw entry text kept (docs/shader-draw-form.md
@@ -3394,25 +3430,46 @@ pub(crate) mod tests {
         }
     }
 
+    /// A lowering of synthetic code: its text names every byte, so other
+    /// code gives other text; code starting with 0 does not lower.
+    fn lowered_from(code: &[u8]) -> Option<DrawEntry> {
+        let text = format!("{code:02x?}");
+        (code.first() != Some(&0)).then(|| text_entry(&text, Some(&text)))
+    }
+
     #[test]
-    fn a_half_is_lowered_again_only_from_the_same_code_and_counted() {
-        static CODE: [u8; 8] = *b"relower!";
+    fn a_dropped_text_is_lowered_again_the_same_after_the_title_s_code_is_overwritten() {
         let hatches = Arc::new(anaconda_measure::HatchTally::new());
         let run = anaconda_native::RunContext::new(0, Arc::clone(&hatches), None);
-        let again = relower(read_code(&CODE), |code| {
-            (code == CODE).then(|| text_entry("vertex", Some("waves")))
-        });
-        let made = anaconda_native::with_current(&run, || again());
-        assert_eq!(made.map(|entry| entry.hlsl), Some("vertex".to_string()));
+        let mut title = *b"dropped text code";
+        let first = lowered_from(&title).unwrap();
+        let again = relower(read_code(&title), lowered_from);
+        let held = Held::kept(lowered_from(&title).unwrap(), Some(again));
+        // The title frees and reuses its code, then a newer text over a
+        // bound of 0 drops this one.
+        title.fill(0);
+        let newer = ShaderText::rebuildable("newest", Arc::new(|| None), 0);
+        let text = anaconda_native::with_current(&run, || held.text.text());
+        assert_eq!(text.as_deref(), Some(first.hlsl.as_str()));
         assert_eq!(hatches.get(Hatch::DrawTextRebuilt), 1);
-        // Code of another hash at the address is not lowered.
-        let mut other = read_code(&CODE);
-        other.hash = CodeHash::of(b"other");
-        let lost = relower(other, |_| {
-            unreachable!("code of another hash is not lowered")
-        });
+        assert_eq!(hatches.get(Hatch::DrawTextLost), 0);
+        drop(newer);
+    }
+
+    #[test]
+    fn a_half_is_lost_only_when_its_lowering_fails_and_halves_share_its_code() {
+        let hatches = Arc::new(anaconda_measure::HatchTally::new());
+        let run = anaconda_native::RunContext::new(0, Arc::clone(&hatches), None);
+        let code = *b"\0 does not lower";
+        let lost = relower(read_code(&code), lowered_from);
         assert!(anaconda_native::with_current(&run, || lost()).is_none());
         assert_eq!(hatches.get(Hatch::DrawTextLost), 1);
+        // Two halves of the same code keep one copy of it.
+        let shared = *b"code of two halves";
+        let one = kept_code(read_code(&shared));
+        let two = kept_code(read_code(&shared));
+        assert!(Arc::ptr_eq(&one, &two));
+        assert_eq!(one.bytes(), shared);
     }
 
     #[test]
@@ -3422,7 +3479,7 @@ pub(crate) mod tests {
         let held = Held::kept(text_entry("v2", Some("w2")), Some(again));
         let before = anaconda_memory::text_counts();
         // A newer text over a bound of 0 drops both of these.
-        let newer = ShaderText::rebuildable("newest", Box::new(|| None), 0);
+        let newer = ShaderText::rebuildable("newest", Arc::new(|| None), 0);
         assert_eq!(text_of(&held.text), "v2");
         assert_eq!(text_of(held.waves.as_ref().unwrap()), "w2");
         let after = anaconda_memory::text_counts();
@@ -3783,12 +3840,8 @@ pub(crate) mod tests {
     }
 
     /// `code`, as a pipeline's stream would have it read.
-    fn read_code(code: &'static [u8]) -> ReadCode<'static> {
+    fn read_code(code: &[u8]) -> ReadCode<'_> {
         ReadCode {
-            at: Blob {
-                address: code.as_ptr() as u64,
-                len: code.len() as u64,
-            },
             bytes: code,
             hash: CodeHash::of(code),
         }

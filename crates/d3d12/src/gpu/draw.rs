@@ -805,7 +805,7 @@ type Texts = [Option<Arc<ShaderText>>; 4];
 
 /// The refusal of an entry whose text is gone before it was compiled: a
 /// text is released only once its entry is compiled, so this is a bug or
-/// a text dropped for the bound whose title code is gone
+/// a text dropped for the bound whose lowering again failed
 /// (`Hatch::DrawTextLost`).
 const TEXT_DROPPED: &str = "the entry's text was dropped before it was compiled, or dropped for \
      the bound and not lowered again";

@@ -332,7 +332,7 @@ pub const REGISTRY: &[Switch] = &[
         name: "ANACONDA_DRAW_TEXT_MIB",
         kind: Kind::Performance,
         default: Default::Count(512),
-        doc: "The most MiB of draw entry text the host keeps before it is compiled (docs/shader-draw-form.md §12.4 step 66); past it the oldest texts are dropped and lowered again from the title's code if a draw needs them, counted Hatch::DrawTextRebuilt, or Hatch::DrawTextLost when that code is gone. The newest text is always kept. 0 means the default. Both settings draw the same frames while the code stays.",
+        doc: "The most MiB of draw entry text the host keeps before it is compiled (docs/shader-draw-form.md §12.4 step 66); past it the oldest texts are dropped and lowered again from a copy of the title's code kept for them (counted apart, outside this bound) if a draw needs them, counted Hatch::DrawTextRebuilt, or Hatch::DrawTextLost when that lowering fails. The newest text is always kept. 0 means the default. Both settings draw the same frames.",
     },
     Switch {
         name: "ANACONDA_MESH_FAULT_GUARD",

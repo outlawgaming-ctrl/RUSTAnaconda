@@ -315,6 +315,13 @@ fn memory_line(
         ("lowered again", Holder::Count(text.rebuilt)),
         ("lost", Holder::Count(text.lost)),
         (
+            "draw code",
+            Holder::Objects {
+                count: text.code_kept,
+                bytes: text.code_bytes as u64,
+            },
+        ),
+        (
             "compute entries left",
             anaconda_api::compute_entries_bytes().map_or(Holder::Busy, bytes),
         ),
