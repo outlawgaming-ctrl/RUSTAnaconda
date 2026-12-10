@@ -3,8 +3,9 @@
 //! §12.4 step 67.5). The VRAM twins copy in only the pages these calls
 //! list, so each fact a twin relies on is checked here: a write is listed,
 //! the reset flag clears it, a kernel write (a file read into the memory,
-//! buffered and not, and one still pending when the watch is reset), a
-//! section view refused, and a reserve made without the flag refused.
+//! buffered and not, and what the watch misses of one still pending when
+//! it is reset), a section view refused, and a reserve made without the
+//! flag refused.
 #![cfg(windows)]
 
 use anaconda_watch::MEM_WRITE_WATCH;
@@ -181,13 +182,17 @@ fn w4_an_unbuffered_file_read_into_a_watched_page_is_listed() {
 }
 
 #[test]
-fn w7_a_read_pending_at_a_reset_is_seen_by_a_copy_after_it_or_listed() {
-    // What the twins need of an overlapped, unbuffered read the title
-    // makes while the copy job runs: a copy that starts after the job's
-    // reset either reads the bytes already, or the next watch read lists
-    // their pages. The host routes no title read and keeps every twin in
-    // RAM once such a file is opened, until this is seen to hold.
+fn w7_a_read_pending_at_a_reset_is_missed_by_the_watch() {
+    // An overlapped, unbuffered read the title makes while the copy job
+    // runs: a copy that starts after the job's reset may read other bytes,
+    // and Windows does not list the read's pages at the next watch read
+    // either (seen on the Windows CI runner: the watch listed none). So a
+    // twin cannot see such a read, and every twin leaves once the title
+    // opens such a file (`Hatch::TwinUnseenReads`). This pins that: it
+    // fails if the OS ever lists the pages of a read it missed, which
+    // would let that rule be looked at again.
     let mut pending = 0;
+    let mut missed = 0;
     for try_number in 0..PENDING_TRIES {
         let mut region = Region::new(true);
         let byte = 0x40 + try_number as u8;
@@ -229,13 +234,20 @@ fn w7_a_read_pending_at_a_reset_is_seen_by_a_copy_after_it_or_listed() {
         unsafe { CloseHandle(event) };
         drop(file);
         let _ = std::fs::remove_file(path);
-        let landed = copied.iter().all(|&b| b == byte);
+        if copied.iter().all(|&b| b == byte) {
+            continue;
+        }
+        missed += 1;
         assert!(
-            landed || listed == [4, 5],
-            "a twin would miss a pending read: the copy read other bytes and the watch lists {listed:?}"
+            listed.is_empty(),
+            "the watch now lists {listed:?} of a read that was pending at its \
+             reset: Hatch::TwinUnseenReads may be needed no longer"
         );
     }
-    eprintln!("w7: {pending} of {PENDING_TRIES} reads were pending at the reset");
+    eprintln!(
+        "w7: {pending} of {PENDING_TRIES} reads were pending at the reset; \
+         the copy missed {missed}, and the watch listed none of them"
+    );
 }
 
 #[test]

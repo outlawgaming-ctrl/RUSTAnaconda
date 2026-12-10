@@ -574,9 +574,10 @@ pub enum Hatch {
     /// because the title opened a file overlapped or unbuffered with
     /// `ANACONDA_VRAM_TWINS` on: the OS may write such a read past the
     /// write watch, so no twin is trusted for the rest of the run (§12.4
-    /// step 67.5). Counted once per region. Removed when the write-watch
-    /// test of such a read passes on Windows and the host routes the
-    /// title's reads, or with the switch at stage 67.6.
+    /// step 67.5). Counted once per region. The write-watch test of such a
+    /// read (W7) shows Windows does not list it, so the rule stays: removed
+    /// once the host routes the title's reads, or with the switch at stage
+    /// 67.6.
     TwinUnseenReads,
     /// A title reserve the OS refused with `MEM_WRITE_WATCH`, made again
     /// without it while `ANACONDA_VRAM_TWINS` is on: its regions keep the

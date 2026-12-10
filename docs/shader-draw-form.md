@@ -6373,11 +6373,14 @@ compute, and drawn from what the waves exported.
     with the flag is made again without it (`Hatch::TwinReserveUnwatched`).
     The title calls the OS's `ReadFile` itself, and an overlapped or
     unbuffered read may be written from a locked page list after the
-    watch's reset, which the watch may not list: once the title opens a
-    file with `FILE_FLAG_OVERLAPPED` or `FILE_FLAG_NO_BUFFERING` (the
-    host's `CreateFileW` sees the flags), every twin leaves for the run and
-    none is made again (`Hatch::TwinUnseenReads`), until the write-watch
-    test of such a read (W7) passes on Windows. A failed replay leaves the
+    watch's reset, which the watch does not list: the write-watch test of
+    such a read (W7) shows it on Windows, a copy after the reset reading
+    other bytes and the next watch read listing none of the read's pages.
+    So once the title opens a file with `FILE_FLAG_OVERLAPPED` or
+    `FILE_FLAG_NO_BUFFERING` (the host's `CreateFileW` sees the flags),
+    every twin leaves for the run and none is made again
+    (`Hatch::TwinUnseenReads`); the rule stays until the host routes the
+    title's reads itself. A failed replay leaves the
     twins as they are. A start-up probe on host
     memory decides whether the device opens a heap over write-watched
     memory and the watch and copy behave; without it no twin is made and
@@ -6404,13 +6407,15 @@ compute, and drawn from what the waves exported.
     tested. The Windows write-watch tests (`crates/api/tests/write_watch.rs`:
     a write listed, the reset flag, a buffered and an unbuffered file read
     into a watched page, W7's overlapped unbuffered read pending at a
-    reset, a section view refused, an unwatched reserve refused),
+    reset and missed by the watch, a section view refused, an unwatched
+    reserve refused),
     `anaconda-watch`'s own and the WARP tests
     (`crates/d3d12/tests/twins.rs`) are compiled only. Not run on Windows,
     on hardware or in the game; nothing measured.
     What a run must show: the write-watch tests passing, the file reads
-    and W7 above all, as the title's `ReadFile` writes title memory from
-    the kernel; the WARP tests, which print a `skipped:` line when the
+    above all, as the title's `ReadFile` writes title memory from the
+    kernel (W7 failed as first written on the Windows CI runner, the OS
+    listing none of a pending read's pages, and now pins that miss); the WARP tests, which print a `skipped:` line when the
     device refuses a heap over write-watched memory; on real hardware the `[graphics] VRAM twins:`
     line; the three kept-in-RAM counts and their bytes, to see how much of
     the draw-read memory the slice reaches; bytes copied in per frame
