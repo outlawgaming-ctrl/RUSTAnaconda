@@ -1,6 +1,7 @@
 //! Upload homes: title GPU memory whose only home is card memory the CPU
-//! writes through a GPU upload heap's mapped pointer (docs/design.md §2.1,
-//! §2.5; docs/shader-draw-form.md §12.4 step 67.6). Which requests get one
+//! writes through a mapped pointer, a GPU upload heap's or the vendor's
+//! CPU-visible video memory's (docs/design.md §2.1, §2.5;
+//! docs/shader-draw-form.md §12.4 steps 67.6, 67.14). Which requests get one
 //! and what a free does is [`anaconda_memory::homes`]; the heap and its
 //! buffer are [`TitleMemory::upload`]; [`super::title_memory::TitleHeaps`]
 //! holds them as regions born open.
@@ -15,6 +16,9 @@ use super::blit::{buffer_desc, committed};
 use super::context::GpuContext;
 use super::tiles::{read_back, run_once};
 use super::title_memory::{in_working_set, readable, TitleMemory};
+use crate::card_memory::{landed, CardMemory, CardPath};
+use crate::nvapi::{self, Vidmem};
+use anaconda_measure::memory::{size_text, BYTES_PER_MIB};
 use anaconda_memory::homes::HOME_ALIGNMENT;
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, GENERIC_READ, HANDLE};
@@ -29,6 +33,8 @@ use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 const PROBE_BYTES: u64 = HOME_ALIGNMENT;
 /// Half of it: the CPU writes the first half, the GPU the second.
 const HALF: usize = (PROBE_BYTES / 2) as usize;
+/// The heap P6 makes to see the vendor's free CPU-visible bytes fall.
+const LANDING_BYTES: u64 = 16 * BYTES_PER_MIB;
 /// The bytes the probe reads from a file straight into the home: one
 /// sector-aligned run, as an unbuffered read needs.
 const FILE_BYTES: usize = 4096;
@@ -62,29 +68,41 @@ unsafe fn cpu_bytes(home: &TitleMemory, offset: usize, len: usize) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(at as *const u8, len) }.to_vec()
 }
 
-/// Whether the device's GPU upload heaps can be title homes, step by step:
-/// P1 a home is made, its buffer with unordered access, at a 64
-/// KiB-aligned address in the mapping, and the GPU reads it zeroed; P2
-/// what the CPU writes is what a GPU copy reads, and what the GPU writes
-/// is what the CPU reads; P3 the same again after those lists ran; P4 the
-/// OS says every mapped page is committed and readable, as the host's
-/// guards ask; P5 an unbuffered overlapped `ReadFile` into the pointer, as
-/// the title's own file reads may be, gives the GPU the file's bytes. Why
-/// not, naming the step, when one fails. Run once before the title starts.
-pub fn probe(gpu: &GpuContext) -> Result<(), String> {
-    if !gpu.gpu_upload_heaps() {
-        return Err("the device makes no GPU upload heaps".into());
-    }
+/// Whether the device's card memory the CPU writes, `card`, can be title
+/// homes, step by step: P1 a home is made at a 64 KiB-aligned address in
+/// the mapping, and the GPU reads it zeroed; P2 what the CPU writes is what
+/// a GPU copy reads, and in a GPU upload heap what the GPU writes is what
+/// the CPU reads; P3 the same again after those lists ran; P4 the OS says
+/// every mapped page is committed and readable, as the host's guards ask;
+/// P5 an unbuffered overlapped `ReadFile` into the pointer, as the title's
+/// own file reads may be, gives the GPU the file's bytes; P6, in the
+/// vendor's memory only, a heap takes the driver's free CPU-visible bytes,
+/// so it is not system memory under the name (step 67.14). The path, or
+/// why not, naming the step, when one fails. Run once before the title
+/// starts.
+pub fn probe(gpu: &GpuContext, card: &CardMemory) -> Result<CardPath, String> {
+    let path = match card {
+        CardMemory::None(why) => return Err(why.clone()),
+        card => card
+            .path()
+            .expect("a card memory other than none has a path"),
+    };
     let device = gpu.device();
-    let home = TitleMemory::upload(device, PROBE_BYTES).map_err(|e| format!("P1: {e}"))?;
-    let between = committed(
-        device,
-        D3D12_HEAP_TYPE_DEFAULT,
-        &buffer_desc(HALF as u64),
-        D3D12_RESOURCE_STATE_COMMON,
-        None,
-    )
-    .map_err(|e| format!("P2: {e}"))?;
+    let home = TitleMemory::upload(device, path, PROBE_BYTES).map_err(|e| format!("P1: {e}"))?;
+    // Only a GPU upload heap takes the GPU's write, through this buffer.
+    let between = match path {
+        CardPath::GpuUpload => Some(
+            committed(
+                device,
+                D3D12_HEAP_TYPE_DEFAULT,
+                &buffer_desc(HALF as u64),
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+            )
+            .map_err(|e| format!("P2: {e}"))?,
+        ),
+        CardPath::VendorVidmem => None,
+    };
     let checked = (|| {
         let offset = buffer_offset(&home);
         let zeroed = read_back(gpu, home.buffer(), offset, PROBE_BYTES as usize)?;
@@ -107,17 +125,14 @@ pub fn probe(gpu: &GpuContext) -> Result<(), String> {
                     "{step}: the GPU reads other bytes than the CPU wrote"
                 ));
             }
+            let Some(between) = &between else {
+                continue;
+            };
             // SAFETY: both buffers live past the wait; on a failure they
             // are leaked below.
             run_once(gpu, |list| unsafe {
-                list.CopyBufferRegion(&between, 0, home.buffer(), offset, HALF as u64);
-                list.CopyBufferRegion(
-                    home.buffer(),
-                    offset + HALF as u64,
-                    &between,
-                    0,
-                    HALF as u64,
-                );
+                list.CopyBufferRegion(between, 0, home.buffer(), offset, HALF as u64);
+                list.CopyBufferRegion(home.buffer(), offset + HALF as u64, between, 0, HALF as u64);
             })?;
             // SAFETY: the home is 64 KiB; the list that wrote it has run.
             let written = unsafe { cpu_bytes(&home, HALF, HALF) };
@@ -147,13 +162,63 @@ pub fn probe(gpu: &GpuContext) -> Result<(), String> {
                 "does not answer for"
             }
         );
-        file_read(gpu, &home).map_err(|e| format!("P5: {e}"))
+        file_read(gpu, &home).map_err(|e| format!("P5: {e}"))?;
+        if path == CardPath::VendorVidmem {
+            landing(gpu).map_err(|e| format!("P6: {e}"))?;
+        }
+        Ok(path)
     })();
     if checked.is_err() {
         // A list may still be queued over them: nothing is freed under it.
         std::mem::forget((home, between));
     }
     checked
+}
+
+/// P6: whether a heap in the vendor's memory takes its free CPU-visible
+/// bytes, said in one line with the OS's local and non-local usage before
+/// and after as evidence of where it went.
+/// shortcut: checked once at start on one heap, not per heap (a small heap
+/// may be carved from a block the driver took already, so a per-heap check
+/// would lie); upgrade to a periodic check of free bytes against bytes made
+/// if a run's RAM does not fall.
+fn landing(gpu: &GpuContext) -> Result<(), String> {
+    let nvapi = nvapi::loaded()?;
+    let device = gpu.device();
+    let usage = || gpu.adapter().video_memory();
+    let (before, usage_before) = (nvapi.vidmem(device)?, usage());
+    let heap = TitleMemory::upload(device, CardPath::VendorVidmem, LANDING_BYTES)?;
+    let (after, usage_after) = (nvapi.vidmem(device)?, usage());
+    drop(heap);
+    let mib = |v: Vidmem| v.free / BYTES_PER_MIB;
+    let grew = |before: u64, after: u64| match after.checked_sub(before) {
+        Some(more) => format!("+{}", size_text(more)),
+        None => format!("-{}", size_text(before - after)),
+    };
+    let usage_change = match (usage_before, usage_after) {
+        (Some(b), Some(a)) => format!(
+            "local usage {}, non-local usage {}",
+            grew(b.local.usage, a.local.usage),
+            grew(b.non_local.usage, a.non_local.usage)
+        ),
+        _ => "the OS's usage not read".to_string(),
+    };
+    eprintln!(
+        "[graphics] upload homes: P6: a {} heap: CPU-visible video memory free {} -> {} MiB; {}",
+        size_text(LANDING_BYTES),
+        mib(before),
+        mib(after),
+        usage_change
+    );
+    if !landed(before.free, after.free, LANDING_BYTES) {
+        return Err(format!(
+            "a CPU-visible heap did not take CPU-visible video memory (free {} -> {} MiB): \
+             the driver placed it in system memory",
+            mib(before),
+            mib(after)
+        ));
+    }
+    Ok(())
 }
 
 /// P5: synthetic bytes written to a temporary file, read back unbuffered
@@ -213,10 +278,14 @@ fn read_unbuffered(path: &std::path::Path, home: &TitleMemory) -> Result<(), Str
 }
 
 /// The probe's finding as one `[graphics]` line.
-pub fn probe_line(found: &Result<(), String>) -> String {
+pub fn probe_line(found: &Result<CardPath, String>) -> String {
     match found {
-        Ok(()) => "upload homes: on: write-combined title memory the host places is homed in \
-                   GPU upload heaps"
+        Ok(CardPath::GpuUpload) => "upload homes: on: write-combined title memory the host \
+                                   places is homed in GPU upload heaps"
+            .to_string(),
+        Ok(CardPath::VendorVidmem) => "upload homes: on: write-combined title memory the host \
+                                      places is homed in NVIDIA CPU-visible video memory; \
+                                      draws read a home, no dispatch writes one"
             .to_string(),
         Err(why) => format!("upload homes: off for the run: {why}"),
     }
@@ -228,7 +297,19 @@ mod tests {
 
     #[test]
     fn the_probe_line_says_on_or_why_off() {
-        assert!(probe_line(&Ok(())).starts_with("upload homes: on: "));
+        let gpu_upload = probe_line(&Ok(CardPath::GpuUpload));
+        assert!(
+            gpu_upload.ends_with("homed in GPU upload heaps"),
+            "{gpu_upload}"
+        );
+        let vendor = probe_line(&Ok(CardPath::VendorVidmem));
+        assert!(
+            vendor.ends_with(
+                "homed in NVIDIA CPU-visible video memory; draws read a home, no dispatch \
+                 writes one"
+            ),
+            "{vendor}"
+        );
         assert_eq!(
             probe_line(&Err("P2: no".into())),
             "upload homes: off for the run: P2: no"

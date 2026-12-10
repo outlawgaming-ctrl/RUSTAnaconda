@@ -603,8 +603,9 @@ pub enum Hatch {
     /// fetched (`tools/agility-sdk/fetch.py`).
     InboxRuntime,
     /// A title commit an upload home was wanted for (§12.4 step 67.6) kept
-    /// system RAM because the device makes no GPU upload heaps or the
-    /// start-up probe failed. Counted once per commit. Removed with
+    /// system RAM because the device has no card memory the CPU writes
+    /// (no GPU upload heaps, nor the vendor's CPU-visible video memory,
+    /// step 67.14) or the start-up probe failed. Counted once per commit. Removed with
     /// `ANACONDA_UPLOAD_HOMES` in design step 9.
     UploadHomeNotAvailable,
     /// A title commit an upload home was wanted for kept system RAM: past
@@ -685,7 +686,7 @@ pub enum Hatch {
     /// with the bound.
     ComputeCompileDeferred,
     /// `ANACONDA_POOL_VRAM` is on and the pool cannot be kept in card
-    /// memory: the device makes no GPU upload heaps, the adapter is
+    /// memory: the device has no card memory the CPU writes, the adapter is
     /// integrated, heaps open at commit, or the write-fault handler did not
     /// install (docs/shader-draw-form.md §12.4 step 67.11). Every pool view
     /// keeps the per-view path in system RAM. Counted once per run.
@@ -726,13 +727,20 @@ pub enum Hatch {
     /// one loud line (§12.4 step 67.12). Counted once per run. Expected 0.
     /// Removed with residency in design step 9.
     PoolTrimUnlocked,
+    /// The run's card memory the CPU writes is the vendor's CPU-visible
+    /// video memory in upload-type heaps (docs/shader-draw-form.md §12.4
+    /// step 67.14): a home there takes no GPU write, so a dispatch into one
+    /// is refused (said once per program). Counted once per run. Removed
+    /// when the OS offers GPU upload heaps on every supported system, or
+    /// homes written by dispatches are routed elsewhere.
+    CardMemoryReadOnly,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 99] = [
+    pub const ALL: [Hatch; 100] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -832,6 +840,7 @@ impl Hatch {
         Hatch::PoolReadRefused,
         Hatch::PoolTrimRefused,
         Hatch::PoolTrimUnlocked,
+        Hatch::CardMemoryReadOnly,
     ];
 
     /// The hatch's position in [`Self::ALL`].

@@ -21,7 +21,9 @@ use super::pool::{self as pool_vram, PoolMaker, PoolTwin, Trimmer};
 use super::replay::{Replayer, Resolve};
 use super::resolve::{region_dwords, DrawResolver};
 use super::twins::{self, Copier, CopyIn, MadeTwin};
+use crate::card_memory::CardPath;
 use crate::completions::PAGE_BYTES;
+use crate::nvapi;
 use crate::open_slot::{opened_meanwhile, release_wait, Claim, OpenSlot, ReleaseWait};
 use crate::options::Opening;
 use anaconda_measure::memory::TITLE_HEAPS_OPENED;
@@ -56,8 +58,10 @@ use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12Device, ID3D12Device3, ID3D12Heap, ID3D12Resource, D3D12_HEAP_DESC,
     D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_GPU_UPLOAD,
-    D3D12_RANGE, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
+    D3D12_HEAP_TYPE_UPLOAD, D3D12_RANGE, D3D12_RESOURCE_FLAGS,
+    D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATE_COMMON,
+    D3D12_RESOURCE_STATE_GENERIC_READ,
 };
 use windows::Win32::System::Memory::{
     VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS,
@@ -117,6 +121,11 @@ const WRITABLE_FLAGS: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAGS(
 /// [`WRITABLE_FLAGS`]: draws still read it.
 const READ_ONLY_FLAGS: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
 
+/// Why a home in the vendor's CPU-visible video memory takes no dispatch's
+/// write (step 67.14).
+const VIDMEM_WRITES_REFUSED: &str =
+    "a home in an upload-type heap (NVIDIA CPU-visible video memory) takes no GPU write";
+
 /// What `place` makes with [`WRITABLE_FLAGS`], or, when it refuses them,
 /// with [`READ_ONLY_FLAGS`] and why the first was refused: a driver that
 /// takes no unordered access on an opened heap then loses only the
@@ -143,28 +152,21 @@ fn place_buffer(
     heap: &ID3D12Heap,
     size: u64,
     flags: D3D12_RESOURCE_FLAGS,
+    state: D3D12_RESOURCE_STATES,
     over: &str,
 ) -> Result<ID3D12Resource, String> {
     let mut desc = buffer_desc(size);
     desc.Flags = flags;
     let mut buffer: Option<ID3D12Resource> = None;
     // SAFETY: the heap and the descriptor outlive the call.
-    unsafe {
-        device.CreatePlacedResource(
-            heap,
-            0,
-            &desc,
-            D3D12_RESOURCE_STATE_COMMON,
-            None,
-            &mut buffer,
-        )
-    }
-    .map_err(|e| {
-        format!(
-            "cannot place a {size:#x}-byte buffer with flags {:#x} over {over}: {e}",
-            flags.0
-        )
-    })?;
+    unsafe { device.CreatePlacedResource(heap, 0, &desc, state, None, &mut buffer) }.map_err(
+        |e| {
+            format!(
+                "cannot place a {size:#x}-byte buffer with flags {:#x} over {over}: {e}",
+                flags.0
+            )
+        },
+    )?;
     buffer.ok_or_else(|| "CreatePlacedResource gave no resource".to_string())
 }
 
@@ -193,6 +195,7 @@ impl TitleMemory {
                 &heap,
                 size,
                 flags,
+                D3D12_RESOURCE_STATE_COMMON,
                 &format!("the memory at {address:p}"),
             )
         })?;
@@ -206,32 +209,40 @@ impl TitleMemory {
         })
     }
 
-    /// A zeroed GPU upload heap holding a home of `len` bytes, card memory
-    /// the CPU writes at [`Self::home`] (docs/shader-draw-form.md §12.4
-    /// step 67.6), with one buffer across it that takes unordered access,
-    /// so a dispatch writes it as it writes title RAM opened in place. The
-    /// home is aligned as `VirtualAlloc` aligns an allocation, which the
-    /// title may assume: where the device maps the heap off that grain,
-    /// the heap is made again [`padded`] and the home starts at the first
-    /// aligned address in it, so [`Self::size`] is the card bytes held.
-    /// Refused when a heap, its buffer or its map is.
-    pub fn upload(device: &ID3D12Device, len: u64) -> Result<TitleMemory, String> {
-        TitleMemory::upload_on(device, len, false)
+    /// A zeroed heap of card memory the CPU writes, made on `path`,
+    /// holding a home of `len` bytes at [`Self::home`]
+    /// (docs/shader-draw-form.md §12.4 steps 67.6, 67.14), with one buffer
+    /// across it. In a GPU upload heap the buffer takes unordered access,
+    /// so a dispatch writes it as it writes title RAM opened in place; in
+    /// the vendor's CPU-visible video memory, an upload-type heap, it is
+    /// read only ([`Self::writes_refused`]). The home is aligned as
+    /// `VirtualAlloc` aligns an allocation, which the title may assume:
+    /// where the device maps the heap off that grain, the heap is made
+    /// again [`padded`] and the home starts at the first aligned address in
+    /// it, so [`Self::size`] is the card bytes held. Refused when a heap,
+    /// its buffer or its map is.
+    pub fn upload(device: &ID3D12Device, path: CardPath, len: u64) -> Result<TitleMemory, String> {
+        TitleMemory::upload_on(device, path, len, false)
     }
 
     /// [`Self::upload`], made [`padded`] at once when `skews`: the device
     /// already mapped an upload heap off the grain, so an exact heap would
     /// most likely be made, mapped and dropped for nothing.
-    fn upload_on(device: &ID3D12Device, len: u64, skews: bool) -> Result<TitleMemory, String> {
+    fn upload_on(
+        device: &ID3D12Device,
+        path: CardPath,
+        len: u64,
+        skews: bool,
+    ) -> Result<TitleMemory, String> {
         if !skews {
-            let exact = TitleMemory::upload_heap(device, len)?;
+            let exact = TitleMemory::upload_heap(device, path, len)?;
             if exact.mapped.is_some_and(|m| aligned(m.at)) {
                 return Ok(exact);
             }
         }
         let padded_len =
             padded(len).ok_or_else(|| format!("a {len:#x}-byte upload home cannot be padded"))?;
-        let memory = TitleMemory::upload_heap(device, padded_len)?;
+        let memory = TitleMemory::upload_heap(device, path, padded_len)?;
         let mapped = memory.mapped.expect("an upload heap is mapped").at;
         let home = home_in(mapped, padded_len, len).ok_or_else(|| {
             format!(
@@ -244,13 +255,17 @@ impl TitleMemory {
         })
     }
 
-    /// A zeroed GPU upload heap of `len` bytes with a buffer across it,
+    /// A zeroed heap of `len` bytes on `path` with a buffer across it,
     /// mapped; its home is the mapped address, aligned or not.
-    fn upload_heap(device: &ID3D12Device, len: u64) -> Result<TitleMemory, String> {
+    fn upload_heap(device: &ID3D12Device, path: CardPath, len: u64) -> Result<TitleMemory, String> {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: len,
             Properties: D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                Type: match path {
+                    CardPath::GpuUpload => D3D12_HEAP_TYPE_GPU_UPLOAD,
+                    // The vendor's flag acts on upload-type heaps only.
+                    CardPath::VendorVidmem => D3D12_HEAP_TYPE_UPLOAD,
+                },
                 ..Default::default()
             },
             Alignment: 0,
@@ -258,34 +273,53 @@ impl TitleMemory {
             // to read zero. No shared flag: an upload heap refuses them.
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
         };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: `desc` and the out pointer outlive the call.
-        unsafe { device.CreateHeap(&desc, &mut heap) }
-            .map_err(|e| format!("cannot make a {len:#x}-byte GPU upload heap: {e}"))?;
-        let heap = heap.ok_or_else(|| "CreateHeap gave no heap".to_string())?;
-        let buffer = place_buffer(
-            device,
-            &heap,
-            len,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            "a GPU upload heap",
-        )?;
+        let (heap, flags, state, writes_refused, over) = match path {
+            CardPath::GpuUpload => {
+                let mut heap: Option<ID3D12Heap> = None;
+                // SAFETY: `desc` and the out pointer outlive the call.
+                unsafe { device.CreateHeap(&desc, &mut heap) }
+                    .map_err(|e| format!("cannot make a {len:#x}-byte GPU upload heap: {e}"))?;
+                let heap = heap.ok_or_else(|| "CreateHeap gave no heap".to_string())?;
+                (
+                    heap,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    "a GPU upload heap",
+                )
+            }
+            // D3D12 keeps a buffer in an upload-type heap in GENERIC_READ,
+            // without unordered access: the GPU never writes it.
+            CardPath::VendorVidmem => (
+                nvapi::loaded()
+                    .map_err(String::from)
+                    .and_then(|n| n.upload_heap(device, &desc))
+                    .map_err(|e| {
+                        format!("cannot make a {len:#x}-byte CPU-visible video memory heap: {e}")
+                    })?,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                Some(Arc::from(VIDMEM_WRITES_REFUSED)),
+                "a CPU-visible video memory heap",
+            ),
+        };
+        let buffer = place_buffer(device, &heap, len, flags, state, over)?;
         let mut mapped = std::ptr::null_mut();
         // SAFETY: a live buffer, mapped for its life; the empty read range
         // says the CPU reads nothing now.
         unsafe { buffer.Map(0, Some(&D3D12_RANGE::default()), Some(&mut mapped)) }
-            .map_err(|e| format!("cannot map a {len:#x}-byte GPU upload buffer: {e}"))?;
+            .map_err(|e| format!("cannot map a {len:#x}-byte buffer over {over}: {e}"))?;
         let mapped = mapped as u64;
         if mapped == 0 {
             return Err(format!(
-                "a {len:#x}-byte GPU upload buffer is mapped at null"
+                "a {len:#x}-byte buffer over {over} is mapped at null"
             ));
         }
         Ok(TitleMemory {
             heap,
             buffer,
             size: len,
-            writes_refused: None,
+            writes_refused,
             _opened: None,
             mapped: Some(UploadMap {
                 at: mapped,
@@ -421,9 +455,10 @@ pub struct TitleHeaps {
 struct Homes {
     /// The running totals, shared with the held regions.
     counts: Arc<HomeCounts>,
-    /// Whether the device makes them and the start-up probe passed: when
-    /// not, each wanted home is counted and kept in system RAM.
-    available: bool,
+    /// How the device makes them, where it can and the start-up probe
+    /// passed: when `None`, each wanted home is counted and kept in system
+    /// RAM.
+    card: Option<CardPath>,
     /// The adapter whose card budget a home must fit.
     adapter: Option<Adapter>,
     /// A card budget to use in place of the OS's, for tests.
@@ -1423,18 +1458,22 @@ impl TitleHeaps {
     }
 
     /// These heaps, homing the commits the title asks
-    /// [`GpuMemory::allocate`] for in GPU upload heaps judged against
-    /// `adapter`'s card budget (`ANACONDA_UPLOAD_HOMES`,
-    /// docs/shader-draw-form.md §12.4 step 67.6); when not `available`
-    /// (no upload heaps, or the probe failed) each is counted and kept in
-    /// system RAM.
-    pub fn with_upload_homes(mut self, available: bool, adapter: Option<Adapter>) -> TitleHeaps {
+    /// [`GpuMemory::allocate`] for in card memory the CPU writes, made on
+    /// `card`, judged against `adapter`'s card budget
+    /// (`ANACONDA_UPLOAD_HOMES`, docs/shader-draw-form.md §12.4 steps 67.6,
+    /// 67.14); with no `card` (none on the device, or the probe failed)
+    /// each is counted and kept in system RAM.
+    pub fn with_upload_homes(
+        mut self,
+        card: Option<CardPath>,
+        adapter: Option<Adapter>,
+    ) -> TitleHeaps {
         let counts = Arc::new(HomeCounts::default());
         self.held.lock().unwrap().homes = Some(counts.clone());
         self.held.homes_on.store(true, Ordering::Relaxed);
         self.homes = Some(Homes {
             counts,
-            available,
+            card,
             adapter,
             budget: None,
             skews: AtomicBool::new(false),
@@ -1445,9 +1484,10 @@ impl TitleHeaps {
     /// These heaps, keeping the title's physical pool in card memory by
     /// chunk when `on` (`ANACONDA_POOL_VRAM`, docs/shader-draw-form.md
     /// §12.4 steps 67.10, 67.11): its views are keyed by chunk and counted,
-    /// and a chunk the GPU reads gets a twin in a GPU upload heap judged
-    /// against `adapter`'s card budget and the one cap, its pages watched
-    /// by page protection. Where the device makes no `upload_heaps`, heaps
+    /// and a chunk the GPU reads gets a twin in card memory the CPU writes,
+    /// made on `card` (step 67.14), judged against `adapter`'s card budget
+    /// and the one cap, its pages watched by page protection. With no
+    /// `card`, heaps
     /// open at commit, or another heaps hold the pool's watch, the views
     /// are only keyed and each keeps its own heap, counted once
     /// (`Hatch::PoolVramUnavailable`). Asked after the twins, the homes and
@@ -1455,7 +1495,7 @@ impl TitleHeaps {
     pub fn with_pool_vram(
         mut self,
         on: bool,
-        upload_heaps: bool,
+        card: Option<CardPath>,
         adapter: Option<Adapter>,
     ) -> TitleHeaps {
         if !on {
@@ -1464,22 +1504,22 @@ impl TitleHeaps {
         let keys = Pool::default();
         let counts = keys.counts().clone();
         self.pool = Some(counts.clone());
-        let why_not = if !upload_heaps {
-            Some("the device makes no GPU upload heaps".to_string())
-        } else if self.opening == Opening::AtCommit {
-            Some("heaps open over title memory at commit".to_string())
-        } else {
-            pool_vram::claim().err()
+        let card = match card {
+            None => Err("the device has no card memory the CPU writes".to_string()),
+            Some(_) if self.opening == Opening::AtCommit => {
+                Err("heaps open over title memory at commit".to_string())
+            }
+            Some(card) => pool_vram::claim().map(|()| card),
         };
-        let twins = match why_not {
-            Some(why) => {
+        let twins = match card {
+            Err(why) => {
                 eprintln!(
                     "[graphics] pool in VRAM: {why}; every pool view keeps its own heap in system RAM"
                 );
                 counts.kept(PoolKept::Unavailable);
                 None
             }
-            None => {
+            Ok(card) => {
                 self.pool_on = true;
                 match Trimmer::start(counts.clone()) {
                     Ok(trimmer) => self.pool_trim = Some(trimmer),
@@ -1497,6 +1537,7 @@ impl TitleHeaps {
                     off: None,
                     maker: Arc::new(PoolMaker {
                         device: self.device.clone(),
+                        card,
                         adapter,
                         cap: self.vram_cap,
                         making: self.making.clone(),
@@ -1595,9 +1636,9 @@ impl TitleHeaps {
         let _making = self.making.lock().unwrap_or_else(PoisonError::into_inner);
         let rounded_len = rounded(len).ok_or(HomeKept::Spilled);
         let made = rounded_len.and_then(|len| {
-            if !homes.available {
+            let Some(card) = homes.card else {
                 return Err(HomeKept::NotAvailable);
-            }
+            };
             let budget = match homes.budget {
                 Some(bytes) => Some((bytes, 0)),
                 None => homes
@@ -1610,12 +1651,14 @@ impl TitleHeaps {
                 budget.is_some_and(|(budget, usage)| fits(budget, usage, bytes, 0))
                     && within_cap(self.vram_cap, self.card_bytes(), bytes, 0)
             };
-            if !fitted(len) {
+            // The vendor's free bytes are asked before the heap only: once
+            // made, they no longer count it.
+            if !fitted(len) || !card.has_room(&self.device, len) {
                 return Err(HomeKept::Spilled);
             }
             let started = Instant::now();
             let skews = homes.skews.load(Ordering::Relaxed);
-            let memory = TitleMemory::upload_on(&self.device, len, skews).map_err(|why| {
+            let memory = TitleMemory::upload_on(&self.device, card, len, skews).map_err(|why| {
                 eprintln!("[graphics] upload homes: {why}; the commit stays in system RAM");
                 HomeKept::Spilled
             })?;

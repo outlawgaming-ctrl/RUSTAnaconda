@@ -30,12 +30,14 @@
 //! built and unit tested on every platform. The D3D12 code builds on
 //! Windows only; its tests run on WARP, headless.
 
+pub mod card_memory;
 pub mod compile_queue;
 pub mod completions;
 pub mod device_memory;
 pub mod fence_event;
 pub mod fence_ring;
 pub mod host_heap;
+pub mod nvapi;
 pub mod open_slot;
 pub mod options;
 pub mod placement;
@@ -132,6 +134,7 @@ mod tests {
             vram_cap_bytes: 0,
             upload_homes: false,
             pool_vram: false,
+            nvapi_cpu_vidmem: true,
         }
     }
 

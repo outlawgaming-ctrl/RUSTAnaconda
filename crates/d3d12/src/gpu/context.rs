@@ -3,7 +3,9 @@
 //! one.
 
 use super::queue::Queue;
+use crate::card_memory::{choose, CardMemory};
 use crate::device_memory::{DeviceMemory, UploadHeaps};
+use crate::nvapi;
 use crate::removal::{
     breadcrumb_lines, cut_walk_line, page_fault_lines, Allocation, Breadcrumbs, Removal,
     BREADCRUMB_RING, DRED_NODES_WALKED,
@@ -628,6 +630,17 @@ impl GpuContext {
     /// writes through a mapped pointer (design §2.1, step 67.0).
     pub fn gpu_upload_heaps(&self) -> bool {
         self.memory.upload_heaps == UploadHeaps::Supported
+    }
+
+    /// Which card memory the CPU can write on this device
+    /// (docs/shader-draw-form.md §12.4 step 67.14). Loads the vendor's
+    /// library only where the device makes no GPU upload heaps and
+    /// `vendor_on` (`ANACONDA_NVAPI_CPU_VIDMEM`); a device of another
+    /// vendor is refused by its query.
+    pub fn card_memory(&self, vendor_on: bool) -> CardMemory {
+        choose(self.memory.upload_heaps, vendor_on, || {
+            nvapi::loaded()?.vidmem(&self.device)
+        })
     }
 
     /// What the device said about its memory when it was made: its budget

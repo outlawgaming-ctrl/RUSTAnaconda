@@ -4,8 +4,8 @@
 //! here would be the device of every other WARP test running beside it.
 //! What it pins: the title's threads may still write a home after a
 //! removal, so the mapped pointer must stay usable while the home is held,
-//! and a release then still answers. Skipped, with a line, without GPU
-//! upload heaps.
+//! and a release then still answers. Skipped, with a line, without card
+//! memory the CPU writes.
 
 #![cfg(windows)]
 
@@ -27,12 +27,13 @@ fn warp() -> Result<GpuContext, String> {
 #[test]
 fn r1_a_home_stays_usable_after_its_device_is_removed() {
     let gpu = require_gpu!(warp());
-    if !gpu.gpu_upload_heaps() {
-        eprintln!("skipped: r1: the device makes no GPU upload heaps");
+    let card = gpu.card_memory(true);
+    if card.path().is_none() {
+        eprintln!("skipped: r1: no card memory the CPU writes: {card}");
         return;
     }
     let heaps = TitleHeaps::with_opening(gpu.device().clone(), Opening::FirstUse)
-        .with_upload_homes(true, Some(gpu.adapter().clone()))
+        .with_upload_homes(card.path(), Some(gpu.adapter().clone()))
         .with_home_budget(ROOMY_BUDGET);
     let at = heaps.allocate(HOME_ALIGNMENT).unwrap().unwrap();
     let Ok(device) = gpu.device().cast::<ID3D12Device5>() else {

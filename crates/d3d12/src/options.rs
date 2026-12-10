@@ -68,6 +68,10 @@ pub const UPLOAD_HOMES_SWITCH: &str = "ANACONDA_UPLOAD_HOMES";
 /// Switch keeping the title's physical pool in card memory by chunk
 /// (docs/shader-draw-form.md §12.4 step 67.10).
 pub const POOL_VRAM_SWITCH: &str = "ANACONDA_POOL_VRAM";
+/// Switch letting the homes and the pool's twins use the vendor's
+/// CPU-visible video memory where the device makes no GPU upload heaps
+/// (docs/shader-draw-form.md §12.4 step 67.14).
+pub const NVAPI_CPU_VIDMEM_SWITCH: &str = "ANACONDA_NVAPI_CPU_VIDMEM";
 /// Bytes in one MiB, for [`VRAM_MIB_SWITCH`].
 const BYTES_PER_MIB: u64 = 1 << 20;
 
@@ -219,6 +223,10 @@ pub struct Options {
     /// from [`POOL_VRAM_SWITCH`] (docs/shader-draw-form.md §12.4 step
     /// 67.10): in that step its views are only keyed and counted.
     pub pool_vram: bool,
+    /// Whether the vendor's CPU-visible video memory may stand in for GPU
+    /// upload heaps, from [`NVAPI_CPU_VIDMEM_SWITCH`]
+    /// (docs/shader-draw-form.md §12.4 step 67.14).
+    pub nvapi_cpu_vidmem: bool,
 }
 
 impl Options {
@@ -259,6 +267,7 @@ impl Options {
                 .saturating_mul(BYTES_PER_MIB),
             upload_homes: switches.flag(UPLOAD_HOMES_SWITCH),
             pool_vram: switches.flag(POOL_VRAM_SWITCH),
+            nvapi_cpu_vidmem: switches.flag(NVAPI_CPU_VIDMEM_SWITCH),
         })
     }
 }
@@ -359,6 +368,7 @@ mod tests {
                 vram_cap_bytes: 10240 * BYTES_PER_MIB,
                 upload_homes: false,
                 pool_vram: false,
+                nvapi_cpu_vidmem: true,
             })
         );
     }
@@ -389,6 +399,7 @@ mod tests {
             (VRAM_MIB_SWITCH, "6144"),
             (UPLOAD_HOMES_SWITCH, "1"),
             (POOL_VRAM_SWITCH, "1"),
+            (NVAPI_CPU_VIDMEM_SWITCH, "0"),
         ]);
         assert_eq!(
             Options::from_switches(&s),
@@ -416,6 +427,7 @@ mod tests {
                 vram_cap_bytes: 6144 * BYTES_PER_MIB,
                 upload_homes: true,
                 pool_vram: true,
+                nvapi_cpu_vidmem: false,
             })
         );
     }

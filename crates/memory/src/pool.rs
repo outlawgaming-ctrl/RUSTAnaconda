@@ -273,7 +273,7 @@ enum Joined {
 /// host's execute counts (`anaconda_api`'s table).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PoolKept {
-    /// The switch is on and the path cannot run: no GPU upload heaps, an
+    /// The switch is on and the path cannot run: no card memory the CPU writes, an
     /// integrated adapter, heaps opened at commit, or no fault handler.
     /// Once a run (`Hatch::PoolVramUnavailable`).
     Unavailable,
