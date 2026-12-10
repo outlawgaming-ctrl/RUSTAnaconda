@@ -14,7 +14,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Bytes in a KiB and a MiB, for [`size_text`].
 pub const BYTES_PER_KIB: u64 = 1 << 10;
@@ -88,33 +88,96 @@ fn vm_rss(status: &str) -> Option<u64> {
 /// Resident memory (working set) of this process in bytes.
 #[cfg(windows)]
 pub fn host_rss() -> Option<u64> {
-    /// PROCESS_MEMORY_COUNTERS.
-    #[repr(C)]
-    #[derive(Default)]
-    struct Counters {
-        cb: u32,
-        page_fault_count: u32,
-        peak_working_set_size: usize,
-        working_set_size: usize,
-        quota_peak_paged_pool_usage: usize,
-        quota_paged_pool_usage: usize,
-        quota_peak_non_paged_pool_usage: usize,
-        quota_non_paged_pool_usage: usize,
-        pagefile_usage: usize,
-        peak_pagefile_usage: usize,
-    }
+    windows_counters().map(|(c, _)| c.working_set_size as u64)
+}
+
+/// `PROCESS_MEMORY_COUNTERS_EX2`, whose first fields are
+/// `PROCESS_MEMORY_COUNTERS`.
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct Counters {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+    private_usage: usize,
+    private_working_set_size: usize,
+    shared_commit_usage: u64,
+}
+
+/// This process's memory counters, and whether they are the whole
+/// `PROCESS_MEMORY_COUNTERS_EX2`: a system older than Windows 10 22H2 with
+/// the September 2023 update may refuse its size, and is then asked for the
+/// first `PROCESS_MEMORY_COUNTERS` fields alone, or may take it and leave the
+/// newer fields 0, which a running process's private working set never is.
+#[cfg(windows)]
+fn windows_counters() -> Option<(Counters, bool)> {
+    /// Bytes of `PROCESS_MEMORY_COUNTERS`: up to `private_usage`.
+    const BASIC: usize = std::mem::offset_of!(Counters, private_usage);
     // kernel32 exports K32GetProcessMemoryInfo, so no psapi link is needed.
     extern "system" {
         fn GetCurrentProcess() -> isize;
         fn K32GetProcessMemoryInfo(process: isize, counters: *mut Counters, cb: u32) -> i32;
     }
-    let mut c = Counters {
-        cb: std::mem::size_of::<Counters>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: c is a correctly sized PROCESS_MEMORY_COUNTERS with cb set.
-    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    (ok != 0).then_some(c.working_set_size as u64)
+    [std::mem::size_of::<Counters>(), BASIC]
+        .into_iter()
+        .find_map(|size| {
+            let mut c = Counters {
+                cb: size as u32,
+                ..Default::default()
+            };
+            // SAFETY: c is at least `size` bytes, its first `size` bytes the
+            // counters structure of that size, with cb set.
+            let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+            let whole = size != BASIC && c.private_working_set_size != 0;
+            (ok != 0).then_some((c, whole))
+        })
+}
+
+/// Resident memory split into what is the process's own and what is
+/// shared, such as the page-file sections that back the title's memory,
+/// and the commit of each: so title memory is told from the host's own
+/// (Rust heap, driver, compiler) on the `[measure] memory` line
+/// (docs/shader-draw-form.md §12.4 step 66).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResidentSplit {
+    /// Resident bytes only this process maps (`PrivateWorkingSetSize`).
+    pub private_resident: u64,
+    /// Resident bytes of shared memory: the working set less its private
+    /// part.
+    pub shared_resident: u64,
+    /// Private bytes committed: the commit charge (`PrivateUsage`).
+    pub private_commit: u64,
+    /// Shared bytes committed (`SharedCommitUsage`).
+    pub shared_commit: u64,
+}
+
+/// This process's [`ResidentSplit`], when the system says: Windows 10 22H2
+/// with the September 2023 update or later.
+#[cfg(windows)]
+pub fn host_resident_split() -> Option<ResidentSplit> {
+    let (c, whole) = windows_counters()?;
+    whole.then(|| ResidentSplit {
+        private_resident: c.private_working_set_size as u64,
+        shared_resident: (c
+            .working_set_size
+            .saturating_sub(c.private_working_set_size)) as u64,
+        private_commit: c.private_usage as u64,
+        shared_commit: c.shared_commit_usage,
+    })
+}
+
+/// Not read off Windows.
+#[cfg(not(windows))]
+pub fn host_resident_split() -> Option<ResidentSplit> {
+    None
 }
 
 /// Resident memory is not read on this system.
@@ -122,6 +185,54 @@ pub fn host_rss() -> Option<u64> {
 pub fn host_rss() -> Option<u64> {
     None
 }
+
+/// A count of live blocks and their bytes, kept with no lock where they are
+/// made and let go, for a [`Holder::Objects`] on the memory line.
+#[derive(Debug, Default)]
+pub struct LiveBytes {
+    count: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl LiveBytes {
+    /// None live.
+    pub const fn new() -> LiveBytes {
+        LiveBytes {
+            count: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+        }
+    }
+
+    /// One block of `bytes` made.
+    pub fn add(&self, bytes: u64) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// One block of `bytes` let go, which [`add`](Self::add) counted.
+    pub fn remove(&self, bytes: u64) {
+        let count = self.count.fetch_sub(1, Ordering::Relaxed);
+        let before = self.bytes.fetch_sub(bytes, Ordering::Relaxed);
+        debug_assert!(count >= 1 && before >= bytes, "a block let go twice");
+    }
+
+    /// The blocks live now and their bytes.
+    pub fn holder(&self) -> Holder {
+        Holder::Objects {
+            count: self.count.load(Ordering::Relaxed),
+            bytes: self.bytes.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Views the host mapped of the title's physical-page sections into its
+/// ranges (`XMemMapPhysicalPages`). A global, as the title's calls carry
+/// no host state (coding rule 16), as the section counts do.
+pub static TITLE_PAGE_VIEWS: LiveBytes = LiveBytes::new();
+
+/// Heaps the host GPU opened over title commits
+/// (`OpenExistingHeapFromAddress`), global for the same reason.
+pub static TITLE_HEAPS_OPENED: LiveBytes = LiveBytes::new();
 
 /// `bytes` in KiB below 1 MiB and in MiB to a tenth above, so a small heap
 /// and small growth still show.
@@ -373,5 +484,39 @@ mod tests {
             after + NOISE as u64 >= before + BLOCK as u64
         });
         assert!(clean);
+    }
+
+    #[test]
+    fn live_bytes_count_blocks() {
+        let live = LiveBytes::new();
+        live.add(4096);
+        live.add(8192);
+        live.remove(4096);
+        assert_eq!(
+            live.holder(),
+            Holder::Objects {
+                count: 1,
+                bytes: 8192
+            }
+        );
+        live.remove(8192);
+        assert_eq!(live.holder(), Holder::Objects { count: 0, bytes: 0 });
+    }
+
+    /// The split, where the system gives it, lies inside the working set.
+    #[cfg(windows)]
+    #[test]
+    fn the_resident_split_lies_inside_the_working_set() {
+        let Some(split) = host_resident_split() else {
+            return;
+        };
+        let resident = host_rss().unwrap();
+        // Read apart, so other tests' allocations meanwhile are allowed for.
+        const NOISE: u64 = 64 << 20;
+        assert!(split.private_resident <= resident + NOISE, "{split:?}");
+        assert!(
+            split.private_resident > 0 && split.private_commit > 0,
+            "{split:?}"
+        );
     }
 }

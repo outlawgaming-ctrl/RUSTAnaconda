@@ -89,6 +89,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "1: a test that needs ANACONDA_GAME_DIR fails instead of skipping when it is unset.",
     },
     Switch {
+        name: "ANACONDA_SHADER_CACHE_DIR",
+        kind: Kind::Setup,
+        default: Default::Text(""),
+        doc: "A folder where FXC and DXC compiles are kept by the SHA-256 of the compiler, entry, profile and HLSL, so each shader is compiled once across runs; CI keeps it between Windows jobs. Unset: no cache. Only successful compiles are kept; an unreadable file is a miss.",
+    },
+    Switch {
         name: "ANACONDA_WORK",
         kind: Kind::Setup,
         default: Default::Text(""),
@@ -311,6 +317,18 @@ pub const REGISTRY: &[Switch] = &[
         doc: "1 asks for the queue's page mappings (queue slot 31) as tile mappings of reserved buffers onto the pool's heap (docs/shader-draw-form.md §12.4 step 67.3): the tile probe runs once at start, each home on a device of its own made before the title's, and prints one [graphics] line (a home that removes its device is a driver reset on hardware, so turn it on only in runs agreed to in advance); until the tile path is built, each call is still served as views of the pool, counted Hatch::PageMappingNotTiled. 0 (the default) is the step 60b path, unchanged, and runs no probe. Default on in step 67.6; deleted with the views path's switch in design step 9.",
     },
     Switch {
+        name: "ANACONDA_VRAM_TWINS",
+        kind: Kind::Compare { delete_in_step: 9 },
+        default: Default::Flag(false),
+        doc: "1 keeps a card-memory twin of each write-watched title commit that only draws read (docs/shader-draw-form.md §12.4 step 67, stage 67.5; docs/design.md §2.2, §2.5): draws bind the twin, and before each execute the pages the CPU wrote since the last one, found by GetWriteWatch, are copied in on the GPU. Title reserves are made with MEM_WRITE_WATCH once a start-up probe passes; an integrated adapter makes no twin. A region the GPU writes, one the OS does not watch, or one over the VRAM budget keeps the in-place path, counted Hatch::TwinGpuWritten, Hatch::TwinNotWatched and Hatch::TwinSpilled; a failed copy-in, Hatch::TwinCopyFailed; a reserve refused with the flag is made without it, Hatch::TwinReserveUnwatched; once the title opens a file overlapped or unbuffered every twin leaves for the run, Hatch::TwinUnseenReads. 0 (the default): every region is opened in place in system RAM, to compare against. Default on and deleted at stage 67.6, in design step 9.",
+    },
+    Switch {
+        name: "ANACONDA_VRAM_MIB",
+        kind: Kind::Performance,
+        default: Default::Count(10240),
+        doc: "The most MiB of title memory the card-memory twins of ANACONDA_VRAM_TWINS may hold together (docs/shader-draw-form.md §12.4 step 67.5; docs/design.md §2.5), so a run can test a smaller card or leave room for other work. The card's own budget, less 1 GiB, still holds under any value. A region past it keeps the in-place path in system RAM, counted Hatch::TwinSpilled. 0 sets no cap but the card's budget. Frames are the same under any value.",
+    },
+    Switch {
         name: "ANACONDA_RELEASE_WAITS_FOR_GPU",
         kind: Kind::Compare { delete_in_step: 5 },
         default: Default::Flag(false),
@@ -332,7 +350,7 @@ pub const REGISTRY: &[Switch] = &[
         name: "ANACONDA_DRAW_TEXT_MIB",
         kind: Kind::Performance,
         default: Default::Count(512),
-        doc: "The most MiB of draw entry text the host keeps before it is compiled (docs/shader-draw-form.md §12.4 step 66); past it the oldest texts are dropped and lowered again from the title's code if a draw needs them, counted Hatch::DrawTextRebuilt, or Hatch::DrawTextLost when that code is gone. The newest text is always kept. 0 means the default. Both settings draw the same frames while the code stays.",
+        doc: "The most MiB of draw entry text the host keeps before it is compiled (docs/shader-draw-form.md §12.4 step 66); past it the oldest texts are dropped and lowered again from a copy of the title's code kept for them (counted apart, outside this bound) if a draw needs them, counted Hatch::DrawTextRebuilt, or Hatch::DrawTextLost when that lowering fails. The newest text is always kept. 0 means the default. Both settings draw the same frames.",
     },
     Switch {
         name: "ANACONDA_MESH_FAULT_GUARD",
@@ -387,6 +405,24 @@ pub const REGISTRY: &[Switch] = &[
         kind: Kind::Setup,
         default: Default::Flag(false),
         doc: "1: a test that needs dxcompiler.dll fails instead of skipping when it is not found.",
+    },
+    Switch {
+        name: "ANACONDA_AGILITY_SDK",
+        kind: Kind::Compare { delete_in_step: 9 },
+        default: Default::Flag(true),
+        doc: "1 (the default): the host's D3D12 devices run on the D3D12 Agility SDK runtime (docs/shader-draw-form.md §12.4 step 67.0a) when its files are found (ANACONDA_AGILITY_SDK_DIR); when they are not, or the runtime refuses them, the OS's own D3D12 runs and Hatch::InboxRuntime is counted. 0 keeps the OS's own D3D12 runtime, as before step 67.0a, to compare against. Deleted in design step 9, when residency relies on GPU upload heaps.",
+    },
+    Switch {
+        name: "ANACONDA_AGILITY_SDK_DIR",
+        kind: Kind::Setup,
+        default: Default::Text(""),
+        doc: "Folder holding the Agility SDK's D3D12Core.dll and d3d12SDKLayers.dll (absolute), as tools/agility-sdk/fetch.py writes it. Empty: D3D12 in the host's own folder, then agility-sdk in ANACONDA_WORK.",
+    },
+    Switch {
+        name: "ANACONDA_REQUIRE_AGILITY_SDK",
+        kind: Kind::Setup,
+        default: Default::Flag(false),
+        doc: "1: a test that needs the Agility SDK runtime fails instead of skipping when the host did not use it.",
     },
 ];
 

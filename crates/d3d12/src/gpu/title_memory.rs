@@ -17,20 +17,25 @@ use super::blit::buffer_desc;
 use super::context::GpuContext;
 use super::draw::{compile_queue_counts, DrawPipelines};
 use super::replay::{Replayer, Resolve};
-use super::resolve::DrawResolver;
+use super::resolve::{region_dwords, DrawResolver};
+use super::twins::{self, Copier, CopyIn, MadeTwin};
 use crate::completions::PAGE_BYTES;
 use crate::open_slot::{opened_meanwhile, release_wait, Claim, OpenSlot, ReleaseWait};
 use crate::options::Opening;
+use anaconda_measure::memory::TITLE_HEAPS_OPENED;
 use anaconda_memory::list::indirect::WrittenCounts;
 use anaconda_memory::list::replay::{refuse_all, Executed, Frame};
 use anaconda_memory::list::resolve::StopsRead;
 use anaconda_memory::list::Recording;
 use anaconda_memory::sections::{run_sections, Access};
+pub use anaconda_memory::twins::Use;
+use anaconda_memory::twins::{fits, within_cap, Bound, Kept, Twin, TwinCounts};
 use anaconda_memory::{
     if_free, AddressMap, CompileCounts, Descriptions, DrawPipeline, Freed, GpuMemory, GpuWaits,
     HostCounters, KeyBytes, PipelineCounts, Placement, ReleaseCounts, ReleaseQueue, Released,
     ResourceId, WaitCaller,
 };
+use anaconda_watch::WriteWatch;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::c_void;
 use std::fmt;
@@ -56,6 +61,24 @@ pub struct TitleMemory {
     /// writes it; `None` when it allows it. Shared, so a dispatch refused
     /// for it takes the reason without a copy.
     writes_refused: Option<Arc<str>>,
+    /// Counts the heap in [`TITLE_HEAPS_OPENED`] while it is open.
+    _opened: HeapCounted,
+}
+
+/// A heap's bytes in [`TITLE_HEAPS_OPENED`], uncounted on drop.
+struct HeapCounted(u64);
+
+impl HeapCounted {
+    fn new(bytes: u64) -> HeapCounted {
+        TITLE_HEAPS_OPENED.add(bytes);
+        HeapCounted(bytes)
+    }
+}
+
+impl Drop for HeapCounted {
+    fn drop(&mut self) {
+        TITLE_HEAPS_OPENED.remove(self.0);
+    }
 }
 
 /// A buffer in a heap opened over existing memory must allow cross-adapter
@@ -134,6 +157,7 @@ impl TitleMemory {
             buffer,
             size,
             writes_refused: writes_refused.map(Arc::from),
+            _opened: HeapCounted::new(size),
         })
     }
 
@@ -215,6 +239,25 @@ pub struct TitleHeaps {
     /// ([`TitleHeaps::let_go`], docs/shader-draw-form.md §12.4 step 66).
     /// Locked only to push or take, after any other lock.
     released: Mutex<ReleaseQueue>,
+    /// The card-memory twins' shared state, when `ANACONDA_VRAM_TWINS` is
+    /// on and the probe passed ([`TitleHeaps::with_vram_twins`]).
+    twins: Option<Twins>,
+}
+
+/// What the heaps keep for the card-memory twins beyond each region's
+/// state (docs/shader-draw-form.md §12.4 step 67.5).
+struct Twins {
+    /// The running totals, shared with the held regions and the job.
+    counts: Arc<TwinCounts>,
+    /// The copy job's list and arrays, made at the first twin.
+    copier: Arc<Mutex<Option<Copier>>>,
+    /// The regions whose watch read failed in a job.
+    failed: Arc<Mutex<Vec<u64>>>,
+    /// A card budget to use in place of the OS's, for tests.
+    budget: Option<u64>,
+    /// The most bytes all twins may hold (`ANACONDA_VRAM_MIB`), 0 for no
+    /// cap but the card's budget.
+    cap: u64,
 }
 
 /// The replayer's counts the measure line says, as of its last execute
@@ -261,6 +304,66 @@ pub(crate) struct Held {
     /// Whether a region placed without unordered access was logged: a
     /// driver that refuses it refuses it for every region.
     writes_refused_logged: bool,
+    /// The card-memory twins' bookkeeping; `None` while they are off.
+    twins: Option<HeldTwins>,
+}
+
+/// The twins' bookkeeping under the held lock: short lists, so an execute
+/// walks no region map.
+pub(crate) struct HeldTwins {
+    counts: Arc<TwinCounts>,
+    /// Bases of regions a draw read since the last execute; a base may
+    /// come twice (wanted, closed, read again).
+    wanted: Vec<u64>,
+    /// Bases of regions with a twin made.
+    made: BTreeSet<u64>,
+    /// What the copy job takes of `made`, built again only when it
+    /// changes; `None` once it has.
+    snapshot: Option<Arc<[CopyIn]>>,
+    /// Twins retired while lists may still read them: let go of at the
+    /// next execute, once the GPU has settled.
+    retired: Vec<MadeTwin>,
+    /// Regions kept in RAM not yet reported, by [`Kept::ALL`].
+    kept: [u64; Kept::ALL.len()],
+    /// The title opened a file overlapped or unbuffered: no twin is made
+    /// from then on ([`GpuMemory::reads_unseen`]).
+    unseen_reads: bool,
+}
+
+impl HeldTwins {
+    fn new(counts: Arc<TwinCounts>) -> HeldTwins {
+        HeldTwins {
+            counts,
+            wanted: Vec::new(),
+            made: BTreeSet::new(),
+            snapshot: None,
+            retired: Vec::new(),
+            kept: [0; Kept::ALL.len()],
+            unseen_reads: false,
+        }
+    }
+
+    /// Takes what `bound` says of the region at `base` of `len` bytes.
+    fn take(&mut self, base: u64, len: u64, bound: Bound<MadeTwin>) {
+        if bound.wanted {
+            self.wanted.push(base);
+        }
+        if let Some(why) = bound.kept {
+            self.kept[why.index()] += 1;
+            self.counts.kept(why, len);
+        }
+        if let Some(twin) = bound.retired {
+            self.let_go(base, len);
+            self.retired.push(twin);
+        }
+    }
+
+    /// The twin of the region at `base` of `len` bytes is gone.
+    fn let_go(&mut self, base: u64, len: u64) {
+        self.made.remove(&base);
+        self.snapshot = None;
+        self.counts.gone(len);
+    }
 }
 
 /// A region opened for the GPU: the buffer over it, its title address and
@@ -300,10 +403,13 @@ impl SharedHeld {
     /// for the same region waits for that open, and a close waits for it
     /// too ([`SharedHeld::until_opened`]), so the region is neither closed
     /// nor freed while it opens.
+    /// With twins on, `used` says how GPU work uses it: a read of a region
+    /// with a twin answers the twin, a write keeps the region in RAM.
     pub(crate) fn opened_at(
         &self,
         device: &ID3D12Device,
         address: u64,
+        used: Use,
     ) -> Result<Option<Opened>, String> {
         let mut held = self.lock().unwrap();
         loop {
@@ -325,7 +431,7 @@ impl SharedHeld {
             match found {
                 Found::Ready(opened) => {
                     held.log_writes_refused(base);
-                    return Ok(Some(opened));
+                    return Ok(Some(held.bind_twin(opened, used)));
                 }
                 Found::Opening => held = self.open_ended.wait(held).unwrap(),
                 Found::ToOpen(base, len) => {
@@ -442,12 +548,129 @@ impl Held {
     }
 
     /// Closes the heap over the region at `base`, if open: its next use
-    /// opens it again over the pages it has then. Not while it is opening
-    /// ([`SharedHeld::until_opened`]).
+    /// opens it again over the pages it has then, and wants a twin again.
+    /// Not while it is opening ([`SharedHeld::until_opened`]), and only
+    /// with no GPU work able to use it, so its twin goes at once.
     fn close(&mut self, base: u64) {
         if let Some(region) = self.regions.get_mut(&base) {
             region.opened.close();
+            if let (Some(_), Some(twins)) = (region.twin.closed(), &mut self.twins) {
+                twins.let_go(base, region.len);
+            }
         }
+    }
+
+    /// `opened`, the open region's buffer, base and bytes, or its twin in
+    /// its place, after `used` is taken. Unchanged with twins off.
+    fn bind_twin(&mut self, opened: Opened, used: Use) -> Opened {
+        let (_, base, len) = opened;
+        // A write the dispatch will be refused for leaves the twin be.
+        let refused = used == Use::Write
+            && (self.writes_refused(base).is_some() || region_dwords(len).is_none());
+        let Some(twins) = &mut self.twins else {
+            return opened;
+        };
+        let Some(region) = self.regions.get_mut(&base).filter(|_| !refused) else {
+            return opened;
+        };
+        let bound = region.twin.bind(used);
+        let twin = bound.twin.as_ref().map(|t| t.buffer.clone());
+        twins.take(base, len, bound);
+        match twin {
+            Some(twin) => (twin, base, len),
+            None => opened,
+        }
+    }
+
+    /// Takes what [`TitleHeaps::make_twins`] made for the region at `base`
+    /// of `len` bytes: its twin, or why it keeps the in-place path. A twin
+    /// made for a region no longer wanted (a write meanwhile) is let go.
+    fn made_twin(&mut self, base: u64, len: u64, made: Result<MadeTwin, Kept>) {
+        let Some(twins) = &mut self.twins else {
+            return;
+        };
+        // A file opened while it was made: it goes at once.
+        let made = match made {
+            Ok(_) if twins.unseen_reads => {
+                twins.counts.gone(len);
+                Err(Kept::UnseenReads)
+            }
+            made => made,
+        };
+        let region = self
+            .regions
+            .get_mut(&base)
+            .filter(|r| matches!(r.twin, Twin::Wanted));
+        match (region, made) {
+            (Some(region), Ok(twin)) => {
+                region.twin = Twin::Made(twin);
+                twins.made.insert(base);
+                twins.snapshot = None;
+            }
+            (Some(region), Err(why)) => twins.take(base, len, region.twin.keep(why)),
+            (None, Ok(_)) => twins.counts.gone(len),
+            (None, Err(_)) => {}
+        }
+    }
+
+    /// Every twin as the copy job takes it, `None` with none: built again
+    /// only when the twins changed. A twin whose region is not open has no
+    /// source: it leaves the twins (never expected, as a close lets the
+    /// twin go).
+    fn copies_in(&mut self) -> Option<Arc<[CopyIn]>> {
+        let twins = self.twins.as_mut()?;
+        if twins.snapshot.is_none() {
+            let mut copies = Vec::with_capacity(twins.made.len());
+            let mut sourceless = Vec::new();
+            for &base in &twins.made {
+                let region = self.regions.get(&base);
+                match region.map(|r| (r, &r.twin, r.opened.get())) {
+                    Some((region, Twin::Made(twin), Some(memory))) => copies.push(CopyIn {
+                        base,
+                        len: region.len,
+                        twin: twin.clone(),
+                        source: memory.buffer().clone(),
+                    }),
+                    _ => sourceless.push(base),
+                }
+            }
+            for base in sourceless {
+                self.keep_twin(base, Kept::CopyFailed);
+                if let Some(twins) = &mut self.twins {
+                    twins.made.remove(&base);
+                }
+            }
+            let twins = self.twins.as_mut()?;
+            twins.snapshot = Some(copies.into());
+        }
+        let twins = self.twins.as_ref()?;
+        twins.snapshot.clone().filter(|copies| !copies.is_empty())
+    }
+
+    /// Keeps every region with a twin in RAM for `why`.
+    fn keep_every_twin(&mut self, why: Kept) {
+        let bases: Vec<u64> = self
+            .twins
+            .as_ref()
+            .map_or(Vec::new(), |t| t.made.iter().copied().collect());
+        for base in bases {
+            self.keep_twin(base, why);
+        }
+    }
+
+    /// Keeps the region that holds `address` in RAM for `why`, if any,
+    /// retiring its twin.
+    fn keep_twin(&mut self, address: u64, why: Kept) {
+        let Some(twins) = &mut self.twins else {
+            return;
+        };
+        let Some(at) = self.map.find(address) else {
+            return;
+        };
+        let Some(region) = self.regions.get_mut(&at.resource.0) else {
+            return;
+        };
+        twins.take(region.base, region.len, region.twin.keep(why));
     }
 }
 
@@ -458,6 +681,8 @@ struct Region {
     len: u64,
     /// The heap over it: closed, opening or open.
     opened: OpenSlot<TitleMemory>,
+    /// Its card-memory twin (docs/shader-draw-form.md §12.4 step 67.5).
+    twin: Twin<MadeTwin>,
 }
 
 impl Region {
@@ -518,6 +743,7 @@ impl TitleHeaps {
             replay_seen: Mutex::default(),
             releases: Mutex::default(),
             released: Mutex::default(),
+            twins: None,
         }
     }
 
@@ -551,6 +777,199 @@ impl TitleHeaps {
     pub fn with_release_waits_for_gpu(mut self, old_rule: bool) -> TitleHeaps {
         self.release_waits_for_gpu = old_rule;
         self
+    }
+
+    /// These heaps, keeping a card-memory twin of each write-watched region
+    /// that only draws read when `on` (`ANACONDA_VRAM_TWINS`, with the
+    /// device's [`twins::probe`] passed; docs/shader-draw-form.md §12.4
+    /// step 67.5). Twins are made and copied only with a replayer.
+    pub fn with_vram_twins(mut self, on: bool) -> TitleHeaps {
+        if !on {
+            return self;
+        }
+        let counts = Arc::new(TwinCounts::default());
+        self.held.lock().unwrap().twins = Some(HeldTwins::new(counts.clone()));
+        self.twins = Some(Twins {
+            counts,
+            copier: Arc::default(),
+            failed: Arc::default(),
+            budget: None,
+            cap: 0,
+        });
+        self
+    }
+
+    /// These heaps, their twins together holding at most `bytes` of card
+    /// memory (`ANACONDA_VRAM_MIB`; 0 for no cap but the card's budget).
+    /// A region past it keeps the in-place path, counted
+    /// `Hatch::TwinSpilled`.
+    pub fn with_twin_cap(mut self, bytes: u64) -> TitleHeaps {
+        if let Some(twins) = &mut self.twins {
+            twins.cap = bytes;
+        }
+        self
+    }
+
+    /// These heaps, their twins judged against a card budget of `bytes`
+    /// with no usage, in place of the OS's: for tests.
+    pub fn with_twin_budget(mut self, bytes: u64) -> TitleHeaps {
+        if let Some(twins) = &mut self.twins {
+            twins.budget = Some(bytes);
+        }
+        self
+    }
+
+    /// The twins' step of an execute of `lists`, with `replayer` settled,
+    /// before its lists are recorded: lets go of retired twins, makes the
+    /// twins drawn regions want, and sends the job that copies their
+    /// written pages in ahead of the lists. An execute with no list binds
+    /// no twin, so it sends no job: the pages stay listed for the next.
+    /// After a failure nothing is done, as what the GPU holds is left. The
+    /// regions kept in RAM since the last one, by [`Kept::ALL`], for the
+    /// execute's hatches.
+    fn twins_before_lists(
+        &self,
+        replayer: &mut Replayer,
+        lists: &[&Recording],
+    ) -> [u64; Kept::ALL.len()] {
+        let Some(twins) = &self.twins else {
+            return [0; Kept::ALL.len()];
+        };
+        if !replayer.has_failed() {
+            let wanted = self.twins_wanted(twins);
+            let made = self.make_twins(twins, replayer, wanted);
+            let mut held = self.held.lock().unwrap();
+            for (base, len, made) in made {
+                held.made_twin(base, len, made);
+            }
+            let copies = held.copies_in().filter(|_| !lists.is_empty());
+            if let Some(copies) = copies {
+                if let Err(why) = self.send_copies(twins, replayer, copies) {
+                    // Without the copies the twins would be stale: every
+                    // one leaves before a list can bind it.
+                    eprintln!("[graphics] VRAM twins: {why}; every twin leaves");
+                    held.keep_every_twin(Kept::CopyFailed);
+                }
+            }
+        }
+        let mut held = self.held.lock().unwrap();
+        held.twins
+            .as_mut()
+            .map_or([0; Kept::ALL.len()], |t| std::mem::take(&mut t.kept))
+    }
+
+    /// With the GPU settled: lets go of retired twins, retires those whose
+    /// copy-in failed, and takes the regions newly wanted that are open,
+    /// once each, with their bytes. After the title opened a file
+    /// overlapped or unbuffered, each is kept in RAM instead.
+    fn twins_wanted(&self, twins: &Twins) -> Vec<(u64, u64)> {
+        let failed =
+            std::mem::take(&mut *twins.failed.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut held = self.held.lock().unwrap();
+        for base in failed {
+            held.keep_twin(base, Kept::CopyFailed);
+        }
+        let held = &mut *held;
+        let Some(state) = &mut held.twins else {
+            return Vec::new();
+        };
+        state.retired.clear();
+        let mut bases = std::mem::take(&mut state.wanted);
+        bases.sort_unstable();
+        bases.dedup();
+        let mut wanted = Vec::new();
+        for base in bases {
+            let Some(region) = held.regions.get_mut(&base) else {
+                continue;
+            };
+            match (&region.twin, region.opened.get()) {
+                (Twin::Wanted, Some(_)) if state.unseen_reads => {
+                    state.take(base, region.len, region.twin.keep(Kept::UnseenReads));
+                }
+                (Twin::Wanted, Some(_)) => wanted.push((base, region.len)),
+                // Closed meanwhile: wanted again at its next read.
+                (Twin::Wanted, None) => region.twin = Twin::None,
+                _ => {}
+            }
+        }
+        wanted
+    }
+
+    /// The twins of `wanted` made, or why each keeps the in-place path,
+    /// with the held lock let go: a buffer is made as a heap is opened.
+    fn make_twins(
+        &self,
+        twins: &Twins,
+        replayer: &Replayer,
+        wanted: Vec<(u64, u64)>,
+    ) -> Vec<(u64, u64, Result<MadeTwin, Kept>)> {
+        if wanted.is_empty() {
+            return Vec::new();
+        }
+        let budget = match twins.budget {
+            Some(bytes) => Some((bytes, 0)),
+            None => replayer
+                .gpu()
+                .adapter()
+                .video_memory()
+                .map(|v| (v.local.budget, v.local.usage)),
+        };
+        let held = twins.counts.seen().twin_bytes;
+        let mut pending = 0u64;
+        wanted
+            .into_iter()
+            .map(|(base, len)| {
+                let watch = match WriteWatch::new(base, len) {
+                    Ok(watch) if anaconda_watch::watched(base, len) => watch,
+                    _ => return (base, len, Err(Kept::NotWatched)),
+                };
+                let fitted = budget
+                    .is_some_and(|(budget, usage)| fits(budget, usage, len, pending))
+                    && within_cap(twins.cap, held, len, pending);
+                if !fitted {
+                    return (base, len, Err(Kept::Spilled));
+                }
+                let started = Instant::now();
+                match twins::make_twin(&self.device, len) {
+                    Ok(buffer) => {
+                        pending += len;
+                        twins.counts.made(len, started.elapsed());
+                        let watch = Arc::new(Mutex::new(watch));
+                        (base, len, Ok(MadeTwin { buffer, watch }))
+                    }
+                    Err(why) => {
+                        eprintln!("[graphics] VRAM twins: {why}; the region stays in system RAM");
+                        (base, len, Err(Kept::Spilled))
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// Sends the job that copies `copies` in, before the next lists, and
+    /// tells `replayer` to wait for it.
+    fn send_copies(
+        &self,
+        twins: &Twins,
+        replayer: &mut Replayer,
+        copies: Arc<[CopyIn]>,
+    ) -> Result<(), String> {
+        let gpu = replayer.gpu().clone();
+        {
+            let mut copier = twins.copier.lock().unwrap_or_else(PoisonError::into_inner);
+            if copier.is_none() {
+                *copier = Some(Copier::new(
+                    &gpu,
+                    twins.counts.clone(),
+                    twins.failed.clone(),
+                )?);
+            }
+        }
+        let sent = gpu
+            .queue()
+            .in_order(twins::job(twins.copier.clone(), copies))?;
+        replayer.copies_sent(sent.value);
+        Ok(())
     }
 
     /// These heaps, with draw pipelines made at a draw compiling their
@@ -634,7 +1053,17 @@ impl TitleHeaps {
     /// the offset in it, the region opened (made resident) if this is its
     /// first use, or `None` when no commit holds the address.
     pub fn use_at(&self, address: u64) -> Result<Option<(ID3D12Resource, u64)>, String> {
-        let opened = self.held.opened_at(&self.device, address)?;
+        self.used_at(address, Use::Read)
+    }
+
+    /// [`Self::use_at`] for a use that is `used`: with twins on, a read of
+    /// a region with a twin answers the twin, a write keeps it in RAM.
+    pub fn used_at(
+        &self,
+        address: u64,
+        used: Use,
+    ) -> Result<Option<(ID3D12Resource, u64)>, String> {
+        let opened = self.held.opened_at(&self.device, address, used)?;
         Ok(opened.map(|(buffer, base, _)| (buffer, address - base)))
     }
 
@@ -774,6 +1203,7 @@ impl GpuMemory for TitleHeaps {
             base,
             len,
             opened: OpenSlot::Closed,
+            twin: Twin::None,
         };
         if self.opening == Opening::AtCommit {
             // Not mapped yet, so no other caller sees it opening.
@@ -859,6 +1289,27 @@ impl GpuMemory for TitleHeaps {
         self.replay.is_some()
     }
 
+    fn watches_writes(&self) -> bool {
+        self.twins.is_some() && self.replay.is_some()
+    }
+
+    fn reads_unseen(&self) {
+        if self.twins.is_none() {
+            return;
+        }
+        let mut held = self.held.lock().unwrap();
+        let first = held
+            .twins
+            .as_mut()
+            .is_some_and(|t| !std::mem::replace(&mut t.unseen_reads, true));
+        if first {
+            eprintln!(
+                "[graphics] VRAM twins: the title opened a file overlapped or unbuffered, which the OS may write past the write watch; every twin leaves for the run"
+            );
+            held.keep_every_twin(Kept::UnseenReads);
+        }
+    }
+
     fn frame(&self) -> Option<Result<Frame, String>> {
         // Under the replay lock, so no execute moves the texture's state
         // between the read and the copy.
@@ -911,6 +1362,7 @@ impl GpuMemory for TitleHeaps {
             releases: *self.releases(),
             compile,
             key_bytes,
+            twins: self.twins.as_ref().map(|t| t.counts.seen()),
         })
     }
 
@@ -918,6 +1370,15 @@ impl GpuMemory for TitleHeaps {
         // The title's value writes are the console GPU's (step 67.1).
         for &(address, bytes) in &writes {
             run_sections().access(address, bytes, Access::GpuWrite);
+        }
+        if self.twins.is_some() {
+            // A value write lands once the work before it has run, maybe
+            // after the next execute's copies: its region keeps the
+            // in-place path (stage 67.5b reads it back instead).
+            let mut held = self.held.lock().unwrap();
+            for &(address, _) in &writes {
+                held.keep_twin(address, Kept::GpuWritten);
+            }
         }
         match &self.after_work {
             Some(after_work) => after_work.push(writes, action),
@@ -954,7 +1415,17 @@ impl GpuMemory for TitleHeaps {
                 // Those released since the last execute may be named by
                 // lists recorded before their release: kept past this one.
                 lock_released(&self.released).executing();
+                let [gpu_written, not_watched, spilled, copy_failed, unseen_reads] =
+                    self.twins_before_lists(&mut replayer, lists);
                 let executed = replayer.execute(lists);
+                let executed = Executed {
+                    twins_spilled: executed.twins_spilled + spilled,
+                    twins_not_watched: executed.twins_not_watched + not_watched,
+                    twins_gpu_written: executed.twins_gpu_written + gpu_written,
+                    twins_copy_failed: executed.twins_copy_failed + copy_failed,
+                    twins_unseen_reads: executed.twins_unseen_reads + unseen_reads,
+                    ..executed
+                };
                 self.replay_seen
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -1126,6 +1597,7 @@ mod tests {
             base: 0x1000,
             len: 0x1000,
             opened: OpenSlot::Closed,
+            twin: Default::default(),
         };
         held.regions.insert(0x1000, region);
         assert_eq!(held.open_unordered(0x1000), None, "held, closed");

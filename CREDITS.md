@@ -95,6 +95,31 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   DXC source or header is used; the interface definitions are the
   `windows` crate's.
 
+## DirectX 12 Agility SDK (run-time files only, fetched at set-up)
+
+- Package: `Microsoft.Direct3D.D3D12` 1.620.2 on nuget.org
+  (https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/), pinned with
+  its SHA-256 in `tools/agility-sdk/fetch.py`.
+- Licence: the files under `build/native/bin/` are under the Microsoft
+  Software License Terms, Microsoft DirectX (the package's `LICENSE.txt`,
+  kept as [`third_party/licenses/DirectX-Agility-SDK-LICENSE.txt`](third_party/licenses/DirectX-Agility-SDK-LICENSE.txt),
+  line endings changed only): install and use "solely for use on Windows".
+  Its `distributable files.txt` lists `D3D12Core.dll`, `d3d12SDKLayers.dll`
+  and `d3dconfig.exe` as files that may be distributed, under the licence's
+  conditions (significant primary functionality added, end-user terms at
+  least as protective, indemnity, no source-disclosure licence). Its Data
+  Collection clause says the software may send information about its use
+  to Microsoft, and that not every such scenario can be opted out of. The headers and
+  metadata are MIT (`LICENSE-CODE.txt`); none are used.
+- Use: `tools/agility-sdk/fetch.py` downloads the package to the user's
+  own machine and writes `D3D12Core.dll`, `d3d12SDKLayers.dll` and the two
+  notices outside git; the host loads them at run time
+  (`crates/d3d12/src/runtime.rs`, docs/shader-draw-form.md §12.4 step
+  67.0a). Nothing of the SDK is in this repository or covered by its MIT
+  licence; the interface definitions are the `windows` crate's. Putting
+  the two DLLs in a packaged build would take on the conditions above; that
+  is the maintainer's decision, not made here.
+
 ## LLVM llvm-mc (tool only)
 
 - Project: https://llvm.org (the LLVM MC assembler and disassembler,

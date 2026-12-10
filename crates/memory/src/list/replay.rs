@@ -779,6 +779,25 @@ pub struct Executed {
     /// (`Hatch::RegionLearnedFromStop`, docs/shader-draw-form.md §12.4
     /// step 56), reported with the next execute as `stops_reached` is.
     pub regions_learned_from_stop: u64,
+    /// Title regions that draws read kept in system RAM since the last
+    /// execute, with `ANACONDA_VRAM_TWINS` on, for the card's budget or a
+    /// refused buffer (`Hatch::TwinSpilled`, docs/shader-draw-form.md
+    /// §12.4 step 67.5). Kept after a host failure: decided at a use, not
+    /// by the work.
+    pub twins_spilled: u64,
+    /// As [`Self::twins_spilled`], for regions the OS does not
+    /// write-watch (`Hatch::TwinNotWatched`).
+    pub twins_not_watched: u64,
+    /// As [`Self::twins_spilled`], for regions a dispatch was given or a
+    /// value write named (`Hatch::TwinGpuWritten`).
+    pub twins_gpu_written: u64,
+    /// As [`Self::twins_spilled`], for twins whose copy-in failed
+    /// (`Hatch::TwinCopyFailed`).
+    pub twins_copy_failed: u64,
+    /// As [`Self::twins_spilled`], for twins and regions left in RAM once
+    /// the title opened a file overlapped or unbuffered
+    /// (`Hatch::TwinUnseenReads`).
+    pub twins_unseen_reads: u64,
     /// The indirect mesh dispatches refused for their count (in
     /// [`Self::draws_refused`] as `MeshIndirect*`), by the pipeline reason
     /// that would refuse them next ([`mesh_pipeline`]): a second view of

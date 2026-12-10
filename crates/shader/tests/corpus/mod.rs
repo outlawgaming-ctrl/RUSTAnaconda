@@ -1600,11 +1600,12 @@ impl<F: FnMut(&Lowered, &[u32], &[u32], &[u32]) -> (Vec<u32>, Vec<u32>)> RunWrit
 /// own copy of the memory, and compares the wave as [`check_all`] does
 /// and the memory dword for dword with the interpreter's.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn check_writing(mut run: impl RunWriting) {
+pub fn check_writing(programs: &[Vec<u32>], mut run: impl RunWriting) {
     let memory = memory();
     let image = memory_image(&memory);
     let region = Region::of(&memory);
-    for program in writing_programs() {
+    for program in programs {
+        let program = program.clone();
         let lowered = lower_compute(&program, STEP_LIMIT);
         for (index, world) in writable_worlds().into_iter().enumerate() {
             let mut written = Vec::new();

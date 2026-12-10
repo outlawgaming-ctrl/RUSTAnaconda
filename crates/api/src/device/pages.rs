@@ -1101,6 +1101,11 @@ mod tests {
             kind(TILES_SWITCH),
             Some(Kind::Compare { delete_in_step: 9 })
         );
+        assert_eq!(
+            kind("ANACONDA_VRAM_TWINS"),
+            Some(Kind::Compare { delete_in_step: 9 }),
+            "stage 67.5's twins, deleted with the tiles' switch"
+        );
     }
 
     #[test]

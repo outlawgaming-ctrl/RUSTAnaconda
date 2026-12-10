@@ -246,6 +246,7 @@ fn view_run(
         return Err(why);
     }
     range.views.insert(at, View { len, page, host });
+    anaconda_measure::memory::TITLE_PAGE_VIEWS.add(len);
     if super::xmem::gpu_visible(range.protection) {
         with_run(|r| super::xmem::track(r, at, len));
     }
@@ -344,6 +345,7 @@ fn unview(range: &mut Range, at: u64) -> Option<View> {
         return None;
     }
     range.views.remove(&at);
+    anaconda_measure::memory::TITLE_PAGE_VIEWS.remove(view.len);
     join(&mut range.holes, (at, at + view.len), os::join);
     Some(view)
 }
@@ -723,6 +725,7 @@ pub(crate) fn insert_view(at: u64, page: u64) {
             host,
         },
     );
+    anaconda_measure::memory::TITLE_PAGE_VIEWS.add(PAGE);
 }
 
 pub(crate) const OWN: &[(&str, *const c_void)] = &[

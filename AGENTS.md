@@ -54,6 +54,7 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --no-fail-fast
 python3 -I tools/pr-check/test_pr_check.py
+python3 -I tools/agility-sdk/test_fetch.py
 ```
 
 CI runs the same steps. On Windows it runs the same tests through

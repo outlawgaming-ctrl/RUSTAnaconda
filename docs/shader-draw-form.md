@@ -6060,7 +6060,16 @@ compute, and drawn from what the waves exported.
     lowered again and lost; compute entries left; the objects kept for
     the run by kind, with their count and bytes (resources over title
     memory among them); with a host GPU its compute text compiling, keys
-    aside and text queued. Each is a running total kept where the holder
+    aside and text queued. (66c) On Windows the line also splits resident
+    memory (`PROCESS_MEMORY_COUNTERS_EX2`, Windows 10 22H2 with the
+    September 2023 update or later; left out on an older system): private
+    and shared resident, private commit (the commit charge) and shared
+    commit, so the title's memory in page-file sections (shared) is told
+    from the host's own (Rust heap, driver, compiler); and counts the
+    title memory the host holds views or heaps of: `title page views`
+    (the views of physical-page sections mapped into the title's ranges)
+    and `title heaps opened` (heaps the host GPU opened over title
+    commits), each its count and bytes. Each is a running total kept where the holder
     adds or removes, so the line walks no map; a holder another thread
     has locked reads `busy` rather than waiting.
     (b) A resource counts its references (`AddRef`, `Release`). After a
@@ -6083,10 +6092,18 @@ compute, and drawn from what the waves exported.
     compiled. The texts not yet compiled are kept under
     `ANACONDA_DRAW_TEXT_MIB` (`Kind::Performance`, 512; 0 reads as 512):
     past it the oldest are dropped, and one the host then asks for is
-    lowered again from the title's code, read again at its address and
-    checked by its hash, on the thread that asked: `Hatch::DrawTextRebuilt`.
-    When that code is gone or other, `Hatch::DrawTextLost` and its
-    pipeline is refused. The newest text is never dropped.
+    lowered again on the thread that asked: `Hatch::DrawTextRebuilt`.
+    (66c) It is lowered from a copy of the title's code kept when the half
+    was first lowered (`anaconda_memory::KeptCode`), one copy for every
+    half of the same code (by its SHA-256), not from the title's memory:
+    a long replay read it again at its address and lost thousands of texts, as
+    the title had freed or reused that code. So `Hatch::DrawTextLost`, its
+    pipeline refused, now means only that the lowering itself failed, a
+    bug. The kept code is not part of the `ANACONDA_DRAW_TEXT_MIB` bound,
+    as a bound on it would bring the loss back: it goes with the text's
+    rebuild once the text is released, so only halves with a text not yet
+    compiled keep code, and the memory line counts it (`draw code N kept
+    in X`). The newest text is never dropped.
     (d) The report, vertex, pixel, mesh, draw entries and compute program
     caches are keyed by the SHA-256 of the title's code, taken once
     where the code is read for the pipeline and passed down, not by a
@@ -6112,22 +6129,33 @@ compute, and drawn from what the waves exported.
     unread, a released buffer forgotten by the write targets and by the
     replay's written and stale sets, a release let go only after the
     next execute, shader text held once and counted once, the text bound
-    dropping the oldest and making it again, a text lost when its code is
-    other, the compute entry bound and its rebuild counted, the program
-    numbers by hash); the guards of (b), (c), (e), the text bound and the
-    write targets' forgetting each seen failing without them. No test
-    lowers a real container a second time: the tests hold no title code.
-    The WARP test of a released resource's texture going once the
-    execute after its release has settled is compiled only. Not run on WARP or in the game; nothing
-    measured.
+    dropping the oldest and making it again, (66c) a dropped text made
+    again the same after the title's code was overwritten, a text lost
+    only when its lowering fails, one kept copy for two halves of one
+    code, a release dropping the kept code, the live block counts, the
+    compute entry bound and its rebuild counted, the program numbers by
+    hash); the guards of (b), (c), (e), the text bound and the write
+    targets' forgetting each seen failing without them, and (66c) the
+    kept copy and its drop at release each seen failing without them.
+    The resident split's test runs on Windows only; it is compiled for a
+    Windows target here, not run. No test lowers a real container a
+    second time: the tests hold no title code. The WARP test of a
+    released resource's texture going once the execute after its
+    release has settled is compiled only. Not run on WARP or in the
+    game; nothing measured.
     What a run must show: the memory line flat after load; `draw text`
-    at or under its bound; `committed waiting to free` near 0;
+    at or under its bound; `committed waiting to free` near 0; `lost` 0
+    and `draw code` well under `draw text`; how much of resident memory
+    is shared (mostly title, also mapped images) and how much private
+    (host);
     `DrawTextRebuilt`, `DrawTextLost` and `ComputeEntryRebuilt` and their
     cost; the objects kept by kind, to choose what to free next; pipeline
     create time no worse than before.
-67. Stages 67.0 and 67.1 built, 67.3 begun: what the device and the run
-    say about GPU-first memory (design §2.1, §2.5), measured before any
-    home moves, and the gate and pure half of the queue's tile mappings.
+67. Stages 67.0, 67.0a and 67.1 built, 67.3 begun, 67.5's first slice
+    built: what the device and the run say about GPU-first memory (design
+    §2.1, §2.5), measured before any home moves, the gate and pure half
+    of the queue's tile mappings, and card-memory twins of memory only
+    draws read.
     (67.0) At device creation one `[graphics] device memory` line: GPU
     upload heaps (`D3D12_FEATURE_D3D12_OPTIONS16`, `GPUUploadHeapSupported`;
     "not reported" when the runtime predates the query, the Agility SDK
@@ -6141,6 +6169,43 @@ compute, and drawn from what the waves exported.
     CPU and checks what the GPU copies out. Without support it says so and
     passes. (A reserved buffer's tiles on such a heap moved to the 67.3
     probe.)
+    (67.0a) The host runs D3D12 on Microsoft's D3D12 Agility SDK, pinned
+    to 1.620.2 (`D3D12SDKVersion` 620; GPU upload heaps need 1.613.0 or
+    later and Windows 11 build 26080 or later (24H2 is build 26100), plus a driver that reports
+    them and, on a discrete card, resizable BAR on). `anaconda_d3d12::runtime`
+    applies it once per process, before anything else touches D3D12:
+    `ID3D12SDKConfiguration1::CreateDeviceFactory(620, path)` then
+    `ID3D12DeviceFactory::ApplyToGlobalState`, so the exe exports nothing,
+    Developer Mode is not needed, and every device is still made by
+    `D3D12CreateDevice` (one device per adapter, as the presenter, `remake`
+    and the tile probe need). It looks for `D3D12Core.dll` in
+    `ANACONDA_AGILITY_SDK_DIR` alone when set (absolute), else `D3D12` next
+    to the exe, then `agility-sdk` in `ANACONDA_WORK`.
+    `python3 -I tools/agility-sdk/fetch.py [--out <folder>]` downloads the
+    NuGet package `Microsoft.Direct3D.D3D12` 1.620.2, checks its SHA-256
+    and each DLL's, and writes `D3D12Core.dll`, `d3d12SDKLayers.dll` and
+    the licence notices (never in git). Without Python: download the
+    package from nuget.org, compare `Get-FileHash` with the script's
+    `PACKAGE_SHA256`, unzip it and copy `build/native/bin/x64/D3D12Core.dll`
+    and `d3d12SDKLayers.dll` to the folder. One line per process,
+    `[graphics] D3D12 runtime: Agility SDK 1.620.2 (version 620) from
+    <folder>`, or the OS's own with the reason; the device memory line
+    starts with the version the device reports. An OS runtime newer than
+    620 is not handled apart: if D3D12 then refuses the pinned SDK, the run
+    says the OS's own with the reason and counts the hatch, though the OS's
+    runtime may be fine (unverified; raise the pin then). `ANACONDA_AGILITY_SDK=0` keeps
+    the OS's runtime to compare against (deleted in design step 9); the
+    SDK wanted and not used is counted `Hatch::InboxRuntime`.
+    `ANACONDA_REQUIRE_AGILITY_SDK=1` makes the WARP test `tests/agility.rs`
+    fail instead of skipping when the SDK was not used. Device factories
+    need an OS D3D12 that has `ID3D12SDKConfiguration1`; without it the
+    line says so and the hatch counts. The SDK path is passed as an ANSI
+    string, so a folder that is not all ASCII is refused, said and
+    counted: keep the exe, `ANACONDA_WORK` and `ANACONDA_AGILITY_SDK_DIR`
+    on ASCII paths.
+    Unproven on hardware: `ApplyToGlobalState` with an absolute path on
+    retail Windows without Developer Mode, and the debug layer and DRED
+    on the SDK.
     (67.1) `anaconda_memory::sections`: per 2 MiB section, the kinds of
     access the host sees, and the sections counted by class as they
     change. GPU reads where the resolver opens a draw's memory, second
@@ -6259,3 +6324,101 @@ compute, and drawn from what the waves exported.
     with `ANACONDA_D3D12_DEBUG=1` too; one run with the switch on, its
     `[graphics] queue tile mappings:` line, and `PageMappingNotTiled`
     equal to the calls served.
+    (67.5, first slice) Card-memory twins of title memory that only draws
+    read, behind `ANACONDA_VRAM_TWINS` (`Kind::Compare`, off; default on
+    and deleted at 67.6, in design step 9; design §2.2, §2.5). A held
+    region that is a plain commit, write-watched, read by a draw (memory,
+    second region or index buffer) and never given to a dispatch or named
+    by a value write gets a default-heap buffer of its length. Draws bind
+    it in place of the buffer over the title's pages: `opened_at` answers
+    it, so the resolver's four callers change by one argument, read or
+    write. The title's pages stay the truth and stay opened in place, as
+    the source of the copies.
+    Dirty tracking is the OS's write watch: with the switch on the title's
+    reserves are made with `MEM_WRITE_WATCH`, and before each execute a
+    job on the queue's submitter thread, in queue order before the
+    execute's lists (`Queue::in_order`), reads and resets each twin's
+    written pages with the `anaconda-watch` crate (`WriteWatch::take`:
+    `GetWriteWatch` with the reset flag, 64 MiB a query with room for
+    every page, into the 2 MiB / 64 KiB / 4 KiB `DirtyPages`), joins the
+    ranges it gives into runs (gaps up to 64 KiB, then 64 KiB and 2 MiB
+    grain past 64 runs) and copies each run from the in-place buffer to
+    the twin on the GPU. A new twin's watch starts all dirty, so it is
+    copied whole. The reset precedes the copy, so a write during the copy
+    is copied again next time. The execute's settle also waits for the
+    job's fence value, so no heap closes or frees under a copy; a failed
+    submit waits for it too. An execute with no list sends no job, and the
+    snapshot of the twins it takes is built again only when the twins
+    change. The copies run on the direct queue, not a copy queue (a
+    `shortcut:` in the code).
+    Not twinned, kept on the in-place path and counted: a region draws
+    read that a dispatch is given or a value write names
+    (`Hatch::TwinGpuWritten`; a twin made before is retired at that use; a
+    dispatch refused for its region changes nothing), since a twin the GPU
+    writes
+    needs the tracked readback of §2.3, which is not built (67.5b); a
+    section view or other memory `GetWriteWatch` does not take
+    (`Hatch::TwinNotWatched`): `MapViewOfFile3` has no write-watch flag,
+    so the physical-page views and the queue's page pool wait for page
+    protection over every alias or for tile homes (67.5c); a region that
+    does not fit the local budget less a 1 GiB reserve
+    (`QueryVideoMemoryInfo`, asked when a twin is first wanted), or that
+    would take all twins past `ANACONDA_VRAM_MIB` (10,240 MiB by default,
+    so a run can test a smaller card; 0 for no cap), or whose
+    buffer is refused (`Hatch::TwinSpilled`, tried again when its heap
+    opens again). A watch read that fails copies the region whole and
+    retires its twin; a job that cannot be sent retires every twin
+    (`Hatch::TwinCopyFailed`); a copy list that cannot be recorded ends
+    the replay rather than leave a twin stale. A reserve the OS refuses
+    with the flag is made again without it (`Hatch::TwinReserveUnwatched`).
+    The title calls the OS's `ReadFile` itself, and an overlapped or
+    unbuffered read may be written from a locked page list after the
+    watch's reset, which the watch does not list: the write-watch test of
+    such a read (W7) shows it on Windows, a copy after the reset reading
+    other bytes and the next watch read listing none of the read's pages.
+    So once the title opens a file with `FILE_FLAG_OVERLAPPED` or
+    `FILE_FLAG_NO_BUFFERING` (the host's `CreateFileW` sees the flags),
+    every twin leaves for the run and none is made again
+    (`Hatch::TwinUnseenReads`); the rule stays until the host routes the
+    title's reads itself. A failed replay leaves the
+    twins as they are. A start-up probe on host
+    memory decides whether the device opens a heap over write-watched
+    memory and the watch and copy behave; without it no twin is made and
+    no reserve is changed. An integrated adapter makes none.
+    Limits: system RAM is not reduced; a region is one buffer, so one GPU
+    write keeps all of it in RAM; a twin stays until its region closes or
+    is freed, and nothing moves when the budget shrinks (design step 9);
+    a reserve committed in parts closes its region at each commit, so its
+    twin is made again and copied whole; after each reset the first write
+    of a page takes one soft fault on the writing thread; a tool that uses
+    write watch on the same memory would hide writes; twin creation and
+    the budget query run on the executing title thread, once per twin,
+    timed. Left: 67.5b (GPU-written regions with tracked readback), 67.5c
+    (views and the pool), homes per 2 MiB section inside one region, a
+    copy queue, pages never written left out of the first copy, eviction
+    (design step 9), committed resources (67.2).
+    The memory line gains `VRAM twins`; the sections line gains the twins,
+    bytes and copies in, dirty pages by level, whole copies and the
+    regions kept in RAM by reason, with their bytes.
+    Proof: compiled for Linux and for a Windows target; the pure logic
+    (the bind table, coalescing, the budget rule, the counts) unit tested
+    headless, each guard removed on purpose and its test seen failing; the
+    reserve flag, the switch's registration and the hatch counts unit
+    tested. The Windows write-watch tests (`crates/api/tests/write_watch.rs`:
+    a write listed, the reset flag, a buffered and an unbuffered file read
+    into a watched page, W7's overlapped unbuffered read pending at a
+    reset and missed by the watch, a section view refused, an unwatched
+    reserve refused),
+    `anaconda-watch`'s own and the WARP tests
+    (`crates/d3d12/tests/twins.rs`) are compiled only. Not run on Windows,
+    on hardware or in the game; nothing measured.
+    What a run must show: the write-watch tests passing, the file reads
+    above all, as the title's `ReadFile` writes title memory from the
+    kernel (W7 failed as first written on the Windows CI runner, the OS
+    listing none of a pending read's pages, and now pins that miss); the WARP tests, which print a `skipped:` line when the
+    device refuses a heap over write-watched memory; on real hardware the `[graphics] VRAM twins:`
+    line; the three kept-in-RAM counts and their bytes, to see how much of
+    the draw-read memory the slice reaches; bytes copied in per frame
+    against the twins' bytes; `TwinCopyFailed` at 0; `TwinUnseenReads`,
+    to see whether the title opens such files at all; frame time and GPU
+    waits against the run with the switch off; frames equal to that run.

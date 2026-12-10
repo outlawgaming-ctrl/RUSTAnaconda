@@ -526,14 +526,16 @@ pub enum Hatch {
     /// a run shows none.
     ComputeEntryRebuilt,
     /// A draw entry text dropped to stay under `ANACONDA_DRAW_TEXT_MIB` was
-    /// lowered again from the title's code when the host asked for it: the
+    /// lowered again from the copy of the title's code kept for it when the
+    /// host asked for it: the
     /// lowering ran twice, the second time on the thread that asked
     /// (docs/shader-draw-form.md §12.4 step 66). Counted once per such
     /// lowering. Removed when draw halves are lowered at first draw.
     DrawTextRebuilt,
     /// A draw entry text dropped for the bound could not be lowered again:
-    /// the title's code at its address is gone or other. Its pipeline is
-    /// refused (§12.4 step 66). Removed with `DrawTextRebuilt`.
+    /// the lowering of its kept code failed, as it did not the first time,
+    /// so this is a bug. Its pipeline is refused (§12.4 step 66). Removed
+    /// with `DrawTextRebuilt`.
     DrawTextLost,
     /// A call of the queue's page mappings (queue slot 31) served as views
     /// of the pool's pages while `ANACONDA_QUEUE_TILE_MAPPINGS` asks for
@@ -542,13 +544,61 @@ pub enum Hatch {
     /// through a reserved buffer's tiles. Counted once per call served so.
     /// Removed when the tile path serves every call, or with the switch.
     PageMappingNotTiled,
+    /// A write-watched title region that draws read kept in system RAM
+    /// while `ANACONDA_VRAM_TWINS` asks for a card-memory twin: it did not
+    /// fit the card's budget less the reserve, or its buffer was refused
+    /// (docs/design.md §2.5; docs/shader-draw-form.md §12.4 step 67.5).
+    /// Counted once per region per open: a region opened again tries
+    /// again. Removed when residency (design step 9) moves regions.
+    TwinSpilled,
+    /// A title region that draws read and the OS does not write-watch (a
+    /// section view, a placeholder, a reserve made before the switch), so
+    /// it keeps the in-place path with `ANACONDA_VRAM_TWINS` on (§12.4
+    /// step 67.5). Counted once per region, at a draw's first read.
+    /// Removed at stage 67.5c, with page protection or tile homes for
+    /// views.
+    TwinNotWatched,
+    /// A title region that draws read and a dispatch is given or a value
+    /// write names, so it keeps the in-place path with
+    /// `ANACONDA_VRAM_TWINS` on: a twin the GPU writes needs the tracked
+    /// readback of design §2.3 (§12.4 step 67.5). A twin made before is
+    /// retired. A region only the GPU uses is not counted. Counted once
+    /// per region. Removed at stage 67.5b.
+    TwinGpuWritten,
+    /// A twin's copy-in failed (its watch read, a written range outside
+    /// it, the copy list or its send): the region left the twins (§12.4
+    /// step 67.5). Counted once per region. Removed when a run shows it
+    /// at 0.
+    TwinCopyFailed,
+    /// A twin let go of, or a region a draw read kept in system RAM,
+    /// because the title opened a file overlapped or unbuffered with
+    /// `ANACONDA_VRAM_TWINS` on: the OS may write such a read past the
+    /// write watch, so no twin is trusted for the rest of the run (§12.4
+    /// step 67.5). Counted once per region. The write-watch test of such a
+    /// read (W7) shows Windows does not list it, so the rule stays: removed
+    /// once the host routes the title's reads, or with the switch at stage
+    /// 67.6.
+    TwinUnseenReads,
+    /// A title reserve the OS refused with `MEM_WRITE_WATCH`, made again
+    /// without it while `ANACONDA_VRAM_TWINS` is on: its regions keep the
+    /// in-place path, counted `TwinNotWatched` when drawn (§12.4 step
+    /// 67.5). Counted once per reserve. Removed with the switch at stage
+    /// 67.6.
+    TwinReserveUnwatched,
+    /// The D3D12 Agility SDK was wanted (`ANACONDA_AGILITY_SDK=1`) and not
+    /// used: its files were absent or the runtime refused them, so devices
+    /// run on the OS's own D3D12, and what needs the newer runtime (GPU
+    /// upload heaps, design §2.1) is not there (step 67.0a). Counted once
+    /// per tally when the host's devices are made. Goes when the SDK is
+    /// fetched (`tools/agility-sdk/fetch.py`).
+    InboxRuntime,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 67] = [
+    pub const ALL: [Hatch; 74] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -616,6 +666,13 @@ impl Hatch {
         Hatch::DrawTextRebuilt,
         Hatch::DrawTextLost,
         Hatch::PageMappingNotTiled,
+        Hatch::TwinSpilled,
+        Hatch::TwinNotWatched,
+        Hatch::TwinGpuWritten,
+        Hatch::TwinCopyFailed,
+        Hatch::TwinUnseenReads,
+        Hatch::TwinReserveUnwatched,
+        Hatch::InboxRuntime,
     ];
 
     /// The hatch's position in [`Self::ALL`].

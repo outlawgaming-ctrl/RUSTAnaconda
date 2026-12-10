@@ -300,6 +300,11 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
         Hatch::BarrierFromHostState,
         executed.barriers_from_host_state,
     );
+    list::count(hatches, Hatch::TwinSpilled, executed.twins_spilled);
+    list::count(hatches, Hatch::TwinNotWatched, executed.twins_not_watched);
+    list::count(hatches, Hatch::TwinGpuWritten, executed.twins_gpu_written);
+    list::count(hatches, Hatch::TwinCopyFailed, executed.twins_copy_failed);
+    list::count(hatches, Hatch::TwinUnseenReads, executed.twins_unseen_reads);
     list::count(
         hatches,
         Hatch::MeshDrawFaultGuarded,
@@ -1394,6 +1399,11 @@ mod tests {
             heap_records_partly: 3,
             regions_learned_from_stop: 2,
             barriers_from_host_state: 6,
+            twins_spilled: 1,
+            twins_not_watched: 2,
+            twins_gpu_written: 3,
+            twins_copy_failed: 4,
+            twins_unseen_reads: 5,
             ..Executed::default()
         };
         executed.draws_refused.add(Unresolved::Memory);
@@ -1421,6 +1431,11 @@ mod tests {
         assert_eq!(hatches.get(Hatch::HeapRecordPartlyGiven), 3);
         assert_eq!(hatches.get(Hatch::RegionLearnedFromStop), 2);
         assert_eq!(hatches.get(Hatch::BarrierFromHostState), 6);
+        assert_eq!(hatches.get(Hatch::TwinSpilled), 1);
+        assert_eq!(hatches.get(Hatch::TwinNotWatched), 2);
+        assert_eq!(hatches.get(Hatch::TwinGpuWritten), 3);
+        assert_eq!(hatches.get(Hatch::TwinCopyFailed), 4);
+        assert_eq!(hatches.get(Hatch::TwinUnseenReads), 5);
         assert_eq!(hatches.get(Hatch::MeshDrawFaultGuarded), 0);
         assert_eq!(
             hatches.get(Hatch::DrawDropped),

@@ -16,7 +16,13 @@ use std::ops::Range;
 #[cfg(windows)]
 mod os;
 #[cfg(windows)]
-pub use os::WriteWatch;
+pub use os::{watched, WriteWatch};
+
+/// `MEM_WRITE_WATCH`: the allocation type flag that makes the OS keep which
+/// pages of a reserve are written. It goes on the reserve, and the OS
+/// watches no other memory (a section view, a placeholder). Named here on
+/// every platform, so crates whose tests run anywhere share one name.
+pub const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
 /// Bytes in a page, the unit writes are found in.
 const PAGE_SIZE: u64 = 4 * 1024;
