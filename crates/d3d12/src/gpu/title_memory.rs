@@ -14,6 +14,7 @@
 
 use super::after_work::AfterWork;
 use super::blit::buffer_desc;
+use super::context::Adapter;
 use super::context::GpuContext;
 use super::draw::{compile_queue_counts, DrawPipelines};
 use super::replay::{Replayer, Resolve};
@@ -23,7 +24,9 @@ use crate::completions::PAGE_BYTES;
 use crate::open_slot::{opened_meanwhile, release_wait, Claim, OpenSlot, ReleaseWait};
 use crate::options::Opening;
 use anaconda_measure::memory::TITLE_HEAPS_OPENED;
-use anaconda_memory::homes::{aligned, HOME_ALIGNMENT};
+use anaconda_memory::homes::{
+    aligned, freed, rounded, HomeCounts, HomeFree, HomeKept, HOME_ALIGNMENT,
+};
 use anaconda_memory::list::indirect::WrittenCounts;
 use anaconda_memory::list::replay::{refuse_all, Executed, Frame};
 use anaconda_memory::list::resolve::StopsRead;
@@ -317,6 +320,29 @@ pub struct TitleHeaps {
     /// The card-memory twins' shared state, when `ANACONDA_VRAM_TWINS` is
     /// on and the probe passed ([`TitleHeaps::with_vram_twins`]).
     twins: Option<Twins>,
+    /// The upload homes' shared state, when `ANACONDA_UPLOAD_HOMES` is on
+    /// ([`TitleHeaps::with_upload_homes`]).
+    homes: Option<Homes>,
+    /// The most bytes twins and upload homes together may hold on the card
+    /// (`ANACONDA_VRAM_MIB`), 0 for no cap but the card's budget.
+    vram_cap: u64,
+}
+
+/// What the heaps keep for the upload homes beyond each region
+/// (docs/shader-draw-form.md §12.4 step 67.6).
+struct Homes {
+    /// The running totals, shared with the held regions.
+    counts: Arc<HomeCounts>,
+    /// Whether the device makes them and the start-up probe passed: when
+    /// not, each wanted home is counted and kept in system RAM.
+    available: bool,
+    /// The adapter whose card budget a home must fit.
+    adapter: Option<Adapter>,
+    /// A card budget to use in place of the OS's, for tests.
+    budget: Option<u64>,
+    /// Held while a home is judged and made, so two title threads never
+    /// both fit the last of the budget.
+    making: Mutex<()>,
 }
 
 /// What the heaps keep for the card-memory twins beyond each region's
@@ -330,9 +356,6 @@ struct Twins {
     failed: Arc<Mutex<Vec<u64>>>,
     /// A card budget to use in place of the OS's, for tests.
     budget: Option<u64>,
-    /// The most bytes all twins may hold (`ANACONDA_VRAM_MIB`), 0 for no
-    /// cap but the card's budget.
-    cap: u64,
 }
 
 /// The replayer's counts the measure line says, as of its last execute
@@ -381,6 +404,8 @@ pub(crate) struct Held {
     writes_refused_logged: bool,
     /// The card-memory twins' bookkeeping; `None` while they are off.
     twins: Option<HeldTwins>,
+    /// The upload homes' counts; `None` while they are off.
+    homes: Option<Arc<HomeCounts>>,
 }
 
 /// The twins' bookkeeping under the held lock: short lists, so an execute
@@ -569,11 +594,12 @@ impl Drop for OpenUnwind<'_> {
 }
 
 impl Held {
-    /// How many regions are open, and so resident.
+    /// How many regions of title RAM are open, and so resident; upload
+    /// homes are not counted.
     fn opened(&self) -> usize {
         self.regions
             .values()
-            .filter(|r| r.opened.get().is_some())
+            .filter(|r| r.opened.get().is_some() && !r.is_home())
             .count()
     }
 
@@ -582,6 +608,32 @@ impl Held {
         let at = self.map.find(address)?;
         let region = &self.regions[&at.resource.0];
         Some((region.base, region.len))
+    }
+
+    /// The base and bytes of the upload home that holds `address`, if one
+    /// does.
+    fn home_of(&self, address: u64) -> Option<(u64, u64)> {
+        let at = self.map.find(address)?;
+        let region = self.regions.get(&at.resource.0)?;
+        region.is_home().then_some((region.base, region.len))
+    }
+
+    /// The upload homes' counts, when `address` lies in a home: the
+    /// host's CPU reads there are uncached, so slow (design §2.1).
+    pub(crate) fn home_counts_at(&self, address: u64) -> Option<Arc<HomeCounts>> {
+        self.home_of(address)?;
+        self.homes.clone()
+    }
+
+    /// Drops the region at `base` from the map, which a free took whole.
+    /// A home's heap goes with it.
+    fn forget(&mut self, base: u64) {
+        self.map.unmap(base);
+        if let Some(region) = self.regions.remove(&base) {
+            if let (true, Some(counts)) = (region.is_home(), &self.homes) {
+                counts.gone(region.len);
+            }
+        }
     }
 
     /// Logs, the first time in the run, that the open region at `base`
@@ -627,7 +679,8 @@ impl Held {
     /// Not while it is opening ([`SharedHeld::until_opened`]), and only
     /// with no GPU work able to use it, so its twin goes at once.
     fn close(&mut self, base: u64) {
-        if let Some(region) = self.regions.get_mut(&base) {
+        // A home is the title's memory itself: closing it would free it.
+        if let Some(region) = self.regions.get_mut(&base).filter(|r| !r.is_home()) {
             region.opened.close();
             if let (Some(_), Some(twins)) = (region.twin.closed(), &mut self.twins) {
                 twins.let_go(base, region.len);
@@ -639,6 +692,10 @@ impl Held {
     /// its place, after `used` is taken. Unchanged with twins off.
     fn bind_twin(&mut self, opened: Opened, used: Use) -> Opened {
         let (_, base, len) = opened;
+        // A home is in card memory already: it never wants a twin.
+        if self.regions.get(&base).is_some_and(Region::is_home) {
+            return opened;
+        }
         // A write the dispatch will be refused for leaves the twin be.
         let refused = used == Use::Write
             && (self.writes_refused(base).is_some() || region_dwords(len).is_none());
@@ -761,6 +818,12 @@ struct Region {
 }
 
 impl Region {
+    /// Whether the region is an upload home: card memory with no RAM
+    /// behind it, open for its life.
+    fn is_home(&self) -> bool {
+        self.opened.get().is_some_and(|m| m.mapped().is_some())
+    }
+
     /// Why the open buffer over the region takes no unordered access.
     fn writes_refused(&self) -> Option<&Arc<str>> {
         self.opened.get()?.writes_refused()
@@ -819,6 +882,8 @@ impl TitleHeaps {
             releases: Mutex::default(),
             released: Mutex::default(),
             twins: None,
+            homes: None,
+            vram_cap: 0,
         }
     }
 
@@ -869,9 +934,96 @@ impl TitleHeaps {
             copier: Arc::default(),
             failed: Arc::default(),
             budget: None,
-            cap: 0,
         });
         self
+    }
+
+    /// These heaps, homing the commits the title asks
+    /// [`GpuMemory::allocate`] for in GPU upload heaps judged against
+    /// `adapter`'s card budget (`ANACONDA_UPLOAD_HOMES`,
+    /// docs/shader-draw-form.md §12.4 step 67.6); when not `available`
+    /// (no upload heaps, or the probe failed) each is counted and kept in
+    /// system RAM.
+    pub fn with_upload_homes(mut self, available: bool, adapter: Option<Adapter>) -> TitleHeaps {
+        let counts = Arc::new(HomeCounts::default());
+        self.held.lock().unwrap().homes = Some(counts.clone());
+        self.homes = Some(Homes {
+            counts,
+            available,
+            adapter,
+            budget: None,
+            making: Mutex::new(()),
+        });
+        self
+    }
+
+    /// These heaps, their upload homes judged against a card budget of
+    /// `bytes` with no usage, in place of the OS's: for tests.
+    pub fn with_home_budget(mut self, bytes: u64) -> TitleHeaps {
+        if let Some(homes) = &mut self.homes {
+            homes.budget = Some(bytes);
+        }
+        self
+    }
+
+    /// The bytes twins and upload homes hold on the card now, which the
+    /// one cap bounds together.
+    fn card_bytes(&self) -> u64 {
+        let twins = self
+            .twins
+            .as_ref()
+            .map_or(0, |t| t.counts.seen().twin_bytes);
+        let homes = self.homes.as_ref().map_or(0, |h| h.counts.bytes());
+        twins.saturating_add(homes)
+    }
+
+    /// [`GpuMemory::allocate`] with homes on: a home of `len` bytes,
+    /// rounded, or why it keeps system RAM, counted.
+    fn make_home(&self, homes: &Homes, len: u64) -> Result<u64, HomeKept> {
+        let _making = homes.making.lock().unwrap_or_else(PoisonError::into_inner);
+        let rounded_len = rounded(len).ok_or(HomeKept::Spilled);
+        let made = rounded_len.and_then(|len| {
+            if !homes.available {
+                return Err(HomeKept::NotAvailable);
+            }
+            let budget = match homes.budget {
+                Some(bytes) => Some((bytes, 0)),
+                None => homes
+                    .adapter
+                    .as_ref()
+                    .and_then(Adapter::video_memory)
+                    .map(|v| (v.local.budget, v.local.usage)),
+            };
+            let fitted = budget.is_some_and(|(budget, usage)| fits(budget, usage, len, 0))
+                && within_cap(self.vram_cap, self.card_bytes(), len, 0);
+            if !fitted {
+                return Err(HomeKept::Spilled);
+            }
+            let started = Instant::now();
+            let memory = TitleMemory::upload(&self.device, len).map_err(|why| {
+                eprintln!("[graphics] upload homes: {why}; the commit stays in system RAM");
+                HomeKept::Spilled
+            })?;
+            let base = memory.mapped().expect("an upload home is mapped");
+            let mut held = self.held.lock().unwrap();
+            if let Err(e) = held.map.map(base, len, ResourceId(base), 0) {
+                eprintln!("[graphics] upload homes: {e}; the commit stays in system RAM");
+                return Err(HomeKept::Spilled);
+            }
+            let region = Region {
+                base,
+                len,
+                opened: OpenSlot::Open(memory),
+                twin: Twin::None,
+            };
+            held.regions.insert(base, region);
+            homes.counts.made(len, started.elapsed());
+            Ok(base)
+        });
+        if let Err(why) = made {
+            homes.counts.kept(why, rounded_len.unwrap_or(len));
+        }
+        made
     }
 
     /// These heaps, their twins together holding at most `bytes` of card
@@ -879,9 +1031,7 @@ impl TitleHeaps {
     /// A region past it keeps the in-place path, counted
     /// `Hatch::TwinSpilled`.
     pub fn with_twin_cap(mut self, bytes: u64) -> TitleHeaps {
-        if let Some(twins) = &mut self.twins {
-            twins.cap = bytes;
-        }
+        self.vram_cap = bytes;
         self
     }
 
@@ -989,7 +1139,8 @@ impl TitleHeaps {
                 .video_memory()
                 .map(|v| (v.local.budget, v.local.usage)),
         };
-        let held = twins.counts.seen().twin_bytes;
+        // Homes and twins share the one cap.
+        let held = self.card_bytes();
         let mut pending = 0u64;
         wanted
             .into_iter()
@@ -1000,7 +1151,7 @@ impl TitleHeaps {
                 };
                 let fitted = budget
                     .is_some_and(|(budget, usage)| fits(budget, usage, len, pending))
-                    && within_cap(twins.cap, held, len, pending);
+                    && within_cap(self.vram_cap, held, len, pending);
                 if !fitted {
                     return (base, len, Err(Kept::Spilled));
                 }
@@ -1192,8 +1343,7 @@ impl TitleHeaps {
         }
         for (base, how) in touched {
             if how == Freed::Whole {
-                held.map.unmap(base);
-                held.regions.remove(&base);
+                held.forget(base);
             }
         }
         true
@@ -1227,6 +1377,26 @@ impl TitleHeaps {
             after_work.finish();
         }
         stops
+    }
+}
+
+impl Drop for TitleHeaps {
+    fn drop(&mut self) {
+        // shortcut: homes still held are leaked, as title threads may still
+        // write them through their pointers after the heaps go; the
+        // process ends after a run. Free them through `release` (as tests
+        // do) if heaps are ever dropped mid-run.
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let homes: Vec<u64> = held
+            .regions
+            .values()
+            .filter(|r| r.is_home())
+            .map(|r| r.base)
+            .collect();
+        for base in homes {
+            held.map.unmap(base);
+            std::mem::forget(held.regions.remove(&base));
+        }
     }
 }
 
@@ -1292,6 +1462,28 @@ impl GpuMemory for TitleHeaps {
     }
 
     fn release(&self, address: u64, len: u64, free: &mut dyn FnMut() -> bool) -> bool {
+        let home = self.held.lock().unwrap().home_of(address);
+        let counts = self.homes.as_ref().map(|h| h.counts.clone());
+        // A home is no host memory: the host's free is never called.
+        let mut home_free = home.map(|(base, home_len)| {
+            move || match freed(base, home_len, address, len) {
+                HomeFree::Release => true,
+                HomeFree::NotHome | HomeFree::Refuse => false,
+                HomeFree::Decommit { offset, len } => {
+                    // SAFETY: inside the home, mapped while it is held; no
+                    // GPU work can use it, as the free settles first.
+                    unsafe { std::ptr::write_bytes((base + offset) as *mut u8, 0, len as usize) };
+                    if let Some(counts) = &counts {
+                        counts.decommitted();
+                    }
+                    true
+                }
+            }
+        });
+        let free: &mut dyn FnMut() -> bool = match &mut home_free {
+            Some(home_free) => home_free,
+            None => free,
+        };
         // A held write may target the pages: it lands before they are
         // freed, never into memory reused after. A write elsewhere never
         // depended on the free, so it is not waited for (§12.4 step 62).
@@ -1345,6 +1537,15 @@ impl GpuMemory for TitleHeaps {
             drop(releases);
             return self.free_regions(held, address, len, free);
         }
+    }
+
+    fn allocate(&self, len: u64) -> Option<Result<u64, HomeKept>> {
+        let homes = self.homes.as_ref()?;
+        Some(self.make_home(homes, len))
+    }
+
+    fn homed(&self, address: u64) -> bool {
+        self.held.lock().unwrap().home_of(address).is_some()
     }
 
     fn region(&self, address: u64) -> Option<(u64, u64)> {
@@ -1438,7 +1639,7 @@ impl GpuMemory for TitleHeaps {
             compile,
             key_bytes,
             twins: self.twins.as_ref().map(|t| t.counts.seen()),
-            homes: None,
+            homes: self.homes.as_ref().map(|h| h.counts.seen()),
         })
     }
 

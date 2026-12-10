@@ -668,14 +668,23 @@ impl DrawResolver {
             // A `u32` read off its alignment is undefined behaviour.
             return Err(format!("{at:#x} is not dword-aligned"));
         }
-        let region = self.held.lock().unwrap().region_of(at);
-        let held = region.filter(|&(base, len)| at + bytes <= base + len);
-        match held {
+        let (region, home) = {
+            let held = self.held.lock().unwrap();
+            (held.region_of(at), held.home_counts_at(at))
+        };
+        let region = region.filter(|&(base, len)| at + bytes <= base + len);
+        match region {
             None => Err(format!("no committed region holds all {bytes} bytes")),
             Some(_) if !title_memory::readable(at, bytes) => {
                 Err(format!("not all {bytes} bytes are readable pages"))
             }
-            Some(region) => Ok(region),
+            Some(region) => {
+                // The caller reads them now: uncached in an upload home.
+                if let Some(home) = home {
+                    home.read(bytes);
+                }
+                Ok(region)
+            }
         }
     }
 
