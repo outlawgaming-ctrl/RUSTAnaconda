@@ -129,6 +129,7 @@ mod tests {
             queue_tile_mappings: false,
             vram_twins: false,
             vram_cap_bytes: 0,
+            upload_homes: false,
         }
     }
 

@@ -62,6 +62,9 @@ pub const VRAM_TWINS_SWITCH: &str = "ANACONDA_VRAM_TWINS";
 /// Switch naming the most MiB of title memory the card-memory twins may
 /// hold (docs/shader-draw-form.md §12.4 step 67.5).
 pub const VRAM_MIB_SWITCH: &str = "ANACONDA_VRAM_MIB";
+/// Switch homing title memory in GPU upload heaps
+/// (docs/shader-draw-form.md §12.4 step 67.6).
+pub const UPLOAD_HOMES_SWITCH: &str = "ANACONDA_UPLOAD_HOMES";
 /// Bytes in one MiB, for [`VRAM_MIB_SWITCH`].
 const BYTES_PER_MIB: u64 = 1 << 20;
 
@@ -203,8 +206,12 @@ pub struct Options {
     pub vram_twins: bool,
     /// The most bytes of title memory the twins may hold on the card, from
     /// [`VRAM_MIB_SWITCH`] (docs/shader-draw-form.md §12.4 step 67.5); 0
-    /// for no cap but the card's budget.
+    /// for no cap but the card's budget. The upload homes share it.
     pub vram_cap_bytes: u64,
+    /// Whether write-combined title memory the host places is homed in GPU
+    /// upload heaps, from [`UPLOAD_HOMES_SWITCH`] (docs/shader-draw-form.md
+    /// §12.4 step 67.6): the title's device runs the homes' probe at start.
+    pub upload_homes: bool,
 }
 
 impl Options {
@@ -243,6 +250,7 @@ impl Options {
             vram_cap_bytes: switches
                 .count(VRAM_MIB_SWITCH)
                 .saturating_mul(BYTES_PER_MIB),
+            upload_homes: switches.flag(UPLOAD_HOMES_SWITCH),
         })
     }
 }
@@ -341,6 +349,7 @@ mod tests {
                 queue_tile_mappings: false,
                 vram_twins: false,
                 vram_cap_bytes: 10240 * BYTES_PER_MIB,
+                upload_homes: false,
             })
         );
     }
@@ -369,6 +378,7 @@ mod tests {
             (QUEUE_TILE_MAPPINGS_SWITCH, "1"),
             (VRAM_TWINS_SWITCH, "1"),
             (VRAM_MIB_SWITCH, "6144"),
+            (UPLOAD_HOMES_SWITCH, "1"),
         ]);
         assert_eq!(
             Options::from_switches(&s),
@@ -394,6 +404,7 @@ mod tests {
                 queue_tile_mappings: true,
                 vram_twins: true,
                 vram_cap_bytes: 6144 * BYTES_PER_MIB,
+                upload_homes: true,
             })
         );
     }
