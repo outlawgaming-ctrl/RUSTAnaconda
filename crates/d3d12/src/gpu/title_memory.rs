@@ -27,7 +27,8 @@ use anaconda_memory::list::resolve::StopsRead;
 use anaconda_memory::list::Recording;
 use anaconda_memory::{
     if_free, AddressMap, CompileCounts, Descriptions, DrawPipeline, Freed, GpuMemory, GpuWaits,
-    HostCounters, KeyBytes, PipelineCounts, Placement, ReleaseCounts, ResourceId, WaitCaller,
+    HostCounters, KeyBytes, PipelineCounts, Placement, ReleaseCounts, ReleaseQueue, Released,
+    ResourceId, WaitCaller,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::c_void;
@@ -201,6 +202,11 @@ pub struct TitleHeaps {
     /// measure line (docs/shader-draw-form.md §12.4 step 62). Locked only
     /// to count or copy, after any other lock.
     releases: Mutex<ReleaseCounts>,
+    /// The committed resources the title released for good, let go of
+    /// once the execute after their release has settled
+    /// ([`TitleHeaps::let_go`], docs/shader-draw-form.md §12.4 step 66).
+    /// Locked only to push or take, after any other lock.
+    released: Mutex<ReleaseQueue>,
 }
 
 /// The replayer's counts the measure line says, as of its last execute
@@ -503,6 +509,7 @@ impl TitleHeaps {
             replay: None,
             replay_seen: Mutex::default(),
             releases: Mutex::default(),
+            released: Mutex::default(),
         }
     }
 
@@ -680,13 +687,30 @@ impl TitleHeaps {
         true
     }
 
+    /// Lets go of the resources released before the last execute, with
+    /// `replayer` settled, so the GPU has run every list that could name
+    /// them ([`ReleaseQueue`]): replay's state for them goes now, and their records and
+    /// memory once every held write queued before them is made
+    /// (docs/shader-draw-form.md §12.4 step 66). Never waits.
+    fn let_go(&self, replayer: &mut Replayer) {
+        let released = lock_released(&self.released).due();
+        if released.is_empty() {
+            return;
+        }
+        let keeps = replayer.released(released);
+        self.after_work(Vec::new(), Box::new(move || drop(keeps)));
+    }
+
     /// [`GpuMemory::finish_work`]: settles the last execute and makes the
     /// held writes, then returns the stop reasons the settled lists reached
     /// that no execute has reported.
     pub fn settle(&self) -> StopsRead {
-        let stops = self
-            .idle(WaitCaller::FinishWork)
-            .map_or(StopsRead::default(), |mut replayer| replayer.take_stops());
+        let stops =
+            self.idle(WaitCaller::FinishWork)
+                .map_or(StopsRead::default(), |mut replayer| {
+                    self.let_go(&mut replayer);
+                    replayer.take_stops()
+                });
         if let Some(after_work) = &self.after_work {
             after_work.finish();
         }
@@ -893,6 +917,16 @@ impl GpuMemory for TitleHeaps {
         self.settle()
     }
 
+    /// With a replayer, queued for the next execute or settle, which let
+    /// go once the GPU has run what could use it; without one, dropped
+    /// behind the held writes, or at once.
+    fn resource_released(&self, released: Released) {
+        match &self.replay {
+            Some(_) => lock_released(&self.released).push(released),
+            None => self.after_work(Vec::new(), Box::new(move || drop(released))),
+        }
+    }
+
     fn execute(&self, lists: &[&Recording]) -> Executed {
         match &self.replay {
             // A panic inside an execute poisons the lock, as for `held`:
@@ -900,6 +934,14 @@ impl GpuMemory for TitleHeaps {
             // host list left half recorded.
             Some(replayer) => {
                 let mut replayer = replayer.lock().unwrap();
+                // Settled first, as the execute would, so the resources
+                // released since the last one are let go of before this
+                // execute's lists can name a new one at their address.
+                replayer.settle(WaitCaller::Execute);
+                self.let_go(&mut replayer);
+                // Those released since the last execute may be named by
+                // lists recorded before their release: kept past this one.
+                lock_released(&self.released).executing();
                 let executed = replayer.execute(lists);
                 self.replay_seen
                     .lock()
@@ -910,6 +952,12 @@ impl GpuMemory for TitleHeaps {
             None => refuse_all(lists),
         }
     }
+}
+
+/// The released resources queued, also after a panic poisoned the lock:
+/// a push or a take leaves the list whole.
+fn lock_released(released: &Mutex<ReleaseQueue>) -> MutexGuard<'_, ReleaseQueue> {
+    released.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The base of the allocation that holds `address`.

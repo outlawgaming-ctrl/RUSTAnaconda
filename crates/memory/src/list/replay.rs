@@ -1136,6 +1136,15 @@ impl Stale {
         !self.lost && self.left.is_empty()
     }
 
+    /// Forgets the title's `resource`, a buffer or texture at `address`
+    /// it released for good (docs/shader-draw-form.md §12.4 step 66): a
+    /// resource made later with the same object or address starts in step
+    /// and never named.
+    pub fn released(&mut self, resource: u64, address: u64) {
+        self.left.remove(&resource);
+        self.buffers.released(address);
+    }
+
     /// Whether a barrier call that was not recorded put every resource out
     /// of step for the rest of the run.
     pub fn lost(&self) -> bool {
@@ -3343,6 +3352,21 @@ mod tests {
                 kind: HostBarrier::Discard { after: 0x4 },
             }]
         );
+    }
+
+    #[test]
+    fn a_released_resource_is_back_in_step() {
+        let mut stale = Stale::default();
+        let mut r = bound();
+        let unknown = barrier(&mut r, &[[2, 0x1f]]);
+        r.push(unknown);
+        super::replay(&[&r], &mut Fake::default(), &mut stale);
+        assert!(!stale.in_step());
+        // Another resource's release leaves it out of step.
+        stale.released(RESOURCE + 0x40, 0x9000);
+        assert!(!stale.in_step());
+        stale.released(RESOURCE, 0x9000);
+        assert!(stale.in_step());
     }
 
     #[test]

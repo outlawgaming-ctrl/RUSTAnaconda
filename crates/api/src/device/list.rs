@@ -78,7 +78,7 @@ use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// The bytes of one object pointer in an array the title passes.
 pub(super) const POINTER_BYTES: usize = 8;
@@ -351,6 +351,11 @@ fn record(
 /// `kind` this module made. It is read through the system first: looking
 /// at its vtable would fault on a pointer that is not readable.
 pub(super) fn host_object(id: u64, kind: usize) -> bool {
+    // A resource's record may be freed (§12.4 step 66): its word is only
+    // looked up.
+    if kind == RESOURCE_KIND {
+        return host_resource(id).is_some();
+    }
     title_bytes(id, POINTER_BYTES as u64).is_some() && is_kind(id as *const c_void, kind)
 }
 
@@ -1406,11 +1411,13 @@ fn buffer_copied(on: bool, this: *const List, words: Words) -> u32 {
     record(on, this, COPY_BUFFER_REGION, words, |_| {
         let (dst, src) = (host_resource(dst)?, host_resource(src)?);
         (dst.title && src.title).then_some(())?;
-        let buffer = |r: &'static super::Resource| Buffer {
-            address: r.address,
-            desc: &r.desc,
-        };
-        let copy = BufferCopy::checked(buffer(dst), dst_offset, buffer(src), src_offset, bytes)?;
+        fn buffer(r: &super::Resource) -> Buffer<'_> {
+            Buffer {
+                address: r.address,
+                desc: &r.desc,
+            }
+        }
+        let copy = BufferCopy::checked(buffer(&dst), dst_offset, buffer(&src), src_offset, bytes)?;
         // A copy that cannot land at the execute is counted there; one
         // whose destination is not writable now is not served.
         title_writable(copy.dst, copy.bytes).then_some(())?;
@@ -1518,10 +1525,7 @@ static DISPATCH_ARGUMENTS: AtomicU32 = AtomicU32::new(0);
 /// `offset` in the buffer resource object `arguments`, with where they lie
 /// and the buffer; `None` when `arguments` is no buffer this module made,
 /// the argument's bytes pass its width, or they cannot be read.
-fn dispatch_argument(
-    arguments: u64,
-    offset: u64,
-) -> Option<([u32; 3], u64, &'static super::Resource)> {
+fn dispatch_argument(arguments: u64, offset: u64) -> Option<([u32; 3], u64, Arc<super::Resource>)> {
     let resource = host_resource(arguments)?;
     let buffer = Buffer {
         address: resource.address,
@@ -1552,7 +1556,7 @@ fn log_argument(what: &str, groups: [u32; 3], at: u64, resource: &super::Resourc
 pub(super) fn indirect_argument(
     arguments: u64,
     offset: u64,
-) -> Option<(Argument, &'static super::Resource)> {
+) -> Option<(Argument, Arc<super::Resource>)> {
     let resource = host_resource(arguments)?;
     let buffer = Buffer {
         address: resource.address,
@@ -1581,7 +1585,7 @@ pub(super) fn mesh_argument(arguments: u64, offset: u64) -> Option<Argument> {
         match dispatch_argument(arguments, offset) {
             Some((groups, at, resource)) => {
                 if first || nonzero_logged(groups, &NONZERO_MESH_ARGUMENTS) {
-                    log_argument("indirect mesh argument", groups, at, resource)
+                    log_argument("indirect mesh argument", groups, at, &resource)
                 }
             }
             None if first => eprintln!(
@@ -1605,7 +1609,7 @@ pub(super) fn log_dispatch_argument(arguments: u64, offset: u64) {
     }
     match dispatch_argument(arguments, offset) {
         Some((groups, at, resource)) => {
-            log_argument("indirect dispatch argument", groups, at, resource)
+            log_argument("indirect dispatch argument", groups, at, &resource)
         }
         None => eprintln!(
             "[graphics] frame {}: indirect dispatch argument at {offset:#x} in {arguments:#x}: \
@@ -1627,7 +1631,7 @@ pub(super) fn log_program_dispatch_argument(program: Option<usize>, arguments: u
             &format!("indirect dispatch argument of program {program}"),
             groups,
             at,
-            resource,
+            &resource,
         ),
         None => eprintln!(
             "[graphics] frame {}: indirect dispatch argument of program {program} at {offset:#x} \

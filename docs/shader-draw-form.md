@@ -6043,3 +6043,85 @@ compute, and drawn from what the waves exported.
     pipeline's creation or the dispatch in its list. If the lost
     pipelines hold the most table entries the fix is the buffered
     tables for mesh waves entries (step 65).
+66. Built, the largest host memory holders bounded or counted (design
+    §2.1, §2.5; coding rule 19). A long replay's host memory grew for the
+    whole run. The second pass of the diagnosis ranks the holders: draw
+    entry texts the api lowered at pipeline creation, drawn or not, held
+    at twice their length (the largest, several GiB); a 4 KiB object page
+    leaked for every create call, growing with run length; the title's
+    shader code copied as cache keys; the host's copies of draw texts;
+    and made compute entries the host never took. Committed resources
+    were few in the diagnosed run (14, 64 MiB): freeing them, (b), is a
+    correctness fix, not the cause of the growth.
+    (a) A `[measure] memory` line every `ANACONDA_MEMORY_LINE_FRAMES`
+    presented frames (`Kind::Debug`, 600; 0 for the end line only):
+    resident, Rust heap, and each large holder: committed resources live,
+    made and waiting to free; draw text held, texts dropped for the bound,
+    lowered again and lost; compute entries left; the objects kept for
+    the run by kind, with their count and bytes (resources over title
+    memory among them); with a host GPU its compute text compiling, keys
+    aside and text queued. Each is a running total kept where the holder
+    adds or removes, so the line walks no map; a holder another thread
+    has locked reads `busy` rather than waiting.
+    (b) A resource counts its references (`AddRef`, `Release`). After a
+    committed resource's last release its record leaves the registry at
+    once, its buffer ranges leave the write targets (a buffer made later
+    at its address starts unmarked), and its memory, record and host
+    textures go when the host GPU lets go of it: once the execute after
+    the release has settled, so a list recorded before the release and
+    executed after it still finds them; the memory is freed behind every
+    held write. No wait is added on the title thread. A resource over
+    title memory keeps its record, as descriptors made from it may name
+    its object: `Hatch::ResourceKeptPastRelease`, once per resource, and
+    counted among the objects kept. `Map`, `GetDesc` and
+    `GetGPUVirtualAddress` look the object up in the registry and refuse
+    one that is not there.
+    (c) A draw entry's text is held once (`anaconda_memory::ShaderText`,
+    an `Arc<str>` of its length, not twice it); the host's compiled
+    entries and made pipelines are keyed by its SHA-256, hashed when the
+    host first asks, and the text is dropped once its entries are
+    compiled. The texts not yet compiled are kept under
+    `ANACONDA_DRAW_TEXT_MIB` (`Kind::Performance`, 512; 0 reads as 512):
+    past it the oldest are dropped, and one the host then asks for is
+    lowered again from the title's code, read again at its address and
+    checked by its hash, on the thread that asked: `Hatch::DrawTextRebuilt`.
+    When that code is gone or other, `Hatch::DrawTextLost` and its
+    pipeline is refused. The newest text is never dropped.
+    (d) The report, vertex, pixel, mesh, draw entries and compute program
+    caches are keyed by the SHA-256 of the title's code, taken once
+    where the code is read for the pipeline and passed down, not by a
+    copy of the code.
+    (e) Made compute entries the host has not taken are kept up to
+    `ANACONDA_COMPUTE_ENTRIES_MIB` (`Kind::Performance`, 256; 0 reads as
+    256), their text shrunk to its length. Past it the oldest are dropped
+    and only their code kept; one the host then takes is lowered again on
+    the thread that asked, `Hatch::ComputeEntryRebuilt`. The newest is
+    never dropped.
+    Not bounded, only counted: the objects other than committed resources
+    (one page each, for the run), the code of untaken compute programs,
+    and the host textures of resources over title memory. Where title
+    memory and committed resources live on the GPU is step 67.
+    Risks: a lowering again runs under the host's pipeline lock, on the
+    thread that first draws the description; a title that releases a
+    resource one time too many, a bug, may release a new resource made
+    at a reused record address; a list executed two executes after a
+    release of what it names still reads freed memory, as D3D12 forbids.
+    Proof: compiled for Linux and for a Windows target; unit tested
+    headless (the line and its cadence, the objects counted by kind,
+    reference counts and the last release, an unknown object refused
+    unread, a released buffer forgotten by the write targets and by the
+    replay's written and stale sets, a release let go only after the
+    next execute, shader text held once and counted once, the text bound
+    dropping the oldest and making it again, a text lost when its code is
+    other, the compute entry bound and its rebuild counted, the program
+    numbers by hash); the guards of (b), (c), (e), the text bound and the
+    write targets' forgetting each seen failing without them. No test
+    lowers a real container a second time: the tests hold no title code.
+    The WARP test of a released resource's texture going once the
+    execute after its release has settled is compiled only. Not run on WARP or in the game; nothing
+    measured.
+    What a run must show: the memory line flat after load; `draw text`
+    at or under its bound; `committed waiting to free` near 0;
+    `DrawTextRebuilt`, `DrawTextLost` and `ComputeEntryRebuilt` and their
+    cost; the objects kept by kind, to choose what to free next; pipeline
+    create time no worse than before.

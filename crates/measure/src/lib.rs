@@ -511,13 +511,37 @@ pub enum Hatch {
     /// device's own fault lines. Removed with the guard in the step that
     /// fixes the fault.
     MeshDrawFaultGuarded,
+    /// A resource over title memory whose last reference the title
+    /// released: its record and host textures are kept, as descriptors
+    /// made from it name its object and may still be used
+    /// (docs/shader-draw-form.md §12.4 step 66). Counted once per such
+    /// resource. Removed when views carry what they need and the address
+    /// table of design §2.1 replaces the object (step 67).
+    ResourceKeptPastRelease,
+    /// An untaken compute entry dropped to stay under
+    /// `ANACONDA_COMPUTE_ENTRIES_MIB` was lowered a second time when the
+    /// host took it: the lowering ran twice, the second time on the thread
+    /// that asked (docs/shader-draw-form.md §12.4 step 66). Counted once
+    /// per such take. Removed when entries are lowered at first dispatch or
+    /// a run shows none.
+    ComputeEntryRebuilt,
+    /// A draw entry text dropped to stay under `ANACONDA_DRAW_TEXT_MIB` was
+    /// lowered again from the title's code when the host asked for it: the
+    /// lowering ran twice, the second time on the thread that asked
+    /// (docs/shader-draw-form.md §12.4 step 66). Counted once per such
+    /// lowering. Removed when draw halves are lowered at first draw.
+    DrawTextRebuilt,
+    /// A draw entry text dropped for the bound could not be lowered again:
+    /// the title's code at its address is gone or other. Its pipeline is
+    /// refused (§12.4 step 66). Removed with `DrawTextRebuilt`.
+    DrawTextLost,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 62] = [
+    pub const ALL: [Hatch; 66] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -580,6 +604,10 @@ impl Hatch {
         Hatch::PageMappingRemade,
         Hatch::GpuStepLimitHit,
         Hatch::MeshDrawFaultGuarded,
+        Hatch::ResourceKeptPastRelease,
+        Hatch::ComputeEntryRebuilt,
+        Hatch::DrawTextRebuilt,
+        Hatch::DrawTextLost,
     ];
 
     /// The hatch's position in [`Self::ALL`].

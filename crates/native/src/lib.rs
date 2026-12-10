@@ -45,7 +45,7 @@ pub mod table;
 pub mod thunk;
 pub mod tls;
 
-pub use context::{with_run, RunContext};
+pub use context::{with_current, with_run, RunContext};
 pub use load::{load, Loaded};
 pub use patch::{Applied, PatchError, Patching};
 pub use run_end::{Outcome, Stop, StopReason};

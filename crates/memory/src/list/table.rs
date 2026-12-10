@@ -174,6 +174,19 @@ impl Ranges {
         self.widest = self.widest.max(bytes);
     }
 
+    /// Forgets every range that starts among the `bytes` at `base`. The
+    /// widest ever held stays: it only bounds a lookup's scan.
+    fn remove_within(&mut self, base: u64, bytes: u64) {
+        let starts: Vec<u64> = self
+            .widths
+            .range(base..base.saturating_add(bytes.max(1)))
+            .map(|(&at, _)| at)
+            .collect();
+        for at in starts {
+            self.widths.remove(&at);
+        }
+    }
+
     /// How many it holds, and the widest ever held.
     fn counts(&self) -> RangeCounts {
         RangeCounts {
@@ -263,6 +276,21 @@ impl WriteTargets {
     /// arguments buffer.
     pub fn add_mesh_arguments(&mut self, address: u64, bytes: u64) {
         self.mesh_arguments.insert(address, bytes, false);
+    }
+
+    /// Forgets the buffer of `bytes` at `address`, which the title released
+    /// for good (docs/shader-draw-form.md §12.4 step 66), and the writable
+    /// views read inside it: a buffer made later at the same address starts
+    /// as one never marked. Every range starting there goes, so a buffer of
+    /// no width is forgotten too.
+    pub fn released(&mut self, address: u64, bytes: u64) {
+        for ranges in [
+            &mut self.gpu_written,
+            &mut self.mesh_arguments,
+            &mut self.writable_views,
+        ] {
+            ranges.remove_within(address, bytes);
+        }
     }
 
     /// Keeps each writable view `read` holds, for the rest of the run.
@@ -1016,6 +1044,33 @@ mod tests {
         assert!(targets.overlaps(0x1ff_fff0, 4).gpu_written);
         assert!(!targets.overlaps(0x200_0000, 4).gpu_written);
         assert_eq!(targets.gpu_written_in(0x80_0000, 0x200_0000), [0x100_0000]);
+    }
+
+    #[test]
+    fn a_released_buffer_is_no_target_and_its_neighbours_stay() {
+        let mut targets = WriteTargets::new();
+        targets.add_gpu_written(0x1000, 0x100);
+        targets.add_mesh_arguments(0x1000, 0x100);
+        targets.add_gpu_written(0x2000, 0x100);
+        targets.add_mesh_arguments(0x0f00, 0x100);
+        targets.released(0x1000, 0x100);
+        let none = Overlaps::default();
+        assert_eq!(
+            targets.overlaps(0x1000, 0x100),
+            none,
+            "a buffer made there anew"
+        );
+        assert!(targets.overlaps(0x2000, 1).gpu_written, "after it");
+        assert!(targets.overlaps(0x0fff, 1).mesh_arguments, "before it");
+        assert_eq!(
+            targets.counts().gpu_written.widest,
+            0x100,
+            "the widest stays"
+        );
+        // A buffer of no width is forgotten too.
+        targets.add_gpu_written(0x3000, 0);
+        targets.released(0x3000, 0);
+        assert_eq!(targets.counts().gpu_written.entries, 1);
     }
 
     #[test]

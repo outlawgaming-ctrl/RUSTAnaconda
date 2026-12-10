@@ -211,9 +211,9 @@ fn pipeline_of(vs: &Lowered) -> DrawPipeline<'static> {
         .unwrap();
     let pixel = pixel_shape(vs, &ps);
     DrawPipeline {
-        vertex: vertex.leak(),
+        vertex: super::shared(vertex),
         geometry: None,
-        pixel: Some(pixel.leak()),
+        pixel: Some(super::shared(pixel)),
         targets: &[FLOAT4],
         depth: 0,
         topology: TOPOLOGY_TRIANGLE,
@@ -261,9 +261,9 @@ fn mesh_pipeline() -> DrawPipeline<'static> {
         prim_mask_sgpr: Some(USER_SGPRS as u8),
     };
     DrawPipeline {
-        vertex: assembly(&lowered).unwrap().leak(),
+        vertex: super::shared(assembly(&lowered).unwrap()),
         geometry: None,
-        pixel: Some(pixel_shape(&lowered, &ps).leak()),
+        pixel: Some(super::shared(pixel_shape(&lowered, &ps))),
         targets: &[FLOAT4],
         depth: 0,
         topology: TOPOLOGY_TRIANGLE,
@@ -280,7 +280,7 @@ fn mesh_pipeline() -> DrawPipeline<'static> {
         interpolates: false,
         image: None,
         mesh: Some(MeshPipeline {
-            waves: lowered.mesh_waves().unwrap().leak(),
+            waves: super::shared(lowered.mesh_waves().unwrap()),
             wave_dwords: lowered.layout.wave_dwords(),
         }),
     }
@@ -1183,9 +1183,11 @@ fn a_mesh_pipeline_raised_while_it_compiles_is_counted_wanted_until_made() {
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
-    let described = mesh_described();
     let none = HashSet::new();
     for tiers_on in [true, false] {
+        // Fresh texts each pass: a host cache releases the texts it
+        // compiled, and a second cache cannot compile released ones.
+        let described = mesh_described();
         let mut draws = DrawPipelines::new(gpu.device().clone());
         draws.compile_aside();
         if tiers_on {

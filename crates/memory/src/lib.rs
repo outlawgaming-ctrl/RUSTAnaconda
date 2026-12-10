@@ -16,9 +16,12 @@ use list::resolve::FetchFacts;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
-use std::sync::{Mutex, TryLockError};
+use std::sync::{Arc, Mutex, TryLockError};
 
 pub mod list;
+mod text;
+
+pub use text::{shader_text_bytes, text_counts, Rebuild, ShaderText, TextCounts, TextId};
 
 /// A host GPU resource, by the number its owner gave it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -162,6 +165,71 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
     fn counters(&self) -> Option<HostCounters> {
         None
     }
+
+    /// Lets go of what this GPU keeps for `released.resource` and its
+    /// memory, then drops `released.keep`, once none of the work submitted
+    /// so far can use either (docs/shader-draw-form.md §12.4 step 66).
+    /// Never waits for the GPU on the calling thread. A GPU that replays
+    /// nothing drops it at once.
+    fn resource_released(&self, released: Released) {
+        drop(released);
+    }
+}
+
+/// A committed resource the title released for the last time
+/// ([`GpuMemory::resource_released`]).
+pub struct Released {
+    /// The title's object, as recordings and views name it.
+    pub resource: u64,
+    /// Its host memory.
+    pub address: u64,
+    /// The bytes of that memory.
+    pub bytes: u64,
+    /// Dropping this frees the object's record and the memory.
+    pub keep: Box<dyn Send>,
+}
+
+/// The committed resources the title released for good, kept until the
+/// host GPU can let go of them (docs/shader-draw-form.md §12.4 step 66).
+/// A list recorded before a release may be executed after it, against
+/// D3D12's rules, and still name the resource; so one released since the
+/// last execute is kept past the next one too, and let go only once that
+/// execute has settled.
+#[derive(Debug, Default)]
+pub struct ReleaseQueue {
+    /// Released since the last execute.
+    since_execute: Vec<Released>,
+    /// Released before the last execute: let go once it settles.
+    before_execute: Vec<Released>,
+}
+
+impl ReleaseQueue {
+    /// Keeps `released`.
+    pub fn push(&mut self, released: Released) {
+        self.since_execute.push(released);
+    }
+
+    /// At an execute, before its lists are replayed: those released since
+    /// the last one may be named by them, so they wait for it.
+    pub fn executing(&mut self) {
+        self.before_execute.append(&mut self.since_execute);
+    }
+
+    /// Those that no execute since can name, to let go of once the last
+    /// execute has settled.
+    pub fn due(&mut self) -> Vec<Released> {
+        std::mem::take(&mut self.before_execute)
+    }
+}
+
+impl fmt::Debug for Released {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Released")
+            .field("resource", &format_args!("{:#x}", self.resource))
+            .field("address", &format_args!("{:#x}", self.address))
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What a host GPU's replay has cost and holds so far in a run, for the
@@ -249,6 +317,8 @@ pub struct CompileCounts {
     pub queued_wide: usize,
     /// The longest an entry waited, or has waited, in the queue.
     pub longest_wait: std::time::Duration,
+    /// Bytes of text the queued entries compile (§12.4 step 66).
+    pub queued_text_bytes: usize,
     /// The compile workers' time in FXC, DXC, the driver (a compute
     /// pipeline state) and idle, in that order.
     pub stages: [StageTime; 4],
@@ -537,16 +607,18 @@ impl fmt::Display for ReleaseCounts {
     }
 }
 
-/// The bytes of text the host draw pipelines' keys hold, their entries'
-/// HLSL and their formats: running totals, so the measure line walks no
-/// map.
+/// The bytes the host draw pipelines' keys hold beyond their fixed size,
+/// and the compute texts compiling: running totals, so the measure line
+/// walks no map. A draw entry's text is shared, not held by a key, and
+/// counted by [`shader_text_bytes`] (docs/shader-draw-form.md §12.4 step
+/// 66).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeyBytes {
-    /// The entries compiled or compiling, once each.
+    /// The compute entries' texts compiling on a worker.
     pub compiled: usize,
-    /// The made pipelines' keys.
+    /// The made pipelines' keys: their formats.
     pub made: usize,
-    /// The keys of descriptions waiting for their entries.
+    /// The keys of descriptions waiting for their entries: their formats.
     pub aside: usize,
 }
 
@@ -592,17 +664,19 @@ pub fn if_free<T, R>(lock: &Mutex<T>, read: impl FnOnce(&T) -> R) -> Option<R> {
 /// title's pipeline they are drawn with, in D3D12's numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DrawPipeline<'a> {
-    /// The vertex entry's HLSL (`anaconda_shader::Lowered::vertex`).
-    pub vertex: &'a str,
+    /// The vertex entry's HLSL (`anaconda_shader::Lowered::vertex`), held
+    /// once and shared with the host, which drops it when it is compiled
+    /// (docs/shader-draw-form.md §12.4 step 66).
+    pub vertex: &'a Arc<ShaderText>,
     /// The geometry entry's HLSL (`anaconda_shader::rectangle`) for a
     /// rectangle-list pipeline, or (`anaconda_shader::triangle`) for a
     /// triangle-list one whose pixel interpolates; `None` for every other.
-    pub geometry: Option<&'a str>,
+    pub geometry: Option<&'a Arc<ShaderText>>,
     /// The pixel entry's HLSL (`anaconda_shader::Lowered::pixel`), `None`
     /// for a pipeline with no pixel shader, whose host pipeline writes
     /// depth and stencil only (docs/shader-draw-form.md §12.4 step 27);
     /// `stop_slots[1]` is 0 and `stop_names[1]` empty then.
-    pub pixel: Option<&'a str>,
+    pub pixel: Option<&'a Arc<ShaderText>>,
     /// The DXGI format of each render target, in order.
     pub targets: &'a [u32],
     /// The depth target's DXGI format, 0 for none.
@@ -649,7 +723,7 @@ pub struct DrawPipeline<'a> {
 pub struct MeshPipeline<'a> {
     /// The compute entry's HLSL (`anaconda_shader::Lowered::mesh_waves`),
     /// thread `x` running wave `x` of the pass.
-    pub waves: &'a str,
+    pub waves: &'a Arc<ShaderText>,
     /// Dwords of one wave's state in the `waves` buffer: a pass of `n`
     /// groups needs `2 * n` of them.
     pub wave_dwords: usize,
@@ -939,6 +1013,7 @@ mod tests {
                 queued_wanted: 1,
                 queued_wide: 1,
                 longest_wait: std::time::Duration::from_millis(1500),
+                queued_text_bytes: 0,
                 stages: [
                     stage(1, 40_000),
                     stage(2, 9000),
@@ -1264,5 +1339,30 @@ mod tests {
         assert!(m.touched(0x10_8000, 0x10_0000 - 0x8000).is_empty());
         // To the end of the address space.
         assert_eq!(m.touched(0x20_0000, u64::MAX), [(0x20_0000, Freed::Whole)]);
+    }
+
+    /// A released resource of `resource`, holding nothing.
+    fn released(resource: u64) -> Released {
+        Released {
+            resource,
+            address: resource,
+            bytes: 0,
+            keep: Box::new(()),
+        }
+    }
+
+    #[test]
+    fn a_release_is_let_go_only_after_the_execute_that_follows_it() {
+        let mut queue = ReleaseQueue::default();
+        queue.push(released(1));
+        assert!(queue.due().is_empty(), "not before an execute");
+        queue.executing();
+        queue.push(released(2));
+        let due: Vec<_> = queue.due().iter().map(|r| r.resource).collect();
+        assert_eq!(due, [1], "the one before the execute, once it settled");
+        assert!(queue.due().is_empty(), "given once");
+        queue.executing();
+        let due: Vec<_> = queue.due().iter().map(|r| r.resource).collect();
+        assert_eq!(due, [2]);
     }
 }
