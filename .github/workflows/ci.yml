@@ -82,5 +82,10 @@ jobs:
         run: cargo nextest run --no-fail-fast -p anaconda-d3d12 --lib
         env:
           ANACONDA_AGILITY_SDK: "0"
+      # The same unit tests on the SDK, for evidence only: whether the fast
+      # fail above was the old optimized profile or the SDK. Never blocks.
+      - if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: cargo nextest run --no-fail-fast -p anaconda-d3d12 --lib
       # nextest runs no doc tests.
       - run: cargo test --doc --no-fail-fast
