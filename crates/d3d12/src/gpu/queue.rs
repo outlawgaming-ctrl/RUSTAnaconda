@@ -103,6 +103,12 @@ impl Queue {
         &self.timeline
     }
 
+    /// The timeline, shared, for queue work ([`Queue::in_order`]) that
+    /// must end the replay when it cannot do its part.
+    pub(crate) fn shared_timeline(&self) -> Arc<Timeline> {
+        Arc::clone(&self.timeline)
+    }
+
     /// Sends `lists` (closed command lists) to the submitter thread.
     /// Returns at once with the fence value the submission signals.
     pub fn submit(&self, lists: Vec<ID3D12CommandList>) -> Result<Submitted, String> {

@@ -122,6 +122,14 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
         false
     }
 
+    /// Whether the title's reserves are to be made write-watched
+    /// (`MEM_WRITE_WATCH`), as the card-memory twins of its GPU memory
+    /// need (docs/shader-draw-form.md §12.4 step 67.5): only once they are
+    /// on and the device's probe has passed.
+    fn watches_writes(&self) -> bool {
+        false
+    }
+
     /// Replays the title's recorded `lists`, in order, and says what
     /// became of each draw, clear and dispatch
     /// (docs/shader-draw-form.md §9.6). A GPU that replays nothing refuses
@@ -263,6 +271,10 @@ pub struct HostCounters {
     /// The bytes the draw pipelines' keys hold; `None` when a pipeline was
     /// being made.
     pub key_bytes: Option<KeyBytes>,
+    /// The card-memory twins of title memory and their copies
+    /// (docs/shader-draw-form.md §12.4 step 67.5); `None` when twins are
+    /// off.
+    pub twins: Option<twins::TwinsSeen>,
 }
 
 /// How long a stage of the shader compile work took in a run: how many
@@ -1052,6 +1064,7 @@ mod tests {
                 made: 60,
                 aside: 7,
             }),
+            twins: None,
         };
         assert_eq!(
             counters.to_string(),

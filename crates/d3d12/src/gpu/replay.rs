@@ -876,6 +876,10 @@ pub struct Replayer {
     gpu_waits: GpuWaits,
     /// The last execute's host list, while the GPU may still run it.
     pending: Option<Pending>,
+    /// The fence value of the twins' copy job sent before this execute's
+    /// lists (docs/shader-draw-form.md §12.4 step 67.5): the execute's
+    /// settle waits for it too, so no heap closes or frees under a copy.
+    copied_in: Option<u64>,
     /// What the stops of lists settled since the last execute returned
     /// say, which the next one reports.
     stops_unreported: StopsRead,
@@ -945,9 +949,26 @@ impl Replayer {
             urgent: UrgentMarks::default(),
             gpu_waits: GpuWaits::default(),
             pending: None,
+            copied_in: None,
             stops_unreported: StopsRead::default(),
             learned_unreported: 0,
         })
+    }
+
+    /// The context the lists are replayed on.
+    pub fn gpu(&self) -> &Arc<GpuContext> {
+        &self.gpu
+    }
+
+    /// Whether the replay has ended for a failure: nothing more is sent.
+    pub fn has_failed(&self) -> bool {
+        self.failed.is_some()
+    }
+
+    /// Queue work sent before the next execute's lists signals `value`:
+    /// that execute's settle waits for it, also when it submits no list.
+    pub fn copies_sent(&mut self, value: u64) {
+        self.copied_in = self.copied_in.max(Some(value));
     }
 
     /// The waits for each execute's host list to run, so far in the run.
@@ -1135,6 +1156,9 @@ impl Replayer {
                         so_far.regions, so_far.partly, so_far.not_given
                     );
                 }
+                // A list submitted signals after the copy job sent before
+                // it; with none, the job's own value is waited for.
+                let value = value.max(self.copied_in.take());
                 self.pending = Some(Pending {
                     value,
                     kept,
