@@ -1363,6 +1363,7 @@ impl GpuMemory for TitleHeaps {
             compile,
             key_bytes,
             twins: self.twins.as_ref().map(|t| t.counts.seen()),
+            homes: None,
         })
     }
 

@@ -13,24 +13,18 @@
 
 use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
+use anaconda_memory::homes::{
+    GRAPHICS_PROTECTION, MEM_COMMIT, MEM_PHYSICAL, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
+    PAGE_WRITECOMBINE,
+};
 use anaconda_memory::sections::{run_sections, Placed};
 use anaconda_native::{with_run, HostTable, RunContext};
 use anaconda_watch::MEM_WRITE_WATCH;
 use std::ffi::c_void;
 
-/// `MEM_COMMIT`: the request commits memory, not only address space.
-const MEM_COMMIT: u32 = 0x1000;
-/// `MEM_RESERVE_PLACEHOLDER`: a reserve the title later splits with
-/// `VirtualFree(.., MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)` (run 28).
-const MEM_RESERVE_PLACEHOLDER: u32 = 0x4_0000;
-/// `MEM_PHYSICAL`: a range for physical pages, served by `physical`. With
-/// `MEM_REPLACE_PLACEHOLDER` (run 28) it takes the title's placeholder;
-/// without (run 35) the host reserves one. A physical commit is ordinary
-/// memory.
-const MEM_PHYSICAL: u32 = 0x40_0000;
+/// With `MEM_PHYSICAL` (served by `physical`), the range takes the
+/// title's placeholder (run 28); without it (run 35) the host reserves one.
 const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
-/// `MEM_RESERVE`: the request reserves address space.
-const MEM_RESERVE: u32 = 0x2000;
 /// `MEM_RELEASE`: a free gives back a whole allocation.
 const MEM_RELEASE: u32 = 0x8000;
 /// `MEM_PRESERVE_PLACEHOLDER`: with `MEM_RELEASE`, a free only splits a
@@ -39,15 +33,10 @@ const MEM_PRESERVE_PLACEHOLDER: u32 = 0x2;
 /// `MEM_COMMIT`, `MEM_RESERVE`, `MEM_RESERVE_PLACEHOLDER` and
 /// `MEM_TOP_DOWN`: the allocation types the host takes as the console
 /// means them.
-const HOST_ALLOCATION: u32 = 0x1000 | 0x2000 | MEM_RESERVE_PLACEHOLDER | 0x10_0000;
+const HOST_ALLOCATION: u32 = MEM_COMMIT | MEM_RESERVE | MEM_RESERVE_PLACEHOLDER | 0x10_0000;
 /// The base page protections (`PAGE_NOACCESS` to `PAGE_EXECUTE_WRITECOPY`)
 /// and `PAGE_GUARD`, `PAGE_NOCACHE` and `PAGE_WRITECOMBINE`.
 const HOST_PROTECTION: u32 = 0x7ff;
-/// The console's `PAGE_GRAPHICS_*` protections: the GPU sees the memory.
-const GRAPHICS_PROTECTION: u32 = 0x7f_f800;
-/// `PAGE_WRITECOMBINE`: the title declares that the CPU writes the memory
-/// and reads little of it, the contract a GPU upload heap keeps.
-const PAGE_WRITECOMBINE: u32 = 0x400;
 
 /// The host's allocation type and protection for the console's.
 fn host_flags(allocation: u32, protection: u32) -> (u32, u32) {

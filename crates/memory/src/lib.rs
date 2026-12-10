@@ -18,6 +18,7 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, TryLockError};
 
+pub mod homes;
 pub mod list;
 pub mod sections;
 mod text;
@@ -88,6 +89,22 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
     fn release(&self, address: u64, len: u64, free: &mut dyn FnMut() -> bool) -> bool {
         let _ = (address, len);
         free()
+    }
+
+    /// Card memory of at least `len` bytes that the CPU writes at the
+    /// address returned, zeroed and committed for its life, homed in a GPU
+    /// upload heap (docs/shader-draw-form.md §12.4 step 67.6); why not; or
+    /// `None` when this GPU homes nothing.
+    fn allocate(&self, len: u64) -> Option<Result<u64, homes::HomeKept>> {
+        let _ = len;
+        None
+    }
+
+    /// Whether `address` lies in memory [`allocate`](GpuMemory::allocate)
+    /// gave and the title has not released.
+    fn homed(&self, address: u64) -> bool {
+        let _ = address;
+        false
     }
 
     /// The base and length of the committed region that holds `address`,
@@ -281,6 +298,9 @@ pub struct HostCounters {
     /// (docs/shader-draw-form.md §12.4 step 67.5); `None` when twins are
     /// off.
     pub twins: Option<twins::TwinsSeen>,
+    /// The upload homes of title memory (docs/shader-draw-form.md §12.4
+    /// step 67.6); `None` when homes are off.
+    pub homes: Option<homes::HomesSeen>,
 }
 
 /// How long a stage of the shader compile work took in a run: how many
@@ -1071,6 +1091,7 @@ mod tests {
                 aside: 7,
             }),
             twins: None,
+            homes: None,
         };
         assert_eq!(
             counters.to_string(),
