@@ -45,6 +45,9 @@ const HOST_ALLOCATION: u32 = 0x1000 | 0x2000 | MEM_RESERVE_PLACEHOLDER | 0x10_00
 const HOST_PROTECTION: u32 = 0x7ff;
 /// The console's `PAGE_GRAPHICS_*` protections: the GPU sees the memory.
 const GRAPHICS_PROTECTION: u32 = 0x7f_f800;
+/// `PAGE_WRITECOMBINE`: the title declares that the CPU writes the memory
+/// and reads little of it, the contract a GPU upload heap keeps.
+const PAGE_WRITECOMBINE: u32 = 0x400;
 
 /// The host's allocation type and protection for the console's.
 fn host_flags(allocation: u32, protection: u32) -> (u32, u32) {
@@ -78,6 +81,16 @@ pub(crate) fn gpu_visible(protection: u32) -> bool {
     protection & GRAPHICS_PROTECTION != 0
 }
 
+/// Whether a request is a GPU-visible reserve at no address (`unplaced`)
+/// that commits nothing and is no placeholder: host-placed memory the
+/// title commits later in parts.
+fn host_reserve_only(unplaced: bool, allocation: u32, protection: u32) -> bool {
+    unplaced
+        && gpu_visible(protection)
+        && allocation & MEM_RESERVE != 0
+        && allocation & (MEM_COMMIT | MEM_RESERVE_PLACEHOLDER) == 0
+}
+
 /// `XMemVirtualAlloc(address, size, allocation, attributes, protection)`.
 /// The attributes (the allocating component and its memory type) only
 /// matter to step 2.
@@ -100,6 +113,8 @@ extern "win64" fn x_mem_virtual_alloc(
         return super::physical::reserve(at, size, protection);
     }
     let gpu = gpu_visible(protection) && allocation & MEM_COMMIT != 0;
+    let write_combined = protection & PAGE_WRITECOMBINE != 0;
+    let host_reserve_only = host_reserve_only(address.is_null(), allocation, protection);
     let (allocation, protection) = host_flags(allocation, protection);
     let allocation = watched(
         allocation,
@@ -121,8 +136,11 @@ extern "win64" fn x_mem_virtual_alloc(
         } else {
             Placed::ByTitle
         };
-        run_sections().committed(memory as u64, size as u64, placed);
+        run_sections().committed(memory as u64, size as u64, placed, write_combined);
         with_run(|r| track(r, memory as u64, size as u64));
+    }
+    if host_reserve_only && !memory.is_null() {
+        run_sections().reserved_by_host(size as u64);
     }
     memory
 }
@@ -350,6 +368,16 @@ mod tests {
         assert_eq!(watched(0x1000, true), 0x1000);
         // A placeholder reserve, which the OS does not watch.
         assert_eq!(watched(0x4_2000, true), 0x4_2000);
+    }
+
+    #[test]
+    fn only_a_gpu_visible_plain_reserve_at_no_address_counts_as_reserve_only() {
+        assert!(host_reserve_only(true, 0x2000, 0x2_2004));
+        assert!(!host_reserve_only(false, 0x2000, 0x2_2004), "placed");
+        assert!(!host_reserve_only(true, 0x3000, 0x2_2004), "commits");
+        assert!(!host_reserve_only(true, 0x1000, 0x2_2004), "commit only");
+        assert!(!host_reserve_only(true, 0x4_2000, 0x2_2004), "placeholder");
+        assert!(!host_reserve_only(true, 0x2000, 0x04), "not GPU-visible");
     }
 
     #[test]
