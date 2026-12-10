@@ -13,6 +13,7 @@ anaconda-memory = { path = "../memory" }
 anaconda-pm4 = { path = "../pm4" }
 anaconda-switch = { path = "../switch" }
 anaconda-window = { path = "../window" }
+sha2 = "0.10"
 winit = "0.30"
 
 [target.'cfg(windows)'.dependencies]

@@ -97,6 +97,7 @@ dependencies = [
  "anaconda-texture",
  "anaconda-watch",
  "anaconda-window",
+ "sha2",
  "windows",
  "winit",
 ]

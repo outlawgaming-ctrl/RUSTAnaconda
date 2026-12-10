@@ -40,6 +40,7 @@ pub mod placement;
 pub mod refused_opens;
 pub mod removal;
 pub mod said;
+pub mod shader_cache;
 pub mod shader_compiler;
 pub mod upload_ring;
 pub mod urgent;

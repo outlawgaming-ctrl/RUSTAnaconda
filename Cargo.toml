@@ -9,3 +9,13 @@ rust-version = "1.80"
 publish = false
 license = "MIT"
 repository = "https://github.com/outlawgaming-ctrl/RUSTAnaconda"
+
+# The Windows CI test build (`cargo nextest run --cargo-profile ci`): the
+# WARP differential tests spend most of their time in the host's lowering
+# and the interpreter, which unoptimized run many times slower. Debug
+# assertions and overflow checks stay on, so the tests check what `test`
+# checks.
+[profile.ci]
+inherits = "test"
+opt-level = 1
+debug = "line-tables-only"

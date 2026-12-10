@@ -38,16 +38,29 @@ jobs:
       # dxil.dll in bin\<version>\x64: the DXC tests fail here instead of
       # passing by skipping (docs/shader-draw-form.md §12.4 step 30).
       ANACONDA_REQUIRE_DXC: "1"
+      # FXC and DXC output kept between jobs (crates/d3d12/src/shader_cache.rs):
+      # most of the job was compiling the same generated HLSL again.
+      ANACONDA_SHADER_CACHE_DIR: ${{ github.workspace }}\..\shader-cache
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # Restored from the newest earlier job, saved under this commit.
+      # shortcut: never pruned, so it grows with every changed shader;
+      # GitHub drops caches past 10 GB, oldest first.
+      - uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}\..\shader-cache
+          key: shader-cache-${{ github.sha }}
+          restore-keys: shader-cache-
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
       # The same tests as cargo test, each in a process of its own: the
       # WARP tests of one process take turns at its one device, those of
       # several run side by side (.config/nextest.toml).
-      - run: cargo nextest run --no-fail-fast
+      # Optimized (Cargo.toml [profile.ci]): unoptimized, the WARP tests
+      # took most of the job.
+      - run: cargo nextest run --cargo-profile ci --no-fail-fast
       # nextest runs no doc tests.
       - run: cargo test --doc --no-fail-fast

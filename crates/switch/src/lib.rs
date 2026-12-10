@@ -89,6 +89,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "1: a test that needs ANACONDA_GAME_DIR fails instead of skipping when it is unset.",
     },
     Switch {
+        name: "ANACONDA_SHADER_CACHE_DIR",
+        kind: Kind::Setup,
+        default: Default::Text(""),
+        doc: "A folder where FXC and DXC compiles are kept by the SHA-256 of the compiler, entry, profile and HLSL, so each shader is compiled once across runs; CI keeps it between Windows jobs. Unset: no cache. Only successful compiles are kept; an unreadable file is a miss.",
+    },
+    Switch {
         name: "ANACONDA_WORK",
         kind: Kind::Setup,
         default: Default::Text(""),
