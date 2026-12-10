@@ -27,9 +27,17 @@ jobs:
   windows:
     # The console's platform is Windows-shaped; the host will be too.
     runs-on: windows-latest
-    # A normal run takes minutes; one past this is a bug to fix
-    # (a shader the compiler takes an hour over), not to wait for.
-    timeout-minutes: 30
+    strategy:
+      # Every shard runs to its end, so one failure does not hide another's.
+      fail-fast: false
+      matrix:
+        # The tests are cut into this many shards, each on a runner of its
+        # own, side by side: one runner took 17 minutes over them.
+        shard: [1, 2, 3, 4]
+    # A shard takes minutes; one past this is a bug to fix (a test grown
+    # slow, a shader the compiler takes an hour over), not to wait for.
+    # Each test has its own limit too (.config/nextest.toml, profile ci).
+    timeout-minutes: 15
     env:
       # WARP is on every Windows: a D3D12 test that cannot make its device
       # fails here instead of passing by skipping.
@@ -42,12 +50,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          # The shards build the same thing and share one cache: one saves.
+          save-if: ${{ matrix.shard == 1 }}
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
       # The same tests as cargo test, each in a process of its own: the
       # WARP tests of one process take turns at its one device, those of
-      # several run side by side (.config/nextest.toml).
-      - run: cargo nextest run --no-fail-fast
-      # nextest runs no doc tests.
-      - run: cargo test --doc --no-fail-fast
+      # several run side by side (.config/nextest.toml). A test's shard is
+      # a hash of its name, so adding a test moves no other.
+      - run: cargo nextest run --profile ci --no-fail-fast --partition hash:${{ matrix.shard }}/${{ strategy.job-total }}
+      # nextest runs no doc tests; one shard runs them.
+      - if: matrix.shard == 1
+        run: cargo test --doc --no-fail-fast
