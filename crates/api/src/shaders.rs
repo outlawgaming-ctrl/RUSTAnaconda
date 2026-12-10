@@ -54,6 +54,7 @@ use anaconda_shader::input::{
     format_shape, highest_component, plan, Fetch, InputRecord, InputRefusal,
 };
 use anaconda_shader::{rectangle, triangle, ColourFormat, DrawError, GeometryStop};
+use sha2::{Digest, Sha256};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -359,9 +360,23 @@ pub(crate) fn title_write(address: u64, bytes: &[u8]) -> bool {
     true
 }
 
+/// The SHA-256 of a shader's code, which keys the caches of what was made
+/// from it (docs/design.md §2.5, step 66), so a cache holds 32 bytes for
+/// each code and not a copy of the code. The code itself is read from the
+/// title again when it is next needed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct CodeHash([u8; 32]);
+
+impl CodeHash {
+    /// The hash of `code`.
+    fn of(code: &[u8]) -> CodeHash {
+        CodeHash(Sha256::digest(code).into())
+    }
+}
+
 /// What [`report`] said of each container already seen, so a shader many
 /// pipelines share is lowered once.
-static REPORTS: Mutex<BTreeMap<Vec<u8>, String>> = Mutex::new(BTreeMap::new());
+static REPORTS: Mutex<BTreeMap<CodeHash, String>> = Mutex::new(BTreeMap::new());
 
 /// The line `reports` holds for `code`, made by `report` when it holds
 /// none; and `report`'s other lines, the survey and the evidence, only
@@ -550,7 +565,7 @@ fn of_code(stage: Stage, address: u64, len: u64) -> (String, Vec<String>) {
 /// As [`of_code`], for the `code` already read from `address`.
 fn of_read(stage: Stage, address: u64, len: u64, code: Option<Vec<u8>>) -> (String, Vec<String>) {
     let (outcome, first) = code.map_or(("no readable code".to_string(), Vec::new()), |code| {
-        first_seen_unlocked(&REPORTS, code, |code| report(code, surveyed()))
+        first_seen_unlocked(&REPORTS, CodeHash::of(&code), |_| report(&code, surveyed()))
     });
     let first = first.into_iter();
     (
@@ -744,7 +759,7 @@ impl std::ops::Deref for Held {
 /// A graphics pipeline's vertex code (or a mesh pipeline's primitive
 /// code), pixel code if any, target formats (none with no pixel code: its
 /// entries are shared by every state), and whether it is a mesh pipeline.
-type Code = (Vec<u8>, Option<Vec<u8>>, Vec<u32>, bool);
+type Code = (CodeHash, Option<CodeHash>, Vec<u32>, bool);
 
 /// What a graphics pipeline is drawn with (docs/shader-draw-form.md §9.5):
 /// its entries, with their stop tables, and the rest of its state.
@@ -852,7 +867,7 @@ type VertexHalf = (Half, Option<Vec<u8>>);
 /// What a vertex half is lowered from: its code and the number of its
 /// input layout, one number per distinct layout ([`of_layout`]), so the
 /// number stands for its elements.
-type VertexCode = (Vec<u8>, Option<usize>);
+type VertexCode = (CodeHash, Option<usize>);
 
 /// The vertex halves made ([`vertex_entry`]), by what they are lowered
 /// from.
@@ -860,7 +875,7 @@ static VERTICES: Mutex<BTreeMap<VertexCode, VertexHalf>> = Mutex::new(BTreeMap::
 
 /// What a pixel half is lowered from: its code, export formats, which
 /// targets are integer ([`integer_targets`]), and what the vertex hands on.
-type PixelCode = (Vec<u8>, Vec<ColourFormat>, u8, Option<Vec<u8>>);
+type PixelCode = (CodeHash, Vec<ColourFormat>, u8, Option<Vec<u8>>);
 
 /// The pixel halves made ([`pixel_entry`]), by what they are lowered from.
 static PIXELS: Mutex<BTreeMap<PixelCode, Half>> = Mutex::new(BTreeMap::new());
@@ -868,7 +883,7 @@ static PIXELS: Mutex<BTreeMap<PixelCode, Half>> = Mutex::new(BTreeMap::new());
 /// The mesh halves made ([`mesh_entry`]), by their primitive code: a mesh
 /// shader has no input layout. Apart from [`VERTICES`], so the same bytes
 /// as a vertex shader's are never taken for a mesh shader's.
-static MESHES: Mutex<BTreeMap<Vec<u8>, VertexHalf>> = Mutex::new(BTreeMap::new());
+static MESHES: Mutex<BTreeMap<CodeHash, VertexHalf>> = Mutex::new(BTreeMap::new());
 
 impl Draws {
     /// The number of the description of `entries` drawing with `state`,
@@ -1342,15 +1357,20 @@ fn entries_of(
         format!("draw entries: a target format of {targets:?} has no export format")
     })?;
     let lock = || DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
-    let key = (vertex, pixel, targets.clone(), mesh);
+    let key = (
+        CodeHash::of(&vertex),
+        pixel.as_deref().map(CodeHash::of),
+        targets.clone(),
+        mesh,
+    );
     let seen = lock().entries.get(&key).cloned();
     // Lowered with the lock free, so other threads' pipelines are not held
     // behind it (run 119: up to 16,466 new pairs in the long tick).
     let mut lowerings = None;
     let made = seen.is_none().then(|| {
         let integer = integer_targets(targets);
-        let pixel = key.1.as_deref();
-        let (made, lowered) = lowered_entries(&key.0, pixel, &formats, integer, layout, mesh);
+        let (made, lowered) =
+            lowered_entries(&vertex, pixel.as_deref(), &formats, integer, layout, mesh);
         lowerings = Some(lowered);
         made
     });
@@ -1402,28 +1422,27 @@ fn lowered_entries(
 ) -> (Result<Arc<Entries>, String>, (bool, bool)) {
     let mut lowered = (false, false);
     let ((vertex, handed_on), _) = if mesh {
-        first_seen_unlocked(&MESHES, vertex.to_vec(), |code| {
+        first_seen_unlocked(&MESHES, CodeHash::of(vertex), |_| {
             lowered.0 = true;
-            let (entry, handed_on) = mesh_entry(code, step_limits());
+            let (entry, handed_on) = mesh_entry(vertex, step_limits());
             ((entry.map(Held::new), handed_on), Vec::new())
         })
     } else {
-        let key = (vertex.to_vec(), layout.map(|(n, _)| *n));
-        first_seen_unlocked(&VERTICES, key, |(code, _)| {
+        let key = (CodeHash::of(vertex), layout.map(|(n, _)| *n));
+        first_seen_unlocked(&VERTICES, key, |_| {
             lowered.0 = true;
             let (entry, handed_on) =
-                vertex_entry(code, layout.map(|(_, layout)| layout), step_limits());
+                vertex_entry(vertex, layout.map(|(_, layout)| layout), step_limits());
             ((entry.map(Held::new), handed_on), Vec::new())
         })
     };
     let pixel = pixel.map(|pixel| {
-        let key = (pixel.to_vec(), formats.to_vec(), integer, handed_on);
-        let (pixel, _) =
-            first_seen_unlocked(&PIXELS, key, |(code, formats, integer, handed_on)| {
-                lowered.1 = true;
-                let entry = pixel_entry(code, formats, *integer, handed_on.clone(), step_limits());
-                (entry.map(Held::new), Vec::new())
-            });
+        let key = (CodeHash::of(pixel), formats.to_vec(), integer, handed_on);
+        let (pixel, _) = first_seen_unlocked(&PIXELS, key, |(_, formats, integer, handed_on)| {
+            lowered.1 = true;
+            let entry = pixel_entry(pixel, formats, *integer, handed_on.clone(), step_limits());
+            (entry.map(Held::new), Vec::new())
+        });
         pixel
     });
     let made = match (vertex, pixel) {
@@ -1495,18 +1514,19 @@ fn integer_targets(targets: &[u32]) -> u8 {
         .fold(0, |mask, (n, _)| mask | 1 << n)
 }
 
-/// Each distinct compute program's code, with its number: how many were
-/// seen before it.
-static COMPUTE_PROGRAMS: Mutex<BTreeMap<Vec<u8>, usize>> = Mutex::new(BTreeMap::new());
+/// Each distinct compute program's number, how many were seen before it,
+/// by the hash of its code.
+static COMPUTE_PROGRAMS: Mutex<BTreeMap<CodeHash, usize>> = Mutex::new(BTreeMap::new());
 
 /// The number of `code` in `programs`, given it now when it is new, and
 /// whether it is.
-fn program_number(programs: &mut BTreeMap<Vec<u8>, usize>, code: &[u8]) -> (usize, bool) {
-    if let Some(&number) = programs.get(code) {
+fn program_number(programs: &mut BTreeMap<CodeHash, usize>, code: &[u8]) -> (usize, bool) {
+    let hash = CodeHash::of(code);
+    if let Some(&number) = programs.get(&hash) {
         return (number, false);
     }
     let number = programs.len();
-    programs.insert(code.to_vec(), number);
+    programs.insert(hash, number);
     (number, true)
 }
 
@@ -2223,7 +2243,12 @@ pub(crate) mod tests {
         let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
         draws
             .entries
-            .entry((code.to_vec(), Some(code.to_vec()), vec![FLOAT4], false))
+            .entry((
+                CodeHash::of(code),
+                Some(CodeHash::of(code)),
+                vec![FLOAT4],
+                false,
+            ))
             .or_insert_with(|| {
                 Ok(Arc::new(entries(
                     Held::new(entry.clone()),
@@ -2361,11 +2386,11 @@ pub(crate) mod tests {
             }),
             ..pixel.clone()
         };
-        let code = MESH_CODE.to_vec();
+        let code = CodeHash::of(&MESH_CODE);
         let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
         draws
             .entries
-            .entry((code.clone(), Some(code), vec![FLOAT4], true))
+            .entry((code, Some(code), vec![FLOAT4], true))
             .or_insert_with(|| Ok(Arc::new(entries(Held::new(mesh), Some(Held::new(pixel))))));
         as_mesh(graphics_stream(&MESH_CODE, FLOAT4, 0))
     }
@@ -2442,7 +2467,7 @@ pub(crate) mod tests {
         // No pixel: keyed on no target formats.
         draws
             .entries
-            .entry((code.to_vec(), None, Vec::new(), mesh))
+            .entry((CodeHash::of(code), None, Vec::new(), mesh))
             .or_insert_with(|| Ok(Arc::new(entries(Held::new(entry), None))));
         drop(draws);
         let tag = if mesh {
@@ -2875,6 +2900,10 @@ pub(crate) mod tests {
         assert_eq!(program_number(&mut programs, b"two"), (1, true));
         assert_eq!(program_number(&mut programs, b"one"), (0, false));
         assert_eq!(program_number(&mut programs, b"three"), (2, true));
+        // Codes alike but for their last byte are two programs: the key is
+        // a hash of all the code, not of a prefix.
+        assert_eq!(program_number(&mut programs, b"thref"), (3, true));
+        assert_eq!(program_number(&mut programs, b"three"), (2, false));
         // Through the descriptions: the same code at two addresses is one
         // program, other code another. Other tests number programs too, so
         // only sameness is asserted.

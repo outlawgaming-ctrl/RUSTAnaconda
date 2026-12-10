@@ -53,6 +53,7 @@ dependencies = [
  "anaconda-switch",
  "anaconda-texture",
  "miniz_oxide 0.8.9",
+ "sha2",
  "windows-sys 0.59.0",
 ]
 
