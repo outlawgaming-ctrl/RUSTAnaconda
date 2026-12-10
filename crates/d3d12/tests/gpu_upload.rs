@@ -59,43 +59,44 @@ fn pattern() -> Vec<u32> {
 }
 
 /// Records one list with `record`, submits it and blocks until the GPU has
-/// run it.
-fn run(gpu: &GpuContext, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
+/// run it; why not, when the device refuses or removes itself, so a test
+/// that only documents a refusal can say it.
+fn run(gpu: &GpuContext, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Result<(), String> {
     let device = gpu.device();
     // Alive until the wait below is over.
     let allocator: ID3D12CommandAllocator =
-        unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+        unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
+            .map_err(|e| format!("cannot make a command allocator: {e}"))?;
     let list: ID3D12GraphicsCommandList =
         unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
-            .unwrap();
+            .map_err(|e| format!("cannot make a command list: {e}"))?;
     record(&list);
-    unsafe { list.Close() }.unwrap();
-    let ran = gpu
-        .queue()
-        .submit(vec![list.cast().unwrap()])
-        .unwrap()
-        .value;
-    gpu.queue()
-        .timeline()
-        .wait(ran, &mut Event::new().unwrap())
-        .unwrap();
+    unsafe { list.Close() }.map_err(|e| format!("cannot close the list: {e}"))?;
+    let list = list
+        .cast()
+        .map_err(|e| format!("the list is no command list: {e}"))?;
+    let ran = gpu.queue().submit(vec![list])?.value;
+    gpu.queue().timeline().wait(ran, &mut Event::new()?)
 }
 
 /// The first tile of `buffer` as the GPU reads it: copied into a readback
-/// buffer and mapped.
-fn gpu_read(gpu: &GpuContext, buffer: &ID3D12Resource) -> Vec<u32> {
+/// buffer and mapped; why not, when the copy fails or the device is
+/// removed before the readback is mapped.
+fn gpu_read(gpu: &GpuContext, buffer: &ID3D12Resource) -> Result<Vec<u32>, String> {
     let readback = committed(
         gpu.device(),
         D3D12_HEAP_TYPE_READBACK,
         &buffer_desc(TILE),
         D3D12_RESOURCE_STATE_COPY_DEST,
         None,
-    )
-    .unwrap();
+    )?;
     // SAFETY: both buffers live until the GPU has run the list.
     run(gpu, |list| unsafe {
         list.CopyBufferRegion(&readback, 0, buffer, 0, TILE);
-    });
+    })?;
+    if let Some(removal) = gpu.health().check("a copy into a readback buffer") {
+        return Err(format!("the device was removed: {removal}"));
+    }
     let mut mapped = std::ptr::null_mut();
     let all = D3D12_RANGE {
         Begin: 0,
@@ -103,10 +104,12 @@ fn gpu_read(gpu: &GpuContext, buffer: &ID3D12Resource) -> Vec<u32> {
     };
     // SAFETY: the buffer is one tile, mapped until Unmap.
     unsafe {
-        readback.Map(0, Some(&all), Some(&mut mapped)).unwrap();
+        readback
+            .Map(0, Some(&all), Some(&mut mapped))
+            .map_err(|e| format!("cannot map the readback buffer: {e}"))?;
         let read = std::slice::from_raw_parts(mapped.cast::<u32>(), (TILE / 4) as usize).to_vec();
         readback.Unmap(0, None);
-        read
+        Ok(read)
     }
 }
 
@@ -180,11 +183,7 @@ fn tiled_over(gpu: &GpuContext, heap: &ID3D12Heap) -> Result<Vec<u32>, String> {
             D3D12_TILE_MAPPING_FLAG_NONE,
         );
     }
-    let read = gpu_read(gpu, &reserved);
-    if let Some(removal) = gpu.health().check("a tile mapped onto a GPU upload heap") {
-        return Err(format!("the device was removed: {removal}"));
-    }
-    Ok(read)
+    gpu_read(gpu, &reserved)
 }
 
 /// What this proves: where GPU upload heaps exist, the CPU writes card
@@ -231,7 +230,7 @@ fn a_gpu_upload_heap_holds_what_the_cpu_wrote_for_the_gpu() {
         placed.Unmap(0, Some(&all));
     }
     assert!(
-        gpu_read(&gpu, &placed) == written,
+        gpu_read(&gpu, &placed).unwrap() == written,
         "the GPU read other bytes"
     );
     eprintln!("GPU upload heaps: supported; a placed buffer's CPU writes read back on the GPU");

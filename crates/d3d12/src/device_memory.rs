@@ -15,8 +15,9 @@ pub enum UploadHeaps {
     Supported,
     /// The runtime asked and the driver said no.
     NotSupported,
-    /// The runtime does not know the question: its D3D12 predates it, and
-    /// no Agility SDK ships with the host.
+    /// The runtime gave no answer: most often its D3D12 predates the
+    /// question and no Agility SDK ships with the host, but a lost device
+    /// answers no query either.
     NotReported,
 }
 
@@ -40,7 +41,9 @@ impl DeviceMemory {
     /// visible, and an integrated GPU needs no BAR.
     fn bar(&self) -> &'static str {
         match (self.integrated, self.upload_heaps) {
-            (Some(true), _) => "not needed (integrated GPU, all its memory is CPU-visible)",
+            (Some(true), _) => {
+                "not needed (a UMA adapter, integrated or software, all its memory is CPU-visible)"
+            }
             (Some(false), UploadHeaps::Supported) => {
                 "appears on (a discrete card has GPU upload heaps only with all its memory CPU-visible)"
             }
@@ -53,9 +56,13 @@ impl fmt::Display for DeviceMemory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let heaps = match self.upload_heaps {
             UploadHeaps::Supported => "supported",
-            UploadHeaps::NotSupported => "not supported (resizable BAR off, driver or OS)",
+            UploadHeaps::NotSupported => {
+                "not supported (resizable BAR off, driver or OS, or a preview runtime \
+                 outside developer mode)"
+            }
             UploadHeaps::NotReported => {
-                "not reported (the D3D12 runtime predates the query: an older OS, and no Agility SDK)"
+                "not reported (no answer to the query: a D3D12 runtime that predates it, on an \
+                 older OS with no Agility SDK, or a lost device)"
             }
         };
         write!(
@@ -109,9 +116,9 @@ mod tests {
         let mut m = memory(UploadHeaps::NotReported, Some(false));
         assert_eq!(
             m.to_string(),
-            "[graphics] device memory: GPU upload heaps not reported (the D3D12 runtime predates \
-             the query: an older OS, and no Agility SDK); resizable BAR unknown (no query says); \
-             dedicated 4.0 MiB; budget not read"
+            "[graphics] device memory: GPU upload heaps not reported (no answer to the query: a \
+             D3D12 runtime that predates it, on an older OS with no Agility SDK, or a lost \
+             device); resizable BAR unknown (no query says); dedicated 4.0 MiB; budget not read"
         );
         m.upload_heaps = UploadHeaps::NotSupported;
         m.video = Some(VideoMemory {
@@ -123,7 +130,7 @@ mod tests {
         });
         let line = m.to_string();
         assert!(
-            line.contains("not supported (resizable BAR off, driver or OS)"),
+            line.contains("not supported (resizable BAR off, driver or OS, or a preview runtime"),
             "{line}"
         );
         assert!(
