@@ -23,7 +23,11 @@ use std::ffi::c_void;
 use std::fmt;
 use std::sync::{Mutex, MutexGuard};
 
+mod census;
 mod span;
+
+pub(crate) use census::on as census_on;
+pub use census::pool_touch_line;
 
 /// The console's physical page: 64 KiB.
 pub(crate) const PAGE: u64 = 1 << 16;
@@ -338,6 +342,9 @@ fn pieces(offset: u64, len: u64) -> impl Iterator<Item = (u64, u64, std::ops::Ra
 /// page between requests: run 85). `false`, with the pieces before it
 /// written, at a page no allocation holds.
 pub(crate) fn write_pages(entries: *const u64, offset: u64, data: &[u8]) -> bool {
+    if census::on() {
+        census::host_wrote(pieces(offset, data.len() as u64).count() as u64);
+    }
     let p = physical();
     pieces(offset, data.len() as u64).all(|(i, at, range)| {
         // SAFETY: the title's page-number table, one entry per page the

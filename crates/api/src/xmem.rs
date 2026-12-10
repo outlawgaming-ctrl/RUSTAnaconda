@@ -20,7 +20,9 @@ use anaconda_memory::homes::{
 use anaconda_memory::sections::{run_sections, Placed};
 use anaconda_native::{with_run, HostTable, RunContext};
 use anaconda_watch::MEM_WRITE_WATCH;
+use std::collections::BTreeSet;
 use std::ffi::c_void;
+use std::sync::Mutex;
 
 /// With `MEM_PHYSICAL` (served by `physical`), the range takes the
 /// title's placeholder; without it the host reserves one.
@@ -135,6 +137,7 @@ extern "win64" fn x_mem_virtual_alloc(
     if host_reserve_only && !memory.is_null() {
         run_sections().reserved_by_host(size as u64);
     }
+    title_allocated(memory);
     memory
 }
 
@@ -197,13 +200,14 @@ extern "win64" fn x_mem_alloc(size: usize, attributes: u64) -> *mut c_void {
     if memory.is_null() {
         eprintln!("[xmem] XMemAlloc of {size:#x} bytes, attributes {attributes:#x}, refused");
     }
+    title_allocated(memory);
     memory
 }
 
 /// `XMemFree(address, attributes)`: releases what `x_mem_alloc` gave.
 extern "win64" fn x_mem_free(address: *mut c_void, _attributes: u64) {
-    if !address.is_null() {
-        os::virtual_free(address, 0, MEM_RELEASE);
+    if !address.is_null() && os::virtual_free(address, 0, MEM_RELEASE) != 0 {
+        title_released(address as u64);
     }
 }
 
@@ -223,6 +227,9 @@ extern "win64" fn virtual_free(address: *mut c_void, size: usize, free_type: u32
             None => false,
         }
     };
+    if freed && free_type & MEM_RELEASE != 0 && free_type & MEM_PRESERVE_PLACEHOLDER == 0 {
+        title_released(address as u64);
+    }
     i32::from(freed)
 }
 
@@ -244,6 +251,49 @@ fn home_free_len(run: &RunContext, address: u64, size: u64, free_type: u32) -> O
             .map(|(_, len)| len),
         (false, size) => Some(size),
     }
+}
+
+/// Addresses `XMemVirtualAlloc` and `XMemAlloc` gave the title, kept only
+/// while the pool touch census is on (docs/shader-draw-form.md §12.4 step
+/// 67.9), so its line can split the process's private commit into the
+/// title's and the rest. An address inside an allocation stands for it.
+// shortcut: one set for the process, as the census is one.
+static TITLE_ALLOCATIONS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
+/// Keeps `memory`, an allocation the title was given, while the census is
+/// on: one branch when it is off.
+fn title_allocated(memory: *mut c_void) {
+    if super::physical::census_on() && !memory.is_null() {
+        let mut held = TITLE_ALLOCATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        held.insert(memory as u64);
+    }
+}
+
+/// Forgets the allocation at `address`, which the title released, while
+/// the census is on.
+fn title_released(address: u64) {
+    if super::physical::census_on() {
+        let mut held = TITLE_ALLOCATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        held.remove(&address);
+    }
+}
+
+/// The title's private commit: the committed private bytes of every live
+/// allocation it was given, and how many there are; `None` while a title
+/// thread holds the set. Addresses kept are folded into their allocation's
+/// base, and ones no allocation holds any more are dropped.
+pub(crate) fn title_commit() -> Option<(u64, u64)> {
+    let kept = anaconda_memory::if_free(&TITLE_ALLOCATIONS, BTreeSet::clone)?;
+    let bases: BTreeSet<u64> = kept
+        .iter()
+        .filter_map(|&a| os::allocation_base(a))
+        .collect();
+    let bytes = bases.iter().map(|&base| os::private_commit(base)).sum();
+    if let Ok(mut held) = TITLE_ALLOCATIONS.try_lock() {
+        held.retain(|a| !kept.contains(a));
+        held.extend(&bases);
+    }
+    Some((bytes, bases.len() as u64))
 }
 
 /// Whether the import `name` (`dll!function`) is the kernel's
@@ -306,8 +356,41 @@ mod os {
     use super::MEM_RESERVE_PLACEHOLDER;
     use std::ffi::c_void;
     use windows_sys::Win32::System::Memory::{
-        VirtualAlloc, VirtualAlloc2, VirtualFree, PAGE_PROTECTION_FLAGS,
+        VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery, MEMORY_BASIC_INFORMATION,
+        MEM_COMMIT, MEM_FREE, MEM_PRIVATE, PAGE_PROTECTION_FLAGS,
     };
+
+    /// The base of the allocation that holds `address`, or `None` when none
+    /// does.
+    pub(super) fn allocation_base(address: u64) -> Option<u64> {
+        // SAFETY: zeroes are a valid MEMORY_BASIC_INFORMATION.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of_val(&info);
+        // SAFETY: a query only, into a buffer of `size` bytes.
+        let got = unsafe { VirtualQuery(address as *const c_void, &mut info, size) };
+        (got != 0 && info.State != MEM_FREE).then_some(info.AllocationBase as u64)
+    }
+
+    /// The committed private bytes of the allocation at `base`, region by
+    /// region.
+    pub(super) fn private_commit(base: u64) -> u64 {
+        let mut at = base;
+        let mut bytes = 0;
+        loop {
+            // SAFETY: as in `allocation_base`.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let size = std::mem::size_of_val(&info);
+            // SAFETY: as in `allocation_base`.
+            let got = unsafe { VirtualQuery(at as *const c_void, &mut info, size) };
+            if got == 0 || info.AllocationBase as u64 != base || info.RegionSize == 0 {
+                return bytes;
+            }
+            if info.State == MEM_COMMIT && info.Type == MEM_PRIVATE {
+                bytes += info.RegionSize as u64;
+            }
+            at = (info.BaseAddress as u64).saturating_add(info.RegionSize as u64);
+        }
+    }
 
     /// The host's `VirtualFree`, as the title asks it.
     pub(super) fn virtual_free(address: *mut c_void, size: usize, free_type: u32) -> i32 {
@@ -359,6 +442,14 @@ mod os {
     }
 
     pub(super) fn virtual_free(_: *mut c_void, _: usize, _: u32) -> i32 {
+        0
+    }
+
+    pub(super) fn allocation_base(_: u64) -> Option<u64> {
+        None
+    }
+
+    pub(super) fn private_commit(_: u64) -> u64 {
         0
     }
 }

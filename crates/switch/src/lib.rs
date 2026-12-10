@@ -329,6 +329,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "The most MiB of title memory the card-memory twins of ANACONDA_VRAM_TWINS and the upload homes of ANACONDA_UPLOAD_HOMES may hold together (docs/shader-draw-form.md §12.4 steps 67.5 and 67.6; docs/design.md §2.5), so a run can test a smaller card or leave room for other work. The card's own budget, less 1 GiB, still holds under any value. A region past it keeps system RAM, counted Hatch::TwinSpilled or Hatch::UploadHomeSpilled. 0 sets no cap but the card's budget. Frames are the same under any value.",
     },
     Switch {
+        name: "ANACONDA_POOL_TOUCH_CENSUS",
+        kind: Kind::Debug,
+        default: Default::Flag(false),
+        doc: "1 adds a [measure] pool touch line after each memory line of a title run (docs/shader-draw-form.md §12.4 step 67.9; docs/design.md §2.1, §2.5): for every view of the title's physical pages it asks the working set which 4 KiB pages are present, trims the view with VirtualUnlock (contents kept in the page file), and asks again; the line gives the distinct pool pages live, touched since the last line in all and through the pool range, the CPU slots and the GPU ranges, the pages the host wrote with no view, the bytes still present after the trim by kind of view, the pages untouched for 1, 2, 4 and 8 lines, and the title's own private commit (its XMemVirtualAlloc and XMemAlloc allocations, live) against the rest of the process's. The trim costs soft faults and the sample runs on the thread that writes the line, so frame times are not comparable with it on; what is drawn is the same. It makes no GPU call. 0 (the default): nothing is sampled, trimmed or kept. Deleted in step 67.12 of the pool plan, or with the plan.",
+    },
+    Switch {
         name: "ANACONDA_RAM_MIB",
         kind: Kind::Hatch { delete_in_step: 9 },
         default: Default::Count(0),
