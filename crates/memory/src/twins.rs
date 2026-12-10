@@ -62,9 +62,9 @@ pub enum Kept {
     /// Its copy-in failed: the watch read, the copy list or its send
     /// (`Hatch::TwinCopyFailed`).
     CopyFailed,
-    /// The title opened a file for reads the OS may write past the watch
-    /// (overlapped or unbuffered), so every twin left
-    /// (`Hatch::TwinUnseenReads`).
+    /// More file reads were in flight than the host tracks
+    /// ([`crate::reads::READS_MOST`]), so a read the OS writes past the
+    /// watch could be missed and every twin left (`Hatch::TwinUnseenReads`).
     UnseenReads,
 }
 
@@ -363,6 +363,9 @@ pub struct TwinCounts {
     kept: [(AtomicU64, AtomicU64); Kept::ALL.len()],
     job_nanos: AtomicU64,
     create_nanos: AtomicU64,
+    reads: AtomicU64,
+    most_reads_in_flight: AtomicU64,
+    read_marked_bytes: AtomicU64,
 }
 
 /// Adds `n` to `counter`.
@@ -421,6 +424,19 @@ impl TwinCounts {
         add(&self.job_nanos, nanos(took));
     }
 
+    /// A file read was tracked, with `in_flight` reads then in flight
+    /// ([`crate::reads::PendingReads`]).
+    pub fn read_tracked(&self, in_flight: u64) {
+        add(&self.reads, 1);
+        self.most_reads_in_flight
+            .fetch_max(in_flight, Ordering::Relaxed);
+    }
+
+    /// A copy job marked `bytes` of a twin dirty for file reads.
+    pub fn read_marked(&self, bytes: u64) {
+        add(&self.read_marked_bytes, bytes);
+    }
+
     /// The totals now.
     pub fn seen(&self) -> TwinsSeen {
         let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
@@ -439,6 +455,9 @@ impl TwinCounts {
             kept: self.kept.each_ref().map(|(n, b)| (load(n), load(b))),
             job: Duration::from_nanos(load(&self.job_nanos)),
             create: Duration::from_nanos(load(&self.create_nanos)),
+            reads: load(&self.reads),
+            most_reads_in_flight: load(&self.most_reads_in_flight),
+            read_marked_bytes: load(&self.read_marked_bytes),
         }
     }
 }
@@ -475,6 +494,12 @@ pub struct TwinsSeen {
     pub job: Duration,
     /// The twins' creation time.
     pub create: Duration,
+    /// File reads tracked for the twins.
+    pub reads: u64,
+    /// The most of them in flight at once.
+    pub most_reads_in_flight: u64,
+    /// Twin bytes the copy jobs marked dirty for them.
+    pub read_marked_bytes: u64,
 }
 
 impl fmt::Display for TwinsSeen {
@@ -503,6 +528,11 @@ impl fmt::Display for TwinsSeen {
             let lead = if i == 0 { ":" } else { "," };
             write!(f, "{lead} {} {count} of {bytes:#x} bytes", why.name())?;
         }
+        write!(
+            f,
+            ", file reads {} (most {} in flight) marking {:#x} bytes",
+            self.reads, self.most_reads_in_flight, self.read_marked_bytes
+        )?;
         write!(
             f,
             ", copy jobs {} ms, twins made in {} ms",
@@ -772,6 +802,9 @@ mod tests {
         counts.job(0x1000, Duration::from_millis(1));
         counts.kept(Kept::GpuWritten, 0x4000);
         counts.kept(Kept::Spilled, 0x8000);
+        counts.read_tracked(3);
+        counts.read_tracked(1);
+        counts.read_marked(0x3000);
         let seen = counts.seen();
         assert_eq!((seen.twins, seen.twin_bytes, seen.made), (1, 0x20000, 2));
         assert_eq!((seen.copied_bytes, seen.copies), (0x22000, 2));
@@ -784,7 +817,7 @@ mod tests {
              whole copies 1 of 0x20000 bytes, kept in RAM: GPU-written 1 of 0x4000 bytes, \
              not watched 0 of 0x0 bytes, spilled 1 of 0x8000 bytes, \
              copy failed 0 of 0x0 bytes, unseen reads 0 of 0x0 bytes, \
-             copy jobs 2 ms, twins made in 2 ms"
+             file reads 2 (most 3 in flight) marking 0x3000 bytes, copy jobs 2 ms, twins made in 2 ms"
         );
     }
 }

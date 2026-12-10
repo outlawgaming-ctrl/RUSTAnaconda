@@ -58,6 +58,13 @@ impl WriteWatch {
         })
     }
 
+    /// Marks every page `range` touches dirty, clipped to the watched
+    /// range, for the next [`WriteWatch::take`]: writes the OS does not
+    /// list, such as a file read pending at a reset.
+    pub fn mark(&mut self, range: Range<u64>) {
+        self.dirty.mark_range(range);
+    }
+
     /// Collects the pages written since the last call, clears the OS's
     /// record of them, and takes them with any still dirty, as
     /// [`DirtyPages::take`] does. When the OS refuses a query, the pages
@@ -102,6 +109,36 @@ impl WriteWatch {
         }
         Ok(self.dirty.take())
     }
+}
+
+/// `STATUS_PENDING`: an `OVERLAPPED`'s `Internal` while its read is in
+/// flight.
+const STATUS_PENDING: u64 = 0x103;
+
+/// Whether the overlapped read whose `OVERLAPPED` is at `overlapped` in
+/// this process has ended: its `Internal` field no longer reads
+/// `STATUS_PENDING`, as the SDK's `HasOverlappedIoCompleted` tests. The OS
+/// sets the field after the bytes are in the buffer. `None` when the memory
+/// cannot be read, which the caller takes as ended and counts: the title
+/// lets go of an `OVERLAPPED` only once its read is over. Read with
+/// `ReadProcessMemory`, so memory freed meanwhile cannot fault the host.
+pub fn overlapped_done(overlapped: u64) -> Option<bool> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut internal = 0u64;
+    let mut read = 0usize;
+    // SAFETY: reads 8 bytes of this process into `internal`; the OS checks
+    // that the source is readable and fails the call when it is not.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            overlapped as usize as *const c_void,
+            (&mut internal as *mut u64).cast(),
+            std::mem::size_of::<u64>(),
+            &mut read,
+        )
+    };
+    (ok != 0 && read == std::mem::size_of::<u64>()).then_some(internal != STATUS_PENDING)
 }
 
 /// Fills each of `pages` from the working set of this process, one call
@@ -228,6 +265,39 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn a_marked_range_is_taken_with_no_write_made() {
+        let memory = Memory::new(REGION_SIZE, true);
+        let start = memory.address();
+        let mut watch = WriteWatch::new(start, REGION_SIZE).unwrap();
+        watch.take().unwrap();
+        watch.mark(start + PAGE_SIZE + 1..start + 3 * PAGE_SIZE);
+        assert_eq!(
+            watch.take().unwrap(),
+            [start + PAGE_SIZE..start + 3 * PAGE_SIZE]
+        );
+        assert_eq!(watch.take().unwrap(), []);
+    }
+
+    #[test]
+    fn an_overlapped_reads_ended_unless_its_internal_is_pending_or_unreadable() {
+        // `Internal`, the first field of an `OVERLAPPED`, in memory of its
+        // own, so it can be freed below.
+        let memory = Memory::new(PAGE_SIZE, false);
+        let at = memory.address();
+        assert_eq!(overlapped_done(at), Some(true), "zeroed");
+        // SAFETY: inside the allocation, 8-byte aligned.
+        unsafe { (at as *mut u64).write(STATUS_PENDING) };
+        assert_eq!(overlapped_done(at), Some(false), "pending");
+        // SAFETY: as above.
+        unsafe { (at as *mut u64).write(0) };
+        assert_eq!(overlapped_done(at), Some(true), "ended");
+        // SAFETY: as above.
+        unsafe { (at as *mut u64).write(STATUS_PENDING) };
+        drop(memory);
+        assert_eq!(overlapped_done(at), None, "freed");
     }
 
     #[test]

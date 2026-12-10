@@ -5,6 +5,11 @@
 //! folder, is not served: the title gets "not found" or "access denied",
 //! each counted.
 //!
+//! `ReadFile` is the host's, told to the run's GPU memory around the call:
+//! the OS's write watch misses an overlapped or unbuffered read pending at
+//! a watch reset, so the card-memory twins list each read's pages
+//! themselves (docs/shader-draw-form.md §12.4 step 67.5b).
+//!
 //! Also the code-page conversions the title's paths go through, for UTF-8,
 //! which behave the same on the host.
 
@@ -15,14 +20,15 @@ use anaconda_native::{with_run, HostTable, RunContext};
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use windows_sys::Win32::Foundation::{
-    SetLastError, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, HANDLE,
-    INVALID_HANDLE_VALUE,
+    GetLastError, SetLastError, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER,
+    ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Globalization::{MultiByteToWideChar, WideCharToMultiByte};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FindClose, FindFirstFileW, FindNextFileW, GetFileAttributesExW,
-    GetFileAttributesW, WIN32_FIND_DATAW,
+    GetFileAttributesW, ReadFile, WIN32_FIND_DATAW,
 };
+use windows_sys::Win32::System::IO::OVERLAPPED;
 
 extern "C" {
     /// The host C runtime's `_wstat64`, whose `struct _stat64` layout the
@@ -47,11 +53,6 @@ const OPEN_EXISTING: u32 = 3;
 /// `SYNCHRONIZE`, `READ_CONTROL`, `FILE_READ_ATTRIBUTES`, `FILE_EXECUTE`,
 /// `FILE_READ_EA` and `FILE_READ_DATA`.
 const READ_ACCESS: u32 = 0x8000_0000 | 0x2000_0000 | 0x10_0000 | 0x2_0000 | 0x80 | 0x20 | 0x8 | 0x1;
-
-/// `FILE_FLAG_OVERLAPPED` and `FILE_FLAG_NO_BUFFERING`: reads the OS may
-/// write into the buffer past its write watch, from a locked page list
-/// after the call returns or by the device itself.
-const UNSEEN_READ_FLAGS: u32 = 0x4000_0000 | 0x2000_0000;
 
 /// Answers a path `run` does not serve: `error`, counted.
 fn not_served(run: &RunContext, path: &str, error: u32) {
@@ -99,13 +100,6 @@ fn open(
         not_served(run, path, ERROR_ACCESS_DENIED);
         return INVALID_HANDLE_VALUE;
     }
-    // The title calls the OS's `ReadFile` itself, so the host sees no read:
-    // the card-memory twins (step 67.5) cannot trust the watch after this.
-    if flags & UNSEEN_READ_FLAGS != 0 {
-        if let Some(gpu) = run.gpu() {
-            gpu.reads_unseen();
-        }
-    }
     // SAFETY: a NUL-ended host path; no security or template, which a read
     // of an existing file does not use. The host sets the last error.
     unsafe {
@@ -123,7 +117,10 @@ fn open(
 
 /// Opens `path` to read for `run`, shared with other readers, as the
 /// storage factory's file open does; `INVALID_HANDLE_VALUE` and the last
-/// error when it is not served or not there.
+/// error when it is not served or not there. Synchronous and buffered (no
+/// flags): the OS copies such a read on the calling thread by page writes
+/// its watch lists, so the host's reads are not told to the twins (step
+/// 67.5b). Any other flags would have to be.
 pub(crate) fn open_to_read(run: &RunContext, path: &str) -> HANDLE {
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 1;
@@ -180,6 +177,41 @@ extern "win64" fn create_file_w(
         no_run();
         INVALID_HANDLE_VALUE
     })
+}
+
+/// `ReadFile(file, buffer, bytes, read, overlapped)`: the host's, with
+/// every argument unchanged. With a run whose GPU memory tracks reads, the
+/// read's span is told before the call, so no watch reset falls between
+/// the two unseen, and whether it is still pending after. The last error
+/// is the host call's.
+extern "win64" fn read_file(
+    file: HANDLE,
+    buffer: *mut u8,
+    bytes: u32,
+    read: *mut u32,
+    overlapped: *mut OVERLAPPED,
+) -> i32 {
+    let issued = with_run(|r| {
+        r.gpu()
+            .and_then(|g| g.read_issued(buffer as u64, bytes.into(), overlapped as u64))
+    })
+    .flatten();
+    // SAFETY: the title's handle, buffer, count and `OVERLAPPED`, as it
+    // gave them to the console's function.
+    let ok = unsafe { ReadFile(file, buffer, bytes, read, overlapped) };
+    if let Some(id) = issued {
+        // SAFETY: this thread's last error, read at once.
+        let error = unsafe { GetLastError() };
+        let pending = ok == 0 && error == ERROR_IO_PENDING;
+        with_run(|r| {
+            if let Some(gpu) = r.gpu() {
+                gpu.read_returned(id, pending);
+            }
+        });
+        // SAFETY: sets this thread's last error only, back to the call's.
+        unsafe { SetLastError(error) };
+    }
+    ok
 }
 
 /// `GetFileAttributesW(path)`.
@@ -302,6 +334,7 @@ extern "win64" fn wide_char_to_multi_byte(
 /// The functions served here.
 const OWN: &[(&str, *const ())] = &[
     ("CreateFileW", create_file_w as *const ()),
+    ("ReadFile", read_file as *const ()),
     ("GetFileAttributesW", get_file_attributes_w as *const ()),
     (
         "GetFileAttributesExW",
@@ -459,11 +492,216 @@ mod tests {
         );
     }
 
+    /// What a read told the run's GPU memory.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Told {
+        /// The span, the `OVERLAPPED`, and the buffer's first byte then.
+        Issued(u64, u64, u64, u8),
+        Returned(u64, bool),
+        Unseen,
+    }
+
+    /// GPU memory that keeps what it is told of reads.
+    #[derive(Debug, Default)]
+    struct Reads(std::sync::Mutex<Vec<Told>>);
+
+    /// The id every read gets.
+    const READ_ID: u64 = 7;
+
+    impl anaconda_memory::GpuMemory for Reads {
+        fn commit(&self, _: u64, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn release(&self, _: u64, _: u64, free: &mut dyn FnMut() -> bool) -> bool {
+            free()
+        }
+
+        fn reads_unseen(&self) {
+            self.0.lock().unwrap().push(Told::Unseen);
+        }
+
+        fn read_issued(&self, at: u64, bytes: u64, overlapped: u64) -> Option<u64> {
+            // SAFETY: the tests read into live buffers of at least a byte.
+            let first = unsafe { *(at as *const u8) };
+            let told = Told::Issued(at, bytes, overlapped, first);
+            self.0.lock().unwrap().push(told);
+            Some(READ_ID)
+        }
+
+        fn read_returned(&self, id: u64, pending: bool) {
+            self.0.lock().unwrap().push(Told::Returned(id, pending));
+        }
+    }
+
+    /// A run in `root` whose GPU memory is `reads`.
+    fn run_with(reads: &std::sync::Arc<Reads>, root: &std::path::Path) -> RunContext {
+        use anaconda_measure::HatchTally;
+        let gpu: std::sync::Arc<dyn anaconda_memory::GpuMemory> = reads.clone();
+        RunContext::new(0, std::sync::Arc::new(HatchTally::new()), Some(gpu)).with_game_dir(root)
+    }
+
+    /// A temporary folder, removed when dropped, also after a failed assert.
+    struct Folder(std::path::PathBuf);
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A folder holding `data/a.bin`: two pages of `byte`.
+    fn game_folder(name: &str, byte: u8) -> Folder {
+        let root =
+            std::env::temp_dir().join(format!("anaconda-reads-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(root.join("data").join("a.bin"), [byte; 2 * PAGE]).unwrap();
+        Folder(root)
+    }
+
+    /// A host page.
+    const PAGE: usize = 4096;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    /// `FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING`.
+    const OVERLAPPED_UNBUFFERED: u32 = 0x4000_0000 | 0x2000_0000;
+
+    #[test]
+    fn a_read_is_told_before_the_call_and_ended_after() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        let reads = std::sync::Arc::new(Reads::default());
+        let root = game_folder("buffered", 0x5a);
+        let run = run_with(&reads, &root.0);
+        let file = open(&run, r"G:\data\a.bin", GENERIC_READ, 1, OPEN_EXISTING, 0);
+        assert_ne!(file, INVALID_HANDLE_VALUE);
+        let mut buffer = [0u8; 100];
+        let mut read = 0u32;
+        let ok = anaconda_native::with_current(&run, || {
+            read_file(
+                file,
+                buffer.as_mut_ptr(),
+                100,
+                &mut read,
+                std::ptr::null_mut(),
+            )
+        });
+        assert_ne!(ok, 0);
+        assert_eq!(read, 100);
+        assert_eq!(buffer, [0x5a; 100], "the bytes landed");
+        assert_eq!(
+            *reads.0.lock().unwrap(),
+            [
+                Told::Issued(buffer.as_ptr() as u64, 100, 0, 0),
+                Told::Returned(READ_ID, false)
+            ]
+        );
+        // SAFETY: the handle opened above.
+        unsafe { CloseHandle(file) };
+    }
+
+    #[test]
+    fn a_failed_read_keeps_its_last_error_and_is_told_ended() {
+        use windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE;
+        let reads = std::sync::Arc::new(Reads::default());
+        let run = run_with(&reads, &std::env::temp_dir());
+        let mut buffer = [0u8; 8];
+        let mut read = 0u32;
+        let ok = anaconda_native::with_current(&run, || {
+            read_file(
+                INVALID_HANDLE_VALUE,
+                buffer.as_mut_ptr(),
+                8,
+                &mut read,
+                std::ptr::null_mut(),
+            )
+        });
+        assert_eq!(ok, 0);
+        // SAFETY: reads this thread's last error.
+        assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_HANDLE);
+        assert_eq!(
+            reads.0.lock().unwrap().last(),
+            Some(&Told::Returned(READ_ID, false))
+        );
+    }
+
+    #[test]
+    fn an_overlapped_unbuffered_read_is_told_pending_as_the_call_returned() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+        };
+        use windows_sys::Win32::System::IO::GetOverlappedResult;
+        let reads = std::sync::Arc::new(Reads::default());
+        let root = game_folder("overlapped", 0x3c);
+        let run = run_with(&reads, &root.0);
+        let file = open(
+            &run,
+            r"G:\data\a.bin",
+            GENERIC_READ,
+            1,
+            OPEN_EXISTING,
+            OVERLAPPED_UNBUFFERED,
+        );
+        assert_ne!(file, INVALID_HANDLE_VALUE);
+        assert!(reads.0.lock().unwrap().is_empty(), "an open tells nothing");
+        // Page-aligned, as an unbuffered read needs.
+        // SAFETY: a fresh allocation, freed below.
+        let buffer = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        }
+        .cast::<u8>();
+        assert!(!buffer.is_null());
+        // SAFETY: all zero is an overlapped read from offset 0.
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        let ok = anaconda_native::with_current(&run, || {
+            read_file(
+                file,
+                buffer,
+                (2 * PAGE) as u32,
+                std::ptr::null_mut(),
+                &mut overlapped,
+            )
+        });
+        // SAFETY: this thread's last error, read at once.
+        let pending = ok == 0 && unsafe { GetLastError() } == ERROR_IO_PENDING;
+        assert!(ok != 0 || pending, "the read failed");
+        let mut read = 0u32;
+        // SAFETY: the read issued above; waits for its end.
+        assert_ne!(
+            unsafe { GetOverlappedResult(file, &overlapped, &mut read, 1) },
+            0
+        );
+        assert_eq!(read as usize, 2 * PAGE);
+        // SAFETY: inside the buffer, the read over.
+        assert_eq!(unsafe { *buffer.add(PAGE) }, 0x3c);
+        assert_eq!(
+            *reads.0.lock().unwrap(),
+            [
+                Told::Issued(
+                    buffer as u64,
+                    (2 * PAGE) as u64,
+                    &overlapped as *const OVERLAPPED as u64,
+                    0
+                ),
+                Told::Returned(READ_ID, pending)
+            ]
+        );
+        // SAFETY: the handle and buffer made above, the read over.
+        unsafe {
+            CloseHandle(file);
+            VirtualFree(buffer.cast(), 0, MEM_RELEASE);
+        }
+    }
+
     #[test]
     fn served_from_the_file_and_string_sets() {
         assert!(own("api-ms-win-core-file-l1-1-0.dll!CreateFileW").is_some());
         assert!(own("api-ms-win-core-string-l1-1-0.dll!WideCharToMultiByte").is_some());
-        assert_eq!(own("api-ms-win-core-file-l1-1-0.dll!ReadFile"), None);
+        assert!(own("api-ms-win-core-file-l1-1-0.dll!ReadFile").is_some());
         assert_eq!(own("other.dll!CreateFileW"), None);
         assert!(own("api-ms-win-core-file-l1-1-0.dll!FindFirstFileW").is_some());
         assert!(own("api-ms-win-crt-filesystem-l1-1-0.dll!_wstat64").is_some());

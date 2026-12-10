@@ -15,7 +15,11 @@
 //! its written pages with one call, so no write between a read and a
 //! reset is lost, and it resets before the GPU copies: a write that lands
 //! during the copy is listed again at the next execute. A new watch starts
-//! all dirty, so a new twin is copied whole. The GPU copies from the
+//! all dirty, so a new twin is copied whole. Before the resets, the job
+//! sweeps the title's file reads ([`PendingReads`], step 67.5b) and marks
+//! the pages of each read in flight or ended since the last job in every
+//! twin it touches: the OS's watch misses a read pending at a reset. The
+//! GPU copies from the
 //! buffer placed over the title's own pages, so no CPU thread touches the
 //! bytes and no staging memory exists.
 //!
@@ -27,8 +31,9 @@ use super::queue::InOrder;
 use super::tiles::{read_back, run_once};
 use super::timeline::Timeline;
 use super::title_memory::TitleMemory;
+use anaconda_memory::reads::{PendingReads, Swept};
 use anaconda_memory::twins::{coalesce, Run, TwinCounts};
-use anaconda_watch::{WriteWatch, MEM_WRITE_WATCH};
+use anaconda_watch::{overlapped_done, WriteWatch, MEM_WRITE_WATCH};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
@@ -85,6 +90,8 @@ pub(crate) struct Copier {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     counts: Arc<TwinCounts>,
+    /// The title's file reads, swept once per job.
+    reads: Arc<PendingReads>,
     /// The regions whose copy-in failed: copied whole, and to leave the
     /// twins at the next execute.
     failed: Arc<Mutex<Vec<u64>>>,
@@ -95,10 +102,11 @@ pub(crate) struct Copier {
 
 impl Copier {
     /// The job's list on `gpu`, closed, saying what it does to `counts`
-    /// and `failed`.
+    /// and `failed`, and sweeping `reads`.
     pub(crate) fn new(
         gpu: &GpuContext,
         counts: Arc<TwinCounts>,
+        reads: Arc<PendingReads>,
         failed: Arc<Mutex<Vec<u64>>>,
     ) -> Result<Copier, String> {
         let device = gpu.device();
@@ -117,6 +125,7 @@ impl Copier {
             allocator,
             list,
             counts,
+            reads,
             failed,
             timeline: gpu.queue().shared_timeline(),
         })
@@ -124,10 +133,18 @@ impl Copier {
 
     /// The runs of `copy` to bring into its twin, counted: the pages
     /// written since its watch was last read (all of them for a new
-    /// twin), or the whole region when the read fails (then said in
-    /// `failed`).
-    fn runs(&self, copy: &CopyIn) -> Vec<Run> {
-        let written = lock(&copy.twin.watch).take().map_err(|e| e.to_string());
+    /// twin) with the pages of the file reads `swept` lists, or the whole
+    /// region when the read fails (then said in `failed`).
+    fn runs(&self, copy: &CopyIn, swept: &Swept) -> Vec<Run> {
+        let mut watch = lock(&copy.twin.watch);
+        // Marked before the reset, so a read that ends after it is listed
+        // again at the next job.
+        for range in swept.within(copy.base..copy.base + copy.len) {
+            self.counts.read_marked(range.end - range.start);
+            watch.mark(range);
+        }
+        let written = watch.take().map_err(|e| e.to_string());
+        drop(watch);
         let dirty = written.and_then(|written| {
             // Inside the region: the watch refuses a page outside it.
             let offsets: Vec<Range<u64>> = written
@@ -167,9 +184,11 @@ impl Copier {
     // the direct queue matters.
     fn run(&mut self, queue: &ID3D12CommandQueue, copies: &[CopyIn]) -> Result<(), String> {
         let started = Instant::now();
+        // Once, before every reset of this job.
+        let swept = self.reads.sweep(overlapped_done);
         let runs: Vec<(&CopyIn, Vec<Run>)> = copies
             .iter()
-            .map(|copy| (copy, self.runs(copy)))
+            .map(|copy| (copy, self.runs(copy, &swept)))
             .filter(|(_, runs)| !runs.is_empty())
             .collect();
         let bytes: u64 = runs.iter().flat_map(|(_, r)| r).map(|r| r.bytes).sum();

@@ -555,7 +555,7 @@ pub enum Hatch {
     /// section view, a placeholder, a reserve made before the switch), so
     /// it keeps the in-place path with `ANACONDA_VRAM_TWINS` on (§12.4
     /// step 67.5). Counted once per region, at a draw's first read.
-    /// Removed at stage 67.5c, with page protection or tile homes for
+    /// Removed at stage 67.5d, with page protection or tile homes for
     /// views.
     TwinNotWatched,
     /// A title region that draws read and a dispatch is given or a value
@@ -563,22 +563,32 @@ pub enum Hatch {
     /// `ANACONDA_VRAM_TWINS` on: a twin the GPU writes needs the tracked
     /// readback of design §2.3 (§12.4 step 67.5). A twin made before is
     /// retired. A region only the GPU uses is not counted. Counted once
-    /// per region. Removed at stage 67.5b.
+    /// per region. Removed at stage 67.5c.
     TwinGpuWritten,
     /// A twin's copy-in failed (its watch read, a written range outside
     /// it, the copy list or its send): the region left the twins (§12.4
     /// step 67.5). Counted once per region. Removed when a run shows it
     /// at 0.
     TwinCopyFailed,
-    /// A twin let go of, or a region a draw read kept in system RAM,
-    /// because the title opened a file overlapped or unbuffered with
-    /// `ANACONDA_VRAM_TWINS` on: the OS may write such a read past the
-    /// write watch, so no twin is trusted for the rest of the run (§12.4
-    /// step 67.5). Counted once per region. The write-watch test of such a
-    /// read (W7) shows Windows does not list it, so the rule stays: removed
-    /// once the host routes the title's reads, or with the switch at stage
-    /// 67.6.
+    /// A twin let go of, or a region a draw read kept in system RAM, with
+    /// `ANACONDA_VRAM_TWINS` on, because more of the title's file reads
+    /// were in flight than the host tracks: the OS may write such a read
+    /// past the write watch (test W7), so no twin is trusted for the rest
+    /// of the run (§12.4 step 67.5b). Counted once per region. Expected 0.
+    /// Removed with the switch at stage 67.6.
     TwinUnseenReads,
+    /// The spans of the title's ended file reads outgrew the list kept
+    /// between two twin copy jobs, so every twin was copied whole once in
+    /// place of the read pages (§12.4 step 67.5b): an approximated copy.
+    /// Counted once per overflow. Expected 0. Removed with the switch at
+    /// stage 67.6.
+    TwinReadsCollapsed,
+    /// A returned file read of the title's whose `OVERLAPPED` could not be
+    /// read when polled, taken as ended on the assumption that the title
+    /// lets go of an `OVERLAPPED` only once its read is over (§12.4 step
+    /// 67.5b). Counted once per read. Expected 0. Removed with the switch
+    /// at stage 67.6.
+    TwinOverlappedUnreadable,
     /// A title reserve the OS refused with `MEM_WRITE_WATCH`, made again
     /// without it while `ANACONDA_VRAM_TWINS` is on: its regions keep the
     /// in-place path, counted `TwinNotWatched` when drawn (§12.4 step
@@ -645,7 +655,7 @@ impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 83] = [
+    pub const ALL: [Hatch; 85] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -718,6 +728,8 @@ impl Hatch {
         Hatch::TwinGpuWritten,
         Hatch::TwinCopyFailed,
         Hatch::TwinUnseenReads,
+        Hatch::TwinReadsCollapsed,
+        Hatch::TwinOverlappedUnreadable,
         Hatch::TwinReserveUnwatched,
         Hatch::InboxRuntime,
         Hatch::UploadHomeNotAvailable,

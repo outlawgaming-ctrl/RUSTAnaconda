@@ -795,9 +795,17 @@ pub struct Executed {
     /// (`Hatch::TwinCopyFailed`).
     pub twins_copy_failed: u64,
     /// As [`Self::twins_spilled`], for twins and regions left in RAM once
-    /// the title opened a file overlapped or unbuffered
-    /// (`Hatch::TwinUnseenReads`).
+    /// more file reads were in flight than the host tracks
+    /// (`Hatch::TwinUnseenReads`, step 67.5b).
     pub twins_unseen_reads: u64,
+    /// The times the ended file reads' spans outgrew their list since the
+    /// last execute, so every twin was copied whole once
+    /// (`Hatch::TwinReadsCollapsed`, step 67.5b).
+    pub twins_reads_collapsed: u64,
+    /// The returned file reads whose `OVERLAPPED` could not be read since
+    /// the last execute, taken as ended
+    /// (`Hatch::TwinOverlappedUnreadable`, step 67.5b).
+    pub twins_overlapped_unreadable: u64,
     /// The indirect mesh dispatches refused for their count (in
     /// [`Self::draws_refused`] as `MeshIndirect*`), by the pipeline reason
     /// that would refuse them next ([`mesh_pipeline`]): a second view of
