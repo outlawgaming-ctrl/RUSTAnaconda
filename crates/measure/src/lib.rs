@@ -584,13 +584,20 @@ pub enum Hatch {
     /// 67.5). Counted once per reserve. Removed with the switch at stage
     /// 67.6.
     TwinReserveUnwatched,
+    /// The D3D12 Agility SDK was wanted (`ANACONDA_AGILITY_SDK=1`) and not
+    /// used: its files were absent or the runtime refused them, so devices
+    /// run on the OS's own D3D12, and what needs the newer runtime (GPU
+    /// upload heaps, design §2.1) is not there (step 67.0a). Counted once
+    /// per tally when the host's devices are made. Goes when the SDK is
+    /// fetched (`tools/agility-sdk/fetch.py`).
+    InboxRuntime,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 73] = [
+    pub const ALL: [Hatch; 74] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -664,6 +671,7 @@ impl Hatch {
         Hatch::TwinCopyFailed,
         Hatch::TwinUnseenReads,
         Hatch::TwinReserveUnwatched,
+        Hatch::InboxRuntime,
     ];
 
     /// The hatch's position in [`Self::ALL`].

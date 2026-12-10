@@ -406,6 +406,24 @@ pub const REGISTRY: &[Switch] = &[
         default: Default::Flag(false),
         doc: "1: a test that needs dxcompiler.dll fails instead of skipping when it is not found.",
     },
+    Switch {
+        name: "ANACONDA_AGILITY_SDK",
+        kind: Kind::Compare { delete_in_step: 9 },
+        default: Default::Flag(true),
+        doc: "1 (the default): the host's D3D12 devices run on the D3D12 Agility SDK runtime (docs/shader-draw-form.md §12.4 step 67.0a) when its files are found (ANACONDA_AGILITY_SDK_DIR); when they are not, or the runtime refuses them, the OS's own D3D12 runs and Hatch::InboxRuntime is counted. 0 keeps the OS's own D3D12 runtime, as before step 67.0a, to compare against. Deleted in design step 9, when residency relies on GPU upload heaps.",
+    },
+    Switch {
+        name: "ANACONDA_AGILITY_SDK_DIR",
+        kind: Kind::Setup,
+        default: Default::Text(""),
+        doc: "Folder holding the Agility SDK's D3D12Core.dll and d3d12SDKLayers.dll (absolute), as tools/agility-sdk/fetch.py writes it. Empty: D3D12 in the host's own folder, then agility-sdk in ANACONDA_WORK.",
+    },
+    Switch {
+        name: "ANACONDA_REQUIRE_AGILITY_SDK",
+        kind: Kind::Setup,
+        default: Default::Flag(false),
+        doc: "1: a test that needs the Agility SDK runtime fails instead of skipping when the host did not use it.",
+    },
 ];
 
 /// A parsed switch value.

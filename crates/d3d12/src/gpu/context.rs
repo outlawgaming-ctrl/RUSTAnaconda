@@ -83,8 +83,10 @@ impl Adapter {
     /// Finds the adapter of `kind`. `debug` turns on the D3D12 debug layer
     /// and DRED, here, before any device is made: turned on while a device
     /// exists, the debug layer removes it. So call this once per process
-    /// with `debug`, before the first device.
+    /// with `debug`, before the first device. The process's D3D12 runtime
+    /// is chosen before either ([`crate::runtime::selected`]).
     pub fn enumerate(kind: AdapterKind, debug: bool) -> Result<Adapter, String> {
+        crate::runtime::selected();
         if debug {
             enable_debug()?;
         }
@@ -272,6 +274,8 @@ fn hardware_adapter(factory: &IDXGIFactory4) -> Result<IDXGIAdapter1, String> {
 
 /// Turns on the debug layer and DRED, before any device is made.
 fn enable_debug() -> Result<(), String> {
+    // The SDK first, so the debug layer loaded is the SDK's own.
+    crate::runtime::selected();
     let mut debug: Option<ID3D12Debug> = None;
     // SAFETY: out pointer to a local Option.
     unsafe { D3D12GetDebugInterface(&mut debug) }.map_err(|e| {
@@ -290,6 +294,7 @@ fn enable_debug() -> Result<(), String> {
 /// the process's: call it before the device it is wanted on is made. Its
 /// output is read at a removal ([`Health::check`]).
 pub fn enable_dred() -> Result<(), String> {
+    crate::runtime::selected();
     let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
     // SAFETY: out pointer to a local Option.
     unsafe { D3D12GetDebugInterface(&mut dred) }.map_err(|e| format!("no DRED settings: {e}"))?;

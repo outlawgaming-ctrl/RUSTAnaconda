@@ -103,6 +103,10 @@ pub fn run(
     let _ = gpu;
     #[cfg(not(windows))]
     let (host_counts, vram): (HostCounts, VramCounts) = (Arc::new(|| None), Arc::new(|| None));
+    // The runtime the title's device runs on; a wanted SDK not used is
+    // counted in the run's tally (step 67.0a).
+    #[cfg(windows)]
+    anaconda_d3d12::runtime::selected().count(&hatches);
     #[cfg(windows)]
     let (host_counts, vram): (HostCounts, VramCounts) = match title_gpu(gpu) {
         Ok((gpu, adapter)) => {
