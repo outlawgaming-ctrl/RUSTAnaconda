@@ -6069,9 +6069,12 @@ compute, and drawn from what the waves exported.
     title memory the host holds views or heaps of: `title page views`
     (the views of physical-page sections mapped into the title's ranges)
     and `title heaps opened` (heaps the host GPU opened over title
-    commits), each its count and bytes. Each is a running total kept where the holder
-    adds or removes, so the line walks no map; a holder another thread
-    has locked reads `busy` rather than waiting.
+    commits), each its count and bytes (the views' bytes as the distinct
+    pages they cover and the bytes mapped since step 67.8). `title heaps
+    opened` is a running total kept where the holder adds or removes;
+    since step 67.8 `title page views` is worked out from the views table
+    when the line is written, so mapping pays nothing for it. A holder
+    another thread has locked reads `busy` rather than waiting.
     (b) A resource counts its references (`AddRef`, `Release`). After a
     committed resource's last release its record leaves the registry at
     once, its buffer ranges leave the write targets (a buffer made later
@@ -6151,13 +6154,13 @@ compute, and drawn from what the waves exported.
     `DrawTextRebuilt`, `DrawTextLost` and `ComputeEntryRebuilt` and their
     cost; the objects kept by kind, to choose what to free next; pipeline
     create time no worse than before.
-67. Stages 67.0, 67.0a and 67.1 built, 67.3 begun, the first slices of
-    67.5 and 67.6 built: what the device and the run say about GPU-first
-    memory (design §2.1, §2.5), measured before any home moves, the gate
-    and pure half of the queue's tile mappings, card-memory twins of
-    memory only draws read, and upload homes of write-combined memory the
-    host places. The default-on stage the older text below called 67.6 is
-    67.7.
+67. Stages 67.0, 67.0a, 67.1 and 67.8 built, 67.3 begun, the first
+    slices of 67.5 and 67.6 built: what the device and the run say about
+    GPU-first memory (design §2.1, §2.5), measured before any home moves,
+    the gate and pure half of the queue's tile mappings, card-memory twins
+    of memory only draws read, upload homes of write-combined memory the
+    host places, and a hard cap on the host's system RAM. The default-on
+    stage the older text below called 67.6 is 67.7.
     (67.0) At device creation one `[graphics] device memory` line: GPU
     upload heaps (`D3D12_FEATURE_D3D12_OPTIONS16`, `GPUUploadHeapSupported`;
     "not reported" when the runtime predates the query, the Agility SDK
@@ -6529,3 +6532,89 @@ compute, and drawn from what the waves exported.
     switch-off run, the host CPU bytes read through homes, frame time
     against that run, frames equal, a free of a home, and no failure of a
     kernel memory call on a home.
+    (67.8) A hard cap on the host's system RAM, `ANACONDA_RAM_MIB`
+    (`Kind::Hatch`, default 0: no cap; deleted in design step 9, when
+    residency gives system RAM a budget; a hatch, as a shed text whose
+    rebuild fails is lost and can change what is drawn), so a run never
+    takes the machine's memory: system RAM is only a spill (design §2.1,
+    §2.5). What
+    is capped is the host process's commit, private and shared
+    (`ResidentSplit::commit`), not resident memory: resident memory counts
+    a page once per view, so the page pool's aliased views overstate it,
+    and the OS can trim it, while commit is what the system runs out of.
+    Shared commit is in, as the page pool is a `SEC_COMMIT` page-file
+    section and charged as shared commit. That shared commit stays
+    nearly constant after start, so that the cap acts on private growth,
+    is not yet checked: if the display driver charges the sections behind
+    card memory (twins, homes, committed resources) to the process's
+    shared commit, moving data to the GPU would push the run toward the
+    cap. The shed line and the stop text give private and shared commit
+    apart, so a run can compare shared commit against `committed
+    resources` and `game memory in VRAM`; if it grows with them, the cap
+    falls back to private commit alone (one line in
+    `ResidentSplit::commit`). No fixed default fits
+    every machine, so the run script sets it. While it is set, a thread
+    of its own (`ram cap`, never a title thread) reads the commit split
+    every 250 ms, one system call a check (`anaconda_measure::memory::
+    cap_step`). Over the cap, it drops what can be made again: every kept
+    rebuildable draw text (`anaconda_memory::shed_text`, as the step 66
+    bound evicts) and every made compute entry the host has not taken
+    (`anaconda_api::shed_compute_entries`, its code kept), counted
+    `Hatch::RamCapShed`, with one `[measure] ANACONDA_RAM_MIB:` line of
+    the commit (private and shared), the cap and the bytes dropped. Still
+    over it at the next check, the run is ended through the time limit's
+    path, its full report then `process::exit(1)`, counted
+    `Hatch::RamCapStopped`; its outcome names the commit and the cap in
+    bytes, the private and shared commit, the Rust heap and the four
+    biggest holders of RAM on the memory line (`biggest`; the commit
+    split, committed resources and card memory are not ranked; the Rust
+    heap and `title page views`, by the pages they cover, are). The page
+    views are the title's own memory, which the host cannot shed, so
+    their rank only says where the commit is; they are at most their
+    sections' commit, charged when a section is made, not when viewed.
+    `title page views` reads `N over X MiB of pages (Y MiB mapped)`: the
+    views, the distinct pages they cover and the bytes they map. Step
+    60b maps one pool page at many GPU addresses, so the views alias and
+    the mapped bytes overstate the RAM by many times, far past the shared
+    commit. When the line is written, `anaconda_api::page_views` takes
+    the physical-page table's lock without waiting (`busy` while another
+    thread holds it) and joins the views' page runs, sorted, into one
+    union (`page_views_in` in `crates/api/src/physical.rs`,
+    `Holder::Views`): a page counts once while any view maps it, and
+    mapping and unmapping on the title thread pay nothing for it. After
+    a shed the cap re-arms only once the commit is an eighth under it
+    (`CapStep::Near` until then), so a commit hovering at the cap stops
+    the run rather than shedding, and lowering every text again, without
+    end; under that, a later overrun sheds again. A check the system
+    gives no split for is skipped, counted `Hatch::RamCapUnread`. The
+    time limit, the cap and the title's own exit cannot both report
+    (`ENDING`): a title that exits while another is reporting waits for
+    the process to end. A set cap on a system that gives no commit split
+    (before Windows 10 22H2 with the September 2023 update; any other
+    OS) refuses the run. The memory line gains `game memory in VRAM`, the
+    twins' and the homes' bytes together, while either is on; a twin's
+    region keeps its system RAM copy too, a home's does not.
+    Limits: what is committed between two checks can pass the cap, so it
+    is hard at 250 ms grain, not per allocation (a job object's limit
+    would be exact, but fails allocations inside the title or a driver
+    and ends the run with no report). The shed reaches only the Rust
+    heap's rebuildable caches, bounded already by `ANACONDA_DRAW_TEXT_MIB`
+    and `ANACONDA_COMPUTE_ENTRIES_MIB`, a small part of the commit when
+    the page pool, title commits and the driver hold the rest, so a stop
+    is the usual outcome of an overrun; the allocator may also keep freed
+    blocks committed. Title memory is never dropped or moved (that is
+    design step 9). `game memory in RAM` is not shown: no live count of
+    the title's commits exists (`sections` counts commit events), so the
+    RAM side stays `title page views` and the commit split; a live count
+    needs per-region decommit tracking in `crates/api/src/xmem.rs`.
+    Proof: compiled for Linux and for a Windows target; `cap_step` at
+    each bound and its re-arm, the saturating commit, `biggest`, the stop
+    text, the text shed and its rebuild, the entries' trim to nothing,
+    the memory line's new figure, the holders ranked, the views' cover
+    over aliases, overlaps and unmaps in the views table, and the refusal
+    off Windows unit tested headless. The cap thread, the system call and
+    the stop are compiled only. Not run on Windows, on hardware or in
+    the game; nothing measured.
+    What a run must show: at a cap set under the run's known commit, the
+    shed line and then the stop line, with its report; no shed or stop at
+    0; at a cap above the run's peak, frames equal to the run without it.

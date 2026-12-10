@@ -170,9 +170,14 @@ fn title_run(switches: Switches, log: &Arc<Log>, args: &[String]) -> Result<Exit
         anaconda_api::capture_frames(spec);
     }
     let memory_log = Arc::clone(log);
+    let cap_log = Arc::clone(log);
     let memory = title::MemoryLines {
         every: switches.count("ANACONDA_MEMORY_LINE_FRAMES"),
         write: Box::new(move |line| memory_log.line(line)),
+        cap_bytes: switches
+            .count(title::RAM_CAP_SWITCH)
+            .saturating_mul(1 << 20),
+        on_cap: Box::new(move |ended| report(&cap_log, &ended)),
     };
     let ended = title::run(
         Path::new(path),

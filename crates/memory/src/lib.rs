@@ -25,7 +25,10 @@ mod text;
 pub mod tiles;
 pub mod twins;
 
-pub use text::{shader_text_bytes, text_counts, KeptCode, Rebuild, ShaderText, TextCounts, TextId};
+pub use text::{
+    shader_text_bytes, shed as shed_text, text_counts, KeptCode, Rebuild, ShaderText, TextCounts,
+    TextId,
+};
 
 /// A host GPU resource, by the number its owner gave it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

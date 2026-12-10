@@ -41,8 +41,10 @@ pub use device::{
     capture_frames, memory_line_every, objects_kept, resource_counts, write_target_counts,
     MemoryLineWriter, ResourceCounts,
 };
+pub use physical::page_views;
 pub use shaders::{
-    compute_entries_bytes, compute_entries_left, draw_text_counts, ComputeEntriesLeft, Described,
+    compute_entries_bytes, compute_entries_left, draw_text_counts, shed_compute_entries,
+    ComputeEntriesLeft, Described,
 };
 
 mod audio;

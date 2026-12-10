@@ -16,6 +16,7 @@
 //! 60b) can map the registered range's pages at a second address and
 //! unmap them, through `Table`.
 
+use anaconda_measure::memory::Holder;
 use anaconda_native::with_run;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -85,6 +86,42 @@ static PHYSICAL: Mutex<Physical> = Mutex::new(Physical {
 /// The table, a poisoned lock taken as it stands.
 fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The views mapped in `p`, the bytes of the distinct pages they cover
+/// (views alias: step 60b maps a pool page at many addresses, so a page
+/// counts once, step 67.8) and the bytes they map. Worked out when the
+/// memory line is written, so mapping and unmapping pay nothing for it.
+fn page_views_in(p: &Physical) -> Holder {
+    let mut runs: Vec<(u64, u64)> = p
+        .ranges
+        .iter()
+        .flat_map(|r| r.views.values())
+        .map(|v| (v.page, v.page + v.len / PAGE))
+        .collect();
+    runs.sort_unstable();
+    let mut covered = 0;
+    let mut end = 0;
+    for &(first, last) in &runs {
+        covered += last.saturating_sub(first.max(end));
+        end = end.max(last);
+    }
+    Holder::Views {
+        count: runs.len() as u64,
+        covered: covered * PAGE,
+        mapped: p
+            .ranges
+            .iter()
+            .flat_map(|r| r.views.values())
+            .map(|v| v.len)
+            .sum(),
+    }
+}
+
+/// The title's page views for the memory line: [`Holder::Busy`] while
+/// another thread holds the table, as the line never waits.
+pub fn page_views() -> Holder {
+    anaconda_memory::if_free(&PHYSICAL, page_views_in).unwrap_or(Holder::Busy)
 }
 
 /// Runs of consecutive page numbers in `pages`: (first page, count).
@@ -246,7 +283,6 @@ fn view_run(
         return Err(why);
     }
     range.views.insert(at, View { len, page, host });
-    anaconda_measure::memory::TITLE_PAGE_VIEWS.add(len);
     if super::xmem::gpu_visible(range.protection) {
         with_run(|r| super::xmem::track(r, at, len));
     }
@@ -345,7 +381,6 @@ fn unview(range: &mut Range, at: u64) -> Option<View> {
         return None;
     }
     range.views.remove(&at);
-    anaconda_measure::memory::TITLE_PAGE_VIEWS.remove(view.len);
     join(&mut range.holes, (at, at + view.len), os::join);
     Some(view)
 }
@@ -725,7 +760,6 @@ pub(crate) fn insert_view(at: u64, page: u64) {
             host,
         },
     );
-    anaconda_measure::memory::TITLE_PAGE_VIEWS.add(PAGE);
 }
 
 pub(crate) const OWN: &[(&str, *const c_void)] = &[
@@ -1016,6 +1050,37 @@ mod tests {
             }],
             pools: Vec::new(),
         }
+    }
+
+    #[test]
+    fn aliased_views_cover_a_page_once() {
+        let mut p = table();
+        let views = |count, covered, mapped| Holder::Views {
+            count,
+            covered: covered * PAGE,
+            mapped: mapped * PAGE,
+        };
+        // The table's one view, of pages 3 and 4.
+        assert_eq!(page_views_in(&p), views(1, 2, 2));
+        let at = |slot| START + slot * PAGE;
+        let view = |page, n| View {
+            len: n * PAGE,
+            page,
+            host: 4,
+        };
+        // Page 4 again at a second address: an alias.
+        p.ranges[0].views.insert(at(0), view(4, 1));
+        assert_eq!(page_views_in(&p), views(2, 2, 3));
+        // Pages 2 to 4 over both, and page 1 apart.
+        p.ranges[0].views.insert(at(3), view(2, 3));
+        p.ranges[0].views.insert(at(6), view(1, 1));
+        assert_eq!(page_views_in(&p), views(4, 4, 7));
+        // The views over pages 3 and 4 unmapped: page 4 is still viewed.
+        p.ranges[0].views.remove(&(START + PAGE));
+        p.ranges[0].views.remove(&at(3));
+        assert_eq!(page_views_in(&p), views(2, 2, 2));
+        p.ranges[0].views.clear();
+        assert_eq!(page_views_in(&p), views(0, 0, 0));
     }
 
     #[test]

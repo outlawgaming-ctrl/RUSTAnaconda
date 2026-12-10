@@ -329,6 +329,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "The most MiB of title memory the card-memory twins of ANACONDA_VRAM_TWINS and the upload homes of ANACONDA_UPLOAD_HOMES may hold together (docs/shader-draw-form.md §12.4 steps 67.5 and 67.6; docs/design.md §2.5), so a run can test a smaller card or leave room for other work. The card's own budget, less 1 GiB, still holds under any value. A region past it keeps system RAM, counted Hatch::TwinSpilled or Hatch::UploadHomeSpilled. 0 sets no cap but the card's budget. Frames are the same under any value.",
     },
     Switch {
+        name: "ANACONDA_RAM_MIB",
+        kind: Kind::Hatch { delete_in_step: 9 },
+        default: Default::Count(0),
+        doc: "The most MiB the host process may commit, private and shared (the title's page pool section with it), in a title run (docs/shader-draw-form.md §12.4 step 67.8; docs/design.md §2.1, §2.5), so a run never takes the machine's memory. Checked every 250 ms on a thread of its own, off the title's threads. Over it, the kept draw text and untaken compute entries are dropped, to be made again if asked for, counted Hatch::RamCapShed, and one [measure] line says so; a run still over it at the next check is ended with its full report, counted Hatch::RamCapStopped, its outcome naming the cap, the commit and the biggest holders. After a shed the cap re-arms only once the commit is an eighth under it, so a commit hovering at the cap stops the run rather than shedding without end. A check the system gives no commit split for is skipped, counted Hatch::RamCapUnread. What is committed between two checks can pass the cap. Needs a system that reports the commit split (Windows 10 22H2 with the September 2023 update or later); elsewhere a set cap refuses the run. 0, the default, sets no cap. Deleted in design step 9, when residency gives system RAM a budget. A shed can change what is drawn: a dropped text whose rebuild fails is counted lost.",
+    },
+    Switch {
         name: "ANACONDA_UPLOAD_HOMES",
         kind: Kind::Compare { delete_in_step: 9 },
         default: Default::Flag(false),

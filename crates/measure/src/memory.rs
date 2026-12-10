@@ -159,6 +159,94 @@ pub struct ResidentSplit {
     pub shared_commit: u64,
 }
 
+impl ResidentSplit {
+    /// Bytes committed, private and shared together: what the system's
+    /// commit limit is charged for this process, the page pool's section
+    /// with it, and what `ANACONDA_RAM_MIB` caps (§12.4 step 67.8).
+    pub fn commit(&self) -> u64 {
+        self.private_commit.saturating_add(self.shared_commit)
+    }
+}
+
+/// What a check of the host's commit against its cap calls for
+/// (`ANACONDA_RAM_MIB`, docs/shader-draw-form.md §12.4 step 67.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapStep {
+    /// At or under the cap, or no cap.
+    Under,
+    /// At or under the cap but within an eighth of it after a shed: the
+    /// shed stays the last, so the next overrun ends the run rather than
+    /// shedding again, and a commit that hovers at the cap cannot shed
+    /// without end.
+    Near,
+    /// Over it: drop what can be made again.
+    Shed,
+    /// Still over it at the check after a shed: end the run.
+    Stop,
+}
+
+/// The step for `commit` bytes against a cap of `cap` bytes (0: none),
+/// `shed_last` when the last shed has not yet been followed by a commit
+/// an eighth under the cap.
+pub fn cap_step(cap: u64, commit: u64, shed_last: bool) -> CapStep {
+    if cap == 0 {
+        CapStep::Under
+    } else if commit <= cap {
+        if shed_last && commit > cap - cap / 8 {
+            CapStep::Near
+        } else {
+            CapStep::Under
+        }
+    } else if shed_last {
+        CapStep::Stop
+    } else {
+        CapStep::Shed
+    }
+}
+
+/// The `n` holders of `holders` that keep the most bytes, largest first,
+/// ties in the order given; counts, and holders behind a lock, left out.
+pub fn biggest(holders: &[(&'static str, Holder)], n: usize) -> Vec<(&'static str, u64)> {
+    let mut sized: Vec<(&'static str, u64)> = holders
+        .iter()
+        .filter_map(|&(name, holder)| match holder {
+            Holder::Bytes(bytes)
+            | Holder::Objects { bytes, .. }
+            | Holder::Views { covered: bytes, .. } => Some((name, bytes)),
+            Holder::Count(_) | Holder::Busy => None,
+        })
+        .collect();
+    sized.sort_by_key(|&(_, bytes)| std::cmp::Reverse(bytes));
+    sized.truncate(n);
+    sized
+}
+
+/// Why a run over its RAM cap of `cap` bytes was stopped: its commit from
+/// `split`, the Rust heap's `heap` bytes and its `biggest` holders.
+pub fn cap_stop_text(
+    cap: u64,
+    split: ResidentSplit,
+    heap: u64,
+    biggest: &[(&'static str, u64)],
+) -> String {
+    let commit = split.commit();
+    let holders = biggest
+        .iter()
+        .map(|(name, bytes)| format!("{name} {}", size_text(*bytes)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "host commit {commit} bytes ({}) is over the cap {cap} bytes ({} MiB, ANACONDA_RAM_MIB) \
+         after dropping what can be made again: private commit {}, shared commit {}, \
+         Rust heap {}; biggest holders: {holders}",
+        size_text(commit),
+        cap / BYTES_PER_MIB,
+        size_text(split.private_commit),
+        size_text(split.shared_commit),
+        size_text(heap),
+    )
+}
+
 /// This process's [`ResidentSplit`], when the system says: Windows 10 22H2
 /// with the September 2023 update or later.
 #[cfg(windows)]
@@ -225,13 +313,9 @@ impl LiveBytes {
     }
 }
 
-/// Views the host mapped of the title's physical-page sections into its
-/// ranges (`XMemMapPhysicalPages`). A global, as the title's calls carry
-/// no host state (coding rule 16), as the section counts do.
-pub static TITLE_PAGE_VIEWS: LiveBytes = LiveBytes::new();
-
 /// Heaps the host GPU opened over title commits
-/// (`OpenExistingHeapFromAddress`), global for the same reason.
+/// (`OpenExistingHeapFromAddress`). A global, as the title's calls carry
+/// no host state (coding rule 16), as the section counts do.
 pub static TITLE_HEAPS_OPENED: LiveBytes = LiveBytes::new();
 
 /// `bytes` in KiB below 1 MiB and in MiB to a tenth above, so a small heap
@@ -251,6 +335,14 @@ pub enum Holder {
     Bytes(u64),
     /// Objects kept: how many, and their bytes.
     Objects { count: u64, bytes: u64 },
+    /// Views of pages: how many, the bytes of the distinct pages they
+    /// cover (an aliased page once) and the bytes they map (an aliased
+    /// page once per view).
+    Views {
+        count: u64,
+        covered: u64,
+        mapped: u64,
+    },
     /// A count of events, such as texts dropped for a bound.
     Count(u64),
     /// Behind a lock another thread held: the line never waits for one.
@@ -292,6 +384,16 @@ impl fmt::Display for MemoryLine {
                 Holder::Objects { count, bytes } => {
                     write!(f, ", {name} {count} kept in {}", size_text(*bytes))?
                 }
+                Holder::Views {
+                    count,
+                    covered,
+                    mapped,
+                } => write!(
+                    f,
+                    ", {name} {count} over {} of pages ({} mapped)",
+                    size_text(*covered),
+                    size_text(*mapped)
+                )?,
                 Holder::Count(count) => write!(f, ", {name} {count}")?,
                 Holder::Busy => write!(f, ", {name} busy")?,
             }
@@ -487,6 +589,60 @@ mod tests {
     }
 
     #[test]
+    fn the_cap_sheds_once_over_then_stops_and_never_acts_at_zero() {
+        const CAP: u64 = 100;
+        assert_eq!(cap_step(0, u64::MAX, true), CapStep::Under);
+        assert_eq!(cap_step(CAP, CAP, false), CapStep::Under);
+        assert_eq!(cap_step(CAP, CAP + 1, false), CapStep::Shed);
+        assert_eq!(cap_step(CAP, CAP + 1, true), CapStep::Stop);
+        // After a shed, the cap re-arms only an eighth under it.
+        assert_eq!(cap_step(CAP, CAP, true), CapStep::Near);
+        assert_eq!(cap_step(CAP, CAP - CAP / 8 + 1, true), CapStep::Near);
+        assert_eq!(cap_step(CAP, CAP - CAP / 8, true), CapStep::Under);
+        let split = ResidentSplit {
+            private_commit: u64::MAX,
+            shared_commit: 1,
+            ..ResidentSplit::default()
+        };
+        assert_eq!(split.commit(), u64::MAX, "saturated");
+    }
+
+    #[test]
+    fn the_biggest_holders_come_largest_first_with_counts_left_out() {
+        let holders = [
+            ("a", Holder::Bytes(5)),
+            ("b", Holder::Count(1000)),
+            ("c", Holder::Objects { count: 2, bytes: 9 }),
+            ("d", Holder::Busy),
+            ("e", Holder::Bytes(5)),
+            ("f", Holder::Bytes(1)),
+        ];
+        assert_eq!(biggest(&holders, 3), [("c", 9), ("a", 5), ("e", 5)]);
+        assert!(biggest(&holders, 0).is_empty());
+    }
+
+    #[test]
+    fn the_stop_text_names_the_cap_the_bytes_and_the_holders() {
+        let split = ResidentSplit {
+            private_commit: 3 * BYTES_PER_MIB,
+            shared_commit: BYTES_PER_MIB,
+            ..ResidentSplit::default()
+        };
+        let text = cap_stop_text(
+            2 * BYTES_PER_MIB,
+            split,
+            BYTES_PER_MIB / 2,
+            &[("draw text", BYTES_PER_MIB)],
+        );
+        assert_eq!(
+            text,
+            "host commit 4194304 bytes (4.0 MiB) is over the cap 2097152 bytes (2 MiB, \
+             ANACONDA_RAM_MIB) after dropping what can be made again: private commit 3.0 MiB, \
+             shared commit 1.0 MiB, Rust heap 512 KiB; biggest holders: draw text 1.0 MiB"
+        );
+    }
+
+    #[test]
     fn live_bytes_count_blocks() {
         let live = LiveBytes::new();
         live.add(4096);
@@ -501,6 +657,25 @@ mod tests {
         );
         live.remove(8192);
         assert_eq!(live.holder(), Holder::Objects { count: 0, bytes: 0 });
+    }
+
+    #[test]
+    fn page_views_rank_by_the_pages_they_cover() {
+        let held = Holder::Views {
+            count: 3,
+            covered: 8192,
+            mapped: 16384,
+        };
+        let line = MemoryLine {
+            holders: vec![("v", held)],
+            ..MemoryLine::default()
+        };
+        assert!(
+            line.to_string()
+                .ends_with(", v 3 over 8 KiB of pages (16 KiB mapped)"),
+            "{line}"
+        );
+        assert_eq!(biggest(&[("v", held)], 1), [("v", 8192)]);
     }
 
     /// The split, where the system gives it, lies inside the working set.
