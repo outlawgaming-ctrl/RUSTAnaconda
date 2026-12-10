@@ -82,10 +82,70 @@ jobs:
         run: cargo nextest run --no-fail-fast -p anaconda-d3d12 --lib
         env:
           ANACONDA_AGILITY_SDK: "0"
-      # The same unit tests on the SDK, for evidence only: whether the fast
-      # fail above was the old optimized profile or the SDK. Never blocks.
+      # The steps from here to the dump upload gather evidence on that fast
+      # fail and never block. First, a minidump of every process that
+      # crashes: its faulting module says whose fast fail it is (the SDK's
+      # D3D12Core.dll, d3d12.dll, d3d10warp.dll, ucrtbase.dll or the exe),
+      # its first exception parameter the fast-fail code.
+      - if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps'
+          New-Item -Path $key -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpFolder -PropertyType ExpandString -Value "$env:RUNNER_TEMP\crash-dumps" -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpType -PropertyType DWord -Value 1 -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpCount -PropertyType DWord -Value 50 -Force | Out-Null
+      # The same unit tests on the SDK.
       - if: ${{ !cancelled() }}
         continue-on-error: true
         run: cargo nextest run --no-fail-fast -p anaconda-d3d12 --lib
+      # Is it the executable? Each run is one test on the SDK, alone. The
+      # unit-test exe is the only one that failed, and has the longest name
+      # of the exes that make a device and the only one holding "d3d12":
+      # run it as it is (alone, so not a race between its processes) and
+      # under a short name, and the passing agility exe under the failing
+      # name's shape, under as long a name without "d3d12", and under a
+      # short name with it.
+      - if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          $built = cargo test -p anaconda-d3d12 --lib --test agility --no-run --message-format=json |
+            ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable }
+          $lib = ($built | Where-Object { $_.target.kind -contains 'lib' }).executable
+          $agility = ($built | Where-Object { $_.target.name -eq 'agility' }).executable
+          $libTest = 'gpu::timeline::tests::a_wait_takes_the_fences_signal_and_leaves_none_behind'
+          $agilityTest = 'a_warp_device_runs_on_the_agility_sdk_when_it_is_chosen'
+          function Run-As($exe, $name, $test) {
+            $path = $exe
+            if ($name) {
+              $path = Join-Path (Split-Path $exe) $name
+              Copy-Item $exe $path -Force
+            }
+            & $path --exact $test --nocapture
+            "rename matrix: {0} {1} exit 0x{2:X8}" -f (Split-Path $path -Leaf), $test, $LASTEXITCODE
+          }
+          Run-As $lib $null $libTest
+          Run-As $lib 'short.exe' $libTest
+          Run-As $agility 'anaconda_d3d12-0123456789abcdef.exe' $agilityTest
+          Run-As $agility 'anaconda_xyzab-0123456789abcdef.exe' $agilityTest
+          Run-As $agility 'x_d3d12.exe' $agilityTest
+          exit 0
+      # What the crashes left: the Application log's crash entries (module
+      # and offset) and the dumps themselves.
+      - if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1001 } -ErrorAction SilentlyContinue |
+            Format-List TimeCreated, ProviderName, Id, Message | Out-String -Width 400
+          exit 0
+      - if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: crash-dumps
+          path: ${{ runner.temp }}\crash-dumps
+          if-no-files-found: ignore
+          retention-days: 7
       # nextest runs no doc tests.
       - run: cargo test --doc --no-fail-fast
