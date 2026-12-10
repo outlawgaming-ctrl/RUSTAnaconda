@@ -317,6 +317,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "1 keeps a card-memory twin of each write-watched title commit that only draws read (docs/shader-draw-form.md §12.4 step 67, stage 67.5; docs/design.md §2.2, §2.5): draws bind the twin, and before each execute the pages the CPU wrote since the last one, found by GetWriteWatch, are copied in on the GPU. Title reserves are made with MEM_WRITE_WATCH once a start-up probe passes; an integrated adapter makes no twin. A region the GPU writes, one the OS does not watch, or one over the VRAM budget keeps the in-place path, counted Hatch::TwinGpuWritten, Hatch::TwinNotWatched and Hatch::TwinSpilled; a failed copy-in, Hatch::TwinCopyFailed; a reserve refused with the flag is made without it, Hatch::TwinReserveUnwatched; once the title opens a file overlapped or unbuffered every twin leaves for the run, Hatch::TwinUnseenReads. 0 (the default): every region is opened in place in system RAM, to compare against. Default on and deleted at stage 67.6, in design step 9.",
     },
     Switch {
+        name: "ANACONDA_VRAM_MIB",
+        kind: Kind::Performance,
+        default: Default::Count(10240),
+        doc: "The most MiB of title memory the card-memory twins of ANACONDA_VRAM_TWINS may hold together (docs/shader-draw-form.md §12.4 step 67.5; docs/design.md §2.5), so a run can test a smaller card or leave room for other work. The card's own budget, less 1 GiB, still holds under any value. A region past it keeps the in-place path in system RAM, counted Hatch::TwinSpilled. 0 sets no cap but the card's budget. Frames are the same under any value.",
+    },
+    Switch {
         name: "ANACONDA_RELEASE_WAITS_FOR_GPU",
         kind: Kind::Compare { delete_in_step: 5 },
         default: Default::Flag(false),

@@ -337,6 +337,14 @@ pub fn fits(budget: u64, usage: u64, bytes: u64, pending: u64) -> bool {
         <= budget
 }
 
+/// Whether a twin of `bytes` keeps all twins within `cap` bytes
+/// (`ANACONDA_VRAM_MIB`), with `held` bytes of twins made and `pending`
+/// wanted at the same execute. A cap of 0 sets no cap: the card's budget
+/// ([`fits`]) still holds.
+pub fn within_cap(cap: u64, held: u64, bytes: u64, pending: u64) -> bool {
+    cap == 0 || held.saturating_add(pending).saturating_add(bytes) <= cap
+}
+
 /// The twins' running totals, shared by `Arc` between the heaps and the
 /// copy job: atomics, so the measure line never waits for either.
 #[derive(Debug, Default)]
@@ -665,6 +673,21 @@ mod tests {
         assert!(!fits(budget, 100, room, 1), "pending added");
         assert!(!fits(budget, u64::MAX, 1, 0), "saturates");
         assert!(!fits(0, 0, 1, 0), "budget 0");
+    }
+
+    #[test]
+    fn twins_stay_within_the_cap_and_a_cap_of_0_sets_none() {
+        let cap = 10 * PAGE_BYTES;
+        assert!(
+            within_cap(cap, 4 * PAGE_BYTES, 5 * PAGE_BYTES, PAGE_BYTES),
+            "at the cap"
+        );
+        assert!(
+            !within_cap(cap, 4 * PAGE_BYTES, 5 * PAGE_BYTES, PAGE_BYTES + 1),
+            "one byte over"
+        );
+        assert!(!within_cap(cap, u64::MAX, 1, 0), "saturates");
+        assert!(within_cap(0, u64::MAX, u64::MAX, u64::MAX), "no cap");
     }
 
     #[test]

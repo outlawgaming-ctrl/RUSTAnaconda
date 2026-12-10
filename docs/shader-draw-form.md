@@ -6325,7 +6325,9 @@ compute, and drawn from what the waves exported.
     so the physical-page views and the queue's page pool wait for page
     protection over every alias or for tile homes (67.5c); a region that
     does not fit the local budget less a 1 GiB reserve
-    (`QueryVideoMemoryInfo`, asked when a twin is first wanted), or whose
+    (`QueryVideoMemoryInfo`, asked when a twin is first wanted), or that
+    would take all twins past `ANACONDA_VRAM_MIB` (10,240 MiB by default,
+    so a run can test a smaller card; 0 for no cap), or whose
     buffer is refused (`Hatch::TwinSpilled`, tried again when its heap
     opens again). A watch read that fails copies the region whole and
     retires its twin; a job that cannot be sent retires every twin

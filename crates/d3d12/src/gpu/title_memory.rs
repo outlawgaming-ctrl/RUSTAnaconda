@@ -29,7 +29,7 @@ use anaconda_memory::list::resolve::StopsRead;
 use anaconda_memory::list::Recording;
 use anaconda_memory::sections::{run_sections, Access};
 pub use anaconda_memory::twins::Use;
-use anaconda_memory::twins::{fits, Bound, Kept, Twin, TwinCounts};
+use anaconda_memory::twins::{fits, within_cap, Bound, Kept, Twin, TwinCounts};
 use anaconda_memory::{
     if_free, AddressMap, CompileCounts, Descriptions, DrawPipeline, Freed, GpuMemory, GpuWaits,
     HostCounters, KeyBytes, PipelineCounts, Placement, ReleaseCounts, ReleaseQueue, Released,
@@ -255,6 +255,9 @@ struct Twins {
     failed: Arc<Mutex<Vec<u64>>>,
     /// A card budget to use in place of the OS's, for tests.
     budget: Option<u64>,
+    /// The most bytes all twins may hold (`ANACONDA_VRAM_MIB`), 0 for no
+    /// cap but the card's budget.
+    cap: u64,
 }
 
 /// The replayer's counts the measure line says, as of its last execute
@@ -791,7 +794,19 @@ impl TitleHeaps {
             copier: Arc::default(),
             failed: Arc::default(),
             budget: None,
+            cap: 0,
         });
+        self
+    }
+
+    /// These heaps, their twins together holding at most `bytes` of card
+    /// memory (`ANACONDA_VRAM_MIB`; 0 for no cap but the card's budget).
+    /// A region past it keeps the in-place path, counted
+    /// `Hatch::TwinSpilled`.
+    pub fn with_twin_cap(mut self, bytes: u64) -> TitleHeaps {
+        if let Some(twins) = &mut self.twins {
+            twins.cap = bytes;
+        }
         self
     }
 
@@ -899,6 +914,7 @@ impl TitleHeaps {
                 .video_memory()
                 .map(|v| (v.local.budget, v.local.usage)),
         };
+        let held = twins.counts.seen().twin_bytes;
         let mut pending = 0u64;
         wanted
             .into_iter()
@@ -907,8 +923,9 @@ impl TitleHeaps {
                     Ok(watch) if anaconda_watch::watched(base, len) => watch,
                     _ => return (base, len, Err(Kept::NotWatched)),
                 };
-                let fitted =
-                    budget.is_some_and(|(budget, usage)| fits(budget, usage, len, pending));
+                let fitted = budget
+                    .is_some_and(|(budget, usage)| fits(budget, usage, len, pending))
+                    && within_cap(twins.cap, held, len, pending);
                 if !fitted {
                     return (base, len, Err(Kept::Spilled));
                 }

@@ -122,6 +122,7 @@ mod tests {
             mesh_fault_guard: true,
             queue_tile_mappings: false,
             vram_twins: false,
+            vram_cap_bytes: 0,
         }
     }
 

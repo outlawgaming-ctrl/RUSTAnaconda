@@ -198,6 +198,7 @@ fn title_gpu(
     let device = gpu.device().clone();
     let heaps = TitleHeaps::with_opening(device, options.title_memory)
         .with_vram_twins(twins)
+        .with_twin_cap(options.vram_cap_bytes)
         .with_unknown_stales_arguments(options.unknown_stales_arguments)
         .with_release_waits_for_gpu(options.release_waits_for_gpu);
     let heaps = if options.draw_pipelines {
