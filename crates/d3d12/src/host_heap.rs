@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::hash::Hash;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -33,12 +33,12 @@ pub const COMPILED_CODE_MIB_DEFAULT: u64 = 128;
 /// The switch bounding the MiB of compute entry text compiling.
 pub const COMPILE_TEXT_SWITCH: &str = "ANACONDA_COMPILE_TEXT_MIB";
 /// Its default, also read for 0.
-pub const COMPILE_TEXT_MIB_DEFAULT: u64 = 128;
+pub const COMPILE_TEXT_MIB_DEFAULT: u64 = 256;
 
 /// The host pipeline states kept, by number, with the execute each was last
 /// asked for in: past the cap the least recently asked-for are let go,
-/// never one asked for in the current execute. Letting go only drops the
-/// cache's handle: a list the GPU has not run yet holds its own.
+/// never one asked for in the execute that just ended. Letting go only
+/// drops the cache's handle: a list the GPU has not run yet holds its own.
 #[derive(Debug)]
 pub struct PipelinesKept {
     cap: usize,
@@ -56,10 +56,19 @@ impl PipelinesKept {
         }
     }
 
-    /// Pipeline `n` was asked for (made, found or made again) in `execute`.
+    /// Pipeline `n` was asked for (made, found or made again) in `execute`:
+    /// one lookup when it was already asked for in that execute, as for
+    /// most draws.
     pub fn asked(&mut self, n: usize, execute: u64) {
-        if let Some(was) = self.last.insert(n, execute) {
-            self.order.remove(&(was, n));
+        match self.last.get_mut(&n) {
+            Some(at) if *at == execute => return,
+            Some(at) => {
+                self.order.remove(&(*at, n));
+                *at = execute;
+            }
+            None => {
+                self.last.insert(n, execute);
+            }
         }
         self.order.insert((execute, n));
     }
@@ -74,15 +83,15 @@ impl PipelinesKept {
         self.last.is_empty()
     }
 
-    /// The pipelines to let go now, the current execute being `execute`:
-    /// the oldest asked for, while more than the cap are kept; forgotten
+    /// The pipelines to let go once execute `ended` is over: the oldest
+    /// asked for before it, while more than the cap are kept; forgotten
     /// here. With whether the cap still does not hold, as all left were
-    /// asked for in this execute.
-    pub fn over(&mut self, execute: u64) -> (Vec<usize>, bool) {
+    /// asked for in `ended`.
+    pub fn over(&mut self, ended: u64) -> (Vec<usize>, bool) {
         let mut dropped = Vec::new();
         while self.last.len() > self.cap {
             match self.order.first().copied() {
-                Some((at, n)) if at < execute => {
+                Some((at, n)) if at < ended => {
                     self.order.remove(&(at, n));
                     self.last.remove(&n);
                     dropped.push(n);
@@ -105,16 +114,17 @@ pub struct CodeCounts {
     pub spilled: u64,
     /// Blobs read back from it.
     pub reread: u64,
-    /// Blobs kept in memory past the bound because the spill file could
-    /// not be written.
+    /// Times the spill file could not be made or written: from then on
+    /// every blob stays in memory, past the bound, for the run.
     pub spill_failed: u64,
 }
 
 /// Compiled code by key, kept in memory up to a bound of bytes, least
 /// recently used first out to a spill file of this run, and read back from
 /// it when asked for again. The file is in the system's temporary folder,
-/// is only appended to, and is deleted when the store is dropped. A blob
-/// the file cannot take stays in memory, counted.
+/// is only appended to, and has no name once open (unlinked, or deleted at
+/// close on Windows), so no run ending leaves it behind. Once the file
+/// cannot take a blob, spilling stops for the run, counted once.
 // shortcut: the spill file only grows, by the distinct code of the run; reuse freed spans if a run shows it large.
 pub struct CodeStore<K> {
     bound: usize,
@@ -126,11 +136,12 @@ pub struct CodeStore<K> {
     counts: CodeCounts,
 }
 
-/// The spill file: not made yet, open with its length, or refused.
+/// The spill file: not made yet, open with its length, or refused (not
+/// made, or a write failed: what it holds is still read back).
 enum Spill {
     NotMade,
-    Open(File, PathBuf, u64),
-    Refused,
+    Open(File, u64),
+    Refused(Option<File>),
 }
 
 impl<K: Hash + Eq + Clone> CodeStore<K> {
@@ -181,7 +192,7 @@ impl<K: Hash + Eq + Clone> CodeStore<K> {
             return Some(Ok(code));
         }
         let (offset, length) = *self.spilled_at.get(key)?;
-        let Spill::Open(file, path, _) = &mut self.file else {
+        let (Spill::Open(file, _) | Spill::Refused(Some(file))) = &mut self.file else {
             return Some(Err("the compiled code's spill file is gone".into()));
         };
         let mut code = vec![0; length];
@@ -189,7 +200,9 @@ impl<K: Hash + Eq + Clone> CodeStore<K> {
             .seek(SeekFrom::Start(offset))
             .and_then(|_| file.read_exact(&mut code));
         if let Err(e) = read {
-            return Some(Err(format!("cannot read {}: {e}", path.display())));
+            return Some(Err(format!(
+                "cannot read the compiled code's spill file: {e}"
+            )));
         }
         self.counts.reread += 1;
         let code: Arc<[u8]> = code.into();
@@ -204,9 +217,13 @@ impl<K: Hash + Eq + Clone> CodeStore<K> {
     }
 
     /// Moves the oldest blobs to the spill file while the bytes in memory
-    /// are over the bound, the newest always kept.
+    /// are over the bound, the newest always kept; nothing once the file
+    /// refused one.
     fn spill_over(&mut self) {
-        while self.counts.bytes > self.bound && self.held.len() > 1 {
+        while self.counts.bytes > self.bound
+            && self.held.len() > 1
+            && !matches!(self.file, Spill::Refused(_))
+        {
             let Some((&at, key)) = self.order.first_key_value() else {
                 return;
             };
@@ -231,25 +248,29 @@ impl<K: Hash + Eq + Clone> CodeStore<K> {
     }
 
     /// Appends `code` to the spill file, made at the first call: where it
-    /// went, or `None` when the file cannot take it.
+    /// went, or `None` when the file cannot take it (it is then refused).
     fn append(&mut self, code: Arc<[u8]>) -> Option<(u64, usize)> {
         if let Spill::NotMade = self.file {
             self.file = match spill_file() {
-                Ok((file, path)) => Spill::Open(file, path, 0),
+                Ok((file, _)) => Spill::Open(file, 0),
                 Err(e) => {
                     eprintln!("[graphics] compiled code stays in memory: no spill file: {e}");
-                    Spill::Refused
+                    Spill::Refused(None)
                 }
             };
         }
-        let Spill::Open(file, path, length) = &mut self.file else {
+        let Spill::Open(file, length) = &mut self.file else {
             return None;
         };
         let written = file
             .seek(SeekFrom::Start(*length))
             .and_then(|_| file.write_all(&code));
         if let Err(e) = written {
-            eprintln!("[graphics] cannot spill to {}: {e}", path.display());
+            eprintln!("[graphics] compiled code stays in memory: cannot spill: {e}");
+            let Spill::Open(file, _) = std::mem::replace(&mut self.file, Spill::NotMade) else {
+                unreachable!("open above");
+            };
+            self.file = Spill::Refused(Some(file));
             return None;
         }
         let at = *length;
@@ -259,28 +280,43 @@ impl<K: Hash + Eq + Clone> CodeStore<K> {
     }
 }
 
-impl<K> Drop for CodeStore<K> {
-    fn drop(&mut self) {
-        if let Spill::Open(_, path, _) = &self.file {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
+/// Names tried for a spill file before giving up: one left by an older
+/// build of an earlier process of the same id is passed over.
+const SPILL_NAMES_TRIED: u32 = 16;
 
-/// A new spill file of this process in the system's temporary folder.
+/// A new spill file of this process in the system's temporary folder,
+/// already without a name: unlinked on Unix, deleted when its last handle
+/// closes on Windows, so a run that ends by `exit` or `abort` leaves
+/// nothing. With the path it had, for tests.
 fn spill_file() -> std::io::Result<(File, PathBuf)> {
     static MADE: AtomicU64 = AtomicU64::new(0);
-    let n = MADE.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
-        "anaconda-compiled-code-{}-{n}.bin",
-        std::process::id()
-    ));
-    let file = File::options()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
-    Ok((file, path))
+    let mut options = File::options();
+    options.read(true).write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_DELETE_ON_CLOSE.
+        options.custom_flags(0x0400_0000);
+    }
+    let mut tried = 0;
+    loop {
+        let n = MADE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "anaconda-compiled-code-{}-{n}.bin",
+            std::process::id()
+        ));
+        match options.open(&path) {
+            Ok(file) => {
+                #[cfg(not(windows))]
+                std::fs::remove_file(&path)?;
+                return Ok((file, path));
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && tried < SPILL_NAMES_TRIED => {
+                tried += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -288,13 +324,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_least_recently_asked_pipelines_go_first_never_this_executes() {
+    fn the_least_recently_asked_pipelines_go_first_never_the_ended_executes() {
         let mut kept = PipelinesKept::new(2);
         kept.asked(0, 1);
         kept.asked(1, 1);
         kept.asked(2, 2);
         kept.asked(0, 2);
-        assert_eq!(kept.over(3), (vec![1], false), "1 is the oldest asked");
+        kept.asked(0, 2);
+        assert_eq!(kept.over(2), (vec![1], false), "1 is the oldest asked");
         assert_eq!(kept.len(), 2);
         kept.asked(3, 3);
         kept.asked(4, 3);
@@ -302,7 +339,7 @@ mod tests {
         assert_eq!(
             kept.over(3),
             (vec![0, 2], true),
-            "3, 4 and 5 are this execute's"
+            "3, 4 and 5 are the ended execute's"
         );
         assert_eq!(kept.over(4), (vec![3], false));
     }
@@ -332,17 +369,30 @@ mod tests {
     }
 
     #[test]
-    fn the_spill_file_goes_with_the_store() {
+    fn the_spill_file_has_no_name_once_closed_however_the_run_ends() {
+        let (mut file, path) = spill_file().unwrap();
+        file.write_all(&[1, 2]).unwrap();
+        #[cfg(not(windows))]
+        assert!(!path.exists(), "unlinked while open");
+        drop(file);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_refused_spill_stops_spilling_once_and_keeps_what_it_holds() {
         let mut store = CodeStore::new(0);
         store.insert(1, Arc::from(&[1u8][..]));
         store.insert(2, Arc::from(&[2u8][..]));
-        let Spill::Open(_, path, _) = &store.file else {
+        assert_eq!(store.counts().spilled, 1);
+        let Spill::Open(file, _) = std::mem::replace(&mut store.file, Spill::NotMade) else {
             panic!("spilled");
         };
-        let path = path.clone();
-        assert!(path.exists());
-        drop(store);
-        assert!(!path.exists());
+        store.file = Spill::Refused(Some(file));
+        store.insert(3, Arc::from(&[3u8][..]));
+        store.insert(4, Arc::from(&[4u8][..]));
+        assert_eq!(store.counts().entries, 3, "kept past the bound");
+        assert_eq!(store.counts().spill_failed, 0, "not tried again");
+        assert_eq!(&*store.get(&1).unwrap().unwrap(), [1], "still read back");
     }
 
     #[test]

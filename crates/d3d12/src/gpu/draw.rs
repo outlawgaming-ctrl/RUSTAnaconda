@@ -903,6 +903,11 @@ pub struct DrawPipelines {
     /// `ANACONDA_COMPILED_CODE_MIB` in memory, the rest spilled
     /// (docs/shader-draw-form.md §12.4 step 67.13).
     code: CodeStore<EntryKey>,
+    /// The draw entries compiling aside, with their texts, in the order
+    /// [`next_execute`](DrawPipelines::next_execute) looks at them: one
+    /// over whose pipeline is never asked for again has its code moved to
+    /// `code` and its text released all the same.
+    aside_draws: VecDeque<(EntryKey, Arc<ShaderText>)>,
     /// Each mesh pipeline's waves entry, by its text: its compute state,
     /// or why it has none; or being compiled and made on a worker
     /// ([`waves`](DrawPipelines::waves), §12.4 step 55).
@@ -1217,6 +1222,7 @@ impl DrawPipelines {
                 COMPILED_CODE_SWITCH,
                 COMPILED_CODE_MIB_DEFAULT,
             )),
+            aside_draws: VecDeque::new(),
             waves: HashMap::new(),
             aside: false,
             made: HashMap::new(),
@@ -1421,14 +1427,15 @@ impl DrawPipelines {
         Some(next)
     }
 
-    /// Starts the next execute: lets go of the pipelines past
-    /// `ANACONDA_PIPELINES_KEPT` least recently asked for before it, and
-    /// takes the answers of a few compute jobs that are over, so their
-    /// texts go (docs/shader-draw-form.md §12.4 step 67.13). A list the GPU
-    /// has not run holds its own reference to a state let go here.
+    /// Ends the execute that just settled and starts the next: lets go of
+    /// the pipelines past `ANACONDA_PIPELINES_KEPT` least recently asked
+    /// for, never one the ended execute drew, and takes the answers of a
+    /// few compute and draw jobs that are over, so their texts go and their
+    /// code is bounded (docs/shader-draw-form.md §12.4 step 67.13). A list
+    /// the GPU has not run holds its own reference to a state let go here.
     fn next_execute(&mut self) {
-        self.execute += 1;
         let (dropped, over) = self.kept.over(self.execute);
+        self.execute += 1;
         for n in dropped {
             self.pipelines[n].0 = None;
             self.caches.pipelines_dropped += 1;
@@ -1438,6 +1445,31 @@ impl DrawPipelines {
             WANTED_LOOKED_AT,
             || Err("the compile worker stopped".into()),
         );
+        self.sweep_draws();
+    }
+
+    /// Takes the answers of up to [`WANTED_LOOKED_AT`] draw entries
+    /// compiling aside that are over: code to the [`CodeStore`], text
+    /// released, as [`finish`](DrawPipelines::finish) would.
+    fn sweep_draws(&mut self) {
+        for _ in 0..WANTED_LOOKED_AT.min(self.aside_draws.len()) {
+            let Some((entry, text)) = self.aside_draws.pop_front() else {
+                break;
+            };
+            let Some((compile @ Compile::Aside(..), _)) = self.compiled.get_mut(&entry) else {
+                continue;
+            };
+            match compile.answer(false, &mut Vec::new(), || unreachable!("not waited for")) {
+                None => self.aside_draws.push_back((entry, text)),
+                Some(answer) => {
+                    if let Ok(code) = answer {
+                        *compile = Compile::Done(Ok(Arc::from([])));
+                        self.code.insert(entry, code);
+                    }
+                    text.release();
+                }
+            }
+        }
     }
 
     /// Logs that compute program `program` has no host pipeline, for
@@ -1563,9 +1595,13 @@ impl DrawPipelines {
         if let_go {
             match self.remade(n) {
                 Ok(made) => self.pipelines[n].0 = Some(made),
+                // Tried again at its next draw, as a failed read back of
+                // its code may pass then; the description is not refused.
                 Err(e) => {
-                    let e = format!("host pipeline {n} not made again: {e}");
-                    self.note_made(description, &Err(e));
+                    self.caches.remake_failed += 1;
+                    if self.caches.remake_failed == 1 {
+                        eprintln!("[graphics] host pipeline {n} not made again: {e}");
+                    }
                     return Err(Unresolved::PipelineNotMade);
                 }
             }
@@ -1829,7 +1865,7 @@ impl DrawPipelines {
                     text
                 };
                 let (done, _, urgent) =
-                    aside_made(text, facts.rank, PROFILE, Class::Compute, state);
+                    aside_made(text, facts.rank, false, PROFILE, Class::Compute, state);
                 if !self.wide_not_first {
                     urgent.raise(Tier::Wide);
                 }
@@ -2129,6 +2165,7 @@ impl DrawPipelines {
         waiting: &mut Vec<JobOver>,
     ) -> Option<Blob> {
         let entry = (source.id(), profile);
+        let new = !self.compiled.contains_key(&entry);
         let (compile, _) = self.compiled.entry(entry).or_insert_with(|| {
             let made = match (wait, source) {
                 (true, _) => source.read(|hlsl| {
@@ -2141,17 +2178,19 @@ impl DrawPipelines {
                 // The job holds the text's handle, not its text, and reads
                 // it when a worker takes it: a text dropped for the bound
                 // meanwhile is not kept alive by the queue, and is lowered
-                // again on the worker (step 67.13).
-                (false, Source::Shared(text)) => text.text().map(|hlsl| {
-                    let dxc = goes_to_dxc(&hlsl, profile);
-                    let rank = (hlsl.len(), dxc);
-                    drop(hlsl);
+                // again on the worker (step 67.13). A text not held now is
+                // not lowered here only to rank it.
+                // shortcut: such a text ranks as FXC's and its pipeline's DXC line is missed; rank on the worker if a run shows many.
+                (false, Source::Shared(text)) => {
+                    let dxc = text.held().is_some_and(|hlsl| goes_to_dxc(&hlsl, profile));
+                    let rank = (text.len(), dxc);
                     let text = Arc::clone(text);
                     let read = move || text.text().ok_or_else(|| TEXT_DROPPED.to_string());
                     let then = |code: Code, _: &str, _: &Worker| code.map(Arc::from);
-                    let (done, over, urgent) = aside_made(read, rank, profile, Class::Draw, then);
-                    (Compile::Aside(done, over, urgent), dxc)
-                }),
+                    let (done, over, urgent) =
+                        aside_made(read, rank, false, profile, Class::Draw, then);
+                    Some((Compile::Aside(done, over, urgent), dxc))
+                }
                 (false, Source::Here(hlsl)) => {
                     let dxc = goes_to_dxc(hlsl, profile);
                     let then = |code: Code, _: &Worker| code.map(Arc::from);
@@ -2161,6 +2200,9 @@ impl DrawPipelines {
             };
             made.unwrap_or_else(|| (Compile::Done(Err(TEXT_DROPPED.into())), false))
         });
+        if let (true, Compile::Aside(..), Source::Shared(text)) = (new, &*compile, source) {
+            self.aside_draws.push_back((entry, Arc::clone(text)));
+        }
         if matches!(compile, Compile::Done(Ok(code)) if code.is_empty()) {
             return Some(self.kept_code(&entry));
         }
@@ -2591,7 +2633,7 @@ fn aside<T: Send + 'static>(
     // The rank matches the compile.
     let rank = (hlsl.len(), goes_to_dxc(&hlsl, profile));
     let then = move |code, _: &str, worker: &Worker| then(code, worker);
-    aside_made(move || Ok(hlsl), rank, profile, class, then)
+    aside_made(move || Ok(hlsl), rank, true, profile, class, then)
 }
 
 /// As [`aside`], for an entry whose text the worker makes first with
@@ -2602,6 +2644,7 @@ fn aside<T: Send + 'static>(
 fn aside_made<T: Send + 'static>(
     text: impl FnOnce() -> Result<Arc<str>, String> + Send + 'static,
     (length, dxc): (usize, bool),
+    held: bool,
     profile: &'static str,
     class: Class,
     then: impl FnOnce(Code, &str, &Worker) -> T + Send + 'static,
@@ -2655,9 +2698,15 @@ fn aside_made<T: Send + 'static>(
     // dropped: the job is over and the receiver says the worker stopped.
     let mut queue = lock_queued(queue);
     if queue.workers > 0 {
-        queue
-            .jobs
-            .push(class, length, dxc, urgent.clone(), job, Instant::now());
+        let now = Instant::now();
+        match held {
+            true => queue
+                .jobs
+                .push(class, length, dxc, urgent.clone(), job, now),
+            false => queue
+                .jobs
+                .push_unheld(class, length, dxc, urgent.clone(), job, now),
+        }
         queued.notify_one();
     }
     (answer, over, urgent)

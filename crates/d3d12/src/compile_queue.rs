@@ -56,7 +56,7 @@ pub struct CompileQueue<J> {
     pushed: u64,
     /// The longest a job taken off the queue waited in it.
     longest_wait: Duration,
-    /// Bytes of text the queued jobs compile, kept as jobs come and go, for
+    /// Bytes of text the queued jobs hold, kept as jobs come and go, for
     /// the `[measure] memory` line (§12.4 step 66).
     text_bytes: usize,
 }
@@ -68,6 +68,9 @@ struct Queued<J> {
     class: Class,
     /// The length of the job's text, in bytes.
     length: usize,
+    /// The bytes of text it holds while queued: its length, or 0 for a job
+    /// that makes or reads its text when taken.
+    held: usize,
     /// Whether DXC compiles it: it then ranks as the shortest
     /// ([`queue_length`]).
     dxc: bool,
@@ -191,12 +194,43 @@ impl<J> CompileQueue<J> {
         job: J,
         now: Instant,
     ) {
+        self.queued_holding(class, length, length, dxc, urgent, job, now);
+    }
+
+    /// As [`push`](Self::push), for a job that holds no text while queued
+    /// (it makes or reads its text when taken): ranked by `length`, not
+    /// counted in [`text_bytes`](Self::text_bytes) (step 67.13).
+    pub fn push_unheld(
+        &mut self,
+        class: Class,
+        length: usize,
+        dxc: bool,
+        urgent: Urgent,
+        job: J,
+        now: Instant,
+    ) {
+        self.queued_holding(class, length, 0, dxc, urgent, job, now);
+    }
+
+    /// Queues `job`, holding `held` bytes of text.
+    #[allow(clippy::too_many_arguments)]
+    fn queued_holding(
+        &mut self,
+        class: Class,
+        length: usize,
+        held: usize,
+        dxc: bool,
+        urgent: Urgent,
+        job: J,
+        now: Instant,
+    ) {
         let sequence = self.pushed;
         self.pushed += 1;
-        self.text_bytes += length;
+        self.text_bytes += held;
         self.queued.push(Queued {
             class,
             length,
+            held,
             dxc,
             urgent,
             sequence,
@@ -218,13 +252,13 @@ impl<J> CompileQueue<J> {
         // The order is by rank alone, so where the last job moves to does
         // not matter.
         let queued = self.queued.swap_remove(first);
-        self.text_bytes -= queued.length;
+        self.text_bytes -= queued.held;
         let waited = now.saturating_duration_since(queued.queued_at);
         self.longest_wait = self.longest_wait.max(waited);
         Some(queued.job)
     }
 
-    /// Bytes of text the queued jobs compile.
+    /// Bytes of text the queued jobs hold.
     pub fn text_bytes(&self) -> usize {
         self.text_bytes
     }
@@ -677,6 +711,17 @@ mod tests {
         queue.pop(now);
         assert_eq!(queue.text_bytes(), 0);
         assert_eq!(queue.pop(now), None);
+        assert_eq!(queue.text_bytes(), 0);
+    }
+
+    #[test]
+    fn a_job_holding_no_text_ranks_by_length_and_counts_no_bytes() {
+        let mut queue = CompileQueue::new();
+        let now = Instant::now();
+        queue.push_unheld(Class::Draw, 300, false, Urgent::default(), "a", now);
+        queue.push(Class::Draw, 20, false, Urgent::default(), "b", now);
+        assert_eq!(queue.text_bytes(), 20);
+        assert_eq!(drained(&mut queue), ["b", "a"]);
         assert_eq!(queue.text_bytes(), 0);
     }
 

@@ -374,19 +374,19 @@ pub const REGISTRY: &[Switch] = &[
         name: "ANACONDA_PIPELINES_KEPT",
         kind: Kind::Performance,
         default: Default::Count(8192),
-        doc: "The most host graphics pipeline states kept made (docs/shader-draw-form.md §12.4 step 67.13): once an execute, past it the least recently drawn are let go, never one drawn in that execute, and made again from their kept compiled code when a draw asks, counted on the memory line (host pipelines dropped and made again, with the time). A list the GPU has not run keeps its own reference, so a state is freed only after its last use. Compute, mesh waves and wide compute states are counted, not capped. 0 means the default. Both settings draw the same frames.",
+        doc: "The most host graphics pipeline states kept made (docs/shader-draw-form.md §12.4 step 67.13): at each execute's settle, past it the least recently drawn are let go, never one drawn in the execute that ended, and made again from their kept compiled code when a draw asks, counted Hatch::PipelineRemade (an execute that drew more than the cap, Hatch::PipelinesOverKept; a remake whose code is not read back refuses that draw only, Hatch::PipelineNotRemade) and on the counters line (host pipelines dropped and made again, with the time). A list the GPU has not run keeps its own reference, so a state is freed only after its last use. Compute, mesh waves and wide compute states are counted, not capped. 0 means the default. Both settings draw the same frames.",
     },
     Switch {
         name: "ANACONDA_COMPILED_CODE_MIB",
         kind: Kind::Performance,
         default: Default::Count(128),
-        doc: "The most MiB of compiled draw entry code kept in memory (docs/shader-draw-form.md §12.4 step 67.13); past it the least recently used goes to a spill file of the run in the system's temporary folder, deleted at exit, and is read back when a pipeline is made from it, counted on the memory line. Code the file cannot take stays in memory, counted. 0 means the default. Both settings draw the same frames.",
+        doc: "The most MiB of compiled draw entry code kept in memory (docs/shader-draw-form.md §12.4 step 67.13); past it the least recently used goes to a spill file of the run in the system's temporary folder, nameless once open so no run ending leaves it, and is read back when a pipeline is made from it, counted Hatch::CompiledCodeReread and on the counters line. Once the file is refused all code stays in memory for the run, counted Hatch::CompiledCodeSpillFailed. 0 means the default. Both settings draw the same frames.",
     },
     Switch {
         name: "ANACONDA_COMPILE_TEXT_MIB",
         kind: Kind::Performance,
-        default: Default::Count(128),
-        doc: "The most MiB of compute entry text compiling on the workers (docs/shader-draw-form.md §12.4 step 67.13): over it a new compute program's entry is not taken and its dispatch is refused as compiling, as one compiling is, until texts are let go; counted on the memory line (host compute compiles deferred). A program marked urgent for a mesh draw is always taken. 0 means the default. Both settings draw the same frames once compiled; the order programs compile in can differ.",
+        default: Default::Count(256),
+        doc: "The most MiB of compute entry text compiling on the workers (docs/shader-draw-form.md §12.4 step 67.13): over it a new compute program's entry is not taken and its dispatch is refused as compiling, as one compiling is, until texts are let go, counted Hatch::ComputeCompileDeferred and on the counters line (compute compiles deferred). A program marked urgent for a mesh draw is always taken. 0 means the default. Both settings draw the same frames once compiled; the order programs compile in can differ.",
     },
     Switch {
         name: "ANACONDA_MESH_FAULT_GUARD",

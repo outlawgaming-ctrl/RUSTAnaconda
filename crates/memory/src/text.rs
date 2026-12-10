@@ -242,6 +242,16 @@ impl ShaderText {
         Some(made)
     }
 
+    /// The text if it is held now: `None` once released or while evicted,
+    /// as it is never made again here (step 67.13: a caller that only
+    /// reads its kind does not lower it again for that).
+    pub fn held(&self) -> Option<Arc<str>> {
+        match &*self.slot() {
+            Slot::Held(text) => Some(Arc::clone(text)),
+            Slot::Evicted | Slot::Released => None,
+        }
+    }
+
     /// Drops the text, its id and length kept, for good: it is not made
     /// again, so its rebuild and the code that holds go too. Uncounted from
     /// [`shader_text_bytes`] once, however often it is called.
@@ -442,7 +452,7 @@ mod tests {
 
     /// Whether `text` holds its text now, without making it again.
     fn held(text: &ShaderText) -> bool {
-        matches!(*text.slot(), Slot::Held(_))
+        text.held().is_some()
     }
 
     #[test]

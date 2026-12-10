@@ -6790,17 +6790,26 @@ compute, and drawn from what the waves exported.
     each pipeline made from it, and kept in memory up to
     `ANACONDA_COMPILED_CODE_MIB` (`Kind::Performance`, 128); past it the
     least recently used goes to a spill file of the run in the system's
-    temporary folder, only appended to and deleted at exit, and is read
-    back when a pipeline is made from it. Spilled, not dropped: an
+    temporary folder, only appended to and without a name once open
+    (unlinked on Unix, delete-on-close on Windows, so an `exit` or `abort`
+    leaves nothing behind), and is read back when a pipeline is made from
+    it, counted `Hatch::CompiledCodeReread`. Spilled, not dropped: an
     entry's text is released for good once compiled, so a dropped blob
-    could not be compiled again. A blob the file refuses stays in memory,
-    counted.
+    could not be compiled again. Once the file is refused (not made, or a
+    write fails) spilling stops for the run and code stays in memory,
+    counted once, `Hatch::CompiledCodeSpillFailed`. A draw entry compiled
+    aside whose pipeline is never asked for again has its code moved to
+    the store and its text released by a bounded sweep each execute.
     (c) Host graphics pipeline states are capped by
     `ANACONDA_PIPELINES_KEPT` (`Kind::Performance`, 8192). Once an execute
-    the least recently asked-for past the cap are let go, never one asked
-    for in that execute; one asked for again is made again on the asking
-    thread from its kept key and code, and its draw counts as one that
-    waited. Every draw, mesh draw and dispatch keeps a clone of its state
+    the least recently asked-for past the cap are let go, at the settle,
+    never one asked for in the execute that just ended (an execute that
+    drew more than the cap counts `Hatch::PipelinesOverKept`); one asked
+    for again is made again on the asking thread from its kept key and
+    code, counted `Hatch::PipelineRemade`, and its draw counts as one that
+    waited. A remake whose code cannot be read back refuses that draw
+    only, counted `Hatch::PipelineNotRemade`, and is tried again at the
+    next draw. Every draw, mesh draw and dispatch keeps a clone of its state
     in the execute's `kept` until the settle after its fence, so letting
     go of the cache's handle frees a state only after its last use.
     Compute, waves and wide states are counted, not capped: their code is
@@ -6808,12 +6817,16 @@ compute, and drawn from what the waves exported.
     (d) Compile texts under bounds: a draw compile job holds the
     `ShaderText` and reads its text when a worker takes it, so queued
     draw text is under `ANACONDA_DRAW_TEXT_MIB` and one dropped meanwhile
-    is lowered again on the worker (counted in the memory line's `lowered
-    again`; the `DrawTextRebuilt` hatch is counted only on a run's
-    threads). A new compute program is not taken from the api side while
-    the compute text compiling is over `ANACONDA_COMPILE_TEXT_MIB`
-    (`Kind::Performance`, 128): its dispatch is refused as compiling, as
-    one compiling is, until texts go; a program marked urgent for a mesh
+    is lowered again on the worker, counted `DrawTextRebuilt` or
+    `DrawTextLost` in the run the text was made in. A text not held when
+    its job is queued is not lowered on the replay thread only to rank
+    it: it ranks by its length, as an FXC entry. A queued draw job holds
+    no text, so `host text queued` counts only jobs that hold theirs. A
+    new compute program is not taken from the api side while the compute
+    text compiling is over `ANACONDA_COMPILE_TEXT_MIB`
+    (`Kind::Performance`, 256, above the last run's peak): its dispatch
+    is refused as compiling, as one compiling is, until texts go, counted
+    `Hatch::ComputeCompileDeferred`; a program marked urgent for a mesh
     draw is always taken. Each execute a bounded sweep takes the answers
     of a few compute jobs that are over, so a program compiled and never
     dispatched again lets go of its text.
@@ -6826,9 +6839,14 @@ compute, and drawn from what the waves exported.
     resolver reads), the title's pipeline records are not freed or their
     releases counted (a bind dereferences the title's pointer with no
     registry check), and the 67.8 shed does not drop compiled code.
+    (f) Hatches: the six hatches above are kept as running totals on the
+    replay side, which reaches no tally, and the host adds their growth
+    to the run's tally each time it reads the host's counts (each memory
+    line, the RAM cap's stop, the time limit and the run's end).
     Proof: compiled for Linux and for a Windows target; the pipeline cap's
     choice, the code store with its spill file, the compute text sweep,
-    the counters line and the memory line's holders unit tested headless.
+    the counters line, the memory line's holders and the hatch totals
+    unit tested headless.
     Not run on Windows, on hardware or in the game: the real pipeline
     count, remake rate and time at 8192, spilled bytes and the heap's fall
     are not measured.

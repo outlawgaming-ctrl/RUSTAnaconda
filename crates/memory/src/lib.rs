@@ -714,6 +714,9 @@ pub struct HostCaches {
     pub pipelines_dropped: u64,
     /// Made again when a draw asked for one let go, with the creates' time.
     pub pipelines_remade: StageTime,
+    /// Draws refused as one let go could not be made again (its code not
+    /// read back); tried again at the next draw.
+    pub remake_failed: u64,
     /// Executes that ended with more kept than the cap, every one drawn in
     /// that execute.
     pub over_kept: u64,
@@ -727,7 +730,7 @@ pub struct HostCaches {
     pub code_spilled: u64,
     /// Blobs read back from it.
     pub code_reread: u64,
-    /// Blobs kept in memory past the bound as the spill file refused them.
+    /// Times the spill file was refused: every blob after stays in memory.
     pub code_spill_failed: u64,
     /// New compute programs not taken while the texts compiling were over
     /// `ANACONDA_COMPILE_TEXT_MIB`: their dispatches refused as compiling.
@@ -738,12 +741,13 @@ impl fmt::Display for HostCaches {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "host pipelines {} (dropped {}, made again {}, over the cap {}), host compute states \
-             {}, host compiled code {} holding {} bytes (spilled {} bytes, read back {}, spill \
-             refused {}), compute compiles deferred {}",
+            "host pipelines {} (dropped {}, made again {}, not made again {}, over the cap {}), \
+             host compute states {}, host compiled code {} holding {} bytes (spilled {} bytes, \
+             read back {}, spill refused {}), compute compiles deferred {}",
             self.pipelines,
             self.pipelines_dropped,
             self.pipelines_remade,
+            self.remake_failed,
             self.over_kept,
             self.compute_states,
             self.code_entries,
@@ -1187,6 +1191,7 @@ mod tests {
                     pipelines: 5,
                     pipelines_dropped: 2,
                     pipelines_remade: stage(1, 3),
+                    remake_failed: 2,
                     over_kept: 0,
                     compute_states: 4,
                     code_entries: 3,
@@ -1219,8 +1224,8 @@ mod tests {
              6 started by a mark), wanted mesh pipelines 3 (made 2, longest wait 40000 ms, \
              waiting 1, longest so far 9000 ms), widened 2 (made 1, longest wait 70000 ms, \
              queued 1), key bytes compiled 100 made 60 aside 7, host pipelines 5 (dropped 2, made \
-             again 1 totalling 3 ms, longest 3 ms, over the cap 0), host compute states 4, host \
-             compiled code 3 holding 900 bytes (spilled 400 bytes, read back 1, spill refused 0), \
+             again 1 totalling 3 ms, longest 3 ms, not made again 2, over the cap 0), host compute \
+             states 4, host compiled code 3 holding 900 bytes (spilled 400 bytes, read back 1, spill refused 0), \
              compute compiles deferred 6"
         );
         counters.list_splits = None;
