@@ -547,8 +547,6 @@ pub struct GpuContext {
     device: ID3D12Device,
     queue: Queue,
     health: Arc<Health>,
-    /// The device makes GPU upload heaps (step 67.0).
-    upload_heaps: bool,
     /// Whether the adapter is UMA; `None` when the device did not say.
     integrated: Option<bool>,
     /// What the device said about its memory when it was made (step 67.0).
@@ -573,7 +571,6 @@ impl GpuContext {
             device,
             queue,
             health,
-            upload_heaps: memory.upload_heaps == UploadHeaps::Supported,
             integrated: memory.integrated,
             memory,
         })

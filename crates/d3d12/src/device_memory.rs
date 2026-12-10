@@ -1,6 +1,7 @@
 //! What a device says about its memory when it is made (docs/design.md §2.1,
-//! §2.5; step 67.0): the D3D12 runtime version it runs on (step 67.0a), whether GPU upload heaps can be made, so the CPU can
-//! write card memory through resizable BAR, whether BAR looks on, and the
+//! §2.5; step 67.0): the D3D12 runtime version it runs on (step 67.0a),
+//! whether GPU upload heaps can be made, so the CPU can write card memory
+//! through resizable BAR, whether BAR looks on, and the
 //! adapter's budget. Said once a device, in one line; pure, so the wording
 //! is tested on every platform.
 

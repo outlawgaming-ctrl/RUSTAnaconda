@@ -6171,7 +6171,7 @@ compute, and drawn from what the waves exported.
     probe.)
     (67.0a) The host runs D3D12 on Microsoft's D3D12 Agility SDK, pinned
     to 1.620.2 (`D3D12SDKVersion` 620; GPU upload heaps need 1.613.0 or
-    later and Windows 11 24H2, build 26100, plus a driver that reports
+    later and Windows 11 build 26080 or later (24H2 is build 26100), plus a driver that reports
     them and, on a discrete card, resizable BAR on). `anaconda_d3d12::runtime`
     applies it once per process, before anything else touches D3D12:
     `ID3D12SDKConfiguration1::CreateDeviceFactory(620, path)` then
@@ -6190,13 +6190,19 @@ compute, and drawn from what the waves exported.
     and `d3d12SDKLayers.dll` to the folder. One line per process,
     `[graphics] D3D12 runtime: Agility SDK 1.620.2 (version 620) from
     <folder>`, or the OS's own with the reason; the device memory line
-    starts with the version the device reports (higher than 620 when the
-    OS's runtime is newer and took over). `ANACONDA_AGILITY_SDK=0` keeps
+    starts with the version the device reports. An OS runtime newer than
+    620 is not handled apart: if D3D12 then refuses the pinned SDK, the run
+    says the OS's own with the reason and counts the hatch, though the OS's
+    runtime may be fine (unverified; raise the pin then). `ANACONDA_AGILITY_SDK=0` keeps
     the OS's runtime to compare against (deleted in design step 9); the
     SDK wanted and not used is counted `Hatch::InboxRuntime`.
     `ANACONDA_REQUIRE_AGILITY_SDK=1` makes the WARP test `tests/agility.rs`
-    fail instead of skipping when the SDK was not used. Needs the Windows
-    update of August/September 2023 or later for device factories.
+    fail instead of skipping when the SDK was not used. Device factories
+    need an OS D3D12 that has `ID3D12SDKConfiguration1`; without it the
+    line says so and the hatch counts. The SDK path is passed as an ANSI
+    string, so a folder that is not all ASCII is refused, said and
+    counted: keep the exe, `ANACONDA_WORK` and `ANACONDA_AGILITY_SDK_DIR`
+    on ASCII paths.
     Unproven on hardware: `ApplyToGlobalState` with an absolute path on
     retail Windows without Developer Mode, and the debug layer and DRED
     on the SDK.

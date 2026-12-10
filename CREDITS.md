@@ -106,8 +106,10 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   line endings changed only): install and use "solely for use on Windows".
   Its `distributable files.txt` lists `D3D12Core.dll`, `d3d12SDKLayers.dll`
   and `d3dconfig.exe` as files that may be distributed, under the licence's
-  conditions (significant added functionality, end-user terms at least as
-  protective, indemnity, no source-disclosure licence). The headers and
+  conditions (significant primary functionality added, end-user terms at
+  least as protective, indemnity, no source-disclosure licence). Its Data
+  Collection clause says the software may send information about its use
+  to Microsoft, and that not every such scenario can be opted out of. The headers and
   metadata are MIT (`LICENSE-CODE.txt`); none are used.
 - Use: `tools/agility-sdk/fetch.py` downloads the package to the user's
   own machine and writes `D3D12Core.dll`, `d3d12SDKLayers.dll` and the two

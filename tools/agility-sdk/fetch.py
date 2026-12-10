@@ -50,6 +50,9 @@ NOTICES = {
 WORK_SWITCH = "ANACONDA_WORK"
 WORK_SUBFOLDER = "agility-sdk"
 READ_CHUNK_BYTES = 1 << 20
+# Seconds a connect or a read may wait, so a stalled download fails a CI job
+# instead of hanging it.
+DOWNLOAD_TIMEOUT_SECONDS = 60
 
 
 class FetchError(Exception):
@@ -86,7 +89,7 @@ def already_fetched(folder):
 
 def download(url, dest):
     """Writes the bytes at `url` to the open binary file `dest`."""
-    with urllib.request.urlopen(url) as response:
+    with urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response:
         for chunk in iter(lambda: response.read(READ_CHUNK_BYTES), b""):
             dest.write(chunk)
 

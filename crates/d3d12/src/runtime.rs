@@ -246,6 +246,12 @@ mod tests {
         dir
     }
 
+    /// An absolute folder that is ASCII on every machine, for the tests
+    /// that touch no files.
+    fn absolute(name: &str) -> PathBuf {
+        PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" }).join(name)
+    }
+
     fn never(_: &CStr) -> Result<(), String> {
         panic!("applied, but nothing should reach D3D12")
     }
@@ -254,7 +260,7 @@ mod tests {
     fn the_switch_folder_is_the_only_one_and_must_be_absolute() {
         let exe = Path::new("/exe");
         let work = Path::new("/work");
-        let dir = std::env::temp_dir();
+        let dir = absolute("sdk");
         assert_eq!(
             folders(Some(&dir), Some(exe), Some(work)),
             Ok(vec![dir.clone()])
@@ -279,13 +285,13 @@ mod tests {
 
     #[test]
     fn the_sdk_path_ends_in_one_separator_and_is_ascii() {
-        let dir = std::env::temp_dir().join("sdk");
+        let dir = absolute("sdk");
         let one = sdk_path(&dir).unwrap();
         let text = one.to_str().unwrap();
         assert!(text.ends_with("sdk\\") && !text.ends_with("\\\\"), "{text}");
         let with_slash = PathBuf::from(format!("{}\\", dir.display()));
         assert_eq!(sdk_path(&with_slash).unwrap(), one);
-        let wide = std::env::temp_dir().join("s\u{e9}dk");
+        let wide = absolute("s\u{e9}dk");
         assert!(sdk_path(&wide).unwrap_err().contains("not an ASCII path"));
         assert!(sdk_path(Path::new("sdk"))
             .unwrap_err()
@@ -320,6 +326,11 @@ mod tests {
     #[test]
     fn the_first_folder_with_the_runtime_is_applied_and_a_refusal_says_why() {
         let exe = scratch("exe");
+        if !exe.to_str().is_some_and(str::is_ascii) {
+            // sdk_path refuses it, as the_sdk_path_ends_in_one_separator_and_is_ascii checks.
+            eprintln!("skipped: the temp folder {} is not ASCII", exe.display());
+            return;
+        }
         let sdk = exe.join(EXE_SUBFOLDER);
         std::fs::create_dir_all(&sdk).unwrap();
         std::fs::write(sdk.join(CORE), b"synthetic").unwrap();
