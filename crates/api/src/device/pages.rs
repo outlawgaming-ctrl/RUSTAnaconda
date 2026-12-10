@@ -71,6 +71,11 @@ const BATCHES_LOGGED: usize = 8;
 /// docs/shader-draw-form.md §12.4 step 60b.
 const REFUSED_SWITCH: &str = "ANACONDA_QUEUE_PAGE_MAPPINGS_REFUSED";
 
+/// Switch that asks for tile mappings instead of views (§12.4 step 67.3).
+/// Until the tile path is built, a call it asks for is served as views and
+/// counted `Hatch::PageMappingNotTiled`.
+const TILES_SWITCH: &str = "ANACONDA_QUEUE_TILE_MAPPINGS";
+
 /// The words a queue method is passed after `this`.
 type Words = [usize; trace::ARGS];
 
@@ -516,17 +521,26 @@ fn refused_by_switch() -> bool {
     })
 }
 
+/// Whether [`TILES_SWITCH`] is set, read once.
+fn tiles_asked() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        anaconda_switch::Switches::from_env().is_ok_and(|switches| switches.flag(TILES_SWITCH))
+    })
+}
+
 /// Takes a call of the queue's page mappings: reads and checks it, serves
 /// each batch that passes, counts the hatches and the totals, and prints
 /// the first calls (and as many with a refusal) and the totals at calls 1,
 /// 2, 4, 8, ... in one print, so calls on other threads do not interleave
 /// with its lines. Whether every batch was served.
 pub(super) fn take(hatches: &HatchTally, words: Words) -> bool {
-    take_as(hatches, words, refused_by_switch())
+    take_as(hatches, words, refused_by_switch(), tiles_asked())
 }
 
-/// [`take`], refusing every call when `switched`.
-fn take_as(hatches: &HatchTally, words: Words, switched: bool) -> bool {
+/// [`take`], refusing every call when `switched`, and counting a call
+/// served as views when `tiles` asks for tile mappings.
+fn take_as(hatches: &HatchTally, words: Words, switched: bool, tiles: bool) -> bool {
     let call = Call::from_words(words);
     let registered = physical::registered(call.pool, call.pool_pages.into());
     let checked = if switched {
@@ -548,6 +562,9 @@ fn take_as(hatches: &HatchTally, words: Words, switched: bool) -> bool {
     let not_done = stopped.as_ref().map_or(0, |s| s.runs);
     refusals.extend((0..not_done).map(|_| Refusal::NotMade));
     count_hatches(hatches, &refusals, &done);
+    if tiles && refused.is_none() {
+        hatches.add(Hatch::PageMappingNotTiled);
+    }
     let (number, logged, totals) = {
         let mut totals = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
         let number = totals.add(&batches, &done, &refusals);
@@ -941,8 +958,14 @@ mod tests {
         let one = records(1);
         let good = batch(GPU, 1, 0, one.as_ptr() as u64);
         let words = [1, good.as_ptr() as usize, 0x40_0000_0000, 4, 0, 0, 0, 0];
-        assert!(!take_as(&hatches, words, false), "pool not registered");
-        assert!(!take_as(&hatches, [0; trace::ARGS], false), "no batches");
+        assert!(
+            !take_as(&hatches, words, false, false),
+            "pool not registered"
+        );
+        assert!(
+            !take_as(&hatches, [0; trace::ARGS], false, false),
+            "no batches"
+        );
         assert_eq!(hatches.get(Hatch::PageMappingNotServed), 2);
         assert_eq!(
             hatches.get(Hatch::GraphicsNotServed),
@@ -960,10 +983,18 @@ mod tests {
         let one_unmap = batch(AT, 1, 0, unmap.as_ptr() as u64);
         let words = [1, one_unmap.as_ptr() as usize, POOL as usize, 4, 0, 0, 0, 0];
         let switched = HatchTally::new();
-        assert!(!take_as(&switched, words, true));
+        assert!(!take_as(&switched, words, true, false));
         assert_eq!(switched.get(Hatch::PageMappingNotServed), 1);
-        assert!(take_as(&switched, words, false), "served without it");
+        assert!(take_as(&switched, words, false, false), "served without it");
         assert_eq!(switched.get(Hatch::PageMappingNotServed), 1);
+        assert_eq!(switched.get(Hatch::PageMappingNotTiled), 0, "not asked");
+        // Asked for tiles: still served as views, counted once a call; a
+        // call refused whole is not counted again.
+        assert!(take_as(&switched, words, false, true));
+        assert_eq!(switched.get(Hatch::PageMappingNotTiled), 1);
+        assert!(!take_as(&switched, words, true, true));
+        assert_eq!(switched.get(Hatch::PageMappingNotTiled), 1);
+        assert!(!defaults_flag(TILES_SWITCH), "tiles off by default");
         let defaults = anaconda_switch::Switches::defaults();
         assert!(!defaults.flag(REFUSED_SWITCH), "off by default");
     }
@@ -1050,18 +1081,26 @@ mod tests {
         );
         let words = [2, bytes.as_ptr() as usize, POOL as usize, 4, 0, 0, 0, 0];
         let hatches = HatchTally::new();
-        assert!(!take_as(&hatches, words, false));
+        assert!(!take_as(&hatches, words, false, false));
         assert_eq!(hatches.get(Hatch::PageMappingNotServed), 2);
     }
 
+    fn defaults_flag(name: &str) -> bool {
+        anaconda_switch::Switches::defaults().flag(name)
+    }
+
     #[test]
-    fn the_compare_switch_is_registered_with_its_deletion_step() {
+    fn the_compare_switches_are_registered_with_their_deletion_steps() {
         use anaconda_switch::{Kind, REGISTRY};
-        let switch = REGISTRY.iter().find(|s| s.name == REFUSED_SWITCH);
-        assert!(matches!(
-            switch.map(|s| s.kind),
+        let kind = |name| REGISTRY.iter().find(|s| s.name == name).map(|s| s.kind);
+        assert_eq!(
+            kind(REFUSED_SWITCH),
             Some(Kind::Compare { delete_in_step: 5 })
-        ));
+        );
+        assert_eq!(
+            kind(TILES_SWITCH),
+            Some(Kind::Compare { delete_in_step: 9 })
+        );
     }
 
     #[test]
@@ -1094,11 +1133,11 @@ mod tests {
         // Through the call: two batches refused, two hatches.
         let words = [3, bytes.as_ptr() as usize, POOL as usize, 4, 0, 0, 0, 0];
         let hatches = HatchTally::new();
-        assert!(!take_as(&hatches, words, false));
+        assert!(!take_as(&hatches, words, false, false));
         assert_eq!(hatches.get(Hatch::PageMappingNotServed), 2);
         // The unmap alone is served.
         let words = [1, bytes.as_ptr() as usize, POOL as usize, 4, 0, 0, 0, 0];
-        assert!(take_as(&hatches, words, false));
+        assert!(take_as(&hatches, words, false, false));
         assert_eq!(hatches.get(Hatch::PageMappingNotServed), 2);
     }
 

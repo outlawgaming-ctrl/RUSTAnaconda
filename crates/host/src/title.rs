@@ -170,7 +170,27 @@ fn title_gpu(
     // The title's device makes every pipeline, so the debug layer must be
     // asked for here for `ANACONDA_D3D12_DEBUG` to reach a refusal's line.
     let adapter = Adapter::enumerate(AdapterKind::Hardware, options.debug)?;
+    if options.queue_tile_mappings {
+        // Before the title's device is made, on devices of the probe's own
+        // and synthetic pages: the gate of §12.4 step 67.3 on this card. A
+        // device made while the title's lives would be the title's.
+        let found = anaconda_d3d12::gpu::tiles::probe(&adapter);
+        eprintln!(
+            "[graphics] {}",
+            anaconda_d3d12::gpu::tiles::probe_line(&found)
+        );
+    }
     let gpu = Arc::new(GpuContext::new(&adapter)?);
+    if options.queue_tile_mappings {
+        if let Some(removal) = gpu
+            .health()
+            .check("the title's device, after the tile probe")
+        {
+            return Err(format!(
+                "the title's device is one the tile probe left removed: {removal}"
+            ));
+        }
+    }
     let device = gpu.device().clone();
     let heaps = TitleHeaps::with_opening(device, options.title_memory)
         .with_unknown_stales_arguments(options.unknown_stales_arguments)

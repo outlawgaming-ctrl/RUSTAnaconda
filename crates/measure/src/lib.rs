@@ -535,13 +535,20 @@ pub enum Hatch {
     /// the title's code at its address is gone or other. Its pipeline is
     /// refused (§12.4 step 66). Removed with `DrawTextRebuilt`.
     DrawTextLost,
+    /// A call of the queue's page mappings (queue slot 31) served as views
+    /// of the pool's pages while `ANACONDA_QUEUE_TILE_MAPPINGS` asks for
+    /// tile mappings (docs/shader-draw-form.md §12.4 step 67.3): the GPU
+    /// reads the title GPU range through a host view of its own, not
+    /// through a reserved buffer's tiles. Counted once per call served so.
+    /// Removed when the tile path serves every call, or with the switch.
+    PageMappingNotTiled,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 66] = [
+    pub const ALL: [Hatch; 67] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -608,6 +615,7 @@ impl Hatch {
         Hatch::ComputeEntryRebuilt,
         Hatch::DrawTextRebuilt,
         Hatch::DrawTextLost,
+        Hatch::PageMappingNotTiled,
     ];
 
     /// The hatch's position in [`Self::ALL`].

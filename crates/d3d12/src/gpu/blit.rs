@@ -86,6 +86,28 @@ pub fn transition(
     }
 }
 
+/// An aliasing barrier: `after` is used next over memory that `before`
+/// used, or that any placed or reserved resource may have used when
+/// `None`. D3D12 asks for one between uses of two resources that share
+/// memory, such as a placed buffer and a reserved buffer's tiles over one
+/// heap (stage 67.3).
+pub fn aliasing(before: Option<&ID3D12Resource>, after: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Aliasing: ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                // Borrowed pointers, as `transition` takes them: not
+                // released when the barrier drops.
+                pResourceBefore: before.map_or(ManuallyDrop::new(None), |before| unsafe {
+                    std::mem::transmute_copy(before)
+                }),
+                pResourceAfter: unsafe { std::mem::transmute_copy(after) },
+            }),
+        },
+    }
+}
+
 /// A 2D resource description: one mip, one sample.
 pub fn texture_desc(
     width: u32,

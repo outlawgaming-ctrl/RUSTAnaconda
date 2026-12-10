@@ -52,6 +52,10 @@ pub const LEARNED_REGIONS_NOT_GIVEN_SWITCH: &str = "ANACONDA_LEARNED_REGIONS_NOT
 /// device loss followed (docs/shader-draw-form.md §12.4 step 64); on by
 /// default.
 pub const MESH_FAULT_GUARD_SWITCH: &str = "ANACONDA_MESH_FAULT_GUARD";
+/// Switch asking for the queue's page mappings as tile mappings
+/// (docs/shader-draw-form.md §12.4 step 67.3); here it runs the device's
+/// tile probe once at start.
+pub const QUEUE_TILE_MAPPINGS_SWITCH: &str = "ANACONDA_QUEUE_TILE_MAPPINGS";
 
 /// How frames reach the window, from [`PRESENTER_SWITCH`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,6 +183,12 @@ pub struct Options {
     /// loss followed is refused, from [`MESH_FAULT_GUARD_SWITCH`]
     /// (docs/shader-draw-form.md §12.4 step 64).
     pub mesh_fault_guard: bool,
+    /// Whether the queue's page mappings are asked for as tile mappings,
+    /// from [`QUEUE_TILE_MAPPINGS_SWITCH`] (docs/shader-draw-form.md §12.4
+    /// step 67.3): the tile probe runs at start, on devices of its own made
+    /// before the title's. A removal there is still a driver reset on
+    /// hardware, so it stays off unless a run is agreed to.
+    pub queue_tile_mappings: bool,
 }
 
 impl Options {
@@ -212,6 +222,7 @@ impl Options {
             wide_entry_not_first: switches.flag(WIDE_ENTRY_NOT_FIRST_SWITCH),
             learned_regions_not_given: switches.flag(LEARNED_REGIONS_NOT_GIVEN_SWITCH),
             mesh_fault_guard: switches.flag(MESH_FAULT_GUARD_SWITCH),
+            queue_tile_mappings: switches.flag(QUEUE_TILE_MAPPINGS_SWITCH),
         })
     }
 }
@@ -307,6 +318,7 @@ mod tests {
                 wide_entry_not_first: false,
                 learned_regions_not_given: false,
                 mesh_fault_guard: true,
+                queue_tile_mappings: false,
             })
         );
     }
@@ -332,6 +344,7 @@ mod tests {
             (WIDE_ENTRY_NOT_FIRST_SWITCH, "1"),
             (LEARNED_REGIONS_NOT_GIVEN_SWITCH, "1"),
             (MESH_FAULT_GUARD_SWITCH, "0"),
+            (QUEUE_TILE_MAPPINGS_SWITCH, "1"),
         ]);
         assert_eq!(
             Options::from_switches(&s),
@@ -354,6 +367,7 @@ mod tests {
                 wide_entry_not_first: true,
                 learned_regions_not_given: true,
                 mesh_fault_guard: false,
+                queue_tile_mappings: true,
             })
         );
     }

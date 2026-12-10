@@ -49,7 +49,7 @@ use windows::Win32::System::Memory::{
 /// A heap over title memory and the buffer that spans it.
 pub struct TitleMemory {
     /// Keeps the heap open while the buffer lives.
-    _heap: ID3D12Heap,
+    heap: ID3D12Heap,
     buffer: ID3D12Resource,
     size: u64,
     /// Why the buffer was placed without unordered access, so no dispatch
@@ -130,7 +130,7 @@ impl TitleMemory {
             buffer.ok_or_else(|| "CreatePlacedResource gave no resource".to_string())
         })?;
         Ok(TitleMemory {
-            _heap: heap,
+            heap,
             buffer,
             size,
             writes_refused: writes_refused.map(Arc::from),
@@ -147,6 +147,13 @@ impl TitleMemory {
     /// `address + n`.
     pub fn buffer(&self) -> &ID3D12Resource {
         &self.buffer
+    }
+
+    /// The heap opened over the region, which reserved buffers' tiles can
+    /// be mapped onto (stage 67.3): heap tile `n` is the title's 64 KiB at
+    /// `address + n * 64 KiB`.
+    pub fn heap(&self) -> &ID3D12Heap {
+        &self.heap
     }
 
     /// The region's size in bytes.
