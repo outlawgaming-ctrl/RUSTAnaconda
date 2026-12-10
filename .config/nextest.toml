@@ -4,3 +4,16 @@
 [[profile.default.overrides]]
 filter = 'binary(differential) and test(/^warp::every_/)'
 success-output = "final"
+
+# CI's profile. A test past its limit fails by name: twice one test grew
+# until it alone held every pull request's run for ten minutes or more, and
+# nothing said so.
+[profile.ci]
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+# The WARP tests take minutes each where the rest take seconds: started
+# first, they run beside the rest instead of after them (one started last
+# was the run's last ten minutes).
+[[profile.ci.overrides]]
+filter = 'binary(differential) and test(/^warp::/)'
+priority = 100

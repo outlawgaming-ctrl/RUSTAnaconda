@@ -59,6 +59,8 @@ python3 -I tools/agility-sdk/test_fetch.py
 
 CI runs the same steps. On Windows it runs the same tests through
 `cargo nextest run` and `cargo test --doc`, so that WARP tests in separate
-processes run side by side; a Windows run over 30 minutes is cancelled as a
-bug. The crate layout is the table under **Layout** in
+processes run side by side, in four shards on runners of their own. Under
+nextest's `ci` profile a test over 5 minutes fails, and a shard over 15
+minutes is cancelled: either is a bug to fix (split the test, or cut its
+work), never a limit to raise. The crate layout is the table under **Layout** in
 [README.md](README.md).
