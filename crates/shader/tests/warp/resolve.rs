@@ -211,9 +211,9 @@ fn pipeline_of(vs: &Lowered) -> DrawPipeline<'static> {
         .unwrap();
     let pixel = pixel_shape(vs, &ps);
     DrawPipeline {
-        vertex: vertex.leak(),
+        vertex: super::shared(vertex),
         geometry: None,
-        pixel: Some(pixel.leak()),
+        pixel: Some(super::shared(pixel)),
         targets: &[FLOAT4],
         depth: 0,
         topology: TOPOLOGY_TRIANGLE,
@@ -261,9 +261,9 @@ fn mesh_pipeline() -> DrawPipeline<'static> {
         prim_mask_sgpr: Some(USER_SGPRS as u8),
     };
     DrawPipeline {
-        vertex: assembly(&lowered).unwrap().leak(),
+        vertex: super::shared(assembly(&lowered).unwrap()),
         geometry: None,
-        pixel: Some(pixel_shape(&lowered, &ps).leak()),
+        pixel: Some(super::shared(pixel_shape(&lowered, &ps))),
         targets: &[FLOAT4],
         depth: 0,
         topology: TOPOLOGY_TRIANGLE,
@@ -280,7 +280,7 @@ fn mesh_pipeline() -> DrawPipeline<'static> {
         interpolates: false,
         image: None,
         mesh: Some(MeshPipeline {
-            waves: lowered.mesh_waves().unwrap().leak(),
+            waves: super::shared(lowered.mesh_waves().unwrap()),
             wave_dwords: lowered.layout.wave_dwords(),
         }),
     }

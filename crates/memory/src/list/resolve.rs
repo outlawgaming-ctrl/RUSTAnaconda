@@ -1945,6 +1945,7 @@ mod tests {
     use super::super::Topology;
     use super::super::{PlanChanged, RootView};
     use super::*;
+    use crate::ShaderText;
     use anaconda_pipeline::launch::Source;
     use anaconda_pipeline::root_signature::Descriptor;
     use anaconda_pipeline::OPAQUE;
@@ -2451,10 +2452,14 @@ mod tests {
             sources: vec![view_at(8, 0)],
             prim_mask_sgpr: Some(10),
         };
+        let (vertex, pixel) = (
+            Arc::new(ShaderText::new("v")),
+            Arc::new(ShaderText::new("p")),
+        );
         let pipeline = DrawPipeline {
-            vertex: "v",
+            vertex: &vertex,
             geometry: None,
-            pixel: Some("p"),
+            pixel: Some(&pixel),
             targets: &[COLOR_FORMAT, OTHER_COLOR],
             depth: NO_DEPTH,
             topology: 3,

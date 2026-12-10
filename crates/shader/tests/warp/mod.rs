@@ -62,6 +62,15 @@ use draw::Counter;
 static WARP_TURN: Mutex<()> = Mutex::new(());
 
 /// A turn at WARP; a test that panicked in its turn leaves WARP unharmed.
+/// `text` as a pipeline holds it, for the run of the tests.
+fn shared(
+    text: impl Into<std::sync::Arc<str>>,
+) -> &'static std::sync::Arc<anaconda_memory::ShaderText> {
+    Box::leak(Box::new(std::sync::Arc::new(
+        anaconda_memory::ShaderText::new(text),
+    )))
+}
+
 fn turn() -> MutexGuard<'static, ()> {
     WARP_TURN.lock().unwrap_or_else(PoisonError::into_inner)
 }

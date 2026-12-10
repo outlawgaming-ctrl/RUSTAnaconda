@@ -16,9 +16,12 @@ use list::resolve::FetchFacts;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
-use std::sync::{Mutex, TryLockError};
+use std::sync::{Arc, Mutex, TryLockError};
 
 pub mod list;
+mod text;
+
+pub use text::{shader_text_bytes, ShaderText, TextId};
 
 /// A host GPU resource, by the number its owner gave it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -571,16 +574,18 @@ impl fmt::Display for ReleaseCounts {
     }
 }
 
-/// The bytes of text the host draw pipelines' keys hold, their entries'
-/// HLSL and their formats: running totals, so the measure line walks no
-/// map.
+/// The bytes the host draw pipelines' keys hold beyond their fixed size,
+/// and the compute texts compiling: running totals, so the measure line
+/// walks no map. A draw entry's text is shared, not held by a key, and
+/// counted by [`shader_text_bytes`] (docs/shader-draw-form.md §12.4 step
+/// 66).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeyBytes {
-    /// The entries compiled or compiling, once each.
+    /// The compute entries' texts compiling on a worker.
     pub compiled: usize,
-    /// The made pipelines' keys.
+    /// The made pipelines' keys: their formats.
     pub made: usize,
-    /// The keys of descriptions waiting for their entries.
+    /// The keys of descriptions waiting for their entries: their formats.
     pub aside: usize,
 }
 
@@ -626,17 +631,19 @@ pub fn if_free<T, R>(lock: &Mutex<T>, read: impl FnOnce(&T) -> R) -> Option<R> {
 /// title's pipeline they are drawn with, in D3D12's numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DrawPipeline<'a> {
-    /// The vertex entry's HLSL (`anaconda_shader::Lowered::vertex`).
-    pub vertex: &'a str,
+    /// The vertex entry's HLSL (`anaconda_shader::Lowered::vertex`), held
+    /// once and shared with the host, which drops it when it is compiled
+    /// (docs/shader-draw-form.md §12.4 step 66).
+    pub vertex: &'a Arc<ShaderText>,
     /// The geometry entry's HLSL (`anaconda_shader::rectangle`) for a
     /// rectangle-list pipeline, or (`anaconda_shader::triangle`) for a
     /// triangle-list one whose pixel interpolates; `None` for every other.
-    pub geometry: Option<&'a str>,
+    pub geometry: Option<&'a Arc<ShaderText>>,
     /// The pixel entry's HLSL (`anaconda_shader::Lowered::pixel`), `None`
     /// for a pipeline with no pixel shader, whose host pipeline writes
     /// depth and stencil only (docs/shader-draw-form.md §12.4 step 27);
     /// `stop_slots[1]` is 0 and `stop_names[1]` empty then.
-    pub pixel: Option<&'a str>,
+    pub pixel: Option<&'a Arc<ShaderText>>,
     /// The DXGI format of each render target, in order.
     pub targets: &'a [u32],
     /// The depth target's DXGI format, 0 for none.
@@ -683,7 +690,7 @@ pub struct DrawPipeline<'a> {
 pub struct MeshPipeline<'a> {
     /// The compute entry's HLSL (`anaconda_shader::Lowered::mesh_waves`),
     /// thread `x` running wave `x` of the pass.
-    pub waves: &'a str,
+    pub waves: &'a Arc<ShaderText>,
     /// Dwords of one wave's state in the `waves` buffer: a pass of `n`
     /// groups needs `2 * n` of them.
     pub wave_dwords: usize,

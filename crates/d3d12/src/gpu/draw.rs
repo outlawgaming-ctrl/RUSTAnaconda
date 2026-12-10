@@ -17,7 +17,7 @@ use anaconda_memory::list::replay::Unresolved;
 use anaconda_memory::list::resolve::DrawFacts;
 use anaconda_memory::{
     CallingCreates, CompileCounts, ComputeProgram, Descriptions, DrawPipeline, KeyBytes,
-    PipelineCounts, StageTime,
+    PipelineCounts, ShaderText, StageTime, TextId,
 };
 use anaconda_pipeline::launch::StageMap;
 use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
@@ -764,7 +764,7 @@ impl<U: Clone> Compile<Result<U, String>> {
 /// copying or hashing its entries' text at every other entry's finish.
 enum Described {
     Made(Result<usize, String>),
-    Aside(Box<PipelineKey>, Vec<JobOver>),
+    Aside(Box<(PipelineKey, Texts)>, Vec<JobOver>),
 }
 
 /// The wanted descriptions [`DrawPipelines::finish_wanted`] looks at, at
@@ -778,16 +778,61 @@ const COMPILING: &str = "\0compiling aside";
 /// What a draw pipeline is made from: the vertex, geometry and pixel
 /// entries' HLSL (no pixel entry for a pipeline with no pixel shader), the
 /// target formats, the depth format, topology and samples, the title's
-/// state, and a mesh pipeline's compute entry's HLSL.
+/// state, and a mesh pipeline's compute entry's HLSL. Each text by its id:
+/// the key holds no text (docs/shader-draw-form.md §12.4 step 66).
 type PipelineKey = (
-    String,
-    Option<String>,
-    Option<String>,
+    TextId,
+    Option<TextId>,
+    Option<TextId>,
     Vec<u32>,
     [u32; 3],
     Carried,
-    Option<String>,
+    Option<TextId>,
 );
+
+/// The texts of a [`PipelineKey`], held beside it while its entries
+/// compile: vertex, geometry, pixel and waves.
+type Texts = [Option<Arc<ShaderText>>; 4];
+
+/// The refusal of an entry whose text was dropped before it was compiled:
+/// a text is released only once its entry is compiled, so this is a bug.
+const TEXT_DROPPED: &str = "the entry's text was dropped before it was compiled";
+
+/// Where an entry's text is read when it must be compiled.
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    /// A draw entry's, shared and released once compiled.
+    Shared(&'a ShaderText),
+    /// A compute entry's, the caller's own.
+    Here(&'a str),
+}
+
+impl Source<'_> {
+    /// The text's id.
+    fn id(self) -> TextId {
+        match self {
+            Source::Shared(text) => text.id(),
+            Source::Here(text) => TextId::of(text),
+        }
+    }
+
+    /// What `read` makes of the text; `None` once it was released.
+    fn read<R>(self, read: impl FnOnce(&str) -> R) -> Option<R> {
+        match self {
+            Source::Shared(text) => text.text().map(|text| read(&text)),
+            Source::Here(text) => Some(read(text)),
+        }
+    }
+
+    /// The text to hand a compile worker: shared, not copied, for a draw
+    /// entry's.
+    fn shared(self) -> Option<Arc<str>> {
+        match self {
+            Source::Shared(text) => text.text(),
+            Source::Here(text) => Some(text.into()),
+        }
+    }
+}
 
 /// A made pipeline: the graphics pipeline, and a mesh pipeline's compute
 /// pipeline of its waves.
@@ -808,11 +853,12 @@ pub struct DrawPipelines {
     compute_root_wide: Result<ID3D12RootSignature, String>,
     /// Each entry compiled, or the compiler's refusal, so a refused entry
     /// many pipelines share is compiled once; or being compiled aside.
-    compiled: HashMap<(String, &'static str), Compile>,
+    /// With each, whether DXC compiles it.
+    compiled: HashMap<(TextId, &'static str), (Compile, bool)>,
     /// Each mesh pipeline's waves entry, by its text: its compute state,
     /// or why it has none; or being compiled and made on a worker
     /// ([`waves`](DrawPipelines::waves), §12.4 step 55).
-    waves: HashMap<String, Compile<ComputeState>>,
+    waves: HashMap<TextId, Compile<ComputeState>>,
     /// Whether [`described`](DrawPipelines::described) compiles new entries
     /// aside and refuses their draws until done, instead of waiting.
     aside: bool,
@@ -868,8 +914,9 @@ pub struct DrawPipelines {
     started_by_mark: u64,
     /// Urgent marks that flagged an entry still compiling aside.
     flagged: u64,
-    /// The bytes of text (HLSL and formats) the keys of `compiled`,
-    /// `made` and the descriptions aside hold, kept as they change.
+    /// The bytes the keys of `made` and of the descriptions aside hold
+    /// (their formats: the texts are shared and counted by
+    /// [`anaconda_memory::shader_text_bytes`]), kept as they change.
     key_bytes: KeyBytes,
     /// Programs and descriptions logged with no host pipeline.
     not_made: u64,
@@ -882,11 +929,9 @@ pub struct DrawPipelines {
     calling_creates: CallingCreates,
 }
 
-/// The bytes of text `key` holds: its entries' HLSL and its formats.
+/// The bytes `key` holds beyond its fixed size: its formats.
 fn key_bytes(key: &PipelineKey) -> usize {
-    let (vertex, geometry, pixel, formats, _, _, waves) = key;
-    let text = |hlsl: &Option<String>| hlsl.as_ref().map_or(0, String::len);
-    vertex.len() + text(geometry) + text(pixel) + text(waves) + std::mem::size_of_val(&formats[..])
+    std::mem::size_of_val(&key.3[..])
 }
 
 /// What a compute program's dispatches need besides its pipeline (compute
@@ -1218,25 +1263,24 @@ impl DrawPipelines {
         let stored = self.stored(tier);
         let new = !self.described.contains_key(&description);
         let _ = self.described(description, descriptions);
-        let Some(Described::Aside(key, _)) = self.described.get(&description) else {
+        let Some(Described::Aside(aside, _)) = self.described.get(&description) else {
             return;
         };
-        let (vertex, geometry, pixel, _, _, _, waves) = &**key;
+        let (vertex, geometry, pixel, _, _, _, waves) = &aside.0;
         let entries = [
             (Some(vertex), VERTEX_PROFILE),
             (geometry.as_ref(), GEOMETRY_PROFILE),
             (pixel.as_ref(), PIXEL_PROFILE),
         ];
-        // Once a description: the key's text is copied to look it up.
         let marks = entries
             .into_iter()
-            .map(|(hlsl, profile)| {
-                let compile = hlsl.and_then(|hlsl| self.compiled.get(&(hlsl.clone(), profile)));
-                compile.and_then(Compile::urgent)
+            .map(|(id, profile)| {
+                let compile = id.and_then(|&id| self.compiled.get(&(id, profile)));
+                compile.and_then(|(compile, _)| compile.urgent())
             })
             .chain([waves
                 .as_ref()
-                .and_then(|hlsl| self.waves.get(hlsl))
+                .and_then(|id| self.waves.get(id))
                 .and_then(Compile::urgent)]);
         let mut compiling = 0;
         for urgent in marks.flatten() {
@@ -1286,7 +1330,7 @@ impl DrawPipelines {
         eprintln!("[graphics] compute program {program}: no host pipeline: {why}");
     }
 
-    /// The bytes of text (HLSL and formats) their keys hold now.
+    /// The bytes their keys hold now, and the compute texts compiling.
     pub fn key_bytes(&self) -> KeyBytes {
         KeyBytes {
             compiled: self.key_bytes.compiled + self.compute_states.text_bytes(),
@@ -1320,16 +1364,17 @@ impl DrawPipelines {
                 if !try_again(waiting) {
                     return Err(Unresolved::PipelineCompiling);
                 }
-                let Some(Described::Aside(key, _)) = self.described.remove(&description) else {
+                let Some(Described::Aside(aside, _)) = self.described.remove(&description) else {
                     unreachable!("matched above");
                 };
-                self.key_bytes.aside -= key_bytes(&key);
+                let (key, texts) = &*aside;
+                self.key_bytes.aside -= key_bytes(key);
                 let mut waiting = Vec::new();
-                match self.finish(&key, Some(description), false, &mut waiting) {
+                match self.finish(key, texts, Some(description), false, &mut waiting) {
                     Ok(None) => {
-                        self.key_bytes.aside += key_bytes(&key);
+                        self.key_bytes.aside += key_bytes(key);
                         self.described
-                            .insert(description, Described::Aside(key, waiting));
+                            .insert(description, Described::Aside(aside, waiting));
                         return Err(Unresolved::PipelineCompiling);
                     }
                     made => {
@@ -1345,13 +1390,13 @@ impl DrawPipelines {
                 let wait = !self.aside;
                 let made = descriptions.make(description, &mut |p| {
                     facts = Some(DrawFacts::of(p));
-                    let key = key(p);
+                    let (key, texts) = key(p);
                     // An entry over meanwhile is tried at the next draw.
                     let mut waiting = Vec::new();
-                    match self.finish(&key, Some(description), wait, &mut waiting)? {
+                    match self.finish(&key, &texts, Some(description), wait, &mut waiting)? {
                         Some(n) => Ok(n),
                         None => {
-                            aside = Some((key, waiting));
+                            aside = Some(((key, texts), waiting));
                             Err(COMPILING.into())
                         }
                     }
@@ -1359,12 +1404,12 @@ impl DrawPipelines {
                 if let Some(facts) = facts {
                     self.facts.insert(description, facts);
                 }
-                if let (Some((key, waiting)), Err(COMPILING)) =
+                if let (Some((aside, waiting)), Err(COMPILING)) =
                     (aside, made.as_ref().map_err(String::as_str))
                 {
-                    self.key_bytes.aside += key_bytes(&key);
+                    self.key_bytes.aside += key_bytes(&aside.0);
                     self.described
-                        .insert(description, Described::Aside(Box::new(key), waiting));
+                        .insert(description, Described::Aside(Box::new(aside), waiting));
                     return Err(Unresolved::PipelineCompiling);
                 }
                 self.note_made(description, &made);
@@ -1492,7 +1537,7 @@ impl DrawPipelines {
                 let tables = tables_note(&hlsl, facts.table_counts());
                 if !self.aside {
                     let code = self
-                        .code(&hlsl, PROFILE, true, &mut Vec::new())
+                        .code(Source::Here(&hlsl), PROFILE, true, &mut Vec::new())
                         .expect("waited for");
                     let state =
                         compute_state(&self.device, &root, program, code, large, &tables, None);
@@ -1639,7 +1684,7 @@ impl DrawPipelines {
             } else {
                 let state = lowered().and_then(|hlsl| {
                     let large = goes_to_dxc(&hlsl, PROFILE);
-                    let code = self.code(&hlsl, PROFILE, true, &mut Vec::new());
+                    let code = self.code(Source::Here(&hlsl), PROFILE, true, &mut Vec::new());
                     let code = code.expect("waited for");
                     let tables = tables_note(&hlsl, counts);
                     compute_state(&self.device, &root, program, code, large, &tables, None)
@@ -1741,7 +1786,8 @@ impl DrawPipelines {
     /// `pipeline`'s number, made now if it is new, waiting for its
     /// entries' compiles.
     pub fn make(&mut self, pipeline: &DrawPipeline<'_>) -> Result<usize, String> {
-        let made = self.finish(&key(pipeline), None, true, &mut Vec::new())?;
+        let (key, texts) = key(pipeline);
+        let made = self.finish(&key, &texts, None, true, &mut Vec::new())?;
         Ok(made.expect("waited for"))
     }
 
@@ -1749,10 +1795,54 @@ impl DrawPipelines {
     /// while an entry is compiling aside, which `wait` false starts and
     /// does not wait for, with whether each such entry's job is over added
     /// to `waiting`. The made line names `description`, the one a draw
-    /// asked for, `None` for a pipeline made at creation.
+    /// asked for, `None` for a pipeline made at creation. Once the
+    /// pipeline is made or refused for good, each of `texts` whose entry
+    /// is compiled is released (docs/shader-draw-form.md §12.4 step 66): a
+    /// later pipeline that shares it finds its entry by id.
     fn finish(
         &mut self,
         key: &PipelineKey,
+        texts: &Texts,
+        description: Option<usize>,
+        wait: bool,
+        waiting: &mut Vec<JobOver>,
+    ) -> Result<Option<usize>, String> {
+        let made = self.finish_entries(key, texts, description, wait, waiting);
+        if !matches!(made, Ok(None)) {
+            self.release_compiled(key, texts);
+        }
+        made
+    }
+
+    /// Releases each of `texts`, the texts of `key`, whose entry is
+    /// compiled: one still compiling aside, or never started, keeps its
+    /// text for the compile.
+    fn release_compiled(&self, key: &PipelineKey, texts: &Texts) {
+        let (vertex, geometry, pixel, _, _, _, waves) = key;
+        let done = |id: Option<&TextId>, profile| {
+            id.and_then(|&id| self.compiled.get(&(id, profile)))
+                .is_some_and(|(compile, _)| matches!(compile, Compile::Done(_)))
+        };
+        let compiled = [
+            done(Some(vertex), VERTEX_PROFILE),
+            done(geometry.as_ref(), GEOMETRY_PROFILE),
+            done(pixel.as_ref(), PIXEL_PROFILE),
+            waves
+                .and_then(|id| self.waves.get(&id))
+                .is_some_and(|compile| matches!(compile, Compile::Done(_))),
+        ];
+        for (text, compiled) in texts.iter().zip(compiled) {
+            if let (Some(text), true) = (text, compiled) {
+                text.release();
+            }
+        }
+    }
+
+    /// [`finish`](DrawPipelines::finish) before its texts are released.
+    fn finish_entries(
+        &mut self,
+        key: &PipelineKey,
+        texts: &Texts,
         description: Option<usize>,
         wait: bool,
         waiting: &mut Vec<JobOver>,
@@ -1762,6 +1852,10 @@ impl DrawPipelines {
             return Ok(Some(n));
         }
         let (vertex, geometry, pixel, formats, [depth, topology, samples], state, waves) = key;
+        let [vertex_text, geometry_text, pixel_text, waves_text] = texts;
+        fn source(text: &Option<Arc<ShaderText>>) -> Source<'_> {
+            Source::Shared(text.as_deref().expect("a text for each id of the key"))
+        }
         let compute_root = match waves {
             Some(_) => Some(self.compute_root.as_ref().map_err(Clone::clone)?.clone()),
             None => None,
@@ -1769,15 +1863,20 @@ impl DrawPipelines {
         let started = Instant::now();
         // Each entry is started before any is waited for, so they compile
         // side by side.
-        let vs = self.code(vertex, VERTEX_PROFILE, wait, waiting);
+        let vs = self.code(source(vertex_text), VERTEX_PROFILE, wait, waiting);
         let gs = geometry
             .as_ref()
-            .map(|hlsl| self.code(hlsl, GEOMETRY_PROFILE, wait, waiting));
+            .map(|_| self.code(source(geometry_text), GEOMETRY_PROFILE, wait, waiting));
         let ps = pixel
             .as_ref()
-            .map(|hlsl| self.code(hlsl, PIXEL_PROFILE, wait, waiting));
+            .map(|_| self.code(source(pixel_text), PIXEL_PROFILE, wait, waiting));
         let cs = match (waves, &compute_root) {
-            (Some(hlsl), Some(root)) => Some(self.waves(hlsl, root, wait, waiting)),
+            (Some(_), Some(root)) => {
+                let text = waves_text
+                    .as_deref()
+                    .expect("a text for each id of the key");
+                Some(self.waves(text, root, wait, waiting))
+            }
             _ => None,
         };
         let Some(vs) = vs else {
@@ -1815,10 +1914,10 @@ impl DrawPipelines {
             (geometry.as_ref(), GEOMETRY_PROFILE),
             (pixel.as_ref(), PIXEL_PROFILE),
         ];
-        if entries
-            .into_iter()
-            .any(|(hlsl, profile)| hlsl.is_some_and(|hlsl| goes_to_dxc(hlsl, profile)))
-        {
+        if entries.into_iter().any(|(id, profile)| {
+            id.and_then(|&id| self.compiled.get(&(id, profile)))
+                .is_some_and(|&(_, dxc)| dxc)
+        }) {
             eprintln!(
                 "[graphics] host pipeline {}: making it from entries DXC compiled",
                 self.pipelines.len()
@@ -1837,8 +1936,12 @@ impl DrawPipelines {
         let graphics = creating.elapsed();
         self.calling_creates.add(graphics);
         let bytes = [Some(&vs), gs.as_ref(), ps.as_ref()].map(|code| code.map_or(0, Vec::len));
-        let made =
-            made.map_err(|e| format!("{e}; {}", refusal_facts(key, &targets, bytes, graphics)))?;
+        let made = made.map_err(|e| {
+            format!(
+                "{e}; {}",
+                refusal_facts(texts, state, &targets, bytes, graphics)
+            )
+        })?;
         let n = self.pipelines.len();
         let driver = started.elapsed() - compiled;
         self.draw_driver.add(driver);
@@ -1849,8 +1952,8 @@ impl DrawPipelines {
         eprintln!(
             "[graphics] host pipeline {n}: compiled in {} ms ({} + {} chars), made in {} ms, {asked}",
             compiled.as_millis(),
-            vertex.len(),
-            pixel.as_ref().map_or(0, String::len),
+            vertex_text.as_ref().map_or(0, |t| t.len()),
+            pixel_text.as_ref().map_or(0, |t| t.len()),
             graphics.as_millis()
         );
         self.pipelines.push((made, cs));
@@ -1859,29 +1962,41 @@ impl DrawPipelines {
         Ok(Some(n))
     }
 
-    /// `hlsl` compiled for `profile`: compiled now if it is new and `wait`,
-    /// else started on a worker; None while it compiles aside and not
-    /// `wait`, with whether its job is over added to `waiting`.
+    /// The text of `source` compiled for `profile`: compiled now if it is
+    /// new and `wait`, else started on a worker, which shares the text;
+    /// None while it compiles aside and not `wait`, with whether its job is
+    /// over added to `waiting`. Kept by the text's id, so the map holds no
+    /// text.
     fn code(
         &mut self,
-        hlsl: &str,
+        source: Source<'_>,
         profile: &'static str,
         wait: bool,
         waiting: &mut Vec<JobOver>,
     ) -> Option<Code> {
-        let key = (hlsl.to_string(), profile);
-        let compile = self.compiled.entry(key).or_insert_with(|| {
-            self.key_bytes.compiled += hlsl.len();
-            match wait {
-                true => Compile::Done(compiled(hlsl, profile, None)),
-                false => {
-                    let (done, over, urgent) =
-                        aside(hlsl.into(), profile, Class::Draw, |code, _| code);
-                    Compile::Aside(done, over, urgent)
-                }
-            }
-        });
-        compile.answer(wait, waiting, || compiled(hlsl, profile, None))
+        let (compile, _) = self
+            .compiled
+            .entry((source.id(), profile))
+            .or_insert_with(|| {
+                let made = match wait {
+                    true => source.read(|hlsl| {
+                        let dxc = goes_to_dxc(hlsl, profile);
+                        (Compile::Done(compiled(hlsl, profile, None)), dxc)
+                    }),
+                    false => source.shared().map(|hlsl| {
+                        let dxc = goes_to_dxc(&hlsl, profile);
+                        let (done, over, urgent) =
+                            aside(hlsl, profile, Class::Draw, |code, _| code);
+                        (Compile::Aside(done, over, urgent), dxc)
+                    }),
+                };
+                made.unwrap_or_else(|| (Compile::Done(Err(TEXT_DROPPED.into())), false))
+            });
+        compile.answer(wait, waiting, || {
+            source
+                .read(|hlsl| compiled(hlsl, profile, None))
+                .unwrap_or_else(|| Err(TEXT_DROPPED.into()))
+        })
     }
 
     /// The compute state of a mesh pipeline's waves entry `hlsl` over
@@ -1896,39 +2011,39 @@ impl DrawPipelines {
     /// description may share the text, and the worker's time is spent.
     fn waves(
         &mut self,
-        hlsl: &str,
+        text: &ShaderText,
         root: &ID3D12RootSignature,
         wait: bool,
         waiting: &mut Vec<JobOver>,
     ) -> Option<ComputeState> {
         let mut took = None;
         let device = &self.device;
-        let text = (shape_table_entries(hlsl), hlsl.len());
-        let mut in_line = || {
-            let code = compiled(hlsl, PROFILE, None);
+        let mut in_line = |hlsl: Option<Arc<str>>| {
+            let hlsl = hlsl.ok_or_else(|| TEXT_DROPPED.to_string())?;
+            let facts = (shape_table_entries(&hlsl), hlsl.len());
+            let code = compiled(&hlsl, PROFILE, None);
             let created = code.is_ok();
             let creating = Instant::now();
-            let state = waves_state(device, root, code, text, None);
+            let state = waves_state(device, root, code, facts, None);
             took = created.then(|| creating.elapsed());
             state
         };
-        if !self.waves.contains_key(hlsl) {
-            self.key_bytes.compiled += hlsl.len();
-            let compile = match wait {
-                true => Compile::Done(in_line()),
-                false => {
+        let compile = self
+            .waves
+            .entry(text.id())
+            .or_insert_with(|| match (wait, text.text()) {
+                (false, Some(hlsl)) => {
+                    let facts = (shape_table_entries(&hlsl), hlsl.len());
                     let (device, root) = (device.clone(), root.clone());
                     let state = move |code, worker: &Worker| {
-                        waves_state(&device, &root, code, text, Some(worker))
+                        waves_state(&device, &root, code, facts, Some(worker))
                     };
-                    let (done, over, urgent) = aside(hlsl.into(), PROFILE, Class::Draw, state);
+                    let (done, over, urgent) = aside(hlsl, PROFILE, Class::Draw, state);
                     Compile::Aside(done, over, urgent)
                 }
-            };
-            self.waves.insert(hlsl.to_string(), compile);
-        }
-        let compile = self.waves.get_mut(hlsl).expect("inserted above");
-        let state = compile.answer(wait, waiting, &mut in_line);
+                (_, hlsl) => Compile::Done(in_line(hlsl)),
+            });
+        let state = compile.answer(wait, waiting, || in_line(text.text()));
         if let Some(took) = took {
             self.calling_creates.add(took);
         }
@@ -2063,22 +2178,26 @@ fn compute_pipeline_of(
 /// matches the stages register for register), and the create's time
 /// `took`. Made only for a refusal.
 fn refusal_facts(
-    key: &PipelineKey,
+    texts: &Texts,
+    state: &Carried,
     targets: &Targets,
     bytes: [usize; 3],
     took: Duration,
 ) -> String {
-    let (vertex, geometry, pixel, _, _, state, _) = key;
+    let [vertex, geometry, pixel, _] = texts;
     let [vs, gs, ps] = bytes;
-    let vertex_out = declared_parameters(vertex, "Vertex");
-    let pixel_in = pixel
-        .as_deref()
-        .map(|pixel| declared_parameters(pixel, "Linked"));
-    let geometry = geometry.as_deref().map_or(String::new(), |geometry| {
+    // A text another pipeline's compile released reads as no parameters.
+    let declared = |text: &Arc<ShaderText>, name| {
+        text.text()
+            .map_or(Vec::new(), |text| declared_parameters(&text, name))
+    };
+    let vertex_out = vertex.as_ref().map(|v| declared(v, "Vertex"));
+    let pixel_in = pixel.as_ref().map(|pixel| declared(pixel, "Linked"));
+    let geometry = geometry.as_ref().map_or(String::new(), |geometry| {
         format!(
             ", geometry Vertex {:?} Linked {:?}",
-            declared_parameters(geometry, "Vertex"),
-            declared_parameters(geometry, "Linked")
+            declared(geometry, "Vertex"),
+            declared(geometry, "Linked")
         )
     });
     format!(
@@ -2088,17 +2207,21 @@ fn refusal_facts(
     )
 }
 
-/// What `p` makes a pipeline from.
-fn key(p: &DrawPipeline<'_>) -> PipelineKey {
-    (
-        p.vertex.to_string(),
-        p.geometry.map(str::to_string),
-        p.pixel.map(str::to_string),
+/// What `p` makes a pipeline from, and its texts: each hashed the first
+/// time any pipeline asks for it, where the host copied it before.
+fn key(p: &DrawPipeline<'_>) -> (PipelineKey, Texts) {
+    let waves = p.mesh.map(|mesh| mesh.waves);
+    let key = (
+        p.vertex.id(),
+        p.geometry.map(|g| g.id()),
+        p.pixel.map(|p| p.id()),
         p.targets.to_vec(),
         [p.depth, p.topology, p.samples],
         *p.state,
-        p.mesh.map(|mesh| mesh.waves.to_string()),
-    )
+        waves.map(|w| w.id()),
+    );
+    let texts = [Some(p.vertex), p.geometry, p.pixel, waves].map(|t| t.map(Arc::clone));
+    (key, texts)
 }
 
 /// `hlsl` compiled for `profile` now, dumped and logged: by DXC for its

@@ -145,6 +145,7 @@ dependencies = [
  "anaconda-pipeline",
  "anaconda-texture",
  "anaconda-wave",
+ "sha2",
 ]
 
 [[package]]

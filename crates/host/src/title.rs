@@ -269,11 +269,11 @@ fn memory_line(frame: Option<u64>, host: Option<HostCounters>) -> MemoryLine {
         let keys = host.key_bytes;
         holders.extend([
             (
-                "host text compiling",
+                "host compute text compiling",
                 keys.map_or(Holder::Busy, |k| bytes(k.compiled)),
             ),
             (
-                "host text aside",
+                "host keys aside",
                 keys.map_or(Holder::Busy, |k| bytes(k.aside)),
             ),
             ("host text queued", bytes(host.compile.queued_text_bytes)),
@@ -374,13 +374,14 @@ mod tests {
                 && line.contains(", committed waiting to free ")
                 && line.contains(", draw text ")
                 && line.contains(", compute entries left ")
-                && !line.contains("host text"),
+                && !line.contains("host text")
+                && !line.contains("host keys"),
             "{line}"
         );
         let line = memory_line(None, Some(HostCounters::default())).to_string();
         assert!(
             line.starts_with("[measure] memory: end, ")
-                && line.contains(", host text compiling busy, host text aside busy, ")
+                && line.contains(", host compute text compiling busy, host keys aside busy, ")
                 && line.ends_with(", host text queued 0 KiB"),
             "{line}"
         );

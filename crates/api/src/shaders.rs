@@ -35,7 +35,7 @@ use anaconda_memory::list as recorded;
 use anaconda_memory::list::resolve::{FetchFacts, FetchInput};
 use anaconda_memory::list::table::SLOTS_READ_MOST;
 use anaconda_memory::list::{MeshGap, PlanChanged};
-use anaconda_memory::{ComputeProgram, Descriptions, DrawPipeline, MeshPipeline};
+use anaconda_memory::{ComputeProgram, Descriptions, DrawPipeline, MeshPipeline, ShaderText};
 use anaconda_native::with_run;
 use anaconda_pipeline::launch::{
     combined, Launch, LaunchRefusal, SlotMask, SlotsNamed, WriteSlots,
@@ -56,7 +56,6 @@ use anaconda_shader::input::{
 use anaconda_shader::{rectangle, triangle, ColourFormat, DrawError, GeometryStop};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// Where the console's compute pipeline description keeps its shader's
@@ -707,11 +706,41 @@ struct State {
 /// launch SGPRs (`anaconda_pipeline::launch::combined`), or why it cannot:
 /// worked out once for every description that shares them. Each entry is
 /// shared with every pair of the same half ([`VERTICES`], [`PIXELS`]).
-type Entries = (
-    Arc<DrawEntry>,
-    Option<Arc<DrawEntry>>,
-    Result<Launch, LaunchRefusal>,
-);
+type Entries = (Arc<Held>, Option<Arc<Held>>, Result<Launch, LaunchRefusal>);
+
+/// A draw entry as api keeps it: its HLSL, and a mesh entry's waves HLSL,
+/// apart, each held once and shared with the host, which drops it once it
+/// is compiled (docs/shader-draw-form.md §12.4 step 66). Read as the
+/// entry for everything else.
+#[derive(Debug)]
+struct Held {
+    /// The entry, its texts moved out.
+    entry: DrawEntry,
+    /// Its HLSL.
+    text: Arc<ShaderText>,
+    /// A mesh entry's waves HLSL.
+    waves: Option<Arc<ShaderText>>,
+}
+
+impl Held {
+    /// `entry` held, its texts moved out of it.
+    fn new(mut entry: DrawEntry) -> Arc<Held> {
+        let text = Arc::new(ShaderText::new(std::mem::take(&mut entry.hlsl)));
+        let waves = entry
+            .mesh
+            .as_mut()
+            .map(|mesh| Arc::new(ShaderText::new(std::mem::take(&mut mesh.waves_hlsl))));
+        Arc::new(Held { entry, text, waves })
+    }
+}
+
+impl std::ops::Deref for Held {
+    type Target = DrawEntry;
+
+    fn deref(&self) -> &DrawEntry {
+        &self.entry
+    }
+}
 /// A graphics pipeline's vertex code (or a mesh pipeline's primitive
 /// code), pixel code if any, target formats (none with no pixel code: its
 /// entries are shared by every state), and whether it is a mesh pipeline.
@@ -814,7 +843,7 @@ static DRAWS: Mutex<Draws> = Mutex::new(Draws {
 
 /// A draw entry, shared by every pair that has its half, or why it is not
 /// made.
-type Half = Result<Arc<DrawEntry>, String>;
+type Half = Result<Arc<Held>, String>;
 
 /// A vertex half as [`vertex_entry`] makes it, and what it hands on to the
 /// pixel.
@@ -913,7 +942,10 @@ fn of_draw(
         };
         number = Some((described, plan_changed));
         let fetch = fetch_facts(entries.0.fetch.as_ref());
-        let line = entries_line(Ok(&entries.0), entries.1.as_deref().map(Ok));
+        let line = entries_line(
+            Ok(&entries.0.entry),
+            entries.1.as_ref().map(|p| Ok(&p.entry)),
+        );
         let geometry =
             geometry(&entries, state).map_err(|e| format!("{line}, geometry not made: {e}"))?;
         let line = match (&geometry, state.topology) {
@@ -939,13 +971,8 @@ fn of_draw(
             .as_ref()
             .map_err(|e| format!("{line}; state not carried: {e}"))?;
         let line = format!("{line}; {}", carried_said(carried));
-        let wanted = draw_pipeline(
-            &entries,
-            geometry.as_deref(),
-            state,
-            carried,
-            fetch.as_ref(),
-        );
+        let geometry = geometry.map(|g| Arc::new(ShaderText::new(g)));
+        let wanted = draw_pipeline(&entries, geometry.as_ref(), state, carried, fetch.as_ref());
         match with_run(|r| r.gpu()?.draw_pipeline(&wanted)).flatten() {
             Some(Ok(n)) => Ok(format!("{line}; host pipeline {n}")),
             Some(Err(e)) => Err(format!("{line}; host pipeline not made: {e}")),
@@ -1081,7 +1108,7 @@ fn geometry(entries: &Entries, state: &State) -> Result<Option<String>, DrawErro
 
 /// The entries of `vertex` and `pixel`, if any, with how a draw of them
 /// fills their launch SGPRs.
-fn entries(vertex: Arc<DrawEntry>, pixel: Option<Arc<DrawEntry>>) -> Entries {
+fn entries(vertex: Arc<Held>, pixel: Option<Arc<Held>>) -> Entries {
     let launch = combined(&vertex.user_sgprs, pixel.as_ref().map(|p| &p.user_sgprs));
     (vertex, pixel, launch)
 }
@@ -1127,7 +1154,7 @@ fn carried_said(carried: &Carried) -> String {
 /// carries as `carried`, and whose vertex entry's plan reads `fetch`.
 fn draw_pipeline<'a>(
     entries: &'a Entries,
-    geometry: Option<&'a str>,
+    geometry: Option<&'a Arc<ShaderText>>,
     state: &'a State,
     carried: &'a Carried,
     fetch: Option<&'a FetchFacts>,
@@ -1139,9 +1166,9 @@ fn draw_pipeline<'a>(
         0
     };
     DrawPipeline {
-        vertex: &vertex.hlsl,
+        vertex: &vertex.text,
         geometry,
-        pixel: pixel.as_ref().map(|p| p.hlsl.as_str()),
+        pixel: pixel.as_ref().map(|p| &p.text),
         targets: &state.targets,
         depth: state.depth,
         topology: host_topology(state.topology),
@@ -1160,10 +1187,14 @@ fn draw_pipeline<'a>(
         fetch,
         interpolates: pixel.as_ref().is_some_and(|p| p.setup.is_some()),
         image: pixel.as_ref().and_then(|p| p.image),
-        mesh: vertex.mesh.as_ref().map(|mesh| MeshPipeline {
-            waves: &mesh.waves_hlsl,
-            wave_dwords: mesh.wave_dwords,
-        }),
+        mesh: vertex
+            .mesh
+            .as_ref()
+            .zip(vertex.waves.as_ref())
+            .map(|(mesh, waves)| MeshPipeline {
+                waves,
+                wave_dwords: mesh.wave_dwords,
+            }),
     }
 }
 
@@ -1198,9 +1229,10 @@ impl Descriptions for Described {
         }
         let carried = unwritten_masked(carried, &unwritten);
         let geometry = geometry(&entries, &state).map_err(|e| format!("geometry not made: {e}"))?;
+        let geometry = geometry.map(|g| Arc::new(ShaderText::new(g)));
         make(&draw_pipeline(
             &entries,
-            geometry.as_deref(),
+            geometry.as_ref(),
             &state,
             &carried,
             fetch.as_ref(),
@@ -1373,7 +1405,7 @@ fn lowered_entries(
         first_seen_unlocked(&MESHES, vertex.to_vec(), |code| {
             lowered.0 = true;
             let (entry, handed_on) = mesh_entry(code, step_limits());
-            ((entry.map(counted), handed_on), Vec::new())
+            ((entry.map(Held::new), handed_on), Vec::new())
         })
     } else {
         let key = (vertex.to_vec(), layout.map(|(n, _)| *n));
@@ -1381,7 +1413,7 @@ fn lowered_entries(
             lowered.0 = true;
             let (entry, handed_on) =
                 vertex_entry(code, layout.map(|(_, layout)| layout), step_limits());
-            ((entry.map(counted), handed_on), Vec::new())
+            ((entry.map(Held::new), handed_on), Vec::new())
         })
     };
     let pixel = pixel.map(|pixel| {
@@ -1390,7 +1422,7 @@ fn lowered_entries(
             first_seen_unlocked(&PIXELS, key, |(code, formats, integer, handed_on)| {
                 lowered.1 = true;
                 let entry = pixel_entry(code, formats, *integer, handed_on.clone(), step_limits());
-                (entry.map(counted), Vec::new())
+                (entry.map(Held::new), Vec::new())
             });
         pixel
     });
@@ -1398,32 +1430,17 @@ fn lowered_entries(
         (Ok(vertex), None) => Ok(Arc::new(entries(vertex, None))),
         (Ok(vertex), Some(Ok(pixel))) => Ok(Arc::new(entries(vertex, Some(pixel)))),
         (vertex, pixel) => Err(entries_line(
-            vertex.as_deref(),
-            pixel.as_ref().map(|p| p.as_deref()),
+            vertex.as_ref().map(|v| &v.entry),
+            pixel.as_ref().map(|p| p.as_ref().map(|p| &p.entry)),
         )),
     };
     (made, lowered)
 }
 
-/// Bytes of HLSL the draw entry halves made so far hold, the mesh entries'
-/// waves text with them, for the `[measure] memory` line
-/// (docs/shader-draw-form.md §12.4 step 66). A process counter, as the
-/// halves are made on the title's job threads with no host state passed
-/// (coding rule 16).
-// shortcut: counts each half lowered, so two threads that lower the same
-// half at once count it twice; replaced by the shared text's own count.
-static DRAW_TEXT_BYTES: AtomicUsize = AtomicUsize::new(0);
-
-/// A half lowered, its text counted in [`DRAW_TEXT_BYTES`].
-fn counted(entry: DrawEntry) -> Arc<DrawEntry> {
-    let waves = entry.mesh.as_ref().map_or(0, |m| m.waves_hlsl.capacity());
-    DRAW_TEXT_BYTES.fetch_add(entry.hlsl.capacity() + waves, Ordering::Relaxed);
-    Arc::new(entry)
-}
-
-/// Bytes of HLSL the draw entry halves made so far hold.
+/// Bytes of HLSL the draw entries made so far hold until the host has
+/// compiled them, for the `[measure] memory` line (§12.4 step 66).
 pub fn draw_text_bytes() -> usize {
-    DRAW_TEXT_BYTES.load(Ordering::Relaxed)
+    anaconda_memory::shader_text_bytes()
 }
 
 /// The line on the draw entry halves lowered and shared so far, once every
@@ -1873,6 +1890,11 @@ pub(crate) fn of_compute(description: &[u8]) -> (String, Option<ComputeForm>) {
 pub(crate) mod tests {
     use super::*;
 
+    /// A held text's content, for a test to compare.
+    fn text_of(text: &ShaderText) -> String {
+        text.text().expect("not released").to_string()
+    }
+
     /// An unwritten target's writes are masked, its blend made its own
     /// first; the others keep theirs.
     #[test]
@@ -2204,8 +2226,8 @@ pub(crate) mod tests {
             .entry((code.to_vec(), Some(code.to_vec()), vec![FLOAT4], false))
             .or_insert_with(|| {
                 Ok(Arc::new(entries(
-                    Arc::new(entry.clone()),
-                    Some(Arc::new(entry)),
+                    Held::new(entry.clone()),
+                    Some(Held::new(entry)),
                 )))
             });
         graphics_stream(code, FLOAT4, depth)
@@ -2344,7 +2366,7 @@ pub(crate) mod tests {
         draws
             .entries
             .entry((code.clone(), Some(code), vec![FLOAT4], true))
-            .or_insert_with(|| Ok(Arc::new(entries(Arc::new(mesh), Some(Arc::new(pixel))))));
+            .or_insert_with(|| Ok(Arc::new(entries(Held::new(mesh), Some(Held::new(pixel))))));
         as_mesh(graphics_stream(&MESH_CODE, FLOAT4, 0))
     }
 
@@ -2370,8 +2392,8 @@ pub(crate) mod tests {
         // assembly and pixel entries.
         let mut made = None;
         let n = Described.make(bound.description, &mut |p| {
-            let mesh = p.mesh.map(|m| (m.waves.to_string(), m.wave_dwords));
-            made = Some((p.vertex.to_string(), p.pixel.map(str::to_string), mesh));
+            let mesh = p.mesh.map(|m| (text_of(m.waves), m.wave_dwords));
+            made = Some((text_of(p.vertex), p.pixel.map(|p| text_of(p)), mesh));
             Ok(5)
         });
         assert_eq!(n, Ok(5));
@@ -2421,7 +2443,7 @@ pub(crate) mod tests {
         draws
             .entries
             .entry((code.to_vec(), None, Vec::new(), mesh))
-            .or_insert_with(|| Ok(Arc::new(entries(Arc::new(entry), None))));
+            .or_insert_with(|| Ok(Arc::new(entries(Held::new(entry), None))));
         drop(draws);
         let tag = if mesh {
             PRIMITIVE_SHADER
@@ -2455,7 +2477,7 @@ pub(crate) mod tests {
                 .map(|t| t.write_mask)
                 .collect();
             handed = Some((
-                p.pixel.map(str::to_string),
+                p.pixel.map(|p| text_of(p)),
                 p.stop_slots[1],
                 p.mesh.is_some(),
                 p.launch.unwrap().prim_mask_sgpr,
@@ -2590,10 +2612,10 @@ pub(crate) mod tests {
             diff20: Vec::new(),
         };
         let interpolating = entries(
-            Arc::new(entry(None)),
-            Some(Arc::new(entry(Some(setup.clone())))),
+            Held::new(entry(None)),
+            Some(Held::new(entry(Some(setup.clone())))),
         );
-        let flat = entries(Arc::new(entry(None)), Some(Arc::new(entry(None))));
+        let flat = entries(Held::new(entry(None)), Some(Held::new(entry(None))));
         let state = |topology| State {
             targets: Vec::new(),
             depth: 0,
@@ -2619,7 +2641,7 @@ pub(crate) mod tests {
         assert_eq!(geometry(&flat, &lines), Ok(None));
         // With no pixel entry: a rectangle list still gets its geometry
         // entry, with no setup; a triangle list none.
-        let depth_only = entries(Arc::new(entry(None)), None);
+        let depth_only = entries(Held::new(entry(None)), None);
         assert_eq!(
             geometry(&depth_only, &state(TOPOLOGY_RECTANGLE)),
             Ok(Some(rectangle(&[HANDED_ON], None)))
@@ -2629,9 +2651,10 @@ pub(crate) mod tests {
         // stop slots.
         let carried = anaconda_pipeline::OPAQUE;
         let geometry = geometry(&interpolating, &triangles).unwrap();
+        let geometry = geometry.map(|g| Arc::new(ShaderText::new(g)));
         let pipeline = draw_pipeline(
             &interpolating,
-            geometry.as_deref(),
+            geometry.as_ref(),
             &triangles,
             &carried,
             None,
@@ -2649,7 +2672,7 @@ pub(crate) mod tests {
         };
         let mut sampling = entry(None);
         sampling.image = Some(site);
-        let sampling = entries(Arc::new(entry(None)), Some(Arc::new(sampling)));
+        let sampling = entries(Held::new(entry(None)), Some(Held::new(sampling)));
         let pipeline = draw_pipeline(&sampling, None, &triangles, &carried, None);
         assert_eq!(pipeline.image, Some(site));
     }
@@ -2677,7 +2700,7 @@ pub(crate) mod tests {
         );
         let mut seen = Vec::new();
         let mut make = |p: &DrawPipeline<'_>| {
-            seen.push((p.geometry.map(str::to_string), p.topology, p.stop_slots));
+            seen.push((p.geometry.map(|g| text_of(g)), p.topology, p.stop_slots));
             Ok(0)
         };
         assert_eq!(Described.make(rectangles.description, &mut make), Ok(0));
@@ -2694,7 +2717,7 @@ pub(crate) mod tests {
         assert_ne!(triangles.description, rectangles.description);
         seen.clear();
         let mut make = |p: &DrawPipeline<'_>| {
-            seen.push((p.geometry.map(str::to_string), p.topology, p.stop_slots));
+            seen.push((p.geometry.map(|g| text_of(g)), p.topology, p.stop_slots));
             assert_eq!(p.launch, Err(LaunchRefusal::NotRead));
             Ok(0)
         };
@@ -2808,7 +2831,7 @@ pub(crate) mod tests {
         let carried = bound(stream).expect("entries made");
         let mut seen = Vec::new();
         let mut make = |p: &DrawPipeline<'_>| {
-            seen.push((p.vertex.to_string(), p.targets.to_vec(), p.depth));
+            seen.push((text_of(p.vertex), p.targets.to_vec(), p.depth));
             assert_eq!(p.state.rasterizer.cull_mode, NONE);
             Ok(MADE)
         };
@@ -3206,6 +3229,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_held_entry_keeps_its_texts_apart_and_shares_them() {
+        let entry = DrawEntry {
+            hlsl: "vertex text".to_string(),
+            stops: Vec::new(),
+            stop_names: Vec::new(),
+            handed_on: Vec::new(),
+            user_sgprs: Err(LaunchRefusal::NotRead),
+            inputs: Ok(None),
+            setup: None,
+            fetch: None,
+            image: None,
+            unwritten: Vec::new(),
+            mesh: Some(anaconda_shader::container::MeshEntry {
+                waves_hlsl: "waves text".to_string(),
+                wave_dwords: 4,
+            }),
+        };
+        let held = Held::new(entry);
+        assert!(held.hlsl.is_empty() && held.mesh.as_ref().unwrap().waves_hlsl.is_empty());
+        assert_eq!(text_of(&held.text), "vertex text");
+        assert_eq!(text_of(held.waves.as_ref().unwrap()), "waves text");
+        // Two descriptions of the same half hand the host the same text.
+        let entries = entries(Arc::clone(&held), None);
+        let carried = anaconda_pipeline::OPAQUE;
+        let state = State {
+            targets: Vec::new(),
+            depth: 0,
+            topology: 0,
+            samples: 1,
+            carried: Ok(carried),
+        };
+        let a = draw_pipeline(&entries, None, &state, &carried, None);
+        let b = draw_pipeline(&entries, None, &state, &carried, None);
+        assert!(Arc::ptr_eq(a.vertex, b.vertex) && Arc::ptr_eq(a.vertex, &held.text));
+        assert!(Arc::ptr_eq(
+            a.mesh.unwrap().waves,
+            held.waves.as_ref().unwrap()
+        ));
+    }
+
+    #[test]
     fn code_seen_with_a_second_layout_is_counted() {
         let entry = DrawEntry {
             hlsl: String::new(),
@@ -3229,7 +3293,7 @@ pub(crate) mod tests {
             two_layouts: BTreeSet::new(),
             lowerings: Lowerings::NONE,
         };
-        let entry = Arc::new(entry);
+        let entry = Held::new(entry);
         let (a, b) = (
             Arc::new(entries(entry.clone(), Some(entry.clone()))),
             Arc::new(entries(entry.clone(), Some(entry))),

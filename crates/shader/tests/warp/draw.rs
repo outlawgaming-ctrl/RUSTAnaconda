@@ -202,6 +202,9 @@ fn draw_pipelines_are_made_once_for_each_description() {
     let described = |topology| shape_pipeline(&vertex, &pixel, topology);
     let triangles = described(D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
     assert_eq!(draws.make(&triangles), Ok(0));
+    // Its entries' texts are dropped once compiled (§12.4 step 66); a new
+    // pipeline of the same texts finds the entries by id.
+    assert!(triangles.vertex.text().is_none() && triangles.pixel.unwrap().text().is_none());
     assert_eq!(
         draws.make(&described(D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT)),
         Ok(1)
@@ -229,9 +232,9 @@ fn draw_pipelines_are_made_once_for_each_description() {
     assert_eq!(draws.make(&culled), Ok(3));
     assert_eq!(draws.make(&triangles), Ok(0));
     // A rectangle list's geometry entry makes another pipeline, made once.
-    let geometry = rectangle(&[0], None);
+    let geometry = super::shared(rectangle(&[0], None));
     let rectangles = DrawPipeline {
-        geometry: Some(&geometry),
+        geometry: Some(geometry),
         ..triangles
     };
     assert_eq!(draws.make(&rectangles), Ok(4));
@@ -239,7 +242,7 @@ fn draw_pipelines_are_made_once_for_each_description() {
     // An entry the compiler refuses is named: DXC's 6.0 profile by
     // default (§12.4 step 42), FXC's where DXC is not found.
     let broken = DrawPipeline {
-        pixel: Some("not hlsl"),
+        pixel: Some(super::shared("not hlsl")),
         ..triangles
     };
     let refused = draws.make(&broken).unwrap_err();
@@ -304,7 +307,7 @@ fn draw_pipelines_compiled_aside_refuse_draws_until_done() {
     draws.compile_aside();
     let triangles = shape_pipeline(&vertex, &pixel, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
     let broken = DrawPipeline {
-        pixel: Some("not hlsl"),
+        pixel: Some(super::shared("not hlsl")),
         ..triangles
     };
     let listed = Listed {
@@ -372,9 +375,9 @@ fn shape_pipeline<'a>(
 ) -> DrawPipeline<'a> {
     const FLOAT: [u32; 1] = [DXGI_FORMAT_R32G32B32A32_FLOAT.0 as u32];
     DrawPipeline {
-        vertex,
+        vertex: super::shared(vertex),
         geometry: None,
-        pixel: Some(pixel),
+        pixel: Some(super::shared(pixel)),
         targets: &FLOAT,
         depth: 0,
         topology: topology.0 as u32,
