@@ -6446,7 +6446,8 @@ compute, and drawn from what the waves exported.
     and placed buffers sit at 64 KiB heap offsets, so no placement fixes
     that): where the map is off the grain the heap is made again 64 KiB
     longer (`homes::padded`) and the title gets the first aligned address
-    in the mapping (`homes::home_in`). The held region then starts at the
+    in the mapping (`homes::home_in`); the heaps remember that the device
+    skews, so each later home is made padded at once. The held region then starts at the
     mapped pointer, the buffer's byte 0, so every GPU offset stays an
     address less the region's base; the title-facing home (the address
     and length returned, `homed`, `region`, the frees and their zeroing,

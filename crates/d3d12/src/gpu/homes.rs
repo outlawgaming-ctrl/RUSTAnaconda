@@ -64,13 +64,13 @@ unsafe fn cpu_bytes(home: &TitleMemory, offset: usize, len: usize) -> Vec<u8> {
 
 /// Whether the device's GPU upload heaps can be title homes, step by step:
 /// P1 a home is made, its buffer with unordered access, at a 64
-/// KiB-aligned address in the mapping, and the GPU reads it zeroed; P2 what the CPU writes is
-/// what a GPU copy reads, and what the GPU writes is what the CPU reads;
-/// P3 the same again after those lists ran; P4 the OS says every mapped
-/// page is committed and readable, as the host's guards ask; P5 an
-/// unbuffered overlapped `ReadFile` into the pointer, as the title's own
-/// file reads may be, gives the GPU the file's bytes. Why not, naming the
-/// step, when one fails. Run once before the title starts.
+/// KiB-aligned address in the mapping, and the GPU reads it zeroed; P2
+/// what the CPU writes is what a GPU copy reads, and what the GPU writes
+/// is what the CPU reads; P3 the same again after those lists ran; P4 the
+/// OS says every mapped page is committed and readable, as the host's
+/// guards ask; P5 an unbuffered overlapped `ReadFile` into the pointer, as
+/// the title's own file reads may be, gives the GPU the file's bytes. Why
+/// not, naming the step, when one fails. Run once before the title starts.
 pub fn probe(gpu: &GpuContext) -> Result<(), String> {
     if !gpu.gpu_upload_heaps() {
         return Err("the device makes no GPU upload heaps".into());

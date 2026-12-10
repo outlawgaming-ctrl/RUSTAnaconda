@@ -1,7 +1,8 @@
 //! Upload homes of title memory on WARP (docs/shader-draw-form.md §12.4
 //! step 67.6): the probe, a home made with no system RAM and answered in
 //! place by a use, the CPU's and the GPU's writes seen by the other, the
-//! frees, a budget and a cap too small, a draw's read with twins on, and
+//! frees, a budget and a cap too small, a cap too small for a home's
+//! padding where the device maps its heap off the 64 KiB grain, a draw's read with twins on, and
 //! homes not available. WARP may or may not make GPU upload heaps: a test
 //! that needs them checks the fallback without them, prints one
 //! `skipped:` line and passes. WARP is an integrated adapter, where the
@@ -111,10 +112,15 @@ fn h2_a_home_is_aligned_zeroed_rounded_and_used_in_place() {
     // byte 0 of its buffer: each use is offset from there.
     let (buffer, offset) = heaps.use_at(at).unwrap().unwrap();
     assert_eq!(heaps.use_at(at + 5).unwrap().unwrap().1, offset + 5);
-    // A heap padded for that holds one block more of card memory, counted.
-    let padding = if offset == 0 { 0 } else { HOME_ALIGNMENT };
+    // A heap padded for that holds one block more of card memory, counted;
+    // its home may still land at byte 0 when the padded map is aligned.
     let homes = heaps.counters().unwrap().homes.unwrap();
-    assert_eq!(homes.home_bytes, 2 * HOME_ALIGNMENT + padding);
+    let padded = 3 * HOME_ALIGNMENT;
+    assert!([2 * HOME_ALIGNMENT, padded].contains(&homes.home_bytes));
+    assert!(
+        offset == 0 || homes.home_bytes == padded,
+        "off byte 0: padded"
+    );
     assert_eq!(heaps.opened(), 0, "a home is not title RAM opened");
     assert_eq!(TITLE_HEAPS_OPENED.holder(), opened_before);
     let seen = read_back(&gpu, &buffer, offset, ASKED as usize).unwrap();
@@ -195,6 +201,48 @@ fn h5_a_budget_or_cap_too_small_spills_and_holds_nothing() {
             homes.kept[HomeKept::Spilled as usize],
             (1, 2 * HOME_ALIGNMENT)
         );
+    }
+}
+
+#[test]
+fn h5b_a_cap_that_holds_the_home_but_not_its_padding_spills() {
+    let (_turn, gpu) = require_gpu!(warp());
+    if !upload_heaps(&gpu, "h5b") {
+        return;
+    }
+    let rounded = 2 * HOME_ALIGNMENT;
+    let capped = heaps(&gpu, ROOMY_BUDGET).with_twin_cap(rounded);
+    let homes = || capped.counters().unwrap().homes.unwrap();
+    match capped.allocate(ASKED) {
+        // Mapped on the grain: the home is its buffer's byte 0, unpadded.
+        Some(Ok(at)) => {
+            assert_eq!(capped.use_at(at).unwrap().unwrap().1, 0);
+            assert_eq!((homes().homes, homes().home_bytes), (1, rounded));
+            assert!(capped.release(at, 0, &mut || false));
+            eprintln!("skipped: h5b: the device maps upload heaps on the grain");
+        }
+        // Off the grain: the padded heap is past the cap, so it is dropped.
+        Some(Err(HomeKept::Spilled)) => {
+            assert_eq!((homes().homes, homes().home_bytes), (0, 0));
+            assert_eq!(homes().kept[HomeKept::Spilled as usize], (1, rounded));
+            assert_eq!(capped.opened(), 0);
+            // Once a map skewed, each home is made padded at once.
+            let roomy = heaps(&gpu, ROOMY_BUDGET);
+            let homes = [home(&roomy), home(&roomy)];
+            for at in homes {
+                assert_eq!(at % HOME_ALIGNMENT, 0);
+                assert_eq!(roomy.region(at), Some((at, rounded)));
+            }
+            let seen = roomy.counters().unwrap().homes.unwrap();
+            assert_eq!(
+                (seen.homes, seen.home_bytes),
+                (2, 2 * (rounded + HOME_ALIGNMENT))
+            );
+            for at in homes {
+                assert!(roomy.release(at, 0, &mut || false));
+            }
+        }
+        other => panic!("neither a home nor spilled: {other:?}"),
     }
 }
 

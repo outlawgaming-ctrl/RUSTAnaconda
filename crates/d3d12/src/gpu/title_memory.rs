@@ -210,11 +210,19 @@ impl TitleMemory {
     /// aligned address in it, so [`Self::size`] is the card bytes held.
     /// Refused when a heap, its buffer or its map is.
     pub fn upload(device: &ID3D12Device, len: u64) -> Result<TitleMemory, String> {
-        let exact = TitleMemory::upload_heap(device, len)?;
-        if exact.mapped.is_some_and(|m| aligned(m.at)) {
-            return Ok(exact);
+        TitleMemory::upload_on(device, len, false)
+    }
+
+    /// [`Self::upload`], made [`padded`] at once when `skews`: the device
+    /// already mapped an upload heap off the grain, so an exact heap would
+    /// most likely be made, mapped and dropped for nothing.
+    fn upload_on(device: &ID3D12Device, len: u64, skews: bool) -> Result<TitleMemory, String> {
+        if !skews {
+            let exact = TitleMemory::upload_heap(device, len)?;
+            if exact.mapped.is_some_and(|m| aligned(m.at)) {
+                return Ok(exact);
+            }
         }
-        drop(exact);
         let padded_len =
             padded(len).ok_or_else(|| format!("a {len:#x}-byte upload home cannot be padded"))?;
         let memory = TitleMemory::upload_heap(device, padded_len)?;
@@ -398,6 +406,9 @@ struct Homes {
     /// Held while a home is judged and made, so two title threads never
     /// both fit the last of the budget.
     making: Mutex<()>,
+    /// Whether the device has mapped a home's heap off the 64 KiB grain:
+    /// each later home is made padded at once, one heap, not two.
+    skews: AtomicBool,
 }
 
 /// What the heaps keep for the card-memory twins beyond each region's
@@ -1033,6 +1044,7 @@ impl TitleHeaps {
             adapter,
             budget: None,
             making: Mutex::new(()),
+            skews: AtomicBool::new(false),
         });
         self
     }
@@ -1082,19 +1094,26 @@ impl TitleHeaps {
                 return Err(HomeKept::Spilled);
             }
             let started = Instant::now();
-            let memory = TitleMemory::upload(&self.device, len).map_err(|why| {
+            let skews = homes.skews.load(Ordering::Relaxed);
+            let memory = TitleMemory::upload_on(&self.device, len, skews).map_err(|why| {
                 eprintln!("[graphics] upload homes: {why}; the commit stays in system RAM");
                 HomeKept::Spilled
             })?;
             // A heap padded for a map off the grain holds more card memory
             // than the home: judged and counted as it is.
             let card = memory.size();
+            if card > len {
+                homes.skews.store(true, Ordering::Relaxed);
+            }
             if card > len && !fitted(card) {
                 return Err(HomeKept::Spilled);
             }
             // The region starts at the buffer's byte 0, so a GPU offset is
             // an address less its base, as for title RAM; the title sees
             // the home, which ends where the region does.
+            // shortcut: the bytes before the home are held but not homed, so
+            // a free there goes to the host and is refused; the title never
+            // holds them. Give them their own answer if a free there is seen.
             let base = memory.mapped().expect("an upload home is mapped");
             let home = memory.home().expect("an upload home is mapped");
             let region_len = home - base + len;

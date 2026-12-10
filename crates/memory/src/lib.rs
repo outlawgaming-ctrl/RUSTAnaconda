@@ -120,9 +120,11 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
         false
     }
 
-    /// The base and length of the committed region that holds `address`,
-    /// for the log; `None` when no commit holds it or this GPU tracks
-    /// none. Opens nothing.
+    /// The base and length of the allocation that holds `address`: for a
+    /// home ([`homed`](GpuMemory::homed)) the title's address and bytes,
+    /// which the title's own frees and lengths rely on; otherwise the
+    /// committed region's. `None` when no commit holds it or this GPU
+    /// tracks none. Opens nothing.
     fn region(&self, address: u64) -> Option<(u64, u64)> {
         let _ = address;
         None

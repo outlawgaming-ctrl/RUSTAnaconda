@@ -84,8 +84,9 @@ pub fn aligned(address: u64) -> bool {
 /// The bytes of a GPU upload heap that holds a home of `len` bytes
 /// wherever its map lands: one [`HOME_ALIGNMENT`] more, so an aligned
 /// address with `len` bytes after it lies inside any mapping
-/// ([`home_in`]); `None` on overflow. Asked only of a device whose map of
-/// a heap of `len` bytes was not aligned.
+/// ([`home_in`]); `None` on overflow. Asked only of a device that has
+/// mapped an upload heap off the grain; the heaps remember that, so each
+/// later home is one padded heap, not an exact one dropped first.
 pub fn padded(len: u64) -> Option<u64> {
     len.checked_add(HOME_ALIGNMENT)
 }
