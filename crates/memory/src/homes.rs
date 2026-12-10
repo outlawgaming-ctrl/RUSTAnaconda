@@ -81,6 +81,28 @@ pub fn aligned(address: u64) -> bool {
     address % HOME_ALIGNMENT == 0
 }
 
+/// The bytes of a GPU upload heap that holds a home of `len` bytes
+/// wherever its map lands: one [`HOME_ALIGNMENT`] more, so an aligned
+/// address with `len` bytes after it lies inside any mapping
+/// ([`home_in`]); `None` on overflow. Asked only of a device whose map of
+/// a heap of `len` bytes was not aligned.
+pub fn padded(len: u64) -> Option<u64> {
+    len.checked_add(HOME_ALIGNMENT)
+}
+
+/// The home of `len` bytes in the `mapped_len` bytes the CPU maps at
+/// `mapped`: the first aligned address there with `len` bytes after it
+/// still inside, or `None` when there is none. A home must be aligned as
+/// `VirtualAlloc` aligns an allocation, which the title may assume, but a
+/// device may map an upload heap at any page (WARP, a UMA device, maps
+/// 0x2000 past a 64 KiB boundary); the bytes before the home are the
+/// heap's, never the title's.
+pub fn home_in(mapped: u64, mapped_len: u64, len: u64) -> Option<u64> {
+    let home = mapped.checked_add(HOME_ALIGNMENT - 1)? & !(HOME_ALIGNMENT - 1);
+    let end = mapped.checked_add(mapped_len)?;
+    (home.checked_add(len)? <= end).then_some(home)
+}
+
 /// Why a wanted home was not made: the allocation keeps its system RAM
 /// home for its life.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -324,6 +346,35 @@ mod tests {
         assert!(aligned(5 * HOME_ALIGNMENT));
         assert!(!aligned(PAGE_BYTES));
         assert!(!aligned(HOME_ALIGNMENT + PAGE_BYTES));
+    }
+
+    #[test]
+    fn a_home_is_the_first_aligned_address_with_its_bytes_inside_the_map() {
+        const LEN: u64 = 2 * HOME_ALIGNMENT;
+        const MAPPED: u64 = 0x7_0000_0000;
+        // An aligned map is the home itself, with no padding wanted.
+        assert_eq!(home_in(MAPPED, LEN, LEN), Some(MAPPED));
+        // A map one page past a boundary: the next boundary, inside the
+        // padded heap, its bytes ending before the heap does.
+        let skewed = MAPPED + 2 * PAGE_BYTES;
+        let padded_len = padded(LEN).unwrap();
+        assert_eq!(
+            home_in(skewed, padded_len, LEN),
+            Some(MAPPED + HOME_ALIGNMENT)
+        );
+        assert_eq!(home_in(skewed, LEN, LEN), None, "unpadded, it does not fit");
+        // The worst skew still fits in the padded heap.
+        let worst = MAPPED + HOME_ALIGNMENT - PAGE_BYTES;
+        assert_eq!(
+            home_in(worst, padded_len, LEN),
+            Some(MAPPED + HOME_ALIGNMENT)
+        );
+        assert_eq!(
+            home_in(u64::MAX - PAGE_BYTES, padded_len, LEN),
+            None,
+            "overflow"
+        );
+        assert_eq!(padded(u64::MAX), None);
     }
 
     #[test]
