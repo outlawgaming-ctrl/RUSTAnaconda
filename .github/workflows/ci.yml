@@ -48,9 +48,6 @@ jobs:
       # dxil.dll in bin\<version>\x64: the DXC tests fail here instead of
       # passing by skipping (docs/shader-draw-form.md §12.4 step 30).
       ANACONDA_REQUIRE_DXC: "1"
-      # FXC and DXC output kept between jobs (crates/d3d12/src/shader_cache.rs):
-      # most of the job was compiling the same generated HLSL again.
-      ANACONDA_SHADER_CACHE_DIR: ${{ github.workspace }}\..\shader-cache
       # The Agility SDK is fetched below: the test that needs it fails here
       # instead of passing on the OS's own D3D12 (§12.4 step 67.0a).
       ANACONDA_REQUIRE_AGILITY_SDK: "1"
@@ -67,6 +64,11 @@ jobs:
         with:
           # The shards build the same thing and share one cache: one saves.
           save-if: ${{ matrix.shard == 1 }}
+      # FXC and DXC output kept between jobs (crates/d3d12/src/shader_cache.rs):
+      # most of the job was compiling the same generated HLSL again. Outside
+      # the checkout, by a path with no "..": actions/cache refused the old
+      # one, so nothing was ever saved.
+      - run: '"ANACONDA_SHADER_CACHE_DIR=${{ runner.temp }}\shader-cache" >> $env:GITHUB_ENV'
       # Restored from this shard's newest earlier job (else any shard's),
       # saved under this commit: a shard's tests stay its own (PARTITION),
       # so its cache holds what it compiles.
@@ -74,7 +76,7 @@ jobs:
       # GitHub drops caches past 10 GB, oldest first.
       - uses: actions/cache@v4
         with:
-          path: ${{ github.workspace }}\..\shader-cache
+          path: ${{ env.ANACONDA_SHADER_CACHE_DIR }}
           key: shader-cache-${{ matrix.shard }}-${{ github.sha }}
           restore-keys: |
             shader-cache-${{ matrix.shard }}-
