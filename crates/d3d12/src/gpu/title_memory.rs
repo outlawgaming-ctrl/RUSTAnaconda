@@ -31,6 +31,7 @@ use anaconda_memory::list::indirect::WrittenCounts;
 use anaconda_memory::list::replay::{refuse_all, Executed, Frame};
 use anaconda_memory::list::resolve::StopsRead;
 use anaconda_memory::list::Recording;
+use anaconda_memory::reads::{Issued, PendingReads, READS_MOST};
 use anaconda_memory::sections::{run_sections, Access};
 pub use anaconda_memory::twins::Use;
 use anaconda_memory::twins::{fits, within_cap, Bound, Kept, Twin, TwinCounts};
@@ -39,7 +40,7 @@ use anaconda_memory::{
     HostCounters, KeyBytes, PipelineCounts, Placement, ReleaseCounts, ReleaseQueue, Released,
     ResourceId, WaitCaller,
 };
-use anaconda_watch::WriteWatch;
+use anaconda_watch::{overlapped_done, WriteWatch};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::c_void;
 use std::fmt;
@@ -418,6 +419,9 @@ struct Twins {
     counts: Arc<TwinCounts>,
     /// The copy job's list and arrays, made at the first twin.
     copier: Arc<Mutex<Option<Copier>>>,
+    /// The title's file reads, which the copy job marks in the twins
+    /// (step 67.5b).
+    reads: Arc<PendingReads>,
     /// The regions whose watch read failed in a job.
     failed: Arc<Mutex<Vec<u64>>>,
     /// A card budget to use in place of the OS's, for tests.
@@ -491,7 +495,7 @@ pub(crate) struct HeldTwins {
     retired: Vec<MadeTwin>,
     /// Regions kept in RAM not yet reported, by [`Kept::ALL`].
     kept: [u64; Kept::ALL.len()],
-    /// The title opened a file overlapped or unbuffered: no twin is made
+    /// The title's file reads outgrew their tracking: no twin is made
     /// from then on ([`GpuMemory::reads_unseen`]).
     unseen_reads: bool,
 }
@@ -1020,6 +1024,7 @@ impl TitleHeaps {
         let counts = Arc::new(TwinCounts::default());
         self.held.lock().unwrap().twins = Some(HeldTwins::new(counts.clone()));
         self.twins = Some(Twins {
+            reads: Arc::new(PendingReads::new(counts.clone())),
             counts,
             copier: Arc::default(),
             failed: Arc::default(),
@@ -1197,8 +1202,8 @@ impl TitleHeaps {
 
     /// With the GPU settled: lets go of retired twins, retires those whose
     /// copy-in failed, and takes the regions newly wanted that are open,
-    /// once each, with their bytes. After the title opened a file
-    /// overlapped or unbuffered, each is kept in RAM instead.
+    /// once each, with their bytes. After the title's file reads outgrew
+    /// their tracking, each is kept in RAM instead.
     fn twins_wanted(&self, twins: &Twins) -> Vec<(u64, u64)> {
         let failed =
             std::mem::take(&mut *twins.failed.lock().unwrap_or_else(PoisonError::into_inner));
@@ -1243,6 +1248,9 @@ impl TitleHeaps {
         if wanted.is_empty() {
             return Vec::new();
         }
+        // Before the first watch: a read that ended earlier needs no
+        // listing, as each new twin is copied whole.
+        twins.reads.watch_from_now();
         let budget = match twins.budget {
             Some(bytes) => Some((bytes, 0)),
             None => replayer
@@ -1304,6 +1312,7 @@ impl TitleHeaps {
                 *copier = Some(Copier::new(
                     &gpu,
                     twins.counts.clone(),
+                    twins.reads.clone(),
                     twins.failed.clone(),
                 )?);
             }
@@ -1712,6 +1721,25 @@ impl GpuMemory for TitleHeaps {
         self.twins.is_some() && self.replay.is_some()
     }
 
+    fn read_issued(&self, at: u64, bytes: u64, overlapped: u64) -> Option<u64> {
+        // No twin is made without a replayer: nothing to list.
+        let twins = self.twins.as_ref().filter(|_| self.replay.is_some())?;
+        match twins.reads.issue(at, bytes, overlapped, overlapped_done) {
+            Issued::Tracked(id) => Some(id),
+            Issued::Nothing => None,
+            Issued::Full => {
+                self.reads_unseen();
+                None
+            }
+        }
+    }
+
+    fn read_returned(&self, id: u64, pending: bool) {
+        if let Some(twins) = &self.twins {
+            twins.reads.returned(id, pending);
+        }
+    }
+
     fn reads_unseen(&self) {
         if self.twins.is_none() {
             return;
@@ -1723,7 +1751,7 @@ impl GpuMemory for TitleHeaps {
             .is_some_and(|t| !std::mem::replace(&mut t.unseen_reads, true));
         if first {
             eprintln!(
-                "[graphics] VRAM twins: the title opened a file overlapped or unbuffered, which the OS may write past the write watch; every twin leaves for the run"
+                "[graphics] VRAM twins: more file reads in flight than the twins track ({READS_MOST}), which the OS may write past the write watch; every twin leaves for the run"
             );
             held.keep_every_twin(Kept::UnseenReads);
         }
@@ -1844,6 +1872,8 @@ impl GpuMemory for TitleHeaps {
                     twins_gpu_written: executed.twins_gpu_written + gpu_written,
                     twins_copy_failed: executed.twins_copy_failed + copy_failed,
                     twins_unseen_reads: executed.twins_unseen_reads + unseen_reads,
+                    twins_reads_collapsed: executed.twins_reads_collapsed
+                        + self.twins.as_ref().map_or(0, |t| t.reads.take_collapses()),
                     ..executed
                 };
                 self.replay_seen

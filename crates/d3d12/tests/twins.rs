@@ -4,8 +4,9 @@
 //! buffer, the CPU's writes copied in at each execute and nothing when
 //! none, and the regions that keep the in-place path: one a dispatch
 //! writes, one the OS does not watch, one over the budget, and every one
-//! once the title opens a file overlapped or unbuffered. A free lets the
-//! twin go. WARP is an integrated adapter, where the host makes no twin;
+//! once the title's file reads outgrow their tracking. The pages of a file
+//! read are copied in from its issue until a job sees it end (step 67.5b),
+//! also for a read pending at a watch reset. A free lets the twin go. WARP is an integrated adapter, where the host makes no twin;
 //! the tests turn them on themselves. A device that refuses a heap over
 //! write-watched memory skips them, with a line that says so.
 
@@ -19,6 +20,7 @@ use anaconda_d3d12::{Adapter, AdapterKind, GpuContext, Opening};
 use anaconda_harness::require_gpu;
 use anaconda_memory::list::replay::Executed;
 use anaconda_memory::list::Recording;
+use anaconda_memory::reads::READS_MOST;
 use anaconda_memory::GpuMemory;
 use anaconda_watch::MEM_WRITE_WATCH;
 use std::ffi::c_void;
@@ -257,8 +259,146 @@ fn a_commit_into_an_open_region_lets_its_twin_go_and_the_next_is_copied_whole() 
     free(at);
 }
 
+/// `STATUS_PENDING`: an `OVERLAPPED`'s `Internal` while its read is in
+/// flight.
+const STATUS_PENDING: u64 = 0x103;
+
 #[test]
-fn a_file_opened_for_unseen_reads_lets_every_twin_go_for_the_run() {
+fn a_read_in_flight_is_copied_at_every_execute_until_it_ends() {
+    let (_turn, gpu) = require_gpu!(warp());
+    if !probed(&gpu) {
+        return;
+    }
+    let at = region(true);
+    let base = at as u64;
+    let heaps = heaps(&gpu, u64::MAX);
+    heaps.commit(base, BYTES as u64).unwrap();
+    let (in_place, _) = heaps.use_at(base).unwrap().unwrap();
+    execute(&heaps);
+    // A stand-in `OVERLAPPED`: only `Internal`, its first field, is read.
+    let mut overlapped = [0u64; 4];
+    let internal = overlapped.as_mut_ptr();
+    // SAFETY: the first field of a live array.
+    unsafe { internal.write_volatile(STATUS_PENDING) };
+    let id = heaps
+        .read_issued(
+            base + 4 * PAGE as u64 + 8,
+            (2 * PAGE - 8) as u64,
+            internal as u64,
+        )
+        .expect("tracked with twins and a replayer");
+    heaps.read_returned(id, true);
+    let pages = || heaps.counters().unwrap().twins.unwrap().pages;
+    let mut before = pages();
+    for _ in 0..3 {
+        execute(&heaps);
+        assert_eq!(pages() - before, 2, "listed while in flight, no write made");
+        before = pages();
+    }
+    // SAFETY: as above.
+    unsafe { internal.write_volatile(0) };
+    execute(&heaps);
+    assert_eq!(pages() - before, 2, "once more at the job that sees it end");
+    before = pages();
+    execute(&heaps);
+    assert_eq!(pages(), before, "then never again");
+    let seen = heaps.counters().unwrap().twins.unwrap();
+    assert_eq!((seen.reads, seen.most_reads_in_flight), (1, 1));
+    assert_eq!(seen.read_marked_bytes, 4 * 2 * PAGE as u64);
+    drop(in_place);
+    drop(heaps);
+    free(at);
+}
+
+/// Overlapped, unbuffered reads tried against a twin, as the write-watch
+/// test W7 tries them against the watch.
+const PENDING_TRIES: usize = 32;
+
+#[test]
+fn a_read_pending_at_a_reset_reaches_the_twin() {
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{ERROR_IO_PENDING, HANDLE};
+    use windows::Win32::Storage::FileSystem::ReadFile;
+    use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+    /// `FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING`.
+    const UNSEEN_FLAGS: u32 = 0x4000_0000 | 0x2000_0000;
+    let (_turn, gpu) = require_gpu!(warp());
+    if !probed(&gpu) {
+        return;
+    }
+    let at = region(true);
+    let base = at as u64;
+    let heaps = heaps(&gpu, u64::MAX);
+    heaps.commit(base, BYTES as u64).unwrap();
+    let (in_place, _) = heaps.use_at(base).unwrap().unwrap();
+    execute(&heaps);
+    let path = std::env::temp_dir().join(format!("anaconda-twin-reads-{}", std::process::id()));
+    let mut pending = 0;
+    for try_number in 0..PENDING_TRIES {
+        let byte = 0x40 + try_number as u8;
+        std::fs::File::create(&path)
+            .and_then(|mut f| f.write_all(&[byte; 2 * PAGE]))
+            .unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(UNSEEN_FLAGS)
+            .open(&path)
+            .unwrap();
+        let handle = HANDLE(file.as_raw_handle());
+        let mut overlapped = OVERLAPPED::default();
+        let into = 4 * PAGE;
+        let id = heaps
+            .read_issued(
+                base + into as u64,
+                (2 * PAGE) as u64,
+                &overlapped as *const OVERLAPPED as u64,
+            )
+            .expect("tracked");
+        // SAFETY: two page-aligned pages of the region, as an unbuffered
+        // read needs; the region and `overlapped` outlive the wait below.
+        let issued = unsafe {
+            ReadFile(
+                handle,
+                Some(std::slice::from_raw_parts_mut(at.add(into), 2 * PAGE)),
+                None,
+                Some(&mut overlapped),
+            )
+        };
+        let still = matches!(&issued, Err(e) if e.code() == ERROR_IO_PENDING.to_hresult());
+        assert!(issued.is_ok() || still, "the read failed: {issued:?}");
+        heaps.read_returned(id, still);
+        pending += usize::from(still);
+        // The job's reset, and a copy that may miss the read.
+        execute(&heaps);
+        let mut read = 0u32;
+        // SAFETY: the read issued above; waits for its end.
+        unsafe { GetOverlappedResult(handle, &overlapped, &mut read, true) }.unwrap();
+        assert_eq!(read as usize, 2 * PAGE);
+        execute(&heaps);
+        let (twin, _) = heaps.use_at(base).unwrap().unwrap();
+        assert_ne!(twin, in_place, "the twin stays");
+        assert_eq!(
+            read_back(&gpu, &twin, into as u64, 2 * PAGE).unwrap(),
+            [byte; 2 * PAGE],
+            "try {try_number}"
+        );
+        drop(file);
+    }
+    let _ = std::fs::remove_file(&path);
+    eprintln!(
+        "{pending} of {PENDING_TRIES} reads were pending at the first execute; the twin saw every one"
+    );
+    let executed = execute(&heaps);
+    assert_eq!(executed.twins_unseen_reads, 0);
+    drop(in_place);
+    drop(heaps);
+    free(at);
+}
+
+#[test]
+fn reads_past_their_tracking_let_every_twin_go_for_the_run() {
     let (_turn, gpu) = require_gpu!(warp());
     if !probed(&gpu) {
         return;
@@ -270,8 +410,12 @@ fn a_file_opened_for_unseen_reads_lets_every_twin_go_for_the_run() {
     let (in_place, _) = heaps.use_at(first as u64).unwrap().unwrap();
     execute(&heaps);
     assert_ne!(heaps.use_at(first as u64).unwrap().unwrap().0, in_place);
-    heaps.reads_unseen();
-    heaps.reads_unseen();
+    // Reads whose calls never return: the one past the cap is not
+    // tracked, and lets every twin go once.
+    let tracked = (0..=READS_MOST + 1)
+        .filter(|_| heaps.read_issued(first as u64, PAGE as u64, 0).is_some())
+        .count();
+    assert_eq!(tracked, READS_MOST);
     assert_eq!(heaps.counters().unwrap().twins.unwrap().twins, 0);
     assert_eq!(heaps.use_at(first as u64).unwrap().unwrap().0, in_place);
     let (second_in_place, _) = heaps.use_at(second as u64).unwrap().unwrap();
