@@ -454,7 +454,8 @@ mod tests {
             "{text}"
         );
         assert!(
-            lines[1].starts_with("[measure] sections: frame 600, "),
+            lines[1]
+                .starts_with("[measure] sections (CPU access seen at Map/Unmap only): frame 600, "),
             "{text}"
         );
     }
