@@ -1,0 +1,214 @@
+//! Upload homes: title GPU memory whose only home is card memory the CPU
+//! writes through a GPU upload heap's mapped pointer (docs/design.md §2.1,
+//! §2.5; docs/shader-draw-form.md §12.4 step 67.6). Which requests get one
+//! and what a free does is [`anaconda_memory::homes`]; the heap and its
+//! buffer are [`TitleMemory::upload`]; [`super::title_memory::TitleHeaps`]
+//! holds them as regions born open.
+//!
+//! The start-up probe here decides, once per run on the title's device,
+//! whether homes are used at all: what the spec page leaves unsaid (a
+//! buffer with unordered access on such a heap, the map's alignment, the
+//! OS's view of the mapped range, a direct file read into it) is tried on
+//! synthetic bytes before the title runs.
+
+use super::blit::{buffer_desc, committed};
+use super::context::GpuContext;
+use super::tiles::{read_back, run_once};
+use super::title_memory::{readable, TitleMemory};
+use anaconda_memory::homes::HOME_ALIGNMENT;
+use windows::core::HSTRING;
+use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, GENERIC_READ, HANDLE};
+use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, ReadFile, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ,
+    OPEN_EXISTING,
+};
+use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+
+/// The probe's home: one block.
+const PROBE_BYTES: u64 = HOME_ALIGNMENT;
+/// Half of it: the CPU writes the first half, the GPU the second.
+const HALF: usize = (PROBE_BYTES / 2) as usize;
+/// The bytes the probe reads from a file straight into the home: one
+/// sector-aligned run, as an unbuffered read needs.
+const FILE_BYTES: usize = 4096;
+
+/// The byte the probe's pattern holds at `at` in round `round`.
+fn pattern(round: u8, at: usize) -> u8 {
+    (at.wrapping_mul(7) % 251) as u8 ^ round.wrapping_mul(0x5b)
+}
+
+/// The home's `len` bytes from `offset`, as the CPU sees them through the
+/// pointer.
+///
+/// # Safety
+///
+/// `home` is an upload home of at least `offset + len` bytes the GPU is
+/// done writing.
+unsafe fn cpu_bytes(home: &TitleMemory, offset: usize, len: usize) -> Vec<u8> {
+    let at = home.mapped().expect("an upload home") as usize + offset;
+    // SAFETY: the caller's contract.
+    unsafe { std::slice::from_raw_parts(at as *const u8, len) }.to_vec()
+}
+
+/// Whether the device's GPU upload heaps can be title homes, step by step:
+/// P1 a home is made, its buffer with unordered access, mapped 64
+/// KiB-aligned, and the GPU reads it zeroed; P2 what the CPU writes is
+/// what a GPU copy reads, and what the GPU writes is what the CPU reads;
+/// P3 the same again after those lists ran; P4 the OS says every mapped
+/// page is committed and readable, as the host's guards ask; P5 an
+/// unbuffered overlapped `ReadFile` into the pointer, as the title's own
+/// file reads may be, gives the GPU the file's bytes. Why not, naming the
+/// step, when one fails. Run once before the title starts.
+pub fn probe(gpu: &GpuContext) -> Result<(), String> {
+    if !gpu.gpu_upload_heaps() {
+        return Err("the device makes no GPU upload heaps".into());
+    }
+    let device = gpu.device();
+    let home = TitleMemory::upload(device, PROBE_BYTES).map_err(|e| format!("P1: {e}"))?;
+    let between = committed(
+        device,
+        D3D12_HEAP_TYPE_DEFAULT,
+        &buffer_desc(HALF as u64),
+        D3D12_RESOURCE_STATE_COMMON,
+        None,
+    )
+    .map_err(|e| format!("P2: {e}"))?;
+    let checked = (|| {
+        let zeroed = read_back(gpu, home.buffer(), 0, PROBE_BYTES as usize)?;
+        if zeroed.iter().any(|&b| b != 0) {
+            return Err("P1: a new home does not read zero on the GPU".to_string());
+        }
+        for (round, step) in [(1u8, "P2"), (2, "P3")] {
+            let base = home.mapped().expect("an upload home") as *mut u8;
+            for at in 0..HALF {
+                // SAFETY: the first half of the home, which no list uses now.
+                unsafe { base.add(at).write_volatile(pattern(round, at)) };
+            }
+            let read = read_back(gpu, home.buffer(), 0, HALF)?;
+            if read
+                .iter()
+                .enumerate()
+                .any(|(at, &b)| b != pattern(round, at))
+            {
+                return Err(format!(
+                    "{step}: the GPU reads other bytes than the CPU wrote"
+                ));
+            }
+            // SAFETY: both buffers live past the wait; on a failure they
+            // are leaked below.
+            run_once(gpu, |list| unsafe {
+                list.CopyBufferRegion(&between, 0, home.buffer(), 0, HALF as u64);
+                list.CopyBufferRegion(home.buffer(), HALF as u64, &between, 0, HALF as u64);
+            })?;
+            // SAFETY: the home is 64 KiB; the list that wrote it has run.
+            let written = unsafe { cpu_bytes(&home, HALF, HALF) };
+            if written
+                .iter()
+                .enumerate()
+                .any(|(at, &b)| b != pattern(round, at))
+            {
+                return Err(format!(
+                    "{step}: the CPU reads other bytes than the GPU wrote"
+                ));
+            }
+        }
+        let mapped = home.mapped().expect("an upload home");
+        if !readable(mapped, PROBE_BYTES) {
+            return Err(
+                "P4: the OS does not say the mapped pages are committed and readable".into(),
+            );
+        }
+        file_read(gpu, &home).map_err(|e| format!("P5: {e}"))
+    })();
+    if checked.is_err() {
+        // A list may still be queued over them: nothing is freed under it.
+        std::mem::forget((home, between));
+    }
+    checked
+}
+
+/// P5: synthetic bytes written to a temporary file, read back unbuffered
+/// and overlapped straight into `home`, and read by the GPU.
+fn file_read(gpu: &GpuContext, home: &TitleMemory) -> Result<(), String> {
+    let path = std::env::temp_dir().join(format!("anaconda-home-probe-{}", std::process::id()));
+    let bytes: Vec<u8> = (0..FILE_BYTES).map(|at| pattern(3, at)).collect();
+    std::fs::write(&path, &bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    let read = read_unbuffered(&path, home);
+    let _ = std::fs::remove_file(&path);
+    read?;
+    let seen = read_back(gpu, home.buffer(), 0, FILE_BYTES)?;
+    if seen != bytes {
+        return Err("the GPU reads other bytes than the file read into the home".into());
+    }
+    Ok(())
+}
+
+/// Reads the first [`FILE_BYTES`] of `path` into `home` with
+/// `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED`, waiting for the read.
+fn read_unbuffered(path: &std::path::Path, home: &TitleMemory) -> Result<(), String> {
+    // SAFETY: a path of our own; the handle is closed below.
+    let file: HANDLE = unsafe {
+        CreateFileW(
+            &HSTRING::from(path.as_os_str()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED,
+            None,
+        )
+    }
+    .map_err(|e| format!("cannot open {} unbuffered: {e}", path.display()))?;
+    let at = home.mapped().expect("an upload home") as *mut u8;
+    // SAFETY: the home's first FILE_BYTES, which no list uses now.
+    let into = unsafe { std::slice::from_raw_parts_mut(at, FILE_BYTES) };
+    let mut overlapped = OVERLAPPED::default();
+    let mut got = 0u32;
+    // SAFETY: the buffer and `overlapped` outlive the read, which is
+    // waited for before either goes.
+    let read = unsafe {
+        match ReadFile(file, Some(into), None, Some(&mut overlapped)) {
+            Err(e) if e.code() != ERROR_IO_PENDING.to_hresult() => Err(e),
+            _ => GetOverlappedResult(file, &overlapped, &mut got, true),
+        }
+    };
+    // SAFETY: the handle opened above.
+    let _ = unsafe { CloseHandle(file) };
+    read.map_err(|e| format!("an unbuffered read into the home failed: {e}"))?;
+    if got as usize != FILE_BYTES {
+        return Err(format!(
+            "an unbuffered read gave {got} bytes, not {FILE_BYTES}"
+        ));
+    }
+    Ok(())
+}
+
+/// The probe's finding as one `[graphics]` line.
+pub fn probe_line(found: &Result<(), String>) -> String {
+    match found {
+        Ok(()) => "upload homes: on: write-combined title memory the host places is homed in \
+                   GPU upload heaps"
+            .to_string(),
+        Err(why) => format!("upload homes: off for the run: {why}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_probe_line_says_on_or_why_off() {
+        assert!(probe_line(&Ok(())).starts_with("upload homes: on: "));
+        assert_eq!(
+            probe_line(&Err("P2: no".into())),
+            "upload homes: off for the run: P2: no"
+        );
+    }
+
+    #[test]
+    fn the_rounds_write_other_patterns() {
+        assert_ne!(pattern(1, 3), pattern(2, 3));
+    }
+}

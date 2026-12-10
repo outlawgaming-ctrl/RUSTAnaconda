@@ -23,6 +23,7 @@ use crate::completions::PAGE_BYTES;
 use crate::open_slot::{opened_meanwhile, release_wait, Claim, OpenSlot, ReleaseWait};
 use crate::options::Opening;
 use anaconda_measure::memory::TITLE_HEAPS_OPENED;
+use anaconda_memory::homes::{aligned, HOME_ALIGNMENT};
 use anaconda_memory::list::indirect::WrittenCounts;
 use anaconda_memory::list::replay::{refuse_all, Executed, Frame};
 use anaconda_memory::list::resolve::StopsRead;
@@ -43,9 +44,10 @@ use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::{
-    ID3D12Device, ID3D12Device3, ID3D12Heap, ID3D12Resource, D3D12_RESOURCE_FLAGS,
-    D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    D3D12_RESOURCE_STATE_COMMON,
+    ID3D12Device, ID3D12Device3, ID3D12Heap, ID3D12Resource, D3D12_HEAP_DESC,
+    D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_GPU_UPLOAD,
+    D3D12_RANGE, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
 };
 use windows::Win32::System::Memory::{
     VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS,
@@ -61,8 +63,12 @@ pub struct TitleMemory {
     /// writes it; `None` when it allows it. Shared, so a dispatch refused
     /// for it takes the reason without a copy.
     writes_refused: Option<Arc<str>>,
-    /// Counts the heap in [`TITLE_HEAPS_OPENED`] while it is open.
-    _opened: HeapCounted,
+    /// Counts the heap in [`TITLE_HEAPS_OPENED`] while it is open; `None`
+    /// for an upload home, which holds card memory, not the title's RAM.
+    _opened: Option<HeapCounted>,
+    /// The CPU address of an upload home's bytes, mapped for the heap's
+    /// life ([`TitleMemory::upload`]); `None` for a heap over title RAM.
+    mapped: Option<u64>,
 }
 
 /// A heap's bytes in [`TITLE_HEAPS_OPENED`], uncounted on drop.
@@ -110,6 +116,36 @@ fn place_writable_first<T>(
     }
 }
 
+/// A buffer of `size` bytes with `flags` placed at the start of `heap`.
+fn place_buffer(
+    device: &ID3D12Device,
+    heap: &ID3D12Heap,
+    size: u64,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> Result<ID3D12Resource, String> {
+    let mut desc = buffer_desc(size);
+    desc.Flags = flags;
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: the heap and the descriptor outlive the call.
+    unsafe {
+        device.CreatePlacedResource(
+            heap,
+            0,
+            &desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut buffer,
+        )
+    }
+    .map_err(|e| {
+        format!(
+            "cannot place a {size:#x}-byte buffer with flags {:#x}: {e}",
+            flags.0
+        )
+    })?;
+    buffer.ok_or_else(|| "CreatePlacedResource gave no resource".to_string())
+}
+
 impl TitleMemory {
     /// Opens the region the title allocated at `address` for the GPU.
     ///
@@ -130,35 +166,74 @@ impl TitleMemory {
         // SAFETY: a live heap.
         let size = unsafe { heap.GetDesc() }.SizeInBytes;
         let (buffer, writes_refused) = place_writable_first(|flags| {
-            let mut desc = buffer_desc(size);
-            desc.Flags = flags;
-            let mut buffer: Option<ID3D12Resource> = None;
-            // SAFETY: the heap and the descriptor outlive the call.
-            unsafe {
-                device.CreatePlacedResource(
-                    &heap,
-                    0,
-                    &desc,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    None,
-                    &mut buffer,
-                )
-            }
-            .map_err(|e| {
-                format!(
-                    "cannot place a {size:#x}-byte buffer with flags {:#x} over the memory at {address:p}: {e}",
-                    flags.0
-                )
-            })?;
-            buffer.ok_or_else(|| "CreatePlacedResource gave no resource".to_string())
+            place_buffer(device, &heap, size, flags)
+                .map_err(|e| format!("{e} over the memory at {address:p}"))
         })?;
         Ok(TitleMemory {
             heap,
             buffer,
             size,
             writes_refused: writes_refused.map(Arc::from),
-            _opened: HeapCounted::new(size),
+            _opened: Some(HeapCounted::new(size)),
+            mapped: None,
         })
+    }
+
+    /// A zeroed GPU upload heap of `len` bytes, card memory the CPU writes
+    /// through [`Self::mapped`] (docs/shader-draw-form.md §12.4 step 67.6),
+    /// with one buffer across it that takes unordered access, so a
+    /// dispatch writes it as it writes title RAM opened in place. Refused
+    /// when the heap, the buffer or the map is, or when the mapped address
+    /// is not aligned as `VirtualAlloc` aligns an allocation, which the
+    /// title may assume.
+    pub fn upload(device: &ID3D12Device, len: u64) -> Result<TitleMemory, String> {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: len,
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            },
+            Alignment: 0,
+            // Zeroed (no CREATE_NOT_ZEROED): the title expects fresh pages
+            // to read zero. No shared flag: an upload heap refuses them.
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: `desc` and the out pointer outlive the call.
+        unsafe { device.CreateHeap(&desc, &mut heap) }
+            .map_err(|e| format!("cannot make a {len:#x}-byte GPU upload heap: {e}"))?;
+        let heap = heap.ok_or_else(|| "CreateHeap gave no heap".to_string())?;
+        let buffer = place_buffer(
+            device,
+            &heap,
+            len,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        )?;
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: a live buffer, mapped for its life; the empty read range
+        // says the CPU reads nothing now.
+        unsafe { buffer.Map(0, Some(&D3D12_RANGE::default()), Some(&mut mapped)) }
+            .map_err(|e| format!("cannot map a {len:#x}-byte GPU upload buffer: {e}"))?;
+        let mapped = mapped as u64;
+        if mapped == 0 || !aligned(mapped) {
+            return Err(format!(
+                "a GPU upload buffer is mapped at {mapped:#x}, not {HOME_ALIGNMENT:#x}-aligned"
+            ));
+        }
+        Ok(TitleMemory {
+            heap,
+            buffer,
+            size: len,
+            writes_refused: None,
+            _opened: None,
+            mapped: Some(mapped),
+        })
+    }
+
+    /// The CPU address of an upload home's bytes; `None` for a heap opened
+    /// over title RAM.
+    pub fn mapped(&self) -> Option<u64> {
+        self.mapped
     }
 
     /// Why the buffer was placed without unordered access, so no dispatch
