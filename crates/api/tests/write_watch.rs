@@ -2,23 +2,27 @@
 //! pinned on Windows with no GPU (docs/design.md §2.2; docs/shader-draw-form.md
 //! §12.4 step 67.5). The VRAM twins copy in only the pages these calls
 //! list, so each fact a twin relies on is checked here: a write is listed,
-//! the reset flag clears it, a full address array, a kernel write (a file
-//! read into the memory, buffered and not), a section view refused, and a
-//! reserve made without the flag refused.
+//! the reset flag clears it, a kernel write (a file read into the memory,
+//! buffered and not, and one still pending when the watch is reset), a
+//! section view refused, and a reserve made without the flag refused.
 #![cfg(windows)]
 
+use anaconda_watch::MEM_WRITE_WATCH;
 use std::ffi::c_void;
 use std::io::{Read, Write};
-use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use std::os::windows::io::AsRawHandle;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_IO_PENDING, INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::Storage::FileSystem::ReadFile;
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, GetWriteWatch, MapViewOfFile3, ResetWriteWatch, UnmapViewOfFile,
     VirtualAlloc, VirtualFree, MEMORY_MAPPED_VIEW_ADDRESS, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
     PAGE_READWRITE,
 };
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess};
+use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 
-/// `MEM_WRITE_WATCH`: the OS keeps which pages of the reserve are written.
-const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// `WRITE_WATCH_FLAG_RESET`: a watch read resets what it lists.
 const WRITE_WATCH_FLAG_RESET: u32 = 1;
 /// A host page.
@@ -28,6 +32,10 @@ const PAGES: usize = 16;
 /// `FILE_FLAG_NO_BUFFERING`: the read goes from the device to the buffer
 /// without the cache, as a title's streaming read may.
 const NO_BUFFERING: u32 = 0x2000_0000;
+/// `FILE_FLAG_OVERLAPPED`: the read may still run when the call returns.
+const OVERLAPPED_FLAG: u32 = 0x4000_0000;
+/// How often W7 reads, so some reads are still pending at the reset.
+const PENDING_TRIES: usize = 32;
 
 /// `PAGES` committed, read-write pages, write-watched when `watched`;
 /// freed on drop.
@@ -126,24 +134,6 @@ fn w2_the_reset_flag_clears_what_it_lists() {
     assert_eq!(written(base, 0, PAGES), Some(vec![5]), "listed again");
 }
 
-#[test]
-fn w3_a_full_array_with_the_reset_flag_leaves_the_rest_for_the_next_call() {
-    // The twins do not rely on this: an array that comes back full is
-    // taken as a whole copy. Pinned so the loop can be built on it later.
-    let region = Region::new(true);
-    reset(region.base.cast());
-    for page in [1, 2, 6, 7] {
-        region.write(page);
-    }
-    let base = region.base.cast();
-    let first = written(base, WRITE_WATCH_FLAG_RESET, 2).unwrap();
-    assert_eq!(first, [1, 2]);
-    assert_eq!(
-        written(base, WRITE_WATCH_FLAG_RESET, PAGES),
-        Some(vec![6, 7])
-    );
-}
-
 /// A temporary file of `PAGES` pages of `byte`, opened with `flags`.
 fn file_of(byte: u8, flags: u32, name: &str) -> (std::fs::File, std::path::PathBuf) {
     use std::os::windows::fs::OpenOptionsExt;
@@ -188,6 +178,64 @@ fn w4_a_buffered_file_read_into_a_watched_page_is_listed() {
 #[test]
 fn w4_an_unbuffered_file_read_into_a_watched_page_is_listed() {
     a_file_read_is_listed(NO_BUFFERING, "unbuffered");
+}
+
+#[test]
+fn w7_a_read_pending_at_a_reset_is_seen_by_a_copy_after_it_or_listed() {
+    // What the twins need of an overlapped, unbuffered read the title
+    // makes while the copy job runs: a copy that starts after the job's
+    // reset either reads the bytes already, or the next watch read lists
+    // their pages. The host routes no title read and keeps every twin in
+    // RAM once such a file is opened, until this is seen to hold.
+    let mut pending = 0;
+    for try_number in 0..PENDING_TRIES {
+        let mut region = Region::new(true);
+        let byte = 0x40 + try_number as u8;
+        let (file, path) = file_of(byte, NO_BUFFERING | OVERLAPPED_FLAG, "pending");
+        reset(region.base.cast());
+        // SAFETY: a new unnamed manual-reset event, closed below.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!event.is_null(), "CreateEventW refused");
+        // SAFETY: all zero is an overlapped read from offset 0.
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        overlapped.hEvent = event;
+        let into = region.bytes()[4 * PAGE..].as_mut_ptr();
+        // SAFETY: two pages of the region, page-aligned as an unbuffered
+        // read needs; the region and `overlapped` outlive the wait below.
+        let issued = unsafe {
+            ReadFile(
+                file.as_raw_handle() as _,
+                into,
+                (2 * PAGE) as u32,
+                std::ptr::null_mut(),
+                &mut overlapped,
+            )
+        };
+        // SAFETY: this thread's last error, read at once.
+        let still = issued == 0 && unsafe { GetLastError() } == ERROR_IO_PENDING;
+        assert!(issued != 0 || still, "the read failed");
+        pending += usize::from(still);
+        // The copy job's reset, then its copy.
+        reset(region.base.cast());
+        let copied = region.bytes()[4 * PAGE..6 * PAGE].to_vec();
+        let mut read = 0u32;
+        // SAFETY: the read issued above; waits for its end.
+        let done =
+            unsafe { GetOverlappedResult(file.as_raw_handle() as _, &overlapped, &mut read, 1) };
+        assert!(done != 0, "the read did not end");
+        assert_eq!(read as usize, 2 * PAGE);
+        let listed = written(region.base.cast(), 0, PAGES).unwrap();
+        // SAFETY: the event made above, no longer waited on.
+        unsafe { CloseHandle(event) };
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        let landed = copied.iter().all(|&b| b == byte);
+        assert!(
+            landed || listed == [4, 5],
+            "a twin would miss a pending read: the copy read other bytes and the watch lists {listed:?}"
+        );
+    }
+    eprintln!("w7: {pending} of {PENDING_TRIES} reads were pending at the reset");
 }
 
 #[test]

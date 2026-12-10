@@ -1325,7 +1325,9 @@ fn stage_stops(stops: u64, [vertex, pixel, geometry]: [usize; 3]) -> [u64; 3] {
     [stops, at(vertex, pixel), at(vertex + pixel, geometry)]
 }
 
-fn region_dwords(len: u64) -> Option<u32> {
+/// The dwords of a region of `len` bytes as a dispatch is given them, or
+/// `None` over 4 GiB.
+pub(super) fn region_dwords(len: u64) -> Option<u32> {
     (len <= 1 << u32::BITS).then_some((len / DWORD_BYTES) as u32)
 }
 

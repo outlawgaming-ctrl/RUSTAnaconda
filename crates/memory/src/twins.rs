@@ -8,12 +8,14 @@
 //! copied into the twin on the GPU.
 //!
 //! Here: what a use of a region does to its twin ([`Twin::bind`]), how
-//! the written pages become a few large copies ([`coalesce`]), whether a
+//! the written pages (`anaconda_watch` finds and joins them) become a few
+//! large copies ([`coalesce`]), whether a
 //! twin fits the card's budget ([`fits`]), and the counts the
 //! `[measure]` lines say ([`TwinCounts`]).
 
 use crate::sections::SECTION_BYTES;
 use std::fmt;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -28,6 +30,9 @@ pub const BLOCK_BYTES: u64 = 64 << 10;
 /// The most copies one region gets at one execute before its runs are
 /// widened to [`BLOCK_BYTES`], then to [`SECTION_BYTES`].
 pub const RUNS_MOST: usize = 64;
+
+/// The page the OS's write watch lists writes in: 4 KiB.
+pub const PAGE_BYTES: u64 = 4 << 10;
 
 /// Card memory kept free of twins, for the resolver's targets, pipelines
 /// and the swap chain: 1 GiB.
@@ -52,20 +57,25 @@ pub enum Kept {
     /// reserve made without the flag (`Hatch::TwinNotWatched`).
     NotWatched,
     /// It did not fit the card's budget, or its buffer was refused
-    /// (`Hatch::TwinSpilled`).
+    /// (`Hatch::TwinSpilled`). Tried again once its heap is opened again.
     Spilled,
-    /// A watch read failed: it was copied whole and left the twins
-    /// (`Hatch::TwinWatchFailed`).
-    WatchFailed,
+    /// Its copy-in failed: the watch read, the copy list or its send
+    /// (`Hatch::TwinCopyFailed`).
+    CopyFailed,
+    /// The title opened a file for reads the OS may write past the watch
+    /// (overlapped or unbuffered), so every twin left
+    /// (`Hatch::TwinUnseenReads`).
+    UnseenReads,
 }
 
 impl Kept {
     /// Every reason, in the order [`TwinCounts`] keeps them.
-    pub const ALL: [Kept; 4] = [
+    pub const ALL: [Kept; 5] = [
         Kept::GpuWritten,
         Kept::NotWatched,
         Kept::Spilled,
-        Kept::WatchFailed,
+        Kept::CopyFailed,
+        Kept::UnseenReads,
     ];
 
     /// The reason's position in [`Self::ALL`].
@@ -79,7 +89,8 @@ impl Kept {
             Kept::GpuWritten => "GPU-written",
             Kept::NotWatched => "not watched",
             Kept::Spilled => "spilled",
-            Kept::WatchFailed => "watch failed",
+            Kept::CopyFailed => "copy failed",
+            Kept::UnseenReads => "unseen reads",
         }
     }
 }
@@ -94,6 +105,9 @@ pub enum Twin<T> {
     Wanted,
     /// Draws bind this twin.
     Made(T),
+    /// The GPU writes it and no draw has read it: not counted until one
+    /// does, as only a region draws read is a twin's to keep.
+    Written,
     /// It keeps the in-place path while it is held.
     Never(Kept),
 }
@@ -130,6 +144,13 @@ impl<T: Clone> Twin<T> {
     pub fn bind(&mut self, used: Use) -> Bound<T> {
         match (used, &*self) {
             (Use::Write, _) => self.keep(Kept::GpuWritten),
+            (Use::Read, Twin::Written) => {
+                *self = Twin::Never(Kept::GpuWritten);
+                Bound {
+                    kept: Some(Kept::GpuWritten),
+                    ..Bound::nothing()
+                }
+            }
             (Use::Read, Twin::None) => {
                 *self = Twin::Wanted;
                 Bound {
@@ -146,10 +167,16 @@ impl<T: Clone> Twin<T> {
     }
 
     /// Keeps the region in RAM for `why`, retiring its twin. A region kept
-    /// already keeps its first reason, and is not said again.
+    /// already keeps its first reason, and is not said again. A GPU write
+    /// of a region no draw read is only remembered ([`Twin::Written`]).
     pub fn keep(&mut self, why: Kept) -> Bound<T> {
-        if matches!(self, Twin::Never(_)) {
-            return Bound::nothing();
+        match (why, &*self) {
+            (_, Twin::Never(_)) => return Bound::nothing(),
+            (Kept::GpuWritten, Twin::None | Twin::Written) => {
+                *self = Twin::Written;
+                return Bound::nothing();
+            }
+            _ => {}
         }
         let retired = match std::mem::replace(self, Twin::Never(why)) {
             Twin::Made(twin) => Some(twin),
@@ -164,15 +191,16 @@ impl<T: Clone> Twin<T> {
 
     /// The region's heap was closed (new pages committed in it, or a free
     /// touched it): a twin made goes, and the next read wants one again,
-    /// copied whole. A region kept in RAM stays so.
+    /// copied whole. A region spilled tries again then, as the budget may
+    /// have room; one kept in RAM for another reason stays so.
     pub fn closed(&mut self) -> Option<T> {
         match std::mem::take(self) {
             Twin::Made(twin) => Some(twin),
-            Twin::Never(why) => {
-                *self = Twin::Never(why);
+            Twin::Never(Kept::Spilled) | Twin::None | Twin::Wanted => None,
+            kept @ (Twin::Never(_) | Twin::Written) => {
+                *self = kept;
                 None
             }
-            Twin::None | Twin::Wanted => None,
         }
     }
 }
@@ -213,33 +241,29 @@ impl Dirty {
 }
 
 /// The copies that bring every written page of a region of `region_len`
-/// bytes into its twin: `pages` are the written pages' offsets from the
-/// region's base, each `page_bytes` long, in any order. Neighbours join,
-/// then runs at most [`MERGE_GAP_BYTES`] apart; past [`RUNS_MOST`] runs
-/// they are widened to [`BLOCK_BYTES`], then to [`SECTION_BYTES`]. The
-/// last run is cut to the region. A page outside the region, or a page
-/// size of 0, is an error: the caller then copies the region whole.
-pub fn coalesce(mut pages: Vec<u64>, page_bytes: u64, region_len: u64) -> Result<Dirty, String> {
-    if page_bytes == 0 {
-        return Err("a page size of 0".into());
+/// bytes into its twin: `written` are the written ranges' offsets from the
+/// region's base, in whole [`PAGE_BYTES`] pages, ascending and apart, as
+/// `anaconda_watch` takes them. Runs at most [`MERGE_GAP_BYTES`] apart
+/// join; past [`RUNS_MOST`] runs they are widened to [`BLOCK_BYTES`], then
+/// to [`SECTION_BYTES`]. The last run is cut to the region. A range out of
+/// order or outside the region is an error: the caller then copies the
+/// region whole.
+pub fn coalesce(written: &[Range<u64>], region_len: u64) -> Result<Dirty, String> {
+    let mut end = 0;
+    for range in written {
+        if range.start < end || range.end <= range.start || range.end > region_len {
+            return Err(format!(
+                "a written range {:#x}..{:#x} is out of order or outside the {region_len:#x}-byte region",
+                range.start, range.end
+            ));
+        }
+        end = range.end;
     }
-    pages.sort_unstable();
-    pages.dedup();
-    if let Some(&outside) = pages.iter().find(|&&p| p >= region_len) {
-        return Err(format!(
-            "a written page at {outside:#x} lies outside the {region_len:#x}-byte region"
-        ));
-    }
-    let distinct = |grain: u64| {
-        let mut grains: Vec<u64> = pages.iter().map(|p| p / grain).collect();
-        grains.dedup();
-        grains.len() as u64
+    let as_run = |r: &Range<u64>| Run {
+        offset: r.start,
+        bytes: r.end - r.start,
     };
-    let pages_run = pages.iter().map(|&offset| Run {
-        offset,
-        bytes: page_bytes,
-    });
-    let mut runs = joined(pages_run, MERGE_GAP_BYTES);
+    let mut runs = joined(written.iter().map(as_run), MERGE_GAP_BYTES);
     for grain in [BLOCK_BYTES, SECTION_BYTES] {
         if runs.len() <= RUNS_MOST {
             break;
@@ -251,10 +275,30 @@ pub fn coalesce(mut pages: Vec<u64>, page_bytes: u64, region_len: u64) -> Result
     }
     Ok(Dirty {
         runs,
-        pages: pages.len() as u64,
-        blocks: distinct(BLOCK_BYTES),
-        sections: distinct(SECTION_BYTES),
+        pages: written
+            .iter()
+            .map(|r| (r.end - r.start).div_ceil(PAGE_BYTES))
+            .sum(),
+        blocks: distinct(written, BLOCK_BYTES),
+        sections: distinct(written, SECTION_BYTES),
     })
+}
+
+/// How many `grain`s ascending, apart `ranges` touch.
+fn distinct(ranges: &[Range<u64>], grain: u64) -> u64 {
+    let mut count = 0;
+    let mut last: Option<u64> = None;
+    for range in ranges {
+        let first = range.start / grain;
+        let end = (range.end - 1) / grain;
+        let from = match last {
+            Some(last) if last >= first => last + 1,
+            _ => first,
+        };
+        count += (end + 1).saturating_sub(from);
+        last = Some(end.max(last.unwrap_or(0)));
+    }
+    count
 }
 
 /// `run` grown out to whole `grain`s.
@@ -460,16 +504,34 @@ impl fmt::Display for TwinsSeen {
     }
 }
 
+// A written range list often holds one range.
+#[allow(clippy::single_range_in_vec_init)]
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const PAGE: u64 = 4096;
+    const PAGE: u64 = PAGE_BYTES;
     const REGION: u64 = 64 << 20;
 
+    /// The ranges of `pages`, ascending page offsets, joined where they
+    /// touch, as `anaconda_watch` takes them.
+    fn ranges(pages: &[u64]) -> Vec<Range<u64>> {
+        let mut out: Vec<Range<u64>> = Vec::new();
+        for &page in pages {
+            match out.last_mut() {
+                Some(last) if last.end == page => last.end += PAGE,
+                _ => out.push(page..page + PAGE),
+            }
+        }
+        out
+    }
+
+    fn dirty(pages: &[u64], region: u64) -> Dirty {
+        coalesce(&ranges(pages), region).unwrap()
+    }
+
     fn runs(pages: &[u64], region: u64) -> Vec<(u64, u64)> {
-        coalesce(pages.to_vec(), PAGE, region)
-            .unwrap()
+        dirty(pages, region)
             .runs
             .iter()
             .map(|r| (r.offset, r.bytes))
@@ -478,10 +540,7 @@ mod tests {
 
     #[test]
     fn no_pages_give_no_copy() {
-        assert_eq!(
-            coalesce(Vec::new(), PAGE, REGION).unwrap(),
-            Dirty::default()
-        );
+        assert_eq!(coalesce(&[], REGION).unwrap(), Dirty::default());
     }
 
     #[test]
@@ -490,8 +549,9 @@ mod tests {
     }
 
     #[test]
-    fn neighbours_join() {
+    fn a_joined_range_is_one_copy() {
         assert_eq!(runs(&[0x1000, 0x2000, 0x3000], REGION), [(0x1000, 0x3000)]);
+        assert_eq!(dirty(&[0x1000, 0x2000, 0x3000], REGION).pages, 3);
     }
 
     #[test]
@@ -503,26 +563,24 @@ mod tests {
     }
 
     #[test]
-    fn unsorted_and_repeated_pages_are_taken() {
-        assert_eq!(
-            runs(&[0x3000, 0x1000, 0x3000, 0x2000], REGION),
-            [(0x1000, 0x3000)]
-        );
-        let dirty = coalesce(vec![0x3000, 0x3000], PAGE, REGION).unwrap();
-        assert_eq!(dirty.pages, 1);
-    }
-
-    #[test]
     fn the_last_run_is_cut_to_the_region() {
-        // A region whose last page is short: the copy stops at its end.
-        assert_eq!(runs(&[0x1000], 0x1800), [(0x1000, 0x800)]);
+        // Runs widened to sections past a region that ends inside its last
+        // section: the copy stops at the region's end.
+        let pages = spread(RUNS_MOST as u64 + 1, 2 * BLOCK_BYTES);
+        let region = pages.last().unwrap() + PAGE;
+        let last = *dirty(&pages, region).runs.last().unwrap();
+        assert_eq!(last.end(), region);
+        assert!(region % SECTION_BYTES != 0);
     }
 
     #[test]
-    fn a_page_outside_the_region_is_refused() {
-        let e = coalesce(vec![0x2000], PAGE, 0x2000).unwrap_err();
+    fn a_range_outside_the_region_or_out_of_order_is_refused() {
+        let e = coalesce(&[0x2000..0x3000], 0x2000).unwrap_err();
         assert!(e.contains("outside"), "{e}");
-        assert!(coalesce(vec![0], 0, 0x2000).is_err(), "page size 0");
+        assert!(coalesce(&[0x1000..0x3000], 0x2000).is_err(), "runs past");
+        assert!(coalesce(&[0x2000..0x3000, 0..0x1000], REGION).is_err());
+        assert!(coalesce(&[0..0x2000, 0x1000..0x3000], REGION).is_err());
+        assert!(coalesce(&[0x1000..0x1000], REGION).is_err(), "empty");
     }
 
     /// `n` pages, each further apart than the merge gap.
@@ -534,18 +592,18 @@ mod tests {
     fn past_the_most_runs_they_widen_to_blocks_then_sections() {
         let apart = MERGE_GAP_BYTES + 2 * PAGE;
         let most = RUNS_MOST as u64;
-        let under = coalesce(spread(most, apart), PAGE, REGION).unwrap();
+        let under = dirty(&spread(most, apart), REGION);
         assert_eq!(under.runs.len(), RUNS_MOST, "at the bound: page runs");
         assert!(under.runs.iter().all(|r| r.bytes == PAGE));
 
         // One block apart each, one run more: blocks join only neighbours,
         // so with a block between each they stay apart and go to sections.
-        let over = coalesce(spread(most + 1, 2 * BLOCK_BYTES), PAGE, REGION).unwrap();
+        let over = dirty(&spread(most + 1, 2 * BLOCK_BYTES), REGION);
         assert!(over.runs.len() <= RUNS_MOST, "{}", over.runs.len());
         assert!(over.runs.iter().all(|r| r.offset % SECTION_BYTES == 0));
 
         // Pages in neighbouring blocks: widened to blocks, they join.
-        let blocks = coalesce(spread(most + 1, apart), PAGE, REGION).unwrap();
+        let blocks = dirty(&spread(most + 1, apart), REGION);
         assert!(blocks.runs.len() <= RUNS_MOST);
         assert!(blocks
             .runs
@@ -559,29 +617,42 @@ mod tests {
 
     #[test]
     fn the_levels_are_counted() {
-        let pages = vec![0, PAGE, BLOCK_BYTES, SECTION_BYTES];
-        let dirty = coalesce(pages, PAGE, REGION).unwrap();
-        assert_eq!((dirty.pages, dirty.blocks, dirty.sections), (4, 3, 2));
+        let found = dirty(&[0, PAGE, BLOCK_BYTES, SECTION_BYTES], REGION);
+        assert_eq!((found.pages, found.blocks, found.sections), (4, 3, 2));
+        // One range across a block and a section boundary, and one more
+        // in its last block.
+        let across = [
+            BLOCK_BYTES - PAGE..SECTION_BYTES + PAGE,
+            SECTION_BYTES + 2 * PAGE..SECTION_BYTES + 3 * PAGE,
+        ];
+        let found = coalesce(&across, REGION).unwrap();
+        let blocks = SECTION_BYTES / BLOCK_BYTES + 1;
+        assert_eq!(
+            (found.pages, found.blocks, found.sections),
+            (499, blocks, 2)
+        );
     }
 
     #[test]
     fn every_written_page_lies_in_a_copy() {
         let step = 3 * PAGE + 0x1000 * 7;
         for count in [1, 5, 63, 64, 65, 200, 3000] {
-            let pages: Vec<u64> = (0..count)
+            let mut pages: Vec<u64> = (0..count)
                 .map(|i| (i * step * 13) % REGION / PAGE * PAGE)
                 .collect();
-            let dirty = coalesce(pages.clone(), PAGE, REGION).unwrap();
+            pages.sort_unstable();
+            pages.dedup();
+            let found = dirty(&pages, REGION);
             for page in pages {
                 assert!(
-                    dirty
+                    found
                         .runs
                         .iter()
                         .any(|r| r.offset <= page && page + PAGE <= r.end()),
                     "page {page:#x} of {count} not copied"
                 );
             }
-            assert!(dirty.runs.windows(2).all(|w| w[0].end() <= w[1].offset));
+            assert!(found.runs.windows(2).all(|w| w[0].end() <= w[1].offset));
         }
     }
 
@@ -609,11 +680,7 @@ mod tests {
 
     #[test]
     fn a_write_keeps_the_region_in_ram_once_and_retires_its_twin() {
-        for (before, retired) in [
-            (Twin::None, None),
-            (Twin::Wanted, None),
-            (Twin::Made(7), Some(7)),
-        ] {
+        for (before, retired) in [(Twin::Wanted, None), (Twin::Made(7), Some(7))] {
             let mut twin: Twin<u32> = before.clone();
             let bound = twin.bind(Use::Write);
             assert_eq!(bound.kept, Some(Kept::GpuWritten), "{before:?}");
@@ -629,6 +696,25 @@ mod tests {
     }
 
     #[test]
+    fn a_write_of_a_region_no_draw_read_is_counted_at_its_first_read() {
+        for write in [
+            |t: &mut Twin<u32>| t.bind(Use::Write),
+            |t: &mut Twin<u32>| t.keep(Kept::GpuWritten),
+        ] {
+            let mut twin: Twin<u32> = Twin::None;
+            assert_eq!(write(&mut twin), Bound::nothing(), "not counted");
+            assert_eq!(twin, Twin::Written);
+            assert_eq!(write(&mut twin), Bound::nothing());
+            assert_eq!(twin.closed(), None);
+            assert_eq!(twin, Twin::Written, "still GPU-written after a close");
+            let read = twin.bind(Use::Read);
+            assert_eq!(read.kept, Some(Kept::GpuWritten));
+            assert!(read.twin.is_none() && !read.wanted);
+            assert_eq!(twin.bind(Use::Read), Bound::nothing(), "counted once");
+        }
+    }
+
+    #[test]
     fn a_close_lets_a_twin_go_and_keeps_a_region_in_ram() {
         let mut made: Twin<u32> = Twin::Made(7);
         assert_eq!(made.closed(), Some(7));
@@ -636,9 +722,19 @@ mod tests {
         let mut wanted: Twin<u32> = Twin::Wanted;
         assert_eq!(wanted.closed(), None);
         assert_eq!(wanted, Twin::None);
-        let mut kept: Twin<u32> = Twin::Never(Kept::NotWatched);
-        assert_eq!(kept.closed(), None);
-        assert_eq!(kept, Twin::Never(Kept::NotWatched));
+        for why in [
+            Kept::GpuWritten,
+            Kept::NotWatched,
+            Kept::CopyFailed,
+            Kept::UnseenReads,
+        ] {
+            let mut kept: Twin<u32> = Twin::Never(why);
+            assert_eq!(kept.closed(), None);
+            assert_eq!(kept, Twin::Never(why));
+        }
+        let mut spilled: Twin<u32> = Twin::Never(Kept::Spilled);
+        assert_eq!(spilled.closed(), None);
+        assert_eq!(spilled, Twin::None, "tried again at the next open");
     }
 
     #[test]
@@ -648,8 +744,7 @@ mod tests {
         counts.made(0x20000, Duration::ZERO);
         counts.gone(0x10000);
         counts.copied_whole(0x20000);
-        let dirty = coalesce(vec![0, PAGE], PAGE, REGION).unwrap();
-        counts.copied(&dirty);
+        counts.copied(&dirty(&[0, PAGE], REGION));
         counts.job(0x2000, Duration::from_millis(1));
         counts.job(0x1000, Duration::from_millis(1));
         counts.kept(Kept::GpuWritten, 0x4000);
@@ -665,7 +760,8 @@ mod tests {
              (most 0x2000 in one execute), dirty pages 2 in 1 blocks and 1 sections, \
              whole copies 1 of 0x20000 bytes, kept in RAM: GPU-written 1 of 0x4000 bytes, \
              not watched 0 of 0x0 bytes, spilled 1 of 0x8000 bytes, \
-             watch failed 0 of 0x0 bytes, copy jobs 2 ms, twins made in 2 ms"
+             copy failed 0 of 0x0 bytes, unseen reads 0 of 0x0 bytes, \
+             copy jobs 2 ms, twins made in 2 ms"
         );
     }
 }

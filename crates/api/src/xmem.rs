@@ -15,6 +15,7 @@ use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
 use anaconda_memory::sections::{run_sections, Placed};
 use anaconda_native::{with_run, HostTable, RunContext};
+use anaconda_watch::MEM_WRITE_WATCH;
 use std::ffi::c_void;
 
 /// `MEM_COMMIT`: the request commits memory, not only address space.
@@ -30,10 +31,6 @@ const MEM_PHYSICAL: u32 = 0x40_0000;
 const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
 /// `MEM_RESERVE`: the request reserves address space.
 const MEM_RESERVE: u32 = 0x2000;
-/// `MEM_WRITE_WATCH`: the OS keeps which pages of the reserve are written,
-/// as the card-memory twins need (docs/shader-draw-form.md §12.4 step
-/// 67.5). It goes on the reserve, never on a commit alone.
-const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// `MEM_RELEASE`: a free gives back a whole allocation.
 const MEM_RELEASE: u32 = 0x8000;
 /// `MEM_PRESERVE_PLACEHOLDER`: with `MEM_RELEASE`, a free only splits a
@@ -108,7 +105,16 @@ extern "win64" fn x_mem_virtual_alloc(
         allocation,
         allocation & MEM_RESERVE != 0 && watches_writes(),
     );
-    let memory = os::virtual_alloc(address, size, allocation, protection);
+    let mut memory = os::virtual_alloc(address, size, allocation, protection);
+    if memory.is_null() && allocation & MEM_WRITE_WATCH != 0 {
+        // As the switch-off path would make it: its regions keep the
+        // in-place path, counted when drawn.
+        eprintln!(
+            "[xmem] a write-watched reserve of {size:#x} bytes refused; made without the watch"
+        );
+        with_run(|r| r.hatches.add(Hatch::TwinReserveUnwatched));
+        memory = os::virtual_alloc(address, size, allocation & !MEM_WRITE_WATCH, protection);
+    }
     if gpu && !memory.is_null() {
         let placed = if address.is_null() {
             Placed::ByHost

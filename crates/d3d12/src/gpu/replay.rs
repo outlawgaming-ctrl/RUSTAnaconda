@@ -1186,6 +1186,14 @@ impl Replayer {
             }
             Err(e) => {
                 eprintln!("[graphics] replay: {e}; nothing more is replayed in this run");
+                // The twins' copy job sent before this execute may still
+                // run: waited for here, as no later settle will, so no
+                // heap closes and no page is freed under it.
+                if let Some(value) = self.copied_in.take() {
+                    if let Err(e) = self.wait_timed(value) {
+                        eprintln!("[graphics] replay: the VRAM twins' copy job: {e}");
+                    }
+                }
                 self.log_failed_list(&executed, probes.len(), splits, None);
                 log_pieces_at_end(seen_inside, &*self.resolve, ran);
                 // The GPU may still write them, as `read_back` leaks its buffer.

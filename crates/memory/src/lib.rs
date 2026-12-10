@@ -130,6 +130,12 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
         false
     }
 
+    /// The title opened a file overlapped or unbuffered: the OS may write
+    /// such a read into title memory past its write watch, so no
+    /// card-memory twin can be trusted from now on (docs/shader-draw-form.md
+    /// §12.4 step 67.5). Nothing to do for a GPU that keeps no twins.
+    fn reads_unseen(&self) {}
+
     /// Replays the title's recorded `lists`, in order, and says what
     /// became of each draw, clear and dispatch
     /// (docs/shader-draw-form.md §9.6). A GPU that replays nothing refuses

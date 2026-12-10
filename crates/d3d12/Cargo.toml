@@ -19,6 +19,7 @@ winit = "0.30"
 anaconda-pipeline = { path = "../pipeline" }
 anaconda-shader = { path = "../shader" }
 anaconda-texture = { path = "../texture" }
+anaconda-watch = { path = "../watch" }
 windows = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Graphics_Direct3D",

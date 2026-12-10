@@ -791,9 +791,13 @@ pub struct Executed {
     /// As [`Self::twins_spilled`], for regions a dispatch was given or a
     /// value write named (`Hatch::TwinGpuWritten`).
     pub twins_gpu_written: u64,
-    /// Twins whose watch read failed, copied whole and retired
-    /// (`Hatch::TwinWatchFailed`).
-    pub twins_watch_failed: u64,
+    /// As [`Self::twins_spilled`], for twins whose copy-in failed
+    /// (`Hatch::TwinCopyFailed`).
+    pub twins_copy_failed: u64,
+    /// As [`Self::twins_spilled`], for twins and regions left in RAM once
+    /// the title opened a file overlapped or unbuffered
+    /// (`Hatch::TwinUnseenReads`).
+    pub twins_unseen_reads: u64,
     /// The indirect mesh dispatches refused for their count (in
     /// [`Self::draws_refused`] as `MeshIndirect*`), by the pipeline reason
     /// that would refuse them next ([`mesh_pipeline`]): a second view of

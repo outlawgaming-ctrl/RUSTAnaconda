@@ -3,19 +3,24 @@
 //! the execute after a draw's read and bound in place of the in-place
 //! buffer, the CPU's writes copied in at each execute and nothing when
 //! none, and the regions that keep the in-place path: one a dispatch
-//! writes, one the OS does not watch, one over the budget. A free lets
-//! the twin go. WARP is an integrated adapter, where the host makes no
-//! twin; the tests turn them on themselves.
+//! writes, one the OS does not watch, one over the budget, and every one
+//! once the title opens a file overlapped or unbuffered. A free lets the
+//! twin go. WARP is an integrated adapter, where the host makes no twin;
+//! the tests turn them on themselves. A device that refuses a heap over
+//! write-watched memory skips them, with a line that says so.
 
 #![cfg(windows)]
 
 use anaconda_d3d12::gpu::replay::Unproven;
 use anaconda_d3d12::gpu::tiles::read_back;
 use anaconda_d3d12::gpu::title_memory::{TitleHeaps, Use};
-use anaconda_d3d12::gpu::twins::{probe, probe_line, MEM_WRITE_WATCH};
+use anaconda_d3d12::gpu::twins::{probe, probe_line};
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext, Opening};
 use anaconda_harness::require_gpu;
+use anaconda_memory::list::replay::Executed;
+use anaconda_memory::list::Recording;
 use anaconda_memory::GpuMemory;
+use anaconda_watch::MEM_WRITE_WATCH;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use windows::Win32::System::Memory::{
@@ -72,6 +77,31 @@ fn heaps(gpu: &Arc<GpuContext>, budget: u64) -> TitleHeaps {
         .unwrap()
 }
 
+/// Why the probe may fail on a working build: the device or the OS
+/// refuses the memory. Any other failure is a bug in the twins.
+const REFUSALS: [&str; 2] = [
+    "no heap opens over write-watched memory",
+    "the OS gives no write-watched memory",
+];
+
+/// Whether the probe passed on `gpu`, else a skip line saying why.
+fn probed(gpu: &GpuContext) -> bool {
+    let found = probe(gpu);
+    if let Err(why) = &found {
+        eprintln!("skipped: {}", probe_line(&found));
+        assert!(REFUSALS.iter().any(|r| why.starts_with(r)), "{why}");
+    }
+    found.is_ok()
+}
+
+/// An execute of one list with nothing in it, which sends the copy job
+/// as any list does, then settled, so the job's counts are in.
+fn execute(heaps: &TitleHeaps) -> Executed {
+    let executed = heaps.execute(&[&Recording::default()]);
+    heaps.settle();
+    executed
+}
+
 fn free(at: *mut u8) {
     // SAFETY: an allocation made by `region`; no heap is open over it.
     unsafe { VirtualFree(at.cast::<c_void>(), 0, MEM_RELEASE) }.unwrap();
@@ -83,14 +113,14 @@ fn the_probe_passes_or_says_why() {
     let found = probe(&gpu);
     eprintln!("{}", probe_line(&found));
     if let Err(why) = &found {
-        assert!(!why.is_empty());
+        assert!(REFUSALS.iter().any(|r| why.starts_with(r)), "{why}");
     }
 }
 
 #[test]
 fn a_drawn_region_gets_a_twin_and_the_cpu_writes_reach_it() {
     let (_turn, gpu) = require_gpu!(warp());
-    if probe(&gpu).is_err() {
+    if !probed(&gpu) {
         return;
     }
     let at = region(true);
@@ -100,7 +130,7 @@ fn a_drawn_region_gets_a_twin_and_the_cpu_writes_reach_it() {
     heaps.commit(base, BYTES as u64).unwrap();
     let (in_place, offset) = heaps.use_at(base + 16).unwrap().unwrap();
     assert_eq!(offset, 16);
-    heaps.execute(&[]);
+    execute(&heaps);
     let (twin, _) = heaps.use_at(base).unwrap().unwrap();
     assert_ne!(twin, in_place, "the twin is bound after the execute");
     assert_eq!(
@@ -115,22 +145,28 @@ fn a_drawn_region_gets_a_twin_and_the_cpu_writes_reach_it() {
         // SAFETY: inside the region.
         unsafe { at.add(page * PAGE).write(0xee) };
     }
-    heaps.execute(&[]);
+    execute(&heaps);
     for page in [3, 7] {
         let got = read_back(&gpu, &twin, (page * PAGE) as u64, 1).unwrap();
         assert_eq!(got, [0xee], "page {page}");
     }
     let written = heaps.counters().unwrap().twins.unwrap();
     assert_eq!(written.pages, 2);
-    assert_eq!(written.copied_bytes - first.copied_bytes, 2 * PAGE as u64);
+    // Pages 3 and 7 are within 64 KiB of each other: one copy of 3 to 7.
+    assert_eq!(written.copied_bytes - first.copied_bytes, 5 * PAGE as u64);
+    assert_eq!(written.copies - first.copies, 1);
 
     heaps.execute(&[]);
+    let no_list = heaps.counters().unwrap().twins.unwrap();
+    assert_eq!(no_list, written, "an execute with no list sends no job");
+
+    execute(&heaps);
     let quiet = heaps.counters().unwrap().twins.unwrap();
     assert_eq!(quiet.copied_bytes, written.copied_bytes, "nothing written");
 
     // SAFETY: inside the region.
     unsafe { at.add(9 * PAGE).write(0x11) };
-    heaps.execute(&[]);
+    execute(&heaps);
     assert_eq!(
         read_back(&gpu, &twin, (9 * PAGE) as u64, 1).unwrap(),
         [0x11]
@@ -146,7 +182,7 @@ fn a_drawn_region_gets_a_twin_and_the_cpu_writes_reach_it() {
 #[test]
 fn a_dispatch_s_write_keeps_the_region_in_ram() {
     let (_turn, gpu) = require_gpu!(warp());
-    if probe(&gpu).is_err() {
+    if !probed(&gpu) {
         return;
     }
     let at = region(true);
@@ -154,16 +190,16 @@ fn a_dispatch_s_write_keeps_the_region_in_ram() {
     let heaps = heaps(&gpu, u64::MAX);
     heaps.commit(base, BYTES as u64).unwrap();
     let (in_place, _) = heaps.use_at(base).unwrap().unwrap();
-    heaps.execute(&[]);
+    execute(&heaps);
     let (written, _) = heaps.used_at(base, Use::Write).unwrap().unwrap();
     assert_eq!(written, in_place, "a write uses the title's pages");
-    let executed = heaps.execute(&[]);
+    let executed = execute(&heaps);
     assert_eq!(executed.twins_gpu_written, 1);
     let (read, _) = heaps.use_at(base).unwrap().unwrap();
     assert_eq!(read, in_place, "in place for good");
     let seen = heaps.counters().unwrap().twins.unwrap();
     assert_eq!((seen.twins, seen.twin_bytes), (0, 0));
-    assert_eq!(heaps.execute(&[]).twins_gpu_written, 0, "counted once");
+    assert_eq!(execute(&heaps).twins_gpu_written, 0, "counted once");
     drop(heaps);
     free(at);
 }
@@ -171,7 +207,7 @@ fn a_dispatch_s_write_keeps_the_region_in_ram() {
 #[test]
 fn an_unwatched_region_and_one_over_the_budget_keep_the_in_place_path() {
     let (_turn, gpu) = require_gpu!(warp());
-    if probe(&gpu).is_err() {
+    if !probed(&gpu) {
         return;
     }
     for (watched, budget) in [(false, u64::MAX), (true, 0)] {
@@ -180,7 +216,7 @@ fn an_unwatched_region_and_one_over_the_budget_keep_the_in_place_path() {
         let heaps = heaps(&gpu, budget);
         heaps.commit(base, BYTES as u64).unwrap();
         let (in_place, _) = heaps.use_at(base).unwrap().unwrap();
-        let executed = heaps.execute(&[]);
+        let executed = execute(&heaps);
         assert_eq!(
             (executed.twins_not_watched, executed.twins_spilled),
             if watched { (0, 1) } else { (1, 0) }
@@ -195,7 +231,7 @@ fn an_unwatched_region_and_one_over_the_budget_keep_the_in_place_path() {
 #[test]
 fn a_commit_into_an_open_region_lets_its_twin_go_and_the_next_is_copied_whole() {
     let (_turn, gpu) = require_gpu!(warp());
-    if probe(&gpu).is_err() {
+    if !probed(&gpu) {
         return;
     }
     let at = region(true);
@@ -203,14 +239,47 @@ fn a_commit_into_an_open_region_lets_its_twin_go_and_the_next_is_copied_whole() 
     let heaps = heaps(&gpu, u64::MAX);
     heaps.commit(base, BYTES as u64).unwrap();
     heaps.use_at(base).unwrap().unwrap();
-    heaps.execute(&[]);
+    execute(&heaps);
     // A commit inside the open allocation closes it.
     heaps.commit(base + PAGE as u64, PAGE as u64).unwrap();
     assert_eq!(heaps.counters().unwrap().twins.unwrap().twins, 0);
     heaps.use_at(base).unwrap().unwrap();
-    heaps.execute(&[]);
+    execute(&heaps);
     let seen = heaps.counters().unwrap().twins.unwrap();
     assert_eq!((seen.twins, seen.made, seen.whole_copies), (1, 2, 2));
     drop(heaps);
     free(at);
+}
+
+#[test]
+fn a_file_opened_for_unseen_reads_lets_every_twin_go_for_the_run() {
+    let (_turn, gpu) = require_gpu!(warp());
+    if !probed(&gpu) {
+        return;
+    }
+    let (first, second) = (region(true), region(true));
+    let heaps = heaps(&gpu, u64::MAX);
+    heaps.commit(first as u64, BYTES as u64).unwrap();
+    heaps.commit(second as u64, BYTES as u64).unwrap();
+    let (in_place, _) = heaps.use_at(first as u64).unwrap().unwrap();
+    execute(&heaps);
+    assert_ne!(heaps.use_at(first as u64).unwrap().unwrap().0, in_place);
+    heaps.reads_unseen();
+    heaps.reads_unseen();
+    assert_eq!(heaps.counters().unwrap().twins.unwrap().twins, 0);
+    assert_eq!(heaps.use_at(first as u64).unwrap().unwrap().0, in_place);
+    let (second_in_place, _) = heaps.use_at(second as u64).unwrap().unwrap();
+    assert_eq!(
+        execute(&heaps).twins_unseen_reads,
+        2,
+        "the twin and the read"
+    );
+    assert_eq!(
+        heaps.use_at(second as u64).unwrap().unwrap().0,
+        second_in_place
+    );
+    assert_eq!(execute(&heaps).twins_unseen_reads, 0, "counted once");
+    drop(heaps);
+    free(first);
+    free(second);
 }

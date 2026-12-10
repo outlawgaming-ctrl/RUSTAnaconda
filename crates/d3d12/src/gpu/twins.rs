@@ -11,12 +11,13 @@
 //! The job runs on the direct queue's submitter thread, in queue order
 //! before the lists of the execute that sent it ([`Queue::in_order`]), so
 //! the copies are ordered before every list that binds a twin with no
-//! wait. It reads and resets each twin's written pages with one call
-//! (`GetWriteWatch` with `WRITE_WATCH_FLAG_RESET`), so no write between a
-//! read and a reset is lost, and it resets before the GPU copies: a write
-//! that lands during the copy is listed again at the next execute. The
-//! GPU copies from the buffer placed over the title's own pages, so no CPU
-//! thread touches the bytes and no staging memory exists.
+//! wait. Each twin's [`WriteWatch`] (`anaconda_watch`) reads and resets
+//! its written pages with one call, so no write between a read and a
+//! reset is lost, and it resets before the GPU copies: a write that lands
+//! during the copy is listed again at the next execute. A new watch starts
+//! all dirty, so a new twin is copied whole. The GPU copies from the
+//! buffer placed over the title's own pages, so no CPU thread touches the
+//! bytes and no staging memory exists.
 //!
 //! [`Queue::in_order`]: super::queue::Queue::in_order
 
@@ -27,7 +28,8 @@ use super::tiles::{read_back, run_once};
 use super::timeline::Timeline;
 use super::title_memory::TitleMemory;
 use anaconda_memory::twins::{coalesce, Run, TwinCounts};
-use std::ffi::c_void;
+use anaconda_watch::{WriteWatch, MEM_WRITE_WATCH};
+use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 use windows::core::Interface;
@@ -37,22 +39,11 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON,
 };
 use windows::Win32::System::Memory::{
-    GetWriteWatch, ResetWriteWatch, VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE,
-    MEM_RESERVE, PAGE_READWRITE, VIRTUAL_ALLOCATION_TYPE,
+    VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+    VIRTUAL_ALLOCATION_TYPE,
 };
 
-/// `MEM_WRITE_WATCH`: the OS keeps which pages of a reserve are written.
-/// Named here, as the `windows` crate keeps it in a feature the crate
-/// does not take.
-pub const MEM_WRITE_WATCH: u32 = 0x20_0000;
-/// `WRITE_WATCH_FLAG_RESET`: a watch read resets the pages it lists.
-const WRITE_WATCH_FLAG_RESET: u32 = 1;
-/// The most written pages one watch read lists. An array that comes back
-/// full is taken as a whole copy, so nothing rests on what the OS does
-/// with the pages it did not list.
-const WATCH_PAGES_MOST: usize = 4096;
-
-/// A twin made for a region: its buffer and when it was made.
+/// A twin's card-memory buffer for a region of `len` bytes.
 pub(crate) fn make_twin(device: &ID3D12Device, len: u64) -> Result<ID3D12Resource, String> {
     committed(
         device,
@@ -63,98 +54,39 @@ pub(crate) fn make_twin(device: &ID3D12Device, len: u64) -> Result<ID3D12Resourc
     )
 }
 
-/// Whether the OS watches writes to the `len` bytes at `base`: a plain
-/// reserve made with `MEM_WRITE_WATCH`. Lists nothing and resets nothing.
-pub(crate) fn watched(base: u64, len: u64) -> bool {
-    let mut one = [std::ptr::null_mut::<c_void>(); 1];
-    let mut count = one.len();
-    let mut granularity = 0u32;
-    // SAFETY: a query only; every pointer outlives the call. Memory the OS
-    // does not watch is refused, not touched.
-    let failed = unsafe {
-        GetWriteWatch(
-            0,
-            base as *const c_void,
-            len as usize,
-            Some(one.as_mut_ptr()),
-            Some(&mut count),
-            Some(&mut granularity),
-        )
-    };
-    failed == 0
-}
-
-/// Resets the watch over the `len` bytes at `base`: false when the OS
-/// refuses.
-fn reset(base: u64, len: u64) -> bool {
-    // SAFETY: a reset only; the OS refuses memory it does not watch.
-    unsafe { ResetWriteWatch(base as *const c_void, len as usize) == 0 }
-}
-
-/// What one watch read of a region found.
-enum Written {
-    /// The written pages' offsets from the base, and the page size.
-    Pages(Vec<u64>, u64),
-    /// The array came back full: more may be written.
-    Full,
-}
-
-/// Reads and resets the written pages of the `len` bytes at `base`, into
-/// `addresses`; why not when the OS refuses.
-fn read_and_reset(base: u64, len: u64, addresses: &mut [usize]) -> Result<Written, String> {
-    let mut count = addresses.len();
-    let mut granularity = 0u32;
-    // SAFETY: `addresses` holds `count` pointer-sized entries; every
-    // pointer outlives the call.
-    let failed = unsafe {
-        GetWriteWatch(
-            WRITE_WATCH_FLAG_RESET,
-            base as *const c_void,
-            len as usize,
-            Some(addresses.as_mut_ptr().cast()),
-            Some(&mut count),
-            Some(&mut granularity),
-        )
-    };
-    if failed != 0 {
-        return Err(format!(
-            "GetWriteWatch refused the {len:#x} bytes at {base:#x}"
-        ));
-    }
-    if count == addresses.len() {
-        return Ok(Written::Full);
-    }
-    let pages = addresses[..count]
-        .iter()
-        .map(|&at| (at as u64).wrapping_sub(base))
-        .collect();
-    Ok(Written::Pages(pages, u64::from(granularity)))
+/// A twin made for a region: the buffer draws bind, and the write watch
+/// over the region's title pages that says what to copy into it.
+#[derive(Clone, Debug)]
+pub(crate) struct MadeTwin {
+    /// The card-memory buffer.
+    pub buffer: ID3D12Resource,
+    /// Made with the buffer, so a new twin starts all dirty. Locked only
+    /// by the copy job, on the submitter thread.
+    pub watch: Arc<Mutex<WriteWatch>>,
 }
 
 /// One twin as an execute's copy job sees it.
+#[derive(Clone)]
 pub(crate) struct CopyIn {
     /// The region's title address.
     pub base: u64,
     /// Its bytes.
     pub len: u64,
     /// The twin.
-    pub twin: ID3D12Resource,
+    pub twin: MadeTwin,
     /// The buffer over the title's pages, the copies' source.
     pub source: ID3D12Resource,
-    /// A new twin, copied whole after a reset.
-    pub first: bool,
 }
 
-/// What the copy job keeps from one execute to the next: its list, the
-/// watch's address array, and where it says what it did. Used on the
-/// submitter thread only, behind a lock no other thread waits on.
+/// What the copy job keeps from one execute to the next: its list and
+/// where it says what it did. Used on the submitter thread only, behind
+/// a lock no other thread waits on.
 pub(crate) struct Copier {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
-    addresses: Vec<usize>,
     counts: Arc<TwinCounts>,
-    /// The regions whose watch read failed: copied whole, and to leave
-    /// the twins at the next execute.
+    /// The regions whose copy-in failed: copied whole, and to leave the
+    /// twins at the next execute.
     failed: Arc<Mutex<Vec<u64>>>,
     /// Failed when the job cannot copy, so the replay ends rather than
     /// draws reading a stale twin.
@@ -184,63 +116,60 @@ impl Copier {
         Ok(Copier {
             allocator,
             list,
-            addresses: vec![0; WATCH_PAGES_MOST],
             counts,
             failed,
             timeline: gpu.queue().shared_timeline(),
         })
     }
 
-    /// The runs of `copy` to bring into its twin, counted: the written
-    /// pages, or the whole region when it is new, its watch read came
-    /// back full, or failed (then said in `failed`).
-    fn runs(&mut self, copy: &CopyIn) -> Vec<Run> {
-        let whole = vec![Run {
-            offset: 0,
-            bytes: copy.len,
-        }];
-        let read = if copy.first {
-            match reset(copy.base, copy.len) {
-                true => Ok(Written::Full),
-                false => Err(format!("ResetWriteWatch refused {:#x}", copy.base)),
-            }
-        } else {
-            read_and_reset(copy.base, copy.len, &mut self.addresses)
-        };
-        let dirty = read.and_then(|written| match written {
-            Written::Full => Ok(None),
-            Written::Pages(pages, page_bytes) => coalesce(pages, page_bytes, copy.len).map(Some),
+    /// The runs of `copy` to bring into its twin, counted: the pages
+    /// written since its watch was last read (all of them for a new
+    /// twin), or the whole region when the read fails (then said in
+    /// `failed`).
+    fn runs(&self, copy: &CopyIn) -> Vec<Run> {
+        let written = lock(&copy.twin.watch).take().map_err(|e| e.to_string());
+        let dirty = written.and_then(|written| {
+            // Inside the region: the watch refuses a page outside it.
+            let offsets: Vec<Range<u64>> = written
+                .iter()
+                .map(|r| r.start - copy.base..r.end - copy.base)
+                .collect();
+            coalesce(&offsets, copy.len)
         });
         match dirty {
-            Ok(Some(dirty)) => {
+            Ok(dirty) if dirty.bytes() == copy.len => {
+                self.counts.copied_whole(copy.len);
+                dirty.runs
+            }
+            Ok(dirty) => {
                 self.counts.copied(&dirty);
                 dirty.runs
             }
-            Ok(None) => {
-                self.counts.copied_whole(copy.len);
-                whole
-            }
             Err(why) => {
                 eprintln!(
-                    "[graphics] VRAM twins: {why}; the region is copied whole and leaves the twins"
+                    "[graphics] VRAM twins: the watch of {:#x}: {why}; the region is copied whole and leaves the twins",
+                    copy.base
                 );
-                // A reset now: the whole copy below covers every write
-                // before it, so the next read lists only later ones.
-                reset(copy.base, copy.len);
                 lock(&self.failed).push(copy.base);
                 self.counts.copied_whole(copy.len);
-                whole
+                vec![Run {
+                    offset: 0,
+                    bytes: copy.len,
+                }]
             }
         }
     }
 
     /// Records and runs the copies of `copies` on `queue`; why not.
+    // shortcut: the copies go on the direct queue, ahead of the lists in
+    // queue order, not on a copy queue with a fence wait as design §2.2
+    // has it; move them to a copy queue once a run shows the job's time on
+    // the direct queue matters.
     fn run(&mut self, queue: &ID3D12CommandQueue, copies: &[CopyIn]) -> Result<(), String> {
         let started = Instant::now();
-        let runs: Vec<(usize, Vec<Run>)> = copies
+        let runs: Vec<(&CopyIn, Vec<Run>)> = copies
             .iter()
-            .enumerate()
-            .map(|(i, copy)| (i, self.runs(copy)))
+            .map(|copy| (copy, self.runs(copy)))
             .filter(|(_, runs)| !runs.is_empty())
             .collect();
         let bytes: u64 = runs.iter().flat_map(|(_, r)| r).map(|r| r.bytes).sum();
@@ -256,11 +185,10 @@ impl Copier {
                 self.list
                     .Reset(&self.allocator, None)
                     .map_err(|e| format!("cannot reset the twins' list: {e}"))?;
-                for (i, runs) in &runs {
-                    let copy = &copies[*i];
+                for (copy, runs) in &runs {
                     for run in runs {
                         self.list.CopyBufferRegion(
-                            &copy.twin,
+                            &copy.twin.buffer,
                             run.offset,
                             &copy.source,
                             run.offset,
@@ -283,8 +211,8 @@ impl Copier {
     }
 }
 
-/// The lock, also after a panic poisoned it: the copier and the failed
-/// list stay whole.
+/// The lock, also after a panic poisoned it: the copier, a watch and the
+/// failed list stay whole.
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -293,7 +221,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// [`Queue::in_order`](super::queue::Queue::in_order). The buffers stay
 /// alive in it until the submitter thread has put the copies on the queue,
 /// and the settle of the execute that sent it waits for their fence value.
-pub(crate) fn job(copier: Arc<Mutex<Option<Copier>>>, copies: Vec<CopyIn>) -> InOrder {
+pub(crate) fn job(copier: Arc<Mutex<Option<Copier>>>, copies: Arc<[CopyIn]>) -> InOrder {
     Box::new(move |queue| {
         let mut copier = lock(&copier);
         let Some(copier) = copier.as_mut() else {
@@ -365,6 +293,8 @@ fn pattern(at: usize) -> u8 {
 /// pattern, a write after a reset is the one page listed, and its copy
 /// reaches the twin. Run once before the title starts, on host memory of
 /// its own; why not when any step fails.
+// The watch lists one range here.
+#[allow(clippy::single_range_in_vec_init)]
 pub fn probe(gpu: &GpuContext) -> Result<(), String> {
     let mut memory = ProbeMemory::new()?;
     for (at, byte) in memory.bytes().iter_mut().enumerate() {
@@ -377,6 +307,7 @@ pub fn probe(gpu: &GpuContext) -> Result<(), String> {
     let opened = unsafe { TitleMemory::open(gpu.device(), memory.base.cast()) }
         .map_err(|why| format!("no heap opens over write-watched memory: {why}"))?;
     let twin = make_twin(gpu.device(), len)?;
+    let mut watch = WriteWatch::new(base, len).map_err(|e| e.to_string())?;
     let copy = |offset: u64, bytes: u64| {
         // SAFETY: both buffers live past the wait; on a failure they are
         // leaked below.
@@ -385,8 +316,11 @@ pub fn probe(gpu: &GpuContext) -> Result<(), String> {
         })
     };
     let checked = (|| {
-        if !reset(base, len) {
-            return Err("ResetWriteWatch refused the probe's memory".to_string());
+        let all = watch
+            .take()
+            .map_err(|e| format!("the watch refused the probe's memory: {e}"))?;
+        if all != [base..base + len] {
+            return Err(format!("a new watch lists {all:#x?}, not the whole memory"));
         }
         copy(0, len)?;
         let whole = read_back(gpu, &twin, 0, PROBE_BYTES)?;
@@ -395,14 +329,11 @@ pub fn probe(gpu: &GpuContext) -> Result<(), String> {
         }
         let written = PROBE_PAGE * PAGE;
         memory.bytes()[written] = PROBE_BYTE;
-        let mut addresses = vec![0usize; WATCH_PAGES_MOST];
-        let pages = match read_and_reset(base, len, &mut addresses)? {
-            Written::Pages(pages, _) => pages,
-            Written::Full => return Err("the watch lists every page".into()),
-        };
-        if pages != [written as u64] {
+        let page_at = base + written as u64;
+        let pages = watch.take().map_err(|e| e.to_string())?;
+        if pages != [page_at..page_at + PAGE as u64] {
             return Err(format!(
-                "the watch lists pages {pages:#x?}, not the one written at {written:#x}"
+                "the watch lists {pages:#x?}, not the page written at {page_at:#x}"
             ));
         }
         copy(written as u64, PAGE as u64)?;
