@@ -32,7 +32,8 @@ pub struct Ended {
     /// ([`counters_text`]).
     pub counters: String,
     /// The memory held at the end, as one `[measure] memory` line
-    /// ([`memory_line`]).
+    /// ([`memory_line`]) and the `[measure] sections` line after it
+    /// ([`memory_text`]).
     pub memory: String,
 }
 
@@ -117,9 +118,7 @@ pub fn run(
     let MemoryLines { every, write } = memory;
     anaconda_api::memory_line_every(
         every,
-        Box::new(move |frame| {
-            write(&memory_line(Some(frame), lines_counts(), lines_vram()).to_string())
-        }),
+        Box::new(move |frame| write(&memory_text(Some(frame), lines_counts(), lines_vram()))),
     );
     if let Some((after, report)) = limit {
         let (stubs, hatches) = (Arc::clone(&stubs), Arc::clone(&hatches));
@@ -128,7 +127,7 @@ pub fn run(
             std::thread::sleep(after);
             let host = host_counts();
             let counters = counters_text(&hatches, host);
-            let memory = memory_line(None, host, vram()).to_string();
+            let memory = memory_text(None, host, vram());
             report(at_limit(after, &stubs, &hatches, counters, memory));
             // The title's threads cannot be stopped one by one: the process ends.
             std::process::exit(1);
@@ -146,7 +145,7 @@ pub fn run(
         stubs: stubs.report_text(),
         hatches: hatch_text(&hatches),
         counters: counters_text(&hatches, host),
-        memory: memory_line(None, host, vram()).to_string(),
+        memory: memory_text(None, host, vram()),
     })
 }
 
@@ -253,6 +252,19 @@ fn at_limit(
         counters,
         memory,
     }
+}
+
+/// The `[measure] memory` line at `frame` (`None` at the end of a run),
+/// then the `[measure] sections` line of what the run did with each 2 MiB
+/// section of GPU-visible memory (step 67.1): both read running totals
+/// only.
+fn memory_text(
+    frame: Option<u64>,
+    host: Option<HostCounters>,
+    vram: Option<VideoMemory>,
+) -> String {
+    let sections = anaconda_memory::sections::run_sections().line(frame);
+    format!("{}\n{sections}", memory_line(frame, host, vram))
 }
 
 /// The `[measure] memory` line at `frame` (`None` at the end of a run):
@@ -429,6 +441,21 @@ mod tests {
                 && line.contains(", host compute text compiling busy, host keys aside busy, ")
                 && line.ends_with(", host text queued 0 KiB"),
             "{line}"
+        );
+    }
+
+    #[test]
+    fn the_sections_line_follows_the_memory_line() {
+        let text = memory_text(Some(600), None, None);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(
+            lines[0].starts_with("[measure] memory: frame 600, "),
+            "{text}"
+        );
+        assert!(
+            lines[1].starts_with("[measure] sections: frame 600, "),
+            "{text}"
         );
     }
 

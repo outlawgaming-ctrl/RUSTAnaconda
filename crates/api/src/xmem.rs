@@ -13,6 +13,7 @@
 
 use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
+use anaconda_memory::sections::{run_sections, Placed};
 use anaconda_native::{with_run, HostTable, RunContext};
 use std::ffi::c_void;
 
@@ -77,6 +78,12 @@ extern "win64" fn x_mem_virtual_alloc(
     let (allocation, protection) = host_flags(allocation, protection);
     let memory = os::virtual_alloc(address, size, allocation, protection);
     if gpu && !memory.is_null() {
+        let placed = if address.is_null() {
+            Placed::ByHost
+        } else {
+            Placed::ByTitle
+        };
+        run_sections().committed(memory as u64, size as u64, placed);
         with_run(|r| track(r, memory as u64, size as u64));
     }
     memory
