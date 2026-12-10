@@ -10,6 +10,12 @@
 //! dropped, and one asked for again is made again on the asking thread
 //! ([`text_counts`]). So the texts of entries no draw asks for do not grow
 //! the heap for the whole run.
+//!
+//! What a text is made again from is the rebuild's own: the api side keeps
+//! a copy of the title's shader code ([`KeptCode`]), shared by every text
+//! lowered from it, so a text is made again also after the title freed or
+//! reused that code. The copy goes with the rebuild once the text is
+//! released, so only texts not yet compiled keep code.
 
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
@@ -38,6 +44,9 @@ static LIVE: AtomicUsize = AtomicUsize::new(0);
 static EVICTED: AtomicU64 = AtomicU64::new(0);
 static REBUILT: AtomicU64 = AtomicU64::new(0);
 static LOST: AtomicU64 = AtomicU64::new(0);
+/// [`KeptCode`]s alive, and their bytes.
+static CODE_KEPT: AtomicU64 = AtomicU64::new(0);
+static CODE_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// The rebuildable texts held, oldest first: what the bound drops from.
 /// An entry whose text is gone is skipped when reached.
@@ -61,6 +70,10 @@ pub struct TextCounts {
     /// Dropped texts asked for again that could not be made again, or came
     /// out other than they were.
     pub lost: u64,
+    /// [`KeptCode`]s alive: the shader code the rebuilds make texts from.
+    pub code_kept: u64,
+    /// Their bytes.
+    pub code_bytes: usize,
 }
 
 /// What the bound on shader text has done so far, read with no lock.
@@ -70,11 +83,45 @@ pub fn text_counts() -> TextCounts {
         evicted: EVICTED.load(Ordering::Relaxed),
         rebuilt: REBUILT.load(Ordering::Relaxed),
         lost: LOST.load(Ordering::Relaxed),
+        code_kept: CODE_KEPT.load(Ordering::Relaxed),
+        code_bytes: CODE_BYTES.load(Ordering::Relaxed),
     }
 }
 
-/// Makes a dropped text again: `None` when it cannot be.
-pub type Rebuild = Box<dyn Fn() -> Option<String> + Send + Sync>;
+/// Makes a dropped text again: `None` when it cannot be. Shared, so it is
+/// called with no lock held.
+pub type Rebuild = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// A copy of shader code a [`Rebuild`] lowers again, counted in
+/// [`TextCounts`] while it lives: the title may free or reuse its own.
+pub struct KeptCode(Box<[u8]>);
+
+impl KeptCode {
+    /// Keeps a copy of `code`.
+    pub fn new(code: &[u8]) -> KeptCode {
+        CODE_KEPT.fetch_add(1, Ordering::Relaxed);
+        CODE_BYTES.fetch_add(code.len(), Ordering::Relaxed);
+        KeptCode(code.into())
+    }
+
+    /// The code.
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for KeptCode {
+    fn drop(&mut self) {
+        CODE_KEPT.fetch_sub(1, Ordering::Relaxed);
+        CODE_BYTES.fetch_sub(self.0.len(), Ordering::Relaxed);
+    }
+}
+
+impl fmt::Debug for KeptCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "KeptCode({} bytes)", self.0.len())
+    }
+}
 
 /// Where a [`ShaderText`]'s text is.
 enum Slot {
@@ -93,9 +140,11 @@ pub struct ShaderText {
     /// The text until released or evicted; a compile worker's job may
     /// hold a clone a little longer.
     text: Mutex<Slot>,
-    /// How to make the text again, and the bound it is kept under; only
-    /// then can it be evicted.
-    rebuild: Option<(Rebuild, usize)>,
+    /// How to make the text again, until it is released: only with one
+    /// can it be evicted.
+    rebuild: Mutex<Option<Rebuild>>,
+    /// The bound a rebuildable text is kept under.
+    bound: Option<usize>,
     /// Itself, to enter [`HELD`] again once made again.
     me: Weak<ShaderText>,
 }
@@ -123,11 +172,13 @@ impl ShaderText {
 
     fn made(text: Arc<str>, rebuild: Option<(Rebuild, usize)>, me: Weak<ShaderText>) -> ShaderText {
         LIVE.fetch_add(text.len(), Ordering::Relaxed);
+        let (rebuild, bound) = rebuild.unzip();
         ShaderText {
             len: text.len(),
             id: OnceLock::new(),
             text: Mutex::new(Slot::Held(text)),
-            rebuild,
+            rebuild: Mutex::new(rebuild),
+            bound,
             me,
         }
     }
@@ -166,7 +217,8 @@ impl ShaderText {
         }
         // Made with the lock free: two threads may both make it, the
         // first to store it wins.
-        let made = self.rebuild.as_ref().and_then(|(rebuild, _)| rebuild());
+        let rebuild = self.rebuild_lock().clone();
+        let made = rebuild.and_then(|rebuild| rebuild());
         let made: Option<Arc<str>> = made
             .filter(|text| {
                 text.len() == self.len && self.id.get().map_or(true, |id| *id == TextId::of(text))
@@ -191,10 +243,11 @@ impl ShaderText {
     }
 
     /// Drops the text, its id and length kept, for good: it is not made
-    /// again. Uncounted from [`shader_text_bytes`] once, however often it
-    /// is called.
+    /// again, so its rebuild and the code that holds go too. Uncounted from
+    /// [`shader_text_bytes`] once, however often it is called.
     pub fn release(&self) {
         self.id();
+        drop(self.rebuild_lock().take());
         let was = std::mem::replace(&mut *self.slot(), Slot::Released);
         if matches!(was, Slot::Held(_)) {
             LIVE.fetch_sub(self.len, Ordering::Relaxed);
@@ -216,7 +269,7 @@ impl ShaderText {
     /// Enters a rebuildable text as the newest in [`HELD`], then evicts
     /// the oldest others while the texts held are over its bound.
     fn admit(&self) {
-        let Some((_, bound)) = self.rebuild else {
+        let Some(bound) = self.bound else {
             return;
         };
         let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
@@ -247,6 +300,11 @@ impl ShaderText {
     /// leaves it whole.
     fn slot(&self) -> MutexGuard<'_, Slot> {
         self.text.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The text's rebuild, as [`slot`](Self::slot) is read.
+    fn rebuild_lock(&self) -> MutexGuard<'_, Option<Rebuild>> {
+        self.rebuild.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -362,7 +420,7 @@ mod tests {
         again: Option<String>,
     ) -> Arc<ShaderText> {
         let made = Arc::clone(made);
-        let rebuild: Rebuild = Box::new(move || {
+        let rebuild: Rebuild = Arc::new(move || {
             made.fetch_add(1, Ordering::Relaxed);
             again.clone()
         });
@@ -415,6 +473,27 @@ mod tests {
             "a text with no rebuild is not evicted, and the loop ends"
         );
         assert!(unbuilt.text().is_some());
+    }
+
+    #[test]
+    fn a_release_drops_the_rebuild_and_the_code_it_keeps() {
+        let _one = COUNTING.lock().unwrap_or_else(PoisonError::into_inner);
+        let code = Arc::new(KeptCode::new(&[7; LONG]));
+        let before = text_counts();
+        let kept = Arc::clone(&code);
+        let rebuild: Rebuild = Arc::new(move || Some(kept.bytes().len().to_string()));
+        let text = ShaderText::rebuildable("t".repeat(LONG), rebuild, usize::MAX);
+        drop(code);
+        assert_eq!(
+            text_counts().code_bytes,
+            before.code_bytes,
+            "the rebuild holds it"
+        );
+        text.release();
+        let after = text_counts();
+        // No other test here keeps code, so the counts are exact.
+        assert_eq!(after.code_bytes + LONG, before.code_bytes, "{after:?}");
+        assert_eq!(after.code_kept + 1, before.code_kept);
     }
 
     #[test]

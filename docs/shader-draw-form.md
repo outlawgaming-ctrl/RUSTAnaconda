@@ -6060,7 +6060,16 @@ compute, and drawn from what the waves exported.
     lowered again and lost; compute entries left; the objects kept for
     the run by kind, with their count and bytes (resources over title
     memory among them); with a host GPU its compute text compiling, keys
-    aside and text queued. Each is a running total kept where the holder
+    aside and text queued. (66c) On Windows the line also splits resident
+    memory (`PROCESS_MEMORY_COUNTERS_EX2`, Windows 10 22H2 with the
+    September 2023 update or later; left out on an older system): private
+    and shared resident, private commit (the commit charge) and shared
+    commit, so the title's memory in page-file sections (shared) is told
+    from the host's own (Rust heap, driver, compiler); and counts the
+    title memory the host holds views or heaps of: `title page views`
+    (the views of physical-page sections mapped into the title's ranges)
+    and `title heaps opened` (heaps the host GPU opened over title
+    commits), each its count and bytes. Each is a running total kept where the holder
     adds or removes, so the line walks no map; a holder another thread
     has locked reads `busy` rather than waiting.
     (b) A resource counts its references (`AddRef`, `Release`). After a
@@ -6083,10 +6092,18 @@ compute, and drawn from what the waves exported.
     compiled. The texts not yet compiled are kept under
     `ANACONDA_DRAW_TEXT_MIB` (`Kind::Performance`, 512; 0 reads as 512):
     past it the oldest are dropped, and one the host then asks for is
-    lowered again from the title's code, read again at its address and
-    checked by its hash, on the thread that asked: `Hatch::DrawTextRebuilt`.
-    When that code is gone or other, `Hatch::DrawTextLost` and its
-    pipeline is refused. The newest text is never dropped.
+    lowered again on the thread that asked: `Hatch::DrawTextRebuilt`.
+    (66c) It is lowered from a copy of the title's code kept when the half
+    was first lowered (`anaconda_memory::KeptCode`), one copy for every
+    half of the same code (by its SHA-256), not from the title's memory:
+    a long replay read it again at its address and lost thousands of texts, as
+    the title had freed or reused that code. So `Hatch::DrawTextLost`, its
+    pipeline refused, now means only that the lowering itself failed, a
+    bug. The kept code is not part of the `ANACONDA_DRAW_TEXT_MIB` bound,
+    as a bound on it would bring the loss back: it goes with the text's
+    rebuild once the text is released, so only halves with a text not yet
+    compiled keep code, and the memory line counts it (`draw code N kept
+    in X`). The newest text is never dropped.
     (d) The report, vertex, pixel, mesh, draw entries and compute program
     caches are keyed by the SHA-256 of the title's code, taken once
     where the code is read for the pipeline and passed down, not by a
@@ -6112,16 +6129,25 @@ compute, and drawn from what the waves exported.
     unread, a released buffer forgotten by the write targets and by the
     replay's written and stale sets, a release let go only after the
     next execute, shader text held once and counted once, the text bound
-    dropping the oldest and making it again, a text lost when its code is
-    other, the compute entry bound and its rebuild counted, the program
-    numbers by hash); the guards of (b), (c), (e), the text bound and the
-    write targets' forgetting each seen failing without them. No test
-    lowers a real container a second time: the tests hold no title code.
-    The WARP test of a released resource's texture going once the
-    execute after its release has settled is compiled only. Not run on WARP or in the game; nothing
-    measured.
+    dropping the oldest and making it again, (66c) a dropped text made
+    again the same after the title's code was overwritten, a text lost
+    only when its lowering fails, one kept copy for two halves of one
+    code, a release dropping the kept code, the live block counts, the
+    compute entry bound and its rebuild counted, the program numbers by
+    hash); the guards of (b), (c), (e), the text bound and the write
+    targets' forgetting each seen failing without them, and (66c) the
+    kept copy and its drop at release each seen failing without them.
+    The resident split's test runs on Windows only; it is compiled for a
+    Windows target here, not run. No test lowers a real container a
+    second time: the tests hold no title code. The WARP test of a
+    released resource's texture going once the execute after its
+    release has settled is compiled only. Not run on WARP or in the
+    game; nothing measured.
     What a run must show: the memory line flat after load; `draw text`
-    at or under its bound; `committed waiting to free` near 0;
+    at or under its bound; `committed waiting to free` near 0; `lost` 0
+    and `draw code` well under `draw text`; how much of resident memory
+    is shared (mostly title, also mapped images) and how much private
+    (host);
     `DrawTextRebuilt`, `DrawTextLost` and `ComputeEntryRebuilt` and their
     cost; the objects kept by kind, to choose what to free next; pipeline
     create time no worse than before.

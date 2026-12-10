@@ -526,14 +526,16 @@ pub enum Hatch {
     /// a run shows none.
     ComputeEntryRebuilt,
     /// A draw entry text dropped to stay under `ANACONDA_DRAW_TEXT_MIB` was
-    /// lowered again from the title's code when the host asked for it: the
+    /// lowered again from the copy of the title's code kept for it when the
+    /// host asked for it: the
     /// lowering ran twice, the second time on the thread that asked
     /// (docs/shader-draw-form.md §12.4 step 66). Counted once per such
     /// lowering. Removed when draw halves are lowered at first draw.
     DrawTextRebuilt,
     /// A draw entry text dropped for the bound could not be lowered again:
-    /// the title's code at its address is gone or other. Its pipeline is
-    /// refused (§12.4 step 66). Removed with `DrawTextRebuilt`.
+    /// the lowering of its kept code failed, as it did not the first time,
+    /// so this is a bug. Its pipeline is refused (§12.4 step 66). Removed
+    /// with `DrawTextRebuilt`.
     DrawTextLost,
     /// A call of the queue's page mappings (queue slot 31) served as views
     /// of the pool's pages while `ANACONDA_QUEUE_TILE_MAPPINGS` asks for
