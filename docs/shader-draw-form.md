@@ -6301,18 +6301,24 @@ compute, and drawn from what the waves exported.
     reserves are made with `MEM_WRITE_WATCH`, and before each execute a
     job on the queue's submitter thread, in queue order before the
     execute's lists (`Queue::in_order`), reads and resets each twin's
-    written pages (`GetWriteWatch` with the reset flag), joins them into
-    runs (neighbours, then gaps up to 64 KiB, then 64 KiB and 2 MiB grain
-    past 64 runs) and copies each run from the in-place buffer to the twin
-    on the GPU. A new twin is reset and copied whole; an address array
-    that comes back full is a whole copy too. The reset precedes the copy,
-    so a write during the copy is copied again next time. The execute's
-    settle also waits for the job's fence value, so no heap closes or
-    frees under a copy. The copies run on the direct queue, not a copy
-    queue.
-    Not twinned, kept on the in-place path and counted: a region a
-    dispatch is given or a value write names (`Hatch::TwinGpuWritten`; a
-    twin made before is retired at that use), since a twin the GPU writes
+    written pages with the `anaconda-watch` crate (`WriteWatch::take`:
+    `GetWriteWatch` with the reset flag, 64 MiB a query with room for
+    every page, into the 2 MiB / 64 KiB / 4 KiB `DirtyPages`), joins the
+    ranges it gives into runs (gaps up to 64 KiB, then 64 KiB and 2 MiB
+    grain past 64 runs) and copies each run from the in-place buffer to
+    the twin on the GPU. A new twin's watch starts all dirty, so it is
+    copied whole. The reset precedes the copy, so a write during the copy
+    is copied again next time. The execute's settle also waits for the
+    job's fence value, so no heap closes or frees under a copy; a failed
+    submit waits for it too. An execute with no list sends no job, and the
+    snapshot of the twins it takes is built again only when the twins
+    change. The copies run on the direct queue, not a copy queue (a
+    `shortcut:` in the code).
+    Not twinned, kept on the in-place path and counted: a region draws
+    read that a dispatch is given or a value write names
+    (`Hatch::TwinGpuWritten`; a twin made before is retired at that use; a
+    dispatch refused for its region changes nothing), since a twin the GPU
+    writes
     needs the tracked readback of §2.3, which is not built (67.5b); a
     section view or other memory `GetWriteWatch` does not take
     (`Hatch::TwinNotWatched`): `MapViewOfFile3` has no write-watch flag,
@@ -6320,10 +6326,20 @@ compute, and drawn from what the waves exported.
     protection over every alias or for tile homes (67.5c); a region that
     does not fit the local budget less a 1 GiB reserve
     (`QueryVideoMemoryInfo`, asked when a twin is first wanted), or whose
-    buffer is refused (`Hatch::TwinSpilled`). A watch read that fails
-    copies the region whole and retires its twin
-    (`Hatch::TwinWatchFailed`); a copy list that cannot be recorded ends
-    the replay rather than leave a twin stale. A start-up probe on host
+    buffer is refused (`Hatch::TwinSpilled`, tried again when its heap
+    opens again). A watch read that fails copies the region whole and
+    retires its twin; a job that cannot be sent retires every twin
+    (`Hatch::TwinCopyFailed`); a copy list that cannot be recorded ends
+    the replay rather than leave a twin stale. A reserve the OS refuses
+    with the flag is made again without it (`Hatch::TwinReserveUnwatched`).
+    The title calls the OS's `ReadFile` itself, and an overlapped or
+    unbuffered read may be written from a locked page list after the
+    watch's reset, which the watch may not list: once the title opens a
+    file with `FILE_FLAG_OVERLAPPED` or `FILE_FLAG_NO_BUFFERING` (the
+    host's `CreateFileW` sees the flags), every twin leaves for the run and
+    none is made again (`Hatch::TwinUnseenReads`), until the write-watch
+    test of such a read (W7) passes on Windows. A failed replay leaves the
+    twins as they are. A start-up probe on host
     memory decides whether the device opens a heap over write-watched
     memory and the watch and copy behave; without it no twin is made and
     no reserve is changed. An integrated adapter makes none.
@@ -6347,15 +6363,18 @@ compute, and drawn from what the waves exported.
     headless, each guard removed on purpose and its test seen failing; the
     reserve flag, the switch's registration and the hatch counts unit
     tested. The Windows write-watch tests (`crates/api/tests/write_watch.rs`:
-    a write listed, the reset flag, a full array, a buffered and an
-    unbuffered file read into a watched page, a section view refused, an
-    unwatched reserve refused) and the WARP tests
+    a write listed, the reset flag, a buffered and an unbuffered file read
+    into a watched page, W7's overlapped unbuffered read pending at a
+    reset, a section view refused, an unwatched reserve refused),
+    `anaconda-watch`'s own and the WARP tests
     (`crates/d3d12/tests/twins.rs`) are compiled only. Not run on Windows,
     on hardware or in the game; nothing measured.
     What a run must show: the write-watch tests passing, the file reads
-    above all, as the title's `ReadFile` writes title memory from the
-    kernel; the WARP tests; on real hardware the `[graphics] VRAM twins:`
+    and W7 above all, as the title's `ReadFile` writes title memory from
+    the kernel; the WARP tests, which print a `skipped:` line when the
+    device refuses a heap over write-watched memory; on real hardware the `[graphics] VRAM twins:`
     line; the three kept-in-RAM counts and their bytes, to see how much of
     the draw-read memory the slice reaches; bytes copied in per frame
-    against the twins' bytes; `TwinWatchFailed` at 0; frame time and GPU
+    against the twins' bytes; `TwinCopyFailed` at 0; `TwinUnseenReads`,
+    to see whether the title opens such files at all; frame time and GPU
     waits against the run with the switch off; frames equal to that run.
