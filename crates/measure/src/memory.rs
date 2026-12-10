@@ -1,6 +1,9 @@
 //! Memory counters: the bytes Rust code holds on the heap and the resident
 //! memory of the whole process, so a run can tell Rust heap growth from
-//! memory a driver or C library takes (coding rule 19).
+//! memory a driver or C library takes (coding rule 19). A [`MemoryLine`]
+//! adds the bytes each large holder keeps, each a running total kept by its
+//! holder, for the periodic `[measure] memory` line
+//! (docs/shader-draw-form.md §12.4 step 66).
 //!
 //! [`Counting`] only counts once a binary installs it, in its own `main.rs`:
 //!

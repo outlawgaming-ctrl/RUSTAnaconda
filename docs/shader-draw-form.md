@@ -6043,3 +6043,57 @@ compute, and drawn from what the waves exported.
     pipeline's creation or the dispatch in its list. If the lost
     pipelines hold the most table entries the fix is the buffered
     tables for mesh waves entries (step 65).
+66. Built, host memory bounded (design §2.1, §2.5; coding rule 19). A
+    long replay's host memory grew for the whole run: every committed
+    resource kept its zeroed host memory for good, each draw entry's text
+    was held up to four times, every distinct shader code was copied as
+    a cache key, and made compute entries the host never took were kept.
+    (a) A `[measure] memory` line every `ANACONDA_MEMORY_LINE_FRAMES`
+    presented frames (`Kind::Debug`, 600; 0 for the end line only):
+    resident, Rust heap, and the bytes of each large holder (committed
+    resources live, made and waiting to free; draw text; compute entries
+    left; with a host GPU its compute text compiling, keys aside and
+    text queued). Each is a running total kept where the holder adds or
+    removes, so the line walks no map; a holder another thread has
+    locked reads `busy` rather than waiting.
+    (b) A resource counts its references (`AddRef`, `Release`). After a
+    committed resource's last release its record leaves the registry at
+    once and its memory, record and host textures go when the host GPU
+    lets go of it: at the next execute, once the replay before it has
+    settled, or when the replay is idle; the memory is freed behind every
+    held write. No wait is added on the title thread. A resource over
+    title memory keeps its record, as descriptors made from it may name
+    its object: `Hatch::ResourceKeptPastRelease`, once per resource.
+    `Map`, `GetDesc` and `GetGPUVirtualAddress` look the object up in the
+    registry and refuse one that is not there.
+    (c) A draw entry's text is held once (`anaconda_memory::ShaderText`);
+    the host's compiled entries and made pipelines are keyed by its
+    SHA-256, hashed when the host first asks, and the text is dropped
+    once its pipeline is made or refused for good and its entries are
+    compiled.
+    (d) The report, vertex, pixel, mesh, draw entries and compute program
+    caches are keyed by the SHA-256 of the title's code, hashed where the
+    code was just read, not by a copy of the code.
+    (e) Made compute entries the host has not taken are kept up to
+    `ANACONDA_COMPUTE_ENTRIES_MIB` (`Kind::Performance`, 256; 0 reads as
+    256). Past it the oldest are dropped and only their code kept; one
+    the host then takes is lowered again on the thread that asked,
+    `Hatch::ComputeEntryRebuilt`. The newest is never dropped.
+    Not bounded: the text of draw entries no draw asks for (the memory
+    line's `draw text`), the code of untaken compute programs, and the
+    host textures of resources over title memory. Where title memory and
+    committed resources live on the GPU is step 67.
+    Proof: compiled for Linux and for a Windows target; unit tested
+    headless (the line and its cadence, reference counts and the last
+    release, an unknown object refused unread, a released resource
+    forgotten by the replay's written and stale sets, shader text held
+    once and counted once, the compute entry bound, its newest kept and
+    its 0 MiB default, the program numbers by hash); the guards of (b),
+    (c), (e), the replay's forgetting and the queued text count each seen
+    failing without them. The WARP test of a released resource's texture
+    going at the next settle is compiled only. Not run on WARP or in the
+    game; nothing measured.
+    What a run must show: the memory line flat after load; `committed
+    waiting to free` near 0; `ComputeEntryRebuilt` and its cost; pipeline
+    create time no worse than before, as the SHA-256 is now taken on the
+    create paths.

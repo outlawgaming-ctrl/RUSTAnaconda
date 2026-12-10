@@ -2,8 +2,11 @@
 //! device object so the title's start-up gets past device creation and a
 //! run shows, method by method, what the translator must serve first.
 //!
-//! Every object serves `AddRef`/`Release` (each lives as long as the
-//! process). The device serves the creations runs 21 and 22 showed, at the
+//! Every object serves `AddRef`/`Release`. A resource counts its
+//! references in its record, and after its last release a committed one's
+//! record and memory go once the host GPU is done with it; a resource over
+//! title memory is kept (docs/shader-draw-form.md §12.4 step 66). Every
+//! other object lives as long as the process. The device serves the creations runs 21 and 22 showed, at the
 //! PC device's slots where their arguments match its shape:
 //! `CreateCommandQueue` (slot 8), `CreateCommandAllocator` (9) and
 //! `CreateFence` (36); and slot 48, which the console's device uses as
