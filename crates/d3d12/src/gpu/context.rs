@@ -16,10 +16,10 @@ use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12CreateDevice, D3D12GetDebugInterface, ID3D12Debug, ID3D12Device,
-    ID3D12DeviceRemovedExtendedData, ID3D12DeviceRemovedExtendedDataSettings,
-    D3D12_AUTO_BREADCRUMB_NODE, D3D12_AUTO_BREADCRUMB_OP_BARRIER,
-    D3D12_AUTO_BREADCRUMB_OP_BEGINSUBMISSION, D3D12_AUTO_BREADCRUMB_OP_CLEARDEPTHSTENCILVIEW,
-    D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW,
+    ID3D12DeviceConfiguration, ID3D12DeviceRemovedExtendedData,
+    ID3D12DeviceRemovedExtendedDataSettings, D3D12_AUTO_BREADCRUMB_NODE,
+    D3D12_AUTO_BREADCRUMB_OP_BARRIER, D3D12_AUTO_BREADCRUMB_OP_BEGINSUBMISSION,
+    D3D12_AUTO_BREADCRUMB_OP_CLEARDEPTHSTENCILVIEW, D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW,
     D3D12_AUTO_BREADCRUMB_OP_CLEARUNORDEREDACCESSVIEW, D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION,
     D3D12_AUTO_BREADCRUMB_OP_COPYRESOURCE, D3D12_AUTO_BREADCRUMB_OP_COPYTEXTUREREGION,
     D3D12_AUTO_BREADCRUMB_OP_DISPATCH, D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH,
@@ -204,8 +204,9 @@ unsafe fn feature<T>(device: &ID3D12Device, feature: D3D12_FEATURE, data: &mut T
         .is_ok()
 }
 
-/// What `device` on `adapter` says about its memory (step 67.0): GPU
-/// upload heaps, whether it is UMA, and the budget.
+/// What `device` on `adapter` says about its memory (step 67.0): the
+/// runtime version it runs on (step 67.0a), GPU upload heaps, whether it is
+/// UMA, and the budget.
 fn device_memory(device: &ID3D12Device, adapter: &Adapter) -> DeviceMemory {
     let mut options16 = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
     // SAFETY: the structure of D3D12_FEATURE_D3D12_OPTIONS16.
@@ -219,7 +220,13 @@ fn device_memory(device: &ID3D12Device, adapter: &Adapter) -> DeviceMemory {
     // SAFETY: the structure of D3D12_FEATURE_ARCHITECTURE; node 0.
     let integrated = unsafe { feature(device, D3D12_FEATURE_ARCHITECTURE, &mut architecture) }
         .then(|| architecture.UMA.as_bool());
+    let runtime = device
+        .cast::<ID3D12DeviceConfiguration>()
+        .ok()
+        // SAFETY: the interface was just given by a live device.
+        .map(|configuration| unsafe { configuration.GetDesc() }.SDKVersion);
     DeviceMemory {
+        runtime,
         upload_heaps,
         integrated,
         dedicated: adapter.dedicated,
@@ -544,6 +551,8 @@ pub struct GpuContext {
     upload_heaps: bool,
     /// Whether the adapter is UMA; `None` when the device did not say.
     integrated: Option<bool>,
+    /// What the device said about its memory when it was made (step 67.0).
+    memory: DeviceMemory,
 }
 
 impl GpuContext {
@@ -566,6 +575,7 @@ impl GpuContext {
             health,
             upload_heaps: memory.upload_heaps == UploadHeaps::Supported,
             integrated: memory.integrated,
+            memory,
         })
     }
 
@@ -620,7 +630,13 @@ impl GpuContext {
     /// Whether the device makes GPU upload heaps: card memory the CPU
     /// writes through a mapped pointer (design §2.1, step 67.0).
     pub fn gpu_upload_heaps(&self) -> bool {
-        self.upload_heaps
+        self.memory.upload_heaps == UploadHeaps::Supported
+    }
+
+    /// What the device said about its memory when it was made: its budget
+    /// as it was then.
+    pub fn memory(&self) -> &DeviceMemory {
+        &self.memory
     }
 
     /// Whether the adapter is UMA (an integrated GPU, or WARP), its card
