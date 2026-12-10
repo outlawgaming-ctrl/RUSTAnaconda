@@ -305,6 +305,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "1 maps nothing at the queue's page mappings (queue slot 31) and refuses every call, as before docs/shader-draw-form.md §12.4 step 60b, to compare against: answered E_NOTIMPL, counted Hatch::PageMappingNotServed once a call. 0 maps and unmaps the title GPU ranges as views of the registered pool's pages, counted Hatch::PageMappingCpuVisible, Hatch::PageMappingRemade and Hatch::PageMappingSplit.",
     },
     Switch {
+        name: "ANACONDA_QUEUE_TILE_MAPPINGS",
+        kind: Kind::Compare { delete_in_step: 9 },
+        default: Default::Flag(false),
+        doc: "1 asks for the queue's page mappings (queue slot 31) as tile mappings of reserved buffers onto the pool's heap (docs/shader-draw-form.md §12.4 step 67.3): the device's tile probe runs once at start and prints one [graphics] line; until the tile path is built, each call is still served as views of the pool, counted Hatch::PageMappingNotTiled. 0 (the default) is the step 60b path, unchanged, and runs no probe. Default on in step 67.6; deleted with the views path's switch in design step 9.",
+    },
+    Switch {
         name: "ANACONDA_RELEASE_WAITS_FOR_GPU",
         kind: Kind::Compare { delete_in_step: 5 },
         default: Default::Flag(false),

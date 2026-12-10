@@ -171,6 +171,15 @@ fn title_gpu(
     // asked for here for `ANACONDA_D3D12_DEBUG` to reach a refusal's line.
     let adapter = Adapter::enumerate(AdapterKind::Hardware, options.debug)?;
     let gpu = Arc::new(GpuContext::new(&adapter)?);
+    if options.queue_tile_mappings {
+        // Before the title runs, on synthetic pages: the gate of §12.4
+        // step 67.3 on this card.
+        let found = anaconda_d3d12::gpu::tiles::probe(&gpu);
+        eprintln!(
+            "[graphics] {}",
+            anaconda_d3d12::gpu::tiles::probe_line(&found)
+        );
+    }
     let device = gpu.device().clone();
     let heaps = TitleHeaps::with_opening(device, options.title_memory)
         .with_unknown_stales_arguments(options.unknown_stales_arguments)
