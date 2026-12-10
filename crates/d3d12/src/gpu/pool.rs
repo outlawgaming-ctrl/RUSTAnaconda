@@ -37,6 +37,7 @@
 use super::context::Adapter;
 use super::queue::InOrder;
 use super::title_memory::TitleMemory;
+use crate::card_memory::CardPath;
 use anaconda_memory::homes::HomeCounts;
 use anaconda_memory::pool::{
     page_runs, ChunkKey, Fault, PoolCounts, PoolKept, Section, Watch, CHUNK_PAGES, TRIM_EVERY_JOBS,
@@ -263,6 +264,8 @@ pub(crate) fn feed(key: ChunkKey, pages: u32, twin: &PoolTwin) -> Result<u64, Po
 /// shared with the twins and the upload homes.
 pub(crate) struct PoolMaker {
     pub(crate) device: ID3D12Device,
+    /// How the twins' card memory is made (step 67.14).
+    pub(crate) card: CardPath,
     pub(crate) adapter: Option<Adapter>,
     /// `ANACONDA_VRAM_MIB`, 0 for none.
     pub(crate) cap: u64,
@@ -303,15 +306,19 @@ impl PoolMaker {
             budget.is_some_and(|(budget, usage)| fits(budget, usage, bytes, 0))
                 && within_cap(self.cap, self.card_bytes(), bytes, 0)
         };
-        if !fitted(bytes) {
+        // The vendor's free bytes are asked before the heap only: once
+        // made, they no longer count it.
+        if !fitted(bytes) || !self.card.has_room(&self.device, bytes) {
             return Err(PoolKept::Spilled);
         }
         let refused = |why: String| {
             eprintln!("[graphics] pool in VRAM: {why}; the chunk stays in system RAM");
             PoolKept::Spilled
         };
-        let memory = TitleMemory::upload(&self.device, bytes).map_err(refused)?;
-        // A heap padded for a map off the grain holds more: judged as is.
+        let memory = TitleMemory::upload(&self.device, self.card, bytes).map_err(refused)?;
+        // A heap padded for a map off the grain holds more: judged as is
+        // against budget and cap; not against the vendor's free bytes
+        // again, as the padding is one 64 KiB grain, far inside the reserve.
         if memory.size() > bytes && !fitted(memory.size()) {
             return Err(PoolKept::Spilled);
         }

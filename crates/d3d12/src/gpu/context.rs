@@ -3,7 +3,9 @@
 //! one.
 
 use super::queue::Queue;
+use crate::card_memory::{choose, CardMemory, NVIDIA_VENDOR_ID};
 use crate::device_memory::{DeviceMemory, UploadHeaps};
+use crate::nvapi;
 use crate::removal::{
     breadcrumb_lines, cut_walk_line, page_fault_lines, Allocation, Breadcrumbs, Removal,
     BREADCRUMB_RING, DRED_NODES_WALKED,
@@ -74,6 +76,8 @@ pub struct Adapter {
     name: String,
     /// Its dedicated memory, as DXGI describes it.
     dedicated: u64,
+    /// Its PCI vendor id, as DXGI describes it.
+    vendor_id: u32,
     kind: AdapterKind,
     /// The debug layer and DRED are on (turned on before any device).
     debug: bool,
@@ -126,6 +130,7 @@ impl Adapter {
             luid: desc.AdapterLuid,
             name: String::from_utf16_lossy(&desc.Description[..len]),
             dedicated: desc.DedicatedVideoMemory as u64,
+            vendor_id: desc.VendorId,
             kind,
             debug,
         })
@@ -147,6 +152,11 @@ impl Adapter {
     /// The adapter's name, for the log.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Its PCI vendor id (`DXGI_ADAPTER_DESC1::VendorId`).
+    pub fn vendor_id(&self) -> u32 {
+        self.vendor_id
     }
 
     /// Which kind of adapter it is.
@@ -628,6 +638,18 @@ impl GpuContext {
     /// writes through a mapped pointer (design §2.1, step 67.0).
     pub fn gpu_upload_heaps(&self) -> bool {
         self.memory.upload_heaps == UploadHeaps::Supported
+    }
+
+    /// Which card memory the CPU can write on this device
+    /// (docs/shader-draw-form.md §12.4 step 67.14). Loads the vendor's
+    /// library only where the device makes no GPU upload heaps and
+    /// `vendor_on` (`ANACONDA_NVAPI_CPU_VIDMEM`) and the adapter is that
+    /// vendor's; no other device is ever handed to it.
+    pub fn card_memory(&self, vendor_on: bool) -> CardMemory {
+        let vendor_adapter = self.adapter.vendor_id() == NVIDIA_VENDOR_ID;
+        choose(self.memory.upload_heaps, vendor_on, vendor_adapter, || {
+            nvapi::loaded()?.vidmem(&self.device)
+        })
     }
 
     /// What the device said about its memory when it was made: its budget

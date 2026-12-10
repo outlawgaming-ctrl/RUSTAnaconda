@@ -108,7 +108,7 @@ pub fn home_in(mapped: u64, mapped_len: u64, len: u64) -> Option<u64> {
 /// home for its life.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HomeKept {
-    /// The device makes no GPU upload heaps, or the start-up probe failed
+    /// The device has no card memory the CPU writes, or the start-up probe failed
     /// (`Hatch::UploadHomeNotAvailable`).
     NotAvailable,
     /// Past the card's budget or `ANACONDA_VRAM_MIB`, or the heap, its

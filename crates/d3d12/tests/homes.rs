@@ -3,13 +3,15 @@
 //! place by a use, the CPU's and the GPU's writes seen by the other, the
 //! frees, a budget and a cap too small, a cap too small for a home's
 //! padding where the device maps its heap off the 64 KiB grain, a draw's read with twins on, and
-//! homes not available. WARP may or may not make GPU upload heaps: a test
-//! that needs them checks the fallback without them, prints one
-//! `skipped:` line and passes. WARP is an integrated adapter, where the
+//! homes not available. WARP may or may not make GPU upload heaps (and
+//! never has the vendor's CPU-visible video memory, step 67.14): a test
+//! that needs card memory the CPU writes checks the fallback without it,
+//! prints one `skipped:` line and passes. WARP is an integrated adapter, where the
 //! host's policy homes nothing, so the tests turn homes on themselves.
 
 #![cfg(windows)]
 
+use anaconda_d3d12::card_memory::{CardMemory, CardPath};
 use anaconda_d3d12::gpu::blit::uploaded;
 use anaconda_d3d12::gpu::homes::{probe, probe_line};
 use anaconda_d3d12::gpu::replay::Unproven;
@@ -39,22 +41,28 @@ fn warp() -> Result<(MutexGuard<'static, ()>, Arc<GpuContext>), String> {
     Ok((turn, Arc::new(gpu)))
 }
 
-/// Heaps on `gpu` with homes on, available as the device says, judged
-/// against `budget`.
+/// The card memory the CPU writes on `gpu`, the vendor's allowed.
+fn card(gpu: &GpuContext) -> CardMemory {
+    gpu.card_memory(true)
+}
+
+/// Heaps on `gpu` with homes on, made as the device can, judged against
+/// `budget`.
 fn heaps(gpu: &GpuContext, budget: u64) -> TitleHeaps {
     TitleHeaps::with_opening(gpu.device().clone(), Opening::FirstUse)
-        .with_upload_homes(gpu.gpu_upload_heaps(), Some(gpu.adapter().clone()))
+        .with_upload_homes(card(gpu).path(), Some(gpu.adapter().clone()))
         .with_home_budget(budget)
 }
 
-/// Whether `gpu` makes upload heaps; else checks that a wanted home falls
-/// back to system RAM, counted, and says the test is skipped.
+/// Whether `gpu` has card memory the CPU writes; else checks that a wanted
+/// home falls back to system RAM, counted, and says the test is skipped.
 fn upload_heaps(gpu: &GpuContext, test: &str) -> bool {
-    if gpu.gpu_upload_heaps() {
+    let card = card(gpu);
+    if card.path().is_some() {
         return true;
     }
     fallback(&heaps(gpu, ROOMY_BUDGET));
-    eprintln!("skipped: {test}: the device makes no GPU upload heaps");
+    eprintln!("skipped: {test}: no card memory the CPU writes: {card}");
     false
 }
 
@@ -85,10 +93,11 @@ fn cpu(address: u64, len: usize) -> Vec<u8> {
 #[test]
 fn h1_the_probe_passes_or_says_why_and_never_panics() {
     let (_turn, gpu) = require_gpu!(warp());
-    let found = probe(&gpu);
+    let card = card(&gpu);
+    let found = probe(&gpu, &card);
     eprintln!("{}", probe_line(&found));
-    if !gpu.gpu_upload_heaps() {
-        assert_eq!(found, Err("the device makes no GPU upload heaps".into()));
+    if let CardMemory::None(why) = card {
+        assert_eq!(found, Err(why));
     }
 }
 
@@ -136,6 +145,12 @@ fn h2_a_home_is_aligned_zeroed_rounded_and_used_in_place() {
 fn h3_a_gpu_write_is_what_the_cpu_reads() {
     let (_turn, gpu) = require_gpu!(warp());
     if !upload_heaps(&gpu, "h3") {
+        return;
+    }
+    if card(&gpu).path() == Some(CardPath::VendorVidmem) {
+        eprintln!(
+            "skipped: h3: a home in the vendor's CPU-visible video memory takes no GPU write"
+        );
         return;
     }
     let heaps = heaps(&gpu, ROOMY_BUDGET);
@@ -274,7 +289,7 @@ fn h6_with_twins_on_a_draw_reads_the_home_and_no_twin_is_made() {
 fn h7_homes_not_available_fall_back_on_any_device() {
     let (_turn, gpu) = require_gpu!(warp());
     let heaps = TitleHeaps::with_opening(gpu.device().clone(), Opening::FirstUse)
-        .with_upload_homes(false, Some(gpu.adapter().clone()));
+        .with_upload_homes(None, Some(gpu.adapter().clone()));
     fallback(&heaps);
     // Homes off: nothing is asked of the GPU at all.
     let off = TitleHeaps::with_opening(gpu.device().clone(), Opening::FirstUse);

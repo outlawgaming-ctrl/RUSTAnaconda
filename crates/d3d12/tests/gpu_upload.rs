@@ -10,6 +10,7 @@
 
 #![cfg(windows)]
 
+use anaconda_d3d12::card_memory::CardPath;
 use anaconda_d3d12::gpu::tiles::{read_back, TILE_BYTES as TILE};
 use anaconda_d3d12::gpu::title_memory::TitleMemory;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
@@ -64,7 +65,7 @@ fn a_gpu_upload_heap_holds_what_the_cpu_wrote_for_the_gpu() {
         eprintln!("GPU upload heaps: not supported on this device; nothing to check");
         return;
     }
-    let home = TitleMemory::upload(gpu.device(), TILE).unwrap();
+    let home = TitleMemory::upload(gpu.device(), CardPath::GpuUpload, TILE).unwrap();
     let written = pattern();
     let at = home.home().expect("an upload home is mapped");
     assert_eq!(at % TILE, 0, "the home is aligned");
