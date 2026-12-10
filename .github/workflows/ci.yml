@@ -21,6 +21,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # Unit tests of the pull request data check (Python standard library).
       - run: python3 -I tools/pr-check/test_pr_check.py
+      # Unit tests of the Agility SDK fetch script, synthetic package, no network.
+      - run: python3 -I tools/agility-sdk/test_fetch.py
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --no-fail-fast
@@ -41,6 +43,9 @@ jobs:
       # FXC and DXC output kept between jobs (crates/d3d12/src/shader_cache.rs):
       # most of the job was compiling the same generated HLSL again.
       ANACONDA_SHADER_CACHE_DIR: ${{ github.workspace }}\..\shader-cache
+      # The Agility SDK is fetched below: the test that needs it fails here
+      # instead of passing on the OS's own D3D12 (§12.4 step 67.0a).
+      ANACONDA_REQUIRE_AGILITY_SDK: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -56,6 +61,11 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
+      # The pinned Agility SDK, hash-checked, outside the checkout; the
+      # tests' devices run on it.
+      - run: |
+          python -I tools/agility-sdk/fetch.py --out "$env:RUNNER_TEMP\agility-sdk"
+          "ANACONDA_AGILITY_SDK_DIR=$env:RUNNER_TEMP\agility-sdk" >> $env:GITHUB_ENV
       # The same tests as cargo test, each in a process of its own: the
       # WARP tests of one process take turns at its one device, those of
       # several run side by side (.config/nextest.toml).
