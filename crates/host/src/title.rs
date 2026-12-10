@@ -651,7 +651,6 @@ fn memory_line(
                 }),
             ),
         ]);
-        if host.twins.is_some() || host.homes.is_some() {
         // The pool's chunk twins, while the pool is keyed (step 67.11).
         let pool = host.pool;
         if host.twins.is_some() || host.homes.is_some() || pool.is_some() {
