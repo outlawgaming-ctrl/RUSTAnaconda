@@ -699,6 +699,61 @@ pub struct KeyBytes {
     pub made: usize,
     /// The keys of descriptions waiting for their entries: their formats.
     pub aside: usize,
+    /// The host's own caches and their bounds (docs/shader-draw-form.md
+    /// §12.4 step 67.13).
+    pub host: HostCaches,
+}
+
+/// What the host GPU side keeps of its own, beyond the keys, and what its
+/// bounds did (docs/shader-draw-form.md §12.4 step 67.13): running totals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostCaches {
+    /// Graphics pipeline states made and kept now.
+    pub pipelines: usize,
+    /// Let go past `ANACONDA_PIPELINES_KEPT`.
+    pub pipelines_dropped: u64,
+    /// Made again when a draw asked for one let go, with the creates' time.
+    pub pipelines_remade: StageTime,
+    /// Executes that ended with more kept than the cap, every one drawn in
+    /// that execute.
+    pub over_kept: u64,
+    /// Compute, mesh waves and wide compute states made (not capped).
+    pub compute_states: usize,
+    /// Compiled draw entry code blobs in memory.
+    pub code_entries: usize,
+    /// Their bytes, under `ANACONDA_COMPILED_CODE_MIB`.
+    pub code_bytes: usize,
+    /// Bytes written to the spill file.
+    pub code_spilled: u64,
+    /// Blobs read back from it.
+    pub code_reread: u64,
+    /// Blobs kept in memory past the bound as the spill file refused them.
+    pub code_spill_failed: u64,
+    /// New compute programs not taken while the texts compiling were over
+    /// `ANACONDA_COMPILE_TEXT_MIB`: their dispatches refused as compiling.
+    pub compute_deferred: u64,
+}
+
+impl fmt::Display for HostCaches {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "host pipelines {} (dropped {}, made again {}, over the cap {}), host compute states \
+             {}, host compiled code {} holding {} bytes (spilled {} bytes, read back {}, spill \
+             refused {}), compute compiles deferred {}",
+            self.pipelines,
+            self.pipelines_dropped,
+            self.pipelines_remade,
+            self.over_kept,
+            self.compute_states,
+            self.code_entries,
+            self.code_bytes,
+            self.code_spilled,
+            self.code_reread,
+            self.code_spill_failed,
+            self.compute_deferred
+        )
+    }
 }
 
 impl fmt::Display for HostCounters {
@@ -722,7 +777,8 @@ impl fmt::Display for HostCounters {
                 compiled,
                 made,
                 aside,
-            }) => write!(f, "compiled {compiled} made {made} aside {aside}"),
+                host,
+            }) => write!(f, "compiled {compiled} made {made} aside {aside}, {host}"),
             None => write!(f, "busy"),
         }
     }
@@ -1127,6 +1183,19 @@ mod tests {
                 compiled: 100,
                 made: 60,
                 aside: 7,
+                host: HostCaches {
+                    pipelines: 5,
+                    pipelines_dropped: 2,
+                    pipelines_remade: stage(1, 3),
+                    over_kept: 0,
+                    compute_states: 4,
+                    code_entries: 3,
+                    code_bytes: 900,
+                    code_spilled: 400,
+                    code_reread: 1,
+                    code_spill_failed: 0,
+                    compute_deferred: 6,
+                },
             }),
             twins: None,
             homes: None,
@@ -1149,7 +1218,10 @@ mod tests {
              queued 17 programs 5 descriptions, marked urgent 9 (7 flagged, \
              6 started by a mark), wanted mesh pipelines 3 (made 2, longest wait 40000 ms, \
              waiting 1, longest so far 9000 ms), widened 2 (made 1, longest wait 70000 ms, \
-             queued 1), key bytes compiled 100 made 60 aside 7"
+             queued 1), key bytes compiled 100 made 60 aside 7, host pipelines 5 (dropped 2, made \
+             again 1 totalling 3 ms, longest 3 ms, over the cap 0), host compute states 4, host \
+             compiled code 3 holding 900 bytes (spilled 400 bytes, read back 1, spill refused 0), \
+             compute compiles deferred 6"
         );
         counters.list_splits = None;
         counters.written = None;

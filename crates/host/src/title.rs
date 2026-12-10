@@ -440,7 +440,9 @@ fn ram_cap(
 
 /// Whether the memory line's holder `name` keeps system RAM the cap's stop
 /// names among the biggest: not the commit split it is ranked against, the
-/// GPU's committed resources or the card's memory. The title's page views
+/// running total of committed resources ever made, or the card's memory.
+/// The committed resources live are Rust heap, so they rank (step 67.13).
+/// The title's page views
 /// are the title's own memory, which the host cannot shed, and rank by the
 /// pages they cover, each once however many views alias it: at most the
 /// commit of their sections, which is charged when a section is made.
@@ -448,7 +450,7 @@ fn holds_ram(name: &str) -> bool {
     const NOT_RAM: [&str; 5] = [
         "private ",
         "shared ",
-        "committed ",
+        "committed made",
         "VRAM ",
         "game memory in VRAM",
     ];
@@ -575,6 +577,25 @@ fn memory_line(
                 keys.map_or(Holder::Busy, |k| bytes(k.aside)),
             ),
             ("host text queued", bytes(host.compile.queued_text_bytes)),
+        ]);
+        // The host's own caches under their bounds (step 67.13).
+        let caches = keys.map(|k| k.host);
+        holders.extend([
+            (
+                "host pipelines",
+                caches.map_or(Holder::Busy, |c| Holder::Count(c.pipelines as u64)),
+            ),
+            (
+                "host compute states",
+                caches.map_or(Holder::Busy, |c| Holder::Count(c.compute_states as u64)),
+            ),
+            (
+                "host compiled code",
+                caches.map_or(Holder::Busy, |c| Holder::Objects {
+                    count: c.code_entries as u64,
+                    bytes: c.code_bytes as u64,
+                }),
+            ),
         ]);
         if host.twins.is_some() || host.homes.is_some() {
             // Title memory in card memory; a twin's region keeps its system
@@ -711,7 +732,10 @@ mod tests {
         assert!(
             line.starts_with("[measure] memory: end, ")
                 && line.contains(", host compute text compiling busy, host keys aside busy, ")
-                && line.ends_with(", host text queued 0 KiB"),
+                && line.contains(", host text queued 0 KiB, ")
+                && line.ends_with(
+                    ", host pipelines busy, host compute states busy, host compiled code busy"
+                ),
             "{line}"
         );
     }
@@ -855,10 +879,12 @@ mod tests {
             .collect();
         assert!(ram.contains(&"draw text"), "{ram:?}");
         assert!(ram.contains(&"title page views"), "{ram:?}");
+        assert!(ram.contains(&"committed resources"), "{ram:?}");
+        assert!(ram.contains(&"host compiled code"), "{ram:?}");
         for name in [
             "private commit",
             "shared resident",
-            "committed resources",
+            "committed made",
             "VRAM twins",
             "game memory in VRAM",
         ] {

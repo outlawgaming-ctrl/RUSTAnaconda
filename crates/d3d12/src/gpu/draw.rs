@@ -12,12 +12,16 @@ use crate::compile_queue::{
     next_ready, reply, try_again, workers, Class, CompileQueue, JobOver, Shared, Stage, Tier,
     Urgent, WorkerTimes,
 };
+use crate::host_heap::{
+    mib_bound, CodeStore, PipelinesKept, COMPILED_CODE_MIB_DEFAULT, COMPILED_CODE_SWITCH,
+    COMPILE_TEXT_MIB_DEFAULT, COMPILE_TEXT_SWITCH, PIPELINES_KEPT_DEFAULT, PIPELINES_KEPT_SWITCH,
+};
 use crate::shader_compiler::{dxc_profile, uses_dxc};
 use anaconda_memory::list::replay::Unresolved;
 use anaconda_memory::list::resolve::DrawFacts;
 use anaconda_memory::{
-    CallingCreates, CompileCounts, ComputeProgram, Descriptions, DrawPipeline, KeyBytes,
-    PipelineCounts, ShaderText, StageTime, TextId,
+    CallingCreates, CompileCounts, ComputeProgram, Descriptions, DrawPipeline, HostCaches,
+    KeyBytes, PipelineCounts, ShaderText, StageTime, TextId,
 };
 use anaconda_pipeline::launch::StageMap;
 use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
@@ -740,6 +744,15 @@ fn stencil_ops(ops: &StencilOps) -> D3D12_DEPTH_STENCILOP_DESC {
 /// An entry's compiled code, or the compiler's refusal.
 type Code = Result<Vec<u8>, String>;
 
+/// A draw entry's compiled code as [`DrawPipelines`] keeps it: shared, not
+/// copied, by every pipeline made from it (docs/shader-draw-form.md §12.4
+/// step 67.13). Empty in `compiled` once moved to the [`CodeStore`]: no
+/// compile gives empty code.
+type Blob = Result<Arc<[u8]>, String>;
+
+/// A compiled entry's key: its text and profile.
+type EntryKey = (TextId, &'static str);
+
 /// An entry being compiled aside (and, for a mesh pipeline's waves, made
 /// a compute state), with whether its job is over and its urgent mark, or
 /// done.
@@ -842,7 +855,7 @@ const TEXT_RELEASED: &str = "text released";
 #[derive(Clone, Copy)]
 enum Source<'a> {
     /// A draw entry's, shared and released once compiled.
-    Shared(&'a ShaderText),
+    Shared(&'a Arc<ShaderText>),
     /// A compute entry's, the caller's own.
     Here(&'a str),
 }
@@ -861,15 +874,6 @@ impl Source<'_> {
         match self {
             Source::Shared(text) => text.text().map(|text| read(&text)),
             Source::Here(text) => Some(read(text)),
-        }
-    }
-
-    /// The text to hand a compile worker: shared, not copied, for a draw
-    /// entry's.
-    fn shared(self) -> Option<Arc<str>> {
-        match self {
-            Source::Shared(text) => text.text(),
-            Source::Here(text) => Some(text.into()),
         }
     }
 }
@@ -894,7 +898,11 @@ pub struct DrawPipelines {
     /// Each entry compiled, or the compiler's refusal, so a refused entry
     /// many pipelines share is compiled once; or being compiled aside.
     /// With each, whether DXC compiles it.
-    compiled: HashMap<(TextId, &'static str), (Compile, bool)>,
+    compiled: HashMap<EntryKey, (Compile<Blob>, bool)>,
+    /// The compiled code of `compiled`'s entries, under
+    /// `ANACONDA_COMPILED_CODE_MIB` in memory, the rest spilled
+    /// (docs/shader-draw-form.md §12.4 step 67.13).
+    code: CodeStore<EntryKey>,
     /// Each mesh pipeline's waves entry, by its text: its compute state,
     /// or why it has none; or being compiled and made on a worker
     /// ([`waves`](DrawPipelines::waves), §12.4 step 55).
@@ -903,7 +911,18 @@ pub struct DrawPipelines {
     /// aside and refuses their draws until done, instead of waiting.
     aside: bool,
     made: HashMap<PipelineKey, usize>,
-    pipelines: Vec<Made>,
+    /// Each pipeline by number, `None` once let go past
+    /// `ANACONDA_PIPELINES_KEPT`, with the key it is made again from.
+    pipelines: Vec<(Option<Made>, PipelineKey)>,
+    /// When each pipeline kept was last asked for: which to let go.
+    kept: PipelinesKept,
+    /// The executes seen ([`finish_wanted`](DrawPipelines::finish_wanted)).
+    execute: u64,
+    /// The bytes of compute text compiling over which a new compute
+    /// program is not taken (`ANACONDA_COMPILE_TEXT_MIB`).
+    compile_text_bound: usize,
+    /// What the host's own caches did (step 67.13).
+    caches: HostCaches,
     /// Each api description number asked for, and the number of its
     /// pipeline here or why it was not made, so a refused one is asked
     /// for and logged once.
@@ -967,6 +986,35 @@ pub struct DrawPipelines {
     /// Each create on the calling thread: those graphics states, and a
     /// waves state made in line (§12.4 step 53).
     calling_creates: CallingCreates,
+}
+
+/// The targets of a pipeline key's `formats` and depth format, topology
+/// and samples, as D3D12 takes them.
+fn targets_of(formats: &[u32], [depth, topology, samples]: [u32; 3]) -> Targets {
+    Targets {
+        formats: formats.iter().map(|&f| DXGI_FORMAT(f as i32)).collect(),
+        depth: DXGI_FORMAT(depth as i32),
+        topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE(topology as i32),
+        samples,
+    }
+}
+
+/// The value of the MiB switch `name`, in bytes, `default` MiB for 0 or
+/// when the switches do not read (the host refused them at its start).
+fn switch_bound(name: &str, default: u64) -> usize {
+    let mib = anaconda_switch::Switches::from_env().map_or(0, |s| s.count(name));
+    mib_bound(mib, default)
+}
+
+/// The host graphics pipeline states kept (`ANACONDA_PIPELINES_KEPT`).
+fn pipelines_kept() -> usize {
+    let asked = anaconda_switch::Switches::from_env().map_or(0, |s| s.count(PIPELINES_KEPT_SWITCH));
+    let kept = if asked == 0 {
+        PIPELINES_KEPT_DEFAULT
+    } else {
+        asked
+    };
+    usize::try_from(kept).unwrap_or(usize::MAX)
 }
 
 /// The bytes `key` holds beyond its fixed size: its formats.
@@ -1165,10 +1213,18 @@ impl DrawPipelines {
             compute_root,
             compute_root_wide,
             compiled: HashMap::new(),
+            code: CodeStore::new(switch_bound(
+                COMPILED_CODE_SWITCH,
+                COMPILED_CODE_MIB_DEFAULT,
+            )),
             waves: HashMap::new(),
             aside: false,
             made: HashMap::new(),
             pipelines: Vec::new(),
+            kept: PipelinesKept::new(pipelines_kept()),
+            execute: 0,
+            compile_text_bound: switch_bound(COMPILE_TEXT_SWITCH, COMPILE_TEXT_MIB_DEFAULT),
+            caches: HostCaches::default(),
             described: HashMap::new(),
             facts: HashMap::new(),
             computes: HashMap::new(),
@@ -1268,9 +1324,10 @@ impl DrawPipelines {
         }
         let tier = self.stored(tier);
         let new = !self.computes.contains_key(&program);
-        let _ = self.compute(program, descriptions);
+        // Marked first: an urgent program is taken over the text bound.
         let kept = self.urgent_programs.entry(program).or_insert(tier);
         *kept = (*kept).min(tier);
+        let _ = self.compute(program, descriptions);
         if let Some(Computed::Aside(slot, _)) = self.computes.get(&program) {
             self.compute_urgent[*slot].raise(tier);
             self.flagged += 1;
@@ -1347,6 +1404,7 @@ impl DrawPipelines {
     /// Looks at up to [`WANTED_LOOKED_AT`] wanted descriptions a call,
     /// rotating. Called once an execute; returns the description finished.
     pub fn finish_wanted(&mut self, descriptions: &dyn Descriptions) -> Option<usize> {
+        self.next_execute();
         let (wanted_at, described) = (&self.wanted_at, &self.described);
         let ready = |d| matches!(described.get(&d), Some(Described::Aside(_, waiting)) if try_again(waiting));
         let next = next_ready(
@@ -1363,6 +1421,25 @@ impl DrawPipelines {
         Some(next)
     }
 
+    /// Starts the next execute: lets go of the pipelines past
+    /// `ANACONDA_PIPELINES_KEPT` least recently asked for before it, and
+    /// takes the answers of a few compute jobs that are over, so their
+    /// texts go (docs/shader-draw-form.md §12.4 step 67.13). A list the GPU
+    /// has not run holds its own reference to a state let go here.
+    fn next_execute(&mut self) {
+        self.execute += 1;
+        let (dropped, over) = self.kept.over(self.execute);
+        for n in dropped {
+            self.pipelines[n].0 = None;
+            self.caches.pipelines_dropped += 1;
+        }
+        self.caches.over_kept += u64::from(over);
+        self.compute_states.sweep(
+            WANTED_LOOKED_AT,
+            || Err("the compile worker stopped".into()),
+        );
+    }
+
     /// Logs that compute program `program` has no host pipeline, for
     /// `why`, and counts it.
     fn not_made(&mut self, program: usize, why: &str) {
@@ -1373,8 +1450,25 @@ impl DrawPipelines {
     /// The bytes their keys hold now, and the compute texts compiling:
     /// those are counted where they are, so the kept `compiled` is unused.
     pub fn key_bytes(&self) -> KeyBytes {
+        let code = self.code.counts();
+        let made = |c: &Computed| matches!(c, Computed::Made(Ok(_)));
+        let waves = |c: &Compile<ComputeState>| matches!(c, Compile::Done(Ok(_)));
+        let wide = |w: &Wide| matches!(w, Wide::Made(Some(_)));
         KeyBytes {
             compiled: self.compute_states.text_bytes(),
+            host: HostCaches {
+                pipelines: self.kept.len(),
+                // Walks the compute maps: one per program, a few thousand.
+                compute_states: self.computes.values().filter(|c| made(c)).count()
+                    + self.waves.values().filter(|c| waves(c)).count()
+                    + self.wide.values().filter(|w| wide(w)).count(),
+                code_entries: code.entries,
+                code_bytes: code.bytes,
+                code_spilled: code.spilled,
+                code_reread: code.reread,
+                code_spill_failed: code.spill_failed,
+                ..self.caches
+            },
             ..self.key_bytes
         }
     }
@@ -1460,11 +1554,24 @@ impl DrawPipelines {
         let n = made.map_err(|_| Unresolved::PipelineNotMade)?;
         // `descriptions` is outside code: a number `make` never gave is
         // refused, not indexed.
-        let (state, waves) = self
+        let let_go = self
             .pipelines
             .get(n)
             .ok_or(Unresolved::PipelineNotMade)?
-            .clone();
+            .0
+            .is_none();
+        if let_go {
+            match self.remade(n) {
+                Ok(made) => self.pipelines[n].0 = Some(made),
+                Err(e) => {
+                    let e = format!("host pipeline {n} not made again: {e}");
+                    self.note_made(description, &Err(e));
+                    return Err(Unresolved::PipelineNotMade);
+                }
+            }
+        }
+        self.kept.asked(n, self.execute);
+        let (state, waves) = self.pipelines[n].0.clone().expect("made above");
         let root = self
             .root
             .as_ref()
@@ -1484,7 +1591,7 @@ impl DrawPipelines {
             state,
             root: root.clone(),
             // `make` gives a new pipeline the next number.
-            waited: n >= made_before,
+            waited: n >= made_before || let_go,
             waves,
             tables: None,
         })
@@ -1503,8 +1610,16 @@ impl DrawPipelines {
         program: usize,
         descriptions: &dyn Descriptions,
     ) -> Result<(Pipeline, Arc<ComputeFacts>), Unresolved> {
+        let over = self.aside
+            && self.compute_states.text_bytes() > self.compile_text_bound
+            && !self.urgent_programs.contains_key(&program);
         let computed = match self.computes.remove(&program) {
             Some(computed) => computed,
+            // Left with the api side, under its own bound, until texts go.
+            None if over => {
+                self.caches.compute_deferred += 1;
+                return Err(Unresolved::PipelineCompiling);
+            }
             None => match descriptions.compute(program) {
                 Ok(entry) => match self.shape_tables(&entry) {
                     Ok(tables) => {
@@ -1579,7 +1694,8 @@ impl DrawPipelines {
                 if !self.aside {
                     let code = self
                         .code(Source::Here(&hlsl), PROFILE, true, &mut Vec::new())
-                        .expect("waited for");
+                        .expect("waited for")
+                        .map(|code| code.to_vec());
                     let state =
                         compute_state(&self.device, &root, program, code, large, &tables, None);
                     return self.compute_from(program, root, state, facts);
@@ -1726,7 +1842,7 @@ impl DrawPipelines {
                 let state = lowered().and_then(|hlsl| {
                     let large = goes_to_dxc(&hlsl, PROFILE);
                     let code = self.code(Source::Here(&hlsl), PROFILE, true, &mut Vec::new());
-                    let code = code.expect("waited for");
+                    let code = code.expect("waited for").map(|code| code.to_vec());
                     let tables = tables_note(&hlsl, counts);
                     compute_state(&self.device, &root, program, code, large, &tables, None)
                 });
@@ -1895,7 +2011,7 @@ impl DrawPipelines {
         let (vertex, geometry, pixel, formats, [depth, topology, samples], state, waves) = key;
         let [vertex_text, geometry_text, pixel_text, waves_text] = texts;
         fn source(text: &Option<Arc<ShaderText>>) -> Source<'_> {
-            Source::Shared(text.as_deref().expect("a text for each id of the key"))
+            Source::Shared(text.as_ref().expect("a text for each id of the key"))
         }
         let compute_root = match waves {
             Some(_) => Some(self.compute_root.as_ref().map_err(Clone::clone)?.clone()),
@@ -1941,12 +2057,7 @@ impl DrawPipelines {
         // The vertex entry's refusal first, then the pixel's, as before.
         let (vs, ps) = (vs?, ps.transpose()?);
         let compiled = started.elapsed();
-        let targets = Targets {
-            formats: formats.iter().map(|&f| DXGI_FORMAT(f as i32)).collect(),
-            depth: DXGI_FORMAT(*depth as i32),
-            topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE(*topology as i32),
-            samples: *samples,
-        };
+        let targets = targets_of(formats, [*depth, *topology, *samples]);
         // The driver may take minutes over unoptimized DXIL: a line at the
         // start shows a stall there, not after. The waves' state is made
         // already, aside unless `wait`.
@@ -1976,7 +2087,7 @@ impl DrawPipelines {
         );
         let graphics = creating.elapsed();
         self.calling_creates.add(graphics);
-        let bytes = [Some(&vs), gs.as_ref(), ps.as_ref()].map(|code| code.map_or(0, Vec::len));
+        let bytes = [Some(&vs), gs.as_ref(), ps.as_ref()].map(|code| code.map_or(0, |c| c.len()));
         let made = made.map_err(|e| {
             format!(
                 "{e}; {}",
@@ -1997,9 +2108,11 @@ impl DrawPipelines {
             pixel_text.as_ref().map_or(0, |t| t.len()),
             graphics.as_millis()
         );
-        self.pipelines.push((made, cs));
+        self.pipelines.push((Some((made, cs)), key.clone()));
+        self.kept.asked(n, self.execute);
         self.made.insert(key.clone(), n);
-        self.key_bytes.made += key_bytes(key);
+        // The key is kept twice: in `made` and beside its pipeline.
+        self.key_bytes.made += 2 * key_bytes(key);
         Ok(Some(n))
     }
 
@@ -2014,30 +2127,100 @@ impl DrawPipelines {
         profile: &'static str,
         wait: bool,
         waiting: &mut Vec<JobOver>,
-    ) -> Option<Code> {
-        let (compile, _) = self
-            .compiled
-            .entry((source.id(), profile))
-            .or_insert_with(|| {
-                let made = match wait {
-                    true => source.read(|hlsl| {
-                        let dxc = goes_to_dxc(hlsl, profile);
-                        (Compile::Done(compiled(hlsl, profile, None)), dxc)
-                    }),
-                    false => source.shared().map(|hlsl| {
-                        let dxc = goes_to_dxc(&hlsl, profile);
-                        let (done, over, urgent) =
-                            aside(hlsl, profile, Class::Draw, |code, _| code);
-                        (Compile::Aside(done, over, urgent), dxc)
-                    }),
-                };
-                made.unwrap_or_else(|| (Compile::Done(Err(TEXT_DROPPED.into())), false))
-            });
-        compile.answer(wait, waiting, || {
+    ) -> Option<Blob> {
+        let entry = (source.id(), profile);
+        let (compile, _) = self.compiled.entry(entry).or_insert_with(|| {
+            let made = match (wait, source) {
+                (true, _) => source.read(|hlsl| {
+                    let dxc = goes_to_dxc(hlsl, profile);
+                    (
+                        Compile::Done(compiled(hlsl, profile, None).map(Arc::from)),
+                        dxc,
+                    )
+                }),
+                // The job holds the text's handle, not its text, and reads
+                // it when a worker takes it: a text dropped for the bound
+                // meanwhile is not kept alive by the queue, and is lowered
+                // again on the worker (step 67.13).
+                (false, Source::Shared(text)) => text.text().map(|hlsl| {
+                    let dxc = goes_to_dxc(&hlsl, profile);
+                    let rank = (hlsl.len(), dxc);
+                    drop(hlsl);
+                    let text = Arc::clone(text);
+                    let read = move || text.text().ok_or_else(|| TEXT_DROPPED.to_string());
+                    let then = |code: Code, _: &str, _: &Worker| code.map(Arc::from);
+                    let (done, over, urgent) = aside_made(read, rank, profile, Class::Draw, then);
+                    (Compile::Aside(done, over, urgent), dxc)
+                }),
+                (false, Source::Here(hlsl)) => {
+                    let dxc = goes_to_dxc(hlsl, profile);
+                    let then = |code: Code, _: &Worker| code.map(Arc::from);
+                    let (done, over, urgent) = aside(hlsl.into(), profile, Class::Draw, then);
+                    Some((Compile::Aside(done, over, urgent), dxc))
+                }
+            };
+            made.unwrap_or_else(|| (Compile::Done(Err(TEXT_DROPPED.into())), false))
+        });
+        if matches!(compile, Compile::Done(Ok(code)) if code.is_empty()) {
+            return Some(self.kept_code(&entry));
+        }
+        let answer = compile.answer(wait, waiting, || {
             source
-                .read(|hlsl| compiled(hlsl, profile, None))
+                .read(|hlsl| compiled(hlsl, profile, None).map(Arc::from))
                 .unwrap_or_else(|| Err(TEXT_DROPPED.into()))
-        })
+        })?;
+        if let Ok(code) = &answer {
+            *compile = Compile::Done(Ok(Arc::from([])));
+            self.code.insert(entry, code.clone());
+        }
+        Some(answer)
+    }
+
+    /// The compiled code of `entry` from the [`CodeStore`], read back from
+    /// its spill file if it went there.
+    fn kept_code(&mut self, entry: &EntryKey) -> Blob {
+        self.code
+            .get(entry)
+            .unwrap_or_else(|| Err("the entry's compiled code was not kept".into()))
+    }
+
+    /// Pipeline `n`, let go past `ANACONDA_PIPELINES_KEPT`, made again from
+    /// its key and its entries' kept code on the calling thread, timed
+    /// (docs/shader-draw-form.md §12.4 step 67.13). A mesh pipeline's
+    /// waves state is kept by its text and found there.
+    fn remade(&mut self, n: usize) -> Result<Made, String> {
+        let key = self.pipelines[n].1.clone();
+        let (vertex, geometry, pixel, formats, sizes, state, waves) = &key;
+        let root = self.root.as_ref().map_err(Clone::clone)?.clone();
+        let vs = self.kept_code(&(*vertex, VERTEX_PROFILE))?;
+        let gs = geometry
+            .map(|id| self.kept_code(&(id, GEOMETRY_PROFILE)))
+            .transpose()?;
+        let ps = pixel
+            .map(|id| self.kept_code(&(id, PIXEL_PROFILE)))
+            .transpose()?;
+        let cs = match waves {
+            None => None,
+            Some(id) => match self.waves.get(id) {
+                Some(Compile::Done(Ok(state))) => Some(state.clone()),
+                _ => return Err("its waves state is not made".into()),
+            },
+        };
+        let targets = targets_of(formats, *sizes);
+        let started = Instant::now();
+        let made = self::pipeline(
+            &self.device,
+            &root,
+            &vs,
+            gs.as_deref(),
+            ps.as_deref(),
+            &targets,
+            state,
+        );
+        let took = started.elapsed();
+        self.calling_creates.add(took);
+        self.caches.pipelines_remade.add(took);
+        Ok((made?, cs))
     }
 
     /// The compute state of a mesh pipeline's waves entry `hlsl` over
