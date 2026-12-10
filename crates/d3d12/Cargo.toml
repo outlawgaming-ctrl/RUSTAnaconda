@@ -13,12 +13,14 @@ anaconda-memory = { path = "../memory" }
 anaconda-pm4 = { path = "../pm4" }
 anaconda-switch = { path = "../switch" }
 anaconda-window = { path = "../window" }
+sha2 = "0.10"
 winit = "0.30"
 
 [target.'cfg(windows)'.dependencies]
 anaconda-pipeline = { path = "../pipeline" }
 anaconda-shader = { path = "../shader" }
 anaconda-texture = { path = "../texture" }
+anaconda-watch = { path = "../watch" }
 windows = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Graphics_Direct3D",

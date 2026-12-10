@@ -52,6 +52,7 @@ dependencies = [
  "anaconda-shader",
  "anaconda-switch",
  "anaconda-texture",
+ "anaconda-watch",
  "miniz_oxide 0.8.9",
  "sha2",
  "windows-sys 0.59.0",
@@ -94,7 +95,9 @@ dependencies = [
  "anaconda-shader",
  "anaconda-switch",
  "anaconda-texture",
+ "anaconda-watch",
  "anaconda-window",
+ "sha2",
  "windows",
  "winit",
 ]

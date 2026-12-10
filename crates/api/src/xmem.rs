@@ -15,6 +15,7 @@ use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
 use anaconda_memory::sections::{run_sections, Placed};
 use anaconda_native::{with_run, HostTable, RunContext};
+use anaconda_watch::MEM_WRITE_WATCH;
 use std::ffi::c_void;
 
 /// `MEM_COMMIT`: the request commits memory, not only address space.
@@ -28,6 +29,8 @@ const MEM_RESERVE_PLACEHOLDER: u32 = 0x4_0000;
 /// memory.
 const MEM_PHYSICAL: u32 = 0x40_0000;
 const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
+/// `MEM_RESERVE`: the request reserves address space.
+const MEM_RESERVE: u32 = 0x2000;
 /// `MEM_RELEASE`: a free gives back a whole allocation.
 const MEM_RELEASE: u32 = 0x8000;
 /// `MEM_PRESERVE_PLACEHOLDER`: with `MEM_RELEASE`, a free only splits a
@@ -46,6 +49,28 @@ const GRAPHICS_PROTECTION: u32 = 0x7f_f800;
 /// The host's allocation type and protection for the console's.
 fn host_flags(allocation: u32, protection: u32) -> (u32, u32) {
     (allocation & HOST_ALLOCATION, protection & HOST_PROTECTION)
+}
+
+/// The host allocation type `allocation`, write-watched when `on` and it
+/// reserves: not a placeholder, which `VirtualAlloc2` makes and the OS
+/// does not watch.
+// shortcut: every title reserve is watched while twins are on, whether
+// or not the GPU reads it, as a reserve committed later with a graphics
+// protection must have had the flag at the reserve; a region never read
+// by a draw is never reset, so it costs nothing more. Narrow it if a run
+// shows otherwise.
+fn watched(allocation: u32, on: bool) -> u32 {
+    let reserve = allocation & MEM_RESERVE != 0 && allocation & MEM_RESERVE_PLACEHOLDER == 0;
+    if on && reserve {
+        allocation | MEM_WRITE_WATCH
+    } else {
+        allocation
+    }
+}
+
+/// Whether the run's GPU asks for write-watched reserves.
+fn watches_writes() -> bool {
+    with_run(|r| r.gpu().is_some_and(|gpu| gpu.watches_writes())).unwrap_or(false)
 }
 
 /// Whether memory with `protection` is GPU visible on the console.
@@ -76,7 +101,20 @@ extern "win64" fn x_mem_virtual_alloc(
     }
     let gpu = gpu_visible(protection) && allocation & MEM_COMMIT != 0;
     let (allocation, protection) = host_flags(allocation, protection);
-    let memory = os::virtual_alloc(address, size, allocation, protection);
+    let allocation = watched(
+        allocation,
+        allocation & MEM_RESERVE != 0 && watches_writes(),
+    );
+    let mut memory = os::virtual_alloc(address, size, allocation, protection);
+    if memory.is_null() && allocation & MEM_WRITE_WATCH != 0 {
+        // As the switch-off path would make it: its regions keep the
+        // in-place path, counted when drawn.
+        eprintln!(
+            "[xmem] a write-watched reserve of {size:#x} bytes refused; made without the watch"
+        );
+        with_run(|r| r.hatches.add(Hatch::TwinReserveUnwatched));
+        memory = os::virtual_alloc(address, size, allocation & !MEM_WRITE_WATCH, protection);
+    }
     if gpu && !memory.is_null() {
         let placed = if address.is_null() {
             Placed::ByHost
@@ -301,6 +339,17 @@ mod tests {
         assert_eq!(host_flags(0x2000_3000, 0x2404), (0x3000, 0x404));
         // A placeholder reserve keeps its placeholder flag.
         assert_eq!(host_flags(0x4_2000, 1), (0x4_2000, 1));
+    }
+
+    #[test]
+    fn only_a_plain_reserve_is_write_watched_and_only_when_asked() {
+        // A reserve and commit, read-write.
+        assert_eq!(watched(0x3000, true), 0x20_3000);
+        assert_eq!(watched(0x3000, false), 0x3000, "twins off");
+        // A commit alone: the flag goes on the reserve only.
+        assert_eq!(watched(0x1000, true), 0x1000);
+        // A placeholder reserve, which the OS does not watch.
+        assert_eq!(watched(0x4_2000, true), 0x4_2000);
     }
 
     #[test]

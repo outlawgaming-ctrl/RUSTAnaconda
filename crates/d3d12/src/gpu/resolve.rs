@@ -105,7 +105,7 @@ use super::draw::{host_format, ComputeFacts, DrawPipelines};
 use super::replay::{
     self, Arguments, ComputeArguments, HeapRecordCounts, MeshArguments, MeshPass, Pipeline, Resolve,
 };
-use super::title_memory::{self, SharedHeld};
+use super::title_memory::{self, SharedHeld, Use};
 use crate::compile_queue::Tier;
 use crate::refused_opens::{RefusedOpens, SKIPPED_TRIES};
 use crate::said::{
@@ -1045,7 +1045,7 @@ impl DrawResolver {
     fn writable_region(&self, address: u64) -> Result<WritableRegion, RegionRefusal> {
         let (buffer, base, len) = self
             .held
-            .opened_at(&self.device, address)
+            .opened_at(&self.device, address, Use::Write)
             .map_err(RegionRefusal::NotOpened)?
             .ok_or(RegionRefusal::NotHeld(address))?;
         run_sections().access(address, 0, Access::GpuWrite);
@@ -1079,7 +1079,7 @@ impl DrawResolver {
         first: Region,
     ) -> Option<(u64, Region)> {
         let address = address?;
-        let opened = self.held.opened_at(&self.device, address);
+        let opened = self.held.opened_at(&self.device, address, Use::Read);
         match &opened {
             Ok(Some((_, base, _))) if *base == first.base => return None,
             Ok(Some((buffer, base, len))) => {
@@ -1325,7 +1325,9 @@ fn stage_stops(stops: u64, [vertex, pixel, geometry]: [usize; 3]) -> [u64; 3] {
     [stops, at(vertex, pixel), at(vertex + pixel, geometry)]
 }
 
-fn region_dwords(len: u64) -> Option<u32> {
+/// The dwords of a region of `len` bytes as a dispatch is given them, or
+/// `None` over 4 GiB.
+pub(super) fn region_dwords(len: u64) -> Option<u32> {
     (len <= 1 << u32::BITS).then_some((len / DWORD_BYTES) as u32)
 }
 
@@ -1752,7 +1754,7 @@ impl Resolve for DrawResolver {
         // Read in place, as the draw's memory is: the title's indices where
         // it keeps them (run 159: every indexed draw was refused for want
         // of this).
-        let opened = self.held.opened_at(&self.device, buffer.address);
+        let opened = self.held.opened_at(&self.device, buffer.address, Use::Read);
         let (region, base, len) = match opened {
             Ok(opened) => opened?,
             Err(e) => {
@@ -2621,7 +2623,7 @@ impl DrawResolver {
         let (memory, region) = match address {
             None => (None, Region { base: 0, dwords: 0 }),
             Some(address) => {
-                let opened = self.held.opened_at(&self.device, address);
+                let opened = self.held.opened_at(&self.device, address, Use::Read);
                 let (buffer, base, len) = match opened {
                     Ok(Some(opened)) => opened,
                     Ok(None) => {

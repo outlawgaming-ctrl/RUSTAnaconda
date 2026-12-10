@@ -8,6 +8,31 @@ use std::ops::Range;
 use windows_sys::Win32::System::Memory::GetWriteWatch;
 use windows_sys::Win32::System::SystemServices::WRITE_WATCH_FLAG_RESET;
 
+const _: () =
+    assert!(crate::MEM_WRITE_WATCH == windows_sys::Win32::System::SystemServices::MEM_WRITE_WATCH);
+
+/// Whether the OS watches writes to the `len` bytes at `start`: whole pages
+/// of one reserve made with `MEM_WRITE_WATCH`. A query only: it lists
+/// nothing and resets nothing.
+pub fn watched(start: u64, len: u64) -> bool {
+    let mut one = [0usize; 1];
+    let mut count = one.len();
+    let mut granularity = 0u32;
+    // SAFETY: `one` has room for `count` entries; the OS refuses memory it
+    // does not watch and touches none of it.
+    let failed = unsafe {
+        GetWriteWatch(
+            0,
+            start as usize as *const c_void,
+            len as usize,
+            one.as_mut_ptr().cast(),
+            &mut count,
+            &mut granularity,
+        )
+    };
+    failed == 0
+}
+
 /// Most pages one `GetWriteWatch` call covers (64 MiB), so the address
 /// buffer stays small however large the watched range is.
 const PAGES_PER_QUERY: u64 = 16 * 1024;
@@ -160,6 +185,23 @@ mod tests {
         }
         assert_eq!(watch.take().unwrap(), [start..start + boundary + PAGE_SIZE]);
         assert_eq!(watch.take().unwrap(), []);
+    }
+
+    #[test]
+    fn only_memory_allocated_for_watching_is_watched() {
+        let memory = Memory::new(REGION_SIZE, true);
+        let start = memory.address();
+        let mut watch = WriteWatch::new(start, REGION_SIZE).unwrap();
+        watch.take().unwrap();
+        memory.write(0);
+        assert!(watched(start, REGION_SIZE));
+        assert_eq!(
+            watch.take().unwrap(),
+            [start..start + PAGE_SIZE],
+            "a query resets nothing"
+        );
+        let unwatched = Memory::new(REGION_SIZE, false);
+        assert!(!watched(unwatched.address(), REGION_SIZE));
     }
 
     #[test]

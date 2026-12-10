@@ -22,6 +22,7 @@ pub mod list;
 pub mod sections;
 mod text;
 pub mod tiles;
+pub mod twins;
 
 pub use text::{shader_text_bytes, text_counts, KeptCode, Rebuild, ShaderText, TextCounts, TextId};
 
@@ -120,6 +121,20 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
     fn replays_lists(&self) -> bool {
         false
     }
+
+    /// Whether the title's reserves are to be made write-watched
+    /// (`MEM_WRITE_WATCH`), as the card-memory twins of its GPU memory
+    /// need (docs/shader-draw-form.md §12.4 step 67.5): only once they are
+    /// on and the device's probe has passed.
+    fn watches_writes(&self) -> bool {
+        false
+    }
+
+    /// The title opened a file overlapped or unbuffered: the OS may write
+    /// such a read into title memory past its write watch, so no
+    /// card-memory twin can be trusted from now on (docs/shader-draw-form.md
+    /// §12.4 step 67.5). Nothing to do for a GPU that keeps no twins.
+    fn reads_unseen(&self) {}
 
     /// Replays the title's recorded `lists`, in order, and says what
     /// became of each draw, clear and dispatch
@@ -262,6 +277,10 @@ pub struct HostCounters {
     /// The bytes the draw pipelines' keys hold; `None` when a pipeline was
     /// being made.
     pub key_bytes: Option<KeyBytes>,
+    /// The card-memory twins of title memory and their copies
+    /// (docs/shader-draw-form.md §12.4 step 67.5); `None` when twins are
+    /// off.
+    pub twins: Option<twins::TwinsSeen>,
 }
 
 /// How long a stage of the shader compile work took in a run: how many
@@ -1051,6 +1070,7 @@ mod tests {
                 made: 60,
                 aside: 7,
             }),
+            twins: None,
         };
         assert_eq!(
             counters.to_string(),

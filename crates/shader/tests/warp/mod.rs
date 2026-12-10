@@ -188,8 +188,47 @@ fn a_pixels_helper_lanes_leave_each_wave_as_the_interpreter_does() {
     });
 }
 
+/// The corpus's writing programs are checked in this many parts, for the
+/// reason of [`PARTS`]: as one test they were the longest of the Windows
+/// run by minutes.
+const WRITING_PARTS: usize = 6;
+
 #[test]
-fn every_writing_program_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+fn every_writing_program_of_part_0_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(0);
+}
+
+#[test]
+fn every_writing_program_of_part_1_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(1);
+}
+
+#[test]
+fn every_writing_program_of_part_2_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(2);
+}
+
+#[test]
+fn every_writing_program_of_part_3_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(3);
+}
+
+#[test]
+fn every_writing_program_of_part_4_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(4);
+}
+
+#[test]
+fn every_writing_program_of_part_5_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(5);
+}
+
+/// Every [`WRITING_PARTS`]th writing program from the `part`th compiles in
+/// both compute entries and leaves each wave and its memory as the
+/// interpreter does.
+fn every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(
+    part: usize,
+) {
     let _turn = turn();
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
@@ -198,8 +237,13 @@ fn every_writing_program_leaves_each_wave_and_its_memory_as_the_interpreter_does
     // Every program's two compute entries compile before any is run.
     let mut compiled = Compiled::default();
     let mut refused = Vec::new();
-    for program in corpus::writing_programs() {
-        let lowered = lower_compute(&program, corpus::STEP_LIMIT);
+    let programs: Vec<Vec<u32>> = corpus::writing_programs()
+        .into_iter()
+        .skip(part)
+        .step_by(WRITING_PARTS)
+        .collect();
+    for program in &programs {
+        let lowered = lower_compute(program, corpus::STEP_LIMIT);
         let entries = [
             ("state", lowered.hlsl.clone()),
             ("pass", lowered.compute_waves(GROUP_THREADS).unwrap()),
@@ -211,7 +255,7 @@ fn every_writing_program_leaves_each_wave_and_its_memory_as_the_interpreter_does
         }
     }
     assert!(refused.is_empty(), "{}", refused.join("\n"));
-    corpus::check_writing(|lowered, before, image, launch| {
+    corpus::check_writing(&programs, |lowered, before, image, launch| {
         let code = compiled.code(&lowered.hlsl, PROFILE).unwrap();
         let [states, memory, _]: [Vec<u32>; 3] = run_writing(
             &gpu,

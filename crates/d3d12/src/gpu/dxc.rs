@@ -155,6 +155,25 @@ impl Dxc {
     /// Runs on a thread of its own with a [`DXC_STACK_BYTES`] stack,
     /// joined before it returns.
     pub fn compile(&self, hlsl: &str, entry: &str, profile: &str) -> Result<Vec<u8>, String> {
+        // The folder names the SDK version, so a new compiler misses.
+        let folder = self.folder.to_string_lossy();
+        let parts: [&[u8]; 5] = [
+            b"dxc O0 IEEE HV2021",
+            folder.as_bytes(),
+            entry.as_bytes(),
+            profile.as_bytes(),
+            hlsl.as_bytes(),
+        ];
+        crate::shader_cache::cached(&parts, || self.compile_on_own_thread(hlsl, entry, profile))
+    }
+
+    /// [`compile`](Dxc::compile) with DXC itself.
+    fn compile_on_own_thread(
+        &self,
+        hlsl: &str,
+        entry: &str,
+        profile: &str,
+    ) -> Result<Vec<u8>, String> {
         std::thread::scope(|scope| {
             std::thread::Builder::new()
                 .name("dxc".into())

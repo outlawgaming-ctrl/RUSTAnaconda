@@ -48,6 +48,11 @@ const OPEN_EXISTING: u32 = 3;
 /// `FILE_READ_EA` and `FILE_READ_DATA`.
 const READ_ACCESS: u32 = 0x8000_0000 | 0x2000_0000 | 0x10_0000 | 0x2_0000 | 0x80 | 0x20 | 0x8 | 0x1;
 
+/// `FILE_FLAG_OVERLAPPED` and `FILE_FLAG_NO_BUFFERING`: reads the OS may
+/// write into the buffer past its write watch, from a locked page list
+/// after the call returns or by the device itself.
+const UNSEEN_READ_FLAGS: u32 = 0x4000_0000 | 0x2000_0000;
+
 /// Answers a path `run` does not serve: `error`, counted.
 fn not_served(run: &RunContext, path: &str, error: u32) {
     eprintln!("[files] not served: {path}");
@@ -93,6 +98,13 @@ fn open(
     if access & !READ_ACCESS != 0 || disposition != OPEN_EXISTING {
         not_served(run, path, ERROR_ACCESS_DENIED);
         return INVALID_HANDLE_VALUE;
+    }
+    // The title calls the OS's `ReadFile` itself, so the host sees no read:
+    // the card-memory twins (step 67.5) cannot trust the watch after this.
+    if flags & UNSEEN_READ_FLAGS != 0 {
+        if let Some(gpu) = run.gpu() {
+            gpu.reads_unseen();
+        }
     }
     // SAFETY: a NUL-ended host path; no security or template, which a read
     // of an existing file does not use. The host sets the last error.

@@ -35,7 +35,9 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{Interface, PCSTR};
-use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
+use windows::Win32::Graphics::Direct3D::Fxc::{
+    D3DCompile, D3DCreateBlob, D3DCOMPILE_OPTIMIZATION_LEVEL3,
+};
 use windows::Win32::Graphics::Direct3D::{
     ID3DBlob, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
     D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_12_1,
@@ -138,8 +140,30 @@ const _: () = {
 const LEAST_LEVEL: D3D_FEATURE_LEVEL = D3D_FEATURE_LEVEL_11_1;
 
 /// Compiles the `entry` of `hlsl` for `profile` with FXC; the error holds
-/// the compiler's messages.
+/// the compiler's messages. Kept in `ANACONDA_SHADER_CACHE_DIR` when set
+/// ([`crate::shader_cache`]).
 pub fn compile(hlsl: &str, entry: &str, profile: &str) -> Result<ID3DBlob, String> {
+    let parts: [&[u8]; 4] = [
+        b"fxc d3dcompiler_47 O3",
+        entry.as_bytes(),
+        profile.as_bytes(),
+        hlsl.as_bytes(),
+    ];
+    let code = crate::shader_cache::cached(&parts, || {
+        compile_fxc(hlsl, entry, profile).map(|blob| super::blit::blob_bytes(&blob).to_vec())
+    })?;
+    // SAFETY: the blob is made for `code.len()` bytes and filled before use.
+    let blob = unsafe { D3DCreateBlob(code.len()) }
+        .map_err(|e| format!("cannot make a blob for compiled code: {e}"))?;
+    // SAFETY: the blob holds `code.len()` writable bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(code.as_ptr(), blob.GetBufferPointer().cast(), code.len())
+    };
+    Ok(blob)
+}
+
+/// [`compile`] with FXC itself.
+fn compile_fxc(hlsl: &str, entry: &str, profile: &str) -> Result<ID3DBlob, String> {
     let (entry, profile) = CString::new(entry)
         .ok()
         .zip(CString::new(profile).ok())

@@ -24,7 +24,8 @@
 //! work held for the GPU is let go, a slow open made with its lock let go,
 //! the commits a heap record's walk skips after a failed open,
 //! the resolve lines said once, which compiler an entry goes to and where
-//! DXC is found, ring sub-allocation, frame slots, fence event bookkeeping,
+//! DXC is found, where the Agility SDK is found and the line naming the
+//! D3D12 runtime, ring sub-allocation, frame slots, fence event bookkeeping,
 //! letterbox placement, the hang watch, present results) is in modules
 //! built and unit tested on every platform. The D3D12 code builds on
 //! Windows only; its tests run on WARP, headless.
@@ -39,7 +40,9 @@ pub mod options;
 pub mod placement;
 pub mod refused_opens;
 pub mod removal;
+pub mod runtime;
 pub mod said;
+pub mod shader_cache;
 pub mod shader_compiler;
 pub mod upload_ring;
 pub mod urgent;
@@ -67,6 +70,8 @@ use std::sync::Arc;
 /// [`Hatch::PresentFallback`] in `hatches` (the window's tally) and
 /// returned as the error. [`PresenterChoice::Cpu`] leaves them there on
 /// purpose, counted all the same: the CPU copies every frame either way.
+/// The D3D12 runtime not being the Agility SDK that was wanted is counted
+/// there too, as [`Hatch::InboxRuntime`].
 pub fn attach(link: &Link, options: Options, hatches: Arc<HatchTally>) -> Result<(), String> {
     match options.presenter {
         PresenterChoice::Cpu => {
@@ -79,6 +84,7 @@ pub fn attach(link: &Link, options: Options, hatches: Arc<HatchTally>) -> Result
 
 #[cfg(windows)]
 fn attach_d3d12(link: &Link, options: Options, hatches: Arc<HatchTally>) -> Result<(), String> {
+    runtime::selected().count(&hatches);
     enable_dred_if_asked(&options);
     match Adapter::enumerate(AdapterKind::Hardware, options.debug) {
         // A failed hand-over is counted by the link.
@@ -121,6 +127,8 @@ mod tests {
             learned_regions_not_given: false,
             mesh_fault_guard: true,
             queue_tile_mappings: false,
+            vram_twins: false,
+            vram_cap_bytes: 0,
         }
     }
 

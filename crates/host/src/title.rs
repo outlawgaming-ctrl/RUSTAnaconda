@@ -103,6 +103,10 @@ pub fn run(
     let _ = gpu;
     #[cfg(not(windows))]
     let (host_counts, vram): (HostCounts, VramCounts) = (Arc::new(|| None), Arc::new(|| None));
+    // The runtime the title's device runs on; a wanted SDK not used is
+    // counted in the run's tally (step 67.0a).
+    #[cfg(windows)]
+    anaconda_d3d12::runtime::selected().count(&hatches);
     #[cfg(windows)]
     let (host_counts, vram): (HostCounts, VramCounts) = match title_gpu(gpu) {
         Ok((gpu, adapter)) => {
@@ -194,8 +198,11 @@ fn title_gpu(
             ));
         }
     }
+    let twins = options.vram_twins && vram_twins(&gpu);
     let device = gpu.device().clone();
     let heaps = TitleHeaps::with_opening(device, options.title_memory)
+        .with_vram_twins(twins)
+        .with_twin_cap(options.vram_cap_bytes)
         .with_unknown_stales_arguments(options.unknown_stales_arguments)
         .with_release_waits_for_gpu(options.release_waits_for_gpu);
     let heaps = if options.draw_pipelines {
@@ -248,6 +255,23 @@ fn title_gpu(
     Ok((heaps, adapter))
 }
 
+/// Whether `gpu` keeps card-memory twins of title memory
+/// (`ANACONDA_VRAM_TWINS`, docs/shader-draw-form.md §12.4 step 67.5): not
+/// on an integrated adapter, where system memory is the card's, and only
+/// once the twin probe passes, before the title runs. One `[graphics]`
+/// line says which.
+#[cfg(windows)]
+fn vram_twins(gpu: &anaconda_d3d12::GpuContext) -> bool {
+    use anaconda_d3d12::gpu::twins::{probe, probe_line};
+    if gpu.integrated() == Some(true) {
+        eprintln!("[graphics] VRAM twins: not used: the adapter shares system memory");
+        return false;
+    }
+    let found = probe(gpu);
+    eprintln!("[graphics] {}", probe_line(&found));
+    found.is_ok()
+}
+
 fn outcome_text(outcome: &Outcome) -> String {
     match outcome {
         Outcome::Exited(code) => format!("the title exited with {code:#x}"),
@@ -287,7 +311,11 @@ fn memory_text(
     vram: Option<VideoMemory>,
 ) -> String {
     let sections = anaconda_memory::sections::run_sections().line(frame);
-    format!("{}\n{sections}", memory_line(frame, host, vram))
+    // The twins' copies end the sections line, only while they are on.
+    let twins = host
+        .and_then(|h| h.twins)
+        .map_or(String::new(), |t| t.to_string());
+    format!("{}\n{sections}{twins}", memory_line(frame, host, vram))
 }
 
 /// The `[measure] memory` line at `frame` (`None` at the end of a run):
@@ -361,6 +389,9 @@ fn memory_line(
             ),
             ("host text queued", bytes(host.compile.queued_text_bytes)),
         ]);
+        if let Some(twins) = host.twins {
+            holders.push(("VRAM twins", Holder::Bytes(twins.twin_bytes)));
+        }
     }
     if let Some(vram) = vram {
         holders.extend([
@@ -502,6 +533,26 @@ mod tests {
                 .starts_with("[measure] sections (CPU access seen at Map/Unmap only): frame 600, "),
             "{text}"
         );
+    }
+
+    #[test]
+    fn the_twins_end_the_sections_line_and_join_the_memory_line_only_when_on() {
+        let off = memory_text(None, Some(HostCounters::default()), None);
+        assert!(!off.contains("twins"), "{off}");
+        let twins = anaconda_memory::twins::TwinsSeen {
+            twins: 2,
+            twin_bytes: 3 << 20,
+            ..Default::default()
+        };
+        let on = HostCounters {
+            twins: Some(twins),
+            ..HostCounters::default()
+        };
+        let text = memory_text(None, Some(on), None);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].ends_with(", VRAM twins 3.0 MiB"), "{text}");
+        assert!(lines[1].ends_with(&twins.to_string()), "{text}");
+        assert!(lines[1].contains(", twins 2 of 0x300000 bytes"), "{text}");
     }
 
     #[test]

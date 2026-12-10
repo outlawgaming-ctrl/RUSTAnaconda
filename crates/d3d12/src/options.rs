@@ -56,6 +56,14 @@ pub const MESH_FAULT_GUARD_SWITCH: &str = "ANACONDA_MESH_FAULT_GUARD";
 /// (docs/shader-draw-form.md §12.4 step 67.3); here it runs the device's
 /// tile probe once at start.
 pub const QUEUE_TILE_MAPPINGS_SWITCH: &str = "ANACONDA_QUEUE_TILE_MAPPINGS";
+/// Switch asking for card-memory twins of title memory that only draws
+/// read (docs/shader-draw-form.md §12.4 step 67.5).
+pub const VRAM_TWINS_SWITCH: &str = "ANACONDA_VRAM_TWINS";
+/// Switch naming the most MiB of title memory the card-memory twins may
+/// hold (docs/shader-draw-form.md §12.4 step 67.5).
+pub const VRAM_MIB_SWITCH: &str = "ANACONDA_VRAM_MIB";
+/// Bytes in one MiB, for [`VRAM_MIB_SWITCH`].
+const BYTES_PER_MIB: u64 = 1 << 20;
 
 /// How frames reach the window, from [`PRESENTER_SWITCH`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,6 +197,14 @@ pub struct Options {
     /// before the title's. A removal there is still a driver reset on
     /// hardware, so it stays off unless a run is agreed to.
     pub queue_tile_mappings: bool,
+    /// Whether title memory that only draws read gets a card-memory twin,
+    /// from [`VRAM_TWINS_SWITCH`] (docs/shader-draw-form.md §12.4 step
+    /// 67.5): the title's device runs the twin probe at start.
+    pub vram_twins: bool,
+    /// The most bytes of title memory the twins may hold on the card, from
+    /// [`VRAM_MIB_SWITCH`] (docs/shader-draw-form.md §12.4 step 67.5); 0
+    /// for no cap but the card's budget.
+    pub vram_cap_bytes: u64,
 }
 
 impl Options {
@@ -223,6 +239,10 @@ impl Options {
             learned_regions_not_given: switches.flag(LEARNED_REGIONS_NOT_GIVEN_SWITCH),
             mesh_fault_guard: switches.flag(MESH_FAULT_GUARD_SWITCH),
             queue_tile_mappings: switches.flag(QUEUE_TILE_MAPPINGS_SWITCH),
+            vram_twins: switches.flag(VRAM_TWINS_SWITCH),
+            vram_cap_bytes: switches
+                .count(VRAM_MIB_SWITCH)
+                .saturating_mul(BYTES_PER_MIB),
         })
     }
 }
@@ -319,6 +339,8 @@ mod tests {
                 learned_regions_not_given: false,
                 mesh_fault_guard: true,
                 queue_tile_mappings: false,
+                vram_twins: false,
+                vram_cap_bytes: 10240 * BYTES_PER_MIB,
             })
         );
     }
@@ -345,6 +367,8 @@ mod tests {
             (LEARNED_REGIONS_NOT_GIVEN_SWITCH, "1"),
             (MESH_FAULT_GUARD_SWITCH, "0"),
             (QUEUE_TILE_MAPPINGS_SWITCH, "1"),
+            (VRAM_TWINS_SWITCH, "1"),
+            (VRAM_MIB_SWITCH, "6144"),
         ]);
         assert_eq!(
             Options::from_switches(&s),
@@ -368,6 +392,8 @@ mod tests {
                 learned_regions_not_given: true,
                 mesh_fault_guard: false,
                 queue_tile_mappings: true,
+                vram_twins: true,
+                vram_cap_bytes: 6144 * BYTES_PER_MIB,
             })
         );
     }
