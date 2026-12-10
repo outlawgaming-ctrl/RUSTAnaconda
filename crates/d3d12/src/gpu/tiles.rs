@@ -31,15 +31,20 @@
 //!   (step 67.0). The same twin rule as a default heap.
 //!
 //! The documentation does not settle whether a device maps reserved
-//! tiles onto every home (opened heaps are cross-adapter, which the
-//! shared-heaps page says reserved resources do not take, and
-//! `UpdateTileMappings` returns nothing), nor how a placed buffer over the
-//! whole heap and the tiles behave together. So [`probe`] tries each home
-//! once, on synthetic bytes, before anything relies on it: every property
-//! the mapping path needs, checked on the device itself.
+//! tiles onto every home (`OpenExistingHeapFromAddress` says its heaps
+//! take reserved resources, but they are cross-adapter heaps, which take
+//! only placed resources made cross-adapter, and `UpdateTileMappings`
+//! returns nothing), nor how a placed buffer over the whole heap and the
+//! tiles behave together. So [`probe`] tries each home once, on synthetic
+//! bytes, before anything relies on it: every property the mapping path
+//! needs, checked on the device itself. It tries no combination the
+//! documentation calls invalid: the shared-heaps page says cross-adapter
+//! sharing does not work with `CreateReservedResource`, and on WARP a
+//! cross-adapter reserved buffer mapped onto an opened heap removed the
+//! device, so no reserved buffer is made cross-adapter.
 
 use super::blit::{aliasing, buffer_desc, committed, uploaded};
-use super::context::GpuContext;
+use super::context::{Adapter, GpuContext};
 use super::draw::debug_errors_from;
 use super::event::Event;
 use super::queue::{Queue, Submitted};
@@ -55,8 +60,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS,
     D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_HEAP_TYPE_READBACK, D3D12_RANGE,
-    D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
     D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_TILED_RESOURCES_TIER_2,
     D3D12_TILED_RESOURCE_COORDINATE, D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES,
     D3D12_TILE_MAPPING_FLAG_NONE, D3D12_TILE_RANGE_FLAGS, D3D12_TILE_RANGE_FLAG_NONE,
@@ -72,22 +76,11 @@ const _: () = assert!(TILE_BYTES == D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u
 /// One tile, as a length.
 const TILE: usize = TILE_BYTES as usize;
 
-/// The flags a reserved buffer is made with, tried in this order:
-/// unordered access first, so a replayed dispatch can write through it,
-/// and cross-adapter first within each, as an opened heap is a
-/// cross-adapter heap.
-const IN_PLACE_FLAGS: [D3D12_RESOURCE_FLAGS; 4] = [
-    D3D12_RESOURCE_FLAGS(
-        D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0,
-    ),
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
-    D3D12_RESOURCE_FLAG_NONE,
-];
-
-/// The same for heaps the host makes, which are not shared: a
-/// cross-adapter resource needs a cross-adapter heap.
-const CARD_FLAGS: [D3D12_RESOURCE_FLAGS; 2] = [
+/// The flags a reserved buffer is made with in every home, tried in this
+/// order: unordered access first, so a replayed dispatch can write through
+/// it. Never cross-adapter: the shared-heaps page says cross-adapter
+/// sharing does not work with `CreateReservedResource`.
+const RESERVED_FLAGS: [D3D12_RESOURCE_FLAGS; 2] = [
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12_RESOURCE_FLAG_NONE,
 ];
@@ -273,7 +266,7 @@ pub fn record(
 /// run it; why not, when the device refuses or is removed. When the submit
 /// or the wait fails the list may still be queued, so its allocator is
 /// leaked rather than freed under it (the caller leaks what the list uses
-/// the same way).
+/// the same way, with [`keep_while_queued`]).
 pub fn run_once(
     gpu: &GpuContext,
     record_list: impl FnOnce(&ID3D12GraphicsCommandList),
@@ -284,12 +277,26 @@ pub fn run_once(
         .submit(vec![recorded.list.clone()])
         .and_then(|ran| gpu.queue().timeline().wait(ran.value, &mut Event::new()?));
     if let Err(why) = waited {
-        std::mem::forget(recorded);
+        keep_while_queued(gpu, recorded);
         return Err(why);
     }
     match gpu.health().check("a list of the tile probe") {
         Some(removal) => Err(format!("the device was removed: {removal}")),
         None => Ok(()),
+    }
+}
+
+/// Leaks `held`, which a list that failed may still use, unless the device
+/// is removed: then no list runs any more, and a leak would keep the
+/// removed device alive, so that the next device made on the adapter
+/// would be the removed one again ([`GpuContext::remake`]).
+fn keep_while_queued<T>(gpu: &GpuContext, held: T) {
+    if gpu
+        .health()
+        .check("a failed list of the tile probe")
+        .is_none()
+    {
+        std::mem::forget(held);
     }
 }
 
@@ -355,7 +362,7 @@ fn copied_back(
         list.CopyBufferRegion(&readback, 0, from, offset, bytes as u64);
     });
     if let Err(why) = ran {
-        std::mem::forget(readback);
+        keep_while_queued(gpu, readback);
         return Err(why);
     }
     mapped_bytes(&readback, bytes)
@@ -385,7 +392,7 @@ fn gpu_write(
         list.CopyBufferRegion(to, offset, &source, 0, bytes.len() as u64);
     });
     if ran.is_err() {
-        std::mem::forget(source);
+        keep_while_queued(gpu, source);
     }
     ran
 }
@@ -490,14 +497,6 @@ impl Home {
             Home::GpuUpload => "GPU upload heap",
         }
     }
-
-    /// The flags a reserved buffer over this home is tried with.
-    fn flags(self) -> &'static [D3D12_RESOURCE_FLAGS] {
-        match self {
-            Home::InPlace => &IN_PLACE_FLAGS,
-            Home::Default | Home::GpuUpload => &CARD_FLAGS,
-        }
-    }
 }
 
 /// What [`probe`] found for one home.
@@ -511,6 +510,11 @@ pub enum Found {
     /// The device took the mapping but a property failed, or the debug
     /// layer reported an error: a driver or host bug to look at.
     Wrong(String),
+    /// The device was removed while the home was tried (the attempt's
+    /// flags and the removal): the home is not usable and the host keeps
+    /// the step 60b path there. Not a wrong property, but on hardware a
+    /// driver reset, to look at.
+    RemovesDevice(String),
 }
 
 /// A probe heap of [`PROBE_TILES`] tiles in `home`, with a placed buffer
@@ -757,7 +761,7 @@ fn aliased_in_one_list(
             list.CopyBufferRegion(&readback, 0, from, from_offset, TILE_BYTES);
         });
         if let Err(why) = ran {
-            std::mem::forget((source, readback));
+            keep_while_queued(gpu, (source, readback));
             return Err(why);
         }
         mapped_bytes(&readback, TILE)
@@ -791,37 +795,49 @@ fn debug_clean(queue: Option<&ID3D12InfoQueue>, first: u64) -> Result<(), String
 }
 
 /// What the device does with the queue's tile mappings in `home`: each
-/// reserved-buffer flag set of the home is tried in order until every
-/// property holds ([`properties`]: reads and writes of the CPU and the
-/// GPU, a heap offset, two tiles onto one heap tile, null tiles, writes to
-/// them, aliasing in one list, and no debug-layer error).
+/// reserved-buffer flag set ([`RESERVED_FLAGS`]) is tried in order until
+/// every property holds ([`properties`]: reads and writes of the CPU and
+/// the GPU, a heap offset, two tiles onto one heap tile, null tiles,
+/// writes to them, aliasing in one list, and no debug-layer error). The
+/// device's removed reason is asked after each step: once it is removed,
+/// nothing more is tried on it.
+///
+/// `gpu` should be a device of the probe's own ([`probe_on_own_device`]):
+/// a removal here ends everything made on the device.
 pub fn probe_home(gpu: &GpuContext, home: Home) -> Found {
     if let Err(why) = tier_2(gpu.device()) {
         return Found::Unsupported(why);
     }
-    let mut heap = match ProbeHeap::new(gpu, home) {
+    let made = ProbeHeap::new(gpu, home);
+    if let Some(removal) = gpu.health().check("the tile probe's heap") {
+        return Found::RemovesDevice(format!("making the heap: {removal}"));
+    }
+    let mut heap = match made {
         Ok(heap) => heap,
         Err(why) => return Found::Unsupported(why),
     };
     let info = info_queue(gpu.device());
     let (mut refused, mut wrong) = (Vec::new(), Vec::new());
-    for &flags in home.flags() {
+    for &flags in &RESERVED_FLAGS {
         let size = u64::from(PROBE_TILES) * TILE_BYTES;
-        let reserved = match reserved_buffer(gpu.device(), size, flags) {
-            Ok(reserved) => reserved,
-            Err(why) => {
-                refused.push(why);
-                continue;
-            }
-        };
         // SAFETY: a live info queue.
         let first = info
             .as_ref()
             .map_or(0, |q| unsafe { q.GetNumStoredMessages() });
-        match properties(gpu, &mut heap, &reserved).and_then(|()| debug_clean(info.as_ref(), first))
-        {
-            Ok(()) => return Found::Works(flags),
-            Err(why) => wrong.push(format!("flags {:#x}: {why}", flags.0)),
+        let tried = reserved_buffer(gpu.device(), size, flags).map(|reserved| {
+            properties(gpu, &mut heap, &reserved).and_then(|()| debug_clean(info.as_ref(), first))
+        });
+        if let Some(removal) = gpu.health().check("the tile probe") {
+            let said = match tried {
+                Ok(Err(why)) | Err(why) => format!(" (the attempt said: {why})"),
+                Ok(Ok(())) => String::new(),
+            };
+            return Found::RemovesDevice(format!("flags {:#x}: {removal}{said}", flags.0));
+        }
+        match tried {
+            Ok(Ok(())) => return Found::Works(flags),
+            Ok(Err(why)) => wrong.push(format!("flags {:#x}: {why}", flags.0)),
+            Err(why) => refused.push(why),
         }
     }
     if wrong.is_empty() {
@@ -832,15 +848,39 @@ pub fn probe_home(gpu: &GpuContext, home: Home) -> Found {
     }
 }
 
-/// [`probe_home`] for every home, in [`Home::ALL`]'s order.
+/// [`probe_home`] on a device of its own, made on `adapter` for this home
+/// and released, with everything made on it, before this returns. D3D12
+/// makes one device per adapter in a process: while another device on
+/// `adapter` lives (the title's), the one made here is that device, so
+/// call this before the title's device is made. A device made here that is
+/// already removed means something made on an earlier one is still held:
+/// a host bug, said as [`Found::Wrong`].
+pub fn probe_on_own_device(adapter: &Adapter, home: Home) -> Found {
+    let gpu = match GpuContext::new(adapter) {
+        Ok(gpu) => gpu,
+        Err(why) => return Found::Unsupported(format!("no device to probe on: {why}")),
+    };
+    if let Some(removal) = gpu.health().check("a device made for the tile probe") {
+        return Found::Wrong(format!(
+            "the device made for this home is a removed one ({removal}): something made on an earlier device is still held"
+        ));
+    }
+    probe_home(&gpu, home)
+}
+
+/// [`probe_on_own_device`] for every home, in [`Home::ALL`]'s order, so a
+/// home that removes its device leaves the others' devices whole.
 ///
-/// Run it once a device, off the title's threads, on no title memory: it
-/// makes its own synthetic pages. On a driver that mishandles a mapping it
-/// may remove the device.
-pub fn probe(gpu: &GpuContext) -> Vec<(Home, Found)> {
+/// Run it once a run, before the title's device is made and off the
+/// title's threads, on no title memory: it makes its own synthetic pages.
+/// A removal here is still a removal on the card: on hardware it is a
+/// driver reset that disturbs every program on the GPU, which is why
+/// `ANACONDA_QUEUE_TILE_MAPPINGS`, which runs it, stays off by default
+/// and is not turned on in a run without the owner's consent.
+pub fn probe(adapter: &Adapter) -> Vec<(Home, Found)> {
     Home::ALL
         .iter()
-        .map(|&home| (home, probe_home(gpu, home)))
+        .map(|&home| (home, probe_on_own_device(adapter, home)))
         .collect()
 }
 
@@ -852,6 +892,7 @@ pub fn probe_line(found: &[(Home, Found)]) -> String {
             Found::Works(flags) => format!("{}: works, reserved flags {:#x}", home.name(), flags.0),
             Found::Unsupported(why) => format!("{}: not supported ({why})", home.name()),
             Found::Wrong(why) => format!("{}: WRONG ({why})", home.name()),
+            Found::RemovesDevice(why) => format!("{}: removes the device ({why})", home.name()),
         })
         .collect();
     format!("queue tile mappings: {}", homes.join("; "))

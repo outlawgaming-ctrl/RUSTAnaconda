@@ -308,7 +308,7 @@ pub const REGISTRY: &[Switch] = &[
         name: "ANACONDA_QUEUE_TILE_MAPPINGS",
         kind: Kind::Compare { delete_in_step: 9 },
         default: Default::Flag(false),
-        doc: "1 asks for the queue's page mappings (queue slot 31) as tile mappings of reserved buffers onto the pool's heap (docs/shader-draw-form.md §12.4 step 67.3): the device's tile probe runs once at start and prints one [graphics] line; until the tile path is built, each call is still served as views of the pool, counted Hatch::PageMappingNotTiled. 0 (the default) is the step 60b path, unchanged, and runs no probe. Default on in step 67.6; deleted with the views path's switch in design step 9.",
+        doc: "1 asks for the queue's page mappings (queue slot 31) as tile mappings of reserved buffers onto the pool's heap (docs/shader-draw-form.md §12.4 step 67.3): the tile probe runs once at start, each home on a device of its own made before the title's, and prints one [graphics] line (a home that removes its device is a driver reset on hardware, so turn it on only in runs the owner agreed to); until the tile path is built, each call is still served as views of the pool, counted Hatch::PageMappingNotTiled. 0 (the default) is the step 60b path, unchanged, and runs no probe. Default on in step 67.6; deleted with the views path's switch in design step 9.",
     },
     Switch {
         name: "ANACONDA_RELEASE_WAITS_FOR_GPU",

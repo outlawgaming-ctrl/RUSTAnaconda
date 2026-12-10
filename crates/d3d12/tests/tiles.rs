@@ -7,9 +7,11 @@
 //! refusals made before anything is sent.
 //!
 //! A home the device does not have, or a mapping it refuses, is said and
-//! passes: the host then keeps the step 60b path. A mapping the device
-//! takes but gets wrong fails the test, on purpose: that is what the gate
-//! is for.
+//! passes: the host then keeps the step 60b path. A home whose attempt
+//! removes the device is said too, as not usable (the host keeps the step
+//! 60b path there); each home runs on a device of its own, so a removal
+//! cannot spoil the others' findings. A mapping the device takes but gets
+//! wrong fails the test, on purpose: that is what the gate is for.
 //!
 //! The hardware and debug-layer runs are ignored by default:
 //! `cargo test -p anaconda-d3d12 --test tiles -- --include-ignored`.
@@ -21,7 +23,7 @@
 use anaconda_d3d12::gpu::blit::aliasing;
 use anaconda_d3d12::gpu::event::Event;
 use anaconda_d3d12::gpu::tiles::{
-    mapped_bytes, pattern_tile, probe, probe_home, probe_line, readback_buffer, record,
+    mapped_bytes, pattern_tile, probe, probe_line, probe_on_own_device, readback_buffer, record,
     reserved_buffer, tier_2, update_tiles, Found, Home, HostPages, Recorded, TileRun, TILE_BYTES,
 };
 use anaconda_d3d12::gpu::title_memory::TitleMemory;
@@ -40,19 +42,34 @@ const SEED: u8 = 0x2e;
 /// tests nothing else to share.
 static WARP_TURN: Mutex<()> = Mutex::new(());
 
-/// A turn at the GPU and a context on an adapter of `kind`, with the debug
-/// layer when `debug`. Bind the turn first, so that it ends last, after
-/// everything made on the device is released.
-fn gpu(kind: AdapterKind, debug: bool) -> Result<(MutexGuard<'static, ()>, GpuContext), String> {
+/// A turn at the GPU and an adapter of `kind`, with the debug layer when
+/// `debug`. Bind the turn first, so that it ends last, after everything
+/// made on the adapter's devices is released.
+fn adapter(kind: AdapterKind, debug: bool) -> Result<(MutexGuard<'static, ()>, Adapter), String> {
     // A test that panicked in its turn poisons the lock; WARP is unharmed.
     let turn = WARP_TURN.lock().unwrap_or_else(PoisonError::into_inner);
-    Ok((turn, GpuContext::new(&Adapter::enumerate(kind, debug)?)?))
+    Ok((turn, Adapter::enumerate(kind, debug)?))
 }
 
-/// Runs the probe, prints its line, and fails on a home it found wrong.
-fn gate(gpu: &GpuContext) {
-    let found = probe(gpu);
+/// A turn at the GPU and a context on a WARP adapter, as [`adapter`].
+fn warp() -> Result<(MutexGuard<'static, ()>, GpuContext), String> {
+    let (turn, adapter) = adapter(AdapterKind::Warp, false)?;
+    Ok((turn, GpuContext::new(&adapter)?))
+}
+
+/// Runs the probe, each home on a device of its own, prints its line and
+/// the homes not usable for a removal, and fails on a home it found wrong.
+fn gate(adapter: &Adapter) {
+    let found = probe(adapter);
     eprintln!("{}", probe_line(&found));
+    let removes: Vec<_> = found
+        .iter()
+        .filter(|(_, found)| matches!(found, Found::RemovesDevice(_)))
+        .map(|(home, _)| home.name())
+        .collect();
+    if !removes.is_empty() {
+        eprintln!("not usable, the device removed: {removes:?}");
+    }
     let wrong: Vec<_> = found
         .iter()
         .filter(|(_, found)| matches!(found, Found::Wrong(_)))
@@ -64,8 +81,8 @@ fn gate(gpu: &GpuContext) {
 /// queue's tile mappings need or is not there.
 #[test]
 fn the_probe_finds_every_property_or_no_home_on_warp() {
-    let (_turn, gpu) = require_gpu!(gpu(AdapterKind::Warp, false));
-    gate(&gpu);
+    let (_turn, adapter) = require_gpu!(adapter(AdapterKind::Warp, false));
+    gate(&adapter);
 }
 
 /// The same with the debug layer on, which also fails a home whose lists
@@ -73,8 +90,8 @@ fn the_probe_finds_every_property_or_no_home_on_warp() {
 #[test]
 #[ignore = "debug layer: needs the Graphics Tools; run with --include-ignored"]
 fn the_probe_finds_every_property_or_no_home_on_warp_with_the_debug_layer() {
-    let (_turn, gpu) = require_gpu!(gpu(AdapterKind::Warp, true));
-    gate(&gpu);
+    let (_turn, adapter) = require_gpu!(adapter(AdapterKind::Warp, true));
+    gate(&adapter);
 }
 
 /// The gate of stage 67.3 on this machine's card, with the debug layer
@@ -83,8 +100,8 @@ fn the_probe_finds_every_property_or_no_home_on_warp_with_the_debug_layer() {
 #[ignore = "hardware: the gate of stage 67.3 on this machine's card"]
 fn the_probe_finds_every_property_or_no_home_on_this_machines_card() {
     let debug = switches_for_tests().flag(DEBUG_SWITCH);
-    let (_turn, gpu) = require_gpu!(gpu(AdapterKind::Hardware, debug));
-    gate(&gpu);
+    let (_turn, adapter) = require_gpu!(adapter(AdapterKind::Hardware, debug));
+    gate(&adapter);
 }
 
 /// Tile `tile` of `reserved` copied into a new readback buffer by a closed
@@ -104,11 +121,13 @@ fn copy_out(gpu: &GpuContext, reserved: &ID3D12Resource, tile: u64) -> (Recorded
 /// effect between them, in queue order, with no wait for the first list.
 #[test]
 fn an_unmap_between_two_lists_keeps_its_place_in_the_queue() {
-    let (_turn, gpu) = require_gpu!(gpu(AdapterKind::Warp, false));
-    let Found::Works(flags) = probe_home(&gpu, Home::InPlace) else {
+    let (_turn, adapter) = require_gpu!(adapter(AdapterKind::Warp, false));
+    // On a device of the probe's own, released before the test's is made.
+    let Found::Works(flags) = probe_on_own_device(&adapter, Home::InPlace) else {
         eprintln!("tile mappings in place: not used on this device; nothing to check");
         return;
     };
+    let gpu = GpuContext::new(&adapter).unwrap();
     let mut host = HostPages::new(1).unwrap();
     host.bytes().copy_from_slice(&pattern_tile(SEED));
     // SAFETY: the view is a whole allocation, committed whole, and
@@ -148,7 +167,7 @@ fn an_unmap_between_two_lists_keeps_its_place_in_the_queue() {
 /// refused before anything is sent to the queue.
 #[test]
 fn update_tiles_refuses_runs_that_do_not_fit_before_sending_anything() {
-    let (_turn, gpu) = require_gpu!(gpu(AdapterKind::Warp, false));
+    let (_turn, gpu) = require_gpu!(warp());
     if let Err(why) = tier_2(gpu.device()) {
         eprintln!("tile mappings: not used on this device ({why}); nothing to check");
         return;

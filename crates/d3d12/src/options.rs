@@ -185,7 +185,9 @@ pub struct Options {
     pub mesh_fault_guard: bool,
     /// Whether the queue's page mappings are asked for as tile mappings,
     /// from [`QUEUE_TILE_MAPPINGS_SWITCH`] (docs/shader-draw-form.md §12.4
-    /// step 67.3): the title's device runs the tile probe at start.
+    /// step 67.3): the tile probe runs at start, on devices of its own made
+    /// before the title's. A removal there is still a driver reset on
+    /// hardware, so it stays off unless the owner agrees to the run.
     pub queue_tile_mappings: bool,
 }
 

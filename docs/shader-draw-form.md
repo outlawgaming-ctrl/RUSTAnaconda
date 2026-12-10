@@ -6209,9 +6209,15 @@ compute, and drawn from what the waves exported.
     `update_tiles` checks the runs, then makes the call on the queue's
     submitter thread as a job in channel order (`Queue::in_order`), after
     every list sent before it and before every list sent after, so no
-    caller touches the raw queue; `probe` tries each home on two synthetic
-    tiles and every reserved-buffer flag set the home takes (cross-adapter
-    only over the opened heap): a tile onto heap tile 1 (offset not 0) and
+    caller touches the raw queue; `probe` tries each home on a device of
+    its own, made on the adapter and released before the next home's and
+    before the title's (D3D12 makes one device per adapter in a process,
+    so a device made while the title's lives is the title's), on two
+    synthetic tiles and each reserved-buffer flag set, unordered access
+    then none, never cross-adapter (the shared-heaps page says
+    cross-adapter sharing does not work with `CreateReservedResource`; on
+    WARP a cross-adapter reserved buffer mapped onto the opened heap
+    removed the device): a tile onto heap tile 1 (offset not 0) and
     a second tile onto the same heap tile, both read by the GPU; a CPU
     write after mapping read through the tile; a GPU write through a tile
     read by the CPU; a null unmap that reads 0 and leaves the other tile;
@@ -6221,11 +6227,18 @@ compute, and drawn from what the waves exported.
     asks for one between two resources over one memory; the pool's placed
     buffer and the reserved buffers will be used in one list); an unmap
     that leaves the heap alone; and, when the debug layer runs, no error
-    it stored meanwhile. Each home is `works` (with the flags),
-    `not supported`, or `WRONG` (taken but a property failed: the gate
-    fails). `ANACONDA_QUEUE_TILE_MAPPINGS` (compare, default off, default
-    on in 67.6, deleted in design step 9): on, the title's device runs the
-    probe at start and prints one `[graphics] queue tile mappings:` line,
+    it stored meanwhile. The device's removed reason is asked after each
+    step; a list that failed keeps what it uses alive only while the
+    device is not removed, so a removal leaves no device held. Each home is
+    `works` (with the flags), `not supported`, `removes the device` (with
+    the flags and the reason: not usable, the step 60b path kept there,
+    the gate goes on), or `WRONG` (taken but a property failed: the gate
+    fails). A removal on a device of the probe's own is still a driver
+    reset on hardware, so the switch is turned on only in runs the owner
+    agreed to. `ANACONDA_QUEUE_TILE_MAPPINGS` (compare, default off, default
+    on in 67.6, deleted in design step 9): on, the probe runs at start,
+    before the title's device is made, and prints one
+    `[graphics] queue tile mappings:` line,
     and each call is still served as step 60b's views, counted
     `Hatch::PageMappingNotTiled`; off, nothing changes and no probe runs.
     Not built: the reserved buffer per title GPU range and its answer at
