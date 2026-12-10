@@ -90,7 +90,8 @@ mod xmem;
 /// thread functions work on the handles the served `CreateThread` gives,
 /// and the file functions, which only read, on the handles the served
 /// `CreateFileW` and storage file open give (step 8). `VirtualFree` is not
-/// forwarded: `xmem` serves it, telling the run's GPU memory first.
+/// forwarded: `xmem` serves it, telling the run's GPU memory first; nor is
+/// `ReadFile`, which `files` serves for the same reason (step 67.5b).
 const KERNEL: &[&str] = &[
     "AcquireSRWLockExclusive",
     "AcquireSRWLockShared",
@@ -148,7 +149,6 @@ const KERNEL: &[&str] = &[
     "QueryDepthSList",
     "QueryPerformanceCounter",
     "QueryPerformanceFrequency",
-    "ReadFile",
     "ReleaseMutex",
     "ReleaseSRWLockExclusive",
     "ReleaseSRWLockShared",

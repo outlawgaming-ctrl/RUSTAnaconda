@@ -186,11 +186,12 @@ fn w7_a_read_pending_at_a_reset_is_missed_by_the_watch() {
     // An overlapped, unbuffered read the title makes while the copy job
     // runs: a copy that starts after the job's reset may read other bytes,
     // and Windows does not list the read's pages at the next watch read
-    // either (seen on the Windows CI runner: the watch listed none). So a
-    // twin cannot see such a read, and every twin leaves once the title
-    // opens such a file (`Hatch::TwinUnseenReads`). This pins that: it
-    // fails if the OS ever lists the pages of a read it missed, which
-    // would let that rule be looked at again.
+    // either (seen on the Windows CI runner: the watch listed none). So the
+    // watch alone cannot see such a read: the host serves `ReadFile` and
+    // the twins' copy job marks each read's pages from its issue until it
+    // sees the read end (step 67.5b; `PendingReads`). This pins the OS's
+    // miss: it fails if the OS ever lists the pages of a read it missed,
+    // which would let that tracking be looked at again.
     let mut pending = 0;
     let mut missed = 0;
     for try_number in 0..PENDING_TRIES {
@@ -241,7 +242,7 @@ fn w7_a_read_pending_at_a_reset_is_missed_by_the_watch() {
         assert!(
             listed.is_empty(),
             "the watch now lists {listed:?} of a read that was pending at its \
-             reset: Hatch::TwinUnseenReads may be needed no longer"
+             reset: the twins' read tracking may be needed no longer"
         );
     }
     eprintln!(
