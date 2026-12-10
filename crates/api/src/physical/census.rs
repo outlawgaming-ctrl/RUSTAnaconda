@@ -19,7 +19,7 @@ use super::{Physical, PAGE, PHYSICAL};
 use anaconda_measure::memory::size_text;
 use anaconda_memory::touch::{Alias, Census, Rollup, ViewSample, COLD_AFTER, POOL_PAGE_BYTES};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, TryLockError};
 use std::time::Instant;
 
 /// The switch that turns the census on.
@@ -130,7 +130,11 @@ fn sample(census: &mut Census, views: &[Seen]) -> (Rollup, usize) {
 fn census() -> Option<Found> {
     let start = Instant::now();
     let views = anaconda_memory::if_free(&PHYSICAL, views_in)?;
-    let mut held = CENSUS.try_lock().ok()?;
+    let mut held = match CENSUS.try_lock() {
+        Ok(held) => held,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(TryLockError::WouldBlock) => return None,
+    };
     let census = held.get_or_insert_with(Census::default);
     let (rollup, refused) = sample(census, &views);
     Some(Found {
