@@ -16,7 +16,7 @@ use std::ops::Range;
 #[cfg(windows)]
 mod os;
 #[cfg(windows)]
-pub use os::{query_working_set, watched, WriteWatch};
+pub use os::{overlapped_done, query_working_set, watched, WriteWatch};
 
 /// `MEM_WRITE_WATCH`: the allocation type flag that makes the OS keep which
 /// pages of a reserve are written. It goes on the reserve, and the OS
@@ -162,6 +162,21 @@ impl DirtyPages {
         }
         self.mark_page((address - self.range.start) / PAGE_SIZE);
         Ok(())
+    }
+
+    /// Marks every page `range` touches dirty, clipped to the watched
+    /// range: what lies outside it is not this range's to copy.
+    pub fn mark_range(&mut self, range: Range<u64>) {
+        let start = range.start.max(self.range.start);
+        let end = range.end.min(self.range.end);
+        if start >= end {
+            return;
+        }
+        let first = (start - self.range.start) / PAGE_SIZE;
+        let last = (end - 1 - self.range.start) / PAGE_SIZE;
+        for page in first..=last {
+            self.mark_page(page);
+        }
     }
 
     /// Takes the dirty pages as address ranges, in address order, with
@@ -318,6 +333,23 @@ mod tests {
         }
         dirty.mark(page(2) - 1).unwrap();
         assert_eq!(dirty.take(), [pages(1..2)]);
+    }
+
+    #[test]
+    fn a_marked_range_is_clipped_and_taken_once_joined() {
+        let mut dirty = DirtyPages::new(START, 8 * PAGE_SIZE).unwrap();
+        dirty.take();
+        // From before the range into page 1, the inside of page 3, and from
+        // page 7 past the end.
+        dirty.mark_range(START - 4 * PAGE_SIZE..page(1) + 1);
+        dirty.mark_range(page(3) + 1..page(3) + 2);
+        dirty.mark_range(page(7) + 0x10..u64::MAX);
+        dirty.mark_range(page(5)..page(5));
+        assert_eq!(dirty.take(), [pages(0..2), pages(3..4), pages(7..8)]);
+        assert_eq!(dirty.take(), []);
+        dirty.mark_range(0..START);
+        dirty.mark_range(page(8)..u64::MAX);
+        assert_eq!(dirty.take(), [], "outside");
     }
 
     #[test]
