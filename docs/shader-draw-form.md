@@ -1363,7 +1363,7 @@ This is a plan. Changes 1, 3, 4, 6, 9 and 10 are built. Change 7 is
 built, not yet proven on WARP or hardware. Change 5 is built for fifteen
 list slots and one device slot, and the hand-over of change 11 is built.
 Each later change may be altered by what the runs before it show.
-Runs happen on the owner's machine, and their logs stay out of git.
+Runs happen on real hardware, and their logs stay out of git.
 
 1. **Trace (this change).** The unserved logger is widened as §9.4 says. The
    last sentences of §8 step 6 are corrected. No slot is served. Proof:
@@ -6180,7 +6180,7 @@ compute, and drawn from what the waves exported.
     only; its tiled path reports a refusal or removal instead of
     panicking. Not run on WARP,
     on hardware or in the game; nothing measured.
-    What a run must show: the device line on the owner's machine; the
+    What a run must show: the device line on real hardware; the
     class table after load, to choose stage 67.2 onwards.
     (67.3, begun) The queue's page mappings (queue slot 31) as tile
     mappings: each title GPU range a reserved buffer, the pool a heap
@@ -6242,7 +6242,7 @@ compute, and drawn from what the waves exported.
     sent) are compiled only. Not run on WARP, on hardware or in the game;
     nothing measured.
     What a run must show: `cargo test -p anaconda-d3d12 --test tiles --
-    --include-ignored` on the owner's machine, the hardware line per home,
+    --include-ignored` on real hardware, the hardware line per home,
     with `ANACONDA_D3D12_DEBUG=1` too; one run with the switch on, its
     `[graphics] queue tile mappings:` line, and `PageMappingNotTiled`
     equal to the calls served.
