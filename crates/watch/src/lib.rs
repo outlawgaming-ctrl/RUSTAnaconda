@@ -58,6 +58,18 @@ impl WorkingSetPage {
     }
 }
 
+/// What a working-set trim ([`guard::trim`]) did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trim {
+    /// The pages were not locked: they left the working set, contents
+    /// kept.
+    Trimmed,
+    /// The pages were locked: the call unlocked them, and trimmed nothing.
+    Unlocked,
+    /// The OS refused the call.
+    Refused,
+}
+
 /// Bytes in a page, the unit writes are found in.
 const PAGE_SIZE: u64 = 4 * 1024;
 /// Bytes in a block, the middle level.

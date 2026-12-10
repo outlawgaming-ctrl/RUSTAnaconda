@@ -4,16 +4,23 @@
 //! CPU write to each faults once into a vectored handler that marks the
 //! page and makes it writable again. This module is the OS's part only:
 //! which pages are protected, and what a fault means, is the caller's.
+//!
+//! The working-set trim and query ([`trim`], [`present`]) live here too,
+//! shared by the pool touch census (step 67.9) and the pool's trim of
+//! quiet twinned pages (step 67.12).
 
+use crate::{query_working_set, Trim, WorkingSetPage, BLOCK_SIZE, PAGES_PER_BLOCK, PAGE_SIZE};
 use std::ffi::c_void;
 use std::io;
 use std::sync::OnceLock;
-use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_LOCKED, EXCEPTION_ACCESS_VIOLATION};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
     EXCEPTION_POINTERS,
 };
-use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_READONLY, PAGE_READWRITE};
+use windows_sys::Win32::System::Memory::{
+    VirtualProtect, VirtualUnlock, PAGE_READONLY, PAGE_READWRITE,
+};
 
 /// Ask to be called before handlers already registered.
 const FIRST: u32 = 1;
@@ -44,6 +51,52 @@ pub fn protect(at: u64, len: u64, writable: bool) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// The most records one working-set query asks about.
+const QUERY_PAGES: usize = 4096;
+
+/// One mask of present 4 KiB pages per 64 KiB block of the `len` bytes at
+/// `at` (whole blocks), in batches through `buffer`; `None` when a query
+/// was refused. An address no longer mapped reads as not present.
+pub fn present(at: u64, len: u64, buffer: &mut Vec<WorkingSetPage>) -> Option<Vec<u16>> {
+    debug_assert_eq!(len % BLOCK_SIZE, 0, "whole 64 KiB blocks");
+    let frames = len / PAGE_SIZE;
+    let mut masks = vec![0u16; (len / BLOCK_SIZE) as usize];
+    let mut first = 0;
+    while first < frames {
+        let n = (frames - first).min(QUERY_PAGES as u64);
+        buffer.clear();
+        buffer.extend((first..first + n).map(|f| WorkingSetPage::at(at + f * PAGE_SIZE)));
+        if !query_working_set(buffer) {
+            return None;
+        }
+        for (f, page) in (first..).zip(buffer.iter()) {
+            if page.present() {
+                masks[(f / PAGES_PER_BLOCK) as usize] |= 1 << (f % PAGES_PER_BLOCK);
+            }
+        }
+        first += n;
+    }
+    Some(masks)
+}
+
+/// Takes the `len` bytes at `at` out of the working set, contents kept
+/// (the OS answers `ERROR_NOT_LOCKED` when it did); a success means the
+/// pages were locked and are now unlocked, not trimmed.
+pub fn trim(at: u64, len: u64) -> Trim {
+    // SAFETY: an address range only; nothing is read or written, and an
+    // address no longer mapped is refused.
+    let unlocked = unsafe { VirtualUnlock(at as usize as *const c_void, len as usize) };
+    if unlocked != 0 {
+        return Trim::Unlocked;
+    }
+    // SAFETY: reads this thread's last error.
+    if unsafe { GetLastError() } == ERROR_NOT_LOCKED {
+        Trim::Trimmed
+    } else {
+        Trim::Refused
+    }
 }
 
 /// What the write-fault handler is asked of a fault at an address: `true`

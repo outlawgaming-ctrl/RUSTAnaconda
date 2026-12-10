@@ -27,6 +27,7 @@ use anaconda_measure::memory::size_text;
 use anaconda_measure::Hatch;
 use anaconda_memory::touch::{Alias, Census, Rollup, ViewSample, COLD_AFTER, POOL_PAGE_BYTES};
 use anaconda_native::with_run;
+use anaconda_watch::Trim;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, TryLockError};
 use std::time::Instant;
@@ -110,17 +111,6 @@ struct Found {
     host_written: u64,
     /// The system's available RAM before and after the sample, when read.
     available: Option<(u64, u64)>,
-}
-
-/// What a trim did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Trim {
-    /// The pages were not locked: they left the working set.
-    Trimmed,
-    /// The pages were locked: the call unlocked them, and trimmed nothing.
-    Unlocked,
-    /// The OS refused the call.
-    Refused,
 }
 
 /// What [`sample`] found: the roll-up, the views refused and unlocked.
@@ -285,63 +275,14 @@ fn line(
 
 #[cfg(windows)]
 mod os {
-    use super::Trim;
     use anaconda_memory::touch::{FRAME_BYTES, POOL_PAGE_BYTES};
-    use anaconda_watch::{query_working_set, WorkingSetPage};
-    use std::ffi::c_void;
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_LOCKED};
-    use windows_sys::Win32::System::Memory::VirtualUnlock;
+    pub(super) use anaconda_watch::guard::{present, trim};
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetPerformanceInfo, PERFORMANCE_INFORMATION,
     };
 
-    /// The most records one working-set query asks about.
-    const QUERY_PAGES: usize = 4096;
-    /// 4 KiB pages in a pool page.
-    const FRAMES: u64 = POOL_PAGE_BYTES / FRAME_BYTES;
-
-    /// One mask of present 4 KiB pages per 64 KiB page of the `len` bytes
-    /// at `at`, in batches through `buffer`; `None` when a query was
-    /// refused.
-    pub(super) fn present(at: u64, len: u64, buffer: &mut Vec<WorkingSetPage>) -> Option<Vec<u16>> {
-        debug_assert_eq!(len % POOL_PAGE_BYTES, 0, "a view is whole pool pages");
-        let frames = len / FRAME_BYTES;
-        let mut masks = vec![0u16; (len / POOL_PAGE_BYTES) as usize];
-        let mut first = 0;
-        while first < frames {
-            let n = (frames - first).min(QUERY_PAGES as u64);
-            buffer.clear();
-            buffer.extend((first..first + n).map(|f| WorkingSetPage::at(at + f * FRAME_BYTES)));
-            if !query_working_set(buffer) {
-                return None;
-            }
-            for (f, page) in (first..).zip(buffer.iter()) {
-                if page.present() {
-                    masks[(f / FRAMES) as usize] |= 1 << (f % FRAMES);
-                }
-            }
-            first += n;
-        }
-        Some(masks)
-    }
-
-    /// Takes the `len` bytes at `at` out of the working set, contents kept
-    /// (the OS answers `ERROR_NOT_LOCKED` when it did); a success means
-    /// the pages were locked and are now unlocked, not trimmed.
-    pub(super) fn trim(at: u64, len: u64) -> Trim {
-        // SAFETY: an address range only; nothing is read or written, and an
-        // address no longer mapped is refused.
-        let unlocked = unsafe { VirtualUnlock(at as *const c_void, len as usize) };
-        if unlocked != 0 {
-            return Trim::Unlocked;
-        }
-        // SAFETY: reads this thread's last error.
-        if unsafe { GetLastError() } == ERROR_NOT_LOCKED {
-            Trim::Trimmed
-        } else {
-            Trim::Refused
-        }
-    }
+    // The guard's masks are one bit per frame, one mask per pool page.
+    const _: () = assert!(POOL_PAGE_BYTES / FRAME_BYTES == u16::BITS as u64);
 
     /// The system's available RAM (free, zeroed and standby pages), or
     /// `None` when the OS does not say.
@@ -363,8 +304,8 @@ mod os {
         Some(vec![0; (len / super::PAGE) as usize])
     }
 
-    pub(super) fn trim(_: u64, _: u64) -> super::Trim {
-        super::Trim::Trimmed
+    pub(super) fn trim(_: u64, _: u64) -> anaconda_watch::Trim {
+        anaconda_watch::Trim::Trimmed
     }
 
     pub(super) fn available() -> Option<u64> {

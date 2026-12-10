@@ -5,7 +5,8 @@
 
 #![cfg(windows)]
 
-use anaconda_watch::guard::{install, protect};
+use anaconda_watch::guard::{install, present, protect, trim};
+use anaconda_watch::Trim;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -15,8 +16,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_GENERIC_READ, FILE_GENERIC_WRITE,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS,
-    PAGE_READWRITE,
+    CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, VirtualLock, FILE_MAP_WRITE,
+    MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
 };
 
 /// One 64 KiB page, the view grain.
@@ -199,4 +200,42 @@ fn p5_a_file_read_into_a_protected_page_fails_and_reaches_no_handler() {
         CloseHandle(file);
         DeleteFileW(path.as_ptr());
     }
+}
+
+/// Whether any 4 KiB page of the `len` bytes at `at` is in the working
+/// set.
+fn any_present(at: u64, len: u64) -> bool {
+    present(at, len, &mut Vec::new())
+        .expect("the query is answered")
+        .iter()
+        .any(|&mask| mask != 0)
+}
+
+#[test]
+fn two_views_of_one_page_trimmed_together_leave_the_working_set_and_keep_their_bytes() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let section = Section::new(2);
+    let [first, second] = section.views;
+    write(first + PAGE + 3, 0x5e);
+    assert!(any_present(first, 2 * PAGE), "written: present");
+    for view in [first, second] {
+        assert_eq!(trim(view, 2 * PAGE), Trim::Trimmed);
+    }
+    assert!(!any_present(first, 2 * PAGE), "out after the trim");
+    assert!(!any_present(second, 2 * PAGE), "out after the trim");
+    // The read brings the page back with its bytes, present again.
+    assert_eq!(read(second + PAGE + 3), 0x5e);
+    assert!(any_present(second + PAGE, PAGE), "in after a read");
+}
+
+#[test]
+fn a_locked_page_answers_unlocked_not_trimmed() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let section = Section::new(1);
+    let at = section.views[0];
+    write(at, 1);
+    // SAFETY: one page of the test's own view.
+    assert_ne!(unsafe { VirtualLock(at as *const c_void, 4096) }, 0);
+    assert_eq!(trim(at, 4096), Trim::Unlocked);
+    assert_eq!(trim(at, 4096), Trim::Trimmed, "unlocked once");
 }
