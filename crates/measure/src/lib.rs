@@ -555,7 +555,7 @@ pub enum Hatch {
     /// section view, a placeholder, a reserve made before the switch), so
     /// it keeps the in-place path with `ANACONDA_VRAM_TWINS` on (§12.4
     /// step 67.5). Counted once per region, at a draw's first read.
-    /// Removed at stage 67.5c, with page protection or tile homes for
+    /// Removed at stage 67.5d, with page protection or tile homes for
     /// views.
     TwinNotWatched,
     /// A title region that draws read and a dispatch is given or a value
@@ -563,7 +563,7 @@ pub enum Hatch {
     /// `ANACONDA_VRAM_TWINS` on: a twin the GPU writes needs the tracked
     /// readback of design §2.3 (§12.4 step 67.5). A twin made before is
     /// retired. A region only the GPU uses is not counted. Counted once
-    /// per region. Removed at stage 67.5b.
+    /// per region. Removed at stage 67.5c.
     TwinGpuWritten,
     /// A twin's copy-in failed (its watch read, a written range outside
     /// it, the copy list or its send): the region left the twins (§12.4

@@ -6361,11 +6361,11 @@ compute, and drawn from what the waves exported.
     (`Hatch::TwinGpuWritten`; a twin made before is retired at that use; a
     dispatch refused for its region changes nothing), since a twin the GPU
     writes
-    needs the tracked readback of §2.3, which is not built (67.5b); a
+    needs the tracked readback of §2.3, which is not built (67.5c); a
     section view or other memory `GetWriteWatch` does not take
     (`Hatch::TwinNotWatched`): `MapViewOfFile3` has no write-watch flag,
     so the physical-page views and the queue's page pool wait for page
-    protection over every alias or for tile homes (67.5c); a region that
+    protection over every alias or for tile homes (67.5d); a region that
     does not fit the local budget less a 1 GiB reserve
     (`QueryVideoMemoryInfo`, asked when a twin is first wanted), or that
     would take all twins past `ANACONDA_VRAM_MIB` (10,240 MiB by default,
@@ -6381,11 +6381,10 @@ compute, and drawn from what the waves exported.
     watch's reset, which the watch does not list: the write-watch test of
     such a read (W7) shows it on Windows, a copy after the reset reading
     other bytes and the next watch read listing none of the read's pages.
-    So once the title opens a file with `FILE_FLAG_OVERLAPPED` or
-    `FILE_FLAG_NO_BUFFERING` (the host's `CreateFileW` sees the flags),
-    every twin leaves for the run and none is made again
-    (`Hatch::TwinUnseenReads`); the rule stays until the host routes the
-    title's reads itself. A failed replay leaves the
+    So at first, once the title opened a file with `FILE_FLAG_OVERLAPPED`
+    or `FILE_FLAG_NO_BUFFERING`, every twin left for the run; a run showed
+    that at start, so the twins did nothing. Stage 67.5b below routes the
+    title's reads instead. A failed replay leaves the
     twins as they are. A start-up probe on host
     memory decides whether the device opens a heap over write-watched
     memory and the watch and copy behave; without it no twin is made and
@@ -6398,7 +6397,7 @@ compute, and drawn from what the waves exported.
     of a page takes one soft fault on the writing thread; a tool that uses
     write watch on the same memory would hide writes; twin creation and
     the budget query run on the executing title thread, once per twin,
-    timed. Left: 67.5b (GPU-written regions with tracked readback), 67.5c
+    timed. Left: 67.5c (GPU-written regions with tracked readback), 67.5d
     (views and the pool), homes per 2 MiB section inside one region, a
     copy queue, pages never written left out of the first copy, eviction
     (design step 9), committed resources (67.2).
@@ -6424,9 +6423,65 @@ compute, and drawn from what the waves exported.
     device refuses a heap over write-watched memory; on real hardware the `[graphics] VRAM twins:`
     line; the three kept-in-RAM counts and their bytes, to see how much of
     the draw-read memory the slice reaches; bytes copied in per frame
-    against the twins' bytes; `TwinCopyFailed` at 0; `TwinUnseenReads`,
-    to see whether the title opens such files at all; frame time and GPU
+    against the twins' bytes; `TwinCopyFailed` at 0; frame time and GPU
     waits against the run with the switch off; frames equal to that run.
+    (67.5b) The twins see the title's file reads. The title imports one
+    read function, `ReadFile`, and learns that an overlapped read ended
+    by waiting on its event or by polling `OVERLAPPED.Internal`; it
+    imports no `GetOverlappedResult`, `ReadFileEx`, completion port or
+    `CancelIo`, so the host has no completion call to serve. `ReadFile` is
+    served (`crates/api/src/files.rs`, moved off the forwarded list): a
+    thin wrapper round the host's, every argument unchanged, that tells
+    the run's GPU memory the destination span before the OS call
+    (`GpuMemory::read_issued`) and whether the call returned
+    `ERROR_IO_PENDING` after (`read_returned`), then sets the call's last
+    error again. A headless tracker (`anaconda_memory::reads::PendingReads`)
+    keeps each span, grown to whole 4 KiB pages, from before the issue
+    until a copy job has seen the read end. Each job sweeps it once,
+    before any watch reset, and marks in every twin it touches the pages
+    of each read in flight or ended since the last job
+    (`WriteWatch::mark`, `DirtyPages::mark_range`). A pending read's end
+    is found by the job: `anaconda_watch::overlapped_done` reads the
+    title's `Internal` with `ReadProcessMemory` on the own process; not
+    `STATUS_PENDING`, or unreadable, is ended (the OS writes it after the
+    bytes, and the title lets go of an `OVERLAPPED` only after its read).
+    A read whose call has not returned is never polled. A span leaves
+    only at a job whose sweep saw its read end, before that job's reset,
+    so the copy that follows holds the whole read; a read pending at a
+    reset is listed again at every job until then. Ended reads before the
+    first twin's watch are dropped, as a new twin is copied whole. Opening
+    a file overlapped or unbuffered no longer lets the twins go. Bounds: at
+    most 1,024 reads in flight; past that with none ended, tracking stops
+    and every twin leaves for the run (`Hatch::TwinUnseenReads`, the one
+    fallback left); at most 4,096 ended spans between two jobs, joined;
+    past that every twin is copied whole once (`Hatch::TwinReadsCollapsed`).
+    The host's own storage-queue reads are synchronous and buffered, which
+    the watch lists, so they are not told. No new switch: it is part of
+    `ANACONDA_VRAM_TWINS`. The sections line gains the reads tracked, the
+    most in flight and the twin bytes marked for them.
+    Limits: `GetProcAddress("ReadFile")` now answers not found, as for
+    `CreateFileW` (it answers forwarded functions only); an overlapped
+    socket receive into twinned memory is not looked at; a long read in
+    flight is copied at every execute until it ends.
+    Proof: the tracker unit tested headless (whole pages, swept once
+    ended, kept while in flight, no poll before return, dropped before a
+    watch, joined, the collapse, the cap), each guard removed on purpose
+    and its test seen failing; `mark_range` unit tested; the hatch count
+    unit tested. Compiled only for a Windows target: `overlapped_done`
+    and `WriteWatch::mark` tests, the served `ReadFile` tests (told before
+    the bytes land, last error kept, pending exactly as the call
+    returned), and the WARP tests (a stand-in pending `OVERLAPPED` copied
+    at each execute until it reads ended, then once more; an overlapped
+    unbuffered read pending at an execute reaching the twin on every try;
+    reads past the cap letting every twin go once). Not run on Windows,
+    on hardware or in the game; nothing measured.
+    What a run must show: no `every twin leaves` line and the twins made;
+    `TwinUnseenReads` and `TwinReadsCollapsed` at 0; reads tracked above
+    0 with the most in flight small, and bytes marked for reads against
+    bytes copied in; frames equal to the run with the switch off, above
+    all during loading; on the Windows runner the WARP test of a pending
+    read passing with at least one try pending, and W7 still pinning the
+    OS's miss.
     (67.6, first slice) Upload homes: title GPU memory whose only home is
     card memory the CPU writes through a GPU upload heap's mapped pointer
     (`D3D12_HEAP_TYPE_GPU_UPLOAD`, resizable BAR; Agility SDK 1.613 or

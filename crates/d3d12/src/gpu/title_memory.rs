@@ -1822,7 +1822,7 @@ impl GpuMemory for TitleHeaps {
         if self.twins.is_some() {
             // A value write lands once the work before it has run, maybe
             // after the next execute's copies: its region keeps the
-            // in-place path (stage 67.5b reads it back instead).
+            // in-place path (stage 67.5c reads it back instead).
             let mut held = self.held.lock().unwrap();
             for &(address, _) in &writes {
                 held.keep_twin(address, Kept::GpuWritten);
