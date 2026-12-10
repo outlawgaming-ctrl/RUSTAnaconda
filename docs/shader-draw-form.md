@@ -6151,13 +6151,13 @@ compute, and drawn from what the waves exported.
     `DrawTextRebuilt`, `DrawTextLost` and `ComputeEntryRebuilt` and their
     cost; the objects kept by kind, to choose what to free next; pipeline
     create time no worse than before.
-67. Stages 67.0, 67.0a and 67.1 built, 67.3 begun, the first slices of
-    67.5 and 67.6 built: what the device and the run say about GPU-first
-    memory (design §2.1, §2.5), measured before any home moves, the gate
-    and pure half of the queue's tile mappings, card-memory twins of
-    memory only draws read, and upload homes of write-combined memory the
-    host places. The default-on stage the older text below called 67.6 is
-    67.7.
+67. Stages 67.0, 67.0a, 67.1 and 67.8 built, 67.3 begun, the first
+    slices of 67.5 and 67.6 built: what the device and the run say about
+    GPU-first memory (design §2.1, §2.5), measured before any home moves,
+    the gate and pure half of the queue's tile mappings, card-memory twins
+    of memory only draws read, upload homes of write-combined memory the
+    host places, and a hard cap on the host's system RAM. The default-on
+    stage the older text below called 67.6 is 67.7.
     (67.0) At device creation one `[graphics] device memory` line: GPU
     upload heaps (`D3D12_FEATURE_D3D12_OPTIONS16`, `GPUUploadHeapSupported`;
     "not reported" when the runtime predates the query, the Agility SDK
@@ -6529,3 +6529,58 @@ compute, and drawn from what the waves exported.
     switch-off run, the host CPU bytes read through homes, frame time
     against that run, frames equal, a free of a home, and no failure of a
     kernel memory call on a home.
+    (67.8) A hard cap on the host's system RAM, `ANACONDA_RAM_MIB`
+    (`Kind::Debug`, default 0: no cap; looked at again in design step 9,
+    when residency gives system RAM a budget), so a run never takes the
+    machine's memory: system RAM is only a spill (design §2.1, §2.5). What
+    is capped is the host process's commit, private and shared
+    (`ResidentSplit::commit`), not resident memory: resident memory counts
+    a page once per view, so the page pool's aliased views overstate it,
+    and the OS can trim it, while commit is what the system runs out of.
+    Shared commit is in, as the page pool is a `SEC_COMMIT` page-file
+    section and charged as shared commit; it is nearly constant after
+    start, so the cap still acts on private growth. No fixed default fits
+    every machine, so the run script sets it. While it is set, a thread
+    of its own (`ram cap`, never a title thread) reads the commit split
+    every 250 ms, one system call a check (`anaconda_measure::memory::
+    cap_step`). Over the cap, it drops what can be made again: every kept
+    rebuildable draw text (`anaconda_memory::shed_text`, as the step 66
+    bound evicts) and every made compute entry the host has not taken
+    (`anaconda_api::shed_compute_entries`, its code kept), counted
+    `Hatch::RamCapShed`, with one `[measure] ANACONDA_RAM_MIB:` line of
+    the commit, the cap and the bytes dropped. Still over it at the next
+    check, the run is ended through the time limit's path, its full
+    report then `process::exit(1)`, counted `Hatch::RamCapStopped`; its
+    outcome names the commit and the cap in bytes, the private and shared
+    commit, the Rust heap and the four biggest holders of the host's own
+    RAM on the memory line (`biggest`; the commit split, committed
+    resources and card memory are not ranked). Under it again, a later
+    overrun sheds again. The time limit and the cap cannot both report
+    (`ENDING`). A set cap on a system that gives no commit split (before
+    Windows 10 22H2 with the September 2023 update; any other OS) refuses
+    the run. The memory line gains `game memory in VRAM`, the twins' and
+    the homes' bytes together, while either is on; a twin's region keeps
+    its system RAM copy too, a home's does not.
+    Limits: what is committed between two checks can pass the cap, so it
+    is hard at 250 ms grain, not per allocation (a job object's limit
+    would be exact, but fails allocations inside the title or a driver
+    and ends the run with no report). The shed reaches only the Rust
+    heap's rebuildable caches, bounded already by `ANACONDA_DRAW_TEXT_MIB`
+    and `ANACONDA_COMPUTE_ENTRIES_MIB`, a small part of the commit when
+    the page pool, title commits and the driver hold the rest, so a stop
+    is the usual outcome of an overrun; the allocator may also keep freed
+    blocks committed. Title memory is never dropped or moved (that is
+    design step 9). `game memory in RAM` is not shown: no live count of
+    the title's commits exists (`sections` counts commit events), so the
+    RAM side stays `title page views` and the commit split; a live count
+    needs per-region decommit tracking in `crates/api/src/xmem.rs`.
+    Proof: compiled for Linux and for a Windows target; `cap_step` at
+    each bound, the saturating commit, `biggest`, the stop text, the
+    text shed and its rebuild, the entries' trim to nothing, the memory
+    line's new figure, the holders ranked and the refusal off Windows
+    unit tested headless. The cap thread, the system call and the stop
+    are compiled only. Not run on Windows, on hardware or in the game;
+    nothing measured.
+    What a run must show: at a cap set under the run's known commit, the
+    shed line and then the stop line, with its report; no shed or stop at
+    0; at a cap above the run's peak, frames equal to the run without it.
