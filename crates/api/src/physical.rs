@@ -725,6 +725,7 @@ pub(crate) fn insert_view(at: u64, page: u64) {
             host,
         },
     );
+    anaconda_measure::memory::TITLE_PAGE_VIEWS.add(PAGE);
 }
 
 pub(crate) const OWN: &[(&str, *const c_void)] = &[

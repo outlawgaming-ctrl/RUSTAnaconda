@@ -304,8 +304,9 @@ fn memory_line(
     let bytes = |n: usize| Holder::Bytes(n as u64);
     let resources = anaconda_api::resource_counts();
     let mut holders = Vec::new();
-    // Shared resident memory is mostly the title's page-file sections,
-    // private the host's own: heap, driver, compiler.
+    // Shared resident memory is mostly the title's page-file sections, also
+    // mapped images (DLL and driver code); private the host's own: heap,
+    // driver, compiler.
     if let Some(split) = host_resident_split() {
         holders.extend([
             ("private resident", Holder::Bytes(split.private_resident)),

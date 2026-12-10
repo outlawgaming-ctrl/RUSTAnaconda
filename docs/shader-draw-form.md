@@ -6132,21 +6132,22 @@ compute, and drawn from what the waves exported.
     dropping the oldest and making it again, (66c) a dropped text made
     again the same after the title's code was overwritten, a text lost
     only when its lowering fails, one kept copy for two halves of one
-    code, a release dropping the kept code, the live block counts never
-    going below none, the compute entry bound and its rebuild counted, the program
-    numbers by hash); the guards of (b), (c), (e), the text bound and the
-    write targets' forgetting each seen failing without them, and (66c)
-    the kept copy and its drop at release each seen failing without them.
+    code, a release dropping the kept code, the live block counts, the
+    compute entry bound and its rebuild counted, the program numbers by
+    hash); the guards of (b), (c), (e), the text bound and the write
+    targets' forgetting each seen failing without them, and (66c) the
+    kept copy and its drop at release each seen failing without them.
     The resident split's test runs on Windows only; it is compiled for a
-    Windows target here, not run. No test
-    lowers a real container a second time: the tests hold no title code.
-    The WARP test of a released resource's texture going once the
-    execute after its release has settled is compiled only. Not run on WARP or in the game; nothing
-    measured.
+    Windows target here, not run. No test lowers a real container a
+    second time: the tests hold no title code. The WARP test of a
+    released resource's texture going once the execute after its
+    release has settled is compiled only. Not run on WARP or in the
+    game; nothing measured.
     What a run must show: the memory line flat after load; `draw text`
     at or under its bound; `committed waiting to free` near 0; `lost` 0
     and `draw code` well under `draw text`; how much of resident memory
-    is shared (title) and how much private (host);
+    is shared (mostly title, also mapped images) and how much private
+    (host);
     `DrawTextRebuilt`, `DrawTextLost` and `ComputeEntryRebuilt` and their
     cost; the objects kept by kind, to choose what to free next; pipeline
     create time no worse than before.

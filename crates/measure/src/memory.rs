@@ -114,8 +114,9 @@ struct Counters {
 
 /// This process's memory counters, and whether they are the whole
 /// `PROCESS_MEMORY_COUNTERS_EX2`: a system older than Windows 10 22H2 with
-/// the September 2023 update refuses its size, and is asked for the first
-/// `PROCESS_MEMORY_COUNTERS` fields alone.
+/// the September 2023 update may refuse its size, and is then asked for the
+/// first `PROCESS_MEMORY_COUNTERS` fields alone, or may take it and leave the
+/// newer fields 0, which a running process's private working set never is.
 #[cfg(windows)]
 fn windows_counters() -> Option<(Counters, bool)> {
     /// Bytes of `PROCESS_MEMORY_COUNTERS`: up to `private_usage`.
@@ -135,7 +136,8 @@ fn windows_counters() -> Option<(Counters, bool)> {
             // SAFETY: c is at least `size` bytes, its first `size` bytes the
             // counters structure of that size, with cb set.
             let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-            (ok != 0).then_some((c, size != BASIC))
+            let whole = size != BASIC && c.private_working_set_size != 0;
+            (ok != 0).then_some((c, whole))
         })
 }
 
@@ -207,16 +209,11 @@ impl LiveBytes {
         self.bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
-    /// One block of `bytes` let go; never below none, as a block a test
-    /// made without [`add`](Self::add) may be let go through the same site.
+    /// One block of `bytes` let go, which [`add`](Self::add) counted.
     pub fn remove(&self, bytes: u64) {
-        let less = |by: u64| move |n: u64| Some(n.saturating_sub(by));
-        let _ = self
-            .count
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, less(1));
-        let _ = self
-            .bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, less(bytes));
+        let count = self.count.fetch_sub(1, Ordering::Relaxed);
+        let before = self.bytes.fetch_sub(bytes, Ordering::Relaxed);
+        debug_assert!(count >= 1 && before >= bytes, "a block let go twice");
     }
 
     /// The blocks live now and their bytes.
@@ -490,7 +487,7 @@ mod tests {
     }
 
     #[test]
-    fn live_bytes_count_blocks_and_never_go_below_none() {
+    fn live_bytes_count_blocks() {
         let live = LiveBytes::new();
         live.add(4096);
         live.add(8192);
@@ -503,7 +500,6 @@ mod tests {
             }
         );
         live.remove(8192);
-        live.remove(1);
         assert_eq!(live.holder(), Holder::Objects { count: 0, bytes: 0 });
     }
 
