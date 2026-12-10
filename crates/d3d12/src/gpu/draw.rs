@@ -548,7 +548,16 @@ fn refused(device: &ID3D12Device, what: &str, e: &windows::core::Error) -> Strin
 fn debug_errors(queue: &ID3D12InfoQueue) -> Vec<String> {
     // SAFETY: queue is live.
     let count = unsafe { queue.GetNumStoredMessages() };
-    (count.saturating_sub(DEBUG_MESSAGES_READ)..count)
+    debug_errors_from(queue, count.saturating_sub(DEBUG_MESSAGES_READ))
+}
+
+/// The error and corruption messages the debug layer stored from message
+/// `first` on (from [`ID3D12InfoQueue::GetNumStoredMessages`] before the
+/// work they are about). Other threads' messages can be among them.
+pub(crate) fn debug_errors_from(queue: &ID3D12InfoQueue, first: u64) -> Vec<String> {
+    // SAFETY: queue is live.
+    let count = unsafe { queue.GetNumStoredMessages() };
+    (first..count)
         .filter_map(|index| {
             let mut bytes = 0usize;
             // SAFETY: a null message asks only for its length.

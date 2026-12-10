@@ -33,9 +33,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// One submission: command lists, the fence value it signals, and, when a
-/// present follows it, where to say its lists are on the queue.
+/// Queue work that is not a command list, such as a tile mapping update:
+/// called on the submitter thread, after the lists sent before it are on
+/// the queue and before the ones sent after.
+pub type InOrder = Box<dyn FnOnce(&ID3D12CommandQueue) + Send>;
+
+/// One submission: queue work, command lists, the fence value it signals,
+/// and, when a present follows it, where to say its lists are on the
+/// queue.
 struct Job {
+    work: Option<InOrder>,
     lists: Vec<Option<ID3D12CommandList>>,
     queued: Option<Sender<()>>,
     value: u64,
@@ -84,7 +91,9 @@ impl Queue {
     }
 
     /// The command queue, for making a swapchain on it. Submit only through
-    /// [`Queue::submit`].
+    /// [`Queue::submit`], and put other queue work, such as tile mapping
+    /// updates, through [`Queue::in_order`]: a call made here from another
+    /// thread is not ordered against lists still in the channel.
     pub fn raw(&self) -> &ID3D12CommandQueue {
         &self.queue
     }
@@ -97,7 +106,14 @@ impl Queue {
     /// Sends `lists` (closed command lists) to the submitter thread.
     /// Returns at once with the fence value the submission signals.
     pub fn submit(&self, lists: Vec<ID3D12CommandList>) -> Result<Submitted, String> {
-        self.send(lists, None)
+        self.send(None, lists, None)
+    }
+
+    /// Sends `work` to the submitter thread, which calls it once every
+    /// list sent before it is on the queue, and before any list sent after
+    /// it. Returns at once with the fence value signalled after it.
+    pub fn in_order(&self, work: InOrder) -> Result<Submitted, String> {
+        self.send(Some(work), Vec::new(), None)
     }
 
     /// Sends `lists` as [`Queue::submit`] does, then blocks until the
@@ -109,7 +125,7 @@ impl Queue {
         lists: Vec<ID3D12CommandList>,
     ) -> Result<Submitted, String> {
         let (tx, rx) = mpsc::channel();
-        let submitted = self.send(lists, Some(tx))?;
+        let submitted = self.send(None, lists, Some(tx))?;
         // The thread only runs command lists and signals: it never waits
         // on this one, nor presents.
         rx.recv()
@@ -119,12 +135,14 @@ impl Queue {
 
     fn send(
         &self,
+        work: Option<InOrder>,
         lists: Vec<ID3D12CommandList>,
         queued: Option<Sender<()>>,
     ) -> Result<Submitted, String> {
         let mut send = lock(&self.send);
         let value = send.1 + 1;
         let job = Job {
+            work,
             lists: lists.into_iter().map(Some).collect(),
             queued,
             value,
@@ -156,14 +174,25 @@ impl Drop for Queue {
 }
 
 /// The submitter thread: takes each job and those queued behind it, runs
-/// their command lists in one call up to each job a present follows, says
-/// that one is on the queue, and signals the last value of each run.
+/// their command lists in one call up to each job a present follows or
+/// each job with queue work, says that one is on the queue or does its
+/// work, and signals the last value of each run.
 fn submit_thread(queue: &ID3D12CommandQueue, timeline: &Timeline, jobs: &Receiver<Job>) {
     while let Ok(first) = jobs.recv() {
         let batch = std::iter::once(first).chain(jobs.try_iter());
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::new();
         let mut last = None;
         for job in batch {
+            if let Some(work) = job.work {
+                // The lists sent before the work go on the queue first.
+                if let Some(value) = last.take() {
+                    if let Err(e) = run(queue, timeline, &mut lists, value) {
+                        timeline.fail(format!("the submit thread could not signal {value}: {e}"));
+                        return;
+                    }
+                }
+                work(queue);
+            }
             lists.extend(job.lists);
             last = Some(job.value);
             if let Some(queued) = job.queued {

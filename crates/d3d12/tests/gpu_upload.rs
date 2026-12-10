@@ -1,35 +1,25 @@
-//! GPU upload heaps on WARP and on hardware (docs/design.md §2.1, step
-//! 67.0): card memory the CPU writes through a mapped pointer. Where the
-//! device has them, a placed buffer in one is mapped, written by the CPU
-//! and read by the GPU, byte for byte; then a reserved buffer's tile is
-//! mapped onto the same heap, which the plan needs for the queue's page
-//! pool, and what the device did with it is said. Where the device has no
-//! GPU upload heaps the test says so and passes: WARP need not have them,
-//! and the host's fallback is today's path.
+//! GPU upload heaps on WARP (docs/design.md §2.1, step 67.0): card memory
+//! the CPU writes through a mapped pointer. Where the device has them, a
+//! placed buffer in one is mapped, written by the CPU and read by the GPU,
+//! byte for byte. Where the device has no GPU upload heaps the test says so
+//! and passes: WARP need not have them, and the host's fallback is today's
+//! path. A reserved buffer's tiles mapped onto such a heap are checked by
+//! the tile probe (`tests/tiles.rs`, stage 67.3), on WARP and on hardware.
 //!
 //! The tests take turns at WARP, as `warp.rs` explains.
 
 #![cfg(windows)]
 
-use anaconda_d3d12::gpu::blit::{buffer_desc, committed};
-use anaconda_d3d12::gpu::event::Event;
+use anaconda_d3d12::gpu::blit::buffer_desc;
+use anaconda_d3d12::gpu::tiles::{read_back, TILE_BYTES as TILE};
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::{
-    ID3D12CommandAllocator, ID3D12Device, ID3D12GraphicsCommandList, ID3D12Heap, ID3D12Resource,
-    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS,
-    D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_HEAP_TYPE_READBACK, D3D12_RANGE, D3D12_RESOURCE_STATE_COMMON,
-    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED,
-    D3D12_TILED_RESOURCE_COORDINATE, D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES,
-    D3D12_TILE_MAPPING_FLAG_NONE, D3D12_TILE_RANGE_FLAG_NONE, D3D12_TILE_REGION_SIZE,
+    ID3D12Device, ID3D12Heap, ID3D12Resource, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RANGE, D3D12_RESOURCE_STATE_COMMON,
 };
 
-/// One tile: the unit of a reserved resource's mappings, and the console's
-/// page.
-const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 /// Tiles in the test heap.
 const HEAP_TILES: u64 = 2;
 /// The synthetic bytes the CPU writes: a counter, so a shifted or partial
@@ -58,59 +48,13 @@ fn pattern() -> Vec<u32> {
         .collect()
 }
 
-/// Records one list with `record`, submits it and blocks until the GPU has
-/// run it; why not, when the device refuses or removes itself, so a test
-/// that only documents a refusal can say it.
-fn run(gpu: &GpuContext, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Result<(), String> {
-    let device = gpu.device();
-    // Alive until the wait below is over.
-    let allocator: ID3D12CommandAllocator =
-        unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
-            .map_err(|e| format!("cannot make a command allocator: {e}"))?;
-    let list: ID3D12GraphicsCommandList =
-        unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
-            .map_err(|e| format!("cannot make a command list: {e}"))?;
-    record(&list);
-    unsafe { list.Close() }.map_err(|e| format!("cannot close the list: {e}"))?;
-    let list = list
-        .cast()
-        .map_err(|e| format!("the list is no command list: {e}"))?;
-    let ran = gpu.queue().submit(vec![list])?.value;
-    gpu.queue().timeline().wait(ran, &mut Event::new()?)
-}
-
-/// The first tile of `buffer` as the GPU reads it: copied into a readback
-/// buffer and mapped; why not, when the copy fails or the device is
-/// removed before the readback is mapped.
+/// The first tile of `buffer` as the GPU reads it, as dwords.
 fn gpu_read(gpu: &GpuContext, buffer: &ID3D12Resource) -> Result<Vec<u32>, String> {
-    let readback = committed(
-        gpu.device(),
-        D3D12_HEAP_TYPE_READBACK,
-        &buffer_desc(TILE),
-        D3D12_RESOURCE_STATE_COPY_DEST,
-        None,
-    )?;
-    // SAFETY: both buffers live until the GPU has run the list.
-    run(gpu, |list| unsafe {
-        list.CopyBufferRegion(&readback, 0, buffer, 0, TILE);
-    })?;
-    if let Some(removal) = gpu.health().check("a copy into a readback buffer") {
-        return Err(format!("the device was removed: {removal}"));
-    }
-    let mut mapped = std::ptr::null_mut();
-    let all = D3D12_RANGE {
-        Begin: 0,
-        End: TILE as usize,
-    };
-    // SAFETY: the buffer is one tile, mapped until Unmap.
-    unsafe {
-        readback
-            .Map(0, Some(&all), Some(&mut mapped))
-            .map_err(|e| format!("cannot map the readback buffer: {e}"))?;
-        let read = std::slice::from_raw_parts(mapped.cast::<u32>(), (TILE / 4) as usize).to_vec();
-        readback.Unmap(0, None);
-        Ok(read)
-    }
+    let bytes = read_back(gpu, buffer, 0, TILE as usize)?;
+    Ok(bytes
+        .chunks(4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect())
 }
 
 /// A heap of [`HEAP_TILES`] tiles in card memory the CPU can map.
@@ -131,65 +75,9 @@ fn upload_heap(device: &ID3D12Device) -> Result<ID3D12Heap, String> {
     heap.ok_or_else(|| "CreateHeap gave no heap".into())
 }
 
-/// Maps a one-tile reserved buffer's tile onto tile 0 of `heap`, where the
-/// placed buffer lies, and gives what the GPU reads through it; or why
-/// it could not be made.
-fn tiled_over(gpu: &GpuContext, heap: &ID3D12Heap) -> Result<Vec<u32>, String> {
-    let device = gpu.device();
-    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
-    // SAFETY: the structure the feature names, outliving the call.
-    unsafe {
-        device.CheckFeatureSupport(
-            D3D12_FEATURE_D3D12_OPTIONS,
-            std::ptr::from_mut(&mut options).cast(),
-            std::mem::size_of_val(&options) as u32,
-        )
-    }
-    .map_err(|e| format!("the device does not say its tiled resources tier: {e}"))?;
-    if options.TiledResourcesTier == D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED {
-        return Err("the device has no tiled resources".into());
-    }
-    let mut reserved: Option<ID3D12Resource> = None;
-    // SAFETY: the description and out pointer outlive the call.
-    unsafe {
-        device.CreateReservedResource(
-            &buffer_desc(TILE),
-            D3D12_RESOURCE_STATE_COMMON,
-            None,
-            &mut reserved,
-        )
-    }
-    .map_err(|e| format!("cannot make a reserved buffer: {e}"))?;
-    let reserved = reserved.ok_or("CreateReservedResource gave no resource")?;
-    let start = D3D12_TILED_RESOURCE_COORDINATE::default();
-    let size = D3D12_TILE_REGION_SIZE {
-        NumTiles: 1,
-        ..Default::default()
-    };
-    let (flags, offset, count) = (D3D12_TILE_RANGE_FLAG_NONE, 0u32, 1u32);
-    // SAFETY: every pointer is to a local that outlives the call; the
-    // queue's later submissions run after the mapping, in queue order.
-    unsafe {
-        gpu.queue().raw().UpdateTileMappings(
-            &reserved,
-            1,
-            Some(&start),
-            Some(&size),
-            heap,
-            1,
-            Some(&flags),
-            Some(&offset),
-            Some(&count),
-            D3D12_TILE_MAPPING_FLAG_NONE,
-        );
-    }
-    gpu_read(gpu, &reserved)
-}
-
 /// What this proves: where GPU upload heaps exist, the CPU writes card
 /// memory through a placed buffer's mapped pointer and the GPU reads those
-/// bytes with no copy between. What it documents, without failing: whether
-/// a reserved buffer's tile can be mapped onto the same heap.
+/// bytes with no copy between.
 #[test]
 fn a_gpu_upload_heap_holds_what_the_cpu_wrote_for_the_gpu() {
     let (_turn, gpu) = require_gpu!(warp());
@@ -234,13 +122,4 @@ fn a_gpu_upload_heap_holds_what_the_cpu_wrote_for_the_gpu() {
         "the GPU read other bytes"
     );
     eprintln!("GPU upload heaps: supported; a placed buffer's CPU writes read back on the GPU");
-    match tiled_over(&gpu, &heap) {
-        Ok(read) if read == written => eprintln!(
-            "GPU upload heaps: a reserved buffer's tile mapped onto the heap reads the placed buffer's bytes"
-        ),
-        Ok(_) => eprintln!(
-            "GPU upload heaps: a reserved buffer's tile mapped onto the heap reads other bytes"
-        ),
-        Err(why) => eprintln!("GPU upload heaps: a tile mapped onto the heap: {why}"),
-    }
 }
