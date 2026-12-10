@@ -6069,7 +6069,8 @@ compute, and drawn from what the waves exported.
     title memory the host holds views or heaps of: `title page views`
     (the views of physical-page sections mapped into the title's ranges)
     and `title heaps opened` (heaps the host GPU opened over title
-    commits), each its count and bytes. Each is a running total kept where the holder
+    commits), each its count and bytes (the views' bytes as the distinct
+    pages they cover and the bytes mapped since step 67.8). Each is a running total kept where the holder
     adds or removes, so the line walks no map; a holder another thread
     has locked reads `busy` rather than waiting.
     (b) A resource counts its references (`AddRef`, `Release`). After a
@@ -6563,8 +6564,17 @@ compute, and drawn from what the waves exported.
     outcome names the commit and the cap in bytes, the private and shared
     commit, the Rust heap and the four biggest holders of the host's own
     RAM on the memory line (`biggest`; the commit split, committed
-    resources, card memory and `title page views`, which counts an aliased
-    page once per view, are not ranked; the Rust heap is). After a shed
+    resources and card memory are not ranked; the Rust heap and `title
+    page views`, by the pool pages they cover, are). `title page views`
+    reads `N over X MiB of pool pages (Y MiB mapped)`: the views, the
+    distinct pages they cover and the bytes they map. Step 60b maps one
+    pool page at many GPU addresses, so the views alias and the mapped
+    bytes overstate the RAM by many times, far past the shared commit;
+    each page's views are counted where a view is mapped and unmapped
+    (`cover` and `uncover` in `crates/api/src/physical.rs`, one map entry
+    a page, under the table's lock already held), so a page counts once
+    while any view maps it and drops at its last unmap
+    (`anaconda_measure::memory::PageViews`, `Holder::Views`). After a shed
     the cap re-arms only once the commit is an eighth under it
     (`CapStep::Near` until then), so a commit hovering at the cap stops
     the run rather than shedding, and lowering every text again, without
@@ -6593,8 +6603,8 @@ compute, and drawn from what the waves exported.
     Proof: compiled for Linux and for a Windows target; `cap_step` at
     each bound and its re-arm, the saturating commit, `biggest`, the stop text, the
     text shed and its rebuild, the entries' trim to nothing, the memory
-    line's new figure, the holders ranked and the refusal off Windows
-    unit tested headless. The cap thread, the system call and the stop
+    line's new figure, the holders ranked, the views' cover over aliases,
+    overlaps and unmaps, and the refusal off Windows unit tested headless. The cap thread, the system call and the stop
     are compiled only. Not run on Windows, on hardware or in the game;
     nothing measured.
     What a run must show: at a cap set under the run's known commit, the
