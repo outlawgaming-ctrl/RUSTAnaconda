@@ -6530,16 +6530,25 @@ compute, and drawn from what the waves exported.
     against that run, frames equal, a free of a home, and no failure of a
     kernel memory call on a home.
     (67.8) A hard cap on the host's system RAM, `ANACONDA_RAM_MIB`
-    (`Kind::Debug`, default 0: no cap; looked at again in design step 9,
-    when residency gives system RAM a budget), so a run never takes the
+    (`Kind::Hatch`, default 0: no cap; deleted in design step 9, when
+    residency gives system RAM a budget; a hatch, as a shed text whose
+    rebuild fails is lost and can change what is drawn), so a run never takes the
     machine's memory: system RAM is only a spill (design §2.1, §2.5). What
     is capped is the host process's commit, private and shared
     (`ResidentSplit::commit`), not resident memory: resident memory counts
     a page once per view, so the page pool's aliased views overstate it,
     and the OS can trim it, while commit is what the system runs out of.
     Shared commit is in, as the page pool is a `SEC_COMMIT` page-file
-    section and charged as shared commit; it is nearly constant after
-    start, so the cap still acts on private growth. No fixed default fits
+    section and charged as shared commit. That shared commit stays
+    nearly constant after start, so that the cap acts on private growth,
+    is not yet checked: if the display driver charges the sections behind
+    card memory (twins, homes, committed resources) to the process's
+    shared commit, moving data to the GPU would push the run toward the
+    cap. The shed line and the stop text give private and shared commit
+    apart, so a run can compare shared commit against `committed
+    resources` and `game memory in VRAM`; if it grows with them, the cap
+    falls back to private commit alone (one line in
+    `ResidentSplit::commit`). No fixed default fits
     every machine, so the run script sets it. While it is set, a thread
     of its own (`ram cap`, never a title thread) reads the commit split
     every 250 ms, one system call a check (`anaconda_measure::memory::
@@ -6548,19 +6557,26 @@ compute, and drawn from what the waves exported.
     bound evicts) and every made compute entry the host has not taken
     (`anaconda_api::shed_compute_entries`, its code kept), counted
     `Hatch::RamCapShed`, with one `[measure] ANACONDA_RAM_MIB:` line of
-    the commit, the cap and the bytes dropped. Still over it at the next
-    check, the run is ended through the time limit's path, its full
-    report then `process::exit(1)`, counted `Hatch::RamCapStopped`; its
+    the commit (private and shared), the cap and the bytes dropped. Still
+    over it at the next check, the run is ended through the time limit's
+    path, its full report then `process::exit(1)`, counted `Hatch::RamCapStopped`; its
     outcome names the commit and the cap in bytes, the private and shared
     commit, the Rust heap and the four biggest holders of the host's own
     RAM on the memory line (`biggest`; the commit split, committed
-    resources and card memory are not ranked). Under it again, a later
-    overrun sheds again. The time limit and the cap cannot both report
-    (`ENDING`). A set cap on a system that gives no commit split (before
-    Windows 10 22H2 with the September 2023 update; any other OS) refuses
-    the run. The memory line gains `game memory in VRAM`, the twins' and
-    the homes' bytes together, while either is on; a twin's region keeps
-    its system RAM copy too, a home's does not.
+    resources, card memory and `title page views`, which counts an aliased
+    page once per view, are not ranked; the Rust heap is). After a shed
+    the cap re-arms only once the commit is an eighth under it
+    (`CapStep::Near` until then), so a commit hovering at the cap stops
+    the run rather than shedding, and lowering every text again, without
+    end; under that, a later overrun sheds again. A check the system
+    gives no split for is skipped, counted `Hatch::RamCapUnread`. The
+    time limit, the cap and the title's own exit cannot both report
+    (`ENDING`): a title that exits while another is reporting waits for
+    the process to end. A set cap on a system that gives no commit split
+    (before Windows 10 22H2 with the September 2023 update; any other
+    OS) refuses the run. The memory line gains `game memory in VRAM`, the
+    twins' and the homes' bytes together, while either is on; a twin's
+    region keeps its system RAM copy too, a home's does not.
     Limits: what is committed between two checks can pass the cap, so it
     is hard at 250 ms grain, not per allocation (a job object's limit
     would be exact, but fails allocations inside the title or a driver
@@ -6575,7 +6591,7 @@ compute, and drawn from what the waves exported.
     RAM side stays `title page views` and the commit split; a live count
     needs per-region decommit tracking in `crates/api/src/xmem.rs`.
     Proof: compiled for Linux and for a Windows target; `cap_step` at
-    each bound, the saturating commit, `biggest`, the stop text, the
+    each bound and its re-arm, the saturating commit, `biggest`, the stop text, the
     text shed and its rebuild, the entries' trim to nothing, the memory
     line's new figure, the holders ranked and the refusal off Windows
     unit tested headless. The cap thread, the system call and the stop

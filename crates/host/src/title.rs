@@ -161,6 +161,25 @@ pub fn run(
         on_cap,
     } = memory;
     let write: Arc<dyn Fn(&str) + Send + Sync> = Arc::from(write);
+    if cap_bytes != 0 {
+        let (stubs, hatches) = (Arc::clone(&stubs), Arc::clone(&hatches));
+        let (host_counts, vram) = (Arc::clone(&host_counts), Arc::clone(&vram));
+        let write = Arc::clone(&write);
+        std::thread::Builder::new()
+            .name("ram cap".into())
+            .spawn(move || {
+                ram_cap(
+                    cap_bytes,
+                    &stubs,
+                    &hatches,
+                    &host_counts,
+                    &vram,
+                    &*write,
+                    on_cap,
+                )
+            })
+            .map_err(|e| format!("{RAM_CAP_SWITCH}: its thread: {e}"))?;
+    }
     let line_write = Arc::clone(&write);
     anaconda_api::memory_line_every(
         every,
@@ -186,30 +205,18 @@ pub fn run(
             std::process::exit(1);
         });
     }
-    if cap_bytes != 0 {
-        let (stubs, hatches) = (Arc::clone(&stubs), Arc::clone(&hatches));
-        let (host_counts, vram) = (Arc::clone(&host_counts), Arc::clone(&vram));
-        std::thread::Builder::new()
-            .name("ram cap".into())
-            .spawn(move || {
-                ram_cap(
-                    cap_bytes,
-                    &stubs,
-                    &hatches,
-                    &host_counts,
-                    &vram,
-                    &*write,
-                    on_cap,
-                )
-            })
-            .map_err(|e| format!("{RAM_CAP_SWITCH}: its thread: {e}"))?;
-    }
     // SAFETY: the title is x86-64 Win64 code; this is what the host is for.
     let outcome = unsafe { loaded.run() }.map_err(|e| at(&e))?;
     // A stop ends the run while the title's other threads still run in its
-    // image (run 41); freeing it would fault them before the report. The
-    // process ends after the report, as at the time limit.
+    // image; freeing it would fault them before the report. The process
+    // ends after the report, as at the time limit.
     std::mem::forget(loaded);
+    if !first_to_end() {
+        // The time limit or the RAM cap is reporting and ends the process.
+        loop {
+            std::thread::park();
+        }
+    }
     let host = host_counts();
     Ok(Ended {
         outcome: outcome_text(&outcome),
@@ -383,19 +390,23 @@ fn ram_cap(
     loop {
         std::thread::sleep(RAM_CAP_CHECK);
         // Read at the start, so it is known here: a None now is a passing
-        // refusal of the call, checked again next time.
+        // refusal of the call, counted and checked again next time.
         let Some(split) = host_resident_split() else {
+            hatches.add(Hatch::RamCapUnread);
             continue;
         };
         match cap_step(cap, split.commit(), shed_last) {
             CapStep::Under => shed_last = false,
+            CapStep::Near => {}
             CapStep::Shed => {
                 let text = anaconda_memory::shed_text();
                 let entries = anaconda_api::shed_compute_entries();
                 hatches.add(Hatch::RamCapShed);
                 write(&format!(
-                    "[measure] {RAM_CAP_SWITCH}: host commit {} over the cap {}: dropped {} of draw text and {} of compute entries",
+                    "[measure] {RAM_CAP_SWITCH}: host commit {} (private {}, shared {}) over the cap {}: dropped {} of draw text and {} of compute entries",
                     size_text(split.commit()),
+                    size_text(split.private_commit),
+                    size_text(split.shared_commit),
                     size_text(cap),
                     size_text(text as u64),
                     size_text(entries as u64)
@@ -403,10 +414,10 @@ fn ram_cap(
                 shed_last = true;
             }
             CapStep::Stop => {
-                hatches.add(Hatch::RamCapStopped);
                 if !first_to_end() {
                     return;
                 }
+                hatches.add(Hatch::RamCapStopped);
                 let host = host_counts();
                 let line = memory_line(None, host, vram());
                 let ram: Vec<_> = line
@@ -414,6 +425,7 @@ fn ram_cap(
                     .iter()
                     .copied()
                     .filter(|(name, _)| holds_ram(name))
+                    .chain([("Rust heap", Holder::Bytes(line.heap))])
                     .collect();
                 let reason = cap_stop_text(cap, split, line.heap, &biggest(&ram, RAM_CAP_HOLDERS));
                 let counters = counters_text(hatches, host);
@@ -428,9 +440,11 @@ fn ram_cap(
 
 /// Whether the memory line's holder `name` keeps system RAM of the host's
 /// own: not the commit split it is ranked against, the GPU's committed
-/// resources or the card's memory.
+/// resources, the card's memory, or the title's page views, which count
+/// an aliased page once per view.
 fn holds_ram(name: &str) -> bool {
-    const NOT_RAM: [&str; 5] = [
+    const NOT_RAM: [&str; 6] = [
+        "title page views",
         "private ",
         "shared ",
         "committed ",
@@ -830,11 +844,9 @@ mod tests {
             .map(|(name, _)| *name)
             .filter(|name| holds_ram(name))
             .collect();
-        assert!(
-            ram.contains(&"title page views") && ram.contains(&"draw text"),
-            "{ram:?}"
-        );
+        assert!(ram.contains(&"draw text"), "{ram:?}");
         for name in [
+            "title page views",
             "private commit",
             "shared resident",
             "committed resources",

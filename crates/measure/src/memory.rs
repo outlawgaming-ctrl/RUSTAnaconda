@@ -174,6 +174,11 @@ impl ResidentSplit {
 pub enum CapStep {
     /// At or under the cap, or no cap.
     Under,
+    /// At or under the cap but within an eighth of it after a shed: the
+    /// shed stays the last, so the next overrun ends the run rather than
+    /// shedding again, and a commit that hovers at the cap cannot shed
+    /// without end.
+    Near,
     /// Over it: drop what can be made again.
     Shed,
     /// Still over it at the check after a shed: end the run.
@@ -181,10 +186,17 @@ pub enum CapStep {
 }
 
 /// The step for `commit` bytes against a cap of `cap` bytes (0: none),
-/// `shed_last` when the check before shed.
+/// `shed_last` when the last shed has not yet been followed by a commit
+/// an eighth under the cap.
 pub fn cap_step(cap: u64, commit: u64, shed_last: bool) -> CapStep {
-    if cap == 0 || commit <= cap {
+    if cap == 0 {
         CapStep::Under
+    } else if commit <= cap {
+        if shed_last && commit > cap - cap / 8 {
+            CapStep::Near
+        } else {
+            CapStep::Under
+        }
     } else if shed_last {
         CapStep::Stop
     } else {
@@ -564,9 +576,13 @@ mod tests {
     fn the_cap_sheds_once_over_then_stops_and_never_acts_at_zero() {
         const CAP: u64 = 100;
         assert_eq!(cap_step(0, u64::MAX, true), CapStep::Under);
-        assert_eq!(cap_step(CAP, CAP, true), CapStep::Under);
+        assert_eq!(cap_step(CAP, CAP, false), CapStep::Under);
         assert_eq!(cap_step(CAP, CAP + 1, false), CapStep::Shed);
         assert_eq!(cap_step(CAP, CAP + 1, true), CapStep::Stop);
+        // After a shed, the cap re-arms only an eighth under it.
+        assert_eq!(cap_step(CAP, CAP, true), CapStep::Near);
+        assert_eq!(cap_step(CAP, CAP - CAP / 8 + 1, true), CapStep::Near);
+        assert_eq!(cap_step(CAP, CAP - CAP / 8, true), CapStep::Under);
         let split = ResidentSplit {
             private_commit: u64::MAX,
             shared_commit: 1,

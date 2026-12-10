@@ -255,15 +255,17 @@ impl ShaderText {
     }
 
     /// Drops a held text for the bound, to be made again when asked for.
-    fn evict(&self) {
+    fn evict(&self) -> usize {
         let mut slot = self.slot();
-        if matches!(*slot, Slot::Held(_)) {
-            let text = std::mem::replace(&mut *slot, Slot::Evicted);
-            drop(slot);
-            LIVE.fetch_sub(self.len, Ordering::Relaxed);
-            EVICTED.fetch_add(1, Ordering::Relaxed);
-            drop(text);
+        if !matches!(*slot, Slot::Held(_)) {
+            return 0;
         }
+        let text = std::mem::replace(&mut *slot, Slot::Evicted);
+        drop(slot);
+        LIVE.fetch_sub(self.len, Ordering::Relaxed);
+        EVICTED.fetch_add(1, Ordering::Relaxed);
+        drop(text);
+        self.len
     }
 
     /// Enters a rebuildable text as the newest in [`HELD`], then evicts
@@ -313,14 +315,10 @@ impl ShaderText {
 /// bytes of text dropped.
 pub fn shed() -> usize {
     let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut dropped = 0;
-    for text in held.drain(..).filter_map(|text| text.upgrade()) {
-        if matches!(*text.slot(), Slot::Held(_)) {
-            dropped += text.len;
-        }
-        text.evict();
-    }
-    dropped
+    held.drain(..)
+        .filter_map(|text| text.upgrade())
+        .map(|text| text.evict())
+        .sum()
 }
 
 impl Drop for ShaderText {
@@ -518,11 +516,15 @@ mod tests {
         let kept = ShaderText::new("s".repeat(LONG));
         let a = rebuildable('p', usize::MAX, &made, Some("p".repeat(LONG)));
         let b = rebuildable('q', usize::MAX, &made, Some("q".repeat(LONG)));
+        let failing = rebuildable('r', usize::MAX, &Arc::default(), None);
         let before = text_counts();
-        assert!(shed() >= 2 * LONG);
-        assert!(!held(&a) && !held(&b) && held(&kept));
-        assert!(fell_by(before.live, 2 * LONG));
-        assert!(text_counts().evicted >= before.evicted + 2);
+        assert!(shed() >= 3 * LONG);
+        assert!(!held(&a) && !held(&b) && !held(&failing) && held(&kept));
+        assert!(fell_by(before.live, 3 * LONG));
+        assert!(text_counts().evicted >= before.evicted + 3);
+        // A shed text whose rebuild fails is lost, and counted so.
+        assert!(failing.text().is_none());
+        assert!(text_counts().lost > before.lost);
         // Asked for again, it is made again and held again.
         assert_eq!(a.text().as_deref(), Some("p".repeat(LONG).as_str()));
         assert!(held(&a) && made.load(Ordering::Relaxed) == 1);

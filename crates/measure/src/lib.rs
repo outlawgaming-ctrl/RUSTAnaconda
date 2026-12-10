@@ -621,13 +621,17 @@ pub enum Hatch {
     /// after a shed: the run was ended with its full report. Counted once.
     /// Removed with [`Hatch::RamCapShed`].
     RamCapStopped,
+    /// A check of `ANACONDA_RAM_MIB` was skipped: the system gave no
+    /// commit split that time, so the cap did not act. Counted once per
+    /// skipped check. Removed with [`Hatch::RamCapShed`].
+    RamCapUnread,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 80] = [
+    pub const ALL: [Hatch; 81] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -708,6 +712,7 @@ impl Hatch {
         Hatch::UploadHomeDecommitKept,
         Hatch::RamCapShed,
         Hatch::RamCapStopped,
+        Hatch::RamCapUnread,
     ];
 
     /// The hatch's position in [`Self::ALL`].
