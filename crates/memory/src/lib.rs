@@ -213,6 +213,12 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
         None
     }
 
+    /// A file read the title issued was refused with `ERROR_NOACCESS`,
+    /// which a write-protected page of the pool would cause
+    /// (docs/shader-draw-form.md §12.4 step 67.11). Nothing to do for a
+    /// GPU that protects no page.
+    fn read_refused(&self) {}
+
     /// The read call of `id` returned: still `pending` (overlapped), or
     /// ended.
     fn read_returned(&self, id: u64, pending: bool) {

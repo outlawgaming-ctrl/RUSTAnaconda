@@ -18,6 +18,7 @@ use crate::touch::POOL_PAGE_BYTES;
 use crate::twins::Use;
 use std::collections::BTreeSet;
 use std::fmt;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -123,6 +124,29 @@ pub fn chunk_span(sections: &[Section], page: u64, pages: u64) -> Option<PoolAt>
     })
 }
 
+/// The bits of the pages of its chunk a view of `len` bytes from byte
+/// `offset` of the chunk covers (step 67.11).
+pub fn page_bits(offset: u64, len: u64) -> u32 {
+    let first = offset / POOL_PAGE_BYTES;
+    let end = offset
+        .saturating_add(len)
+        .div_ceil(POOL_PAGE_BYTES)
+        .min(CHUNK_PAGES);
+    (first..end).fold(0, |bits, page| bits | 1 << page)
+}
+
+/// The runs of set bits of a chunk's `pages`, as page ranges in it.
+pub fn page_runs(pages: u32) -> Vec<Range<u64>> {
+    let mut out: Vec<Range<u64>> = Vec::new();
+    for page in (0..CHUNK_PAGES).filter(|p| pages & 1 << p != 0) {
+        match out.last_mut() {
+            Some(last) if last.end == page => last.end += 1,
+            _ => out.push(page..page + 1),
+        }
+    }
+    out
+}
+
 /// A view of the title's physical pages, as the host mapped it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PoolView {
@@ -166,6 +190,11 @@ impl Pool {
     /// The title allocated `section`.
     pub fn section(&mut self, section: Section) {
         self.sections.push(section);
+    }
+
+    /// The section whose first page is `first`.
+    pub fn section_of(&self, first: u64) -> Option<Section> {
+        self.sections.iter().find(|s| s.first == first).copied()
     }
 
     /// `view` keyed by chunk, counted; `None` when its pages are not one
@@ -270,11 +299,14 @@ pub enum PoolKept {
     /// A served file read was refused over a pool page: every chunk
     /// leaves for the run (`Hatch::PoolReadRefused`). Once a run.
     ReadRefused,
+    /// The copy job could not be sent, so the twins would be stale: every
+    /// chunk leaves (`Hatch::TwinCopyFailed`). Once a chunk.
+    CopyFailed,
 }
 
 impl PoolKept {
     /// Every reason, in [`Self::index`] order.
-    pub const ALL: [PoolKept; 9] = [
+    pub const ALL: [PoolKept; 10] = [
         PoolKept::Unavailable,
         PoolKept::Crossed,
         PoolKept::NoSection,
@@ -284,6 +316,7 @@ impl PoolKept {
         PoolKept::ProtectRefused,
         PoolKept::UnseenReads,
         PoolKept::ReadRefused,
+        PoolKept::CopyFailed,
     ];
 
     /// Its position in [`Self::ALL`].
@@ -439,14 +472,15 @@ impl fmt::Display for PoolSeen {
             self.written_bytes,
             self.written_views
         )?;
-        let [unavailable, crossed, no_section, gpu_written, spilled, hot, protect, unseen, read] =
+        let [unavailable, crossed, no_section, gpu_written, spilled, hot, protect, unseen, read, copy] =
             self.kept;
         write!(
             f,
             ", pool twins {} of {:#x} bytes, fed {:#x}, copied {:#x} in {} jobs, \
              write faults {}, kept: unavailable {unavailable}, crossed {crossed}, \
              no section {no_section}, GPU-written {gpu_written}, spilled {spilled}, hot {hot}, \
-             protect refused {protect}, unseen reads {unseen}, read refused {read}",
+             protect refused {protect}, unseen reads {unseen}, read refused {read}, \
+             copy failed {copy}",
             self.twin_chunks,
             self.twin_bytes,
             self.fed_bytes,
@@ -627,7 +661,7 @@ mod tests {
             copied_bytes: 0x1_0000,
             jobs: 7,
             faults: 9,
-            kept: [1, 2, 3, 4, 5, 6, 7, 8, 9],
+            kept: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
         };
         assert_eq!(
             seen.to_string(),
@@ -635,7 +669,7 @@ mod tests {
              of 0x800000 bytes, GPU-written 6 of 0x200000 bytes by 5 views, pool twins 2 of \
              0x400000 bytes, fed 0x20000, copied 0x10000 in 7 jobs, write faults 9, kept: \
              unavailable 1, crossed 2, no section 3, GPU-written 4, spilled 5, hot 6, protect \
-             refused 7, unseen reads 8, read refused 9"
+             refused 7, unseen reads 8, read refused 9, copy failed 10"
         );
     }
 
@@ -657,6 +691,18 @@ mod tests {
             (counts.seen().twin_chunks, counts.twin_bytes()),
             (1, 0x1_0000)
         );
+    }
+
+    #[test]
+    fn a_view_covers_the_pages_its_bytes_touch_and_bits_join_into_runs() {
+        assert_eq!(page_bits(0, POOL_PAGE_BYTES), 0b1);
+        assert_eq!(page_bits(POOL_PAGE_BYTES, 2 * POOL_PAGE_BYTES), 0b110);
+        assert_eq!(page_bits(POOL_PAGE_BYTES, 1), 0b10);
+        assert_eq!(page_bits(0, CHUNK_BYTES), u32::MAX, "a whole chunk");
+        assert_eq!(page_bits(0, u64::MAX), u32::MAX, "clipped");
+        assert_eq!(page_runs(0), []);
+        assert_eq!(page_runs(0b1011), [0..2, 3..4]);
+        assert_eq!(page_runs(u32::MAX), vec![0..CHUNK_PAGES; 1]);
     }
 
     #[test]

@@ -1,0 +1,352 @@
+//! The title's physical pool in card memory by chunk
+//! (docs/shader-draw-form.md §12.4 step 67.11; design §2.1, §2.2, §2.5):
+//! the OS glue around [`anaconda_memory::pool::Watch`].
+//!
+//! A chunk the GPU reads gets a twin in a GPU upload heap, which draws
+//! bind in place of a heap opened over each alias of its pages, so no
+//! alias of a twinned chunk is made resident by the driver. A page is
+//! copied into the twin at the GPU's first use of it (a feed), from a
+//! read-only host view of the section ([`HostView`]) that a title unmap
+//! cannot pull away. Fed pages are write-protected in every writable
+//! alias: the first CPU write to one faults into [`on_write`], which marks
+//! it dirty and makes it writable again, and the copy job before the next
+//! execute's lists copies the dirty pages in and protects them again.
+//!
+//! Lock order: replay, making, held, [`POOL_WATCH`], the pending reads'
+//! own lock. The handler takes [`POOL_WATCH`] and nothing else; no thread
+//! writes title memory while it holds it, and every protection change of
+//! an alias is made under it, so a fault and a clean never interleave.
+
+use super::context::Adapter;
+use super::queue::InOrder;
+use super::title_memory::TitleMemory;
+use anaconda_memory::homes::HomeCounts;
+use anaconda_memory::pool::{
+    page_runs, ChunkKey, Fault, PoolCounts, PoolKept, Section, Watch, CHUNK_PAGES,
+};
+use anaconda_memory::reads::PendingReads;
+use anaconda_memory::touch::POOL_PAGE_BYTES;
+use anaconda_memory::twins::{fits, within_cap, TwinCounts};
+use anaconda_watch::guard;
+use anaconda_watch::overlapped_done;
+use std::ffi::c_void;
+use std::ops::Range;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Resource};
+use windows::Win32::System::Memory::{
+    MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS,
+};
+
+/// The pool's watch, shared with the write-fault handler; `None` while no
+/// heaps keep the pool in card memory.
+// shortcut: a vectored handler has no context argument, so the watch is a
+// static, as the physical-page table is; one heaps at a time claim it
+// ([`claim`]), which is all a run needs.
+static POOL_WATCH: Mutex<Option<Watch>> = Mutex::new(None);
+
+/// The pool's watch, locked, also after a panic poisoned it: its tables
+/// stay whole, as each method changes them in one step.
+pub(crate) fn watch() -> MutexGuard<'static, Option<Watch>> {
+    POOL_WATCH.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The write-fault handler's question: a write in a writable alias is
+/// made writable again (and its page marked, if fed); anything else is
+/// not ours.
+fn on_write(address: u64) -> bool {
+    let mut watch = watch();
+    let Some(watch) = watch.as_mut() else {
+        return false;
+    };
+    match watch.fault(address) {
+        Fault::Restore(span) => guard::protect(span.start, span.end - span.start, true).is_ok(),
+        Fault::NotOurs => false,
+    }
+}
+
+/// Claims the watch for one heaps; why not when another holds it.
+pub(crate) fn claim() -> Result<(), String> {
+    let mut watch = watch();
+    if watch.is_some() {
+        return Err("another title's heaps keep the pool in card memory".into());
+    }
+    *watch = Some(Watch::default());
+    Ok(())
+}
+
+/// Gives the watch back, every page it protected writable again.
+pub(crate) fn unclaim() {
+    let mut watch = watch();
+    if let Some(w) = watch.as_mut() {
+        for key in w.twinned() {
+            protect_all(&w.leave(key), true);
+        }
+    }
+    *watch = None;
+}
+
+/// Makes every span of `spans` read-only, or writable with `writable`;
+/// whether the OS took them all. Every span is tried, so a refusal leaves
+/// no other span as it was.
+pub(crate) fn protect_all(spans: &[Range<u64>], writable: bool) -> bool {
+    let mut all = true;
+    for span in spans {
+        if let Err(e) = guard::protect(span.start, span.end - span.start, writable) {
+            eprintln!(
+                "[graphics] pool in VRAM: protection of {:#x}..{:#x} refused: {e}",
+                span.start, span.end
+            );
+            all = false;
+        }
+    }
+    all
+}
+
+/// Chunk `key` leaves the watch: every page it protected is writable
+/// again.
+pub(crate) fn unwatch(key: ChunkKey) {
+    if let Some(w) = watch().as_mut() {
+        protect_all(&w.leave(key), true);
+    }
+}
+
+/// A read-only host view of one chunk of a section, unmapped on drop: the
+/// source of every copy into its twin. It maps address space, not RAM:
+/// the pages are the section's own.
+pub(crate) struct HostView {
+    at: u64,
+}
+
+// SAFETY: a mapped address, read by whichever thread copies; the view
+// lives until the last holder drops it.
+unsafe impl Send for HostView {}
+unsafe impl Sync for HostView {}
+
+impl HostView {
+    /// The `len` bytes of chunk `key` of `section`, mapped read-only.
+    fn map(section: &Section, key: ChunkKey, len: u64) -> Result<HostView, String> {
+        let offset = key.index * CHUNK_PAGES * POOL_PAGE_BYTES;
+        // SAFETY: the section's handle stays open for the run; the OS
+        // checks the offset and length against it.
+        let view = unsafe {
+            MapViewOfFile(
+                HANDLE(section.handle as *mut c_void),
+                FILE_MAP_READ,
+                (offset >> 32) as u32,
+                offset as u32,
+                len as usize,
+            )
+        };
+        if view.Value.is_null() {
+            return Err(format!(
+                "cannot map chunk {} of the section at page {:#x}: {}",
+                key.index,
+                section.first,
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(HostView {
+            at: view.Value as u64,
+        })
+    }
+}
+
+impl Drop for HostView {
+    fn drop(&mut self) {
+        let view = MEMORY_MAPPED_VIEW_ADDRESS {
+            Value: self.at as *mut c_void,
+        };
+        // SAFETY: mapped by `map`, no copy reads it once its holder drops.
+        if let Err(e) = unsafe { UnmapViewOfFile(view) } {
+            eprintln!("[graphics] pool in VRAM: a host view did not unmap: {e}");
+        }
+    }
+}
+
+/// A chunk's card-memory twin and the host view it is fed from.
+pub(crate) struct PoolTwin {
+    memory: TitleMemory,
+    view: HostView,
+    /// The chunk's bytes (a section's last chunk may be short).
+    bytes: u64,
+}
+
+impl PoolTwin {
+    /// The buffer draws bind: byte `n` is chunk byte `n`.
+    pub(crate) fn buffer(&self) -> &ID3D12Resource {
+        self.memory.buffer()
+    }
+
+    /// The card bytes it holds.
+    pub(crate) fn card_bytes(&self) -> u64 {
+        self.memory.size()
+    }
+
+    /// Copies the pages `pages` (one bit each) from the host view into the
+    /// twin; the bytes copied. No lock is held: a write meanwhile faults
+    /// and is copied again.
+    pub(crate) fn copy(&self, pages: u32) -> u64 {
+        let to = self.memory.mapped().expect("an upload heap is mapped");
+        let mut copied = 0;
+        for run in page_runs(pages) {
+            let start = run.start * POOL_PAGE_BYTES;
+            let end = (run.end * POOL_PAGE_BYTES).min(self.bytes);
+            if start >= end {
+                continue;
+            }
+            // SAFETY: both spans lie inside the chunk's bytes, which the
+            // view and the twin both hold, and never overlap.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (self.view.at + start) as *const u8,
+                    (to + start) as *mut u8,
+                    (end - start) as usize,
+                )
+            };
+            copied += end - start;
+        }
+        copied
+    }
+}
+
+/// Feeds the twin of chunk `key` the pages `pages`: protected first in
+/// every writable alias, then copied with no lock held. `Err` when the OS
+/// refused a protection: the chunk is to leave.
+pub(crate) fn feed(key: ChunkKey, pages: u32, twin: &PoolTwin) -> Result<u64, PoolKept> {
+    let taken = {
+        let mut watch = watch();
+        let Some(w) = watch.as_mut() else {
+            return Ok(0);
+        };
+        let (taken, protect) = w.feed(key, pages);
+        if !protect_all(&protect, false) {
+            protect_all(&protect, true);
+            return Err(PoolKept::ProtectRefused);
+        }
+        taken
+    };
+    Ok(twin.copy(taken))
+}
+
+/// What makes chunk twins: the device, the card budget and the one cap
+/// shared with the twins and the upload homes.
+pub(crate) struct PoolMaker {
+    pub(crate) device: ID3D12Device,
+    pub(crate) adapter: Option<Adapter>,
+    /// `ANACONDA_VRAM_MIB`, 0 for none.
+    pub(crate) cap: u64,
+    /// Held while card memory is judged and made, shared with the twins
+    /// and the homes.
+    pub(crate) making: Arc<Mutex<()>>,
+    pub(crate) twins: Option<Arc<TwinCounts>>,
+    pub(crate) homes: Option<Arc<HomeCounts>>,
+    pub(crate) counts: Arc<PoolCounts>,
+}
+
+impl PoolMaker {
+    /// The card bytes twins, homes and chunk twins hold now.
+    fn card_bytes(&self) -> u64 {
+        let twins = self.twins.as_ref().map_or(0, |t| t.seen().twin_bytes);
+        let homes = self.homes.as_ref().map_or(0, |h| h.bytes());
+        twins
+            .saturating_add(homes)
+            .saturating_add(self.counts.twin_bytes())
+    }
+
+    /// The twin of chunk `key` of `section`, or why it keeps RAM. Installs
+    /// the write-fault handler at the first, so it runs before every
+    /// handler registered at start.
+    pub(crate) fn make(&self, section: &Section, key: ChunkKey) -> Result<PoolTwin, PoolKept> {
+        if let Err(e) = guard::install(on_write) {
+            eprintln!("[graphics] pool in VRAM: the write-fault handler did not install: {e}");
+            return Err(PoolKept::Unavailable);
+        }
+        let bytes = section.chunk_bytes(key.index);
+        let _making = self.making.lock().unwrap_or_else(PoisonError::into_inner);
+        let budget = self
+            .adapter
+            .as_ref()
+            .and_then(Adapter::video_memory)
+            .map(|v| (v.local.budget, v.local.usage));
+        let fitted = |bytes| {
+            budget.is_some_and(|(budget, usage)| fits(budget, usage, bytes, 0))
+                && within_cap(self.cap, self.card_bytes(), bytes, 0)
+        };
+        if !fitted(bytes) {
+            return Err(PoolKept::Spilled);
+        }
+        let refused = |why: String| {
+            eprintln!("[graphics] pool in VRAM: {why}; the chunk stays in system RAM");
+            PoolKept::Spilled
+        };
+        let memory = TitleMemory::upload(&self.device, bytes).map_err(refused)?;
+        // A heap padded for a map off the grain holds more: judged as is.
+        if memory.size() > bytes && !fitted(memory.size()) {
+            return Err(PoolKept::Spilled);
+        }
+        let view = HostView::map(section, key, bytes).map_err(refused)?;
+        self.counts.twin_made(memory.size());
+        Ok(PoolTwin {
+            memory,
+            view,
+            bytes,
+        })
+    }
+}
+
+/// The copy job of one execute, for [`Queue::in_order`]: on the submitter
+/// thread, before the execute's lists, it sets the pins to the reads in
+/// flight, then for each twinned chunk takes its dirty pages, protects
+/// them and copies them in. A chunk whose protection was refused or that
+/// is hot is put in `leaving` for the next execute.
+///
+/// [`Queue::in_order`]: super::queue::Queue::in_order
+pub(crate) fn job(
+    twins: Vec<(ChunkKey, Arc<PoolTwin>)>,
+    reads: Option<Arc<PendingReads>>,
+    counts: Arc<PoolCounts>,
+    leaving: Arc<Mutex<Vec<(ChunkKey, PoolKept)>>>,
+) -> InOrder {
+    Box::new(move |_queue| {
+        let mut copied = 0;
+        let mut first = true;
+        for (key, twin) in twins {
+            let cleaned = {
+                let mut watch = watch();
+                let Some(w) = watch.as_mut() else {
+                    return;
+                };
+                if first {
+                    first = false;
+                    // Inside the watch's lock: a read issued after this
+                    // pins its span after the job lets go.
+                    match reads.as_ref().map(|r| r.in_flight(overlapped_done)) {
+                        Some(Some(spans)) => w.set_pins(spans),
+                        // Tracking stopped: every chunk is leaving; protect
+                        // nothing more meanwhile.
+                        Some(None) => return,
+                        None => w.set_pins(Vec::new()),
+                    }
+                }
+                let cleaned = w.clean(key);
+                if !protect_all(&cleaned.protect, false) {
+                    protect_all(&cleaned.protect, true);
+                    lock(&leaving).push((key, PoolKept::ProtectRefused));
+                }
+                counts.faults(w.faults());
+                cleaned
+            };
+            copied += twin.copy(cleaned.pages);
+            if cleaned.hot {
+                lock(&leaving).push((key, PoolKept::Hot));
+            }
+        }
+        counts.job(copied);
+    })
+}
+
+/// The lock, also after a panic poisoned it.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}

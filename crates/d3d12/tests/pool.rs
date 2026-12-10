@@ -1,16 +1,17 @@
 //! The title's physical pool keyed by chunk on WARP
-//! (docs/shader-draw-form.md §12.4 step 67.10): with
-//! `ANACONDA_POOL_VRAM`'s path on, every alias of a pool page still opens
-//! its own heap, as before, and the counts name the one chunk they share.
+//! (docs/shader-draw-form.md §12.4 steps 67.10, 67.11): with
+//! `ANACONDA_POOL_VRAM` on and no GPU upload heaps, every alias of a pool
+//! page still opens its own heap, as before, and the counts name the one
+//! chunk they share; with them, the aliases share the chunk's twin.
 //!
 //! The tests take turns at WARP ([`WARP_TURN`]), as `warp.rs` explains.
 
 #![cfg(windows)]
 
-use anaconda_d3d12::gpu::title_memory::TitleHeaps;
+use anaconda_d3d12::gpu::title_memory::{TitleHeaps, Use};
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
-use anaconda_memory::pool::{PoolView, Section};
+use anaconda_memory::pool::{PoolKept, PoolView, Section};
 use anaconda_memory::GpuMemory;
 use std::ffi::c_void;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -81,7 +82,8 @@ fn view(section: HANDLE, at: *mut c_void) -> *mut c_void {
 #[test]
 fn two_aliases_of_one_page_open_two_heaps_and_count_one_chunk() {
     let (_turn, gpu) = require_gpu!(warp());
-    let heaps = TitleHeaps::new(gpu.device().clone()).with_pool_vram(true);
+    // No upload heaps: the views are keyed and counted only.
+    let heaps = TitleHeaps::new(gpu.device().clone()).with_pool_vram(true, false, None);
     // SAFETY: a new unnamed one-page section, closed below.
     let section = unsafe {
         CreateFileMappingW(
@@ -128,6 +130,8 @@ fn two_aliases_of_one_page_open_two_heaps_and_count_one_chunk() {
         (pool.crossing, pool.no_section, pool.written_views),
         (0, 0, 0)
     );
+    assert_eq!(pool.kept[PoolKept::Unavailable.index()], 1);
+    assert_eq!(pool.twin_chunks, 0);
     drop((first, second, heaps));
     for at in [a, b] {
         // SAFETY: a view mapped above, no longer used.
@@ -151,4 +155,88 @@ fn the_pool_is_not_counted_while_off() {
     let (_turn, gpu) = require_gpu!(warp());
     let heaps = TitleHeaps::new(gpu.device().clone());
     assert_eq!(heaps.counters().and_then(|c| c.pool), None);
+}
+
+#[test]
+fn aliases_share_the_chunk_twin_until_a_write_keeps_it_in_ram() {
+    let (_turn, gpu) = require_gpu!(warp());
+    if !gpu.gpu_upload_heaps() {
+        eprintln!("skipped: the device makes no GPU upload heaps");
+        return;
+    }
+    let heaps = TitleHeaps::new(gpu.device().clone()).with_pool_vram(
+        true,
+        true,
+        Some(gpu.adapter().clone()),
+    );
+    // SAFETY: a new unnamed one-page section, closed below.
+    let section = unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            None,
+            PAGE_READWRITE | SEC_COMMIT,
+            0,
+            PAGE as u32,
+            PCWSTR::null(),
+        )
+    }
+    .unwrap();
+    heaps.pool_section(Section {
+        first: FIRST_PAGE,
+        pages: 1,
+        handle: section.0 as usize,
+    });
+    let (a, b) = (view(section, placeholder()), view(section, placeholder()));
+    // SAFETY: inside the views mapped above.
+    let write = |at: *mut c_void, value: u8| unsafe { (at as *mut u8).write_volatile(value) };
+    // SAFETY: as above.
+    let read = |at: *mut c_void| unsafe { (at as *const u8).read_volatile() };
+    write(a, 1);
+    for at in [a, b] {
+        heaps
+            .pool_view(PoolView {
+                at: at as u64,
+                len: PAGE as u64,
+                page: FIRST_PAGE,
+                writable: true,
+                gpu_visible: true,
+            })
+            .unwrap();
+    }
+    let (first, offset) = heaps.use_at(a as u64).unwrap().unwrap();
+    assert_eq!(offset, 0);
+    let (second, _) = heaps.use_at(b as u64).unwrap().unwrap();
+    assert_eq!(first.as_raw(), second.as_raw(), "one twin for both aliases");
+    assert_eq!(heaps.opened(), 0, "no heap over either alias");
+    let pool = heaps.counters().and_then(|c| c.pool).unwrap();
+    assert_eq!((pool.twin_chunks, pool.fed_bytes), (1, PAGE as u64));
+    // Fed pages are read-only in every alias: a write faults once, is
+    // made writable again and lands.
+    write(b, 2);
+    assert_eq!(read(a), 2);
+    // A write by the GPU keeps the chunk in RAM: its own heap, writable.
+    let (written, _) = heaps.used_at(a as u64, Use::Write).unwrap().unwrap();
+    assert_ne!(written.as_raw(), first.as_raw());
+    let pool = heaps.counters().and_then(|c| c.pool).unwrap();
+    assert_eq!(pool.kept[PoolKept::GpuWritten.index()], 1);
+    assert_eq!(pool.twin_chunks, 0);
+    write(a, 3);
+    write(b, 4);
+    assert_eq!(read(a), 4);
+    drop((first, second, written, heaps));
+    for at in [a, b] {
+        // SAFETY: a view mapped above, no longer used.
+        unsafe {
+            UnmapViewOfFile2(
+                GetCurrentProcess(),
+                MEMORY_MAPPED_VIEW_ADDRESS { Value: at },
+                MEM_PRESERVE_PLACEHOLDER,
+            )
+        }
+        .unwrap();
+        // SAFETY: the placeholder left by the view, no longer used.
+        unsafe { VirtualFree(at, 0, MEM_RELEASE) }.unwrap();
+    }
+    // SAFETY: the section made above, its views unmapped.
+    unsafe { CloseHandle(section) }.unwrap();
 }

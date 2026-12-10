@@ -234,6 +234,20 @@ impl PendingReads {
         Swept { all, spans }
     }
 
+    /// The spans of the reads in flight now, after the reads `done` says
+    /// ended are moved to the ended (still listed for the twins' next
+    /// sweep): what a kernel call may still write, so no page of them is
+    /// write-protected (docs/shader-draw-form.md §12.4 step 67.11). `None`
+    /// once tracking has stopped. Takes nothing a sweep would list.
+    pub fn in_flight(&self, done: impl Fn(u64) -> Option<bool>) -> Option<Vec<Range<u64>>> {
+        let mut state = self.lock();
+        if state.off {
+            return None;
+        }
+        self.settle(&mut state, &done);
+        Some(state.in_flight.iter().map(|r| r.span.clone()).collect())
+    }
+
     /// The ended-list collapses since the last call, for
     /// `Hatch::TwinReadsCollapsed`.
     pub fn take_collapses(&self) -> u64 {
@@ -298,6 +312,30 @@ mod tests {
     use super::*;
 
     const PAGE: u64 = PAGE_BYTES;
+
+    #[test]
+    fn the_reads_in_flight_are_listed_without_taking_what_a_sweep_lists() {
+        let reads = PendingReads::new(Arc::default());
+        reads.watch_from_now();
+        let Issued::Tracked(a) = reads.issue(PAGE, 8, 0, |_| Some(false)) else {
+            panic!("tracked");
+        };
+        let Issued::Tracked(b) = reads.issue(4 * PAGE, 8, 0x40, |_| Some(false)) else {
+            panic!("tracked");
+        };
+        reads.returned(a, false);
+        reads.returned(b, true);
+        assert_eq!(
+            reads.in_flight(|_| Some(false)),
+            Some(vec![4 * PAGE..5 * PAGE])
+        );
+        // Ended now: no longer in flight, still swept once.
+        assert_eq!(reads.in_flight(|_| Some(true)), Some(vec![]));
+        assert_eq!(
+            reads.sweep(|_| Some(true)).spans,
+            [PAGE..2 * PAGE, 4 * PAGE..5 * PAGE]
+        );
+    }
     /// A synthetic buffer address.
     const AT: u64 = 0x10_0000;
     /// A synthetic `OVERLAPPED` address.

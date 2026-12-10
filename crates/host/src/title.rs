@@ -294,10 +294,15 @@ fn title_gpu(
     if options.pool_vram {
         eprintln!("[graphics] {}", pool_vram_line(upload_heaps));
     }
+    // The pool last of the card's holders: it shares their one cap.
     let heaps = heaps
-        .with_pool_vram(options.pool_vram)
         .with_vram_twins(twins)
         .with_twin_cap(options.vram_cap_bytes)
+        .with_pool_vram(
+            options.pool_vram,
+            upload_heaps == Some(true),
+            Some(adapter.clone()),
+        )
         .with_unknown_stales_arguments(options.unknown_stales_arguments)
         .with_release_waits_for_gpu(options.release_waits_for_gpu);
     let heaps = if options.draw_pipelines {
@@ -385,19 +390,23 @@ fn upload_homes(gpu: &anaconda_d3d12::GpuContext) -> Option<bool> {
 }
 
 /// What `ANACONDA_POOL_VRAM` does in this run (docs/shader-draw-form.md
-/// §12.4 step 67.10), given whether the device makes GPU upload heaps
-/// (`None` on an integrated adapter), which its later stages need.
+/// §12.4 steps 67.10, 67.11), given whether the device makes GPU upload
+/// heaps (`None` on an integrated adapter), which the chunk twins need.
 #[cfg(windows)]
 fn pool_vram_line(upload_heaps: Option<bool>) -> String {
-    let later = match upload_heaps {
-        Some(true) => "the device makes them",
-        Some(false) => "the device makes none",
-        None => "not used: the adapter shares system memory",
-    };
-    format!(
-        "pool in VRAM: stage 67.10 keys and counts the pool's views only; \
-         GPU upload heaps for the later stages: {later}"
-    )
+    match upload_heaps {
+        Some(true) => {
+            "pool in VRAM: chunks the GPU reads get twins in GPU upload heaps, watched by \
+             page protection"
+                .to_string()
+        }
+        Some(false) => "pool in VRAM: not used: the device makes no GPU upload heaps; \
+                        pool views are keyed and counted only"
+            .to_string(),
+        None => "pool in VRAM: not used: the adapter shares system memory; \
+                 pool views are keyed and counted only"
+            .to_string(),
+    }
 }
 
 fn outcome_text(outcome: &Outcome) -> String {

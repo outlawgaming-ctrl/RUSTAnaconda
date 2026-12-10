@@ -136,6 +136,11 @@ impl Watch {
         self.aliases.insert(at, alias);
     }
 
+    /// The alias at `at`, if one is.
+    pub fn alias(&self, at: u64) -> Option<Alias> {
+        self.aliases.get(&at).copied()
+    }
+
     /// The view at `at` is about to be unmapped: forgotten, and the spans
     /// to restore first, so no later protect names an address that is
     /// gone.

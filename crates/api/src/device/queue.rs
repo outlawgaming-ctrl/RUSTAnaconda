@@ -340,6 +340,7 @@ fn pool_hatch(why: PoolKept) -> Hatch {
         PoolKept::ProtectRefused => Hatch::PoolProtectRefused,
         PoolKept::UnseenReads => Hatch::TwinUnseenReads,
         PoolKept::ReadRefused => Hatch::PoolReadRefused,
+        PoolKept::CopyFailed => Hatch::TwinCopyFailed,
     }
 }
 
@@ -1437,7 +1438,7 @@ mod tests {
             twins_unseen_reads: 5,
             twins_reads_collapsed: 6,
             twins_overlapped_unreadable: 7,
-            pool_kept: [1, 2, 3, 4, 5, 6, 7, 8, 9],
+            pool_kept: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
             ..Executed::default()
         };
         executed.draws_refused.add(Unresolved::Memory);
@@ -1469,7 +1470,7 @@ mod tests {
         assert_eq!(hatches.get(Hatch::TwinSpilled), 1 + 5);
         assert_eq!(hatches.get(Hatch::TwinNotWatched), 2);
         assert_eq!(hatches.get(Hatch::TwinGpuWritten), 3 + 4);
-        assert_eq!(hatches.get(Hatch::TwinCopyFailed), 4);
+        assert_eq!(hatches.get(Hatch::TwinCopyFailed), 4 + 10);
         assert_eq!(hatches.get(Hatch::TwinUnseenReads), 5 + 8);
         assert_eq!(hatches.get(Hatch::PoolVramUnavailable), 1);
         assert_eq!(hatches.get(Hatch::PoolChunkCrossed), 2);

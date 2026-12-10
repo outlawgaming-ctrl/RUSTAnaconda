@@ -10,6 +10,7 @@ pub mod dxc;
 pub mod event;
 pub mod homes;
 pub mod offscreen;
+pub(crate) mod pool;
 pub mod presenter;
 pub mod queue;
 mod render;
