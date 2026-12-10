@@ -50,9 +50,10 @@ use anaconda_native::{with_run, HostTable, RunContext};
 use anaconda_pipeline::root_signature::RootLayout;
 use anaconda_texture::format::texel;
 use anaconda_texture::{Description, Layout, Rows, Tiles, DESCRIPTION_BYTES};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 mod capture;
@@ -606,6 +607,195 @@ struct Resource {
     /// An indirect mesh dispatch took its arguments from it, and it was
     /// noted in [`WRITE_TARGETS`] then. Only ever set.
     mesh_arguments: AtomicBool,
+    /// The title's references to it: 1 when made. Changed only under the
+    /// [`RESOURCES`] lock: a release under its write lock, an `AddRef`
+    /// under its read lock.
+    references: AtomicU32,
+    /// Its last reference was released and it stays registered, as a
+    /// resource over title memory does: `Hatch::ResourceKeptPastRelease`
+    /// was counted for it.
+    kept: AtomicBool,
+    /// A committed resource's host memory at `address`, freed with the
+    /// record; `None` over title memory.
+    memory: Option<std::alloc::Layout>,
+}
+
+impl Drop for Resource {
+    fn drop(&mut self) {
+        if let Some(layout) = self.memory {
+            // SAFETY: allocated in `committed` with this layout, and owned
+            // by this record alone: the title's last release took it out
+            // of `RESOURCES`, and the last host handle is going.
+            unsafe { std::alloc::dealloc(self.address as *mut u8, layout) };
+            let bytes = layout.size() as u64;
+            RESOURCE_BYTES_WAITING.fetch_sub(bytes, Ordering::Relaxed);
+            RESOURCE_BYTES_FREED.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Every resource the title holds, by the address of its object: what a
+/// title word is looked up in before the host reads it as a resource, so
+/// a word that names no live resource is never dereferenced. A global, as
+/// the title's calls carry no host state (coding rule 16).
+static RESOURCES: RwLock<BTreeMap<u64, Arc<Resource>>> = RwLock::new(BTreeMap::new());
+
+/// [`RESOURCES`] to read, also after a panic poisoned it.
+fn resources() -> RwLockReadGuard<'static, BTreeMap<u64, Arc<Resource>>> {
+    RESOURCES.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Resource {
+    /// A resource over `address`, of `desc`, over title memory when `title`;
+    /// owning the host memory there of layout `memory` when it is given.
+    fn new(
+        address: u64,
+        desc: [u8; RESOURCE_DESC_BYTES],
+        title: bool,
+        memory: Option<std::alloc::Layout>,
+    ) -> Resource {
+        Resource {
+            object: Object::new(&VTABLES[RESOURCE_KIND]),
+            address,
+            desc,
+            title,
+            gpu_written: AtomicU8::new(0),
+            mesh_arguments: AtomicBool::new(false),
+            references: AtomicU32::new(1),
+            kept: AtomicBool::new(false),
+            memory,
+        }
+    }
+
+    /// Keeps `resource` in [`RESOURCES`] and gives the title's pointer to it.
+    fn register(resource: Resource) -> *const Resource {
+        let resource = Arc::new(resource);
+        let at = Arc::as_ptr(&resource);
+        RESOURCES
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(at as u64, resource);
+        at
+    }
+}
+
+/// The live resource whose object is at `word`, a word the title passed;
+/// `None`, without reading `word`, when it names none.
+fn live_resource(word: u64) -> Option<Arc<Resource>> {
+    resources().get(&word).cloned()
+}
+
+/// Calls on resources that are not live logged in a run, after which they
+/// are only refused.
+const STRAY_CALLS_LOGGED: u32 = 8;
+/// Such calls logged so far.
+static STRAY_CALLS: AtomicU32 = AtomicU32::new(0);
+
+/// Logs, under its cap, that the title called `what` on `this`, which
+/// names no live resource.
+fn stray_call(what: &str, this: *const Object) {
+    if trace::take(&STRAY_CALLS, STRAY_CALLS_LOGGED) {
+        eprintln!(
+            "[graphics] frame {}: {what} on {this:p}, which is no live resource: refused",
+            trace::frame()
+        );
+    }
+}
+
+/// A resource's `AddRef()`: its new count; 0 for no live resource.
+extern "win64" fn resource_add_ref(this: *const Object) -> u32 {
+    let live = resources();
+    match live.get(&(this as u64)) {
+        Some(resource) => resource.references.fetch_add(1, Ordering::Relaxed) + 1,
+        None => {
+            drop(live);
+            stray_call("AddRef", this);
+            0
+        }
+    }
+}
+
+/// A resource's `Release()`: its new count. At the last release a
+/// committed resource leaves [`RESOURCES`] and its record and memory go
+/// to the run's GPU to free once its work cannot use them
+/// ([`GpuMemory::resource_released`]); one over title memory stays
+/// registered, counted `Hatch::ResourceKeptPastRelease`.
+extern "win64" fn resource_release(this: *const Object) -> u32 {
+    with_run(|run| release_in(Some(run), this)).unwrap_or_else(|| release_in(None, this))
+}
+
+/// [`resource_release`] in `run`, if any: with no run, or a run with no
+/// GPU, a committed resource's memory goes at once.
+fn release_in(run: Option<&RunContext>, this: *const Object) -> u32 {
+    match release(this as u64) {
+        Releasing::Left(count) => count,
+        Releasing::Kept { first } => {
+            if first {
+                if let Some(run) = run {
+                    run.hatches.add(Hatch::ResourceKeptPastRelease);
+                }
+            }
+            0
+        }
+        Releasing::Last(released) => {
+            match run.and_then(RunContext::gpu) {
+                Some(gpu) => gpu.resource_released(released),
+                None => drop(released),
+            }
+            0
+        }
+        Releasing::Stray => {
+            stray_call("Release", this);
+            0
+        }
+    }
+}
+
+/// What a release did ([`release`]).
+enum Releasing {
+    /// References are left: this many.
+    Left(u32),
+    /// The last went, and the resource stays registered; `first` the
+    /// first time its count reached 0.
+    Kept { first: bool },
+    /// The last went: the resource is out of [`RESOURCES`].
+    Last(anaconda_memory::Released),
+    /// It named no live resource, or one with no reference left.
+    Stray,
+}
+
+/// Takes one of the title's references to the resource at `word`. The
+/// write lock makes the last release and a lookup exclusive, so no thread
+/// finds a resource after its last release, and the count cannot go
+/// below 0.
+fn release(word: u64) -> Releasing {
+    let mut live = RESOURCES.write().unwrap_or_else(PoisonError::into_inner);
+    let Some(resource) = live.get(&word) else {
+        return Releasing::Stray;
+    };
+    let count = resource.references.load(Ordering::Relaxed);
+    if count == 0 {
+        return Releasing::Stray;
+    }
+    resource.references.store(count - 1, Ordering::Relaxed);
+    if count > 1 {
+        return Releasing::Left(count - 1);
+    }
+    if resource.title {
+        let first = !resource.kept.swap(true, Ordering::Relaxed);
+        return Releasing::Kept { first };
+    }
+    let resource = live.remove(&word).expect("looked up under the same lock");
+    drop(live);
+    let bytes = resource.memory.map_or(0, |memory| memory.size() as u64);
+    RESOURCE_BYTES_LIVE.fetch_sub(bytes, Ordering::Relaxed);
+    RESOURCE_BYTES_WAITING.fetch_add(bytes, Ordering::Relaxed);
+    Releasing::Last(anaconda_memory::Released {
+        resource: word,
+        address: resource.address,
+        bytes,
+        keep: Box::new(resource),
+    })
 }
 
 /// The host memory of committed resources so far in a run, for the
@@ -614,21 +804,31 @@ struct Resource {
 pub struct ResourceCounts {
     /// Bytes of every committed resource made in the run.
     pub made: u64,
-    /// Bytes of the committed resources the host still holds memory for.
+    /// Bytes of the committed resources the title still holds.
     pub live: u64,
+    /// Bytes of the committed resources the title released for the last
+    /// time and the host has not freed yet: the GPU's work may still use
+    /// them.
+    pub waiting: u64,
+    /// Bytes of committed resources freed.
+    pub freed: u64,
 }
 
-/// [`ResourceCounts::made`] and [`ResourceCounts::live`]. Process
-/// counters, as [`UNMET_WAITS`] and [`MARKS`] are: the title's create and
-/// release calls carry no host state (coding rule 16).
+/// The [`ResourceCounts`] figures. Process counters, as [`UNMET_WAITS`]
+/// and [`MARKS`] are: the title's create and release calls carry no host
+/// state (coding rule 16).
 static RESOURCE_BYTES_MADE: AtomicU64 = AtomicU64::new(0);
 static RESOURCE_BYTES_LIVE: AtomicU64 = AtomicU64::new(0);
+static RESOURCE_BYTES_WAITING: AtomicU64 = AtomicU64::new(0);
+static RESOURCE_BYTES_FREED: AtomicU64 = AtomicU64::new(0);
 
 /// What committed resources hold now, read with no lock.
 pub fn resource_counts() -> ResourceCounts {
     ResourceCounts {
         made: RESOURCE_BYTES_MADE.load(Ordering::Relaxed),
         live: RESOURCE_BYTES_LIVE.load(Ordering::Relaxed),
+        waiting: RESOURCE_BYTES_WAITING.load(Ordering::Relaxed),
+        freed: RESOURCE_BYTES_FREED.load(Ordering::Relaxed),
     }
 }
 
@@ -764,16 +964,10 @@ extern "win64" fn create_resource_at_address(
         bytes(iid),
         bytes(desc)
     );
-    let resource: &'static Resource = Box::leak(Box::new(Resource {
-        object: Object::new(&VTABLES[RESOURCE_KIND]),
-        address,
-        desc: bytes(desc).unwrap_or([0; RESOURCE_DESC_BYTES]),
-        title: true,
-        gpu_written: AtomicU8::new(0),
-        mesh_arguments: AtomicBool::new(false),
-    }));
+    let desc = bytes(desc).unwrap_or([0; RESOURCE_DESC_BYTES]);
+    let resource = Resource::register(Resource::new(address, desc, true, None));
     // SAFETY: the title's out-pointer, not null.
-    unsafe { *out = (resource as *const Resource).cast() };
+    unsafe { *out = resource.cast() };
     S_OK
 }
 
@@ -828,10 +1022,11 @@ extern "win64" fn get_resource_allocation_info1(
 }
 
 /// The console's committed resource creation: a resource over new zeroed
-/// memory of the description's size, its GPU address its CPU address.
-// shortcut: the memory is never freed and the heap properties, flags,
-// layout and clear value are only logged; the translator makes a host
-// resource (step 3).
+/// memory of the description's size, its GPU address its CPU address. The
+/// memory is freed after the title's last release (§12.4 step 66).
+// shortcut: the heap properties, flags, layout and clear value are only
+// logged; the translator makes a host resource (step 3), and where it
+// lives on the GPU is step 67 (design §2.1).
 #[allow(clippy::too_many_arguments)]
 extern "win64" fn create_committed_resource(
     _this: *const Object,
@@ -883,7 +1078,8 @@ fn committed(
     let Ok(memory) = std::alloc::Layout::from_size_align(size as usize, alignment as usize) else {
         return E_OUTOFMEMORY;
     };
-    // SAFETY: a non-zero size; the memory is leaked on purpose.
+    // SAFETY: a non-zero size; the record frees it after the title's last
+    // release (`Drop for Resource`).
     let address = unsafe { std::alloc::alloc_zeroed(memory) } as u64;
     if address == 0 {
         return E_OUTOFMEMORY;
@@ -897,52 +1093,61 @@ fn committed(
         bytes(iid),
         bytes(desc)
     );
-    let resource: &'static Resource = Box::leak(Box::new(Resource {
-        object: Object::new(&VTABLES[RESOURCE_KIND]),
-        address,
-        desc: bytes(desc).unwrap_or([0; RESOURCE_DESC_BYTES]),
-        title: false,
-        gpu_written: AtomicU8::new(0),
-        mesh_arguments: AtomicBool::new(false),
-    }));
+    let resource = Resource::register(Resource::new(address, *d, false, Some(memory)));
     // SAFETY: the title's out-pointer, not null.
-    unsafe { *out = (resource as *const Resource).cast() };
+    unsafe { *out = resource.cast() };
     S_OK
 }
 
-/// A resource's `Map(subresource, range, data)`: its own address.
+/// A resource's `Map(subresource, range, data)`: its own address;
+/// `E_INVALIDARG` for no live resource.
 extern "win64" fn map(
-    this: *const Resource,
+    this: *const Object,
     _sub: u32,
     _range: *const c_void,
     data: *mut u64,
 ) -> u32 {
-    // SAFETY: a resource made here; the title's out-pointer, when not null.
+    let Some(resource) = live_resource(this as u64) else {
+        stray_call("Map", this);
+        return E_INVALIDARG;
+    };
+    // SAFETY: the title's out-pointer, when not null.
     if let Some(data) = unsafe { data.as_mut() } {
-        *data = unsafe { (*this).address };
+        *data = resource.address;
     }
     S_OK
 }
 
 /// A resource's `Unmap(subresource, range)`: nothing to write back.
-extern "win64" fn unmap(_this: *const Resource, _sub: u32, _range: *const c_void) {}
+extern "win64" fn unmap(_this: *const Object, _sub: u32, _range: *const c_void) {}
 
-/// A resource's `GetDesc()`, buffer after `this`: its description.
+/// A resource's `GetDesc()`, buffer after `this`: its description; the
+/// buffer left as it is for no live resource.
 extern "win64" fn get_resource_desc(
-    this: *const Resource,
+    this: *const Object,
     out: *mut [u8; RESOURCE_DESC_BYTES],
 ) -> *mut [u8; RESOURCE_DESC_BYTES] {
-    // SAFETY: a resource made here; the title's buffer, when not null.
+    let Some(resource) = live_resource(this as u64) else {
+        stray_call("GetDesc", this);
+        return out;
+    };
+    // SAFETY: the title's buffer, when not null.
     if let Some(out) = unsafe { out.as_mut() } {
-        *out = unsafe { (*this).desc };
+        *out = resource.desc;
     }
     out
 }
 
-/// A resource's `GetGPUVirtualAddress()`: its address.
-extern "win64" fn get_gpu_virtual_address(this: *const Resource) -> u64 {
-    // SAFETY: a resource made here.
-    unsafe { (*this).address }
+/// A resource's `GetGPUVirtualAddress()`: its address; 0 for no live
+/// resource.
+extern "win64" fn get_gpu_virtual_address(this: *const Object) -> u64 {
+    match live_resource(this as u64) {
+        Some(resource) => resource.address,
+        None => {
+            stray_call("GetGPUVirtualAddress", this);
+            0
+        }
+    }
 }
 
 /// A descriptor heap: the object, its description (type, count, flags,
@@ -2226,6 +2431,8 @@ const fn heap_vtable() -> Vtable {
 
 const fn resource_vtable() -> Vtable {
     let mut v = kind_vtable::<RESOURCE_KIND>();
+    v.0[ADD_REF] = resource_add_ref as *const ();
+    v.0[RELEASE] = resource_release as *const ();
     v.0[MAP] = map as *const ();
     v.0[UNMAP] = unmap as *const ();
     v.0[GET_RESOURCE_DESC] = get_resource_desc as *const ();
@@ -2916,7 +3123,7 @@ mod tests {
             create(&DEVICE, 1, &desc, 0, null, &[0; 16], std::ptr::null_mut()),
             E_POINTER
         );
-        let r: *const Resource = r.cast();
+        let r: *const Object = r.cast();
         assert_eq!(get_gpu_virtual_address(r), 0x0001_2f2f_0000);
         let mut data = 0;
         assert_eq!(map(r, 0, null, &mut data), S_OK);
@@ -2924,6 +3131,125 @@ mod tests {
         assert_eq!(map(r, 0, null, std::ptr::null_mut()), S_OK);
         unmap(r, 0, null);
         assert_eq!(call(r.cast(), 12), E_NOTIMPL);
+    }
+
+    /// The bytes of [`texture_256`]'s footprint.
+    const TEXTURE_256_BYTES: u64 = 0x4_0000;
+
+    /// A 256 x 256 RGBA8 texture of one mip.
+    fn texture_256() -> [u8; RESOURCE_DESC_BYTES] {
+        let mut desc = [0u8; RESOURCE_DESC_BYTES];
+        desc[0] = 3;
+        desc[16..24].copy_from_slice(&256u64.to_le_bytes());
+        desc[24..28].copy_from_slice(&256u32.to_le_bytes());
+        desc[28] = 1;
+        desc[30] = 1;
+        desc[32] = 28;
+        desc[36] = 1;
+        desc
+    }
+
+    /// A new committed [`texture_256`].
+    fn committed_texture() -> *const Object {
+        let mut r = std::ptr::null();
+        assert_eq!(committed(0, &texture_256(), 0, &[0; 16], &mut r), S_OK);
+        r.cast()
+    }
+
+    /// A GPU that keeps what is released to it, as one whose work still
+    /// runs does.
+    #[derive(Debug, Default)]
+    struct Keeps(Mutex<Vec<anaconda_memory::Released>>);
+
+    impl anaconda_memory::GpuMemory for Keeps {
+        fn commit(&self, _address: u64, _len: u64) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn resource_released(&self, released: anaconda_memory::Released) {
+            self.0.lock().unwrap().push(released);
+        }
+    }
+
+    #[test]
+    fn a_committed_resource_counts_references_and_goes_at_the_last_release() {
+        let this = committed_texture();
+        let word = this as u64;
+        assert!(view::host_resource(word).is_some());
+        assert_eq!(resource_add_ref(this), 2);
+        assert_eq!(release_in(None, this), 1);
+        assert!(view::host_resource(word).is_some(), "one reference left");
+        let before = resource_counts();
+        assert_eq!(release_in(None, this), 0);
+        assert!(view::host_resource(word).is_none(), "released for good");
+        // Other tests free at the same time: at least.
+        assert!(resource_counts().freed >= before.freed + TEXTURE_256_BYTES);
+    }
+
+    #[test]
+    fn a_word_that_names_no_live_resource_is_refused_unread() {
+        // Low addresses are never mapped: a read there would fault.
+        for word in [0, 8, 0x1000] {
+            assert!(view::host_resource(word).is_none());
+            let this = word as *const Object;
+            assert_eq!(resource_add_ref(this), 0);
+            assert_eq!(release_in(None, this), 0);
+            assert_eq!(get_gpu_virtual_address(this), 0);
+            let mut data = 7;
+            assert_eq!(map(this, 0, std::ptr::null(), &mut data), E_INVALIDARG);
+            assert_eq!(data, 7);
+        }
+    }
+
+    #[test]
+    fn a_host_handle_keeps_a_released_resource_s_memory() {
+        let this = committed_texture();
+        let held = live_resource(this as u64).unwrap();
+        assert_eq!(release_in(None, this), 0);
+        assert!(view::host_resource(this as u64).is_none());
+        assert!(resource_counts().waiting >= TEXTURE_256_BYTES);
+        // SAFETY: `held` keeps the record, and the record its memory.
+        let last = unsafe { *((held.address + TEXTURE_256_BYTES - 1) as *const u8) };
+        assert_eq!(last, 0);
+        drop(held);
+    }
+
+    #[test]
+    fn a_released_resource_goes_to_the_gpu_which_frees_it_when_done() {
+        let gpu = std::sync::Arc::new(Keeps::default());
+        let hatches = std::sync::Arc::new(anaconda_measure::HatchTally::new());
+        let run = RunContext::new(0, hatches, Some(gpu.clone()));
+        let this = committed_texture();
+        let address = get_gpu_virtual_address(this);
+        assert_eq!(release_in(Some(&run), this), 0);
+        assert!(view::host_resource(this as u64).is_none());
+        let kept = std::mem::take(&mut *gpu.0.lock().unwrap());
+        assert_eq!(kept.len(), 1);
+        assert_eq!(
+            (kept[0].resource, kept[0].address, kept[0].bytes),
+            (this as u64, address, TEXTURE_256_BYTES)
+        );
+        assert!(resource_counts().waiting >= TEXTURE_256_BYTES);
+        let before = resource_counts();
+        drop(kept);
+        assert!(resource_counts().freed >= before.freed + TEXTURE_256_BYTES);
+    }
+
+    #[test]
+    fn a_resource_over_title_memory_is_kept_past_its_last_release_and_counted_once() {
+        let (run, hatches) = run(None);
+        let at = [0u8; 16].as_ptr() as u64;
+        let this: *const Object =
+            Resource::register(Resource::new(at, texture_256(), true, None)).cast();
+        assert_eq!(release_in(Some(&run), this), 0);
+        assert_eq!(view::host_resource(this as u64).unwrap().address, at);
+        assert_eq!(hatches.get(Hatch::ResourceKeptPastRelease), 1);
+        // A release past the last is refused, not a count below 0.
+        assert_eq!(release_in(Some(&run), this), 0);
+        assert_eq!(resource_add_ref(this), 1);
+        assert_eq!(release_in(Some(&run), this), 0);
+        assert_eq!(hatches.get(Hatch::ResourceKeptPastRelease), 1);
+        assert!(view::host_resource(this as u64).is_some());
     }
 
     #[test]
@@ -2995,9 +3321,7 @@ mod tests {
             S_OK
         );
         // Other tests make resources at the same time: differences, at least.
-        let after = resource_counts();
-        assert!(after.made >= before.made + 0x4_0000);
-        assert!(after.live >= before.live + 0x4_0000);
+        assert!(resource_counts().made >= before.made + 0x4_0000);
         let address = get_gpu_virtual_address(r.cast());
         assert_eq!(address % 0x1_0000, 0);
         // SAFETY: slot 10's signature.

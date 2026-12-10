@@ -54,12 +54,11 @@
 //! others. An unserved call's line holds the description's dwords, so a
 //! run names a form not taken.
 
-use super::list::POINTER_BYTES;
 use super::{
     callers, is_kind, trace, unserved, Object, Resource, COPY_DESCRIPTORS_SIMPLE,
     CREATE_BUFFER_VIEW, CREATE_CONSTANT_BUFFER_VIEW, CREATE_DEPTH_STENCIL_VIEW,
     CREATE_RENDER_TARGET_VIEW, CREATE_SHADER_RESOURCE_VIEW, CREATE_UNORDERED_ACCESS_VIEW,
-    DEVICE_KIND, RESOURCE_KIND, S_OK,
+    DEVICE_KIND, S_OK,
 };
 use crate::shaders::{
     title_bytes, title_readable, title_write, TitlePages, PAGE_BYTES, RESIDENT_PAGES_MAX,
@@ -73,7 +72,7 @@ use anaconda_memory::list::view::{
 };
 use anaconda_native::{with_run, RunContext};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// The most bytes whose pages a buffer view's creation checks readable:
 /// it caps that check. A larger view is served unchecked, counted
@@ -718,19 +717,10 @@ pub(super) fn unserved_view_line(
     ))
 }
 
-/// The resource the host made at `address`, or `None` when the address is
-/// not aligned or readable or names no such resource.
-pub(super) fn host_resource(address: u64) -> Option<&'static Resource> {
-    // The word came from the title: refuse it unless aligned, as a
-    // misaligned read panics in a debug build, and readable.
-    if address % std::mem::align_of::<Resource>() as u64 != 0 {
-        return None;
-    }
-    title_bytes(address, POINTER_BYTES as u64)?;
-    let p = address as *const std::ffi::c_void;
-    // SAFETY: its vtable is the resource's, so it is a resource made here,
-    // alive for the process.
-    is_kind(p, RESOURCE_KIND).then(|| unsafe { &*p.cast::<Resource>() })
+/// The live resource whose object is at `address`, or `None`, without
+/// reading `address`, when it names none.
+pub(super) fn host_resource(address: u64) -> Option<Arc<Resource>> {
+    super::live_resource(address)
 }
 
 #[cfg(test)]
@@ -1146,15 +1136,9 @@ pub(super) mod tests {
 
     /// As [`resource`], at `at`, over title memory when `title`.
     pub(in super::super) fn resource_over(desc: Vec<u8>, at: u64, title: bool) -> usize {
-        let made: &'static Resource = Box::leak(Box::new(Resource {
-            object: Object::new(&super::super::VTABLES[RESOURCE_KIND]),
-            address: at,
-            desc: desc.try_into().unwrap(),
-            title,
-            gpu_written: Default::default(),
-            mesh_arguments: Default::default(),
-        }));
-        address(made)
+        // The memory at `at` is the test's own, so the record owns none.
+        let made = Resource::register(Resource::new(at, desc.try_into().unwrap(), title, None));
+        made as usize
     }
 
     #[test]

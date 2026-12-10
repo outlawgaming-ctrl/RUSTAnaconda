@@ -162,6 +162,38 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
     fn counters(&self) -> Option<HostCounters> {
         None
     }
+
+    /// Lets go of what this GPU keeps for `released.resource` and its
+    /// memory, then drops `released.keep`, once none of the work submitted
+    /// so far can use either (docs/shader-draw-form.md §12.4 step 66).
+    /// Never waits for the GPU on the calling thread. A GPU that replays
+    /// nothing drops it at once.
+    fn resource_released(&self, released: Released) {
+        drop(released);
+    }
+}
+
+/// A committed resource the title released for the last time
+/// ([`GpuMemory::resource_released`]).
+pub struct Released {
+    /// The title's object, as recordings and views name it.
+    pub resource: u64,
+    /// Its host memory.
+    pub address: u64,
+    /// The bytes of that memory.
+    pub bytes: u64,
+    /// Dropping this frees the object's record and the memory.
+    pub keep: Box<dyn Send>,
+}
+
+impl fmt::Debug for Released {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Released")
+            .field("resource", &format_args!("{:#x}", self.resource))
+            .field("address", &format_args!("{:#x}", self.address))
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What a host GPU's replay has cost and holds so far in a run, for the

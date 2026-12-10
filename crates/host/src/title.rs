@@ -255,6 +255,10 @@ fn memory_line(frame: Option<u64>, host: Option<HostCounters>) -> MemoryLine {
     let mut holders = vec![
         ("committed resources", Holder::Bytes(resources.live)),
         ("committed made", Holder::Bytes(resources.made)),
+        (
+            "committed waiting to free",
+            Holder::Bytes(resources.waiting),
+        ),
         ("draw text", bytes(anaconda_api::draw_text_bytes())),
         (
             "compute entries left",
@@ -367,6 +371,7 @@ mod tests {
             line.starts_with("[measure] memory: frame 600, host ")
                 && line.contains(", committed resources ")
                 && line.contains(", committed made ")
+                && line.contains(", committed waiting to free ")
                 && line.contains(", draw text ")
                 && line.contains(", compute entries left ")
                 && !line.contains("host text"),
