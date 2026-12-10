@@ -6151,11 +6151,13 @@ compute, and drawn from what the waves exported.
     `DrawTextRebuilt`, `DrawTextLost` and `ComputeEntryRebuilt` and their
     cost; the objects kept by kind, to choose what to free next; pipeline
     create time no worse than before.
-67. Stages 67.0, 67.0a and 67.1 built, 67.3 begun, 67.5's first slice
-    built: what the device and the run say about GPU-first memory (design
-    §2.1, §2.5), measured before any home moves, the gate and pure half
-    of the queue's tile mappings, and card-memory twins of memory only
-    draws read.
+67. Stages 67.0, 67.0a and 67.1 built, 67.3 begun, the first slices of
+    67.5 and 67.6 built: what the device and the run say about GPU-first
+    memory (design §2.1, §2.5), measured before any home moves, the gate
+    and pure half of the queue's tile mappings, card-memory twins of
+    memory only draws read, and upload homes of write-combined memory the
+    host places. The default-on stage the older text below called 67.6 is
+    67.7.
     (67.0) At device creation one `[graphics] device memory` line: GPU
     upload heaps (`D3D12_FEATURE_D3D12_OPTIONS16`, `GPUUploadHeapSupported`;
     "not reported" when the runtime predates the query, the Agility SDK
@@ -6301,7 +6303,7 @@ compute, and drawn from what the waves exported.
     fails). A removal on a device of the probe's own is still a driver
     reset on hardware, so the switch is turned on only in runs
     agreed to in advance. `ANACONDA_QUEUE_TILE_MAPPINGS` (compare, default off, default
-    on in 67.6, deleted in design step 9): on, the probe runs at start,
+    on in 67.7, deleted in design step 9): on, the probe runs at start,
     before the title's device is made, and prints one
     `[graphics] queue tile mappings:` line,
     and each call is still served as step 60b's views, counted
@@ -6326,7 +6328,7 @@ compute, and drawn from what the waves exported.
     equal to the calls served.
     (67.5, first slice) Card-memory twins of title memory that only draws
     read, behind `ANACONDA_VRAM_TWINS` (`Kind::Compare`, off; default on
-    and deleted at 67.6, in design step 9; design §2.2, §2.5). A held
+    and deleted at 67.7, in design step 9; design §2.2, §2.5). A held
     region that is a plain commit, write-watched, read by a draw (memory,
     second region or index buffer) and never given to a dispatch or named
     by a value write gets a default-heap buffer of its length. Draws bind
@@ -6422,3 +6424,108 @@ compute, and drawn from what the waves exported.
     against the twins' bytes; `TwinCopyFailed` at 0; `TwinUnseenReads`,
     to see whether the title opens such files at all; frame time and GPU
     waits against the run with the switch off; frames equal to that run.
+    (67.6, first slice) Upload homes: title GPU memory whose only home is
+    card memory the CPU writes through a GPU upload heap's mapped pointer
+    (`D3D12_HEAP_TYPE_GPU_UPLOAD`, resizable BAR; Agility SDK 1.613 or
+    later, a Windows 11 24H2 build and a driver that reports it), behind
+    `ANACONDA_UPLOAD_HOMES` (`Kind::Compare`, off, deleted in design step
+    9). A `Map` pointer cannot be placed at an address the title chose, so
+    a home is made only where the host picks the address and the title
+    sees the memory at that one address: an `XMemVirtualAlloc` at no
+    address that reserves and commits in one call, GPU-visible, not
+    `MEM_PHYSICAL` and not a placeholder (`anaconda_memory::homes::wanted`).
+    Of those only memory the title declared `PAGE_WRITECOMBINE` is homed:
+    that is the contract an upload heap keeps (reads are slow), and a home
+    cannot move back to system RAM at the same address once the title
+    holds it. The call makes a zeroed heap of the length rounded to 64
+    KiB, one buffer across it with unordered access, and one `Map` for its
+    life (`TitleMemory::upload`), and returns the pointer; no system RAM,
+    no heap opened over RAM and no twin exist for it. The title may assume
+    its allocation is 64 KiB-aligned, but a device may map an upload heap
+    at any page (WARP, a UMA device, maps 0x2000 past a 64 KiB boundary,
+    and placed buffers sit at 64 KiB heap offsets, so no placement fixes
+    that): where the map is off the grain the heap is made again 64 KiB
+    longer (`homes::padded`) and the title gets the first aligned address
+    in the mapping (`homes::home_in`); the heaps remember that the device
+    skews, so each later home is made padded at once. The held region then starts at the
+    mapped pointer, the buffer's byte 0, so every GPU offset stays an
+    address less the region's base; the title-facing home (the address
+    and length returned, `homed`, `region`, the frees and their zeroing,
+    the host CPU reads counted) is the aligned address and the rounded
+    length, ending where the region does, and the heap's whole size is
+    what the home counts on the card, judged again against the budget and
+    the cap once padded. The region is born
+    open in the held map, so `opened_at` answers its buffer with no caller
+    changed; `close` skips a home, `bind_twin` answers it before any twin
+    state changes, and the title RAM opened gauge and `opened()` leave it
+    out. A request inside a home is answered there (a commit that lies
+    wholly in the home gives its address, anything else null). Twins and
+    homes share `ANACONDA_VRAM_MIB` and the card budget less 1 GiB; a home
+    is not judged while an execute's twins are. A free goes through the
+    same waits as any open region and never calls the host's free, and
+    `VirtualFree`'s type reaches it: a `MEM_RELEASE` of length 0 at the
+    base drops the heap, one inside or one with a length is refused; a
+    `MEM_DECOMMIT`, of part or all of the home (length 0 at the base is
+    all of it), zeroes its pages and keeps them, the heap with them; one
+    of length 0 inside is refused. Homes still held when the
+    heaps drop are leaked (`shortcut:`), as title threads may still write
+    them. A start-up probe on the title's device, before the title runs
+    (P1 made, aligned, zeroed; P2 and P3 CPU writes the GPU reads and GPU
+    writes the CPU reads, twice across executes; P4 the OS says the mapped
+    pages are committed and readable, as the host's guards ask; P5 an
+    unbuffered overlapped `ReadFile` straight into the pointer), prints
+    one `[graphics] upload homes:` line; a failure makes every wanted
+    home `Hatch::UploadHomeNotAvailable`. An integrated adapter homes
+    nothing. Kept in system RAM and counted: no upload heaps or the probe
+    failed (`UploadHomeNotAvailable`); past the budget or the cap, or the
+    heap, buffer or map refused, or a padded heap past the budget or the
+    cap (`UploadHomeSpilled`); the home's shape not declared write-combined
+    (`UploadHomeNotDeclared`, a design-rule RAM home, counted as
+    `TwinGpuWritten` is); a decommit of a home is
+    `UploadHomeDecommitKept`. The sections line splits host-placed commits
+    by write-combined and counts GPU-visible reserves at no address that
+    commit nothing (this part needs no switch, to size the slice), and,
+    while homes are on, ends with the homes, their bytes, the time to make
+    them, the bytes kept in RAM by reason, the host CPU bytes the
+    host read through homes (the resolver's reads, the root tables of
+    `TitlePages`, the mesh arguments and the logged vertex bytes; a home
+    is never asked of the OS for readable pages, as it is committed for
+    its life) and the decommits kept; the probe says whether the
+    working-set query answers for a home's pages;
+    the memory line gains `VRAM homes`.
+    Limits: the queue's page pool, every physical-page view and every
+    title-placed commit (title-chosen or several aliases; likely the bulk
+    of title GPU memory) are not reached; nor reserves committed in parts,
+    host-placed commits not declared write-combined, committed resources
+    (67.2) or textures. A home never moves or is evicted. The readable
+    checks of buffer views and physical ranges read no bytes and are not
+    counted. A title that queries
+    or commits a home through the kernel's own `VirtualQueryEx` or
+    `VirtualAlloc` sees the driver's mapping, not served or counted. On a
+    device removal no home is unmapped or released, and a removal while
+    homes are held is taken as fatal (title threads may fault through
+    the pointers) until R1 has run on hardware; a dispatch writing a home
+    through unordered access is not probed, so P6 (one such dispatch) is
+    needed before any default-on. A
+    capture tool may miss CPU writes to a home (`TrackWrite` is not
+    called).
+    Proof: compiled for Linux and for a Windows target; the pure logic
+    (the request rule at each bound, rounding, alignment, the aligned home
+    inside a padded mapping, the free table,
+    the counts and their line), `XMemVirtualAlloc` and `VirtualFree` over
+    a fake GPU, the lines, the switch's registration and the options unit
+    tested headless, each guard removed on purpose and its test seen
+    failing. The probe and the WARP tests (`crates/d3d12/tests/homes.rs`
+    H1 to H7, each checking the fallback and printing `skipped:` where
+    WARP makes no upload heaps; `tests/homes_removal.rs` R1, a write and a
+    read through a home after `RemoveDevice`) are compiled only. Not run
+    on Windows, on hardware or in the game; nothing measured.
+    What a run must show: first, with every switch off, the sections
+    line's write-combined host-placed bytes, to decide whether the slice
+    is worth turning on; then, on hardware with the Agility SDK and the
+    switch on, the `[graphics] upload homes:` line (P2 and P5 above all),
+    the homes and their bytes, the four hatch counts and the bytes kept by
+    reason, resident system memory down by the homes' bytes against the
+    switch-off run, the host CPU bytes read through homes, frame time
+    against that run, frames equal, a free of a home, and no failure of a
+    kernel memory call on a home.

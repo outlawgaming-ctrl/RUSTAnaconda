@@ -668,14 +668,24 @@ impl DrawResolver {
             // A `u32` read off its alignment is undefined behaviour.
             return Err(format!("{at:#x} is not dword-aligned"));
         }
-        let region = self.held.lock().unwrap().region_of(at);
-        let held = region.filter(|&(base, len)| at + bytes <= base + len);
-        match held {
+        let (region, home) = {
+            let held = self.held.lock().unwrap();
+            (held.region_of(at), held.home_counts_at(at))
+        };
+        let region = region.filter(|&(base, len)| at + bytes <= base + len);
+        match region {
             None => Err(format!("no committed region holds all {bytes} bytes")),
-            Some(_) if !title_memory::readable(at, bytes) => {
+            // A home is committed for its life: no query needed.
+            Some(_) if home.is_none() && !title_memory::readable(at, bytes) => {
                 Err(format!("not all {bytes} bytes are readable pages"))
             }
-            Some(region) => Ok(region),
+            Some(region) => {
+                // The caller reads them now: uncached in an upload home.
+                if let Some(home) = home {
+                    home.read(bytes);
+                }
+                Ok(region)
+            }
         }
     }
 
@@ -1141,7 +1151,13 @@ impl DrawResolver {
         };
         let reads = u64::from(fetch.reads);
         let end = buffer.address.checked_add(reads);
-        let region = self.held.lock().unwrap().region_of(buffer.address);
+        let (region, home) = {
+            let held = self.held.lock().unwrap();
+            (
+                held.region_of(buffer.address),
+                held.home_counts_at(buffer.address),
+            )
+        };
         // Read only bytes the view holds: vertex_line says a smaller view.
         let in_view = fetch.reads <= buffer.size;
         let held =
@@ -1154,6 +1170,9 @@ impl DrawResolver {
                 .map(|n| unsafe { (buffer.address as *const u8).add(n).read_volatile() })
                 .collect()
         });
+        if let (true, Some(home)) = (readable, home) {
+            home.read(reads);
+        }
         Some(vertex_line(
             draw.description,
             fetch,
@@ -1690,6 +1709,10 @@ fn shader_view(
 impl Resolve for DrawResolver {
     fn released(&self, resource: u64) {
         self.inner.lock().unwrap().released(resource);
+    }
+
+    fn read_title(&self, address: u64, bytes: u64) {
+        self.held.read_title(address, bytes);
     }
 
     fn pipeline(&self, description: usize) -> Result<Pipeline, Unresolved> {

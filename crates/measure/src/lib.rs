@@ -592,13 +592,33 @@ pub enum Hatch {
     /// per tally when the host's devices are made. Goes when the SDK is
     /// fetched (`tools/agility-sdk/fetch.py`).
     InboxRuntime,
+    /// A title commit an upload home was wanted for (§12.4 step 67.6) kept
+    /// system RAM because the device makes no GPU upload heaps or the
+    /// start-up probe failed. Counted once per commit. Removed with
+    /// `ANACONDA_UPLOAD_HOMES` in design step 9.
+    UploadHomeNotAvailable,
+    /// A title commit an upload home was wanted for kept system RAM: past
+    /// the card's budget or `ANACONDA_VRAM_MIB` (with the padding a map
+    /// off the 64 KiB grain needs), or its heap, buffer or map was
+    /// refused. Counted once per commit. Removed with residency (design step 9).
+    UploadHomeSpilled,
+    /// A GPU-visible reserve and commit at no address, the shape an upload
+    /// home takes, that the title did not declare `PAGE_WRITECOMBINE`: kept
+    /// in system RAM, as the CPU may read it (design §2.1). Counted once per
+    /// commit while `ANACONDA_UPLOAD_HOMES` is on. Removed once CPU reads
+    /// are measured (sampled page protection) to choose homes by.
+    UploadHomeNotDeclared,
+    /// A decommit of part or all of an upload home: its pages are zeroed
+    /// and kept committed, as card memory cannot be decommitted in place.
+    /// Counted once per decommit. Removed with residency (design step 9).
+    UploadHomeDecommitKept,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 74] = [
+    pub const ALL: [Hatch; 78] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -673,6 +693,10 @@ impl Hatch {
         Hatch::TwinUnseenReads,
         Hatch::TwinReserveUnwatched,
         Hatch::InboxRuntime,
+        Hatch::UploadHomeNotAvailable,
+        Hatch::UploadHomeSpilled,
+        Hatch::UploadHomeNotDeclared,
+        Hatch::UploadHomeDecommitKept,
     ];
 
     /// The hatch's position in [`Self::ALL`].

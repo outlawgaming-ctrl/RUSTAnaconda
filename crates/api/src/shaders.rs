@@ -187,11 +187,46 @@ pub(crate) fn title_readable(address: u64, _len: u64) -> bool {
 /// through the system costs one per read and a buffer.
 #[derive(Debug, Default)]
 pub(crate) struct TitlePages {
-    /// Whether each page asked about, by page number, is readable.
-    readable: HashMap<u64, bool>,
+    /// What each page asked about, by page number, was found to be.
+    pages: HashMap<u64, Page>,
+}
+
+/// One page of title memory as [`TitlePages`] found it.
+#[derive(Clone, Copy, Debug)]
+struct Page {
+    readable: bool,
+    /// In an upload home: the host's CPU reads there are uncached, so
+    /// slow, and counted (design §2.1).
+    home: bool,
 }
 
 impl TitlePages {
+    /// The page numbered `page`, asked of the run's GPU and the OS once.
+    fn page(&mut self, page: u64) -> Page {
+        *self.pages.entry(page).or_insert_with(|| {
+            let at = page * PAGE_BYTES;
+            let home = with_run(|r| r.gpu().is_some_and(|g| g.homed(at))).unwrap_or(false);
+            // A home is committed for its life: no query needed.
+            Page {
+                readable: home || title_readable(at, PAGE_BYTES),
+                home,
+            }
+        })
+    }
+
+    /// Counts, to the run's GPU, the bytes of the `len` read at `address`
+    /// that lie on home pages, all of them asked already.
+    fn count_home_reads(&self, address: u64, len: u64) {
+        let end = address + len;
+        let bytes: u64 = (address / PAGE_BYTES..end.div_ceil(PAGE_BYTES))
+            .filter(|p| self.pages.get(p).is_some_and(|p| p.home))
+            .map(|p| end.min((p + 1) * PAGE_BYTES) - address.max(p * PAGE_BYTES))
+            .sum();
+        if bytes != 0 {
+            with_run(|r| r.gpu().map(|g| g.read_home(bytes)));
+        }
+    }
+
     /// The `N` bytes of title memory at `address`, copied once out of
     /// place, when every page of them is readable; None, and nothing read,
     /// when one is not or `N` is 0. One copy: the title may write the
@@ -203,14 +238,11 @@ impl TitlePages {
     pub(crate) fn read<const N: usize>(&mut self, address: u64) -> Option<[u8; N]> {
         let last = address.checked_add(N.checked_sub(1)? as u64)? / PAGE_BYTES;
         for page in address / PAGE_BYTES..=last {
-            let readable = self
-                .readable
-                .entry(page)
-                .or_insert_with(|| title_readable(page * PAGE_BYTES, PAGE_BYTES));
-            if !*readable {
+            if !self.page(page).readable {
                 return None;
             }
         }
+        self.count_home_reads(address, N as u64);
         // SAFETY: every page of the bytes is committed and readable, found
         // so while this is kept (the shortcut above); a byte array has no
         // alignment, and a volatile read is not assumed to see memory no
@@ -229,11 +261,7 @@ impl TitlePages {
         let mut readable_end = address;
         while readable_end < end {
             let page = readable_end / PAGE_BYTES;
-            let readable = *self
-                .readable
-                .entry(page)
-                .or_insert_with(|| title_readable(page * PAGE_BYTES, PAGE_BYTES));
-            if !readable {
+            if !self.page(page).readable {
                 break;
             }
             readable_end = (page + 1).saturating_mul(PAGE_BYTES).min(end);
@@ -243,6 +271,7 @@ impl TitlePages {
         if len == 0 {
             return None;
         }
+        self.count_home_reads(address, len);
         let at = address as *const u8;
         // SAFETY: every page of the `len` bytes is committed and readable,
         // found so while this is kept (`read`'s shortcut); each byte is read
@@ -2351,6 +2380,59 @@ pub(crate) mod tests {
         assert_eq!(pages.read::<4>(u64::MAX - 1), None, "past the top");
     }
 
+    /// Homes the pages from `at` up to `end` and adds up the reads told.
+    #[derive(Debug, Default)]
+    struct HomePages {
+        at: u64,
+        end: u64,
+        read: std::sync::atomic::AtomicU64,
+    }
+
+    impl anaconda_memory::GpuMemory for HomePages {
+        fn commit(&self, _: u64, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn homed(&self, address: u64) -> bool {
+            (self.at..self.end).contains(&address)
+        }
+
+        fn read_home(&self, bytes: u64) {
+            self.read
+                .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Only the bytes read on home pages are told to the run's GPU.
+    #[test]
+    fn title_page_reads_count_only_the_bytes_on_home_pages() {
+        use anaconda_measure::HatchTally;
+        use anaconda_native::{with_current, RunContext};
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+        const PAGE: usize = PAGE_BYTES as usize;
+        let held: Vec<u8> = vec![7; 3 * PAGE];
+        let first = (held.as_ptr() as usize).next_multiple_of(PAGE) as u64;
+        // The second page of the two is a home.
+        let gpu = Arc::new(HomePages {
+            at: first + PAGE_BYTES,
+            end: first + 2 * PAGE_BYTES,
+            ..Default::default()
+        });
+        let run = RunContext::new(0, Arc::new(HatchTally::new()), Some(gpu.clone()));
+        with_current(&run, || {
+            let mut pages = TitlePages::default();
+            assert_eq!(pages.read::<8>(first), Some([7; 8]));
+            assert_eq!(gpu.read.load(Ordering::Relaxed), 0, "not a home");
+            // 16 bytes before the home's page and 16 on it.
+            assert!(pages.read::<32>(first + PAGE_BYTES - 16).is_some());
+            assert_eq!(gpu.read.load(Ordering::Relaxed), 16);
+            let read = pages.read_prefix(first + PAGE_BYTES, 64, 32).unwrap();
+            assert_eq!(read.len(), 64);
+            assert_eq!(gpu.read.load(Ordering::Relaxed), 80);
+        });
+    }
+
     /// A read whose length crosses a page found unreadable is read up to
     /// that page, in whole units; one that starts there reads nothing.
     #[test]
@@ -2362,7 +2444,13 @@ pub(crate) mod tests {
         let first = (held.as_ptr() as usize).next_multiple_of(PAGE);
         let page = first as u64 / PAGE_BYTES;
         let mut pages = TitlePages::default();
-        pages.readable.insert(page + 1, false);
+        pages.pages.insert(
+            page + 1,
+            Page {
+                readable: false,
+                home: false,
+            },
+        );
         let from = |at: usize| held[at - held.as_ptr() as usize..].to_vec();
         // Ten units ending past the first page: the first page's last
         // three units, as a table near the end of its commit.

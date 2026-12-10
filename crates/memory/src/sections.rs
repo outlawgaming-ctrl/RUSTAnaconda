@@ -176,6 +176,14 @@ pub struct Sections<const N: usize> {
     untracked: AtomicU64,
     /// GPU-visible commits and their bytes, by [`Placed`].
     commits: [(AtomicU64, AtomicU64); 2],
+    /// Of the host-placed commits, those the title declared
+    /// `PAGE_WRITECOMBINE`, and their bytes: what a GPU upload heap can
+    /// home (docs/shader-draw-form.md §12.4 step 67.6).
+    host_write_combined: (AtomicU64, AtomicU64),
+    /// GPU-visible reserves at no address that commit nothing, and their
+    /// bytes: host-placed memory committed later in parts, which the first
+    /// slice of upload homes does not reach.
+    host_reserves_only: (AtomicU64, AtomicU64),
     /// Committed resources mapped at least once, by [`DIMENSIONS`].
     mapped: [AtomicU64; DIMENSIONS.len()],
 }
@@ -201,6 +209,8 @@ impl<const N: usize> Sections<N> {
             accesses: [ZERO; ACCESSES.len()],
             untracked: ZERO,
             commits: [(ZERO, ZERO), (ZERO, ZERO)],
+            host_write_combined: (ZERO, ZERO),
+            host_reserves_only: (ZERO, ZERO),
             mapped: [ZERO; DIMENSIONS.len()],
         }
     }
@@ -306,16 +316,24 @@ impl<const N: usize> Sections<N> {
     }
 
     /// Notes a GPU-visible commit of `len` bytes at `address`, placed as
-    /// `placed`: its sections enter the table as not used.
-    pub fn committed(&self, address: u64, len: u64, placed: Placed) {
-        let (count, bytes) = &self.commits[placed as usize];
-        count.fetch_add(1, Ordering::Relaxed);
-        bytes.fetch_add(len, Ordering::Relaxed);
+    /// `placed` and declared `PAGE_WRITECOMBINE` when `write_combined`: its
+    /// sections enter the table as not used.
+    pub fn committed(&self, address: u64, len: u64, placed: Placed, write_combined: bool) {
+        add(&self.commits[placed as usize], len);
+        if placed == Placed::ByHost && write_combined {
+            add(&self.host_write_combined, len);
+        }
         for section in self.each(address, len) {
             if self.slot(section).is_none() {
                 self.untracked.fetch_add(1, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Notes a GPU-visible reserve of `len` bytes at no address that
+    /// commits nothing.
+    pub fn reserved_by_host(&self, len: u64) {
+        add(&self.host_reserves_only, len);
     }
 
     /// Notes the first map of a committed resource of D3D12 dimension
@@ -337,9 +355,23 @@ impl<const N: usize> Sections<N> {
             accesses: self.accesses.each_ref().map(load),
             untracked: load(&self.untracked),
             commits: self.commits.each_ref().map(|(n, b)| (load(n), load(b))),
+            host_write_combined: (
+                load(&self.host_write_combined.0),
+                load(&self.host_write_combined.1),
+            ),
+            host_reserves_only: (
+                load(&self.host_reserves_only.0),
+                load(&self.host_reserves_only.1),
+            ),
             mapped: self.mapped.each_ref().map(load),
         }
     }
+}
+
+/// Counts one more of `len` bytes in `(count, bytes)`.
+fn add((count, bytes): &(AtomicU64, AtomicU64), len: u64) {
+    count.fetch_add(1, Ordering::Relaxed);
+    bytes.fetch_add(len, Ordering::Relaxed);
 }
 
 impl<const N: usize> Default for Sections<N> {
@@ -359,6 +391,8 @@ pub struct SectionsLine {
     accesses: [u64; ACCESSES.len()],
     untracked: u64,
     commits: [(u64, u64); 2],
+    host_write_combined: (u64, u64),
+    host_reserves_only: (u64, u64),
     mapped: [u64; DIMENSIONS.len()],
 }
 
@@ -420,7 +454,13 @@ impl fmt::Display for SectionsLine {
                 Placed::ByTitle => "title-placed",
             };
             write!(f, ", {who} commits {count} of {bytes:#x} bytes")?;
+            if *placed == Placed::ByHost {
+                let (count, bytes) = self.host_write_combined;
+                write!(f, " (write-combined {count} of {bytes:#x} bytes)")?;
+            }
         }
+        let (count, bytes) = self.host_reserves_only;
+        write!(f, ", host-placed reserves only {count} of {bytes:#x} bytes")?;
         write!(f, ", committed resources mapped")?;
         for (name, n) in DIMENSIONS.iter().zip(self.mapped) {
             write!(f, " {name} {n}")?;
@@ -453,7 +493,7 @@ mod tests {
     #[test]
     fn a_section_moves_class_once_per_new_kind_of_access() {
         let sections = Sections::<64>::new();
-        sections.committed(0, 2 * SECTION_BYTES, Placed::ByTitle);
+        sections.committed(0, 2 * SECTION_BYTES, Placed::ByTitle, false);
         let line = sections.line(None);
         assert_eq!(line.class(Class::NotUsed), 2);
         sections.access(MIB, 0, Access::GpuRead);
@@ -535,7 +575,7 @@ mod tests {
     #[test]
     fn a_full_table_counts_the_rest_as_untracked() {
         let sections = Sections::<2>::new();
-        sections.committed(0, 3 * SECTION_BYTES, Placed::ByHost);
+        sections.committed(0, 3 * SECTION_BYTES, Placed::ByHost, false);
         let line = sections.line(None);
         assert_eq!(line.class(Class::NotUsed), 2);
         assert_eq!(line.untracked, 1);
@@ -549,18 +589,22 @@ mod tests {
     #[test]
     fn the_line_names_classes_accesses_commits_and_maps() {
         let sections = Sections::<64>::new();
-        sections.committed(0, 0x1000, Placed::ByHost);
-        sections.committed(SECTION_BYTES, 0x2000, Placed::ByTitle);
+        sections.committed(0, 0x1000, Placed::ByHost, false);
+        sections.committed(4 * SECTION_BYTES, 0x3000, Placed::ByHost, true);
+        // Write-combined, but placed by the title: not a home's.
+        sections.committed(SECTION_BYTES, 0x2000, Placed::ByTitle, true);
+        sections.reserved_by_host(0x5000);
         sections.access(0, 0, Access::GpuRead);
         sections.first_map(1);
         sections.first_map(3);
         sections.first_map(9);
         assert_eq!(
             sections.line(Some(600)).to_string(),
-            "[measure] sections (CPU access seen at Map/Unmap only): frame 600, 2 sections of 2 MiB, not used 1, GPU-read only 1, \
+            "[measure] sections (CPU access seen at Map/Unmap only): frame 600, 3 sections of 2 MiB, not used 2, GPU-read only 1, \
              CPU-written 0, GPU-written CPU-read 0, GPU-written only 0, both written 0, \
              GPU reads 1, GPU writes 0, CPU writes 0, CPU reads of GPU-written 0, untracked 0, \
-             host-placed commits 1 of 0x1000 bytes, title-placed commits 1 of 0x2000 bytes, \
+             host-placed commits 2 of 0x4000 bytes (write-combined 1 of 0x3000 bytes), \
+             title-placed commits 1 of 0x2000 bytes, host-placed reserves only 1 of 0x5000 bytes, \
              committed resources mapped other 1 buffers 1 1D 0 2D 1 3D 0"
         );
     }

@@ -18,6 +18,7 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, TryLockError};
 
+pub mod homes;
 pub mod list;
 pub mod sections;
 mod text;
@@ -90,9 +91,40 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
         free()
     }
 
-    /// The base and length of the committed region that holds `address`,
-    /// for the log; `None` when no commit holds it or this GPU tracks
-    /// none. Opens nothing.
+    /// Card memory of at least `len` bytes that the CPU writes at the
+    /// address returned, zeroed and committed for its life, homed in a GPU
+    /// upload heap (docs/shader-draw-form.md §12.4 step 67.6); why not; or
+    /// `None` when this GPU homes nothing.
+    fn allocate(&self, len: u64) -> Option<Result<u64, homes::HomeKept>> {
+        let _ = len;
+        None
+    }
+
+    /// Whether this GPU homes title memory at all: a commit of the shape a
+    /// home takes that the title did not declare write-combined is then
+    /// counted as kept in system RAM.
+    fn homes_memory(&self) -> bool {
+        false
+    }
+
+    /// Counts the host's CPU read of `bytes` it found
+    /// [`homed`](GpuMemory::homed): uncached, so slow (design §2.1).
+    fn read_home(&self, bytes: u64) {
+        let _ = bytes;
+    }
+
+    /// Whether `address` lies in memory [`allocate`](GpuMemory::allocate)
+    /// gave and the title has not released.
+    fn homed(&self, address: u64) -> bool {
+        let _ = address;
+        false
+    }
+
+    /// The base and length of the allocation that holds `address`: for a
+    /// home ([`homed`](GpuMemory::homed)) the title's address and bytes,
+    /// which the title's own frees and lengths rely on; otherwise the
+    /// committed region's. `None` when no commit holds it or this GPU
+    /// tracks none. Opens nothing.
     fn region(&self, address: u64) -> Option<(u64, u64)> {
         let _ = address;
         None
@@ -281,6 +313,9 @@ pub struct HostCounters {
     /// (docs/shader-draw-form.md §12.4 step 67.5); `None` when twins are
     /// off.
     pub twins: Option<twins::TwinsSeen>,
+    /// The upload homes of title memory (docs/shader-draw-form.md §12.4
+    /// step 67.6); `None` when homes are off.
+    pub homes: Option<homes::HomesSeen>,
 }
 
 /// How long a stage of the shader compile work took in a run: how many
@@ -1071,6 +1106,7 @@ mod tests {
                 aside: 7,
             }),
             twins: None,
+            homes: None,
         };
         assert_eq!(
             counters.to_string(),
