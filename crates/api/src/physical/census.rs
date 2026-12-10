@@ -27,6 +27,7 @@ use anaconda_measure::memory::size_text;
 use anaconda_measure::Hatch;
 use anaconda_memory::touch::{Alias, Census, Rollup, ViewSample, COLD_AFTER, POOL_PAGE_BYTES};
 use anaconda_native::with_run;
+use anaconda_watch::Trim;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, TryLockError};
 use std::time::Instant;
@@ -112,17 +113,6 @@ struct Found {
     available: Option<(u64, u64)>,
 }
 
-/// What a trim did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Trim {
-    /// The pages were not locked: they left the working set.
-    Trimmed,
-    /// The pages were locked: the call unlocked them, and trimmed nothing.
-    Unlocked,
-    /// The OS refused the call.
-    Refused,
-}
-
 /// What [`sample`] found: the roll-up, the views refused and unlocked.
 struct Sampled {
     rollup: Rollup,
@@ -202,9 +192,28 @@ fn count_hatches(found: Option<&Found>) {
 
 /// The `[measure] pool touch` line for the memory line, with the
 /// process's private commit from `private_commit` when the system reports
-/// it; `None`, asking nothing, while the census is off.
-pub fn pool_touch_line(private_commit: impl FnOnce() -> Option<u64>) -> Option<String> {
-    on().then(|| {
+/// it; `None`, asking nothing, while the census is off. While `pool_on`
+/// (`ANACONDA_POOL_VRAM`, step 67.12) nothing is sampled: the census's
+/// trims would read to the pool's trim as pages coming back. Counted
+/// `Hatch::PoolCensusSkipped`.
+pub fn pool_touch_line(
+    pool_on: bool,
+    private_commit: impl FnOnce() -> Option<u64>,
+) -> Option<String> {
+    touch_line(on(), pool_on, private_commit)
+}
+
+/// [`pool_touch_line`] with the census `census_on`.
+fn touch_line(
+    census_on: bool,
+    pool_on: bool,
+    private_commit: impl FnOnce() -> Option<u64>,
+) -> Option<String> {
+    census_on.then(|| {
+        if pool_on {
+            count_hatches(None);
+            return SKIPPED_FOR_POOL.to_string();
+        }
         let start = Instant::now();
         let found = census();
         count_hatches(found.as_ref());
@@ -213,6 +222,10 @@ pub fn pool_touch_line(private_commit: impl FnOnce() -> Option<u64>) -> Option<S
         line(found, title, private, start.elapsed().as_millis())
     })
 }
+
+/// The line while the pool is kept in card memory.
+const SKIPPED_FOR_POOL: &str =
+    "[measure] pool touch: skipped while ANACONDA_POOL_VRAM is on, whose own trim it would upset";
 
 /// Bytes by kind of view, in [`Alias::ALL`] order.
 fn by_kind(bytes: [u64; 3]) -> String {
@@ -285,63 +298,14 @@ fn line(
 
 #[cfg(windows)]
 mod os {
-    use super::Trim;
     use anaconda_memory::touch::{FRAME_BYTES, POOL_PAGE_BYTES};
-    use anaconda_watch::{query_working_set, WorkingSetPage};
-    use std::ffi::c_void;
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_LOCKED};
-    use windows_sys::Win32::System::Memory::VirtualUnlock;
+    pub(super) use anaconda_watch::guard::{present, trim};
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetPerformanceInfo, PERFORMANCE_INFORMATION,
     };
 
-    /// The most records one working-set query asks about.
-    const QUERY_PAGES: usize = 4096;
-    /// 4 KiB pages in a pool page.
-    const FRAMES: u64 = POOL_PAGE_BYTES / FRAME_BYTES;
-
-    /// One mask of present 4 KiB pages per 64 KiB page of the `len` bytes
-    /// at `at`, in batches through `buffer`; `None` when a query was
-    /// refused.
-    pub(super) fn present(at: u64, len: u64, buffer: &mut Vec<WorkingSetPage>) -> Option<Vec<u16>> {
-        debug_assert_eq!(len % POOL_PAGE_BYTES, 0, "a view is whole pool pages");
-        let frames = len / FRAME_BYTES;
-        let mut masks = vec![0u16; (len / POOL_PAGE_BYTES) as usize];
-        let mut first = 0;
-        while first < frames {
-            let n = (frames - first).min(QUERY_PAGES as u64);
-            buffer.clear();
-            buffer.extend((first..first + n).map(|f| WorkingSetPage::at(at + f * FRAME_BYTES)));
-            if !query_working_set(buffer) {
-                return None;
-            }
-            for (f, page) in (first..).zip(buffer.iter()) {
-                if page.present() {
-                    masks[(f / FRAMES) as usize] |= 1 << (f % FRAMES);
-                }
-            }
-            first += n;
-        }
-        Some(masks)
-    }
-
-    /// Takes the `len` bytes at `at` out of the working set, contents kept
-    /// (the OS answers `ERROR_NOT_LOCKED` when it did); a success means
-    /// the pages were locked and are now unlocked, not trimmed.
-    pub(super) fn trim(at: u64, len: u64) -> Trim {
-        // SAFETY: an address range only; nothing is read or written, and an
-        // address no longer mapped is refused.
-        let unlocked = unsafe { VirtualUnlock(at as *const c_void, len as usize) };
-        if unlocked != 0 {
-            return Trim::Unlocked;
-        }
-        // SAFETY: reads this thread's last error.
-        if unsafe { GetLastError() } == ERROR_NOT_LOCKED {
-            Trim::Trimmed
-        } else {
-            Trim::Refused
-        }
-    }
+    // The guard's masks are one bit per frame, one mask per pool page.
+    const _: () = assert!(POOL_PAGE_BYTES / FRAME_BYTES == u16::BITS as u64);
 
     /// The system's available RAM (free, zeroed and standby pages), or
     /// `None` when the OS does not say.
@@ -363,8 +327,8 @@ mod os {
         Some(vec![0; (len / super::PAGE) as usize])
     }
 
-    pub(super) fn trim(_: u64, _: u64) -> super::Trim {
-        super::Trim::Trimmed
+    pub(super) fn trim(_: u64, _: u64) -> anaconda_watch::Trim {
+        anaconda_watch::Trim::Trimmed
     }
 
     pub(super) fn available() -> Option<u64> {
@@ -483,6 +447,18 @@ mod tests {
             text,
             "[measure] pool touch: in 5 ms, sample 2 of 4 views (1 refused, 1 unlocked), pages live 256 KiB, touched 64 KiB (pool range 0 KiB, CPU slots 64 KiB, GPU ranges 0 KiB), host wrote 64 KiB, left by the trim 64 KiB, cold for 1/2/4/8 lines 192 KiB/0 KiB/0 KiB/0 KiB; frames present after trim, per view: pool range 0 KiB, CPU slots 0 KiB, GPU ranges 128 KiB; available RAM 2.0 MiB before the sample, 3.0 MiB after; title private commit busy"
         );
+    }
+
+    #[test]
+    fn the_census_samples_nothing_while_the_pool_is_in_vram() {
+        let mut asked = false;
+        let line = touch_line(true, true, || {
+            asked = true;
+            None
+        });
+        assert_eq!(line.as_deref(), Some(SKIPPED_FOR_POOL));
+        assert!(!asked, "nothing sampled");
+        assert_eq!(touch_line(false, true, || None), None, "census off");
     }
 
     #[test]

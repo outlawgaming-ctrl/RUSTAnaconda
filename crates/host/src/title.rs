@@ -283,13 +283,26 @@ fn title_gpu(
     let twins = options.vram_twins && vram_twins(&gpu);
     let device = gpu.device().clone();
     let heaps = TitleHeaps::with_opening(device, options.title_memory);
-    let heaps = match options.upload_homes.then(|| upload_homes(&gpu)).flatten() {
+    // One probe serves the homes and the pool's later stages.
+    let upload_heaps = (options.upload_homes || options.pool_vram)
+        .then(|| upload_homes(&gpu))
+        .flatten();
+    let heaps = match upload_heaps.filter(|_| options.upload_homes) {
         Some(available) => heaps.with_upload_homes(available, Some(adapter.clone())),
         None => heaps,
     };
+    if options.pool_vram {
+        eprintln!("[graphics] {}", pool_vram_line(upload_heaps));
+    }
+    // The pool last of the card's holders: it shares their one cap.
     let heaps = heaps
         .with_vram_twins(twins)
         .with_twin_cap(options.vram_cap_bytes)
+        .with_pool_vram(
+            options.pool_vram,
+            upload_heaps == Some(true),
+            Some(adapter.clone()),
+        )
         .with_unknown_stales_arguments(options.unknown_stales_arguments)
         .with_release_waits_for_gpu(options.release_waits_for_gpu);
     let heaps = if options.draw_pipelines {
@@ -376,6 +389,26 @@ fn upload_homes(gpu: &anaconda_d3d12::GpuContext) -> Option<bool> {
     Some(found.is_ok())
 }
 
+/// What `ANACONDA_POOL_VRAM` does in this run (docs/shader-draw-form.md
+/// §12.4 steps 67.10, 67.11), given whether the device makes GPU upload
+/// heaps (`None` on an integrated adapter), which the chunk twins need.
+#[cfg(windows)]
+fn pool_vram_line(upload_heaps: Option<bool>) -> String {
+    match upload_heaps {
+        Some(true) => {
+            "pool in VRAM: chunks the GPU reads get twins in GPU upload heaps, watched by \
+             page protection"
+                .to_string()
+        }
+        Some(false) => "pool in VRAM: not used: the device makes no GPU upload heaps; \
+                        pool views are keyed and counted only"
+            .to_string(),
+        None => "pool in VRAM: not used: the adapter shares system memory; \
+                 pool views are keyed and counted only"
+            .to_string(),
+    }
+}
+
 fn outcome_text(outcome: &Outcome) -> String {
     match outcome {
         Outcome::Exited(code) => format!("the title exited with {code:#x}"),
@@ -458,12 +491,14 @@ fn ram_cap(
 /// pages they cover, each once however many views alias it: at most the
 /// commit of their sections, which is charged when a section is made.
 fn holds_ram(name: &str) -> bool {
-    const NOT_RAM: [&str; 5] = [
+    const NOT_RAM: [&str; 7] = [
         "private ",
         "shared ",
         "committed made",
         "VRAM ",
         "game memory in VRAM",
+        "pool in VRAM",
+        "pool trimmed from RAM",
     ];
     !NOT_RAM.iter().any(|prefix| name.starts_with(prefix))
 }
@@ -508,14 +543,22 @@ fn memory_text(
     let homes = host
         .and_then(|h| h.homes)
         .map_or(String::new(), |h| h.to_string());
+    // The pool's chunks follow, only while its views are keyed.
+    let pool = host
+        .and_then(|h| h.pool)
+        .map_or(String::new(), |p| p.to_string());
     // The pool touch census's line, only while it is on and only at a
     // frame's line: none at the end of a run or a stop (step 67.9).
+    // Refused while the pool is keyed: its trim would upset the pool's.
+    let pool_on = host.and_then(|h| h.pool).is_some();
     let touch = frame
         .and_then(|_| {
-            anaconda_api::pool_touch_line(|| host_resident_split().map(|s| s.private_commit))
+            anaconda_api::pool_touch_line(pool_on, || {
+                host_resident_split().map(|s| s.private_commit)
+            })
         })
         .map_or(String::new(), |line| format!("\n{line}"));
-    format!("{memory}\n{sections}{twins}{homes}{touch}")
+    format!("{memory}\n{sections}{twins}{homes}{pool}{touch}")
 }
 
 /// The `[measure] memory` line at `frame` (`None` at the end of a run):
@@ -608,12 +651,29 @@ fn memory_line(
                 }),
             ),
         ]);
-        if host.twins.is_some() || host.homes.is_some() {
+        // The pool's chunk twins, while the pool is keyed (step 67.11).
+        let pool = host.pool;
+        if host.twins.is_some() || host.homes.is_some() || pool.is_some() {
             // Title memory in card memory; a twin's region keeps its system
             // RAM copy too, a home's does not.
             let twins = host.twins.map_or(0, |t| t.twin_bytes);
             let homes = host.homes.map_or(0, |h| h.home_bytes);
-            holders.push(("game memory in VRAM", Holder::Bytes(twins + homes)));
+            let chunks = pool.map_or(0, |p| p.twin_bytes);
+            holders.push(("game memory in VRAM", Holder::Bytes(twins + homes + chunks)));
+        }
+        if let Some(pool) = pool {
+            // The RAM the trim gave back, each page once however many
+            // views alias it (step 67.12).
+            holders.extend([
+                (
+                    "pool in VRAM",
+                    Holder::Objects {
+                        count: pool.twin_chunks,
+                        bytes: pool.twin_bytes,
+                    },
+                ),
+                ("pool trimmed from RAM", Holder::Bytes(pool.trimmed_bytes)),
+            ]);
         }
         if let Some(twins) = host.twins {
             holders.push(("VRAM twins", Holder::Bytes(twins.twin_bytes)));
@@ -855,6 +915,37 @@ mod tests {
     }
 
     #[test]
+    fn the_pool_ends_the_sections_line_and_joins_the_memory_line_only_while_keyed() {
+        let off = memory_text(None, Some(HostCounters::default()), None);
+        assert!(!off.contains("pool"), "{off}");
+        let pool = anaconda_memory::pool::PoolSeen {
+            keyed: 3,
+            used_chunks: 1,
+            used_bytes: 2 << 20,
+            twin_chunks: 1,
+            twin_bytes: 2 << 20,
+            trimmed_bytes: 1 << 20,
+            ..Default::default()
+        };
+        let on = HostCounters {
+            pool: Some(pool),
+            ..HostCounters::default()
+        };
+        let text = memory_text(None, Some(on), None);
+        let lines: Vec<&str> = text.lines().collect();
+        // Its chunk twins join the memory line as card memory.
+        assert!(
+            lines[0].ends_with(
+                ", game memory in VRAM 2.0 MiB, pool in VRAM 1 kept in 2.0 MiB, \
+                 pool trimmed from RAM 1.0 MiB"
+            ),
+            "{text}"
+        );
+        assert!(lines[1].ends_with(&pool.to_string()), "{text}");
+        assert!(lines[1].contains(", pool views keyed 3 "), "{text}");
+    }
+
+    #[test]
     fn the_homes_end_the_sections_line_and_join_the_memory_line_only_when_on() {
         let off = memory_text(None, Some(HostCounters::default()), None);
         assert!(!off.contains("homes"), "{off}");
@@ -962,6 +1053,8 @@ mod tests {
             "committed made",
             "VRAM twins",
             "game memory in VRAM",
+            "pool in VRAM",
+            "pool trimmed from RAM",
         ] {
             assert!(!holds_ram(name), "{name}");
         }

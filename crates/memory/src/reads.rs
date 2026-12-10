@@ -27,6 +27,10 @@ pub const READS_MOST: usize = 1024;
 /// (`Hatch::TwinReadsCollapsed`).
 pub const ENDED_MOST: usize = 4096;
 
+/// The bytes of a title's `OVERLAPPED` (x64), which the kernel writes at
+/// a read's end.
+pub const OVERLAPPED_BYTES: u64 = 32;
+
 /// What [`PendingReads::issue`] did with a read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Issued {
@@ -234,6 +238,30 @@ impl PendingReads {
         Swept { all, spans }
     }
 
+    /// The spans of the reads in flight now, after the reads `done` says
+    /// ended are moved to the ended (still listed for the twins' next
+    /// sweep): what a kernel call may still write, so no page of them is
+    /// write-protected (docs/shader-draw-form.md §12.4 step 67.11), the
+    /// `OVERLAPPED` of each too, as the kernel writes its status there.
+    /// `None` once tracking has stopped. Takes nothing a sweep would list.
+    pub fn in_flight(&self, done: impl Fn(u64) -> Option<bool>) -> Option<Vec<Range<u64>>> {
+        let mut state = self.lock();
+        if state.off {
+            return None;
+        }
+        self.settle(&mut state, &done);
+        let overlapped = |r: &Read| {
+            (r.overlapped != 0).then(|| r.overlapped..r.overlapped.saturating_add(OVERLAPPED_BYTES))
+        };
+        Some(
+            state
+                .in_flight
+                .iter()
+                .flat_map(|r| std::iter::once(r.span.clone()).chain(overlapped(r)))
+                .collect(),
+        )
+    }
+
     /// The ended-list collapses since the last call, for
     /// `Hatch::TwinReadsCollapsed`.
     pub fn take_collapses(&self) -> u64 {
@@ -298,6 +326,31 @@ mod tests {
     use super::*;
 
     const PAGE: u64 = PAGE_BYTES;
+
+    #[test]
+    fn the_reads_in_flight_are_listed_without_taking_what_a_sweep_lists() {
+        let reads = PendingReads::new(Arc::default());
+        reads.watch_from_now();
+        let Issued::Tracked(a) = reads.issue(PAGE, 8, 0, |_| Some(false)) else {
+            panic!("tracked");
+        };
+        let Issued::Tracked(b) = reads.issue(4 * PAGE, 8, 0x40, |_| Some(false)) else {
+            panic!("tracked");
+        };
+        reads.returned(a, false);
+        reads.returned(b, true);
+        assert_eq!(
+            reads.in_flight(|_| Some(false)),
+            Some(vec![4 * PAGE..5 * PAGE, 0x40..0x40 + OVERLAPPED_BYTES]),
+            "its OVERLAPPED too"
+        );
+        // Ended now: no longer in flight, still swept once.
+        assert_eq!(reads.in_flight(|_| Some(true)), Some(vec![]));
+        assert_eq!(
+            reads.sweep(|_| Some(true)).spans,
+            [PAGE..2 * PAGE, 4 * PAGE..5 * PAGE]
+        );
+    }
     /// A synthetic buffer address.
     const AT: u64 = 0x10_0000;
     /// A synthetic `OVERLAPPED` address.

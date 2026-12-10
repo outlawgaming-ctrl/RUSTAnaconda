@@ -17,6 +17,7 @@
 //! unmap them, through `Table`.
 
 use anaconda_measure::memory::Holder;
+use anaconda_memory::pool::{self, PoolView};
 use anaconda_native::with_run;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -54,6 +55,8 @@ struct View {
 /// The base page protections (`PAGE_NOACCESS` to `PAGE_EXECUTE_WRITECOPY`)
 /// in a protection value: what a host view keeps of it.
 const BASE_PROTECTION: u32 = 0xff;
+/// `PAGE_READWRITE`: the base protection of a view the CPU may write.
+const READ_WRITE: u32 = 0x04;
 
 /// A physical-page range, the parts of its placeholder not mapped yet
 /// (each one placeholder; no two touch when the host joins them), and its
@@ -205,6 +208,15 @@ extern "win64" fn allocate(_attributes: u64, count: *mut u64, pages: *mut u64) -
         count: n,
         handle,
     });
+    with_run(|r| {
+        if let Some(gpu) = r.gpu() {
+            gpu.pool_section(pool::Section {
+                first,
+                pages: n,
+                handle,
+            });
+        }
+    });
     for i in 0..n {
         // SAFETY: the title's array of `*count` page numbers.
         unsafe { *pages.add(i as usize) = (first + i) * FRAMES_PER_PAGE };
@@ -287,10 +299,21 @@ fn view_run(
         return Err(why);
     }
     range.views.insert(at, View { len, page, host });
-    if super::xmem::gpu_visible(range.protection) {
-        with_run(|r| super::xmem::track(r, at, len));
-    }
+    let view = pool_view(at, View { len, page, host }, range.protection);
+    with_run(|r| super::xmem::track_view(r, view));
     Ok(host & BASE_PROTECTION != range.protection & BASE_PROTECTION)
+}
+
+/// `view`, mapped at `at` in a range of protection `range`, as the run's
+/// GPU memory is told of it (step 67.10).
+fn pool_view(at: u64, view: View, range: u32) -> PoolView {
+    PoolView {
+        at,
+        len: view.len,
+        page: view.page,
+        writable: view.host & BASE_PROTECTION == READ_WRITE,
+        gpu_visible: super::xmem::gpu_visible(range),
+    }
 }
 
 /// `XMemMapPhysicalPagesScatter(addresses, count, pages)`: maps page
@@ -356,9 +379,13 @@ pub(crate) fn write_pages(entries: *const u64, offset: u64, data: &[u8]) -> bool
             let bytes = &data[range.start as usize..range.end as usize];
             os::write(s.handle, (page - s.first) * PAGE, at, bytes)
         });
-        // Only a piece written counts (step 67.9).
-        if wrote && census::on() {
-            census::host_wrote(1);
+        if wrote {
+            // Only a piece written counts (step 67.9).
+            if census::on() {
+                census::host_wrote(1);
+            }
+            let len = range.end - range.start;
+            with_run(|r| r.gpu().map(|gpu| gpu.pool_written(page, at, len)));
         }
         wrote
     })
@@ -708,7 +735,7 @@ fn unmap_span_in(p: &mut Physical, at: u64, pages: u64) -> (Unmapped, Result<(),
 
 /// The host protection of a view the queue's page mappings make:
 /// `PAGE_READWRITE`, since a GPU heap opens only over readable pages.
-const QUEUE_VIEW_PROTECTION: u32 = 0x04;
+const QUEUE_VIEW_PROTECTION: u32 = READ_WRITE;
 
 /// The physical-page table, locked across one call of the queue's page
 /// mappings (docs/shader-draw-form.md §12.4 step 60b), so its checks and
@@ -1579,6 +1606,129 @@ mod tests {
         assert_eq!((all.views, made), (2, Ok(())));
         assert_eq!(table.map_pages(gpu, first - 1, 4), Ok(true));
         assert_eq!([1, 2, 3].map(|i| read(gpu + i * PAGE)), [11, 12, 13]);
+    }
+
+    #[test]
+    fn a_view_tells_its_page_and_whether_the_cpu_may_write_it() {
+        let view = |host| View {
+            len: 2 * PAGE,
+            page: 9,
+            host,
+        };
+        let told = pool_view(START, view(READ_WRITE), 0x404);
+        assert_eq!(
+            told,
+            PoolView {
+                at: START,
+                len: 2 * PAGE,
+                page: 9,
+                writable: true,
+                gpu_visible: false,
+            }
+        );
+        // Only the base protection decides: write-combined read-write is
+        // writable; read-only is not.
+        assert!(pool_view(START, view(0x404), 0x404).writable);
+        assert!(!pool_view(START, view(0x02), 0x404).writable);
+        assert!(pool_view(START, view(0x02), 0x2_2004).gpu_visible);
+    }
+
+    /// Keeps what the host tells the GPU of its physical pages.
+    #[cfg(windows)]
+    #[derive(Debug, Default)]
+    struct Told {
+        sections: Mutex<Vec<pool::Section>>,
+        views: Mutex<Vec<PoolView>>,
+        written: Mutex<Vec<(u64, u64, u64)>>,
+    }
+
+    #[cfg(windows)]
+    impl anaconda_memory::GpuMemory for Told {
+        fn commit(&self, _: u64, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn pool_section(&self, section: pool::Section) {
+            self.sections.lock().unwrap().push(section);
+        }
+
+        fn pool_view(&self, view: PoolView) -> Result<(), String> {
+            self.views.lock().unwrap().push(view);
+            Ok(())
+        }
+
+        fn pool_written(&self, page: u64, offset: u64, len: u64) {
+            self.written.lock().unwrap().push((page, offset, len));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_sections_views_and_host_writes_are_told_to_the_gpu() {
+        use anaconda_measure::HatchTally;
+        use anaconda_native::{with_current, RunContext};
+        use std::sync::Arc;
+        let told = Arc::new(Told::default());
+        let run = RunContext::new(0, Arc::new(HatchTally::new()), Some(told.clone()));
+        with_current(&run, || {
+            // A read-write pool range the GPU cannot see and a GPU-visible
+            // one (MEM_LARGE_PAGES | MEM_PHYSICAL | MEM_RESERVE).
+            let reserve = |protection| {
+                super::super::xmem::virtual_alloc_for_test(
+                    std::ptr::null_mut(),
+                    2 << 16,
+                    0x2040_2000,
+                    0x23,
+                    protection,
+                ) as u64
+            };
+            let (cpu, gpu) = (reserve(READ_WRITE), reserve(0x2_2004));
+            assert!(cpu != 0 && gpu != 0);
+            let mut n = 2;
+            let mut numbers = [0u64; 2];
+            assert_eq!(allocate(0x380, &mut n, numbers.as_mut_ptr()), 1);
+            let first = numbers[0] / FRAMES_PER_PAGE;
+            let section = *told.sections.lock().unwrap().last().unwrap();
+            assert_eq!((section.first, section.pages), (first, 2));
+            assert_eq!(
+                map(cpu as *mut c_void, 2, numbers.as_ptr()),
+                cpu as *mut c_void
+            );
+            let mut table = lock();
+            // Read-write over a read-write range: no access widened.
+            assert_eq!(table.map_pages(gpu, first, 2), Ok(false));
+            let view = |at, len, page, gpu_visible| PoolView {
+                at,
+                len,
+                page,
+                writable: true,
+                gpu_visible,
+            };
+            assert_eq!(
+                *told.views.lock().unwrap(),
+                [
+                    view(cpu, 2 * PAGE, first, false),
+                    view(gpu, 2 * PAGE, first, true)
+                ]
+            );
+            // The first page unmapped: the second, remade, is told again.
+            let (unmapped, remade) = table.unmap_span(gpu, 1);
+            assert_eq!((unmapped.remade, remade), (1, Ok(())));
+            drop(table);
+            assert_eq!(
+                told.views.lock().unwrap().last(),
+                Some(&view(gpu + PAGE, PAGE, first + 1, true))
+            );
+            // A host write tells each piece written, by page.
+            assert!(write_pages(numbers.as_ptr(), PAGE - 1, &[1, 2, 3]));
+            assert_eq!(
+                *told.written.lock().unwrap(),
+                [(first, PAGE - 1, 1), (first + 1, 0, 2)]
+            );
+            // A piece no allocation holds is not told.
+            assert!(!write_pages([0u64, 7].as_ptr(), 0, &[1]));
+            assert_eq!(told.written.lock().unwrap().len(), 2);
+        });
     }
 
     #[cfg(windows)]

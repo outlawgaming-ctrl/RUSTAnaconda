@@ -639,15 +639,17 @@ pub enum Hatch {
     /// 67.9) skipped work: the line was busy (a title thread held the
     /// physical-page table or the census), or the OS refused a view's
     /// working-set query or trim, so that view's pages are neither touched
-    /// nor cold that line. Counted once per busy line and per refused view.
-    /// Removed with the switch in step 67.12.
+    /// nor cold that line, or `ANACONDA_POOL_VRAM` is on, whose own trim
+    /// the census would upset (step 67.12). Counted once per busy or
+    /// refused line and per refused view. Removed with the switch in step
+    /// 67.13.
     PoolCensusSkipped,
     /// A pool touch census's `VirtualUnlock` of a view succeeded: the
     /// view's pages were locked (no host code locks any, so a driver did),
     /// and the call unlocked them instead of trimming them, forcing a
     /// change of their state. It is the direct sign that something pins
     /// pool pages. Counted once per view per line. Removed with the switch
-    /// in step 67.12.
+    /// in step 67.13.
     PoolCensusUnlocked,
     /// A host graphics pipeline state let go past `ANACONDA_PIPELINES_KEPT`
     /// was made again when a draw asked for it, on the replay thread, from
@@ -682,13 +684,55 @@ pub enum Hatch {
     /// Counted once per refused dispatch. Removed when a run shows none, or
     /// with the bound.
     ComputeCompileDeferred,
+    /// `ANACONDA_POOL_VRAM` is on and the pool cannot be kept in card
+    /// memory: the device makes no GPU upload heaps, the adapter is
+    /// integrated, heaps open at commit, or the write-fault handler did not
+    /// install (docs/shader-draw-form.md §12.4 step 67.11). Every pool view
+    /// keeps the per-view path in system RAM. Counted once per run.
+    /// Removed with the per-view path in design step 9.
+    PoolVramUnavailable,
+    /// A pool view the GPU used lies across two chunks, so each chunk it
+    /// touches keeps the per-view path in system RAM (§12.4 step 67.11).
+    /// Counted once per chunk. Removed when a run shows it at 0 or chunks
+    /// follow the views.
+    PoolChunkCrossed,
+    /// A GPU-visible pool view of pages whose allocation the GPU was never
+    /// told (no GPU at the allocation): kept on the per-view path (§12.4
+    /// step 67.11). Counted once per view. Expected 0.
+    PoolChunkNoSection,
+    /// A pool chunk's twin was dirty in 16 of the last 64 copy jobs: the
+    /// CPU writes it about every frame, so it leaves for the per-view path in system RAM
+    /// (§12.4 step 67.11). Counted once per chunk. Removed with
+    /// residency in design step 9.
+    PoolTwinHot,
+    /// The OS refused a page protection change over a pool chunk with a
+    /// twin: the chunk leaves for the per-view path (§12.4 step 67.11).
+    /// Counted once per chunk. Expected 0.
+    PoolProtectRefused,
+    /// A file read of the title's was refused with `ERROR_NOACCESS` while
+    /// the pool had twins, which a protected page left unpinned would
+    /// cause: every chunk leaves for the per-view path for the run (§12.4
+    /// step 67.11). Counted once per run. Expected 0.
+    PoolReadRefused,
+    /// The OS refused to trim pool pages of a twinned chunk from the
+    /// working set, or to say which are in it: those pages are not counted
+    /// trimmed and keep their RAM until a later sample
+    /// (docs/shader-draw-form.md §12.4 step 67.12). Counted once per
+    /// chunk per sample. Expected 0. Removed with residency in design
+    /// step 9.
+    PoolTrimRefused,
+    /// A trim of pool pages found pages someone had locked, and unlocked
+    /// them: no host code locks any, so trimming stops for the run, with
+    /// one loud line (§12.4 step 67.12). Counted once per run. Expected 0.
+    /// Removed with residency in design step 9.
+    PoolTrimUnlocked,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 91] = [
+    pub const ALL: [Hatch; 99] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -780,6 +824,14 @@ impl Hatch {
         Hatch::CompiledCodeReread,
         Hatch::CompiledCodeSpillFailed,
         Hatch::ComputeCompileDeferred,
+        Hatch::PoolVramUnavailable,
+        Hatch::PoolChunkCrossed,
+        Hatch::PoolChunkNoSection,
+        Hatch::PoolTwinHot,
+        Hatch::PoolProtectRefused,
+        Hatch::PoolReadRefused,
+        Hatch::PoolTrimRefused,
+        Hatch::PoolTrimUnlocked,
     ];
 
     /// The hatch's position in [`Self::ALL`].

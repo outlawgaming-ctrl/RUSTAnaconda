@@ -131,6 +131,7 @@ mod tests {
             vram_twins: false,
             vram_cap_bytes: 0,
             upload_homes: false,
+            pool_vram: false,
         }
     }
 

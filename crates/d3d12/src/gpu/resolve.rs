@@ -105,7 +105,7 @@ use super::draw::{host_format, ComputeFacts, DrawPipelines};
 use super::replay::{
     self, Arguments, ComputeArguments, HeapRecordCounts, MeshArguments, MeshPass, Pipeline, Resolve,
 };
-use super::title_memory::{self, SharedHeld, Use};
+use super::title_memory::{self, Opened, SharedHeld, Use};
 use crate::compile_queue::Tier;
 use crate::refused_opens::{RefusedOpens, SKIPPED_TRIES};
 use crate::said::{
@@ -1053,11 +1053,23 @@ impl DrawResolver {
     /// write, or why not: no region holds it, it cannot be opened, it is
     /// placed without unordered access, or it is over 4 GiB.
     fn writable_region(&self, address: u64) -> Result<WritableRegion, RegionRefusal> {
-        let (buffer, base, len) = self
+        let opened = self
             .held
             .opened_at(&self.device, address, Use::Write)
             .map_err(RegionRefusal::NotOpened)?
             .ok_or(RegionRefusal::NotHeld(address))?;
+        // A dispatch binds the whole buffer from its byte 0: a region that
+        // starts inside a buffer is refused, never written at a wrong place.
+        if opened.at != 0 {
+            return Err(RegionRefusal::NotOpened(format!(
+                "the region at {:#x} starts at byte {:#x} of its buffer, \
+                 and a dispatch writes from byte 0 only",
+                opened.base, opened.at
+            )));
+        }
+        let Opened {
+            buffer, base, len, ..
+        } = opened;
         run_sections().access(address, 0, Access::GpuWrite);
         let span = Span { base, bytes: len };
         // The held lock is let go before the caller logs through `inner`.
@@ -1091,17 +1103,14 @@ impl DrawResolver {
         let address = address?;
         let opened = self.held.opened_at(&self.device, address, Use::Read);
         match &opened {
-            Ok(Some((_, base, _))) if *base == first.base => return None,
-            Ok(Some((buffer, base, len))) => {
-                if let Some(dwords) = region_dwords(*len) {
+            Ok(Some(opened)) if opened.base == first.base => return None,
+            Ok(Some(opened)) => {
+                if let Some(dwords) = region_dwords(opened.len) {
                     run_sections().access(address, 0, Access::GpuRead);
-                    // SAFETY: a live buffer: this clone holds it, and no free
-                    // closes its heap while the execute holds the replay lock.
-                    let memory = unsafe { buffer.GetGPUVirtualAddress() };
                     return Some((
-                        memory,
+                        opened.gpu_address(opened.base),
                         Region {
-                            base: *base,
+                            base: opened.base,
                             dwords,
                         },
                     ));
@@ -1119,7 +1128,9 @@ impl DrawResolver {
             .first_time(Said::SecondRegion(description))
         {
             let why = match opened {
-                Ok(Some((_, base, len))) => format!("the region {base:#x}+{len:#x} is over 4 GiB"),
+                Ok(Some(Opened { base, len, .. })) => {
+                    format!("the region {base:#x}+{len:#x} is over 4 GiB")
+                }
                 Ok(None) => "no region holds it".to_string(),
                 Err(e) => e,
             };
@@ -1778,7 +1789,7 @@ impl Resolve for DrawResolver {
         // it keeps them (run 159: every indexed draw was refused for want
         // of this).
         let opened = self.held.opened_at(&self.device, buffer.address, Use::Read);
-        let (region, base, len) = match opened {
+        let opened = match opened {
             Ok(opened) => opened?,
             Err(e) => {
                 self.inner.lock().unwrap().log_once(e);
@@ -1786,12 +1797,9 @@ impl Resolve for DrawResolver {
             }
         };
         let end = buffer.address.checked_add(u64::from(buffer.size))?;
-        (end <= base + len).then_some(())?;
+        (end <= opened.base + opened.len).then_some(())?;
         run_sections().access(buffer.address, u64::from(buffer.size), Access::GpuRead);
-        // SAFETY: a live buffer: this clone holds it, and no free closes its
-        // heap while the execute holds the replay lock.
-        let at = unsafe { region.GetGPUVirtualAddress() };
-        Some(at + (buffer.address - base))
+        Some(opened.gpu_address(buffer.address))
     }
 
     fn state(&self, resource: u64) -> Option<u32> {
@@ -2647,7 +2655,7 @@ impl DrawResolver {
             None => (None, Region { base: 0, dwords: 0 }),
             Some(address) => {
                 let opened = self.held.opened_at(&self.device, address, Use::Read);
-                let (buffer, base, len) = match opened {
+                let opened = match opened {
                     Ok(Some(opened)) => opened,
                     Ok(None) => {
                         let from = || {
@@ -2666,6 +2674,7 @@ impl DrawResolver {
                         return Err(Unresolved::Memory);
                     }
                 };
+                let (base, len) = (opened.base, opened.len);
                 if let Some((buffer, _)) = &fetched {
                     if let Some(why) = region_refusal(view, buffer, base, len) {
                         let line = format!(
@@ -2693,10 +2702,7 @@ impl DrawResolver {
                     return Err(Unresolved::Memory);
                 };
                 run_sections().access(address, 0, Access::GpuRead);
-                // SAFETY: a live buffer: this clone holds it, and no free closes its
-                // heap while the execute holds the replay lock.
-                let memory = unsafe { buffer.GetGPUVirtualAddress() };
-                (Some(memory), Region { base, dwords })
+                (Some(opened.gpu_address(base)), Region { base, dwords })
             }
         };
         let table = table_address(launch, draw);

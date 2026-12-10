@@ -14,6 +14,8 @@ use std::io;
 use std::ops::Range;
 
 #[cfg(windows)]
+pub mod guard;
+#[cfg(windows)]
 mod os;
 #[cfg(windows)]
 pub use os::{overlapped_done, query_working_set, watched, WriteWatch};
@@ -54,6 +56,18 @@ impl WorkingSetPage {
     pub fn protection(&self) -> u32 {
         ((self.flags >> 4) & 0x7ff) as u32
     }
+}
+
+/// What a working-set trim ([`guard::trim`]) did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trim {
+    /// The pages were not locked: they left the working set, contents
+    /// kept.
+    Trimmed,
+    /// The pages were locked: the call unlocked them, and trimmed nothing.
+    Unlocked,
+    /// The OS refused the call.
+    Refused,
 }
 
 /// Bytes in a page, the unit writes are found in.
