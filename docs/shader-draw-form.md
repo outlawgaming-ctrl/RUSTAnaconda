@@ -6125,3 +6125,38 @@ compute, and drawn from what the waves exported.
     `DrawTextRebuilt`, `DrawTextLost` and `ComputeEntryRebuilt` and their
     cost; the objects kept by kind, to choose what to free next; pipeline
     create time no worse than before.
+67. Stages 67.0 and 67.1 built: what the device and the run say about
+    GPU-first memory (design §2.1, §2.5), measured before any home moves.
+    (67.0) At device creation one `[graphics] device memory` line: GPU
+    upload heaps (`D3D12_FEATURE_D3D12_OPTIONS16`, `GPUUploadHeapSupported`;
+    "not reported" when the runtime predates the query, the Agility SDK
+    question), whether resizable BAR appears on (inferred: a discrete card
+    reports upload heaps only with all of its memory CPU-visible; an
+    integrated GPU needs none; else unknown), the dedicated memory, and
+    the local and non-local budget and usage
+    (`IDXGIAdapter3::QueryVideoMemoryInfo`). The memory line of step 66
+    gains `VRAM budget` and `VRAM usage` (local). A WARP test, where the
+    device has upload heaps, maps a placed buffer in one, writes it on the
+    CPU and checks what the GPU copies out; then maps a reserved buffer's
+    tile onto the same heap and says what it reads, without failing on a
+    refusal. Without support it says so and passes.
+    (67.1) `anaconda_memory::sections`: per 2 MiB section, the kinds of
+    access the host sees, and the sections counted by class as they
+    change. GPU reads where the resolver opens a draw's memory, second
+    region or index buffer; GPU writes at a dispatch's writable region and
+    the title's value writes; CPU writes at an `Unmap` naming written
+    bytes; CPU reads at a `Map` naming read bytes over a section the GPU
+    wrote; GPU-visible commits host-placed or title-placed; committed
+    resources ever mapped, by dimension. A `[measure] sections` line
+    follows each memory line. Each count is a relaxed atomic at an
+    existing site; no home changes.
+    Not built: the title's plain loads and stores are not seen (the
+    plan's sampled page protection would add title-thread work), nor the
+    bytes in physical views and queue mappings.
+    Proof: compiled for Linux and for a Windows target; unit tested
+    headless (the device line and the BAR inference, the VRAM figures on
+    the memory line, the section classes, a full table, ranges across
+    sections, the line). The WARP test is compiled only. Not run on WARP,
+    on hardware or in the game; nothing measured.
+    What a run must show: the device line on the owner's machine; the
+    class table after load, to choose stage 67.2 onwards.
