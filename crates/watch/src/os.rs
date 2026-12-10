@@ -106,7 +106,22 @@ impl WriteWatch {
 
 // An expected list of dirty ranges often holds one range.
 #[allow(clippy::single_range_in_vec_init)]
+/// Fills each of `pages` from the working set of this process, one call
+/// for them all; `false` when the OS refuses the query, the records then
+/// unread. Touches none of the pages.
+pub fn query_working_set(pages: &mut [crate::WorkingSetPage]) -> bool {
+    use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let Ok(bytes) = u32::try_from(std::mem::size_of_val(pages)) else {
+        return false;
+    };
+    // SAFETY: `pages` is an array of the records the call fills, of `bytes`.
+    unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), pages.as_mut_ptr().cast(), bytes) != 0 }
+}
+
 #[cfg(test)]
+// The ranges taken are compared as a list of ranges, which one range is.
+#[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::*;
     use crate::REGION_SIZE;
@@ -215,5 +230,19 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn a_written_page_is_in_the_working_set_and_an_unwritten_one_is_not() {
+        let memory = Memory::new(REGION_SIZE, false);
+        let start = memory.address();
+        memory.write(0);
+        let mut pages = [
+            crate::WorkingSetPage::at(start),
+            crate::WorkingSetPage::at(start + REGION_SIZE - PAGE_SIZE),
+        ];
+        assert!(query_working_set(&mut pages));
+        assert!(pages[0].present());
+        assert!(!pages[1].present());
     }
 }

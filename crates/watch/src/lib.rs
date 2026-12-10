@@ -16,13 +16,45 @@ use std::ops::Range;
 #[cfg(windows)]
 mod os;
 #[cfg(windows)]
-pub use os::{watched, WriteWatch};
+pub use os::{query_working_set, watched, WriteWatch};
 
 /// `MEM_WRITE_WATCH`: the allocation type flag that makes the OS keep which
 /// pages of a reserve are written. It goes on the reserve, and the OS
 /// watches no other memory (a section view, a placeholder). Named here on
 /// every platform, so crates whose tests run anywhere share one name.
 pub const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+/// One page's record in a working-set query (`QueryWorkingSetEx`'s
+/// `PSAPI_WORKING_SET_EX_INFORMATION`): the address asked about, and the
+/// flags the OS fills in. Shared by every caller, so the record's layout and
+/// bits are written once.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkingSetPage {
+    at: usize,
+    flags: usize,
+}
+
+impl WorkingSetPage {
+    /// The record that asks about the page holding `address`.
+    pub fn at(address: u64) -> WorkingSetPage {
+        WorkingSetPage {
+            at: address as usize,
+            flags: 0,
+        }
+    }
+
+    /// Whether the page is in the working set (the record's Valid bit): it
+    /// is then committed and its protection is read.
+    pub fn present(&self) -> bool {
+        self.flags & 1 != 0
+    }
+
+    /// The page's protection, the 11 bits from bit 4 (Win32Protection).
+    pub fn protection(&self) -> u32 {
+        ((self.flags >> 4) & 0x7ff) as u32
+    }
+}
 
 /// Bytes in a page, the unit writes are found in.
 const PAGE_SIZE: u64 = 4 * 1024;
@@ -186,6 +218,16 @@ fn set_bits(mut word: u64) -> impl Iterator<Item = u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_working_set_record_reads_its_valid_bit_and_protection() {
+        let mut page = WorkingSetPage::at(0x1000);
+        assert!(!page.present());
+        // Valid, PAGE_READWRITE (0x04) in bits 4 to 14, shared bit above.
+        page.flags = 1 | (0x04 << 4) | (1 << 15);
+        assert!(page.present());
+        assert_eq!(page.protection(), 0x04);
+    }
 
     /// A watched range's start: page-aligned, not region-aligned.
     const START: u64 = 0x7_0000_3000;

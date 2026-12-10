@@ -339,15 +339,7 @@ pub(crate) const RESIDENT_PAGES_MAX: usize = 17;
 /// the execute thread, at a check per value write).
 #[cfg(windows)]
 fn resident_pages(address: u64, end: u64, ok: &impl Fn(u32) -> bool) -> Option<bool> {
-    use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    /// `PSAPI_WORKING_SET_EX_INFORMATION`: the address and its flags.
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Page {
-        at: usize,
-        flags: usize,
-    }
+    use anaconda_watch::{query_working_set, WorkingSetPage};
     let first = address / PAGE_BYTES;
     let last = end.checked_sub(1)? / PAGE_BYTES;
     let count = usize::try_from(last.checked_sub(first)? + 1).ok()?;
@@ -355,25 +347,20 @@ fn resident_pages(address: u64, end: u64, ok: &impl Fn(u32) -> bool) -> Option<b
         return None;
     }
     // On the stack: this runs for every view made and every title write.
-    let mut all_pages = [Page { at: 0, flags: 0 }; RESIDENT_PAGES_MAX];
+    let mut all_pages = [WorkingSetPage::default(); RESIDENT_PAGES_MAX];
     let pages = &mut all_pages[..count];
     for (page, number) in pages.iter_mut().zip(first..) {
-        page.at = (number * PAGE_BYTES) as usize;
+        *page = WorkingSetPage::at(number * PAGE_BYTES);
     }
-    let bytes = std::mem::size_of_val(pages) as u32;
-    // SAFETY: `pages` is an array of the records the call fills, of `bytes`.
-    let read =
-        unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), pages.as_mut_ptr().cast(), bytes) };
-    if read == 0 {
+    if !query_working_set(pages) {
         return None;
     }
     let mut all = true;
     for page in pages.iter() {
-        // Bit 0 is Valid; Win32Protection is the 11 bits from bit 4.
-        if page.flags & 1 == 0 {
+        if !page.present() {
             return None;
         }
-        all &= ok(((page.flags >> 4) & 0x7ff) as u32);
+        all &= ok(page.protection());
     }
     Some(all)
 }
