@@ -6155,7 +6155,7 @@ compute, and drawn from what the waves exported.
     `DrawTextRebuilt`, `DrawTextLost` and `ComputeEntryRebuilt` and their
     cost; the objects kept by kind, to choose what to free next; pipeline
     create time no worse than before.
-67. Stages 67.0, 67.0a, 67.1, 67.8, 67.9, 67.10 and 67.11 and 67.13 built, 67.3 begun,
+67. Stages 67.0, 67.0a, 67.1, 67.8, 67.9, 67.10 and 67.11, 67.13 and 67.14 built, 67.3 begun,
     the first slices of 67.5 and 67.6 built: what the device and the run
     say about GPU-first memory (design §2.1, §2.5), measured before any
     home moves, the gate and pure half of the queue's tile mappings,
@@ -7010,3 +7010,34 @@ compute, and drawn from what the waves exported.
     about 64 MiB at most, and a refused trim waits its quiet samples
     again. Known risk, not fixed: a title thread suspended inside the
     handler holds the watch's lock (no spin, rule 22).
+    (67.14) Card memory the CPU writes without GPU upload heaps, a
+    follow-up to 67.6 and 67.11, `ANACONDA_NVAPI_CPU_VIDMEM`
+    (`Kind::Compare`, default on, deleted in design step 9). Where the
+    title's device makes no GPU upload heaps, the vendor's driver library
+    (`nvapi64.dll` from the system folder, loaded at run time, release 465
+    on; ids and layouts from its MIT headers) makes upload-type heaps
+    asked to lie in CPU-visible video memory (`NvAPI_D3D12_CreateHeap2`
+    with the CPU-visible flag) and reports its free and total bytes
+    (`NvAPI_D3D12_QueryCpuVisibleVidmem`). The choice is made once by the
+    host (`CardMemory`: GPU upload heaps, the vendor's memory, or none and
+    why) and said in one `[graphics] card memory the CPU writes` line; one
+    function makes every such heap (`TitleMemory::upload`), so homes and
+    pool chunk twins both follow it. A buffer in an upload-type heap is
+    placed in `GENERIC_READ` without unordered access: the GPU reads it
+    and never writes it. Pool twins lose nothing (a GPU write already
+    takes a chunk off its twin); a dispatch into a home is refused through
+    the existing unordered-access refusal, said once per program, and the
+    run counts `Hatch::CardMemoryReadOnly` once. Each heap must also fit
+    the vendor's free bytes less the twins' 1 GiB reserve, asked under the
+    making lock before the heap is made, else it is spilled as before. The
+    homes' probe on this path skips the GPU's write of P2 and P3 and adds
+    P6: a 16 MiB heap must take at least half its size of the driver's
+    free bytes, the OS's local and non-local usage change printed beside.
+    No library, an older driver, a device of another vendor or none free
+    leaves no card memory the CPU writes, counted as before
+    (`UploadHomeNotAvailable`, `PoolVramUnavailable`). The tile probe of
+    67.3 keeps true GPU upload heaps only. Compiled and unit tested (the
+    Windows code compile-checked only); not run on a PC, not seen by a
+    person. Risks for the PC run: frames differ if the title's dispatches
+    write homes; the driver may not zero, align or commit the heap as P1,
+    P5 and P6 expect.
