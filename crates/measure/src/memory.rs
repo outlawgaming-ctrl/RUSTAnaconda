@@ -210,7 +210,9 @@ pub fn biggest(holders: &[(&'static str, Holder)], n: usize) -> Vec<(&'static st
     let mut sized: Vec<(&'static str, u64)> = holders
         .iter()
         .filter_map(|&(name, holder)| match holder {
-            Holder::Bytes(bytes) | Holder::Objects { bytes, .. } => Some((name, bytes)),
+            Holder::Bytes(bytes)
+            | Holder::Objects { bytes, .. }
+            | Holder::Views { covered: bytes, .. } => Some((name, bytes)),
             Holder::Count(_) | Holder::Busy => None,
         })
         .collect();
@@ -311,10 +313,56 @@ impl LiveBytes {
     }
 }
 
+/// Views of pages kept with no lock where they are mapped and unmapped,
+/// for a [`Holder::Views`] on the memory line: the views and their bytes,
+/// and the bytes of the distinct pages they cover, which the mapper counts
+/// (a page once however many views alias it).
+#[derive(Debug, Default)]
+pub struct PageViews {
+    views: LiveBytes,
+    covered: AtomicU64,
+}
+
+impl PageViews {
+    /// None mapped.
+    pub const fn new() -> PageViews {
+        PageViews {
+            views: LiveBytes::new(),
+            covered: AtomicU64::new(0),
+        }
+    }
+
+    /// One view of `bytes` mapped, which first covered `newly` bytes of
+    /// pages no other view did.
+    pub fn add(&self, bytes: u64, newly: u64) {
+        self.views.add(bytes);
+        self.covered.fetch_add(newly, Ordering::Relaxed);
+    }
+
+    /// One view of `bytes` unmapped, which [`add`](Self::add) counted,
+    /// leaving `dropped` bytes of pages no view covers now.
+    pub fn remove(&self, bytes: u64, dropped: u64) {
+        self.views.remove(bytes);
+        let before = self.covered.fetch_sub(dropped, Ordering::Relaxed);
+        debug_assert!(before >= dropped, "a page let go twice");
+    }
+
+    /// The views mapped now, the pages they cover and the bytes they map.
+    pub fn holder(&self) -> Holder {
+        Holder::Views {
+            count: self.views.count.load(Ordering::Relaxed),
+            covered: self.covered.load(Ordering::Relaxed),
+            mapped: self.views.bytes.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Views the host mapped of the title's physical-page sections into its
-/// ranges (`XMemMapPhysicalPages`). A global, as the title's calls carry
-/// no host state (coding rule 16), as the section counts do.
-pub static TITLE_PAGE_VIEWS: LiveBytes = LiveBytes::new();
+/// ranges (`XMemMapPhysicalPages`, and the queue's page mappings of step
+/// 60b, which map one pool page at many addresses). A global, as the
+/// title's calls carry no host state (coding rule 16), as the section
+/// counts do.
+pub static TITLE_PAGE_VIEWS: PageViews = PageViews::new();
 
 /// Heaps the host GPU opened over title commits
 /// (`OpenExistingHeapFromAddress`), global for the same reason.
@@ -337,6 +385,14 @@ pub enum Holder {
     Bytes(u64),
     /// Objects kept: how many, and their bytes.
     Objects { count: u64, bytes: u64 },
+    /// Views of pages: how many, the bytes of the distinct pages they
+    /// cover (an aliased page once) and the bytes they map (an aliased
+    /// page once per view).
+    Views {
+        count: u64,
+        covered: u64,
+        mapped: u64,
+    },
     /// A count of events, such as texts dropped for a bound.
     Count(u64),
     /// Behind a lock another thread held: the line never waits for one.
@@ -378,6 +434,16 @@ impl fmt::Display for MemoryLine {
                 Holder::Objects { count, bytes } => {
                     write!(f, ", {name} {count} kept in {}", size_text(*bytes))?
                 }
+                Holder::Views {
+                    count,
+                    covered,
+                    mapped,
+                } => write!(
+                    f,
+                    ", {name} {count} over {} of pool pages ({} mapped)",
+                    size_text(*covered),
+                    size_text(*mapped)
+                )?,
                 Holder::Count(count) => write!(f, ", {name} {count}")?,
                 Holder::Busy => write!(f, ", {name} busy")?,
             }
@@ -641,6 +707,45 @@ mod tests {
         );
         live.remove(8192);
         assert_eq!(live.holder(), Holder::Objects { count: 0, bytes: 0 });
+    }
+
+    #[test]
+    fn page_views_count_covered_pages_once() {
+        let views = PageViews::new();
+        // Two views of one page, then one of two pages sharing one of them.
+        views.add(4096, 4096);
+        views.add(4096, 0);
+        views.add(8192, 4096);
+        let held = views.holder();
+        assert_eq!(
+            held,
+            Holder::Views {
+                count: 3,
+                covered: 8192,
+                mapped: 16384
+            }
+        );
+        let line = MemoryLine {
+            holders: vec![("v", held)],
+            ..MemoryLine::default()
+        };
+        assert!(
+            line.to_string()
+                .ends_with(", v 3 over 8 KiB of pool pages (16 KiB mapped)"),
+            "{line}"
+        );
+        assert_eq!(biggest(&[("v", held)], 1), [("v", 8192)]);
+        views.remove(4096, 0);
+        views.remove(4096, 0);
+        views.remove(8192, 8192);
+        assert_eq!(
+            views.holder(),
+            Holder::Views {
+                count: 0,
+                covered: 0,
+                mapped: 0
+            }
+        );
     }
 
     /// The split, where the system gives it, lies inside the working set.

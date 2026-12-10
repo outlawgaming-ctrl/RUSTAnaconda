@@ -440,11 +440,10 @@ fn ram_cap(
 
 /// Whether the memory line's holder `name` keeps system RAM of the host's
 /// own: not the commit split it is ranked against, the GPU's committed
-/// resources, the card's memory, or the title's page views, which count
-/// an aliased page once per view.
+/// resources or the card's memory. The title's page views rank by the pool
+/// pages they cover, each once however many views alias it.
 fn holds_ram(name: &str) -> bool {
-    const NOT_RAM: [&str; 6] = [
-        "title page views",
+    const NOT_RAM: [&str; 5] = [
         "private ",
         "shared ",
         "committed ",
@@ -845,8 +844,8 @@ mod tests {
             .filter(|name| holds_ram(name))
             .collect();
         assert!(ram.contains(&"draw text"), "{ram:?}");
+        assert!(ram.contains(&"title page views"), "{ram:?}");
         for name in [
-            "title page views",
             "private commit",
             "shared resident",
             "committed resources",
