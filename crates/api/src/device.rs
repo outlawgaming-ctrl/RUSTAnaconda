@@ -50,6 +50,7 @@ use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
 use anaconda_memory::list::indirect::Writer;
 use anaconda_memory::list::table::{TargetCounts, WriteTargets};
+use anaconda_memory::sections::{run_sections, Access};
 use anaconda_native::{with_run, HostTable, RunContext};
 use anaconda_pipeline::root_signature::RootLayout;
 use anaconda_texture::format::texel;
@@ -655,6 +656,8 @@ struct Resource {
     /// resource over title memory does: `Hatch::ResourceKeptPastRelease`
     /// was counted for it.
     kept: AtomicBool,
+    /// The title has mapped it (step 67.1). Only ever set.
+    mapped: AtomicBool,
     /// A committed resource's host memory at `address`, freed with the
     /// record; `None` over title memory.
     memory: Option<std::alloc::Layout>,
@@ -703,6 +706,7 @@ impl Resource {
             mesh_arguments: AtomicBool::new(false),
             references: AtomicU32::new(1),
             kept: AtomicBool::new(false),
+            mapped: AtomicBool::new(false),
             memory,
         }
     }
@@ -940,6 +944,19 @@ impl Resource {
         }
     }
 
+    /// The bytes a null `Map` or `Unmap` range names: a committed
+    /// resource's footprint, a buffer's width, else none known (0).
+    fn mapped_bytes(&self) -> u64 {
+        self.memory
+            .map_or_else(|| self.width(), |memory| memory.size() as u64)
+    }
+
+    /// Its D3D12 dimension, as its description gives it (1 a buffer to 4
+    /// a 3D texture).
+    fn dimension(&self) -> u32 {
+        u32::from_le_bytes([self.desc[0], self.desc[1], self.desc[2], self.desc[3]])
+    }
+
     /// Its width in bytes, 0 when it is not a buffer.
     fn width(&self) -> u64 {
         let buffer = anaconda_memory::list::copy::Buffer {
@@ -1146,18 +1163,39 @@ fn committed(
     S_OK
 }
 
+/// The bytes a `Map` read range or `Unmap` written range names, as
+/// (offset, length) in a resource of `whole` bytes: all of it for a null
+/// range, none (`None`) for an empty one, as D3D12 reads them. The title's
+/// range is cut to the resource, and names nothing past its end; for a
+/// size not known (`whole` 0) it names only the byte at its start.
+fn range_named(range: *const c_void, whole: u64) -> Option<(u64, u64)> {
+    // SAFETY: the title's range, two pointer-sized offsets, when not null.
+    match unsafe { range.cast::<[u64; 2]>().as_ref() } {
+        None => Some((0, whole)),
+        Some(&[begin, end]) if whole == 0 => (end > begin).then_some((begin, 0)),
+        Some(&[begin, end]) => {
+            let end = end.min(whole);
+            (end > begin).then(|| (begin, end - begin))
+        }
+    }
+}
+
 /// A resource's `Map(subresource, range, data)`: its own address;
-/// `E_INVALIDARG` for no live resource.
-extern "win64" fn map(
-    this: *const Object,
-    _sub: u32,
-    _range: *const c_void,
-    data: *mut u64,
-) -> u32 {
+/// `E_INVALIDARG` for no live resource. The first map of a committed
+/// resource, and a read range over a section the GPU wrote, are counted
+/// for the `[measure] sections` line (step 67.1).
+extern "win64" fn map(this: *const Object, _sub: u32, range: *const c_void, data: *mut u64) -> u32 {
     let Some(resource) = live_resource(this as u64) else {
         stray_call("Map", this);
         return E_INVALIDARG;
     };
+    let sections = run_sections();
+    if resource.memory.is_some() && !resource.mapped.swap(true, Ordering::Relaxed) {
+        sections.first_map(resource.dimension());
+    }
+    if let Some((offset, bytes)) = range_named(range, resource.mapped_bytes()) {
+        sections.cpu_read(resource.address.saturating_add(offset), bytes);
+    }
     // SAFETY: the title's out-pointer, when not null.
     if let Some(data) = unsafe { data.as_mut() } {
         *data = resource.address;
@@ -1165,8 +1203,17 @@ extern "win64" fn map(
     S_OK
 }
 
-/// A resource's `Unmap(subresource, range)`: nothing to write back.
-extern "win64" fn unmap(_this: *const Object, _sub: u32, _range: *const c_void) {}
+/// A resource's `Unmap(subresource, range)`: nothing to write back. The
+/// bytes its written range names are the CPU writes the host sees, counted
+/// for the `[measure] sections` line (step 67.1).
+extern "win64" fn unmap(this: *const Object, _sub: u32, range: *const c_void) {
+    if let Some(resource) = live_resource(this as u64) {
+        if let Some((offset, bytes)) = range_named(range, resource.mapped_bytes()) {
+            let at = resource.address.saturating_add(offset);
+            run_sections().access(at, bytes, Access::CpuWrite);
+        }
+    }
+}
 
 /// A resource's `GetDesc()`, buffer after `this`: its description; the
 /// buffer left as it is for no live resource.
@@ -3187,6 +3234,76 @@ mod tests {
         assert_eq!(map(r, 0, null, std::ptr::null_mut()), S_OK);
         unmap(r, 0, null);
         assert_eq!(call(r.cast(), 12), E_NOTIMPL);
+    }
+
+    #[test]
+    fn a_map_range_names_all_for_null_and_nothing_when_empty() {
+        let whole = 0x1000;
+        assert_eq!(range_named(std::ptr::null(), whole), Some((0, whole)));
+        let part = [0x10u64, 0x30];
+        assert_eq!(range_named(part.as_ptr().cast(), whole), Some((0x10, 0x20)));
+        for empty in [[0u64, 0], [0x30, 0x10]] {
+            assert_eq!(range_named(empty.as_ptr().cast(), whole), None);
+        }
+    }
+
+    #[test]
+    fn a_map_range_is_cut_to_the_resource() {
+        let whole = 0x1000;
+        let over = [0x10u64, u64::MAX];
+        assert_eq!(
+            range_named(over.as_ptr().cast(), whole),
+            Some((0x10, 0xff0))
+        );
+        let past = [0x2000u64, 0x3000];
+        assert_eq!(range_named(past.as_ptr().cast(), whole), None);
+        // A size not known names the range's first byte only.
+        assert_eq!(range_named(over.as_ptr().cast(), 0), Some((0x10, 0)));
+        assert_eq!(range_named(past.as_ptr().cast(), 0), Some((0x2000, 0)));
+    }
+
+    #[test]
+    fn an_unmap_naming_more_than_the_resource_returns() {
+        let r = committed_texture();
+        let untracked = || run_sections().line(None).untracked();
+        let before = untracked();
+        // Walked section by section uncut, this would not end.
+        let written = [0u64, u64::MAX];
+        unmap(r, 0, written.as_ptr().cast());
+        // Other tests add untracked sections too, but none near 2^43.
+        assert!(untracked() - before < 1 << 20);
+    }
+
+    #[test]
+    fn a_map_counts_the_first_map_by_dimension_and_reads_of_gpu_written() {
+        let r = committed_texture();
+        let line = || run_sections().line(None);
+        let reads = || line().accesses(anaconda_memory::sections::Access::CpuReadOfGpuWritten);
+        let textures_2d = || line().mapped(3);
+        let address = view::host_resource(r as u64).unwrap().address;
+        run_sections().access(address, 0, anaconda_memory::sections::Access::GpuWrite);
+        let (maps, read) = (textures_2d(), reads());
+        let mut data = 0u64;
+        assert_eq!(map(r, 0, std::ptr::null(), &mut data), S_OK);
+        assert_eq!(data, address);
+        // Other tests map too, so only a rise is certain.
+        assert!(textures_2d() > maps);
+        assert!(reads() > read);
+    }
+
+    #[test]
+    fn an_unmap_naming_written_bytes_counts_a_cpu_write() {
+        let r = committed_texture();
+        let writes = || {
+            run_sections()
+                .line(None)
+                .accesses(anaconda_memory::sections::Access::CpuWrite)
+        };
+        let before = writes();
+        let written = [0u64, 0x10];
+        unmap(r, 0, written.as_ptr().cast());
+        // Other tests unmap too, so only a rise is certain.
+        assert!(writes() > before);
     }
 
     /// The bytes of [`texture_256`]'s footprint.

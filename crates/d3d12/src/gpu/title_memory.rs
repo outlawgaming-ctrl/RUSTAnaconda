@@ -25,6 +25,7 @@ use anaconda_memory::list::indirect::WrittenCounts;
 use anaconda_memory::list::replay::{refuse_all, Executed, Frame};
 use anaconda_memory::list::resolve::StopsRead;
 use anaconda_memory::list::Recording;
+use anaconda_memory::sections::{run_sections, Access};
 use anaconda_memory::{
     if_free, AddressMap, CompileCounts, Descriptions, DrawPipeline, Freed, GpuMemory, GpuWaits,
     HostCounters, KeyBytes, PipelineCounts, Placement, ReleaseCounts, ReleaseQueue, Released,
@@ -907,6 +908,10 @@ impl GpuMemory for TitleHeaps {
     }
 
     fn after_work(&self, writes: Vec<(u64, u64)>, action: Box<dyn FnOnce() + Send>) {
+        // The title's value writes are the console GPU's (step 67.1).
+        for &(address, bytes) in &writes {
+            run_sections().access(address, bytes, Access::GpuWrite);
+        }
         match &self.after_work {
             Some(after_work) => after_work.push(writes, action),
             None => action(),

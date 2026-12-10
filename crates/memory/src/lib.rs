@@ -19,6 +19,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, TryLockError};
 
 pub mod list;
+pub mod sections;
 mod text;
 
 pub use text::{shader_text_bytes, text_counts, Rebuild, ShaderText, TextCounts, TextId};

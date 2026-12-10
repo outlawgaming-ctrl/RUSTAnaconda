@@ -189,6 +189,41 @@ impl fmt::Display for MemoryLine {
     }
 }
 
+/// One memory segment group of an adapter: what the OS lets the process
+/// use of it, and what the process uses now (`DXGI_QUERY_VIDEO_MEMORY_INFO`,
+/// design §2.5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Segment {
+    /// Bytes the OS lets the process use before it demotes memory.
+    pub budget: u64,
+    /// Bytes the process uses now.
+    pub usage: u64,
+}
+
+/// An adapter's memory as the OS reports it: `local` is card memory (VRAM,
+/// all of a UMA adapter's), `non_local` system memory the card reaches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VideoMemory {
+    /// Card memory.
+    pub local: Segment,
+    /// System memory the card reaches.
+    pub non_local: Segment,
+}
+
+impl fmt::Display for VideoMemory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let VideoMemory { local, non_local } = self;
+        write!(
+            f,
+            "local budget {}, usage {}; non-local budget {}, usage {}",
+            size_text(local.budget),
+            size_text(local.usage),
+            size_text(non_local.budget),
+            size_text(non_local.usage)
+        )
+    }
+}
+
 /// Whether frame `frame` gets a memory line when one is taken every
 /// `every` frames; never when `every` is 0.
 pub fn due(frame: u64, every: u64) -> bool {
@@ -284,6 +319,24 @@ mod tests {
         assert_eq!(
             line.to_string(),
             "[measure] memory: end, host ? resident, Rust heap 1 KiB"
+        );
+    }
+
+    #[test]
+    fn video_memory_names_both_segment_groups() {
+        let video = VideoMemory {
+            local: Segment {
+                budget: 3 * BYTES_PER_MIB,
+                usage: BYTES_PER_MIB / 2,
+            },
+            non_local: Segment {
+                budget: 2 * BYTES_PER_MIB,
+                usage: 0,
+            },
+        };
+        assert_eq!(
+            video.to_string(),
+            "local budget 3.0 MiB, usage 512 KiB; non-local budget 2.0 MiB, usage 0 KiB"
         );
     }
 

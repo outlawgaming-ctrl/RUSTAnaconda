@@ -3,10 +3,13 @@
 //! one.
 
 use super::queue::Queue;
+use crate::device_memory::{DeviceMemory, UploadHeaps};
 use crate::removal::{
     breadcrumb_lines, cut_walk_line, page_fault_lines, Allocation, Breadcrumbs, Removal,
     BREADCRUMB_RING, DRED_NODES_WALKED,
 };
+use anaconda_measure::memory::{Segment, VideoMemory};
+use std::ffi::c_void;
 use std::sync::{Arc, Mutex, PoisonError};
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::LUID;
@@ -29,12 +32,16 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_DRED_ALLOCATION_TYPE_COMMAND_SIGNATURE, D3D12_DRED_ALLOCATION_TYPE_DESCRIPTOR_HEAP,
     D3D12_DRED_ALLOCATION_TYPE_FENCE, D3D12_DRED_ALLOCATION_TYPE_HEAP,
     D3D12_DRED_ALLOCATION_TYPE_PIPELINE_STATE, D3D12_DRED_ALLOCATION_TYPE_QUERY_HEAP,
-    D3D12_DRED_ALLOCATION_TYPE_RESOURCE, D3D12_DRED_ENABLEMENT_FORCED_ON,
+    D3D12_DRED_ALLOCATION_TYPE_RESOURCE, D3D12_DRED_ENABLEMENT_FORCED_ON, D3D12_FEATURE,
+    D3D12_FEATURE_ARCHITECTURE, D3D12_FEATURE_D3D12_OPTIONS16, D3D12_FEATURE_DATA_ARCHITECTURE,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS16,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory2, IDXGIAdapter1, IDXGIFactory4, IDXGIFactory6, DXGI_ADAPTER_FLAG_SOFTWARE,
-    DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS, DXGI_ERROR_NOT_FOUND,
-    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+    CreateDXGIFactory2, IDXGIAdapter1, IDXGIAdapter3, IDXGIFactory4, IDXGIFactory6,
+    DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS,
+    DXGI_ERROR_NOT_FOUND, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_MEMORY_SEGMENT_GROUP,
+    DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+    DXGI_QUERY_VIDEO_MEMORY_INFO,
 };
 
 /// The feature level the device is made at: the lowest D3D12 has, since the
@@ -65,6 +72,8 @@ pub struct Adapter {
     /// Finds the same adapter again from a new factory.
     luid: LUID,
     name: String,
+    /// Its dedicated memory, as DXGI describes it.
+    dedicated: u64,
     kind: AdapterKind,
     /// The debug layer and DRED are on (turned on before any device).
     debug: bool,
@@ -114,6 +123,7 @@ impl Adapter {
             adapter,
             luid: desc.AdapterLuid,
             name: String::from_utf16_lossy(&desc.Description[..len]),
+            dedicated: desc.DedicatedVideoMemory as u64,
             kind,
             debug,
         })
@@ -150,6 +160,68 @@ impl Adapter {
     /// The DXGI factory it came from (swapchains are made with it).
     pub fn factory(&self) -> &IDXGIFactory4 {
         &self.factory
+    }
+
+    /// The OS's budget for the process on this adapter and what it uses
+    /// now (design §2.5): one cheap call per segment group, never a wait.
+    /// `None` when DXGI cannot say (no `IDXGIAdapter3`, or a stale
+    /// adapter after a removal).
+    pub fn video_memory(&self) -> Option<VideoMemory> {
+        let adapter = self.adapter.cast::<IDXGIAdapter3>().ok()?;
+        let segment = |group: DXGI_MEMORY_SEGMENT_GROUP| {
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            // SAFETY: the adapter is live; `info` outlives the call. Node 0:
+            // the host makes its devices on one node.
+            unsafe { adapter.QueryVideoMemoryInfo(0, group, &mut info) }.ok()?;
+            Some(Segment {
+                budget: info.Budget,
+                usage: info.CurrentUsage,
+            })
+        };
+        Some(VideoMemory {
+            local: segment(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?,
+            non_local: segment(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)?,
+        })
+    }
+}
+
+/// Fills `data`, the structure of `feature`, from `device`; whether the
+/// runtime answered (an older one does not know newer features).
+///
+/// # Safety
+/// `T` is the structure D3D12 defines for `feature`.
+unsafe fn feature<T>(device: &ID3D12Device, feature: D3D12_FEATURE, data: &mut T) -> bool {
+    // `data` is `T`, outlives the call, and is the feature's structure
+    // (the caller's promise).
+    device
+        .CheckFeatureSupport(
+            feature,
+            std::ptr::from_mut(data).cast::<c_void>(),
+            std::mem::size_of::<T>() as u32,
+        )
+        .is_ok()
+}
+
+/// What `device` on `adapter` says about its memory (step 67.0): GPU
+/// upload heaps, whether it is UMA, and the budget.
+fn device_memory(device: &ID3D12Device, adapter: &Adapter) -> DeviceMemory {
+    let mut options16 = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+    // SAFETY: the structure of D3D12_FEATURE_D3D12_OPTIONS16.
+    let upload_heaps =
+        match unsafe { feature(device, D3D12_FEATURE_D3D12_OPTIONS16, &mut options16) } {
+            false => UploadHeaps::NotReported,
+            true if options16.GPUUploadHeapSupported.as_bool() => UploadHeaps::Supported,
+            true => UploadHeaps::NotSupported,
+        };
+    let mut architecture = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+    // SAFETY: the structure of D3D12_FEATURE_ARCHITECTURE; node 0.
+    let integrated = unsafe { feature(device, D3D12_FEATURE_ARCHITECTURE, &mut architecture) }
+        .then(|| architecture.UMA.as_bool());
+    DeviceMemory {
+        upload_heaps,
+        integrated,
+        dedicated: adapter.dedicated,
+        video: adapter.video_memory(),
     }
 }
 
@@ -463,6 +535,8 @@ pub struct GpuContext {
     device: ID3D12Device,
     queue: Queue,
     health: Arc<Health>,
+    /// The device makes GPU upload heaps (step 67.0).
+    upload_heaps: bool,
 }
 
 impl GpuContext {
@@ -474,6 +548,8 @@ impl GpuContext {
         unsafe { D3D12CreateDevice(&adapter.adapter, FEATURE_LEVEL, &mut device) }
             .map_err(|e| format!("cannot make a D3D12 device on {}: {e}", adapter.name))?;
         let device = device.ok_or("D3D12CreateDevice gave no device")?;
+        let memory = device_memory(&device, adapter);
+        eprintln!("{memory}");
         let health = Arc::new(Health::new(device.clone()));
         let queue = Queue::new(&device, health.clone())?;
         Ok(GpuContext {
@@ -481,6 +557,7 @@ impl GpuContext {
             device,
             queue,
             health,
+            upload_heaps: memory.upload_heaps == UploadHeaps::Supported,
         })
     }
 
@@ -530,6 +607,12 @@ impl GpuContext {
     /// Whether the debug layer is on.
     pub fn debug(&self) -> bool {
         self.adapter.debug
+    }
+
+    /// Whether the device makes GPU upload heaps: card memory the CPU
+    /// writes through a mapped pointer (design §2.1, step 67.0).
+    pub fn gpu_upload_heaps(&self) -> bool {
+        self.upload_heaps
     }
 }
 

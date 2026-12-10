@@ -19,8 +19,8 @@
 //! - [`attach`] hands the presenter to the window, or leaves frames on the
 //!   CPU presenter, counted as `PresentFallback`.
 //!
-//! Everything that can be decided without a GPU (switch parsing, the
-//! compile workers' queue order and which entries are urgent, the order
+//! Everything that can be decided without a GPU (switch parsing, the line
+//! a device says about its memory, the compile workers' queue order and which entries are urgent, the order
 //! work held for the GPU is let go, a slow open made with its lock let go,
 //! the commits a heap record's walk skips after a failed open,
 //! the resolve lines said once, which compiler an entry goes to and where
@@ -31,6 +31,7 @@
 
 pub mod compile_queue;
 pub mod completions;
+pub mod device_memory;
 pub mod fence_event;
 pub mod fence_ring;
 pub mod open_slot;

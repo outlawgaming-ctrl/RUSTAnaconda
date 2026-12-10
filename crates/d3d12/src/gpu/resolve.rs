@@ -144,6 +144,7 @@ use anaconda_memory::list::target::{
 use anaconda_memory::list::view::{BufferView, DESCRIPTOR_BYTES};
 use anaconda_memory::list::ViewHeap;
 use anaconda_memory::list::{IndexBuffer, PlanChanged};
+use anaconda_memory::sections::{run_sections, Access};
 use anaconda_memory::Descriptions;
 use anaconda_pipeline::launch::{SourceKind, SGPR_FILE};
 use anaconda_shader::{
@@ -1047,6 +1048,7 @@ impl DrawResolver {
             .opened_at(&self.device, address)
             .map_err(RegionRefusal::NotOpened)?
             .ok_or(RegionRefusal::NotHeld(address))?;
+        run_sections().access(address, 0, Access::GpuWrite);
         let span = Span { base, bytes: len };
         // The held lock is let go before the caller logs through `inner`.
         let held = self.held.lock().unwrap();
@@ -1082,6 +1084,7 @@ impl DrawResolver {
             Ok(Some((_, base, _))) if *base == first.base => return None,
             Ok(Some((buffer, base, len))) => {
                 if let Some(dwords) = region_dwords(*len) {
+                    run_sections().access(address, 0, Access::GpuRead);
                     // SAFETY: a live buffer: this clone holds it, and no free
                     // closes its heap while the execute holds the replay lock.
                     let memory = unsafe { buffer.GetGPUVirtualAddress() };
@@ -1759,6 +1762,7 @@ impl Resolve for DrawResolver {
         };
         let end = buffer.address.checked_add(u64::from(buffer.size))?;
         (end <= base + len).then_some(())?;
+        run_sections().access(buffer.address, u64::from(buffer.size), Access::GpuRead);
         // SAFETY: a live buffer: this clone holds it, and no free closes its
         // heap while the execute holds the replay lock.
         let at = unsafe { region.GetGPUVirtualAddress() };
@@ -2663,6 +2667,7 @@ impl DrawResolver {
                     self.inner.lock().unwrap().log_once(line);
                     return Err(Unresolved::Memory);
                 };
+                run_sections().access(address, 0, Access::GpuRead);
                 // SAFETY: a live buffer: this clone holds it, and no free closes its
                 // heap while the execute holds the replay lock.
                 let memory = unsafe { buffer.GetGPUVirtualAddress() };
