@@ -536,9 +536,36 @@ impl HeldTwins {
     }
 }
 
-/// A region opened for the GPU: the buffer over it, its title address and
-/// its bytes.
-pub(crate) type Opened = (ID3D12Resource, u64, u64);
+/// A region opened for the GPU: the buffer that holds it, where in that
+/// buffer it starts, its title address and its bytes.
+pub(crate) struct Opened {
+    pub(crate) buffer: ID3D12Resource,
+    /// The buffer byte that holds the title's byte at `base`: 0 for every
+    /// buffer made today (a heap over the region, or its twin), kept so a
+    /// buffer that holds more than one region can answer for each (design
+    /// §2.1, docs/shader-draw-form.md §12.4 step 67.10).
+    pub(crate) at: u64,
+    pub(crate) base: u64,
+    pub(crate) len: u64,
+}
+
+impl Opened {
+    /// The buffer byte that holds the title's byte at `address`, which
+    /// lies in the region or at its end.
+    pub(crate) fn offset(&self, address: u64) -> u64 {
+        debug_assert!((self.base..=self.base + self.len).contains(&address));
+        self.at + (address - self.base)
+    }
+
+    /// The GPU address of the title's byte at `address`, which lies in the
+    /// region.
+    pub(crate) fn gpu_address(&self, address: u64) -> u64 {
+        // SAFETY: a live buffer: this value holds it, and no free closes
+        // its heap while the execute holds the replay lock.
+        let start = unsafe { self.buffer.GetGPUVirtualAddress() };
+        start + self.offset(address)
+    }
+}
 
 /// The held regions, shared with the resolver, and the condition an open
 /// made with their lock let go ends on ([`SharedHeld::opened_at`]).
@@ -606,9 +633,12 @@ impl SharedHeld {
                 .get_mut(&base)
                 .expect("a mapped range names a held region");
             let found = match region.opened.claim() {
-                Claim::Ready(memory) => {
-                    Found::Ready((memory.buffer().clone(), region.base, region.len))
-                }
+                Claim::Ready(memory) => Found::Ready(Opened {
+                    buffer: memory.buffer().clone(),
+                    at: 0,
+                    base: region.base,
+                    len: region.len,
+                }),
                 Claim::Wait => Found::Opening,
                 Claim::Mine => Found::ToOpen(region.base, region.len),
             };
@@ -778,7 +808,7 @@ impl Held {
     /// `opened`, the open region's buffer, base and bytes, or its twin in
     /// its place, after `used` is taken. Unchanged with twins off.
     fn bind_twin(&mut self, opened: Opened, used: Use) -> Opened {
-        let (_, base, len) = opened;
+        let (base, len) = (opened.base, opened.len);
         // A home is in card memory already: it never wants a twin.
         if self.regions.get(&base).is_some_and(Region::is_home) {
             return opened;
@@ -796,7 +826,12 @@ impl Held {
         let twin = bound.twin.as_ref().map(|t| t.buffer.clone());
         twins.take(base, len, bound);
         match twin {
-            Some(twin) => (twin, base, len),
+            Some(buffer) => Opened {
+                buffer,
+                at: 0,
+                base,
+                len,
+            },
             None => opened,
         }
     }
@@ -1416,7 +1451,10 @@ impl TitleHeaps {
         used: Use,
     ) -> Result<Option<(ID3D12Resource, u64)>, String> {
         let opened = self.held.opened_at(&self.device, address, used)?;
-        Ok(opened.map(|(buffer, base, _)| (buffer, address - base)))
+        Ok(opened.map(|opened| {
+            let offset = opened.offset(address);
+            (opened.buffer, offset)
+        }))
     }
 
     /// How many regions are open, and so resident.
