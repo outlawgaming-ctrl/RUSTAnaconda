@@ -85,6 +85,33 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
     /// resource, mapped in the run's address map, or says why not.
     fn commit(&self, address: u64, len: u64) -> Result<(), String>;
 
+    /// The title allocated `section`, physical pages backed by one
+    /// page-file section (docs/shader-draw-form.md §12.4 step 67.10).
+    /// Nothing to do for a GPU that keys no pool.
+    fn pool_section(&self, section: pool::Section) {
+        let _ = section;
+    }
+
+    /// The host mapped `view` of the title's physical pages, whether the
+    /// GPU may use it or not, so a GPU that keys the pool by page sees
+    /// every alias (step 67.10). The default is the path before it: a
+    /// GPU-visible view is a [`commit`](GpuMemory::commit), and any other
+    /// is nothing to the GPU.
+    fn pool_view(&self, view: pool::PoolView) -> Result<(), String> {
+        if view.gpu_visible {
+            self.commit(view.at, view.len)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The host wrote `len` bytes at `offset` in pool page `page` with no
+    /// view of the title's (step 67.10). Nothing to do for a GPU that
+    /// keys no pool.
+    fn pool_written(&self, page: u64, offset: u64, len: u64) {
+        let _ = (page, offset, len);
+    }
+
     /// Frees title memory with `free`, the host's free, decommit or unmap
     /// of the `len` bytes at `address` (with `len` 0 the whole allocation
     /// that starts there, as the host's `VirtualFree` takes them,

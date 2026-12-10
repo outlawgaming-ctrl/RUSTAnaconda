@@ -17,7 +17,9 @@ use anaconda_memory::homes::{
     wanted, HomeKept, Wanted, GRAPHICS_PROTECTION, MEM_COMMIT, MEM_PHYSICAL, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, PAGE_WRITECOMBINE,
 };
+use anaconda_memory::pool::PoolView;
 use anaconda_memory::sections::{run_sections, Placed};
+use anaconda_memory::GpuMemory;
 use anaconda_native::{with_run, HostTable, RunContext};
 use anaconda_watch::MEM_WRITE_WATCH;
 use std::collections::BTreeSet;
@@ -320,9 +322,30 @@ fn is_virtual_free(name: &str) -> bool {
 /// Hands a GPU-visible commit to the run's GPU memory; counts it when the
 /// run has none or it is refused.
 pub(crate) fn track(run: &RunContext, address: u64, len: u64) {
+    tell(run, address, len, |gpu| gpu.commit(address, len));
+}
+
+/// Hands a view of the title's physical pages to the run's GPU memory
+/// (`GpuMemory::pool_view`, step 67.10); counts a GPU-visible one when the
+/// run has no GPU memory, and any the GPU refuses.
+pub(crate) fn track_view(run: &RunContext, view: PoolView) {
+    if run.gpu().is_none() && !view.gpu_visible {
+        return;
+    }
+    tell(run, view.at, view.len, |gpu| gpu.pool_view(view));
+}
+
+/// Tells the run's GPU memory of the `len` bytes at `address` with `told`;
+/// counts it when the run has none or it is refused.
+fn tell(
+    run: &RunContext,
+    address: u64,
+    len: u64,
+    told: impl FnOnce(&dyn GpuMemory) -> Result<(), String>,
+) {
     let refused = match run.gpu() {
         None => return run.hatches.add(Hatch::GpuMemoryNotTracked),
-        Some(gpu) => gpu.commit(address, len),
+        Some(gpu) => told(gpu),
     };
     if let Err(e) = refused {
         eprintln!("GPU memory: {len:#x} bytes at {address:#x} not tracked: {e}");
@@ -761,6 +784,34 @@ mod tests {
             true
         }));
         assert_eq!(frees, 3);
+    }
+
+    #[test]
+    fn a_pool_view_is_told_to_the_run_s_gpu_and_only_a_visible_one_counted() {
+        let view = |at, gpu_visible| PoolView {
+            at,
+            len: 0x1_0000,
+            page: 3,
+            writable: true,
+            gpu_visible,
+        };
+        let hatches = Arc::new(HatchTally::new());
+        let gpu = Arc::new(Below(0x1000, Default::default(), Default::default()));
+        let run = RunContext::new(0, Arc::clone(&hatches), Some(gpu.clone()));
+        // The default pool_view: a visible view is a commit, another none.
+        track_view(&run, view(0x800, true));
+        track_view(&run, view(0x900, false));
+        assert_eq!(*gpu.1.lock().unwrap(), [(0x800, 0x1_0000)]);
+        assert_eq!(hatches.get(Hatch::GpuMemoryNotTracked), 0);
+        // Refused by the GPU: counted.
+        track_view(&run, view(0x2000, true));
+        assert_eq!(hatches.get(Hatch::GpuMemoryNotTracked), 1);
+        // No GPU: only a view the GPU could use is counted.
+        let bare = RunContext::new(0, Arc::clone(&hatches), None);
+        track_view(&bare, view(0x800, false));
+        assert_eq!(hatches.get(Hatch::GpuMemoryNotTracked), 1);
+        track_view(&bare, view(0x800, true));
+        assert_eq!(hatches.get(Hatch::GpuMemoryNotTracked), 2);
     }
 
     #[test]
