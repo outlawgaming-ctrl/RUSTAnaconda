@@ -6425,11 +6425,11 @@ compute, and drawn from what the waves exported.
     the draw-read memory the slice reaches; bytes copied in per frame
     against the twins' bytes; `TwinCopyFailed` at 0; frame time and GPU
     waits against the run with the switch off; frames equal to that run.
-    (67.5b) The twins see the title's file reads. The title imports one
-    read function, `ReadFile`, and learns that an overlapped read ended
-    by waiting on its event or by polling `OVERLAPPED.Internal`; it
-    imports no `GetOverlappedResult`, `ReadFileEx`, completion port or
-    `CancelIo`, so the host has no completion call to serve. `ReadFile` is
+    (67.5b) The twins see the title's file reads. The host learns that an
+    overlapped read ended by polling `OVERLAPPED.Internal` itself, so it
+    needs no completion call (`GetOverlappedResult`, a completion port)
+    to be served, whatever way a title waits; `ReadFileEx` and other read
+    calls are not served (Limits). `ReadFile` is
     served (`crates/api/src/files.rs`, moved off the forwarded list): a
     thin wrapper round the host's, every argument unchanged, that tells
     the run's GPU memory the destination span before the OS call
@@ -6444,7 +6444,15 @@ compute, and drawn from what the waves exported.
     is found by the job: `anaconda_watch::overlapped_done` reads the
     title's `Internal` with `ReadProcessMemory` on the own process; not
     `STATUS_PENDING`, or unreadable, is ended (the OS writes it after the
-    bytes, and the title lets go of an `OVERLAPPED` only after its read).
+    bytes, and the title lets go of an `OVERLAPPED` only after its read);
+    an unreadable one is counted, `Hatch::TwinOverlappedUnreadable`. A
+    read issued on an `OVERLAPPED` ends the returned reads before it on
+    that `OVERLAPPED`, as a title reuses one only once its read is over,
+    so a title that reads back to back on one `OVERLAPPED` keeps one read
+    in flight. Before the first twin's watch, each issue polls the
+    returned reads, so with no twin the list stays small. Once tracking
+    has stopped, every sweep copies the twins whole until they leave, so
+    a job sent between the stop and their leaving copies no stale page.
     A read whose call has not returned is never polled. A span leaves
     only at a job whose sweep saw its read end, before that job's reset,
     so the copy that follows holds the whole read; a read pending at a
@@ -6461,11 +6469,15 @@ compute, and drawn from what the waves exported.
     most in flight and the twin bytes marked for them.
     Limits: `GetProcAddress("ReadFile")` now answers not found, as for
     `CreateFileW` (it answers forwarded functions only); an overlapped
-    socket receive into twinned memory is not looked at; a long read in
+    socket receive into twinned memory is not looked at; nor is
+    `ReadFileEx`; a long read in
     flight is copied at every execute until it ends.
     Proof: the tracker unit tested headless (whole pages, swept once
     ended, kept while in flight, no poll before return, dropped before a
-    watch, joined, the collapse, the cap), each guard removed on purpose
+    watch, joined, the collapse, the cap, a chain on one `OVERLAPPED`
+    never filling the list, settling at each issue before a watch,
+    everything swept once full, an unreadable `OVERLAPPED` counted), each
+    guard removed on purpose
     and its test seen failing; `mark_range` unit tested; the hatch count
     unit tested. Compiled only for a Windows target: `overlapped_done`
     and `WriteWatch::mark` tests, the served `ReadFile` tests (told before
@@ -6476,7 +6488,8 @@ compute, and drawn from what the waves exported.
     reads past the cap letting every twin go once). Not run on Windows,
     on hardware or in the game; nothing measured.
     What a run must show: no `every twin leaves` line and the twins made;
-    `TwinUnseenReads` and `TwinReadsCollapsed` at 0; reads tracked above
+    `TwinUnseenReads`, `TwinReadsCollapsed` and
+    `TwinOverlappedUnreadable` at 0; reads tracked above
     0 with the most in flight small, and bytes marked for reads against
     bytes copied in; frames equal to the run with the switch off, above
     all during loading; on the Windows runner the WARP test of a pending

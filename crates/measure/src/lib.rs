@@ -583,6 +583,12 @@ pub enum Hatch {
     /// Counted once per overflow. Expected 0. Removed with the switch at
     /// stage 67.6.
     TwinReadsCollapsed,
+    /// A returned file read of the title's whose `OVERLAPPED` could not be
+    /// read when polled, taken as ended on the assumption that the title
+    /// lets go of an `OVERLAPPED` only once its read is over (§12.4 step
+    /// 67.5b). Counted once per read. Expected 0. Removed with the switch
+    /// at stage 67.6.
+    TwinOverlappedUnreadable,
     /// A title reserve the OS refused with `MEM_WRITE_WATCH`, made again
     /// without it while `ANACONDA_VRAM_TWINS` is on: its regions keep the
     /// in-place path, counted `TwinNotWatched` when drawn (§12.4 step
@@ -649,7 +655,7 @@ impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 84] = [
+    pub const ALL: [Hatch; 85] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -723,6 +729,7 @@ impl Hatch {
         Hatch::TwinCopyFailed,
         Hatch::TwinUnseenReads,
         Hatch::TwinReadsCollapsed,
+        Hatch::TwinOverlappedUnreadable,
         Hatch::TwinReserveUnwatched,
         Hatch::InboxRuntime,
         Hatch::UploadHomeNotAvailable,

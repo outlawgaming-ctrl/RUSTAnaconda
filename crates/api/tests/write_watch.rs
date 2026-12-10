@@ -249,6 +249,7 @@ fn w7_a_read_pending_at_a_reset_is_missed_by_the_watch() {
         "w7: {pending} of {PENDING_TRIES} reads were pending at the reset; \
          the copy missed {missed}, and the watch listed none of them"
     );
+    assert!(pending > 0, "no read was pending: the test saw nothing");
 }
 
 #[test]

@@ -802,6 +802,10 @@ pub struct Executed {
     /// last execute, so every twin was copied whole once
     /// (`Hatch::TwinReadsCollapsed`, step 67.5b).
     pub twins_reads_collapsed: u64,
+    /// The returned file reads whose `OVERLAPPED` could not be read since
+    /// the last execute, taken as ended
+    /// (`Hatch::TwinOverlappedUnreadable`, step 67.5b).
+    pub twins_overlapped_unreadable: u64,
     /// The indirect mesh dispatches refused for their count (in
     /// [`Self::draws_refused`] as `MeshIndirect*`), by the pipeline reason
     /// that would refuse them next ([`mesh_pipeline`]): a second view of

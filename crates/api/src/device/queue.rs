@@ -312,6 +312,11 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
     );
     list::count(
         hatches,
+        Hatch::TwinOverlappedUnreadable,
+        executed.twins_overlapped_unreadable,
+    );
+    list::count(
+        hatches,
         Hatch::MeshDrawFaultGuarded,
         executed.draws_refused.of(Unresolved::MeshFaultGuard),
     );
@@ -1410,6 +1415,7 @@ mod tests {
             twins_copy_failed: 4,
             twins_unseen_reads: 5,
             twins_reads_collapsed: 6,
+            twins_overlapped_unreadable: 7,
             ..Executed::default()
         };
         executed.draws_refused.add(Unresolved::Memory);
@@ -1443,6 +1449,7 @@ mod tests {
         assert_eq!(hatches.get(Hatch::TwinCopyFailed), 4);
         assert_eq!(hatches.get(Hatch::TwinUnseenReads), 5);
         assert_eq!(hatches.get(Hatch::TwinReadsCollapsed), 6);
+        assert_eq!(hatches.get(Hatch::TwinOverlappedUnreadable), 7);
         assert_eq!(hatches.get(Hatch::MeshDrawFaultGuarded), 0);
         assert_eq!(
             hatches.get(Hatch::DrawDropped),

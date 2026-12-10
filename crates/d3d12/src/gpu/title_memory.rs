@@ -1874,6 +1874,8 @@ impl GpuMemory for TitleHeaps {
                     twins_unseen_reads: executed.twins_unseen_reads + unseen_reads,
                     twins_reads_collapsed: executed.twins_reads_collapsed
                         + self.twins.as_ref().map_or(0, |t| t.reads.take_collapses()),
+                    twins_overlapped_unreadable: executed.twins_overlapped_unreadable
+                        + self.twins.as_ref().map_or(0, |t| t.reads.take_unreadable()),
                     ..executed
                 };
                 self.replay_seen

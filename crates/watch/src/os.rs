@@ -118,11 +118,11 @@ const STATUS_PENDING: u64 = 0x103;
 /// Whether the overlapped read whose `OVERLAPPED` is at `overlapped` in
 /// this process has ended: its `Internal` field no longer reads
 /// `STATUS_PENDING`, as the SDK's `HasOverlappedIoCompleted` tests. The OS
-/// sets the field after the bytes are in the buffer. Memory that cannot be
-/// read answers ended: the title lets go of an `OVERLAPPED` only once its
-/// read is over. Read with `ReadProcessMemory`, so memory freed meanwhile
-/// cannot fault the host.
-pub fn overlapped_done(overlapped: u64) -> bool {
+/// sets the field after the bytes are in the buffer. `None` when the memory
+/// cannot be read, which the caller takes as ended and counts: the title
+/// lets go of an `OVERLAPPED` only once its read is over. Read with
+/// `ReadProcessMemory`, so memory freed meanwhile cannot fault the host.
+pub fn overlapped_done(overlapped: u64) -> Option<bool> {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut internal = 0u64;
@@ -138,7 +138,7 @@ pub fn overlapped_done(overlapped: u64) -> bool {
             &mut read,
         )
     };
-    ok == 0 || read != std::mem::size_of::<u64>() || internal != STATUS_PENDING
+    (ok != 0 && read == std::mem::size_of::<u64>()).then_some(internal != STATUS_PENDING)
 }
 
 /// Fills each of `pages` from the working set of this process, one call
@@ -282,22 +282,22 @@ mod tests {
     }
 
     #[test]
-    fn an_overlapped_reads_ended_unless_its_internal_is_pending() {
+    fn an_overlapped_reads_ended_unless_its_internal_is_pending_or_unreadable() {
         // `Internal`, the first field of an `OVERLAPPED`, in memory of its
         // own, so it can be freed below.
         let memory = Memory::new(PAGE_SIZE, false);
         let at = memory.address();
-        assert!(overlapped_done(at), "zeroed");
+        assert_eq!(overlapped_done(at), Some(true), "zeroed");
         // SAFETY: inside the allocation, 8-byte aligned.
         unsafe { (at as *mut u64).write(STATUS_PENDING) };
-        assert!(!overlapped_done(at), "pending");
+        assert_eq!(overlapped_done(at), Some(false), "pending");
         // SAFETY: as above.
         unsafe { (at as *mut u64).write(0) };
-        assert!(overlapped_done(at), "ended");
+        assert_eq!(overlapped_done(at), Some(true), "ended");
         // SAFETY: as above.
         unsafe { (at as *mut u64).write(STATUS_PENDING) };
         drop(memory);
-        assert!(overlapped_done(at), "freed");
+        assert_eq!(overlapped_done(at), None, "freed");
     }
 
     #[test]

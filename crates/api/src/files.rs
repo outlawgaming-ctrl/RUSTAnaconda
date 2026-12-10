@@ -541,13 +541,22 @@ mod tests {
         RunContext::new(0, std::sync::Arc::new(HatchTally::new()), Some(gpu)).with_game_dir(root)
     }
 
+    /// A temporary folder, removed when dropped, also after a failed assert.
+    struct Folder(std::path::PathBuf);
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// A folder holding `data/a.bin`: two pages of `byte`.
-    fn game_folder(name: &str, byte: u8) -> std::path::PathBuf {
+    fn game_folder(name: &str, byte: u8) -> Folder {
         let root =
             std::env::temp_dir().join(format!("anaconda-reads-{name}-{}", std::process::id()));
         std::fs::create_dir_all(root.join("data")).unwrap();
         std::fs::write(root.join("data").join("a.bin"), [byte; 2 * PAGE]).unwrap();
-        root
+        Folder(root)
     }
 
     /// A host page.
@@ -561,7 +570,7 @@ mod tests {
         use windows_sys::Win32::Foundation::CloseHandle;
         let reads = std::sync::Arc::new(Reads::default());
         let root = game_folder("buffered", 0x5a);
-        let run = run_with(&reads, &root);
+        let run = run_with(&reads, &root.0);
         let file = open(&run, r"G:\data\a.bin", GENERIC_READ, 1, OPEN_EXISTING, 0);
         assert_ne!(file, INVALID_HANDLE_VALUE);
         let mut buffer = [0u8; 100];
@@ -587,7 +596,6 @@ mod tests {
         );
         // SAFETY: the handle opened above.
         unsafe { CloseHandle(file) };
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -624,7 +632,7 @@ mod tests {
         use windows_sys::Win32::System::IO::GetOverlappedResult;
         let reads = std::sync::Arc::new(Reads::default());
         let root = game_folder("overlapped", 0x3c);
-        let run = run_with(&reads, &root);
+        let run = run_with(&reads, &root.0);
         let file = open(
             &run,
             r"G:\data\a.bin",
@@ -687,7 +695,6 @@ mod tests {
             CloseHandle(file);
             VirtualFree(buffer.cast(), 0, MEM_RELEASE);
         }
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

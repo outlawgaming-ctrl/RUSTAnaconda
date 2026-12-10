@@ -390,6 +390,7 @@ fn a_read_pending_at_a_reset_reaches_the_twin() {
     eprintln!(
         "{pending} of {PENDING_TRIES} reads were pending at the first execute; the twin saw every one"
     );
+    assert!(pending > 0, "no read was pending: the test saw nothing");
     let executed = execute(&heaps);
     assert_eq!(executed.twins_unseen_reads, 0);
     drop(in_place);

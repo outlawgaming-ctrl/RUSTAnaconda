@@ -8,7 +8,9 @@
 //! until a copy job has seen it end, and the job marks those pages dirty
 //! in each twin's watch before the reset. [`PendingReads`] keeps the
 //! spans; it makes no OS call: whether an overlapped read has ended is a
-//! closure its caller gives.
+//! closure its caller gives, which answers `Some(ended)`, or `None` when
+//! the `OVERLAPPED` cannot be read (taken as ended and counted,
+//! `Hatch::TwinOverlappedUnreadable`).
 
 use crate::twins::{TwinCounts, PAGE_BYTES};
 use std::ops::Range;
@@ -100,6 +102,9 @@ pub struct PendingReads {
     counts: Arc<TwinCounts>,
     /// Collapses not yet counted as hatches ([`PendingReads::take_collapses`]).
     collapses: AtomicU64,
+    /// Unreadable `OVERLAPPED`s taken as ended, not yet counted as hatches
+    /// ([`PendingReads::take_unreadable`]).
+    unreadable: AtomicU64,
 }
 
 /// `bytes` at `at` grown out to whole [`PAGE_BYTES`] pages, saturating at
@@ -130,6 +135,7 @@ impl PendingReads {
             state: Mutex::default(),
             counts,
             collapses: AtomicU64::new(0),
+            unreadable: AtomicU64::new(0),
         }
     }
 
@@ -140,15 +146,18 @@ impl PendingReads {
 
     /// A read of `bytes` into `at` with the title's `overlapped` (0 for
     /// none) is about to be issued: told before the OS call, so no watch
-    /// reset can fall between the call and the tracking. `done` says
-    /// whether an `OVERLAPPED` reads ended; used only when the in-flight
-    /// list is full, to find reads that ended.
+    /// reset can fall between the call and the tracking. A read issued with
+    /// an `OVERLAPPED` ends the reads before it on that `OVERLAPPED`: the
+    /// title reuses one only once its last read is over. `done` says
+    /// whether an `OVERLAPPED` reads ended; used before any twin's watch,
+    /// so no ended read is kept for a job that may not come, and when the
+    /// in-flight list is full, to find reads that ended.
     pub fn issue(
         &self,
         at: u64,
         bytes: u64,
         overlapped: u64,
-        done: impl Fn(u64) -> bool,
+        done: impl Fn(u64) -> Option<bool>,
     ) -> Issued {
         if at == 0 || bytes == 0 {
             return Issued::Nothing;
@@ -157,7 +166,10 @@ impl PendingReads {
         if state.off {
             return Issued::Nothing;
         }
-        if state.in_flight.len() >= READS_MOST {
+        if overlapped != 0 {
+            self.end_where(&mut state, |r| r.returned && r.overlapped == overlapped);
+        }
+        if !state.watching || state.in_flight.len() >= READS_MOST {
             self.settle(&mut state, &done);
         }
         if state.in_flight.len() >= READS_MOST {
@@ -200,17 +212,26 @@ impl PendingReads {
     /// What a copy job marks dirty, swept before its watch resets: every
     /// span ended since the last sweep and every span still in flight,
     /// after the reads `done` says ended are moved to the ended. A span
-    /// thus leaves only at a sweep that saw its read end.
-    pub fn sweep(&self, done: impl Fn(u64) -> bool) -> Swept {
-        let mut state = self.lock();
-        self.settle(&mut state, &done);
-        let mut spans = std::mem::take(&mut state.ended);
-        spans.extend(state.in_flight.iter().map(|r| r.span.clone()));
+    /// thus leaves only at a sweep that saw its read end. Once tracking
+    /// has stopped ([`Issued::Full`]) every sweep is [`Swept::all`], so a
+    /// job sent before the twins leave copies them whole.
+    pub fn sweep(&self, done: impl Fn(u64) -> Option<bool>) -> Swept {
+        let (mut spans, all) = {
+            let mut state = self.lock();
+            if state.off {
+                return Swept {
+                    all: true,
+                    spans: Vec::new(),
+                };
+            }
+            self.settle(&mut state, &done);
+            let mut spans = std::mem::take(&mut state.ended);
+            spans.extend(state.in_flight.iter().map(|r| r.span.clone()));
+            (spans, std::mem::take(&mut state.all))
+        };
+        // Joined unlocked: the title's reads do not wait on the sort.
         join(&mut spans);
-        Swept {
-            all: std::mem::take(&mut state.all),
-            spans,
-        }
+        Swept { all, spans }
     }
 
     /// The ended-list collapses since the last call, for
@@ -219,13 +240,29 @@ impl PendingReads {
         self.collapses.swap(0, Ordering::Relaxed)
     }
 
+    /// The unreadable `OVERLAPPED`s taken as ended since the last call,
+    /// for `Hatch::TwinOverlappedUnreadable`.
+    pub fn take_unreadable(&self) -> u64 {
+        self.unreadable.swap(0, Ordering::Relaxed)
+    }
+
     /// Moves every returned read that `done` says ended to the ended. A
     /// read whose call has not returned is never polled.
-    fn settle(&self, state: &mut State, done: &impl Fn(u64) -> bool) {
+    fn settle(&self, state: &mut State, done: &impl Fn(u64) -> Option<bool>) {
+        self.end_where(state, |r| {
+            r.returned
+                && done(r.overlapped).unwrap_or_else(|| {
+                    self.unreadable.fetch_add(1, Ordering::Relaxed);
+                    true
+                })
+        });
+    }
+
+    /// Moves every read `ended` picks to the ended.
+    fn end_where(&self, state: &mut State, mut ended: impl FnMut(&Read) -> bool) {
         let mut at = 0;
         while at < state.in_flight.len() {
-            let read = &state.in_flight[at];
-            if read.returned && done(read.overlapped) {
+            if ended(&state.in_flight[at]) {
                 let read = state.in_flight.swap_remove(at);
                 self.end(state, read.span);
             } else {
@@ -272,15 +309,15 @@ mod tests {
         reads
     }
 
-    fn never(_: u64) -> bool {
-        false
+    fn never(_: u64) -> Option<bool> {
+        Some(false)
     }
 
-    fn always(_: u64) -> bool {
-        true
+    fn always(_: u64) -> Option<bool> {
+        Some(true)
     }
 
-    fn untouched(_: u64) -> bool {
+    fn untouched(_: u64) -> Option<bool> {
         panic!("a read whose call has not returned is polled")
     }
 
@@ -323,7 +360,7 @@ mod tests {
         }
         let asked = |overlapped| {
             assert_eq!(overlapped, OVERLAPPED);
-            true
+            Some(true)
         };
         assert_eq!(reads.sweep(asked).spans, [AT..AT + 2 * PAGE], "once more");
         assert_eq!(reads.sweep(always), Swept::default());
@@ -399,9 +436,67 @@ mod tests {
             reads.returned(id, true);
         }
         let first = OVERLAPPED;
-        tracked(reads.issue(AT, PAGE, 0, |o| o == first));
+        tracked(reads.issue(AT, PAGE, 0, |o| Some(o == first)));
         assert_eq!(reads.issue(AT, PAGE, 0, never), Issued::Full);
         assert_eq!(reads.issue(AT, PAGE, 0, always), Issued::Nothing, "off");
+    }
+
+    #[test]
+    fn reads_chained_on_one_overlapped_never_fill_the_list() {
+        let counts = Arc::new(TwinCounts::default());
+        let reads = PendingReads::new(counts.clone());
+        reads.watch_from_now();
+        for n in 0..2 * READS_MOST as u64 {
+            let id = tracked(reads.issue(AT + n * PAGE, PAGE, OVERLAPPED, never));
+            reads.returned(id, true);
+        }
+        assert_eq!(counts.seen().most_reads_in_flight, 1);
+        let last = AT + (2 * READS_MOST as u64 - 1) * PAGE;
+        let swept = reads.sweep(never);
+        assert_eq!(swept.spans.len(), 1, "the chain's ended spans, joined");
+        assert_eq!(swept.spans[0], AT..last + PAGE);
+        assert_eq!(reads.sweep(never).spans, [last..last + PAGE], "in flight");
+    }
+
+    #[test]
+    fn before_a_watch_ended_reads_leave_at_each_issue() {
+        let counts = Arc::new(TwinCounts::default());
+        let reads = PendingReads::new(counts.clone());
+        for n in 0..2 * READS_MOST as u64 {
+            let id = tracked(reads.issue(AT, PAGE, OVERLAPPED + 8 * n, always));
+            reads.returned(id, true);
+        }
+        assert_eq!(counts.seen().most_reads_in_flight, 1);
+    }
+
+    #[test]
+    fn once_full_every_sweep_lists_everything() {
+        let reads = reads();
+        for n in 0..READS_MOST as u64 {
+            let id = tracked(reads.issue(AT, PAGE, OVERLAPPED + 8 * n, never));
+            reads.returned(id, true);
+        }
+        assert_eq!(reads.issue(AT, PAGE, 0, never), Issued::Full);
+        for _ in 0..2 {
+            assert_eq!(
+                reads.sweep(never),
+                Swept {
+                    all: true,
+                    spans: Vec::new()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreadable_overlapped_is_ended_and_counted() {
+        let reads = reads();
+        let id = tracked(reads.issue(AT, PAGE, OVERLAPPED, never));
+        reads.returned(id, true);
+        assert_eq!(reads.sweep(|_| None).spans, [AT..AT + PAGE]);
+        assert_eq!(reads.sweep(never), Swept::default());
+        assert_eq!(reads.take_unreadable(), 1);
+        assert_eq!(reads.take_unreadable(), 0, "taken once");
     }
 
     #[test]
