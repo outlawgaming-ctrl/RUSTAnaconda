@@ -491,12 +491,13 @@ fn ram_cap(
 /// pages they cover, each once however many views alias it: at most the
 /// commit of their sections, which is charged when a section is made.
 fn holds_ram(name: &str) -> bool {
-    const NOT_RAM: [&str; 5] = [
+    const NOT_RAM: [&str; 6] = [
         "private ",
         "shared ",
         "committed made",
         "VRAM ",
         "game memory in VRAM",
+        "pool in VRAM",
     ];
     !NOT_RAM.iter().any(|prefix| name.starts_with(prefix))
 }
@@ -646,11 +647,24 @@ fn memory_line(
             ),
         ]);
         if host.twins.is_some() || host.homes.is_some() {
+        // The pool's chunk twins, while the pool is keyed (step 67.11).
+        let pool = host.pool;
+        if host.twins.is_some() || host.homes.is_some() || pool.is_some() {
             // Title memory in card memory; a twin's region keeps its system
             // RAM copy too, a home's does not.
             let twins = host.twins.map_or(0, |t| t.twin_bytes);
             let homes = host.homes.map_or(0, |h| h.home_bytes);
-            holders.push(("game memory in VRAM", Holder::Bytes(twins + homes)));
+            let chunks = pool.map_or(0, |p| p.twin_bytes);
+            holders.push(("game memory in VRAM", Holder::Bytes(twins + homes + chunks)));
+        }
+        if let Some(pool) = pool {
+            holders.push((
+                "pool in VRAM",
+                Holder::Objects {
+                    count: pool.twin_chunks,
+                    bytes: pool.twin_bytes,
+                },
+            ));
         }
         if let Some(twins) = host.twins {
             holders.push(("VRAM twins", Holder::Bytes(twins.twin_bytes)));
@@ -892,13 +906,15 @@ mod tests {
     }
 
     #[test]
-    fn the_pool_ends_the_sections_line_only_while_keyed() {
+    fn the_pool_ends_the_sections_line_and_joins_the_memory_line_only_while_keyed() {
         let off = memory_text(None, Some(HostCounters::default()), None);
         assert!(!off.contains("pool"), "{off}");
         let pool = anaconda_memory::pool::PoolSeen {
             keyed: 3,
             used_chunks: 1,
             used_bytes: 2 << 20,
+            twin_chunks: 1,
+            twin_bytes: 2 << 20,
             ..Default::default()
         };
         let on = HostCounters {
@@ -907,7 +923,11 @@ mod tests {
         };
         let text = memory_text(None, Some(on), None);
         let lines: Vec<&str> = text.lines().collect();
-        assert!(!lines[0].contains("pool"), "{text}");
+        // Its chunk twins join the memory line as card memory.
+        assert!(
+            lines[0].ends_with(", game memory in VRAM 2.0 MiB, pool in VRAM 1 kept in 2.0 MiB"),
+            "{text}"
+        );
         assert!(lines[1].ends_with(&pool.to_string()), "{text}");
         assert!(lines[1].contains(", pool views keyed 3 "), "{text}");
     }
@@ -1020,6 +1040,7 @@ mod tests {
             "committed made",
             "VRAM twins",
             "game memory in VRAM",
+            "pool in VRAM",
         ] {
             assert!(!holds_ram(name), "{name}");
         }

@@ -6155,7 +6155,7 @@ compute, and drawn from what the waves exported.
     `DrawTextRebuilt`, `DrawTextLost` and `ComputeEntryRebuilt` and their
     cost; the objects kept by kind, to choose what to free next; pipeline
     create time no worse than before.
-67. Stages 67.0, 67.0a, 67.1, 67.8, 67.9, 67.10 and 67.13 built, 67.3 begun,
+67. Stages 67.0, 67.0a, 67.1, 67.8, 67.9, 67.10 and 67.11 and 67.13 built, 67.3 begun,
     the first slices of 67.5 and 67.6 built: what the device and the run
     say about GPU-first memory (design §2.1, §2.5), measured before any
     home moves, the gate and pure half of the queue's tile mappings,
@@ -6893,3 +6893,53 @@ compute, and drawn from what the waves exported.
     `write_pages` and the WARP test (two aliases of one page open two
     heaps and count one chunk) are compiled only. Not run on Windows, on
     hardware or in the game; nothing measured.
+    (67.11) The pool's chunk twin in card memory, under the same switch
+    (design §2.2, §2.5). Where the device makes GPU upload heaps, heaps
+    open at first use and the fault handler installs, a chunk the GPU
+    reads gets a twin in a GPU upload heap, judged against the card's
+    budget and `ANACONDA_VRAM_MIB` with the VRAM twins and the upload
+    homes under one making lock. Every alias of the chunk binds the twin
+    at its offset (`Opened::at`), so no heap opens over any of them and
+    the driver makes none of their pages resident. A page is fed at the
+    GPU's first use of it, copied from a read-only host view of the
+    section (address space only: the section's own pages, never a
+    second RAM copy) after it is made read-only in every writable
+    alias. `anaconda_watch::guard` registers one vectored handler, first,
+    at the first twin; a CPU write to a fed page faults once, the pool's
+    pure watch (`anaconda_memory::pool::Watch`) marks it dirty and the
+    handler makes that alias's page writable again. A copy job on the
+    submitter thread, before each execute's lists, copies the dirty
+    pages in and protects them again. A kernel file read pins its span
+    writable from before the OS call until the reads in flight no longer
+    hold it (`PendingReads::in_flight`); the host's own writes fault and
+    are caught; a view unmapped leaves the watch first. A chunk keeps the
+    per-view path for the run, every alias writable before any heap
+    opens, counted: GPU-written (`TwinGpuWritten`), a GPU-used view
+    across two chunks (`PoolChunkCrossed`), over the budget or the cap,
+    or refused (`TwinSpilled`), a protection refused
+    (`PoolProtectRefused`), dirty in 8 jobs in a row (`PoolTwinHot`), or
+    the copy job not sent (`TwinCopyFailed`). A GPU-visible view of no
+    known section is counted `PoolChunkNoSection`. The whole path is off
+    for the run, counted, with no upload heaps, heaps opened at commit or
+    no handler (`PoolVramUnavailable`), more reads in flight than tracked
+    (`TwinUnseenReads`), or a served `ReadFile` refused with
+    `ERROR_NOACCESS` (`PoolReadRefused`). The memory line gains `pool in
+    VRAM` (chunk twins and their card bytes, also in `game memory in
+    VRAM`), and the sections line the twins, the bytes fed and copied,
+    the jobs, the write faults and the chunks kept by reason. RAM falls
+    only where an alias's heap is no longer opened; the trim that gives
+    fed pages back is stage 67.12. Tile mappings are not touched.
+    Proof: compiled for Linux and for a Windows target; the watch (feeds,
+    faults in writable, read-only and no aliases, an unfed page, the
+    clean, a new and a removed alias, pins and their replacement, hot,
+    leave, host writes), the reads in flight, the page bits and runs,
+    the kept counts and the hatch table unit tested headless, and each
+    guard of the watch removed once and its test seen failing. The
+    Windows tests of the protection and the handler (a section view
+    read-only and back, a write faulting once and landing while the
+    other view stays writable, a buffered `ReadFile` into a protected
+    page refused with `ERROR_NOACCESS` and no handler call), of a read
+    refused told to the GPU, and the WARP test (two aliases share one
+    twin, a CPU write through either lands, a GPU write keeps the chunk
+    in RAM; `skipped:` with no upload heaps) are compiled only. Not run
+    on Windows, on hardware or in the game; nothing measured.
