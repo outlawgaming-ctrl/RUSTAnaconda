@@ -1,0 +1,484 @@
+//! The title's physical pool pages keyed by chunk (docs/shader-draw-form.md
+//! §12.4 step 67.10; design §2.1), as pure logic.
+//!
+//! The console maps one physical page at many addresses, and each mapping
+//! is a view of its own on the host. Truth is keyed by the page, not the
+//! address: a page number names one 64 KiB piece of one allocation
+//! ([`Section`]), and the pages of a section are grouped into fixed chunks
+//! ([`CHUNK_PAGES`]), the grain a later step keeps in card memory. A view
+//! is keyed by the chunks it covers ([`PoolAt`]), so every alias of a page
+//! names the same chunk.
+//!
+//! In step 67.10 the keys only count: which chunks the GPU used, so how
+//! much card memory a chunk twin of each would take, how many views cross
+//! a chunk, and which chunks the GPU writes ([`PoolCounts`]). Nothing the
+//! GPU sees changes.
+
+use crate::touch::POOL_PAGE_BYTES;
+use crate::twins::Use;
+use std::collections::BTreeSet;
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+/// The pages in one chunk: 2 MiB, the grain of [`crate::sections`].
+// shortcut: a guess; the step 67.10 counts of a run say what card memory
+// it costs, and a smaller chunk is one constant away.
+pub const CHUNK_PAGES: u64 = 32;
+/// The bytes in one whole chunk.
+pub const CHUNK_BYTES: u64 = CHUNK_PAGES * POOL_PAGE_BYTES;
+
+/// One allocation of the title's physical pages: pages `first..first +
+/// pages`, backed by one page-file section whose handle is `handle`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Section {
+    pub first: u64,
+    pub pages: u64,
+    pub handle: usize,
+}
+
+impl Section {
+    /// Whether the `pages` pages from `page` all lie in this section.
+    fn holds(&self, page: u64, pages: u64) -> bool {
+        let end = page.checked_add(pages);
+        let own_end = self.first.checked_add(self.pages);
+        match (end, own_end) {
+            (Some(end), Some(own_end)) => self.first <= page && end <= own_end,
+            _ => false,
+        }
+    }
+
+    /// The bytes of chunk `index` of this section: [`CHUNK_BYTES`], or
+    /// fewer for a short last chunk; 0 past the end.
+    pub fn chunk_bytes(&self, index: u64) -> u64 {
+        let start = index.saturating_mul(CHUNK_PAGES);
+        self.pages.saturating_sub(start).min(CHUNK_PAGES) * POOL_PAGE_BYTES
+    }
+}
+
+/// One chunk: the section it lies in, by its first page, and its index in
+/// that section. A chunk never spans two sections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ChunkKey {
+    pub section_first: u64,
+    pub index: u64,
+}
+
+/// The chunks a view covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkSpan {
+    /// All of it lies in one chunk.
+    One(ChunkKey),
+    /// It runs from the first chunk to the last, both of one section.
+    Crosses(ChunkKey, ChunkKey),
+}
+
+impl ChunkSpan {
+    /// Every chunk the span covers, in order.
+    pub fn keys(self) -> impl Iterator<Item = ChunkKey> {
+        let (first, last) = match self {
+            ChunkSpan::One(key) => (key, key),
+            ChunkSpan::Crosses(first, last) => (first, last),
+        };
+        (first.index..=last.index).map(move |index| ChunkKey {
+            section_first: first.section_first,
+            index,
+        })
+    }
+}
+
+/// Where a view lies in the pool: the chunks it covers and the offset of
+/// its first byte in the first of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolAt {
+    pub chunks: ChunkSpan,
+    pub offset: u64,
+}
+
+/// The chunks the `pages` pages from `page` cover, or `None` when they are
+/// no pages, or not all one of `sections`' (arithmetic past `u64` included).
+pub fn chunk_span(sections: &[Section], page: u64, pages: u64) -> Option<PoolAt> {
+    if pages == 0 {
+        return None;
+    }
+    let section = sections.iter().find(|s| s.holds(page, pages))?;
+    let first_page = page - section.first;
+    let last_page = first_page + (pages - 1);
+    let key = |index| ChunkKey {
+        section_first: section.first,
+        index,
+    };
+    let (first, last) = (first_page / CHUNK_PAGES, last_page / CHUNK_PAGES);
+    let chunks = if first == last {
+        ChunkSpan::One(key(first))
+    } else {
+        ChunkSpan::Crosses(key(first), key(last))
+    };
+    Some(PoolAt {
+        chunks,
+        offset: (first_page % CHUNK_PAGES) * POOL_PAGE_BYTES,
+    })
+}
+
+/// A view of the title's physical pages, as the host mapped it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolView {
+    /// The view's title address and bytes.
+    pub at: u64,
+    pub len: u64,
+    /// The number of its first pool page (not the title's frame number).
+    pub page: u64,
+    /// Whether the host mapped it read-write.
+    pub writable: bool,
+    /// Whether it lies in a GPU-visible range, so the GPU may use it.
+    pub gpu_visible: bool,
+}
+
+/// A GPU-visible view keyed by chunk, and whether the GPU has used it so
+/// far: each view adds its chunks to the counts once, so a use costs a
+/// branch after the first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Keyed {
+    pub at: PoolAt,
+    used: bool,
+    written: bool,
+}
+
+/// The pool as keyed for the GPU: its sections, the chunks the GPU used
+/// and wrote, and the counts the measure line reads.
+#[derive(Debug, Default)]
+pub struct Pool {
+    sections: Vec<Section>,
+    used: BTreeSet<ChunkKey>,
+    written: BTreeSet<ChunkKey>,
+    counts: Arc<PoolCounts>,
+}
+
+impl Pool {
+    /// The counts, shared with the measure line.
+    pub fn counts(&self) -> &Arc<PoolCounts> {
+        &self.counts
+    }
+
+    /// The title allocated `section`.
+    pub fn section(&mut self, section: Section) {
+        self.sections.push(section);
+    }
+
+    /// `view` keyed by chunk, counted; `None` when its pages are not one
+    /// known section's, counted too.
+    pub fn key(&self, view: &PoolView) -> Option<Keyed> {
+        let pages = view.len.div_ceil(POOL_PAGE_BYTES);
+        let Some(at) = chunk_span(&self.sections, view.page, pages) else {
+            add(&self.counts.no_section, 1);
+            return None;
+        };
+        add(&self.counts.keyed, 1);
+        if matches!(at.chunks, ChunkSpan::Crosses(..)) {
+            add(&self.counts.crossing, 1);
+        }
+        Some(Keyed {
+            at,
+            used: false,
+            written: false,
+        })
+    }
+
+    /// The GPU uses `keyed` as `used`: its chunks join the used (and for a
+    /// write, the written) chunks, the first time only.
+    pub fn used(&mut self, keyed: &mut Keyed, used: Use) {
+        if !keyed.used {
+            keyed.used = true;
+            let bytes = self.join(keyed.at.chunks, Joined::Used);
+            add(&self.counts.used_bytes, bytes);
+        }
+        if used == Use::Write && !keyed.written {
+            keyed.written = true;
+            add(&self.counts.written_views, 1);
+            let bytes = self.join(keyed.at.chunks, Joined::Written);
+            add(&self.counts.written_bytes, bytes);
+        }
+    }
+
+    /// Adds `span`'s chunks to `to`, and gives the bytes of those new to it.
+    fn join(&mut self, span: ChunkSpan, to: Joined) -> u64 {
+        let mut bytes = 0;
+        for key in span.keys() {
+            let set = match to {
+                Joined::Used => &mut self.used,
+                Joined::Written => &mut self.written,
+            };
+            if !set.insert(key) {
+                continue;
+            }
+            let counter = match to {
+                Joined::Used => &self.counts.used_chunks,
+                Joined::Written => &self.counts.written_chunks,
+            };
+            add(counter, 1);
+            bytes += self
+                .sections
+                .iter()
+                .find(|s| s.first == key.section_first)
+                .map_or(0, |s| s.chunk_bytes(key.index));
+        }
+        bytes
+    }
+}
+
+/// Which chunk set [`Pool::join`] adds to.
+#[derive(Clone, Copy)]
+enum Joined {
+    Used,
+    Written,
+}
+
+/// The pool's running totals: atomics, so the measure line never waits for
+/// the held lock.
+#[derive(Debug, Default)]
+pub struct PoolCounts {
+    keyed: AtomicU64,
+    crossing: AtomicU64,
+    no_section: AtomicU64,
+    used_chunks: AtomicU64,
+    used_bytes: AtomicU64,
+    written_views: AtomicU64,
+    written_chunks: AtomicU64,
+    written_bytes: AtomicU64,
+}
+
+/// Adds `n` to `counter`.
+fn add(counter: &AtomicU64, n: u64) {
+    counter.fetch_add(n, Ordering::Relaxed);
+}
+
+impl PoolCounts {
+    /// The totals now.
+    pub fn seen(&self) -> PoolSeen {
+        let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        PoolSeen {
+            keyed: load(&self.keyed),
+            crossing: load(&self.crossing),
+            no_section: load(&self.no_section),
+            used_chunks: load(&self.used_chunks),
+            used_bytes: load(&self.used_bytes),
+            written_views: load(&self.written_views),
+            written_chunks: load(&self.written_chunks),
+            written_bytes: load(&self.written_bytes),
+        }
+    }
+}
+
+/// [`PoolCounts`] as read for one line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PoolSeen {
+    /// GPU-visible views keyed by chunk in the run.
+    pub keyed: u64,
+    /// Of those, views across two chunks or more.
+    pub crossing: u64,
+    /// GPU-visible views whose pages are no known section's.
+    pub no_section: u64,
+    /// Distinct chunks the GPU used, and their bytes: the card memory a
+    /// twin of each would take.
+    pub used_chunks: u64,
+    pub used_bytes: u64,
+    /// Views the GPU wrote, and the distinct chunks they cover with their
+    /// bytes: what a chunk twin could not hold.
+    pub written_views: u64,
+    pub written_chunks: u64,
+    pub written_bytes: u64,
+}
+
+impl fmt::Display for PoolSeen {
+    /// The text the `[measure] sections` line ends with while the pool is
+    /// keyed: running totals only.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            ", pool views keyed {} (across a chunk {}, of no section {}), \
+             pool chunks GPU-used {} of {:#x} bytes, GPU-written {} of {:#x} bytes \
+             by {} views",
+            self.keyed,
+            self.crossing,
+            self.no_section,
+            self.used_chunks,
+            self.used_bytes,
+            self.written_chunks,
+            self.written_bytes,
+            self.written_views
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two sections: 40 pages from page 1 (one whole chunk and a short one
+    /// of 8 pages), and 4 pages from page 41.
+    fn sections() -> Vec<Section> {
+        vec![
+            Section {
+                first: 1,
+                pages: 40,
+                handle: 7,
+            },
+            Section {
+                first: 41,
+                pages: 4,
+                handle: 8,
+            },
+        ]
+    }
+
+    fn key(section_first: u64, index: u64) -> ChunkKey {
+        ChunkKey {
+            section_first,
+            index,
+        }
+    }
+
+    #[test]
+    fn a_page_maps_to_its_section_and_chunk() {
+        let s = sections();
+        let at = |page| chunk_span(&s, page, 1).map(|at| (at.chunks, at.offset));
+        assert_eq!(at(1), Some((ChunkSpan::One(key(1, 0)), 0)));
+        assert_eq!(
+            at(32),
+            Some((ChunkSpan::One(key(1, 0)), 31 * POOL_PAGE_BYTES))
+        );
+        assert_eq!(at(33), Some((ChunkSpan::One(key(1, 1)), 0)));
+        assert_eq!(
+            at(41),
+            Some((ChunkSpan::One(key(41, 0)), 0)),
+            "next section"
+        );
+        assert_eq!(at(0), None, "page 0 is never given");
+        assert_eq!(at(45), None, "past every section");
+    }
+
+    #[test]
+    fn a_sections_last_chunk_may_be_short() {
+        let s = sections();
+        assert_eq!(s[0].chunk_bytes(0), CHUNK_BYTES);
+        assert_eq!(s[0].chunk_bytes(1), 8 * POOL_PAGE_BYTES);
+        assert_eq!(s[0].chunk_bytes(2), 0);
+        assert_eq!(s[1].chunk_bytes(0), 4 * POOL_PAGE_BYTES);
+        assert_eq!(s[1].chunk_bytes(u64::MAX), 0);
+    }
+
+    #[test]
+    fn a_view_lies_in_one_chunk_or_crosses() {
+        let s = sections();
+        let inside = chunk_span(&s, 2, 31).unwrap();
+        assert_eq!(inside.chunks, ChunkSpan::One(key(1, 0)));
+        assert_eq!(inside.offset, POOL_PAGE_BYTES);
+        let across = chunk_span(&s, 30, 10).unwrap();
+        assert_eq!(across.chunks, ChunkSpan::Crosses(key(1, 0), key(1, 1)));
+        assert_eq!(across.offset, 29 * POOL_PAGE_BYTES);
+        assert_eq!(
+            across.chunks.keys().collect::<Vec<_>>(),
+            [key(1, 0), key(1, 1)]
+        );
+    }
+
+    #[test]
+    fn a_view_of_no_one_section_is_not_keyed() {
+        let s = sections();
+        assert_eq!(chunk_span(&s, 40, 2), None, "across two sections");
+        assert_eq!(chunk_span(&s, 50, 1), None, "an unknown section");
+        assert_eq!(chunk_span(&s, 1, 0), None, "no pages");
+        assert_eq!(chunk_span(&[], 1, 1), None, "no sections");
+    }
+
+    #[test]
+    fn arithmetic_past_u64_is_refused() {
+        let high = [Section {
+            first: u64::MAX - 1,
+            pages: 2,
+            handle: 0,
+        }];
+        assert_eq!(
+            chunk_span(&high, u64::MAX - 1, 2),
+            None,
+            "the end overflows"
+        );
+        assert_eq!(chunk_span(&high, u64::MAX, 1), None);
+        assert_eq!(chunk_span(&sections(), u64::MAX, 2), None);
+    }
+
+    fn view(page: u64, pages: u64) -> PoolView {
+        PoolView {
+            at: 0x1000_0000 + page * POOL_PAGE_BYTES,
+            len: pages * POOL_PAGE_BYTES,
+            page,
+            writable: true,
+            gpu_visible: true,
+        }
+    }
+
+    fn pool() -> Pool {
+        let mut pool = Pool::default();
+        for s in sections() {
+            pool.section(s);
+        }
+        pool
+    }
+
+    #[test]
+    fn three_aliases_of_one_page_use_one_chunk() {
+        let mut pool = pool();
+        for _ in 0..3 {
+            let mut keyed = pool.key(&view(5, 1)).unwrap();
+            pool.used(&mut keyed, Use::Read);
+        }
+        let seen = pool.counts().seen();
+        assert_eq!(seen.keyed, 3);
+        assert_eq!((seen.used_chunks, seen.used_bytes), (1, CHUNK_BYTES));
+        assert_eq!(seen.written_views, 0);
+    }
+
+    #[test]
+    fn a_view_adds_its_chunks_once_and_a_write_once_more() {
+        let mut pool = pool();
+        let mut keyed = pool.key(&view(30, 10)).unwrap();
+        pool.used(&mut keyed, Use::Read);
+        pool.used(&mut keyed, Use::Read);
+        let both = CHUNK_BYTES + 8 * POOL_PAGE_BYTES;
+        assert_eq!(pool.counts().seen().used_bytes, both);
+        pool.used(&mut keyed, Use::Write);
+        pool.used(&mut keyed, Use::Write);
+        let seen = pool.counts().seen();
+        assert_eq!((seen.used_chunks, seen.used_bytes), (2, both));
+        assert_eq!(seen.written_views, 1);
+        assert_eq!((seen.written_chunks, seen.written_bytes), (2, both));
+        assert_eq!(seen.crossing, 1);
+    }
+
+    #[test]
+    fn a_view_of_an_unknown_section_is_counted_not_keyed() {
+        let pool = pool();
+        assert_eq!(pool.key(&view(50, 1)), None);
+        let seen = pool.counts().seen();
+        assert_eq!((seen.keyed, seen.no_section), (0, 1));
+    }
+
+    #[test]
+    fn the_line_names_every_count() {
+        let seen = PoolSeen {
+            keyed: 3,
+            crossing: 1,
+            no_section: 2,
+            used_chunks: 4,
+            used_bytes: 0x80_0000,
+            written_views: 5,
+            written_chunks: 6,
+            written_bytes: 0x20_0000,
+        };
+        assert_eq!(
+            seen.to_string(),
+            ", pool views keyed 3 (across a chunk 1, of no section 2), pool chunks GPU-used 4 \
+             of 0x800000 bytes, GPU-written 6 of 0x200000 bytes by 5 views"
+        );
+    }
+}

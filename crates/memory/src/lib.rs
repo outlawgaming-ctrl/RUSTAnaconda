@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex, TryLockError};
 
 pub mod homes;
 pub mod list;
+pub mod pool;
 pub mod reads;
 pub mod sections;
 mod text;
