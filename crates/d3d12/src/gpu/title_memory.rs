@@ -21,6 +21,7 @@ use super::resolve::DrawResolver;
 use crate::completions::PAGE_BYTES;
 use crate::open_slot::{opened_meanwhile, release_wait, Claim, OpenSlot, ReleaseWait};
 use crate::options::Opening;
+use anaconda_measure::memory::TITLE_HEAPS_OPENED;
 use anaconda_memory::list::indirect::WrittenCounts;
 use anaconda_memory::list::replay::{refuse_all, Executed, Frame};
 use anaconda_memory::list::resolve::StopsRead;
@@ -56,6 +57,24 @@ pub struct TitleMemory {
     /// writes it; `None` when it allows it. Shared, so a dispatch refused
     /// for it takes the reason without a copy.
     writes_refused: Option<Arc<str>>,
+    /// Counts the heap in [`TITLE_HEAPS_OPENED`] while it is open.
+    _opened: HeapCounted,
+}
+
+/// A heap's bytes in [`TITLE_HEAPS_OPENED`], uncounted on drop.
+struct HeapCounted(u64);
+
+impl HeapCounted {
+    fn new(bytes: u64) -> HeapCounted {
+        TITLE_HEAPS_OPENED.add(bytes);
+        HeapCounted(bytes)
+    }
+}
+
+impl Drop for HeapCounted {
+    fn drop(&mut self) {
+        TITLE_HEAPS_OPENED.remove(self.0);
+    }
 }
 
 /// A buffer in a heap opened over existing memory must allow cross-adapter
@@ -134,6 +153,7 @@ impl TitleMemory {
             buffer,
             size,
             writes_refused: writes_refused.map(Arc::from),
+            _opened: HeapCounted::new(size),
         })
     }
 

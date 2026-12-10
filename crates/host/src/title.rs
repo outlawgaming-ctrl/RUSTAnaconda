@@ -5,7 +5,10 @@
 //! chosen from.
 
 use anaconda_loader::Executable;
-use anaconda_measure::memory::{host_rss, rust_heap, Holder, MemoryLine, VideoMemory};
+use anaconda_measure::memory::{
+    host_resident_split, host_rss, rust_heap, Holder, MemoryLine, VideoMemory, TITLE_HEAPS_OPENED,
+    TITLE_PAGE_VIEWS,
+};
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::HostCounters;
 use anaconda_native::{load, Outcome, Patching, Placement};
@@ -300,14 +303,27 @@ fn memory_line(
 ) -> MemoryLine {
     let bytes = |n: usize| Holder::Bytes(n as u64);
     let resources = anaconda_api::resource_counts();
-    let mut holders = vec![
+    let mut holders = Vec::new();
+    // Shared resident memory is mostly the title's page-file sections,
+    // private the host's own: heap, driver, compiler.
+    if let Some(split) = host_resident_split() {
+        holders.extend([
+            ("private resident", Holder::Bytes(split.private_resident)),
+            ("shared resident", Holder::Bytes(split.shared_resident)),
+            ("private commit", Holder::Bytes(split.private_commit)),
+            ("shared commit", Holder::Bytes(split.shared_commit)),
+        ]);
+    }
+    holders.extend([
+        ("title page views", TITLE_PAGE_VIEWS.holder()),
+        ("title heaps opened", TITLE_HEAPS_OPENED.holder()),
         ("committed resources", Holder::Bytes(resources.live)),
         ("committed made", Holder::Bytes(resources.made)),
         (
             "committed waiting to free",
             Holder::Bytes(resources.waiting),
         ),
-    ];
+    ]);
     let text = anaconda_api::draw_text_counts();
     holders.extend([
         ("draw text", bytes(text.live)),
