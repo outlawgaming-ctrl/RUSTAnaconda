@@ -303,6 +303,8 @@ fn a_quiet_twinned_page_is_trimmed_keeps_its_bytes_and_comes_back_on_use() {
     // A write after the trim faults once, lands, and marks the page.
     write(a, 8);
     assert_eq!(read(b), 8);
+    // The count is published at a job or a trim sample.
+    heaps.pool_trim_samples(1);
     assert!(pool().faults >= 1);
     drop((twin, again, heaps));
     for at in [a, b] {

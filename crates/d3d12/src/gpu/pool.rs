@@ -557,6 +557,8 @@ pub(crate) fn trim_sample(counts: &PoolCounts) -> bool {
     }
     if let Some(w) = watch().as_ref() {
         counts.trimmed(w.out_pages());
+        // Faults also between jobs, so the memory line is current.
+        counts.faults(w.faults());
     }
     true
 }

@@ -1695,7 +1695,8 @@ mod tests {
                 cpu as *mut c_void
             );
             let mut table = lock();
-            assert_eq!(table.map_pages(gpu, first, 2), Ok(true));
+            // Read-write over a read-write range: no access widened.
+            assert_eq!(table.map_pages(gpu, first, 2), Ok(false));
             let view = |at, len, page, gpu_visible| PoolView {
                 at,
                 len,
