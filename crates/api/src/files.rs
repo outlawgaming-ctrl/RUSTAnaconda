@@ -21,7 +21,7 @@ use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use windows_sys::Win32::Foundation::{
     GetLastError, SetLastError, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER,
-    ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE,
+    ERROR_IO_PENDING, ERROR_NOACCESS, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Globalization::{MultiByteToWideChar, WideCharToMultiByte};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -199,13 +199,19 @@ extern "win64" fn read_file(
     // SAFETY: the title's handle, buffer, count and `OVERLAPPED`, as it
     // gave them to the console's function.
     let ok = unsafe { ReadFile(file, buffer, bytes, read, overlapped) };
-    if let Some(id) = issued {
-        // SAFETY: this thread's last error, read at once.
-        let error = unsafe { GetLastError() };
-        let pending = ok == 0 && error == ERROR_IO_PENDING;
+    // SAFETY: this thread's last error, read at once.
+    let error = unsafe { GetLastError() };
+    if issued.is_some() || (ok == 0 && error == ERROR_NOACCESS) {
         with_run(|r| {
             if let Some(gpu) = r.gpu() {
-                gpu.read_returned(id, pending);
+                if let Some(id) = issued {
+                    gpu.read_returned(id, ok == 0 && error == ERROR_IO_PENDING);
+                }
+                // A write-protected pool page the read was not pinned
+                // over (step 67.11): the pool's twins leave.
+                if ok == 0 && error == ERROR_NOACCESS {
+                    gpu.read_refused();
+                }
             }
         });
         // SAFETY: sets this thread's last error only, back to the call's.
@@ -499,6 +505,7 @@ mod tests {
         Issued(u64, u64, u64, u8),
         Returned(u64, bool),
         Unseen,
+        Refused,
     }
 
     /// GPU memory that keeps what it is told of reads.
@@ -531,6 +538,10 @@ mod tests {
 
         fn read_returned(&self, id: u64, pending: bool) {
             self.0.lock().unwrap().push(Told::Returned(id, pending));
+        }
+
+        fn read_refused(&self) {
+            self.0.lock().unwrap().push(Told::Refused);
         }
     }
 
@@ -621,6 +632,46 @@ mod tests {
             reads.0.lock().unwrap().last(),
             Some(&Told::Returned(READ_ID, false))
         );
+    }
+
+    #[test]
+    fn a_read_into_a_read_only_page_is_told_refused_and_keeps_its_error() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY,
+        };
+        let reads = std::sync::Arc::new(Reads::default());
+        let root = game_folder("refused", 0x11);
+        let run = run_with(&reads, &root.0);
+        let file = open(&run, r"G:\data\a.bin", GENERIC_READ, 1, OPEN_EXISTING, 0);
+        assert_ne!(file, INVALID_HANDLE_VALUE);
+        // SAFETY: a fresh read-only allocation, freed below.
+        let buffer = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                PAGE,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READONLY,
+            )
+        }
+        .cast::<u8>();
+        assert!(!buffer.is_null());
+        let mut read = 0u32;
+        let ok = anaconda_native::with_current(&run, || {
+            read_file(file, buffer, 16, &mut read, std::ptr::null_mut())
+        });
+        assert_eq!(ok, 0);
+        // SAFETY: this thread's last error.
+        assert_eq!(unsafe { GetLastError() }, ERROR_NOACCESS);
+        assert_eq!(
+            reads.0.lock().unwrap()[1..],
+            [Told::Returned(READ_ID, false), Told::Refused]
+        );
+        // SAFETY: the handle and buffer made above.
+        unsafe {
+            CloseHandle(file);
+            VirtualFree(buffer.cast(), 0, MEM_RELEASE);
+        }
     }
 
     #[test]
