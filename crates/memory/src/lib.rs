@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, TryLockError};
 pub mod list;
 mod text;
 
-pub use text::{shader_text_bytes, ShaderText, TextId};
+pub use text::{shader_text_bytes, text_counts, Rebuild, ShaderText, TextCounts, TextId};
 
 /// A host GPU resource, by the number its owner gave it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -187,6 +187,39 @@ pub struct Released {
     pub bytes: u64,
     /// Dropping this frees the object's record and the memory.
     pub keep: Box<dyn Send>,
+}
+
+/// The committed resources the title released for good, kept until the
+/// host GPU can let go of them (docs/shader-draw-form.md §12.4 step 66).
+/// A list recorded before a release may be executed after it, against
+/// D3D12's rules, and still name the resource; so one released since the
+/// last execute is kept past the next one too, and let go only once that
+/// execute has settled.
+#[derive(Debug, Default)]
+pub struct ReleaseQueue {
+    /// Released since the last execute.
+    since_execute: Vec<Released>,
+    /// Released before the last execute: let go once it settles.
+    before_execute: Vec<Released>,
+}
+
+impl ReleaseQueue {
+    /// Keeps `released`.
+    pub fn push(&mut self, released: Released) {
+        self.since_execute.push(released);
+    }
+
+    /// At an execute, before its lists are replayed: those released since
+    /// the last one may be named by them, so they wait for it.
+    pub fn executing(&mut self) {
+        self.before_execute.append(&mut self.since_execute);
+    }
+
+    /// Those that no execute since can name, to let go of once the last
+    /// execute has settled.
+    pub fn due(&mut self) -> Vec<Released> {
+        std::mem::take(&mut self.before_execute)
+    }
 }
 
 impl fmt::Debug for Released {
@@ -1306,5 +1339,30 @@ mod tests {
         assert!(m.touched(0x10_8000, 0x10_0000 - 0x8000).is_empty());
         // To the end of the address space.
         assert_eq!(m.touched(0x20_0000, u64::MAX), [(0x20_0000, Freed::Whole)]);
+    }
+
+    /// A released resource of `resource`, holding nothing.
+    fn released(resource: u64) -> Released {
+        Released {
+            resource,
+            address: resource,
+            bytes: 0,
+            keep: Box::new(()),
+        }
+    }
+
+    #[test]
+    fn a_release_is_let_go_only_after_the_execute_that_follows_it() {
+        let mut queue = ReleaseQueue::default();
+        queue.push(released(1));
+        assert!(queue.due().is_empty(), "not before an execute");
+        queue.executing();
+        queue.push(released(2));
+        let due: Vec<_> = queue.due().iter().map(|r| r.resource).collect();
+        assert_eq!(due, [1], "the one before the execute, once it settled");
+        assert!(queue.due().is_empty(), "given once");
+        queue.executing();
+        let due: Vec<_> = queue.due().iter().map(|r| r.resource).collect();
+        assert_eq!(due, [2]);
     }
 }

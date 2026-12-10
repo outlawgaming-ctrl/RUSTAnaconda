@@ -166,6 +166,13 @@ pub fn with_run<R>(f: impl FnOnce(&RunContext) -> R) -> Option<R> {
     (!current.is_null()).then(|| f(unsafe { &*current }))
 }
 
+/// Runs `f` with `context` as this thread's run ([`with_run`]), as on a
+/// title thread: for tests of what a title call counts in its run.
+pub fn with_current<R>(context: &RunContext, f: impl FnOnce() -> R) -> R {
+    let _current = Current::set(context);
+    f()
+}
+
 /// Makes a context this thread's run until dropped.
 pub(crate) struct Current<'a> {
     outer: *const RunContext,
