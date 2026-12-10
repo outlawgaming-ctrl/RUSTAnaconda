@@ -6444,12 +6444,16 @@ compute, and drawn from what the waves exported.
     open in the held map, so `opened_at` answers its buffer with no caller
     changed; `close` skips a home, `bind_twin` answers it before any twin
     state changes, and the title RAM opened gauge and `opened()` leave it
-    out. A request inside a home is answered there (a commit gives its
-    address, anything else null). Twins and homes share
-    `ANACONDA_VRAM_MIB` and the card budget less 1 GiB. A free goes through
-    the same waits as any open region and never calls the host's free: a
-    release at the base drops the heap, length 0 inside is refused, a
-    decommit zeroes its pages and keeps them. Homes still held when the
+    out. A request inside a home is answered there (a commit that lies
+    wholly in the home gives its address, anything else null). Twins and
+    homes share `ANACONDA_VRAM_MIB` and the card budget less 1 GiB; a home
+    is not judged while an execute's twins are. A free goes through the
+    same waits as any open region and never calls the host's free, and
+    `VirtualFree`'s type reaches it: a `MEM_RELEASE` of length 0 at the
+    base drops the heap, one inside or one with a length is refused; a
+    `MEM_DECOMMIT`, of part or all of the home (length 0 at the base is
+    all of it), zeroes its pages and keeps them, the heap with them; one
+    of length 0 inside is refused. Homes still held when the
     heaps drop are leaked (`shortcut:`), as title threads may still write
     them. A start-up probe on the title's device, before the title runs
     (P1 made, aligned, zeroed; P2 and P3 CPU writes the GPU reads and GPU
@@ -6469,18 +6473,26 @@ compute, and drawn from what the waves exported.
     commit nothing (this part needs no switch, to size the slice), and,
     while homes are on, ends with the homes, their bytes, the time to make
     them, the bytes kept in RAM by reason, the host CPU bytes the
-    resolver's `title_readable` read through homes and the decommits kept;
+    host read through homes (the resolver's reads, the root tables of
+    `TitlePages`, the mesh arguments and the logged vertex bytes; a home
+    is never asked of the OS for readable pages, as it is committed for
+    its life) and the decommits kept; the probe says whether the
+    working-set query answers for a home's pages;
     the memory line gains `VRAM homes`.
     Limits: the queue's page pool, every physical-page view and every
     title-placed commit (title-chosen or several aliases; likely the bulk
     of title GPU memory) are not reached; nor reserves committed in parts,
     host-placed commits not declared write-combined, committed resources
-    (67.2) or textures. A home never moves or is evicted. A
-    `VirtualFree(MEM_DECOMMIT)` of length 0 is taken as a release. Host
-    reads other than the resolver's are not counted. A title that queries
+    (67.2) or textures. A home never moves or is evicted. The readable
+    checks of buffer views and physical ranges read no bytes and are not
+    counted. A title that queries
     or commits a home through the kernel's own `VirtualQueryEx` or
     `VirtualAlloc` sees the driver's mapping, not served or counted. On a
-    device removal no home is unmapped or released; the run stops. A
+    device removal no home is unmapped or released, and a removal while
+    homes are held is taken as fatal (title threads may fault through
+    the pointers) until R1 has run on hardware; a dispatch writing a home
+    through unordered access is not probed, so P6 (one such dispatch) is
+    needed before any default-on. A
     capture tool may miss CPU writes to a home (`TrackWrite` is not
     called).
     Proof: compiled for Linux and for a Windows target; the pure logic
