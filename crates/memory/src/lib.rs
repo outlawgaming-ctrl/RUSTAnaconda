@@ -107,6 +107,12 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
         false
     }
 
+    /// Counts the host's CPU read of `bytes` it found
+    /// [`homed`](GpuMemory::homed): uncached, so slow (design §2.1).
+    fn read_home(&self, bytes: u64) {
+        let _ = bytes;
+    }
+
     /// Whether `address` lies in memory [`allocate`](GpuMemory::allocate)
     /// gave and the title has not released.
     fn homed(&self, address: u64) -> bool {

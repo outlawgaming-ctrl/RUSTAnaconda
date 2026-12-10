@@ -43,6 +43,7 @@ use anaconda_watch::WriteWatch;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::c_void;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use windows::core::Interface;
@@ -119,12 +120,14 @@ fn place_writable_first<T>(
     }
 }
 
-/// A buffer of `size` bytes with `flags` placed at the start of `heap`.
+/// A buffer of `size` bytes with `flags` placed at the start of `heap`,
+/// which lies `over` (for the error).
 fn place_buffer(
     device: &ID3D12Device,
     heap: &ID3D12Heap,
     size: u64,
     flags: D3D12_RESOURCE_FLAGS,
+    over: &str,
 ) -> Result<ID3D12Resource, String> {
     let mut desc = buffer_desc(size);
     desc.Flags = flags;
@@ -142,7 +145,7 @@ fn place_buffer(
     }
     .map_err(|e| {
         format!(
-            "cannot place a {size:#x}-byte buffer with flags {:#x}: {e}",
+            "cannot place a {size:#x}-byte buffer with flags {:#x} over {over}: {e}",
             flags.0
         )
     })?;
@@ -169,8 +172,13 @@ impl TitleMemory {
         // SAFETY: a live heap.
         let size = unsafe { heap.GetDesc() }.SizeInBytes;
         let (buffer, writes_refused) = place_writable_first(|flags| {
-            place_buffer(device, &heap, size, flags)
-                .map_err(|e| format!("{e} over the memory at {address:p}"))
+            place_buffer(
+                device,
+                &heap,
+                size,
+                flags,
+                &format!("the memory at {address:p}"),
+            )
         })?;
         Ok(TitleMemory {
             heap,
@@ -211,6 +219,7 @@ impl TitleMemory {
             &heap,
             len,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            "a GPU upload heap",
         )?;
         let mut mapped = std::ptr::null_mut();
         // SAFETY: a live buffer, mapped for its life; the empty read range
@@ -477,6 +486,9 @@ pub(crate) struct SharedHeld {
     held: Mutex<Held>,
     /// Told when a region's open ends, made or failed.
     open_ended: Condvar,
+    /// Whether upload homes are on, read without the lock so a reader
+    /// with them off takes none.
+    homes_on: AtomicBool,
 }
 
 /// What [`SharedHeld::opened_at`] found of a region.
@@ -494,6 +506,17 @@ impl SharedHeld {
     /// ([`Held::region_of`]) wait only for short work.
     pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, Held>> {
         self.held.lock()
+    }
+
+    /// Counts the host's CPU read of `bytes` at `address` when it lies in
+    /// an upload home; takes no lock while homes are off.
+    pub(crate) fn read_title(&self, address: u64, bytes: u64) {
+        if !self.homes_on.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(home) = self.lock().unwrap().home_counts_at(address) {
+            home.read(bytes);
+        }
     }
 
     /// The region that holds `address`, opened on `device` (made
@@ -621,8 +644,9 @@ impl Held {
     /// The upload homes' counts, when `address` lies in a home: the
     /// host's CPU reads there are uncached, so slow (design §2.1).
     pub(crate) fn home_counts_at(&self, address: u64) -> Option<Arc<HomeCounts>> {
+        let homes = self.homes.as_ref()?;
         self.home_of(address)?;
-        self.homes.clone()
+        Some(homes.clone())
     }
 
     /// Drops the region at `base` from the map, which a free took whole.
@@ -947,6 +971,7 @@ impl TitleHeaps {
     pub fn with_upload_homes(mut self, available: bool, adapter: Option<Adapter>) -> TitleHeaps {
         let counts = Arc::new(HomeCounts::default());
         self.held.lock().unwrap().homes = Some(counts.clone());
+        self.held.homes_on.store(true, Ordering::Relaxed);
         self.homes = Some(Homes {
             counts,
             available,
@@ -1139,7 +1164,12 @@ impl TitleHeaps {
                 .video_memory()
                 .map(|v| (v.local.budget, v.local.usage)),
         };
-        // Homes and twins share the one cap.
+        // Homes and twins share the one cap: no home is made while these
+        // are judged and made (the lock order: replay, making, held).
+        let _making = self
+            .homes
+            .as_ref()
+            .map(|h| h.making.lock().unwrap_or_else(PoisonError::into_inner));
         let held = self.card_bytes();
         let mut pending = 0u64;
         wanted
@@ -1342,7 +1372,9 @@ impl TitleHeaps {
             return false;
         }
         for (base, how) in touched {
-            if how == Freed::Whole {
+            // Only a release (length 0) lets go of a home; a decommit of
+            // all of it keeps it, zeroed.
+            if how == Freed::Whole && (len == 0 || held.home_of(base).is_none()) {
                 held.forget(base);
             }
         }
@@ -1462,7 +1494,10 @@ impl GpuMemory for TitleHeaps {
     }
 
     fn release(&self, address: u64, len: u64, free: &mut dyn FnMut() -> bool) -> bool {
-        let home = self.held.lock().unwrap().home_of(address);
+        let home = self
+            .homes
+            .as_ref()
+            .and_then(|_| self.held.lock().unwrap().home_of(address));
         let counts = self.homes.as_ref().map(|h| h.counts.clone());
         // A home is no host memory: the host's free is never called.
         let mut home_free = home.map(|(base, home_len)| {
@@ -1470,6 +1505,9 @@ impl GpuMemory for TitleHeaps {
                 HomeFree::Release => true,
                 HomeFree::NotHome | HomeFree::Refuse => false,
                 HomeFree::Decommit { offset, len } => {
+                    // shortcut: zeroed with the replay and held locks taken,
+                    // so a large decommit stalls recording meanwhile; zero
+                    // after dropping held if a run shows the wait.
                     // SAFETY: inside the home, mapped while it is held; no
                     // GPU work can use it, as the free settles first.
                     unsafe { std::ptr::write_bytes((base + offset) as *mut u8, 0, len as usize) };
@@ -1548,8 +1586,14 @@ impl GpuMemory for TitleHeaps {
         self.homes.is_some()
     }
 
+    fn read_home(&self, bytes: u64) {
+        if let Some(homes) = &self.homes {
+            homes.counts.read(bytes);
+        }
+    }
+
     fn homed(&self, address: u64) -> bool {
-        self.held.lock().unwrap().home_of(address).is_some()
+        self.homes.is_some() && self.held.lock().unwrap().home_of(address).is_some()
     }
 
     fn region(&self, address: u64) -> Option<(u64, u64)> {
@@ -1810,6 +1854,15 @@ fn resident_pages(address: u64, end: u64, ok: impl Fn(u32) -> bool) -> Option<bo
         all &= ok(((page.flags >> 4) & 0x7ff) as u32);
     }
     Some(all)
+}
+
+/// Whether the working-set query, [`readable`]'s fast path, answers for
+/// every page of the `len` bytes at `address`.
+pub(crate) fn in_working_set(address: u64, len: u64) -> bool {
+    address
+        .checked_add(len)
+        .and_then(|end| resident_pages(address, end, |_| true))
+        .is_some()
 }
 
 /// Whether every page of the `len` bytes at `address` is committed and

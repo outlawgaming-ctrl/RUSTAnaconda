@@ -156,10 +156,18 @@ fn h4_a_release_drops_the_home_and_a_decommit_zeroes_and_keeps_it() {
     assert_eq!(cpu(at, 4096), vec![0x77; 4096], "the page before stays");
     assert_eq!(cpu(at + 4096, 4096), vec![0; 4096], "the page decommitted");
     assert!(heaps.homed(at), "kept");
+    // A decommit of all of it keeps it too, every byte zeroed.
+    // SAFETY: inside the home.
+    unsafe { std::ptr::write_bytes(at as *mut u8, 0x77, 8192) };
+    assert!(heaps.release(at, 2 * HOME_ALIGNMENT, &mut || panic!("no host free")));
+    assert!(heaps.homed(at), "kept whole");
+    assert_eq!(cpu(at, 8192), vec![0; 8192], "zeroed whole");
+    let homes = heaps.counters().unwrap().homes.unwrap();
+    assert_eq!((homes.homes, homes.decommits), (1, 2));
     assert!(heaps.release(at, 0, &mut || panic!("no host free")));
     assert!(heaps.find(at).is_none() && !heaps.homed(at));
     let homes = heaps.counters().unwrap().homes.unwrap();
-    assert_eq!((homes.homes, homes.home_bytes, homes.decommits), (0, 0, 1));
+    assert_eq!((homes.homes, homes.home_bytes, homes.decommits), (0, 0, 2));
     let again = home(&heaps);
     assert!(heaps.release(again, 0, &mut || false));
 }

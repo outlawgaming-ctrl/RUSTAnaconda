@@ -14,7 +14,7 @@
 use super::blit::{buffer_desc, committed};
 use super::context::GpuContext;
 use super::tiles::{read_back, run_once};
-use super::title_memory::{readable, TitleMemory};
+use super::title_memory::{in_working_set, readable, TitleMemory};
 use anaconda_memory::homes::HOME_ALIGNMENT;
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, GENERIC_READ, HANDLE};
@@ -119,6 +119,16 @@ pub fn probe(gpu: &GpuContext) -> Result<(), String> {
                 "P4: the OS does not say the mapped pages are committed and readable".into(),
             );
         }
+        // Not answered there, each host check of a home takes the slower
+        // region by region query.
+        eprintln!(
+            "[graphics] upload homes: P4: the working-set query {} the mapped pages",
+            if in_working_set(mapped, PROBE_BYTES) {
+                "answers for"
+            } else {
+                "does not answer for"
+            }
+        );
         file_read(gpu, &home).map_err(|e| format!("P5: {e}"))
     })();
     if checked.is_err() {

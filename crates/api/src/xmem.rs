@@ -23,7 +23,7 @@ use anaconda_watch::MEM_WRITE_WATCH;
 use std::ffi::c_void;
 
 /// With `MEM_PHYSICAL` (served by `physical`), the range takes the
-/// title's placeholder (run 28); without it (run 35) the host reserves one.
+/// title's placeholder; without it the host reserves one.
 const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
 /// `MEM_RELEASE`: a free gives back a whole allocation.
 const MEM_RELEASE: u32 = 0x8000;
@@ -147,7 +147,13 @@ extern "win64" fn x_mem_virtual_alloc(
 fn home(run: &RunContext, address: u64, len: u64, allocation: u32, protection: u32) -> Option<u64> {
     let gpu = run.gpu()?;
     if address != 0 && gpu.homed(address) {
-        return Some(if allocation & MEM_COMMIT != 0 {
+        let inside = gpu.region(address).is_some_and(|(base, home_len)| {
+            len != 0
+                && address
+                    .checked_add(len)
+                    .is_some_and(|end| end <= base + home_len)
+        });
+        return Some(if inside && allocation & MEM_COMMIT != 0 {
             address
         } else {
             0
@@ -211,9 +217,33 @@ extern "win64" fn virtual_free(address: *mut c_void, size: usize, free_type: u32
     let freed = if free_type & MEM_PRESERVE_PLACEHOLDER != 0 {
         host()
     } else {
-        free(address as u64, size as u64, host)
+        let len = with_run(|r| home_free_len(r, address as u64, size as u64, free_type));
+        match len.unwrap_or(Some(size as u64)) {
+            Some(len) => free(address as u64, len, host),
+            None => false,
+        }
     };
     i32::from(freed)
+}
+
+/// The length a `VirtualFree` of `size` bytes at `address` with
+/// `free_type` frees, as `GpuMemory::release` takes it (0: a release of
+/// the whole allocation), or `None` when the OS would refuse it. Only a
+/// home needs this, as no host free sees it: a decommit of size 0 at its
+/// base is of all of it, and a release names no size.
+fn home_free_len(run: &RunContext, address: u64, size: u64, free_type: u32) -> Option<u64> {
+    let Some(gpu) = run.gpu().filter(|g| g.homed(address)) else {
+        return Some(size);
+    };
+    match (free_type & MEM_RELEASE != 0, size) {
+        (true, 0) => Some(0),
+        (true, _) => None,
+        (false, 0) => gpu
+            .region(address)
+            .filter(|&(base, _)| base == address)
+            .map(|(_, len)| len),
+        (false, size) => Some(size),
+    }
 }
 
 /// Whether the import `name` (`dll!function`) is the kernel's
@@ -508,6 +538,13 @@ mod tests {
                 .any(|&at| (at..at + HOME_BYTES).contains(&address))
         }
 
+        fn region(&self, address: u64) -> Option<(u64, u64)> {
+            let made = self.made.lock().unwrap();
+            made.iter()
+                .find(|&&at| (at..at + HOME_BYTES).contains(&address))
+                .map(|&at| (at, HOME_BYTES))
+        }
+
         fn release(&self, _: u64, _: u64, _: &mut dyn FnMut() -> bool) -> bool {
             true
         }
@@ -536,6 +573,23 @@ mod tests {
             Some(HOME_AT + 0x1000)
         );
         assert_eq!(home(&run, HOME_AT, 0x1000, 0x2000, COHERENT), Some(0));
+        assert_eq!(
+            home(&run, HOME_AT + 0x1000, HOME_BYTES, 0x1000, COHERENT),
+            Some(0),
+            "past the home's end"
+        );
+        // The free type: a decommit of size 0 at the base is of all of it;
+        // inside it, or a release with a size, the OS refuses.
+        assert_eq!(home_free_len(&run, HOME_AT, 0, 0x4000), Some(HOME_BYTES));
+        assert_eq!(home_free_len(&run, HOME_AT + 0x1000, 0, 0x4000), None);
+        assert_eq!(home_free_len(&run, HOME_AT, 0x1000, 0x4000), Some(0x1000));
+        assert_eq!(home_free_len(&run, HOME_AT, 0, MEM_RELEASE), Some(0));
+        assert_eq!(home_free_len(&run, HOME_AT, 0x1000, MEM_RELEASE), None);
+        assert_eq!(
+            home_free_len(&run, 0x10_0000, 0, 0x4000),
+            Some(0),
+            "not a home"
+        );
         // A decommit of a home is counted; a release is not.
         assert!(release(&run, HOME_AT, 0x1000, &mut || false));
         assert!(release(&run, HOME_AT, 0, &mut || false));
