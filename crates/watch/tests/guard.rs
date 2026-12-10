@@ -5,7 +5,7 @@
 
 #![cfg(windows)]
 
-use anaconda_watch::guard::{install, present, protect, trim};
+use anaconda_watch::guard::{install, present, protect, trim, writable_now};
 use anaconda_watch::Trim;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -136,6 +136,20 @@ fn p2_and_p3_a_write_to_a_protected_view_faults_once_lands_and_spares_the_other_
     assert_eq!((read(second + PAGE + 9), read(second + PAGE + 10)), (4, 5));
     assert_eq!(read(first + 5), 3);
     WATCHED.lock().unwrap().clear();
+}
+
+#[test]
+fn p4_a_stale_fault_finds_its_page_writable_again() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let section = Section::new(1);
+    let at = section.views[0];
+    assert!(writable_now(at + 8));
+    protect(at, PAGE, false).unwrap();
+    assert!(!writable_now(at + 8), "protected: the fault is real");
+    // Restored by another thread while the fault waited: made again.
+    protect(at, PAGE, true).unwrap();
+    assert!(writable_now(at + 8));
+    assert!(!writable_now(0), "nothing mapped there");
 }
 
 #[test]

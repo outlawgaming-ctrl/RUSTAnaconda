@@ -19,7 +19,9 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     EXCEPTION_POINTERS,
 };
 use windows_sys::Win32::System::Memory::{
-    VirtualProtect, VirtualUnlock, PAGE_READONLY, PAGE_READWRITE,
+    VirtualProtect, VirtualQuery, VirtualUnlock, MEMORY_BASIC_INFORMATION, MEM_COMMIT,
+    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE,
+    PAGE_WRITECOPY,
 };
 
 /// Ask to be called before handlers already registered.
@@ -51,6 +53,28 @@ pub fn protect(at: u64, len: u64, writable: bool) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Whether the page at `address` is committed and writable now: a write
+/// fault there was raised while another thread made it writable again
+/// (a stale fault), so the write is to be made once more.
+pub fn writable_now(address: u64) -> bool {
+    const WRITABLE: u32 =
+        PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    // SAFETY: all-zero is a valid MEMORY_BASIC_INFORMATION.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: asks about an address only; the OS fills `info` or fails.
+    let filled = unsafe {
+        VirtualQuery(
+            address as usize as *const c_void,
+            &mut info,
+            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    filled != 0
+        && info.State == MEM_COMMIT
+        && info.Protect & PAGE_GUARD == 0
+        && info.Protect & WRITABLE != 0
 }
 
 /// The most records one working-set query asks about.
