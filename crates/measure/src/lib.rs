@@ -612,13 +612,22 @@ pub enum Hatch {
     /// and kept committed, as card memory cannot be decommitted in place.
     /// Counted once per decommit. Removed with residency (design step 9).
     UploadHomeDecommitKept,
+    /// The host's commit was over `ANACONDA_RAM_MIB` (§12.4 step 67.8):
+    /// the kept draw text and untaken compute entries were dropped, to be
+    /// made again if asked for. Counted once per shed. Removed when
+    /// residency gives system RAM a budget of its own (design step 9).
+    RamCapShed,
+    /// The host's commit was still over `ANACONDA_RAM_MIB` at the check
+    /// after a shed: the run was ended with its full report. Counted once.
+    /// Removed with [`Hatch::RamCapShed`].
+    RamCapStopped,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 78] = [
+    pub const ALL: [Hatch; 80] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -697,6 +706,8 @@ impl Hatch {
         Hatch::UploadHomeSpilled,
         Hatch::UploadHomeNotDeclared,
         Hatch::UploadHomeDecommitKept,
+        Hatch::RamCapShed,
+        Hatch::RamCapStopped,
     ];
 
     /// The hatch's position in [`Self::ALL`].

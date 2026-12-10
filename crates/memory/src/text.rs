@@ -308,6 +308,21 @@ impl ShaderText {
     }
 }
 
+/// Drops every rebuildable text held, as the bound would, to be made again
+/// when asked for: what the RAM cap sheds (§12.4 step 67.8). Returns the
+/// bytes of text dropped.
+pub fn shed() -> usize {
+    let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut dropped = 0;
+    for text in held.drain(..).filter_map(|text| text.upgrade()) {
+        if matches!(*text.slot(), Slot::Held(_)) {
+            dropped += text.len;
+        }
+        text.evict();
+    }
+    dropped
+}
+
 impl Drop for ShaderText {
     fn drop(&mut self) {
         let slot = self.text.get_mut().unwrap_or_else(PoisonError::into_inner);
@@ -494,6 +509,24 @@ mod tests {
         // No other test here keeps code, so the counts are exact.
         assert_eq!(after.code_bytes + LONG, before.code_bytes, "{after:?}");
         assert_eq!(after.code_kept + 1, before.code_kept);
+    }
+
+    #[test]
+    fn a_shed_drops_every_rebuildable_text_and_keeps_the_others() {
+        let _one = COUNTING.lock().unwrap_or_else(PoisonError::into_inner);
+        let made = Arc::new(AtomicU64::new(0));
+        let kept = ShaderText::new("s".repeat(LONG));
+        let a = rebuildable('p', usize::MAX, &made, Some("p".repeat(LONG)));
+        let b = rebuildable('q', usize::MAX, &made, Some("q".repeat(LONG)));
+        let before = text_counts();
+        assert!(shed() >= 2 * LONG);
+        assert!(!held(&a) && !held(&b) && held(&kept));
+        assert!(fell_by(before.live, 2 * LONG));
+        assert!(text_counts().evicted >= before.evicted + 2);
+        // Asked for again, it is made again and held again.
+        assert_eq!(a.text().as_deref(), Some("p".repeat(LONG).as_str()));
+        assert!(held(&a) && made.load(Ordering::Relaxed) == 1);
+        assert!(text_counts().rebuilt > before.rebuilt);
     }
 
     #[test]

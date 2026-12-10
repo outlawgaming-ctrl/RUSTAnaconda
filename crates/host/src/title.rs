@@ -6,8 +6,8 @@
 
 use anaconda_loader::Executable;
 use anaconda_measure::memory::{
-    host_resident_split, host_rss, rust_heap, Holder, MemoryLine, VideoMemory, TITLE_HEAPS_OPENED,
-    TITLE_PAGE_VIEWS,
+    biggest, cap_step, cap_stop_text, host_resident_split, host_rss, rust_heap, size_text, CapStep,
+    Holder, MemoryLine, VideoMemory, TITLE_HEAPS_OPENED, TITLE_PAGE_VIEWS,
 };
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::HostCounters;
@@ -16,6 +16,7 @@ use anaconda_scan::isa::HostIsa;
 use anaconda_scan::{plan, scan, Caps};
 use anaconda_stub::{Policy, Sink, StubLog};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -47,6 +48,31 @@ pub struct MemoryLines {
     pub every: u64,
     /// Where a line is written.
     pub write: Box<dyn Fn(&str) + Send + Sync>,
+    /// The most bytes the host may commit, private and shared
+    /// ([`RAM_CAP_SWITCH`], §12.4 step 67.8); 0 for no cap.
+    pub cap_bytes: u64,
+    /// Where the run's report goes when it is stopped at the cap.
+    pub on_cap: Box<dyn FnOnce(Ended) + Send>,
+}
+
+/// The switch capping the host's commit in a title run.
+pub const RAM_CAP_SWITCH: &str = "ANACONDA_RAM_MIB";
+
+/// How often the host's commit is read against [`RAM_CAP_SWITCH`]: one
+/// system call a check, on a thread of its own, as a load can commit
+/// gigabytes between two frames.
+const RAM_CAP_CHECK: Duration = Duration::from_millis(250);
+
+/// The RAM cap's biggest holders named when it stops a run.
+const RAM_CAP_HOLDERS: usize = 4;
+
+/// Set by the first thread to stop the run (time limit or RAM cap), so
+/// only one reports. A global, as the process ends with it.
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// Whether this caller is the first to end the run, and so reports it.
+fn first_to_end() -> bool {
+    !ENDING.swap(true, Ordering::SeqCst)
 }
 
 /// What the host GPU's replay has cost and holds so far, read when the
@@ -74,6 +100,12 @@ pub fn run(
     memory: MemoryLines,
     limit: Option<Limit>,
 ) -> Result<Ended, String> {
+    if memory.cap_bytes != 0 && host_resident_split().is_none() {
+        return Err(format!(
+            "{RAM_CAP_SWITCH} needs a system that reports the process's commit split \
+             (Windows 10 22H2 with the September 2023 update or later); unset it to run here"
+        ));
+    }
     let at = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
     let file = std::fs::read(path).map_err(|e| at(&e))?;
     let exe = Executable::parse(&file).map_err(|e| at(&e))?;
@@ -122,23 +154,55 @@ pub fn run(
         }
     };
     let (lines_counts, lines_vram) = (Arc::clone(&host_counts), Arc::clone(&vram));
-    let MemoryLines { every, write } = memory;
+    let MemoryLines {
+        every,
+        write,
+        cap_bytes,
+        on_cap,
+    } = memory;
+    let write: Arc<dyn Fn(&str) + Send + Sync> = Arc::from(write);
+    let line_write = Arc::clone(&write);
     anaconda_api::memory_line_every(
         every,
-        Box::new(move |frame| write(&memory_text(Some(frame), lines_counts(), lines_vram()))),
+        Box::new(move |frame| line_write(&memory_text(Some(frame), lines_counts(), lines_vram()))),
     );
     if let Some((after, report)) = limit {
         let (stubs, hatches) = (Arc::clone(&stubs), Arc::clone(&hatches));
         let (host_counts, vram) = (Arc::clone(&host_counts), Arc::clone(&vram));
         std::thread::spawn(move || {
             std::thread::sleep(after);
+            if !first_to_end() {
+                return;
+            }
             let host = host_counts();
             let counters = counters_text(&hatches, host);
             let memory = memory_text(None, host, vram());
-            report(at_limit(after, &stubs, &hatches, counters, memory));
+            let reason = format!(
+                "still going after {} s (ANACONDA_RUN_SECONDS)",
+                after.as_secs()
+            );
+            report(stopped(reason, &stubs, &hatches, counters, memory));
             // The title's threads cannot be stopped one by one: the process ends.
             std::process::exit(1);
         });
+    }
+    if cap_bytes != 0 {
+        let (stubs, hatches) = (Arc::clone(&stubs), Arc::clone(&hatches));
+        let (host_counts, vram) = (Arc::clone(&host_counts), Arc::clone(&vram));
+        std::thread::Builder::new()
+            .name("ram cap".into())
+            .spawn(move || {
+                ram_cap(
+                    cap_bytes,
+                    &stubs,
+                    &hatches,
+                    &host_counts,
+                    &vram,
+                    &*write,
+                    on_cap,
+                )
+            })
+            .map_err(|e| format!("{RAM_CAP_SWITCH}: its thread: {e}"))?;
     }
     // SAFETY: the title is x86-64 Win64 code; this is what the host is for.
     let outcome = unsafe { loaded.run() }.map_err(|e| at(&e))?;
@@ -302,20 +366,91 @@ fn outcome_text(outcome: &Outcome) -> String {
     }
 }
 
-/// A run's report at its time limit, `after`, as it stands, with its
-/// measure line `counters` and memory line `memory`.
-fn at_limit(
-    after: Duration,
+/// Checks the host's commit against `cap` bytes every [`RAM_CAP_CHECK`]
+/// (§12.4 step 67.8): over it, drops what can be made again and writes one
+/// line; still over it at the next check, reports the run to `on_cap` and
+/// ends the process. Returns only when another thread is ending the run.
+fn ram_cap(
+    cap: u64,
+    stubs: &StubLog,
+    hatches: &HatchTally,
+    host_counts: &HostCounts,
+    vram: &VramCounts,
+    write: &(dyn Fn(&str) + Send + Sync),
+    on_cap: Box<dyn FnOnce(Ended) + Send>,
+) {
+    let mut shed_last = false;
+    loop {
+        std::thread::sleep(RAM_CAP_CHECK);
+        // Read at the start, so it is known here: a None now is a passing
+        // refusal of the call, checked again next time.
+        let Some(split) = host_resident_split() else {
+            continue;
+        };
+        match cap_step(cap, split.commit(), shed_last) {
+            CapStep::Under => shed_last = false,
+            CapStep::Shed => {
+                let text = anaconda_memory::shed_text();
+                let entries = anaconda_api::shed_compute_entries();
+                hatches.add(Hatch::RamCapShed);
+                write(&format!(
+                    "[measure] {RAM_CAP_SWITCH}: host commit {} over the cap {}: dropped {} of draw text and {} of compute entries",
+                    size_text(split.commit()),
+                    size_text(cap),
+                    size_text(text as u64),
+                    size_text(entries as u64)
+                ));
+                shed_last = true;
+            }
+            CapStep::Stop => {
+                hatches.add(Hatch::RamCapStopped);
+                if !first_to_end() {
+                    return;
+                }
+                let host = host_counts();
+                let line = memory_line(None, host, vram());
+                let ram: Vec<_> = line
+                    .holders
+                    .iter()
+                    .copied()
+                    .filter(|(name, _)| holds_ram(name))
+                    .collect();
+                let reason = cap_stop_text(cap, split, line.heap, &biggest(&ram, RAM_CAP_HOLDERS));
+                let counters = counters_text(hatches, host);
+                let memory = memory_text(None, host, vram());
+                on_cap(stopped(reason, stubs, hatches, counters, memory));
+                // As at the time limit: the process ends.
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+/// Whether the memory line's holder `name` keeps system RAM of the host's
+/// own: not the commit split it is ranked against, the GPU's committed
+/// resources or the card's memory.
+fn holds_ram(name: &str) -> bool {
+    const NOT_RAM: [&str; 5] = [
+        "private ",
+        "shared ",
+        "committed ",
+        "VRAM ",
+        "game memory in VRAM",
+    ];
+    !NOT_RAM.iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// A run's report when it was stopped for `reason`, as it stands, with
+/// its measure line `counters` and memory line `memory`.
+fn stopped(
+    reason: String,
     stubs: &StubLog,
     hatches: &HatchTally,
     counters: String,
     memory: String,
 ) -> Ended {
     Ended {
-        outcome: format!(
-            "the run stopped: still going after {} s (ANACONDA_RUN_SECONDS)",
-            after.as_secs()
-        ),
+        outcome: format!("the run stopped: {reason}"),
         stubs: stubs.report_text(),
         hatches: hatch_text(hatches),
         counters,
@@ -418,6 +553,13 @@ fn memory_line(
             ),
             ("host text queued", bytes(host.compile.queued_text_bytes)),
         ]);
+        if host.twins.is_some() || host.homes.is_some() {
+            // Title memory in card memory; a twin's region keeps its system
+            // RAM copy too, a home's does not.
+            let twins = host.twins.map_or(0, |t| t.twin_bytes);
+            let homes = host.homes.map_or(0, |h| h.home_bytes);
+            holders.push(("game memory in VRAM", Holder::Bytes(twins + homes)));
+        }
         if let Some(twins) = host.twins {
             holders.push(("VRAM twins", Holder::Bytes(twins.twin_bytes)));
         }
@@ -509,8 +651,8 @@ mod tests {
         let stubs = StubLog::with_sink(Policy::Log, Box::new(|_| ()));
         let hatches = HatchTally::new();
         hatches.add(Hatch::GraphicsNotServed);
-        let ended = at_limit(
-            Duration::from_secs(300),
+        let ended = stopped(
+            "still going after 300 s (ANACONDA_RUN_SECONDS)".into(),
             &stubs,
             &hatches,
             "c".into(),
@@ -582,7 +724,10 @@ mod tests {
         };
         let text = memory_text(None, Some(on), None);
         let lines: Vec<&str> = text.lines().collect();
-        assert!(lines[0].ends_with(", VRAM twins 3.0 MiB"), "{text}");
+        assert!(
+            lines[0].ends_with(", game memory in VRAM 3.0 MiB, VRAM twins 3.0 MiB"),
+            "{text}"
+        );
         assert!(lines[1].ends_with(&twins.to_string()), "{text}");
         assert!(lines[1].contains(", twins 2 of 0x300000 bytes"), "{text}");
     }
@@ -602,7 +747,10 @@ mod tests {
         };
         let text = memory_text(None, Some(on), None);
         let lines: Vec<&str> = text.lines().collect();
-        assert!(lines[0].ends_with(", VRAM homes 2.0 MiB"), "{text}");
+        assert!(
+            lines[0].ends_with(", game memory in VRAM 2.0 MiB, VRAM homes 2.0 MiB"),
+            "{text}"
+        );
         assert!(lines[1].ends_with(&homes.to_string()), "{text}");
     }
 
@@ -654,6 +802,75 @@ mod tests {
     }
 
     #[test]
+    fn game_memory_in_vram_adds_the_twins_and_the_homes() {
+        let host = HostCounters {
+            twins: Some(anaconda_memory::twins::TwinsSeen {
+                twin_bytes: 3 << 20,
+                ..Default::default()
+            }),
+            homes: Some(anaconda_memory::homes::HomesSeen {
+                home_bytes: 2 << 20,
+                ..Default::default()
+            }),
+            ..HostCounters::default()
+        };
+        let line = memory_line(None, Some(host), None).to_string();
+        assert!(
+            line.ends_with(", game memory in VRAM 5.0 MiB, VRAM twins 3.0 MiB, VRAM homes 2.0 MiB"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn the_ram_cap_ranks_only_the_hosts_own_ram() {
+        let line = memory_line(None, Some(HostCounters::default()), None);
+        let ram: Vec<&str> = line
+            .holders
+            .iter()
+            .map(|(name, _)| *name)
+            .filter(|name| holds_ram(name))
+            .collect();
+        assert!(
+            ram.contains(&"title page views") && ram.contains(&"draw text"),
+            "{ram:?}"
+        );
+        for name in [
+            "private commit",
+            "shared resident",
+            "committed resources",
+            "VRAM twins",
+            "game memory in VRAM",
+        ] {
+            assert!(!holds_ram(name), "{name}");
+        }
+    }
+
+    /// Off a system that reports the commit split, a set cap refuses the
+    /// run before anything is read or loaded.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_ram_cap_that_cannot_be_read_refuses_the_run() {
+        let e = run(
+            Path::new("/no/such/title.exe"),
+            Policy::Log,
+            Placement::Preferred,
+            Box::new(|_| ()),
+            None,
+            anaconda_d3d12::Options::from_switches(&anaconda_switch::Switches::defaults()).unwrap(),
+            MemoryLines {
+                every: 0,
+                write: Box::new(|_| ()),
+                cap_bytes: 1 << 20,
+                on_cap: Box::new(|_| ()),
+            },
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(e.starts_with("ANACONDA_RAM_MIB needs a system"), "{e}");
+    }
+
+    #[test]
     fn an_unreadable_file_names_its_path() {
         let e = run(
             Path::new("/no/such/title.exe"),
@@ -665,6 +882,8 @@ mod tests {
             MemoryLines {
                 every: 0,
                 write: Box::new(|_| ()),
+                cap_bytes: 0,
+                on_cap: Box::new(|_| ()),
             },
             None,
         )

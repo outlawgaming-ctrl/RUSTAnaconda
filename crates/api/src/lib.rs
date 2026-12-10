@@ -42,7 +42,8 @@ pub use device::{
     MemoryLineWriter, ResourceCounts,
 };
 pub use shaders::{
-    compute_entries_bytes, compute_entries_left, draw_text_counts, ComputeEntriesLeft, Described,
+    compute_entries_bytes, compute_entries_left, draw_text_counts, shed_compute_entries,
+    ComputeEntriesLeft, Described,
 };
 
 mod audio;

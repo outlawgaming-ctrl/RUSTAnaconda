@@ -1906,8 +1906,16 @@ impl ComputeEntries {
         self.by_program
             .insert(program, Untaken::Made(Box::new(entry), code));
         self.order.push_back(program);
-        while self.made_bytes() > bound && self.order.len() > 1 {
-            let oldest = self.order.pop_front().expect("more than one");
+        self.trim(bound, 1);
+    }
+
+    /// Drops the oldest made entries, keeping their code, until those left
+    /// hold at most `bound` bytes or only the newest `keep` are left.
+    fn trim(&mut self, bound: usize, keep: usize) {
+        while self.made_bytes() > bound && self.order.len() > keep {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
             let Some(Untaken::Made(entry, code)) = self.by_program.remove(&oldest) else {
                 unreachable!("the order holds only made programs");
             };
@@ -1937,6 +1945,19 @@ pub fn compute_entries_left() -> ComputeEntriesLeft {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .left
+}
+
+/// Drops every made compute entry the host has not taken, keeping its
+/// code to lower it again if asked for (counted rebuilt, as past the
+/// bound): what the RAM cap sheds (§12.4 step 67.8). Returns the bytes of
+/// entries dropped.
+pub fn shed_compute_entries() -> usize {
+    let mut entries = COMPUTE_ENTRIES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let before = entries.made_bytes();
+    entries.trim(0, 0);
+    before - entries.made_bytes()
 }
 
 /// The bytes the untaken compute entries hold, their HLSL, program dwords,
@@ -3466,6 +3487,21 @@ pub(crate) mod tests {
         entries.insert(8, sized_entry("abcd", 1, 0), code_of(1), 1);
         assert_eq!((entries.left.entries, entries.left.evicted), (1, 1));
         assert_eq!(entries.order, [8]);
+    }
+
+    #[test]
+    fn a_trim_to_nothing_drops_every_made_entry_and_keeps_its_code() {
+        let mut entries = ComputeEntries::new();
+        for program in 0..3 {
+            entries.insert(program, sized_entry("abcd", 1, 0), code_of(2), usize::MAX);
+        }
+        entries.trim(0, 0);
+        assert_eq!(entries.made_bytes(), 0);
+        assert_eq!((entries.left.entries, entries.left.evicted), (0, 3));
+        assert_eq!(entries.left.code, 6, "the code is kept");
+        assert!(entries.order.is_empty());
+        assert!(matches!(entries.take(2), Some(Taken::Evicted(_))));
+        assert_eq!(entries.left.rebuilt, 1);
     }
 
     #[test]
