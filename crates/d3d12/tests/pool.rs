@@ -83,7 +83,7 @@ fn view(section: HANDLE, at: *mut c_void) -> *mut c_void {
 fn two_aliases_of_one_page_open_two_heaps_and_count_one_chunk() {
     let (_turn, gpu) = require_gpu!(warp());
     // No upload heaps: the views are keyed and counted only.
-    let heaps = TitleHeaps::new(gpu.device().clone()).with_pool_vram(true, None, None);
+    let heaps = TitleHeaps::new(gpu.device().clone()).with_pool_vram(true, None, false, None);
     // SAFETY: a new unnamed one-page section, closed below.
     let section = unsafe {
         CreateFileMappingW(
@@ -168,6 +168,7 @@ fn aliases_share_the_chunk_twin_until_a_write_keeps_it_in_ram() {
     let heaps = TitleHeaps::new(gpu.device().clone()).with_pool_vram(
         true,
         card.path(),
+        false,
         Some(gpu.adapter().clone()),
     );
     // SAFETY: a new unnamed one-page section, closed below.
@@ -253,6 +254,7 @@ fn a_quiet_twinned_page_is_trimmed_keeps_its_bytes_and_comes_back_on_use() {
     let heaps = TitleHeaps::new(gpu.device().clone()).with_pool_vram(
         true,
         card.path(),
+        false,
         Some(gpu.adapter().clone()),
     );
     // SAFETY: a new unnamed one-page section, closed below.

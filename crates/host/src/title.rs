@@ -321,7 +321,12 @@ fn title_gpu(
     let heaps = heaps
         .with_vram_twins(twins)
         .with_twin_cap(options.vram_cap_bytes)
-        .with_pool_vram(options.pool_vram, card.flatten(), Some(adapter.clone()))
+        .with_pool_vram(
+            options.pool_vram,
+            card.flatten(),
+            false,
+            Some(adapter.clone()),
+        )
         .with_unknown_stales_arguments(options.unknown_stales_arguments)
         .with_release_waits_for_gpu(options.release_waits_for_gpu);
     let heaps = if options.draw_pipelines {

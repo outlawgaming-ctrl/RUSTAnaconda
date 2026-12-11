@@ -21,6 +21,10 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
+
+/// Microseconds in a millisecond, for the staging waits on the line.
+const MICROS_PER_MILLI: u64 = 1000;
 
 mod watch;
 pub use watch::{
@@ -352,6 +356,8 @@ pub struct PoolCounts {
     kept_pages: AtomicU64,
     trim_refused: AtomicU64,
     trim_unlocked: AtomicU64,
+    staging_waits: AtomicU64,
+    staging_wait_micros: AtomicU64,
     /// The trim's refusals and stop, not yet taken for the hatches.
     trim_new: [AtomicU64; 2],
     /// Chunks kept by reason, running.
@@ -430,6 +436,16 @@ impl PoolCounts {
         add(&self.trim_new[1], 1);
     }
 
+    /// A copy into the twins waited `took` for room in the staging ring
+    /// (step 67.15).
+    pub fn staging_waited(&self, took: Duration) {
+        add(&self.staging_waits, 1);
+        add(
+            &self.staging_wait_micros,
+            u64::try_from(took.as_micros()).unwrap_or(u64::MAX),
+        );
+    }
+
     /// The trim's refusals and stops since the last call, for the
     /// execute's hatches.
     pub fn take_trim(&self) -> [u64; 2] {
@@ -465,6 +481,8 @@ impl PoolCounts {
             kept_pages: load(&self.kept_pages),
             trim_refused: load(&self.trim_refused),
             trim_unlocked: load(&self.trim_unlocked),
+            staging_waits: load(&self.staging_waits),
+            staging_wait_micros: load(&self.staging_wait_micros),
             kept: std::array::from_fn(|i| load(&self.kept[i])),
         }
     }
@@ -505,6 +523,10 @@ pub struct PoolSeen {
     pub kept_pages: u64,
     pub trim_refused: u64,
     pub trim_unlocked: u64,
+    /// The copies into twins filled through the staging ring that waited
+    /// for room in it, and their time in all (step 67.15).
+    pub staging_waits: u64,
+    pub staging_wait_micros: u64,
     /// Chunks kept in RAM by reason, by [`PoolKept::ALL`].
     pub kept: [u64; PoolKept::ALL.len()],
 }
@@ -546,12 +568,14 @@ impl fmt::Display for PoolSeen {
         write!(
             f,
             ", pool trimmed from RAM {:#x} bytes, came back {} pages, kept {} pages, \
-             trims refused {}, trim stopped {}",
+             trims refused {}, trim stopped {}, staging waits {} ({} ms)",
             self.trimmed_bytes,
             self.came_back,
             self.kept_pages,
             self.trim_refused,
-            self.trim_unlocked
+            self.trim_unlocked,
+            self.staging_waits,
+            self.staging_wait_micros / MICROS_PER_MILLI
         )
     }
 }
@@ -731,6 +755,8 @@ mod tests {
             kept_pages: 12,
             trim_refused: 13,
             trim_unlocked: 1,
+            staging_waits: 14,
+            staging_wait_micros: 15_000,
             kept: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
         };
         assert_eq!(
@@ -740,8 +766,18 @@ mod tests {
              0x400000 bytes, fed 0x20000, copied 0x10000 in 7 jobs, write faults 9, kept: \
              unavailable 1, crossed 2, no section 3, GPU-written 4, spilled 5, hot 6, protect \
              refused 7, unseen reads 8, read refused 9, copy failed 10, pool trimmed from RAM \
-             0x30000 bytes, came back 11 pages, kept 12 pages, trims refused 13, trim stopped 1"
+             0x30000 bytes, came back 11 pages, kept 12 pages, trims refused 13, trim stopped 1, \
+             staging waits 14 (15 ms)"
         );
+    }
+
+    #[test]
+    fn staging_waits_are_counted_with_their_time() {
+        let counts = PoolCounts::default();
+        counts.staging_waited(Duration::from_millis(3));
+        counts.staging_waited(Duration::from_micros(500));
+        let seen = counts.seen();
+        assert_eq!((seen.staging_waits, seen.staging_wait_micros), (2, 3500));
     }
 
     #[test]

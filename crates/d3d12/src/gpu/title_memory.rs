@@ -17,7 +17,8 @@ use super::blit::buffer_desc;
 use super::context::Adapter;
 use super::context::GpuContext;
 use super::draw::{compile_queue_counts, DrawPipelines};
-use super::pool::{self as pool_vram, PoolMaker, PoolTwin, Trimmer};
+use super::pool::{self as pool_vram, PoolMaker, PoolTwin, PoolTwinKind, Trimmer};
+use super::pool_copy::{PoolCopier, POOL_STAGING_BYTES};
 use super::replay::{Replayer, Resolve};
 use super::resolve::{region_dwords, DrawResolver};
 use super::twins::{self, Copier, CopyIn, MadeTwin};
@@ -632,7 +633,7 @@ enum PoolRoute {
     /// Make the twin of the chunk of this section, with the lock let go.
     Make(ChunkKey, Section, Arc<PoolMaker>),
     /// Feed the twin these pages, with the lock let go.
-    Feed(ChunkKey, u32, Arc<PoolTwin>),
+    Feed(ChunkKey, u32, Arc<PoolTwin>, Arc<PoolMaker>),
     /// The watch holds no twin of the chunk: the path is off for the run.
     Unwatched,
 }
@@ -801,10 +802,10 @@ impl SharedHeld {
                         self.open_ended.notify_all();
                         held
                     }
-                    PoolRoute::Feed(key, pages, twin) => {
+                    PoolRoute::Feed(key, pages, twin, maker) => {
                         drop(held);
                         let unwinding = PoolUnwind { shared: self, key };
-                        let fed = pool_vram::feed(key, pages, &twin);
+                        let fed = pool_vram::feed(key, pages, &twin, &maker);
                         std::mem::forget(unwinding);
                         let mut held = self.lock().unwrap();
                         held.pool_fed(key, pages, fed);
@@ -1022,7 +1023,7 @@ impl Held {
             };
             if unfed != 0 {
                 chunk.feeding = true;
-                return Some(PoolRoute::Feed(key, unfed, twin));
+                return Some(PoolRoute::Feed(key, unfed, twin, maker));
             }
             chunk.fed |= pages;
         }
@@ -1485,17 +1486,20 @@ impl TitleHeaps {
     /// chunk when `on` (`ANACONDA_POOL_VRAM`, docs/shader-draw-form.md
     /// §12.4 steps 67.10, 67.11): its views are keyed by chunk and counted,
     /// and a chunk the GPU reads gets a twin in card memory the CPU writes,
-    /// made on `card` (step 67.14), judged against `adapter`'s card budget
-    /// and the one cap, its pages watched by page protection. With no
-    /// `card`, heaps
-    /// open at commit, or another heaps hold the pool's watch, the views
-    /// are only keyed and each keeps its own heap, counted once
-    /// (`Hatch::PoolVramUnavailable`). Asked after the twins, the homes and
-    /// the cap, whose card bytes it shares.
+    /// made on `card` (step 67.14), or with no `card` and `copy`
+    /// (`ANACONDA_POOL_TWIN_COPY`, step 67.15) in plain VRAM filled by GPU
+    /// copies, which needs the replayer ([`Self::with_draw_replay`]);
+    /// judged against `adapter`'s card budget and the one cap, its pages
+    /// watched by page protection. With neither, heaps open at commit, or
+    /// another heaps hold the pool's watch, the views are only keyed and
+    /// each keeps its own heap, counted once (`Hatch::PoolVramUnavailable`).
+    /// Asked after the twins, the homes and the cap, whose card bytes it
+    /// shares.
     pub fn with_pool_vram(
         mut self,
         on: bool,
         card: Option<CardPath>,
+        copy: bool,
         adapter: Option<Adapter>,
     ) -> TitleHeaps {
         if !on {
@@ -1504,12 +1508,17 @@ impl TitleHeaps {
         let keys = Pool::default();
         let counts = keys.counts().clone();
         self.pool = Some(counts.clone());
-        let card = match card {
+        let kind = match card {
+            Some(card) => Ok(PoolTwinKind::Mapped(card)),
+            None if copy => Ok(PoolTwinKind::Copied),
             None => Err("the device has no card memory the CPU writes".to_string()),
-            Some(_) if self.opening == Opening::AtCommit => {
+        };
+        let card = match kind {
+            Ok(_) if self.opening == Opening::AtCommit => {
                 Err("heaps open over title memory at commit".to_string())
             }
-            Some(card) => pool_vram::claim().map(|()| card),
+            Ok(kind) => pool_vram::claim().map(|()| kind),
+            Err(why) => Err(why),
         };
         let twins = match card {
             Err(why) => {
@@ -1537,7 +1546,10 @@ impl TitleHeaps {
                     off: None,
                     maker: Arc::new(PoolMaker {
                         device: self.device.clone(),
-                        card,
+                        kind: card,
+                        gpu: None,
+                        copier: None,
+                        staging_bytes: POOL_STAGING_BYTES,
                         adapter,
                         cap: self.vram_cap,
                         making: self.making.clone(),
@@ -1579,19 +1591,28 @@ impl TitleHeaps {
             let mut held = self.held.lock().unwrap();
             let twins = held.pool_twins_now(leaving);
             if !lists.is_empty() {
+                let copier = held.pool_twins().and_then(|t| t.maker.copier.clone());
+                let copied = copier.is_some();
                 let job = pool_vram::job(
                     twins,
                     self.reads.clone(),
                     counts.clone(),
                     self.pool_leaving.clone(),
                     self.pool_trim.as_ref().map(Trimmer::signal),
+                    copier,
                 );
-                if let Err(why) = replayer.gpu().queue().in_order(job) {
-                    // Without the copies the twins would be stale: every
-                    // one leaves before a list can bind it.
-                    eprintln!("[graphics] pool in VRAM: {why}; every chunk twin leaves");
-                    if let Some(twins) = held.pool_twins() {
-                        twins.leave_all(PoolKept::CopyFailed);
+                match replayer.gpu().queue().in_order(job) {
+                    // The settle waits for the GPU's copies too, also when
+                    // the execute submits no list.
+                    Ok(sent) if copied => replayer.copies_sent(sent.value),
+                    Ok(_) => {}
+                    Err(why) => {
+                        // Without the copies the twins would be stale:
+                        // every one leaves before a list can bind it.
+                        eprintln!("[graphics] pool in VRAM: {why}; every chunk twin leaves");
+                        if let Some(twins) = held.pool_twins() {
+                            twins.leave_all(PoolKept::CopyFailed);
+                        }
                     }
                 }
             }
@@ -1606,6 +1627,29 @@ impl TitleHeaps {
             for _ in 0..n {
                 pool_vram::trim_sample(counts);
             }
+        }
+    }
+
+    /// These heaps, the staging ring of their pool twins in plain VRAM
+    /// `bytes` long in place of [`POOL_STAGING_BYTES`]: for tests. Asked
+    /// before [`Self::with_draw_replay`], which makes the ring.
+    pub fn with_pool_staging_bytes(self, bytes: u64) -> TitleHeaps {
+        debug_assert!(
+            self.replay.is_none(),
+            "the staging ring was made before this"
+        );
+        self.with_pool_maker(|maker| maker.staging_bytes = bytes);
+        self
+    }
+
+    /// Runs `change` on the pool's twin maker, while the heaps are being
+    /// built and nothing else holds it.
+    fn with_pool_maker(&self, change: impl FnOnce(&mut PoolMaker)) {
+        let mut held = self.held.lock().unwrap();
+        if let Some(twins) = held.pool_twins() {
+            let maker = Arc::get_mut(&mut twins.maker)
+                .expect("the pool's maker is held by nothing else while the heaps are built");
+            change(maker);
         }
     }
 
@@ -1949,6 +1993,19 @@ impl TitleHeaps {
             return Err("the replay context is on another device than the title's heaps".into());
         }
         self.after_work = Some(AfterWork::new(gpu.clone())?);
+        // Pool twins in plain VRAM are copied on its queue (step 67.15).
+        self.with_pool_maker(|maker| {
+            if maker.kind != PoolTwinKind::Copied {
+                return;
+            }
+            match PoolCopier::new(&gpu, maker.staging_bytes, maker.counts.clone()) {
+                Ok(copier) => {
+                    maker.gpu = Some(gpu.clone());
+                    maker.copier = Some(Arc::new(Mutex::new(copier)));
+                }
+                Err(why) => eprintln!("[graphics] pool in VRAM: the chunk twins' copier: {why}"),
+            }
+        });
         let old_rule = self.unknown_stales_arguments;
         self.replay = Some(Mutex::new(Replayer::new(gpu, resolve, old_rule)?));
         Ok(self)

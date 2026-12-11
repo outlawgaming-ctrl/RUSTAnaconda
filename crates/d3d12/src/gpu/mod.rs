@@ -11,6 +11,7 @@ pub mod event;
 pub mod homes;
 pub mod offscreen;
 pub(crate) mod pool;
+pub(crate) mod pool_copy;
 pub mod presenter;
 pub mod queue;
 mod render;
