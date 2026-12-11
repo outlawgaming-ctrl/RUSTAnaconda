@@ -4,10 +4,11 @@
 //! page still opens its own heap, as before, and the counts name the one
 //! chunk they share; with twins, the aliases share the chunk's twin.
 //!
-//! A device with card memory the CPU writes twins chunks there; one with
-//! none, as WARP, twins them in plain VRAM filled by GPU copies through a
-//! staging ring (step 67.15). The tests run on whichever path the device
-//! offers, and say which; the bytes are checked as the GPU reads them.
+//! The tests twin chunks in plain VRAM filled by GPU copies through a
+//! staging ring (step 67.15), whatever the device offers, so the path
+//! never goes untested should WARP gain card memory the CPU writes; one
+//! test runs the mapped path where the device has such memory. The bytes
+//! are checked as the GPU reads them.
 //!
 //! The tests take turns at WARP ([`WARP_TURN`]), as `warp.rs` explains.
 
@@ -58,19 +59,13 @@ fn warp() -> Result<(MutexGuard<'static, ()>, Arc<GpuContext>), String> {
     ))
 }
 
-/// Heaps on `gpu` with the pool's twins on, on whichever path the device
-/// offers (said on stderr), a twin cap of `cap` bytes (0 for none), a
-/// staging ring of `staging` bytes (0 for the default) and a replayer when
-/// `replay`.
+/// Heaps on `gpu` with the pool's twins on in plain VRAM filled by GPU
+/// copies, a twin cap of `cap` bytes (0 for none), a staging ring of
+/// `staging` bytes (0 for the default) and a replayer when `replay`.
 fn heaps(gpu: &Arc<GpuContext>, cap: u64, staging: u64, replay: bool) -> TitleHeaps {
-    let card = gpu.card_memory(true);
-    match card.path() {
-        Some(_) => eprintln!("chunk twins in card memory the CPU writes: {card}"),
-        None => eprintln!("chunk twins in plain VRAM filled by GPU copies: {card}"),
-    }
     let mut heaps = TitleHeaps::new(gpu.device().clone())
         .with_twin_cap(cap)
-        .with_pool_vram(true, card.path(), true, Some(gpu.adapter().clone()));
+        .with_pool_vram(true, None, true, Some(gpu.adapter().clone()));
     if staging != 0 {
         heaps = heaps.with_pool_staging_bytes(staging);
     }
@@ -80,11 +75,6 @@ fn heaps(gpu: &Arc<GpuContext>, cap: u64, staging: u64, replay: bool) -> TitleHe
             .unwrap();
     }
     heaps
-}
-
-/// Whether `gpu` twins chunks in plain VRAM by GPU copies.
-fn copied(gpu: &GpuContext) -> bool {
-    gpu.card_memory(true).path().is_none()
 }
 
 /// A new unnamed section of `pages` pages; the test closes it.
@@ -397,13 +387,75 @@ fn a_feed_larger_than_the_staging_ring_waits_and_lands() {
             .all(|(at, &byte)| byte == pattern(at)),
         "every page lands"
     );
-    if copied(&gpu) {
-        assert!(pool(&heaps).staging_waits >= 1, "a chunk outgrows the ring");
-    } else {
-        eprintln!("no staging ring on this device: its waits are not checked");
-    }
+    assert!(pool(&heaps).staging_waits >= 1, "a chunk outgrows the ring");
     drop((twin, heaps));
     release(section, &[a]);
+}
+
+#[test]
+fn a_job_copying_more_than_the_staging_ring_across_two_twins_lands() {
+    let (_turn, gpu) = require_gpu!(warp());
+    let heaps = heaps(&gpu, 0, SMALL_RING, true);
+    let pages = 2 * CHUNK;
+    let section = section(pages);
+    let (a, b) = (view(section, pages), view(section, pages));
+    keyed(&heaps, section, pages, &[a, b]);
+    let (first, _) = heaps.use_at(a as u64).unwrap().unwrap();
+    let (second, offset) = heaps
+        .use_at(a as u64 + (CHUNK * PAGE) as u64)
+        .unwrap()
+        .unwrap();
+    assert_eq!(offset, 0);
+    assert_ne!(first.as_raw(), second.as_raw(), "one twin for each chunk");
+    let waits = pool(&heaps).staging_waits;
+    // Every page of both chunks written through the other alias: dirty,
+    // so the job copies 2 chunks through a ring of one page.
+    for at in 0..pages * PAGE {
+        write(b, at, pattern(at + 1));
+    }
+    execute(&heaps);
+    for (twin, from) in [(&first, 0), (&second, CHUNK * PAGE)] {
+        let bytes = gpu_bytes(&gpu, twin, 0, CHUNK * PAGE);
+        assert!(
+            bytes
+                .iter()
+                .enumerate()
+                .all(|(at, &byte)| byte == pattern(from + at + 1)),
+            "every page of the twin at {from:#x} copied by the job"
+        );
+    }
+    let seen = pool(&heaps);
+    assert_eq!(seen.copied_bytes, (pages * PAGE) as u64);
+    assert!(seen.staging_waits > waits, "the job outgrows the ring");
+    drop((first, second, heaps));
+    release(section, &[a, b]);
+}
+
+#[test]
+fn a_twin_in_card_memory_the_cpu_writes_holds_each_cpu_write_after_an_execute() {
+    let (_turn, gpu) = require_gpu!(warp());
+    let card = gpu.card_memory(true);
+    let Some(path) = card.path() else {
+        eprintln!("skipped: the device makes no card memory the CPU writes: {card}");
+        return;
+    };
+    let heaps = TitleHeaps::new(gpu.device().clone())
+        .with_pool_vram(true, Some(path), true, Some(gpu.adapter().clone()))
+        .with_draw_replay(gpu.clone(), Box::new(Unproven))
+        .unwrap();
+    let section = section(1);
+    let (a, b) = (view(section, 1), view(section, 1));
+    write(a, 0, 1);
+    keyed(&heaps, section, 1, &[a, b]);
+    let (twin, _) = heaps.use_at(a as u64).unwrap().unwrap();
+    assert_eq!(heaps.opened(), 0, "no heap over either alias");
+    assert_eq!(gpu_bytes(&gpu, &twin, 0, 1), [1], "fed");
+    write(b, 0, 2);
+    execute(&heaps);
+    assert_eq!(gpu_bytes(&gpu, &twin, 0, 1), [2], "copied at the execute");
+    assert_eq!(pool(&heaps).staging_waits, 0, "no staging ring");
+    drop((twin, heaps));
+    release(section, &[a, b]);
 }
 
 #[test]
@@ -425,10 +477,6 @@ fn a_twin_over_the_cap_keeps_the_per_view_heap() {
 #[test]
 fn the_copy_path_needs_the_replayer() {
     let (_turn, gpu) = require_gpu!(warp());
-    if !copied(&gpu) {
-        eprintln!("skipped: the device has card memory the CPU writes");
-        return;
-    }
     let heaps = heaps(&gpu, 0, 0, false);
     let section = section(1);
     let a = view(section, 1);

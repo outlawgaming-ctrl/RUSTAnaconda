@@ -318,7 +318,10 @@ fn title_gpu(
     // writes exists; never on an integrated adapter (`card` is `None`).
     let pool_copy = options.pool_twin_copy && card.is_some();
     if options.pool_vram {
-        eprintln!("[graphics] {}", pool_vram_line(card, pool_copy));
+        // The copies need the replayer's queue; a copier refused at its
+        // making says so itself.
+        let copying = pool_copy && options.draw_replay;
+        eprintln!("[graphics] {}", pool_vram_line(card, copying));
     }
     // The pool last of the card's holders: it shares their one cap.
     let heaps = heaps
@@ -460,7 +463,8 @@ fn upload_homes(
 /// §12.4 steps 67.10, 67.11, 67.14, 67.15), given how the device makes
 /// card memory the CPU writes (`Some(None)` for no way, `None` on an
 /// integrated adapter) and whether, with none, the twins are plain VRAM
-/// filled by GPU copies (`copy`, `ANACONDA_POOL_TWIN_COPY`).
+/// filled by GPU copies (`copy`: `ANACONDA_POOL_TWIN_COPY` and the draw
+/// replay both on).
 #[cfg_attr(not(windows), allow(dead_code))]
 fn pool_vram_line(
     card: Option<Option<anaconda_d3d12::card_memory::CardPath>>,
@@ -479,8 +483,9 @@ fn pool_vram_line(
             )
         }
         Some(None) => {
-            return "pool in VRAM: not used: no card memory the CPU writes and \
-                    ANACONDA_POOL_TWIN_COPY=0; pool views are keyed and counted only"
+            return "pool in VRAM: not used: no card memory the CPU writes, and \
+                    ANACONDA_POOL_TWIN_COPY=0 or no draw replay; pool views are keyed and \
+                    counted only"
                 .to_string()
         }
         None => {
@@ -885,8 +890,8 @@ mod tests {
         );
         assert_eq!(
             pool_vram_line(Some(None), false),
-            "pool in VRAM: not used: no card memory the CPU writes and \
-             ANACONDA_POOL_TWIN_COPY=0; pool views are keyed and counted only"
+            "pool in VRAM: not used: no card memory the CPU writes, and \
+             ANACONDA_POOL_TWIN_COPY=0 or no draw replay; pool views are keyed and counted only"
         );
         assert!(pool_vram_line(None, false).contains("the adapter shares system memory"));
         assert!(pool_vram_line(None, true).contains("the adapter shares system memory"));

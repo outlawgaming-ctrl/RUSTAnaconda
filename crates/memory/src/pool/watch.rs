@@ -98,6 +98,8 @@ struct Pages {
     /// The address of the chunk's read-only host view, which maps
     /// its pages too; 0 for none.
     host: u64,
+    /// The twin's number ([`Watch::copy_queued`]), from 1.
+    twin: u64,
 }
 
 impl Pages {
@@ -188,6 +190,9 @@ pub struct Watch {
     faults: u64,
     /// Pages out of the working set by the trim, over every chunk.
     out: u64,
+    /// Twins made so far: each chunk's twin is numbered, so a late copy
+    /// of a twin that left never touches a newer twin of its chunk.
+    twins_made: u64,
 }
 
 impl Watch {
@@ -381,7 +386,15 @@ impl Watch {
     /// Chunk `key` has a twin now, holding nothing yet, fed from the host
     /// view at `host` (0 for none).
     pub fn twin(&mut self, key: ChunkKey, host: u64) {
-        self.chunks.entry(key).or_default().host = host;
+        let made = &mut self.twins_made;
+        let pages = self.chunks.entry(key).or_insert_with(|| {
+            *made += 1;
+            Pages {
+                twin: *made,
+                ..Pages::default()
+            }
+        });
+        pages.host = host;
     }
 
     /// The pages of `bits` the twin of chunk `key` does not hold; `None`
@@ -436,18 +449,21 @@ impl Watch {
 
     /// The pages `bits` of chunk `key`, just taken by a feed or a clean,
     /// wait for a copy that reads them later, on another thread (step
-    /// 67.15): not trimmed until [`Watch::copied`].
-    pub fn copy_queued(&mut self, key: ChunkKey, bits: u32) {
-        if let Some(pages) = self.chunks.get_mut(&key) {
+    /// 67.15): not trimmed until [`Watch::copied`]. The twin's number,
+    /// to give [`Watch::copied`]; 0 for a chunk with no twin.
+    pub fn copy_queued(&mut self, key: ChunkKey, bits: u32) -> u64 {
+        self.chunks.get_mut(&key).map_or(0, |pages| {
             pages.copying |= bits;
-        }
+            pages.twin
+        })
     }
 
     /// The copy of the pages `bits` of chunk `key` read them: they may be
     /// trimmed again once quiet for [`COLD_SAMPLES`] samples more. Nothing
-    /// for a chunk that left.
-    pub fn copied(&mut self, key: ChunkKey, bits: u32) {
-        if let Some(pages) = self.chunks.get_mut(&key) {
+    /// for a chunk that left, nor for a newer twin of it than `twin`, the
+    /// number [`Watch::copy_queued`] gave.
+    pub fn copied(&mut self, key: ChunkKey, twin: u64, bits: u32) {
+        if let Some(pages) = self.chunks.get_mut(&key).filter(|p| p.twin == twin) {
             pages.copying &= !bits;
             pages.stir(bits);
         }
@@ -1143,14 +1159,14 @@ mod tests {
         let mut w = watch();
         w.twin(KEY, HOST);
         let (taken, _) = w.feed(KEY, 0b11).unwrap();
-        w.copy_queued(KEY, taken);
+        let twin = w.copy_queued(KEY, taken);
         assert_eq!(samples(&mut w, 2 * COLD_SAMPLES).trim, []);
         assert_eq!(w.to_trim(KEY, 0b11).0, 0, "not even listed before");
-        w.copied(KEY, 0b01);
+        w.copied(KEY, twin, 0b01);
         assert_eq!(w.to_trim(KEY, 0b11).0, 0b01, "copied: fit to trim");
         assert_eq!(samples(&mut w, COLD_SAMPLES - 1).trim, []);
         assert_eq!(w.trim_sample().trim, [(KEY, 0b01)], "the other still waits");
-        w.copied(KEY, 0b10);
+        w.copied(KEY, twin, 0b10);
         assert_eq!(samples(&mut w, COLD_SAMPLES).trim, [(KEY, 0b11)]);
     }
 
@@ -1159,12 +1175,29 @@ mod tests {
         let mut w = watch();
         w.twin(KEY, HOST);
         w.feed(KEY, 0b11);
-        w.copy_queued(KEY, 0b11);
+        let twin = w.copy_queued(KEY, 0b11);
         w.leave(KEY);
-        w.copied(KEY, 0b11);
-        w.copy_queued(KEY, 0b11);
+        w.copied(KEY, twin, 0b11);
+        assert_eq!(w.copy_queued(KEY, 0b11), 0);
         assert_eq!(w.trim_sample(), TrimSample::default());
         assert_eq!(w.to_trim(KEY, 0b11), (0, vec![]));
+    }
+
+    #[test]
+    fn a_late_copy_of_a_twin_that_left_leaves_a_newer_twin_waiting() {
+        let mut w = watch();
+        w.twin(KEY, HOST);
+        let (taken, _) = w.feed(KEY, 0b01).unwrap();
+        let old = w.copy_queued(KEY, taken);
+        w.leave(KEY);
+        w.twin(KEY, HOST);
+        let (taken, _) = w.feed(KEY, 0b01).unwrap();
+        let new = w.copy_queued(KEY, taken);
+        assert_ne!(old, new);
+        w.copied(KEY, old, 0b01);
+        assert_eq!(w.to_trim(KEY, 0b01).0, 0, "still waits for its own copy");
+        w.copied(KEY, new, 0b01);
+        assert_eq!(w.to_trim(KEY, 0b01).0, 0b01);
     }
 
     #[test]

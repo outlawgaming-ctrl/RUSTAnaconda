@@ -25,13 +25,17 @@
 //! queue order before every list sent later. Everything else (the watch,
 //! the faults, the jobs, the pins and the trim) is as above.
 //!
-//! Lock order: replay, making, held, a twin's copy lock, [`POOL_WATCH`],
-//! the pending reads' own lock. The handler takes [`POOL_WATCH`] and
-//! nothing else; no thread writes title memory while it holds it, and
-//! every protection change of an alias is made under it, so a fault and a
-//! clean never interleave. A twin's copy lock is held from the take of its
-//! pages to the end of their copy, so a feed and a job never copy one
-//! page at once, the older bytes last.
+//! Lock order: replay, making, held, a twin's copy lock, the copier,
+//! [`POOL_WATCH`], the pending reads' own lock. The handler takes
+//! [`POOL_WATCH`] and nothing else; no thread writes title memory while
+//! it holds it, and every protection change of an alias is made under it,
+//! so a fault and a clean never interleave. On the mapped path a twin's
+//! copy lock is held from the take of its pages to the end of their copy,
+//! so a feed and a job never copy one page at once, the older bytes last.
+//! On the copy path (step 67.15) a feed lets the lock go once its pages
+//! are taken: every copy then runs on the queue's submitter thread in the
+//! order the takes were sent, which keeps the older bytes from landing
+//! last.
 //!
 //! Known risk: a title thread suspended (`SuspendThread`) while it holds
 //! [`POOL_WATCH`] in the handler, for the microseconds of one fault, makes
@@ -290,7 +294,7 @@ pub(crate) fn feed(
     let copied = maker
         .copied()
         .filter(|_| matches!(twin.card, TwinCard::Copied(_)));
-    let taken = {
+    let (taken, number) = {
         let mut watch = watch();
         let Some(w) = watch.as_mut() else {
             return Err(PoolKept::Unavailable);
@@ -302,10 +306,11 @@ pub(crate) fn feed(
             protect_all(&protect, true);
             return Err(PoolKept::ProtectRefused);
         }
-        if copied.is_some() {
-            w.copy_queued(key, taken);
-        }
-        taken
+        let number = match copied {
+            Some(_) => w.copy_queued(key, taken),
+            None => 0,
+        };
+        (taken, number)
     };
     let Some((gpu, copier)) = copied else {
         return Ok(twin.copy(taken));
@@ -313,7 +318,7 @@ pub(crate) fn feed(
     // The queue work takes the lock again, on the submitter thread.
     drop(copying);
     let bytes = twin.runs(taken).map(|run| run.end - run.start).sum();
-    let work = copy_in(key, taken, twin.clone(), copier.clone());
+    let work = copy_in(key, number, taken, twin.clone(), copier.clone());
     if let Err(why) = gpu.queue().in_order(work) {
         eprintln!("[graphics] pool in VRAM: a feed's copy: {why}; the chunk keeps its own heaps");
         return Err(PoolKept::CopyFailed);
@@ -323,9 +328,10 @@ pub(crate) fn feed(
 
 /// The queue work of a feed of a twin copied by the GPU: the pages
 /// `pages` of chunk `key` read into the staging ring and copied into
-/// `twin`, then fit to trim again.
+/// `twin`, numbered `number` by the watch, then fit to trim again.
 fn copy_in(
     key: ChunkKey,
+    number: u64,
     pages: u32,
     twin: Arc<PoolTwin>,
     copier: Arc<Mutex<PoolCopier>>,
@@ -338,7 +344,7 @@ fn copy_in(
             copier.fail(why);
         }
         if let Some(w) = watch().as_mut() {
-            w.copied(key, pages);
+            w.copied(key, number, pages);
         }
     })
 }
@@ -517,8 +523,8 @@ pub(crate) fn job(
                 }
                 counts.faults(w.faults());
                 if copier.is_some() {
-                    w.copy_queued(key, cleaned.pages);
-                    queued.push((key, cleaned.pages));
+                    let number = w.copy_queued(key, cleaned.pages);
+                    queued.push((key, number, cleaned.pages));
                 }
                 hot = cleaned.hot;
                 cleaned.pages
@@ -552,8 +558,8 @@ pub(crate) fn job(
             }
             drop(copier);
             if let Some(w) = watch().as_mut() {
-                for (key, pages) in queued {
-                    w.copied(key, pages);
+                for (key, number, pages) in queued {
+                    w.copied(key, number, pages);
                 }
             }
         }

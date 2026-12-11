@@ -7062,17 +7062,25 @@ compute, and drawn from what the waves exported.
     a piece of the ring and records a `CopyBufferRegion` into the twin
     (one copy-list path, `twins::CopyList`, shared with the region
     twins). The source is not a heap opened over the pool's pages,
-    although the OS takes such a heap over a section view: an opened heap
-    keeps all of its memory resident and locked by the driver, which
-    would stop the trim of 67.12 from giving any RAM back. The CPU reads
+    although the OS takes such a heap over a section view (the per-view
+    heaps of `title_memory.rs` are made so): that an opened heap keeps
+    all of its memory resident and locked by the driver, which would stop
+    the trim of 67.12 from giving any RAM back, is an unverified
+    assumption, not measured; the trim's `PoolTrimUnlocked` count of a
+    run with opened heaps is what would show it. The CPU reads
     only the pages taken, resident since they were just written. A feed
     sends its copy ahead of every list that binds the twin; the job
     copies every twin's dirty pages and sends one list. The copier
     signals a fence of its own after each list, and reuses a piece of
     the ring, a list, a twin or a host view only once the GPU passed it;
-    a full ring waits on that fence, never a spin, counted on the
-    sections line as staging waits with their time (a correct wait, not
-    a hatch). A page taken waits in the watch for its copy to read it
+    a list still in flight is never waited on, a new one is made, and
+    the ring bounds how many are in flight. A full ring waits on that
+    fence, never a spin, counted on the sections line as staging waits
+    with their time (a correct wait, not a hatch); so the submitter
+    thread can now block on a GPU fence, which the queue module's doc
+    shows ends. The staging ring is in no budget: neither
+    `ANACONDA_VRAM_MIB` nor the adapter's budget counts its 32 MiB. A
+    page taken waits in the watch for its copy to read it
     and is never trimmed meanwhile (`Watch::copy_queued`,
     `Watch::copied`). A copy that cannot be sent makes the chunk leave
     (`TwinCopyFailed`); one that fails on the queue ends the replay, as
@@ -7085,12 +7093,15 @@ compute, and drawn from what the waves exported.
     copy never listed to trim, then its quiet samples again; a copy of a
     chunk that left changes nothing; the guard removed once and its test
     seen failing), the counts, the switch and the start line unit tested
-    headless. The WARP tests (WARP has neither GPU upload heaps nor the
-    vendor's memory, so they run this path: a twin holds every page and
+    headless. The WARP tests (forced onto this path whatever the device
+    offers: a twin holds every page and
     each CPU write after an execute, read back as the GPU reads it; a
-    feed larger than a one-page staging ring waits and lands; a twin
+    feed larger than a one-page staging ring waits and lands; a job
+    copying more than the ring holds across two twins lands; a twin
     over the cap keeps the per-view heap; the path needs the replayer;
-    and the 67.11 and 67.12 tests, no longer skipped) are compiled only.
+    and the 67.11 and 67.12 tests, no longer skipped; one more runs the
+    mapped path where the device has card memory the CPU writes) are
+    compiled only.
     Not run on Windows, on hardware or in the game; nothing measured. To
     measure on a PC with no card memory the CPU writes:
     `ANACONDA_POOL_VRAM=1` with `ANACONDA_POOL_TWIN_COPY=0` against `1`,
