@@ -281,6 +281,101 @@ pub fn host_resident_split() -> Option<ResidentSplit> {
     None
 }
 
+/// The page faults of this process so far that read from disk (hard
+/// faults), when the system says: what a trimmed page costs once the OS
+/// wrote it to the page file, where a soft fault costs no disk (step
+/// 67.16). Read from the system's process list, as no per-process call
+/// names them.
+#[cfg(windows)]
+pub fn host_hard_faults() -> Option<u64> {
+    /// `SystemProcessInformation`.
+    const PROCESS_LIST: u32 = 5;
+    /// `STATUS_INFO_LENGTH_MISMATCH`: the list outgrew the buffer.
+    const TOO_SMALL: i32 = 0xC000_0004_u32 as i32;
+    /// Tries at a list that grows between the size asked and the read.
+    const TRIES: usize = 4;
+    /// The first buffer, in `u64`s (256 KiB): a few hundred processes.
+    const FIRST_WORDS: usize = 32 << 10;
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQuerySystemInformation(class: u32, info: *mut u8, len: u32, got: *mut u32) -> i32;
+    }
+    extern "system" {
+        fn GetCurrentProcessId() -> u32;
+    }
+    // u64 words, so every entry (8-byte aligned by the OS) is aligned.
+    let mut buffer = vec![0u64; FIRST_WORDS];
+    for _ in 0..TRIES {
+        let bytes = buffer.len() * std::mem::size_of::<u64>();
+        let mut got = 0u32;
+        // SAFETY: a query into a buffer of `bytes` bytes.
+        let status = unsafe {
+            NtQuerySystemInformation(
+                PROCESS_LIST,
+                buffer.as_mut_ptr().cast(),
+                u32::try_from(bytes).ok()?,
+                &mut got,
+            )
+        };
+        if status == TOO_SMALL {
+            // Room for the list and for processes started meanwhile.
+            buffer = vec![0u64; (got as usize * 2).div_ceil(std::mem::size_of::<u64>())];
+            continue;
+        }
+        if status < 0 {
+            return None;
+        }
+        let list = &as_bytes(&buffer)[..(got as usize).min(bytes)];
+        // SAFETY: a plain query.
+        let me = unsafe { GetCurrentProcessId() };
+        return hard_faults_in(list, u64::from(me));
+    }
+    None
+}
+
+/// The hard faults of process `me` in `list`, the system's process list
+/// as 64-bit Windows lays it out (`SYSTEM_PROCESS_INFORMATION` entries,
+/// each naming the byte offset of the next); `None` when `me` is not in it
+/// or an entry runs past the list.
+#[cfg(any(windows, test))]
+fn hard_faults_in(list: &[u8], me: u64) -> Option<u64> {
+    /// Fields of an entry, by byte.
+    const NEXT_AT: usize = 0x00;
+    const HARD_FAULTS_AT: usize = 0x10;
+    const PROCESS_ID_AT: usize = 0x50;
+    const ID_BYTES: usize = 8;
+    const COUNT_BYTES: usize = 4;
+    let read = |at: usize, len: usize| -> Option<u64> {
+        let field = list.get(at..at.checked_add(len)?)?;
+        let mut word = [0u8; 8];
+        word[..len].copy_from_slice(field);
+        Some(u64::from_le_bytes(word))
+    };
+    let mut at = 0usize;
+    loop {
+        if read(at + PROCESS_ID_AT, ID_BYTES)? == me {
+            return read(at + HARD_FAULTS_AT, COUNT_BYTES);
+        }
+        match read(at + NEXT_AT, COUNT_BYTES)? {
+            0 => return None,
+            next => at = at.checked_add(next as usize)?,
+        }
+    }
+}
+
+/// The bytes of `words`.
+#[cfg(windows)]
+fn as_bytes(words: &[u64]) -> &[u8] {
+    // SAFETY: any u64 is eight valid bytes; the slice is borrowed as long.
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), std::mem::size_of_val(words)) }
+}
+
+/// Not read off Windows.
+#[cfg(not(windows))]
+pub fn host_hard_faults() -> Option<u64> {
+    None
+}
+
 /// Resident memory is not read on this system.
 #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
 pub fn host_rss() -> Option<u64> {
@@ -459,6 +554,35 @@ pub fn due(frame: u64, every: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A synthetic process list of entries `(id, hard faults)`, each 0x100
+    /// bytes, as 64-bit Windows lays one out.
+    fn process_list(entries: &[(u64, u32)]) -> Vec<u8> {
+        const ENTRY: usize = 0x100;
+        let mut list = vec![0u8; ENTRY * entries.len()];
+        for (n, &(id, faults)) in entries.iter().enumerate() {
+            let at = n * ENTRY;
+            let next = if n + 1 < entries.len() {
+                ENTRY as u32
+            } else {
+                0
+            };
+            list[at..at + 4].copy_from_slice(&next.to_le_bytes());
+            list[at + 0x10..at + 0x14].copy_from_slice(&faults.to_le_bytes());
+            list[at + 0x50..at + 0x58].copy_from_slice(&id.to_le_bytes());
+        }
+        list
+    }
+
+    #[test]
+    fn hard_faults_are_read_from_this_process_entry_only() {
+        let list = process_list(&[(4, 1), (77, 9), (5, 3)]);
+        assert_eq!(hard_faults_in(&list, 77), Some(9));
+        assert_eq!(hard_faults_in(&list, 5), Some(3), "the last entry");
+        assert_eq!(hard_faults_in(&list, 6), None, "not listed");
+        assert_eq!(hard_faults_in(&list[..0x120], 77), None, "cut short");
+        assert_eq!(hard_faults_in(&[], 77), None);
+    }
 
     // The unit test binary counts too, so `rust_heap` can be tested here.
     #[global_allocator]

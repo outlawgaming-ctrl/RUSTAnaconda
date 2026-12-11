@@ -28,7 +28,7 @@ mod census;
 mod span;
 
 pub(crate) use census::on as census_on;
-pub use census::pool_touch_line;
+pub use census::{available_ram, pool_touch_line};
 
 /// The console's physical page: 64 KiB.
 pub(crate) const PAGE: u64 = 1 << 16;

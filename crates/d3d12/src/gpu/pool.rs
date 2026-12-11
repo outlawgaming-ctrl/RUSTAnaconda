@@ -73,6 +73,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Instant;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Resource};
 use windows::Win32::System::Memory::{
@@ -677,9 +678,8 @@ impl Drop for Trimmer {
 pub(crate) fn trim_sample(counts: &PoolCounts) -> bool {
     let mut cursor = SampleCursor::default();
     loop {
-        let (batch, more) = match watch().as_mut() {
-            Some(w) => w.trim_batch(&mut cursor),
-            None => return false,
+        let Some((batch, more)) = holding(counts, |w| w.trim_batch(&mut cursor)) else {
+            return false;
         };
         if !trim_listed(batch, counts) {
             return false;
@@ -688,12 +688,24 @@ pub(crate) fn trim_sample(counts: &PoolCounts) -> bool {
             break;
         }
     }
-    if let Some(w) = watch().as_ref() {
+    holding(counts, |w| {
         counts.trimmed(w.out_pages());
         // Faults also between jobs, so the memory line is current.
         counts.faults(w.faults());
-    }
-    true
+        counts.sampled(w.age_seen());
+    })
+    .is_some()
+}
+
+/// `work` on the watch under [`POOL_WATCH`], the hold timed into `counts`
+/// (step 67.16: title threads wait on it); `None` once the watch was
+/// given back.
+fn holding<T>(counts: &PoolCounts, work: impl FnOnce(&mut Watch) -> T) -> Option<T> {
+    let mut watch = watch();
+    let started = Instant::now();
+    let done = watch.as_mut().map(work);
+    counts.held(started.elapsed());
+    done
 }
 
 /// Checks and trims what one batch of a sample listed, a chunk per hold of
@@ -702,70 +714,74 @@ pub(crate) fn trim_sample(counts: &PoolCounts) -> bool {
 fn trim_listed(sample: TrimSample, counts: &PoolCounts) -> bool {
     let mut buffer = Vec::new();
     for (key, bits) in sample.check {
-        let mut watch = watch();
-        let Some(w) = watch.as_mut() else {
-            return false;
-        };
-        let (bits, spans) = w.to_check(key, bits);
-        let mut present = 0u32;
-        let mut refused = false;
-        for span in &spans {
-            match guard::present(span.at, span.len(), &mut buffer) {
-                Some(masks) => {
-                    for (page, mask) in (span.first..).zip(masks) {
-                        if mask != 0 {
-                            present |= 1 << page;
+        let checked = holding(counts, |w| {
+            let (bits, spans) = w.to_check(key, bits);
+            let mut present = 0u32;
+            let mut refused = false;
+            for span in &spans {
+                match guard::present(span.at, span.len(), &mut buffer) {
+                    Some(masks) => {
+                        for (page, mask) in (span.first..).zip(masks) {
+                            if mask != 0 {
+                                present |= 1 << page;
+                            }
                         }
                     }
+                    None => refused = true,
                 }
-                None => refused = true,
             }
+            if refused {
+                counts.trim_refused();
+            }
+            // A page seen present is back, whatever another query answered.
+            let (back, kept) = w.came_back(key, bits & present);
+            counts.came_back(back.count_ones(), kept.count_ones());
+        });
+        if checked.is_none() {
+            return false;
         }
-        if refused {
-            counts.trim_refused();
-        }
-        // A page seen present is back, whatever another query answered.
-        let (back, kept) = w.came_back(key, bits & present);
-        counts.came_back(back.count_ones(), kept.count_ones());
     }
     for (key, bits) in sample.trim {
-        let mut watch = watch();
-        let Some(w) = watch.as_mut() else {
+        let trimmed = holding(counts, |w| {
+            let (bits, spans) = w.to_trim(key, bits);
+            if bits == 0 {
+                return true;
+            }
+            let mut worst = Trim::Trimmed;
+            for span in &spans {
+                match guard::trim(span.at, span.len()) {
+                    Trim::Trimmed => {}
+                    Trim::Refused if worst == Trim::Trimmed => worst = Trim::Refused,
+                    Trim::Refused => {}
+                    Trim::Unlocked => worst = Trim::Unlocked,
+                }
+            }
+            match worst {
+                Trim::Trimmed => {
+                    w.trimmed(key, bits);
+                    true
+                }
+                // Pages trimmed through some views only come back on use:
+                // nothing is lost, they are only not counted, and wait
+                // their quiet samples again before the next try.
+                Trim::Refused => {
+                    counts.trim_refused();
+                    w.trim_refused(key, bits);
+                    true
+                }
+                Trim::Unlocked => {
+                    eprintln!(
+                        "[graphics] pool in VRAM: a trim found pool pages locked and unlocked \
+                         them; no more pool pages are trimmed this run"
+                    );
+                    counts.trim_unlocked();
+                    counts.trimmed(w.out_pages());
+                    false
+                }
+            }
+        });
+        if trimmed != Some(true) {
             return false;
-        };
-        let (bits, spans) = w.to_trim(key, bits);
-        if bits == 0 {
-            continue;
-        }
-        let mut worst = Trim::Trimmed;
-        for span in &spans {
-            match guard::trim(span.at, span.len()) {
-                Trim::Trimmed => {}
-                Trim::Refused if worst == Trim::Trimmed => worst = Trim::Refused,
-                Trim::Refused => {}
-                Trim::Unlocked => worst = Trim::Unlocked,
-            }
-        }
-        match worst {
-            Trim::Trimmed => {
-                w.trimmed(key, bits);
-            }
-            // Pages trimmed through some views only come back on use:
-            // nothing is lost, they are only not counted, and wait their
-            // quiet samples again before the next try.
-            Trim::Refused => {
-                counts.trim_refused();
-                w.trim_refused(key, bits);
-            }
-            Trim::Unlocked => {
-                eprintln!(
-                    "[graphics] pool in VRAM: a trim found pool pages locked and unlocked \
-                     them; no more pool pages are trimmed this run"
-                );
-                counts.trim_unlocked();
-                counts.trimmed(w.out_pages());
-                return false;
-            }
         }
     }
     true
@@ -779,7 +795,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     #[test]
     fn a_sample_falls_due_after_its_period_with_no_job() {

@@ -6,8 +6,8 @@
 
 use anaconda_loader::Executable;
 use anaconda_measure::memory::{
-    biggest, cap_step, cap_stop_text, host_resident_split, host_rss, rust_heap, size_text, CapStep,
-    Holder, MemoryLine, VideoMemory, TITLE_HEAPS_OPENED,
+    biggest, cap_step, cap_stop_text, host_hard_faults, host_resident_split, host_rss, rust_heap,
+    size_text, CapStep, Holder, MemoryLine, VideoMemory, TITLE_HEAPS_OPENED,
 };
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::HostCounters;
@@ -638,6 +638,19 @@ fn memory_text(
     let pool = host
         .and_then(|h| h.pool)
         .map_or(String::new(), |p| p.to_string());
+    // What the pool's trim left of RAM, as the system says, while its
+    // trim samples (step 67.16).
+    let pool_ram = host
+        .and_then(|h| h.pool)
+        .filter(|p| p.trim_samples > 0)
+        .map_or(String::new(), |p| {
+            pool_ram_text(
+                anaconda_api::page_views(),
+                p.age.aliases,
+                host_hard_faults(),
+                anaconda_api::available_ram(),
+            )
+        });
     // The pool touch census's line, only while it is on and only at a
     // frame's line: none at the end of a run or a stop (step 67.9).
     // Refused while the pool is keyed: its trim would upset the pool's.
@@ -649,7 +662,31 @@ fn memory_text(
             })
         })
         .map_or(String::new(), |line| format!("\n{line}"));
-    format!("{memory}\n{sections}{twins}{homes}{pool}{touch}")
+    format!("{memory}\n{sections}{twins}{homes}{pool}{pool_ram}{touch}")
+}
+
+/// The end of the sections line on what the pool's trim left of RAM
+/// (step 67.16): the title's page views mapped (`views`) and those the
+/// pool's watch was never told of (it knows `told`), whose pages stay
+/// resident through them whatever the trim does; the process's hard
+/// faults; and the system's available RAM, which only a trim that freed
+/// RAM raises.
+fn pool_ram_text(
+    views: Holder,
+    told: u64,
+    hard_faults: Option<u64>,
+    available: Option<u64>,
+) -> String {
+    let views = match views {
+        Holder::Views { count, .. } => format!(
+            "pool views mapped {count}, never told to the watch {}",
+            count.saturating_sub(told)
+        ),
+        _ => "pool views mapped busy".to_string(),
+    };
+    let hard_faults = hard_faults.map_or("not read".to_string(), |n| n.to_string());
+    let available = available.map_or("not read".to_string(), size_text);
+    format!(", {views}, hard faults {hard_faults}, available RAM {available}")
 }
 
 /// The `[measure] memory` line at `frame` (`None` at the end of a run):
@@ -1062,6 +1099,35 @@ mod tests {
         );
         assert!(lines[1].ends_with(&pool.to_string()), "{text}");
         assert!(lines[1].contains(", pool views keyed 3 "), "{text}");
+    }
+
+    #[test]
+    fn the_pool_ram_text_names_the_views_never_told_hard_faults_and_available_ram() {
+        let views = Holder::Views {
+            count: 5,
+            covered: 0,
+            mapped: 0,
+        };
+        assert_eq!(
+            pool_ram_text(views, 3, Some(7), Some(2 << 20)),
+            ", pool views mapped 5, never told to the watch 2, hard faults 7, available RAM 2.0 MiB"
+        );
+        assert_eq!(
+            pool_ram_text(Holder::Busy, 3, None, None),
+            ", pool views mapped busy, hard faults not read, available RAM not read"
+        );
+        // A view freed between the two reads leaves no negative count.
+        assert!(pool_ram_text(views, 6, None, None).contains("never told to the watch 0"));
+        // Only once the trim sampled.
+        let sampled = anaconda_memory::pool::PoolSeen {
+            trim_samples: 1,
+            ..Default::default()
+        };
+        let on = HostCounters {
+            pool: Some(sampled),
+            ..HostCounters::default()
+        };
+        assert!(memory_text(None, Some(on), None).contains(", pool views mapped "));
     }
 
     #[test]

@@ -27,7 +27,7 @@ use crate::completions::PAGE_BYTES;
 use crate::nvapi;
 use crate::open_slot::{opened_meanwhile, release_wait, Claim, OpenSlot, ReleaseWait};
 use crate::options::Opening;
-use anaconda_measure::memory::TITLE_HEAPS_OPENED;
+use anaconda_measure::memory::{host_resident_split, size_text, ResidentSplit, TITLE_HEAPS_OPENED};
 use anaconda_memory::homes::{
     aligned, freed, home_in, padded, rounded, HomeCounts, HomeFree, HomeKept,
 };
@@ -746,8 +746,9 @@ enum Found {
     Ready(Opened),
     /// Another caller is opening it.
     Opening,
-    /// This caller opens it: its base and bytes.
-    ToOpen(u64, u64),
+    /// This caller opens it: its base and bytes, and whether it is a pool
+    /// view.
+    ToOpen(u64, u64, bool),
 }
 
 impl SharedHeld {
@@ -832,7 +833,7 @@ impl SharedHeld {
                     len: region.len,
                 }),
                 Claim::Wait => Found::Opening,
-                Claim::Mine => Found::ToOpen(region.base, region.len),
+                Claim::Mine => Found::ToOpen(region.base, region.len, region.pool.is_some()),
             };
             match found {
                 Found::Ready(opened) => {
@@ -840,17 +841,25 @@ impl SharedHeld {
                     return Ok(Some(held.bind_twin(opened, used)));
                 }
                 Found::Opening => held = self.open_ended.wait(held).unwrap(),
-                Found::ToOpen(base, len) => {
+                Found::ToOpen(base, len, pool) => {
                     drop(held);
                     // Before the open, under the watch's lock: no trim of
                     // a pool view's pages runs or starts once it returns
                     // (step 67.16).
                     heap_opening(base);
+                    // What one open makes resident, to size step 67.17:
+                    // not for pool views, which are many and small.
+                    let before = (!pool).then(host_resident_split).flatten();
                     let unwinding = OpenUnwind { shared: self, base };
                     let made = open_region(device, base, len);
                     std::mem::forget(unwinding);
-                    if made.is_err() {
-                        heap_closed(base);
+                    match &made {
+                        Err(_) => heap_closed(base),
+                        Ok(_) if !pool => eprintln!(
+                            "[graphics] {}",
+                            heap_opened_text(base, len, before, host_resident_split())
+                        ),
+                        Ok(_) => {}
                     }
                     held = self.lock().unwrap();
                     let region = held
@@ -907,6 +916,26 @@ impl Drop for OpenUnwind<'_> {
         }
         self.shared.open_ended.notify_all();
     }
+}
+
+/// The line on a heap opened over the `len` bytes at `base` that is no
+/// pool view (docs/shader-draw-form.md §12.4 step 67.16): the process's
+/// private resident memory `before` and `after` the open, as an open makes
+/// the whole allocation resident.
+fn heap_opened_text(
+    base: u64,
+    len: u64,
+    before: Option<ResidentSplit>,
+    after: Option<ResidentSplit>,
+) -> String {
+    let resident = |split: Option<ResidentSplit>| {
+        split.map_or("not read".to_string(), |s| size_text(s.private_resident))
+    };
+    format!(
+        "title heap opened over {base:#x}+{len:#x}: private resident {} before, {} after",
+        resident(before),
+        resident(after)
+    )
 }
 
 /// Tells the pool's watch, when one runs, that a heap is about to open
@@ -2834,8 +2863,34 @@ pub fn readable(address: u64, len: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{place_writable_first, Held, OpenSlot, Region, READ_ONLY_FLAGS, WRITABLE_FLAGS};
+    use super::{
+        heap_opened_text, place_writable_first, Held, OpenSlot, Region, ResidentSplit,
+        READ_ONLY_FLAGS, WRITABLE_FLAGS,
+    };
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS;
+
+    #[test]
+    fn a_heap_opened_line_names_the_region_and_private_resident_around_it() {
+        let split = |private_resident| ResidentSplit {
+            private_resident,
+            ..ResidentSplit::default()
+        };
+        assert_eq!(
+            heap_opened_text(
+                0x1_0000,
+                0x20_0000,
+                Some(split(1 << 20)),
+                Some(split(3 << 20))
+            ),
+            "title heap opened over 0x10000+0x200000: private resident 1.0 MiB before, \
+             3.0 MiB after"
+        );
+        assert_eq!(
+            heap_opened_text(0x1_0000, 0x20_0000, None, None),
+            "title heap opened over 0x10000+0x200000: private resident not read before, \
+             not read after"
+        );
+    }
 
     /// What [`place_writable_first`] gave: the flags placed with and why
     /// unordered access was refused, or both refusals.

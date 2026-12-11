@@ -152,6 +152,13 @@ fn sample(census: &mut Census, views: &[Seen]) -> Sampled {
     }
 }
 
+/// The system's available RAM (free, zeroed and standby pages), or `None`
+/// when the OS does not say: what a trim that freed RAM raises, where
+/// leaving the working set alone does not (step 67.16).
+pub fn available_ram() -> Option<u64> {
+    os::available()
+}
+
 /// Runs one census, or `None` while another thread holds the table or the
 /// census.
 fn census() -> Option<Found> {

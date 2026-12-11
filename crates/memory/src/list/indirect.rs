@@ -246,6 +246,25 @@ pub struct Written {
     /// writable view reaches is stale while work whose writes are not known
     /// marks its buffer.
     unknown_stales: bool,
+    /// What made dispatches wrote, to size GPU-written memory's move to
+    /// card memory (docs/shader-draw-form.md §12.4 step 67.16).
+    region_writes: RegionWrites,
+    /// The buffers the views of made dispatches of unknown writes showed.
+    unnamed_buffers: BTreeSet<u64>,
+}
+
+/// What made dispatches wrote (docs/shader-draw-form.md §12.4 step
+/// 67.16): the bytes of the views named writes name, a view once per
+/// dispatch, so a bound on what copying them back would move; and the
+/// dispatches whose writes are not named, and the buffers their tables'
+/// views showed, which no copy of named bytes could serve.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RegionWrites {
+    pub named_bytes: u64,
+    pub named_views: u64,
+    pub named_dispatches: u64,
+    pub unnamed_dispatches: u64,
+    pub unnamed_buffers: usize,
 }
 
 /// What [`Written`] follows, for the run's measure line
@@ -274,6 +293,8 @@ pub struct WrittenCounts {
     /// ring never reopened keeps an earlier frame's ranges, which a cap hit
     /// alone does not tell apart from too many views in one opening.
     pub reopenings: u64,
+    /// What made dispatches wrote (step 67.16).
+    pub region_writes: RegionWrites,
 }
 
 impl fmt::Display for WrittenCounts {
@@ -290,6 +311,17 @@ impl fmt::Display for WrittenCounts {
             self.stale_ranges_most,
             self.ranges_overflowed,
             self.reopenings
+        )?;
+        let w = &self.region_writes;
+        write!(
+            f,
+            ", region writes: named {:#x} bytes in {} views by {} dispatches, unnamed by {} \
+             dispatches in {} buffers",
+            w.named_bytes,
+            w.named_views,
+            w.named_dispatches,
+            w.unnamed_dispatches,
+            w.unnamed_buffers
         )
     }
 }
@@ -360,6 +392,10 @@ impl Written {
             stale_ranges_most: self.stale_ranges_most,
             ranges_overflowed: self.ranges_overflowed,
             reopenings: self.reopenings,
+            region_writes: RegionWrites {
+                unnamed_buffers: self.unnamed_buffers.len(),
+                ..self.region_writes
+            },
         }
     }
 
@@ -390,6 +426,7 @@ impl Written {
             Writes::Unknown(seen) => (seen, true),
             Writes::Partly(_) | Writes::Skipped => (&[], true),
         };
+        self.count_region_writes(views, unknown);
         let opening = |buffer: &u64| Some(self.buffers.get(buffer)?.opening);
         let views = views
             .iter()
@@ -409,6 +446,21 @@ impl Written {
             views,
             unknown,
         });
+    }
+
+    /// Counts a made dispatch that writes `views`, named or, when
+    /// `unknown`, only shown by its tables.
+    fn count_region_writes(&mut self, views: &[ViewWrite], unknown: bool) {
+        let counts = &mut self.region_writes;
+        if unknown {
+            counts.unnamed_dispatches += 1;
+            self.unnamed_buffers
+                .extend(views.iter().map(|view| view.buffer));
+        } else {
+            counts.named_dispatches += 1;
+            counts.named_views += views.len() as u64;
+            counts.named_bytes += views.iter().map(|view| view.bytes).sum::<u64>();
+        }
     }
 
     /// One dispatch, or a list call replay never saw, was refused, and may
@@ -1742,13 +1794,39 @@ mod tests {
             stale_ranges_most: 2,
             ranges_overflowed: 0,
             reopenings: 1,
+            region_writes: RegionWrites::default(),
         };
         assert_eq!(written.counts(), counts);
         assert_eq!(
             counts.to_string(),
             "buffers open 1 (most 2), refusals of unknown writes 2 of named writes 3, \
-             stale ranges 0 (most 2), range caps hit 0, reopenings 1"
+             stale ranges 0 (most 2), range caps hit 0, reopenings 1, region writes: named 0x0 \
+             bytes in 0 views by 0 dispatches, unnamed by 0 dispatches in 0 buffers"
         );
+    }
+
+    #[test]
+    fn made_dispatches_count_named_bytes_and_unnamed_writers_with_their_buffers() {
+        let mut written = Written::default();
+        let views = vec![view(BUFFER, BUFFER, 0x40), view(OTHER, OTHER, 0x10)];
+        written.made(Some(1), &Writes::Named(views.clone()));
+        written.made(Some(1), &Writes::Named(views[..1].to_vec()));
+        written.made(Some(2), &Writes::Unknown(views.clone()));
+        written.made(Some(2), &Writes::Unknown(views[..1].to_vec()));
+        written.made(Some(3), &Writes::Skipped);
+        assert_eq!(
+            written.counts().region_writes,
+            RegionWrites {
+                named_bytes: 0x90,
+                named_views: 3,
+                named_dispatches: 2,
+                unnamed_dispatches: 3,
+                unnamed_buffers: 2,
+            }
+        );
+        // A refused dispatch writes nothing.
+        written.refused(&Writes::Named(views), REFUSER);
+        assert_eq!(written.counts().region_writes.named_dispatches, 2);
     }
 
     #[test]

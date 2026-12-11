@@ -41,7 +41,7 @@ pub use device::{
     capture_frames, memory_line_every, objects_kept, resource_counts, write_target_counts,
     MemoryLineWriter, ResourceCounts,
 };
-pub use physical::{page_views, pool_touch_line};
+pub use physical::{available_ram, page_views, pool_touch_line};
 pub use shaders::{
     compute_entries_bytes, compute_entries_left, draw_text_counts, shed_compute_entries,
     ComputeEntriesLeft, Described,
