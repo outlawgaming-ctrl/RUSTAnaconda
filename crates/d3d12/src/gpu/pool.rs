@@ -667,19 +667,24 @@ impl TrimSignal {
     /// variable, never a spin.
     fn wait(&self) -> bool {
         let mut state = lock(&self.state);
+        // A deadline, not a fresh period per wake: a spurious wake must not
+        // restart the period, and a timed-out wait can end a little early
+        // on a coarse system timer, so the clock decides.
+        let deadline = Instant::now() + TRIM_PERIOD;
         loop {
             if state.due || state.stop {
                 break;
             }
             if state.timed {
-                let (next, waited) = self
-                    .wake
-                    .wait_timeout(state, TRIM_PERIOD)
-                    .unwrap_or_else(PoisonError::into_inner);
-                state = next;
-                if waited.timed_out() && state.timed {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
                     break;
                 }
+                state = self
+                    .wake
+                    .wait_timeout(state, left)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
             } else {
                 state = self
                     .wake
