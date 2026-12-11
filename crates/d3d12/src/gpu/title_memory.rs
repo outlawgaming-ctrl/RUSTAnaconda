@@ -1696,6 +1696,15 @@ impl TitleHeaps {
         counts.take_kept()
     }
 
+    /// These heaps with the pool's trim thread stopped, so samples run only
+    /// through [`Self::pool_trim_samples`]: the thread samples every
+    /// [`anaconda_memory::pool::TRIM_PERIOD`] on its own (step 67.16),
+    /// which would age pages between a test's samples. For tests.
+    pub fn without_pool_trim_thread(mut self) -> TitleHeaps {
+        self.pool_trim = None;
+        self
+    }
+
     /// Runs `n` samples of the pool's trim on the calling thread now, as
     /// the trim thread would after `n` waits: for tests.
     pub fn pool_trim_samples(&self, n: u8) {

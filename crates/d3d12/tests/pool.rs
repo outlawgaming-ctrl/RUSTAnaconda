@@ -1,5 +1,5 @@
 //! The title's physical pool keyed by chunk on WARP
-//! (docs/shader-draw-form.md §12.4 steps 67.10, 67.11, 67.15): with
+//! (docs/shader-draw-form.md §12.4 steps 67.10, 67.11, 67.15, 67.16): with
 //! `ANACONDA_POOL_VRAM` on and the copy path off, every alias of a pool
 //! page still opens its own heap, as before, and the counts name the one
 //! chunk they share; with twins, the aliases share the chunk's twin.
@@ -29,8 +29,9 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile3, UnmapViewOfFile2, VirtualAlloc2, VirtualFree,
-    MEMORY_MAPPED_VIEW_ADDRESS, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
-    MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
+    VirtualProtect, MEMORY_MAPPED_VIEW_ADDRESS, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
+    MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS,
+    PAGE_PROTECTION_FLAGS, PAGE_READWRITE, SEC_COMMIT,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
 
@@ -61,11 +62,13 @@ fn warp() -> Result<(MutexGuard<'static, ()>, Arc<GpuContext>), String> {
 
 /// Heaps on `gpu` with the pool's twins on in plain VRAM filled by GPU
 /// copies, a twin cap of `cap` bytes (0 for none), a staging ring of
-/// `staging` bytes (0 for the default) and a replayer when `replay`.
+/// `staging` bytes (0 for the default) and a replayer when `replay`. The
+/// trim samples only when a test asks.
 fn heaps(gpu: &Arc<GpuContext>, cap: u64, staging: u64, replay: bool) -> TitleHeaps {
     let mut heaps = TitleHeaps::new(gpu.device().clone())
         .with_twin_cap(cap)
-        .with_pool_vram(true, None, true, Some(gpu.adapter().clone()));
+        .with_pool_vram(true, None, true, Some(gpu.adapter().clone()))
+        .without_pool_trim_thread();
     if staging != 0 {
         heaps = heaps.with_pool_staging_bytes(staging);
     }
@@ -512,5 +515,93 @@ fn the_copy_path_needs_the_replayer() {
     assert_eq!(seen.kept[PoolKept::Unavailable.index()], 1);
     assert_eq!(seen.twin_chunks, 0);
     drop((opened, heaps));
+    release(section, &[a]);
+}
+
+/// Sets the protection of the first `pages` pages at `at`.
+fn protect(at: *mut c_void, pages: usize, protection: PAGE_PROTECTION_FLAGS) {
+    let mut old = PAGE_PROTECTION_FLAGS::default();
+    // SAFETY: a view the test mapped, of at least `pages` pages.
+    unsafe { VirtualProtect(at, pages * PAGE, protection, &mut old) }.unwrap();
+}
+
+#[test]
+fn a_page_no_twin_holds_is_trimmed_by_age_with_no_twin_and_keeps_its_bytes() {
+    let (_turn, gpu) = require_gpu!(warp());
+    let heaps = heaps(&gpu, 0, 0, true).with_pool_age_trim(true);
+    let section = section(1);
+    let (a, b) = (view(section, 1), view(section, 1));
+    keyed(&heaps, section, 1, &[a, b]);
+    // Written by the CPU, never used by the GPU: no twin, no heap.
+    write(a, 0, 9);
+    heaps.pool_trim_samples(COLD_SAMPLES - 1);
+    assert_eq!(pool(&heaps).trimmed_bytes, 0, "not old enough");
+    heaps.pool_trim_samples(1);
+    let seen = pool(&heaps);
+    assert_eq!(seen.twin_chunks, 0, "no twin anywhere");
+    assert_eq!(seen.trimmed_bytes, PAGE as u64, "one page, both aliases");
+    assert_eq!((seen.age.chunks, seen.age.out_pages), (1, 1));
+    assert_eq!((seen.trim_refused, seen.trim_unlocked), (0, 0));
+    assert_eq!(seen.age.aliases, 2);
+    // Its bytes come back with it.
+    assert_eq!(read(b, 0), 9);
+    heaps.pool_trim_samples(1);
+    let seen = pool(&heaps);
+    assert_eq!((seen.age.came_back, seen.age.out_pages), (1, 0));
+    drop(heaps);
+    release(section, &[a, b]);
+}
+
+#[test]
+fn with_the_age_trim_off_no_page_without_a_twin_is_trimmed() {
+    let (_turn, gpu) = require_gpu!(warp());
+    let heaps = heaps(&gpu, 0, 0, true).with_pool_age_trim(false);
+    let section = section(1);
+    let a = view(section, 1);
+    keyed(&heaps, section, 1, &[a]);
+    write(a, 0, 1);
+    heaps.pool_trim_samples(2 * COLD_SAMPLES);
+    let seen = pool(&heaps);
+    assert_eq!((seen.trimmed_bytes, seen.age.chunks), (0, 0));
+    drop(heaps);
+    release(section, &[a]);
+}
+
+#[test]
+fn a_view_under_a_heap_a_gpu_use_opened_is_never_trimmed_by_age() {
+    let (_turn, gpu) = require_gpu!(warp());
+    // A cap of one byte: the chunk's twin is spilled, so the use opens a
+    // heap over the view.
+    let heaps = heaps(&gpu, 1, 0, true).with_pool_age_trim(true);
+    let section = section(1);
+    let a = view(section, 1);
+    keyed(&heaps, section, 1, &[a]);
+    let (opened, _) = heaps.use_at(a as u64).unwrap().unwrap();
+    assert_eq!(heaps.opened(), 1, "its own heap");
+    heaps.pool_trim_samples(2 * COLD_SAMPLES);
+    let seen = pool(&heaps);
+    assert_eq!(seen.age.heaped_chunks, 1);
+    assert_eq!((seen.age.chunks, seen.age.trimmed), (0, 0));
+    assert_eq!((seen.trimmed_bytes, seen.trim_unlocked), (0, 0));
+    drop((opened, heaps));
+    release(section, &[a]);
+}
+
+#[test]
+fn a_heap_that_failed_to_open_leaves_its_view_to_the_age_trim() {
+    let (_turn, gpu) = require_gpu!(warp());
+    let heaps = heaps(&gpu, 1, 0, true).with_pool_age_trim(true);
+    let section = section(1);
+    let a = view(section, 1);
+    keyed(&heaps, section, 1, &[a]);
+    // An unreadable view: the device's open is refused by name.
+    protect(a, 1, PAGE_NOACCESS);
+    assert!(heaps.use_at(a as u64).is_err());
+    protect(a, 1, PAGE_READWRITE);
+    heaps.pool_trim_samples(1);
+    let seen = pool(&heaps);
+    assert_eq!(seen.age.heaped_chunks, 0, "the failed open told the watch");
+    assert_eq!(seen.age.chunks, 1);
+    drop(heaps);
     release(section, &[a]);
 }
