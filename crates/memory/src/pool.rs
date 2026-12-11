@@ -283,8 +283,10 @@ enum Joined {
 /// host's execute counts (`anaconda_api`'s table).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PoolKept {
-    /// The switch is on and the path cannot run: no card memory the CPU writes, an
-    /// integrated adapter, heaps opened at commit, or no fault handler.
+    /// The switch is on and the path cannot run: no card memory the CPU
+    /// writes with `ANACONDA_POOL_TWIN_COPY` off, no copier for twins in
+    /// plain VRAM (step 67.15), an integrated adapter, heaps opened at
+    /// commit, or no fault handler.
     /// Once a run (`Hatch::PoolVramUnavailable`).
     Unavailable,
     /// A view the GPU used lies across two chunks: each keeps RAM
