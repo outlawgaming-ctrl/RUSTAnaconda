@@ -18,7 +18,7 @@ use super::context::Adapter;
 use super::context::GpuContext;
 use super::draw::{compile_queue_counts, DrawPipelines};
 use super::pool::{self as pool_vram, PoolMaker, PoolTwin, PoolTwinKind, Trimmer};
-use super::pool_copy::{PoolCopier, POOL_STAGING_BYTES};
+use super::pool_copy::PoolCopier;
 use super::replay::{Replayer, Resolve};
 use super::resolve::{region_dwords, DrawResolver};
 use super::twins::{self, Copier, CopyIn, MadeTwin};
@@ -37,6 +37,7 @@ use anaconda_memory::list::resolve::StopsRead;
 use anaconda_memory::list::Recording;
 use anaconda_memory::pool::{
     page_bits, Alias, ChunkKey, ChunkSpan, Keyed, Pool, PoolCounts, PoolKept, PoolView, Section,
+    POOL_STAGING_BYTES,
 };
 use anaconda_memory::reads::{Issued, PendingReads, OVERLAPPED_BYTES, READS_MOST};
 use anaconda_memory::sections::{run_sections, Access};

@@ -41,11 +41,6 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATE_GENERIC_READ,
 };
 
-/// The staging ring's bytes.
-// shortcut: a guess; a run's staging waits on the sections line say
-// whether the first frames' feeds need more.
-pub(crate) const POOL_STAGING_BYTES: u64 = 32 << 20;
-
 /// Copy lists in flight, each reused once the GPU has run it.
 // shortcut: a guess, as for the ring.
 const POOL_COPY_SLOTS: usize = 3;

@@ -32,6 +32,12 @@ pub use watch::{
     RETURNS_MOST, TRIM_EVERY_JOBS,
 };
 
+/// The bytes of the staging ring that pool twins in plain VRAM are
+/// filled through (step 67.15).
+// shortcut: a guess; a run's staging waits on the sections line say
+// whether the first frames' feeds need more.
+pub const POOL_STAGING_BYTES: u64 = 32 << 20;
+
 /// The pages in one chunk: 2 MiB, the grain of [`crate::sections`].
 // shortcut: a guess; the step 67.10 counts of a run say what card memory
 // it costs, and a smaller chunk is one constant away.

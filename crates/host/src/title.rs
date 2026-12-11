@@ -314,8 +314,11 @@ fn title_gpu(
         Some(card) => heaps.with_upload_homes(card, Some(adapter.clone())),
         None => heaps,
     };
+    // Twins in plain VRAM by GPU copies, where no card memory the CPU
+    // writes exists; never on an integrated adapter (`card` is `None`).
+    let pool_copy = options.pool_twin_copy && card.is_some();
     if options.pool_vram {
-        eprintln!("[graphics] {}", pool_vram_line(card));
+        eprintln!("[graphics] {}", pool_vram_line(card, pool_copy));
     }
     // The pool last of the card's holders: it shares their one cap.
     let heaps = heaps
@@ -324,7 +327,7 @@ fn title_gpu(
         .with_pool_vram(
             options.pool_vram,
             card.flatten(),
-            false,
+            pool_copy,
             Some(adapter.clone()),
         )
         .with_unknown_stales_arguments(options.unknown_stales_arguments)
@@ -454,18 +457,30 @@ fn upload_homes(
 }
 
 /// What `ANACONDA_POOL_VRAM` does in this run (docs/shader-draw-form.md
-/// §12.4 steps 67.10, 67.11, 67.14), given how the device makes card
-/// memory the CPU writes, which the chunk twins need (`Some(None)` for no
-/// way, `None` on an integrated adapter).
+/// §12.4 steps 67.10, 67.11, 67.14, 67.15), given how the device makes
+/// card memory the CPU writes (`Some(None)` for no way, `None` on an
+/// integrated adapter) and whether, with none, the twins are plain VRAM
+/// filled by GPU copies (`copy`, `ANACONDA_POOL_TWIN_COPY`).
 #[cfg_attr(not(windows), allow(dead_code))]
-fn pool_vram_line(card: Option<Option<anaconda_d3d12::card_memory::CardPath>>) -> String {
+fn pool_vram_line(
+    card: Option<Option<anaconda_d3d12::card_memory::CardPath>>,
+    copy: bool,
+) -> String {
     use anaconda_d3d12::card_memory::CardPath;
     let twins_in = match card {
         Some(Some(CardPath::GpuUpload)) => "GPU upload heaps",
         Some(Some(CardPath::VendorVidmem)) => "NVIDIA CPU-visible video memory",
+        Some(None) if copy => {
+            return format!(
+                "pool in VRAM: chunks the GPU reads get twins in plain VRAM filled by GPU \
+                 copies through a {} MiB staging ring (no card memory the CPU writes), \
+                 watched by page protection",
+                anaconda_memory::pool::POOL_STAGING_BYTES >> 20
+            )
+        }
         Some(None) => {
-            return "pool in VRAM: not used: no card memory the CPU writes; \
-                    pool views are keyed and counted only"
+            return "pool in VRAM: not used: no card memory the CPU writes and \
+                    ANACONDA_POOL_TWIN_COPY=0; pool views are keyed and counted only"
                 .to_string()
         }
         None => {
@@ -853,21 +868,28 @@ mod tests {
     #[test]
     fn the_pool_line_names_the_card_memory_or_why_not() {
         assert_eq!(
-            pool_vram_line(Some(Some(CardPath::GpuUpload))),
+            pool_vram_line(Some(Some(CardPath::GpuUpload)), true),
             "pool in VRAM: chunks the GPU reads get twins in GPU upload heaps, watched by page \
              protection"
         );
         assert_eq!(
-            pool_vram_line(Some(Some(CardPath::VendorVidmem))),
+            pool_vram_line(Some(Some(CardPath::VendorVidmem)), true),
             "pool in VRAM: chunks the GPU reads get twins in NVIDIA CPU-visible video memory, \
              watched by page protection"
         );
         assert_eq!(
-            pool_vram_line(Some(None)),
-            "pool in VRAM: not used: no card memory the CPU writes; pool views are keyed and \
-             counted only"
+            pool_vram_line(Some(None), true),
+            "pool in VRAM: chunks the GPU reads get twins in plain VRAM filled by GPU copies \
+             through a 32 MiB staging ring (no card memory the CPU writes), watched by page \
+             protection"
         );
-        assert!(pool_vram_line(None).contains("the adapter shares system memory"));
+        assert_eq!(
+            pool_vram_line(Some(None), false),
+            "pool in VRAM: not used: no card memory the CPU writes and \
+             ANACONDA_POOL_TWIN_COPY=0; pool views are keyed and counted only"
+        );
+        assert!(pool_vram_line(None, false).contains("the adapter shares system memory"));
+        assert!(pool_vram_line(None, true).contains("the adapter shares system memory"));
     }
 
     #[test]

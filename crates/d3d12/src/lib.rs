@@ -135,6 +135,7 @@ mod tests {
             upload_homes: false,
             pool_vram: false,
             nvapi_cpu_vidmem: true,
+            pool_twin_copy: true,
         }
     }
 
