@@ -113,14 +113,20 @@ fn placeholder(pages: usize) -> *mut c_void {
 /// Maps the first `pages` pages of `section` over a new placeholder, as
 /// the run maps physical pages.
 fn view(section: HANDLE, pages: usize) -> *mut c_void {
+    view_at(section, 0, pages)
+}
+
+/// Maps `pages` pages of `section` from its page `first` over a new
+/// placeholder.
+fn view_at(section: HANDLE, first: usize, pages: usize) -> *mut c_void {
     let at = placeholder(pages);
-    // SAFETY: a placeholder and a section of at least `pages` pages.
+    // SAFETY: a placeholder and a section of at least `first + pages` pages.
     let view = unsafe {
         MapViewOfFile3(
             section,
             None,
             Some(at),
-            0,
+            (first * PAGE) as u64,
             pages * PAGE,
             MEM_REPLACE_PLACEHOLDER,
             PAGE_READWRITE.0,
@@ -398,20 +404,38 @@ fn a_job_copying_more_than_the_staging_ring_across_two_twins_lands() {
     let heaps = heaps(&gpu, 0, SMALL_RING, true);
     let pages = 2 * CHUNK;
     let section = section(pages);
-    let (a, b) = (view(section, pages), view(section, pages));
-    keyed(&heaps, section, pages, &[a, b]);
-    let (first, _) = heaps.use_at(a as u64).unwrap().unwrap();
-    let (second, offset) = heaps
-        .use_at(a as u64 + (CHUNK * PAGE) as u64)
-        .unwrap()
-        .unwrap();
+    // Each chunk in views of its own, two aliases each, as a view that
+    // crosses chunks keeps its RAM.
+    let a = [view_at(section, 0, CHUNK), view_at(section, CHUNK, CHUNK)];
+    let b = [view_at(section, 0, CHUNK), view_at(section, CHUNK, CHUNK)];
+    heaps.pool_section(Section {
+        first: FIRST_PAGE,
+        pages: pages as u64,
+        handle: section.0 as usize,
+    });
+    for (chunk, &at) in [0, 1, 0, 1].iter().zip(a.iter().chain(&b)) {
+        heaps
+            .pool_view(PoolView {
+                at: at as u64,
+                len: (CHUNK * PAGE) as u64,
+                page: FIRST_PAGE + (chunk * CHUNK) as u64,
+                writable: true,
+                gpu_visible: true,
+            })
+            .unwrap();
+    }
+    let (first, offset) = heaps.use_at(a[0] as u64).unwrap().unwrap();
+    assert_eq!(offset, 0);
+    let (second, offset) = heaps.use_at(a[1] as u64).unwrap().unwrap();
     assert_eq!(offset, 0);
     assert_ne!(first.as_raw(), second.as_raw(), "one twin for each chunk");
     let waits = pool(&heaps).staging_waits;
     // Every page of both chunks written through the other alias: dirty,
     // so the job copies 2 chunks through a ring of one page.
-    for at in 0..pages * PAGE {
-        write(b, at, pattern(at + 1));
+    for (chunk, &at) in b.iter().enumerate() {
+        for offset in 0..CHUNK * PAGE {
+            write(at, offset, pattern(chunk * CHUNK * PAGE + offset + 1));
+        }
     }
     execute(&heaps);
     for (twin, from) in [(&first, 0), (&second, CHUNK * PAGE)] {
@@ -428,7 +452,8 @@ fn a_job_copying_more_than_the_staging_ring_across_two_twins_lands() {
     assert_eq!(seen.copied_bytes, (pages * PAGE) as u64);
     assert!(seen.staging_waits > waits, "the job outgrows the ring");
     drop((first, second, heaps));
-    release(section, &[a, b]);
+    let views: Vec<_> = a.iter().chain(&b).copied().collect();
+    release(section, &views);
 }
 
 #[test]
