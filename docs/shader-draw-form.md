@@ -6155,7 +6155,7 @@ compute, and drawn from what the waves exported.
     `DrawTextRebuilt`, `DrawTextLost` and `ComputeEntryRebuilt` and their
     cost; the objects kept by kind, to choose what to free next; pipeline
     create time no worse than before.
-67. Stages 67.0, 67.0a, 67.1, 67.8, 67.9, 67.10, 67.11, 67.13, 67.14 and 67.15 built, 67.3 begun,
+67. Stages 67.0, 67.0a, 67.1, 67.8, 67.9, 67.10, 67.11, 67.13, 67.14, 67.15 and 67.16 built, 67.3 begun,
     the first slices of 67.5 and 67.6 built: what the device and the run
     say about GPU-first memory (design §2.1, §2.5), measured before any
     home moves, the gate and pure half of the queue's tile mappings,
@@ -7107,3 +7107,95 @@ compute, and drawn from what the waves exported.
     `ANACONDA_POOL_VRAM=1` with `ANACONDA_POOL_TWIN_COPY=0` against `1`,
     comparing the memory line, available RAM and the sections line;
     frames must match.
+    (67.16) Pool pages with no twin trimmed by age, a follow-up to 67.12
+    and 67.15, `ANACONDA_POOL_AGE_TRIM` (`Kind::Compare`, default on;
+    only the switch, the comparison path, is deleted in design step 9;
+    it acts only while `ANACONDA_POOL_VRAM` runs the pool's watch). The
+    67.12 trim sampled twinned chunks only, so pool pages the CPU touched
+    and the GPU never uses, most of a run's shared resident memory on a
+    PC with no card memory the CPU writes, stayed in RAM. Such a page
+    cannot move to card memory there (the CPU writes it); it can leave
+    the working set for the page file, contents kept. The watch now
+    keeps every chunk with an alias, no twin and no heap opened over any
+    alias (`Watch::trim_by_age`). Its pages are not protected, so they
+    are judged by age, not use: a page present for `COLD_SAMPLES` samples
+    is trimmed with `VirtualUnlock` in every alias, and one that comes
+    back starts again; at `RETURNS_MOST` returns it is kept, and a kept
+    page (twinned ones too) has one return fewer after
+    `RETURNS_DECAY_SAMPLES` quiet samples, so a page the title stopped
+    using is tried again. A host write makes a page young again, also
+    between a sample's listing and the page's trim (a page with no twin is
+    trimmed only while still cold); pinned pages (reads in flight) are
+    never listed. A heap about to open over a
+    pool view tells the watch first, under its lock with `held` let go
+    (`Watch::heap_opening` in `SharedHeld::opened_at`), so no trim runs on
+    pages a heap keeps resident, and forgets their out pages; a close, a
+    failed open or a panicked one (`HeapOpening`'s drop) gives the chunk
+    back to the trim, an alias freed with a heap still counted takes it
+    along, and an alias mapped again at an address with a heap counted
+    keeps it. A heap opened over a pool view the watch was never told of
+    cannot be kept out of the trim; it is counted on the sections line
+    (finding its chunks by its pages is left until a run counts one). A chunk that gets a twin keeps its out pages and returns, so
+    the feed's read of them counts as a return; one that leaves the twin
+    path is trimmed by age again. The trim thread now also wakes after
+    `TRIM_PERIOD` (1 s) with no copy job (a timed condition-variable
+    wait, not a spin): before, the copy job returned before waking it
+    while no chunk had a twin, so a run with no twins sampled only once
+    twins appeared. A sample lists at most `TRIM_MOST_PAGES` (2048 pages,
+    128 MiB) to trim, about three times the fastest measured pool growth,
+    and at most `CHECK_MOST_PAGES` (as many) out pages to check, the next
+    sample checking on from where one stopped; it walks the watch in
+    batches of `SAMPLE_BATCH_CHUNKS` chunks, and trims or checks a
+    chunk's pages at most `HOLD_MOST_SPANS` (32) OS calls per hold, or one
+    page's views, letting the lock go between batches and pieces; the
+    sections line names the longest hold and the longest total of one
+    sample's holds. With the switch at 0 the trim is as before: the
+    thread wakes on jobs only, at most `TRIM_MOST_PAGES_TWINS_ONLY` (1024
+    pages) a sample, every out page checked, kept pages kept for the run;
+    only the lock's holds are cut finer (the same pages trimmed) and the
+    new counts printed, so 0 against 1 compares the age trim alone. No
+    work is skipped, so no hatch; the 67.12 hatches count a refused or
+    unlocking trim. New on the measure lines, also in the report of a
+    RAM-cap stop: the sections line's age trim (chunks, pages out,
+    trimmed, came back, kept, chunks under opened heaps, trim samples,
+    longest hold, longest sample's holds, views told to the watch, heaps
+    opened over views never told), the title's page views mapped (the
+    memory line's own count, not a second walk of the physical table) and
+    those the watch was never told of (their pages stay resident through
+    them whatever the trim does), the process's hard faults (read by the
+    trim thread at each sample, never on a title thread, as the read walks
+    the system's process list) and the system's available RAM; the
+    counters line's dispatch writes in all buffers, pool and twinned ones
+    included (named bytes in views by made dispatches, unnamed writers
+    and the buffers their tables showed, partial writers and their
+    buffers, and dispatches taken to write nothing, each apart; split by
+    host region not yet done, left to step 67.17 if it needs it); and one
+    `[graphics] title heap opened` line per heap opened over a region
+    that is no pool view, with private resident memory before and after
+    (whether the host or the title placed it, and whether it is
+    write-combined, are not on it yet: deferred to step 67.17). Success is judged by shared
+    resident and available RAM, not by pages out. Proof: compiled for
+    Linux and for a Windows target; the watch's age trim unit tested
+    headless (a page trimmed with no twin anywhere; its returns, keep and
+    decay; a host write; an opened heap, its close, a freed alias with a
+    heap counted; pins; a twin made and left; the last alias gone; the
+    shared bound; a batch's bound; a hold's span bound; the check bound
+    and its rotation; a host write after the listing; the switch at 0
+    keeping kept pages and the old bound; a heap kept over a re-added
+    alias; a heap over an untold view counted), each guard (heap
+    exclusion, pin exclusion, batch bound, decay, hold bound, check bound
+    and rotation, the cold recheck, the re-added heap, the untold count)
+    removed once and its test seen failing; the counts, lines,
+    hard-fault reader and switch unit tested. The WARP tests (a page with
+    no twin trimmed and read back; the switch at 0; a view under an
+    opened heap never trimmed; a failed open gives the view back) and the
+    Windows unit tests (the timed and untimed wakes; a panicked or failed
+    heap open gives the view back to the age trim) are compiled only. A
+    WARP test of the views never told is not written: that count needs
+    the physical table of the API crate, which the GPU crate's tests do
+    not reach. Not run
+    on Windows, on hardware or in the game; nothing measured. To measure
+    on a PC with no card memory the CPU writes: `ANACONDA_POOL_VRAM=1`
+    with `ANACONDA_POOL_AGE_TRIM=0` against `1`, same scene and length,
+    comparing shared resident, available RAM, hard faults and frame
+    times; frames must match.

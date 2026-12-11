@@ -136,6 +136,7 @@ mod tests {
             pool_vram: false,
             nvapi_cpu_vidmem: true,
             pool_twin_copy: true,
+            pool_age_trim: true,
         }
     }
 

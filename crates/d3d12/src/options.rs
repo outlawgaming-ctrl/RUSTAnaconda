@@ -76,6 +76,9 @@ pub const NVAPI_CPU_VIDMEM_SWITCH: &str = "ANACONDA_NVAPI_CPU_VIDMEM";
 /// device has no card memory the CPU writes (docs/shader-draw-form.md
 /// §12.4 step 67.15).
 pub const POOL_TWIN_COPY_SWITCH: &str = "ANACONDA_POOL_TWIN_COPY";
+/// Switch trimming by age the pages of pool chunks with no twin
+/// (docs/shader-draw-form.md §12.4 step 67.16).
+pub const POOL_AGE_TRIM_SWITCH: &str = "ANACONDA_POOL_AGE_TRIM";
 /// Bytes in one MiB, for [`VRAM_MIB_SWITCH`].
 const BYTES_PER_MIB: u64 = 1 << 20;
 
@@ -236,6 +239,10 @@ pub struct Options {
     /// [`POOL_TWIN_COPY_SWITCH`] (docs/shader-draw-form.md §12.4 step
     /// 67.15).
     pub pool_twin_copy: bool,
+    /// Whether the pool's trim also trims by age the pages of chunks with
+    /// no twin, from [`POOL_AGE_TRIM_SWITCH`] (docs/shader-draw-form.md
+    /// §12.4 step 67.16).
+    pub pool_age_trim: bool,
 }
 
 impl Options {
@@ -278,6 +285,7 @@ impl Options {
             pool_vram: switches.flag(POOL_VRAM_SWITCH),
             nvapi_cpu_vidmem: switches.flag(NVAPI_CPU_VIDMEM_SWITCH),
             pool_twin_copy: switches.flag(POOL_TWIN_COPY_SWITCH),
+            pool_age_trim: switches.flag(POOL_AGE_TRIM_SWITCH),
         })
     }
 }
@@ -380,6 +388,7 @@ mod tests {
                 pool_vram: false,
                 nvapi_cpu_vidmem: true,
                 pool_twin_copy: true,
+                pool_age_trim: true,
             })
         );
     }
@@ -412,6 +421,7 @@ mod tests {
             (POOL_VRAM_SWITCH, "1"),
             (NVAPI_CPU_VIDMEM_SWITCH, "0"),
             (POOL_TWIN_COPY_SWITCH, "0"),
+            (POOL_AGE_TRIM_SWITCH, "0"),
         ]);
         assert_eq!(
             Options::from_switches(&s),
@@ -441,6 +451,7 @@ mod tests {
                 pool_vram: true,
                 nvapi_cpu_vidmem: false,
                 pool_twin_copy: false,
+                pool_age_trim: false,
             })
         );
     }

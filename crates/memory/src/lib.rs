@@ -1161,6 +1161,7 @@ mod tests {
                 stale_ranges_most: 11,
                 ranges_overflowed: 1,
                 reopenings: 7,
+                region_writes: Default::default(),
             }),
             gpu_waits: Some(GpuWaits {
                 count: 2,
@@ -1252,7 +1253,7 @@ mod tests {
              untracked 5 closed 3 open 1, release write waits 2 totalling 30 ms, longest 30 ms, \
              release lock waits 4 totalling 6 ms, longest 6 ms, buffers open 3 \
              (most 9), refusals of unknown writes 20 of named \
-             writes 5, stale ranges 6 (most 11), range caps hit 1, reopenings 7, compile queue 12 deep (compute 1 DXC 2 FXC, draw 3 DXC 6 FXC, urgent 2, wanted 1), \
+             writes 5, stale ranges 6 (most 11), range caps hit 1, reopenings 7, dispatch writes in all buffers: named 0x0 bytes in 0 views by 0 dispatches, unnamed by 0 dispatches in 0 buffers, partly by 0 dispatches in 0 buffers, skipped 0 dispatches, compile queue 12 deep (compute 1 DXC 2 FXC, draw 3 DXC 6 FXC, urgent 2, wanted 1), \
              longest compile wait 1500 ms, FXC 1 totalling 40000 ms, longest 40000 ms, \
              DXC 2 totalling 9000 ms, longest 9000 ms, driver 2 totalling 100000 ms, \
              longest 100000 ms, idle 5 totalling 7 ms, longest 7 ms, 3 busy (longest \

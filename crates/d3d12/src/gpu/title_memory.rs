@@ -17,7 +17,7 @@ use super::blit::buffer_desc;
 use super::context::Adapter;
 use super::context::GpuContext;
 use super::draw::{compile_queue_counts, DrawPipelines};
-use super::pool::{self as pool_vram, PoolMaker, PoolTwin, PoolTwinKind, Trimmer};
+use super::pool::{self as pool_vram, HeapOpening, PoolMaker, PoolTwin, PoolTwinKind, Trimmer};
 use super::pool_copy::PoolCopier;
 use super::replay::{Replayer, Resolve};
 use super::resolve::{region_dwords, DrawResolver};
@@ -27,7 +27,7 @@ use crate::completions::PAGE_BYTES;
 use crate::nvapi;
 use crate::open_slot::{opened_meanwhile, release_wait, Claim, OpenSlot, ReleaseWait};
 use crate::options::Opening;
-use anaconda_measure::memory::TITLE_HEAPS_OPENED;
+use anaconda_measure::memory::{host_resident_split, size_text, ResidentSplit, TITLE_HEAPS_OPENED};
 use anaconda_memory::homes::{
     aligned, freed, home_in, padded, rounded, HomeCounts, HomeFree, HomeKept,
 };
@@ -746,8 +746,9 @@ enum Found {
     Ready(Opened),
     /// Another caller is opening it.
     Opening,
-    /// This caller opens it: its base and bytes.
-    ToOpen(u64, u64),
+    /// This caller opens it: its base and bytes, and whether it is a pool
+    /// view.
+    ToOpen(u64, u64, bool),
 }
 
 impl SharedHeld {
@@ -832,7 +833,7 @@ impl SharedHeld {
                     len: region.len,
                 }),
                 Claim::Wait => Found::Opening,
-                Claim::Mine => Found::ToOpen(region.base, region.len),
+                Claim::Mine => Found::ToOpen(region.base, region.len, region.pool.is_some()),
             };
             match found {
                 Found::Ready(opened) => {
@@ -840,11 +841,27 @@ impl SharedHeld {
                     return Ok(Some(held.bind_twin(opened, used)));
                 }
                 Found::Opening => held = self.open_ended.wait(held).unwrap(),
-                Found::ToOpen(base, len) => {
+                Found::ToOpen(base, len, pool) => {
                     drop(held);
                     let unwinding = OpenUnwind { shared: self, base };
+                    // Before the open, under the watch's lock: no trim of
+                    // a pool view's pages runs or starts once it returns
+                    // (step 67.16). Declared after the unwind guard, so a
+                    // panic tells the watch first, as it takes no other
+                    // lock, then wakes the waiters.
+                    let opening = HeapOpening::start(base, pool);
+                    // What one open makes resident, to size step 67.17:
+                    // not for pool views, which are many and small.
+                    let before = (!pool).then(host_resident_split).flatten();
                     let made = open_region(device, base, len);
+                    opening.opened(made.is_ok());
                     std::mem::forget(unwinding);
+                    if made.is_ok() && !pool {
+                        eprintln!(
+                            "[graphics] {}",
+                            heap_opened_text(base, len, before, host_resident_split())
+                        );
+                    }
                     held = self.lock().unwrap();
                     let region = held
                         .regions
@@ -889,6 +906,7 @@ struct OpenUnwind<'a> {
 
 impl Drop for OpenUnwind<'_> {
     fn drop(&mut self) {
+        // The pool's watch was told first, by `HeapOpening`'s drop.
         // Never panics while unwinding: a poisoned lock still holds whole
         // regions, as only this caller touches one that is opening.
         let mut held = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
@@ -897,6 +915,26 @@ impl Drop for OpenUnwind<'_> {
         }
         self.shared.open_ended.notify_all();
     }
+}
+
+/// The line on a heap opened over the `len` bytes at `base` that is no
+/// pool view (docs/shader-draw-form.md §12.4 step 67.16): the process's
+/// private resident memory `before` and `after` the open, as an open makes
+/// the whole allocation resident.
+fn heap_opened_text(
+    base: u64,
+    len: u64,
+    before: Option<ResidentSplit>,
+    after: Option<ResidentSplit>,
+) -> String {
+    let resident = |split: Option<ResidentSplit>| {
+        split.map_or("not read".to_string(), |s| size_text(s.private_resident))
+    };
+    format!(
+        "title heap opened over {base:#x}+{len:#x}: private resident {} before, {} after",
+        resident(before),
+        resident(after)
+    )
 }
 
 /// Ends a pool chunk's make or feed whose caller panicked, and wakes its
@@ -1178,7 +1216,12 @@ impl Held {
     fn close(&mut self, base: u64) {
         // A home is the title's memory itself: closing it would free it.
         if let Some(region) = self.regions.get_mut(&base).filter(|r| !r.is_home()) {
+            let was_open = region.opened.get().is_some();
             region.opened.close();
+            if was_open {
+                // The lock order: held, then the pool's watch.
+                pool_vram::heap_closed(base);
+            }
             if let (Some(_), Some(twins)) = (region.twin.closed(), &mut self.twins) {
                 twins.let_go(base, region.len);
             }
@@ -1565,6 +1608,25 @@ impl TitleHeaps {
         self
     }
 
+    /// These heaps, their pool's trim also trimming by age the pages of
+    /// chunks with no twin when `on` (`ANACONDA_POOL_AGE_TRIM`,
+    /// docs/shader-draw-form.md §12.4 step 67.16). Asked after
+    /// [`Self::with_pool_vram`], before the title maps any view; nothing
+    /// while the pool's watch does not run.
+    /// On, the trim thread also samples every [`anaconda_memory::pool::TRIM_PERIOD`] with no
+    /// copy job; off, it wakes on jobs only, as before step 67.16.
+    pub fn with_pool_age_trim(self, on: bool) -> TitleHeaps {
+        if self.pool_on {
+            if let Some(w) = pool_vram::watch().as_mut() {
+                w.trim_by_age(on);
+            }
+            if let Some(trimmer) = &self.pool_trim {
+                trimmer.signal().timed(on);
+            }
+        }
+        self
+    }
+
     /// The pool's step of an execute of `lists`, with `replayer` settled,
     /// before its lists are recorded: drops retired twins, makes the
     /// chunks the last job found hot or unprotectable leave, and sends the
@@ -1619,6 +1681,16 @@ impl TitleHeaps {
             }
         }
         counts.take_kept()
+    }
+
+    /// These heaps with the pool's trim thread stopped, so samples run only
+    /// through [`Self::pool_trim_samples`]: the thread samples every
+    /// [`anaconda_memory::pool::TRIM_PERIOD`] on its own with the age trim
+    /// on (step 67.16),
+    /// which would age pages between a test's samples. For tests.
+    pub fn without_pool_trim_thread(mut self) -> TitleHeaps {
+        self.pool_trim = None;
+        self
     }
 
     /// Runs `n` samples of the pool's trim on the calling thread now, as
@@ -2788,8 +2860,34 @@ pub fn readable(address: u64, len: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{place_writable_first, Held, OpenSlot, Region, READ_ONLY_FLAGS, WRITABLE_FLAGS};
+    use super::{
+        heap_opened_text, place_writable_first, Held, OpenSlot, Region, ResidentSplit,
+        READ_ONLY_FLAGS, WRITABLE_FLAGS,
+    };
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS;
+
+    #[test]
+    fn a_heap_opened_line_names_the_region_and_private_resident_around_it() {
+        let split = |private_resident| ResidentSplit {
+            private_resident,
+            ..ResidentSplit::default()
+        };
+        assert_eq!(
+            heap_opened_text(
+                0x1_0000,
+                0x20_0000,
+                Some(split(1 << 20)),
+                Some(split(3 << 20))
+            ),
+            "title heap opened over 0x10000+0x200000: private resident 1.0 MiB before, \
+             3.0 MiB after"
+        );
+        assert_eq!(
+            heap_opened_text(0x1_0000, 0x20_0000, None, None),
+            "title heap opened over 0x10000+0x200000: private resident not read before, \
+             not read after"
+        );
+    }
 
     /// What [`place_writable_first`] gave: the flags placed with and why
     /// unordered access was refused, or both refusals.
