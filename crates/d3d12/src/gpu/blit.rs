@@ -314,15 +314,20 @@ fn pipeline(
 }
 
 /// The persistent upload buffer: mapped once, written at offsets the ring
-/// hands out, never read by the CPU (it is write-combined memory).
-struct UploadBuffer {
-    resource: ID3D12Resource,
+/// hands out, never read by the CPU (it is write-combined memory). Also
+/// the pool copier's staging ring (step 67.15).
+pub(crate) struct UploadBuffer {
+    pub(crate) resource: ID3D12Resource,
     mapped: *mut u8,
-    ring: UploadRing,
+    pub(crate) ring: UploadRing,
 }
 
+// SAFETY: `mapped` points into `resource`, which the buffer owns; only the
+// thread holding the buffer (by `&mut`) writes through it.
+unsafe impl Send for UploadBuffer {}
+
 impl UploadBuffer {
-    fn new(device: &ID3D12Device, capacity: u64) -> Result<UploadBuffer, String> {
+    pub(crate) fn new(device: &ID3D12Device, capacity: u64) -> Result<UploadBuffer, String> {
         let ring = UploadRing::new(capacity)?;
         let resource = committed(
             device,
@@ -342,6 +347,16 @@ impl UploadBuffer {
             mapped: mapped as *mut u8,
             ring,
         })
+    }
+
+    /// Writes the `len` bytes at `src` at `offset`.
+    ///
+    /// # Safety
+    /// The ring handed out `len` bytes from `offset` and the GPU is done
+    /// with them; `src` is readable for `len` bytes.
+    pub(crate) unsafe fn write_at(&mut self, offset: u64, src: *const u8, len: usize) {
+        debug_assert!(offset + len as u64 <= self.ring.capacity());
+        std::ptr::copy_nonoverlapping(src, self.mapped.add(offset as usize), len);
     }
 
     /// Writes `src`'s rows at `offset` with `layout`'s row pitch.

@@ -72,6 +72,10 @@ pub const POOL_VRAM_SWITCH: &str = "ANACONDA_POOL_VRAM";
 /// CPU-visible video memory where the device makes no GPU upload heaps
 /// (docs/shader-draw-form.md §12.4 step 67.14).
 pub const NVAPI_CPU_VIDMEM_SWITCH: &str = "ANACONDA_NVAPI_CPU_VIDMEM";
+/// Switch filling the pool's twins in plain VRAM by GPU copies where the
+/// device has no card memory the CPU writes (docs/shader-draw-form.md
+/// §12.4 step 67.15).
+pub const POOL_TWIN_COPY_SWITCH: &str = "ANACONDA_POOL_TWIN_COPY";
 /// Bytes in one MiB, for [`VRAM_MIB_SWITCH`].
 const BYTES_PER_MIB: u64 = 1 << 20;
 
@@ -227,6 +231,11 @@ pub struct Options {
     /// upload heaps, from [`NVAPI_CPU_VIDMEM_SWITCH`]
     /// (docs/shader-draw-form.md §12.4 step 67.14).
     pub nvapi_cpu_vidmem: bool,
+    /// Whether the pool's twins may be plain VRAM filled by GPU copies
+    /// where no card memory the CPU writes exists, from
+    /// [`POOL_TWIN_COPY_SWITCH`] (docs/shader-draw-form.md §12.4 step
+    /// 67.15).
+    pub pool_twin_copy: bool,
 }
 
 impl Options {
@@ -268,6 +277,7 @@ impl Options {
             upload_homes: switches.flag(UPLOAD_HOMES_SWITCH),
             pool_vram: switches.flag(POOL_VRAM_SWITCH),
             nvapi_cpu_vidmem: switches.flag(NVAPI_CPU_VIDMEM_SWITCH),
+            pool_twin_copy: switches.flag(POOL_TWIN_COPY_SWITCH),
         })
     }
 }
@@ -369,6 +379,7 @@ mod tests {
                 upload_homes: false,
                 pool_vram: false,
                 nvapi_cpu_vidmem: true,
+                pool_twin_copy: true,
             })
         );
     }
@@ -400,6 +411,7 @@ mod tests {
             (UPLOAD_HOMES_SWITCH, "1"),
             (POOL_VRAM_SWITCH, "1"),
             (NVAPI_CPU_VIDMEM_SWITCH, "0"),
+            (POOL_TWIN_COPY_SWITCH, "0"),
         ]);
         assert_eq!(
             Options::from_switches(&s),
@@ -428,6 +440,7 @@ mod tests {
                 upload_homes: true,
                 pool_vram: true,
                 nvapi_cpu_vidmem: false,
+                pool_twin_copy: false,
             })
         );
     }

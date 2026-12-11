@@ -629,6 +629,11 @@ impl GpuContext {
         &self.health
     }
 
+    /// The device's removal record, shared, for a timeline of its own.
+    pub(crate) fn shared_health(&self) -> Arc<Health> {
+        Arc::clone(&self.health)
+    }
+
     /// Whether the debug layer is on.
     pub fn debug(&self) -> bool {
         self.adapter.debug
