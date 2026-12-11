@@ -17,7 +17,7 @@ use super::blit::buffer_desc;
 use super::context::Adapter;
 use super::context::GpuContext;
 use super::draw::{compile_queue_counts, DrawPipelines};
-use super::pool::{self as pool_vram, PoolMaker, PoolTwin, PoolTwinKind, Trimmer};
+use super::pool::{self as pool_vram, HeapOpening, PoolMaker, PoolTwin, PoolTwinKind, Trimmer};
 use super::pool_copy::PoolCopier;
 use super::replay::{Replayer, Resolve};
 use super::resolve::{region_dwords, DrawResolver};
@@ -843,23 +843,24 @@ impl SharedHeld {
                 Found::Opening => held = self.open_ended.wait(held).unwrap(),
                 Found::ToOpen(base, len, pool) => {
                     drop(held);
+                    let unwinding = OpenUnwind { shared: self, base };
                     // Before the open, under the watch's lock: no trim of
                     // a pool view's pages runs or starts once it returns
-                    // (step 67.16).
-                    heap_opening(base);
+                    // (step 67.16). Declared after the unwind guard, so a
+                    // panic tells the watch first, as it takes no other
+                    // lock, then wakes the waiters.
+                    let opening = HeapOpening::start(base, pool);
                     // What one open makes resident, to size step 67.17:
                     // not for pool views, which are many and small.
                     let before = (!pool).then(host_resident_split).flatten();
-                    let unwinding = OpenUnwind { shared: self, base };
                     let made = open_region(device, base, len);
+                    opening.opened(made.is_ok());
                     std::mem::forget(unwinding);
-                    match &made {
-                        Err(_) => heap_closed(base),
-                        Ok(_) if !pool => eprintln!(
+                    if made.is_ok() && !pool {
+                        eprintln!(
                             "[graphics] {}",
                             heap_opened_text(base, len, before, host_resident_split())
-                        ),
-                        Ok(_) => {}
+                        );
                     }
                     held = self.lock().unwrap();
                     let region = held
@@ -905,9 +906,7 @@ struct OpenUnwind<'a> {
 
 impl Drop for OpenUnwind<'_> {
     fn drop(&mut self) {
-        // The pool's watch first, as it takes no other lock: the region
-        // opened nothing, so its pool view may be trimmed again.
-        heap_closed(self.base);
+        // The pool's watch was told first, by `HeapOpening`'s drop.
         // Never panics while unwinding: a poisoned lock still holds whole
         // regions, as only this caller touches one that is opening.
         let mut held = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
@@ -936,23 +935,6 @@ fn heap_opened_text(
         resident(before),
         resident(after)
     )
-}
-
-/// Tells the pool's watch, when one runs, that a heap is about to open
-/// over the region at `base`: a pool view's chunks leave the age trim
-/// (step 67.16). Nothing for a region that is no pool view.
-fn heap_opening(base: u64) {
-    if let Some(w) = pool_vram::watch().as_mut() {
-        w.heap_opening(base);
-    }
-}
-
-/// Tells the pool's watch, when one runs, that the heap over the region at
-/// `base` closed or never opened.
-fn heap_closed(base: u64) {
-    if let Some(w) = pool_vram::watch().as_mut() {
-        w.heap_closed(base);
-    }
 }
 
 /// Ends a pool chunk's make or feed whose caller panicked, and wakes its
@@ -1238,7 +1220,7 @@ impl Held {
             region.opened.close();
             if was_open {
                 // The lock order: held, then the pool's watch.
-                heap_closed(base);
+                pool_vram::heap_closed(base);
             }
             if let (Some(_), Some(twins)) = (region.twin.closed(), &mut self.twins) {
                 twins.let_go(base, region.len);
@@ -1631,10 +1613,15 @@ impl TitleHeaps {
     /// docs/shader-draw-form.md §12.4 step 67.16). Asked after
     /// [`Self::with_pool_vram`], before the title maps any view; nothing
     /// while the pool's watch does not run.
+    /// On, the trim thread also samples every [`anaconda_memory::pool::TRIM_PERIOD`] with no
+    /// copy job; off, it wakes on jobs only, as before step 67.16.
     pub fn with_pool_age_trim(self, on: bool) -> TitleHeaps {
         if self.pool_on {
             if let Some(w) = pool_vram::watch().as_mut() {
                 w.trim_by_age(on);
+            }
+            if let Some(trimmer) = &self.pool_trim {
+                trimmer.signal().timed(on);
             }
         }
         self
@@ -1698,7 +1685,8 @@ impl TitleHeaps {
 
     /// These heaps with the pool's trim thread stopped, so samples run only
     /// through [`Self::pool_trim_samples`]: the thread samples every
-    /// [`anaconda_memory::pool::TRIM_PERIOD`] on its own (step 67.16),
+    /// [`anaconda_memory::pool::TRIM_PERIOD`] on its own with the age trim
+    /// on (step 67.16),
     /// which would age pages between a test's samples. For tests.
     pub fn without_pool_trim_thread(mut self) -> TitleHeaps {
         self.pool_trim = None;

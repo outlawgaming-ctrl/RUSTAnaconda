@@ -18,10 +18,12 @@
 //! alias and the host view, contents kept, so their RAM can go; a page
 //! used again comes back by a fault, and is counted.
 //!
-//! Step 67.16: the trim thread also wakes after [`TRIM_PERIOD`] with no
-//! job, and trims by age the pages of chunks with no twin and no heap
-//! opened over any alias, a batch of chunks per hold of [`POOL_WATCH`]
-//! ([`trim_sample`]). A heap about to open over a pool view tells the
+//! Step 67.16: with the age trim on, the trim thread also wakes after
+//! [`TRIM_PERIOD`] with no job, and trims by age the pages of chunks with
+//! no twin and no heap opened over any alias ([`trim_sample`]): a batch of
+//! chunks is listed per hold of [`POOL_WATCH`], and its pages are checked
+//! and trimmed [`anaconda_memory::pool::HOLD_MOST_SPANS`] OS calls per hold. With it off, the
+//! thread wakes on jobs only, as before. A heap about to open over a pool view tells the
 //! watch first, under its lock (`Watch::heap_opening`), so no trim runs on
 //! pages an opened heap keeps resident.
 //!
@@ -58,22 +60,23 @@ use super::queue::InOrder;
 use super::title_memory::TitleMemory;
 use super::twins::make_twin;
 use crate::card_memory::CardPath;
+use anaconda_measure::memory::host_hard_faults;
 use anaconda_memory::homes::{rounded, HomeCounts};
 use anaconda_memory::pool::{
-    page_runs, ChunkKey, Fault, PoolCounts, PoolKept, SampleCursor, Section, TrimSample, Watch,
-    CHUNK_PAGES, TRIM_EVERY_JOBS, TRIM_PERIOD,
+    page_runs, ChunkKey, Fault, PageSpan, PoolCounts, PoolKept, SampleCursor, Section, TrimSample,
+    Watch, CHUNK_PAGES, TRIM_EVERY_JOBS, TRIM_PERIOD,
 };
 use anaconda_memory::reads::PendingReads;
 use anaconda_memory::touch::POOL_PAGE_BYTES;
 use anaconda_memory::twins::{fits, within_cap, TwinCounts};
 use anaconda_watch::guard;
-use anaconda_watch::{overlapped_done, Trim};
+use anaconda_watch::{overlapped_done, Trim, WorkingSetPage};
 use std::ffi::c_void;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Resource};
 use windows::Win32::System::Memory::{
@@ -127,6 +130,49 @@ pub(crate) fn unclaim() {
         }
     }
     *watch = None;
+}
+
+/// A heap about to open over the region at `base` (step 67.16), told to
+/// the watch, when one runs, before the open and under its lock, so no
+/// trim of a pool view's pages runs or starts once it is made. Dropped
+/// before [`Self::opened`], as when the open panicked, it tells the watch
+/// the heap never opened, so the view joins the age trim again.
+pub(crate) struct HeapOpening {
+    base: u64,
+}
+
+impl HeapOpening {
+    /// Tells the watch; `pool_view` when the region is a view of the pool,
+    /// so one the watch was never told of is counted.
+    pub(crate) fn start(base: u64, pool_view: bool) -> HeapOpening {
+        if let Some(w) = watch().as_mut() {
+            w.heap_opening(base, pool_view);
+        }
+        HeapOpening { base }
+    }
+
+    /// The open returned: one that failed is told as a heap closed.
+    pub(crate) fn opened(self, opened: bool) {
+        let base = self.base;
+        std::mem::forget(self);
+        if !opened {
+            heap_closed(base);
+        }
+    }
+}
+
+impl Drop for HeapOpening {
+    fn drop(&mut self) {
+        heap_closed(self.base);
+    }
+}
+
+/// Tells the pool's watch, when one runs, that the heap over the region at
+/// `base` closed or never opened.
+pub(crate) fn heap_closed(base: u64) {
+    if let Some(w) = watch().as_mut() {
+        w.heap_closed(base);
+    }
 }
 
 /// Makes every span of `spans` read-only, or writable with `writable`;
@@ -579,49 +625,85 @@ pub(crate) fn job(
     })
 }
 
-/// What wakes the trim thread: the jobs since its last sample, and its
-/// stop.
+/// What wakes the trim thread: the jobs since its last sample, its stop,
+/// and with the age trim on, time.
 pub(crate) struct TrimSignal {
     jobs: AtomicU32,
-    /// `(due, stop)`.
-    state: Mutex<(bool, bool)>,
+    state: Mutex<TrimState>,
     wake: Condvar,
+}
+
+/// [`TrimSignal`]'s state under its lock.
+#[derive(Clone, Copy, Debug, Default)]
+struct TrimState {
+    /// A job made a sample due.
+    due: bool,
+    /// The thread is to stop.
+    stop: bool,
+    /// A sample also falls due after [`TRIM_PERIOD`] (the age trim on).
+    timed: bool,
 }
 
 impl TrimSignal {
     /// A copy job ran: every [`TRIM_EVERY_JOBS`]th wakes the thread.
     fn job_done(&self) {
         if self.jobs.fetch_add(1, Ordering::Relaxed) % TRIM_EVERY_JOBS == TRIM_EVERY_JOBS - 1 {
-            lock(&self.state).0 = true;
+            lock(&self.state).due = true;
             self.wake.notify_one();
         }
     }
 
-    /// Waits for a sample to be due, [`TRIM_PERIOD`] at most: chunks with
-    /// no twin age with no copy job to wake the thread (step 67.16).
-    /// `false` once the thread is to stop. A timed wait, never a spin.
-    fn wait(&self) -> bool {
-        let state = lock(&self.state);
-        let (mut state, _) = self
-            .wake
-            .wait_timeout_while(state, TRIM_PERIOD, |(due, stop)| !*due && !*stop)
-            .unwrap_or_else(PoisonError::into_inner);
-        state.0 = false;
-        !state.1
+    /// Whether a sample also falls due after [`TRIM_PERIOD`] with no job:
+    /// with the age trim on, as chunks with no twin age with no copy job
+    /// (step 67.16); off, only jobs wake the thread, as before.
+    pub(crate) fn timed(&self, on: bool) {
+        lock(&self.state).timed = on;
+        // A wait under way takes the new rule now.
+        self.wake.notify_one();
     }
 
-    /// None due, not stopped.
+    /// Waits for a sample to be due: a job's wake, or [`TRIM_PERIOD`] when
+    /// timed. `false` once the thread is to stop. Blocks on the condition
+    /// variable, never a spin.
+    fn wait(&self) -> bool {
+        let mut state = lock(&self.state);
+        loop {
+            if state.due || state.stop {
+                break;
+            }
+            if state.timed {
+                let (next, waited) = self
+                    .wake
+                    .wait_timeout(state, TRIM_PERIOD)
+                    .unwrap_or_else(PoisonError::into_inner);
+                state = next;
+                if waited.timed_out() && state.timed {
+                    break;
+                }
+            } else {
+                state = self
+                    .wake
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+        state.due = false;
+        !state.stop
+    }
+
+    /// None due, not stopped, not timed.
     fn new() -> TrimSignal {
         TrimSignal {
             jobs: AtomicU32::new(0),
-            state: Mutex::new((false, false)),
+            state: Mutex::new(TrimState::default()),
             wake: Condvar::new(),
         }
     }
 }
 
 /// The `pool-trim` thread, stopped and joined on drop. Never a title
-/// thread; it sleeps until a job wakes it or [`TRIM_PERIOD`] passes.
+/// thread; it sleeps until a job wakes it or, timed, [`TRIM_PERIOD`]
+/// passes.
 pub(crate) struct Trimmer {
     signal: Arc<TrimSignal>,
     thread: Option<JoinHandle<()>>,
@@ -657,7 +739,7 @@ impl Trimmer {
 
 impl Drop for Trimmer {
     fn drop(&mut self) {
-        lock(&self.signal.state).1 = true;
+        lock(&self.signal.state).stop = true;
         self.signal.wake.notify_one();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -667,85 +749,109 @@ impl Drop for Trimmer {
 
 /// One trim sample, a batch of chunks at a time ([`Watch::trim_batch`]):
 /// asks whether the pages out came back, then trims the quiet ones, a
-/// chunk at a time under [`POOL_WATCH`], so no chunk leaves (and no heap
-/// opens over its aliases) while its pages are trimmed, and no write is
-/// lost: a fed clean page is read-only in every writable alias, so a
+/// piece of a chunk at a time under [`POOL_WATCH`] ([`anaconda_memory::pool::HOLD_MOST_SPANS`]
+/// OS calls at most, or one page's views), so no chunk leaves (and no
+/// heap opens over its aliases) while its pages are trimmed, and no write
+/// is lost: a fed clean page is read-only in every writable alias, so a
 /// write meanwhile waits in the handler; a page of a chunk with no twin
 /// is only trimmed by age, its contents kept (step 67.16). The lock is
-/// let go between batches and chunks, so a title thread waits on it for
-/// one of them at most. `false` once a trim unlocked locked pages:
-/// trimming stops for the run.
+/// let go between batches and pieces, so a title thread waits on it for
+/// one of them at most. Ends by reading the process's hard faults, here
+/// and not on a title thread, as the read walks the system's process
+/// list. `false` once a trim unlocked locked pages: trimming stops for
+/// the run.
 pub(crate) fn trim_sample(counts: &PoolCounts) -> bool {
     let mut cursor = SampleCursor::default();
-    loop {
-        let Some((batch, more)) = holding(counts, |w| w.trim_batch(&mut cursor)) else {
-            return false;
-        };
-        if !trim_listed(batch, counts) {
-            return false;
+    let mut held = Duration::ZERO;
+    let done = 'sample: {
+        loop {
+            let Some((batch, more)) = holding(counts, &mut held, |w| w.trim_batch(&mut cursor))
+            else {
+                break 'sample false;
+            };
+            if !trim_listed(batch, counts, &mut held) {
+                break 'sample false;
+            }
+            if !more {
+                break;
+            }
         }
-        if !more {
-            break;
-        }
+        holding(counts, &mut held, |w| {
+            counts.trimmed(w.out_pages());
+            // Faults also between jobs, so the memory line is current.
+            counts.faults(w.faults());
+            counts.sampled(w.age_seen());
+        })
+        .is_some()
+    };
+    counts.sample_held(held);
+    if done {
+        counts.hard_faults(host_hard_faults());
     }
-    holding(counts, |w| {
-        counts.trimmed(w.out_pages());
-        // Faults also between jobs, so the memory line is current.
-        counts.faults(w.faults());
-        counts.sampled(w.age_seen());
-    })
-    .is_some()
-}
-
-/// `work` on the watch under [`POOL_WATCH`], the hold timed into `counts`
-/// (step 67.16: title threads wait on it); `None` once the watch was
-/// given back.
-fn holding<T>(counts: &PoolCounts, work: impl FnOnce(&mut Watch) -> T) -> Option<T> {
-    let mut watch = watch();
-    let started = Instant::now();
-    let done = watch.as_mut().map(work);
-    counts.held(started.elapsed());
     done
 }
 
-/// Checks and trims what one batch of a sample listed, a chunk per hold of
-/// [`POOL_WATCH`]; `false` once a trim unlocked locked pages, or the watch
-/// was given back.
-fn trim_listed(sample: TrimSample, counts: &PoolCounts) -> bool {
+/// `work` on the watch under [`POOL_WATCH`], the hold timed into `counts`
+/// and added to the sample's `held` (step 67.16: title threads wait on
+/// it); `None` once the watch was given back.
+fn holding<T>(
+    counts: &PoolCounts,
+    held: &mut Duration,
+    work: impl FnOnce(&mut Watch) -> T,
+) -> Option<T> {
+    let mut watch = watch();
+    let started = Instant::now();
+    let done = watch.as_mut().map(work);
+    let took = started.elapsed();
+    drop(watch);
+    counts.held(took);
+    *held += took;
+    done
+}
+
+/// Runs `piece` on chunk `key`'s pages `bits` under [`POOL_WATCH`], a hold
+/// per piece: each takes the pages it handled out of the rest, until none
+/// is left or a piece handles none. `false` once a piece says to stop, or
+/// the watch was given back.
+fn in_pieces(
+    counts: &PoolCounts,
+    held: &mut Duration,
+    mut bits: u32,
+    mut piece: impl FnMut(&mut Watch, u32) -> Option<u32>,
+) -> bool {
+    while bits != 0 {
+        match holding(counts, held, |w| piece(w, bits)) {
+            Some(Some(0)) => return true,
+            Some(Some(handled)) => bits &= !handled,
+            Some(None) | None => return false,
+        }
+    }
+    true
+}
+
+/// Checks and trims what one batch of a sample listed, a piece of a chunk
+/// per hold of [`POOL_WATCH`]; `false` once a trim unlocked locked pages,
+/// or the watch was given back.
+fn trim_listed(sample: TrimSample, counts: &PoolCounts, held: &mut Duration) -> bool {
     let mut buffer = Vec::new();
     for (key, bits) in sample.check {
-        let checked = holding(counts, |w| {
+        let checked = in_pieces(counts, held, bits, |w, bits| {
             let (bits, spans) = w.to_check(key, bits);
-            let mut present = 0u32;
-            let mut refused = false;
-            for span in &spans {
-                match guard::present(span.at, span.len(), &mut buffer) {
-                    Some(masks) => {
-                        for (page, mask) in (span.first..).zip(masks) {
-                            if mask != 0 {
-                                present |= 1 << page;
-                            }
-                        }
-                    }
-                    None => refused = true,
-                }
-            }
-            if refused {
-                counts.trim_refused();
-            }
+            let present = present_of(&spans, &mut buffer, counts);
             // A page seen present is back, whatever another query answered.
             let (back, kept) = w.came_back(key, bits & present);
             counts.came_back(back.count_ones(), kept.count_ones());
+            Some(bits)
         });
-        if checked.is_none() {
+        if !checked {
             return false;
         }
     }
     for (key, bits) in sample.trim {
-        let trimmed = holding(counts, |w| {
+        let trimmed = in_pieces(counts, held, bits, |w, bits| {
             let (bits, spans) = w.to_trim(key, bits);
             if bits == 0 {
-                return true;
+                return Some(0);
             }
             let mut worst = Trim::Trimmed;
             for span in &spans {
@@ -759,7 +865,6 @@ fn trim_listed(sample: TrimSample, counts: &PoolCounts) -> bool {
             match worst {
                 Trim::Trimmed => {
                     w.trimmed(key, bits);
-                    true
                 }
                 // Pages trimmed through some views only come back on use:
                 // nothing is lost, they are only not counted, and wait
@@ -767,7 +872,6 @@ fn trim_listed(sample: TrimSample, counts: &PoolCounts) -> bool {
                 Trim::Refused => {
                     counts.trim_refused();
                     w.trim_refused(key, bits);
-                    true
                 }
                 Trim::Unlocked => {
                     eprintln!(
@@ -776,15 +880,39 @@ fn trim_listed(sample: TrimSample, counts: &PoolCounts) -> bool {
                     );
                     counts.trim_unlocked();
                     counts.trimmed(w.out_pages());
-                    false
+                    return None;
                 }
             }
+            Some(bits)
         });
-        if trimmed != Some(true) {
+        if !trimmed {
             return false;
         }
     }
     true
+}
+
+/// The pages of `spans` the OS says are in the working set in any of
+/// them, one bit each; a refused query is counted into `counts`.
+fn present_of(spans: &[PageSpan], buffer: &mut Vec<WorkingSetPage>, counts: &PoolCounts) -> u32 {
+    let mut present = 0u32;
+    let mut refused = false;
+    for span in spans {
+        match guard::present(span.at, span.len(), buffer) {
+            Some(masks) => {
+                for (page, mask) in (span.first..).zip(masks) {
+                    if mask != 0 {
+                        present |= 1 << page;
+                    }
+                }
+            }
+            None => refused = true,
+        }
+    }
+    if refused {
+        counts.trim_refused();
+    }
+    present
 }
 
 /// The lock, also after a panic poisoned it.
@@ -795,14 +923,74 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anaconda_memory::pool::Alias;
 
     #[test]
-    fn a_sample_falls_due_after_its_period_with_no_job() {
+    fn a_heap_open_that_panicked_or_failed_gives_its_view_back_to_the_age_trim() {
+        const AT: u64 = 0x1_0000_0000;
+        claim().unwrap();
+        if let Some(w) = watch().as_mut() {
+            w.trim_by_age(true);
+            w.section(Section {
+                first: 1,
+                pages: CHUNK_PAGES,
+                handle: 0,
+            });
+            // Read-only, so no page of it is ever protected.
+            let alias = Alias {
+                len: POOL_PAGE_BYTES,
+                page: 1,
+                writable: false,
+            };
+            w.add_alias(AT, alias);
+        }
+        let heaped = || watch().as_ref().unwrap().age_seen().heaped_chunks;
+        let panicked = std::panic::catch_unwind(|| {
+            let _opening = HeapOpening::start(AT, true);
+            assert_eq!(heaped(), 1, "counted before the open");
+            panic!("a synthetic open that panics");
+        });
+        assert!(panicked.is_err());
+        assert_eq!(heaped(), 0, "the unwind told the watch");
+        HeapOpening::start(AT, true).opened(false);
+        assert_eq!(heaped(), 0, "a failed open told the watch");
+        HeapOpening::start(AT, true).opened(true);
+        assert_eq!(heaped(), 1, "an open heap stays counted");
+        heap_closed(AT);
+        assert_eq!(heaped(), 0);
+        unclaim();
+    }
+
+    #[test]
+    fn a_stopped_signal_ends_the_wait() {
         let signal = TrimSignal::new();
+        lock(&signal.state).stop = true;
+        assert!(!signal.wait(), "stopped");
+    }
+
+    #[test]
+    fn a_timed_sample_falls_due_after_its_period_with_no_job() {
+        let signal = TrimSignal::new();
+        signal.timed(true);
         let started = Instant::now();
         assert!(signal.wait(), "not stopped");
         assert!(started.elapsed() >= TRIM_PERIOD);
-        lock(&signal.state).1 = true;
-        assert!(!signal.wait(), "stopped");
+    }
+
+    #[test]
+    fn an_untimed_sample_waits_for_a_job_as_before_the_age_trim() {
+        let signal = Arc::new(TrimSignal::new());
+        let waiter = signal.clone();
+        let waiting = std::thread::spawn(move || {
+            let started = Instant::now();
+            (waiter.wait(), started.elapsed())
+        });
+        std::thread::sleep(TRIM_PERIOD * 2);
+        for _ in 0..TRIM_EVERY_JOBS {
+            signal.job_done();
+        }
+        let (going, waited) = waiting.join().unwrap();
+        assert!(going, "not stopped");
+        assert!(waited >= TRIM_PERIOD * 2, "only the job woke it");
     }
 }

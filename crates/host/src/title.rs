@@ -6,8 +6,8 @@
 
 use anaconda_loader::Executable;
 use anaconda_measure::memory::{
-    biggest, cap_step, cap_stop_text, host_hard_faults, host_resident_split, host_rss, rust_heap,
-    size_text, CapStep, Holder, MemoryLine, VideoMemory, TITLE_HEAPS_OPENED,
+    biggest, cap_step, cap_stop_text, host_resident_split, host_rss, rust_heap, size_text, CapStep,
+    Holder, MemoryLine, VideoMemory, TITLE_HEAPS_OPENED,
 };
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::HostCounters;
@@ -639,15 +639,22 @@ fn memory_text(
         .and_then(|h| h.pool)
         .map_or(String::new(), |p| p.to_string());
     // What the pool's trim left of RAM, as the system says, while its
-    // trim samples (step 67.16).
+    // trim samples (step 67.16). The views are the memory line's, as each
+    // read walks the physical table under its lock; the hard faults the
+    // trim thread's, as their read walks the system's process list.
+    let views = memory
+        .holders
+        .iter()
+        .find(|(name, _)| *name == TITLE_PAGE_VIEWS)
+        .map_or(Holder::Busy, |&(_, views)| views);
     let pool_ram = host
         .and_then(|h| h.pool)
         .filter(|p| p.trim_samples > 0)
         .map_or(String::new(), |p| {
             pool_ram_text(
-                anaconda_api::page_views(),
+                views,
                 p.age.aliases,
-                host_hard_faults(),
+                p.hard_faults,
                 anaconda_api::available_ram(),
             )
         });
@@ -689,6 +696,9 @@ fn pool_ram_text(
     format!(", {views}, hard faults {hard_faults}, available RAM {available}")
 }
 
+/// The memory line's name of the title's page views.
+const TITLE_PAGE_VIEWS: &str = "title page views";
+
 /// The `[measure] memory` line at `frame` (`None` at the end of a run):
 /// resident memory, the Rust heap and each large holder of host memory,
 /// with the host GPU's figures from `host` and its adapter's card memory
@@ -715,7 +725,7 @@ fn memory_line(
         ]);
     }
     holders.extend([
-        ("title page views", anaconda_api::page_views()),
+        (TITLE_PAGE_VIEWS, anaconda_api::page_views()),
         ("title heaps opened", TITLE_HEAPS_OPENED.holder()),
         ("committed resources", Holder::Bytes(resources.live)),
         ("committed made", Holder::Bytes(resources.made)),

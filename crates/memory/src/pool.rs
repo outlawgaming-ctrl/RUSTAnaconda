@@ -28,9 +28,9 @@ const MICROS_PER_MILLI: u64 = 1000;
 
 mod watch;
 pub use watch::{
-    AgeSeen, Alias, Cleaned, Fault, PageSpan, SampleCursor, TrimSample, Watch, COLD_SAMPLES,
-    HOT_JOBS, HOT_WINDOW, RETURNS_DECAY_SAMPLES, RETURNS_MOST, SAMPLE_BATCH_CHUNKS,
-    TRIM_EVERY_JOBS, TRIM_MOST_PAGES, TRIM_PERIOD,
+    AgeSeen, Alias, Cleaned, Fault, PageSpan, SampleCursor, TrimSample, Watch, CHECK_MOST_PAGES,
+    COLD_SAMPLES, HOLD_MOST_SPANS, HOT_JOBS, HOT_WINDOW, RETURNS_DECAY_SAMPLES, RETURNS_MOST,
+    SAMPLE_BATCH_CHUNKS, TRIM_EVERY_JOBS, TRIM_MOST_PAGES, TRIM_MOST_PAGES_TWINS_ONLY, TRIM_PERIOD,
 };
 
 /// The bytes of the staging ring that pool twins in plain VRAM are
@@ -370,9 +370,14 @@ pub struct PoolCounts {
     /// The age trim as of the last sample (step 67.16): [`AgeSeen`]'s
     /// fields, in its order.
     age: [AtomicU64; AGE_FIELDS],
-    /// Trim samples run, and the longest the trim held the watch's lock.
+    /// Trim samples run, the longest the trim held the watch's lock once,
+    /// and the longest it held it in all over one sample.
     trim_samples: AtomicU64,
     longest_hold_micros: AtomicU64,
+    longest_sample_hold_micros: AtomicU64,
+    /// The process's hard faults as the trim thread last read them, plus
+    /// one; 0 while never read.
+    hard_faults_plus_one: AtomicU64,
     /// The trim's refusals and stop, not yet taken for the hatches.
     trim_new: [AtomicU64; 2],
     /// Chunks kept by reason, running.
@@ -382,7 +387,7 @@ pub struct PoolCounts {
 }
 
 /// The fields of [`AgeSeen`], as [`PoolCounts`] keeps them.
-const AGE_FIELDS: usize = 7;
+const AGE_FIELDS: usize = 8;
 
 /// [`AgeSeen`]'s fields in order, and back.
 fn age_fields(seen: &AgeSeen) -> [u64; AGE_FIELDS] {
@@ -394,12 +399,14 @@ fn age_fields(seen: &AgeSeen) -> [u64; AGE_FIELDS] {
         seen.kept,
         seen.heaped_chunks,
         seen.aliases,
+        seen.untold_heaps,
     ]
 }
 
 /// The [`AgeSeen`] of `fields`, in [`age_fields`]'s order.
 fn age_of(fields: [u64; AGE_FIELDS]) -> AgeSeen {
-    let [chunks, out_pages, trimmed, came_back, kept, heaped_chunks, aliases] = fields;
+    let [chunks, out_pages, trimmed, came_back, kept, heaped_chunks, aliases, untold_heaps] =
+        fields;
     AgeSeen {
         chunks,
         out_pages,
@@ -408,7 +415,13 @@ fn age_of(fields: [u64; AGE_FIELDS]) -> AgeSeen {
         kept,
         heaped_chunks,
         aliases,
+        untold_heaps,
     }
+}
+
+/// `took` in whole microseconds, at most `u64::MAX`.
+fn micros(took: Duration) -> u64 {
+    u64::try_from(took.as_micros()).unwrap_or(u64::MAX)
 }
 
 /// Adds `n` to `counter`.
@@ -485,10 +498,7 @@ impl PoolCounts {
     /// (step 67.15).
     pub fn staging_waited(&self, took: Duration) {
         add(&self.staging_waits, 1);
-        add(
-            &self.staging_wait_micros,
-            u64::try_from(took.as_micros()).unwrap_or(u64::MAX),
-        );
+        add(&self.staging_wait_micros, micros(took));
     }
 
     /// A trim sample ended, the watch's age trim then `seen` (step 67.16).
@@ -501,9 +511,21 @@ impl PoolCounts {
 
     /// The trim held the watch's lock for `took` once.
     pub fn held(&self, took: Duration) {
-        let micros = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
         self.longest_hold_micros
-            .fetch_max(micros, Ordering::Relaxed);
+            .fetch_max(micros(took), Ordering::Relaxed);
+    }
+
+    /// The trim held the watch's lock for `took` in all over one sample.
+    pub fn sample_held(&self, took: Duration) {
+        self.longest_sample_hold_micros
+            .fetch_max(micros(took), Ordering::Relaxed);
+    }
+
+    /// The process's hard faults read now, `None` when the system did not
+    /// say: read on the trim thread, never a title thread (step 67.16).
+    pub fn hard_faults(&self, read: Option<u64>) {
+        let plus_one = read.map_or(0, |n| n.saturating_add(1));
+        self.hard_faults_plus_one.store(plus_one, Ordering::Relaxed);
     }
 
     /// The trim's refusals and stops since the last call, for the
@@ -546,6 +568,8 @@ impl PoolCounts {
             age: age_of(std::array::from_fn(|i| load(&self.age[i]))),
             trim_samples: load(&self.trim_samples),
             longest_hold_micros: load(&self.longest_hold_micros),
+            longest_sample_hold_micros: load(&self.longest_sample_hold_micros),
+            hard_faults: load(&self.hard_faults_plus_one).checked_sub(1),
             kept: std::array::from_fn(|i| load(&self.kept[i])),
         }
     }
@@ -590,12 +614,16 @@ pub struct PoolSeen {
     /// for room in it, and their time in all (step 67.15).
     pub staging_waits: u64,
     pub staging_wait_micros: u64,
-    /// The age trim as of the last sample (step 67.16), the samples run
+    /// The age trim as of the last sample (step 67.16), the samples run,
     /// and the longest the trim held the watch's lock, which title threads
-    /// wait on.
+    /// wait on, once and in all over one sample.
     pub age: AgeSeen,
     pub trim_samples: u64,
     pub longest_hold_micros: u64,
+    pub longest_sample_hold_micros: u64,
+    /// The process's hard faults as the trim thread last read them;
+    /// `None` while never read.
+    pub hard_faults: Option<u64>,
     /// Chunks kept in RAM by reason, by [`PoolKept::ALL`].
     pub kept: [u64; PoolKept::ALL.len()],
 }
@@ -651,7 +679,8 @@ impl fmt::Display for PoolSeen {
             f,
             ", age trim: chunks {}, pages out {} ({:#x} bytes), trimmed {} pages, came back {}, \
              kept {}, chunks under opened heaps {}, trim samples {}, longest hold of the watch \
-             {} us, views told to the watch {}",
+             {} us, longest sample's holds {} us, views told to the watch {}, heaps opened over \
+             views never told {}",
             age.chunks,
             age.out_pages,
             age.out_pages.saturating_mul(POOL_PAGE_BYTES),
@@ -661,7 +690,9 @@ impl fmt::Display for PoolSeen {
             age.heaped_chunks,
             self.trim_samples,
             self.longest_hold_micros,
-            age.aliases
+            self.longest_sample_hold_micros,
+            age.aliases,
+            age.untold_heaps
         )
     }
 }
@@ -851,9 +882,12 @@ mod tests {
                 kept: 19,
                 heaped_chunks: 20,
                 aliases: 21,
+                untold_heaps: 25,
             },
             trim_samples: 22,
             longest_hold_micros: 23,
+            longest_sample_hold_micros: 24,
+            hard_faults: Some(26),
             kept: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
         };
         assert_eq!(
@@ -866,7 +900,8 @@ mod tests {
              0x30000 bytes, came back 11 pages, kept 12 pages, trims refused 13, trim stopped 1, \
              staging waits 14 (15 ms), age trim: chunks 16, pages out 2 (0x20000 bytes), trimmed \
              17 pages, came back 18, kept 19, chunks under opened heaps 20, trim samples 22, \
-             longest hold of the watch 23 us, views told to the watch 21"
+             longest hold of the watch 23 us, longest sample's holds 24 us, views told to the \
+             watch 21, heaps opened over views never told 25"
         );
     }
 
@@ -918,14 +953,23 @@ mod tests {
             kept: 5,
             heaped_chunks: 6,
             aliases: 7,
+            untold_heaps: 8,
         };
+        assert_eq!(counts.seen().hard_faults, None, "never read");
         counts.sampled(AgeSeen::default());
         counts.sampled(age);
         counts.held(Duration::from_micros(40));
         counts.held(Duration::from_micros(30));
+        counts.sample_held(Duration::from_micros(90));
+        counts.sample_held(Duration::from_micros(70));
+        counts.hard_faults(Some(0));
         let seen = counts.seen();
         assert_eq!(seen.age, age, "the last sample's");
         assert_eq!((seen.trim_samples, seen.longest_hold_micros), (2, 40));
+        assert_eq!(seen.longest_sample_hold_micros, 90);
+        assert_eq!(seen.hard_faults, Some(0), "read, none yet");
+        counts.hard_faults(None);
+        assert_eq!(counts.seen().hard_faults, None, "the last read's");
         assert_eq!(seen.trimmed_bytes, 2 * POOL_PAGE_BYTES, "the last sample's");
         assert_eq!((seen.came_back, seen.kept_pages), (4, 1));
         assert_eq!((seen.trim_refused, seen.trim_unlocked), (2, 1), "running");
