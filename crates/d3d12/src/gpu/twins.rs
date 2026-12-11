@@ -83,12 +83,91 @@ pub(crate) struct CopyIn {
     pub source: ID3D12Resource,
 }
 
+/// One direct command list of buffer copies and its allocator, closed
+/// between uses: what every copy job on the direct queue records into
+/// (the twins' [`Copier`], and the pool's chunk twins, step 67.15).
+pub(crate) struct CopyList {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    /// Whose list it is, as the errors name it (`"the twins'"`).
+    owner: &'static str,
+}
+
+impl CopyList {
+    /// A closed list on `device`, its errors naming `owner`.
+    pub(crate) fn new(device: &ID3D12Device, owner: &'static str) -> Result<CopyList, String> {
+        // SAFETY: a live device.
+        let allocator: ID3D12CommandAllocator =
+            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
+                .map_err(|e| format!("cannot make {owner} command allocator: {e}"))?;
+        // SAFETY: a live device and allocator; no initial pipeline.
+        let list: ID3D12GraphicsCommandList = unsafe {
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+        }
+        .map_err(|e| format!("cannot make {owner} command list: {e}"))?;
+        // SAFETY: the list was just made open.
+        unsafe { list.Close() }.map_err(|e| format!("cannot close {owner} list: {e}"))?;
+        Ok(CopyList {
+            allocator,
+            list,
+            owner,
+        })
+    }
+
+    /// Opens the closed list to record into.
+    ///
+    /// # Safety
+    /// The GPU is done with everything the list last recorded.
+    pub(crate) unsafe fn open(&self) -> Result<(), String> {
+        let owner = self.owner;
+        self.allocator
+            .Reset()
+            .map_err(|e| format!("cannot reset {owner} allocator: {e}"))?;
+        self.list
+            .Reset(&self.allocator, None)
+            .map_err(|e| format!("cannot reset {owner} list: {e}"))
+    }
+
+    /// Records a copy of `bytes` from `source` at `from` to `target` at
+    /// `to`.
+    ///
+    /// # Safety
+    /// The list is open, and both buffers live until the GPU has run it.
+    pub(crate) unsafe fn copy(
+        &self,
+        target: &ID3D12Resource,
+        to: u64,
+        source: &ID3D12Resource,
+        from: u64,
+        bytes: u64,
+    ) {
+        self.list.CopyBufferRegion(target, to, source, from, bytes);
+    }
+
+    /// Closes the open list and puts it on `queue`.
+    ///
+    /// # Safety
+    /// Only the queue's submitter thread calls it, in queue work
+    /// ([`Queue::in_order`]).
+    pub(crate) unsafe fn execute(&self, queue: &ID3D12CommandQueue) -> Result<(), String> {
+        let owner = self.owner;
+        self.list
+            .Close()
+            .map_err(|e| format!("cannot close {owner} list: {e}"))?;
+        let list: ID3D12CommandList = self
+            .list
+            .cast()
+            .map_err(|e| format!("{owner} list is no command list: {e}"))?;
+        queue.ExecuteCommandLists(&[Some(list)]);
+        Ok(())
+    }
+}
+
 /// What the copy job keeps from one execute to the next: its list and
 /// where it says what it did. Used on the submitter thread only, behind
 /// a lock no other thread waits on.
 pub(crate) struct Copier {
-    allocator: ID3D12CommandAllocator,
-    list: ID3D12GraphicsCommandList,
+    list: CopyList,
     counts: Arc<TwinCounts>,
     /// The title's file reads, swept once per job.
     reads: Arc<PendingReads>,
@@ -109,21 +188,8 @@ impl Copier {
         reads: Arc<PendingReads>,
         failed: Arc<Mutex<Vec<u64>>>,
     ) -> Result<Copier, String> {
-        let device = gpu.device();
-        // SAFETY: a live device.
-        let allocator: ID3D12CommandAllocator =
-            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
-                .map_err(|e| format!("cannot make the twins' command allocator: {e}"))?;
-        // SAFETY: a live device and allocator; no initial pipeline.
-        let list: ID3D12GraphicsCommandList = unsafe {
-            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
-        }
-        .map_err(|e| format!("cannot make the twins' command list: {e}"))?;
-        // SAFETY: the list was just made open.
-        unsafe { list.Close() }.map_err(|e| format!("cannot close the twins' list: {e}"))?;
         Ok(Copier {
-            allocator,
-            list,
+            list: CopyList::new(gpu.device(), "the twins'")?,
             counts,
             reads,
             failed,
@@ -198,15 +264,10 @@ impl Copier {
             // is closed; every buffer lives in `copies` until the closure
             // that holds them is dropped, after this call.
             unsafe {
-                self.allocator
-                    .Reset()
-                    .map_err(|e| format!("cannot reset the twins' allocator: {e}"))?;
-                self.list
-                    .Reset(&self.allocator, None)
-                    .map_err(|e| format!("cannot reset the twins' list: {e}"))?;
+                self.list.open()?;
                 for (copy, runs) in &runs {
                     for run in runs {
-                        self.list.CopyBufferRegion(
+                        self.list.copy(
                             &copy.twin.buffer,
                             run.offset,
                             &copy.source,
@@ -215,14 +276,7 @@ impl Copier {
                         );
                     }
                 }
-                self.list
-                    .Close()
-                    .map_err(|e| format!("cannot close the twins' list: {e}"))?;
-                let list: ID3D12CommandList = self
-                    .list
-                    .cast()
-                    .map_err(|e| format!("the twins' list is no command list: {e}"))?;
-                queue.ExecuteCommandLists(&[Some(list)]);
+                self.list.execute(queue)?;
             }
         }
         self.counts.job(bytes, started.elapsed());
