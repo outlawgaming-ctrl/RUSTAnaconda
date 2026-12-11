@@ -28,8 +28,9 @@ const MICROS_PER_MILLI: u64 = 1000;
 
 mod watch;
 pub use watch::{
-    Alias, Cleaned, Fault, PageSpan, TrimSample, Watch, COLD_SAMPLES, HOT_JOBS, HOT_WINDOW,
-    RETURNS_MOST, TRIM_EVERY_JOBS,
+    AgeSeen, Alias, Cleaned, Fault, PageSpan, SampleCursor, TrimSample, Watch, COLD_SAMPLES,
+    HOT_JOBS, HOT_WINDOW, RETURNS_DECAY_SAMPLES, RETURNS_MOST, SAMPLE_BATCH_CHUNKS,
+    TRIM_EVERY_JOBS, TRIM_MOST_PAGES, TRIM_PERIOD,
 };
 
 /// The bytes of the staging ring that pool twins in plain VRAM are
