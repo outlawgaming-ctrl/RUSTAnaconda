@@ -842,9 +842,16 @@ impl SharedHeld {
                 Found::Opening => held = self.open_ended.wait(held).unwrap(),
                 Found::ToOpen(base, len) => {
                     drop(held);
+                    // Before the open, under the watch's lock: no trim of
+                    // a pool view's pages runs or starts once it returns
+                    // (step 67.16).
+                    heap_opening(base);
                     let unwinding = OpenUnwind { shared: self, base };
                     let made = open_region(device, base, len);
                     std::mem::forget(unwinding);
+                    if made.is_err() {
+                        heap_closed(base);
+                    }
                     held = self.lock().unwrap();
                     let region = held
                         .regions
@@ -889,6 +896,9 @@ struct OpenUnwind<'a> {
 
 impl Drop for OpenUnwind<'_> {
     fn drop(&mut self) {
+        // The pool's watch first, as it takes no other lock: the region
+        // opened nothing, so its pool view may be trimmed again.
+        heap_closed(self.base);
         // Never panics while unwinding: a poisoned lock still holds whole
         // regions, as only this caller touches one that is opening.
         let mut held = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
@@ -896,6 +906,23 @@ impl Drop for OpenUnwind<'_> {
             region.opened.opened(None);
         }
         self.shared.open_ended.notify_all();
+    }
+}
+
+/// Tells the pool's watch, when one runs, that a heap is about to open
+/// over the region at `base`: a pool view's chunks leave the age trim
+/// (step 67.16). Nothing for a region that is no pool view.
+fn heap_opening(base: u64) {
+    if let Some(w) = pool_vram::watch().as_mut() {
+        w.heap_opening(base);
+    }
+}
+
+/// Tells the pool's watch, when one runs, that the heap over the region at
+/// `base` closed or never opened.
+fn heap_closed(base: u64) {
+    if let Some(w) = pool_vram::watch().as_mut() {
+        w.heap_closed(base);
     }
 }
 
@@ -1178,7 +1205,12 @@ impl Held {
     fn close(&mut self, base: u64) {
         // A home is the title's memory itself: closing it would free it.
         if let Some(region) = self.regions.get_mut(&base).filter(|r| !r.is_home()) {
+            let was_open = region.opened.get().is_some();
             region.opened.close();
+            if was_open {
+                // The lock order: held, then the pool's watch.
+                heap_closed(base);
+            }
             if let (Some(_), Some(twins)) = (region.twin.closed(), &mut self.twins) {
                 twins.let_go(base, region.len);
             }
@@ -1562,6 +1594,20 @@ impl TitleHeaps {
             }
         };
         self.held.lock().unwrap().pool = Some(PoolHeld { keys, twins });
+        self
+    }
+
+    /// These heaps, their pool's trim also trimming by age the pages of
+    /// chunks with no twin when `on` (`ANACONDA_POOL_AGE_TRIM`,
+    /// docs/shader-draw-form.md §12.4 step 67.16). Asked after
+    /// [`Self::with_pool_vram`], before the title maps any view; nothing
+    /// while the pool's watch does not run.
+    pub fn with_pool_age_trim(self, on: bool) -> TitleHeaps {
+        if self.pool_on {
+            if let Some(w) = pool_vram::watch().as_mut() {
+                w.trim_by_age(on);
+            }
+        }
         self
     }
 

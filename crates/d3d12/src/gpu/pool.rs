@@ -18,6 +18,13 @@
 //! alias and the host view, contents kept, so their RAM can go; a page
 //! used again comes back by a fault, and is counted.
 //!
+//! Step 67.16: the trim thread also wakes after [`TRIM_PERIOD`] with no
+//! job, and trims by age the pages of chunks with no twin and no heap
+//! opened over any alias, a batch of chunks per hold of [`POOL_WATCH`]
+//! ([`trim_sample`]). A heap about to open over a pool view tells the
+//! watch first, under its lock (`Watch::heap_opening`), so no trim runs on
+//! pages an opened heap keeps resident.
+//!
 //! Step 67.15: where the device has no card memory the CPU writes, a
 //! twin is a plain default-heap buffer ([`PoolTwinKind::Copied`]), and
 //! the feeds' and the jobs' pages reach it by GPU copies through a
@@ -53,7 +60,8 @@ use super::twins::make_twin;
 use crate::card_memory::CardPath;
 use anaconda_memory::homes::{rounded, HomeCounts};
 use anaconda_memory::pool::{
-    page_runs, ChunkKey, Fault, PoolCounts, PoolKept, Section, Watch, CHUNK_PAGES, TRIM_EVERY_JOBS,
+    page_runs, ChunkKey, Fault, PoolCounts, PoolKept, SampleCursor, Section, TrimSample, Watch,
+    CHUNK_PAGES, TRIM_EVERY_JOBS, TRIM_PERIOD,
 };
 use anaconda_memory::reads::PendingReads;
 use anaconda_memory::touch::POOL_PAGE_BYTES;
@@ -588,22 +596,31 @@ impl TrimSignal {
         }
     }
 
-    /// Waits for a sample to be due; `false` once the thread is to stop.
+    /// Waits for a sample to be due, [`TRIM_PERIOD`] at most: chunks with
+    /// no twin age with no copy job to wake the thread (step 67.16).
+    /// `false` once the thread is to stop. A timed wait, never a spin.
     fn wait(&self) -> bool {
-        let mut state = lock(&self.state);
-        while !state.0 && !state.1 {
-            state = self
-                .wake
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
+        let state = lock(&self.state);
+        let (mut state, _) = self
+            .wake
+            .wait_timeout_while(state, TRIM_PERIOD, |(due, stop)| !*due && !*stop)
+            .unwrap_or_else(PoisonError::into_inner);
         state.0 = false;
         !state.1
+    }
+
+    /// None due, not stopped.
+    fn new() -> TrimSignal {
+        TrimSignal {
+            jobs: AtomicU32::new(0),
+            state: Mutex::new((false, false)),
+            wake: Condvar::new(),
+        }
     }
 }
 
 /// The `pool-trim` thread, stopped and joined on drop. Never a title
-/// thread; it sleeps until a job wakes it.
+/// thread; it sleeps until a job wakes it or [`TRIM_PERIOD`] passes.
 pub(crate) struct Trimmer {
     signal: Arc<TrimSignal>,
     thread: Option<JoinHandle<()>>,
@@ -613,11 +630,7 @@ impl Trimmer {
     /// Starts the thread, counting into `counts`; why not when the OS
     /// refused it.
     pub(crate) fn start(counts: Arc<PoolCounts>) -> Result<Trimmer, String> {
-        let signal = Arc::new(TrimSignal {
-            jobs: AtomicU32::new(0),
-            state: Mutex::new((false, false)),
-            wake: Condvar::new(),
-        });
+        let signal = Arc::new(TrimSignal::new());
         let woken = signal.clone();
         let thread = std::thread::Builder::new()
             .name("pool-trim".into())
@@ -651,17 +664,42 @@ impl Drop for Trimmer {
     }
 }
 
-/// One trim sample: asks whether the pages out came back, then trims the
-/// quiet ones, a chunk at a time under [`POOL_WATCH`], so no chunk leaves
-/// (and no heap opens over its aliases) while its pages are trimmed, and
-/// no write is lost: a fed clean page is read-only in every writable
-/// alias, so a write meanwhile waits in the handler. `false` once a trim
-/// unlocked locked pages: trimming stops for the run.
+/// One trim sample, a batch of chunks at a time ([`Watch::trim_batch`]):
+/// asks whether the pages out came back, then trims the quiet ones, a
+/// chunk at a time under [`POOL_WATCH`], so no chunk leaves (and no heap
+/// opens over its aliases) while its pages are trimmed, and no write is
+/// lost: a fed clean page is read-only in every writable alias, so a
+/// write meanwhile waits in the handler; a page of a chunk with no twin
+/// is only trimmed by age, its contents kept (step 67.16). The lock is
+/// let go between batches and chunks, so a title thread waits on it for
+/// one of them at most. `false` once a trim unlocked locked pages:
+/// trimming stops for the run.
 pub(crate) fn trim_sample(counts: &PoolCounts) -> bool {
-    let sample = match watch().as_mut() {
-        Some(w) => w.trim_sample(),
-        None => return false,
-    };
+    let mut cursor = SampleCursor::default();
+    loop {
+        let (batch, more) = match watch().as_mut() {
+            Some(w) => w.trim_batch(&mut cursor),
+            None => return false,
+        };
+        if !trim_listed(batch, counts) {
+            return false;
+        }
+        if !more {
+            break;
+        }
+    }
+    if let Some(w) = watch().as_ref() {
+        counts.trimmed(w.out_pages());
+        // Faults also between jobs, so the memory line is current.
+        counts.faults(w.faults());
+    }
+    true
+}
+
+/// Checks and trims what one batch of a sample listed, a chunk per hold of
+/// [`POOL_WATCH`]; `false` once a trim unlocked locked pages, or the watch
+/// was given back.
+fn trim_listed(sample: TrimSample, counts: &PoolCounts) -> bool {
     let mut buffer = Vec::new();
     for (key, bits) in sample.check {
         let mut watch = watch();
@@ -730,15 +768,26 @@ pub(crate) fn trim_sample(counts: &PoolCounts) -> bool {
             }
         }
     }
-    if let Some(w) = watch().as_ref() {
-        counts.trimmed(w.out_pages());
-        // Faults also between jobs, so the memory line is current.
-        counts.faults(w.faults());
-    }
     true
 }
 
 /// The lock, also after a panic poisoned it.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn a_sample_falls_due_after_its_period_with_no_job() {
+        let signal = TrimSignal::new();
+        let started = Instant::now();
+        assert!(signal.wait(), "not stopped");
+        assert!(started.elapsed() >= TRIM_PERIOD);
+        lock(&signal.state).1 = true;
+        assert!(!signal.wait(), "stopped");
+    }
 }

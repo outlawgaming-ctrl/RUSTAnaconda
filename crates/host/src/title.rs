@@ -333,6 +333,7 @@ fn title_gpu(
             pool_copy,
             Some(adapter.clone()),
         )
+        .with_pool_age_trim(options.pool_age_trim)
         .with_unknown_stales_arguments(options.unknown_stales_arguments)
         .with_release_waits_for_gpu(options.release_waits_for_gpu);
     let heaps = if options.draw_pipelines {
