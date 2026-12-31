@@ -41,8 +41,10 @@ pub use device::{
     capture_frames, memory_line_every, objects_kept, resource_counts, write_target_counts,
     MemoryLineWriter, ResourceCounts,
 };
+pub use physical::{available_ram, page_views, pool_touch_line};
 pub use shaders::{
-    compute_entries_bytes, compute_entries_left, draw_text_counts, ComputeEntriesLeft, Described,
+    compute_entries_bytes, compute_entries_left, draw_text_counts, shed_compute_entries,
+    ComputeEntriesLeft, Described,
 };
 
 mod audio;
@@ -88,7 +90,8 @@ mod xmem;
 /// thread functions work on the handles the served `CreateThread` gives,
 /// and the file functions, which only read, on the handles the served
 /// `CreateFileW` and storage file open give (step 8). `VirtualFree` is not
-/// forwarded: `xmem` serves it, telling the run's GPU memory first.
+/// forwarded: `xmem` serves it, telling the run's GPU memory first; nor is
+/// `ReadFile`, which `files` serves for the same reason (step 67.5b).
 const KERNEL: &[&str] = &[
     "AcquireSRWLockExclusive",
     "AcquireSRWLockShared",
@@ -146,7 +149,6 @@ const KERNEL: &[&str] = &[
     "QueryDepthSList",
     "QueryPerformanceCounter",
     "QueryPerformanceFrequency",
-    "ReadFile",
     "ReleaseMutex",
     "ReleaseSRWLockExclusive",
     "ReleaseSRWLockShared",

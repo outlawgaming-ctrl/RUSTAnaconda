@@ -3,6 +3,7 @@
 #[cfg(windows)]
 mod sys {
     use crate::pad::{Pad, BUTTON_GUIDE};
+    use std::sync::OnceLock;
 
     #[repr(C)]
     #[derive(Default)]
@@ -17,9 +18,32 @@ mod sys {
         ry: i16,
     }
 
-    #[link(name = "xinput")]
+    type GetState = unsafe extern "system" fn(user: u32, state: *mut State) -> u32;
+
+    #[link(name = "kernel32")]
     extern "system" {
-        fn XInputGetState(user: u32, state: *mut State) -> u32;
+        fn LoadLibraryW(name: *const u16) -> isize;
+        fn GetProcAddress(module: isize, name: *const u8) -> Option<GetState>;
+    }
+
+    /// `XInputGetState`, from `xinput1_4.dll` loaded at the first reading,
+    /// not at process start: once loaded, XInput starts its input host on
+    /// a pool thread, and on the Agility SDK that start ended the process
+    /// in a fast fail when it ran beside the SDK's device factory.
+    fn xinput_get_state() -> Option<GetState> {
+        static GET: OnceLock<Option<GetState>> = OnceLock::new();
+        *GET.get_or_init(|| {
+            let name: Vec<u16> = "xinput1_4.dll".encode_utf16().chain([0]).collect();
+            // SAFETY: a NUL-ended system DLL name; the module stays loaded.
+            let module = unsafe { LoadLibraryW(name.as_ptr()) };
+            if module == 0 {
+                eprintln!("window: xinput1_4.dll did not load: no controller");
+                return None;
+            }
+            // SAFETY: a loaded module and a NUL-ended name; the export has
+            // the type `GetState` names.
+            unsafe { GetProcAddress(module, c"XInputGetState".as_ptr().cast()) }
+        })
     }
 
     /// `ERROR_SUCCESS`.
@@ -27,9 +51,10 @@ mod sys {
 
     /// The reading of XInput port `user`, none when nothing is there.
     pub fn get(user: u32) -> Option<Pad> {
+        let get_state = xinput_get_state()?;
         let mut s = State::default();
         // SAFETY: `s` is a valid XINPUT_STATE for the call to fill.
-        (unsafe { XInputGetState(user, &mut s) } == OK).then_some(Pad {
+        (unsafe { get_state(user, &mut s) } == OK).then_some(Pad {
             // Bit for bit the console's layout; the guide button is the
             // system's, not the title's.
             buttons: s.buttons & !BUTTON_GUIDE,

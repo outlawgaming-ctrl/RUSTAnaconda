@@ -62,5 +62,5 @@ CI runs the same steps. On Windows it runs the same tests through
 processes run side by side, in four shards on runners of their own. Under
 nextest's `ci` profile a test over 5 minutes fails, and a shard over 15
 minutes is cancelled: either is a bug to fix (split the test, or cut its
-work), never a limit to raise. The crate layout is the table under **Layout** in
-[README.md](README.md).
+work), never a limit to raise. The crate layout is the table under
+**Layout** in [README.md](README.md).

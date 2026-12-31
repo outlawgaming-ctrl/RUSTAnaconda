@@ -14,15 +14,61 @@ use std::io;
 use std::ops::Range;
 
 #[cfg(windows)]
+pub mod guard;
+#[cfg(windows)]
 mod os;
 #[cfg(windows)]
-pub use os::{watched, WriteWatch};
+pub use os::{overlapped_done, query_working_set, watched, WriteWatch};
 
 /// `MEM_WRITE_WATCH`: the allocation type flag that makes the OS keep which
 /// pages of a reserve are written. It goes on the reserve, and the OS
 /// watches no other memory (a section view, a placeholder). Named here on
 /// every platform, so crates whose tests run anywhere share one name.
 pub const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+/// One page's record in a working-set query (`QueryWorkingSetEx`'s
+/// `PSAPI_WORKING_SET_EX_INFORMATION`): the address asked about, and the
+/// flags the OS fills in. Shared by every caller, so the record's layout and
+/// bits are written once.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkingSetPage {
+    at: usize,
+    flags: usize,
+}
+
+impl WorkingSetPage {
+    /// The record that asks about the page holding `address`.
+    pub fn at(address: u64) -> WorkingSetPage {
+        WorkingSetPage {
+            at: address as usize,
+            flags: 0,
+        }
+    }
+
+    /// Whether the page is in the working set (the record's Valid bit): it
+    /// is then committed and its protection is read.
+    pub fn present(&self) -> bool {
+        self.flags & 1 != 0
+    }
+
+    /// The page's protection, the 11 bits from bit 4 (Win32Protection).
+    pub fn protection(&self) -> u32 {
+        ((self.flags >> 4) & 0x7ff) as u32
+    }
+}
+
+/// What a working-set trim ([`guard::trim`]) did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trim {
+    /// The pages were not locked: they left the working set, contents
+    /// kept.
+    Trimmed,
+    /// The pages were locked: the call unlocked them, and trimmed nothing.
+    Unlocked,
+    /// The OS refused the call.
+    Refused,
+}
 
 /// Bytes in a page, the unit writes are found in.
 const PAGE_SIZE: u64 = 4 * 1024;
@@ -132,6 +178,21 @@ impl DirtyPages {
         Ok(())
     }
 
+    /// Marks every page `range` touches dirty, clipped to the watched
+    /// range: what lies outside it is not this range's to copy.
+    pub fn mark_range(&mut self, range: Range<u64>) {
+        let start = range.start.max(self.range.start);
+        let end = range.end.min(self.range.end);
+        if start >= end {
+            return;
+        }
+        let first = (start - self.range.start) / PAGE_SIZE;
+        let last = (end - 1 - self.range.start) / PAGE_SIZE;
+        for page in first..=last {
+            self.mark_page(page);
+        }
+    }
+
     /// Takes the dirty pages as address ranges, in address order, with
     /// adjacent pages joined into one range, and leaves every page clean.
     pub fn take(&mut self) -> Vec<Range<u64>> {
@@ -186,6 +247,16 @@ fn set_bits(mut word: u64) -> impl Iterator<Item = u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_working_set_record_reads_its_valid_bit_and_protection() {
+        let mut page = WorkingSetPage::at(0x1000);
+        assert!(!page.present());
+        // Valid, PAGE_READWRITE (0x04) in bits 4 to 14, shared bit above.
+        page.flags = 1 | (0x04 << 4) | (1 << 15);
+        assert!(page.present());
+        assert_eq!(page.protection(), 0x04);
+    }
 
     /// A watched range's start: page-aligned, not region-aligned.
     const START: u64 = 0x7_0000_3000;
@@ -276,6 +347,23 @@ mod tests {
         }
         dirty.mark(page(2) - 1).unwrap();
         assert_eq!(dirty.take(), [pages(1..2)]);
+    }
+
+    #[test]
+    fn a_marked_range_is_clipped_and_taken_once_joined() {
+        let mut dirty = DirtyPages::new(START, 8 * PAGE_SIZE).unwrap();
+        dirty.take();
+        // From before the range into page 1, the inside of page 3, and from
+        // page 7 past the end.
+        dirty.mark_range(START - 4 * PAGE_SIZE..page(1) + 1);
+        dirty.mark_range(page(3) + 1..page(3) + 2);
+        dirty.mark_range(page(7) + 0x10..u64::MAX);
+        dirty.mark_range(page(5)..page(5));
+        assert_eq!(dirty.take(), [pages(0..2), pages(3..4), pages(7..8)]);
+        assert_eq!(dirty.take(), []);
+        dirty.mark_range(0..START);
+        dirty.mark_range(page(8)..u64::MAX);
+        assert_eq!(dirty.take(), [], "outside");
     }
 
     #[test]

@@ -6069,9 +6069,12 @@ compute, and drawn from what the waves exported.
     title memory the host holds views or heaps of: `title page views`
     (the views of physical-page sections mapped into the title's ranges)
     and `title heaps opened` (heaps the host GPU opened over title
-    commits), each its count and bytes. Each is a running total kept where the holder
-    adds or removes, so the line walks no map; a holder another thread
-    has locked reads `busy` rather than waiting.
+    commits), each its count and bytes (the views' bytes as the distinct
+    pages they cover and the bytes mapped since step 67.8). `title heaps
+    opened` is a running total kept where the holder adds or removes;
+    since step 67.8 `title page views` is worked out from the views table
+    when the line is written, so mapping pays nothing for it. A holder
+    another thread has locked reads `busy` rather than waiting.
     (b) A resource counts its references (`AddRef`, `Release`). After a
     committed resource's last release its record leaves the registry at
     once, its buffer ranges leave the write targets (a buffer made later
@@ -6090,7 +6093,8 @@ compute, and drawn from what the waves exported.
     entries and made pipelines are keyed by its SHA-256, hashed when the
     host first asks, and the text is dropped once its entries are
     compiled. The texts not yet compiled are kept under
-    `ANACONDA_DRAW_TEXT_MIB` (`Kind::Performance`, 512; 0 reads as 512):
+    `ANACONDA_DRAW_TEXT_MIB` (`Kind::Performance`, 192 since step 67.13,
+    512 before; 0 reads as the default):
     past it the oldest are dropped, and one the host then asks for is
     lowered again on the thread that asked: `Hatch::DrawTextRebuilt`.
     (66c) It is lowered from a copy of the title's code kept when the half
@@ -6109,8 +6113,8 @@ compute, and drawn from what the waves exported.
     where the code is read for the pipeline and passed down, not by a
     copy of the code.
     (e) Made compute entries the host has not taken are kept up to
-    `ANACONDA_COMPUTE_ENTRIES_MIB` (`Kind::Performance`, 256; 0 reads as
-    256), their text shrunk to its length. Past it the oldest are dropped
+    `ANACONDA_COMPUTE_ENTRIES_MIB` (`Kind::Performance`, 96 since step
+    67.13, 256 before; 0 reads as the default), their text shrunk to its length. Past it the oldest are dropped
     and only their code kept; one the host then takes is lowered again on
     the thread that asked, `Hatch::ComputeEntryRebuilt`. The newest is
     never dropped.
@@ -6151,11 +6155,14 @@ compute, and drawn from what the waves exported.
     `DrawTextRebuilt`, `DrawTextLost` and `ComputeEntryRebuilt` and their
     cost; the objects kept by kind, to choose what to free next; pipeline
     create time no worse than before.
-67. Stages 67.0, 67.0a and 67.1 built, 67.3 begun, 67.5's first slice
-    built: what the device and the run say about GPU-first memory (design
-    §2.1, §2.5), measured before any home moves, the gate and pure half
-    of the queue's tile mappings, and card-memory twins of memory only
-    draws read.
+67. Stages 67.0, 67.0a, 67.1, 67.8, 67.9, 67.10, 67.11, 67.13, 67.14, 67.15 and 67.16 built, 67.3 begun,
+    the first slices of 67.5 and 67.6 built: what the device and the run
+    say about GPU-first memory (design §2.1, §2.5), measured before any
+    home moves, the gate and pure half of the queue's tile mappings,
+    card-memory twins of memory only draws read, upload homes of
+    write-combined memory the host places, a hard cap on the host's
+    system RAM, the host's own caches bounded and the pool keyed by chunk. The default-on stage the
+    older text below called 67.6 is 67.7.
     (67.0) At device creation one `[graphics] device memory` line: GPU
     upload heaps (`D3D12_FEATURE_D3D12_OPTIONS16`, `GPUUploadHeapSupported`;
     "not reported" when the runtime predates the query, the Agility SDK
@@ -6300,8 +6307,8 @@ compute, and drawn from what the waves exported.
     the gate goes on), or `WRONG` (taken but a property failed: the gate
     fails). A removal on a device of the probe's own is still a driver
     reset on hardware, so the switch is turned on only in runs
-    agreed to in advance. `ANACONDA_QUEUE_TILE_MAPPINGS` (compare, default off, default
-    on in 67.6, deleted in design step 9): on, the probe runs at start,
+    agreed to in advance. `ANACONDA_QUEUE_TILE_MAPPINGS` (compare, default off and kept
+    off, deleted in design step 9): on, the probe runs at start,
     before the title's device is made, and prints one
     `[graphics] queue tile mappings:` line,
     and each call is still served as step 60b's views, counted
@@ -6326,7 +6333,7 @@ compute, and drawn from what the waves exported.
     equal to the calls served.
     (67.5, first slice) Card-memory twins of title memory that only draws
     read, behind `ANACONDA_VRAM_TWINS` (`Kind::Compare`, off; default on
-    and deleted at 67.6, in design step 9; design §2.2, §2.5). A held
+    and deleted at 67.7, in design step 9; design §2.2, §2.5). A held
     region that is a plain commit, write-watched, read by a draw (memory,
     second region or index buffer) and never given to a dispatch or named
     by a value write gets a default-heap buffer of its length. Draws bind
@@ -6356,11 +6363,11 @@ compute, and drawn from what the waves exported.
     (`Hatch::TwinGpuWritten`; a twin made before is retired at that use; a
     dispatch refused for its region changes nothing), since a twin the GPU
     writes
-    needs the tracked readback of §2.3, which is not built (67.5b); a
+    needs the tracked readback of §2.3, which is not built (67.5c); a
     section view or other memory `GetWriteWatch` does not take
     (`Hatch::TwinNotWatched`): `MapViewOfFile3` has no write-watch flag,
     so the physical-page views and the queue's page pool wait for page
-    protection over every alias or for tile homes (67.5c); a region that
+    protection over every alias or for tile homes (67.5d); a region that
     does not fit the local budget less a 1 GiB reserve
     (`QueryVideoMemoryInfo`, asked when a twin is first wanted), or that
     would take all twins past `ANACONDA_VRAM_MIB` (10,240 MiB by default,
@@ -6376,11 +6383,10 @@ compute, and drawn from what the waves exported.
     watch's reset, which the watch does not list: the write-watch test of
     such a read (W7) shows it on Windows, a copy after the reset reading
     other bytes and the next watch read listing none of the read's pages.
-    So once the title opens a file with `FILE_FLAG_OVERLAPPED` or
-    `FILE_FLAG_NO_BUFFERING` (the host's `CreateFileW` sees the flags),
-    every twin leaves for the run and none is made again
-    (`Hatch::TwinUnseenReads`); the rule stays until the host routes the
-    title's reads itself. A failed replay leaves the
+    So at first, once the title opened a file with `FILE_FLAG_OVERLAPPED`
+    or `FILE_FLAG_NO_BUFFERING`, every twin left for the run; a run showed
+    that at start, so the twins did nothing. Stage 67.5b below routes the
+    title's reads instead. A failed replay leaves the
     twins as they are. A start-up probe on host
     memory decides whether the device opens a heap over write-watched
     memory and the watch and copy behave; without it no twin is made and
@@ -6393,7 +6399,7 @@ compute, and drawn from what the waves exported.
     of a page takes one soft fault on the writing thread; a tool that uses
     write watch on the same memory would hide writes; twin creation and
     the budget query run on the executing title thread, once per twin,
-    timed. Left: 67.5b (GPU-written regions with tracked readback), 67.5c
+    timed. Left: 67.5c (GPU-written regions with tracked readback), 67.5d
     (views and the pool), homes per 2 MiB section inside one region, a
     copy queue, pages never written left out of the first copy, eviction
     (design step 9), committed resources (67.2).
@@ -6419,6 +6425,777 @@ compute, and drawn from what the waves exported.
     device refuses a heap over write-watched memory; on real hardware the `[graphics] VRAM twins:`
     line; the three kept-in-RAM counts and their bytes, to see how much of
     the draw-read memory the slice reaches; bytes copied in per frame
-    against the twins' bytes; `TwinCopyFailed` at 0; `TwinUnseenReads`,
-    to see whether the title opens such files at all; frame time and GPU
+    against the twins' bytes; `TwinCopyFailed` at 0; frame time and GPU
     waits against the run with the switch off; frames equal to that run.
+    (67.5b) The twins see the title's file reads. The host learns that an
+    overlapped read ended by polling `OVERLAPPED.Internal` itself, so it
+    needs no completion call (`GetOverlappedResult`, a completion port)
+    to be served, whatever way a title waits; `ReadFileEx` and other read
+    calls are not served (Limits). `ReadFile` is
+    served (`crates/api/src/files.rs`, moved off the forwarded list): a
+    thin wrapper round the host's, every argument unchanged, that tells
+    the run's GPU memory the destination span before the OS call
+    (`GpuMemory::read_issued`) and whether the call returned
+    `ERROR_IO_PENDING` after (`read_returned`), then sets the call's last
+    error again. A headless tracker (`anaconda_memory::reads::PendingReads`)
+    keeps each span, grown to whole 4 KiB pages, from before the issue
+    until a copy job has seen the read end. Each job sweeps it once,
+    before any watch reset, and marks in every twin it touches the pages
+    of each read in flight or ended since the last job
+    (`WriteWatch::mark`, `DirtyPages::mark_range`). A pending read's end
+    is found by the job: `anaconda_watch::overlapped_done` reads the
+    title's `Internal` with `ReadProcessMemory` on the own process; not
+    `STATUS_PENDING`, or unreadable, is ended (the OS writes it after the
+    bytes, and the title lets go of an `OVERLAPPED` only after its read);
+    an unreadable one is counted, `Hatch::TwinOverlappedUnreadable`. A
+    read issued on an `OVERLAPPED` ends the returned reads before it on
+    that `OVERLAPPED`, as a title reuses one only once its read is over,
+    so a title that reads back to back on one `OVERLAPPED` keeps one read
+    in flight. Before the first twin's watch, each issue polls the
+    returned reads, so with no twin the list stays small. Once tracking
+    has stopped, every sweep copies the twins whole until they leave, so
+    a job sent between the stop and their leaving copies no stale page.
+    A read whose call has not returned is never polled. A span leaves
+    only at a job whose sweep saw its read end, before that job's reset,
+    so the copy that follows holds the whole read; a read pending at a
+    reset is listed again at every job until then. Ended reads before the
+    first twin's watch are dropped, as a new twin is copied whole. Opening
+    a file overlapped or unbuffered no longer lets the twins go. Bounds: at
+    most 1,024 reads in flight; past that with none ended, tracking stops
+    and every twin leaves for the run (`Hatch::TwinUnseenReads`, the one
+    fallback left); at most 4,096 ended spans between two jobs, joined;
+    past that every twin is copied whole once (`Hatch::TwinReadsCollapsed`).
+    The host's own storage-queue reads are synchronous and buffered, which
+    the watch lists, so they are not told. No new switch: it is part of
+    `ANACONDA_VRAM_TWINS`. The sections line gains the reads tracked, the
+    most in flight and the twin bytes marked for them.
+    Limits: `GetProcAddress("ReadFile")` now answers not found, as for
+    `CreateFileW` (it answers forwarded functions only); an overlapped
+    socket receive into twinned memory is not looked at; nor is
+    `ReadFileEx`; a long read in
+    flight is copied at every execute until it ends.
+    Proof: the tracker unit tested headless (whole pages, swept once
+    ended, kept while in flight, no poll before return, dropped before a
+    watch, joined, the collapse, the cap, a chain on one `OVERLAPPED`
+    never filling the list, settling at each issue before a watch,
+    everything swept once full, an unreadable `OVERLAPPED` counted), each
+    guard removed on purpose
+    and its test seen failing; `mark_range` unit tested; the hatch count
+    unit tested. Compiled only for a Windows target: `overlapped_done`
+    and `WriteWatch::mark` tests, the served `ReadFile` tests (told before
+    the bytes land, last error kept, pending exactly as the call
+    returned), and the WARP tests (a stand-in pending `OVERLAPPED` copied
+    at each execute until it reads ended, then once more; an overlapped
+    unbuffered read pending at an execute reaching the twin on every try;
+    reads past the cap letting every twin go once). Not run on Windows,
+    on hardware or in the game; nothing measured.
+    What a run must show: no `every twin leaves` line and the twins made;
+    `TwinUnseenReads`, `TwinReadsCollapsed` and
+    `TwinOverlappedUnreadable` at 0; reads tracked above
+    0 with the most in flight small, and bytes marked for reads against
+    bytes copied in; frames equal to the run with the switch off, above
+    all during loading; on the Windows runner the WARP test of a pending
+    read passing with at least one try pending, and W7 still pinning the
+    OS's miss.
+    (67.6, first slice) Upload homes: title GPU memory whose only home is
+    card memory the CPU writes through a GPU upload heap's mapped pointer
+    (`D3D12_HEAP_TYPE_GPU_UPLOAD`, resizable BAR; Agility SDK 1.613 or
+    later, a Windows 11 24H2 build and a driver that reports it), behind
+    `ANACONDA_UPLOAD_HOMES` (`Kind::Compare`, off, deleted in design step
+    9). A `Map` pointer cannot be placed at an address the title chose, so
+    a home is made only where the host picks the address and the title
+    sees the memory at that one address: an `XMemVirtualAlloc` at no
+    address that reserves and commits in one call, GPU-visible, not
+    `MEM_PHYSICAL` and not a placeholder (`anaconda_memory::homes::wanted`).
+    Of those only memory the title declared `PAGE_WRITECOMBINE` is homed:
+    that is the contract an upload heap keeps (reads are slow), and a home
+    cannot move back to system RAM at the same address once the title
+    holds it. The call makes a zeroed heap of the length rounded to 64
+    KiB, one buffer across it with unordered access, and one `Map` for its
+    life (`TitleMemory::upload`), and returns the pointer; no system RAM,
+    no heap opened over RAM and no twin exist for it. The title may assume
+    its allocation is 64 KiB-aligned, but a device may map an upload heap
+    at any page (WARP, a UMA device, maps 0x2000 past a 64 KiB boundary,
+    and placed buffers sit at 64 KiB heap offsets, so no placement fixes
+    that): where the map is off the grain the heap is made again 64 KiB
+    longer (`homes::padded`) and the title gets the first aligned address
+    in the mapping (`homes::home_in`); the heaps remember that the device
+    skews, so each later home is made padded at once. The held region then starts at the
+    mapped pointer, the buffer's byte 0, so every GPU offset stays an
+    address less the region's base; the title-facing home (the address
+    and length returned, `homed`, `region`, the frees and their zeroing,
+    the host CPU reads counted) is the aligned address and the rounded
+    length, ending where the region does, and the heap's whole size is
+    what the home counts on the card, judged again against the budget and
+    the cap once padded. The region is born
+    open in the held map, so `opened_at` answers its buffer with no caller
+    changed; `close` skips a home, `bind_twin` answers it before any twin
+    state changes, and the title RAM opened gauge and `opened()` leave it
+    out. A request inside a home is answered there (a commit that lies
+    wholly in the home gives its address, anything else null). Twins and
+    homes share `ANACONDA_VRAM_MIB` and the card budget less 1 GiB; a home
+    is not judged while an execute's twins are. A free goes through the
+    same waits as any open region and never calls the host's free, and
+    `VirtualFree`'s type reaches it: a `MEM_RELEASE` of length 0 at the
+    base drops the heap, one inside or one with a length is refused; a
+    `MEM_DECOMMIT`, of part or all of the home (length 0 at the base is
+    all of it), zeroes its pages and keeps them, the heap with them; one
+    of length 0 inside is refused. Homes still held when the
+    heaps drop are leaked (`shortcut:`), as title threads may still write
+    them. A start-up probe on the title's device, before the title runs
+    (P1 made, aligned, zeroed; P2 and P3 CPU writes the GPU reads and GPU
+    writes the CPU reads, twice across executes; P4 the OS says the mapped
+    pages are committed and readable, as the host's guards ask; P5 an
+    unbuffered overlapped `ReadFile` straight into the pointer), prints
+    one `[graphics] upload homes:` line; a failure makes every wanted
+    home `Hatch::UploadHomeNotAvailable`. An integrated adapter homes
+    nothing. Kept in system RAM and counted: no upload heaps or the probe
+    failed (`UploadHomeNotAvailable`); past the budget or the cap, or the
+    heap, buffer or map refused, or a padded heap past the budget or the
+    cap (`UploadHomeSpilled`); the home's shape not declared write-combined
+    (`UploadHomeNotDeclared`, a design-rule RAM home, counted as
+    `TwinGpuWritten` is); a decommit of a home is
+    `UploadHomeDecommitKept`. The sections line splits host-placed commits
+    by write-combined and counts GPU-visible reserves at no address that
+    commit nothing (this part needs no switch, to size the slice), and,
+    while homes are on, ends with the homes, their bytes, the time to make
+    them, the bytes kept in RAM by reason, the host CPU bytes the
+    host read through homes (the resolver's reads, the root tables of
+    `TitlePages`, the mesh arguments and the logged vertex bytes; a home
+    is never asked of the OS for readable pages, as it is committed for
+    its life) and the decommits kept; the probe says whether the
+    working-set query answers for a home's pages;
+    the memory line gains `VRAM homes`.
+    Limits: the queue's page pool, every physical-page view and every
+    title-placed commit (title-chosen or several aliases; likely the bulk
+    of title GPU memory) are not reached; nor reserves committed in parts,
+    host-placed commits not declared write-combined, committed resources
+    (67.2) or textures. A home never moves or is evicted. The readable
+    checks of buffer views and physical ranges read no bytes and are not
+    counted. A title that queries
+    or commits a home through the kernel's own `VirtualQueryEx` or
+    `VirtualAlloc` sees the driver's mapping, not served or counted. On a
+    device removal no home is unmapped or released, and a removal while
+    homes are held is taken as fatal (title threads may fault through
+    the pointers) until R1 has run on hardware; a dispatch writing a home
+    through unordered access is not probed, so P6 (one such dispatch) is
+    needed before any default-on. A
+    capture tool may miss CPU writes to a home (`TrackWrite` is not
+    called).
+    Proof: compiled for Linux and for a Windows target; the pure logic
+    (the request rule at each bound, rounding, alignment, the aligned home
+    inside a padded mapping, the free table,
+    the counts and their line), `XMemVirtualAlloc` and `VirtualFree` over
+    a fake GPU, the lines, the switch's registration and the options unit
+    tested headless, each guard removed on purpose and its test seen
+    failing. The probe and the WARP tests (`crates/d3d12/tests/homes.rs`
+    H1 to H7, each checking the fallback and printing `skipped:` where
+    WARP makes no upload heaps; `tests/homes_removal.rs` R1, a write and a
+    read through a home after `RemoveDevice`) are compiled only. Not run
+    on Windows, on hardware or in the game; nothing measured.
+    What a run must show: first, with every switch off, the sections
+    line's write-combined host-placed bytes, to decide whether the slice
+    is worth turning on; then, on hardware with the Agility SDK and the
+    switch on, the `[graphics] upload homes:` line (P2 and P5 above all),
+    the homes and their bytes, the four hatch counts and the bytes kept by
+    reason, resident system memory down by the homes' bytes against the
+    switch-off run, the host CPU bytes read through homes, frame time
+    against that run, frames equal, a free of a home, and no failure of a
+    kernel memory call on a home.
+    (67.8) A hard cap on the host's system RAM, `ANACONDA_RAM_MIB`
+    (`Kind::Hatch`, default 0: no cap; deleted in design step 9, when
+    residency gives system RAM a budget; a hatch, as a shed text whose
+    rebuild fails is lost and can change what is drawn), so a run never
+    takes the machine's memory: system RAM is only a spill (design §2.1,
+    §2.5). What
+    is capped is the host process's resident memory
+    (`ResidentSplit::resident`): its private working set, plus its shared
+    working set held to its shared commit, since the page pool's aliased
+    views count a page once per view in the working set but its section
+    is committed once. It was first the commit, private and shared; a run
+    showed the title commits its whole memory at start (the page pool's
+    `SEC_COMMIT` section and its own reserves), so a cap on commit ended
+    the run before any frame while a fraction of it was in RAM. The shed
+    line and the stop text still give private and shared commit apart. No fixed default fits
+    every machine, so the run script sets it. While it is set, a thread
+    of its own (`ram cap`, never a title thread) reads the resident and commit
+    split every 250 ms, one system call a check (`anaconda_measure::memory::
+    cap_step`). Over the cap, it drops what can be made again: every kept
+    rebuildable draw text (`anaconda_memory::shed_text`, as the step 66
+    bound evicts) and every made compute entry the host has not taken
+    (`anaconda_api::shed_compute_entries`, its code kept), counted
+    `Hatch::RamCapShed`, with one `[measure] ANACONDA_RAM_MIB:` line of
+    resident memory, the commit (private and shared), the cap and the bytes dropped. Still
+    over it at the next check, the run is ended through the time limit's
+    path, its full report then `process::exit(1)`, counted
+    `Hatch::RamCapStopped`; its outcome names the commit and the cap in
+    bytes, the private and shared commit, the Rust heap and the four
+    biggest holders of RAM on the memory line (`biggest`; the commit
+    split, committed resources and card memory are not ranked; the Rust
+    heap and `title page views`, by the pages they cover, are). The page
+    views are the title's own memory, which the host cannot shed, so
+    their rank only says where the commit is; they are at most their
+    sections' commit, charged when a section is made, not when viewed.
+    `title page views` reads `N over X MiB of pages (Y MiB mapped)`: the
+    views, the distinct pages they cover and the bytes they map. Step
+    60b maps one pool page at many GPU addresses, so the views alias and
+    the mapped bytes overstate the RAM by many times, far past the shared
+    commit. When the line is written, `anaconda_api::page_views` takes
+    the physical-page table's lock without waiting (`busy` while another
+    thread holds it) and joins the views' page runs, sorted, into one
+    union (`page_views_in` in `crates/api/src/physical.rs`,
+    `Holder::Views`): a page counts once while any view maps it, and
+    mapping and unmapping on the title thread pay nothing for it. After
+    a shed the cap re-arms only once the commit is an eighth under it
+    (`CapStep::Near` until then), so a commit hovering at the cap stops
+    the run rather than shedding, and lowering every text again, without
+    end; under that, a later overrun sheds again. A check the system
+    gives no split for is skipped, counted `Hatch::RamCapUnread`. The
+    time limit, the cap and the title's own exit cannot both report
+    (`ENDING`): a title that exits while another is reporting waits for
+    the process to end. A set cap on a system that gives no commit split
+    (before Windows 10 22H2 with the September 2023 update; any other
+    OS) refuses the run. The memory line gains `game memory in VRAM`, the
+    twins' and the homes' bytes together, while either is on; a twin's
+    region keeps its system RAM copy too, a home's does not.
+    Limits: what is committed between two checks can pass the cap, so it
+    is hard at 250 ms grain, not per allocation (a job object's limit
+    would be exact, but fails allocations inside the title or a driver
+    and ends the run with no report). The shed reaches only the Rust
+    heap's rebuildable caches, bounded already by `ANACONDA_DRAW_TEXT_MIB`
+    and `ANACONDA_COMPUTE_ENTRIES_MIB`, a small part of the commit when
+    the page pool, title commits and the driver hold the rest, so a stop
+    is the usual outcome of an overrun; the allocator may also keep freed
+    blocks committed. Title memory is never dropped or moved (that is
+    design step 9). `game memory in RAM` is not shown: no live count of
+    the title's commits exists (`sections` counts commit events), so the
+    RAM side stays `title page views` and the commit split; a live count
+    needs per-region decommit tracking in `crates/api/src/xmem.rs`.
+    Proof: compiled for Linux and for a Windows target; `cap_step` at
+    each bound and its re-arm, the saturating commit, `biggest`, the stop
+    text, the text shed and its rebuild, the entries' trim to nothing,
+    the memory line's new figure, the holders ranked, the views' cover
+    over aliases, overlaps and unmaps in the views table, and the refusal
+    off Windows unit tested headless. The cap thread, the system call and
+    the stop are compiled only. Not run on Windows, on hardware or in
+    the game; nothing measured.
+    What a run must show: at a cap set under the run's known commit, the
+    shed line and then the stop line, with its report; no shed or stop at
+    0; at a cap above the run's peak, frames equal to the run without it.
+    (67.9) The pool touch census, `ANACONDA_POOL_TOUCH_CENSUS`
+    (`Kind::Debug`, default off; deleted in step 67.13 of the pool plan,
+    or with the plan): the first slice of moving the queue's page pool's
+    GPU copy to card memory, which measures before anything moves (design
+    §2.1, §2.5). It asks no new thing of the driver: no D3D12 call, no
+    protection change, no handler, and `ANACONDA_QUEUE_TILE_MAPPINGS`
+    stays off. On, a `[measure] pool touch:` line follows the sections
+    line at each frame's memory line (none at the end of a run or a stop),
+    sampled after the memory line is read. The physical-page table is
+    copied without waiting (`busy` while held) and let go; then each view
+    is asked which of its 4 KiB pages are in the working set
+    (`anaconda_watch::query_working_set`, the one working-set query,
+    shared now with the shader and title-memory readers), trimmed with
+    `VirtualUnlock` (on memory not locked it takes the pages out of the
+    working set, contents kept, answering `ERROR_NOT_LOCKED`), and asked
+    again. A `VirtualUnlock` that succeeds found the view's pages locked
+    (no host code locks any, so a driver did) and unlocked them instead:
+    it is counted `unlocked` on the line and `Hatch::PoolCensusUnlocked`
+    in the run. A busy line and each view whose query or trim the OS
+    refused are counted `Hatch::PoolCensusSkipped`. `anaconda_memory::touch`
+    rolls the answers up per 64 KiB pool page, a page touched when any
+    4 KiB part of it is present through any view, and names each view by
+    its range: the registered pool, a GPU-visible range, or neither (the
+    title's CPU slots). A frame that stayed through the last trim is no
+    touch; a newly mapped page is not cold; a page with a frame the trim
+    left, or seen through a refused view, is never cold, as a trim could
+    not hand it back. The line reads `in T ms, sample N of V views (R
+    refused, U unlocked), pages live X, touched Y (pool range a, CPU
+    slots b, GPU ranges c), host wrote W, left by the trim L, cold for
+    1/2/4/8 lines g/h/i/j; frames present after trim, per view: pool
+    range d, CPU slots e, GPU ranges f; available RAM A before the
+    sample, B after; title private commit at least P in K allocations,
+    the rest of private commit Q`. `T` is the whole line's time on the
+    title thread that writes it, the private-commit walk included. `live`,
+    `touched`, `left` and `cold` are distinct 64 KiB pool pages; the
+    frames present after trim are 4 KiB frames summed per view, so a
+    frame present through two aliases counts twice and the two sets of
+    figures are not fractions of each other. `host wrote` is the pool
+    pages `physical::write_pages` wrote with no view since the last line,
+    counted only when written. `available RAM` is the system's (free,
+    zeroed and standby pages), read before and after the sample: the
+    check that a trim returns real RAM and not only working-set entries.
+    The last part splits the process's private commit:
+    `crates/api/src/xmem.rs` keeps the addresses `XMemVirtualAlloc` and
+    `XMemAlloc` gave the title (one branch when the census is off),
+    forgets one the title releases, and at the line sums the committed
+    private regions of each live allocation (`VirtualQuery`). `P` is a
+    lower bound on the title's share: the title's own calls to the
+    kernel's `VirtualAlloc` are not hooked, and allocations served by a
+    home are not kept, so both are in `Q`. The title's C runtime heap is
+    the host's process heap and is in `Q` too, with the Rust heap, the
+    driver, the compiler and the title's image; the page pool is shared
+    commit, not private.
+    How to read it, over two runs of one scene and length, off then on:
+    off, the frames, memory line and hatch counts are unchanged; on, the
+    run ends, no device is removed and frames are the same, and the
+    line time and frame-time cost of the soft faults are stated. Go for
+    67.10 needs all of: a cold set at 8 lines that is a large part of
+    `live`; `unlocked` 0 and `left by the trim` near 0; and available RAM
+    that rises across lines by about the bytes the trim took out (a rise
+    can lag a line, as dirty pages wait on the modified list to be
+    written to the page file). A small cold set means the CPU keeps
+    touching the pool (stop). `unlocked` above 0, pages left by the trim
+    under GPU ranges, or pages that leave the working set with no rise
+    in available RAM mean the driver pins pages under opened heaps (67.11
+    is needed before any saving). Touches mostly through GPU ranges mean
+    host readers are the cost (move them to the pool view in 67.10).
+    Limits: a page out of the working set is not proof its RAM is free
+    (a driver can lock the physical frames without holding the page in
+    the working set), hence the available-RAM check, which is
+    system-wide and so moves with other processes too; a read and a
+    write look the same; Windows may map neighbouring pages on a soft
+    fault, so touches can be overstated (the 64 KiB roll-up hides most
+    of it); the trim changes timing and lowers the next memory line's
+    resident figures; a driver that copies through the user address
+    shows as a CPU touch; the first line has no trim before it, so its
+    touches are every present page.
+    Proof: compiled for Linux and for a Windows target; the roll-up
+    (aliases, a 4 KiB touch, cold runs, new and vanished views, frames
+    kept through a trim and kept out of cold, a refused view kept out of
+    cold, no input), the views' kinds, the line's text, the busy table
+    and the title-commit fold that puts back no released address unit
+    tested headless. The Windows test of two views of one section (a
+    write named by its view's kind only, the bytes the same after the
+    trim, nothing unlocked) and the working-set test are compiled only.
+    The plan's WARP test of a draw surviving a trim under an opened heap
+    is not written. Not run on Windows, on hardware or in the game;
+    nothing measured.
+    (67.13) The host's own heap under a bound. The pool moves to card
+    memory in 67.10 to 67.12; this stage cuts the host's own RAM, by
+    bounding the caches it can rebuild, default on. Read of the last
+    memory line: the named holders overlap (a queued compile job held the
+    same text `draw text` and `host compute text compiling` count, and a
+    draw text dropped for its bound stayed alive in the queue, uncounted),
+    `committed resources` are Rust heap, and `pipeline state N kept` is
+    the title's pipeline records (one page each, never freed), not host
+    pipeline states, whose count was on no line.
+    (a) Named: the counters line's key bytes add `host pipelines` (kept,
+    dropped, made again with the creates' time, executes over the cap),
+    `host compute states` (compute, mesh waves and wide states made),
+    `host compiled code` (blobs and bytes in memory, bytes spilled, read
+    back, spill refused) and `compute compiles deferred`; the memory line
+    names host pipelines, host compute states and host compiled code. The
+    RAM cap's biggest holders now rank committed resources (only the
+    running `committed made` total is left out).
+    (b) Compiled draw entry code is shared (`Arc<[u8]>`), not copied for
+    each pipeline made from it, and kept in memory up to
+    `ANACONDA_COMPILED_CODE_MIB` (`Kind::Performance`, 128); past it the
+    least recently used goes to a spill file of the run in the system's
+    temporary folder, only appended to and without a name once open
+    (unlinked on Unix, delete-on-close on Windows, so an `exit` or `abort`
+    leaves nothing behind), and is read back when a pipeline is made from
+    it, counted `Hatch::CompiledCodeReread`. Spilled, not dropped: an
+    entry's text is released for good once compiled, so a dropped blob
+    could not be compiled again. Once the file is refused (not made, or a
+    write fails) spilling stops for the run and code stays in memory,
+    counted once, `Hatch::CompiledCodeSpillFailed`. A draw entry compiled
+    aside whose pipeline is never asked for again has its code moved to
+    the store and its text released by a bounded sweep each execute.
+    (c) Host graphics pipeline states are capped by
+    `ANACONDA_PIPELINES_KEPT` (`Kind::Performance`, 8192). Once an execute
+    the least recently asked-for past the cap are let go, at the settle,
+    never one asked for in the execute that just ended (an execute that
+    drew more than the cap counts `Hatch::PipelinesOverKept`); one asked
+    for again is made again on the asking thread from its kept key and
+    code, counted `Hatch::PipelineRemade`, and its draw counts as one that
+    waited. A remake whose code cannot be read back refuses that draw
+    only, counted `Hatch::PipelineNotRemade`, and is tried again at the
+    next draw. Every draw, mesh draw and dispatch keeps a clone of its state
+    in the execute's `kept` until the settle after its fence, so letting
+    go of the cache's handle frees a state only after its last use.
+    Compute, waves and wide states are counted, not capped: their code is
+    not kept, so making one again means a full compile.
+    (d) Compile texts under bounds: a draw compile job holds the
+    `ShaderText` and reads its text when a worker takes it, so queued
+    draw text is under `ANACONDA_DRAW_TEXT_MIB` and one dropped meanwhile
+    is lowered again on the worker, counted `DrawTextRebuilt` or
+    `DrawTextLost` in the run the text was made in. A text not held when
+    its job is queued is not lowered on the replay thread only to rank
+    it: it ranks by its length, as an FXC entry. A queued draw job holds
+    no text, so `host text queued` counts only jobs that hold theirs. A
+    new compute program is not taken from the api side while the compute
+    text compiling is over `ANACONDA_COMPILE_TEXT_MIB`
+    (`Kind::Performance`, 256, above the last run's peak): its dispatch
+    is refused as compiling, as one compiling is, until texts go, counted
+    `Hatch::ComputeCompileDeferred`; a program marked urgent for a mesh
+    draw is always taken. Each execute a bounded sweep takes the answers
+    of a few compute jobs that are over, so a program compiled and never
+    dispatched again lets go of its text.
+    (e) Defaults lowered: `ANACONDA_DRAW_TEXT_MIB` 512 to 192,
+    `ANACONDA_COMPUTE_ENTRIES_MIB` 256 to 96. Every setting draws the
+    same frames; lower bounds cost more lowering, made-again pipelines
+    and read-backs, which the lines count.
+    Not in this stage: the stop names a description copies from its
+    halves are still copied (sharing them changes the facts type the
+    resolver reads), the title's pipeline records are not freed or their
+    releases counted (a bind dereferences the title's pointer with no
+    registry check), and the 67.8 shed does not drop compiled code.
+    (f) Hatches: the six hatches above are kept as running totals on the
+    replay side, which reaches no tally, and the host adds their growth
+    to the run's tally each time it reads the host's counts (each memory
+    line, the RAM cap's stop, the time limit and the run's end).
+    Proof: compiled for Linux and for a Windows target; the pipeline cap's
+    choice, the code store with its spill file, the compute text sweep,
+    the counters line, the memory line's holders and the hatch totals
+    unit tested headless.
+    Not run on Windows, on hardware or in the game: the real pipeline
+    count, remake rate and time at 8192, spilled bytes and the heap's fall
+    are not measured.
+    (67.10) The pool keyed by chunk, `ANACONDA_POOL_VRAM`
+    (`Kind::Performance`, default off; default on in step 67.13 once a PC
+    run passes the gate of 67.12; the per-view path for pool views is
+    deleted in design step 9): the plumbing for keeping the queue's page
+    pool in card memory by chunk, with no change to what the GPU sees
+    (design §2.1). The owner skipped the 67.9 measuring run, so this
+    stage counts what that run would have sized. `GpuMemory` gains
+    `pool_section`, `pool_view` and `pool_written`, each with a default
+    that is the path before it, so `crates/api` reads no switch:
+    `physical::allocate` tells each section, `view_run` every view (CPU
+    slots too, with its first pool page and whether its host protection
+    is read-write) through `xmem::track_view`, and `write_pages` each
+    piece it wrote, by page. `anaconda_memory::pool` is the pure half: a
+    page names a page of one section, a section's pages group into 2 MiB
+    chunks (`CHUNK_PAGES` 32, a guess the counts check; a section's last
+    chunk may be short), and a view is keyed by the chunks it covers and
+    its offset in the first. With the switch on, `TitleHeaps` keeps the
+    sections, keys each GPU-visible view's region, and at the first
+    GPU use of each region (and its first write) adds its chunks to the
+    used (and written) set; every view still opens its own heap over
+    system RAM. `Opened` became a struct with the buffer byte that holds
+    the region's base (`at`, 0 for every buffer made today), so a buffer
+    that holds a whole chunk can answer for each alias in 67.11; a
+    dispatch refuses a region that starts inside its buffer. The
+    `[measure] sections` line ends, while on, with `pool views keyed K
+    (across a chunk C, of no section N), pool chunks GPU-used U of B
+    bytes, GPU-written W of X bytes by V views`: `B` is the card memory
+    chunk twins of every used chunk would take, `C` and `W` what 67.11
+    must keep in RAM. One `[graphics]` line at start says whether the
+    device makes the GPU upload heaps the later stages need (the homes'
+    probe, run once for both). Nothing is skipped, so no hatch; tile
+    mappings are not touched.
+    Proof: compiled for Linux and for a Windows target; the chunk
+    arithmetic (a page's section and chunk, a short last chunk, a view
+    inside one chunk and across two, a view of no one section, `u64`
+    bounds), the counts (three aliases of one page give one chunk, a
+    view counted once and its write once), the view's fields, the
+    no-GPU count and the line unit tested headless. The Windows test of
+    the calls from `allocate`, `map`, `map_pages`, `unmap_span` and
+    `write_pages` and the WARP test (two aliases of one page open two
+    heaps and count one chunk) are compiled only. Not run on Windows, on
+    hardware or in the game; nothing measured.
+    (67.11) The pool's chunk twin in card memory, under the same switch
+    (design §2.2, §2.5). Where the device makes GPU upload heaps, heaps
+    open at first use and the fault handler installs, a chunk the GPU
+    reads gets a twin in a GPU upload heap, judged against the card's
+    budget and `ANACONDA_VRAM_MIB` with the VRAM twins and the upload
+    homes under one making lock. Every alias of the chunk binds the twin
+    at its offset (`Opened::at`), so no heap opens over any of them and
+    the driver makes none of their pages resident. A page is fed at the
+    GPU's first use of it, copied from a read-only host view of the
+    section (address space only: the section's own pages, never a
+    second RAM copy) after it is made read-only in every writable
+    alias. `anaconda_watch::guard` registers one vectored handler, first,
+    at the first twin; a CPU write to a fed page faults once, the pool's
+    pure watch (`anaconda_memory::pool::Watch`) marks it dirty and the
+    handler makes that alias's page writable again. A copy job on the
+    submitter thread, before each execute's lists, copies the dirty
+    pages in and protects them again. A kernel file read pins its span
+    writable from before the OS call until the reads in flight no longer
+    hold it (`PendingReads::in_flight`); the host's own writes fault and
+    are caught; a view unmapped leaves the watch first. A chunk keeps the
+    per-view path for the run, every alias writable before any heap
+    opens, counted: GPU-written (`TwinGpuWritten`), a GPU-used view
+    across two chunks (`PoolChunkCrossed`), over the budget or the cap,
+    or refused (`TwinSpilled`), a protection refused
+    (`PoolProtectRefused`), dirty in 16 of the last 64 jobs
+    (`PoolTwinHot`), or
+    the copy job not sent (`TwinCopyFailed`). A GPU-visible view of no
+    known section is counted `PoolChunkNoSection`. The whole path is off
+    for the run, counted, with no upload heaps, heaps opened at commit or
+    no handler (`PoolVramUnavailable`), more reads in flight than tracked
+    (`TwinUnseenReads`), or a served `ReadFile` refused with
+    `ERROR_NOACCESS` (`PoolReadRefused`). The memory line gains `pool in
+    VRAM` (chunk twins and their card bytes, also in `game memory in
+    VRAM`), and the sections line the twins, the bytes fed and copied,
+    the jobs, the write faults and the chunks kept by reason. RAM falls
+    only where an alias's heap is no longer opened; the trim that gives
+    fed pages back is stage 67.12. Tile mappings are not touched.
+    Proof: compiled for Linux and for a Windows target; the watch (feeds,
+    faults in writable, read-only and no aliases, an unfed page, the
+    clean, a new and a removed alias, pins and their replacement, hot,
+    leave, host writes), the reads in flight, the page bits and runs,
+    the kept counts and the hatch table unit tested headless, and each
+    guard of the watch removed once and its test seen failing. The
+    Windows tests of the protection and the handler (a section view
+    read-only and back, a write faulting once and landing while the
+    other view stays writable, a buffered `ReadFile` into a protected
+    page refused with `ERROR_NOACCESS` and no handler call), of a read
+    refused told to the GPU, and the WARP test (two aliases share one
+    twin, a CPU write through either lands, a GPU write keeps the chunk
+    in RAM; `skipped:` with no upload heaps) are compiled only. Not run
+    on Windows, on hardware or in the game; nothing measured.
+    (67.12) The RAM under quiet twinned pages given back, under the same
+    switch (design §2.5). `anaconda_watch::guard` now holds the
+    working-set trim (`VirtualUnlock`, contents kept) and query, moved
+    from the 67.9 census, which calls them. The pool's watch keeps, per
+    fed page of a twinned chunk, whether the trim took it out, how many
+    samples in a row found it clean (a dirty mark, a clean or a pin
+    starts again) and how many times it came back. A `pool-trim` thread
+    owned by `TitleHeaps`, woken every 64 copy jobs and joined on drop,
+    samples the watch: a page clean for 8 samples is trimmed in every
+    alias, read-only ones too, and in the chunk's host view; a page out
+    that is present again counts as come back, and at its second return
+    it is kept in the working set for the run (all three numbers are
+    `shortcut:` guesses). Each chunk is trimmed under the watch's lock,
+    so it cannot leave, and no heap can open over its aliases, while its
+    pages are trimmed; a write meanwhile waits in the handler. Nothing
+    is discarded: a trimmed page comes back by a fault with its bytes. A
+    refused trim or query leaves its pages counted as not trimmed
+    (`PoolTrimRefused`, also when the thread does not start); a trim
+    that unlocked locked pages stops trimming for the run with one loud
+    line (`PoolTrimUnlocked`). The census samples nothing while the
+    switch is on, counted `PoolCensusSkipped`, and its deletion moves to
+    step 67.13 (an open decision of the owner's). The memory line gains
+    `pool trimmed from RAM` (the pool pages out of the working set at the
+    last sample, each once however many views alias it; not ranked as
+    RAM held, and stale by at most one sample after a chunk leaves), and
+    the sections line ends with the same bytes, the pages that came back
+    and those kept, and the trims refused and stopped. Together with
+    67.10 and 67.11 the memory line reads, while the switch is on: `game
+    memory in VRAM` (twins, homes and chunk twins), `pool in VRAM` (chunk
+    twins and their card bytes) and `pool trimmed from RAM`; the sections
+    line the keys, the used and written chunks, the twins, feeds, copies,
+    jobs, faults, chunks kept by reason, and the trim's counts.
+    Proof: compiled for Linux and for a Windows target; the trim policy
+    (listed after its quiet samples and not before, a dirty mark, a
+    clean or a pin starting the count again, out pages listed to check
+    and not to trim, a page that came back its most never listed again,
+    a chunk that left dropped, a page dirtied after the sample not
+    trimmed, runs over every alias and the host view), the counts, the
+    hatch table, the census's refusal and both lines unit tested
+    headless, and each guard of the policy removed once and its test
+    seen failing. The Windows tests of the trim and the query (two views
+    of one page trimmed together keep their bytes, a read brings a page
+    back, a locked page answers unlocked) and the WARP test (a quiet
+    twinned page trimmed through both aliases keeps its bytes and its
+    twin, is counted back after a read, and a write after the trim
+    faults once and lands; `skipped:` with no upload heaps) are compiled
+    only. Not run on Windows, on hardware or in the game; nothing
+    measured.
+    (67.11 and 67.12, after review) A twin's copy lock is held from the
+    take of its pages to the end of their copy, by the feed and the job,
+    so an older copy never lands over a newer one. A fault the watch
+    does not answer whose page is writable now (its alias freed, or the
+    watch given back, while it waited) is made again
+    (`guard::writable_now`). A GPU-visible pool view is keyed under the
+    same hold as its commit, and a commit refused drops its key. A twin
+    the watch does not know turns the path off (`PoolVramUnavailable`)
+    rather than bind unfed. A use of pages the route knows fed takes no
+    watch lock. The job runs at every execute with lists, twins or not,
+    so pins never outgrow one execute's reads; once read tracking stops
+    it copies every twin whole. A value write leaves every chunk it
+    lands in. A new alias of a fed clean page is protected at its map
+    rather than marked dirty. A read also pins its `OVERLAPPED`. Hot is
+    16 dirty jobs of the last 64, not 8 in a row. A trim sample lists
+    about 64 MiB at most, and a refused trim waits its quiet samples
+    again. Known risk, not fixed: a title thread suspended inside the
+    handler holds the watch's lock (no spin, rule 22).
+    (67.14) Card memory the CPU writes without GPU upload heaps, a
+    follow-up to 67.6 and 67.11, `ANACONDA_NVAPI_CPU_VIDMEM`
+    (`Kind::Compare`, default on; only the switch, the comparison path, is
+    deleted in design step 9, the vendor path stays). Where the
+    title's device makes no GPU upload heaps, the vendor's driver library
+    (`nvapi64.dll` from the system folder, loaded at run time, release 465
+    on; ids and layouts from its MIT headers) makes upload-type heaps
+    asked to lie in CPU-visible video memory (`NvAPI_D3D12_CreateHeap2`
+    with the CPU-visible flag) and reports its free and total bytes
+    (`NvAPI_D3D12_QueryCpuVisibleVidmem`). The choice is made once by the
+    host (`CardMemory`: GPU upload heaps, the vendor's memory, or none and
+    why) and said in one `[graphics] card memory the CPU writes` line; one
+    function makes every such heap (`TitleMemory::upload`), so homes and
+    pool chunk twins both follow it. A buffer in an upload-type heap is
+    placed in `GENERIC_READ` without unordered access: the GPU reads it
+    and never writes it. Pool twins lose nothing (a GPU write already
+    takes a chunk off its twin); a dispatch into a home is refused through
+    the existing unordered-access refusal, said once per program, and the
+    run counts `Hatch::CardMemoryReadOnly` once, only once the homes' probe
+    passed. Each heap must also fit
+    the vendor's free bytes less the twins' 1 GiB reserve, asked under the
+    making lock before the heap is made, else it is spilled as before. The
+    homes' probe on this path skips the GPU's write of P2 and P3 and adds
+    P6: a 16 MiB heap must take at least half its size of the driver's
+    free bytes, the OS's local and non-local usage change printed beside.
+    As P6 proves one heap only (the flag is a hint), the run's end adds a
+    `[measure] vendor video memory` line: free bytes at start and at the
+    end beside the bytes homes and chunk twins hold, flagged when free
+    fell by under half of them. The library is asked only for an adapter
+    of that vendor's PCI id (`DXGI_ADAPTER_DESC1::VendorId`); no library,
+    an older driver, an adapter of another vendor, or free bytes under
+    the reserve and one 64 KiB home (a small BAR) leaves no card memory
+    the CPU writes, counted as before
+    (`UploadHomeNotAvailable`, `PoolVramUnavailable`). The tile probe of
+    67.3 keeps true GPU upload heaps only. Compiled and unit tested (the
+    Windows code compile-checked only); not run on a PC, not seen by a
+    person. Risks for the PC run: frames differ if the title's dispatches
+    write homes; the driver may not zero, align or commit the heap as P1,
+    P5 and P6 expect.
+    (67.15) Pool chunk twins in plain VRAM, filled by GPU copies, a
+    follow-up to 67.10 to 67.12 and 67.14, `ANACONDA_POOL_TWIN_COPY`
+    (`Kind::Compare`, default on; only the switch, the comparison path,
+    is deleted in design step 9). Where the pool is on and the device
+    has no card memory the CPU writes, a chunk twin is an ordinary
+    default-heap buffer, as the region twins' are, judged against the
+    card's budget and `ANACONDA_VRAM_MIB` as before. Its pages are filled
+    from a 32 MiB upload buffer used as a ring (`UploadRing`): on the
+    direct queue's submitter thread, in queue work, the CPU copies the
+    pages a feed or a job took from the chunk's read-only host view into
+    a piece of the ring and records a `CopyBufferRegion` into the twin
+    (one copy-list path, `twins::CopyList`, shared with the region
+    twins). The source is not a heap opened over the pool's pages,
+    although the OS takes such a heap over a section view (the per-view
+    heaps of `title_memory.rs` are made so): that an opened heap keeps
+    all of its memory resident and locked by the driver, which would stop
+    the trim of 67.12 from giving any RAM back, is an unverified
+    assumption, not measured; the trim's `PoolTrimUnlocked` count of a
+    run with opened heaps is what would show it. The CPU reads
+    only the pages taken, resident since they were just written. A feed
+    sends its copy ahead of every list that binds the twin; the job
+    copies every twin's dirty pages and sends one list. The copier
+    signals a fence of its own after each list, and reuses a piece of
+    the ring, a list, a twin or a host view only once the GPU passed it;
+    a list still in flight is never waited on, a new one is made, and
+    the ring bounds how many are in flight. A full ring waits on that
+    fence, never a spin, counted on the sections line as staging waits
+    with their time (a correct wait, not a hatch); so the submitter
+    thread can now block on a GPU fence, which the queue module's doc
+    shows ends. The staging ring is in no budget: neither
+    `ANACONDA_VRAM_MIB` nor the adapter's budget counts its 32 MiB. A
+    page taken waits in the watch for its copy to read it
+    and is never trimmed meanwhile (`Watch::copy_queued`,
+    `Watch::copied`). A copy that cannot be sent makes the chunk leave
+    (`TwinCopyFailed`); one that fails on the queue ends the replay, as
+    for region twins. With no replayer, or the staging ring refused, the
+    path is off for the run (`PoolVramUnavailable`); with the switch 0,
+    as before. The start line says which path runs. The watch, faults,
+    jobs, hot rule, pins and trim are unchanged, and the path with card
+    memory the CPU writes stays as it is. Proof: compiled for Linux and
+    for a Windows target; the watch's copy guard (a page waiting for its
+    copy never listed to trim, then its quiet samples again; a copy of a
+    chunk that left changes nothing; the guard removed once and its test
+    seen failing), the counts, the switch and the start line unit tested
+    headless. The WARP tests (forced onto this path whatever the device
+    offers: a twin holds every page and
+    each CPU write after an execute, read back as the GPU reads it; a
+    feed larger than a one-page staging ring waits and lands; a job
+    copying more than the ring holds across two twins lands; a twin
+    over the cap keeps the per-view heap; the path needs the replayer;
+    and the 67.11 and 67.12 tests, no longer skipped; one more runs the
+    mapped path where the device has card memory the CPU writes) are
+    compiled only.
+    Not run on Windows, on hardware or in the game; nothing measured. To
+    measure on a PC with no card memory the CPU writes:
+    `ANACONDA_POOL_VRAM=1` with `ANACONDA_POOL_TWIN_COPY=0` against `1`,
+    comparing the memory line, available RAM and the sections line;
+    frames must match.
+    (67.16) Pool pages with no twin trimmed by age, a follow-up to 67.12
+    and 67.15, `ANACONDA_POOL_AGE_TRIM` (`Kind::Compare`, default on;
+    only the switch, the comparison path, is deleted in design step 9;
+    it acts only while `ANACONDA_POOL_VRAM` runs the pool's watch). The
+    67.12 trim sampled twinned chunks only, so pool pages the CPU touched
+    and the GPU never uses, most of a run's shared resident memory on a
+    PC with no card memory the CPU writes, stayed in RAM. Such a page
+    cannot move to card memory there (the CPU writes it); it can leave
+    the working set for the page file, contents kept. The watch now
+    keeps every chunk with an alias, no twin and no heap opened over any
+    alias (`Watch::trim_by_age`). Its pages are not protected, so they
+    are judged by age, not use: a page present for `COLD_SAMPLES` samples
+    is trimmed with `VirtualUnlock` in every alias, and one that comes
+    back starts again; at `RETURNS_MOST` returns it is kept, and a kept
+    page (twinned ones too) has one return fewer after
+    `RETURNS_DECAY_SAMPLES` quiet samples, so a page the title stopped
+    using is tried again. A host write makes a page young again, also
+    between a sample's listing and the page's trim (a page with no twin is
+    trimmed only while still cold); pinned pages (reads in flight) are
+    never listed. A heap about to open over a
+    pool view tells the watch first, under its lock with `held` let go
+    (`Watch::heap_opening` in `SharedHeld::opened_at`), so no trim runs on
+    pages a heap keeps resident, and forgets their out pages; a close, a
+    failed open or a panicked one (`HeapOpening`'s drop) gives the chunk
+    back to the trim, an alias freed with a heap still counted takes it
+    along, and an alias mapped again at an address with a heap counted
+    keeps it. A heap opened over a pool view the watch was never told of
+    cannot be kept out of the trim; it is counted on the sections line
+    (finding its chunks by its pages is left until a run counts one). A chunk that gets a twin keeps its out pages and returns, so
+    the feed's read of them counts as a return; one that leaves the twin
+    path is trimmed by age again. The trim thread now also wakes after
+    `TRIM_PERIOD` (1 s) with no copy job (a timed condition-variable
+    wait, not a spin): before, the copy job returned before waking it
+    while no chunk had a twin, so a run with no twins sampled only once
+    twins appeared. A sample lists at most `TRIM_MOST_PAGES` (2048 pages,
+    128 MiB) to trim, about three times the fastest measured pool growth,
+    and at most `CHECK_MOST_PAGES` (as many) out pages to check, the next
+    sample checking on from where one stopped; it walks the watch in
+    batches of `SAMPLE_BATCH_CHUNKS` chunks, and trims or checks a
+    chunk's pages at most `HOLD_MOST_SPANS` (32) OS calls per hold, or one
+    page's views, letting the lock go between batches and pieces; the
+    sections line names the longest hold and the longest total of one
+    sample's holds. With the switch at 0 the trim is as before: the
+    thread wakes on jobs only, at most `TRIM_MOST_PAGES_TWINS_ONLY` (1024
+    pages) a sample, every out page checked, kept pages kept for the run;
+    only the lock's holds are cut finer (the same pages trimmed) and the
+    new counts printed, so 0 against 1 compares the age trim alone. No
+    work is skipped, so no hatch; the 67.12 hatches count a refused or
+    unlocking trim. New on the measure lines, also in the report of a
+    RAM-cap stop: the sections line's age trim (chunks, pages out,
+    trimmed, came back, kept, chunks under opened heaps, trim samples,
+    longest hold, longest sample's holds, views told to the watch, heaps
+    opened over views never told), the title's page views mapped (the
+    memory line's own count, not a second walk of the physical table) and
+    those the watch was never told of (their pages stay resident through
+    them whatever the trim does), the process's hard faults (read by the
+    trim thread at each sample, never on a title thread, as the read walks
+    the system's process list) and the system's available RAM; the
+    counters line's dispatch writes in all buffers, pool and twinned ones
+    included (named bytes in views by made dispatches, unnamed writers
+    and the buffers their tables showed, partial writers and their
+    buffers, and dispatches taken to write nothing, each apart; split by
+    host region not yet done, left to step 67.17 if it needs it); and one
+    `[graphics] title heap opened` line per heap opened over a region
+    that is no pool view, with private resident memory before and after
+    (whether the host or the title placed it, and whether it is
+    write-combined, are not on it yet: deferred to step 67.17). Success is judged by shared
+    resident and available RAM, not by pages out. Proof: compiled for
+    Linux and for a Windows target; the watch's age trim unit tested
+    headless (a page trimmed with no twin anywhere; its returns, keep and
+    decay; a host write; an opened heap, its close, a freed alias with a
+    heap counted; pins; a twin made and left; the last alias gone; the
+    shared bound; a batch's bound; a hold's span bound; the check bound
+    and its rotation; a host write after the listing; the switch at 0
+    keeping kept pages and the old bound; a heap kept over a re-added
+    alias; a heap over an untold view counted), each guard (heap
+    exclusion, pin exclusion, batch bound, decay, hold bound, check bound
+    and rotation, the cold recheck, the re-added heap, the untold count)
+    removed once and its test seen failing; the counts, lines,
+    hard-fault reader and switch unit tested. The WARP tests (a page with
+    no twin trimmed and read back; the switch at 0; a view under an
+    opened heap never trimmed; a failed open gives the view back) and the
+    Windows unit tests (the timed and untimed wakes; a panicked or failed
+    heap open gives the view back to the age trim) are compiled only. A
+    WARP test of the views never told is not written: that count needs
+    the physical table of the API crate, which the GPU crate's tests do
+    not reach. Not run
+    on Windows, on hardware or in the game; nothing measured. To measure
+    on a PC with no card memory the CPU writes: `ANACONDA_POOL_VRAM=1`
+    with `ANACONDA_POOL_AGE_TRIM=0` against `1`, same scene and length,
+    comparing shared resident, available RAM, hard faults and frame
+    times; frames must match.

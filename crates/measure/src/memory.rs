@@ -159,6 +159,107 @@ pub struct ResidentSplit {
     pub shared_commit: u64,
 }
 
+impl ResidentSplit {
+    /// Bytes committed, private and shared together: what the system's
+    /// commit limit is charged for this process, the page pool's section
+    /// with it, and what `ANACONDA_RAM_MIB` caps (§12.4 step 67.8).
+    pub fn commit(&self) -> u64 {
+        self.private_commit.saturating_add(self.shared_commit)
+    }
+
+    /// Bytes in RAM now: the private working set and the shared one,
+    /// the shared part held to its commit, as each alias of a page-pool
+    /// page counts once in the working set however many views map it.
+    /// What `ANACONDA_RAM_MIB` caps (§12.4 step 67.8): commit is charged
+    /// when the title reserves its memory at start, before it is used.
+    pub fn resident(&self) -> u64 {
+        self.private_resident
+            .saturating_add(self.shared_resident.min(self.shared_commit))
+    }
+}
+
+/// What a check of the host's commit against its cap calls for
+/// (`ANACONDA_RAM_MIB`, docs/shader-draw-form.md §12.4 step 67.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapStep {
+    /// At or under the cap, or no cap.
+    Under,
+    /// At or under the cap but within an eighth of it after a shed: the
+    /// shed stays the last, so the next overrun ends the run rather than
+    /// shedding again, and a commit that hovers at the cap cannot shed
+    /// without end.
+    Near,
+    /// Over it: drop what can be made again.
+    Shed,
+    /// Still over it at the check after a shed: end the run.
+    Stop,
+}
+
+/// The step for `commit` bytes against a cap of `cap` bytes (0: none),
+/// `shed_last` when the last shed has not yet been followed by a commit
+/// an eighth under the cap.
+pub fn cap_step(cap: u64, commit: u64, shed_last: bool) -> CapStep {
+    if cap == 0 {
+        CapStep::Under
+    } else if commit <= cap {
+        if shed_last && commit > cap - cap / 8 {
+            CapStep::Near
+        } else {
+            CapStep::Under
+        }
+    } else if shed_last {
+        CapStep::Stop
+    } else {
+        CapStep::Shed
+    }
+}
+
+/// The `n` holders of `holders` that keep the most bytes, largest first,
+/// ties in the order given; counts, and holders behind a lock, left out.
+pub fn biggest(holders: &[(&'static str, Holder)], n: usize) -> Vec<(&'static str, u64)> {
+    let mut sized: Vec<(&'static str, u64)> = holders
+        .iter()
+        .filter_map(|&(name, holder)| match holder {
+            Holder::Bytes(bytes)
+            | Holder::Objects { bytes, .. }
+            | Holder::Views { covered: bytes, .. } => Some((name, bytes)),
+            Holder::Count(_) | Holder::Busy => None,
+        })
+        .collect();
+    sized.sort_by_key(|&(_, bytes)| std::cmp::Reverse(bytes));
+    sized.truncate(n);
+    sized
+}
+
+/// Why a run over its RAM cap of `cap` bytes was stopped: its commit from
+/// `split`, the Rust heap's `heap` bytes and its `biggest` holders.
+pub fn cap_stop_text(
+    cap: u64,
+    split: ResidentSplit,
+    heap: u64,
+    biggest: &[(&'static str, u64)],
+) -> String {
+    let resident = split.resident();
+    let holders = biggest
+        .iter()
+        .map(|(name, bytes)| format!("{name} {}", size_text(*bytes)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "host resident memory {resident} bytes ({}) is over the cap {cap} bytes ({} MiB, \
+         ANACONDA_RAM_MIB) after dropping what can be made again: private resident {}, \
+         shared resident {}, private commit {}, shared commit {}, Rust heap {}; \
+         biggest holders: {holders}",
+        size_text(resident),
+        cap / BYTES_PER_MIB,
+        size_text(split.private_resident),
+        size_text(split.shared_resident),
+        size_text(split.private_commit),
+        size_text(split.shared_commit),
+        size_text(heap),
+    )
+}
+
 /// This process's [`ResidentSplit`], when the system says: Windows 10 22H2
 /// with the September 2023 update or later.
 #[cfg(windows)]
@@ -177,6 +278,101 @@ pub fn host_resident_split() -> Option<ResidentSplit> {
 /// Not read off Windows.
 #[cfg(not(windows))]
 pub fn host_resident_split() -> Option<ResidentSplit> {
+    None
+}
+
+/// The page faults of this process so far that read from disk (hard
+/// faults), when the system says: what a trimmed page costs once the OS
+/// wrote it to the page file, where a soft fault costs no disk (step
+/// 67.16). Read from the system's process list, as no per-process call
+/// names them.
+#[cfg(windows)]
+pub fn host_hard_faults() -> Option<u64> {
+    /// `SystemProcessInformation`.
+    const PROCESS_LIST: u32 = 5;
+    /// `STATUS_INFO_LENGTH_MISMATCH`: the list outgrew the buffer.
+    const TOO_SMALL: i32 = 0xC000_0004_u32 as i32;
+    /// Tries at a list that grows between the size asked and the read.
+    const TRIES: usize = 4;
+    /// The first buffer, in `u64`s (256 KiB): a few hundred processes.
+    const FIRST_WORDS: usize = 32 << 10;
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQuerySystemInformation(class: u32, info: *mut u8, len: u32, got: *mut u32) -> i32;
+    }
+    extern "system" {
+        fn GetCurrentProcessId() -> u32;
+    }
+    // u64 words, so every entry (8-byte aligned by the OS) is aligned.
+    let mut buffer = vec![0u64; FIRST_WORDS];
+    for _ in 0..TRIES {
+        let bytes = buffer.len() * std::mem::size_of::<u64>();
+        let mut got = 0u32;
+        // SAFETY: a query into a buffer of `bytes` bytes.
+        let status = unsafe {
+            NtQuerySystemInformation(
+                PROCESS_LIST,
+                buffer.as_mut_ptr().cast(),
+                u32::try_from(bytes).ok()?,
+                &mut got,
+            )
+        };
+        if status == TOO_SMALL {
+            // Room for the list and for processes started meanwhile.
+            buffer = vec![0u64; (got as usize * 2).div_ceil(std::mem::size_of::<u64>())];
+            continue;
+        }
+        if status < 0 {
+            return None;
+        }
+        let list = &as_bytes(&buffer)[..(got as usize).min(bytes)];
+        // SAFETY: a plain query.
+        let me = unsafe { GetCurrentProcessId() };
+        return hard_faults_in(list, u64::from(me));
+    }
+    None
+}
+
+/// The hard faults of process `me` in `list`, the system's process list
+/// as 64-bit Windows lays it out (`SYSTEM_PROCESS_INFORMATION` entries,
+/// each naming the byte offset of the next); `None` when `me` is not in it
+/// or an entry runs past the list.
+#[cfg(any(windows, test))]
+fn hard_faults_in(list: &[u8], me: u64) -> Option<u64> {
+    /// Fields of an entry, by byte.
+    const NEXT_AT: usize = 0x00;
+    const HARD_FAULTS_AT: usize = 0x10;
+    const PROCESS_ID_AT: usize = 0x50;
+    const ID_BYTES: usize = 8;
+    const COUNT_BYTES: usize = 4;
+    let read = |at: usize, len: usize| -> Option<u64> {
+        let field = list.get(at..at.checked_add(len)?)?;
+        let mut word = [0u8; 8];
+        word[..len].copy_from_slice(field);
+        Some(u64::from_le_bytes(word))
+    };
+    let mut at = 0usize;
+    loop {
+        if read(at + PROCESS_ID_AT, ID_BYTES)? == me {
+            return read(at + HARD_FAULTS_AT, COUNT_BYTES);
+        }
+        match read(at + NEXT_AT, COUNT_BYTES)? {
+            0 => return None,
+            next => at = at.checked_add(next as usize)?,
+        }
+    }
+}
+
+/// The bytes of `words`.
+#[cfg(windows)]
+fn as_bytes(words: &[u64]) -> &[u8] {
+    // SAFETY: any u64 is eight valid bytes; the slice is borrowed as long.
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), std::mem::size_of_val(words)) }
+}
+
+/// Not read off Windows.
+#[cfg(not(windows))]
+pub fn host_hard_faults() -> Option<u64> {
     None
 }
 
@@ -225,13 +421,9 @@ impl LiveBytes {
     }
 }
 
-/// Views the host mapped of the title's physical-page sections into its
-/// ranges (`XMemMapPhysicalPages`). A global, as the title's calls carry
-/// no host state (coding rule 16), as the section counts do.
-pub static TITLE_PAGE_VIEWS: LiveBytes = LiveBytes::new();
-
 /// Heaps the host GPU opened over title commits
-/// (`OpenExistingHeapFromAddress`), global for the same reason.
+/// (`OpenExistingHeapFromAddress`). A global, as the title's calls carry
+/// no host state (coding rule 16), as the section counts do.
 pub static TITLE_HEAPS_OPENED: LiveBytes = LiveBytes::new();
 
 /// `bytes` in KiB below 1 MiB and in MiB to a tenth above, so a small heap
@@ -251,6 +443,14 @@ pub enum Holder {
     Bytes(u64),
     /// Objects kept: how many, and their bytes.
     Objects { count: u64, bytes: u64 },
+    /// Views of pages: how many, the bytes of the distinct pages they
+    /// cover (an aliased page once) and the bytes they map (an aliased
+    /// page once per view).
+    Views {
+        count: u64,
+        covered: u64,
+        mapped: u64,
+    },
     /// A count of events, such as texts dropped for a bound.
     Count(u64),
     /// Behind a lock another thread held: the line never waits for one.
@@ -292,6 +492,16 @@ impl fmt::Display for MemoryLine {
                 Holder::Objects { count, bytes } => {
                     write!(f, ", {name} {count} kept in {}", size_text(*bytes))?
                 }
+                Holder::Views {
+                    count,
+                    covered,
+                    mapped,
+                } => write!(
+                    f,
+                    ", {name} {count} over {} of pages ({} mapped)",
+                    size_text(*covered),
+                    size_text(*mapped)
+                )?,
                 Holder::Count(count) => write!(f, ", {name} {count}")?,
                 Holder::Busy => write!(f, ", {name} busy")?,
             }
@@ -344,6 +554,35 @@ pub fn due(frame: u64, every: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A synthetic process list of entries `(id, hard faults)`, each 0x100
+    /// bytes, as 64-bit Windows lays one out.
+    fn process_list(entries: &[(u64, u32)]) -> Vec<u8> {
+        const ENTRY: usize = 0x100;
+        let mut list = vec![0u8; ENTRY * entries.len()];
+        for (n, &(id, faults)) in entries.iter().enumerate() {
+            let at = n * ENTRY;
+            let next = if n + 1 < entries.len() {
+                ENTRY as u32
+            } else {
+                0
+            };
+            list[at..at + 4].copy_from_slice(&next.to_le_bytes());
+            list[at + 0x10..at + 0x14].copy_from_slice(&faults.to_le_bytes());
+            list[at + 0x50..at + 0x58].copy_from_slice(&id.to_le_bytes());
+        }
+        list
+    }
+
+    #[test]
+    fn hard_faults_are_read_from_this_process_entry_only() {
+        let list = process_list(&[(4, 1), (77, 9), (5, 3)]);
+        assert_eq!(hard_faults_in(&list, 77), Some(9));
+        assert_eq!(hard_faults_in(&list, 5), Some(3), "the last entry");
+        assert_eq!(hard_faults_in(&list, 6), None, "not listed");
+        assert_eq!(hard_faults_in(&list[..0x120], 77), None, "cut short");
+        assert_eq!(hard_faults_in(&[], 77), None);
+    }
 
     // The unit test binary counts too, so `rust_heap` can be tested here.
     #[global_allocator]
@@ -487,6 +726,84 @@ mod tests {
     }
 
     #[test]
+    fn the_cap_sheds_once_over_then_stops_and_never_acts_at_zero() {
+        const CAP: u64 = 100;
+        assert_eq!(cap_step(0, u64::MAX, true), CapStep::Under);
+        assert_eq!(cap_step(CAP, CAP, false), CapStep::Under);
+        assert_eq!(cap_step(CAP, CAP + 1, false), CapStep::Shed);
+        assert_eq!(cap_step(CAP, CAP + 1, true), CapStep::Stop);
+        // After a shed, the cap re-arms only an eighth under it.
+        assert_eq!(cap_step(CAP, CAP, true), CapStep::Near);
+        assert_eq!(cap_step(CAP, CAP - CAP / 8 + 1, true), CapStep::Near);
+        assert_eq!(cap_step(CAP, CAP - CAP / 8, true), CapStep::Under);
+        let split = ResidentSplit {
+            private_commit: u64::MAX,
+            shared_commit: 1,
+            ..ResidentSplit::default()
+        };
+        assert_eq!(split.commit(), u64::MAX, "saturated");
+    }
+
+    #[test]
+    fn resident_holds_the_shared_part_to_its_commit() {
+        let split = ResidentSplit {
+            private_resident: 3,
+            shared_resident: 10,
+            private_commit: 100,
+            shared_commit: 4,
+        };
+        // Aliased views count a shared page once per view: held to commit.
+        assert_eq!(split.resident(), 7);
+        let split = ResidentSplit {
+            shared_resident: 2,
+            ..split
+        };
+        assert_eq!(split.resident(), 5);
+        let split = ResidentSplit {
+            private_resident: u64::MAX,
+            ..split
+        };
+        assert_eq!(split.resident(), u64::MAX, "saturated");
+    }
+
+    #[test]
+    fn the_biggest_holders_come_largest_first_with_counts_left_out() {
+        let holders = [
+            ("a", Holder::Bytes(5)),
+            ("b", Holder::Count(1000)),
+            ("c", Holder::Objects { count: 2, bytes: 9 }),
+            ("d", Holder::Busy),
+            ("e", Holder::Bytes(5)),
+            ("f", Holder::Bytes(1)),
+        ];
+        assert_eq!(biggest(&holders, 3), [("c", 9), ("a", 5), ("e", 5)]);
+        assert!(biggest(&holders, 0).is_empty());
+    }
+
+    #[test]
+    fn the_stop_text_names_the_cap_the_bytes_and_the_holders() {
+        let split = ResidentSplit {
+            private_resident: 3 * BYTES_PER_MIB,
+            shared_resident: 2 * BYTES_PER_MIB,
+            private_commit: 5 * BYTES_PER_MIB,
+            shared_commit: BYTES_PER_MIB,
+        };
+        let text = cap_stop_text(
+            2 * BYTES_PER_MIB,
+            split,
+            BYTES_PER_MIB / 2,
+            &[("draw text", BYTES_PER_MIB)],
+        );
+        assert_eq!(
+            text,
+            "host resident memory 4194304 bytes (4.0 MiB) is over the cap 2097152 bytes \
+             (2 MiB, ANACONDA_RAM_MIB) after dropping what can be made again: private \
+             resident 3.0 MiB, shared resident 2.0 MiB, private commit 5.0 MiB, shared commit \
+             1.0 MiB, Rust heap 512 KiB; biggest holders: draw text 1.0 MiB"
+        );
+    }
+
+    #[test]
     fn live_bytes_count_blocks() {
         let live = LiveBytes::new();
         live.add(4096);
@@ -501,6 +818,25 @@ mod tests {
         );
         live.remove(8192);
         assert_eq!(live.holder(), Holder::Objects { count: 0, bytes: 0 });
+    }
+
+    #[test]
+    fn page_views_rank_by_the_pages_they_cover() {
+        let held = Holder::Views {
+            count: 3,
+            covered: 8192,
+            mapped: 16384,
+        };
+        let line = MemoryLine {
+            holders: vec![("v", held)],
+            ..MemoryLine::default()
+        };
+        assert!(
+            line.to_string()
+                .ends_with(", v 3 over 8 KiB of pages (16 KiB mapped)"),
+            "{line}"
+        );
+        assert_eq!(biggest(&[("v", held)], 1), [("v", 8192)]);
     }
 
     /// The split, where the system gives it, lies inside the working set.

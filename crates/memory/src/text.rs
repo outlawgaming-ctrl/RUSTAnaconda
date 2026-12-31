@@ -242,6 +242,16 @@ impl ShaderText {
         Some(made)
     }
 
+    /// The text if it is held now: `None` once released or while evicted,
+    /// as it is never made again here (step 67.13: a caller that only
+    /// reads its kind does not lower it again for that).
+    pub fn held(&self) -> Option<Arc<str>> {
+        match &*self.slot() {
+            Slot::Held(text) => Some(Arc::clone(text)),
+            Slot::Evicted | Slot::Released => None,
+        }
+    }
+
     /// Drops the text, its id and length kept, for good: it is not made
     /// again, so its rebuild and the code that holds go too. Uncounted from
     /// [`shader_text_bytes`] once, however often it is called.
@@ -255,15 +265,17 @@ impl ShaderText {
     }
 
     /// Drops a held text for the bound, to be made again when asked for.
-    fn evict(&self) {
+    fn evict(&self) -> usize {
         let mut slot = self.slot();
-        if matches!(*slot, Slot::Held(_)) {
-            let text = std::mem::replace(&mut *slot, Slot::Evicted);
-            drop(slot);
-            LIVE.fetch_sub(self.len, Ordering::Relaxed);
-            EVICTED.fetch_add(1, Ordering::Relaxed);
-            drop(text);
+        if !matches!(*slot, Slot::Held(_)) {
+            return 0;
         }
+        let text = std::mem::replace(&mut *slot, Slot::Evicted);
+        drop(slot);
+        LIVE.fetch_sub(self.len, Ordering::Relaxed);
+        EVICTED.fetch_add(1, Ordering::Relaxed);
+        drop(text);
+        self.len
     }
 
     /// Enters a rebuildable text as the newest in [`HELD`], then evicts
@@ -306,6 +318,17 @@ impl ShaderText {
     fn rebuild_lock(&self) -> MutexGuard<'_, Option<Rebuild>> {
         self.rebuild.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Drops every rebuildable text held, as the bound would, to be made again
+/// when asked for: what the RAM cap sheds (§12.4 step 67.8). Returns the
+/// bytes of text dropped.
+pub fn shed() -> usize {
+    let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    held.drain(..)
+        .filter_map(|text| text.upgrade())
+        .map(|text| text.evict())
+        .sum()
 }
 
 impl Drop for ShaderText {
@@ -429,7 +452,7 @@ mod tests {
 
     /// Whether `text` holds its text now, without making it again.
     fn held(text: &ShaderText) -> bool {
-        matches!(*text.slot(), Slot::Held(_))
+        text.held().is_some()
     }
 
     #[test]
@@ -494,6 +517,28 @@ mod tests {
         // No other test here keeps code, so the counts are exact.
         assert_eq!(after.code_bytes + LONG, before.code_bytes, "{after:?}");
         assert_eq!(after.code_kept + 1, before.code_kept);
+    }
+
+    #[test]
+    fn a_shed_drops_every_rebuildable_text_and_keeps_the_others() {
+        let _one = COUNTING.lock().unwrap_or_else(PoisonError::into_inner);
+        let made = Arc::new(AtomicU64::new(0));
+        let kept = ShaderText::new("s".repeat(LONG));
+        let a = rebuildable('p', usize::MAX, &made, Some("p".repeat(LONG)));
+        let b = rebuildable('q', usize::MAX, &made, Some("q".repeat(LONG)));
+        let failing = rebuildable('r', usize::MAX, &Arc::default(), None);
+        let before = text_counts();
+        assert!(shed() >= 3 * LONG);
+        assert!(!held(&a) && !held(&b) && !held(&failing) && held(&kept));
+        assert!(fell_by(before.live, 3 * LONG));
+        assert!(text_counts().evicted >= before.evicted + 3);
+        // A shed text whose rebuild fails is lost, and counted so.
+        assert!(failing.text().is_none());
+        assert!(text_counts().lost > before.lost);
+        // Asked for again, it is made again and held again.
+        assert_eq!(a.text().as_deref(), Some("p".repeat(LONG).as_str()));
+        assert!(held(&a) && made.load(Ordering::Relaxed) == 1);
+        assert!(text_counts().rebuilt > before.rebuilt);
     }
 
     #[test]

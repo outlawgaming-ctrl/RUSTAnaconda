@@ -44,6 +44,7 @@ pub use present::{MakePresenter, Presenter, SoftPresenter};
 pub use vblank::{Display, OpenVblank, Vblank, WaitVblank};
 pub use vsync::Vsync;
 pub use window::{spawn, Config};
+pub use xinput::Reader as PadReader;
 
 use anaconda_switch::Switches;
 

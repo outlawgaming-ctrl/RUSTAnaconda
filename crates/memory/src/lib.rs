@@ -18,13 +18,20 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, TryLockError};
 
+pub mod homes;
 pub mod list;
+pub mod pool;
+pub mod reads;
 pub mod sections;
 mod text;
 pub mod tiles;
+pub mod touch;
 pub mod twins;
 
-pub use text::{shader_text_bytes, text_counts, KeptCode, Rebuild, ShaderText, TextCounts, TextId};
+pub use text::{
+    shader_text_bytes, shed as shed_text, text_counts, KeptCode, Rebuild, ShaderText, TextCounts,
+    TextId,
+};
 
 /// A host GPU resource, by the number its owner gave it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -78,6 +85,33 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
     /// resource, mapped in the run's address map, or says why not.
     fn commit(&self, address: u64, len: u64) -> Result<(), String>;
 
+    /// The title allocated `section`, physical pages backed by one
+    /// page-file section (docs/shader-draw-form.md §12.4 step 67.10).
+    /// Nothing to do for a GPU that keys no pool.
+    fn pool_section(&self, section: pool::Section) {
+        let _ = section;
+    }
+
+    /// The host mapped `view` of the title's physical pages, whether the
+    /// GPU may use it or not, so a GPU that keys the pool by page sees
+    /// every alias (step 67.10). The default is the path before it: a
+    /// GPU-visible view is a [`commit`](GpuMemory::commit), and any other
+    /// is nothing to the GPU.
+    fn pool_view(&self, view: pool::PoolView) -> Result<(), String> {
+        if view.gpu_visible {
+            self.commit(view.at, view.len)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The host wrote `len` bytes at `offset` in pool page `page` with no
+    /// view of the title's (step 67.10). Nothing to do for a GPU that
+    /// keys no pool.
+    fn pool_written(&self, page: u64, offset: u64, len: u64) {
+        let _ = (page, offset, len);
+    }
+
     /// Frees title memory with `free`, the host's free, decommit or unmap
     /// of the `len` bytes at `address` (with `len` 0 the whole allocation
     /// that starts there, as the host's `VirtualFree` takes them,
@@ -90,9 +124,40 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
         free()
     }
 
-    /// The base and length of the committed region that holds `address`,
-    /// for the log; `None` when no commit holds it or this GPU tracks
-    /// none. Opens nothing.
+    /// Card memory of at least `len` bytes that the CPU writes at the
+    /// address returned, zeroed and committed for its life, homed in a GPU
+    /// upload heap (docs/shader-draw-form.md §12.4 step 67.6); why not; or
+    /// `None` when this GPU homes nothing.
+    fn allocate(&self, len: u64) -> Option<Result<u64, homes::HomeKept>> {
+        let _ = len;
+        None
+    }
+
+    /// Whether this GPU homes title memory at all: a commit of the shape a
+    /// home takes that the title did not declare write-combined is then
+    /// counted as kept in system RAM.
+    fn homes_memory(&self) -> bool {
+        false
+    }
+
+    /// Counts the host's CPU read of `bytes` it found
+    /// [`homed`](GpuMemory::homed): uncached, so slow (design §2.1).
+    fn read_home(&self, bytes: u64) {
+        let _ = bytes;
+    }
+
+    /// Whether `address` lies in memory [`allocate`](GpuMemory::allocate)
+    /// gave and the title has not released.
+    fn homed(&self, address: u64) -> bool {
+        let _ = address;
+        false
+    }
+
+    /// The base and length of the allocation that holds `address`: for a
+    /// home ([`homed`](GpuMemory::homed)) the title's address and bytes,
+    /// which the title's own frees and lengths rely on; otherwise the
+    /// committed region's. `None` when no commit holds it or this GPU
+    /// tracks none. Opens nothing.
     fn region(&self, address: u64) -> Option<(u64, u64)> {
         let _ = address;
         None
@@ -130,11 +195,35 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
         false
     }
 
-    /// The title opened a file overlapped or unbuffered: the OS may write
-    /// such a read into title memory past its write watch, so no
-    /// card-memory twin can be trusted from now on (docs/shader-draw-form.md
-    /// §12.4 step 67.5). Nothing to do for a GPU that keeps no twins.
+    /// The title's file reads can no longer be tracked
+    /// ([`reads::Issued::Full`]): the OS may write such a read into title
+    /// memory past its write watch, so no card-memory twin can be trusted
+    /// from now on (docs/shader-draw-form.md §12.4 step 67.5b). Nothing to
+    /// do for a GPU that keeps no twins.
     fn reads_unseen(&self) {}
+
+    /// The title is about to issue a file read of `bytes` into `at`, with
+    /// its `OVERLAPPED` at `overlapped` (0 for none): the read's id for
+    /// [`read_returned`](GpuMemory::read_returned), or `None` when it is
+    /// not tracked (no twins kept, or tracking stopped). Told before the OS
+    /// call, so the twins list the span across every watch reset until the
+    /// read has ended (docs/shader-draw-form.md §12.4 step 67.5b).
+    fn read_issued(&self, at: u64, bytes: u64, overlapped: u64) -> Option<u64> {
+        let _ = (at, bytes, overlapped);
+        None
+    }
+
+    /// A file read the title issued was refused with `ERROR_NOACCESS`,
+    /// which a write-protected page of the pool would cause
+    /// (docs/shader-draw-form.md §12.4 step 67.11). Nothing to do for a
+    /// GPU that protects no page.
+    fn read_refused(&self) {}
+
+    /// The read call of `id` returned: still `pending` (overlapped), or
+    /// ended.
+    fn read_returned(&self, id: u64, pending: bool) {
+        let _ = (id, pending);
+    }
 
     /// Replays the title's recorded `lists`, in order, and says what
     /// became of each draw, clear and dispatch
@@ -281,6 +370,12 @@ pub struct HostCounters {
     /// (docs/shader-draw-form.md §12.4 step 67.5); `None` when twins are
     /// off.
     pub twins: Option<twins::TwinsSeen>,
+    /// The upload homes of title memory (docs/shader-draw-form.md §12.4
+    /// step 67.6); `None` when homes are off.
+    pub homes: Option<homes::HomesSeen>,
+    /// The title's physical pool keyed by chunk (docs/shader-draw-form.md
+    /// §12.4 step 67.10); `None` when it is not keyed.
+    pub pool: Option<pool::PoolSeen>,
 }
 
 /// How long a stage of the shader compile work took in a run: how many
@@ -641,6 +736,65 @@ pub struct KeyBytes {
     pub made: usize,
     /// The keys of descriptions waiting for their entries: their formats.
     pub aside: usize,
+    /// The host's own caches and their bounds (docs/shader-draw-form.md
+    /// §12.4 step 67.13).
+    pub host: HostCaches,
+}
+
+/// What the host GPU side keeps of its own, beyond the keys, and what its
+/// bounds did (docs/shader-draw-form.md §12.4 step 67.13): running totals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostCaches {
+    /// Graphics pipeline states made and kept now.
+    pub pipelines: usize,
+    /// Let go past `ANACONDA_PIPELINES_KEPT`.
+    pub pipelines_dropped: u64,
+    /// Made again when a draw asked for one let go, with the creates' time.
+    pub pipelines_remade: StageTime,
+    /// Draws refused as one let go could not be made again (its code not
+    /// read back); tried again at the next draw.
+    pub remake_failed: u64,
+    /// Executes that ended with more kept than the cap, every one drawn in
+    /// that execute.
+    pub over_kept: u64,
+    /// Compute, mesh waves and wide compute states made (not capped).
+    pub compute_states: usize,
+    /// Compiled draw entry code blobs in memory.
+    pub code_entries: usize,
+    /// Their bytes, under `ANACONDA_COMPILED_CODE_MIB`.
+    pub code_bytes: usize,
+    /// Bytes written to the spill file.
+    pub code_spilled: u64,
+    /// Blobs read back from it.
+    pub code_reread: u64,
+    /// Times the spill file was refused: every blob after stays in memory.
+    pub code_spill_failed: u64,
+    /// New compute programs not taken while the texts compiling were over
+    /// `ANACONDA_COMPILE_TEXT_MIB`: their dispatches refused as compiling.
+    pub compute_deferred: u64,
+}
+
+impl fmt::Display for HostCaches {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "host pipelines {} (dropped {}, made again {}, not made again {}, over the cap {}), \
+             host compute states {}, host compiled code {} holding {} bytes (spilled {} bytes, \
+             read back {}, spill refused {}), compute compiles deferred {}",
+            self.pipelines,
+            self.pipelines_dropped,
+            self.pipelines_remade,
+            self.remake_failed,
+            self.over_kept,
+            self.compute_states,
+            self.code_entries,
+            self.code_bytes,
+            self.code_spilled,
+            self.code_reread,
+            self.code_spill_failed,
+            self.compute_deferred
+        )
+    }
 }
 
 impl fmt::Display for HostCounters {
@@ -664,7 +818,8 @@ impl fmt::Display for HostCounters {
                 compiled,
                 made,
                 aside,
-            }) => write!(f, "compiled {compiled} made {made} aside {aside}"),
+                host,
+            }) => write!(f, "compiled {compiled} made {made} aside {aside}, {host}"),
             None => write!(f, "busy"),
         }
     }
@@ -1006,6 +1161,7 @@ mod tests {
                 stale_ranges_most: 11,
                 ranges_overflowed: 1,
                 reopenings: 7,
+                region_writes: Default::default(),
             }),
             gpu_waits: Some(GpuWaits {
                 count: 2,
@@ -1069,8 +1225,24 @@ mod tests {
                 compiled: 100,
                 made: 60,
                 aside: 7,
+                host: HostCaches {
+                    pipelines: 5,
+                    pipelines_dropped: 2,
+                    pipelines_remade: stage(1, 3),
+                    remake_failed: 2,
+                    over_kept: 0,
+                    compute_states: 4,
+                    code_entries: 3,
+                    code_bytes: 900,
+                    code_spilled: 400,
+                    code_reread: 1,
+                    code_spill_failed: 0,
+                    compute_deferred: 6,
+                },
             }),
             twins: None,
+            homes: None,
+            pool: None,
         };
         assert_eq!(
             counters.to_string(),
@@ -1081,7 +1253,7 @@ mod tests {
              untracked 5 closed 3 open 1, release write waits 2 totalling 30 ms, longest 30 ms, \
              release lock waits 4 totalling 6 ms, longest 6 ms, buffers open 3 \
              (most 9), refusals of unknown writes 20 of named \
-             writes 5, stale ranges 6 (most 11), range caps hit 1, reopenings 7, compile queue 12 deep (compute 1 DXC 2 FXC, draw 3 DXC 6 FXC, urgent 2, wanted 1), \
+             writes 5, stale ranges 6 (most 11), range caps hit 1, reopenings 7, dispatch writes in all buffers: named 0x0 bytes in 0 views by 0 dispatches, unnamed by 0 dispatches in 0 buffers, partly by 0 dispatches in 0 buffers, skipped 0 dispatches, compile queue 12 deep (compute 1 DXC 2 FXC, draw 3 DXC 6 FXC, urgent 2, wanted 1), \
              longest compile wait 1500 ms, FXC 1 totalling 40000 ms, longest 40000 ms, \
              DXC 2 totalling 9000 ms, longest 9000 ms, driver 2 totalling 100000 ms, \
              longest 100000 ms, idle 5 totalling 7 ms, longest 7 ms, 3 busy (longest \
@@ -1090,7 +1262,10 @@ mod tests {
              queued 17 programs 5 descriptions, marked urgent 9 (7 flagged, \
              6 started by a mark), wanted mesh pipelines 3 (made 2, longest wait 40000 ms, \
              waiting 1, longest so far 9000 ms), widened 2 (made 1, longest wait 70000 ms, \
-             queued 1), key bytes compiled 100 made 60 aside 7"
+             queued 1), key bytes compiled 100 made 60 aside 7, host pipelines 5 (dropped 2, made \
+             again 1 totalling 3 ms, longest 3 ms, not made again 2, over the cap 0), host compute \
+             states 4, host compiled code 3 holding 900 bytes (spilled 400 bytes, read back 1, spill refused 0), \
+             compute compiles deferred 6"
         );
         counters.list_splits = None;
         counters.written = None;

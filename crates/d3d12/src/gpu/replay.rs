@@ -331,6 +331,12 @@ pub trait Resolve: Send + Sync {
         let _ = resource;
     }
 
+    /// Counts the host's CPU read of the `bytes` of title memory at
+    /// `address`, when they lie in an upload home. By default none does.
+    fn read_title(&self, address: u64, bytes: u64) {
+        let _ = (address, bytes);
+    }
+
     /// At most `last` of the draws and dispatches made since the last
     /// [`Resolve::ran`], in list order, a line each naming it and what it
     /// runs: said when the device is lost on the list that holds them
@@ -437,6 +443,10 @@ impl<R: Resolve + ?Sized> Resolve for Arc<R> {
 
     fn released(&self, resource: u64) {
         (**self).released(resource)
+    }
+
+    fn read_title(&self, address: u64, bytes: u64) {
+        (**self).read_title(address, bytes)
     }
 
     fn pending_lines(&self, last: usize, ran: usize) -> Vec<String> {
@@ -2011,8 +2021,12 @@ impl Host for Recorder<'_> {
             self.flush()?;
             stopped = self.stopped();
         }
+        let counts = title_counts(at);
+        if counts.is_some() {
+            self.resolve.read_title(at, MESH_ARGUMENT_BYTES);
+        }
         Ok(ArgumentRead {
-            counts: title_counts(at),
+            counts,
             waited,
             stopped,
         })

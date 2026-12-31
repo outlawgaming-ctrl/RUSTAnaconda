@@ -555,7 +555,7 @@ pub enum Hatch {
     /// section view, a placeholder, a reserve made before the switch), so
     /// it keeps the in-place path with `ANACONDA_VRAM_TWINS` on (§12.4
     /// step 67.5). Counted once per region, at a draw's first read.
-    /// Removed at stage 67.5c, with page protection or tile homes for
+    /// Removed at stage 67.5d, with page protection or tile homes for
     /// views.
     TwinNotWatched,
     /// A title region that draws read and a dispatch is given or a value
@@ -563,22 +563,32 @@ pub enum Hatch {
     /// `ANACONDA_VRAM_TWINS` on: a twin the GPU writes needs the tracked
     /// readback of design §2.3 (§12.4 step 67.5). A twin made before is
     /// retired. A region only the GPU uses is not counted. Counted once
-    /// per region. Removed at stage 67.5b.
+    /// per region. Removed at stage 67.5c.
     TwinGpuWritten,
     /// A twin's copy-in failed (its watch read, a written range outside
     /// it, the copy list or its send): the region left the twins (§12.4
     /// step 67.5). Counted once per region. Removed when a run shows it
     /// at 0.
     TwinCopyFailed,
-    /// A twin let go of, or a region a draw read kept in system RAM,
-    /// because the title opened a file overlapped or unbuffered with
-    /// `ANACONDA_VRAM_TWINS` on: the OS may write such a read past the
-    /// write watch, so no twin is trusted for the rest of the run (§12.4
-    /// step 67.5). Counted once per region. The write-watch test of such a
-    /// read (W7) shows Windows does not list it, so the rule stays: removed
-    /// once the host routes the title's reads, or with the switch at stage
-    /// 67.6.
+    /// A twin let go of, or a region a draw read kept in system RAM, with
+    /// `ANACONDA_VRAM_TWINS` on, because more of the title's file reads
+    /// were in flight than the host tracks: the OS may write such a read
+    /// past the write watch (test W7), so no twin is trusted for the rest
+    /// of the run (§12.4 step 67.5b). Counted once per region. Expected 0.
+    /// Removed with the switch at stage 67.6.
     TwinUnseenReads,
+    /// The spans of the title's ended file reads outgrew the list kept
+    /// between two twin copy jobs, so every twin was copied whole once in
+    /// place of the read pages (§12.4 step 67.5b): an approximated copy.
+    /// Counted once per overflow. Expected 0. Removed with the switch at
+    /// stage 67.6.
+    TwinReadsCollapsed,
+    /// A returned file read of the title's whose `OVERLAPPED` could not be
+    /// read when polled, taken as ended on the assumption that the title
+    /// lets go of an `OVERLAPPED` only once its read is over (§12.4 step
+    /// 67.5b). Counted once per read. Expected 0. Removed with the switch
+    /// at stage 67.6.
+    TwinOverlappedUnreadable,
     /// A title reserve the OS refused with `MEM_WRITE_WATCH`, made again
     /// without it while `ANACONDA_VRAM_TWINS` is on: its regions keep the
     /// in-place path, counted `TwinNotWatched` when drawn (§12.4 step
@@ -592,13 +602,147 @@ pub enum Hatch {
     /// per tally when the host's devices are made. Goes when the SDK is
     /// fetched (`tools/agility-sdk/fetch.py`).
     InboxRuntime,
+    /// A title commit an upload home was wanted for (§12.4 step 67.6) kept
+    /// system RAM because the device has no card memory the CPU writes
+    /// (no GPU upload heaps, nor the vendor's CPU-visible video memory,
+    /// step 67.14) or the start-up probe failed. Counted once per commit. Removed with
+    /// `ANACONDA_UPLOAD_HOMES` in design step 9.
+    UploadHomeNotAvailable,
+    /// A title commit an upload home was wanted for kept system RAM: past
+    /// the card's budget or `ANACONDA_VRAM_MIB` (with the padding a map
+    /// off the 64 KiB grain needs), or its heap, buffer or map was
+    /// refused. Counted once per commit. Removed with residency (design step 9).
+    UploadHomeSpilled,
+    /// A GPU-visible reserve and commit at no address, the shape an upload
+    /// home takes, that the title did not declare `PAGE_WRITECOMBINE`: kept
+    /// in system RAM, as the CPU may read it (design §2.1). Counted once per
+    /// commit while `ANACONDA_UPLOAD_HOMES` is on. Removed once CPU reads
+    /// are measured (sampled page protection) to choose homes by.
+    UploadHomeNotDeclared,
+    /// A decommit of part or all of an upload home: its pages are zeroed
+    /// and kept committed, as card memory cannot be decommitted in place.
+    /// Counted once per decommit. Removed with residency (design step 9).
+    UploadHomeDecommitKept,
+    /// The host's commit was over `ANACONDA_RAM_MIB` (§12.4 step 67.8):
+    /// the kept draw text and untaken compute entries were dropped, to be
+    /// made again if asked for. Counted once per shed. Removed when
+    /// residency gives system RAM a budget of its own (design step 9).
+    RamCapShed,
+    /// The host's commit was still over `ANACONDA_RAM_MIB` at the check
+    /// after a shed: the run was ended with its full report. Counted once.
+    /// Removed with [`Hatch::RamCapShed`].
+    RamCapStopped,
+    /// A check of `ANACONDA_RAM_MIB` was skipped: the system gave no
+    /// commit split that time, so the cap did not act. Counted once per
+    /// skipped check. Removed with [`Hatch::RamCapShed`].
+    RamCapUnread,
+    /// A pool touch census (`ANACONDA_POOL_TOUCH_CENSUS`, §12.4 step
+    /// 67.9) skipped work: the line was busy (a title thread held the
+    /// physical-page table or the census), or the OS refused a view's
+    /// working-set query or trim, so that view's pages are neither touched
+    /// nor cold that line, or `ANACONDA_POOL_VRAM` is on, whose own trim
+    /// the census would upset (step 67.12). Counted once per busy or
+    /// refused line and per refused view. Removed with the switch in step
+    /// 67.13.
+    PoolCensusSkipped,
+    /// A pool touch census's `VirtualUnlock` of a view succeeded: the
+    /// view's pages were locked (no host code locks any, so a driver did),
+    /// and the call unlocked them instead of trimming them, forcing a
+    /// change of their state. It is the direct sign that something pins
+    /// pool pages. Counted once per view per line. Removed with the switch
+    /// in step 67.13.
+    PoolCensusUnlocked,
+    /// A host graphics pipeline state let go past `ANACONDA_PIPELINES_KEPT`
+    /// was made again when a draw asked for it, on the replay thread, from
+    /// its entries' kept code (docs/shader-draw-form.md §12.4 step 67.13):
+    /// the driver's create ran twice. Counted once per remake, taken from
+    /// the host's counts when they are read. Removed when a run shows the
+    /// cap is never reached, or with the cap.
+    PipelineRemade,
+    /// A draw refused because a pipeline state let go could not be made
+    /// again (its code was not read back from the spill file, step 67.13).
+    /// It is tried again at the next draw. Counted once per refused draw.
+    /// Expected 0. Removed with `PipelineRemade`.
+    PipelineNotRemade,
+    /// An execute that ended with more pipeline states kept than
+    /// `ANACONDA_PIPELINES_KEPT`, as it drew all of them: the cap did not
+    /// hold (step 67.13). Counted once per such execute. Removed with
+    /// `PipelineRemade`.
+    PipelinesOverKept,
+    /// Compiled draw entry code read back from the spill file past
+    /// `ANACONDA_COMPILED_CODE_MIB` (step 67.13): a file read on the replay
+    /// thread in place of memory. Counted once per blob read. Removed when a
+    /// run shows none, or with the bound.
+    CompiledCodeReread,
+    /// The compiled code's spill file could not be made or written: from
+    /// then on all compiled code stays in memory, past
+    /// `ANACONDA_COMPILED_CODE_MIB` (step 67.13). Counted once per run.
+    /// Expected 0. Removed with the bound.
+    CompiledCodeSpillFailed,
+    /// A new compute program's entry not taken while the compute texts
+    /// compiling were over `ANACONDA_COMPILE_TEXT_MIB` (step 67.13): its
+    /// dispatch was refused as compiling, so it is missing from that frame.
+    /// Counted once per refused dispatch. Removed when a run shows none, or
+    /// with the bound.
+    ComputeCompileDeferred,
+    /// `ANACONDA_POOL_VRAM` is on and the pool cannot be kept in card
+    /// memory: the device has no card memory the CPU writes, the adapter is
+    /// integrated, heaps open at commit, or the write-fault handler did not
+    /// install (docs/shader-draw-form.md §12.4 step 67.11). Every pool view
+    /// keeps the per-view path in system RAM. Counted once per run.
+    /// Removed with the per-view path in design step 9.
+    PoolVramUnavailable,
+    /// A pool view the GPU used lies across two chunks, so each chunk it
+    /// touches keeps the per-view path in system RAM (§12.4 step 67.11).
+    /// Counted once per chunk. Removed when a run shows it at 0 or chunks
+    /// follow the views.
+    PoolChunkCrossed,
+    /// A GPU-visible pool view of pages whose allocation the GPU was never
+    /// told (no GPU at the allocation): kept on the per-view path (§12.4
+    /// step 67.11). Counted once per view. Expected 0.
+    PoolChunkNoSection,
+    /// A pool chunk's twin was dirty in 16 of the last 64 copy jobs: the
+    /// CPU writes it about every frame, so it leaves for the per-view path in system RAM
+    /// (§12.4 step 67.11). Counted once per chunk. Removed with
+    /// residency in design step 9.
+    PoolTwinHot,
+    /// The OS refused a page protection change over a pool chunk with a
+    /// twin: the chunk leaves for the per-view path (§12.4 step 67.11).
+    /// Counted once per chunk. Expected 0.
+    PoolProtectRefused,
+    /// A file read of the title's was refused with `ERROR_NOACCESS` while
+    /// the pool had twins, which a protected page left unpinned would
+    /// cause: every chunk leaves for the per-view path for the run (§12.4
+    /// step 67.11). Counted once per run. Expected 0.
+    PoolReadRefused,
+    /// The OS refused to trim pool pages of a twinned chunk from the
+    /// working set, or to say which are in it: those pages are not counted
+    /// trimmed and keep their RAM until a later sample
+    /// (docs/shader-draw-form.md §12.4 step 67.12). Counted once per
+    /// chunk per sample. Expected 0. Removed with residency in design
+    /// step 9.
+    PoolTrimRefused,
+    /// A trim of pool pages found pages someone had locked, and unlocked
+    /// them: no host code locks any, so trimming stops for the run, with
+    /// one loud line (§12.4 step 67.12). Counted once per run. Expected 0.
+    /// Removed with residency in design step 9.
+    PoolTrimUnlocked,
+    /// The run's card memory the CPU writes is the vendor's CPU-visible
+    /// video memory in upload-type heaps (docs/shader-draw-form.md §12.4
+    /// step 67.14): a home there takes no GPU write, so a dispatch into one
+    /// is refused (said once per program). Counted once per run, once the
+    /// homes' probe passed. Not removed in design step 9 with the
+    /// comparison switch: the vendor path stays while any supported system
+    /// offers no GPU upload heaps; removed when homes written by
+    /// dispatches are routed elsewhere.
+    CardMemoryReadOnly,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 74] = [
+    pub const ALL: [Hatch; 100] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -671,8 +815,34 @@ impl Hatch {
         Hatch::TwinGpuWritten,
         Hatch::TwinCopyFailed,
         Hatch::TwinUnseenReads,
+        Hatch::TwinReadsCollapsed,
+        Hatch::TwinOverlappedUnreadable,
         Hatch::TwinReserveUnwatched,
         Hatch::InboxRuntime,
+        Hatch::UploadHomeNotAvailable,
+        Hatch::UploadHomeSpilled,
+        Hatch::UploadHomeNotDeclared,
+        Hatch::UploadHomeDecommitKept,
+        Hatch::RamCapShed,
+        Hatch::RamCapStopped,
+        Hatch::RamCapUnread,
+        Hatch::PoolCensusSkipped,
+        Hatch::PoolCensusUnlocked,
+        Hatch::PipelineRemade,
+        Hatch::PipelineNotRemade,
+        Hatch::PipelinesOverKept,
+        Hatch::CompiledCodeReread,
+        Hatch::CompiledCodeSpillFailed,
+        Hatch::ComputeCompileDeferred,
+        Hatch::PoolVramUnavailable,
+        Hatch::PoolChunkCrossed,
+        Hatch::PoolChunkNoSection,
+        Hatch::PoolTwinHot,
+        Hatch::PoolProtectRefused,
+        Hatch::PoolReadRefused,
+        Hatch::PoolTrimRefused,
+        Hatch::PoolTrimUnlocked,
+        Hatch::CardMemoryReadOnly,
     ];
 
     /// The hatch's position in [`Self::ALL`].
@@ -710,6 +880,12 @@ impl HatchTally {
         // Relaxed: each count is independent and only its total matters; the
         // atomic add itself loses no update.
         self.counts[hatch.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records `n` uses of `hatch`: for counts kept as running totals
+    /// elsewhere and taken as they grow.
+    pub fn add_many(&self, hatch: Hatch, n: u64) {
+        self.counts[hatch.index()].fetch_add(n, Ordering::Relaxed);
     }
 
     /// Uses of `hatch` not yet absorbed.

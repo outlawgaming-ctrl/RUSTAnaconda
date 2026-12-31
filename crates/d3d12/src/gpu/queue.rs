@@ -13,6 +13,17 @@
 //! thread that presents; this thread never touches a swapchain, so waiting
 //! on it is safe.
 //!
+//! The thread may block on a GPU fence inside queue work: the pool
+//! copier (step 67.15) waits for the GPU to pass its own earlier copies
+//! when its staging ring is full. Such a wait ends because each value it
+//! waits on was signalled on this queue earlier, behind only GPU work
+//! already queued, which runs without the thread. So the queue must never be held by a GPU-side
+//! `Wait` on a fence the CPU or another queue signals later (none is
+//! today: the title fences' `gpu_wait` runs in tests only); one would
+//! let the thread wait on copies queued behind that `Wait`, for ever if
+//! its signal must come through this thread. Add one only with the
+//! copier's waits moved off this thread.
+//!
 //! The pattern follows RustXenon's `Submitter` in `crates/draw/src/lib.rs`
 //! (see CREDITS.md): a channel of jobs, merged on the thread.
 
@@ -132,8 +143,8 @@ impl Queue {
     ) -> Result<Submitted, String> {
         let (tx, rx) = mpsc::channel();
         let submitted = self.send(None, lists, Some(tx))?;
-        // The thread only runs command lists and signals: it never waits
-        // on this one, nor presents.
+        // The thread never waits on this one, nor presents; its only
+        // waits are on GPU work already queued (see the module doc).
         rx.recv()
             .map_err(|_| "the submit thread stopped before running the frame".to_string())?;
         Ok(submitted)

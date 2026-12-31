@@ -548,6 +548,8 @@ impl ProbeHeap {
                 })
             }
             Home::Default => ProbeHeap::made(gpu, home, D3D12_HEAP_TYPE_DEFAULT),
+            // GPU upload heaps only, not step 67.14's vendor memory: the
+            // tile probe needs GPU writes, which that memory never takes.
             Home::GpuUpload if gpu.gpu_upload_heaps() => {
                 ProbeHeap::made(gpu, home, D3D12_HEAP_TYPE_GPU_UPLOAD)
             }

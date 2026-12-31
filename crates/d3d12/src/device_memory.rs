@@ -62,8 +62,8 @@ impl fmt::Display for DeviceMemory {
         let heaps = match self.upload_heaps {
             UploadHeaps::Supported => "supported",
             UploadHeaps::NotSupported => {
-                "not supported (resizable BAR off, a driver without it, or a Windows before \
-                 11 24H2, build 26100)"
+                "not supported (resizable BAR off, a driver without it, or the OS's graphics \
+                 stack does not offer them)"
             }
             UploadHeaps::NotReported => {
                 "not reported (no answer to the query: an OS D3D12 runtime that predates it \
@@ -148,8 +148,8 @@ mod tests {
         assert!(
             line.starts_with(
                 "[graphics] device memory: D3D12 version 620; GPU upload heaps not \
-                 supported (resizable BAR off, a driver without it, or a Windows before 11 24H2, \
-                 build 26100)"
+                 supported (resizable BAR off, a driver without it, or the OS's graphics stack \
+                 does not offer them)"
             ),
             "{line}"
         );

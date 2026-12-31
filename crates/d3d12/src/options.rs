@@ -62,6 +62,23 @@ pub const VRAM_TWINS_SWITCH: &str = "ANACONDA_VRAM_TWINS";
 /// Switch naming the most MiB of title memory the card-memory twins may
 /// hold (docs/shader-draw-form.md §12.4 step 67.5).
 pub const VRAM_MIB_SWITCH: &str = "ANACONDA_VRAM_MIB";
+/// Switch homing title memory in GPU upload heaps
+/// (docs/shader-draw-form.md §12.4 step 67.6).
+pub const UPLOAD_HOMES_SWITCH: &str = "ANACONDA_UPLOAD_HOMES";
+/// Switch keeping the title's physical pool in card memory by chunk
+/// (docs/shader-draw-form.md §12.4 step 67.10).
+pub const POOL_VRAM_SWITCH: &str = "ANACONDA_POOL_VRAM";
+/// Switch letting the homes and the pool's twins use the vendor's
+/// CPU-visible video memory where the device makes no GPU upload heaps
+/// (docs/shader-draw-form.md §12.4 step 67.14).
+pub const NVAPI_CPU_VIDMEM_SWITCH: &str = "ANACONDA_NVAPI_CPU_VIDMEM";
+/// Switch filling the pool's twins in plain VRAM by GPU copies where the
+/// device has no card memory the CPU writes (docs/shader-draw-form.md
+/// §12.4 step 67.15).
+pub const POOL_TWIN_COPY_SWITCH: &str = "ANACONDA_POOL_TWIN_COPY";
+/// Switch trimming by age the pages of pool chunks with no twin
+/// (docs/shader-draw-form.md §12.4 step 67.16).
+pub const POOL_AGE_TRIM_SWITCH: &str = "ANACONDA_POOL_AGE_TRIM";
 /// Bytes in one MiB, for [`VRAM_MIB_SWITCH`].
 const BYTES_PER_MIB: u64 = 1 << 20;
 
@@ -203,8 +220,29 @@ pub struct Options {
     pub vram_twins: bool,
     /// The most bytes of title memory the twins may hold on the card, from
     /// [`VRAM_MIB_SWITCH`] (docs/shader-draw-form.md §12.4 step 67.5); 0
-    /// for no cap but the card's budget.
+    /// for no cap but the card's budget. The upload homes share it.
     pub vram_cap_bytes: u64,
+    /// Whether write-combined title memory the host places is homed in GPU
+    /// upload heaps, from [`UPLOAD_HOMES_SWITCH`] (docs/shader-draw-form.md
+    /// §12.4 step 67.6): the title's device runs the homes' probe at start.
+    pub upload_homes: bool,
+    /// Whether the title's physical pool is kept in card memory by chunk,
+    /// from [`POOL_VRAM_SWITCH`] (docs/shader-draw-form.md §12.4 step
+    /// 67.10): in that step its views are only keyed and counted.
+    pub pool_vram: bool,
+    /// Whether the vendor's CPU-visible video memory may stand in for GPU
+    /// upload heaps, from [`NVAPI_CPU_VIDMEM_SWITCH`]
+    /// (docs/shader-draw-form.md §12.4 step 67.14).
+    pub nvapi_cpu_vidmem: bool,
+    /// Whether the pool's twins may be plain VRAM filled by GPU copies
+    /// where no card memory the CPU writes exists, from
+    /// [`POOL_TWIN_COPY_SWITCH`] (docs/shader-draw-form.md §12.4 step
+    /// 67.15).
+    pub pool_twin_copy: bool,
+    /// Whether the pool's trim also trims by age the pages of chunks with
+    /// no twin, from [`POOL_AGE_TRIM_SWITCH`] (docs/shader-draw-form.md
+    /// §12.4 step 67.16).
+    pub pool_age_trim: bool,
 }
 
 impl Options {
@@ -243,6 +281,11 @@ impl Options {
             vram_cap_bytes: switches
                 .count(VRAM_MIB_SWITCH)
                 .saturating_mul(BYTES_PER_MIB),
+            upload_homes: switches.flag(UPLOAD_HOMES_SWITCH),
+            pool_vram: switches.flag(POOL_VRAM_SWITCH),
+            nvapi_cpu_vidmem: switches.flag(NVAPI_CPU_VIDMEM_SWITCH),
+            pool_twin_copy: switches.flag(POOL_TWIN_COPY_SWITCH),
+            pool_age_trim: switches.flag(POOL_AGE_TRIM_SWITCH),
         })
     }
 }
@@ -341,6 +384,11 @@ mod tests {
                 queue_tile_mappings: false,
                 vram_twins: false,
                 vram_cap_bytes: 10240 * BYTES_PER_MIB,
+                upload_homes: false,
+                pool_vram: false,
+                nvapi_cpu_vidmem: true,
+                pool_twin_copy: true,
+                pool_age_trim: true,
             })
         );
     }
@@ -369,6 +417,11 @@ mod tests {
             (QUEUE_TILE_MAPPINGS_SWITCH, "1"),
             (VRAM_TWINS_SWITCH, "1"),
             (VRAM_MIB_SWITCH, "6144"),
+            (UPLOAD_HOMES_SWITCH, "1"),
+            (POOL_VRAM_SWITCH, "1"),
+            (NVAPI_CPU_VIDMEM_SWITCH, "0"),
+            (POOL_TWIN_COPY_SWITCH, "0"),
+            (POOL_AGE_TRIM_SWITCH, "0"),
         ]);
         assert_eq!(
             Options::from_switches(&s),
@@ -394,6 +447,11 @@ mod tests {
                 queue_tile_mappings: true,
                 vram_twins: true,
                 vram_cap_bytes: 6144 * BYTES_PER_MIB,
+                upload_homes: true,
+                pool_vram: true,
+                nvapi_cpu_vidmem: false,
+                pool_twin_copy: false,
+                pool_age_trim: false,
             })
         );
     }

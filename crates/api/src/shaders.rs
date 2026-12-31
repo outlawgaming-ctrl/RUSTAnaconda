@@ -187,11 +187,46 @@ pub(crate) fn title_readable(address: u64, _len: u64) -> bool {
 /// through the system costs one per read and a buffer.
 #[derive(Debug, Default)]
 pub(crate) struct TitlePages {
-    /// Whether each page asked about, by page number, is readable.
-    readable: HashMap<u64, bool>,
+    /// What each page asked about, by page number, was found to be.
+    pages: HashMap<u64, Page>,
+}
+
+/// One page of title memory as [`TitlePages`] found it.
+#[derive(Clone, Copy, Debug)]
+struct Page {
+    readable: bool,
+    /// In an upload home: the host's CPU reads there are uncached, so
+    /// slow, and counted (design §2.1).
+    home: bool,
 }
 
 impl TitlePages {
+    /// The page numbered `page`, asked of the run's GPU and the OS once.
+    fn page(&mut self, page: u64) -> Page {
+        *self.pages.entry(page).or_insert_with(|| {
+            let at = page * PAGE_BYTES;
+            let home = with_run(|r| r.gpu().is_some_and(|g| g.homed(at))).unwrap_or(false);
+            // A home is committed for its life: no query needed.
+            Page {
+                readable: home || title_readable(at, PAGE_BYTES),
+                home,
+            }
+        })
+    }
+
+    /// Counts, to the run's GPU, the bytes of the `len` read at `address`
+    /// that lie on home pages, all of them asked already.
+    fn count_home_reads(&self, address: u64, len: u64) {
+        let end = address + len;
+        let bytes: u64 = (address / PAGE_BYTES..end.div_ceil(PAGE_BYTES))
+            .filter(|p| self.pages.get(p).is_some_and(|p| p.home))
+            .map(|p| end.min((p + 1) * PAGE_BYTES) - address.max(p * PAGE_BYTES))
+            .sum();
+        if bytes != 0 {
+            with_run(|r| r.gpu().map(|g| g.read_home(bytes)));
+        }
+    }
+
     /// The `N` bytes of title memory at `address`, copied once out of
     /// place, when every page of them is readable; None, and nothing read,
     /// when one is not or `N` is 0. One copy: the title may write the
@@ -203,14 +238,11 @@ impl TitlePages {
     pub(crate) fn read<const N: usize>(&mut self, address: u64) -> Option<[u8; N]> {
         let last = address.checked_add(N.checked_sub(1)? as u64)? / PAGE_BYTES;
         for page in address / PAGE_BYTES..=last {
-            let readable = self
-                .readable
-                .entry(page)
-                .or_insert_with(|| title_readable(page * PAGE_BYTES, PAGE_BYTES));
-            if !*readable {
+            if !self.page(page).readable {
                 return None;
             }
         }
+        self.count_home_reads(address, N as u64);
         // SAFETY: every page of the bytes is committed and readable, found
         // so while this is kept (the shortcut above); a byte array has no
         // alignment, and a volatile read is not assumed to see memory no
@@ -229,11 +261,7 @@ impl TitlePages {
         let mut readable_end = address;
         while readable_end < end {
             let page = readable_end / PAGE_BYTES;
-            let readable = *self
-                .readable
-                .entry(page)
-                .or_insert_with(|| title_readable(page * PAGE_BYTES, PAGE_BYTES));
-            if !readable {
+            if !self.page(page).readable {
                 break;
             }
             readable_end = (page + 1).saturating_mul(PAGE_BYTES).min(end);
@@ -243,6 +271,7 @@ impl TitlePages {
         if len == 0 {
             return None;
         }
+        self.count_home_reads(address, len);
         let at = address as *const u8;
         // SAFETY: every page of the `len` bytes is committed and readable,
         // found so while this is kept (`read`'s shortcut); each byte is read
@@ -310,15 +339,7 @@ pub(crate) const RESIDENT_PAGES_MAX: usize = 17;
 /// the execute thread, at a check per value write).
 #[cfg(windows)]
 fn resident_pages(address: u64, end: u64, ok: &impl Fn(u32) -> bool) -> Option<bool> {
-    use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    /// `PSAPI_WORKING_SET_EX_INFORMATION`: the address and its flags.
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Page {
-        at: usize,
-        flags: usize,
-    }
+    use anaconda_watch::{query_working_set, WorkingSetPage};
     let first = address / PAGE_BYTES;
     let last = end.checked_sub(1)? / PAGE_BYTES;
     let count = usize::try_from(last.checked_sub(first)? + 1).ok()?;
@@ -326,25 +347,20 @@ fn resident_pages(address: u64, end: u64, ok: &impl Fn(u32) -> bool) -> Option<b
         return None;
     }
     // On the stack: this runs for every view made and every title write.
-    let mut all_pages = [Page { at: 0, flags: 0 }; RESIDENT_PAGES_MAX];
+    let mut all_pages = [WorkingSetPage::default(); RESIDENT_PAGES_MAX];
     let pages = &mut all_pages[..count];
     for (page, number) in pages.iter_mut().zip(first..) {
-        page.at = (number * PAGE_BYTES) as usize;
+        *page = WorkingSetPage::at(number * PAGE_BYTES);
     }
-    let bytes = std::mem::size_of_val(pages) as u32;
-    // SAFETY: `pages` is an array of the records the call fills, of `bytes`.
-    let read =
-        unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), pages.as_mut_ptr().cast(), bytes) };
-    if read == 0 {
+    if !query_working_set(pages) {
         return None;
     }
     let mut all = true;
     for page in pages.iter() {
-        // Bit 0 is Valid; Win32Protection is the 11 bits from bit 4.
-        if page.flags & 1 == 0 {
+        if !page.present() {
             return None;
         }
-        all &= ok(((page.flags >> 4) & 0x7ff) as u32);
+        all &= ok(page.protection());
     }
     Some(all)
 }
@@ -1549,8 +1565,9 @@ struct ReadCode<'a> {
 /// lowered ([`kept_code`]), as the title may since have freed or reused its
 /// own: for a text dropped for [`draw_text_bound`] that the host asks for.
 /// Counted `Hatch::DrawTextRebuilt`, or `Hatch::DrawTextLost` when the
-/// lowering fails. The lowering is deterministic, so the same code gives
-/// the same text.
+/// lowering fails, in the run it was made in: a compile worker, in no run,
+/// may lower it (step 67.13). The lowering is deterministic, so the same
+/// code gives the same text.
 type Relower = Arc<dyn Fn() -> Option<DrawEntry> + Send + Sync>;
 
 /// The [`Relower`] of `code` by `lower`.
@@ -1559,6 +1576,7 @@ fn relower(
     lower: impl Fn(&[u8]) -> Option<DrawEntry> + Send + Sync + 'static,
 ) -> Relower {
     let kept = kept_code(code);
+    let made_in = with_run(|r| Arc::clone(&r.hatches));
     Arc::new(move || {
         let entry = lower(kept.bytes());
         let hatch = if entry.is_some() {
@@ -1566,7 +1584,12 @@ fn relower(
         } else {
             Hatch::DrawTextLost
         };
-        with_run(|r| r.hatches.add(hatch));
+        match &made_in {
+            Some(hatches) => hatches.add(hatch),
+            None => {
+                with_run(|r| r.hatches.add(hatch));
+            }
+        }
         entry
     })
 }
@@ -1615,7 +1638,7 @@ fn kept_code(code: ReadCode<'_>) -> Arc<KeptCode> {
 const DRAW_TEXT_SWITCH: &str = "ANACONDA_DRAW_TEXT_MIB";
 
 /// The MiB [`DRAW_TEXT_SWITCH`] keeps by default, also read for 0.
-const DRAW_TEXT_MIB_DEFAULT: u64 = 512;
+const DRAW_TEXT_MIB_DEFAULT: u64 = 192;
 
 /// The bytes of draw entry text this run keeps ([`ShaderText::rebuildable`])
 /// as [`DRAW_TEXT_SWITCH`] gives them, read once.
@@ -1717,7 +1740,7 @@ const COMPUTE_ENTRIES_SWITCH: &str = "ANACONDA_COMPUTE_ENTRIES_MIB";
 
 /// The MiB [`COMPUTE_ENTRIES_SWITCH`] keeps by default, also read for a
 /// value of 0: there is no unbounded setting, so no old path to keep.
-const COMPUTE_ENTRIES_MIB_DEFAULT: u64 = 256;
+const COMPUTE_ENTRIES_MIB_DEFAULT: u64 = 96;
 
 /// Bytes in a MiB.
 const BYTES_PER_MIB: u64 = 1 << 20;
@@ -1877,8 +1900,16 @@ impl ComputeEntries {
         self.by_program
             .insert(program, Untaken::Made(Box::new(entry), code));
         self.order.push_back(program);
-        while self.made_bytes() > bound && self.order.len() > 1 {
-            let oldest = self.order.pop_front().expect("more than one");
+        self.trim(bound, 1);
+    }
+
+    /// Drops the oldest made entries, keeping their code, until those left
+    /// hold at most `bound` bytes or only the newest `keep` are left.
+    fn trim(&mut self, bound: usize, keep: usize) {
+        while self.made_bytes() > bound && self.order.len() > keep {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
             let Some(Untaken::Made(entry, code)) = self.by_program.remove(&oldest) else {
                 unreachable!("the order holds only made programs");
             };
@@ -1908,6 +1939,19 @@ pub fn compute_entries_left() -> ComputeEntriesLeft {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .left
+}
+
+/// Drops every made compute entry the host has not taken, keeping its
+/// code to lower it again if asked for (counted rebuilt, as past the
+/// bound): what the RAM cap sheds (§12.4 step 67.8). Returns the bytes of
+/// entries dropped.
+pub fn shed_compute_entries() -> usize {
+    let mut entries = COMPUTE_ENTRIES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let before = entries.made_bytes();
+    entries.trim(0, 0);
+    before - entries.made_bytes()
 }
 
 /// The bytes the untaken compute entries hold, their HLSL, program dwords,
@@ -2351,6 +2395,59 @@ pub(crate) mod tests {
         assert_eq!(pages.read::<4>(u64::MAX - 1), None, "past the top");
     }
 
+    /// Homes the pages from `at` up to `end` and adds up the reads told.
+    #[derive(Debug, Default)]
+    struct HomePages {
+        at: u64,
+        end: u64,
+        read: std::sync::atomic::AtomicU64,
+    }
+
+    impl anaconda_memory::GpuMemory for HomePages {
+        fn commit(&self, _: u64, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn homed(&self, address: u64) -> bool {
+            (self.at..self.end).contains(&address)
+        }
+
+        fn read_home(&self, bytes: u64) {
+            self.read
+                .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Only the bytes read on home pages are told to the run's GPU.
+    #[test]
+    fn title_page_reads_count_only_the_bytes_on_home_pages() {
+        use anaconda_measure::HatchTally;
+        use anaconda_native::{with_current, RunContext};
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+        const PAGE: usize = PAGE_BYTES as usize;
+        let held: Vec<u8> = vec![7; 3 * PAGE];
+        let first = (held.as_ptr() as usize).next_multiple_of(PAGE) as u64;
+        // The second page of the two is a home.
+        let gpu = Arc::new(HomePages {
+            at: first + PAGE_BYTES,
+            end: first + 2 * PAGE_BYTES,
+            ..Default::default()
+        });
+        let run = RunContext::new(0, Arc::new(HatchTally::new()), Some(gpu.clone()));
+        with_current(&run, || {
+            let mut pages = TitlePages::default();
+            assert_eq!(pages.read::<8>(first), Some([7; 8]));
+            assert_eq!(gpu.read.load(Ordering::Relaxed), 0, "not a home");
+            // 16 bytes before the home's page and 16 on it.
+            assert!(pages.read::<32>(first + PAGE_BYTES - 16).is_some());
+            assert_eq!(gpu.read.load(Ordering::Relaxed), 16);
+            let read = pages.read_prefix(first + PAGE_BYTES, 64, 32).unwrap();
+            assert_eq!(read.len(), 64);
+            assert_eq!(gpu.read.load(Ordering::Relaxed), 80);
+        });
+    }
+
     /// A read whose length crosses a page found unreadable is read up to
     /// that page, in whole units; one that starts there reads nothing.
     #[test]
@@ -2362,7 +2459,13 @@ pub(crate) mod tests {
         let first = (held.as_ptr() as usize).next_multiple_of(PAGE);
         let page = first as u64 / PAGE_BYTES;
         let mut pages = TitlePages::default();
-        pages.readable.insert(page + 1, false);
+        pages.pages.insert(
+            page + 1,
+            Page {
+                readable: false,
+                home: false,
+            },
+        );
         let from = |at: usize| held[at - held.as_ptr() as usize..].to_vec();
         // Ten units ending past the first page: the first page's last
         // three units, as a table near the end of its commit.
@@ -3381,6 +3484,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_trim_to_nothing_drops_every_made_entry_and_keeps_its_code() {
+        let mut entries = ComputeEntries::new();
+        for program in 0..3 {
+            entries.insert(program, sized_entry("abcd", 1, 0), code_of(2), usize::MAX);
+        }
+        entries.trim(0, 0);
+        assert_eq!(entries.made_bytes(), 0);
+        assert_eq!((entries.left.entries, entries.left.evicted), (0, 3));
+        assert_eq!(entries.left.code, 6, "the code is kept");
+        assert!(entries.order.is_empty());
+        assert!(matches!(entries.take(2), Some(Taken::Evicted(_))));
+        assert_eq!(entries.left.rebuilt, 1);
+    }
+
+    #[test]
     fn a_bound_of_no_mib_is_the_default() {
         let bound = |mib| bound_of(mib, COMPUTE_ENTRIES_MIB_DEFAULT);
         let default = bound(COMPUTE_ENTRIES_MIB_DEFAULT);
@@ -3454,6 +3572,16 @@ pub(crate) mod tests {
         assert_eq!(hatches.get(Hatch::DrawTextRebuilt), 1);
         assert_eq!(hatches.get(Hatch::DrawTextLost), 0);
         drop(newer);
+    }
+
+    #[test]
+    fn a_text_lowered_again_off_any_run_counts_in_the_run_it_was_made_in() {
+        let hatches = Arc::new(anaconda_measure::HatchTally::new());
+        let run = anaconda_native::RunContext::new(0, Arc::clone(&hatches), None);
+        let code = *b"\0 lowered on a worker";
+        let lost = anaconda_native::with_current(&run, || relower(read_code(&code), lowered_from));
+        assert!(std::thread::spawn(move || lost()).join().unwrap().is_none());
+        assert_eq!(hatches.get(Hatch::DrawTextLost), 1);
     }
 
     #[test]
