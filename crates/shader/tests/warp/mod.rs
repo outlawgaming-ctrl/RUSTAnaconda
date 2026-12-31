@@ -189,9 +189,9 @@ fn a_pixels_helper_lanes_leave_each_wave_as_the_interpreter_does() {
 }
 
 /// The corpus's writing programs are checked in this many parts, for the
-/// reason of [`PARTS`]: as one test they were the longest of the Windows
-/// run by minutes.
-const WRITING_PARTS: usize = 6;
+/// reason of [`PARTS`]: in half as many, one part came within a minute of
+/// CI's limit per test with no shader compiled before.
+const WRITING_PARTS: usize = 12;
 
 #[test]
 fn every_writing_program_of_part_0_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
@@ -221,6 +221,36 @@ fn every_writing_program_of_part_4_leaves_each_wave_and_its_memory_as_the_interp
 #[test]
 fn every_writing_program_of_part_5_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
     every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(5);
+}
+
+#[test]
+fn every_writing_program_of_part_6_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(6);
+}
+
+#[test]
+fn every_writing_program_of_part_7_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(7);
+}
+
+#[test]
+fn every_writing_program_of_part_8_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(8);
+}
+
+#[test]
+fn every_writing_program_of_part_9_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(9);
+}
+
+#[test]
+fn every_writing_program_of_part_10_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(10);
+}
+
+#[test]
+fn every_writing_program_of_part_11_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(11);
 }
 
 /// Every [`WRITING_PARTS`]th writing program from the `part`th compiles in
