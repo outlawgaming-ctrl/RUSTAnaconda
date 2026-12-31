@@ -34,7 +34,7 @@ jobs:
       fail-fast: false
       matrix:
         # The tests are cut into this many shards, each on a runner of its
-        # own, side by side: one runner took 17 minutes over them.
+        # own, side by side: on one runner the job took 17 minutes.
         shard: [1, 2, 3, 4]
     # A shard takes minutes; one past this is a bug to fix (a test grown
     # slow, a shader the compiler takes an hour over), not to wait for.
@@ -69,18 +69,17 @@ jobs:
       # the checkout, by a path with no "..": actions/cache refused the old
       # one, so nothing was ever saved.
       - run: '"ANACONDA_SHADER_CACHE_DIR=${{ runner.temp }}\shader-cache" >> $env:GITHUB_ENV'
-      # Restored from this shard's newest earlier job (else any shard's),
-      # saved under this commit: a shard's tests stay its own (PARTITION),
-      # so its cache holds what it compiles.
+      # Restored from this shard's newest earlier job: a shard's tests stay
+      # its own (PARTITION), so its cache holds what it compiles. No other
+      # shard's is taken: a pull request's own caches are searched before
+      # main's, so one would hide main's cache for this shard.
       # shortcut: never pruned, so it grows with every changed shader;
       # GitHub drops caches past 10 GB, oldest first.
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         with:
           path: ${{ env.ANACONDA_SHADER_CACHE_DIR }}
-          key: shader-cache-${{ matrix.shard }}-${{ github.sha }}
-          restore-keys: |
-            shader-cache-${{ matrix.shard }}-
-            shader-cache-
+          key: shader-cache-${{ matrix.shard }}-${{ github.sha }}-${{ github.run_attempt }}
+          restore-keys: shader-cache-${{ matrix.shard }}-
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
@@ -97,3 +96,10 @@ jobs:
       # nextest runs no doc tests; one shard runs them.
       - if: matrix.shard == 1
         run: cargo test --doc --no-fail-fast
+      # Saved after a failure too, so the next run does not compile the same
+      # shaders again: the folder holds whole, successful compiles only.
+      - if: ${{ always() }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.ANACONDA_SHADER_CACHE_DIR }}
+          key: shader-cache-${{ matrix.shard }}-${{ github.sha }}-${{ github.run_attempt }}
