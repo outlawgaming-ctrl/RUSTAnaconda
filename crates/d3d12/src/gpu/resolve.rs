@@ -39,6 +39,8 @@
 //!   low half widens into the first region refuses the draw
 //!   ([`Unresolved::Memory`], [`table_shadowed`], logged once a
 //!   description): the wave would read the first region's dword instead.
+//!   A mesh draw's waves are given more regions, below; its assembly and
+//!   pixel entries these two.
 //! - A draw whose pipeline's fetch plan is not its description's entries'
 //!   is dropped ([`Unresolved::LayoutChanged`], design vertex-fetch.md
 //!   F3), logged once a description with both input layouts. A draw whose
@@ -75,7 +77,15 @@
 //!   `waves` buffer, on a default heap in the unordered access state,
 //!   grown to the largest pass yet; a buffer outgrown is held until the
 //!   execute ran. Its pipeline must be a mesh one
-//!   ([`Unresolved::MeshDispatch`]).
+//!   ([`Unresolved::MeshDispatch`]). After the two regions of a draw its
+//!   waves are given, up to `COMPUTE_REGIONS` in all and read only, those
+//!   of every table its mesh stage's rows name ([`table_regions`], refused
+//!   `Memory` as a dispatch's), then those of the buffers the tables'
+//!   named slots hold, read from title memory now ([`table_buffers`],
+//!   [`named_buffer_regions`], step 86): a buffer based below 4 GiB is
+//!   refused as a dispatch's, any other is given the held commits its span
+//!   runs through, and one not given to its end is counted and not
+//!   refused.
 //! - A dispatch (compute replay plan C4) gets its compute program's host
 //!   pipeline ([`DrawPipelines::compute`]), its launch SGPRs from its
 //!   root tables and constants
@@ -132,12 +142,13 @@ use anaconda_memory::list::resolve::{
     dispatch_sgprs, dispatch_table_address, draw_work, entry_regions, fetch_assumed_line,
     fetch_buffer, fetch_view, heap_indexes, heap_record_line, heap_record_regions, heap_region,
     image_address, last_piece_lines, launch_sgprs, made_line, memory_address, mesh_fault_guard,
-    mesh_passes, mesh_work, named_slots_line, named_tables, named_view_heap, placeholder,
-    probe_line, region_refusal, regions_wanted, regions_wanted_line, resource_description,
-    stops_reached, straddling_line, table_address, table_regions, table_shadowed, target_refusal,
-    vertex_line, wanted_addresses, wants_wider, waves_bytes, with_non_buffer_slots, without_unheld,
-    DescriptorRefusal, DrawFacts, GivenRegion, HeapBuffer, HeapRecordsGiven, NamedTable, OpenedFor,
-    PieceWork, ProbedImage, RegionsRefusal, SlotBuffer, StopsRead, WalkEnd, WantedFor,
+    mesh_passes, mesh_regions_line, mesh_work, named_buffer_regions, named_slots_line,
+    named_tables, named_view_heap, placeholder, probe_line, region_refusal, regions_wanted,
+    regions_wanted_line, resource_description, stops_reached, straddling_line, table_address,
+    table_buffers, table_regions, table_shadowed, target_refusal, vertex_line, wanted_addresses,
+    wants_wider, waves_bytes, with_non_buffer_slots, without_unheld, DescriptorRefusal, DrawFacts,
+    GivenRegion, HeapBuffer, MeshFacts, NamedTable, OpenedFor, PieceWork, ProbedImage,
+    RegionsRefusal, SlotBuffer, StopsRead, WalkEnd, WalkedRegions, WantedFor,
     COMPUTE_GROUPS_PER_PASS, MESH_GROUPS_PER_PASS,
 };
 use anaconda_memory::list::shader_view::{image_base, sampled};
@@ -225,8 +236,35 @@ impl Work<'_> {
     }
 }
 
-/// The waves buffer of a mesh draw and its passes.
-type Passes = (ID3D12Resource, Vec<MeshPass>);
+/// What a mesh draw's passes need past a draw's arguments
+/// ([`MeshArguments`]).
+struct Passes {
+    waves: ID3D12Resource,
+    passes: Vec<MeshPass>,
+    memory: [u64; COMPUTE_REGIONS],
+    slots_passed_over: u64,
+}
+
+/// A region of title memory a draw's waves read
+/// ([`DrawResolver::read_region`]): the GPU address of its first dword and
+/// its header. One of 0 dwords is none, and its address is not used.
+type ReadRegion = (u64, Region);
+
+/// Its title address and bytes.
+fn read_span(&(_, region): &ReadRegion) -> (u64, u64) {
+    (region.base, u64::from(region.dwords) * DWORD_BYTES)
+}
+
+/// The memory a mesh draw's waves are given
+/// ([`DrawResolver::mesh_regions`]).
+struct MeshGiven {
+    /// The regions, and where the walk over each of `buffers` ended.
+    walked: WalkedRegions<ReadRegion>,
+    /// How many of the first regions answer a 32-bit address.
+    low: usize,
+    /// The buffers the tables' named slots hold.
+    buffers: Vec<SlotBuffer>,
+}
 
 /// The first real resolver: it shares the heaps' regions and draw
 /// pipelines, and owns the targets and the two rings.
@@ -323,6 +361,11 @@ struct Inner {
     /// The held commits a heap record's walk could not open, skipped for
     /// a while (docs/shader-draw-form.md §12.4 step 52).
     heap_opens_refused: RefusedOpens,
+    /// The held commits the walk over a mesh draw's named buffers could
+    /// not open to read, skipped for a while (docs/shader-draw-form.md
+    /// §12.4 step 86): apart from `heap_opens_refused`, as a commit
+    /// without unordered access fails only a dispatch.
+    read_opens_refused: RefusedOpens,
     /// The held commits each compute program's stops named
     /// (docs/shader-draw-form.md §12.4 step 56).
     learned: LearnedCommits,
@@ -517,6 +560,7 @@ impl DrawResolver {
                 no_heap_records: false,
                 heap_reads_timed: (0, 0, Duration::ZERO, Duration::ZERO),
                 heap_opens_refused: RefusedOpens::default(),
+                read_opens_refused: RefusedOpens::default(),
                 learned: LearnedCommits::new(),
                 no_learned: false,
                 learned_counts: LearnedCounts::default(),
@@ -857,11 +901,11 @@ impl DrawResolver {
         eprintln!("[graphics] resolve: {line}");
     }
 
-    /// Logs compute program `program`'s dispatch refused `Memory` for
+    /// Logs a dispatch or mesh draw of `subject` refused `Memory` for
     /// `why`, the first time it is refused for that reason.
-    fn memory_refused_once(&self, program: usize, why: RegionRefusal) {
+    fn memory_refused_once(&self, subject: Subject, why: RegionRefusal) {
         let mut inner = self.inner.lock().unwrap();
-        if let Some(line) = inner.said.memory_refused(program, why) {
+        if let Some(line) = inner.said.memory_refused(subject, why) {
             eprintln!("[graphics] resolve: {line}");
         }
     }
@@ -975,31 +1019,48 @@ impl DrawResolver {
     }
 
     /// [`DrawResolver::writable_region`] for a heap record's walk
-    /// (docs/shader-draw-form.md §12.4 step 52): a held commit that could
-    /// not be given is skipped for a while ([`RefusedOpens`]), as each try
-    /// checks every page of its allocation, and why is said once a
-    /// commit. Takes the held lock, then `inner`, never both.
-    fn heap_record_region(&self, at: u64) -> Result<WritableRegion, ()> {
-        let Some(commit) = self.held.lock().unwrap().region_of(at) else {
-            return Err(());
-        };
-        if !self
-            .inner
-            .lock()
-            .unwrap()
-            .heap_opens_refused
-            .try_now(commit)
-        {
-            return Err(());
+    /// (docs/shader-draw-form.md §12.4 step 52).
+    fn heap_record_region(&self, at: u64) -> Result<WritableRegion, RegionRefusal> {
+        let open = || self.writable_region(at);
+        self.walked_region(
+            at,
+            |i| &mut i.heap_opens_refused,
+            Said::HeapRecordCommit,
+            open,
+        )
+    }
+
+    /// The region `open` gives at `at`, for a walk over a buffer's span: a
+    /// held commit that could not be given is skipped for a while
+    /// (`refused`), as each try checks every page of its allocation, and
+    /// why is said once a commit, keyed by `key`. Takes the held lock,
+    /// then `inner`, never both.
+    fn walked_region<R>(
+        &self,
+        at: u64,
+        refused: fn(&mut Inner) -> &mut RefusedOpens,
+        key: fn(u64) -> Said,
+        open: impl FnOnce() -> Result<R, RegionRefusal>,
+    ) -> Result<R, RegionRefusal> {
+        let commit = self.held.lock().unwrap().region_of(at);
+        let commit = commit.ok_or(RegionRefusal::NotHeld(at))?;
+        if !refused(&mut self.inner.lock().unwrap()).try_now(commit) {
+            return Err(RegionRefusal::NotOpened(format!(
+                "the commit {:#x}+{:#x} did not open before and is skipped for a while",
+                commit.0, commit.1
+            )));
         }
-        self.writable_region(at).map_err(|why| {
+        open().inspect_err(|why| {
             let mut inner = self.inner.lock().unwrap();
-            inner.heap_opens_refused.failed(commit);
-            if inner.said.first_time(Said::HeapRecordCommit(commit.0)) {
-                eprintln!(
-                    "[graphics] resolve: heap record commit {:#x}+{:#x} not given: {why}; skipped for its next {SKIPPED_TRIES} tries",
-                    commit.0, commit.1
-                );
+            refused(&mut inner).failed(commit);
+            let said = inner.said.first(key(commit.0), |key| {
+                format!(
+                    "{key}+{:#x} not given: {why}; skipped for its next {SKIPPED_TRIES} tries",
+                    commit.1
+                )
+            });
+            if let Some(line) = said {
+                eprintln!("[graphics] resolve: {line}");
             }
         })
     }
@@ -1098,6 +1159,21 @@ impl DrawResolver {
         })
     }
 
+    /// The region of title memory at `address` opened for a draw's waves
+    /// to read, or why not: no region holds it, it cannot be opened, or it
+    /// is over 4 GiB.
+    fn read_region(&self, address: u64) -> Result<ReadRegion, RegionRefusal> {
+        let opened = self
+            .held
+            .opened_at(&self.device, address, Use::Read)
+            .map_err(RegionRefusal::NotOpened)?
+            .ok_or(RegionRefusal::NotHeld(address))?;
+        let (base, bytes) = (opened.base, opened.len);
+        let dwords = region_dwords(bytes).ok_or(RegionRefusal::Over4GiB(Span { base, bytes }))?;
+        run_sections().access(address, 0, Access::GpuRead);
+        Ok((opened.gpu_address(base), Region { base, dwords }))
+    }
+
     /// The second region a draw of `description` is given (`memory1`):
     /// the GPU address of its dwords and its header, opened at the table
     /// handle `address` ([`table_address`]). `None` with no table, when
@@ -1111,46 +1187,97 @@ impl DrawResolver {
         description: usize,
         address: Option<u64>,
         first: Region,
-    ) -> Option<(u64, Region)> {
+    ) -> Option<ReadRegion> {
         let address = address?;
-        let opened = self.held.opened_at(&self.device, address, Use::Read);
-        match &opened {
-            Ok(Some(opened)) if opened.base == first.base => return None,
-            Ok(Some(opened)) => {
-                if let Some(dwords) = region_dwords(opened.len) {
-                    run_sections().access(address, 0, Access::GpuRead);
-                    return Some((
-                        opened.gpu_address(opened.base),
-                        Region {
-                            base: opened.base,
-                            dwords,
-                        },
-                    ));
-                }
-            }
-            _ => {}
+        let (base, len) = read_span(&(0, first));
+        if address.wrapping_sub(base) < len {
+            return None;
         }
-        // Keyed on the description, so another handle logs nothing more,
-        // and the reason is made only then.
-        if self
-            .inner
-            .lock()
-            .unwrap()
-            .said
-            .first_time(Said::SecondRegion(description))
-        {
-            let why = match opened {
-                Ok(Some(Opened { base, len, .. })) => {
-                    format!("the region {base:#x}+{len:#x} is over 4 GiB")
+        // Said once a description, so another handle logs nothing more.
+        self.read_region(address)
+            .inspect_err(|why| {
+                let key = Said::SecondRegion(description);
+                if self.inner.lock().unwrap().said.first_time(key) {
+                    eprintln!(
+                        "[graphics] resolve: description {description}: second memory region at the table {address:#x} not given: {why}"
+                    );
                 }
-                Ok(None) => "no region holds it".to_string(),
-                Err(e) => e,
-            };
-            eprintln!(
-                "[graphics] resolve: description {description}: second memory region at the table {address:#x} not given: {why}"
-            );
+            })
+            .ok()
+    }
+
+    /// The memory the waves of the mesh draw `draw` are given to read
+    /// (docs/shader-draw-form.md §12.4 step 86), at most
+    /// [`COMPUTE_REGIONS`] regions: `first`, its root view's and its first
+    /// table's, each of 0 dwords when it has none, then those of every
+    /// table the rows of `mesh` name ([`table_regions`]), then those of the
+    /// buffers their named slots hold ([`named_buffer_regions`]). Refused
+    /// as [`Unresolved::Memory`], said once a description and reason.
+    /// Takes the held lock, then `inner`, never both.
+    fn mesh_regions(
+        &self,
+        draw: &Bindings,
+        mesh: &MeshFacts,
+        [root, table]: [ReadRegion; 2],
+    ) -> Result<MeshGiven, Unresolved> {
+        let refused = |why| {
+            self.memory_refused_once(Subject::Description(draw.description), why);
+            Unresolved::Memory
+        };
+        let first = [(root, OpenedFor::RootView), (table, OpenedFor::Table)];
+        let first = first.map(|(region, opened_for)| GivenRegion { region, opened_for });
+        let tables = named_tables(&mesh.sources, &mesh.table_slots, &draw.tables);
+        let given = table_regions(
+            first.to_vec(),
+            &tables,
+            None,
+            COMPUTE_REGIONS,
+            |at| self.read_region(at),
+            read_span,
+        )
+        .map_err(|refusal| refused(regions_refusal(refusal, read_span)))?;
+        let mut buffers = Vec::new();
+        for table in &tables {
+            let dwords = self.table_dwords(table).map_err(|why| {
+                let why = TableRefusal::NotOpened(Box::new(RegionRefusal::NotOpened(why)));
+                refused(table_refusal(*table, why))
+            })?;
+            buffers.extend(table_buffers(&mesh.table_slots, table, &dwords));
         }
-        None
+        let (low, walked) = named_buffer_regions(
+            given,
+            &buffers,
+            COMPUTE_REGIONS,
+            |at| self.held.lock().unwrap().region_of(at).is_some(),
+            |at| {
+                let open = || self.read_region(at);
+                self.walked_region(at, |i| &mut i.read_opens_refused, Said::SlotCommit, open)
+            },
+            read_span,
+        )
+        .map_err(|refusal| refused(regions_refusal(refusal, read_span)))?;
+        Ok(MeshGiven {
+            walked,
+            low,
+            buffers,
+        })
+    }
+
+    /// The dwords of `table`'s named slots, read over each held commit they
+    /// run through, or why not. Read at replay, unordered with the title,
+    /// as the GPU reads them.
+    fn table_dwords(&self, table: &NamedTable) -> Result<Vec<u32>, String> {
+        let (mut at, end) = (table.address, table.address + table.bytes);
+        let mut dwords = Vec::new();
+        while at < end {
+            let commit = self.held.lock().unwrap().region_of(at);
+            let held_end = commit.map_or(end, |(base, len)| end.min(base + len));
+            let count = (held_end - at).div_ceil(DWORD_BYTES) as usize;
+            let (_, read) = self.title_words(at, count)?;
+            at += read.len() as u64 * DWORD_BYTES;
+            dwords.extend(read);
+        }
+        Ok(dwords)
     }
 
     /// The vertex-0 line of `draw`, made with a pipeline of `facts`, when
@@ -1218,14 +1345,9 @@ struct WritableRegion {
     dwords: u32,
 }
 
-impl WritableRegion {
-    /// Its title address and bytes, as a refusal names them.
-    fn span(&self) -> Span {
-        Span {
-            base: self.base,
-            bytes: self.len,
-        }
-    }
+/// Its title address and bytes.
+fn written_span(region: &WritableRegion) -> (u64, u64) {
+    (region.base, region.len)
 }
 
 /// What the held commit at `at` is, as a table's or the view heap's
@@ -1252,7 +1374,14 @@ fn arena_said(held: &title_memory::Held, at: u64) -> String {
 
 /// The refusal a resolve line names for `refusal`, a [`heap_region`],
 /// [`table_regions`] or [`dispatch_regions`] one over writable regions.
-fn regions_refusal(refusal: RegionsRefusal<WritableRegion, RegionRefusal>) -> RegionRefusal {
+fn regions_refusal<R>(
+    refusal: RegionsRefusal<R, RegionRefusal>,
+    span: impl Fn(&R) -> (u64, u64),
+) -> RegionRefusal {
+    let span = |region: &R| {
+        let (base, bytes) = span(region);
+        Span { base, bytes }
+    };
     let named = |b: SlotBuffer| {
         let span = Span {
             base: b.view.address,
@@ -1268,7 +1397,7 @@ fn regions_refusal(refusal: RegionsRefusal<WritableRegion, RegionRefusal>) -> Re
                 buffer,
                 parameter,
                 slot,
-                regions: regions.iter().map(WritableRegion::span).collect(),
+                regions: regions.iter().map(span).collect(),
             }
         }
         RegionsRefusal::Straddles { buffer, region } => {
@@ -1277,12 +1406,12 @@ fn regions_refusal(refusal: RegionsRefusal<WritableRegion, RegionRefusal>) -> Re
                 buffer,
                 parameter,
                 slot,
-                region: region.span(),
+                region: span(&region),
             }
         }
         RegionsRefusal::Shadowed { heap, region } => RegionRefusal::Shadowed {
             heap: heap_span(heap),
-            region: region.span(),
+            region: span(&region),
         },
         RegionsRefusal::HeapCarries { heap } => RegionRefusal::HeapCarries(heap_span(heap)),
         RegionsRefusal::TableNotOpened { table, why } => {
@@ -1290,10 +1419,10 @@ fn regions_refusal(refusal: RegionsRefusal<WritableRegion, RegionRefusal>) -> Re
         }
         RegionsRefusal::TablePastMost { table, regions } => table_refusal(
             table,
-            TableRefusal::PastMost(regions.iter().map(WritableRegion::span).collect()),
+            TableRefusal::PastMost(regions.iter().map(span).collect()),
         ),
         RegionsRefusal::TableShadowed { table, region } => {
-            table_refusal(table, TableRefusal::Shadowed(region.span()))
+            table_refusal(table, TableRefusal::Shadowed(span(&region)))
         }
         RegionsRefusal::TableCarries { table } => table_refusal(table, TableRefusal::Carries),
         RegionsRefusal::BufferShadowed { buffer, region } => {
@@ -1302,7 +1431,7 @@ fn regions_refusal(refusal: RegionsRefusal<WritableRegion, RegionRefusal>) -> Re
                 buffer,
                 parameter,
                 slot,
-                region: region.span(),
+                region: span(&region),
             }
         }
     }
@@ -1331,7 +1460,7 @@ fn heap_refusal(
             heap: heap_span(heap),
             why: Box::new(why),
         },
-        other => regions_refusal(other),
+        other => regions_refusal(other, written_span),
     }
 }
 
@@ -1851,11 +1980,18 @@ impl Resolve for DrawResolver {
     fn mesh_arguments(&self, mesh: &MeshDraw) -> Result<MeshArguments, Unresolved> {
         let (draw, passes) = self.argued(Work::Mesh(mesh))?;
         // `argued` gives a mesh draw its passes.
-        let (waves, passes) = passes.ok_or(Unresolved::MeshDispatch)?;
+        let Passes {
+            waves,
+            passes,
+            memory,
+            slots_passed_over,
+        } = passes.ok_or(Unresolved::MeshDispatch)?;
         Ok(MeshArguments {
             draw,
             waves,
             passes,
+            memory,
+            slots_passed_over,
         })
     }
 
@@ -1965,13 +2101,8 @@ impl Resolve for DrawResolver {
             // slot survey cannot help.
             let heap = named_heap
                 .map(|heap| {
-                    heap_region(
-                        &first,
-                        heap,
-                        |at| self.writable_region(at),
-                        |r| (r.base, r.len),
-                    )
-                    .map_err(|refusal| Refused::Table(heap_refusal(heap, refusal), false))
+                    heap_region(&first, heap, |at| self.writable_region(at), written_span)
+                        .map_err(|refusal| Refused::Table(heap_refusal(heap, refusal), false))
                 })
                 .transpose()?
                 .flatten();
@@ -1991,11 +2122,11 @@ impl Resolve for DrawResolver {
                 named_heap,
                 most,
                 |at| self.writable_region(at),
-                |r| (r.base, r.len),
+                written_span,
             )
             .map_err(|refusal| {
                 let wider = wants_wider(&refusal, most, COMPUTE_REGIONS);
-                Refused::Table(regions_refusal(refusal), wider)
+                Refused::Table(regions_refusal(refusal, written_span), wider)
             })?;
             // Each named buffer no region given holds is given the region
             // at its address, up to the regions the launch block holds.
@@ -2004,11 +2135,11 @@ impl Resolve for DrawResolver {
                 &buffers,
                 most,
                 |at| self.writable_region(at),
-                |r| (r.base, r.len),
+                written_span,
             )
             .map_err(|refusal| {
                 let wider = wants_wider(&refusal, most, COMPUTE_REGIONS);
-                Refused::Regions(regions_refusal(refusal), wider)
+                Refused::Regions(regions_refusal(refusal, written_span), wider)
             })?;
             // Then the commits the program's stops named, then the held
             // commits each heap record's buffer runs through, never
@@ -2022,7 +2153,7 @@ impl Resolve for DrawResolver {
                 most,
                 |at| self.held.lock().unwrap().region_of(at).is_some(),
                 |at| self.heap_record_region(at),
-                |r| (r.base, r.len),
+                written_span,
             );
             let given = std::mem::take(&mut taught.given);
             let given = heap_record_regions(
@@ -2031,7 +2162,7 @@ impl Resolve for DrawResolver {
                 most,
                 |at| self.held.lock().unwrap().region_of(at).is_some(),
                 |at| self.heap_record_region(at),
-                |r| (r.base, r.len),
+                written_span,
             );
             heap_walked.set(heap_walked.get() + walking.elapsed());
             Ok((buffers, address, given, passed_over, taught))
@@ -2070,7 +2201,7 @@ impl Resolve for DrawResolver {
         // entry is made (aside, on a compile worker) and used once made.
         let mut wide = wide;
         if let Err(Refused::Regions(why, true) | Refused::Table(why, true)) = made {
-            self.memory_refused_once(program, why);
+            self.memory_refused_once(Subject::Program(program), why);
             let widened = self.draws.lock().unwrap().widen(program, &facts);
             match widened {
                 Ok(pipeline) => {
@@ -2113,7 +2244,7 @@ impl Resolve for DrawResolver {
                     Unresolved::ComputeDescriptor
                 }
                 Refused::Table(why, _) | Refused::Regions(why, _) => {
-                    self.memory_refused_once(program, why);
+                    self.memory_refused_once(Subject::Program(program), why);
                     Unresolved::Memory
                 }
             })?;
@@ -2126,7 +2257,7 @@ impl Resolve for DrawResolver {
             partly: walk.ended(WalkEnd::partly) as u64,
             not_given: (not_taken.len() + unheld + past_cap) as u64,
         };
-        let HeapRecordsGiven { given, ends, .. } = walk;
+        let WalkedRegions { given, ends, .. } = walk;
         let (base, len) = (given[0].region.base, given[0].region.len);
         // A dispatch that fits in three regions runs on the default entry,
         // also once the wide one is made.
@@ -2195,28 +2326,10 @@ impl Resolve for DrawResolver {
             let more: Vec<_> = given
                 .iter()
                 .enumerate()
-                .filter_map(|(n, g)| {
-                    let span = g.region.span();
-                    match g.opened_for {
-                        OpenedFor::Table => None,
-                        OpenedFor::LaterTable(parameter) => {
-                            Some(format!("region {n} {span} for root table {parameter}"))
-                        }
-                        OpenedFor::ViewHeap => {
-                            Some(format!("region {n} {span} from the view heap"))
-                        }
-                        OpenedFor::Buffer(from) => Some(format!(
-                            "region {n} {span} from root table {} slot {}",
-                            from.parameter, from.slot
-                        )),
-                        OpenedFor::HeapRecord(index) => Some(format!(
-                            "region {n} {span} from the heap record {} (root constant {}[{}])",
-                            index.record, index.parameter, index.word
-                        )),
-                        OpenedFor::Learned => {
-                            Some(format!("region {n} {span} learned from a stop"))
-                        }
-                    }
+                .skip(1)
+                .map(|(n, g)| {
+                    let (base, len) = written_span(&g.region);
+                    format!("region {n} {base:#x}+{len:#x} {}", g.opened_for)
                 })
                 .collect();
             // A heap the table's region holds: said so, as region 0's.
@@ -2664,9 +2777,9 @@ impl DrawResolver {
         }
         // A mesh draw is made only under a mesh pipeline, which fetches
         // nothing.
-        let wave_dwords = match work {
+        let mesh_facts = match work {
             Work::Draw(_) => None,
-            Work::Mesh(_) => Some(facts.mesh.ok_or(Unresolved::MeshDispatch)?),
+            Work::Mesh(_) => Some(facts.mesh.as_deref().ok_or(Unresolved::MeshDispatch)?),
         };
         let fetched = match work {
             Work::Draw(drawn) => fetch_buffer(&facts, drawn).inspect_err(|_| {
@@ -2785,6 +2898,17 @@ impl DrawResolver {
             .map_or((None, Region::NONE), |(memory1, region1)| {
                 (Some(memory1), region1)
             });
+        // Before any ring space or `waves` buffer is taken, as it can
+        // refuse the draw.
+        let given = mesh_facts
+            .map(|mesh| {
+                let first = [
+                    (memory.unwrap_or_default(), region),
+                    (memory1.unwrap_or_default(), region1),
+                ];
+                self.mesh_regions(draw, mesh, first)
+            })
+            .transpose()?;
         let made = format!("made {}", draw.description);
         let first = !self.inner.lock().unwrap().logged.contains(&made);
         let fetch_lines = match (&facts.fetch, &fetched, work) {
@@ -2826,29 +2950,32 @@ impl DrawResolver {
         let words = image.map(|(words, ..)| words);
         let regions = [region, region1];
         // One block for a draw; one for each pass of a mesh draw.
-        let blocks: Vec<(Vec<u32>, u32)> = match work {
-            Work::Draw(_) => {
+        let blocks: Vec<(Vec<u32>, u32)> = match (work, &given) {
+            (Work::Mesh(mesh), Some(MeshGiven { walked, low, .. })) => {
+                let regions: Vec<_> = walked.given.iter().map(|g| g.region.1).collect();
+                let mask = launch.prim_mask_sgpr;
+                mesh_passes(mesh.groups)
+                    .map(|(first, groups)| {
+                        let block = mesh_pass_launch(&sgprs, mask, &regions, *low, words, first);
+                        (block, groups)
+                    })
+                    .collect()
+            }
+            _ => {
                 let block = draw_launch(&sgprs, launch.prim_mask_sgpr, regions, buffer, words);
                 vec![(block, 0)]
             }
-            Work::Mesh(mesh) => mesh_passes(mesh.groups)
-                .map(|(first, groups)| {
-                    let block =
-                        mesh_pass_launch(&sgprs, launch.prim_mask_sgpr, regions, words, first);
-                    (block, groups)
-                })
-                .collect(),
         };
         let slots = facts.stop_slots.iter().sum();
         let mut inner = self.inner.lock().unwrap();
         let subject = Subject::Description(draw.description);
         // Made before any ring space is taken: it is what can fail.
-        let waves = match (work, wave_dwords) {
-            (Work::Mesh(mesh), Some(wave_dwords)) => {
+        let waves = match (work, mesh_facts) {
+            (Work::Mesh(mesh), Some(facts)) => {
                 // A draw of 0 groups runs no pass; it still gets a buffer,
                 // as a buffer of 0 bytes cannot be made.
                 let pass = mesh.groups.clamp(1, MESH_GROUPS_PER_PASS);
-                let bytes = waves_bytes(pass, wave_dwords).ok_or_else(|| {
+                let bytes = waves_bytes(pass, facts.wave_dwords).ok_or_else(|| {
                     inner.arguments_refused(subject, ArgumentsRefusal::WavesBytes)
                 })?;
                 Some(self.waves(&mut inner, subject, bytes)?)
@@ -2879,6 +3006,15 @@ impl DrawResolver {
             eprintln!("[graphics] resolve: {}", made_line(draw, &what));
             for line in fetch_lines {
                 eprintln!("[graphics] resolve: {line}");
+            }
+            if let Some(MeshGiven {
+                walked,
+                low,
+                buffers,
+            }) = &given
+            {
+                let line = mesh_regions_line(*low, buffers, walked, read_span);
+                eprintln!("[graphics] resolve: {subject}: {line}");
             }
         }
         inner.push_pending(Pending {
@@ -2944,7 +3080,20 @@ impl DrawResolver {
             fill,
             image: image.map(|(_, table, _)| table.ptr),
         };
-        Ok((arguments, waves.map(|waves| (waves, launches))))
+        let passes = waves.zip(given).map(|(waves, given)| Passes {
+            waves,
+            passes: launches,
+            // A region not given is bound to the first's buffer, as above.
+            memory: std::array::from_fn(|n| match given.walked.given.get(n) {
+                Some(&GivenRegion {
+                    region: (at, region),
+                    ..
+                }) if region.dwords != 0 => at,
+                _ => memory,
+            }),
+            slots_passed_over: given.walked.ended(|end| end != WalkEnd::Whole) as u64,
+        });
+        Ok((arguments, passes))
     }
 
     /// The `waves` buffer, made or grown now to hold `bytes`, a pass of a

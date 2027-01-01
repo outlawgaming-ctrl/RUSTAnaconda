@@ -51,9 +51,8 @@ const DWORD: usize = 4;
 // is bound to `memory` again when it gives no second region (its
 // header's count is 0).
 use anaconda_d3d12::gpu::draw::{
-    COMPUTE_LAUNCH_ROOT as LAUNCH, COMPUTE_MEMORY1_ROOT as MEMORY1, COMPUTE_MEMORY_ROOT as MEMORY,
-    COMPUTE_STOPS_ROOT as STOPS, COMPUTE_WAVES_ROOT as WAVES,
-    COMPUTE_WRITABLE_MEMORY_ROOTS as WRITABLE_MEMORY,
+    COMPUTE_LAUNCH_ROOT as LAUNCH, COMPUTE_STOPS_ROOT as STOPS, COMPUTE_WAVES_ROOT as WAVES,
+    COMPUTE_WRITABLE_MEMORY_ROOTS as WRITABLE_MEMORY, MESH_MEMORY_ROOTS as MESH_MEMORY,
 };
 use draw::Counter;
 
@@ -167,7 +166,7 @@ fn every_program_of_part_leaves_each_wave_as_the_interpreter_does(part: usize) {
     assert!(refused.is_empty(), "{}", refused.join("\n"));
     corpus::check_all(&programs, |lowered, before, image, launch, waves| {
         let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
-        run(&gpu, &root, &code, before, image, None, launch, waves)
+        run(&gpu, &root, &code, before, &[image], launch, waves)
     });
 }
 
@@ -191,7 +190,7 @@ fn every_fetch_leaves_each_wave_as_the_interpreter_does() {
     let mut compiled = Compiled::default();
     corpus::check_fetching(|lowered, before, image, launch, waves| {
         let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
-        run(&gpu, &root, &code, before, image, None, launch, waves)
+        run(&gpu, &root, &code, before, &[image], launch, waves)
     });
 }
 
@@ -205,7 +204,7 @@ fn a_pixels_helper_lanes_leave_each_wave_as_the_interpreter_does() {
     let mut compiled = Compiled::default();
     corpus::check_helpers(|lowered, before, image, launch, waves| {
         let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
-        run(&gpu, &root, &code, before, image, None, launch, waves)
+        run(&gpu, &root, &code, before, &[image], launch, waves)
     });
 }
 
@@ -346,7 +345,7 @@ fn a_scalar_load_partly_or_wholly_past_its_bound_leaves_each_wave_as_the_interpr
     let mut compiled = Compiled::default();
     corpus::check_all(&programs, |lowered, before, image, launch, waves| {
         let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
-        run(&gpu, &root, &code, before, image, None, launch, waves)
+        run(&gpu, &root, &code, before, &[image], launch, waves)
     });
 }
 
@@ -401,8 +400,7 @@ fn a_load_reads_the_first_region_where_it_gives_the_address_else_the_second() {
         &root,
         &code,
         &before,
-        &first,
-        Some(&second),
+        &[&first, &second],
         &launch,
         worlds.len(),
     );
@@ -524,18 +522,17 @@ fn pipeline(gpu: &GpuContext, root: &ID3D12RootSignature, code: &[u8]) -> ID3D12
 }
 
 /// Runs a lowered shader's compiled `code` on the `waves` waves of
-/// `before`, one thread a wave, with the memory `image`, the second
-/// region's `image1` (with none, `image` is bound again) and the `launch`
-/// block, and gives their states back: uploaded, run in place, and read
-/// back.
+/// `before`, one thread a wave, with `images` bound as its memory regions
+/// in order (`memory1` the first again when it is alone, and those past
+/// the second only over `root`s of a mesh pass) and the `launch` block,
+/// and gives their states back: uploaded, run in place, and read back.
 #[allow(clippy::too_many_arguments)]
 fn run(
     gpu: &GpuContext,
     root: &ID3D12RootSignature,
     code: &ID3DBlob,
     before: &[u32],
-    image: &[u32],
-    image1: Option<&[u32]>,
+    images: &[&[u32]],
     launch: &[u32],
     waves: usize,
 ) -> Vec<u32> {
@@ -552,8 +549,7 @@ fn run(
 
     let upload = uploaded(device, before);
     // The shader reads the memory where it was uploaded.
-    let memory = uploaded(device, image);
-    let memory1 = image1.map_or_else(|| memory.clone(), |image1| uploaded(device, image1));
+    let memory: Vec<_> = images.iter().map(|image| uploaded(device, image)).collect();
     let launch = uploaded(device, launch);
     let mut desc = buffer_desc(bytes as u64);
     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -583,9 +579,15 @@ fn run(
         list.SetComputeRootSignature(root);
         list.SetPipelineState(&pipeline);
         list.SetComputeRootUnorderedAccessView(WAVES, states.GetGPUVirtualAddress());
-        list.SetComputeRootShaderResourceView(MEMORY, memory.GetGPUVirtualAddress());
         list.SetComputeRootShaderResourceView(LAUNCH, launch.GetGPUVirtualAddress());
-        list.SetComputeRootShaderResourceView(MEMORY1, memory1.GetGPUVirtualAddress());
+        for (n, root) in MESH_MEMORY
+            .into_iter()
+            .enumerate()
+            .take(memory.len().max(2))
+        {
+            let region = memory.get(n).unwrap_or(&memory[0]);
+            list.SetComputeRootShaderResourceView(root, region.GetGPUVirtualAddress());
+        }
         list.Dispatch(waves as u32, 1, 1);
         list.ResourceBarrier(&[transition(
             &states,

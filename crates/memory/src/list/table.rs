@@ -444,10 +444,31 @@ pub struct ReadDescriptor {
 }
 
 impl ReadDescriptor {
+    /// The descriptor of the dwords `raw`, its buffer checked against
+    /// `checked` when there are any to check it against.
+    pub(super) fn of(
+        raw: [u32; DESCRIPTOR_DWORDS],
+        checked: Option<&WriteTargets>,
+    ) -> ReadDescriptor {
+        let v_sharp = std::array::from_fn::<_, V_DWORDS, _>(|i| raw[i]);
+        let decoded = match scalar_descriptor(v_sharp) {
+            Ok(buffer) => {
+                let bytes = buffer.bound.map_or(u64::from(u32::MAX), u64::from);
+                TableDescriptor::Buffer {
+                    base: buffer.base,
+                    bytes,
+                    overlaps: checked.map(|t| t.overlaps(buffer.base, bytes)),
+                }
+            }
+            Err(_) => TableDescriptor::NotBuffer,
+        };
+        ReadDescriptor { raw, decoded }
+    }
+
     /// The view the host's record in it says
     /// ([`BufferView::from_descriptor`]), or `None` for bytes the host did
     /// not write.
-    fn recorded(&self) -> Option<BufferView> {
+    pub(super) fn recorded(&self) -> Option<BufferView> {
         // On the stack: it is asked more than once for each descriptor of
         // every dispatch whose tables are read.
         let mut bytes = [0u8; DESCRIPTOR_BYTES];
@@ -551,19 +572,7 @@ impl TableRead {
                 .chunks_exact(DESCRIPTOR_BYTES)
                 .map(|d| {
                     let raw = std::array::from_fn(|i| u32_at(d, i * WORD_BYTES));
-                    let v_sharp = std::array::from_fn::<_, V_DWORDS, _>(|i| raw[i]);
-                    let decoded = match scalar_descriptor(v_sharp) {
-                        Ok(buffer) => {
-                            let bytes = buffer.bound.map_or(u64::from(u32::MAX), u64::from);
-                            TableDescriptor::Buffer {
-                                base: buffer.base,
-                                bytes,
-                                overlaps: checked.map(|t| t.overlaps(buffer.base, bytes)),
-                            }
-                        }
-                        Err(_) => TableDescriptor::NotBuffer,
-                    };
-                    ReadDescriptor { raw, decoded }
+                    ReadDescriptor::of(raw, checked)
                 })
                 .collect::<Vec<_>>()
         });

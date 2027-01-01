@@ -93,6 +93,64 @@ fn the_wave_entry_launches_each_wave_as_mesh_launch_does() {
 }
 
 #[test]
+fn a_mesh_lowerings_waves_read_eight_regions_and_agree_with_lower_on_the_rest() {
+    // buffer_load_dword v8, v1, s[0:3], 0 offen; buffer_store_dwordx2
+    // v[4:5], v1, s[0:3], 0 offen, which stops by name in both.
+    let program = [0xe030_1000, 0x8000_0801, 0xe074_1000, 0x8000_0401, ENDPGM];
+    let (two, eight) = (
+        lower(&program, STEP_LIMIT),
+        lower_mesh(&program, STEP_LIMIT),
+    );
+    assert_eq!((two.memory_regions(), eight.memory_regions()), (2, 8));
+    assert_eq!(eight.stops(), two.stops());
+    assert!(!two.stops().is_empty(), "the load's and the store's");
+    assert_eq!(eight.layout, two.layout);
+    assert_eq!(eight.cost, two.cost);
+    assert_eq!(assembly(&eight), assembly(&two));
+    assert_eq!(eight.miss_dwords(), 0, "only a compute entry reports one");
+    let waves = eight.mesh_waves().unwrap();
+    for (n, register) in [0, 3, 7, 8, 9, 10, 11, 12].into_iter().enumerate() {
+        let buffer = region_buffer(n);
+        for line in [
+            format!("StructuredBuffer<uint> {buffer} : register(t{register});"),
+            format!("return {buffer}[index];"),
+            format!("{buffer}_load(n == {n}u ? index : 0u)"),
+        ] {
+            assert_eq!(waves.matches(&line).count(), 1, "{line}");
+        }
+    }
+    assert!(!waves.contains("RWByteAddressBuffer"), "read only");
+    assert!(!waves.contains("memory8") && !waves.contains("missed"));
+    // `launch`, the image and the shared functions' tables.
+    let taken = [
+        1,
+        crate::IMAGE_REGISTER,
+        crate::SHAPE_ROWS_REGISTER,
+        crate::SHAPE_ARGS_REGISTER,
+    ];
+    assert!(READ_MEMORY_REGISTERS.iter().all(|r| !taken.contains(r)));
+}
+
+#[test]
+fn only_the_low_regions_of_a_mesh_lowering_answer_a_32_bit_address() {
+    let waves = lower_mesh(&[ENDPGM], STEP_LIMIT).mesh_waves().unwrap();
+    // The count is where `mesh_launch` puts it, after the last header.
+    for line in [
+        constant("MEMORY_REGIONS", COMPUTE_REGIONS),
+        constant("LAUNCH_LOW_REGIONS", launch_region(COMPUTE_REGIONS)),
+        "uint answering = address.y == 0u ? launch[LAUNCH_LOW_REGIONS] : MEMORY_REGIONS;"
+            .to_string(),
+        "at = n <= answering ? at : uint2(0u, 0u);".to_string(),
+    ] {
+        assert!(waves.contains(&line), "{line}");
+    }
+    let regions = [crate::Region::NONE; 2];
+    let block = crate::mesh_pass_launch(&[], None, &regions, 2, None, 0);
+    assert_eq!(block.len(), launch_region(COMPUTE_REGIONS) + 1);
+    assert_eq!(block.last(), Some(&2));
+}
+
+#[test]
 fn the_assembly_entry_reads_the_waves_by_the_crates_constants() {
     let lowered = exporting();
     let hlsl = assembly(&lowered).unwrap();

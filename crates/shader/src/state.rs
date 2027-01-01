@@ -217,27 +217,31 @@ pub(crate) const LAUNCH_GROUP_SGPR: usize = LAUNCH_FIRST_GROUP + 1;
 /// ([`LAUNCH_REGION`]): a compute program's `memory2`
 /// ([`WRITABLE_MEMORY2_REGISTER`](crate::WRITABLE_MEMORY2_REGISTER)),
 /// which holds the buffers its table slots name that neither of the
-/// first two holds. All zero for a draw or a mesh pass, which are given
-/// two regions, and for a dispatch given fewer than three. After the
+/// first two holds, or a mesh shader's waves'. All zero for a draw that is
+/// not a mesh draw, which is given two regions, and for a dispatch or mesh
+/// draw given fewer than three. After the
 /// group's SGPR, so the offsets before it did not move. The block of a
-/// wide compute entry ([`COMPUTE_REGIONS`]) goes on with the header of
-/// each region after the third, in order ([`launch_region`]). A compute
-/// pass's block ends with its dispatch's groups in x and in y, after its
-/// entry's last region.
+/// wide compute entry or a mesh pass ([`COMPUTE_REGIONS`]) goes on with
+/// the header of each region after the third, in order
+/// ([`launch_region`]). A compute pass's block ends with its dispatch's
+/// groups in x and in y, after its entry's last region; a mesh pass's with
+/// how many of its regions answer a 32-bit address (§12.4 step 86).
 pub(crate) const LAUNCH_REGION2: usize = LAUNCH_GROUP_SGPR + 1;
 /// Where the rest of the tail starts: the given bits of the program's
 /// scalar-load sites, one bit a site and 32 to a dword, then each site's
 /// dwords in site order (shader resources plan D1). No program has sites
 /// yet, so today a draw's block ends here; a compute entry's ends with its
-/// dispatch's groups after its last region's header, and its sites would
-/// start after them.
+/// dispatch's groups after its last region's header and a mesh pass's with
+/// its low regions' count there, and its sites would start after them.
 pub(crate) const LAUNCH_SITES: usize = LAUNCH_REGION2 + REGION_DWORDS;
 
 /// The memory regions a compute program's waves are given at most:
 /// `memory` to `memory7`, by its wide entry
 /// ([`lower_compute_wide`](crate::lower_compute_wide)), made only for a
-/// program whose dispatch wants more than [`COMPUTE_REGIONS_FIRST`]. A
-/// draw and a mesh pass are given the first two.
+/// program whose dispatch wants more than [`COMPUTE_REGIONS_FIRST`]; and
+/// those every mesh shader's waves are given
+/// ([`lower_mesh`](crate::lower_mesh)). A draw's other entries, a mesh
+/// draw's pixel entry among them, read the first two.
 pub const COMPUTE_REGIONS: usize = 8;
 /// The memory regions a compute program's entry is given until a
 /// dispatch of it wants more ([`Layout::compute_launch`]): `memory`,
@@ -246,8 +250,10 @@ pub const COMPUTE_REGIONS_FIRST: usize = 3;
 
 /// Where region `n`'s header ([`REGION_DWORDS`] long) starts in the
 /// launch block: [`LAUNCH_REGION`], [`LAUNCH_REGION1`], then the third and
-/// each after it in order from [`LAUNCH_REGION2`]. For `n` the count of a
-/// compute entry's regions, where its dispatch's groups in x and in y are.
+/// each after it in order from [`LAUNCH_REGION2`]. For `n` the count of an
+/// entry's regions, where a compute entry's dispatch's groups in x and in y
+/// are, or how many regions of a mesh shader's waves answer a 32-bit
+/// address.
 pub(crate) const fn launch_region(n: usize) -> usize {
     match n {
         0 => LAUNCH_REGION,
@@ -325,16 +331,17 @@ pub fn draw_launch(
 /// [`Layout::mesh_launch`] makes it. The compute entry's waves and the
 /// assembly and pixel entries of the pass's draw all read it.
 ///
-/// Panics as [`draw_launch`] does.
+/// Panics as [`draw_launch`] and [`Layout::mesh_launch`] do.
 pub fn mesh_pass_launch(
     sgprs: &[(u8, u32)],
     prim_mask_sgpr: Option<u8>,
-    regions: [Region; 2],
+    regions: &[Region],
+    low: usize,
     image: Option<[u32; 8]>,
     first_group: u32,
 ) -> Vec<u32> {
     let wave = launched(sgprs, prim_mask_sgpr);
-    Layout::default().mesh_launch(&wave, regions, image, first_group)
+    Layout::default().mesh_launch(&wave, regions, low, image, first_group)
 }
 
 /// The dwords each launch block of [`compute_pass_launches`] starts at a
@@ -649,15 +656,32 @@ impl Layout {
     /// every wave of the pass is launched with before its place in its
     /// group is set; the waves read no image (a program that samples has
     /// no compute entry, [`Lowered::mesh_waves`](crate::Lowered::mesh_waves)).
+    /// The waves are given `regions`, at most [`COMPUTE_REGIONS`], the
+    /// pass's other entries the first two: the headers go on from
+    /// [`LAUNCH_REGION2`] ([`launch_region`]), [`Region::NONE`] for each
+    /// not given, then `low`, how many of the first of them answer a
+    /// 32-bit address (docs/shader-draw-form.md §12.4 step 86).
+    ///
+    /// Panics when `regions` are more, or `low` is more than they are.
     pub fn mesh_launch(
         &self,
         wave: &Wave64,
-        regions: [Region; 2],
+        regions: &[Region],
+        low: usize,
         image: Option<[u32; 8]>,
         first_group: u32,
     ) -> Vec<u32> {
-        let mut block = self.launch(wave, regions, None, image);
+        assert!(
+            low <= regions.len() && regions.len() <= COMPUTE_REGIONS,
+            "{low} low regions of {}: a mesh shader's waves have {COMPUTE_REGIONS}",
+            regions.len()
+        );
+        let region = |n| regions.get(n).copied().unwrap_or(Region::NONE);
+        let mut block = self.launch(wave, [region(0), region(1)], None, image);
         block[LAUNCH_FIRST_GROUP] = first_group;
+        block.truncate(LAUNCH_REGION2);
+        block.extend((2..COMPUTE_REGIONS).flat_map(|n| region(n).header()));
+        block.push(low as u32);
         block
     }
 
@@ -1125,11 +1149,19 @@ mod tests {
                 "region {n}'s header"
             );
         }
-        // A mesh pass's block: the same, with its first group.
-        let mesh = layout.mesh_launch(&wave, [region, second], None, 7);
-        assert_eq!(mesh.len(), LAUNCH_SITES);
+        // A mesh pass's block: the draw's with its first group, then each
+        // later region's header, none for those not given, then how many
+        // answer a 32-bit address. Its pixel entry reads the first two.
+        let given = [region, second, third, fourth];
+        let mesh = layout.mesh_launch(&wave, &given, 3, None, 7);
+        assert_eq!(mesh.len(), launch_region(COMPUTE_REGIONS) + 1);
         assert_eq!(mesh[..LAUNCH_FIRST_GROUP], block[..LAUNCH_FIRST_GROUP]);
-        assert_eq!(mesh[LAUNCH_FIRST_GROUP], 7);
+        assert_eq!(mesh[LAUNCH_FIRST_GROUP..LAUNCH_REGION2], [7, 0]);
+        for n in 0..COMPUTE_REGIONS {
+            let header = given.get(n).copied().unwrap_or(Region::NONE).header();
+            assert_eq!(mesh[launch_region(n)..][..REGION_DWORDS], header, "{n}");
+        }
+        assert_eq!(mesh[launch_region(COMPUTE_REGIONS)], 3);
         // The binding holds the dwords alone, at index 0.
         assert_eq!(memory_image(&wave.memory), [7, 8, 9]);
         let empty = Memory {
@@ -1198,6 +1230,12 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "3 low regions of 2")]
+    fn a_mesh_pass_says_no_more_low_regions_than_it_is_given() {
+        mesh_pass_launch(&[], None, &[Region::NONE; 2], 3, None, 0);
+    }
+
+    #[test]
     fn a_mesh_pass_block_is_the_draws_with_its_first_group() {
         let sgprs = [(8, 0x3456_7890), (9, 0x12)];
         let region = Region {
@@ -1206,7 +1244,7 @@ mod tests {
         };
         let regions = [region, Region::NONE];
         let draw = draw_launch(&sgprs, Some(10), regions, None, None);
-        let pass = mesh_pass_launch(&sgprs, Some(10), regions, None, 64);
+        let pass = mesh_pass_launch(&sgprs, Some(10), &regions, 2, None, 64);
         assert_eq!(pass[..LAUNCH_FIRST_GROUP], draw[..LAUNCH_FIRST_GROUP]);
         assert_eq!(pass[LAUNCH_FIRST_GROUP], 64);
         // The pixel entry of the pass samples the image the block names.
@@ -1221,7 +1259,7 @@ mod tests {
             sw_mode: 0,
             kind: anaconda_wave::image::IMG_2D,
         };
-        let pass = mesh_pass_launch(&sgprs, Some(10), regions, Some(t.words()), 0);
+        let pass = mesh_pass_launch(&sgprs, Some(10), &regions, 2, Some(t.words()), 0);
         assert_eq!(pass[LAUNCH_IMAGE], 1);
         assert_eq!(pass[LAUNCH_IMAGE_WORDS..LAUNCH_IMAGE_SIZE], t.words());
     }

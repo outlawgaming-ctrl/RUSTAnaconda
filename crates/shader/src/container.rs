@@ -961,6 +961,11 @@ pub struct MeshEntry {
     /// ([`Layout::wave_dwords`](crate::Layout::wave_dwords)): a pass of
     /// `groups` groups needs `2 * groups` of them.
     pub wave_dwords: usize,
+    /// The descriptor table slots the stage's rows name, root parameter
+    /// and slot, once each ([`Evidence::table_slots`]): a draw's waves are
+    /// given the regions of the buffers in them
+    /// (docs/shader-draw-form.md §12.4 step 86).
+    pub table_slots: Vec<(u8, u16)>,
 }
 
 impl DrawEntry {
@@ -1130,12 +1135,15 @@ pub fn pixel_entry(
 /// [`vertex_entry`]'s (docs/shader-draw-form.md §12.3), or why it is not
 /// made; and what its lowering hands on to the pixel
 /// ([`Lowered::handed_on`]), none when the container is not read or is
-/// not of [`PRIMITIVE_STAGE`]. The program is lowered for whole waves
-/// ([`crate::lower`]); the entry's `hlsl` is its assembly entry
+/// not of [`PRIMITIVE_STAGE`]. The program is lowered for a mesh shader's
+/// waves ([`crate::lower_mesh`]); the entry's `hlsl` is its assembly entry
 /// ([`crate::assembly`]), its `mesh` the compute entry of its waves, and
 /// [`stop_names`](DrawEntry::stop_names) those of a mesh shader. A mesh
 /// shader has no fetch. A wave stops at [`StepLimits::mesh`] steps of
-/// `limits`.
+/// `limits`. When the table slots its rows name are refused though its
+/// launch is not (a slot past 64 Ki descriptors), its
+/// [`user_sgprs`](DrawEntry::user_sgprs) are that refusal, as no region
+/// would be given for what it reads there.
 pub fn mesh_entry(
     container: &[u8],
     limits: StepLimits,
@@ -1144,21 +1152,29 @@ pub fn mesh_entry(
         .map_err(|error| format!("not read: {error}"))
         .and_then(|shader| match shader.hardware_stage {
             PRIMITIVE_STAGE => Ok((
-                shader.evidence.launch_sgprs(),
-                crate::lower(&shader.program, limits.mesh),
+                (
+                    shader.evidence.launch_sgprs(),
+                    shader.evidence.table_slots(),
+                ),
+                crate::lower_mesh(&shader.program, limits.mesh),
             )),
             stage => Err(format!(
                 "not made: hardware stage {stage}, not the primitive stage {PRIMITIVE_STAGE}"
             )),
         });
     let handed_on = mesh.as_ref().ok().map(|(_, lowered)| lowered.handed_on());
-    let mesh = mesh.and_then(|(user_sgprs, lowered)| {
+    let mesh = mesh.and_then(|((user_sgprs, table_slots), lowered)| {
         let waves_hlsl = lowered.mesh_waves().map_err(|e| format!("not made: {e}"))?;
+        let (user_sgprs, table_slots) = match table_slots {
+            Ok(slots) => (user_sgprs, slots),
+            Err(why) => (user_sgprs.and(Err(why)), Vec::new()),
+        };
         let made = entry(crate::assembly(&lowered), &lowered, user_sgprs)?;
         Ok(DrawEntry {
             mesh: Some(MeshEntry {
                 waves_hlsl,
                 wave_dwords: lowered.layout.wave_dwords(),
+                table_slots,
             }),
             ..made
         })

@@ -524,7 +524,7 @@ if (ld(STATUS) != ENDED)
     /// not given (docs/shader-draw-form.md §12.4 step 56): a wide entry's
     /// only, so every other entry's text stays as it was, byte for byte.
     fn reports_miss(&self) -> bool {
-        self.regions > COMPUTE_REGIONS_FIRST
+        self.writable && self.regions > COMPUTE_REGIONS_FIRST
     }
 
     /// What the one-wave compute entry calls for a wave that stopped; the

@@ -773,8 +773,10 @@ pub struct Executed {
     /// step 61), reported with the next execute as `stops_reached` is.
     pub step_limits_hit: u64,
     /// Named table slots the made dispatches passed over with no region,
-    /// their buffer in no held commit (`Hatch::SlotInNoCommitPassedOver`,
-    /// docs/shader-draw-form.md §12.4 step 48).
+    /// their buffer in no held commit, and those of the made mesh draws
+    /// whose buffer the waves were not given to its end
+    /// (`Hatch::SlotInNoCommitPassedOver`, docs/shader-draw-form.md §12.4
+    /// steps 48 and 86).
     pub slots_in_no_commit: u64,
     /// View heap records of made dispatches, over held memory, whose
     /// buffer was given regions for part of its span or none of it

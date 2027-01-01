@@ -5,10 +5,15 @@
 //! buffer, by the rules of `anaconda_wave::mesh::assemble`.
 
 use crate::draw::{exports, stage_fields, FIRST_REASON_SLOT, STEP_LIMIT_SLOT};
+use crate::emit::{region_buffer, Emitter};
 use crate::state::{
-    ExportFlags, ExportSlot, Slot, Status, ALLOC, ALLOC_SENT, LAUNCH_FIRST_GROUP, SLOTS, STATUS,
+    launch_region, ExportFlags, ExportSlot, Slot, Status, ALLOC, ALLOC_SENT, LAUNCH_FIRST_GROUP,
+    SLOTS, STATUS,
 };
-use crate::{draw_stop_names, indented, DrawError, Lowered, Stop, PARAMETERS_OUT, VERTEX_STOPS};
+use crate::{
+    draw_stop_names, indented, lowered, DrawError, Lowered, Stop, COMPUTE_REGIONS,
+    MEMORY1_REGISTER, PARAMETERS_OUT, VERTEX_STOPS,
+};
 use anaconda_rdna::{EXP_PARAM_FIRST, EXP_POS_FIRST, EXP_PRIM};
 use anaconda_wave::access::DWORD_BITS;
 use anaconda_wave::export::{Kind, FIELDS, INACTIVE, SOURCES};
@@ -25,6 +30,11 @@ use std::fmt::Write;
 /// `waves` (u0), read as a resource. t0 to t3 are the draw's (`memory`,
 /// `launch`, the sampled image and `memory1`).
 pub const WAVES_REGISTER: u8 = 4;
+/// The SRV register of each region's buffer of a mesh shader's waves
+/// ([`lower_mesh`]), in region order: `memory` and `memory1` where every
+/// entry has them, then `memory2` and on after the last register another
+/// entry uses ([`SHAPE_ARGS_REGISTER`](crate::SHAPE_ARGS_REGISTER)).
+pub const READ_MEMORY_REGISTERS: [u8; COMPUTE_REGIONS] = [0, MEMORY1_REGISTER, 7, 8, 9, 10, 11, 12];
 
 /// Host vertices of a primitive: its corners.
 const CORNERS: usize = 3;
@@ -102,9 +112,56 @@ pub fn mesh_stop_names(stops: &[Stop]) -> Vec<String> {
     names
 }
 
+/// As [`lower`](crate::lower), for the waves of a mesh shader, which are
+/// given [`COMPUTE_REGIONS`] memory regions to read, each at its register
+/// ([`READ_MEMORY_REGISTERS`]), at once and not once a draw wants them as
+/// a compute program's are ([`lower_compute_wide`](crate::lower_compute_wide)):
+/// no mesh draw seen fits in fewer than three (docs/shader-draw-form.md
+/// §12.4 step 86). It agrees with [`lower`](crate::lower)'s on everything
+/// but how it reads memory: the stops, the layout and the assembly entry.
+pub fn lower_mesh(program: &[u32], step_limit: u32) -> Lowered {
+    let mut emitter = Emitter::new(program, LANES);
+    emitter.regions = COMPUTE_REGIONS;
+    lowered(emitter, step_limit)
+}
+
+/// The declarations of the `regions` memory regions a mesh shader's waves
+/// read ([`READ_MEMORY_REGISTERS`]), before the program: their dword
+/// readers, as [`READ_MEMORY`](crate::READ_MEMORY)'s, where the launch
+/// block says how many answer a 32-bit address
+/// ([`Layout::mesh_launch`](crate::Layout::mesh_launch)), and the
+/// functions that find a region by its number.
+pub(crate) fn read_memory(regions: usize) -> String {
+    let mut text = format!(
+        "
+// The memory regions a wave is given.
+static const uint MEMORY_REGIONS = {regions}u;
+// Where the launch block holds how many of them answer a 32-bit address.
+static const uint LAUNCH_LOW_REGIONS = {}u;
+",
+        launch_region(regions)
+    );
+    for (n, register) in READ_MEMORY_REGISTERS.iter().enumerate().take(regions) {
+        let buffer = region_buffer(n);
+        let _ = write!(
+            text,
+            "StructuredBuffer<uint> {buffer} : register(t{register});
+
+uint {buffer}_load(uint index)
+{{
+return {buffer}[index];
+}}
+"
+        );
+    }
+    text + &crate::region_functions(regions)
+}
+
 impl Lowered {
     /// The compute entry of a mesh shader's waves (docs/shader-draw-form.md
-    /// §12.3), from a program lowered for whole waves ([`lower`](crate::lower)):
+    /// §12.3), from a program lowered for them ([`lower_mesh`]; one
+    /// lowered by [`lower`](crate::lower) reads two regions of the same
+    /// launch block):
     /// HLSL for [`PROFILE`](crate::PROFILE), entry point
     /// [`ENTRY`](crate::ENTRY), with the bindings of [`Lowered::hlsl`].
     /// Thread `x` of a pass runs wave `x % 2` of group `first + x / 2`,
@@ -139,7 +196,7 @@ impl Lowered {
             let _ = writeln!(text, "static const uint {name} = {value}u;");
         }
         text += crate::COMPUTE_STATE;
-        text += crate::READ_MEMORY;
+        text += &crate::memory_state(false, self.regions);
         text += &self.program;
         text += "
 [numthreads(1, 1, 1)]

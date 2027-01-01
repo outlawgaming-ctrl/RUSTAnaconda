@@ -753,6 +753,21 @@ fn a_draw_entry_and_a_mesh_entry_are_what_they_were_before_wide_entries() {
     assert_eq!(crate::tests::digest(&all), PINNED_DRAW_ENTRIES, "{all}");
 }
 
+#[test]
+fn a_wide_entry_is_what_it_was_before_wide_mesh_waves() {
+    // A store, an atomic and a load: a whole wide entry, prelude and
+    // memory declarations included, pinned before step 86 so that no
+    // compiled wide entry is compiled again for it.
+    let words = program(&[&STORE_X2[..], &ADD_GLC, &SCALAR_X2].concat());
+    let wide = lower_compute_wide(&words, STEP_LIMIT);
+    let entry = wide.compute_waves(GROUP_THREADS).unwrap();
+    assert_eq!(
+        crate::tests::digest(&entry),
+        7_591_582_458_515_780_499,
+        "{entry}"
+    );
+}
+
 /// [`a_draw_entry_and_a_mesh_entry_are_what_they_were_before_wide_entries`]'s
 /// digest, computed on the text before step 46: no draw or mesh entry
 /// changed with the wide compute entries. Moved only by the draw entry's

@@ -70,9 +70,21 @@ pub struct DrawFacts {
     /// The blend state the host pipeline was made with, for the draw
     /// probe's line ([`probe_line`]).
     pub blend: Blend,
-    /// For a mesh pipeline, the dwords of one wave's state in its `waves`
-    /// buffer (`crate::MeshPipeline::wave_dwords`); `None` for every other.
-    pub mesh: Option<usize>,
+    /// What a mesh pipeline's waves are run and given regions by; `None`
+    /// for every other. Shared, as every draw of the description reads it.
+    pub mesh: Option<Arc<MeshFacts>>,
+}
+
+/// What a mesh draw's waves are run and given memory regions by
+/// (`crate::MeshPipeline`, docs/shader-draw-form.md §12.4 step 86).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeshFacts {
+    /// The dwords of one wave's state in the `waves` buffer.
+    pub wave_dwords: usize,
+    /// The root arguments the mesh stage's own launch rows name.
+    pub sources: Vec<Source>,
+    /// The descriptor table slots they name, root parameter and slot.
+    pub table_slots: Vec<(u8, u16)>,
 }
 
 /// What a vertex entry's fetch plan reads of each vertex
@@ -118,7 +130,13 @@ impl DrawFacts {
             interpolates: pipeline.interpolates,
             image: pipeline.image,
             blend: pipeline.state.blend,
-            mesh: pipeline.mesh.map(|mesh| mesh.wave_dwords),
+            mesh: pipeline.mesh.map(|mesh| {
+                Arc::new(MeshFacts {
+                    wave_dwords: mesh.wave_dwords,
+                    sources: mesh.sources.to_vec(),
+                    table_slots: mesh.table_slots.to_vec(),
+                })
+            }),
         }
     }
 }
@@ -315,16 +333,7 @@ pub fn dispatch_buffers(
         {
             continue;
         }
-        let bytes: Vec<u8> = descriptor
-            .raw
-            .iter()
-            .flat_map(|d| d.to_le_bytes())
-            .collect();
-        let recorded = BufferView::from_descriptor(&bytes);
-        let title_written = recorded.is_none();
-        let view = recorded
-            .or_else(|| title_written_view(descriptor).filter(|_| !unserved))
-            .ok_or(refusal)?;
+        let (view, title_written) = slot_view(descriptor, unserved).ok_or(refusal)?;
         buffers.push(SlotBuffer {
             parameter,
             slot,
@@ -333,6 +342,46 @@ pub fn dispatch_buffers(
         });
     }
     Ok(buffers)
+}
+
+/// The buffers in the slots of `table` that `slots` name, from its
+/// `dwords` as the waves of a mesh draw find them
+/// (docs/shader-draw-form.md §12.4 step 86): those the waves are given
+/// regions for. Nothing is refused, as a slot is a guess of what the waves
+/// read: a slot holding no buffer (an image's T#, a buffer of no bytes) or
+/// past the dwords is passed over, and a wave that reads through it stops,
+/// counted.
+// shortcut: whether a view creation the host did not serve last named a
+// slot is not known here, unlike a dispatch's slots, so a wave is given the
+// buffer the bytes name; refuse it when the draw's resolver can ask.
+pub fn table_buffers(slots: &[(u8, u16)], table: &NamedTable, dwords: &[u32]) -> Vec<SlotBuffer> {
+    let named = slots
+        .iter()
+        .filter(|&&(parameter, _)| parameter == table.parameter);
+    let buffers = named.filter_map(|&(parameter, slot)| {
+        let at = usize::from(slot) * DESCRIPTOR_DWORDS;
+        let raw = dwords.get(at..at + DESCRIPTOR_DWORDS)?.try_into().ok()?;
+        let (view, title_written) = slot_view(&ReadDescriptor::of(raw, None), false)?;
+        Some(SlotBuffer {
+            parameter,
+            slot,
+            view,
+            title_written,
+        })
+    });
+    buffers.collect()
+}
+
+/// The buffer `descriptor` names and whether the title wrote its V# itself:
+/// the view the host's record in it says, else the bytes a title's V#
+/// bounds, unless a view creation the host did not serve last named the
+/// slot (`unserved`). `None` when it names neither.
+fn slot_view(descriptor: &ReadDescriptor, unserved: bool) -> Option<(BufferView, bool)> {
+    let recorded = descriptor.recorded().map(|view| (view, false));
+    recorded.or_else(|| {
+        let view = title_written_view(descriptor).filter(|_| !unserved)?;
+        Some((view, true))
+    })
 }
 
 /// The view of the bytes a V# the title wrote itself in `descriptor`
@@ -378,10 +427,15 @@ pub fn with_non_buffer_slots<'a, T, E>(
     }
 }
 
-/// What a region a dispatch's waves are given was opened for.
+/// What a region a dispatch's or a mesh draw's waves are given was opened
+/// for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenedFor {
-    /// The first table the launch names: the first region, always.
+    /// A mesh draw's root view: its first region, always, of no bytes when
+    /// it has none.
+    RootView,
+    /// The first table the launch names: a dispatch's first region, always,
+    /// and a mesh draw's second, of no bytes when it has none of its own.
     Table,
     /// The table of this root parameter, where no region before held its
     /// named slots ([`table_regions`]).
@@ -399,6 +453,29 @@ pub enum OpenedFor {
     Learned,
 }
 
+impl std::fmt::Display for OpenedFor {
+    /// As the line on a first made dispatch or mesh draw says it, after
+    /// the region.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpenedFor::RootView => write!(f, "from the root view"),
+            OpenedFor::Table => write!(f, "from the first table"),
+            OpenedFor::LaterTable(parameter) => write!(f, "for root table {parameter}"),
+            OpenedFor::ViewHeap => write!(f, "from the view heap"),
+            OpenedFor::Buffer(from) => {
+                let (parameter, slot) = (from.parameter, from.slot);
+                write!(f, "from root table {parameter} slot {slot}")
+            }
+            OpenedFor::HeapRecord(index) => write!(
+                f,
+                "from the heap record {} (root constant {}[{}])",
+                index.record, index.parameter, index.word
+            ),
+            OpenedFor::Learned => write!(f, "learned from a stop"),
+        }
+    }
+}
+
 /// What [`give_commit`] did for one address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CommitGiven {
@@ -414,12 +491,13 @@ pub(crate) enum CommitGiven {
     NotOpened,
 }
 
-/// Gives the region at `at` to a dispatch that has `given`, at most
-/// `most` in all, unless one of `given` holds it: in a held commit
+/// Gives the region at `at` to a dispatch or mesh draw that has `given`,
+/// at most `most` in all, unless one of `given` holds it: in a held commit
 /// (`held`), the region `open` gives there, opened for `opened_for`. A
-/// heap record's walk takes this step at each byte not given, a learned
-/// commit once at its base (docs/shader-draw-form.md §12.4 steps 52 and
-/// 56). At most one `held` lookup and one `open`.
+/// heap record's walk and a mesh draw's buffer's take this step at each
+/// byte not given, a learned commit once at its base
+/// (docs/shader-draw-form.md §12.4 steps 52, 86 and 56). At most one
+/// `held` lookup and one `open`.
 pub(crate) fn give_commit<R, E>(
     given: &mut Vec<GivenRegion<R>>,
     at: u64,
@@ -451,8 +529,9 @@ pub(crate) fn give_commit<R, E>(
     CommitGiven::Opened(base + len)
 }
 
-/// A memory region a dispatch's waves are given ([`dispatch_regions`]),
-/// of the opener's type, and what it was opened for.
+/// A memory region a dispatch's or a mesh draw's waves are given
+/// ([`dispatch_regions`], [`named_buffer_regions`]), of the opener's type,
+/// and what it was opened for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GivenRegion<R> {
     /// The region.
@@ -462,7 +541,7 @@ pub struct GivenRegion<R> {
 }
 
 /// Why [`heap_region`], [`table_regions`] or [`dispatch_regions`] gives a
-/// dispatch no regions.
+/// dispatch or a mesh draw no regions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RegionsRefusal<R, E> {
     /// A region could not be opened, for the opener's reason.
@@ -851,8 +930,8 @@ pub fn heap_indexes(map: &StageMap, dispatch: &ComputeDispatch<'_>) -> (Vec<Heap
     heap_records(&given, heap.bytes / DESCRIPTOR_BYTES as u64)
 }
 
-/// Where the walk over one heap record's buffer span ended
-/// ([`heap_record_regions`]).
+/// Where the walk over one buffer's span ended ([`heap_record_regions`],
+/// [`named_buffer_regions`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalkEnd {
     /// At the span's end: all of it is given.
@@ -862,7 +941,8 @@ pub enum WalkEnd {
     Shadowed,
     /// Before it began: no given region and no held commit holds the
     /// base. A constant that is no index may name such a record, so this
-    /// is no hatch: a wave that loads there stops, counted as any stop.
+    /// is no hatch there: a wave that loads there stops, counted as any
+    /// stop.
     Unheld,
     /// At this byte, in no held commit.
     Gap(u64),
@@ -895,12 +975,12 @@ impl std::fmt::Display for WalkEnd {
 }
 
 /// What [`heap_record_regions`] gave a dispatch for its heap records'
-/// buffers.
+/// buffers, or [`named_buffer_regions`] a mesh draw for its slots'.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HeapRecordsGiven<R> {
+pub struct WalkedRegions<R> {
     /// Every region given, those before first, in order.
     pub given: Vec<GivenRegion<R>>,
-    /// The regions opened for the heap records' buffers.
+    /// The regions opened by the walks.
     pub regions: usize,
     /// Where each buffer's walk ended, in order.
     pub ends: Vec<WalkEnd>,
@@ -909,8 +989,8 @@ pub struct HeapRecordsGiven<R> {
     pub wants_more: bool,
 }
 
-impl<R> HeapRecordsGiven<R> {
-    /// The records whose walk ended so.
+impl<R> WalkedRegions<R> {
+    /// The buffers whose walk ended so.
     pub fn ended(&self, end: impl Fn(WalkEnd) -> bool) -> usize {
         self.ends.iter().filter(|&&e| end(e)).count()
     }
@@ -930,18 +1010,105 @@ impl<R> HeapRecordsGiven<R> {
 /// counted, as before. At most one `held` lookup and one `open` per
 /// region given, and one `held` lookup per buffer more.
 pub fn heap_record_regions<R: Clone, E>(
-    mut given: Vec<GivenRegion<R>>,
+    given: Vec<GivenRegion<R>>,
     buffers: &[HeapBuffer],
+    most: usize,
+    held: impl Fn(u64) -> bool,
+    open: impl FnMut(u64) -> Result<R, E>,
+    span: impl Fn(&R) -> (u64, u64),
+) -> WalkedRegions<R> {
+    let buffers = buffers
+        .iter()
+        .map(|b| (b.view, OpenedFor::HeapRecord(b.index)));
+    walked_regions(given, buffers, most, held, open, span)
+}
+
+/// The regions a mesh draw's waves are given for the buffers its tables'
+/// slots name (docs/shader-draw-form.md §12.4 step 86), after `given`, its
+/// root view's and its tables' ([`table_regions`]), at most `most` in all;
+/// and how many of them answer a 32-bit address. First the buffers based
+/// below 4 GiB, which the waves read by a low half: each whole in one
+/// region, or refused, as a dispatch's ([`dispatch_regions`]). The regions
+/// so far are those that answer a 32-bit address. Then every other
+/// buffer's span is walked as a heap record's is
+/// ([`heap_record_regions`]): real ones run on through adjacent commits.
+/// Nothing is refused for one: which slots a wave reads through is not
+/// known, and a byte not given stops the wave that reads it, counted. The
+/// ends are of `buffers`, in order.
+pub fn named_buffer_regions<R: Clone, E>(
+    given: Vec<GivenRegion<R>>,
+    buffers: &[SlotBuffer],
     most: usize,
     held: impl Fn(u64) -> bool,
     mut open: impl FnMut(u64) -> Result<R, E>,
     span: impl Fn(&R) -> (u64, u64),
-) -> HeapRecordsGiven<R> {
+) -> Result<(usize, WalkedRegions<R>), RegionsRefusal<R, E>> {
+    let low: Vec<_> = buffers
+        .iter()
+        .filter(|b| b.view.address >> u32::BITS == 0)
+        .copied()
+        .collect();
+    let given = dispatch_regions(given, &low, most, &mut open, &span)?;
+    let answering = given.len();
+    let named = buffers.iter().map(|b| (b.view, OpenedFor::Buffer(*b)));
+    let walked = walked_regions(given, named, most, held, open, span);
+    Ok((answering, walked))
+}
+
+/// The line on what a description's first made mesh draw gave its waves to
+/// read ([`named_buffer_regions`], docs/shader-draw-form.md §12.4 step 86):
+/// each region of `walked`, what for, how many of them (`low`) answer a
+/// 32-bit address, and each of `buffers` not given to its end, and why.
+pub fn mesh_regions_line<R>(
+    low: usize,
+    buffers: &[SlotBuffer],
+    walked: &WalkedRegions<R>,
+    span: impl Fn(&R) -> (u64, u64),
+) -> String {
+    let regions: Vec<_> = walked
+        .given
+        .iter()
+        .enumerate()
+        .map(|(n, g)| {
+            let (base, len) = span(&g.region);
+            format!("region {n} {base:#x}+{len:#x} {}", g.opened_for)
+        })
+        .collect();
+    let partly: Vec<_> = buffers
+        .iter()
+        .zip(&walked.ends)
+        .filter(|(_, &end)| end != WalkEnd::Whole)
+        .map(|(b, end)| {
+            let (at, bytes) = (b.view.address, b.view.bytes());
+            format!(
+                "table {} slot {} {at:#x}+{bytes:#x}: {end}",
+                b.parameter, b.slot
+            )
+        })
+        .collect();
+    format!(
+        "mesh waves given {}; the first {low} answer a 32-bit address; {} named buffers, not given whole: [{}]",
+        regions.join(", "),
+        buffers.len(),
+        partly.join("; ")
+    )
+}
+
+/// The walk of [`heap_record_regions`] over the span of each of `buffers`
+/// with what its regions are opened for.
+fn walked_regions<R: Clone, E>(
+    mut given: Vec<GivenRegion<R>>,
+    buffers: impl Iterator<Item = (BufferView, OpenedFor)>,
+    most: usize,
+    held: impl Fn(u64) -> bool,
+    mut open: impl FnMut(u64) -> Result<R, E>,
+    span: impl Fn(&R) -> (u64, u64),
+) -> WalkedRegions<R> {
     use CommitGiven::*;
     let (mut regions, mut wants_more) = (0, false);
-    let mut ends = Vec::with_capacity(buffers.len());
-    for buffer in buffers {
-        let (at, bytes) = (buffer.view.address, buffer.view.bytes());
+    let mut ends = Vec::new();
+    for (view, opened_for) in buffers {
+        let (at, bytes) = (view.address, view.bytes());
         if at >> u32::BITS == 0 {
             let holder = given
                 .iter()
@@ -961,7 +1128,6 @@ pub fn heap_record_regions<R: Clone, E>(
             if cursor >= end {
                 break WalkEnd::Whole;
             }
-            let opened_for = OpenedFor::HeapRecord(buffer.index);
             match give_commit(
                 &mut given, cursor, most, &held, &mut open, &span, opened_for,
             ) {
@@ -981,7 +1147,7 @@ pub fn heap_record_regions<R: Clone, E>(
         };
         ends.push(ended);
     }
-    HeapRecordsGiven {
+    WalkedRegions {
         given,
         regions,
         ends,
@@ -1094,13 +1260,7 @@ pub fn wanted_addresses(
         .filter(|named| !non_buffer.contains(named))
         .filter_map(|&(parameter, slot)| {
             let descriptor = read_slot(table_read(dispatch, parameter), slot)?;
-            let bytes: Vec<u8> = descriptor
-                .raw
-                .iter()
-                .flat_map(|d| d.to_le_bytes())
-                .collect();
-            let view =
-                BufferView::from_descriptor(&bytes).or_else(|| title_written_view(descriptor))?;
+            let (view, _) = slot_view(descriptor, false)?;
             Some((WantedFor::Slot(parameter, slot), view.address, view.bytes()))
         });
     wanted.extend(buffers);
@@ -1344,10 +1504,12 @@ fn low_sum_carries(at: u64, bytes: u64) -> bool {
 /// Whether any of `bytes` bytes from `at`, taken by the low half of each
 /// address and widened against the region of `len` bytes at `base`
 /// (`anaconda_wave::memory::widened`), lands in that region. Exact when
-/// both lengths are at most 4 GiB; either one over 4 GiB lands.
+/// both lengths are at most 4 GiB; either one over 4 GiB lands, and a
+/// region of no bytes, which a mesh draw with no root view has first,
+/// takes none.
 fn low_span_lands(at: u64, bytes: u64, base: u64, len: u64) -> bool {
     let offset = u64::from((at as u32).wrapping_sub(base as u32));
-    bytes != 0 && (offset < len || offset + bytes > LOW_HALF_SPAN)
+    bytes != 0 && len != 0 && (offset < len || offset + bytes > LOW_HALF_SPAN)
 }
 
 /// Whether any of `bytes` bytes from `at`, taken by its low half and
@@ -2623,7 +2785,12 @@ mod tests {
             fetch: Some(&fetch),
             interpolates: true,
             image: Some(SITE),
-            mesh: None,
+            mesh: Some(crate::MeshPipeline {
+                waves: &vertex,
+                wave_dwords: 7,
+                sources: &launch.sources,
+                table_slots: &[(1, 2)],
+            }),
         };
         assert_eq!(
             DrawFacts::of(&pipeline),
@@ -2639,7 +2806,11 @@ mod tests {
                 interpolates: true,
                 image: Some(SITE),
                 blend: OPAQUE.blend,
-                mesh: None,
+                mesh: Some(Arc::new(MeshFacts {
+                    wave_dwords: 7,
+                    sources: launch.sources.clone(),
+                    table_slots: vec![(1, 2)],
+                })),
             }
         );
         let mut state = OPAQUE;
@@ -4685,7 +4856,7 @@ mod tests {
         given: Vec<GivenRegion<(u64, u64)>>,
         buffers: &[HeapBuffer],
         most: usize,
-    ) -> (HeapRecordsGiven<(u64, u64)>, Vec<u64>) {
+    ) -> (WalkedRegions<(u64, u64)>, Vec<u64>) {
         let mut opened = Vec::new();
         let open = |at| {
             opened.push(at);
@@ -4703,7 +4874,7 @@ mod tests {
     }
 
     /// The spans of the regions of `walk` opened for a heap record.
-    fn opened_for_records(walk: &HeapRecordsGiven<(u64, u64)>) -> Vec<(u64, u64)> {
+    fn opened_for_records(walk: &WalkedRegions<(u64, u64)>) -> Vec<(u64, u64)> {
         walk.given
             .iter()
             .filter(|g| matches!(g.opened_for, OpenedFor::HeapRecord(_)))
@@ -4939,5 +5110,250 @@ mod tests {
              regions full; its span runs through 3 held commits, \
              shortest 0x1000, longest 0x2000, first byte in none at 0x500004000"
         );
+    }
+
+    /// The dwords of `descriptors`, one after another, as a table holds
+    /// them.
+    fn table_dwords(descriptors: &[[u8; DESCRIPTOR_BYTES]]) -> Vec<u32> {
+        let bytes = descriptors.concat();
+        let dwords = bytes.chunks_exact(4);
+        dwords
+            .map(|d| u32::from_le_bytes(d.try_into().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn a_mesh_draws_buffers_are_those_its_tables_named_slots_hold() {
+        let title = title_v_sharp(BUFFER_AT + 0x40, 0x2c);
+        let dwords = table_dwords(&[
+            record(BUFFER_AT, 0x400),
+            title,
+            image_descriptor(),
+            [0; DESCRIPTOR_BYTES],
+            title_v_sharp(BUFFER_AT, 0),
+            record(BUFFER_AT + 0x10_0000, 4),
+        ]);
+        // An image, two buffers of no bytes, a slot past the dwords and
+        // another table's slot; slot 5 is named by no row.
+        let slots = [(0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (0, 6), (1, 0)];
+        let named = table_buffers(&slots, &table_at(0, TABLE_AT), &dwords);
+        let said: Vec<_> = named
+            .iter()
+            .map(|b| (b.parameter, b.slot, b.view.address, b.title_written))
+            .collect();
+        assert_eq!(
+            said,
+            [(0, 0, BUFFER_AT, false), (0, 1, BUFFER_AT + 0x40, true)]
+        );
+        assert_eq!(named[0].view.bytes(), 0x400 * 32);
+        assert_eq!(named[1].view.bytes(), 0x2c);
+        let other = table_buffers(&slots, &table_at(1, TABLE_AT), &dwords);
+        assert_eq!((other.len(), other[0].parameter), (1, 1));
+    }
+
+    /// A mesh draw's first two regions: its root view's and its first
+    /// table's.
+    fn first_two(root: (u64, u64), table: (u64, u64)) -> Vec<GivenRegion<(u64, u64)>> {
+        let given = [(root, OpenedFor::RootView), (table, OpenedFor::Table)];
+        given
+            .map(|(region, opened_for)| GivenRegion { region, opened_for })
+            .to_vec()
+    }
+
+    /// The title's V# of `bytes` at `at`, in `slot` of table `parameter`.
+    fn title_buffer(parameter: u8, slot: u16, at: u64, bytes: u32) -> SlotBuffer {
+        SlotBuffer {
+            parameter,
+            slot,
+            view: BufferView::bounded(at, bytes).unwrap(),
+            title_written: true,
+        }
+    }
+
+    /// What [`named_buffer_regions`] gives here.
+    type MeshResult =
+        Result<(usize, WalkedRegions<(u64, u64)>), RegionsRefusal<(u64, u64), String>>;
+
+    /// [`named_buffer_regions`] over `commits`, at most [`COMPUTE_MOST`].
+    fn mesh_given(
+        given: Vec<GivenRegion<(u64, u64)>>,
+        buffers: &[SlotBuffer],
+        commits: &[(u64, u64)],
+    ) -> MeshResult {
+        named_buffer_regions(
+            given,
+            buffers,
+            COMPUTE_MOST,
+            |at| open_in(commits, at).is_ok(),
+            |at| open_in(commits, at),
+            span,
+        )
+    }
+
+    #[test]
+    fn a_mesh_draws_tables_then_its_buffers_are_given_and_only_the_first_answer_low_addresses() {
+        // As real draws are laid out: a commit of per-draw constants, a
+        // ring of tables, a third table of its own, and buffers in four
+        // commits, one over half of the 4 GiB a low half names: it holds
+        // the address whose low half is 0.
+        let commits = [
+            (0x11_2000_0000, 0x40_0000),
+            (0x11_5000_0000, 0x100_0000),
+            (0x12_6000_0000, 0x10_0000),
+            (0x13_8000_0000, 0x8a00_0000),
+            (0x15_2100_0000, 0x200_0000),
+            (0x15_5200_0000, 0x10_0000),
+        ];
+        let table = |parameter, at| NamedTable {
+            parameter,
+            address: at,
+            bytes: 8 * DESCRIPTOR_BYTES as u64,
+        };
+        let tables = [
+            table(0, commits[1].0 + 0x100),
+            table(1, commits[1].0 + 0x4000),
+            table(2, commits[2].0 + 0x40),
+        ];
+        let open = |at| open_in(&commits, at);
+        let first = first_two(commits[0], commits[1]);
+        let given = table_regions(first, &tables, None, COMPUTE_MOST, open, span).unwrap();
+        let buffers = [
+            title_buffer(0, 0, commits[3].0 + 0x7000_0000, 0x1000_0000),
+            title_buffer(0, 1, commits[4].0, 0x1000),
+            title_buffer(1, 0, commits[0].0 + 0x80, 0x40),
+            title_buffer(2, 1, commits[5].0 + 0x10, 0x200),
+        ];
+        let (low, walk) = mesh_given(given, &buffers, &commits).unwrap();
+        let regions: Vec<_> = walk
+            .given
+            .iter()
+            .map(|g| (g.region, g.opened_for))
+            .collect();
+        assert_eq!(
+            regions,
+            [
+                (commits[0], OpenedFor::RootView),
+                (commits[1], OpenedFor::Table),
+                (commits[2], OpenedFor::LaterTable(2)),
+                (commits[3], OpenedFor::Buffer(buffers[0])),
+                (commits[4], OpenedFor::Buffer(buffers[1])),
+                (commits[5], OpenedFor::Buffer(buffers[3])),
+            ]
+        );
+        assert_eq!(low, 3, "the root view's and the tables'");
+        assert_eq!(walk.ends, [WalkEnd::Whole; 4]);
+        // Were the large commit to answer a low half of 0, it would serve
+        // its own bytes there.
+        assert!(low_span_lands(0, 1, commits[3].0, commits[3].1));
+    }
+
+    #[test]
+    fn a_mesh_draws_line_names_its_regions_and_each_buffer_not_given_whole() {
+        let whole = title_buffer(0, 3, RUN[0].0, 0x10);
+        let gap = title_buffer(1, 0, RUN[2].0, 0x2000);
+        let given = first_two(REGIONS[0], REGIONS[1]);
+        let buffers = [whole, gap];
+        let (low, walk) = mesh_given(given, &buffers, &RUN).unwrap();
+        assert_eq!(
+            mesh_regions_line(low, &buffers, &walk, span),
+            "mesh waves given region 0 0x100000000+0x1000 from the root view, \
+             region 1 0x200000000+0x1000 from the first table, \
+             region 2 0x500000000+0x1000 from root table 0 slot 3, \
+             region 3 0x500003000+0x1000 from root table 1 slot 0; \
+             the first 2 answer a 32-bit address; 2 named buffers, not given whole: \
+             [table 1 slot 0 0x500003000+0x2000: walk ended at 0x500004000, in no held commit]"
+        );
+        let index = heap_buffer(0, 1).index;
+        let said = [
+            (OpenedFor::LaterTable(2), "for root table 2"),
+            (OpenedFor::ViewHeap, "from the view heap"),
+            (
+                OpenedFor::HeapRecord(index),
+                "from the heap record 7 (root constant 1[0])",
+            ),
+            (OpenedFor::Learned, "learned from a stop"),
+        ];
+        for (opened_for, line) in said {
+            assert_eq!(opened_for.to_string(), line);
+        }
+    }
+
+    #[test]
+    fn a_mesh_draws_buffer_through_adjacent_commits_is_given_each() {
+        let buffer = title_buffer(0, 0, RUN[0].0 + 0x800, 0x3000);
+        let given = first_two(REGIONS[0], REGIONS[1]);
+        let (low, walk) = mesh_given(given, &[buffer], &RUN).unwrap();
+        let regions: Vec<_> = walk.given[2..].iter().map(|g| g.region).collect();
+        assert_eq!((low, &regions[..]), (2, &RUN[..]));
+        assert_eq!(walk.ends, [WalkEnd::Whole]);
+    }
+
+    #[test]
+    fn a_mesh_draws_buffer_not_given_whole_is_not_refused() {
+        let gap = title_buffer(0, 0, RUN[2].0, 0x2000);
+        let unheld = title_buffer(0, 1, 0x7_0000_0000, 0x10);
+        let given = first_two(REGIONS[0], REGIONS[1]);
+        let (_, walk) = mesh_given(given, &[gap, unheld], &RUN).unwrap();
+        let after = RUN[2].0 + RUN[2].1;
+        assert_eq!(walk.ends, [WalkEnd::Gap(after), WalkEnd::Unheld]);
+        assert_eq!(walk.regions, 1);
+        // Past the eighth region.
+        let commits: Vec<_> = (2..10).map(far_region).collect();
+        let buffers: Vec<_> = (0..)
+            .zip(&commits)
+            .map(|(slot, c)| title_buffer(0, slot, c.0, 0x10))
+            .collect();
+        let given = first_two(REGIONS[0], REGIONS[1]);
+        let (_, walk) = mesh_given(given, &buffers, &commits).unwrap();
+        assert_eq!(walk.given.len(), COMPUTE_MOST);
+        let full = |end| matches!(end, WalkEnd::Full(_));
+        assert_eq!(walk.ended(full), 2);
+        assert_eq!(walk.ended(|end| end == WalkEnd::Whole), 6);
+    }
+
+    #[test]
+    fn a_mesh_draws_buffer_below_4_gib_comes_first_or_is_refused() {
+        let commits = [(0x4000_0000, 0x10_0000), (0x3_0000_0000, 0x1000)];
+        let whole = title_buffer(0, 0, commits[1].0, 0x10);
+        let low = title_buffer(0, 1, commits[0].0 + 0x100, 0x10);
+        let given = first_two((0x1_1000_0000, 0x1000), (0x1_2000_0000, 0x1000));
+        let (answering, walk) = mesh_given(given, &[whole, low], &commits).unwrap();
+        let regions: Vec<_> = walk.given[2..].iter().map(|g| g.region).collect();
+        assert_eq!((answering, &regions[..]), (3, &commits[..]));
+        assert_eq!(walk.ends, [WalkEnd::Whole; 2], "in the slots' order");
+        // A region that answers its low half at another address refuses it.
+        let given = first_two((0x1_4000_0000, 0x1000), (0x1_2000_0000, 0x1000));
+        let refused = mesh_given(given, &[whole, low], &commits);
+        assert!(
+            matches!(refused, Err(RegionsRefusal::BufferShadowed { buffer, .. }) if buffer == low)
+        );
+        // One in no held commit is refused too: a low half in none could
+        // be another region's.
+        let given = first_two((0x1_1000_0000, 0x1000), (0x1_2000_0000, 0x1000));
+        let unheld = title_buffer(0, 1, 0x7000_0000, 0x10);
+        let refused = mesh_given(given, &[unheld], &commits);
+        assert!(matches!(refused, Err(RegionsRefusal::Open(_))));
+    }
+
+    #[test]
+    fn a_first_region_of_no_bytes_takes_nothing_from_a_later_one() {
+        // A mesh draw with no root view and no table of its own.
+        const NONE: (u64, u64) = (0, 0);
+        let commits = [(0x1_2000_0000, 0x1000), (0xffff_0000, 0x2_0000)];
+        let table = NamedTable {
+            parameter: 1,
+            address: commits[0].0,
+            bytes: DESCRIPTOR_BYTES as u64,
+        };
+        let open = |at| open_in(&commits, at);
+        let given = first_two(NONE, NONE);
+        let given = table_regions(given, &[table], None, COMPUTE_MOST, open, span).unwrap();
+        // A buffer over the first 4 GiB boundary: a region of bytes from
+        // address 0 would serve the low halves past it.
+        let buffer = title_buffer(1, 0, 0xffff_ffe0, 0x40);
+        let (answering, walk) = mesh_given(given, &[buffer], &commits).unwrap();
+        let regions: Vec<_> = walk.given.iter().map(|g| g.region).collect();
+        assert_eq!(regions, [NONE, NONE, commits[0], commits[1]]);
+        assert_eq!(answering, 4);
     }
 }

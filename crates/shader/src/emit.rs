@@ -482,7 +482,9 @@ pub(crate) struct Emitter<'a> {
     pub(crate) writable: bool,
     /// The memory regions writable waves are given
     /// (`crate::COMPUTE_REGIONS_FIRST`, or `crate::COMPUTE_REGIONS` for a
-    /// wide entry, §12.4 step 46); the stores and atomics reach each.
+    /// wide entry, §12.4 step 46); the stores and atomics reach each. Of
+    /// the others only a mesh shader's waves have more than the two every
+    /// entry reads: `crate::COMPUTE_REGIONS` (`crate::lower_mesh`).
     pub(crate) regions: usize,
     /// The value every texel an image gather reads is assumed to hold, if
     /// the waves are given one (`Wave64::gather_assumed`).

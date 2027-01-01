@@ -29,9 +29,10 @@ use anaconda_shader::container::compute_entry_wide;
 use anaconda_shader::{
     declared_parameters, fxc_takes, shape_table_entries, tables_in_buffers, GroupForm,
     COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, COMPUTE_STOPS, ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS,
-    IMAGE_REGISTER, MEMORY1_REGISTER, PIXEL_PROFILE, PIXEL_STOPS, PROFILE, SHAPE_ARGS_REGISTER,
-    SHAPE_ROWS_REGISTER, VERTEX_PROFILE, VERTEX_STOPS, WAVES_REGISTER, WRITABLE_MEMORY1_REGISTER,
-    WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER, WRITABLE_MEMORY_REGISTERS,
+    IMAGE_REGISTER, MEMORY1_REGISTER, PIXEL_PROFILE, PIXEL_STOPS, PROFILE, READ_MEMORY_REGISTERS,
+    SHAPE_ARGS_REGISTER, SHAPE_ROWS_REGISTER, VERTEX_PROFILE, VERTEX_STOPS, WAVES_REGISTER,
+    WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER,
+    WRITABLE_MEMORY_REGISTERS,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{c_void, CString};
@@ -83,8 +84,8 @@ pub const COMPUTE_MEMORY_ROOT: u32 = 1;
 pub const COMPUTE_LAUNCH_ROOT: u32 = 2;
 /// The sampled image's table (t2), which a program that samples declares
 /// and reads only while the launch block's image header says it is
-/// bound; a mesh pass binds none, as a mesh program that samples has no
-/// compute entry.
+/// bound; a mesh pass ([`mesh_root_signature`]) binds none, as a mesh
+/// program that samples has no compute entry.
 pub const COMPUTE_IMAGE_ROOT: u32 = 3;
 /// `memory1` (t3).
 pub const COMPUTE_MEMORY1_ROOT: u32 = 4;
@@ -137,6 +138,21 @@ const _: () = {
         n += 1;
     }
 };
+
+/// The root parameter of each region a mesh draw's waves read, in region
+/// order ([`READ_MEMORY_REGISTERS`]), of [`mesh_root_signature`]:
+/// [`COMPUTE_MEMORY_ROOT`], [`COMPUTE_MEMORY1_ROOT`], then one each after
+/// those.
+pub const MESH_MEMORY_ROOTS: [u32; COMPUTE_REGIONS] = [
+    COMPUTE_MEMORY_ROOT,
+    COMPUTE_MEMORY1_ROOT,
+    COMPUTE_MEMORY1_ROOT + 1,
+    COMPUTE_MEMORY1_ROOT + 2,
+    COMPUTE_MEMORY1_ROOT + 3,
+    COMPUTE_MEMORY1_ROOT + 4,
+    COMPUTE_MEMORY1_ROOT + 5,
+    COMPUTE_MEMORY1_ROOT + 6,
+];
 
 /// The lowest feature level the entries run at: a vertex entry writes its
 /// `stops` buffer, and UAVs outside the pixel and compute stages need
@@ -276,20 +292,14 @@ pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, Stri
         parameter(srv, MEMORY1_REGISTER.into(), D3D12_SHADER_VISIBILITY_ALL),
         parameter(srv, WAVES_REGISTER.into(), D3D12_SHADER_VISIBILITY_VERTEX),
     ];
-    let desc = D3D12_ROOT_SIGNATURE_DESC {
-        NumParameters: parameters.len() as u32,
-        pParameters: parameters.as_ptr(),
-        NumStaticSamplers: 0,
-        pStaticSamplers: std::ptr::null(),
-        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
-    };
-    created_root_signature(device, &desc, "draw root signature")
+    root_signature_of(device, &parameters, "draw root signature")
 }
 
 /// The root signature of the wave form's compute entries
-/// (`anaconda_shader::Lowered::hlsl`), a mesh pass's included: `waves`
-/// (u0, [`COMPUTE_WAVES_ROOT`]), `memory` (t0) and `launch` (t1), the
-/// sampled image's table (t2, [`COMPUTE_IMAGE_ROOT`]) and `memory1` (t3),
+/// (`anaconda_shader::Lowered::hlsl`) but a mesh pass's
+/// ([`mesh_root_signature`]): `waves` (u0, [`COMPUTE_WAVES_ROOT`]),
+/// `memory` (t0) and `launch` (t1), the sampled image's table (t2,
+/// [`COMPUTE_IMAGE_ROOT`]) and `memory1` (t3),
 /// then a compute program's writable `memory` and `memory1` (u1, u2),
 /// `stops` (u3) and writable `memory2` (u4), a compute entry's
 /// `shape_rows` and `shape_args` (t5, t6) when its shape tables are read
@@ -310,7 +320,72 @@ pub fn compute_root_signature(
         (COMPUTE_REGIONS_FIRST..=COMPUTE_REGIONS).contains(&regions),
         "a compute entry of {regions} regions"
     );
-    let parameter = |kind, register: u8| D3D12_ROOT_PARAMETER {
+    let parameter = descriptor_parameter;
+    let (srv, uav) = (D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV);
+    let range = image_range();
+    // Then in the order of COMPUTE_WRITABLE_MEMORY_ROOT,
+    // COMPUTE_WRITABLE_MEMORY1_ROOT, COMPUTE_STOPS_ROOT,
+    // COMPUTE_WRITABLE_MEMORY2_ROOT, COMPUTE_SHAPE_ROWS_ROOT and
+    // COMPUTE_SHAPE_ARGS_ROOT, then the later regions' a wide entry is
+    // given (COMPUTE_WRITABLE_MEMORY_ROOTS).
+    let mut parameters = wave_parameters(&range);
+    parameters.extend([
+        parameter(uav, WRITABLE_MEMORY_REGISTER),
+        parameter(uav, WRITABLE_MEMORY1_REGISTER),
+        parameter(uav, COMPUTE_STOPS),
+        parameter(uav, WRITABLE_MEMORY2_REGISTER),
+        parameter(srv, SHAPE_ROWS_REGISTER),
+        parameter(srv, SHAPE_ARGS_REGISTER),
+    ]);
+    let later = WRITABLE_MEMORY_REGISTERS.iter().enumerate().take(regions);
+    for (n, &register) in later.skip(COMPUTE_REGIONS_FIRST) {
+        assert_eq!(parameters.len(), COMPUTE_WRITABLE_MEMORY_ROOTS[n] as usize);
+        parameters.push(parameter(uav, register));
+    }
+    root_signature_of(device, &parameters, "compute root signature")
+}
+
+/// The root signature of a mesh pass's compute entry
+/// (`anaconda_shader::Lowered::mesh_waves` of
+/// `anaconda_shader::lower_mesh`): the first five parameters of
+/// [`compute_root_signature`], then the buffer of each region after the
+/// second, `memory2` to `memory7` (t7 to t12, [`MESH_MEMORY_ROOTS`]), all
+/// read only: 21 of the 64 dwords a root signature holds
+/// (docs/shader-draw-form.md §12.4 step 86).
+pub fn mesh_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
+    let range = image_range();
+    let mut parameters = wave_parameters(&range);
+    for (n, &register) in READ_MEMORY_REGISTERS.iter().enumerate().skip(2) {
+        assert_eq!(parameters.len(), MESH_MEMORY_ROOTS[n] as usize);
+        parameters.push(descriptor_parameter(
+            D3D12_ROOT_PARAMETER_TYPE_SRV,
+            register,
+        ));
+    }
+    root_signature_of(device, &parameters, "mesh waves root signature")
+}
+
+/// The parameters every root signature of the wave form starts with, in
+/// the order of [`COMPUTE_WAVES_ROOT`], [`COMPUTE_MEMORY_ROOT`],
+/// [`COMPUTE_LAUNCH_ROOT`], [`COMPUTE_IMAGE_ROOT`] and
+/// [`COMPUTE_MEMORY1_ROOT`]; `range` is the image's and must outlive their
+/// use.
+fn wave_parameters(range: &D3D12_DESCRIPTOR_RANGE) -> Vec<D3D12_ROOT_PARAMETER> {
+    let (srv, uav) = (D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV);
+    let mut image = image_table(range);
+    image.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    vec![
+        descriptor_parameter(uav, 0),
+        descriptor_parameter(srv, 0),
+        descriptor_parameter(srv, 1),
+        image,
+        descriptor_parameter(srv, MEMORY1_REGISTER),
+    ]
+}
+
+/// A root descriptor of `kind` at `register`, seen by every stage.
+fn descriptor_parameter(kind: D3D12_ROOT_PARAMETER_TYPE, register: u8) -> D3D12_ROOT_PARAMETER {
+    D3D12_ROOT_PARAMETER {
         ParameterType: kind,
         Anonymous: D3D12_ROOT_PARAMETER_0 {
             Descriptor: D3D12_ROOT_DESCRIPTOR {
@@ -319,35 +394,15 @@ pub fn compute_root_signature(
             },
         },
         ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-    };
-    let (srv, uav) = (D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV);
-    let range = image_range();
-    let mut image = image_table(&range);
-    image.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    // In the order of COMPUTE_WAVES_ROOT, COMPUTE_MEMORY_ROOT,
-    // COMPUTE_LAUNCH_ROOT, COMPUTE_IMAGE_ROOT, COMPUTE_MEMORY1_ROOT,
-    // COMPUTE_WRITABLE_MEMORY_ROOT, COMPUTE_WRITABLE_MEMORY1_ROOT,
-    // COMPUTE_STOPS_ROOT, COMPUTE_WRITABLE_MEMORY2_ROOT,
-    // COMPUTE_SHAPE_ROWS_ROOT and COMPUTE_SHAPE_ARGS_ROOT, then the later
-    // regions' a wide entry is given (COMPUTE_WRITABLE_MEMORY_ROOTS).
-    let mut parameters = vec![
-        parameter(uav, 0),
-        parameter(srv, 0),
-        parameter(srv, 1),
-        image,
-        parameter(srv, MEMORY1_REGISTER),
-        parameter(uav, WRITABLE_MEMORY_REGISTER),
-        parameter(uav, WRITABLE_MEMORY1_REGISTER),
-        parameter(uav, COMPUTE_STOPS),
-        parameter(uav, WRITABLE_MEMORY2_REGISTER),
-        parameter(srv, SHAPE_ROWS_REGISTER),
-        parameter(srv, SHAPE_ARGS_REGISTER),
-    ];
-    let later = WRITABLE_MEMORY_REGISTERS.iter().enumerate().take(regions);
-    for (n, &register) in later.skip(COMPUTE_REGIONS_FIRST) {
-        assert_eq!(parameters.len(), COMPUTE_WRITABLE_MEMORY_ROOTS[n] as usize);
-        parameters.push(parameter(uav, register));
     }
+}
+
+/// The root signature of `parameters` alone; errors name it as `what`.
+fn root_signature_of(
+    device: &ID3D12Device,
+    parameters: &[D3D12_ROOT_PARAMETER],
+    what: &str,
+) -> Result<ID3D12RootSignature, String> {
     let desc = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: parameters.len() as u32,
         pParameters: parameters.as_ptr(),
@@ -355,7 +410,7 @@ pub fn compute_root_signature(
         pStaticSamplers: std::ptr::null(),
         Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
     };
-    created_root_signature(device, &desc, "compute root signature")
+    created_root_signature(device, &desc, what)
 }
 
 /// The compute pipeline of the compiled `cs` entry over `root`.
@@ -888,9 +943,11 @@ pub struct DrawPipelines {
     device: ID3D12Device,
     /// The root signature, or why the device makes no draw pipelines.
     root: Result<ID3D12RootSignature, String>,
-    /// The compute root signature of mesh pipelines' waves and of compute
-    /// entries of three regions, or why the device makes no mesh
-    /// pipelines.
+    /// The compute root signature of mesh pipelines' waves, or why the
+    /// device makes no mesh pipelines.
+    mesh_root: Result<ID3D12RootSignature, String>,
+    /// The compute root signature of compute entries of three regions, or
+    /// why the device makes none.
     compute_root: Result<ID3D12RootSignature, String>,
     /// The compute root signature of wide compute entries
     /// ([`COMPUTE_REGIONS`] regions), or why the device has none.
@@ -1199,6 +1256,10 @@ impl DrawPipelines {
             }
             root_signature(&device)
         });
+        let mesh_root = match &root {
+            Ok(_) => mesh_root_signature(&device),
+            Err(e) => Err(e.clone()),
+        };
         let compute_root = match &root {
             Ok(_) => compute_root_signature(&device, COMPUTE_REGIONS_FIRST),
             Err(e) => Err(e.clone()),
@@ -1221,6 +1282,7 @@ impl DrawPipelines {
         DrawPipelines {
             device,
             root,
+            mesh_root,
             compute_root,
             compute_root_wide,
             compiled: HashMap::new(),
@@ -1609,13 +1671,13 @@ impl DrawPipelines {
             .root
             .as_ref()
             .map_err(|_| Unresolved::PipelineNotMade)?;
-        // A pipeline with waves was made over the compute root signature.
+        // A pipeline with waves was made over the mesh root signature.
         let waves = match waves {
             None => None,
             Some(state) => Some(WavesPipeline {
                 state,
                 root: self
-                    .compute_root
+                    .mesh_root
                     .clone()
                     .map_err(|_| Unresolved::PipelineNotMade)?,
             }),
@@ -1957,8 +2019,8 @@ impl DrawPipelines {
         fn source(text: &Option<Arc<ShaderText>>) -> Source<'_> {
             Source::Shared(text.as_ref().expect("a text for each id of the key"))
         }
-        let compute_root = match waves {
-            Some(_) => Some(self.compute_root.as_ref().map_err(Clone::clone)?.clone()),
+        let mesh_root = match waves {
+            Some(_) => Some(self.mesh_root.as_ref().map_err(Clone::clone)?.clone()),
             None => None,
         };
         let started = Instant::now();
@@ -1971,7 +2033,7 @@ impl DrawPipelines {
         let ps = pixel
             .as_ref()
             .map(|_| self.code(source(pixel_text), PIXEL_PROFILE, wait, waiting));
-        let cs = match (waves, &compute_root) {
+        let cs = match (waves, &mesh_root) {
             (Some(_), Some(root)) => {
                 let text = waves_text
                     .as_deref()

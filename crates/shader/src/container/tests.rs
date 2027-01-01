@@ -1309,7 +1309,7 @@ fn a_primitive_shader_gets_a_mesh_entry_and_any_other_stage_none() {
     let primitive = container_of(&fssm_with(&[PRIMITIVE_STAGE], &record, &code, &tail));
     let (made, handed_on) = mesh_entry(&primitive, StepLimits::BUILT_IN);
     let made = made.unwrap();
-    let lowered = lower(&program, MESH_STEP_LIMIT);
+    let lowered = crate::lower_mesh(&program, MESH_STEP_LIMIT);
     assert_eq!(handed_on, Some(vec![2]));
     assert_eq!(made.handed_on, [2]);
     assert_eq!(made.hlsl, crate::assembly(&lowered).unwrap());
@@ -1324,6 +1324,22 @@ fn a_primitive_shader_gets_a_mesh_entry_and_any_other_stage_none() {
     assert!(launch.is_ok());
     assert_eq!(made.user_sgprs, launch);
     assert_eq!((made.fetch, made.setup), (None, None));
+    // The slots its rows name come with its waves; one past 64 Ki
+    // descriptors could not be given a region, so its launch is refused.
+    let with_rows = |slot_row| {
+        let rows = [[3, 0, 1, 0, 8], slot_row];
+        let (record, tail) = record_with_rows(FILLED_RECORD_BYTES, &code, &rows);
+        let shader = fssm_with(&[PRIMITIVE_STAGE], &record, &code, &tail);
+        mesh_entry(&container_of(&shader), StepLimits::BUILT_IN)
+            .0
+            .unwrap()
+    };
+    let named = with_rows([3, 16, 1, 0, 0x109]);
+    assert!(named.user_sgprs.is_ok(), "{:?}", named.user_sgprs);
+    assert_eq!(named.mesh.unwrap().table_slots, [(0, 0), (1, 2)]);
+    let past = with_rows([3, 8 << 16, 1, 0, 0x109]);
+    assert!(past.user_sgprs.is_err(), "{:?}", past.user_sgprs);
+    assert_eq!(past.mesh.unwrap().table_slots, []);
     // Its record would be refused as a vertex shader's.
     assert_eq!(vertex_inputs(&primitive, true), Ok(None));
     assert!(vertex_inputs(&primitive, false).is_err());
@@ -1488,17 +1504,28 @@ fn compute_container_with_rows(
     rows: &[[u32; TABLE_ROW_DWORDS]],
 ) -> Vec<u8> {
     let code = code(program);
-    let (mut record, _) = filled_record(COMPUTE_RECORD_BYTES, &code);
-    let tail_at = after_code(COMPUTE_RECORD_BYTES, &code);
-    let row_bytes = (TABLE_ROW_DWORDS * DWORD) as u64;
+    let (mut record, tail) = record_with_rows(COMPUTE_RECORD_BYTES, &code, rows);
     put(&mut record, USER_SGPRS_AT, user_sgprs << HIGH_HALF_SHIFT);
     put(&mut record, LAUNCH_WORD_AT, launch_word(user_sgprs, 1, 1));
-    put(&mut record, USER_SGPR_TABLE.count_at, rows.len() as u32);
-    let second_at = tail_at + rows.len() as u64 * row_bytes;
-    put_qword(&mut record, SECOND_TABLE.offset_at, second_at);
-    let tail = bytes(&[rows.concat(), SECOND_ROW.to_vec()].concat());
     let shader = fssm_with(&[COMPUTE_TEST_SLOT], &record, &code, &tail);
     container_with_psv0(&shader, &psv0(PSV0_INFO_SIZE, [64, 1, 1]))
+}
+
+/// As [`filled_record`], its user-SGPR table holding `rows`.
+fn record_with_rows(
+    len: usize,
+    code: &[u8],
+    rows: &[[u32; TABLE_ROW_DWORDS]],
+) -> (Vec<u8>, Vec<u8>) {
+    let (mut record, _) = filled_record(len, code);
+    let row_bytes = (TABLE_ROW_DWORDS * DWORD) as u64;
+    put(&mut record, USER_SGPR_TABLE.count_at, rows.len() as u32);
+    let second_at = after_code(len, code) + rows.len() as u64 * row_bytes;
+    put_qword(&mut record, SECOND_TABLE.offset_at, second_at);
+    (
+        record,
+        bytes(&[rows.concat(), SECOND_ROW.to_vec()].concat()),
+    )
 }
 
 #[test]

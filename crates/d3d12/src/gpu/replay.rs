@@ -50,10 +50,9 @@ use super::blit::{buffer_desc, committed, transition};
 use super::commands::Commands;
 use super::context::GpuContext;
 use super::draw::{
-    ShapeTableBuffer, COMPUTE_LAUNCH_ROOT, COMPUTE_MEMORY1_ROOT, COMPUTE_MEMORY_ROOT,
-    COMPUTE_STOPS_ROOT, COMPUTE_WAVES_ROOT, COMPUTE_WRITABLE_MEMORY_ROOTS, GEOMETRY_STOPS_ROOT,
-    IMAGE_ROOT, LAUNCH_ROOT, MEMORY1_ROOT, MEMORY_ROOT, PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT,
-    WAVES_ROOT,
+    ShapeTableBuffer, COMPUTE_LAUNCH_ROOT, COMPUTE_STOPS_ROOT, COMPUTE_WAVES_ROOT,
+    COMPUTE_WRITABLE_MEMORY_ROOTS, GEOMETRY_STOPS_ROOT, IMAGE_ROOT, LAUNCH_ROOT, MEMORY1_ROOT,
+    MEMORY_ROOT, MESH_MEMORY_ROOTS, PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT, WAVES_ROOT,
 };
 use super::event::Event;
 use super::title_memory;
@@ -544,7 +543,7 @@ pub struct Pipeline {
 
 /// A mesh pipeline's compute pipeline of its waves
 /// (`anaconda_shader::Lowered::mesh_waves`) and the compute root signature
-/// it was made over ([`draw::compute_root_signature`](super::draw::compute_root_signature)).
+/// it was made over ([`draw::mesh_root_signature`](super::draw::mesh_root_signature)).
 #[derive(Clone)]
 pub struct WavesPipeline {
     /// The compute pipeline state a mesh pass sets before its dispatch.
@@ -567,6 +566,14 @@ pub struct MeshArguments {
     /// (`anaconda_memory::list::resolve::mesh_passes`): its launch block
     /// (`anaconda_shader::mesh_pass_launch`) and its groups.
     pub passes: Vec<MeshPass>,
+    /// The memory its waves read, each region's GPU address, at
+    /// [`MESH_MEMORY_ROOTS`] (docs/shader-draw-form.md §12.4 step 86): the
+    /// first region's again for each not given, whose header in the launch
+    /// block gives 0 dwords.
+    pub memory: [u64; COMPUTE_REGIONS],
+    /// The named table slots whose buffer its waves are not given to its
+    /// end (`Hatch::SlotInNoCommitPassedOver`).
+    pub slots_passed_over: u64,
 }
 
 /// One host pass of a mesh draw, or of a compute dispatch.
@@ -1724,7 +1731,9 @@ struct Recorder<'a> {
     /// Compute passes of the dispatches in the open list.
     passes_held: usize,
     /// Named slots this execute's made dispatches passed over in no held
-    /// commit (docs/shader-draw-form.md §12.4 step 48).
+    /// commit, and those of its made mesh draws whose buffer the waves are
+    /// not given to its end (docs/shader-draw-form.md §12.4 steps 48 and
+    /// 86).
     slots_passed_over: u64,
     /// What this execute's made dispatches' heap records were given
     /// (docs/shader-draw-form.md §12.4 step 52).
@@ -2332,6 +2341,8 @@ impl Recorder<'_> {
         let waves = &arguments.waves;
         // SAFETY: a live buffer, held by the resolver until the list ran.
         let at = unsafe { waves.GetGPUVirtualAddress() };
+        // Before a dispatch writes one of them the list is split.
+        self.read.extend(arguments.memory);
         for (n, pass) in arguments.passes.iter().enumerate() {
             // SAFETY: the list is open. The compute pipeline and its root
             // signature are kept with `pipeline` until the GPU has run the
@@ -2343,9 +2354,10 @@ impl Recorder<'_> {
                 list.SetComputeRootSignature(&compute.root);
                 list.SetPipelineState(&compute.state);
                 list.SetComputeRootUnorderedAccessView(COMPUTE_WAVES_ROOT, at);
-                list.SetComputeRootShaderResourceView(COMPUTE_MEMORY_ROOT, arguments.draw.memory);
                 list.SetComputeRootShaderResourceView(COMPUTE_LAUNCH_ROOT, pass.launch);
-                list.SetComputeRootShaderResourceView(COMPUTE_MEMORY1_ROOT, arguments.draw.memory1);
+                for (root, at) in MESH_MEMORY_ROOTS.into_iter().zip(arguments.memory) {
+                    list.SetComputeRootShaderResourceView(root, at);
+                }
                 list.Dispatch(pass.groups * GROUP_WAVES as u32, 1, 1);
                 list.ResourceBarrier(&[transition(
                     waves,
@@ -2381,6 +2393,7 @@ impl Recorder<'_> {
             }
         }
         self.probe(&list, mesh);
+        self.slots_passed_over += arguments.slots_passed_over;
         let waited = pipeline.waited;
         self.kept.push(pipeline);
         Ok(Made {
