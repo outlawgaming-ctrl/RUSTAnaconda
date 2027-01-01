@@ -932,6 +932,38 @@ fn a_footprint_needs_the_quads_lanes_held() {
 }
 
 #[test]
+fn a_quad_alone_takes_the_footprint_of_computed_coordinates_from_its_lanes() {
+    let computed = program(&[
+        ("v_add_f32_e32 v0, v0, v0", &[0x0600_0100]),
+        ("v_add_f32_e32 v1, v1, v1", &[0x0602_0301]),
+        // The quad's lanes past the first are read, not active.
+        ("s_mov_b64 exec, 1", &[0xbefe_0481]),
+        SAMPLE,
+        ENDPGM,
+    ]);
+    // Lane 1 of each quad two texels from lane 0, not one.
+    let stretched = |lane: usize| {
+        let (u, v) = one_to_one(lane);
+        (u + if lane % 4 == 1 { 0.25 } else { 0.0 }, v)
+    };
+    for (coords, want) in [
+        (one_to_one as fn(usize) -> _, one_to_one_want(0, 0)),
+        (stretched, STRETCHED_ALONG_U.to_bits()),
+    ] {
+        let halved = |lane: usize| {
+            let (u, v) = coords(lane);
+            (u / 2.0, v / 2.0)
+        };
+        let whole = pixel_wave(LANES, u64::MAX, TITLE_S, halved);
+        let mut quad = whole.quad(0);
+        quad.run(&computed, STEP_LIMIT).unwrap();
+        assert_eq!(quad.vgpr(4, 0), want);
+        let stopped = refusal(whole.alone(0).run(&computed, STEP_LIMIT));
+        assert_eq!(stopped, launch::LOD_FROM_QUAD);
+    }
+}
+
+#[test]
 fn floats_are_flushed_as_d3d_does() {
     let denormal = f32::from_bits(1);
     assert_eq!(derivative(1e-20, 0.0, 1e-20, 0.0), 0.0);

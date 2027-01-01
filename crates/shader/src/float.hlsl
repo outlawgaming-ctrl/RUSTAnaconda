@@ -859,6 +859,111 @@ uint float_exp(uint a, out uint why)
     return result;
 }
 
+// --- The sine and the cosine of a value in turns ---------------------------
+//
+// anaconda_wave::float::turn step for step, in integers as the power is. The
+// writer puts its constants (FLOAT_SINE_SERIES ...) above this text.
+
+// The exponent field of 1/8, whose last fraction bit is 2^-26, and a turn, a
+// quarter and an eighth of one in those units.
+static const uint FLOAT_EIGHTH_FIELD = 124u;
+static const uint FLOAT_TURN_BITS = 26u;
+static const uint FLOAT_TURN_QUARTER_BITS = 24u;
+static const uint FLOAT_TURN_EIGHTH = 1u << 23u;
+// 64 times a square to units of 2^-31: right by this less twice its field.
+static const uint FLOAT_TURN_SQUARE_SHIFT = 263u;
+// 1.0 as a square is 2^31; a square times a series, 2^-63 a unit, to the
+// slope's 2^-37.
+static const uint FLOAT_TURN_SQUARE_BITS = 31u;
+static const uint FLOAT_TURN_PRODUCT_BITS = 63u;
+static const uint FLOAT_TURN_SLOPE_SHIFT = 26u;
+static const uint FLOAT_TURN_SLOPE_BITS = 37u;
+
+// One step of Horner's rule: the term, less the square times the series.
+uint float_turn_term(uint square, uint series, uint term)
+{
+    return term - shift_right_64(multiply_32(square, series), FLOAT_TURN_SQUARE_BITS).x;
+}
+
+// The sine of `a` turns and `quarter` quarters.
+uint float_turned(uint a, uint quarter, out uint why)
+{
+    why = float_admit(a, 0u, 0u);
+    uint magnitude = float_magnitude(a);
+    uint result = 0u;
+    if (why != 0u)
+    {
+    }
+    else if (magnitude == 0u)
+    {
+        result = quarter == 0u ? a : FLOAT_ONE;
+    }
+    else if (magnitude == FLOAT_INFINITY)
+    {
+        why = FLOAT_NAN;
+    }
+    else
+    {
+        // |a| less the nearest quarter turn, exact: at most an eighth.
+        uint field = float_exponent(a);
+        uint rest = float_significand(a);
+        uint sign = a & FLOAT_SIGN;
+        bool below = false;
+        if (field >= FLOAT_EIGHTH_FIELD)
+        {
+            // Whole turns dropped; a shift past them would wrap at 32.
+            uint shift = field - FLOAT_EIGHTH_FIELD;
+            uint turn = shift < FLOAT_TURN_BITS
+                ? (rest << shift) & ((1u << FLOAT_TURN_BITS) - 1u)
+                : 0u;
+            uint nearest = (turn + FLOAT_TURN_EIGHTH) >> FLOAT_TURN_QUARTER_BITS;
+            uint centre = nearest << FLOAT_TURN_QUARTER_BITS;
+            below = turn < centre;
+            rest = below ? centre - turn : turn - centre;
+            quarter += nearest;
+            field = FLOAT_EIGHTH_FIELD;
+        }
+        uint square = shift_right_64(multiply_32(rest, rest),
+                                     min(FLOAT_TURN_SQUARE_SHIFT - 2u * field, 63u)).x;
+        bool odd = (quarter & 1u) != 0u;
+        uint series = odd ? FLOAT_COSINE_SERIES[4] : FLOAT_SINE_SERIES[4];
+        series = float_turn_term(square, series, odd ? FLOAT_COSINE_SERIES[3] : FLOAT_SINE_SERIES[3]);
+        series = float_turn_term(square, series, odd ? FLOAT_COSINE_SERIES[2] : FLOAT_SINE_SERIES[2]);
+        series = float_turn_term(square, series, odd ? FLOAT_COSINE_SERIES[1] : FLOAT_SINE_SERIES[1]);
+        series = float_turn_term(square, series, odd ? FLOAT_COSINE_SERIES[0] : FLOAT_SINE_SERIES[0]);
+        uint2 product = multiply_32(square, series);
+        if ((quarter & 2u) != 0u)
+        {
+            sign ^= FLOAT_SIGN;
+        }
+        uint2 value;
+        int scale;
+        if (odd)
+        {
+            value = subtract_64(uint2(0u, 1u << 31u), product);
+            scale = -int(FLOAT_TURN_PRODUCT_BITS);
+        }
+        else
+        {
+            if (below)
+            {
+                sign ^= FLOAT_SIGN;
+            }
+            // `rest` is under 2^24 and the slope under 2^40.
+            uint2 slope = subtract_64(FLOAT_TWO_PI, shift_right_64(product, FLOAT_TURN_SLOPE_SHIFT));
+            value = multiply_32(rest, slope.x);
+            value.y += rest * slope.y;
+            scale = int(field) - int(FLOAT_WHOLE + FLOAT_TURN_SLOPE_BITS);
+        }
+        // Only a whole number of half turns gives 0.
+        if (nonzero(value))
+        {
+            result = float_pack_64(sign, value, scale, why);
+        }
+    }
+    return result;
+}
+
 // Whether `a` has one of `relations` (FLOAT_LESS ...) to `b`. A NaN is
 // unordered; a denormal is refused, but by the conditions that hold for
 // no relation or for every one, which read nothing.
@@ -968,3 +1073,6 @@ uint v_rsq_f32(uint a, uint b, uint c, out uint why)
 
 uint v_exp_f32(uint a, uint b, uint c, out uint why) { return float_exp(a, why); }
 uint v_log_f32(uint a, uint b, uint c, out uint why) { return float_log(a, why); }
+uint v_sin_f32(uint a, uint b, uint c, out uint why) { return float_turned(a, 0u, why); }
+// The cosine is the sine a quarter further, of either sign.
+uint v_cos_f32(uint a, uint b, uint c, out uint why) { return float_turned(float_magnitude(a), 1u, why); }

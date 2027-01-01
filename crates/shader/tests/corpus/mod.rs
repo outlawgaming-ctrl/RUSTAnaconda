@@ -8,6 +8,7 @@
 pub mod compute;
 pub mod image;
 pub mod mesh;
+pub mod quad;
 
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_rdna::{decode_wave, Instruction, Wave};
@@ -452,11 +453,11 @@ pub const FLOWS: &[&[u32]] = &[
         ENDPGM,
     ],
     // s_mov_b64 exec, -1, then a lane instruction: v_mov_b32 v1, 7, and
-    // one the interpreter refuses whatever a wave holds (v_sin_f32 v0,
+    // one the interpreter refuses whatever a wave holds (v_sin_f16 v0,
     // v1). A wave launched with one lane stops at either for the lanes
     // that were not launched.
     &[0xbefe_04c1, 0x7e02_0287, ENDPGM],
-    &[0xbefe_04c1, 0x7e00_6b01, ENDPGM],
+    &[0xbefe_04c1, 0x7e00_c101, ENDPGM],
     // A target exported twice, and a position after the done one: exp
     // param0 v4, v5, v6, v7 twice; exp pos0 v1, v2, v3, v0 done then exp
     // pos1 v0, v0, v0, v0 done.
@@ -1654,17 +1655,25 @@ pub fn lone_worlds_of(wave: Wave) -> Vec<Wave64> {
 }
 
 /// Whether `program`, run from dword 0 until a word does not decode, has
-/// an instruction a wave given writable memory runs or refuses otherwise
-/// than one whose memory is read-only: a store, an atomic, `s_barrier`.
-fn writes(program: &[u32]) -> bool {
+/// an instruction that `is`.
+fn has(program: &[u32], is: impl Fn(&Instruction) -> bool) -> bool {
     let mut at = 0;
     while let Ok((inst, dwords)) = decode_wave(program, at, Wave::Wave64) {
-        if Wave64::writable_refusal(&inst) != Wave64::refusal(&inst) {
+        if is(&inst) {
             return true;
         }
         at += dwords;
     }
     false
+}
+
+/// Whether `program` has an instruction a wave given writable memory runs
+/// or refuses otherwise than one whose memory is read-only: a store, an
+/// atomic, `s_barrier`.
+fn writes(program: &[u32]) -> bool {
+    has(program, |inst| {
+        Wave64::writable_refusal(inst) != Wave64::refusal(inst)
+    })
 }
 
 /// The programs of [`programs`] a compute program's lowering
@@ -1914,15 +1923,18 @@ pub const HELPER_PROGRAMS: [&[u32]; 10] = [
     ],
 ];
 
-/// Each scalar instruction of [`HELPER_PROGRAMS`] and of a draw's pixels
-/// that takes the whole of EXEC or a mask, and the one of waves of 32 lanes
-/// that does.
-const NARROWED: [(u32, u32); 5] = [
+/// Each scalar instruction of [`HELPER_PROGRAMS`], of the programs of
+/// [`quad`] and of a draw's pixels that takes the whole of EXEC or a mask,
+/// and the one of waves of 32 lanes that does.
+const NARROWED: [(u32, u32); 8] = [
     (WQM, 0xbefe_097e),         // s_wqm_b32 exec_lo, exec_lo
     (0xbefe_04c1, 0xbefe_03c1), // s_mov_b32 exec_lo, -1
     (0xbefe_0482, 0xbefe_0382), // s_mov_b32 exec_lo, 2
     (0xbe84_047e, 0xbe84_037e), // s_mov_b32 s4, exec_lo
+    (0xbe94_047e, 0xbe94_037e), // s_mov_b32 s20, exec_lo
     (0x87fe_047e, 0x877e_047e), // s_and_b32 exec_lo, exec_lo, s4
+    (0x87fe_147e, 0x877e_147e), // s_and_b32 exec_lo, exec_lo, s20
+    (0xbe80_107e, 0xbe80_0f7e), // s_bcnt1_i32_b32 s0, exec_lo
 ];
 
 /// `program`, of waves of 64 lanes, as one of waves of `wave`
@@ -1956,13 +1968,20 @@ pub fn pixel_worlds(wave: Wave) -> Vec<Wave64> {
         .collect()
 }
 
-/// How each of [`helper_programs`] ends on each of [`pixel_worlds`] on
-/// the interpreter: run whole, or the refusal it stops with.
-pub fn helper_outcomes(wave: Wave) -> Vec<Result<(), Refusal>> {
+/// How a pixel's lane, and its quad, are lowered, in a wave of 64 lanes.
+pub const QUADS_LAUNCH: LaneLaunch = LaneLaunch {
+    wave: Wave::Wave64,
+    pixel_quads: true,
+    barycentrics: None,
+};
+
+/// How each of `programs` ends on each of `worlds` on the interpreter: run
+/// whole, or the refusal it stops with.
+pub fn outcomes(programs: &[Vec<u32>], worlds: &[Wave64]) -> Vec<Result<(), Refusal>> {
     let mut outcomes = Vec::new();
-    for program in helper_programs(wave) {
-        for mut wave in pixel_worlds(wave) {
-            outcomes.push(match wave.run(&program, u64::from(STEP_LIMIT)) {
+    for program in programs {
+        for world in worlds {
+            outcomes.push(match interpreted(&mut world.clone(), program, None) {
                 Ok(_) => Ok(()),
                 Err(Error::Refused { refusal, .. }) => Err(refusal),
                 Err(other) => panic!("{other}"),
@@ -1976,20 +1995,85 @@ pub fn helper_outcomes(wave: Wave) -> Vec<Result<(), Refusal>> {
 /// interpreter and lowered for a pixel's lane
 /// ([`lower_lane_with`]), and compares them as [`check_all`] does.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn check_helpers(wave: Wave, mut run: impl Run) {
-    let alone = pixel_worlds(wave);
+pub fn check_helpers(wave: Wave, run: impl Run) {
+    let programs = helper_programs(wave);
+    check_pixels(&programs, lower_lane_with, &pixel_worlds(wave), run);
+}
+
+/// How a program is lowered for a pixel: its lane, or its quad.
+type LowerPixel = fn(&[u32], u32, LaneLaunch) -> Lowered;
+
+/// Runs each of `programs` on the pixel `worlds`, all waves of one size, on
+/// the interpreter and lowered by `lower`, and compares them as
+/// [`check_all`] does.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn check_pixels(programs: &[Vec<u32>], lower: LowerPixel, worlds: &[Wave64], mut run: impl Run) {
     let memory = memory();
     let image = memory_image(&memory);
     let region = Region::of(&memory);
-    let pixel = LaneLaunch {
-        wave,
-        pixel_quads: true,
-        ..LaneLaunch::default()
+    let launch = LaneLaunch {
+        wave: worlds[0].wave,
+        ..QUADS_LAUNCH
     };
-    for program in helper_programs(wave) {
-        let lane_form = lower_lane_with(&program, STEP_LIMIT, pixel);
-        check(&lane_form, &program, &alone, &image, region, None, &mut run);
+    for program in programs {
+        let lowered = lower(program, STEP_LIMIT, launch);
+        check(&lowered, program, worlds, &image, region, None, &mut run);
     }
+}
+
+/// `v_sin_f32_e32 v1, v0` and `v_cos_f32_e32 v2, v0`.
+#[cfg_attr(not(windows), allow(dead_code))]
+const SINE_AND_COSINE: [u32; 3] = [0x7e02_6b00, 0x7e04_6d00, ENDPGM];
+
+/// Values in turns, whose sine and cosine no lane stops at: each eighth of
+/// the first four turns and of the 64th, and the floats beside it (the last
+/// is where whole turns kept would wrap a dword), then two scrambled
+/// fractions of each normal exponent, and sixteen of those from `2^-27` to
+/// `2^25`, all of both signs.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn turns() -> Vec<u32> {
+    let eighths = (1..=32u16).chain(504..=512).flat_map(|eighth| {
+        let bits = (f32::from(eighth) / 8.0).to_bits();
+        [bits - 1, bits, bits + 1]
+    });
+    let scattered = (1..=254u32).flat_map(|field| {
+        let count = if (100..=152).contains(&field) { 16 } else { 2 };
+        (0..count).map(move |i| field << 23 | scrambled(field * 16 + i) >> 9)
+    });
+    let values = eighths.chain(scattered);
+    values.flat_map(|bits| [bits, bits | 1 << 31]).collect()
+}
+
+/// Values the sine and the cosine give a fixed result, or stop at: both
+/// zeros, both infinities, a NaN and a denormal.
+#[cfg_attr(not(windows), allow(dead_code))]
+const SPECIAL_TURNS: [u32; 6] = [0, 1 << 31, 0x7f80_0000, 0xff80_0000, 0x7fc0_0000, 1];
+
+/// Runs the sine and the cosine of [`turns`], a lane each, and of each of
+/// [`SPECIAL_TURNS`], a wave each, on the interpreter and as a lowered
+/// shader, and compares them as [`check_all`] does.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn check_turns(mut run: impl Run) {
+    let program = &SINE_AND_COSINE;
+    let wave = |values: &[u32]| {
+        let mut wave = Wave64::new();
+        wave.exec = u64::MAX >> (LANES - values.len());
+        wave.memory = memory();
+        for (lane, value) in values.iter().enumerate() {
+            wave.set_vgpr(0, lane, *value);
+        }
+        wave
+    };
+    let mut waves: Vec<Wave64> = turns().chunks(LANES).map(wave).collect();
+    for wave in &waves {
+        assert!(wave.clone().run(program, u64::from(STEP_LIMIT)).is_ok());
+    }
+    waves.extend(SPECIAL_TURNS.map(|value| wave(&[value])));
+    let memory = memory();
+    let image = memory_image(&memory);
+    let region = Region::of(&memory);
+    let whole = lower(program, STEP_LIMIT);
+    check(&whole, program, &waves, &image, region, None, &mut run);
 }
 
 /// A shader runner: runs a shader on the waves whose states are given end

@@ -418,7 +418,8 @@ pub enum Saved {
 /// The new EXEC from source 0 and EXEC.
 pub type ExecOp = fn(u64, u64) -> u64;
 
-/// The suffixes of the EXEC operations of a wave of 32 lanes and of 64.
+/// The suffixes of the operations on lane masks of a wave of 32 lanes and of
+/// 64.
 const EXEC_OP_SIZES: [&str; 2] = ["_b32", "_b64"];
 
 /// The EXEC operations, by their names in a wave of 64 lanes: the new EXEC
@@ -439,17 +440,23 @@ pub const EXEC_OPS: &[(&str, ExecOp, Saved)] = &[
     ("s_andn2_wrexec_b64", |s, e| s & !e, Saved::After),
 ];
 
+/// `inst`'s mnemonic less the `_b32` or `_b64` of its wave's lane masks;
+/// `None` without one.
+pub fn mask_operation(inst: &Instruction) -> Option<&'static str> {
+    let [narrow, wide] = EXEC_OP_SIZES;
+    base_name(inst.info.name).strip_suffix(match inst.wave {
+        Wave::Wave32 => narrow,
+        Wave::Wave64 => wide,
+    })
+}
+
 /// The entry of [`EXEC_OPS`] `inst` runs as, if it is an EXEC operation of
 /// its wave's size. One of the other size is none: what it leaves in the
 /// half of EXEC it does not write, or in the one the wave does not have, is
 /// not established, so it is refused as an opcode not run.
 pub fn exec_op(inst: &Instruction) -> Option<&'static (&'static str, ExecOp, Saved)> {
-    let [narrow, wide] = EXEC_OP_SIZES;
-    let size = match inst.wave {
-        Wave::Wave32 => narrow,
-        Wave::Wave64 => wide,
-    };
-    let operation = base_name(inst.info.name).strip_suffix(size)?;
+    let [_, wide] = EXEC_OP_SIZES;
+    let operation = mask_operation(inst)?;
     EXEC_OPS
         .iter()
         .find(|(name, _, _)| name.strip_suffix(wide) == Some(operation))

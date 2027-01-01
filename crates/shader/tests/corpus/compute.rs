@@ -135,10 +135,10 @@ pub const GROUP_GATHERS: &[u32] = &[
     0xbf81_0000, // s_endpgm
 ];
 
-/// `v_sin_f32 v0, v1`: refused whatever the wave holds.
-pub const REFUSED_SINE: u32 = 0x7e00_6b01;
+/// `v_sin_f16 v0, v1`: refused whatever the wave holds.
+pub const REFUSED_SINE: u32 = 0x7e00_c101;
 
-/// `v_sin_f32 v0, v1`, then `s_endpgm`: every group's wave stops.
+/// `v_sin_f16 v0, v1`, then `s_endpgm`: every group's wave stops.
 pub const GROUP_STOPS: &[u32] = &[REFUSED_SINE, 0xbf81_0000];
 
 /// A group-shared program (docs/shader-draw-form.md §12.4 step 35):

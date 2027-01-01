@@ -36,7 +36,11 @@
 //! launched with that one lane; [`lower_lane`] gives that lowering, the
 //! draw form (docs/shader-draw-form.md). It is the same lowering with a
 //! state and lane loops of the one lane, and it stops where the
-//! interpreter refuses such a wave (`anaconda_wave::launch`).
+//! interpreter refuses such a wave (`anaconda_wave::launch`). A pixel
+//! program that needs the other pixels of its 2x2 block
+//! ([`Lowered::needs_quad`]) is lowered by [`lower_quad`] instead, for a
+//! wave of the block's four lanes, which each of the four host invocations
+//! runs to take its own lane's exports (§11.7).
 //!
 //! [`lower_compute`] gives the wave form of a compute program, whose waves
 //! are given writable memory: its stores and atomics are lowered, and
@@ -54,6 +58,7 @@ mod emit;
 pub mod input;
 mod mesh;
 mod provenance;
+mod quad;
 mod rect;
 mod sample;
 mod shape;
@@ -104,7 +109,7 @@ use anaconda_wave::float;
 use anaconda_wave::lanes::{
     BANK_LANES, DPP8_LANES, PERMLANE_SELECT_BITS, PERMUTE_LANE_BYTES, ROW_LANES,
 };
-use anaconda_wave::launch::helper_lanes;
+use anaconda_wave::launch::{helper_lanes, QUAD_NOT_READ};
 use anaconda_wave::memory::{
     ADD_TID, ADD_TID_ENABLE, BASE_HIGH, DESCRIPTOR, DWORD_BYTES, FORMAT_BITS, FORMAT_SHIFT,
     NO_BOUND, OOB_MODE, OOB_SELECT_BITS, OOB_SELECT_RAW, OOB_SELECT_SHIFT, OOB_SELECT_STRUCTURED,
@@ -248,6 +253,10 @@ pub const UNDECODED: &str = "(undecoded word)";
 pub const PAST_END: &str = "(ran past the program end)";
 /// What it calls a branch outside the program.
 pub const BRANCH_OUTSIDE: &str = "(branch outside the program)";
+/// What stands for the instruction of a stop that none gives: of a pixel whose
+/// quad was not read ([`anaconda_wave::launch::QUAD_NOT_READ`]). One word, as
+/// [`stop_name`] takes the first.
+pub const NO_QUAD: &str = "(quad-not-read)";
 /// What it calls a stop that is not a reason of the program's.
 const NO_REASON: &str = "(not a reason)";
 
@@ -342,6 +351,9 @@ pub struct Lowered {
     /// Each `s_barrier` lowered as a pause for the group: the dword the
     /// wave goes on at, and the refusal a wave run alone meets there.
     barriers: Vec<(usize, Stop)>,
+    /// Whether the program needs its quad's other lanes
+    /// ([`Lowered::needs_quad`]).
+    needs_quad: bool,
     /// Whether the waves share a group: an LDS instruction or a barrier
     /// was lowered, so the compute entry runs a group's waves together.
     shares_group: bool,
@@ -379,7 +391,7 @@ pub fn lower_lane(program: &[u32], step_limit: u32) -> Lowered {
     lower_lane_with(program, step_limit, LaneLaunch::default())
 }
 
-/// How a wave of one lane is launched, beyond its lane
+/// How a wave of one lane, or of one quad, is launched beyond its lanes
 /// (docs/shader-draw-form.md §11.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LaneLaunch {
@@ -388,12 +400,14 @@ pub struct LaneLaunch {
     pub wave: Wave,
     /// Whether the wave is a pixel's (`Wave64::launched_pixel`): the
     /// other lanes of its lane's quad are helper lanes, which scalar code
-    /// sees in EXEC and lane instructions never run.
+    /// sees in EXEC and lane instructions never run. A wave of a whole quad
+    /// ([`lower_quad`]) has none.
     pub pixel_quads: bool,
     /// The VGPR the wave is launched with I in, J in the next, if any (the
-    /// pixel entry's [`PixelLaunch::barycentrics`]): an image sample whose
-    /// coordinates are interpolated on them takes its footprint from
-    /// their screen derivatives (docs/shader-draw-form.md §11.10).
+    /// pixel entry's [`PixelLaunch::barycentrics`]): in a wave of one lane,
+    /// an image sample whose coordinates are interpolated on them takes its
+    /// footprint from their screen derivatives
+    /// (docs/shader-draw-form.md §11.10).
     pub barycentrics: Option<u8>,
 }
 
@@ -414,7 +428,29 @@ impl Default for LaneLaunch {
 /// a helper lane would hand on a value the wave does not have
 /// (`anaconda_wave::launch::HELPER_MASK` and the others).
 pub fn lower_lane_with(program: &[u32], step_limit: u32, launch: LaneLaunch) -> Lowered {
-    let mut emitter = Emitter::new(program, 1);
+    lower_launched(program, 1, step_limit, launch)
+}
+
+/// [`lower_lane_with`] for a wave launched with one whole quad
+/// (`Wave64::quad`, docs/shader-draw-form.md §11.7): a pixel's whose
+/// program needs its neighbours ([`Lowered::needs_quad`]). Lanes 0 to 3 are
+/// the quad's top left, top right, bottom left and bottom right pixels. Its
+/// last stop is the pixel entry's own, for a pixel whose quad the host does
+/// not give ([`anaconda_wave::launch::QUAD_NOT_READ`]).
+pub fn lower_quad(program: &[u32], step_limit: u32, launch: LaneLaunch) -> Lowered {
+    let mut lowered = lower_launched(program, QUAD_LANES, step_limit, launch);
+    lowered.reasons.push(Stop::Program(Error::Refused {
+        offset: 0,
+        instruction: NO_QUAD.to_string(),
+        refusal: QUAD_NOT_READ,
+    }));
+    lowered
+}
+
+/// `program` lowered for a wave launched with `lanes` lanes as `launch`
+/// says.
+fn lower_launched(program: &[u32], lanes: usize, step_limit: u32, launch: LaneLaunch) -> Lowered {
+    let mut emitter = Emitter::new(program, lanes);
     emitter.wave = launch.wave;
     emitter.pixel_quads = launch.pixel_quads;
     emitter.barycentrics = launch.barycentrics;
@@ -459,8 +495,6 @@ pub(crate) fn lower_lane_behind_call(
 }
 
 /// The program of `emitter` lowered: every case its first dword leads to.
-// Only whole waves and waves of 1 lane are lowered: a launch of a pixel's
-// quad needs more than the count (docs/shader-draw-form.md, the quad launch).
 fn lowered(emitter: Emitter, step_limit: u32) -> Lowered {
     let (emitter, cases) = reached(emitter);
     assembled(emitter, &cases, step_limit)
@@ -506,6 +540,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
             false => r.case.text.len(),
         })
         .sum();
+    let needs_quad = quad::needs_quad(&emitter, cases);
     let layout = emitter.layout;
     let launched = layout.lanes();
     // A compute program's default and wide entries have the same cases, so
@@ -672,6 +707,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         past_bound_zero: emitter.past_bound_zero,
         lds: emitter.lds,
         barriers: emitter.barriers,
+        needs_quad,
         shares_group,
         shape_image: shaped.image,
         shape_rows: shaped.rows,
@@ -794,14 +830,15 @@ pub(crate) fn float_constants() -> String {
     for (number, (name, _)) in (1..).zip(float::REFUSALS) {
         let _ = writeln!(text, "static const uint {name} = {number}u;");
     }
-    text + &power_tables()
+    text + &stand_in_tables()
 }
 
-/// The tables of `anaconda_wave::float::power`, which `float.hlsl`'s power
-/// of two and base-two logarithm read: a 64-bit entry as `uint2(low,
-/// high)`.
-fn power_tables() -> String {
+/// The tables of `anaconda_wave::float::power` and `turn`, which
+/// `float.hlsl`'s power of two, base-two logarithm, sine and cosine read: a
+/// 64-bit entry as `uint2(low, high)`.
+fn stand_in_tables() -> String {
     use anaconda_wave::float::power::{EXP_OFFSETS, EXP_SERIES, LOG_OFFSETS, LOG_SERIES};
+    use anaconda_wave::float::turn::{COSINE_SERIES, SINE_SERIES, TWO_PI};
     let dwords = |values: &[u32]| -> String {
         let entries: Vec<String> = values.iter().map(|v| format!("{v:#x}u")).collect();
         entries.join(", ")
@@ -817,10 +854,18 @@ fn power_tables() -> String {
         LOG_OFFSETS.len(),
         pairs.join(", ")
     );
+    let _ = writeln!(
+        text,
+        "static const uint2 FLOAT_TWO_PI = uint2({:#x}u, {:#x}u);",
+        TWO_PI as u32,
+        TWO_PI >> u32::BITS
+    );
     for (name, values) in [
         ("FLOAT_LOG_SERIES", &LOG_SERIES[..]),
         ("FLOAT_EXP_OFFSETS", &EXP_OFFSETS[..]),
         ("FLOAT_EXP_SERIES", &EXP_SERIES[..]),
+        ("FLOAT_SINE_SERIES", &SINE_SERIES[..]),
+        ("FLOAT_COSINE_SERIES", &COSINE_SERIES[..]),
     ] {
         let _ = writeln!(
             text,
@@ -1134,6 +1179,26 @@ impl Lowered {
         self.regions
     }
 
+    /// Whether this is a pixel's wave of one lane that can stop only for
+    /// want of its quad's other lanes, which [`lower_quad`] gives it
+    /// (docs/shader-draw-form.md §11.7): the program reaches
+    ///
+    /// - a `ds_swizzle_b32` or DPP move inside each quad
+    ///   (`anaconda_wave::launch::stays_in_quad`),
+    /// - an `image_sample` whose coordinates are not straight from an
+    ///   interpolation, so that its footprint is not known, or
+    /// - an instruction that a helper lane stops
+    ///   (`anaconda_wave::launch::refusal_with_helpers`) while one may be
+    ///   active: after an `s_wqm`, and before EXEC is put back from a copy
+    ///   made before it.
+    ///
+    /// One that stops every wave, whatever it holds, does not count.
+    ///
+    /// False for every other form.
+    pub fn needs_quad(&self) -> bool {
+        self.needs_quad
+    }
+
     /// Whether the waves of a group share an LDS or wait at a barrier
     /// (§12.4 step 35), so that the compute entry runs each group's waves
     /// together, one after another from barrier to barrier
@@ -1154,10 +1219,11 @@ impl Lowered {
 
     /// The mnemonic of each instruction lowered whose result is not
     /// established: one that rounds, on the assumption that the console
-    /// rounds to nearest even, a reciprocal or root, which runs as a
-    /// stand-in for the console's (`anaconda_wave::float::Basis`), or a
-    /// half-float conversion (`anaconda_wave::vector::rests_on_half_mode`).
-    /// Empty for a program that is exact.
+    /// rounds to nearest even, a reciprocal, root, power of two, base-two
+    /// logarithm, sine or cosine, which runs as a stand-in for the console's
+    /// (`anaconda_wave::float::Basis`), or a half-float conversion
+    /// (`anaconda_wave::vector::rests_on_half_mode`). Empty for a program
+    /// that is exact.
     pub fn approximations(&self) -> &[&'static str] {
         &self.approximate
     }
@@ -1347,20 +1413,20 @@ pub(crate) mod tests {
                 && n.len() > 1
         }) {
             let own = FLOAT.contains(&format!("static const uint {name} ="));
-            let given = constants.contains(&format!("static const uint {name} ="));
-            // The power's tables are arrays.
+            let given = constants.contains(&format!(" {name} ="));
+            // The stand-ins' tables are arrays.
             let table = constants.contains(&format!(" {name}["));
             assert!(own || given || table, "{name}");
         }
     }
 
     /// `s_nop 0`.
-    const NOP: u32 = 0xbf80_0000;
+    pub(crate) const NOP: u32 = 0xbf80_0000;
     /// `s_endpgm`.
-    const ENDPGM: u32 = 0xbf81_0000;
+    pub(crate) const ENDPGM: u32 = 0xbf81_0000;
     /// `s_branch 5`.
     const BRANCH_5: u32 = 0xbf82_0005;
-    const STEP_LIMIT: u32 = 7;
+    pub(crate) const STEP_LIMIT: u32 = 7;
 
     /// The state of a new wave with `status`, `at` and `steps` as a shader
     /// would leave them.
@@ -1703,9 +1769,9 @@ pub(crate) mod tests {
 
         // An instruction refused whatever the wave holds still stops first
         // for a lane that was not launched, as the interpreter does.
-        /// `v_sin_f32_e32 v0, v1`.
-        const FLOAT_SINE: u32 = 0x7e00_6b01;
-        let lane = lower_lane(&[FLOAT_SINE, ENDPGM], STEP_LIMIT);
+        /// `v_sin_f16_e32 v0, v1`.
+        const HALF_SINE: u32 = 0x7e00_c101;
+        let lane = lower_lane(&[HALF_SINE, ENDPGM], STEP_LIMIT);
         let reasons = lane.stops().iter().map(|stop| match stop {
             Stop::Program(Error::Refused { refusal, .. }) => *refusal,
             other => panic!("{other}"),
@@ -1724,18 +1790,18 @@ pub(crate) mod tests {
 
     #[test]
     fn stops_are_counted_by_the_instruction_or_fault_that_makes_them() {
-        /// `v_sin_f32_e32 v0, v1`, which the interpreter refuses.
-        const FLOAT_SINE: u32 = 0x7e00_6b01;
+        /// `v_sin_f16_e32 v0, v1`, which the interpreter refuses.
+        const HALF_SINE: u32 = 0x7e00_c101;
         /// No encoding has these high bits.
         const NO_ENCODING: u32 = 0xec44_60cd;
         // Branches lead to each fault: two float exponentials, a word that does
         // not decode and a branch outside.
         let program = [
             0xbf85_0002, // s_cbranch_scc1 2
-            FLOAT_SINE,
+            HALF_SINE,
             ENDPGM,
             0xbf85_0001, // s_cbranch_scc1 1
-            FLOAT_SINE,
+            HALF_SINE,
             0xbf85_0001, // s_cbranch_scc1 1
             NO_ENCODING,
             BRANCH_5,
@@ -1744,7 +1810,7 @@ pub(crate) mod tests {
         let counts: Vec<_> = lowered.stops_by_name().into_iter().collect();
         assert_eq!(
             counts,
-            [(BRANCH_OUTSIDE, 1), (UNDECODED, 1), ("v_sin_f32_e32", 2)]
+            [(BRANCH_OUTSIDE, 1), (UNDECODED, 1), ("v_sin_f16_e32", 2)]
         );
         // No `s_endpgm`, and a literal the end cuts (`s_mov_b32 s0, lit`).
         const MOV_LITERAL: u32 = 0xbe80_03ff;
@@ -1864,10 +1930,11 @@ pub(crate) mod tests {
         // then by the function per instruction shape and its tables
         // (docs/shader-draw-form.md §12.4 step 31), whose cases the shape
         // tests put back as they were, then by the launch block's offsets
-        // after its images (step 87) and by the half rounding's dword
-        // (step 85), which moves every state offset after it; the rest of
-        // the programs' own text is as it was.
-        assert_eq!(digest(&all), 9_208_369_058_698_364_634, "{all}");
+        // after its images (step 87), by the half rounding's dword (step
+        // 85), which moves every state offset after it, and by the three
+        // constants of the sine and the cosine in the head (step 92); the
+        // rest of the programs' own text is as it was.
+        assert_eq!(digest(&all), 14_850_148_505_887_349_918, "{all}");
     }
 
     #[test]
@@ -1960,6 +2027,57 @@ pub(crate) mod tests {
             ]
         );
         assert!(!lane.hlsl().contains("helpers_active())\n"));
+    }
+
+    /// `ds_swizzle_b32 v3, v2 offset:swizzle(QUAD_PERM,1,1,3,3)`.
+    pub(crate) const RIGHT_OF_ROW: [u32; 2] = [0xd8d4_80f5, 0x0300_0002];
+    /// `ds_swizzle_b32 v3, v2 offset:swizzle(SWAP,16)`: out of the quad.
+    pub(crate) const OUT_OF_QUAD: [u32; 2] = [0xd8d4_401f, 0x0300_0002];
+    /// `s_wqm_b64 exec, exec`.
+    pub(crate) const WQM: u32 = 0xbefe_0a7e;
+    /// `v_cmp_lt_u32_e32 vcc, 3, v0`.
+    pub(crate) const COMPARE: u32 = 0x7d82_0083;
+
+    #[test]
+    fn a_quads_lowering_holds_its_four_lanes_and_stops_for_no_helper() {
+        use anaconda_wave::launch::{CROSSES_UNLAUNCHED, LANE_NOT_LAUNCHED};
+        let program = [
+            RIGHT_OF_ROW[0],
+            RIGHT_OF_ROW[1],
+            WQM,
+            COMPARE,
+            OUT_OF_QUAD[0],
+            OUT_OF_QUAD[1],
+            ENDPGM,
+        ];
+        let quad = lower_quad(&program, STEP_LIMIT, container::PIXEL_LAUNCH);
+        assert_eq!(quad.layout.lanes(), QUAD_LANES);
+        for constant in ["HELD = 4u", "LAUNCHED_LOW = 15u", "HELPERS_LOW = 0u"] {
+            let line = format!("static const uint {constant};");
+            assert!(quad.head.contains(&line), "{line}");
+        }
+        assert!(!quad.program.contains("if (helpers_active())"));
+        let stops: Vec<_> = quad
+            .stops()
+            .iter()
+            .map(|stop| match stop {
+                Stop::Program(Error::Refused {
+                    offset, refusal, ..
+                }) => (*offset, *refusal),
+                other => panic!("{other}"),
+            })
+            .collect();
+        // The last is the pixel entry's own, of no instruction.
+        assert_eq!(
+            stops,
+            [
+                (0, LANE_NOT_LAUNCHED),
+                (3, LANE_NOT_LAUNCHED),
+                (4, CROSSES_UNLAUNCHED),
+                (0, QUAD_NOT_READ),
+            ]
+        );
+        assert_eq!(quad.stops_by_name()[NO_QUAD], 1);
     }
 
     #[test]

@@ -1,10 +1,10 @@
 use super::*;
-use crate::emit::Emitter;
-use crate::{lower_compute, lower_lane_with, LaneLaunch, Launch, Lowered, Slot, Stop};
+use crate::container::PIXEL_LAUNCH;
+use crate::{lower_compute, lower_lane_with, lower_quad, LaneLaunch, Launch, Lowered, Slot, Stop};
 use anaconda_wave::image::ImageSite;
 use anaconda_wave::launch::LOD_FROM_QUAD;
 use anaconda_wave::store::READ_ONLY;
-use anaconda_wave::{Error, HALF_LANES, LANES};
+use anaconda_wave::Error;
 
 /// `s_endpgm`.
 const ENDPGM: u32 = 0xbf81_0000;
@@ -67,14 +67,17 @@ fn pixel(program: &[u32]) -> Lowered {
     pixel_of(program, Wave::Wave64)
 }
 
+/// [`PIXEL_LAUNCH`] of a wave of `wave`.
+fn launch_of(wave: Wave) -> LaneLaunch {
+    LaneLaunch {
+        wave,
+        ..PIXEL_LAUNCH
+    }
+}
+
 /// [`pixel`] of a wave of `wave`.
 fn pixel_of(program: &[u32], wave: Wave) -> Lowered {
-    let launch = LaneLaunch {
-        wave,
-        pixel_quads: true,
-        barycentrics: Some(0),
-    };
-    lower_lane_with(program, STEPS, launch)
+    lower_lane_with(program, STEPS, launch_of(wave))
 }
 
 /// `program`, its EXEC operations those of a wave of 32 lanes: each of the
@@ -297,6 +300,7 @@ fn each_link_of_the_interpolation_chain_is_needed_for_its_footprint() {
             assert_eq!(lowered.images().len(), 1, "{case}");
             assert!(!analytic(&lowered), "{case}");
             assert!(refusals(&lowered).contains(&LOD_FROM_QUAD), "{case}");
+            assert!(lowered.needs_quad(), "{case}");
         }
     }
     // With no barycentrics launched there is nothing to form it from.
@@ -312,28 +316,59 @@ fn each_link_of_the_interpolation_chain_is_needed_for_its_footprint() {
     assert!(!analytic(&flat));
 }
 
-/// What this proves: a wave that holds the lanes of whole quads, 32 or 64 as
-/// its size is, is not given the footprint of its interpolation, which is a
-/// lane's alone.
+/// `v_mov_b32 v2, v4`: u is then computed, not interpolated.
+const U_COMPUTED: u32 = 0x7e04_0304;
+
 #[test]
-fn a_wave_of_whole_quads_takes_no_footprint_from_the_interpolation() {
-    let program = title_shaped(&[]);
-    for (wave, lanes, program) in [
-        (Wave::Wave64, LANES, program.clone()),
-        (Wave::Wave32, HALF_LANES, narrowed(program)),
+fn a_lane_needs_its_quad_for_a_sample_of_computed_coordinates_only() {
+    assert!(!pixel(&title_shaped(&[])).needs_quad());
+    let computed = title_shaped(&[U_COMPUTED]);
+    assert!(pixel(&computed).needs_quad());
+    // A sample at level zero looks at no footprint: `image_sample_lz` of the
+    // same operands.
+    let mut level_zero = computed.clone();
+    let sample = level_zero.iter().position(|&w| w == SAMPLE[0]).unwrap();
+    level_zero[sample] = 0xf09c_0308;
+    let level_zero = pixel(&level_zero);
+    assert_eq!(level_zero.images(), [read(false, 0x20)]);
+    assert!(!level_zero.needs_quad());
+    // One whose T# is not traced stops in the quad form too.
+    let mut untraced = computed;
+    untraced.retain(|&w| !LOAD_T.contains(&w));
+    let untraced = pixel(&untraced);
+    assert!(refusals(&untraced).contains(&DESCRIPTOR_NOT_TRACED));
+    assert!(!untraced.needs_quad());
+}
+
+#[test]
+fn a_held_quads_footprint_is_the_difference_of_its_lanes_coordinates() {
+    // Of interpolated coordinates too, as the interpreter takes it.
+    for (wave, program) in [
+        (Wave::Wave64, title_shaped(&[])),
+        (Wave::Wave64, title_shaped(&[U_COMPUTED])),
+        (Wave::Wave32, narrowed(title_shaped(&[]))),
+        (Wave::Wave32, narrowed(title_shaped(&[U_COMPUTED]))),
     ] {
-        let of = |lanes| {
-            let mut emitter = Emitter::new(&program, lanes);
-            emitter.wave = wave;
-            emitter.pixel_quads = true;
-            emitter.barycentrics = Some(0);
-            crate::lowered(emitter, STEPS)
-        };
-        assert!(analytic(&of(1)), "{wave:?}");
-        let whole = of(lanes);
-        assert!(!analytic(&whole), "{wave:?}");
-        assert!(refusals(&whole).contains(&LOD_FROM_QUAD), "{wave:?}");
+        let quad = lower_quad(&program, STEPS, launch_of(wave));
+        let hlsl = quad.hlsl();
+        let [u, v] = [2, 3].map(|reg| quad.layout.first(Slot::Vgpr(reg)).unwrap());
+        let of = |to: &str| format!("asfloat(uint2(ld({u}u + left{to}), ld({v}u + left{to})))");
+        for line in [
+            "uint left = lane - lane % QUAD_LANES;".to_string(),
+            format!("float2 at_left = {};", of("")),
+            format!("precise float2 along_x = {} - at_left;", of(" + 1u")),
+            format!("precise float2 along_y = {} - at_left;", of(" + 2u")),
+        ] {
+            assert_eq!(hlsl.matches(&line).count(), 1, "{line}");
+        }
+        assert!(!analytic(&quad));
+        // One reason stands for both: the filters', and a footprint that is
+        // not finite. None is for want of one.
+        assert!(!hlsl.contains("&& image_chooses("), "{hlsl}");
     }
+    assert!(pixel(&title_shaped(&[U_COMPUTED]))
+        .hlsl()
+        .contains("&& image_chooses("));
 }
 
 /// Every entry binds the images of its program, each finding its own list

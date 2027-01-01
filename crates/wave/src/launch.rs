@@ -19,20 +19,27 @@
 //! instruction runs on the launched lanes only. What a helper's unknown
 //! values could hand to a launched lane is refused by name
 //! ([`HELPER_MASK`], [`HELPER_FIRST`], [`HELPER_STORE`]).
+//!
+//! A wave launched with whole quads ([`Wave64::quad`], §11.7) holds its
+//! helper lanes as lanes of its own, so none of that is unknown in it, and
+//! a move between lanes that keeps each quad to itself
+//! ([`stays_in_quad`]) runs.
 
 use crate::access::{LaneSource, Register, Source};
+use crate::lanes::{dpp16_source, swizzle_source, DPP8_LANES};
 use crate::scalar::{destination, exec_op, ADD_CONSTANT, MULTIPLY_CONSTANT};
-use crate::vector::{lanewise, split, Lanewise, MASK_SOURCE};
-use crate::{base_name, Error, Refusal, Wave64, LANES, QUAD_LANES, VGPRS};
-use anaconda_rdna::{Encoding, Instruction, Modifiers, Value};
+use crate::vector::{dpp16_ctrl, lanewise, split, Lanewise, MASK_SOURCE};
+use crate::{base_name, Error, Refusal, Wave64, HALF_LANES, LANES, QUAD_LANES, VGPRS};
+use anaconda_rdna::{Encoding, Instruction, Modifiers, Swizzle, Value};
 
 /// What the interpreter gives a lane instruction run while a lane is
 /// active that the wave was not launched with.
 pub const LANE_NOT_LAUNCHED: Refusal =
     Refusal::Unestablished("a lane active that the wave was not launched with");
 
-/// What it gives an instruction that moves a value between lanes, or reads
-/// a lane's number, in a wave launched with only some of its lanes.
+/// What it gives an instruction that moves a value between lanes, or reads a
+/// lane's number, in a wave launched with only some of its lanes: but for a
+/// move inside each quad ([`stays_in_quad`]) where whole quads are launched.
 pub const CROSSES_UNLAUNCHED: Refusal = Refusal::Unestablished(
     "a move between lanes, or a lane's number, in a wave not launched whole",
 );
@@ -69,6 +76,12 @@ pub const HELPER_STORE: Refusal =
 /// (docs/shader-draw-form.md §1 rule 2).
 pub const LOD_FROM_QUAD: Refusal =
     Refusal::Unestablished("an image sample's level of detail from the quad's other lanes");
+
+/// What a pixel's wave of its whole quad stops with where the host's
+/// screen derivatives do not give it the quad's other pixels
+/// (docs/shader-draw-form.md §11.7): only a lowered program meets it.
+pub const QUAD_NOT_READ: Refusal =
+    Refusal::Unestablished("a pixel whose quad the host's screen derivatives do not give");
 
 /// The lowest-lane bit of each quad of a lane mask.
 const QUAD_FIRSTS: u64 = u64::MAX / ((1 << QUAD_LANES) - 1);
@@ -148,6 +161,35 @@ pub fn crosses(inst: &Instruction) -> bool {
         || matches!(inst.modifiers, Modifiers::Dpp16(_) | Modifiers::Dpp8(_))
         || CROSS_LANE.contains(&name)
         || matches!(lanewise(name), Some((Lanewise::Numbered(_), _)))
+}
+
+/// Whether `inst` moves values between lanes, and in every quad the same way
+/// and from its own lanes only: a `ds_swizzle_b32`, or a source 0 moved by
+/// DPP, that is a permutation of each quad. Which quad of a wave a pixel
+/// lies in is then not asked, as a DPP row or bank mask would.
+pub fn stays_in_quad(inst: &Instruction) -> bool {
+    /// Every row, and every bank, in a DPP16 mask.
+    const ALL: u8 = 0xf;
+    let name = base_name(inst.info.name);
+    let source: &dyn Fn(usize) -> Option<usize> = match &inst.modifiers {
+        Modifiers::Ds { .. } if name == "ds_swizzle_b32" => &|lane| {
+            let offset = inst.modifiers.ds_offset().unwrap_or_default();
+            Some(swizzle_source(Swizzle::from_offset(offset)?, lane))
+        },
+        Modifiers::Dpp16(dpp) if (dpp.row_mask, dpp.bank_mask) == (ALL, ALL) => {
+            &|lane| dpp16_source(dpp16_ctrl(dpp).ok()?, lane)
+        }
+        Modifiers::Dpp8(dpp) => {
+            &|lane| Some(lane - lane % DPP8_LANES + usize::from(dpp.lanes[lane % DPP8_LANES]))
+        }
+        _ => return false,
+    };
+    // A source past the quad would be past the last lane in the last quad.
+    let same_in_each = (0..HALF_LANES).all(|lane| {
+        let first = lane - lane % QUAD_LANES;
+        source(lane % QUAD_LANES).is_some_and(|from| source(lane) == Some(first + from))
+    });
+    same_in_each && !matches!(lanewise(name), Some((Lanewise::Numbered(_), _)))
 }
 
 /// Whether `inst` reads EXEC or VCC, or whether one is zero, as a number:
@@ -273,10 +315,11 @@ pub fn refusal_with_helpers(inst: &Instruction) -> Option<Refusal> {
     }
 }
 
-/// Why `inst` is not run in any wave launched with only some lanes,
-/// whatever the wave holds.
-pub fn refusal_unlaunched(inst: &Instruction) -> Option<Refusal> {
-    if runs_lanes(inst) && crosses(inst) {
+/// Why `inst` is not run in any wave launched with `launched` lanes, fewer
+/// than all, whatever the wave holds.
+pub fn refusal_unlaunched(inst: &Instruction, launched: usize) -> Option<Refusal> {
+    let whole_quads = launched % QUAD_LANES == 0;
+    if runs_lanes(inst) && crosses(inst) && !(whole_quads && stays_in_quad(inst)) {
         Some(CROSSES_UNLAUNCHED)
     } else {
         reads_mask_as_number(inst).then_some(MASK_AS_NUMBER)
@@ -309,48 +352,65 @@ impl Wave64 {
         self.exec & self.launched_mask()
     }
 
-    /// Lane `lane` of this wave as a wave of its own, as launched: the
-    /// lane is lane 0 and the only one launched, active if it was here,
-    /// with its bit of VCC, its barycentric derivatives and where its
-    /// VGPR values come from, in a wave of the same size. The other scalar
-    /// registers, the half-float rounding, the memory and whether it may be
-    /// written are the wave's (a lane mask held in SGPRs is not moved), so a
-    /// compute wave's lane writes alone as it did.
-    /// Exports and the lane order count are not carried over.
+    /// Lane `lane` of this wave as a wave of its own ([`Wave64::part`]).
     ///
     /// Panics on a lane past 63.
     pub fn alone(&self, lane: usize) -> Wave64 {
+        self.part(lane, 1)
+    }
+
+    /// Quad `quad` of this wave, lanes `4 * quad` on, as a wave of its own
+    /// ([`Wave64::part`]).
+    ///
+    /// Panics on a quad past 15.
+    pub fn quad(&self, quad: usize) -> Wave64 {
+        self.part(quad * QUAD_LANES, QUAD_LANES)
+    }
+
+    /// The `count` lanes of this wave from `first` on as a wave of their
+    /// own, as launched: they are its lanes 0 on and the only ones
+    /// launched, each active if it was here, with its bit of VCC, its
+    /// barycentric derivatives and where its VGPR values come from, in a wave
+    /// of the same size. The other scalar registers, the half-float rounding,
+    /// the memory and whether it may be written are the wave's (a lane mask
+    /// held in SGPRs is not moved), so a compute wave's lane writes alone as
+    /// it did. Exports and the lane order count are not carried over.
+    ///
+    /// Panics on a lane past 63.
+    fn part(&self, first: usize, count: usize) -> Wave64 {
         let mut wave = Wave64::new();
         wave.wave = self.wave;
         wave.sgprs = self.sgprs;
         (wave.m0, wave.scc) = (self.m0, self.scc);
         wave.half_toward_zero = self.half_toward_zero;
-        wave.vcc = self.vcc >> lane & 1;
+        wave.launched = count;
+        wave.vcc = self.vcc >> first & wave.launched_mask();
         wave.prim_mask = self.prim_mask;
         wave.memory = self.memory.clone();
         wave.writable = self.writable;
-        wave.exec = self.exec >> lane & 1;
-        wave.launched = 1;
+        wave.exec = self.exec >> first & wave.launched_mask();
         wave.pixel_quads = self.pixel_quads;
         wave.images = self.images.clone();
         wave.gather_assumed = self.gather_assumed;
-        for reg in 0..VGPRS as u16 {
-            let reg = reg as u8;
-            wave.set_vgpr(reg, 0, self.vgpr(reg, lane));
+        for (to, lane) in (first..first + count).enumerate() {
+            for reg in 0..VGPRS as u16 {
+                let reg = reg as u8;
+                wave.set_vgpr(reg, to, self.vgpr(reg, lane));
+            }
+            for (&(attr, chan, param), lanes) in &self.attributes {
+                wave.set_attribute_param(attr, chan, param, to, lanes[lane]);
+            }
+            // After the VGPRs, whose writes clear the marks.
+            for (&reg, tags) in &self.tags {
+                if let Some(tag) = tags[lane] {
+                    wave.set_tag(reg, to, tag);
+                }
+            }
         }
-        for (&(attr, chan, param), lanes) in &self.attributes {
-            wave.set_attribute_param(attr, chan, param, 0, lanes[lane]);
-        }
-        // After the VGPRs, whose writes clear the marks.
         if let Some(derivatives) = &self.barycentric_derivatives {
             let mut lanes = [[0; crate::image::DERIVATIVES]; LANES];
-            lanes[0] = derivatives[lane];
+            lanes[..count].copy_from_slice(&derivatives[first..first + count]);
             wave.barycentric_derivatives = Some(Box::new(lanes));
-        }
-        for (&reg, tags) in &self.tags {
-            if let Some(tag) = tags[lane] {
-                wave.set_tag(reg, 0, tag);
-            }
         }
         wave
     }
@@ -364,7 +424,7 @@ impl Wave64 {
         if self.launched == self.wave.lanes() {
             return None;
         }
-        refusal_unlaunched(inst)
+        refusal_unlaunched(inst, self.launched)
             .or((runs_lanes(inst) && self.outside_launched()).then_some(LANE_NOT_LAUNCHED))
             .or_else(|| self.helper_refusal(inst))
     }
@@ -388,12 +448,13 @@ impl Wave64 {
 }
 
 /// The first active lane of `wave` whose exports differ between the wave
-/// run whole and the lane run [`alone`](Wave64::alone), each for at most
-/// `step_limit` instructions; `None` when every lane hands on the same
-/// either way, which is what a draw relies on. A lane that stops alone
-/// differs. The exports are compared as recorded, so a program whose
-/// lanes take another path alone to hand on the same (a killed pixel's
-/// early end) differs too.
+/// run whole and its `group` lanes run as a wave of their own, the lane
+/// [`alone`](Wave64::alone) for 1 and its [`quad`](Wave64::quad) for 4, each
+/// for at most `step_limit` instructions; `None` when every lane hands on
+/// the same either way, which is what a draw relies on. A lane whose group
+/// stops alone differs. The exports are compared as recorded, so a program
+/// whose lanes take another path alone to hand on the same (a killed
+/// pixel's early end) differs too.
 ///
 /// Gives the error when the whole wave stops: then there is nothing to
 /// compare.
@@ -401,11 +462,13 @@ pub fn packing_difference(
     program: &[u32],
     wave: &Wave64,
     step_limit: u64,
+    group: usize,
 ) -> Result<Option<usize>, Error> {
     let mut whole = wave.clone();
     whole.run(program, step_limit)?;
     let differs = |lane: &usize| {
-        let mut alone = wave.alone(*lane);
+        let at = lane % group;
+        let mut alone = wave.part(lane - at, group);
         if alone.run(program, step_limit).is_err() || alone.exports.len() != whole.exports.len() {
             return true;
         }
@@ -415,8 +478,8 @@ pub fn packing_difference(
             };
             let active = |lanes: u64, lane: usize| lanes >> lane & 1;
             apart.how != together.how
-                || active(apart.lanes, 0) != active(together.lanes, *lane)
-                || (0..apart.values.len()).any(|i| apart.values[i][0] != together.values[i][*lane])
+                || active(apart.lanes, at) != active(together.lanes, *lane)
+                || (0..apart.values.len()).any(|i| apart.values[i][at] != together.values[i][*lane])
         })
     };
     Ok((0..LANES)

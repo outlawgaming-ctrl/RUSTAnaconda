@@ -61,8 +61,8 @@ pub struct DrawFacts {
     /// What the vertex entry's fetch plan reads, `None` when it fetches
     /// nothing.
     pub fetch: Option<FetchFacts>,
-    /// Whether the pixel entry interpolates or is marked for waves of 32
-    /// lanes (`Hatch::InterpolationAssumed`).
+    /// Whether the pixel entry interpolates, runs its pixel's whole quad or
+    /// is marked for waves of 32 lanes (`Hatch::InterpolationAssumed`).
     pub interpolates: bool,
     /// The images the vertex entry reads, or a mesh pipeline's waves, then
     /// the pixel entry (`crate::DrawPipeline::images`); shared, as every

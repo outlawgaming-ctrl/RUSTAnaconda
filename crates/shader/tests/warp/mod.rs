@@ -248,6 +248,35 @@ fn a_pixels_helper_lanes_leave_each_wave_as_the_interpreter_does() {
     }
 }
 
+#[test]
+fn a_pixels_quad_leaves_each_wave_as_the_interpreter_does() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let root = root_signature(&gpu);
+    let mut compiled = Compiled::default();
+    for wave in [Wave::Wave64, Wave::Wave32] {
+        corpus::quad::check_quads(wave, |lowered, before, image, launch, waves| {
+            let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
+            run(&gpu, &root, &code, before, &[image], launch, waves, None)
+        });
+    }
+}
+
+#[test]
+fn the_sine_and_cosine_of_every_exponent_are_the_interpreters() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let root = root_signature(&gpu);
+    corpus::check_turns(|lowered, before, image, launch, waves| {
+        let code = compile(&lowered.hlsl(), PROFILE).unwrap();
+        run(&gpu, &root, &code, before, &[image], launch, waves, None)
+    });
+}
+
 /// The corpus's writing programs are checked in this many parts, for the
 /// reason of [`PARTS`].
 const WRITING_PARTS: usize = 12;
@@ -495,26 +524,29 @@ fn pixel(lane: &Lowered) -> String {
         parameters: (0..32).collect(),
         handed_on: None,
     };
-    let targets: Vec<ColourTarget> = lane
-        .layout
-        .slots()
-        .iter()
-        .filter_map(|slot| match slot {
-            Slot::Export(mrt @ 0..=7) => Some(ColourTarget {
-                slot: *mrt,
-                target: *mrt,
-                format: ColourFormat::Abgr32,
-                integer: false,
-            }),
-            _ => None,
-        })
-        .collect();
+    let targets = colour_targets(lane, ColourFormat::Abgr32);
     // An interpolating program takes I and J in v0 and v1, as the api
     // draws one.
     let launch = PixelLaunch {
         barycentrics: Some(0),
     };
     lane.pixel(&linkage, &targets, &launch).unwrap()
+}
+
+/// Each colour slot `pixel` exports to, in `format`, drawn to the target of
+/// its number.
+fn colour_targets(pixel: &Lowered, format: ColourFormat) -> Vec<ColourTarget> {
+    let slots = pixel.layout.slots().iter();
+    let targets = slots.filter_map(|slot| match slot {
+        Slot::Export(mrt @ 0..=7) => Some(ColourTarget {
+            slot: *mrt,
+            target: *mrt,
+            format,
+            integer: false,
+        }),
+        _ => None,
+    });
+    targets.collect()
 }
 
 /// Writes each entry's compile times to the log, past the test harness's

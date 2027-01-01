@@ -365,6 +365,10 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   §7.18.10 and §7.18.11, and the 0.5 ULP of an addition and a
   multiplication against the 1 ULP of a reciprocal and a root (§3.1.3.1,
   §3.1.3.2), and the error a logarithm may have (§22.10.8).
+- Use, for a pixel program run with its whole quad (`crates/shader/src`,
+  docs/shader-draw-form.md §11.7): the input coverage is 0 on a pixel that
+  runs only for its neighbours (§16.3.2), and the fine derivatives are the
+  differences along the pixel's own row and column (§22.5.4, §22.5.5).
 - Use, for the typed buffer loads in `crates/wave/src/memory.rs` and
   `crates/shader/src/prelude.hlsl` (docs/shader-draw-form.md §12.4
   step 5), the same copy read again on 2026-12-07: integer conversions
@@ -572,6 +576,9 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   lane modulo the wave's size), `V_MBCNT_HI_U32_B32` and the 32-bit
   `S_*_SAVEEXEC` and `S_*_WREXEC`. The guide does not say what a read of
   EXEC's upper half gives there, so it is refused (`access::EXEC_UPPER`).
+- Use, for `V_SIN_F32` and `V_COS_F32` (`crates/wave/src/float/turn.rs`;
+  docs/shader-draw-form.md §12.4 step 92): their opcode entries, which give
+  the unit of the input and the results of five values each.
 - The sentence under LLVM llvm-mc above ("no AMD manual text or table was
   read or copied") is about `crates/rdna`'s tables and still holds for
   them.

@@ -19,7 +19,11 @@
 //! any other. A pixel's wave of one lane ([`Emitter::pixel_quads`]) may
 //! widen EXEC to its lane's quad: its lane bodies read the launched lanes
 //! only (`lane_exec()`), and what a helper lane would hand on stops by
-//! name after those two (docs/shader-draw-form.md §11.2).
+//! name after those two (docs/shader-draw-form.md §11.2). A pixel's wave of
+//! its whole quad (§11.7) holds the helpers as lanes of its own: nothing
+//! stops for them, a move inside the quad runs
+//! (`anaconda_wave::launch::stays_in_quad`), and an image sample's footprint
+//! is the difference of the quad's own coordinates.
 //!
 //! A vertex program lowered with a fetch ([`Emitter::fetching`], design
 //! vertex-fetch.md F5, vertex fetch 6b) has its `s_swappc_b64` at dword 0
@@ -87,7 +91,7 @@ use anaconda_wave::vector::{
     clamps, dpp16_ctrl, lanewise, rests_on_half_mode, split, Lanewise, MASK_BIT_OF_DISABLED_LANE,
     MASK_SOURCE,
 };
-use anaconda_wave::{base_name, branch_target, Error, Refusal, Wave64, HALF_LANES};
+use anaconda_wave::{base_name, branch_target, Error, Refusal, Wave64, HALF_LANES, QUAD_LANES};
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -470,8 +474,9 @@ pub(crate) struct Emitter<'a> {
     /// The float opcode, by number, the case being made asks the float
     /// unit for.
     float_pass: Option<usize>,
-    /// Whether the waves are a pixel's, with helper lanes in the launched
-    /// lanes' quads (`Wave64::pixel_quads`).
+    /// Whether the waves are a pixel's (`Wave64::pixel_quads`): the lanes of
+    /// the launched lanes' quads that are not launched are helper lanes, none
+    /// where whole quads are.
     pub(crate) pixel_quads: bool,
     /// What is known of the image accesses, once a first lowering found
     /// them (`crate::sample::facts`); `None` in that first
@@ -603,11 +608,17 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// Whether the waves are a pixel's that hold every lane of their quads.
+    fn holds_quads(&self) -> bool {
+        self.pixel_quads && self.layout.lanes() % QUAD_LANES == 0
+    }
+
     /// The refusal `inst` gets while a helper lane is active
     /// (`launch::refusal_with_helpers`), and the test of the state for
     /// it; `None` in waves that have no helpers.
     fn helper_test(&self, inst: &Instruction) -> Option<(Refusal, &'static str)> {
-        let refusal = refusal_with_helpers(inst).filter(|_| self.pixel_quads)?;
+        let helpers = self.pixel_quads && !self.holds_quads();
+        let refusal = refusal_with_helpers(inst).filter(|_| helpers)?;
         let test = if refusal == HELPER_FIRST {
             FIRST_LANE_HELPER
         } else {
@@ -692,8 +703,9 @@ impl<'a> Emitter<'a> {
         // A wave not launched whole refuses first what no such wave runs,
         // then a lane instruction run with a lane active that was not
         // launched (`Wave64::launch_refusal`).
-        let partial = self.layout.lanes() < self.wave.lanes();
-        if let Some(refusal) = refusal_unlaunched(inst).filter(|_| partial) {
+        let lanes = self.layout.lanes();
+        let partial = lanes < self.wave.lanes();
+        if let Some(refusal) = refusal_unlaunched(inst, lanes).filter(|_| partial) {
             self.stops_always(at, inst, next, successors);
             return self.stop(refused(refusal));
         }
@@ -1410,9 +1422,9 @@ impl<'a> Emitter<'a> {
     /// checked holds the T#'s levels, of its size and format; for a T# of
     /// several levels, an S# the access does not run through
     /// (`SAMPLER_FORM`). Then, lane by lane, an `image_sample`'s levels and
-    /// taps where it has several to choose from, by the footprint its
-    /// coordinates' analytic gradients give (`launch::LOD_FROM_QUAD` with
-    /// none or one not finite), and the filtered or gathered texels, a NaN
+    /// taps where it has several to choose from, by its footprint
+    /// ([`Emitter::gradients`]; `launch::LOD_FROM_QUAD` with none or one not
+    /// finite), and the filtered or gathered texels, a NaN
     /// coordinate or one too large to snap refused (`float::NAN`), or the
     /// texel its integer coordinates name, 0 past the image's edge
     /// (`crate::sample::image_text`). A store writes each active
@@ -1495,17 +1507,16 @@ impl<'a> Emitter<'a> {
                 t = access.texture
             );
         }
-        // shortcut: a pixel wave holding whole quads would take the
-        // footprint from them; no lowering launches one.
-        let whole = self.pixel_quads && self.layout.lanes() == self.wave.lanes();
-        let sampled = access.op == ImageOp::Sample && !whole;
-        let analytic = traced.coordinates.filter(|_| sampled);
-        if let (ImageOp::Sample, None, Some(sampler)) = (access.op, analytic, access.sampler) {
+        let place = self.coordinates(&access);
+        let gradients = match access.op {
+            ImageOp::Sample => self.gradients(access.address, traced.coordinates),
+            _ => None,
+        };
+        if let (ImageOp::Sample, None, Some(sampler)) = (access.op, &gradients, access.sampler) {
             before += &format!(
                 "if (refused == 0u && image_chooses({sampler}u, last))\n{{\nrefused = {footprint}u;\n}}\n"
             );
         }
-        let place = self.coordinates(&access);
         let lanes = match access.op {
             ImageOp::Store => String::new(),
             ImageOp::Load => {
@@ -1522,10 +1533,9 @@ impl<'a> Emitter<'a> {
                     ImageOp::GatherZero => self.texel_loaded(0..usize::from(GATHER_TEXELS)),
                     _ => self.texel_loaded(access.channels()),
                 };
-                if let (Some(channels), Some(sampler)) = (analytic, access.sampler) {
-                    let gradients = self.gradients(channels);
+                if let (Some(gradients), Some(sampler)) = (gradients, access.sampler) {
                     format!(
-                        "{gradients}ImageReads reads;\nuint4 bits;\nif (!image_reads({sampler}u, d, p10, p20, dims, last, reads))\n{{\nrefused = {footprint}u;\n}}\nelse if (!image_filtered({image}, {place}, dims, s, blends, reads, bits))\n{{\nrefused = {nan}u;\n}}\nelse\n{{\n{loaded}}}\n"
+                        "{gradients}ImageReads reads;\nuint4 bits;\nif (!image_reads({sampler}u, along_x, along_y, dims, last, reads))\n{{\nrefused = {footprint}u;\n}}\nelse if (!image_filtered({image}, {place}, dims, s, blends, reads, bits))\n{{\nrefused = {nan}u;\n}}\nelse\n{{\n{loaded}}}\n"
                     )
                 } else {
                     let bits = match access.op {
@@ -1618,12 +1628,27 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// What the footprint of an image sample whose u and v are interpolated
-    /// from attribute channels `channels` is formed from, for lane `lane`:
-    /// the barycentrics' derivatives it was launched with, `d`, and the two
-    /// coordinates' gradients along them, `p10` and `p20`
-    /// (`anaconda_wave::image::derivative`).
-    fn gradients(&mut self, channels: [(u8, u8); 2]) -> String {
+    /// The footprint of lane `lane`'s image sample at the coordinates in
+    /// VGPRs `address`, `along_x` and `along_y`, as the interpreter's
+    /// `Wave64::footprint` takes it: from its quad's lanes where the wave
+    /// holds them, else from the attribute channels `traced` the coordinates
+    /// are interpolated from and the barycentrics' derivatives the wave was
+    /// launched with (`anaconda_wave::image::derivative`). `None` with
+    /// neither.
+    fn gradients(&mut self, address: [u8; 2], traced: Option<[(u8, u8); 2]>) -> Option<String> {
+        if self.holds_quads() {
+            let [u, v] = address.map(|reg| self.layout.vgpr(reg));
+            // The quad's lanes are its top left, top right, bottom left and
+            // bottom right pixels.
+            return Some(format!(
+                "uint left = lane - lane % QUAD_LANES;
+float2 at_left = asfloat(uint2(ld({u}u + left), ld({v}u + left)));
+precise float2 along_x = asfloat(uint2(ld({u}u + left + 1u), ld({v}u + left + 1u))) - at_left;
+precise float2 along_y = asfloat(uint2(ld({u}u + left + 2u), ld({v}u + left + 2u))) - at_left;
+"
+            ));
+        }
+        let channels = traced?;
         let mut slot = |slot| self.layout.slot(slot);
         let d: Vec<String> = (0..DERIVATIVES as u8)
             .map(|k| format!("ld({}u + lane)", slot(Slot::Derivative(k))))
@@ -1636,13 +1661,15 @@ impl<'a> Emitter<'a> {
             (va, vc, Param::P20),
         ]
         .map(|(attr, chan, param)| slot(Slot::Attribute(attr, chan, param)));
-        format!(
+        Some(format!(
             "float4 d = asfloat(uint4({}));
 float2 p10 = asfloat(uint2(ld({u10}u + lane), ld({v10}u + lane)));
 float2 p20 = asfloat(uint2(ld({u20}u + lane), ld({v20}u + lane)));
+precise float2 along_x = p10 * d.x + p20 * d.y;
+precise float2 along_y = p10 * d.z + p20 * d.w;
 ",
             d.join(", ")
-        )
+        ))
     }
 
     /// An EXP instruction: its fields, EXEC and each source's lanes are

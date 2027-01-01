@@ -85,7 +85,8 @@ pub enum Hatch {
     /// stand-in for the console's, which is within about one unit in the
     /// last place (correctly rounded, but for `v_rsq_f32`, the reciprocal
     /// of the rounded root, and `v_exp_f32` and `v_log_f32`, within 0.51
-    /// units); that
+    /// units), and so does each sine and cosine (within 0.51 units too; no
+    /// reference says how near the console's are); that
     /// count goes when a captured run establishes the console's results.
     /// Every image access counts it too (docs/shader-draw-form.md §11.10):
     /// a sample's bilinear weights, snapped to 256ths, and its footprint
@@ -102,20 +103,26 @@ pub enum Hatch {
     /// per such draw. Removed when a picture and a hardware reference
     /// confirm those assumptions (vertex-fetch.md F1, F4, F5).
     VertexFetchAssumed,
-    /// A made draw whose pixel entry interpolates (reads I/J or a P10 or
-    /// P20 difference, docs/shader-draw-form.md §11.6): I and J from the
-    /// host rasteriser, in v0 and v1 (PERSP_CENTER only, the input
-    /// enables not read), the host geometry entry's vertex order, P10 and
-    /// P20 as correctly rounded single-float differences of vertex 0, or
-    /// half-float ones of each word, and a rectangle's fourth corner on the
-    /// plane of the other three are assumed. Or one whose pixel record has
-    /// the mark of waves of 32 lanes, whose meaning is assumed as
-    /// [`Hatch::ComputeLaunchAssumed`] says (§12.4 step 88). Counted once
-    /// per such draw. No switch turns it off.
-    /// Removed when the pixel stage record's input enables and the
-    /// console's attribute and provoking-vertex state are read (draw-form
-    /// §8 step 7), a captured frame matches I/J and the interpolated
-    /// values, and the mark's meaning is confirmed.
+    /// A made draw whose pixel entry interpolates (reads I/J or a P10 or P20
+    /// difference, docs/shader-draw-form.md §11.6), runs its pixel's whole
+    /// quad (§11.7), or has the mark of waves of 32 lanes in its record, whose
+    /// meaning is assumed as [`Hatch::ComputeLaunchAssumed`] says (§12.4 step
+    /// 88). I and J from the host rasteriser, in v0 and v1 (PERSP_CENTER only,
+    /// the input enables not read), the host geometry entry's vertex order,
+    /// P10 and P20 as correctly rounded single-float differences of vertex 0,
+    /// or half-float ones of each word, and a rectangle's fourth corner on the
+    /// plane of the other three are assumed. So are, for a whole quad, I and J
+    /// at the pixels of it the host does not cover, 0 in a register such a
+    /// pixel never wrote, and EXEC at launch: the pixels the host covers,
+    /// where one that failed an early depth test may count as covered, and
+    /// where a rectangle list's quad on its diagonal is launched twice, once
+    /// for each of the host's two triangles. Counted once per such draw. No
+    /// switch turns it off.
+    /// Removed when the pixel stage record's input enables and the console's
+    /// attribute and provoking-vertex state are read (draw-form §8 step 7), a
+    /// captured frame matches I/J and the interpolated values, a run has
+    /// shown what the console launches a quad's other pixels with, and the
+    /// mark's meaning is confirmed.
     InterpolationAssumed,
     /// A made draw of a rectangle list whose pipeline asks to cull back
     /// faces: the host draws it with no culling and its front stencil
