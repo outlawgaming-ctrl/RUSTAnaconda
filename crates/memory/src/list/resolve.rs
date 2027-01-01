@@ -2874,6 +2874,7 @@ mod tests {
             shape: super::super::shader_view::Shape::Plane,
             stored: false,
             sampled: false,
+            levels: false,
         };
         let fetch = three_inputs();
         let launch = Launch {

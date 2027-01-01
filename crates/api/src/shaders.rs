@@ -3474,6 +3474,7 @@ pub(crate) mod tests {
             shape: anaconda_memory::list::shader_view::Shape::Plane,
             stored,
             sampled: false,
+            levels: false,
         }
     }
 

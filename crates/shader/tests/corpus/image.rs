@@ -20,6 +20,8 @@ use anaconda_wave::image::{
 use anaconda_wave::launch::LOD_FROM_QUAD;
 use anaconda_wave::{Error, Refusal, Wave64, LANES, QUAD_LANES};
 
+pub mod address;
+
 /// The image's size in texels: no side is the other's, nor a power of two
 /// both ways.
 const WIDTH: u32 = 5;
@@ -863,8 +865,7 @@ fn shaped_runs() -> Vec<(Vec<u32>, String, Wave64)> {
                 none.images.clear();
                 run(sampler, levels, "no image", none);
                 // Whichever coordinate each is.
-                let held = if *shape == Shape::Line { 1 } else { 3 };
-                for reg in 0..held {
+                for reg in 0..shape.coordinates() as u8 {
                     let mut nan = between.clone();
                     nan.set_vgpr(reg, LANES - 1, f32::NAN.to_bits());
                     run(sampler, levels, &format!("{NAN_IN}{reg}"), nan);

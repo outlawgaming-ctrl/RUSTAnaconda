@@ -3,6 +3,7 @@ use crate::container::PIXEL_LAUNCH;
 use crate::{lower_compute, lower_lane_with, lower_quad, LaneLaunch, Launch, Lowered, Slot, Stop};
 use anaconda_wave::float;
 use anaconda_wave::image::{ImageSite, Shape, TEXTURE_FORM};
+use anaconda_wave::input::Param;
 use anaconda_wave::launch::LOD_FROM_QUAD;
 use anaconda_wave::store::READ_ONLY;
 use anaconda_wave::Error;
@@ -132,6 +133,7 @@ fn read(paired: bool, offset: u32) -> ImageUse {
         shape: Shape::Plane,
         stored: false,
         sampled: false,
+        levels: false,
     }
 }
 
@@ -139,6 +141,7 @@ fn read(paired: bool, offset: u32) -> ImageUse {
 fn sampled(paired: bool, offset: u32) -> ImageUse {
     ImageUse {
         sampled: true,
+        levels: true,
         ..read(paired, offset)
     }
 }
@@ -337,6 +340,9 @@ fn a_lane_needs_its_quad_for_a_sample_of_computed_coordinates_only() {
     // A biased one is as a plain one.
     assert!(!pixel(&title_shaped_by(&[], &SAMPLE_B)).needs_quad());
     assert!(pixel(&title_shaped_by(&[U_COMPUTED], &SAMPLE_B)).needs_quad());
+    // Half coordinates, `v2.xy`, need it too: none is traced to what
+    // interpolates it.
+    assert!(pixel(&title_shaped_by(&[], &[SAMPLE[0], SAMPLE[1] | 1 << 30])).needs_quad());
     // A sample at level zero or at a given level looks at no footprint:
     // `image_sample_lz` and `image_sample_l` of the same data and place.
     for (word, image) in [
@@ -371,7 +377,7 @@ fn a_bias_is_the_first_address_and_a_level_the_last() {
             "bool biased = image_given_level(ld({}u + lane), 16.0f, bias) || !image_chooses(16u, last);",
             of(&biased, 4)
         ),
-        "dims, last, bias, reads))".to_string(),
+        "uint3(dims, 1u), last, bias, reads))".to_string(),
         "dims, s, blends, reads, bits) && biased))".to_string(),
     ] {
         assert_eq!(hlsl.matches(&line).count(), 1, "{line}");
@@ -405,12 +411,12 @@ fn a_held_quads_footprint_is_the_difference_of_its_lanes_coordinates() {
         let quad = lower_quad(&program, STEPS, launch_of(wave));
         let hlsl = quad.hlsl();
         let [u, v] = [2, 3].map(|reg| quad.layout.first(Slot::Vgpr(reg)).unwrap());
-        let of = |to: &str| format!("asfloat(uint2(ld({u}u + left{to}), ld({v}u + left{to})))");
+        let of = |to: &str| format!("asfloat(uint3(ld({u}u + left{to}), ld({v}u + left{to}), 0u))");
         for line in [
             "uint left = lane - lane % QUAD_LANES;".to_string(),
-            format!("float2 at_left = {};", of("")),
-            format!("precise float2 along_x = {} - at_left;", of(" + 1u")),
-            format!("precise float2 along_y = {} - at_left;", of(" + 2u")),
+            format!("float3 at_left = {};", of("")),
+            format!("precise float3 along_x = {} - at_left;", of(" + 1u")),
+            format!("precise float3 along_y = {} - at_left;", of(" + 2u")),
         ] {
             assert_eq!(hlsl.matches(&line).count(), 1, "{line}");
         }
@@ -469,6 +475,11 @@ const GATHER_LZ: [u32; 2] = [0xf11c_0108, 0x0081_0402];
 /// `image_sample_c_lz v4, v[2:4], s[4:11], s[16:19] dmask:0x1`: the reference
 /// is in v2.
 const COMPARE_LZ: [u32; 2] = [0xf0bc_0108, 0x0081_0402];
+/// `image_load_mip v[4:7], v[2:4], s[4:11] dmask:0xf unorm`: the level is in
+/// v4.
+const LOAD_MIP: [u32; 2] = [0xf004_1f08, 0x0001_0402];
+/// `image_get_resinfo v[4:6], v2, s[4:11] dmask:0xb unorm`.
+const GET_SIZE: [u32; 2] = [0xf038_1b08, 0x0001_0402];
 
 /// The title-shaped T# and S# loads, then `accesses`, as a compute program.
 fn accessing(accesses: &[u32]) -> Lowered {
@@ -485,6 +496,11 @@ fn accessing(accesses: &[u32]) -> Lowered {
 fn each_access_declares_its_image_read_or_stored_to_and_is_counted() {
     let as_read = "Texture2D<float4> image0 : register(t7);";
     let as_stored = "RWTexture2D<float4> stored0 : register(u10);";
+    // Of any level, and of no footprint to assume.
+    let of_a_level = ImageUse {
+        levels: true,
+        ..read(false, 0x20)
+    };
     for (access, name, image, named) in [
         (LOAD, "image_load", as_read, read(false, 0x20)),
         (STORE, "image_store", as_stored, stored(0x20)),
@@ -492,6 +508,7 @@ fn each_access_declares_its_image_read_or_stored_to_and_is_counted() {
         (SAMPLE_L, "image_sample_l", as_read, sampled(false, 0x20)),
         (GATHER_LZ, "image_gather4_lz", as_read, read(false, 0x20)),
         (COMPARE_LZ, "image_sample_c_lz", as_read, read(false, 0x20)),
+        (LOAD_MIP, "image_load_mip", as_read, of_a_level),
     ] {
         let lowered = accessing(&access);
         assert_eq!(lowered.images(), [named], "{name}");
@@ -510,6 +527,54 @@ fn each_access_declares_its_image_read_or_stored_to_and_is_counted() {
     for access in [&SAMPLE[..], &SAMPLE_B] {
         assert!(refusals(&accessing(access)).contains(&LOD_FROM_QUAD));
     }
+}
+
+/// What this proves: the size of an image is its T#'s alone, so no image is
+/// bound; and it is counted approximate, as what the console gives for a level
+/// past the last is assumed.
+#[test]
+fn the_size_of_an_image_binds_none() {
+    let lowered = accessing(&GET_SIZE);
+    assert!(lowered.images().is_empty());
+    assert_eq!(lowered.approximations(), ["image_get_resinfo"]);
+    assert!(refusals(&lowered).contains(&TEXTURE_FORM));
+    assert!(!lowered.hlsl().contains("image0"));
+}
+
+/// What this proves: a sample of an image of one or three coordinates takes
+/// its footprint of those, each traced to the channel it is interpolated
+/// from, and no S# with anisotropic taps.
+#[test]
+fn a_footprint_is_of_each_coordinate_its_shape_has() {
+    // `v_interp_p1_f32 v4, v0, attr0.z`, `v_interp_p2_f32 v4, v1, attr0.z`.
+    const W: [u32; 2] = [0xc810_0200, 0xc811_0201];
+    let sample = |dim: u32| [SAMPLE[0] & !(7 << 3) | dim << 3, SAMPLE[1]];
+    for (dim, name, before, axes) in [(0, "1D", &[][..], 1), (2, "3D", &W, 3)] {
+        let lowered = pixel(&title_shaped_by(before, &sample(dim)));
+        assert!(analytic(&lowered) && !lowered.needs_quad(), "{name}");
+        let held = |param| -> String {
+            let one = |chan| match chan < axes {
+                true => {
+                    let slot = Slot::Attribute(0, chan, param);
+                    format!("ld({}u + lane)", lowered.layout.first(slot).unwrap())
+                }
+                false => "0u".to_string(),
+            };
+            [0, 1, 2].map(one).join(", ")
+        };
+        let own = lowered.hlsl();
+        for line in [
+            format!("float3 p10 = asfloat(uint3({}));", held(Param::P10)),
+            format!("float3 p20 = asfloat(uint3({}));", held(Param::P20)),
+            " || image_aniso_ratio(16u) != 0u)".to_string(),
+        ] {
+            assert_eq!(own.matches(&line).count(), 1, "{name}: {line}");
+        }
+    }
+    // The third coordinate is computed.
+    assert!(pixel(&title_shaped_by(&[], &sample(2))).needs_quad());
+    let plane = pixel(&title_shaped(&[])).hlsl();
+    assert!(!plane.contains("|| image_aniso_ratio("));
 }
 
 /// What this proves: an access declares a texture of its instruction's shape,

@@ -2317,8 +2317,10 @@ level and the taps its footprint asks for.
   blended with another. Its footprint is of the first two. The size of each
   level is halved along z too in a 3D image, and an array's layers count from
   the T#'s first. The filter helpers are written once for each shape a
-  program reads. A gather is run for a 2D image, and a sample with a
-  footprint for a 2D one and an array.
+  program reads. A gather is run for a 2D image. A footprint is of the one
+  coordinate of a 1D image and of the three of a 3D one (step 110), where an
+  S# with anisotropic taps stops the lanes: Direct3D reads such an image by
+  the isotropic rule, which the console is not known to do.
 - **A depth compare** (§12.4 step 107). `image_sample_c_lz` takes the taps of
   `image_sample_lz`, and of each texel 1.0 or 0.0 in place of its channels:
   whether the compare its S# names holds of the reference, its first address
@@ -2328,6 +2330,17 @@ level and the taps its footprint asks for.
   `16_UNORM` and `32_FLOAT`, whose T# selects red as x, and for 2D images and
   arrays; another T# stops the lanes (`image::TEXTURE_FORM`). The host's
   `SampleCmp` is no more used than its `Sample`.
+- **The other addresses** (§12.4 step 110). With `a16` the coordinates are of
+  16 bits, two to a VGPR, the first in its low half: texel numbers of a load
+  or a store, half floats of a sample, each the single float it is. The half
+  float interpolations are no part of the traced chain (step 85), so their
+  footprint is always the quad's. `image_load_mip` takes its level, counted
+  from the T#'s base level, after its coordinates, and gives 0 for one past
+  the last. So the host counts every level of its image as read, as of a
+  sample, and no footprint as assumed (`ImageUse::levels` beside
+  `ImageUse::sampled`). `image_get_resinfo` reads its T#'s words alone: the
+  sides of the level asked for, 0 past the last one, and the number of
+  levels. No image is bound for it.
 - **The other accesses** (§12.4 step 84). `image_sample_lz`,
   `image_gather4_lz`, `image_load` and `image_store` go through the same
   passes, lists and refusals, and look at no footprint. The sample blends
@@ -2366,8 +2379,9 @@ level and the taps its footprint asks for.
   is 0, also one the T# fixes at 1. A draw or dispatch that reads a mip level,
   or a slice of one, no made draw drew to and no made dispatch stored to, or
   none since the title put the texture or a part of it in unordered access,
-  counts `Hatch::PlaceholderTexture`; an `image_sample`, `_b` or `_l` may read
-  any level its T# names, every other access the first. One with an image not
+  counts `Hatch::PlaceholderTexture`; an `image_sample`, `_b` or `_l` and an
+  `image_load_mip` may read any level its T# names, every other access the
+  first. One with an image not
   given counts as writing none, as its lanes may stop first.
   What a program reads there is not promised: Direct3D says a new texture is
   "almost always" zeroed, and WARP has given one the texels of a smaller
@@ -2375,8 +2389,8 @@ level and the taps its footprint asks for.
   nothing.
 - **Limits.** A T# of several mip levels is bound with all of them: a load,
   a level-zero sample and a gather read the base level (with an S# that does
-  not move the level) and an `image_sample`, `_b` or `_l` those its footprint
-  or its program asks for.
+  not move the level), and an `image_sample`, `_b` or `_l` and an
+  `image_load_mip` those its footprint or its program asks for.
   One a program stores to is not given (`SampleMismatch::Levels`). An
   `image_sample` or `_b` of a program that is no pixel program still stops
   where it needs a footprint. The formats are those of §12.4 steps 83 and 89.
@@ -8420,9 +8434,10 @@ compute, and drawn from what the waves exported.
     compute entry none, until step 87.
 
     **Left out:** 3D and array images (but see step 102), multisampled ones,
-    several levels (but see step 89), `image_load_mip`, the `_l` and `_b`
-    forms (built for samples in step 98), the `_c` and `_o` forms, 16-bit
-    addresses and data, and point filters in the lowering (built in step 87).
+    several levels (but see step 89), `image_load_mip` and 16-bit addresses
+    (built in step 110), the `_l` and `_b` forms (built for samples in step
+    98), the `_c` and `_o` forms, 16-bit data, and point filters in the
+    lowering (built in step 87).
 
     Proof: unit tested in the interpreter (each access inside and past each
     edge, selects, dmask, NSA addresses, data ending at v255, the steps a
@@ -9765,11 +9780,11 @@ compute, and drawn from what the waves exported.
      for true and dropped the stop at a NaN in a 1D image's coordinate.
 
      Left out, and refused by name as before: an `image_sample` or
-     `image_sample_b` of a 1D image (21 shaders) or a 3D one (14), a gather of
-     an array (5), and a cube, a 1D array and a multisampled image. A texture
-     the title streams (step 89) is loaded for a 2D image alone. A store to a
-     3D image must be to all the slices of its level, as Direct3D's views may
-     name fewer and the T# cannot.
+     `image_sample_b` of a 1D image (21 shaders) or a 3D one (14; both built in
+     step 110), a gather of an array (5), and a cube, a 1D array and a
+     multisampled image. A texture the title streams (step 89) is loaded for a
+     2D image alone. A store to a 3D image must be to all the slices of its
+     level, as Direct3D's views may name fewer and the T# cannot.
 
      **Proof:** unit tests without the game: each shape's coordinates in a run
      of VGPRs and each named, its edges, its levels and its filter; the layer
@@ -9942,3 +9957,49 @@ compute, and drawn from what the waves exported.
      format) and how many the S#'s form (a border), and how many of its images
      are not given, as a shadow map may be a depth target the host does not
      bind yet.
+
+110. Built, the image accesses of run 82's survey whose address was the stop
+     (§11.10). `a16`, coordinates of 16 bits: a load from a 2D image in 206
+     shaders, a sample of one in 25 and of an array in 12, a store in 16 and a
+     sample at level zero in 13. `image_load_mip` in 92. `image_get_resinfo`,
+     the size of an image, in 24. And an `image_sample` of a 1D image in 21
+     and of a 3D one in 14, which step 102 left. One shader may be in several.
+
+     The vendor's guide places the 16-bit coordinates, the level and what the
+     size query writes; that the size halves from the T#'s base level on, and
+     that a load's level is counted from it, is Mesa's reading (CREDITS.md).
+     The guide says nothing of a level past the T#'s last. It gives 0 here,
+     for the load and for each side of the size, as Direct3D has it of both.
+     That the console does the same is not established, so the size query
+     counts `Hatch::ShaderApproximate`, as every image access does.
+
+     The footprint is each coordinate's change across the quad: one of a 1D
+     image, three of a 3D one, by Direct3D's rule for the length of each. It
+     takes anisotropic taps of two alone and reads the other shapes without;
+     the console is not known to, so an S# with them stops those lanes by
+     name. Every footprint still counts `Hatch::SampleFootprintAssumed`. An
+     image a program loads a given level of is bound with all its levels,
+     and its placeholder count looks at all of them, as a sampled one's
+     does. No switch and no new hatch.
+
+     Left out, and refused by name as before: 16-bit data (`d16`, about 15
+     shaders), 16-bit coordinates beside a level, a bias or a reference, the
+     image atomics (about 30), a gather at a given level or with an offset
+     (about 10), a gather of an array (5), the size of an image that is not 2D
+     or with its depth asked for, and the ray tracing node tests (20).
+
+     **Proof:** unit tests without the game: both halves of each VGPR, an
+     odd count of them and the negative ones; each level, the one past the
+     last and the one a T# with a base level counts from; the size of each
+     level and the channels of its mask; the footprint of each shape, from
+     its quad and from its interpolation, the lowered form of the second by
+     its text alone; and each refusal. On a software adapter in a container,
+     waves of 64 and of 32 lanes leave the interpreter's bits for sixteen
+     accesses and three size queries. Each rule was seen failing when taken
+     out, on both sides. Not yet run on WARP. Not run in the game or on a
+     real card.
+
+     **To read from the next run:** no `a16`, `image_load_mip` or
+     `image_get_resinfo` may be left in the `survey:` lines but in the forms
+     above; the programs that held them, and what they stop at next; and
+     `Hatch::PlaceholderTexture`, which may rise as levels are now asked for.

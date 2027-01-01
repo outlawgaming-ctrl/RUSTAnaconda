@@ -287,6 +287,16 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   of the `GFX10_FORMAT_*` it names (`gfx10-rsrc.json`), and which of them
   D3D's packed 11-11-10 float is (`src/amd/common/gfx10_format_table.py`). No
   Mesa code or file is copied into this repository.
+- Use: for the size of an image and a load of a given level in
+  `crates/wave/src/image.rs` (docs/shader-draw-form.md §12.4 step 110), read
+  at the tag `mesa-24.0.0` on 2027-01-01: that an image's size is its T#'s
+  sides halved by its base level and the one asked for, and its levels the
+  last one less the base one and one more
+  (`src/amd/common/ac_nir_lower_resinfo.c`); and that a level is given to
+  `image_load_mip` counted from the view's first, which is the T#'s base level
+  (`src/amd/compiler/aco_instruction_selection.cpp`,
+  `src/amd/vulkan/radv_image_view.c`). No Mesa code or file is copied into
+  this repository.
 - Use: for the filters, the anisotropy fields and the footprint of an
   `image_sample` in `crates/wave/src/image.rs`,
   read on `main` on 2026-12-06: the sampler fields `ANISO_THRESHOLD`,
@@ -404,7 +414,9 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   array images (step 102): an array's layer is the coordinate rounded to
   nearest even (§5.3.6.1) and is not filtered across. For a depth compare
   (step 107): `sample_c` and `sample_c_lz` (§22.4.19, §22.4.20), the compare
-  of each texel before the filter, and the reference held to the format.
+  of each texel before the filter, and the reference held to the format. For
+  a level past the last (step 110): a load of it reads 0 (§22.4.6) and its
+  sides are 0 (§22.4.14).
 - Use, for a pixel program run with its whole quad (`crates/shader/src`,
   docs/shader-draw-form.md §11.7): the input coverage is 0 on a pixel that
   runs only for its neighbours (§16.3.2), and the fine derivatives are the
@@ -613,7 +625,9 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   (step 102): the address VGPRs of each (sections 8.2.3 to 8.2.5), the T#'s
   types, depth and first layer, and the S#'s clamp and filter along z. For
   `IMAGE_SAMPLE_C_LZ` (step 107): section 8.2.5 (where the address VGPRs hold
-  the reference) and the S#'s compare function.
+  the reference) and the S#'s compare function. For step 110: how 16-bit
+  coordinates are packed (table 41), where the level of `IMAGE_LOAD_MIP` is
+  (table 42), and its entry and that of `IMAGE_GET_RESINFO`.
 - Use, for waves of 32 lanes (`Wave64::wave`; docs/shader-draw-form.md
   §12.4 step 88): sections 2.1, 3.3, 3.9 and 6.2.3 (a program is compiled
   for one wave size; in a wave of 32 lanes the upper halves of EXEC and VCC

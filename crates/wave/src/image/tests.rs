@@ -602,7 +602,7 @@ fn a_nan_coordinate_of_an_active_lane_is_refused() {
 
 #[test]
 fn image_forms_not_run_are_refused_whatever_the_wave_holds() {
-    let forms: [Line; 39] = [
+    let forms: [Line; 43] = [
         // Two addresses, as a 2D sample has.
         (
             "image_sample v4, v[0:1], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_1D_ARRAY",
@@ -612,23 +612,6 @@ fn image_forms_not_run_are_refused_whatever_the_wave_holds() {
         (
             "image_sample v4, v[0:1], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D d16",
             &[0xf0800108, 0x80820400],
-        ),
-        (
-            "image_sample v4, v0, s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_1D",
-            &[0xf0800100, 0x00820400],
-        ),
-        // A footprint of one axis, and of three.
-        (
-            "image_sample_b v4, v[0:1], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_1D",
-            &[0xf0940100, 0x00820400],
-        ),
-        (
-            "image_sample v4, v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_3D",
-            &[0xf0800110, 0x00820400],
-        ),
-        (
-            "image_sample_b v4, v[0:3], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_3D",
-            &[0xf0940110, 0x00820400],
         ),
         (
             "image_sample_lz v4, v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_CUBE",
@@ -693,10 +676,6 @@ fn image_forms_not_run_are_refused_whatever_the_wave_holds() {
             &[0xf0820f08, 0x00820400],
         ),
         (
-            "image_sample v[4:7], v0, s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D a16",
-            &[0xf0800f08, 0x40820400],
-        ),
-        (
             "image_sample v[4:5], v[0:1], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D d16",
             &[0xf0800f08, 0x80820400],
         ),
@@ -716,7 +695,7 @@ fn image_forms_not_run_are_refused_whatever_the_wave_holds() {
             &[0xf0800008, 0x00820400],
         ),
         // A load or store: normalized coordinates, a flag, another
-        // dimension, 16-bit data or addresses, a status dword, another
+        // dimension, 16-bit data, a status dword, another
         // opcode.
         (
             "image_load v[4:7], v[0:1], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D",
@@ -739,16 +718,8 @@ fn image_forms_not_run_are_refused_whatever_the_wave_holds() {
             &[0xf0001108, 0x80020400],
         ),
         (
-            "image_load v[4:7], v0, s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm a16",
-            &[0xf0001f08, 0x40020400],
-        ),
-        (
             "image_load v[4:8], v[0:1], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm tfe",
             &[0xf0011f08, 0x00020400],
-        ),
-        (
-            "image_load_mip v[4:7], v[0:2], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm",
-            &[0xf0041f08, 0x00020400],
         ),
         (
             "image_store v[4:7], v[0:1], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D",
@@ -769,6 +740,54 @@ fn image_forms_not_run_are_refused_whatever_the_wave_holds() {
         (
             "image_atomic_add v4, v[0:1], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
             &[0xf0441108, 0x00020400],
+        ),
+        // 16-bit coordinates with a level, a bias or a reference beside them.
+        (
+            "image_sample_l v[4:7], v[0:1], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D a16",
+            &[0xf0900f08, 0x40820400],
+        ),
+        (
+            "image_sample_b v[4:7], v[0:1], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D a16",
+            &[0xf0940f08, 0x40820400],
+        ),
+        (
+            "image_sample_c_lz v4, v[0:1], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D a16",
+            &[0xf0bc0108, 0x40820400],
+        ),
+        (
+            "image_load_mip v[4:7], v[0:1], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm a16",
+            &[0xf0041f08, 0x40020400],
+        ),
+        // Three addresses, as a load of a 2D image's level has.
+        (
+            "image_load_mip v[4:7], v[0:2], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_1D_ARRAY unorm",
+            &[0xf0041f20, 0x00020400],
+        ),
+        // The size of an image: normalized coordinates, of another shape, its
+        // depth, a 16-bit level, a flag, a status dword.
+        (
+            "image_get_resinfo v[4:5], v0, s[8:15] dmask:0x3 dim:SQ_RSRC_IMG_2D",
+            &[0xf0380308, 0x00020400],
+        ),
+        (
+            "image_get_resinfo v[4:5], v0, s[8:15] dmask:0x3 dim:SQ_RSRC_IMG_3D unorm",
+            &[0xf0381310, 0x00020400],
+        ),
+        (
+            "image_get_resinfo v4, v0, s[8:15] dmask:0x4 dim:SQ_RSRC_IMG_2D unorm",
+            &[0xf0381408, 0x00020400],
+        ),
+        (
+            "image_get_resinfo v[4:5], v0, s[8:15] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm a16",
+            &[0xf0381308, 0x40020400],
+        ),
+        (
+            "image_get_resinfo v[4:5], v0, s[8:15] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm glc",
+            &[0xf0383308, 0x00020400],
+        ),
+        (
+            "image_get_resinfo v[4:6], v0, s[8:15] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm tfe",
+            &[0xf0391308, 0x00020400],
         ),
     ];
     for line in &forms {
@@ -1519,6 +1538,7 @@ fn a_compute_wave_is_given_the_far_depth_and_others_none() {
 }
 
 mod access;
+mod address;
 mod compare;
 mod footprint;
 mod shape;

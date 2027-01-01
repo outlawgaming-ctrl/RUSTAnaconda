@@ -19,8 +19,8 @@
 //! writes the image as an `RWTexture2D`, or the type of its shape. A depth
 //! compare filters its texels' compares in their place ([`compare_text`]).
 //! The image bound is a view of every level the T# names, its base level
-//! the view's first: a load and the level-zero sample and gather read that
-//! one, and a store is given no image of several. Where the lowering
+//! the view's first: a load of no level and the level-zero sample and gather
+//! read that one, and a store is given no image of several. Where the lowering
 //! cannot know what the interpreter does, it stops by name: the refusals
 //! below are the lowering's own, as `emit::NO_CALLEE` is.
 //!
@@ -69,13 +69,13 @@ pub(crate) const TOO_MANY_IMAGES: Refusal =
     Refusal::Unestablished("more images than a program is bound");
 
 /// What the lowering knows of one image access.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Traced {
     /// Its image, as a place in [`ImageFacts::uses`].
     pub(crate) image: usize,
-    /// The attribute and channel each coordinate, u then v, is
-    /// interpolated from, when [`coordinates`]' rule holds.
-    pub(crate) coordinates: Option<[(u8, u8); 2]>,
+    /// The attribute and channel each coordinate its footprint is of, u
+    /// first, is interpolated from, when [`coordinates`]' rule holds.
+    pub(crate) coordinates: Option<Vec<(u8, u8)>>,
 }
 
 /// What the lowering knows of a program's image accesses.
@@ -120,6 +120,7 @@ pub(crate) fn facts(
                     shape: access.shape,
                     stored,
                     sampled: false,
+                    levels: false,
                 }),
             ));
         }
@@ -150,8 +151,8 @@ pub(crate) fn facts(
         Ok(Traced {
             image: image.ok_or(TOO_MANY_IMAGES)?,
             coordinates: access
-                .plane()
-                .and_then(|address| coordinates(cases, at, address, barycentrics)),
+                .derived()
+                .and_then(|address| coordinates(cases, at, &address, barycentrics)),
         })
     };
     let accesses = named
@@ -159,8 +160,13 @@ pub(crate) fn facts(
         .map(|(at, access, image)| (*at, image.and_then(|image| traced(*at, access, image))))
         .collect();
     for image in &mut uses {
-        let mut of_it = named.iter().filter(|(.., named)| *named == Ok(*image));
-        image.sampled = of_it.any(|(_, access, _)| access.op.takes_levels());
+        let of_it = named.iter().filter(|(.., named)| *named == Ok(*image));
+        let (mut sampled, mut levels) = (false, false);
+        for (_, access, _) in of_it {
+            sampled |= access.op.samples_levels();
+            levels |= access.op.takes_levels();
+        }
+        (image.sampled, image.levels) = (sampled, levels);
     }
     let compares = named.iter().map(|(_, access, _)| access);
     let compares = compares.filter(|access| access.op == ImageOp::CompareZero);
@@ -190,9 +196,9 @@ pub(crate) fn facts(
 pub(crate) fn coordinates(
     cases: &BTreeMap<usize, Reached>,
     at: usize,
-    address: [u8; 2],
+    address: &[u8],
     barycentrics: Option<u8>,
-) -> Option<[(u8, u8); 2]> {
+) -> Option<Vec<(u8, u8)>> {
     let i = barycentrics?;
     let j = i.checked_add(1)?;
     let path = entry_path(cases, at)?;
@@ -219,7 +225,7 @@ pub(crate) fn coordinates(
                 .all(|inst| !writes_exec(inst) || narrows_exec(inst));
         (chained && given && steady).then_some((p2.attr, p2.chan))
     };
-    Some([channel(address[0])?, channel(address[1])?])
+    address.iter().map(|reg| channel(*reg)).collect()
 }
 
 /// The dwords from dword 0 up to, not including, `at`, when they are one
@@ -893,7 +899,7 @@ void image_levels(uint at, int lod, uint last, inout ImageReads reads)
 // level of detail: as anaconda_wave::image::Reads::chosen has it, in its
 // order of operations. False for a footprint that has no finite square, which
 // is not looked at where there is nothing to choose.
-bool image_reads(uint at, float2 along_x, float2 along_y, uint2 dims, uint last, int bias, out ImageReads reads)
+bool image_reads(uint at, float3 along_x, float3 along_y, uint3 dims, uint last, int bias, out ImageReads reads)
 {
     reads = IMAGE_ONE;
     if (!image_chooses(at, last))
@@ -901,9 +907,9 @@ bool image_reads(uint at, float2 along_x, float2 along_y, uint2 dims, uint last,
         return true;
     }
     uint most = image_aniso_ratio(at);
-    precise float2 x = along_x * float2(dims);
-    precise float2 y = along_y * float2(dims);
-    precise float2 squared = float2(x.x * x.x + x.y * x.y, y.x * y.x + y.y * y.y);
+    precise float3 x = along_x * float3(dims);
+    precise float3 y = along_y * float3(dims);
+    precise float2 squared = float2(x.x * x.x + x.y * x.y + x.z * x.z, y.x * y.x + y.y * y.y + y.z * y.z);
     bool x_longer = squared.x > squared.y;
     float major = x_longer ? squared.x : squared.y;
     precise float det = x.x * y.y - x.y * y.x;
@@ -919,7 +925,7 @@ bool image_reads(uint at, float2 along_x, float2 along_y, uint2 dims, uint last,
     int twice = max(major_log - int((2u * most) << IMAGE_LOG_BITS), 2 * image_log2(det) - major_log);
     uint drop = IMAGE_LOG_BITS + 1u - IMAGE_LOD_BITS;
     image_levels(at, ((twice + int(1u << (drop - 1u))) >> drop) + bias, last, reads);
-    reads.across = x_longer ? along_x : along_y;
+    reads.across = x_longer ? along_x.xy : along_y.xy;
     return float_exponent(asuint(squared.x)) != FLOAT_EXPONENT_MAX
         && float_exponent(asuint(squared.y)) != FLOAT_EXPONENT_MAX;
 }

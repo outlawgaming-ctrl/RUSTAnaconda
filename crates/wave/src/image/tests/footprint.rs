@@ -10,7 +10,7 @@ use std::f32::consts::SQRT_2;
 
 /// The base level [`asked`] is about, its sides unlike so that a mix-up of
 /// the two shows; 8 by 2, then 4 by 1, 2 by 1 and 1 by 1.
-const SIZE: (u32, u32) = (8, 2);
+const SIZE: [u32; 3] = [8, 2, 1];
 /// Its last level, and that in 256ths.
 const LAST: u32 = 3;
 const LAST_LOD: u32 = 3 * 256;
@@ -26,7 +26,7 @@ fn sampler(ratio: u32, bias: i32) -> Sampler {
 
 /// What `sampler` reads for the derivatives `x` and `y`, in texels.
 fn chosen(sampler: &Sampler, x: [f32; 2], y: [f32; 2]) -> Option<Reads> {
-    let coords = |[u, v]: [f32; 2]| [u / 8.0, v / 2.0];
+    let coords = |[u, v]: [f32; 2]| [u / 8.0, v / 2.0, 0.0];
     Reads::chosen(sampler, [coords(x), coords(y)], SIZE, LAST, 0)
 }
 
@@ -269,7 +269,7 @@ fn the_level_is_biased_then_held_to_the_samplers_limits() {
 fn a_given_bias_is_added_to_the_samplers() {
     // Two taps and the level of the shorter side, 1.
     let (x, y) = ([4.0, 0.0], [0.0, 2.0]);
-    let by = [[0.5, 0.0], [0.0, 1.0]];
+    let by = [[0.5, 0.0, 0.0], [0.0, 1.0, 0.0]];
     for (samplers, given) in [(0, 0), (0, 300), (64, 236), (-256, 556), (0x1fff, -0x1e00)] {
         let biased = Reads::chosen(&sampler(2, samplers), by, SIZE, LAST, given);
         let whole = chosen(&sampler(2, samplers + given), x, y);

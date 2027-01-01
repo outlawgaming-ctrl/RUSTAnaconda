@@ -262,9 +262,11 @@ struct GivenImage {
     key: TextureKey,
     /// The mip levels and slices of it the program is given.
     view: HostView,
-    /// Whether a sample of the program reads it that picks its levels, which
-    /// may be any of those; every other access uses the first.
+    /// Whether a sample of the program reads it that picks its levels.
     sampled: bool,
+    /// Whether an access of the program may read any of those levels; the
+    /// others use the first.
+    any_level: bool,
     /// Its texture, or `None` for a resource nothing on the host wrote: a
     /// null view stands in, whose every channel reads 0, also one the T#
     /// fixes at 1.
@@ -289,7 +291,7 @@ impl GivenImage {
 
     /// Each of its mip levels the program may read.
     fn levels_read(&self) -> impl Iterator<Item = Subresource> + '_ {
-        self.levels(if self.sampled { self.view.levels } else { 1 })
+        self.levels(if self.any_level { self.view.levels } else { 1 })
     }
 }
 
@@ -873,7 +875,7 @@ impl DrawResolver {
             } else {
                 read
             };
-            let used = (used, image.sampled, image.shape);
+            let used = (used, [image.sampled, image.levels], image.shape);
             let named = self.image_named(&mut self.inner.lock().unwrap(), at, words, used);
             self.with_levels_loaded(at, named?)
         };
@@ -890,11 +892,10 @@ impl DrawResolver {
 
     /// The image the T# `words`, read at `at`, names, or why a shader that
     /// uses it in the legacy state `used`, as an image of `shape`, cannot;
-    /// `by_sample` says whether a sample that picks its levels reads it. The
-    /// texture last bound,
-    /// cleared, stored to or put in unordered access at the T#'s address
-    /// comes first; where there is none or the T# is not one of it, what
-    /// the newest texture view the title made there is of. A store makes its
+    /// `by_sample` and `any_level` are its `sampled` and `any_level`. The
+    /// texture last bound, cleared, stored to or put in unordered access at the
+    /// T#'s address comes first; where there is none or the T# is not one of it,
+    /// what the newest texture view the title made there is of. A store makes its
     /// texture. One of a view at an address is not loaded yet
     /// ([`DrawResolver::with_levels_loaded`]).
     // shortcut: a view counts from the call that made it, not from its
@@ -906,7 +907,7 @@ impl DrawResolver {
         inner: &mut Inner,
         at: u64,
         words: [u32; T_DWORDS],
-        (used, by_sample, shape): (u32, bool, Shape),
+        (used, [by_sample, any_level], shape): (u32, [bool; 2], Shape),
     ) -> Result<GivenImage, String> {
         let named = image_base(words);
         let refused = |why: &dyn Display| format!("the T# at {at:#x} for {named:#x}: {why}");
@@ -948,6 +949,7 @@ impl DrawResolver {
                 key,
                 view,
                 sampled: by_sample,
+                any_level,
                 texture: None,
                 views,
             });
@@ -975,6 +977,7 @@ impl DrawResolver {
             key,
             view,
             sampled: by_sample,
+            any_level,
             texture,
             views: None,
         })
@@ -3800,7 +3803,7 @@ pub(super) mod tests {
         let (resource, desc) = (viewed.resource, &viewed.desc);
         let view = TextureView::unordered(resource, viewed.address, &view, desc).unwrap();
         let mut inner = resolver.inner.lock().unwrap();
-        let used = (used, false, Shape::Plane);
+        let used = (used, [false; 2], Shape::Plane);
         resolver.image_named(&mut inner, 0, view.texture.words(), used)
     }
 
@@ -3851,7 +3854,7 @@ pub(super) mod tests {
     }
 
     /// An image a program declares as one of `shape`.
-    fn image_use(shape: Shape, stored: bool, sampled: bool) -> ImageUse {
+    fn image_use(shape: Shape, stored: bool, any_level: bool) -> ImageUse {
         ImageUse {
             site: anaconda_shader::ImageSite {
                 sgpr: 0,
@@ -3860,7 +3863,8 @@ pub(super) mod tests {
             },
             shape,
             stored,
-            sampled,
+            sampled: any_level,
+            levels: any_level,
         }
     }
 
@@ -3914,7 +3918,7 @@ pub(super) mod tests {
     /// The texels across and down of the first level of the view a compute
     /// program reads `image` by, and the levels of that view.
     fn seen(gpu: &GpuContext, resolver: &DrawResolver, image: GivenImage) -> [u32; 3] {
-        let uses = [image_use(Shape::Plane, false, image.sampled)];
+        let uses = [image_use(Shape::Plane, false, image.any_level)];
         let declared = format!("Texture2D<float4> read : register(t{IMAGE_REGISTER});");
         let body = "uint3 size; read.GetDimensions(0, size.x, size.y, size.z); \
                     seen.Store3(0, size);";
@@ -3931,8 +3935,8 @@ pub(super) mod tests {
     /// T# of several mip levels by a view of them all, of the title's
     /// texture from its base level on, of a loaded one from that texture's
     /// first; and a level nothing wrote counts as a placeholder's where the
-    /// program may read it: the base level, and for a sample that picks its
-    /// levels every one.
+    /// program may read it: the base level, and for an access of them all
+    /// every one, which is a sample's assumed footprint only for a sample.
     #[test]
     fn a_t_sharp_of_several_levels_is_given_a_view_of_them_all() {
         let gpu = Arc::new(require_gpu!(warp()));
@@ -3940,7 +3944,7 @@ pub(super) mod tests {
         let memory = HostPages::new(1).unwrap();
         let address = memory.at() as u64;
         let desc = fixture::with_flags(fixture::texture_desc(RGBA8, 1, 4), UNORDERED);
-        let given = |resource, (first, count), by_sample| {
+        let given = |resource, (first, count), of_levels: [bool; 2]| {
             resolver.texture_viewed(&Viewed {
                 resource,
                 address,
@@ -3949,12 +3953,12 @@ pub(super) mod tests {
             let view = fixture::with(texture_view_desc(RGBA8), MOST_DETAILED_MIP, first);
             let view = fixture::with(view, MIP_LEVELS, count);
             let view = TextureView::checked(1, address, &view, &desc).unwrap();
-            let used = (STATE_PIXEL_SHADER_RESOURCE, by_sample, Shape::Plane);
+            let used = (STATE_PIXEL_SHADER_RESOURCE, of_levels, Shape::Plane);
             let words = view.texture.words();
             let named = resolver.image_named(&mut resolver.inner.lock().unwrap(), 0, words, used);
             resolver.with_levels_loaded(0, named.unwrap()).unwrap()
         };
-        let loaded = given(0, (1, 3), true);
+        let loaded = given(0, (1, 3), [true; 2]);
         // SAFETY: the texture is live.
         let texture = unsafe { loaded.texture.as_ref().unwrap().GetDesc() };
         let of_level_1 = (u64::from(fixture::SIDE / 2), 3);
@@ -3973,16 +3977,21 @@ pub(super) mod tests {
         assert!(resolver.render_target(&target).is_some());
         assert!(made(barrier(&resolver, 1, STATE_TEXTURE_READ)));
         resolver.inner.lock().unwrap().drew(&[target]);
-        assert_eq!(seen(&gpu, &resolver, given(1, (1, 3), true)), want);
-        for (levels, by_sample, unwritten) in [
-            ((1, 1), true, false),
-            ((1, 3), false, false),
-            ((1, 3), true, true),
-            ((0, 2), false, true),
+        assert_eq!(seen(&gpu, &resolver, given(1, (1, 3), [true; 2])), want);
+        // By a sample that picks its levels, by a load of one, by an access
+        // of the base level.
+        let [sample, load, base] = [[true, true], [false, true], [false, false]];
+        for (levels, of_levels, unwritten) in [
+            ((1, 1), sample, false),
+            ((1, 3), base, false),
+            ((1, 3), sample, true),
+            ((1, 3), load, true),
+            ((0, 2), base, true),
         ] {
-            let image = given(1, levels, by_sample);
+            let image = given(1, levels, of_levels);
             let said = resolver.inner.lock().unwrap().any_unwritten([&image]);
-            assert_eq!(said, unwritten, "{levels:?}, by a sample: {by_sample}");
+            assert_eq!(said, unwritten, "{levels:?}, of its levels: {of_levels:?}");
+            assert_eq!(any_sampled([&image]), of_levels == sample);
         }
     }
 
@@ -4011,7 +4020,7 @@ pub(super) mod tests {
     ) -> Result<GivenImage, String> {
         let words = view.texture.words();
         let mut inner = resolver.inner.lock().unwrap();
-        resolver.image_named(&mut inner, 0, words, (used, false, shape))
+        resolver.image_named(&mut inner, 0, words, (used, [false; 2], shape))
     }
 
     /// What this proves (docs/shader-draw-form.md §12.4, 102): a program
@@ -4290,7 +4299,7 @@ pub(super) mod tests {
                 .unwrap()
                 .texture
                 .words();
-            let used = (used, false, Shape::Plane);
+            let used = (used, [false; 2], Shape::Plane);
             let named = resolver.image_named(&mut resolver.inner.lock().unwrap(), 0, words, used);
             resolver.with_levels_loaded(0, named?)
         };

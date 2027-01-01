@@ -48,9 +48,10 @@ use anaconda_wave::export::{Plan, REPEATED};
 use anaconda_wave::fetch::{self, unorm8_table, Format, FETCH_RANGE, UNORM8_VALUES};
 use anaconda_wave::float::{self, Basis};
 use anaconda_wave::image::{
-    ImageAccess, ImageGather, ImageOp, Shape, CHANNELS, DEPTH_COMPARE_FUNC, DEPTH_COMPARE_NEVER,
-    DERIVATIVES, FORMAT as IMAGE_FORMAT, GATHER_NOT_GIVEN, GATHER_TEXELS, LEVEL_MOVED, MOST_BIAS,
-    MOST_LEVEL, NOT_GIVEN as IMAGE_NOT_GIVEN, SAMPLER_FORM, TEXTURE_FORM,
+    ImageAccess, ImageGather, ImageOp, ImageSize, Shape, BASE_LEVEL, CHANNELS, DEPTH_COMPARE_FUNC,
+    DEPTH_COMPARE_NEVER, DERIVATIVES, FORMAT as IMAGE_FORMAT, GATHER_NOT_GIVEN, GATHER_TEXELS,
+    HEIGHT, IMG_2D, LAST_LEVEL, LEVEL_MOVED, MOST_BIAS, MOST_COORDINATES, MOST_LEVEL,
+    NOT_GIVEN as IMAGE_NOT_GIVEN, SAMPLER_FORM, TEXTURE_FORM, TYPE, WIDTH_HI, WIDTH_LO,
 };
 use anaconda_wave::input::{
     interpolates, interpolation_op, Interpolated, Param, Read, NOT_THE_PRIM_MASK,
@@ -775,9 +776,13 @@ impl<'a> Emitter<'a> {
                 Err(_) => self.lane_load(inst, name),
             },
             Encoding::Global => self.global_load(inst, name),
-            Encoding::Mimg => match ImageGather::of(inst, name) {
-                Ok(gather) => Some(self.image_gather(&gather)),
-                Err(_) => self.image_access(at, inst, name),
+            Encoding::Mimg => match (ImageGather::of(inst, name), ImageSize::of(inst, name)) {
+                (Ok(gather), _) => Some(self.image_gather(&gather)),
+                (_, Ok(size)) => {
+                    self.approximate.push(name);
+                    Some(self.image_size(&size))
+                }
+                _ => self.image_access(at, inst, name),
             },
             _ => None,
         };
@@ -1530,7 +1535,8 @@ impl<'a> Emitter<'a> {
     /// level of detail an `image_sample_l` gives, and the filtered or
     /// gathered texels, a NaN coordinate, bias or level, or a coordinate too
     /// large to snap, refused (`float::NAN`), or the
-    /// texel its integer coordinates name, 0 past the image's edge
+    /// texel its integer coordinates name, of the level an `image_load_mip`
+    /// gives, 0 past the image's edge or last level
     /// (`crate::sample::image_text`). A store writes each active
     /// lane's texel once nothing refused ([`Emitter::texels_stored`]). The
     /// host's view gives the channels the T# selects, which the host's check
@@ -1542,7 +1548,7 @@ impl<'a> Emitter<'a> {
             return Some(Body::default());
         };
         let exec = self.exec();
-        let traced = images.accesses.get(&at).copied();
+        let traced = images.accesses.get(&at).cloned();
         let traced = match traced.unwrap_or(Err(DESCRIPTOR_NOT_TRACED)) {
             Ok(traced) => traced,
             Err(refusal) => {
@@ -1574,16 +1580,19 @@ impl<'a> Emitter<'a> {
                     }
                 ),
             };
-            let along_z = match access.shape {
-                Shape::Volume => format!(" || !image_z_run({sampler}u)"),
-                _ => String::new(),
-            };
+            let mut of_shape = String::new();
+            if access.shape == Shape::Volume {
+                of_shape += &format!(" || !image_z_run({sampler}u)");
+            }
+            if access.op.derives() && matches!(access.shape, Shape::Line | Shape::Volume) {
+                of_shape += &format!(" || image_aniso_ratio({sampler}u) != 0u");
+            }
             let looked_at = match access.op {
                 ImageOp::CompareZero => format!("s & {}u", !DEPTH_COMPARE_FUNC.1.mask()),
                 _ => "s".to_string(),
             };
             before += &format!(
-                "uint s = ld({sampler}u);\nif (!image_sampler_run({looked_at}) || !run{along_z})\n{{\nrefused = 1u;\n}}\n"
+                "uint s = ld({sampler}u);\nif (!image_sampler_run({looked_at}) || !run{of_shape})\n{{\nrefused = 1u;\n}}\n"
             );
         }
         if let (true, Some(sampler)) = (access.op.derives(), access.sampler) {
@@ -1618,16 +1627,22 @@ impl<'a> Emitter<'a> {
                 "image_field({t}u, DEPTH) + 1u - image_field({t}u, BASE_ARRAY)"
             )),
         };
-        let sides = match depth {
+        // The sides its filter takes, and all three for its footprint.
+        let (sides, all_sides) = match depth {
             Some(depth) if access.sampler.is_some() => {
                 before += &format!("uint3 sides = uint3(dims, {depth});\n");
-                "sides"
+                ("sides", "sides")
             }
-            _ => "dims",
+            _ => ("dims", "uint3(dims, 1u)"),
         };
-        // A load reads the base level of several. A store through them is not
-        // reached: the host gives it no such image
+        // A load of no level reads the base level of several. A store through
+        // them is not reached: the host gives it no such image
         // (`anaconda_memory::list::shader_view::stored`).
+        if access.sampler.is_some() || access.op == ImageOp::LoadLevel {
+            before += &format!(
+                "uint last = image_field({t}u, LAST_LEVEL) - image_field({t}u, BASE_LEVEL);\n"
+            );
+        }
         if let Some(sampler) = access.sampler {
             let not_run = if access.op.takes_levels() {
                 format!(
@@ -1639,13 +1654,15 @@ impl<'a> Emitter<'a> {
                 format!("({}) != 0u", moved.join(" | "))
             };
             before += &format!(
-                "uint last = image_field({t}u, LAST_LEVEL) - image_field({t}u, BASE_LEVEL);\nif (refused == 0u && last != 0u && ({not_run}))\n{{\nrefused = 1u;\n}}\n"
+                "if (refused == 0u && last != 0u && ({not_run}))\n{{\nrefused = 1u;\n}}\n"
             );
         }
         let place = self.coordinates(&access);
         let given = access.given.map(|reg| self.layout.vgpr(reg));
-        let plane = access.plane().filter(|_| access.op.derives());
-        let gradients = plane.and_then(|plane| self.gradients(plane, traced.coordinates));
+        let gradients = match access.op.derives() {
+            true => self.gradients(&access, traced.coordinates.as_deref()),
+            false => None,
+        };
         if let (true, None, Some(sampler)) = (access.op.derives(), &gradients, access.sampler) {
             before += &format!(
                 "if (refused == 0u && image_chooses({sampler}u, last))\n{{\nrefused = {footprint}u;\n}}\n"
@@ -1653,11 +1670,26 @@ impl<'a> Emitter<'a> {
         }
         let lanes = match access.op {
             ImageOp::Store => String::new(),
-            ImageOp::Load => {
+            ImageOp::Load | ImageOp::LoadLevel => {
                 // The host reads 0 past an edge (the D3D11.3 functional
                 // specification's `ld`, CREDITS.md).
-                let count = access.address.iter().flatten().count() + 1;
-                let texel = format!("uint4 bits = asuint({image}.Load(int{count}({place}, 0)));\n");
+                let count = access.address.iter().flatten().count();
+                let (named, at, level) = match given {
+                    // Of a level past the last, past each edge of that one.
+                    Some(level) => (
+                        format!(
+                            "uint level = ld({level}u + lane);\nuint{count} at = {place} | (level <= last ? 0u : {}u);\n",
+                            u32::MAX
+                        ),
+                        "at",
+                        "min(level, last)",
+                    ),
+                    None => (String::new(), place.as_str(), "0"),
+                };
+                let texel = format!(
+                    "{named}uint4 bits = asuint({image}.Load(int{}({at}, {level})));\n",
+                    count + 1
+                );
                 texel + &self.texel_loaded(access.channels())
             }
             _ => {
@@ -1682,7 +1714,7 @@ impl<'a> Emitter<'a> {
                         None => (String::new(), "0", filtered),
                     };
                     format!(
-                        "{gradients}{biased}ImageReads reads;\nuint4 bits;\nif (!image_reads({sampler}u, along_x, along_y, dims, last, {bias}, reads))\n{{\nrefused = {footprint}u;\n}}\nelse if (!{run})\n{{\nrefused = {nan}u;\n}}\nelse\n{{\n{loaded}}}\n"
+                        "{gradients}{biased}ImageReads reads;\nuint4 bits;\nif (!image_reads({sampler}u, along_x, along_y, {all_sides}, last, {bias}, reads))\n{{\nrefused = {footprint}u;\n}}\nelse if (!{run})\n{{\nrefused = {nan}u;\n}}\nelse\n{{\n{loaded}}}\n"
                     )
                 } else if let (ImageOp::SampleLevel, Some(level), Some(sampler)) =
                     (access.op, given, access.sampler)
@@ -1801,23 +1833,85 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// The footprint of lane `lane`'s image sample at the coordinates in
-    /// VGPRs `address`, `along_x` and `along_y`, as the interpreter's
-    /// `Wave64::footprint` takes it: from its quad's lanes where the wave
-    /// holds them, else from the attribute channels `traced` the coordinates
-    /// are interpolated from and the barycentrics' derivatives the wave was
-    /// launched with (`anaconda_wave::image::derivative`). `None` with
-    /// neither.
-    fn gradients(&mut self, address: [u8; 2], traced: Option<[(u8, u8); 2]>) -> Option<String> {
+    /// The size of an image (`Wave64::image_size`), `size`: with no lane active
+    /// nothing is read. Otherwise a T# of another type than a 2D image's, or
+    /// whose levels are out of order, stops the wave (`TEXTURE_FORM`); else
+    /// each active lane gets its level's sides, 0 past the last one, and the
+    /// number of levels. No image is bound or read.
+    fn image_size(&mut self, size: &ImageSize) -> Body {
+        let exec = self.exec();
+        let field = |(word, bits): anaconda_wave::image::Field| {
+            let mask = bits.mask() >> bits.shift;
+            format!(
+                "((ld({}u) >> {}u) & {mask}u)",
+                size.texture + word,
+                bits.shift
+            )
+        };
+        let [first, last, kind, height] = [BASE_LEVEL, LAST_LEVEL, TYPE, HEIGHT].map(field);
+        let shift = WIDTH_LO.1.width;
+        let width = format!("{} | {} << {shift}u", field(WIDTH_LO), field(WIDTH_HI));
+        let level = self.layout.vgpr(size.level);
+        let channels = (0..CHANNELS).filter(|c| size.dmask >> c & 1 == 1);
+        let lane = format!(
+            "uint level = ld({level}u + lane);
+bool held = level < count;
+uint2 sides = (uint2({width}, {height}) + 1u) >> (first + (held ? level : 0u));
+uint4 bits = uint4(held ? max(sides, 1u) : uint2(0u, 0u), 0u, count);
+{}",
+            self.texel_loaded(channels)
+        );
+        self.cost.lane_loops += 1;
+        Body {
+            compute: format!(
+                "uint2 exec = {exec};
+if (nonzero(exec))
+{{
+uint first = {first};
+uint count = {last} + 1u - first;
+if ({kind} != {IMG_2D}u || {last} < first)
+{{
+refused = 1u;
+}}
+{}}}
+",
+                each_unrefused_lane(&lane)
+            ),
+            commit: self.loaded_written(size.vdata, size.dmask.count_ones() as u8),
+            refusals: vec![TEXTURE_FORM],
+        }
+    }
+
+    /// The footprint of lane `lane`'s image sample `access`, `along_x` and
+    /// `along_y`, as the interpreter's `Wave64::footprint` takes it: from its
+    /// quad's lanes where the wave holds them, else from the attribute channels
+    /// `traced` the coordinates are interpolated from and the barycentrics'
+    /// derivatives the wave was launched with
+    /// (`anaconda_wave::image::derivative`). `None` with neither.
+    fn gradients(&mut self, access: &ImageAccess, traced: Option<&[(u8, u8)]>) -> Option<String> {
+        let axes = access.shape.axes();
+        // An axis the footprint is not of does not change.
+        let three = |bits: &mut dyn FnMut(usize) -> String| -> String {
+            let of = |axis| {
+                if axis < axes {
+                    bits(axis)
+                } else {
+                    "0u".to_string()
+                }
+            };
+            let held: Vec<String> = (0..MOST_COORDINATES).map(of).collect();
+            format!("asfloat(uint3({}))", held.join(", "))
+        };
         if self.holds_quads() {
-            let [u, v] = address.map(|reg| self.layout.vgpr(reg));
             // The quad's lanes are its top left, top right, bottom left and
             // bottom right pixels.
+            let [left, right, below] = ["left", "left + 1u", "left + 2u"]
+                .map(|lane| three(&mut |axis| self.coordinate(access, axis, lane)));
             return Some(format!(
                 "uint left = lane - lane % QUAD_LANES;
-float2 at_left = asfloat(uint2(ld({u}u + left), ld({v}u + left)));
-precise float2 along_x = asfloat(uint2(ld({u}u + left + 1u), ld({v}u + left + 1u))) - at_left;
-precise float2 along_y = asfloat(uint2(ld({u}u + left + 2u), ld({v}u + left + 2u))) - at_left;
+float3 at_left = {left};
+precise float3 along_x = {right} - at_left;
+precise float3 along_y = {below} - at_left;
 "
             ));
         }
@@ -1826,20 +1920,18 @@ precise float2 along_y = asfloat(uint2(ld({u}u + left + 2u), ld({v}u + left + 2u
         let d: Vec<String> = (0..DERIVATIVES as u8)
             .map(|k| format!("ld({}u + lane)", slot(Slot::Derivative(k))))
             .collect();
-        let [(ua, uc), (va, vc)] = channels;
-        let [u10, v10, u20, v20] = [
-            (ua, uc, Param::P10),
-            (va, vc, Param::P10),
-            (ua, uc, Param::P20),
-            (va, vc, Param::P20),
-        ]
-        .map(|(attr, chan, param)| slot(Slot::Attribute(attr, chan, param)));
+        let [p10, p20] = [Param::P10, Param::P20].map(|param| {
+            three(&mut |axis| {
+                let (attr, chan) = channels[axis];
+                format!("ld({}u + lane)", slot(Slot::Attribute(attr, chan, param)))
+            })
+        });
         Some(format!(
             "float4 d = asfloat(uint4({}));
-float2 p10 = asfloat(uint2(ld({u10}u + lane), ld({v10}u + lane)));
-float2 p20 = asfloat(uint2(ld({u20}u + lane), ld({v20}u + lane)));
-precise float2 along_x = p10 * d.x + p20 * d.y;
-precise float2 along_y = p10 * d.z + p20 * d.w;
+float3 p10 = {p10};
+float3 p20 = {p20};
+precise float3 along_x = p10 * d.x + p20 * d.y;
+precise float3 along_y = p10 * d.z + p20 * d.w;
 ",
             d.join(", ")
         ))
@@ -2926,11 +3018,23 @@ fn each_unrefused_lane(lane: &str) -> String {
 const CHANNEL_NAMES: [&str; CHANNELS] = ["x", "y", "z", "w"];
 
 impl Emitter<'_> {
+    /// The bits of coordinate `i` of `access` in the lane named `lane`, as
+    /// the interpreter's `Wave64::place` has them.
+    fn coordinate(&mut self, access: &ImageAccess, i: usize, lane: &str) -> String {
+        let reg = access.address[i].expect("a coordinate its shape has");
+        let held = format!("ld({}u + {lane})", self.layout.vgpr(reg));
+        match (access.halves, access.op.samples()) {
+            (false, _) => held,
+            (true, false) => half_of(&held, i as u8),
+            (true, true) => format!("widened_half({})", half_of(&held, i as u8)),
+        }
+    }
+
     /// The bits of lane `lane`'s coordinates of `access`.
     fn coordinates(&mut self, access: &ImageAccess) -> String {
-        let regs = access.address.into_iter().flatten();
-        let held: Vec<String> = regs
-            .map(|reg| format!("ld({}u + lane)", self.layout.vgpr(reg)))
+        let count = access.address.iter().flatten().count();
+        let held: Vec<String> = (0..count)
+            .map(|i| self.coordinate(access, i, "lane"))
             .collect();
         match held.as_slice() {
             // A 1D image is filtered as one row.

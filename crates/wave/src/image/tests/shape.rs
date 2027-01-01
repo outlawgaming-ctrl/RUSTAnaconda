@@ -109,11 +109,11 @@ const SAMPLE_B_ARRAY: Line = (
 
 /// An S# of bilinear filters, clamped to the last texel along x, y and z,
 /// with a nearest mip filter and no limit of level.
-const CLAMPED: [u32; 4] = [0o222, 0xfff << 12, 1 << 20 | 1 << 22 | 1 << 26, 0];
+pub(super) const CLAMPED: [u32; 4] = [0o222, 0xfff << 12, 1 << 20 | 1 << 22 | 1 << 26, 0];
 
 /// The sides of level 0 of the test image of each shape: 4 texels, with 4
 /// along z, or 3 layers.
-fn sides(shape: Shape) -> [u32; 3] {
+pub(super) fn sides(shape: Shape) -> [u32; 3] {
     match shape {
         Shape::Line => [4, 1, 1],
         Shape::Plane => [4, 4, 1],
@@ -123,12 +123,12 @@ fn sides(shape: Shape) -> [u32; 3] {
 }
 
 /// The value of the texel at (`x`, `y`, `z`) of level `level`.
-fn value(level: u32, [x, y, z]: [u32; 3]) -> f32 {
+pub(super) fn value(level: u32, [x, y, z]: [u32; 3]) -> f32 {
     (1000 * level + 100 * z + 10 * y + x) as f32
 }
 
 /// The test image of `shape`, of two levels, the layers 2 to 4 of an array.
-fn image_of(shape: Shape) -> Image {
+pub(super) fn image_of(shape: Shape) -> Image {
     let [width, height, depth] = sides(shape);
     let layered = shape == Shape::Layers;
     let base_layer = if layered { 2 } else { 0 };
@@ -171,7 +171,7 @@ fn image_of(shape: Shape) -> Image {
 
 /// A wave of [`SOME_LANES`] with the test image of `shape` and `s`, lane
 /// `l`'s VGPRs from v0 on holding `address(l)`.
-fn wave_of<const N: usize>(
+pub(super) fn wave_of<const N: usize>(
     shape: Shape,
     s: [u32; 4],
     address: impl Fn(usize) -> [u32; N],

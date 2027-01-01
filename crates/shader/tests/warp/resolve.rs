@@ -2390,6 +2390,99 @@ fn a_dispatch_stores_to_an_image_of_each_shape_and_the_next_reads_it() {
     }
 }
 
+/// What this proves (docs/shader-draw-form.md §12.4 step 110): a dispatch that
+/// loads a level it gives (`image_load_mip`) counts as a placeholder's when
+/// any level of its image was written by nothing, and not when all were; it
+/// reads the level named. On WARP.
+#[test]
+fn a_load_of_a_given_level_counts_every_level_of_its_image() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    let (resource, address) = TEXTURE_A;
+    // `image_store v4, v[1:2]`: 1.0 from every thread, in place of a number
+    // of its own, as two of them write each texel.
+    let mut storing = at_a_texel_each(IMAGES_IN_TABLE, [0xf020_1108, 0x000a_0401]);
+    for word in &mut storing {
+        if *word == 0x4a08_0081 {
+            *word = 0x7e08_0281; // v_mov_b32_e32 v4, 1
+        }
+    }
+    storing.push(0xbf81_0000); // s_endpgm
+    let reading = |t_sharp: usize| {
+        // `image_load_mip v4, v[1:3]`: of level 1 in the second half of the
+        // threads. `v_cvt_u32_f32_e32 v2, v4` for `v_mov_b32_e32 v2, 1`.
+        let at = IMAGES_IN_TABLE + t_sharp * T_BYTES;
+        let mut reading = at_a_texel_each(at, [0xf004_1108, 0x000a_0401]);
+        reading.extend(COUNTS.iter().map(|&word| match word {
+            0x7e04_0281 => 0x7e04_0f04,
+            word => word,
+        }));
+        reading
+    };
+    let programs = [storing, reading(1), reading(2)].map(|program| {
+        let lowered = lower_compute(&program, STEP_LIMIT);
+        counts_of(&program, &lowered, GROUP_THREADS)
+    });
+    let desc = with_flags(
+        shaped_desc(FLOAT4, Shape::Plane, 1, 2),
+        ALLOW_UNORDERED_ACCESS,
+    );
+    let title = Title::of(&gpu, Programs(programs.into()), BTreeSet::new(), |dwords| {
+        let stored_to = shaped_unordered_desc(FLOAT4, Shape::Plane, 1, [0, 1]);
+        let read =
+            [[1, 1], [0, 2]].map(|levels| shaped_view_desc(FLOAT4, Shape::Plane, levels, [0, 1]));
+        let views = [
+            TextureView::unordered(resource, address, &stored_to, &desc),
+            TextureView::checked(resource, address, &read[0], &desc),
+            TextureView::checked(resource, address, &read[1], &desc),
+        ];
+        let places = dwords[(IMAGE_TABLE_AT + IMAGES_IN_TABLE) / 4..].chunks_exact_mut(8);
+        for (place, view) in places.zip(views) {
+            place.copy_from_slice(&view.expect("a view served").texture.words());
+        }
+    });
+    title.heaps().texture_viewed(&Viewed {
+        resource,
+        address,
+        desc: desc.clone().try_into().unwrap(),
+    });
+    let table = title.host as u64 + IMAGE_TABLE_AT as u64;
+    let move_to = |r: &mut Recording, layout| {
+        let barrier = TextureBarrier {
+            resource,
+            sync: [0; 2],
+            access: [0; 2],
+            layout,
+            range: ALL_SUBRESOURCES,
+        };
+        let barriers = r.copy(&barrier.to_record()).unwrap();
+        r.push(Command::Barrier(barriers));
+    };
+    let layouts = [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE];
+    let mut opening = Recording::new();
+    move_to(&mut opening, [layouts[1], layouts[0]]);
+    let [mut storing, whole, apart] =
+        [0, 1, 2].map(|program| dispatch_list(program, Some(table), [1, 1, 1]));
+    move_to(&mut storing, layouts);
+    let counted = |executed: Executed| {
+        let placeholder = executed.dispatches_placeholder;
+        (
+            executed.dispatches_made,
+            placeholder,
+            executed.stops_reached,
+        )
+    };
+    title.execute(&opening);
+    // Through a T# of level 1 alone, its one level is level 0 of the image.
+    let executed = title.execute_all(&[&storing, &whole]);
+    assert_eq!(counted(executed), (2, 0, 0));
+    assert_eq!(dwords_at(table, 4)[0], GROUP_LANES / 2);
+    assert_eq!(counted(title.execute(&apart)), (1, 1, 0));
+}
+
 /// Bytes of a 64 KiB tile.
 const TILE_BYTES: usize = 0x1_0000;
 
