@@ -7908,8 +7908,7 @@ compute, and drawn from what the waves exported.
     its handle. Also unit tested: that a table after a buffer commit which
     would serve it is refused, and before it is given; the refusals'
     lines. That the resolver asks for the tables first is Windows code,
-    proved only by the WARP test. Written for WARP in Windows CI,
-    compiled and not run here: a dispatch that reads its second table from
+    proved only by the WARP test. On WARP, in Windows CI: a dispatch that reads its second table from
     a commit of its own, its buffer 4 GiB above it; and one whose fourth
     table asks for the wide entry. Not run in the game. To read from the
     next run: `for root table` on the `first made dispatch` lines, the
@@ -8115,10 +8114,10 @@ compute, and drawn from what the waves exported.
     a container, not on a graphics card: the five dispatches in both
     lowerings, and the corpus's programs of one dimension, in passes of
     three groups, with each register, the memory and the stops as the
-    interpreter's. Written for WARP and not yet run there: the same five
-    dispatches, and one of 780 groups in x, y and z through the resolver.
-    The split of a list for its passes and the dispatches' own ring are
-    compiled for Windows only, with no test there of a full ring or a split.
+    interpreter's. On WARP, in Windows CI: the same five dispatches, and one
+    of 780 groups in x, y and z through the resolver. The split of a list
+    for its passes and the dispatches' own ring are compiled for Windows
+    only, with no test there of a full ring or of that split.
     Not run in the game. To read from the next run: how far the
     `ComputeUndescribed` and `ComputeGroups` counts fall, the `first made
     dispatch: groups [x, y, z] in n passes` lines, any `the launch ring has
