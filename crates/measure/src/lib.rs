@@ -103,8 +103,10 @@ pub enum Hatch {
     /// enables not read), the host geometry entry's vertex order, P10 and
     /// P20 as correctly rounded single-float differences of vertex 0, and
     /// a rectangle's fourth corner on the plane of the other three are
-    /// assumed. Counted once per such draw. No switch turns it off.
-    /// Removed when the pixel stage record's input enables and the
+    /// assumed. Or one whose pixel record has the mark of waves of 32
+    /// lanes, whose meaning is assumed as [`Hatch::ComputeLaunchAssumed`]
+    /// says (§12.4 step 88). Counted once per such draw. No switch turns
+    /// it off. Removed when the pixel stage record's input enables and the
     /// console's attribute and provoking-vertex state are read (draw-form
     /// §8 step 7), and a captured frame matches I/J and the interpolated
     /// values.

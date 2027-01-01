@@ -67,6 +67,7 @@ extern crate self as anaconda_shader;
 #[path = "../tests/corpus/mod.rs"]
 mod corpus;
 
+pub use anaconda_rdna::Wave;
 pub use anaconda_wave::compute::GroupForm;
 pub use anaconda_wave::export::ColourFormat;
 pub use anaconda_wave::image::ImageSite;
@@ -93,7 +94,7 @@ pub use state::{
 pub use survey::{survey, survey_inputs, Count, Survey, Tally};
 
 use anaconda_measure::{Hatch, HatchTally};
-use anaconda_rdna::{ErrorKind, Wave};
+use anaconda_rdna::ErrorKind;
 use anaconda_wave::fetch::Fetch;
 use anaconda_wave::float;
 use anaconda_wave::lanes::{
@@ -354,8 +355,11 @@ pub fn lower_lane(program: &[u32], step_limit: u32) -> Lowered {
 
 /// How a wave of one lane is launched, beyond its lane
 /// (docs/shader-draw-form.md §11.2).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LaneLaunch {
+    /// The size of the wave the lane's program was compiled for, which says
+    /// what its instructions are and do (`Wave64::wave`).
+    pub wave: Wave,
     /// Whether the wave is a pixel's (`Wave64::launched_pixel`): the
     /// other lanes of its lane's quad are helper lanes, which scalar code
     /// sees in EXEC and lane instructions never run.
@@ -367,12 +371,25 @@ pub struct LaneLaunch {
     pub barycentrics: Option<u8>,
 }
 
+/// [`lower_lane`]'s launch: a vertex's, in a wave of 64 lanes.
+impl Default for LaneLaunch {
+    fn default() -> LaneLaunch {
+        LaneLaunch {
+            // Not `Wave`'s own default, which is waves of 32 lanes.
+            wave: Wave::Wave64,
+            pixel_quads: false,
+            barycentrics: None,
+        }
+    }
+}
+
 /// [`lower_lane`] for a wave launched as `launch` says: a pixel's wave
 /// may widen EXEC to its lane's quad (`s_wqm`), and stops by name where
 /// a helper lane would hand on a value the wave does not have
 /// (`anaconda_wave::launch::HELPER_MASK` and the others).
 pub fn lower_lane_with(program: &[u32], step_limit: u32, launch: LaneLaunch) -> Lowered {
     let mut emitter = Emitter::new(program, 1);
+    emitter.wave = launch.wave;
     emitter.pixel_quads = launch.pixel_quads;
     emitter.barycentrics = launch.barycentrics;
     lowered(emitter, step_limit)

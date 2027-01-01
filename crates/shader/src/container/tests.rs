@@ -1113,6 +1113,46 @@ fn a_pixel_entry_lowers_the_export_its_targets_format_patches_in() {
     assert!(!packed.contains(&flags(false)), "{packed}");
 }
 
+/// What this proves (§12.4 step 88): a pixel's record says the size of the
+/// wave its lane is of, as a compute program's does, and one that says no
+/// known size has no entry.
+#[test]
+fn a_pixel_entry_is_a_lane_of_the_waves_its_record_marks() {
+    let vertex = container(&[NOP, ENDPGM]);
+    // Of v2: v0 and v1 hold I and J, which are assumed in themselves.
+    let compare = [COMPARE_TO_S3[0], COMPARE_TO_S3[1] + (2 << 9)];
+    let whole = container_of(&fssm_with(
+        &[PIXEL_STAGE],
+        &pixel_record(IDENTITY_DWORDS as u32),
+        &code(&[&compare[..], &[ENDPGM]].concat()),
+        &[],
+    ));
+    let made = |pixel: &[u8]| pixel_entry(pixel, &[], 0, None, StepLimits::BUILT_IN);
+    let said = |pixel: &[u8]| report_of(&vertex, pixel, &[]);
+    let misaligned = |entry: &DrawEntry| {
+        let mut stops = entry.stops.iter().map(Stop::to_string);
+        stops.any(|stop| stop.contains("a misaligned SGPR tuple"))
+    };
+    // In waves of 64 lanes the compare's mask does not start at s3.
+    let wide = made(&whole).unwrap();
+    assert_eq!((wide.wave, wide.launch_assumed()), (Wave::Wave64, false));
+    assert!(misaligned(&wide));
+    assert!(!said(&whole).contains("waves of"), "{}", said(&whole));
+    let marked_32 = marked(&whole, WAVE_32_MARK);
+    let narrow = made(&marked_32).unwrap();
+    assert_eq!((narrow.wave, narrow.launch_assumed()), (Wave::Wave32, true));
+    assert!(!misaligned(&narrow));
+    assert!(
+        said(&marked_32).ends_with(", waves of 32 lanes)"),
+        "{}",
+        said(&marked_32)
+    );
+    assert_eq!(
+        made(&marked(&whole, 0x4)),
+        Err("not made: marked 0x4, no known wave size".to_string())
+    );
+}
+
 #[test]
 fn a_pixel_record_says_where_each_target_is_patched_and_what_the_code_ships() {
     // The patch in the program's second dword, the identity counted.

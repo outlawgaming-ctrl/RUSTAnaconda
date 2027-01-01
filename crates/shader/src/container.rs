@@ -142,7 +142,8 @@ const USER_SGPRS_AT: u64 = 0x14;
 /// The low half of that dword, in a record of a program compiled for waves
 /// of 32 lanes; 0 is one compiled for waves of 64. No document names the
 /// field: it is a correlation, counted with each made dispatch
-/// (`Hatch::ComputeLaunchAssumed`). In run 334, 1,531 of 2,682 compute
+/// (`Hatch::ComputeLaunchAssumed`) and each made draw of a pixel so marked
+/// (`Hatch::InterpolationAssumed`). In run 334, 1,531 of 2,682 compute
 /// records and 904 of 8,522 pixel records have it and the rest of both 0;
 /// 551 of 551 compute programs seen to stop at a 32-bit EXEC operation,
 /// which is an instruction of a wave of 32 lanes alone, have it
@@ -369,9 +370,10 @@ impl Evidence {
         Ok(((dword >> HIGH_HALF_SHIFT) & LOW_BYTE) as u16)
     }
 
-    /// The size of the waves a compute program was compiled for, by the
-    /// mark in its record ([`WAVE_32_MARK`]), or why it is not known. A
-    /// vertex record that calls a fetch holds 4 there, which is not a size.
+    /// The size of the waves a compute or pixel program was compiled for,
+    /// by the mark in its record ([`WAVE_32_MARK`]), or why it is not
+    /// known. A vertex record that calls a fetch holds 4 there, which is
+    /// not a size.
     pub fn marked_wave(&self) -> Result<Wave, String> {
         let dword = u32_at(&self.record, USER_SGPRS_AT, "wave size mark");
         match dword.map_err(|e| e.to_string())? & LOW_HALF {
@@ -802,7 +804,7 @@ pub fn report(container: &[u8], surveyed: bool) -> (String, Vec<String>) {
     }
     // What is no known size is surveyed as waves of 64 lanes: a vertex
     // record that calls a fetch holds 4 there, and no entry is made of a
-    // compute program so marked.
+    // compute or pixel program so marked.
     let wave = shader.evidence.marked_wave().unwrap_or(Wave::Wave64);
     let lowered = crate::lower_sized(&shader.program, wave, REPORT_STEP_LIMIT);
     let line = format!(
@@ -935,6 +937,10 @@ pub struct DrawEntry {
     /// ([`Lowered::setup`]): `None` when it reads no I, J, P10 or P20, so
     /// needs none, and for a vertex entry.
     pub setup: Option<Setup>,
+    /// The size of the wave the entry's program runs as a lane of: what a
+    /// pixel's record marks ([`Evidence::marked_wave`]), and 64 lanes for
+    /// every other, whose mark is not read.
+    pub wave: Wave,
     /// A vertex entry's fetch plan, which its lowering runs in place of
     /// the call at dword 0 (design vertex-fetch.md F6), or why the entry
     /// is lowered without it, stopping there with `NO_CALLEE`; none when
@@ -974,6 +980,14 @@ pub struct MeshEntry {
 }
 
 impl DrawEntry {
+    /// Whether a made draw with this pixel entry rests on what the host
+    /// assumes of a pixel's launch (`Hatch::InterpolationAssumed`): what
+    /// it interpolates with, or the meaning of its record's mark of waves
+    /// of 32 lanes.
+    pub fn launch_assumed(&self) -> bool {
+        self.setup.is_some() || self.wave == Wave::Wave32
+    }
+
     /// Dwords of the entry's `stops` buffer, as
     /// [`Lowered::draw_stop_slots`] gives them, or for a mesh shader's
     /// entry as [`mesh_stop_names`](crate::mesh_stop_names) names them.
@@ -1080,13 +1094,6 @@ pub fn pixel_entry(
     handed_on: Option<Vec<u8>>,
     limits: StepLimits,
 ) -> Result<DrawEntry, String> {
-    // The pixel's wave has helper lanes in its lane's quad (§11.2); the
-    // vertex's has none.
-    // Its I and J in v0 and v1, as its launch below gives them.
-    let pixel_quads = crate::LaneLaunch {
-        pixel_quads: true,
-        barycentrics: Some(0),
-    };
     // The container is read; its export patch is what a refusal here names.
     let pixel = read(container)
         .map_err(|error| format!("not read: {error}"))
@@ -1097,10 +1104,24 @@ pub fn pixel_entry(
             let unwritten = shader
                 .unwritten(targets.len())
                 .map_err(|error| format!("not patched: {error}"))?;
-            let lowered = crate::lower_lane_with(&program, limits.pixel, pixel_quads);
-            Ok((shader.evidence.launch_sgprs(), lowered, unwritten))
+            let wave = shader.evidence.marked_wave();
+            let lane = crate::LaneLaunch {
+                wave: wave.map_err(|error| format!("not made: {error}"))?,
+                // The pixel's wave has helper lanes in its lane's quad
+                // (§11.2); the vertex's has none.
+                pixel_quads: true,
+                // Its I and J in v0 and v1, as its launch below gives them.
+                barycentrics: Some(0),
+            };
+            let lowered = crate::lower_lane_with(&program, limits.pixel, lane);
+            Ok((
+                shader.evidence.launch_sgprs(),
+                lowered,
+                unwritten,
+                lane.wave,
+            ))
         });
-    pixel.and_then(|(user_sgprs, lowered, unwritten)| {
+    pixel.and_then(|(user_sgprs, lowered, unwritten, wave)| {
         let linkage = Linkage {
             parameters: (0..PARAMETERS_OUT as u8).collect(),
             handed_on,
@@ -1130,6 +1151,7 @@ pub fn pixel_entry(
         );
         made.map(|made| DrawEntry {
             setup,
+            wave,
             unwritten,
             ..made
         })
@@ -1511,10 +1533,7 @@ pub fn compute_launch_line(container: &[u8]) -> String {
                     let group = ["x", "y", "z"].iter().zip(form.group_numbers);
                     let group: String = group.filter(|(_, n)| *n).map(|(axis, _)| *axis).collect();
                     let thread = &"xyz"[..form.thread_numbers];
-                    let waves = match form.wave {
-                        Wave::Wave32 => ", waves of 32 lanes",
-                        Wave::Wave64 => "",
-                    };
+                    let waves = wave_said(form.wave);
                     format!(", group numbers {group:?}, thread numbers {thread:?}{waves}")
                 }
                 Err(why) => format!(", launch not followed: {why}"),
@@ -1860,6 +1879,7 @@ fn entry(
         handed_on: lowered.handed_on(),
         user_sgprs,
         setup: None,
+        wave: Wave::Wave64,
         fetch: None,
         image: lowered.image(),
         unwritten: Vec::new(),
@@ -1877,9 +1897,10 @@ pub fn draw_line(
 ) -> String {
     let said = |entry: Result<&DrawEntry, &String>| match entry {
         Ok(entry) => format!(
-            "made ({}{})",
+            "made ({}{}{})",
             stops_said(&entry.stops),
-            fetch_said(&entry.fetch)
+            fetch_said(&entry.fetch),
+            wave_said(entry.wave)
         ),
         Err(why) => why.clone(),
     };
@@ -1888,6 +1909,15 @@ pub fn draw_line(
         said(vertex),
         said(pixel)
     )
+}
+
+/// What a log line adds for a program run in waves of `wave`: nothing for
+/// waves of 64 lanes.
+fn wave_said(wave: Wave) -> &'static str {
+    match wave {
+        Wave::Wave32 => ", waves of 32 lanes",
+        Wave::Wave64 => "",
+    }
 }
 
 /// A vertex entry's `fetch` as [`draw_line`] says it: nothing when no

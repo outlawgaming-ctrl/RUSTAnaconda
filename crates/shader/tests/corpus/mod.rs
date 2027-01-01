@@ -1606,7 +1606,13 @@ pub const ALONE: [usize; 7] = [0, 2, 9, 31, 32, 47, 63];
 
 /// Each lane of [`ALONE`] of each world as a wave of its own.
 pub fn lone_worlds() -> Vec<Wave64> {
-    let worlds = worlds();
+    lone_worlds_of(Wave::Wave64)
+}
+
+/// [`lone_worlds`] of the worlds in waves of `wave`: a lane past such a
+/// wave is one not active.
+pub fn lone_worlds_of(wave: Wave) -> Vec<Wave64> {
+    let worlds = worlds_of(wave);
     let lanes = worlds
         .iter()
         .flat_map(|world| ALONE.map(|lane| world.alone(lane)));
@@ -1874,10 +1880,33 @@ pub const HELPER_PROGRAMS: [&[u32]; 10] = [
     ],
 ];
 
-/// Each lane of [`ALONE`] of each world as a pixel's wave of its own
-/// (`Wave64::pixel_quads`), with helper lanes in its quad.
-pub fn pixel_worlds() -> Vec<Wave64> {
-    let worlds = worlds().into_iter().map(|mut world| {
+/// Each scalar instruction of [`HELPER_PROGRAMS`] that takes the whole of
+/// EXEC or a mask, and the one of waves of 32 lanes that does.
+const NARROWED: [(u32, u32); 5] = [
+    (WQM, 0xbefe_097e),         // s_wqm_b32 exec_lo, exec_lo
+    (0xbefe_04c1, 0xbefe_03c1), // s_mov_b32 exec_lo, -1
+    (0xbefe_0482, 0xbefe_0382), // s_mov_b32 exec_lo, 2
+    (0xbe84_047e, 0xbe84_037e), // s_mov_b32 s4, exec_lo
+    (0x87fe_047e, 0x877e_047e), // s_and_b32 exec_lo, exec_lo, s4
+];
+
+/// [`HELPER_PROGRAMS`] as programs of waves of `wave`.
+pub fn helper_programs(wave: Wave) -> Vec<Vec<u32>> {
+    let narrowed = |word: &u32| {
+        let pair = NARROWED.iter().find(|(wide, _)| wide == word);
+        pair.map_or(*word, |(_, narrow)| *narrow)
+    };
+    let program = |program: &&[u32]| match wave {
+        Wave::Wave32 => program.iter().map(narrowed).collect(),
+        Wave::Wave64 => program.to_vec(),
+    };
+    HELPER_PROGRAMS.iter().map(program).collect()
+}
+
+/// Each lane of [`ALONE`] of each world of waves of `wave` as a pixel's
+/// wave of its own (`Wave64::pixel_quads`), with helper lanes in its quad.
+pub fn pixel_worlds(wave: Wave) -> Vec<Wave64> {
+    let worlds = worlds_of(wave).into_iter().map(|mut world| {
         world.pixel_quads = true;
         world
     });
@@ -1886,13 +1915,13 @@ pub fn pixel_worlds() -> Vec<Wave64> {
         .collect()
 }
 
-/// How each of [`HELPER_PROGRAMS`] ends on each of [`pixel_worlds`] on
+/// How each of [`helper_programs`] ends on each of [`pixel_worlds`] on
 /// the interpreter: run whole, or the refusal it stops with.
-pub fn helper_outcomes() -> Vec<Result<(), Refusal>> {
+pub fn helper_outcomes(wave: Wave) -> Vec<Result<(), Refusal>> {
     let mut outcomes = Vec::new();
-    for program in HELPER_PROGRAMS {
-        for mut wave in pixel_worlds() {
-            outcomes.push(match wave.run(program, u64::from(STEP_LIMIT)) {
+    for program in helper_programs(wave) {
+        for mut wave in pixel_worlds(wave) {
+            outcomes.push(match wave.run(&program, u64::from(STEP_LIMIT)) {
                 Ok(_) => Ok(()),
                 Err(Error::Refused { refusal, .. }) => Err(refusal),
                 Err(other) => panic!("{other}"),
@@ -1902,22 +1931,23 @@ pub fn helper_outcomes() -> Vec<Result<(), Refusal>> {
     outcomes
 }
 
-/// Runs each of [`HELPER_PROGRAMS`] on every pixel world, on the
+/// Runs each of [`helper_programs`] on every pixel world, on the
 /// interpreter and lowered for a pixel's lane
 /// ([`lower_lane_with`]), and compares them as [`check_all`] does.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn check_helpers(mut run: impl Run) {
-    let alone = pixel_worlds();
+pub fn check_helpers(wave: Wave, mut run: impl Run) {
+    let alone = pixel_worlds(wave);
     let memory = memory();
     let image = memory_image(&memory);
     let region = Region::of(&memory);
     let pixel = LaneLaunch {
+        wave,
         pixel_quads: true,
         ..LaneLaunch::default()
     };
-    for program in HELPER_PROGRAMS {
-        let lane_form = lower_lane_with(program, STEP_LIMIT, pixel);
-        check(&lane_form, program, &alone, &image, region, None, &mut run);
+    for program in helper_programs(wave) {
+        let lane_form = lower_lane_with(&program, STEP_LIMIT, pixel);
+        check(&lane_form, &program, &alone, &image, region, None, &mut run);
     }
 }
 
@@ -1946,16 +1976,24 @@ pub fn check_all(programs: &[Vec<u32>], mut run: impl Run) {
     }
 }
 
-/// As [`check_all`], of whole waves of 32 lanes ([`worlds_of`]).
+/// As [`check_all`], of waves of 32 lanes ([`worlds_of`]), and lanes
+/// alone of them.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn check_narrow(programs: &[Vec<u32>], mut run: impl Run) {
     let whole = worlds_of(Wave::Wave32);
+    let alone = lone_worlds_of(Wave::Wave32);
+    let lane = LaneLaunch {
+        wave: Wave::Wave32,
+        ..LaneLaunch::default()
+    };
     let memory = memory();
     let image = memory_image(&memory);
     let region = Region::of(&memory);
     for program in programs {
-        let lowered = lower_sized(program, Wave::Wave32, STEP_LIMIT);
-        check(&lowered, program, &whole, &image, region, None, &mut run);
+        let wave_form = lower_sized(program, Wave::Wave32, STEP_LIMIT);
+        check(&wave_form, program, &whole, &image, region, None, &mut run);
+        let lane_form = lower_lane_with(program, STEP_LIMIT, lane);
+        check(&lane_form, program, &alone, &image, region, None, &mut run);
     }
 }
 

@@ -1342,7 +1342,7 @@ fn draw_pipeline<'a>(
         ],
         stop_names: [&stop_names[0], &stop_names[1]],
         fetch,
-        interpolates: pixel.as_ref().is_some_and(|p| p.setup.is_some()),
+        interpolates: pixel.as_ref().is_some_and(|p| p.launch_assumed()),
         image: pixel.as_ref().and_then(|p| p.image),
         mesh: vertex
             .mesh
@@ -3096,6 +3096,12 @@ pub(crate) mod tests {
         );
         assert!(pipeline.interpolates);
         assert_eq!(pipeline.stop_slots[2], GeometryStop::ALL.len());
+        // A flat pixel's launch is assumed too by its record's mark.
+        let mut narrow = entry(None);
+        narrow.wave = anaconda_shader::Wave::Wave32;
+        let narrow = entries(Held::new(entry(None)), Some(Held::new(narrow)));
+        let pipeline = draw_pipeline(&narrow, None, &triangles, &carried, None, &no_names);
+        assert!(pipeline.interpolates);
         let pipeline = draw_pipeline(&flat, None, &triangles, &carried, None, &no_names);
         assert!(!pipeline.interpolates);
         assert_eq!(pipeline.image, None);
@@ -3414,6 +3420,7 @@ pub(crate) mod tests {
             handed_on: Vec::new(),
             user_sgprs: Err(LaunchRefusal::NotRead),
             setup: None,
+            wave: anaconda_shader::Wave::Wave64,
             fetch: None,
             image: None,
             unwritten: Vec::new(),

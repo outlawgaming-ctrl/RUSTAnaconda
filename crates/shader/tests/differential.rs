@@ -12,8 +12,8 @@ mod warp;
 
 use anaconda_rdna::{decode_wave, Program, Wave};
 use anaconda_shader::{
-    lower, lower_compute_sized, lower_fetching, lower_lane, lower_lane_fetching, lower_sized,
-    Lowered, Stop, COMPUTE_REGIONS_FIRST, FLOAT_ALIASES,
+    lower, lower_compute_sized, lower_fetching, lower_lane, lower_lane_fetching, lower_lane_with,
+    lower_sized, LaneLaunch, Lowered, Stop, COMPUTE_REGIONS_FIRST, FLOAT_ALIASES,
 };
 use anaconda_wave::access::EXEC_UPPER;
 use anaconda_wave::compute::GROUP_THREADS;
@@ -143,16 +143,18 @@ fn the_helper_programs_reach_each_refusal_for_helpers_and_run_whole() {
     use anaconda_wave::launch::{HELPER_FIRST, HELPER_MASK, HELPER_STORE};
     // The WARP check compares pixel waves that run, and that stop for
     // each reason a helper lane gives and for the launch's others.
-    let outcomes = corpus::helper_outcomes();
-    for outcome in [
-        Ok(()),
-        Err(HELPER_MASK),
-        Err(HELPER_FIRST),
-        Err(HELPER_STORE),
-        Err(LANE_NOT_LAUNCHED),
-        Err(CROSSES_UNLAUNCHED),
-    ] {
-        assert!(outcomes.contains(&outcome), "{outcome:?}");
+    for wave in [Wave::Wave64, Wave::Wave32] {
+        let outcomes = corpus::helper_outcomes(wave);
+        for outcome in [
+            Ok(()),
+            Err(HELPER_MASK),
+            Err(HELPER_FIRST),
+            Err(HELPER_STORE),
+            Err(LANE_NOT_LAUNCHED),
+            Err(CROSSES_UNLAUNCHED),
+        ] {
+            assert!(outcomes.contains(&outcome), "{wave:?}: {outcome:?}");
+        }
     }
 }
 
@@ -279,6 +281,14 @@ fn a_program_runs_the_same_in_both_wave_sizes_but_for_the_instructions_named() {
             instructions_of(&narrow),
             "{program:#x?}"
         );
+        let lane = |wave| {
+            let launch = LaneLaunch {
+                wave,
+                ..LaneLaunch::default()
+            };
+            instructions_of(&lower_lane_with(program, corpus::STEP_LIMIT, launch))
+        };
+        assert_eq!(lane(Wave::Wave64), lane(Wave::Wave32), "{program:#x?}");
         for world in &worlds {
             let run = |wave: Wave| {
                 let mut ran = world.clone();
@@ -1182,28 +1192,49 @@ fn the_float_worlds_run_the_arithmetic_whole_and_every_edge_alone() {
 fn a_shader_names_each_stop_as_the_interpreter_does() {
     // However a wave stops on the interpreter, but for the step limit,
     // the shader has that stop to give: a whole wave in the wave form, and
-    // a lane alone in the form of one lane.
-    type Form = fn(&[u32], u32) -> Lowered;
-    let forms: [(Form, _); 2] = [
-        (lower, corpus::worlds()),
-        (lower_lane, corpus::lone_worlds()),
-    ];
-    for program in corpus::programs() {
-        for (form, worlds) in &forms {
-            let lowered = form(&program, corpus::STEP_LIMIT);
-            let launched = lowered.layout.lanes();
-            for world in worlds {
-                let limit = u64::from(corpus::STEP_LIMIT);
-                let stopped = match world.clone().run(&program, limit) {
-                    Err(Error::StepLimit { .. }) | Ok(_) => continue,
-                    Err(stopped) => Stop::Program(stopped),
-                };
-                assert!(
-                    lowered.stops().contains(&stopped),
-                    "{program:#x?}, {launched} lanes: {stopped} is not in {:?}",
-                    lowered.stops()
-                );
-            }
+    // a lane alone in the form of one lane, a pixel's with its helpers
+    // too; each in waves of both sizes.
+    let limit = corpus::STEP_LIMIT;
+    let lane = |wave, pixel_quads| LaneLaunch {
+        wave,
+        pixel_quads,
+        ..LaneLaunch::default()
+    };
+    let programs = corpus::programs();
+    names_each_stop(&programs, &corpus::worlds(), |p| lower(p, limit));
+    names_each_stop(&programs, &corpus::lone_worlds(), |p| lower_lane(p, limit));
+    let narrow = corpus::narrow_programs();
+    names_each_stop(&narrow, &corpus::worlds_of(Wave::Wave32), |p| {
+        lower_sized(p, Wave::Wave32, limit)
+    });
+    names_each_stop(&narrow, &corpus::lone_worlds_of(Wave::Wave32), |p| {
+        lower_lane_with(p, limit, lane(Wave::Wave32, false))
+    });
+    for wave in [Wave::Wave64, Wave::Wave32] {
+        let (programs, worlds) = (corpus::helper_programs(wave), corpus::pixel_worlds(wave));
+        names_each_stop(&programs, &worlds, |p| {
+            lower_lane_with(p, limit, lane(wave, true))
+        });
+    }
+}
+
+/// Checks that each of `programs`, lowered by `form`, has the stop each of
+/// `worlds` ends it with on the interpreter.
+fn names_each_stop(programs: &[Vec<u32>], worlds: &[Wave64], form: impl Fn(&[u32]) -> Lowered) {
+    for program in programs {
+        let lowered = form(program);
+        let launched = lowered.layout.lanes();
+        for world in worlds {
+            let limit = u64::from(corpus::STEP_LIMIT);
+            let stopped = match world.clone().run(program, limit) {
+                Err(Error::StepLimit { .. }) | Ok(_) => continue,
+                Err(stopped) => Stop::Program(stopped),
+            };
+            assert!(
+                lowered.stops().contains(&stopped),
+                "{program:#x?}, {launched} lanes: {stopped} is not in {:?}",
+                lowered.stops()
+            );
         }
     }
 }

@@ -685,8 +685,9 @@ pub struct Executed {
     /// writes the fetch (`Hatch::VertexFetchAssumed`, design
     /// vertex-fetch.md F8).
     pub draws_fetch_assumed: u64,
-    /// Made draws whose pixel entry interpolates
-    /// (`Hatch::InterpolationAssumed`, docs/shader-draw-form.md §11.6).
+    /// Made draws whose pixel entry interpolates or is marked for waves of
+    /// 32 lanes (`Hatch::InterpolationAssumed`, docs/shader-draw-form.md
+    /// §11.6).
     pub draws_interpolation_assumed: u64,
     /// Made draws of a rectangle pipeline whose stream asks for culling
     /// the host leaves out (`Hatch::RectangleCullAssumed`,
@@ -1267,7 +1268,8 @@ pub struct Made {
     pub approximate: bool,
     /// Whether its vertex entry fetches its inputs.
     pub fetch_assumed: bool,
-    /// Whether its pixel entry interpolates.
+    /// Whether its pixel entry interpolates or is marked for waves of 32
+    /// lanes.
     pub interpolation_assumed: bool,
     /// Whether its targets' earlier contents count and the host does not
     /// carry them.

@@ -1096,6 +1096,7 @@ fn a_sampling_pixel_draws_what_the_interpreter_samples() {
     let quads = LaneLaunch {
         pixel_quads: true,
         barycentrics: Some(0),
+        ..LaneLaunch::default()
     };
     let ps = lower_lane_with(SAMPLING, STEP_LIMIT, quads);
     assert!(ps.image().is_some(), "{:?}", ps.stops());

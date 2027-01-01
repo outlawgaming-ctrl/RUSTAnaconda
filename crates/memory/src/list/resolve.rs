@@ -61,8 +61,8 @@ pub struct DrawFacts {
     /// What the vertex entry's fetch plan reads, `None` when it fetches
     /// nothing.
     pub fetch: Option<FetchFacts>,
-    /// Whether the pixel entry interpolates
-    /// (`Hatch::InterpolationAssumed`).
+    /// Whether the pixel entry interpolates or is marked for waves of 32
+    /// lanes (`Hatch::InterpolationAssumed`).
     pub interpolates: bool,
     /// Where the pixel entry loads its sampled image's T# from, if it
     /// samples one.

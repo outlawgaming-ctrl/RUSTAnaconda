@@ -239,10 +239,12 @@ fn a_pixels_helper_lanes_leave_each_wave_as_the_interpreter_does() {
             .and_then(|adapter| GpuContext::new(&adapter)));
     let root = root_signature(&gpu);
     let mut compiled = Compiled::default();
-    corpus::check_helpers(|lowered, before, image, launch, waves| {
-        let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
-        run(&gpu, &root, &code, before, image, None, launch, waves)
-    });
+    for wave in [Wave::Wave64, Wave::Wave32] {
+        corpus::check_helpers(wave, |lowered, before, image, launch, waves| {
+            let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
+            run(&gpu, &root, &code, before, image, None, launch, waves)
+        });
+    }
 }
 
 /// The corpus's writing programs are checked in this many parts, for the
