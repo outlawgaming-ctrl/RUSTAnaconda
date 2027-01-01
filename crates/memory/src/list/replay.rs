@@ -211,8 +211,8 @@ pub enum Unresolved {
     /// compiler refuses, a pipeline D3D12 refuses, or a number with no
     /// description.
     PipelineNotMade,
-    /// The host pipeline's entries are still compiling on workers; a draw
-    /// after they are done is made.
+    /// The host pipeline's entries are still compiling on workers, or its
+    /// state is being made there; a draw after both are done is made.
     PipelineCompiling,
     /// A handle names no host view, or a single range of more than one
     /// target, whose later handles only the api side can step to.
@@ -311,10 +311,11 @@ pub enum Unresolved {
     /// root view, or name an SGPR not filled yet
     /// (`list::resolve::launch_sgprs`).
     LaunchSgprs,
-    /// A compute program's launch names the view heap's base (a kind 5
-    /// row) and the list binds no CBV/SRV/UAV heap (slot 32): its SGPR has
-    /// no value (`list::resolve::dispatch_sgprs`, docs/shader-draw-form.md
-    /// §12.4 step 21).
+    /// The launch of a compute program or of a description names the view
+    /// heap's base (a kind 5 row) and the list binds no CBV/SRV/UAV heap
+    /// (slot 32): its SGPR has no value (`list::resolve::dispatch_sgprs`
+    /// and `launch_sgprs`, docs/shader-draw-form.md §12.4 steps 21 and
+    /// 104).
     ViewHeapUnbound,
     /// The root view's address is in no tracked region of title memory,
     /// or its region could not be opened (logged), or holds 2^32 dwords or
@@ -1041,6 +1042,10 @@ pub struct Bindings {
     pub targets: Vec<Target>,
     /// The depth target, `None` for none.
     pub depth: Option<Target>,
+    /// The CBV/SRV/UAV heap the list bound (slot 32), as
+    /// [`ComputeDispatch::view_heap`] (docs/shader-draw-form.md §12.4 step
+    /// 104).
+    pub view_heap: Option<super::ViewHeap>,
 }
 
 impl Bindings {
@@ -2901,6 +2906,7 @@ fn decode_bindings<T>(
         depth_bounds: bound.depth_bounds.map(|b| b.map(f32::from_bits)),
         targets: render,
         depth,
+        view_heap: bound.view_heap,
     };
     Ok((bindings, topology))
 }
@@ -4177,6 +4183,7 @@ mod tests {
                     depth_bounds: None,
                     targets: vec![held(TARGET, color_view())],
                     depth: None,
+                    view_heap: None,
                 },
                 plan_changed: None,
                 vertex_buffers: BTreeMap::new(),
@@ -4607,6 +4614,32 @@ mod tests {
             }),
         };
         assert_eq!(refusal(&drawn(|_| vec![far])), Unresolved::Payload);
+    }
+
+    #[test]
+    fn each_kind_of_draw_carries_the_view_heap_bound_before_it() {
+        let heaps = |view_heap| Command::DescriptorHeaps {
+            ids: [Some(1), None],
+            view_heap,
+        };
+        let mesh = Command::DispatchMesh { x: 1, y: 1, z: 1 };
+        let mut r = bound();
+        r.push(heaps(Some(HEAP)));
+        r.push(DRAW);
+        r.push(Command::IndexBuffer(Some(index_buffer(28))));
+        r.push(indexed(0, 0));
+        r.push(mesh_pipeline(DESCRIPTION, TOPOLOGY_TRIANGLE));
+        r.push(mesh);
+        // A call that binds no such heap leaves none bound.
+        r.push(heaps(None));
+        r.push(mesh);
+        let mut host = Fake::default();
+        assert_eq!(replay(&[&r], &mut host).draws_made, 4);
+        let draws: Vec<_> = host.draws.iter().map(|draw| draw.view_heap).collect();
+        assert_eq!(draws, [Some(HEAP); 2]);
+        assert!(host.draws[1].indexed.is_some());
+        let meshes: Vec<_> = host.meshes.iter().map(|mesh| mesh.view_heap).collect();
+        assert_eq!(meshes, [Some(HEAP), None]);
     }
 
     #[test]
@@ -7174,7 +7207,7 @@ mod tests {
         assert_eq!(host.every_open, unknown_writer);
     }
 
-    /// The view heap's start in [`written_through_heap`].
+    /// The view heap's start in the tests that bind one.
     const HEAP_START: u64 = 0x7000_0000;
 
     /// The view heap at [`HEAP_START`], as slot 32 binds it.

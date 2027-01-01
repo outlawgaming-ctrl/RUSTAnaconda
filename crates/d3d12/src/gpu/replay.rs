@@ -570,7 +570,8 @@ pub struct Pipeline {
     /// draw binds every region of [`Arguments::memory`] for and not the
     /// first two alone; false for a compute program's pipeline.
     pub wide: bool,
-    /// Whether the draw waited for it to compile (§9.6).
+    /// Whether the draw waited for it to compile (§9.6), or is the first
+    /// that finds it made on a compile worker.
     pub waited: bool,
     /// A mesh pipeline's compute pipeline of its waves; `None` for every
     /// other pipeline.

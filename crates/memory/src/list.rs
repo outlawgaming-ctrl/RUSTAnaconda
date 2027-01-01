@@ -631,8 +631,8 @@ pub enum Command {
     /// Slot 32 (PC slot 28), `SetDescriptorHeaps(u32 count, *const *heap)`:
     /// the heaps by id, in order, `None` past the count, and the span of
     /// the CBV/SRV/UAV heap among them, `None` when none is: its start is
-    /// what a compute program's view heap row holds
-    /// (docs/shader-draw-form.md §12.4 steps 21 and 43).
+    /// what a launch's view heap row holds
+    /// (docs/shader-draw-form.md §12.4 steps 21, 43 and 104).
     DescriptorHeaps {
         ids: [Option<u64>; DESCRIPTOR_HEAPS_MAX],
         view_heap: Option<ViewHeap>,
@@ -1014,8 +1014,9 @@ impl Recording {
 /// The CBV/SRV/UAV heap slot 32 bound: its title address and bytes, its
 /// descriptor count times their size at its creation
 /// (docs/shader-draw-form.md §12.4 step 43). A launch row takes the
-/// start's low half; a dispatch whose launch names the heap is given its
-/// whole span as a region.
+/// start's low half; a dispatch or a draw whose launch names the heap is
+/// given the region at its start
+/// ([`table_regions`](resolve::table_regions)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ViewHeap {
     /// The title address of its first descriptor.

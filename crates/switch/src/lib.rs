@@ -266,7 +266,7 @@ pub const REGISTRY: &[Switch] = &[
         name: "ANACONDA_MESH_TIERS",
         kind: Kind::Performance,
         default: Default::Flag(false),
-        doc: "1: the compile queue keeps its two mesh tiers (the entries of a mesh pipeline a dispatch was refused for while they compile, and the programs that first left a refused indirect mesh dispatch's arguments stale) above urgent, the order of docs/shader-draw-form.md §12.4 step 51. 0 (the default): both are stored as urgent, the old order as the compare switch it replaced gave it; that is not quite the order before step 51, as a mesh dispatch refused while its pipeline compiles still raises the pipeline's entries to urgent. The wanted mesh pipeline counters and log lines count either way; with 0 the queue's wanted count reads 0, as no job is stored in a mesh tier. Nothing is skipped: the same jobs run in another order. Off by default because with it on the title's own hang watchdog ended every run before §12.4 step 55, likely as the waves' compute pipeline was made on the replay thread; step 55 makes it on a compile worker, and it is turned on once a run with it on is clean.",
+        doc: "1: the compile queue keeps its two mesh tiers (the entries of a mesh pipeline a dispatch was refused for while they compile, and the programs that first left a refused indirect mesh dispatch's arguments stale) above urgent, the order of docs/shader-draw-form.md §12.4 step 51. 0 (the default): both are stored as urgent, the old order as the compare switch it replaced gave it; that is not quite the order before step 51, as a mesh dispatch refused while its pipeline compiles still raises the pipeline's entries to urgent. The wanted mesh pipeline counters and log lines count either way; with 0 the queue's wanted count reads 0, as no job is stored in a mesh tier. Nothing is skipped: the same jobs run in another order. Off by default because with it on the title's own hang watchdog ended every run before §12.4 step 55, likely as a mesh pipeline's waves' compute state and its graphics state were made on the replay thread; step 55 makes the first on a compile worker and step 105 the second when it has a pixel entry, and it is turned on once a run with it on is clean.",
     },
     Switch {
         name: "ANACONDA_PARTIAL_WRITERS",
@@ -446,7 +446,7 @@ pub const REGISTRY: &[Switch] = &[
         name: "ANACONDA_COMPILE_WORKERS",
         kind: Kind::Performance,
         default: Default::Count(0),
-        doc: "Host shader compile workers (docs/shader-draw-form.md §12.4 step 39). 0: half the cores, at most 4. Any other number: that many, at most the number of cores. Each worker compiles an entry and makes a compute pipeline state in the driver; more workers make more pipelines at once but take more cores and memory beside the title's threads. Every count must give the same frames.",
+        doc: "Host shader compile workers (docs/shader-draw-form.md §12.4 step 39). 0: half the cores, at most 4. Any other number: that many, at most the number of cores. Each worker compiles an entry and makes a pipeline state in the driver; more workers make more pipelines at once but take more cores and memory beside the title's threads. Every count must give the same frames.",
     },
     Switch {
         name: "ANACONDA_REQUIRE_DXC",

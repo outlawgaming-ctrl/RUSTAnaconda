@@ -366,9 +366,10 @@ pub struct HostCounters {
     /// The waits for the GPU to run each execute's host lists; `None` when
     /// the host could not read them without waiting.
     pub gpu_waits: Option<GpuWaits>,
-    /// The times a draw was given the regions its tables and their buffers
-    /// are in, or refused by them (docs/shader-draw-form.md §12.4 step 93);
-    /// `None` when the host could not read it without waiting.
+    /// The times a draw was given the regions its tables, their buffers and
+    /// the view heap are in, or refused by them (docs/shader-draw-form.md
+    /// §12.4 steps 93 and 104); `None` when the host could not read it
+    /// without waiting.
     pub draw_regions: Option<StageTime>,
     /// The title's frees of GPU-visible memory and what they waited for
     /// (docs/shader-draw-form.md §12.4 step 62).
@@ -436,9 +437,10 @@ pub struct CompileCounts {
     /// Entries queued now: compute entries DXC compiles, compute entries
     /// FXC compiles, draw entries DXC compiles, draw entries FXC compiles.
     pub queued: [usize; 4],
-    /// Entries queued now that are urgent: what a mesh draw waits on, and
-    /// the entries of refused plain draws (docs/shader-draw-form.md §12.4
-    /// step 70).
+    /// Entries queued now that are urgent: what a mesh draw waits on, the
+    /// entries of refused plain draws (docs/shader-draw-form.md §12.4 step
+    /// 70) and the graphics states queued (step 105), which `queued` counts
+    /// as draw entries, a DXC one when DXC compiled any of their entries.
     pub queued_urgent: usize,
     /// Of those, the entries in the two mesh tiers: what a refused mesh
     /// dispatch waits on (docs/shader-draw-form.md §12.4 step 51).
@@ -452,7 +454,8 @@ pub struct CompileCounts {
     /// Bytes of text the queued entries compile (§12.4 step 66).
     pub queued_text_bytes: usize,
     /// The compile workers' time lowering a compute entry, in FXC, in DXC,
-    /// in the driver (a compute pipeline state) and idle, in that order.
+    /// in the driver (a compute or graphics pipeline state) and idle, in
+    /// that order.
     pub stages: [StageTime; 5],
     /// Workers in a stage other than idle now.
     pub busy: usize,
@@ -469,8 +472,8 @@ pub struct PipelineCounts {
     /// Programs and descriptions that got no host pipeline ("no host
     /// pipeline" lines).
     pub not_made: u64,
-    /// The graphics pipeline states made on the replay thread (a mesh
-    /// pipeline's waves are made on a compile worker, §12.4 step 55).
+    /// The graphics pipeline states made, on the replay thread or on a
+    /// compile worker (§12.4 step 105); a mesh pipeline's waves are not.
     pub draw_driver: StageTime,
     /// Each driver create on the calling thread, graphics and waves apart:
     /// the slow ones and the longest (§12.4 step 53).
@@ -562,7 +565,8 @@ impl fmt::Display for CompileCounts {
 
 /// A driver create on the thread that asked for it (a title thread when
 /// it replays) longer than this is slow: about 30 s with no title frame
-/// ends a run (docs/shader-draw-form.md §12.4 step 53).
+/// ends a run (docs/shader-draw-form.md §12.4 step 53). After one, a compile
+/// worker makes each new graphics state that is not waited for (step 105).
 pub const SLOW_CALLING_CREATE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The driver creates made on the calling thread, not a compile worker:

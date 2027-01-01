@@ -419,15 +419,23 @@ impl Evidence {
     /// The launch of a vertex's or pixel's lane ([`Evidence::launch_sgprs`])
     /// and the table slots its entry is lowered wide for
     /// ([`DrawEntry::table_slots`]): none, so a narrow entry, unless the
-    /// launch names the table of a root parameter other than 0, as table
-    /// 0's region is the second every entry reads. When it does and its
-    /// slots are refused, so is the launch, as no region would be given for
-    /// what the entry reads there.
+    /// launch names the view heap or the table of a root parameter other
+    /// than 0, as table 0's region is the second every entry reads. When it
+    /// does and its slots are refused, so is the launch, as no region would
+    /// be given for what the entry reads there; and when it names no slot,
+    /// which would say the entry is narrow
+    /// ([`LaunchRefusal::HeapWithoutTable`]).
     fn lane_launch(&self) -> (Result<StageMap, LaunchRefusal>, Vec<(u8, u16)>) {
         let launch = self.launch_sgprs();
-        let later = |source: &sgprs::Source| matches!(source.kind, SourceKind::Table { parameter } if parameter != 0);
+        let past_two = |source: &sgprs::Source| {
+            matches!(
+                source.kind,
+                SourceKind::ViewHeap | SourceKind::Table { parameter: 1.. }
+            )
+        };
         match &launch {
-            Ok(map) if map.sources.iter().any(later) => match self.table_slots() {
+            Ok(map) if map.sources.iter().any(past_two) => match self.table_slots() {
+                Ok(slots) if slots.is_empty() => (Err(LaunchRefusal::HeapWithoutTable), slots),
                 Ok(slots) => (launch, slots),
                 Err(why) => (Err(why), Vec::new()),
             },
@@ -983,8 +991,8 @@ pub struct DrawEntry {
     /// (docs/shader-draw-form.md §12.4 steps 86 and 93). A mesh shader's
     /// entry is always wide; a vertex or pixel entry is
     /// ([`LaneLaunch::wide`](crate::LaneLaunch::wide)) when its rows name
-    /// the table of a root parameter other than 0, and holds none here
-    /// when they do not.
+    /// the table of a root parameter other than 0 or the view heap (step
+    /// 104), and holds none here when they do not.
     pub table_slots: Vec<(u8, u16)>,
     /// What a pixel entry takes from a setup geometry entry
     /// ([`Lowered::setup`]): `None` when it reads no I, J, P10 or P20, so
