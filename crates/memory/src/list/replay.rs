@@ -699,9 +699,9 @@ pub struct Executed {
     /// (`Hatch::TextureLoadAssumed`, docs/shader-draw-form.md §12.4 step
     /// 89).
     pub draws_loaded: u64,
-    /// Made draws whose pixel entry reads an image it was given by an
-    /// `image_sample` (`Hatch::SampleFootprintAssumed`,
-    /// docs/shader-draw-form.md §11.10).
+    /// Made draws that read an image they were given by a sample that picks
+    /// its levels (`Hatch::SampleFootprintAssumed`, docs/shader-draw-form.md
+    /// §11.10).
     pub draws_footprint_assumed: u64,
     /// Made mesh draws, whose waves are launched by assumed launch facts
     /// (`Hatch::MeshLaunchAssumed`, docs/shader-draw-form.md §12.4 step 4).
@@ -737,6 +737,10 @@ pub struct Executed {
     /// (`MadeDispatch::loaded`, `Hatch::TextureLoadAssumed`,
     /// docs/shader-draw-form.md §12.4 step 89).
     pub dispatches_loaded: u64,
+    /// Made dispatches that read an image by a sample that picks its levels
+    /// (`MadeDispatch::footprint_assumed`, `Hatch::SampleFootprintAssumed`,
+    /// docs/shader-draw-form.md §12.4 step 98).
+    pub dispatches_footprint_assumed: u64,
     /// Indirect draws and dispatches whose count read 0 in x, y or z, from
     /// a buffer the CPU writes or one read fresh: D3D12 runs nothing for
     /// them, so they are neither made nor refused.
@@ -990,6 +994,7 @@ impl Executed {
         self.dispatches_lds_assumed = 0;
         self.dispatches_placeholder = 0;
         self.dispatches_loaded = 0;
+        self.dispatches_footprint_assumed = 0;
         self.stops_reached = 0;
         self.step_limits_hit = 0;
         self.slots_in_no_commit = 0;
@@ -1310,8 +1315,8 @@ pub struct Made {
     /// Whether it read a texture loaded from title memory
     /// (`Hatch::TextureLoadAssumed`).
     pub loaded: bool,
-    /// Whether its pixel entry reads an image it was given by an
-    /// `image_sample` (`Hatch::SampleFootprintAssumed`).
+    /// Whether it reads an image it was given by a sample that picks its
+    /// levels (`Hatch::SampleFootprintAssumed`).
     pub footprint_assumed: bool,
     /// Whether it is a mesh draw, whose waves are launched by assumed
     /// launch facts (`Hatch::MeshLaunchAssumed`).
@@ -1342,6 +1347,9 @@ pub struct MadeDispatch {
     /// Whether it read a texture loaded from title memory
     /// (`Hatch::TextureLoadAssumed`, step 89).
     pub loaded: bool,
+    /// Whether a sample that picks its levels reads an image it was given
+    /// (`Hatch::SampleFootprintAssumed`, step 98).
+    pub footprint_assumed: bool,
 }
 
 /// Where a dispatch's group counts come from.
@@ -2254,6 +2262,7 @@ fn dispatch(
             executed.dispatches_lds_assumed += u64::from(made.lds_assumed);
             executed.dispatches_placeholder += u64::from(made.placeholder);
             executed.dispatches_loaded += u64::from(made.loaded);
+            executed.dispatches_footprint_assumed += u64::from(made.footprint_assumed);
             // A stopped wave writes part of what its program may: the
             // refused dispatch's rule (§12.4 step 29).
             let writes = writes_named((recording, index), bound, false);
@@ -6582,15 +6591,17 @@ mod tests {
                 executed.dispatches_lds_assumed,
                 executed.dispatches_placeholder,
                 executed.dispatches_loaded,
+                executed.dispatches_footprint_assumed,
             ]
         };
-        for n in 0..5 {
+        for n in 0..6 {
             let made_dispatch = MadeDispatch {
                 depth_assumed: n == 0,
                 past_bound_zero: n == 1,
                 lds_assumed: n == 2,
                 placeholder: n == 3,
                 loaded: n == 4,
+                footprint_assumed: n == 5,
             };
             let mut host = Fake {
                 made_dispatch,
@@ -6598,10 +6609,10 @@ mod tests {
             };
             let executed = replay(&[&r, &r], &mut host);
             assert_eq!(executed.dispatches_made, 2);
-            let mut once_each = [0; 5];
+            let mut once_each = [0; 6];
             once_each[n] = 2;
             assert_eq!(counted(executed), once_each, "{made_dispatch:?}");
-            assert_eq!(counted(executed.host_failed()), [0; 5]);
+            assert_eq!(counted(executed.host_failed()), [0; 6]);
             // A host that makes none refuses it: nothing ran.
             let mut host = Fake {
                 made_dispatch,
@@ -6609,7 +6620,7 @@ mod tests {
             };
             let refused = replay(&[&r], &mut host);
             assert_eq!(refused.dispatches_refused.of(Unresolved::Compute), 1);
-            assert_eq!(counted(refused), [0; 5]);
+            assert_eq!(counted(refused), [0; 6]);
         }
     }
 

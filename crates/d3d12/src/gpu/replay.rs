@@ -750,8 +750,8 @@ pub struct Arguments {
     /// Whether the draw reads a texture loaded from title memory
     /// (`Hatch::TextureLoadAssumed`).
     pub loaded: bool,
-    /// Whether the pixel entry reads an image it was given by an
-    /// `image_sample` (`Hatch::SampleFootprintAssumed`).
+    /// Whether the draw reads an image it was given by a sample that picks
+    /// its levels (`Hatch::SampleFootprintAssumed`).
     pub footprint_assumed: bool,
     /// Whether the first render target is cleared to
     /// [`PLACEHOLDER_FILL`] before the draw: only for a placeholder draw,

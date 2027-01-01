@@ -170,17 +170,16 @@ pub enum Hatch {
     /// draw or dispatch that reads one. Removed when a run has checked the
     /// order and the pool's write watch answers for the bytes.
     TextureLoadAssumed,
-    /// An `image_sample` whose level of detail and anisotropic taps are not
-    /// shown to be the console's own (docs/shader-draw-form.md §11.10): the
-    /// level and the ratio come from D3D's reference rules, the taps' places
-    /// from Khronos' anisotropic extension, and its S#'s `PERF_MIP` and
-    /// `MIP_POINT_PRECLAMP` are not looked at. Counted once for each made
-    /// draw whose pixel program is given an image an `image_sample` reads,
-    /// whether or not its S# and T# leave anything to choose. One of a
-    /// dispatch, a vertex program or a mesh wave has no footprint: it stops
-    /// where there is a level or a tap to choose, and assumes nothing where
-    /// there is none, so it is not counted. Removed when the console's rules
-    /// are established.
+    /// An `image_sample`, `image_sample_b` or `image_sample_l` whose level of
+    /// detail and anisotropic taps are not shown to be the console's own
+    /// (docs/shader-draw-form.md §11.10): the level and the ratio come from
+    /// D3D's reference rules, the taps' places from Khronos' anisotropic
+    /// extension, a level or bias the program gives is rounded to 256ths, a
+    /// bias past D3D's 16 either way is held to it, and its S#'s `PERF_MIP`
+    /// and `MIP_POINT_PRECLAMP` are not looked at.
+    /// Counted once for each made draw or dispatch that is given an image one
+    /// of them reads, whether or not its S# and T# leave anything to choose.
+    /// Removed when the console's rules are established.
     SampleFootprintAssumed,
     /// An unimplemented console function that returned a value under
     /// `ANACONDA_STUBS=log` (its declared failure, else 0) so the run could

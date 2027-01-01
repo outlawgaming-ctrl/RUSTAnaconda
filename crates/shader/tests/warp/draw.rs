@@ -1085,6 +1085,29 @@ const SAMPLING: &[u32] = &[
     0xbf81_0000,
 ];
 
+/// [`SAMPLING`] with the pixel's own I as a bias: `v_mov_b32_e32 v4, v0` and
+/// `image_sample_b v[11:12], [v4, v2, v3], s[4:11], s[16:19] dmask:0x3` in
+/// the sample's place.
+const SAMPLING_BIASED: &[u32] = &[
+    0xbe81_0380,
+    0xf40c_0100,
+    0xfa00_0020,
+    0xf408_0400,
+    0xfa00_0040,
+    0xc808_0000,
+    0xc809_0001,
+    0xc80c_0100,
+    0xc80d_0101,
+    0xbf8c_c07f,
+    0x7e08_0300,
+    0xf094_030a,
+    0x0081_0b04,
+    0x0000_0302,
+    0xf800_180f,
+    0x0c0b_0100,
+    0xbf81_0000,
+];
+
 /// The S#s the image is sampled through: the clamp of both axes, then
 /// `MAX_ANISO_RATIO`; `MIN_LOD` and `MAX_LOD`; then `LOD_BIAS`,
 /// `LOD_BIAS_SEC`, the magnification and minification filters, and
@@ -1297,11 +1320,12 @@ fn sampled_texture(gpu: &GpuContext, texels: &[Vec<[u32; CHANNELS]>]) -> ID3D12R
     texture_of_levels(gpu, &levels, IMAGE_SIZE, format, how)
 }
 
-/// The interpreter's pixel of [`SAMPLING`] given barycentrics `i` and `j`,
+/// The interpreter's pixel of `program` given barycentrics `i` and `j`,
 /// attribute 0 set up from the vertices' `parameters`, and `image`, in `wave`
 /// as launched: its colour's dwords, or why it stops. I is y / 8 and J is
 /// x / 8 across the target.
 fn sampled(
+    program: &[u32],
     wave: &Wave64,
     [i, j]: [u32; 2],
     parameters: [[u32; 4]; 3],
@@ -1318,7 +1342,7 @@ fn sampled(
     quad::set_up(&mut wave, 0, parameters, setup);
     wave.images = vec![image.clone()];
     wave.give_barycentric_derivatives(0, [derivatives.map(f32::to_bits); LANES]);
-    let ran = wave.run(SAMPLING, u64::from(STEP_LIMIT));
+    let ran = wave.run(program, u64::from(STEP_LIMIT));
     ran.map_err(Stop::Program)?;
     match meaning(&wave.exports[&0], 0, ColourFormat::Abgr32) {
         Ok(Output::Colour(colour)) => Ok(colour.map(|c| c.unwrap_or(0))),
@@ -1327,9 +1351,10 @@ fn sampled(
 }
 
 /// Checks that each of the `pixels` inside the triangle is as the interpreter
-/// samples it ([`sampled`]), or not drawn where that stops, and gives each of
-/// its stops in turn.
+/// samples it in `program` ([`sampled`]), or not drawn where that stops, and
+/// gives each of its stops in turn.
 fn as_sampled(
+    program: &[u32],
     pixels: &[[u32; CHANNELS]],
     wave: &Wave64,
     parameters: [[u32; 4]; 3],
@@ -1348,7 +1373,7 @@ fn as_sampled(
             true => [colour[0], colour[1]],
             false => [i, j].map(f32::to_bits),
         };
-        match sampled(wave, barycentrics, parameters, image) {
+        match sampled(program, wave, barycentrics, parameters, image) {
             Ok(want) => assert_eq!(*colour, want, "{at}: {i}, {j}"),
             Err(why) => {
                 assert!(!drawn, "{at}: {i}, {j}: {why:?}");
@@ -1436,31 +1461,36 @@ const HALF_DRAWN: [(f32, f32); 3] = [(-1.0, 1.0), (-1.0, -1.0), (1.0, 1.0)];
 
 #[test]
 fn a_sampling_pixel_draws_what_the_interpreter_samples() {
-    samples_in_waves_of(Wave::Wave64, false);
+    samples_in_waves_of(SAMPLING, Wave::Wave64, false);
+}
+
+#[test]
+fn a_biased_sampling_pixel_draws_what_the_interpreter_samples() {
+    samples_in_waves_of(SAMPLING_BIASED, Wave::Wave64, false);
 }
 
 #[test]
 fn a_sampling_pixel_of_waves_of_32_lanes_draws_what_the_interpreter_samples() {
-    samples_in_waves_of(Wave::Wave32, false);
+    samples_in_waves_of(SAMPLING, Wave::Wave32, false);
 }
 
 #[test]
 fn a_wide_sampling_pixel_draws_what_the_interpreter_samples() {
-    samples_in_waves_of(Wave::Wave64, true);
+    samples_in_waves_of(SAMPLING, Wave::Wave64, true);
 }
 
 #[test]
 fn a_wide_sampling_pixel_of_waves_of_32_lanes_draws_what_the_interpreter_samples() {
-    samples_in_waves_of(Wave::Wave32, true);
+    samples_in_waves_of(SAMPLING, Wave::Wave32, true);
 }
 
-/// Draws [`SAMPLING`] in waves of `size`, its entries `wide` or not. What
-/// this proves: an `image_sample` of one level or of several reads, for each
-/// footprint and through each S#, the levels and taps the interpreter does,
-/// blended to the same bits; and stops where it stops. Wide (§12.4 step
-/// 93), it loads the T# and the S# from the last of eight regions and finds
-/// the image's list behind the headers of them all.
-fn samples_in_waves_of(size: Wave, wide: bool) {
+/// Draws `program` in waves of `size`, its entries `wide` or not. What this
+/// proves: an `image_sample`, biased or not, of one level or of several
+/// reads, for each footprint and through each S#, the levels and taps the
+/// interpreter does, blended to the same bits; and stops where it stops. Wide
+/// (§12.4 step 93), it loads the T# and the S# from the last of eight regions
+/// and finds the image's list behind the headers of them all.
+fn samples_in_waves_of(program: &[u32], size: Wave, wide: bool) {
     let _turn = turn();
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
@@ -1470,7 +1500,7 @@ fn samples_in_waves_of(size: Wave, wide: bool) {
         wide,
         ..PIXEL_LAUNCH
     };
-    let ps = lower_lane_with(SAMPLING, STEP_LIMIT, quads);
+    let ps = lower_lane_with(program, STEP_LIMIT, quads);
     let SampledScene {
         vs,
         mut memory,
@@ -1511,7 +1541,7 @@ fn samples_in_waves_of(size: Wave, wide: bool) {
             let drawn = draw.drawn(&gpu, triangles, &pipeline, &indices);
             let mut wave = head.clone();
             wave.memory = memory.clone();
-            let stops = as_sampled(&drawn.pixels, &wave, parameters, &image, &at);
+            let stops = as_sampled(program, &drawn.pixels, &wave, parameters, &image, &at);
             let tally = HatchTally::new();
             assert_eq!(vs.draw_outcome(&drawn.vertex_stops, &tally), [], "{at}");
             assert_eq!(GeometryStop::outcome(&drawn.geometry_stops, &tally), []);

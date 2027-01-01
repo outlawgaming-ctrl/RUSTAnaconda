@@ -2131,7 +2131,7 @@ A pixel that reads I/J or a difference with no setup GS in its pipeline is `Draw
 
 ### 11.7 The quad launch
 
-Built in §12.4 step 91, for a program that needs real neighbour values: an `image_sample` whose coordinates are computed, a derivative taken with `ds_swizzle_b32` or DPP, or a compare under `s_wqm`, which §11.2 stops at `HELPER_MASK`.
+Built in §12.4 step 91, for a program that needs real neighbour values: an `image_sample` or `image_sample_b` whose coordinates are computed, a derivative taken with `ds_swizzle_b32` or DPP, or a compare under `s_wqm`, which §11.2 stops at `HELPER_MASK`.
 
 - **The wave.** `Wave64::quad(q)` is lanes `4q` to `4q + 3` of a wave as a wave of their own, as `alone` is one of them. All four are launched, so none is a helper in §11.2's sense: each has its registers, and EXEC says which were covered. What `s_wqm` widens to is then known, and so is every lane mask. A move between lanes runs if it is the same permutation of each quad (`launch::stays_in_quad`). One that could tell where in its wave the quad lies still stops, as does a mask read as a number.
 - **Which programs.** `container::pixel_entry` lowers for one lane first. If that lowering can stop for want of a neighbour (`Lowered::needs_quad`), the program is lowered again with four (`lower_quad`). Every other program keeps the form and the cost of one lane. An instruction that only a helper lane stops counts where one may be active: after an `s_wqm`, and before the program puts EXEC back from a copy it made earlier (`quad::launched_masks` follows such copies through every path). So the common shape, `s_wqm`, interpolate and sample, EXEC put back, then an alpha test, keeps one lane. A program whose state would be past 2,048 dwords (half the temporary registers Direct3D gives a stage) keeps one lane too, and stops where it needs the others. Each form is given two memory regions or eight, by the entry's rows (§12.4 step 93).
@@ -2291,8 +2291,19 @@ for.
   off by a last bit and its logarithm by more: so the interpreter and every
   host give the same. A lane whose footprint holds a NaN or is too long to
   square stops with `launch::LOD_FROM_QUAD`. That the console does the same
-  is assumed: each made draw whose pixel program is given an image an
-  `image_sample` reads counts `Hatch::SampleFootprintAssumed`.
+  is assumed: each made draw or dispatch that is given an image an
+  `image_sample` or one of the next two reads counts
+  `Hatch::SampleFootprintAssumed`.
+- **A bias or a level of the program's own** (§12.4 step 98).
+  `image_sample_b` is an `image_sample` whose first address VGPR holds a bias,
+  added to the level with the S#'s own. `image_sample_l` takes its level
+  from its third address VGPR and looks at no footprint, so it takes one tap
+  and runs in any program (`image::Reads::at_level`); the S#'s bias, limits
+  and mip filter hold for it as well. A level is held to 64 either way, past
+  which nothing changes, and a bias to 16, Direct3D's range, past which it
+  defines no result: that hold is assumed. Both are rounded to 256ths
+  (`image::given_level`). A NaN stops the lane (`float::NAN`), but only where
+  there is a level, or for a bias a tap, to choose.
 - **The other accesses** (§12.4 step 84). `image_sample_lz`,
   `image_gather4_lz`, `image_load` and `image_store` go through the same
   passes, lists and refusals, and look at no footprint. The sample blends
@@ -2330,15 +2341,16 @@ for.
   channel is 0, also one the T# fixes at 1. A draw or dispatch that reads a
   mip level no made draw drew to and no made dispatch stored to, or none
   since the title put the texture or a part of it in unordered access,
-  counts `Hatch::PlaceholderTexture`; an `image_sample` may read any level
-  its T# names, every other access the first. One with an image not given
-  counts as writing none, as its lanes may stop first.
+  counts `Hatch::PlaceholderTexture`; an `image_sample`, `_b` or `_l` may
+  read any level its T# names, every other access the first. One with an
+  image not given counts as writing none, as its lanes may stop first.
 - **Limits.** A T# of several mip levels is bound with all of them: a load,
   a level-zero sample and a gather read the base level (with an S# that does
-  not move the level) and an `image_sample` those its footprint asks for.
+  not move the level) and an `image_sample`, `_b` or `_l` those its footprint
+  or its program asks for.
   One a program stores to is not given (`SampleMismatch::Levels`). An
-  `image_sample` of a program that is no pixel program still stops where it
-  needs a footprint. The formats are those of §12.4 steps 83 and 89.
+  `image_sample` or `_b` of a program that is no pixel program still stops
+  where it needs a footprint. The formats are those of §12.4 steps 83 and 89.
   A program that reads, through a second T#, a texture while it is open for
   unordered access is not given it. A resource whose flags allow both a depth
   target and unordered access is a depth texture on the host, so a store to
@@ -8377,8 +8389,9 @@ compute, and drawn from what the waves exported.
     compute entry none, until step 87.
 
     **Left out:** 3D, array and multisampled images, several levels (but see
-    step 89), `image_load_mip`, the `_l`, `_b`, `_c` and `_o` forms, 16-bit
-    addresses and data, and point filters in the lowering (built in step 87).
+    step 89), `image_load_mip`, the `_l` and `_b` forms (built for samples in
+    step 98), the `_c` and `_o` forms, 16-bit addresses and data, and point
+    filters in the lowering (built in step 87).
 
     Proof: unit tested in the interpreter (each access inside and past each
     edge, selects, dmask, NSA addresses, data ending at v255, the steps a
@@ -9012,9 +9025,9 @@ compute, and drawn from what the waves exported.
     magnification filter of another kind than the minification one, or only one
     of them anisotropic with a ratio above 1x; an S# with a second bias, or a
     mip filter of the value no name has, for several levels; and
-    `image_sample_l`, `_b` and `_d`. An image read only by accesses of the base
-    level is still loaded with every level its T# names. The cost of the text
-    is the filter's: a sampling pixel of one image grows by about a thirtieth,
+    `image_sample_d`, `_l` and `_b` (the last two until step 98). An image
+    read only by accesses of the base level is still loaded with every level
+    its T# names. The cost of the text is the filter's: a sampling pixel of one image grows by about a thirtieth,
     and DXC took twice as long on one of 41 (2.4 to 4.8 seconds on the cloud
     container); the frame's cost is not measured.
 
@@ -9514,12 +9527,56 @@ compute, and drawn from what the waves exported.
     the interpreter and the lowering, 9 of the shader text. On a software
     adapter in a container every program of the corpus, with these in it,
     leaves the interpreter's bits in waves of 64 and of 32 lanes. The same
-    tests run on WARP in Windows CI, not yet with these programs. Not run in
-    the game or on a real card.
+    tests pass on WARP in Windows CI, with these programs. Not run in the game
+    or on a real card.
 
     **To read from the next run:** `(modifier not applied: omod)` may be left
     only for the forms above. If the dword at +0x44 of any stage record is
     not 0xc0, this step's assumption is wrong for that shader.
+
+98. Built, `image_sample_l` and `image_sample_b` of a 2D image (§11.10). By
+    the counts of run 334, a given level is all that stops 2 of the 370
+    descriptions refused in the scene, and a bias all that stops 5. Two of
+    the 1,094 pipelines not linked stop at a given level beside something
+    else.
+
+    The vendor's guide places the two numbers: a bias comes before the
+    coordinates, a level after them, whether the addresses are a run of VGPRs
+    or each named. What they do is Direct3D's reference rule, as step 90's:
+    the bias is added to the footprint's level before the S#'s limits, and a
+    given level is biased and limited by the S# like a worked out one, with no
+    anisotropy. The guide says no more of either: it gives no step they are
+    rounded to, and no largest bias, where Direct3D's 16 is taken. So both
+    count as an `image_sample` does.
+
+    `Hatch::SampleFootprintAssumed` was counted for draws alone, for their
+    pixel programs. A given level needs no footprint, so these samples run
+    in vertex, mesh and compute programs too. It now counts every made draw or
+    dispatch that is given an image one of the three reads. No switch and no
+    new hatch.
+
+    Left out, and refused by name as before: `image_sample_d`, the forms with
+    an offset, a clamp or a depth compare, a 1D, 3D or array image, an S# with
+    a second bias, or a mip filter of the value no name has, for several
+    levels, and a magnification filter that is not the minification one: which
+    of them a given level takes is not established.
+
+    **Proof:** unit tests without the game: where each opcode takes its level
+    or bias from, the addresses in a run and each named; both held to their
+    limits, at a tie, and a NaN refused only where it is looked at; the S#'s
+    own bias and limits after them; the level each lane gives itself; that a
+    given level asks for no footprint; and the count for a dispatch and for
+    each stage of a draw. Seen failing, one rule at a time: 25 of the
+    interpreter, the lowering and the count, and, on a software adapter in a
+    container, 12 of the shader text and the resolver. There both opcodes
+    leave the interpreter's bits in waves of 64 and of 32 lanes and in the
+    pixels of a draw. Not yet run on WARP. Not run in the game or on a real
+    card.
+
+    **To read from the next run:** neither opcode may be left in the
+    `survey:` lines, but in the forms above; and
+    `Hatch::SampleFootprintAssumed`, which may rise by more than these
+    programs, as it counts dispatches and the other stages of a draw now.
 
 103. Built, the LDS atomics, the 16-bit forms of the typed buffer loads and
     stores, and the global loads. The shaders surveyed (run 82) hold them in

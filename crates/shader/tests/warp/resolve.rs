@@ -2145,6 +2145,8 @@ fn dispatches_write_textures_that_later_work_reads(wave: Wave) {
     };
     let executed = title.execute(&from_apart(FROM_APART));
     assert_eq!((executed.draws_made, executed.stops_reached), (1, 0));
+    // Its programs load their images: no footprint.
+    assert_eq!(executed.draws_footprint_assumed, 0);
 
     title.execute(&opening);
     let executed = title.execute_all(&[&storing, &counting, &drawing]);
@@ -2222,6 +2224,38 @@ const TEXELS: &[u32] = &[
     0xd569_0001, 0x0000_1501, // v_mul_lo_u32 v1, v1, s10
     0xd569_0002, 0x0000_1502, // v_mul_lo_u32 v2, v2, s10
     0xf000_1f08, 0x000a_0401, // image_load v[4:7], v[1:2], s[40:47] dmask:0xf unorm
+    0xbf8c_3f70, // s_waitcnt vmcnt(0)
+    0xbe80_0308, // s_mov_b32 s0, s8
+    0xbe81_03ff, 0x0001_0000, // s_mov_b32 s1, 0x10000
+    0xbe82_03c1, // s_mov_b32 s2, -1
+    0xbe83_03ff, 0x1101_4fac, // s_mov_b32 s3, 0x11014fac
+    0x3406_0084, // v_lshlrev_b32_e32 v3, 4, v0
+    0xe078_1100, 0x8000_0403, // buffer_store_dwordx4 v[4:7], v3, s[0:3], 0 offen offset:256
+    0xbf81_0000, // s_endpgm
+];
+
+/// [`TEXELS`], but lane `l` samples at u = `l % 8`, v = `l / 8`, both times
+/// the table's first dword as a float, by the nearest texel of level `l / 8`
+/// (`image_sample_l`); encodings by llvm-mc.
+#[rustfmt::skip]
+const LEVEL_TEXELS: &[u32] = &[
+    0xbe89_0380, // s_mov_b32 s9, 0
+    0xf400_0284, 0xfa00_0000, // s_load_dword s10, s[8:9], 0
+    0xf40c_0a04, 0xfa00_0020, // s_load_dwordx8 s[40:47], s[8:9], 0x20
+    0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+    0xbe90_0380, // s_mov_b32 s16, 0
+    0xbe91_03ff, 0x00ff_f000, // s_mov_b32 s17, 0xfff000
+    0xbe92_03ff, 0x0400_0000, // s_mov_b32 s18, 0x4000000
+    0xbe93_0380, // s_mov_b32 s19, 0
+    0xd765_0000, 0x0001_00c1, // v_mbcnt_lo_u32_b32 v0, -1, 0
+    0xd766_0000, 0x0002_00c1, // v_mbcnt_hi_u32_b32 v0, -1, v0
+    0x3602_0087, // v_and_b32_e32 v1, 7, v0
+    0x2c04_0083, // v_lshrrev_b32_e32 v2, 3, v0
+    0x7e02_0d01, // v_cvt_f32_u32_e32 v1, v1
+    0x7e06_0d02, // v_cvt_f32_u32_e32 v3, v2
+    0x1002_020a, // v_mul_f32_e32 v1, s10, v1
+    0x1004_060a, // v_mul_f32_e32 v2, s10, v3
+    0xf090_0f08, 0x008a_0401, // image_sample_l v[4:7], v[1:3], s[40:47], s[16:19] dmask:0xf
     0xbf8c_3f70, // s_waitcnt vmcnt(0)
     0xbe80_0308, // s_mov_b32 s0, s8
     0xbe81_03ff, 0x0001_0000, // s_mov_b32 s1, 0x10000
@@ -2340,9 +2374,10 @@ fn in_tile(x: usize, y: usize) -> usize {
 /// waves' T# in a region past their first two (step 86). A dispatch that gets
 /// a host list of its own after that draw (step 82) reads what was loaded for
 /// it while the draw's was still open. Each is counted as loaded, and no
-/// dispatch as a placeholder's; a draw and a mesh draw whose pixel program
-/// samples one it is given count that, whatever its levels, and a draw that
-/// loads its texels does not. On WARP.
+/// dispatch as a placeholder's. A dispatch that samples one at the level each
+/// lane gives reads that level, and counts it (step 98), as does a draw or a
+/// mesh draw whose vertex or pixel program samples one, whatever its levels;
+/// a dispatch that loads its texels does not. On WARP.
 #[test]
 fn a_texture_streamed_into_title_memory_reaches_dispatches_and_draws() {
     let _turn = turn();
@@ -2423,6 +2458,8 @@ fn a_texture_streamed_into_title_memory_reaches_dispatches_and_draws() {
     const DRAW: usize = 1;
     const SAMPLING_DRAW: usize = 2;
     const LEVEL_DRAW: usize = 3;
+    /// The compute program [`LEVEL_TEXELS`]; [`TEXELS`] is 0.
+    const LEVEL_TEXELS_PROGRAM: usize = 1;
     const MESH_IMAGES: usize = IMAGE_TABLE_AT + IMAGES_IN_TABLE;
     const DRAW_IMAGES: usize = MESH_IMAGES - IMAGE_SCENE_AT;
     /// A second table for [`TEXELS`], past what it leaves for the first.
@@ -2460,9 +2497,10 @@ fn a_texture_streamed_into_title_memory_reaches_dispatches_and_draws() {
         ],
         asked: AtomicUsize::new(0),
     };
-    let texels = counts_of(TEXELS, &lower_compute(TEXELS, STEP_LIMIT), GROUP_THREADS);
+    let programs = [TEXELS, LEVEL_TEXELS]
+        .map(|program| counts_of(program, &lower_compute(program, STEP_LIMIT), GROUP_THREADS));
     let scenes = [mesh::memory(None), scene()];
-    let described = DrawsAndCounts(described, texels);
+    let described = DrawsAndCounts(described, Programs(programs));
     let listed = [MESH, DRAW, SAMPLING_DRAW, LEVEL_DRAW].into();
     let title = Title::of(&gpu, described, listed, |dwords| {
         for (scene, at) in scenes.iter().zip([0, IMAGE_SCENE_AT]) {
@@ -2486,24 +2524,33 @@ fn a_texture_streamed_into_title_memory_reaches_dispatches_and_draws() {
         dispatches_loaded: 1,
         ..Executed::default()
     };
-    // The texels the lanes read `step` texels apart through `t_sharp`.
-    let read = |t_sharp: [u32; T_BYTES / 4], step: u32| -> Vec<[f32; CHANNELS]> {
+    // What compute program `program` leaves of `t_sharp`, its first dword
+    // `step`.
+    let left = |program, t_sharp: [u32; T_BYTES / 4], step: u32| -> Vec<[f32; CHANNELS]> {
         write(TEXEL_STEP_AT, &[step]);
         write(IMAGES_IN_TABLE, &t_sharp);
-        let executed = title.execute(&dispatch_list(0, Some(table), [1, 1, 1]));
-        assert_eq!(executed, loaded);
+        let executed = title.execute(&dispatch_list(program, Some(table), [1, 1, 1]));
+        let samples = u64::from(program == LEVEL_TEXELS_PROGRAM);
+        let want = Executed {
+            dispatches_footprint_assumed: samples,
+            ..loaded
+        };
+        assert_eq!(executed, want);
         let read = dwords_at(table + TEXELS_AT as u64, TEXEL_LANES * CHANNELS * 4);
         let texel = |texel: &[u32]| std::array::from_fn(|n| f32::from_bits(texel[n]));
         read.chunks_exact(CHANNELS).map(texel).collect()
     };
+    // The texels the lanes load `step` texels apart through `t_sharp`.
+    let read = |t_sharp, step| left(0, t_sharp, step);
+    // A host may be a unit in the last place off.
+    let steps = |texel: &[f32; CHANNELS]| texel.map(|c| (c * 255.0 * 4096.0).round() / 4096.0);
     let assert_blocks = |streamed: &Streamed, turned: bool| {
         for (level, _, step) in LEVELS {
             for (lane, texel) in read(streamed.t_sharp(level), step).iter().enumerate() {
                 let [x, y] = [lane % 8, lane / 8].map(|n| n as u32 * step / BLOCK_TEXELS);
                 let [red, green] = colour(level, x, y, turned).map(f32::from);
-                // A host may be a unit in the last place off.
-                let got = texel.map(|c| (c * 255.0 * 4096.0).round() / 4096.0);
-                assert_eq!(got, [red, green, 0.0, 255.0], "level {level}, lane {lane}");
+                let want = [red, green, 0.0, 255.0];
+                assert_eq!(steps(texel), want, "level {level}, lane {lane}");
             }
         }
     };
@@ -2514,6 +2561,22 @@ fn a_texture_streamed_into_title_memory_reaches_dispatches_and_draws() {
     assert_blocks(&streamed, false);
     streamed.view(&title);
     assert_blocks(&streamed, true);
+
+    // Eight lanes across each of the first eight levels.
+    let sampled = left(
+        LEVEL_TEXELS_PROGRAM,
+        streamed.t_sharp(0),
+        (1.0f32 / 8.0).to_bits(),
+    );
+    for (level, ..) in LEVELS {
+        let apart = (BC5_SIDE >> level) / BLOCK_TEXELS;
+        for x in 0..8 {
+            let [red, green] = colour(level, x * apart / 8, level * apart / 8, true).map(f32::from);
+            let texel = &sampled[(8 * level + x) as usize];
+            let want = [red, green, 0.0, 255.0];
+            assert_eq!(steps(texel), want, "level {level}, lane {x} across");
+        }
+    }
 
     // Two blocks a side: the draws read texel (3, 4).
     let singles: Vec<Streamed> = (solid.iter().zip(&singles))
@@ -2589,7 +2652,8 @@ fn a_texture_streamed_into_title_memory_reaches_dispatches_and_draws() {
     );
     let colour = [0.0f32, 1.0, 0.0, 1.0].map(f32::to_bits);
     let corner = [0, 1, 2].map(|n| vertex(&scenes[1], n * VERTEX_BYTES).0);
-    let triangle = drawn(&list(DRAW, 0, scene_at, 3, true), 0);
+    // Its vertex program samples, its pixel program loads.
+    let triangle = drawn(&list(DRAW, 0, scene_at, 3, true), 1);
     assert!(triangle_drawn(&triangle, SIDE, &corner, colour, clear) > 0);
     let same = triangle.iter().filter(|pixel| **pixel != clear).count();
     assert_eq!(inside, same, "each pixel of the triangle sampled");

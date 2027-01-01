@@ -41,7 +41,9 @@ const GATHER_LZ_Z_NSA: Line = (
     &[0xf11c040a, 0x00820400, 0x00000002],
 );
 /// The accesses, each in one form.
-const ALL: [Line; 5] = [SAMPLE, SAMPLE_LZ, GATHER_LZ, LOAD, STORE];
+const ALL: [Line; 7] = [
+    SAMPLE, SAMPLE_B, SAMPLE_L, SAMPLE_LZ, GATHER_LZ, LOAD, STORE,
+];
 
 /// A bilinear S#, clamped to the last texel.
 const BILINEAR: [u32; 4] = [
@@ -570,8 +572,13 @@ fn a_load_and_the_level_zero_reads_take_the_base_level_of_several() {
         wrong.images = vec![image(t, 2 * WIDTH + 1, 2 * HEIGHT + 1)];
         refused(wrong, line, NOT_GIVEN, line.0);
     }
-    // The levels an image_sample may choose are all asked for.
-    for (line, why) in [(SAMPLE, NOT_GIVEN), (STORE, LEVELS)] {
+    // The levels a sample may pick are all asked for.
+    for (line, why) in [
+        (SAMPLE, NOT_GIVEN),
+        (SAMPLE_B, NOT_GIVEN),
+        (SAMPLE_L, NOT_GIVEN),
+        (STORE, LEVELS),
+    ] {
         let wave = of_several_levels(inside(line));
         let before = wave.images.clone();
         let mut ran = wave.clone();

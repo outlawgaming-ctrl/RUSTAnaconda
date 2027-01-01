@@ -49,8 +49,8 @@ use anaconda_wave::fetch::{self, unorm8_table, Format, FETCH_RANGE, UNORM8_VALUE
 use anaconda_wave::float::{self, Basis};
 use anaconda_wave::image::{
     ImageAccess, ImageGather, ImageOp, CHANNELS, DEPTH_COMPARE_FUNC, DEPTH_COMPARE_NEVER,
-    DERIVATIVES, FORMAT as IMAGE_FORMAT, GATHER_NOT_GIVEN, GATHER_TEXELS, LEVEL_MOVED,
-    NOT_GIVEN as IMAGE_NOT_GIVEN, SAMPLER_FORM,
+    DERIVATIVES, FORMAT as IMAGE_FORMAT, GATHER_NOT_GIVEN, GATHER_TEXELS, LEVEL_MOVED, MOST_BIAS,
+    MOST_LEVEL, NOT_GIVEN as IMAGE_NOT_GIVEN, SAMPLER_FORM,
 };
 use anaconda_wave::input::{
     interpolates, interpolation_op, Interpolated, Param, Read, NOT_THE_PRIM_MASK,
@@ -1525,8 +1525,10 @@ impl<'a> Emitter<'a> {
     /// (`SAMPLER_FORM`). Then, lane by lane, an `image_sample`'s levels and
     /// taps where it has several to choose from, by its footprint
     /// ([`Emitter::gradients`]; `launch::LOD_FROM_QUAD` with none or one not
-    /// finite), and the filtered or gathered texels, a NaN
-    /// coordinate or one too large to snap refused (`float::NAN`), or the
+    /// finite) and the bias an `image_sample_b` gives, or the levels at the
+    /// level of detail an `image_sample_l` gives, and the filtered or
+    /// gathered texels, a NaN coordinate, bias or level, or a coordinate too
+    /// large to snap, refused (`float::NAN`), or the
     /// texel its integer coordinates name, 0 past the image's edge
     /// (`crate::sample::image_text`). A store writes each active
     /// lane's texel once nothing refused ([`Emitter::texels_stored`]). The
@@ -1565,9 +1567,9 @@ impl<'a> Emitter<'a> {
                 _ => format!(
                     "uint filter = image_filter({sampler}u);\nbool blends = filter != IMAGE_POINT;\nbool run = filter < {};\n",
                     // Which of two filters is the footprint's to say.
-                    match access.op {
-                        ImageOp::Sample => "IMAGE_NOT_RUN",
-                        _ => "IMAGE_MIXED",
+                    match access.op.derives() {
+                        true => "IMAGE_NOT_RUN",
+                        false => "IMAGE_MIXED",
                     }
                 ),
             };
@@ -1575,7 +1577,7 @@ impl<'a> Emitter<'a> {
                 "uint s = ld({sampler}u);\nif (!image_sampler_run(s) || !run)\n{{\nrefused = 1u;\n}}\n"
             );
         }
-        if let (ImageOp::Sample, Some(sampler)) = (access.op, access.sampler) {
+        if let (true, Some(sampler)) = (access.op.derives(), access.sampler) {
             refusals.push(LOD_FROM_QUAD);
             before += &format!(
                 "else if (image_filters_differ({sampler}u, filter))\n{{\nrefused = 2u;\n}}\n"
@@ -1593,15 +1595,14 @@ impl<'a> Emitter<'a> {
         // reached: the host gives it no such image
         // (`anaconda_memory::list::shader_view::stored`).
         if let Some(sampler) = access.sampler {
-            let not_run = match access.op {
-                ImageOp::Sample => format!(
+            let not_run = if access.op.takes_levels() {
+                format!(
                     "image_field({sampler}u, LOD_BIAS_SEC) != 0u || image_field({sampler}u, MIP_FILTER) > MIP_LINEAR"
-                ),
-                _ => {
-                    let moved =
-                        LEVEL_MOVED.map(|(at, bits)| format!("(ld({}u) & {bits}u)", sampler + at));
-                    format!("({}) != 0u", moved.join(" | "))
-                }
+                )
+            } else {
+                let moved =
+                    LEVEL_MOVED.map(|(at, bits)| format!("(ld({}u) & {bits}u)", sampler + at));
+                format!("({}) != 0u", moved.join(" | "))
             };
             before += &format!(
                 "uint last = image_field({t}u, LAST_LEVEL) - image_field({t}u, BASE_LEVEL);\nif (refused == 0u && last != 0u && ({not_run}))\n{{\nrefused = 1u;\n}}\n",
@@ -1609,11 +1610,12 @@ impl<'a> Emitter<'a> {
             );
         }
         let place = self.coordinates(&access);
-        let gradients = match access.op {
-            ImageOp::Sample => self.gradients(access.address, traced.coordinates),
-            _ => None,
+        let level = access.level.map(|reg| self.layout.vgpr(reg));
+        let gradients = match access.op.derives() {
+            true => self.gradients(access.address, traced.coordinates),
+            false => None,
         };
-        if let (ImageOp::Sample, None, Some(sampler)) = (access.op, &gradients, access.sampler) {
+        if let (true, None, Some(sampler)) = (access.op.derives(), &gradients, access.sampler) {
             before += &format!(
                 "if (refused == 0u && image_chooses({sampler}u, last))\n{{\nrefused = {footprint}u;\n}}\n"
             );
@@ -1634,9 +1636,28 @@ impl<'a> Emitter<'a> {
                     ImageOp::GatherZero => self.texel_loaded(0..usize::from(GATHER_TEXELS)),
                     _ => self.texel_loaded(access.channels()),
                 };
+                let filtered =
+                    format!("image_filtered({image}, {place}, dims, s, blends, reads, bits)");
                 if let (Some(gradients), Some(sampler)) = (gradients, access.sampler) {
+                    // A bias is looked at only where there is a level or a tap
+                    // to choose, and refused after the footprint.
+                    let (given, bias, run) = match level {
+                        Some(level) => (
+                            format!("int bias;\nbool biased = image_given_level(ld({level}u + lane), {MOST_BIAS:?}f, bias) || !image_chooses({sampler}u, last);\n"),
+                            "bias",
+                            format!("({filtered} && biased)"),
+                        ),
+                        None => (String::new(), "0", filtered),
+                    };
                     format!(
-                        "{gradients}ImageReads reads;\nuint4 bits;\nif (!image_reads({sampler}u, along_x, along_y, dims, last, reads))\n{{\nrefused = {footprint}u;\n}}\nelse if (!image_filtered({image}, {place}, dims, s, blends, reads, bits))\n{{\nrefused = {nan}u;\n}}\nelse\n{{\n{loaded}}}\n"
+                        "{gradients}{given}ImageReads reads;\nuint4 bits;\nif (!image_reads({sampler}u, along_x, along_y, dims, last, {bias}, reads))\n{{\nrefused = {footprint}u;\n}}\nelse if (!{run})\n{{\nrefused = {nan}u;\n}}\nelse\n{{\n{loaded}}}\n"
+                    )
+                } else if let (ImageOp::SampleLevel, Some(level), Some(sampler)) =
+                    (access.op, level, access.sampler)
+                {
+                    // Of one level none is looked at.
+                    format!(
+                        "int lod;\nbool level_given = image_given_level(ld({level}u + lane), {MOST_LEVEL:?}f, lod) || last == 0u;\nImageReads reads = IMAGE_ONE;\nif (last != 0u)\n{{\nimage_levels({sampler}u, lod, last, reads);\n}}\nuint4 bits;\nif (!({filtered} && level_given))\n{{\nrefused = {nan}u;\n}}\nelse\n{{\n{loaded}}}\n"
                     )
                 } else {
                     let bits = match access.op {

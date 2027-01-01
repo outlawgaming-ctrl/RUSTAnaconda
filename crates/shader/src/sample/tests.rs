@@ -1,6 +1,7 @@
 use super::*;
 use crate::container::PIXEL_LAUNCH;
 use crate::{lower_compute, lower_lane_with, lower_quad, LaneLaunch, Launch, Lowered, Slot, Stop};
+use anaconda_wave::float;
 use anaconda_wave::image::ImageSite;
 use anaconda_wave::launch::LOD_FROM_QUAD;
 use anaconda_wave::store::READ_ONLY;
@@ -38,6 +39,9 @@ const SAMPLER: [u32; 7] = [
 const WAIT: u32 = 0xbf8c_c07f;
 /// `image_sample v[11:12], v[2:3], s[4:11], s[16:19] dmask:0x3`, 2D.
 const SAMPLE: [u32; 2] = [0xf080_0308, 0x0081_0b02];
+/// `image_sample_b v[11:12], [v4, v2, v3], s[4:11], s[16:19] dmask:0x3`: the
+/// bias is in v4.
+const SAMPLE_B: [u32; 3] = [0xf094_030a, 0x0081_0b04, 0x0000_0302];
 /// `exp mrt0 v0, v1, v11, v12 done vm`.
 const EXPORT: [u32; 2] = [0xf800_180f, 0x0c0b_0100];
 
@@ -45,6 +49,11 @@ const EXPORT: [u32; 2] = [0xf800_180f, 0x0c0b_0100];
 /// both coordinates interpolated, the title's S#, then the sample, with
 /// `before` in front of the sample.
 fn title_shaped(before: &[u32]) -> Vec<u32> {
+    title_shaped_by(before, &SAMPLE)
+}
+
+/// [`title_shaped`] with `sample` in the sample's place.
+fn title_shaped_by(before: &[u32], sample: &[u32]) -> Vec<u32> {
     let mut p = Vec::new();
     p.extend(SAVE_AND_WIDEN);
     p.push(HIGH_ZERO);
@@ -55,7 +64,7 @@ fn title_shaped(before: &[u32]) -> Vec<u32> {
     p.extend(SAMPLER);
     p.push(WAIT);
     p.extend(before);
-    p.extend(SAMPLE);
+    p.extend(sample);
     p.extend(EXPORT);
     p.push(ENDPGM);
     p
@@ -324,20 +333,63 @@ fn a_lane_needs_its_quad_for_a_sample_of_computed_coordinates_only() {
     assert!(!pixel(&title_shaped(&[])).needs_quad());
     let computed = title_shaped(&[U_COMPUTED]);
     assert!(pixel(&computed).needs_quad());
-    // A sample at level zero looks at no footprint: `image_sample_lz` of the
-    // same operands.
-    let mut level_zero = computed.clone();
-    let sample = level_zero.iter().position(|&w| w == SAMPLE[0]).unwrap();
-    level_zero[sample] = 0xf09c_0308;
-    let level_zero = pixel(&level_zero);
-    assert_eq!(level_zero.images(), [read(false, 0x20)]);
-    assert!(!level_zero.needs_quad());
+    // A biased one is as a plain one.
+    assert!(!pixel(&title_shaped_by(&[], &SAMPLE_B)).needs_quad());
+    assert!(pixel(&title_shaped_by(&[U_COMPUTED], &SAMPLE_B)).needs_quad());
+    // A sample at level zero or at a given level looks at no footprint:
+    // `image_sample_lz` and `image_sample_l` of the same data and place.
+    for (word, image) in [
+        (0xf09c_0308, read(false, 0x20)),
+        (0xf090_0308, sampled(false, 0x20)),
+    ] {
+        let one = pixel(&title_shaped_by(&[U_COMPUTED], &[word, SAMPLE[1]]));
+        assert_eq!(one.images(), [image], "{word:#x}");
+        assert!(!one.needs_quad(), "{word:#x}");
+    }
     // One whose T# is not traced stops in the quad form too.
     let mut untraced = computed;
     untraced.retain(|&w| !LOAD_T.contains(&w));
     let untraced = pixel(&untraced);
     assert!(refusals(&untraced).contains(&DESCRIPTOR_NOT_TRACED));
     assert!(!untraced.needs_quad());
+}
+
+/// What this proves: a biased sample takes its footprint from the two
+/// coordinates and its bias from the address VGPR before them, and looks at
+/// a NaN there only where it has a level or taps to choose; a given level
+/// comes from the one after them.
+#[test]
+fn a_bias_is_the_first_address_and_a_level_the_last() {
+    let biased = pixel(&title_shaped_by(&[], &SAMPLE_B));
+    assert!(analytic(&biased) && refusals(&biased).contains(&float::NAN));
+    assert_eq!(biased.images(), [sampled(false, 0x20)]);
+    let of = |lowered: &Lowered, vgpr| lowered.layout.first(Slot::Vgpr(vgpr)).unwrap();
+    let hlsl = biased.hlsl();
+    for line in [
+        format!(
+            "bool biased = image_given_level(ld({}u + lane), 16.0f, bias) || !image_chooses(16u, last);",
+            of(&biased, 4)
+        ),
+        "dims, last, bias, reads))".to_string(),
+        "dims, s, blends, reads, bits) && biased))".to_string(),
+    ] {
+        assert_eq!(hlsl.matches(&line).count(), 1, "{line}");
+    }
+    let place = |lowered: &Lowered| {
+        let [u, v] = [2, 3].map(|vgpr| of(lowered, vgpr));
+        format!("image_filtered(image0, uint2(ld({u}u + lane), ld({v}u + lane)), dims")
+    };
+    assert!(hlsl.contains(&place(&biased)));
+
+    let given = accessing(&SAMPLE_L);
+    let hlsl = given.hlsl();
+    let level = format!(
+        "bool level_given = image_given_level(ld({}u + lane), 64.0f, lod) || last == 0u;",
+        of(&given, 4)
+    );
+    for line in [level, place(&given)] {
+        assert_eq!(hlsl.matches(&line).count(), 1, "{line}");
+    }
 }
 
 #[test]
@@ -409,6 +461,8 @@ const LOAD: [u32; 2] = [0xf000_1f08, 0x0001_0402];
 const STORE: [u32; 2] = [0xf020_1f08, 0x0001_0402];
 /// `image_sample_lz v[4:7], v[2:3], s[4:11], s[16:19] dmask:0xf`.
 const SAMPLE_LZ: [u32; 2] = [0xf09c_0f08, 0x0081_0402];
+/// `image_sample_l v[4:7], v[2:4], s[4:11], s[16:19] dmask:0xf`.
+const SAMPLE_L: [u32; 2] = [0xf090_0f08, 0x0081_0402];
 /// `image_gather4_lz v[4:7], v[2:3], s[4:11], s[16:19] dmask:0x1`.
 const GATHER_LZ: [u32; 2] = [0xf11c_0108, 0x0081_0402];
 
@@ -431,6 +485,7 @@ fn each_access_declares_its_image_read_or_stored_to_and_is_counted() {
         (LOAD, "image_load", as_read, read(false, 0x20)),
         (STORE, "image_store", as_stored, stored(0x20)),
         (SAMPLE_LZ, "image_sample_lz", as_read, read(false, 0x20)),
+        (SAMPLE_L, "image_sample_l", as_read, sampled(false, 0x20)),
         (GATHER_LZ, "image_gather4_lz", as_read, read(false, 0x20)),
     ] {
         let lowered = accessing(&access);
@@ -446,21 +501,29 @@ fn each_access_declares_its_image_read_or_stored_to_and_is_counted() {
         // No footprint is looked at, whatever the S#.
         assert!(!analytic(&lowered) && !refusals(&lowered).contains(&LOD_FROM_QUAD));
     }
-    // In the same words, an image_sample does look at it.
-    assert!(refusals(&accessing(&SAMPLE)).contains(&LOD_FROM_QUAD));
+    // In the same words, an image_sample does look at it, biased too.
+    for access in [&SAMPLE[..], &SAMPLE_B] {
+        assert!(refusals(&accessing(access)).contains(&LOD_FROM_QUAD));
+    }
 }
 
 #[test]
 fn an_access_with_a_sampler_asks_whether_its_t_sharp_has_several_levels() {
     // The T# is in s[4:11]; of the S# in s[16:19], MIN_LOD and the two biases
     // move a level-zero read's level, and a second bias or the mip filter no
-    // name has stops an `image_sample`.
+    // name has stops a sample that picks among them.
     let last = "uint last = image_field(4u, LAST_LEVEL) - image_field(4u, BASE_LEVEL);\n";
     let moved = "((ld(17u) & 4095u) | (ld(18u) & 1048575u)) != 0u";
     let unnamed =
         "image_field(16u, LOD_BIAS_SEC) != 0u || image_field(16u, MIP_FILTER) > MIP_LINEAR";
-    for (access, not_run) in [(SAMPLE, unnamed), (SAMPLE_LZ, moved), (GATHER_LZ, moved)] {
-        let own = accessing(&access).program;
+    for (access, not_run) in [
+        (&SAMPLE[..], unnamed),
+        (&SAMPLE_B, unnamed),
+        (&SAMPLE_L, unnamed),
+        (&SAMPLE_LZ, moved),
+        (&GATHER_LZ, moved),
+    ] {
+        let own = accessing(access).program;
         let stop =
             format!("if (refused == 0u && last != 0u && ({not_run}))\n{{\nrefused = 1u;\n}}\n");
         // After whether its image is given.
@@ -507,8 +570,8 @@ fn in_turn(accesses: &[(u32, [u32; 2])]) -> Vec<u32> {
     accesses.iter().flat_map(one).collect()
 }
 
-/// What this proves: an image is `sampled` when any access of it is an
-/// `image_sample`, in either order.
+/// What this proves: an image is `sampled` when any access of it picks among
+/// its levels, in either order.
 #[test]
 fn an_image_is_sampled_whatever_else_reads_it_too() {
     let lowered = accessing(&in_turn(&[

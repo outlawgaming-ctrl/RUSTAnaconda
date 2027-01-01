@@ -202,7 +202,7 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
 /// guard refused (`MeshDrawFaultGuarded`, docs/shader-draw-form.md §12.4
 /// step 64), which is also a draw not made, and each made draw or dispatch
 /// that reads a texture loaded from title memory (`TextureLoadAssumed`), and
-/// each made draw whose pixel entry reads an image by an `image_sample`
+/// each that reads an image by a sample that picks its levels
 /// (`SampleFootprintAssumed`).
 fn count_hatches(hatches: &HatchTally, executed: &Executed) {
     list::count_dropped(hatches, not_made(executed));
@@ -240,7 +240,7 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
     list::count(
         hatches,
         Hatch::SampleFootprintAssumed,
-        executed.draws_footprint_assumed,
+        executed.draws_footprint_assumed + executed.dispatches_footprint_assumed,
     );
     list::count(
         hatches,
@@ -1463,6 +1463,7 @@ mod tests {
             draws_loaded: 4,
             dispatches_loaded: 3,
             draws_footprint_assumed: 2,
+            dispatches_footprint_assumed: 3,
             slots_in_no_commit: 5,
             heap_records_partly: 3,
             regions_learned_from_stop: 2,
@@ -1488,7 +1489,7 @@ mod tests {
         assert_eq!(hatches.get(Hatch::RectangleCullAssumed), 2);
         assert_eq!(hatches.get(Hatch::PlaceholderTexture), 3 + 2);
         assert_eq!(hatches.get(Hatch::TextureLoadAssumed), 4 + 3);
-        assert_eq!(hatches.get(Hatch::SampleFootprintAssumed), 2);
+        assert_eq!(hatches.get(Hatch::SampleFootprintAssumed), 2 + 3);
         assert_eq!(hatches.get(Hatch::MeshLaunchAssumed), 1);
         assert_eq!(hatches.get(Hatch::MeshIndirectAssumed), 1 + 2);
         assert_eq!(hatches.get(Hatch::ComputeLaunchAssumed), 3);

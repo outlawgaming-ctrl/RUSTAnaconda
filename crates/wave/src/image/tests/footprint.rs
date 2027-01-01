@@ -1,7 +1,9 @@
 //! The levels of detail and the anisotropic taps an `image_sample` takes for
-//! its footprint: [`Reads::chosen`], [`Filter::taps`] and the samples of a
-//! wave. What is expected is worked by hand from the D3D11.3 functional
-//! spec's §7.18.10 and §7.18.11: levels in 256ths, rounded to the nearest.
+//! its footprint, and the levels an `image_sample_b` and an `image_sample_l`
+//! take by the number they are given: [`Reads::chosen`],
+//! [`Reads::at_level`], [`Filter::taps`] and the samples of a wave. What is
+//! expected is worked by hand from the D3D11.3 functional spec's §7.18.10
+//! and §7.18.11: levels in 256ths, rounded to the nearest.
 
 use super::*;
 use std::f32::consts::SQRT_2;
@@ -25,7 +27,7 @@ fn sampler(ratio: u32, bias: i32) -> Sampler {
 /// What `sampler` reads for the derivatives `x` and `y`, in texels.
 fn chosen(sampler: &Sampler, x: [f32; 2], y: [f32; 2]) -> Option<Reads> {
     let coords = |[u, v]: [f32; 2]| [u / 8.0, v / 2.0];
-    Reads::chosen(sampler, [coords(x), coords(y)], SIZE, LAST)
+    Reads::chosen(sampler, [coords(x), coords(y)], SIZE, LAST, 0)
 }
 
 /// As [`chosen`], the level in 256ths and the number of taps.
@@ -255,6 +257,57 @@ fn the_level_is_biased_then_held_to_the_samplers_limits() {
         };
         let got = asked(&s, [2.0, 0.0], [0.0, 2.0]);
         assert_eq!(got, (want, 1), "min {min}, max {max}, bias {bias}");
+        // A level that is given is held so too, and takes one tap.
+        let reads = Reads::at_level(&s, 256, LAST);
+        let same = chosen(&s, [2.0, 0.0], [0.0, 2.0]).unwrap();
+        assert_eq!((reads.levels, reads.weight), (same.levels, same.weight));
+        assert_eq!((reads.taps, reads.line), (1, Reads::ONE.line));
+    }
+}
+
+#[test]
+fn a_given_bias_is_added_to_the_samplers() {
+    // Two taps and the level of the shorter side, 1.
+    let (x, y) = ([4.0, 0.0], [0.0, 2.0]);
+    let by = [[0.5, 0.0], [0.0, 1.0]];
+    for (samplers, given) in [(0, 0), (0, 300), (64, 236), (-256, 556), (0x1fff, -0x1e00)] {
+        let biased = Reads::chosen(&sampler(2, samplers), by, SIZE, LAST, given);
+        let whole = chosen(&sampler(2, samplers + given), x, y);
+        assert_eq!(biased, whole, "{samplers} and {given}");
+        assert_eq!(whole.unwrap().taps, 2);
+    }
+}
+
+#[test]
+fn a_given_level_is_held_then_rounded_to_a_256th() {
+    for most in [MOST_LEVEL, MOST_BIAS] {
+        let edge = most as i32 * 256;
+        for (value, want) in [
+            (0.0, 0),
+            (-0.0, 0),
+            (1e-40, 0),
+            (1.0, 256),
+            (-1.5, -384),
+            // Half way goes to the even one, and past it to the nearest.
+            (0.5 / 256.0, 0),
+            (1.5 / 256.0, 2),
+            (-2.5 / 256.0, -2),
+            (0.501 / 256.0, 1),
+            (2.499 / 256.0, 2),
+            (most, edge),
+            (-most, -edge),
+            (most * 1.01, edge),
+            (-most * 1.01, -edge),
+            (f32::MAX, edge),
+            (f32::INFINITY, edge),
+            (f32::NEG_INFINITY, -edge),
+        ] {
+            let got = given_level(value.to_bits(), most);
+            assert_eq!(got, Ok(want), "{value:e} held to {most}");
+        }
+        for nan in [0x7f80_0001, 0x7fc0_0000, 0xffff_ffff] {
+            assert_eq!(given_level(nan, most), Err(float::NAN), "{nan:#x}");
+        }
     }
 }
 
@@ -527,10 +580,15 @@ fn sampled(wave: &Wave64, lane: usize) -> [f32; CHANNELS] {
     std::array::from_fn(|c| f32::from_bits(wave.vgpr(4 + c as u8, lane)))
 }
 
-/// Lane 0's v4 after `wave` runs [`SAMPLE`].
-fn first(mut wave: Wave64) -> f32 {
-    run(&mut wave, SAMPLE).unwrap();
+/// Lane 0's v4 after `wave` runs `line`.
+fn first_of(line: Line, mut wave: Wave64) -> f32 {
+    run(&mut wave, line).unwrap();
     sampled(&wave, 0)[0]
+}
+
+/// The same of [`SAMPLE`].
+fn first(wave: Wave64) -> f32 {
+    first_of(SAMPLE, wave)
 }
 
 #[test]
@@ -577,6 +635,128 @@ fn the_titles_sampler_runs_on_two_levels() {
     s[2] |= 128;
     let got = first(spread_wave(t, 2, s, 1.0));
     assert_eq!(got, (level_0 + level_1_want(0)) / 2.0);
+}
+
+/// `wave` with `number` in v2 of every lane.
+fn numbered(mut wave: Wave64, number: f32) -> Wave64 {
+    (0..LANES).for_each(|lane| wave.set_vgpr(2, lane, number.to_bits()));
+    wave
+}
+
+#[test]
+fn a_sample_at_a_given_level_reads_it_and_asks_no_quad() {
+    let level_0 = f32::from_bits(one_to_one_want(0, 0));
+    let level_1 = level_1_want(0);
+    // In a wave of no quads, whatever the S#'s anisotropy and the footprint.
+    let at = |t, levels, s, level| {
+        let mut wave = spread_wave(t, levels, s, 4.0);
+        wave.pixel_quads = false;
+        in_both_sizes(numbered(wave, level)).map(|wave| first_of(SAMPLE_L, wave))
+    };
+    let biased = |by: u32| {
+        let mut s = TITLE_S;
+        s[2] |= by;
+        s
+    };
+    for (s, level, want) in [
+        (TITLE_S, 0.0, level_0),
+        (TITLE_S, -3.0, level_0),
+        (TITLE_S, 0.5, (level_0 + level_1) / 2.0),
+        (TITLE_S, 1.0, level_1),
+        (TITLE_S, 9.0, level_1),
+        (biased(128), 0.0, (level_0 + level_1) / 2.0),
+        // The lowest bias an S# holds, -32.
+        (biased(1 << 13), 32.0, level_0),
+        (biased(1 << 13), 33.0, level_1),
+    ] {
+        assert_eq!(at(levels_t(1), 2, s, level), [want; 2], "{level}, {s:x?}");
+    }
+    // Of one level none is looked at.
+    for level in [1.0, f32::NAN] {
+        assert_eq!(at(plain_t(), 1, TITLE_S, level), [level_0; 2], "{level}");
+    }
+}
+
+#[test]
+fn each_lane_gives_its_own_level_or_bias() {
+    // Lane 8 is lane 0 of its quad, as lanes 0 and 4 are, at their place.
+    let exec = 1 | 1 << 4 | 1 << 8;
+    for (line, footprint) in [(SAMPLE_L, 4.0), (SAMPLE_B, 1.0)] {
+        let wave = pixel_wave(LANES, exec, TITLE_S, spread(footprint));
+        let mut wave = given(wave, image_of_levels(levels_t(2), 3));
+        for (lane, number) in [(0, 2.0f32), (4, 1.0), (8, 0.0), (1, f32::NAN)] {
+            wave.set_vgpr(2, lane, number.to_bits());
+        }
+        for mut wave in in_both_sizes(wave) {
+            run(&mut wave, line).unwrap();
+            let got = [0, 4, 8].map(|lane| sampled(&wave, lane)[0]);
+            let level_0 = f32::from_bits(one_to_one_want(0, 0));
+            assert_eq!(got, [2000.0, level_1_want(0), level_0], "{}", line.0);
+            assert_eq!(wave.vgpr(4, 1), UNTOUCHED);
+        }
+    }
+}
+
+#[test]
+fn a_bias_moves_the_level_its_footprint_asks_for() {
+    let level_0 = f32::from_bits(one_to_one_want(0, 0));
+    let level_1 = level_1_want(0);
+    for (texels, bias, want) in [
+        (1.0, 0.0, level_0),
+        (1.0, 0.5, (level_0 + level_1) / 2.0),
+        (2.0, 0.0, level_1),
+        (2.0, -1.0, level_0),
+        (2.0, -9.0, level_0),
+        // Held to 16, which leaves level 17 at 1 and takes 16 to 0.
+        (2f32.powi(17), -17.0, level_1),
+        (2f32.powi(16), -17.0, level_0),
+    ] {
+        let wave = spread_wave(levels_t(1), 2, TITLE_S, texels);
+        let got = first_of(SAMPLE_B, numbered(wave, bias));
+        assert_eq!(got, want, "{texels} texels a pixel, {bias}");
+    }
+    // Its bias comes before the coordinates in a run too: it is in v0, and
+    // the place in v1 and v2.
+    let in_a_run: Line = (
+        "image_sample_b v[4:7], v[0:2], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D",
+        &[0xf0940f08, 0x00820400],
+    );
+    let mut wave = spread_wave(levels_t(1), 2, TITLE_S, 2.0);
+    for lane in 0..LANES {
+        let [u, v] = [0, 1].map(|reg| wave.vgpr(reg, lane));
+        for (reg, value) in [(0, (-1f32).to_bits()), (1, u), (2, v)] {
+            wave.set_vgpr(reg, lane, value);
+        }
+    }
+    assert_eq!(first_of(in_a_run, wave), level_0);
+}
+
+#[test]
+fn a_number_given_is_refused_where_it_is_a_nan_and_looked_at() {
+    let nan = |t, levels, s| numbered(spread_wave(t, levels, s, 1.0), f32::NAN);
+    for line in [SAMPLE_L, SAMPLE_B] {
+        refused(nan(levels_t(1), 2, TITLE_S), line, float::NAN, line.0);
+    }
+    // A tap to choose asks for the footprint, and so the bias.
+    refused(
+        nan(plain_t(), 1, TITLE_S),
+        SAMPLE_B,
+        float::NAN,
+        "one level",
+    );
+    let mut plain = TITLE_S;
+    plain[0] &= !(7 << 9);
+    let level_0 = one_to_one_want(0, 0);
+    assert_eq!(
+        first_of(SAMPLE_B, nan(plain_t(), 1, plain)).to_bits(),
+        level_0
+    );
+    // With no footprint either, that is what is named.
+    for bias in [0.0, f32::NAN] {
+        let mut alone = numbered(spread_wave(levels_t(1), 2, TITLE_S, 1.0), bias);
+        alone.pixel_quads = false;
+        refused(alone, SAMPLE_B, launch::LOD_FROM_QUAD, "no quads");
+    }
 }
 
 #[test]
@@ -645,7 +825,9 @@ fn what_else_moves_the_level_is_refused_for_several_levels_alone() {
         let one = first(spread_wave(plain_t(), 1, with(bits), 1.0));
         assert_eq!(one.to_bits(), one_to_one_want(0, 0), "{case}");
         let several = spread_wave(levels_t(1), 2, with(bits), 1.0);
-        refused(several.clone(), SAMPLE, SAMPLER_FORM, &case);
+        for line in [SAMPLE, SAMPLE_B, SAMPLE_L] {
+            refused(several.clone(), line, SAMPLER_FORM, &case);
+        }
         // Before the footprint is looked for.
         let mut alone = several;
         alone.pixel_quads = false;
@@ -656,7 +838,14 @@ fn what_else_moves_the_level_is_refused_for_several_levels_alone() {
     let mixed = [TITLE_S[0], TITLE_S[1], 1 << 20 | 2 << 26, 0];
     for last in [0, 1] {
         let wave = spread_wave(levels_t(last), last + 1, mixed, 1.0);
-        refused(wave, SAMPLE, launch::LOD_FROM_QUAD, "mixed filters");
+        for (line, why) in [
+            (SAMPLE, launch::LOD_FROM_QUAD),
+            (SAMPLE_B, launch::LOD_FROM_QUAD),
+            // No footprint says which of the two a given level takes.
+            (SAMPLE_L, SAMPLER_FORM),
+        ] {
+            refused(wave.clone(), line, why, "mixed filters");
+        }
     }
 }
 

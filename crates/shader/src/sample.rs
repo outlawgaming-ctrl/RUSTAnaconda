@@ -11,11 +11,11 @@
 //! compares the T# the program loaded with the words the host checked that
 //! image against ([`state::give_images`](crate::state::give_images)), reads
 //! the S# from the SGPRs as the wave holds it, takes from an
-//! `image_sample`'s footprint its levels and taps as
-//! [`anaconda_wave::image::Reads::chosen`] does, then filters with
-//! `Texture2D.Load`, in host single floats in the interpreter's order of
-//! operations ([`image_text`]). A load, a store and the level-zero sample
-//! and gather do the same without the footprint; a store writes the image
+//! `image_sample`'s footprint, or the level of detail an `image_sample_l`
+//! gives, its levels and taps as [`anaconda_wave::image::Reads`] does, then
+//! filters with `Texture2D.Load`, in host single floats in the interpreter's
+//! order of operations ([`image_text`]). A load, a store and the level-zero
+//! sample and gather do the same without either; a store writes the image
 //! as an `RWTexture2D`. The image bound is a view of every level the T#
 //! names, its base level the view's first: a load and the level-zero sample
 //! and gather read that one, and a store is given no image of several.
@@ -150,7 +150,7 @@ pub(crate) fn facts(
         .collect();
     for image in &mut uses {
         let mut of_it = named.iter().filter(|(.., named)| *named == Ok(*image));
-        image.sampled = of_it.any(|(_, access, _)| access.op == ImageOp::Sample);
+        image.sampled = of_it.any(|(_, access, _)| access.op.takes_levels());
     }
     ImageFacts { uses, accesses }
 }
@@ -581,7 +581,7 @@ uint4 image_gathered(Texture2D<float4> image, uint4 corners, uint c)
 // 2^-IMAGE_LOG_BITS, as anaconda_wave::image::log2 works it: by squaring, as
 // a host's own may be off. Of 0 or a denormal that of its exponent field, not
 // LOG_OF_ZERO: a level of detail from either is below 0 with the largest
-// bias added.
+// biases added.
 int image_log2(float value)
 {
     uint bits = asuint(value);
@@ -609,8 +609,8 @@ struct ImageReads
 static const ImageReads IMAGE_ONE = { uint2(0u, 0u), 0.0f, 1u, float2(0.0f, 0.0f) };
 
 // Whether the two filters of the S# at state dword `at` take other texels in
-// an image_sample (`check` of anaconda_wave::image), `filter` what
-// image_filter gives.
+// an image_sample or image_sample_b (`check` of anaconda_wave::image),
+// `filter` what image_filter gives.
 bool image_filters_differ(uint at, uint filter)
 {
     bool differ = image_field(at, XY_MAG_FILTER) != image_field(at, XY_MIN_FILTER);
@@ -625,20 +625,51 @@ uint image_aniso_ratio(uint at)
     return image_field(at, XY_MIN_FILTER) == XY_ANISO_BILINEAR ? ratio : 0u;
 }
 
-// Whether an image_sample through the S# at state dword `at` has levels or
-// taps to choose, of an image of `last` levels after its base level.
+// Whether an image_sample or image_sample_b through the S# at state dword
+// `at` has levels or taps to choose, of an image of `last` levels after its
+// base level.
 bool image_chooses(uint at, uint last)
 {
     return last != 0u || (image_aniso_ratio(at) != 0u && image_field(at, ANISO_OVERRIDE) == 0u);
 }
 
+// The level of detail or bias of single-float bits `bits`, in steps of
+// 2^-IMAGE_LOD_BITS and held to `most` either way
+// (anaconda_wave::image::given_level). False for a NaN.
+bool image_given_level(uint bits, float most, out int level)
+{
+    precise float steps = clamp(asfloat(bits), -most, most) * float(1u << IMAGE_LOD_BITS);
+    level = int(round(steps));
+    return !is_nan(bits);
+}
+
+// Sets the levels of `reads` and the weight of the second to those a sample
+// through the S# at state dword `at` takes at level of detail `lod`, as
+// anaconda_wave::image::Reads::at_level has it, of an image of `last` levels
+// after its base level.
+void image_levels(uint at, int lod, uint last, inout ImageReads reads)
+{
+    uint sign_bit = (LOD_BIAS.z >> 1u) + 1u;
+    lod += int((image_field(at, LOD_BIAS) ^ sign_bit) - sign_bit);
+    lod = max(min(lod, int(image_field(at, MAX_LOD))), int(image_field(at, MIN_LOD)));
+
+    uint one = 1u << IMAGE_LOD_BITS;
+    uint mip = image_field(at, MIP_FILTER);
+    lod = clamp(mip == MIP_POINT ? lod + int(one / 2u) : lod, 0, int(last * one));
+    uint chosen = mip == MIP_POINT || mip == MIP_LINEAR ? uint(lod) : 0u;
+    uint part = mip == MIP_LINEAR ? chosen & (one - 1u) : 0u;
+    uint level = chosen >> IMAGE_LOD_BITS;
+    reads.levels = uint2(level, level + uint(part != 0u));
+    reads.weight = float(part) * asfloat(IMAGE_LOD_STEP);
+}
+
 // What an image_sample reads through the S# at state dword `at`, of an image
 // of `dims` texels and `last` levels after that one, where the coordinates
-// change by along_x and along_y to the next pixel: as
-// anaconda_wave::image::Reads::chosen has it, in its order of operations.
-// False for a footprint that has no finite square, which is not looked at
-// where there is nothing to choose.
-bool image_reads(uint at, float2 along_x, float2 along_y, uint2 dims, uint last, out ImageReads reads)
+// change by along_x and along_y to the next pixel, with `bias` added to its
+// level of detail: as anaconda_wave::image::Reads::chosen has it, in its
+// order of operations. False for a footprint that has no finite square, which
+// is not looked at where there is nothing to choose.
+bool image_reads(uint at, float2 along_x, float2 along_y, uint2 dims, uint last, int bias, out ImageReads reads)
 {
     reads = IMAGE_ONE;
     if (!image_chooses(at, last))
@@ -663,19 +694,7 @@ bool image_reads(uint at, float2 along_x, float2 along_y, uint2 dims, uint last,
     int major_log = image_log2(major);
     int twice = max(major_log - int((2u * most) << IMAGE_LOG_BITS), 2 * image_log2(det) - major_log);
     uint drop = IMAGE_LOG_BITS + 1u - IMAGE_LOD_BITS;
-    int lod = (twice + int(1u << (drop - 1u))) >> drop;
-    uint sign_bit = (LOD_BIAS.z >> 1u) + 1u;
-    lod += int((image_field(at, LOD_BIAS) ^ sign_bit) - sign_bit);
-    lod = max(min(lod, int(image_field(at, MAX_LOD))), int(image_field(at, MIN_LOD)));
-
-    uint one = 1u << IMAGE_LOD_BITS;
-    uint mip = image_field(at, MIP_FILTER);
-    lod = clamp(mip == MIP_POINT ? lod + int(one / 2u) : lod, 0, int(last * one));
-    uint chosen = mip == MIP_POINT || mip == MIP_LINEAR ? uint(lod) : 0u;
-    uint part = mip == MIP_LINEAR ? chosen & (one - 1u) : 0u;
-    uint level = chosen >> IMAGE_LOD_BITS;
-    reads.levels = uint2(level, level + uint(part != 0u));
-    reads.weight = float(part) * asfloat(IMAGE_LOD_STEP);
+    image_levels(at, ((twice + int(1u << (drop - 1u))) >> drop) + bias, last, reads);
     reads.across = x_longer ? along_x : along_y;
     return float_exponent(asuint(squared.x)) != FLOAT_EXPONENT_MAX
         && float_exponent(asuint(squared.y)) != FLOAT_EXPONENT_MAX;

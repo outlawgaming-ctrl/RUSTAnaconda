@@ -86,11 +86,11 @@
 //!   89), which counts the draw or dispatch `Hatch::TextureLoadAssumed`.
 //!   Any of that failing leaves the image not given, logged once a
 //!   description or program with why, and stops only the lanes that reach
-//!   it. A draw whose pixel program reads any image it is given by an
-//!   `image_sample` counts `Hatch::SampleFootprintAssumed`. Reading a mip
-//!   level no made draw or dispatch wrote, or none since the title put the
-//!   texture in unordered access, reads none of the title's texels
-//!   (`Hatch::PlaceholderTexture`).
+//!   it. A draw or dispatch that reads any image it is given by a sample
+//!   that picks its levels (`image_sample`, `_b` or `_l`) counts
+//!   `Hatch::SampleFootprintAssumed`. Reading a mip level no made draw or
+//!   dispatch wrote, or none since the title put the texture in unordered
+//!   access, reads none of the title's texels (`Hatch::PlaceholderTexture`).
 //! - Each draw's launch block and `stops` buffers are pieces of two rings
 //!   mapped for the CPU: the launch ring in an upload heap (a dispatch's
 //!   launch blocks are one piece of a ring of their own), the stop ring
@@ -250,8 +250,8 @@ struct GivenImage {
     key: TextureKey,
     /// The mip levels of it the program is given.
     view: HostView,
-    /// Whether an `image_sample` of the program reads it, which may choose
-    /// any of those levels; every other access uses the first.
+    /// Whether a sample of the program reads it that picks its levels, which
+    /// may be any of those; every other access uses the first.
     sampled: bool,
     /// Its texture, or `None` for a resource nothing on the host wrote: a
     /// null view stands in, whose every channel reads 0, also one the T#
@@ -280,6 +280,12 @@ impl GivenImage {
 /// (`Hatch::TextureLoadAssumed`).
 fn any_loaded<'a>(images: impl IntoIterator<Item = &'a GivenImage>) -> bool {
     images.into_iter().any(|image| image.views.is_some())
+}
+
+/// Whether a sample that picks its levels reads one of `images`
+/// (`Hatch::SampleFootprintAssumed`).
+fn any_sampled<'a>(images: impl IntoIterator<Item = &'a GivenImage>) -> bool {
+    images.into_iter().any(|image| image.sampled)
 }
 
 /// The T# words of `images`, as [`give_images`] takes them.
@@ -866,8 +872,8 @@ impl DrawResolver {
     }
 
     /// The image the T# `words`, read at `at`, names, or why a shader that
-    /// uses it in the legacy state `used` cannot; `by_sample` says whether
-    /// one of its `image_sample`s reads it. The texture last bound,
+    /// uses it in the legacy state `used` cannot; `by_sample` says whether a
+    /// sample that picks its levels reads it. The texture last bound,
     /// cleared, stored to or put in unordered access at the T#'s address
     /// comes first; where there is none or the T# is not one of it, what
     /// the newest texture view the title made there is of. A store makes its
@@ -2834,6 +2840,7 @@ impl Resolve for DrawResolver {
         let (read, images) = images.split_at(reads);
         let placeholder = inner.any_unwritten(read.iter().flatten());
         let loaded = any_loaded(read.iter().flatten());
+        let footprint_assumed = any_sampled(read.iter().flatten());
         let mut stored = Vec::new();
         // As `Inner::drew`: with one not given, the lanes may stop first.
         let all = read.iter().chain(images).all(Option::is_some);
@@ -2927,6 +2934,7 @@ impl Resolve for DrawResolver {
             assumes: MadeDispatch {
                 placeholder,
                 loaded,
+                footprint_assumed,
                 ..facts.assumes
             },
         })
@@ -3519,7 +3527,7 @@ impl DrawResolver {
             interpolation_assumed: facts.interpolates,
             placeholder: placeholder || unwritten,
             loaded: any_loaded(images.iter().flatten().flatten()),
-            footprint_assumed: images[1].iter().flatten().any(|image| image.sampled),
+            footprint_assumed: any_sampled(images.iter().flatten().flatten()),
             fill,
             images: tables,
             slots_passed_over: given.map_or(0, |given| {
@@ -3741,8 +3749,8 @@ pub(super) mod tests {
     /// T# of several mip levels by a view of them all, of the title's
     /// texture from its base level on, of a loaded one from that texture's
     /// first; and a level nothing wrote counts as a placeholder's where the
-    /// program may read it: the base level, and for an `image_sample` every
-    /// one.
+    /// program may read it: the base level, and for a sample that picks its
+    /// levels every one.
     #[test]
     fn a_t_sharp_of_several_levels_is_given_a_view_of_them_all() {
         let gpu = Arc::new(require_gpu!(warp()));

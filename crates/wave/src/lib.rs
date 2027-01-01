@@ -64,7 +64,8 @@
 //! loads `global_load_dword` to `x4` ([`memory`]), the
 //! stores `buffer_store_dword` to `x4` and the 32-bit buffer atomics in a
 //! wave given writable memory ([`store`]), the `image_sample`,
-//! `image_sample_lz`, `image_gather4_lz` and `image_load` of a 2D image the
+//! `image_sample_b`, `image_sample_l`, `image_sample_lz`,
+//! `image_gather4_lz` and `image_load` of a 2D image the
 //! wave is given, its `image_store` in a wave given writable memory, and an
 //! `image_gather4_l` or `_l_o` in a wave given its assumed result
 //! ([`image`]), and SDWA are refused for now. A compute group's waves
@@ -520,9 +521,9 @@ impl Wave64 {
     /// access's [`image::SAMPLER_FORM`], [`image::NOT_GIVEN`],
     /// [`image::TEXTURE_FORM`], [`image::LEVELS`],
     /// [`launch::LOD_FROM_QUAD`], [`store::STORE_SELECT`] and
-    /// [`float::NAN`] of a coordinate), an assumed image gather's
-    /// [`image::SAMPLER_FORM`] and [`image::GATHER_NOT_GIVEN`], and those
-    /// of a wave not launched whole ([`launch`]), which come before any
+    /// [`float::NAN`] of a coordinate, a level or a bias), an assumed image
+    /// gather's [`image::SAMPLER_FORM`] and [`image::GATHER_NOT_GIVEN`], and
+    /// those of a wave not launched whole ([`launch`]), which come before any
     /// other. A call's [`jump::LINK_DESTINATION`] and
     /// [`jump::CALL_LITERAL`] are among those it gives.
     ///

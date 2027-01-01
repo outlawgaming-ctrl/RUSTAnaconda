@@ -8,7 +8,7 @@ use crate::sample::writes_exec;
 use anaconda_rdna::table::Field;
 use anaconda_rdna::{Instruction, Value, Wave};
 use anaconda_wave::access::{Register, Source};
-use anaconda_wave::image::{ImageAccess, ImageOp};
+use anaconda_wave::image::ImageAccess;
 use anaconda_wave::launch::{refusal_with_helpers, stays_in_quad};
 use anaconda_wave::scalar::{exec_op, mask_operation, ExecOp, Saved};
 use anaconda_wave::{base_name, Wave64};
@@ -26,7 +26,7 @@ pub(crate) fn needs_quad(emitter: &Emitter, cases: &BTreeMap<usize, Reached>) ->
         let traced = emitter.images.as_ref().and_then(|i| i.accesses.get(at));
         matches!(traced, Some(Ok(traced)) if traced.coordinates.is_none())
             && ImageAccess::of(inst, base_name(inst.info.name))
-                .is_ok_and(|access| access.op == ImageOp::Sample)
+                .is_ok_and(|access| access.op.derives())
     };
     cases.iter().any(|(at, Reached { case, .. })| {
         let Some(inst) = &case.inst else {

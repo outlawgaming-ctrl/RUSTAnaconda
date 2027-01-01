@@ -84,9 +84,9 @@ pub struct Access {
 }
 
 /// The accesses, in the plain form and with each address in a VGPR of its
-/// own ([v0, v2]). Each reads its T# in s[8:15] and, if any, its S# in
-/// s[16:19].
-pub const ACCESSES: [Access; 9] = [
+/// own (the coordinates in [v0, v2], or a bias in v2 before them in
+/// [v0, v1]). Each reads its T# in s[8:15] and, if any, its S# in s[16:19].
+pub const ACCESSES: [Access; 11] = [
     Access {
         name: "image_load v[4:7], v[0:1] dmask:0xf unorm",
         words: &[0xf000_1f08, 0x0002_0400],
@@ -106,6 +106,14 @@ pub const ACCESSES: [Access; 9] = [
     Access {
         name: "image_sample v[4:7], [v0, v2] dmask:0xf",
         words: &[0xf080_0f0a, 0x0082_0400, 0x0000_0002],
+    },
+    Access {
+        name: "image_sample_b v[4:5], [v2, v0, v1] dmask:0x6",
+        words: &[0xf094_060a, 0x0082_0402, 0x0000_0100],
+    },
+    Access {
+        name: "image_sample_l v[4:7], v[0:2] dmask:0xf",
+        words: &[0xf090_0f08, 0x0082_0400],
     },
     Access {
         name: "image_sample_lz v[4:5], [v0, v2] dmask:0x6",
@@ -129,6 +137,16 @@ impl Access {
     /// Whether it reads an S#.
     pub fn samples(&self) -> bool {
         self.name.contains("sample") || self.name.contains("gather")
+    }
+
+    /// Whether its lanes' footprint chooses its levels and taps.
+    pub fn derives(&self) -> bool {
+        self.name.contains("image_sample ") || self.name.contains("image_sample_b ")
+    }
+
+    /// Whether v2 gives it a level of detail or a bias.
+    fn gives_level(&self) -> bool {
+        self.name.contains("image_sample_l ") || self.name.contains("image_sample_b ")
     }
 
     /// The S#s it is run through; one it does not read for one with none.
@@ -314,19 +332,63 @@ fn infinite(mut world: Wave64) -> Wave64 {
     world
 }
 
+/// `world` with levels and biases in v2 that are far outside an image's, or
+/// halfway between two of the 256 steps a level has.
+fn far_levels(mut world: Wave64) -> Wave64 {
+    const STEP: f32 = 1.0 / 256.0;
+    let levels = [
+        1e30,
+        -1e30,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        1.0 + 0.5 * STEP,
+        1.0 + 1.5 * STEP,
+        -0.5 * STEP,
+        17.0,
+    ];
+    for lane in 0..LANES {
+        // Each level in each place of a quad.
+        let level: f32 = levels[(lane + lane / levels.len()) % levels.len()];
+        world.set_vgpr(2, lane, level.to_bits());
+    }
+    world
+}
+
+/// The name of a [`nan_level`] world.
+const NAN_LEVEL: &str = "a NaN level";
+
+/// `world` with a NaN in lane 63's v2, which the access reads as a level or
+/// a bias.
+fn nan_level(mut world: Wave64) -> Wave64 {
+    world.set_vgpr(2, LANES - 1, f32::NAN.to_bits());
+    world
+}
+
 /// The S#s each access with one is given through a T# of several levels, by
 /// name.
-const LEVEL_SAMPLERS: [(&str, [u32; 4]); 7] = [
+const LEVEL_SAMPLERS: [(&str, [u32; 4]); 8] = [
     ("the level kept", SAMPLERS[0].1),
     // The largest `MAX_LOD` and a linear `MIP_FILTER`.
     ("the footprint's levels", {
         let [clamps, _, filters, last] = SAMPLERS[0].1;
         [clamps, 0xfff << 12, filters | MIP_FILTER_LINEAR << 26, last]
     }),
+    // Those, and a `LOD_BIAS` of half a level.
+    ("half a level up", {
+        let [clamps, _, filters, last] = SAMPLERS[0].1;
+        let filters = filters | MIP_FILTER_LINEAR << 26 | 0x80;
+        [clamps, 0xfff << 12, filters, last]
+    }),
     ("a clamp not run", SAMPLERS[8].1),
-    // `MIN_LOD`, `LOD_BIAS` and `LOD_BIAS_SEC`.
+    // Those, and the `LOD_BIAS` of 32 levels down: a level or a bias a lane
+    // gives is held to a limit first, which this shows.
+    ("a bias", {
+        let [clamps, _, filters, last] = SAMPLERS[0].1;
+        let filters = filters | MIP_FILTER_LINEAR << 26 | 1 << 13;
+        [clamps, 0xfff << 12, filters, last]
+    }),
+    // `MIN_LOD` and `LOD_BIAS_SEC`.
     ("a least level", moving(1, 1)),
-    ("a bias", moving(2, 1 << 13)),
     ("a second bias", moving(2, 1 << 14)),
     // `MIP_FILTER` 3.
     ("a mip filter not run", moving(2, 3 << 26)),
@@ -376,12 +438,19 @@ pub fn level_worlds(access: &Access) -> Vec<(&'static str, &'static str, Wave64)
         };
         let mut none = through(between);
         none.images.clear();
-        [
+        let mut given = vec![
             ("texels", through(texels)),
             ("between texels", through(between)),
             ("no image", none),
-        ]
-        .map(|(name, wave)| (*sampler, name, wave))
+        ];
+        if access.gives_level() {
+            given.push(("levels far out", far_levels(through(between))));
+            given.push((NAN_LEVEL, nan_level(through(between))));
+        }
+        given
+            .into_iter()
+            .map(|(name, wave)| (*sampler, name, wave))
+            .collect::<Vec<_>>()
     };
     samplers.iter().flat_map(of).collect()
 }
@@ -513,6 +582,15 @@ fn runs() -> Vec<(Vec<u32>, String, Wave64)> {
             world,
         ));
     }
+    let (_, clamped) = SAMPLERS[1];
+    for access in ACCESSES.iter().filter(|access| access.gives_level()) {
+        let (_, world) = worlds(clamped).swap_remove(3);
+        runs.push((
+            access.program(),
+            format!("{}, {NAN_LEVEL} of one level", access.name),
+            nan_level(world),
+        ));
+    }
     let several = several_worlds().into_iter();
     runs.extend(several.map(|(name, world)| (SEVERAL.to_vec(), name.to_string(), world)));
     runs
@@ -533,8 +611,8 @@ fn samples_by_quad(program: &[u32], world: &Wave64) -> bool {
 
 /// Checks each of [`runs`] in waves of size `wave`, and on some of its
 /// world's lanes each alone in a wave with no writable memory, as a pixel's
-/// or vertex's is, and, for a sample that asks for a footprint, on some of
-/// its quads: `run` runs the lowered shader on the states of some waves with
+/// or vertex's is, and, for a sample that asks for a footprint or is given a
+/// NaN level, on some of its quads: `run` runs the lowered shader on the states of some waves with
 /// the memory, the launch block and the images of [`named`], and gives the
 /// states back and the texels of each image stored to.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -595,7 +673,7 @@ pub fn check_images(
         let mut lanes = ALONE.map(|lane| world.alone(lane));
         lanes.iter_mut().for_each(|wave| wave.writable = false);
         compare(&lower_lane_with(&program, STEP_LIMIT, lane), &lanes);
-        if samples_by_quad(&program, &world) {
+        if samples_by_quad(&program, &world) || name.contains(NAN_LEVEL) {
             let launch = LaneLaunch {
                 wave,
                 ..QUADS_LAUNCH
@@ -761,26 +839,26 @@ fn an_access_of_several_levels_reads_the_base_level_or_stops() {
                 Err(other) => panic!("{at}: {other}"),
             };
             let ended = waves_of(&world, size).into_iter().try_for_each(run);
+            let not_run = match access.derives() || access.gives_level() {
+                true => ["a second bias", "a mip filter not run"].as_slice(),
+                false => &[
+                    "half a level up",
+                    "a least level",
+                    "a bias",
+                    "a second bias",
+                ],
+            };
             let want = if access.name.contains("without unorm") {
                 Err(FORM)
             } else if sampler == "a clamp not run" {
                 Err(SAMPLER_FORM)
             } else if name == "no image" {
                 Err(NOT_GIVEN)
-            } else if access.name.contains("image_sample ") {
-                match sampler {
-                    "a second bias" | "a mip filter not run" => Err(SAMPLER_FORM),
-                    _ => Err(LOD_FROM_QUAD),
-                }
-            } else if ![
-                "the level kept",
-                "the footprint's levels",
-                "a mip filter not run",
-            ]
-            .contains(&sampler)
-            {
+            } else if not_run.contains(&sampler) {
                 Err(SAMPLER_FORM)
-            } else if access.samples() && name == "texels" {
+            } else if access.derives() {
+                Err(LOD_FROM_QUAD)
+            } else if access.samples() && name == "texels" || name == NAN_LEVEL {
                 // The integer -1 is a NaN as a float.
                 Err(NAN)
             } else {
@@ -796,30 +874,32 @@ fn the_samples_checked_in_a_quad_are_those_that_ask_for_its_footprint() {
     let runs = runs().into_iter();
     let by_quad = runs.filter(|(program, _, world)| samples_by_quad(program, world));
     let names: Vec<String> = by_quad.map(|(_, name, _)| name).collect();
+    let derives: Vec<_> = ACCESSES.iter().filter(|access| access.derives()).collect();
+    assert_eq!(derives.len(), 2);
     for name in &names {
-        assert!(name.starts_with("image_sample v[4:7], "), "{name}");
+        let of = |sample: &&Access| name.starts_with(sample.name);
+        assert!(derives.iter().any(of), "{name}");
     }
-    for through in [
-        "anisotropic, between texels",
-        "anisotropic, some lanes between",
-    ] {
-        assert!(
-            names.iter().any(|name| name.ends_with(through)),
-            "{names:#?}"
-        );
+    for sample in derives {
+        for through in [
+            "anisotropic, between texels",
+            "anisotropic, some lanes between",
+        ] {
+            let of = |name: &String| name.starts_with(sample.name) && name.ends_with(through);
+            assert!(names.iter().any(of), "{names:#?}");
+        }
+        // The levels are those the footprint asks for, where the S# lets them
+        // be.
+        let sampled = |through: &str| {
+            let worlds = level_worlds(sample).into_iter();
+            let mut of = worlds.filter(|(s, name, _)| (*s, *name) == (through, "between texels"));
+            let (.., world) = of.next().expect(through);
+            assert!(samples_by_quad(&sample.program(), &world), "{through}");
+            quad::of(&world).map(|mut quad| {
+                interpreted(&mut quad, &sample.program(), None).unwrap();
+                quad.vgpr(4, 0)
+            })
+        };
+        assert_ne!(sampled("the level kept"), sampled("the footprint's levels"));
     }
-    // The levels are those the footprint asks for, where the S# lets them be.
-    let sample = ACCESSES.iter().find(|a| a.name.contains("image_sample "));
-    let sample = sample.expect("an image_sample");
-    let sampled = |through: &str| {
-        let worlds = level_worlds(sample).into_iter();
-        let mut of = worlds.filter(|(s, name, _)| (*s, *name) == (through, "between texels"));
-        let (.., world) = of.next().expect(through);
-        assert!(samples_by_quad(&sample.program(), &world), "{through}");
-        quad::of(&world).map(|mut quad| {
-            interpreted(&mut quad, &sample.program(), None).unwrap();
-            quad.vgpr(4, 0)
-        })
-    };
-    assert_ne!(sampled("the level kept"), sampled("the footprint's levels"));
 }

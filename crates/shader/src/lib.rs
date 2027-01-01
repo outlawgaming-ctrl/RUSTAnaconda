@@ -1218,7 +1218,7 @@ impl Lowered {
     ///
     /// - a `ds_swizzle_b32` or DPP move inside each quad
     ///   (`anaconda_wave::launch::stays_in_quad`),
-    /// - an `image_sample` whose coordinates are not straight from an
+    /// - an `image_sample` or `_b` whose coordinates are not straight from an
     ///   interpolation, so that its footprint is not known, or
     /// - an instruction that a helper lane stops
     ///   (`anaconda_wave::launch::refusal_with_helpers`) while one may be

@@ -398,6 +398,8 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   §7.18.10 and §7.18.11, and the 0.5 ULP of an addition and a
   multiplication against the 1 ULP of a reciprocal and a root (§3.1.3.1,
   §3.1.3.2), and the error a logarithm may have (§22.10.8).
+  For a bias and a level a program gives (step 98): `sample_b` (§22.4.16),
+  with the range of its bias, and `sample_l` (§22.4.18).
 - Use, for a pixel program run with its whole quad (`crates/shader/src`,
   docs/shader-draw-form.md §11.7): the input coverage is 0 on a pixel that
   runs only for its neighbours (§16.3.2), and the fine derivatives are the
@@ -600,7 +602,9 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   level, and the S#'s least level counts from it. For the level and the taps
   of an `image_sample` (step 90), the S#'s table again: what its limits, its
   biases, its mip filter, its anisotropy ratio and the bit that takes the
-  anisotropy off for one level do.
+  anisotropy off for one level do. For `IMAGE_SAMPLE_B` and `IMAGE_SAMPLE_L`
+  (step 98): sections 8.2.4 and 8.2.5 (where the address VGPRs hold the bias
+  and the level) and their opcode entries.
 - Use, for waves of 32 lanes (`Wave64::wave`; docs/shader-draw-form.md
   §12.4 step 88): sections 2.1, 3.3, 3.9 and 6.2.3 (a program is compiled
   for one wave size; in a wave of 32 lanes the upper halves of EXEC and VCC

@@ -17,6 +17,17 @@ const SAMPLE_XZ: Line = (
     &[0xf0800508, 0x00820400],
 );
 
+/// The level in v2.
+const SAMPLE_L: Line = (
+    "image_sample_l v[4:7], v[0:2], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D",
+    &[0xf0900f08, 0x00820400],
+);
+/// The bias in v2 as well, where a wave's own coordinates stay in v0 and v1.
+const SAMPLE_B: Line = (
+    "image_sample_b v[4:7], [v2, v0, v1], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D",
+    &[0xf0940f0a, 0x00820402, 0x00000100],
+);
+
 /// The SGPRs the lines name: T# at s8, S# at s16.
 const T_SGPR: usize = 8;
 const S_SGPR: usize = 16;
@@ -583,7 +594,7 @@ fn a_nan_coordinate_of_an_active_lane_is_refused() {
 
 #[test]
 fn image_forms_not_run_are_refused_whatever_the_wave_holds() {
-    let forms: [Line; 27] = [
+    let forms: [Line; 28] = [
         // Two addresses, as a 2D sample has.
         (
             "image_sample v4, v[0:1], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_1D_ARRAY",
@@ -635,8 +646,13 @@ fn image_forms_not_run_are_refused_whatever_the_wave_holds() {
             &[0xf0800f08, 0x80820400],
         ),
         (
-            "image_sample_l v[4:7], v[0:2], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D",
-            &[0xf0900f08, 0x00820400],
+            "image_sample_d v[4:7], v[0:5], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D",
+            &[0xf0880f08, 0x00820400],
+        ),
+        // Three addresses, as a 2D sample of two and a level has.
+        (
+            "image_sample_l v[4:7], v[0:2], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_1D_ARRAY",
+            &[0xf0900f20, 0x00820400],
         ),
         // llvm-mc refuses an empty dmask; these words only disassemble, and
         // print with no dmask.

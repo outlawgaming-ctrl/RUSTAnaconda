@@ -636,12 +636,11 @@ fn every_image_access_lowers_and_its_worlds_end_and_stop() {
                 // An S# not run stops every wave with a lane, as does an
                 // anisotropic one in a sample with no quads.
                 let gathers = access.name.contains("gather");
-                let sample = access.name.contains("image_sample ");
                 let filters =
                     sampler.contains("one filter") || sampler.contains("a filter not run");
                 if access.samples() && !filters && sampler.contains("not run")
                     || access.samples() && !gathers && filters
-                    || sample && sampler.contains("anisotropic")
+                    || access.derives() && sampler.contains("anisotropic")
                 {
                     all.retain(|name| *name != "no lane");
                     assert_eq!(refused, all, "{at}");

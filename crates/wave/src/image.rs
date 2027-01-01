@@ -1,7 +1,8 @@
-//! Image accesses: `image_sample`, `image_sample_lz`, `image_gather4_lz`,
-//! `image_load` and `image_store` of a 2D image (the image sample plan's
-//! PR 2 and its second amendment; docs/shader-draw-form.md §12.4 step 84),
-//! their address VGPRs in a run or each named (NSA).
+//! Image accesses: `image_sample`, `image_sample_b`, `image_sample_l`,
+//! `image_sample_lz`, `image_gather4_lz`, `image_load` and `image_store` of
+//! a 2D image (the image sample plan's PR 2 and its second amendment;
+//! docs/shader-draw-form.md §12.4 steps 84 and 98), their address VGPRs in
+//! a run or each named (NSA).
 //!
 //! An image sample names an eight-dword image descriptor (T#) and a
 //! four-dword sampler (S#) in SGPRs. Their fields, by the register layout
@@ -33,8 +34,8 @@
 //! or neither anisotropic. D3D leaves a host room in all of this and the
 //! console's own rules are not established: how it rounds a level, how many
 //! taps it takes and where, and what the S#'s `PERF_MIP` and
-//! `MIP_POINT_PRECLAMP` change, which are not looked at. So a draw given an
-//! image an `image_sample` reads is counted
+//! `MIP_POINT_PRECLAMP` change, which are not looked at. So a draw or
+//! dispatch given an image an `image_sample` reads is counted
 //! (`Hatch::SampleFootprintAssumed`).
 //!
 //! The footprint comes from the quad's lanes where the wave holds them all
@@ -74,6 +75,15 @@
 //! `image_sample_lz` samples at level of detail 0. An anisotropic S# then
 //! takes one tap, as one at a given level does (the D3D11.3 spec's
 //! §7.18.11), so no footprint is looked at.
+//!
+//! `image_sample_l` samples at the level of detail its third address VGPR
+//! gives, one tap too, and `image_sample_b` as `image_sample` with the bias
+//! its first one gives added to the level (the RDNA 2 ISA guide's §8.2.4 and
+//! §8.2.5 place them). The S#'s own bias and limits hold for both, and its
+//! mip filter picks the levels ([`Reads::at_level`]). Of an image of one
+//! level neither is looked at. A level or a bias is rounded to the steps a
+//! level has ([`given_level`]), which is not established either, so both
+//! count as an `image_sample` does.
 //!
 //! `image_gather4_lz` gives one channel, the one its dmask names after the
 //! T#'s selects, of the four texels [`bilinear_taps`] names, unblended: to
@@ -116,7 +126,7 @@ use std::collections::BTreeSet;
 /// a sampler or normalized ones without, a 128-bit resource, a cache
 /// modifier, or operands of another shape.
 pub const FORM: Refusal = Refusal::Unestablished(
-    "an image instruction other than a sample, level-zero sample or gather, load or store of a 2D image with 32-bit addresses and data",
+    "an image instruction other than a sample, biased or given-level sample, level-zero sample or gather, load or store of a 2D image with 32-bit addresses and data",
 );
 /// What it gives a sample through a T# that is not a 2D image of a known
 /// format, whose channel selects name a reserved select, or whose last
@@ -129,8 +139,9 @@ pub const TEXTURE_FORM: Refusal = Refusal::Unestablished(
 /// coordinates, a depth compare, a min or max reduction, truncated
 /// coordinates, degamma, an anisotropy threshold or bias, another clamp
 /// or another filter; and a level-zero read of several levels through one
-/// that moves the level ([`LEVEL_MOVED`]), or an `image_sample` of several
-/// through one with a second bias or an unnamed mip filter.
+/// that moves the level ([`LEVEL_MOVED`]), or a sample that picks among
+/// several ([`ImageOp::takes_levels`]) through one with a second bias or an
+/// unnamed mip filter.
 pub const SAMPLER_FORM: Refusal = Refusal::Unestablished(
     "a sampler other than point or bilinear filtering with wrap or clamp-to-last-texel addressing, or one whose choice among several levels is not run",
 );
@@ -169,6 +180,10 @@ pub enum ImageOp {
     /// `image_sample`: filters at the level of detail its lanes' footprint
     /// asks for.
     Sample,
+    /// `image_sample_b`: the same, with a bias added to that level.
+    SampleBias,
+    /// `image_sample_l`: filters at the level of detail each lane gives.
+    SampleLevel,
     /// `image_sample_lz`: filters at level 0.
     SampleZero,
     /// `image_gather4_lz`: one channel of the four texels round the
@@ -185,11 +200,24 @@ impl ImageOp {
     pub fn samples(self) -> bool {
         !matches!(self, ImageOp::Load | ImageOp::Store)
     }
+
+    /// Whether its lanes' footprint chooses its level of detail and taps.
+    pub fn derives(self) -> bool {
+        matches!(self, ImageOp::Sample | ImageOp::SampleBias)
+    }
+
+    /// Whether it picks among the levels of an image of several, which the
+    /// others read the base level of.
+    pub fn takes_levels(self) -> bool {
+        self.derives() || self == ImageOp::SampleLevel
+    }
 }
 
 /// The accesses run.
-const OPS: [(&str, ImageOp); 5] = [
+const OPS: [(&str, ImageOp); 7] = [
     ("image_sample", ImageOp::Sample),
+    ("image_sample_b", ImageOp::SampleBias),
+    ("image_sample_l", ImageOp::SampleLevel),
     ("image_sample_lz", ImageOp::SampleZero),
     ("image_gather4_lz", ImageOp::GatherZero),
     ("image_load", ImageOp::Load),
@@ -381,9 +409,9 @@ pub struct Image {
     /// Its rows.
     pub height: u32,
     /// The texels, row by row: x, y, z and w channels. The base level's,
-    /// then those of each level after it that the T# names, which only an
-    /// `image_sample` needs. Shared, so a wave cloned per lane does not copy
-    /// them.
+    /// then those of each level after it that the T# names, which only a
+    /// sample that picks among them needs ([`ImageOp::takes_levels`]).
+    /// Shared, so a wave cloned per lane does not copy them.
     pub texels: std::sync::Arc<[[u32; CHANNELS]]>,
 }
 
@@ -633,7 +661,7 @@ impl Sampler {
     }
 
     /// The filter `op` through this S# runs on a level, or why it is not
-    /// run: [`SAMPLER_FORM`], or for an `image_sample`
+    /// run: [`SAMPLER_FORM`], or for one whose footprint chooses
     /// [`launch::LOD_FROM_QUAD`] for a magnification filter that takes other
     /// texels than the minification one. A gather takes a bilinear sample's texels
     /// whatever the filters. How many taps and which levels an
@@ -663,9 +691,10 @@ impl Sampler {
         let min = Filter::of(self.min_filter).ok_or(SAMPLER_FORM)?;
         let taps_differ = self.max_aniso_ratio != 0 && self.mag_filter != self.min_filter;
         match op {
-            ImageOp::Sample if mag != min || taps_differ => Err(launch::LOD_FROM_QUAD),
+            _ if op.derives() && (mag != min || taps_differ) => Err(launch::LOD_FROM_QUAD),
             _ if mag == min => Ok(mag),
-            // Which of the two level 0 itself takes is not established.
+            // Which of the two a given level or level 0 takes is not
+            // established.
             _ => Err(SAMPLER_FORM),
         }
     }
@@ -682,13 +711,14 @@ impl Sampler {
     }
 
     /// Whether `op` runs through this S# and a T# of several levels: a
-    /// level-zero read when nothing moves level 0 ([`LEVEL_MOVED`]), an
-    /// `image_sample` with a mip filter named here and no second bias, which
-    /// the RDNA 2 ISA guide has a field of the T# scale.
+    /// level-zero read when nothing moves level 0 ([`LEVEL_MOVED`]), a
+    /// sample that picks among them with a mip filter named here and no
+    /// second bias, which the RDNA 2 ISA guide has a field of the T# scale.
     fn levels_run(&self, op: ImageOp) -> bool {
-        match op {
-            ImageOp::Sample => self.lod_bias_sec == 0 && self.mip_filter <= MIP_FILTER_LINEAR,
-            _ => !self.level_moved,
+        if op.takes_levels() {
+            self.lod_bias_sec == 0 && self.mip_filter <= MIP_FILTER_LINEAR
+        } else {
+            !self.level_moved
         }
     }
 }
@@ -714,6 +744,25 @@ pub const RECIPROCALS: [f32; MOST_TAPS + 2] = {
     }
     of
 };
+
+/// The largest level of detail a lane gives, either way: past it no bias of
+/// an S# (at most 32) brings it back between an S#'s limits (0 to 16).
+pub const MOST_LEVEL: f32 = 64.0;
+/// The largest bias a lane gives, either way: about the end of D3D's range
+/// (-16.0 to 15.99, the D3D11.3 spec's §22.4.16), past which it defines no
+/// result.
+pub const MOST_BIAS: f32 = 16.0;
+
+/// Level of detail or bias `bits`, a single float a lane gives, in steps of
+/// `2^-`[`LOD_BITS`]: held to `most` either way, then rounded to the nearest,
+/// to the even one from a tie. A NaN is [`float::NAN`].
+fn given_level(bits: u32, most: f32) -> Result<i32, Refusal> {
+    if float::is_nan(bits) {
+        return Err(float::NAN);
+    }
+    let steps = f32::from_bits(bits).clamp(-most, most) * (1 << LOD_BITS) as f32;
+    Ok(steps.round_ties_even() as i32)
+}
 
 /// The base-2 logarithm of `value`, finite and not negative, in steps of
 /// `2^-`[`LOG_BITS`], rounded down, or one step off for the few values
@@ -772,8 +821,8 @@ impl Reads {
 
     /// What an `image_sample` through `sampler` reads, for `footprint`, of
     /// an image whose base level is `size` texels and whose last level comes
-    /// `last` after it; `None` for a footprint with a NaN or too long to
-    /// square.
+    /// `last` after it, with `bias` added to its level of detail; `None` for
+    /// a footprint with a NaN or too long to square.
     ///
     /// The level of detail and the anisotropic ratio are the D3D11.3
     /// functional spec's (§7.18.11), worked so that every host gives the
@@ -787,16 +836,14 @@ impl Reads {
     /// length is under a texel the spec takes the major one for the ratio.
     /// The taps are the ratio rounded up, [`RATIO_ALLOWANCE`] allowed for.
     /// The spec lets a host leave out its turning of the two derivatives
-    /// into the ellipse's axes, as is done here.
-    ///
-    /// The level is biased, clamped to the S#'s limits, and then picks the
-    /// base level alone, the nearest level or the two nearest, by the mip
-    /// filter (§7.18.10).
+    /// into the ellipse's axes, as is done here. The level then picks its
+    /// levels as a given one does ([`Reads::at_level`]).
     pub fn chosen(
         sampler: &Sampler,
         footprint: Footprint,
         size: (u32, u32),
         last: u32,
+        bias: i32,
     ) -> Option<Reads> {
         let [along_x, along_y] = footprint.map(|[u, v]| {
             let scaled = |d: f32, texels: u32| ftz(ftz(d) * texels as f32);
@@ -823,6 +870,20 @@ impl Reads {
         let twice = (major - (2 * most as i32) * (1 << LOG_BITS)).max(2 * det - major);
         let drop = LOG_BITS + 1 - LOD_BITS;
         let lod = (twice + (1 << (drop - 1))) >> drop;
+        Some(Reads {
+            taps,
+            line: if x > y { footprint[0] } else { footprint[1] },
+            ..Reads::at_level(sampler, lod + bias, last)
+        })
+    }
+
+    /// One tap of the levels a sample through `sampler` reads at level of
+    /// detail `lod`, in steps of `2^-`[`LOD_BITS`], of an image whose last
+    /// level comes `last` after its base level. The level is biased, clamped
+    /// to the S#'s limits, and then picks the base level alone, the nearest
+    /// level or the two nearest, by the mip filter (the D3D11.3 spec's
+    /// §7.18.10).
+    fn at_level(sampler: &Sampler, lod: i32, last: u32) -> Reads {
         let lod = (lod + sampler.lod_bias).min(sampler.max_lod);
         // Never below the base level, as MIN_LOD has no sign.
         let one = 1 << LOD_BITS;
@@ -832,12 +893,11 @@ impl Reads {
             MIP_FILTER_LINEAR => (lod / one, lod % one),
             _ => (0, 0),
         };
-        Some(Reads {
+        Reads {
             levels: [level, level + i32::from(part != 0)].map(|level| level as u32),
             weight: part as f32 / one as f32,
-            taps,
-            line: if x > y { footprint[0] } else { footprint[1] },
-        })
+            ..Reads::ONE
+        }
     }
 }
 
@@ -1198,9 +1258,9 @@ pub struct ImageUse {
     pub site: ImageSite,
     /// Whether the program stores to it, never reads it.
     pub stored: bool,
-    /// Whether an `image_sample` reads it, whose footprint chooses among all
-    /// its levels ([`Reads::chosen`]); the other accesses read the base
-    /// level alone.
+    /// Whether a sample reads it that picks among all its levels
+    /// ([`ImageOp::takes_levels`]); the other accesses read the base level
+    /// alone.
     pub sampled: bool,
 }
 
@@ -1217,6 +1277,9 @@ pub struct ImageAccess {
     pub dmask: u8,
     /// The VGPRs holding u and v, or the texel's x and y.
     pub address: [u8; ADDRESSES_2D],
+    /// The VGPR holding the level of detail of an `image_sample_l`, or the
+    /// bias of an `image_sample_b`.
+    pub level: Option<u8>,
     /// The T#'s first SGPR.
     pub texture: usize,
     /// The S#'s first SGPR, for an access that samples.
@@ -1231,8 +1294,9 @@ impl ImageAccess {
     ///
     /// An empty dmask, 16-bit addresses and a status dword each decode to
     /// operands of another shape than one data VGPR per channel and two
-    /// address VGPRs, so the operand checks refuse them; 16-bit data with
-    /// one channel does not, so it is refused by its flag.
+    /// address VGPRs (three with a level or bias), so the operand checks
+    /// refuse them; 16-bit data with one channel does not, so it is refused
+    /// by its flag.
     pub fn of(inst: &Instruction, name: &str) -> Result<ImageAccess, Refusal> {
         let (_, op) = *OPS.iter().find(|(run, _)| *run == name).ok_or(FORM)?;
         let m = plain_2d(inst, !op.samples())?;
@@ -1249,11 +1313,24 @@ impl ImageAccess {
             ImageOp::GatherZero => return Err(FORM),
             _ => channels,
         };
+        // The bias comes before the coordinates, a level after them.
+        let (address, level) = match op {
+            ImageOp::SampleBias => {
+                let [bias, u, v] = addresses(address)?;
+                ([u, v], Some(bias))
+            }
+            ImageOp::SampleLevel => {
+                let [u, v, level] = addresses(address)?;
+                ([u, v], Some(level))
+            }
+            _ => (addresses(address)?, None),
+        };
         Ok(ImageAccess {
             op,
             vdata: vgprs(data, data_vgprs)?,
             dmask: m.dmask,
-            address: address_2d(address)?,
+            address,
+            level,
             texture: sgprs(texture, TEXTURE_SGPRS)?,
             sampler,
         })
@@ -1282,15 +1359,15 @@ fn plain_2d(inst: &Instruction, unorm: bool) -> Result<anaconda_rdna::Image, Ref
     Ok(m)
 }
 
-/// The two VGPRs address operand `op` names, in a run or one by one
-/// (NSA), else [`FORM`].
-fn address_2d(op: &Operand) -> Result<[u8; ADDRESSES_2D], Refusal> {
+/// The `N` VGPRs address operand `op` names, in a run or one by one (NSA),
+/// else [`FORM`].
+fn addresses<const N: usize>(op: &Operand) -> Result<[u8; N], Refusal> {
     match &op.value {
         Value::VgprList(regs) => regs.as_slice().try_into().map_err(|_| FORM),
         _ => {
             // The decoder refuses a run past v255.
-            let first = vgprs(op, ADDRESSES_2D as u8)?;
-            Ok([first, first + 1])
+            let first = vgprs(op, N as u8)?;
+            Ok(std::array::from_fn(|i| first + i as u8))
         }
     }
 }
@@ -1401,7 +1478,7 @@ impl Wave64 {
         let size = (image.width, image.height);
         let last = texture.last_level - texture.base_level;
         let held = image.texels.len() as u64;
-        let base_alone = access.op != ImageOp::Sample && held == image.texels_of(1);
+        let base_alone = !access.op.takes_levels() && held == image.texels_of(1);
         if size != texture.level_size() || !(base_alone || held == image.texels_of(last + 1)) {
             return Err(NOT_GIVEN);
         }
@@ -1423,10 +1500,21 @@ impl Wave64 {
                         Some((sampler, filter)) => {
                             let chooses =
                                 several || sampler.aniso_ratio() != 0 && !sampler.aniso_override;
-                            let reads = if access.op == ImageOp::Sample && chooses {
-                                self.footprint(lane, access.address)
-                                    .and_then(|by| Reads::chosen(&sampler, by, size, last))
-                                    .ok_or(launch::LOD_FROM_QUAD)?
+                            let given = |most| match access.level {
+                                Some(reg) => given_level(self.vgpr(reg, lane), most),
+                                None => Ok(0),
+                            };
+                            let reads = if access.op.derives() && chooses {
+                                let bias = given(MOST_BIAS);
+                                let by = self.footprint(lane, access.address);
+                                let chosen = by.and_then(|by| {
+                                    Reads::chosen(&sampler, by, size, last, bias.unwrap_or(0))
+                                });
+                                let chosen = chosen.ok_or(launch::LOD_FROM_QUAD)?;
+                                bias?;
+                                chosen
+                            } else if access.op == ImageOp::SampleLevel && several {
+                                Reads::at_level(&sampler, given(MOST_LEVEL)?, last)
                             } else {
                                 Reads::ONE
                             };
