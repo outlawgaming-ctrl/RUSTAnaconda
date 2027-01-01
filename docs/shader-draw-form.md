@@ -1178,7 +1178,8 @@ method is proven.
   (`Resolve::ran`, `Hatch::ShaderStopped`). D3D12 checks nothing a resolver promises
   (formats, the root signature's layout, resource states, lifetimes); the
   gate (the mark below) is built.
-- One execute makes one host list. Every made draw sets all the state it
+- One execute makes one host list, or several where a wait or the bound on
+  one cuts it (§12.4 steps 82 and 111). Every made draw sets all the state it
   uses (root signature, pipeline, the four root arguments, targets,
   viewports, scissors, blend factor, topology), so nothing is left from an
   earlier draw or list; the stencil reference stays at the list's reset
@@ -3381,8 +3382,9 @@ compute, and drawn from what the waves exported.
      holds the replay). A wait of `SLOW_GPU_WAIT` (50 ms) or more logs
      what its execute made (`Executed::slow_wait_line`: draws,
      dispatches, mesh draws, probed textures and list splits), for the
-     first `SLOW_GPU_WAITS_LOGGED` (32) of a run. The indirect flushes'
-     waits and the capture's read-back are not in the count.
+     first `SLOW_GPU_WAITS_LOGGED` (32) of a run and, since step 111, for
+     the longest yet past them. The indirect flushes' waits and the
+     capture's read-back are not in the count.
    - The end-of-execute wait moves to the next user of the replayer
      (`Replayer::settle`): the next execute, a heap's close (`idle`), the
      frame's read-back and the replayer's drop. The execute's pipelines,
@@ -8254,10 +8256,10 @@ compute, and drawn from what the waves exported.
       (`COMPUTE_GROUPS_MAX`, proposed), and a host list holds at most as
       many: a dispatch that would pass it starts a new list
       (`Recorder::split_before_passes`; a mesh draw's passes count too
-      since step 86), one more submission and wait, in
-      the count of split lists and, with the waits before an indirect
-      count, in the GPU waits `inside an execute`, which no wait counted
-      before. Before, no execute could hold more. Without
+      since step 86, and every draw as at least 64 since step 111), one more
+      submission and wait, in the count of split lists and, with the waits
+      before an indirect count, in the GPU waits `inside an execute`, which
+      no wait counted before. Before, no execute could hold more. Without
       the bound an indirect count of garbage could ask for any number of
       passes, and a list that the GPU works on past the driver's time limit
       can lose the device, which ends replay for the run. The largest dispatch
@@ -8647,7 +8649,7 @@ compute, and drawn from what the waves exported.
     next to nothing; now they run whole programs, as many waves a pass as a
     compute pass of groups of one wave. So a mesh draw's passes count towards
     the 1,024 a host list holds (step 82), and a mesh draw that would pass it
-    starts a new list.
+    starts a new list. Since step 111 it counts as at least 64.
 
     The refusal lines of dispatches say "regions its waves are given" where
     they said "regions a dispatch is given", as both use them.
@@ -8678,7 +8680,8 @@ compute, and drawn from what the waves exported.
     the regions tried in the other order); and a list that holds 1,024 passes
     of dispatches and a mesh draw in either order, and is split at one more
     (seen failing with the draw's passes not counted, and with no split
-    before the draw). On that stack the assembly entry of a mesh test whose
+    before the draw; since step 111 a list with that draw holds 960 of
+    dispatches). On that stack the assembly entry of a mesh test whose
     pixel entry reads no image did not read its waves, before this step as
     after it, so the two resolver tests that compare drawn triangles failed
     there. With that comparison and the stop count left out they passed: a mesh
@@ -9376,8 +9379,9 @@ compute, and drawn from what the waves exported.
       for the run. Step 86 counts a mesh draw's compute passes towards the
       1,024 a list holds; nothing counts the pixels of a mesh draw or of a
       plain one. How many a draw covers is not known before it runs, so no
-      count is made up here. The stops at a row of kind 5, above, may hide
-      this until they are gone.
+      count is made up here. Since step 111 a list holds at most 16 draws,
+      which bounds how many it has to finish, not their pixels. The stops at a
+      row of kind 5, above, may hide this until they are gone.
 
     The time it takes to give a draw its list, or refuse it there, is counted
     in the `[measure] replay:` line: `draw regions N totalling T ms, longest
@@ -10300,3 +10304,73 @@ compute, and drawn from what the waves exported.
      `image_get_resinfo` may be left in the `survey:` lines but in the forms
      above; the programs that held them, and what they stop at next; and
      `Hatch::PlaceholderTexture`, which may rise as levels are now asked for.
+
+111. Built, a bound on the draws of one host list. The system resets a graphics
+     card that works on one list for more than about 2 s, and the device and
+     every replay after it are lost. Step 82 bounds a list's compute passes at
+     1,024; a plain draw counted as nothing and a mesh draw as its own few, so
+     nothing bounded a row of draws with no dispatch between them. In run 334
+     the longest wait for a list was 139 ms and 32 loading lists of 11 or 12
+     draws at 3840 by 2160 took 87 to 121 ms, with pixels that stopped early.
+     The scene asks for some 780 draws in one execute, and no run has timed
+     its pixel programs run to their end.
+
+     **The rule.** A draw counts as at least 64 passes of the 1,024
+     (`DRAW_PASSES`, `draw_passes`), so a list holds at most 16 draws; a mesh
+     draw of more passes counts its own. It is 1,024 over `HANG_PIECES_LOGGED`,
+     so the lines of a list that is lost name every draw it held when it held
+     draws alone. 16 is proposed, not measured: it stays under 2 s while the
+     draws of a list take under 125 ms each on average.
+     `Recorder::split_before_passes` submits a full list and waits for it,
+     once nothing but the host can refuse the draw and before its index
+     buffer, its memory or anything else is noted for a list; a refused draw
+     counts nothing. A draw or dispatch is never cut, and lists run in order,
+     so no pixel changes. A dispatch counts as before. No switch and no new
+     hatch: nothing is skipped or approximated.
+
+     **What the slowest list ran is logged.** In run 334 the 32 slow waits a
+     run logs were all used up before the scene. A later one is now logged too
+     when it is the longest yet (`GpuWaits::add`), in steps of 50 ms, so waits
+     that grow little by little add some 40 lines up to those 2 s and not one
+     each. A logged wait of 250 ms or more, which the hang watch calls slow,
+     is followed by at most 16 lines that name the draws and dispatches of its
+     list, as a lost list's do. They start with "before that wait": "ran" and
+     "not shown to have run" say what was known then, so the second are the
+     list's. After a split the draw or dispatch the next list is for stands
+     last among those made, and the line says so.
+
+     **Limits.** One draw over 2 s by itself still loses the device, and so do
+     16 draws of more than 125 ms each. A list may still hold 1,024 passes of
+     dispatches, whose time no log has. The wait for an execute's last list
+     starts when the title comes back, so it can be shorter than the list ran
+     and leave it unnamed; the hang watch's own line is timed from the submit.
+     A full list costs one more submission and wait: some 160 a frame of the
+     scene if all its 2,580 draws are made. By the totals of runs 329, 330 and
+     334 a wait for a scene list took 0.6 to 0.8 ms with the list's own work in
+     it. What a split costs by itself is not measured.
+
+     **Proof:** unit tests without the game: 16 draws fit a list and a 17th
+     does not; a mesh draw counts its own passes and no less than a plain one,
+     and the largest still runs alone; a late wait is logged when it is the
+     longest yet and not otherwise, 36 times while they grow from 300 ms to
+     2.1 s by 1 ms each. Under Wine, over vkd3d-proton on a software Vulkan
+     adapter: 16 plain draws go in one list and 17 in two, with refused draws
+     before and after them that count nothing; the 17 blended draws, on each
+     other and each with a factor of its own, leave the pixels 17 executes of
+     one leave; the draw that starts a list is noted as reading its index
+     buffer there, so a dispatch that writes it starts a third; a mesh draw
+     with 960 dispatches goes in one list and with 961 in two, in either
+     order; an indirect mesh draw whose wait submits a full list starts one
+     and splits none; and a wait of 250 ms asks for its list's lines, one
+     under it does not. Each rule was seen failing when taken out. No list of
+     a test is slow, so the lines of one were read in a run with the 250 ms
+     and 50 ms set to nothing. The tests of lists are written for WARP and not
+     yet run on it. Not run in the game or on a real card.
+
+     **To read from the next run:** `list splits` and the waits `inside an
+     execute`; "GPU submission ... the longest yet" and "unfinished after
+     1000 ms"; the lines "before that wait"; and, if the device is lost, how
+     long the lost submission ran and the pieces named. Run with
+     `ANACONDA_D3D12_DRED=1` and nothing else on the graphics card: in run 338
+     the loading lists took a median of 243 ms beside another program. If
+     every list stays far under 250 ms, 16 can rise.

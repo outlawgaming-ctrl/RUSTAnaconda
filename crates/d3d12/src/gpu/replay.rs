@@ -59,6 +59,7 @@ use super::event::Event;
 use super::title_memory;
 use crate::compile_queue::Tier;
 use crate::urgent::UrgentMarks;
+use crate::watch;
 use anaconda_memory::list::barrier::{
     self as barrier, HostBarrier, ACCESS_AT, FLAGS_AT, GROUP_BYTES, GROUP_COUNT_AT,
     GROUP_RECORDS_AT, LAYOUT_AT, RESOURCE_AT, SUBRESOURCES_AT, SYNC_AT, TEXTURE_BARRIER_BYTES,
@@ -76,8 +77,8 @@ use anaconda_memory::list::replay::{
     VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
 };
 use anaconda_memory::list::resolve::{
-    differing_texels, list_takes_passes, probe_points, texels_line, StopsRead, HANG_PIECES_LOGGED,
-    PROBE_POINTS,
+    differing_texels, draw_passes, list_takes_passes, probe_points, texels_line, StopsRead,
+    DRAW_PASSES, HANG_PIECES_LOGGED, PROBE_POINTS,
 };
 use anaconda_memory::list::shader_view::Viewed;
 use anaconda_memory::list::target::{self, Target};
@@ -364,9 +365,10 @@ pub trait Resolve: Send + Sync {
     /// At most `last` of the draws and dispatches made since the last
     /// [`Resolve::ran`], in list order, a line each naming it and what it
     /// runs: said when the device is lost on the list that holds them
-    /// (docs/shader-draw-form.md §12.4 step 61). The first `ran` of them
-    /// were waited for; the others are named first
-    /// (`last_piece_lines`, §12.4 step 63). By default none.
+    /// (docs/shader-draw-form.md §12.4 step 61) and when the GPU took long
+    /// to run it (step 111). The first `ran` of them were waited for; the
+    /// others are named first (`last_piece_lines`, §12.4 step 63). By
+    /// default none.
     fn pending_lines(&self, last: usize, ran: usize) -> Vec<String> {
         let _ = (last, ran);
         Vec::new()
@@ -1072,7 +1074,8 @@ impl Replayer {
     }
 
     /// Host lists split so far in the run, so a dispatch could write a
-    /// region its list's draws read or its passes had room in a list.
+    /// region its list's draws read, or a dispatch or draw had room in a
+    /// list.
     pub fn list_splits(&self) -> u64 {
         self.list_splits
     }
@@ -1327,12 +1330,12 @@ impl Replayer {
         if let Some(value) = value {
             let started = Instant::now();
             match self.wait_timed(value) {
-                Ok(waited) => self.count_wait(caller, waited, &executed, probes.len(), splits),
+                Ok(waited) => self.count_wait(caller, waited, &executed, probes.len(), splits, ran),
                 Err(e) => {
                     eprintln!("[graphics] replay: {e}; nothing more is replayed in this run");
                     let waited = Some(started.elapsed());
                     self.log_failed_list(&executed, probes.len(), splits, waited);
-                    log_failed_pieces(&*self.resolve, ran);
+                    log_pieces(&*self.resolve, FAILED, ran);
                     // The GPU may still write them, as `read_back` leaks its buffer.
                     std::mem::forget(probes);
                     self.failed = Some((e, kept));
@@ -1486,8 +1489,9 @@ impl Replayer {
     }
 
     /// Counts `caller`'s wait of `waited` for the host list of `executed`,
-    /// which copied `probes` textures and was split `splits` times, and
-    /// logs it when it is one of the first slow ones.
+    /// which copied `probes` textures and was split `splits` times, its
+    /// first `ran` pieces shown to have run before it, and logs it when
+    /// [`GpuWaits::add`] says to.
     fn count_wait(
         &mut self,
         caller: WaitCaller,
@@ -1495,10 +1499,11 @@ impl Replayer {
         executed: &Executed,
         probes: usize,
         splits: u64,
+        ran: usize,
     ) {
         if self.gpu_waits.add(caller, waited) {
             let line = executed.slow_wait_line(waited, probes, splits);
-            eprintln!("[graphics] replay: {line}");
+            log_slow_wait(&*self.resolve, waited, &line, BEFORE_WAIT, ran);
         }
     }
 
@@ -1506,7 +1511,7 @@ impl Replayer {
     /// which copied `probes` textures and was split `splits` times, with
     /// how long its wait ran before it failed when one did
     /// (docs/shader-draw-form.md §12.4 step 61). Its pieces are logged by
-    /// [`log_failed_pieces`].
+    /// [`log_pieces`].
     fn log_failed_list(
         &self,
         executed: &Executed,
@@ -1556,13 +1561,34 @@ impl Drop for Replayer {
     }
 }
 
-/// Names the made draws and dispatches of the list that failed, the
-/// first `ran` of which a wait showed to have run: the work the GPU was
-/// likely running when the device was lost (docs/shader-draw-form.md
-/// §12.4 steps 61 and 63). Called before [`Resolve::ran`] frees them.
-fn log_failed_pieces(resolve: &dyn Resolve, ran: usize) {
+/// What [`log_pieces`] starts the lines of a list the device was lost on
+/// with.
+const FAILED: &str = "the list that failed";
+/// What it starts those of a list that was waited for long with: which of
+/// its pieces a wait before had shown to have run.
+const BEFORE_WAIT: &str = "before that wait";
+/// The same of a wait in a split, made for a piece already resolved.
+const BEFORE_SPLIT_WAIT: &str = "before that wait, the last piece made for the next list";
+
+/// Names the made draws and dispatches of a list, the first `ran` of which
+/// a wait showed to have run, each line started with `start`: for one that
+/// failed, the work the GPU was likely running when the device was lost
+/// (docs/shader-draw-form.md §12.4 steps 61 and 63). Called before
+/// [`Resolve::ran`] frees them.
+fn log_pieces(resolve: &dyn Resolve, start: &str, ran: usize) {
     for line in resolve.pending_lines(HANG_PIECES_LOGGED, ran) {
-        eprintln!("[graphics] replay: the list that failed: {line}");
+        eprintln!("[graphics] replay: {start}: {line}");
+    }
+}
+
+/// Logs the slow wait `line` tells of, of `waited`, and from
+/// [`watch::SLOW`] up what its list ran ([`log_pieces`]), as one that takes
+/// much longer can lose the device (docs/shader-draw-form.md §12.4 step
+/// 111).
+fn log_slow_wait(resolve: &dyn Resolve, waited: Duration, line: &str, start: &str, ran: usize) {
+    eprintln!("[graphics] replay: {line}");
+    if waited >= watch::SLOW {
+        log_pieces(resolve, start, ran);
     }
 }
 
@@ -1572,7 +1598,7 @@ fn log_failed_pieces(resolve: &dyn Resolve, ran: usize) {
 fn note_failure(failed: &mut Option<String>, e: String, resolve: &dyn Resolve, ran: usize) {
     if failed.is_none() {
         eprintln!("[graphics] replay: {e}, seen inside an execute");
-        log_failed_pieces(resolve, ran);
+        log_pieces(resolve, FAILED, ran);
         *failed = Some(e);
     }
 }
@@ -1581,7 +1607,7 @@ fn note_failure(failed: &mut Option<String>, e: String, resolve: &dyn Resolve, r
 /// [`note_failure`] logged them where the failure was seen.
 fn log_pieces_at_end(seen_inside: bool, resolve: &dyn Resolve, ran: usize) {
     if !seen_inside {
-        log_failed_pieces(resolve, ran);
+        log_pieces(resolve, FAILED, ran);
     }
 }
 
@@ -1783,7 +1809,8 @@ struct Recorder<'a> {
     ran: usize,
     /// Lists this execute split ([`Recorder::split`]).
     splits: u64,
-    /// Compute passes of the dispatches and mesh draws in the open list.
+    /// Passes the dispatches and draws in the open list count
+    /// ([`Recorder::split_before_passes`]).
     passes_held: usize,
     /// Named slots this execute's made dispatches passed over in no held
     /// commit, and those of its made mesh draws and other draws given a
@@ -1847,11 +1874,14 @@ impl Recorder<'_> {
         self.split()
     }
 
-    /// Closes and submits the open list when a dispatch or mesh draw of
-    /// `passes` more would take it past the compute passes one list holds,
-    /// as a list the GPU works on for too long can lose the device
+    /// Closes and submits the open list when a dispatch or draw that counts
+    /// `passes` more would take it past the passes one list holds, as a
+    /// list the GPU works on for too long can lose the device
     /// ([`list_takes_passes`],
-    /// `anaconda_memory::list::resolve::COMPUTE_PASSES_MAX`).
+    /// `anaconda_memory::list::resolve::COMPUTE_PASSES_MAX`). Called once
+    /// nothing but the host can refuse the piece, and before anything of it
+    /// is noted or recorded for a list. What it was given of the resolver's
+    /// rings stays its own past the wait, as [`Resolve::ran`] frees them.
     fn split_before_passes(&mut self, passes: usize) -> Result<(), Unresolved> {
         if list_takes_passes(self.passes_held, passes) {
             return Ok(());
@@ -1859,7 +1889,7 @@ impl Recorder<'_> {
         self.split()
     }
 
-    /// Closes and submits the open list for the dispatch or mesh draw last
+    /// Closes and submits the open list for the dispatch or draw last
     /// resolved and begins the next one, which waits until the GPU has run
     /// it ([`REPLAY_SLOTS`] is 1): every piece made before that one ran.
     fn split(&mut self) -> Result<(), Unresolved> {
@@ -1868,20 +1898,19 @@ impl Recorder<'_> {
         self.submit_open()?;
         let started = Instant::now();
         self.list()?;
-        self.count_inside(started);
+        self.count_inside(started, BEFORE_SPLIT_WAIT);
         self.ran = made;
         Ok(())
     }
 
     /// Counts the wait inside the execute begun at `started`, and logs it
-    /// when it is one of the first slow ones.
-    fn count_inside(&mut self, started: Instant) {
+    /// when [`GpuWaits::add`] says to, its pieces' lines started with
+    /// `start`. Called before [`Recorder::ran`] takes in what it showed.
+    fn count_inside(&mut self, started: Instant, start: &str) {
         let waited = started.elapsed();
         if self.gpu_waits.add(WaitCaller::Inside, waited) {
-            eprintln!(
-                "[graphics] replay: a GPU wait of {} ms inside an execute",
-                waited.as_millis()
-            );
+            let line = format!("a GPU wait of {} ms inside an execute", waited.as_millis());
+            log_slow_wait(self.resolve, waited, &line, start, self.ran);
         }
     }
 
@@ -1899,7 +1928,7 @@ impl Recorder<'_> {
             if let Err(e) = self.gpu.queue().timeline().wait(value, self.event) {
                 return Err(self.fail(e));
             }
-            self.count_inside(started);
+            self.count_inside(started, BEFORE_WAIT);
             self.ran = self.resolve.pending_count();
         }
         Ok(())
@@ -2370,6 +2399,7 @@ impl Recorder<'_> {
         // name the frame's shown target, so only a draw about to be made
         // asks for them.
         let arguments = self.resolve.arguments(draw)?;
+        self.split_before_passes(DRAW_PASSES)?;
         let list = self.list()?;
         if let Some((view, _)) = &indices {
             self.read.push(view.BufferLocation);
@@ -2398,6 +2428,7 @@ impl Recorder<'_> {
             }
         }
         self.probe(&list, draw);
+        self.passes_held += DRAW_PASSES;
         self.slots_passed_over += arguments.slots_passed_over;
         let waited = pipeline.waited;
         self.kept.push(pipeline);
@@ -2428,7 +2459,8 @@ impl Recorder<'_> {
         let compute = pipeline.waves.clone().ok_or(Unresolved::PipelineNotMade)?;
         let (targets, depth) = self.targets(mesh)?;
         let arguments = self.resolve.mesh_arguments(mesh)?;
-        self.split_before_passes(arguments.passes.len())?;
+        let passes = draw_passes(arguments.passes.len());
+        self.split_before_passes(passes)?;
         let list = self.list()?;
         let waves = &arguments.waves;
         // SAFETY: a live buffer, held by the resolver until the list ran.
@@ -2491,7 +2523,7 @@ impl Recorder<'_> {
             }
         }
         self.probe(&list, mesh);
-        self.passes_held += arguments.passes.len();
+        self.passes_held += passes;
         self.slots_passed_over += arguments.draw.slots_passed_over;
         let waited = pipeline.waited;
         self.kept.push(pipeline);
@@ -2799,11 +2831,12 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        barrier, log_pieces_at_end, moved, note_failure, note_refused, reads_in, HostBarrier,
-        Resolve, Unresolved, Viewed,
+        barrier, log_pieces_at_end, log_slow_wait, moved, note_failure, note_refused, reads_in,
+        HostBarrier, Resolve, Unresolved, Viewed, BEFORE_WAIT,
     };
     use crate::compile_queue::Tier;
     use crate::urgent::UrgentMarks;
+    use crate::watch;
     use anaconda_memory::list::view::RESOURCE_DESC_BYTES;
 
     /// A resolver that keeps the last program and description marked
@@ -2937,6 +2970,19 @@ mod tests {
         let pieces = Pieces::default();
         log_pieces_at_end(false, &pieces, 0);
         assert_eq!(pieces.asked.load(Ordering::Relaxed), 1);
+    }
+
+    /// A logged slow wait names its list's pieces from the length the hang
+    /// watch calls slow (§12.4 step 111).
+    #[test]
+    fn a_wait_the_hang_watch_calls_slow_names_its_pieces() {
+        let pieces = Pieces::default();
+        let asked = |waited| {
+            log_slow_wait(&pieces, waited, "a wait", BEFORE_WAIT, 0);
+            pieces.asked.load(Ordering::Relaxed)
+        };
+        assert_eq!(asked(watch::SLOW - std::time::Duration::from_micros(1)), 0);
+        assert_eq!(asked(watch::SLOW), 1);
     }
 
     #[test]

@@ -1941,11 +1941,12 @@ pub fn mesh_passes(groups: u32) -> impl Iterator<Item = (u32, u32)> {
 pub const COMPUTE_GROUPS_PER_PASS: u32 = MESH_GROUPS_PER_PASS * GROUP_WAVES as u32;
 
 /// The most host passes one compute dispatch runs in, and the dispatches
-/// and mesh draws of one host list together ([`list_takes_passes`]): a list
-/// the GPU works on past the driver's time limit can lose the device, and
-/// with it every replay after (docs/shader-draw-form.md §12.4 steps 82 and
-/// 86). It bounds passes, not waves: a pass of groups of eight waves has
-/// eight times those of one of groups of one.
+/// and draws of one host list together ([`list_takes_passes`]), a draw
+/// counted as [`draw_passes`] says: a list the GPU works on past the
+/// driver's time limit can lose the device, and with it every replay after
+/// (docs/shader-draw-form.md §12.4 steps 82, 86 and 111). It bounds passes,
+/// not waves: a pass of groups of eight waves has eight times those of one
+/// of groups of one.
 // Proposed, not measured: what one execute's launch ring held before step
 // 82. The largest dispatch run 334 logged, 320 by 360 groups, takes 900.
 // Measure a pass's GPU time in the first run that makes such dispatches
@@ -1954,11 +1955,25 @@ pub const COMPUTE_PASSES_MAX: u32 = 1024;
 /// The most groups in all of a dispatch that is made.
 pub const COMPUTE_GROUPS_MAX: u32 = COMPUTE_PASSES_MAX * COMPUTE_GROUPS_PER_PASS;
 
-/// Whether a host list that holds `held` compute passes takes a dispatch
-/// or mesh draw of `more`, or must be submitted before it. An empty one
-/// takes any: neither runs in more than it holds.
+/// Whether a host list that holds `held` passes takes a dispatch or draw
+/// that counts `more`, or must be submitted before it. An empty one takes
+/// any: none counts more than it holds.
 pub fn list_takes_passes(held: usize, more: usize) -> bool {
     held + more <= COMPUTE_PASSES_MAX as usize
+}
+
+/// The least a draw counts of a host list's [`COMPUTE_PASSES_MAX`]: how many
+/// pixels it covers is not known before it runs, so a list holds no more
+/// draws than the log names of one that failed ([`HANG_PIECES_LOGGED`],
+/// docs/shader-draw-form.md §12.4 step 111).
+// Proposed, not measured: no run has timed a whole pixel program over a
+// title's target. The first run that draws a scene does (rule 19).
+pub const DRAW_PASSES: usize = COMPUTE_PASSES_MAX as usize / HANG_PIECES_LOGGED;
+
+/// What a mesh draw of `passes` compute passes counts of them: at least
+/// what a plain draw, which runs none, does.
+pub fn draw_passes(passes: usize) -> usize {
+    passes.max(DRAW_PASSES)
 }
 
 /// The host passes of a compute dispatch of `groups` groups in all, the
@@ -2164,7 +2179,9 @@ impl fmt::Display for PieceWork {
 }
 
 /// The pieces of a failed host list named in the log, its last ones: the
-/// work most likely in flight when the device was lost.
+/// work most likely in flight when the device was lost; and as many of a
+/// list the GPU took long to run. No list holds more draws
+/// ([`DRAW_PASSES`]).
 pub const HANG_PIECES_LOGGED: usize = 16;
 
 /// One line for each of at most `last` of a list's made `pieces`, in
@@ -2518,6 +2535,26 @@ mod tests {
         assert!(list_takes_passes(0, mesh), "the largest mesh draw alone");
         assert!(list_takes_passes(most - 450, 450));
         assert!(!list_takes_passes(most - 449, 450));
+    }
+
+    #[test]
+    fn a_host_list_takes_as_many_draws_as_a_failed_ones_lines_name() {
+        let held = (1..HANG_PIECES_LOGGED).fold(0, |held, draws| {
+            assert!(list_takes_passes(held, DRAW_PASSES), "{draws} draws");
+            held + DRAW_PASSES
+        });
+        assert!(list_takes_passes(held, DRAW_PASSES), "the last one named");
+        assert!(!list_takes_passes(held + DRAW_PASSES, DRAW_PASSES));
+    }
+
+    #[test]
+    fn a_mesh_draw_counts_its_passes_and_no_less_than_a_plain_draw() {
+        assert_eq!(draw_passes(0), DRAW_PASSES, "one of no group");
+        assert_eq!(draw_passes(1), DRAW_PASSES);
+        assert_eq!(draw_passes(DRAW_PASSES), DRAW_PASSES);
+        assert_eq!(draw_passes(DRAW_PASSES + 1), DRAW_PASSES + 1);
+        let largest = mesh_passes(super::super::DISPATCH_GROUPS_MAX).count();
+        assert!(list_takes_passes(0, draw_passes(largest)), "alone");
     }
 
     #[test]

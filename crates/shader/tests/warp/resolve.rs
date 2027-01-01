@@ -49,7 +49,8 @@ use anaconda_memory::list::barrier::{
 use anaconda_memory::list::indirect::{Argument, Writer};
 use anaconda_memory::list::replay::{Executed, Unresolved};
 use anaconda_memory::list::resolve::{
-    FetchFacts, FetchInput, COMPUTE_GROUPS_PER_PASS, COMPUTE_PASSES_MAX,
+    FetchFacts, FetchInput, COMPUTE_GROUPS_PER_PASS, COMPUTE_PASSES_MAX, DRAW_PASSES,
+    HANG_PIECES_LOGGED,
 };
 use anaconda_memory::list::shader_view::fixture::{
     shaped_desc, shaped_unordered_desc, shaped_view_desc, streamed_desc, texture_view_desc_at,
@@ -64,7 +65,8 @@ use anaconda_memory::list::target::ALLOW_UNORDERED_ACCESS;
 use anaconda_memory::list::view::fixture::{unordered_desc, R32_TYPELESS, UNORDERED_RAW};
 use anaconda_memory::list::view::{BufferView, DESCRIPTOR_BYTES};
 use anaconda_memory::list::{
-    self as recorded, Command, Recording, Topology, VertexBuffer, ViewHeap, DISPATCH_GROUPS_MAX,
+    self as recorded, Command, IndexBuffer, IndexFormat, Recording, Topology, VertexBuffer,
+    ViewHeap, DISPATCH_GROUPS_MAX,
 };
 use anaconda_memory::{
     ComputeLowering, ComputeProgram, Descriptions, DrawPipeline, GpuMemory, MeshPipeline,
@@ -88,12 +90,13 @@ use anaconda_wave::export::ColourFormat;
 use anaconda_wave::fetch::{Fetch, Format, Input, FLOAT_BYTES};
 use anaconda_wave::memory::{Memory, RAW_BOUNDED};
 use std::collections::{BTreeSet, HashSet};
+use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use windows::Win32::Graphics::Direct3D12::{
-    ID3D12Resource, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-    D3D12_RESOURCE_STATE_COPY_DEST,
+    ID3D12Resource, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT, D3D12_BLEND_BLEND_FACTOR,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_STATES,
+    D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -3294,6 +3297,20 @@ fn an_indirect_mesh_dispatch_after_a_made_dispatch_waits_and_draws() {
     // SAFETY: inside the allocation; the replayer waited for its lists.
     let written = unsafe { *title.host.cast::<u32>().add(SECOND_COUNT_AT_MESH / 4) };
     assert_eq!(written, GROUP_LANES, "the dispatch ran");
+
+    // The open list has no room for one more draw: the wait submits it, so
+    // the indirect draw starts a list of its own and splits none (§12.4
+    // step 111).
+    let direct = mesh_list(title.host as u64, FIRST_GROUP + GROUPS);
+    let mut full = vec![&direct; HANG_PIECES_LOGGED - 1];
+    full.insert(0, &writer);
+    full.push(&read);
+    let sent = gpu.queue().timeline().sent();
+    let executed = title.execute_all(&full);
+    assert_eq!(executed.draws_made, HANG_PIECES_LOGGED as u64);
+    assert_eq!(executed.indirect_flushes, 1, "{executed:?}");
+    assert_eq!(gpu.queue().timeline().sent(), sent + 2);
+    assert_eq!(Readback::of(&gpu, &target), pixels);
 }
 
 /// Where the mesh test's dispatch writes its count: past the argument at
@@ -4879,10 +4896,127 @@ fn each_stage_of_a_draw_loads_off_the_view_heap_in_a_commit_of_its_own() {
     }
 }
 
-/// What this proves (§12.4 steps 82 and 86): a host list holds the passes
-/// of the mesh draws and dispatches of an execute up to the most, whichever
-/// comes first; one pass more starts a second list. The draw reads nothing
-/// the dispatches write, so no list is split for that.
+/// What this proves (§12.4 step 111): a host list holds as many draws as the
+/// log names of one that failed, and one more starts a second. A refused
+/// draw, before them and after them, counts nothing and starts none. The
+/// draws lie on each other and each is blended by a factor of its own, so
+/// one drawn twice, left out or out of order shows: over two lists they
+/// leave the pixels an execute of each leaves.
+#[test]
+fn a_host_list_holds_as_many_draws_as_the_log_names_of_a_failed_one() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    let mut state = OPAQUE;
+    for target in &mut state.blend.targets {
+        target.blend = true;
+        target.destination = D3D12_BLEND_BLEND_FACTOR.0 as u32;
+    }
+    let described = Listed {
+        pipelines: vec![DrawPipeline {
+            state: Box::leak(Box::new(state)),
+            ..pipeline_of(&lower_lane(VERTEX_FROM_SGPRS, STEP_LIMIT))
+        }],
+        asked: AtomicUsize::new(0),
+    };
+    let title = Title::of(&gpu, described, [DRAWS].into(), |dwords| {
+        dwords[SCENE_AT / 4..].copy_from_slice(&scene().dwords);
+    });
+    // A refused draw, the made `draws`, then another refused one.
+    let blended = |draws: Range<usize>, clear| {
+        let mut r = list(DRAWS, 0, UNTRACKED, 3, clear);
+        let made = draws.map(|n| (title.address, n));
+        for (address, n) in made.chain([(UNTRACKED, 0)]) {
+            let factor = (n + 1) as f32 / (2 * HANG_PIECES_LOGGED) as f32;
+            let factor = r.copy(&le(&[factor; CHANNELS])).unwrap();
+            r.push(Command::BlendFactor(factor));
+            r.push(Command::GraphicsRootView {
+                index: 0,
+                address,
+                kind: Some(Descriptor::Srv),
+            });
+            r.push(Command::Draw {
+                vertices: 3,
+                instances: 1,
+                start_vertex: 0,
+                start_instance: 0,
+            });
+        }
+        r
+    };
+    let most = HANG_PIECES_LOGGED;
+    let [whole, cut] = [(most, 1), (most + 1, 2)].map(|(draws, lists)| {
+        let sent = gpu.queue().timeline().sent();
+        let executed = title.execute(&blended(0..draws, true));
+        let refused = executed.draws_refused.of(Unresolved::Memory);
+        assert_eq!((executed.draws_made, refused), (draws as u64, 2));
+        assert_eq!(gpu.queue().timeline().sent(), sent + lists, "{draws} draws");
+        target_pixels(&gpu, &title)
+    });
+    assert_eq!(waits_inside(&title), 1);
+    assert!(whole != cut, "the draw in the second list shows");
+    for n in 0..=most {
+        assert_eq!(title.execute(&blended(n..n + 1, n == 0)).draws_made, 1);
+    }
+    assert!(target_pixels(&gpu, &title) == cut);
+}
+
+/// What this proves (§12.4 step 111): a draw that starts a list is noted as
+/// reading its index buffer in that list, not in the one before: a dispatch
+/// after it that writes the buffer's commit, which nothing else reads,
+/// starts a third.
+#[test]
+fn a_draw_that_starts_a_list_reads_its_index_buffer_in_that_list() {
+    const INDICES: [u32; 3] = [0, 1, 2];
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Made first, so freed after the heaps.
+    let written = Allocation::of(0);
+    let described = DrawsAndCounts(described(), counts());
+    let title = Title::of(&gpu, described, [DRAWS].into(), |dwords| {
+        dwords[SCENE_AT / 4..].copy_from_slice(&scene().dwords);
+    });
+    written.commit(title.heaps());
+    // Past the count, in its commit.
+    let indices = written.address() + (ALLOCATION_BYTES / 2) as u64;
+    // SAFETY: a few dwords in a live allocation no list uses yet.
+    unsafe { std::ptr::copy_nonoverlapping(INDICES.as_ptr(), indices as *mut u32, INDICES.len()) };
+    let plain = list(DRAWS, 0, title.address, 3, false);
+    // The last plain draw, then the indexed one.
+    let mut indexed = list(DRAWS, 0, title.address, 3, false);
+    indexed.push(Command::IndexBuffer(Some(IndexBuffer {
+        address: indices,
+        size: std::mem::size_of_val(&INDICES) as u32,
+        format: IndexFormat::R32,
+    })));
+    indexed.push(Command::DrawIndexed {
+        indices: INDICES.len() as u32,
+        instances: 1,
+        start_index: 0,
+        base_vertex: 0,
+        start_instance: 0,
+    });
+    let dispatch = count_list(Some(written.address()), [1, 1, 1]);
+    let mut lists = vec![&plain; HANG_PIECES_LOGGED - 1];
+    lists.extend([&indexed, &dispatch]);
+    let sent = gpu.queue().timeline().sent();
+    let executed = title.execute_all(&lists);
+    let made = (executed.draws_made, executed.dispatches_made);
+    assert_eq!(made, (HANG_PIECES_LOGGED as u64 + 1, 1), "{executed:?}");
+    assert_eq!(gpu.queue().timeline().sent(), sent + 3);
+    assert_eq!(dwords_at(written.address(), 4), [GROUP_LANES]);
+}
+
+/// What this proves (§12.4 steps 82, 86 and 111): a host list holds the
+/// passes of the mesh draws and dispatches of an execute up to the most,
+/// whichever comes first, a mesh draw of fewer passes counted as a plain
+/// draw is; one pass more starts a second list. The draw reads nothing the
+/// dispatches write, so no list is split for that.
 #[test]
 fn a_host_list_holds_the_most_passes_of_mesh_draws_and_dispatches_together() {
     let _turn = turn();
@@ -4916,7 +5050,8 @@ fn a_host_list_holds_the_most_passes_of_mesh_draws_and_dispatches_together() {
         }
         list
     };
-    for (count, lists) in [(COMPUTE_PASSES_MAX - 1, 1), (COMPUTE_PASSES_MAX, 2)] {
+    let most = COMPUTE_PASSES_MAX - DRAW_PASSES as u32;
+    for (count, lists) in [(most, 1), (most + 1, 2)] {
         let writes = dispatches(count);
         for order in [[&draw, &writes], [&writes, &draw]] {
             let sent = gpu.queue().timeline().sent();

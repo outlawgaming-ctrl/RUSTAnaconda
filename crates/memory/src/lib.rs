@@ -356,8 +356,8 @@ impl fmt::Debug for Released {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HostCounters {
     /// Host lists closed and submitted early so a dispatch could write a
-    /// region the list's draws read or its passes had room; `None` when the host could not read
-    /// it without waiting.
+    /// region the list's draws read, or a dispatch or draw had room; `None`
+    /// when the host could not read it without waiting.
     pub list_splits: Option<u64>,
     /// The indirect argument buffers replay follows and the refusals that
     /// staled them ([`WrittenCounts`]); `None` when the host could not
@@ -662,15 +662,21 @@ impl WaitCaller {
 /// held (run 233's loading lists took 80 to 130 ms each).
 pub const SLOW_GPU_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// The most slow waits logged in a run, so a slow loading phase does not
-/// flood the log.
+/// The first slow waits of a run logged, each of them, so a slow loading
+/// phase does not flood the log; past them one is logged when it is the
+/// longest yet by [`GpuWaits::add`]'s rule.
 pub const SLOW_GPU_WAITS_LOGGED: u64 = 32;
 
 impl GpuWaits {
-    /// Counts one wait by `caller` that took `waited`; true when it is slow
-    /// and one of the first [`SLOW_GPU_WAITS_LOGGED`] slow ones, so it is
-    /// logged.
+    /// Counts one wait by `caller` that took `waited`; true when it is to
+    /// be logged: a slow one that is one of the first
+    /// [`SLOW_GPU_WAITS_LOGGED`], or the longest yet by reaching a multiple
+    /// of [`SLOW_GPU_WAIT`] none before it did. So the slowest list of a
+    /// run is logged however late it comes, and in few lines however slowly
+    /// the waits grow (docs/shader-draw-form.md §12.4 step 111).
     pub fn add(&mut self, caller: WaitCaller, waited: std::time::Duration) -> bool {
+        let multiple = |wait: std::time::Duration| wait.as_millis() / SLOW_GPU_WAIT.as_millis();
+        let longest_yet = multiple(waited) > multiple(self.longest);
         self.by_caller[caller as usize].add(waited);
         self.count += 1;
         self.total += waited;
@@ -679,7 +685,7 @@ impl GpuWaits {
             return false;
         }
         self.slow += 1;
-        self.slow <= SLOW_GPU_WAITS_LOGGED
+        self.slow <= SLOW_GPU_WAITS_LOGGED || longest_yet
     }
 
     /// The waits `caller` took.
@@ -1385,18 +1391,36 @@ mod tests {
             assert!(waits.add(at, SLOW_GPU_WAIT * 2));
         }
         assert!(
-            !waits.add(at, SLOW_GPU_WAIT * 3),
+            !waits.add(at, SLOW_GPU_WAIT * 2),
             "past the cap: not logged"
         );
         assert_eq!(waits.count, SLOW_GPU_WAITS_LOGGED + 2);
         assert_eq!(waits.slow, SLOW_GPU_WAITS_LOGGED + 1);
-        assert_eq!(waits.longest, SLOW_GPU_WAIT * 3);
-        let total = short + SLOW_GPU_WAIT * (2 * SLOW_GPU_WAITS_LOGGED as u32 + 2);
+        assert_eq!(waits.longest, SLOW_GPU_WAIT * 2);
+        let total = short + SLOW_GPU_WAIT * (2 * SLOW_GPU_WAITS_LOGGED as u32 + 1);
         assert_eq!(waits.total, total);
         assert!(waits.to_string().starts_with(&format!(
-            "GPU waits 34 totalling {} ms, longest 150 ms (",
+            "GPU waits 34 totalling {} ms, longest 100 ms (",
             total.as_millis()
         )));
+    }
+
+    #[test]
+    fn a_wait_past_the_first_slow_ones_is_logged_when_it_is_the_longest_yet() {
+        let mut waits = GpuWaits::default();
+        let at = WaitCaller::Inside;
+        for _ in 0..SLOW_GPU_WAITS_LOGGED {
+            waits.add(at, SLOW_GPU_WAIT * 2);
+        }
+        assert!(waits.add(at, SLOW_GPU_WAIT * 5), "the longest yet");
+        assert!(!waits.add(at, SLOW_GPU_WAIT * 4), "slow, not the longest");
+        assert!(!waits.add(at, SLOW_GPU_WAIT * 5), "no longer than it");
+        assert!(waits.add(at, SLOW_GPU_WAIT * 6));
+        // Waits that grow by a millisecond each, to past the time a GPU is
+        // given: a line for each multiple reached, not one for each wait.
+        let ms = std::time::Duration::from_millis;
+        let logged = (300..=2100).filter(|&n| waits.add(at, ms(n))).count();
+        assert_eq!(logged, 36, "350 ms to 2100 ms in steps of 50");
     }
 
     #[test]
