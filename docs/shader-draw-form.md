@@ -7821,11 +7821,10 @@ compute, and drawn from what the waves exported.
     count fitting beside it; the mesh tests' program giving the same triangles
     after the additions. Seen failing: whole waves at 1 MiB, a lane at 128
     KiB, no bound on the tables, an instruction's own not counted, the bound
-    kept past 1 MiB, and the bound put on a compute program. Written for WARP
-    and not yet run there: the shared program's waves against the interpreter,
-    every register compared. Not run in the game. To read from the next runs:
-    the `mesh waves: compute state made` lines' bytes and times, and the
-    workers' DXC time.
+    kept past 1 MiB, and the bound put on a compute program. On WARP, compiled
+    by FXC: the shared program's waves against the interpreter, every register
+    compared. Not run in the game. To read from the next runs: the `mesh waves:
+    compute state made` lines' bytes and times, and the workers' DXC time.
 78. Built, the title's file is freed once its image is laid out. `run`
     held the file's bytes, its parse, its scan and its patch plan in
     locals until the title ended, though `Loaded` owns all that it needs
