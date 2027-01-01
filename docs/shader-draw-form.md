@@ -3994,7 +3994,7 @@ compute, and drawn from what the waves exported.
     compute pipeline's line ends with `(code of N bytes; tables: R rows
     and A args in buffers, S static entries)`. Limits: the cap is
     bracketed, not measured; a remade device cannot upload the tables
-    again, as the api hands each entry (its HLSL included) over once, a
+    again, as the api hands what lowers each entry over once, a
     limit older than this step; the instructions' own tables stay static
     and unbounded; the GPU cost of reading the tables from an upload
     heap is not measured.
@@ -4758,8 +4758,8 @@ compute, and drawn from what the waves exported.
     starts the program's wide entry (`DrawPipelines::widen`): a compile
     worker lowers it from the dwords the host keeps for the survey and
     the threads the entry was made for (`compute_entry_wide`), never on
-    the title's thread, compiles it and makes its pipeline, ranked as
-    the default entry and urgent when a mesh draw marked the program.
+    the title's thread, compiles it and makes its pipeline, ranked by
+    the default entry's text and urgent when a mesh draw marked the program.
     Meanwhile its dispatches that want more are refused
     `PipelineCompiling`; if it is not made they are refused `Memory`.
     The wide compile starts only once the default entry is made: a
@@ -7641,11 +7641,12 @@ compute, and drawn from what the waves exported.
     - A pipeline whose entries cannot be lowered now has a number (1,122 create
       calls in run 334), so numbers above it shift against older runs. Binding
       it is a served call, so `Hatch::GraphicsNotServed` and the `not served`
-      lines of list method 25 fall. Its draws are refused `PipelineNotMade`, logged once with why, and no longer
-      for having no pipeline bound; a mesh pipeline's dispatches are refused
-      the same way. Only a refusal the stream itself shows (no readable code, a
-      target format with no export format, a dual-source blend over other than
-      one target) still leaves a pipeline with no description.
+      lines of list method 25 fall. Its draws are refused `PipelineNotMade`,
+      logged once with why, and no longer for having no pipeline bound; a mesh
+      pipeline's dispatches are refused the same way. Only a refusal the stream
+      itself shows (no readable code, a target format with no export format, a
+      dual-source blend over other than one target) still leaves a pipeline
+      with no description.
     - The draw line comes once a description, when its entries are first asked
       for. It names both codes by length and address as the `[shader]` lines
       do, and so does the line on why entries are not made. The create call
@@ -7675,8 +7676,8 @@ compute, and drawn from what the waves exported.
     there, each seen failing without its rule. Not run in the game. To read from
     the next run: `draw entries` on the `[measure] title calls` line (how many,
     in all, and the longest single pair; one execute may lower several in a
-    row), the graphics creates' total, the texts dropped and made again (near 0), the Rust heap,
-    and when the title's states 1, 3 and 11 come.
+    row), the graphics creates' total, the texts dropped and made again (near
+    0), the Rust heap, and when the title's states 1, 3 and 11 come.
 76. Built: a compute program's entry is lowered when a dispatch first asks for
     its pipeline, by the worker that compiles it. Its create call lowered it:
     110.7 s of run 337's 270.4 s of compute creates. Run 334 made 1,760 such
@@ -7703,7 +7704,8 @@ compute, and drawn from what the waves exported.
     - The queue ranks such a job by the length of its code, as the text's is not
       known. Under the default `ANACONDA_DXC_LEAST_BYTES` of 1, entries DXC
       compiles rank alike, in the order asked for, as before. Under a larger one,
-      set to compare the compilers, an entry whose text only grows past it is
+      set to compare the compilers, an entry DXC takes only for the length of its
+      text or for its shape tables (step 73 gives more entries large ones) is
       ranked and counted as FXC's.
     - What an entry assumes (a far depth, a read of 0 past a bound, the LDS size)
       is known once it is lowered, so it is told per made dispatch

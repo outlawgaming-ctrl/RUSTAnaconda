@@ -2583,9 +2583,10 @@ fn goes_to_dxc(hlsl: &str, profile: &str) -> bool {
 
 /// What the job of a compute program of `code_bytes` is ranked by while
 /// its text is not made: its code's length for the text's, and whether DXC
-/// compiles a text that long. The text is far longer, so under an
-/// `ANACONDA_DXC_LEAST_BYTES` above 1, set to compare the compilers, an
-/// entry DXC compiles may be ranked and counted as an FXC one.
+/// compiles a text that long. The text is far longer and its shape tables
+/// may be past FXC's, so under an `ANACONDA_DXC_LEAST_BYTES` above 1, set
+/// to compare the compilers, an entry DXC compiles may be ranked and
+/// counted as an FXC one.
 fn rank_unlowered(code_bytes: usize) -> (usize, bool) {
     let dxc = uses_dxc(code_bytes, true, dxc::least_bytes()) && dxc::loaded().is_ok();
     (code_bytes, dxc)
