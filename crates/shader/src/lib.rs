@@ -256,7 +256,10 @@ const NO_REASON: &str = "(not a reason)";
 /// (docs/shader-draw-form.md §11.5).
 pub(crate) const FLOAT: &str = include_str!("float.hlsl");
 /// The helpers every lowered shader starts with, its memory reads
-/// (`regions.hlsl`) for at most three regions.
+/// (`regions.hlsl`) for at most three regions. Its comment that the block
+/// of a wave given two regions holds no third header is out of date: a mesh
+/// draw's does, which its pixel entry does not read. It stays, as
+/// [`PRELUDE_WIDE`]'s does.
 const PRELUDE: &str = concat!(
     include_str!("float.hlsl"),
     include_str!("prelude.hlsl"),

@@ -70,11 +70,12 @@ use anaconda_pipeline::launch::{
 };
 use anaconda_pipeline::root_signature::Descriptor;
 use anaconda_pipeline::{OPAQUE, TOPOLOGY_TRIANGLE};
+use anaconda_rdna::Wave;
 use anaconda_shader::{
-    assembly, draw_stop_names, lower_compute, lower_compute_shared, lower_lane,
-    lower_lane_fetching, lower_mesh, mesh_stop_names, not_given_stop_slots, ColourTarget,
-    GroupForm, ImageUse, Launch, Linkage, Lowered, PixelLaunch, COMPUTE_REGIONS,
-    STATIC_SHAPE_BYTES,
+    assembly, draw_stop_names, lower_compute, lower_compute_shared, lower_compute_sized,
+    lower_lane, lower_lane_fetching, lower_mesh, mesh_stop_names, not_given_stop_slots,
+    ColourTarget, GroupForm, ImageUse, Launch, Linkage, Lowered, PixelLaunch, COMPUTE_REGIONS,
+    COMPUTE_REGIONS_FIRST, STATIC_SHAPE_BYTES,
 };
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::export::ColourFormat;
@@ -1782,21 +1783,21 @@ const TEXTURE_OVER_A: (u64, u64) = (0x7400, TEXTURE_A.1);
 
 /// The inline constant 0.0, which a texel nothing wrote holds.
 const ZERO: u32 = 0x80;
-/// The inline constants 1.0 and 2.0: what each holds first at texel (3, 2).
+/// The inline constants 1.0 and 4.0: what each holds first at texel (3, 4),
+/// which thread 35 stores, of a group's second wave in waves of 32 lanes.
 const FIRST_IN_A: u32 = 0xf2;
-const FIRST_IN_B: u32 = 0xf4;
+const FIRST_IN_B: u32 = 0xf6;
 
 /// A compute program that stores to both textures, synthetic encodings:
-/// lane `l` leaves (1, x, y, 0.5) in A and (y, x, 4, 2) in B at x =
-/// `l % 8`, y = `l / 8`. The table's low half is in s8.
+/// thread `t` of a group, its number in v0, leaves (1, x, y, 0.5) in A and
+/// (y, x, 4, 2) in B at x = `t % 8`, y = `t / 8`. The table's low half is
+/// in s8.
 #[rustfmt::skip]
 const IMAGE_STORES: &[u32] = &[
     0xbe89_0380, // s_mov_b32 s9, 0
     0xf40c_0a04, 0xfa00_0020, // s_load_dwordx8 s[40:47], s[8:9], 0x20
     0xf40c_0c04, 0xfa00_0040, // s_load_dwordx8 s[48:55], s[8:9], 0x40
     0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
-    0xd765_0000, 0x0001_00c1, // v_mbcnt_lo_u32_b32 v0, -1, 0
-    0xd766_0000, 0x0002_00c1, // v_mbcnt_hi_u32_b32 v0, -1, v0
     0x3602_0087, // v_and_b32_e32 v1, 7, v0
     0x2c04_0083, // v_lshrrev_b32_e32 v2, 3, v0
     0x7e08_02f2, // v_mov_b32_e32 v4, 1.0
@@ -1813,7 +1814,7 @@ const IMAGE_STORES: &[u32] = &[
 ];
 
 /// `program` run only when a texture holds what [`IMAGE_STORES`] leaves in
-/// it: it ends where the first channel of texel (3, 2) is not `value`, an
+/// it: it ends where the first channel of texel (3, 4) is not `value`, an
 /// inline constant. The T# is at byte `offset` from the address in
 /// s[`pair`:`pair` + 1].
 #[rustfmt::skip]
@@ -1822,7 +1823,7 @@ fn once_stored(pair: u32, offset: usize, value: u32, program: &[u32]) -> Vec<u32
         0xf40c_0a00 | (pair / 2), 0xfa00_0000 | offset as u32, // s_load_dwordx8 s[40:47]
         0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
         0x7e50_0283, // v_mov_b32_e32 v40, 3
-        0x7e52_0282, // v_mov_b32_e32 v41, 2
+        0x7e52_0284, // v_mov_b32_e32 v41, 4
         0xf000_1f08, 0x000a_2a28, // image_load v[42:45], v[40:41], s[40:47] dmask:0xf unorm
         0xbf8c_3f70, // s_waitcnt vmcnt(0)
         0x7c1a_5400 | value, // v_cmp_neq_f32_e32 vcc, value, v42
@@ -1834,7 +1835,7 @@ fn once_stored(pair: u32, offset: usize, value: u32, program: &[u32]) -> Vec<u32
 }
 
 /// A pixel program that draws A's second and third channels and B's third
-/// and fourth at texel (3, 2), the T#s at byte `offset` from the address in
+/// and fourth at texel (3, 4), the T#s at byte `offset` from the address in
 /// s[8:9], exported as the pixel shape does; synthetic encodings.
 #[rustfmt::skip]
 const fn image_pixel(offset: usize) -> [u32; 17] {
@@ -1843,7 +1844,7 @@ const fn image_pixel(offset: usize) -> [u32; 17] {
         0xf40c_0c04, 0xfa00_0020 + offset as u32, // s_load_dwordx8 s[48:55], s[8:9]
         0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
         0x7e50_0283, // v_mov_b32_e32 v40, 3
-        0x7e52_0282, // v_mov_b32_e32 v41, 2
+        0x7e52_0284, // v_mov_b32_e32 v41, 4
         0xf000_1f08, 0x000a_0028, // image_load v[0:3], v[40:41], s[40:47] dmask:0xf unorm
         0xf000_1f08, 0x000c_0428, // image_load v[4:7], v[40:41], s[48:55] dmask:0xf unorm
         0xbf8c_3f70, // s_waitcnt vmcnt(0)
@@ -1854,7 +1855,7 @@ const fn image_pixel(offset: usize) -> [u32; 17] {
     ]
 }
 /// What it draws after [`IMAGE_STORES`].
-const IMAGE_COLOUR: [f32; CHANNELS] = [3.0, 2.0, 4.0, 2.0];
+const IMAGE_COLOUR: [f32; CHANNELS] = [3.0, 4.0, 4.0, 2.0];
 
 /// Compute programs by number.
 struct Programs([Counts; 2]);
@@ -1878,10 +1879,24 @@ impl Descriptions for Programs {
 /// the T# the title's view wrote, leaves in both what the vertex, pixel and
 /// mesh entries of later draws and the entry of a later dispatch read, each
 /// through its own table, the mesh entry's in a region past its first two
-/// (step 86). Before it, a dispatch that reads one reads 0, counted as a
-/// placeholder, and makes no texture for it. On WARP.
+/// (step 86), on each host list of an execute. Before it, a dispatch that
+/// reads one reads 0, counted as a placeholder, and makes no texture for
+/// it. On WARP.
 #[test]
 fn a_dispatch_writes_textures_that_later_draws_and_dispatches_read() {
+    dispatches_write_textures_that_later_work_reads(Wave::Wave64);
+}
+
+/// What this proves (docs/shader-draw-form.md §12.4 step 88): the same when
+/// the dispatches run as waves of 32 lanes, two a group, both of which
+/// store and read.
+#[test]
+fn a_dispatch_of_waves_of_32_lanes_writes_textures_that_later_work_reads() {
+    dispatches_write_textures_that_later_work_reads(Wave::Wave32);
+}
+
+/// The two tests above, their dispatches run as waves of size `wave`.
+fn dispatches_write_textures_that_later_work_reads(wave: Wave) {
     let _turn = turn();
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
@@ -1948,8 +1963,14 @@ fn a_dispatch_writes_textures_that_later_draws_and_dispatches_read() {
         FIRST_IN_B,
         COUNTS,
     ));
-    let programs = [IMAGE_STORES, &counts]
-        .map(|program| counts_of(program, &lower_compute(program, STEP_LIMIT), GROUP_THREADS));
+    let group = GroupForm {
+        wave,
+        ..GROUP_THREADS.into()
+    };
+    let programs = [IMAGE_STORES, &counts].map(|program| {
+        let lowered = lower_compute_sized(program, wave, COMPUTE_REGIONS_FIRST, STEP_LIMIT);
+        counts_of(program, &lowered, group)
+    });
 
     let desc = with_flags(texture_desc(FLOAT4, 1, 2), ALLOW_UNORDERED_ACCESS);
     let textures = [(TEXTURE_A, 0), (TEXTURE_B, 1)];
@@ -2091,9 +2112,13 @@ fn a_dispatch_writes_textures_that_later_draws_and_dispatches_read() {
     // Two passes, whose launch blocks share one list of images.
     let groups = COMPUTE_GROUPS_PER_PASS + 1;
     let counting = dispatch_list(1, Some(table), [groups, 1, 1]);
-    let executed = title.execute_all(&[&counting, &meshes]);
+    // The mesh draw reads the region the dispatch after it writes, so that
+    // one finds its images on a second host list.
+    let sent = gpu.queue().timeline().sent();
+    let executed = title.execute_all(&[&counting, &meshes, &counting]);
+    assert_eq!(gpu.queue().timeline().sent(), sent + 2, "two host lists");
     assert_eq!((executed.draws_made, executed.stops_reached), (1, 0));
-    assert_eq!(count(), (1 + groups) * GROUP_LANES);
+    assert_eq!(count(), (1 + 2 * groups) * GROUP_LANES);
     let expected: Vec<_> = meshlets(&scenes[0])
         .iter()
         .flat_map(|meshlet| triangles(meshlet.as_ref().unwrap(), &scenes[0]))

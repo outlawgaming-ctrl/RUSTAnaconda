@@ -1871,8 +1871,9 @@ pub fn mesh_passes(groups: u32) -> impl Iterator<Item = (u32, u32)> {
 }
 
 /// The most groups of a compute dispatch one host pass runs (compute
-/// replay plan C4), one wave a group: as many waves as a mesh pass's, so
-/// the shared `waves` buffer is as large for either.
+/// replay plan C4): as many as a mesh pass has waves. A group has one to
+/// eight waves (docs/shader-draw-form.md §12.4 steps 35 and 88), so the
+/// shared `waves` buffer may hold eight times a mesh pass's.
 // Proposed, not measured, as MESH_GROUPS_PER_PASS. Measure in the first run
 // that makes dispatches (rule 19).
 pub const COMPUTE_GROUPS_PER_PASS: u32 = MESH_GROUPS_PER_PASS * GROUP_WAVES as u32;
@@ -1881,7 +1882,8 @@ pub const COMPUTE_GROUPS_PER_PASS: u32 = MESH_GROUPS_PER_PASS * GROUP_WAVES as u
 /// and mesh draws of one host list together ([`list_takes_passes`]): a list
 /// the GPU works on past the driver's time limit can lose the device, and
 /// with it every replay after (docs/shader-draw-form.md §12.4 steps 82 and
-/// 86).
+/// 86). It bounds passes, not waves: a pass of groups of eight waves has
+/// eight times those of one of groups of one.
 // Proposed, not measured: what one execute's launch ring held before step
 // 82. The largest dispatch run 334 logged, 320 by 360 groups, takes 900.
 // Measure a pass's GPU time in the first run that makes such dispatches
@@ -1924,7 +1926,7 @@ pub fn waves_bytes(groups: u32, wave_dwords: usize) -> Option<u64> {
 }
 
 /// The bytes of the `waves` buffer `waves` waves of `wave_dwords` dwords
-/// each need, or `None` past `u64`: a compute pass's, one wave a group.
+/// each need, or `None` past `u64`: a compute pass's, one to eight a group.
 pub fn compute_waves_bytes(waves: u64, wave_dwords: usize) -> Option<u64> {
     let dwords = waves.checked_mul(u64::try_from(wave_dwords).ok()?)?;
     dwords.checked_mul(DWORD_BYTES)

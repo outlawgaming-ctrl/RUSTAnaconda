@@ -24,7 +24,7 @@
 //! `Hatch::MeshLaunchAssumed`.
 //!
 //! A dispatch (compute replay plan C4) runs in passes of at most
-//! `COMPUTE_GROUPS_PER_PASS` groups, one wave a group: the program's
+//! `COMPUTE_GROUPS_PER_PASS` groups of one to eight waves: the program's
 //! compute pipeline writes the title region its root table lies in, in
 //! place, through a UAV, between a transition from the common state to
 //! unordered access and back, and runs its waves in the resolver's
@@ -1839,8 +1839,8 @@ impl Recorder<'_> {
 
     /// Closes and submits the open list when a dispatch or mesh draw of
     /// `passes` more would take it past the compute passes one list holds,
-    /// as many waves in a pass of either, as a list the
-    /// GPU works on for too long can lose the device ([`list_takes_passes`],
+    /// as a list the GPU works on for too long can lose the device
+    /// ([`list_takes_passes`],
     /// `anaconda_memory::list::resolve::COMPUTE_PASSES_MAX`).
     fn split_before_passes(&mut self, passes: usize) -> Result<(), Unresolved> {
         if list_takes_passes(self.passes_held, passes) {
@@ -2486,7 +2486,7 @@ impl Recorder<'_> {
 
     /// [`Host::dispatch`] (compute replay plan C4), returning the GPU
     /// address of its `stops` buffer: each pass dispatches
-    /// the program's compute entry, one wave a group, over the title
+    /// the program's compute entry, one thread a group, over the title
     /// region as a UAV, with a UAV barrier on `waves` after it, since the
     /// next pass or mesh draw rewrites it. Around the passes each region
     /// goes from the common state to unordered access and back, after a

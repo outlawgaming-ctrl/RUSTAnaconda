@@ -310,8 +310,8 @@ pub const DRAW_PRIM_MASK: u32 = 0x0000_a5a5;
 
 /// The launch block of a replayed draw (§9.9 step 8) whose entries take
 /// each `(sgpr, value)` of `sgprs` and the primitive mask in
-/// `s[prim_mask_sgpr]` (none for a draw with no pixel stage), read `regions` as `memory` and `memory1`
-/// ([`Layout::launch`]) and fetch their
+/// `s[prim_mask_sgpr]` (none for a draw with no pixel stage), read
+/// `regions` as `memory` and `memory1` ([`Layout::launch`]) and fetch their
 /// vertices from `buffer` (all zero with none). Every other SGPR is 0. The
 /// scalar head does not depend on the program's layout, as
 /// [`Layout::launch`] keeps only the head.
@@ -328,8 +328,9 @@ pub fn draw_launch(
 }
 
 /// Gives `blocks`, `count` launch blocks of one length, the images their
-/// entries' accesses name, listed once after the last of them: `first` those of the vertex entry, the mesh pass's compute entry or the
-/// compute entry, `pixel` those of the pixel entry, each in the order of its
+/// entries' accesses name, listed once after the last of them: `first`
+/// those of the vertex entry, the mesh pass's compute entry or the compute
+/// entry, `pixel` those of the pixel entry, each in the order of its
 /// program's images ([`Lowered::images`](crate::Lowered::images)) by the T#
 /// words of the image bound, or `None` for one not given. An entry whose
 /// program names an image must be given them all: its accesses read their
@@ -671,7 +672,7 @@ impl Layout {
         block.extend(region1.header());
         // No pass's first group, nor a compute group's SGPR.
         block.extend([0, 0]);
-        // A third region is a compute pass's only.
+        // A third region is a compute or a mesh pass's only.
         block.extend(Region::NONE.header());
         debug_assert_eq!(block.len(), LAUNCH_END);
         block

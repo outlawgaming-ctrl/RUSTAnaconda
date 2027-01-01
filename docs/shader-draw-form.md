@@ -1204,16 +1204,20 @@ method is proven.
   the view at its plan's slot (vertex fetch 7b), then where each
   entry's list of images starts at `LAUNCH_IMAGES` (0 for none; the lists
   come after all else, §11.10), then the second memory region's header at
-  `LAUNCH_REGION1`, shaped as the first's (all zero with none), then at `LAUNCH_MESH_GROUP`
-  the first group of a mesh pass (§12.4 step 3; 0 for every other draw,
-  `Layout::mesh_launch` sets it), then a compute pass's own (§12.4 steps 80
-  and 82): the SGPR its group's numbers start at, the headers of its later
-  regions and its dispatch's groups. Which root
-  argument feeds which SGPR is data on `Launch`, read from the stage
-  record's user-SGPR table (step 8). A draw whose launch is filled in
-  part by assumption (today the primitive mask's SGPR) counts
-  `Hatch::ShaderApproximate`. A draw whose vertex entry fetches counts
-  `Hatch::VertexFetchAssumed` (design vertex-fetch.md F8).
+  `LAUNCH_REGION1`, shaped as the first's (all zero with none), then at
+  `LAUNCH_FIRST_GROUP` the first group of a mesh or compute pass (§12.4
+  step 3; 0 for every other draw), then the SGPR a compute pass's group
+  numbers start at (0 for every other), then the third region's header at
+  `LAUNCH_REGION2` (all zero with none). A compute pass's block goes on
+  with the headers of a wide entry's later regions and its dispatch's
+  groups in x and in y (§12.4 steps 46 and 82, `Layout::compute_launch`),
+  a mesh pass's with the headers of its fourth to eighth regions and the
+  count of its regions that answer a 32-bit address (§12.4 step 86,
+  `Layout::mesh_launch`). Which root argument feeds which SGPR is data on
+  `Launch`, read from the stage record's user-SGPR table (step 8). A draw
+  whose launch is filled in part by assumption (today the primitive mask's
+  SGPR) counts `Hatch::ShaderApproximate`. A draw whose vertex entry
+  fetches counts `Hatch::VertexFetchAssumed` (design vertex-fetch.md F8).
 - Memory at t0 (built, not yet proven on a GPU, §9.9 step 7): title memory
   in place has no header and is one buffer for each allocation, so t0
   holds one region's dwords raw (`memory_image` in the tests) and its
@@ -1902,7 +1906,7 @@ The gap between these inputs and the console's is not a gap between host and int
 | What is assumed | Counted as |
 |---|---|
 | Rounding of `v_interp_p1/p2`: one rounding (fused), two roundings or extra precision | `Hatch::ShaderApproximate`: p1 and p2 run the `v_fma_f32` row (`input::INTERPOLATED_AS`), whose basis is not `Basis::Exact` |
-| I/J from the host rasteriser, not the console's; I/J in v0/v1 (PERSP_CENTER only); vertex 0..2 order; P10/P20 as correctly rounded fp32 differences; the plane through a rectangle's fourth corner | the new `Hatch::InterpolationAssumed`, once per made draw |
+| I/J from the host rasteriser, not the console's; I/J in v0/v1 (PERSP_CENTER only); vertex 0..2 order; P10/P20 as correctly rounded fp32 differences; the plane through a rectangle's fourth corner; the mark of waves of 32 lanes in a pixel's record (§12.4 step 88) | the new `Hatch::InterpolationAssumed`, once per made draw |
 
 Helper lanes need **no hatch**. Every way a helper's unknown values could reach the held lane is refused by name (§11.2). Rule 4 of §1 stays with the packing check, as it does today.
 
@@ -2092,14 +2096,15 @@ A pixel that reads I/J or a difference with no setup GS in its pipeline is `Draw
 **Counted hatches:**
 
 1. `Hatch::ShaderApproximate` (existing, no switch): `v_interp_p1/p2` as one rounding, through the `v_fma_f32` row (`input::INTERPOLATED_AS`), whose basis is not `Exact`. It goes, with the other stand-ins, when a captured run establishes the console's interpolator rounding. If the capture shows two roundings, `float.rs` gains an unfused row and the alias changes. The count stays until then. The f16 forms run the same row, and count the same way for two roundings more: p1ll's single float to nearest even, though the title's programs set the half-float mode toward zero for it, and p2's second rounding, to a half float.
-2. `Hatch::InterpolationAssumed` (new, in `crates/measure/src/lib.rs`, and listed in the census near line 247). It is counted once per made draw whose pixel lowering reads I/J or a P10/P20 slot. It covers:
+2. `Hatch::InterpolationAssumed` (new, in `crates/measure/src/lib.rs`, and listed in the census near line 247). It is counted once per made draw whose pixel lowering reads I/J or a P10/P20 slot, or whose pixel's record has the mark of waves of 32 lanes. It covers:
    - host-rasteriser I/J;
    - I/J in v0/v1 (PERSP_CENTER only, with `SPI_PS_INPUT_ENA/ADDR` not read);
    - the host GS vertex order;
    - P10/P20 as correctly rounded fp32 differences of vertex 0, or fp16 ones of each word for a parameter read as half floats (the record's `FP16_INTERP_MODE` is not read: the reads say it);
-   - the rectangle fourth-corner plane.
+   - the rectangle fourth-corner plane;
+   - the meaning of that mark (§12.4 step 88).
 
-   Removal text: *"Removed when the pixel stage record's input enables and the console's attribute and provoking-vertex state are read (draw-form §8 step 7), and a captured frame matches I/J and the interpolated values."*
+   Removal text: *"Removed when the pixel stage record's input enables and the console's attribute and provoking-vertex state are read (draw-form §8 step 7), a captured frame matches I/J and the interpolated values, and the mark's meaning is confirmed."*
 
 ### 11.7 Later: the full quad launch (not in these steps)
 
@@ -2386,7 +2391,7 @@ compute, and drawn from what the waves exported.
    run in the game.
 3. Built. `Lowered::mesh_waves` is the compute entry of a wave-form
    lowering, with the wave form's bindings: thread `x` runs wave `x % 2`
-   of group `LAUNCH_MESH_GROUP + x / 2` (a new launch tail dword, set by
+   of group `LAUNCH_FIRST_GROUP + x / 2` (a new launch tail dword, set by
    `Layout::mesh_launch`), its state from the launch block's head, then
    EXEC, `s3` and `v5` as `mesh::launch` sets them, by its constants.
    `mesh::assembly` is the fixed vertex entry, drawn
@@ -2633,7 +2638,7 @@ compute, and drawn from what the waves exported.
    is not open, it is over 4 GiB, or a driver refused unordered access on
    it, so `TitleMemory::open` placed it for reading only, logged once),
    and runs the dispatch in passes of at
-   most `COMPUTE_GROUPS_PER_PASS` (128, as many waves as a mesh pass;
+   most `COMPUTE_GROUPS_PER_PASS` (128, as many as a mesh pass has waves;
    proposed, not measured), each with its own launch block
    (`compute_pass_launches` since step 82: the SGPRs, the region, the
    pass's first group and the group's SGPR; `Arguments` when the ring is
@@ -8492,16 +8497,17 @@ compute, and drawn from what the waves exported.
 
     **The list's bound.** Mesh waves that stopped at their first load cost
     next to nothing; now they run whole programs, as many waves a pass as a
-    compute pass. So a mesh draw's passes count towards the 1,024 a host list
-    holds (step 82), and a mesh draw that would pass it starts a new list.
+    compute pass of groups of one wave. So a mesh draw's passes count towards
+    the 1,024 a host list holds (step 82), and a mesh draw that would pass it
+    starts a new list.
 
     The refusal lines of dispatches say "regions its waves are given" where
     they said "regions a dispatch is given", as both use them.
 
     Proof: unit tested, and each seen failing with its rule out: the eight
     registers; the waves kept read-only; the count of regions that answer a
-    32-bit address, in the text, in the block and from the resolver's rules; the
-    last region tried first, so that the first that gives an address wins;
+    32-bit address, in the text, in the block and from the resolver's rules;
+    the last region tried first, so that the first that gives an address wins;
     functions shared however small the program; no ninth region; the first
     group and each header of the block; the table slots kept from the
     container to the resolver, and a slot past 64 Ki refused; the buffers of a
@@ -8538,10 +8544,13 @@ compute, and drawn from what the waves exported.
     too; why that dword matters to that stack is not known. With the images
     of step 87, also under Wine: a mesh draw whose T# lies in its third
     region draws the triangles only once a dispatch has stored to that image
-    (seen failing with the T# looked for in the first two regions, and with
-    the waves' images not bound); and each wave of a pass reads the image of
-    a T# in its sixth region, or stops when only five answer (seen failing
-    with the later regions at the images' registers). Not run in the game,
+    (seen failing with the T# looked for in the first two regions, with two
+    regions taken to answer its 32-bit address, and with the waves' images
+    not bound); and each wave of a pass reads the image of a T# in its sixth
+    region, or stops when only five answer (seen failing with the later
+    regions at the images' registers). No test sees the host look for a T# by
+    a 32-bit address in more regions than answer one: it would then give an
+    image that no wave can name. Not run in the game,
     and no title entry was compiled by DXC. To read from the next run: the
     `description N: mesh waves given` lines, one a description, with each
     region, what it is for and each buffer not given whole (one that ends
@@ -8606,6 +8615,10 @@ compute, and drawn from what the waves exported.
     finds its T# in a region of its own, and a dispatch on the wide entry
     declares an image it stores to. These ran in a
     container with the real FXC on a software adapter, and in CI on WARP.
+    Joined with step 86, that execute has a second host list: the dispatch is
+    made again after the mesh draw, whose region it writes, and finds its
+    images there (seen failing in the container with the heap set on an
+    execute's first list only; not yet run on WARP).
     Seen failing without its rule, each: the tables swapped or not
     bound, the heap not set, the lists swapped, the level of a view, the
     levels written, the placeholder count, the texture last stored to, a
@@ -8751,13 +8764,18 @@ compute, and drawn from what the waves exported.
     compiled by FXC: each of the nine image accesses and the program of four
     images, with what the stores left, in waves of 32 lanes as in waves of
     64, and the pixel draws that sample and that interpolate half floats, in
-    both too. Of the programs in waves of 32 lanes one of the two parts
-    passes there. The other fails on the last bit of a float. Seven of the
-    eight parts in waves of 64 lanes fail too, on such a bit or on a refusal
-    that hangs on one, and so does the interpreter's own test of its float
-    arithmetic in that build, with no device in it.
-    Written for WARP and not yet run there: the accesses and the two draws in
-    waves of 32 lanes.
+    both too. So do step 87's dispatches through the title's own lists, as
+    passes of groups of two waves of 32 lanes: the second wave stores the
+    texels that the later draws and dispatches look at (seen failing with its
+    threads numbered as the first wave's). Of the programs in waves of 32
+    lanes one of the two parts passes there. The other fails on the last bit
+    of a float. Seven of the eight parts in waves of 64 lanes fail too, on
+    such a bit or on a refusal that hangs on one, and so does the
+    interpreter's own test of its float arithmetic in that build, with no
+    device in it.
+    Written for WARP and not yet run there: the accesses, the two draws and
+    those dispatches in waves of 32 lanes, and the five programs that the half
+    floats and the selects add to the 171.
     Not run in the game. To read from the next run: how far
     `ComputeUndescribed` falls (225 programs fewer); which stops name EXEC's
     upper half, and how many marked programs have none, as such a stop, a

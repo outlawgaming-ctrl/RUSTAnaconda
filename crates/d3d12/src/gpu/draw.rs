@@ -361,8 +361,8 @@ pub fn compute_root_signature(
 /// `anaconda_shader::lower_mesh`): the first five parameters of
 /// [`compute_root_signature`], then the buffer of each region after the
 /// second, `memory2` to `memory7` (t71 to t76, after the images',
-/// [`MESH_MEMORY_ROOTS`]), all read only: 21 of the 64 dwords a root signature holds
-/// (docs/shader-draw-form.md §12.4 step 86).
+/// [`MESH_MEMORY_ROOTS`]), all read only: 21 of the 64 dwords a root
+/// signature holds (docs/shader-draw-form.md §12.4 step 86).
 pub fn mesh_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
     let images = [image_range()];
     let mut parameters = wave_parameters(&images);
