@@ -78,8 +78,9 @@ fn turn() -> MutexGuard<'static, ()> {
 /// The corpus's programs are checked in this many parts, each a test of
 /// its own, so that a runner that gives each test a process (CI runs
 /// cargo-nextest on Windows) runs them on WARP side by side; in one process
-/// the parts take turns.
-const PARTS: usize = 4;
+/// the parts take turns. So many that, with no shader compiled before,
+/// each ends well inside CI's limit per test.
+const PARTS: usize = 8;
 
 #[test]
 fn every_program_of_part_0_leaves_each_wave_as_the_interpreter_does() {
@@ -99,6 +100,26 @@ fn every_program_of_part_2_leaves_each_wave_as_the_interpreter_does() {
 #[test]
 fn every_program_of_part_3_leaves_each_wave_as_the_interpreter_does() {
     every_program_of_part_leaves_each_wave_as_the_interpreter_does(3);
+}
+
+#[test]
+fn every_program_of_part_4_leaves_each_wave_as_the_interpreter_does() {
+    every_program_of_part_leaves_each_wave_as_the_interpreter_does(4);
+}
+
+#[test]
+fn every_program_of_part_5_leaves_each_wave_as_the_interpreter_does() {
+    every_program_of_part_leaves_each_wave_as_the_interpreter_does(5);
+}
+
+#[test]
+fn every_program_of_part_6_leaves_each_wave_as_the_interpreter_does() {
+    every_program_of_part_leaves_each_wave_as_the_interpreter_does(6);
+}
+
+#[test]
+fn every_program_of_part_7_leaves_each_wave_as_the_interpreter_does() {
+    every_program_of_part_leaves_each_wave_as_the_interpreter_does(7);
 }
 
 /// Every [`PARTS`]th program of the corpus from the `part`th compiles in
@@ -189,9 +210,8 @@ fn a_pixels_helper_lanes_leave_each_wave_as_the_interpreter_does() {
 }
 
 /// The corpus's writing programs are checked in this many parts, for the
-/// reason of [`PARTS`]: as one test they were the longest of the Windows
-/// run by minutes.
-const WRITING_PARTS: usize = 6;
+/// reason of [`PARTS`].
+const WRITING_PARTS: usize = 12;
 
 #[test]
 fn every_writing_program_of_part_0_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
@@ -221,6 +241,36 @@ fn every_writing_program_of_part_4_leaves_each_wave_and_its_memory_as_the_interp
 #[test]
 fn every_writing_program_of_part_5_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
     every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(5);
+}
+
+#[test]
+fn every_writing_program_of_part_6_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(6);
+}
+
+#[test]
+fn every_writing_program_of_part_7_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(7);
+}
+
+#[test]
+fn every_writing_program_of_part_8_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(8);
+}
+
+#[test]
+fn every_writing_program_of_part_9_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(9);
+}
+
+#[test]
+fn every_writing_program_of_part_10_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(10);
+}
+
+#[test]
+fn every_writing_program_of_part_11_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(11);
 }
 
 /// Every [`WRITING_PARTS`]th writing program from the `part`th compiles in
