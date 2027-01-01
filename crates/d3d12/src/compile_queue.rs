@@ -37,10 +37,11 @@ use crate::shader_compiler::queue_length;
 /// them within a [`Tier`]. A dispatch refused while its program compiles
 /// leaves the buffers it may write stale, so every later read of them is
 /// refused; a draw refused while its pipeline compiles costs only that
-/// draw. That holds for entries nothing is refused for yet: once a plain
-/// draw is, its entries rise to [`Tier::DrawRefused`], before compute, or
-/// they would wait for as long as compute entries keep coming
-/// (docs/shader-draw-form.md §12.4 step 70).
+/// draw. A plain draw's entries do not keep this order: the draw that
+/// queues them is refused for them, so they rise to
+/// [`Tier::DrawRefused`], before compute, or they would wait for as long
+/// as compute entries keep coming (docs/shader-draw-form.md §12.4 step
+/// 70).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Class {
     /// A compute program's entry.
@@ -1112,8 +1113,8 @@ mod tests {
 
     #[test]
     fn a_refused_draw_s_entry_goes_before_all_compute_but_the_wide_entries() {
-        // Step 70: the compute queue never emptied, so a draw refused
-        // while its entries compiled was refused for the whole run.
+        // Step 70: once the scene started the compute queue never emptied,
+        // so a draw refused while its entries compiled stayed refused.
         let mut queue = CompileQueue::new();
         let now = Instant::now();
         let jobs = [
