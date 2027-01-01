@@ -8395,9 +8395,9 @@ compute, and drawn from what the waves exported.
     software Vulkan adapter through a compiler other than the host's, every
     corpus program in both forms, the conversions on 471,040 values in both
     modes, and the geometry and pixel entries on 20,000 random primitives
-    gave the interpreter's bits. Written for WARP and not yet run there: a
-    triangle and a rectangle with a half-float attribute, each pixel against
-    the interpreter. Not run in the game. To read from the next run: how many
+    gave the interpreter's bits. On WARP, in Windows CI: a triangle and a
+    rectangle with a half-float attribute, each pixel against the
+    interpreter. Not run in the game. To read from the next run: how many
     scene descriptions still stop at `v_interp_p1ll_f16` and pipelines at
     `s_cselect_b64`, and what each stops at behind them.
 86. Built, a mesh draw's waves are given a region for each table their launch
@@ -8552,9 +8552,9 @@ compute, and drawn from what the waves exported.
     a description and a program of one number each said; and no more regions
     said to answer than are given.
 
-    The tests written for WARP were run under Wine, over vkd3d-proton on a
-    software Vulkan adapter, with the entries compiled by FXC; not on WARP,
-    which Windows CI does, and not on a graphics card. Passed there: both mesh
+    The tests written for WARP pass on it, in Windows CI. They were also run
+    under Wine, over vkd3d-proton on a software Vulkan adapter, with the
+    entries compiled by FXC; not on a graphics card. Passed there: both mesh
     test programs with their memory cut into eight regions, each register and
     export as the interpreter's; a load by a low half only the sixth region
     holds, which gives its dword when six regions answer and stops when five
@@ -8651,7 +8651,7 @@ compute, and drawn from what the waves exported.
     Joined with step 86, that execute has a second host list: the dispatch is
     made again after the mesh draw, whose region it writes, and finds its
     images there (seen failing in the container with the heap set on an
-    execute's first list only; not yet run on WARP).
+    execute's first list only; it passes on WARP too).
     Seen failing without its rule, each: the tables swapped or not
     bound, the heap not set, the lists swapped, the level of a view, the
     levels written, the placeholder count, the texture last stored to, a
@@ -8775,9 +8775,9 @@ compute, and drawn from what the waves exported.
     alone too, ten pixel programs with helper lanes, 48 writing programs, and
     the passes, with each register, the memory and the stops as the
     interpreter's. Left out there: four programs of signed atomics, which its
-    compiler turns into unsigned ones in waves of both sizes. Written for WARP
-    and not yet run there: the same 171 programs in both forms, the helper
-    programs, and the passes compiled by FXC and by DXC. The one line that
+    compiler turns into unsigned ones in waves of both sizes. On WARP, in
+    Windows CI: the same 171 programs in both forms, the helper programs, and
+    the passes compiled by FXC and by DXC. The one line that
     hands a dispatch's size to the check of its table slots is compiled for
     Windows only, and no test sees it.
 
@@ -8806,9 +8806,9 @@ compute, and drawn from what the waves exported.
     such a bit or on a refusal that hangs on one, and so does the
     interpreter's own test of its float arithmetic in that build, with no
     device in it.
-    Written for WARP and not yet run there: the accesses, the two draws and
-    those dispatches in waves of 32 lanes, and the five programs that the half
-    floats and the selects add to the 171.
+    On WARP, in Windows CI, all of these pass: the accesses, the two draws
+    and those dispatches in waves of 32 lanes, and both parts of the programs,
+    with the five that the half floats and the selects add to the 171.
 
     Proof of the join with steps 89 and 90: in the interpreter, in waves of 32
     lanes as in waves of 64, the level and the taps each quad asks for, the
@@ -8822,7 +8822,7 @@ compute, and drawn from what the waves exported.
     interpolated coordinate; a select into EXEC taken for a narrowing; and a
     wave asked for 64 lanes before its quads count as whole. Under Wine as
     above, in both sizes: the accesses of an image of several levels, and the
-    draw of step 90. In waves of 32 lanes neither was run on WARP yet.
+    draw of step 90. Both pass on WARP in both sizes, in Windows CI.
     Not run in the game. To read from the next run: how far
     `ComputeUndescribed` falls (225 programs fewer); which stops name EXEC's
     upper half, and how many marked programs have none, as such a stop, a
