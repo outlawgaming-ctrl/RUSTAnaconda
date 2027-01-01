@@ -423,7 +423,7 @@ fn draw_state(lowered: &Lowered, stops: u8) -> String {
         let _ = writeln!(text, "static const uint {name} = {value}u;");
     }
     text += &DRAW_STATE.replace("STOPS_REGISTER", &format!("u{stops}"));
-    text += crate::READ_MEMORY;
+    text += &crate::memory_state(false, lowered.regions);
     text += &lowered.program;
     text += COUNT_STOP;
     text += RUN_UNLESS_LIMITED;

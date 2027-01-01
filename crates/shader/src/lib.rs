@@ -92,7 +92,7 @@ pub use provenance::{Most, Provenance};
 pub use rect::{fourth, Corner, GeometryStop, Rect};
 pub use sample::{IMAGES_READ, IMAGES_STORED, IMAGE_REGISTER, WRITABLE_IMAGE_REGISTER};
 pub use state::{
-    compute_pass_launches, draw_launch, give_images, memory_image, mesh_pass_launch, Layout,
+    compute_pass_launches, draw_launch, give_images, memory_image, wide_draw_launch, Layout,
     Region, Slot, Stop, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, DRAW_PRIM_MASK, MEMORY1_REGISTER,
 };
 pub use survey::{survey, survey_inputs, Count, Survey, Tally};
@@ -161,7 +161,12 @@ pub const STATIC_SHAPE_BYTES: usize = 32 << 10;
 /// error on one such pixel entry. Below this every case keeps a function
 /// of its own with its literals, as before; above it the text of one
 /// function per instruction grows past what compilers and drivers take.
-/// Whole waves have their own bound, [`COMPUTE_SHARE_LEAST_BYTES`].
+/// Whole waves have their own bound, [`COMPUTE_SHARE_LEAST_BYTES`], and a
+/// wide vertex or pixel entry ([`LaneLaunch::wide`]) shares below this one
+/// in spite of it: eight regions written out in each case's own function
+/// came to 636 KB of code for a pixel of 216 dwords, shared to 132 KB
+/// (docs/shader-draw-form.md §12.4 step 93). What the indexed temporaries
+/// cost the GPU there is not measured.
 pub const SHARE_LEAST_BYTES: usize = 1 << 20;
 /// [`SHARE_LEAST_BYTES`] for whole waves, which run in a compute entry: a
 /// compute program's; a mesh pass's of eight regions share below it too
@@ -171,10 +176,11 @@ pub const SHARE_LEAST_BYTES: usize = 1 << 20;
 /// code (docs/shader-draw-form.md §12.4 steps 73, 77 and 86).
 pub const COMPUTE_SHARE_LEAST_BYTES: usize = 1 << 17;
 /// The most bytes of constant arrays, its shape tables and its
-/// instructions' own, with which a whole-wave entry that has no table
-/// buffers, a mesh pass's, shares functions under [`SHARE_LEAST_BYTES`]:
-/// a driver takes 64 KiB in a compute pipeline (§12.4 step 36), and the
-/// prelude's take less than the 2 KiB left.
+/// instructions' own, with which an entry that has no table buffers, a
+/// mesh pass's or a wide vertex or pixel entry, shares functions under
+/// [`SHARE_LEAST_BYTES`]: a driver takes 64 KiB in a compute pipeline
+/// (§12.4 step 36), and the prelude's take less than the 2 KiB left.
+/// Whether it takes more in a graphics pipeline is not known.
 pub const STATIC_ARRAY_BYTES: usize = 62 << 10;
 /// What a typed store's case counts for towards
 /// [`COMPUTE_SHARE_LEAST_BYTES`]: about 3 KB of text that calls
@@ -258,8 +264,8 @@ pub(crate) const FLOAT: &str = include_str!("float.hlsl");
 /// The helpers every lowered shader starts with, its memory reads
 /// (`regions.hlsl`) for at most three regions. Its comment that the block
 /// of a wave given two regions holds no third header is out of date: a mesh
-/// draw's does, which its pixel entry does not read. It stays, as
-/// [`PRELUDE_WIDE`]'s does.
+/// draw's does, and a plain draw's with one wide stage, which the other
+/// stage's entry does not read. It stays, as [`PRELUDE_WIDE`]'s does.
 const PRELUDE: &str = concat!(
     include_str!("float.hlsl"),
     include_str!("prelude.hlsl"),
@@ -279,10 +285,12 @@ const PRELUDE_WIDE: &str = concat!(
     include_str!("regions_wide.hlsl"),
     include_str!("prelude_rest.hlsl")
 );
-/// [`PRELUDE`] for a mesh shader's waves ([`lower_mesh`]), which are given
-/// as many regions as a wide compute entry and write none
-/// (`regions_read.hlsl`, §12.4 step 86). [`TRY_REGIONS`] in it stands for
-/// the steps that try each region ([`mesh::try_regions`]).
+/// [`PRELUDE`] for a mesh shader's waves ([`lower_mesh`]) and for a wide
+/// vertex or pixel entry ([`LaneLaunch::wide`]), which are given as many
+/// regions as a wide compute entry and write none (`regions_read.hlsl`,
+/// §12.4 steps 86 and 93; its comment names the mesh shader's waves alone
+/// and stays, as [`PRELUDE_WIDE`]'s does). [`TRY_REGIONS`] in it stands
+/// for the steps that try each region ([`mesh::try_regions`]).
 const PRELUDE_READ: &str = concat!(
     include_str!("float.hlsl"),
     include_str!("prelude.hlsl"),
@@ -395,6 +403,12 @@ pub struct LaneLaunch {
     /// coordinates are interpolated on them takes its footprint from
     /// their screen derivatives (docs/shader-draw-form.md §11.10).
     pub barycentrics: Option<u8>,
+    /// Whether the wave is given [`COMPUTE_REGIONS`] memory regions to
+    /// read at [`READ_MEMORY_REGISTERS`], as a mesh shader's waves
+    /// ([`lower_mesh`]), and not the first two alone: a lane whose launch
+    /// names a table after the first (docs/shader-draw-form.md §12.4 step
+    /// 93).
+    pub wide: bool,
 }
 
 /// [`lower_lane`]'s launch: a vertex's, in a wave of 64 lanes.
@@ -405,6 +419,7 @@ impl Default for LaneLaunch {
             wave: Wave::Wave64,
             pixel_quads: false,
             barycentrics: None,
+            wide: false,
         }
     }
 }
@@ -414,7 +429,7 @@ impl Default for LaneLaunch {
 /// a helper lane would hand on a value the wave does not have
 /// (`anaconda_wave::launch::HELPER_MASK` and the others).
 pub fn lower_lane_with(program: &[u32], step_limit: u32, launch: LaneLaunch) -> Lowered {
-    let mut emitter = Emitter::new(program, 1);
+    let mut emitter = Emitter::new(program, 1).wide(launch.wide);
     emitter.wave = launch.wave;
     emitter.pixel_quads = launch.pixel_quads;
     emitter.barycentrics = launch.barycentrics;
@@ -433,9 +448,9 @@ pub fn lower_fetching(program: &[u32], step_limit: u32, fetch: &Fetch) -> Lowere
 }
 
 /// [`lower_fetching`] for a wave launched with lane 0 alone, as
-/// [`lower_lane`].
-pub fn lower_lane_fetching(program: &[u32], step_limit: u32, fetch: &Fetch) -> Lowered {
-    lowered(Emitter::fetching(program, 1, fetch), step_limit)
+/// [`lower_lane`], given the regions [`LaneLaunch::wide`] says by `wide`.
+pub fn lower_lane_fetching(program: &[u32], step_limit: u32, fetch: &Fetch, wide: bool) -> Lowered {
+    lowered(Emitter::fetching(program, 1, fetch).wide(wide), step_limit)
 }
 
 /// [`lower_lane_fetching`] of a vertex program whose fetch hands back
@@ -447,8 +462,9 @@ pub(crate) fn lower_lane_behind_call(
     step_limit: u32,
     fetch: &Fetch,
     record: &InputRecord,
+    wide: bool,
 ) -> Result<Lowered, InputRefusal> {
-    let (emitter, cases) = reached(Emitter::fetching(program, 1, fetch));
+    let (emitter, cases) = reached(Emitter::fetching(program, 1, fetch).wide(wide));
     let scan = input::behind_call(&cases, record).ok_or(InputRefusal::NoCall)?;
     scan.result()?;
     // A call whose link the lowering refuses stops there for every wave.
@@ -526,7 +542,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     let own_entries = array_entries(&emitter.tables);
     let share = emitter.share_always || case_bytes >= least;
     let shaped = match shaped(share) {
-        // shortcut: a mesh pass's entry whose shared tables are past the bound keeps a function per instruction; bind it table buffers as a compute entry's when a run is held up by one.
+        // shortcut: a mesh pass's or a wide vertex or pixel entry whose shared tables are past the bound keeps a function per instruction; bind it table buffers as a compute entry's when a run is held up by one.
         shared
             if share
                 && !emitter.table_buffers
@@ -681,8 +697,8 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
 
 /// The memory regions' declarations and readers, before the program: for
 /// waves given writable memory [`compute::written_memory`] of `regions`,
-/// else read-only, [`READ_MEMORY`] or for a mesh shader's waves
-/// [`mesh::read_memory`] of `regions`.
+/// else read-only, [`READ_MEMORY`] or for a mesh shader's waves and a wide
+/// lane [`mesh::read_memory`] of `regions`.
 fn memory_state(writable: bool, regions: usize) -> String {
     match (writable, regions) {
         (true, _) => compute::written_memory(regions),
@@ -691,8 +707,8 @@ fn memory_state(writable: bool, regions: usize) -> String {
     }
 }
 
-/// The regions every entry but a compute program's and a mesh shader's
-/// waves is given ([`READ_MEMORY`]).
+/// The regions every entry is given ([`READ_MEMORY`]) but a compute
+/// program's, a mesh shader's waves and a wide lane's.
 const READ_REGIONS: usize = 2;
 
 pub(crate) const READ_MEMORY: &str = "
@@ -1051,9 +1067,10 @@ impl Lowered {
     /// [`WRITABLE_MEMORY_REGISTER`] and [`WRITABLE_MEMORY1_REGISTER`]
     /// instead, and the others of its [`COMPUTE_REGIONS`] as `memory2`
     /// and on at [`WRITABLE_MEMORY_REGISTERS`], and writes them. One
-    /// lowered for a mesh shader's waves ([`lower_mesh`]) reads eight, at
-    /// [`READ_MEMORY_REGISTERS`], by a mesh pass's launch block
-    /// ([`Layout::mesh_launch`]).
+    /// lowered for a mesh shader's waves ([`lower_mesh`]) or for a wide
+    /// lane ([`LaneLaunch::wide`]) reads eight, at
+    /// [`READ_MEMORY_REGISTERS`], by the launch block of
+    /// [`Layout::wide_launch`].
     ///
     /// For a program whose waves share a group ([`Lowered::shares_group`],
     /// §12.4 step 35) this entry runs each wave alone and once: it neither
@@ -1128,8 +1145,9 @@ impl Lowered {
     /// The memory regions the waves are given, each bound as its own
     /// buffer and given a header in the launch block:
     /// [`COMPUTE_REGIONS_FIRST`] for [`lower_compute`]'s,
-    /// [`COMPUTE_REGIONS`] for [`lower_compute_wide`]'s and
-    /// [`lower_mesh`]'s, and 2 for every other entry.
+    /// [`COMPUTE_REGIONS`] for [`lower_compute_wide`]'s, [`lower_mesh`]'s
+    /// and a wide lane's ([`LaneLaunch::wide`]), and 2 for every other
+    /// entry.
     pub fn memory_regions(&self) -> usize {
         self.regions
     }

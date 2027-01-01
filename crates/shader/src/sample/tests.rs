@@ -73,6 +73,7 @@ fn pixel_of(program: &[u32], wave: Wave) -> Lowered {
         wave,
         pixel_quads: true,
         barycentrics: Some(0),
+        wide: false,
     };
     lower_lane_with(program, STEPS, launch)
 }

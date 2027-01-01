@@ -132,7 +132,7 @@ fn a_mesh_lowerings_waves_read_eight_regions_and_agree_with_lower_on_the_rest() 
 #[test]
 fn only_the_low_regions_of_a_mesh_lowering_answer_a_32_bit_address() {
     let waves = lower_mesh(&[ENDPGM], STEP_LIMIT).mesh_waves().unwrap();
-    // The count is where `mesh_launch` puts it, after the last header.
+    // The count is where `wide_launch` puts it, after the last header.
     for line in [
         constant("MEMORY_REGIONS", COMPUTE_REGIONS),
         constant("LAUNCH_LOW_REGIONS", launch_region(COMPUTE_REGIONS)),
@@ -170,7 +170,7 @@ fn only_the_low_regions_of_a_mesh_lowering_answer_a_32_bit_address() {
     let expected: Vec<_> = expected.chain([last.to_string()]).collect();
     assert_eq!(steps.take(expected.len()).collect::<Vec<_>>(), expected);
     let regions = [crate::Region::NONE; 2];
-    let block = crate::mesh_pass_launch(&[], None, &regions, 2, 0);
+    let block = crate::wide_draw_launch(&[], None, &regions, 2, None, 0);
     assert_eq!(block.len(), launch_region(COMPUTE_REGIONS) + 1);
     assert_eq!(block.last(), Some(&2));
 }

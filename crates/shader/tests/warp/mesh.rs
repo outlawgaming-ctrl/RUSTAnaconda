@@ -71,7 +71,7 @@ fn pass_over(
     let code = compile(&lowered.mesh_waves().unwrap(), PROFILE).unwrap();
     let headers: Vec<_> = regions.iter().map(Region::of).collect();
     let layout = &lowered.layout;
-    let mut launch = layout.mesh_launch(head, &headers, low, FIRST_GROUP);
+    let mut launch = layout.wide_launch(head, &headers, low, None, FIRST_GROUP);
     // Kept until the pass has run, as the heap does not keep it.
     let texture = image.map(|image| {
         give_images(&mut launch, 1, &[Some(image.t)], &[]);
@@ -380,7 +380,7 @@ impl MeshDraw {
         let pixel = ps
             .pixel(&linkage, &targets, &PixelLaunch::default())
             .unwrap();
-        let root = draw_root_signature(device).unwrap();
+        let root = draw_root_signature(device, false).unwrap();
         let vs = compile(&vertex, VERTEX_PROFILE).unwrap();
         let ps_code = compile(&pixel, PIXEL_PROFILE).unwrap();
         let formats = Targets {

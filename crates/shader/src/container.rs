@@ -413,6 +413,25 @@ impl Evidence {
         }
     }
 
+    /// The launch of a vertex's or pixel's lane ([`Evidence::launch_sgprs`])
+    /// and the table slots its entry is lowered wide for
+    /// ([`DrawEntry::table_slots`]): none, so a narrow entry, unless the
+    /// launch names the table of a root parameter other than 0, as table
+    /// 0's region is the second every entry reads. When it does and its
+    /// slots are refused, so is the launch, as no region would be given for
+    /// what the entry reads there.
+    fn lane_launch(&self) -> (Result<StageMap, LaunchRefusal>, Vec<(u8, u16)>) {
+        let launch = self.launch_sgprs();
+        let later = |source: &sgprs::Source| matches!(source.kind, SourceKind::Table { parameter } if parameter != 0);
+        match &launch {
+            Ok(map) if map.sources.iter().any(later) => match self.table_slots() {
+                Ok(slots) => (launch, slots),
+                Err(why) => (Err(why), Vec::new()),
+            },
+            _ => (launch, Vec::new()),
+        }
+    }
+
     /// [`Evidence::launch_sgprs`] for a compute program, whose rows start
     /// at s4 ([`anaconda_pipeline::launch::compute_stage`]).
     pub fn compute_launch_sgprs(&self) -> Result<StageMap, LaunchRefusal> {
@@ -954,6 +973,15 @@ pub struct DrawEntry {
     /// container's user-SGPR table ([`Evidence::launch_sgprs`]), or why
     /// they are not taken.
     pub user_sgprs: Result<StageMap, LaunchRefusal>,
+    /// The descriptor table slots the stage's rows name, root parameter
+    /// and slot, once each ([`Evidence::table_slots`]): a wide entry is
+    /// given the regions of the tables and of the buffers in them
+    /// (docs/shader-draw-form.md §12.4 steps 86 and 93). A mesh shader's
+    /// entry is always wide; a vertex or pixel entry is
+    /// ([`LaneLaunch::wide`](crate::LaneLaunch::wide)) when its rows name
+    /// the table of a root parameter other than 0, and holds none here
+    /// when they do not.
+    pub table_slots: Vec<(u8, u16)>,
     /// What a pixel entry takes from a setup geometry entry
     /// ([`Lowered::setup`]): `None` when it reads no I, J, P10 or P20, so
     /// needs none, and for a vertex entry.
@@ -997,11 +1025,6 @@ pub struct MeshEntry {
     /// ([`Layout::wave_dwords`](crate::Layout::wave_dwords)): a pass of
     /// `groups` groups needs `2 * groups` of them.
     pub wave_dwords: usize,
-    /// The descriptor table slots the stage's rows name, root parameter
-    /// and slot, once each ([`Evidence::table_slots`]): a draw's waves are
-    /// given the regions of the buffers in them
-    /// (docs/shader-draw-form.md §12.4 step 86).
-    pub table_slots: Vec<(u8, u16)>,
 }
 
 impl DrawEntry {
@@ -1095,16 +1118,19 @@ pub fn vertex_entry(
             let marked = evidence.marked_otherwise();
             marked.map_err(|error| format!("not made: {error}"))?;
             let inputs = evidence.vertex_inputs();
-            let (lowered, fetch) = vertex_lowering(&shader.program, &inputs, layout, limits.vertex);
-            Ok(((evidence.launch_sgprs(), fetch), lowered))
+            let lane = evidence.lane_launch();
+            let wide = !lane.1.is_empty();
+            let (lowered, fetch) =
+                vertex_lowering(&shader.program, &inputs, layout, limits.vertex, wide);
+            Ok(((lane, fetch), lowered))
         });
     // The pixel takes in what the vertex hands on (`Linkage::handed_on`).
     let handed_on = vertex.as_ref().ok().map(|(_, lowered)| lowered.handed_on());
-    let vertex = vertex.and_then(|((user_sgprs, fetch), lowered)| {
+    let vertex = vertex.and_then(|((lane, fetch), lowered)| {
         let launch = Launch {
             vertex_index: Some(VERTEX_INDEX),
         };
-        let made = entry(lowered.vertex(&launch), &lowered, user_sgprs);
+        let made = entry(lowered.vertex(&launch), &lowered, lane);
         made.map(|made| DrawEntry { fetch, ..made })
     });
     (vertex, handed_on)
@@ -1133,6 +1159,7 @@ pub fn pixel_entry(
                 .unwritten(targets.len())
                 .map_err(|error| format!("not patched: {error}"))?;
             let wave = shader.evidence.marked_wave();
+            let launch = shader.evidence.lane_launch();
             let lane = crate::LaneLaunch {
                 wave: wave.map_err(|error| format!("not made: {error}"))?,
                 // The pixel's wave has helper lanes in its lane's quad
@@ -1140,16 +1167,12 @@ pub fn pixel_entry(
                 pixel_quads: true,
                 // Its I and J in v0 and v1, as its launch below gives them.
                 barycentrics: Some(0),
+                wide: !launch.1.is_empty(),
             };
             let lowered = crate::lower_lane_with(&program, limits.pixel, lane);
-            Ok((
-                shader.evidence.launch_sgprs(),
-                lowered,
-                unwritten,
-                lane.wave,
-            ))
+            Ok((launch, lowered, unwritten, lane.wave))
         });
-    pixel.and_then(|(user_sgprs, lowered, unwritten, wave)| {
+    pixel.and_then(|(lane, lowered, unwritten, wave)| {
         let linkage = Linkage {
             parameters: (0..PARAMETERS_OUT as u8).collect(),
             handed_on,
@@ -1172,11 +1195,7 @@ pub fn pixel_entry(
         let setup = lowered
             .setup(&linkage, &launch)
             .map_err(|e| format!("not made: {e}"))?;
-        let made = entry(
-            lowered.pixel(&linkage, &targets, &launch),
-            &lowered,
-            user_sgprs,
-        );
+        let made = entry(lowered.pixel(&linkage, &targets, &launch), &lowered, lane);
         made.map(|made| DrawEntry {
             setup,
             wave,
@@ -1225,16 +1244,15 @@ pub fn mesh_entry(
     let handed_on = mesh.as_ref().ok().map(|(_, lowered)| lowered.handed_on());
     let mesh = mesh.and_then(|((user_sgprs, table_slots), lowered)| {
         let waves_hlsl = lowered.mesh_waves().map_err(|e| format!("not made: {e}"))?;
-        let (user_sgprs, table_slots) = match table_slots {
+        let launch = match table_slots {
             Ok(slots) => (user_sgprs, slots),
             Err(why) => (user_sgprs.and(Err(why)), Vec::new()),
         };
-        let made = entry(crate::assembly(&lowered), &lowered, user_sgprs)?;
+        let made = entry(crate::assembly(&lowered), &lowered, launch)?;
         Ok(DrawEntry {
             mesh: Some(MeshEntry {
                 waves_hlsl,
                 wave_dwords: lowered.layout.wave_dwords(),
-                table_slots,
             }),
             ..made
         })
@@ -1873,14 +1891,20 @@ pub fn compute_line(entry: &Result<ComputeEntry, ComputeNotMade>) -> String {
 /// scan is lowered as with no layout, stopping at dword 0 with
 /// `NO_CALLEE`, beside the refusal. No layout, no record or `inputs`
 /// refused (the api's draw line says why): no fetch is tried.
-/// Either way a lane stops at `step_limit` steps.
+/// Either way a lane stops at `step_limit` steps and is given the regions
+/// [`LaneLaunch::wide`](crate::LaneLaunch::wide) says by `wide`.
 pub(crate) fn vertex_lowering(
     program: &[u32],
     inputs: &Result<Option<VertexInputs>, InputRefusal>,
     layout: Option<&InputLayout>,
     step_limit: u32,
+    wide: bool,
 ) -> (Lowered, Option<Result<Fetch, InputRefusal>>) {
-    let unfetched = || crate::lower_lane(program, step_limit);
+    let lane = crate::LaneLaunch {
+        wide,
+        ..Default::default()
+    };
+    let unfetched = || crate::lower_lane_with(program, step_limit, lane);
     let Some(layout) = layout else {
         return (unfetched(), None);
     };
@@ -1890,7 +1914,8 @@ pub(crate) fn vertex_lowering(
     let elements = layout.as_deref().ok();
     let fetched = input::plan(record, signature, elements).and_then(|plan| {
         let executable = plan.executable(record);
-        let lowered = crate::lower_lane_behind_call(program, step_limit, &executable, record)?;
+        let lowered =
+            crate::lower_lane_behind_call(program, step_limit, &executable, record, wide)?;
         Ok((lowered, plan))
     });
     match fetched {
@@ -1913,11 +1938,11 @@ fn stops_said(stops: &[Stop]) -> String {
 }
 
 /// The entry of `lowered` whose HLSL is `hlsl`, launched from
-/// `user_sgprs`, or why it is not made.
+/// `user_sgprs` and naming `table_slots`, or why it is not made.
 fn entry(
     hlsl: Result<String, DrawError>,
     lowered: &Lowered,
-    user_sgprs: Result<StageMap, LaunchRefusal>,
+    (user_sgprs, table_slots): (Result<StageMap, LaunchRefusal>, Vec<(u8, u16)>),
 ) -> Result<DrawEntry, String> {
     let hlsl = hlsl.map_err(|e| format!("not made: {e}"))?;
     Ok(DrawEntry {
@@ -1925,6 +1950,7 @@ fn entry(
         stops: lowered.stops().to_vec(),
         handed_on: lowered.handed_on(),
         user_sgprs,
+        table_slots,
         setup: None,
         wave: Wave::Wave64,
         fetch: None,

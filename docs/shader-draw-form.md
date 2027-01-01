@@ -121,7 +121,7 @@ What a draw entry is given:
 | launch scalars: the SGPRs the console sets before a wave starts, and the primitive mask | `launch` (t1), the block `Layout::launch` makes: the scalar head of a state as `Layout::store` makes it from a `Wave64`, then the tail (§9.6); a draw binds its own block by the root descriptor's address | SGPRs, VCC, M0, SCC, `PRIM_MASK` |
 | vertex index | `SV_VertexID`, from 0: the draw's start or base vertex moves the fetch's buffer instead (§4) | the VGPR `Launch::vertex_index` names |
 | a flat attribute channel | `nointerpolation uint4` input of the parameter it is linked to | its `Slot::Attribute` |
-| memory | `memory` (t0), one region's dwords raw, as the wave form, and `memory1` (t3), a draw's second region (its first descriptor table's), read where the first gives nothing (a mesh draw's waves read up to eight, §12.4 step 86); each region's base and size from the launch block's tail | `mem_dword` |
+| memory | `memory` (t0), one region's dwords raw, as the wave form, and `memory1` (t3), a draw's second region (its first descriptor table's), read where the first gives nothing (a mesh draw's waves, and an entry whose own launch names a later table, read up to eight, §12.4 steps 86 and 93); each region's base and size from the launch block's tail | `mem_dword` |
 
 The launch block is an image of the scalar head of a wave state, so the
 host fills it with the code that fills a test's waves. EXEC starts as the
@@ -1135,8 +1135,9 @@ method is proven.
   buffer not all inside the region a root view chose drops the draw as
   `Unresolved::FetchRegion` (`list::resolve::region_refusal`: the buffer
   must lie in the first region). A draw is given a second region at
-  `memory1` (t3): the title region of the first bound descriptor table
-  its launch map names (`list::resolve::table_address`), when that is not
+  `memory1` (t3): the title region of the bound descriptor table of the
+  least root parameter its launch map names
+  (`list::resolve::table_address`), when that is not
   the first region; a table's SGPR holds only its handle's low half, and
   the descriptors read through it point back at the first region, so the
   wave needs both. When that region is not open or is over 4 GiB, it is
@@ -1146,9 +1147,11 @@ method is proven.
   (`list::resolve::table_shadowed`, logged once a description), since a
   wave reads the first region first and would take its dword instead of
   the table's. With no second region `memory1` is bound to the
-  first's buffer under 0 dwords. A mesh draw's waves are given more (§12.4
-  step 86). With neither, the launch block itself is bound as memory
-  under a region of 0 dwords, so every read stops its lane, and the launch block and stop buffers
+  first's buffer under 0 dwords. A mesh draw, and a draw of a stage whose
+  launch names the table of a root parameter other than 0, is given a list
+  of up to eight (§12.4 steps 86 and 93). With neither, the launch block
+  itself is bound as memory under a region of 0 dwords, so every read stops
+  its lane, and the launch block and stop buffers
   from two mapped rings; the stops are read after the list's fence
   (`Resolve::ran`, `Hatch::ShaderStopped`). D3D12 checks nothing a resolver promises
   (formats, the root signature's layout, resource states, lifetimes); the
@@ -1211,9 +1214,10 @@ method is proven.
   `LAUNCH_REGION2` (all zero with none). A compute pass's block goes on
   with the headers of a wide entry's later regions and its dispatch's
   groups in x and in y (§12.4 steps 46 and 82, `Layout::compute_launch`),
-  a mesh pass's with the headers of its fourth to eighth regions and the
-  count of its regions that answer a 32-bit address (§12.4 step 86,
-  `Layout::mesh_launch`). Which root argument feeds which SGPR is data on
+  a mesh pass's, and that of a plain draw with an entry given eight
+  regions, with the headers of its fourth to eighth regions and the
+  count of its regions that answer a 32-bit address (§12.4 steps 86 and
+  93, `Layout::wide_launch`). Which root argument feeds which SGPR is data on
   `Launch`, read from the stage record's user-SGPR table (step 8). A draw
   whose launch is filled in part by assumption (today the primitive mask's
   SGPR) counts `Hatch::ShaderApproximate`. A draw whose vertex entry
@@ -2424,8 +2428,9 @@ compute, and drawn from what the waves exported.
 3. Built. `Lowered::mesh_waves` is the compute entry of a wave-form
    lowering, with the wave form's bindings: thread `x` runs wave `x % 2`
    of group `LAUNCH_FIRST_GROUP + x / 2` (a new launch tail dword, set by
-   `Layout::mesh_launch`), its state from the launch block's head, then
-   EXEC, `s3` and `v5` as `mesh::launch` sets them, by its constants.
+   `Layout::mesh_launch`, `wide_launch` since step 93), its state from the
+   launch block's head, then EXEC, `s3` and `v5` as `mesh::launch` sets
+   them, by its constants.
    `mesh::assembly` is the fixed vertex entry, drawn
    `DrawInstanced(GROUP_VERTICES, groups)`: it reads the waves at t4
    (`WAVES_REGISTER`), follows `mesh::assemble` rule for rule and in its
@@ -2467,7 +2472,8 @@ compute, and drawn from what the waves exported.
    signature gains `waves` at t4 (`WAVES_ROOT`), bound to `memory` for
    other draws. A dispatch runs in passes of at most
    `MESH_GROUPS_PER_PASS` (64, proposed, not measured) groups, each with
-   its own launch block (`mesh_pass_launch`, which carries the draw's
+   its own launch block (`mesh_pass_launch`, `wide_draw_launch` since
+   step 93, which carries the draw's
    SGPRs, regions and images; until step 87 a mesh program of images had no
    compute entry); each pass dispatches exactly two
    waves a group into one default-heap `waves` buffer a resolver keeps,
@@ -3247,7 +3253,8 @@ compute, and drawn from what the waves exported.
    8 after `stops`), and `mem_dword`, `mem_place`, the stores, the
    merges and the atomics reach it after the first two. A draw's and a
    mesh pass's entries are given two regions (`MEMORY_REGIONS`; a mesh
-   pass's waves eight since step 86), so
+   pass's waves eight since step 86, and a vertex or pixel entry whose
+   launch names a later table since step 93), so
    their reads never test the third. The interpreter still holds one run
    of memory; a test gives it one over the three regions' low halves.
    Proof: compiled and unit tested (a named slot holding a host-written
@@ -3744,7 +3751,8 @@ compute, and drawn from what the waves exported.
    error ("source register relative index temp register ... uninitialized").
    So cases share a function only once their text is
    `SHARE_LEAST_BYTES` (1 MiB) or more (whole waves from 128 KiB, steps
-   73 and 77); below it each case keeps a
+   73 and 77; an entry given eight regions to read from the first byte,
+   steps 86 and 93); below it each case keeps a
    function of its own with its literals, through the same rows table.
    In that run the large entry came to 436,555 chars, compiled by DXC in
    about 1 s, and its pipeline was made in about 2 s, where before the
@@ -7620,7 +7628,8 @@ compute, and drawn from what the waves exported.
     `COMPUTE_SHARE_LEAST_BYTES` (128 KiB). Step 31's reasons for 1 MiB
     do not hold there: a compute entry's registers are in a buffer, so
     an index read from a table makes no indexed temporary. Draw and lane
-    entries keep 1 MiB for those reasons; mesh waves entries, which have
+    entries keep 1 MiB for those reasons, but for those step 93 gives eight
+    regions, which share in spite of them; mesh waves entries, which have
     no table buffers (step 36), kept it until step 77. Both of a
     program's entries
     have the same cases (the region count reaches only the helpers), so
@@ -7981,8 +7990,8 @@ compute, and drawn from what the waves exported.
     it before is split there. Neither cost is measured. A load past the
     slots the rows name is not checked. A heap record past the heap's own
     region can still be served by a buffer's region by its low half, as
-    since step 43. Draws still get the first table's region only, and so
-    did mesh passes until step 86.
+    since step 43. Draws got the first table's region only: the waves of
+    mesh passes until step 86, vertex and pixel entries until step 93.
 
     Proof: unit tested, and each seen failing with its rule out: each
     table given its region once, in launch order, after those given; a
@@ -8415,8 +8424,9 @@ compute, and drawn from what the waves exported.
     those of the buffers in the slots the rows name. The resolver reads the
     slots from title memory as it makes the draw (`table_buffers`). A buffer
     that runs on into the next held commit is given that one too, by the walk
-    step 52 has for heap records. Only the named slots are read, each by
-    itself: a table may name a far one, and the bytes between two named ones
+    step 52 has for heap records. Only the named slots are read (each by
+    itself, until step 93 reads adjacent ones together): a table may name a
+    far one, and the bytes between two named ones
     need not be readable. The regions are bound for reading only: a
     mesh shader's waves write no title memory, and their stores stop by name
     as before.
@@ -8428,7 +8438,8 @@ compute, and drawn from what the waves exported.
     have a lowering (`lower_mesh`), a prelude text (`regions_read.hlsl`) and a
     root signature (`mesh_root_signature`, 21 of 64 dwords) of their own.
     The texts of plain draws, of the assembly and pixel entries and of every
-    compute entry are the old ones, byte for byte. The waves' images (step
+    compute entry are the old ones, byte for byte (step 93 gives some vertex
+    and pixel entries this form). The waves' images (step
     87) keep their registers, t7 to t70, so the third region and each after
     it are read at t71 to t76.
 
@@ -8496,12 +8507,9 @@ compute, and drawn from what the waves exported.
     counts `Hatch::SlotInNoCommitPassedOver`, as a dispatch's does. No switch
     and no new hatch.
 
-    **Limits.** The pixel entry of a mesh pipeline still reads the root
-    view's region and the first table's only, and a read elsewhere stops its
-    lane, counted. Six more root views would fit its root signature (28 of 64
-    dwords), but its text is shared with plain draws, its graphics state is
-    made on the replay thread and not on a worker, and no mesh description
-    with a pixel shader in run 334 is free of another stop. A slot whose view
+    **Limits.** Until step 93 the pixel entry of a mesh pipeline read the
+    root view's region and the first table's only, and a read elsewhere
+    stopped its lane, counted. A slot whose view
     creation the host did not serve is not known to the resolver, so a wave is
     given the buffer the slot's bytes name. Mesh waves report no address at a
     stop, so they learn no commit as compute programs do (step 56). A heap
@@ -8584,7 +8592,8 @@ compute, and drawn from what the waves exported.
     a 32-bit address in more regions than answer one: it would then give an
     image that no wave can name. Not run in the game,
     and no title entry was compiled by DXC. To read from the next run: the
-    `description N: mesh waves given` lines, one a description, with each
+    `description N: mesh waves given` lines (`waves given` since step 93,
+    which has them for plain draws too), one a description, with each
     region, what it is for and each buffer not given whole (one that ends
     `the entry's regions full` says eight are too few); the `memory:` lines
     that start with a description, which are the new refusals; whether the
@@ -9000,3 +9009,162 @@ compute, and drawn from what the waves exported.
     computed, interpolated as half floats or read past a branch, the `textures
     loaded so far` line for whole chains, the frame time, and a picture: wrong
     levels show as shimmer or blur, wrong taps as blur on slanted ground.
+93. Built, a vertex or pixel entry whose stage names more tables than the
+    first is given a region for each and for the buffers those tables name,
+    as a compute dispatch (step 80) and a mesh draw's waves (step 86) are.
+    Two kinds of entry still had the root view's commit and the first table's
+    alone: the pixel entry of every mesh pipeline, and the vertex and pixel
+    entries of plain draws. In run 334 all 22,352 descriptions of a mesh
+    pipeline with a pixel have a pixel stage that names table 1, and 20,375
+    of them table 2. Of 54,901 plain descriptions with a pixel, 2,642 name a
+    table past the first. They are few but the scene's: of the 365
+    descriptions the scene's draws asked for and were refused, 224 are of
+    mesh pipelines with a pixel and 59 of these plain ones. Such an entry
+    stops at its first load through the later table.
+
+    **The rule**, for each stage alone and from its container: an entry reads
+    eight regions when its own launch rows name the descriptor table of a
+    root parameter other than 0 (`Evidence::lane_launch`), and two when they
+    do not. A mesh stage reads eight always, as since step 86. So whoever
+    keeps an entry by its container and targets needs no more to tell the two
+    forms apart. An entry of eight regions has step 86's read-only form
+    (`regions_read.hlsl`, t0, t3 and t71 to t76); nothing in the HLSL files
+    changed.
+
+    **One list a draw.** A draw with such an entry gets one list of regions,
+    in its one launch block, which both stages read (`given_regions`): the
+    root view's or the fetched vertex buffer's, the first table's, then each
+    further table's either stage names, then the buffers of the named slots.
+    The slots of the vertex or mesh stage come first and then those the pixel
+    stage alone names, as the list ends at eight: a pixel that misses a
+    buffer loses itself, and a wave that misses one its whole group. In run
+    334, 1,680 mesh descriptions have a slot of table 1 that only the pixel
+    names, which in one sorted list would come before the mesh stage's
+    table 2. A stage of two regions beside one of eight reads the first two
+    of the list. So that these are the ones it had, the second region is now
+    that of the bound table of the least root parameter and not of the first
+    SGPR; the two are the same in every row of run 334. A table both stages
+    name in an SGPR each is given, read and counted once.
+
+    **A second root signature** (`root_signature`): the old parameters and
+    six more root views, 28 of 64 dwords, for a pipeline with an entry of
+    eight regions. Every other pipeline keeps the old signature, and its
+    draws the old launch block, text and path through the resolver but for
+    one test.
+
+    **The slots are read in runs.** A mesh draw of run 334 names 207 slots at
+    the middle, and each took a lookup of its page. Adjacent named slots are
+    now one read, about three a draw. No byte between two runs is read, as
+    before, and a run that no one commit holds, as where a table runs on into
+    the next, is read slot by slot. This is for mesh draws too.
+
+    **Shared functions, against a written rule.** Steps 31 and 73 keep a draw
+    entry's functions unshared below 1 MiB of case text, as its registers are
+    an array and not a buffer: an index read from a table makes indexed
+    temporaries, slower on the GPU, and FXC once failed on such a pixel
+    entry. Steps 77 and 86 could share since a wave's registers are in a
+    buffer. That does not hold here. These entries share all the same, while
+    their constant arrays fit the 62 KiB of step 77, as eight tests at each
+    load would cost more. DXC (`-O0`) under Wine in a container, over made-up
+    programs, DXIL and time:
+
+    | entry | two regions | eight, written out | eight, shared: built |
+    |---|---|---|---|
+    | pixel, 112 dwords, 4 images | 196 KB, 1.4 s | 318 KB, 2.9 s | 88 KB, 0.6 s |
+    | pixel, 400 dwords, 12 images | 692 KB, 9.4 s | 1,201 KB, 17.2 s | 177 KB, 1.4 s |
+    | pixel, 768 dwords, 20 images | 1,340 KB, 33.3 s | 2,370 KB, 55.6 s | 270 KB, 1.9 s |
+    | vertex, 324 dwords | 481 KB, 5.6 s | 908 KB, 13.3 s | 35 KB, 0.2 s |
+
+    The title's are larger: those the scene asked for have 1,306 dwords at
+    the middle for mesh draws and 6,378 for plain ones. A program of over
+    about 2,000 passes 1 MiB, as over half of the plain ones and a quarter of
+    the others do, and was shared already; there the step adds about 4 % of
+    code (5,728 dwords: 362 KB before, 375 KB now). What a shared case costs
+    the GPU in a pixel is not measured.
+
+    **What is refused and was drawn before.** Each case of step 86's list, as
+    `Memory`, now for plain draws with such an entry and for slots only a
+    pixel names; and a vertex or pixel stage that names a later table and a
+    slot past 64 Ki, as `LaunchSgprs`. A stage of table 0 alone with such a
+    slot is made as before. The rows do not say which slots an entry reads,
+    so a draw that was right can be refused over leftover bytes in a slot it
+    never reads. A named buffer not given to its end is not refused, and
+    counts `Hatch::SlotInNoCommitPassedOver`, as in step 86; a pixel that
+    reads the missing part stops, counted. No switch and no new hatch.
+
+    **Limits.**
+
+    - 217 of the 224 mesh pixels and 43 of the 59 plain ones the scene asked
+      for launch with a row of kind 5, left 0 in a graphics stage. Their stop
+      moves from the first later table to the load through that register, so
+      this step alone will not give most of the scene its colour. What the
+      register holds there is not known.
+    - **Wrong bytes with no stop.** A load through an SGPR left 0 has an
+      address near 0, which any region that answers a 32-bit address and
+      covers that low half serves, and the title's main commit covers it in
+      run 334. That holds for a first region of every draw today; what is new
+      is that these draws get that far, and that a later table's commit may
+      answer. Of the 2,671 plain descriptions with such an entry 220 fetch
+      their vertices, have no root view and have a row of kind 5; none of
+      them is one the scene asked for. No hatch names it for a plain draw.
+    - Constant arrays over 64 KiB. A driver refused compute pipelines of more
+      (step 36), and draw entries have no table buffers. A pixel of about
+      2,600 dwords or more has more, before this step as after it. No run has
+      made such a graphics pipeline, so whether the driver takes it is open.
+    - A graphics pipeline is made on the replay thread. The times of 0 to
+      2 ms seen so far are the driver's cache. Each of these texts is new to
+      it, and about 220 pixel texts at step 73's rate come to minutes in the
+      first run, which the title's own watchdog may end. The old texts would
+      have cost about as much. Moving that work to a worker, as step 55 did
+      for the waves, is a step of its own and best taken before that run.
+    - A region is a whole commit, and more of them are noted as read, so more
+      lists are split before a dispatch that writes one. Pixels that stopped
+      at their first load now run whole programs.
+
+    The time it takes to give a draw its list, or refuse it there, is counted
+    in the `[measure] replay:` line: `draw regions N totalling T ms, longest
+    L ms` (`draw regions busy` while the resolver is at work).
+
+    Proof: unit tested, and each seen failing with its rule out: the form of a
+    vertex entry, fetching or not, and of a pixel entry by its rows, for a
+    later table beside table 0 and alone, and the old text byte for byte with
+    table 0 only; a slot past 64 Ki in either kind of stage; functions shared
+    in the small; the block with its vertex buffer, every header and then the
+    count; the slots from the container to the resolver, each stage's once,
+    the first stage's before the pixel's, and none for a draw of two regions;
+    the second region by the least parameter; a table named twice taken once;
+    the last free region given to the first stage's buffer and not the
+    pixel's; a run of slots read at once, nothing between two runs, and a run
+    through two commits slot by slot. Besides the pinned digests, 7,960 texts
+    of the forms that should not change, of 886 test programs as lanes,
+    vertices, pixels, compute programs, mesh waves and their assembly, were
+    made by this tree and by the one before it, and are the same.
+
+    The tests written for WARP were run under Wine, over vkd3d-proton on a
+    software Vulkan adapter with the entries compiled by FXC; not on WARP,
+    which Windows CI does, and not on a graphics card. Passed there: points, a
+    triangle and the sampling pixel in waves of 64 and 32 lanes, with their
+    memory cut into eight regions, the first dwords in the last, as the
+    interpreter's (seen failing with the last region not bound); a pixel's
+    load by a low half only the sixth region holds, drawn when six answer and
+    not when five do, beside a vertex entry of two regions (seen failing with
+    the count in another place). Through the resolver: the pixel of a mesh
+    draw coloured through a table it alone names, table and buffer in commits
+    of their own; a plain draw with a fetched vertex buffer, a position
+    through one table and a colour through another; a pixel whose T#s lie in
+    its third region; a draw of each form in turn in one list; a named slot in
+    no held commit passed over, counted; the later table in none refused; and
+    a dispatch that writes the later commit starting a new list. Seen failing:
+    the later regions not bound, the pixel's slots or its table left out, the
+    T#s looked for in the first two regions, the old block, one root signature
+    for both, the slot not counted, and two regions noted as read. Not run in
+    the game, and no title entry was compiled.
+
+    To read from the next run: the names of the pixel stops, and whether a
+    load from memory not given is among them; the `waves given` lines of
+    plain descriptions; the `draw regions` times; the
+    `SlotInNoCommitPassedOver` and `list splits` counts and the GPU waits; the
+    `memory:` lines that start with a description; the `ps_6_0` compile lines;
+    `made in N ms` on the `host pipeline` lines and the calling-thread
+    creates, the times from the second run on; and any refused pipeline whose
+    pixel has over 64 KiB of constant arrays.

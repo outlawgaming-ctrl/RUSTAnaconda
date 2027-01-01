@@ -6,7 +6,10 @@
 use super::*;
 use crate::container::{vertex_lowering, InputLayout, VertexInputs, VERTEX_INDEX};
 use crate::emit::NO_CALLEE;
-use crate::{lower_lane, lower_lane_fetching, DrawError, Launch, Lowered, Slot, Stop};
+use crate::{
+    lower_lane, lower_lane_fetching, DrawError, Launch, Lowered, Slot, Stop, COMPUTE_REGIONS,
+    READ_MEMORY_REGISTERS,
+};
 use anaconda_wave::fetch::{Format, FETCH_RANGE};
 use anaconda_wave::jump::{link, LINK_DESTINATION};
 use anaconda_wave::launch::LANE_NOT_LAUNCHED;
@@ -93,7 +96,7 @@ fn the_plan_becomes_what_the_interpreter_runs() {
 #[test]
 fn the_fetch_is_lowered_in_place_of_the_call_and_the_layout_holds_what_follows() {
     let fetch = three_fetch();
-    let lowered = lower_lane_fetching(&CALL_THEN_READ_V4, STEP_LIMIT, &fetch);
+    let lowered = lower_lane_fetching(&CALL_THEN_READ_V4, STEP_LIMIT, &fetch, false);
     // Not a stop for every wave: dword 1 is reached, and the layout holds
     // the vertex index, every input VGPR and what follows reads.
     assert_eq!(refusals(&lowered), FETCHED_STOPS);
@@ -128,7 +131,7 @@ fn the_fetch_is_lowered_in_place_of_the_call_and_the_layout_holds_what_follows()
 fn unsigned_bytes_are_written_as_they_are_without_the_table() {
     let mut fetch = three_fetch();
     fetch.inputs[1].format = Format::Uint8x4;
-    let lowered = lower_lane_fetching(&CALL_THEN_READ_V4, STEP_LIMIT, &fetch);
+    let lowered = lower_lane_fetching(&CALL_THEN_READ_V4, STEP_LIMIT, &fetch, false);
     let text = fetch_text(&lowered);
     let v = |reg| lowered.layout.first(Slot::Vgpr(reg)).unwrap();
     let to: Vec<String> = [4, 5, 6, 8, 9, 10, 11, 12, 13]
@@ -146,7 +149,7 @@ fn unsigned_bytes_are_written_as_they_are_without_the_table() {
 
 #[test]
 fn the_fetch_reads_each_used_component_by_its_format() {
-    let lowered = lower_lane_fetching(&CALL_THEN_READ_V4, STEP_LIMIT, &three_fetch());
+    let lowered = lower_lane_fetching(&CALL_THEN_READ_V4, STEP_LIMIT, &three_fetch(), false);
     let text = fetch_text(&lowered);
     let v = |reg| lowered.layout.first(Slot::Vgpr(reg)).unwrap();
     assert!(text.contains(&format!("uint n = ld({}u + lane);", v(VERTEX_INDEX))));
@@ -210,7 +213,7 @@ fn unused_components_and_floats_alone_read_and_declare_nothing_more() {
     let mut fetch = three_fetch();
     fetch.inputs[0].used = 0b101;
     fetch.inputs.remove(1);
-    let lowered = lower_lane_fetching(&CALL_THEN_READ_V4, STEP_LIMIT, &fetch);
+    let lowered = lower_lane_fetching(&CALL_THEN_READ_V4, STEP_LIMIT, &fetch, false);
     assert!(fetch_text(&lowered).contains("d < 4u"));
     // x and z: y is not used.
     assert!(lowered
@@ -221,7 +224,7 @@ fn unused_components_and_floats_alone_read_and_declare_nothing_more() {
     // Normalised bytes none of which is used: no dword is read.
     let mut fetch = three_fetch();
     fetch.inputs[1].used = 0;
-    let lowered = lower_lane_fetching(&CALL_THEN_READ_V4, STEP_LIMIT, &fetch);
+    let lowered = lower_lane_fetching(&CALL_THEN_READ_V4, STEP_LIMIT, &fetch, false);
     assert!(lowered
         .hlsl()
         .contains("static const uint FETCH_OFFSETS[5] = { 0u, 4u, 8u, 16u, 20u };"));
@@ -236,11 +239,11 @@ fn a_call_with_no_plan_or_not_at_dword_0_still_stops_with_no_callee() {
     assert!(!unfetched.hlsl().contains("fetch("));
     // A call past dword 0 is not the fetch's.
     let later = [NOP, CALL, ENDPGM];
-    let lowered = lower_lane_fetching(&later, STEP_LIMIT, &three_fetch());
+    let lowered = lower_lane_fetching(&later, STEP_LIMIT, &three_fetch(), false);
     assert_eq!(refusals(&lowered), [(1, NO_CALLEE)]);
     assert!(!lowered.hlsl().contains("fetch("));
     // Nor is any other instruction at dword 0.
-    let lowered = lower_lane_fetching(&[NOP, ENDPGM], STEP_LIMIT, &three_fetch());
+    let lowered = lower_lane_fetching(&[NOP, ENDPGM], STEP_LIMIT, &three_fetch(), false);
     assert!(lowered.stops().is_empty());
     assert!(!lowered.hlsl().contains("fetch("));
 }
@@ -255,7 +258,7 @@ fn v0_holds_the_vertex_index_with_and_without_sv_vertex_id() {
             vertex_id,
             ..three_fetch()
         };
-        let lowered = lower_lane_fetching(&CALL_THEN_READ_V4, STEP_LIMIT, &fetch);
+        let lowered = lower_lane_fetching(&CALL_THEN_READ_V4, STEP_LIMIT, &fetch, false);
         let v0 = lowered.layout.first(Slot::Vgpr(VERTEX_INDEX)).unwrap();
         let text = lowered.vertex(&launch).unwrap();
         assert!(text.contains(&format!("st({v0}u, vertex);")), "{vertex_id}");
@@ -300,7 +303,7 @@ fn an_image_access_behind_the_fetch_is_in_the_vertex_entry() {
         ];
         let program = [&[CALL][..], &LOAD_T, &sampler, &access, &[ENDPGM]].concat();
         let (lowered, fetch) =
-            vertex_lowering(&program, &three_inputs(), Some(&layout), STEP_LIMIT);
+            vertex_lowering(&program, &three_inputs(), Some(&layout), STEP_LIMIT, false);
         assert_eq!(fetch, Some(plan_of(&three_layout())), "{name}");
         assert_eq!(lowered.images().len(), 1, "{name}");
         let launch = Launch {
@@ -319,6 +322,7 @@ fn a_draw_entry_is_lowered_with_its_plan_once_the_scan_passes() {
         &three_inputs(),
         Some(&layout),
         STEP_LIMIT,
+        false,
     );
     assert_eq!(fetch, Some(plan_of(&three_layout())));
     assert_eq!(refusals(&lowered), FETCHED_STOPS);
@@ -328,6 +332,7 @@ fn a_draw_entry_is_lowered_with_its_plan_once_the_scan_passes() {
         &three_inputs(),
         Some(&layout),
         STEP_LIMIT,
+        false,
     );
     let link_read = InputRefusal::LinkRead {
         at: 1,
@@ -336,11 +341,12 @@ fn a_draw_entry_is_lowered_with_its_plan_once_the_scan_passes() {
     assert_eq!(fetch, Some(Err(link_read)));
     assert_eq!(refusals(&lowered), [(0, NO_CALLEE)]);
     let reads_v7 = [CALL, copy_to_v20(7), ENDPGM];
-    let (_, fetch) = vertex_lowering(&reads_v7, &three_inputs(), Some(&layout), STEP_LIMIT);
+    let (_, fetch) = vertex_lowering(&reads_v7, &three_inputs(), Some(&layout), STEP_LIMIT, false);
     let registers = vec!["v7".to_string()];
     assert_eq!(fetch, Some(Err(InputRefusal::FetchReads { registers })));
     // A record with no call at dword 0.
-    let (lowered, fetch) = vertex_lowering(&[ENDPGM], &three_inputs(), Some(&layout), STEP_LIMIT);
+    let (lowered, fetch) =
+        vertex_lowering(&[ENDPGM], &three_inputs(), Some(&layout), STEP_LIMIT, false);
     assert_eq!(fetch, Some(Err(InputRefusal::NoCall)));
     assert!(lowered.stops().is_empty());
     // The plan refuses.
@@ -350,6 +356,7 @@ fn a_draw_entry_is_lowered_with_its_plan_once_the_scan_passes() {
         &three_inputs(),
         Some(&unread),
         STEP_LIMIT,
+        false,
     );
     assert_eq!(fetch, Some(Err(InputRefusal::Layout)));
     assert_eq!(refusals(&lowered), [(0, NO_CALLEE)]);
@@ -360,17 +367,20 @@ fn a_draw_entry_is_lowered_with_its_plan_once_the_scan_passes() {
         &refused_inputs,
         Some(&layout),
         STEP_LIMIT,
+        false,
     );
     assert_eq!(fetch, None);
     assert_eq!(refusals(&lowered), [(0, NO_CALLEE)]);
     // A call whose link the lowering refuses: the fetch is not lowered.
     let to_vcc = [CALL_TO_VCC, copy_to_v20(4), ENDPGM];
-    let (lowered, fetch) = vertex_lowering(&to_vcc, &three_inputs(), Some(&layout), STEP_LIMIT);
+    let (lowered, fetch) =
+        vertex_lowering(&to_vcc, &three_inputs(), Some(&layout), STEP_LIMIT, false);
     assert_eq!(fetch, Some(Err(InputRefusal::NoCall)));
     assert_eq!(refusals(&lowered), [(0, LINK_DESTINATION)]);
     // A way back to the call would fetch again from v0 as it is then.
     let again = [CALL_FROM_S8, ZERO_V0, BACK_TO_0];
-    let (lowered, fetch) = vertex_lowering(&again, &three_inputs(), Some(&layout), STEP_LIMIT);
+    let (lowered, fetch) =
+        vertex_lowering(&again, &three_inputs(), Some(&layout), STEP_LIMIT, false);
     let link_read = InputRefusal::LinkRead {
         at: 0,
         mnemonic: "s_swappc_b64",
@@ -379,11 +389,38 @@ fn a_draw_entry_is_lowered_with_its_plan_once_the_scan_passes() {
     assert_eq!(refusals(&lowered), [(0, NO_CALLEE)]);
 }
 
+/// What this proves (§12.4 step 93): a vertex entry asked for wide is so
+/// whether its fetch is taken, refused or not tried, and stops where the
+/// narrow one does.
+#[test]
+fn a_wide_vertex_entry_declares_every_region_fetching_or_not() {
+    let layout: InputLayout = Ok(three_layout());
+    for (program, layout) in [
+        (CALL_THEN_READ_V4, Some(&layout)),
+        ([CALL, READ_S4, ENDPGM], Some(&layout)),
+        (CALL_THEN_READ_V4, None),
+    ] {
+        let made = |wide| vertex_lowering(&program, &three_inputs(), layout, STEP_LIMIT, wide);
+        let ((narrow, tried), (wide, wide_tried)) = (made(false), made(true));
+        assert_eq!(tried, wide_tried);
+        assert_eq!(refusals(&narrow), refusals(&wide));
+        let regions = |lowered: &Lowered| {
+            let launch = Launch {
+                vertex_index: Some(VERTEX_INDEX),
+            };
+            let text = lowered.vertex(&launch).unwrap();
+            let declared = |register: &u8| text.contains(&format!("register(t{register})"));
+            READ_MEMORY_REGISTERS.iter().filter(|r| declared(r)).count()
+        };
+        assert_eq!((regions(&narrow), regions(&wide)), (2, COMPUTE_REGIONS));
+    }
+}
+
 #[test]
 fn a_program_lowered_without_a_fetch_is_not_changed() {
     for program in [&[NOP, ENDPGM][..], &[NOP, CALL, ENDPGM]] {
         let unfetched = lower_lane(program, STEP_LIMIT);
-        let fetching = lower_lane_fetching(program, STEP_LIMIT, &three_fetch());
+        let fetching = lower_lane_fetching(program, STEP_LIMIT, &three_fetch(), false);
         assert_eq!(unfetched.hlsl(), fetching.hlsl());
         assert!(!unfetched.hlsl().contains("LAUNCH_BUFFER"));
         assert!(!unfetched.hlsl().contains("fetch_dword"));
@@ -395,18 +432,24 @@ fn a_wave_launched_whole_has_no_launch_check_in_its_fetch() {
     let whole = crate::lower_fetching(&CALL_THEN_READ_V4, STEP_LIMIT, &three_fetch());
     assert!(!fetch_text(&whole).contains("outside_launched"));
     assert_eq!(refusals(&whole), [(0, FETCH_RANGE), (0, NOT_GIVEN)]);
-    let lane = lower_lane_fetching(&CALL_THEN_READ_V4, STEP_LIMIT, &three_fetch());
+    let lane = lower_lane_fetching(&CALL_THEN_READ_V4, STEP_LIMIT, &three_fetch(), false);
     assert!(fetch_text(&lane).contains("refused = outside_launched() ? 3u : 0u;"));
 }
 
 #[test]
 fn with_no_layout_or_no_record_no_fetch_is_tried() {
-    let (lowered, fetch) = vertex_lowering(&CALL_THEN_READ_V4, &three_inputs(), None, STEP_LIMIT);
+    let (lowered, fetch) =
+        vertex_lowering(&CALL_THEN_READ_V4, &three_inputs(), None, STEP_LIMIT, false);
     assert_eq!(fetch, None);
     assert_eq!(refusals(&lowered), [(0, NO_CALLEE)]);
     let layout: InputLayout = Ok(three_layout());
-    let (lowered, fetch) =
-        vertex_lowering(&CALL_THEN_READ_V4, &Ok(None), Some(&layout), STEP_LIMIT);
+    let (lowered, fetch) = vertex_lowering(
+        &CALL_THEN_READ_V4,
+        &Ok(None),
+        Some(&layout),
+        STEP_LIMIT,
+        false,
+    );
     assert_eq!(fetch, None);
     assert_eq!(refusals(&lowered), [(0, NO_CALLEE)]);
 }

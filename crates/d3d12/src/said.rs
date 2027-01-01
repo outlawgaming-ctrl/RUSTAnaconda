@@ -61,7 +61,7 @@ pub enum RegionRefusal {
     /// A named buffer lies in none of the regions given, which are
     /// already the most the entry holds: for a program three
     /// (`anaconda_shader::COMPUTE_REGIONS_FIRST`) until its wide entry is
-    /// made, then `anaconda_shader::COMPUTE_REGIONS`, as for a mesh draw.
+    /// made, then `anaconda_shader::COMPUTE_REGIONS`, as for a wide draw.
     PastMost {
         /// The buffer, its root table and slot.
         buffer: Span,
@@ -208,8 +208,8 @@ impl fmt::Display for RegionRefusal {
 /// The end of a line on a table or heap whose low half carries.
 const CARRIES: &str = "starts at or above 4 GiB and its low half plus its bytes cross 4 GiB";
 
-/// The end of a line on what is past the most `regions` a dispatch's or a
-/// mesh draw's waves are given, naming them.
+/// The end of a line on what is past the most `regions` a dispatch's waves
+/// or a wide draw's entries are given, naming them.
 fn in_none(f: &mut fmt::Formatter<'_>, regions: &[Span]) -> fmt::Result {
     write!(
         f,
@@ -278,14 +278,14 @@ pub enum Said {
     /// A description whose descriptor table's low half names a dword of
     /// its first memory region: its first such draw only.
     TableShadowed(usize),
-    /// A dispatch or mesh draw refused for its memory, and why.
+    /// A dispatch or wide draw refused for its memory, and why.
     Memory(Subject, RegionRefusal),
-    /// A dispatch or mesh draw refused for the table of this root
+    /// A dispatch or wide draw refused for the table of this root
     /// parameter, by kind and by how many regions it lies in none of: its
     /// program's or description's first such table only, as a title's ring
     /// gives nearly every one another ([`SaidOnce::memory_refused`]).
     Table(Subject, u8, std::mem::Discriminant<TableRefusal>, usize),
-    /// A dispatch or mesh draw refused for the buffer named at this table
+    /// A dispatch or wide draw refused for the buffer named at this table
     /// and slot, by kind and by how many regions it lies in none of: its
     /// program's or description's first such buffer only, as
     /// [`Said::Table`].
@@ -312,9 +312,9 @@ pub enum Said {
     /// open, and why (docs/shader-draw-form.md §12.4 step 52): its first
     /// failure only.
     HeapRecordCommit(u64),
-    /// A held commit at this base that the walk over the buffers a mesh
+    /// A held commit at this base that the walk over the buffers a wide
     /// draw's slots name could not open, and why (docs/shader-draw-form.md
-    /// §12.4 step 86): its first failure only.
+    /// §12.4 steps 86 and 93): its first failure only.
     SlotCommit(u64),
     /// A compute program's wide entry reported an address its loads were
     /// not given, and what it taught, by kind (docs/shader-draw-form.md
@@ -429,7 +429,7 @@ impl SaidOnce {
         Some(made)
     }
 
-    /// The line on a dispatch or mesh draw of `subject` refused for its
+    /// The line on a dispatch or wide draw of `subject` refused for its
     /// memory for `why`, the first time it is refused for that reason; a
     /// table's, or a named buffer's, is the same reason at another address
     /// ([`Said::Table`], [`Said::Buffer`]).

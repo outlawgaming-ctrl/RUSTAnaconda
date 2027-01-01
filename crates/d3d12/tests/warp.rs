@@ -33,8 +33,8 @@ use anaconda_memory::list::{
 use anaconda_memory::{Descriptions, GpuMemory};
 use anaconda_pipeline::OPAQUE;
 use anaconda_shader::{
-    ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS, PIXEL_PROFILE, PIXEL_STOPS, VERTEX_PROFILE,
-    VERTEX_STOPS,
+    COMPUTE_REGIONS, ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS, PIXEL_PROFILE, PIXEL_STOPS,
+    VERTEX_PROFILE, VERTEX_STOPS,
 };
 use anaconda_window::blit::{blit, Image};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -305,7 +305,7 @@ fn a_pipeline_testing_depth_bounds_is_made_where_the_test_is_supported() {
     let pixel = "float4 main() : SV_Target { return 1; }";
     let [vs, ps] = [(vertex, VERTEX_PROFILE), (pixel, PIXEL_PROFILE)]
         .map(|(hlsl, profile)| draw::compile(hlsl, "main", profile).unwrap());
-    let root = draw::root_signature(device).unwrap();
+    let root = draw::root_signature(device, false).unwrap();
     let mut state = OPAQUE;
     state.depth_stencil.depth_bounds_test = true;
     let made = draw::pipeline(
@@ -486,7 +486,7 @@ void main(triangle Corner corners[{CORNERS}], inout TriangleStream<Corner> outpu
 }}
 "
         );
-        let root = draw::root_signature(device).unwrap();
+        let root = draw::root_signature(device, false).unwrap();
         let [vs, gs, ps] = [
             (&vertex, VERTEX_PROFILE),
             (&geometry, GEOMETRY_PROFILE),
@@ -543,9 +543,8 @@ void main(triangle Corner corners[{CORNERS}], inout TriangleStream<Corner> outpu
             // SAFETY: the heap is live.
             view: unsafe { self.rtv_heap.GetCPUDescriptorHandleForHeapStart() },
             arguments: Arguments {
-                memory: address(&self.colours),
                 // No second region: the block's header gives it no dwords.
-                memory1: address(&self.colours),
+                memory: [address(&self.colours); COMPUTE_REGIONS],
                 launch: address(&self.points),
                 vertex_stops: address(&self.stops[0]),
                 pixel_stops: address(&self.stops[1]),
@@ -558,6 +557,7 @@ void main(triangle Corner corners[{CORNERS}], inout TriangleStream<Corner> outpu
                 footprint_assumed: false,
                 fill: false,
                 images: [None; 2],
+                slots_passed_over: 0,
             },
             index: Some(address(&self.indices)),
             resource: Some(self.target.clone()),
@@ -643,6 +643,7 @@ impl Resolve for Fixed {
             .then(|| Pipeline {
                 state: self.state.clone(),
                 root: self.root.clone(),
+                wide: false,
                 waited: true,
                 waves: None,
                 tables: None,

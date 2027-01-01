@@ -2069,7 +2069,7 @@ pub fn check_fetching(mut run: impl Run) {
                 check(
                     &wave_form, program, &whole, &image, region, fetching, &mut run,
                 );
-                let lane_form = lower_lane_fetching(program, STEP_LIMIT, fetch);
+                let lane_form = lower_lane_fetching(program, STEP_LIMIT, fetch, false);
                 check(
                     &lane_form, program, &alone, &image, region, fetching, &mut run,
                 );

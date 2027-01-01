@@ -31,9 +31,11 @@ use std::fmt::Write;
 /// (`memory`, `launch` and `memory1`).
 pub const WAVES_REGISTER: u8 = 4;
 /// The SRV register of each region's buffer of a mesh shader's waves
-/// ([`lower_mesh`]), in region order: `memory` and `memory1` where every
-/// entry has them, then `memory2` and on after the last register an image
-/// may take ([`IMAGES_READ`] from [`IMAGE_REGISTER`]).
+/// ([`lower_mesh`]) and of a wide vertex or pixel entry
+/// ([`LaneLaunch::wide`](crate::LaneLaunch::wide)), in region order:
+/// `memory` and `memory1` where every entry has them, then `memory2` and
+/// on after the last register an image may take ([`IMAGES_READ`] from
+/// [`IMAGE_REGISTER`]).
 pub const READ_MEMORY_REGISTERS: [u8; COMPUTE_REGIONS] = {
     let after = IMAGE_REGISTER + IMAGES_READ as u8;
     [
@@ -132,23 +134,19 @@ pub fn mesh_stop_names(stops: &[Stop]) -> Vec<String> {
 /// §12.4 step 86). It agrees with [`lower`](crate::lower)'s on everything
 /// but how it reads memory: the stops, the layout and the assembly entry.
 ///
-/// Its cases share functions however small the program: a case that loads
-/// tests eight regions, so a function for each instruction comes to twice
-/// the code it had with two, and one under
+/// Its cases share functions however small the program
+/// (`Emitter::wide`): with a function for each instruction, one under
 /// [`COMPUTE_SHARE_LEAST_BYTES`](crate::COMPUTE_SHARE_LEAST_BYTES) passes
 /// the size a driver slows from.
 pub fn lower_mesh(program: &[u32], step_limit: u32) -> Lowered {
-    let mut emitter = Emitter::new(program, LANES);
-    emitter.regions = COMPUTE_REGIONS;
-    emitter.share_always = true;
-    lowered(emitter, step_limit)
+    lowered(Emitter::new(program, LANES).wide(true), step_limit)
 }
 
-/// The declarations of the `regions` memory regions a mesh shader's waves
-/// read ([`READ_MEMORY_REGISTERS`]), before the program: their dword
+/// The declarations of the `regions` memory regions a wide read-only entry
+/// reads ([`READ_MEMORY_REGISTERS`]), before the program: their dword
 /// readers, as [`READ_MEMORY`](crate::READ_MEMORY)'s, where the launch
 /// block says how many answer a 32-bit address
-/// ([`Layout::mesh_launch`](crate::Layout::mesh_launch)).
+/// ([`Layout::wide_launch`](crate::Layout::wide_launch)).
 pub(crate) fn read_memory(regions: usize) -> String {
     let mut text = format!(
         "
@@ -175,8 +173,8 @@ return {buffer}[index];
     text
 }
 
-/// The steps of the `mem_dword` of a mesh shader's waves
-/// (regions_read.hlsl) that try each of `regions` regions, the last first.
+/// The steps of a wide read-only entry's `mem_dword` (regions_read.hlsl)
+/// that try each of `regions` regions, the last first.
 pub(crate) fn try_regions(regions: usize) -> String {
     let step = |n| {
         let (header, buffer) = (region_header(n), region_buffer(n));
@@ -199,7 +197,7 @@ impl Lowered {
     /// [`ENTRY`](crate::ENTRY), with the bindings of [`Lowered::hlsl`].
     /// Thread `x` of a pass runs wave `x % 2` of group `first + x / 2`,
     /// `first` the pass's first group at the launch block's
-    /// [`mesh_launch`](crate::Layout::mesh_launch) tail. It starts the
+    /// [`wide_launch`](crate::Layout::wide_launch) tail. It starts the
     /// wave's state from the block's scalar head, every other dword zero,
     /// launches it as `anaconda_wave::mesh::launch` does (EXEC every lane,
     /// its place in the group in `s3`, each lane's thread number in `v5`)

@@ -264,6 +264,7 @@ fn pipeline_launched(vs: &Lowered, ps: &Lowered, pixel: &PixelLaunch) -> DrawPip
         fetch: None,
         interpolates: setup.is_some(),
         images: [images_of(vs), images_of(ps)],
+        table_slots: [&[], &[]],
         mesh: None,
     }
 }
@@ -303,19 +304,24 @@ fn mesh_pipeline_with(mesh: &[u32], pixel: &[u32]) -> DrawPipeline<'static> {
         first,
         kind: SourceKind::View { parameter: 0 },
     };
-    mesh_pipeline_of(mesh, pixel, [0, PAIR_FIRST].map(view).into(), &[])
+    mesh_pipeline_of(
+        mesh,
+        &lower_lane(pixel, STEP_LIMIT),
+        [0, PAIR_FIRST].map(view).into(),
+        [&[], &[]],
+    )
 }
 
-/// As [`mesh_pipeline_with`], launched from `sources`, its rows naming the
+/// As [`mesh_pipeline_with`] of the lowered pixel program `ps`, launched
+/// from `sources`, the mesh program's rows and the pixel's naming the
 /// table slots `table_slots`.
 fn mesh_pipeline_of(
     mesh: &[u32],
-    pixel: &[u32],
+    ps: &Lowered,
     sources: Vec<Source>,
-    table_slots: &'static [(u8, u16)],
+    table_slots: [&'static [(u8, u16)]; 2],
 ) -> DrawPipeline<'static> {
     let lowered = lower_mesh(mesh, STEP_LIMIT);
-    let ps = lower_lane(pixel, STEP_LIMIT);
     let launch: &SgprLaunch = Box::leak(Box::new(SgprLaunch {
         sources,
         prim_mask_sgpr: Some(USER_SGPRS as u8),
@@ -325,7 +331,7 @@ fn mesh_pipeline_of(
         geometry: None,
         pixel: Some(super::shared(pixel_shape(
             &lowered,
-            &ps,
+            ps,
             &PixelLaunch::default(),
         ))),
         targets: &[FLOAT4],
@@ -342,12 +348,11 @@ fn mesh_pipeline_of(
         stop_names: [&[], &[]],
         fetch: None,
         interpolates: false,
-        images: [images_of(&lowered), images_of(&ps)],
+        images: [images_of(&lowered), images_of(ps)],
+        table_slots,
         mesh: Some(MeshPipeline {
             waves: super::shared(lowered.mesh_waves().unwrap()),
             wave_dwords: lowered.layout.wave_dwords(),
-            sources: &launch.sources,
-            table_slots,
         }),
     }
 }
@@ -369,7 +374,7 @@ fn described() -> Listed<'static> {
         sources: Vec::new(),
         prim_mask_sgpr: Some(USER_SGPRS as u8),
     })));
-    let fetching = lower_lane_fetching(FETCH_POSITION, STEP_LIMIT, &position_fetch());
+    let fetching = lower_lane_fetching(FETCH_POSITION, STEP_LIMIT, &position_fetch(), false);
     let fetches_in_view = DrawPipeline {
         fetch: Some(Box::leak(Box::new(position_facts()))),
         ..pipeline_of(&fetching)
@@ -1893,7 +1898,8 @@ fn mesh_pipeline_apart(value: u32, pixel: &[u32]) -> DrawPipeline<'static> {
         (6, table(APART as u8)),
     ]
     .map(|(first, kind)| Source { first, kind });
-    mesh_pipeline_of(&mesh, pixel, sources.into(), &[(APART as u8, 0)])
+    let ps = lower_lane(pixel, STEP_LIMIT);
+    mesh_pipeline_of(&mesh, &ps, sources.into(), [&[(APART as u8, 0)], &[]])
 }
 
 /// A list of `title`'s mesh draw of [`mesh_pipeline_apart`], its table 1 at
@@ -1929,8 +1935,9 @@ impl Descriptions for Programs {
 /// that stores to two textures, one at its second mip level, each through
 /// the T# the title's view wrote, leaves in both what the vertex, pixel and
 /// mesh entries of later draws and the entry of a later dispatch read, each
-/// through its own table, the mesh entry's in a region past its first two
-/// (step 86), on each host list of an execute. Before it, a dispatch that
+/// through its own table, the mesh entry's and one pixel entry's in a
+/// region past the first two (steps 86 and 93), on each host list of an
+/// execute. Before it, a dispatch that
 /// reads one reads 0, counted as a placeholder, and makes no texture for
 /// it. On WARP.
 #[test]
@@ -1955,6 +1962,7 @@ fn dispatches_write_textures_that_later_work_reads(wave: Wave) {
     let gpu = Arc::new(gpu);
     const DRAW: usize = 1;
     const FROM_APART: usize = 2;
+    const PIXEL_FROM_APART: usize = 3;
     const MESH_IMAGES: usize = IMAGE_TABLE_AT + IMAGES_IN_TABLE;
     const DRAW_IMAGES: usize = MESH_IMAGES - IMAGE_SCENE_AT;
     let gated = once_stored(
@@ -1976,6 +1984,21 @@ fn dispatches_write_textures_that_later_work_reads(wave: Wave) {
             kind: table,
         },
     );
+    // The pixel's T#s in the later of two tables, past its first two
+    // regions (step 93), beside a vertex entry given those two alone.
+    let mut pixel_from_apart = vec![
+        0xbe88_0300, // s_mov_b32 s8, s0
+        0xbe89_0380, // s_mov_b32 s9, 0
+    ];
+    pixel_from_apart.extend(image_pixel(0));
+    let mut with_tables = with_table.clone();
+    with_tables.sources.insert(
+        1,
+        Source {
+            first: 2,
+            kind: SourceKind::Table { parameter: 1 },
+        },
+    );
     let described = Listed {
         pipelines: vec![
             mesh_pipeline_apart(FIRST_IN_A, &image_pixel(MESH_IMAGES)),
@@ -1987,11 +2010,19 @@ fn dispatches_write_textures_that_later_work_reads(wave: Wave) {
                 launch: Ok(Box::leak(Box::new(with_table))),
                 ..pipeline_of(&lower_lane(&from_apart, STEP_LIMIT))
             },
+            DrawPipeline {
+                launch: Ok(Box::leak(Box::new(with_tables))),
+                table_slots: [&[], &[(APART as u8, 0), (APART as u8, 1)]],
+                ..pipeline_with(
+                    &lower_lane(VERTEX_FROM_SGPRS, STEP_LIMIT),
+                    &lower_lane_with(&pixel_from_apart, STEP_LIMIT, WIDE_LANE),
+                )
+            },
         ],
         asked: AtomicUsize::new(0),
     };
     let named = described.pipelines.iter().map(|p| p.images.map(<[_]>::len));
-    assert_eq!(named.collect::<Vec<_>>(), [[1, 2], [1, 2], [1, 0]]);
+    assert_eq!(named.collect::<Vec<_>>(), [[1, 2], [1, 2], [1, 0], [0, 2]]);
     let mut counts = vec![0xbe89_0380]; // s_mov_b32 s9, 0
     counts.extend(once_stored(
         COUNT_TABLE_SGPR.into(),
@@ -2016,7 +2047,7 @@ fn dispatches_write_textures_that_later_work_reads(wave: Wave) {
     let title = Title::of(
         &gpu,
         DrawsAndCounts(described, Programs(programs)),
-        [MESH, DRAW, FROM_APART].into(),
+        [MESH, DRAW, FROM_APART, PIXEL_FROM_APART].into(),
         |dwords| {
             for (scene, at) in scenes.iter().zip([0, IMAGE_SCENE_AT]) {
                 dwords[at / 4..][..scene.dwords.len()].copy_from_slice(&scene.dwords);
@@ -2051,9 +2082,9 @@ fn dispatches_write_textures_that_later_work_reads(wave: Wave) {
     let drawing = list(DRAW, 0, scene_at, 3, true);
     let apart = clear_of_title(&title, &spare);
     apart.commit(title.heaps());
-    let t_sharp = dwords_at(table + IMAGES_IN_TABLE as u64, T_BYTES);
+    let t_sharps = dwords_at(table + IMAGES_IN_TABLE as u64, 2 * T_BYTES);
     // SAFETY: as `count`'s, of an allocation no list has used yet.
-    unsafe { std::ptr::copy_nonoverlapping(t_sharp.as_ptr(), apart.0.cast(), t_sharp.len()) };
+    unsafe { std::ptr::copy_nonoverlapping(t_sharps.as_ptr(), apart.0.cast(), t_sharps.len()) };
     let meshes = mesh_list_apart(&title, table, apart);
     // No view says what the T#s name: the lanes stop, nothing is refused.
     for (list, of) in [(&counting, [0, 1]), (&drawing, [1, 0]), (&meshes, [1, 0])] {
@@ -2098,18 +2129,20 @@ fn dispatches_write_textures_that_later_work_reads(wave: Wave) {
     assert_eq!(count(), 0, "a texel nothing wrote is 0");
 
     viewed(TEXTURE_A);
-    let mut from_apart = list(FROM_APART, 0, scene_at, 0, true);
-    from_apart.push(Command::GraphicsRootTable {
-        index: APART,
-        handle: apart.address(),
-    });
-    from_apart.push(Command::Draw {
-        vertices: 3,
-        instances: 1,
-        start_vertex: 0,
-        start_instance: 0,
-    });
-    let executed = title.execute(&from_apart);
+    let from_apart = |description| {
+        let mut r = list(description, 0, scene_at, 0, true);
+        for (index, handle) in [(1, table), (APART, apart.address())] {
+            r.push(Command::GraphicsRootTable { index, handle });
+        }
+        r.push(Command::Draw {
+            vertices: 3,
+            instances: 1,
+            start_vertex: 0,
+            start_instance: 0,
+        });
+        r
+    };
+    let executed = title.execute(&from_apart(FROM_APART));
     assert_eq!((executed.draws_made, executed.stops_reached), (1, 0));
 
     title.execute(&opening);
@@ -2135,6 +2168,9 @@ fn dispatches_write_textures_that_later_work_reads(wave: Wave) {
     let colour = IMAGE_COLOUR.map(f32::to_bits);
     let clear = [CLEAR.to_bits(); CHANNELS];
     let corner = [0, 1, 2].map(|n| vertex(&scenes[1], n * VERTEX_BYTES).0);
+    assert!(triangle_drawn(&drawn(), SIDE, &corner, colour, clear) > 0);
+    let executed = title.execute(&from_apart(PIXEL_FROM_APART));
+    assert_eq!((executed.draws_made, executed.stops_reached), (1, 0));
     assert!(triangle_drawn(&drawn(), SIDE, &corner, colour, clear) > 0);
 
     // Nothing wrote it: the T# still means the texture stored to last.
@@ -3815,25 +3851,29 @@ fn a_dispatch_reads_its_second_table_from_a_region_before_its_buffers() {
     assert!(dwords_at(tables.address(), ALLOCATION_BYTES) == before.1);
 }
 
-/// A title of [`mesh_group_of_table`]'s description, launched from root
-/// view 0 and table 1, which the program reads nothing through, and from
-/// table [`READ_TABLE`], whose first two slots its rows name; and of
-/// [`counts`]' program.
-fn table_mesh_title(gpu: &Arc<GpuContext>) -> Title {
+/// The launch of [`mesh_group_of_table`]'s description: root view 0 and
+/// table 1, which the program reads nothing through, and table
+/// [`READ_TABLE`].
+fn table_mesh_sources() -> Vec<Source> {
     let source = |first, kind| Source { first, kind };
     let table = |parameter| SourceKind::Table { parameter };
-    let sources = vec![
+    vec![
         source(6, SourceKind::View { parameter: 0 }),
         source(4, table(1)),
         source(MESH_TABLE_SGPR, table(READ_TABLE)),
-    ];
+    ]
+}
+
+/// A title of [`mesh_group_of_table`]'s description, its rows naming the
+/// first two slots of table [`READ_TABLE`], and of [`counts`]' program.
+fn table_mesh_title(gpu: &Arc<GpuContext>) -> Title {
     let slots = &[(READ_TABLE, 0), (READ_TABLE, 1)];
     let described = Listed {
         pipelines: vec![mesh_pipeline_of(
             &mesh_group_of_table(),
-            PIXEL_SHAPE,
-            sources,
-            slots,
+            &lower_lane(PIXEL_SHAPE, STEP_LIMIT),
+            table_mesh_sources(),
+            [slots, &[]],
         )],
         asked: AtomicUsize::new(0),
     };
@@ -3877,7 +3917,11 @@ fn write_mesh_scene(at: u64) -> [u8; DESCRIPTOR_BYTES] {
     let scene = mesh::memory(None).dwords;
     // SAFETY: the allocations hold the scene there, not yet shared.
     unsafe { std::ptr::copy_nonoverlapping(scene.as_ptr(), at as *mut u32, scene.len()) };
-    let bytes = 4 * scene.len() as u32;
+    raw_record(at, 4 * scene.len() as u32)
+}
+
+/// A raw bounded V# of the `bytes` at `at`, as the title writes one.
+fn raw_record(at: u64, bytes: u32) -> [u8; DESCRIPTOR_BYTES] {
     let mut record = [0; DESCRIPTOR_BYTES];
     let v_sharp = [at as u32, (at >> 32) as u32, bytes, RAW_BOUNDED];
     for (to, dword) in record.chunks_exact_mut(4).zip(v_sharp) {
@@ -3949,6 +3993,296 @@ fn a_mesh_draw_reads_its_buffer_through_a_later_table_each_in_its_own_commit() {
     assert_eq!(dwords_at(count, 4), [UNTOUCHED + GROUP_LANES]);
 
     let refused = title.execute(&table_mesh_list(&title, UNHELD_AT));
+    assert_eq!(refused.draws_made, 0, "{refused:?}");
+    assert_eq!(refused.draws_refused.of(Unresolved::Memory), 1);
+}
+
+/// A lane given every region a wide draw's entries read.
+const WIDE_LANE: LaneLaunch = LaneLaunch {
+    wave: Wave::Wave64,
+    pixel_quads: false,
+    barycentrics: None,
+    wide: true,
+};
+/// The table [`COLOUR_PIXEL`] reads, past the tables of any first stage,
+/// and the SGPR its low half is in, the next launched with 0.
+const COLOUR_TABLE: u8 = 3;
+const COLOUR_TABLE_SGPR: u8 = 12;
+
+/// A pixel program that draws the four floats at the start of the buffer
+/// whose descriptor is in slot 0 of table [`COLOUR_TABLE`], exported as the
+/// pixel shape does; synthetic encodings.
+#[rustfmt::skip]
+const COLOUR_PIXEL: &[u32] = &[
+    0xf404_0006, 0xfa00_0000, // s_load_dwordx2 s[0:1], s[12:13], 0x0
+    0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+    0xf408_0300, 0xfa00_0000, // s_load_dwordx4 s[12:15], s[0:1], 0x0
+    0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+    0x7e00_020c, // v_mov_b32_e32 v0, s12
+    0x7e02_020d, // v_mov_b32_e32 v1, s13
+    0x7e04_020e, // v_mov_b32_e32 v2, s14
+    0x7e06_020f, // v_mov_b32_e32 v3, s15
+    0x5e10_0300, // v_cvt_pkrtz_f16_f32_e32 v8, v0, v1
+    0x5e12_0702, // v_cvt_pkrtz_f16_f32_e32 v9, v2, v3
+    0xf800_1c0f, 0x0000_0908, // exp mrt0 v8, v8, v9, v9 done compr vm
+    0xbf81_0000, // s_endpgm
+];
+
+/// Writes `floats` at the start of `buffer` and its V# into slot 0 of the
+/// table at the start of `table`, slot 1 `second`.
+fn write_table_of(
+    table: &Allocation,
+    buffer: &Allocation,
+    floats: &[f32],
+    second: [u8; DESCRIPTOR_BYTES],
+) {
+    // SAFETY: a few floats in a live allocation, which the replayer has
+    // finished with.
+    unsafe { std::ptr::copy_nonoverlapping(floats.as_ptr(), buffer.0.cast(), floats.len()) };
+    let record = raw_record(buffer.address(), std::mem::size_of_val(floats) as u32);
+    write_table(table.address(), &[record, second]);
+}
+
+/// The pixels of `title`'s target.
+fn target_pixels(gpu: &GpuContext, title: &Title) -> Vec<[u32; CHANNELS]> {
+    let target = title.heaps().host_target(RESOURCE).expect("a host target");
+    Readback::of(gpu, &target)
+}
+
+/// What this proves (§12.4 step 93): the pixel entry of a mesh pipeline
+/// reads a buffer through a table its rows alone name, each in a commit of
+/// its own, past the regions of the mesh stage's table and buffer: every
+/// triangle in that buffer's colour and no stop. With that table in no held
+/// commit the draw is refused `Memory`.
+#[test]
+fn a_mesh_draws_pixel_reads_a_buffer_through_a_table_it_alone_names() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Declared first, so freed after the heaps.
+    let apart: Vec<Allocation>;
+    let mut sources = table_mesh_sources();
+    sources.push(Source {
+        first: COLOUR_TABLE_SGPR,
+        kind: SourceKind::Table {
+            parameter: COLOUR_TABLE,
+        },
+    });
+    let described = Listed {
+        pipelines: vec![mesh_pipeline_of(
+            &mesh_group_of_table(),
+            &lower_lane_with(COLOUR_PIXEL, STEP_LIMIT, WIDE_LANE),
+            sources,
+            [&[(READ_TABLE, 0)], &[(COLOUR_TABLE, 0)]],
+        )],
+        asked: AtomicUsize::new(0),
+    };
+    let title = Title::of(&gpu, described, [MESH].into(), |dwords| {
+        dwords.fill(UNTOUCHED)
+    });
+    apart = places_apart(&title)
+        .filter_map(|at| Allocation::at(at, UNTOUCHED))
+        .take(4)
+        .collect();
+    let [table, scene, colours, colour] = &apart[..] else {
+        panic!("no room for four allocations above 4 GiB");
+    };
+    for allocation in &apart {
+        allocation.commit(title.heaps());
+    }
+    write_table(table.address(), &[write_mesh_scene(scene.address())]);
+    write_table_of(colours, colour, &IMAGE_COLOUR, [0; DESCRIPTOR_BYTES]);
+    let list = |colours| {
+        let tables = [
+            (1, title.host as u64 + STORE_TABLE_AT as u64),
+            (u32::from(READ_TABLE), table.address()),
+            (u32::from(COLOUR_TABLE), colours),
+        ];
+        let groups = Command::DispatchMesh {
+            x: FIRST_GROUP + GROUPS,
+            y: 1,
+            z: 1,
+        };
+        mesh_list_of(title.host as u64, &tables, groups)
+    };
+    let made = Executed {
+        draws_waited: 1,
+        ..table_mesh_made()
+    };
+    assert_eq!(title.execute(&list(colours.address())), made);
+    let scene = mesh::memory(None);
+    let expected: Vec<_> = meshlets(&scene)
+        .iter()
+        .flat_map(|meshlet| triangles(meshlet.as_ref().unwrap(), &scene))
+        .collect();
+    let drawn = IMAGE_COLOUR.map(f32::to_bits);
+    let expected: Vec<_> = expected.iter().map(|(c, _)| (&c[..], drawn)).collect();
+    let clear = [CLEAR.to_bits(); CHANNELS];
+    let inside = triangles_drawn(&target_pixels(&gpu, &title), SIDE, &expected, clear);
+    assert!(inside.iter().all(|n| *n > 0), "{inside:?}");
+
+    let refused = title.execute(&list(UNHELD_AT));
+    assert_eq!(refused.draws_made, 0, "{refused:?}");
+    assert_eq!(refused.draws_refused.of(Unresolved::Memory), 1);
+}
+
+/// [`FETCH_POSITION`] with the position's last channel loaded from the
+/// start of the buffer whose descriptor is in slot 0 of table 1, in place
+/// of 1.0. The table's low half is in s8, and s9 is launched with 0.
+#[rustfmt::skip]
+const FETCH_AND_LOAD: &[u32] = &[
+    0xbe84_2104, // s_swappc_b64 s[4:5], s[4:5]
+    0xf404_0004, 0xfa00_0000, // s_load_dwordx2 s[0:1], s[8:9], 0x0
+    0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+    0xf400_0000, 0xfa00_0000, // s_load_dword s0, s[0:1], 0x0
+    0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+    0x7e0e_0200, // v_mov_b32_e32 v7, s0
+    0xf800_08cf, 0x0706_0504, // exp pos0 v4, v5, v6, v7 done
+    0xf800_020f, 0x0706_0504, // exp param0 v4, v5, v6, v7
+    0xbf81_0000, // s_endpgm
+];
+
+/// The description of [`FETCH_AND_LOAD`] and [`COLOUR_PIXEL`], launched from
+/// their two tables and no root view, the pixel's rows naming two slots.
+fn table_draw() -> DrawPipeline<'static> {
+    let source = |first, parameter| Source {
+        first,
+        kind: SourceKind::Table { parameter },
+    };
+    let launch = SgprLaunch {
+        sources: vec![
+            source(PAIR_FIRST, 1),
+            source(COLOUR_TABLE_SGPR, COLOUR_TABLE),
+        ],
+        prim_mask_sgpr: Some(USER_SGPRS as u8),
+    };
+    DrawPipeline {
+        launch: Ok(Box::leak(Box::new(launch))),
+        fetch: Some(Box::leak(Box::new(position_facts()))),
+        table_slots: [&[(1, 0)], &[(COLOUR_TABLE, 0), (COLOUR_TABLE, 1)]],
+        ..pipeline_with(
+            &lower_lane_fetching(FETCH_AND_LOAD, STEP_LIMIT, &position_fetch(), true),
+            &lower_lane_with(COLOUR_PIXEL, STEP_LIMIT, WIDE_LANE),
+        )
+    }
+}
+
+/// What this proves (§12.4 step 93): a draw with no mesh whose stages name
+/// two tables reads through each, a buffer behind each, and its fetched
+/// vertices, all in commits of their own, with no stop. A slot the rows name
+/// whose buffer is in no held commit, never read, is counted and the draw
+/// the same. In one host list with a draw given two regions, each drawn
+/// after the other, both draw what they do alone. A dispatch of the same
+/// execute that writes the colour's commit, a region past the first two,
+/// gets a host list of its own. With the later table in no held commit the
+/// draw is refused `Memory`.
+#[test]
+fn a_draw_reads_through_every_table_its_stages_name() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    const NARROW: usize = 0;
+    const WIDE: usize = 1;
+    // Declared first, so freed after the heaps.
+    let apart: Vec<Allocation>;
+    let described = Listed {
+        pipelines: vec![
+            pipeline_of(&lower_lane(VERTEX_FROM_SGPRS, STEP_LIMIT)),
+            table_draw(),
+        ],
+        asked: AtomicUsize::new(0),
+    };
+    let described = DrawsAndCounts(described, counts());
+    let title = Title::of(&gpu, described, [NARROW, WIDE].into(), |dwords| {
+        dwords[SCENE_AT / 4..].copy_from_slice(&scene().dwords);
+        let fetched = (0..TRIANGLE.len()).flat_map(|n| fetched_vertex(n).1[..3].to_vec());
+        for (dword, value) in dwords[FETCHED_AT / 4..].iter_mut().zip(fetched) {
+            *dword = value;
+        }
+    });
+    apart = places_apart(&title)
+        .filter_map(|at| Allocation::at(at, UNTOUCHED))
+        .take(4)
+        .collect();
+    let [scales, scale, colours, colour] = &apart[..] else {
+        panic!("no room for four allocations above 4 GiB");
+    };
+    for allocation in &apart {
+        allocation.commit(title.heaps());
+    }
+    const SCALE: f32 = 2.0;
+    write_table_of(scales, scale, &[SCALE], [0; DESCRIPTOR_BYTES]);
+    write_table_of(colours, colour, &IMAGE_COLOUR, [0; DESCRIPTOR_BYTES]);
+    let wide = |colours, clear| {
+        let root = (0, title.address);
+        let buffer = Some(title.fetched());
+        let mut list = list_into(FLOAT4, RESOURCE, WIDE, root, buffer, 0, clear);
+        for (index, handle) in [(1, scales.address()), (COLOUR_TABLE.into(), colours)] {
+            list.push(Command::GraphicsRootTable { index, handle });
+        }
+        list.push(Command::Draw {
+            vertices: 3,
+            instances: 1,
+            start_vertex: 0,
+            start_instance: 0,
+        });
+        list
+    };
+    let drawing = wide(colours.address(), true);
+    let counted = |executed: Executed| {
+        (
+            executed.draws_made,
+            executed.stops_reached,
+            executed.slots_in_no_commit,
+        )
+    };
+    assert_eq!(counted(title.execute(&drawing)), (1, 0, 0));
+    let drawn = target_pixels(&gpu, &title);
+    let clear = [CLEAR.to_bits(); CHANNELS];
+    let corner = [0, 1, 2].map(|n| fetched_vertex(n).0.map(|c| c / SCALE));
+    let in_colour = IMAGE_COLOUR.map(f32::to_bits);
+    assert!(triangle_drawn(&drawn, SIDE, &corner, in_colour, clear) > 0);
+
+    write_table_of(colours, colour, &IMAGE_COLOUR, store_record(UNHELD_AT));
+    assert_eq!(counted(title.execute(&drawing)), (1, 0, 1));
+    assert!(target_pixels(&gpu, &title) == drawn);
+    write_table_of(colours, colour, &IMAGE_COLOUR, [0; DESCRIPTOR_BYTES]);
+
+    let narrow = |clear| list(NARROW, 0, title.address, 3, clear);
+    assert_eq!(counted(title.execute(&narrow(true))), (1, 0, 0));
+    let mut both = target_pixels(&gpu, &title);
+    for (pixel, over) in both.iter_mut().zip(&drawn) {
+        if *over != clear {
+            *pixel = *over;
+        }
+    }
+    let sent = gpu.queue().timeline().sent();
+    let again = wide(colours.address(), false);
+    let turns = [&narrow(true), &again, &narrow(false), &again];
+    assert_eq!(counted(title.execute_all(&turns)), (4, 0, 0));
+    assert_eq!(gpu.queue().timeline().sent(), sent + 1, "one host list");
+    assert!(target_pixels(&gpu, &title) == both);
+
+    // Past the colour, in its commit, which holds the descriptor the
+    // dispatch's table is given a region for.
+    let count = colour.address() + (ALLOCATION_BYTES - DESCRIPTOR_BYTES) as u64;
+    let writes = count_list(Some(count), [1, 1, 1]);
+    let sent = gpu.queue().timeline().sent();
+    let executed = title.execute_all(&[&drawing, &writes]);
+    assert_eq!((executed.draws_made, executed.dispatches_made), (1, 1));
+    assert_eq!(executed.stops_reached, 0);
+    assert_eq!(
+        gpu.queue().timeline().sent(),
+        sent + 2,
+        "the draw's list, then the dispatch's"
+    );
+    assert_eq!(dwords_at(count, 4), [UNTOUCHED + GROUP_LANES]);
+
+    let refused = title.execute(&wide(UNHELD_AT, true));
     assert_eq!(refused.draws_made, 0, "{refused:?}");
     assert_eq!(refused.draws_refused.of(Unresolved::Memory), 1);
 }

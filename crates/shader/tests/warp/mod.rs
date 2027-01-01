@@ -218,7 +218,7 @@ fn every_fetch_leaves_each_wave_as_the_interpreter_does() {
     // The draw form's vertex entry of each fetching program compiles too.
     for program in corpus::FETCH_PROGRAMS {
         for fetch in &corpus::fetches() {
-            let lane = lower_lane_fetching(program, corpus::STEP_LIMIT, fetch);
+            let lane = lower_lane_fetching(program, corpus::STEP_LIMIT, fetch, false);
             let vertex = lane.vertex(&VERTEX_INDEX).unwrap();
             if let Err(error) = compile(&vertex, VERTEX_PROFILE) {
                 panic!("{program:#x?}, vertex: {error}");

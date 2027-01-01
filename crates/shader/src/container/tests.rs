@@ -1390,10 +1390,10 @@ fn a_primitive_shader_gets_a_mesh_entry_and_any_other_stage_none() {
     };
     let named = with_rows([3, 16, 1, 0, 0x109]);
     assert!(named.user_sgprs.is_ok(), "{:?}", named.user_sgprs);
-    assert_eq!(named.mesh.unwrap().table_slots, [(0, 0), (1, 2)]);
+    assert_eq!(named.table_slots, [(0, 0), (1, 2)]);
     let past = with_rows([3, 8 << 16, 1, 0, 0x109]);
     assert!(past.user_sgprs.is_err(), "{:?}", past.user_sgprs);
-    assert_eq!(past.mesh.unwrap().table_slots, []);
+    assert_eq!(past.table_slots, []);
     // Its record would be refused as a vertex shader's.
     assert_eq!(vertex_inputs(&primitive, true), Ok(None));
     assert!(vertex_inputs(&primitive, false).is_err());
@@ -1616,6 +1616,64 @@ fn record_with_rows(
         record,
         bytes(&[rows.concat(), SECOND_ROW.to_vec()].concat()),
     )
+}
+
+/// What this proves (§12.4 step 93): a vertex or pixel entry is given every
+/// region, and the slots its rows name, when they name the table of a root
+/// parameter other than 0, that one alone too; with rows of table 0 only
+/// its text is the one of no row. A slot no region can be given for refuses
+/// the launch of a stage that would be wide, and changes nothing of one
+/// that is not.
+#[test]
+fn a_draw_entry_is_wide_when_its_rows_name_a_later_table() {
+    // v_mov_b32_e32 v0, 0; v_mov_b32_e32 v1, 3: one shape.
+    let code = code(&[0x7e00_0280, 0x7e02_0283, ENDPGM]);
+    let row = |parameter: u32, slot: u32, sgpr: u32| [3, slot * 8, 1, 0, parameter << 8 | sgpr];
+    for stage in [VERTEX_SLOT, PIXEL_STAGE] {
+        let made = |rows: &[_]| {
+            let (mut record, tail) = record_with_rows(PIXEL_RECORD_BYTES, &code, rows);
+            put(&mut record, EXPORT_PATCH_DWORDS_AT, PATCH_DWORDS as u32);
+            let container = container_of(&fssm_with(&[stage], &record, &code, &tail));
+            let entry = match stage {
+                PIXEL_STAGE => pixel_entry(&container, &[], 0, None, StepLimits::BUILT_IN),
+                _ => vertex_entry(&container, None, StepLimits::BUILT_IN).0,
+            };
+            entry.unwrap()
+        };
+        let regions = |entry: &DrawEntry| {
+            let declared = |register: &&u8| entry.hlsl.contains(&format!("(t{register})"));
+            crate::READ_MEMORY_REGISTERS.iter().filter(declared).count()
+        };
+        let narrow = made(&[]);
+        assert_eq!((regions(&narrow), &narrow.table_slots[..]), (2, &[][..]));
+        assert!(!narrow.hlsl.contains("shape_args["), "{}", narrow.hlsl);
+        let first = made(&[row(0, 0, 8), row(0, 5, 8)]);
+        assert!(first
+            .user_sgprs
+            .as_ref()
+            .is_ok_and(|map| map.sources.len() == 1));
+        assert!(first.hlsl == narrow.hlsl, "rows of table 0 change the text");
+        assert_eq!(first.table_slots, []);
+        for (rows, slots) in [
+            (&[row(0, 0, 8), row(1, 2, 9)][..], &[(0, 0), (1, 2)][..]),
+            (&[row(1, 2, 9)], &[(1, 2)]),
+        ] {
+            let wide = made(rows);
+            assert!(wide.user_sgprs.is_ok(), "{:?}", wide.user_sgprs);
+            assert_eq!((regions(&wide), &wide.table_slots[..]), (8, slots));
+            assert!(wide.hlsl.contains("shape_args["), "{}", wide.hlsl);
+        }
+        const PAST: u32 = 1 << 16;
+        let past = made(&[row(0, 0, 8), row(1, PAST, 9)]);
+        let refused = LaunchRefusal::Reserved {
+            dword: 1,
+            value: PAST * 8,
+        };
+        assert_eq!(past.user_sgprs, Err(refused));
+        assert_eq!(past.table_slots, []);
+        assert!(past.hlsl == narrow.hlsl, "a refused stage's text");
+        assert_eq!(made(&[row(0, PAST, 8)]), made(&[row(0, 0, 8)]));
+    }
 }
 
 #[test]

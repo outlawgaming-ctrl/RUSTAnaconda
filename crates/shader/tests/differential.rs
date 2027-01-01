@@ -120,7 +120,7 @@ fn every_fetch_lowers_in_place_of_the_call_and_the_corpus_reaches_each_outcome()
     for program in corpus::FETCH_PROGRAMS {
         for fetch in &corpus::fetches() {
             let whole = lower_fetching(program, corpus::STEP_LIMIT, fetch);
-            let lane = lower_lane_fetching(program, corpus::STEP_LIMIT, fetch);
+            let lane = lower_lane_fetching(program, corpus::STEP_LIMIT, fetch, false);
             // A wave launched with lane 0 alone also refuses a lane active
             // that was not launched.
             let lane_stops = [FETCH_RANGE, NOT_GIVEN, LANE_NOT_LAUNCHED];

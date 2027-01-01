@@ -488,8 +488,8 @@ pub(crate) struct Emitter<'a> {
     /// The memory regions writable waves are given
     /// (`crate::COMPUTE_REGIONS_FIRST`, or `crate::COMPUTE_REGIONS` for a
     /// wide entry, §12.4 step 46); the stores and atomics reach each. Of
-    /// the others only a mesh shader's waves have more than the two every
-    /// entry reads: `crate::COMPUTE_REGIONS` (`crate::lower_mesh`).
+    /// the others only the wide ones have more than the two every entry
+    /// reads ([`Emitter::wide`]).
     pub(crate) regions: usize,
     /// The value every texel an image gather reads is assumed to hold, if
     /// the waves are given one (`Wave64::gather_assumed`).
@@ -589,6 +589,24 @@ impl<'a> Emitter<'a> {
         Emitter {
             fetching: Some(fetch),
             ..Emitter::new(program, launched)
+        }
+    }
+
+    /// This emitter, when `wide` for waves given
+    /// [`COMPUTE_REGIONS`](crate::COMPUTE_REGIONS) memory regions to read
+    /// and none to write: a mesh shader's (docs/shader-draw-form.md §12.4
+    /// step 86), and a vertex's or pixel's whose launch names a table after
+    /// the first (step 93). Its cases share functions however small the
+    /// program: a case that loads tests eight regions, so a function for
+    /// each instruction comes to twice the code it had with two.
+    pub(crate) fn wide(self, wide: bool) -> Self {
+        match wide {
+            true => Emitter {
+                regions: crate::COMPUTE_REGIONS,
+                share_always: true,
+                ..self
+            },
+            false => self,
         }
     }
 

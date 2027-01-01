@@ -8,7 +8,7 @@
 //! addresses, so the map is many-to-one: several title ranges may name the
 //! same bytes of one resource.
 
-use anaconda_pipeline::launch::{Launch, LaunchRefusal, Source, StageMap};
+use anaconda_pipeline::launch::{Launch, LaunchRefusal, StageMap};
 use anaconda_pipeline::Carried;
 use anaconda_wave::compute::GroupForm;
 use anaconda_wave::image::ImageUse;
@@ -366,6 +366,10 @@ pub struct HostCounters {
     /// The waits for the GPU to run each execute's host lists; `None` when
     /// the host could not read them without waiting.
     pub gpu_waits: Option<GpuWaits>,
+    /// The times a draw was given the regions its tables and their buffers
+    /// are in, or refused by them (docs/shader-draw-form.md §12.4 step 93);
+    /// `None` when the host could not read it without waiting.
+    pub draw_regions: Option<StageTime>,
     /// The title's frees of GPU-visible memory and what they waited for
     /// (docs/shader-draw-form.md §12.4 step 62).
     pub releases: ReleaseCounts,
@@ -816,6 +820,10 @@ impl fmt::Display for HostCounters {
             Some(waits) => write!(f, "{waits}, ")?,
             None => write!(f, "GPU waits busy, ")?,
         }
+        match self.draw_regions {
+            Some(time) => write!(f, "draw regions {time}, ")?,
+            None => write!(f, "draw regions busy, ")?,
+        }
         write!(f, "{}, ", self.releases)?;
         match self.written {
             Some(written) => write!(f, "{written}, ")?,
@@ -896,10 +904,27 @@ pub struct DrawPipeline<'a> {
     /// resolver reads each one's T# where it says and binds the image it
     /// names.
     pub images: [&'a [ImageUse]; 2],
+    /// The descriptor table slots the rows of the vertex entry (a mesh
+    /// pipeline's waves') name, then the pixel entry's, root parameter and
+    /// slot, once each, where that entry is wide
+    /// (`anaconda_shader::container::DrawEntry::table_slots`), else none:
+    /// what a draw's entries are given regions for (docs/shader-draw-form.md
+    /// §12.4 steps 86 and 93, `list::resolve::table_buffers`).
+    pub table_slots: [&'a [(u8, u16)]; 2],
     /// For a mesh pipeline (docs/shader-draw-form.md §12.3), the compute
     /// pass that runs its waves before `vertex`, its assembly entry, draws
     /// them; `None` for every other.
     pub mesh: Option<MeshPipeline<'a>>,
+}
+
+impl DrawPipeline<'_> {
+    /// Whether a draw of the pipeline is given a list of regions
+    /// ([`DrawPipeline::table_slots`]) and not the first two alone: a mesh
+    /// pipeline's always, as its waves are, and every other's when an entry
+    /// is wide.
+    pub fn wide(&self) -> bool {
+        self.mesh.is_some() || self.table_slots.iter().any(|slots| !slots.is_empty())
+    }
 }
 
 /// The compute pass of a mesh pipeline's draw (docs/shader-draw-form.md
@@ -912,14 +937,6 @@ pub struct MeshPipeline<'a> {
     /// Dwords of one wave's state in the `waves` buffer: a pass of `n`
     /// groups needs `2 * n` of them.
     pub wave_dwords: usize,
-    /// The root arguments the mesh stage's own launch rows name, without
-    /// the pixel stage's: the tables its waves are given regions of
-    /// (docs/shader-draw-form.md §12.4 step 86).
-    pub sources: &'a [Source],
-    /// The descriptor table slots those rows name, root parameter and
-    /// slot, once each: the buffers its waves are given regions of
-    /// (`list::resolve::table_buffers`).
-    pub table_slots: &'a [(u8, u16)],
 }
 
 /// A compute program's entry as the GPU side takes it (compute replay
@@ -1217,6 +1234,10 @@ mod tests {
                     StageTime::default(),
                 ],
             }),
+            draw_regions: Some(StageTime {
+                longest: std::time::Duration::from_millis(5),
+                ..stage(6, 12)
+            }),
             releases: ReleaseCounts {
                 untracked: 5,
                 closed: 3,
@@ -1288,7 +1309,8 @@ mod tests {
              totalling 110 ms, longest 110 ms, execute 0 totalling 0 ms, longest 0 ms, inside an \
              execute 0 totalling 0 ms, longest 0 ms, commit 0 \
              totalling 0 ms, longest 0 ms, release 1 totalling 20 ms, longest 20 ms, read-back 0 \
-             totalling 0 ms, longest 0 ms, drop 0 totalling 0 ms, longest 0 ms), releases \
+             totalling 0 ms, longest 0 ms, drop 0 totalling 0 ms, longest 0 ms), draw regions 6 \
+             totalling 12 ms, longest 5 ms, releases \
              untracked 5 closed 3 open 1, release write waits 2 totalling 30 ms, longest 30 ms, \
              release lock waits 4 totalling 6 ms, longest 6 ms, buffers open 3 \
              (most 9), refusals of unknown writes 20 of named \
@@ -1308,6 +1330,7 @@ mod tests {
         counters.list_splits = None;
         counters.written = None;
         counters.gpu_waits = None;
+        counters.draw_regions = None;
         counters.key_bytes = None;
         counters.releases = ReleaseCounts::default();
         counters.compile = CompileCounts {
@@ -1317,7 +1340,7 @@ mod tests {
         };
         assert_eq!(
             counters.to_string(),
-            "list splits busy, GPU waits busy, releases untracked 0 closed 0 open 0, release \
+            "list splits busy, GPU waits busy, draw regions busy, releases untracked 0 closed 0 open 0, release \
              write waits 0 totalling 0 ms, longest 0 ms, release lock waits 0 totalling 0 ms, \
              longest 0 ms, buffers busy, compile queue 12 deep (compute 0 \
              DXC 0 FXC, draw 0 DXC 12 FXC, urgent 0, wanted 0), longest compile wait 0 ms, lowering 0 totalling 0 ms, longest 0 ms, FXC 0 totalling 0 ms, \

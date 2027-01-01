@@ -51,8 +51,8 @@ use super::commands::Commands;
 use super::context::GpuContext;
 use super::draw::{
     ShapeTableBuffer, COMPUTE_IMAGE_ROOT, COMPUTE_LAUNCH_ROOT, COMPUTE_STOPS_ROOT,
-    COMPUTE_WAVES_ROOT, COMPUTE_WRITABLE_MEMORY_ROOTS, GEOMETRY_STOPS_ROOT, IMAGE_ROOT,
-    LAUNCH_ROOT, MEMORY1_ROOT, MEMORY_ROOT, MESH_MEMORY_ROOTS, PIXEL_STOPS_ROOT, VERTEX_IMAGE_ROOT,
+    COMPUTE_WAVES_ROOT, COMPUTE_WRITABLE_MEMORY_ROOTS, DRAW_MEMORY_ROOTS, GEOMETRY_STOPS_ROOT,
+    IMAGE_ROOT, LAUNCH_ROOT, MESH_MEMORY_ROOTS, PIXEL_STOPS_ROOT, VERTEX_IMAGE_ROOT,
     VERTEX_STOPS_ROOT, WAVES_ROOT,
 };
 use super::event::Event;
@@ -210,9 +210,10 @@ const REPLAY_SLOTS: usize = 1;
 /// - the pipeline's topology type is the triangle the recorded topology
 ///   needs, and its formats are the views';
 /// - [`Pipeline::root`] has the layout of
-///   [`draw::root_signature`](super::draw::root_signature), since the
-///   replayer binds by [`MEMORY_ROOT`] to [`GEOMETRY_STOPS_ROOT`] and
-///   [`MEMORY1_ROOT`], and each
+///   [`draw::root_signature`](super::draw::root_signature), the wide one
+///   when [`Pipeline::wide`], since the
+///   replayer binds by [`LAUNCH_ROOT`] to [`GEOMETRY_STOPS_ROOT`] and
+///   [`DRAW_MEMORY_ROOTS`], and each
 ///   of [`Arguments`]' addresses is a buffer of the kind that parameter
 ///   takes;
 /// - each resource [`Resolve::resource`] names ([`Held::Made`]) is, at the
@@ -564,6 +565,11 @@ pub struct Pipeline {
     pub state: ID3D12PipelineState,
     /// The root signature `state` was made over, set with it.
     pub root: ID3D12RootSignature,
+    /// Whether that is a draw's wide one
+    /// ([`draw::root_signature`](super::draw::root_signature)), which a
+    /// draw binds every region of [`Arguments::memory`] for and not the
+    /// first two alone; false for a compute program's pipeline.
+    pub wide: bool,
     /// Whether the draw waited for it to compile (§9.6).
     pub waited: bool,
     /// A mesh pipeline's compute pipeline of its waves; `None` for every
@@ -598,16 +604,8 @@ pub struct MeshArguments {
     pub waves: ID3D12Resource,
     /// Each pass in order
     /// (`anaconda_memory::list::resolve::mesh_passes`): its launch block
-    /// (`anaconda_shader::mesh_pass_launch`) and its groups.
+    /// (`anaconda_shader::wide_draw_launch`) and its groups.
     pub passes: Vec<MeshPass>,
-    /// The memory its waves read, each region's GPU address, at
-    /// [`MESH_MEMORY_ROOTS`] (docs/shader-draw-form.md §12.4 step 86): the
-    /// first region's again for each not given, whose header in the launch
-    /// block gives 0 dwords.
-    pub memory: [u64; COMPUTE_REGIONS],
-    /// The named table slots whose buffer its waves are not given to its
-    /// end (`Hatch::SlotInNoCommitPassedOver`).
-    pub slots_passed_over: u64,
 }
 
 /// One host pass of a mesh draw, or of a compute dispatch.
@@ -713,15 +711,16 @@ impl HeapRecordCounts {
 /// [`draw::root_signature`](super::draw::root_signature).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Arguments {
-    /// The first region of title memory the draw reads, its dwords raw,
-    /// read at [`MEMORY_ROOT`]: an address in the buffer placed over that
-    /// region's allocation (`TitleHeaps::use_at`).
-    pub memory: u64,
-    /// The second region, as `memory`, read at [`MEMORY1_ROOT`]: a
-    /// descriptor table's. With none it is `memory` again (a root SRV
+    /// The regions of title memory the draw reads, the dwords of each raw,
+    /// read at [`DRAW_MEMORY_ROOTS`], and by a mesh draw's waves at
+    /// [`MESH_MEMORY_ROOTS`] (docs/shader-draw-form.md §12.4 steps 86 and
+    /// 93): each an address in the buffer placed over that
+    /// region's allocation (`TitleHeaps::use_at`). The second is a
+    /// descriptor table's. One not given, as each after it of a pipeline
+    /// that is not wide, is the first again (a root SRV
     /// cannot be null), and the launch block gives it 0 dwords, so no read
     /// reaches it.
-    pub memory1: u64,
+    pub memory: [u64; COMPUTE_REGIONS],
     /// The launch block (`anaconda_shader::Layout::launch`), read at
     /// [`LAUNCH_ROOT`]: its tail says which console addresses `memory`
     /// holds and how many dwords.
@@ -764,6 +763,9 @@ pub struct Arguments {
     /// [`COMPUTE_IMAGE_ROOT`], and at [`IMAGE_ROOT`]. `None` for an entry
     /// that reads none.
     pub images: [Option<u64>; 2],
+    /// The named table slots of a draw given a list of regions whose buffer
+    /// it does not hold to its end (`Hatch::SlotInNoCommitPassedOver`).
+    pub slots_passed_over: u64,
 }
 
 /// Lines [`log_some`] prints in a run, at most.
@@ -2368,7 +2370,7 @@ impl Recorder<'_> {
             arguments: &arguments,
             targets: &targets,
             depth: depth.as_ref(),
-            waves: arguments.memory,
+            waves: arguments.memory[0],
         };
         self.set_draw_state(&list, draw, &set);
         // SAFETY: the list is open and its state is set; the decode capped
@@ -2385,6 +2387,7 @@ impl Recorder<'_> {
             }
         }
         self.probe(&list, draw);
+        self.slots_passed_over += arguments.slots_passed_over;
         let waited = pipeline.waited;
         self.kept.push(pipeline);
         Ok(Made {
@@ -2420,7 +2423,7 @@ impl Recorder<'_> {
         // SAFETY: a live buffer, held by the resolver until the list ran.
         let at = unsafe { waves.GetGPUVirtualAddress() };
         // Before a dispatch writes one of them the list is split.
-        self.read.extend(arguments.memory);
+        self.read.extend(arguments.draw.memory);
         for (n, pass) in arguments.passes.iter().enumerate() {
             // SAFETY: the list is open. The compute pipeline and its root
             // signature are kept with `pipeline` until the GPU has run the
@@ -2433,7 +2436,7 @@ impl Recorder<'_> {
                 list.SetPipelineState(&compute.state);
                 list.SetComputeRootUnorderedAccessView(COMPUTE_WAVES_ROOT, at);
                 list.SetComputeRootShaderResourceView(COMPUTE_LAUNCH_ROOT, pass.launch);
-                for (root, at) in MESH_MEMORY_ROOTS.into_iter().zip(arguments.memory) {
+                for (root, at) in MESH_MEMORY_ROOTS.into_iter().zip(arguments.draw.memory) {
                     list.SetComputeRootShaderResourceView(root, at);
                 }
                 if let Some(ptr) = arguments.draw.images[0] {
@@ -2478,7 +2481,7 @@ impl Recorder<'_> {
         }
         self.probe(&list, mesh);
         self.passes_held += arguments.passes.len();
-        self.slots_passed_over += arguments.slots_passed_over;
+        self.slots_passed_over += arguments.draw.slots_passed_over;
         let waited = pipeline.waited;
         self.kept.push(pipeline);
         Ok(Made {
@@ -2683,7 +2686,10 @@ impl Recorder<'_> {
             }
         }
         let (pipeline, arguments, targets) = (set.pipeline, set.arguments, set.targets);
-        self.read.extend([arguments.memory, arguments.memory1]);
+        // A root signature that is not wide has the first two regions alone.
+        let regions = if pipeline.wide { COMPUTE_REGIONS } else { 2 };
+        let memory = &arguments.memory[..regions];
+        self.read.extend(memory);
         // SAFETY: the list is open. The pipeline and root signature are
         // kept until the GPU has run the list; the views and addresses are
         // the resolver's, live until the execute is settled (see `Resolve`).
@@ -2693,9 +2699,10 @@ impl Recorder<'_> {
         unsafe {
             list.SetGraphicsRootSignature(&pipeline.root);
             list.SetPipelineState(&pipeline.state);
-            list.SetGraphicsRootShaderResourceView(MEMORY_ROOT, arguments.memory);
+            for (root, &at) in DRAW_MEMORY_ROOTS.into_iter().zip(memory) {
+                list.SetGraphicsRootShaderResourceView(root, at);
+            }
             list.SetGraphicsRootShaderResourceView(LAUNCH_ROOT, arguments.launch);
-            list.SetGraphicsRootShaderResourceView(MEMORY1_ROOT, arguments.memory1);
             list.SetGraphicsRootShaderResourceView(WAVES_ROOT, set.waves);
             list.SetGraphicsRootUnorderedAccessView(VERTEX_STOPS_ROOT, arguments.vertex_stops);
             list.SetGraphicsRootUnorderedAccessView(PIXEL_STOPS_ROOT, arguments.pixel_stops);

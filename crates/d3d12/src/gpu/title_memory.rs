@@ -48,7 +48,7 @@ use anaconda_memory::twins::{fits, within_cap, Bound, Kept, Twin, TwinCounts};
 use anaconda_memory::{
     if_free, AddressMap, CompileCounts, Descriptions, DrawPipeline, Freed, GpuMemory, GpuWaits,
     HostCounters, KeyBytes, PipelineCounts, Placement, ReleaseCounts, ReleaseQueue, Released,
-    ResourceId, WaitCaller,
+    ResourceId, StageTime, WaitCaller,
 };
 use anaconda_watch::{overlapped_done, WriteWatch};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -2601,6 +2601,10 @@ impl GpuMemory for TitleHeaps {
         let list_splits = Some(seen.list_splits);
         let written = Some(seen.written);
         let gpu_waits = Some(seen.gpu_waits);
+        let draw_regions = self
+            .resolver
+            .as_ref()
+            .map_or(Some(StageTime::default()), |r| r.draw_regions());
         let never_asked = Some((
             seen.indirect_stale_programs,
             seen.mesh_stale_descriptions,
@@ -2629,6 +2633,7 @@ impl GpuMemory for TitleHeaps {
             list_splits,
             written,
             gpu_waits,
+            draw_regions,
             releases: *self.releases(),
             compile,
             key_bytes,

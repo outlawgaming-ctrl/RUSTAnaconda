@@ -71,22 +71,20 @@ pub struct DrawFacts {
     /// The blend state the host pipeline was made with, for the draw
     /// probe's line ([`probe_line`]).
     pub blend: Blend,
-    /// What a mesh pipeline's waves are run and given regions by; `None`
-    /// for every other. Shared, as every draw of the description reads it.
-    pub mesh: Option<Arc<MeshFacts>>,
+    /// The dwords of one wave's state in the `waves` buffer of a mesh
+    /// pipeline (`crate::MeshPipeline`); `None` for every other.
+    pub wave_dwords: Option<usize>,
+    /// For a draw given a list of regions (`crate::DrawPipeline::wide`),
+    /// the table slots it is given them for; `None` for every other draw,
+    /// which reads two regions. Shared, as every draw of the description
+    /// reads it.
+    pub wide_slots: Option<Arc<StageSlots>>,
 }
 
-/// What a mesh draw's waves are run and given memory regions by
-/// (`crate::MeshPipeline`, docs/shader-draw-form.md §12.4 step 86).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MeshFacts {
-    /// The dwords of one wave's state in the `waves` buffer.
-    pub wave_dwords: usize,
-    /// The root arguments the mesh stage's own launch rows name.
-    pub sources: Vec<Source>,
-    /// The descriptor table slots they name, root parameter and slot.
-    pub table_slots: Vec<(u8, u16)>,
-}
+/// The table slots the wide entries of a draw name, root parameter and
+/// slot, each once and sorted: the vertex or mesh stage's, then those the
+/// pixel stage alone names (docs/shader-draw-form.md §12.4 step 93).
+pub type StageSlots = [Vec<(u8, u16)>; 2];
 
 /// What a vertex entry's fetch plan reads of each vertex
 /// (`anaconda_shader::input::Fetch`, design vertex-fetch.md F4, F7).
@@ -119,6 +117,8 @@ pub struct FetchInput {
 impl DrawFacts {
     /// The facts of `pipeline`.
     pub fn of(pipeline: &DrawPipeline<'_>) -> DrawFacts {
+        let [first, pixel] = pipeline.table_slots;
+        let own = pixel.iter().filter(|slot| !first.contains(slot)).copied();
         DrawFacts {
             targets: pipeline.targets.to_vec(),
             depth: pipeline.depth,
@@ -131,13 +131,10 @@ impl DrawFacts {
             interpolates: pipeline.interpolates,
             images: Arc::new(pipeline.images.map(<[ImageUse]>::to_vec)),
             blend: pipeline.state.blend,
-            mesh: pipeline.mesh.map(|mesh| {
-                Arc::new(MeshFacts {
-                    wave_dwords: mesh.wave_dwords,
-                    sources: mesh.sources.to_vec(),
-                    table_slots: mesh.table_slots.to_vec(),
-                })
-            }),
+            wave_dwords: pipeline.mesh.map(|mesh| mesh.wave_dwords),
+            wide_slots: pipeline
+                .wide()
+                .then(|| Arc::new([first.to_vec(), own.collect()])),
         }
     }
 }
@@ -185,14 +182,25 @@ pub fn memory_address(view: Option<u64>, fetched: Option<&VertexBuffer>) -> Opti
     view.or(fetched.map(|buffer| buffer.address))
 }
 
-/// The title address whose region a draw's waves are given as their
-/// second memory region (`memory1`): the handle of the first descriptor
-/// table its launch map names, in launch order, when that table is
-/// bound, else `None`. A table's SGPR holds only the low half of the
+/// The title address whose region a draw's entries are given as their
+/// second memory region (`memory1`): the handle of the descriptor table
+/// of the least root parameter its launch map names and the draw binds,
+/// else `None`. The least, not the first by SGPR: an entry that reads two
+/// regions names root parameter 0's table alone, and the other stage may
+/// name a later one in an SGPR before it (docs/shader-draw-form.md §12.4
+/// step 93). A table's SGPR holds only the low half of the
 /// handle, and the descriptors read through it point back at the first
-/// region, so a wave reading both needs the table's region too.
+/// region, so a wave reading both needs the table's region too. Those of
+/// the later tables follow in a draw given a list ([`table_regions`]).
 pub fn table_address(launch: &Launch, draw: &Bindings) -> Option<u64> {
-    first_table(&launch.sources, &draw.tables)
+    let bound = launch.sources.iter().filter_map(|source| {
+        let SourceKind::Table { parameter } = source.kind else {
+            return None;
+        };
+        let parameter = u32::from(parameter);
+        Some((parameter, *draw.tables.get(&parameter)?))
+    });
+    bound.min().map(|(_, handle)| handle)
 }
 
 /// The title address whose region a dispatch's waves are given as their
@@ -202,7 +210,10 @@ pub fn table_address(launch: &Launch, draw: &Bindings) -> Option<u64> {
 /// tables are where its descriptors, and so its buffers' addresses, are
 /// read from; the others' regions follow ([`table_regions`]).
 pub fn dispatch_table_address(map: &StageMap, dispatch: &ComputeDispatch<'_>) -> Option<u64> {
-    first_table(&map.sources, &dispatch.tables)
+    map.sources.iter().find_map(|source| match source.kind {
+        SourceKind::Table { parameter } => dispatch.tables.get(&u32::from(parameter)).copied(),
+        _ => None,
+    })
 }
 
 /// A table slot a dispatch's launch rows name that gives no buffer
@@ -341,10 +352,14 @@ pub fn dispatch_buffers(
     Ok(buffers)
 }
 
-/// The buffers in the slots of `table` that `slots` name, as the waves of
-/// a mesh draw find them (docs/shader-draw-form.md §12.4 step 86): those
-/// the waves are given regions for. `read` gives the descriptor at a title
-/// address; only the named slots are read, and its failure is given back.
+/// The buffers in the `slots` a wide draw's stages name of the `tables`
+/// its launch does, each stage's in order, as its entries find them
+/// (docs/shader-draw-form.md §12.4 steps 86 and 93): those they are given
+/// regions for. `read` gives the dwords of so many descriptors from a title
+/// address. Each run of adjacent named slots is one read, and nothing
+/// between two runs is read; a run that cannot be read whole, as one whose
+/// table runs on into the next commit, is read slot by slot, and a slot's
+/// failure is given back with its table.
 /// No slot is refused for what it holds, as it is a guess of what the
 /// waves read: one holding no buffer (an image's T#, a buffer of no bytes)
 /// is passed over, and a wave that reads through it stops, counted.
@@ -352,20 +367,34 @@ pub fn dispatch_buffers(
 // slot is not known here, unlike a dispatch's slots, so a wave is given the
 // buffer the bytes name; refuse it when the draw's resolver can ask.
 pub fn table_buffers<E>(
-    slots: &[(u8, u16)],
-    table: &NamedTable,
-    read: impl Fn(u64) -> Result<[u32; DESCRIPTOR_DWORDS], E>,
-) -> Result<Vec<SlotBuffer>, E> {
+    slots: &StageSlots,
+    tables: &[NamedTable],
+    read: impl Fn(u64, usize) -> Result<Vec<u32>, E>,
+) -> Result<Vec<SlotBuffer>, (NamedTable, E)> {
+    let adjacent = |a: &(u8, u16), b: &(u8, u16)| a.0 == b.0 && a.1.checked_add(1) == Some(b.1);
     let mut buffers = Vec::new();
-    for &(parameter, slot) in slots.iter().filter(|named| named.0 == table.parameter) {
-        let raw = read(table.address + u64::from(slot) * DESCRIPTOR_BYTES as u64)?;
-        if let Some((view, title_written)) = slot_view(&ReadDescriptor::of(raw, None), false) {
-            buffers.push(SlotBuffer {
-                parameter,
-                slot,
-                view,
-                title_written,
-            });
+    for run in slots.iter().flat_map(|stage| stage.chunk_by(adjacent)) {
+        let (parameter, first) = run[0];
+        let Some(table) = tables.iter().find(|table| table.parameter == parameter) else {
+            continue;
+        };
+        let at = |slot: u16| table.address + u64::from(slot) * DESCRIPTOR_BYTES as u64;
+        let dwords = read(at(first), run.len()).or_else(|_| {
+            let slots = run.iter().map(|&(_, slot)| read(at(slot), 1));
+            let slots: Result<Vec<_>, E> = slots.collect();
+            slots.map(|slots| slots.concat())
+        });
+        let dwords = dwords.map_err(|why| (*table, why))?;
+        for (&(_, slot), raw) in run.iter().zip(dwords.chunks_exact(DESCRIPTOR_DWORDS)) {
+            let raw = raw.try_into().expect("a descriptor's dwords");
+            if let Some((view, title_written)) = slot_view(&ReadDescriptor::of(raw, None), false) {
+                buffers.push(SlotBuffer {
+                    parameter,
+                    slot,
+                    view,
+                    title_written,
+                });
+            }
         }
     }
     Ok(buffers)
@@ -426,15 +455,17 @@ pub fn with_non_buffer_slots<'a, T, E>(
     }
 }
 
-/// What a region a dispatch's or a mesh draw's waves are given was opened
-/// for.
+/// What a region a dispatch's waves or a wide draw's entries are given was
+/// opened for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenedFor {
-    /// A mesh draw's root view: its first region, always, of no bytes when
-    /// it has none.
+    /// A draw's root view, or with none the vertex buffer it fetches from
+    /// ([`memory_address`]): its first region, always, of no bytes when it
+    /// has neither.
     RootView,
     /// The first table the launch names: a dispatch's first region, always,
-    /// and a mesh draw's second, of no bytes when it has none of its own.
+    /// and a draw's second ([`table_address`]), of no bytes when it has none
+    /// of its own.
     Table,
     /// The table of this root parameter, where no region before held its
     /// named slots ([`table_regions`]).
@@ -453,11 +484,11 @@ pub enum OpenedFor {
 }
 
 impl std::fmt::Display for OpenedFor {
-    /// As the line on a first made dispatch or mesh draw says it, after
+    /// As the line on a first made dispatch or wide draw says it, after
     /// the region.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            OpenedFor::RootView => write!(f, "from the root view"),
+            OpenedFor::RootView => write!(f, "from the root view or vertex buffer"),
             OpenedFor::Table => write!(f, "from the first table"),
             OpenedFor::LaterTable(parameter) => write!(f, "for root table {parameter}"),
             OpenedFor::ViewHeap => write!(f, "from the view heap"),
@@ -490,10 +521,10 @@ pub(crate) enum CommitGiven {
     NotOpened,
 }
 
-/// Gives the region at `at` to a dispatch or mesh draw that has `given`,
+/// Gives the region at `at` to a dispatch or wide draw that has `given`,
 /// at most `most` in all, unless one of `given` holds it: in a held commit
 /// (`held`), the region `open` gives there, opened for `opened_for`. A
-/// heap record's walk and a mesh draw's buffer's take this step at each
+/// heap record's walk and a wide draw's buffer's take this step at each
 /// byte not given, a learned commit once at its base
 /// (docs/shader-draw-form.md §12.4 steps 52, 86 and 56). At most one
 /// `held` lookup and one `open`.
@@ -528,7 +559,7 @@ pub(crate) fn give_commit<R, E>(
     CommitGiven::Opened(base + len)
 }
 
-/// A memory region a dispatch's or a mesh draw's waves are given
+/// A memory region a dispatch's waves or a wide draw's entries are given
 /// ([`dispatch_regions`], [`named_buffer_regions`]), of the opener's type,
 /// and what it was opened for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -540,7 +571,7 @@ pub struct GivenRegion<R> {
 }
 
 /// Why [`heap_region`], [`table_regions`] or [`dispatch_regions`] gives a
-/// dispatch or a mesh draw no regions.
+/// dispatch or a wide draw no regions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RegionsRefusal<R, E> {
     /// A region could not be opened, for the opener's reason.
@@ -672,16 +703,20 @@ pub struct NamedTable {
 
 /// The tables the launch rows `sources` name that `tables` binds, by root
 /// parameter, in launch order, each as far as `slots` (root parameter and
-/// slot) name of it.
+/// slot) name of it, and each once: the two stages of a draw may name one
+/// in an SGPR each.
 pub fn named_tables(
     sources: &[Source],
     slots: &[(u8, u16)],
     tables: &BTreeMap<u32, u64>,
 ) -> Vec<NamedTable> {
-    let named = sources.iter().filter_map(|source| {
+    let named = sources.iter().enumerate().filter_map(|(n, source)| {
         let SourceKind::Table { parameter } = source.kind else {
             return None;
         };
+        if sources[..n].iter().any(|before| before.kind == source.kind) {
+            return None;
+        }
         let named = slots
             .iter()
             .filter(|&&(p, _)| p == parameter)
@@ -974,7 +1009,7 @@ impl std::fmt::Display for WalkEnd {
 }
 
 /// What [`heap_record_regions`] gave a dispatch for its heap records'
-/// buffers, or [`named_buffer_regions`] a mesh draw for its slots'.
+/// buffers, or [`named_buffer_regions`] a wide draw for its slots'.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WalkedRegions<R> {
     /// Every region given, those before first, in order.
@@ -1022,9 +1057,10 @@ pub fn heap_record_regions<R: Clone, E>(
     walked_regions(given, buffers, most, held, open, span)
 }
 
-/// The regions a mesh draw's waves are given for the buffers its tables'
-/// slots name (docs/shader-draw-form.md §12.4 step 86), after `given`, its
-/// root view's and its tables' ([`table_regions`]), at most `most` in all;
+/// The regions a wide draw's entries are given for the buffers its tables'
+/// slots name (docs/shader-draw-form.md §12.4 steps 86 and 93), after
+/// `given`, its root view's and its tables' ([`table_regions`]), at most
+/// `most` in all, the earlier of `buffers` first;
 /// and how many of them answer a 32-bit address. First the buffers based
 /// below 4 GiB in a held commit, which the waves read by a low half: each
 /// whole in one region, or refused, as a dispatch's ([`dispatch_regions`]).
@@ -1065,11 +1101,12 @@ pub fn named_buffer_regions<R: Clone, E>(
     Ok((answering, walked))
 }
 
-/// The line on what a description's first made mesh draw gave its waves to
-/// read ([`named_buffer_regions`], docs/shader-draw-form.md §12.4 step 86):
-/// each region of `walked`, what for, how many of them (`low`) answer a
-/// 32-bit address, and each of `buffers` not given to its end, and why.
-pub fn mesh_regions_line<R>(
+/// The line on what a description's first made wide draw gave its waves to
+/// read ([`named_buffer_regions`], docs/shader-draw-form.md §12.4 steps 86
+/// and 93): each region of `walked`, what for, how many of them (`low`)
+/// answer a 32-bit address, and each of `buffers` not given to its end, and
+/// why.
+pub fn regions_line<R>(
     low: usize,
     buffers: &[SlotBuffer],
     walked: &WalkedRegions<R>,
@@ -1097,7 +1134,7 @@ pub fn mesh_regions_line<R>(
         })
         .collect();
     format!(
-        "mesh waves given {}; the first {low} answer a 32-bit address; {} named buffers, not given whole: [{}]",
+        "waves given {}; the first {low} answer a 32-bit address; {} named buffers, not given whole: [{}]",
         regions.join(", "),
         buffers.len(),
         partly.join("; ")
@@ -1480,14 +1517,6 @@ pub fn named_slots_line(
     format!("named slots [{}]", said.join("; "))
 }
 
-/// The handle of the first table `sources` names that `tables` binds.
-fn first_table(sources: &[Source], tables: &BTreeMap<u32, u64>) -> Option<u64> {
-    sources.iter().find_map(|source| match source.kind {
-        SourceKind::Table { parameter } => tables.get(&u32::from(parameter)).copied(),
-        _ => None,
-    })
-}
-
 /// Whether a wave reading the table at `handle` by its low half, which is
 /// all its SGPR holds ([`launch_sgprs`]), is served a dword of the first
 /// region, `len` bytes from `base`, other than the table's: the low half
@@ -1515,7 +1544,7 @@ fn low_sum_carries(at: u64, bytes: u64) -> bool {
 /// address and widened against the region of `len` bytes at `base`
 /// (`anaconda_wave::memory::widened`), lands in that region. Exact when
 /// both lengths are at most 4 GiB; either one over 4 GiB lands, and a
-/// region of no bytes, which a mesh draw with no root view has first,
+/// region of no bytes, which a wide draw with no root view may have first,
 /// takes none.
 fn low_span_lands(at: u64, bytes: u64, base: u64, len: u64) -> bool {
     let offset = u64::from((at as u32).wrapping_sub(base as u32));
@@ -1772,7 +1801,7 @@ pub const T_BYTES: u64 = 32;
 /// and bytes, the first that holds the T#'s bytes, in the order the wave
 /// reads them; `None` when none does, where the wave's load would stop.
 /// Only the first `low` of them answer a 32-bit address, all of them but
-/// for a mesh draw's waves ([`named_buffer_regions`]).
+/// for a wide draw ([`named_buffer_regions`]).
 pub fn image_address(
     sgprs: &[(u8, u32)],
     site: ImageSite,
@@ -2571,7 +2600,8 @@ mod tests {
             interpolates: false,
             images: Default::default(),
             blend: OPAQUE.blend,
-            mesh: None,
+            wave_dwords: None,
+            wide_slots: None,
         }
     }
 
@@ -2848,11 +2878,10 @@ mod tests {
             fetch: Some(&fetch),
             interpolates: true,
             images: [&[], &[image]],
+            table_slots: [&[(1, 2)], &[]],
             mesh: Some(crate::MeshPipeline {
                 waves: &vertex,
                 wave_dwords: 7,
-                sources: &launch.sources,
-                table_slots: &[(1, 2)],
             }),
         };
         assert_eq!(
@@ -2869,13 +2898,31 @@ mod tests {
                 interpolates: true,
                 images: Arc::new([Vec::new(), vec![image]]),
                 blend: OPAQUE.blend,
-                mesh: Some(Arc::new(MeshFacts {
-                    wave_dwords: 7,
-                    sources: launch.sources.clone(),
-                    table_slots: vec![(1, 2)],
-                })),
+                wave_dwords: Some(7),
+                wide_slots: Some(Arc::new([vec![(1, 2)], Vec::new()])),
             }
         );
+        // A plain draw is given a list when a stage names slots, which are
+        // taken once: the first stage's, then those the pixel's alone names.
+        let of = |table_slots, mesh| {
+            let facts = DrawFacts::of(&DrawPipeline {
+                table_slots,
+                mesh,
+                ..pipeline
+            });
+            facts.wide_slots.map(|slots| slots.to_vec())
+        };
+        let vertex: &[(u8, u16)] = &[(0, 1), (1, 0), (2, 5)];
+        let pixel: &[(u8, u16)] = &[(0, 0), (0, 1), (1, 7), (2, 5)];
+        let both = Some(vec![vertex.to_vec(), vec![(0, 0), (1, 7)]]);
+        assert_eq!(of([vertex, pixel], None), both);
+        assert_eq!(
+            of([&[], pixel], None),
+            Some(vec![Vec::new(), pixel.to_vec()])
+        );
+        assert_eq!(of([&[], &[]], None), None, "a narrow draw");
+        // A mesh draw's waves read a list whatever they name.
+        assert_eq!(of([&[], &[]], pipeline.mesh), Some(vec![Vec::new(); 2]));
         let mut state = OPAQUE;
         state.blend.targets[1].write_mask = 0;
         let partial = DrawPipeline {
@@ -2981,7 +3028,7 @@ mod tests {
     }
 
     #[test]
-    fn the_second_region_is_at_the_first_bound_table_in_launch_order() {
+    fn a_draws_second_region_is_at_the_bound_table_of_the_least_parameter() {
         let table = |first, parameter| Source {
             first,
             kind: SourceKind::Table { parameter },
@@ -2993,14 +3040,13 @@ mod tests {
         let mut d = draw(Vec::new(), None);
         assert_eq!(table_address(&launch, &d), None, "no table bound");
         d.bindings.tables.insert(1, 0x1_2f54_e1a0);
-        // The first table named is not bound, so the next one is taken.
         assert_eq!(table_address(&launch, &d), Some(0x1_2f54_e1a0));
+        // One of a greater parameter in an SGPR before it changes nothing:
+        // a stage that names table 0 alone reads two regions.
         d.bindings.tables.insert(3, 0x1_2e7f_0000);
-        assert_eq!(
-            table_address(&launch, &d),
-            Some(0x1_2e7f_0000),
-            "launch order"
-        );
+        assert_eq!(table_address(&launch, &d), Some(0x1_2f54_e1a0));
+        d.bindings.tables.remove(&1);
+        assert_eq!(table_address(&launch, &d), Some(0x1_2e7f_0000));
         let no_table = Launch {
             sources: vec![view_at(8, 0)],
             prim_mask_sgpr: Some(10),
@@ -4444,6 +4490,13 @@ mod tests {
             ],
             "9 is not bound, 1 has no slot named"
         );
+        // The stages of a draw may hold one table in an SGPR each.
+        let again = Source { first: 9, ..row(0) };
+        assert_eq!(
+            named_tables(&[row(0), again], &slots, &bound),
+            [named(0, 0x1000, 4)],
+            "once"
+        );
     }
 
     #[test]
@@ -5207,7 +5260,7 @@ mod tests {
     }
 
     #[test]
-    fn a_mesh_draws_buffers_are_those_its_tables_named_slots_hold() {
+    fn a_wide_draws_buffers_are_those_its_tables_named_slots_hold() {
         let title = title_v_sharp(BUFFER_AT + 0x40, 0x2c);
         let descriptors = [
             record(BUFFER_AT, 0x400),
@@ -5217,39 +5270,69 @@ mod tests {
             title_v_sharp(BUFFER_AT, 0),
         ];
         let asked = std::cell::RefCell::new(Vec::new());
-        let read = |at: u64| {
-            asked.borrow_mut().push(at);
-            let bytes = descriptors.get((at - TABLE_AT) as usize / DESCRIPTOR_BYTES);
-            let bytes = bytes.ok_or(format!("{at:#x} not readable"))?;
-            Ok::<_, String>(std::array::from_fn(|n| {
-                u32::from_le_bytes(bytes[4 * n..][..4].try_into().unwrap())
-            }))
+        // A commit ends after descriptor `held`: no one read runs past it.
+        let held = std::cell::Cell::new(descriptors.len());
+        let slot_at = |slot: usize| TABLE_AT + (slot * DESCRIPTOR_BYTES) as u64;
+        let read = |at: u64, count: usize| {
+            asked.borrow_mut().push((at, count));
+            let slot = (at - TABLE_AT) as usize / DESCRIPTOR_BYTES;
+            let run = slot..slot + count;
+            let bytes = descriptors.get(run.clone());
+            let bytes = bytes.filter(|_| !(run.start < held.get() && held.get() < run.end));
+            let bytes = bytes.ok_or(format!("{at:#x} not readable"))?.concat();
+            let dwords = bytes
+                .chunks(4)
+                .map(|d| u32::from_le_bytes(d.try_into().unwrap()));
+            Ok::<_, String>(dwords.collect())
         };
-        // An image, two buffers of no bytes and another table's slot.
-        let slots = [(0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (1, 1)];
-        let named = table_buffers(&slots, &table_at(0, TABLE_AT), read).unwrap();
-        let said: Vec<_> = named
-            .iter()
-            .map(|b| (b.parameter, b.slot, b.view.address, b.title_written))
-            .collect();
-        assert_eq!(
-            said,
-            [(0, 0, BUFFER_AT, false), (0, 1, BUFFER_AT + 0x40, true)]
-        );
-        assert_eq!(named[0].view.bytes(), 0x400 * 32);
-        assert_eq!(named[1].view.bytes(), 0x2c);
-        // Slot 0 of the other is named by no row and not read, however far
-        // the named one is.
-        asked.borrow_mut().clear();
-        let other = table_buffers(&slots, &table_at(1, TABLE_AT), read).unwrap();
-        assert_eq!((other.len(), other[0].parameter), (1, 1));
-        assert_eq!(*asked.borrow(), [TABLE_AT + DESCRIPTOR_BYTES as u64]);
+        let tables = [table_at(0, TABLE_AT), table_at(1, TABLE_AT)];
+        let said = |slots: &StageSlots| -> Result<Vec<_>, _> {
+            asked.borrow_mut().clear();
+            let named = table_buffers(slots, &tables, read)?;
+            let said = named.iter().map(|b| {
+                (
+                    b.parameter,
+                    b.slot,
+                    b.view.address,
+                    b.view.bytes(),
+                    b.title_written,
+                )
+            });
+            Ok::<_, (NamedTable, String)>(said.collect())
+        };
+
+        // An image, two buffers of no bytes and another table's slot, whose
+        // slot 0 is named by no row and not read, however far the named one
+        // is. A run is one read.
+        let slots = [
+            vec![(0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (1, 1)],
+            Vec::new(),
+        ];
+        let named = [
+            (0, 0, BUFFER_AT, 0x400 * 32, false),
+            (0, 1, BUFFER_AT + 0x40, 0x2c, true),
+            (1, 1, BUFFER_AT + 0x40, 0x2c, true),
+        ];
+        assert_eq!(said(&slots).unwrap(), named);
+        assert_eq!(*asked.borrow(), [(slot_at(0), 5), (slot_at(1), 1)]);
+        // A run through two commits is read slot by slot.
+        held.set(2);
+        assert_eq!(said(&slots).unwrap(), named);
+        assert_eq!(asked.borrow().len(), 7);
+        held.set(descriptors.len());
+        // Nothing between two named slots is read, and the first stage's
+        // buffers come first though the pixel's own are in an earlier slot.
+        let stages = [vec![(0, 1), (0, 4)], vec![(0, 0)]];
+        assert_eq!(said(&stages).unwrap(), [named[1], named[0]]);
+        let singles = [1, 4, 0].map(|slot| (slot_at(slot), 1));
+        assert_eq!(*asked.borrow(), singles);
         // A named slot that cannot be read is said, not passed over.
-        let past = table_buffers(&[(0, 5)], &table_at(0, TABLE_AT), read);
-        assert!(past.unwrap_err().ends_with("not readable"));
+        let (table, why) = said(&[vec![(0, 4), (0, 5)], Vec::new()]).unwrap_err();
+        assert_eq!(table, tables[0]);
+        assert_eq!(why, format!("{:#x} not readable", slot_at(5)));
     }
 
-    /// A mesh draw's first two regions: its root view's and its first
+    /// A wide draw's first two regions: its root view's and its first
     /// table's.
     fn first_two(root: (u64, u64), table: (u64, u64)) -> Vec<GivenRegion<(u64, u64)>> {
         let given = [(root, OpenedFor::RootView), (table, OpenedFor::Table)];
@@ -5269,15 +5352,15 @@ mod tests {
     }
 
     /// What [`named_buffer_regions`] gives here.
-    type MeshResult =
+    type WideResult =
         Result<(usize, WalkedRegions<(u64, u64)>), RegionsRefusal<(u64, u64), String>>;
 
     /// [`named_buffer_regions`] over `commits`, at most [`COMPUTE_MOST`].
-    fn mesh_given(
+    fn wide_given(
         given: Vec<GivenRegion<(u64, u64)>>,
         buffers: &[SlotBuffer],
         commits: &[(u64, u64)],
-    ) -> MeshResult {
+    ) -> WideResult {
         named_buffer_regions(
             given,
             buffers,
@@ -5289,7 +5372,7 @@ mod tests {
     }
 
     #[test]
-    fn a_mesh_draws_tables_then_its_buffers_are_given_and_only_the_first_answer_low_addresses() {
+    fn a_wide_draws_tables_then_its_buffers_are_given_and_only_the_first_answer_low_addresses() {
         // As real draws are laid out: a commit of per-draw constants, a
         // ring of tables, a third table of its own, and buffers in four
         // commits, one over half of the 4 GiB a low half names: it holds
@@ -5321,7 +5404,7 @@ mod tests {
             title_buffer(1, 0, commits[0].0 + 0x80, 0x40),
             title_buffer(2, 1, commits[5].0 + 0x10, 0x200),
         ];
-        let (low, walk) = mesh_given(given, &buffers, &commits).unwrap();
+        let (low, walk) = wide_given(given, &buffers, &commits).unwrap();
         let regions: Vec<_> = walk
             .given
             .iter()
@@ -5346,15 +5429,41 @@ mod tests {
     }
 
     #[test]
-    fn a_mesh_draws_line_names_its_regions_and_each_buffer_not_given_whole() {
+    fn the_first_stages_buffer_gets_the_last_region_over_the_pixels_own() {
+        // Seven regions given, so one is left, and the slot only the pixel
+        // names is in the table before the other stage's.
+        let commits: Vec<_> = (2..9).map(far_region).collect();
+        let mut given = first_two(REGIONS[0], REGIONS[1]);
+        given.extend(commits[..5].iter().map(|&region| GivenRegion {
+            region,
+            opened_for: OpenedFor::LaterTable(2),
+        }));
+        let tables = [table_at(0, TABLE_AT), table_at(1, TABLE_AT + 0x1000)];
+        let read = |at: u64, _| {
+            let commit = commits[if at == TABLE_AT { 5 } else { 6 }];
+            let bytes = title_v_sharp(commit.0, 0x10);
+            let dwords = bytes
+                .chunks(4)
+                .map(|d| u32::from_le_bytes(d.try_into().unwrap()));
+            Ok::<_, String>(dwords.collect())
+        };
+        let buffers = table_buffers(&[vec![(1, 0)], vec![(0, 0)]], &tables, read).unwrap();
+        let (_, walk) = wide_given(given, &buffers, &commits).unwrap();
+        assert_eq!(walk.given.len(), COMPUTE_MOST);
+        assert_eq!(walk.given[7].region, commits[6]);
+        assert_eq!(walk.ends, [WalkEnd::Whole, WalkEnd::Full(commits[5].0)]);
+    }
+
+    #[test]
+    fn a_wide_draws_line_names_its_regions_and_each_buffer_not_given_whole() {
         let whole = title_buffer(0, 3, RUN[0].0, 0x10);
         let gap = title_buffer(1, 0, RUN[2].0, 0x2000);
         let given = first_two(REGIONS[0], REGIONS[1]);
         let buffers = [whole, gap];
-        let (low, walk) = mesh_given(given, &buffers, &RUN).unwrap();
+        let (low, walk) = wide_given(given, &buffers, &RUN).unwrap();
         assert_eq!(
-            mesh_regions_line(low, &buffers, &walk, span),
-            "mesh waves given region 0 0x100000000+0x1000 from the root view, \
+            regions_line(low, &buffers, &walk, span),
+            "waves given region 0 0x100000000+0x1000 from the root view or vertex buffer, \
              region 1 0x200000000+0x1000 from the first table, \
              region 2 0x500000000+0x1000 from root table 0 slot 3, \
              region 3 0x500003000+0x1000 from root table 1 slot 0; \
@@ -5377,21 +5486,21 @@ mod tests {
     }
 
     #[test]
-    fn a_mesh_draws_buffer_through_adjacent_commits_is_given_each() {
+    fn a_wide_draws_buffer_through_adjacent_commits_is_given_each() {
         let buffer = title_buffer(0, 0, RUN[0].0 + 0x800, 0x3000);
         let given = first_two(REGIONS[0], REGIONS[1]);
-        let (low, walk) = mesh_given(given, &[buffer], &RUN).unwrap();
+        let (low, walk) = wide_given(given, &[buffer], &RUN).unwrap();
         let regions: Vec<_> = walk.given[2..].iter().map(|g| g.region).collect();
         assert_eq!((low, &regions[..]), (2, &RUN[..]));
         assert_eq!(walk.ends, [WalkEnd::Whole]);
     }
 
     #[test]
-    fn a_mesh_draws_buffer_not_given_whole_is_not_refused() {
+    fn a_wide_draws_buffer_not_given_whole_is_not_refused() {
         let gap = title_buffer(0, 0, RUN[2].0, 0x2000);
         let unheld = title_buffer(0, 1, 0x7_0000_0000, 0x10);
         let given = first_two(REGIONS[0], REGIONS[1]);
-        let (_, walk) = mesh_given(given, &[gap, unheld], &RUN).unwrap();
+        let (_, walk) = wide_given(given, &[gap, unheld], &RUN).unwrap();
         let after = RUN[2].0 + RUN[2].1;
         assert_eq!(walk.ends, [WalkEnd::Gap(after), WalkEnd::Unheld]);
         assert_eq!(walk.regions, 1);
@@ -5402,7 +5511,7 @@ mod tests {
             .map(|(slot, c)| title_buffer(0, slot, c.0, 0x10))
             .collect();
         let given = first_two(REGIONS[0], REGIONS[1]);
-        let (_, walk) = mesh_given(given, &buffers, &commits).unwrap();
+        let (_, walk) = wide_given(given, &buffers, &commits).unwrap();
         assert_eq!(walk.given.len(), COMPUTE_MOST);
         let full = |end| matches!(end, WalkEnd::Full(_));
         assert_eq!(walk.ended(full), 2);
@@ -5410,25 +5519,25 @@ mod tests {
     }
 
     #[test]
-    fn a_mesh_draws_buffer_below_4_gib_comes_first_or_is_refused() {
+    fn a_wide_draws_buffer_below_4_gib_comes_first_or_is_refused() {
         let commits = [(0x4000_0000, 0x10_0000), (0x3_0000_0000, 0x1000)];
         let whole = title_buffer(0, 0, commits[1].0, 0x10);
         let low = title_buffer(0, 1, commits[0].0 + 0x100, 0x10);
         let given = first_two((0x1_1000_0000, 0x1000), (0x1_2000_0000, 0x1000));
-        let (answering, walk) = mesh_given(given, &[whole, low], &commits).unwrap();
+        let (answering, walk) = wide_given(given, &[whole, low], &commits).unwrap();
         let regions: Vec<_> = walk.given[2..].iter().map(|g| g.region).collect();
         assert_eq!((answering, &regions[..]), (3, &commits[..]));
         assert_eq!(walk.ends, [WalkEnd::Whole; 2], "in the slots' order");
         // A region that answers its low half at another address refuses it.
         let given = first_two((0x1_4000_0000, 0x1000), (0x1_2000_0000, 0x1000));
-        let refused = mesh_given(given, &[whole, low], &commits);
+        let refused = wide_given(given, &[whole, low], &commits);
         assert!(
             matches!(refused, Err(RegionsRefusal::BufferShadowed { buffer, .. }) if buffer == low)
         );
         // So does one that runs on past the region at its base.
         let straddling = title_buffer(0, 1, commits[0].0, 0x20_0000);
         let given = first_two((0x1_1000_0000, 0x1000), (0x1_2000_0000, 0x1000));
-        let refused = mesh_given(given, &[straddling], &commits);
+        let refused = wide_given(given, &[straddling], &commits);
         assert!(matches!(refused, Err(RegionsRefusal::Straddles { .. })));
     }
 
@@ -5438,12 +5547,12 @@ mod tests {
         let first = || first_two((0x1_1000_0000, 0x1000), (0x1_2000_0000, 0x1000));
         let low = title_buffer(0, 0, commits[0].0, 0x10);
         let unheld = title_buffer(0, 1, 0x7000_0000, 0x10);
-        let (answering, walk) = mesh_given(first(), &[unheld, low], &commits).unwrap();
+        let (answering, walk) = wide_given(first(), &[unheld, low], &commits).unwrap();
         assert_eq!((answering, walk.given.len()), (3, 3));
         assert_eq!(walk.ends, [WalkEnd::Unheld, WalkEnd::Whole]);
         // Its bytes past the first lie at the table's low half.
         let over = title_buffer(0, 1, 0x1fff_fff0, 0x20);
-        let refused = mesh_given(first(), &[over], &commits);
+        let refused = wide_given(first(), &[over], &commits);
         assert_eq!(
             refused,
             Err(RegionsRefusal::BufferShadowed {
@@ -5454,7 +5563,7 @@ mod tests {
         // Its last bytes in a low buffer's region are read at their own
         // addresses.
         let before = title_buffer(0, 1, commits[0].0 - 0x10, 0x20);
-        let (_, walk) = mesh_given(first(), &[before, low], &commits).unwrap();
+        let (_, walk) = wide_given(first(), &[before, low], &commits).unwrap();
         assert_eq!(walk.ends, [WalkEnd::Unheld, WalkEnd::Whole]);
     }
 
@@ -5474,7 +5583,7 @@ mod tests {
         // A buffer over the first 4 GiB boundary: a region of bytes from
         // address 0 would serve the low halves past it.
         let buffer = title_buffer(1, 0, 0xffff_ffe0, 0x40);
-        let (answering, walk) = mesh_given(given, &[buffer], &commits).unwrap();
+        let (answering, walk) = wide_given(given, &[buffer], &commits).unwrap();
         let regions: Vec<_> = walk.given.iter().map(|g| g.region).collect();
         assert_eq!(regions, [NONE, NONE, commits[0], commits[1]]);
         assert_eq!(answering, 4);
