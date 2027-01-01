@@ -421,11 +421,51 @@ fn the_scalar_operations_that_read_scc_are_the_tables() {
 
 /// The state on entry to each case of the program of `parts`.
 fn states(parts: &[&[u32]]) -> BTreeMap<usize, State> {
-    let program = parts.concat();
-    let mut emitter = Emitter::surveying(&program);
-    let cases = reach(&mut emitter);
-    let sites = BTreeMap::new();
-    flow(&cases, &sites)
+    let cases = reach(&mut Emitter::surveying(&parts.concat()));
+    flow(&cases, &BTreeMap::new())
+}
+
+#[test]
+fn a_join_says_whether_it_changed_a_register_scc_or_the_mode() {
+    let known = State {
+        scc: Origin::Const(0),
+        ..State::launch()
+    };
+    let changes: [fn(&mut State); 3] = [
+        |state| state.sgprs[5] = Origin::Const(1),
+        |state| state.scc = Origin::Const(1),
+        |state| state.mode = Mode::Set(1),
+    ];
+    for change in changes {
+        let (mut joined, mut other) = (known.clone(), known.clone());
+        assert!(!joined.join(&other));
+        change(&mut other);
+        assert!(joined.join(&other));
+        assert!(joined != known && joined != other);
+        assert!(!joined.join(&other), "joined already");
+    }
+}
+
+/// Each if-else leaves another register different on its two paths, so
+/// every join changes the state of all that follows it.
+#[test]
+fn a_program_without_loops_takes_each_case_up_once() {
+    const IF_ELSES: u32 = 20;
+    // `s_movk_i32 s<n>, <value>`.
+    let constant = |sgpr: u32, value: u32| [0xb000_0000 | sgpr << 16 | value];
+    let mut program = Vec::new();
+    for sgpr in 0..IF_ELSES {
+        let [one, two] = [1, 2].map(|value| constant(sgpr, value));
+        program.extend([SKIP_TWO, &one, JUMP_ONE, &two].concat());
+    }
+    program.extend(ENDPGM);
+    let cases = reach(&mut Emitter::surveying(&program));
+    let (states, steps) = flow_steps(&cases, &BTreeMap::new());
+    assert_eq!(steps, cases.len());
+    let end = &states[&(program.len() - 1)];
+    let (written, launched) = end.sgprs.split_at(IF_ELSES as usize);
+    assert!(written.iter().all(|origin| *origin == Origin::Unknown));
+    assert_eq!(launched[0], Origin::Launch(written.len()));
 }
 
 #[test]
