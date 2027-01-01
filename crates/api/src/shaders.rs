@@ -3426,6 +3426,7 @@ pub(crate) mod tests {
         };
         anaconda_shader::ImageUse {
             site,
+            shape: anaconda_memory::list::shader_view::Shape::Plane,
             stored,
             sampled: false,
         }

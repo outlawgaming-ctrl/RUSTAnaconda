@@ -520,7 +520,7 @@ pub struct Probe {
     /// The line said of it before it runs.
     pub line: String,
     /// Each texture whose texels are read right after it: what the texel
-    /// line calls it, the texture, the mip level read and the legacy state
+    /// line calls it, the texture, the subresource read and the legacy state
     /// it is in, which it is left in.
     pub textures: Vec<(String, ID3D12Resource, u32, D3D12_RESOURCE_STATES)>,
 }
@@ -531,7 +531,7 @@ struct Probed {
     n: u64,
     description: usize,
     what: String,
-    /// The mip level read, whole.
+    /// The subresource read, whole.
     buffer: ID3D12Resource,
     image: ProbedImage,
 }
@@ -1958,8 +1958,8 @@ impl Recorder<'_> {
             return;
         };
         eprintln!("[graphics] replay: {}", probe.line);
-        for (what, texture, mip, state) in probe.textures {
-            match self.probe_texture(list, &texture, mip, state) {
+        for (what, texture, subresource, state) in probe.textures {
+            match self.probe_texture(list, &texture, subresource, state) {
                 Ok((buffer, image)) => self.probes.push(Probed {
                     n: probe.n,
                     description: draw.description,
@@ -1975,13 +1975,13 @@ impl Recorder<'_> {
         }
     }
 
-    /// Records into `list` the copy of mip level `mip` of `texture`, one of
-    /// one slice, in `state` and left in it, into a new read-back buffer.
+    /// Records into `list` the copy of `subresource` of `texture`, in `state`
+    /// and left in it, into a new read-back buffer.
     fn probe_texture(
         &self,
         list: &ID3D12GraphicsCommandList,
         texture: &ID3D12Resource,
-        mip: u32,
+        subresource: u32,
         state: D3D12_RESOURCE_STATES,
     ) -> Result<(ID3D12Resource, ProbedImage), String> {
         // SAFETY: a live texture.
@@ -2000,7 +2000,7 @@ impl Recorder<'_> {
         unsafe {
             device.GetCopyableFootprints(
                 &desc,
-                mip,
+                subresource,
                 1,
                 0,
                 Some(&mut footprint),
@@ -2032,7 +2032,16 @@ impl Recorder<'_> {
         // SAFETY: the list is open; the texture is the resolver's, live
         // until the execute is settled and in `state` after the draw (see
         // `Resolve::probe`); the buffer is kept in `probes` past the wait.
-        unsafe { record_copies(list, texture, mip, state, &buffer, &[(footprint, None)]) };
+        unsafe {
+            record_copies(
+                list,
+                texture,
+                subresource,
+                state,
+                &buffer,
+                &[(footprint, None)],
+            )
+        };
         let height = footprint.Footprint.Height;
         let image = ProbedImage {
             points: probe_points(u64::from(width), height),

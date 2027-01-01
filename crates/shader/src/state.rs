@@ -357,7 +357,8 @@ pub fn give_images(
         }
         for image in images {
             let words = image.unwrap_or_default();
-            let (width, height) = image.map_or((0, 0), |t| Texture::of(t).level_size());
+            // An access reads the depth of its T#'s own fields.
+            let [width, height, _] = image.map_or([0; 3], |t| Texture::of(t).level_size());
             blocks.extend(words);
             blocks.extend([width, height]);
         }
@@ -1317,6 +1318,8 @@ mod tests {
                 format: anaconda_wave::image::FORMAT_8_8_8_8_UNORM,
                 width,
                 height,
+                depth: 1,
+                base_layer: 0,
                 dst_sel: [4, 5, 6, 7],
                 base_level: 0,
                 last_level: 0,

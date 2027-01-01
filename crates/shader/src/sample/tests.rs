@@ -2,7 +2,7 @@ use super::*;
 use crate::container::PIXEL_LAUNCH;
 use crate::{lower_compute, lower_lane_with, lower_quad, LaneLaunch, Launch, Lowered, Slot, Stop};
 use anaconda_wave::float;
-use anaconda_wave::image::ImageSite;
+use anaconda_wave::image::{ImageSite, Shape};
 use anaconda_wave::launch::LOD_FROM_QUAD;
 use anaconda_wave::store::READ_ONLY;
 use anaconda_wave::Error;
@@ -129,6 +129,7 @@ fn read(paired: bool, offset: u32) -> ImageUse {
     };
     ImageUse {
         site,
+        shape: Shape::Plane,
         stored: false,
         sampled: false,
     }
@@ -505,6 +506,47 @@ fn each_access_declares_its_image_read_or_stored_to_and_is_counted() {
     for access in [&SAMPLE[..], &SAMPLE_B] {
         assert!(refusals(&accessing(access)).contains(&LOD_FROM_QUAD));
     }
+}
+
+/// What this proves: an access declares a texture of its instruction's shape,
+/// and brings the filter helpers of no other; and one T# read as two shapes is
+/// two images, as a declaration is of one.
+#[test]
+fn an_access_declares_a_texture_of_its_shape() {
+    let shapes = [
+        (Shape::Line, 0, "1D"),
+        (Shape::Plane, 1, "2D"),
+        (Shape::Volume, 2, "3D"),
+        (Shape::Layers, 5, "2DArray"),
+    ];
+    // `dim` is bits 5:3 of the first dword.
+    let of = |access: [u32; 2], dim: u32| [access[0] & !(7 << 3) | dim << 3, access[1]];
+    for (shape, dim, name) in shapes {
+        let lowered = accessing(&of(SAMPLE_LZ, dim));
+        let image = ImageUse {
+            shape,
+            ..read(false, 0x20)
+        };
+        assert_eq!(lowered.images(), [image]);
+        let own = lowered.hlsl();
+        let declared = format!("\nTexture{name}<float4> image0 : register(t7);");
+        assert!(own.contains(&declared), "{own}");
+        for (other, _, filtered) in shapes {
+            let filter = format!("bool image_filtered(Texture{filtered}<float4> image, ");
+            assert_eq!(own.contains(&filter), other == shape, "{name}: {filter}");
+        }
+        let own = accessing(&of(STORE, dim)).hlsl();
+        let declared = format!("\nRWTexture{name}<float4> stored0 : register(u10);");
+        assert!(own.contains(&declared), "{own}");
+    }
+
+    let accesses = [(0x20, of(LOAD, 2)), (0x20, LOAD), (0x20, of(LOAD, 2))];
+    let volume = ImageUse {
+        shape: Shape::Volume,
+        ..read(false, 0x20)
+    };
+    let lowered = accessing(&in_turn(&accesses));
+    assert_eq!(lowered.images(), [volume, read(false, 0x20)]);
 }
 
 #[test]

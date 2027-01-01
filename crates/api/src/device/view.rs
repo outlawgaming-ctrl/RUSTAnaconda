@@ -26,12 +26,13 @@
 //!
 //! Slot 70 is also how the title views a streamed texture, whose bytes its
 //! storage requests put at the address (§12.4 step 89). A call that is no
-//! buffer view is tried as the 2D texture view slot 18 takes
-//! (`TextureView::at_address`), gets the same T#, and the GPU is told of
-//! the texture, with no resource object to name. The title repeats the call
-//! after each streaming change, so each one fills the descriptor and tells
-//! the GPU, even one equal to the last: the bytes may have changed. They
-//! are not checked here, as the GPU checks the pages it loads a level from.
+//! buffer view is tried as the 2D texture view slot 18 takes, of a texture
+//! of one slice (`TextureView::at_address`), gets the same T#, and the GPU
+//! is told of the texture, with no resource object to name. The title
+//! repeats the call after each streaming change, so each one fills the
+//! descriptor and tells the GPU, even one equal to the last: the bytes may
+//! have changed. They are not checked here, as the GPU checks the pages it
+//! loads a level from.
 //!
 //! Run 86 read the one call site of slot 20 and of slot 21: each builds
 //! the PC's description on its stack, never passes a null description or
@@ -47,13 +48,14 @@
 //! Run 132 logged slot 18's calls, all from one call site: a 2D texture
 //! view of a host-made render target sits in the descriptor the title
 //! later copies into the root table a pixel shader loads its T# from.
-//! Only a 2D texture view is served (`anaconda_memory::list::shader_view`),
-//! over a resource the host made with an address, in a format the T# table
-//! knows, the 32 descriptor bytes readable and writable. The host writes a
-//! real T# there, not a record: the shader reads those words as they are.
-//! The run's GPU is told of the view's resource
-//! (`GpuMemory::texture_viewed`) and makes its host texture when a shader
-//! names it by that T#; the view still counts and logs as the others.
+//! Since §12.4 step 102 a 1D, a 3D and a 2D array texture view are served
+//! too, and no other (`anaconda_memory::list::shader_view`), over a
+//! resource the host made with an address, in a format the T# table knows,
+//! the 32 descriptor bytes readable and writable. The host writes a real T#
+//! there, not a record: the shader reads those words as they are. The run's
+//! GPU is told of the view's resource (`GpuMemory::texture_viewed`) and
+//! makes its host texture when a shader names it by that T#; the view still
+//! counts and logs as the others.
 //!
 //! Slot 19 takes the PC's `(resource, counter, description, handle)` (251
 //! logged calls of run 225 name a resource and a heap index in that
@@ -62,7 +64,7 @@
 //! three forms `BufferView::unordered` takes; the record goes into the
 //! descriptor as slot 70's does, tagged writable, and a dispatch binds
 //! the buffer from it (compute replay plan D). A texture's is one mip of
-//! the 2D form slot 18 takes, and gets the same T# (§12.4 step 83), the
+//! a form slot 18 takes, and gets the same T# (§12.4 step 83), the
 //! GPU told of its resource too. Both count and log as the others. An
 //! unserved call's line holds the description's dwords, so a run names a
 //! form not taken.
@@ -825,9 +827,10 @@ pub(super) mod tests {
     use super::super::{DEVICE, E_NOTIMPL, QUEUE_KIND, VTABLES};
     use super::*;
     use anaconda_memory::list::shader_view::fixture::{
-        texture_view_desc, texture_view_desc_at, DIMENSION, MIP_LEVELS,
+        shaped_desc, shaped_unordered_desc, shaped_view_desc, texture_view_desc,
+        texture_view_desc_at, DIMENSION, MIP_LEVELS,
     };
-    use anaconda_memory::list::shader_view::R8G8B8A8_UNORM;
+    use anaconda_memory::list::shader_view::{Shape, R8G8B8A8_UNORM};
     use anaconda_memory::list::target::fixture::{
         depth_desc, render_target_desc, texture_desc, with_dimension, COLOR_FORMAT, DEPTH_FORMAT,
     };
@@ -1420,7 +1423,9 @@ pub(super) mod tests {
         let word = [0u64; 8];
         let no_address = resource_at(desc.clone(), 0);
         let host_memory = resource_over(desc, TARGET_AT, false);
-        let two_slices = resource_at(texture_desc(R8G8B8A8_UNORM, 2, 1), TARGET_AT);
+        // A 2D view of a 3D texture.
+        let deep = shaped_desc(R8G8B8A8_UNORM, Shape::Volume, 2, 1);
+        let deep = resource_at(deep, TARGET_AT);
         // R10G10B10A2_UNORM, not in the table.
         let unknown = resource_at(texture_desc(0x18, 1, 1), TARGET_AT);
         let other_dimension = with(view.clone(), DIMENSION, 1);
@@ -1445,7 +1450,7 @@ pub(super) mod tests {
             (&on, device(), [r, v, 0]),
             (&on, device(), [r, at(&other_dimension), d]),
             (&on, device(), [r, at(&all_levels), d]),
-            (&on, device(), [two_slices, v, d]),
+            (&on, device(), [deep, v, d]),
             (&on, device(), [unknown, at(&unknown_view), d]),
             // A view format the resource's does not match.
             (&on, device(), [unknown, v, d]),
@@ -1683,6 +1688,33 @@ pub(super) mod tests {
         let targets = super::super::write_targets();
         let read = TableRead::of(0, r as u64, Some(&read_only), &targets, false);
         assert_eq!(read.writes_through(SLOT_0), Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_view_of_each_texture_shape_writes_its_t_sharp() {
+        let (run, _) = run(Some(Replays(true)));
+        // A store takes a 3D level whole, and only level 0 is two deep.
+        for (shape, slices, mip) in [
+            (Shape::Line, 1, 1),
+            (Shape::Volume, 2, 0),
+            (Shape::Layers, 2, 1),
+        ] {
+            let desc = shaped_desc(R8G8B8A8_UNORM, shape, slices, 2);
+            let texture = resource_at(desc.clone(), TARGET_AT);
+            let of = [0, slices.into()];
+            let read = shaped_view_desc(R8G8B8A8_UNORM, shape, [mip, 1], of);
+            let written = shaped_unordered_desc(R8G8B8A8_UNORM, shape, mip, of);
+            let want = TextureView::checked(texture as u64, TARGET_AT, &read, &desc).unwrap();
+            let mut descriptor = free_slot();
+            let d = descriptor.as_mut_ptr() as usize;
+            let words = w([texture, at(&read), d]);
+            assert_eq!(call_shader_view(&run, device(), words), S_OK, "{shape:?}");
+            assert_eq!(descriptor, want.descriptor(), "{shape:?}");
+            descriptor = free_slot();
+            let words = [texture, 0, at(&written), d];
+            assert_eq!(call_unordered(&run, device(), words), S_OK, "{shape:?}");
+            assert_eq!(descriptor, want.descriptor(), "{shape:?} stored to");
+        }
     }
 
     /// A GPU that replays lists and keeps each texture view's resource it

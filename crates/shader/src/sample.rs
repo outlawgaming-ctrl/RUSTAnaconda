@@ -13,14 +13,15 @@
 //! the S# from the SGPRs as the wave holds it, takes from an
 //! `image_sample`'s footprint, or the level of detail an `image_sample_l`
 //! gives, its levels and taps as [`anaconda_wave::image::Reads`] does, then
-//! filters with `Texture2D.Load`, in host single floats in the interpreter's
-//! order of operations ([`image_text`]). A load, a store and the level-zero
-//! sample and gather do the same without either; a store writes the image
-//! as an `RWTexture2D`. The image bound is a view of every level the T#
-//! names, its base level the view's first: a load and the level-zero sample
-//! and gather read that one, and a store is given no image of several.
-//! Where the lowering cannot know what the interpreter does, it stops by
-//! name: the refusals below are the lowering's own, as `emit::NO_CALLEE` is.
+//! filters with the texture's `Load`, in host single floats in the
+//! interpreter's order of operations ([`image_text`]). A load, a store and
+//! the level-zero sample and gather do the same without either; a store
+//! writes the image as an `RWTexture2D`, or the type of its shape. The
+//! image bound is a view of every level the T# names, its base level the
+//! view's first: a load and the level-zero sample and gather read that
+//! one, and a store is given no image of several. Where the lowering
+//! cannot know what the interpreter does, it stops by name: the refusals
+//! below are the lowering's own, as `emit::NO_CALLEE` is.
 //!
 //! The rule for the coordinates ([`coordinates`]) is the interpreter's
 //! ([`anaconda_wave::input::Tag`]) made static, and stricter: it holds
@@ -36,11 +37,12 @@ use anaconda_rdna::table::Field;
 use anaconda_rdna::{Instruction, Value, Wave};
 use anaconda_wave::access::{Register, Source};
 use anaconda_wave::image::{
-    ImageAccess, ImageOp, ImageUse, Kept, ANISO_OVERRIDE, BASE_LEVEL, CLAMP, FORMAT, LAST_LEVEL,
-    LOD_BIAS, LOD_BIAS_SEC, LOD_BITS, LOG_BITS, MAX_ANISO_RATIO, MAX_LOD, MIN_LOD, MIP_FILTER,
-    MIP_FILTER_LINEAR, MIP_FILTER_POINT, MOST_ANISO_RATIO, RATIO_ALLOWANCE, RECIPROCALS,
-    SAMPLER_NOT_RUN, SNAP_LIMIT, STORED_FORMATS, SUBTEXEL_BITS, TEX_CLAMP_LAST_TEXEL, TEX_WRAP,
-    XY_FILTER_ANISO_BILINEAR, XY_FILTER_BILINEAR, XY_FILTER_POINT, XY_MAG_FILTER, XY_MIN_FILTER,
+    ImageAccess, ImageOp, ImageUse, Kept, Shape, ANISO_OVERRIDE, BASE_ARRAY, BASE_LEVEL, CLAMP,
+    DEPTH, FORMAT, LAST_LEVEL, LOD_BIAS, LOD_BIAS_SEC, LOD_BITS, LOG_BITS, MAX_ANISO_RATIO,
+    MAX_LOD, MIN_LOD, MIP_FILTER, MIP_FILTER_LINEAR, MIP_FILTER_POINT, MOST_ANISO_RATIO,
+    RATIO_ALLOWANCE, RECIPROCALS, SAMPLER_NOT_RUN, SNAP_LIMIT, STORED_FORMATS, SUBTEXEL_BITS,
+    TEX_CLAMP_LAST_TEXEL, TEX_WRAP, XY_FILTER_ANISO_BILINEAR, XY_FILTER_BILINEAR, XY_FILTER_POINT,
+    XY_MAG_FILTER, XY_MIN_FILTER, Z_FILTER, Z_FILTER_LINEAR, Z_FILTER_POINT,
 };
 use anaconda_wave::input::{Interpolated, Read};
 use anaconda_wave::scalar::exec_op;
@@ -110,6 +112,7 @@ pub(crate) fn facts(
                 access,
                 site.map(|site| ImageUse {
                     site,
+                    shape: access.shape,
                     stored,
                     sampled: false,
                 }),
@@ -141,7 +144,9 @@ pub(crate) fn facts(
         let image = uses.iter().position(|used| *used == image);
         Ok(Traced {
             image: image.ok_or(TOO_MANY_IMAGES)?,
-            coordinates: coordinates(cases, at, access.address, barycentrics),
+            coordinates: access
+                .plane()
+                .and_then(|address| coordinates(cases, at, address, barycentrics)),
         })
     };
     let accesses = named
@@ -319,16 +324,16 @@ fn reads(uses: &[ImageUse]) -> usize {
 pub(crate) fn image_text(uses: &[ImageUse]) -> String {
     let mut text = String::new();
     for (n, image) in uses.iter().enumerate() {
-        let name = image_name(uses, n);
+        let (name, dimension) = (image_name(uses, n), dimension(image.shape));
         let _ = match image.stored {
             false => writeln!(
                 text,
-                "Texture2D<float4> {name} : register(t{});",
+                "Texture{dimension}<float4> {name} : register(t{});",
                 usize::from(IMAGE_REGISTER) + n
             ),
             true => writeln!(
                 text,
-                "RWTexture2D<float4> {name} : register(u{});",
+                "RWTexture{dimension}<float4> {name} : register(u{});",
                 usize::from(WRITABLE_IMAGE_REGISTER) + n - reads(uses)
             ),
         };
@@ -341,6 +346,7 @@ pub(crate) fn image_text(uses: &[ImageUse]) -> String {
         ("SAMPLER_NOT_RUN", SAMPLER_NOT_RUN),
         ("CLAMP_X_SHIFT", field(CLAMP[0]).shift),
         ("CLAMP_Y_SHIFT", field(CLAMP[1]).shift),
+        ("CLAMP_Z_SHIFT", field(CLAMP[2]).shift),
         (
             "CLAMP_BITS",
             field(CLAMP[0]).mask() >> field(CLAMP[0]).shift,
@@ -350,6 +356,8 @@ pub(crate) fn image_text(uses: &[ImageUse]) -> String {
         ("XY_POINT", XY_FILTER_POINT),
         ("XY_BILINEAR", XY_FILTER_BILINEAR),
         ("XY_ANISO_BILINEAR", XY_FILTER_ANISO_BILINEAR),
+        ("Z_POINT", Z_FILTER_POINT),
+        ("Z_LINEAR", Z_FILTER_LINEAR),
         // A wrapped coordinate at least this large stops the lane.
         ("IMAGE_SNAP_LIMIT", SNAP_LIMIT.to_bits()),
         ("IMAGE_RATIO_ALLOWANCE", RATIO_ALLOWANCE.to_bits()),
@@ -368,6 +376,8 @@ pub(crate) fn image_text(uses: &[ImageUse]) -> String {
     for (name, (word, bits)) in [
         ("BASE_LEVEL", BASE_LEVEL),
         ("LAST_LEVEL", LAST_LEVEL),
+        ("DEPTH", DEPTH),
+        ("BASE_ARRAY", BASE_ARRAY),
         ("MAX_ANISO_RATIO", MAX_ANISO_RATIO),
         ("ANISO_OVERRIDE", ANISO_OVERRIDE),
         ("MIN_LOD", MIN_LOD),
@@ -377,6 +387,7 @@ pub(crate) fn image_text(uses: &[ImageUse]) -> String {
         ("XY_MAG_FILTER", XY_MAG_FILTER),
         ("XY_MIN_FILTER", XY_MIN_FILTER),
         ("MIP_FILTER", MIP_FILTER),
+        ("Z_FILTER", Z_FILTER),
     ] {
         let (shift, mask) = (bits.shift, bits.mask() >> bits.shift);
         let _ = writeln!(
@@ -393,10 +404,114 @@ pub(crate) fn image_text(uses: &[ImageUse]) -> String {
         reciprocals.join(", ")
     );
     text += IMAGE_HELPERS;
+    let mut shapes: Vec<Shape> = uses
+        .iter()
+        .filter(|image| !image.stored)
+        .map(|image| image.shape)
+        .collect();
+    shapes.sort();
+    shapes.dedup();
+    text.extend(shapes.into_iter().map(filters));
     if reads(uses) < uses.len() {
         text += &stored_text();
     }
     text
+}
+
+/// What HLSL calls a texture of `shape`, after `Texture` or `RWTexture`.
+fn dimension(shape: Shape) -> &'static str {
+    match shape {
+        Shape::Line => "1D",
+        Shape::Plane => "2D",
+        Shape::Volume => "3D",
+        Shape::Layers => "2DArray",
+    }
+}
+
+/// The helpers that filter an image of `shape`, overloaded by its type: the
+/// third coordinate of one that has it comes after the first two, and its
+/// depth after its sides.
+fn filters(shape: Shape) -> String {
+    let texture = format!("Texture{}<float4>", dimension(shape));
+    let (size, plane, slice) = match shape {
+        Shape::Line | Shape::Plane => ("uint2", "", ""),
+        Shape::Volume | Shape::Layers => ("uint3", ".xy", "uint slice, "),
+    };
+    // Where the texel of a column and a row of `corners` is.
+    let texel = |at: &str| match shape {
+        Shape::Line => format!("int2(corners.{}, level)", &at[..1]),
+        Shape::Plane => format!("int3(corners.{at}, level)"),
+        Shape::Volume | Shape::Layers => format!("int4(corners.{at}, slice, level)"),
+    };
+    let load = |name: &str, at| format!("    uint4 {name} = asuint(image.Load({}));\n", texel(at));
+    let row = load("t00", "xz") + &load("t10", "yz");
+    let blend = match shape {
+        // No blend along y: of one row with itself it is a NaN at an infinity.
+        Shape::Line => format!("{row}    return blends ? image_mixed(t00, t10, w.x) : t00;\n"),
+        _ => format!(
+            "{row}{}{}    uint4 top = image_mixed(t00, t10, w.x);
+    uint4 bottom = image_mixed(t01, t11, w.x);
+    return blends ? image_mixed(top, bottom, w.y) : t00;
+",
+            load("t01", "xw"),
+            load("t11", "yw"),
+        ),
+    };
+    let layer = match shape {
+        Shape::Layers => {
+            "    uint slice;\n    lost += image_layer(coord.z, dims.z, slice) ? 0u : 1u;\n"
+        }
+        _ => "",
+    };
+    let next = match shape {
+        Shape::Line | Shape::Plane => "            uint4 next = image_blended(image, level, corners, w, blends);\n",
+        Shape::Layers => "            uint4 next = image_blended(image, level, slice, corners, w, blends);\n",
+        Shape::Volume => "            uint2 slices;
+            float wz;
+            lost += image_taps(coord.z, max(dims.z >> level, 1u), (s >> CLAMP_Z_SHIFT) & CLAMP_BITS, blends, slices, wz) ? 0u : 1u;
+            uint4 next = image_blended(image, level, slices.x, corners, w, blends);
+            uint4 behind = image_blended(image, level, slices.y, corners, w, blends);
+            next = blends ? image_mixed(next, behind, wz) : next;
+",
+    };
+    format!(
+        "
+// The blend of the texels at `corners` of level `level`
+// (anaconda_wave::image::bilinear); with no blend the first, its bits as
+// they are.
+uint4 image_blended({texture} image, uint level, {slice}uint4 corners, float2 w, bool blends)
+{{
+{blend}}}
+
+// The channels a filter gives at the single-float bits `coord` for what
+// `reads` says (anaconda_wave::image::Filter::taps), of an image whose base
+// level is `dims` texels: each tap the blend of its levels, and blended into
+// the mean of those before it. False as image_taps is.
+bool image_filtered({texture} image, {size} coord, {size} dims, uint s, bool blends, ImageReads reads, out uint4 mean)
+{{
+    // Counted, as FXC takes a bool kept through a loop of one pass for true.
+    uint lost = 0u;
+{layer}    mean = uint4(0u, 0u, 0u, 0u);
+    uint levels = reads.levels.x == reads.levels.y ? 1u : 2u;
+    [loop] for (uint tap = 1u; tap <= reads.taps; tap++)
+    {{
+        precise float place = float(tap) * asfloat(RECIPROCALS[reads.taps + 1u]) - 0.5f;
+        precise float2 moved = asfloat(coord{plane}) + reads.across * place;
+        uint4 texel = uint4(0u, 0u, 0u, 0u);
+        [loop] for (uint i = 0u; i < levels; i++)
+        {{
+            uint level = reads.levels[i];
+            uint4 corners;
+            float2 w;
+            lost += image_corners(asuint(moved), max(dims{plane} >> level, 1u), s, blends, corners, w) ? 0u : 1u;
+{next}            texel = i == 0u ? next : image_mixed(texel, next, reads.weight);
+        }}
+        mean = tap == 1u ? texel : image_mixed(mean, texel, asfloat(RECIPROCALS[tap]));
+    }}
+    return lost == 0u;
+}}
+"
+    )
 }
 
 /// The helper `image_stored`: `value` as a store writes it to an image of
@@ -474,6 +589,17 @@ bool image_sampler_run(uint s)
     return (s & SAMPLER_NOT_RUN) == 0u && x_run && y_run;
 }
 
+// Whether a sample of a 3D image runs through the S# at state dword `at`:
+// z is addressed as x and y may be, and filtered as they are.
+bool image_z_run(uint at)
+{
+    uint how = (ld(at) >> CLAMP_Z_SHIFT) & CLAMP_BITS;
+    uint z = image_field(at, Z_FILTER);
+    bool points = image_field(at, XY_MIN_FILTER) == XY_POINT;
+    bool follows = z == 0u || (points ? z == Z_POINT : z == Z_LINEAR);
+    return (how == TEX_WRAP || how == TEX_CLAMP_LAST_TEXEL) && follows;
+}
+
 // The filter of a sample through the S# at state dword `at`: IMAGE_POINT,
 // IMAGE_BLENDS, IMAGE_MIXED for one of each, which the level of detail
 // chooses between, or IMAGE_NOT_RUN.
@@ -530,6 +656,15 @@ bool image_taps(uint coord, uint size, uint how, bool blends, out uint2 taps, ou
     return !nan && abs(fixed) < asfloat(IMAGE_SNAP_LIMIT);
 }
 
+// The layer the single-float bits `coord` name in an array of `layers`: the
+// nearest, a tie to the even one (anaconda_wave::image::layer). False for a
+// NaN.
+bool image_layer(uint coord, uint layers, out uint layer)
+{
+    layer = uint(clamp(round(asfloat(coord)), 0.0f, float(layers - 1u)));
+    return !is_nan(coord);
+}
+
 // The columns (xy) and rows (zw) of the texels round the single-float bits
 // `coord`, and the weights of the second of each, through an S# of first
 // dword `s`; false as image_taps is.
@@ -549,20 +684,6 @@ uint4 image_mixed(uint4 a, uint4 b, float w)
 {
     precise float4 mixed = asfloat(a) + (asfloat(b) - asfloat(a)) * w;
     return asuint(mixed);
-}
-
-// The blend of the four texels at `corners` of level `level`
-// (anaconda_wave::image::bilinear); with no blend the first, its bits as
-// they are.
-uint4 image_blended(Texture2D<float4> image, uint level, uint4 corners, float2 w, bool blends)
-{
-    uint4 t00 = asuint(image.Load(int3(corners.xz, level)));
-    uint4 t10 = asuint(image.Load(int3(corners.yz, level)));
-    uint4 t01 = asuint(image.Load(int3(corners.xw, level)));
-    uint4 t11 = asuint(image.Load(int3(corners.yw, level)));
-    uint4 top = image_mixed(t00, t10, w.x);
-    uint4 bottom = image_mixed(t01, t11, w.x);
-    return blends ? image_mixed(top, bottom, w.y) : t00;
 }
 
 // Channel `c` of the texels at `corners` in a gather's order: lower left,
@@ -698,34 +819,6 @@ bool image_reads(uint at, float2 along_x, float2 along_y, uint2 dims, uint last,
     reads.across = x_longer ? along_x : along_y;
     return float_exponent(asuint(squared.x)) != FLOAT_EXPONENT_MAX
         && float_exponent(asuint(squared.y)) != FLOAT_EXPONENT_MAX;
-}
-
-// The channels a filter gives at the single-float bits `coord` for what
-// `reads` says (anaconda_wave::image::Filter::taps), of an image whose base
-// level is `dims` texels: each tap the blend of its levels, and blended into
-// the mean of those before it. False as image_taps is.
-bool image_filtered(Texture2D<float4> image, uint2 coord, uint2 dims, uint s, bool blends, ImageReads reads, out uint4 mean)
-{
-    bool run = true;
-    mean = uint4(0u, 0u, 0u, 0u);
-    uint levels = reads.levels.x == reads.levels.y ? 1u : 2u;
-    [loop] for (uint tap = 1u; tap <= reads.taps; tap++)
-    {
-        precise float place = float(tap) * asfloat(RECIPROCALS[reads.taps + 1u]) - 0.5f;
-        precise float2 moved = asfloat(coord) + reads.across * place;
-        uint4 texel = uint4(0u, 0u, 0u, 0u);
-        [loop] for (uint i = 0u; i < levels; i++)
-        {
-            uint level = reads.levels[i];
-            uint4 corners;
-            float2 w;
-            run = image_corners(asuint(moved), max(dims >> level, 1u), s, blends, corners, w) && run;
-            uint4 next = image_blended(image, level, corners, w, blends);
-            texel = i == 0u ? next : image_mixed(texel, next, reads.weight);
-        }
-        mean = tap == 1u ? texel : image_mixed(mean, texel, asfloat(RECIPROCALS[tap]));
-    }
-    return run;
 }
 ";
 

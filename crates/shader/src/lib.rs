@@ -1162,7 +1162,8 @@ impl Lowered {
     /// The images the program's accesses name, each once: first those it
     /// reads, the `Texture2D<float4>` at [`IMAGE_REGISTER`] and each after
     /// it, then those it stores to, the `RWTexture2D<float4>` at
-    /// [`WRITABLE_IMAGE_REGISTER`] and each after it. The launch block must
+    /// [`WRITABLE_IMAGE_REGISTER`] and each after it. One of another
+    /// [`ImageUse::shape`] is the type of that shape. The launch block must
     /// then say, in this order, which T# each is given for
     /// ([`give_images`]), or every lane that reaches an access of one not
     /// given stops (`anaconda_wave::image::NOT_GIVEN`). Only a program

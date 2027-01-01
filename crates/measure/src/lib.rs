@@ -104,7 +104,8 @@ pub enum Hatch {
     /// decide nothing the title reads.
     ///
     /// Every image access counts it too (docs/shader-draw-form.md §11.10):
-    /// a sample's bilinear weights, snapped to 256ths, and its footprint
+    /// a sample's bilinear weights, snapped to 256ths (a 3D image's along z
+    /// too, whatever the S#'s `PERF_Z` asks for), and its footprint
     /// gate, a gather's order of texels, a store's rounding, and what a
     /// load or store past an edge does are D3D's rules, not established on
     /// the console; that goes when a captured run matches them. No switch

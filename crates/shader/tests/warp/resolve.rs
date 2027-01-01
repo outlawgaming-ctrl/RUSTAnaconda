@@ -51,9 +51,10 @@ use anaconda_memory::list::resolve::{
     FetchFacts, FetchInput, COMPUTE_GROUPS_PER_PASS, COMPUTE_PASSES_MAX,
 };
 use anaconda_memory::list::shader_view::fixture::{
-    streamed_desc, texture_view_desc_at, unordered_texture_desc, MIP_LEVELS, MOST_DETAILED_MIP,
+    shaped_desc, shaped_unordered_desc, shaped_view_desc, streamed_desc, texture_view_desc_at,
+    unordered_texture_desc, MIP_LEVELS, MOST_DETAILED_MIP,
 };
-use anaconda_memory::list::shader_view::{TextureView, Viewed};
+use anaconda_memory::list::shader_view::{Shape, TextureView, Viewed};
 use anaconda_memory::list::table::{TableRead, WriteTargets, TABLE_READ_BYTES};
 use anaconda_memory::list::target::fixture::{
     bound_render_target, render_target_entry, texture_desc, with, with_flags, SIDE,
@@ -1916,7 +1917,7 @@ fn mesh_list_apart(title: &Title, table: u64, apart: &Allocation) -> Recording {
 }
 
 /// Compute programs by number.
-struct Programs([Counts; 2]);
+struct Programs(Vec<Counts>);
 
 impl Descriptions for Programs {
     fn make(
@@ -2047,7 +2048,7 @@ fn dispatches_write_textures_that_later_work_reads(wave: Wave) {
     let spare = [0; 3].map(Allocation::of);
     let title = Title::of(
         &gpu,
-        DrawsAndCounts(described, Programs(programs)),
+        DrawsAndCounts(described, Programs(programs.into())),
         [MESH, DRAW, FROM_APART, PIXEL_FROM_APART].into(),
         |dwords| {
             for (scene, at) in scenes.iter().zip([0, IMAGE_SCENE_AT]) {
@@ -2195,6 +2196,155 @@ fn dispatches_write_textures_that_later_work_reads(wave: Wave) {
     let list: Vec<_> = expected.iter().map(|(c, _)| (&c[..], colour)).collect();
     let inside = triangles_drawn(&drawn(), SIDE, &list, clear);
     assert!(inside.iter().all(|n| *n > 0), "{inside:?}");
+}
+
+/// A compute program of `access`, an image access of x in v1, y in v2 and z
+/// in v3, or of x in v0 alone, its data in v4; the T# is at byte `offset`
+/// from the table whose low half is in s8. Thread `t` of a group has
+/// `t % 8`, `t / 8 % 4` and `t / 32` there, and `t + 1` in v4. Synthetic
+/// encodings, without an `s_endpgm`.
+#[rustfmt::skip]
+fn at_a_texel_each(offset: usize, access: [u32; 2]) -> Vec<u32> {
+    vec![
+        0xbe89_0380, // s_mov_b32 s9, 0
+        0xf40c_0a04, 0xfa00_0000 | offset as u32, // s_load_dwordx8 s[40:47], s[8:9]
+        0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+        0x3602_0087, // v_and_b32_e32 v1, 7, v0
+        0xd548_0002, 0x0209_0700, // v_bfe_u32 v2, v0, 3, 2
+        0x2c06_0085, // v_lshrrev_b32_e32 v3, 5, v0
+        0x4a08_0081, // v_add_nc_u32_e32 v4, 1, v0
+        0x7e08_0d04, // v_cvt_f32_u32_e32 v4, v4
+        access[0], access[1],
+        0xbf8c_3f70, // s_waitcnt vmcnt(0)
+    ]
+}
+
+/// What this proves (docs/shader-draw-form.md §12.4 step 102): through the
+/// T#s the title's view calls write, a dispatch stores to a 1D and a 3D
+/// image and to two layers of an array, a thread to each texel, and the next
+/// one reads every thread's own back. One that reads another level, or a
+/// layer further on, reads 0 where nothing was stored, counted as a
+/// placeholder. On WARP.
+#[test]
+fn a_dispatch_stores_to_an_image_of_each_shape_and_the_next_reads_it() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    const SLICES: u16 = 4;
+    let (resource, address) = TEXTURE_A;
+    let all: u32 = (1..=GROUP_LANES).sum();
+    // Of each shape: `image_store v4` and `image_load v4`, the level and the
+    // slices stored to, those read where less was, and what is there: in an
+    // array, of its second half of the threads alone.
+    let second_half = (GROUP_LANES / 2 + 1..=GROUP_LANES).sum();
+    for (shape, accesses, stored, apart, left) in [
+        (
+            Shape::Line,
+            [[0xf020_1100, 0x000a_0400], [0xf000_1100, 0x000a_0400]],
+            (0, [0, 1]),
+            (1, [0, 1]),
+            0,
+        ),
+        (
+            Shape::Volume,
+            [[0xf020_1110, 0x000a_0401], [0xf000_1110, 0x000a_0401]],
+            (1, [0, 2]),
+            (0, [0, 4]),
+            0,
+        ),
+        (
+            Shape::Layers,
+            [[0xf020_1128, 0x000a_0401], [0xf000_1128, 0x000a_0401]],
+            (1, [1, 2]),
+            (1, [2, 2]),
+            second_half,
+        ),
+    ] {
+        let [store, load] = accesses;
+        let mut storing = at_a_texel_each(IMAGES_IN_TABLE, store);
+        storing.push(0xbf81_0000); // s_endpgm
+        let reading = |t_sharp: usize| {
+            let mut reading = at_a_texel_each(IMAGES_IN_TABLE + t_sharp * T_BYTES, load);
+            // What it read, in place of the 1 each lane adds:
+            // `v_cvt_u32_f32_e32 v2, v4` for `v_mov_b32_e32 v2, 1`.
+            reading.extend(COUNTS.iter().map(|&word| match word {
+                0x7e04_0281 => 0x7e04_0f04,
+                word => word,
+            }));
+            reading
+        };
+        let programs = [storing, reading(1), reading(2)].map(|program| {
+            counts_of(
+                &program,
+                &lower_compute(&program, STEP_LIMIT),
+                GROUP_THREADS,
+            )
+        });
+        let desc = with_flags(
+            shaped_desc(
+                FLOAT4,
+                shape,
+                if shape == Shape::Line { 1 } else { SLICES },
+                2,
+            ),
+            ALLOW_UNORDERED_ACCESS,
+        );
+        let title = Title::of(&gpu, Programs(programs.into()), BTreeSet::new(), |dwords| {
+            let stored_to = shaped_unordered_desc(FLOAT4, shape, stored.0, stored.1);
+            let read = [stored, apart]
+                .map(|(level, slices)| shaped_view_desc(FLOAT4, shape, [level, 1], slices));
+            let views = [
+                TextureView::unordered(resource, address, &stored_to, &desc),
+                TextureView::checked(resource, address, &read[0], &desc),
+                TextureView::checked(resource, address, &read[1], &desc),
+            ];
+            let places = dwords[(IMAGE_TABLE_AT + IMAGES_IN_TABLE) / 4..].chunks_exact_mut(8);
+            for (place, view) in places.zip(views) {
+                place.copy_from_slice(&view.expect("a view served").texture.words());
+            }
+        });
+        title.heaps().texture_viewed(&Viewed {
+            resource,
+            address,
+            desc: desc.clone().try_into().unwrap(),
+        });
+        let table = title.host as u64 + IMAGE_TABLE_AT as u64;
+        let sum = || dwords_at(table, 4)[0];
+        let move_to = |r: &mut Recording, layout| {
+            let barrier = TextureBarrier {
+                resource,
+                sync: [0; 2],
+                access: [0; 2],
+                layout,
+                range: ALL_SUBRESOURCES,
+            };
+            let barriers = r.copy(&barrier.to_record()).unwrap();
+            r.push(Command::Barrier(barriers));
+        };
+        let layouts = [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE];
+        let mut opening = Recording::new();
+        move_to(&mut opening, [layouts[1], layouts[0]]);
+        let [mut storing, reading, apart] =
+            [0, 1, 2].map(|program| dispatch_list(program, Some(table), [1, 1, 1]));
+        move_to(&mut storing, layouts);
+
+        let counted = |executed: Executed| {
+            let placeholder = executed.dispatches_placeholder;
+            (
+                executed.dispatches_made,
+                placeholder,
+                executed.stops_reached,
+            )
+        };
+        title.execute(&opening);
+        let executed = title.execute_all(&[&storing, &reading]);
+        assert_eq!(counted(executed), (2, 0, 0), "{shape:?}");
+        assert_eq!(sum(), all, "{shape:?}");
+        assert_eq!(counted(title.execute(&apart)), (1, 1, 0), "{shape:?}");
+        assert_eq!(sum(), all + left, "{shape:?}");
+    }
 }
 
 /// Bytes of a 64 KiB tile.
@@ -2500,7 +2650,7 @@ fn a_texture_streamed_into_title_memory_reaches_dispatches_and_draws() {
     let programs = [TEXELS, LEVEL_TEXELS]
         .map(|program| counts_of(program, &lower_compute(program, STEP_LIMIT), GROUP_THREADS));
     let scenes = [mesh::memory(None), scene()];
-    let described = DrawsAndCounts(described, Programs(programs));
+    let described = DrawsAndCounts(described, Programs(programs.into()));
     let listed = [MESH, DRAW, SAMPLING_DRAW, LEVEL_DRAW].into();
     let title = Title::of(&gpu, described, listed, |dwords| {
         for (scene, at) in scenes.iter().zip([0, IMAGE_SCENE_AT]) {

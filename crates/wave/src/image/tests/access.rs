@@ -379,7 +379,7 @@ fn a_store_keeps_the_channels_its_format_holds() {
         let before = wave.images.clone();
         assert_eq!(refusal(run(&mut wave, STORE)), why, "{format}");
         let named = Texture::of(wave.images[0].t);
-        assert_eq!(named.check_op(ImageOp::Store), Err(why));
+        assert_eq!(named.check_op(ImageOp::Store, Shape::Plane), Err(why));
         assert!(wave.images == before);
     }
     for (format, _) in STORED_FORMATS {
@@ -391,9 +391,13 @@ fn a_store_keeps_the_channels_its_format_holds() {
     for format in read_only {
         let t = Texture { format, ..t };
         for op in [ImageOp::Sample, ImageOp::SampleZero, ImageOp::Load] {
-            assert_eq!(t.check_op(op), Ok(()), "{format} {op:?}");
+            assert_eq!(t.check_op(op, Shape::Plane), Ok(()), "{format} {op:?}");
         }
-        assert_eq!(t.check_op(ImageOp::Store), Err(TEXTURE_FORM), "{format}");
+        assert_eq!(
+            t.check_op(ImageOp::Store, Shape::Plane),
+            Err(TEXTURE_FORM),
+            "{format}"
+        );
     }
 }
 

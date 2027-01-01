@@ -2123,6 +2123,7 @@ const TABLE_T_SHARP_SLOT_2: [u32; 2] = [0xf40c_0202, 0xfa00_0040];
 const SAMPLE_S8: [u32; 2] = [0xf080_0f08, 0x0082_0004];
 /// The image a program reads through it.
 const SLOT_2_READ: ImageUse = ImageUse {
+    shape: anaconda_wave::image::Shape::Plane,
     site: anaconda_wave::image::ImageSite {
         sgpr: 4,
         paired: true,

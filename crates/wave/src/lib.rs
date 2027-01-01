@@ -66,7 +66,7 @@
 //! ([`memory`]), the stores `buffer_store_dword` to `x4` and the 32-bit
 //! buffer atomics in a wave given writable memory ([`store`]), the
 //! `image_sample`, `image_sample_b`, `image_sample_l`, `image_sample_lz`,
-//! `image_gather4_lz` and `image_load` of a 2D image the wave is given, its
+//! `image_gather4_lz` and `image_load` of an image the wave is given, its
 //! `image_store` in a wave given writable memory, and an `image_gather4_l` or
 //! `_l_o` in a wave given its assumed result ([`image`]), and SDWA but on the
 //! opcodes [`sdwa`] names are refused for now. A compute group's waves share

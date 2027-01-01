@@ -3,7 +3,7 @@
 //! is given, textures on the GPU, in waves of 64 lanes and of 32.
 //! Encodings by llvm-mc (gfx1030, the same for both).
 
-use super::{check, interpreted, memory, quad, ALONE, ENDPGM, QUADS_LAUNCH, STEP_LIMIT};
+use super::{check, interpreted, memory, outcomes, quad, ALONE, ENDPGM, QUADS_LAUNCH, STEP_LIMIT};
 use anaconda_rdna::Wave;
 use anaconda_shader::{
     lower_compute_sized, lower_lane_with, lower_quad, memory_image, LaneLaunch, Lowered, Region,
@@ -12,12 +12,12 @@ use anaconda_shader::{
 use anaconda_wave::fetch::unorm8;
 use anaconda_wave::float::NAN;
 use anaconda_wave::image::{
-    Image, Texture, CHANNELS, FORM, FORMAT_8_8_8_8_UNORM, IMG_2D, MIP_FILTER_LINEAR, NOT_GIVEN,
-    SAMPLER_FORM, SEL_0, SEL_1, SEL_X, TEX_CLAMP_LAST_TEXEL, TEX_WRAP, XY_FILTER_ANISO_BILINEAR,
-    XY_FILTER_BILINEAR, XY_FILTER_POINT,
+    Image, Shape, Texture, CHANNELS, FORM, FORMAT_8_8_8_8_UNORM, IMG_2D, MIP_FILTER_LINEAR,
+    MIP_FILTER_POINT, NOT_GIVEN, SAMPLER_FORM, SEL_0, SEL_1, SEL_X, TEX_CLAMP_LAST_TEXEL, TEX_WRAP,
+    XY_FILTER_ANISO_BILINEAR, XY_FILTER_BILINEAR, XY_FILTER_POINT, Z_FILTER_LINEAR, Z_FILTER_POINT,
 };
 use anaconda_wave::launch::LOD_FROM_QUAD;
-use anaconda_wave::{Error, Wave64, LANES, QUAD_LANES};
+use anaconda_wave::{Error, Refusal, Wave64, LANES, QUAD_LANES};
 
 /// The image's size in texels: no side is the other's, nor a power of two
 /// both ways.
@@ -133,6 +133,12 @@ pub const ACCESSES: [Access; 11] = [
     },
 ];
 
+/// Whether the lanes' footprint of an access called `name` chooses its levels
+/// and taps.
+fn derives(name: &str) -> bool {
+    name.contains("image_sample ") || name.contains("image_sample_b ")
+}
+
 impl Access {
     /// Whether it reads an S#.
     pub fn samples(&self) -> bool {
@@ -141,7 +147,7 @@ impl Access {
 
     /// Whether its lanes' footprint chooses its levels and taps.
     pub fn derives(&self) -> bool {
-        self.name.contains("image_sample ") || self.name.contains("image_sample_b ")
+        derives(self.name)
     }
 
     /// Whether v2 gives it a level of detail or a bias.
@@ -173,6 +179,8 @@ fn t_sharp() -> [u32; 8] {
         format: FORMAT_8_8_8_8_UNORM,
         width: WIDTH,
         height: HEIGHT,
+        depth: 1,
+        base_layer: 0,
         dst_sel: [0, 1, 2, 3].map(|c| SEL_X + c),
         base_level: 0,
         last_level: 0,
@@ -192,6 +200,7 @@ fn image() -> Image {
         t: t_sharp(),
         width: WIDTH,
         height: HEIGHT,
+        depth: 1,
         texels: texels.into(),
     }
 }
@@ -415,7 +424,7 @@ pub fn level_worlds(access: &Access) -> Vec<(&'static str, &'static str, Wave64)
     };
     let after: u32 = (t.base_level + 1..=t.last_level)
         .map(|base_level| Texture { base_level, ..t }.level_size())
-        .map(|(width, height)| width * height)
+        .map(|sides| sides.iter().product::<u32>())
         .sum();
     let mut levels = image().texels.to_vec();
     levels.extend((0..after).map(|at| [unorm8(200 + at as u8); CHANNELS]));
@@ -492,6 +501,7 @@ pub fn several_worlds() -> Vec<(&'static str, Wave64)> {
                 t: t.words(),
                 width,
                 height,
+                depth: 1,
                 texels: (0..width * height).map(texel).collect(),
             }
         })
@@ -596,6 +606,299 @@ fn runs() -> Vec<(Vec<u32>, String, Wave64)> {
     runs
 }
 
+/// The accesses of the shapes other than 2D, as [`ACCESSES`]: with a third
+/// coordinate in v2 and a level or a bias in v3, but where the name says
+/// otherwise.
+const SHAPED: [(Shape, Access); 14] = [
+    (
+        Shape::Line,
+        Access {
+            name: "image_load v[4:7], v0 dmask:0xf 1D unorm",
+            words: &[0xf000_1f00, 0x0002_0400],
+        },
+    ),
+    (
+        Shape::Line,
+        Access {
+            name: "image_store v[4:7], v0 dmask:0xf 1D unorm",
+            words: &[0xf020_1f00, 0x0002_0400],
+        },
+    ),
+    (
+        Shape::Line,
+        Access {
+            name: "image_sample_lz v[4:7], v0 dmask:0xf 1D",
+            words: &[0xf09c_0f00, 0x0082_0400],
+        },
+    ),
+    (
+        Shape::Line,
+        Access {
+            name: "image_sample_l v[4:5], v[0:1] dmask:0x6 1D",
+            words: &[0xf090_0600, 0x0082_0400],
+        },
+    ),
+    (
+        Shape::Volume,
+        Access {
+            name: "image_load v[4:7], v[0:2] dmask:0xf 3D unorm",
+            words: &[0xf000_1f10, 0x0002_0400],
+        },
+    ),
+    (
+        Shape::Volume,
+        Access {
+            name: "image_store v[4:7], v[0:2] dmask:0xf 3D unorm",
+            words: &[0xf020_1f10, 0x0002_0400],
+        },
+    ),
+    (
+        Shape::Volume,
+        Access {
+            name: "image_sample_lz v[4:7], [v0, v2, v1] dmask:0xf 3D",
+            words: &[0xf09c_0f12, 0x0082_0400, 0x0000_0102],
+        },
+    ),
+    (
+        Shape::Volume,
+        Access {
+            name: "image_sample_l v[4:5], v[0:3] dmask:0x6 3D",
+            words: &[0xf090_0610, 0x0082_0400],
+        },
+    ),
+    (
+        Shape::Layers,
+        Access {
+            name: "image_load v[4:7], v[0:2] dmask:0xf 2D_ARRAY unorm",
+            words: &[0xf000_1f28, 0x0002_0400],
+        },
+    ),
+    (
+        Shape::Layers,
+        Access {
+            name: "image_store v[4:7], v[0:2] dmask:0xf 2D_ARRAY unorm",
+            words: &[0xf020_1f28, 0x0002_0400],
+        },
+    ),
+    (
+        Shape::Layers,
+        Access {
+            name: "image_sample v[4:7], v[0:2] dmask:0xf 2D_ARRAY",
+            words: &[0xf080_0f28, 0x0082_0400],
+        },
+    ),
+    (
+        Shape::Layers,
+        Access {
+            name: "image_sample_b v[4:5], [v3, v0, v1, v2] dmask:0x6 2D_ARRAY",
+            words: &[0xf094_062a, 0x0082_0403, 0x0002_0100],
+        },
+    ),
+    (
+        Shape::Layers,
+        Access {
+            name: "image_sample_lz v[4:7], v[0:2] dmask:0xf 2D_ARRAY",
+            words: &[0xf09c_0f28, 0x0082_0400],
+        },
+    ),
+    (
+        Shape::Layers,
+        Access {
+            name: "image_sample_l v[4:5], [v1, v0, v2, v3] dmask:0x6 2D_ARRAY",
+            words: &[0xf090_062a, 0x0082_0401, 0x0003_0200],
+        },
+    ),
+];
+
+/// `CLAMP_Z` of clamp-to-last-texel, and a `CLAMP_Z` that is not run.
+const Z_CLAMPED: u32 = TEX_CLAMP_LAST_TEXEL << 6;
+const Z_NOT_RUN: u32 = 1 << 6;
+
+/// The S#s the accesses of [`SHAPED`] with one are given, by name: three
+/// that run, then one a 3D image, which alone has a z to filter, is refused
+/// through, then others like these for it.
+const SHAPED_SAMPLERS: [(&str, [u32; 4]); 8] = [
+    ("wrapped across", SAMPLERS[0].1),
+    ("clamped, levels blended", {
+        let [clamps, _, filters, last] = sampler(CLAMPED, BILINEAR, Z_CLAMPED);
+        [clamps, 0xfff << 12, filters | MIP_FILTER_LINEAR << 26, last]
+    }),
+    ("point, its levels too", {
+        let wraps = [TEX_CLAMP_LAST_TEXEL, TEX_WRAP];
+        let [clamps, _, filters, last] = sampler(wraps, [XY_FILTER_POINT; 2], Z_CLAMPED);
+        let filters = filters | Z_FILTER_POINT << 24 | MIP_FILTER_POINT << 26;
+        [clamps, 0xfff << 12, filters, last]
+    }),
+    (Z_REFUSED[0], sampler(CLAMPED, BILINEAR, Z_NOT_RUN)),
+    (Z_REFUSED[1], along_z(BILINEAR, Z_FILTER_POINT)),
+    (Z_REFUSED[2], along_z([XY_FILTER_POINT; 2], Z_FILTER_LINEAR)),
+    (Z_REFUSED[3], along_z(BILINEAR, 3)),
+    ("z blended", along_z(BILINEAR, Z_FILTER_LINEAR)),
+];
+/// The names of those a 3D image is refused through.
+const Z_REFUSED: [&str; 4] = [
+    "a clamp of z not run",
+    "z of no blend",
+    "z alone blended",
+    "a filter of z not run",
+];
+
+/// A clamped S# of filters `filters` and the `Z_FILTER` `z`.
+const fn along_z(filters: [u32; 2], z: u32) -> [u32; 4] {
+    let [clamps, limits, filters, last] = sampler(CLAMPED, filters, Z_CLAMPED);
+    [clamps, limits, filters | z << 24, last]
+}
+
+/// The image of `shape` and `levels` levels, its base level [`WIDTH`] by
+/// [`HEIGHT`] texels where it has both sides, and 4 slices or layers. Of
+/// several levels the first is its level 1; an array's first layer is its
+/// third.
+fn shaped_image(shape: Shape, levels: u32) -> Image {
+    let base_level = u32::from(levels > 1);
+    let level_0 = |side: u32| (side << base_level) + base_level;
+    let t = Texture {
+        width: level_0(WIDTH),
+        height: match shape {
+            Shape::Line => 1,
+            _ => level_0(HEIGHT),
+        },
+        depth: match shape {
+            Shape::Line | Shape::Plane => 1,
+            Shape::Volume => level_0(4),
+            Shape::Layers => 6,
+        },
+        base_layer: if shape == Shape::Layers { 2 } else { 0 },
+        base_level,
+        last_level: base_level + levels - 1,
+        kind: shape.kind(),
+        ..Texture::of(t_sharp())
+    };
+    let sides = |base_level| Texture { base_level, ..t }.level_size();
+    let count = (t.base_level..=t.last_level).map(|level| sides(level).iter().product::<u32>());
+    let [width, height, depth] = t.level_size();
+    Image {
+        t: t.words(),
+        width,
+        height,
+        depth,
+        texels: (0..count.sum())
+            .map(|at| std::array::from_fn(|c| unorm8((37 * at + 64 * c as u32) as u8)))
+            .collect(),
+    }
+}
+
+/// `world` over `image` through the S# `s`, `at(l)` in lane `l`'s v0 to v3.
+fn shaped_world(image: &Image, s: [u32; 4], at: impl Fn(usize) -> [u32; 4]) -> Wave64 {
+    let mut wave = world(!0, |_| [0; 2]);
+    wave.memory.dwords[..8].copy_from_slice(&image.t);
+    wave.memory.dwords[8..12].copy_from_slice(&s);
+    wave.images = vec![image.clone()];
+    for lane in 0..LANES {
+        for (reg, held) in (0..).zip(at(lane)) {
+            wave.set_vgpr(reg, lane, held);
+        }
+    }
+    wave
+}
+
+/// The runs [`check_shapes`] makes: each access of [`SHAPED`] on images of
+/// one level and, but for a store, of three.
+fn shaped_runs() -> Vec<(Vec<u32>, String, Wave64)> {
+    // A texel inside, the last one, and one past each edge, in each of 64
+    // ways.
+    let edges = |sides: [u32; 3]| {
+        move |lane: usize| {
+            let along = |axis: usize| {
+                let size = sides[axis];
+                [size / 2, size - 1, size, u32::MAX][lane >> (2 * axis) & 3]
+            };
+            [along(0), along(1), along(2), 0]
+        }
+    };
+    let filtered = |shape| {
+        move |lane: usize| {
+            let [u, v] = between(lane);
+            // Layers from before the first to past the last, each halfway
+            // between two among them.
+            let w = match shape {
+                Shape::Layers => (lane * 29 % 24) as f32 * 0.25 - 1.0,
+                _ => (lane * 29 % LANES) as f32 * 3.0 / LANES as f32 - 1.0,
+            };
+            let level = (lane * 5 % 16) as f32 * 0.25 - 0.5;
+            [u, v, w.to_bits(), level.to_bits()]
+        }
+    };
+    let mut runs = Vec::new();
+    for (shape, access) in &SHAPED {
+        let mut run = |sampler: &str, levels: u32, name: &str, world| {
+            let name = format!("{}, {sampler}, {levels} levels, {name}", access.name);
+            runs.push((access.program(), name, world));
+        };
+        let samplers = match (access.samples(), shape) {
+            (false, _) => &SHAPED_SAMPLERS[..1],
+            (true, Shape::Volume) => &SHAPED_SAMPLERS[..],
+            (true, _) => &SHAPED_SAMPLERS[..4],
+        };
+        for &(sampler, s) in samplers {
+            for levels in [1, 3] {
+                let stores = access.name.contains("store");
+                if levels > 1 && (stores || Z_REFUSED.contains(&sampler)) {
+                    continue;
+                }
+                let image = shaped_image(*shape, levels);
+                if !access.samples() {
+                    let sides = [image.width, image.height, image.depth];
+                    run(
+                        sampler,
+                        levels,
+                        "edges",
+                        shaped_world(&image, s, edges(sides)),
+                    );
+                    continue;
+                }
+                let between = shaped_world(&image, s, filtered(*shape));
+                run(sampler, levels, "between", between.clone());
+                let mut none = between.clone();
+                none.images.clear();
+                run(sampler, levels, "no image", none);
+                // Whichever coordinate each is.
+                let held = if *shape == Shape::Line { 1 } else { 3 };
+                for reg in 0..held {
+                    let mut nan = between.clone();
+                    nan.set_vgpr(reg, LANES - 1, f32::NAN.to_bits());
+                    run(sampler, levels, &format!("{NAN_IN}{reg}"), nan);
+                }
+            }
+        }
+    }
+    // One texel of an infinity: blended with the one before it along x alone,
+    // which a blend with a second row would make no number, and with no blend
+    // in a 3D image, where one with the next slice would.
+    for (n, sampler) in [(2, 1), (6, 2)] {
+        let (shape, access) = &SHAPED[n];
+        let (sampler, s) = SHAPED_SAMPLERS[sampler];
+        let mut image = shaped_image(*shape, 1);
+        let mut texels = image.texels.to_vec();
+        texels[2] = [f32::INFINITY.to_bits(); CHANNELS];
+        image.texels = texels.into();
+        let u = (2.25 / WIDTH as f32).to_bits();
+        let world = shaped_world(&image, s, |_| [u, 0, 0, 0]);
+        let name = format!("{}, {sampler}, an infinity", access.name);
+        runs.push((access.program(), name, world));
+    }
+    runs
+}
+
+/// What the names of the worlds of a sample with a NaN in a coordinate have,
+/// before its VGPR.
+const NAN_IN: &str = "a NaN in v";
+
+/// As [`check_images`], of the shapes other than 2D ([`shaped_runs`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn check_shapes(wave: Wave, run: &mut Run) {
+    check_runs(shaped_runs(), wave, run);
+}
+
 /// Whether `program` samples in some quad of `world` ([`quad::of`]) for the
 /// quad's footprint, which its lanes alone do not have.
 fn samples_by_quad(program: &[u32], world: &Wave64) -> bool {
@@ -609,25 +912,33 @@ fn samples_by_quad(program: &[u32], world: &Wave64) -> bool {
     })
 }
 
-/// Checks each of [`runs`] in waves of size `wave`, and on some of its
-/// world's lanes each alone in a wave with no writable memory, as a pixel's
-/// or vertex's is, and, for a sample that asks for a footprint or is given a
-/// NaN level, on some of its quads: `run` runs the lowered shader on the states of some waves with
-/// the memory, the launch block and the images of [`named`], and gives the
-/// states back and the texels of each image stored to.
+/// What runs a lowered shader for [`check_runs`]: on the states of some waves
+/// with the memory, the launch block and the images of [`named`]. It gives
+/// the states back and the texels of each image stored to.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn check_images(
-    wave: Wave,
-    mut run: impl FnMut(
+pub type Run<'a> = dyn FnMut(
         &Lowered,
         &[u32],
         &[u32],
         &[u32],
         usize,
         &[Option<&Image>],
-    ) -> (Vec<u32>, Vec<Vec<[u32; CHANNELS]>>),
-) {
-    let waves = runs().into_iter().flat_map(|(program, name, world)| {
+    ) -> (Vec<u32>, Vec<Vec<[u32; CHANNELS]>>)
+    + 'a;
+
+/// Checks each of [`runs`] as [`check_runs`] does.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn check_images(wave: Wave, run: &mut Run) {
+    check_runs(runs(), wave, run);
+}
+
+/// Checks each of `runs` through `run` in waves of size `wave`, and on some of
+/// its world's lanes each alone in a wave with no writable memory, as a
+/// pixel's or vertex's is, and, for a sample that asks for a footprint or is
+/// given a NaN level, on some of its quads.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn check_runs(runs: Vec<(Vec<u32>, String, Wave64)>, wave: Wave, run: &mut Run) {
+    let waves = runs.into_iter().flat_map(|(program, name, world)| {
         let waves = waves_of(&world, wave).into_iter().enumerate();
         waves.map(move |(n, wave)| (program.clone(), format!("{name}, wave {n}"), wave))
     });
@@ -702,6 +1013,7 @@ fn square(t: Texture, texels: Vec<[u32; CHANNELS]>) -> (Image, Vec<Wave64>) {
         t,
         width: SIDE,
         height: SIDE,
+        depth: 1,
         texels: texels.into(),
     };
     let waves = (0..4).map(|w| {
@@ -786,6 +1098,8 @@ pub fn sampled_t(last_level: u32) -> Texture {
         format: FORMAT_8_8_8_8_UNORM,
         width: IMAGE_SIZE.0,
         height: IMAGE_SIZE.1,
+        depth: 1,
+        base_layer: 0,
         dst_sel: [0, 1, 2, 3].map(|c| SEL_X + c),
         base_level: 0,
         last_level,
@@ -804,7 +1118,7 @@ pub fn sampled_texels(t: &Texture) -> Vec<Vec<[u32; CHANNELS]>> {
     };
     (0..=t.last_level)
         .map(|base_level| Texture { base_level, ..*t }.level_size())
-        .map(|(width, height)| {
+        .map(|[width, height, _]| {
             let texels = 0..width * height;
             texels.map(|_| std::array::from_fn(|_| number())).collect()
         })
@@ -816,11 +1130,12 @@ pub const TITLE_SAMPLER: [u32; 4] = [0x400, 0x00c0_0000, 0x18f0_0000, 0];
 
 /// The image of T# `t` whose levels are `texels` ([`sampled_texels`]).
 pub fn sampled_image(t: &Texture, texels: &[Vec<[u32; CHANNELS]>]) -> Image {
-    let (width, height) = t.level_size();
+    let [width, height, depth] = t.level_size();
     Image {
         t: t.words(),
         width,
         height,
+        depth,
         texels: texels.concat().into(),
     }
 }
@@ -833,12 +1148,8 @@ fn an_access_of_several_levels_reads_the_base_level_or_stops() {
     for (access, size) in accesses.flat_map(|access| sizes.map(|size| (access, size))) {
         for (sampler, name, world) in level_worlds(access) {
             let at = format!("{}, {sampler}, {name}, {size:?}", access.name);
-            let run = |mut wave| match interpreted(&mut wave, &access.program(), None) {
-                Ok(_) => Ok(()),
-                Err(Error::Refused { refusal, .. }) => Err(refusal),
-                Err(other) => panic!("{at}: {other}"),
-            };
-            let ended = waves_of(&world, size).into_iter().try_for_each(run);
+            let ends = outcomes(&[access.program()], &waves_of(&world, size));
+            let ended: Result<(), Refusal> = ends.into_iter().collect();
             let not_run = match access.derives() || access.gives_level() {
                 true => ["a second bias", "a mip filter not run"].as_slice(),
                 false => &[
@@ -902,4 +1213,32 @@ fn the_samples_checked_in_a_quad_are_those_that_ask_for_its_footprint() {
         };
         assert_ne!(sampled("the level kept"), sampled("the footprint's levels"));
     }
+}
+
+#[test]
+fn an_access_of_another_shape_runs_or_stops_by_name() {
+    // What the WARP check compares, in waves of both sizes.
+    let mut ran = 0;
+    for (program, name, world) in shaped_runs() {
+        for size in [Wave::Wave64, Wave::Wave32] {
+            let ends = outcomes(std::slice::from_ref(&program), &waves_of(&world, size));
+            let ended: Result<(), Refusal> = ends.into_iter().collect();
+            let refused_for_z =
+                name.contains("3D") && Z_REFUSED.iter().any(|sampler| name.contains(sampler));
+            let want = if refused_for_z {
+                Err(SAMPLER_FORM)
+            } else if name.ends_with("no image") {
+                Err(NOT_GIVEN)
+            } else if derives(&name) && name.contains("3 levels") {
+                Err(LOD_FROM_QUAD)
+            } else if name.contains(NAN_IN) {
+                Err(NAN)
+            } else {
+                ran += 1;
+                Ok(())
+            };
+            assert_eq!(ended, want, "{name}, {size:?}");
+        }
+    }
+    assert!(ran > 100, "{ran}");
 }

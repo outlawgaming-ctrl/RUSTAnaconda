@@ -1292,23 +1292,31 @@ pub(super) fn texture_of(
     format: DXGI_FORMAT,
     how: (D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATES),
 ) -> ID3D12Resource {
-    texture_of_levels(gpu, &[texels], size, format, how)
+    let desc = texture_desc(size.0, size.1, format, how.0);
+    texture_of_levels(gpu, &[texels], desc, how.1)
 }
 
-/// A texture of `levels` in `format`, each as many of the dwords in rows,
-/// level 0 of `width` by `height` texels, made with `flags`, uploaded on
-/// `gpu`'s queue and left in the state `after`.
+/// How many layers a texture of `desc` has.
+fn layers(desc: &D3D12_RESOURCE_DESC) -> usize {
+    match desc.Dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => 1,
+        _ => desc.DepthOrArraySize.into(),
+    }
+}
+
+/// A texture as `desc` but of `levels`, each as many dwords of its format, by
+/// rows, then by slices or layers, uploaded on `gpu`'s queue and left in the
+/// state `after`.
 pub(super) fn texture_of_levels(
     gpu: &GpuContext,
     levels: &[&[u32]],
-    (width, height): (u32, u32),
-    format: DXGI_FORMAT,
-    (flags, after): (D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATES),
+    desc: D3D12_RESOURCE_DESC,
+    after: D3D12_RESOURCE_STATES,
 ) -> ID3D12Resource {
     let device = gpu.device();
     let desc = D3D12_RESOURCE_DESC {
         MipLevels: levels.len() as u16,
-        ..texture_desc(width, height, format, flags)
+        ..desc
     };
     let texture = committed(
         device,
@@ -1324,14 +1332,20 @@ pub(super) fn texture_of_levels(
         unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
             .unwrap();
     let mut uploads = Vec::new();
-    for (level, texels) in (0..).zip(levels) {
+    let layers = layers(&desc);
+    // Subresources count every level of a layer before the next layer's.
+    let parts = (0..).zip(levels).flat_map(|(level, texels)| {
+        let places = (level..).step_by(levels.len());
+        places.zip(texels.chunks_exact(texels.len() / layers))
+    });
+    for (subresource, texels) in parts {
         let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         let mut total = 0u64;
         // SAFETY: out pointers are to locals.
         unsafe {
             device.GetCopyableFootprints(
                 &desc,
-                level,
+                subresource,
                 1,
                 0,
                 Some(&mut footprint),
@@ -1342,7 +1356,8 @@ pub(super) fn texture_of_levels(
         };
         let pitch = footprint.Footprint.RowPitch as usize / 4;
         let mut dwords = vec![0u32; total as usize / 4];
-        let rows = texels.chunks_exact(texels.len() / footprint.Footprint.Height as usize);
+        let rows = footprint.Footprint.Height * footprint.Footprint.Depth;
+        let rows = texels.chunks_exact(texels.len() / rows as usize);
         for (y, row) in rows.enumerate() {
             dwords[y * pitch..][..row.len()].copy_from_slice(row);
         }
@@ -1352,7 +1367,7 @@ pub(super) fn texture_of_levels(
             pResource: unsafe { std::mem::transmute_copy(&texture) },
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                SubresourceIndex: level,
+                SubresourceIndex: subresource,
             },
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1392,8 +1407,9 @@ fn sampled_texture(gpu: &GpuContext, texels: &[Vec<[u32; CHANNELS]>]) -> ID3D12R
         D3D12_RESOURCE_FLAG_NONE,
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
     );
-    let format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-    texture_of_levels(gpu, &levels, IMAGE_SIZE, format, how)
+    let (width, height) = IMAGE_SIZE;
+    let desc = texture_desc(width, height, DXGI_FORMAT_R32G32B32A32_FLOAT, how.0);
+    texture_of_levels(gpu, &levels, desc, how.1)
 }
 
 /// The interpreter's pixel of `program` given barycentrics `i` and `j`,
@@ -2168,13 +2184,14 @@ impl Draw {
 /// A target's pixels copied into a readback buffer by a recorded list.
 pub(super) struct Readback {
     buffer: ID3D12Resource,
-    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    /// One a layer.
+    footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     total: u64,
 }
 
 impl Readback {
-    /// Records into `list` copying `target`, a 2D texture in the state
-    /// `held`, which it is left in.
+    /// Records into `list` copying `target`, a texture of one level in the
+    /// state `held`, which it is left in.
     pub(super) fn record(
         device: &ID3D12Device,
         list: &ID3D12GraphicsCommandList,
@@ -2183,16 +2200,16 @@ impl Readback {
     ) -> Readback {
         // SAFETY: a live texture.
         let desc = unsafe { target.GetDesc() };
-        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); layers(&desc)];
         let mut total = 0u64;
-        // SAFETY: out pointers are to locals.
+        // SAFETY: out pointers are to locals, with a footprint a layer.
         unsafe {
             device.GetCopyableFootprints(
                 &desc,
                 0,
-                1,
+                footprints.len() as u32,
                 0,
-                Some(&mut footprint),
+                Some(footprints.as_mut_ptr()),
                 None,
                 None,
                 Some(&mut total),
@@ -2206,15 +2223,15 @@ impl Readback {
             None,
         )
         .unwrap();
-        let from = D3D12_TEXTURE_COPY_LOCATION {
+        let from = |layer| D3D12_TEXTURE_COPY_LOCATION {
             // Borrowed pointers: not released when the locations drop.
             pResource: unsafe { std::mem::transmute_copy(target) },
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                SubresourceIndex: 0,
+                SubresourceIndex: layer,
             },
         };
-        let to = D3D12_TEXTURE_COPY_LOCATION {
+        let to = |footprint| D3D12_TEXTURE_COPY_LOCATION {
             pResource: unsafe { std::mem::transmute_copy(&buffer) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
@@ -2225,18 +2242,20 @@ impl Readback {
         // list.
         unsafe {
             list.ResourceBarrier(&[transition(target, held, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            for (layer, &footprint) in (0..).zip(&footprints) {
+                list.CopyTextureRegion(&to(footprint), 0, 0, 0, &from(layer), None);
+            }
             list.ResourceBarrier(&[transition(target, D3D12_RESOURCE_STATE_COPY_SOURCE, held)]);
         }
         Readback {
             buffer,
-            footprint,
+            footprints,
             total,
         }
     }
 
-    /// Each pixel's `N` dwords, the texture's format's, row by row, once the
-    /// list has run.
+    /// Each pixel's `N` dwords, the texture's format's, row by row and then
+    /// by slices or layers, once the list has run.
     pub(super) fn pixels<const N: usize>(&self) -> Vec<[u32; N]> {
         let mut mapped = std::ptr::null_mut();
         let all = D3D12_RANGE {
@@ -2246,15 +2265,20 @@ impl Readback {
         // SAFETY: the buffer is `total` bytes, mapped until Unmap.
         unsafe { self.buffer.Map(0, Some(&all), Some(&mut mapped)) }.unwrap();
         let bytes = unsafe { std::slice::from_raw_parts(mapped as *const u8, self.total as usize) };
-        let size = self.footprint.Footprint;
-        let pitch = size.RowPitch as usize;
         let pixel_bytes = N * 4;
-        let mut out = Vec::with_capacity((size.Width * size.Height) as usize);
-        for y in 0..size.Height as usize {
-            let row = &bytes[y * pitch..][..size.Width as usize * pixel_bytes];
-            out.extend(row.chunks_exact(pixel_bytes).map(|p| {
-                std::array::from_fn(|c| u32::from_le_bytes(p[4 * c..4 * c + 4].try_into().unwrap()))
-            }));
+        let mut out = Vec::new();
+        for layer in &self.footprints {
+            let size = layer.Footprint;
+            let bytes = &bytes[layer.Offset as usize..];
+            for y in 0..(size.Height * size.Depth) as usize {
+                let row = y * size.RowPitch as usize;
+                let row = &bytes[row..][..size.Width as usize * pixel_bytes];
+                out.extend(row.chunks_exact(pixel_bytes).map(|p| {
+                    std::array::from_fn(|c| {
+                        u32::from_le_bytes(p[4 * c..4 * c + 4].try_into().unwrap())
+                    })
+                }));
+            }
         }
         unsafe { self.buffer.Unmap(0, None) };
         out

@@ -2200,14 +2200,26 @@ pub const PROBE_POINTS: usize = 5;
 /// The sampled image of a probed draw: the base address its T# names,
 /// the title resource whose host texture the resolver bound for it (0 for
 /// a texture loaded from title memory, §12.4 step 89), the first mip level
-/// its T# names, which is the one probed, and whether that level holds what
-/// it does in the title: a made draw had drawn to it, or it was loaded.
+/// and array slice its T# names, which are the ones probed, and whether they
+/// hold what they do in the title: a made draw had drawn to them, or they
+/// were loaded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProbedImage {
     pub base: u64,
     pub resource: u64,
     pub mip: u32,
+    pub slice: u32,
     pub written: bool,
+}
+
+impl ProbedImage {
+    /// The mip level probed, and the slice past an array's first.
+    pub fn level(&self) -> String {
+        match self.slice {
+            0 => format!("mip level {}", self.mip),
+            slice => format!("mip level {} of slice {slice}", self.mip),
+        }
+    }
 }
 
 /// The line `ANACONDA_DRAW_PROBE` logs for the `n`th probed draw: `draw`'s
@@ -2246,8 +2258,10 @@ pub fn probe_line(n: u64, draw: &Bindings, blend: &Blend, image: Option<ProbedIm
             resource => format!("host texture of resource {resource:#x}"),
         };
         format!(
-            "T# base {:#x}, {of}, mip level {}, written {}",
-            i.base, i.mip, i.written
+            "T# base {:#x}, {of}, {}, written {}",
+            i.base,
+            i.level(),
+            i.written
         )
     });
     format!(
@@ -2857,6 +2871,7 @@ mod tests {
         let names = vec!["the step limit".to_string()];
         let image = ImageUse {
             site: SITE,
+            shape: super::super::shader_view::Shape::Plane,
             stored: false,
             sampled: false,
         };
@@ -3435,6 +3450,7 @@ mod tests {
             base: 0xabc000,
             resource: 0x5000,
             mip: 3,
+            slice: 0,
             written: false,
         };
         let line = probe_line(2, &draw, &blend, Some(image));
@@ -3458,6 +3474,9 @@ mod tests {
         };
         let line = probe_line(2, &draw, &blend, Some(loaded));
         let said = "image T# base 0xabc000, loaded from title memory, mip level 3, written false";
+        assert!(line.ends_with(said), "{line}");
+        let line = probe_line(2, &draw, &blend, Some(ProbedImage { slice: 5, ..image }));
+        let said = "mip level 3 of slice 5, written false";
         assert!(line.ends_with(said), "{line}");
         blend.independent = true;
         let line = probe_line(2, &draw, &blend, None);

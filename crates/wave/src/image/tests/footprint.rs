@@ -369,10 +369,20 @@ fn a_ratio_is_of_the_anisotropic_filter_alone() {
             min_filter: min,
             ..sampler(ratio, 0)
         };
-        assert_eq!(of(0).check(ImageOp::Sample), Ok(Filter::Bilinear));
+        assert_eq!(
+            of(0).check(ImageOp::Sample, Shape::Plane),
+            Ok(Filter::Bilinear)
+        );
         let refused = Err(launch::LOD_FROM_QUAD);
-        assert_eq!(of(1).check(ImageOp::Sample), refused, "{mag}, {min}");
-        assert_eq!(of(1).check(ImageOp::SampleZero), Ok(Filter::Bilinear));
+        assert_eq!(
+            of(1).check(ImageOp::Sample, Shape::Plane),
+            refused,
+            "{mag}, {min}"
+        );
+        assert_eq!(
+            of(1).check(ImageOp::SampleZero, Shape::Plane),
+            Ok(Filter::Bilinear)
+        );
     }
 }
 
@@ -412,15 +422,16 @@ fn of(width: u32, height: u32, levels: &[&dyn Fn(u32, u32) -> f32]) -> Image {
         t: [0; 8],
         width,
         height,
+        depth: 1,
         texels: texels.collect(),
     }
 }
 
-const WRAP: [u32; 2] = [TEX_WRAP; 2];
+const WRAP: [u32; 3] = [TEX_WRAP; 3];
 
 /// Channel x of what `reads` gives of `image` at `u` and `v`.
 fn tapped(filter: Filter, image: &Image, [u, v]: [f32; 2], reads: &Reads) -> Result<f32, Refusal> {
-    let texel = filter.taps(image, [u.to_bits(), v.to_bits()], WRAP, reads)?;
+    let texel = filter.taps(image, [u.to_bits(), v.to_bits(), 0], WRAP, reads)?;
     assert_eq!(texel, [texel[0]; CHANNELS]);
     Ok(f32::from_bits(texel[0]))
 }

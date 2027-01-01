@@ -48,7 +48,7 @@ use anaconda_wave::export::{Plan, REPEATED};
 use anaconda_wave::fetch::{self, unorm8_table, Format, FETCH_RANGE, UNORM8_VALUES};
 use anaconda_wave::float::{self, Basis};
 use anaconda_wave::image::{
-    ImageAccess, ImageGather, ImageOp, CHANNELS, DEPTH_COMPARE_FUNC, DEPTH_COMPARE_NEVER,
+    ImageAccess, ImageGather, ImageOp, Shape, CHANNELS, DEPTH_COMPARE_FUNC, DEPTH_COMPARE_NEVER,
     DERIVATIVES, FORMAT as IMAGE_FORMAT, GATHER_NOT_GIVEN, GATHER_TEXELS, LEVEL_MOVED, MOST_BIAS,
     MOST_LEVEL, NOT_GIVEN as IMAGE_NOT_GIVEN, SAMPLER_FORM,
 };
@@ -1573,8 +1573,12 @@ impl<'a> Emitter<'a> {
                     }
                 ),
             };
+            let along_z = match access.shape {
+                Shape::Volume => format!(" || !image_z_run({sampler}u)"),
+                _ => String::new(),
+            };
             before += &format!(
-                "uint s = ld({sampler}u);\nif (!image_sampler_run(s) || !run)\n{{\nrefused = 1u;\n}}\n"
+                "uint s = ld({sampler}u);\nif (!image_sampler_run(s) || !run{along_z})\n{{\nrefused = 1u;\n}}\n"
             );
         }
         if let (true, Some(sampler)) = (access.op.derives(), access.sampler) {
@@ -1591,6 +1595,24 @@ impl<'a> Emitter<'a> {
             access.texture,
             refusals.len()
         );
+        // The host checked the T#, its type and so these fields too.
+        let t = access.texture;
+        let depth = match access.shape {
+            Shape::Line | Shape::Plane => None,
+            Shape::Volume => Some(format!(
+                "max((image_field({t}u, DEPTH) + 1u) >> image_field({t}u, BASE_LEVEL), 1u)"
+            )),
+            Shape::Layers => Some(format!(
+                "image_field({t}u, DEPTH) + 1u - image_field({t}u, BASE_ARRAY)"
+            )),
+        };
+        let sides = match depth {
+            Some(depth) if access.sampler.is_some() => {
+                before += &format!("uint3 sides = uint3(dims, {depth});\n");
+                "sides"
+            }
+            _ => "dims",
+        };
         // A load reads the base level of several. A store through them is not
         // reached: the host gives it no such image
         // (`anaconda_memory::list::shader_view::stored`).
@@ -1605,16 +1627,13 @@ impl<'a> Emitter<'a> {
                 format!("({}) != 0u", moved.join(" | "))
             };
             before += &format!(
-                "uint last = image_field({t}u, LAST_LEVEL) - image_field({t}u, BASE_LEVEL);\nif (refused == 0u && last != 0u && ({not_run}))\n{{\nrefused = 1u;\n}}\n",
-                t = access.texture
+                "uint last = image_field({t}u, LAST_LEVEL) - image_field({t}u, BASE_LEVEL);\nif (refused == 0u && last != 0u && ({not_run}))\n{{\nrefused = 1u;\n}}\n"
             );
         }
         let place = self.coordinates(&access);
         let level = access.level.map(|reg| self.layout.vgpr(reg));
-        let gradients = match access.op.derives() {
-            true => self.gradients(access.address, traced.coordinates),
-            false => None,
-        };
+        let plane = access.plane().filter(|_| access.op.derives());
+        let gradients = plane.and_then(|plane| self.gradients(plane, traced.coordinates));
         if let (true, None, Some(sampler)) = (access.op.derives(), &gradients, access.sampler) {
             before += &format!(
                 "if (refused == 0u && image_chooses({sampler}u, last))\n{{\nrefused = {footprint}u;\n}}\n"
@@ -1625,7 +1644,8 @@ impl<'a> Emitter<'a> {
             ImageOp::Load => {
                 // The host reads 0 past an edge (the D3D11.3 functional
                 // specification's `ld`, CREDITS.md).
-                let texel = format!("uint4 bits = asuint({image}.Load(int3({place}, 0)));\n");
+                let count = access.address.iter().flatten().count() + 1;
+                let texel = format!("uint4 bits = asuint({image}.Load(int{count}({place}, 0)));\n");
                 texel + &self.texel_loaded(access.channels())
             }
             _ => {
@@ -1637,7 +1657,7 @@ impl<'a> Emitter<'a> {
                     _ => self.texel_loaded(access.channels()),
                 };
                 let filtered =
-                    format!("image_filtered({image}, {place}, dims, s, blends, reads, bits)");
+                    format!("image_filtered({image}, {place}, {sides}, s, blends, reads, bits)");
                 if let (Some(gradients), Some(sampler)) = (gradients, access.sampler) {
                     // A bias is looked at only where there is a level or a tap
                     // to choose, and refused after the footprint.
@@ -1658,6 +1678,10 @@ impl<'a> Emitter<'a> {
                     // Of one level none is looked at.
                     format!(
                         "int lod;\nbool level_given = image_given_level(ld({level}u + lane), {MOST_LEVEL:?}f, lod) || last == 0u;\nImageReads reads = IMAGE_ONE;\nif (last != 0u)\n{{\nimage_levels({sampler}u, lod, last, reads);\n}}\nuint4 bits;\nif (!({filtered} && level_given))\n{{\nrefused = {nan}u;\n}}\nelse\n{{\n{loaded}}}\n"
+                    )
+                } else if access.shape != Shape::Plane {
+                    format!(
+                        "ImageReads reads = IMAGE_ONE;\nuint4 bits;\nif (!{filtered})\n{{\nrefused = {nan}u;\n}}\nelse\n{{\n{loaded}}}\n"
                     )
                 } else {
                     let bits = match access.op {
@@ -2875,10 +2899,18 @@ fn each_unrefused_lane(lane: &str) -> String {
 const CHANNEL_NAMES: [&str; CHANNELS] = ["x", "y", "z", "w"];
 
 impl Emitter<'_> {
-    /// The bits of lane `lane`'s two address VGPRs of `access`.
+    /// The bits of lane `lane`'s coordinates of `access`.
     fn coordinates(&mut self, access: &ImageAccess) -> String {
-        let [u, v] = access.address.map(|reg| self.layout.vgpr(reg));
-        format!("uint2(ld({u}u + lane), ld({v}u + lane))")
+        let regs = access.address.into_iter().flatten();
+        let held: Vec<String> = regs
+            .map(|reg| format!("ld({}u + lane)", self.layout.vgpr(reg)))
+            .collect();
+        match held.as_slice() {
+            // A 1D image is filtered as one row.
+            [x] if access.op.samples() => format!("uint2({x}, 0u)"),
+            [x] => x.clone(),
+            _ => format!("uint{}({})", held.len(), held.join(", ")),
+        }
     }
 
     /// The `channels` of `bits`, into `lane_loaded`: the i-th written at

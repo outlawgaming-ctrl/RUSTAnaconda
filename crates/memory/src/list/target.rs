@@ -57,8 +57,10 @@ pub const DSV_TEXTURE2D: u32 = 3;
 /// `D3D12_DSV_DIMENSION_TEXTURE2DARRAY`.
 pub const DSV_TEXTURE2DARRAY: u32 = 4;
 
-/// `D3D12_RESOURCE_DIMENSION_TEXTURE2D`.
+/// `D3D12_RESOURCE_DIMENSION_TEXTURE1D`, `_TEXTURE2D` and `_TEXTURE3D`.
+pub(super) const RESOURCE_TEXTURE1D: u32 = 2;
 pub(super) const RESOURCE_TEXTURE2D: u32 = 3;
+pub(super) const RESOURCE_TEXTURE3D: u32 = 4;
 
 /// `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`. The console's description
 /// has the PC's bit: run 334 read it set on all 58 resources whose refused

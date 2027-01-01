@@ -306,6 +306,8 @@ mod tests {
             format: FORMAT_8_8_8_8_UNORM,
             width: 2,
             height: 1,
+            depth: 1,
+            base_layer: 0,
             dst_sel: [0, 1, 2, 3].map(|c| SEL_X + c),
             base_level: 0,
             last_level: 0,
@@ -319,6 +321,7 @@ mod tests {
             t,
             width: 2,
             height: 1,
+            depth: 1,
             texels: vec![[0; 4]; 2].into(),
         }];
         // Or of waves 2w and 2w + 1, of 32 lanes.
