@@ -21,10 +21,10 @@
 
 use crate::draw::{COUNT_STOP, FIRST_REASON_SLOT, STEP_LIMIT_SLOT};
 use crate::emit::{written_regions, Emitter};
-use crate::state::{Slot, LAUNCH_FIRST_GROUP, LAUNCH_GROUP_SGPR, SLOTS};
+use crate::state::{launch_region, Slot, LAUNCH_FIRST_GROUP, LAUNCH_GROUP_SGPR, SLOTS};
 use crate::{indented, lowered, DrawError, Lowered, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST};
 use anaconda_wave::access::DWORD_BITS;
-use anaconda_wave::compute::{launch_exec, GROUP_THREADS, THREAD_VGPR};
+use anaconda_wave::compute::{launch_exec, GroupForm, GROUP_THREADS, THREAD_VGPR};
 use anaconda_wave::memory::DWORD_BYTES;
 use anaconda_wave::{LANES, SGPRS};
 use std::fmt::Write;
@@ -232,14 +232,17 @@ impl Lowered {
     /// The compute entry of a compute program's waves, from a program
     /// lowered with writable memory ([`lower_compute`]): HLSL for
     /// [`PROFILE`](crate::PROFILE), entry point [`ENTRY`](crate::ENTRY).
-    /// Thread `x` of a pass runs group `first + x`, `first` and the SGPR
-    /// of the group's number at the launch block's
-    /// [`compute_launch`](crate::Layout::compute_launch) tail. It starts
-    /// the wave's state from the block's scalar head, every other dword
-    /// zero, launches it as `anaconda_wave::compute::launch` does for a
-    /// group of `threads` threads (EXEC its first `threads` lanes, so the
-    /// others load, store and write nothing; the group's number in its
-    /// SGPR; each lane's thread number in v0) and runs it.
+    /// Thread `x` of a pass runs group `first + x` of its dispatch's,
+    /// counted along x, then y, then z: `first`, the SGPR the group's
+    /// numbers start at and the dispatch's groups in x and in y are in the
+    /// launch block's [`compute_launch`](crate::Layout::compute_launch)
+    /// tail. It starts the wave's state from the block's scalar head,
+    /// every other dword zero, launches it as
+    /// `anaconda_wave::compute::launch_wave` does for a group of the form
+    /// `form` (EXEC the lanes of its threads, so the others load, store
+    /// and write nothing; the group's numbers the form gives, each in the
+    /// SGPR after the one before; each lane's thread numbers from v0) and
+    /// runs it.
     ///
     /// Its bindings are [`Lowered::hlsl`]'s (`waves` holds the pass's
     /// states, which it fills), and `RWStructuredBuffer<uint> stops` at
@@ -261,7 +264,9 @@ impl Lowered {
     /// Refused for a program lowered with read-only memory
     /// ([`DrawError::ReadOnly`]), and for a group of no threads or of more
     /// than [`COMPUTE_GROUP_WAVES`] waves' ([`DrawError::GroupThreads`]).
-    pub fn compute_waves(&self, threads: usize) -> Result<String, DrawError> {
+    pub fn compute_waves(&self, form: impl Into<GroupForm>) -> Result<String, DrawError> {
+        let form = form.into();
+        let threads = form.threads_in_all();
         if !self.writable {
             return Err(DrawError::ReadOnly);
         }
@@ -277,6 +282,7 @@ impl Lowered {
             ("LAUNCH_DWORDS", SLOTS as u32),
             ("LAUNCH_FIRST_GROUP", LAUNCH_FIRST_GROUP as u32),
             ("LAUNCH_GROUP_SGPR", LAUNCH_GROUP_SGPR as u32),
+            ("LAUNCH_GROUPS", launch_region(self.regions) as u32),
             ("SGPRS", SGPRS as u32),
             ("LAUNCH_EXEC_LOW", exec as u32),
             ("LAUNCH_EXEC_HIGH", (exec >> DWORD_BITS) as u32),
@@ -310,7 +316,7 @@ impl Lowered {
             text += REPORT_MISS;
         }
         if grouped {
-            text += &self.group_main();
+            text += &self.group_main(&form);
         } else {
             text += "
 [numthreads(1, 1, 1)]
@@ -318,8 +324,12 @@ void main(uint3 wave : SV_DispatchThreadID)
 {
 wave_base = wave.x * WAVE_DWORDS;
 ";
-            text +=
-                &self.launch_statements("wave.x", ["LAUNCH_EXEC_LOW", "LAUNCH_EXEC_HIGH"], "lane");
+            text += &self.launch_statements(
+                &form,
+                "wave.x",
+                ["LAUNCH_EXEC_LOW", "LAUNCH_EXEC_HIGH"],
+                "lane",
+            );
             text += "run();\nif (ld(STATUS) != ENDED)\n{\n";
             text += self.stopped_calls();
             text += "}\n}\n";
@@ -327,11 +337,18 @@ wave_base = wave.x * WAVE_DWORDS;
         Ok(indented(&text))
     }
 
-    /// The statements that launch the wave at `wave_base`: the launch
-    /// block's scalar head, every other dword zero, EXEC `exec`, the
-    /// group's number `first + group`, and lane `l`'s thread number,
-    /// `thread`, in v0.
-    fn launch_statements(&self, group: &str, exec: [&str; 2], thread: &str) -> String {
+    /// The statements that launch the wave at `wave_base` of a group of
+    /// the form `form`: the launch block's scalar head, every other dword
+    /// zero, EXEC `exec`, the numbers the form gives of the dispatch's
+    /// group `first + group`, and those of each lane's thread `thread`, as
+    /// [`GroupForm::thread`] gives them.
+    fn launch_statements(
+        &self,
+        form: &GroupForm,
+        group: &str,
+        exec: [&str; 2],
+        thread: &str,
+    ) -> String {
         let [low, high] = exec;
         let mut text = format!(
             "// Two loops: both arms of a ?: are read, and the launch block ends at
@@ -346,23 +363,60 @@ st(j, 0u);
 }}
 st(EXEC, {low});
 st(EXEC + 1u, {high});
-// The host gives an SGPR (Layout::compute_launch); one past them would
-// write the state's other dwords.
-uint group_sgpr = launch[LAUNCH_GROUP_SGPR];
-if (group_sgpr < SGPRS)
-{{
-st(group_sgpr, launch[LAUNCH_FIRST_GROUP] + {group});
-}}
 "
         );
-        // Only a VGPR the program names has state.
-        if let Some(first) = self.layout.first(Slot::Vgpr(THREAD_VGPR)) {
+        let numbers = [
+            "group % groups_x",
+            "group / groups_x % groups_y",
+            "group / groups_x / groups_y",
+        ];
+        let given = numbers.iter().zip(form.group_numbers);
+        let stores: String = given
+            .filter(|(_, given)| *given)
+            .enumerate()
+            .map(|(n, (number, _))| format!("st(group_sgpr + {n}u, {number});\n"))
+            .collect();
+        let _ = write!(
+            text,
+            "uint group = launch[LAUNCH_FIRST_GROUP] + {group};
+uint groups_x = launch[LAUNCH_GROUPS];
+uint groups_y = launch[LAUNCH_GROUPS + 1u];
+// The host gives SGPRs (Layout::compute_launch); one past them would
+// write the state's other dwords.
+uint group_sgpr = launch[LAUNCH_GROUP_SGPR];
+if (group_sgpr + {}u <= SGPRS)
+{{
+{stores}}}
+",
+            stores.lines().count()
+        );
+        let [x, y, z] = form.threads;
+        let in_x = match y * z {
+            1 => thread.to_string(),
+            _ => format!("({thread}) % {x}u"),
+        };
+        let numbers = [
+            in_x,
+            format!("({thread}) / {x}u % {y}u"),
+            format!("({thread}) / {}u % {z}u", x * y),
+        ];
+        // Only a VGPR the program names has state, and the number in a
+        // dimension of one thread is the 0 that state starts as.
+        let stores: String = (THREAD_VGPR..)
+            .zip(numbers.iter().zip(form.threads))
+            .take(form.thread_numbers)
+            .filter(|(vgpr, (_, threads))| *vgpr == THREAD_VGPR || *threads > 1)
+            .filter_map(|(vgpr, (number, _))| {
+                let first = self.layout.first(Slot::Vgpr(vgpr))?;
+                Some(format!("st({first}u + lane, {number});\n"))
+            })
+            .collect();
+        if !stores.is_empty() {
             let _ = write!(
                 text,
                 "for (uint lane = 0u; lane < LANES; lane++)
 {{
-st({first}u + lane, {thread});
-}}
+{stores}}}
 "
             );
         }
@@ -373,7 +427,7 @@ st({first}u + lane, {thread});
     /// [`compute_waves`](Lowered::compute_waves) gives it. The loops over
     /// the waves are `[fastopt]`, as `run()`'s is, so `run()`, called
     /// once, is not unrolled into copies.
-    fn group_main(&self) -> String {
+    fn group_main(&self, form: &GroupForm) -> String {
         let mut text = String::from(
             "
 // Launches wave `w` of the pass's group `group_x` at its state.
@@ -384,6 +438,7 @@ bool last = w + 1u == GROUP_WAVES;
 ",
         );
         text += &self.launch_statements(
+            form,
             "group_x",
             [
                 "last ? LAUNCH_EXEC_LOW : WHOLE_EXEC",

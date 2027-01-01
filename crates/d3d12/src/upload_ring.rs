@@ -266,6 +266,8 @@ mod tests {
         // for, so the ring must grow too.
         assert_eq!(r.alloc(P), Ok(0));
         assert_eq!(r.alloc(2 * P), Err(Full::TooLarge));
+        // A piece refused takes no room: one that fits still gets it.
+        assert_eq!(r.alloc(P), Ok(P));
     }
 
     #[test]

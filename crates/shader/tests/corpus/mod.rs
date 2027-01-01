@@ -1936,7 +1936,7 @@ fn check(
     let mut launch = layout.launch(&Wave64::new(), regions, buffer.as_ref());
     let images = image::named(lowered, &worlds[0]);
     let images: Vec<_> = images.iter().map(|image| image.map(|i| i.t)).collect();
-    give_images(&mut launch, &images, &[]);
+    give_images(&mut launch, 1, &images, &[]);
     let after = run(lowered, &before, image, &launch, worlds.len());
     assert_eq!(after.len(), before.len(), "{program:#x?}: states back");
 

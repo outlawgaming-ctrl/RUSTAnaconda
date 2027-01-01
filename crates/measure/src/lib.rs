@@ -307,15 +307,19 @@ pub enum Hatch {
     /// (docs/design.md §5 step 6).
     MeshIndirectAssumed,
     /// A made compute dispatch (compute replay plan C4), whose waves are
-    /// launched as `anaconda_wave::compute::launch` launches them: one
-    /// wave a group of 1 to 64 threads in x, EXEC the group's first lanes
-    /// (as many as its threads), the thread's number in `v0` and the
-    /// group's number in the SGPR after the user SGPRs, and the threads a
-    /// group read from the container's `PSV0` part. Those facts follow
-    /// public descriptions of the GPU family, not a console capture. The
+    /// launched as `anaconda_wave::compute::launch_wave` launches them:
+    /// EXEC the lanes its threads fill, each thread's numbers in its group
+    /// from `v0` and the group's numbers in the SGPRs after the user SGPRs,
+    /// as many of each as the program's record asks for
+    /// (docs/shader-draw-form.md §12.4 step 82), a group's threads in its
+    /// lanes along x, then y, then z, and the threads a group read from the
+    /// container's `PSV0` part. Those facts follow public descriptions of
+    /// the GPU family, not a console capture; the order of the threads in
+    /// the lanes is not in the document the rest is from. The
     /// launch rows starting at s4 (compute replay plan D) are read off the
     /// title's compute programs' code, not a capture either. The lanes
-    /// past a partial group's threads hold their lane number in `v0` and
+    /// past a partial group's threads hold their lane number in `v0` (in a
+    /// group of more than one dimension, numbers as a thread's) and
     /// zero or the head's values elsewhere, and run if the program widens
     /// EXEC; the hardware leaves their state undefined.
     /// Counted once per such dispatch. Removed when a console capture

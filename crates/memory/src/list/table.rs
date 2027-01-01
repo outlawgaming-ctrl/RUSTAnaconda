@@ -43,7 +43,7 @@
 //! §12.4 step 21).
 
 use super::indirect::{Argument, ViewWrite, Writer};
-use super::replay::{may_be_shown, FirstDispatches, FirstMeshIndirects};
+use super::replay::{groups_in_all, may_be_shown, FirstDispatches, FirstMeshIndirects};
 use super::view::{BufferView, DESCRIPTOR_BYTES};
 use super::{
     u32_at, Bound, Command, ComputeForm, ProgramSlots, ProgramWrites, Recording,
@@ -892,9 +892,9 @@ pub fn wanted_tables(
 
 /// Whether replay may make the dispatch `command` at `index` of
 /// `recording`, as far as the queue can tell before replay: not after a
-/// mark, a direct one of one group in y and z, an indirect one whose
-/// argument was found in a buffer no copy marked. Replay refuses every
-/// other one before its tables are used: as marked, for its groups
+/// mark, a direct one of no more groups in all than are made, an indirect
+/// one whose argument was found in a buffer no copy marked. Replay refuses
+/// every other one before its tables are used: as marked, for its groups
 /// ([`super::replay::Unresolved::ComputeGroups`]), or for its argument
 /// (not read, or unordered: [`super::indirect::Written::freshness`]
 /// takes a copy's mark as never ordered).
@@ -903,7 +903,7 @@ fn may_be_made(recording: &Recording, index: usize, command: Command) -> bool {
         return false;
     }
     match command {
-        Command::Dispatch { y, z, .. } => y == 1 && z == 1,
+        Command::Dispatch { x, y, z } => groups_in_all([x, y, z]).is_some(),
         Command::DispatchIndirect { .. } => recording
             .argument(index)
             .is_some_and(|argument| argument.writer != Writer::Copy),
@@ -1567,13 +1567,19 @@ mod tests {
             handle: 0x100,
         };
         let direct = Command::Dispatch { x: 1, y: 1, z: 1 };
+        let max = crate::list::DISPATCH_GROUPS_MAX;
+        let most = Command::Dispatch {
+            x: max,
+            y: max,
+            z: max,
+        };
         let mut r = recorded(&[
             under(ComputeForm::GroupShared),
             table,
             direct, // 2: refused, a writer
             under(ComputeForm::Waves),
-            direct,                                 // 4: made
-            Command::Dispatch { x: 1, y: 2, z: 1 }, // 5: refused, a writer
+            direct, // 4: made
+            most,   // 5: refused, a writer
         ]);
         r.mark(0x29);
         r.push(direct); // 6: marked: its writes are unknown anyway
@@ -2048,11 +2054,17 @@ mod tests {
             arguments: 0x50,
             offset: 0,
         };
+        let max = crate::list::DISPATCH_GROUPS_MAX;
+        let most = Command::Dispatch {
+            x: max,
+            y: max,
+            z: max,
+        };
         let mut r = recorded(&[
             waves,
             Command::Dispatch { x: 4, y: 1, z: 1 }, // 1: made
-            Command::Dispatch { x: 1, y: 2, z: 1 }, // 2: groups in y
-            Command::Dispatch { x: 1, y: 1, z: 2 }, // 3: groups in z
+            Command::Dispatch { x: 1, y: 2, z: 2 }, // 2: in y and z: made
+            most,                                   // 3: too many in all
             indirect,                               // 4: the CPU's: made
             indirect,                               // 5: a barrier's: made
             indirect,                               // 6: a copy's: unordered
@@ -2064,12 +2076,12 @@ mod tests {
             (6, found(0x50, Writer::Copy)),
         ]);
         let taken: Vec<_> = made(&r).into_iter().map(|(index, _)| index).collect();
-        assert_eq!(taken, [1, 4, 5]);
+        assert_eq!(taken, [1, 2, 4, 5]);
         // After a mark nothing is made, though the log still takes it.
         r.mark(0x29);
         r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
         let taken: Vec<_> = made(&r).into_iter().map(|(index, _)| index).collect();
-        assert_eq!(taken, [1, 4, 5]);
+        assert_eq!(taken, [1, 2, 4, 5]);
         let logged = logged(r.commands(), &mut FirstDispatches::new());
         assert_eq!(logged.last().map(|d| d.index), Some(8));
     }

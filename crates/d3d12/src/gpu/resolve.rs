@@ -70,7 +70,8 @@
 //!   the title put the texture in unordered access, reads none of the
 //!   title's texels (`Hatch::PlaceholderTexture`).
 //! - Each draw's launch block and `stops` buffers are pieces of two rings
-//!   mapped for the CPU: the launch ring in an upload heap, the stop ring
+//!   mapped for the CPU: the launch ring in an upload heap (a dispatch's
+//!   launch blocks are one piece of a ring of their own), the stop ring
 //!   in a custom write-back heap the GPU writes as a UAV, zeroed on the CPU
 //!   before the list and read after its fence (`Hatch::ShaderStopped`).
 //! - A mesh draw (docs/shader-draw-form.md §12.4 step 4) is resolved as
@@ -90,7 +91,9 @@
 //!   the heap does not start in that region, the region at the heap's
 //!   start ([`heap_region`], docs/shader-draw-form.md §12.4 step 43;
 //!   `Memory` when it cannot be opened or its low half would read the
-//!   first region at addresses not its own), the regions of the named buffers those do not hold,
+//!   first region at addresses not its own), the regions of the other
+//!   tables its launch names ([`table_regions`], step 80, refused alike),
+//!   then those of the named buffers these do not hold,
 //!   up to `COMPUTE_REGIONS_FIRST` in all, the regions of the program's
 //!   entry ([`dispatch_regions`]; a named buffer in no held commit, based
 //!   at or above 4 GiB, is passed over with none, [`without_unheld`],
@@ -102,7 +105,7 @@
 //!   `COMPUTE_REGIONS` and runs on the wide entry when it is given more
 //!   than three, else on the default one (`Memory` past them), then one
 //!   launch block for each of its passes
-//!   ([`compute_passes`], [`compute_pass_launch`]), the shared `waves`
+//!   ([`compute_passes`], [`compute_pass_launches`]), the shared `waves`
 //!   buffer and a piece of the stop ring, read as a draw's is.
 
 use super::blit::{buffer_desc, committed, committed_on, shader_visible_heap};
@@ -115,7 +118,7 @@ use crate::compile_queue::Tier;
 use crate::refused_opens::{RefusedOpens, SKIPPED_TRIES};
 use crate::said::{
     no_region_line, ArgumentsRefusal, MemoryFrom, RegionRefusal, Said, SaidOnce, Span, Subject,
-    Unheld,
+    TableRefusal, Unheld,
 };
 use crate::upload_ring::UploadRing;
 use anaconda_memory::list::barrier::{
@@ -128,19 +131,21 @@ use anaconda_memory::list::evidence::{
 };
 use anaconda_memory::list::learned::{learned_regions, miss_line, LearnedCommits, LearnedCounts};
 use anaconda_memory::list::replay::{
-    passed_log_mark, Barrier, Bindings, ComputeDispatch, Draw, MadeDispatch, MeshDraw, Unresolved,
+    groups_in_all, passed_log_mark, Barrier, Bindings, ComputeDispatch, Draw, MadeDispatch,
+    MeshDraw, Unresolved,
 };
 use anaconda_memory::list::resolve::{
     compute_passes, compute_waves_bytes, covering, dispatch_buffers, dispatch_regions,
     dispatch_sgprs, dispatch_table_address, draw_work, entry_regions, fetch_assumed_line,
     fetch_buffer, fetch_view, heap_indexes, heap_record_line, heap_record_regions, heap_region,
     image_address, last_piece_lines, launch_sgprs, made_line, memory_address, mesh_fault_guard,
-    mesh_passes, mesh_work, named_slots_line, named_view_heap, placeholder, probe_line,
-    region_refusal, regions_wanted, regions_wanted_line, resource_description, stops_reached,
-    straddling_line, table_address, table_shadowed, target_refusal, vertex_line, wanted_addresses,
-    wants_wider, waves_bytes, with_non_buffer_slots, without_unheld, DescriptorRefusal, DrawFacts,
-    GivenRegion, HeapBuffer, HeapRecordsGiven, OpenedFor, PieceWork, ProbedImage, RegionsRefusal,
-    SlotBuffer, StopsRead, WalkEnd, WantedFor, COMPUTE_GROUPS_PER_PASS, MESH_GROUPS_PER_PASS,
+    mesh_passes, mesh_work, named_slots_line, named_tables, named_view_heap, placeholder,
+    probe_line, region_refusal, regions_wanted, regions_wanted_line, resource_description,
+    stops_reached, straddling_line, table_address, table_regions, table_shadowed, target_refusal,
+    vertex_line, wanted_addresses, wants_wider, waves_bytes, with_non_buffer_slots, without_unheld,
+    DescriptorRefusal, DrawFacts, GivenRegion, HeapBuffer, HeapRecordsGiven, NamedTable, OpenedFor,
+    PieceWork, ProbedImage, RegionsRefusal, SlotBuffer, StopsRead, WalkEnd, WantedFor,
+    COMPUTE_GROUPS_PER_PASS, MESH_GROUPS_PER_PASS,
 };
 use anaconda_memory::list::shader_view::{image_base, sampled, stored, HostView, Viewed};
 use anaconda_memory::list::table::tables_said;
@@ -152,9 +157,9 @@ use anaconda_memory::list::ViewHeap;
 use anaconda_memory::list::{IndexBuffer, PlanChanged};
 use anaconda_memory::sections::{run_sections, Access};
 use anaconda_memory::Descriptions;
-use anaconda_pipeline::launch::{SourceKind, SGPR_FILE};
+use anaconda_pipeline::launch::SourceKind;
 use anaconda_shader::{
-    compute_pass_launch, draw_launch, give_images, mesh_pass_launch, ImageUse, Region,
+    compute_pass_launches, draw_launch, give_images, mesh_pass_launch, ImageUse, Region,
     COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, IMAGES_READ, IMAGES_STORED, MISS_DWORDS,
 };
 use anaconda_texture::Description;
@@ -175,13 +180,24 @@ const _: () = {
 };
 
 /// Bytes of the launch ring: the launch blocks of one execute's draws.
-// Proposed, not measured: a block is 40 bytes an image and 564 more, so
-// this holds 2048 draws of 37 images an execute. Measure it in the first
-// game run (rule 19).
+// Proposed, not measured: a block is 40 bytes an image and 544 more, so
+// this holds 2048 draws of 37 images an execute. Measure it in the next
+// scene run (rule 19).
 const LAUNCH_RING_BYTES: u64 = 4 << 20;
-/// Bytes of the stop ring: the `stops` buffers of one execute's draws.
-// As LAUNCH_RING_BYTES.
-const STOP_RING_BYTES: u64 = 1 << 20;
+/// Bytes of the dispatches' own launch ring: the launch blocks of one
+/// execute's compute passes, which take no room of its draws
+/// (docs/shader-draw-form.md §12.4 step 82).
+// Proposed, not measured: a pass's block is 560 bytes, or 624 on a wide
+// entry, so this holds 33 dispatches of 320 by 180 groups an execute. A
+// dispatch's images add 40 bytes each, once for all its passes.
+// Measure it in the first run that makes such dispatches (rule 19).
+const COMPUTE_LAUNCH_RING_BYTES: u64 = 8 << 20;
+/// Bytes of the stop ring: the `stops` buffers of one execute's draws and
+/// dispatches.
+// Proposed, not measured: a piece is 512 bytes or a few of them, near 3.5
+// in run 334's programs, so this holds some 4,600 draws and dispatches an
+// execute. Measure it with LAUNCH_RING_BYTES.
+const STOP_RING_BYTES: u64 = 8 << 20;
 /// Bytes of a dword.
 const DWORD_BYTES: u64 = 4;
 /// Dwords of a T#.
@@ -294,6 +310,7 @@ struct Inner {
     /// Each view of a texture, or `None` when it could not be made.
     views: HashMap<(TextureKey, TargetView), Option<View>>,
     launch: Ring,
+    compute_launch: Ring,
     stops: Ring,
     /// The draws since the last [`Resolve::ran`], each by its stop ring
     /// piece and what its slots count.
@@ -486,13 +503,12 @@ impl DrawResolver {
             Type: D3D12_HEAP_TYPE_UPLOAD,
             ..Default::default()
         };
-        let launch = Ring::new(
-            &device,
-            &upload,
-            buffer_desc(LAUNCH_RING_BYTES),
-            D3D12_RESOURCE_STATE_GENERIC_READ,
-            "launch",
-        )?;
+        let launch_ring = |bytes, what| {
+            let state = D3D12_RESOURCE_STATE_GENERIC_READ;
+            Ring::new(&device, &upload, buffer_desc(bytes), state, what)
+        };
+        let launch = launch_ring(LAUNCH_RING_BYTES, "launch")?;
+        let compute_launch = launch_ring(COMPUTE_LAUNCH_RING_BYTES, "compute launch")?;
         // The CPU zeroes and reads it, the GPU writes it as a UAV: no copy
         // and no barrier.
         let write_back = D3D12_HEAP_PROPERTIES {
@@ -531,6 +547,7 @@ impl DrawResolver {
                 shown: None,
                 views: HashMap::new(),
                 launch,
+                compute_launch,
                 stops,
                 pending: Vec::new(),
                 pending_at: HashMap::new(),
@@ -951,10 +968,7 @@ impl DrawResolver {
     /// `why`, the first time it is refused for that reason.
     fn memory_refused_once(&self, program: usize, why: RegionRefusal) {
         let mut inner = self.inner.lock().unwrap();
-        if let Some(line) = inner
-            .said
-            .first(Said::Memory(program, why), Said::to_string)
-        {
+        if let Some(line) = inner.said.memory_refused(program, why) {
             eprintln!("[graphics] resolve: {line}");
         }
     }
@@ -964,8 +978,7 @@ impl DrawResolver {
     /// §12.4 step 41): each named slot's dwords and the held commit of its
     /// buffer, the regions its tables, view heap and named buffers want
     /// folded with no cap, and each table's and the heap's commit, opening
-    /// nothing. Evidence only: whether more regions or tables as regions
-    /// are needed.
+    /// nothing. Evidence only: whether more regions are needed.
     fn tables_wanted_once(
         &self,
         program: usize,
@@ -1344,8 +1357,8 @@ fn arena_said(held: &title_memory::Held, at: u64) -> String {
     format!("in commit {base:#x}+{len:#x}, {committed}, {open}")
 }
 
-/// The refusal a resolve line names for `refusal`, a
-/// [`dispatch_regions`] one over writable regions.
+/// The refusal a resolve line names for `refusal`, a [`heap_region`],
+/// [`table_regions`] or [`dispatch_regions`] one over writable regions.
 fn regions_refusal(refusal: RegionsRefusal<WritableRegion, RegionRefusal>) -> RegionRefusal {
     let named = |b: SlotBuffer| {
         let span = Span {
@@ -1379,6 +1392,17 @@ fn regions_refusal(refusal: RegionsRefusal<WritableRegion, RegionRefusal>) -> Re
             region: region.span(),
         },
         RegionsRefusal::HeapCarries { heap } => RegionRefusal::HeapCarries(heap_span(heap)),
+        RegionsRefusal::TableNotOpened { table, why } => {
+            table_refusal(table, TableRefusal::NotOpened(Box::new(why)))
+        }
+        RegionsRefusal::TablePastMost { table, regions } => table_refusal(
+            table,
+            TableRefusal::PastMost(regions.iter().map(WritableRegion::span).collect()),
+        ),
+        RegionsRefusal::TableShadowed { table, region } => {
+            table_refusal(table, TableRefusal::Shadowed(region.span()))
+        }
+        RegionsRefusal::TableCarries { table } => table_refusal(table, TableRefusal::Carries),
         RegionsRefusal::BufferShadowed { buffer, region } => {
             let (buffer, parameter, slot) = named(buffer);
             RegionRefusal::BufferShadowed {
@@ -1388,6 +1412,18 @@ fn regions_refusal(refusal: RegionsRefusal<WritableRegion, RegionRefusal>) -> Re
                 region: region.span(),
             }
         }
+    }
+}
+
+/// The refusal a resolve line names for `table`, given no region for `why`.
+fn table_refusal(table: NamedTable, why: TableRefusal) -> RegionRefusal {
+    RegionRefusal::Table {
+        table: Span {
+            base: table.address,
+            bytes: table.bytes,
+        },
+        parameter: table.parameter,
+        why,
     }
 }
 
@@ -2119,14 +2155,15 @@ impl Resolve for DrawResolver {
         };
         let launch = &facts.launch;
         // `descriptions` is outside code: a group SGPR past the file would
-        // panic in the launch block.
+        // panic in the launch block, and the entry gives its waves none of
+        // the group's numbers when one is.
         let group_sgpr = u8::try_from(launch.user_sgprs)
             .ok()
-            .filter(|&sgpr| u16::from(sgpr) < SGPR_FILE)
+            .filter(|&sgpr| facts.group.fits_sgprs(sgpr.into()))
             .ok_or_else(|| {
                 if self.inner.lock().unwrap().said.first_time(Said::GroupSgpr(program)) {
                     eprintln!(
-                        "[graphics] resolve: compute program {program}: the group's number in s{}, past the SGPRs",
+                        "[graphics] resolve: compute program {program}: the group's numbers from s{} are past the SGPRs",
                         launch.user_sgprs
                     );
                 }
@@ -2150,6 +2187,7 @@ impl Resolve for DrawResolver {
             }
         })?;
         let named_heap = named_view_heap(launch, dispatch);
+        let tables = named_tables(&launch.sources, &facts.table_slots, &dispatch.tables);
         // At most LEARNED_COMMITS_MOST bases, copied under the lock the
         // flags take.
         let (refuse_unheld, no_heap_records, learned) = {
@@ -2181,11 +2219,11 @@ impl Resolve for DrawResolver {
             None => COMPUTE_REGIONS_FIRST,
         };
         // Buffers, then regions for them; a step refused is why the
-        // dispatch is refused. A refusal of regions says whether a wider
+        // dispatch is refused. One of regions or a table says whether a wider
         // entry would lift it.
         enum Refused {
             Descriptor(DescriptorRefusal),
-            Table(RegionRefusal),
+            Table(RegionRefusal, bool),
             Regions(RegionRefusal, bool),
         }
         let attempt = |most: usize, non_buffer: &[(u8, u16)]| {
@@ -2200,8 +2238,10 @@ impl Resolve for DrawResolver {
                 without_unheld(buffers, |at| held.region_of(at).is_some())
             };
             let address = dispatch_table_address(launch, dispatch)
-                .ok_or(Refused::Table(RegionRefusal::NoTable))?;
-            let first = self.writable_region(address).map_err(Refused::Table)?;
+                .ok_or(Refused::Table(RegionRefusal::NoTable, false))?;
+            let first = self
+                .writable_region(address)
+                .map_err(|why| Refused::Table(why, false))?;
             // The view heap's region next, when the launch names the heap
             // and the table's region does not hold it; `dispatch_sgprs`
             // refused a launch naming an unbound heap. Not liftable: the
@@ -2214,7 +2254,7 @@ impl Resolve for DrawResolver {
                         |at| self.writable_region(at),
                         |r| (r.base, r.len),
                     )
-                    .map_err(|refusal| Refused::Table(heap_refusal(heap, refusal)))
+                    .map_err(|refusal| Refused::Table(heap_refusal(heap, refusal), false))
                 })
                 .transpose()?
                 .flatten();
@@ -2226,6 +2266,20 @@ impl Resolve for DrawResolver {
                 region,
                 opened_for: OpenedFor::ViewHeap,
             }));
+            // Then each other table's, before any buffer's could serve its
+            // low half. Not liftable by the survey either.
+            let given = table_regions(
+                given,
+                &tables,
+                named_heap,
+                most,
+                |at| self.writable_region(at),
+                |r| (r.base, r.len),
+            )
+            .map_err(|refusal| {
+                let wider = wants_wider(&refusal, most, COMPUTE_REGIONS);
+                Refused::Table(regions_refusal(refusal), wider)
+            })?;
             // Each named buffer no region given holds is given the region
             // at its address, up to the regions the launch block holds.
             let given = dispatch_regions(
@@ -2267,10 +2321,10 @@ impl Resolve for DrawResolver {
         };
         // The slots read as no buffer lift a slot read that holds no buffer
         // view, or a region opened for a buffer view in one; not a table
-        // not read nor the table's own region.
+        // not read nor the tables' own regions.
         let liftable = |refused: &Refused| match refused {
             Refused::Descriptor(refusal) => refusal.raw.is_some(),
-            Refused::Table(_) => false,
+            Refused::Table(..) => false,
             Refused::Regions(..) => true,
         };
         let made_with = |most: usize| {
@@ -2298,7 +2352,7 @@ impl Resolve for DrawResolver {
         // Past the default entry's regions after the survey: its wide
         // entry is made (aside, on a compile worker) and used once made.
         let mut wide = wide;
-        if let Err(Refused::Regions(why, true)) = made {
+        if let Err(Refused::Regions(why, true) | Refused::Table(why, true)) = made {
             self.memory_refused_once(program, why);
             let widened = self.draws.lock().unwrap().widen(program, &facts);
             match widened {
@@ -2341,7 +2395,7 @@ impl Resolve for DrawResolver {
                     }
                     Unresolved::ComputeDescriptor
                 }
-                Refused::Table(why) | Refused::Regions(why, _) => {
+                Refused::Table(why, _) | Refused::Regions(why, _) => {
                     self.memory_refused_once(program, why);
                     Unresolved::Memory
                 }
@@ -2378,7 +2432,7 @@ impl Resolve for DrawResolver {
                 })
             })
             .collect();
-        let groups = dispatch.groups[0];
+        let groups = groups_in_all(dispatch.groups).ok_or(Unresolved::ComputeGroups)?;
         let what = Subject::Program(program);
         let images = self.images(
             what,
@@ -2400,20 +2454,23 @@ impl Resolve for DrawResolver {
             .ok_or_else(|| inner.arguments_refused(what, ArgumentsRefusal::WavesBytes))?;
         let waves = self.waves(&mut inner, what, bytes)?;
         let table = self.image_table(&mut inner, what, &facts.images, &images)?;
-        let words = image_words(&images);
-        let mut passes = Vec::new();
-        for (first, groups) in compute_passes(groups) {
-            let mut block = compute_pass_launch(&sgprs, &regions, first, group_sgpr);
-            give_images(&mut block, &words, &[]);
-            let at = inner
-                .launch
-                .write(&block)
-                .ok_or_else(|| inner.arguments_refused(what, ArgumentsRefusal::LaunchRing))?;
-            passes.push(MeshPass {
-                launch: inner.launch.address + at,
-                groups,
-            });
-        }
+        // One piece for all its passes, so a dispatch refused for room
+        // takes none.
+        let firsts = compute_passes(groups).map(|(first, _)| first);
+        let (mut blocks, block_dwords) =
+            compute_pass_launches(&sgprs, &regions, firsts, group_sgpr, dispatch.groups);
+        let passes = blocks.len() / block_dwords;
+        give_images(&mut blocks, passes, &image_words(&images), &[]);
+        let at = inner
+            .compute_launch
+            .write(&blocks)
+            .ok_or_else(|| inner.arguments_refused(what, ArgumentsRefusal::LaunchRing))?;
+        let launches = (inner.compute_launch.address + at..)
+            .step_by(block_dwords * std::mem::size_of::<u32>());
+        let passes: Vec<_> = compute_passes(groups)
+            .zip(launches)
+            .map(|((_, groups), launch)| MeshPass { launch, groups })
+            .collect();
         let slots = facts.stop_names[0].len();
         // A wide entry reports a missed address after its slots (§12.4
         // step 56).
@@ -2435,6 +2492,9 @@ impl Resolve for DrawResolver {
                     let span = g.region.span();
                     match g.opened_for {
                         OpenedFor::Table => None,
+                        OpenedFor::LaterTable(parameter) => {
+                            Some(format!("region {n} {span} for root table {parameter}"))
+                        }
                         OpenedFor::ViewHeap => {
                             Some(format!("region {n} {span} from the view heap"))
                         }
@@ -2480,7 +2540,8 @@ impl Resolve for DrawResolver {
                 })
                 .collect();
             eprintln!(
-                "[graphics] resolve: {what}: first made dispatch: groups {groups} in {} passes, region 0 {base:#x}+{len:#x} from the table at {address:#x}{heap_in_first}, {more}, buffers [{}]{}",
+                "[graphics] resolve: {what}: first made dispatch: groups {:?} in {} passes, region 0 {base:#x}+{len:#x} from the table at {address:#x}{heap_in_first}, {more}, buffers [{}]{}",
+                dispatch.groups,
                 passes.len(),
                 said.join(", "),
                 tables_said(dispatch.tables_read, &facts.table_slots)
@@ -2788,6 +2849,7 @@ impl Resolve for DrawResolver {
         let execute = inner.executes;
         inner.image_views = 0;
         inner.launch.free(execute);
+        inner.compute_launch.free(execute);
         inner.stops.free(execute);
         inner.retired.clear();
         // Read with `inner` let go: `title_dwords` takes the held lock.
@@ -3065,7 +3127,7 @@ impl DrawResolver {
                 .collect(),
         };
         for (block, _) in &mut blocks {
-            give_images(block, &vertex_words, &pixel_words);
+            give_images(block, 1, &vertex_words, &pixel_words);
         }
         let slots = facts.stop_slots.iter().sum();
         let mut inner = self.inner.lock().unwrap();

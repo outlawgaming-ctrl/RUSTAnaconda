@@ -382,6 +382,30 @@ fn a_group_pass_shares_its_lds_across_its_waves_from_barrier_to_barrier() {
     }
 }
 
+/// What the WARP passes of the grids are compared with (§12.4 step 82):
+/// each thread of a dispatch stores its own numbers at its own dword.
+#[test]
+fn every_thread_of_a_dispatch_in_y_and_z_stores_its_numbers_at_its_place() {
+    use corpus::compute::{grid_program, grid_stored, interpreted_grid, GRIDS};
+    for (form, groups) in GRIDS {
+        let program = grid_program(form, groups);
+        let at = format!("{form:?} in {groups:?}");
+        let lowered = anaconda_shader::lower_compute(&program, corpus::STEP_LIMIT);
+        assert!(lowered.shares_group() && lowered.compute_waves(form).is_ok());
+        let (waves, after) = interpreted_grid(&program, form, groups, corpus::STEP_LIMIT);
+        let a_group = form.threads_in_all().div_ceil(LANES);
+        assert_eq!(
+            waves.len(),
+            groups.iter().product::<u32>() as usize * a_group
+        );
+        assert!(waves.iter().all(|(_, _, ended)| ended.is_ok()), "{at}");
+        let stored = grid_stored(form, groups);
+        assert_eq!(after.dwords[..stored.len()], stored, "{at}");
+        let before = corpus::memory().dwords;
+        assert_eq!(after.dwords[stored.len()..], before[stored.len()..], "{at}");
+    }
+}
+
 #[test]
 fn a_group_pass_stops_at_its_two_offset_and_waiting_refusals() {
     use anaconda_wave::lds::{PAST_SIZE, UNALIGNED, UNWRITTEN};

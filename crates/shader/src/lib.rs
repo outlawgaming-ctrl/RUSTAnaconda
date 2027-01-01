@@ -65,6 +65,7 @@ extern crate self as anaconda_shader;
 #[path = "../tests/corpus/mod.rs"]
 mod corpus;
 
+pub use anaconda_wave::compute::GroupForm;
 pub use anaconda_wave::export::ColourFormat;
 pub use anaconda_wave::image::{ImageSite, ImageUse};
 pub use anaconda_wave::mesh::GROUP_WAVES;
@@ -84,8 +85,8 @@ pub use provenance::{Most, Provenance};
 pub use rect::{fourth, Corner, GeometryStop, Rect};
 pub use sample::{IMAGES_READ, IMAGES_STORED, IMAGE_REGISTER, WRITABLE_IMAGE_REGISTER};
 pub use state::{
-    compute_pass_launch, draw_launch, give_images, memory_image, mesh_pass_launch, Layout, Region,
-    Slot, Stop, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, DRAW_PRIM_MASK, MEMORY1_REGISTER,
+    compute_pass_launches, draw_launch, give_images, memory_image, mesh_pass_launch, Layout,
+    Region, Slot, Stop, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, DRAW_PRIM_MASK, MEMORY1_REGISTER,
 };
 pub use survey::{survey, survey_inputs, Count, Survey, Tally};
 

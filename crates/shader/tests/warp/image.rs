@@ -175,7 +175,7 @@ fn run_on(
     let memory = &waves[0].memory;
     let regions = [Region::of(memory), Region::NONE];
     let mut launch = lowered.layout.launch(&Wave64::new(), regions, None);
-    give_images(&mut launch, &[Some(image.t)], &[]);
+    give_images(&mut launch, 1, &[Some(image.t)], &[]);
     let stores = lowered.images()[0].stored;
     let texture = [Some(texture)];
     let heap = match stores {

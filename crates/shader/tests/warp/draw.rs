@@ -1292,7 +1292,7 @@ impl Draw {
         let device = gpu.device();
         let regions = [Region::of(memory), Region::NONE];
         let mut launch = vs.layout.launch(wave, regions, None);
-        give_images(&mut launch, &[], &[Some(words)]);
+        give_images(&mut launch, 1, &[], &[Some(words)]);
         self.launch = uploaded(device, &launch);
         let heap = table(gpu, &[Some(&texture)], &[]);
         self.image = Some((heap, texture));

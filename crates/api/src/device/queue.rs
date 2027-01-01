@@ -1368,6 +1368,20 @@ mod tests {
         assert_eq!(hatches.get(Hatch::DrawDropped), 2);
         assert_eq!(taken.reset(), 0, "the execute counted them");
 
+        // An indirect draw is dropped work, counted once, not a call the
+        // host does not serve.
+        let taken = list(&[Command::DrawIndirect {
+            arguments: 0x1000,
+            offset: 0,
+            indexed: true,
+        }]);
+        let entries = [address(taken)];
+        let good = words(&entries, LAST_TOKEN, flags);
+        assert_eq!(executed(&on, queue, good, LAST_TOKEN), Some(()));
+        assert_eq!(hatches.get(Hatch::DrawDropped), 3);
+        assert_eq!(hatches.get(Hatch::GraphicsNotServed), 0);
+        assert_eq!(taken.reset(), 0);
+
         // Each barrier record the GPU does not apply is counted once, at
         // the execute and not again at the reset.
         let barred = list(&[]);
