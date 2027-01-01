@@ -986,10 +986,9 @@ mod tests {
     fn an_untimed_sample_waits_for_a_job_as_before_the_age_trim() {
         let signal = Arc::new(TrimSignal::new());
         let waiter = signal.clone();
-        let waiting = std::thread::spawn(move || {
-            let started = Instant::now();
-            (waiter.wait(), started.elapsed())
-        });
+        // Before the thread: it can start late, and the sleep below runs on.
+        let started = Instant::now();
+        let waiting = std::thread::spawn(move || (waiter.wait(), started.elapsed()));
         std::thread::sleep(TRIM_PERIOD * 2);
         for _ in 0..TRIM_EVERY_JOBS {
             signal.job_done();
