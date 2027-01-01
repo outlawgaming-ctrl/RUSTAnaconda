@@ -30,6 +30,7 @@
 //! its code's address, which its binds record and replay's dispatch log
 //! names (§12.4 step 7).
 
+use crate::title_time::{timed, Work};
 use anaconda_measure::Hatch;
 use anaconda_memory::list as recorded;
 use anaconda_memory::list::resolve::{FetchFacts, FetchInput};
@@ -603,7 +604,11 @@ fn of_read(
 ) -> (String, Vec<String>) {
     let (outcome, first) = code.map_or(
         ("no readable code".to_string(), Vec::new()),
-        |(code, hash)| first_seen_unlocked(&REPORTS, hash, |_| report(code, surveyed())),
+        |(code, hash)| {
+            first_seen_unlocked(&REPORTS, hash, |_| {
+                timed(Work::ShaderReport, || report(code, surveyed()))
+            })
+        },
     );
     let first = first.into_iter();
     (
@@ -1462,14 +1467,16 @@ fn entries_of(
         fn code((_, bytes, hash): &(Blob, Vec<u8>, CodeHash)) -> ReadCode<'_> {
             ReadCode { bytes, hash: *hash }
         }
-        let (made, lowered) = lowered_entries(
-            code(&vertex),
-            pixel.as_ref().map(code),
-            &formats,
-            integer,
-            layout,
-            mesh,
-        );
+        let (made, lowered) = timed(Work::DrawEntries, || {
+            lowered_entries(
+                code(&vertex),
+                pixel.as_ref().map(code),
+                &formats,
+                integer,
+                layout,
+                mesh,
+            )
+        });
         lowerings = Some(lowered);
         made
     });
@@ -2052,7 +2059,7 @@ static COMPUTE_TALLY: Mutex<ComputeTally> = Mutex::new(ComputeTally::new());
 /// assumed size (§12.4 step 35).
 fn compute_form(program: usize, code: &[u8]) -> (ComputeForm, Vec<String>) {
     first_seen_unlocked(&COMPUTE_FORMS, program, |&program| {
-        let entry = compute_entry(code, step_limits());
+        let entry = timed(Work::ComputeEntry, || compute_entry(code, step_limits()));
         let line = format!("compute program {program}: {}", compute_line(&entry));
         // Read before the entry moves into the host's keeping.
         let depth_assumed = entry.as_ref().is_ok_and(|entry| entry.depth_assumed);
@@ -2080,7 +2087,9 @@ fn compute_form(program: usize, code: &[u8]) -> (ComputeForm, Vec<String>) {
         // Stores are named through every slot a mask has a bit for: the
         // queue reads as many as the rows name, and a bit past those read
         // is unknown (§12.4 step 41).
-        let code_writes = compute_writes(code, SlotMask::BYTES);
+        let code_writes = timed(Work::ComputeWrites, || {
+            compute_writes(code, SlotMask::BYTES)
+        });
         let mut lines = Vec::new();
         lines.extend(
             slots_past_read(&code_writes.slots_named)
@@ -2717,6 +2726,26 @@ pub(crate) mod tests {
             integer_targets(&[28, INTEGER_R32, 2, INTEGER_ABGR32]),
             0b1010
         );
+    }
+
+    #[test]
+    fn what_a_create_call_lowers_is_timed_under_its_own_name() {
+        use crate::title_time::timed_so_far;
+        // Code no other test reads, so each is lowered here.
+        let (draw, compute) = (*b"timed draw code.", *b"timed compute...");
+        let counts = |work: [Work; 2]| work.map(timed_so_far);
+        let work = [Work::ShaderReport, Work::DrawEntries];
+        let before = counts(work);
+        let stream = graphics_stream(&draw, FLOAT4, 0);
+        of_stream(stream.as_ptr() as u64, stream.len() as u64);
+        let after = counts(work);
+        assert!(after[0] > before[0] && after[1] > before[1], "{after:?}");
+
+        let work = [Work::ComputeEntry, Work::ComputeWrites];
+        let before = counts(work);
+        of_compute(&compute_description(&compute));
+        let after = counts(work);
+        assert!(after[0] > before[0] && after[1] > before[1], "{after:?}");
     }
 
     /// The console's primitive shader record, as `anaconda-pipeline`

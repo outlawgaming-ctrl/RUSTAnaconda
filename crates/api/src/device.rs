@@ -46,6 +46,7 @@ pub use capture::capture_frames;
 pub use memory_line::{memory_line_every, MemoryLineWriter};
 
 use crate::shaders;
+use crate::title_time::{timed, Work};
 use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
 use anaconda_memory::list::indirect::Writer;
@@ -1603,8 +1604,8 @@ extern "win64" fn create_pipeline_state(
     iid: *const [u8; 16],
     out: *mut *const c_void,
 ) -> u32 {
-    let program = bytes(desc).and_then(|desc| {
-        let (line, program) = shaders::of_compute(&desc);
+    let program = timed(Work::ComputeCreate, || {
+        let (line, program) = shaders::of_compute(&bytes(desc)?);
         eprintln!("[shader] {line}");
         program
     });
@@ -1633,10 +1634,13 @@ extern "win64" fn create_pipeline_state_stream(
     let [size, stream] = bytes(desc.cast::<[u8; 16]>()).map_or([0; 2], |b| {
         [0, 8].map(|o| u64::from_le_bytes(b[o..o + 8].try_into().unwrap()))
     });
-    let (lines, description, mesh_gap) = shaders::of_stream(stream, size);
-    for line in lines {
-        eprintln!("[shader] {line}");
-    }
+    let (description, mesh_gap) = timed(Work::GraphicsCreate, || {
+        let (lines, description, mesh_gap) = shaders::of_stream(stream, size);
+        for line in lines {
+            eprintln!("[shader] {line}");
+        }
+        (description, mesh_gap)
+    });
     let detail = format!("from a {size:#x}-byte stream at {stream:#x}");
     made_as(PIPELINE_KIND, iid, detail, out, |object| Pipeline {
         object,
@@ -2660,6 +2664,7 @@ pub(crate) fn serve<'a>(table: &mut HostTable, dlls: impl IntoIterator<Item = &'
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::title_time::timed_so_far;
 
     #[test]
     fn a_heap_made_again_at_its_start_replaces_the_old_and_the_list_is_capped() {
@@ -3095,11 +3100,16 @@ mod tests {
             unsafe { std::mem::transmute(slot(device, CREATE_PIPELINE_STATE_STREAM)) };
         let (mut a, mut b) = (std::ptr::null(), std::ptr::null());
         let desc = [0u8; PIPELINE_DESC_BYTES];
+        // Each form's whole call is timed (step 69).
+        let creates = || [Work::ComputeCreate, Work::GraphicsCreate].map(timed_so_far);
+        let [compute, graphics] = creates();
         assert_eq!(from_desc(&DEVICE, &desc, 0, 0, &[6; 16], &mut a), S_OK);
         let stream = [0u8; 0x2b0];
         let sized = [0x2b0, stream.as_ptr() as u64];
         assert_eq!(from_stream(&DEVICE, &sized, &[6; 16], &mut b), S_OK);
         assert!(!a.is_null() && a != b);
+        let after = creates();
+        assert!(after[0] > compute && after[1] > graphics, "{after:?}");
         let described = shaders::tests::described_stream(0);
         let mut c = std::ptr::null();
         let sized = [described.len() as u64, described.as_ptr() as u64];
