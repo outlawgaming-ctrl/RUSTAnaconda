@@ -122,7 +122,7 @@ use anaconda_memory::list::evidence::{
 };
 use anaconda_memory::list::learned::{learned_regions, miss_line, LearnedCommits, LearnedCounts};
 use anaconda_memory::list::replay::{
-    passed_log_mark, Barrier, Bindings, ComputeDispatch, Draw, MeshDraw, Unresolved,
+    groups_in_all, passed_log_mark, Barrier, Bindings, ComputeDispatch, Draw, MeshDraw, Unresolved,
 };
 use anaconda_memory::list::resolve::{
     compute_passes, compute_waves_bytes, covering, dispatch_buffers, dispatch_regions,
@@ -165,12 +165,15 @@ const _: () = {
     assert!(DSV_TEXTURE2DARRAY == D3D12_DSV_DIMENSION_TEXTURE2DARRAY.0 as u32);
 };
 
-/// Bytes of the launch ring: the launch blocks of one execute's draws.
-// Proposed, not measured: a block is under one ring piece, so this holds
-// 2048 draws an execute. Measure it in the first game run (rule 19).
-const LAUNCH_RING_BYTES: u64 = 1 << 20;
-/// Bytes of the stop ring: the `stops` buffers of one execute's draws.
-// As LAUNCH_RING_BYTES.
+/// Bytes of the launch ring: the launch blocks of one execute's draws and
+/// dispatches.
+// Proposed, not measured: a compute pass's block takes two ring pieces, so
+// this holds 8192 passes an execute, 18 dispatches of 320 by 180 groups.
+// Measure it in the first run that makes such dispatches (rule 19).
+const LAUNCH_RING_BYTES: u64 = 8 << 20;
+/// Bytes of the stop ring: the `stops` buffers of one execute's draws and
+/// dispatches.
+// Proposed, not measured. Measure it with LAUNCH_RING_BYTES.
 const STOP_RING_BYTES: u64 = 1 << 20;
 /// Bytes of a dword.
 const DWORD_BYTES: u64 = 4;
@@ -2096,7 +2099,7 @@ impl Resolve for DrawResolver {
                 })
             })
             .collect();
-        let groups = dispatch.groups[0];
+        let groups = groups_in_all(dispatch.groups).ok_or(Unresolved::ComputeGroups)?;
         let mut inner = self.inner.lock().unwrap();
         // Made before any ring space is taken: it is what can fail. A
         // dispatch of 0 groups runs no pass but still gets a buffer, as a
@@ -2112,7 +2115,7 @@ impl Resolve for DrawResolver {
         let waves = self.waves(&mut inner, what, bytes)?;
         let mut passes = Vec::new();
         for (first, groups) in compute_passes(groups) {
-            let block = compute_pass_launch(&sgprs, &regions, first, group_sgpr);
+            let block = compute_pass_launch(&sgprs, &regions, first, group_sgpr, dispatch.groups);
             let at = inner
                 .launch
                 .write(&block)
@@ -2188,7 +2191,8 @@ impl Resolve for DrawResolver {
                 })
                 .collect();
             eprintln!(
-                "[graphics] resolve: {what}: first made dispatch: groups {groups} in {} passes, region 0 {base:#x}+{len:#x} from the table at {address:#x}{heap_in_first}, {more}, buffers [{}]{}",
+                "[graphics] resolve: {what}: first made dispatch: groups {:?} in {} passes, region 0 {base:#x}+{len:#x} from the table at {address:#x}{heap_in_first}, {more}, buffers [{}]{}",
+                dispatch.groups,
                 passes.len(),
                 said.join(", "),
                 tables_said(dispatch.tables_read, &facts.table_slots)

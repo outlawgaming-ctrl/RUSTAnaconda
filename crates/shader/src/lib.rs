@@ -65,6 +65,7 @@ extern crate self as anaconda_shader;
 #[path = "../tests/corpus/mod.rs"]
 mod corpus;
 
+pub use anaconda_wave::compute::GroupForm;
 pub use anaconda_wave::export::ColourFormat;
 pub use anaconda_wave::image::ImageSite;
 pub use anaconda_wave::mesh::GROUP_WAVES;

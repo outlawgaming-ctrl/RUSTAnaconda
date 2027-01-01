@@ -10,6 +10,7 @@
 
 use anaconda_pipeline::launch::{Launch, LaunchRefusal, StageMap};
 use anaconda_pipeline::Carried;
+use anaconda_wave::compute::GroupForm;
 use anaconda_wave::image::ImageSite;
 use list::indirect::WrittenCounts;
 use list::resolve::FetchFacts;
@@ -907,8 +908,8 @@ pub struct ComputeProgram {
     /// thread `x` of a pass running group `first + x`, its waves one after
     /// another.
     pub hlsl: String,
-    /// Which root arguments fill the launch SGPRs; the group's number goes
-    /// in `s[launch.user_sgprs]`.
+    /// Which root arguments fill the launch SGPRs; the group's numbers go
+    /// in the SGPRs from `s[launch.user_sgprs]`.
     pub launch: StageMap,
     /// The descriptor table slots its launch rows name, root parameter and
     /// slot, once each: where a dispatch's buffers are read from
@@ -938,12 +939,13 @@ pub struct ComputeProgram {
     pub shape_image: Vec<u32>,
     /// The rows at the start of `shape_image`; 0 when it is empty.
     pub shape_rows: usize,
-    /// The threads of a group, all in x: what `hlsl` was made for, and
-    /// what the host makes the program's wide entry for when a dispatch
-    /// wants more regions than `hlsl` has
+    /// The form of a group, its threads and the numbers it is launched
+    /// with: what `hlsl` was made for, and what the host makes the
+    /// program's wide entry for when a dispatch wants more regions than
+    /// `hlsl` has
     /// (`anaconda_shader::container::compute_entry_wide`,
     /// docs/shader-draw-form.md §12.4 step 46).
-    pub threads: usize,
+    pub group: GroupForm,
     /// The step limit `hlsl` was lowered with, which the program's wide
     /// entry is lowered with too (docs/shader-draw-form.md §12.4 step 61).
     pub step_limit: u32,

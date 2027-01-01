@@ -7,8 +7,8 @@ use anaconda_pipeline::dxbc::{PART_COUNT_AT, PART_HEADER};
 
 /// Where the test shaders keep their stage record, clear of the slots.
 pub(super) const RECORD_AT: u64 = 0xb0;
-/// A record long enough for its decoded fields and its tables' counts.
-pub(super) const FILLED_RECORD_BYTES: usize = 0x60;
+/// A record long enough for a compute program's launch word.
+pub(super) const COMPUTE_RECORD_BYTES: usize = LAUNCH_WORD_AT as usize + DWORD;
 /// Where the test record's table rows go: after the code.
 pub(super) const ROW: [u32; TABLE_ROW_DWORDS] = [1, 0, 2, 0, 8];
 pub(super) const SECOND_ROW: [u32; TABLE_ROW_DWORDS] = [0x100, 0, 0, 1, 0x804];
@@ -177,11 +177,24 @@ pub(super) fn psv0(size: u32, threads: [u32; 3]) -> Vec<u8> {
     [size.to_le_bytes().to_vec(), info].concat()
 }
 
-/// A compute container of `program`, its record filled in, whose `PSV0`
-/// part is `psv0`.
+/// A launch word of `user_sgprs` user SGPRs that asks for the group's
+/// numbers in x, y and z by the bits of `groups`, from the lowest, and for
+/// `threads` of a thread's numbers.
+pub(super) fn launch_word(user_sgprs: u32, groups: u32, threads: u32) -> u32 {
+    user_sgprs << 1 | groups << 7 | (threads - 1) << 11
+}
+
+/// A compute container of `program`, its record filled in, launched with
+/// its numbers in x alone, whose `PSV0` part is `psv0`.
 pub(super) fn compute_container(program: &[u32], psv0: &[u8]) -> Vec<u8> {
+    compute_container_launched(program, psv0, launch_word(10, 1, 1))
+}
+
+/// As [`compute_container`], with the launch word `word`.
+pub(super) fn compute_container_launched(program: &[u32], psv0: &[u8], word: u32) -> Vec<u8> {
     let code = code(program);
-    let (record, tail) = filled_record(FILLED_RECORD_BYTES, &code);
+    let (mut record, tail) = filled_record(COMPUTE_RECORD_BYTES, &code);
+    put(&mut record, LAUNCH_WORD_AT, word);
     container_with_psv0(
         &fssm_with(&[COMPUTE_TEST_SLOT], &record, &code, &tail),
         psv0,

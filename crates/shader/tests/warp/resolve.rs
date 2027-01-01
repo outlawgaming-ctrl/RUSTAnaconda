@@ -25,7 +25,7 @@ use super::draw::{
 use super::mesh::{meshlets, triangles};
 use super::turn;
 use crate::corpus::compute::{
-    table_stores_through, HEAP_LOADS, HEAP_LOADS_HEAP_SGPR, HEAP_LOADS_INDEX,
+    lshl_add, table_stores_through, HEAP_LOADS, HEAP_LOADS_HEAP_SGPR, HEAP_LOADS_INDEX,
     HEAP_LOADS_INDEX_SGPR, HEAP_LOADS_TABLE_SGPR, HEAP_LOADS_USER_SGPRS, TABLE_STORES,
     TABLE_STORES_CONSTANT_SGPR, TABLE_STORES_RECORD, TABLE_STORES_TABLE_SGPR,
     TABLE_STORES_USER_SGPRS,
@@ -47,7 +47,7 @@ use anaconda_memory::list::target::fixture::{bound_render_target, render_target_
 use anaconda_memory::list::view::fixture::{unordered_desc, R32_TYPELESS, UNORDERED_RAW};
 use anaconda_memory::list::view::{BufferView, DESCRIPTOR_BYTES};
 use anaconda_memory::list::{
-    self as recorded, Command, Recording, Topology, VertexBuffer, ViewHeap,
+    self as recorded, Command, Recording, Topology, VertexBuffer, ViewHeap, DISPATCH_GROUPS_MAX,
 };
 use anaconda_memory::{
     ComputeLowering, ComputeProgram, Descriptions, DrawPipeline, GpuMemory, MeshPipeline,
@@ -59,8 +59,8 @@ use anaconda_pipeline::root_signature::Descriptor;
 use anaconda_pipeline::{OPAQUE, TOPOLOGY_TRIANGLE};
 use anaconda_shader::{
     assembly, draw_stop_names, lower, lower_compute, lower_compute_shared, lower_lane,
-    lower_lane_fetching, mesh_stop_names, not_given_stop_slots, ColourTarget, Launch, Linkage,
-    Lowered, PixelLaunch, COMPUTE_REGIONS, STATIC_SHAPE_BYTES,
+    lower_lane_fetching, mesh_stop_names, not_given_stop_slots, ColourTarget, GroupForm, Launch,
+    Linkage, Lowered, PixelLaunch, COMPUTE_REGIONS, STATIC_SHAPE_BYTES,
 };
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::export::ColourFormat;
@@ -1054,11 +1054,12 @@ fn far_counts() -> Counts {
     counts_of(&program, &lowered, GROUP_THREADS)
 }
 
-/// The entry of `lowered`, `program` lowered, for groups of `threads`
-/// threads, its launch map naming root table 0 at [`COUNT_TABLE_SGPR`].
-fn counts_of(program: &[u32], lowered: &Lowered, threads: usize) -> Counts {
+/// The entry of `lowered`, `program` lowered, for groups of the form
+/// `group`, its launch map naming root table 0 at [`COUNT_TABLE_SGPR`].
+fn counts_of(program: &[u32], lowered: &Lowered, group: impl Into<GroupForm>) -> Counts {
+    let group = group.into();
     Counts(ComputeProgram {
-        hlsl: lowered.compute_waves(threads).unwrap(),
+        hlsl: lowered.compute_waves(group).unwrap(),
         launch: StageMap {
             user_sgprs: COUNT_USER_SGPRS,
             sources: vec![Source {
@@ -1069,12 +1070,12 @@ fn counts_of(program: &[u32], lowered: &Lowered, threads: usize) -> Counts {
         table_slots: Vec::new(),
         program: program.to_vec(),
         wave_dwords: lowered.layout.wave_dwords(),
-        waves_a_group: threads.div_ceil(GROUP_THREADS),
+        waves_a_group: group.threads_in_all().div_ceil(GROUP_THREADS),
         stop_names: draw_stop_names(lowered.stops()),
         not_given_stops: not_given_stop_slots(lowered.stops()),
         shape_image: lowered.shape_image().0.to_vec(),
         shape_rows: lowered.shape_image().1,
-        threads,
+        group,
         step_limit: STEP_LIMIT,
         dumped: false,
         assumes: Default::default(),
@@ -1343,8 +1344,8 @@ fn count_list(table: Option<u64>, groups: [u32; 3]) -> Recording {
 /// its root table lies in, written in place through a UAV: the count its
 /// lanes add lands in the title's bytes, and no other dword changes. It is
 /// counted made (each made dispatch counts `Hatch::ComputeLaunchAssumed`),
-/// with what its entry is said to assume, and no stop reached. One with
-/// groups in y, one with no table bound for the root table its launch map
+/// with what its entry is said to assume, and no stop reached. One of more
+/// groups than 32 bits count, one with no table bound for the root table its launch map
 /// names, and one whose table lies in no title region, are refused by name
 /// and write nothing.
 #[test]
@@ -1392,13 +1393,71 @@ fn a_dispatch_through_the_resolver_writes_its_count_into_the_title_region() {
         assert_eq!(executed.dispatches_refused.of(why), 1, "{executed:?}");
     };
     refused(
-        count_list(Some(handle), [1, 2, 1]),
+        count_list(Some(handle), [DISPATCH_GROUPS_MAX; 3]),
         Unresolved::ComputeGroups,
     );
     // The launch SGPRs are filled before the region is looked for.
     refused(count_list(None, [1, 1, 1]), Unresolved::RootTable);
     refused(count_list(Some(UNTRACKED), [1, 1, 1]), Unresolved::Memory);
     assert!(dwords() == expected, "a refused dispatch writes nothing");
+}
+
+/// What this proves (§12.4 step 82): a dispatch of groups in x, y and z
+/// made through the resolver runs every group once, over more than one
+/// pass, each given its numbers in y and z: each adds its count at a dword
+/// of its y and z. On WARP.
+#[test]
+fn a_dispatch_in_y_and_z_through_the_resolver_gives_each_group_its_numbers() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    const GROUPS_Y: u32 = 3;
+    const GROUPS_Z: u32 = 2;
+    // As COUNTS, its address moved 4 bytes a group in y and 16 one in z,
+    // whose numbers come after the one in x.
+    let (group_y, group_z) = (COUNT_USER_SGPRS as u32 + 1, COUNT_USER_SGPRS as u32 + 2);
+    let (head, adds) = COUNTS.split_at(7);
+    let program = [
+        head,
+        &lshl_add(1, group_y, 2, 1),
+        &lshl_add(1, group_z, 4, 1),
+        adds,
+    ]
+    .concat();
+    let form = GroupForm {
+        group_numbers: [true; 3],
+        ..GROUP_THREADS.into()
+    };
+    let counts = counts_of(&program, &lower_compute(&program, STEP_LIMIT), form);
+    let at = |y, z| (COUNT_AT / 4) + (y + 4 * z) as usize;
+    let places = || (0..GROUPS_Z).flat_map(|z| (0..GROUPS_Y).map(move |y| (y, z)));
+    let title = Title::of(&gpu, counts, BTreeSet::new(), |dwords| {
+        dwords.fill(UNTOUCHED);
+        for (y, z) in places() {
+            dwords[at(y, z)] = 0;
+        }
+    });
+    let handle = title.host as u64 + COUNT_AT as u64;
+    let executed = title.execute(&count_list(
+        Some(handle),
+        [COUNT_GROUPS, GROUPS_Y, GROUPS_Z],
+    ));
+    assert_eq!(
+        executed,
+        Executed {
+            dispatches_made: 1,
+            ..Executed::default()
+        }
+    );
+    let mut expected = vec![UNTOUCHED; HOST_BYTES / 4];
+    for (y, z) in places() {
+        expected[at(y, z)] = COUNT_GROUPS * GROUP_LANES;
+    }
+    // SAFETY: as in the one-dimension dispatch's test.
+    let dwords = unsafe { std::slice::from_raw_parts(title.host.cast::<u32>(), HOST_BYTES / 4) };
+    assert!(dwords == expected, "each group counted once, at its place");
 }
 
 /// What this proves (§12.4 step 35): a dispatch of a program that waits
@@ -1982,7 +2041,7 @@ fn lowered_program(program: &[u32], launch: StageMap, slots: Vec<(u8, u16)>) -> 
         not_given_stops: not_given_stop_slots(lowered.stops()),
         shape_image: lowered.shape_image().0.to_vec(),
         shape_rows: lowered.shape_image().1,
-        threads: GROUP_THREADS,
+        group: GROUP_THREADS.into(),
         step_limit: STEP_LIMIT,
         dumped: false,
         assumes: Default::default(),

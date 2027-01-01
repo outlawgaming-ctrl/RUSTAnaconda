@@ -47,6 +47,7 @@ use anaconda_pipeline::dxbc::{self, PartError, DXBC_TAG};
 use anaconda_pipeline::launch::{self as sgprs, LaunchRefusal, SourceKind, StageMap};
 use anaconda_pipeline::InputElement;
 use anaconda_rdna::layout::{vop3, vop3_sources, LITERAL};
+use anaconda_wave::compute::GroupForm;
 use anaconda_wave::export::ColourFormat;
 use anaconda_wave::image::ImageSite;
 use std::fmt::{self, Write};
@@ -140,6 +141,27 @@ const USER_SGPRS_AT: u64 = 0x14;
 /// Where a stage record keeps its VGPR count, in the low half: one above
 /// the highest VGPR each shader seen used.
 pub(crate) const VGPRS_AT: u64 = 0x50;
+/// Where a compute record keeps the hardware's `COMPUTE_PGM_RSRC2` word,
+/// which says what the hardware puts in a wave's registers; a vertex record
+/// keeps its inputs there. Read as the public LLVM AMDGPU usage document
+/// gives the word, which the 2,682 compute records of run 334 agree with:
+/// its user SGPR count is the record's own ([`USER_SGPRS_AT`]) in each, and
+/// its group memory the record's at +0x4c in units of 512 bytes, rounded up.
+pub(super) const LAUNCH_WORD_AT: u64 = 0x78;
+/// The word's user SGPR count, 5 bits.
+const LAUNCH_USER_SGPRS_SHIFT: u32 = 1;
+const LAUNCH_USER_SGPRS: u32 = 0x1f;
+/// The word's first bit of three that ask for the group's numbers in x, y
+/// and z.
+const LAUNCH_GROUP_NUMBERS_SHIFT: u32 = 7;
+/// The bits that ask for more SGPRs after those: scratch memory's offset
+/// (bit 0) and the group's size (bit 10). No record seen has either, and no
+/// wave is given them.
+const LAUNCH_NOT_GIVEN: u32 = 1 << 10 | 1;
+/// The word's 2 bits of how many of its thread's numbers a lane is given,
+/// less one; 3 is undefined.
+const LAUNCH_THREAD_NUMBERS_SHIFT: u32 = 11;
+const LAUNCH_THREAD_NUMBERS: u32 = 3;
 /// The low byte and low half of a dword, and the shift to its high half.
 const LOW_BYTE: u32 = 0xff;
 const LOW_HALF: u32 = 0xffff;
@@ -353,6 +375,36 @@ impl Evidence {
             (Ok(user_sgprs), Ok(rows)) => sgprs::compute_stage(user_sgprs, rows),
             _ => Err(LaunchRefusal::NotRead),
         }
+    }
+
+    /// The launch of a compute program's groups of `threads` threads in x,
+    /// y and z, as the record's launch word ([`LAUNCH_WORD_AT`]) asks for
+    /// it, or why it is not followed.
+    fn group_form(&self, threads: [u32; 3]) -> Result<GroupForm, String> {
+        let word = u32_at(&self.record, LAUNCH_WORD_AT, "compute launch word")
+            .map_err(|e| format!("launch word not read: {e}"))?;
+        let user = word >> LAUNCH_USER_SGPRS_SHIFT & LAUNCH_USER_SGPRS;
+        let counted = self.user_sgprs().map_err(|e| e.to_string())?;
+        if user != u32::from(counted) {
+            return Err(format!(
+                "launch word {word:#x} of {user} user SGPRs, where the record has {counted}"
+            ));
+        }
+        if word & LAUNCH_NOT_GIVEN != 0 {
+            return Err(format!(
+                "launch word {word:#x} asks for scratch or the group's size in an SGPR"
+            ));
+        }
+        let more_numbers = word >> LAUNCH_THREAD_NUMBERS_SHIFT & LAUNCH_THREAD_NUMBERS;
+        if more_numbers == LAUNCH_THREAD_NUMBERS {
+            return Err(format!("launch word {word:#x} of no known thread numbers"));
+        }
+        Ok(GroupForm {
+            threads: threads.map(|n| n as usize),
+            thread_numbers: 1 + more_numbers as usize,
+            group_numbers: [0, 1, 2]
+                .map(|axis| word >> (LAUNCH_GROUP_NUMBERS_SHIFT + axis) & 1 != 0),
+        })
     }
 
     /// The descriptor table slots the user-SGPR table names
@@ -1149,8 +1201,9 @@ pub struct ComputeEntry {
     /// ([`draw_stop_names`](crate::draw_stop_names)).
     pub stop_names: Vec<String>,
     /// Which root arguments fill the launch SGPRs, by the container's
-    /// user-SGPR table. The group's number goes in the SGPR after the user
-    /// SGPRs (`anaconda_wave::compute::launch`): `launch.user_sgprs`.
+    /// user-SGPR table. The group's numbers go in the SGPRs after the user
+    /// SGPRs (`anaconda_wave::compute::launch_wave`), from
+    /// `launch.user_sgprs`.
     pub launch: StageMap,
     /// The descriptor table slots the rows name, root parameter and slot,
     /// once each ([`Evidence::table_slots`]): the only slots a dispatch
@@ -1186,9 +1239,10 @@ pub struct ComputeEntry {
     pub shape_image: Vec<u32>,
     /// The rows at the start of `shape_image`; 0 when it is empty.
     pub shape_rows: usize,
-    /// The threads of a group, all in x: what `hlsl` was made for, and
-    /// what [`compute_entry_wide`] makes the program's wide entry for.
-    pub threads: usize,
+    /// The form of a group, its threads and the numbers it is launched
+    /// with: what `hlsl` was made for, and what [`compute_entry_wide`]
+    /// makes the program's wide entry for.
+    pub group: GroupForm,
     /// The step limit `hlsl` was lowered with ([`StepLimits::compute`]),
     /// which [`compute_entry_wide`] lowers the wide entry with, so both
     /// entries of a program stop at the same step.
@@ -1200,8 +1254,9 @@ pub struct ComputeEntry {
 /// `anaconda-memory`), each with the reason for the log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ComputeNotMade {
-    /// Its container, threads a group or launch SGPR rows are not read as
-    /// the plan reads them, or its lowering has no compute entry.
+    /// Its container, threads a group, launch word or launch SGPR rows are
+    /// not read as the plan reads them, or its lowering has no compute
+    /// entry.
     Undescribed(String),
     /// Its groups are more waves than a compute entry runs together
     /// ([`COMPUTE_GROUP_WAVES`](crate::COMPUTE_GROUP_WAVES)).
@@ -1221,31 +1276,30 @@ impl fmt::Display for ComputeNotMade {
 /// plan C3), or why it is not made, refused in this order: the container
 /// not read, its threads a group not read ([`group_threads`]), more than
 /// [`COMPUTE_GROUP_WAVES`](crate::COMPUTE_GROUP_WAVES) waves a group
-/// (group shared), a group not of one dimension in x (the lanes past its
-/// threads left out of EXEC), the launch SGPR rows not read, the group's
-/// SGPR past the SGPRs, then the lowering's own refusal of the entry. The
-/// program is lowered given writable memory ([`crate::lower_compute`]),
-/// as a compute group's waves, which share an LDS and wait at barriers
-/// (docs/shader-draw-form.md §12.4 step 35), each stopping at
-/// [`StepLimits::compute`] steps of `limits`.
+/// (group shared), the record's launch word not read or asking for what no
+/// wave is given ([`LAUNCH_WORD_AT`]), the launch SGPR rows not read, then
+/// the lowering's own refusal of the entry. The program is lowered given
+/// writable memory ([`crate::lower_compute`]), as a compute group's waves,
+/// which share an LDS and wait at barriers (docs/shader-draw-form.md §12.4
+/// step 35), each stopping at [`StepLimits::compute`] steps of `limits`.
 ///
 /// The hardware stage is not checked: the pipeline is made by the compute
 /// description form. The launch SGPR rows are read from s4
 /// ([`Evidence::compute_launch_sgprs`]), as the title's compute programs'
-/// code shows: the rows end at the user SGPR count, the group's number is
-/// in the SGPR after them and the thread's number in its group in v0.
+/// code shows: the rows end at the user SGPR count, the group's numbers are
+/// in the SGPRs after them and the thread's numbers in its group from v0.
 pub fn compute_entry(container: &[u8], limits: StepLimits) -> Result<ComputeEntry, ComputeNotMade> {
     use anaconda_wave::compute::GROUP_THREADS;
     let ComputeRead {
         program,
-        threads,
+        group,
         launch,
         table_slots,
     } = ComputeRead::of(container)?;
     let lowered = crate::lower_compute(&program, limits.compute);
     let hlsl = lowered
         // At most COMPUTE_GROUP_WAVES waves, as read, so it fits.
-        .compute_waves(threads)
+        .compute_waves(group)
         .map_err(|e| ComputeNotMade::Undescribed(format!("not made: {e}")))?;
     Ok(ComputeEntry {
         hlsl,
@@ -1254,14 +1308,14 @@ pub fn compute_entry(container: &[u8], limits: StepLimits) -> Result<ComputeEntr
         launch,
         table_slots,
         wave_dwords: lowered.layout.wave_dwords(),
-        waves_a_group: threads.div_ceil(GROUP_THREADS),
+        waves_a_group: group.threads_in_all().div_ceil(GROUP_THREADS),
         depth_assumed: lowered.depth_assumed(),
         past_bound_zero: lowered.past_bound_zero(),
         lds_assumed: lowered.lds_assumed(),
         shape_image: lowered.shape_image().0.to_vec(),
         shape_rows: lowered.shape_image().1,
         program,
-        threads,
+        group,
         step_limit: limits.compute,
     })
 }
@@ -1279,8 +1333,7 @@ pub fn compute_refusal(container: &[u8]) -> Option<ComputeNotMade> {
 /// program.
 struct ComputeRead {
     program: Vec<u32>,
-    /// The threads of a group, all in x.
-    threads: usize,
+    group: GroupForm,
     launch: StageMap,
     table_slots: Vec<(u8, u16)>,
 }
@@ -1304,12 +1357,7 @@ impl ComputeRead {
                 "{threads:?} threads a group, more than {COMPUTE_GROUP_WAVES} waves"
             )));
         }
-        let [x, y, z] = threads;
-        if y != 1 || z != 1 {
-            return Err(undescribed(format!(
-                "{threads:?} threads a group, not one dimension in x"
-            )));
-        }
+        let group = shader.evidence.group_form(threads).map_err(undescribed)?;
         let launch = shader
             .evidence
             .compute_launch_sgprs()
@@ -1319,15 +1367,9 @@ impl ComputeRead {
             .evidence
             .table_slots()
             .map_err(|e| undescribed(format!("table slots: {e}")))?;
-        if usize::from(launch.user_sgprs) >= anaconda_wave::SGPRS {
-            return Err(undescribed(format!(
-                "the group's number in s{}, past the SGPRs",
-                launch.user_sgprs
-            )));
-        }
         Ok(ComputeRead {
             program: shader.program,
-            threads: x as usize,
+            group,
             launch,
             table_slots,
         })
@@ -1335,7 +1377,7 @@ impl ComputeRead {
 }
 
 /// The wide compute entry of `program`, a [`ComputeEntry::program`], for
-/// groups of `threads` threads ([`ComputeEntry::threads`]) stopping at
+/// groups of the form `group` ([`ComputeEntry::group`]) stopping at
 /// `step_limit` ([`ComputeEntry::step_limit`]): as
 /// [`compute_entry`]'s, given [`COMPUTE_REGIONS`](crate::COMPUTE_REGIONS)
 /// regions ([`crate::lower_compute_wide`], docs/shader-draw-form.md
@@ -1345,11 +1387,11 @@ impl ComputeRead {
 /// [`compute_entry`].
 pub fn compute_entry_wide(
     program: &[u32],
-    threads: usize,
+    group: GroupForm,
     step_limit: u32,
 ) -> Result<String, String> {
     crate::lower_compute_wide(program, step_limit)
-        .compute_waves(threads)
+        .compute_waves(group)
         .map_err(|e| format!("not made: {e}"))
 }
 

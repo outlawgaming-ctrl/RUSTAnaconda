@@ -35,7 +35,7 @@
 //! fresh ([`Unresolved::ComputeIndirectGpuWritten`], or
 //! [`Unresolved::ComputeIndirectStale`] after a refused writer) or past
 //! [`super::DISPATCH_GROUPS_MAX`] ([`Unresolved::ComputeIndirectRange`]),
-//! and with groups in y or z
+//! and with more groups in all than 32 bits count
 //! ([`Unresolved::ComputeGroups`]); the host refuses it for its launch
 //! SGPRs ([`super::resolve::dispatch_sgprs`]), and a host that makes no
 //! compute work as [`Unresolved::Compute`]. Each refused
@@ -267,10 +267,9 @@ pub enum Unresolved {
     /// [`super::DISPATCH_GROUPS_MAX`] in x, y or z: D3D12 takes no such
     /// dispatch, so the bytes are most likely not a count.
     ComputeIndirectRange,
-    /// A direct dispatch of groups in y or z: the host launch gives a wave
-    /// one group number (`anaconda_wave::compute::launch`), and where a
-    /// console wave finds its y and z is not seen yet (compute replay plan
-    /// C4).
+    /// A dispatch of more groups in all, x times y times z, than 32 bits
+    /// count: a pass numbers them by their place in the dispatch
+    /// ([`groups_in_all`], docs/shader-draw-form.md §12.4 step 82).
     ComputeGroups,
     /// A dispatch whose program's launch rows name a table slot that holds
     /// no view the host made when the queue read it at the execute: a view
@@ -2212,11 +2211,17 @@ fn compute_program(bound: &Bound) -> Result<usize, Unresolved> {
     }
 }
 
+/// The groups of a dispatch of `groups` in x, y and z in all, or none past
+/// 32 bits.
+pub fn groups_in_all([x, y, z]: [u32; 3]) -> Option<u32> {
+    x.checked_mul(y)?.checked_mul(z)
+}
+
 /// The dispatch of `groups` of compute `program` with the state `bound`
 /// holds in `recording` (compute replay plan C3), or the first reason it
-/// cannot be decoded: groups in y or z ([`Unresolved::ComputeGroups`]),
+/// cannot be decoded: too many groups in all ([`Unresolved::ComputeGroups`]),
 /// then a root constants span the recording does not hold whole
-/// ([`Unresolved::Payload`]). The x groups are handed on as given: slot 14
+/// ([`Unresolved::Payload`]). The groups are handed on as given: slot 14
 /// recorded only counts D3D12 takes, and an indirect count past them is
 /// refused when read.
 fn decode_dispatch<'a>(
@@ -2225,9 +2230,7 @@ fn decode_dispatch<'a>(
     program: usize,
     groups: [u32; 3],
 ) -> Result<ComputeDispatch<'a>, Unresolved> {
-    if groups[1] != 1 || groups[2] != 1 {
-        return Err(Unresolved::ComputeGroups);
-    }
+    groups_in_all(groups).ok_or(Unresolved::ComputeGroups)?;
     let constants = root_constants(recording, &bound.compute_constants)?;
     Ok(ComputeDispatch {
         program,
@@ -4761,12 +4764,22 @@ mod tests {
                 Command::ComputeRootConstants { index: 1, values },
             ]
         };
-        // Groups in y or z, before the constants.
-        for (y, z) in [(2, 1), (1, 2), (0, 1), (1, 0)] {
-            let dispatch = Command::Dispatch { x: 1, y, z };
-            let why = refused(&outside, dispatch, none());
-            assert_eq!(why, (Unresolved::ComputeGroups, 0), "y {y}, z {z}");
-        }
+        // More groups in all than 32 bits count, before the constants.
+        let max = DISPATCH_GROUPS_MAX;
+        let dispatch = Command::Dispatch {
+            x: max,
+            y: max,
+            z: 2,
+        };
+        let why = refused(&outside, dispatch, none());
+        assert_eq!(why, (Unresolved::ComputeGroups, 0));
+        let dispatch = Command::Dispatch {
+            x: max,
+            y: max,
+            z: 1,
+        };
+        let why = refused(&outside, dispatch, none());
+        assert_eq!(why, (Unresolved::Payload, 0), "groups in y and z are not");
         assert_eq!(refused(&outside, direct, none()), (Unresolved::Payload, 0));
         // Then the host's: each launch SGPR run in SGPR order, filled from
         // the root argument its map names.
@@ -7184,8 +7197,10 @@ mod tests {
         let (range, _) = of([past, 1, 1], waves());
         let why = Unresolved::ComputeIndirectRange;
         assert_eq!(range.dispatches_refused.of(why), 1);
-        let (groups, _) = of([2, 2, 1], waves());
+        let (groups, _) = of([DISPATCH_GROUPS_MAX; 3], waves());
         assert_eq!(groups.dispatches_refused.of(Unresolved::ComputeGroups), 1);
+        let (groups, _) = of([2, 2, 3], waves());
+        assert_eq!(groups.dispatches_made, 1);
         // The program's form first: no read for an undescribed program.
         let (undescribed, reads) = of([2, 1, 1], compute_of(2, ComputeForm::Undescribed));
         let why = Unresolved::ComputeUndescribed;

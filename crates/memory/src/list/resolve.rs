@@ -1567,7 +1567,8 @@ pub fn mesh_passes(groups: u32) -> impl Iterator<Item = (u32, u32)> {
 // that makes dispatches (rule 19).
 pub const COMPUTE_GROUPS_PER_PASS: u32 = MESH_GROUPS_PER_PASS * GROUP_WAVES as u32;
 
-/// The host passes of a compute dispatch of `groups` groups in x, as
+/// The host passes of a compute dispatch of `groups` groups in all, the
+/// ones of x, y and z counted x fastest, then y, then z, as
 /// [`mesh_passes`] gives a mesh draw's, at most
 /// [`COMPUTE_GROUPS_PER_PASS`] each. Groups of one dispatch run in no
 /// order on the console, so the passes need nothing between them but the
@@ -1746,7 +1747,7 @@ pub enum PieceWork {
     Draw { vertices: u32, instances: u32 },
     /// A mesh draw of `groups` groups, run in `passes` host passes.
     Mesh { groups: u32, passes: usize },
-    /// A compute dispatch of `groups` groups in x, run in `passes` host
+    /// A compute dispatch of `groups` groups in all, run in `passes` host
     /// passes.
     Dispatch { groups: u32, passes: usize },
 }
