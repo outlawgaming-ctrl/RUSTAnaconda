@@ -234,7 +234,7 @@ Main includes PR 250 (triangle strips, merged at hand-off). Built but not on mai
    - depth bounds (slot 70; its floats arrive in xmm1/xmm2, which the trampoline does not capture)
    - conservative raster
    - depth format 118
-   - rect cull 3
+   - rect cull 3 (done: step 68 draws it with no culling, counted)
    - image_load of a 2D unorm image (description 19574, dword 60)
 7. **Unserved device methods** 57, 70, 18, 67 and 19, by call count. The run thread reads their call sites.
 8. **Later** (the owner said "not now"):

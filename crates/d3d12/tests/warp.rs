@@ -678,6 +678,7 @@ fn pipeline(description: usize) -> Command {
         plan_changed: None,
         mesh: false,
         depth_unnamed: false,
+        rectangle_cull_ignored: false,
     })
 }
 

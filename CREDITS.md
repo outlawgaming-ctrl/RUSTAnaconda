@@ -258,6 +258,29 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   along y) from `ac_build_ddxy` in `src/amd/llvm/ac_llvm_build.c`. No Mesa
   code or file is copied into this repository.
 
+## AMD rectangle facing sources (reference only)
+
+- Files and document, read on 2027-01-01:
+  - Mesa's r600 driver, `src/gallium/drivers/r600/r600_state_common.c` on
+    `main` of https://gitlab.freedesktop.org/mesa/mesa, read through the
+    mirror https://github.com/chaotic-cx/mesa-mirror (SHA-256
+    `f85cf694665c2d297a6e9ca18fee2050e30b12f310bd7d0235ed2bf2cef19b87`).
+    Licence: MIT (Red Hat Inc. and Jerome Glisse).
+  - AMD's LLPC, `lgc/lowering/CollectResourceUsage.cpp` on `dev` of
+    https://github.com/GPUOpen-Drivers/llpc (SHA-256
+    `9b59d209ecab22b1221cc41dc05559a42c4e223bc5ab50aff38a18a87f59a4c4`).
+    Licence: MIT (Advanced Micro Devices, Inc.).
+  - "Radeon Sea Islands 3D/Compute Register Reference Guide", revision 1.0,
+    19 September 2012, https://www.x.org/docs/AMD/old/CIK_3D_registers_v2.pdf
+    (SHA-256
+    `3322089c5d6b5f211a15bdad30b72f18d48ad48e05207241cc9d398bd20a59d3`).
+    By Advanced Micro Devices, Inc.; a public document, not a licensed
+    source.
+- Use: how AMD GPUs treat a rectangle list's facing, for the rule in
+  `crates/pipeline/src/carried.rs` (docs/shader-draw-form.md §12.4 step
+  68). Only behaviour was read; no text or code is copied into this
+  repository beyond the words that step quotes.
+
 ## Direct3D 11.3 functional specification (reference only)
 
 - Document: `d3d/archive/D3D11_3_FunctionalSpec.htm` as

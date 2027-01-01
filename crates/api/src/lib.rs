@@ -46,6 +46,7 @@ pub use shaders::{
     compute_entries_bytes, compute_entries_left, draw_text_counts, shed_compute_entries,
     ComputeEntriesLeft, Described,
 };
+pub use title_time::{title_times, TitleTimes};
 
 mod audio;
 mod bvh;
@@ -75,6 +76,7 @@ mod startup;
 mod storage;
 #[cfg(windows)]
 mod threads;
+mod title_time;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod user;
 mod video;

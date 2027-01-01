@@ -30,6 +30,7 @@
 //! its code's address, which its binds record and replay's dispatch log
 //! names (§12.4 step 7).
 
+use crate::title_time::{timed, Work};
 use anaconda_measure::Hatch;
 use anaconda_memory::list as recorded;
 use anaconda_memory::list::resolve::{FetchFacts, FetchInput};
@@ -43,9 +44,10 @@ use anaconda_pipeline::launch::{
     combined, Launch, LaunchRefusal, SlotMask, SlotsNamed, WriteSlots,
 };
 use anaconda_pipeline::{
-    carried, depth_unnamed, dual_source, host_topology, input_layout_bytes, parse, Blob, Carried,
-    InputElement, Stage, Subobject, APPEND_ALIGNED, INPUT_ELEMENT_BYTES, MAX_RENDER_TARGETS,
-    MOST_SEMANTIC_BYTES, TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE,
+    carried, depth_unnamed, dual_source, host_topology, input_layout_bytes, parse,
+    rectangle_cull_ignored, Blob, Carried, InputElement, Rasterizer, Stage, Subobject,
+    APPEND_ALIGNED, INPUT_ELEMENT_BYTES, MAX_RENDER_TARGETS, MOST_SEMANTIC_BYTES,
+    TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE,
 };
 use anaconda_shader::container::{
     compute_entry, compute_launch_line, compute_line, compute_rows_line, compute_writes, draw_line,
@@ -602,7 +604,11 @@ fn of_read(
 ) -> (String, Vec<String>) {
     let (outcome, first) = code.map_or(
         ("no readable code".to_string(), Vec::new()),
-        |(code, hash)| first_seen_unlocked(&REPORTS, hash, |_| report(code, surveyed())),
+        |(code, hash)| {
+            first_seen_unlocked(&REPORTS, hash, |_| {
+                timed(Work::ShaderReport, || report(code, surveyed()))
+            })
+        },
     );
     let first = first.into_iter();
     (
@@ -696,6 +702,12 @@ pub(crate) fn of_stream(
         // With no pixel shader only a depth target is drawn to.
         Some(vertex) if pixel.is_some() || state.depth != 0 => {
             let (line, described) = of_draw(vertex, pixel, layout.as_ref(), &state, mesh);
+            // Of a carried state only: a refused one draws nothing.
+            let ignored = rectangle_cull_ignored(&pipeline).filter(|_| state.carried.is_ok());
+            let line = match &ignored {
+                Some(asked) => format!("{line}; {}", cull_ignored_said(asked)),
+                None => line,
+            };
             lines.push(if mesh {
                 format!("{MESH_PREFIX}{line}")
             } else {
@@ -709,6 +721,7 @@ pub(crate) fn of_stream(
                 plan_changed,
                 mesh,
                 depth_unnamed: depth_unnamed(&pipeline),
+                rectangle_cull_ignored: ignored.is_some(),
             });
             if mesh && bound.is_none() {
                 gap = Some(MeshGap::EntriesRefused);
@@ -1223,6 +1236,16 @@ fn carried_said(carried: &Carried) -> String {
     )
 }
 
+/// What the draw line of a rectangle pipeline ends with when its stream
+/// asks for the culling of `asked`: the title's own values, in D3D12's
+/// numbers, as [`carried_said`] says what the host draws with.
+fn cull_ignored_said(asked: &Rasterizer) -> String {
+    format!(
+        "rectangle list drawn with no culling, asked for cull {}, front counter-clockwise {}",
+        asked.cull_mode, asked.front_counter_clockwise
+    )
+}
+
 /// The host pipeline of `entries` and the `geometry` entry drawing with
 /// `state`, whose blend, rasteriser and depth-stencil state the host
 /// carries as `carried`, and whose vertex entry's plan reads `fetch`.
@@ -1444,14 +1467,16 @@ fn entries_of(
         fn code((_, bytes, hash): &(Blob, Vec<u8>, CodeHash)) -> ReadCode<'_> {
             ReadCode { bytes, hash: *hash }
         }
-        let (made, lowered) = lowered_entries(
-            code(&vertex),
-            pixel.as_ref().map(code),
-            &formats,
-            integer,
-            layout,
-            mesh,
-        );
+        let (made, lowered) = timed(Work::DrawEntries, || {
+            lowered_entries(
+                code(&vertex),
+                pixel.as_ref().map(code),
+                &formats,
+                integer,
+                layout,
+                mesh,
+            )
+        });
         lowerings = Some(lowered);
         made
     });
@@ -2034,7 +2059,7 @@ static COMPUTE_TALLY: Mutex<ComputeTally> = Mutex::new(ComputeTally::new());
 /// assumed size (§12.4 step 35).
 fn compute_form(program: usize, code: &[u8]) -> (ComputeForm, Vec<String>) {
     first_seen_unlocked(&COMPUTE_FORMS, program, |&program| {
-        let entry = compute_entry(code, step_limits());
+        let entry = timed(Work::ComputeEntry, || compute_entry(code, step_limits()));
         let line = format!("compute program {program}: {}", compute_line(&entry));
         // Read before the entry moves into the host's keeping.
         let depth_assumed = entry.as_ref().is_ok_and(|entry| entry.depth_assumed);
@@ -2062,7 +2087,9 @@ fn compute_form(program: usize, code: &[u8]) -> (ComputeForm, Vec<String>) {
         // Stores are named through every slot a mask has a bit for: the
         // queue reads as many as the rows name, and a bit past those read
         // is unknown (§12.4 step 41).
-        let code_writes = compute_writes(code, SlotMask::BYTES);
+        let code_writes = timed(Work::ComputeWrites, || {
+            compute_writes(code, SlotMask::BYTES)
+        });
         let mut lines = Vec::new();
         lines.extend(
             slots_past_read(&code_writes.slots_named)
@@ -2701,6 +2728,23 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn what_a_create_call_lowers_is_timed_under_its_own_name() {
+        use crate::title_time::timed_here;
+        // Code no other test reads, so each is lowered here.
+        let (draw, compute) = (*b"timed draw code.", *b"timed compute...");
+        timed_here();
+        let stream = graphics_stream(&draw, FLOAT4, 0);
+        of_stream(stream.as_ptr() as u64, stream.len() as u64);
+        // Both stages name the same code, reported once.
+        assert_eq!(timed_here(), [Work::ShaderReport, Work::DrawEntries]);
+        of_compute(&compute_description(&compute));
+        assert_eq!(
+            timed_here(),
+            [Work::ComputeEntry, Work::ComputeWrites, Work::ShaderReport]
+        );
+    }
+
     /// The console's primitive shader record, as `anaconda-pipeline`
     /// numbers it.
     const PRIMITIVE_SHADER: u32 = 0x18;
@@ -3111,18 +3155,63 @@ pub(crate) mod tests {
         assert_eq!(pipeline.image, Some(site));
     }
 
+    /// [`described_stream`] of the depth format `depth` under a rectangle
+    /// list, asking for cull mode `cull`.
+    fn rectangle_stream(cull: u32, depth: u32) -> Vec<u8> {
+        // The state records with the rectangle list's topology record in
+        // place of the triangle's, their last.
+        let triangle = record(PRIMITIVE_TOPOLOGY, &[TOPOLOGY_TRIANGLE]);
+        let mut state = state_records(cull);
+        state.truncate(state.len() - triangle.len());
+        state.extend(record(PRIMITIVE_TOPOLOGY, &[TOPOLOGY_RECTANGLE]));
+        let mut stream = described_stream(depth);
+        stream.extend(state);
+        stream
+    }
+
+    #[test]
+    fn a_rectangle_list_that_asks_for_culling_is_drawn_with_none_and_says_so() {
+        // D3D12's cull mode back.
+        const CULL_BACK: u32 = 3;
+        // A DXGI format that is no depth format, which refuses the state.
+        const NO_DEPTH: u32 = 1;
+        let [unculled, culled, refused] = [(CULL_NONE, 0), (CULL_BACK, 0), (CULL_BACK, NO_DEPTH)]
+            .map(|(cull, depth)| {
+                let stream = rectangle_stream(cull, depth);
+                let (lines, bound, _) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
+                let bound = bound.unwrap_or_else(|| panic!("{lines:?}"));
+                (lines.last().unwrap().clone(), bound)
+            });
+        assert!(culled.1.state_carried && culled.1.rectangle_cull_ignored);
+        assert!(
+            culled.0.contains(", cull 1, ")
+                && culled.0.ends_with(
+                    "; rectangle list drawn with no culling, \
+                     asked for cull 3, front counter-clockwise false"
+                ),
+            "{}",
+            culled.0
+        );
+        let counter_clockwise = Rasterizer {
+            cull_mode: CULL_BACK,
+            front_counter_clockwise: true,
+            ..anaconda_pipeline::OPAQUE.rasterizer
+        };
+        assert!(cull_ignored_said(&counter_clockwise).ends_with("front counter-clockwise true"));
+        assert!(!unculled.1.rectangle_cull_ignored);
+        assert!(!unculled.0.contains("asked for cull"), "{}", unculled.0);
+        // A refused state draws nothing, so nothing is left out of it.
+        assert!(!refused.1.state_carried && !refused.1.rectangle_cull_ignored);
+        assert!(!refused.0.contains("asked for cull"), "{}", refused.0);
+        // Both draw the same, so one description and host pipeline serves.
+        assert_eq!(culled.1.description, unculled.1.description);
+    }
+
     #[test]
     fn a_rectangle_list_is_drawn_with_a_geometry_entry_as_triangles() {
         // D3D12's cull mode none.
         const NONE: u32 = 1;
-        // The state records with the rectangle list's topology record in
-        // place of the triangle's, their last.
-        let triangle = record(PRIMITIVE_TOPOLOGY, &[TOPOLOGY_TRIANGLE]);
-        let mut state = state_records(NONE);
-        state.truncate(state.len() - triangle.len());
-        state.extend(record(PRIMITIVE_TOPOLOGY, &[TOPOLOGY_RECTANGLE]));
-        let mut stream = described_stream(0);
-        stream.extend(state);
+        let stream = rectangle_stream(NONE, 0);
         let (lines, rectangles, _) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
         let rectangles = rectangles.unwrap_or_else(|| panic!("{lines:?}"));
         assert!(rectangles.state_carried);

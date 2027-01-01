@@ -36,8 +36,8 @@ pub struct Ended {
     /// ([`counters_text`]).
     pub counters: String,
     /// The memory held at the end, as one `[measure] memory` line
-    /// ([`memory_line`]) and the `[measure] sections` line after it
-    /// ([`memory_text`]).
+    /// ([`memory_line`]) and the `[measure] sections` and `[measure] title
+    /// calls` lines after it ([`memory_text`]).
     pub memory: String,
 }
 
@@ -614,11 +614,12 @@ fn stopped(
 
 /// The `[measure] memory` line at `frame` (`None` at the end of a run),
 /// then the `[measure] sections` line of what the run did with each 2 MiB
-/// section of GPU-visible memory (step 67.1): both read running totals
-/// only. While `ANACONDA_POOL_TOUCH_CENSUS` is on, the `[measure] pool
-/// touch` line follows at a frame's line (step 67.9), sampled after the
-/// memory line is read, so its trim lowers the next line's resident
-/// figures, not this one's.
+/// section of GPU-visible memory (step 67.1), then the `[measure] title
+/// calls` line of the host's time inside the title's own calls (step 69):
+/// all read running totals only. While `ANACONDA_POOL_TOUCH_CENSUS` is on,
+/// the `[measure] pool touch` line follows at a frame's line (step 67.9),
+/// sampled after the memory line is read, so its trim lowers the next
+/// line's resident figures, not this one's.
 fn memory_text(
     frame: Option<u64>,
     host: Option<HostCounters>,
@@ -669,7 +670,8 @@ fn memory_text(
             })
         })
         .map_or(String::new(), |line| format!("\n{line}"));
-    format!("{memory}\n{sections}{twins}{homes}{pool}{pool_ram}{touch}")
+    let calls = anaconda_api::title_times();
+    format!("{memory}\n{sections}{twins}{homes}{pool}{pool_ram}\n[measure] {calls}{touch}")
 }
 
 /// The end of the sections line on what the pool's trim left of RAM
@@ -1042,10 +1044,10 @@ mod tests {
     }
 
     #[test]
-    fn the_sections_line_follows_the_memory_line() {
+    fn the_sections_and_title_calls_lines_follow_the_memory_line() {
         let text = memory_text(Some(600), None, None);
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 2, "{text}");
+        assert_eq!(lines.len(), 3, "{text}");
         assert!(
             lines[0].starts_with("[measure] memory: frame 600, "),
             "{text}"
@@ -1053,6 +1055,10 @@ mod tests {
         assert!(
             lines[1]
                 .starts_with("[measure] sections (CPU access seen at Map/Unmap only): frame 600, "),
+            "{text}"
+        );
+        assert!(
+            lines[2].starts_with("[measure] title calls: graphics creates "),
             "{text}"
         );
     }

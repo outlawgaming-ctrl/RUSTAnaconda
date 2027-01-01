@@ -678,6 +678,10 @@ pub struct Executed {
     /// Made draws whose pixel entry interpolates
     /// (`Hatch::InterpolationAssumed`, docs/shader-draw-form.md §11.6).
     pub draws_interpolation_assumed: u64,
+    /// Made draws of a rectangle pipeline whose stream asks for culling
+    /// the host leaves out (`Hatch::RectangleCullAssumed`,
+    /// [`super::Pipeline::rectangle_cull_ignored`]).
+    pub draws_rectangle_cull_assumed: u64,
     /// Made draws whose targets' earlier contents the host does not carry
     /// and the draw may not overwrite (`Hatch::PlaceholderTexture`,
     /// first-draw PR K item 5).
@@ -867,6 +871,13 @@ impl Executed {
         )
     }
 
+    /// Counts one draw call under `pipeline` the host `made`, or why not.
+    fn count_call(&mut self, pipeline: Option<super::Pipeline>, made: Result<Made, Unresolved>) {
+        let assumed = made.is_ok() && pipeline.is_some_and(|p| p.rectangle_cull_ignored);
+        self.draws_rectangle_cull_assumed += u64::from(assumed);
+        self.count_draw(made);
+    }
+
     /// Counts one draw the host `made`, or why not.
     fn count_draw(&mut self, made: Result<Made, Unresolved>) {
         match made {
@@ -935,6 +946,7 @@ impl Executed {
         self.draws_approximate = 0;
         self.draws_fetch_assumed = 0;
         self.draws_interpolation_assumed = 0;
+        self.draws_rectangle_cull_assumed = 0;
         self.draws_placeholder = 0;
         self.draws_mesh_launch_assumed = 0;
         self.draws_mesh_indirect_assumed = 0;
@@ -1984,7 +1996,7 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                     let made = decode_draw(recording, &bound, numbers)
                         .and_then(|d| draw_in_step(stale, d))
                         .and_then(|d| host.draw(&d));
-                    executed.count_draw(made);
+                    executed.count_call(bound.pipeline, made);
                 }
                 Command::DrawIndexed {
                     indices,
@@ -1997,7 +2009,7 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                     let made = decode_indexed(recording, &bound, numbers, base_vertex)
                         .and_then(|d| draw_in_step(stale, d))
                         .and_then(|d| host.draw(&d));
-                    executed.count_draw(made);
+                    executed.count_call(bound.pipeline, made);
                 }
                 Command::ClearRenderTarget {
                     handle,
@@ -3093,6 +3105,7 @@ mod tests {
             plan_changed: None,
             mesh: false,
             depth_unnamed: false,
+            rectangle_cull_ignored: false,
         })
     }
 
@@ -4147,6 +4160,44 @@ mod tests {
     }
 
     #[test]
+    fn a_made_draw_whose_rectangle_culling_is_left_out_is_counted() {
+        let rectangle = |rectangle_cull_ignored| {
+            let Command::Pipeline(pipeline) = typed_pipeline(DESCRIPTION, TOPOLOGY_RECTANGLE)
+            else {
+                unreachable!("a pipeline bind")
+            };
+            Command::Pipeline(Pipeline {
+                rectangle_cull_ignored,
+                ..pipeline
+            })
+        };
+        let rectangles = Command::Topology(Topology::RectangleList);
+        let counted = |ignored| {
+            let r = drawn(|_| vec![rectangle(ignored), rectangles]);
+            let executed = replay(&[&r], &mut Fake::default());
+            (executed.draws_made, executed.draws_rectangle_cull_assumed)
+        };
+        assert_eq!(counted(true), (1, 1));
+        assert_eq!(counted(false), (1, 0));
+        // Indexed, the same.
+        let buffer = Command::IndexBuffer(Some(index_buffer(28)));
+        let r = drawn_indexed(vec![rectangle(true), rectangles, buffer], indexed(0, 0));
+        let executed = replay(&[&r], &mut Fake::default());
+        assert_eq!(executed.draws_rectangle_cull_assumed, 1);
+        // A refused draw assumes nothing.
+        let r = drawn(|_| vec![rectangle(true), rectangles]);
+        let mut host = Fake {
+            draw_answers: vec![Err(Unresolved::Host)],
+            ..Fake::default()
+        };
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(
+            (executed.draws_made, executed.draws_rectangle_cull_assumed),
+            (0, 0)
+        );
+    }
+
+    #[test]
     fn the_topology_refusals_come_in_their_order() {
         let view = Command::GraphicsRootView {
             index: 0,
@@ -5064,6 +5115,7 @@ mod tests {
             plan_changed: None,
             mesh: true,
             depth_unnamed: false,
+            rectangle_cull_ignored: false,
         })
     }
 
@@ -5151,6 +5203,7 @@ mod tests {
                 plan_changed: None,
                 mesh: true,
                 depth_unnamed: false,
+                rectangle_cull_ignored: false,
             });
             assert_eq!(
                 refused(vec![uncarried, mesh(4, y, z)]),
@@ -5165,6 +5218,7 @@ mod tests {
             plan_changed: None,
             mesh: true,
             depth_unnamed: false,
+            rectangle_cull_ignored: false,
         });
         assert_eq!(refused(vec![uncarried, mesh(4, 1, 1)]), Unresolved::State);
         // A pipeline whose topology type is not the triangle, over a root
@@ -7663,6 +7717,7 @@ mod tests {
             draws_approximate: 3,
             draws_fetch_assumed: 1,
             draws_interpolation_assumed: 1,
+            draws_rectangle_cull_assumed: 1,
             draws_placeholder: 2,
             stops_reached: 4,
             step_limits_hit: 2,
@@ -7685,6 +7740,7 @@ mod tests {
                 failed.draws_approximate,
                 failed.draws_fetch_assumed,
                 failed.draws_interpolation_assumed,
+                failed.draws_rectangle_cull_assumed,
                 failed.draws_placeholder,
                 failed.stops_reached,
                 failed.step_limits_hit,
@@ -7694,7 +7750,7 @@ mod tests {
                 failed.heap_records_not_given,
                 failed.regions_learned_from_stop
             ),
-            (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+            (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
             "nothing counted for work not shown to have run"
         );
         assert_eq!(failed.draws_refused.of(Unresolved::Host), 3);

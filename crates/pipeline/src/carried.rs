@@ -65,6 +65,7 @@ const WRITE_ALL: u8 = 0xf;
 const FILL_WIREFRAME: u32 = 2;
 const FILL_SOLID: u32 = 3;
 const CULL_NONE: u32 = 1;
+const CULL_FRONT: u32 = 2;
 const CULL_BACK: u32 = 3;
 /// D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF.
 const CONSERVATIVE_OFF: u32 = 0;
@@ -242,16 +243,53 @@ pub fn carried(pipeline: &Pipeline<'_>) -> Result<Carried, String> {
     // D3D12 takes no topology record as an undefined topology, which no
     // graphics pipeline draws with.
     let topology = topology.ok_or("no topology record")?;
-    // How the console culls a rectangle and which way it faces is not
-    // established (design/rect-list.md §2 item 5), so only a rectangle
-    // drawn whatever its facing is carried. Conservative rasterisation is
-    // refused for every topology by `carried_rasterizer`.
-    let cull_mode = carried.rasterizer.cull_mode;
-    if topology == TOPOLOGY_RECTANGLE && cull_mode != CULL_NONE {
-        return Err(format!("rectangle with cull mode {cull_mode}"));
-    }
     carried.depth_stencil = with_depth_format(&carried.depth_stencil, depth_format)?;
+    if topology == TOPOLOGY_RECTANGLE {
+        carried = carried_rectangle(carried)?;
+    }
     Ok(carried)
+}
+
+/// `state` for a rectangle list, which the host draws as triangles that
+/// have a facing of their own. Under cull mode back a rectangle is taken
+/// never to be a back face ([`rectangle_cull_ignored`]): it is not culled,
+/// and both host faces do the front stencil operations. What else of this
+/// state turns on the facing is refused: cull mode front, which some
+/// hardware does apply to rectangles, and with no culling, stencil
+/// operations that differ by face.
+fn carried_rectangle(mut state: Carried) -> Result<Carried, String> {
+    let depth_stencil = &mut state.depth_stencil;
+    match state.rasterizer.cull_mode {
+        CULL_FRONT => return Err(format!("rectangle with cull mode {CULL_FRONT}")),
+        CULL_BACK => {
+            state.rasterizer.cull_mode = CULL_NONE;
+            depth_stencil.back = depth_stencil.front;
+        }
+        _ if depth_stencil.stencil && depth_stencil.front != depth_stencil.back => {
+            return Err("rectangle with stencil operations that differ by face".into());
+        }
+        _ => {}
+    }
+    Ok(state)
+}
+
+/// The rasteriser record of a rectangle-list `pipeline` that asks to cull
+/// back faces, which [`carried`] leaves out: a rectangle list is taken not
+/// to be culled by facing (docs/shader-draw-form.md §3, "Rectangle lists").
+/// That is inferred from public drivers, not seen on the console, so its
+/// made draws are counted (`Hatch::RectangleCullAssumed`). `None` for
+/// every other pipeline.
+pub fn rectangle_cull_ignored(pipeline: &Pipeline<'_>) -> Option<Rasterizer> {
+    let mut rectangles = false;
+    let mut culling = None;
+    for subobject in &pipeline.subobjects {
+        match subobject {
+            Subobject::PrimitiveTopology(t) => rectangles = *t == TOPOLOGY_RECTANGLE,
+            Subobject::Rasterizer(r) => culling = (r.cull_mode == CULL_BACK).then_some(*r),
+            _ => {}
+        }
+    }
+    culling.filter(|_| rectangles)
 }
 
 /// Whether `pipeline` tests depth or stencil but names no depth format:
@@ -484,7 +522,6 @@ mod tests {
     const BLEND_INV_SRC_ALPHA: u32 = 6;
     const STENCIL_REPLACE: u32 = 3;
     const COMPARISON_LESS_EQUAL: u32 = 4;
-    const CULL_FRONT: u32 = 2;
 
     const CODE: Option<Blob> = Some(Blob {
         address: 0x1000,
@@ -932,31 +969,97 @@ mod tests {
     }
 
     #[test]
-    fn a_rectangle_list_is_carried_only_with_no_culling() {
-        let unculled = Rasterizer {
-            cull_mode: CULL_NONE,
-            ..rasterizer()
-        };
-        let state = carried(&rectangles(unculled)).unwrap();
-        assert_eq!(state.rasterizer, unculled);
-        // The test pipeline culls back faces.
-        assert_eq!(
-            carried(&rectangles(rasterizer())),
-            Err(format!("rectangle with cull mode {CULL_BACK}"))
-        );
-        let front = Rasterizer {
-            cull_mode: CULL_FRONT,
-            ..rasterizer()
-        };
-        assert_eq!(
-            carried(&rectangles(front)),
-            Err(format!("rectangle with cull mode {CULL_FRONT}"))
-        );
+    fn a_rectangle_list_is_never_culled_by_its_back_face() {
+        for front_counter_clockwise in [false, true] {
+            for cull_mode in [CULL_NONE, CULL_BACK] {
+                let asked = Rasterizer {
+                    cull_mode,
+                    front_counter_clockwise,
+                    ..rasterizer()
+                };
+                let state = carried(&rectangles(asked)).unwrap();
+                let unculled = Rasterizer {
+                    cull_mode: CULL_NONE,
+                    ..asked
+                };
+                assert_eq!(state.rasterizer, unculled);
+            }
+        }
+        // Cull mode front, and a value that is no cull mode, are refused.
+        for (cull_mode, refusal) in [
+            (CULL_FRONT, "rectangle with cull mode 2"),
+            (0, "cull mode 0"),
+        ] {
+            let refused = Rasterizer {
+                cull_mode,
+                ..rasterizer()
+            };
+            assert_eq!(carried(&rectangles(refused)), Err(refusal.to_string()));
+        }
         let conservative = Rasterizer {
             conservative: CONSERVATIVE_ON,
-            ..unculled
+            ..rasterizer()
         };
         assert!(carried(&rectangles(conservative)).is_ok());
+    }
+
+    #[test]
+    fn a_rectangle_list_s_stencil_is_its_front_face_s_or_the_same_on_both() {
+        let stencil = |stencil, pass| DepthStencil {
+            stencil,
+            back: StencilOps { pass, ..NO_STENCIL },
+            ..depth_stencil()
+        };
+        // The last record of a kind is the one carried.
+        let with = |mut pipeline: Pipeline<'static>, asked| {
+            pipeline.subobjects.push(Subobject::DepthStencil(asked));
+            carried(&pipeline).map(|state| state.depth_stencil)
+        };
+        let rectangle = |cull_mode| {
+            rectangles(Rasterizer {
+                cull_mode,
+                ..rasterizer()
+            })
+        };
+        // Front replaces, back keeps.
+        let differs = stencil(true, STENCIL_KEEP);
+        let same = stencil(true, STENCIL_REPLACE);
+        // Culling back faces, it is a front face: the host's two both do
+        // the front operations.
+        assert_eq!(with(rectangle(CULL_BACK), differs), Ok(same));
+        assert_eq!(with(rectangle(CULL_BACK), same), Ok(same));
+        // With no culling, which face it is matters when they differ.
+        assert_eq!(
+            with(rectangle(CULL_NONE), differs),
+            Err("rectangle with stencil operations that differ by face".to_string())
+        );
+        assert_eq!(with(rectangle(CULL_NONE), same), Ok(same));
+        assert!(with(rectangle(CULL_NONE), stencil(false, STENCIL_KEEP)).is_ok());
+        // With no depth format named, nothing tests stencil.
+        let mut unnamed = rectangle(CULL_NONE);
+        let named = Subobject::DepthStencilFormat(DEPTH_FORMATS[0]);
+        unnamed.subobjects.retain(|s| *s != named);
+        assert!(with(unnamed, differs).is_ok());
+        // A triangle list, which has a facing, is carried as it is.
+        assert_eq!(with(pipeline(Vec::new()), differs), Ok(differs));
+    }
+
+    #[test]
+    fn only_a_rectangle_list_that_asks_for_culling_has_it_ignored() {
+        let asking = |cull_mode| Rasterizer {
+            cull_mode,
+            front_counter_clockwise: true,
+            ..rasterizer()
+        };
+        let back = asking(CULL_BACK);
+        assert_eq!(rectangle_cull_ignored(&rectangles(back)), Some(back));
+        // Cull mode front is refused, so nothing is drawn without it.
+        for cull_mode in [CULL_NONE, CULL_FRONT] {
+            let asked = asking(cull_mode);
+            assert_eq!(rectangle_cull_ignored(&rectangles(asked)), None);
+        }
+        // The test pipeline draws triangles and culls back faces.
+        assert_eq!(rectangle_cull_ignored(&pipeline(Vec::new())), None);
     }
 
     /// A depth target written ALWAYS, all of it, with stencil off.

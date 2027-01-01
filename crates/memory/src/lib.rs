@@ -378,9 +378,10 @@ pub struct HostCounters {
     pub pool: Option<pool::PoolSeen>,
 }
 
-/// How long a stage of the shader compile work took in a run: how many
-/// times it ended, its total time and its longest, with any time in it
-/// now added, so a stage that never ends still shows
+/// How long a stage of the shader compile work, or the host's work in a
+/// call of the title's (step 69), took in a run: how many times it ended,
+/// its total time and its longest, with any time a compile stage is in now
+/// added, so one that never ends still shows
 /// (docs/shader-draw-form.md §12.4 step 39).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StageTime {

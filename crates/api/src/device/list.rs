@@ -1898,6 +1898,7 @@ mod tests {
                 plan_changed: None,
                 mesh: false,
                 depth_unnamed: false,
+                rectangle_cull_ignored: false,
             }),
             compute: false,
             program: None,
@@ -2003,6 +2004,7 @@ mod tests {
             plan_changed: None,
             mesh: true,
             depth_unnamed: false,
+            rectangle_cull_ignored: false,
         };
         let described = Pipeline {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
@@ -2058,6 +2060,7 @@ mod tests {
             plan_changed: None,
             mesh: false,
             depth_unnamed: false,
+            rectangle_cull_ignored: false,
         };
         let [graphics, undescribed] = [Some(described), None].map(|description| Pipeline {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
@@ -2101,6 +2104,7 @@ mod tests {
             plan_changed: None,
             mesh: false,
             depth_unnamed: false,
+            rectangle_cull_ignored: false,
         };
         [None, Some(described)].map(|description| Pipeline {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
