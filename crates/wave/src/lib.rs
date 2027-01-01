@@ -75,8 +75,8 @@
 //! `image_gather4_l` or `_l_o` in a wave given its assumed result
 //! ([`image`]), and SDWA but on the opcodes [`sdwa`] names are refused for
 //! now. A compute group's waves share an LDS and wait for each other at
-//! `s_barrier` ([`group`]); its dword reads, writes and atomics run there
-//! ([`lds`]).
+//! `s_barrier` ([`group`]); its dword and 16-bit reads and writes and its
+//! dword atomics run there ([`lds`]).
 //!
 //! Each instruction reads all its sources before it writes anything, as one
 //! wave64 instruction does, so a half never sees the other half's results

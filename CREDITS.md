@@ -682,6 +682,13 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   section 6.6's table of opcodes (what `V_MOVRELS_B32` and `V_MOVRELD_B32`
   add M0 to) and sections 3.6.1 and 6.2.6 (what a VGPR number past those a
   wave is given reads and writes).
+- Use, for the opcodes of docs/shader-draw-form.md §12.4 step 117: sections
+  6.9 and 13.3.9 (what DPP does to source 0, and to a lane whose source is
+  outside its row), section 12.13's entries of `DS_READ_U16`,
+  `DS_READ_U16_D16_HI`, `DS_WRITE_B16` and `DS_WRITE_B16_D16_HI`, and section
+  12.12's of `V_ALIGNBYTE_B32` and `V_ADD_NC_U16`. It takes
+  `V_ALIGNBYTE_B32`'s count of bytes from five bits, more than the two dwords
+  it shifts hold.
 - Use, for an export to `null` (docs/shader-draw-form.md §12.4 step 106):
   sections 11.1, 11.2.1 and 12.17 (it sends no data, only it may enable no
   channel, EXEC at an export with VM is which pixels are valid, and the last
@@ -781,6 +788,11 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   "RDNA3" guide's `BUFFER_LOAD_D16_FORMAT_X` and `_XYZ` (the last high half is
   kept). Its LDS compare-store takes its data registers the other way round
   from this generation's, whose guide is followed.
+- Use, for docs/shader-draw-form.md §12.4 step 117, the "RDNA3" guide alone:
+  section 7.7.1's table of what a DPP16 lane with an EXEC bit of 0 at its
+  source does (with FI 0 and no bound control it writes nothing). Section
+  13.3.9 of this generation's guide says only that FI 0 reads such a source
+  as zero.
 
 ## AMD "Graphics Core Next Architecture, Generation 3" reference guide (reference only)
 

@@ -441,9 +441,10 @@ width the vendor's reference guide gives no mask for. The others have
 none. A shift count is its low 5 bits, in `v_lshl_add_u32` as in the
 shifts that were there, which the same guide states, so no count stops a
 wave. A byte made a float (`v_cvt_f32_ubyte0`..`3`) is exact whatever the
-float mode and is not counted as approximate; its clamp, omod and DPP forms
-stop every wave by name, as modifiers not applied, and so do the SDWA forms
-of `ubyte1` to `3`; `ubyte0` takes SDWA (§12.4 step 112).
+float mode and is not counted as approximate; its clamp and omod stop
+every wave by name, as modifiers not applied, and so do the SDWA forms of
+`ubyte1` to `3`; `ubyte0` takes SDWA (§12.4 step 112), and all four take DPP
+(step 117).
 `v_mul_hi_u32` and `s_mulk_i32` are exact. The first instruction batch
 (§12.4 step 5) adds 22 integer vector opcodes with no stop of their own:
 the minimum, maximum and their three-source forms, unsigned and signed;
@@ -10729,3 +10730,45 @@ compute, and drawn from what the waves exported.
      **To read from the next run:** no `v_movrel*` may be left in the
      `survey:` lines; what those programs stop at next; and the count of the
      stop `an index in M0 past the program's VGPRs`, which should stay 0.
+
+117. Built, three forms of instructions that stopped compute shaders, by
+     run 82's survey:
+
+     - **DPP on float arithmetic:** `v_add_f32` (1,000 times in 30 shaders),
+       `v_min_f32` (248 in 24), `v_max_f32` (164 in 14), `v_add_f16` (32 in
+       2), and every other float opcode that takes DPP, but the compares. It
+       is the move the integer opcodes already made: source 0 is read from
+       the lane DPP names, and a lane with none adds 0 or keeps its
+       destination, as the instruction says. A lane that is kept reads
+       nothing, so no value of its own stops it.
+     - **16-bit accesses of shared memory:** `ds_read_u16` (71 in 14),
+       `ds_write_b16` (25 in 9), and their forms of a register's high word
+       (4 in 2). Which words of a dword were written is now kept and not
+       which dwords, so a read of the word nothing wrote is refused, and two
+       lanes that write a word of one dword each do not count as an order
+       chosen. An odd address is refused by name.
+     - **Two small ones:** `v_alignbyte_b32` (9 in 5), whose count is always
+       a constant of 0 to 3 there, and `v_add_nc_u16` (1), which keeps the
+       high word of its destination as the 16-bit shifts do.
+
+     A pixel program with such a DPP opcode, a derivative taken in one
+     instruction, now runs as its whole quad (step 91).
+
+     Left out, and refused by name: a DPP16 source's neg or abs; DPP on a
+     float compare and on the moves of step 116; any other count of
+     `v_alignbyte_b32`, as the guide takes five bits of it and the two dwords
+     hold eight bytes; `ds_read_i16`, `ds_read_u16_d16` and the accesses of a
+     byte; `v_swap_b32`, `v_pk_lshlrev_b16` and `v_pk_lshrrev_b16` (one shader
+     each), `global_load_ushort` (2) and the doubles (5).
+
+     **Proof:** unit tests without the game: each opcode's words against an
+     assembler's, each form of DPP over the lanes with its rows, its bound
+     and its lanes that are kept, each word of a dword read and written from
+     each word of a register, the words nobody wrote, and the refusals. The
+     lowered program agrees with the interpreter on all of them.
+     @GPU117@
+
+     **To read from the next run:** none of these opcodes may be left in the
+     `survey:` lines but in the forms left out; what those programs stop at
+     next; and the count of the stop `a read of an LDS dword no wave wrote`,
+     which should stay 0.

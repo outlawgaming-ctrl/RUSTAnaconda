@@ -68,7 +68,7 @@ use anaconda_wave::launch::{
     refusal_unlaunched, refusal_with_helpers, runs_lanes, HELPER_FIRST, LANE_NOT_LAUNCHED,
     LOD_FROM_QUAD,
 };
-use anaconda_wave::lds::{self, Access, PLACE_REFUSALS};
+use anaconda_wave::lds::{self, Access, Word, BOTH_WORDS, PLACE_REFUSALS, WORD_BYTES};
 use anaconda_wave::memory::{
     GlobalLoad, LaneLoad, Number, ScalarBase, ScalarLoad, Typed, TypedFrom, ADD_TID, D16_VALUES,
     DESCRIPTOR, DWORD_BYTES, ELEMENT_STRADDLES, FORMAT, HALF_NAN, LOAD_POINTER, NOT_GIVEN,
@@ -792,7 +792,7 @@ impl<'a> Emitter<'a> {
             Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 => {
                 self.vector(at, inst, name)
             }
-            Encoding::Vop3p => self.mix(inst, name),
+            Encoding::Vop3p => self.mix(at, inst, name),
             Encoding::Ds => self.data_share(at, inst, name),
             Encoding::Exp => self.exported(inst),
             Encoding::Smem => self.scalar_load(inst, name),
@@ -2043,7 +2043,7 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
             _ => {
                 let (op, writes_exec) = lanewise(name)?;
                 match op {
-                    Lanewise::Half(_) => self.mix(inst, name),
+                    Lanewise::Half(_) => self.mix(at, inst, name),
                     Lanewise::WideCompare(_) => {
                         self.compare_wide(inst, compared(name)?, writes_exec)
                     }
@@ -2249,8 +2249,9 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
             Lanewise::Select => result("lane_bit(mask_in, lane) ? b : a"),
             Lanewise::Float(float) => {
                 let output = float::Output::of(inst);
-                let gather =
-                    self.float_gather(inst, base_name(inst.info.name), &float, output, &c, (0, 0));
+                let before = fetch.refusal.iter().count();
+                let called = base_name(inst.info.name);
+                let gather = self.float_gather(inst, called, &float, output, &c, (before, 0));
                 format!(
                     "{gather}if (why == 0u)\n{{\n{}}}\n",
                     result(&placed("value".to_string()))
@@ -2296,8 +2297,8 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
         }
         // A lane DPP16 disables has no mask bit to give; DPP8 disables none.
         let disabled = (fetch.guarded && writes_mask).then_some(MASK_BIT_OF_DISABLED_LANE);
-        // The interpreter refuses DPP on a checked opcode, so its refusal
-        // is the only one here.
+        // Only float arithmetic's may come beside DPP's own: the
+        // interpreter refuses DPP on the others that refuse a value.
         let unestablished = match op {
             Lanewise::Checked(_, refusal) => vec![refusal],
             Lanewise::Float(float) => float.stops(float::Output::of(inst)),
@@ -2310,10 +2311,12 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
         Some(Body {
             compute,
             commit,
-            refusals: match fetch.refusal.or(disabled) {
-                Some(refusal) => vec![refusal],
-                None => unestablished,
-            },
+            refusals: fetch
+                .refusal
+                .or(disabled)
+                .into_iter()
+                .chain(unestablished)
+                .collect(),
         })
     }
 
@@ -2321,8 +2324,9 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
     /// (`anaconda_wave::mix`): each source read whole; then, for each value
     /// it gives, the parts of them it reads widened, their abs and neg, and
     /// the float unit's operation on those, clamped where the instruction
-    /// says and rounded into a word for a half-float result.
-    fn mix(&mut self, inst: &Instruction, name: &str) -> Option<Body> {
+    /// says and rounded into a word for a half-float result. DPP moves the
+    /// first source.
+    fn mix(&mut self, at: usize, inst: &Instruction, name: &str) -> Option<Body> {
         let plan = mix::Plan::of(inst, name).ok()?;
         self.cost.lane_loops += 1;
         let (destinations, _) = split(inst);
@@ -2331,15 +2335,26 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
         let mut compute = format!("uint2 exec = {exec};\nuint2 written = {ZERO};\n");
         let mut sources = Vec::new();
         let everies = ["every_a", "every_b", "every_c"];
-        for (source, every) in plan.sources.iter().zip(everies) {
-            sources.push(self.lane_source(inst, source, every, &mut compute)?);
+        let moved = match inst.modifiers {
+            Modifiers::Dpp16(_) | Modifiers::Dpp8(_) => {
+                Some(self.source0(at, inst, plan.sources.first()?, &mut compute)?)
+            }
+            _ => None,
+        };
+        for (place, (source, every)) in plan.sources.iter().zip(everies).enumerate() {
+            sources.push(match (&moved, place) {
+                (Some(_), 0) => "moved".to_string(),
+                _ => self.lane_source(inst, source, every, &mut compute)?,
+            });
         }
+        let stopped = moved.as_ref().and_then(|moved| moved.refusal);
         if plan.op.basis == Basis::Exact {
             // Its half denormals rest on the mode all the same.
             self.approximate.push(inst.info.name);
         }
         let output = float::Output::of(inst);
         let old = format!("ld({first}u + lane)");
+        let before = stopped.iter().count();
         let mut lane = String::new();
         for (word, value) in plan.values.iter().enumerate() {
             let read = value.reads.iter().zip(&sources);
@@ -2354,8 +2369,14 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
                 })
                 .collect();
             read.resize(everies.len(), "0u".to_string());
-            let gather =
-                self.float_gather(inst, plan.called, &plan.op, output, &read[2], (0, word));
+            let gather = self.float_gather(
+                inst,
+                plan.called,
+                &plan.op,
+                output,
+                &read[2],
+                (before, word),
+            );
             let placed = |old: &str| {
                 value.written.map_or("value".to_string(), |written| {
                     let rounded = format!("half_rounded(value, {TOWARD_ZERO})");
@@ -2377,11 +2398,18 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
         if plan.values.len() > 1 {
             lane = format!("uint words = {old};\n{lane}lane_result[lane] = words;\nwritten |= lane_mask(lane);\n");
         }
+        if let Some(moved) = moved {
+            let have = if moved.guarded { "have" } else { "true" };
+            lane = format!(
+                "{}uint moved = a;\nif ({have})\n{{\n{lane}}}\n",
+                moved.lines
+            );
+        }
         compute += &each_active_lane(&lane);
         Some(Body {
             compute,
             commit: format!("write_lanes({first}u, written);\n"),
-            refusals: plan.op.stops(output),
+            refusals: stopped.into_iter().chain(plan.op.stops(output)).collect(),
         })
     }
 
@@ -2528,7 +2556,7 @@ have = {bound_ctrl};
                 let inactive = if dpp.fi {
                     ""
                 } else {
-                    "if (!lane_bit(exec, source))\n{\nrefused = 1u;\n}\n"
+                    "if (refused == 0u && !lane_bit(exec, source))\n{\nrefused = 1u;\n}\n"
                 };
                 Some(Fetch {
                     lines: format!(
@@ -2698,7 +2726,8 @@ uint source = ((lane - position) ^ {other_row}) + select;
 
     /// An LDS instruction (`anaconda_wave::lds`) on the group's `lds`:
     /// every active lane's places checked, lowest lane first, by
-    /// `lds_place`, which numbers the refusals as [`PLACE_REFUSALS`]; then
+    /// `lds_place`, which numbers the refusals as
+    /// [`Access::place_refusals`]; then
     /// each lane, in ascending order, reads all it reads before any VGPR
     /// is written, or writes, or runs its atomic, whose returns are
     /// written once every lane has run. The lane order is the
@@ -2717,32 +2746,36 @@ uint source = ((lane - position) ^ {other_row}) + select;
             self.approximate.push(inst.info.name);
         }
         let reads = access.op != lds::Op::Write;
-        // A write reads no dword, so it never meets UNWRITTEN, the last.
-        let refusals: Vec<Refusal> = PLACE_REFUSALS
-            .into_iter()
-            .filter(|refusal| reads || *refusal != lds::UNWRITTEN)
-            .collect();
+        let refusals = access.place_refusals();
+        let bytes = access.word.map_or(DWORD_BYTES, |_| WORD_BYTES);
         let address = self.layout.vgpr(access.address);
         let offsets = &access.offsets[..access.dwords];
         let address = format!("uint address = ld({address}u + lane);\n");
         let mut check = address.clone();
         for (i, offset) in offsets.iter().enumerate() {
             check += &format!(
-                "uint why{i} = lds_place(address, {offset}u, {reads});\nif (why{i} != 0u && refused == 0u)\n{{\nrefused = why{i};\n}}\n"
+                "uint why{i} = lds_place(address, {offset}u, {bytes}u, {reads});\nif (why{i} != 0u && refused == 0u)\n{{\nrefused = why{i};\n}}\n"
             );
         }
         let exec = self.exec();
         let compute = format!("uint2 exec = {exec};\n{}", each_active_lane(&check));
         let index = |offset: &u32| format!("(address + {offset}u) / DWORD_BYTES");
+        let byte = format!("address + {}u", offsets[0]);
         let mut lane = address;
         let mut commit = String::new();
         match access.op {
             lds::Op::Read => {
+                let first = self.layout.vgpr(access.registers[0]);
                 for (i, offset) in offsets.iter().enumerate() {
-                    lane += &format!(
-                        "lane_loaded[{i}u * HELD + lane] = lds[{}];\n",
-                        index(offset)
-                    );
+                    let read = match access.word {
+                        None => format!("lds[{}]", index(offset)),
+                        Some(Word::Low) => self.lds_word("lds_word", &byte),
+                        Some(Word::High) => format!(
+                            "{} << 16u | (ld({first}u + lane) & 0xffffu)",
+                            self.lds_word("lds_word", &byte)
+                        ),
+                    };
+                    lane += &format!("lane_loaded[{i}u * HELD + lane] = {read};\n");
                 }
                 commit += &each_active_lane(&lane);
                 for i in 0..access.dwords {
@@ -2752,8 +2785,18 @@ uint source = ((lane - position) ^ {other_row}) + select;
             }
             lds::Op::Write => {
                 for (offset, reg) in offsets.iter().zip(access.registers) {
-                    let data = self.layout.vgpr(reg);
-                    lane += &format!("lds_store({}, ld({data}u + lane));\n", index(offset));
+                    let data = format!("ld({}u + lane)", self.layout.vgpr(reg));
+                    lane += &match access.word {
+                        None => format!("lds_store({}, {data});\n", index(offset)),
+                        Some(word) => {
+                            let data = match word {
+                                Word::Low => format!("{data} & 0xffffu"),
+                                Word::High => format!("{data} >> 16u"),
+                            };
+                            let store = self.lds_word("lds_store_word", &format!("{byte}, {data}"));
+                            format!("{store};\n")
+                        }
+                    };
                 }
                 commit += &each_active_lane(&lane);
             }
@@ -2778,6 +2821,27 @@ uint source = ((lane - position) ^ {other_row}) + select;
             commit,
             refusals,
         }
+    }
+
+    /// A call, with `given`, of `name`: `lds_word`, which gives the word at
+    /// a byte of the group's `lds`, or `lds_store_word`, which writes one
+    /// and marks it written. It is added to the program's tables the first
+    /// time an instruction needs it.
+    fn lds_word(&mut self, name: &str, given: &str) -> String {
+        let (declaration, body) = match name {
+            "lds_word" => (
+                "uint lds_word(uint byte)",
+                "return lds[byte / DWORD_BYTES] >> (byte % DWORD_BYTES * 8u) & 0xffffu;\n",
+            ),
+            _ => (
+                "void lds_store_word(uint byte, uint word)",
+                "uint index = byte / DWORD_BYTES;\nuint shift = byte % DWORD_BYTES * 8u;\nlds[index] = (lds[index] & ~(0xffffu << shift)) | word << shift;\nlds_written[index / LDS_MARKED] |= lds_words(byte, 2u);\n",
+            ),
+        };
+        if !self.tables.contains(declaration) {
+            self.tables += &format!("\n{declaration}\n{{\n{body}}}\n");
+        }
+        format!("{name}({given})")
     }
 
     /// The name of the function that runs `atomic` on dword `index` of the
@@ -2876,13 +2940,12 @@ written |= lane_mask(lane);
 /// The group's LDS of `dwords` dwords (§12.4 step 35) and its helpers,
 /// added to the program's tables with its first LDS instruction:
 /// `groupshared`, so the one host thread of a guest group shares it with
-/// nothing else; a bit a dword for whether a wave of the group wrote it,
-/// zeroed by the compute group entry; `lds_place`, which gives the number
-/// of the first of [`PLACE_REFUSALS`] a lane's byte address and offset
-/// meet, from 1, or 0 (the sum's carry is past the size, as the
+/// nothing else; a bit a 16-bit word for whether a wave of the group wrote
+/// it, zeroed by the compute group entry; `lds_place`, which gives the
+/// number of the first of [`Access::place_refusals`] a lane's byte address
+/// and offset meet, from 1, or 0 (the sum's carry is past the size, as the
 /// interpreter's wide sum is); and `lds_store`, which writes a dword and
-/// marks it written. Each has a single exit, its bit helpers are the lane
-/// masks' (`lane_bit`, `lane_mask`).
+/// marks it written. Each has a single exit.
 fn lds_functions(dwords: u32) -> String {
     let number = |refusal| 1 + PLACE_REFUSALS.iter().position(|r| *r == refusal).unwrap();
     let (unaligned, past, unwritten) = (
@@ -2890,25 +2953,35 @@ fn lds_functions(dwords: u32) -> String {
         number(lds::PAST_SIZE),
         number(lds::UNWRITTEN),
     );
-    let written_dwords = dwords.div_ceil(DWORD_BITS);
+    let marked = DWORD_BITS / BOTH_WORDS.count_ones();
+    let written_dwords = dwords.div_ceil(marked);
     format!(
         "
-// The group's LDS (§12.4 step 35), and which of its dwords a wave of the
-// group wrote, a bit each.
+// The group's LDS (§12.4 step 35), and which words of its dwords a wave of
+// the group wrote, a bit each: those of {marked} dwords in one.
 static const uint LDS_DWORDS = {dwords}u;
+static const uint LDS_MARKED = {marked}u;
 static const uint LDS_WRITTEN_DWORDS = {written_dwords}u;
 groupshared uint lds[LDS_DWORDS];
 static uint lds_written[LDS_WRITTEN_DWORDS];
 
-// The first refusal byte `address + offset` meets, from 1, or 0: not a
-// multiple of 4, at or past the LDS size (a carry too), or, for a read,
-// a dword no wave wrote.
-uint lds_place(uint address, uint offset, bool reads)
+// The bits of the words of `bytes` bytes at `byte`, in the dword of
+// lds_written that holds them.
+uint lds_words(uint byte, uint bytes)
+{{
+return (bytes == DWORD_BYTES ? {BOTH_WORDS}u : 1u) << (byte / {WORD_BYTES}u % {DWORD_BITS}u);
+}}
+
+// The first refusal the `bytes` bytes at `address + offset` meet, from 1, or
+// 0: not at a multiple of their number, at or past the LDS size (a carry
+// too), or, for a read, a word no wave wrote.
+uint lds_place(uint address, uint offset, uint bytes, bool reads)
 {{
 uint byte = address + offset;
 uint index = byte / DWORD_BYTES;
 uint why = 0u;
-if (byte % DWORD_BYTES != 0u)
+uint words = lds_words(byte, bytes);
+if (byte % bytes != 0u)
 {{
 why = {unaligned}u;
 }}
@@ -2916,7 +2989,7 @@ else if (byte < offset || index >= LDS_DWORDS)
 {{
 why = {past}u;
 }}
-else if (reads && !lane_bit(uint2(lds_written[min(index, LDS_DWORDS - 1u) / {DWORD_BITS}u], 0u), index % {DWORD_BITS}u))
+else if (reads && (lds_written[min(index, LDS_DWORDS - 1u) / LDS_MARKED] & words) != words)
 {{
 why = {unwritten}u;
 }}
@@ -2926,7 +2999,7 @@ return why;
 void lds_store(uint index, uint value)
 {{
 lds[index] = value;
-lds_written[index / {DWORD_BITS}u] |= lane_mask(index % {DWORD_BITS}u).x;
+lds_written[index / LDS_MARKED] |= lds_words(index * DWORD_BYTES, DWORD_BYTES);
 }}
 "
     )

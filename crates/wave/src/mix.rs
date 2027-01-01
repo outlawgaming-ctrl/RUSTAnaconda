@@ -193,11 +193,18 @@ impl Wave64 {
         for half in Half::BOTH {
             let exec = half.bits(self.exec);
             for lane in (0..HALF_LANES).filter(|l| lane_set(exec, *l)) {
+                // Source 0 is the one DPP moves.
+                let Some(first) = self.source0(inst, &plan.sources[0], half, lane)? else {
+                    continue;
+                };
                 let mut written = self.vgpr_in(half, dst, lane);
                 for value in &plan.values {
                     let mut values = [0; SOURCES];
                     for (place, (part, input)) in value.reads.iter().enumerate() {
-                        let bits = self.lane_value(inst, &plan.sources[place], half, lane)?;
+                        let bits = match place {
+                            0 => first,
+                            _ => self.lane_value(inst, &plan.sources[place], half, lane)?,
+                        };
                         values[place] = read(*part, bits, *input);
                     }
                     let single = output.apply((plan.op.run)(values)?)?;

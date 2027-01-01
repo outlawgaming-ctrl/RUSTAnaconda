@@ -6,7 +6,8 @@ use anaconda_rdna::{decode_wave, Wave};
 
 /// `v_mov_b32_dpp v1, v2 quad_perm:[1,1,3,3] row_mask:0xf bank_mask:0xf`.
 const RIGHT_BY_DPP: [u32; 2] = [0x7e02_02fa, 0xff00_f502];
-/// `v_sub_f32_dpp v3, v2, v2` of the same lanes, which no wave runs.
+/// `v_sub_f32_dpp v3, v2, v2` of the same lanes: a derivative in one
+/// instruction.
 const SUBTRACT_BY_DPP: [u32; 2] = [0x0806_04fa, 0xff00_f502];
 /// `buffer_store_dwordx4 v[4:7], v1, s[0:3], 0 offen`.
 const STORE: [u32; 2] = [0xe078_1000, 0x8000_0401];
@@ -31,9 +32,9 @@ fn needs(program: &[u32]) -> bool {
 
 #[test]
 fn a_pixels_lane_needs_its_quad_for_a_move_in_it_that_runs() {
-    assert!(needs(&RIGHT_OF_ROW) && needs(&RIGHT_BY_DPP));
-    // The quad form stops at these too.
-    assert!(!needs(&OUT_OF_QUAD) && !needs(&SUBTRACT_BY_DPP));
+    assert!(needs(&RIGHT_OF_ROW) && needs(&RIGHT_BY_DPP) && needs(&SUBTRACT_BY_DPP));
+    // The quad form stops at this too.
+    assert!(!needs(&OUT_OF_QUAD));
 }
 
 #[test]

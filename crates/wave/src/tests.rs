@@ -351,6 +351,23 @@ type LanewiseCase = (
 /// the interpreter.
 const LANEWISE_CASES: &[LanewiseCase] = &[
     (
+        ("v_alignbyte_b32 v1, v0, v0, 1", &[0xd54f0001, 0x02060100]),
+        Some([
+            0x14000000, 0x00800000, 0x21000000, 0xffffffff, 0x14000000, 0x00800000, 0x21000000,
+            0xffffffff,
+        ]),
+        None,
+    ),
+    // The high word of v1 is kept.
+    (
+        ("v_add_nc_u16 v1, v0, v2", &[0xd7030001, 0x00020500]),
+        Some([
+            0xdead0012, 0xdead0000, 0xdead0111, 0xdeadffff, 0xdead0012, 0xdead0000, 0xdead0111,
+            0xdeadffff,
+        ]),
+        None,
+    ),
+    (
         ("v_alignbit_b32 v1, v0, v0, 7", &[0xd54e0001, 0x021e0100]),
         Some([
             0x28000000, 0x01000000, 0x42000000, 0xffffffff, 0x28000000, 0x01000000, 0x42000000,
@@ -3042,6 +3059,218 @@ fn dpp8_moves_lanes_within_groups_of_eight() {
     }
 }
 
+/// What an instruction gives a lane of the float DPP moves to it (`None`
+/// where DPP disables the lane), its second source and its old destination.
+type Moved32 = fn(Option<f32>, f32, f32) -> f32;
+
+/// Float arithmetic with DPP, and the control it is moved by.
+const FLOAT_DPP: [(Line, ByLane<Option<usize>>, Moved32); 9] = [
+    (
+        (
+            "v_add_f32_dpp v1, v0, v2 row_shr:1 row_mask:0xf bank_mask:0xf",
+            &[0x060204fa, 0xff011100],
+        ),
+        row_before,
+        |a, b, old| a.map_or(old, |a| a + b),
+    ),
+    (
+        (
+            "v_add_f32_dpp v1, v0, v2 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1",
+            &[0x060204fa, 0xff091100],
+        ),
+        row_before,
+        |a, b, _| a.unwrap_or(0.0) + b,
+    ),
+    (
+        (
+            "v_min_f32_dpp v1, v0, v2 row_shr:1 row_mask:0xf bank_mask:0xf",
+            &[0x1e0204fa, 0xff011100],
+        ),
+        row_before,
+        |a, b, old| a.map_or(old, |a| a.min(b)),
+    ),
+    (
+        (
+            "v_max_f32_dpp v1, v0, v2 row_shr:1 row_mask:0xf bank_mask:0xf fi:1",
+            &[0x200204fa, 0xff051100],
+        ),
+        row_before,
+        |a, b, old| a.map_or(old, |a| a.max(b)),
+    ),
+    (
+        (
+            "v_fmac_f32_dpp v1, v0, v2 row_shr:1 row_mask:0xf bank_mask:0xf",
+            &[0x560204fa, 0xff011100],
+        ),
+        row_before,
+        |a, b, old| a.map_or(old, |a| a * b + old),
+    ),
+    (
+        (
+            "v_sqrt_f32_dpp v1, v0 quad_perm:[3,2,1,0] row_mask:0xf bank_mask:0xf",
+            &[0x7e0266fa, 0xff001b00],
+        ),
+        |lane| Some(lane ^ 3),
+        |a, _, old| a.map_or(old, f32::sqrt),
+    ),
+    (
+        (
+            "v_cvt_f32_ubyte0_dpp v1, v0 quad_perm:[3,2,1,0] row_mask:0xf bank_mask:0xf",
+            &[0x7e0222fa, 0xff001b00],
+        ),
+        |lane| Some(lane ^ 3),
+        |a, _, old| a.map_or(old, |a| (a.to_bits() & 0xff) as f32),
+    ),
+    (
+        (
+            "v_add_f32_dpp v1, v0, v2 dpp8:[7,6,5,4,3,2,1,0]",
+            &[0x060204e9, 0x05397700],
+        ),
+        |lane| Some(lane ^ 7),
+        |a, b, old| a.map_or(old, |a| a + b),
+    ),
+    (
+        (
+            "v_add_f32_dpp v1, v0, v2 dpp8:[7,6,5,4,3,2,1,0] fi:1",
+            &[0x060204ea, 0x05397700],
+        ),
+        |lane| Some(lane ^ 7),
+        |a, b, old| a.map_or(old, |a| a + b),
+    ),
+];
+
+/// The lane before `lane` in its row.
+fn row_before(lane: usize) -> Option<usize> {
+    (lane % 16 != 0).then(|| lane - 1)
+}
+
+/// A wave whose v0, v1 and v2 hold [`LANE_FLOATS`], as single floats, or as the half floats `half` makes of them with other
+/// bits above.
+fn lane_floats(half: Option<fn(f32) -> u32>) -> Wave64 {
+    let mut wave = Wave64::new();
+    wave.exec = ALL_LANES;
+    for (reg, value) in LANE_FLOATS.iter().enumerate() {
+        fill(&mut wave, reg as u8, |lane| match half {
+            Some(half) => HALF_ABOVE | half(value(lane)),
+            None => value(lane).to_bits(),
+        });
+    }
+    wave
+}
+
+/// What v0, v1 and v2 of [`lane_floats`] hold: a square in v0.
+const LANE_FLOATS: [fn(usize) -> f32; 3] = [
+    |lane| ((lane % 32) * (lane % 32)) as f32,
+    |lane| 3.0 + lane as f32,
+    |lane| 20.0 - 0.5 * lane as f32,
+];
+const HALF_ABOVE: u32 = 0x1234_0000;
+
+#[test]
+fn float_arithmetic_takes_its_first_source_from_the_lane_dpp_names() {
+    let [a, old, b] = LANE_FLOATS;
+    // Lanes 6 and 41 are off.
+    for exec in [ALL_LANES, ALL_LANES & !(1 << 6 | 1 << 41)] {
+        for (line, from, gives) in FLOAT_DPP {
+            let active = |lane: usize| exec >> lane & 1 == 1;
+            let fi = line.0.ends_with("fi:1");
+            if exec != ALL_LANES && line.0.contains("dpp8") && !fi {
+                // An inactive lane's value is refused, as any opcode's.
+                continue;
+            }
+            let mut wave = lane_floats(None);
+            wave.exec = exec;
+            run(&mut wave, &[line, ENDPGM]).unwrap_or_else(|e| panic!("{}: {e:?}", line.0));
+            for lane in 0..LANES {
+                let moved = from(lane).filter(|from| fi || active(*from)).map(a);
+                let want = match active(lane) {
+                    true => gives(moved, b(lane), old(lane)),
+                    false => old(lane),
+                };
+                let got = f32::from_bits(wave.vgpr(1, lane));
+                assert_eq!(got, want, "{} lane {lane}", line.0);
+            }
+        }
+    }
+}
+
+const HALF_ADD_DPP: Line = (
+    "v_add_f16_dpp v1, v0, v2 row_shr:1 row_mask:0xf bank_mask:0xf",
+    &[0x640204fa, 0xff011100],
+);
+const HALF_ADD_DPP8: Line = (
+    "v_add_f16_dpp v1, v0, v2 dpp8:[7,6,5,4,3,2,1,0]",
+    &[0x640204e9, 0x05397700],
+);
+
+#[test]
+fn half_float_arithmetic_takes_its_first_source_from_the_lane_dpp_names() {
+    let half = |value: f32| crate::vector::half_rounded(value.to_bits(), false);
+    let [a, old, b] = LANE_FLOATS;
+    let bound: Line = (
+        "v_add_f16_dpp v1, v0, v2 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1",
+        &[0x640204fa, 0xff091100],
+    );
+    let fused: Line = (
+        "v_fmac_f16_dpp v1, v0, v2 row_shr:1 row_mask:0xf bank_mask:0xf",
+        &[0x6c0204fa, 0xff011100],
+    );
+    let cases: [(Line, ByLane<Option<usize>>, Moved32); 4] = [
+        (HALF_ADD_DPP, row_before, |a, b, old| {
+            a.map_or(old, |a| a + b)
+        }),
+        (bound, row_before, |a, b, _| a.unwrap_or(0.0) + b),
+        (fused, row_before, |a, b, old| {
+            a.map_or(old, |a| a.mul_add(b, old))
+        }),
+        (
+            HALF_ADD_DPP8,
+            |lane| Some(lane ^ 7),
+            |a, b, old| a.map_or(old, |a| a + b),
+        ),
+    ];
+    for (line, from, gives) in cases {
+        let mut wave = lane_floats(Some(half));
+        run(&mut wave, &[line, ENDPGM]).unwrap();
+        // The high word is kept, as without DPP.
+        expect(&wave, 1, |lane| {
+            HALF_ABOVE | half(gives(from(lane).map(a), b(lane), old(lane)))
+        });
+    }
+}
+
+#[test]
+fn a_float_opcode_with_dpp_refuses_only_for_the_lanes_it_computes() {
+    let run_with = |line: Line, nan_in: usize, off: u64| {
+        let single = line.0.contains("f32");
+        let mut wave = lane_floats(match single {
+            true => None,
+            false => Some(|value| crate::vector::half_rounded(value.to_bits(), false)),
+        });
+        let nan = if single { 0x7fc0_0000 } else { 0x7e00 };
+        wave.exec &= !off;
+        wave.set_vgpr(0, nan_in, nan);
+        let ran = run(&mut wave, &[line, ENDPGM]);
+        ran.err().map(|e| refusal(Err(e)))
+    };
+    let nan = Some(crate::float::NAN);
+    let inactive = Some(crate::lanes::DPP8_INACTIVE_SOURCE);
+    let [(shifted, ..), .., (reversed, ..), _] = FLOAT_DPP;
+    for line in [shifted, HALF_ADD_DPP] {
+        // Lane 15 is its row's last: no lane reads it.
+        assert_eq!(run_with(line, 15, 0), None, "{}", line.0);
+        assert_eq!(run_with(line, 14, 0), nan, "{}", line.0);
+        // Nor does one that DPP disables, its source being off.
+        assert_eq!(run_with(line, 14, 1 << 14), None, "{}", line.0);
+    }
+    // The first lane that stops says why: lane 2 reads lane 5, and lane 1
+    // lane 6.
+    for line in [reversed, HALF_ADD_DPP8] {
+        assert_eq!(run_with(line, 6, 1 << 5), nan, "{}", line.0);
+        assert_eq!(run_with(line, 5, 1 << 6), inactive, "{}", line.0);
+    }
+}
+
 // --- Row permutes ----------------------------------------------------------
 
 const PERMLANE: Line = ("v_permlane16_b32 v1, v0, s0, s1", &[0xd7770001, 0x00040100]);
@@ -3807,6 +4036,24 @@ const NONE_FOUND: u32 = crate::scalar::NOT_FOUND as u32;
 /// past bit 4, fields past bit 31, the bits above a 24-bit source, every
 /// kind of `v_perm_b32` selector, and the bit searches of 0 and of all ones.
 const INTEGER_EDGES: &[(Line, &[EdgeCase])] = &[
+    (
+        ("v_alignbyte_b32 v1, v0, v2, 0", &[0xd54f0001, 0x02020500]),
+        &[(0x1234_5678, 0x9abc_def0, 0, 0x9abc_def0)],
+    ),
+    (
+        ("v_alignbyte_b32 v1, v0, v2, 3", &[0xd54f0001, 0x020e0500]),
+        &[
+            (0x1234_5678, 0x9abc_def0, 0, 0x3456_789a),
+            (0xffff_ffff, 0, 0, 0xffff_ff00),
+        ],
+    ),
+    (
+        ("v_add_nc_u16 v1, v0, v2", &[0xd7030001, 0x00020500]),
+        &[
+            (0xffff, 1, 0, 0xdead_0000),
+            (0x1234_8000, 0xffff_7fff, 0, 0xdead_ffff),
+        ],
+    ),
     (
         ("v_alignbit_b32 v1, v0, v2, v3", &[0xd54e0001, 0x040e0500]),
         &[
@@ -6517,19 +6764,28 @@ fn an_index_past_the_vgprs_a_program_is_given_is_refused_while_a_lane_is_active(
     }
 }
 
-/// `v_add_f32` with DPP (`quad_perm:[0,1,2,3]`): llvm-mc assembles it.
-const FLOAT_ADD_DPP: Line = (
-    "v_add_f32_dpp v1, v0, v2 quad_perm:[0,1,2,3] row_mask:0xf bank_mask:0xf",
-    &[0x060204fa, 0xff00e400],
-);
 const FMA_VCC_LO: Line = ("v_fma_f32 v1, v0, v2, vcc_lo", &[0xd54b0001, 0x01aa0500]);
 
 #[test]
 fn float_modifiers_not_applied_are_refused_whatever_the_wave_holds() {
-    let dpp = Refusal::Modifier("DPP on an opcode that refuses a value");
+    let source_mods = Refusal::Modifier("DPP16 source neg or abs");
     let sdwa_mods = Refusal::Modifier("source abs, neg or sext");
     let cases: [(Line, Refusal); 34] = [
-        (FLOAT_ADD_DPP, dpp),
+        // A neg of the source DPP moves, and an abs of the other.
+        (
+            (
+                "v_add_f32_dpp v1, -v0, v2 row_shr:1 row_mask:0xf bank_mask:0xf",
+                &[0x060204fa, 0xff111100],
+            ),
+            source_mods,
+        ),
+        (
+            (
+                "v_add_f32_dpp v1, v0, |v2| row_shr:1 row_mask:0xf bank_mask:0xf",
+                &[0x060204fa, 0xff811100],
+            ),
+            source_mods,
+        ),
         // A compare of half floats: a byte, an inline constant's high word,
         // a neg by SDWA.
         (
@@ -6592,15 +6848,15 @@ fn float_modifiers_not_applied_are_refused_whatever_the_wave_holds() {
             ("v_pk_add_f16 v1, v0, v2", &[0xcc0f4401, 0x18020500]),
             Refusal::Modifier("neg"),
         ),
-        // Half-float arithmetic: DPP, a byte of a half float, a dword to
+        // Half-float arithmetic: a neg with DPP, a byte of a half float, a dword to
         // write one to, an output modifier, a clamp SDWA gives, and the high
         // word of an inline constant, one value's and a packed one's.
         (
             (
-                "v_add_f16_dpp v1, v0, v2 quad_perm:[0,1,2,3] row_mask:0xf bank_mask:0xf",
-                &[0x640204fa, 0xff00e400],
+                "v_add_f16_dpp v1, v0, -v2 row_shr:1 row_mask:0xf bank_mask:0xf",
+                &[0x640204fa, 0xff411100],
             ),
-            dpp,
+            source_mods,
         ),
         (
             (
@@ -6638,8 +6894,8 @@ fn float_modifiers_not_applied_are_refused_whatever_the_wave_holds() {
             ("v_pk_mul_f16 v1, v0, 2.0", &[0xcc104001, 0x1801e900]),
             INLINE_HIGH_WORD,
         ),
-        // A byte made a float takes no modifier: its clamp, omod, DPP and
-        // SDWA forms.
+        // A byte made a float takes no modifier: its clamp, omod and SDWA
+        // forms.
         (
             (
                 "v_cvt_f32_ubyte0_e64 v1, v0 clamp",
@@ -6653,13 +6909,6 @@ fn float_modifiers_not_applied_are_refused_whatever_the_wave_holds() {
                 &[0xd5910001, 0x08000100],
             ),
             Refusal::Modifier("omod"),
-        ),
-        (
-            (
-                "v_cvt_f32_ubyte0_dpp v1, v0 quad_perm:[0,1,2,3] row_mask:0xf bank_mask:0xf",
-                &[0x7e0222fa, 0xff00e400],
-            ),
-            dpp,
         ),
         (
             (
@@ -6789,8 +7038,33 @@ fn the_first_lane_to_refuse_names_the_stop() {
 fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
     let misaligned = Refusal::Unestablished("a misaligned SGPR tuple");
     let dpp16_source_mods = Refusal::Modifier("DPP16 source neg or abs");
-    let cases: [(Line, Refusal); 62] = [
+    let byte_count = crate::vector::BYTE_COUNT;
+    let cases: [(Line, Refusal); 67] = [
         (("v_frexp_mant_f16_e32 v0, v1", &[0x7e00b301]), Refusal::Opcode),
+        // A count of bytes past a dword's, and ones only a wave knows.
+        (
+            ("v_alignbyte_b32 v1, v0, v2, 4", &[0xd54f0001, 0x02120500]),
+            byte_count,
+        ),
+        (
+            ("v_alignbyte_b32 v1, v0, v2, -1", &[0xd54f0001, 0x03060500]),
+            byte_count,
+        ),
+        (
+            ("v_alignbyte_b32 v1, v0, v2, v3", &[0xd54f0001, 0x040e0500]),
+            byte_count,
+        ),
+        (
+            (
+                "v_add_nc_u16 v1, v0, v2 op_sel:[1,0,0]",
+                &[0xd7030801, 0x00020500],
+            ),
+            Refusal::Modifier("op_sel"),
+        ),
+        (
+            ("v_add_nc_u16 v1, v0, v2 clamp", &[0xd7038001, 0x00020500]),
+            Refusal::Modifier("clamp"),
+        ),
         // Hardware register writes: a single-float round mode other than
         // nearest even, single-float denormals kept in results, MODE bits
         // past 7, another register, and the
@@ -6975,7 +7249,7 @@ fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
                 "v_movrels_b32_dpp v4, v0 quad_perm:[0,1,2,3] row_mask:0xf bank_mask:0xf",
                 &[0x7e0886fa, 0xff00e400],
             ),
-            Refusal::Modifier("DPP on an opcode that refuses a value"),
+            Refusal::Modifier("DPP on this opcode"),
         ),
         (
             ("v_cmp_eq_u16_e32 vcc, 0x3c00, v2", &[0x7d5404f2]),

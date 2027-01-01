@@ -1997,6 +1997,20 @@ pub(crate) mod tests {
             .contains("static const uint LAUNCHED_HIGH = 1u;"));
     }
 
+    /// What this proves (docs/shader-draw-form.md §12.4 step 117): a float
+    /// opcode's refusals are numbered after the one its DPP8 move has.
+    #[test]
+    fn a_float_opcode_numbers_its_refusals_after_its_moves_own() {
+        // v_add_f32_dpp v1, v0, v2 dpp8:[7,6,5,4,3,2,1,0], then with fi:1.
+        for (selector, first) in [(0xe9, 2), (0xea, 1)] {
+            let moved = [0x0602_0400 | selector, 0x0539_7700, ENDPGM];
+            let text = lower(&moved, STEP_LIMIT).hlsl();
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let numbered = format!("if (why == 1u && refused == 0u) {{ refused = {first}u;");
+            assert!(text.contains(&numbered), "{selector:#x}");
+        }
+    }
+
     #[test]
     fn stops_are_counted_by_the_instruction_or_fault_that_makes_them() {
         /// `v_frexp_mant_f16_e32 v0, v1`, which the interpreter refuses.

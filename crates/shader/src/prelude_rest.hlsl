@@ -815,8 +815,12 @@ uint v_mul_hi_i32_i24(uint a, uint b)
 
 // The low dword of `a` and `b`, `a` the high one, shifted right.
 uint v_alignbit_b32(uint a, uint b, uint c) { return shift_right_64(uint2(b, a), c & 31u).x; }
+// The same by `c` bytes, 0 to 3.
+uint v_alignbyte_b32(uint a, uint b, uint c) { return v_alignbit_b32(a, b, c * 8u); }
 
-// The 16-bit shifts of low words: the caller keeps the low word of each.
+// The sum and the 16-bit shifts of low words: the caller keeps the low word
+// of each.
+uint v_add_nc_u16(uint a, uint b) { return a + b; }
 static const uint WORD_SHIFT = 15u;
 uint v_lshlrev_b16(uint a, uint b) { return b << (a & WORD_SHIFT); }
 uint v_lshrrev_b16(uint a, uint b) { return b >> (a & WORD_SHIFT); }

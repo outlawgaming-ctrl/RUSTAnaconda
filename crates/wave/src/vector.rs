@@ -34,8 +34,15 @@ pub const INDEXED_SOURCE: &str = "v_movrels_b32";
 /// See [`INDEXED_SOURCE`].
 pub const INDEXED_DESTINATION: &str = "v_movreld_b32";
 
-/// What it gives DPP on an opcode that refuses a lane by its values.
-pub(crate) const DPP_REFUSES: Refusal = Refusal::Modifier("DPP on an opcode that refuses a value");
+/// The shift of two dwords by a count of bytes, and what it is refused for:
+/// its count, but a constant of the four bytes of a dword, which the guide
+/// takes from five bits and other tables from two.
+const ALIGN_BYTES: &str = "v_alignbyte_b32";
+pub(crate) const BYTE_COUNT: Refusal =
+    Refusal::Unestablished("a v_alignbyte_b32 count other than a constant 0 to 3");
+
+/// What it gives DPP on an opcode it does not run with it.
+pub(crate) const DPP_REFUSES: Refusal = Refusal::Modifier("DPP on this opcode");
 
 /// The source that holds a carry-in or select mask, or an opcode's third
 /// value: the third.
@@ -67,8 +74,7 @@ pub enum Lanewise {
     /// D = the mask bit ? S1 : S0.
     Select,
     /// D = a single-float result of up to three values, or the refusal
-    /// for the values outside what is established ([`float`]). DPP is
-    /// refused on these too.
+    /// for the values outside what is established ([`float`]).
     Float(float::Op),
     /// A lane-mask bit: whether S0 has one of these relations to S1 as
     /// single floats ([`float::compare`]), or the refusal.
@@ -471,6 +477,14 @@ pub const LANEWISE: &[(&str, Lanewise)] = &[
             (both >> (c & VECTOR_FIELD_BITS)) as u32
         }),
     ),
+    // The same by bytes ([`BYTE_COUNT`]).
+    (
+        ALIGN_BYTES,
+        Lanewise::Three(|a, b, c| {
+            let both = u64::from(a) << DWORD_BITS | u64::from(b);
+            (both >> (c * u8::BITS)) as u32
+        }),
+    ),
     ("v_bfm_b32", Lanewise::Value(field_mask)),
     // A count of bits 3:0, and the low words alone.
     (
@@ -485,6 +499,7 @@ pub const LANEWISE: &[(&str, Lanewise)] = &[
         "v_ashrrev_i16",
         Lanewise::Words(|a, b| (b as i16 >> (a & WORD_SHIFT_BITS)) as u32),
     ),
+    ("v_add_nc_u16", Lanewise::Words(u32::wrapping_add)),
     ("v_bfe_u32", Lanewise::Three(field_unsigned)),
     ("v_bfe_i32", Lanewise::Three(field_signed)),
     ("v_perm_b32", Lanewise::Three(permute_bytes)),
@@ -831,17 +846,23 @@ impl Wave64 {
         }
         let dpp = matches!(inst.modifiers, Modifiers::Dpp16(_) | Modifiers::Dpp8(_));
         // No float compare's table entry has DPP today: named so that one
-        // given it is refused too.
+        // given it is refused too. The lowering numbers the refusals of
+        // float arithmetic after DPP's own, and no other's.
         let refuses_values = matches!(
             op,
             Lanewise::Checked(..)
-                | Lanewise::Float(_)
                 | Lanewise::FloatCompare(_)
                 | Lanewise::HalfCompare(_)
                 | Lanewise::Class
         );
         if dpp && refuses_values {
             return Err(DPP_REFUSES);
+        }
+        if base_name(inst.info.name) == ALIGN_BYTES {
+            let count = inst.operands.last().map(|count| &count.value);
+            if !matches!(count, Some(Value::InlineInt(0..=3))) {
+                return Err(BYTE_COUNT);
+            }
         }
         if writes_exec {
             refuse_cmpx_destination_field(inst)?;
@@ -981,7 +1002,7 @@ impl Wave64 {
 
     /// Source 0 of `lane`, moved across lanes by DPP16 or DPP8; `None`
     /// where DPP disables the lane's write.
-    fn source0(
+    pub(crate) fn source0(
         &self,
         inst: &Instruction,
         src0: &Operand,

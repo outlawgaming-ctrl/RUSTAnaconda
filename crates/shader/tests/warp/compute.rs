@@ -31,9 +31,9 @@ use crate::corpus::compute::{
     appended, counted_by_reason, grid_program, head, interpreted_grid, interpreted_groups,
     interpreted_threads, interpreted_within, many_instances, narrow_passes, region_images,
     region_wave, regions_interpreted_within, stopped_by_reason, Group, APPEND_ENTRIES, GRIDS,
-    GROUPS, GROUP_APPENDS, GROUP_ATOMICS, GROUP_EXCHANGE, GROUP_FLAGS, GROUP_GATHERS, GROUP_PAIRS,
-    GROUP_SGPR, GROUP_STOPS, GROUP_WAITS, GROUP_WAITS_STEP_LIMIT, GROUP_WRITES, LAST_REGION_COPY,
-    REFUSED_OPCODE, REGIONS, THREE_REGION_WRITES,
+    GROUPS, GROUP_APPENDS, GROUP_ATOMICS, GROUP_EXCHANGE, GROUP_FLAGS, GROUP_GATHERS,
+    GROUP_HALF_WRITTEN, GROUP_PAIRS, GROUP_SGPR, GROUP_STOPS, GROUP_WAITS, GROUP_WAITS_STEP_LIMIT,
+    GROUP_WORDS, GROUP_WRITES, LAST_REGION_COPY, REFUSED_OPCODE, REGIONS, THREE_REGION_WRITES,
 };
 use crate::corpus::{memory, STEP_LIMIT};
 use anaconda_d3d12::gpu::blit::blob_bytes;
@@ -528,20 +528,28 @@ fn many_cases_of_a_shape_past_the_fxc_tables_run_as_the_interpreter_by_dxc() {
 /// which the last is partial.
 const GROUP_PASS_THREADS: [usize; 3] = [LANES, 2 * LANES, 2 * LANES + 9];
 
-/// Checks WARP passes of each group-shared program of the corpus, in the
+/// The group-shared programs of the corpus, each with its step limit, but
+/// for those of 16-bit accesses, which have a test of their own.
+const GROUP_PASSES: [(&[u32], u32); 6] = [
+    (GROUP_EXCHANGE, STEP_LIMIT),
+    (GROUP_FLAGS, STEP_LIMIT),
+    (GROUP_PAIRS, STEP_LIMIT),
+    (GROUP_ATOMICS, STEP_LIMIT),
+    (GROUP_WAITS, STEP_LIMIT),
+    (GROUP_WAITS, GROUP_WAITS_STEP_LIMIT),
+];
+
+/// Checks WARP passes of each group-shared program of `programs`, in the
 /// lowering and the shared-function lowering, in groups of each of
 /// [`GROUP_PASS_THREADS`], each at its step limit, against
 /// `anaconda_wave::group::Group`'s runs
 /// (§12.4 step 35), each entry compiled by `compile`.
-fn group_passes_as_interpreted(gpu: &GpuContext, compile: impl Fn(&str) -> Vec<u8>) {
-    for (program, step_limit) in [
-        (GROUP_EXCHANGE, STEP_LIMIT),
-        (GROUP_FLAGS, STEP_LIMIT),
-        (GROUP_PAIRS, STEP_LIMIT),
-        (GROUP_ATOMICS, STEP_LIMIT),
-        (GROUP_WAITS, STEP_LIMIT),
-        (GROUP_WAITS, GROUP_WAITS_STEP_LIMIT),
-    ] {
+fn group_passes_as_interpreted(
+    gpu: &GpuContext,
+    programs: &[(&[u32], u32)],
+    compile: impl Fn(&str) -> Vec<u8>,
+) {
+    for &(program, step_limit) in programs {
         for lowered in [
             lower_compute(program, step_limit),
             lower_compute_shared(program, step_limit),
@@ -559,12 +567,24 @@ fn group_passes_as_interpreted(gpu: &GpuContext, compile: impl Fn(&str) -> Vec<u
 }
 
 #[test]
+fn a_group_pass_of_16_bit_accesses_leaves_what_the_group_interpreter_does() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let programs = [GROUP_WORDS, GROUP_HALF_WRITTEN].map(|program| (program, STEP_LIMIT));
+    group_passes_as_interpreted(&gpu, &programs, |hlsl| {
+        blob_bytes(&compile(hlsl, PROFILE).unwrap()).to_vec()
+    });
+}
+
+#[test]
 fn a_group_pass_compiled_by_fxc_leaves_what_the_group_interpreter_does() {
     let _turn = turn();
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
-    group_passes_as_interpreted(&gpu, |hlsl| {
+    group_passes_as_interpreted(&gpu, &GROUP_PASSES, |hlsl| {
         blob_bytes(&compile(hlsl, PROFILE).unwrap()).to_vec()
     });
 }
@@ -577,7 +597,9 @@ fn a_group_pass_compiled_by_dxc_leaves_what_the_group_interpreter_does() {
             .and_then(|adapter| GpuContext::new(&adapter)));
     let dxc = require_dxc!(dxc::loaded());
     let target = dxc_profile(PROFILE).unwrap();
-    group_passes_as_interpreted(&gpu, |hlsl| dxc.compile(hlsl, ENTRY, target).unwrap());
+    group_passes_as_interpreted(&gpu, &GROUP_PASSES, |hlsl| {
+        dxc.compile(hlsl, ENTRY, target).unwrap()
+    });
 }
 
 /// Checks WARP passes of groups in waves of 32 lanes ([`narrow_passes`])

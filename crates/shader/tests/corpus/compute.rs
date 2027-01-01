@@ -281,6 +281,57 @@ pub const GROUP_ATOMICS: &[u32] = &[
     0xbf81_0000, // s_endpgm
 ];
 
+/// A group-shared program of the 16-bit accesses (§12.4 step 117): each
+/// thread `t` writes the low word of v3 to LDS word `t` and its high word to
+/// word `t + 256`, and lanes of each wave meet at words 512 to 515; waits;
+/// reads thread `t ^ 1`'s words, one of them into the high word of a copy of
+/// v3, then whole dwords; and reads at an odd byte, which stops every wave
+/// that gets there (`anaconda_wave::lds::UNALIGNED_WORD`). The last of 9
+/// lanes alone in their wave has no partner: that wave stops at the first
+/// read (`anaconda_wave::lds::UNWRITTEN`).
+pub const GROUP_WORDS: &[u32] = &[
+    0xd569_0003, // v_mul_lo_u32 v3, v0, 0x9e3779b9
+    0x0001_ff00,
+    0x9e37_79b9,
+    0x3402_0081, // v_lshlrev_b32_e32 v1, 1, v0
+    0xd87c_0000, // ds_write_b16 v1, v3
+    0x0000_0301,
+    0xda84_0200, // ds_write_b16_d16_hi v1, v3 offset:512
+    0x0000_0301,
+    0x3614_0086, // v_and_b32_e32 v10, 6, v0
+    0xd87c_0400, // ds_write_b16 v10, v3 offset:1024
+    0x0000_030a,
+    0xbf8a_0000, // s_barrier
+    0x3a04_0282, // v_xor_b32_e32 v2, 2, v1
+    0xd8f0_0000, // ds_read_u16 v5, v2
+    0x0500_0002,
+    0x7e0c_0303, // v_mov_b32_e32 v6, v3
+    0xda9c_0200, // ds_read_u16_d16_hi v6, v2 offset:512
+    0x0600_0002,
+    0x3608_02ff, // v_and_b32_e32 v4, 0xfc, v1
+    0x0000_00fc,
+    0xd8d8_0200, // ds_read_b32 v7, v4 offset:512
+    0x0700_0004,
+    0x3616_0084, // v_and_b32_e32 v11, 4, v0
+    0xd8d8_0400, // ds_read_b32 v12, v11 offset:1024
+    0x0c00_000b,
+    0xd8f0_0201, // ds_read_u16 v9, v4 offset:513
+    0x0900_0004,
+    0xbf81_0000, // s_endpgm
+];
+
+/// A group-shared program in which each thread writes the low word alone of a
+/// dword of its own, then reads the dword, whose other word no wave wrote
+/// (`anaconda_wave::lds::UNWRITTEN`).
+pub const GROUP_HALF_WRITTEN: &[u32] = &[
+    0x3402_0082, // v_lshlrev_b32_e32 v1, 2, v0
+    0xd87c_0000, // ds_write_b16 v1, v0
+    0x0000_0001,
+    0xd8d8_0000, // ds_read_b32 v2, v1
+    0x0200_0001,
+    0xbf81_0000, // s_endpgm
+];
+
 /// The step limit [`GROUP_WAITS`] is also run with: wave 0 meets it as it
 /// goes on from the barrier, after wave 1 has stopped.
 pub const GROUP_WAITS_STEP_LIMIT: u32 = 5;

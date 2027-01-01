@@ -27,14 +27,15 @@
 //!
 //! Refused by name: a byte as a half float, a modifier bit the opcode does
 //! not take, a clamp given by SDWA, an output modifier, whose effect rests on
-//! a field of the mode that is not carried, DPP, and the high word of an
-//! inline constant ([`INLINE_HIGH_WORD`](crate::access::INLINE_HIGH_WORD)).
+//! a field of the mode that is not carried, the abs and neg of a source DPP16
+//! moves, and the high word of an inline constant
+//! ([`INLINE_HIGH_WORD`](crate::access::INLINE_HIGH_WORD)).
 
 use crate::access::has_high_word;
 use crate::float::{self, Basis, Op, Output, Third, INFINITY, NAN, ONE, SIGN};
 use crate::mix::{whole, Part, Plan, Value};
 use crate::sdwa::{Field, SubDword};
-use crate::vector::{modifiers, split, DPP_REFUSES};
+use crate::vector::{modifiers, split};
 use crate::Refusal;
 use anaconda_rdna::table::Mods;
 use anaconda_rdna::{InputMods, Instruction, Modifiers, Operand};
@@ -200,7 +201,10 @@ fn written(inst: &Instruction) -> Result<Vec<SubDword>, Refusal> {
             vec![low, SubDword::half_result(Field::HIGH_WORD)]
         }
         Modifiers::Sdwa(sdwa) => vec![SubDword::written(sdwa, true)?],
-        Modifiers::Dpp16(_) | Modifiers::Dpp8(_) => return Err(DPP_REFUSES),
+        Modifiers::Dpp16(_) | Modifiers::Dpp8(_) => {
+            modifiers(inst, 0, Some(true))?;
+            vec![low]
+        }
         Modifiers::Vop3 { op_sel, .. } => {
             let taken = OP_SELS
                 .iter()

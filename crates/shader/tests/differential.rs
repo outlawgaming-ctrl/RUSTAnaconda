@@ -997,6 +997,46 @@ fn a_group_pass_runs_its_lds_atomics_lane_by_lane() {
 }
 
 #[test]
+fn a_group_pass_reads_the_words_its_threads_wrote() {
+    use anaconda_wave::lds::{UNALIGNED_WORD, UNWRITTEN};
+    use corpus::compute::{interpreted_groups, GROUP_HALF_WRITTEN, GROUP_WORDS};
+    // What the WARP group passes of the 16-bit accesses are compared with
+    // (§12.4 step 117).
+    let (waves, _) = interpreted_groups(GROUP_WORDS, 2 * LANES + 9, corpus::STEP_LIMIT);
+    for (n, (_, ran, ended)) in waves.iter().enumerate() {
+        let want = if n % 3 == 2 {
+            UNWRITTEN
+        } else {
+            UNALIGNED_WORD
+        };
+        assert!(
+            matches!(ended, Err(Error::Refused { refusal, .. }) if *refusal == want),
+            "wave {n}: {ended:?}"
+        );
+        assert_eq!(ran.lane_order_chosen, 1, "wave {n}");
+        if n % 3 == 2 {
+            continue;
+        }
+        for lane in 0..LANES {
+            let [own, other] = [lane, lane ^ 1].map(|lane| ran.vgpr(3, lane));
+            let at = format!("wave {n}, lane {lane}");
+            assert_eq!(ran.vgpr(5, lane), other & 0xffff, "{at}");
+            assert_eq!(ran.vgpr(6, lane), other & !0xffff | own & 0xffff, "{at}");
+            let [low, high] = [lane & !1, lane | 1].map(|lane| ran.vgpr(3, lane) >> 16);
+            assert_eq!(ran.vgpr(7, lane), high << 16 | low, "{at}");
+        }
+    }
+    // A dword with one word written has one that is not.
+    let (waves, _) = interpreted_groups(GROUP_HALF_WRITTEN, LANES, corpus::STEP_LIMIT);
+    for (_, _, ended) in &waves {
+        assert!(
+            matches!(ended, Err(Error::Refused { refusal, .. }) if *refusal == UNWRITTEN),
+            "{ended:?}"
+        );
+    }
+}
+
+#[test]
 fn a_group_pass_stopped_at_its_step_limit_is_counted_as_its_stops_buffer_counts_it() {
     use anaconda_measure::HatchTally;
     use anaconda_shader::{draw_stop_names, lower_compute, lower_compute_shared};
