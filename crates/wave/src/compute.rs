@@ -72,6 +72,14 @@ impl GroupForm {
         let in_x = if y * z == 1 { thread } else { thread % x };
         [in_x, thread / x % y, thread / (x * y) % z]
     }
+
+    /// Whether the group's numbers the form gives fit in the SGPRs from
+    /// `s[first]`, which is one itself also when it gives none: what a
+    /// host's launch block takes.
+    pub fn fits_sgprs(&self, first: usize) -> bool {
+        let given = self.group_numbers.iter().filter(|given| **given).count();
+        first + given.max(1) <= SGPRS
+    }
 }
 
 /// EXEC at launch for a group of `threads` threads: its first `threads`
@@ -182,6 +190,26 @@ mod tests {
             ..GROUP_THREADS.into()
         };
         launch_wave(&Wave64::new(), SGPRS - 1, [0; 3], form, 0);
+    }
+
+    #[test]
+    fn a_groups_numbers_fit_only_in_the_sgprs_there_are() {
+        let fits = |group_numbers, first| {
+            let form = GroupForm {
+                group_numbers,
+                ..GROUP_THREADS.into()
+            };
+            form.fits_sgprs(first)
+        };
+        for (numbers, last) in [
+            ([false; 3], SGPRS - 1),
+            ([true, false, false], SGPRS - 1),
+            ([true, false, true], SGPRS - 2),
+            ([true; 3], SGPRS - 3),
+        ] {
+            assert!(fits(numbers, last), "{numbers:?} from s{last}");
+            assert!(!fits(numbers, last + 1), "{numbers:?} past s{last}");
+        }
     }
 
     #[test]

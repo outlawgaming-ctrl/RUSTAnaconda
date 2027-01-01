@@ -337,25 +337,39 @@ pub fn mesh_pass_launch(
     Layout::default().mesh_launch(&wave, regions, image, first_group)
 }
 
-/// The launch block of one pass of a replayed compute dispatch (compute
-/// replay plan C4) whose first group is `first_group`: each `(sgpr,
-/// value)` of `sgprs`, every other register 0, the `regions` (as many as
-/// its entry's), the SGPR `group_sgpr` its groups' numbers start at and
-/// the dispatch's `groups`, as [`Layout::compute_launch`] makes it.
+/// The dwords each launch block of [`compute_pass_launches`] starts at a
+/// multiple of: the 16 bytes D3D12 aligns a raw buffer's view to.
+const LAUNCH_ALIGN_DWORDS: usize = 4;
+
+/// The launch blocks of the passes of a replayed compute dispatch (compute
+/// replay plan C4) whose first groups are `first_groups`, one after the
+/// other, and the dwords from one to the next: written as one piece, so a
+/// dispatch there is no room for takes none (docs/shader-draw-form.md §12.4
+/// step 82). Each has each `(sgpr, value)` of `sgprs`, every other register
+/// 0, the `regions` (as many as its entry's), the SGPR `group_sgpr` its
+/// groups' numbers start at and the dispatch's `groups`, as
+/// [`Layout::compute_launch`] makes it.
 ///
 /// Panics when an SGPR is past the file, or as that does.
-pub fn compute_pass_launch(
+pub fn compute_pass_launches(
     sgprs: &[(u8, u32)],
     regions: &[Region],
-    first_group: u32,
+    first_groups: impl Iterator<Item = u32>,
     group_sgpr: u8,
     groups: [u32; 3],
-) -> Vec<u32> {
+) -> (Vec<u32>, usize) {
     let mut wave = Wave64::new();
     for &(sgpr, value) in sgprs {
         wave.sgprs[usize::from(sgpr)] = value;
     }
-    Layout::default().compute_launch(&wave, regions, first_group, group_sgpr, groups)
+    let mut block = Layout::default().compute_launch(&wave, regions, 0, group_sgpr, groups);
+    block.resize(block.len().next_multiple_of(LAUNCH_ALIGN_DWORDS), 0);
+    let mut blocks = Vec::new();
+    for first_group in first_groups {
+        block[LAUNCH_FIRST_GROUP] = first_group;
+        blocks.extend_from_slice(&block);
+    }
+    (blocks, block.len())
 }
 
 /// The wave a replayed draw's launch block is made of: each `(sgpr,
@@ -1213,30 +1227,36 @@ mod tests {
     }
 
     #[test]
-    fn a_compute_pass_block_holds_its_sgprs_regions_first_group_and_group_sgpr() {
+    fn a_dispatchs_pass_blocks_follow_each_other_each_with_its_first_group() {
         let sgprs = [(8, 0x3456_7890), (2, 7)];
         let region = Region {
             base: 0x12_3456_0000,
             dwords: 0x40,
         };
         let regions = [region, Region::NONE, Region::NONE];
-        let block = compute_pass_launch(&sgprs, &regions, 128, 9, [100, 2, 1]);
+        let groups = [100, 2, 1];
+        let firsts = [0, 128, 5];
+        let (blocks, apart) =
+            compute_pass_launches(&sgprs, &regions, firsts.into_iter(), 9, groups);
+        assert_eq!(blocks.len(), 3 * apart);
+        assert_eq!(apart % LAUNCH_ALIGN_DWORDS, 0, "each bound on its own");
         let mut head = Wave64::new();
         head.sgprs[8] = 0x3456_7890;
         head.sgprs[2] = 7;
-        assert_eq!(
-            block,
-            Layout::default().compute_launch(&head, &regions, 128, 9, [100, 2, 1]),
-            "no primitive mask or M0: a compute wave is given none"
-        );
-        assert_eq!(block[LAUNCH_FIRST_GROUP], 128);
-        assert_eq!(block[LAUNCH_GROUP_SGPR], 9);
+        for (block, first) in blocks.chunks(apart).zip(firsts) {
+            // No primitive mask or M0: a compute wave is given none.
+            let alone = Layout::default().compute_launch(&head, &regions, first, 9, groups);
+            assert_eq!(block[..alone.len()], alone);
+            assert!(block[alone.len()..].iter().all(|&dword| dword == 0));
+        }
+        let (none, _) = compute_pass_launches(&sgprs, &regions, [].into_iter(), 9, groups);
+        assert!(none.is_empty(), "a dispatch of no groups has no pass");
     }
 
     #[test]
     #[should_panic(expected = "4 regions: an entry has 3 or 8")]
     fn a_compute_block_holds_an_entrys_count_of_regions() {
-        compute_pass_launch(&[], &[Region::NONE; 4], 0, 9, [1; 3]);
+        compute_pass_launches(&[], &[Region::NONE; 4], [0].into_iter(), 9, [1; 3]);
     }
 
     #[test]

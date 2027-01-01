@@ -35,7 +35,7 @@
 //! fresh ([`Unresolved::ComputeIndirectGpuWritten`], or
 //! [`Unresolved::ComputeIndirectStale`] after a refused writer) or past
 //! [`super::DISPATCH_GROUPS_MAX`] ([`Unresolved::ComputeIndirectRange`]),
-//! and with more groups in all than 32 bits count
+//! and with more groups in all than the host runs for one
 //! ([`Unresolved::ComputeGroups`]); the host refuses it for its launch
 //! SGPRs ([`super::resolve::dispatch_sgprs`]), and a host that makes no
 //! compute work as [`Unresolved::Compute`]. Each refused
@@ -135,6 +135,7 @@ use super::barrier::{
 use super::indirect::{
     Argument, Freshness, StaledBy, Staler, ViewWrite, Writer, Writes, Written, WrittenCounts,
 };
+use super::resolve::COMPUTE_GROUPS_MAX;
 use super::table::TableRead;
 use super::target::{bound_targets, Target, TargetKind};
 use super::{
@@ -267,9 +268,9 @@ pub enum Unresolved {
     /// [`super::DISPATCH_GROUPS_MAX`] in x, y or z: D3D12 takes no such
     /// dispatch, so the bytes are most likely not a count.
     ComputeIndirectRange,
-    /// A dispatch of more groups in all, x times y times z, than 32 bits
-    /// count: a pass numbers them by their place in the dispatch
-    /// ([`groups_in_all`], docs/shader-draw-form.md §12.4 step 82).
+    /// A dispatch of more groups in all, x times y times z, than the host
+    /// runs for one ([`groups_in_all`], docs/shader-draw-form.md §12.4 step
+    /// 82).
     ComputeGroups,
     /// A dispatch whose program's launch rows name a table slot that holds
     /// no view the host made when the queue read it at the execute: a view
@@ -2212,9 +2213,10 @@ fn compute_program(bound: &Bound) -> Result<usize, Unresolved> {
 }
 
 /// The groups of a dispatch of `groups` in x, y and z in all, or none past
-/// 32 bits.
+/// [`COMPUTE_GROUPS_MAX`].
 pub fn groups_in_all([x, y, z]: [u32; 3]) -> Option<u32> {
-    x.checked_mul(y)?.checked_mul(z)
+    let groups = x.checked_mul(y)?.checked_mul(z)?;
+    (groups <= COMPUTE_GROUPS_MAX).then_some(groups)
 }
 
 /// The dispatch of `groups` of compute `program` with the state `bound`
@@ -4764,22 +4766,17 @@ mod tests {
                 Command::ComputeRootConstants { index: 1, values },
             ]
         };
-        // More groups in all than 32 bits count, before the constants.
+        // More groups in all than are made, and than 32 bits count, before
+        // the constants.
         let max = DISPATCH_GROUPS_MAX;
-        let dispatch = Command::Dispatch {
-            x: max,
-            y: max,
-            z: 2,
-        };
-        let why = refused(&outside, dispatch, none());
-        assert_eq!(why, (Unresolved::ComputeGroups, 0));
-        let dispatch = Command::Dispatch {
-            x: max,
-            y: max,
-            z: 1,
-        };
-        let why = refused(&outside, dispatch, none());
-        assert_eq!(why, (Unresolved::Payload, 0), "groups in y and z are not");
+        for [x, y, z] in [[COMPUTE_GROUPS_MAX / 4 + 1, 2, 2], [1 << 15, 1 << 15, 4]] {
+            let why = refused(&outside, Command::Dispatch { x, y, z }, none());
+            assert_eq!(why, (Unresolved::ComputeGroups, 0), "{x} {y} {z}");
+        }
+        for [x, y, z] in [[COMPUTE_GROUPS_MAX / 4, 2, 2], [max, 1, 1]] {
+            let why = refused(&outside, Command::Dispatch { x, y, z }, none());
+            assert_eq!(why, (Unresolved::Payload, 0), "{x} {y} {z}");
+        }
         assert_eq!(refused(&outside, direct, none()), (Unresolved::Payload, 0));
         // Then the host's: each launch SGPR run in SGPR order, filled from
         // the root argument its map names.

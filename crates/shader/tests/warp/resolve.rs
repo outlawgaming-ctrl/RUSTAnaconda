@@ -1345,9 +1345,9 @@ fn count_list(table: Option<u64>, groups: [u32; 3]) -> Recording {
 /// lanes add lands in the title's bytes, and no other dword changes. It is
 /// counted made (each made dispatch counts `Hatch::ComputeLaunchAssumed`),
 /// with what its entry is said to assume, and no stop reached. One of more
-/// groups than 32 bits count, one with no table bound for the root table its launch map
-/// names, and one whose table lies in no title region, are refused by name
-/// and write nothing.
+/// groups than are made for one, one with no table bound for the root table
+/// its launch map names, and one whose table lies in no title region, are
+/// refused by name and write nothing.
 #[test]
 fn a_dispatch_through_the_resolver_writes_its_count_into_the_title_region() {
     let _turn = turn();

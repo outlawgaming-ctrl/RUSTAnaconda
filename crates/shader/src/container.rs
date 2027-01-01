@@ -380,6 +380,15 @@ impl Evidence {
     /// The launch of a compute program's groups of `threads` threads in x,
     /// y and z, as the record's launch word ([`LAUNCH_WORD_AT`]) asks for
     /// it, or why it is not followed.
+    ///
+    /// A record whose [`USER_SGPRS_AT`] dword has a low half other than 0
+    /// is refused for a group of more than one dimension. In run 334 that
+    /// half is 0x20 in 1,531 of 2,682 records and 0 in the rest, and each
+    /// of the 551 programs seen to stop at a 32-bit EXEC operation has it:
+    /// it marks waves of 32 lanes, by all that is seen, which nothing here
+    /// runs as such. A group in x alone with the mark is still run as waves
+    /// of 64 lanes, as it was before such groups were
+    /// (docs/shader-draw-form.md §12.4 step 82).
     fn group_form(&self, threads: [u32; 3]) -> Result<GroupForm, String> {
         let word = u32_at(&self.record, LAUNCH_WORD_AT, "compute launch word")
             .map_err(|e| format!("launch word not read: {e}"))?;
@@ -398,6 +407,15 @@ impl Evidence {
         let more_numbers = word >> LAUNCH_THREAD_NUMBERS_SHIFT & LAUNCH_THREAD_NUMBERS;
         if more_numbers == LAUNCH_THREAD_NUMBERS {
             return Err(format!("launch word {word:#x} of no known thread numbers"));
+        }
+        let mark = u32_at(&self.record, USER_SGPRS_AT, "wave size mark")
+            .map_err(|e| e.to_string())?
+            & LOW_HALF;
+        let [_, y, z] = threads;
+        if mark != 0 && [y, z] != [1, 1] {
+            return Err(format!(
+                "{threads:?} threads a group marked {mark:#x}, waves of 32 lanes"
+            ));
         }
         Ok(GroupForm {
             threads: threads.map(|n| n as usize),
@@ -1277,7 +1295,8 @@ impl fmt::Display for ComputeNotMade {
 /// not read, its threads a group not read ([`group_threads`]), more than
 /// [`COMPUTE_GROUP_WAVES`](crate::COMPUTE_GROUP_WAVES) waves a group
 /// (group shared), the record's launch word not read or asking for what no
-/// wave is given ([`LAUNCH_WORD_AT`]), the launch SGPR rows not read, then
+/// wave is given ([`LAUNCH_WORD_AT`]), a group of more than one dimension
+/// marked as of waves of 32 lanes, the launch SGPR rows not read, then
 /// the lowering's own refusal of the entry. The program is lowered given
 /// writable memory ([`crate::lower_compute`]), as a compute group's waves,
 /// which share an LDS and wait at barriers (docs/shader-draw-form.md §12.4
@@ -1459,7 +1478,9 @@ const LAUNCH_RUNS_SAID: usize = 8;
 /// launch, whether its entry is made or not (compute replay plan E, D):
 /// its threads a group, its user SGPRs, its user-SGPR rows counted by
 /// kind, and the launch SGPRs they fill (the first [`LAUNCH_RUNS_SAID`]
-/// runs) with the group's SGPR, or why they are not taken, then the
+/// runs) with the group's first SGPR, or why they are not taken, then which
+/// of its group's and its thread's numbers a wave is given
+/// ([`GroupForm`]), or why its launch word is not followed, and the
 /// `PSV0` runtime info past the threads, if any ([`psv0_past_threads`]).
 /// The raw rows are [`compute_rows_line`]'s.
 pub fn compute_launch_line(container: &[u8]) -> String {
@@ -1468,9 +1489,20 @@ pub fn compute_launch_line(container: &[u8]) -> String {
         Err(e) => return format!("launch not read: {e}"),
     };
     let evidence = &shader.evidence;
-    let threads = match evidence_threads(evidence) {
-        Ok(threads) => format!("{threads:?}"),
-        Err(why) => format!("not read ({why})"),
+    let (threads, numbers) = match evidence_threads(evidence) {
+        Ok(threads) => {
+            let numbers = match evidence.group_form(threads) {
+                Ok(form) => {
+                    let group = ["x", "y", "z"].iter().zip(form.group_numbers);
+                    let group: String = group.filter(|(_, n)| *n).map(|(axis, _)| *axis).collect();
+                    let thread = &"xyz"[..form.thread_numbers];
+                    format!(", group numbers {group:?}, thread numbers {thread:?}")
+                }
+                Err(why) => format!(", launch not followed: {why}"),
+            };
+            (format!("{threads:?}"), numbers)
+        }
+        Err(why) => (format!("not read ({why})"), String::new()),
     };
     let user_sgprs = match evidence.user_sgprs() {
         Ok(n) => n.to_string(),
@@ -1509,7 +1541,9 @@ pub fn compute_launch_line(container: &[u8]) -> String {
     let past = psv0_past_threads(evidence).map_or(String::new(), |dwords| {
         format!(", PSV0 info past the threads {dwords}")
     });
-    format!("threads a group {threads}, user SGPRs {user_sgprs}, rows {rows}, {launch}{past}")
+    format!(
+        "threads a group {threads}, user SGPRs {user_sgprs}, rows {rows}, {launch}{numbers}{past}"
+    )
 }
 
 /// The dwords of the `PSV0` part's runtime info after the threads a

@@ -177,7 +177,8 @@ pub enum ArgumentsRefusal {
     /// The waves buffer for a pass's wave states could not be made: the
     /// device's error is its own line.
     WavesBuffer,
-    /// No room in the launch ring for a pass's launch block.
+    /// No room in the launch ring for a draw's or a mesh pass's launch
+    /// block, or in the dispatches' for all those of a dispatch's passes.
     LaunchRing,
     /// No room in the stops ring for the stop slots.
     StopsRing,
@@ -189,7 +190,7 @@ impl fmt::Display for ArgumentsRefusal {
             ArgumentsRefusal::WaveCount => "a pass's waves count past 64 bits",
             ArgumentsRefusal::WavesBytes => "a pass's wave states are past 64 bits of bytes",
             ArgumentsRefusal::WavesBuffer => "the waves buffer could not be made",
-            ArgumentsRefusal::LaunchRing => "the launch ring has no room for a pass's block",
+            ArgumentsRefusal::LaunchRing => "the launch ring has no room for its blocks",
             ArgumentsRefusal::StopsRing => "the stops ring has no room for the stop slots",
         })
     }
@@ -392,7 +393,9 @@ mod tests {
         let line = said.first(key(program, ArgumentsRefusal::LaunchRing), Said::to_string);
         assert_eq!(
             line.as_deref(),
-            Some("compute program 3: arguments refused: the launch ring has no room for a pass's block")
+            Some(
+                "compute program 3: arguments refused: the launch ring has no room for its blocks"
+            )
         );
         assert!(said
             .first(

@@ -886,9 +886,9 @@ pub fn wanted_tables(
 
 /// Whether replay may make the dispatch `command` at `index` of
 /// `recording`, as far as the queue can tell before replay: not after a
-/// mark, a direct one whose groups in all 32 bits count, an indirect one whose
-/// argument was found in a buffer no copy marked. Replay refuses every
-/// other one before its tables are used: as marked, for its groups
+/// mark, a direct one of no more groups in all than are made, an indirect
+/// one whose argument was found in a buffer no copy marked. Replay refuses
+/// every other one before its tables are used: as marked, for its groups
 /// ([`super::replay::Unresolved::ComputeGroups`]), or for its argument
 /// (not read, or unordered: [`super::indirect::Written::freshness`]
 /// takes a copy's mark as never ordered).

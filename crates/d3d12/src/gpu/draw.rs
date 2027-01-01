@@ -1722,7 +1722,7 @@ impl DrawPipelines {
             eprintln!(
                 "[graphics] compute program {program}: a dispatch wants more than {COMPUTE_REGIONS_FIRST} regions; making its {COMPUTE_REGIONS}-region entry"
             );
-            let (dwords, threads, step_limit, counts) = (
+            let (dwords, group, step_limit, counts) = (
                 facts.program.clone(),
                 facts.group,
                 facts.step_limit,
@@ -1734,7 +1734,7 @@ impl DrawPipelines {
                     worker.enter(Stage::Lower);
                 }
                 let started = Instant::now();
-                let text = compute_entry_wide(&dwords, threads, step_limit);
+                let text = compute_entry_wide(&dwords, group, step_limit);
                 eprintln!(
                     "[graphics] compute program {program}: {COMPUTE_REGIONS}-region entry lowered in {} ms",
                     started.elapsed().as_millis()

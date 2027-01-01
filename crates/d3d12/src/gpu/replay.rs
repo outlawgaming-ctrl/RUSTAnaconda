@@ -76,7 +76,8 @@ use anaconda_memory::list::replay::{
     VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
 };
 use anaconda_memory::list::resolve::{
-    differing_texels, probe_points, texels_line, StopsRead, HANG_PIECES_LOGGED, PROBE_POINTS,
+    differing_texels, list_takes_passes, probe_points, texels_line, StopsRead, HANG_PIECES_LOGGED,
+    PROBE_POINTS,
 };
 use anaconda_memory::list::target::Target;
 use anaconda_memory::list::{
@@ -615,7 +616,7 @@ pub struct ComputeArguments {
     pub stops: u64,
     /// Each pass in order
     /// (`anaconda_memory::list::resolve::compute_passes`): its launch block
-    /// (`anaconda_shader::compute_pass_launch`) and its groups.
+    /// (`anaconda_shader::compute_pass_launches`) and its groups.
     pub passes: Vec<MeshPass>,
     /// The named table slots passed over with no region, their buffer in
     /// no held commit (`anaconda_memory::list::resolve::without_unheld`,
@@ -1103,6 +1104,7 @@ impl Replayer {
             unwaited: Vec::new(),
             ran: 0,
             splits: 0,
+            passes_held: 0,
             slots_passed_over: 0,
             heap_records: HeapRecordCounts::default(),
         };
@@ -1714,8 +1716,11 @@ struct Recorder<'a> {
     /// Made pieces a wait in this execute showed to have run
     /// ([`Resolve::pending_count`] after it).
     ran: usize,
-    /// Lists this execute split ([`Recorder::split_before_writing`]).
+    /// Lists this execute split ([`Recorder::split_before_writing`],
+    /// [`Recorder::split_before_passes`]).
     splits: u64,
+    /// Compute passes of the dispatches in the open list.
+    passes_held: usize,
     /// Named slots this execute's made dispatches passed over in no held
     /// commit (docs/shader-draw-form.md §12.4 step 48).
     slots_passed_over: u64,
@@ -1766,6 +1771,18 @@ impl Recorder<'_> {
         // SAFETY: a live buffer, held by the resolver until the list ran.
         let (start, bytes) = unsafe { (region.GetGPUVirtualAddress(), region.GetDesc().Width) };
         if self.list.is_none() || !reads_in(&self.read, start, bytes) {
+            return Ok(());
+        }
+        self.splits += 1;
+        self.submit_open()
+    }
+
+    /// Closes and submits the open list when a dispatch of `passes` more
+    /// would take it past the compute passes one list holds, as a list the
+    /// GPU works on for too long can lose the device ([`list_takes_passes`],
+    /// `anaconda_memory::list::resolve::COMPUTE_PASSES_MAX`).
+    fn split_before_passes(&mut self, passes: usize) -> Result<(), Unresolved> {
+        if list_takes_passes(self.passes_held, passes) {
             return Ok(());
         }
         self.splits += 1;
@@ -1823,6 +1840,7 @@ impl Recorder<'_> {
         // The pipelines stay in `kept` until the execute's last wait, which
         // comes after this list's.
         self.list = None;
+        self.passes_held = 0;
         self.read.clear();
         self.depth_bounds = NO_DEPTH_BOUNDS;
         match submitted {
@@ -2369,6 +2387,7 @@ impl Recorder<'_> {
         for (more, _) in &arguments.more {
             self.split_before_writing(more)?;
         }
+        self.split_before_passes(arguments.passes.len())?;
         let list = self.list()?;
         let ComputeArguments {
             pipeline,
@@ -2452,6 +2471,7 @@ impl Recorder<'_> {
             list.ResourceBarrier(&back);
         }
         self.kept.push(pipeline);
+        self.passes_held += passes.len();
         // Counted only once the dispatch is made.
         self.slots_passed_over += slots_passed_over;
         self.heap_records.add(heap_records);

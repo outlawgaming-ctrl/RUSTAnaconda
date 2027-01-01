@@ -2566,8 +2566,8 @@ compute, and drawn from what the waves exported.
    resolver makes a decoded dispatch. Title memory's placed buffers
    allow unordered access beside cross-adapter use, so a dispatch writes
    the title's bytes in place. A group in y or z is refused
-   (`ComputeGroups`, after `ComputeIndirect`; made since step 82). The api keeps each made
-   compute entry and hands it to the host once
+   (`ComputeGroups`, after `ComputeIndirect`; made since step 82). The
+   api keeps each made compute entry and hands it to the host once
    (`Descriptions::compute`; since step 76, what lowers it); a compute
    pipeline whose entry is not made counts `Hatch::PipelineMissing` where
    the run's GPU makes pipelines at creation.
@@ -2582,8 +2582,9 @@ compute, and drawn from what the waves exported.
    and runs the dispatch in passes of at
    most `COMPUTE_GROUPS_PER_PASS` (128, as many waves as a mesh pass;
    proposed, not measured), each with its own launch block
-   (`compute_pass_launch`: the SGPRs, the region, the pass's first group
-   and the group's SGPR; `Arguments` when the ring is full), in the
+   (`compute_pass_launches` since step 82: the SGPRs, the region, the
+   pass's first group and the group's SGPR; `Arguments` when the ring is
+   full), in the
    resolver's one `waves` buffer, grown to the largest pass. Around the
    passes the region goes from the common state to unordered access and
    back after a UAV barrier, so later reads see the writes; `waves` takes
@@ -2805,7 +2806,7 @@ compute, and drawn from what the waves exported.
    tables in one fold of each list (`table::wanted_tables`) and reads a
    made program's dispatch tables only where replay may make it: not
    after a mark, not a direct one of groups in y or z (since step 82, of
-   more groups in all than 32 bits count), not an indirect
+   more groups in all than are made), not an indirect
    one whose argument was not found or that a copy marked. Indirect mesh
    arguments past the first 16 are read for the non-zero log only once a
    dispatch was made in the run, and each buffer is noted in the write
@@ -7841,7 +7842,7 @@ compute, and drawn from what the waves exported.
     programs of the 3D scene that run 334 refused, 348 were refused for
     their thread group (8x8x1, 8x4x1, 16x16x1, 4x4x4 and others) and 17 for
     groups in y. The whole run counted 274,572 `ComputeUndescribed` and
-    13,880 `ComputeGroups` refusals. By their records, 868 more of the run's
+    13,880 `ComputeGroups` refusals. By their records, 643 more of the run's
     2,682 compute programs pass these checks now.
 
     **What the record says.** A compute record's dword at +0x78 is the
@@ -7870,11 +7871,33 @@ compute, and drawn from what the waves exported.
     dispatch's groups in x and in y, from which the entry makes each group's
     numbers. They come after the regions' headers, so nothing else in the
     block moved and the draws' and mesh passes' blocks are as before. A
-    dispatch of 320 by 180 groups is 450 passes. A pass's block takes 1 KiB
-    of the launch ring, so the ring is now 8 MiB (proposed, not measured)
-    where 1 MiB held 1,024 passes an execute; past it a dispatch is refused
-    `Arguments`, as before. The queue reads the tables of a dispatch in y or
-    z for making (`may_be_made`).
+    dispatch of 320 by 180 groups is 450 passes. The queue reads the tables
+    of a dispatch in y or z for making (`may_be_made`).
+
+    **Room for them, and a bound.** Run 334 logs up to 11,394 passes of the
+    dispatches this step allows in one frame, and it logs only the first
+    refused dispatches of each program. Draws and dispatches took their
+    launch blocks from one ring of 1 MiB, 1 KiB a pass, so 1,024 passes
+    would have left the rest of the execute, draws too, refused as
+    `Arguments`. Three rules keep what ran before running:
+    - The dispatches have a launch ring of their own, 8 MiB (proposed, not
+      measured), and the draws keep theirs. When the dispatches' is full,
+      later dispatches of that execute are refused `Arguments`, those that
+      ran before this step too, and no draw is. The ring of the stop counts
+      stays shared, as a dispatch takes one piece of it for all its passes.
+    - A dispatch's blocks are one piece of the ring, 592 bytes a pass or 656
+      on a wide entry (`compute_pass_launches`), so one refused for room
+      takes none and a smaller one after it may still fit. 31 dispatches of
+      450 passes fit in an execute.
+    - One dispatch runs at most 1,024 passes, 131,072 groups
+      (`COMPUTE_GROUPS_MAX`, proposed), and a host list holds at most as
+      many: a dispatch that would pass it starts a new list
+      (`Recorder::split_before_passes`), one more submission and wait, in
+      the count of split lists. Before, no execute could hold more. Without
+      the bound an indirect count of garbage could ask for any number of
+      passes, and a list that the GPU works on past the driver's time limit
+      can lose the device, which ends replay for the run. The largest dispatch
+      run 334 logged, 320 by 360 groups, takes 900.
 
     **What ran before launches as before.** The entry of a program of one
     dimension has the same statements but for the group's numbers, made from
@@ -7888,17 +7911,28 @@ compute, and drawn from what the waves exported.
     is not the record's, one that asks for scratch memory's offset or the
     group's size in an SGPR, one of the undefined count of thread numbers
     (all `ComputeUndescribed`; none of the 2,682 has one); a group of more
-    than 256 threads (`ComputeGroupShared`, 54 programs, as before); a
-    dispatch of more groups in all than 32 bits count (`ComputeGroups`). No
-    switch and no new hatch.
+    than one dimension whose record is marked as of waves of 32 lanes
+    (`ComputeUndescribed`, 225 programs, 108 of them among the scene's 348);
+    a group of more than 256 threads (`ComputeGroupShared`, 54 programs, as
+    before); a dispatch of more than 131,072 groups in all
+    (`ComputeGroups`). No switch and no new hatch.
+
+    **The mark of 32 lanes** is the low half of the dword at +0x14: 0x20 in
+    1,531 of the 2,682 records and 0 in the rest. Each of the 551 programs
+    seen to stop at a 32-bit EXEC operation has it and none without it does;
+    no document names it. Such a program read as waves of 64 lanes can be
+    wrong with no stop: a compare writes two SGPRs where it means one. So
+    the 225 stay refused, by this name, until a step runs waves of 32 lanes.
+    The 1,300 of one dimension that have the mark got an entry before this
+    step and still run as waves of 64 lanes, which nothing counts: that step
+    must settle them too.
 
     **Limits.** By the scene notes' count only 10 of the 982 need nothing
     else: the others go on to stop or be refused for images, a second root
-    table or the wave32 form. 108 of the 348 are wave32 programs, which are
-    still decoded as wave64 ones, as the made programs of one dimension
-    that are wave32 already were; that is a later step. The cost of 450
-    passes on a graphics card is not measured; making their launch blocks
-    took 1.4 us each in a release build in a container.
+    table or waves of 32 lanes. The cost of 450 passes on a graphics card is
+    not measured. An execute may now hold 14 times the passes it could, in
+    lists of at most as many as before, so a frame may take much longer, and
+    one list past the driver's limit is not ruled out.
 
     Proof: unit tested: each lane's numbers over partial, whole and several
     waves; the numbers given only as the record asks; each refusal above;
@@ -7909,14 +7943,22 @@ compute, and drawn from what the waves exported.
     wrapped, every thread number or group number given, a later number past
     the SGPRs not caught, the entry's x, y and z lines, both of its filters,
     its counts read one dword early, the counts left out of the block or
-    shifted, each of the word's four refusals, its two fields not read, and
-    the 32-bit count and the y and z refusal at replay and at the queue. Run
-    on a software adapter in a container, not on a graphics card: the five
-    dispatches in both lowerings, and the corpus's programs of one
-    dimension, in passes of three groups, with each register, the memory and
-    the stops as the interpreter's. Written for WARP and not yet run there:
-    the same five dispatches, and one of 780 groups in x, y and z through
-    the resolver. Not run in the game. To read from the next run: how far
-    the `ComputeUndescribed` and `ComputeGroups` counts fall, the `first
-    made dispatch: groups [x, y, z] in n passes` lines, and any `the launch
-    ring has no room` line.
+    shifted, each of the word's four refusals, its two fields not read, the
+    mark of 32 lanes not refused, refused in one dimension too or looked for
+    in y alone, the 32-bit count and the y and z refusal at replay and at
+    the queue, the most groups at replay, the group's numbers past the
+    SGPRs, a list taking any number of passes or one fewer, a pass's block
+    without its first group or not aligned, a refused piece of a ring taking
+    room, and the log line without the numbers. Run on a software adapter in
+    a container, not on a graphics card: the five dispatches in both
+    lowerings, and the corpus's programs of one dimension, in passes of
+    three groups, with each register, the memory and the stops as the
+    interpreter's. Written for WARP and not yet run there: the same five
+    dispatches, and one of 780 groups in x, y and z through the resolver.
+    The split of a list for its passes and the dispatches' own ring are
+    compiled for Windows only, with no test there of a full ring or a split.
+    Not run in the game. To read from the next run: how far the
+    `ComputeUndescribed` and `ComputeGroups` counts fall, the `first made
+    dispatch: groups [x, y, z] in n passes` lines, any `the launch ring has
+    no room` line, the count of split lists, and the group and thread
+    numbers the launch line of each compute program now names.

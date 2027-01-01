@@ -65,7 +65,8 @@
 //!   description with why). A texture no made draw has drawn to holds
 //!   none of the title's texels (`Hatch::PlaceholderTexture`).
 //! - Each draw's launch block and `stops` buffers are pieces of two rings
-//!   mapped for the CPU: the launch ring in an upload heap, the stop ring
+//!   mapped for the CPU: the launch ring in an upload heap (a dispatch's
+//!   launch blocks are one piece of a ring of their own), the stop ring
 //!   in a custom write-back heap the GPU writes as a UAV, zeroed on the CPU
 //!   before the list and read after its fence (`Hatch::ShaderStopped`).
 //! - A mesh draw (docs/shader-draw-form.md §12.4 step 4) is resolved as
@@ -97,7 +98,7 @@
 //!   `COMPUTE_REGIONS` and runs on the wide entry when it is given more
 //!   than three, else on the default one (`Memory` past them), then one
 //!   launch block for each of its passes
-//!   ([`compute_passes`], [`compute_pass_launch`]), the shared `waves`
+//!   ([`compute_passes`], [`compute_pass_launches`]), the shared `waves`
 //!   buffer and a piece of the stop ring, read as a draw's is.
 
 use super::blit::{buffer_desc, committed, committed_on, shader_visible_heap};
@@ -146,9 +147,9 @@ use anaconda_memory::list::ViewHeap;
 use anaconda_memory::list::{IndexBuffer, PlanChanged};
 use anaconda_memory::sections::{run_sections, Access};
 use anaconda_memory::Descriptions;
-use anaconda_pipeline::launch::{SourceKind, SGPR_FILE};
+use anaconda_pipeline::launch::SourceKind;
 use anaconda_shader::{
-    compute_pass_launch, draw_launch, mesh_pass_launch, ImageSite, Region, COMPUTE_REGIONS,
+    compute_pass_launches, draw_launch, mesh_pass_launch, ImageSite, Region, COMPUTE_REGIONS,
     COMPUTE_REGIONS_FIRST, MISS_DWORDS,
 };
 use anaconda_texture::Description;
@@ -165,12 +166,18 @@ const _: () = {
     assert!(DSV_TEXTURE2DARRAY == D3D12_DSV_DIMENSION_TEXTURE2DARRAY.0 as u32);
 };
 
-/// Bytes of the launch ring: the launch blocks of one execute's draws and
-/// dispatches.
-// Proposed, not measured: a compute pass's block takes two ring pieces, so
-// this holds 8192 passes an execute, 18 dispatches of 320 by 180 groups.
+/// Bytes of the launch ring: the launch blocks of one execute's draws.
+// Proposed, not measured: a draw's block takes two ring pieces, so this
+// holds 1,024 draws an execute, as before the dispatches had a ring of
+// their own. Measure it in the next scene run (rule 19).
+const LAUNCH_RING_BYTES: u64 = 1 << 20;
+/// Bytes of the dispatches' own launch ring: the launch blocks of one
+/// execute's compute passes, which take no room of its draws
+/// (docs/shader-draw-form.md §12.4 step 82).
+// Proposed, not measured: a pass's block is 592 bytes, or 656 on a wide
+// entry, so this holds 31 dispatches of 320 by 180 groups an execute.
 // Measure it in the first run that makes such dispatches (rule 19).
-const LAUNCH_RING_BYTES: u64 = 8 << 20;
+const COMPUTE_LAUNCH_RING_BYTES: u64 = 8 << 20;
 /// Bytes of the stop ring: the `stops` buffers of one execute's draws and
 /// dispatches.
 // Proposed, not measured. Measure it with LAUNCH_RING_BYTES.
@@ -253,6 +260,7 @@ struct Inner {
     /// Each view of a texture, or `None` when it could not be made.
     views: HashMap<(TextureKey, TargetView), Option<View>>,
     launch: Ring,
+    compute_launch: Ring,
     stops: Ring,
     /// The draws since the last [`Resolve::ran`], each by its stop ring
     /// piece and what its slots count.
@@ -446,13 +454,12 @@ impl DrawResolver {
             Type: D3D12_HEAP_TYPE_UPLOAD,
             ..Default::default()
         };
-        let launch = Ring::new(
-            &device,
-            &upload,
-            buffer_desc(LAUNCH_RING_BYTES),
-            D3D12_RESOURCE_STATE_GENERIC_READ,
-            "launch",
-        )?;
+        let launch_ring = |bytes, what| {
+            let state = D3D12_RESOURCE_STATE_GENERIC_READ;
+            Ring::new(&device, &upload, buffer_desc(bytes), state, what)
+        };
+        let launch = launch_ring(LAUNCH_RING_BYTES, "launch")?;
+        let compute_launch = launch_ring(COMPUTE_LAUNCH_RING_BYTES, "compute launch")?;
         // The CPU zeroes and reads it, the GPU writes it as a UAV: no copy
         // and no barrier.
         let write_back = D3D12_HEAP_PROPERTIES {
@@ -489,6 +496,7 @@ impl DrawResolver {
                 shown: None,
                 views: HashMap::new(),
                 launch,
+                compute_launch,
                 stops,
                 pending: Vec::new(),
                 pending_at: HashMap::new(),
@@ -1840,14 +1848,15 @@ impl Resolve for DrawResolver {
         };
         let launch = &facts.launch;
         // `descriptions` is outside code: a group SGPR past the file would
-        // panic in the launch block.
+        // panic in the launch block, and the entry gives its waves none of
+        // the group's numbers when one is.
         let group_sgpr = u8::try_from(launch.user_sgprs)
             .ok()
-            .filter(|&sgpr| u16::from(sgpr) < SGPR_FILE)
+            .filter(|&sgpr| facts.group.fits_sgprs(sgpr.into()))
             .ok_or_else(|| {
                 if self.inner.lock().unwrap().said.first_time(Said::GroupSgpr(program)) {
                     eprintln!(
-                        "[graphics] resolve: compute program {program}: the group's number in s{}, past the SGPRs",
+                        "[graphics] resolve: compute program {program}: the group's numbers from s{} are past the SGPRs",
                         launch.user_sgprs
                     );
                 }
@@ -2113,18 +2122,21 @@ impl Resolve for DrawResolver {
         let bytes = compute_waves_bytes(waves, facts.wave_dwords)
             .ok_or_else(|| inner.arguments_refused(what, ArgumentsRefusal::WavesBytes))?;
         let waves = self.waves(&mut inner, what, bytes)?;
-        let mut passes = Vec::new();
-        for (first, groups) in compute_passes(groups) {
-            let block = compute_pass_launch(&sgprs, &regions, first, group_sgpr, dispatch.groups);
-            let at = inner
-                .launch
-                .write(&block)
-                .ok_or_else(|| inner.arguments_refused(what, ArgumentsRefusal::LaunchRing))?;
-            passes.push(MeshPass {
-                launch: inner.launch.address + at,
-                groups,
-            });
-        }
+        // One piece for all its passes, so a dispatch refused for room
+        // takes none.
+        let firsts = compute_passes(groups).map(|(first, _)| first);
+        let (blocks, block_dwords) =
+            compute_pass_launches(&sgprs, &regions, firsts, group_sgpr, dispatch.groups);
+        let at = inner
+            .compute_launch
+            .write(&blocks)
+            .ok_or_else(|| inner.arguments_refused(what, ArgumentsRefusal::LaunchRing))?;
+        let launches = (inner.compute_launch.address + at..)
+            .step_by(block_dwords * std::mem::size_of::<u32>());
+        let passes: Vec<_> = compute_passes(groups)
+            .zip(launches)
+            .map(|((_, groups), launch)| MeshPass { launch, groups })
+            .collect();
         let slots = facts.stop_names[0].len();
         // A wide entry reports a missed address after its slots (§12.4
         // step 56).
@@ -2490,6 +2502,7 @@ impl Resolve for DrawResolver {
         inner.filled.clear();
         let execute = inner.executes;
         inner.launch.free(execute);
+        inner.compute_launch.free(execute);
         inner.stops.free(execute);
         inner.retired.clear();
         // Read with `inner` let go: `title_dwords` takes the held lock.

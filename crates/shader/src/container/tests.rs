@@ -1558,7 +1558,8 @@ fn a_launch_line_of_a_long_table_is_short_and_holds_no_raw_row() {
         line,
         "threads a group [64, 1, 1], user SGPRs 7, rows 302 (kind 0 x1, kind 3 x20, kind 4 \
          x280, kind 5 x1), launch s4 from root table 0, s5 from root constants 1, s6 from the \
-         view heap, group s7, PSV0 info past the threads [00000000]"
+         view heap, group s7, group numbers \"x\", thread numbers \"x\", PSV0 info past the \
+         threads [00000000]"
     );
     assert!(line.len() < 300, "{} bytes", line.len());
     // More than eight runs: the rest are counted.
@@ -2025,6 +2026,23 @@ fn a_compute_program_is_refused_by_the_first_reason_in_order() {
         matches!(&refused, Err(ComputeNotMade::Undescribed(why)) if why.starts_with("launch word not read: ")),
         "{refused:?}"
     );
+    // A group of more than one dimension marked as of waves of 32 lanes;
+    // one in x alone is still made.
+    let mut marked = record.clone();
+    put(&mut marked, USER_SGPRS_AT, 10 << HIGH_HALF_SHIFT | 0x20);
+    let shader = fssm_with(&[COMPUTE_TEST_SLOT], &marked, &code, &tail);
+    let of = |threads| {
+        entry_as_refused(&container_with_psv0(
+            &shader,
+            &psv0(PSV0_INFO_SIZE, threads),
+        ))
+        .map(|_| ())
+    };
+    for threads in [[8, 8, 1], [8, 1, 8]] {
+        let why = format!("{threads:?} threads a group marked 0x20, waves of 32 lanes");
+        assert_eq!(of(threads), Err(undescribed(&why)));
+    }
+    assert_eq!(of([64, 1, 1]), Ok(()));
     // Launch rows not read: a row kind no table has.
     let mut bad_row = tail.clone();
     bad_row[..DWORD].copy_from_slice(&0x7fu32.to_le_bytes());
@@ -2079,12 +2097,29 @@ fn a_compute_launch_line_says_the_threads_rows_and_launch_made_or_not() {
     assert_eq!(
         line,
         "threads a group [64, 1, 1], user SGPRs 10, rows 1 (kind 1 x1), launch s[8:9] from \
-         root view 0, group s10, PSV0 info past the threads [00000000]"
+         root view 0, group s10, group numbers \"x\", thread numbers \"x\", PSV0 info past the \
+         threads [00000000]"
     );
     // A runtime info that ends at the threads has nothing past them.
     let second = psv0(PSV0_INFO_WITH_THREADS as u32, [64, 1, 1]);
     let line = compute_launch_line(&compute_container(&program, &second));
-    assert!(line.ends_with(", group s10"), "{line}");
+    assert!(
+        line.ends_with(", group s10, group numbers \"x\", thread numbers \"x\""),
+        "{line}"
+    );
+    let word = |word| compute_launch_line(&compute_container_launched(&program, &second, word));
+    let line = word(launch_word(10, 0b101, 3));
+    assert!(
+        line.ends_with(", group numbers \"xz\", thread numbers \"xyz\""),
+        "{line}"
+    );
+    let line = word(launch_word(9, 1, 1));
+    assert!(
+        line.ends_with(
+            ", launch not followed: launch word 0x92 of 9 user SGPRs, where the record has 10"
+        ),
+        "{line}"
+    );
     assert_eq!(
         compute_rows_line(&container),
         "user SGPR table [[00000001, 00000000, 00000002, 00000000, 00000008]]"

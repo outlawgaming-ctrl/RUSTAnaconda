@@ -1567,6 +1567,24 @@ pub fn mesh_passes(groups: u32) -> impl Iterator<Item = (u32, u32)> {
 // that makes dispatches (rule 19).
 pub const COMPUTE_GROUPS_PER_PASS: u32 = MESH_GROUPS_PER_PASS * GROUP_WAVES as u32;
 
+/// The most host passes one compute dispatch runs in, and the dispatches of
+/// one host list together ([`list_takes_passes`]): a list the GPU works on
+/// past the driver's time limit can lose the device, and with it every
+/// replay after (docs/shader-draw-form.md §12.4 step 82).
+// Proposed, not measured: what one execute's launch ring held before step
+// 82. The largest dispatch run 334 logged, 320 by 360 groups, takes 900.
+// Measure a pass's GPU time in the first run that makes such dispatches
+// (rule 19).
+pub const COMPUTE_PASSES_MAX: u32 = 1024;
+/// The most groups in all of a dispatch that is made.
+pub const COMPUTE_GROUPS_MAX: u32 = COMPUTE_PASSES_MAX * COMPUTE_GROUPS_PER_PASS;
+
+/// Whether a host list that holds `held` compute passes takes a dispatch
+/// of `more`, or must be submitted before it.
+pub fn list_takes_passes(held: usize, more: usize) -> bool {
+    held + more <= COMPUTE_PASSES_MAX as usize
+}
+
 /// The host passes of a compute dispatch of `groups` groups in all, the
 /// ones of x, y and z counted x fastest, then y, then z, as
 /// [`mesh_passes`] gives a mesh draw's, at most
@@ -2090,6 +2108,15 @@ mod tests {
         );
         assert_eq!(compute_waves_bytes(3, 10), Some(3 * 10 * 4));
         assert_eq!(compute_waves_bytes(u64::MAX, 2), None);
+    }
+
+    #[test]
+    fn a_host_list_takes_dispatches_up_to_the_most_passes() {
+        let most = COMPUTE_PASSES_MAX as usize;
+        assert_eq!(compute_passes(COMPUTE_GROUPS_MAX).count(), most);
+        assert!(list_takes_passes(0, most), "the largest dispatch alone");
+        assert!(list_takes_passes(most - 450, 450));
+        assert!(!list_takes_passes(most - 449, 450));
     }
 
     #[test]
