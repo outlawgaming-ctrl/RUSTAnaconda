@@ -461,7 +461,8 @@ pub struct GivenRegion<R> {
     pub opened_for: OpenedFor,
 }
 
-/// Why [`dispatch_regions`] gives a dispatch no regions.
+/// Why [`heap_region`], [`table_regions`] or [`dispatch_regions`] gives a
+/// dispatch no regions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RegionsRefusal<R, E> {
     /// A region could not be opened, for the opener's reason.
@@ -532,6 +533,12 @@ pub enum RegionsRefusal<R, E> {
         /// The earlier region.
         region: R,
     },
+    /// The table starts at or above 4 GiB and its low half plus its named
+    /// slots' bytes cross 4 GiB, as [`RegionsRefusal::HeapCarries`].
+    TableCarries {
+        /// The table.
+        table: NamedTable,
+    },
 }
 
 /// The region a dispatch whose launch names the view `heap` is given for
@@ -544,11 +551,12 @@ pub enum RegionsRefusal<R, E> {
 /// every region stops the wave, counted. Refused, before anything is
 /// opened, as [`RegionsRefusal::HeapCarries`] when the wave's sum of the
 /// heap's low half and an offset would carry into a high half that is
-/// not the heap's. The heap's region comes second, before any buffer's,
-/// so only `first` can serve a heap address taken by its low half:
-/// refused as [`RegionsRefusal::Shadowed`] when it would serve one at
+/// not the heap's. The heap's region comes second, so only `first` can
+/// serve an address in it taken by its low half: refused as
+/// [`RegionsRefusal::Shadowed`] when it would serve any of the heap's at
 /// another true address ([`low_span_misreads`]); where `first` truly lies
-/// inside the heap's span it serves those addresses their own bytes.
+/// inside the heap's span it serves those addresses their own bytes. The
+/// heap's bytes past that region are [`table_regions`]' to check.
 /// Then refused as [`RegionsRefusal::Open`] when none is opened.
 pub fn heap_region<R: Clone, E>(
     first: &R,
@@ -556,10 +564,7 @@ pub fn heap_region<R: Clone, E>(
     open: impl FnOnce(u64) -> Result<R, E>,
     span: impl Fn(&R) -> (u64, u64),
 ) -> Result<Option<R>, RegionsRefusal<R, E>> {
-    // Below 4 GiB the carried sum is the heap's true address.
-    let carries =
-        heap.start >> u32::BITS != 0 && u64::from(heap.start as u32) + heap.bytes > LOW_HALF_SPAN;
-    if carries {
+    if low_sum_carries(heap.start, heap.bytes) {
         return Err(RegionsRefusal::HeapCarries { heap });
     }
     let (base, len) = span(first);
@@ -621,12 +626,13 @@ pub fn named_tables(
 /// a table by its low half, widened against each region in order, so these
 /// come before any buffer's: a title's buffer commit can span over half of
 /// the 4 GiB window, and would serve a table after it its own bytes.
-/// Refused as [`RegionsRefusal::TableShadowed`] when a region before the
-/// one that holds a table's slot would serve it at another address, as
+/// Refused as [`RegionsRefusal::TableCarries`] as a heap is, as
+/// [`RegionsRefusal::TableShadowed`] when a region before the one that
+/// holds a table's slot would serve it at another address, as
 /// [`RegionsRefusal::Shadowed`] when a region opened here would so serve
-/// the heap's bytes past the heap's own region, which no region before
-/// serves, and when a region is past `most` or cannot be opened: the
-/// launch names the table, so its waves are taken to read it.
+/// bytes of the heap that no region before holds, and when a region is
+/// past `most` or cannot be opened: the launch names the table, so its
+/// waves are taken to read it.
 pub fn table_regions<R: Clone, E>(
     mut given: Vec<GivenRegion<R>>,
     tables: &[NamedTable],
@@ -643,11 +649,28 @@ pub fn table_regions<R: Clone, E>(
         let (base, len) = span(region);
         low_span_misreads(at, end.saturating_sub(at), base, len)
     };
-    let heap_rest = heap.and_then(|heap| {
-        let (base, len) = span(&given[holder(&given, heap.start)?].region);
-        Some((heap, base + len, heap.start.saturating_add(heap.bytes)))
-    });
+    let misreads_heap = |given: &[GivenRegion<R>], region: &R, heap: ViewHeap| {
+        let mut at = heap.start;
+        let end = at.saturating_add(heap.bytes);
+        while at < end {
+            if let Some(held) = holder(given, at) {
+                let (base, len) = span(&given[held].region);
+                at = base + len;
+                continue;
+            }
+            let bases = given.iter().map(|g| span(&g.region).0);
+            let next = bases.filter(|&base| base > at).fold(end, u64::min);
+            if misreads(region, at, next) {
+                return true;
+            }
+            at = next;
+        }
+        false
+    };
     for &table in tables {
+        if low_sum_carries(table.address, table.bytes) {
+            return Err(RegionsRefusal::TableCarries { table });
+        }
         let mut at = table.address;
         let end = at.saturating_add(table.bytes);
         while at < end {
@@ -660,10 +683,8 @@ pub fn table_regions<R: Clone, E>(
                 }
                 let region =
                     open(at).map_err(|why| RegionsRefusal::TableNotOpened { table, why })?;
-                if let Some((heap, rest, end)) = heap_rest {
-                    if misreads(&region, rest, end) {
-                        return Err(RegionsRefusal::Shadowed { heap, region });
-                    }
+                if let Some(heap) = heap.filter(|&heap| misreads_heap(&given, &region, heap)) {
+                    return Err(RegionsRefusal::Shadowed { heap, region });
                 }
                 given.push(GivenRegion {
                     region,
@@ -897,7 +918,7 @@ impl<R> HeapRecordsGiven<R> {
 
 /// The regions a dispatch is given for the buffers of its heap records
 /// `buffers` (docs/shader-draw-form.md §12.4 step 52), after `given`, its
-/// table's, view heap's and named buffers' ([`dispatch_regions`]), at
+/// tables', view heap's and named buffers' ([`dispatch_regions`]), at
 /// most `most` in all. Each buffer's span is walked from its base: a byte
 /// a given region holds moves on to that region's end; else, in a held
 /// commit (`held`), the region `open` gives there is added, opened for
@@ -1312,6 +1333,13 @@ pub fn table_shadowed(handle: u64, base: u64, len: u64) -> bool {
 
 /// The bytes one 32-bit low half spans: 4 GiB.
 const LOW_HALF_SPAN: u64 = 1 << u32::BITS;
+
+/// Whether the wave's 64-bit sum of the low half of `at` and an offset
+/// into its `bytes` bytes carries into a high half that is not theirs.
+/// Below 4 GiB the carried sum is the true address.
+fn low_sum_carries(at: u64, bytes: u64) -> bool {
+    at >> u32::BITS != 0 && u64::from(at as u32) + bytes > LOW_HALF_SPAN
+}
 
 /// Whether any of `bytes` bytes from `at`, taken by the low half of each
 /// address and widened against the region of `len` bytes at `base`
@@ -3598,7 +3626,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_buffer_past_fewer_than_the_widest_regions_wants_a_wider_entry() {
+    fn only_a_table_or_buffer_past_fewer_than_the_widest_regions_wants_a_wider_entry() {
         let buffer = slot_buffer(3, 0x40);
         let past = RegionsRefusal::<u8, ()>::PastMost {
             buffer,
@@ -4293,6 +4321,37 @@ mod tests {
         let given = table_regions(table_given(REGIONS[0]), &[table], None, MOST, open, span);
         let why = format!("{:#x} not held", COMMITS[1].0 + COMMITS[1].1);
         assert_eq!(given, Err(RegionsRefusal::TableNotOpened { table, why }));
+        // So for the first table, whose region holds its first slot only.
+        let first = table_at(0, COMMITS[1].0 - DESCRIPTOR_BYTES as u64);
+        let given = table_regions(table_given(COMMITS[0]), &[first], None, MOST, open, span);
+        let given = given.unwrap();
+        assert_eq!(given[1].region, COMMITS[1]);
+        assert_eq!(given[1].opened_for, OpenedFor::LaterTable(0));
+    }
+
+    #[test]
+    fn a_table_above_4_gib_whose_low_half_crosses_4_gib_carries() {
+        let commit = (0x2_fff0_0000, 0x20_0000);
+        let first = table_given((0x5_2000_0000, 0x1000));
+        // Its second slot's sum is 0x1_0000_0000, a true address in this
+        // later buffer's commit.
+        let beside = (0x1_0000_0000, 0x1000);
+        let open = |at| open_in(&[commit, beside], at);
+        let given = |given, table| table_regions(given, &[table], None, MOST, open, span);
+        let over = table_at(1, 0x3_0000_0000 - DESCRIPTOR_BYTES as u64);
+        let refused = Err(RegionsRefusal::TableCarries { table: over });
+        assert_eq!(given(first.clone(), over), refused);
+        // So in a region given already, as the first table's is.
+        assert_eq!(given(table_given(commit), over), refused);
+        // Up to the line exactly does not carry.
+        let to_line = table_at(1, 0x3_0000_0000 - 2 * DESCRIPTOR_BYTES as u64);
+        assert_eq!(given(first.clone(), to_line).map(|g| g.len()), Ok(2));
+        // Below 4 GiB the sum is the slot's true address.
+        let low = (0xfff0_0000, 0x20_0000);
+        let open = |at| open_in(&[low], at);
+        let table = table_at(1, LOW_HALF_SPAN - DESCRIPTOR_BYTES as u64);
+        let given = table_regions(first, &[table], None, MOST, open, span);
+        assert_eq!(given.map(|g| g.len()), Ok(2));
     }
 
     #[test]
@@ -4336,6 +4395,27 @@ mod tests {
         let open = |_| Ok::<_, String>(over_own);
         let given = table_regions(first.clone(), &[table], Some(heap), MOST, open, span);
         assert_eq!(given.map(|g| g.len()), Ok(MOST));
+        // A first region that truly lies in the heap's second half serves
+        // its bytes before the table's would; those beside it are in none.
+        let past_own = |held: (u64, u64), commit: (u64, u64)| {
+            let mut given = first.clone();
+            given[0].region = held;
+            let table = table_at(1, commit.0 + commit.1 - 0x40);
+            let open = |_| Ok::<_, String>(commit);
+            let given = table_regions(given, &[table], Some(heap), MOST, open, span);
+            given.map(|g| g.len())
+        };
+        let shadowed = |region| Err(RegionsRefusal::Shadowed { heap, region });
+        let longer = (above.0, 0x20_0000);
+        assert_eq!(past_own(own, longer), Ok(MOST), "all of the half");
+        let middle = (own.0 + 0x4_0000, 0xb_0000);
+        let after_it = (above.0 + 0xf_0000, 0x1_0000);
+        assert_eq!(past_own(middle, after_it), shadowed(after_it));
+        let end = (own.0 + 0x8_0000, 0x10_0000);
+        let over_end = (above.0 + 0x8_0000, 0x20_0000);
+        assert_eq!(past_own(end, over_end), Ok(MOST), "its end");
+        let between = (above.0, 0x8_0000);
+        assert_eq!(past_own(end, between), shadowed(between));
     }
 
     #[test]

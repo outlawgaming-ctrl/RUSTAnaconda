@@ -848,10 +848,7 @@ impl DrawResolver {
     /// `why`, the first time it is refused for that reason.
     fn memory_refused_once(&self, program: usize, why: RegionRefusal) {
         let mut inner = self.inner.lock().unwrap();
-        if let Some(line) = inner
-            .said
-            .first(Said::Memory(program, why), Said::to_string)
-        {
+        if let Some(line) = inner.said.memory_refused(program, why) {
             eprintln!("[graphics] resolve: {line}");
         }
     }
@@ -861,8 +858,7 @@ impl DrawResolver {
     /// §12.4 step 41): each named slot's dwords and the held commit of its
     /// buffer, the regions its tables, view heap and named buffers want
     /// folded with no cap, and each table's and the heap's commit, opening
-    /// nothing. Evidence only: whether more regions or tables as regions
-    /// are needed.
+    /// nothing. Evidence only: whether more regions are needed.
     fn tables_wanted_once(
         &self,
         program: usize,
@@ -1241,8 +1237,8 @@ fn arena_said(held: &title_memory::Held, at: u64) -> String {
     format!("in commit {base:#x}+{len:#x}, {committed}, {open}")
 }
 
-/// The refusal a resolve line names for `refusal`, a [`table_regions`] or
-/// [`dispatch_regions`] one over writable regions.
+/// The refusal a resolve line names for `refusal`, a [`heap_region`],
+/// [`table_regions`] or [`dispatch_regions`] one over writable regions.
 fn regions_refusal(refusal: RegionsRefusal<WritableRegion, RegionRefusal>) -> RegionRefusal {
     let named = |b: SlotBuffer| {
         let span = Span {
@@ -1286,6 +1282,7 @@ fn regions_refusal(refusal: RegionsRefusal<WritableRegion, RegionRefusal>) -> Re
         RegionsRefusal::TableShadowed { table, region } => {
             table_refusal(table, TableRefusal::Shadowed(region.span()))
         }
+        RegionsRefusal::TableCarries { table } => table_refusal(table, TableRefusal::Carries),
         RegionsRefusal::BufferShadowed { buffer, region } => {
             let (buffer, parameter, slot) = named(buffer);
             RegionRefusal::BufferShadowed {

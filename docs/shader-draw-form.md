@@ -3094,9 +3094,9 @@ compute, and drawn from what the waves exported.
    tables and their named slots only: a heap, or a buffer a heap record
    names, outside them stops the wave, counted as any other read outside
    them, and the dispatch is still counted made. Neither the heap's low
-   half nor a compute table's is checked for aliasing into the first
+   half nor a compute table's was checked for aliasing into the first
    region from another 4 GiB window (`table_shadowed` is checked for
-   draws only; a `shortcut:` in `dispatch_sgprs`). A dispatch refused
+   draws only) until steps 43 and 80. A dispatch refused
    with no view heap bound logs its own line, once per program
    (`Said::ViewHeapUnbound`). The extra heap reads are not measured with
    `anaconda-measure`; measure them against the local baseline in the
@@ -4447,12 +4447,12 @@ compute, and drawn from what the waves exported.
     program's writes are not known, as before; one test pins it.
     **Evidence:** the first made dispatch's line names the heap's
     region, or says the heap lies in region 0; step 41's regions-wanted
-    line spans the heap's true bytes. No switch and no hatch: nothing is skipped or
-    approximated. Not built: giving a region to the buffer a heap record
-    names, which the host cannot know before the wave runs (a load
-    through it in no region stops as any such load does); a later
-    table's low half is not checked for aliasing (step 80 does); a read-only
-    binding for the heap's region. The heap's region is bound as the
+    line spans the heap's true bytes. No switch and no hatch: nothing is
+    skipped or approximated. Not built: giving a region to the buffer a
+    heap record names, which the host cannot know before the wave runs (a
+    load through it in no region stops as any such load does); a later
+    table's low half is not checked for aliasing (step 80 does); a
+    read-only binding for the heap's region. The heap's region is bound as the
     others are, as written: the replay moves its commit to unordered
     access and back and may split the execute before it, though the wave
     only reads it, and the commit is opened during the execute even when
@@ -7846,9 +7846,10 @@ compute, and drawn from what the waves exported.
     the named buffers get theirs (`dispatch_regions`), then the learned
     commits and the heap records, as before. A table is taken as far as
     the program's rows name its slots; where those run into the next
-    commit, that one is given too. A dispatch whose tables all lie in the
-    regions it has keeps them. One that had its table's commit from a
-    buffer keeps the same regions, the table's now before the buffers'.
+    commit, that one is given too, for the first table as for the others.
+    A dispatch whose tables all lie in the regions it has keeps them. One
+    that had its table's commit from a buffer keeps the same regions, the
+    table's now before the buffers'.
 
     **Why before the buffers.** A table's SGPR holds the low half of its
     handle, and a wave widens it against each region in order. The
@@ -7858,17 +7859,25 @@ compute, and drawn from what the waves exported.
     run where the two overlap would read the buffer's bytes as
     descriptors.
 
-    **What is refused**, each as `Memory` and logged once a program and
-    reason: a table whose named slots, by their low halves, land in a
-    region before the one that holds them, at an address not their own
-    (the check step 43 left open); a table whose region would serve the
-    view heap's bytes past the heap's own region so; and a table whose
-    region cannot be opened. All 6,419 dispatches run 334 logged with a
-    second table had it in a held commit, and so had run 330's 6,482. A
-    table past the default entry's three regions starts the program's
-    wide entry (step 46) and is refused as compiling until that is made;
-    the slot survey is not run for it, as it cannot lift it. No switch and
-    no hatch: nothing is skipped or approximated.
+    **What is refused**, each as `Memory` and logged once a program, root
+    parameter and kind, as a table in a ring has another handle at nearly
+    every dispatch (`Said::Table`): a table whose named slots, by their
+    low halves, land in a region before the one that holds them, at an
+    address not their own (the check step 43 left open); a table at or
+    above 4 GiB whose low half plus its named bytes crosses 4 GiB, as step
+    43 refuses such a heap, since the wave's sum is then a true address
+    another region may hold; a table whose region would so serve bytes of
+    the view heap that no region before it holds; and a table whose region
+    cannot be opened. These hold for the first table too: one whose named
+    slots run past its commit into none was made before, and is refused
+    now. Each of the 14,064 tables of the dispatches run 334 logged starts
+    4,096 slots or more before its commit's end and over 2 GiB before a
+    4 GiB line. All 6,419 of those dispatches with a second table had it
+    in a held commit, and so had run 330's 6,482. A table past the default
+    entry's three regions starts the program's wide entry (step 46) and is
+    refused as compiling until that is made; the slot survey is not run
+    for it, as it cannot lift it. No switch and no hatch: nothing is
+    skipped or approximated.
 
     **Limits.** 1,258 of those 1,451 programs also name the view heap.
     In both runs the heap, the first table and the second lie in three
@@ -7887,9 +7896,11 @@ compute, and drawn from what the waves exported.
     dispatch whose tables are held keeping its regions; a table past the
     most refused by its parameter and asking for the wide entry; the
     shadow check, on every named slot and against the regions before the
-    table's only; a table through two commits; the heap's later bytes,
-    and only those no region before serves; the tables a launch names and
-    how far. Also unit tested: that a table after a buffer commit which
+    table's only; a table through two commits, the first one too; a table
+    whose low half crosses 4 GiB, and not one below 4 GiB or up to the
+    line; the heap's bytes no region before holds, and only those; the
+    tables a launch names and how far; a refused table said once whatever
+    its handle. Also unit tested: that a table after a buffer commit which
     would serve it is refused, and before it is given; the refusals'
     lines. That the resolver asks for the tables first is Windows code,
     proved only by the WARP test. Written for WARP in Windows CI,
