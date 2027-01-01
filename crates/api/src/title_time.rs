@@ -19,7 +19,8 @@ pub(crate) enum Work {
     /// A whole compute pipeline-state create call, its log lines and its
     /// object made.
     ComputeCreate,
-    /// Lowering a shader seen for the first time for its log line.
+    /// Reading a shader seen for the first time for its log lines, and
+    /// lowering it too in a run that surveys its shaders.
     ShaderReport,
     /// Making a pipeline's vertex or mesh and pixel entries.
     DrawEntries,

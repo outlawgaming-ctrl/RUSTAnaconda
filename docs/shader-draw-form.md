@@ -1302,9 +1302,10 @@ method is proven.
   write mask. Deleted when target contents are carried.
 - New `ANACONDA_SHADER_SURVEY`: `Kind::Debug`, a flag, off by default. On,
   the survey (§10) is made and logged the first time each distinct shader
-  is seen: a second pass over the shader, so it slows the start. It has no
-  hatch: it skips, forces and approximates nothing, and what is lowered is
-  the same either way.
+  is seen, and the shader's own line says what stops it (§12.4 step 72):
+  two passes over the shader, so it slows the start. It has no hatch: it
+  skips, forces and approximates nothing, and the entries made are the
+  same either way.
 
 ### 9.8 Not known
 
@@ -1694,8 +1695,9 @@ Status: built, compiled and unit tested, the provenance parts too. Not run
 in the game.
 
 Lowering follows only what a wave can reach, and an instruction that stops
-every wave has no successor. So the `stops at:` list of a shader's line is
-its first stop on each path, and what lies behind is unseen. The survey
+every wave has no successor. So the `stops at:` list of a shader's line
+(said in a survey run only, §12.4 step 72) is its first stop on each path,
+and what lies behind is unseen. The survey
 (`anaconda_shader::survey`) shows it, in counts, so the order of the work
 on the title's shaders rests on what they hold.
 
@@ -2307,9 +2309,9 @@ compute, and drawn from what the waves exported.
    no longer mark their list, so the work after them in the list is made;
    a count out of range, another slot 61 form, or a call while not
    recording still marks it. The
-   `[shader]` line of each primitive shader already names what stops its
-   wave-form lowering. That line names only the first stop on each path
-   (the walk ends there) and also names sites that stop only for some
+   `[shader]` line of each primitive shader names, in a run that surveys its
+   shaders (step 72), what stops its wave-form lowering. That line names
+   only the first stop on each path (the walk ends there) and also names sites that stop only for some
    values, so it is a frontier, not the list of what is owed; the survey
    (§10) gives the whole list.
 2. Built. The interpreter runs `s_barrier` as nothing (exact while every
@@ -7257,36 +7259,85 @@ compute, and drawn from what the waves exported.
     may refuse a pipeline that was drawn. No switch. Proof: compiled for
     Linux; the carried state, the two refusals, the pipelines told apart,
     the count (made, refused, indexed, a failed host) and the line unit
-    tested, each guard removed in turn and its test seen failing. Not run
-    in the game: the fill's colour has never been logged, so the frames may
-    stay black if it is black, as a loading screen's may be. To read from
-    the next run: description 50450's draw line (blend, write mask, depth
-    test, facing asked for) and probe, no refusal "state not carried:
-    rectangle with cull mode 3", whether any says "differ by face", and
-    captures of the loading frames and of the menu frames after them, which
-    it may change too.
-69. Measured: the host's work inside the calls the title makes while it
-    loads. The black frames of step 68 are loading screens, and the title
-    stays on them far longer than it did: its application state 1 came 55 s
-    into run 327 and 14.6 s into run 84, its state 3 at 87 s and 19 s. A
-    title thread that creates a pipeline state waits while the host lowers
-    its shaders: each shader once for its log line, each vertex and pixel
-    pair once for its entries, each compute program for its entry and again
-    for the survey of what it may write. How the time splits is not known,
-    and it is measured before any of it is moved (coding rule 10).
-    `crates/api/src/title_time.rs` counts seven kinds of work, each with
-    its number, total and longest: the whole graphics and compute create
-    calls with their log lines, the four lowerings inside them, and the
-    storage requests served. The parts are also in their whole, and the
-    totals add up every thread's time, so they can pass the clock's. A
-    `[measure] title calls` line follows the memory and sections lines
-    through the run (`ANACONDA_MEMORY_LINE_FRAMES`) and at its end, so the
-    lines before and after the title's state lines give what the loading
-    took. Nothing is skipped, moved or cached; each piece of work costs two
-    clock reads and one short lock. To read from the next run: which of the
-    seven grows with the loading screens. The first candidate to move is
-    the compute write survey, to the first use of its program. Proof:
-    compiled for Linux; each call unit tested to count under its own name
-    and in its order, each timer removed in turn, and names swapped between
-    timers, and the test seen failing. Not run in the game; nothing
-    measured yet.
+    tested, each guard removed in turn and its test seen failing. Run 334
+    (built from cc2d1e0, marked dirty, `ANACONDA_PLACEHOLDER_FILL` off): the
+    fill is made (4,205 draws counted as assumed over 4,880 frames), and no
+    line says "rectangle with cull mode 3" or "differ by face". Its probe reads
+    the layer as opaque black before it (after description 3's draw) and as 0
+    in all four channels after it, at each of five points, so it draws and its
+    colour is transparent black: it empties the UI layer, which 50451 then lays
+    over the swap target with ONE and INV_SRC_ALPHA. So the loading frames stay
+    black (85 of 119 captures by file size, two opened, both 0 in all four
+    channels where run 327's had alpha 255) because the title draws nothing
+    else in them. Two movies are open from 50 s to 81 s, over 21 of the 85, and
+    the host serves a one-frame stand-in for each, so a console may show a
+    picture there. What changed is what the layer hides: the captured menu
+    frames held alpha 255 everywhere in run 329, and of the eight read in run
+    334 six hold 21 to 52 between the menu's bars and two hold 244 (a fade, by
+    the look of it). So the scene can show through once its passes draw. Not
+    seen by a person.
+69. Measured: the host's work inside the calls the title makes while it loads.
+    The black frames of step 68 are loading screens, and the title stays on
+    them far longer than it did: its application state 1 came 55 s into run 327
+    and 14.6 s into run 84, its state 3 at 87 s and 19 s. A title thread that
+    creates a pipeline state waits while the host lowers its shaders: each
+    shader once for its log line (until step 72), each vertex and pixel pair
+    once for its entries, each compute program for its entry and again for the
+    survey of what it may write. How the time splits was not known, and it is
+    measured before any of it is moved (coding rule 10).
+    `crates/api/src/title_time.rs` counts seven kinds of work, each with its
+    number, total and longest: the whole graphics and compute create calls with
+    their log lines, the four lowerings inside them, and the storage requests
+    served. The parts are also in their whole, and the totals add up every
+    thread's time, so they can pass the clock's. A `[measure] title calls` line
+    follows the memory and sections lines through the run
+    (`ANACONDA_MEMORY_LINE_FRAMES`) and at its end, so the lines before and
+    after the title's state lines give what the loading took. Nothing is
+    skipped, moved or cached; each piece of work costs two clock reads and one
+    short lock. Proof: compiled for Linux; each call unit tested to count under
+    its own name and in its order, each timer removed in turn, and names
+    swapped between timers, and the test seen failing. Run 334 (built from
+    cc2d1e0, marked dirty), totals over every thread at its end:
+
+    | Work | Number | Total | Longest |
+    |---|---|---|---|
+    | graphics creates | 81,506 | 494.9 s | 0.2 s |
+    | compute creates | 2,689 | 336.7 s | 3.0 s |
+    | of both, shader reports | 25,501 | 302.8 s | 0.9 s |
+    | of graphics, draw entries | 24,059 | 260.2 s | 0.1 s |
+    | of compute, entries | 2,683 | 102.1 s | 0.7 s |
+    | of compute, write surveys | 2,683 | 135.6 s | 3.0 s |
+    | storage requests | 143,609 | 36.0 s | 0.1 s |
+
+    These calls run through the whole of the loading. Divided by the clock they
+    keep 8 to 15 threads busy with compute creates from 21 s to 49 s, and then
+    close to five with graphics creates from 49 s to 78 s and from 94 s to 156
+    s; 64.2 s of the graphics creates came before the first line at 21 s. 82 of
+    the 85 black captures of step 68 fall in those stretches, which end as the
+    menus come. That the title waits for the calls, and not for something that
+    runs beside them, is likely and not shown. Storage takes under a tenth as
+    much.
+72. Built: a shader is lowered for its log line only in a run that surveys its
+    shaders. Run 334 gave the shader reports of step 69 302.8 s of the 831.6 s
+    its threads spent in create calls, the most of any part: each distinct
+    shader was lowered whole, as a wave, to write how many instructions were
+    lowered and what stops it on its `[shader]` line, and nothing else read
+    that lowering. `container::report` now makes it, like the survey it is the
+    start of (§10), only with `ANACONDA_SHADER_SURVEY`. Without it the line
+    ends after the stage and size. The lines of the draw and compute entries
+    still say what stops those that are made; what stops a program whose entry
+    is not made (865 compute programs in run 334 have no entry line) takes a
+    survey run to see. No hatch: what is lowered for the title is the same.
+    Expected from the numbers above, at most, as the shader is still read and
+    its evidence written: the compute creates lose 29% of their time and the
+    graphics creates 41% or a little more. What is left is work the title's
+    pipelines need only once they are used. Run 334's replay and resolve lines
+    name 376 of 79,682 descriptions and 987 of 2,682 compute programs; draws
+    refused before the host looks at their description are not in the 376, so
+    how many are used is still to be counted. So the next cut is to make a
+    pipeline's entries, and a program's entry and write survey, at their first
+    use; it changes when descriptions get their numbers and is a step of its
+    own. Proof: compiled for Linux; the line unit tested with and without the
+    survey, and the test seen failing before the change. Not run in the game.
+    To read from the next run: the shader reports' total, and when the title's
+    state 1 and 3 come (50.2 s and 78.3 s in run 334).

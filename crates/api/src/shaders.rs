@@ -1,7 +1,7 @@
 //! What the shader translator makes of each shader the title gives
 //! pipeline creation (design.md §5 step 5): a line per shader for the run
-//! log, so a run shows which instructions the translator still owes the
-//! title's own shaders, and a line per graphics pipeline on whether its
+//! log, which with `ANACONDA_SHADER_SURVEY` says which instructions the
+//! translator still owes it, and a line per graphics pipeline on whether its
 //! draw entries are made (docs/shader-draw-form.md §8 step 6) and, where
 //! the run's GPU makes draw pipelines (`ANACONDA_DRAW_PIPELINES`), whether
 //! it made one from them. Each graphics pipeline whose draw entries are
@@ -395,7 +395,7 @@ impl CodeHash {
 }
 
 /// What [`report`] said of each container already seen, so a shader many
-/// pipelines share is lowered once.
+/// pipelines share is reported on once.
 static REPORTS: Mutex<BTreeMap<CodeHash, String>> = Mutex::new(BTreeMap::new());
 
 /// The line `reports` holds for `code`, made by `report` when it holds
@@ -2261,7 +2261,7 @@ pub(crate) fn of_compute(description: &[u8]) -> (String, Option<ComputeForm>) {
     for first in first {
         eprintln!("[shader] {first}");
     }
-    // A line of its own, so a census of the line above reads it unchanged.
+    // A line of its own, as the line above is the same for every stage.
     if let Some(program) = program {
         eprintln!("[shader] compute program {program}: {len:#x} bytes at {address:#x}");
     }

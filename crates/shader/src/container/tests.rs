@@ -578,12 +578,12 @@ fn a_report_names_the_stage_the_size_and_what_stops_the_program() {
             vec![]
         )
     );
-    // Not asked for: the same first line, and no survey is made.
+    // Not asked for: the program is not lowered, so nothing is said of its
+    // stops, and no survey is made.
     assert_eq!(
         report(&container(&[FLOAT_SINE, ENDPGM]), false),
         (
-            "hardware stage 5, 2 dwords, 0 instructions lowered, stops at: v_sin_f32_e32 x1"
-                .to_string(),
+            "hardware stage 5, 2 dwords".to_string(),
             vec![evidence(&[FLOAT_SINE, ENDPGM])]
         )
     );
