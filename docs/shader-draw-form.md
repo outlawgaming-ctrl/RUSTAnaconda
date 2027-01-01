@@ -7589,3 +7589,14 @@ compute, and drawn from what the waves exported.
     default and wide choosing apart, and the typed stores not weighed.
     Shared atomics and gathers are not run on WARP. Run in the game as
     above; no picture compared.
+78. Built, the title's file is freed once its image is laid out. `run`
+    held the file's bytes, its parse, its scan and its patch plan in
+    locals until the title ended, though `Loaded` owns all that it needs
+    of them. They are now made in a block that gives only `Loaded`. The
+    file is 114.6 MiB of Rust heap; 114.6, 73.7 and 1.7 MiB of it were
+    still resident at the end of runs 335, 336 and 338, as Windows had
+    written the rest out. No switch, no hatch: nothing read them. Proof:
+    the borrow checker, as nothing that outlives the block borrows from
+    it. No test: there is no new logic. Not run in the game. To read from
+    the next run: the Rust heap on the memory line of frame 40, 1,120 to
+    1,188 MiB in runs 335, 336 and 338, lower by about 115.
