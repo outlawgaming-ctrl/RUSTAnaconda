@@ -9765,8 +9765,8 @@ compute, and drawn from what the waves exported.
     each atomic leave the interpreter's bits, compiled by FXC. That run found
     what reading had not: FXC takes a hexadecimal literal as unsigned, so a
     signed clamp between two of them gave its upper limit. The same tests
-    run on WARP in Windows CI, not yet with these programs. Not run in the
-    game or on a real card.
+    pass on WARP in Windows CI with these programs, the group of atomics by
+    FXC and by DXC. Not run in the game or on a real card.
 
     **To read from the next run:** no stop line should say `opcode not run by
     the reference interpreter` at one of these. `a load from memory the wave
