@@ -422,9 +422,11 @@ pub struct CompileCounts {
     /// Entries queued now: compute entries DXC compiles, compute entries
     /// FXC compiles, draw entries DXC compiles, draw entries FXC compiles.
     pub queued: [usize; 4],
-    /// Entries queued now that are urgent: what a mesh draw waits on.
+    /// Entries queued now that are urgent: what a mesh draw waits on, and
+    /// the entries of refused plain draws (docs/shader-draw-form.md §12.4
+    /// step 70).
     pub queued_urgent: usize,
-    /// Of those, the entries in a tier above urgent: what a refused mesh
+    /// Of those, the entries in the two mesh tiers: what a refused mesh
     /// dispatch waits on (docs/shader-draw-form.md §12.4 step 51).
     pub queued_wanted: usize,
     /// Entries queued now in the wide tier: the wide compute entries of
@@ -470,8 +472,11 @@ pub struct PipelineCounts {
     pub never_queued_descriptions: usize,
     /// Compute programs and mesh pipeline descriptions marked urgent.
     pub marked: usize,
-    /// Of those marks, the ones that flagged an entry still compiling:
-    /// a mark finds none when its entries are done or not compiled aside.
+    /// Of those marks, and of the raises of a refused draw's or mesh
+    /// dispatch's pipeline (docs/shader-draw-form.md §12.4 steps 51 and
+    /// 70), which `marked` leaves out, the ones that flagged an entry still
+    /// compiling: a mark finds none when its entries are done or not
+    /// compiled aside.
     pub flagged: u64,
     /// Of those marks, the ones whose compile a mark started, not a
     /// dispatch or draw.

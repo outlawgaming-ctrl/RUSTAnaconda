@@ -1296,7 +1296,7 @@ impl DrawPipelines {
     /// above [`Tier::Urgent`] from now (`ANACONDA_MESH_TIERS`). Until
     /// then both are stored as `Urgent`; the wanted mesh pipeline
     /// counters and lines count either way, and the queue's wanted count
-    /// reads 0 while no job is stored above urgent.
+    /// reads 0 while no job is stored in a mesh tier.
     pub fn mesh_tiers(&mut self) {
         self.tiers_as_urgent = false;
     }
@@ -1308,7 +1308,8 @@ impl DrawPipelines {
         self.wide_not_first = true;
     }
 
-    /// `tier` as stored in a job's mark: urgent at most unless the tiers are on.
+    /// `tier` as stored in a job's mark: a mesh tier as urgent unless the
+    /// mesh tiers are on.
     fn stored(&self, tier: Tier) -> Tier {
         if self.tiers_as_urgent {
             tier.as_urgent()
@@ -1348,8 +1349,8 @@ impl DrawPipelines {
 
     /// Starts description `description`'s pipeline if it is new, as its
     /// first draw would ([`described`](DrawPipelines::described)), and
-    /// raises each of its entries still compiling aside to `tier`: a mesh
-    /// draw of it waits on them (§12.4 steps 39 and 51). Raised to
+    /// raises each of its entries still compiling aside to `tier`: a draw
+    /// or mesh draw of it waits on them (§12.4 steps 39, 51 and 70). Raised to
     /// [`Tier::MeshRefused`] while aside, it is wanted: logged now, and
     /// again when made ([`note_made`](DrawPipelines::note_made)). As
     /// [`urgent_compute`](DrawPipelines::urgent_compute): the result is
