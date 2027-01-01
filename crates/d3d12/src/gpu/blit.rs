@@ -108,7 +108,7 @@ unsafe fn copy_rows(
 ///
 /// # Safety
 /// The list is open, and both resources live until the GPU has run it.
-pub(crate) unsafe fn copy_level(
+pub unsafe fn copy_level(
     list: &ID3D12GraphicsCommandList,
     (buffer, placed): (&ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT),
     (texture, level): (&ID3D12Resource, u32),

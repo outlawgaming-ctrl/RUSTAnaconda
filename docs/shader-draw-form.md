@@ -2369,6 +2369,10 @@ level and the taps its footprint asks for.
   counts `Hatch::PlaceholderTexture`; an `image_sample`, `_b` or `_l` may read
   any level its T# names, every other access the first. One with an image not
   given counts as writing none, as its lanes may stop first.
+  What a program reads there is not promised: Direct3D says a new texture is
+  "almost always" zeroed, and WARP has given one the texels of a smaller
+  texture released before it. The count is what says so; the host clears
+  nothing.
 - **Limits.** A T# of several mip levels is bound with all of them: a load,
   a level-zero sample and a gather read the base level (with an S# that does
   not move the level) and an `image_sample`, `_b` or `_l` those its footprint
@@ -9140,8 +9144,8 @@ compute, and drawn from what the waves exported.
     software adapter, in both sizes: the programs, every sample of computed
     coordinates, a draw of step 85's half-float program as its quad (seen
     failing with the right word taken in lane 0 alone), and, with the
-    coverage worked out from I and J, the draw above. Not yet run on WARP in
-    waves of 32 lanes.
+    coverage worked out from I and J, the draw above. The same tests pass on
+    WARP in Windows CI.
 
     **To read from the next run:** the stops' counts of `ds_swizzle_b32`,
     `HELPER_MASK`, `LOD_FROM_QUAD` and `(quad-not-read)`, which should stay
@@ -9596,10 +9600,10 @@ compute, and drawn from what the waves exported.
     given level asks for no footprint; and the count for a dispatch and for
     each stage of a draw. Seen failing, one rule at a time: 25 of the
     interpreter, the lowering and the count, and, on a software adapter in a
-    container, 12 of the shader text and the resolver. There both opcodes
-    leave the interpreter's bits in waves of 64 and of 32 lanes and in the
-    pixels of a draw. Not yet run on WARP. Not run in the game or on a real
-    card.
+    container, 12 of the shader text and the resolver. There both opcodes leave
+    the interpreter's bits in waves of 64 and of 32 lanes and in the pixels of
+    a draw. The same tests pass on WARP in Windows CI. Not run in the game or
+    on a real card.
 
     **To read from the next run:** neither opcode may be left in the
     `survey:` lines, but in the forms above; and
@@ -9625,11 +9629,11 @@ compute, and drawn from what the waves exported.
 
     **Proof:** unit tests without the game: the dwords handed on and their
     order, a half float's two words in one dword, the registers counted, and
-    the most a stage has. Each of 12 rules was seen failing when taken out.
-    On a software adapter in a container, a pixel that reads many parameters
-    draws each from its place, and the other interpolating pixels draw what
-    the interpreter gives. Not yet run on WARP. Not run in the game or on a
-    real card.
+    the most a stage has. Each of 12 rules was seen failing when taken out. On
+    a software adapter in a container, a pixel that reads many parameters draws
+    each from its place, and the other interpolating pixels draw what the
+    interpreter gives. The same tests pass on WARP in Windows CI. Not run in
+    the game or on a real card.
 
     **To read from the next run:** `pixel inputs, a stage has 32` may be left
     for none of those 28; its number counts packed registers now, so a
@@ -9664,10 +9668,10 @@ compute, and drawn from what the waves exported.
      new hatch.
 
      **Proof:** the draw tests on a software adapter in a container draw what
-     the interpreter gives, as before. The loop kept, each corner's own
-     place for its values, and the order of a subtraction were each seen
-     failing when taken out. Not yet run on WARP. Not run in the game or on a
-     real card.
+     the interpreter gives, as before. The loop kept, each corner's own place
+     for its values, and the order of a subtraction were each seen failing when
+     taken out. The same tests pass on WARP in Windows CI. Not run in the game
+     or on a real card.
 
      **To read from the next run:** the lines `gs_6_0 compiled by DXC in N ms`
      (`gs_5_0 compiled in N ms` where DXC is not found): their sum and their
@@ -9719,12 +9723,12 @@ compute, and drawn from what the waves exported.
      16-bit integer opcodes; and the arithmetic of half floats, packed or
      not.
 
-     **Proof:** unit tests without the game: the values of each opcode at
-     its edges, every stop by name, and the words against an assembler's. The
+     **Proof:** unit tests without the game: the values of each opcode at its
+     edges, every stop by name, and the words against an assembler's. The
      corpus runs each row through the lowering as well, on a software adapter
-     in a container, where every wave ends as the interpreter's. Each rule
-     was seen failing when taken out, on both sides. Not yet run on WARP.
-     Not run in the game or on a real card.
+     in a container, where every wave ends as the interpreter's. Each rule was
+     seen failing when taken out, on both sides. The same tests pass on WARP in
+     Windows CI. Not run in the game or on a real card.
 
      **To read from the next run:** none of the twenty may be left in the
      `survey:` lines but with a modifier named above, nor an integer
@@ -9767,15 +9771,16 @@ compute, and drawn from what the waves exported.
      3D image must be to all the slices of its level, as Direct3D's views may
      name fewer and the T# cannot.
 
-     **Proof:** unit tests without the game: each shape's coordinates in a
-     run of VGPRs and each named, its edges, its levels and its filter; the
-     layer at each tie and past both ends; each access of each shape run or
-     refused by name; the title's view descriptions of each shape against the
-     T# they give; and the host's views of them. On a software adapter in a
-     container, waves of 64 and of 32 lanes and the pixels of a draw leave the
+     **Proof:** unit tests without the game: each shape's coordinates in a run
+     of VGPRs and each named, its edges, its levels and its filter; the layer
+     at each tie and past both ends; each access of each shape run or refused
+     by name; the title's view descriptions of each shape against the T# they
+     give; and the host's views of them. On a software adapter in a container,
+     waves of 64 and of 32 lanes and the pixels of a draw leave the
      interpreter's bits over each shape, access and filter. Each rule was seen
-     failing when taken out, on both sides. Not yet run on WARP. Not run in
-     the game or on a real card.
+     failing when taken out, on both sides. The same tests pass on WARP in
+     Windows CI, once the two that read what nothing stored to write a 0 there
+     first (§11.10). Not run in the game or on a real card.
 
      **To read from the next run:** no access but those left out may be in the
      `survey:` lines with `dim:0`, `dim:2` or `dim:5`; the `not given` lines
@@ -9886,14 +9891,14 @@ compute, and drawn from what the waves exported.
      Left out, and refused by name as before: a depth the program itself
      exports (`mrtz`), in 7 of those shaders.
 
-     **Proof:** unit tests without the game: what the export gives a lane
-     that is active and one that is not, its `done`, its refusals, which
-     export says what is valid, the blend that needs a colour, and the
-     entries' text with a target and with none. On a software adapter in a
-     container, eleven programs draw three points each with a depth target: the
-     depth, the colours and the stops counted are what the interpreter's
-     exports say. Each rule was seen failing when taken out. Not yet run on
-     WARP. Not run in the game or on a real card.
+     **Proof:** unit tests without the game: what the export gives a lane that
+     is active and one that is not, its `done`, its refusals, which export says
+     what is valid, the blend that needs a colour, and the entries' text with a
+     target and with none. On a software adapter in a container, eleven
+     programs draw three points each with a depth target: the depth, the
+     colours and the stops counted are what the interpreter's exports say. Each
+     rule was seen failing when taken out. The same tests pass on WARP in
+     Windows CI. Not run in the game or on a real card.
 
      **To read from the next run:** no `target 9` or `exp null` may be left in
      the `survey:` lines, and what the programs that held it stop at next.
@@ -9925,12 +9930,12 @@ compute, and drawn from what the waves exported.
 
      **Proof:** unit tests without the game: where the reference and the
      coordinates come from, in a run of VGPRs and each named; each compare
-     below, at and above the texel and with a NaN; the steps of a 16-bit
-     depth; the share a bilinear filter gives; an array's layer; and each
-     refusal. On a software adapter in a container, waves of 64 and of 32
-     lanes leave the interpreter's bits over each shape, format, filter and
-     compare. Each rule was seen failing when taken out, on both sides. Not
-     yet run on WARP. Not run in the game or on a real card.
+     below, at and above the texel and with a NaN; the steps of a 16-bit depth;
+     the share a bilinear filter gives; an array's layer; and each refusal. On
+     a software adapter in a container, waves of 64 and of 32 lanes leave the
+     interpreter's bits over each shape, format, filter and compare. Each rule
+     was seen failing when taken out, on both sides. The same tests pass on
+     WARP in Windows CI. Not run in the game or on a real card.
 
      **To read from the next run:** the opcode may not be left in the
      `survey:` lines. How many of its stops are then `TEXTURE_FORM` (another

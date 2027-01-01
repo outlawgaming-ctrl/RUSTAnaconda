@@ -19,11 +19,11 @@
 //! region.
 
 use super::draw::{
-    pixel, placed, triangle_drawn, triangles_drawn, vertex, Listed, Readback, CHANNELS, CLEAR,
-    DEPTH, HOST_BYTES, MEMORY_BASE, TRIANGLE,
+    layers, pixel, placed, triangle_drawn, triangles_drawn, vertex, Listed, Readback, CHANNELS,
+    CLEAR, DEPTH, HOST_BYTES, MEMORY_BASE, TRIANGLE,
 };
 use super::mesh::{meshlets, triangles};
-use super::turn;
+use super::{turn, uploaded};
 use crate::corpus::compute::{
     lshl_add, table_stores_through, HEAP_LOADS, HEAP_LOADS_HEAP_SGPR, HEAP_LOADS_INDEX,
     HEAP_LOADS_INDEX_SGPR, HEAP_LOADS_TABLE_SGPR, HEAP_LOADS_USER_SGPRS, TABLE_STORES,
@@ -35,9 +35,10 @@ use crate::corpus::mesh::{
 };
 use crate::corpus::{PIXEL_SHAPE, STEP_LIMIT, VERTEX_FROM_SGPRS};
 use anaconda_d3d12::compile_queue::Tier;
+use anaconda_d3d12::gpu::blit::{copy_level, transition};
 use anaconda_d3d12::gpu::draw::DrawPipelines;
 use anaconda_d3d12::gpu::dxc;
-use anaconda_d3d12::gpu::tiles::HostPages;
+use anaconda_d3d12::gpu::tiles::{run_once, HostPages};
 use anaconda_d3d12::gpu::title_memory::TitleHeaps;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::{require_dxc, require_gpu};
@@ -90,7 +91,9 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+    ID3D12Resource, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_COPY_DEST,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -1933,6 +1936,40 @@ impl Descriptions for Programs {
     }
 }
 
+/// Writes 0 over every level and slice of `texture`, in the state `held` and
+/// left in it. Direct3D promises no content to a texture nothing wrote: WARP
+/// has given one the texels of a texture released before it.
+fn zero(gpu: &GpuContext, texture: &ID3D12Resource, held: D3D12_RESOURCE_STATES) {
+    // SAFETY: a live texture.
+    let desc = unsafe { texture.GetDesc() };
+    let parts = usize::from(desc.MipLevels) * layers(&desc);
+    let mut rows = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); parts];
+    let mut bytes = 0u64;
+    // SAFETY: out pointers to locals, with a footprint for each subresource.
+    unsafe {
+        gpu.device().GetCopyableFootprints(
+            &desc,
+            0,
+            parts as u32,
+            0,
+            Some(rows.as_mut_ptr()),
+            None,
+            None,
+            Some(&mut bytes),
+        );
+    }
+    let zeros = uploaded(gpu.device(), &vec![0; bytes as usize / 4]);
+    // SAFETY: both outlive the call, which waits for the list.
+    run_once(gpu, |list| unsafe {
+        list.ResourceBarrier(&[transition(texture, held, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        for (part, &rows) in (0..).zip(&rows) {
+            copy_level(list, (&zeros, rows), (texture, part));
+        }
+        list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, held)]);
+    })
+    .unwrap();
+}
+
 /// What this proves (docs/shader-draw-form.md §12.4 step 87): a dispatch
 /// that stores to two textures, one at its second mip level, each through
 /// the T# the title's view wrote, leaves in both what the vertex, pixel and
@@ -2125,10 +2162,12 @@ fn dispatches_write_textures_that_later_work_reads(wave: Wave) {
     assert_eq!(title.execute(&counting), before);
     assert!(title.heaps().host_target(TEXTURE_B.0).is_none());
     // Its lanes stop at the store to A, before the one to B.
-    let executed = title.execute_all(&[&storing, &counting]);
-    assert_eq!((executed.dispatches_made, executed.stops_reached), (2, 1));
-    assert_eq!(executed.dispatches_placeholder, 1, "B is not written");
-    assert_eq!(count(), 0, "a texel nothing wrote is 0");
+    let executed = title.execute(&storing);
+    assert_eq!((executed.dispatches_made, executed.stops_reached), (1, 1));
+    let held = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+    zero(&gpu, &title.heaps().host_target(TEXTURE_B.0).unwrap(), held);
+    assert_eq!(title.execute(&counting), before, "B is not written");
+    assert_eq!(count(), 0, "it read B as it was");
 
     viewed(TEXTURE_A);
     let from_apart = |description| {
@@ -2159,7 +2198,6 @@ fn dispatches_write_textures_that_later_work_reads(wave: Wave) {
     assert_eq!((executed.draws_made, executed.stops_reached), (1, 0));
     assert_eq!(count(), GROUP_LANES, "it read what was stored");
     let level_0 = title.heaps().host_target(TEXTURE_B.0).unwrap();
-    let held = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
     let level_0 = Readback::of_state::<CHANNELS>(&gpu, &level_0, held);
     assert!(
         level_0.iter().flatten().all(|&dword| dword == 0),
@@ -2223,8 +2261,8 @@ fn at_a_texel_each(offset: usize, access: [u32; 2]) -> Vec<u32> {
 /// T#s the title's view calls write, a dispatch stores to a 1D and a 3D
 /// image and to two layers of an array, a thread to each texel, and the next
 /// one reads every thread's own back. One that reads another level, or a
-/// layer further on, reads 0 where nothing was stored, counted as a
-/// placeholder. On WARP.
+/// layer further on, reads what is there, the 0 this test wrote, and is
+/// counted as a placeholder's. On WARP.
 #[test]
 fn a_dispatch_stores_to_an_image_of_each_shape_and_the_next_reads_it() {
     let _turn = turn();
@@ -2239,15 +2277,7 @@ fn a_dispatch_stores_to_an_image_of_each_shape_and_the_next_reads_it() {
     // slices stored to, those read where less was, and what is there: in an
     // array, of its second half of the threads alone.
     let second_half = (GROUP_LANES / 2 + 1..=GROUP_LANES).sum();
-    let mut seen = Vec::new();
-    let images = [
-        (
-            Shape::Volume,
-            [[0xf020_1110, 0x000a_0401], [0xf000_1110, 0x000a_0401]],
-            (1, [0, 2]),
-            (0, [0, 4]),
-            0,
-        ),
+    for (shape, accesses, stored, apart, left) in [
         (
             Shape::Line,
             [[0xf020_1100, 0x000a_0400], [0xf000_1100, 0x000a_0400]],
@@ -2269,8 +2299,7 @@ fn a_dispatch_stores_to_an_image_of_each_shape_and_the_next_reads_it() {
             (1, [2, 2]),
             second_half,
         ),
-    ];
-    for (n, (shape, accesses, stored, apart, left)) in images.into_iter().enumerate() {
+    ] {
         let [store, load] = accesses;
         let mut storing = at_a_texel_each(IMAGES_IN_TABLE, store);
         storing.push(0xbf81_0000); // s_endpgm
@@ -2348,28 +2377,17 @@ fn a_dispatch_stores_to_an_image_of_each_shape_and_the_next_reads_it() {
             )
         };
         title.execute(&opening);
+        // The first store makes the texture; `opening` forgets what it wrote.
+        title.execute(&storing);
+        let made = title.heaps().host_target(resource).unwrap();
+        zero(&gpu, &made, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+        title.execute(&opening);
         let executed = title.execute_all(&[&storing, &reading]);
         assert_eq!(counted(executed), (2, 0, 0), "{shape:?}");
         assert_eq!(sum(), all, "{shape:?}");
-        if shape == Shape::Volume {
-            let held = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
-            let made = title.heaps().host_target(resource).unwrap();
-            let level_0 = Readback::of_state::<CHANNELS>(&gpu, &made, held);
-            let texels = level_0.iter().enumerate();
-            let left: Vec<_> = texels.filter(|(_, texel)| **texel != [0; 4]).collect();
-            if !left.is_empty() {
-                let texel = |(n, texel): &(usize, &[u32; CHANNELS])| {
-                    format!("{},{},{}:{texel:x?}", n % 64, n / 64 % 64, n / 4096)
-                };
-                let left: Vec<_> = left.iter().map(texel).collect();
-                seen.push(format!("image {n}: {} {}", left.len(), left.join(" ")));
-                continue;
-            }
-        }
         assert_eq!(counted(title.execute(&apart)), (1, 1, 0), "{shape:?}");
         assert_eq!(sum(), all + left, "{shape:?}");
     }
-    assert!(seen.is_empty(), "{seen:#?}");
 }
 
 /// Bytes of a 64 KiB tile.

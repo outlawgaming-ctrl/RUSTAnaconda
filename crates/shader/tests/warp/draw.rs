@@ -1473,7 +1473,7 @@ pub(super) fn texture_of(
 }
 
 /// How many layers a texture of `desc` has.
-fn layers(desc: &D3D12_RESOURCE_DESC) -> usize {
+pub(super) fn layers(desc: &D3D12_RESOURCE_DESC) -> usize {
     match desc.Dimension {
         D3D12_RESOURCE_DIMENSION_TEXTURE3D => 1,
         _ => desc.DepthOrArraySize.into(),
