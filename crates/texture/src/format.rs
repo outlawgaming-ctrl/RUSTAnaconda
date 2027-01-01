@@ -3,7 +3,7 @@
 //! so a format maps to the host unchanged and only its size is needed.
 
 /// A side of a block format's block, in texels.
-const BLOCK_TEXELS: u64 = 4;
+pub const BLOCK_TEXELS: u64 = 4;
 
 /// A format's size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

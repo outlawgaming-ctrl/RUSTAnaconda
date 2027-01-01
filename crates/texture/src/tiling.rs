@@ -84,8 +84,10 @@ pub enum TilingError {
     },
     /// The texture is wider than the row of blocks.
     TooWide { width: u32, pitch: u64 },
-    /// `rows` is not exactly the texture's elements.
-    RowsLength { expected: u128, len: usize },
+    /// The rows are closer together than a row is long.
+    RowPitch { row_bytes: u64, row_pitch: usize },
+    /// `rows` ends before the last row does.
+    RowsLength { needed: u128, len: usize },
     /// The element at (`x`, `y`) lies past the end of the tiled bytes.
     PastEnd {
         x: u32,
@@ -135,10 +137,17 @@ impl fmt::Display for TilingError {
                     "{width} elements across, in rows of blocks {pitch} across"
                 )
             }
-            Self::RowsLength { expected, len } => {
+            Self::RowPitch {
+                row_bytes,
+                row_pitch,
+            } => write!(
+                f,
+                "rows of {row_bytes:#x} bytes, {row_pitch:#x} bytes apart"
+            ),
+            Self::RowsLength { needed, len } => {
                 write!(
                     f,
-                    "the rows take {expected:#x} bytes, the buffer has {len:#x}"
+                    "the rows take {needed:#x} bytes, the buffer has {len:#x}"
                 )
             }
             Self::PastEnd { x, y, end, len } => write!(
@@ -150,6 +159,36 @@ impl fmt::Display for TilingError {
 }
 
 impl std::error::Error for TilingError {}
+
+/// Each of `count` rows' number and its first `row_bytes` bytes, row `n` at
+/// `n * row_pitch` in `rows`; `rows` ends with the last of them or later.
+pub(crate) fn row_slices(
+    rows: &mut [u8],
+    row_pitch: usize,
+    row_bytes: u64,
+    count: u32,
+) -> Result<impl Iterator<Item = (u32, &mut [u8])>, TilingError> {
+    if (row_pitch as u64) < row_bytes {
+        return Err(TilingError::RowPitch {
+            row_bytes,
+            row_pitch,
+        });
+    }
+    // u128: 2^32 rows of 2^32 elements of 16 bytes do not fit a u64.
+    let needed = count.checked_sub(1).map_or(0, |last| {
+        u128::from(last) * row_pitch as u128 + u128::from(row_bytes)
+    });
+    if (rows.len() as u128) < needed {
+        return Err(TilingError::RowsLength {
+            needed,
+            len: rows.len(),
+        });
+    }
+    // Only empty rows may be 0 apart, and a chunk may not be 0 long.
+    Ok((0..count)
+        .zip(rows.chunks_mut(row_pitch.max(1)))
+        .map(move |(n, row)| (n, &mut row[..row_bytes as usize])))
+}
 
 /// One slice of one mip in tiled order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -221,8 +260,9 @@ impl Tiling {
     }
 
     /// Copies slice `z`'s `width` x `height` elements out of `tiled` into
-    /// `rows`, row after row with no padding. `tiled` starts where the
-    /// slice's blocks start; `rows` is exactly the elements' bytes.
+    /// `rows`, row `n` at `n * row_pitch`; the bytes between rows are left
+    /// as they are. `tiled` starts where the slice's blocks start; `rows`
+    /// ends with the last row's bytes or later.
     pub fn to_rows(
         &self,
         tiled: &[u8],
@@ -230,27 +270,19 @@ impl Tiling {
         width: u32,
         height: u32,
         rows: &mut [u8],
+        row_pitch: usize,
     ) -> Result<(), TilingError> {
         let pitch = u64::from(self.pitch_blocks) * u64::from(self.block_width);
         if u64::from(width) > pitch {
             return Err(TilingError::TooWide { width, pitch });
         }
         let element = 1usize << self.element_log2;
-        // u128: 2^32 x 2^32 elements of 16 bytes do not fit a u64.
-        let expected = (u128::from(width) * u128::from(height)) << self.element_log2;
-        if rows.len() as u128 != expected {
-            return Err(TilingError::RowsLength {
-                expected,
-                len: rows.len(),
-            });
-        }
-        if expected == 0 {
-            return Ok(());
-        }
+        let row_bytes = u64::from(width) << self.element_log2;
+        let rows = row_slices(rows, row_pitch, row_bytes, height)?;
         let columns: Vec<u32> = (0..width)
             .map(|x| self.equation.part(|bit| bit.x & (x << self.element_log2)))
             .collect();
-        for (y, row) in (0..height).zip(rows.chunks_exact_mut(width as usize * element)) {
+        for (y, row) in rows {
             let row_part = self.equation.offset(0, y, z);
             for ((x, column), out) in (0..width).zip(&columns).zip(row.chunks_exact_mut(element)) {
                 let start = self.block_base(x, y) + u64::from(column ^ row_part);
@@ -362,11 +394,23 @@ mod tests {
         let (tiling, width, height) = (z_order_tiling(3), 13, 11);
         let bytes = tiled(&tiling, 0, width, height, 2 * 3 * 256);
         let mut rows = vec![0; (width * height * 4) as usize];
-        tiling.to_rows(&bytes, 0, width, height, &mut rows).unwrap();
+        tiling
+            .to_rows(&bytes, 0, width, height, &mut rows, 13 * 4)
+            .unwrap();
         let expected: Vec<u8> = (0..height)
             .flat_map(|y| (0..width).flat_map(move |x| element(x, y, 0)))
             .collect();
         assert_eq!(rows, expected);
+        // Rows 64 bytes apart, and a buffer that goes on past the last:
+        // the bytes that are not a row's stay as they were.
+        let mut apart = vec![0x77; 11 * 64];
+        tiling
+            .to_rows(&bytes, 0, width, height, &mut apart, 64)
+            .unwrap();
+        for (row, expected) in apart.chunks(64).zip(expected.chunks(13 * 4)) {
+            assert_eq!(row[..13 * 4], *expected);
+            assert_eq!(row[13 * 4..], [0x77; 12]);
+        }
     }
 
     #[test]
@@ -385,7 +429,7 @@ mod tests {
         let tiling = Tiling::new(equation, 0, 4, 4, 1).unwrap();
         let bytes: Vec<u8> = (0..64).collect();
         let mut rows = [0; 16];
-        tiling.to_rows(&bytes, 2, 4, 4, &mut rows).unwrap();
+        tiling.to_rows(&bytes, 2, 4, 4, &mut rows, 4).unwrap();
         assert_eq!(rows.to_vec(), (32..48).collect::<Vec<u8>>());
     }
 
@@ -394,10 +438,13 @@ mod tests {
         let (tiling, width, height) = (z_order_tiling(1), 8, 8);
         let bytes = tiled(&tiling, 0, width, height, 256);
         let mut rows = vec![0; 256];
-        assert_eq!(tiling.to_rows(&bytes, 0, width, height, &mut rows), Ok(()));
+        assert_eq!(
+            tiling.to_rows(&bytes, 0, width, height, &mut rows, 32),
+            Ok(())
+        );
         // One byte short: the last element of the block, (7, 7), is cut.
         assert_eq!(
-            tiling.to_rows(&bytes[..255], 0, width, height, &mut rows),
+            tiling.to_rows(&bytes[..255], 0, width, height, &mut rows, 32),
             Err(TilingError::PastEnd {
                 x: 7,
                 y: 7,
@@ -406,7 +453,7 @@ mod tests {
             })
         );
         assert_eq!(
-            tiling.to_rows(&[], 0, 1, 1, &mut rows[..4]),
+            tiling.to_rows(&[], 0, 1, 1, &mut rows[..4], 4),
             Err(TilingError::PastEnd {
                 x: 0,
                 y: 0,
@@ -421,18 +468,33 @@ mod tests {
         let tiling = z_order_tiling(2);
         let bytes = vec![0; 512];
         assert_eq!(
-            tiling.to_rows(&bytes, 0, 17, 1, &mut [0; 68]),
+            tiling.to_rows(&bytes, 0, 17, 1, &mut [0; 68], 68),
             Err(TilingError::TooWide {
                 width: 17,
                 pitch: 16
             })
         );
-        for len in [0, 60, 68] {
-            assert_eq!(
-                tiling.to_rows(&bytes, 0, 16, 1, &mut vec![0; len]),
-                Err(TilingError::RowsLength { expected: 64, len })
-            );
+        // Three rows, each 80 bytes after the last, end at 2 * 80 + 64.
+        for (height, row_pitch, needed) in [(1, 64, 64), (3, 80, 224)] {
+            let copy = |len| tiling.to_rows(&bytes, 0, 16, height, &mut vec![0; len], row_pitch);
+            for len in [0, needed - 1] {
+                assert_eq!(
+                    copy(len),
+                    Err(TilingError::RowsLength {
+                        needed: needed as u128,
+                        len
+                    })
+                );
+            }
+            assert_eq!((copy(needed), copy(needed + 1)), (Ok(()), Ok(())));
         }
+        assert_eq!(
+            tiling.to_rows(&bytes, 0, 16, 2, &mut [0; 512], 63),
+            Err(TilingError::RowPitch {
+                row_bytes: 64,
+                row_pitch: 63
+            })
+        );
         // 2^30 x 2^30 sixteen-byte elements are 2^64 bytes, not 0.
         let x = |bit: u32| AddressBit {
             x: 1 << bit,
@@ -446,15 +508,16 @@ mod tests {
             1 << 30,
         );
         assert_eq!(
-            huge.unwrap().to_rows(&[], 0, 1 << 30, 1 << 30, &mut []),
+            huge.unwrap()
+                .to_rows(&[], 0, 1 << 30, 1 << 30, &mut [], 1 << 34),
             Err(TilingError::RowsLength {
-                expected: 1u128 << 64,
+                needed: 1u128 << 64,
                 len: 0
             })
         );
         // No elements: nothing to copy, even from no bytes.
-        assert_eq!(tiling.to_rows(&[], 0, 0, 5, &mut []), Ok(()));
-        assert_eq!(tiling.to_rows(&[], 0, 5, 0, &mut []), Ok(()));
+        assert_eq!(tiling.to_rows(&[], 0, 0, 5, &mut [], 0), Ok(()));
+        assert_eq!(tiling.to_rows(&[], 0, 5, 0, &mut [], 20), Ok(()));
     }
 
     #[test]

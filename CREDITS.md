@@ -246,12 +246,12 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   RADV's `src/amd/vulkan/radv_image_view.c` at the same tag. They name the
   fields `crates/wave` decodes in `image.rs` (image sample plan PR 2).
   No Mesa code or file is copied into this repository.
-- Use: for the texture view formats of `crates/memory/src/list/shader_view.rs`
-  (docs/shader-draw-form.md §12.4 step 83), read at the tag `mesa-24.0.0` on
-  2027-01-01: the values of the `GFX10_FORMAT_*` it names
-  (`gfx10-rsrc.json`), and which of them D3D's packed 11-11-10 float is
-  (`src/amd/common/gfx10_format_table.py`). No Mesa code or file is copied
-  into this repository.
+- Use: for the texture view formats of
+  `crates/memory/src/list/shader_view.rs` (docs/shader-draw-form.md §12.4
+  steps 83 and 89), read at the tag `mesa-24.0.0` on 2027-01-01: the values
+  of the `GFX10_FORMAT_*` it names (`gfx10-rsrc.json`), and which of them
+  D3D's packed 11-11-10 float is (`src/amd/common/gfx10_format_table.py`). No
+  Mesa code or file is copied into this repository.
 - Use: for the bilinear and anisotropy gate in `crates/wave/src/image.rs`,
   read on `main` on 2026-12-06: the sampler fields `ANISO_THRESHOLD`,
   `ANISO_BIAS` and `ANISO_OVERRIDE` (`gfx10-rsrc.json`), the values of
@@ -263,6 +263,28 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   derivatives subtract (lane 1 less lane 0 along x, lane 2 less lane 0
   along y) from `ac_build_ddxy` in `src/amd/llvm/ac_llvm_build.c`. No Mesa
   code or file is copied into this repository.
+
+## AMD address library, as shipped in Mesa (reference only)
+
+- Files, read on 2027-01-01, in `src/amd/addrlib/src/` on `main` of
+  https://gitlab.freedesktop.org/mesa/mesa (compared with the mirror
+  https://github.com/chaotic-cx/mesa-mirror): `gfx10/gfx10addrlib.cpp`
+  (SHA-256
+  `56e014dc21d1369e946a4b3ae954a2ab0aab7918e9dc247d75190c5bfecc0925`),
+  `gfx10/gfx10SwizzlePattern.h` (SHA-256
+  `9eebab3b83d184ff13ee856c3b6e0d02426d56f70f56bf7f3255c81fbf0c7012`) and
+  `core/addrlib2.cpp` (SHA-256
+  `72aa7593a401c9f2c07515eb10c466013ff0a55902ae0d3727369ec05368cb14`).
+- Licence: MIT, Copyright (C) 2007-2026 Advanced Micro Devices, Inc.
+- Use: in `crates/texture`, which coordinate bit gives each offset bit of a
+  64 KiB block in `ADDR_SW_64KB_D` and where the levels in a mip tail start
+  (`order.rs`, docs/shader-draw-form.md §12.4 step 89), and the block's
+  shape, the tail's largest level and the order of a chain's blocks
+  (`tiles.rs`); and what `order.rs` refuses for: that a linear row is padded
+  to 256 bytes, that a level's side is rounded up, and that the chip's
+  variants order 4-byte elements in two ways. The tables and rules are
+  written anew from what those files say; no Mesa or AMD code or file is
+  copied into this repository.
 
 ## AMD rectangle facing sources (reference only)
 
@@ -306,7 +328,9 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   their order (§22.4.2), a float stored as UNORM, its clamp, its NaN and the
   0.6 ULP a host may be off by (§3.2.3.6), and the min and max of a NaN.
   That the console's image unit meets these rules is assumed, not checked
-  on hardware.
+  on hardware. For a texture of several levels (step 89): a sampler's bias
+  is added to a level given too, which is then held to its least level
+  (§7.18.10, §7.18.11).
 - Use, for the typed buffer loads in `crates/wave/src/memory.rs` and
   `crates/shader/src/prelude.hlsl` (docs/shader-draw-form.md §12.4
   step 5), the same copy read again on 2026-12-07: integer conversions
@@ -487,7 +511,9 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   entries of `IMAGE_LOAD`, `IMAGE_STORE`, `IMAGE_SAMPLE_LZ` and
   `IMAGE_GATHER4_LZ`. It does not say what an access past an edge does nor
   the order of a gather's texels: those are the Direct3D specification's
-  above.
+  above. For an image of several levels (step 89), the same sections and the
+  tables of the T# and S#: a load and the `_LZ` forms read the T#'s base
+  level, and the S#'s least level counts from it.
 - The sentence under LLVM llvm-mc above ("no AMD manual text or table was
   read or copied") is about `crates/rdna`'s tables and still holds for
   them.

@@ -1,7 +1,8 @@
 //! The packed row layout: each slice's mips one after another, each mip
 //! its rows with no padding. It is the layout the host's uploads take, and
 //! the one the title's memory holds wherever this program answers the
-//! title's questions about sizes and offsets itself.
+//! title's questions about sizes and offsets itself, but for a 2D texture
+//! in 64 KiB tiles ([`crate::Tiles`]).
 
 use crate::format::Texel;
 use crate::Description;
