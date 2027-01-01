@@ -2679,7 +2679,8 @@ fn decode_draw(
 /// The described mesh pipeline `bound` holds for a mesh dispatch, or why
 /// there is none: no mesh pipeline bound ([`Unresolved::MeshNotBound`]),
 /// one with no pixel shader and no depth format
-/// ([`Unresolved::MeshNoPixel`]) or one whose entries were refused ([`Unresolved::MeshUndescribed`]).
+/// ([`Unresolved::MeshNoPixel`]) or one whose stream was refused when it
+/// was made ([`Unresolved::MeshUndescribed`]).
 fn mesh_pipeline(bound: &Bound) -> Result<Pipeline, Unresolved> {
     if !bound.mesh {
         return Err(Unresolved::MeshNotBound);
@@ -5182,8 +5183,7 @@ mod tests {
             refused(vec![Command::NoPipeline, mesh(4, 1, 1)]),
             Unresolved::MeshNotBound
         );
-        // A mesh pipeline whose entries were not made, over its groups,
-        // by why.
+        // A mesh pipeline with no description, over its groups, by why.
         assert_eq!(
             refused(vec![
                 Command::MeshPipeline(MeshGap::EntriesRefused),
@@ -6104,7 +6104,7 @@ mod tests {
             1
         );
         // A good count under a graphics pipeline, and under a mesh one
-        // whose entries were not made.
+        // with no description.
         let mut graphics = bound();
         push_indirect(&mut graphics, Some(Writer::Cpu));
         assert_eq!(refused(graphics), Unresolved::MeshNotBound);

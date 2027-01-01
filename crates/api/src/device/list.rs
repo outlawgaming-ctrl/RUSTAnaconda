@@ -1996,7 +1996,7 @@ mod tests {
         let off = list();
         assert_eq!(pipeline_state(false, off, w(&[m])), E_NOTIMPL);
         assert_eq!(marked(off).1, Some(SET_PIPELINE_STATE));
-        // One whose entries were made binds as its description.
+        // One with a description binds as it.
         let made = recorded::Pipeline {
             description: 7,
             state_carried: true,
