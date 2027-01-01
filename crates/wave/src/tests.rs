@@ -3993,6 +3993,28 @@ const FLOAT_CASES: &[FloatCase] = &[
         ("v_log_f32_e64 v1, |v0| clamp", &[0xd5a78101, 0x00000100]),
         &[([F4 | MINUS, 0, 0], Ok(F1)), ([F0_5, 0, 0], Ok(0))],
     ),
+    // The sine of a quarter turn, of an infinity, and of half a turn and
+    // its opposite's; the cosine of one turn and a half, clamped, and of an
+    // eighth.
+    (
+        ("v_sin_f32_e32 v1, v0", &[0x7e026b00]),
+        &[
+            ([0x3e80_0000, 0, 0], Ok(F1)),
+            ([float::INFINITY, 0, 0], Err(float::NAN)),
+        ],
+    ),
+    (
+        ("v_sin_f32_e64 v1, -v0", &[0xd5b50001, 0x20000100]),
+        &[([0x3e80_0000, 0, 0], Ok(F1 | MINUS)), ([F0_5, 0, 0], Ok(0))],
+    ),
+    (
+        ("v_cos_f32_e32 v1, v0", &[0x7e026d00]),
+        &[([0x3e00_0000, 0, 0], Ok(0x3f35_04f3))],
+    ),
+    (
+        ("v_cos_f32_e64 v1, |v0| clamp", &[0xd5b68101, 0x00000100]),
+        &[([F1_5 | MINUS, 0, 0], Ok(0)), ([F1, 0, 0], Ok(F1))],
+    ),
     (
         ("v_add_f32_e64 v1, v0, v2", &[0xd5030001, 0x00020500]),
         &[([F1_5, F2_5, 0], Ok(F4))],
@@ -4519,7 +4541,7 @@ fn float_modifiers_not_applied_are_refused_whatever_the_wave_holds() {
         ),
         // Opcodes with no established result stay refused.
         (
-            ("v_sin_f32_e64 v1, v0", &[0xd5b50001, 0x00000100]),
+            ("v_sin_f16_e64 v1, v0", &[0xd5e00001, 0x00000100]),
             Refusal::Opcode,
         ),
     ];
@@ -4570,7 +4592,7 @@ fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
     let misaligned = Refusal::Unestablished("a misaligned SGPR tuple");
     let dpp16_source_mods = Refusal::Modifier("DPP16 source neg or abs");
     let cases: [(Line, Refusal); 42] = [
-        (("v_sin_f32_e32 v0, v1", &[0x7e006b01]), Refusal::Opcode),
+        (("v_sin_f16_e32 v0, v1", &[0x7e00c101]), Refusal::Opcode),
         // Hardware register writes: a single-float round mode other than
         // nearest even, MODE bits past 7, another register, and the
         // forms that read or write a register's value.
@@ -5024,10 +5046,10 @@ fn branches_and_falling_off_the_end_leave_the_program_with_an_error() {
 #[test]
 fn errors_name_the_instruction() {
     let mut wave = Wave64::new();
-    let error = run(&mut wave, &[NOP, ("v_sin_f32_e32 v0, v1", &[0x7e006b01])]).unwrap_err();
+    let error = run(&mut wave, &[NOP, ("v_sin_f16_e32 v0, v1", &[0x7e00c101])]).unwrap_err();
     assert_eq!(
         error.to_string(),
-        "dword 1: v_sin_f32_e32 v0, v1: opcode not run by the reference interpreter"
+        "dword 1: v_sin_f16_e32 v0, v1: opcode not run by the reference interpreter"
     );
     let error = run(&mut wave, &[BRANCH_SELF]).unwrap_err();
     assert_eq!(

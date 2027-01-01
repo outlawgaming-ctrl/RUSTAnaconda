@@ -1066,10 +1066,13 @@ const RECIPROCAL: &[u32] = &[0x7e02_5500];
 const INTERPOLATE_P1: &[u32] = &[0xc808_0000];
 const INTERPOLATE_P2: &[u32] = &[0xc809_0001];
 const COPY_P10: &[u32] = &[0xc80a_0000];
-/// `v_exp_f32_e32 v1, v0`, `v_log_f32_e32 v1, v0` and `v_fma_mix_f32 v1,
-/// v0, v2, 0 op_sel:[0,1,0] op_sel_hi:[0,1,0]`.
+/// `v_exp_f32_e32 v1, v0`, `v_log_f32_e32 v1, v0`, `v_sin_f32_e32 v1, v0`,
+/// `v_cos_f32_e32 v1, v0` and `v_fma_mix_f32 v1, v0, v2, 0 op_sel:[0,1,0]
+/// op_sel_hi:[0,1,0]`.
 const POWER: &[u32] = &[0x7e02_4b00];
 const LOGARITHM: &[u32] = &[0x7e02_4f00];
+const SINE: &[u32] = &[0x7e02_6b00];
+const COSINE: &[u32] = &[0x7e02_6d00];
 const MIXED: &[u32] = &[0xcc20_1001, 0x1202_0500];
 
 #[test]
@@ -1078,9 +1081,12 @@ fn a_shader_that_rounds_or_stands_in_says_so() {
         (ADD, vec!["v_add_f32_e32"]),
         (FUSED, vec!["v_fma_f32"]),
         (ROOT, vec!["v_sqrt_f32_e32"]),
-        // The power and logarithm stand in; a mixed-precision sum rounds.
+        // The power, the logarithm, the sine and the cosine stand in; a
+        // mixed-precision sum rounds.
         (POWER, vec!["v_exp_f32_e32"]),
         (LOGARITHM, vec!["v_log_f32_e32"]),
+        (SINE, vec!["v_sin_f32_e32"]),
+        (COSINE, vec!["v_cos_f32_e32"]),
         (MIXED, vec!["v_fma_mix_f32"]),
         // A minimum is exact whatever the float mode.
         (LEAST, vec![]),

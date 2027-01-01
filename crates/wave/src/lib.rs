@@ -19,11 +19,10 @@
 //! Two classes of single-float result are the exception, and are named
 //! so that a shader holding one is counted as approximate
 //! ([`float::Basis`]): results that round, which assume the console
-//! rounds to nearest even, and the reciprocal, roots, power of two and
-//! base-two logarithm, which run as a stand-in for the console's
-//! (correctly rounded, but for `v_rsq_f32`, the reciprocal of the rounded
-//! root, and the power and logarithm, within 0.51 units in the last
-//! place).
+//! rounds to nearest even, and the reciprocal, roots, power of two,
+//! base-two logarithm, sine and cosine, which run as a stand-in for the
+//! console's (correctly rounded, but for `v_rsq_f32`, the reciprocal of the
+//! rounded root, and the last four, within 0.51 units in the last place).
 //!
 //! It runs the instructions around the wave operations: the scalar ALU and
 //! compares on 32- and 64-bit values, program control, jumps and calls
@@ -38,12 +37,12 @@
 //! meaning ([`mesh`]). Of single-float arithmetic ([`float`]) it runs sums,
 //! products, the fused multiply-add, minimum, maximum and median, the
 //! roundings to a whole number, the fraction, the conversions to and from
-//! 32-bit integers and from a byte, the 16 compares, the reciprocal and
-//! the roots, with
-//! the abs, neg and clamp modifiers of VOP3, for the values whose result
+//! 32-bit integers and from a byte, the 16 compares, the reciprocal, the
+//! roots, the power of two, the base-two logarithm, the sine and the cosine,
+//! with the abs, neg and clamp modifiers of VOP3, for the values whose result
 //! does not depend on the console's float mode: a NaN, a denormal and a
 //! few more cases are refused by value.
-//! The other float opcodes (the legacy ones, the transcendentals,
+//! The other float opcodes (the legacy ones but `v_mul_legacy_f32`,
 //! `v_cmp_class_f32`, half and double floats), the omod modifier, 16- and
 //! 64-bit vector operations, memory other than a scalar buffer load,
 //! the lane loads `buffer_load_dword` to `x4` and the typed

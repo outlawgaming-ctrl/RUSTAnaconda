@@ -765,14 +765,15 @@ pub(crate) fn float_constants() -> String {
     for (number, (name, _)) in (1..).zip(float::REFUSALS) {
         let _ = writeln!(text, "static const uint {name} = {number}u;");
     }
-    text + &power_tables()
+    text + &stand_in_tables()
 }
 
-/// The tables of `anaconda_wave::float::power`, which `float.hlsl`'s power
-/// of two and base-two logarithm read: a 64-bit entry as `uint2(low,
-/// high)`.
-fn power_tables() -> String {
+/// The tables of `anaconda_wave::float::power` and `turn`, which
+/// `float.hlsl`'s power of two, base-two logarithm, sine and cosine read: a
+/// 64-bit entry as `uint2(low, high)`.
+fn stand_in_tables() -> String {
     use anaconda_wave::float::power::{EXP_OFFSETS, EXP_SERIES, LOG_OFFSETS, LOG_SERIES};
+    use anaconda_wave::float::turn::{COSINE_SERIES, SINE_SERIES, TWO_PI};
     let dwords = |values: &[u32]| -> String {
         let entries: Vec<String> = values.iter().map(|v| format!("{v:#x}u")).collect();
         entries.join(", ")
@@ -788,10 +789,18 @@ fn power_tables() -> String {
         LOG_OFFSETS.len(),
         pairs.join(", ")
     );
+    let _ = writeln!(
+        text,
+        "static const uint2 FLOAT_TWO_PI = uint2({:#x}u, {:#x}u);",
+        TWO_PI as u32,
+        TWO_PI >> u32::BITS
+    );
     for (name, values) in [
         ("FLOAT_LOG_SERIES", &LOG_SERIES[..]),
         ("FLOAT_EXP_OFFSETS", &EXP_OFFSETS[..]),
         ("FLOAT_EXP_SERIES", &EXP_SERIES[..]),
+        ("FLOAT_SINE_SERIES", &SINE_SERIES[..]),
+        ("FLOAT_COSINE_SERIES", &COSINE_SERIES[..]),
     ] {
         let _ = writeln!(
             text,
@@ -1142,8 +1151,9 @@ impl Lowered {
 
     /// The mnemonic of each instruction lowered whose result is not
     /// established: one that rounds, on the assumption that the console
-    /// rounds to nearest even, or a reciprocal or root, which runs as a
-    /// stand-in for the console's (`anaconda_wave::float::Basis`). Empty
+    /// rounds to nearest even, or a reciprocal, root, power of two, base-two
+    /// logarithm, sine or cosine, which runs as a stand-in for the
+    /// console's (`anaconda_wave::float::Basis`). Empty
     /// for a program that is exact.
     pub fn approximations(&self) -> &[&'static str] {
         &self.approximate
@@ -1334,8 +1344,8 @@ pub(crate) mod tests {
                 && n.len() > 1
         }) {
             let own = FLOAT.contains(&format!("static const uint {name} ="));
-            let given = constants.contains(&format!("static const uint {name} ="));
-            // The power's tables are arrays.
+            let given = constants.contains(&format!(" {name} ="));
+            // The stand-ins' tables are arrays.
             let table = constants.contains(&format!(" {name}["));
             assert!(own || given || table, "{name}");
         }
@@ -1673,9 +1683,9 @@ pub(crate) mod tests {
 
         // An instruction refused whatever the wave holds still stops first
         // for a lane that was not launched, as the interpreter does.
-        /// `v_sin_f32_e32 v0, v1`.
-        const FLOAT_SINE: u32 = 0x7e00_6b01;
-        let lane = lower_lane(&[FLOAT_SINE, ENDPGM], STEP_LIMIT);
+        /// `v_sin_f16_e32 v0, v1`.
+        const HALF_SINE: u32 = 0x7e00_c101;
+        let lane = lower_lane(&[HALF_SINE, ENDPGM], STEP_LIMIT);
         let reasons = lane.stops().iter().map(|stop| match stop {
             Stop::Program(Error::Refused { refusal, .. }) => *refusal,
             other => panic!("{other}"),
@@ -1694,18 +1704,18 @@ pub(crate) mod tests {
 
     #[test]
     fn stops_are_counted_by_the_instruction_or_fault_that_makes_them() {
-        /// `v_sin_f32_e32 v0, v1`, which the interpreter refuses.
-        const FLOAT_SINE: u32 = 0x7e00_6b01;
+        /// `v_sin_f16_e32 v0, v1`, which the interpreter refuses.
+        const HALF_SINE: u32 = 0x7e00_c101;
         /// No encoding has these high bits.
         const NO_ENCODING: u32 = 0xec44_60cd;
         // Branches lead to each fault: two float exponentials, a word that does
         // not decode and a branch outside.
         let program = [
             0xbf85_0002, // s_cbranch_scc1 2
-            FLOAT_SINE,
+            HALF_SINE,
             ENDPGM,
             0xbf85_0001, // s_cbranch_scc1 1
-            FLOAT_SINE,
+            HALF_SINE,
             0xbf85_0001, // s_cbranch_scc1 1
             NO_ENCODING,
             BRANCH_5,
@@ -1714,7 +1724,7 @@ pub(crate) mod tests {
         let counts: Vec<_> = lowered.stops_by_name().into_iter().collect();
         assert_eq!(
             counts,
-            [(BRANCH_OUTSIDE, 1), (UNDECODED, 1), ("v_sin_f32_e32", 2)]
+            [(BRANCH_OUTSIDE, 1), (UNDECODED, 1), ("v_sin_f16_e32", 2)]
         );
         // No `s_endpgm`, and a literal the end cuts (`s_mov_b32 s0, lit`).
         const MOV_LITERAL: u32 = 0xbe80_03ff;
@@ -1834,9 +1844,10 @@ pub(crate) mod tests {
         // then by the function per instruction shape and its tables
         // (docs/shader-draw-form.md §12.4 step 31), whose cases the shape
         // tests put back as they were, then by the launch block's offsets
-        // after its images (step 87); the rest of the programs' own text is
-        // as it was.
-        assert_eq!(digest(&all), 7_459_020_790_072_475_000, "{all}");
+        // after its images (step 87), then by the three constants of the
+        // sine and the cosine in the head (step 92); the rest of the
+        // programs' own text is as it was.
+        assert_eq!(digest(&all), 5_944_716_055_165_099_140, "{all}");
     }
 
     #[test]

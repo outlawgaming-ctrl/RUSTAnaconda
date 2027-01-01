@@ -418,11 +418,11 @@ pub const FLOWS: &[&[u32]] = &[
     // zero below the smallest normal half float, as without the write.
     &[0xba80_3801, 0x0000_0000, 0x5e02_0500, ENDPGM],
     // s_mov_b64 exec, -1, then a lane instruction: v_mov_b32 v1, 7, and
-    // one the interpreter refuses whatever a wave holds (v_sin_f32 v0,
+    // one the interpreter refuses whatever a wave holds (v_sin_f16 v0,
     // v1). A wave launched with one lane stops at either for the lanes
     // that were not launched.
     &[0xbefe_04c1, 0x7e02_0287, ENDPGM],
-    &[0xbefe_04c1, 0x7e00_6b01, ENDPGM],
+    &[0xbefe_04c1, 0x7e00_c101, ENDPGM],
     // A target exported twice, and a position after the done one: exp
     // param0 v4, v5, v6, v7 twice; exp pos0 v1, v2, v3, v0 done then exp
     // pos1 v0, v0, v0, v0 done.
@@ -1873,6 +1873,61 @@ fn check_pixels(
         let lowered = lower(program, STEP_LIMIT, QUADS_LAUNCH);
         check(&lowered, program, worlds, &image, region, None, &mut run);
     }
+}
+
+/// `v_sin_f32_e32 v1, v0` and `v_cos_f32_e32 v2, v0`.
+#[cfg_attr(not(windows), allow(dead_code))]
+const SINE_AND_COSINE: [u32; 3] = [0x7e02_6b00, 0x7e04_6d00, ENDPGM];
+
+/// Values in turns, whose sine and cosine no lane stops at: each eighth of
+/// the first four turns and of the 64th, and the floats beside it (the last
+/// is where whole turns kept would wrap a dword), then two scrambled
+/// fractions of each normal exponent, and sixteen of those from `2^-27` to
+/// `2^25`, all of both signs.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn turns() -> Vec<u32> {
+    let eighths = (1..=32u16).chain(504..=512).flat_map(|eighth| {
+        let bits = (f32::from(eighth) / 8.0).to_bits();
+        [bits - 1, bits, bits + 1]
+    });
+    let scattered = (1..=254u32).flat_map(|field| {
+        let count = if (100..=152).contains(&field) { 16 } else { 2 };
+        (0..count).map(move |i| field << 23 | scrambled(field * 16 + i) >> 9)
+    });
+    let values = eighths.chain(scattered);
+    values.flat_map(|bits| [bits, bits | 1 << 31]).collect()
+}
+
+/// Values the sine and the cosine give a fixed result, or stop at: both
+/// zeros, both infinities, a NaN and a denormal.
+#[cfg_attr(not(windows), allow(dead_code))]
+const SPECIAL_TURNS: [u32; 6] = [0, 1 << 31, 0x7f80_0000, 0xff80_0000, 0x7fc0_0000, 1];
+
+/// Runs the sine and the cosine of [`turns`], a lane each, and of each of
+/// [`SPECIAL_TURNS`], a wave each, on the interpreter and as a lowered
+/// shader, and compares them as [`check_all`] does.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn check_turns(mut run: impl Run) {
+    let program = &SINE_AND_COSINE;
+    let wave = |values: &[u32]| {
+        let mut wave = Wave64::new();
+        wave.exec = u64::MAX >> (LANES - values.len());
+        wave.memory = memory();
+        for (lane, value) in values.iter().enumerate() {
+            wave.set_vgpr(0, lane, *value);
+        }
+        wave
+    };
+    let mut waves: Vec<Wave64> = turns().chunks(LANES).map(wave).collect();
+    for wave in &waves {
+        assert!(wave.clone().run(program, u64::from(STEP_LIMIT)).is_ok());
+    }
+    waves.extend(SPECIAL_TURNS.map(|value| wave(&[value])));
+    let memory = memory();
+    let image = memory_image(&memory);
+    let region = Region::of(&memory);
+    let whole = lower(program, STEP_LIMIT);
+    check(&whole, program, &waves, &image, region, None, &mut run);
 }
 
 /// A shader runner: runs a shader on the waves whose states are given end

@@ -539,6 +539,9 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   of an `image_sample` (step 90), the S#'s table again: what its limits, its
   biases, its mip filter, its anisotropy ratio and the bit that takes the
   anisotropy off for one level do.
+- Use, for `V_SIN_F32` and `V_COS_F32` (`crates/wave/src/float/turn.rs`;
+  docs/shader-draw-form.md §12.4 step 92): their opcode entries, which give
+  the unit of the input and the results of five values each.
 - The sentence under LLVM llvm-mc above ("no AMD manual text or table was
   read or copied") is about `crates/rdna`'s tables and still holds for
   them.

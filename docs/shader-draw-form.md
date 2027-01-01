@@ -493,8 +493,10 @@ on the assumption that the console rounds to nearest even, and the
 reciprocal and roots, which run as a stand-in for the console's results,
 known only to about one unit in the last place: the reciprocal and the
 square root correctly rounded, and `v_rsq_f32` as the reciprocal of that
-root, never more than one unit from the correctly rounded value. No
-switch turns either off.
+root, never more than one unit from the correctly rounded value. The power
+of two and the base-two logarithm (§12.4 step 14) and the sine and the
+cosine (step 92) are such stand-ins too, within 0.51 units. No switch turns
+either off.
 
 ## 6. Tests
 
@@ -8562,9 +8564,10 @@ compute, and drawn from what the waves exported.
 
     **To read from the next run:** `Hatch::SampleFootprintAssumed`, the
     stops' `LOD_FROM_QUAD` count (since step 91 only of footprints that are
-    not finite, mixed filters and programs too large for the quad form), the `textures loaded so far` line for
-    whole chains, the frame time, and a picture: wrong levels show as
-    shimmer or blur, wrong taps as blur on slanted ground.
+    not finite, mixed filters and programs too large for the quad form), the
+    `textures loaded so far` line for whole chains, the frame time, and a
+    picture: wrong levels show as shimmer or blur, wrong taps as blur on
+    slanted ground.
 91. Built, the quad launch (§11.7): a pixel program that needs its
     neighbours' values runs as a wave of its whole 2x2 block. Until now one
     stopped each pixel that reached a `ds_swizzle_b32` or a DPP move (a
@@ -8598,21 +8601,62 @@ compute, and drawn from what the waves exported.
     **Proof:** unit tests without the game, on Linux: the interpreter's quad
     against the whole wave's lanes, each rule of `stays_in_quad`, and 24
     programs, all the corpus's moves inside a quad and helper programs among
-    them, lowered for a quad. Which programs need their quad: each rule of the masks
-    followed, on straight code, branches and a loop. On a software adapter:
-    the same programs and every sample of computed coordinates give the
-    interpreter's bits, and a draw of a pixel program that uses each way to
-    read a neighbour, on two triangles that cover quads whole and in part,
-    exports the interpreter's bits at each pixel; with one derivative of the
-    exchange spoilt nothing is drawn and the only stop is `QUAD_NOT_READ`.
-    Each rule was taken out in turn and its test seen to fail. The cloud
-    container's software adapter gives a helper pixel a coverage that is not
-    0, against Direct3D's text, so there the draw passes only with the
-    coverage worked out from I and J; WARP in CI runs it as it is. Not run in
-    the game or on a real card.
+    them, lowered for a quad. Which programs need their quad: each rule of
+    the masks followed, on straight code, branches and a loop. On a software
+    adapter: the same programs and every sample of computed coordinates give
+    the interpreter's bits, and a draw of a pixel program that uses each way
+    to read a neighbour, on two triangles that cover quads whole and in
+    part, exports the interpreter's bits at each pixel; with one derivative
+    of the exchange spoilt nothing is drawn and the only stop is
+    `QUAD_NOT_READ`. Each rule was taken out in turn and its test seen to
+    fail. The cloud container's software adapter gives a helper pixel a
+    coverage that is not 0, against Direct3D's text, so there the draw
+    passes only with the coverage worked out from I and J; WARP in CI runs
+    it as it is. Not run in the game or on a real card.
 
     **To read from the next run:** the stops' counts of `ds_swizzle_b32`,
     `HELPER_MASK`, `LOD_FROM_QUAD` and `(quad-not-read)`, which should stay
     0; which pixel programs take the quad form; and the frame time, as each
     of their pixels costs four lanes.
 
+92. Built, `v_sin_f32` and `v_cos_f32`. Of the 370 pipeline descriptions
+    refused in the scene of a long run, 145 held one of the two, more than
+    any other opcode, always beside another stop.
+
+    Both count turns: the sine is that of the value times two pi. The RDNA 2
+    guide gives five results of each and does not say how near the
+    console's others are to the true value, so they run as the power and the
+    logarithm do (step 14): a stand-in in integers alone, the same in the
+    interpreter (`float::turn`) and in the lowered text, until a capture of
+    the console gives the real ones.
+
+    - The nearest quarter turn is taken off, which drops no bit, so a large
+      value or one beside a half turn is as near as any other.
+    - A series of six terms, for the sine or the cosine by the quarter, and
+      one rounding to nearest even. Over every rest of a quarter turn the
+      result is within 0.508 units in the last place of the true one.
+    - The guide's results hold: an infinity gives a NaN, which is refused as
+      everywhere; a zero's sine keeps its sign; a quarter turn gives 1 and
+      0; the lowest finite float, a whole number of turns, gives +0 and 1.
+      From the last it is taken that every whole number of turns does, and
+      that a half turn's sine and three quarters' cosine are +0. A denormal
+      read is refused, as by every float opcode, though the guide says these
+      two take one: the float mode is not known yet.
+
+    Counted by `Hatch::ShaderApproximate`, as every shader with a stand-in.
+    No switch: both were refused before. Left out: the two of half floats.
+
+    **Proof:** unit tests without the game: the guide's results, others
+    worked out to 80 digits, and a sweep of every exponent against the
+    host's double-precision functions. On a software adapter, and in CI on
+    WARP: over two thousand values of every exponent, both signs, and those
+    beside each eighth of a turn, give the interpreter's bits. The lowered
+    text, built as C++, gives them for every one of the 2^32 inputs. Ten rules
+    of the interpreter and ten of the lowered text were taken out in turn and
+    a test seen to fail. Not run in the game or on a real card.
+
+    **To read from the next run:** the `survey:` lines, in which neither
+    opcode may be left (but with an output modifier, SDWA or DPP, which stay
+    refused), and the next stop of the programs that held them. The `stops
+    at:` lines still name both, for a NaN or a denormal read, as they name
+    every float opcode.

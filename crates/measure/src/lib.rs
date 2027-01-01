@@ -82,7 +82,8 @@ pub enum Hatch {
     /// stand-in for the console's, which is within about one unit in the
     /// last place (correctly rounded, but for `v_rsq_f32`, the reciprocal
     /// of the rounded root, and `v_exp_f32` and `v_log_f32`, within 0.51
-    /// units); that
+    /// units), and so does each sine and cosine (within 0.51 units too; no
+    /// reference says how near the console's are); that
     /// count goes when a captured run establishes the console's results.
     /// Every image access counts it too (docs/shader-draw-form.md §11.10):
     /// a sample's bilinear weights, snapped to 256ths, and its footprint

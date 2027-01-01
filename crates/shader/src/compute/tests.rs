@@ -375,9 +375,10 @@ fn a_compute_entry_without_lds_or_barrier_is_what_it_was() {
 /// changes those lines of the launch alone; step 61's launch test is the
 /// draw entries' alone. A default entry is given three regions, as before
 /// step 46; only a wide one ([`lower_compute_wide`]) is given more. Then
-/// moved by the launch block's offsets after its images (step 87), the texts
-/// diffed to differ in those lines alone.
-const PINNED_ENTRIES: u64 = 12_742_181_717_693_950_815;
+/// moved by the launch block's offsets after its images (step 87), and by
+/// the sine and the cosine in the prelude and their constants (step 92), the
+/// texts diffed to differ in those lines alone.
+const PINNED_ENTRIES: u64 = 15_989_640_607_660_397_015;
 
 #[test]
 fn a_group_entry_launches_each_wave_and_runs_them_from_barrier_to_barrier() {
@@ -762,8 +763,8 @@ fn a_draw_entry_and_a_mesh_entry_are_what_they_were_before_wide_entries() {
 /// changed with the wide compute entries. Moved only by the draw entry's
 /// launch test of step 61 (`RUN_UNLESS_LIMITED` in place of `run();`,
 /// the text diffed to differ in that alone), and as [`PINNED_ENTRIES`] by
-/// step 87.
-const PINNED_DRAW_ENTRIES: u64 = 6_093_955_379_978_897_774;
+/// steps 87 and 92.
+const PINNED_DRAW_ENTRIES: u64 = 306_182_673_682_480_042;
 
 #[test]
 fn a_wide_entry_reports_its_last_missed_address_after_the_stop_slots_and_no_other_entry_does() {

@@ -223,6 +223,19 @@ fn a_pixels_quad_leaves_each_wave_as_the_interpreter_does() {
     });
 }
 
+#[test]
+fn the_sine_and_cosine_of_every_exponent_are_the_interpreters() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let root = root_signature(&gpu);
+    corpus::check_turns(|lowered, before, image, launch, waves| {
+        let code = compile(&lowered.hlsl(), PROFILE).unwrap();
+        run(&gpu, &root, &code, before, image, None, launch, waves, None)
+    });
+}
+
 /// The corpus's writing programs are checked in this many parts, for the
 /// reason of [`PARTS`].
 const WRITING_PARTS: usize = 12;
