@@ -78,7 +78,9 @@ use anaconda_wave::memory::{Memory, RAW_BOUNDED};
 use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
-use windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
 };
@@ -1744,6 +1746,8 @@ const TEXTURE_B: (u64, u64) = (0x7300, 0x5_0000_0000);
 /// A resource the title lays over [`TEXTURE_A`]'s memory later.
 const TEXTURE_OVER_A: (u64, u64) = (0x7400, TEXTURE_A.1);
 
+/// The inline constant 0.0, which a texel nothing wrote holds.
+const ZERO: u32 = 0x80;
 /// The inline constants 1.0 and 2.0: what each holds first at texel (3, 2).
 const FIRST_IN_A: u32 = 0xf2;
 const FIRST_IN_B: u32 = 0xf4;
@@ -1849,6 +1853,9 @@ fn a_dispatch_writes_textures_that_later_draws_and_dispatches_read() {
             .and_then(|adapter| GpuContext::new(&adapter)));
     let gpu = Arc::new(gpu);
     const DRAW: usize = 1;
+    const FROM_APART: usize = 2;
+    /// The root parameter of a table in a region of its own.
+    const APART: u32 = 1;
     const MESH_IMAGES: usize = IMAGE_TABLE_AT + IMAGES_IN_TABLE;
     const DRAW_IMAGES: usize = MESH_IMAGES - IMAGE_SCENE_AT;
     let gated = once_stored(
@@ -1858,6 +1865,19 @@ fn a_dispatch_writes_textures_that_later_draws_and_dispatches_read() {
         VERTEX_FROM_SGPRS,
     );
     let mesh = once_stored(0, MESH_IMAGES, FIRST_IN_A, MESH_GROUP);
+    let mut from_apart = vec![0xbe81_0380]; // s_mov_b32 s1, 0
+    from_apart.extend(once_stored(0, 0, ZERO, VERTEX_FROM_SGPRS));
+    let mut with_table = sgpr_launch();
+    let table = SourceKind::Table {
+        parameter: APART as u8,
+    };
+    with_table.sources.insert(
+        0,
+        Source {
+            first: 0,
+            kind: table,
+        },
+    );
     let described = Listed {
         pipelines: vec![
             mesh_pipeline_with(&mesh, &image_pixel(MESH_IMAGES)),
@@ -1865,11 +1885,15 @@ fn a_dispatch_writes_textures_that_later_draws_and_dispatches_read() {
                 &lower_lane(&gated, STEP_LIMIT),
                 &lower_lane(&image_pixel(DRAW_IMAGES), STEP_LIMIT),
             ),
+            DrawPipeline {
+                launch: Ok(Box::leak(Box::new(with_table))),
+                ..pipeline_of(&lower_lane(&from_apart, STEP_LIMIT))
+            },
         ],
         asked: AtomicUsize::new(0),
     };
     let named = described.pipelines.iter().map(|p| p.images.map(<[_]>::len));
-    assert_eq!(named.collect::<Vec<_>>(), [[1, 2]; 2]);
+    assert_eq!(named.collect::<Vec<_>>(), [[1, 2], [1, 2], [1, 0]]);
     let mut counts = vec![0xbe89_0380]; // s_mov_b32 s9, 0
     counts.extend(once_stored(
         COUNT_TABLE_SGPR.into(),
@@ -1883,10 +1907,12 @@ fn a_dispatch_writes_textures_that_later_draws_and_dispatches_read() {
     let desc = with_flags(texture_desc(FLOAT4, 1, 2), ALLOW_UNORDERED_ACCESS);
     let textures = [(TEXTURE_A, 0), (TEXTURE_B, 1)];
     let scenes = [mesh::memory(None), scene()];
+    // Made first, so freed after the heaps.
+    let spare = [0; 3].map(Allocation::of);
     let title = Title::of(
         &gpu,
         DrawsAndCounts(described, Programs(programs)),
-        [MESH, DRAW].into(),
+        [MESH, DRAW, FROM_APART].into(),
         |dwords| {
             for (scene, at) in scenes.iter().zip([0, IMAGE_SCENE_AT]) {
                 dwords[at / 4..][..scene.dwords.len()].copy_from_slice(&scene.dwords);
@@ -1906,7 +1932,6 @@ fn a_dispatch_writes_textures_that_later_draws_and_dispatches_read() {
             desc: desc.clone().try_into().unwrap(),
         });
     };
-    textures.iter().for_each(|&(texture, _)| viewed(texture));
     let table = title.host as u64 + IMAGE_TABLE_AT as u64;
     // SAFETY: the allocation lives as long as `title`; the replayer has
     // waited for its list before `execute` returns.
@@ -1918,30 +1943,72 @@ fn a_dispatch_writes_textures_that_later_draws_and_dispatches_read() {
             .read_volatile()
     };
     let counting = dispatch_list(1, Some(table), [1, 1, 1]);
+    let scene_at = title.host as u64 + IMAGE_SCENE_AT as u64;
+    let drawing = list(DRAW, 0, scene_at, 3, true);
+    let meshes = mesh_list(title.host as u64, FIRST_GROUP + GROUPS);
+    // No view says what the T#s name: the lanes stop, nothing is refused.
+    for (list, of) in [(&counting, [0, 1]), (&drawing, [1, 0]), (&meshes, [1, 0])] {
+        let executed = title.execute(list);
+        assert_eq!([executed.draws_made, executed.dispatches_made], of);
+        assert!(executed.stops_reached > 0, "{executed:?}");
+        assert_eq!(executed.dispatches_placeholder, 0, "it read none");
+    }
+
+    let move_to = |r: &mut Recording, layout| {
+        let barriers = textures.map(|((resource, _), _)| {
+            let barrier = TextureBarrier {
+                resource,
+                sync: [0; 2],
+                access: [0; 2],
+                layout,
+                range: ALL_SUBRESOURCES,
+            };
+            barrier.to_record()
+        });
+        let barriers = r.copy(&barriers.concat()).unwrap();
+        r.push(Command::Barrier(barriers));
+    };
+    let mut storing = dispatch_list(0, Some(table), [1, 1, 1]);
+    let layouts = [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE];
+    move_to(&mut storing, layouts);
+    let mut opening = Recording::new();
+    move_to(&mut opening, [layouts[1], layouts[0]]);
+
     let before = Executed {
         dispatches_made: 1,
         dispatches_placeholder: 1,
         ..Executed::default()
     };
+    viewed(TEXTURE_B);
     assert_eq!(title.execute(&counting), before);
-    assert_eq!(count(), 0, "a texel nothing wrote is 0");
     assert!(title.heaps().host_target(TEXTURE_B.0).is_none());
+    // Its lanes stop at the store to A, before the one to B.
+    let executed = title.execute_all(&[&storing, &counting]);
+    assert_eq!((executed.dispatches_made, executed.stops_reached), (2, 1));
+    assert_eq!(executed.dispatches_placeholder, 1, "B is not written");
+    assert_eq!(count(), 0, "a texel nothing wrote is 0");
 
-    let mut storing = dispatch_list(0, Some(table), [1, 1, 1]);
-    let barriers = textures.map(|((resource, _), _)| {
-        let barrier = TextureBarrier {
-            resource,
-            sync: [0; 2],
-            access: [0; 2],
-            layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
-            range: ALL_SUBRESOURCES,
-        };
-        barrier.to_record()
+    viewed(TEXTURE_A);
+    let apart = clear_of_title(&title, &spare);
+    apart.commit(title.heaps());
+    let t_sharp = dwords_at(table + IMAGES_IN_TABLE as u64, T_BYTES);
+    // SAFETY: as `count`'s, of an allocation no list has used yet.
+    unsafe { std::ptr::copy_nonoverlapping(t_sharp.as_ptr(), apart.0.cast(), t_sharp.len()) };
+    let mut from_apart = list(FROM_APART, 0, scene_at, 0, true);
+    from_apart.push(Command::GraphicsRootTable {
+        index: APART,
+        handle: apart.address(),
     });
-    let barriers = storing.copy(&barriers.concat()).unwrap();
-    storing.push(Command::Barrier(barriers));
-    let scene_at = title.host as u64 + IMAGE_SCENE_AT as u64;
-    let drawing = list(DRAW, 0, scene_at, 3, true);
+    from_apart.push(Command::Draw {
+        vertices: 3,
+        instances: 1,
+        start_vertex: 0,
+        start_instance: 0,
+    });
+    let executed = title.execute(&from_apart);
+    assert_eq!((executed.draws_made, executed.stops_reached), (1, 0));
+
+    title.execute(&opening);
     let executed = title.execute_all(&[&storing, &counting, &drawing]);
     assert_eq!(
         (executed.dispatches_made, executed.dispatches_placeholder),
@@ -1950,6 +2017,13 @@ fn a_dispatch_writes_textures_that_later_draws_and_dispatches_read() {
     );
     assert_eq!((executed.draws_made, executed.stops_reached), (1, 0));
     assert_eq!(count(), GROUP_LANES, "it read what was stored");
+    let level_0 = title.heaps().host_target(TEXTURE_B.0).unwrap();
+    let held = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+    let level_0 = Readback::of_state::<CHANNELS>(&gpu, &level_0, held);
+    assert!(
+        level_0.iter().flatten().all(|&dword| dword == 0),
+        "only 1 is"
+    );
     let drawn = || {
         let target = title.heaps().host_target(RESOURCE).expect("a host target");
         Readback::of(&gpu, &target)
@@ -1961,7 +2035,6 @@ fn a_dispatch_writes_textures_that_later_draws_and_dispatches_read() {
 
     // Nothing wrote it: the T# still means the texture stored to last.
     viewed(TEXTURE_OVER_A);
-    let meshes = mesh_list(title.host as u64, FIRST_GROUP + GROUPS);
     // Two passes, whose launch blocks share one list of images.
     let groups = COMPUTE_GROUPS_PER_PASS + 1;
     let counting = dispatch_list(1, Some(table), [groups, 1, 1]);
@@ -3094,9 +3167,22 @@ fn learned_title(
 /// The root parameter of the table [`tables_store`]'s program reads.
 const READ_TABLE: u8 = 2;
 
+/// A store no lane with one to run reaches, to the image of a T# a table's
+/// address in s[`pair`:`pair` + 1] leads to.
+#[rustfmt::skip]
+const fn passed_store(pair: u32) -> [u32; 5] {
+    [
+        0xbf89_0004, // s_cbranch_execnz 4
+        0xf40c_0a00 | (pair / 2), 0xfa00_0000, // s_load_dwordx8 s[40:47], 0x0
+        0xf020_1f08, 0x000a_0000, // image_store v[0:3], v[0:1], s[40:47] dmask:0xf unorm
+    ]
+}
+
 /// [`TABLE_STORES`]' entry as program 0, reading root table
 /// [`READ_TABLE`], with the tables `before` named before it in s0 and on,
-/// which the program never reads.
+/// which the program never reads, after a store to an image no lane
+/// reaches: its entry declares the image all the same, so it is made only
+/// over the root signature that has one.
 fn tables_store(before: &[u8]) -> Counts {
     let row = |first, kind| Source { first, kind };
     let table = |parameter| SourceKind::Table { parameter };
@@ -3113,7 +3199,11 @@ fn tables_store(before: &[u8]) -> Counts {
         user_sgprs: TABLE_STORES_USER_SGPRS,
         sources: before.chain(read).collect(),
     };
-    lowered_program(TABLE_STORES, launch, vec![(READ_TABLE, 0)])
+    let store = passed_store(TABLE_STORES_TABLE_SGPR.into());
+    let program = [&store[..], TABLE_STORES].concat();
+    let made = lowered_program(&program, launch, vec![(READ_TABLE, 0)]);
+    assert!(made.0.images.iter().any(|image| image.stored));
+    made
 }
 
 /// The places above 4 GiB to try for an allocation that `title`'s window

@@ -32,8 +32,8 @@ use anaconda_rdna::{Instruction, Value};
 use anaconda_wave::access::{Register, Source};
 use anaconda_wave::image::{
     ImageAccess, ImageOp, ImageUse, Kept, CLAMP, FORMAT, ISOTROPY_LIMIT, SAMPLER_NOT_RUN,
-    SNAP_LIMIT, STORED_FORMATS, TEX_CLAMP_LAST_TEXEL, TEX_WRAP, XY_FILTER_ANISO_BILINEAR,
-    XY_FILTER_BILINEAR, XY_FILTER_POINT, XY_MAG_FILTER, XY_MIN_FILTER,
+    SNAP_LIMIT, STORED_FORMATS, SUBTEXEL_BITS, TEX_CLAMP_LAST_TEXEL, TEX_WRAP,
+    XY_FILTER_ANISO_BILINEAR, XY_FILTER_BILINEAR, XY_FILTER_POINT, XY_MAG_FILTER, XY_MIN_FILTER,
 };
 use anaconda_wave::input::{Interpolated, Read};
 use anaconda_wave::scalar::EXEC_OPS;
@@ -101,22 +101,26 @@ pub(crate) fn facts(
             named.push((at, access, site.map(|site| ImageUse { site, stored })));
         }
     }
+    // Its accesses are refused, so the host is not asked for it either.
+    let used_both_ways = |image: &ImageUse| {
+        let other = ImageUse {
+            stored: !image.stored,
+            ..*image
+        };
+        named.iter().any(|(.., image)| *image == Ok(other))
+    };
     let mut uses: Vec<ImageUse> = Vec::new();
     for (stored, most) in [(false, IMAGES_READ), (true, IMAGES_STORED)] {
         let first = uses.len();
         for image in named.iter().filter_map(|(.., image)| image.as_ref().ok()) {
-            let new = image.stored == stored && !uses.contains(image);
+            let new = image.stored == stored && !uses.contains(image) && !used_both_ways(image);
             if new && uses.len() - first < most {
                 uses.push(*image);
             }
         }
     }
     let traced = |at, access: &ImageAccess, image: ImageUse| {
-        let other = ImageUse {
-            stored: !image.stored,
-            ..image
-        };
-        if uses.contains(&other) {
+        if used_both_ways(&image) {
             return Err(READ_AND_STORED);
         }
         let image = uses.iter().position(|used| *used == image);
@@ -327,6 +331,8 @@ pub(crate) fn image_text(uses: &[ImageUse]) -> String {
         // A wrapped coordinate at least this large stops the lane.
         ("IMAGE_SNAP_LIMIT", SNAP_LIMIT.to_bits()),
         ("IMAGE_ISOTROPY_LIMIT", ISOTROPY_LIMIT.to_bits()),
+        ("SUBTEXEL_BITS", SUBTEXEL_BITS),
+        ("SUBTEXEL_STEPS", 1 << SUBTEXEL_BITS),
     ] {
         let _ = writeln!(text, "static const uint {name} = {value}u;");
     }
@@ -435,10 +441,15 @@ uint image_index(int texel, uint size, uint how)
 // and the weight of the second, as anaconda_wave::image::bilinear_taps
 // gives them in its order of operations; or with no blend the one texel of
 // its point. False for a NaN coordinate or one too large to snap. A NaN is
-// found by its bits: clamps and compares may drop it. The snap to 1/256 is
+// found by its bits: clamps and compares may drop it. The snap to a step is
 // done in integers, which is exact below IMAGE_SNAP_LIMIT.
 bool image_taps(uint coord, uint size, uint how, bool blends, out uint2 taps, out float weight)
 {
+    // By its bits, as a shader model 6 driver may keep a denormal.
+    if ((coord & 0x7f800000u) == 0u)
+    {
+        coord &= 0x80000000u;
+    }
     precise float scaled = asfloat(coord) * float(size);
     if (blends)
     {
@@ -449,11 +460,11 @@ bool image_taps(uint coord, uint size, uint how, bool blends, out uint2 taps, ou
     {
         scaled = clamp(scaled, -1.0f, float(size));
     }
-    precise float fixed = blends ? round(scaled * 256.0f) : floor(scaled);
+    precise float fixed = blends ? round(scaled * float(SUBTEXEL_STEPS)) : floor(scaled);
     int q = int(fixed);
-    int first = blends ? q >> 8 : q;
+    int first = blends ? q >> SUBTEXEL_BITS : q;
     taps = uint2(image_index(first, size, how), image_index(first + 1, size, how));
-    weight = blends ? float(q & 255) / 256.0f : 0.0f;
+    weight = blends ? float(uint(q) & (SUBTEXEL_STEPS - 1u)) / float(SUBTEXEL_STEPS) : 0.0f;
     return !nan && abs(fixed) < asfloat(IMAGE_SNAP_LIMIT);
 }
 

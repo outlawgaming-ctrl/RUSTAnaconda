@@ -740,10 +740,12 @@ pub fn point(coord: u32, size: u32, clamp: u32) -> Result<u32, Refusal> {
     })
 }
 
-/// Sub-texel steps per texel a bilinear weight is snapped to: the 8 bits
-/// of fraction the D3D11.3 functional spec asks of texel addressing
-/// (§7.18.16.1, `D3D11_SUBTEXEL_FRACTIONAL_BIT_COUNT`).
-const SUBTEXEL_STEPS: f32 = 256.0;
+/// The bits of fraction a bilinear weight is snapped to: those the D3D11.3
+/// functional spec asks of texel addressing (§7.18.16.1,
+/// `D3D11_SUBTEXEL_FRACTIONAL_BIT_COUNT`).
+pub const SUBTEXEL_BITS: u32 = 8;
+/// The sub-texel steps per texel that gives.
+const SUBTEXEL_STEPS: f32 = (1 << SUBTEXEL_BITS) as f32;
 
 /// The two texel indices along one axis of `size` texels a bilinear
 /// sample at coordinate `coord` (single-float bits) reads, by addressing

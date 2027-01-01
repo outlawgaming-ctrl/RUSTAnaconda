@@ -388,6 +388,7 @@ fn an_image_both_read_and_stored_to_is_refused_by_name() {
         let refused = refusals(&lowered);
         let times = refused.iter().filter(|r| **r == READ_AND_STORED).count();
         assert_eq!(times, 2, "{refused:?}");
+        assert!(lowered.images().is_empty(), "the host binds and notes none");
     }
     let apart = accessing(&in_turn(&[(0x40, LOAD), (0x60, STORE)]));
     assert!(!refusals(&apart).contains(&READ_AND_STORED));

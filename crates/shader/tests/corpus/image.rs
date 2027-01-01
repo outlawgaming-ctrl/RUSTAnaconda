@@ -29,7 +29,7 @@ const BILINEAR: [u32; 2] = [XY_FILTER_BILINEAR; 2];
 const ANISO_16: u32 = 4 << 9;
 
 /// The S#s each access with one is given, by name.
-pub const SAMPLERS: [(&str, [u32; 4]); 9] = [
+pub const SAMPLERS: [(&str, [u32; 4]); 11] = [
     (
         "wrapped across",
         sampler([TEX_WRAP, TEX_CLAMP_LAST_TEXEL], BILINEAR, 0),
@@ -56,7 +56,15 @@ pub const SAMPLERS: [(&str, [u32; 4]); 9] = [
         // `SQ_TEX_XY_FILTER_ANISO_POINT`.
         sampler(CLAMPED, [XY_FILTER_BILINEAR, 2], 0),
     ),
+    (
+        "a filter not run, magnified",
+        sampler(CLAMPED, [2, XY_FILTER_POINT], 0),
+    ),
     ("a clamp not run", sampler([TEX_WRAP, 1], BILINEAR, 0)),
+    (
+        "a clamp not run across",
+        sampler([1, TEX_WRAP], BILINEAR, 0),
+    ),
     // `TRUNC_COORD`.
     ("a field not run", sampler(CLAMPED, BILINEAR, 1 << 27)),
 ];
@@ -240,8 +248,15 @@ pub fn worlds(sampler: [u32; 4]) -> Vec<(&'static str, Wave64)> {
         3 => [1e9f32.to_bits(), 0],
         _ => between(lane),
     };
+    // Negative, a denormal is 0 and not just below it.
+    let denormal = |lane: usize| match lane {
+        5 => [(-1e-40f32).to_bits(), 1],
+        _ => between(lane),
+    };
     let mut none = world(!0, between);
     none.images.clear();
+    // As the host's entry for an image it cannot give is.
+    none.memory.dwords[..8].fill(0);
     let mut other = world(!0, texels);
     other.memory.dwords[7] ^= 1;
     let mut worlds = vec![
@@ -253,6 +268,7 @@ pub fn worlds(sampler: [u32; 4]) -> Vec<(&'static str, Wave64)> {
         ("no lane", world(0, nan_last)),
         ("a NaN coordinate", world(!0, nan_last)),
         ("one past the snap", world(!0, huge)),
+        ("a denormal coordinate", world(!0, denormal)),
         ("no image", none),
         ("another image's T#", other),
     ];
@@ -260,6 +276,15 @@ pub fn worlds(sampler: [u32; 4]) -> Vec<(&'static str, Wave64)> {
         wave.memory.dwords[8..12].copy_from_slice(&sampler);
     }
     worlds
+}
+
+/// The image of `world` with an infinity in each channel, which a blend
+/// makes no number of and a point sample gives as it is.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn infinite(mut world: Wave64) -> Wave64 {
+    let image = &mut world.images[0];
+    image.texels = vec![[f32::INFINITY.to_bits(); CHANNELS]; image.texels.len()].into();
+    world
 }
 
 /// A compute program of several images: it loads from that of the T# at
@@ -383,6 +408,16 @@ pub fn check_images(
             let worlds = worlds(*words).into_iter();
             runs.extend(worlds.map(|(name, world)| (access.program(), named(name), world)));
         }
+    }
+    let (_, point) = SAMPLERS[3];
+    for access in ACCESSES.iter().filter(|access| access.samples()) {
+        let (_, mut world) = worlds(point).swap_remove(3);
+        world = infinite(world);
+        runs.push((
+            access.program(),
+            format!("{}, infinities", access.name),
+            world,
+        ));
     }
     let several = several_worlds().into_iter();
     runs.extend(several.map(|(name, world)| (SEVERAL.to_vec(), name.to_string(), world)));

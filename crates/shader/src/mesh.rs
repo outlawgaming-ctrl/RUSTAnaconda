@@ -22,8 +22,8 @@ use anaconda_wave::{Refusal, LANES};
 use std::fmt::Write;
 
 /// The SRV register of the assembly entry's `waves`: the compute entry's
-/// `waves` (u0), read as a resource. t0 to t3 are the draw's (`memory`,
-/// `launch`, the sampled image and `memory1`).
+/// `waves` (u0), read as a resource. t0, t1 and t3 are the draw's
+/// (`memory`, `launch` and `memory1`).
 pub const WAVES_REGISTER: u8 = 4;
 
 /// Host vertices of a primitive: its corners.

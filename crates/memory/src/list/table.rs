@@ -489,8 +489,9 @@ impl ReadDescriptor {
     // an unordered-access view has the same form, so its creation is noted
     // as not served ([`WriteTargets::view_created`]).
     // shortcut: the title's own copy of one is not found by that note and
-    // counts as writing nothing; note the texture it names once a dispatch
-    // that writes one is made.
+    // counts as writing nothing. What a dispatch stores through it stays in
+    // the host's texture (docs/shader-draw-form.md §11.10, Limits), so that
+    // holds until those texels reach the title's memory.
     fn writes_known(&self) -> bool {
         self.names_no_bytes()
             || self.decoded == TableDescriptor::NotBuffer

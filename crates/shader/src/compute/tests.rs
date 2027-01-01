@@ -727,6 +727,8 @@ fn a_scalar_load_through_a_descriptor_reads_0_wholly_past_its_bound_and_says_so(
             assert!(
                 text.contains("bool zeroed = buffer_past(base, at);")
                     && text.contains("loaded[i] = zeroed ? 0u : d.x;")
+                    // FXC refuses a path that hangs on a value not set.
+                    && text.contains("] = (uint[")
                     && text.contains("uint reason = zeroed ? 0u : !buffer_holds("),
                 "{words:#x?}: {text}"
             );

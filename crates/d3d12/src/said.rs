@@ -317,7 +317,7 @@ pub enum Said {
     /// refused them (docs/shader-draw-form.md §12.4 step 38).
     Arguments(Subject, ArgumentsRefusal),
     /// An image a draw's or dispatch's program names and was not given
-    /// (docs/shader-draw-form.md §12.4 step 87): its first such one only.
+    /// (docs/shader-draw-form.md §12.4 step 87), once for each such image.
     ImageNotGiven(Subject, ImageUse),
 }
 

@@ -336,9 +336,6 @@ pub enum Unresolved {
     /// region a draw is all that is bound (`list::resolve::region_refusal`,
     /// design vertex-fetch.md F7).
     FetchRegion,
-    /// The host has no room left for the views of the images its program
-    /// names.
-    Image,
     /// A direct mesh dispatch under a described mesh pipeline that the
     /// host does not make (docs/shader-draw-form.md §12.4): its pipeline's
     /// facts carry no mesh, it has no passes, or the resolver makes no
@@ -440,7 +437,6 @@ impl Unresolved {
         Unresolved::VertexBuffer,
         Unresolved::LayoutChanged,
         Unresolved::FetchRegion,
-        Unresolved::Image,
         Unresolved::MeshDispatch,
         Unresolved::MeshIndirect,
         Unresolved::MeshIndirectGpuWritten,

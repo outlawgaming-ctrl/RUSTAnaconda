@@ -1199,12 +1199,9 @@ method is proven.
   come after all else, §11.10), then the second memory region's header at
   `LAUNCH_REGION1`, shaped as the first's (all zero with none), then at `LAUNCH_MESH_GROUP`
   the first group of a mesh pass (§12.4 step 3; 0 for every other draw,
-  `Layout::mesh_launch` sets it), then at
-  `LAUNCH_SITES` the given bits of the
-  program's scalar-load sites, one bit a site and 32 to a dword, then each
-  site's dwords in site order (shader resources plan D1). No program has
-  sites yet, so today the tail is the four headers and the mesh group
-  alone. Which root
+  `Layout::mesh_launch` sets it), then a compute pass's own (§12.4 steps 80
+  and 82): the SGPR its group's numbers start at, the headers of its later
+  regions and its dispatch's groups. Which root
   argument feeds which SGPR is data on `Launch`, read from the stage
   record's user-SGPR table (step 8). A draw whose launch is filled in
   part by assumption (today the primitive mask's SGPR) counts
@@ -2235,8 +2232,8 @@ footprint is isotropic), wrap or clamp per axis.
 - **The host** (§12.4 steps 83 and 87). For each image of an entry the
   resolver reads the eight dwords where the wave loads them
   (`resolve::image_address`) and finds the texture at the T#'s base: the
-  one last bound as a target, cleared or stored to there, if the T# is one
-  of it, else that of the newest texture view the title made there (device
+  one last bound as a target, cleared, put in unordered access or stored to
+  there, if the T# is one of it, else that of the newest texture view the title made there (device
   methods 18 and 19, `Resolve::texture_viewed`). The T# must be the one
   those methods write for it (`shader_view::sampled`, and `stored` for a
   store, whose format the host must store to), and the title's barriers must
@@ -2249,16 +2246,20 @@ footprint is isotropic), wrap or clamp per axis.
   signature, whose table has the 16 stored images too, null views where it
   has fewer.
 - **Textures nothing wrote.** Only a store makes the texture of a resource
-  that was never a target; a read of one gets a null view, whose texels are
-  0. A draw or dispatch that reads a mip level no made draw drew to and no
-  made dispatch stored to, or none since the title put the texture or a part
-  of it in unordered access, counts `Hatch::PlaceholderTexture`.
+  that was never a target; a read of one gets a null view, whose every
+  channel is 0, also one the T# fixes at 1. A draw or dispatch that reads a
+  mip level no made draw drew to and no made dispatch stored to, or none
+  since the title put the texture or a part of it in unordered access,
+  counts `Hatch::PlaceholderTexture`. One with an image not given counts as
+  writing none, as its lanes may stop first.
 - **Limits.** One mip level a T# (`SampleMismatch::Levels`), in the formats
   of §12.4 step 83. A program that reads, through a second T#, a texture
   while it is open for unordered access is not given it. A resource whose
   flags allow both a depth target and unordered access is a depth texture on
   the host, so a store to it is not given. A view counts from the title's
-  call, not from its place in the lists. Textures the title loads from its
+  call, not from its place in the lists. What is stored to a texture or
+  drawn to it stays in the host's texture: a buffer the title lays over the
+  same memory reads what was there before. Textures the title loads from its
   files are not uploaded: they read as 0, counted as above.
 
 ### 11.9 Open questions that need a run on the PC
@@ -2406,8 +2407,8 @@ compute, and drawn from what the waves exported.
    described pipeline the host makes no mesh draw for. On the host,
    the compute entry is compiled (`cs_5_0`) through the draw pipelines'
    cache and aside workers and made over the wave form's root signature
-   (`compute_root_signature`: waves u0, memory t0, launch t1, image
-   table t2, memory1 t3), which the WARP tests now use too; the draw root
+   (`compute_root_signature`: waves u0, memory t0, launch t1, memory1
+   t3, images from t7), which the WARP tests now use too; the draw root
    signature gains `waves` at t4 (`WAVES_ROOT`), bound to `memory` for
    other draws. A dispatch runs in passes of at most
    `MESH_GROUPS_PER_PASS` (64, proposed, not measured) groups, each with
@@ -3534,7 +3535,7 @@ compute, and drawn from what the waves exported.
    loaded off the view heap at a computed offset, which step 21 leaves
    open). What to build for it waits for that run: reading 0 past a
    bound is not established, and following such a descriptor is
-   resolver work. Not built: `image_load` and `image_store` in a compute
+   resolver work. Not built (until step 87): `image_load` and `image_store` in a compute
    program, which need images bound to the compute entry and the
    freshness of an image a dispatch wrote; a named writer of them stops
    staling the argument buffers by the first change.
@@ -8200,10 +8201,10 @@ compute, and drawn from what the waves exported.
     resources whose refused barrier could be traced to one), and a barrier
     into it is then applied; where the host cannot make such a texture (an
     sRGB format), it is made without, as before, and the log says so. The
-    title's dispatches that would write it are not made yet, so from any
-    record into unordered access on, applied or refused, whole or part, a
-    sample of it counts `Hatch::PlaceholderTexture` until a draw writes it
-    again. A depth texture never allows it in D3D12, so 315 of the run's
+    title's dispatches that would write it are not made yet (until step 87),
+    so from any record into unordered access on, applied or refused, whole
+    or part, a sample of it counts `Hatch::PlaceholderTexture` until a draw
+    writes it again. A depth texture never allows it in D3D12, so 315 of the run's
     resources, which have both flags, stay refused there by name. Layout
     0x13, the direct queue's generic read, is every read state of a texture,
     the depth read only for a depth texture. A record to undefined asks the
@@ -8307,13 +8308,17 @@ compute, and drawn from what the waves exported.
     - A compute entry reads and stores to textures, which step 83 left out.
       A dispatch notes each mip level it stored to as written, so what reads
       it later is no placeholder, and ends with a barrier on each of them.
+      Its passes (step 82) share one list of images, past their blocks.
     - A texture that was never a target is found by the views the title makes
-      of it, and made on the host when something first stores to it.
+      of it, and made on the host when something first stores to it. Of two
+      laid over each other, which have equal T#s, the one last drawn to or
+      put in unordered access is meant.
     - An image that cannot be given stops only the lanes that reach it.
       Before, it dropped the whole draw (`Unresolved::Image`, gone). So draws
       refused before are made, many of them from textures the title loads,
-      which read as 0: `Hatch::PlaceholderTexture` counts them, and made
-      dispatches now too. It may rise by much.
+      which read as 0. `Hatch::PlaceholderTexture` counts every made draw
+      already, as none is shown to cover its targets, and now each made
+      dispatch that reads such a texture. It may rise by much.
     - `DrawError::VertexImage` and `ComputeImage` are gone: no compute
       program is refused by the lowering.
     - Each `s_load`'s local array starts at zero. Without that FXC refused a
@@ -8327,22 +8332,32 @@ compute, and drawn from what the waves exported.
 
     **Left out:** uploading the textures the title loads from its files, an
     image a program both reads and stores to, a read of a texture that is
-    open for unordered access, several levels, arrays and integer formats.
+    open for unordered access, several levels, arrays and integer formats,
+    and what a store leaves for a buffer over the same memory (§11.10).
 
     Proof: unit tested in the interpreter, the lowering and the host's
-    resolver. Nine image accesses, each that samples with nine S#s loaded
+    resolver. Nine image accesses, each that samples with eleven S#s loaded
     from memory, and a program of four images, two of them stored to, with
     all given and with each in turn not, compared with the interpreter wave by
     wave and lane by lane, with what the stores left. End to end
     through the title's own lists, a dispatch stores to two textures, one at
-    its second mip level, and a later dispatch, a vertex and pixel draw and a
-    mesh draw each draw or count only what it left there. These ran in a
+    its second mip level, and a later dispatch of two passes, a vertex and
+    pixel draw and a mesh draw each draw or count only what it left there;
+    before the title makes its views, each is made and its lanes stop. A draw
+    finds its T# in a region of its own, and a dispatch on the wide entry
+    declares an image it stores to. These ran in a
     container with the real FXC on a software adapter, and are written for
     WARP. Seen failing without its rule, each: the tables swapped or not
     bound, the heap not set, the lists swapped, the level of a view, the
     levels written, the placeholder count, the texture last stored to, a
     store's format, a read that makes a texture, the state, the heap's end
-    and its reuse, and the array's zeros. Not proven by a test: the barrier
-    after a store, which a software adapter does not need. Not run in the
+    and its reuse, the array's zeros, the list two passes share, the texture
+    put in unordered access last, a draw and a dispatch made with an image not
+    given and what such a dispatch counts as written, the regions a T# is
+    looked for in, the wide entry's root signature, the images an entry hands
+    on, one read and stored to, a T# of zeros, each S# field refused, a point
+    sample's own bits and a denormal coordinate. Not proven by a test: the
+    barrier after a store, which a software adapter does not need, and that a
+    draw counts a texture nothing wrote, as every made draw counts. Not run in the
     game. To read from the next run: the `not given` lines by reason, the
     placeholder count, and the compute programs that stop at an image.

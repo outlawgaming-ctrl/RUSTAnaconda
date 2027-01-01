@@ -1,7 +1,7 @@
 //! Where a program's scalar values come from (docs/shader-draw-form.md §10;
 //! the shader resources plan, D2 and D5). A report, but for one use:
-//! lowering reads it for an image access's T# and S# ([`image_sources`],
-//! docs/shader-draw-form.md §11.10).
+//! lowering reads it for where an image access's T# is loaded from
+//! ([`ImageSources`], docs/shader-draw-form.md §11.10).
 //!
 //! One dataflow pass over the cases a survey reaches gives each SGPR dword,
 //! at each case, one [`Origin`]: from the launch block, a constant, a dword
@@ -960,9 +960,10 @@ fn writes_memory(name: &str) -> bool {
 /// linked, a flat, global or scalar write, a buffer write through any
 /// other descriptor, or one at an offset that starts no slot or whose
 /// slot is past those read.
-// shortcut: image writes (MIMG) are taken to write no buffer; a buffer
-// aliased as an image would be missed. Such views are served since §12.4
-// step 83; upgrade when a dispatch that writes through one is made.
+// shortcut: image writes (MIMG) are taken to write no buffer: the texels
+// stay in the host's texture, so a buffer over the same memory reads what
+// was there before, as one over a draw's target does (§11.10, Limits).
+// Write them back, or mark the buffers stale, once a run shows such a read.
 pub(crate) fn writes_within_tables(
     cases: &BTreeMap<usize, Reached>,
     tables: &BTreeSet<usize>,

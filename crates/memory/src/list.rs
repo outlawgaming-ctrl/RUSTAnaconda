@@ -327,13 +327,12 @@ pub enum ProgramWrites {
 /// section 2.2): the reasons replay refuses its dispatches by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComputeForm {
-    /// It has a compute entry, lowered at its first use, where the lowering
-    /// may still refuse it (docs/shader-draw-form.md §12.4 step 76).
+    /// It has a compute entry, lowered at its first use
+    /// (docs/shader-draw-form.md §12.4 step 76).
     Waves,
     /// It has no compute entry (logged once a program): its container was
     /// not read, or its threads a group or launch SGPR rows were not read as
-    /// the plan reads them; or its lowering refused it, where its create
-    /// call lowers it all the same (step 76).
+    /// the plan reads them.
     Undescribed,
     /// Its groups are more than one wave, or it reaches a barrier or LDS:
     /// a group's waves share memory, which needs the group form (plan step
