@@ -17,7 +17,9 @@
 //! Run 86 logged 256 calls of each method from one call site each. Only
 //! the forms with at least four logged calls are taken: a render target
 //! view of a 2D texture, and a depth view of a 2D texture or of a 2D
-//! texture array, with no flags. Every other form is refused.
+//! texture array; and since §12.4 step 83 such a depth view with its depth,
+//! its stencil or both read-only, which run 334's scene depth is bound
+//! with. Every other form is refused.
 
 use super::view::{DESCRIPTOR_BYTES, FORMAT_UNKNOWN, RESOURCE_DESC_BYTES};
 use super::{u32_at, u64_at, Recording, RenderTargets, CPU_HANDLE_BYTES};
@@ -64,6 +66,14 @@ pub(super) const RESOURCE_TEXTURE2D: u32 = 3;
 /// R24G8_TYPELESS as D24_UNORM_S8_UINT and R16_TYPELESS as D16_UNORM.
 const DEPTH_FAMILIES: [(u32, u32); 4] = [(0x13, 0x14), (0x27, 0x28), (0x2c, 0x2d), (0x35, 0x37)];
 
+/// `D3D12_DSV_FLAG_READ_ONLY_DEPTH` and `D3D12_DSV_FLAG_READ_ONLY_STENCIL`.
+pub const READ_ONLY_DEPTH: u32 = 1;
+pub const READ_ONLY_STENCIL: u32 = 2;
+
+/// The depth formats with a stencil: D32_FLOAT_S8X24_UINT,
+/// D24_UNORM_S8_UINT and the console's D16_UNORM_S8_UINT.
+const STENCIL_FORMATS: [u32; 3] = [0x14, 0x2d, 0x76];
+
 /// Field offsets in a render target view description.
 mod in_rtv {
     pub const FORMAT: usize = 0x00;
@@ -91,6 +101,8 @@ mod record {
     pub const TAG: usize = 0;
     pub const FORMAT: usize = 4;
     pub const RESOURCE: usize = 8;
+    /// The dimension in the low half, the read-only flags in the high one:
+    /// the record's 32 bytes are all used.
     pub const DIMENSION: usize = 16;
     pub const MIP: usize = 20;
     pub const FIRST_SLICE: usize = 24;
@@ -117,8 +129,8 @@ impl TargetKind {
 }
 
 /// A render target or depth view over a resource the host made, in one of
-/// the taken forms. A plane slice and depth flags are 0 in every taken
-/// form, so neither is kept.
+/// the taken forms. A plane slice is 0 in every taken form, so it is not
+/// kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TargetView {
     /// Render target or depth.
@@ -136,6 +148,9 @@ pub struct TargetView {
     pub first_slice: u32,
     /// The array slices: 1 for a 2D texture view.
     pub slices: u32,
+    /// What a depth view may only read ([`READ_ONLY_DEPTH`],
+    /// [`READ_ONLY_STENCIL`]): 0 for a render target view.
+    pub read_only: u32,
 }
 
 impl TargetView {
@@ -164,7 +179,8 @@ impl TargetView {
     /// its range (a mip count of 0 is the full chain), and a 2D texture
     /// view only of a texture of one slice. The resource's flags (allow
     /// render target, allow depth) are not checked. A depth view may
-    /// also be its format's typeless family's ([`DEPTH_FAMILIES`]).
+    /// also be its format's typeless family's ([`DEPTH_FAMILIES`]), and its
+    /// stencil read-only only in a format that has one.
     // shortcut: a typed render target view of a typeless resource is
     // refused, as no run has logged one; add its family when one does.
     pub fn fits(&self, desc: &[u8]) -> bool {
@@ -184,6 +200,7 @@ impl TargetView {
             && self.slices != 0
             && slices_end.is_some_and(|end| end <= array)
             && (self.is_array() || array == 1)
+            && (self.read_only & READ_ONLY_STENCIL == 0 || STENCIL_FORMATS.contains(&self.format))
     }
 
     /// The view as logged after `handle`: `handle -> resource, format,
@@ -207,7 +224,8 @@ impl TargetView {
         put(record::TAG, &self.kind.tag().to_le_bytes());
         put(record::FORMAT, &self.format.to_le_bytes());
         put(record::RESOURCE, &self.resource.to_le_bytes());
-        put(record::DIMENSION, &self.dimension.to_le_bytes());
+        let dimension = self.dimension | self.read_only << u16::BITS;
+        put(record::DIMENSION, &dimension.to_le_bytes());
         put(record::MIP, &self.mip.to_le_bytes());
         put(record::FIRST_SLICE, &self.first_slice.to_le_bytes());
         put(record::SLICES, &self.slices.to_le_bytes());
@@ -225,18 +243,23 @@ impl TargetView {
             DEPTH_TAG => TargetKind::Depth,
             _ => return None,
         };
+        let dimension = u32_at(bytes, record::DIMENSION);
         let view = TargetView {
             kind,
             resource: u64_at(bytes, record::RESOURCE),
             format: u32_at(bytes, record::FORMAT),
-            dimension: u32_at(bytes, record::DIMENSION),
+            dimension: dimension & u32::from(u16::MAX),
             mip: u32_at(bytes, record::MIP),
             first_slice: u32_at(bytes, record::FIRST_SLICE),
             slices: u32_at(bytes, record::SLICES),
+            read_only: dimension >> u16::BITS,
         };
         let taken = match kind {
-            TargetKind::RenderTarget => view.dimension == RTV_TEXTURE2D,
-            TargetKind::Depth => [DSV_TEXTURE2D, DSV_TEXTURE2DARRAY].contains(&view.dimension),
+            TargetKind::RenderTarget => view.dimension == RTV_TEXTURE2D && view.read_only == 0,
+            TargetKind::Depth => {
+                [DSV_TEXTURE2D, DSV_TEXTURE2DARRAY].contains(&view.dimension)
+                    && read_only_named(view.read_only)
+            }
         };
         let shaped = view.is_array() || (view.first_slice == 0 && view.slices == 1);
         (taken && shaped && view.resource != 0 && view.slices != 0).then_some(view)
@@ -257,13 +280,21 @@ fn render_target_form(view: &[u8]) -> Option<TargetView> {
         mip: u32_at(view, in_rtv::MIP),
         first_slice: 0,
         slices: 1,
+        read_only: 0,
     })
 }
 
-/// The view a depth description makes, its resource not yet set: no
-/// flags, and a 2D texture view or a 2D texture array view.
+/// Whether depth view flags `flags` are the read-only ones or none.
+fn read_only_named(flags: u32) -> bool {
+    flags & !(READ_ONLY_DEPTH | READ_ONLY_STENCIL) == 0
+}
+
+/// The view a depth description makes, its resource not yet set: no flag
+/// but the read-only ones, and a 2D texture view or a 2D texture array
+/// view.
 fn depth_form(view: &[u8]) -> Option<TargetView> {
-    if u32_at(view, in_dsv::FLAGS) != 0 {
+    let read_only = u32_at(view, in_dsv::FLAGS);
+    if !read_only_named(read_only) {
         return None;
     }
     let dimension = u32_at(view, in_dsv::DIMENSION);
@@ -283,6 +314,7 @@ fn depth_form(view: &[u8]) -> Option<TargetView> {
         mip: u32_at(view, in_dsv::MIP),
         first_slice,
         slices,
+        read_only,
     })
 }
 
@@ -532,6 +564,7 @@ mod tests {
                 mip: 1,
                 first_slice: 0,
                 slices: 1,
+                read_only: 0,
             }
         );
         let plain = depth(&depth_desc(DEPTH_FORMAT, DSV_TEXTURE2D, 0, 0, 0), 1).unwrap();
@@ -649,9 +682,9 @@ mod tests {
         let array = || depth_desc(DEPTH_FORMAT, DSV_TEXTURE2DARRAY, 0, 0, 2);
         assert!(depth(&plain(), 1).is_some());
         assert!(depth(&array(), 2).is_some());
-        // Flags 1, 2 and 3 have one to three logged calls; dimension 5,
-        // multisampled, one.
-        for flags in 1..=3 {
+        // Read-only stencil of a format with none, and a flag past the
+        // read-only ones; dimension 5, multisampled, has one logged call.
+        for flags in [2, 3, 4, 5, 1 << 16] {
             assert_eq!(depth(&with(plain(), in_dsv::FLAGS, flags), 1), None);
             assert_eq!(depth(&with(array(), in_dsv::FLAGS, flags), 2), None);
         }
@@ -701,6 +734,31 @@ mod tests {
     }
 
     #[test]
+    fn a_read_only_depth_view_keeps_its_flags() {
+        // The console's 16-bit depth with stencil is a format of its own.
+        let forms = [
+            (DEPTH_FORMAT, DEPTH_FORMAT, 1..=1),
+            (0x13, 0x14, 1..=3),
+            (0x2c, 0x2d, 1..=3),
+            (0x76, 0x76, 1..=3),
+        ];
+        for (resource, format, taken) in forms {
+            for (dimension, slices) in [(DSV_TEXTURE2D, 0), (DSV_TEXTURE2DARRAY, 1)] {
+                for flags in taken.clone() {
+                    let desc = texture_desc(resource, 1, 1);
+                    let view = depth_desc(format, dimension, 0, 0, slices);
+                    let view = with(view, in_dsv::FLAGS, flags);
+                    let made = TargetView::checked(TargetKind::Depth, RESOURCE, &view, &desc)
+                        .expect("a read-only view");
+                    assert_eq!((made.read_only, made.dimension), (flags, dimension));
+                    let back = TargetView::from_descriptor(&made.descriptor());
+                    assert_eq!(back, Some(made), "the descriptor keeps them");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_descriptor_the_host_did_not_write_names_no_view() {
         let good = render_target(0).unwrap().descriptor();
         assert_eq!(TargetView::from_descriptor(&[0; DESCRIPTOR_BYTES]), None);
@@ -720,9 +778,16 @@ mod tests {
             changed(record::FIRST_SLICE, &1u32.to_le_bytes()),
             changed(record::SLICES, &2u32.to_le_bytes()),
             changed(record::SLICES, &0u32.to_le_bytes()),
+            // A read-only render target.
+            changed(record::DIMENSION + 2, &[1]),
         ] {
             assert_eq!(TargetView::from_descriptor(&bad), None, "{bad:02x?}");
         }
+        // A depth view with a flag past the read-only ones.
+        let plain = depth_desc(DEPTH_FORMAT, DSV_TEXTURE2D, 0, 0, 0);
+        let mut bad = depth(&plain, 1).unwrap().descriptor();
+        bad[record::DIMENSION + 2] = 4;
+        assert_eq!(TargetView::from_descriptor(&bad), None);
     }
 
     #[test]

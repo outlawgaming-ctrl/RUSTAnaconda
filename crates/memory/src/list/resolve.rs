@@ -1965,6 +1965,7 @@ mod tests {
             mip: 0,
             first_slice: 0,
             slices: 1,
+            read_only: 0,
         };
         let mut resource = texture_desc(format, 1, 1);
         let at = in_resource::SAMPLE_COUNT;

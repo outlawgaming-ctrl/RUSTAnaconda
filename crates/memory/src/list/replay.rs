@@ -2579,6 +2579,14 @@ fn apply_barrier(
     if stale.lost {
         return Err(Unresolved::Barrier);
     }
+    // To undefined: the title keeps neither the contents nor a state, and
+    // its next record is from undefined, which moves the host resource from
+    // wherever it is. So the host is asked nothing, for a part too, and an
+    // out-of-step resource stays so (docs/shader-draw-form.md §12.4 step
+    // 83).
+    if after == LAYOUT_UNDEFINED {
+        return Ok(Applied::AsRecorded);
+    }
     // A record from undefined keeps no contents, so it can move the host
     // resource from wherever it was left (`HostBarrier::Discard`).
     let discard = before == LAYOUT_UNDEFINED;
@@ -3421,6 +3429,47 @@ mod tests {
                 kind: HostBarrier::Discard { after: 0x4 },
             }]
         );
+    }
+
+    #[test]
+    fn a_record_to_undefined_asks_the_host_nothing_and_leaves_its_resource_as_it_was() {
+        const UNDEFINED: u32 = u32::MAX;
+        // In step, the whole resource and a part of it: still in step, and
+        // the next record, from undefined, is applied.
+        let mut part = TextureBarrier::of_record(&record(RESOURCE, [2, UNDEFINED])).unwrap();
+        part.range = [5, 0, 0, 0, 0, 0];
+        for bytes in [record(RESOURCE, [2, UNDEFINED]), part.to_record().to_vec()] {
+            let mut r = bound();
+            let gone = r.copy(&bytes).unwrap();
+            r.push(Command::Barrier(gone));
+            let back = barrier(&mut r, &[[UNDEFINED, 2]]);
+            r.push(back);
+            r.push(DRAW);
+            let mut host = Fake::default();
+            let mut stale = Stale::default();
+            let executed = super::replay(&[&r], &mut host, &mut stale);
+            assert_eq!(executed.barriers_refused.total(), 0);
+            assert_eq!((executed.barriers_made, executed.draws_made), (2, 1));
+            let discard = Barrier {
+                resource: RESOURCE,
+                kind: HostBarrier::Discard { after: 0x4 },
+            };
+            assert_eq!(host.barriers, [discard]);
+            assert!(stale.in_step());
+        }
+        // Out of step: it stays so, with the layout first left, and the
+        // work on it stays refused.
+        let mut stale = out_of_step_by_unordered_access();
+        let mut r = bound();
+        let gone = barrier(&mut r, &[[3, UNDEFINED]]);
+        r.push(gone);
+        r.push(DRAW);
+        let mut host = Fake::default();
+        let executed = super::replay(&[&r], &mut host, &mut stale);
+        assert!(host.calls.is_empty(), "{:?}", host.calls);
+        assert_eq!(executed.barriers_refused.total(), 0);
+        assert_eq!(executed.draws_refused.of(Unresolved::Barrier), 1);
+        assert_eq!(stale.left().collect::<Vec<_>>(), [(RESOURCE, 2)]);
     }
 
     #[test]

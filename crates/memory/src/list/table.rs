@@ -482,9 +482,11 @@ impl ReadDescriptor {
     /// other buffer descriptor (a V# of some records the title wrote
     /// itself, or a handle number read as one) may name a buffer the
     /// title's GPU writes that no record shows.
-    // shortcut: an image descriptor is taken to write no buffer; a buffer
-    // aliased as an image would be missed. Upgrade when an image's
-    // unordered-access view over title buffer memory is served.
+    // An image descriptor of a shader resource view writes nothing. One of
+    // an unordered-access view has the same form, so its creation is noted
+    // as not served ([`WriteTargets::view_created`]) and its slot stays
+    // unknown. shortcut: as an unknown slot it names no bytes; note the
+    // texture's, once a dispatch that writes one is made.
     fn writes_known(&self) -> bool {
         self.names_no_bytes()
             || self.decoded == TableDescriptor::NotBuffer
