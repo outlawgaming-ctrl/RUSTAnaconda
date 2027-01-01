@@ -26,6 +26,9 @@
 //! Run 96 logged texture records on part of a resource's subresources,
 //! most on one. They are taken and kept as read; replay applies only a
 //! record on every subresource, as the host keeps one state a resource.
+//!
+//! List slot 26's older barrier record is named here too, in the one form
+//! its call sites pass ([`unordered_on_all`], §12.4 step 71).
 
 use super::{u32_at, u64_at};
 
@@ -91,6 +94,27 @@ pub const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 pub fn buffer_gpu_written(bytes: &[u8]) -> bool {
     let access = |at| u32_at(bytes, at) & ACCESS_UNORDERED_ACCESS != 0;
     bytes.len() == BUFFER_BARRIER_BYTES && (access(ACCESS_AT) || access(ACCESS_AT + FIELD_BYTES))
+}
+
+/// The bytes of one `D3D12_RESOURCE_BARRIER`: a u32 type, u32 flags, then
+/// a 24-byte union whose first 8 bytes, for the unordered access type,
+/// are the resource pointer.
+pub const RESOURCE_BARRIER_BYTES: usize = 32;
+
+/// Where a resource barrier holds its type.
+pub const RESOURCE_BARRIER_KIND_AT: usize = 0;
+
+/// `D3D12_RESOURCE_BARRIER_TYPE_UAV`.
+pub const RESOURCE_BARRIER_UAV: u32 = 2;
+
+/// Whether `bytes` are one `D3D12_RESOURCE_BARRIER` that orders unordered
+/// access to every resource: the unordered access type, then zeros (no
+/// flag, a null resource). Each of the title's slot 26 call sites builds
+/// this record and no other (§12.4 step 71).
+pub fn unordered_on_all(bytes: &[u8]) -> bool {
+    bytes.len() == RESOURCE_BARRIER_BYTES
+        && u32_at(bytes, RESOURCE_BARRIER_KIND_AT) == RESOURCE_BARRIER_UAV
+        && bytes[FIELD_BYTES..].iter().all(|&b| b == 0)
 }
 
 /// What a recording keeps of one buffer barrier record: its buffer's title
@@ -407,6 +431,30 @@ pub(super) mod tests {
         record[ACCESS_AT + 4..ACCESS_AT + 8].copy_from_slice(&access[1].to_le_bytes());
         record[BUFFER_RESOURCE_AT..BUFFER_RESOURCE_AT + 8].copy_from_slice(&resource.to_le_bytes());
         record
+    }
+
+    #[test]
+    fn only_the_null_unordered_access_record_orders_every_resource() {
+        let with = |at: usize, value: u8| {
+            let mut record = vec![0; RESOURCE_BARRIER_BYTES];
+            record[0] = RESOURCE_BARRIER_UAV as u8;
+            record[at] = value;
+            record
+        };
+        let good = with(0, RESOURCE_BARRIER_UAV as u8);
+        assert!(unordered_on_all(&good));
+        for (at, value, why) in [
+            (0, 0, "a transition"),
+            (0, 1, "an aliasing barrier"),
+            (4, 1, "a split barrier's flag"),
+            (8, 1, "one resource"),
+            (RESOURCE_BARRIER_BYTES - 1, 1, "its last byte set"),
+        ] {
+            assert!(!unordered_on_all(&with(at, value)), "{why}");
+        }
+        assert!(!unordered_on_all(&good[1..]), "short");
+        assert!(!unordered_on_all(&[]), "empty");
+        assert!(!unordered_on_all(&[&good[..], &[0]].concat()), "long");
     }
 
     #[test]

@@ -145,6 +145,10 @@ const _: () = {
     assert!(offset_of!(D3D12_BUFFER_BARRIER, AccessBefore) == ACCESS_AT);
     assert!(offset_of!(D3D12_BUFFER_BARRIER, AccessAfter) == ACCESS_AT + 4);
     assert!(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32 == barrier::ACCESS_UNORDERED_ACCESS);
+    // List slot 26's record, in the PC layout.
+    assert!(size_of::<D3D12_RESOURCE_BARRIER>() == barrier::RESOURCE_BARRIER_BYTES);
+    assert!(offset_of!(D3D12_RESOURCE_BARRIER, Type) == barrier::RESOURCE_BARRIER_KIND_AT);
+    assert!(D3D12_RESOURCE_BARRIER_TYPE_UAV.0 as u32 == barrier::RESOURCE_BARRIER_UAV);
     assert!(size_of::<D3D12_TEXTURE_BARRIER>() == TEXTURE_BARRIER_BYTES);
     assert!(offset_of!(D3D12_TEXTURE_BARRIER, SyncBefore) == SYNC_AT);
     assert!(offset_of!(D3D12_TEXTURE_BARRIER, AccessBefore) == ACCESS_AT);

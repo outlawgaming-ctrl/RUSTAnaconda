@@ -767,6 +767,7 @@ run 63, run 68, run 69, run 78, run 83, run 88 or run 92:
 | list 23 | `OMSetBlendFactor(*const [f32; 4])` |
 | list 24 | `OMSetStencilRef(u32 reference)`, read so; call site read in run 92: the title's pre-draw flush, which sends it once after each list is taken and again when its value changes, and reads no result; served with no command for 0 only, every logged value and the reference a host list starts with; any other value stays unserved and marks the list (first-draw PR N) |
 | list 25 | `SetPipelineState(pipeline object)`; a bind that cannot be served (no description number, or no pipeline object) stays unserved and records the unbind, and since §12.4 step 57 it does not mark the list: a bind does no work and writes no buffer, and the recorded unbind already refuses every later draw for no pipeline and every later dispatch as undescribed. With recording off nothing is recorded and the call marks as before |
+| list 26 | `ResourceBarrier(u32 count, *const D3D12_RESOURCE_BARRIER)`, the same slot as on the PC; its 14 call sites, in six functions, read in the title's executable (§12.4 step 71): each passes a count of 1 and one record it builds on the stack, unordered access, no flag, a null resource, rest zero, and none tests the result; the 24 calls runs 327, 329 and 330 logged agree, from six of those sites, all in one frame of each run, so item 2's "more than one frame" holds only across the three runs; served with no command for that one record, counted `Hatch::BufferBarrierSkipped` a call, as every dispatch the host makes ends in a barrier on each title region it wrote; any other count or record stays unserved and marks the list |
 | list 32 | `SetDescriptorHeaps(u32 count, *const *heap)` (PC slot 28); call site read in run 68 |
 | list 33 | `SetComputeRootSignature(root signature object)` (PC slot 29); call site read in run 68 |
 | list 34 | `SetGraphicsRootSignature(root signature object)` (PC slot 30); call site read in run 68 |
@@ -7199,3 +7200,51 @@ compute, and drawn from what the waves exported.
     with `ANACONDA_POOL_AGE_TRIM=0` against `1`, same scene and length,
     comparing shared resident, available RAM, hard faults and frame
     times; frames must match.
+71. Built, the title's barrier on every resource is served. List slot 26
+    (`ResourceBarrier`, §9.2) went unserved, so it marked its list: replay
+    refused every draw, clear and dispatch after it until the list's
+    reset. The dispatch totals line gave slot 26 as the mark of 10,047
+    refused dispatches in run 327 and of 310,130 in run 330. Both are
+    upper bounds on the dispatches this gives back: a list keeps its first
+    mark only, and a dispatch may be refused for its own reason next.
+    The one form every call site passes is served: one unordered access
+    barrier on a null resource, which orders the unordered access of every
+    resource (`barrier::unordered_on_all`). It records no command, as
+    nothing would read one: every dispatch the host makes already ends in
+    an unordered access barrier and a transition on each region it wrote
+    (`Recorder::dispatch_on_host`), before the next one starts. Each call
+    counts `Hatch::BufferBarrierSkipped`, like slot 146's buffer groups.
+    A buffer copy (slot 15) is still made on the CPU before the replay,
+    not in order with the barrier, and counted `BufferCopyOnCpu`.
+    Any other form stays unserved and marks the list. Unlike a refused
+    slot 146 call, it does not put the resources out of step, because no
+    call of another form is known; make it do so if a run logs one.
+    What this does not do: build ray tracing structures. The title makes
+    these calls around its structure builder's build, copy and load
+    imports, which are still stubs (`Hatch::StubReturned`; only the
+    prebuild sizes are served). The mark used to refuse the work after
+    them. That work now runs over structures that were never built. What it
+    reads there is whatever the title's memory holds, so a wrong shadow,
+    reflection or probe is that gap first. The mark also noted unknown
+    work over every buffer open for unordered access, so an indirect
+    argument read from one later was counted `IndirectSeenPastUnknown` or
+    `IndirectUnseenPastUnknown` (refused only with
+    `ANACONDA_UNKNOWN_STALES_ARGUMENTS` on). A barrier writes nothing, so
+    that note is gone, also where the stubs' missing writes are a real
+    gap. The translator lowers no ray instruction yet, so a wave that
+    reaches one still stops there by name.
+    No switch: the old path only refused more, and
+    `ANACONDA_LIST_UNMARKED` no longer needs 26.
+    Proof: the record check and the handler unit tested headless (the
+    served call counted once, recording nothing, the draw after it not
+    refused for the mark; a count of 0 or 2, a record not readable, another
+    type, a flag, a resource, a later byte set, and recording off each
+    unserved), each check removed once and its test seen failing. The
+    record's size, its type's place and value are asserted against the
+    Windows SDK's, compiled for a Windows target. Not run on WARP or in the
+    game.
+    What a run must show: `Marked by list slot` without slot 26, and which
+    slot marks next (the console's list slots 28, 29 and 30 are unserved
+    too, and not the PC's slots 28 to 30; §9.3 does not name them yet);
+    dispatches refused `Marked` lower, with the reasons they move to; no
+    device removed.
