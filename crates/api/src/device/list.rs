@@ -1778,9 +1778,9 @@ fn buffer_barriers(group: BarrierGroup) -> Option<Vec<u8>> {
 
 handler!(
     /// Slot 26, `ResourceBarrier(u32 count, *const D3D12_RESOURCE_BARRIER)`
-    /// (docs/shader-draw-form.md §12.4 step 71), in the one form every call
-    /// site passes: one unordered access barrier on every resource. None
-    /// tests the result.
+    /// (docs/shader-draw-form.md §12.4 step 71), in the one form every
+    /// call site read passes: one unordered access barrier on every
+    /// resource. None tests the result.
     resource_barrier,
     resource_barriers
 );

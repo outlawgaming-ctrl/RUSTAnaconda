@@ -767,7 +767,7 @@ run 63, run 68, run 69, run 78, run 83, run 88 or run 92:
 | list 23 | `OMSetBlendFactor(*const [f32; 4])` |
 | list 24 | `OMSetStencilRef(u32 reference)`, read so; call site read in run 92: the title's pre-draw flush, which sends it once after each list is taken and again when its value changes, and reads no result; served with no command for 0 only, every logged value and the reference a host list starts with; any other value stays unserved and marks the list (first-draw PR N) |
 | list 25 | `SetPipelineState(pipeline object)`; a bind that cannot be served (no description number, or no pipeline object) stays unserved and records the unbind, and since §12.4 step 57 it does not mark the list: a bind does no work and writes no buffer, and the recorded unbind already refuses every later draw for no pipeline and every later dispatch as undescribed. With recording off nothing is recorded and the call marks as before |
-| list 26 | `ResourceBarrier(u32 count, *const D3D12_RESOURCE_BARRIER)`, the same slot as on the PC; its 14 call sites, in six functions, read in the title's executable (§12.4 step 71): each passes a count of 1 and one record it builds on the stack, unordered access, no flag, a null resource, rest zero, and none tests the result; the 24 calls runs 327, 329 and 330 logged agree, from six of those sites, all in one frame of each run, so item 2's "more than one frame" holds only across the three runs; served with no command for that one record, counted `Hatch::BufferBarrierSkipped` a call, as every dispatch the host makes ends in a barrier on each title region it wrote; any other count or record stays unserved and marks the list |
+| list 26 | `ResourceBarrier(u32 count, *const D3D12_RESOURCE_BARRIER)`, the same slot as on the PC; 14 call sites, in six functions, read in the title's executable (§12.4 step 71): every one a scan found that passes a constant count and a record on the stack, which a call built another way would escape; each passes a count of 1 and one record it builds on the stack, unordered access, no flag, a null resource, rest zero, and none tests the result; the 24 calls runs 327, 329 and 330 logged agree, from six of those sites, all in one frame of each run, so item 2's "more than one frame" holds only across the three runs; served with no command for that one record, counted `Hatch::BufferBarrierSkipped` a call, as every dispatch the host makes ends in a barrier on each title region it wrote; any other count or record stays unserved and marks the list |
 | list 32 | `SetDescriptorHeaps(u32 count, *const *heap)` (PC slot 28); call site read in run 68 |
 | list 33 | `SetComputeRootSignature(root signature object)` (PC slot 29); call site read in run 68 |
 | list 34 | `SetGraphicsRootSignature(root signature object)` (PC slot 30); call site read in run 68 |
@@ -7207,7 +7207,7 @@ compute, and drawn from what the waves exported.
     refused dispatches in run 327 and of 310,130 in run 330. Both are
     upper bounds on the dispatches this gives back: a list keeps its first
     mark only, and a dispatch may be refused for its own reason next.
-    The one form every call site passes is served: one unordered access
+    The one form every call site read passes is served: one unordered access
     barrier on a null resource, which orders the unordered access of every
     resource (`barrier::unordered_on_all`). It records no command, as
     nothing would read one: every dispatch the host makes already ends in

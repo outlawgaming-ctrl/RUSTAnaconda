@@ -287,8 +287,8 @@ const SET_PIPELINE_STATE: usize = 25;
 /// (`OMSetStencilRef`, run 92's call-site read).
 const OM_SET_STENCIL_REF: usize = 24;
 /// `ResourceBarrier(u32 count, *const D3D12_RESOURCE_BARRIER)`, as on the
-/// PC: each of its 14 call sites passes one unordered access barrier on a
-/// null resource, as did the 24 calls runs 327, 329 and 330 logged.
+/// PC: each of the 14 call sites read passes one unordered access barrier on
+/// a null resource, as did the 24 calls runs 327, 329 and 330 logged.
 const RESOURCE_BARRIER: usize = 26;
 /// Depth bounds, two floats in xmm1 and xmm2 (run 92).
 const SET_DEPTH_BOUNDS: usize = 70;

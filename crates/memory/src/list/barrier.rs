@@ -28,7 +28,7 @@
 //! record on every subresource, as the host keeps one state a resource.
 //!
 //! List slot 26's older barrier record is named here too, in the one form
-//! its call sites pass ([`unordered_on_all`], §12.4 step 71).
+//! the call sites read pass ([`unordered_on_all`], §12.4 step 71).
 
 use super::{u32_at, u64_at};
 
@@ -109,8 +109,8 @@ pub const RESOURCE_BARRIER_UAV: u32 = 2;
 
 /// Whether `bytes` are one `D3D12_RESOURCE_BARRIER` that orders unordered
 /// access to every resource: the unordered access type, then zeros (no
-/// flag, a null resource). Each of the title's slot 26 call sites builds
-/// this record and no other (§12.4 step 71).
+/// flag, a null resource). Each slot 26 call site read builds this record
+/// and no other (§12.4 step 71).
 pub fn unordered_on_all(bytes: &[u8]) -> bool {
     bytes.len() == RESOURCE_BARRIER_BYTES
         && u32_at(bytes, RESOURCE_BARRIER_KIND_AT) == RESOURCE_BARRIER_UAV
