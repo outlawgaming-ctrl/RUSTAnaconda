@@ -252,7 +252,8 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   of the `GFX10_FORMAT_*` it names (`gfx10-rsrc.json`), and which of them
   D3D's packed 11-11-10 float is (`src/amd/common/gfx10_format_table.py`). No
   Mesa code or file is copied into this repository.
-- Use: for the bilinear and anisotropy gate in `crates/wave/src/image.rs`,
+- Use: for the filters, the anisotropy fields and the footprint of an
+  `image_sample` in `crates/wave/src/image.rs`,
   read on `main` on 2026-12-06: the sampler fields `ANISO_THRESHOLD`,
   `ANISO_BIAS` and `ANISO_OVERRIDE` (`gfx10-rsrc.json`), the values of
   `SQ_TEX_XY_FILTER` and `SQ_TEX_MIP_FILTER` (`gfx9.json`), that
@@ -331,6 +332,10 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   on hardware. For a texture of several levels (step 89): a sampler's bias
   is added to a level given too, which is then held to its least level
   (§7.18.10, §7.18.11).
+  For the level and the taps of an `image_sample` (step 90): the whole of
+  §7.18.10 and §7.18.11, and the 0.5 ULP of an addition and a
+  multiplication against the 1 ULP of a reciprocal and a root (§3.1.3.1,
+  §3.1.3.2), and the error a logarithm may have (§22.10.8).
 - Use, for the typed buffer loads in `crates/wave/src/memory.rs` and
   `crates/shader/src/prelude.hlsl` (docs/shader-draw-form.md §12.4
   step 5), the same copy read again on 2026-12-07: integer conversions
@@ -362,6 +367,19 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   builds BC7 colours by its rules (p-bits below the stored bits, the top
   bits repeated into the low ones). Its anchor tables equal the crate's
   `ANCHOR_2`, `ANCHOR_3A` and `ANCHOR_3B`, which a test checks.
+
+## Khronos EXT_texture_filter_anisotropic specification (reference only)
+
+- Source: `extensions/EXT/EXT_texture_filter_anisotropic.txt` of
+  https://github.com/KhronosGroup/OpenGL-Registry, last updated 2018-05-23,
+  fetched 2027-01-01 (SHA-256
+  `609f6de39c38a99ba21d2e59b335fa7db92a453cf23b82ad0e42c9be695f6392`).
+  Copyright NVIDIA Corporation.
+- Use: where the taps of an anisotropic sample lie along its footprint and
+  that each counts alike (`crates/wave/src/image.rs`,
+  docs/shader-draw-form.md §12.4 step 90): the formula only, which
+  Direct3D's specification leaves out. No text or code is copied into this
+  repository.
 
 ## AMD machine-readable GPU ISA specification (reference only)
 
@@ -513,7 +531,10 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   the order of a gather's texels: those are the Direct3D specification's
   above. For an image of several levels (step 89), the same sections and the
   tables of the T# and S#: a load and the `_LZ` forms read the T#'s base
-  level, and the S#'s least level counts from it.
+  level, and the S#'s least level counts from it. For the level and the taps
+  of an `image_sample` (step 90), the S#'s table again: what its limits, its
+  biases, its mip filter, its anisotropy ratio and the bit that takes the
+  anisotropy off for one level do.
 - The sentence under LLVM llvm-mc above ("no AMD manual text or table was
   read or copied") is about `crates/rdna`'s tables and still holds for
   them.

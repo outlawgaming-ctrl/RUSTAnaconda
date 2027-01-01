@@ -65,12 +65,13 @@
 //!   program's table ([`DrawResolver::image_table`]) and the T#'s words in
 //!   the launch block, so the program uses it only while it still loads
 //!   them. A view the title made at an address, of no resource, is of a
-//!   texture it read from its files: the first level the T# names is loaded
+//!   texture it read from its files: the levels the T# names are loaded
 //!   from title memory into a host texture ([`LoadedTextures`], §12.4 step
 //!   89), which counts the draw or dispatch `Hatch::TextureLoadAssumed`.
 //!   Any of that failing leaves the image not given, logged once a
 //!   description or program with why, and stops only the lanes that reach
-//!   it. Reading a mip level no made draw or dispatch wrote, or none since
+//!   it. A draw whose pixel program reads any image it is given by an
+//!   `image_sample` counts `Hatch::SampleFootprintAssumed`. Reading a mip level no made draw or dispatch wrote, or none since
 //!   the title put the texture in unordered access, reads none of the
 //!   title's texels (`Hatch::PlaceholderTexture`).
 //! - Each draw's launch block and `stops` buffers are pieces of two rings
@@ -153,9 +154,7 @@ use anaconda_memory::list::resolve::{
     PieceWork, ProbedImage, RegionsRefusal, SlotBuffer, StopsRead, WalkEnd, WantedFor,
     COMPUTE_GROUPS_PER_PASS, MESH_GROUPS_PER_PASS,
 };
-use anaconda_memory::list::shader_view::{
-    image_base, sampled, several_levels, stored, HostView, SampleMismatch, Viewed,
-};
+use anaconda_memory::list::shader_view::{image_base, sampled, stored, HostView, Viewed};
 use anaconda_memory::list::table::tables_said;
 use anaconda_memory::list::target::{
     Target, TargetKind, TargetView, DSV_TEXTURE2D, DSV_TEXTURE2DARRAY, RTV_TEXTURE2D,
@@ -230,22 +229,31 @@ struct GivenImage {
     /// The T#.
     words: [u32; T_DWORDS],
     key: TextureKey,
-    /// The one mip level of it the program uses.
+    /// The mip levels of it the program is given.
     view: HostView,
+    /// Whether an `image_sample` of the program reads it, which may choose
+    /// any of those levels; every other access uses the first.
+    sampled: bool,
     /// Its texture, or `None` for a resource nothing on the host wrote: a
     /// null view stands in, whose every channel reads 0, also one the T#
     /// fixes at 1.
     texture: Option<ID3D12Resource>,
     /// For a view the title made at an address, the views it has made there:
     /// its texture is loaded from title memory ([`LoadedTextures`]), and
-    /// holds `view`'s mip level alone.
+    /// holds `view`'s mip levels alone.
     views: Option<u64>,
 }
 
 impl GivenImage {
-    /// The texture and mip level it is a view of.
+    /// Its texture and the first mip level it is a view of.
     fn level(&self) -> (TextureKey, u32) {
         (self.key, self.view.mip)
+    }
+
+    /// Its texture and each mip level the program may read.
+    fn levels_read(&self) -> impl Iterator<Item = (TextureKey, u32)> + '_ {
+        let count = if self.sampled { self.view.levels } else { 1 };
+        (self.view.mip..self.view.mip + count).map(|mip| (self.key, mip))
     }
 }
 
@@ -779,20 +787,14 @@ impl DrawResolver {
             let (_, words) = self
                 .title_dwords::<T_DWORDS>(at)
                 .map_err(|why| format!("the T# at {at:#x}: {why}"))?;
-            // Each lane would stop, its texels read for nothing.
-            if image.sampled && several_levels(words) {
-                return Err(format!(
-                    "the T# at {at:#x}: {}, which an image_sample chooses among",
-                    SampleMismatch::Levels
-                ));
-            }
             let used = if image.stored {
                 STATE_UNORDERED_ACCESS
             } else {
                 read
             };
+            let used = (used, image.sampled);
             let named = self.image_named(&mut self.inner.lock().unwrap(), at, words, used);
-            self.with_level_loaded(at, named?)
+            self.with_levels_loaded(at, named?)
         };
         let said = |image: &ImageUse, why: String| {
             let key = Said::ImageNotGiven(what, *image);
@@ -806,12 +808,13 @@ impl DrawResolver {
     }
 
     /// The image the T# `words`, read at `at`, names, or why a shader that
-    /// uses it in the legacy state `used` cannot. The texture last bound,
+    /// uses it in the legacy state `used` cannot; `by_sample` says whether
+    /// one of its `image_sample`s reads it. The texture last bound,
     /// cleared, stored to or put in unordered access at the T#'s address
     /// comes first; where there is none or the T# is not one of it, what
     /// the newest texture view the title made there is of. A store makes its
     /// texture. One of a view at an address is not loaded yet
-    /// ([`DrawResolver::with_level_loaded`]).
+    /// ([`DrawResolver::with_levels_loaded`]).
     // shortcut: a view counts from the call that made it, not from its
     // place in the title's lists, so an older resource's T# still to be
     // replayed finds the newer one; note views in list order once a run
@@ -821,7 +824,7 @@ impl DrawResolver {
         inner: &mut Inner,
         at: u64,
         words: [u32; T_DWORDS],
-        used: u32,
+        (used, by_sample): (u32, bool),
     ) -> Result<GivenImage, String> {
         let named = image_base(words);
         let refused = |why: &dyn Display| format!("the T# at {at:#x} for {named:#x}: {why}");
@@ -847,6 +850,7 @@ impl DrawResolver {
                 words,
                 key,
                 view,
+                sampled: by_sample,
                 texture: None,
                 views,
             });
@@ -873,6 +877,7 @@ impl DrawResolver {
             words,
             key,
             view,
+            sampled: by_sample,
             texture,
             views: None,
         })
@@ -880,13 +885,13 @@ impl DrawResolver {
 
     /// `image`, of the T# read at `at`, with its texture loaded from title
     /// memory where the title views it at an address, or why it cannot be.
-    fn with_level_loaded(&self, at: u64, image: GivenImage) -> Result<GivenImage, String> {
+    fn with_levels_loaded(&self, at: u64, image: GivenImage) -> Result<GivenImage, String> {
         let Some(views) = image.views else {
             return Ok(image);
         };
         let (address, (_, desc, _)) = (image_base(image.words), image.key);
-        let level = (desc, image.view.mip);
-        let texture = self.loaded.lock().unwrap().level(address, level, views);
+        let levels = (desc, image.view.mip, image.view.levels);
+        let texture = self.loaded.lock().unwrap().levels(address, levels, views);
         let texture =
             texture.map_err(|why| format!("the T# at {at:#x} for {address:#x}: {why}"))?;
         Ok(GivenImage {
@@ -1648,11 +1653,11 @@ impl Inner {
         texture
     }
 
-    /// Whether one of `images` is of a mip level nothing made has written,
-    /// nor was loaded from title memory.
+    /// Whether the program may read a mip level of one of `images` that
+    /// nothing made has written, nor was loaded from title memory.
     fn any_unwritten<'a>(&self, images: impl IntoIterator<Item = &'a GivenImage>) -> bool {
         let mut made = images.into_iter().filter(|image| image.views.is_none());
-        made.any(|image| !self.written.contains(&image.level()))
+        made.any(|image| image.levels_read().any(|l| !self.written.contains(&l)))
     }
 
     /// Notes the mip levels a made draw with `targets` drew to. Not called
@@ -2029,28 +2034,28 @@ fn view(
 }
 
 /// A view of an image as `list::shader_view`'s `sampled` takes one: its
-/// texture, DXGI format and mip level; of no texture, its first level in a
-/// format every device views, where it is null or not given.
-fn host_view(image: Option<&GivenImage>) -> (Option<&ID3D12Resource>, DXGI_FORMAT, u32) {
+/// texture, DXGI format, first mip level and how many; of no texture, one
+/// level in a format every device views, where it is null or not given.
+fn host_view(image: Option<&GivenImage>) -> (Option<&ID3D12Resource>, DXGI_FORMAT, [u32; 2]) {
     match image.and_then(|image| Some((image.texture.as_ref()?, image))) {
         Some((texture, image)) => (
             Some(texture),
             DXGI_FORMAT(host_format(image.view.format) as i32),
-            image.views.map_or(image.view.mip, |_| 0),
+            [image.views.map_or(image.view.mip, |_| 0), image.view.levels],
         ),
-        None => (None, DXGI_FORMAT_R8G8B8A8_UNORM, 0),
+        None => (None, DXGI_FORMAT_R8G8B8A8_UNORM, [0, 1]),
     }
 }
 
 /// The view at `handle` a program reads `image` by, a 2D texture view of
-/// one level and of plane 0 with the identity mapping; null for one not
-/// given.
+/// the levels it is given and of plane 0 with the identity mapping; null for
+/// one not given.
 fn read_view(
     device: &ID3D12Device,
     image: Option<&GivenImage>,
     handle: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
-    let (texture, format, mip) = host_view(image);
+    let (texture, format, [mip, levels]) = host_view(image);
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: format,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -2058,7 +2063,7 @@ fn read_view(
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
             Texture2D: D3D12_TEX2D_SRV {
                 MostDetailedMip: mip,
-                MipLevels: 1,
+                MipLevels: levels,
                 PlaneSlice: 0,
                 ResourceMinLODClamp: 0.0,
             },
@@ -2075,7 +2080,7 @@ fn stored_view(
     image: Option<&GivenImage>,
     handle: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
-    let (texture, format, mip) = host_view(image);
+    let (texture, format, [mip, _]) = host_view(image);
     let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: format,
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
@@ -3369,6 +3374,7 @@ impl DrawResolver {
             interpolation_assumed: facts.interpolates,
             placeholder: placeholder || unwritten,
             loaded: any_loaded(images.iter().flatten().flatten()),
+            footprint_assumed: images[1].iter().flatten().any(|image| image.sampled),
             fill,
             images: tables,
         };
@@ -3413,15 +3419,21 @@ impl DrawResolver {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::gpu::tiles::HostPages;
+    use crate::gpu::blit::blob_bytes;
+    use crate::gpu::draw::{
+        compile, compute_pipeline, compute_root_signature, COMPUTE_IMAGE_ROOT, COMPUTE_WAVES_ROOT,
+    };
+    use crate::gpu::tiles::{read_back, run_once, HostPages};
     use crate::gpu::timeline::tests::warp;
     use anaconda_harness::require_gpu;
     use anaconda_memory::list::barrier::{HostBarrier, STATE_TEXTURE_READ};
     use anaconda_memory::list::shader_view::fixture::{
-        texture_view_desc_at, unordered_texture_desc, MIP_LEVELS, MOST_DETAILED_MIP,
+        texture_view_desc, texture_view_desc_at, unordered_texture_desc, MIP_LEVELS,
+        MOST_DETAILED_MIP,
     };
     use anaconda_memory::list::shader_view::TextureView;
     use anaconda_memory::list::target::{fixture, READ_ONLY_DEPTH};
+    use anaconda_shader::{IMAGE_REGISTER, PROFILE};
 
     pub(in crate::gpu) struct NoDescriptions;
 
@@ -3482,7 +3494,7 @@ pub(super) mod tests {
         let (resource, desc) = (viewed.resource, &viewed.desc);
         let view = TextureView::unordered(resource, viewed.address, &view, desc).unwrap();
         let mut inner = resolver.inner.lock().unwrap();
-        resolver.image_named(&mut inner, 0, view.texture.words(), used)
+        resolver.image_named(&mut inner, 0, view.texture.words(), (used, false))
     }
 
     /// What this proves (docs/shader-draw-form.md §12.4, 83): a T# of one
@@ -3528,6 +3540,112 @@ pub(super) mod tests {
         assert!(written(1), "another resource");
         resolver.opened_unordered(1);
         assert!(!written(1));
+    }
+
+    /// The texels across and down of the first level of the view a compute
+    /// program reads `image` by, and the levels of that view.
+    fn seen(gpu: &GpuContext, resolver: &DrawResolver, image: GivenImage) -> [u32; 3] {
+        const BYTES: u64 = 12;
+        let uses = [ImageUse {
+            site: anaconda_shader::ImageSite {
+                sgpr: 0,
+                paired: true,
+                offset: 0,
+            },
+            stored: false,
+            sampled: image.sampled,
+        }];
+        let inner = &mut resolver.inner.lock().unwrap();
+        let table = resolver.image_table(inner, Subject::Program(0), &uses, &[Some(image)]);
+        let table = D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: table.unwrap().unwrap(),
+        };
+        let hlsl = format!(
+            "Texture2D<float4> read : register(t{IMAGE_REGISTER}); \
+             RWByteAddressBuffer seen : register(u0); \
+             [numthreads(1, 1, 1)] void main() {{ \
+             uint3 size; read.GetDimensions(0, size.x, size.y, size.z); seen.Store3(0, size); }}"
+        );
+        let device = gpu.device();
+        let code = compile(&hlsl, "main", PROFILE).unwrap();
+        let root = compute_root_signature(device, COMPUTE_REGIONS_FIRST, false).unwrap();
+        let pipeline = compute_pipeline(device, &root, blob_bytes(&code)).unwrap();
+        let mut desc = buffer_desc(BYTES);
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let (heap, state) = (D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+        let buffer = committed(device, heap, &desc, state, None).unwrap();
+        // SAFETY: all it names outlives the call, which waits for the list.
+        run_once(gpu, |list| unsafe {
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pipeline);
+            list.SetDescriptorHeaps(&[Some(resolver.images.clone())]);
+            let at = buffer.GetGPUVirtualAddress();
+            list.SetComputeRootUnorderedAccessView(COMPUTE_WAVES_ROOT, at);
+            list.SetComputeRootDescriptorTable(COMPUTE_IMAGE_ROOT, table);
+            list.Dispatch(1, 1, 1);
+        })
+        .unwrap();
+        let read = read_back(gpu, &buffer, 0, BYTES as usize).unwrap();
+        std::array::from_fn(|n| u32::from_le_bytes(read[n * 4..][..4].try_into().unwrap()))
+    }
+
+    /// What this proves (docs/shader-draw-form.md §11.10): a program reads a
+    /// T# of several mip levels by a view of them all, of the title's
+    /// texture from its base level on, of a loaded one from that texture's
+    /// first; and a level nothing wrote counts as a placeholder's where the
+    /// program may read it: the base level, and for an `image_sample` every
+    /// one.
+    #[test]
+    fn a_t_sharp_of_several_levels_is_given_a_view_of_them_all() {
+        let gpu = Arc::new(require_gpu!(warp()));
+        let resolver = resolver(&gpu);
+        let memory = HostPages::new(1).unwrap();
+        let address = memory.at() as u64;
+        let desc = fixture::with_flags(fixture::texture_desc(RGBA8, 1, 4), UNORDERED);
+        let given = |resource, (first, count), by_sample| {
+            resolver.texture_viewed(&Viewed {
+                resource,
+                address,
+                desc: desc.clone().try_into().unwrap(),
+            });
+            let view = fixture::with(texture_view_desc(RGBA8), MOST_DETAILED_MIP, first);
+            let view = fixture::with(view, MIP_LEVELS, count);
+            let view = TextureView::checked(1, address, &view, &desc).unwrap();
+            let used = (STATE_PIXEL_SHADER_RESOURCE, by_sample);
+            let words = view.texture.words();
+            let named = resolver.image_named(&mut resolver.inner.lock().unwrap(), 0, words, used);
+            resolver.with_levels_loaded(0, named.unwrap()).unwrap()
+        };
+        let loaded = given(0, (1, 3), true);
+        // SAFETY: the texture is live.
+        let texture = unsafe { loaded.texture.as_ref().unwrap().GetDesc() };
+        let of_level_1 = (u64::from(fixture::SIDE / 2), 3);
+        assert_eq!((texture.Width, texture.MipLevels), of_level_1);
+        let want = [fixture::SIDE / 2, fixture::SIDE / 2, 3];
+        assert_eq!(seen(&gpu, &resolver, loaded), want);
+
+        let view = fixture::render_target_desc(RGBA8, 1);
+        let view = TargetView::checked(TargetKind::RenderTarget, 1, &view, &desc).unwrap();
+        let target = Target {
+            handle: 0x40,
+            view,
+            resource: desc.clone().try_into().unwrap(),
+            address,
+        };
+        assert!(resolver.render_target(&target).is_some());
+        assert!(made(barrier(&resolver, 1, STATE_TEXTURE_READ)));
+        resolver.inner.lock().unwrap().drew(&[target]);
+        assert_eq!(seen(&gpu, &resolver, given(1, (1, 3), true)), want);
+        for (levels, by_sample, unwritten) in [
+            ((1, 1), true, false),
+            ((1, 3), false, false),
+            ((1, 3), true, true),
+            ((0, 2), false, true),
+        ] {
+            let image = given(1, levels, by_sample);
+            let said = resolver.inner.lock().unwrap().any_unwritten([&image]);
+            assert_eq!(said, unwritten, "{levels:?}, by a sample: {by_sample}");
+        }
     }
 
     /// What this proves (docs/shader-draw-form.md §12.4, 83): of two
@@ -3583,8 +3701,9 @@ pub(super) mod tests {
                 .unwrap()
                 .texture
                 .words();
+            let used = (used, false);
             let named = resolver.image_named(&mut resolver.inner.lock().unwrap(), 0, words, used);
-            resolver.with_level_loaded(0, named?)
+            resolver.with_levels_loaded(0, named?)
         };
         let read = |mip| given(mip, STATE_PIXEL_SHADER_RESOURCE);
         assert!(read(1).is_err(), "no view yet");
@@ -3598,7 +3717,7 @@ pub(super) mod tests {
         let level = unsafe { first.texture.as_ref().unwrap().GetDesc() };
         let of_level_1 = (u64::from(fixture::SIDE / 2), 1);
         assert_eq!((level.Width, level.MipLevels), of_level_1);
-        assert_eq!(host_view(Some(&first)).2, 0);
+        assert_eq!(host_view(Some(&first)).2, [0, 1]);
         assert_eq!(read(1).unwrap().texture, first.texture);
         view(0);
         assert_ne!(read(1).unwrap().texture, first.texture);

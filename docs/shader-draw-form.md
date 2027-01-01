@@ -1363,9 +1363,10 @@ method is proven.
 - Whether one memory region for each draw is enough.
 - Whether the title's sampling pixels only read render targets the host
   drew (a texture no made draw drew to holds none of the title's texels,
-  `Hatch::PlaceholderTexture`), and whether the console's
-  bilinear weights and footprint gate are the interpreter's (the sample
-  counts `Hatch::ShaderApproximate`).
+  `Hatch::PlaceholderTexture`), and whether the console's bilinear weights
+  (the sample counts `Hatch::ShaderApproximate`), its level of detail and
+  its anisotropic taps (`Hatch::SampleFootprintAssumed`) are the
+  interpreter's.
 - Whether serving methods changes what the title calls next. Slots may
   appear only once methods succeed.
 - Whether the title waits on a queue for a fence it signals later.
@@ -2174,10 +2175,11 @@ Order of value: the motivating program gets past `s_wqm` after steps 2 and 5, ru
 
 ### 11.10 Images
 
-Lowering an image access (built) follows `anaconda_wave::image`: one 2D
-level, point or bilinear filters as the S# the wave holds says (the
-title's is anisotropic with MAX_ANISO 2, its filters bilinear when the
-footprint is isotropic), wrap or clamp per axis.
+Lowering an image access (built) follows `anaconda_wave::image`: a 2D
+image, point or bilinear filters as the S# the wave holds says (the
+title's is anisotropic up to 4x, its filters bilinear), wrap or clamp per
+axis, and for an `image_sample` the level and the taps its footprint asks
+for.
 
 - **Two passes.** The first lowering notes that the program holds image
   accesses. A second runs with what `sample::facts` finds over the first's
@@ -2208,17 +2210,30 @@ footprint is isotropic), wrap or clamp per axis.
   reach it, and the draw or dispatch is still made.
 - **The footprint.** For a lane whose coordinates are p2 of one attribute
   channel on J over p1 on I (`input::Tag`), the gradient along x is
-  `(P10 * dI/dx + P20 * dJ/dx) * texels`, and along y the same with dy,
-  and it must pass `image::isotropic` (ratio at most 1 + 2^-10). The
-  pixel entry takes the derivatives with `ddx_fine` and `ddy_fine` of the
-  barycentrics before anything else, in uniform flow, and stores them
-  (`Slot::Derivative`). The interpreter takes the same path when the
-  quad's other lanes are not held. The lowering's rule is static and
-  stricter (`sample::coordinates`): the sample is in the entry block, I
-  is not written before the p1 nor J before the p2, EXEC is not written
-  between them and only narrowed between the p2 and the sample. A sample
-  that fails it, or with no barycentrics, stops every lane with
-  `launch::LOD_FROM_QUAD`.
+  `P10 * dI/dx + P20 * dJ/dx`, and along y the same with dy. The pixel entry
+  takes the derivatives with `ddx_fine` and `ddy_fine` of the barycentrics
+  before anything else, in uniform flow, and stores them
+  (`Slot::Derivative`). The interpreter takes the same path when the quad's
+  other lanes are not held. The lowering's rule is static and stricter
+  (`sample::coordinates`): the sample is in the entry block, I is not
+  written before the p1 nor J before the p2, EXEC is not written between
+  them and only narrowed between the p2 and the sample. A sample that needs
+  a footprint and fails that rule, or has no barycentrics, stops every lane
+  with `launch::LOD_FROM_QUAD`. One through a T# of one level needs none
+  when its S#'s anisotropy ratio is 1x, its filters are not the anisotropic
+  ones, or `ANISO_OVERRIDE` takes the ratio off for one level.
+- **The level and the taps** (§12.4 step 90; `image::Reads::chosen`). Both
+  follow Direct3D's reference rules from the footprint in texels of the base
+  level: the level is the base-2 logarithm of its shorter side, biased and
+  held to the S#'s limits, and the taps, at most the S#'s ratio, lie along
+  its longer side. Each tap blends the two levels nearest, or takes one, as
+  the S#'s mip filter says. All of it is done in single-float additions and
+  multiplications and in integers, as a host's own division and root may be
+  off by a last bit and its logarithm by more: so the interpreter and every
+  host give the same. A lane whose footprint holds a NaN or is too long to
+  square stops with `launch::LOD_FROM_QUAD`. That the console does the same
+  is assumed: each made draw whose pixel program is given an image an
+  `image_sample` reads counts `Hatch::SampleFootprintAssumed`.
 - **The other accesses** (§12.4 step 84). `image_sample_lz`,
   `image_gather4_lz`, `image_load` and `image_store` go through the same
   passes, lists and refusals, and look at no footprint. The sample blends
@@ -2246,8 +2261,8 @@ footprint is isotropic), wrap or clamp per axis.
   signature, whose table has the 16 stored images too, null views where it
   has fewer.
 - **Textures the title streams** (§12.4 step 89). Where the newest view is
-  of an address and no resource object (method 70), the level the T# names
-  is loaded from the title's memory there into a host texture of its own
+  of an address and no resource object (method 70), the levels the T# names
+  are loaded from the title's memory there into a host texture of their own
   (`gpu::loaded`), once for each view the title makes. A draw or dispatch
   that reads one counts `Hatch::TextureLoadAssumed`. It is no placeholder,
   though a made draw still counts one for its targets.
@@ -2256,13 +2271,17 @@ footprint is isotropic), wrap or clamp per axis.
   channel is 0, also one the T# fixes at 1. A draw or dispatch that reads a
   mip level no made draw drew to and no made dispatch stored to, or none
   since the title put the texture or a part of it in unordered access,
-  counts `Hatch::PlaceholderTexture`. One with an image not given counts as
-  writing none, as its lanes may stop first.
-- **Limits.** Of a T# of several mip levels only the base level is bound: a
-  load, a level-zero sample and a gather read it (with an S# that does not
-  move the level) and an `image_sample` stops (`launch::LOD_FROM_QUAD`). One
-  a program only samples or stores to is not given
-  (`SampleMismatch::Levels`). The formats are those of §12.4 steps 83 and 89.
+  counts `Hatch::PlaceholderTexture`; an `image_sample` may read any level
+  its T# names, every other access the first. One with an image not given
+  counts as writing none, as its lanes may stop first.
+- **Limits.** A T# of several mip levels is bound with all of them: a load,
+  a level-zero sample and a gather read the base level (with an S# that does
+  not move the level) and an `image_sample` those its footprint asks for.
+  One a program stores to is not given (`SampleMismatch::Levels`). An
+  `image_sample` whose coordinates are computed from interpolated ones, or
+  that lies past a branch, still stops where it needs a footprint, and so
+  does every such one of a program that is no pixel program. The formats are
+  those of §12.4 steps 83 and 89.
   A program that reads, through a second T#, a texture while it is open for
   unordered access is not given it. A resource whose flags allow both a depth
   target and unordered access is a depth texture on the host, so a store to
@@ -8408,20 +8427,19 @@ compute, and drawn from what the waves exported.
     - **The load** (`gpu::loaded`). When a draw or dispatch first names a
       level, the CPU reads its bytes from title memory, puts them in rows in
       a 32 MiB staging ring, and a copy ahead of the execute's lists puts
-      them in a texture of that one level. It is kept until the title's next
+      them in a texture of that one level (until step 90; now all the
+      levels the T# names go in one). It is kept until the title's next
       view at the address: the next read there lets go of every level loaded
       from it and loads anew, never into the old texture, which a list may
       still read. Past 2 GiB the levels read longest ago go. A full ring
       waits for the GPU; a level larger than the ring, one not wholly
       readable and one whose sides are not whole blocks are refused by name.
-    - **Several levels.** A T# of several levels is now given its base level,
-      which is all `image_load`, `image_sample_lz` and `image_gather4_lz`
-      read. An S# that may move that level (a least level of detail, or a
+    - **Several levels.** A T# of several levels is given its base level
+      (since step 90 all of them), which is all `image_load`,
+      `image_sample_lz` and `image_gather4_lz` read. An S# that may move that level (a least level of detail, or a
       bias of either kind) is then refused by name, a T# whose last level is
       before its base one too. An `image_sample` of several levels still
-      stops each lane that reaches it (`launch::LOD_FROM_QUAD`), so an image
-      a program reads by that alone (`ImageUse::sampled`) is not given, as
-      before, and no texel is loaded for it.
+      stopped each lane that reached it, until step 90.
 
     Assumed, and counted for each made draw and dispatch that reads such a
     texture (`Hatch::TextureLoadAssumed`): that the order is the one the
@@ -8431,10 +8449,9 @@ compute, and drawn from what the waves exported.
     refused before, but for the size of a texture of layout 0x10a, which was
     its rows' and so could end before its last tile.
 
-    **Left out:** the level `image_sample` chooses, so the title's ordinary
-    texture samples still stop; loading more than the base level, which no
-    instruction run reads; arrays, 3D and cube textures, BC2 and BC6H, and
-    layout 0x105; a texture viewed through a resource object (method 18)
+    **Left out:** the level `image_sample` chooses, and with it loading more
+    than the base level (step 90); arrays, 3D and cube textures, BC2 and
+    BC6H, and layout 0x105; a texture viewed through a resource object (method 18)
     whose bytes the title streamed; and a budget for the loaded textures,
     which are not counted in `ANACONDA_VRAM_MIB`. The ring's and the kept
     bytes' sizes are proposed, not measured.
@@ -8451,9 +8468,8 @@ compute, and drawn from what the waves exported.
     of a resource, an address and a target a T# means. End to end through the
     title's own lists, a dispatch reads three levels of a full BC5 chain,
     bytes changed in place show after the next view and not before, BC1, BC3,
-    BC4 and BC7 blocks give their texels, a draw and a mesh draw read them,
-    and one only sampled at several levels is not loaded. Each of these was
-    seen failing without its rule. Not proven by a test: the sRGB and SNORM
+    BC4 and BC7 blocks give their texels, and a draw and a mesh draw read
+    them. Each of these was seen failing without its rule. Not proven by a test: the sRGB and SNORM
     forms on a device (their numbers are), what `ANACONDA_DRAW_PROBE` says of
     a loaded texture, and that the library's order is the console's. Not run
     in the game.
@@ -8462,3 +8478,78 @@ compute, and drawn from what the waves exported.
     its time and what it holds, for the two proposed sizes), the `not given`
     lines by reason, `Hatch::TextureLoadAssumed`, and a picture, as a wrong
     order shows as scrambled blocks.
+90. Built, the level of detail and the anisotropic taps of an `image_sample`
+    (§11.10). Until now one whose T# names several mip levels stopped each
+    lane that reached it, and so did one through an S# that allows anisotropy,
+    as the title's known one does, where the footprint was not square.
+
+    - **The level** (`anaconda_wave::image::Reads::chosen`). Direct3D's
+      reference rule for an anisotropic filter, which with a ratio of 1x is
+      its rule for the others: the base-2 logarithm of the footprint's minor
+      side in texels of the base level, or of the major side over the S#'s
+      ratio where that is larger. The ratio is of the anisotropic filters
+      alone; the plain ones take 1x. The S#'s bias is added, then its most and
+      its least level hold it. The mip filter takes the base level alone, the
+      nearest, or the two nearest and their blend, weighted in 256ths.
+    - **The taps.** As many as the ratio of the two sides rounded up, at most
+      the S#'s, and at most the major side in texels where the minor one is
+      under a texel; a ratio up to a 1024th part over a whole number is taken
+      for it, as the coordinates' own rounding gives that. They lie along the
+      major side at the places Khronos' extension for anisotropic filtering
+      gives (CREDITS.md), and each is blended into the mean of those before
+      it, so an image of one colour gives that colour.
+    - **The same bits everywhere.** Direct3D lets a host's division and root
+      be a last bit off and its logarithm more, so none is used: sides are compared
+      squared, the ratio by multiplying, and the logarithm is taken from the
+      float's exponent and by squaring its fraction. The interpreter and the
+      lowered text are compared bit for bit.
+    - **The levels** (`gpu::resolve`, `gpu::loaded`). A program's view of an
+      image is of all the levels its T# names. Those of a streamed texture
+      are loaded together, in one texture, one piece of the staging ring and
+      one copy list, and one of them that is not readable refuses them all.
+      Only the first must be of whole blocks.
+
+    Assumed, and counted for each made draw given an image an `image_sample`
+    reads (`Hatch::SampleFootprintAssumed`): that the console's level, taps
+    and their places are these. No source read here gives its own. It also
+    counts what is known to be left out: the S#'s `PERF_MIP`, which snaps a
+    level near a whole one to it, and a round before the S#'s limits rather
+    than after them (`MIP_POINT_PRECLAMP`), which moves a level only for the
+    nearest-level filter and limits that are not whole. An anisotropy ratio
+    past the guide's table is taken for its last, 16x. No switch: each form
+    was refused before.
+
+    **Left out:** coordinates computed from interpolated ones, or read past a
+    branch, which still stop where a footprint is needed: they need the
+    quad's other lanes (§11.7); an `image_sample` in a program that is no
+    pixel program, which has no quads; a magnification filter of another
+    kind than the minification one, or only one of them anisotropic with a
+    ratio above 1x; an S# with a second bias, or a mip
+    filter of the value no name has, for several levels; and
+    `image_sample_l`, `_b` and `_d`. An image read only by accesses of the
+    base level is still loaded with every level its T# names. The cost of the
+    text is the filter's: a sampling pixel of one image grows by about a
+    thirtieth, and DXC took twice as long on one of 41 (2.4 to 4.8 seconds on
+    the cloud container); the frame's cost is not measured.
+
+    **Proof:** unit tests without the game, on Linux: the logarithm, the
+    levels and the taps against values worked by hand from Direct3D's text,
+    for square, stretched, skewed and magnified footprints, each S# field
+    that moves them, and an image of one value; what stops, and that one
+    level at 1x looks at no footprint. On a software adapter, and in CI on
+    WARP: a draw of 20 footprints through 14 S#s, of an image of one level
+    and of seven, gives the interpreter's bits in every pixel, or stops where
+    it stops; the whole chain of a streamed texture loaded with each level's
+    own texels; a view of several levels, by its size and count as a shader
+    reads them; and a draw that samples a streamed BC5 texture in the
+    console's order at the level a pixel of it covers, and at the one a bias
+    leads to. Each rule was taken out in turn and its test seen to fail, but
+    for the flushes of denormals in the level and the ratio, which follow
+    Direct3D's order and change no result. Not run in the game or on a real card, and no one has looked at a picture of
+    it.
+
+    **To read from the next run:** `Hatch::SampleFootprintAssumed`, the
+    stops' `LOD_FROM_QUAD` count, which is now of coordinates that are
+    computed or read past a branch, the `textures loaded so far` line for
+    whole chains, the frame time, and a picture: wrong levels show as
+    shimmer or blur, wrong taps as blur on slanted ground.

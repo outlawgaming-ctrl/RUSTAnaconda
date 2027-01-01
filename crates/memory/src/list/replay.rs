@@ -697,6 +697,10 @@ pub struct Executed {
     /// (`Hatch::TextureLoadAssumed`, docs/shader-draw-form.md §12.4 step
     /// 89).
     pub draws_loaded: u64,
+    /// Made draws whose pixel entry reads an image it was given by an
+    /// `image_sample` (`Hatch::SampleFootprintAssumed`,
+    /// docs/shader-draw-form.md §11.10).
+    pub draws_footprint_assumed: u64,
     /// Made mesh draws, whose waves are launched by assumed launch facts
     /// (`Hatch::MeshLaunchAssumed`, docs/shader-draw-form.md §12.4 step 4).
     pub draws_mesh_launch_assumed: u64,
@@ -910,6 +914,7 @@ impl Executed {
                 self.draws_interpolation_assumed += u64::from(made.interpolation_assumed);
                 self.draws_placeholder += u64::from(made.placeholder);
                 self.draws_loaded += u64::from(made.loaded);
+                self.draws_footprint_assumed += u64::from(made.footprint_assumed);
                 self.draws_mesh_launch_assumed += u64::from(made.mesh_launch_assumed);
                 self.draws_mesh_indirect_assumed += u64::from(made.mesh_indirect_assumed);
             }
@@ -939,8 +944,9 @@ impl Executed {
     /// finish: what it recorded is not shown to have been made (the GPU
     /// may have run some of it), so every made draw, clear and dispatch is
     /// counted refused for [`Unresolved::Host`], and none waited, approximated,
-    /// drew a placeholder or a loaded texture, launched a mesh wave, read an indirect count,
-    /// assumed a depth pyramid or reached a stop.
+    /// drew a placeholder or a loaded texture, sampled by an assumed
+    /// footprint, launched a mesh wave, read an indirect count, assumed a
+    /// depth pyramid or reached a stop.
     pub fn host_failed(mut self) -> Executed {
         self.draws_refused
             .add_count(Unresolved::Host, self.draws_made);
@@ -971,6 +977,7 @@ impl Executed {
         self.draws_rectangle_cull_assumed = 0;
         self.draws_placeholder = 0;
         self.draws_loaded = 0;
+        self.draws_footprint_assumed = 0;
         self.draws_mesh_launch_assumed = 0;
         self.draws_mesh_indirect_assumed = 0;
         self.dispatches_indirect_assumed = 0;
@@ -1298,6 +1305,9 @@ pub struct Made {
     /// Whether it read a texture loaded from title memory
     /// (`Hatch::TextureLoadAssumed`).
     pub loaded: bool,
+    /// Whether its pixel entry reads an image it was given by an
+    /// `image_sample` (`Hatch::SampleFootprintAssumed`).
+    pub footprint_assumed: bool,
     /// Whether it is a mesh draw, whose waves are launched by assumed
     /// launch facts (`Hatch::MeshLaunchAssumed`).
     pub mesh_launch_assumed: bool,
@@ -7896,6 +7906,7 @@ mod tests {
                     interpolation_assumed: true,
                     placeholder: false,
                     loaded: true,
+                    footprint_assumed: false,
                     mesh_launch_assumed: false,
                     mesh_indirect_assumed: false,
                 }),
@@ -7907,6 +7918,7 @@ mod tests {
                     interpolation_assumed: false,
                     placeholder: true,
                     loaded: false,
+                    footprint_assumed: true,
                     mesh_launch_assumed: false,
                     mesh_indirect_assumed: false,
                 }),
@@ -7921,7 +7933,10 @@ mod tests {
             (executed.draws_approximate, executed.draws_placeholder),
             (2, 1)
         );
-        assert_eq!(executed.draws_loaded, 1);
+        assert_eq!(
+            (executed.draws_loaded, executed.draws_footprint_assumed),
+            (1, 1)
+        );
         assert_eq!(executed.draws_fetch_assumed, 1);
         assert_eq!(executed.draws_interpolation_assumed, 1);
         assert_eq!(executed.draws_refused.of(Unresolved::Topology), 1);
@@ -7994,6 +8009,7 @@ mod tests {
             draws_rectangle_cull_assumed: 1,
             draws_placeholder: 2,
             draws_loaded: 2,
+            draws_footprint_assumed: 2,
             stops_reached: 4,
             step_limits_hit: 2,
             slots_in_no_commit: 2,
@@ -8018,6 +8034,7 @@ mod tests {
                 failed.draws_rectangle_cull_assumed,
                 failed.draws_placeholder,
                 failed.draws_loaded,
+                failed.draws_footprint_assumed,
                 failed.stops_reached,
                 failed.step_limits_hit,
                 failed.slots_in_no_commit,
@@ -8026,7 +8043,7 @@ mod tests {
                 failed.heap_records_not_given,
                 failed.regions_learned_from_stop
             ],
-            [0; 13],
+            [0; 14],
             "nothing counted for work not shown to have run"
         );
         assert_eq!(failed.draws_refused.of(Unresolved::Host), 3);

@@ -71,8 +71,9 @@ use anaconda_pipeline::root_signature::Descriptor;
 use anaconda_pipeline::{OPAQUE, TOPOLOGY_TRIANGLE};
 use anaconda_shader::{
     assembly, draw_stop_names, lower, lower_compute, lower_compute_shared, lower_lane,
-    lower_lane_fetching, mesh_stop_names, not_given_stop_slots, ColourTarget, GroupForm, ImageUse,
-    Launch, Linkage, Lowered, PixelLaunch, COMPUTE_REGIONS, STATIC_SHAPE_BYTES,
+    lower_lane_fetching, lower_lane_with, mesh_stop_names, not_given_stop_slots, triangle,
+    ColourTarget, GroupForm, ImageUse, LaneLaunch, Launch, Linkage, Lowered, PixelLaunch,
+    COMPUTE_REGIONS, STATIC_SHAPE_BYTES,
 };
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::export::ColourFormat;
@@ -230,15 +231,22 @@ fn pipeline_of(vs: &Lowered) -> DrawPipeline<'static> {
 /// [`pipeline_of`] of the pixel program `ps`, which exports as the pixel
 /// shape does.
 fn pipeline_with(vs: &Lowered, ps: &Lowered) -> DrawPipeline<'static> {
+    pipeline_launched(vs, ps, &PixelLaunch::default())
+}
+
+/// [`pipeline_with`] of a pixel program launched as `pixel` says, with the
+/// setup geometry entry its interpolations need if any.
+fn pipeline_launched(vs: &Lowered, ps: &Lowered, pixel: &PixelLaunch) -> DrawPipeline<'static> {
     let vertex = vs
         .vertex(&Launch {
             vertex_index: Some(0),
         })
         .unwrap();
-    let pixel = pixel_shape(vs, ps);
+    let setup = ps.setup(&linked(vs), pixel).unwrap();
+    let pixel = pixel_shape(vs, ps, pixel);
     DrawPipeline {
         vertex: super::shared(vertex),
-        geometry: None,
+        geometry: (setup.as_ref()).map(|setup| super::shared(triangle(&vs.handed_on(), setup))),
         pixel: Some(super::shared(pixel)),
         targets: &[FLOAT4],
         depth: 0,
@@ -249,27 +257,30 @@ fn pipeline_with(vs: &Lowered, ps: &Lowered) -> DrawPipeline<'static> {
         stop_slots: [vs.draw_stop_slots(), ps.draw_stop_slots(), 0],
         stop_names: [&[], &[]],
         fetch: None,
-        interpolates: false,
+        interpolates: setup.is_some(),
         images: [images_of(vs), images_of(ps)],
         mesh: None,
     }
 }
 
-/// The pixel shape `ps`'s entry, linked to what `vs` hands on and drawing
-/// to the float target.
-fn pixel_shape(vs: &Lowered, ps: &Lowered) -> String {
-    let linkage = Linkage {
+/// What links a pixel program's attribute 0 to what `vs` hands on.
+fn linked(vs: &Lowered) -> Linkage {
+    Linkage {
         parameters: vec![0],
         handed_on: Some(vs.handed_on()),
-    };
+    }
+}
+
+/// The pixel shape `ps`'s entry, launched as `launch` says, linked to what
+/// `vs` hands on and drawing to the float target.
+fn pixel_shape(vs: &Lowered, ps: &Lowered, launch: &PixelLaunch) -> String {
     let targets = [ColourTarget {
         slot: 0,
         target: 0,
         format: ColourFormat::Abgr16Float,
         integer: false,
     }];
-    ps.pixel(&linkage, &targets, &PixelLaunch::default())
-        .unwrap()
+    ps.pixel(&linked(vs), &targets, launch).unwrap()
 }
 
 /// The mesh description: [`MESH_GROUP`]'s assembly entry and the pixel
@@ -297,7 +308,11 @@ fn mesh_pipeline_with(mesh: &[u32], pixel: &[u32]) -> DrawPipeline<'static> {
     DrawPipeline {
         vertex: super::shared(assembly(&lowered).unwrap()),
         geometry: None,
-        pixel: Some(super::shared(pixel_shape(&lowered, &ps))),
+        pixel: Some(super::shared(pixel_shape(
+            &lowered,
+            &ps,
+            &PixelLaunch::default(),
+        ))),
         targets: &[FLOAT4],
         depth: 0,
         topology: TOPOLOGY_TRIANGLE,
@@ -2090,6 +2105,39 @@ const TEXELS: &[u32] = &[
     0xbf81_0000, // s_endpgm
 ];
 
+/// A pixel program that samples two images at its interpolated attribute
+/// 0's x and y, their T#s as [`image_pixel`]'s, each by the nearest texel of
+/// the nearest level, the second through an S# of a bias of a level down.
+/// It draws the first two channels of each, exported as the pixel shape
+/// does; encodings by llvm-mc.
+#[rustfmt::skip]
+const fn level_pixel(offset: usize) -> [u32; 31] {
+    [
+        0xf40c_0a04, 0xfa00_0000 | offset as u32, // s_load_dwordx8 s[40:47], s[8:9]
+        0xf40c_0c04, 0xfa00_0020 + offset as u32, // s_load_dwordx8 s[48:55], s[8:9]
+        0xbe90_0380, // s_mov_b32 s16, 0
+        0xbe91_03ff, 0x00ff_f000, // s_mov_b32 s17, 0xfff000
+        0xbe92_03ff, 0x0400_0000, // s_mov_b32 s18, 0x4000000
+        0xbe93_0380, // s_mov_b32 s19, 0
+        0xbe94_0380, // s_mov_b32 s20, 0
+        0xbe95_03ff, 0x00ff_f000, // s_mov_b32 s21, 0xfff000
+        0xbe96_03ff, 0x0400_3f00, // s_mov_b32 s22, 0x4003f00
+        0xbe97_0380, // s_mov_b32 s23, 0
+        0xc808_0000, // v_interp_p1_f32_e32 v2, v0, attr0.x
+        0xc809_0001, // v_interp_p2_f32_e32 v2, v1, attr0.x
+        0xc80c_0100, // v_interp_p1_f32_e32 v3, v0, attr0.y
+        0xc80d_0101, // v_interp_p2_f32_e32 v3, v1, attr0.y
+        0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+        0xf080_0308, 0x008a_0402, // image_sample v[4:5], v[2:3], s[40:47], s[16:19] dmask:0x3
+        0xf080_0308, 0x00ac_0602, // image_sample v[6:7], v[2:3], s[48:55], s[20:23] dmask:0x3
+        0xbf8c_3f70, // s_waitcnt vmcnt(0)
+        0x5e10_0b04, // v_cvt_pkrtz_f16_f32_e32 v8, v4, v5
+        0x5e12_0f06, // v_cvt_pkrtz_f16_f32_e32 v9, v6, v7
+        0xf800_1c0f, 0x0000_0908, // exp mrt0 v8, v8, v9, v9 done compr vm
+        0xbf81_0000, // s_endpgm
+    ]
+}
+
 /// A streamed texture of the tests: its resource description, the view the
 /// title makes of it, and its first byte's address.
 struct Streamed {
@@ -2161,9 +2209,10 @@ fn in_tile(x: usize, y: usize) -> usize {
 /// in the console's order, the title's blocks, in a tile, across tiles and in
 /// the mip tail; bytes changed in place show after the title's next view of it
 /// and not before; a block of BC1, BC3, BC4, BC5 and BC7 gives its texel; and
-/// the programs of a draw and of a mesh draw read two of them. One a program
-/// only samples is not loaded where the T# has several levels. Each is counted
-/// as loaded, and no dispatch as a placeholder's. On WARP.
+/// the programs of a draw and of a mesh draw read two of them. Each is counted
+/// as loaded, and no dispatch as a placeholder's; a draw and a mesh draw whose
+/// pixel program samples one it is given count that, whatever its levels, and
+/// a draw that loads its texels does not. On WARP.
 #[test]
 fn a_texture_streamed_into_title_memory_reaches_dispatches_and_draws() {
     let _turn = turn();
@@ -2185,7 +2234,12 @@ fn a_texture_streamed_into_title_memory_reaches_dispatches_and_draws() {
     /// read: the mip tail is first, its biggest level (2) in the tail's
     /// upper half, then the whole tiles. At these steps no two bits of a
     /// block's column or row agree in all lanes.
-    const LEVELS: [(u32, usize, u32); 3] = [(0, 0x2_0000, 52), (1, 0x1_0000, 28), (3, 0x4000, 5)];
+    const LEVELS: [(u32, usize, u32); 4] = [
+        (0, 0x2_0000, 52),
+        (1, 0x1_0000, 28),
+        (3, 0x4000, 5),
+        (4, 0x2000, 4),
+    ];
     /// Tiles of it: the tail's, level 1's and level 0's four.
     const BC5_TILES: u32 = 6;
 
@@ -2236,28 +2290,46 @@ fn a_texture_streamed_into_title_memory_reaches_dispatches_and_draws() {
 
     const DRAW: usize = 1;
     const SAMPLING_DRAW: usize = 2;
+    const LEVEL_DRAW: usize = 3;
     const MESH_IMAGES: usize = IMAGE_TABLE_AT + IMAGES_IN_TABLE;
     const DRAW_IMAGES: usize = MESH_IMAGES - IMAGE_SCENE_AT;
-    // Its loads made image_samples through the S# in s[16:19].
-    let sampling = image_pixel(DRAW_IMAGES).map(|dword| match dword {
+    // A program's loads made image_samples through the S# in s[16:19].
+    let by_sample = |dword| match dword {
         0xf000_1f08 => 0xf080_0f08,
-        0x000a_0028 | 0x000c_0428 => dword | 4 << 21,
+        0x000a_0028 | 0x000c_0428 | 0x000a_2a28 => dword | 4 << 21,
         _ => dword,
-    });
+    };
+    let sampling = |images| image_pixel(images).map(by_sample);
+    // Run where the first's first channel is 0.
+    let sampling_vertex: Vec<u32> =
+        (once_stored(PAIR_FIRST.into(), DRAW_IMAGES, ZERO, VERTEX_FROM_SGPRS).into_iter())
+            .map(by_sample)
+            .collect();
+    let interpolated = LaneLaunch {
+        pixel_quads: true,
+        barycentrics: Some(0),
+    };
     let described = Listed {
         pipelines: vec![
             // Run where the second's first channel is 1.
             mesh_pipeline_with(
                 &once_stored(0, MESH_IMAGES + T_BYTES, FIRST_IN_A, MESH_GROUP),
-                &image_pixel(MESH_IMAGES),
+                &sampling(MESH_IMAGES),
             ),
             pipeline_with(
-                &lower_lane(VERTEX_FROM_SGPRS, STEP_LIMIT),
+                &lower_lane(&sampling_vertex, STEP_LIMIT),
                 &lower_lane(&image_pixel(DRAW_IMAGES), STEP_LIMIT),
             ),
             pipeline_with(
                 &lower_lane(VERTEX_FROM_SGPRS, STEP_LIMIT),
-                &lower_lane(&sampling, STEP_LIMIT),
+                &lower_lane(&sampling(DRAW_IMAGES), STEP_LIMIT),
+            ),
+            pipeline_launched(
+                &lower_lane(VERTEX_FROM_SGPRS, STEP_LIMIT),
+                &lower_lane_with(&level_pixel(DRAW_IMAGES), STEP_LIMIT, interpolated),
+                &PixelLaunch {
+                    barycentrics: interpolated.barycentrics,
+                },
             ),
         ],
         asked: AtomicUsize::new(0),
@@ -2265,7 +2337,7 @@ fn a_texture_streamed_into_title_memory_reaches_dispatches_and_draws() {
     let texels = counts_of(TEXELS, &lower_compute(TEXELS, STEP_LIMIT), GROUP_THREADS);
     let scenes = [mesh::memory(None), scene()];
     let described = DrawsAndCounts(described, texels);
-    let listed = [MESH, DRAW, SAMPLING_DRAW].into();
+    let listed = [MESH, DRAW, SAMPLING_DRAW, LEVEL_DRAW].into();
     let title = Title::of(&gpu, described, listed, |dwords| {
         for (scene, at) in scenes.iter().zip([0, IMAGE_SCENE_AT]) {
             dwords[at / 4..][..scene.dwords.len()].copy_from_slice(&scene.dwords);
@@ -2329,14 +2401,57 @@ fn a_texture_streamed_into_title_memory_reaches_dispatches_and_draws() {
         );
     }
 
-    // An image_sample stops at a T# of several levels, so none is loaded.
+    let counted = |executed: &Executed| {
+        [
+            executed.draws_made,
+            executed.draws_loaded,
+            executed.draws_footprint_assumed,
+        ]
+    };
+    // An image_sample is given a T# of several levels, and stops where no
+    // footprint chooses among them, as at the same texel in each pixel.
     let scene_at = title.host as u64 + IMAGE_SCENE_AT as u64;
-    for (t_sharp, draws_loaded) in [(streamed.t_sharp(0), 0), (singles[0].t_sharp(0), 1)] {
+    for (t_sharp, stops) in [(streamed.t_sharp(0), true), (singles[0].t_sharp(0), false)] {
         write(IMAGES_IN_TABLE, &[t_sharp; 2].concat());
         let executed = title.execute(&list(SAMPLING_DRAW, 0, scene_at, 3, true));
-        let counted = [executed.draws_made, executed.draws_loaded];
-        assert_eq!(counted, [1, draws_loaded], "{executed:?}");
-        assert_eq!(executed.stops_reached > 0, draws_loaded == 0);
+        assert_eq!(counted(&executed), [1; 3], "{executed:?}");
+        assert_eq!(executed.stops_reached > 0, stops);
+    }
+
+    let clear = [CLEAR.to_bits(); CHANNELS];
+    let drawn = |list: &Recording, sampled: u64| {
+        let executed = title.execute(list);
+        assert_eq!(
+            (counted(&executed), executed.stops_reached),
+            ([1, 1, sampled], 0),
+            "{executed:?}"
+        );
+        let target = title.heaps().host_target(RESOURCE).expect("a host target");
+        Readback::of(&gpu, &target)
+    };
+    // The coordinates are the pixel's place in clip space, so the image lies
+    // twice across the target each way: of 512 texels at level 0, a pixel
+    // covers one at level 4, and level 3 is where the bias leads. The second
+    // T#'s base level is not the texture's.
+    const NEAREST: u32 = 4;
+    assert_eq!(2 * (BC5_SIDE >> NEAREST), SIDE);
+    write(
+        IMAGES_IN_TABLE,
+        &[streamed.t_sharp(0), streamed.t_sharp(1)].concat(),
+    );
+    let pixels = drawn(&list(LEVEL_DRAW, 0, scene_at, 3, true), 1);
+    let mut inside = 0;
+    for (n, got) in (0u32..).zip(&pixels).filter(|(_, got)| **got != clear) {
+        // From the top, as v falls.
+        let place = [n % SIDE, SIDE - 1 - n / SIDE].map(|at| (2 * at + 1) as f32 / SIDE as f32);
+        let want = [NEAREST, NEAREST - 1].map(|level| {
+            let side = BC5_SIDE >> level;
+            let [x, y] = place.map(|at| (at * side as f32) as u32 % side / BLOCK_TEXELS);
+            colour(level, x, y, true).map(u32::from)
+        });
+        let got = got.map(|c| (f32::from_bits(c) * 255.0).round() as u32);
+        assert_eq!(got, *want.as_flattened(), "pixel {n}");
+        inside += 1;
     }
 
     // The pixel program reads blue's second and third channels, and
@@ -2346,22 +2461,12 @@ fn a_texture_streamed_into_title_memory_reaches_dispatches_and_draws() {
         &[singles[1].t_sharp(0), singles[0].t_sharp(0)].concat(),
     );
     let colour = [0.0f32, 1.0, 0.0, 1.0].map(f32::to_bits);
-    let clear = [CLEAR.to_bits(); CHANNELS];
-    let drawn = |list: &Recording| {
-        let executed = title.execute(list);
-        let counted = [executed.draws_made, executed.draws_loaded];
-        assert_eq!(
-            (counted, executed.stops_reached),
-            ([1, 1], 0),
-            "{executed:?}"
-        );
-        let target = title.heaps().host_target(RESOURCE).expect("a host target");
-        Readback::of(&gpu, &target)
-    };
     let corner = [0, 1, 2].map(|n| vertex(&scenes[1], n * VERTEX_BYTES).0);
-    let triangle = drawn(&list(DRAW, 0, scene_at, 3, true));
+    let triangle = drawn(&list(DRAW, 0, scene_at, 3, true), 0);
     assert!(triangle_drawn(&triangle, SIDE, &corner, colour, clear) > 0);
-    let meshes = drawn(&mesh_list(title.host as u64, FIRST_GROUP + GROUPS));
+    let same = triangle.iter().filter(|pixel| **pixel != clear).count();
+    assert_eq!(inside, same, "each pixel of the triangle sampled");
+    let meshes = drawn(&mesh_list(title.host as u64, FIRST_GROUP + GROUPS), 1);
     let corners: Vec<_> = (meshlets(&scenes[0]).iter())
         .flat_map(|meshlet| triangles(meshlet.as_ref().unwrap(), &scenes[0]))
         .collect();

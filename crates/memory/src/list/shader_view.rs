@@ -458,22 +458,23 @@ pub fn image_base(words: [u32; 8]) -> u64 {
     Texture::of(words).base
 }
 
-/// What a host shader resource view reads for a T# ([`sampled`]), through
-/// the identity component mapping.
+/// What a host view of a T# reads ([`sampled`]) or writes ([`stored`]),
+/// through the identity component mapping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HostView {
     /// The DXGI view format.
     pub format: u32,
-    /// The one mip level: the T#'s base level, where it names several.
+    /// The first mip level: the T#'s base level.
     pub mip: u32,
+    /// The mip levels from it on: all the T# names, one for a store.
+    pub levels: u32,
 }
 
 /// The host shader resource view of the resource described by `d`, over
 /// title memory at `address`, that reads what the T# `words` a sample loads
-/// names, or why the words are not a T# the host wrote for it. Checked at
-/// each draw: the title may have copied a stale or foreign descriptor into
-/// its table. Of a T# of several levels it reads the base one alone, so a
-/// caller whose sample may choose another asks [`several_levels`].
+/// names, every mip level of it, or why the words are not a T# the host
+/// wrote for it. Checked at each draw: the title may have copied a stale or
+/// foreign descriptor into its table.
 pub fn sampled(words: [u32; 8], address: u64, d: &Description) -> Result<HostView, SampleMismatch> {
     let t = Texture::of(words);
     let served = FORMATS
@@ -485,14 +486,10 @@ pub fn sampled(words: [u32; 8], address: u64, d: &Description) -> Result<HostVie
         Some(want) if want.words() == words => Ok(HostView {
             format: served.view,
             mip: t.base_level,
+            levels: t.last_level - t.base_level + 1,
         }),
         _ => Err(SampleMismatch::Texture),
     }
-}
-
-/// Whether the T# `words` names several mip levels.
-pub fn several_levels(words: [u32; 8]) -> bool {
-    Texture::of(words).several_levels()
 }
 
 /// As [`sampled`], the host unordered access view of a T# a store writes
@@ -757,6 +754,7 @@ mod tests {
                 let host = HostView {
                     format: view,
                     mip: 0,
+                    levels: 1,
                 };
                 let want = if integers.contains(&image) {
                     Err(SampleMismatch::Format)
@@ -816,16 +814,17 @@ mod tests {
             assert_eq!((t.width, t.height), (SIDE, SIDE), "level 0's size");
             let d = description(&desc);
             let read = |t: Texture| sampled(t.words(), ADDRESS, &d);
-            let host = |mip| HostView {
+            let host = |mip, levels| HostView {
                 format: R8G8B8A8_UNORM,
                 mip,
+                levels,
             };
-            assert_eq!(read(t), Ok(host(2)), "the base level");
+            assert_eq!(read(t), Ok(host(2, 3)), "every level it names");
             let store = |t: Texture| stored(t.words(), ADDRESS, &d);
             assert_eq!(store(t), Err(SampleMismatch::Levels));
             let last = view(6, 1).expect("the last level");
-            assert_eq!(read(last), Ok(host(6)));
-            assert_eq!(store(last), Ok(host(6)));
+            assert_eq!(read(last), Ok(host(6, 1)));
+            assert_eq!(store(last), Ok(host(6, 1)));
             let past = Texture {
                 base_level: 7,
                 last_level: 7,
@@ -1013,6 +1012,7 @@ mod tests {
         let host = HostView {
             format: R8G8B8A8_UNORM,
             mip: 0,
+            levels: 1,
         };
         assert_eq!(sampled(words, ADDRESS, &d), Ok(host));
         assert_eq!(image_base(words), ADDRESS);

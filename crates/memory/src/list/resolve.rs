@@ -1978,9 +1978,9 @@ pub const PROBE_POINTS: usize = 5;
 
 /// The sampled image of a probed draw: the base address its T# names,
 /// the title resource whose host texture the resolver bound for it (0 for
-/// a texture loaded from title memory, §12.4 step 89), and whether that
-/// holds what the mip level it samples does in the title: a made draw had
-/// drawn to it, or it was loaded.
+/// a texture loaded from title memory, §12.4 step 89), the first mip level
+/// its T# names, which is the one probed, and whether that level holds what
+/// it does in the title: a made draw had drawn to it, or it was loaded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProbedImage {
     pub base: u64,

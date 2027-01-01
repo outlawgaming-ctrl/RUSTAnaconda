@@ -742,6 +742,9 @@ pub struct Arguments {
     /// Whether the draw reads a texture loaded from title memory
     /// (`Hatch::TextureLoadAssumed`).
     pub loaded: bool,
+    /// Whether the pixel entry reads an image it was given by an
+    /// `image_sample` (`Hatch::SampleFootprintAssumed`).
+    pub footprint_assumed: bool,
     /// Whether the first render target is cleared to
     /// [`PLACEHOLDER_FILL`] before the draw: only for a placeholder draw,
     /// behind `ANACONDA_PLACEHOLDER_FILL`.
@@ -2379,6 +2382,7 @@ impl Recorder<'_> {
             interpolation_assumed: arguments.interpolation_assumed,
             placeholder: arguments.placeholder,
             loaded: arguments.loaded,
+            footprint_assumed: arguments.footprint_assumed,
             mesh_launch_assumed: false,
             mesh_indirect_assumed: false,
         })
@@ -2466,6 +2470,7 @@ impl Recorder<'_> {
             interpolation_assumed: arguments.draw.interpolation_assumed,
             placeholder: arguments.draw.placeholder,
             loaded: arguments.draw.loaded,
+            footprint_assumed: arguments.draw.footprint_assumed,
             mesh_launch_assumed: true,
             mesh_indirect_assumed: false,
         })

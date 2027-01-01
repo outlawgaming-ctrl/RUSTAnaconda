@@ -45,6 +45,21 @@ impl TextureLayout {
             bytes: row_pitch * (rows - 1) + row_bytes,
         }
     }
+
+    /// The layouts of several images in one piece, each given by its
+    /// `row_bytes` and `rows` as [`TextureLayout::of_rows`] takes them: each
+    /// with its start in the piece, a multiple of [`PLACEMENT_ALIGN`], and
+    /// the piece's bytes.
+    pub fn of_images(images: &[(u64, u64)]) -> (Vec<(u64, TextureLayout)>, u64) {
+        let mut bytes = 0u64;
+        let images = images.iter().map(|&(row_bytes, rows)| {
+            let start = bytes.next_multiple_of(PLACEMENT_ALIGN);
+            let layout = TextureLayout::of_rows(row_bytes, rows);
+            bytes = start + layout.bytes;
+            (start, layout)
+        });
+        (images.collect(), bytes)
+    }
 }
 
 /// The layout of a `width` x `height` RGBA8 image in the ring; none for an
@@ -209,6 +224,20 @@ mod tests {
         );
         assert_eq!(texture_layout(0, 2), None);
         assert_eq!(texture_layout(2, 0), None);
+    }
+
+    #[test]
+    fn each_image_of_a_piece_starts_at_a_placement() {
+        let layout = TextureLayout::of_rows;
+        // Two rows that end past a placement, one that ends short of one,
+        // and a last one: the piece ends with it.
+        let (images, bytes) = TextureLayout::of_images(&[(300, 2), (4, 1), (16, 1)]);
+        let starts = [
+            (0, layout(300, 2)),
+            (2 * P, layout(4, 1)),
+            (3 * P, layout(16, 1)),
+        ];
+        assert_eq!((images, bytes), (starts.to_vec(), 3 * P + 16));
     }
 
     #[test]
