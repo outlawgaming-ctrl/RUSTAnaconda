@@ -536,7 +536,8 @@ impl State {
 
     /// What a copy chosen by SCC gives: `first` when SCC is set, `second`
     /// when not. Where they agree, that; where SCC is the same for the
-    /// whole draw and both are, `Uniform`; else `Unknown`.
+    /// whole draw and both are, `Uniform`; else what either path gives, as
+    /// where two paths join.
     fn selected(
         &self,
         at: usize,
@@ -551,7 +552,7 @@ impl State {
             (one, two) if scc && one.is_uniform() && two.is_uniform() => {
                 Origin::Uniform { at, dword }
             }
-            _ => Origin::Unknown,
+            (one, two) => one.join(two),
         };
         let pairs = self.read(inst, first).into_iter().zip(&second);
         pairs.enumerate().map(made).collect()

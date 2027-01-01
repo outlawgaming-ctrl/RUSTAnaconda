@@ -7434,17 +7434,21 @@ compute, and drawn from what the waves exported.
     creates 298.7 s, not 494.9 s, and the compute creates 270.4 s, not
     336.7 s. The title's states 1, 3 and 11 came at 43.4, 57.6 and 146.4 s,
     not 50.2, 78.3 and 164.4 s. Another game was open on the PC during run
-    337, so its frame times say nothing. What is left of the creates is draw
-    entries (267.4 s), write surveys (157.2 s) and compute entries (110.7 s).
+    337, so its frame times say nothing. Most of what is left of the creates
+    is draw entries (267.4 s), write surveys (157.2 s) and compute entries
+    (110.7 s).
 73. Built: lowering and surveying a shader are cheaper, whoever asks for them.
     The pass that follows register origins (`provenance::flow`) took its work
     last in, first out, so the second arm of every if-else ran all the code
     behind it again, and a long program of such blocks cost many times its
-    length. It now takes the lowest dword first, which runs a program without
-    loops once, and joins two states in place instead of copying one to see
-    whether it changed. The origins found rest on the joins and not on their
-    order, as far as tried: the old and the new order gave the same states in
-    64,000 random programs, in 57,000 of which a case ran more than once.
+    length. It now takes the lowest dword first, which runs a program whose
+    jumps all go forward once, and joins two states in place instead of
+    copying one to see whether it changed. A program with jumps back can take
+    more steps than before, or fewer. The order does not decide what is found:
+    one rule broke that, a select between two return addresses, which gave
+    unknown where a join of the same two gives either; it now gives what the
+    join does. With that the old and the new order gave the same states in
+    600,000 random programs.
     `Lowered::hlsl`, the whole-wave text only the tests compile, is made when
     asked for and no longer with every lowering. Measured in a release build
     on Linux with generated programs: the write survey of 2,234 instructions
@@ -7452,8 +7456,9 @@ compute, and drawn from what the waves exported.
     lowering of 54 instructions from 1.45 to 0.88 ms and a compute entry of 54
     from 1.90 to 1.37 ms. The title's shaders may be shaped otherwise, so the
     gain in the game is not known. Proof: compiled for Linux and Windows; unit
-    tests that a program of twenty if-elses takes each case up once and that a
-    join says what it changed, each seen failing without its rule. Not run in
+    tests that a program of twenty if-elses takes each case up once, that a
+    join says what it changed and that a select of two return addresses is
+    either, each seen failing without its rule. Not run in
     the game. To read from the next run: the write surveys' and the entries'
     totals on the `[measure] title calls` line, and that the launch lines end
     as before.

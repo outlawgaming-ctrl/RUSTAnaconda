@@ -449,7 +449,7 @@ fn a_join_says_whether_it_changed_a_register_scc_or_the_mode() {
 /// Each if-else leaves another register different on its two paths, so
 /// every join changes the state of all that follows it.
 #[test]
-fn a_program_without_loops_takes_each_case_up_once() {
+fn a_program_that_only_jumps_forward_takes_each_case_up_once() {
     const IF_ELSES: u32 = 20;
     // `s_movk_i32 s<n>, <value>`.
     let constant = |sgpr: u32, value: u32| [0xb000_0000 | sgpr << 16 | value];
@@ -489,6 +489,25 @@ fn two_calls_to_one_place_give_it_both_return_addresses() {
         .collect()
     );
     assert_eq!(found.links, Tally::new());
+}
+
+/// As where the two paths join: what a select gives must not fall back to
+/// less when its sources come to say more, or the order the cases are taken
+/// up in would decide the result.
+#[test]
+fn a_select_of_two_return_addresses_is_either() {
+    // `s_call_b64 s[8:9], 1` and `s_call_b64 s[10:11], 1`, each over a
+    // dword, then `s_cselect_b64 s[6:7], s[8:9], s[10:11]` and
+    // `s_setpc_b64 s[6:7]`.
+    let called = |call: u32| [call, ENDPGM[0]];
+    let (one, two) = (called(0xbb08_0001), called(0xbb0a_0001));
+    let program: [&[u32]; 3] = [&one, &two, &[0x8586_0a08, 0xbe80_2006]];
+    let link = |dword| Origin::Link {
+        calls: BTreeSet::from([0, 2]),
+        dword,
+    };
+    let at_return = &states(&program)[&5];
+    assert_eq!(at_return.sgprs[6..8], [link(0), link(1)]);
 }
 
 #[test]
