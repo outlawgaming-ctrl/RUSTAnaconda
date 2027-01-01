@@ -149,6 +149,7 @@ use anaconda_rdna::layout::Bits;
 use anaconda_rdna::{Instruction, Modifiers, Operand, Value};
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// What the interpreter gives an image instruction it does not run: another
 /// opcode than [`ImageOp`]'s, [`ImageSize`]'s and the two assumed gathers', a
@@ -341,7 +342,7 @@ impl Shape {
 }
 
 /// SGPRs a T# takes.
-const TEXTURE_SGPRS: u8 = 8;
+pub const TEXTURE_SGPRS: u8 = 8;
 /// SGPRs an S# takes.
 const SAMPLER_SGPRS: u8 = 4;
 /// The axes of a slice: across, then down.
@@ -1527,26 +1528,105 @@ pub fn derivative(p10: f32, p20: f32, di: f32, dj: f32) -> f32 {
     ftz(mul(p10, di) + mul(p20, dj))
 }
 
-/// Where an image access's T# is loaded from, when it is one scalar
-/// load's run of dwords through a launch SGPR pair: the launch SGPR that
-/// holds the address's low half, where the high half comes from, and the
-/// byte offset of the T# from the address.
-/// The lowering finds it (`anaconda-shader`), and the draw's resolver
-/// reads the T# there to bind the image.
+/// A dword of a program's that is the same for a whole draw or dispatch,
+/// and known before it: where a [`Step`] or a [`Load`] takes it from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ImageSite {
-    /// The launch SGPR of the address's low half.
-    pub sgpr: u8,
-    /// Whether the high half is the next launch SGPR; else the program
-    /// sets it to 0.
-    pub paired: bool,
-    /// The T#'s byte offset from that address.
+pub enum Word {
+    /// The launch SGPR of this number.
+    Launch(u8),
+    /// A constant.
+    Constant(u32),
+    /// What the step of the first number gives, its dword of the second.
+    Of(u8, u8),
+    /// The SCC the step of this number leaves, 1 or 0.
+    Scc(u8),
+}
+
+/// Where a scalar load's base address is held, as
+/// [`ScalarBase`](crate::memory::ScalarBase) says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LoadBase {
+    /// The pointer in these two dwords.
+    Pointer([Word; 2]),
+    /// The buffer descriptor in these four.
+    Descriptor([Word; 4]),
+}
+
+/// A scalar load, whole, as [`ScalarLoad`](crate::memory::ScalarLoad) reads
+/// one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Load {
+    /// Where its base address is held.
+    pub base: LoadBase,
+    /// The byte offset from the base.
     pub offset: u32,
+    /// What its offset register holds, a constant 0 for `null`.
+    pub register: Word,
+    /// Dwords read.
+    pub count: u8,
+}
+
+/// One instruction of those that make a T#'s address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Step {
+    /// A scalar load.
+    Load(Load),
+    /// A scalar operation, by its name in
+    /// [`PURE`](crate::scalar::PURE) or
+    /// [`EXTRACT_FIELD`](crate::scalar::EXTRACT_FIELD).
+    Operation {
+        /// Its name.
+        name: &'static str,
+        /// Its two sources, each low dword first, a dword it does not have
+        /// a constant 0.
+        sources: [[Word; 2]; 2],
+        /// The SCC it reads, a constant 0 when it reads none.
+        scc: Word,
+    },
+}
+
+/// Where an image access's T# is loaded from, when that is the same for a
+/// whole draw or dispatch: the scalar load that gives its eight dwords and
+/// the steps that make the load's address.
+///
+/// The steps are a flat list and not a tree, each naming only steps before
+/// it: a value used twice is worked out once, so a list costs what its
+/// length says. Nothing in them says where in the program they stand, so
+/// two accesses whose T#s are loaded alike name one image.
+/// The lowering finds them (`anaconda-shader`), and the draw's resolver runs
+/// them and reads the T# to bind the image.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ImageSite {
+    /// The steps before the load, in the order they run.
+    pub steps: Arc<[Step]>,
+    /// The load of the T#, its [`TEXTURE_SGPRS`] dwords alone.
+    pub load: Load,
+}
+
+impl ImageSite {
+    /// The site of a T# at byte `offset` from the address in launch SGPR
+    /// `sgpr` and, when `paired`, the next one, else with a high half of 0:
+    /// one load and no step before it.
+    pub fn through(sgpr: u8, paired: bool, offset: u32) -> ImageSite {
+        let high = match paired {
+            true => Word::Launch(sgpr + 1),
+            false => Word::Constant(0),
+        };
+        ImageSite {
+            steps: Arc::new([]),
+            load: Load {
+                base: LoadBase::Pointer([Word::Launch(sgpr), high]),
+                offset,
+                register: Word::Constant(0),
+                count: TEXTURE_SGPRS,
+            },
+        }
+    }
 }
 
 /// One image a program's accesses name: where its T# is loaded from, and
 /// how it is bound.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ImageUse {
     /// Where the T# is loaded from.
     pub site: ImageSite,

@@ -716,15 +716,20 @@ struct ViewShape {
     descriptions: &'static [(usize, usize, &'static str)],
 }
 
+/// The bytes logged of a sampler's description, whose size is not known: past
+/// the 64 a method's first calls log, where border colours seem to lie.
+const SAMPLER_DESC_BYTES: usize = 96;
+
 /// The argument layout of device method `slot` read as a view creation
 /// (`trace::VIEW_CREATIONS`), as the PC's methods take them; the console's
-/// slot 70 takes its descriptor third.
+/// slot 70 takes its descriptor third, and its slot 61 a sampler's
+/// description and then its descriptor.
 fn view_shape(slot: usize) -> Option<ViewShape> {
     const DESCRIPTOR_SECOND: &[(usize, &str)] = &[(1, "descriptor")];
     const DESCRIPTOR_THIRD: &[(usize, &str)] = &[(2, "descriptor")];
     let (resource, counter, descriptors) = match slot {
-        // CreateConstantBufferView(desc, handle).
-        17 => (None, None, DESCRIPTOR_SECOND),
+        // CreateConstantBufferView(desc, handle), and a sampler's the same.
+        17 | 61 => (None, None, DESCRIPTOR_SECOND),
         // Shader resource, render target, depth: (resource, desc, handle).
         18 | 20 | 21 => (Some(0), None, DESCRIPTOR_THIRD),
         // CreateUnorderedAccessView(resource, counter, desc, handle).
@@ -739,6 +744,7 @@ fn view_shape(slot: usize) -> Option<ViewShape> {
     let descriptions: &[(usize, usize, &str)] = match slot {
         18 => &[(1, shader_view::VIEW_DESC_BYTES, "description")],
         CREATE_UNORDERED_ACCESS_VIEW => &[(2, UNORDERED_DESC_BYTES, "description")],
+        61 => &[(0, SAMPLER_DESC_BYTES, "description")],
         CREATE_VIEW_AT_ADDRESS => &[
             (0, RESOURCE_DESC_BYTES, "resource description"),
             (1, VIEW_DESC_BYTES, "view description"),
@@ -757,7 +763,7 @@ fn view_shape(slot: usize) -> Option<ViewShape> {
 /// view creation, from its argument `words` (compute replay plan E): each
 /// resource object with its title address and bytes when `resource` knows
 /// it, and each descriptor handle with its heap and index when `heap`
-/// knows it, the dwords of slot 18's, 19's and 70's descriptions when
+/// knows it, the dwords of slot 18's, 19's, 61's and 70's descriptions when
 /// `read` reads them, and the check that `refused` the call when known.
 /// `None` for a method not read as one.
 pub(super) fn unserved_view_line(
@@ -939,6 +945,15 @@ pub(super) mod tests {
         assert_eq!(
             line(17, &[0x777, 0x1000]).unwrap(),
             "view creation by method 17 not served: descriptor 0x1000 = heap 0x1000 index 0x0"
+        );
+        let description = vec!["77777777"; 24].join(", ");
+        let sampler = unserved_view_line(61, &[0x77, 0x1040], resource, heap, both, None);
+        assert_eq!(
+            sampler.unwrap(),
+            format!(
+                "view creation by method 61 not served: descriptor 0x1040 = heap 0x1000 index \
+                 0x2, description [{description}]"
+            )
         );
         assert_eq!(line(22, &[0; 8]), None, "not read as a view creation");
     }

@@ -599,6 +599,64 @@ fn a_pass_of_waves_of_32_lanes_keeps_what_lies_beside_its_masks() {
     }
 }
 
+/// What this proves (§12.4 step 108): from where the lowering says a T# is
+/// loaded, the host works out the address the wave loads it at, and finds
+/// none where the wave stops on the way.
+#[test]
+fn a_t_sharp_is_found_where_the_wave_works_out_its_address() {
+    use corpus::image::{followed, followed_program, followed_world, FOLLOWED, T_BYTES};
+    let world = followed_world();
+    for (name, words, which) in FOLLOWED {
+        let limit = corpus::STEP_LIMIT;
+        let program = followed_program(words);
+        let lowered = lower_compute_sized(&program, Wave::Wave64, COMPUTE_REGIONS_FIRST, limit);
+        let [image] = lowered.images() else {
+            panic!("{name}: {:?}", lowered.stops());
+        };
+        let found = followed(&image.site, &world);
+        let mut wave = world.clone();
+        let ended = corpus::interpreted(&mut wave, &program, None);
+        assert_eq!(ended.is_ok(), which.is_some(), "{name}: {ended:?}");
+        let Some(which) = which else {
+            assert!(found.is_err(), "{name}: {found:?}");
+            continue;
+        };
+        let loaded = wave.sgprs[8..16].to_vec();
+        assert_eq!(loaded, world.images[which].t, "{name}");
+        let at = world.memory.base + u64::from(T_BYTES[which]);
+        assert_eq!(found, Ok((at, loaded)), "{name}");
+    }
+}
+
+#[test]
+fn one_t_sharp_is_one_image_however_often_its_address_is_worked_out() {
+    use corpus::image::{followed_program, FOLLOWED};
+    let images = |parts: &[&[u32]]| {
+        let mut program = Vec::new();
+        for words in parts {
+            // Over the end of the one before.
+            program.pop();
+            program.extend(followed_program(words));
+        }
+        let limit = corpus::STEP_LIMIT;
+        let lowered = lower_compute_sized(&program, Wave::Wave64, COMPUTE_REGIONS_FIRST, limit);
+        lowered.images().len()
+    };
+    for (name, words, _) in FOLLOWED {
+        assert_eq!(images(&[words, words]), 1, "{name}");
+    }
+    // s_load_dwordx8 s[8:15], s[0:1], 0x2a0: what the wider load gives a part
+    // of.
+    let own = [0xf40c_0200, 0xfa00_02a0];
+    let wider = FOLLOWED
+        .iter()
+        .find(|(name, ..)| *name == "part of a wider load");
+    let (_, wider, _) = wider.unwrap();
+    assert_eq!(images(&[wider, &own]), 1);
+    let (_, block, _) = FOLLOWED[0];
+    assert_eq!(images(&[block, &own]), 2);
+}
+
 #[test]
 fn every_image_access_lowers_and_its_worlds_end_and_stop() {
     // What the WARP check compares: each access run to its end, and each

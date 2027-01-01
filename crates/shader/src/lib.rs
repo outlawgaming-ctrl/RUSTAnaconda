@@ -122,6 +122,7 @@ use anaconda_wave::scalar::{FIELD_OFFSET, FIELD_WIDTH_BITS, FIELD_WIDTH_SHIFT, N
 use anaconda_wave::{Error, Refusal, HALF_LANES, LANES, QUAD_LANES};
 use emit::{later_places, region_buffer, region_place, Emitter, INDEXED_REFUSALS, NO_LANE, PLACES};
 use input::{InputRecord, InputRefusal};
+use provenance::Leaf;
 use state::{
     Status, AT, EXEC, HALF_TOWARD_ZERO, LAUNCH_REGION, LAUNCH_REGION1, LAUNCH_REGION2, SCC, STATUS,
     STEPS, VCC,
@@ -1053,19 +1054,26 @@ pub(crate) fn stops_by_name(stops: &[Stop]) -> BTreeMap<String, usize> {
 
 /// What stops the wave at `stop`: the mnemonic of an instruction that is
 /// refused or not lowered, with the modifier or operand if that is what is
-/// refused of it, or the kind of fault in the program, with what a word
-/// that does not decode holds.
+/// refused of it, or what an image access's T# rests on if it is not
+/// followed, or the kind of fault in the program, with what a word that does
+/// not decode holds.
 pub(crate) fn stop_name(stop: &Stop) -> String {
     let mnemonic = |instruction: &str| {
         let name = instruction.split_whitespace().next();
         name.unwrap_or_default().to_string()
     };
+    let of_the_program = |refusal: &Refusal| {
+        matches!(refusal, Refusal::Modifier(_) | Refusal::Operand)
+            || Leaf::ALL.iter().any(|leaf| leaf.refusal() == *refusal)
+    };
     let fault = match stop {
         Stop::Program(Error::Refused {
             instruction,
-            refusal: refusal @ (Refusal::Modifier(_) | Refusal::Operand),
+            refusal,
             ..
-        }) => return format!("{} ({refusal})", mnemonic(instruction)),
+        }) if of_the_program(refusal) => {
+            return format!("{} ({refusal})", mnemonic(instruction));
+        }
         Stop::Program(Error::Refused { instruction, .. })
         | Stop::NotLowered { instruction, .. } => return mnemonic(instruction),
         Stop::Program(Error::Decode(e)) => match e.kind {
@@ -1277,7 +1285,8 @@ impl Lowered {
 
     /// [`stops`](Lowered::stops) counted by what stops the wave: the
     /// mnemonic of an instruction that is refused or not lowered, with the
-    /// modifier or operand if that is what is refused of it, or the kind of
+    /// modifier or operand if that is what is refused of it, or what an
+    /// image access's T# rests on if it is not followed, or the kind of
     /// fault in the program, with what a word that does not decode holds.
     /// This is the list of what the translator still owes the program, and
     /// of the instructions it lowers that stop for some values a wave can

@@ -2605,6 +2605,10 @@ impl GpuMemory for TitleHeaps {
             .resolver
             .as_ref()
             .map_or(Some(StageTime::default()), |r| r.draw_regions());
+        let t_sharps = self
+            .resolver
+            .as_ref()
+            .map_or(Some(StageTime::default()), |r| r.t_sharps());
         let never_asked = Some((
             seen.indirect_stale_programs,
             seen.mesh_stale_descriptions,
@@ -2634,6 +2638,7 @@ impl GpuMemory for TitleHeaps {
             written,
             gpu_waits,
             draw_regions,
+            t_sharps,
             releases: *self.releases(),
             compile,
             key_bytes,
