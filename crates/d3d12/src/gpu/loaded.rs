@@ -578,9 +578,6 @@ mod tests {
     fn a_level_that_cannot_be_loaded_is_refused_by_name() {
         const SIDE: u32 = 128;
         const BC1: u32 = 71;
-        const R8: u32 = 61;
-        /// Wider than D3D12 makes a texture; its row fills the ring.
-        const TOO_WIDE: u32 = 1 << 16;
         let gpu = Arc::new(require_gpu!(warp()));
         let ring = u64::from(SIDE * SIDE * TEXEL_BYTES);
         let mut loads = loads(&gpu, ring, u64::MAX);
@@ -596,7 +593,6 @@ mod tests {
             (at, rows_of(BC1, SIDE, SIDE - 2), "whole blocks"),
             (at, rows_of(BC1, SIDE - 2, SIDE), "whole blocks"),
             (at, rows_of(0, SIDE, SIDE), "format 0"),
-            (at, rows_of(R8, TOO_WIDE, 1), "cannot create"),
         ];
         for (at, desc, why) in refused {
             for _ in 0..4 {

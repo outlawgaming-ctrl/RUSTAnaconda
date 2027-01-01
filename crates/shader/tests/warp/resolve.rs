@@ -35,6 +35,7 @@ use crate::corpus::{PIXEL_SHAPE, STEP_LIMIT, VERTEX_FROM_SGPRS};
 use anaconda_d3d12::compile_queue::Tier;
 use anaconda_d3d12::gpu::draw::DrawPipelines;
 use anaconda_d3d12::gpu::dxc;
+use anaconda_d3d12::gpu::tiles::HostPages;
 use anaconda_d3d12::gpu::title_memory::TitleHeaps;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::{require_dxc, require_gpu};
@@ -2052,11 +2053,8 @@ fn a_dispatch_writes_textures_that_later_draws_and_dispatches_read() {
     assert!(inside.iter().all(|n| *n > 0), "{inside:?}");
 }
 
-/// Bytes of a 64 KiB tile, and of it as a streamed texture's memory.
+/// Bytes of a 64 KiB tile.
 const TILE_BYTES: usize = 0x1_0000;
-#[derive(Clone)]
-#[repr(C, align(0x10000))]
-struct Tile([u8; TILE_BYTES]);
 
 /// What [`TEXELS`] multiplies a lane's place by, at the table's start, and
 /// where it leaves each lane's texel, four floats.
@@ -2103,13 +2101,13 @@ struct Streamed {
 
 impl Streamed {
     /// One in `format`, `side` texels across and down and of `mips` levels,
-    /// its first byte the first of `tiles`.
-    fn of(format: u32, side: u32, mips: u16, tiles: &[Tile]) -> Streamed {
+    /// its first byte the first of `memory`.
+    fn of(format: u32, side: u32, mips: u16, memory: &HostPages) -> Streamed {
         Streamed {
             desc: streamed_desc(format, side, mips),
             format,
             mips: mips.into(),
-            address: tiles.as_ptr() as u64,
+            address: memory.at() as u64,
         }
     }
 
@@ -2189,14 +2187,14 @@ fn a_texture_streamed_into_title_memory_reaches_dispatches_and_draws() {
     /// block's column or row agree in all lanes.
     const LEVELS: [(u32, usize, u32); 3] = [(0, 0x2_0000, 52), (1, 0x1_0000, 28), (3, 0x4000, 5)];
     /// Tiles of it: the tail's, level 1's and level 0's four.
-    const BC5_TILES: usize = 6;
+    const BC5_TILES: u32 = 6;
 
     // Every texel of a block is one colour, its column and its row, both
     // past its level; `turned` the other way round.
     let colour = |level: u32, x: u32, y: u32, turned: bool| {
         if turned { [y, x] } else { [x, y] }.map(|n| (n + 1 + level) as u8)
     };
-    let blocks = |tiles: &mut [Tile], turned: bool| {
+    let blocks = |memory: &mut [u8], turned: bool| {
         for (level, start, _) in LEVELS {
             let across = (BC5_SIDE >> level) / BLOCK_TEXELS;
             for (x, y) in
@@ -2209,7 +2207,7 @@ fn a_texture_streamed_into_title_memory_reaches_dispatches_and_draws() {
                 let mut block = [0; BLOCK_BYTES];
                 block[..2].fill(red);
                 block[BLOCK_BYTES / 2..][..2].fill(green);
-                tiles[at / TILE_BYTES].0[at % TILE_BYTES..][..BLOCK_BYTES].copy_from_slice(&block);
+                memory[at..][..BLOCK_BYTES].copy_from_slice(&block);
             }
         }
     };
@@ -2227,14 +2225,14 @@ fn a_texture_streamed_into_title_memory_reaches_dispatches_and_draws() {
         ),
         (BC7, white.into(), [1.0; CHANNELS]),
     ];
-    let mut tiles = vec![Tile([0; TILE_BYTES]); BC5_TILES + solid.len()];
-    blocks(&mut tiles, false);
-    let (chain, singles) = tiles.split_at_mut(BC5_TILES);
-    for (tile, (_, block, _)) in singles.iter_mut().zip(&solid) {
-        tile.0
-            .chunks_exact_mut(block.len())
-            .for_each(|b| b.copy_from_slice(block));
-    }
+    let mut chain = HostPages::new(BC5_TILES).unwrap();
+    blocks(chain.bytes(), false);
+    let singles = solid.each_ref().map(|(_, block, _)| {
+        let mut memory = HostPages::new(1).unwrap();
+        let blocks = memory.bytes().chunks_exact_mut(block.len());
+        blocks.for_each(|b| b.copy_from_slice(block));
+        memory
+    });
 
     const DRAW: usize = 1;
     const SAMPLING_DRAW: usize = 2;
@@ -2311,16 +2309,16 @@ fn a_texture_streamed_into_title_memory_reaches_dispatches_and_draws() {
             }
         }
     };
-    let streamed = Streamed::of(BC5, BC5_SIDE, BC5_LEVELS, chain);
+    let streamed = Streamed::of(BC5, BC5_SIDE, BC5_LEVELS, &chain);
     streamed.view(&title);
     assert_blocks(&streamed, false);
-    blocks(chain, true);
+    blocks(chain.bytes(), true);
     assert_blocks(&streamed, false);
     streamed.view(&title);
     assert_blocks(&streamed, true);
 
-    let singles: Vec<Streamed> = (solid.iter().zip(singles.chunks_exact(1)))
-        .map(|(&(format, ..), tile)| Streamed::of(format, BLOCK_TEXELS, 1, tile))
+    let singles: Vec<Streamed> = (solid.iter().zip(&singles))
+        .map(|(&(format, ..), memory)| Streamed::of(format, BLOCK_TEXELS, 1, memory))
         .collect();
     for (streamed, (format, _, colour)) in singles.iter().zip(&solid) {
         streamed.view(&title);
