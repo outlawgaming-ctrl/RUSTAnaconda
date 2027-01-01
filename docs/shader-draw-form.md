@@ -7550,24 +7550,34 @@ compute, and drawn from what the waves exported.
     (both changed form here), a frame took 128 and 115 ms in runs 333
     and 334, 215, 221 and 200 ms in 335, 336 and 338, and 189 ms in run
     337, which has none of this step (it is main 919507f with step 72,
-    without step 67.13b). So the runs with this step were 6 to 17%
-    slower than 337, where 333 and 334 differ by 11% between themselves:
-    whether the form costs anything is not known. A shared case reads
-    each register number, offset and stop number that differs from a
-    table: a constant array up to 32 KiB of tables, an upload heap past
-    it (the `shortcut:` of step 36). To measure it, run the scene with
-    nothing else on the card and compare the loading phase with runs 333
-    and 334.
+    without step 67.13b). That phase cannot show what the form costs:
+    928 and 930 are first dispatched with 32 groups each, and its
+    fastest frames take as long as the waits for lists with no dispatch.
+    The system also ran short of memory (916 MiB free at the least in
+    run 338, 6,158 in run 333). So whether the form costs anything is
+    not known. A shared case reads each register number, offset and stop
+    number that differs from a table: a constant array up to 32 KiB of
+    tables, an upload heap past it (the `shortcut:` of step 36). To
+    measure it, with nothing else on the card and memory to spare, run
+    this build and one with the bound at 1 MiB, and compare the GPU
+    waits of executes that made the same numbers of draws and
+    dispatches, once program 657 is in use (hundreds of groups, and it
+    changed form). Executes with no dispatch are the control.
 
     **Limits.** The step makes each compile short; it does not bound how
-    many run at once. Every program that changes form misses the DXC
-    folder and the driver's cache once. Without DXC, or with
-    `ANACONDA_DXC_LEAST_BYTES=0`, a program between the two bounds whose
-    arguments take its tables past 32 KiB is refused, where FXC was
-    given it before. Mesh waves entries are now the largest compiles
-    left: run 338 made 209, of which 20 were not cached and took the
-    driver 322 s, one of 972,460 bytes 65 s. They need table buffers, or
-    a bound on their tables, before they can share.
+    many run at once. Such a bound was worked out from runs 335, 336 and
+    338 and not built: with their jobs replayed on paper, at most 2 MB
+    of DXIL in the driver at once raised the peaks of runs 336 and 338,
+    because a compile held back lands later, and three workers
+    (`ANACONDA_COMPILE_WORKERS=3`) did better than any such bound. Every
+    program that changes form misses the DXC folder and the driver's
+    cache once. Without DXC, or with `ANACONDA_DXC_LEAST_BYTES=0`, a
+    program between the two bounds whose arguments take its tables past
+    32 KiB is refused, where FXC was given it before. Mesh waves entries
+    are now the largest compiles left: run 338 made 209, of which 20
+    were not cached and took the driver 322 s, one of 972,460 bytes 65
+    s. They need table buffers, or a bound on their tables, before they
+    can share.
 
     Proof: unit tested: the bound and one addition under it, the wave
     and lane forms not shared past it; the same tables for a default and
