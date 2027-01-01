@@ -1012,7 +1012,7 @@ pub const FLOWS: &[&[u32]] = &[
         ENDPGM,
     ],
     // The writes through it: with one record they land at their offsets,
-    // the plain atomic at s4's; with none they are dropped.
+    // the plain atomic at s4's.
     &[
         0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
         0xffff_ff00,
@@ -1031,7 +1031,22 @@ pub const FLOWS: &[&[u32]] = &[
         0x8000_0601,
         0xe010_1000, // buffer_store_format_x v9, v1, s[0:3], 0 offen
         0x8000_0901,
+        ENDPGM,
+    ],
+    // With none they are dropped: a program of its own, as FXC took minutes
+    // over both in one.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x100001
+        0x0010_0001,
         0xbe82_0380, // s_mov_b32 s2, 0
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x3602_00ff, // v_and_b32 v1, 0x3fc, v0
+        0x0000_03fc,
+        0x8704_ff04, // s_and_b32 s4, s4, 0x1f0
+        0x0000_01f0,
         0xe0c8_0000, // buffer_atomic_add v8, off, s[0:3], s4
         0x0400_0800,
         0xe070_1000, // buffer_store_dword v6, v1, s[0:3], 0 offen

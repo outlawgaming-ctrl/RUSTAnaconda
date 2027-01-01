@@ -279,7 +279,7 @@ fn the_sine_and_cosine_of_every_exponent_are_the_interpreters() {
 
 /// The corpus's writing programs are checked in this many parts, for the
 /// reason of [`PARTS`].
-const WRITING_PARTS: usize = 12;
+const WRITING_PARTS: usize = 24;
 
 #[test]
 fn every_writing_program_of_part_0_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
@@ -341,6 +341,66 @@ fn every_writing_program_of_part_11_leaves_each_wave_and_its_memory_as_the_inter
     every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(11);
 }
 
+#[test]
+fn every_writing_program_of_part_12_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(12);
+}
+
+#[test]
+fn every_writing_program_of_part_13_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(13);
+}
+
+#[test]
+fn every_writing_program_of_part_14_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(14);
+}
+
+#[test]
+fn every_writing_program_of_part_15_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(15);
+}
+
+#[test]
+fn every_writing_program_of_part_16_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(16);
+}
+
+#[test]
+fn every_writing_program_of_part_17_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(17);
+}
+
+#[test]
+fn every_writing_program_of_part_18_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(18);
+}
+
+#[test]
+fn every_writing_program_of_part_19_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(19);
+}
+
+#[test]
+fn every_writing_program_of_part_20_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(20);
+}
+
+#[test]
+fn every_writing_program_of_part_21_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(21);
+}
+
+#[test]
+fn every_writing_program_of_part_22_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(22);
+}
+
+#[test]
+fn every_writing_program_of_part_23_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(23);
+}
+
 /// Every [`WRITING_PARTS`]th writing program from the `part`th compiles in
 /// both compute entries and leaves each wave and its memory as the
 /// interpreter does.
@@ -360,6 +420,7 @@ fn every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpre
         .skip(part)
         .step_by(WRITING_PARTS)
         .collect();
+    let mut times: Vec<Timed> = Vec::new();
     for program in &programs {
         let lowered = lower_compute(program, corpus::STEP_LIMIT);
         let entries = [
@@ -367,11 +428,15 @@ fn every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpre
             ("pass", lowered.compute_waves(GROUP_THREADS).unwrap()),
         ];
         for (form, hlsl) in entries {
-            if let Err(error) = compiled.code(&hlsl, PROFILE) {
+            let started = Instant::now();
+            let code = compiled.code(&hlsl, PROFILE);
+            times.push((form, started.elapsed(), program.clone()));
+            if let Err(error) = code {
                 refused.push(format!("{program:#x?}, {form}: {error}"));
             }
         }
     }
+    report(&times);
     assert!(refused.is_empty(), "{}", refused.join("\n"));
     corpus::check_writing(&programs, Wave::Wave64, |lowered, before, image, launch| {
         let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
@@ -553,7 +618,7 @@ fn colour_targets(pixel: &Lowered, format: ColourFormat) -> Vec<ColourTarget> {
 /// capture, so a passing run shows them (docs/shader-draw-form.md §7).
 fn report(times: &[Timed]) {
     let mut log = std::io::stderr();
-    for form in ["wave", "lane", "vertex", "pixel"] {
+    for form in ["wave", "lane", "vertex", "pixel", "state", "pass"] {
         let of: Vec<&Timed> = times.iter().filter(|t| t.0 == form).collect();
         let total: Duration = of.iter().map(|t| t.1).sum();
         let Some(slowest) = of.iter().max_by_key(|t| t.1) else {
