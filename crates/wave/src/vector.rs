@@ -11,7 +11,7 @@ use crate::export::half_to_single;
 use crate::float::{self, Third};
 use crate::lanes::one_destination;
 use crate::sdwa::SubDword;
-use crate::{base_name, lane_set, Half, Refusal, Wave64, HALF_LANES, HALVES};
+use crate::{base_name, half, lane_set, Half, Refusal, Wave64, HALF_LANES, HALVES};
 use anaconda_rdna::table::{Field, Mods};
 use anaconda_rdna::{Dpp16, DppCtrl, InputMods, Instruction, Modifiers, Operand, Special, Value};
 
@@ -20,6 +20,9 @@ use anaconda_rdna::{Dpp16, DppCtrl, InputMods, Instruction, Modifiers, Operand, 
 /// established.
 pub const MASK_BIT_OF_DISABLED_LANE: Refusal =
     Refusal::Unestablished("the lane-mask bit of an active lane whose write DPP disables");
+
+/// What it gives DPP on an opcode that refuses a lane by its values.
+pub(crate) const DPP_REFUSES: Refusal = Refusal::Modifier("DPP on an opcode that refuses a value");
 
 /// The source that holds a carry-in or select mask, or an opcode's third
 /// value: the third.
@@ -55,6 +58,11 @@ pub enum Lanewise {
     /// A lane-mask bit: whether S0 has one of these relations to S1 as
     /// single floats ([`float::compare`]), or the refusal.
     FloatCompare(u8),
+    /// As [`Lanewise::FloatCompare`], of two half floats, each in its
+    /// source's low word.
+    HalfCompare(u8),
+    /// Half floats of up to three sources' words ([`crate::half`]).
+    Half(float::Op),
     /// D's low word = the half float of S0, rounded as the wave's mode says
     /// ([`half_rounded`]); its high word is kept.
     ToHalf,
@@ -80,6 +88,12 @@ impl Lanewise {
         Ok(match self {
             Lanewise::Float(op) => (Some((op.run)([a, b, c])?), None),
             Lanewise::FloatCompare(relations) => (None, Some(float::compare(relations, a, b)?)),
+            Lanewise::HalfCompare(relations) => {
+                let met = float::compare(relations, widened(a), widened(b))?;
+                (None, Some(met))
+            }
+            // Runs by its plan (`Wave64::mix`).
+            Lanewise::Half(_) => return Err(Refusal::Opcode),
             Lanewise::Class => (None, Some(float::of_class(a, b)?)),
             Lanewise::Value(f) | Lanewise::Words(f) => (Some(f(a, b)), None),
             Lanewise::Three(f) => (Some(f(a, b, c)), None),
@@ -106,8 +120,10 @@ impl Lanewise {
     /// is a lane mask.
     pub fn third(self) -> Option<Third> {
         match self {
-            Lanewise::Float(op) => Some(op.third),
-            Lanewise::FloatCompare(_) | Lanewise::Class => Some(Third::None),
+            Lanewise::Float(op) | Lanewise::Half(op) => Some(op.third),
+            Lanewise::FloatCompare(_) | Lanewise::HalfCompare(_) | Lanewise::Class => {
+                Some(Third::None)
+            }
             Lanewise::Three(_) => Some(Third::Source),
             _ => None,
         }
@@ -328,7 +344,10 @@ pub fn rests_on_half_mode(name: &str) -> bool {
     [PACK_HALVES, PACK_WORDS].contains(&name)
         || matches!(
             lanewise(name),
-            Some((Lanewise::ToHalf | Lanewise::OfHalf, _))
+            Some((
+                Lanewise::ToHalf | Lanewise::OfHalf | Lanewise::Half(_) | Lanewise::HalfCompare(_),
+                _
+            ))
         )
 }
 
@@ -579,6 +598,9 @@ pub fn lanewise(name: &str) -> Option<(Lanewise, bool)> {
     if let Some((_, op)) = float::OPS.iter().find(|(n, _)| *n == name) {
         return Some((Lanewise::Float(*op), false));
     }
+    if let Some((_, op)) = half::op(name) {
+        return Some((Lanewise::Half(op), false));
+    }
     let (condition, writes_exec) = match name.strip_prefix("v_cmpx_") {
         Some(condition) => (condition, true),
         None => (name.strip_prefix("v_cmp_")?, false),
@@ -586,8 +608,16 @@ pub fn lanewise(name: &str) -> Option<(Lanewise, bool)> {
     if condition == CLASS {
         return Some((Lanewise::Class, writes_exec));
     }
-    if let Some(relations) = float::COMPARES.iter().position(|n| *n == condition) {
+    let relations = |suffix: &str| {
+        let condition = condition.strip_suffix(suffix)?;
+        let mut compares = float::COMPARES.iter();
+        compares.position(|n| n.strip_suffix("_f32") == Some(condition))
+    };
+    if let Some(relations) = relations("_f32") {
         return Some((Lanewise::FloatCompare(relations as u8), writes_exec));
+    }
+    if let Some(relations) = relations("_f16") {
+        return Some((Lanewise::HalfCompare(relations as u8), writes_exec));
     }
     let (_, compare) = COMPARES.iter().find(|(n, _)| *n == condition)?;
     Some((Lanewise::Compare(*compare), writes_exec))
@@ -618,7 +648,10 @@ impl Wave64 {
                 Some((_, shift)) => self.shift_wide(inst, *shift),
                 None => {
                     let (op, writes_exec) = lanewise(name).ok_or(Refusal::Opcode)?;
-                    self.lanewise(inst, op, writes_exec)
+                    match op {
+                        Lanewise::Half(_) => self.mix(inst, name),
+                        _ => self.lanewise(inst, op, writes_exec),
+                    }
                 }
             },
         }
@@ -677,10 +710,11 @@ impl Wave64 {
             Lanewise::Checked(..)
                 | Lanewise::Float(_)
                 | Lanewise::FloatCompare(_)
+                | Lanewise::HalfCompare(_)
                 | Lanewise::Class
         );
         if dpp && refuses_values {
-            return Err(Refusal::Modifier("DPP on an opcode that refuses a value"));
+            return Err(DPP_REFUSES);
         }
         if writes_exec {
             refuse_cmpx_destination_field(inst)?;
@@ -879,8 +913,9 @@ pub fn split(inst: &Instruction) -> (&[Operand], &[Operand]) {
 /// them, so they act on the sign bit as a float's do.
 fn modified_sources(op: Lanewise) -> Option<bool> {
     match op {
-        Lanewise::Float(op) => Some(op.clamps),
+        Lanewise::Float(op) | Lanewise::Half(op) => Some(op.clamps),
         Lanewise::FloatCompare(_)
+        | Lanewise::HalfCompare(_)
         | Lanewise::Class
         | Lanewise::Select
         | Lanewise::ToHalf
@@ -913,7 +948,7 @@ pub(crate) fn plain(inst: &Instruction, op_sel_used: u8) -> Result<(), Refusal> 
 /// where the opcode's table entry has them, and so are the output modifier
 /// and the clamp of a float result.
 /// A bit set where the entry has none is still refused, and so is sext.
-fn modifiers(
+pub(crate) fn modifiers(
     inst: &Instruction,
     op_sel_used: u8,
     float_result: Option<bool>,

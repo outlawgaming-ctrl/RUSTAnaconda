@@ -33,7 +33,7 @@ use crate::corpus::compute::{
     region_wave, regions_interpreted_within, stopped_by_reason, Group, APPEND_ENTRIES, GRIDS,
     GROUPS, GROUP_APPENDS, GROUP_ATOMICS, GROUP_EXCHANGE, GROUP_FLAGS, GROUP_GATHERS, GROUP_PAIRS,
     GROUP_SGPR, GROUP_STOPS, GROUP_WAITS, GROUP_WAITS_STEP_LIMIT, GROUP_WRITES, LAST_REGION_COPY,
-    REFUSED_SINE, REGIONS, THREE_REGION_WRITES,
+    REFUSED_OPCODE, REGIONS, THREE_REGION_WRITES,
 };
 use crate::corpus::{memory, STEP_LIMIT};
 use anaconda_d3d12::gpu::blit::blob_bytes;
@@ -304,8 +304,8 @@ fn a_compute_pass_counts_each_stopped_wave_by_its_reason() {
     let [_, memory, stops] = pass(&gpu, &lowered, &fxc_code(&lowered, GROUP_THREADS));
     let tally = HatchTally::new();
     let reached = lowered.draw_outcome(&stops, &tally);
-    let sine = DrawStop::Program(lowered.stops()[0].clone());
-    assert_eq!(reached, [(sine, GROUPS)]);
+    let refused = DrawStop::Program(lowered.stops()[0].clone());
+    assert_eq!(reached, [(refused, GROUPS)]);
     assert_eq!(tally.get(Hatch::ShaderStopped), 1);
     assert_eq!(memory, crate::corpus::memory().dwords, "nothing written");
 }
@@ -489,8 +489,8 @@ fn many_cases_of_a_shape_at_the_largest_fxc_tables_run_as_the_interpreter_by_bot
             .and_then(|adapter| GpuContext::new(&adapter)));
     // Every wave stops at the refusal after the additions; without it,
     // the program ends and its steps are compared.
-    let most = most_fxc_takes(Some(REFUSED_SINE));
-    many_instances_as_interpreted(&gpu, most, Some(REFUSED_SINE), true);
+    let most = most_fxc_takes(Some(REFUSED_OPCODE));
+    many_instances_as_interpreted(&gpu, most, Some(REFUSED_OPCODE), true);
     many_instances_as_interpreted(&gpu, most, None, true);
 }
 
@@ -506,9 +506,12 @@ fn many_cases_of_a_shape_past_the_static_tables_run_as_the_interpreter_from_buff
             .and_then(|adapter| GpuContext::new(&adapter)));
     // Two rows an addition or more: past the static tables.
     let count = (STATIC_SHAPE_BYTES / 16) as u32;
-    let lowered = lower_compute_shared(&many_instances(count, Some(REFUSED_SINE)), MANY_STEP_LIMIT);
+    let lowered = lower_compute_shared(
+        &many_instances(count, Some(REFUSED_OPCODE)),
+        MANY_STEP_LIMIT,
+    );
     assert!(!lowered.shape_image().0.is_empty(), "the tables in buffers");
-    many_instances_as_interpreted(&gpu, count, Some(REFUSED_SINE), false);
+    many_instances_as_interpreted(&gpu, count, Some(REFUSED_OPCODE), false);
 }
 
 #[test]
@@ -517,8 +520,8 @@ fn many_cases_of_a_shape_past_the_fxc_tables_run_as_the_interpreter_by_dxc() {
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
-    let past = most_fxc_takes(Some(REFUSED_SINE)) + 1;
-    many_instances_as_interpreted(&gpu, past, Some(REFUSED_SINE), false);
+    let past = most_fxc_takes(Some(REFUSED_OPCODE)) + 1;
+    many_instances_as_interpreted(&gpu, past, Some(REFUSED_OPCODE), false);
 }
 
 /// The threads a group of the group passes: one wave, two, and three of

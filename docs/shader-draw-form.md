@@ -484,9 +484,9 @@ the float work assumes. Of those bits the
 shader keeps one field, the round mode of half and double floats (bits
 3:2; step 85), as a dword that says whether half floats round toward zero:
 the title's only writes set that field alone, to nearest even or toward
-zero (run 82's survey). `v_cvt_f16_f32`, `v_interp_p2_f16` and the
-`v_fma_mixlo_f16` and `v_fma_mixhi_f16` of step 95 round
-by it, and a launch is taken to give nearest even (§11.9). The rest of the
+zero (run 82's survey). `v_cvt_f16_f32`, `v_interp_p2_f16`, the
+`v_fma_mixlo_f16` and `v_fma_mixhi_f16` of step 95 and the half-float
+arithmetic of step 113 round by it, and a launch is taken to give nearest even (§11.9). The rest of the
 denormal fields it does not read: denormals in and out of float arithmetic
 stop by value, and a half denormal is kept, counted as approximate. Every
 other write stops every wave that reaches it, with the instruction
@@ -506,8 +506,9 @@ counts it once as `Hatch::ShaderApproximate`, whether or not a lane ran
 the instruction. There are six kinds: a result that rounds (sums,
 products, the fused multiply-add, the fraction, an integer made a float),
 on the assumption that the console rounds to nearest even; a conversion to
-or from a half float or a pack of two, on the assumption that the console
-keeps half denormals and a NaN's payload (`vector::rests_on_half_mode`); a
+or from a half float, a pack of two, and arithmetic or a compare of them
+(step 113), on the assumption that the console keeps half denormals and, in
+a conversion, a NaN's payload (`vector::rests_on_half_mode`); a
 result with an output modifier, on the assumption that the mode lets it
 apply (`float::Output`, step 97); a float made a byte of a dword, on the
 assumption that it rounds toward zero and is held to 0 to 255
@@ -10467,8 +10468,8 @@ compute, and drawn from what the waves exported.
      its text alone; and each refusal. On a software adapter in a container,
      waves of 64 and of 32 lanes leave the interpreter's bits for sixteen
      accesses and three size queries. Each rule was seen failing when taken
-     out, on both sides. Not yet run on WARP. Not run in the game or on a
-     real card.
+     out, on both sides. The same tests pass on WARP in Windows CI. Not run in
+     the game or on a real card.
 
      **To read from the next run:** no `a16`, `image_load_mip` or
      `image_get_resinfo` may be left among the `first stops:` of the `survey:`
@@ -10599,3 +10600,68 @@ compute, and drawn from what the waves exported.
      code says the constants are not behind the program but elsewhere in the
      container; one inside it, that the data holds the word of an
      `s_endpgm`, or that the program reads its own instructions.
+
+113. Built, arithmetic and compares of half floats, which step 85 left out.
+     In run 82's survey all of it is in compute shaders: 832 packed opcodes,
+     814 of one value and 96 compares. `v_pk_mul_f16` is there 309 times, in
+     35 shaders, `v_pk_fma_f16` 248 in 20, `v_pk_add_f16` 207 in 26, and
+     `v_add_f16`, in three encodings, 574.
+
+     Now run: `v_add_f16`, `v_sub_f16`, `v_mul_f16`, `v_fma_f16`,
+     `v_fmac_f16`, `v_min_f16`, `v_max_f16`, `v_trunc_f16`, `v_rcp_f16`,
+     `v_sqrt_f16`, `v_exp_f16`, `v_sin_f16` and `v_cos_f16`; the packed add,
+     multiply, fused multiply-add, minimum and maximum; and the 16 compares
+     and their `v_cmpx` forms. Each source is widened to the single float it
+     is, the single floats' operation runs, and the result is rounded to a
+     half float as the wave's mode says (`half.rs`). A source's word is the
+     low one, or the one op_sel or SDWA names. A result leaves the other word
+     of its register as it was, but where SDWA says it is cleared. SDWA also
+     makes a constant of a second source that is else a register: the decoder
+     now gives it the first one's width, a half float here, which for single
+     floats is what it had.
+
+     Two roundings are not one. A single float holds every product of two
+     half floats, so those are rounded once, but not every sum: 2048 less
+     the least half denormal is 2048 as a single float, and then 2048 toward
+     zero too, where the sum itself gives the half float below. A sum is so
+     first rounded to odd: the single float below it in magnitude, its last
+     bit set if anything was lost. Any rounding to a half float then gives
+     what it gives of the sum itself (CREDITS.md). That is one argument more
+     of the prelude's sum and fused multiply-add, whose other callers round
+     to nearest as they did.
+
+     A packed opcode gives a lane two values. Each float function is called
+     once in a program, in the float unit (§11.6), so the unit takes as many
+     values a lane as its program's widest opcode asks for. A program without
+     a packed one keeps the unit it had.
+
+     The reciprocal, the root, the power of two, the sine and the cosine are
+     the single floats' stand-ins, rounded: the console may be 0.51 units in
+     the last place off in the first three, and its rule for the others is
+     not published. Those, and half denormals being read and given as the
+     values they are, count as `Hatch::ShaderApproximate`, which every shader
+     that holds one of these opcodes sets. No switch and no new hatch.
+
+     Left out, and refused by name as before: DPP (`v_add_f16_dpp`, 32 times
+     in 2 shaders), an output modifier, the high word of an inline constant,
+     and every half-float opcode no shader of the survey holds
+     (`v_med3_f16`, the roundings but one, and more); with SDWA, a byte as a
+     half float, a whole dword as a result, a clamp, and abs or neg on a
+     compare; any modifier bit the opcode does not take; and by value a NaN
+     in the arithmetic, and a minimum or a maximum of zeros of both signs.
+
+     **Proof:** unit tests without the game: each opcode's words against an
+     assembler's and its values at their edges; sum, difference, product and
+     fused multiply-add against whole-number arithmetic over every exponent,
+     in both roundings; each word and each modifier read and written; the
+     compares on denormals, zeros, a NaN and an infinity; and every refusal.
+     On a software adapter in a container, every program of the corpus leaves
+     the interpreter's bits in whole waves and in lanes alone, in waves of
+     both rounding modes. Each rule was seen failing when taken out, on both
+     sides. Not yet run on WARP. Not run in the game or on a real card.
+
+     **To read from the next run:** which of these are left in the `survey:`
+     lines, where only `v_add_f16` with DPP and the SDWA forms left out may
+     be, and what their programs stop at next. A stop that names a NaN at
+     one of them says a program works with half NaNs, whose bits are not
+     established.

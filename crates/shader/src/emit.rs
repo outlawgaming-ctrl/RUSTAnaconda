@@ -40,7 +40,7 @@ use crate::state::{
     EXPORTS_DONE, LAUNCH_BUFFER, LAUNCH_BUFFER_STRIDE, LAUNCH_BUFFER_VERTICES, M0, PRIM_MASK, SCC,
     VCC,
 };
-use crate::{Cost, COMPUTE_REGIONS_FIRST};
+use crate::{Cost, COMPUTE_REGIONS_FIRST, FLOAT_SOURCES};
 use anaconda_rdna::table::{Field, LiteralClass};
 use anaconda_rdna::{decode_wave, Encoding, Instruction, Modifiers, Operand, Value, Wave};
 use anaconda_wave::access::{vgpr, vgpr_pair, LanePair, LaneSource, Register, Source, DWORD_BITS};
@@ -474,8 +474,10 @@ pub(crate) struct Emitter<'a> {
     /// ([`float_unit`]).
     pub(crate) float_ops: Vec<&'static str>,
     /// The float opcode, by number, the case being made asks the float
-    /// unit for.
-    float_pass: Option<usize>,
+    /// unit for, and how many values a lane.
+    float_pass: Option<(usize, usize)>,
+    /// The most values a lane any case asks it for.
+    pub(crate) float_words: usize,
     /// Whether the waves are a pixel's (`Wave64::pixel_quads`): the lanes of
     /// the launched lanes' quads that are not launched are helper lanes, none
     /// where whole quads are.
@@ -548,6 +550,7 @@ impl<'a> Emitter<'a> {
             fetches: false,
             float_ops: Vec::new(),
             float_pass: None,
+            float_words: 1,
             pixel_quads: false,
             images: None,
             samples: false,
@@ -833,10 +836,14 @@ impl<'a> Emitter<'a> {
         }
         tail += &format!("\n{{\n{}{advance}}}\n", body.commit);
         let text = format!("uint refused = 0u;\n{}", body.compute);
-        if let Some(number) = self.float_pass.take() {
+        if let Some((number, words)) = self.float_pass.take() {
             // The first run only gathers the lanes' operands: the case runs
             // again, on the same step, with the float unit's values.
-            return format!("{text}if (float_given)\n{{\nfloat_given = false;\n{tail}}}\nelse\n{{\nfloat_wanted = {number}u;\n}}\n");
+            let words = match words {
+                1 => String::new(),
+                _ => format!("float_words = {words}u;\n"),
+            };
+            return format!("{text}if (float_given)\n{{\nfloat_given = false;\n{tail}}}\nelse\n{{\nfloat_wanted = {number}u;\n{words}}}\n");
         }
         text + &tail
     }
@@ -1030,11 +1037,11 @@ impl<'a> Emitter<'a> {
                 let float = interpolation_op();
                 let gather = self.float_gather(
                     inst,
-                    name,
+                    base_name(inst.info.name),
                     &float,
                     float::Output::default(),
                     &addend,
-                    refusals.len(),
+                    (refusals.len(), 0),
                 );
                 refusals.extend(float.refusals);
                 compute += &format!("uint2 written = {ZERO};\n");
@@ -2016,7 +2023,10 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
             _ if WIDE_SHIFTS.iter().any(|(n, _)| *n == name) => self.shift_wide(inst, name),
             _ => {
                 let (op, writes_exec) = lanewise(name)?;
-                self.lanewise(at, inst, name, op, writes_exec)
+                match op {
+                    Lanewise::Half(_) => self.mix(inst, name),
+                    _ => self.lanewise(at, inst, name, op, writes_exec),
+                }
             }
         }
     }
@@ -2144,16 +2154,25 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
             Lanewise::Select => result("lane_bit(mask_in, lane) ? b : a"),
             Lanewise::Float(float) => {
                 let output = float::Output::of(inst);
-                let gather = self.float_gather(inst, name, &float, output, &c, 0);
+                let gather =
+                    self.float_gather(inst, base_name(inst.info.name), &float, output, &c, (0, 0));
                 format!(
                     "{gather}if (why == 0u)\n{{\n{}}}\n",
                     result(&placed("value".to_string()))
                 )
             }
-            Lanewise::FloatCompare(relations) => format!(
-                "uint why;\nif (float_compare({relations}u, a, b, why))\n{{\nmask |= lane_mask(lane);\n}}\n{}",
-                float_refusal(float::compare_refusals(relations), 0)
-            ),
+            Lanewise::FloatCompare(relations) | Lanewise::HalfCompare(relations) => {
+                let compared = match op {
+                    Lanewise::HalfCompare(_) => "widened_half(a), widened_half(b)",
+                    _ => "a, b",
+                };
+                format!(
+                    "uint why;\nif (float_compare({relations}u, {compared}, why))\n{{\nmask |= lane_mask(lane);\n}}\n{}",
+                    float_refusal(float::compare_refusals(relations), 0)
+                )
+            }
+            // Made by its plan ([`Emitter::mix`]).
+            Lanewise::Half(_) => return None,
             Lanewise::Class => format!(
                 "uint why;\nif (float_class(a, b, why))\n{{\nmask |= lane_mask(lane);\n}}\n{}",
                 float_refusal(&[float::DENORMAL], 0)
@@ -2187,7 +2206,9 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
         let unestablished = match op {
             Lanewise::Checked(_, refusal) => vec![refusal],
             Lanewise::Float(float) => float.stops(float::Output::of(inst)),
-            Lanewise::FloatCompare(relations) => float::compare_refusals(relations).to_vec(),
+            Lanewise::FloatCompare(relations) | Lanewise::HalfCompare(relations) => {
+                float::compare_refusals(relations).to_vec()
+            }
             Lanewise::Class => vec![float::DENORMAL],
             _ => Vec::new(),
         };
@@ -2201,46 +2222,71 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
         })
     }
 
-    /// A fused multiply-add of mixed precision (`anaconda_wave::mix`): each
-    /// source read whole, its part widened, then its abs and neg, and the
-    /// float unit's fused multiply-add of the three, clamped where the
-    /// instruction says and rounded into a word for a half-float result.
+    /// Half-float arithmetic, or of half floats and single ones together
+    /// (`anaconda_wave::mix`): each source read whole; then, for each value
+    /// it gives, the parts of them it reads widened, their abs and neg, and
+    /// the float unit's operation on those, clamped where the instruction
+    /// says and rounded into a word for a half-float result.
     fn mix(&mut self, inst: &Instruction, name: &str) -> Option<Body> {
-        let written = mix::result(name)?.written();
+        let plan = mix::Plan::of(inst, name).ok()?;
         self.cost.lane_loops += 1;
-        let parts = mix::parts(inst).ok()?;
-        let (destinations, sources) = split(inst);
+        let (destinations, _) = split(inst);
         let first = self.vgpr(destinations.first()?)?;
         let exec = self.exec();
         let mut compute = format!("uint2 exec = {exec};\nuint2 written = {ZERO};\n");
-        let mut values = Vec::new();
+        let mut sources = Vec::new();
         let everies = ["every_a", "every_b", "every_c"];
-        for ((source, part), every) in sources.iter().zip(parts).zip(everies) {
-            let bits = self.lane_source(inst, &mix::whole(source, part), every, &mut compute)?;
-            let single = match part {
-                Part::Single => bits,
-                Part::LowHalf => format!("widened_half({bits})"),
-                Part::HighHalf => format!("widened_half({bits} >> 16u)"),
-            };
-            let (abs, neg) = (source.input.abs, source.input.neg);
-            values.push(format!("float_modified({single}, {abs}, {neg})"));
+        for (source, every) in plan.sources.iter().zip(everies) {
+            sources.push(self.lane_source(inst, source, every, &mut compute)?);
+        }
+        if plan.op.basis == Basis::Exact {
+            // Its half denormals rest on the mode all the same.
+            self.approximate.push(inst.info.name);
         }
         let output = float::Output::of(inst);
-        let fused = float::FUSED;
-        let gather = self.float_gather(inst, mix::NAME, &fused, output, &values[2], 0);
-        let value = written.map_or("value".to_string(), |word| {
-            let rounded = format!("half_rounded(value, {TOWARD_ZERO})");
-            sdwa_place(&rounded, word, &format!("ld({first}u + lane)"))
-        });
-        let lane = format!(
-            "uint a = {};\nuint b = {};\n{gather}if (why == 0u)\n{{\nlane_result[lane] = {value};\nwritten |= lane_mask(lane);\n}}\n",
-            values[0], values[1]
-        );
+        let old = format!("ld({first}u + lane)");
+        let mut lane = String::new();
+        for (word, value) in plan.values.iter().enumerate() {
+            let read = value.reads.iter().zip(&sources);
+            let mut read: Vec<String> = read
+                .map(|((part, input), bits)| {
+                    let single = match part {
+                        Part::Single => bits.to_string(),
+                        Part::LowHalf => format!("widened_half({bits})"),
+                        Part::HighHalf => format!("widened_half({bits} >> 16u)"),
+                    };
+                    format!("float_modified({single}, {}, {})", input.abs, input.neg)
+                })
+                .collect();
+            read.resize(everies.len(), "0u".to_string());
+            let gather =
+                self.float_gather(inst, plan.called, &plan.op, output, &read[2], (0, word));
+            let placed = |old: &str| {
+                value.written.map_or("value".to_string(), |written| {
+                    let rounded = format!("half_rounded(value, {TOWARD_ZERO})");
+                    sdwa_place(&rounded, written, old)
+                })
+            };
+            let run = format!("uint a = {};\nuint b = {};\n{gather}", read[0], read[1]);
+            lane += &match plan.values.len() {
+                1 => format!(
+                    "{run}if (why == 0u)\n{{\nlane_result[lane] = {};\nwritten |= lane_mask(lane);\n}}\n",
+                    placed(&old)
+                ),
+                _ => format!(
+                    "{{\n{run}if (why == 0u)\n{{\nwords = {};\n}}\n}}\n",
+                    placed("words")
+                ),
+            };
+        }
+        if plan.values.len() > 1 {
+            lane = format!("uint words = {old};\n{lane}lane_result[lane] = words;\nwritten |= lane_mask(lane);\n");
+        }
         compute += &each_active_lane(&lane);
         Some(Body {
             compute,
             commit: format!("write_lanes({first}u, written);\n"),
-            refusals: fused.stops(output),
+            refusals: plan.op.stops(output),
         })
     }
 
@@ -2248,7 +2294,8 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
     /// (run as the function `FLOAT_ALIASES` names for it) of `a` and `b`,
     /// declared before it, and `c`, and on the case's second run gives
     /// `value` and `why`, as `output` leaves it, with its refusals
-    /// numbered after the body's first `before`. One call of each float
+    /// numbered after the body's first `before`; they are the lane's value
+    /// number `word`. One call of each float
     /// function in the program, in the float unit: FXC inlines every
     /// call, and run 128's 17 inlined fused multiply-adds took 10 s to
     /// compile. A result that is not established is recorded
@@ -2256,13 +2303,13 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
     fn float_gather(
         &mut self,
         inst: &Instruction,
-        name: &str,
+        name: &'static str,
         float: &float::Op,
         output: float::Output,
         c: &str,
-        before: usize,
+        (before, word): (usize, usize),
     ) -> String {
-        if float.basis != Basis::Exact || output.omod != 0 {
+        if word == 0 && (float.basis != Basis::Exact || output.omod != 0) {
             self.approximate.push(inst.info.name);
         }
         let mut after = String::new();
@@ -2280,7 +2327,7 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
         let called = crate::FLOAT_ALIASES
             .iter()
             .find(|(alias, _)| *alias == name)
-            .map_or(base_name(inst.info.name), |(_, called)| *called);
+            .map_or(name, |(_, called)| *called);
         let number = match self.float_ops.iter().position(|op| *op == called) {
             Some(place) => place + 1,
             None => {
@@ -2288,9 +2335,18 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
                 self.float_ops.len()
             }
         };
-        self.float_pass = Some(number);
+        self.float_pass = Some((number, word + 1));
+        self.float_words = self.float_words.max(word + 1);
+        // A lane's place among the values of each kind ([`crate::float_unit`]).
+        let place = |values: usize| match values {
+            0 => "lane".to_string(),
+            1 => "HELD + lane".to_string(),
+            _ => format!("{values}u * HELD + lane"),
+        };
+        let out = place(word);
+        let [a, b, source_c] = [0, 1, 2].map(|source| place(FLOAT_SOURCES * word + source));
         format!(
-            "uint c = {c};\nuint why = 0u;\nuint value = 0u;\nif (float_given)\n{{\nvalue = float_out[lane];\nwhy = float_why[lane];\n}}\nelse\n{{\nfloat_in[lane] = a;\nfloat_in[HELD + lane] = b;\nfloat_in[2u * HELD + lane] = c;\nfloat_lanes |= lane_mask(lane);\n}}\n{after}{}",
+            "uint c = {c};\nuint why = 0u;\nuint value = 0u;\nif (float_given)\n{{\nvalue = float_out[{out}];\nwhy = float_why[{out}];\n}}\nelse\n{{\nfloat_in[{a}] = a;\nfloat_in[{b}] = b;\nfloat_in[{source_c}] = c;\nfloat_lanes |= lane_mask(lane);\n}}\n{after}{}",
             float_refusal(&float.stops(output), before)
         )
     }

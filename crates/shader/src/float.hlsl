@@ -223,7 +223,9 @@ static const uint FLOAT_ROUND_TIE = 1u << (FLOAT_ROUND_BITS - 1u);
 // at least 26 bits are above it. A result at or below the smallest normal
 // is refused: that covers every value too small for a normal float,
 // whichever way the hardware would round it.
-uint float_round_pack(uint sign, int exponent, uint significand, out uint why)
+// To odd, it is instead the float below, its last bit set when anything is
+// lost: what a second rounding to fewer bits then takes for the value.
+uint float_round_pack_as(uint sign, int exponent, uint significand, bool to_odd, out uint why)
 {
     uint zeros = leading_zeros(significand);
     significand <<= zeros;
@@ -233,7 +235,8 @@ uint float_round_pack(uint sign, int exponent, uint significand, out uint why)
     uint kept = significand >> FLOAT_ROUND_BITS;
     uint rest = significand & (2u * FLOAT_ROUND_TIE - 1u);
     bool odd = (kept & 1u) != 0u;
-    if (rest > FLOAT_ROUND_TIE || (rest == FLOAT_ROUND_TIE && odd)) { kept += 1u; }
+    if (to_odd) { kept |= rest != 0u ? 1u : 0u; }
+    else if (rest > FLOAT_ROUND_TIE || (rest == FLOAT_ROUND_TIE && odd)) { kept += 1u; }
     if (kept == 2u * FLOAT_MIN_NORMAL)
     {
         kept = FLOAT_MIN_NORMAL;
@@ -246,11 +249,17 @@ uint float_round_pack(uint sign, int exponent, uint significand, out uint why)
     return infinite ? sign | FLOAT_INFINITY : denormal ? 0u : packed;
 }
 
+uint float_round_pack(uint sign, int exponent, uint significand, out uint why)
+{
+    return float_round_pack_as(sign, exponent, significand, false, why);
+}
+
 // Bits a significand is moved up by before a sum, to keep what an
 // alignment shifts out.
 static const uint FLOAT_GUARD_BITS = 7u;
 
-uint float_add(uint a, uint b, out uint why)
+// a + b, rounded to nearest or to odd (float_round_pack_as).
+uint float_sum(uint a, uint b, bool to_odd, out uint why)
 {
     why = float_admit(a, b, 0u);
     uint result = 0u;
@@ -294,11 +303,12 @@ uint float_add(uint a, uint b, out uint why)
         // An exact zero difference is +0.
         if (sum != 0u)
         {
-            result = float_round_pack(a & FLOAT_SIGN, exponent, sum, why);
+            result = float_round_pack_as(a & FLOAT_SIGN, exponent, sum, to_odd, why);
         }
     }
     return result;
 }
+uint float_add(uint a, uint b, out uint why) { return float_sum(a, b, false, why); }
 
 // Bits of a 48-bit product below its top 32.
 static const uint PRODUCT_LOW_BITS = 16u;
@@ -340,8 +350,8 @@ uint float_mul(uint a, uint b, out uint why)
 static const uint FMA_PRODUCT_SHIFT = 15u;
 static const uint FMA_ADDEND_SHIFT = 39u;
 
-// a * b + c, rounded once.
-uint float_fma(uint a, uint b, uint c, out uint why)
+// a * b + c, rounded once, to nearest or to odd (float_round_pack_as).
+uint float_fused(uint a, uint b, uint c, bool to_odd, out uint why)
 {
     why = float_admit(a, b, c);
     uint product_sign = (a ^ b) & FLOAT_SIGN;
@@ -410,11 +420,12 @@ uint float_fma(uint a, uint b, uint c, out uint why)
             uint zeros = sum.y == 0u ? 32u : leading_zeros(sum.y);
             uint2 top = shift_left_64(sum, zeros);
             uint sticky = sum.y == 0u ? 0u : (top.x != 0u ? 1u : 0u);
-            result = float_round_pack(sign, exponent + 32 - int(zeros), top.y | sticky, why);
+            result = float_round_pack_as(sign, exponent + 32 - int(zeros), top.y | sticky, to_odd, why);
         }
     }
     return result;
 }
+uint float_fma(uint a, uint b, uint c, out uint why) { return float_fused(a, b, c, false, why); }
 
 // Whether a and b are zeros of different sign.
 bool float_mixed_zeros(uint a, uint b)
@@ -1169,3 +1180,20 @@ uint v_log_f32(uint a, uint b, uint c, out uint why) { return float_log(a, why);
 uint v_sin_f32(uint a, uint b, uint c, out uint why) { return float_turned(a, 0u, why); }
 // The cosine is the sine a quarter further, of either sign.
 uint v_cos_f32(uint a, uint b, uint c, out uint why) { return float_turned(float_magnitude(a), 1u, why); }
+
+// --- The half-float opcodes no single-float one gives, of widened values ----
+//
+// anaconda_wave::half::OPS. half_rounded then rounds what each gives: a sum
+// comes to it rounded to odd, so that it is rounded once.
+
+uint v_add_f16(uint a, uint b, uint c, out uint why) { return float_sum(a, b, true, why); }
+uint v_sub_f16(uint a, uint b, uint c, out uint why) { return float_sum(a, b ^ FLOAT_SIGN, true, why); }
+uint v_fma_f16(uint a, uint b, uint c, out uint why) { return float_fused(a, b, c, true, why); }
+// 64.0: two to its power is past every half float, and to its opposite's.
+static const uint HALF_MOST_POWER = 0x42800000u;
+uint v_exp_f16(uint a, uint b, uint c, out uint why)
+{
+    uint magnitude = float_magnitude(a);
+    bool past = magnitude > HALF_MOST_POWER && magnitude < FLOAT_INFINITY;
+    return float_exp(past ? (a & FLOAT_SIGN) | HALF_MOST_POWER : a, why);
+}

@@ -21,8 +21,9 @@
 //! uses the host's floats, is an independent check of it. Where the
 //! interpreter's own result is not established (a result that rounds or is
 //! a stand-in: `anaconda_wave::float::Basis`; one with an output
-//! modifier: `anaconda_wave::float::Output`; a half-float conversion or
-//! pack; a typed load of 16 bits a result), the shader gives the same
+//! modifier: `anaconda_wave::float::Output`; a conversion, a pack,
+//! arithmetic or a compare of half floats; a typed load of 16 bits a
+//! result), the shader gives the same
 //! result and says so ([`Lowered::approximations`]); reading its outcome
 //! counts `Hatch::ShaderApproximate`.
 //!
@@ -138,7 +139,6 @@ pub const ENTRY: &str = "main";
 /// as `anaconda_wave::input::INTERPOLATED_AS`.
 pub const FLOAT_ALIASES: &[(&str, &str)] = &[
     ("v_fmac_f32", "v_fma_f32"),
-    ("v_fma_mix_f32", "v_fma_f32"),
     ("v_fmaak_f32", "v_fma_f32"),
     ("v_fmamk_f32", "v_fma_f32"),
     ("v_interp_p1_f32", "v_fma_f32"),
@@ -689,7 +689,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         program += &sample::image_text(&images);
     }
     program += &emitter.tables;
-    let (float_state, float_unit) = float_unit(&emitter.float_ops);
+    let (float_state, float_unit) = float_unit(&emitter.float_ops, emitter.float_words);
     program += &float_state;
     program += &shaped.tables;
     program += &shaped.functions;
@@ -1017,48 +1017,74 @@ steps--;
 }
 ";
 
+/// The values the float unit takes for each it gives.
+pub(crate) const FLOAT_SOURCES: usize = 3;
+
 /// The float unit of a program whose float opcodes are `ops`: each is
 /// called once, here, for every case that runs it. A case's first run
 /// gathers each active lane's operands and names its opcode; the unit
 /// gives each of those lanes its value and refusal; the case's second run
-/// reads them (`float_given`) and commits. Its state, which the cases
-/// use, then the unit; both empty for no opcodes.
-fn float_unit(ops: &[&str]) -> (String, String) {
+/// reads them (`float_given`) and commits. A lane asks for up to `words`
+/// values, a packed opcode's case for two: their operands lie after the
+/// first ones', and `float_words` says how many it asks for. Its state,
+/// which the cases use, then the unit; both empty for no opcodes.
+fn float_unit(ops: &[&str], words: usize) -> (String, String) {
     if ops.is_empty() {
         return (String::new(), String::new());
     }
-    let state = "
+    let (held, one) = match words {
+        1 => ("HELD".to_string(), true),
+        _ => (format!("{words} * HELD"), false),
+    };
+    let or = |one_word: &'static str, more: &'static str| if one { one_word } else { more };
+    let state = format!(
+        "
 static uint float_wanted = 0u;
 static bool float_given = false;
 static uint2 float_lanes = uint2(0u, 0u);
-static uint float_in[3 * HELD];
-static uint float_out[HELD];
-static uint float_why[HELD];
-"
-    .to_string();
-    let mut text = String::from(
+static uint float_in[{} * HELD];
+static uint float_out[{held}];
+static uint float_why[{held}];
+{}",
+        FLOAT_SOURCES * words,
+        or("", "static uint float_words = 1u;\n"),
+    );
+    let mut text = format!(
         "
 void float_unit()
-{
+{{
 uint op = float_wanted;
 float_wanted = 0u;
-[loop] for (uint lane = 0u; lane < HELD; lane++)
-{
+{}[loop] for (uint lane = 0u; lane < HELD; lane++)
+{{
 if (lane_bit(float_lanes, lane))
-{
-uint a = float_in[lane];
-uint b = float_in[HELD + lane];
-uint c = float_in[2u * HELD + lane];
+{{
+{}uint a = float_in[{}lane];
+uint b = float_in[{}HELD + lane];
+uint c = float_in[{}2u * HELD + lane];
 uint why = 0u;
 uint value = 0u;
 [forcecase] switch (op)
-{
+{{
 ",
+        or(
+            "",
+            "[loop] for (uint word = 0u; word < float_words; word++)\n{\n"
+        ),
+        or("", "uint first = 3u * HELD * word;\n"),
+        or("", "first + "),
+        or("", "first + "),
+        or("", "first + "),
     );
     for (number, op) in (1..).zip(ops) {
         let _ = writeln!(text, "case {number}u:\nvalue = {op}(a, b, c, why);\nbreak;");
     }
-    text += "default:\nbreak;\n}\nfloat_out[lane] = value;\nfloat_why[lane] = why;\n}\n}\nfloat_lanes = uint2(0u, 0u);\nfloat_given = true;\n}\n";
+    let place = or("lane", "HELD * word + lane");
+    text += &format!(
+        "default:\nbreak;\n}}\nfloat_out[{place}] = value;\nfloat_why[{place}] = why;\n}}\n}}\n"
+    );
+    text += or("", "}\nfloat_words = 1u;\n");
+    text += "float_lanes = uint2(0u, 0u);\nfloat_given = true;\n}\n";
     (state, text)
 }
 
@@ -1313,7 +1339,8 @@ impl Lowered {
     /// logarithm, sine or cosine, which runs as a stand-in for the console's,
     /// a float made a byte of a dword, whose rounding and range are assumed
     /// (`anaconda_wave::float::Basis`), one with an output modifier
-    /// (`anaconda_wave::float::Output`), a half-float conversion or pack
+    /// (`anaconda_wave::float::Output`), a conversion, a pack, arithmetic or
+    /// a compare of half floats
     /// (`anaconda_wave::vector::rests_on_half_mode`), a typed load of 16
     /// bits a result (`anaconda_wave::memory::Typed::narrowed`), an image
     /// access, a read of the program's own address, which is made up
@@ -1685,6 +1712,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn half_float_opcodes_share_one_call_and_each_is_counted_approximate_once() {
+        /// `v_add_f16_e32 v1, v0, v2`, `v_min_f16_e32 v1, v0, v2` and
+        /// `v_cmp_lt_f16_e32 vcc, v0, v2`.
+        const ADD: u32 = 0x6402_0500;
+        const MIN: u32 = 0x7402_0500;
+        const CMP_LT: u32 = 0x7d92_0500;
+        /// `v_pk_add_f16 v1, v0, v2`.
+        const PACKED_ADD: [u32; 2] = [0xcc0f_4001, 0x1802_0500];
+        let called = |hlsl: &str| hlsl.matches("value = v_add_f16(a, b, c, why);").count();
+        // One value a lane: the unit has no second one.
+        let one = lower(&[ADD, MIN, CMP_LT, ENDPGM], STEP_LIMIT);
+        assert_eq!(called(&one.hlsl()), 1);
+        assert!(!one.hlsl().contains("float_words"));
+        // The minimum and the compare are exact, but for half denormals.
+        assert_eq!(
+            one.approximations(),
+            ["v_add_f16_e32", "v_min_f16_e32", "v_cmp_lt_f16_e32"]
+        );
+        let two = lower(&[ADD, PACKED_ADD[0], PACKED_ADD[1], ENDPGM], STEP_LIMIT);
+        assert_eq!(called(&two.hlsl()), 1);
+        assert!(two.hlsl().contains("word < float_words;"));
+        assert_eq!(two.hlsl().matches("float_words = 2u;").count(), 1);
+        // The start, and after each run of the unit.
+        assert_eq!(two.hlsl().matches("float_words = 1u;").count(), 2);
+        assert_eq!(two.approximations(), ["v_add_f16_e32", "v_pk_add_f16"]);
+    }
+
+    #[test]
     fn a_float_instruction_is_lowered_to_its_function_modifiers_and_refusals() {
         /// `v_fma_f32 v1, v0, v2, -|v3| ` and `v_add_f32_e64 v1, v0, v2
         /// clamp`.
@@ -1912,9 +1967,9 @@ pub(crate) mod tests {
 
         // An instruction refused whatever the wave holds still stops first
         // for a lane that was not launched, as the interpreter does.
-        /// `v_sin_f16_e32 v0, v1`.
-        const HALF_SINE: u32 = 0x7e00_c101;
-        let lane = lower_lane(&[HALF_SINE, ENDPGM], STEP_LIMIT);
+        /// `v_frexp_mant_f16_e32 v0, v1`.
+        const REFUSED: u32 = 0x7e00_b301;
+        let lane = lower_lane(&[REFUSED, ENDPGM], STEP_LIMIT);
         let reasons = lane.stops().iter().map(|stop| match stop {
             Stop::Program(Error::Refused { refusal, .. }) => *refusal,
             other => panic!("{other}"),
@@ -1933,18 +1988,18 @@ pub(crate) mod tests {
 
     #[test]
     fn stops_are_counted_by_the_instruction_or_fault_that_makes_them() {
-        /// `v_sin_f16_e32 v0, v1`, which the interpreter refuses.
-        const HALF_SINE: u32 = 0x7e00_c101;
+        /// `v_frexp_mant_f16_e32 v0, v1`, which the interpreter refuses.
+        const REFUSED: u32 = 0x7e00_b301;
         /// No encoding has these high bits.
         const NO_ENCODING: u32 = 0xec44_60cd;
-        // Branches lead to each fault: two half-float sines, a word that does
+        // Branches lead to each fault: two mantissas of a half float, a word that does
         // not decode and a branch outside.
         let program = [
             0xbf85_0002, // s_cbranch_scc1 2
-            HALF_SINE,
+            REFUSED,
             ENDPGM,
             0xbf85_0001, // s_cbranch_scc1 1
-            HALF_SINE,
+            REFUSED,
             0xbf85_0001, // s_cbranch_scc1 1
             NO_ENCODING,
             BRANCH_5,
@@ -1958,7 +2013,11 @@ pub(crate) mod tests {
         let no_encoding = "(undecoded word: high bits 0x3b)";
         counted(
             &program,
-            &[(BRANCH_OUTSIDE, 1), (no_encoding, 1), ("v_sin_f16_e32", 2)],
+            &[
+                (BRANCH_OUTSIDE, 1),
+                (no_encoding, 1),
+                ("v_frexp_mant_f16_e32", 2),
+            ],
         );
         // An opcode its encoding does not have: what does not decode of a
         // word is named.

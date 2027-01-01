@@ -23,9 +23,9 @@
 //! one of these is counted as `Hatch::ShaderApproximate`.
 //!
 //! A constant is read as its source is (the next generation's guide's
-//! `Src[31:0] as FP32`, and Mesa, CREDITS.md): a single float's 32 bits, an inline constant as a
-//! half float in the low word, or the word of a literal, which so holds two
-//! half floats.
+//! `Src[31:0] as FP32`, and Mesa, CREDITS.md): a single float's 32 bits, an
+//! inline constant as a half float in the low word, or the word of a
+//! literal, which so holds two half floats.
 //!
 //! Refused by name: an `op_sel` bit on a single-float source, which LLVM
 //! never sets, and the high word of an inline constant
@@ -35,11 +35,15 @@ use crate::access::{has_high_word, vgpr};
 use crate::float;
 use crate::sdwa::{Field, SubDword};
 use crate::vector::{half_rounded, split, widened};
-use crate::{lane_set, Half, Refusal, Wave64, HALF_LANES, HALVES};
+use crate::{half, lane_set, Half, Refusal, Wave64, HALF_LANES, HALVES};
 use anaconda_rdna::{Consts, InputMods, Instruction, Modifiers, Operand};
 
 /// The opcode that gives a single float.
-pub const NAME: &str = "v_fma_mix_f32";
+const NAME: &str = "v_fma_mix_f32";
+
+/// The opcode of single floats these run as, the lowering's name of
+/// [`float::FUSED`].
+const FUSED_AS: &str = "v_fma_f32";
 
 /// Sources of the opcodes.
 const SOURCES: usize = 3;
@@ -130,38 +134,78 @@ pub fn read(part: Part, bits: u32, input: InputMods) -> u32 {
     float::modified(single, input)
 }
 
-impl Wave64 {
-    /// A fused multiply-add of mixed precision: each half computes its lanes
-    /// from the state before the instruction, then the destination is
-    /// written.
-    pub(crate) fn mix(&mut self, inst: &Instruction, name: &str) -> Result<(), Refusal> {
-        let written = result(name).ok_or(Refusal::Opcode)?.written();
+/// What an instruction computes of half floats, or to them, with single
+/// floats: the fused multiply-adds here, and the arithmetic of
+/// [`half`](crate::half).
+pub struct Plan {
+    /// The operation on single floats, and its name in the lowering.
+    pub called: &'static str,
+    /// The operation itself.
+    pub op: float::Op,
+    /// Its sources, each [`whole`].
+    pub sources: Vec<Operand>,
+    /// What it gives a lane, in the order written.
+    pub values: Vec<Value>,
+}
+
+/// One result of a [`Plan`].
+pub struct Value {
+    /// What it reads of each source, with that part's abs and neg.
+    pub reads: Vec<(Part, InputMods)>,
+    /// What it writes of the destination, a half float; `None` for a single
+    /// float, which fills it.
+    pub written: Option<SubDword>,
+}
+
+impl Plan {
+    /// That of `inst`, named `name`.
+    pub fn of(inst: &Instruction, name: &str) -> Result<Plan, Refusal> {
+        let Some(part) = result(name) else {
+            return half::plan(inst, name);
+        };
+        let (_, sources) = split(inst);
         let parts = parts(inst)?;
+        let read = sources.iter().zip(parts);
+        Ok(Plan {
+            called: FUSED_AS,
+            op: float::FUSED,
+            sources: read.clone().map(|(s, part)| whole(s, part)).collect(),
+            values: vec![Value {
+                reads: read.map(|(s, part)| (part, s.input)).collect(),
+                written: part.written(),
+            }],
+        })
+    }
+}
+
+impl Wave64 {
+    /// Runs the [`Plan`] of `inst`: each half computes its lanes from the
+    /// state before the instruction, then the destination is written.
+    pub(crate) fn mix(&mut self, inst: &Instruction, name: &str) -> Result<(), Refusal> {
+        let plan = Plan::of(inst, name)?;
         let output = float::Output::of(inst);
-        let (destinations, sources) = split(inst);
+        let (destinations, _) = split(inst);
         let dst = vgpr(destinations.first().ok_or(Refusal::Operand)?)?;
-        // The sources' bits as they are: the parts are read first.
-        let raw = sources.iter().zip(parts).map(|(s, part)| whole(s, part));
-        let raw: Vec<Operand> = raw.collect();
-        for source in &raw {
+        for source in &plan.sources {
             self.lane_value(inst, source, Half::Low, 0)?;
         }
-        let op = float::FUSED;
         let mut results = [[None; HALF_LANES]; HALVES];
         for half in Half::BOTH {
             let exec = half.bits(self.exec);
             for lane in (0..HALF_LANES).filter(|l| lane_set(exec, *l)) {
-                let mut values = [0; SOURCES];
-                for (place, value) in values.iter_mut().enumerate() {
-                    let bits = self.lane_value(inst, &raw[place], half, lane)?;
-                    *value = read(parts[place], bits, sources[place].input);
+                let mut written = self.vgpr_in(half, dst, lane);
+                for value in &plan.values {
+                    let mut values = [0; SOURCES];
+                    for (place, (part, input)) in value.reads.iter().enumerate() {
+                        let bits = self.lane_value(inst, &plan.sources[place], half, lane)?;
+                        values[place] = read(*part, bits, *input);
+                    }
+                    let single = output.apply((plan.op.run)(values)?)?;
+                    written = value.written.map_or(single, |word| {
+                        word.place(half_rounded(single, self.half_toward_zero), written)
+                    });
                 }
-                let value = output.apply((op.run)(values)?)?;
-                let value = written.map_or(value, |word| {
-                    let rounded = half_rounded(value, self.half_toward_zero);
-                    word.place(rounded, self.vgpr_in(half, dst, lane))
-                });
-                results[half.index()][lane] = Some(value);
+                results[half.index()][lane] = Some(written);
             }
         }
         for half in Half::BOTH {

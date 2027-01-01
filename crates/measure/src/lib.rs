@@ -78,8 +78,9 @@ pub enum Hatch {
     /// it. There are six kinds. A result that rounds assumes the console
     /// rounds to nearest even; that count goes when the program resource
     /// register, which holds the float mode, reaches the launch. A
-    /// conversion to or from a half float assumes that the console keeps
-    /// half denormals and a NaN's payload; that count goes when that
+    /// half float converted, packed, summed, compared and the like assumes
+    /// that the console keeps half denormals, and a converted one that it
+    /// keeps a NaN's payload; that count goes when that
     /// register does and a captured run shows the console's half NaNs. A
     /// result with an output modifier assumes that single denormals are
     /// flushed and the IEEE bit is clear, without which the console ignores

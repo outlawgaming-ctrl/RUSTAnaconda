@@ -404,19 +404,19 @@ fn a_compute_entry_without_lds_or_barrier_is_what_it_was() {
 }
 
 /// [`a_compute_entry_without_lds_or_barrier_is_what_it_was`]'s digest,
-/// moved only by the prelude's 24-bit multiply (step 37) and by the
-/// group's number taken from its place in the dispatch (step 82), which
-/// changes those lines of the launch alone; step 61's launch test is the
-/// draw entries' alone. A default entry is given three regions, as before
-/// step 46; only a wide one ([`lower_compute_wide`]) is given more. Then
-/// moved by the launch block's offsets after its images (step 87), by step
-/// 85's half floats (the prelude's helpers and the half rounding's dword,
-/// which moves each state offset after it), by the sine and the cosine in
-/// the prelude and their constants (step 92), by the prelude's small
-/// opcodes of step 95, by its output modifier and that one's constant
-/// (step 97) and by its opcodes of step 101, the texts diffed to differ in
-/// those lines alone.
-const PINNED_ENTRIES: u64 = 18_133_474_950_130_183_967;
+/// moved only by the prelude's 24-bit multiply (step 37) and by the group's
+/// number taken from its place in the dispatch (step 82), which changes
+/// those lines of the launch alone; step 61's launch test is the draw
+/// entries' alone. A default entry is given three regions, as before step
+/// 46; only a wide one ([`lower_compute_wide`]) is given more. Then moved
+/// by the launch block's offsets after its images (step 87), by step 85's
+/// half floats (the prelude's helpers and the half rounding's dword, which
+/// moves each state offset after it), by the sine and the cosine in the
+/// prelude and their constants (step 92), by the prelude's small opcodes of
+/// step 95, by its output modifier and that one's constant (step 97) and by
+/// its opcodes of steps 101 and 113, the texts diffed to differ in those
+/// lines alone.
+const PINNED_ENTRIES: u64 = 17_778_169_892_452_176_607;
 
 #[test]
 fn a_group_entry_launches_each_wave_and_runs_them_from_barrier_to_barrier() {
@@ -906,18 +906,18 @@ fn a_draw_entry_and_a_mesh_entry_are_what_they_were_before_wide_entries() {
 
 #[test]
 fn a_wide_entry_is_what_it_was_before_wide_mesh_waves() {
-    // A store, an atomic and a load: a whole wide entry, prelude and
-    // memory declarations included, pinned before step 86 so that no
-    // compiled wide entry is compiled again for it. Moved only by step 87:
-    // the launch block's offsets after its images and the zeroed array of
-    // the load, and by steps 85, 92, 95, 97 and 101 as [`PINNED_ENTRIES`],
-    // the texts diffed to differ in those lines alone.
+    // A store, an atomic and a load: a whole wide entry, prelude and memory
+    // declarations included, pinned before step 86 so that no compiled wide
+    // entry is compiled again for it. Moved only by step 87: the launch
+    // block's offsets after its images and the zeroed array of the load,
+    // and by steps 85, 92, 95, 97, 101 and 113 as [`PINNED_ENTRIES`], the
+    // texts diffed to differ in those lines alone.
     let words = program(&[&STORE_X2[..], &ADD_GLC, &SCALAR_X2].concat());
     let wide = lower_compute_wide(&words, STEP_LIMIT);
     let entry = wide.compute_waves(GROUP_THREADS).unwrap();
     assert_eq!(
         crate::tests::digest(&entry),
-        2_125_338_724_912_298_394,
+        924_035_046_403_746_163,
         "{entry}"
     );
 }
@@ -926,9 +926,9 @@ fn a_wide_entry_is_what_it_was_before_wide_mesh_waves() {
 /// digest, computed on the text before step 46: no draw or mesh entry
 /// changed with the wide compute entries. Moved only by the draw entry's
 /// launch test of step 61 (`RUN_UNLESS_LIMITED` in place of `run();`),
-/// and as [`PINNED_ENTRIES`] by steps 87, 85, 92, 95, 97 and 101, the text
+/// and as [`PINNED_ENTRIES`] by steps 87, 85, 92, 95, 97, 101 and 113, the text
 /// diffed each time to differ in that alone.
-const PINNED_DRAW_ENTRIES: u64 = 4_197_023_593_441_991_415;
+const PINNED_DRAW_ENTRIES: u64 = 7_965_651_116_058_312_295;
 
 #[test]
 fn a_wide_entry_reports_its_last_missed_address_after_the_stop_slots_and_no_other_entry_does() {

@@ -83,7 +83,9 @@ impl Source {
             (None, Value::InlineInt(n)) if wide => Source::Constant(i64::from(*n) as u64),
             (None, Value::InlineInt(n)) => Source::Constant(i64::from(*n) as u64 & LOW_DWORD),
             (None, Value::InlineFloat(c)) if wide => Source::Constant(c.double_bits()),
-            (None, Value::InlineFloat(c)) if op.consts.literal == LiteralClass::F16 => {
+            (None, Value::InlineFloat(c))
+                if matches!(op.consts.literal, LiteralClass::F16 | LiteralClass::V2F16) =>
+            {
                 Source::Constant(c.half_bits().into())
             }
             (None, Value::InlineFloat(c)) => Source::Constant(u64::from(c.single_bits())),

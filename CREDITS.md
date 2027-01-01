@@ -640,6 +640,14 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
 - Use, for `V_SIN_F32` and `V_COS_F32` (`crates/wave/src/float/turn.rs`;
   docs/shader-draw-form.md §12.4 step 92): their opcode entries, which give
   the unit of the input and the results of five values each.
+- Use, for half-float arithmetic (`crates/wave/src/half.rs`;
+  docs/shader-draw-form.md §12.4 step 113): the opcode entries of the `_F16`
+  opcodes it names and of the packed ones (sums, products and the fused
+  multiply-add are rounded once, by the round mode; the reciprocal, the root
+  and the power of two are within 0.51 units in the last place; the sine and
+  the cosine take turns), and the VOP3P fields (op_sel and neg_lo are the low
+  result's, op_sel_hi and neg_hi the high one's). The packed entries give no
+  precision: they are taken to round as the others.
 - Use, for the output modifier (`float::Output` of `crates/wave`;
   docs/shader-draw-form.md §12.4 step 97): section 6.2 (the three factors; a
   result of -0 is made +0; ignored where the mode keeps denormals in results,
@@ -717,6 +725,18 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   and those of `V_CVT_F16_F32`, `V_CVT_F32_F16` and `V_CVT_PKRTZ_F16_F32`
   (the first follows the round mode, the last does not, and the first two
   give and take half denormals).
+
+## Published methods
+
+- Rounding to odd: S. Boldo and G. Melquiond, "Emulation of a FMA and
+  correctly rounded sums: proved algorithms using rounding to odd", IEEE
+  Transactions on Computers 57(4), 2008. Use, for docs/shader-draw-form.md
+  §12.4 step 113: a value rounded to odd with at least two bits more than a
+  second rounding keeps is rounded by that one as the value itself would be.
+- The error of a sum: D. E. Knuth, "The Art of Computer Programming", volume
+  2, section 4.2.2. Use, for the same step: what rounding to nearest took
+  from a sum, found with four more sums. Both are used as methods; no text or
+  code of them is copied.
 
 ## AMD "RDNA3" and "RDNA4" Instruction Set Architecture reference guides (reference only)
 

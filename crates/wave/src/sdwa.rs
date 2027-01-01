@@ -19,10 +19,12 @@
 //! do the conversions between half and single floats, which pack and unpack
 //! the two words of a dword by it; the one to a half float writes a word,
 //! never the whole dword. An integer compare's sources are fields as well;
-//! it has no destination select, as it writes a whole lane mask. Every
-//! other float opcode, a float compare and every other kind with SDWA stay
-//! refused, as do a reserved select, an SDWA clamp or output modifier, and
-//! a source abs or neg, also on an opcode that takes neither.
+//! it has no destination select, as it writes a whole lane mask. So are a
+//! half-float compare's, each a word; the arithmetic of half floats takes
+//! its words here too, by its own plan, with abs and neg ([`half`]). Every
+//! other float opcode, a single-float compare and every other kind with SDWA
+//! stay refused, as do a reserved select, an SDWA clamp or output modifier,
+//! and a source abs or neg, also on an opcode that takes neither.
 //!
 //! Two parts of the conversions' SDWA rest on the ISA guide's field
 //! definitions, which are the same for every opcode, and not on a check
@@ -35,9 +37,9 @@
 
 use crate::access::{has_high_word, DWORD_BITS};
 use crate::vector::{split, Lanewise, PACK_WORDS};
-use crate::{base_name, Refusal};
+use crate::{base_name, half, Refusal};
 use anaconda_rdna::table::Field as Operands;
-use anaconda_rdna::{Instruction, Modifiers, Value};
+use anaconda_rdna::{Instruction, Modifiers, Sdwa, Value};
 
 /// The select of a whole dword.
 const DWORD_SELECT: u8 = 6;
@@ -223,12 +225,43 @@ impl SubDword {
             Lanewise::Value(_) | Lanewise::ToHalf | Lanewise::OfHalf => true,
             // A mask's destination in place of the fields of one, and none
             // for a `v_cmpx`.
-            Lanewise::Compare(_) => sdwa.sdst.is_none() || inst.operand(Operands::Vcc).is_some(),
+            Lanewise::Compare(_) | Lanewise::HalfCompare(_) => {
+                sdwa.sdst.is_none() || inst.operand(Operands::Vcc).is_some()
+            }
             Lanewise::Float(_) => name == INTEGER_RESULT || INTEGER_SOURCE_FLOATS.contains(&name),
             _ => false,
         };
         if !takes_fields {
             return Err(Refusal::Modifier("sdwa"));
+        }
+        if sdwa.source_mods {
+            return Err(Refusal::Modifier("source abs, neg or sext"));
+        }
+        let written = SubDword::written(&sdwa, half_result)?;
+        let (_, sources) = split(inst);
+        let field = |place: usize, select: u8| match (op, sources.get(place)) {
+            (Lanewise::HalfCompare(_), Some(source)) => half::selected(source, select),
+            (Lanewise::OfHalf, Some(source)) => half::read_word(source, Field::of(select)?),
+            _ => Field::of(select),
+        };
+        let source = field(0, sdwa.src0_sel)?;
+        if name == INTEGER_RESULT && !source.whole() {
+            return Err(Refusal::Modifier("sdwa part of a single float"));
+        }
+        let sext = |place: usize| sources.get(place).is_some_and(|o| o.input.sext);
+        Ok(Some(SubDword {
+            sources: [(source, sext(0)), (field(1, sdwa.src1_sel)?, sext(1))],
+            ..written
+        }))
+    }
+
+    /// What `sdwa` writes of its destination, of sources read whole, with no
+    /// modifier set that its opcode does not take. A
+    /// half-float result's field is a word: what its dword then gets is not
+    /// established.
+    pub(crate) fn written(sdwa: &Sdwa, half_result: bool) -> Result<SubDword, Refusal> {
+        if sdwa.stray_mods {
+            return Err(Refusal::Modifier("source abs, neg or sext"));
         }
         if sdwa.clamp {
             return Err(Refusal::Modifier("clamp"));
@@ -236,30 +269,21 @@ impl SubDword {
         if sdwa.omod != 0 {
             return Err(Refusal::Modifier("omod"));
         }
-        if sdwa.source_mods {
-            return Err(Refusal::Modifier("source abs, neg or sext"));
-        }
         let destination = Field::of(sdwa.dst_sel)?;
         if half_result && destination.width != u16::BITS {
             return Err(Refusal::Modifier("sdwa dst_sel not a word of a half float"));
         }
-        let source = Field::of(sdwa.src0_sel)?;
-        if name == INTEGER_RESULT && !source.whole() {
-            return Err(Refusal::Modifier("sdwa part of a single float"));
-        }
-        let (_, sources) = split(inst);
-        let sext = |place: usize| sources.get(place).is_some_and(|o| o.input.sext);
         let unused = match sdwa.dst_unused {
             0 => Unused::Pad,
             1 => Unused::SignExtend,
             2 => Unused::Preserve,
             _ => return Err(Refusal::Modifier("sdwa dst_unused")),
         };
-        Ok(Some(SubDword {
-            sources: [(source, sext(0)), (Field::of(sdwa.src1_sel)?, sext(1))],
+        Ok(SubDword {
+            sources: [(Field::DWORD, false); 2],
             destination,
             unused,
-        }))
+        })
     }
 
     /// Source `place`'s value as the opcode reads it.

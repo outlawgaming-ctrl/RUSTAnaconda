@@ -59,8 +59,10 @@
 //! cosine, with the abs, neg, clamp and output modifiers of VOP3, for the
 //! values whose result does not depend on the console's float mode (but for
 //! the output modifier, [`float::Output`]): a NaN, a denormal and a few more
-//! cases are refused by value. The other float opcodes (`v_fmac_legacy_f32`,
-//! half and double float arithmetic), the other 16- and 64-bit vector
+//! cases are refused by value. Of half floats, one or two in a dword, it runs
+//! the arithmetic and the compares a shader of the title holds ([`half`]).
+//! The other float opcodes (`v_fmac_legacy_f32`, the other half-float ones
+//! and those of double floats), the other 16- and 64-bit vector
 //! operations, memory other than a scalar buffer load, the lane loads
 //! `buffer_load_dword` to `x4` and the typed `buffer_load_format_*` and
 //! `tbuffer_load_format_*`, and the global loads `global_load_dword` to `x4`
@@ -95,6 +97,7 @@ pub mod export;
 pub mod fetch;
 pub mod float;
 pub mod group;
+pub mod half;
 pub mod image;
 pub mod input;
 pub mod jump;

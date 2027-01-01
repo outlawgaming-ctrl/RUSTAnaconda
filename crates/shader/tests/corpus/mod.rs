@@ -32,6 +32,79 @@ const ENDPGM: u32 = 0xbf81_0000;
 /// More steps than any program here takes, but the one that never ends.
 pub const STEP_LIMIT: u32 = 100;
 
+/// Half-float arithmetic of the wave's own values, cleared of NaNs and
+/// infinities first: packed opcodes, whose two values share the float unit
+/// with the one of those between them, words by op_sel and SDWA, and a sum
+/// into its own source.
+const HALF_SUMS: [u32; 23] = [
+    0x3600_00ff, // v_and_b32_e32 v0, 0xbfffbfff, v0
+    0xbfff_bfff,
+    0x3604_04ff, // v_and_b32_e32 v2, 0xbfffbfff, v2
+    0xbfff_bfff,
+    0x3606_06ff, // v_and_b32_e32 v3, 0xbfffbfff, v3
+    0xbfff_bfff,
+    0xcc0f_4904, // v_pk_add_f16 v4, v0, v2 op_sel:[1,0] op_sel_hi:[0,1]
+    0x5002_0500, // neg_lo:[0,1] neg_hi:[1,0]
+    0xcc0e_4005, // v_pk_fma_f16 v5, v0, v2, v3
+    0x1c0e_0500,
+    0x7e0e_1700, // v_cvt_f32_f16_e32 v7, v0
+    0x060e_0f07, // v_add_f32_e32 v7, v7, v7
+    0xcc10_4006, // v_pk_mul_f16 v6, v4, v2
+    0x1802_0504,
+    0xd74b_6c08, // v_fma_f16 v8, v0, -v2, |v3| op_sel:[1,0,1,1]
+    0x440e_0500,
+    0x6c06_0500, // v_fmac_f16_e32 v3, v0, v2
+    0x7e02_b100, // v_exp_f16_e32 v1, v0
+    0x7d92_0500, // v_cmp_lt_f16_e32 vcc, v0, v2
+    0x660a_06f9, // v_sub_f16_sdwa v5, v0, v3 dst_sel:WORD_0
+    0x0505_1400, // dst_unused:UNUSED_PRESERVE src0_sel:WORD_1 src1_sel:WORD_1
+    0x660a_0705, // v_sub_f16_e32 v5, v5, v3
+    ENDPGM,
+];
+
+/// Half-float sums that only one rounding of the sum itself gives: a product
+/// beside the middle of two half floats, and 2048 less the least denormal,
+/// which a single float takes for the middle and for 2048; and 1 plus a
+/// little over half its last place, cut to the half by a single float.
+const HALF_ROUNDS: [u32; 21] = [
+    0x7e00_02ff, // v_mov_b32_e32 v0, 0x68001001
+    0x6800_1001,
+    0x7e04_02ff, // v_mov_b32_e32 v2, 0x3c003bfe
+    0x3c00_3bfe,
+    0x7e06_02ff, // v_mov_b32_e32 v3, 0x80013c01
+    0x8001_3c01,
+    0xcc0e_4001, // v_pk_fma_f16 v1, v0, v2, v3
+    0x1c0e_0500,
+    0xcc0f_5804, // v_pk_add_f16 v4, v0, v3 op_sel:[1,1]
+    0x1802_0700,
+    0xd74b_0006, // v_fma_f16 v6, v0, v2, v3
+    0x040e_0500,
+    0x660a_06f9, // v_sub_f16_sdwa v5, v0, v3 dst_sel:WORD_0
+    0x0505_1400, // dst_unused:UNUSED_PRESERVE src0_sel:WORD_1 src1_sel:WORD_1
+    0x7e00_02ff, // v_mov_b32_e32 v0, 0x2784
+    0x0000_2784,
+    0x7e04_02ff, // v_mov_b32_e32 v2, 0x2442
+    0x0000_2442,
+    0xd74b_0007, // v_fma_f16 v7, v0, v2, 1.0
+    0x03ca_0500,
+    ENDPGM,
+];
+
+/// `program` with its half-float results rounded toward zero.
+const fn toward_zero<const N: usize, const WITH_MODE: usize>(
+    program: &[u32; N],
+) -> [u32; WITH_MODE] {
+    let mut words = [0; WITH_MODE];
+    words[0] = 0xba80_0881; // s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2), 3
+    words[1] = 0x0000_0003;
+    let mut at = 0;
+    while at < N {
+        words[at + 2] = program[at];
+        at += 1;
+    }
+    words
+}
+
 /// `s_getpc_b64 s[0:1]`: the address of the dword after it.
 const READ_OWN: u32 = 0xbe80_1f00;
 /// The first dword of `s_load_dword s6, s[0:1]`, its offset in the second.
@@ -555,11 +628,11 @@ pub const FLOWS: &[&[u32]] = &[
         ENDPGM,
     ],
     // s_mov_b64 exec, -1, then a lane instruction: v_mov_b32 v1, 7, and
-    // one the interpreter refuses whatever a wave holds (v_sin_f16 v0,
+    // one the interpreter refuses whatever a wave holds (v_frexp_mant_f16 v0,
     // v1). A wave launched with one lane stops at either for the lanes
     // that were not launched.
     &[0xbefe_04c1, 0x7e02_0287, ENDPGM],
-    &[0xbefe_04c1, 0x7e00_c101, ENDPGM],
+    &[0xbefe_04c1, 0x7e00_b301, ENDPGM],
     // A target exported twice, and a position after the done one: exp
     // param0 v4, v5, v6, v7 twice; exp pos0 v1, v2, v3, v0 done then exp
     // pos1 v0, v0, v0, v0 done.
@@ -1437,6 +1510,10 @@ pub const FLOWS: &[&[u32]] = &[
         0x0501_1506, // dst_unused:UNUSED_PRESERVE src0_sel:BYTE_1 src1_sel:WORD_1
         ENDPGM,
     ],
+    &HALF_SUMS,
+    &toward_zero::<23, 25>(&HALF_SUMS),
+    &HALF_ROUNDS,
+    &toward_zero::<21, 23>(&HALF_ROUNDS),
     OWN_DATA,
     OWN_DATA_STORED,
     // One dword of it at each of its edges: the last, past it, the program's
@@ -1446,6 +1523,38 @@ pub const FLOWS: &[&[u32]] = &[
     &[READ_OWN, LOAD_OWN, 0xfa00_0008, ENDPGM, 0x1111_1111],
     &[READ_OWN, LOAD_OWN, 0xfa00_000d, ENDPGM, 0x1111_1111],
     &[READ_OWN, LOAD_OWN, 0xfa00_000c, ENDPGM],
+    // A dword of the worlds' memory and one of its own.
+    &[
+        READ_OWN,
+        0xbe84_03ff, // s_mov_b32 s4, 0xffffff00
+        0xffff_ff00,
+        0xbe85_0381, // s_mov_b32 s5, 1
+        0xf400_01c2, // s_load_dword s7, s[4:5], 0x0
+        0xfa00_0000,
+        LOAD_OWN,
+        0xfa00_0020,
+        ENDPGM,
+        0x1111_1111,
+    ],
+    // An address whose low half alone is its data's: s_add_u32 s1, s1, 1.
+    &[
+        READ_OWN,
+        0x8001_8101,
+        LOAD_OWN,
+        0xfa00_0010,
+        ENDPGM,
+        0x1111_1111,
+    ],
+    // A lane's address a byte past it: v_mov_b32 v2, 1, then
+    // global_load_dword v3, v2, s[0:1] offset:0x10.
+    &[
+        READ_OWN,
+        0x7e04_0281,
+        0xdc30_8010,
+        0x0300_0002,
+        ENDPGM,
+        0x1111_1111,
+    ],
     // A store to it, which is refused.
     &[
         READ_OWN,

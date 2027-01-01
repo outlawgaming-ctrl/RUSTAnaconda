@@ -102,7 +102,7 @@ pub const INFINITY: u32 = 0x7f80_0000;
 /// The smallest normal's magnitude.
 const MIN_NORMAL: u32 = 0x0080_0000;
 /// 1.0 and 2.0.
-const ONE: u32 = 0x3f80_0000;
+pub(crate) const ONE: u32 = 0x3f80_0000;
 const TWO: u32 = 0x4000_0000;
 /// 2^31 and 2^32, the first floats past the 32-bit integers.
 const I32_END: f32 = 2_147_483_648.0;

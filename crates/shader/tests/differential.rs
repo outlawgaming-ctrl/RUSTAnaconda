@@ -19,6 +19,7 @@ use anaconda_wave::access::EXEC_UPPER;
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::fetch::FETCH_RANGE;
 use anaconda_wave::float;
+use anaconda_wave::half;
 use anaconda_wave::image::Image;
 use anaconda_wave::launch::{packing_difference, CROSSES_UNLAUNCHED, LANE_NOT_LAUNCHED};
 use anaconda_wave::memory::{Memory, DWORD_BYTES, NOT_GIVEN, SCALAR_PAST_BOUND};
@@ -98,6 +99,11 @@ fn the_corpus_is_the_interpreters_tests_and_every_program_lowers() {
             .find(|(alias, _)| alias == name)
             .map_or(*name, |(_, called)| *called);
         assert!(named.contains(&format!(" {called}(")), "{name}: no program");
+    }
+    // Half floats run as these where no single-float opcode gives them.
+    for (name, _) in half::OPS {
+        assert!(named.contains(&format!(" {name}(")), "{name}: no program");
+        assert!(defines(name), "{name}: no helper defines it");
     }
     // A float compare is one function, called with its condition's number.
     for (relations, name) in float::COMPARES.iter().enumerate() {
@@ -343,7 +349,7 @@ fn the_many_case_programs_end_or_stop_at_their_refusal_with_tables_by_the_additi
     // take as given: each wave runs every addition, then ends or stops at
     // the refusal, and the shape tables grow with each addition.
     use anaconda_shader::{lower_compute_shared, shape_table_entries};
-    use corpus::compute::{interpreted_within, many_instances, REFUSED_SINE};
+    use corpus::compute::{interpreted_within, many_instances, REFUSED_OPCODE};
     /// Float additions.
     const COUNT: u32 = 40;
     /// More steps than the programs take.
@@ -355,7 +361,7 @@ fn the_many_case_programs_end_or_stop_at_their_refusal_with_tables_by_the_additi
         assert_eq!(*end, Ok(u64::from(instructions + 1)));
         assert_ne!(ran.vgpr(1, 0), 0, "a float sum");
     }
-    let stopping = many_instances(COUNT, Some(REFUSED_SINE));
+    let stopping = many_instances(COUNT, Some(REFUSED_OPCODE));
     let (stopped, _) = interpreted_within(&stopping, GROUP_THREADS, LIMIT);
     for (_, _, end) in &stopped {
         let at = instructions as usize;
@@ -365,7 +371,7 @@ fn the_many_case_programs_end_or_stop_at_their_refusal_with_tables_by_the_additi
         );
     }
     let entries = |count| {
-        let lowered = lower_compute_shared(&many_instances(count, Some(REFUSED_SINE)), LIMIT);
+        let lowered = lower_compute_shared(&many_instances(count, Some(REFUSED_OPCODE)), LIMIT);
         shape_table_entries(&lowered.hlsl())
     };
     let grown: Vec<usize> = (1..=COUNT).map(entries).collect();

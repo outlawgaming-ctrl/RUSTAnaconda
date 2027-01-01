@@ -1349,13 +1349,13 @@ fn is_return(tuple: &[Origin]) -> bool {
 /// one that rounds, or a stand-in's (`float::Basis`), an interpolation
 /// among them (`input::INTERPOLATED_AS`), the mixed-precision fused
 /// multiply-adds (`anaconda_wave::mix`), which round their result, one with
-/// an output modifier (`float::Output`), and a half-float conversion or pack
-/// (`vector::rests_on_half_mode`).
+/// an output modifier (`float::Output`), and half-float arithmetic, a
+/// conversion or a pack (`vector::rests_on_half_mode`).
 fn rounds(inst: &Instruction, name: &str) -> bool {
     let mixes = anaconda_wave::mix::result(name).is_some();
     let vector = matches!(
         inst.encoding,
-        Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3
+        Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 | Encoding::Vop3p
     );
     let interpolates =
         matches!(Interpolated::of(inst, name), Ok(read) if !matches!(read.read, Read::Mov(_)));

@@ -4335,6 +4335,9 @@ fn every_table_opcode_has_a_case() {
             float_cases.contains(name) || both.iter().all(|n| float_cases.contains(&n.as_str()));
         assert!(cased, "{name}");
     }
+    for (name, _) in crate::half::RUN_AS {
+        assert!(float_cases.iter().any(|n| base_name(n) == *name), "{name}");
+    }
     let compares = names(&mut FLOAT_COMPARES.into_iter());
     for condition in float::COMPARES {
         for prefix in ["v_cmp", "v_cmpx"] {
@@ -5376,6 +5379,209 @@ const FLOAT_CASES: &[FloatCase] = &[
             ([F0_5, 0, 0], Ok(F0_5)),
         ],
     ),
+    // Half floats: each from its source's low word, which is all that is
+    // read, into the low word of v1, whose high word is kept.
+    // 1.5 + 2.5; 2048 + 1 and 2050 + 1, each half way between two; two
+    // denormals; past the largest.
+    (
+        ("v_add_f16_e32 v1, v0, v2", &[0x64020500]),
+        &[
+            ([0xffff_3e00, 0x7e00_4100, 0xabcd_ffff], Ok(0xabcd_4400)),
+            ([0x6800, 0x3c00, 0], Ok(0x6800)),
+            ([0x6801, 0x3c00, 0], Ok(0x6802)),
+            ([1, 1, 0], Ok(2)),
+            ([0x7bff, 0x7bff, 0], Ok(0x7c00)),
+            ([0x3e00, 0xbe00, 0], Ok(0)),
+            ([0x8000, 0x8000, 0], Ok(0x8000)),
+            ([0x7c00, 0xfc00, 0], Err(float::NAN)),
+            ([0x7e00, 0x3c00, 0], Err(float::NAN)),
+        ],
+    ),
+    (
+        ("v_sub_f16_e32 v1, v0, v2", &[0x66020500]),
+        &[([0x4100, 0x3e00, 0xabcd_0000], Ok(0xabcd_3c00))],
+    ),
+    // 1.5 * 2.5; 1.5 of the least denormal, half way, and its half.
+    (
+        ("v_mul_f16_e32 v1, v0, v2", &[0x6a020500]),
+        &[
+            ([0x3e00, 0x4100, 0xabcd_0000], Ok(0xabcd_4380)),
+            ([3, 0x3800, 0], Ok(2)),
+            ([1, 0x3800, 0], Ok(0)),
+            ([0, 0x7c00, 0], Err(float::NAN)),
+        ],
+    ),
+    // 1.5 * 2.5 + 0.5, the 0.5 from the destination's low word.
+    (
+        ("v_fmac_f16_e32 v1, v0, v2", &[0x6c020500]),
+        &[([0x3e00, 0x4100, 0xabcd_3800], Ok(0xabcd_4440))],
+    ),
+    (
+        ("v_min_f16_e32 v1, v0, v2", &[0x74020500]),
+        &[
+            ([0x3e00, 0x4100, 0], Ok(0x3e00)),
+            ([0, 0x8000, 0], Err(float::SIGNED_ZERO)),
+        ],
+    ),
+    (
+        ("v_max_f16_e32 v1, v0, v2", &[0x72020500]),
+        &[([0x3e00, 0x4100, 0], Ok(0x4100))],
+    ),
+    (
+        ("v_trunc_f16_e32 v1, v0", &[0x7e02bb00]),
+        &[([0xc100, 0, 0xabcd_0000], Ok(0xabcd_c000))],
+    ),
+    // 1 / 3; the root of 2; 2^0.5; the sine and the cosine of an eighth and a
+    // half turn.
+    (
+        ("v_rcp_f16_e32 v1, v0", &[0x7e02a900]),
+        &[([0x4200, 0, 0], Ok(0x3555))],
+    ),
+    (
+        ("v_sqrt_f16_e32 v1, v0", &[0x7e02ab00]),
+        &[
+            ([0x4000, 0, 0], Ok(0x3da8)),
+            ([0xbc00, 0, 0], Err(float::NAN)),
+        ],
+    ),
+    (
+        ("v_exp_f16_e32 v1, v0", &[0x7e02b100]),
+        &[
+            ([0x3800, 0, 0], Ok(0x3da8)),
+            ([0x7bff, 0, 0], Ok(0x7c00)),
+            ([0x7e00, 0, 0], Err(float::NAN)),
+        ],
+    ),
+    (
+        ("v_sin_f16_e32 v1, v0", &[0x7e02c100]),
+        &[([0x3000, 0, 0], Ok(0x39a8))],
+    ),
+    (
+        ("v_cos_f16_e32 v1, v0", &[0x7e02c300]),
+        &[([0x3800, 0, 0], Ok(0xbc00))],
+    ),
+    // Clamped, with a neg and an abs; an inline constant as a half float.
+    (
+        (
+            "v_add_f16_e64 v1, -v0, |v2| clamp",
+            &[0xd5328201, 0x20020500],
+        ),
+        &[
+            ([0xb400, 0xb800, 0xabcd_0000], Ok(0xabcd_3a00)),
+            ([0x3c00, 0x3800, 0], Ok(0)),
+            ([0xc000, 0x3c00, 0], Ok(0x3c00)),
+        ],
+    ),
+    (
+        ("v_mul_f16_e64 v1, v0, 2.0", &[0xd5350001, 0x0001e900]),
+        &[([0x3e00, 0, 0], Ok(0x4200))],
+    ),
+    (
+        ("v_sub_f16_e64 v1, 1.0, v0", &[0xd5330001, 0x000200f2]),
+        &[([0x3400, 0, 0], Ok(0x3a00))],
+    ),
+    (
+        (
+            "v_max_f16_e64 v1, v0, 0x4100",
+            &[0xd5390001, 0x0001ff00, 0x00004100],
+        ),
+        &[([0x3e00, 0, 0], Ok(0x4100))],
+    ),
+    // A sum just below the middle of two half floats, which a single float
+    // takes for the middle; then each source's word, and the result's, by
+    // op_sel: 1.5 * -2.5 + 4.
+    (
+        ("v_fma_f16 v1, v0, v2, v3", &[0xd74b0001, 0x040e0500]),
+        &[([0x1001, 0x3bfe, 0xabcd_3c01], Ok(0xabcd_3c01))],
+    ),
+    (
+        (
+            "v_fma_f16 v1, v0, -v2, |v3| op_sel:[1,0,1,1]",
+            &[0xd74b6c01, 0x440e0500],
+        ),
+        &[([0x3e00_ffff, 0xffff_4100, 0xc400_1234], Ok(0x3400_1234))],
+    ),
+    // Words by SDWA: the result's high one, the rest kept; its low one over
+    // zeros, a whole dword's low word read.
+    (
+        (
+            "v_add_f16_sdwa v1, v0, v2 dst_sel:WORD_1 dst_unused:UNUSED_PRESERVE src0_sel:WORD_1 src1_sel:WORD_0",
+            &[0x640204f9, 0x04051500],
+        ),
+        &[([0x3e00_ffff, 0xffff_4100, 0xabcd_1234], Ok(0x4400_1234))],
+    ),
+    (
+        (
+            "v_mul_f16_sdwa v1, -v0, |v2| dst_sel:WORD_0 dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:WORD_1",
+            &[0x6a0204f9, 0x25160400],
+        ),
+        &[([0xffff_3e00, 0xc100_ffff, UNTOUCHED], Ok(0xc380))],
+    ),
+    (
+        (
+            "v_rcp_f16_sdwa v1, v0 dst_sel:WORD_1 dst_unused:UNUSED_PRESERVE src0_sel:WORD_1",
+            &[0x7e02a8f9, 0x00051500],
+        ),
+        &[([0x4000_ffff, 0, 0xabcd_1234], Ok(0x3800_1234))],
+    ),
+    // A constant second source, which only SDWA gives this encoding.
+    (
+        (
+            "v_add_f16_sdwa v1, v0, 1.0 dst_sel:WORD_0 dst_unused:UNUSED_PRESERVE src0_sel:WORD_1 src1_sel:DWORD",
+            &[0x6403e4f9, 0x86051400],
+        ),
+        &[([0x3e00_ffff, 0, 0xabcd_1234], Ok(0xabcd_4100))],
+    ),
+    // Packed: 1.5 + 2.5 over 1 + 2; then by op_sel and the negs, 1.5 - 2 in
+    // the low word and 2.5 - 1 in the high one.
+    (
+        ("v_pk_add_f16 v1, v0, v2", &[0xcc0f4001, 0x18020500]),
+        &[
+            ([0x3e00_3c00, 0x4100_4000, UNTOUCHED], Ok(0x4400_4200)),
+            ([0x3e00_7e00, 0x4100_4000, 0], Err(float::NAN)),
+            ([0x7e00_3c00, 0x4100_4000, 0], Err(float::NAN)),
+        ],
+    ),
+    (
+        (
+            "v_pk_add_f16 v1, v0, v2 op_sel:[1,0] op_sel_hi:[0,1] neg_lo:[0,1] neg_hi:[1,0]",
+            &[0xcc0f4901, 0x50020500],
+        ),
+        &[([0x3e00_3c00, 0x4100_4000, 0], Ok(0x3e00_b800))],
+    ),
+    (
+        ("v_pk_mul_f16 v1, v0, v2", &[0xcc104001, 0x18020500]),
+        &[([0x3e00_3c00, 0x4100_4000, 0], Ok(0x4380_4000))],
+    ),
+    (
+        (
+            "v_pk_mul_f16 v1, v0, 2.0 op_sel_hi:[1,0]",
+            &[0xcc104001, 0x0801e900],
+        ),
+        &[([0x3e00_3c00, 0, 0], Ok(0x4200_4000))],
+    ),
+    (
+        ("v_pk_fma_f16 v1, v0, v2, v3", &[0xcc0e4001, 0x1c0e0500]),
+        &[
+            ([0x3e00_3c00, 0x4100_4000, 0x3800_b800], Ok(0x4440_3e00)),
+            ([0x3c00_1001, 0x3c00_3bfe, 0x3c00_3c01], Ok(0x4000_3c01)),
+        ],
+    ),
+    (
+        (
+            "v_pk_fma_f16 v1, v0, v2, v3 clamp",
+            &[0xcc0ec001, 0x1c0e0500],
+        ),
+        &[([0x3e00_3c00, 0x4100_4000, 0xc400_b800], Ok(0x0000_3c00))],
+    ),
+    (
+        ("v_pk_min_f16 v1, v0, v2", &[0xcc114001, 0x18020500]),
+        &[([0x3e00_4200, 0x4100_4000, 0], Ok(0x3e00_4000))],
+    ),
+    (
+        ("v_pk_max_f16 v1, v0, v2", &[0xcc124001, 0x18020500]),
+        &[([0x3e00_4200, 0x4100_4000, 0], Ok(0x4100_4200))],
+    ),
 ];
 
 /// The lanes the float cases run in, one of each half.
@@ -5587,6 +5793,107 @@ fn a_float_compare_reads_its_sources_with_their_modifiers() {
         let mut wave = float_wave(3, [a, b, 0]);
         run(&mut wave, &[CMP_LT_ABS_NEG, ENDPGM]).unwrap();
         assert_eq!(pair(&wave, 4), holds << 3, "{a:#x} {b:#x}");
+    }
+}
+
+/// What this proves: a compare of half floats reads each source's low word, or
+/// the one SDWA names, with its abs and neg, and holds as the same one of the
+/// single floats they are does.
+#[test]
+fn a_compare_of_half_floats_is_that_of_their_single_floats() {
+    type Relation = fn(f32, f32) -> bool;
+    let plain: [(Line, Relation); 6] = [
+        (("v_cmp_lt_f16_e32 vcc, v0, v2", &[0x7d920500]), |a, b| {
+            a < b
+        }),
+        (("v_cmp_eq_f16_e32 vcc, v0, v2", &[0x7d940500]), |a, b| {
+            a == b
+        }),
+        (("v_cmp_le_f16_e32 vcc, v0, v2", &[0x7d960500]), |a, b| {
+            a <= b
+        }),
+        (("v_cmp_gt_f16_e32 vcc, v0, v2", &[0x7d980500]), |a, b| {
+            a > b
+        }),
+        (("v_cmp_neq_f16_e32 vcc, v0, v2", &[0x7dda0500]), |a, b| {
+            a != b
+        }),
+        (("v_cmpx_gt_f16_e32 v0, v2", &[0x7db80500]), |a, b| a > b),
+    ];
+    // Denormals, zeros of both signs, a NaN, an infinity.
+    let values = [0x3e00, 0x4100, 0xbe00, 0, 0x8000, 1, 2, 0x7e00, 0x7c00];
+    let pairs = values.iter().flat_map(|a| values.map(|b| (*a, b)));
+    for (a, b) in pairs {
+        for (line, relation) in plain {
+            for lane in FLOAT_LANES {
+                let mut wave = float_wave(lane, [a | 0x7e00_0000, b | 0x1234_0000, 0]);
+                run(&mut wave, &[line, ENDPGM]).unwrap();
+                let held = match line.0.starts_with("v_cmpx") {
+                    true => wave.exec,
+                    false => wave.vcc,
+                };
+                let single = |half| f32::from_bits(crate::vector::widened(half));
+                let holds = relation(single(a), single(b));
+                let at = format!("{} of {a:#x}, {b:#x}", line.0);
+                assert_eq!(held, u64::from(holds) << lane, "{at}");
+            }
+        }
+    }
+    let ran = |line: Line, a: u32, b: u32| {
+        let mut wave = float_wave(3, [a, b, 0]);
+        run(&mut wave, &[line, ENDPGM]).unwrap();
+        (pair(&wave, 4) >> 3 & 1, wave.vcc >> 3 & 1)
+    };
+    let modified: Line = (
+        "v_cmp_lt_f16_e64 s[4:5], |v0|, -v2",
+        &[0xd4c90104, 0x40020500],
+    );
+    assert_eq!(ran(modified, 0xbe00, 0xc100).0, 1);
+    assert_eq!(ran(modified, 0x3e00, 0x4100).0, 0);
+    let one: Line = (
+        "v_cmp_gt_f16_e64 s[4:5], v0, 1.0",
+        &[0xd4cc0004, 0x0001e500],
+    );
+    assert_eq!([0x3c01, 0x3c00].map(|a| ran(one, a, 0).0), [1, 0]);
+    let words: Line = (
+        "v_cmp_eq_f16_sdwa vcc, v0, v2 src0_sel:WORD_1 src1_sel:WORD_1",
+        &[0x7d9404f9, 0x05050000],
+    );
+    assert_eq!(ran(words, 0x3e00_0001, 0x3e00_0002).1, 1);
+    assert_eq!(ran(words, 0x3e00_0001, 0x4100_0001).1, 0);
+    let constant: Line = (
+        "v_cmp_gt_f16_sdwa vcc, v0, 1.0 src0_sel:WORD_1 src1_sel:DWORD",
+        &[0x7d99e4f9, 0x86050000],
+    );
+    assert_eq!(
+        [0x3c01_0000, 0x3c00_ffff].map(|a| ran(constant, a, 0).1),
+        [1, 0]
+    );
+}
+
+/// What this proves: each half-float result is rounded as the wave's mode says,
+/// a packed one in both words, and from the sum itself: 2048 less 2^-24 is
+/// below 2048 toward zero, though it is 2048 as a single float.
+#[test]
+fn half_float_arithmetic_rounds_as_the_waves_mode_says() {
+    let add: Line = ("v_add_f16_e32 v1, v0, v2", &[0x64020500]);
+    let packed: Line = ("v_pk_fma_f16 v1, v0, v2, v3", &[0xcc0e4001, 0x1c0e0500]);
+    for (line, values, nearest, toward_zero) in [
+        (add, [0x6800, 0x8001, 0], 0x6800, 0x67ff),
+        (add, [0x7bff, 0x7bff, 0], 0x7c00, 0x7bff),
+        (
+            packed,
+            [0x6800_3e01, 0x3c00_3e01, 0x8001_0000],
+            0x6800_4082,
+            0x67ff_4081,
+        ),
+    ] {
+        let mut wave = float_wave(3, values);
+        run(&mut wave, &[line, ENDPGM]).unwrap();
+        assert_eq!(wave.vgpr(1, 3), nearest, "{}", line.0);
+        let mut wave = float_wave(3, values);
+        run(&mut wave, &[SETREG_HALF_ROUND, line, ENDPGM]).unwrap();
+        assert_eq!(wave.vgpr(1, 3), toward_zero, "{}", line.0);
     }
 }
 
@@ -5863,8 +6170,117 @@ const FMA_VCC_LO: Line = ("v_fma_f32 v1, v0, v2, vcc_lo", &[0xd54b0001, 0x01aa05
 #[test]
 fn float_modifiers_not_applied_are_refused_whatever_the_wave_holds() {
     let dpp = Refusal::Modifier("DPP on an opcode that refuses a value");
-    let cases: [(Line, Refusal); 17] = [
+    let sdwa_mods = Refusal::Modifier("source abs, neg or sext");
+    let cases: [(Line, Refusal); 34] = [
         (FLOAT_ADD_DPP, dpp),
+        // A compare of half floats: a byte, an inline constant's high word,
+        // a neg by SDWA.
+        (
+            (
+                "v_cmp_lt_f16_sdwa vcc, v0, v2 src0_sel:BYTE_1 src1_sel:WORD_0",
+                &[0x7d9204f9, 0x04010000],
+            ),
+            Refusal::Modifier("sdwa byte of a half float"),
+        ),
+        (
+            (
+                "v_cmp_lt_f16_sdwa vcc, 1.0, v2 src0_sel:WORD_1 src1_sel:DWORD",
+                &[0x7d9204f9, 0x068500f2],
+            ),
+            INLINE_HIGH_WORD,
+        ),
+        (
+            (
+                "v_cmp_eq_f16_sdwa vcc, -v0, v2 src0_sel:WORD_0 src1_sel:WORD_0",
+                &[0x7d9404f9, 0x04140000],
+            ),
+            sdwa_mods,
+        ),
+        // The conversion of an inline constant's high word.
+        (
+            (
+                "v_cvt_f32_f16_sdwa v1, 1.0 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:WORD_1",
+                &[0x7e0216f9, 0x008506f2],
+            ),
+            INLINE_HIGH_WORD,
+        ),
+        // Bits of a modifier the opcode does not take, which llvm-mc
+        // refuses and no text shows: a sign extension, the op_sel of a
+        // source and of the result, and the op_sel, neg_lo and neg_hi of a
+        // third source.
+        (
+            (
+                "v_rcp_f16_sdwa v1, v0 dst_sel:WORD_1 dst_unused:UNUSED_PRESERVE src0_sel:WORD_1",
+                &[0x7e02a8f9, 0x000d1500],
+            ),
+            sdwa_mods,
+        ),
+        (
+            ("v_add_f16_e64 v1, v0, v2", &[0xd5320801, 0x00020500]),
+            Refusal::Modifier("op_sel"),
+        ),
+        (
+            ("v_add_f16_e64 v1, v0, v2", &[0xd5324001, 0x00020500]),
+            Refusal::Modifier("op_sel"),
+        ),
+        (
+            ("v_pk_add_f16 v1, v0, v2", &[0xcc0f6001, 0x18020500]),
+            Refusal::Modifier("op_sel"),
+        ),
+        (
+            ("v_pk_add_f16 v1, v0, v2", &[0xcc0f4001, 0x98020500]),
+            Refusal::Modifier("neg"),
+        ),
+        (
+            ("v_pk_add_f16 v1, v0, v2", &[0xcc0f4401, 0x18020500]),
+            Refusal::Modifier("neg"),
+        ),
+        // Half-float arithmetic: DPP, a byte of a half float, a dword to
+        // write one to, an output modifier, a clamp SDWA gives, and the high
+        // word of an inline constant, one value's and a packed one's.
+        (
+            (
+                "v_add_f16_dpp v1, v0, v2 quad_perm:[0,1,2,3] row_mask:0xf bank_mask:0xf",
+                &[0x640204fa, 0xff00e400],
+            ),
+            dpp,
+        ),
+        (
+            (
+                "v_rcp_f16_sdwa v1, v0 dst_sel:WORD_1 dst_unused:UNUSED_PRESERVE src0_sel:BYTE_1",
+                &[0x7e02a8f9, 0x00011500],
+            ),
+            Refusal::Modifier("sdwa byte of a half float"),
+        ),
+        (
+            (
+                "v_rcp_f16_sdwa v1, v0 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:WORD_1",
+                &[0x7e02a8f9, 0x00050600],
+            ),
+            Refusal::Modifier("sdwa dst_sel not a word of a half float"),
+        ),
+        (
+            ("v_add_f16_e64 v1, v0, v2 mul:2", &[0xd5320001, 0x08020500]),
+            Refusal::Modifier("omod"),
+        ),
+        (
+            (
+                "v_add_f16_sdwa v1, v0, v2 clamp dst_sel:WORD_1 dst_unused:UNUSED_PRESERVE src0_sel:WORD_1 src1_sel:WORD_0",
+                &[0x640204f9, 0x04053500],
+            ),
+            Refusal::Modifier("clamp"),
+        ),
+        (
+            (
+                "v_fma_f16 v1, v0, 1.0, v3 op_sel:[0,1,0,0]",
+                &[0xd74b1001, 0x040de500],
+            ),
+            INLINE_HIGH_WORD,
+        ),
+        (
+            ("v_pk_mul_f16 v1, v0, 2.0", &[0xcc104001, 0x1801e900]),
+            INLINE_HIGH_WORD,
+        ),
         // A byte made a float takes no modifier: its clamp, omod, DPP and
         // SDWA forms.
         (
@@ -5966,7 +6382,7 @@ fn float_modifiers_not_applied_are_refused_whatever_the_wave_holds() {
         ),
         // Opcodes with no established result stay refused.
         (
-            ("v_sin_f16_e64 v1, v0", &[0xd5e00001, 0x00000100]),
+            ("v_frexp_mant_f16_e64 v1, v0", &[0xd5d90001, 0x00000100]),
             Refusal::Opcode,
         ),
     ];
@@ -6017,7 +6433,7 @@ fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
     let misaligned = Refusal::Unestablished("a misaligned SGPR tuple");
     let dpp16_source_mods = Refusal::Modifier("DPP16 source neg or abs");
     let cases: [(Line, Refusal); 52] = [
-        (("v_sin_f16_e32 v0, v1", &[0x7e00c101]), Refusal::Opcode),
+        (("v_frexp_mant_f16_e32 v0, v1", &[0x7e00b301]), Refusal::Opcode),
         // Hardware register writes: a single-float round mode other than
         // nearest even, single-float denormals kept in results, MODE bits
         // past 7, another register, and the
@@ -6559,10 +6975,14 @@ fn branches_and_falling_off_the_end_leave_the_program_with_an_error() {
 #[test]
 fn errors_name_the_instruction() {
     let mut wave = Wave64::new();
-    let error = run(&mut wave, &[NOP, ("v_sin_f16_e32 v0, v1", &[0x7e00c101])]).unwrap_err();
+    let error = run(
+        &mut wave,
+        &[NOP, ("v_frexp_mant_f16_e32 v0, v1", &[0x7e00b301])],
+    )
+    .unwrap_err();
     assert_eq!(
         error.to_string(),
-        "dword 1: v_sin_f16_e32 v0, v1: opcode not run by the reference interpreter"
+        "dword 1: v_frexp_mant_f16_e32 v0, v1: opcode not run by the reference interpreter"
     );
     let error = run(&mut wave, &[BRANCH_SELF]).unwrap_err();
     assert_eq!(

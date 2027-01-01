@@ -266,11 +266,11 @@ mod tests {
         assert_eq!(ended, [Ok(7), Ok(5)]);
         assert_eq!(ending.waves[0].vgpr(1, 0), 1);
         assert_eq!(ending.waves[1].vgpr(1, 0), 0, "wave 1 branched past it");
-        // v_sin_f16 is refused whatever the wave holds: wave 1 stops there
+        // v_frexp_mant_f16 is refused whatever the wave holds: wave 1 stops there
         // while wave 0 waits, which then runs on past the barrier to it.
         let mut stopping = launched(128);
-        let sine: Line = ("v_sin_f16_e32 v0, v1", &[0x7e00c101]);
-        let ended = stopping.run(&first_wave_waits(sine), STEP_LIMIT);
+        let refused: Line = ("v_frexp_mant_f16_e32 v0, v1", &[0x7e00b301]);
+        let ended = stopping.run(&first_wave_waits(refused), STEP_LIMIT);
         for (w, ended) in ended.iter().enumerate() {
             assert!(
                 matches!(ended, Err(Error::Refused { offset: 5, .. })),
