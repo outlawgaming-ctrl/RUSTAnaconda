@@ -273,23 +273,22 @@ impl LoadedTextures {
                 return Err(unreadable(level));
             }
         }
-        let offset = self.staged(plan.staged)?;
-        let filled = committed(
-            self.gpu.device(),
-            D3D12_HEAP_TYPE_DEFAULT,
-            &plan.texture,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            None,
-        )
-        .and_then(|texture| {
-            let staging = self.staging.as_mut().expect("made by `staged`");
+        let (texture, copied) = self.staged(plan.staged, |loads, offset| {
+            let texture = committed(
+                loads.gpu.device(),
+                D3D12_HEAP_TYPE_DEFAULT,
+                &plan.texture,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+            )?;
+            let staging = loads.staging.as_mut().expect("made by `staged`");
             // SAFETY: the ring handed out the piece, and a piece comes back
             // only once the GPU has run the copies that read it.
             let piece = unsafe { staging.piece(offset, plan.staged as usize) };
             for level in &plan.levels {
                 let (_, order, rows) = level;
                 let (at, bytes) = bytes_of(order);
-                self.title.read_title(at, bytes);
+                loads.title.read_title(at, bytes);
                 let mut tiled = vec![0; bytes as usize];
                 if !read_memory(at, &mut tiled) {
                     return Err(unreadable(level));
@@ -298,14 +297,9 @@ impl LoadedTextures {
                 (order.to_rows(&tiled, &mut piece[start..], pitch))
                     .map_err(|why| why.to_string())?;
             }
-            let copied = self.copy(&texture, offset, &plan.levels)?;
+            let copied = loads.copy(&texture, offset, &plan.levels)?;
             Ok((texture, copied))
-        });
-        // With no copy to wait for the piece is free again: 0 has passed.
-        let copied = filled.as_ref().map_or(0, |&(_, copied)| copied);
-        let staging = self.staging.as_mut().expect("made by `staged`");
-        staging.ring.close(copied);
-        let (texture, copied) = filled?;
+        })?;
         Ok(Loaded {
             texture,
             bytes: plan.taken,
@@ -314,10 +308,15 @@ impl LoadedTextures {
         })
     }
 
-    /// The offset of `bytes` free bytes of the staging ring, once the GPU
-    /// has read older ones where it is full. Their copies are on the queue,
-    /// so a wait for them ends.
-    fn staged(&mut self, bytes: u64) -> Result<u64, String> {
+    /// What `fill` makes, given the offset of `bytes` free bytes of the
+    /// staging ring, and the fence value after the copies that read them.
+    /// Where the ring is full it waits for the GPU to have read older ones:
+    /// their copies are on the queue, so the wait ends.
+    fn staged<T>(
+        &mut self,
+        bytes: u64,
+        fill: impl FnOnce(&mut Self, u64) -> Result<(T, u64), String>,
+    ) -> Result<(T, u64), String> {
         let staging = match &mut self.staging {
             Some(staging) => staging,
             none => none.insert(
@@ -327,12 +326,18 @@ impl LoadedTextures {
         };
         let (timeline, waits) = (self.gpu.queue().timeline(), &mut self.totals.waits);
         let space = staging.space(timeline, &mut self.event, bytes, |_| *waits += 1)?;
-        space.ok_or_else(|| {
+        let offset = space.ok_or_else(|| {
             format!(
                 "its {bytes:#x} bytes of rows are more than the {:#x} of the staging ring",
                 self.staging_bytes
             )
-        })
+        })?;
+        let filled = fill(self, offset);
+        // With no copy to wait for the piece is free again: 0 has passed.
+        let copied = filled.as_ref().map_or(0, |&(_, copied)| copied);
+        let staging = self.staging.as_mut().expect("made above");
+        staging.ring.close(copied);
+        filled
     }
 
     /// Sends the copies of `levels`, whose piece of the staging ring starts
@@ -779,7 +784,6 @@ mod tests {
         assert!(loads.staging.is_none(), "asked before anything is made");
         let blocks = full_chain(rows_of(BC1, SIDE, SIDE)).0;
         let alone = |desc| (desc, 0, 1);
-        // Found out with its piece of the ring taken.
         let too_many = Description {
             mips: levels as u16 + 1,
             ..rows_of(RGBA8, SIDE / 2, SIDE / 2)
@@ -795,7 +799,7 @@ mod tests {
             ),
             ((chain, 7, 2), "level 8 of a texture of 8 levels"),
             (alone(rows_of(0, SIDE, SIDE)), "format 0"),
-            ((too_many, 0, levels + 1), "cannot create"),
+            ((too_many, 0, levels + 1), "too many levels"),
         ];
         for (run, why) in refused {
             for _ in 0..4 {
@@ -803,6 +807,11 @@ mod tests {
                 let said = said.unwrap_or_else(|| panic!("loaded: {run:?}"));
                 assert!(said.contains(why), "{said}");
             }
+        }
+        // And one that fails with its piece of the ring taken.
+        for _ in 0..4 {
+            let failed = loads.staged::<()>(ring, |_, _| Err("no texture".to_string()));
+            assert_eq!(failed, Err("no texture".to_string()));
         }
         for side in [SIDE / 2, SIDE] {
             let run = alone(rows_of(RGBA8, side, side));

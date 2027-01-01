@@ -207,8 +207,10 @@ impl Order {
         else {
             return Err(OrderRefusal::size(desc));
         };
-        // `Rows` holds a size past a `u64` at its largest value.
-        if all_rows.size() == u64::MAX {
+        // `Rows` holds a size past a `u64` at its largest value. The host's
+        // own software adapter makes a texture of too many levels, no error.
+        let full_chain = Description { mips: 0, ..*desc }.mip_count();
+        if all_rows.size() == u64::MAX || levels > full_chain {
             return Err(OrderRefusal::size(desc));
         }
         let order = Self {
@@ -812,17 +814,22 @@ mod tests {
             );
             assert!(Order::of(&BC7.desc(width, height, 1), 0).is_ok());
         }
-        // 64 x 64 has 7 levels.
-        check(
-            BC7.desc(64, 64, 8),
-            0,
-            OrderRefusal::Size {
-                width: 64,
-                height: 64,
-                levels: 8,
-            },
-            "8 levels of 64 x 64 texels: too many levels, or too large",
-        );
+        // 64 x 64 has 7 levels, in tiles and in rows.
+        for layout in [0x10a, 0] {
+            check(
+                Description {
+                    layout,
+                    ..BC7.desc(64, 64, 8)
+                },
+                0,
+                OrderRefusal::Size {
+                    width: 64,
+                    height: 64,
+                    levels: 8,
+                },
+                "8 levels of 64 x 64 texels: too many levels, or too large",
+            );
+        }
         check(
             Description {
                 layout: 0x100,
