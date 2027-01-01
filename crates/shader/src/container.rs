@@ -701,39 +701,42 @@ fn table(
 }
 
 /// One line on how the translator takes `container`: where its program
-/// is and what in it stops a wave, by mnemonic and count, or why it gives
-/// no program. For the run log, as each pipeline is made. With it, when the
-/// program is read, the lines for the log's one mention of each distinct
-/// shader: when `surveyed`, what the program holds behind those stops
-/// ([`crate::survey`]), in counts, a second pass over the program made only
-/// when asked for; then the container's [`evidence_line`].
+/// is, or why it gives no program. For the run log, as each pipeline is
+/// made. With it, when the program is read, the lines for the log's one
+/// mention of each distinct shader: its container's [`evidence_line`].
+/// When `surveyed` the program is also lowered as a wave and walked again:
+/// the line ends with what stops the wave, by mnemonic and count, and what
+/// the program holds behind those stops ([`crate::survey`]), in counts,
+/// goes before the evidence. Only when asked for: the title waits in its
+/// create call meanwhile, and nothing but the log reads either
+/// (docs/shader-draw-form.md §12.4 step 72).
 pub fn report(container: &[u8], surveyed: bool) -> (String, Vec<String>) {
     let shader = match read(container) {
         Ok(shader) => shader,
         Err(error) => return (format!("not read: {error}"), Vec::new()),
     };
-    let lowered = crate::lower(&shader.program, REPORT_STEP_LIMIT);
     let place = format!(
-        "hardware stage {}, {} dwords, ",
+        "hardware stage {}, {} dwords",
         shader.hardware_stage,
         shader.program.len(),
     );
+    let evidence = evidence_line(&shader);
+    if !surveyed {
+        return (place, vec![evidence]);
+    }
+    let lowered = crate::lower(&shader.program, REPORT_STEP_LIMIT);
     let line = format!(
-        "{place}{} instructions lowered, {}",
+        "{place}, {} instructions lowered, {}",
         lowered.cost.instructions,
         stops_said(lowered.stops())
     );
-    let survey = surveyed.then(|| {
-        // A record not taken is said on the evidence and draw lines. Only a
-        // vertex shader has a fetch to scan behind.
-        let vertex = shader.hardware_stage == VERTEX_STAGE;
-        let record = shader.evidence.input_record().ok().flatten();
-        let record = record.filter(|_| vertex);
-        let found = crate::survey_inputs(&shader.program, record.as_ref());
-        format!("survey: {place}{found}")
-    });
-    let first_seen = survey.into_iter().chain([evidence_line(&shader)]);
-    (line, first_seen.collect())
+    // A record not taken is said on the evidence and draw lines. Only a
+    // vertex shader has a fetch to scan behind.
+    let vertex = shader.hardware_stage == VERTEX_STAGE;
+    let record = shader.evidence.input_record().ok().flatten();
+    let record = record.filter(|_| vertex);
+    let found = crate::survey_inputs(&shader.program, record.as_ref());
+    (line, vec![format!("survey: {place}, {found}"), evidence])
 }
 
 /// One line on what `shader`'s container says of it besides the code
@@ -840,9 +843,6 @@ pub struct DrawEntry {
     /// The program's stop table ([`Lowered::stops`]): what each of the
     /// entry's `stops` buffer slots after the first two counts, in order.
     pub stops: Vec<Stop>,
-    /// What each slot of the entry's `stops` buffer counts
-    /// ([`draw_stop_names`](crate::draw_stop_names)).
-    pub stop_names: Vec<String>,
     /// The parameters the entry hands on ([`Lowered::handed_on`]): what a
     /// geometry entry after a vertex entry takes ([`rectangle`](crate::rectangle));
     /// none for a pixel entry.
@@ -905,6 +905,19 @@ impl DrawEntry {
         match self.mesh {
             Some(_) => crate::mesh::stop_slots(self.stops.len()),
             None => crate::draw::stop_slots(self.stops.len()),
+        }
+    }
+
+    /// What each of those slots counts, in slot order
+    /// ([`draw_stop_names`](crate::draw_stop_names), or
+    /// [`mesh_stop_names`](crate::mesh_stop_names) for a mesh shader's
+    /// entry): written from `stops` at each call and not kept, as an entry
+    /// lives for the run and only the log reads them
+    /// (docs/shader-draw-form.md §12.4 step 67.13b).
+    pub fn stop_names(&self) -> Vec<String> {
+        match self.mesh {
+            Some(_) => crate::mesh_stop_names(&self.stops),
+            None => crate::draw_stop_names(&self.stops),
         }
     }
 }
@@ -1044,7 +1057,7 @@ pub fn pixel_entry(
 /// not of [`PRIMITIVE_STAGE`]. The program is lowered for whole waves
 /// ([`crate::lower`]); the entry's `hlsl` is its assembly entry
 /// ([`crate::assembly`]), its `mesh` the compute entry of its waves, and
-/// its stop names [`mesh_stop_names`](crate::mesh_stop_names)'. A mesh
+/// [`stop_names`](DrawEntry::stop_names) those of a mesh shader. A mesh
 /// shader has no fetch. A wave stops at [`StepLimits::mesh`] steps of
 /// `limits`.
 pub fn mesh_entry(
@@ -1067,7 +1080,6 @@ pub fn mesh_entry(
         let waves_hlsl = lowered.mesh_waves().map_err(|e| format!("not made: {e}"))?;
         let made = entry(crate::assembly(&lowered), &lowered, user_sgprs, Ok(None))?;
         Ok(DrawEntry {
-            stop_names: crate::mesh_stop_names(lowered.stops()),
             mesh: Some(MeshEntry {
                 waves_hlsl,
                 wave_dwords: lowered.layout.wave_dwords(),
@@ -1704,7 +1716,6 @@ fn entry(
     Ok(DrawEntry {
         hlsl,
         stops: lowered.stops().to_vec(),
-        stop_names: crate::draw_stop_names(lowered.stops()),
         handed_on: lowered.handed_on(),
         user_sgprs,
         inputs,

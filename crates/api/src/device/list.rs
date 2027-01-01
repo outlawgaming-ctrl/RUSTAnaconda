@@ -7,9 +7,11 @@
 //! and 71, and slot 146, whose record shape at the call site run 88 read (run 86
 //! logged its records; its buffer group and layout 0x1f stay refused and
 //! counted until a later PR), and slot 61's one-command indirect dispatch,
-//! whose shape run 182 logged. Each handler checks every argument and records one [`Command`];
-//! payloads passed by pointer are copied through [`title_bytes`] at call
-//! time. A failed check,
+//! whose shape run 182 logged, and slot 26's barrier on every resource,
+//! whose call sites were read for §12.4 step 71. Each handler checks every
+//! argument and records one [`Command`], or nothing where no replay would
+//! read one; payloads passed by pointer are copied through [`title_bytes`]
+//! at call time. A failed check,
 //! or recording off (`ANACONDA_DRAW_REPLAY`, through
 //! [`GpuMemory::replays_lists`](anaconda_memory::GpuMemory::replays_lists)),
 //! goes to `unserved` as before: counted, `E_NOTIMPL`. Every call marks the
@@ -46,7 +48,7 @@ use super::{
     SET_PIPELINE_STATE, S_OK, WAIT_MEMORY, WRITE_TIMESTAMP, WRITE_VALUE,
 };
 use super::{CommandSignature, COMMAND_SIGNATURE_KIND, DISPATCH_MESH, EXECUTE_INDIRECT};
-use super::{WrittenBy, BARRIER};
+use super::{WrittenBy, BARRIER, RESOURCE_BARRIER};
 use super::{
     CLEAR_BRACKET, OM_SET_STENCIL_REF, SET_DEPTH_BOUNDS, SET_PIPELINE_BIT, SET_SAMPLE_MASK,
     SET_STATE_BYTES,
@@ -54,9 +56,10 @@ use super::{
 use crate::shaders::{title_bytes, title_writable};
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::list::barrier::{
-    buffer_gpu_written, buffer_resource, BarrierGroup, BufferEntry, TextureBarrier,
-    BUFFER_BARRIERS_MAX, BUFFER_BARRIER_BYTES, BUFFER_ENTRY_BYTES, BUFFER_GROUP, GROUPS_MAX,
-    GROUP_BYTES, TEXTURE_BARRIERS_MAX, TEXTURE_BARRIER_BYTES, TEXTURE_GROUP,
+    buffer_gpu_written, buffer_resource, unordered_on_all, BarrierGroup, BufferEntry,
+    TextureBarrier, BUFFER_BARRIERS_MAX, BUFFER_BARRIER_BYTES, BUFFER_ENTRY_BYTES, BUFFER_GROUP,
+    GROUPS_MAX, GROUP_BYTES, RESOURCE_BARRIER_BYTES, TEXTURE_BARRIERS_MAX, TEXTURE_BARRIER_BYTES,
+    TEXTURE_GROUP,
 };
 use anaconda_memory::list::copy::{Buffer, BufferCopy};
 use anaconda_memory::list::dump::Dumps;
@@ -820,7 +823,7 @@ fn blend_factor(on: bool, this: *const List, words: Words) -> u32 {
 }
 
 /// Serves a call at `slot` that records nothing, when lists are recorded
-/// and `fits`: what it sets has no effect on any draw the host makes. Any
+/// and `fits`: what it sets or orders changes no work the host makes. Any
 /// other call is unserved and marks the list.
 fn without_command(on: bool, this: *const List, slot: usize, words: Words, fits: bool) -> u32 {
     if on && fits {
@@ -1773,13 +1776,36 @@ fn buffer_barriers(group: BarrierGroup) -> Option<Vec<u8>> {
     Some(entries)
 }
 
+handler!(
+    /// Slot 26, `ResourceBarrier(u32 count, *const D3D12_RESOURCE_BARRIER)`
+    /// (docs/shader-draw-form.md §12.4 step 71), in the one form every
+    /// call site read passes: one unordered access barrier on every
+    /// resource. None tests the result.
+    resource_barrier,
+    resource_barriers
+);
+
+fn resource_barriers(on: bool, this: *const List, words: Words) -> u32 {
+    let record = title_bytes(words[1] as u64, RESOURCE_BARRIER_BYTES as u64);
+    let fits = words[0] as u32 == 1 && record.is_some_and(|b| unordered_on_all(&b));
+    if on && fits {
+        // shortcut: applied as nothing, as every dispatch the host makes
+        // ends in a barrier on each title region it wrote; record it as a
+        // command once host work is made without one.
+        with_run(|run| run.hatches.add(Hatch::BufferBarrierSkipped));
+    }
+    without_command(on, this, RESOURCE_BARRIER, words, fits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::Method;
     use super::super::view::tests::{resource, resource_over};
     use super::super::{CLOSE, E_NOTIMPL, LIST_RESET_X, VTABLES};
     use super::*;
-    use anaconda_memory::list::barrier::{ACCESS_AT, ACCESS_UNORDERED_ACCESS};
+    use anaconda_memory::list::barrier::{
+        ACCESS_AT, ACCESS_UNORDERED_ACCESS, RESOURCE_BARRIER_UAV,
+    };
     use anaconda_memory::list::indirect::Writer;
     use anaconda_memory::list::replay::Unresolved;
     use anaconda_memory::list::target::fixture::{
@@ -3460,6 +3486,7 @@ mod tests {
             WRITE_VALUE,
             COPY_BUFFER_REGION,
             BARRIER,
+            RESOURCE_BARRIER,
             EXECUTE_INDIRECT,
             DISPATCH_MESH,
             OM_SET_STENCIL_REF,
@@ -3528,6 +3555,7 @@ mod tests {
         assert_eq!(slot(WRITE_TIMESTAMP), write_timestamp as *const ());
         assert_eq!(slot(WAIT_MEMORY), wait_memory as *const ());
         assert_eq!(slot(BARRIER), barrier as *const ());
+        assert_eq!(slot(RESOURCE_BARRIER), resource_barrier as *const ());
         assert_eq!(slot(OM_SET_STENCIL_REF), set_stencil_ref as *const ());
         assert_eq!(slot(SET_DEPTH_BOUNDS), set_depth_bounds as *const ());
         assert_eq!(slot(SET_PIPELINE_BIT), set_pipeline_bit as *const ());
@@ -4178,6 +4206,56 @@ mod tests {
             E_NOTIMPL
         );
         assert_eq!(marked(off).1, Some(BARRIER));
+    }
+
+    /// Slot 26's record as its call sites build it: unordered access on
+    /// every resource.
+    fn unordered_record() -> Vec<u8> {
+        let mut record = vec![0; RESOURCE_BARRIER_BYTES];
+        record[..4].copy_from_slice(&RESOURCE_BARRIER_UAV.to_le_bytes());
+        record
+    }
+
+    #[test]
+    fn a_barrier_on_every_resource_is_counted_and_marks_nothing() {
+        use anaconda_native::{with_current, RunContext};
+        let record = unordered_record();
+        // The third register and the stack words are leftovers.
+        let words = w(&[1, record.as_ptr() as usize, 7, 9]);
+        let hatches = Arc::new(HatchTally::new());
+        let run = RunContext::new(0, Arc::clone(&hatches), None);
+        let (l, before) = (list(), calls(RESOURCE_BARRIER));
+        with_current(&run, || assert_eq!(resource_barriers(true, l, words), S_OK));
+        assert_eq!(hatches.get(Hatch::BufferBarrierSkipped), 1);
+        assert!(calls(RESOURCE_BARRIER) > before);
+        assert_eq!(commands(l), [], "nothing would read a command");
+        assert_eq!(draw(true, l, w(&[3, 1, 0, 0])), S_OK);
+        assert_eq!(marked(l), (0, None), "the draw after it is not refused");
+    }
+
+    #[test]
+    fn every_other_resource_barrier_is_unserved_and_marks_the_list() {
+        use anaconda_native::{with_current, RunContext};
+        let good = [unordered_record(), unordered_record()].concat();
+        let mut transition = good.clone();
+        transition[..4].fill(0);
+        let at = |bytes: &Vec<u8>| bytes.as_ptr() as usize;
+        let hatches = Arc::new(HatchTally::new());
+        let run = RunContext::new(0, Arc::clone(&hatches), None);
+        for (on, count, records, why) in [
+            (true, 0, at(&good), "no record"),
+            (true, 2, at(&good), "two records"),
+            (true, 1, 0, "a record not readable"),
+            (true, 1, at(&transition), "another barrier"),
+            (false, 1, at(&good), "recording off"),
+        ] {
+            let l = list();
+            let served = with_current(&run, || resource_barriers(on, l, w(&[count, records])));
+            assert_eq!(served, E_NOTIMPL, "{why}");
+            assert_eq!(draw(true, l, w(&[3, 1, 0, 0])), S_OK);
+            assert_eq!(marked(l), (1, Some(RESOURCE_BARRIER)), "{why}");
+        }
+        assert_eq!(hatches.get(Hatch::BufferBarrierSkipped), 0);
     }
 
     #[cfg(windows)]

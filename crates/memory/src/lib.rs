@@ -879,7 +879,8 @@ pub struct DrawPipeline<'a> {
     pub stop_slots: [usize; 3],
     /// What each slot of the vertex and pixel entries' `stops` buffers
     /// counts (`anaconda_shader::draw_stop_names`), for the log; a slot
-    /// past them is named by its number.
+    /// past them is named by its number. Empty at the title's create of a
+    /// pipeline, where no draw keeps them.
     pub stop_names: [&'a [String]; 2],
     /// What the vertex entry's fetch plan reads of a vertex
     /// (`anaconda_shader::input::plan`, design vertex-fetch.md F4), `None`

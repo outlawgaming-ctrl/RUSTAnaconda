@@ -239,6 +239,11 @@ pub enum Hatch {
     /// and applied as nothing: the host keeps no state for title buffers,
     /// as a draw reads them from title memory. Counted once per record.
     /// Removed when the host keeps title buffers as host resources.
+    /// Also each barrier on every resource (list slot 26, one unordered
+    /// access record on a null resource), once per call: every dispatch the
+    /// host makes already ends in a barrier on each title region it wrote.
+    /// That part is removed when the call is recorded as a command, once
+    /// host work is made without such a barrier.
     BufferBarrierSkipped,
     /// A list buffer copy (list slot 15) made on the CPU when its list is
     /// executed, before the replay, not in order with the draws on the host

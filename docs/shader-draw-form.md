@@ -768,6 +768,7 @@ run 63, run 68, run 69, run 78, run 83, run 88 or run 92:
 | list 23 | `OMSetBlendFactor(*const [f32; 4])` |
 | list 24 | `OMSetStencilRef(u32 reference)`, read so; call site read in run 92: the title's pre-draw flush, which sends it once after each list is taken and again when its value changes, and reads no result; served with no command for 0 only, every logged value and the reference a host list starts with; any other value stays unserved and marks the list (first-draw PR N) |
 | list 25 | `SetPipelineState(pipeline object)`; a bind that cannot be served (no description number, or no pipeline object) stays unserved and records the unbind, and since §12.4 step 57 it does not mark the list: a bind does no work and writes no buffer, and the recorded unbind already refuses every later draw for no pipeline and every later dispatch as undescribed. With recording off nothing is recorded and the call marks as before |
+| list 26 | `ResourceBarrier(u32 count, *const D3D12_RESOURCE_BARRIER)`, the same slot as on the PC; 14 call sites, in six functions, read in the title's executable (§12.4 step 71): every one a scan found that passes a constant count and a record on the stack, which a call built another way would escape; each passes a count of 1 and one record it builds on the stack, unordered access, no flag, a null resource, rest zero, and none tests the result; the 24 calls runs 327, 329 and 330 logged agree, from six of those sites, all in one frame of each run, so item 2's "more than one frame" holds only across the three runs; served with no command for that one record, counted `Hatch::BufferBarrierSkipped` a call, as every dispatch the host makes ends in a barrier on each title region it wrote; any other count or record stays unserved and marks the list |
 | list 32 | `SetDescriptorHeaps(u32 count, *const *heap)` (PC slot 28); call site read in run 68 |
 | list 33 | `SetComputeRootSignature(root signature object)` (PC slot 29); call site read in run 68 |
 | list 34 | `SetGraphicsRootSignature(root signature object)` (PC slot 30); call site read in run 68 |
@@ -1302,9 +1303,10 @@ method is proven.
   write mask. Deleted when target contents are carried.
 - New `ANACONDA_SHADER_SURVEY`: `Kind::Debug`, a flag, off by default. On,
   the survey (§10) is made and logged the first time each distinct shader
-  is seen: a second pass over the shader, so it slows the start. It has no
-  hatch: it skips, forces and approximates nothing, and what is lowered is
-  the same either way.
+  is seen, and the shader's own line says what stops it (§12.4 step 72):
+  two passes over the shader, so it slows the start. It has no hatch: it
+  skips, forces and approximates nothing, and the entries made are the
+  same either way.
 
 ### 9.8 Not known
 
@@ -1694,8 +1696,9 @@ Status: built, compiled and unit tested, the provenance parts too. Not run
 in the game.
 
 Lowering follows only what a wave can reach, and an instruction that stops
-every wave has no successor. So the `stops at:` list of a shader's line is
-its first stop on each path, and what lies behind is unseen. The survey
+every wave has no successor. So the `stops at:` list of a shader's line
+(said in a survey run only, §12.4 step 72) is its first stop on each path,
+and what lies behind is unseen. The survey
 (`anaconda_shader::survey`) shows it, in counts, so the order of the work
 on the title's shaders rests on what they hold.
 
@@ -2307,9 +2310,9 @@ compute, and drawn from what the waves exported.
    no longer mark their list, so the work after them in the list is made;
    a count out of range, another slot 61 form, or a call while not
    recording still marks it. The
-   `[shader]` line of each primitive shader already names what stops its
-   wave-form lowering. That line names only the first stop on each path
-   (the walk ends there) and also names sites that stop only for some
+   `[shader]` line of each primitive shader names, in a run that surveys its
+   shaders (step 72), what stops its wave-form lowering. That line names
+   only the first stop on each path (the walk ends there) and also names sites that stop only for some
    values, so it is a frontier, not the list of what is owed; the survey
    (§10) gives the whole list.
 2. Built. The interpreter runs `s_barrier` as nothing (exact while every
@@ -6170,7 +6173,7 @@ compute, and drawn from what the waves exported.
     `DrawTextRebuilt`, `DrawTextLost` and `ComputeEntryRebuilt` and their
     cost; the objects kept by kind, to choose what to free next; pipeline
     create time no worse than before.
-67. Stages 67.0, 67.0a, 67.1, 67.8, 67.9, 67.10, 67.11, 67.13, 67.14, 67.15 and 67.16 built, 67.3 begun,
+67. Stages 67.0, 67.0a, 67.1, 67.8, 67.9, 67.10, 67.11, 67.13, 67.13b, 67.14, 67.15 and 67.16 built, 67.3 begun,
     the first slices of 67.5 and 67.6 built: what the device and the run
     say about GPU-first memory (design §2.1, §2.5), measured before any
     home moves, the gate and pure half of the queue's tile mappings,
@@ -6850,9 +6853,9 @@ compute, and drawn from what the waves exported.
     `ANACONDA_COMPUTE_ENTRIES_MIB` 256 to 96. Every setting draws the
     same frames; lower bounds cost more lowering, made-again pipelines
     and read-backs, which the lines count.
-    Not in this stage: the stop names a description copies from its
-    halves are still copied (sharing them changes the facts type the
-    resolver reads), the title's pipeline records are not freed or their
+    Not in this stage: the stop names a description's facts copy are
+    still copied (sharing them changes the facts type the resolver reads;
+    since 67.13b the halves hold none), the title's pipeline records are not freed or their
     releases counted (a bind dereferences the title's pointer with no
     registry check), and the 67.8 shed does not drop compiled code.
     (f) Hatches: the six hatches above are kept as running totals on the
@@ -6866,6 +6869,33 @@ compute, and drawn from what the waves exported.
     Not run on Windows, on hardware or in the game: the real pipeline
     count, remake rate and time at 8192, spilled bytes and the heap's fall
     are not measured.
+    (67.13b) A draw entry's stop names written when asked for, not kept
+    (design §2.5). Runs 329 and 330 ended with 2,817 and 3,290 MiB of
+    Rust heap, about 70% of it on no counter; the largest holder found
+    by reading the code is the stop table every vertex, pixel and mesh
+    half keeps for the run, held twice: as its `stops` and as one written
+    name a slot. The names follow from the stops alone, and only the
+    facts of a description a draw asked for hold them (`DrawFacts`), to
+    word a log line. So `DrawEntry` has `stop_names()` in place of the
+    field, `Described::make` writes them for the pipeline it hands over,
+    and the title's create of a pipeline, which never read them, is given
+    none. The log's words are unchanged, nothing is skipped, so there is
+    no switch and no hatch. A compute entry's names stay a field: the
+    resolver sizes its `stops` buffer by them, and the entry is taken
+    once. Not in this stage: the names each description's facts copy, the
+    stops themselves (an instruction's text is cloned for each of its
+    stops), the stops and names of compute entries not yet taken, which
+    their bound does not count, and a counter for what the halves hold.
+    Proof: the names of a vertex, a pixel and a mesh entry equal to those
+    written from the lowered program and one a slot, and those a made
+    description hands over, unit tested headless.
+    Run 333 (this change, run 330's settings; headless on the owner's PC):
+    1,975 MiB of Rust heap once the loading is done, against 2,769 in
+    runs 331 and 332 without it, so about 790 MiB less. The run still
+    stopped at the 12,000 MiB cap, at 304 s: in its last 28 s private
+    memory beside the Rust heap grew by about 1.8 GiB while the driver
+    made the pipelines of four compute programs of 1.3 to 1.6 MB at
+    once, which this stage does not touch.
     (67.10) The pool keyed by chunk, `ANACONDA_POOL_VRAM`
     (`Kind::Performance`, default off; default on in step 67.13 once a PC
     run passes the gate of 67.12; the per-view path for pool views is
@@ -7262,39 +7292,64 @@ compute, and drawn from what the waves exported.
     may refuse a pipeline that was drawn. No switch. Proof: compiled for
     Linux; the carried state, the two refusals, the pipelines told apart,
     the count (made, refused, indexed, a failed host) and the line unit
-    tested, each guard removed in turn and its test seen failing. Not run
-    in the game: the fill's colour has never been logged, so the frames may
-    stay black if it is black, as a loading screen's may be. To read from
-    the next run: description 50450's draw line (blend, write mask, depth
-    test, facing asked for) and probe, no refusal "state not carried:
-    rectangle with cull mode 3", whether any says "differ by face", and
-    captures of the loading frames and of the menu frames after them, which
-    it may change too.
-69. Measured: the host's work inside the calls the title makes while it
-    loads. The black frames of step 68 are loading screens, and the title
-    stays on them far longer than it did: its application state 1 came 55 s
-    into run 327 and 14.6 s into run 84, its state 3 at 87 s and 19 s. A
-    title thread that creates a pipeline state waits while the host lowers
-    its shaders: each shader once for its log line, each vertex and pixel
-    pair once for its entries, each compute program for its entry and again
-    for the survey of what it may write. How the time splits is not known,
-    and it is measured before any of it is moved (coding rule 10).
-    `crates/api/src/title_time.rs` counts seven kinds of work, each with
-    its number, total and longest: the whole graphics and compute create
-    calls with their log lines, the four lowerings inside them, and the
-    storage requests served. The parts are also in their whole, and the
-    totals add up every thread's time, so they can pass the clock's. A
-    `[measure] title calls` line follows the memory and sections lines
-    through the run (`ANACONDA_MEMORY_LINE_FRAMES`) and at its end, so the
-    lines before and after the title's state lines give what the loading
-    took. Nothing is skipped, moved or cached; each piece of work costs two
-    clock reads and one short lock. To read from the next run: which of the
-    seven grows with the loading screens. The first candidate to move is
-    the compute write survey, to the first use of its program. Proof:
-    compiled for Linux; each call unit tested to count under its own name
-    and in its order, each timer removed in turn, and names swapped between
-    timers, and the test seen failing. Not run in the game; nothing
-    measured yet.
+    tested, each guard removed in turn and its test seen failing. Run 334
+    (built from cc2d1e0, marked dirty, `ANACONDA_PLACEHOLDER_FILL` off): the
+    fill is made (4,205 draws counted as assumed over 4,880 frames), and no
+    line says "rectangle with cull mode 3" or "differ by face". Its probe reads
+    the layer as opaque black before it (after description 3's draw) and as 0
+    in all four channels after it, at each of five points, so it draws and its
+    colour is transparent black: it empties the UI layer, which 50451 then lays
+    over the swap target with ONE and INV_SRC_ALPHA. So the loading frames stay
+    black (85 of 119 captures by file size, two opened, both 0 in all four
+    channels where run 327's had alpha 255) because the title draws nothing
+    else in them. Two movies are open from 50 s to 81 s, over 21 of the 85, and
+    the host serves a one-frame stand-in for each, so a console may show a
+    picture there. What changed is what the layer hides: the captured menu
+    frames held alpha 255 everywhere in run 329, and of the eight read in run
+    334 six hold 21 to 52 between the menu's bars and two hold 244 (a fade, by
+    the look of it). So the scene can show through once its passes draw. Not
+    seen by a person.
+69. Measured: the host's work inside the calls the title makes while it loads.
+    The black frames of step 68 are loading screens, and the title stays on
+    them far longer than it did: its application state 1 came 55 s into run 327
+    and 14.6 s into run 84, its state 3 at 87 s and 19 s. A title thread that
+    creates a pipeline state waits while the host lowers its shaders: each
+    shader once for its log line (until step 72), each vertex and pixel pair
+    once for its entries, each compute program for its entry and again for the
+    survey of what it may write. How the time splits was not known, and it is
+    measured before any of it is moved (coding rule 10).
+    `crates/api/src/title_time.rs` counts seven kinds of work, each with its
+    number, total and longest: the whole graphics and compute create calls with
+    their log lines, the four lowerings inside them, and the storage requests
+    served. The parts are also in their whole, and the totals add up every
+    thread's time, so they can pass the clock's. A `[measure] title calls` line
+    follows the memory and sections lines through the run
+    (`ANACONDA_MEMORY_LINE_FRAMES`) and at its end, so the lines before and
+    after the title's state lines give what the loading took. Nothing is
+    skipped, moved or cached; each piece of work costs two clock reads and one
+    short lock. Proof: compiled for Linux; each call unit tested to count under
+    its own name and in its order, each timer removed in turn, and names
+    swapped between timers, and the test seen failing. Run 334 (built from
+    cc2d1e0, marked dirty), totals over every thread at its end:
+
+    | Work | Number | Total | Longest |
+    |---|---|---|---|
+    | graphics creates | 81,506 | 494.9 s | 0.2 s |
+    | compute creates | 2,689 | 336.7 s | 3.0 s |
+    | of both, shader reports | 25,501 | 302.8 s | 0.9 s |
+    | of graphics, draw entries | 24,059 | 260.2 s | 0.1 s |
+    | of compute, entries | 2,683 | 102.1 s | 0.7 s |
+    | of compute, write surveys | 2,683 | 135.6 s | 3.0 s |
+    | storage requests | 143,609 | 36.0 s | 0.1 s |
+
+    These calls run through the whole of the loading. Divided by the clock they
+    keep 8 to 15 threads busy with compute creates from 21 s to 49 s, and then
+    close to five with graphics creates from 49 s to 78 s and from 94 s to 156
+    s; 64.2 s of the graphics creates came before the first line at 21 s. 82 of
+    the 85 black captures of step 68 fall in those stretches, which end as the
+    menus come. That the title waits for the calls, and not for something that
+    runs beside them, is likely and not shown. Storage takes under a tenth as
+    much.
 70. A refused plain draw's entries compile before compute entries. Within
     a tier the queue takes compute entries first (step 28), and only mesh
     draws had a tier of their own (step 51), so a plain draw's entries
@@ -7354,6 +7409,78 @@ compute, and drawn from what the waves exported.
     device (a copy of the test that takes that adapter, as Wine has no
     WARP) and runs on WARP in Windows CI. Each of these was seen failing
     with its rule removed or its two tiers swapped. Not run in the game.
+71. Built, the title's barrier on every resource is served. List slot 26
+    (`ResourceBarrier`, §9.2) went unserved, so it marked its list: replay
+    refused every draw, clear and dispatch after it until the list's
+    reset. The dispatch totals line gave slot 26 as the mark of 10,047
+    refused dispatches in run 327 and of 310,130 in run 330. Both are
+    upper bounds on the dispatches this gives back: a list keeps its first
+    mark only, and a dispatch may be refused for its own reason next.
+    The one form every call site read passes is served: one unordered access
+    barrier on a null resource, which orders the unordered access of every
+    resource (`barrier::unordered_on_all`). It records no command, as
+    nothing would read one: every dispatch the host makes already ends in
+    an unordered access barrier and a transition on each region it wrote
+    (`Recorder::dispatch_on_host`), before the next one starts. Each call
+    counts `Hatch::BufferBarrierSkipped`, like slot 146's buffer groups.
+    A buffer copy (slot 15) is still made on the CPU before the replay,
+    not in order with the barrier, and counted `BufferCopyOnCpu`.
+    Any other form stays unserved and marks the list. Unlike a refused
+    slot 146 call, it does not put the resources out of step, because no
+    call of another form is known; make it do so if a run logs one.
+    What this does not do: build ray tracing structures. The title makes
+    these calls around its structure builder's build, copy and load
+    imports, which are still stubs (`Hatch::StubReturned`; only the
+    prebuild sizes are served). The mark used to refuse the work after
+    them. That work now runs over structures that were never built. What it
+    reads there is whatever the title's memory holds, so a wrong shadow,
+    reflection or probe is that gap first. The mark also noted unknown
+    work over every buffer open for unordered access, so an indirect
+    argument read from one later was counted `IndirectSeenPastUnknown` or
+    `IndirectUnseenPastUnknown` (refused only with
+    `ANACONDA_UNKNOWN_STALES_ARGUMENTS` on). A barrier writes nothing, so
+    that note is gone, also where the stubs' missing writes are a real
+    gap. The translator lowers no ray instruction yet, so a wave that
+    reaches one still stops there by name.
+    No switch: the old path only refused more, and
+    `ANACONDA_LIST_UNMARKED` no longer needs 26.
+    Proof: the record check and the handler unit tested headless (the
+    served call counted once, recording nothing, the draw after it not
+    refused for the mark; a count of 0 or 2, a record not readable, another
+    type, a flag, a resource, a later byte set, and recording off each
+    unserved), each check removed once and its test seen failing. The
+    record's size, its type's place and value are asserted against the
+    Windows SDK's, compiled for a Windows target. Not run on WARP or in the
+    game.
+    What a run must show: `Marked by list slot` without slot 26, and which
+    slot marks next (the console's list slots 28, 29 and 30 are unserved
+    too, and not the PC's slots 28 to 30; §9.3 does not name them yet);
+    dispatches refused `Marked` lower, with the reasons they move to; no
+    device removed.
+72. Built: a shader is lowered for its log line only in a run that surveys its
+    shaders. Run 334 gave the shader reports of step 69 302.8 s of the 831.6 s
+    its threads spent in create calls, the most of any part: each distinct
+    shader was lowered whole, as a wave, to write how many instructions were
+    lowered and what stops it on its `[shader]` line, and nothing else read
+    that lowering. `container::report` now makes it, like the survey it is the
+    start of (§10), only with `ANACONDA_SHADER_SURVEY`. Without it the line
+    ends after the stage and size. The lines of the draw and compute entries
+    still say what stops those that are made; what stops a program whose entry
+    is not made (865 compute programs in run 334 have no entry line) takes a
+    survey run to see. No hatch: what is lowered for the title is the same.
+    Expected from the numbers above, at most, as the shader is still read and
+    its evidence written: the compute creates lose 29% of their time and the
+    graphics creates 41% or a little more. What is left is work the title's
+    pipelines need only once they are used. Run 334's replay and resolve lines
+    name 376 of 79,682 descriptions and 987 of 2,682 compute programs; draws
+    refused before the host looks at their description are not in the 376, so
+    how many are used is still to be counted. So the next cut is to make a
+    pipeline's entries, and a program's entry and write survey, at their first
+    use; it changes when descriptions get their numbers and is a step of its
+    own. Proof: compiled for Linux; the line unit tested with and without the
+    survey, and the test seen failing before the change. Not run in the game.
+    To read from the next run: the shader reports' total, and when the title's
+    state 1 and 3 come (50.2 s and 78.3 s in run 334).
 73. Built, a compute program shares its functions from 128 KiB of case
     text, not 1 MiB. Runs 330, 331, 333 and 334 were stopped at the
     12,000 MiB cap 304 to 391 s in, with the driver at compute programs

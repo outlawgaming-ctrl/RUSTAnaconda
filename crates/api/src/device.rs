@@ -287,6 +287,10 @@ const SET_PIPELINE_STATE: usize = 25;
 /// A u32 state outside the pipeline, read as the stencil reference
 /// (`OMSetStencilRef`, run 92's call-site read).
 const OM_SET_STENCIL_REF: usize = 24;
+/// `ResourceBarrier(u32 count, *const D3D12_RESOURCE_BARRIER)`, as on the
+/// PC: each of the 14 call sites read passes one unordered access barrier on
+/// a null resource, as did the 24 calls runs 327, 329 and 330 logged.
+const RESOURCE_BARRIER: usize = 26;
 /// Depth bounds, two floats in xmm1 and xmm2 (run 92).
 const SET_DEPTH_BOUNDS: usize = 70;
 /// A console-only bit of the bound pipeline, in edx (run 92).
@@ -2593,6 +2597,7 @@ const fn list_vtable() -> Vtable {
     v.0[WAIT_MEMORY] = list::wait_memory as *const ();
     v.0[COPY_BUFFER_REGION] = list::copy_buffer_region as *const ();
     v.0[BARRIER] = list::barrier as *const ();
+    v.0[RESOURCE_BARRIER] = list::resource_barrier as *const ();
     v.0[EXECUTE_INDIRECT] = list::execute_indirect as *const ();
     v.0[DISPATCH_MESH] = list::dispatch_mesh as *const ();
     v
