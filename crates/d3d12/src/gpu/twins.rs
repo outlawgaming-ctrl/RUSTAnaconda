@@ -128,6 +128,11 @@ impl CopyList {
             .map_err(|e| format!("cannot reset {owner} list: {e}"))
     }
 
+    /// The list, to record other copies into while it is open.
+    pub(crate) fn recording(&self) -> &ID3D12GraphicsCommandList {
+        &self.list
+    }
+
     /// Records a copy of `bytes` from `source` at `from` to `target` at
     /// `to`.
     ///

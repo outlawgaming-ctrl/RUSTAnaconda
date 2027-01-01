@@ -9,11 +9,13 @@
 
 use super::event::Event;
 use super::queue::Queue;
+use super::timeline::Timeline;
 use crate::placement::Placement;
 use crate::upload_ring::{ring_to_make, texture_layout, Full, TextureLayout, UploadRing};
 use anaconda_pipeline::OPAQUE;
 use anaconda_window::Image;
 use std::mem::ManuallyDrop;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -84,6 +86,36 @@ pub fn transition(
             }),
         },
     }
+}
+
+/// Records a copy of the rows at `placed` in `buffer` over the one level of
+/// `texture`, which is in the copy destination state and goes to `after`.
+///
+/// # Safety
+/// The list is open, and both resources live until the GPU has run it.
+pub(crate) unsafe fn copy_rows(
+    list: &ID3D12GraphicsCommandList,
+    (buffer, placed): (&ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT),
+    texture: &ID3D12Resource,
+    after: D3D12_RESOURCE_STATES,
+) {
+    let from = D3D12_TEXTURE_COPY_LOCATION {
+        // Borrowed pointers: not released when the locations drop.
+        pResource: std::mem::transmute_copy(buffer),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: placed,
+        },
+    };
+    let to = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: std::mem::transmute_copy(texture),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: 0,
+        },
+    };
+    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+    list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, after)]);
 }
 
 /// An aliasing barrier: `after` is used next over memory that `before`
@@ -349,6 +381,31 @@ impl UploadBuffer {
         })
     }
 
+    /// The offset of `bytes` free bytes, once the GPU has read older pieces
+    /// where the ring is full: each wait is on `timeline`, by `event`, and
+    /// told to `waited`. `None` where no wait would free them
+    /// ([`Full::TooLarge`]).
+    pub(crate) fn space(
+        &mut self,
+        timeline: &Timeline,
+        event: &mut Event,
+        bytes: u64,
+        mut waited: impl FnMut(Duration),
+    ) -> Result<Option<u64>, String> {
+        loop {
+            self.ring.retire(timeline.completed());
+            match self.ring.alloc(bytes) {
+                Ok(at) => return Ok(Some(at)),
+                Err(Full::TooLarge) => return Ok(None),
+                Err(Full::WaitFor(value)) => {
+                    let started = Instant::now();
+                    timeline.wait(value, event)?;
+                    waited(started.elapsed());
+                }
+            }
+        }
+    }
+
     /// Writes the `len` bytes at `src` at `offset`.
     ///
     /// # Safety
@@ -357,6 +414,16 @@ impl UploadBuffer {
     pub(crate) unsafe fn write_at(&mut self, offset: u64, src: *const u8, len: usize) {
         debug_assert!(offset + len as u64 <= self.ring.capacity());
         std::ptr::copy_nonoverlapping(src, self.mapped.add(offset as usize), len);
+    }
+
+    /// The `len` bytes at `offset`, to write; reading them is slow.
+    ///
+    /// # Safety
+    /// The ring handed out `len` bytes from `offset` and the GPU is done
+    /// with them.
+    pub(crate) unsafe fn piece(&mut self, offset: u64, len: usize) -> &mut [u8] {
+        debug_assert!(offset + len as u64 <= self.ring.capacity());
+        std::slice::from_raw_parts_mut(self.mapped.add(offset as usize), len)
     }
 
     /// Writes `src`'s rows at `offset` with `layout`'s row pitch.
@@ -455,17 +522,14 @@ impl Blitter {
         }
         loop {
             let upload = self.upload.as_mut().ok_or("no upload ring")?;
-            upload.ring.retire(queue.timeline().completed());
-            match upload.ring.alloc(layout.bytes) {
-                Ok(offset) => return Ok(offset),
-                Err(Full::WaitFor(value)) => queue.timeline().wait(value, &mut self.event)?,
-                Err(Full::TooLarge) => {
-                    // Room held by pieces of a submission never made (a
-                    // frame whose recording failed): start a ring afresh.
-                    let size = upload.ring.capacity();
-                    self.remake_upload(queue, size)?;
-                }
+            let (timeline, event) = (queue.timeline(), &mut self.event);
+            if let Some(offset) = upload.space(timeline, event, layout.bytes, |_| ())? {
+                return Ok(offset);
             }
+            // Room held by pieces of a submission never made (a frame whose
+            // recording failed): start a ring afresh.
+            let size = upload.ring.capacity();
+            self.remake_upload(queue, size)?;
         }
     }
 
@@ -599,29 +663,15 @@ impl Blitter {
         let upload = self.upload.as_mut().ok_or("no upload ring")?;
         upload.write(offset, layout, src);
         let texture = &self.texture.as_ref().ok_or("no frame texture")?.resource;
-        let from = D3D12_TEXTURE_COPY_LOCATION {
-            // Borrowed pointers: not released when the locations drop.
-            pResource: unsafe { std::mem::transmute_copy(&upload.resource) },
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                    Offset: offset,
-                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                        Format: FRAME_FORMAT,
-                        Width: width,
-                        Height: height,
-                        Depth: 1,
-                        RowPitch: u32::try_from(layout.row_pitch)
-                            .map_err(|_| format!("frame {width}x{height}: rows too wide"))?,
-                    },
-                },
-            },
-        };
-        let to = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: unsafe { std::mem::transmute_copy(texture) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                SubresourceIndex: 0,
+        let rows = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: offset,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: FRAME_FORMAT,
+                Width: width,
+                Height: height,
+                Depth: 1,
+                RowPitch: u32::try_from(layout.row_pitch)
+                    .map_err(|_| format!("frame {width}x{height}: rows too wide"))?,
             },
         };
         // SAFETY: both resources live until the submission's fence passes;
@@ -632,12 +682,12 @@ impl Blitter {
                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-            list.ResourceBarrier(&[transition(
+            copy_rows(
+                list,
+                (&upload.resource, rows),
                 texture,
-                D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-            )]);
+            );
         }
         Ok(())
     }

@@ -34,11 +34,9 @@ use super::pool::PoolTwin;
 use super::timeline::Timeline;
 use super::twins::CopyList;
 use crate::fence_event::FENCE_REMOVED;
-use crate::upload_ring::Full;
 use anaconda_memory::pool::PoolCounts;
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Instant;
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device};
 
 /// A copy list, the copier's fence value after its last run, and the twins
@@ -176,18 +174,14 @@ impl PoolCopier {
     /// open list on the queue when its own pieces fill it.
     fn piece(&mut self, queue: &ID3D12CommandQueue, len: u64) -> Result<u64, String> {
         loop {
-            self.staging.ring.retire(self.fence.completed());
-            match self.staging.ring.alloc(len) {
-                Ok(at) => return Ok(at),
-                // Signalled already: the copier only closes what it put on
-                // the queue.
-                Err(Full::WaitFor(value)) => {
-                    let started = Instant::now();
-                    self.fence.wait(value, &mut self.event)?;
-                    self.counts.staging_waited(started.elapsed());
-                }
-                Err(Full::TooLarge) if self.open.is_some() => self.flush(queue)?,
-                Err(Full::TooLarge) => {
+            // It waits on values signalled already: the copier only closes
+            // what it put on the queue.
+            let (fence, event) = (&self.fence, &mut self.event);
+            let waited = |took| self.counts.staging_waited(took);
+            match self.staging.space(fence, event, len, waited)? {
+                Some(at) => return Ok(at),
+                None if self.open.is_some() => self.flush(queue)?,
+                None => {
                     return Err(format!(
                         "a piece of {len:#x} bytes does not fit the staging ring of {:#x}",
                         self.staging.ring.capacity()

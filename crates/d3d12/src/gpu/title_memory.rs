@@ -2029,13 +2029,13 @@ impl TitleHeaps {
         descriptions: Arc<dyn Descriptions>,
         listed: BTreeSet<usize>,
     ) -> Result<TitleHeaps, String> {
-        let device = self.device.clone();
+        let device = &self.device;
         let draws = self
             .draws
             .get_or_insert_with(|| Arc::new(Mutex::new(DrawPipelines::new(device.clone()))))
             .clone();
         let resolver = Arc::new(DrawResolver::new(
-            device,
+            gpu.clone(),
             descriptions,
             listed,
             draws,

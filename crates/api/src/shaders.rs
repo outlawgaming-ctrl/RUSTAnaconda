@@ -1458,6 +1458,7 @@ fn host_program(entry: ComputeEntry, dumped: bool) -> ComputeProgram {
             past_bound_zero: entry.past_bound_zero,
             lds_assumed: entry.lds_assumed,
             placeholder: false,
+            loaded: false,
         },
     }
 }
@@ -3642,6 +3643,7 @@ pub(crate) mod tests {
                     past_bound_zero,
                     lds_assumed,
                     placeholder: false,
+                    loaded: false,
                 },
             };
             assert_eq!(host_program(entry, true), program);

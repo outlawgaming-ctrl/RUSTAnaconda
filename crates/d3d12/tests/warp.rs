@@ -554,6 +554,7 @@ void main(triangle Corner corners[{CORNERS}], inout TriangleStream<Corner> outpu
                 fetch_assumed: false,
                 interpolation_assumed: false,
                 placeholder: false,
+                loaded: false,
                 fill: false,
                 images: [None; 2],
             },

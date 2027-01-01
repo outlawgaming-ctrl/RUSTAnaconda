@@ -739,6 +739,9 @@ pub struct Arguments {
     /// Whether the draw's targets' earlier contents count and are not
     /// carried (`Hatch::PlaceholderTexture`).
     pub placeholder: bool,
+    /// Whether the draw reads a texture loaded from title memory
+    /// (`Hatch::TextureLoadAssumed`).
+    pub loaded: bool,
     /// Whether the first render target is cleared to
     /// [`PLACEHOLDER_FILL`] before the draw: only for a placeholder draw,
     /// behind `ANACONDA_PLACEHOLDER_FILL`.
@@ -1576,7 +1579,7 @@ fn log_pieces_at_end(seen_inside: bool, resolve: &dyn Resolve, ran: usize) {
 ///
 /// `list` is open, `texture` is in `state` where the copies run, and both
 /// resources outlive the list's run.
-unsafe fn record_copies(
+pub(super) unsafe fn record_copies(
     list: &ID3D12GraphicsCommandList,
     texture: &ID3D12Resource,
     subresource: u32,
@@ -2375,6 +2378,7 @@ impl Recorder<'_> {
             fetch_assumed: arguments.fetch_assumed,
             interpolation_assumed: arguments.interpolation_assumed,
             placeholder: arguments.placeholder,
+            loaded: arguments.loaded,
             mesh_launch_assumed: false,
             mesh_indirect_assumed: false,
         })
@@ -2461,6 +2465,7 @@ impl Recorder<'_> {
             fetch_assumed: false,
             interpolation_assumed: arguments.draw.interpolation_assumed,
             placeholder: arguments.draw.placeholder,
+            loaded: arguments.draw.loaded,
             mesh_launch_assumed: true,
             mesh_indirect_assumed: false,
         })

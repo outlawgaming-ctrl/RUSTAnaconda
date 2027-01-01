@@ -6,7 +6,8 @@
 //!
 //! Positions only grow; a position modulo the capacity is its offset. A
 //! piece never wraps past the end: the bytes left at the end are skipped
-//! and come back with the submission they were skipped in.
+//! and come back with the submission they were skipped in, or at once when
+//! nothing is in use.
 
 use std::collections::VecDeque;
 
@@ -34,6 +35,18 @@ pub struct TextureLayout {
     pub bytes: u64,
 }
 
+impl TextureLayout {
+    /// The layout of `rows` rows, at least one, of `row_bytes` each.
+    pub fn of_rows(row_bytes: u64, rows: u64) -> TextureLayout {
+        let row_pitch = row_bytes.next_multiple_of(ROW_PITCH_ALIGN);
+        TextureLayout {
+            row_pitch,
+            row_bytes,
+            bytes: row_pitch * (rows - 1) + row_bytes,
+        }
+    }
+}
+
 /// The layout of a `width` x `height` RGBA8 image in the ring; none for an
 /// empty one.
 pub fn texture_layout(width: u32, height: u32) -> Option<TextureLayout> {
@@ -41,12 +54,7 @@ pub fn texture_layout(width: u32, height: u32) -> Option<TextureLayout> {
         return None;
     }
     let row_bytes = u64::from(width) * PIXEL_BYTES;
-    let row_pitch = row_bytes.next_multiple_of(ROW_PITCH_ALIGN);
-    Some(TextureLayout {
-        row_pitch,
-        row_bytes,
-        bytes: row_pitch * (u64::from(height) - 1) + row_bytes,
-    })
+    Some(TextureLayout::of_rows(row_bytes, height.into()))
 }
 
 /// Why a piece could not be handed out.
@@ -108,11 +116,18 @@ impl UploadRing {
         }
         let offset = self.head % self.capacity;
         // Skip the end of the ring when the piece would run past it.
-        let skip = if offset + size > self.capacity {
+        let mut skip = if offset + size > self.capacity {
             self.capacity - offset
         } else {
             0
         };
+        // With nothing in use the end is not waited for either: the ring
+        // starts again, so that a piece of its whole size always fits.
+        if self.in_use() == 0 {
+            self.head += skip;
+            self.tail = self.head;
+            skip = 0;
+        }
         if self.in_use() + skip + size > self.capacity {
             return Err(match self.closed.front() {
                 Some(&(fence, _)) => Full::WaitFor(fence),
@@ -234,13 +249,37 @@ mod tests {
         assert_eq!(r.alloc(3 * P), Ok(0));
         r.close(1);
         r.retire(1);
-        // One placement left at the end; two do not fit there, so the end
-        // is skipped and the piece starts at offset 0.
+        // One placement left at the end; two do not fit there.
         assert_eq!(r.alloc(2 * P), Ok(0));
-        assert_eq!(r.in_use(), 3 * P, "the skipped end counts as used");
+        assert_eq!(r.in_use(), 2 * P);
+    }
+
+    #[test]
+    fn a_skipped_end_comes_back_with_its_submission() {
+        let mut r = UploadRing::new(4 * P).unwrap();
+        assert_eq!(r.alloc(2 * P), Ok(0));
+        r.close(1);
+        assert_eq!(r.alloc(P), Ok(2 * P));
         r.close(2);
+        r.retire(1);
+        assert_eq!(r.alloc(2 * P), Ok(0));
+        assert_eq!(r.in_use(), 4 * P, "the skipped end counts as used");
+        r.close(3);
+        r.retire(3);
+        assert_eq!(r.in_use(), 0);
+    }
+
+    #[test]
+    fn a_ring_with_nothing_in_use_holds_a_piece_of_its_whole_size() {
+        let mut r = UploadRing::new(4 * P).unwrap();
+        assert_eq!(r.alloc(P), Ok(0));
+        r.close(1);
+        r.retire(1);
+        assert_eq!(r.alloc(4 * P), Ok(0));
+        r.close(2);
+        assert_eq!(r.alloc(P), Err(Full::WaitFor(2)));
         r.retire(2);
-        assert_eq!(r.in_use(), 0, "and comes back with its submission");
+        assert_eq!(r.in_use(), 0);
     }
 
     #[test]

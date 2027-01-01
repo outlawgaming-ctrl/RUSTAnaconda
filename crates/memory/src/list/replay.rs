@@ -693,6 +693,10 @@ pub struct Executed {
     /// and the draw may not overwrite (`Hatch::PlaceholderTexture`,
     /// first-draw PR K item 5).
     pub draws_placeholder: u64,
+    /// Made draws that read a texture loaded from title memory
+    /// (`Hatch::TextureLoadAssumed`, docs/shader-draw-form.md §12.4 step
+    /// 89).
+    pub draws_loaded: u64,
     /// Made mesh draws, whose waves are launched by assumed launch facts
     /// (`Hatch::MeshLaunchAssumed`, docs/shader-draw-form.md §12.4 step 4).
     pub draws_mesh_launch_assumed: u64,
@@ -723,6 +727,10 @@ pub struct Executed {
     /// (`MadeDispatch::placeholder`, `Hatch::PlaceholderTexture`,
     /// docs/shader-draw-form.md §12.4 step 87).
     pub dispatches_placeholder: u64,
+    /// Made dispatches that read a texture loaded from title memory
+    /// (`MadeDispatch::loaded`, `Hatch::TextureLoadAssumed`,
+    /// docs/shader-draw-form.md §12.4 step 89).
+    pub dispatches_loaded: u64,
     /// Indirect draws and dispatches whose count read 0 in x, y or z, from
     /// a buffer the CPU writes or one read fresh: D3D12 runs nothing for
     /// them, so they are neither made nor refused.
@@ -901,6 +909,7 @@ impl Executed {
                 self.draws_fetch_assumed += u64::from(made.fetch_assumed);
                 self.draws_interpolation_assumed += u64::from(made.interpolation_assumed);
                 self.draws_placeholder += u64::from(made.placeholder);
+                self.draws_loaded += u64::from(made.loaded);
                 self.draws_mesh_launch_assumed += u64::from(made.mesh_launch_assumed);
                 self.draws_mesh_indirect_assumed += u64::from(made.mesh_indirect_assumed);
             }
@@ -930,7 +939,7 @@ impl Executed {
     /// finish: what it recorded is not shown to have been made (the GPU
     /// may have run some of it), so every made draw, clear and dispatch is
     /// counted refused for [`Unresolved::Host`], and none waited, approximated,
-    /// drew a placeholder, launched a mesh wave, read an indirect count,
+    /// drew a placeholder or a loaded texture, launched a mesh wave, read an indirect count,
     /// assumed a depth pyramid or reached a stop.
     pub fn host_failed(mut self) -> Executed {
         self.draws_refused
@@ -961,6 +970,7 @@ impl Executed {
         self.draws_interpolation_assumed = 0;
         self.draws_rectangle_cull_assumed = 0;
         self.draws_placeholder = 0;
+        self.draws_loaded = 0;
         self.draws_mesh_launch_assumed = 0;
         self.draws_mesh_indirect_assumed = 0;
         self.dispatches_indirect_assumed = 0;
@@ -968,6 +978,7 @@ impl Executed {
         self.dispatches_past_bound_zero = 0;
         self.dispatches_lds_assumed = 0;
         self.dispatches_placeholder = 0;
+        self.dispatches_loaded = 0;
         self.stops_reached = 0;
         self.step_limits_hit = 0;
         self.slots_in_no_commit = 0;
@@ -1284,6 +1295,9 @@ pub struct Made {
     /// Whether its targets' earlier contents count and the host does not
     /// carry them.
     pub placeholder: bool,
+    /// Whether it read a texture loaded from title memory
+    /// (`Hatch::TextureLoadAssumed`).
+    pub loaded: bool,
     /// Whether it is a mesh draw, whose waves are launched by assumed
     /// launch facts (`Hatch::MeshLaunchAssumed`).
     pub mesh_launch_assumed: bool,
@@ -1310,6 +1324,9 @@ pub struct MadeDispatch {
     /// Whether it read an image nothing on the host had written
     /// (`Hatch::PlaceholderTexture`, step 87).
     pub placeholder: bool,
+    /// Whether it read a texture loaded from title memory
+    /// (`Hatch::TextureLoadAssumed`, step 89).
+    pub loaded: bool,
 }
 
 /// Where a dispatch's group counts come from.
@@ -2221,6 +2238,7 @@ fn dispatch(
             executed.dispatches_past_bound_zero += u64::from(made.past_bound_zero);
             executed.dispatches_lds_assumed += u64::from(made.lds_assumed);
             executed.dispatches_placeholder += u64::from(made.placeholder);
+            executed.dispatches_loaded += u64::from(made.loaded);
             // A stopped wave writes part of what its program may: the
             // refused dispatch's rule (§12.4 step 29).
             let writes = writes_named((recording, index), bound, false);
@@ -6548,14 +6566,16 @@ mod tests {
                 executed.dispatches_past_bound_zero,
                 executed.dispatches_lds_assumed,
                 executed.dispatches_placeholder,
+                executed.dispatches_loaded,
             ]
         };
-        for n in 0..4 {
+        for n in 0..5 {
             let made_dispatch = MadeDispatch {
                 depth_assumed: n == 0,
                 past_bound_zero: n == 1,
                 lds_assumed: n == 2,
                 placeholder: n == 3,
+                loaded: n == 4,
             };
             let mut host = Fake {
                 made_dispatch,
@@ -6563,10 +6583,10 @@ mod tests {
             };
             let executed = replay(&[&r, &r], &mut host);
             assert_eq!(executed.dispatches_made, 2);
-            let mut once_each = [0; 4];
+            let mut once_each = [0; 5];
             once_each[n] = 2;
             assert_eq!(counted(executed), once_each, "{made_dispatch:?}");
-            assert_eq!(counted(executed.host_failed()), [0; 4]);
+            assert_eq!(counted(executed.host_failed()), [0; 5]);
             // A host that makes none refuses it: nothing ran.
             let mut host = Fake {
                 made_dispatch,
@@ -6574,7 +6594,7 @@ mod tests {
             };
             let refused = replay(&[&r], &mut host);
             assert_eq!(refused.dispatches_refused.of(Unresolved::Compute), 1);
-            assert_eq!(counted(refused), [0; 4]);
+            assert_eq!(counted(refused), [0; 5]);
         }
     }
 
@@ -7875,6 +7895,7 @@ mod tests {
                     fetch_assumed: true,
                     interpolation_assumed: true,
                     placeholder: false,
+                    loaded: true,
                     mesh_launch_assumed: false,
                     mesh_indirect_assumed: false,
                 }),
@@ -7885,6 +7906,7 @@ mod tests {
                     fetch_assumed: false,
                     interpolation_assumed: false,
                     placeholder: true,
+                    loaded: false,
                     mesh_launch_assumed: false,
                     mesh_indirect_assumed: false,
                 }),
@@ -7899,6 +7921,7 @@ mod tests {
             (executed.draws_approximate, executed.draws_placeholder),
             (2, 1)
         );
+        assert_eq!(executed.draws_loaded, 1);
         assert_eq!(executed.draws_fetch_assumed, 1);
         assert_eq!(executed.draws_interpolation_assumed, 1);
         assert_eq!(executed.draws_refused.of(Unresolved::Topology), 1);
@@ -7970,6 +7993,7 @@ mod tests {
             draws_interpolation_assumed: 1,
             draws_rectangle_cull_assumed: 1,
             draws_placeholder: 2,
+            draws_loaded: 2,
             stops_reached: 4,
             step_limits_hit: 2,
             slots_in_no_commit: 2,
@@ -7987,12 +8011,13 @@ mod tests {
             (0, 0, 0)
         );
         assert_eq!(
-            (
+            [
                 failed.draws_approximate,
                 failed.draws_fetch_assumed,
                 failed.draws_interpolation_assumed,
                 failed.draws_rectangle_cull_assumed,
                 failed.draws_placeholder,
+                failed.draws_loaded,
                 failed.stops_reached,
                 failed.step_limits_hit,
                 failed.slots_in_no_commit,
@@ -8000,8 +8025,8 @@ mod tests {
                 failed.heap_record_regions,
                 failed.heap_records_not_given,
                 failed.regions_learned_from_stop
-            ),
-            (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+            ],
+            [0; 13],
             "nothing counted for work not shown to have run"
         );
         assert_eq!(failed.draws_refused.of(Unresolved::Host), 3);
