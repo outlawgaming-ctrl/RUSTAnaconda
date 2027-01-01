@@ -7460,8 +7460,9 @@ compute, and drawn from what the waves exported.
     that note is gone, also where the stubs' missing writes are a real
     gap. The translator lowers no ray instruction yet, so a wave that
     reaches one still stops there by name.
-    No switch: the old path only refused more, and
-    `ANACONDA_LIST_UNMARKED` no longer needs 26.
+    No switch: the new path is the more exact one (step 81 says which work
+    a mark let through may now be refused), and `ANACONDA_LIST_UNMARKED` no
+    longer needs 26.
     Proof: the record check and the handler unit tested headless (the
     served call counted once, recording nothing, the draw after it not
     refused for the mark; a count of 0 or 2, a record not readable, another
@@ -7851,29 +7852,39 @@ compute, and drawn from what the waves exported.
     so the state after the call is the state before it, and a refused
     indirect draw leaves just what a refused direct draw leaves. No target
     changes its state, no buffer becomes stale, and the draw is counted. The
-    gap both share: replay follows the buffer writes of dispatches only. 482
-    of the 81,506 draw entry lines of run 334 name a store among what stops
-    them (474 a `buffer_store_dword` in the vertex program, 8 an
-    `image_atomic_or` in the pixel one), and there may be more, as a line
-    names only the first stops. If a refused draw was to write an indirect
-    argument that way, the argument is read as if nothing was missing. The
-    mark used to note unknown work over every buffer open for unordered
-    access, which counted such a read as `IndirectSeenPastUnknown` or
-    `IndirectUnseenPastUnknown` (refused only with
-    `ANACONDA_UNKNOWN_STALES_ARGUMENTS` on). Those counts fall for that
+    gap both share: replay follows the buffer writes of dispatches only. 474
+    of the 56,025 draw entry lines of run 334 that are not a mesh pipeline's
+    name a `buffer_store_dword` among what stops the vertex program, and
+    there may be more, as a line names only the first stops. If a refused
+    draw was to write an indirect argument that way, the argument is read as
+    if nothing was missing. The mark used to note unknown work over every
+    buffer open for unordered access, which counted such a read as
+    `IndirectSeenPastUnknown` or `IndirectUnseenPastUnknown` (refused only
+    with `ANACONDA_UNKNOWN_STALES_ARGUMENTS` on). Those counts fall for that
     reason too. Whether any draw of the title writes an argument was not
     looked into.
     What still marks the list: more than one command or none, a count
     buffer, an argument buffer that is not ours, a signature of several
     arguments or of one that is no draw or dispatch, and a call while not
     recording.
-    No switch: the old path only refused more. The hatch moves: the call
-    was `GraphicsNotServed`, and is now `DrawDropped`, once, at the execute
-    or at the reset of a list no execute took. Before, no count held these
-    draws as dropped. One whose instance count the GPU leaves at 0 would
-    draw nothing and is counted too, since nobody reads the count. The calls
-    leave the "not served" lines, and the log says `a draw refused:
-    DrawIndirect` once a run.
+    No switch: the new path is the more exact one. But it does not only make
+    more: some work the mark let through may now be refused. After the mark
+    a dispatch was refused as `Marked`, its tables not read (but for the
+    first few, for the log), and its writes counted as unknown. So an
+    indirect argument that a later list read from the same open buffer was
+    still read, and its dispatch or mesh draw made. Now the queue reads the
+    tables of that dispatch. When it is refused for its own reason, or is
+    made and one of its waves stops, the bytes its writable views name may
+    be left stale, and the later call is then refused as
+    `ComputeIndirectStale` or `MeshIndirectStale`. The views read can also
+    show that the title's GPU writes an argument that before was read as the
+    CPU's (`Writer::Unseen`); it then falls under the same rule.
+    The hatch moves: the call was `GraphicsNotServed`, and is now
+    `DrawDropped`, once, at the execute or at the reset of a list no execute
+    took. Before, no count held these draws as dropped. One whose instance
+    count the GPU leaves at 0 would draw nothing and is counted too, since
+    nobody reads the count. The calls leave the "not served" lines, and the
+    log says `a draw refused: DrawIndirect` once a run.
     Proof: unit tested headless. The two forms are recorded and mark
     nothing, and every other form above marks; an indirect draw is refused
     by its name with nothing bound, with a draw's whole state and under a
@@ -7889,7 +7900,11 @@ compute, and drawn from what the waves exported.
     draws', mesh dispatches' and dispatches' lines (if 61 stays, the "not
     served" lines of method 61 show the form); `DrawIndirect` in "draws
     refused so far", which is how many such draws come before any mark; and
-    the reasons the freed work moves to. In run 334 the four logged calls
+    the reasons the freed work moves to. `ComputeIndirectStale` and
+    `MeshIndirectStale` may rise and fewer indirect dispatches and mesh
+    draws may be made, for the reason above; that alone is no regression.
+    Run 334 counted 1,127,176 `IndirectSeenPastUnknown` reads by its end,
+    from unknown work of every kind. In run 334 the four logged calls
     followed a bind of a pipeline whose pixel entry was not made
     (`attribute 8 is not linked`), so making these draws needs that solved
     too, besides reading their 16 or 20 bytes in command order.

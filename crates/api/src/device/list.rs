@@ -3105,8 +3105,8 @@ mod tests {
             assert_eq!(marked(off).1, Some(EXECUTE_INDIRECT), "not recording");
         }
         // Each other argument type of the PC, alone: buffer views, root
-        // values and rays.
-        for kind in 3..INDIRECT_DISPATCH_MESH {
+        // values, rays, and the incrementing constant, 11.
+        for kind in (3..INDIRECT_DISPATCH_MESH).chain([11]) {
             let l = list();
             let words = w(&[signature(Some(vec![kind])), 1, arguments]);
             assert_eq!(executed_indirect(true, l, words), E_NOTIMPL, "{kind}");
