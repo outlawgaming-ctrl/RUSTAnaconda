@@ -42,9 +42,7 @@ use crate::state::{
 };
 use crate::{Cost, COMPUTE_REGIONS_FIRST};
 use anaconda_rdna::table::{Field, LiteralClass};
-use anaconda_rdna::{
-    decode_wave, Encoding, InputMods, Instruction, Modifiers, Operand, Value, Wave,
-};
+use anaconda_rdna::{decode_wave, Encoding, Instruction, Modifiers, Operand, Value, Wave};
 use anaconda_wave::access::{vgpr, LaneSource, Register, Source, DWORD_BITS};
 use anaconda_wave::export::{Plan, REPEATED};
 use anaconda_wave::fetch::{self, unorm8_table, Format, FETCH_RANGE, UNORM8_VALUES};
@@ -78,10 +76,10 @@ use anaconda_wave::memory::{
 use anaconda_wave::mesh::SECOND_ALLOC;
 use anaconda_wave::mix::{self, Part};
 use anaconda_wave::scalar::{
-    self, destination, immediate, is_64, set_mode, Condition, Control, Saved, ADD_CONSTANT,
-    CLEAR_BIT, CLEAR_BIT_64, CONDITIONAL_MOVE, CONDITIONAL_MOVE_64, COUNTER_WAITS, EXTRACT_FIELD,
-    EXTRACT_SIGNED_FIELD, FIELD_WIDTH, MOVE_CONSTANT, MULTIPLY_CONSTANT, PURE, SET_BIT, SET_BIT_64,
-    SET_REGISTER, SIGNED_FIELD_END,
+    self, compare_constant, compared_constant, destination, immediate, is_64, set_mode, Condition,
+    Control, Saved, ADD_CONSTANT, CLEAR_BIT, CLEAR_BIT_64, CONDITIONAL_MOVE, CONDITIONAL_MOVE_64,
+    COUNTER_WAITS, EXTRACT_FIELD, EXTRACT_SIGNED_FIELD, FIELD_WIDTH, MOVE_CONSTANT,
+    MULTIPLY_CONSTANT, PURE, SET_BIT, SET_BIT_64, SET_REGISTER, SIGNED_FIELD_END,
 };
 use anaconda_wave::sdwa::{self, SubDword, Unused};
 use anaconda_wave::store::{
@@ -746,7 +744,7 @@ impl<'a> Emitter<'a> {
             Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 => {
                 self.vector(at, inst, name)
             }
-            Encoding::Vop3p if name == mix::NAME => self.mix(inst),
+            Encoding::Vop3p => self.mix(inst, name),
             Encoding::Ds => self.data_share(at, inst, name),
             Encoding::Exp => self.exported(inst),
             Encoding::Smem => self.scalar_load(inst, name),
@@ -1772,7 +1770,8 @@ precise float2 along_y = p10 * d.z + p20 * d.w;
         // SDWA's fields (`anaconda_wave::sdwa`), on lane-wise integer
         // opcodes and the conversions of an integer to a float and between
         // float sizes only: the interpreter refuses it elsewhere. A half
-        // float result has them without SDWA.
+        // float result has them without SDWA, and so do the sources of
+        // `v_pack_b32_f16`, by op_sel.
         let sub_dword = SubDword::of(inst, op).ok()?;
         let selects = sub_dword.map_or(String::new(), |sub| {
             let [(a, a_sext), (b, b_sext)] = sub.sources;
@@ -1869,10 +1868,12 @@ precise float2 along_y = p10 * d.z + p20 * d.w;
         })
     }
 
-    /// `v_fma_mix_f32` (`anaconda_wave::mix`): each source read whole, its
-    /// part widened, then its abs and neg, and the float unit's fused
-    /// multiply-add of the three, clamped where the instruction says.
-    fn mix(&mut self, inst: &Instruction) -> Option<Body> {
+    /// A fused multiply-add of mixed precision (`anaconda_wave::mix`): each
+    /// source read whole, its part widened, then its abs and neg, and the
+    /// float unit's fused multiply-add of the three, clamped where the
+    /// instruction says and rounded into a word for a half-float result.
+    fn mix(&mut self, inst: &Instruction, name: &str) -> Option<Body> {
+        let written = mix::result(name)?.written();
         self.cost.lane_loops += 1;
         let parts = mix::parts(inst).ok()?;
         let (destinations, sources) = split(inst);
@@ -1882,15 +1883,11 @@ precise float2 along_y = p10 * d.z + p20 * d.w;
         let mut values = Vec::new();
         let everies = ["every_a", "every_b", "every_c"];
         for ((source, part), every) in sources.iter().zip(parts).zip(everies) {
-            let whole = Operand {
-                input: InputMods::default(),
-                ..source.clone()
-            };
-            let bits = self.lane_source(inst, &whole, every, &mut compute)?;
+            let bits = self.lane_source(inst, &mix::whole(source, part), every, &mut compute)?;
             let single = match part {
                 Part::Single => bits,
-                Part::LowHalf => format!("float_of_half({bits} & 0xffffu)"),
-                Part::HighHalf => format!("float_of_half({bits} >> 16u)"),
+                Part::LowHalf => format!("widened_half({bits})"),
+                Part::HighHalf => format!("widened_half({bits} >> 16u)"),
             };
             let (abs, neg) = (source.input.abs, source.input.neg);
             values.push(format!("float_modified({single}, {abs}, {neg})"));
@@ -1898,8 +1895,12 @@ precise float2 along_y = p10 * d.z + p20 * d.w;
         let clamp = matches!(inst.modifiers, Modifiers::Vop3p { clamp: true, .. });
         let fused = float::FUSED;
         let gather = self.float_gather(inst, mix::NAME, &fused, clamp, &values[2], 0);
+        let value = written.map_or("value".to_string(), |word| {
+            let rounded = format!("half_rounded(value, {TOWARD_ZERO})");
+            sdwa_place(&rounded, word, &format!("ld({first}u + lane)"))
+        });
         let lane = format!(
-            "uint a = {};\nuint b = {};\n{gather}if (why == 0u)\n{{\nlane_result[lane] = value;\nwritten |= lane_mask(lane);\n}}\n",
+            "uint a = {};\nuint b = {};\n{gather}if (why == 0u)\n{{\nlane_result[lane] = {value};\nwritten |= lane_mask(lane);\n}}\n",
             values[0], values[1]
         );
         compute += &each_active_lane(&lane);
@@ -2805,6 +2806,9 @@ fn scalar(inst: &Instruction, name: &str) -> Option<Body> {
     if let Some((operation, _, saved)) = scalar::exec_op(inst) {
         return exec_op(inst, operation, *saved);
     }
+    if let Some((relation, _)) = compare_constant(name) {
+        return compare_with(inst, relation);
+    }
     match name {
         MOVE_CONSTANT => return move_constant(inst),
         MULTIPLY_CONSTANT => return multiply_constant(inst),
@@ -2875,6 +2879,21 @@ fn move_constant(inst: &Instruction) -> Option<Body> {
             value(Source::Constant(constant), false)
         ),
         commit: write(inst, destination(inst).ok()?, "value")?,
+        refusals: Vec::new(),
+    })
+}
+
+/// A compare of the destination field's register with the instruction's
+/// constant, by the function of the compare of two registers, `relation`.
+fn compare_with(inst: &Instruction, relation: &str) -> Option<Body> {
+    let constant = Source::Constant(compared_constant(inst).ok()?.into());
+    Some(Body {
+        compute: format!(
+            "bool scc = false;\n{relation}({}, {}, scc);\n",
+            read(inst, destination(inst).ok()?)?,
+            value(constant, false)
+        ),
+        commit: "st(SCC, scc ? 1u : 0u);\n".to_string(),
         refusals: Vec::new(),
     })
 }

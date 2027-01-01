@@ -452,6 +452,42 @@ pub const FLOWS: &[&[u32]] = &[
         0x040a_0300,
         ENDPGM,
     ],
+    // Half floats as results: v5 = 0x3f801800, between two half floats,
+    // v6 = v0's low byte as a float; the same write of 3, v_fma_mixlo_f16
+    // v1, v6, v5, 1.0, the write of 0, and v_fma_mixhi_f16 of the same. So
+    // v1 holds one sum rounded both ways. Then its halves change places,
+    // v_pack_b32_f16 v7, v1, v1 op_sel:[1,0,0], and v_fma_mix_f32 v8, v1,
+    // v7, v1 op_sel:[1,0,0] op_sel_hi:[1,1,1] reads them.
+    &[
+        0x7e0a_02ff,
+        0x3f80_1800,
+        0x7e0c_2300,
+        0xba80_0881,
+        0x0000_0003,
+        0xcc21_0001,
+        0x03ca_0b06,
+        0xba80_0881,
+        0x0000_0000,
+        0xcc22_0001,
+        0x03ca_0b06,
+        0xd711_0807,
+        0x0002_0301,
+        0xcc20_4808,
+        0x1c06_0f01,
+        ENDPGM,
+    ],
+    // A choice by a compare with a constant, s_cmpk_lt_i32 s0, 0xfffe
+    // (below -2) and s_cselect_b32 s4, s1, s2; and a branch by one,
+    // s_cmpk_lt_u32 s0, 0xfffe (below 65534) and s_cbranch_scc1 over
+    // s_mov_b32 s5, 1.
+    &[
+        0xb380_fffe,
+        0x8504_0201,
+        0xb680_fffe,
+        0xbf85_0001,
+        0xbe85_0381,
+        ENDPGM,
+    ],
     // s_mov_b64 exec, -1, then a lane instruction: v_mov_b32 v1, 7, and
     // one the interpreter refuses whatever a wave holds (v_sin_f16 v0,
     // v1). A wave launched with one lane stops at either for the lanes

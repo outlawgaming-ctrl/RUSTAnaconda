@@ -38,20 +38,21 @@
 //! ([`scalar::set_mode`]), and the 32-bit
 //! integer vector ALU (the high dword of a product and a shift and add of
 //! three sources among it), the pack of two single floats into half floats
-//! and the converts of one to and from a half float, a
+//! or of two half floats, the converts of one to and from a half float, a
 //! pixel shader's read and interpolation of an attribute, of single or of
 //! half floats ([`input`]), exports
 //! ([`export`]), and a mesh group's barrier, allocation request and
 //! meaning ([`mesh`]). Of single-float arithmetic ([`float`]) it runs sums,
-//! products, the fused multiply-add, minimum, maximum and median, the
-//! roundings to a whole number, the fraction, the conversions to and from
-//! 32-bit integers and from a byte, the 16 compares, the reciprocal, the
-//! roots, the power of two, the base-two logarithm, the sine and the cosine,
-//! with the abs, neg and clamp modifiers of VOP3, for the values whose result
-//! does not depend on the console's float mode: a NaN, a denormal and a
-//! few more cases are refused by value.
-//! The other float opcodes (the legacy ones but `v_mul_legacy_f32`,
-//! `v_cmp_class_f32`, half and double float arithmetic), the omod modifier, 16- and
+//! products, the fused multiply-add, also of half floats and to one
+//! ([`mix`]), minimum, maximum and median, the roundings to a whole number,
+//! the fraction, the conversions to and from 32-bit integers and from a
+//! byte, the 16 compares, the reciprocal, the roots, the power of two, the
+//! base-two logarithm, the sine and the cosine, with the abs, neg and clamp
+//! modifiers of VOP3, for the values whose result does not depend on the
+//! console's float mode: a NaN, a denormal and a few more cases are refused
+//! by value.
+//! The other float opcodes (`v_fmac_legacy_f32`, `v_cmp_class_f32`, half
+//! and double float arithmetic), the omod modifier, 16- and
 //! 64-bit vector operations, memory other than a scalar buffer load,
 //! the lane loads `buffer_load_dword` to `x4` and the typed
 //! `buffer_load_format_*` and `tbuffer_load_format_*` ([`memory`]), the
@@ -622,7 +623,7 @@ impl Wave64 {
             Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 => {
                 self.vector(inst, name).map(|()| Flow::Next)
             }
-            Encoding::Vop3p if name == mix::NAME => self.mix(inst).map(|()| Flow::Next),
+            Encoding::Vop3p => self.mix(inst, name).map(|()| Flow::Next),
             Encoding::Ds => self.data_share(inst, name).map(|()| Flow::Next),
             Encoding::Exp => self.export(inst).map(|()| Flow::Next),
             Encoding::Smem => self.scalar_memory(inst, name).map(|()| Flow::Next),

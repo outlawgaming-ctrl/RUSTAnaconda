@@ -38,6 +38,9 @@ pub const MULTIPLY_CONSTANT: &str = "s_mulk_i32";
 pub const ADD_CONSTANT: &str = "s_addk_i32";
 /// The opcode that writes its sign-extended immediate.
 pub const MOVE_CONSTANT: &str = "s_movk_i32";
+/// How the names of the compares with their immediate start. They read the
+/// destination field and write SCC alone.
+pub const COMPARE_CONSTANT: &str = "s_cmpk_";
 /// The bit field extracts the interpreter runs: unsigned and signed.
 pub const EXTRACT_FIELD: &str = "s_bfe_u32";
 /// See [`EXTRACT_FIELD`].
@@ -462,11 +465,37 @@ pub fn exec_op(inst: &Instruction) -> Option<&'static (&'static str, ExecOp, Sav
         .find(|(name, _, _)| name.strip_suffix(wide) == Some(operation))
 }
 
+/// The entry of [`PURE`] that the compare with a constant named `name`
+/// runs as: that of the same relation between two registers.
+pub fn compare_constant(name: &str) -> Option<&'static (&'static str, Pure)> {
+    let relation = name.strip_prefix(COMPARE_CONSTANT)?;
+    PURE.iter()
+        .find(|(n, _)| n.strip_prefix("s_cmp_") == Some(relation))
+}
+
+/// The constant of `inst`, a compare with one: its 16-bit immediate,
+/// sign-extended for a signed relation and zero-extended for an unsigned
+/// one (the vendor's reference guide, CREDITS.md).
+pub fn compared_constant(inst: &Instruction) -> Result<u32, Refusal> {
+    let constant = immediate(inst)?;
+    Ok(if inst.info.name.ends_with("_i32") {
+        i32::from(constant) as u32
+    } else {
+        u32::from(constant as u16)
+    })
+}
+
 impl Wave64 {
     /// A SOP1, SOP2, SOPC or SOPK instruction.
     pub(crate) fn scalar(&mut self, inst: &Instruction, name: &str) -> Result<(), Refusal> {
         if let Some((_, op, saved)) = exec_op(inst) {
             return self.exec_op(inst, *op, *saved);
+        }
+        if let Some((_, op)) = compare_constant(name) {
+            let constant = compared_constant(inst)?.into();
+            let (_, scc) = op(self.read(inst, destination(inst)?)?, constant, self.scc);
+            self.scc = scc == Some(true);
+            return Ok(());
         }
         match name {
             MOVE_CONSTANT => return self.move_constant(inst),

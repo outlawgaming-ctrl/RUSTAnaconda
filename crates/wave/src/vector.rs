@@ -10,7 +10,7 @@ use crate::access::{vgpr, Register, DWORD_BITS};
 use crate::export::half_to_single;
 use crate::float::{self, Third};
 use crate::sdwa::SubDword;
-use crate::{lane_set, Half, Refusal, Wave64, HALF_LANES, HALVES};
+use crate::{base_name, lane_set, Half, Refusal, Wave64, HALF_LANES, HALVES};
 use anaconda_rdna::table::{Field, Mods};
 use anaconda_rdna::{Dpp16, DppCtrl, InputMods, Instruction, Modifiers, Operand, Special, Value};
 
@@ -304,7 +304,7 @@ pub(crate) fn widened(bits: u32) -> u32 {
 /// the float mode that are not carried, or on what the hardware makes of a
 /// half NaN ([`half_rounded`]): a shader that holds one is counted approximate.
 pub fn rests_on_half_mode(name: &str) -> bool {
-    name == PACK_HALVES
+    [PACK_HALVES, PACK_WORDS].contains(&name)
         || matches!(
             lanewise(name),
             Some((Lanewise::ToHalf | Lanewise::OfHalf, _))
@@ -317,6 +317,21 @@ const PACK_HALVES: &str = "v_cvt_pkrtz_f16_f32";
 /// `v_cvt_pkrtz_f16_f32`: the half floats of S0, in the low word, and S1.
 fn pack_halves(a: u32, b: u32) -> u32 {
     half_rounded(a, true) | half_rounded(b, true) << u16::BITS
+}
+
+/// The pack of two half floats, S0's in the low word: the word its op_sel
+/// bit names of each source ([`SubDword::of`]), as it is. That a half
+/// denormal and a half NaN pass unchanged is an inference, as
+/// [`half_rounded`]'s is: the vendor's guide calls both words floats, and
+/// LLVM's table gives the opcode a float's modifiers, which are not run.
+pub const PACK_WORDS: &str = "v_pack_b32_f16";
+
+/// The op_sel bits of [`PACK_WORDS`]: one a source.
+const PACK_WORDS_OP_SEL: u8 = 0b11;
+
+/// The median of `a`, `b` and `c`.
+fn median<T: Ord + Copy>(a: T, b: T, c: T) -> T {
+    a.min(b).max(a.max(b).min(c))
 }
 
 /// The vector opcodes computed lane by lane, by name without `_e32`/`_e64`.
@@ -363,6 +378,7 @@ pub const LANEWISE: &[(&str, Lanewise)] = &[
     ),
     ("v_or3_b32", Lanewise::Three(|a, b, c| a | b | c)),
     ("v_and_or_b32", Lanewise::Three(|a, b, c| a & b | c)),
+    ("v_bfi_b32", Lanewise::Three(|a, b, c| a & b | !a & c)),
     (
         "v_add3_u32",
         Lanewise::Three(|a, b, c| a.wrapping_add(b).wrapping_add(c)),
@@ -405,6 +421,11 @@ pub const LANEWISE: &[(&str, Lanewise)] = &[
     (
         "v_max3_i32",
         Lanewise::Three(|a, b, c| (a as i32).max(b as i32).max(c as i32) as u32),
+    ),
+    ("v_med3_u32", Lanewise::Three(median)),
+    (
+        "v_med3_i32",
+        Lanewise::Three(|a, b, c| median(a as i32, b as i32, c as i32) as u32),
     ),
     // The bits above the highest set bit, below the lowest set bit, and
     // from bit 31 down to the highest bit unlike bit 31.
@@ -453,6 +474,7 @@ pub const LANEWISE: &[(&str, Lanewise)] = &[
     ),
     ("v_cndmask_b32", Lanewise::Select),
     (PACK_HALVES, Lanewise::Value(pack_halves)),
+    (PACK_WORDS, Lanewise::Value(|a, b| a | b << u16::BITS)),
     ("v_cvt_f16_f32", Lanewise::ToHalf),
     ("v_cvt_f32_f16", Lanewise::OfHalf),
 ];
@@ -539,7 +561,11 @@ impl Wave64 {
     ) -> Result<(), Refusal> {
         let sub_dword = SubDword::of(inst, op)?;
         if !matches!(inst.modifiers, Modifiers::Sdwa(_)) {
-            modifiers(inst, 0, modified_sources(op))?;
+            let op_sel = match base_name(inst.info.name) {
+                PACK_WORDS => PACK_WORDS_OP_SEL,
+                _ => 0,
+            };
+            modifiers(inst, op_sel, modified_sources(op))?;
         }
         let dpp = matches!(inst.modifiers, Modifiers::Dpp16(_) | Modifiers::Dpp8(_));
         // No float compare's table entry has DPP today: named so that one

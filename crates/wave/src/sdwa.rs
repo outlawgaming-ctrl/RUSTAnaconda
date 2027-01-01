@@ -28,9 +28,12 @@
 //! on hardware: a sign-extended field read by the unsigned conversion,
 //! and a float result written to part of a dword. The integer opcodes'
 //! placement rests on the same definitions.
+//!
+//! The sources of `v_pack_b32_f16` are words too, named by op_sel and not
+//! by SDWA.
 
-use crate::access::DWORD_BITS;
-use crate::vector::Lanewise;
+use crate::access::{has_high_word, DWORD_BITS};
+use crate::vector::{split, Lanewise, PACK_WORDS};
 use crate::{base_name, Refusal};
 use anaconda_rdna::{Instruction, Modifiers};
 
@@ -153,10 +156,36 @@ impl SubDword {
         }
     }
 
-    /// The SDWA fields of `inst`, run as opcode kind `op`, or what it writes
-    /// of a dword without them; `None` when it reads and writes dwords.
+    /// The words op_sel names of the two sources of `inst`, a
+    /// [`PACK_WORDS`], which writes its destination whole.
+    fn packed(inst: &Instruction) -> Result<SubDword, Refusal> {
+        let op_sel = match inst.modifiers {
+            Modifiers::Vop3 { op_sel, .. } => op_sel,
+            _ => 0,
+        };
+        let (_, sources) = split(inst);
+        let mut words = [(Field::LOW_WORD, false); 2];
+        for (place, source) in sources.iter().enumerate().take(words.len()) {
+            if op_sel >> place & 1 == 1 {
+                has_high_word(source)?;
+                words[place].0 = Field::HIGH_WORD;
+            }
+        }
+        Ok(SubDword {
+            sources: words,
+            destination: Field::DWORD,
+            unused: Unused::Pad,
+        })
+    }
+
+    /// The SDWA fields of `inst`, run as opcode kind `op`, or what it reads
+    /// and writes of a dword without them; `None` when it reads and writes
+    /// dwords.
     /// What the interpreter does not run is refused.
     pub fn of(inst: &Instruction, op: Lanewise) -> Result<Option<SubDword>, Refusal> {
+        if base_name(inst.info.name) == PACK_WORDS {
+            return SubDword::packed(inst).map(Some);
+        }
         let half_result = matches!(op, Lanewise::ToHalf);
         let Modifiers::Sdwa(sdwa) = inst.modifiers else {
             return Ok(half_result.then(|| SubDword::half_result(Field::LOW_WORD)));
@@ -175,7 +204,7 @@ impl SubDword {
         if sdwa.omod != 0 {
             return Err(Refusal::Modifier("omod"));
         }
-        let (_, sources) = crate::vector::split(inst);
+        let (_, sources) = split(inst);
         if sources.iter().any(|o| o.input.abs || o.input.neg) {
             return Err(Refusal::Modifier("source abs, neg or sext"));
         }

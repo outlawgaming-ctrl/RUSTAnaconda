@@ -807,8 +807,9 @@ fn table(
 /// made. With it, when the program is read, the lines for the log's one
 /// mention of each distinct shader: its container's [`evidence_line`].
 /// When `surveyed` the program is also lowered as a wave and walked again:
-/// the line ends with what stops the wave, by mnemonic and count, and what
-/// the program holds behind those stops ([`crate::survey`]), in counts,
+/// the line ends with what stops the wave, by name ([`crate::stop_name`]) and
+/// count, and what the program holds behind those stops
+/// ([`crate::survey`]), in counts,
 /// goes before the evidence. Only when asked for: the title waits in its
 /// create call meanwhile, and nothing but the log reads either
 /// (docs/shader-draw-form.md §12.4 step 72).

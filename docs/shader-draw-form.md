@@ -477,7 +477,8 @@ rounding to nearest even, which the float work assumes. Of those bits the
 shader keeps one field, the round mode of half and double floats (bits
 3:2; step 85), as a dword that says whether half floats round toward zero:
 the title's only writes set that field alone, to nearest even or toward
-zero (run 82's survey). `v_cvt_f16_f32` and `v_interp_p2_f16` round
+zero (run 82's survey). `v_cvt_f16_f32`, `v_interp_p2_f16` and the
+`v_fma_mixlo_f16` and `v_fma_mixhi_f16` of step 95 round
 by it, and a launch is taken to give nearest even (§11.9). The
 denormal fields it does not read: denormals in and out of float arithmetic
 stop by value, and a half denormal is kept, counted as approximate. Every
@@ -496,8 +497,9 @@ counts it once as `Hatch::ShaderApproximate`, whether or not a lane ran
 the instruction. There are three kinds: a result that rounds (sums,
 products, the fused multiply-add, the fraction, an integer made a float),
 on the assumption that the console rounds to nearest even; a conversion to
-or from a half float, on the assumption that the console keeps half
-denormals and a NaN's payload (`vector::rests_on_half_mode`); and the
+or from a half float or a pack of two, on the assumption that the console
+keeps half denormals and a NaN's payload (`vector::rests_on_half_mode`);
+and the
 reciprocal and roots, which run as a stand-in for the console's results,
 known only to about one unit in the last place: the reciprocal and the
 square root correctly rounded, and `v_rsq_f32` as the reciprocal of that
@@ -1852,7 +1854,8 @@ access reads it to find where the access's T# is loaded from (§11.10).
   is `unknown`.
 - **What is followed.** A scalar operation is `uniform` only when the
   interpreter runs it as a function of its sources (`scalar::PURE`,
-  `s_mulk_i32`, `s_bfe_u32`, `s_bitset*`) and every source is; SCC is a
+  `s_mulk_i32`, `s_bfe_u32`, `s_bitset*`, and the `s_cmpk_*` for SCC) and
+  every source is; SCC is a
   source where the ISA names it as an implicit input (`s_addc_u32`,
   `s_subb_u32`, the selects and `s_cmov*`), and is followed itself. The
   SOPK compares (`s_cmpk_*`) read their SDST operand and write only SCC;
@@ -2886,7 +2889,8 @@ compute, and drawn from what the waves exported.
    exactly, maps a half denormal or NaN to the single forms the fused
    multiply-add refuses, and runs `v_fma_f32`'s fused step; refused:
    op_sel without op_sel_hi, a constant other than 0 in a mixed source,
-   and the mixlo and mixhi forms. Read from the disassembly, the one
+   and the mixlo and mixhi forms (step 95 runs the last two, and reads a
+   half denormal as the value it is). Read from the disassembly, the one
    form 654 still stops on by name is `image_gather4_l` and
    `image_gather4_l_o` (step G); at run time it can stop on a refused
    value (a denormal, a NaN, exp2 at or below -126).
@@ -9154,6 +9158,53 @@ compute, and drawn from what the waves exported.
     **To read from the next run:** the words after `(undecoded word:` and
     after `(modifier not applied:` on the draw, mesh and compute entry lines,
     with their counts. They decide which opcode or form is built next.
+
+95. Built, 21 small opcodes that stop run 334's scene, each refused by name
+    before. Of the 370 descriptions refused there `v_fma_mixlo_f16` stops 23,
+    alone in each, `v_fma_legacy_f32` 6, `v_pack_b32_f16` 5, `v_fmaak_f32`
+    2, and `v_bfi_b32` and `v_med3_u32` one each. Of the 1,094 pipelines not
+    linked, `s_cmpk_gt_u32` stops 43, `v_fma_mixlo_f16` 12,
+    `v_fma_legacy_f32` 10, `v_bfi_b32` 6, `s_cmpk_lg_i32` 4 and `v_fmaak_f32`
+    2. Run since: the twelve `s_cmpk_*`, `v_bfi_b32`, `v_med3_u32`,
+    `v_med3_i32`, `v_pack_b32_f16`, `v_fmaak_f32`, `v_fmamk_f32`,
+    `v_fma_legacy_f32`, `v_fma_mixlo_f16` and `v_fma_mixhi_f16`.
+
+    What each gives is the vendor's guides' (CREDITS.md). An `s_cmpk_*` reads
+    its destination field's register, sign-extends its constant for the
+    signed relations and zero-extends it for the others, and writes SCC
+    alone. In the legacy fused multiply-add a zero times anything is +0
+    before the sum, so with a third source of -0 it gives +0; the next
+    generation's guide gives -0 there. `v_pack_b32_f16` takes either word of each source by
+    op_sel. A mixed half result is the sum rounded twice, to a single float
+    and then to a half one by the mode's half-float rounding, into the word
+    its name says; the other word is kept.
+
+    A mixed source now takes a constant too: a single float's whole, a
+    literal's low or high word, an inline constant's as a half float in the
+    low word. Its high word is refused by name: this generation's guide does
+    not say what it holds (the next one's says zeros). A half
+    denormal in a mixed source is read as the value it is and no longer
+    stops, which is the assumption `v_cvt_f32_f16` already makes (§5), so
+    one function widens every half float. Those that round or rest on half
+    denormals count `Hatch::ShaderApproximate`, as their kinds did; the
+    others are exact. No switch and no new hatch.
+
+    Left out, and refused by name as before: the output modifier, abs and
+    neg on `v_pack_b32_f16`, its clamp, `v_fmac_legacy_f32`, and every other
+    opcode of packed halves.
+
+    **Proof:** unit tests without the game of each opcode, its edges and its
+    refusals, in the interpreter. Seen failing, one rule at a time: 34 of the
+    interpreter and of the survey's pass, 11 of the shader text. On a software
+    adapter in a container every program of the corpus, with these in it,
+    leaves the interpreter's bits in waves of 64 and of 32 lanes. The same
+    tests run on WARP in Windows CI, not yet with these programs. Not run in
+    the game or on a real card.
+
+    **To read from the next run:** none of the 21 may be left in the
+    `survey:` lines but with a modifier above or, by its bare name, for the
+    high word of an inline constant, and the next stop of the programs that
+    held them.
 
 96. Built, three more formats of a vertex input. A vertex program's fetch is
     written by the host (§4) and read four formats; another one refused the

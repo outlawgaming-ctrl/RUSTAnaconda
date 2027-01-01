@@ -6,8 +6,10 @@
 //! decodes to its text, and the decoder's text is cross-checked against
 //! llvm-mc's, so the words do what the text says without llvm-mc at test
 //! time. The refusal table also holds words llvm-mc only disassembles, or
-//! refuses, and each such line says so.
+//! refuses, and so do a few rows whose text shows half of their literal or
+//! none of it; each such line says so.
 
+use crate::access::INLINE_HIGH_WORD;
 use crate::export::{Exported, PRIMITIVE_FIELDS, REPEATED, SOURCES};
 use crate::input::{setup, setup_halves, Param, Tag, NOT_THE_PRIM_MASK};
 use crate::launch::{
@@ -25,13 +27,13 @@ use crate::memory::{
 };
 use crate::mesh::{MESSAGE, SECOND_ALLOC};
 use crate::scalar::{
-    extracted, extracted_signed, COUNTER_WAITS, FIELD_WIDTH, MODE_HALF_ROUND, MODE_ROUND, PURE,
-    REGISTER_BITS, SIGNED_FIELD_END,
+    extracted, extracted_signed, COMPARE_CONSTANT, COUNTER_WAITS, FIELD_WIDTH, MODE_HALF_ROUND,
+    MODE_ROUND, PURE, REGISTER_BITS, SIGNED_FIELD_END,
 };
 use crate::store::{ATOMIC_RETURN, READ_ONLY, SHARED_BARRIER, STORE_CHANNELS, STORE_SELECT};
 use crate::vector::{plain, COMPARES, LANEWISE};
 use crate::{base_name, float, Error, Refusal, Wave64, HALF_LANES, HALVES, LANES, QUAD_LANES};
-use anaconda_rdna::{decode_wave, ErrorKind, Instruction, Modifiers, Wave};
+use anaconda_rdna::{decode_wave, Encoding, ErrorKind, Instruction, Modifiers, Wave};
 
 mod narrow;
 
@@ -448,6 +450,94 @@ const LANEWISE_CASES: &[LanewiseCase] = &[
         Some([
             0xfffffffe, 0x80000000, 0x800000f2, 0xfffffffe, 0xfffffffe, 0x80000000, 0x800000f2,
             0xfffffffe,
+        ]),
+        None,
+    ),
+    (
+        ("v_bfi_b32 v1, v0, v2, 64", &[0xd54a0001, 0x03020500]),
+        Some([
+            0x00000054, 0x80000040, 0x00000060, 0x00000000, 0x00000054, 0x80000040, 0x00000060,
+            0x00000000,
+        ]),
+        None,
+    ),
+    (
+        ("v_med3_u32 v1, v0, v2, 64", &[0xd5590001, 0x03020500]),
+        Some([
+            0x00000040, 0x80000000, 0x00000040, 0x00000040, 0x00000040, 0x80000000, 0x00000040,
+            0x00000040,
+        ]),
+        None,
+    ),
+    (
+        ("v_med3_i32 v1, v0, v2, 64", &[0xd5580001, 0x03020500]),
+        Some([
+            0x00000014, 0x80000000, 0x00000021, 0x00000000, 0x00000014, 0x80000000, 0x00000021,
+            0x00000000,
+        ]),
+        None,
+    ),
+    // The low words, then the high word of each source in its place, a
+    // literal's among them, and an inline 1.0.
+    (
+        ("v_pack_b32_f16 v1, v0, v2", &[0xd7110001, 0x00020500]),
+        Some([
+            0xfffe0014, 0x00000000, 0x00f00021, 0x0000ffff, 0xfffe0014, 0x00000000, 0x00f00021,
+            0x0000ffff,
+        ]),
+        None,
+    ),
+    (
+        (
+            "v_pack_b32_f16 v1, v0, v2 op_sel:[1,0,0]",
+            &[0xd7110801, 0x00020500],
+        ),
+        Some([
+            0xfffe0000, 0x00008000, 0x00f00000, 0x0000ffff, 0xfffe0000, 0x00008000, 0x00f00000,
+            0x0000ffff,
+        ]),
+        None,
+    ),
+    (
+        (
+            "v_pack_b32_f16 v1, v0, v2 op_sel:[0,1,0]",
+            &[0xd7111001, 0x00020500],
+        ),
+        Some([
+            0xffff0014, 0x80000000, 0x80000021, 0x0000ffff, 0xffff0014, 0x80000000, 0x80000021,
+            0x0000ffff,
+        ]),
+        None,
+    ),
+    // Words llvm-mc only disassembles: the text has the literal's low word.
+    (
+        (
+            "v_pack_b32_f16 v1, 0x3e00, v2 op_sel:[1,0,0]",
+            &[0xd7110801, 0x000204ff, 0x42003e00],
+        ),
+        Some([
+            0xfffe4200, 0x00004200, 0x00f04200, 0x00004200, 0xfffe4200, 0x00004200, 0x00f04200,
+            0x00004200,
+        ]),
+        None,
+    ),
+    (
+        ("v_pack_b32_f16 v1, v0, 1.0", &[0xd7110001, 0x0001e500]),
+        Some([
+            0x3c000014, 0x3c000000, 0x3c000021, 0x3c00ffff, 0x3c000014, 0x3c000000, 0x3c000021,
+            0x3c00ffff,
+        ]),
+        None,
+    ),
+    // Either word of an inline 0 is 0.
+    (
+        (
+            "v_pack_b32_f16 v1, v0, 0 op_sel:[0,1,0]",
+            &[0xd7111001, 0x00010100],
+        ),
+        Some([
+            0x00000014, 0x00000000, 0x00000021, 0x0000ffff, 0x00000014, 0x00000000, 0x00000021,
+            0x0000ffff,
         ]),
         None,
     ),
@@ -3645,6 +3735,7 @@ fn the_integer_batch_gives_the_isa_result_at_its_edges() {
 const BFE_S0_S1: Line = ("s_bfe_u32 s4, s0, s1", &[0x93840100]);
 const MULK_3: Line = ("s_mulk_i32 s4, 0x3", &[0xb8040003]);
 const MULK_MINUS_3: Line = ("s_mulk_i32 s4, 0xfffd", &[0xb804fffd]);
+const CMPK_EXEC_LO: Line = ("s_cmpk_lg_u32 exec_lo, 0x1", &[0xb57e0001]);
 const MULK_EXEC_LO: Line = ("s_mulk_i32 exec_lo, 0x3", &[0xb87e0003]);
 const MULK_VCC_LO: Line = ("s_mulk_i32 vcc_lo, 0x3", &[0xb86a0003]);
 
@@ -3801,6 +3892,68 @@ fn a_constant_added_sets_scc_on_signed_overflow_not_on_carry() {
     wave.exec = 0x0000_0005_8000_0002;
     run(&mut wave, &[ADDK_EXEC_LO, ENDPGM]).unwrap();
     assert_eq!(wave.exec, 0x0000_0005_8000_0003);
+}
+
+/// The compares with a constant, each with the constant 0xffff: -1 to a
+/// signed relation and 65,535 to an unsigned one. Whether each holds for
+/// the values of [`COMPARED`].
+const CONSTANT_COMPARES: [(Line, [bool; 4]); 12] = {
+    const T: bool = true;
+    const F: bool = false;
+    [
+        (("s_cmpk_eq_i32 s0, 0xffff", &[0xb180ffff]), [T, F, F, F]),
+        (("s_cmpk_lg_i32 s0, 0xffff", &[0xb200ffff]), [F, T, T, T]),
+        (("s_cmpk_gt_i32 s0, 0xffff", &[0xb280ffff]), [F, T, T, F]),
+        (("s_cmpk_ge_i32 s0, 0xffff", &[0xb300ffff]), [T, T, T, F]),
+        (("s_cmpk_lt_i32 s0, 0xffff", &[0xb380ffff]), [F, F, F, T]),
+        (("s_cmpk_le_i32 s0, 0xffff", &[0xb400ffff]), [T, F, F, T]),
+        (("s_cmpk_eq_u32 s0, 0xffff", &[0xb480ffff]), [F, T, F, F]),
+        (("s_cmpk_lg_u32 s0, 0xffff", &[0xb500ffff]), [T, F, T, T]),
+        (("s_cmpk_gt_u32 s0, 0xffff", &[0xb580ffff]), [T, F, F, T]),
+        (("s_cmpk_ge_u32 s0, 0xffff", &[0xb600ffff]), [T, T, F, T]),
+        (("s_cmpk_lt_u32 s0, 0xffff", &[0xb680ffff]), [F, F, T, F]),
+        (("s_cmpk_le_u32 s0, 0xffff", &[0xb700ffff]), [F, T, T, F]),
+    ]
+};
+/// -1, 65,535, 0 and the lowest signed number.
+const COMPARED: [u32; 4] = [u32::MAX, 0xffff, 0, 0x8000_0000];
+
+#[test]
+fn a_compare_with_a_constant_sets_scc_alone_by_the_sign_of_its_relation() {
+    for (line, holds) in CONSTANT_COMPARES {
+        for (value, want) in COMPARED.into_iter().zip(holds) {
+            for scc in [false, true] {
+                let mut wave = source_wave();
+                (wave.sgprs[0], wave.scc) = (value, scc);
+                let mut left = wave.clone();
+                left.scc = want;
+                run(&mut wave, &[line, ENDPGM]).unwrap();
+                let same = snapshot(&wave) == snapshot(&left);
+                assert!(same, "{} of {value:#x} with SCC {scc}", line.0);
+            }
+        }
+    }
+    // Every one the decoder knows.
+    let known = (0..=u16::MAX).step_by(0x80).filter(|high| {
+        let word = [u32::from(*high) << u16::BITS, 0];
+        decode_wave(&word, 0, Wave::Wave64).is_ok_and(|(inst, _)| {
+            inst.encoding == Encoding::Sopk && inst.info.name.starts_with(COMPARE_CONSTANT)
+        })
+    });
+    assert_eq!(known.count(), CONSTANT_COMPARES.len());
+}
+
+#[test]
+fn a_mixed_result_rounds_to_a_half_float_as_the_waves_mode_says() {
+    // 1 plus three quarters of a half float's unit there.
+    let mixlo: Line = ("v_fma_mixlo_f16 v1, v0, v2, v3", &[0xcc210001, 0x040e0500]);
+    for (toward_zero, want) in [(false, 0x3c01), (true, 0x3c00)] {
+        let mut wave = float_wave(FLOAT_LANES[1], [F1, F1, 0x3a40_0000]);
+        wave.half_toward_zero = toward_zero;
+        run(&mut wave, &[mixlo, ENDPGM]).unwrap();
+        let got = wave.vgpr(1, FLOAT_LANES[1]);
+        assert_eq!(got, 0x3a40_0000 | want, "toward zero {toward_zero}");
+    }
 }
 
 #[test]
@@ -4384,7 +4537,8 @@ const FLOAT_CASES: &[FloatCase] = &[
         &[([F1_5, 0x4100_3c00, 0], Ok(0x4070_0000))],
     ),
     // -1.5 (v0's high word) times |-2| (v2's low word) plus 0.5 (v3's low
-    // word); a half NaN, a half denormal, and both, the NaN named.
+    // word); a half NaN, a half denormal (2^-24, which takes three units
+    // from 0.5), and both.
     (
         (
             "v_fma_mix_f32 v1, -v0, |v2|, v3 op_sel:[1,0,0] op_sel_hi:[1,1,1]",
@@ -4393,11 +4547,112 @@ const FLOAT_CASES: &[FloatCase] = &[
         &[
             ([0x3e00_0000, 0x0000_c000, 0x0000_3800], Ok(0xc020_0000)),
             ([0x7e00_0000, 0x0000_c000, 0x0000_3800], Err(float::NAN)),
-            (
-                [0x3e00_0000, 0x0000_0001, 0x0000_3800],
-                Err(float::DENORMAL),
-            ),
+            ([0x3e00_0000, 0x0000_0001, 0x0000_3800], Ok(0x3eff_fffd)),
             ([0x3e00_0000, 0x0000_0001, 0x0000_7e00], Err(float::NAN)),
+        ],
+    ),
+    // Constants: 1.0 as a single and as a half float; the words of a
+    // literal, 1.5 and 3, each a half float, of which the low one alone is
+    // printed; and a literal of 32 bits, the single 2.5.
+    (
+        ("v_fma_mix_f32 v1, v0, v2, 1.0", &[0xcc200001, 0x03ca0500]),
+        &[([F1_5, F2_5, 0], Ok(0x4098_0000))],
+    ),
+    (
+        (
+            "v_fma_mix_f32 v1, v0, v2, 1.0 op_sel_hi:[0,0,1]",
+            &[0xcc204001, 0x03ca0500],
+        ),
+        &[([F1_5, F2_5, 0], Ok(0x4098_0000))],
+    ),
+    // Words llvm-mc only disassembles: the text has the literal's low word.
+    (
+        (
+            "v_fma_mix_f32 v1, v0, 0x3e00, 0x3e00 op_sel:[0,0,1] op_sel_hi:[0,1,1]",
+            &[0xcc206001, 0x13fdff00, 0x42003e00],
+        ),
+        &[([F2_5, 0, 0], Ok(0x40d8_0000))],
+    ),
+    (
+        (
+            "v_fma_mix_f32 v1, v0, v2, 0 op_sel:[0,0,1] op_sel_hi:[0,0,1]",
+            &[0xcc206001, 0x02020500],
+        ),
+        &[([F1_5, F2_5, 0], Ok(0x4070_0000))],
+    ),
+    // Words llvm-mc only disassembles: the literal 2.5 prints as 0.
+    (
+        (
+            "v_fma_mix_f32 v1, v0, v2, 0",
+            &[0xcc200001, 0x03fe0500, 0x40200000],
+        ),
+        &[([F1_5, F2_5, 0], Ok(0x40c8_0000))],
+    ),
+    // To a half float, 4.25 from a third source that is the half 0.5: in
+    // the low or the high word, the other kept (v1 held the third source).
+    // 2^-30 + 1 + 2^-11 is rounded to a single, then from a tie to 1: once
+    // it would give 1 + 2^-10. Then 2^-24, a half denormal, and 65520, which
+    // rounds to an infinity.
+    (
+        (
+            "v_fma_mixlo_f16 v1, v0, v2, v3 op_sel_hi:[0,0,1]",
+            &[0xcc214001, 0x040e0500],
+        ),
+        &[([F1_5, F2_5, 0xabcd_3800], Ok(0xabcd_4440))],
+    ),
+    (
+        (
+            "v_fma_mixhi_f16 v1, v0, v2, v3 op_sel_hi:[0,0,1]",
+            &[0xcc224001, 0x040e0500],
+        ),
+        &[([F1_5, F2_5, 0xabcd_3800], Ok(0x4440_3800))],
+    ),
+    (
+        ("v_fma_mixlo_f16 v1, v0, v2, v3", &[0xcc210001, 0x040e0500]),
+        &[
+            ([0x3080_0000, F1, 0x3f80_1000], Ok(0x3f80_3c00)),
+            ([0x3380_0000, F1, 0], Ok(0x0000_0001)),
+            ([0x477f_e000, F1, 0x4180_0000], Ok(0x4180_7c00)),
+            ([NAN, F1, 0], Err(float::NAN)),
+            ([DENORMAL_FLOAT, F1, 0], Err(float::DENORMAL)),
+        ],
+    ),
+    // 1 less a product, clamped: 0 for 1.5 (v0's high word) times 2.5, and
+    // 0.75 for a half of a half.
+    (
+        (
+            "v_fma_mixhi_f16 v1, v0, -v2, 1.0 op_sel:[1,0,0] op_sel_hi:[1,0,0] clamp",
+            &[0xcc228801, 0x4bca0500],
+        ),
+        &[
+            ([0x3e00_0000, F2_5, 0x1234_5678], Ok(0x0000_5678)),
+            ([0x3800_0000, F0_5, 0x1234_5678], Ok(0x3a00_5678)),
+        ],
+    ),
+    // The constant added, then the constant multiplied by.
+    (
+        (
+            "v_fmaak_f32 v1, v0, v2, 0x3f000000",
+            &[0x5a020500, 0x3f000000],
+        ),
+        &[([F1_5, F2_5, 0], Ok(0x4088_0000))],
+    ),
+    (
+        (
+            "v_fmamk_f32 v1, v0, 0x3f000000, v2",
+            &[0x58020500, 0x3f000000],
+        ),
+        &[([F1_5, F2_5, 0], Ok(0x4050_0000))],
+    ),
+    // A zero times anything is +0, and the sum is one like another.
+    (
+        ("v_fma_legacy_f32 v1, v0, v2, v3", &[0xd5400001, 0x040e0500]),
+        &[
+            ([F1_5, F2_5, F0_5], Ok(0x4088_0000)),
+            ([MINUS, NAN, F0_5], Ok(F0_5)),
+            ([INFINITE, 0, MINUS], Ok(0)),
+            ([0, F1, NAN], Err(float::NAN)),
+            ([NAN, F1, 0], Err(float::NAN)),
         ],
     ),
     // Three single floats: 3.75, clamped to 1.
@@ -5018,7 +5273,7 @@ fn the_first_lane_to_refuse_names_the_stop() {
 fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
     let misaligned = Refusal::Unestablished("a misaligned SGPR tuple");
     let dpp16_source_mods = Refusal::Modifier("DPP16 source neg or abs");
-    let cases: [(Line, Refusal); 42] = [
+    let cases: [(Line, Refusal); 46] = [
         (("v_sin_f16_e32 v0, v1", &[0x7e00c101]), Refusal::Opcode),
         // Hardware register writes: a single-float round mode other than
         // nearest even, MODE bits past 7, another register, and the
@@ -5068,11 +5323,22 @@ fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
             ),
             Refusal::Modifier("clamp"),
         ),
-        // A mixed-precision constant other than 0, op_sel on a single
-        // float, and the mixed-precision FMAs to a half float.
+        // The high word of an inline constant, mixed and packed; op_sel on
+        // a single float; a packed opcode that is not run; and the abs and
+        // the clamp of a pack.
         (
-            ("v_fma_mix_f32 v1, v0, v2, 1.0", &[0xcc200001, 0x03ca0500]),
-            crate::mix::MIXED_CONSTANT,
+            (
+                "v_fma_mix_f32 v1, v0, v2, 1.0 op_sel:[0,0,1] op_sel_hi:[0,0,1]",
+                &[0xcc206001, 0x03ca0500],
+            ),
+            INLINE_HIGH_WORD,
+        ),
+        (
+            (
+                "v_pack_b32_f16 v1, v0, 1.0 op_sel:[0,1,0]",
+                &[0xd7111001, 0x0001e500],
+            ),
+            INLINE_HIGH_WORD,
         ),
         (
             (
@@ -5082,8 +5348,23 @@ fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
             Refusal::Modifier("op_sel"),
         ),
         (
-            ("v_fma_mixlo_f16 v1, v0, v2, v3", &[0xcc210001, 0x040e0500]),
+            ("v_pk_add_u16 v1, v0, v2", &[0xcc0a4001, 0x18020500]),
             Refusal::Opcode,
+        ),
+        (
+            ("v_pack_b32_f16 v1, |v0|, v2", &[0xd7110101, 0x00020500]),
+            Refusal::Modifier("abs"),
+        ),
+        (
+            ("v_pack_b32_f16 v1, v0, v2 clamp", &[0xd7118001, 0x00020500]),
+            Refusal::Modifier("clamp"),
+        ),
+        (
+            (
+                "v_pack_b32_f16 v1, v0, v2 op_sel:[0,0,1]",
+                &[0xd7114001, 0x00020500],
+            ),
+            Refusal::Modifier("op_sel"),
         ),
         // SDWA on what is not a lane-wise integer opcode, and its clamp.
         (
@@ -6865,6 +7146,8 @@ fn a_lane_mask_is_not_read_as_a_number_in_a_wave_not_launched_whole() {
         MULK_EXEC_LO,
         MULK_VCC_LO,
         LSHL_ADD_VCC_LO,
+        // So is one compared with a constant.
+        CMPK_EXEC_LO,
     ] {
         assert!(reads_mask_as_number(&decoded(line)), "{}", line.0);
         for exec in [1, 0] {

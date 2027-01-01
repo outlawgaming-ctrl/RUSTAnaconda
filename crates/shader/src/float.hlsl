@@ -667,30 +667,6 @@ uint half_rounded(uint bits, bool toward_zero)
     return ((bits >> 16u) & HALF_SIGN) | magnitude;
 }
 
-// Half float `bits` (its low word) as a single float, as
-// anaconda_wave::float::of_half: exact for a zero, a normal and an
-// infinity; a half denormal gives the smallest single denormal of its sign
-// and a half NaN a quiet NaN, so either is refused as a single one.
-static const uint FLOAT_QUIET_NAN = 0x7fc00000u;
-
-uint float_of_half(uint bits)
-{
-    uint sign = (bits & HALF_SIGN) << 16u;
-    uint exponent = (bits >> HALF_FRACTION_BITS) & HALF_EXPONENT;
-    uint fraction = bits & HALF_FRACTION;
-    uint magnitude = ((exponent + HALF_TO_FLOAT_BIAS) << FLOAT_FRACTION_BITS)
-        | (fraction << HALF_DROPPED_BITS);
-    if (exponent == 0u)
-    {
-        magnitude = fraction != 0u ? 1u : 0u;
-    }
-    if (exponent == HALF_EXPONENT)
-    {
-        magnitude = fraction != 0u ? FLOAT_QUIET_NAN : FLOAT_INFINITY;
-    }
-    return sign | magnitude;
-}
-
 // --- The power of two and the base-two logarithm ---------------------------
 //
 // anaconda_wave::float::power step for step, in integers, so the bits are
@@ -997,6 +973,12 @@ uint v_mul_legacy_f32(uint a, uint b, uint c, out uint why)
     return float_mul(a, b, why);
 }
 uint v_fma_f32(uint a, uint b, uint c, out uint why) { return float_fma(a, b, c, why); }
+// So is a zero times anything here, before the sum (legacy_fused).
+uint v_fma_legacy_f32(uint a, uint b, uint c, out uint why)
+{
+    bool zero = float_is_zero(a) || float_is_zero(b);
+    return float_fma(zero ? 0u : a, zero ? 0u : b, c, why);
+}
 uint v_fmac_f32(uint a, uint b, uint c, out uint why) { return float_fma(a, b, c, why); }
 
 uint v_min_f32(uint a, uint b, uint c, out uint why)

@@ -21,7 +21,7 @@
 //! uses the host's floats, is an independent check of it. Where the
 //! interpreter's own result is not established (a result that rounds, a
 //! reciprocal or root: `anaconda_wave::float::Basis`; a half-float
-//! conversion), the shader gives the same result and says so
+//! conversion or pack), the shader gives the same result and says so
 //! ([`Lowered::approximations`]); reading its outcome counts
 //! `Hatch::ShaderApproximate`.
 //!
@@ -137,6 +137,8 @@ pub const ENTRY: &str = "main";
 pub const FLOAT_ALIASES: &[(&str, &str)] = &[
     ("v_fmac_f32", "v_fma_f32"),
     ("v_fma_mix_f32", "v_fma_f32"),
+    ("v_fmaak_f32", "v_fma_f32"),
+    ("v_fmamk_f32", "v_fma_f32"),
     ("v_interp_p1_f32", "v_fma_f32"),
     ("v_interp_p2_f32", "v_fma_f32"),
     ("v_interp_p1ll_f16", "v_fma_f32"),
@@ -1233,7 +1235,7 @@ impl Lowered {
     /// established: one that rounds, on the assumption that the console
     /// rounds to nearest even, a reciprocal, root, power of two, base-two
     /// logarithm, sine or cosine, which runs as a stand-in for the console's
-    /// (`anaconda_wave::float::Basis`), or a half-float conversion
+    /// (`anaconda_wave::float::Basis`), or a half-float conversion or pack
     /// (`anaconda_wave::vector::rests_on_half_mode`). Empty for a program
     /// that is exact.
     pub fn approximations(&self) -> &[&'static str] {
@@ -1252,9 +1254,10 @@ impl Lowered {
     /// [`stops`](Lowered::stops) counted by what stops the wave: the
     /// mnemonic of an instruction that is refused or not lowered, with the
     /// modifier or operand if that is what is refused of it, or the kind of
-    /// fault in the program, with what a word that does not decode holds. This is the list of what the
-    /// translator still owes the program, and of the instructions it
-    /// lowers that stop for some values a wave can hold.
+    /// fault in the program, with what a word that does not decode holds.
+    /// This is the list of what the translator still owes the program, and
+    /// of the instructions it lowers that stop for some values a wave can
+    /// hold.
     pub fn stops_by_name(&self) -> BTreeMap<String, usize> {
         stops_by_name(&self.reasons)
     }
@@ -1830,8 +1833,8 @@ pub(crate) mod tests {
             &program,
             &[(BRANCH_OUTSIDE, 1), (no_encoding, 1), ("v_sin_f16_e32", 2)],
         );
-        // An opcode its encoding does not have, and a select that names no
-        // part of a register: what does not decode of a word is named.
+        // An opcode its encoding does not have: what does not decode of a
+        // word is named.
         const NO_OPCODE: u32 = 0x3e00_0000;
         let no_opcode = "(undecoded word: VOP2 opcode 0x1f is not valid on gfx1030)";
         counted(&[NO_OPCODE, ENDPGM], &[(no_opcode, 1)]);

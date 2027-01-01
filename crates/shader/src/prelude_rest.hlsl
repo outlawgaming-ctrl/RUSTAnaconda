@@ -758,6 +758,7 @@ uint v_add_lshl_u32(uint a, uint b, uint c) { return (a + b) << (c & 31u); }
 uint v_xad_u32(uint a, uint b, uint c) { return (a ^ b) + c; }
 uint v_or3_b32(uint a, uint b, uint c) { return a | b | c; }
 uint v_and_or_b32(uint a, uint b, uint c) { return (a & b) | c; }
+uint v_bfi_b32(uint a, uint b, uint c) { return (a & b) | (~a & c); }
 uint v_add3_u32(uint a, uint b, uint c) { return a + b + c; }
 uint v_min_u32(uint a, uint b) { return min(a, b); }
 uint v_max_u32(uint a, uint b) { return max(a, b); }
@@ -767,6 +768,11 @@ uint v_min3_u32(uint a, uint b, uint c) { return min(min(a, b), c); }
 uint v_max3_u32(uint a, uint b, uint c) { return max(max(a, b), c); }
 uint v_min3_i32(uint a, uint b, uint c) { return uint(min(min(int(a), int(b)), int(c))); }
 uint v_max3_i32(uint a, uint b, uint c) { return uint(max(max(int(a), int(b)), int(c))); }
+uint v_med3_u32(uint a, uint b, uint c) { return max(min(a, b), min(max(a, b), c)); }
+uint v_med3_i32(uint a, uint b, uint c)
+{
+    return uint(max(min(int(a), int(b)), min(max(int(a), int(b)), int(c))));
+}
 
 // The bits a 24-bit multiply reads of its first two sources: 23:0.
 static const uint MULTIPLY_24_BITS = 24u;
@@ -873,6 +879,9 @@ uint v_cvt_pkrtz_f16_f32(uint a, uint b)
 {
     return half_rounded(a, true) | (half_rounded(b, true) << 16u);
 }
+
+// The words the instruction names are read before (sdwa::SubDword::of).
+uint v_pack_b32_f16(uint a, uint b) { return a | (b << 16u); }
 
 // The half-float round mode is given: it is the wave's (HALF_TOWARD_ZERO).
 uint v_cvt_f16_f32(uint a, bool toward_zero) { return half_rounded(a, toward_zero); }

@@ -377,10 +377,10 @@ fn a_compute_entry_without_lds_or_barrier_is_what_it_was() {
 /// step 46; only a wide one ([`lower_compute_wide`]) is given more. Then
 /// moved by the launch block's offsets after its images (step 87), by step
 /// 85's half floats (the prelude's helpers and the half rounding's dword,
-/// which moves each state offset after it), and by the sine and the cosine in
-/// the prelude and their constants (step 92), the texts diffed to differ in
-/// those lines alone.
-const PINNED_ENTRIES: u64 = 17_858_493_459_336_216_785;
+/// which moves each state offset after it), by the sine and the cosine in
+/// the prelude and their constants (step 92), and by the prelude's small
+/// opcodes of step 95, the texts diffed to differ in those lines alone.
+const PINNED_ENTRIES: u64 = 2_246_929_463_840_329_701;
 
 #[test]
 fn a_group_entry_launches_each_wave_and_runs_them_from_barrier_to_barrier() {
@@ -813,14 +813,14 @@ fn a_wide_entry_is_what_it_was_before_wide_mesh_waves() {
     // memory declarations included, pinned before step 86 so that no
     // compiled wide entry is compiled again for it. Moved only by step 87:
     // the launch block's offsets after its images and the zeroed array of
-    // the load, and by steps 85 and 92 as [`PINNED_ENTRIES`], the texts
+    // the load, and by steps 85, 92 and 95 as [`PINNED_ENTRIES`], the texts
     // diffed to differ in those lines alone.
     let words = program(&[&STORE_X2[..], &ADD_GLC, &SCALAR_X2].concat());
     let wide = lower_compute_wide(&words, STEP_LIMIT);
     let entry = wide.compute_waves(GROUP_THREADS).unwrap();
     assert_eq!(
         crate::tests::digest(&entry),
-        14_432_626_952_418_635_155,
+        17_742_569_897_866_421_314,
         "{entry}"
     );
 }
@@ -829,9 +829,9 @@ fn a_wide_entry_is_what_it_was_before_wide_mesh_waves() {
 /// digest, computed on the text before step 46: no draw or mesh entry
 /// changed with the wide compute entries. Moved only by the draw entry's
 /// launch test of step 61 (`RUN_UNLESS_LIMITED` in place of `run();`),
-/// and as [`PINNED_ENTRIES`] by steps 87, 85 and 92, the text diffed each
-/// time to differ in that alone.
-const PINNED_DRAW_ENTRIES: u64 = 15_799_071_425_630_216_933;
+/// and as [`PINNED_ENTRIES`] by steps 87, 85, 92 and 95, the text diffed
+/// each time to differ in that alone.
+const PINNED_DRAW_ENTRIES: u64 = 5_175_273_396_004_858_639;
 
 #[test]
 fn a_wide_entry_reports_its_last_missed_address_after_the_stop_slots_and_no_other_entry_does() {

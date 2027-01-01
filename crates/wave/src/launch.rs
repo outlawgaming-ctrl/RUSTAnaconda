@@ -27,7 +27,7 @@
 
 use crate::access::{LaneSource, Register, Source};
 use crate::lanes::{dpp16_source, swizzle_source, DPP8_LANES};
-use crate::scalar::{destination, exec_op, ADD_CONSTANT, MULTIPLY_CONSTANT};
+use crate::scalar::{destination, exec_op, ADD_CONSTANT, COMPARE_CONSTANT, MULTIPLY_CONSTANT};
 use crate::vector::{dpp16_ctrl, lanewise, split, Lanewise, MASK_SOURCE};
 use crate::{base_name, Error, Refusal, Wave64, HALF_LANES, LANES, QUAD_LANES, VGPRS};
 use anaconda_rdna::{Encoding, Instruction, Modifiers, Swizzle, Value};
@@ -196,8 +196,8 @@ pub fn stays_in_quad(inst: &Instruction) -> bool {
 /// as a scalar source of anything but a mask-to-mask operation, or as the
 /// value a vector instruction gives every lane. A carry-in or select mask
 /// is read by lane, and is not one; a third value ([`Lanewise::third`])
-/// is a value like the first two. `s_mulk_i32` and `s_addk_i32` read
-/// their destination.
+/// is a value like the first two. `s_mulk_i32`, `s_addk_i32` and the
+/// compares with a constant read their destination.
 pub fn reads_mask_as_number(inst: &Instruction) -> bool {
     use Register::{ExecHi, ExecLo, VccHi, VccLo};
     let is_mask = |source| matches!(source, Source::Register(ExecLo | ExecHi | VccLo | VccHi));
@@ -210,7 +210,8 @@ pub fn reads_mask_as_number(inst: &Instruction) -> bool {
             let sized = name.strip_suffix("_b32").or(name.strip_suffix("_b64"));
             let mask_to_mask =
                 sized.is_some_and(|op| MASK_TO_MASK.contains(&op)) || exec_op(inst).is_some();
-            let by_constant = [MULTIPLY_CONSTANT, ADD_CONSTANT].contains(&name);
+            let by_constant = [MULTIPLY_CONSTANT, ADD_CONSTANT].contains(&name)
+                || name.starts_with(COMPARE_CONSTANT);
             let constant_onto = destination(inst).ok().filter(|_| by_constant);
             let read = sources.iter().chain(constant_onto);
             let read = read.filter_map(|op| Source::of(inst, op).ok());
