@@ -46,6 +46,7 @@ pub use capture::capture_frames;
 pub use memory_line::{memory_line_every, MemoryLineWriter};
 
 use crate::shaders;
+use crate::title_time::{timed, Work};
 use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
 use anaconda_memory::list::indirect::Writer;
@@ -1603,18 +1604,20 @@ extern "win64" fn create_pipeline_state(
     iid: *const [u8; 16],
     out: *mut *const c_void,
 ) -> u32 {
-    let program = bytes(desc).and_then(|desc| {
-        let (line, program) = shaders::of_compute(&desc);
-        eprintln!("[shader] {line}");
-        program
-    });
-    let detail = format!("from description {:02x?}", bytes(desc));
-    made_as(PIPELINE_KIND, iid, detail, out, |object| Pipeline {
-        object,
-        description: None,
-        compute: true,
-        program,
-        mesh_gap: None,
+    timed(Work::ComputeCreate, || {
+        let program = bytes(desc).and_then(|desc| {
+            let (line, program) = shaders::of_compute(&desc);
+            eprintln!("[shader] {line}");
+            program
+        });
+        let detail = format!("from description {:02x?}", bytes(desc));
+        made_as(PIPELINE_KIND, iid, detail, out, |object| Pipeline {
+            object,
+            description: None,
+            compute: true,
+            program,
+            mesh_gap: None,
+        })
     })
 }
 
@@ -1630,20 +1633,22 @@ extern "win64" fn create_pipeline_state_stream(
     iid: *const [u8; 16],
     out: *mut *const c_void,
 ) -> u32 {
-    let [size, stream] = bytes(desc.cast::<[u8; 16]>()).map_or([0; 2], |b| {
-        [0, 8].map(|o| u64::from_le_bytes(b[o..o + 8].try_into().unwrap()))
-    });
-    let (lines, description, mesh_gap) = shaders::of_stream(stream, size);
-    for line in lines {
-        eprintln!("[shader] {line}");
-    }
-    let detail = format!("from a {size:#x}-byte stream at {stream:#x}");
-    made_as(PIPELINE_KIND, iid, detail, out, |object| Pipeline {
-        object,
-        description,
-        compute: false,
-        program: None,
-        mesh_gap,
+    timed(Work::GraphicsCreate, || {
+        let [size, stream] = bytes(desc.cast::<[u8; 16]>()).map_or([0; 2], |b| {
+            [0, 8].map(|o| u64::from_le_bytes(b[o..o + 8].try_into().unwrap()))
+        });
+        let (lines, description, mesh_gap) = shaders::of_stream(stream, size);
+        for line in lines {
+            eprintln!("[shader] {line}");
+        }
+        let detail = format!("from a {size:#x}-byte stream at {stream:#x}");
+        made_as(PIPELINE_KIND, iid, detail, out, |object| Pipeline {
+            object,
+            description,
+            compute: false,
+            program: None,
+            mesh_gap,
+        })
     })
 }
 
@@ -2660,6 +2665,7 @@ pub(crate) fn serve<'a>(table: &mut HostTable, dlls: impl IntoIterator<Item = &'
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::title_time::timed_here;
 
     #[test]
     fn a_heap_made_again_at_its_start_replaces_the_old_and_the_list_is_capped() {
@@ -3095,11 +3101,14 @@ mod tests {
             unsafe { std::mem::transmute(slot(device, CREATE_PIPELINE_STATE_STREAM)) };
         let (mut a, mut b) = (std::ptr::null(), std::ptr::null());
         let desc = [0u8; PIPELINE_DESC_BYTES];
+        timed_here();
         assert_eq!(from_desc(&DEVICE, &desc, 0, 0, &[6; 16], &mut a), S_OK);
+        assert_eq!(timed_here(), [Work::ComputeCreate]);
         let stream = [0u8; 0x2b0];
         let sized = [0x2b0, stream.as_ptr() as u64];
         assert_eq!(from_stream(&DEVICE, &sized, &[6; 16], &mut b), S_OK);
         assert!(!a.is_null() && a != b);
+        assert_eq!(timed_here(), [Work::GraphicsCreate]);
         let described = shaders::tests::described_stream(0);
         let mut c = std::ptr::null();
         let sized = [described.len() as u64, described.as_ptr() as u64];

@@ -522,6 +522,7 @@ mod tests {
             plan_changed: None,
             mesh: false,
             depth_unnamed: false,
+            rectangle_cull_ignored: false,
         })
     }
 
@@ -920,6 +921,7 @@ mod tests {
             plan_changed: None,
             mesh: false,
             depth_unnamed: false,
+            rectangle_cull_ignored: false,
         }));
         r.push(Command::GraphicsRootSignature(0x20));
         r.push(Command::RenderTargets(RenderTargets {
@@ -975,6 +977,7 @@ mod tests {
             plan_changed: None,
             mesh: false,
             depth_unnamed: false,
+            rectangle_cull_ignored: false,
         }));
         r.push(Command::GraphicsRootSignature(0x20));
         let desc = texture_desc(DEPTH_FORMAT, 1, 1);

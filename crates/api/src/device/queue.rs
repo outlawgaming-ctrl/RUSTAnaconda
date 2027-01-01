@@ -15,7 +15,8 @@
 //! Each made draw counts `Hatch::ShaderApproximate` when its launch SGPRs
 //! come from an assumed map, `Hatch::VertexFetchAssumed` when its vertex
 //! entry fetches, `Hatch::InterpolationAssumed` when its pixel entry
-//! interpolates, and `Hatch::PlaceholderTexture` when its targets'
+//! interpolates, `Hatch::RectangleCullAssumed` when its pipeline asks to
+//! cull a rectangle list, and `Hatch::PlaceholderTexture` when its targets'
 //! earlier contents are not carried; each made mesh draw counts
 //! `Hatch::MeshLaunchAssumed` (docs/shader-draw-form.md §12.4 step 4);
 //! and each stop reason a made draw reached counts
@@ -172,8 +173,9 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
 /// (`BarrierNotApplied`), each made draw whose launch
 /// SGPRs come from an assumed map (`ShaderApproximate`), whose vertex
 /// entry fetches (`VertexFetchAssumed`), whose pixel entry interpolates
-/// (`InterpolationAssumed`), or whose targets' earlier contents are not carried (`PlaceholderTexture`), each made
-/// mesh draw (`MeshLaunchAssumed`), each made dispatch
+/// (`InterpolationAssumed`), whose pipeline asks to cull a rectangle list
+/// (`RectangleCullAssumed`), or whose targets' earlier contents are not
+/// carried (`PlaceholderTexture`), each made mesh draw (`MeshLaunchAssumed`), each made dispatch
 /// (`ComputeLaunchAssumed`), each stop reason a made draw or dispatch
 /// reached (`ShaderStopped`), each wait to read an indirect argument
 /// (`IndirectFlush`), each made indirect dispatch
@@ -213,6 +215,11 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
         hatches,
         Hatch::InterpolationAssumed,
         executed.draws_interpolation_assumed,
+    );
+    list::count(
+        hatches,
+        Hatch::RectangleCullAssumed,
+        executed.draws_rectangle_cull_assumed,
     );
     list::count(
         hatches,
@@ -1415,6 +1422,7 @@ mod tests {
             draws_approximate: 4,
             draws_fetch_assumed: 2,
             draws_interpolation_assumed: 1,
+            draws_rectangle_cull_assumed: 2,
             draws_placeholder: 3,
             draws_mesh_launch_assumed: 1,
             draws_mesh_indirect_assumed: 1,
@@ -1455,6 +1463,7 @@ mod tests {
         assert_eq!(hatches.get(Hatch::ShaderApproximate), 4);
         assert_eq!(hatches.get(Hatch::VertexFetchAssumed), 2);
         assert_eq!(hatches.get(Hatch::InterpolationAssumed), 1);
+        assert_eq!(hatches.get(Hatch::RectangleCullAssumed), 2);
         assert_eq!(hatches.get(Hatch::PlaceholderTexture), 3);
         assert_eq!(hatches.get(Hatch::MeshLaunchAssumed), 1);
         assert_eq!(hatches.get(Hatch::MeshIndirectAssumed), 1 + 2);

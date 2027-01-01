@@ -403,6 +403,7 @@ fn list_into(
             plan_changed: None,
             mesh: false,
             depth_unnamed: false,
+            rectangle_cull_ignored: false,
         }),
         Command::GraphicsRootSignature(1),
         Command::GraphicsRootView {
@@ -852,6 +853,7 @@ fn mesh_list_ending(address: u64, dispatch: Command) -> Recording {
             plan_changed: None,
             mesh: true,
             depth_unnamed: false,
+            rectangle_cull_ignored: false,
         }),
         Command::GraphicsRootSignature(1),
         Command::GraphicsRootView {
