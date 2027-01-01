@@ -236,9 +236,10 @@ The second step carries it to the host (design/rect-list.md §5):
 
 - `anaconda_pipeline::carried` takes topology type 19
   (`TOPOLOGY_RECTANGLE`) as a rectangle pipeline, drawn with cull mode
-  none also when its stream asks to cull back faces (§12.4 step 68). It
-  refuses by name one that culls front faces and one whose stencil
-  operations differ by face. `host_topology` gives the host type,
+  none also when its stream asks to cull back faces, and then with the
+  front stencil operations on both host faces (§12.4 step 68). It refuses
+  by name one that culls front faces, and one that culls none and whose
+  stencil operations differ by face. `host_topology` gives the host type,
   triangle, and the description keeps 19 as its mark.
 - The api's draw line builds the vertex, geometry and pixel entries for a
   rectangle pipeline (", geometry made for a rectangle list"); the
@@ -1331,9 +1332,10 @@ method is proven.
   68), which is inferred from public drivers and counted
   (`Hatch::RectangleCullAssumed`); other public implementations pass the
   cull mode on, and no hardware text or picture has settled it. A rectangle
-  pipeline that culls front faces, or whose stencil operations differ by
-  face, needs the same answer and is refused. Four of run 327's rectangle
-  pipelines test stencil; the log does not say whether by face.
+  pipeline that culls front faces, or that culls none and whose stencil
+  operations differ by face, needs the same answer and is refused. Four of
+  run 327's rectangle pipelines test stencil, all with no culling; the log
+  does not say whether by face.
 - What the 32-byte descriptors the title builds hold, whether title code
   reads one other than to copy it, and where the third call site of
   device method 70 gets its arguments.
@@ -7234,31 +7236,35 @@ compute, and drawn from what the waves exported.
       the non-triangle primitives one polygon offset enable
       (`POLY_OFFSET_PARA_ENABLE`), called the front offset, and no back one.
 
-    So a rectangle is taken never to be a back face. Other public
-    implementations pass the cull mode on, and the two host triangles would
-    be culled together, so carrying it was the alternative: it was not
-    taken because with the default clockwise front faces this fill, wound
-    the other way, would vanish with nothing counted. Each made draw under
-    such a pipeline counts `Hatch::RectangleCullAssumed` (removed when a
-    console picture or a hardware reference settles it), counted headless
-    in the replay (`Executed::draws_rectangle_cull_assumed`), and the draw
-    line ends with the cull mode and facing the title asked for. What the
-    sources leave open stays refused by name: a rectangle pipeline that
-    culls front faces ("rectangle with cull mode 2"; none is logged), and
-    one whose stencil operations differ by face ("rectangle with stencil
-    operations that differ by face"). The second is new: before, the host
-    triangles' winding picked the face with nothing counted, so it may
-    refuse a pipeline that was drawn. No switch. Proof: compiled for Linux;
-    the carried state, the two refusals, the pipelines told apart, the
-    count (made, refused, indexed, a failed host) and the line unit tested,
-    each guard removed in turn and its test seen failing. Not run in the
-    game: the fill's colour has never been logged, so the frames may stay
-    black if it is black, as a loading screen's may be. To read from the
-    next run: description 50450's draw line (blend, write mask, depth test,
-    facing asked for) and probe, no refusal "state not carried: rectangle
-    with cull mode 3", whether any says "differ by face", and captures of
-    the loading frames and of the menu frames after them, which it may
-    change too.
+    So under cull mode back a rectangle is taken never to be a back face:
+    it is not culled, and both host faces do its front stencil operations
+    (three of the six pipelines, 50450 among them, name a depth format with
+    stencil, and a pipeline that culls back faces may leave their
+    operations at the default). Other public implementations pass the cull
+    mode on, and the two host triangles would be culled together, so
+    carrying it was the alternative: it was not taken because with the
+    default clockwise front faces this fill, wound the other way, would
+    vanish with nothing counted. Each made draw under such a pipeline
+    counts `Hatch::RectangleCullAssumed` (removed when a console picture or
+    a hardware reference settles it), counted headless in the replay
+    (`Executed::draws_rectangle_cull_assumed`), and the draw line ends with
+    the cull mode and facing the title asked for. What the sources leave
+    open is refused by name: a rectangle pipeline that culls front faces
+    ("rectangle with cull mode 2"; none is logged), and one that culls none
+    and whose stencil operations differ by face ("rectangle with stencil
+    operations that differ by face"). The second refusal is new: before,
+    the host triangles' winding picked the face with nothing counted, so it
+    may refuse a pipeline that was drawn. No switch. Proof: compiled for
+    Linux; the carried state, the two refusals, the pipelines told apart,
+    the count (made, refused, indexed, a failed host) and the line unit
+    tested, each guard removed in turn and its test seen failing. Not run
+    in the game: the fill's colour has never been logged, so the frames may
+    stay black if it is black, as a loading screen's may be. To read from
+    the next run: description 50450's draw line (blend, write mask, depth
+    test, facing asked for) and probe, no refusal "state not carried:
+    rectangle with cull mode 3", whether any says "differ by face", and
+    captures of the loading frames and of the menu frames after them, which
+    it may change too.
 69. Measured: the host's work inside the calls the title makes while it
     loads. The black frames of step 68 are loading screens, and the title
     stays on them far longer than it did: its application state 1 came 55 s

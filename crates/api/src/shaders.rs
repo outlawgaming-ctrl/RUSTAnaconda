@@ -3195,6 +3195,12 @@ pub(crate) mod tests {
             "{}",
             culled.0
         );
+        let counter_clockwise = Rasterizer {
+            cull_mode: CULL_BACK,
+            front_counter_clockwise: true,
+            ..anaconda_pipeline::OPAQUE.rasterizer
+        };
+        assert!(cull_ignored_said(&counter_clockwise).ends_with("front counter-clockwise true"));
         assert!(!unculled.1.rectangle_cull_ignored);
         assert!(!unculled.0.contains("asked for cull"), "{}", unculled.0);
         // A refused state draws nothing, so nothing is left out of it.

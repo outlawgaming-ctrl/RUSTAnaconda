@@ -110,11 +110,12 @@ pub enum Hatch {
     /// values.
     InterpolationAssumed,
     /// A made draw of a rectangle list whose pipeline asks to cull back
-    /// faces: the host draws it with no culling (docs/shader-draw-form.md
-    /// §3). That the console culls no rectangle list as back-facing is
-    /// inferred from public drivers, not seen on it. Counted once per such
-    /// draw. No switch turns it off. Removed when a console picture of such
-    /// a draw, or a hardware reference for its GPU, shows how it culls one.
+    /// faces: the host draws it with no culling and its front stencil
+    /// operations (docs/shader-draw-form.md §3). That a rectangle is never
+    /// a back face on the console is inferred from public drivers, not seen
+    /// on it. Counted once per such draw. No switch turns it off. Removed
+    /// when a console picture of such a draw, or a hardware reference for
+    /// its GPU, shows how it culls one.
     RectangleCullAssumed,
     /// A wave of a lowered shader stopped before `s_endpgm`, or never ran:
     /// it reached an instruction the translator refuses or does not lower

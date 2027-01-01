@@ -251,18 +251,25 @@ pub fn carried(pipeline: &Pipeline<'_>) -> Result<Carried, String> {
 }
 
 /// `state` for a rectangle list, which the host draws as triangles that
-/// have a facing of their own. Cull mode back is left out
-/// ([`rectangle_cull_ignored`]). What else turns on the facing is refused:
-/// cull mode front, which some hardware does apply to rectangles, and
-/// stencil operations that differ by face.
+/// have a facing of their own. Under cull mode back a rectangle is taken
+/// never to be a back face ([`rectangle_cull_ignored`]): it is not culled,
+/// and both host faces do the front stencil operations. What else turns on
+/// the facing is refused: cull mode front, which some hardware does apply
+/// to rectangles, and with no culling, stencil operations that differ by
+/// face.
 fn carried_rectangle(mut state: Carried) -> Result<Carried, String> {
-    if state.rasterizer.cull_mode == CULL_FRONT {
-        return Err(format!("rectangle with cull mode {CULL_FRONT}"));
+    let depth_stencil = &mut state.depth_stencil;
+    match state.rasterizer.cull_mode {
+        CULL_FRONT => return Err(format!("rectangle with cull mode {CULL_FRONT}")),
+        CULL_BACK => {
+            state.rasterizer.cull_mode = CULL_NONE;
+            depth_stencil.back = depth_stencil.front;
+        }
+        _ if depth_stencil.stencil && depth_stencil.front != depth_stencil.back => {
+            return Err("rectangle with stencil operations that differ by face".into());
+        }
+        _ => {}
     }
-    if state.depth_stencil.stencil && state.depth_stencil.front != state.depth_stencil.back {
-        return Err("rectangle with stencil operations that differ by face".into());
-    }
-    state.rasterizer.cull_mode = CULL_NONE;
     Ok(state)
 }
 
@@ -997,7 +1004,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rectangle_list_is_refused_when_its_stencil_differs_by_face() {
+    fn a_rectangle_list_s_stencil_is_its_front_face_s_or_the_same_on_both() {
         let stencil = |stencil, pass| DepthStencil {
             stencil,
             back: StencilOps { pass, ..NO_STENCIL },
@@ -1006,24 +1013,35 @@ mod tests {
         // The last record of a kind is the one carried.
         let with = |mut pipeline: Pipeline<'static>, asked| {
             pipeline.subobjects.push(Subobject::DepthStencil(asked));
-            carried(&pipeline)
+            carried(&pipeline).map(|state| state.depth_stencil)
         };
-        let rectangle = || rectangles(rasterizer());
+        let rectangle = |cull_mode| {
+            rectangles(Rasterizer {
+                cull_mode,
+                ..rasterizer()
+            })
+        };
+        // Front replaces, back keeps.
         let differs = stencil(true, STENCIL_KEEP);
+        let same = stencil(true, STENCIL_REPLACE);
+        // Culling back faces, it is a front face: the host's two both do
+        // the front operations.
+        assert_eq!(with(rectangle(CULL_BACK), differs), Ok(same));
+        assert_eq!(with(rectangle(CULL_BACK), same), Ok(same));
+        // With no culling, which face it is matters when they differ.
         assert_eq!(
-            with(rectangle(), differs),
+            with(rectangle(CULL_NONE), differs),
             Err("rectangle with stencil operations that differ by face".to_string())
         );
+        assert_eq!(with(rectangle(CULL_NONE), same), Ok(same));
+        assert!(with(rectangle(CULL_NONE), stencil(false, STENCIL_KEEP)).is_ok());
         // With no depth format named, nothing tests stencil.
-        let mut unnamed = rectangle();
+        let mut unnamed = rectangle(CULL_NONE);
         let named = Subobject::DepthStencilFormat(DEPTH_FORMATS[0]);
         unnamed.subobjects.retain(|s| *s != named);
         assert!(with(unnamed, differs).is_ok());
-        // The same operations on both faces, no stencil test, and a
-        // triangle list, which has a facing, are carried.
-        assert!(with(rectangle(), stencil(true, STENCIL_REPLACE)).is_ok());
-        assert!(with(rectangle(), stencil(false, STENCIL_KEEP)).is_ok());
-        assert!(with(pipeline(Vec::new()), differs).is_ok());
+        // A triangle list, which has a facing, is carried as it is.
+        assert_eq!(with(pipeline(Vec::new()), differs), Ok(differs));
     }
 
     #[test]
