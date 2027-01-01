@@ -133,7 +133,7 @@ pub struct LearnedGiven<R> {
 }
 
 /// The regions a dispatch is given for its program's `learned` commit
-/// bases ([`LearnedCommits::of`]), after `given`, its table's, view
+/// bases ([`LearnedCommits::of`]), after `given`, its tables', view
 /// heap's and named buffers', at most `most` in all: each base a given
 /// region does not hold, in a held commit (`held`), gets the region `open`
 /// gives there ([`OpenedFor::Learned`]). Never refused: one in no held

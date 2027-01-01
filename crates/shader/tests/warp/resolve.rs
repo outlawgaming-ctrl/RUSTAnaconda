@@ -2012,6 +2012,11 @@ fn write_table(table: u64, descriptors: &[[u8; DESCRIPTOR_BYTES]]) {
 /// constant 1 the stride, and dispatches [`STORE_GROUPS`]; with the table
 /// read as the queue reads it at the execute.
 fn store_list(table: u64) -> Recording {
+    store_list_of(&[(0, table)])
+}
+
+/// As [`store_list`], with each of `tables` bound at its root parameter.
+fn store_list_of(tables: &[(u32, u64)]) -> Recording {
     let mut r = Recording::new();
     r.push(Command::ComputePipeline(recorded::ComputePipeline {
         program: 0,
@@ -2020,10 +2025,9 @@ fn store_list(table: u64) -> Recording {
         view_heap: false,
     }));
     r.push(Command::ComputeRootSignature(1));
-    r.push(Command::ComputeRootTable {
-        index: 0,
-        handle: table,
-    });
+    for &(index, handle) in tables {
+        r.push(Command::ComputeRootTable { index, handle });
+    }
     let values = r.copy(&STORE_STRIDE.to_le_bytes()).unwrap();
     r.push(Command::ComputeRootConstants { index: 1, values });
     r.push(Command::Dispatch {
@@ -2031,11 +2035,13 @@ fn store_list(table: u64) -> Recording {
         y: 1,
         z: 1,
     });
-    let bytes = dwords_at(table, TABLE_READ_BYTES as usize);
-    let bytes: Vec<u8> = bytes.iter().flat_map(|d| d.to_le_bytes()).collect();
-    let read = TableRead::of(0, table, Some(&bytes), &WriteTargets::new(), false);
+    let reads = tables.iter().map(|&(index, table)| {
+        let bytes = dwords_at(table, TABLE_READ_BYTES as usize);
+        let bytes: Vec<u8> = bytes.iter().flat_map(|d| d.to_le_bytes()).collect();
+        TableRead::of(index, table, Some(&bytes), &WriteTargets::new(), false)
+    });
     let index = r.commands().len() - 1;
-    r.set_dispatch_tables(vec![(index, vec![read])]);
+    r.set_dispatch_tables(vec![(index, reads.collect())]);
     r
 }
 
@@ -2735,6 +2741,131 @@ fn learned_title(
     learned.commit(title.heaps());
     write_heap_record_at(span.start, OTHER_INDEX, store_record(learned.address()));
     (title, span, table)
+}
+
+/// The root parameter of the table [`tables_store`]'s program reads.
+const READ_TABLE: u8 = 2;
+
+/// [`TABLE_STORES`]' entry as program 0, reading root table
+/// [`READ_TABLE`], with the tables `before` named before it in s0 and on,
+/// which the program never reads.
+fn tables_store(before: &[u8]) -> Counts {
+    let row = |first, kind| Source { first, kind };
+    let table = |parameter| SourceKind::Table { parameter };
+    let before = (0..).zip(before).map(|(n, &p)| row(n, table(p)));
+    let constant = SourceKind::Constants {
+        parameter: 1,
+        count: 1,
+    };
+    let read = [
+        row(TABLE_STORES_TABLE_SGPR, table(READ_TABLE)),
+        row(TABLE_STORES_CONSTANT_SGPR, constant),
+    ];
+    let launch = StageMap {
+        user_sgprs: TABLE_STORES_USER_SGPRS,
+        sources: before.chain(read).collect(),
+    };
+    lowered_program(TABLE_STORES, launch, vec![(READ_TABLE, 0)])
+}
+
+/// The places above 4 GiB to try for an allocation that `title`'s window
+/// serves none of, no two alike in their low halves.
+fn places_apart(title: &Title) -> impl Iterator<Item = u64> + '_ {
+    (0..ADJACENT_TRIES as u64)
+        .map(|n| ABOVE_4_GIB + n * ABOVE_4_GIB_STEP)
+        .filter(|&at| clear_of(title, at, ALLOCATION_BYTES as u64))
+}
+
+/// What this proves (§12.4 step 80): a dispatch whose launch names two
+/// tables, the second in a commit of its own, is given that commit before
+/// its buffer's: the wave loads the buffer's record through the second
+/// table's low half, which the buffer's commit, 4 GiB above, would serve
+/// as well. Counted made with no stop, every thread's record stored, and
+/// both tables' commits unchanged.
+#[test]
+fn a_dispatch_reads_its_second_table_from_a_region_before_its_buffers() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Declared first, so freed after the heaps.
+    let (tables, target);
+    let title = Title::of(&gpu, tables_store(&[0]), BTreeSet::new(), |dwords| {
+        dwords.fill(UNTOUCHED);
+    });
+    (tables, target) = places_apart(&title)
+        .find_map(|at| {
+            let tables = Allocation::at(at, UNTOUCHED)?;
+            Some((tables, Allocation::at(at + (1 << 32), STORE_PATTERN)?))
+        })
+        .expect("room for two allocations 4 GiB apart");
+    tables.commit(title.heaps());
+    target.commit(title.heaps());
+    let first = title.host as u64 + STORE_TABLE_AT as u64;
+    let second = tables.address() + STORE_TABLE_AT as u64;
+    write_table(second, &[store_record(target.address())]);
+    let before = (
+        dwords_at(title.host as u64, HOST_BYTES),
+        dwords_at(tables.address(), ALLOCATION_BYTES),
+    );
+    let list = store_list_of(&[(0, first), (u32::from(READ_TABLE), second)]);
+    assert_eq!(
+        title.execute(&list),
+        Executed {
+            dispatches_made: 1,
+            ..Executed::default()
+        }
+    );
+    assert_stored(&dwords_at(target.address(), STORE_BYTES));
+    assert!(dwords_at(title.host as u64, HOST_BYTES) == before.0);
+    assert!(dwords_at(tables.address(), ALLOCATION_BYTES) == before.1);
+}
+
+/// What this proves (§12.4 steps 46 and 80), compiled in line: a dispatch
+/// whose launch names four tables, each in a commit of its own, is refused
+/// at the fourth on the default entry's three regions, its program is
+/// widened (counted once), and the dispatch is made on the wide entry: the
+/// wave reads the fourth table, and every thread's record is stored.
+#[test]
+fn a_dispatch_whose_tables_pass_three_regions_runs_on_the_wide_entry() {
+    /// The tables named and not read, the first in the title's region.
+    const UNREAD: [u8; 3] = [0, 3, 4];
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Made first, so freed after the heaps.
+    let target = Allocation::of(STORE_PATTERN);
+    let apart: Vec<Allocation>;
+    let title = Title::of(&gpu, tables_store(&UNREAD), BTreeSet::new(), |dwords| {
+        dwords.fill(UNTOUCHED);
+    });
+    apart = places_apart(&title)
+        .filter_map(|at| Allocation::at(at, UNTOUCHED))
+        .take(UNREAD.len())
+        .collect();
+    assert_eq!(apart.len(), UNREAD.len(), "room above 4 GiB");
+    for allocation in apart.iter().chain([&target]) {
+        allocation.commit(title.heaps());
+    }
+    let first = title.host as u64 + STORE_TABLE_AT as u64;
+    let handles = apart.iter().map(|a| a.address() + STORE_TABLE_AT as u64);
+    let parameters = UNREAD.into_iter().chain([READ_TABLE]).map(u32::from);
+    let tables: Vec<_> = parameters.zip([first].into_iter().chain(handles)).collect();
+    let (_, read) = tables[UNREAD.len()];
+    write_table(read, &[store_record(target.address())]);
+    assert_eq!(widened(&title), 0);
+    assert_eq!(
+        title.execute(&store_list_of(&tables)),
+        Executed {
+            dispatches_made: 1,
+            ..Executed::default()
+        }
+    );
+    assert_eq!(widened(&title), 1);
+    assert_stored(&dwords_at(target.address(), STORE_BYTES));
 }
 
 /// What this proves (§12.4 step 56), compiled in line: a dispatch on the

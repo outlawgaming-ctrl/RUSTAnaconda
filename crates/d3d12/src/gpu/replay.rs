@@ -594,9 +594,10 @@ pub struct ComputeArguments {
     /// [`COMPUTE_WRITABLE_MEMORY_ROOTS`] and again for each region after
     /// it not given, at that region's root there.
     pub memory: u64,
-    /// The regions after the first, holding the buffers the program's
-    /// table slots name that the ones before do not (compute replay plan
-    /// D; `anaconda_memory::list::resolve::dispatch_regions`), fewer than
+    /// The regions after the first, holding the view heap, the other
+    /// tables and the buffers the program's table slots name that the ones
+    /// before do not (compute replay plan D;
+    /// `anaconda_memory::list::resolve::dispatch_regions`), fewer than
     /// `regions`: each the buffer placed over it, in the common state
     /// outside the dispatch, and its GPU address, bound in order at the
     /// roots after the first in [`COMPUTE_WRITABLE_MEMORY_ROOTS`].
