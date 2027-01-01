@@ -294,8 +294,8 @@ pub trait Resolve: Send + Sync {
 
     /// Starts the pipeline of the description numbered `description` if
     /// it is new and raises its entries to `tier`, as
-    /// [`Resolve::urgent_compute`]: a mesh draw of it waits on them. By
-    /// default nothing.
+    /// [`Resolve::urgent_compute`]: a draw or mesh draw of it waits on
+    /// them. By default nothing.
     fn urgent_pipeline(&self, description: usize, tier: Tier) {
         let _ = (description, tier);
     }
@@ -724,6 +724,24 @@ fn log_refused(description: usize, why: Unresolved) {
     static LOGGED: Mutex<BTreeSet<(usize, u32)>> = Mutex::new(BTreeSet::new());
     if LOGGED.lock().unwrap().insert((description, why as u32)) {
         eprintln!("[graphics] replay: description {description}: a draw refused: {why:?}");
+    }
+}
+
+/// Logs why the host refused a draw or mesh dispatch of `description`
+/// ([`log_refused`]) and, the first time it did because the pipeline
+/// still compiles, has `resolve` raise the pipeline's entries in the
+/// compile queue to `tier` (docs/shader-draw-form.md §12.4 steps 51 and
+/// 70).
+fn note_refused(
+    urgent: &mut UrgentMarks,
+    resolve: &dyn Resolve,
+    description: usize,
+    why: Unresolved,
+    tier: Tier,
+) {
+    log_refused(description, why);
+    if urgent.refused_compiling(description, why) {
+        resolve.urgent_pipeline(description, tier);
     }
 }
 
@@ -1955,25 +1973,27 @@ fn log_staling(logged: &mut FirstStalings, buffer: u64, program: Option<usize>, 
 }
 
 impl Host for Recorder<'_> {
+    /// A plain draw; one refused while its pipeline compiles raises that
+    /// pipeline's entries before compute, once a description
+    /// (docs/shader-draw-form.md §12.4 step 70).
     fn draw(&mut self, draw: &Draw) -> Result<Made, Unresolved> {
         let made = self.draw_on_host(draw);
         if let Err(why) = made {
-            log_refused(draw.description, why);
+            let (urgent, resolve) = (&mut *self.urgent, self.resolve);
+            note_refused(urgent, resolve, draw.description, why, Tier::DrawRefused);
         }
         made
     }
 
     /// A mesh dispatch, direct or indirect; one refused while its
-    /// pipeline compiles raises that pipeline's entries above every other
-    /// job, once a description (docs/shader-draw-form.md §12.4 step 51).
+    /// pipeline compiles raises that pipeline's entries to
+    /// [`Tier::MeshRefused`], once a description
+    /// (docs/shader-draw-form.md §12.4 step 51).
     fn mesh(&mut self, mesh: &MeshDraw) -> Result<Made, Unresolved> {
         let made = self.mesh_on_host(mesh);
         if let Err(why) = made {
-            log_refused(mesh.description, why);
-            if self.urgent.mesh_refused(mesh.description, why) {
-                self.resolve
-                    .urgent_pipeline(mesh.description, Tier::MeshRefused);
-            }
+            let (urgent, resolve) = (&mut *self.urgent, self.resolve);
+            note_refused(urgent, resolve, mesh.description, why, Tier::MeshRefused);
         }
         made
     }
@@ -2615,8 +2635,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    use super::{log_pieces_at_end, note_failure, reads_in, Resolve};
+    use super::{log_pieces_at_end, note_failure, note_refused, reads_in, Resolve, Unresolved};
     use crate::compile_queue::Tier;
+    use crate::urgent::UrgentMarks;
 
     /// A resolver that keeps the last program and description marked
     /// urgent, each plus one so 0 is none, and the last tier each got.
@@ -2655,6 +2676,27 @@ mod tests {
             [Some(Tier::Urgent), Some(Tier::MeshRefused)],
             "each tier reaches the resolver"
         );
+    }
+
+    /// A draw's or mesh dispatch's refusal while its pipeline compiles
+    /// reaches the resolver with the tier given, once a description
+    /// (§12.4 steps 51 and 70); another refusal never does.
+    #[test]
+    fn a_refusal_while_compiling_raises_the_entries_once_to_its_tier() {
+        let marks = Marks::default();
+        let mut urgent = UrgentMarks::default();
+        let compiling = Unresolved::PipelineCompiling;
+        let mut raised = |description, why, tier| {
+            note_refused(&mut urgent, &marks, description, why, tier);
+            let raised = marks.description.swap(0, Ordering::Relaxed);
+            let tier = marks.tiers.lock().unwrap()[1].take();
+            raised.checked_sub(1).zip(tier)
+        };
+        let (draw, mesh) = (Tier::DrawRefused, Tier::MeshRefused);
+        assert_eq!(raised(6, Unresolved::Targets, draw), None, "not compiling");
+        assert_eq!(raised(6, compiling, draw), Some((6, draw)));
+        assert_eq!(raised(6, compiling, draw), None, "once");
+        assert_eq!(raised(0, compiling, mesh), Some((0, mesh)));
     }
 
     /// A resolver that counts the times its pending pieces are asked for.

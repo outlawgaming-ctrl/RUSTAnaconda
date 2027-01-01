@@ -1296,7 +1296,7 @@ impl DrawPipelines {
     /// above [`Tier::Urgent`] from now (`ANACONDA_MESH_TIERS`). Until
     /// then both are stored as `Urgent`; the wanted mesh pipeline
     /// counters and lines count either way, and the queue's wanted count
-    /// reads 0 while no job is stored above urgent.
+    /// reads 0 while no job is stored in a mesh tier.
     pub fn mesh_tiers(&mut self) {
         self.tiers_as_urgent = false;
     }
@@ -1308,7 +1308,8 @@ impl DrawPipelines {
         self.wide_not_first = true;
     }
 
-    /// `tier` as stored in a job's mark: urgent at most unless the tiers are on.
+    /// `tier` as stored in a job's mark: a mesh tier as urgent unless the
+    /// mesh tiers are on.
     fn stored(&self, tier: Tier) -> Tier {
         if self.tiers_as_urgent {
             tier.as_urgent()
@@ -1348,8 +1349,8 @@ impl DrawPipelines {
 
     /// Starts description `description`'s pipeline if it is new, as its
     /// first draw would ([`described`](DrawPipelines::described)), and
-    /// raises each of its entries still compiling aside to `tier`: a mesh
-    /// draw of it waits on them (§12.4 steps 39 and 51). Raised to
+    /// raises each of its entries still compiling aside to `tier`: a draw
+    /// or mesh draw of it waits on them (§12.4 steps 39, 51 and 70). Raised to
     /// [`Tier::MeshRefused`] while aside, it is wanted: logged now, and
     /// again when made ([`note_made`](DrawPipelines::note_made)). As
     /// [`urgent_compute`](DrawPipelines::urgent_compute): the result is
@@ -2590,8 +2591,8 @@ impl Worker<'_> {
     }
 }
 
-/// The compile workers' queued jobs, compute entries first, then the
-/// shortest entry, with how many workers live to take them, and the
+/// The compile workers' queued jobs, taken in the order of
+/// [`CompileQueue`], with how many workers live to take them, and the
 /// signal that wakes a worker when one is queued.
 type Jobs = (Mutex<Queued>, Condvar);
 
@@ -2749,8 +2750,8 @@ fn lock_queued(queue: &Mutex<Queued>) -> std::sync::MutexGuard<'_, Queued> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// A compile worker: takes the first queued entry (compute first, then
-/// the shortest), blocking while none is queued, and runs its job:
+/// A compile worker: takes the first queued entry ([`CompileQueue::pop`]),
+/// blocking while none is queued, and runs its job:
 /// compiles it and sends its answer. When it stops (a panic in the
 /// compiler) and was the last, the queued jobs are dropped, so they are
 /// over and their receivers say the worker stopped rather than wait for

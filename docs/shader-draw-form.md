@@ -3427,7 +3427,8 @@ compute, and drawn from what the waves exported.
    write stale, so every later read of them is refused; a draw refused
    while compiling costs only itself. A run showed a large compute entry
    left behind draw entries that kept arriving, its pass never made. Draw
-   entries now wait while a compute entry is queued; the measure line's
+   entries now wait while a compute entry is queued (a plain
+   draw's no longer do, step 70); the measure line's
    queue depth and longest wait show the cost. A mesh pipeline's waves
    entry is a draw entry. The class is chosen where the job is queued, on
    the replay thread; nothing is added to the pipeline's creation.
@@ -5012,7 +5013,8 @@ compute, and drawn from what the waves exported.
     `Recorder::mesh` serves direct and indirect mesh dispatches: one
     refused `PipelineCompiling` raises its description's entries still
     compiling to `MeshRefused`, once a description
-    (`UrgentMarks::mesh_refused`, which takes the refusal's reason), so
+    (`UrgentMarks::mesh_refused`, `refused_compiling` since step 70,
+    which takes the refusal's reason), so
     the pipelines' lock is not taken at every refusal. A dispatch refused before its pipeline is asked for
     (`Barrier`, `Marked`) raises nothing. An indirect mesh dispatch
     refused stale raises its refused first staler's entry, and its wide
@@ -5040,15 +5042,16 @@ compute, and drawn from what the waves exported.
     on. With it off,
     the wanted mesh pipeline counters and lines below stay on, so the old
     order's waits are measured the same way, and the queue's `wanted`
-    reads 0, as no job is stored above `Urgent`. No hatch: nothing is skipped or approximated,
+    reads 0, as no job is stored in a mesh tier. No hatch: nothing is skipped or approximated,
     the same jobs run in another order.
     Log lines: `[graphics] description D: a mesh dispatch is refused
     while it compiles: N entries still compiling go first (K wanted so
     far)`, then `[graphics] description D: wanted mesh pipeline made W ms
     after its first refusal` or `... not made after W ms: why`. The
     measure line's queue part ends `urgent U, wanted Q)`, `wanted`
-    counting the jobs queued now above `Urgent` (`urgent` still counts
-    every raised job, so it compares across runs), and after `started by
+    counting the jobs queued now in a mesh tier (`urgent` still counts
+    every raised job, so it compares across runs, but not across step 70,
+    which adds refused plain draws' entries), and after `started by
     a mark)` it says `wanted mesh pipelines P (made M, longest wait L ms,
     waiting W, longest so far X ms)`. "Made" is stamped when a dispatch
     next asks for the pipeline (`note_made`, inside `described`), not
@@ -7317,6 +7320,65 @@ compute, and drawn from what the waves exported.
     menus come. That the title waits for the calls, and not for something that
     runs beside them, is likely and not shown. Storage takes under a tenth as
     much.
+70. A refused plain draw's entries compile before compute entries. Within
+    a tier the queue takes compute entries first (step 28), and only mesh
+    draws had a tier of their own (step 51), so a plain draw's entries
+    waited for as long as any compute entry was queued. In run 330 that
+    was the rest of the run once the 3D scene started: 270 compute entries
+    compiled and one draw entry did, and 322 compute and 799 draw entries
+    were left at the end, 915 of the 1121 urgent, so at least 593 of the
+    draw entries were a mesh pipeline's. Draw entries took about 0.1 s
+    each, compute entries about 2 s (the longest 50 s). Two UI
+    descriptions, 79683 and 79688, were refused only while they compiled.
+    Now a plain draw refused while its pipeline compiles raises that
+    pipeline's entries to `compile_queue::Tier::DrawRefused`, after
+    `Wide` and before the mesh tiers. `Recorder::draw` and
+    `Recorder::mesh` raise through one helper (`note_refused`) and one
+    set of descriptions already raised (`UrgentMarks::refused_compiling`),
+    so each description is raised once and the pipelines' lock is not
+    taken at every refusal. `ANACONDA_MESH_TIERS` off folds the two mesh
+    tiers into `Urgent`, not this one. Inside the tier the rank is as
+    before. A draw refused before its pipeline is asked for raises
+    nothing. A plain draw's entries are queued only by a draw that is then
+    refused for them, so all of them now go before compute; only a mesh
+    pipeline's keep step 28's order, inside their tier. No hatch and no
+    switch: the same jobs run in another order, and no compile is added.
+    Cost: every other job but the wide entries waits longer, by the
+    plain draws' compile time shared among the workers, so a dispatch
+    refused meanwhile leaves its buffers stale for longer. What step 28
+    was built for, a large compute entry left behind draw entries that
+    keep arriving, can happen again while new plain pipelines arrive; each
+    is raised once, so it ends when they stop. A long draw entry holds its
+    worker, as no running job is pre-empted. More
+    pipelines are made in a short time, and a plain draw's graphics state
+    is still made on the replay thread (`DrawPipelines::finish`), which
+    the title's own hang watchdog may wait on (steps 51 and 55). The 15
+    made in run 327 and the 13 in run 330 took at most 2 ms each, but they
+    are the loading screens' and menus' small shaders; the scene's are not measured. If
+    they prove slow, their create moves to the compile worker as step 55
+    moved the waves'.
+    Counted: the measure line's `urgent` now includes these entries, and
+    `flagged` these raises, which `marked urgent` does not, so compare
+    those two only between runs after this step; `wanted` still counts the
+    mesh tiers alone.
+    Expected: the first UI pixels over the scene's frames, not the scene,
+    whose passes wait on images the host cannot bind yet and on vertex
+    entries that end early. To read from the next run: the draw entries
+    queued at the end against 799 and the compute entries against 322, the
+    longest compile wait against 180 s, the draws and the dispatches
+    refused as `PipelineCompiling`, a made draw of 79683 and 79688, and
+    `calling-thread creates` with its slow ones and longest.
+    Proof: compiled for Linux and for a Windows target. Unit tested
+    headless: the refused draw's entry, queued last and the longest, taken
+    after the wide entry and before all others; the tier never falling and
+    not folded into urgent; a description raised once and only for a
+    compile; the helper handing the resolver its tier. A replay test sends
+    a plain draw and a mesh dispatch through the replayer to a resolver
+    whose pipelines never finish, and reads back which descriptions were
+    raised to which tier; it ran here under Wine on a software Vulkan
+    device (a copy of the test that takes that adapter, as Wine has no
+    WARP) and runs on WARP in Windows CI. Each of these was seen failing
+    with its rule removed or its two tiers swapped. Not run in the game.
 72. Built: a shader is lowered for its log line only in a run that surveys its
     shaders. Run 334 gave the shader reports of step 69 302.8 s of the 831.6 s
     its threads spent in create calls, the most of any part: each distinct

@@ -14,6 +14,7 @@
 
 #![cfg(windows)]
 
+use anaconda_d3d12::compile_queue::Tier;
 use anaconda_d3d12::gpu::blit::{
     blob_bytes, buffer_desc, committed, texture_desc, transition, FRAME_FORMAT,
 };
@@ -883,6 +884,82 @@ fn a_run_resolver_makes_nothing_and_submits_nothing() {
     assert_eq!(executed.clears_refused.of(Unresolved::Host), 1);
     assert_eq!(timeline.sent(), sent);
     assert!(plain.frame().is_none() && heaps.frame().is_none());
+}
+
+/// A resolver whose pipelines all still compile, keeping each description
+/// it is asked to raise, with its tier, in order.
+#[derive(Default)]
+struct StillCompiling {
+    raised: Mutex<Vec<(usize, Tier)>>,
+}
+
+impl Resolve for StillCompiling {
+    fn pipeline(&self, _description: usize) -> Result<Pipeline, Unresolved> {
+        Err(Unresolved::PipelineCompiling)
+    }
+
+    fn urgent_pipeline(&self, description: usize, tier: Tier) {
+        self.raised.lock().unwrap().push((description, tier));
+    }
+}
+
+/// The description number the mesh dispatch below binds.
+const MESH: usize = 9;
+
+/// One list whose only work is a mesh dispatch of one group under the mesh
+/// pipeline described as [`MESH`].
+fn mesh_recording() -> Recording {
+    let mut r = Recording::new();
+    let mut commands = prologue(&mut r);
+    let Command::Pipeline(described) = pipeline(MESH) else {
+        unreachable!("a pipeline command");
+    };
+    commands.extend([
+        Command::Pipeline(recorded::Pipeline {
+            mesh: true,
+            ..described
+        }),
+        Command::DispatchMesh { x: 1, y: 1, z: 1 },
+    ]);
+    for command in commands {
+        r.push(command);
+    }
+    r
+}
+
+/// What this proves (docs/shader-draw-form.md §12.4 steps 51 and 70): a
+/// plain draw refused while its pipeline compiles raises that pipeline's
+/// entries to `DrawRefused`, a mesh dispatch to `MeshRefused`, each once a
+/// description however many draws and executes ask for it; a draw refused
+/// before its pipeline is asked for raises nothing.
+#[test]
+fn a_draw_refused_while_its_pipeline_compiles_raises_its_entries_once() {
+    let (_turn, gpu) = require_gpu!(warp());
+    let compiling = Arc::new(StillCompiling::default());
+    let heaps = TitleHeaps::new(gpu.device().clone())
+        .with_draw_replay(gpu.clone(), Box::new(compiling.clone()))
+        .unwrap();
+    let [first, lone] = recordings();
+    let executed = heaps.execute(&[&lone]);
+    refused(&executed, &[(Unresolved::State, 1)]);
+    assert_eq!(*compiling.raised.lock().unwrap(), [], "no pipeline bound");
+    for _ in 0..2 {
+        // Two draws of `KNOWN`, one of `UNKNOWN` and one with a start
+        // instance, then the mesh dispatch.
+        let executed = heaps.execute(&[&first, &mesh_recording()]);
+        refused(
+            &executed,
+            &[(Unresolved::PipelineCompiling, 4), (Unresolved::State, 1)],
+        );
+    }
+    assert_eq!(
+        *compiling.raised.lock().unwrap(),
+        [
+            (KNOWN, Tier::DrawRefused),
+            (UNKNOWN, Tier::DrawRefused),
+            (MESH, Tier::MeshRefused)
+        ]
+    );
 }
 
 /// One list that binds an R16 index buffer at [`TITLE_INDICES`] and makes
