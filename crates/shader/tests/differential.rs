@@ -1767,6 +1767,39 @@ fn every_world_reads_its_memory_through_the_descriptor_it_builds() {
 }
 
 #[test]
+fn every_world_reads_a_programs_own_data_each_way() {
+    let data = &corpus::OWN_DATA[corpus::OWN_DATA.len() - 4..];
+    for (index, mut wave) in corpus::worlds().into_iter().enumerate() {
+        let before = wave.clone();
+        wave.run(corpus::OWN_DATA, u64::from(corpus::STEP_LIMIT))
+            .unwrap_or_else(|e| panic!("world {index}: {e}"));
+        assert_eq!(wave.sgprs[4..7], [data[0], data[1], data[3]], "{index}");
+        for lane in (0..LANES).filter(|lane| wave.exec >> lane & 1 == 1) {
+            let v0 = before.vgpr(0, lane) as usize;
+            let [global, buffer, typed] = [3, 1, 4].map(|reg| wave.vgpr(reg, lane));
+            assert_eq!(global, data[v0 >> 2 & 1], "{index}, lane {lane}");
+            assert_eq!(buffer, data[v0 & 1], "{index}, lane {lane}");
+            assert_eq!(typed, buffer, "{index}, lane {lane}");
+        }
+    }
+}
+
+#[test]
+fn every_writable_world_stores_what_it_reads_of_a_programs_own_data() {
+    for (index, mut wave) in corpus::writable_worlds(Wave::Wave64)
+        .into_iter()
+        .enumerate()
+    {
+        wave.run(corpus::OWN_DATA_STORED, u64::from(corpus::STEP_LIMIT))
+            .unwrap_or_else(|e| panic!("world {index}: {e}"));
+        for lane in (0..LANES).filter(|lane| wave.exec >> lane & 1 == 1) {
+            let want = [0x2222_2222, 0x3333_3333][lane % 2];
+            assert_eq!(wave.memory.dwords[lane], want, "{index}, lane {lane}");
+        }
+    }
+}
+
+#[test]
 fn every_world_reads_its_memory_through_the_pointer_it_builds() {
     for (index, mut wave) in corpus::worlds().into_iter().enumerate() {
         let dwords = wave.memory.dwords.clone();

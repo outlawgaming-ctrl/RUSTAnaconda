@@ -1302,6 +1302,15 @@ impl GlobalLoad {
 }
 
 impl Wave64 {
+    /// The dword a load reads at `address`, when it is dword-aligned and
+    /// given: of its program's own data ([`crate::jump`]), which a 32-bit
+    /// address never names, or else of the wave's memory.
+    fn dword(&self, address: u64) -> Option<u32> {
+        let own = self.program_data.dword(address);
+        own.filter(|_| address >> u32::BITS != 0)
+            .or_else(|| self.memory.dword(address))
+    }
+
     /// A GLOBAL instruction: a load. Every active lane's dwords must be
     /// given before any is written, so a refused load writes nothing.
     pub(crate) fn global_memory(&mut self, inst: &Instruction, name: &str) -> Result<(), Refusal> {
@@ -1319,7 +1328,7 @@ impl Wave64 {
             .wrapping_add_signed(load.offset);
             for i in 0..load.dwords {
                 let at = address.wrapping_add(u64::from(i) * DWORD_BYTES);
-                let value = self.memory.dword(at).ok_or(NOT_GIVEN)?;
+                let value = self.dword(at).ok_or(NOT_GIVEN)?;
                 read.push((load.dst + i, lane, value));
             }
         }
@@ -1357,7 +1366,7 @@ impl Wave64 {
                     let offset = at(self, lane) + u64::from(i) * DWORD_BYTES;
                     let value = match buffer.dword(index, offset)? {
                         None => buffer.out_of_range_dword(i)?,
-                        Some(address) => self.memory.dword(address).ok_or(NOT_GIVEN)?,
+                        Some(address) => self.dword(address).ok_or(NOT_GIVEN)?,
                     };
                     read.push((load.dst + i, lane, value));
                 }
@@ -1450,10 +1459,7 @@ impl Wave64 {
         let mut channels = [0; 4];
         for (c, channel) in (0..u64::from(typed.channels)).zip(&mut channels) {
             let at = address + c * bytes;
-            let dword = self
-                .memory
-                .dword(at & !(DWORD_BYTES - 1))
-                .ok_or(NOT_GIVEN)?;
+            let dword = self.dword(at & !(DWORD_BYTES - 1)).ok_or(NOT_GIVEN)?;
             let shift = at % DWORD_BYTES * u64::from(u8::BITS);
             *channel = typed.channel(dword >> shift & mask)?;
         }
@@ -1484,12 +1490,10 @@ impl Wave64 {
                     zeroed += 1;
                     return Ok(0);
                 };
-                self.memory
-                    .dword(address)
-                    .ok_or(match address % DWORD_BYTES {
-                        0 => NOT_GIVEN,
-                        _ => SCALAR_UNALIGNED,
-                    })
+                self.dword(address).ok_or(match address % DWORD_BYTES {
+                    0 => NOT_GIVEN,
+                    _ => SCALAR_UNALIGNED,
+                })
             })
             .collect::<Result<Vec<u32>, Refusal>>()?;
         match load.run() {

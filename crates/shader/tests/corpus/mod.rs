@@ -32,6 +32,72 @@ const ENDPGM: u32 = 0xbf81_0000;
 /// More steps than any program here takes, but the one that never ends.
 pub const STEP_LIMIT: u32 = 100;
 
+/// `s_getpc_b64 s[0:1]`: the address of the dword after it.
+const READ_OWN: u32 = 0xbe80_1f00;
+/// The first dword of `s_load_dword s6, s[0:1]`, its offset in the second.
+const LOAD_OWN: u32 = 0xf400_0180;
+/// Reads the four dwords after its end by its own address, each way a
+/// program may: a scalar load, one from the address in each lane, and one of
+/// a buffer and of its elements (see [`FLOWS`]).
+pub const OWN_DATA: &[u32] = &[
+    READ_OWN,
+    0x8000_ff00, // s_add_u32 s0, s0, 0x54
+    0x0000_0054,
+    0x8201_8001, // s_addc_u32 s1, s1, 0
+    0xf404_0100, // s_load_dwordx2 s[4:5], s[0:1], 0x0
+    0xfa00_0000,
+    LOAD_OWN, // s_load_dword s6, s[0:1], 0xc
+    0xfa00_000c,
+    0x3604_0084, // v_and_b32 v2, 4, v0
+    0xdc30_8000, // global_load_dword v3, v2, s[0:1]
+    0x0300_0002,
+    0x3600_0081, // v_and_b32 v0, 1, v0
+    0x8801_ff01, // s_or_b32 s1, s1, 0x40000, a stride of 4
+    0x0004_0000,
+    0xbe82_0382, // s_mov_b32 s2, 2, its records
+    0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+    0x1101_4fac,
+    0xe000_2000, // buffer_load_format_x v4, v0, s[0:3], 0 idxen
+    0x8000_0400,
+    0xe030_2000, // buffer_load_dword v1, v0, s[0:3], 0 idxen
+    0x8000_0100,
+    ENDPGM,
+    0x1111_1111,
+    0x2222_2222,
+    0x3333_3333,
+    0x4444_4444,
+];
+
+/// Reads its own data by a scalar load and in each lane, then stores the sum
+/// of the two in the worlds' memory, each lane in a dword of its own: a
+/// program of the compute form ([`writing_programs`]).
+pub const OWN_DATA_STORED: &[u32] = &[
+    READ_OWN,
+    LOAD_OWN, // s_load_dword s6, s[0:1], 0x54
+    0xfa00_0054,
+    0xd765_0001, // v_mbcnt_lo_u32_b32 v1, -1, 0
+    0x0001_00c1,
+    0xd766_0001, // v_mbcnt_hi_u32_b32 v1, -1, v1
+    0x0002_02c1,
+    0x3402_0282, // v_lshlrev_b32 v1, 2, v1
+    0x3604_0284, // v_and_b32 v2, 4, v1
+    0xdc30_8054, // global_load_dword v3, v2, s[0:1] offset:0x54
+    0x0300_0002,
+    0x4a06_0606, // v_add_nc_u32 v3, s6, v3
+    0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+    0xffff_ff00,
+    0xbe81_03ff, // s_mov_b32 s1, 0x10001
+    0x0001_0001,
+    0xbe82_03c1, // s_mov_b32 s2, -1
+    0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+    0x1101_4fac,
+    0xe070_1000, // buffer_store_dword v3, v1, s[0:3], 0 offen
+    0x8000_0301,
+    ENDPGM,
+    0x1111_1111,
+    0x2222_2222,
+];
+
 /// Builds a descriptor of the worlds' memory and reads three dwords
 /// through it (see [`FLOWS`]).
 pub const READ_MEMORY: &[u32] = &[
@@ -1370,6 +1436,31 @@ pub const FLOWS: &[&[u32]] = &[
         0x360a_0af9, // v_and_b32_sdwa v5, v6, v5 dst_sel:WORD_1
         0x0501_1506, // dst_unused:UNUSED_PRESERVE src0_sel:BYTE_1 src1_sel:WORD_1
         ENDPGM,
+    ],
+    OWN_DATA,
+    OWN_DATA_STORED,
+    // One dword of it at each of its edges: the last, past it, the program's
+    // end before it, one not aligned, and one of a program that has none.
+    &[READ_OWN, LOAD_OWN, 0xfa00_000c, ENDPGM, 0x1111_1111],
+    &[READ_OWN, LOAD_OWN, 0xfa00_0010, ENDPGM, 0x1111_1111],
+    &[READ_OWN, LOAD_OWN, 0xfa00_0008, ENDPGM, 0x1111_1111],
+    &[READ_OWN, LOAD_OWN, 0xfa00_000d, ENDPGM, 0x1111_1111],
+    &[READ_OWN, LOAD_OWN, 0xfa00_000c, ENDPGM],
+    // A store to it, which is refused.
+    &[
+        READ_OWN,
+        0x8000_a800, // s_add_u32 s0, s0, 40
+        0x8801_ff01, // s_or_b32 s1, s1, 0x40000
+        0x0004_0000,
+        0xbe82_0382, // s_mov_b32 s2, 2
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x3600_0081, // v_and_b32 v0, 1, v0
+        0xe070_2000, // buffer_store_dword v0, v0, s[0:3], 0 idxen
+        0x8000_0000,
+        ENDPGM,
+        0x1111_1111,
+        0x2222_2222,
     ],
 ];
 

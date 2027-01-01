@@ -57,7 +57,8 @@ use anaconda_wave::input::{
     interpolates, interpolation_op, Interpolated, Param, Read, NOT_THE_PRIM_MASK,
 };
 use anaconda_wave::jump::{
-    link, link_destination, CALLS, CALL_PLACE, CALL_REGISTER, CODE_NOT_GIVEN, JUMP_REGISTER,
+    link, link_destination, place, CALLS, CALL_PLACE, CALL_REGISTER, CODE_NOT_GIVEN, JUMP_REGISTER,
+    READ_PLACE,
 };
 use anaconda_wave::lanes::{
     dpp16_source, one_destination, permute_refusal, swizzle_pattern, swizzle_source,
@@ -443,7 +444,7 @@ pub(crate) fn reach(emitter: &mut Emitter) -> BTreeMap<usize, Reached> {
 /// Lowers a program's instructions one by one, collecting what the whole
 /// shader needs: its VGPRs, lane patterns and stop reasons.
 pub(crate) struct Emitter<'a> {
-    program: &'a [u32],
+    pub(crate) program: &'a [u32],
     /// The size of the waves the program is compiled for, by which it is
     /// decoded: what an instruction's operands are follows from it.
     pub(crate) wave: Wave,
@@ -485,6 +486,9 @@ pub(crate) struct Emitter<'a> {
     pub(crate) images: Option<ImageFacts>,
     /// Whether an image access was met with no facts to lower it by.
     pub(crate) samples: bool,
+    /// Whether the program reads its own address, and so may read its own
+    /// data ([`Emitter::read_place`]).
+    pub(crate) reads_place: bool,
     /// The VGPR a pixel's wave is launched with I in, J in the next, if
     /// any (`crate::LaneLaunch::barycentrics`).
     pub(crate) barycentrics: Option<u8>,
@@ -547,6 +551,7 @@ impl<'a> Emitter<'a> {
             pixel_quads: false,
             images: None,
             samples: false,
+            reads_place: false,
             barycentrics: None,
             writable: false,
             regions: COMPUTE_REGIONS_FIRST,
@@ -761,6 +766,7 @@ impl<'a> Emitter<'a> {
         self.float_pass = None;
         let body = match inst.encoding {
             Encoding::Sopp => return self.control(at, inst, name, next, successors),
+            Encoding::Sop1 if name == READ_PLACE => self.read_place(inst, next),
             Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => scalar(inst, name),
             _ if interpolates(inst, name) => self.interpolated(inst, name),
             Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 => {
@@ -839,6 +845,27 @@ impl<'a> Emitter<'a> {
     fn stop(&mut self, reason: Stop) -> String {
         self.reasons.push(reason);
         format!("stop = {}u;\n", self.reasons.len())
+    }
+
+    /// The program's own address (`Wave64::read_place`), of its dword `next`:
+    /// one the interpreter makes up, so counted approximate. The entry's
+    /// `mem_dword` then gives the program's data there (`lib.rs`,
+    /// `program_data`).
+    fn read_place(&mut self, inst: &Instruction, next: usize) -> Option<Body> {
+        let address = place(next);
+        let value = format!(
+            "uint2({:#x}u, {:#x}u)",
+            address as u32,
+            address >> DWORD_BITS
+        );
+        let commit = write(inst, destination(inst).ok()?, &value)?;
+        self.approximate.push(inst.info.name);
+        self.reads_place = true;
+        Some(Body {
+            compute: String::new(),
+            commit,
+            refusals: Vec::new(),
+        })
     }
 
     /// The vertex fetch (design vertex-fetch.md F5) in place of the call
@@ -2064,9 +2091,9 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
         let writes_mask = mask_dst.is_some() || writes_exec;
         let fetch = self.source0(at, inst, sources.first()?, &mut compute)?;
         // SDWA's fields (`anaconda_wave::sdwa`), on lane-wise integer
-        // opcodes and compares and the conversions of an integer to a float
-        // and between float sizes only: the interpreter refuses it
-        // elsewhere. A half float result has them without SDWA, and so do
+        // opcodes and compares and the conversions of an integer to a float,
+        // of a float to an integer and between float sizes only: the
+        // interpreter refuses it elsewhere. A half float result has them without SDWA, and so do
         // the sources of `v_pack_b32_f16`, by op_sel, and a 16-bit shift.
         let sub_dword = SubDword::of(inst, op).ok()?;
         let selects = sub_dword.map_or(String::new(), |sub| {

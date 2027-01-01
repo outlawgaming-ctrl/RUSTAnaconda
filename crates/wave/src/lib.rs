@@ -35,7 +35,8 @@
 //!
 //! It runs the instructions around the wave operations: the scalar ALU and
 //! compares on 32- and 64-bit values, program control, jumps and calls
-//! between code runs ([`jump`]), the host-written vertex fetch in place of
+//! between code runs ([`jump`], which reads a program's own address too),
+//! the host-written vertex fetch in place of
 //! a vertex program's call at dword 0 ([`fetch`]), a write of the
 //! float mode that keeps single floats rounding to nearest even and not
 //! their denormals in results, and with it the rounding of half floats to
@@ -175,6 +176,9 @@ pub struct Wave64 {
     pub exports: BTreeMap<u8, export::Exported>,
     /// The memory the wave reads (see [`memory`]).
     pub memory: memory::Memory,
+    /// The dwords after the program's end, once it has read its own address
+    /// ([`jump::data`]).
+    program_data: memory::Memory,
     /// Whether the wave may write its memory: a compute wave's may, and
     /// runs stores and atomics ([`store`]); every other wave's memory is
     /// read-only.
@@ -283,6 +287,8 @@ enum Flow {
     Branch(i16),
     /// The known code entry at this address (see [`jump`]).
     Jump(u64),
+    /// The next instruction, whose address the program asked for.
+    ReadPlace,
     /// `s_endpgm`.
     End,
     /// `s_barrier` in a wave of a group: the next instruction, once the
@@ -346,6 +352,7 @@ impl Wave64 {
             attributes: BTreeMap::new(),
             exports: BTreeMap::new(),
             memory: memory::Memory::default(),
+            program_data: memory::Memory::default(),
             writable: false,
             lane_order_chosen: 0,
             past_bound_zeroed: 0,
@@ -493,6 +500,11 @@ impl Wave64 {
             Flow::End => return Ok(Stepped::End),
             Flow::Barrier => return Ok(Stepped::Barrier(within(next))),
             Flow::Next => within(next),
+            Flow::ReadPlace if place.run != 0 => return Err(refused(jump::PLACE_IN_CALLEE)),
+            Flow::ReadPlace => {
+                self.read_place(&inst, program, next).map_err(refused)?;
+                within(next)
+            }
             Flow::Branch(dwords) => within(branch_target(at, next, dwords, program.len())?),
             Flow::Jump(target) => *known
                 .get(&target)
@@ -625,6 +637,9 @@ impl Wave64 {
         match inst.encoding {
             Encoding::Sopp => self.program_control(inst, name),
             Encoding::Sop1 | Encoding::Sopk if jump::is_jump(name) => self.jump(inst, name),
+            Encoding::Sop1 if name == jump::READ_PLACE => {
+                access::Register::written(inst, scalar::destination(inst)?).map(|_| Flow::ReadPlace)
+            }
             Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => {
                 self.scalar(inst, name).map(|()| Flow::Next)
             }

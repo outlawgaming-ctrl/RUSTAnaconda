@@ -1072,7 +1072,7 @@ const SDWA_OLD: u32 = 0x1234_5678;
 /// Lane-wise integer opcodes and conversions of an integer to a float with
 /// SDWA, and v1 in each active lane after, worked out by hand from the
 /// selects.
-const SDWA_CASES: [(Line, u32); 11] = [
+const SDWA_CASES: [(Line, u32); 12] = [
     // -3614 (0xf1e2) * 223 (0xdf).
     (
         (
@@ -1159,6 +1159,14 @@ const SDWA_CASES: [(Line, u32); 11] = [
         ),
         0x1234_e2d4,
     ),
+    // The low byte of 0xf1e2, 226.0.
+    (
+        (
+            "v_cvt_f32_ubyte0_sdwa v1, v0 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:WORD_1",
+            &[0x7e0222f9, 0x00050600],
+        ),
+        0x4362_0000,
+    ),
 ];
 
 #[test]
@@ -1183,6 +1191,36 @@ fn sdwa_reads_and_writes_the_fields_it_selects() {
                 }
             },
         );
+    }
+}
+
+/// What this proves: a single float made an integer is placed in the field
+/// SDWA selects, cut to its bits, and a part of a float is no source.
+#[test]
+fn a_float_made_an_integer_is_placed_in_the_field_sdwa_selects() {
+    // 300.7, whose integer is 0x12c.
+    let of_v0 = |line| {
+        let mut wave = float_wave(0, [0x4396_599a, 0, SDWA_OLD]);
+        run(&mut wave, &[line, ENDPGM]).map(|_| wave.vgpr(1, 0))
+    };
+    let placed: [(Line, u32); 2] = [
+        (
+            (
+                "v_cvt_u32_f32_sdwa v1, v0 dst_sel:BYTE_1 dst_unused:UNUSED_PRESERVE src0_sel:DWORD",
+                &[0x7e020ef9, 0x00061100],
+            ),
+            0x1234_2c78,
+        ),
+        (
+            (
+                "v_cvt_u32_f32_sdwa v1, v0 dst_sel:WORD_1 dst_unused:UNUSED_PAD src0_sel:DWORD",
+                &[0x7e020ef9, 0x00060500],
+            ),
+            0x012c_0000,
+        ),
+    ];
+    for (line, want) in placed {
+        assert_eq!(of_v0(line), Ok(want), "{}", line.0);
     }
 }
 
@@ -5825,7 +5863,7 @@ const FMA_VCC_LO: Line = ("v_fma_f32 v1, v0, v2, vcc_lo", &[0xd54b0001, 0x01aa05
 #[test]
 fn float_modifiers_not_applied_are_refused_whatever_the_wave_holds() {
     let dpp = Refusal::Modifier("DPP on an opcode that refuses a value");
-    let cases: [(Line, Refusal); 15] = [
+    let cases: [(Line, Refusal); 17] = [
         (FLOAT_ADD_DPP, dpp),
         // A byte made a float takes no modifier: its clamp, omod, DPP and
         // SDWA forms.
@@ -5852,10 +5890,25 @@ fn float_modifiers_not_applied_are_refused_whatever_the_wave_holds() {
         ),
         (
             (
-                "v_cvt_f32_ubyte0_sdwa v1, v0 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD",
-                &[0x7e0222f9, 0x00060600],
+                "v_cvt_f32_ubyte1_sdwa v1, v0 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD",
+                &[0x7e0224f9, 0x00060600],
             ),
             Refusal::Modifier("sdwa"),
+        ),
+        // One to an integer takes a whole float and no modifier.
+        (
+            (
+                "v_cvt_u32_f32_sdwa v1, v0 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:WORD_0",
+                &[0x7e020ef9, 0x00040600],
+            ),
+            Refusal::Modifier("sdwa part of a single float"),
+        ),
+        (
+            (
+                "v_cvt_u32_f32_sdwa v1, |v0| dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD",
+                &[0x7e020ef9, 0x00260600],
+            ),
+            Refusal::Modifier("source abs, neg or sext"),
         ),
         // A conversion that takes SDWA still refuses its clamp and omod.
         (

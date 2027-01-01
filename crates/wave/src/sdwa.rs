@@ -10,18 +10,19 @@
 //! written field upward and zeros the bits below it, and 2
 //! (`UNUSED_PRESERVE`) keeps the destination's other bits.
 //!
-//! The conversions of an integer to a single float
-//! ([`INTEGER_SOURCE_FLOATS`]) take SDWA too: their source is an integer,
-//! so its field is read as an integer opcode's is (LLVM gives their SDWA
-//! form `sext`, not abs and neg), and the float result is placed as an
-//! integer result is. So do the conversions between half and single
-//! floats, which pack and unpack the two words of a dword by it; the one
-//! to a half float writes a word, never the whole dword. An integer
-//! compare's sources are fields as well; it has no destination select, as
-//! it writes a whole lane mask. Every other float opcode, a float compare
-//! and every other kind with SDWA stay refused, as do a reserved select, an
-//! SDWA clamp or output modifier, and a source abs or neg, also on an
-//! opcode that takes neither.
+//! The conversions of an integer, or of the low byte of one, to a single
+//! float ([`INTEGER_SOURCE_FLOATS`]) take SDWA too: their source is an
+//! integer, so its field is read as an integer opcode's is (LLVM gives
+//! their SDWA form `sext`, not abs and neg), and the float result is placed
+//! as an integer result is. That of a single float to an integer
+//! ([`INTEGER_RESULT`]) reads the whole dword and places its result so. So
+//! do the conversions between half and single floats, which pack and unpack
+//! the two words of a dword by it; the one to a half float writes a word,
+//! never the whole dword. An integer compare's sources are fields as well;
+//! it has no destination select, as it writes a whole lane mask. Every
+//! other float opcode, a float compare and every other kind with SDWA stay
+//! refused, as do a reserved select, an SDWA clamp or output modifier, and
+//! a source abs or neg, also on an opcode that takes neither.
 //!
 //! Two parts of the conversions' SDWA rest on the ISA guide's field
 //! definitions, which are the same for every opcode, and not on a check
@@ -46,7 +47,12 @@ const WORD_1: u8 = 5;
 
 /// The float opcodes whose source is an integer, which SDWA reads as it
 /// reads a lane-wise integer opcode's: the conversions to a single float.
-pub const INTEGER_SOURCE_FLOATS: [&str; 2] = ["v_cvt_f32_u32", "v_cvt_f32_i32"];
+// shortcut: of the four of a byte the lowest alone; the title's shaders have
+// SDWA on no other.
+pub const INTEGER_SOURCE_FLOATS: [&str; 3] = ["v_cvt_f32_u32", "v_cvt_f32_i32", "v_cvt_f32_ubyte0"];
+/// The float opcode whose result is an integer, which SDWA places as it
+/// places a lane-wise integer opcode's.
+pub const INTEGER_RESULT: &str = "v_cvt_u32_f32";
 
 /// What an SDWA select names: the bits from `shift`, `width` of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,7 +208,8 @@ impl SubDword {
     /// dwords.
     /// What the interpreter does not run is refused.
     pub fn of(inst: &Instruction, op: Lanewise) -> Result<Option<SubDword>, Refusal> {
-        if base_name(inst.info.name) == PACK_WORDS {
+        let name = base_name(inst.info.name);
+        if name == PACK_WORDS {
             return SubDword::packed(inst).map(Some);
         }
         if matches!(op, Lanewise::Words(_)) {
@@ -217,7 +224,7 @@ impl SubDword {
             // A mask's destination in place of the fields of one, and none
             // for a `v_cmpx`.
             Lanewise::Compare(_) => sdwa.sdst.is_none() || inst.operand(Operands::Vcc).is_some(),
-            Lanewise::Float(_) => INTEGER_SOURCE_FLOATS.contains(&base_name(inst.info.name)),
+            Lanewise::Float(_) => name == INTEGER_RESULT || INTEGER_SOURCE_FLOATS.contains(&name),
             _ => false,
         };
         if !takes_fields {
@@ -236,6 +243,10 @@ impl SubDword {
         if half_result && destination.width != u16::BITS {
             return Err(Refusal::Modifier("sdwa dst_sel not a word of a half float"));
         }
+        let source = Field::of(sdwa.src0_sel)?;
+        if name == INTEGER_RESULT && !source.whole() {
+            return Err(Refusal::Modifier("sdwa part of a single float"));
+        }
         let (_, sources) = split(inst);
         let sext = |place: usize| sources.get(place).is_some_and(|o| o.input.sext);
         let unused = match sdwa.dst_unused {
@@ -245,10 +256,7 @@ impl SubDword {
             _ => return Err(Refusal::Modifier("sdwa dst_unused")),
         };
         Ok(Some(SubDword {
-            sources: [
-                (Field::of(sdwa.src0_sel)?, sext(0)),
-                (Field::of(sdwa.src1_sel)?, sext(1)),
-            ],
+            sources: [(source, sext(0)), (Field::of(sdwa.src1_sel)?, sext(1))],
             destination,
             unused,
         }))

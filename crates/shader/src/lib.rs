@@ -576,7 +576,9 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
             emitter.table_buffers.then_some(STATIC_SHAPE_BYTES),
         )
     };
-    let own_entries = array_entries(&emitter.tables);
+    let own_data = emitter.reads_place.then(|| program_data(emitter.program));
+    let own_data = own_data.unwrap_or_default();
+    let own_entries = array_entries(&emitter.tables) + array_entries(&own_data);
     let share = emitter.share_always || case_bytes >= least;
     let shaped = match shaped(share) {
         // shortcut: a mesh pass's or a wide vertex or pixel entry whose shared tables are past the bound keeps a function per instruction; bind it table buffers as a compute entry's when a run is held up by one.
@@ -679,6 +681,9 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         (true, false) => PRELUDE_READ.replace(TRY_REGIONS, &mesh::try_regions(emitter.regions)),
         (false, _) => PRELUDE.to_string(),
     };
+    if !own_data.is_empty() {
+        program = own_data + &program.replacen(MEMORY_DWORD, GIVEN_DWORD, 1);
+    }
     let images = emitter.images.unwrap_or_default();
     if !images.uses.is_empty() {
         program += &sample::image_text(&images);
@@ -731,6 +736,49 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         shape_rows: shaped.rows,
         step_limit,
     }
+}
+
+/// How the prelude defines its one read of the wave's memory, and the name
+/// that read takes in an entry whose `mem_dword` is [`program_data`]'s.
+const MEMORY_DWORD: &str = "uint2 mem_dword(uint2 address)";
+const GIVEN_DWORD: &str = "uint2 given_dword(uint2 address)";
+
+/// The `mem_dword` of an entry whose `program` reads its own address: the
+/// program's data (`anaconda_wave::jump::data`) at the addresses it makes of
+/// that, the wave's memory at every other. Empty for a program with no data,
+/// whose prelude stays as it is.
+fn program_data(program: &[u32]) -> String {
+    let data = anaconda_wave::jump::data(program);
+    if data.is_empty() {
+        return String::new();
+    }
+    let first = anaconda_wave::jump::place(data.start);
+    let dwords: Vec<String> = program[data].iter().map(|d| format!("{d:#x}u")).collect();
+    let count = dwords.len();
+    format!(
+        "
+// The dwords after the program's end, at the address s_getpc_b64 places them.
+static const uint program_data[{count}] = {{ {} }};
+
+{GIVEN_DWORD};
+
+{MEMORY_DWORD}
+{{
+    // Past the data for an address before it, which wraps.
+    uint index = (address.x - {:#x}u) >> 2u;
+    bool own = address.y == {:#x}u && (address.x & 3u) == 0u && index < {count}u;
+    uint2 dword = uint2(program_data[own ? index : 0u], 1u);
+    if (!own)
+    {{
+        dword = given_dword(address);
+    }}
+    return dword;
+}}
+",
+        dwords.join(", "),
+        first as u32,
+        first >> u32::BITS
+    )
 }
 
 /// The memory regions' declarations and readers, before the program: for
@@ -1268,8 +1316,9 @@ impl Lowered {
     /// (`anaconda_wave::float::Output`), a half-float conversion or pack
     /// (`anaconda_wave::vector::rests_on_half_mode`), a typed load of 16
     /// bits a result (`anaconda_wave::memory::Typed::narrowed`), an image
-    /// access, or a write whose result can hang on the lanes' order
-    /// ([`lower_compute`]). Empty for a program that is exact.
+    /// access, a read of the program's own address, which is made up
+    /// (`anaconda_wave::jump::place`), or a write whose result can hang on the
+    /// lanes' order ([`lower_compute`]). Empty for a program that is exact.
     pub fn approximations(&self) -> &[&'static str] {
         &self.approximate
     }
@@ -1410,6 +1459,47 @@ pub(crate) mod tests {
                 "{own}"
             );
         }
+    }
+
+    /// What this proves: an entry of a program that reads its own address
+    /// looks for each dword in the program's data first and then in the
+    /// memory it is given, whose read has another name there; the data
+    /// counts as the program's other tables do; and a program with no data
+    /// keeps the prelude as it is. Each counts as approximate.
+    #[test]
+    fn a_program_that_reads_its_own_address_has_its_data_in_its_entry() {
+        // `s_getpc_b64 s[0:1]`, then the end and two dwords.
+        const OWN: [u32; 4] = [0xbe80_1f00, ENDPGM, 0x1111_1111, 0x2222_2222];
+        let defined = |program: &str, name: &str| {
+            let of = format!("uint2 {name}(uint2 address)\n{{");
+            program.matches(&of).count()
+        };
+        for lowered in [
+            lower(&OWN, STEP_LIMIT),
+            lower_lane(&OWN, STEP_LIMIT),
+            lower_compute_wide(&OWN, STEP_LIMIT),
+            lower_mesh(&OWN, STEP_LIMIT),
+        ] {
+            let program = &lowered.program;
+            assert_eq!(lowered.approximations(), ["s_getpc_b64"]);
+            assert!(program.contains("program_data[2] = { 0x11111111u, 0x22222222u };"));
+            // Dword 2 of the program is at 0x18 + 8.
+            assert!(program.contains("(address.x - 0x20u) >> 2u"), "{program}");
+            assert!(program.contains("address.y == 0xc0deu"));
+            assert_eq!(defined(program, "mem_dword"), 1);
+            assert_eq!(defined(program, "given_dword"), 1);
+            // And the address read is its dword 1's.
+            assert!(program.contains("uint2(0x1cu, 0xc0deu)"));
+        }
+        let entries = |lowered: &Lowered| shape_table_entries(&lowered.hlsl());
+        let bare = lower(&OWN[..2], STEP_LIMIT);
+        assert_eq!(
+            entries(&lower(&OWN, STEP_LIMIT)),
+            entries(&bare) + 2,
+            "the data's entries"
+        );
+        assert!(bare.program.starts_with(PRELUDE));
+        assert_eq!(bare.approximations(), ["s_getpc_b64"]);
     }
 
     #[test]

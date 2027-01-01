@@ -108,8 +108,12 @@ pub enum Hatch {
     /// too, whatever the S#'s `PERF_Z` asks for), and its footprint
     /// gate, a gather's order of texels, a store's rounding, and what a
     /// load or store past an edge does are D3D's rules, not established on
-    /// the console; that goes when a captured run matches them. No switch
-    /// turns any off.
+    /// the console; that goes when a captured run matches them.
+    ///
+    /// A program that reads its own address (`s_getpc_b64`) counts it too, as
+    /// the address is a made one; that goes when the console's is known, or
+    /// the program is shown to read only its own data by it. No switch turns
+    /// any off.
     ShaderApproximate,
     /// A made draw whose vertex entry fetches its inputs from a vertex
     /// buffer as the host writes the fetch (design vertex-fetch.md F8):

@@ -591,7 +591,8 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   it plus its signed immediate in dwords, as a branch does (so a survey
   walks into that place), and writes the return address to its SDST;
   `S_SWAPPC_B64` jumps to the address in SSRC0 and writes the return
-  address to SDST; `S_SETPC_B64` jumps to the address in SSRC0. The
+  address to SDST; `S_SETPC_B64` jumps to the address in SSRC0;
+  `S_GETPC_B64` (step 112) gives the address of the instruction after it. The
   return address is the instruction after the call by the entries' words
   and the PC plus 4 by their pseudo-code. These agree for a one-dword
   call but not when a literal dword follows the instruction word, so a

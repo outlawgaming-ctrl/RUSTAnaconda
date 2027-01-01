@@ -441,8 +441,9 @@ width the vendor's reference guide gives no mask for. The others have
 none. A shift count is its low 5 bits, in `v_lshl_add_u32` as in the
 shifts that were there, which the same guide states, so no count stops a
 wave. A byte made a float (`v_cvt_f32_ubyte0`..`3`) is exact whatever the
-float mode and is not counted as approximate; its clamp, omod, DPP and
-SDWA forms stop every wave by name, as modifiers not applied.
+float mode and is not counted as approximate; its clamp, omod and DPP forms
+stop every wave by name, as modifiers not applied, and so do the SDWA forms
+of `ubyte1` to `3`; `ubyte0` takes SDWA (§12.4 step 112).
 `v_mul_hi_u32` and `s_mulk_i32` are exact. The first instruction batch
 (§12.4 step 5) adds 22 integer vector opcodes with no stop of their own:
 the minimum, maximum and their three-source forms, unsigned and signed;
@@ -4247,7 +4248,8 @@ compute, and drawn from what the waves exported.
     SDWA, a compare, an SDWA clamp or output modifier and a source abs
     or neg stay refused (the decoder dropped abs and neg bits on opcodes
     that take neither, these conversions among them; step 101 refuses
-    them by name, and runs SDWA on an integer compare). Two
+    them by name, and runs SDWA on an integer compare; step 112 runs
+    it on two more conversions). Two
     parts rest on the ISA guide's field definitions, the same for every
     opcode, and not on hardware: a sign-extended field read by the
     unsigned conversion, and a float result written to part of a dword
@@ -10548,3 +10550,52 @@ compute, and drawn from what the waves exported.
      `ANACONDA_D3D12_DRED=1` and nothing else on the graphics card: in run 338
      the loading lists took a median of 243 ms beside another program. If
      every list stays far under 250 ms, 16 can rise.
+
+112. Built, a program's own address (`s_getpc_b64`) and SDWA on two more
+     conversions. Run 82's survey has `s_getpc_b64` in 200 shaders, 177 of them
+     compute: 584 reads, about three a shader. It is how a shader finds the
+     constants its compiler put after its end, a table it looks a value up in.
+     That these do so is inferred: no log shows what they do with the address.
+
+     Where the console runs a program is not known, so a wave is given a
+     made address, past every one memory can have (`jump::CODE_ADDRESS`),
+     with the low eight bits the title's container gives the program's
+     start. At it the wave reads the dwords after the program's last
+     `s_endpgm`, up to 4,096 of them, which the entry holds as a constant
+     array; all its loads look there first, then in the memory the wave is
+     given. Nothing else answers there: a load past those dwords or of the
+     instructions, and a write, stop as memory not given, and a jump to an
+     address made from it stops as one to no known entry. So what is read is
+     the program's own or nothing. A program that used the address as a
+     number would take the made one, so a shader that holds an `s_getpc_b64`
+     counts `Hatch::ShaderApproximate`. An entry without one is the text it
+     was. No switch and no new hatch.
+
+     `v_cvt_u32_f32_sdwa` (88 compute shaders) places its integer in the byte
+     or word it names, as an integer opcode does; its source must be the whole
+     float. `v_cvt_f32_ubyte0_sdwa` (23) takes the low byte of the field it
+     names.
+
+     Left out, and refused by name as before: a source abs or neg, a clamp
+     and an output modifier with SDWA on those; SDWA on `v_cvt_f32_ubyte1`
+     to `3`, which no shader has; and a read of its own address by a callee.
+     Data that holds the word of an `s_endpgm`, as a float -1.0078125, is
+     given from after that word on.
+
+     **Proof:** unit tests without the game: the address, the data at each
+     of its edges, through each kind of load and with none; the last of
+     several ends; a callee; the entry's text in four forms and its count of
+     table entries; and each conversion's field. On a software adapter in a
+     container, a whole wave, a lane alone and a compute program leave the
+     interpreter's bits over programs that read their data by a scalar load,
+     by one from an address in each lane and by one of a buffer, and that
+     miss it on each side. Each rule was seen failing when taken out, on
+     both sides. Not yet run on WARP. Not run in the game or on a real card.
+
+     **To read from the next run:** no `s_getpc_b64` may be left in the
+     `survey:` lines, and what its programs stop at next. An address in a
+     stop line that starts with `0xc0de` is one made from it: less
+     `0xc0de00000018` it is a byte of the program. One past the container's
+     code says the constants are not behind the program but elsewhere in the
+     container; one inside it, that the data holds the word of an
+     `s_endpgm`, or that the program reads its own instructions.
