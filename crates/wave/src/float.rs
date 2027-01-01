@@ -82,7 +82,7 @@ pub const REFUSALS: [(&str, Refusal); 5] = [
 ];
 
 /// The sign bit.
-const SIGN: u32 = 1 << 31;
+pub(crate) const SIGN: u32 = 1 << 31;
 /// The bits of an infinity's magnitude.
 pub const INFINITY: u32 = 0x7f80_0000;
 /// The smallest normal's magnitude.

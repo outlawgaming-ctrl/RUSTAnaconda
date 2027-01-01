@@ -43,11 +43,11 @@ use anaconda_rdna::{
 };
 use anaconda_wave::access::{vgpr, LaneSource, Register, Source, DWORD_BITS};
 use anaconda_wave::export::{Plan, REPEATED};
-use anaconda_wave::fetch::{self, unorm8_table, Format, FETCH_RANGE, UNORM8_MAX, UNORM8_VALUES};
+use anaconda_wave::fetch::{self, unorm8_table, Format, FETCH_RANGE, UNORM8_VALUES};
 use anaconda_wave::float::{self, Basis};
 use anaconda_wave::image::{
     Filter, ImageAccess, ImageGather, ImageOp, ImageSite, CHANNELS, DEPTH_COMPARE_FUNC,
-    DEPTH_COMPARE_NEVER, DERIVATIVES, GATHER_NOT_GIVEN, GATHER_TEXELS,
+    DEPTH_COMPARE_NEVER, DERIVATIVES, FORMAT as IMAGE_FORMAT, GATHER_NOT_GIVEN, GATHER_TEXELS,
     NOT_GIVEN as IMAGE_NOT_GIVEN, SAMPLER_FORM, TEX_WRAP,
 };
 use anaconda_wave::input::{interpolation_op, Interpolated, Param, Read, NOT_THE_PRIM_MASK};
@@ -2588,8 +2588,7 @@ uint {axis}1 = uint(clamp(first.{axis} + 1, 0, int(dims.{axis}) - 1));
 
 /// The blend of the four texels at [`bilinear_taps`]'s taps, into `bits`
 /// (`anaconda_wave::image::bilinear`), in the interpreter's order of
-/// single-float operations. The UNORM8 texels give no denormal in the
-/// blend, so no flush is needed there.
+/// single-float operations, each of which the host flushes a denormal of.
 const BLENDED: &str = "float4 t00 = image0.Load(int3(x0, y0, 0));
 float4 t10 = image0.Load(int3(x1, y0, 0));
 float4 t01 = image0.Load(int3(x0, y1, 0));
@@ -2640,12 +2639,9 @@ impl Emitter<'_> {
     }
 
     /// The writes of image store `access`: each active lane's texel, lowest
-    /// lane first; the host drops one past an edge and takes the number of a
-    /// number and NaN (the D3D11.3 functional specification's
-    /// `store_uav_typed`, and its min and max, CREDITS.md). Each channel is made the step of 1/255 it is
-    /// nearest here, in the interpreter's order of single-float operations
-    /// (`anaconda_wave::image::stored`), not by the host's conversion, which
-    /// D3D lets be 0.6 of a step off.
+    /// lane first; the host drops one past an edge. Each channel is made
+    /// what the T#'s format holds of it here (`image_stored`), which the
+    /// host's own conversion then leaves as it is.
     fn texels_stored(&mut self, access: &ImageAccess) -> String {
         let mut data = ["0u"; CHANNELS].map(str::to_string);
         for (i, channel) in access.channels().enumerate() {
@@ -2653,10 +2649,9 @@ impl Emitter<'_> {
             data[channel] = format!("ld({reg}u + lane)");
         }
         let place = self.coordinates(access);
+        let word = access.texture + IMAGE_FORMAT.0;
         each_active_lane(&format!(
-            "precise float4 steps = floor(saturate(asfloat(uint4({}))) * {UNORM8_MAX:?}f + 0.5f);
-image0[{place}] = steps / {UNORM8_MAX:?}f;
-",
+            "image0[{place}] = image_stored(ld({word}u), uint4({}));\n",
             data.join(", ")
         ))
     }

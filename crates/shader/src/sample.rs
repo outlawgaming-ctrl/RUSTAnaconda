@@ -29,7 +29,9 @@ use crate::state::COMPUTE_REGIONS;
 use anaconda_rdna::table::Field;
 use anaconda_rdna::{Instruction, Value};
 use anaconda_wave::access::{Register, Source};
-use anaconda_wave::image::{ImageAccess, ImageSite, Sampler, ISOTROPY_LIMIT, SNAP_LIMIT};
+use anaconda_wave::image::{
+    ImageAccess, ImageSite, Kept, Sampler, FORMAT, ISOTROPY_LIMIT, SNAP_LIMIT, STORED_FORMATS,
+};
 use anaconda_wave::input::{Interpolated, Read};
 use anaconda_wave::scalar::EXEC_OPS;
 use anaconda_wave::{base_name, Refusal};
@@ -234,9 +236,10 @@ pub const IMAGE_REGISTER: u8 = 2;
 /// after the last of [`WRITABLE_MEMORY_REGISTERS`].
 pub const WRITABLE_IMAGE_REGISTER: u8 = 1 + WRITABLE_MEMORY_REGISTERS[COMPUTE_REGIONS - 1];
 
-/// The declarations and helper a program with a lowered image access
+/// The declarations and helpers a program with a lowered image access
 /// adds after the prelude: the image (`image0`, t2, or for one `written`
-/// u10), the launch block's image header, and the footprint gate.
+/// u10), the launch block's image header, the footprint gate, and for a
+/// store what the format holds ([`stored_text`]).
 pub(crate) fn image_text(written: bool) -> String {
     let mut text = String::new();
     for (name, value) in [
@@ -246,7 +249,7 @@ pub(crate) fn image_text(written: bool) -> String {
     ] {
         let _ = writeln!(text, "static const uint {name} = {value}u;");
     }
-    text + &IMAGE_HELPERS
+    text += &IMAGE_HELPERS
         .replace(
             "ISOTROPY_LIMIT_BITS",
             &format!("{:#x}u", ISOTROPY_LIMIT.to_bits()),
@@ -259,7 +262,41 @@ pub(crate) fn image_text(written: bool) -> String {
             } else {
                 format!("Texture2D<float4> image0 : register(t{IMAGE_REGISTER})")
             },
-        )
+        );
+    if written {
+        text += &stored_text();
+    }
+    text
+}
+
+/// The helper `image_stored`: `value` as a store writes it to an image of
+/// the format a T#'s dword `word` names. A normalized channel is made the
+/// step it is nearest here, in [`Kept::stored`]'s order of single-float
+/// operations, as Direct3D lets a host's own conversion be 0.6 of a step
+/// off; a host must round to a small float as that rule does.
+fn stored_text() -> String {
+    let steps = STORED_FORMATS
+        .iter()
+        .filter_map(|(format, channels)| match channels[0] {
+            Kept::Step(steps) => Some(format!("format == {format}u ? {steps:?}f : ")),
+            _ => None,
+        });
+    format!(
+        "
+// A texel stored through a T# with this second dword: each channel of a
+// normalized format the step of it nearest (sample.rs).
+float4 image_stored(uint word, uint4 value)
+{{
+    uint format = (word >> {}u) & {:#x}u;
+    float steps = {}0.0f;
+    precise float4 nearest = floor(saturate(asfloat(value)) * steps + 0.5f) / max(steps, 1.0f);
+    return steps != 0.0f ? nearest : asfloat(value);
+}}
+",
+        FORMAT.1.shift,
+        FORMAT.1.mask() >> FORMAT.1.shift,
+        steps.collect::<String>(),
+    )
 }
 
 /// The image binding and the footprint gate, as text with the limits'

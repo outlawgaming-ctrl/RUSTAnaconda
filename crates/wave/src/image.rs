@@ -67,8 +67,8 @@
 //! §22.4.6 and §22.4.9). The RDNA 2 ISA guide gives neither; that the
 //! console does what D3D asks is assumed, not checked on hardware. A store
 //! writes a whole texel: the channels its dmask names from its data VGPRs
-//! in turn and 0 to the others (the guide's table 41), each made the
-//! format's nearest value ([`stored`]). Like a buffer store it runs only in
+//! in turn and 0 to the others (the guide's table 41), each made what the
+//! format holds of it ([`Kept::stored`]). Like a buffer store it runs only in
 //! a wave given writable memory ([`store::READ_ONLY`]), its lanes write in
 //! ascending order, and an instruction whose lanes meet at a texel is
 //! counted in [`Wave64::lane_order_chosen`]. Only the image the wave was
@@ -82,7 +82,7 @@
 //! wave is given [`FAR_DEPTH`], as if the pyramid hid nothing.
 
 use crate::access::first_sgpr;
-use crate::fetch::{unorm8, UNORM8_MAX};
+use crate::fetch::UNORM8_MAX;
 use crate::input::{Param, Tag};
 use crate::{float, launch, store, Refusal, Wave64, LANES, QUAD_LANES};
 use anaconda_rdna::layout::Bits;
@@ -206,7 +206,8 @@ const BASE_ADDRESS: Field = (0, Bits::at(0, 32));
 const BASE_ADDRESS_HI: Field = (1, Bits::at(0, 8));
 /// The bits `BASE_ADDRESS` drops from the address.
 const BASE_ADDRESS_SHIFT: u32 = 8;
-const FORMAT: Field = (1, Bits::at(20, 9));
+/// `FORMAT`; the lowering of a store reads it too.
+pub const FORMAT: Field = (1, Bits::at(20, 9));
 /// The low bits of the width less one.
 const WIDTH_LO: Field = (1, Bits::at(30, 2));
 /// The high bits of the width less one, above [`WIDTH_LO`].
@@ -404,9 +405,10 @@ impl Texture {
 
     /// Why `op` through this T# is not run: [`TEXTURE_FORM`], or for more
     /// than one level [`launch::LOD_FROM_QUAD`] (`image_sample`) or
-    /// [`LEVELS`]; for a store also [`store::STORE_SELECT`], unless the
-    /// selects are x, y, z and w in order.
-    fn check_op(&self, op: ImageOp) -> Result<(), Refusal> {
+    /// [`LEVELS`]; for a store also [`TEXTURE_FORM`] for a format of none
+    /// of [`STORED_FORMATS`], and [`store::STORE_SELECT`] unless the select
+    /// of each channel the format holds is that channel.
+    pub fn check_op(&self, op: ImageOp) -> Result<(), Refusal> {
         let named = |sel: &u32| matches!(*sel, SEL_0 | SEL_1 | SEL_X..=SEL_W);
         if self.kind != IMG_2D
             || !KNOWN_FORMATS.contains(&self.format)
@@ -420,8 +422,12 @@ impl Texture {
                 _ => LEVELS,
             });
         }
-        if op == ImageOp::Store && !(SEL_X..).zip(self.dst_sel).all(|(c, sel)| c == sel) {
-            return Err(store::STORE_SELECT);
+        if op == ImageOp::Store {
+            let held = stored_channels(self.format)?.len();
+            let in_turn = (SEL_X..).zip(self.dst_sel).take(held);
+            if !in_turn.into_iter().all(|(c, sel)| c == sel) {
+                return Err(store::STORE_SELECT);
+            }
         }
         Ok(())
     }
@@ -590,28 +596,114 @@ impl Filter {
     }
 }
 
-/// The single float a texel of image format `format` holds once `value`
-/// (single-float bits) is stored to one of its channels: what a load of it
-/// gives back; [`TEXTURE_FORM`] for a format with no rule here.
-///
-/// For a UNORM channel of 8 bits, the D3D11.3 spec's conversion (§3.2.3.6),
-/// in single floats, unfused: a NaN is 0, the value is clamped to 0..=1,
-/// scaled by 255, 0.5 added and the fraction dropped. The spec lets hardware
-/// be 0.6 of a step off, so beside a halfway value the console may store the
-/// next step: the lowering counts a store as approximate.
-pub fn stored(format: u32, value: u32) -> Result<u32, Refusal> {
-    match format {
-        FORMAT_8_8_8_8_UNORM => {
-            let value = f32::from_bits(value);
-            let clamped = if value.is_nan() {
-                0.0
-            } else {
-                value.clamp(0.0, 1.0)
-            };
-            let step = (clamped * UNORM8_MAX + 0.5).floor();
-            Ok(unorm8(step as u8))
+/// What a format keeps of a value stored to one of its channels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kept {
+    /// The nearest step of one part in this many, from 0 to 1.
+    Step(f32),
+    /// A float of 5 exponent bits.
+    Small {
+        /// Its fraction bits.
+        fraction: u32,
+        /// Whether it has a sign bit.
+        signed: bool,
+    },
+    /// The single float.
+    Single,
+}
+
+const UNORM8: Kept = Kept::Step(UNORM8_MAX);
+const UNORM16: Kept = Kept::Step(u16::MAX as f32);
+const HALF: Kept = Kept::Small {
+    fraction: 10,
+    signed: true,
+};
+/// An 11-bit and a 10-bit float.
+const SMALL11: Kept = Kept::Small {
+    fraction: 6,
+    signed: false,
+};
+const SMALL10: Kept = Kept::Small {
+    fraction: 5,
+    signed: false,
+};
+
+/// The formats an image store is run to, each with its channels: those of
+/// [`KNOWN_FORMATS`] Direct3D has an unordered-access view in, which leaves
+/// out the sRGB one.
+pub const STORED_FORMATS: [(u32, &[Kept]); 12] = [
+    (1, &[UNORM8]),
+    (7, &[UNORM16]),
+    (13, &[HALF]),
+    (14, &[UNORM8; 2]),
+    (22, &[Kept::Single]),
+    (23, &[UNORM16; 2]),
+    (29, &[HALF; 2]),
+    (36, &[SMALL11, SMALL11, SMALL10]),
+    (FORMAT_8_8_8_8_UNORM, &[UNORM8; 4]),
+    (64, &[Kept::Single; 2]),
+    (71, &[HALF; 4]),
+    (77, &[Kept::Single; 4]),
+];
+
+/// The channels of image format `format` a store writes, or
+/// [`TEXTURE_FORM`] for one it is not run to ([`STORED_FORMATS`]).
+fn stored_channels(format: u32) -> Result<&'static [Kept], Refusal> {
+    let found = STORED_FORMATS.iter().find(|(f, _)| *f == format);
+    found.map_or(Err(TEXTURE_FORM), |(_, channels)| Ok(*channels))
+}
+
+/// The exponent field of 2^-14, the smallest normal number of a float of 5
+/// exponent bits, as single-float bits.
+const SMALL_NORMAL: u32 = 0x3880_0000;
+/// 2^16, past its largest number, as single-float bits.
+const SMALL_LIMIT: u32 = 0x4780_0000;
+/// The one NaN a store leaves, whichever it is given.
+const STORED_NAN: u32 = 0x7fc0_0000;
+const INFINITE: u32 = 0x7f80_0000;
+
+impl Kept {
+    /// The single float (bits) a load gives back once `value` is stored.
+    ///
+    /// The conversions are the D3D11.3 spec's, in single floats, unfused.
+    /// A step (§3.2.3.6): a NaN is 0, the value is clamped to 0..=1, scaled
+    /// by the steps, 0.5 added and the fraction dropped. The spec lets
+    /// hardware be 0.6 of a step off. A small float (§3.2.2): rounded
+    /// towards zero, so a number past the largest is the largest, an
+    /// infinity and a NaN kept, and with no sign every number below zero 0
+    /// (§3.1.6). What the console does is not established: the lowering
+    /// counts a store as approximate.
+    pub fn stored(self, value: u32) -> u32 {
+        let magnitude = value & !float::SIGN;
+        match self {
+            Kept::Step(steps) => {
+                let value = f32::from_bits(value);
+                let clamped = if value.is_nan() {
+                    0.0
+                } else {
+                    value.clamp(0.0, 1.0)
+                };
+                ((clamped * steps + 0.5).floor() / steps).to_bits()
+            }
+            Kept::Small { .. } if magnitude > INFINITE => STORED_NAN,
+            Kept::Small { signed: false, .. } if value != magnitude => 0,
+            Kept::Small { fraction, .. } => {
+                let dropped = (1 << (f32::MANTISSA_DIGITS - 1 - fraction)) - 1;
+                let kept = if magnitude == INFINITE {
+                    magnitude
+                } else if magnitude >= SMALL_LIMIT {
+                    SMALL_LIMIT - 1 - dropped
+                } else if magnitude >= SMALL_NORMAL {
+                    magnitude & !dropped
+                } else {
+                    // Below it the numbers are evenly spaced.
+                    let steps = f32::from_bits(SMALL_NORMAL).recip() * (1 << fraction) as f32;
+                    ((f32::from_bits(magnitude) * steps).floor() / steps).to_bits()
+                };
+                value & float::SIGN | kept
+            }
+            Kept::Single => value,
         }
-        _ => Err(TEXTURE_FORM),
     }
 }
 
@@ -684,12 +776,13 @@ pub fn bilinear_taps(coord: u32, size: u32, clamp: u32) -> Result<([u32; 2], f32
 /// The bilinear blend of `texels` (rows top then bottom, each left then
 /// right, channels as single-float bits) by weights `wx` of the right
 /// and `wy` of the bottom: per channel, `lerp(a, b, w) = a + (b - a) * w`
-/// in single floats, unfused, along x in each row (`top`, `bottom`),
+/// in single floats, unfused, a denormal flushed from each ([`ftz`]; a
+/// denormal difference gives a denormal product whatever the weight), along x in each row (`top`, `bottom`),
 /// then `lerp(top, bottom, wy)`. That form gives a constant image's
 /// finite value exactly (an infinite one gives NaN: `inf - inf`), as the spec's invariants ask (§7.18.16.3); the spec's
 /// own sum of four weighted texels need not.
 pub fn bilinear(texels: [[[u32; CHANNELS]; 2]; 2], wx: f32, wy: f32) -> [u32; CHANNELS] {
-    let lerp = |a: f32, b: f32, w: f32| a + (b - a) * w;
+    let lerp = |a: f32, b: f32, w: f32| ftz(ftz(a) + ftz((ftz(b) - ftz(a)) * w));
     let along_x = |row: [[u32; CHANNELS]; 2], c: usize| {
         lerp(f32::from_bits(row[0][c]), f32::from_bits(row[1][c]), wx)
     };
@@ -1015,7 +1108,7 @@ impl Wave64 {
     /// An `image_store`, `access`, to the image the wave holds, of `size`
     /// texels in `format`: every active lane's texel, its channels from the
     /// data VGPRs and 0 where the dmask names none, each as the format holds
-    /// it ([`stored`]); then those inside the image are written, lane 0's
+    /// it ([`Kept::stored`]), 0 in a channel it lacks; then those inside the image are written, lane 0's
     /// first.
     fn image_store(
         &mut self,
@@ -1023,12 +1116,17 @@ impl Wave64 {
         format: u32,
         (width, height): (u32, u32),
     ) -> Result<(), Refusal> {
+        let held = stored_channels(format)?;
         let mut writes: Vec<(Place, [u32; CHANNELS])> = Vec::new();
         for lane in (0..LANES).filter(|lane| self.exec >> lane & 1 == 1) {
             let mut texel = [0; CHANNELS];
             for (i, channel) in access.channels().enumerate() {
-                texel[channel] = stored(format, self.vgpr(access.vdata + i as u8, lane))?;
+                texel[channel] = self.vgpr(access.vdata + i as u8, lane);
             }
+            for (value, kept) in texel.iter_mut().zip(held) {
+                *value = kept.stored(*value);
+            }
+            texel[held.len()..].fill(0);
             let place @ [x, y] = access.address.map(|reg| self.vgpr(reg, lane));
             if x < width && y < height {
                 writes.push((place, texel));

@@ -1714,7 +1714,7 @@ fn fetch_worlds() -> Vec<Wave64> {
 /// The interpreter's run of `program` on `wave`, with `fetching` when the
 /// wave is given a fetch: the buffer and each lane's v0 as its vertex
 /// index.
-fn interpreted(
+pub fn interpreted(
     wave: &mut Wave64,
     program: &[u32],
     fetching: Option<(&Fetch, Buffer)>,

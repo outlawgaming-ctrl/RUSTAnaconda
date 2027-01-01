@@ -6,8 +6,8 @@ use super::{check, interpreted, memory, ALONE, ENDPGM, STEP_LIMIT};
 use anaconda_shader::{lower_compute, lower_lane, memory_image, Lowered, Region};
 use anaconda_wave::fetch::unorm8;
 use anaconda_wave::image::{
-    Image, Texture, CHANNELS, FORMAT_8_8_8_8_UNORM, IMG_2D, SEL_X, TEX_CLAMP_LAST_TEXEL, TEX_WRAP,
-    XY_FILTER_ANISO_BILINEAR,
+    Image, Texture, CHANNELS, FORMAT_8_8_8_8_UNORM, IMG_2D, SEL_0, SEL_1, SEL_X,
+    TEX_CLAMP_LAST_TEXEL, TEX_WRAP, XY_FILTER_ANISO_BILINEAR,
 };
 use anaconda_wave::{Error, Refusal, Wave64, LANES};
 use std::sync::Arc;
@@ -315,20 +315,20 @@ pub fn check_images(
     }
 }
 
-/// Every step of an 8-bit UNORM channel, each texel `(n, 255 - n, n ^ 85,
-/// 255)`, and the waves that load them, a texel a lane.
+/// The side of [`square`]'s image, a texel for each lane of four waves.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn every_step() -> (Image, Vec<Wave64>) {
-    const SIDE: u32 = 16;
+const SIDE: u32 = 16;
+
+/// An image of `texels`, for `t` at [`SIDE`] by [`SIDE`], and the waves
+/// whose lanes each name one of them in turn.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn square(t: Texture, texels: Vec<[u32; CHANNELS]>) -> (Image, Vec<Wave64>) {
     let t = Texture {
         width: SIDE,
         height: SIDE,
-        ..Texture::of(t_sharp())
+        ..t
     }
     .words();
-    let texels: Vec<[u32; CHANNELS]> = (0..=u8::MAX)
-        .map(|n| [n, 255 - n, n ^ 85, 255].map(unorm8))
-        .collect();
     let image = Image {
         t,
         width: SIDE,
@@ -345,5 +345,58 @@ pub fn every_step() -> (Image, Vec<Wave64>) {
         wave
     });
     let waves = waves.collect();
+    (image, waves)
+}
+
+/// Every step of an 8-bit UNORM channel, each texel `(n, 255 - n, n ^ 85,
+/// 255)`, and the waves that load them, a texel a lane.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn every_step() -> (Image, Vec<Wave64>) {
+    let texels = (0..=u8::MAX).map(|n| [n, 255 - n, n ^ 85, 255].map(unorm8));
+    square(Texture::of(t_sharp()), texels.collect())
+}
+
+/// An image of zeros in `format`, one of `channels` channels, and the waves
+/// that store to each of its texels: numbers on each side of what each
+/// format holds, both its ends, and no numbers.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn every_store(format: u32, channels: usize) -> (Image, Vec<Wave64>) {
+    let dst_sel = std::array::from_fn(|c| match c {
+        _ if c < channels => SEL_X + c as u32,
+        3 => SEL_1,
+        _ => SEL_0,
+    });
+    let t = Texture {
+        format,
+        dst_sel,
+        ..Texture::of(t_sharp())
+    };
+    let (image, mut waves) = square(t, vec![[0; CHANNELS]; (SIDE * SIDE) as usize]);
+    let given = |n: u32| match n {
+        0..16 => DATA[n as usize].to_bits(),
+        // Each power of two from 2^-27 to 2^20, and a little above it.
+        16..112 => ((100 + (n - 16) / 2) << 23) | ((n & 1) * 0x2_9a51),
+        // The largest small floats and what is past them.
+        112..120 => [
+            0x477f_dfff,
+            0x477f_e000,
+            0x477f_ffff,
+            0x4780_0000,
+            0x477b_ffff,
+            0x477d_ffff,
+            0x7f7f_ffff,
+            0x3880_0000,
+        ][n as usize - 112],
+        // Numbers of all kinds below 2.
+        _ => (n.wrapping_mul(0x9e37_79b9) >> 2) | (n & 2) << 30,
+    };
+    for (w, wave) in waves.iter_mut().enumerate() {
+        for (lane, channel) in (0..LANES).flat_map(|lane| (0..4).map(move |c| (lane, c))) {
+            let n = (w * LANES + lane) as u32;
+            // Another number in each channel, all in each.
+            let value = given((n + 67 * channel) % (SIDE * SIDE));
+            wave.set_vgpr(4 + channel as u8, lane, value);
+        }
+    }
     (image, waves)
 }

@@ -138,31 +138,85 @@ fn a_load_takes_the_selects_past_an_edge_too() {
 }
 
 #[test]
-fn a_stored_value_is_the_formats_nearest_step() {
-    let step = |n: u32| (n as f32 / 255.0).to_bits();
+fn a_stored_step_is_the_nearest() {
+    for steps in [255u16, 65535] {
+        let n = f32::from(steps);
+        let step = |k: u16| (f32::from(k) / n).to_bits();
+        let stored = |value: f32| Kept::Step(n).stored(value.to_bits());
+        for (value, want) in [
+            (0.0, 0),
+            (-0.0, 0),
+            (-1.5, 0),
+            (f32::NEG_INFINITY, 0),
+            (f32::NAN, 0),
+            (1e-40, 0),
+            (1.0, steps),
+            (7.25, steps),
+            (f32::INFINITY, steps),
+            (0.5, steps / 2 + 1),
+            (0.25, steps / 4 + 1),
+            (100.4 / n, 100),
+            (100.6 / n, 101),
+        ] {
+            assert_eq!(stored(value), step(want), "{value} of {steps}");
+        }
+        // Each step is stored as itself.
+        for k in 0..=steps {
+            assert_eq!(stored(f32::from(k) / n), step(k), "{k} of {steps}");
+        }
+    }
+}
+
+#[test]
+fn a_stored_small_float_is_rounded_towards_zero() {
+    let half = |value: f32| f32::from_bits(HALF.stored(value.to_bits()));
+    let tiny = 2f32.powi(-24);
     for (value, want) in [
-        (0.0, 0),
-        (-0.0, 0),
-        (-1.5, 0),
-        (f32::NEG_INFINITY, 0),
-        (f32::NAN, 0),
-        (1e-40, 0),
-        (1.0, 255),
-        (7.25, 255),
-        (f32::INFINITY, 255),
-        (0.5, 128),
-        (0.25, 64),
-        (100.4 / 255.0, 100),
-        (100.6 / 255.0, 101),
+        (0.0, 0.0),
+        (1.0, 1.0),
+        (-1.5, -1.5),
+        (1.0 + 2f32.powi(-10) * 1.99, 1.0 + 2f32.powi(-10)),
+        (-65504.0, -65504.0),
+        (65535.9, 65504.0),
+        (65536.0, 65504.0),
+        (-1e9, -65504.0),
+        (f32::MAX, 65504.0),
+        (f32::INFINITY, f32::INFINITY),
+        (f32::NEG_INFINITY, f32::NEG_INFINITY),
+        // Below 2^-14, in steps of 2^-24.
+        (2f32.powi(-14), 2f32.powi(-14)),
+        (tiny * 1023.9, tiny * 1023.0),
+        (tiny * -1.9, -tiny),
+        (tiny * 0.99, 0.0),
+        (1e-40, 0.0),
     ] {
-        let got = stored(FORMAT_8_8_8_8_UNORM, f32::to_bits(value));
-        assert_eq!(got, Ok(step(want)), "{value}");
+        assert_eq!(half(value), want, "{value}");
     }
-    // Each step is stored as itself.
-    for n in 0..=255 {
-        assert_eq!(stored(FORMAT_8_8_8_8_UNORM, step(n)), Ok(step(n)), "{n}");
+    assert_eq!(HALF.stored(1 << 31), 1 << 31, "-0.0 keeps its sign");
+
+    let small = |kept: Kept, value: f32| f32::from_bits(kept.stored(value.to_bits()));
+    for (kept, step, top) in [
+        (SMALL11, 1.0 / 64.0, 65024.0),
+        (SMALL10, 1.0 / 32.0, 64512.0),
+    ] {
+        for (value, want) in [
+            (1.0 + step * 1.99, 1.0 + step),
+            (1e9, top),
+            (f32::INFINITY, f32::INFINITY),
+            (2f32.powi(-14) * step * 2.9, 2f32.powi(-14) * step * 2.0),
+            (-1.0, 0.0),
+            (f32::NEG_INFINITY, 0.0),
+        ] {
+            assert_eq!(small(kept, value), want, "{kept:?} {value}");
+        }
+        assert_eq!(kept.stored(1 << 31), 0, "no -0.0");
     }
-    assert_eq!(stored(FORMAT_8_8_8_8_UNORM + 1, 0), Err(TEXTURE_FORM));
+    for kept in [HALF, SMALL11, SMALL10] {
+        for nan in [0x7f80_0001, 0xffc0_0000] {
+            assert_eq!(kept.stored(nan), STORED_NAN);
+        }
+    }
+    assert_eq!(Kept::Single.stored(0xff80_0001), 0xff80_0001);
 }
 
 /// The image of `wave` after a run.
@@ -264,6 +318,70 @@ fn a_store_is_refused_in_a_read_only_wave_and_through_other_selects() {
             "{sel:?}"
         );
         assert!(wave.image == before, "{sel:?}");
+    }
+}
+
+#[test]
+fn a_blend_flushes_denormals_as_the_host_does() {
+    let blend = |a: f32, b: f32, w: f32| {
+        let [a, b] = [a, b].map(|value| [value.to_bits(); CHANNELS]);
+        let down = bilinear([[a, a], [b, b]], 0.0, w);
+        let across = bilinear([[a, b]; 2], w, 0.0);
+        [across, down].map(|texel| f32::from_bits(texel[0]))
+    };
+    let least = f32::MIN_POSITIVE;
+    for (a, b, w, want) in [
+        (0.5 * least, 2.5 * least, 0.5, 1.25 * least),
+        (2.5 * least, 0.5 * least, 0.5, 1.25 * least),
+        (least, 0.0, 0.5, least),
+        (2.5 * least, -1.5 * least, 0.5, 0.0),
+    ] {
+        assert_eq!(blend(a, b, w), [want; 2], "{a:e} {b:e} {w}");
+    }
+}
+
+#[test]
+fn a_store_keeps_the_channels_its_format_holds() {
+    // 10_11_11_FLOAT through a view that gives 1 for the alpha it lacks.
+    let t = Texture {
+        format: 36,
+        ..Texture::of(t_words(WIDTH, HEIGHT, [4, 5, 6, 1], (0, 0), 9))
+    };
+    let given = |t: Texture| {
+        let mut wave = placed(|_| (0, 0));
+        wave.exec = 1;
+        wave.sgprs[T_SGPR..T_SGPR + 8].copy_from_slice(&t.words());
+        wave.image = Some(image(t.words(), WIDTH, HEIGHT));
+        for channel in 0..4 {
+            wave.set_vgpr(4 + channel, 0, (1.0f32 + 1.0 / 32.0 + 1.0 / 64.0).to_bits());
+        }
+        wave
+    };
+    let mut wave = given(t);
+    run(&mut wave, STORE).unwrap();
+    let [eleven, ten] = [1.0f32 + 3.0 / 64.0, 1.0 + 1.0 / 32.0].map(f32::to_bits);
+    assert_eq!(texels(&wave)[0], [eleven, eleven, ten, 0]);
+
+    // A channel it holds is not that channel's select, and no view of it
+    // can be written.
+    for (format, sel, why) in [
+        (36, [4, 5, 0, 1], store::STORE_SELECT),
+        (1, [0, 0, 0, 4], store::STORE_SELECT),
+        (130, [4, 5, 6, 7], TEXTURE_FORM),
+    ] {
+        let mut wave = given(Texture {
+            format,
+            dst_sel: sel,
+            ..t
+        });
+        let before = wave.image.clone();
+        assert_eq!(refusal(run(&mut wave, STORE)), why, "{format}");
+        let named = Texture::of(wave.image.as_ref().unwrap().t);
+        assert_eq!(named.check_op(ImageOp::Store), Err(why));
+        assert!(wave.image == before);
+    }
+    for (format, _) in STORED_FORMATS {
+        assert!(KNOWN_FORMATS.contains(&format), "{format}");
     }
 }
 

@@ -4,19 +4,17 @@
 
 use super::draw::{texture_of, Readback};
 use super::{image_root_signature, run, run_writing, turn, Compiled};
-use crate::corpus::image::{check_images, every_step, ACCESSES};
-use crate::corpus::STEP_LIMIT;
+use crate::corpus::image::{check_images, every_step, every_store, Access, ACCESSES};
+use crate::corpus::{interpreted, STEP_LIMIT};
 use anaconda_d3d12::gpu::blit::{blob_bytes, shader_visible_heap};
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
 use anaconda_shader::{lower_compute, Region, PROFILE};
 use anaconda_wave::fetch::{unorm8, UNORM8_MAX};
-use anaconda_wave::image::Image;
+use anaconda_wave::image::{Image, STORED_FORMATS};
 use anaconda_wave::{Wave64, LANES};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
-};
+use windows::Win32::Graphics::Dxgi::Common::*;
 
 /// A texture of `image`'s texels: in the title's format, as the run binds
 /// one, if `titles`, or else in floats, whose bits are the interpreter's;
@@ -50,10 +48,14 @@ fn bound(gpu: &GpuContext, image: &Image, titles: bool, written: bool) -> ID3D12
 /// The images' table of a compute root signature: `texture` as the view
 /// its program declares, and a null view in the read one's place when it
 /// stores.
-fn table(gpu: &GpuContext, texture: &ID3D12Resource, written: bool) -> ID3D12DescriptorHeap {
+fn table(
+    gpu: &GpuContext,
+    texture: &ID3D12Resource,
+    format: DXGI_FORMAT,
+    written: bool,
+) -> ID3D12DescriptorHeap {
     let device = gpu.device();
     let heap = shader_visible_heap(device, 2).unwrap();
-    let format = DXGI_FORMAT_R8G8B8A8_UNORM;
     let no_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: format,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -92,7 +94,7 @@ fn every_image_access_leaves_each_wave_and_the_image_as_the_interpreter_does() {
         // checked; a read in floats, so its bits are (the conversion is
         // the test below's).
         let texture = bound(&gpu, image, written, written);
-        let heap = table(&gpu, &texture, written);
+        let heap = table(&gpu, &texture, DXGI_FORMAT_R8G8B8A8_UNORM, written);
         if lowered.layout.lanes() == 1 {
             let root = &roots[0];
             let states = run(
@@ -139,17 +141,18 @@ fn every_image_access_leaves_each_wave_and_the_image_as_the_interpreter_does() {
 /// approximate.
 const LOADED_ULP: u32 = 1;
 
-#[test]
-fn a_load_gives_each_step_of_the_titles_format_as_the_interpreter_does() {
-    let _turn = turn();
-    let gpu =
-        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
-            .and_then(|adapter| GpuContext::new(&adapter)));
-    let (image, waves) = every_step();
-    let program = ACCESSES[0].program();
-    let lowered = lower_compute(&program, STEP_LIMIT);
+/// Runs `access` as a compute program on `waves`, `image` bound as
+/// `texture`, and gives the waves as they end.
+fn run_on(
+    gpu: &GpuContext,
+    access: &Access,
+    waves: &[Wave64],
+    image: &Image,
+    texture: &ID3D12Resource,
+    format: DXGI_FORMAT,
+) -> Vec<Wave64> {
+    let lowered = lower_compute(&access.program(), STEP_LIMIT);
     let code = Compiled::default().code(&lowered.hlsl(), PROFILE).unwrap();
-    let texture = bound(&gpu, &image, true, false);
     let before: Vec<u32> = waves
         .iter()
         .flat_map(|wave| lowered.layout.store(wave))
@@ -161,9 +164,13 @@ fn a_load_gives_each_step_of_the_titles_format_as_the_interpreter_does() {
         None,
         Some(image.t),
     );
+    let written = lowered.image_written();
     let [states, _, _]: [Vec<u32>; 3] = run_writing(
-        &gpu,
-        (&image_root_signature(&gpu, false), lowered.memory_regions()),
+        gpu,
+        (
+            &image_root_signature(gpu, written),
+            lowered.memory_regions(),
+        ),
         blob_bytes(&code),
         &before,
         &[&memory.dwords],
@@ -171,21 +178,97 @@ fn a_load_gives_each_step_of_the_titles_format_as_the_interpreter_does() {
         &launch,
         waves.len(),
         1,
-        Some(&table(&gpu, &texture, false)),
+        Some(&table(gpu, texture, format, written)),
     )
     .try_into()
     .unwrap();
     let states = states.chunks_exact(lowered.layout.wave_dwords());
-    for ((mut wave, state), texels) in waves
-        .into_iter()
-        .zip(states)
-        .zip(image.texels.chunks(LANES))
-    {
+    let ended = waves.iter().zip(states).map(|(wave, state)| {
+        let mut wave = wave.clone();
         lowered.layout.load(state, &mut wave);
+        wave
+    });
+    ended.collect()
+}
+
+#[test]
+fn a_load_gives_each_step_of_the_titles_format_as_the_interpreter_does() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let (image, waves) = every_step();
+    let texture = bound(&gpu, &image, true, false);
+    let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let ended = run_on(&gpu, &ACCESSES[0], &waves, &image, &texture, format);
+    for (wave, texels) in ended.iter().zip(image.texels.chunks(LANES)) {
         for (lane, texel) in texels.iter().enumerate() {
             for (c, want) in texel.iter().enumerate() {
                 let got = wave.vgpr(4 + c as u8, lane);
                 assert!(got.abs_diff(*want) <= LOADED_ULP, "{got:#x}, not {want:#x}");
+            }
+        }
+    }
+}
+
+/// The DXGI format of each of [`STORED_FORMATS`], in order.
+const STORED_AS: [DXGI_FORMAT; STORED_FORMATS.len()] = [
+    DXGI_FORMAT_R8_UNORM,
+    DXGI_FORMAT_R16_UNORM,
+    DXGI_FORMAT_R16_FLOAT,
+    DXGI_FORMAT_R8G8_UNORM,
+    DXGI_FORMAT_R32_FLOAT,
+    DXGI_FORMAT_R16G16_UNORM,
+    DXGI_FORMAT_R16G16_FLOAT,
+    DXGI_FORMAT_R11G11B10_FLOAT,
+    DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_R32G32_FLOAT,
+    DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_FORMAT_R32G32B32A32_FLOAT,
+];
+
+#[test]
+fn a_store_leaves_each_format_what_the_interpreter_does_and_a_load_gives_it_back() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let [load, store] = [&ACCESSES[0], &ACCESSES[2]];
+    for ((number, channels), format) in STORED_FORMATS.into_iter().zip(STORED_AS) {
+        let (image, waves) = every_store(number, channels.len());
+        // Of simultaneous access, so each run finds it in the common state
+        // and no barrier is needed between them.
+        let how = (
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let size = (image.width, image.height);
+        // The first dword of each row; the others are 0 too.
+        let zeros = vec![0; size.1 as usize];
+        let texture = texture_of(&gpu, &zeros, size, format, how);
+        run_on(&gpu, store, &waves, &image, &texture, format);
+        let loaded = run_on(&gpu, load, &waves, &image, &texture, format);
+
+        let mut kept = image;
+        for wave in &waves {
+            let mut wave = wave.clone();
+            wave.image = Some(kept);
+            interpreted(&mut wave, &store.program(), None).unwrap();
+            kept = wave.image.unwrap();
+        }
+        for (wave, got) in waves.iter().zip(&loaded) {
+            let mut wave = wave.clone();
+            wave.image = Some(kept.clone());
+            interpreted(&mut wave, &load.program(), None).unwrap();
+            for lane in 0..LANES {
+                for reg in 4..8 {
+                    let [got, want] = [got, &wave].map(|wave| wave.vgpr(reg, lane));
+                    assert!(
+                        got.abs_diff(want) <= LOADED_ULP,
+                        "format {number}, lane {lane}, v{reg}: {got:#x}, not {want:#x}"
+                    );
+                }
             }
         }
     }
