@@ -498,13 +498,15 @@ known, so a shader that rounds stays counted as approximate below.
 A shader that holds a float result that is not established says so
 (`Lowered::approximations`), and each read of a wave's or a draw's outcome
 counts it once as `Hatch::ShaderApproximate`, whether or not a lane ran
-the instruction. There are four kinds: a result that rounds (sums,
+the instruction. There are five kinds: a result that rounds (sums,
 products, the fused multiply-add, the fraction, an integer made a float),
 on the assumption that the console rounds to nearest even; a conversion to
 or from a half float or a pack of two, on the assumption that the console
 keeps half denormals and a NaN's payload (`vector::rests_on_half_mode`); a
 result with an output modifier, on the assumption that the mode lets it
-apply (`float::Output`, step 97); and the
+apply (`float::Output`, step 97); a typed load of 16 bits a result, on the
+assumption of how the console narrows it (`memory::Typed::narrowed`, step
+103); and the
 reciprocal and roots, which run as a stand-in for the console's results,
 known only to about one unit in the last place: the reciprocal and the
 square root correctly rounded, and `v_rsq_f32` as the reciprocal of that
@@ -9289,3 +9291,77 @@ compute, and drawn from what the waves exported.
     **To read from the next run:** `(modifier not applied: omod)` may be left
     only for the forms above. If the dword at +0x44 of any stage record is
     not 0xc0, this step's assumption is wrong for that shader.
+
+103. Built, the LDS atomics, the 16-bit forms of the typed buffer loads and
+    stores, and the global loads. The shaders surveyed (run 82) hold them in
+    these numbers: `ds_add_u32` in 71 and with its return in 50, `ds_max_u32`
+    40, `ds_min_u32` 36, `ds_wrxchg_rtn_b32` 27, `ds_cmpst_rtn_b32`,
+    `ds_max_i32` and `ds_and_b32` 2 each; `buffer_store_format_d16_xyzw` 65,
+    `buffer_load_format_d16_x` 38 and `_xyzw` 37; `global_load_dword` 55, `x2`
+    45, `x3` 31 and `x4` 20. Each stopped its program at the first one met.
+
+    The LDS atomics are the 32-bit integer operations of the buffer atomics
+    (`store::Atomic`, one function for both), with and without a return. The
+    compare value of `ds_cmpst*` is its first data register, the reverse of
+    the buffer one. Lanes that meet at a dword take it in ascending order,
+    which is this project's choice: the vendor's guides give no order, and
+    the later ones say there is none to count on. So a program whose result
+    hangs on it, by a return or a compare, counts `Hatch::ShaderApproximate`;
+    a plain sum or maximum does not. In the lowered text each is plain code
+    on the group's array, as one host thread runs the whole group. The
+    result is always kept, even where no register takes it: FXC had not
+    finished after six minutes on a program that called one such function
+    both ways, and takes seconds once both keep it.
+
+    A 16-bit typed load packs two results a register, the first low, and
+    keeps the last high half of an odd number. Each result is the 32-bit
+    form's made 16 bits: a 32-bit float rounded toward zero, a normalized
+    value to the nearest, an integer clamped. The vendor's later guides say
+    the first two of a buffer, and a public driver's authors say all three;
+    this generation's guide says none, so a program that holds such a load
+    counts `Hatch::ShaderApproximate`. A store widens each half, a NaN with
+    its payload as step 85 takes the converts to, and then stores by the
+    32-bit form's rules, so a value its format does not hold exactly is still
+    refused (`STORE_VALUE`). A format of 16- or 32-bit integers or floats
+    holds nearly all; a normalized one holds few halves, an 8-bit one 0, 1
+    and -1 alone.
+
+    A global load reads at a 64-bit address, an SGPR pair plus the lane's
+    register zero-extended or the lane's own pair, plus a signed offset. An
+    address in none of the regions the program is given, or not a multiple of
+    4, stops by name (`NOT_GIVEN`) before anything is written. A high half of
+    0 is read as every other load reads it, as the 32-bit form of an address
+    in the region (`memory::widened`), so a null pointer can read a region's
+    bytes where the console would fault. The load names no buffer, so the
+    host opens nothing for it: a table slot whose pointer only such loads use
+    counts as one that holds no buffer (`container::non_buffer_slots`).
+
+    Left out, and refused by name as before: LDS accesses of 8, 16 and 64
+    bits (`ds_read_u16` 14 shaders, `ds_write_b16` 9) and the other LDS
+    atomics; global stores, atomics and loads of 8 or 16 bits
+    (`global_load_ushort` 2), every flat access, and `glc`, `slc` and `dlc`
+    on a global load. No switch and no new hatch.
+
+    **Proof:** unit tests without the game: each atomic with and without its
+    return, over its own address register, where lanes meet and where the
+    order shows; each 16-bit form, and each numeric kind, with every 8- and
+    16-bit normalized value against the exact quotient; global addresses
+    across a 4 GiB line both ways; and what each refuses, writing nothing.
+    Seen failing with each of 34 rules broken, one at a time: 25 of the
+    interpreter's and 9 of the shader text's. On a software adapter in a
+    container every program of the corpus, with these in it, and a group of
+    each atomic leave the interpreter's bits, compiled by FXC. That run found
+    what reading had not: FXC takes a hexadecimal literal as unsigned, so a
+    signed clamp between two of them gave its upper limit. The same tests
+    run on WARP in Windows CI, not yet with these programs. Not run in the
+    game or on a real card.
+
+    **To read from the next run:** no stop line should say `opcode not run by
+    the reference interpreter` at one of these. `a load from memory the wave
+    was not given, or not dword-aligned` at a `global_load_*` means its
+    memory is in no region the host gives; a compute program of more than
+    three regions also logs `a wave was not given 0x...`, which names the
+    memory to add and adds it for later dispatches (step 56). `a typed store
+    of a value its format does not hold exactly` at a `_d16_` store is to be
+    expected where the format is normalized: how the console rounds it is the
+    next thing to settle.

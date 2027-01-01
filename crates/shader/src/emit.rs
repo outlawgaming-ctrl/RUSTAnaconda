@@ -68,10 +68,10 @@ use anaconda_wave::launch::{
 };
 use anaconda_wave::lds::{self, Access, PLACE_REFUSALS};
 use anaconda_wave::memory::{
-    LaneLoad, Number, ScalarBase, ScalarLoad, Typed, TypedFrom, ADD_TID, DESCRIPTOR, DWORD_BYTES,
-    ELEMENT_STRADDLES, FORMAT, HALF_NAN, LOAD_POINTER, NOT_GIVEN, OOB_MODE, SCALAR_PAST_BOUND,
-    SCALAR_UNALIGNED, SELECT, SELECTS_ONE, SELECT_BITS, SELECT_X, SOFFSET_RANGE, STORE_VALUE,
-    STRADDLES, SWIZZLED, TYPED_FORMATS, UNALIGNED,
+    GlobalLoad, LaneLoad, Number, ScalarBase, ScalarLoad, Typed, TypedFrom, ADD_TID, D16_VALUES,
+    DESCRIPTOR, DWORD_BYTES, ELEMENT_STRADDLES, FORMAT, HALF_NAN, LOAD_POINTER, NOT_GIVEN,
+    OOB_MODE, SCALAR_PAST_BOUND, SCALAR_UNALIGNED, SELECT, SELECTS_ONE, SELECT_BITS, SELECT_X,
+    SOFFSET_RANGE, STORE_VALUE, STRADDLES, SWIZZLED, TYPED_FORMATS, UNALIGNED,
 };
 use anaconda_wave::mesh::SECOND_ALLOC;
 use anaconda_wave::mix::{self, Part};
@@ -185,6 +185,8 @@ const TYPED_LANE_REFUSALS: [(Refusal, &str); 7] = [
 const TYPED_LOAD_REFUSALS: usize = 5;
 /// A typed store's helpers, added to a program's tables once.
 const TYPED_STORE: &str = include_str!("store.hlsl");
+/// The helpers of the typed `d16` forms, added to a program's tables once.
+const D16: &str = include_str!("d16.hlsl");
 /// The locals a lane's `typed_store` fills and `typed_write` writes.
 const STORE_FOUND: &str = "uint2 places[4];\nuint values[4];\nuint masks[4];";
 /// A typed format's number formats, numbered from 1 in this order in its
@@ -754,6 +756,7 @@ impl<'a> Emitter<'a> {
                 Ok(write) => Some(self.lane_write(inst, &write)),
                 Err(_) => self.lane_load(inst, name),
             },
+            Encoding::Global => self.global_load(inst, name),
             Encoding::Mimg => match ImageGather::of(inst, name) {
                 Ok(gather) => Some(self.image_gather(&gather)),
                 Err(_) => self.image_access(at, inst, name),
@@ -1014,7 +1017,7 @@ impl<'a> Emitter<'a> {
     fn lane_load(&mut self, inst: &Instruction, name: &str) -> Option<Body> {
         let load = LaneLoad::of(inst, name).ok()?;
         if let Some(from) = load.typed {
-            return Some(self.typed_load(&load, from));
+            return Some(self.typed_load(inst, &load, from));
         }
         self.cost.lane_loops += 1;
         let first = load.descriptor;
@@ -1036,17 +1039,11 @@ impl<'a> Emitter<'a> {
             "loaded.y == 0u ? {not_given}u : loaded.y == LOADED_SELECTS_ONE ? {selects_one}u : {straddles}u"
         );
         let lane = format!(
-            "uint2 offset = add_pair(uint2({offset}, 0u), {}u);\n[loop] for (uint i = 0u; i < {}u; i++)\n{{\nuint2 at = add_pair(offset, i * DWORD_BYTES);\nuint2 loaded = {read};\nif (loaded.y != 1u && refused == 0u)\n{{\nrefused = {refuse};\n}}\nlane_loaded[i * HELD + lane] = loaded.x;\n}}\n",
-            load.offset, load.dwords
+            "uint2 offset = add_pair(uint2({offset}, 0u), {}u);\n{}",
+            load.offset,
+            dwords_loaded(load.dwords, &read, &refuse)
         );
-        let mut commit = String::new();
-        for i in 0..load.dwords {
-            commit += &format!(
-                "write_loaded({}u, {}u, exec);\n",
-                self.layout.vgpr(load.dst + i),
-                usize::from(i) * self.layout.lanes()
-            );
-        }
+        let commit = self.loaded_written(load.dst, load.dwords);
         let exec = self.exec();
         let compute = format!(
             "uint2 exec = {exec};\n{descriptor}uint why = nonzero(exec) ? {why} : 0u;\nif (why != 0u)\n{{\nrefused = why;\n}}\nelse\n{}",
@@ -1057,6 +1054,43 @@ impl<'a> Emitter<'a> {
             commit,
             refusals,
         })
+    }
+
+    /// A GLOBAL load (`anaconda_wave::memory::GlobalLoad`): each active
+    /// lane's dwords at its 64-bit address, read before any is written. A
+    /// wave with no lane active reads nothing.
+    fn global_load(&mut self, inst: &Instruction, name: &str) -> Option<Body> {
+        let load = GlobalLoad::of(inst, name).ok()?;
+        self.cost.lane_loops += 1;
+        let mut address = |i| format!("ld({}u + lane)", self.layout.vgpr(load.address + i));
+        let start = match load.base {
+            Some(first) => format!("add_pair(pair({first}u), {})", address(0)),
+            None => format!("uint2({}, {})", address(0), address(1)),
+        };
+        // The signed offset's two dwords, added as one 64-bit number.
+        let (low, high) = (load.offset as u32, (load.offset >> u32::BITS) as u32);
+        let lane = format!(
+            "uint2 offset = add_pair({start}, {low}u) + uint2(0u, {high}u);\n{}",
+            dwords_loaded(load.dwords, "mem_dword(at)", "1u")
+        );
+        Some(Body {
+            compute: format!("uint2 exec = {};\n{}", self.exec(), each_active_lane(&lane)),
+            commit: self.loaded_written(load.dst, load.dwords),
+            refusals: vec![NOT_GIVEN],
+        })
+    }
+
+    /// Writes the dwords a lane load left in `lane_loaded` to the `dwords`
+    /// VGPRs from `dst`.
+    fn loaded_written(&mut self, dst: u8, dwords: u8) -> String {
+        let written = (0..dwords).map(|i| {
+            format!(
+                "write_loaded({}u, {}u, exec);\n",
+                self.layout.vgpr(dst + i),
+                usize::from(i) * self.layout.lanes()
+            )
+        });
+        written.collect()
     }
 
     /// A store or atomic in a wave given writable memory
@@ -1146,7 +1180,7 @@ impl<'a> Emitter<'a> {
             WriteOp::Store | WriteOp::Typed(_) => {
                 // The data VGPRs' slots, chosen by `i` from constants: a
                 // register's slots are not in order.
-                let slots: Vec<usize> = (0..write.data_dwords)
+                let slots: Vec<usize> = (0..write.values)
                     .map(|i| self.layout.vgpr(place.data + i))
                     .collect();
                 let mut slot = format!("{}u", slots[slots.len() - 1]);
@@ -1155,7 +1189,7 @@ impl<'a> Emitter<'a> {
                 }
                 format!(
                     "{placing}[loop] for (uint i = 0u; i < {}u; i++)\n{{\nuint2 at = add_pair(offset, i * DWORD_BYTES);\nuint data = {slot};\nmemory_store({placed}, ld(data + lane));\n}}\n",
-                    write.data_dwords
+                    write.values
                 )
             }
             WriteOp::Atomic(atomic) => {
@@ -1187,8 +1221,9 @@ impl<'a> Emitter<'a> {
     /// (store.hlsl's `typed_store`, added to the tables once), before any
     /// is written; then the lanes write in ascending order.
     fn typed_store(&mut self, write: &LaneWrite, from: TypedFrom) -> Body {
-        if !self.tables.contains(TYPED_STORE) {
-            self.tables += TYPED_STORE;
+        self.add_once(TYPED_STORE);
+        if write.d16 {
+            self.add_once(D16);
         }
         let place = write.place;
         let first = place.descriptor;
@@ -1224,7 +1259,12 @@ impl<'a> Emitter<'a> {
             by_count(&pattern)
         );
         let data = (0..4u8)
-            .map(|c| match c < write.data_dwords {
+            .map(|c| match c < write.values {
+                true if write.d16 => {
+                    let pair = self.layout.vgpr(place.data + c / D16_VALUES);
+                    let half = half_of(&format!("ld({pair}u + lane)"), c);
+                    format!("typed_widened({half}, facts)")
+                }
                 true => format!("ld({}u + lane)", self.layout.vgpr(place.data + c)),
                 false => "0u".to_string(),
             })
@@ -1247,7 +1287,7 @@ impl<'a> Emitter<'a> {
         let compute = format!(
             "uint2 exec = {exec};\nuint word3 = ld({}u);\nuint facts = {facts};\nuint count = typed_channels(facts);\nbool in_order = {in_order};\nuint descriptor = {descriptor};\nuint why = !nonzero(exec) ? 0u : descriptor != 0u ? descriptor : facts == 0u ? {format_refused}u : count > {}u ? {channels_refused}u : in_order ? 0u : {select_refused}u;\nif (why != 0u)\n{{\nrefused = why;\n}}\nelse\n{}",
             first + 3,
-            write.data_dwords,
+            write.values,
             each_active_lane(&lane)
         );
         Body {
@@ -1260,6 +1300,13 @@ impl<'a> Emitter<'a> {
                 call()
             )),
             refusals,
+        }
+    }
+
+    /// Adds `helpers` to the program's tables, unless they hold it.
+    fn add_once(&mut self, helpers: &str) {
+        if !self.tables.contains(helpers) {
+            self.tables += helpers;
         }
     }
 
@@ -1365,9 +1412,18 @@ impl<'a> Emitter<'a> {
     /// A typed MUBUF or MTBUF load (`Wave64::typed_read`): with a lane
     /// active, the descriptor's refusals, then the format's and its
     /// selects', then each lane's element (prelude.hlsl's `typed_lane`),
-    /// read before any is written.
-    fn typed_load(&mut self, load: &LaneLoad, from: TypedFrom) -> Body {
+    /// read before any is written. A `d16` form's results are made 16 bits
+    /// by d16.hlsl's `typed_narrowed` and packed; how the console rounds
+    /// them is taken (`anaconda_wave::memory`), so it is counted approximate.
+    // shortcut: counted whatever the format, though one of 8- or 16-bit
+    // integers or half floats rounds nothing; count by the format when a
+    // program's ShaderApproximate count needs to tell them apart.
+    fn typed_load(&mut self, inst: &Instruction, load: &LaneLoad, from: TypedFrom) -> Body {
         self.cost.lane_loops += 1;
+        if load.d16 {
+            self.approximate.push(inst.info.name);
+            self.add_once(D16);
+        }
         let first = load.descriptor;
         let TypedPlace {
             index,
@@ -1395,15 +1451,14 @@ impl<'a> Emitter<'a> {
             "uint4 typed_dwords;\nuint got = typed_lane({first}u, facts, {indexed}, {index}, add_pair(uint2({offset}, 0u), {}u), selects, selects_one, typed_dwords);\nif (got != 0u && refused == 0u)\n{{\nrefused = {select_refused}u + got;\n}}\n",
             load.offset
         );
-        let mut commit = String::new();
-        for j in written {
-            lane += &format!("lane_loaded[{j}u * HELD + lane] = typed_dwords[{j}];\n");
-            commit += &format!(
-                "write_loaded({}u, {}u, exec);\n",
-                self.layout.vgpr(load.dst + j),
-                usize::from(j) * self.layout.lanes()
-            );
+        if load.d16 {
+            lane += &self.narrowed(load);
+        } else {
+            for j in written {
+                lane += &format!("lane_loaded[{j}u * HELD + lane] = typed_dwords[{j}];\n");
+            }
         }
+        let commit = self.loaded_written(load.dst, load.registers());
         let exec = self.exec();
         let compute = format!(
             "uint2 exec = {exec};\nuint word3 = ld({}u);\nuint facts = {facts};\nuint4 selects = uint4({selects});\nbool fits = {fits};\nbool selects_one = {ones};\nuint descriptor = {descriptor};\nuint why = !nonzero(exec) ? 0u : descriptor != 0u ? descriptor : facts == 0u ? {format_refused}u : fits ? 0u : {select_refused}u;\nif (why != 0u)\n{{\nrefused = why;\n}}\nelse\n{}",
@@ -1415,6 +1470,29 @@ impl<'a> Emitter<'a> {
             commit,
             refusals,
         }
+    }
+
+    /// The results `typed_lane` left in `typed_dwords`, made 16 bits and
+    /// packed for the VGPRs of the `d16` load `load`.
+    fn narrowed(&mut self, load: &LaneLoad) -> String {
+        let half = |j| format!("typed_narrowed(typed_dwords[{j}], facts)");
+        let packed = |i| {
+            let (low, high) = (D16_VALUES * i, D16_VALUES * i + 1);
+            let high = match high < load.dwords {
+                true => format!("{} << {}u", half(high), u16::BITS),
+                // A high half no result replaces is kept.
+                false => format!(
+                    "ld({}u + lane) & {:#x}u",
+                    self.layout.vgpr(load.dst + i),
+                    !u32::from(u16::MAX)
+                ),
+            };
+            format!(
+                "lane_loaded[{i}u * HELD + lane] = {} | ({high});\n",
+                half(low)
+            )
+        };
+        (0..load.registers()).map(packed).collect()
     }
 
     /// A MIMG instruction (`anaconda_wave::image`), by what the first
@@ -2220,21 +2298,25 @@ uint source = ((lane - position) ^ {other_row}) + select;
         format!("go = {next}u;\nstop = AT_BARRIER;\n")
     }
 
-    /// One of the seven LDS instructions (`anaconda_wave::lds`) on the
-    /// group's `lds`: every active lane's places checked, lowest lane
-    /// first, by `lds_place`, which numbers the refusals as
-    /// [`PLACE_REFUSALS`]; then each lane, in ascending order, reads all
-    /// it reads before any VGPR is written, or writes, or ors. A write's
-    /// lane order is the interpreter's choice, so it is counted
-    /// approximate, as a store is.
-    // shortcut: counted for every write, not only where two lanes meet at
-    // a dword, as `lane_write` counts it.
+    /// An LDS instruction (`anaconda_wave::lds`) on the group's `lds`:
+    /// every active lane's places checked, lowest lane first, by
+    /// `lds_place`, which numbers the refusals as [`PLACE_REFUSALS`]; then
+    /// each lane, in ascending order, reads all it reads before any VGPR
+    /// is written, or writes, or runs its atomic, whose returns are
+    /// written once every lane has run. The lane order is the
+    /// interpreter's choice, so an instruction it can decide a result of
+    /// ([`Access::ordered`]) is counted approximate, as a store is.
+    // shortcut: counted for every such instruction, not only where two
+    // lanes meet at a dword, as `lane_write` counts it.
     fn lds_access(&mut self, inst: &Instruction, access: &Access) -> Body {
         self.cost.lane_loops += 1;
         if !self.lds {
             self.lds = true;
             let dwords = self.lds_dwords.expect("a group's waves");
             self.tables += &lds_functions(dwords);
+        }
+        if access.ordered() {
+            self.approximate.push(inst.info.name);
         }
         let reads = access.op != lds::Op::Write;
         // A write reads no dword, so it never meets UNWRITTEN, the last.
@@ -2271,17 +2353,26 @@ uint source = ((lane - position) ^ {other_row}) + select;
                 }
             }
             lds::Op::Write => {
-                self.approximate.push(inst.info.name);
                 for (offset, reg) in offsets.iter().zip(access.registers) {
                     let data = self.layout.vgpr(reg);
                     lane += &format!("lds_store({}, ld({data}u + lane));\n", index(offset));
                 }
                 commit += &each_active_lane(&lane);
             }
-            lds::Op::Or => {
-                let data = self.layout.vgpr(access.registers[0]);
-                lane += &format!("lds_or({}, ld({data}u + lane));\n", index(&offsets[0]));
+            lds::Op::Atomic(atomic) => {
+                let function = self.lds_atomic_function(atomic);
+                let [value, compare] = access.registers.map(|reg| self.layout.vgpr(reg));
+                // Kept even where no VGPR takes it: FXC does not finish a
+                // program that calls one function with its result and without.
+                lane += &format!(
+                    "lane_result[lane] = {function}({}, ld({value}u + lane), ld({compare}u + lane));\n",
+                    index(&offsets[0])
+                );
                 commit += &each_active_lane(&lane);
+                if let Some(returned) = access.returned {
+                    let dst = self.layout.vgpr(returned);
+                    commit += &format!("write_lanes({dst}u, exec);\n");
+                }
             }
         }
         Body {
@@ -2289,6 +2380,35 @@ uint source = ((lane - position) ^ {other_row}) + select;
             commit,
             refusals,
         }
+    }
+
+    /// The name of the function that runs `atomic` on dword `index` of the
+    /// group's `lds` and gives the dword as it was, added to the program's
+    /// tables the first time an instruction needs it. Plain code, not the
+    /// interlocked calls of [`Emitter::atomic_function`]: one host thread
+    /// runs the whole group, so nothing else writes its `lds`.
+    fn lds_atomic_function(&mut self, atomic: Atomic) -> String {
+        let result = match atomic {
+            Atomic::Swap => "value",
+            Atomic::CmpSwap => "old == compare ? value : old",
+            Atomic::Add => "old + value",
+            Atomic::Sub => "old - value",
+            Atomic::Smin => "asuint(min(asint(old), asint(value)))",
+            Atomic::Umin => "min(old, value)",
+            Atomic::Smax => "asuint(max(asint(old), asint(value)))",
+            Atomic::Umax => "max(old, value)",
+            Atomic::And => "old & value",
+            Atomic::Or => "old | value",
+            Atomic::Xor => "old ^ value",
+        };
+        let name = format!("lds_{}", format!("{atomic:?}").to_lowercase());
+        let declaration = format!("uint {name}(uint index, uint value, uint compare)");
+        if !self.tables.contains(&declaration) {
+            self.tables += &format!(
+                "\n{declaration}\n{{\nuint old = lds[index];\nlds[index] = {result};\nreturn old;\n}}\n"
+            );
+        }
+        name
     }
 
     /// `ds_swizzle_b32`: each active lane reads the lane of its half the
@@ -2362,9 +2482,9 @@ written |= lane_mask(lane);
 /// zeroed by the compute group entry; `lds_place`, which gives the number
 /// of the first of [`PLACE_REFUSALS`] a lane's byte address and offset
 /// meet, from 1, or 0 (the sum's carry is past the size, as the
-/// interpreter's wide sum is); `lds_store`, which writes a dword and
-/// marks it written; and `lds_or`. Each has a single exit, its bit
-/// helpers are the lane masks' (`lane_bit`, `lane_mask`).
+/// interpreter's wide sum is); and `lds_store`, which writes a dword and
+/// marks it written. Each has a single exit, its bit helpers are the lane
+/// masks' (`lane_bit`, `lane_mask`).
 fn lds_functions(dwords: u32) -> String {
     let number = |refusal| 1 + PLACE_REFUSALS.iter().position(|r| *r == refusal).unwrap();
     let (unaligned, past, unwritten) = (
@@ -2409,11 +2529,6 @@ void lds_store(uint index, uint value)
 {{
 lds[index] = value;
 lds_written[index / {DWORD_BITS}u] |= lane_mask(index % {DWORD_BITS}u).x;
-}}
-
-void lds_or(uint index, uint value)
-{{
-lds[index] = lds[index] | value;
 }}
 "
     )
@@ -2720,6 +2835,21 @@ impl Emitter<'_> {
             data.join(", ")
         ))
     }
+}
+
+/// A lane load's `dwords` dwords into `lane_loaded`, each `read` of `at`,
+/// its bytes past `offset`, whose y is 1 when it is given; the first that
+/// is not stops the wave by refusal number `refuse`.
+fn dwords_loaded(dwords: u8, read: &str, refuse: &str) -> String {
+    format!(
+        "[loop] for (uint i = 0u; i < {dwords}u; i++)\n{{\nuint2 at = add_pair(offset, i * DWORD_BYTES);\nuint2 loaded = {read};\nif (loaded.y != 1u && refused == 0u)\n{{\nrefused = {refuse};\n}}\nlane_loaded[i * HELD + lane] = loaded.x;\n}}\n"
+    )
+}
+
+/// Half `i` of the packed halves `register` starts, low half first.
+fn half_of(register: &str, i: u8) -> String {
+    let shift = u32::from(i % D16_VALUES) * u16::BITS;
+    format!("(({register} >> {shift}u) & {:#x}u)", u16::MAX)
 }
 
 /// Declares `named`, the lane, modulo 64, the address of `inst`, a

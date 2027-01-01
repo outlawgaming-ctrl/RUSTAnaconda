@@ -80,9 +80,11 @@ pub const WRITABLE_MEMORY_REGISTERS: [u8; COMPUTE_REGIONS] = {
 /// are lowered where the other forms stop at them
 /// (`Wave64::group_refusal`). Its shader ([`Lowered::hlsl`]) binds
 /// [`COMPUTE_REGIONS_FIRST`] regions as UAVs; its only other entry is
-/// [`compute_waves`](Lowered::compute_waves). Every store and atomic is
-/// among its [`approximations`](Lowered::approximations): the lanes'
-/// order is the interpreter's choice. Its waves are given
+/// [`compute_waves`](Lowered::compute_waves). Every store and atomic to
+/// memory, and every LDS access whose result can hang on the lanes' order
+/// (`anaconda_wave::lds::Access::ordered`), is among its
+/// [`approximations`](Lowered::approximations): that order is the
+/// interpreter's choice. Its waves are given
 /// `anaconda_wave::image::FAR_DEPTH` as every texel an image gather reads,
 /// as `anaconda_wave::compute::launch` gives it
 /// ([`depth_assumed`](Lowered::depth_assumed)). Its waves are a compute

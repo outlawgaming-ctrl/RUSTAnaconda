@@ -31,9 +31,9 @@ use crate::corpus::compute::{
     appended, counted_by_reason, grid_program, head, interpreted_grid, interpreted_groups,
     interpreted_threads, interpreted_within, many_instances, narrow_passes, region_images,
     region_wave, regions_interpreted_within, stopped_by_reason, Group, APPEND_ENTRIES, GRIDS,
-    GROUPS, GROUP_APPENDS, GROUP_EXCHANGE, GROUP_FLAGS, GROUP_GATHERS, GROUP_PAIRS, GROUP_SGPR,
-    GROUP_STOPS, GROUP_WAITS, GROUP_WAITS_STEP_LIMIT, GROUP_WRITES, LAST_REGION_COPY, REFUSED_SINE,
-    REGIONS, THREE_REGION_WRITES,
+    GROUPS, GROUP_APPENDS, GROUP_ATOMICS, GROUP_EXCHANGE, GROUP_FLAGS, GROUP_GATHERS, GROUP_PAIRS,
+    GROUP_SGPR, GROUP_STOPS, GROUP_WAITS, GROUP_WAITS_STEP_LIMIT, GROUP_WRITES, LAST_REGION_COPY,
+    REFUSED_SINE, REGIONS, THREE_REGION_WRITES,
 };
 use crate::corpus::{memory, STEP_LIMIT};
 use anaconda_d3d12::gpu::blit::blob_bytes;
@@ -535,6 +535,7 @@ fn group_passes_as_interpreted(gpu: &GpuContext, compile: impl Fn(&str) -> Vec<u
         (GROUP_EXCHANGE, STEP_LIMIT),
         (GROUP_FLAGS, STEP_LIMIT),
         (GROUP_PAIRS, STEP_LIMIT),
+        (GROUP_ATOMICS, STEP_LIMIT),
         (GROUP_WAITS, STEP_LIMIT),
         (GROUP_WAITS, GROUP_WAITS_STEP_LIMIT),
     ] {

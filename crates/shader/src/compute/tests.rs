@@ -342,6 +342,40 @@ fn an_lds_program_declares_its_groupshared_lds_once_and_counts_the_size_assumed(
 }
 
 #[test]
+fn an_lds_atomic_adds_its_function_once_and_counts_where_the_lane_order_shows() {
+    use anaconda_wave::lds::{PAST_SIZE, UNALIGNED, UNWRITTEN};
+    // (words, whether what it leaves hangs on the order of the lanes)
+    let atomics: [(&str, [u32; 2], bool); 6] = [
+        ("ds_add_u32", [0xd800_0000, 0x0000_0401], false),
+        ("ds_add_u32", [0xd800_0000, 0x0000_0401], false),
+        ("ds_add_rtn_u32", [0xd880_0000, 0x0500_0401], true),
+        ("ds_max_u32", [0xd820_0004, 0x0000_0401], false),
+        ("ds_wrxchg_rtn_b32", [0xd8b4_0000, 0x0600_0401], true),
+        ("ds_cmpst_b32", [0xd840_0000, 0x0005_0401], true),
+    ];
+    let words: Vec<u32> = atomics.iter().flat_map(|(_, words, _)| *words).collect();
+    let lowered = lower_compute(&program(&words), STEP_LIMIT);
+    let own = own_text(&lowered);
+    for name in ["add", "umax", "swap", "cmpswap"] {
+        let declared = format!("uint lds_{name}(uint index, uint value, uint compare)");
+        assert_eq!(own.matches(&declared).count(), 1, "{name}");
+    }
+    let ordered = atomics.iter().filter(|(.., ordered)| *ordered);
+    let names: Vec<&str> = ordered.map(|(name, ..)| *name).collect();
+    assert_eq!(lowered.approximations(), names);
+    assert_eq!(
+        refusals(&lowered),
+        [UNALIGNED, PAST_SIZE, UNWRITTEN].repeat(atomics.len())
+    );
+    // FXC does not finish a program that calls one function both with its
+    // result and without (found on a software adapter).
+    let kept = own.matches("lane_result[lane] = lds_").count();
+    assert_eq!(kept, atomics.len(), "{own}");
+    // One host thread runs the group's waves in turn, so plain code does.
+    assert!(!own.contains("Interlocked"));
+}
+
+#[test]
 fn an_lds_access_refused_whatever_the_wave_holds_stops_every_wave() {
     let lowered = lower_compute(&program(&LDS_SAME_OFFSETS), STEP_LIMIT);
     assert_eq!(refusals(&lowered), [anaconda_wave::lds::SAME_OFFSETS]);
@@ -708,6 +742,67 @@ fn a_typed_store_checks_every_lane_before_it_writes_and_adds_its_helpers_once() 
     let wave = lower(&program(&STORE_FORMAT_IDX), STEP_LIMIT);
     assert_eq!(refusals(&wave)[0], READ_ONLY);
     assert!(!own_text(&wave).contains("typed_store("));
+}
+
+/// `buffer_load_format_d16_xyz v[4:5], v1, s[0:3], 0 offen`.
+const LOAD_D16_XYZ: [u32; 2] = [0xe208_1000, 0x8000_0401];
+/// `buffer_store_format_d16_xyz v[4:5], v1, s[0:3], 0 offen`.
+const STORE_D16_XYZ: [u32; 2] = [0xe218_1000, 0x8000_0401];
+
+#[test]
+fn a_d16_form_packs_its_halves_and_adds_its_helpers_once() {
+    let declared = ["uint typed_narrowed(", "uint typed_widened("];
+    let once = |text: &str| declared.map(|helper| text.matches(helper).count()) == [1, 1];
+    let loads = lower_compute(&program(&LOAD_D16_XYZ.repeat(2)), STEP_LIMIT);
+    let own = own_text(&loads);
+    assert!(once(own), "{own}");
+    let [x, y, z] = [0, 1, 2].map(|j| format!("typed_narrowed(typed_dwords[{j}], facts)"));
+    let first = format!("lane_loaded[0u * HELD + lane] = {x} | ({y} << 16u);");
+    assert_eq!(own.matches(&first).count(), 2, "{own}");
+    // The third result takes v5's low half, and its high half is v5's own.
+    let second = format!("lane_loaded[1u * HELD + lane] = {z} | (ld(");
+    assert_eq!(own.matches(&second).count(), 2, "{own}");
+    assert_eq!(own.matches("u + lane) & 0xffff0000u);").count(), 2);
+    assert!(!own.contains("lane_loaded[2u * HELD + lane] = "));
+    assert_eq!(loads.approximations(), ["buffer_load_format_d16_xyz"; 2]);
+
+    let stores = lower_compute(&program(&STORE_D16_XYZ.repeat(2)), STEP_LIMIT);
+    let own = own_text(&stores);
+    assert!(once(own), "{own}");
+    for shift in ["0u) & 0xffffu), facts)", "16u) & 0xffffu), facts)"] {
+        assert!(own.contains(&format!("u + lane) >> {shift}")), "{own}");
+    }
+    // The 32-bit forms are as they were.
+    let wide = lower_compute(&program(&STORE_FORMAT_IDX), STEP_LIMIT);
+    assert!(!own_text(&wide).contains("typed_widened"));
+}
+
+/// `global_load_dwordx2 v[4:5], v1, s[2:3] offset:-8` and
+/// `global_load_dword v4, v[1:2], off offset:16`.
+const GLOBAL_X2_BACK: [u32; 2] = [0xdc34_8ff8, 0x0402_0001];
+const GLOBAL_PAIR: [u32; 2] = [0xdc30_8010, 0x047d_0001];
+
+#[test]
+fn a_global_load_adds_its_signed_offset_as_one_64_bit_number() {
+    let words = [GLOBAL_X2_BACK, GLOBAL_PAIR].concat();
+    let program = program(&words);
+    for lowered in [
+        lower_compute(&program, STEP_LIMIT),
+        lower(&program, STEP_LIMIT),
+    ] {
+        assert_eq!(refusals(&lowered), [NOT_GIVEN; 2]);
+        assert!(lowered.approximations().is_empty());
+        let own = own_text(&lowered);
+        assert!(
+            own.contains("uint2 offset = add_pair(add_pair(pair(2u), ld("),
+            "{own}"
+        );
+        assert!(
+            own.contains("+ lane)), 4294967288u) + uint2(0u, 4294967295u);"),
+            "{own}"
+        );
+        assert!(own.contains("+ lane)), 16u) + uint2(0u, 0u);"), "{own}");
+    }
 }
 
 /// `image_gather4_l v[4:7], v[0:2], s[8:15], s[16:19] dmask:0x1

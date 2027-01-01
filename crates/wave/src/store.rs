@@ -15,15 +15,23 @@
 //! names, or an MTBUF store's own: the formats a typed load reads
 //! ([`TYPED_FORMATS`](crate::memory::TYPED_FORMATS)), its channels from
 //! its first data VGPRs, each made the bits a typed load reads back as
-//! that dword ([`Typed::stored`]). Its width is the format's: a store with
-//! more data VGPRs writes the format's channels alone, one with fewer is
+//! that dword ([`Typed::stored`]). Its width is the format's: a store given
+//! more values writes the format's channels alone, one given fewer is
 //! refused ([`STORE_CHANNELS`]). The element is placed and range-checked
 //! whole as a typed load's, and one out of range is not written (the
 //! guide's §8.1.5.1, note 2). Refused by name: a format not read,
 //! channel selects other than the format's channels in order
 //! ([`STORE_SELECT`]), a value no bits hold exactly
 //! ([`STORE_VALUE`](crate::memory::STORE_VALUE)), and the typed loads'
-//! element refusals.
+//! element refusals. The `d16` forms take their channels from 16 bits
+//! each, two to a VGPR, the first in its low half, and store the dwords
+//! they stand for ([`Typed::widened`]) by the same rules. So a format of
+//! 16- or 32-bit integers or floats takes nearly every value, but a
+//! normalized one only the few half floats that are its quotients, 0 and 1
+//! among them.
+//! A half NaN is widened as `v_cvt_f32_f16` widens it, its payload kept,
+//! which is assumed; every store is counted approximate in a lowered
+//! shader, so that is too.
 //!
 //! A write runs only in a wave given writable memory (`Wave64::writable`,
 //! a compute wave's); any other wave refuses it ([`READ_ONLY`]), so a
@@ -60,8 +68,9 @@
 //! refused write writes nothing.
 
 use crate::memory::{
-    descriptor, lane_buffer, selects, soffset_place, typed_descriptor, widened, LanePlace, Typed,
-    TypedFrom, DWORD_BYTES, FORMAT_BITS, FORMAT_SHIFT, NOT_GIVEN, SELECT_X, UNALIGNED,
+    descriptor, lane_buffer, registers, selects, soffset_place, typed_descriptor, typed_named,
+    widened, LanePlace, Typed, TypedFrom, D16_VALUES, DWORD_BYTES, FORMAT_BITS, FORMAT_SHIFT,
+    NOT_GIVEN, SELECT_X, UNALIGNED,
 };
 use crate::{Refusal, Wave64, LANES};
 use anaconda_rdna::{Instruction, Modifiers};
@@ -82,10 +91,10 @@ pub const ATOMIC_RETURN: Refusal =
 pub const SHARED_BARRIER: Refusal =
     Refusal::Unestablished("a barrier in a wave that may write memory its group reads");
 
-/// What it gives a typed store whose format has more channels than it has
-/// data VGPRs: what the console writes to the others is not established.
+/// What it gives a typed store whose format has more channels than it is
+/// given values: what the console writes to the others is not established.
 pub const STORE_CHANNELS: Refusal =
-    Refusal::Unestablished("a typed store with fewer data dwords than its format has channels");
+    Refusal::Unestablished("a typed store with fewer values than its format has channels");
 
 /// What it gives a typed store through a descriptor whose channel selects
 /// are not its format's channels in order: whether a store reads them is
@@ -101,7 +110,8 @@ const STORES: [(&str, u8); 4] = [
     ("buffer_store_dwordx4", 4),
 ];
 
-/// The typed stores, MUBUF and MTBUF, and the data VGPRs each reads.
+/// The typed stores, MUBUF and MTBUF, and the values each is given, with
+/// `_d16` in the name ([`typed_named`]) of 16 bits.
 const TYPED_STORES: [(&str, u8); 8] = [
     ("buffer_store_format_x", 1),
     ("buffer_store_format_xy", 2),
@@ -113,12 +123,13 @@ const TYPED_STORES: [(&str, u8); 8] = [
     ("tbuffer_store_format_xyzw", 4),
 ];
 
-/// A 32-bit buffer atomic: what it writes from the dword it reads.
+/// A 32-bit atomic, of a buffer or the LDS ([`lds`](crate::lds)): what it
+/// writes from the dword it reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Atomic {
     /// The data.
     Swap,
-    /// The first data dword when the dword equals the second.
+    /// The new value when the dword equals the compare value.
     CmpSwap,
     /// The sum, wrapping.
     Add,
@@ -213,8 +224,11 @@ pub enum WriteOp {
 pub struct LaneWrite {
     /// Its data VGPRs and what each lane addresses.
     pub place: LanePlace,
-    /// Data VGPRs it reads.
-    pub data_dwords: u8,
+    /// The values each lane gives it, a data VGPR each; with `d16`,
+    /// [`D16_VALUES`] to a VGPR.
+    pub values: u8,
+    /// Whether it is a typed store's `d16` form.
+    pub d16: bool,
     /// What it does.
     pub op: WriteOp,
     /// Whether an atomic returns the dword as it was (`glc`).
@@ -224,47 +238,47 @@ pub struct LaneWrite {
 impl LaneWrite {
     /// The write of MUBUF or MTBUF instruction `inst`, named `name`, or
     /// why it is not run: [`Refusal::Opcode`] for any other opcode (the
-    /// loads among them, and the byte, short, half-float and 64-bit
-    /// writes), then what [`LanePlace::of`] refuses, `glc` only on an
-    /// atomic, then an MTBUF format not read ([`FORMAT`]).
+    /// loads among them, and the byte, short and 64-bit writes), then what
+    /// [`LanePlace::of`] refuses, `glc` only on an atomic, then an MTBUF
+    /// format not read ([`FORMAT`]).
     ///
     /// [`FORMAT`]: crate::memory::FORMAT
     pub fn of(inst: &Instruction, name: &str) -> Result<LaneWrite, Refusal> {
-        let named = |table: &[(&str, u8)]| table.iter().find(|(n, _)| *n == name).map(|e| e.1);
+        let store = STORES.iter().find(|(n, _)| *n == name);
         let atomic = ATOMICS.iter().find(|(n, _)| *n == name);
-        let (data_dwords, typed) = match (named(&STORES), named(&TYPED_STORES), atomic) {
-            (Some(dwords), _, _) => (dwords, false),
-            (None, Some(dwords), _) => (dwords, true),
-            (None, None, Some((_, atomic))) => (atomic.data_dwords(), false),
-            (None, None, None) => return Err(Refusal::Opcode),
-        };
+        let typed = typed_named(&TYPED_STORES, name);
+        let (values, d16) = typed
+            .or(store.map(|(_, dwords)| (*dwords, false)))
+            .or(atomic.map(|(_, atomic)| (atomic.data_dwords(), false)))
+            .ok_or(Refusal::Opcode)?;
         let Modifiers::Buffer(m) = inst.modifiers else {
             return Err(Refusal::Opcode);
         };
         let is_atomic = atomic.is_some();
-        let place = LanePlace::of(inst, &m, data_dwords, is_atomic)?;
+        let place = LanePlace::of(inst, &m, registers(values, d16), is_atomic)?;
         let op = match (atomic, typed, m.format) {
             (Some((_, atomic)), _, _) => WriteOp::Atomic(*atomic),
-            (None, false, _) => WriteOp::Store,
-            (None, true, None) => WriteOp::Typed(TypedFrom::Descriptor),
-            (None, true, Some(format)) => {
+            (None, None, _) => WriteOp::Store,
+            (None, Some(_), None) => WriteOp::Typed(TypedFrom::Descriptor),
+            (None, Some(_), Some(format)) => {
                 WriteOp::Typed(TypedFrom::Instruction(Typed::of(u32::from(format))?))
             }
         };
         Ok(LaneWrite {
             place,
-            data_dwords,
+            values,
+            d16,
             op,
             returns: is_atomic && m.glc,
         })
     }
 
     /// Dwords of memory each lane writes: a store's data, one for an
-    /// atomic. A typed store writes its format's element, at most its
-    /// data's dwords; this gives its data's.
+    /// atomic. A typed store writes its format's element, at most a dword
+    /// for each value it is given; this gives that many.
     pub fn memory_dwords(&self) -> u8 {
         match self.op {
-            WriteOp::Store | WriteOp::Typed(_) => self.data_dwords,
+            WriteOp::Store | WriteOp::Typed(_) => self.values,
             WriteOp::Atomic(_) => 1,
         }
     }
@@ -405,7 +419,7 @@ impl Wave64 {
             TypedFrom::Descriptor => Typed::of(format >> FORMAT_SHIFT & FORMAT_BITS)?,
             TypedFrom::Instruction(typed) => typed,
         };
-        if write.data_dwords < typed.channels {
+        if write.values < typed.channels {
             return Err(STORE_CHANNELS);
         }
         if !selects(format, typed.channels).eq(SELECT_X..SELECT_X + u32::from(typed.channels)) {
@@ -429,7 +443,14 @@ impl Wave64 {
                 self.memory
                     .dword(address & !(DWORD_BYTES - 1))
                     .ok_or(NOT_GIVEN)?;
-                let bits = typed.stored(self.vgpr(place.data + c, lane))?;
+                let value = if write.d16 {
+                    let pair = self.vgpr(place.data + c / D16_VALUES, lane);
+                    let shift = u32::from(c % D16_VALUES) * u16::BITS;
+                    typed.widened(pair >> shift & u32::from(u16::MAX))
+                } else {
+                    self.vgpr(place.data + c, lane)
+                };
+                let bits = typed.stored(value)?;
                 channels.push((address, typed.bytes, bits));
             }
         }

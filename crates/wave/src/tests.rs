@@ -18,12 +18,12 @@ use crate::launch::{
     MASK_AS_NUMBER,
 };
 use crate::memory::{
-    widened, Memory, ADD_TID, ADD_TID_ENABLE, DESCRIPTOR, DWORD_BYTES, ELEMENT_STRADDLES, FORMAT,
-    FORMAT_SHIFT, HALF_NAN, LOAD_POINTER, NOT_GIVEN, NO_BOUND, OOB_MODE, OOB_SELECT_BITS,
-    OOB_SELECT_RAW, OOB_SELECT_SHIFT, OOB_SELECT_STRUCTURED, RAW_BOUNDED, RAW_DWORDS,
-    SCALAR_PAST_BOUND, SCALAR_UNALIGNED, SELECT, SELECTS_ONE, SELECT_BITS, SELECT_MASK, SELECT_ONE,
-    SELECT_X, SELECT_ZERO, SOFFSET_RANGE, STORE_VALUE, STRADDLES, STRIDE_SHIFT, SWIZZLED,
-    SWIZZLE_ENABLE, TYPED_FIELDS, TYPED_FORMATS, TYPE_BITS, UNALIGNED,
+    widened, Memory, Number, Typed, ADD_TID, ADD_TID_ENABLE, DESCRIPTOR, DWORD_BYTES,
+    ELEMENT_STRADDLES, FORMAT, FORMAT_SHIFT, HALF_NAN, LOAD_POINTER, NOT_GIVEN, NO_BOUND, OOB_MODE,
+    OOB_SELECT_BITS, OOB_SELECT_RAW, OOB_SELECT_SHIFT, OOB_SELECT_STRUCTURED, RAW_BOUNDED,
+    RAW_DWORDS, SCALAR_PAST_BOUND, SCALAR_UNALIGNED, SELECT, SELECTS_ONE, SELECT_BITS, SELECT_MASK,
+    SELECT_ONE, SELECT_X, SELECT_ZERO, SOFFSET_RANGE, STORE_VALUE, STRADDLES, STRIDE_SHIFT,
+    SWIZZLED, SWIZZLE_ENABLE, TYPED_FIELDS, TYPED_FORMATS, TYPE_BITS, UNALIGNED,
 };
 use crate::mesh::{MESSAGE, SECOND_ALLOC};
 use crate::scalar::{
@@ -5991,6 +5991,226 @@ fn a_lane_load_past_the_memory_or_through_another_descriptor_writes_nothing() {
     assert!(low_vgprs(&wave) == before, "no lane active, and it wrote");
 }
 
+const GLOBAL_X1: Line = (
+    "global_load_dword v4, v1, s[2:3]",
+    &[0xdc308000, 0x04020001],
+);
+const GLOBAL_X1_BACK: Line = (
+    "global_load_dword v4, v1, s[2:3] offset:-8",
+    &[0xdc308ff8, 0x04020001],
+);
+const GLOBAL_X3: Line = (
+    "global_load_dwordx3 v[4:6], v1, s[2:3]",
+    &[0xdc3c8000, 0x04020001],
+);
+const GLOBAL_X4_16: Line = (
+    "global_load_dwordx4 v[4:7], v1, s[2:3] offset:16",
+    &[0xdc388010, 0x04020001],
+);
+const GLOBAL_X2_PAIR: Line = (
+    "global_load_dwordx2 v[4:5], v[1:2], off",
+    &[0xdc348000, 0x047d0001],
+);
+const GLOBAL_X1_PAIR_BACK: Line = (
+    "global_load_dword v4, v[1:2], off offset:-2048",
+    &[0xdc308800, 0x047d0001],
+);
+/// Writes the registers its address is in.
+const GLOBAL_X4_OVER_ADDRESS: Line = (
+    "global_load_dwordx4 v[1:4], v[1:2], off",
+    &[0xdc388000, 0x017d0001],
+);
+
+/// [`lane_load_wave`] with `base` in s[2:3].
+fn global_wave(base: u64, offset: impl Fn(usize) -> u32) -> Wave64 {
+    let mut wave = lane_load_wave(offset);
+    wave.sgprs[2..4].copy_from_slice(&[base as u32, (base >> u32::BITS) as u32]);
+    wave
+}
+
+/// [`global_wave`] with each lane's `address` in v[1:2].
+fn global_pair_wave(address: impl Fn(usize) -> u64) -> Wave64 {
+    let mut wave = global_wave(0, |lane| address(lane) as u32);
+    for lane in 0..LANES {
+        wave.set_vgpr(2, lane, (address(lane) >> u32::BITS) as u32);
+    }
+    wave
+}
+
+/// Asserts that `dst..` of each lane of [`SOME_LANES`] hold `want(lane)`
+/// dwords on, as the memory numbers them, and that the others kept theirs.
+fn global_read(wave: &Wave64, dst: u8, dwords: u8, want: impl Fn(usize) -> u32) {
+    for lane in 0..LANES {
+        for i in 0..dwords {
+            let want = match SOME_LANES >> lane & 1 {
+                1 => 0x5000 + want(lane) + u32::from(i),
+                _ => UNTOUCHED,
+            };
+            assert_eq!(wave.vgpr(dst + i, lane), want, "lane {lane}, v{}", dst + i);
+        }
+        assert_eq!(wave.vgpr(dst + dwords, lane), UNTOUCHED, "lane {lane}");
+    }
+}
+
+#[test]
+fn a_global_load_reads_at_an_sgpr_pair_plus_each_lanes_offset() {
+    let by_16 = |lane: usize| 16 * lane as u32;
+    let mut wave = global_wave(MEMORY_BASE - 16, by_16);
+    run(&mut wave, &[GLOBAL_X4_16, ENDPGM]).unwrap();
+    global_read(&wave, 4, 4, |lane| 4 * lane as u32);
+    let mut wave = global_wave(MEMORY_BASE + 8, by_16);
+    run(&mut wave, &[GLOBAL_X1_BACK, ENDPGM]).unwrap();
+    global_read(&wave, 4, 1, |lane| 4 * lane as u32);
+    // The VGPR is zero-extended: 4 GiB less 4 up from a base that far
+    // down, not 4 bytes back from it, where nothing is given.
+    let mut wave = global_wave(MEMORY_BASE + 0x104 - (1 << 32), |_| 0xffff_fffc);
+    run(&mut wave, &[GLOBAL_X3, ENDPGM]).unwrap();
+    global_read(&wave, 4, 3, |_| 64);
+}
+
+#[test]
+fn a_global_load_without_an_sgpr_pair_reads_at_each_lanes_own_address() {
+    let own = |lane: usize| MEMORY_BASE + 8 * lane as u64;
+    let mut wave = global_pair_wave(own);
+    run(&mut wave, &[GLOBAL_X2_PAIR, ENDPGM]).unwrap();
+    global_read(&wave, 4, 2, |lane| 2 * lane as u32);
+    let mut wave = global_pair_wave(|lane| own(lane) + 2048);
+    run(&mut wave, &[GLOBAL_X1_PAIR_BACK, ENDPGM]).unwrap();
+    global_read(&wave, 4, 1, |lane| 2 * lane as u32);
+    let mut wave = global_pair_wave(own);
+    run(&mut wave, &[GLOBAL_X4_OVER_ADDRESS, ENDPGM]).unwrap();
+    for lane in SOME {
+        for i in 0..4 {
+            assert_eq!(
+                wave.vgpr(1 + i, lane),
+                0x5000 + 2 * lane as u32 + u32::from(i)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_global_load_of_a_dword_not_given_writes_nothing() {
+    let last = MEMORY_BASE + 4 * u64::from(MEMORY_DWORDS) - 4;
+    let only = |bad: u32| move |lane| if lane == 63 { bad } else { 0 };
+    for (what, line, wave) in [
+        ("past the end", GLOBAL_X1, global_wave(last, only(4))),
+        ("its third", GLOBAL_X3, global_wave(last - 8, only(4))),
+        (
+            "before",
+            GLOBAL_X1_BACK,
+            global_wave(MEMORY_BASE, |lane| if lane == 63 { 4 } else { 8 }),
+        ),
+        ("unaligned", GLOBAL_X1, global_wave(MEMORY_BASE, only(2))),
+        // 4 GiB less 4 up, not 4 bytes back.
+        (
+            "up",
+            GLOBAL_X1,
+            global_wave(MEMORY_BASE + 4, only(u32::MAX - 3)),
+        ),
+    ] {
+        let mut wave = wave;
+        let before = (snapshot(&wave), low_vgprs(&wave));
+        assert_eq!(
+            refusal(run(&mut wave, &[line, ENDPGM])),
+            NOT_GIVEN,
+            "{what}"
+        );
+        assert!((snapshot(&wave), low_vgprs(&wave)) == before, "{what}");
+        // With no lane active nothing is read.
+        wave.exec = 0;
+        run(&mut wave, &[line, ENDPGM]).unwrap_or_else(|e| panic!("{what}: {e}"));
+    }
+}
+
+#[test]
+fn global_forms_not_modelled_are_refused_whatever_the_wave_holds() {
+    let modifier = Refusal::Modifier;
+    let cases: [(Line, Refusal); 10] = [
+        (
+            (
+                "global_load_dwordx4 v[4:7], v1, s[2:3] glc",
+                &[0xdc398000, 0x04020001],
+            ),
+            modifier("glc"),
+        ),
+        (
+            (
+                "global_load_dwordx4 v[4:7], v1, s[2:3] slc",
+                &[0xdc3a8000, 0x04020001],
+            ),
+            modifier("slc"),
+        ),
+        (
+            (
+                "global_load_dwordx4 v[4:7], v1, s[2:3] dlc",
+                &[0xdc389000, 0x04020001],
+            ),
+            modifier("dlc"),
+        ),
+        (
+            (
+                "global_load_dword v1, s[2:3] lds",
+                &[0xdc30a000, 0x00020001],
+            ),
+            modifier("lds"),
+        ),
+        (
+            ("global_load_dword v4, v1, vcc", &[0xdc308000, 0x046a0001]),
+            Refusal::Operand,
+        ),
+        // The encoding names s3; llvm-mc prints the aligned pair.
+        (
+            (
+                "global_load_dword v4, v1, s[2:3]",
+                &[0xdc308000, 0x04030001],
+            ),
+            Refusal::Unestablished("a misaligned SGPR tuple"),
+        ),
+        (
+            (
+                "global_load_ushort v4, v1, s[2:3]",
+                &[0xdc288000, 0x04020001],
+            ),
+            Refusal::Opcode,
+        ),
+        (
+            (
+                "global_store_dword v1, v4, s[2:3]",
+                &[0xdc708000, 0x00020401],
+            ),
+            Refusal::Opcode,
+        ),
+        (
+            (
+                "global_atomic_add v1, v4, s[2:3]",
+                &[0xdcc88000, 0x00020401],
+            ),
+            Refusal::Opcode,
+        ),
+        (
+            ("flat_load_dword v4, v[1:2]", &[0xdc300000, 0x047d0001]),
+            Refusal::Opcode,
+        ),
+    ];
+    for (line, want) in cases {
+        assert_eq!(Wave64::refusal(&decoded(line)), Some(want), "{}", line.0);
+        assert_eq!(
+            Wave64::writable_refusal(&decoded(line)),
+            Some(want),
+            "{}",
+            line.0
+        );
+        // Refused with no lane active too, as a new wave has none.
+        let mut wave = global_wave(MEMORY_BASE, |_| 0);
+        wave.exec = 0;
+        assert_eq!(refusal(run(&mut wave, &[line, ENDPGM])), want, "{}", line.0);
+    }
+    for line in [GLOBAL_X1, GLOBAL_X2_PAIR, GLOBAL_X3, GLOBAL_X4_16] {
+        assert_eq!(Wave64::refusal(&decoded(line)), None, "{}", line.0);
+    }
+}
+
 #[test]
 fn lane_memory_forms_not_modelled_are_refused_whatever_the_wave_holds() {
     let cases: [(Line, Refusal); 7] = [
@@ -6031,8 +6251,8 @@ fn lane_memory_forms_not_modelled_are_refused_whatever_the_wave_holds() {
         ),
         (
             (
-                "buffer_load_format_d16_x v4, v1, s[0:3], 0 offen",
-                &[0xe2001000, 0x80000401],
+                "buffer_load_short_d16 v4, v1, s[0:3], 0 offen",
+                &[0xe0901000, 0x80000401],
             ),
             Refusal::Opcode,
         ),
@@ -6549,6 +6769,218 @@ fn an_mtbuf_load_reads_by_its_own_format() {
         run(&mut wave, &[line, ENDPGM]).unwrap_or_else(|e| panic!("{}: {e}", line.0));
         assert_eq!(typed_read(&wave, want.len()), want, "{}", line.0);
         assert_eq!(Wave64::refusal(&decoded(line)), None, "{}", line.0);
+    }
+}
+
+const LOAD_D16_X: Line = (
+    "buffer_load_format_d16_x v4, v1, s[0:3], 0 offen",
+    &[0xe2001000, 0x80000401],
+);
+const LOAD_D16_XY: Line = (
+    "buffer_load_format_d16_xy v4, v1, s[0:3], 0 offen",
+    &[0xe2041000, 0x80000401],
+);
+const LOAD_D16_XYZ: Line = (
+    "buffer_load_format_d16_xyz v[4:5], v1, s[0:3], 0 offen",
+    &[0xe2081000, 0x80000401],
+);
+const LOAD_D16_XYZW: Line = (
+    "buffer_load_format_d16_xyzw v[4:5], v1, s[0:3], 0 offen",
+    &[0xe20c1000, 0x80000401],
+);
+const LOAD_D16_IDX_XYZ: Line = (
+    "buffer_load_format_d16_xyz v[4:5], v1, s[0:3], 0 idxen",
+    &[0xe2082000, 0x80000401],
+);
+const TLOAD_D16_X: Line = (
+    "tbuffer_load_format_d16_x v4, v1, s[0:3], 0 format:[BUF_FMT_32_FLOAT] offen",
+    &[0xe8b01000, 0x80200401],
+);
+const TLOAD_D16_XY: Line = (
+    "tbuffer_load_format_d16_xy v4, v1, s[0:3], 0 format:[BUF_FMT_16_16_FLOAT] offen",
+    &[0xe8e91000, 0x80200401],
+);
+const TLOAD_D16_XYZ: Line = (
+    "tbuffer_load_format_d16_xyz v[4:5], v1, s[0:3], 0 format:[BUF_FMT_32_32_32_UINT] offen",
+    &[0xea421000, 0x80200401],
+);
+const TLOAD_D16_XYZW: Line = (
+    "tbuffer_load_format_d16_xyzw v[4:5], v1, s[0:3], 0 format:[BUF_FMT_8_8_8_8_UNORM] offen",
+    &[0xe9c31000, 0x80200401],
+);
+/// The high half of an [`UNTOUCHED`] VGPR, which a `d16` load keeps.
+const KEPT_HIGH: u32 = UNTOUCHED & 0xffff_0000;
+
+#[test]
+fn a_d16_load_packs_two_results_a_vgpr_and_keeps_the_half_none_replaces() {
+    // (load, format, the first three dwords read, v4 and v5). The halves
+    // were worked out by hand from D3D's quotients and the binary16 format.
+    let cases: [(Line, u32, [u32; 3], [u32; 2]); 15] = [
+        // 1/255, 127/255, 1 and 128/255, each the nearest half.
+        (
+            LOAD_D16_XYZW,
+            56,
+            [0x80ff_7f01, 0, 0],
+            [0x37f8_1c04, 0x3804_3c00],
+        ),
+        (
+            LOAD_D16_XYZ,
+            FORMAT_8_8_8_8_UINT,
+            [0x80ff_7f01, 0, 0],
+            [0x007f_0001, KEPT_HIGH | 0x00ff],
+        ),
+        // -1 and -128, sign-extended.
+        (
+            LOAD_D16_XY,
+            19,
+            [0x5555_80ff, 0, 0],
+            [0xff80_ffff, UNTOUCHED],
+        ),
+        (
+            LOAD_D16_X,
+            FORMAT_16_FLOAT,
+            [0x3c00_c000, 0, 0],
+            [KEPT_HIGH | 0xc000, UNTOUCHED],
+        ),
+        // A half denormal and an infinity are kept as they are.
+        (
+            LOAD_D16_XY,
+            29,
+            [0xfc00_0001, 0, 0],
+            [0xfc00_0001, UNTOUCHED],
+        ),
+        // Single floats toward zero: 1 and almost a half's unit more, and
+        // 65536, past the largest half, which it gives; a denormal is 0.
+        (
+            LOAD_D16_XY,
+            64,
+            [0x3f80_1fff, 0x4780_0000, 0],
+            [0x7bff_3c00, UNTOUCHED],
+        ),
+        (
+            LOAD_D16_XY,
+            64,
+            [0x8000_0001, 0xff80_0000, 0],
+            [0xfc00_8000, UNTOUCHED],
+        ),
+        // A single NaN is a quiet half one, with its sign.
+        (
+            LOAD_D16_X,
+            FORMAT_32_FLOAT,
+            [0xffa0_0000, 0, 0],
+            [KEPT_HIGH | 0xff00, UNTOUCHED],
+        ),
+        // Integers clamped: the last that fits and one past it, either way.
+        (
+            LOAD_D16_XY,
+            FORMAT_32_32_UINT,
+            [0xffff, 0x8000, 0],
+            [0x8000_ffff, UNTOUCHED],
+        ),
+        (
+            LOAD_D16_XY,
+            FORMAT_32_32_UINT,
+            [0x1_0000, u32::MAX, 0],
+            [u32::MAX, UNTOUCHED],
+        ),
+        (
+            LOAD_D16_XY,
+            63,
+            [0xffff_7fff, 0x8000, 0],
+            [0x7fff_8000, UNTOUCHED],
+        ),
+        (
+            LOAD_D16_XY,
+            63,
+            [0xffff_8000, 0x7fff, 0],
+            [0x7fff_8000, UNTOUCHED],
+        ),
+        // The instruction's own format: single floats, half floats, dwords.
+        (
+            TLOAD_D16_X,
+            FORMAT_8_USCALED,
+            [0xbf80_0000, 0, 0],
+            [KEPT_HIGH | 0xbc00, UNTOUCHED],
+        ),
+        (
+            TLOAD_D16_XY,
+            FORMAT_8_USCALED,
+            [0x3c00_c000, 0, 0],
+            [0x3c00_c000, UNTOUCHED],
+        ),
+        (
+            TLOAD_D16_XYZ,
+            FORMAT_8_USCALED,
+            [1, 2, 3],
+            [0x0002_0001, KEPT_HIGH | 3],
+        ),
+    ];
+    let read = |wave: &Wave64| [wave.vgpr(4, 5), wave.vgpr(5, 5)];
+    for (line, format, memory, want) in cases {
+        let what = format!("{} format {format}", line.0);
+        let mut wave = typed_wave(format, XYZW, 0);
+        wave.memory.dwords[..3].copy_from_slice(&memory);
+        run(&mut wave, &[line, ENDPGM]).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(read(&wave), want, "{what}: {:x?}", read(&wave));
+        assert_eq!(wave.vgpr(4, 1), UNTOUCHED, "{what}: an inactive lane");
+        assert_eq!(Wave64::refusal(&decoded(line)), None, "{what}");
+    }
+    // The instruction's 8_8_8_8_UNORM, by the selects w, 0, 1 and x.
+    let selects = [SELECT_X + 3, SELECT_ZERO, SELECT_ONE, SELECT_X];
+    let mut wave = typed_wave(FORMAT_8_USCALED, selects, 0);
+    run(&mut wave, &[TLOAD_D16_XYZW, ENDPGM]).unwrap();
+    assert_eq!(read(&wave), [0x0000_3804, 0x1c04_3c00]);
+}
+
+#[test]
+fn a_d16_load_of_a_record_out_of_range_writes_zeros_and_keeps_the_high_half() {
+    let mut wave = strided_wave(0, 1);
+    wave.sgprs[3] = wave.sgprs[3] & !TYPED_FIELDS | typed_fields(FORMAT_8_8_8_8_UINT, XYZW);
+    wave.set_vgpr(5, 5, UNTOUCHED);
+    run(&mut wave, &[LOAD_D16_IDX_XYZ, ENDPGM]).unwrap();
+    assert_eq!([wave.vgpr(4, 5), wave.vgpr(5, 5)], [0, KEPT_HIGH]);
+}
+
+#[test]
+fn a_d16_load_rounds_every_normalized_value_to_the_nearest_half_float() {
+    // Every channel of 8 and 16 bits. A half float from 0 to 1 is a whole
+    // number of 2^-24, so the distances from c / max compare exactly.
+    let units = |half: u32| match half >> 10 {
+        0 => i64::from(half),
+        e => i64::from(half & 0x3ff | 0x400) << (e - 1),
+    };
+    for (bytes, number) in [
+        (1, Number::Unorm),
+        (1, Number::Snorm),
+        (2, Number::Unorm),
+        (2, Number::Snorm),
+    ] {
+        let typed = Typed {
+            bytes,
+            channels: 1,
+            number,
+        };
+        let bits = 8 * u32::from(bytes);
+        for raw in 0..1u32 << bits {
+            let (sign, c, max) = match number {
+                Number::Unorm => (0, i64::from(raw), (1 << bits) - 1),
+                _ => {
+                    let max = (1 << (bits - 1)) - 1;
+                    let signed = i64::from((raw << (32 - bits)) as i32 >> (32 - bits));
+                    let sign = if signed < 0 { 0x8000 } else { 0 };
+                    (sign, signed.abs().min(max), max)
+                }
+            };
+            let half = typed.narrowed(typed.channel(raw).unwrap());
+            assert_eq!(half & 0x8000, sign, "{number:?} {raw:#x}");
+            let magnitude = half & 0x7fff;
+            let off = |half: u32| (units(half) * max - (c << 24)).abs();
+            assert!(
+                off(magnitude) < off(magnitude + 1)
+                    && (magnitude == 0 || off(magnitude) < off(magnitude - 1)),
+                "{number:?} {raw:#x} gave {half:#x}"
+            );
+        }
     }
 }
 
@@ -9124,6 +9556,170 @@ fn a_typed_store_writes_its_formats_channels_and_keeps_the_other_bytes() {
     let mut wave = typed_store_wave(FORMAT_32_UINT, 0, data);
     run(&mut wave, &[TSTORE_8_8_UNORM, ENDPGM]).unwrap();
     assert_eq!(wave.memory.dwords, memory_with([(0, 0x0000_01ff)]));
+}
+
+const STORE_D16_X: Line = (
+    "buffer_store_format_d16_x v4, v1, s[0:3], 0 offen",
+    &[0xe2101000, 0x80000401],
+);
+const STORE_D16_XY: Line = (
+    "buffer_store_format_d16_xy v4, v1, s[0:3], 0 offen",
+    &[0xe2141000, 0x80000401],
+);
+const STORE_D16_XYZ: Line = (
+    "buffer_store_format_d16_xyz v[4:5], v1, s[0:3], 0 offen",
+    &[0xe2181000, 0x80000401],
+);
+const STORE_D16_XYZW: Line = (
+    "buffer_store_format_d16_xyzw v[4:5], v1, s[0:3], 0 offen",
+    &[0xe21c1000, 0x80000401],
+);
+const TSTORE_D16_X: Line = (
+    "tbuffer_store_format_d16_x v4, v1, s[0:3], 0 format:[BUF_FMT_32_FLOAT] offen",
+    &[0xe8b41000, 0x80200401],
+);
+const TSTORE_D16_XY: Line = (
+    "tbuffer_store_format_d16_xy v4, v1, s[0:3], 0 format:[BUF_FMT_16_16_FLOAT] offen",
+    &[0xe8ed1000, 0x80200401],
+);
+const TSTORE_D16_XYZ: Line = (
+    "tbuffer_store_format_d16_xyz v[4:5], v1, s[0:3], 0 format:[BUF_FMT_32_32_32_UINT] offen",
+    &[0xea461000, 0x80200401],
+);
+const TSTORE_D16_XYZW: Line = (
+    "tbuffer_store_format_d16_xyzw v[4:5], v1, s[0:3], 0 format:[BUF_FMT_16_16_16_16_SINT] offen",
+    &[0xea371000, 0x80200401],
+);
+
+#[test]
+fn a_d16_store_writes_the_dwords_its_packed_halves_stand_for() {
+    let cases: [TypedStoreCase; 12] = [
+        // Half floats to half floats: the bits as they are, a denormal,
+        // -0 and an infinity among them.
+        (
+            STORE_D16_XYZW,
+            71,
+            0,
+            [0x3c00_c000, 0x8000_0001, 7, 7],
+            &[(0, 0x3c00_c000), (1, 0x8000_0001)],
+        ),
+        (
+            STORE_D16_X,
+            FORMAT_16_FLOAT,
+            6,
+            [0x1234_7c00, 7, 7, 7],
+            &[(1, 0x7c00_5001)],
+        ),
+        // Widened to single floats, a NaN quiet.
+        (
+            STORE_D16_XYZW,
+            77,
+            0,
+            [0x3c00_c000, 0xfd01_0001, 7, 7],
+            &[
+                (0, 0xc000_0000),
+                (1, FLOAT_ONE),
+                (2, 0x3380_0000),
+                (3, 0xffe0_2000),
+            ],
+        ),
+        // 1, 0, 0 and 1 in bytes.
+        (
+            STORE_D16_XYZW,
+            56,
+            0,
+            [0x0000_3c00, 0x3c00_0000, 7, 7],
+            &[(0, 0xff00_00ff)],
+        ),
+        (
+            STORE_D16_XY,
+            FORMAT_16_16_SNORM,
+            8,
+            [0x3c00_bc00, 7, 7, 7],
+            &[(2, 0x7fff_8001)],
+        ),
+        // Integers: zero- and sign-extended.
+        (
+            STORE_D16_XY,
+            FORMAT_32_32_UINT,
+            0,
+            [0x0001_ffff, 7, 7, 7],
+            &[(0, 0xffff), (1, 1)],
+        ),
+        (
+            STORE_D16_XY,
+            63,
+            0,
+            [0x0001_ffff, 7, 7, 7],
+            &[(0, u32::MAX), (1, 1)],
+        ),
+        (
+            STORE_D16_XYZ,
+            72,
+            4,
+            [0x0002_0001, 0xdead_0003, 7, 7],
+            &[(1, 1), (2, 2), (3, 3)],
+        ),
+        // The instruction's own format, whatever the descriptor's.
+        (
+            TSTORE_D16_X,
+            FORMAT_8_USCALED,
+            0,
+            [0x5678_bc00, 7, 7, 7],
+            &[(0, FLOAT_MINUS_ONE)],
+        ),
+        (
+            TSTORE_D16_XY,
+            FORMAT_8_USCALED,
+            0,
+            [0x3c00_c000, 7, 7, 7],
+            &[(0, 0x3c00_c000)],
+        ),
+        (
+            TSTORE_D16_XYZ,
+            FORMAT_8_USCALED,
+            0,
+            [0x0002_0001, 0xdead_0003, 7, 7],
+            &[(0, 1), (1, 2), (2, 3)],
+        ),
+        (
+            TSTORE_D16_XYZW,
+            FORMAT_8_USCALED,
+            0,
+            [0x8000_ffff, 0x7fff_0001, 7, 7],
+            &[(0, 0x8000_ffff), (1, 0x7fff_0001)],
+        ),
+    ];
+    for (line, format, at, data, written) in cases {
+        let what = format!("{} format {format}", line.0);
+        let mut wave = typed_store_wave(format, at, data);
+        let registers = (snapshot(&wave), low_vgprs(&wave));
+        run(&mut wave, &[line, ENDPGM]).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let want = memory_with(written.iter().copied());
+        assert_eq!(wave.memory.dwords, want, "{what}");
+        assert!((snapshot(&wave), low_vgprs(&wave)) == registers, "{what}");
+        assert_eq!(Wave64::refusal(&decoded(line)), Some(READ_ONLY), "{what}");
+        assert_eq!(Wave64::writable_refusal(&decoded(line)), None, "{what}");
+    }
+}
+
+#[test]
+fn a_d16_store_its_format_does_not_hold_or_has_no_channels_for_writes_nothing() {
+    let cases: [(&str, Line, u32, u32, Refusal); 6] = [
+        ("8_UNORM 0.5", STORE_D16_X, 1, 0x3800, STORE_VALUE),
+        ("8_UINT 256", STORE_D16_X, 5, 256, STORE_VALUE),
+        ("8_SINT 128", STORE_D16_X, 6, 128, STORE_VALUE),
+        ("16_FLOAT NaN", STORE_D16_X, 13, 0x7e00, STORE_VALUE),
+        ("x of two", STORE_D16_X, 29, 0, STORE_CHANNELS),
+        ("xyz of four", STORE_D16_XYZ, 71, 0, STORE_CHANNELS),
+    ];
+    for (what, line, format, data, want) in cases {
+        let mut wave = typed_store_wave(format, 0, [data, 0, 0, 0]);
+        let before = (snapshot(&wave), low_vgprs(&wave));
+        assert_eq!(refusal(run(&mut wave, &[line, ENDPGM])), want, "{what}");
+        assert_eq!(wave.memory.dwords, memory_with([]), "{what}: wrote");
+        assert!((snapshot(&wave), low_vgprs(&wave)) == before, "{what}");
+    }
 }
 
 #[test]

@@ -224,6 +224,63 @@ pub const GROUP_PAIRS: &[u32] = &[
     0xbf81_0000,
 ];
 
+/// A group-shared program of the LDS atomics (§12.4 step 103): each thread
+/// writes a dword of its own, waits, then runs each atomic with a return,
+/// and four without, on one of 16 dwords at four offsets, where lanes of
+/// each wave meet; waits; and reads the dwords back. Its last atomic, at
+/// no multiple of 4, stops every wave (`anaconda_wave::lds::UNALIGNED`).
+pub const GROUP_ATOMICS: &[u32] = &[
+    0x3402_0082, // v_lshlrev_b32_e32 v1, 2, v0
+    0xd569_0003, // v_mul_lo_u32 v3, v0, 0x9e3779b9
+    0x0001_ff00,
+    0x9e37_79b9,
+    0x3a08_06c1, // v_xor_b32_e32 v4, -1, v3
+    0xd834_0000, // ds_write_b32 v1, v4
+    0x0000_0401,
+    0xbf8a_0000, // s_barrier
+    0x360a_02bc, // v_and_b32_e32 v5, 60, v1
+    0xd880_0000, // ds_add_rtn_u32 v10, v5, v3
+    0x0a00_0305,
+    0xd884_0000, // ds_sub_rtn_u32 v11, v5, v4
+    0x0b00_0405,
+    0xd894_0000, // ds_min_rtn_i32 v12, v5, v3
+    0x0c00_0305,
+    0xd898_0000, // ds_max_rtn_i32 v13, v5, v3
+    0x0d00_0305,
+    0xd89c_0000, // ds_min_rtn_u32 v14, v5, v3
+    0x0e00_0305,
+    0xd8a0_0000, // ds_max_rtn_u32 v15, v5, v3
+    0x0f00_0305,
+    0xd8a4_0000, // ds_and_rtn_b32 v16, v5, v4
+    0x1000_0405,
+    0xd8a8_0000, // ds_or_rtn_b32 v17, v5, v3
+    0x1100_0305,
+    0xd8ac_0000, // ds_xor_rtn_b32 v18, v5, v3
+    0x1200_0305,
+    0xd8b4_0000, // ds_wrxchg_rtn_b32 v19, v5, v3
+    0x1300_0305,
+    0xd8c0_0000, // ds_cmpst_rtn_b32 v20, v5, v3, v4
+    0x1404_0305,
+    0xd840_0040, // ds_cmpst_b32 v5, v4, v3 offset:64
+    0x0003_0405,
+    0xd800_0040, // ds_add_u32 v5, v3 offset:64
+    0x0000_0305,
+    0xd818_0080, // ds_max_i32 v5, v3 offset:128
+    0x0000_0305,
+    0xd81c_00c0, // ds_min_u32 v5, v3 offset:192
+    0x0000_0305,
+    0xd884_0000, // ds_sub_rtn_u32 v25, v5, v3
+    0x1900_0305,
+    0xbf8a_0000, // s_barrier
+    0xd8dc_2010, // ds_read2_b32 v[21:22], v5 offset0:16 offset1:32
+    0x1500_0005,
+    0xd8d8_00c0, // ds_read_b32 v23, v5 offset:192
+    0x1700_0005,
+    0xd880_0041, // ds_add_rtn_u32 v24, v5, v3 offset:65
+    0x1800_0305,
+    0xbf81_0000, // s_endpgm
+];
+
 /// The step limit [`GROUP_WAITS`] is also run with: wave 0 meets it as it
 /// goes on from the barrier, after wave 1 has stopped.
 pub const GROUP_WAITS_STEP_LIMIT: u32 = 5;
