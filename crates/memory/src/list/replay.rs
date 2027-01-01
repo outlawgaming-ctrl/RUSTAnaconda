@@ -329,10 +329,8 @@ pub enum Unresolved {
     /// region a draw is all that is bound (`list::resolve::region_refusal`,
     /// design vertex-fetch.md F7).
     FetchRegion,
-    /// The pixel entry samples an image, and the T# its table holds is
-    /// not read, names no target the host made, or is not the T# the host
-    /// wrote for it (`list::resolve::image_address`,
-    /// `list::shader_view::sampled`; logged once a description with why).
+    /// The host has no room left for the views of the images its program
+    /// names.
     Image,
     /// A direct mesh dispatch under a described mesh pipeline that the
     /// host does not make (docs/shader-draw-form.md §12.4): its pipeline's
@@ -717,6 +715,10 @@ pub struct Executed {
     /// an LDS of the assumed size (`MadeDispatch::lds_assumed`,
     /// `Hatch::LdsSizeAssumed`, docs/shader-draw-form.md §12.4 step 35).
     pub dispatches_lds_assumed: u64,
+    /// Made dispatches that read an image nothing on the host had written
+    /// (`MadeDispatch::placeholder`, `Hatch::PlaceholderTexture`,
+    /// docs/shader-draw-form.md §12.4 step 87).
+    pub dispatches_placeholder: u64,
     /// Indirect draws and dispatches whose count read 0 in x, y or z, from
     /// a buffer the CPU writes or one read fresh: D3D12 runs nothing for
     /// them, so they are neither made nor refused.
@@ -961,6 +963,7 @@ impl Executed {
         self.dispatches_depth_assumed = 0;
         self.dispatches_past_bound_zero = 0;
         self.dispatches_lds_assumed = 0;
+        self.dispatches_placeholder = 0;
         self.stops_reached = 0;
         self.step_limits_hit = 0;
         self.slots_in_no_commit = 0;
@@ -1285,7 +1288,8 @@ pub struct Made {
     pub mesh_indirect_assumed: bool,
 }
 
-/// A dispatch the host made, by what its program's entry assumes.
+/// A dispatch the host made, by what its program's entry assumes and what
+/// it was given.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MadeDispatch {
     /// Whether the entry gathers from an assumed image, the depth pyramid
@@ -1299,6 +1303,9 @@ pub struct MadeDispatch {
     /// Whether it runs LDS instructions on an LDS of the assumed size
     /// (`Hatch::LdsSizeAssumed`, step 35).
     pub lds_assumed: bool,
+    /// Whether it read an image nothing on the host had written
+    /// (`Hatch::PlaceholderTexture`, step 87).
+    pub placeholder: bool,
 }
 
 /// Where a dispatch's group counts come from.
@@ -2203,6 +2210,7 @@ fn dispatch(
             executed.dispatches_depth_assumed += u64::from(made.depth_assumed);
             executed.dispatches_past_bound_zero += u64::from(made.past_bound_zero);
             executed.dispatches_lds_assumed += u64::from(made.lds_assumed);
+            executed.dispatches_placeholder += u64::from(made.placeholder);
             // A stopped wave writes part of what its program may: the
             // refused dispatch's rule (§12.4 step 29).
             let writes = writes_named((recording, index), bound, false);
@@ -6415,13 +6423,15 @@ mod tests {
                 executed.dispatches_depth_assumed,
                 executed.dispatches_past_bound_zero,
                 executed.dispatches_lds_assumed,
+                executed.dispatches_placeholder,
             ]
         };
-        for n in 0..3 {
+        for n in 0..4 {
             let made_dispatch = MadeDispatch {
                 depth_assumed: n == 0,
                 past_bound_zero: n == 1,
                 lds_assumed: n == 2,
+                placeholder: n == 3,
             };
             let mut host = Fake {
                 made_dispatch,
@@ -6429,10 +6439,10 @@ mod tests {
             };
             let executed = replay(&[&r, &r], &mut host);
             assert_eq!(executed.dispatches_made, 2);
-            let mut once_each = [0; 3];
+            let mut once_each = [0; 4];
             once_each[n] = 2;
             assert_eq!(counted(executed), once_each, "{made_dispatch:?}");
-            assert_eq!(counted(executed.host_failed()), [0; 3]);
+            assert_eq!(counted(executed.host_failed()), [0; 4]);
             // A host that makes none refuses it: nothing ran.
             let mut host = Fake {
                 made_dispatch,
@@ -6440,7 +6450,7 @@ mod tests {
             };
             let refused = replay(&[&r], &mut host);
             assert_eq!(refused.dispatches_refused.of(Unresolved::Compute), 1);
-            assert_eq!(counted(refused), [0; 3]);
+            assert_eq!(counted(refused), [0; 4]);
         }
     }
 

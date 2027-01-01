@@ -1,118 +1,131 @@
 //! Image accesses (docs/shader-draw-form.md §11.10): each loads its T#
-//! from the worlds' memory and runs over the image the world is given,
-//! a texture on the GPU. Encodings by llvm-mc (gfx1030, wave64).
+//! and its S# from the worlds' memory and runs over the images the world
+//! is given, textures on the GPU. Encodings by llvm-mc (gfx1030, wave64).
 
 use super::{check, interpreted, memory, ALONE, ENDPGM, STEP_LIMIT};
 use anaconda_shader::{lower_compute, lower_lane, memory_image, Lowered, Region};
 use anaconda_wave::fetch::unorm8;
 use anaconda_wave::image::{
     Image, Texture, CHANNELS, FORMAT_8_8_8_8_UNORM, IMG_2D, SEL_0, SEL_1, SEL_X,
-    TEX_CLAMP_LAST_TEXEL, TEX_WRAP, XY_FILTER_ANISO_BILINEAR,
+    TEX_CLAMP_LAST_TEXEL, TEX_WRAP, XY_FILTER_ANISO_BILINEAR, XY_FILTER_BILINEAR, XY_FILTER_POINT,
 };
-use anaconda_wave::{Error, Refusal, Wave64, LANES};
-use std::sync::Arc;
+use anaconda_wave::{Error, Wave64, LANES};
 
 /// The image's size in texels: no side is the other's, nor a power of two
 /// both ways.
 const WIDTH: u32 = 5;
 const HEIGHT: u32 = 3;
 
-/// `SQ_TEX_XY_FILTER_BILINEAR`, in the magnified and minified fields of an
-/// S#'s word 2.
-const BILINEAR: u32 = 1 << 20 | 1 << 22;
-const ANISO_BILINEAR: u32 = XY_FILTER_ANISO_BILINEAR << 20 | XY_FILTER_ANISO_BILINEAR << 22;
-/// An S#'s word 0 for clamps `x` and `y`.
-const fn clamps(x: u32, y: u32) -> u32 {
-    x | y << 3
+/// An S# of clamps `x` and `y`, filters `mag` and `min`, and the bits
+/// `more` of its first dword.
+const fn sampler([x, y]: [u32; 2], [mag, min]: [u32; 2], more: u32) -> [u32; 4] {
+    [x | y << 3 | more, 0, mag << 20 | min << 22, 0]
 }
+
+const CLAMPED: [u32; 2] = [TEX_CLAMP_LAST_TEXEL; 2];
+const WRAPPED: [u32; 2] = [TEX_WRAP; 2];
+const BILINEAR: [u32; 2] = [XY_FILTER_BILINEAR; 2];
 /// `MAX_ANISO_RATIO` 4, 16 taps at most.
 const ANISO_16: u32 = 4 << 9;
 
-/// An access and the S# words 0 and 2 it is given.
+/// The S#s each access with one is given, by name.
+pub const SAMPLERS: [(&str, [u32; 4]); 9] = [
+    (
+        "wrapped across",
+        sampler([TEX_WRAP, TEX_CLAMP_LAST_TEXEL], BILINEAR, 0),
+    ),
+    ("clamped", sampler(CLAMPED, BILINEAR, 0)),
+    (
+        "wrapped, anisotropic",
+        sampler(WRAPPED, [XY_FILTER_ANISO_BILINEAR; 2], ANISO_16),
+    ),
+    (
+        "point, wrapped down",
+        sampler([TEX_CLAMP_LAST_TEXEL, TEX_WRAP], [XY_FILTER_POINT; 2], 0),
+    ),
+    (
+        "point, wrapped across",
+        sampler([TEX_WRAP, TEX_CLAMP_LAST_TEXEL], [XY_FILTER_POINT; 2], 0),
+    ),
+    (
+        "clamped, one filter of each kind",
+        sampler(CLAMPED, [XY_FILTER_BILINEAR, XY_FILTER_POINT], 0),
+    ),
+    (
+        "a filter not run",
+        // `SQ_TEX_XY_FILTER_ANISO_POINT`.
+        sampler(CLAMPED, [XY_FILTER_BILINEAR, 2], 0),
+    ),
+    ("a clamp not run", sampler([TEX_WRAP, 1], BILINEAR, 0)),
+    // `TRUNC_COORD`.
+    ("a field not run", sampler(CLAMPED, BILINEAR, 1 << 27)),
+];
+
+/// An access by name.
 pub struct Access {
     pub name: &'static str,
     words: &'static [u32],
-    sampler: [u32; 2],
 }
 
 /// The accesses, in the plain form and with each address in a VGPR of its
 /// own ([v0, v2]). Each reads its T# in s[8:15] and, if any, its S# in
 /// s[16:19].
-pub const ACCESSES: [Access; 11] = [
+pub const ACCESSES: [Access; 9] = [
     Access {
         name: "image_load v[4:7], v[0:1] dmask:0xf unorm",
         words: &[0xf000_1f08, 0x0002_0400],
-        sampler: [0, 0],
     },
     Access {
         name: "image_load v[4:5], [v0, v2] dmask:0x5 unorm",
         words: &[0xf000_150a, 0x0002_0400, 0x0000_0002],
-        sampler: [0, 0],
     },
     Access {
         name: "image_store v[4:7], v[0:1] dmask:0xf unorm",
         words: &[0xf020_1f08, 0x0002_0400],
-        sampler: [0, 0],
     },
     Access {
         name: "image_store v[4:5], [v0, v2] dmask:0x9 unorm",
         words: &[0xf020_190a, 0x0002_0400, 0x0000_0002],
-        sampler: [0, 0],
     },
     Access {
         name: "image_sample v[4:7], [v0, v2] dmask:0xf",
         words: &[0xf080_0f0a, 0x0082_0400, 0x0000_0002],
-        sampler: [clamps(TEX_WRAP, TEX_CLAMP_LAST_TEXEL), BILINEAR],
     },
     Access {
-        name: "image_sample_lz v[4:7], v[0:1] dmask:0xf, clamped",
-        words: &[0xf09c_0f08, 0x0082_0400],
-        sampler: [clamps(TEX_CLAMP_LAST_TEXEL, TEX_CLAMP_LAST_TEXEL), BILINEAR],
-    },
-    Access {
-        name: "image_sample_lz v[4:5], [v0, v2] dmask:0x6, wrapped, anisotropic",
+        name: "image_sample_lz v[4:5], [v0, v2] dmask:0x6",
         words: &[0xf09c_060a, 0x0082_0400, 0x0000_0002],
-        sampler: [clamps(TEX_WRAP, TEX_WRAP) | ANISO_16, ANISO_BILINEAR],
     },
     Access {
-        name: "image_gather4_lz v[4:7], v[0:1] dmask:0x1, clamped",
+        name: "image_gather4_lz v[4:7], v[0:1] dmask:0x1",
         words: &[0xf11c_0108, 0x0082_0400],
-        sampler: [clamps(TEX_CLAMP_LAST_TEXEL, TEX_CLAMP_LAST_TEXEL), BILINEAR],
     },
     Access {
-        name: "image_gather4_lz v[4:7], [v0, v2] dmask:0x4, wrapped down, one filter of each kind",
+        name: "image_gather4_lz v[4:7], [v0, v2] dmask:0x4",
         words: &[0xf11c_040a, 0x0082_0400, 0x0000_0002],
-        sampler: [
-            clamps(TEX_CLAMP_LAST_TEXEL, TEX_WRAP) | ANISO_16,
-            XY_FILTER_ANISO_BILINEAR << 20,
-        ],
-    },
-    Access {
-        name: "image_sample_lz v[4:7], v[0:1] dmask:0xf, a clamp not run",
-        words: &[0xf09c_0f08, 0x0082_0400],
-        sampler: [clamps(1, TEX_WRAP), BILINEAR],
     },
     Access {
         name: "image_load v[4:7], v[0:1] dmask:0xf without unorm",
         words: &[0xf000_0f08, 0x0002_0400],
-        sampler: [0, 0],
     },
 ];
 
 impl Access {
-    /// Whether its S# wraps the first coordinate.
-    pub fn wraps_across(&self) -> bool {
-        self.sampler[0] & 7 == TEX_WRAP
+    /// Whether it reads an S#.
+    pub fn samples(&self) -> bool {
+        self.name.contains("sample") || self.name.contains("gather")
+    }
+
+    /// The S#s it is run through; one it does not read for one with none.
+    pub fn samplers(&self) -> &'static [(&'static str, [u32; 4])] {
+        &SAMPLERS[..if self.samples() { SAMPLERS.len() } else { 1 }]
     }
 
     /// The access as a compute program: `s_load_dwordx8 s[8:15], s[0:1],
-    /// 0x0` (the T#), the S# into s[16:19], `s_waitcnt lgkmcnt(0)`, the
-    /// access, `s_endpgm`.
+    /// 0x0` (the T#), `s_load_dwordx4 s[16:19], s[0:1], 0x20` (the S#),
+    /// `s_waitcnt lgkmcnt(0)`, the access, `s_endpgm`.
     pub fn program(&self) -> Vec<u32> {
         let mut program = vec![0xf40c_0200, 0xfa00_0000];
-        program.extend([0xbe90_03ff, self.sampler[0], 0xbe91_0380]);
-        program.extend([0xbe92_03ff, self.sampler[1], 0xbe93_0380]);
-        program.push(0xbf8c_c07f);
+        program.extend([0xf408_0400, 0xfa00_0020, 0xbf8c_c07f]);
         program.extend(self.words);
         program.push(ENDPGM);
         program
@@ -170,18 +183,20 @@ const DATA: [f32; 16] = [
     1.0 / 3.0,
 ];
 
-/// A wave of `exec` with writable memory holding the T# at its start, that
-/// address in s[0:1], the image, `at(l)` in lane `l`'s v0 and v1, v1's in
-/// v2 too but for a shift to another place, and [`DATA`] in v4 to v7.
+/// A wave of `exec` with writable memory holding the T# and then an S# at
+/// its start, that address in s[0:1], the image, `at(l)` in lane `l`'s v0
+/// and v1, v1's in v2 too but for a shift to another place, and [`DATA`] in
+/// v4 to v7.
 fn world(exec: u64, at: impl Fn(usize) -> [u32; 2]) -> Wave64 {
     let mut wave = Wave64::new();
     wave.writable = true;
     wave.exec = exec;
     wave.memory = memory();
     wave.memory.dwords[..8].copy_from_slice(&t_sharp());
+    wave.memory.dwords[8..12].copy_from_slice(&SAMPLERS[0].1);
     wave.sgprs[0] = wave.memory.base as u32;
     wave.sgprs[1] = (wave.memory.base >> 32) as u32;
-    wave.image = Some(image());
+    wave.images = vec![image()];
     for lane in 0..LANES {
         let [x, y] = at(lane);
         wave.set_vgpr(0, lane, x);
@@ -214,8 +229,8 @@ fn between(lane: usize) -> [u32; 2] {
     [u, v].map(f32::to_bits)
 }
 
-/// The waves each access is run on, by name.
-pub fn worlds() -> Vec<(&'static str, Wave64)> {
+/// The waves each access is run on, by name, its S# `sampler`.
+pub fn worlds(sampler: [u32; 4]) -> Vec<(&'static str, Wave64)> {
     const SOME: u64 = 0x8001_0000_0420_0021;
     let nan_last = |lane: usize| match lane {
         63 => [0.5f32.to_bits(), f32::NAN.to_bits()],
@@ -226,10 +241,10 @@ pub fn worlds() -> Vec<(&'static str, Wave64)> {
         _ => between(lane),
     };
     let mut none = world(!0, between);
-    none.image = None;
+    none.images.clear();
     let mut other = world(!0, texels);
     other.memory.dwords[7] ^= 1;
-    vec![
+    let mut worlds = vec![
         ("texels", world(!0, texels)),
         ("some lanes' texels", world(SOME, texels)),
         ("one texel", world(!0, |_| [3, 2])),
@@ -240,30 +255,116 @@ pub fn worlds() -> Vec<(&'static str, Wave64)> {
         ("one past the snap", world(!0, huge)),
         ("no image", none),
         ("another image's T#", other),
-    ]
+    ];
+    for (_, wave) in &mut worlds {
+        wave.memory.dwords[8..12].copy_from_slice(&sampler);
+    }
+    worlds
 }
 
-/// How the interpreter ends each access on each world.
-pub fn outcomes() -> Vec<(&'static str, &'static str, Result<(), Refusal>)> {
-    let mut outcomes = Vec::new();
-    for access in &ACCESSES {
-        for (name, mut wave) in worlds() {
-            let ended = match interpreted(&mut wave, &access.program(), None) {
-                Ok(_) => Ok(()),
-                Err(Error::Refused { refusal, .. }) => Err(refusal),
-                Err(other) => panic!("{other}"),
+/// A compute program of several images: it loads from that of the T# at
+/// 0x0, samples and gathers from that at 0x20, stores to that at 0x40, then
+/// what it loaded to that at 0x60; its S# is at 0x80.
+#[rustfmt::skip]
+pub const SEVERAL: &[u32] = &[
+    0xf40c_0200, 0xfa00_0000, // s_load_dwordx8 s[8:15], s[0:1], 0x0
+    0xf40c_0500, 0xfa00_0020, // s_load_dwordx8 s[20:27], s[0:1], 0x20
+    0xf40c_0700, 0xfa00_0040, // s_load_dwordx8 s[28:35], s[0:1], 0x40
+    0xf40c_0900, 0xfa00_0060, // s_load_dwordx8 s[36:43], s[0:1], 0x60
+    0xf408_0400, 0xfa00_0080, // s_load_dwordx4 s[16:19], s[0:1], 0x80
+    0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+    0xf000_1f08, 0x0002_0800, // image_load v[8:11], v[0:1], s[8:15] dmask:0xf unorm
+    0xf09c_0f08, 0x0085_0c14, // image_sample_lz v[12:15], v[20:21], s[20:27], s[16:19] dmask:0xf
+    0xf11c_0208, 0x0085_1014, // image_gather4_lz v[16:19], v[20:21], s[20:27], s[16:19] dmask:0x2
+    0xf020_1f08, 0x0007_0400, // image_store v[4:7], v[0:1], s[28:35] dmask:0xf unorm
+    0xf020_1f08, 0x0009_0800, // image_store v[8:11], v[0:1], s[36:43] dmask:0xf unorm
+    ENDPGM,
+];
+
+/// The waves [`SEVERAL`] is run on, by name: each of its images of another
+/// size, all given, or one not.
+pub fn several_worlds() -> Vec<(&'static str, Wave64)> {
+    let mut all = world(!0, texels);
+    all.images = (0..4)
+        .map(|n| {
+            let (width, height) = (WIDTH + n, HEIGHT + 2 * n);
+            let t = Texture {
+                base: 0x40_0000_0000 + (u64::from(n) << 16),
+                width,
+                height,
+                ..Texture::of(t_sharp())
             };
-            outcomes.push((access.name, name, ended));
+            let texel = |at| std::array::from_fn(|c| unorm8((at + 40 * n + 5 * c as u32) as u8));
+            Image {
+                t: t.words(),
+                width,
+                height,
+                texels: (0..width * height).map(texel).collect(),
+            }
+        })
+        .collect();
+    for (words, image) in all.memory.dwords.chunks_mut(8).zip(&all.images) {
+        words.copy_from_slice(&image.t);
+    }
+    all.memory.dwords[32..36].copy_from_slice(&SAMPLERS[1].1);
+    for lane in 0..LANES {
+        let [u, v] = between(lane);
+        all.set_vgpr(20, lane, u);
+        all.set_vgpr(21, lane, v);
+    }
+    let names = ["no loaded", "no sampled", "no stored", "no image copied to"];
+    let lacking = names.into_iter().enumerate().map(|(n, name)| {
+        let mut wave = all.clone();
+        wave.images.remove(n);
+        (name, wave)
+    });
+    let mut worlds = vec![("all given", all.clone())];
+    worlds.extend(lacking);
+    worlds
+}
+
+/// Of each image `lowered`'s accesses name, in order, the one `wave` is
+/// given for the T# at its place in the wave's memory; with none, the one
+/// in its turn, whose words the access then finds to be others.
+pub fn named<'a>(lowered: &Lowered, wave: &'a Wave64) -> Vec<Option<&'a Image>> {
+    let places = lowered.images().iter().enumerate();
+    let image = places.map(|(n, image)| {
+        let site = image.site;
+        let sgpr = usize::from(site.sgpr);
+        let high = if site.paired { wave.sgprs[sgpr + 1] } else { 0 };
+        let table = u64::from(wave.sgprs[sgpr]) | u64::from(high) << 32;
+        let at = (table + u64::from(site.offset) - wave.memory.base) as usize / 4;
+        let words = &wave.memory.dwords[at..at + 8];
+        let given = wave.images.iter().find(|image| image.t == words);
+        given.or(wave.images.get(n))
+    });
+    image.collect()
+}
+
+/// How the interpreter ends each access through each S# on each world: the
+/// access, the S#, the world and the end.
+pub fn outcomes() -> Vec<[&'static str; 3]> {
+    let mut refused = Vec::new();
+    for access in &ACCESSES {
+        for (sampler, words) in access.samplers() {
+            for (name, mut wave) in worlds(*words) {
+                match interpreted(&mut wave, &access.program(), None) {
+                    Ok(_) => {}
+                    Err(Error::Refused { .. }) => refused.push([access.name, sampler, name]),
+                    Err(other) => panic!("{other}"),
+                }
+            }
         }
     }
-    outcomes
+    refused
 }
 
-/// Checks each access on each world, and on some of its lanes each alone in
-/// a wave with no writable memory, as a pixel's or vertex's is: `run` runs
-/// the lowered shader on the states of some waves with the memory, the
-/// launch block and the image given, and gives the states and the image's
-/// texels back.
+/// Checks each access through each S# on each world, and [`SEVERAL`] on
+/// its own, and on some of its lanes each alone in a wave with no writable
+/// memory, as a pixel's or vertex's is: `run` runs the lowered shader on the
+/// states of some waves with the memory, the launch block and the images of
+/// [`named`], and gives the states back and the texels of each image stored
+/// to.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn check_images(
     mut run: impl FnMut(
@@ -272,46 +373,57 @@ pub fn check_images(
         &[u32],
         &[u32],
         usize,
-        &Image,
-    ) -> (Vec<u32>, Vec<[u32; CHANNELS]>),
+        &[Option<&Image>],
+    ) -> (Vec<u32>, Vec<Vec<[u32; CHANNELS]>>),
 ) {
+    let mut runs: Vec<(Vec<u32>, String, Wave64)> = Vec::new();
     for access in &ACCESSES {
-        let program = access.program();
-        let whole = lower_compute(&program, STEP_LIMIT);
-        let lane_form = lower_lane(&program, STEP_LIMIT);
-        for (name, world) in worlds() {
-            let bound = world.image.clone().unwrap_or_else(image);
-            let mut compare = |lowered: &Lowered, waves: &[Wave64]| {
-                let mut left = Arc::clone(&bound.texels);
-                let mut given =
-                    |lowered: &Lowered, before: &[u32], memory: &[u32], launch: &[u32], waves| {
-                        let (states, texels) = run(lowered, before, memory, launch, waves, &bound);
-                        left = texels.into();
-                        states
-                    };
-                check(
-                    lowered,
-                    &program,
-                    waves,
-                    &memory_image(&world.memory),
-                    Region::of(&world.memory),
-                    None,
-                    &mut given,
-                );
-                left
-            };
-            let left = compare(&whole, std::slice::from_ref(&world));
-            let mut expected = world.clone();
-            let _ = interpreted(&mut expected, &program, None);
-            let want = expected
-                .image
-                .map_or_else(|| image().texels, |image| image.texels);
-            assert_eq!(left, want, "{}, {name}: the image", access.name);
-
-            let mut lanes = ALONE.map(|lane| world.alone(lane));
-            lanes.iter_mut().for_each(|wave| wave.writable = false);
-            compare(&lane_form, &lanes);
+        for (sampler, words) in access.samplers() {
+            let named = |name| format!("{}, {sampler}, {name}", access.name);
+            let worlds = worlds(*words).into_iter();
+            runs.extend(worlds.map(|(name, world)| (access.program(), named(name), world)));
         }
+    }
+    let several = several_worlds().into_iter();
+    runs.extend(several.map(|(name, world)| (SEVERAL.to_vec(), name.to_string(), world)));
+    for (program, name, world) in runs {
+        let mut compare = |lowered: &Lowered, waves: &[Wave64]| {
+            let images = named(lowered, &world);
+            let mut left = Vec::new();
+            let mut given =
+                |lowered: &Lowered, before: &[u32], memory: &[u32], launch: &[u32], waves| {
+                    let (states, texels) = run(lowered, before, memory, launch, waves, &images);
+                    left = texels;
+                    states
+                };
+            check(
+                lowered,
+                &program,
+                waves,
+                &memory_image(&world.memory),
+                Region::of(&world.memory),
+                None,
+                &mut given,
+            );
+            left
+        };
+        let whole = lower_compute(&program, STEP_LIMIT);
+        let left = compare(&whole, std::slice::from_ref(&world));
+        let mut expected = world.clone();
+        let _ = interpreted(&mut expected, &program, None);
+        let stored = whole.images().iter().zip(named(&whole, &world));
+        let stored = stored.filter_map(|(image, given)| given.filter(|_| image.stored));
+        let want: Vec<&[[u32; CHANNELS]]> = stored
+            .map(|given| {
+                let image = expected.images.iter().find(|image| image.t == given.t);
+                &image.expect("as given").texels[..]
+            })
+            .collect();
+        assert_eq!(left, want, "{name}: the images");
+
+        let mut lanes = ALONE.map(|lane| world.alone(lane));
+        lanes.iter_mut().for_each(|wave| wave.writable = false);
+        compare(&lower_lane(&program, STEP_LIMIT), &lanes);
     }
 }
 
@@ -341,7 +453,7 @@ fn square(t: Texture, texels: Vec<[u32; CHANNELS]>) -> (Image, Vec<Wave64>) {
             [n % SIDE, n / SIDE]
         });
         wave.memory.dwords[..8].copy_from_slice(&t);
-        wave.image = Some(image.clone());
+        wave.images = vec![image.clone()];
         wave
     });
     let waves = waves.collect();

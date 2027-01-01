@@ -41,14 +41,14 @@
 
 use crate::input::{self, Fetch, InputRecord, InputRefusal, SignatureElement};
 use crate::{
-    ColourTarget, DrawError, Launch, Linkage, Lowered, PixelLaunch, Setup, Stop, PARAMETERS_OUT,
+    ColourTarget, DrawError, ImageUse, Launch, Linkage, Lowered, PixelLaunch, Setup, Stop,
+    PARAMETERS_OUT,
 };
 use anaconda_pipeline::dxbc::{self, PartError, DXBC_TAG};
 use anaconda_pipeline::launch::{self as sgprs, LaunchRefusal, SourceKind, StageMap};
 use anaconda_pipeline::InputElement;
 use anaconda_rdna::layout::{vop3, vop3_sources, LITERAL};
 use anaconda_wave::export::ColourFormat;
-use anaconda_wave::image::ImageSite;
 use std::fmt::{self, Write};
 use std::ops::Range;
 
@@ -862,10 +862,9 @@ pub struct DrawEntry {
     /// when its inputs are refused ([`Evidence::vertex_inputs`]) and for a
     /// pixel entry.
     pub fetch: Option<Result<Fetch, InputRefusal>>,
-    /// Where a pixel entry loads the T# of the image it reads
-    /// ([`Lowered::image`]); none for a vertex entry, which is not made
-    /// when it has one.
-    pub image: Option<ImageSite>,
+    /// The images the entry reads ([`Lowered::images`]); a mesh shader's
+    /// compute entry reads them, not its assembly entry.
+    pub images: Vec<ImageUse>,
     /// The bound render targets a pixel entry does not draw to
     /// ([`ConsoleShader::unwritten`]): the host pipeline must mask their
     /// writes. None for a vertex entry.
@@ -1168,6 +1167,9 @@ pub struct ComputeEntry {
     /// The waves of a group: its `waves` buffer holds as many states a
     /// group (§12.4 step 35).
     pub waves_a_group: usize,
+    /// The images the program reads, then those it stores to
+    /// ([`Lowered::images`]).
+    pub images: Vec<ImageUse>,
     /// Whether the program gathers from an assumed depth pyramid
     /// ([`Lowered::depth_assumed`]): each made dispatch of it counts
     /// `Hatch::DepthPyramidAssumed`.
@@ -1255,6 +1257,7 @@ pub fn compute_entry(container: &[u8], limits: StepLimits) -> Result<ComputeEntr
         table_slots,
         wave_dwords: lowered.layout.wave_dwords(),
         waves_a_group: threads.div_ceil(GROUP_THREADS),
+        images: lowered.images().to_vec(),
         depth_assumed: lowered.depth_assumed(),
         past_bound_zero: lowered.past_bound_zero(),
         lds_assumed: lowered.lds_assumed(),
@@ -1269,8 +1272,7 @@ pub fn compute_entry(container: &[u8], limits: StepLimits) -> Result<ComputeEntr
 /// Why [`compute_entry`] would refuse `container` before it lowers it, in
 /// the same order, or none when there is an entry to lower: what a
 /// pipeline's creation tells of its program without the lowering
-/// (docs/shader-draw-form.md §12.4 step 76). The lowering can still refuse
-/// a program that reads or writes an image.
+/// (docs/shader-draw-form.md §12.4 step 76).
 pub fn compute_refusal(container: &[u8]) -> Option<ComputeNotMade> {
     ComputeRead::of(container).err()
 }
@@ -1763,7 +1765,7 @@ fn entry(
         user_sgprs,
         setup: None,
         fetch: None,
-        image: lowered.image(),
+        images: lowered.images().to_vec(),
         unwritten: Vec::new(),
         mesh: None,
     })

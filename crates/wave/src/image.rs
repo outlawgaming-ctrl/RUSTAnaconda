@@ -12,9 +12,10 @@
 //! and height hold the size less one and its base address the address
 //! shifted right by 8, as Mesa's RADV writes them.
 //!
-//! The wave does not read texels from memory: it is given the one image
+//! The wave does not read texels from memory: it is given each image
 //! level the host binds ([`Image`]), its texels already as single floats,
-//! for exactly the T# words it was bound for. So no tiling or texel
+//! for exactly the T# words it was bound for, and an access finds its own
+//! by those. So no tiling or texel
 //! format is modelled; a format only has to be one the table knows
 //! ([`KNOWN_FORMATS`]).
 //!
@@ -72,7 +73,7 @@
 //! a wave given writable memory ([`store::READ_ONLY`]), its lanes write in
 //! ascending order, and an instruction whose lanes meet at a texel is
 //! counted in [`Wave64::lane_order_chosen`]. Only the image the wave was
-//! given changes, not the memory it may lie in.
+//! given for the T# changes, not the memory it may lie in.
 //!
 //! Assumed gathers: `image_gather4_l` and `image_gather4_l_o` of a 2D image,
 //! channel x only (dmask 0x1), run in a wave given an assumed result
@@ -226,11 +227,13 @@ const LAST_LEVEL: Field = (3, Bits::at(16, 4));
 const SW_MODE: Field = (3, Bits::at(20, 5));
 const TYPE: Field = (3, Bits::at(28, 4));
 
-// The S# fields (`SQ_IMG_SAMP_WORD*`, gfx10.3).
+// The S# fields (`SQ_IMG_SAMP_WORD*`, gfx10.3). The lowering tests the
+// public ones too.
 /// `CLAMP_X` and `CLAMP_Y`.
-const CLAMP: [Field; 2] = [(0, Bits::at(0, 3)), (0, Bits::at(3, 3))];
-const MAX_ANISO_RATIO: Field = (0, Bits::at(9, 3));
-/// `DEPTH_COMPARE_FUNC`; the lowering tests it too.
+pub const CLAMP: [Field; 2] = [(0, Bits::at(0, 3)), (0, Bits::at(3, 3))];
+/// `MAX_ANISO_RATIO`.
+pub const MAX_ANISO_RATIO: Field = (0, Bits::at(9, 3));
+/// `DEPTH_COMPARE_FUNC`.
 pub const DEPTH_COMPARE_FUNC: Field = (0, Bits::at(12, 3));
 const FORCE_UNNORMALIZED: Field = (0, Bits::bit(15));
 const ANISO_THRESHOLD: Field = (0, Bits::at(16, 3));
@@ -239,10 +242,22 @@ const FORCE_DEGAMMA: Field = (0, Bits::bit(20));
 const ANISO_BIAS: Field = (0, Bits::at(21, 6));
 const TRUNC_COORD: Field = (0, Bits::bit(27));
 const FILTER_MODE: Field = (0, Bits::at(29, 2));
-const XY_MAG_FILTER: Field = (2, Bits::at(20, 2));
-const XY_MIN_FILTER: Field = (2, Bits::at(22, 2));
+/// `XY_MAG_FILTER`.
+pub const XY_MAG_FILTER: Field = (2, Bits::at(20, 2));
+/// `XY_MIN_FILTER`.
+pub const XY_MIN_FILTER: Field = (2, Bits::at(22, 2));
 const MIP_FILTER: Field = (2, Bits::at(26, 2));
 const BORDER_COLOR_TYPE: Field = (3, Bits::at(30, 2));
+/// The bits of an S#'s first dword no sample is run with any of set
+/// ([`Sampler::check`]).
+pub const SAMPLER_NOT_RUN: u32 = FORCE_UNNORMALIZED.1.mask()
+    | DEPTH_COMPARE_FUNC.1.mask()
+    | FILTER_MODE.1.mask()
+    | TRUNC_COORD.1.mask()
+    | MC_COORD_TRUNC.1.mask()
+    | FORCE_DEGAMMA.1.mask()
+    | ANISO_THRESHOLD.1.mask()
+    | ANISO_BIAS.1.mask();
 
 /// `SQ_RSRC_IMG_2D`.
 pub const IMG_2D: u32 = 9;
@@ -709,19 +724,20 @@ impl Kept {
 
 /// The texel index along one axis of `size` texels for coordinate
 /// `coord` (single-float bits), by addressing `clamp`; [`float::NAN`]
-/// for a NaN coordinate, or an infinite one wrapped.
+/// for a NaN coordinate, or a wrapped one of [`SNAP_LIMIT`] texels or
+/// more, which [`bilinear_taps`] refuses too.
 pub fn point(coord: u32, size: u32, clamp: u32) -> Result<u32, Refusal> {
     let size = size as f32;
-    let texel = (f32::from_bits(coord) * size).floor();
-    let index = match clamp {
-        TEX_WRAP => texel.rem_euclid(size),
-        _ => texel.clamp(0.0, size - 1.0),
-    };
-    // A NaN coordinate stays NaN through the clamp.
-    if index.is_nan() {
+    let texel = (ftz(f32::from_bits(coord)) * size).floor();
+    let wraps = clamp == TEX_WRAP;
+    if texel.is_nan() || wraps && texel.abs() >= SNAP_LIMIT {
         return Err(float::NAN);
     }
-    Ok(index as u32)
+    Ok(if wraps {
+        texel.rem_euclid(size) as u32
+    } else {
+        texel.clamp(0.0, size - 1.0) as u32
+    })
 }
 
 /// Sub-texel steps per texel a bilinear weight is snapped to: the 8 bits
@@ -871,6 +887,16 @@ pub struct ImageSite {
     pub paired: bool,
     /// The T#'s byte offset from that address.
     pub offset: u32,
+}
+
+/// One image a program's accesses name: where its T# is loaded from, and
+/// how it is bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ImageUse {
+    /// Where the T# is loaded from.
+    pub site: ImageSite,
+    /// Whether the program stores to it, never reads it.
+    pub stored: bool,
 }
 
 /// An image access the interpreter runs: what it does, and where it reads
@@ -1057,11 +1083,9 @@ impl Wave64 {
             }
         };
         let t: [u32; 8] = std::array::from_fn(|i| self.sgprs[access.texture + i]);
-        let image = self
-            .image
-            .as_ref()
-            .filter(|image| image.t == t)
-            .ok_or(NOT_GIVEN)?;
+        let given = self.images.iter().position(|image| image.t == t);
+        let given = given.ok_or(NOT_GIVEN)?;
+        let image = &self.images[given];
         let texture = Texture::of(t);
         texture.check_op(access.op)?;
         let (width, height) = (image.width, image.height);
@@ -1075,7 +1099,7 @@ impl Wave64 {
             self.check_isotropic(access.address, (width, height))?;
         }
         if access.op == ImageOp::Store {
-            return self.image_store(&access, texture.format, (width, height));
+            return self.image_store(&access, given, texture.format);
         }
         let mut written = Vec::new();
         for lane in (0..LANES).filter(|lane| self.exec >> lane & 1 == 1) {
@@ -1105,7 +1129,7 @@ impl Wave64 {
         Ok(())
     }
 
-    /// An `image_store`, `access`, to the image the wave holds, of `size`
+    /// An `image_store`, `access`, to the wave's image number `given`, its
     /// texels in `format`: every active lane's texel, its channels from the
     /// data VGPRs and 0 where the dmask names none, each as the format holds
     /// it ([`Kept::stored`]), 0 in a channel it lacks; then those inside the image are written, lane 0's
@@ -1113,10 +1137,11 @@ impl Wave64 {
     fn image_store(
         &mut self,
         access: &ImageAccess,
+        given: usize,
         format: u32,
-        (width, height): (u32, u32),
     ) -> Result<(), Refusal> {
         let held = stored_channels(format)?;
+        let (width, height) = (self.images[given].width, self.images[given].height);
         let mut writes: Vec<(Place, [u32; CHANNELS])> = Vec::new();
         for lane in (0..LANES).filter(|lane| self.exec >> lane & 1 == 1) {
             let mut texel = [0; CHANNELS];
@@ -1134,8 +1159,7 @@ impl Wave64 {
         }
         let places: BTreeSet<Place> = writes.iter().map(|(place, _)| *place).collect();
         self.lane_order_chosen += u64::from(places.len() < writes.len());
-        let image = self.image.as_mut().ok_or(NOT_GIVEN)?;
-        let texels = std::sync::Arc::make_mut(&mut image.texels);
+        let texels = std::sync::Arc::make_mut(&mut self.images[given].texels);
         for ([x, y], texel) in writes {
             texels[(y * width + x) as usize] = texel;
         }

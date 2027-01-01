@@ -53,18 +53,22 @@
 //!   without the title's ordering (F4,
 //!   [`anaconda_memory::list::resolve::vertex_line`]), and what is
 //!   assumed ([`anaconda_memory::list::resolve::fetch_assumed_line`]).
-//! - A draw whose pixel entry samples an image (`DrawFacts::image`,
-//!   docs/shader-draw-form.md §11.10) reads the T# where its wave loads
-//!   it ([`image_address`]), finds the target texture made for the
-//!   resource at the T#'s base address (`Target::address`), checks the T#
-//!   is the one the host wrote for it ([`sampled`]) and that the title's
-//!   barriers left it readable by a pixel shader, and binds one SRV of it
-//!   from a shader-visible heap; the T#'s words go into the launch block,
-//!   so the entry samples only while it still loads them. Any of that
-//!   failing drops the draw ([`Unresolved::Image`], logged once a
-//!   description with why). A mip level no made draw has drawn to, or none
-//!   since the title put the texture in unordered access, holds none of
-//!   the title's texels (`Hatch::PlaceholderTexture`).
+//! - For each image a draw's or dispatch's program names
+//!   (`DrawFacts::images`, `ComputeFacts::images`,
+//!   docs/shader-draw-form.md §11.10) the T# is read where its wave loads
+//!   it ([`image_address`]). It names the target or written texture at its
+//!   base address (`Target::address`) when it is the T# the host wrote for
+//!   that one ([`sampled`]), or else the resource of the newest texture view
+//!   the title made there ([`Resolve::texture_viewed`]), whose texture a
+//!   store makes ([`DrawResolver::image_named`]); the title's barriers must
+//!   have left it in the state the program uses it in. Its view goes in the
+//!   program's table ([`DrawResolver::image_table`]) and the T#'s words in
+//!   the launch block, so the program uses it only while it still loads
+//!   them. Any of that failing leaves the image not given, logged once a
+//!   description or program with why, and stops only the lanes that reach
+//!   it. Reading a mip level no made draw or dispatch wrote, or none since
+//!   the title put the texture in unordered access, reads none of the
+//!   title's texels (`Hatch::PlaceholderTexture`).
 //! - Each draw's launch block and `stops` buffers are pieces of two rings
 //!   mapped for the CPU: the launch ring in an upload heap, the stop ring
 //!   in a custom write-back heap the GPU writes as a UAV, zeroed on the CPU
@@ -115,8 +119,8 @@ use crate::said::{
 };
 use crate::upload_ring::UploadRing;
 use anaconda_memory::list::barrier::{
-    STATE_DEPTH_READ, STATE_DEPTH_WRITE, STATE_PIXEL_SHADER_RESOURCE, STATE_RENDER_TARGET,
-    STATE_UNORDERED_ACCESS,
+    STATE_DEPTH_READ, STATE_DEPTH_WRITE, STATE_NON_PIXEL_SHADER_RESOURCE,
+    STATE_PIXEL_SHADER_RESOURCE, STATE_RENDER_TARGET, STATE_UNORDERED_ACCESS,
 };
 use anaconda_memory::list::evidence::{
     heap_record_said, heap_records, record_bytes, BufferSummary, HeapIndex, HEAP_RECORDS_READ,
@@ -124,7 +128,7 @@ use anaconda_memory::list::evidence::{
 };
 use anaconda_memory::list::learned::{learned_regions, miss_line, LearnedCommits, LearnedCounts};
 use anaconda_memory::list::replay::{
-    passed_log_mark, Barrier, Bindings, ComputeDispatch, Draw, MeshDraw, Unresolved,
+    passed_log_mark, Barrier, Bindings, ComputeDispatch, Draw, MadeDispatch, MeshDraw, Unresolved,
 };
 use anaconda_memory::list::resolve::{
     compute_passes, compute_waves_bytes, covering, dispatch_buffers, dispatch_regions,
@@ -138,7 +142,7 @@ use anaconda_memory::list::resolve::{
     GivenRegion, HeapBuffer, HeapRecordsGiven, OpenedFor, PieceWork, ProbedImage, RegionsRefusal,
     SlotBuffer, StopsRead, WalkEnd, WantedFor, COMPUTE_GROUPS_PER_PASS, MESH_GROUPS_PER_PASS,
 };
-use anaconda_memory::list::shader_view::{image_base, sampled, HostView};
+use anaconda_memory::list::shader_view::{image_base, sampled, stored, HostView, Viewed};
 use anaconda_memory::list::table::tables_said;
 use anaconda_memory::list::target::{
     Target, TargetKind, TargetView, DSV_TEXTURE2D, DSV_TEXTURE2DARRAY, RTV_TEXTURE2D,
@@ -150,15 +154,18 @@ use anaconda_memory::sections::{run_sections, Access};
 use anaconda_memory::Descriptions;
 use anaconda_pipeline::launch::{SourceKind, SGPR_FILE};
 use anaconda_shader::{
-    compute_pass_launch, draw_launch, mesh_pass_launch, ImageSite, Region, COMPUTE_REGIONS,
-    COMPUTE_REGIONS_FIRST, MISS_DWORDS,
+    compute_pass_launch, draw_launch, give_images, mesh_pass_launch, ImageUse, Region,
+    COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, IMAGES_READ, IMAGES_STORED, MISS_DWORDS,
 };
 use anaconda_texture::Description;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Display;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+};
 
 // The recorded view dimensions are D3D12's numbers.
 const _: () = {
@@ -168,9 +175,10 @@ const _: () = {
 };
 
 /// Bytes of the launch ring: the launch blocks of one execute's draws.
-// Proposed, not measured: a block is under one ring piece, so this holds
-// 2048 draws an execute. Measure it in the first game run (rule 19).
-const LAUNCH_RING_BYTES: u64 = 1 << 20;
+// Proposed, not measured: a block is 40 bytes an image and 564 more, so
+// this holds 2048 draws of 37 images an execute. Measure it in the first
+// game run (rule 19).
+const LAUNCH_RING_BYTES: u64 = 4 << 20;
 /// Bytes of the stop ring: the `stops` buffers of one execute's draws.
 // As LAUNCH_RING_BYTES.
 const STOP_RING_BYTES: u64 = 1 << 20;
@@ -178,28 +186,45 @@ const STOP_RING_BYTES: u64 = 1 << 20;
 const DWORD_BYTES: u64 = 4;
 /// Dwords of a T#.
 const T_DWORDS: usize = 8;
-/// SRVs the image heap holds: one for each view of a texture sampled, kept
-/// until the title releases its resource.
-// shortcut: a fixed heap, and a sample past it is dropped (logged); run
-// 334 logged 104 2D texture views in 251 calls. Grow it if a run logs it
-// full.
-const IMAGE_VIEWS: u32 = 1024;
+/// The views the image heap holds: those of the tables of one execute's
+/// draws and dispatches.
+// Proposed, not measured: 32 a draw for 2048 draws. A draw past them is
+// refused and logged; grow it if a run logs it full.
+const IMAGE_VIEWS: usize = 1 << 16;
+/// The views a table spans at most, whatever it holds.
+const TABLE_VIEWS: usize = IMAGES_READ + IMAGES_STORED;
 
-/// What one traced target resource's host texture is made from: the
-/// resource object, its copied description's fields, and the kind of
-/// view, which says what the texture allows. A new description at a
-/// reused address is a new texture.
+/// What one title resource's host texture is made from: the resource
+/// object, its copied description's fields, and the kind of target view it
+/// is bound by, or may be ([`Viewed::kind`]), which says what the texture
+/// allows. A new description at a reused address is a new texture.
 type TextureKey = (u64, Description, TargetKind);
 
-/// A target a draw samples, for its one mip level.
-#[derive(Clone, Copy)]
-struct SampledImage {
-    /// Its SRV slot in the image heap.
-    table: D3D12_GPU_DESCRIPTOR_HANDLE,
+/// An image a program is given: what a T# it loads names.
+#[derive(Debug)]
+struct GivenImage {
+    /// The T#.
+    words: [u32; T_DWORDS],
     key: TextureKey,
-    /// What the draw's probe says of it, and whether a made draw drew to
-    /// the level.
-    probed: ProbedImage,
+    /// The one mip level of it the program uses.
+    view: HostView,
+    /// Its texture, or `None` for a resource nothing on the host wrote: a
+    /// null view stands in, whose every texel is 0, as an unwritten
+    /// texture's are.
+    texture: Option<ID3D12Resource>,
+}
+
+impl GivenImage {
+    /// The texture and mip level it is a view of.
+    fn level(&self) -> (TextureKey, u32) {
+        (self.key, self.view.mip)
+    }
+}
+
+/// The T# words of `images`, as [`give_images`] takes them.
+fn image_words(images: &[Option<GivenImage>]) -> Vec<Option<[u32; T_DWORDS]>> {
+    let words = |image: &Option<GivenImage>| image.as_ref().map(|image| image.words);
+    images.iter().map(words).collect()
 }
 
 /// A view of one target's texture: its descriptor's one-slot heap, kept
@@ -235,19 +260,25 @@ pub struct DrawResolver {
     listed: BTreeSet<usize>,
     draws: Arc<Mutex<DrawPipelines>>,
     held: Arc<SharedHeld>,
-    /// The sampled images' SRVs ([`IMAGE_VIEWS`]), by slot.
+    /// The tables of the images' views ([`IMAGE_VIEWS`]).
     images: ID3D12DescriptorHeap,
-    /// The bytes between two of its slots.
-    image_step: u32,
+    /// The bytes between two of its views.
+    image_step: usize,
     inner: Mutex<Inner>,
+    /// The resource of the newest texture view the title made at each title
+    /// address ([`Resolve::texture_viewed`]): what a T# names there when it
+    /// is of no target. A lock of its own, held only to note or look up one,
+    /// as the title's threads note while an execute holds `inner`.
+    viewed: Mutex<HashMap<u64, Viewed>>,
 }
 
 /// What the resolver makes and keeps.
 struct Inner {
-    /// Each traced target resource's host texture, or `None` when making
-    /// it failed (logged once). A committed resource's go when the title
-    /// releases it for good ([`Resolve::released`]); those over title
-    /// memory stay (`Hatch::ResourceKeptPastRelease`).
+    /// The host texture of each traced target resource, and of each one a
+    /// T# named, or `None` when making it failed (logged once). A committed
+    /// resource's go when the title releases it for good
+    /// ([`Resolve::released`]); those over title memory stay
+    /// (`Hatch::ResourceKeptPastRelease`).
     textures: HashMap<TextureKey, Option<ID3D12Resource>>,
     /// The state each title resource is in: the one the title's barriers
     /// left it in, noted before its host texture is made, or the one that
@@ -335,20 +366,16 @@ struct Inner {
     learned_unreported: u64,
     /// The textures filled in this execute.
     filled: HashSet<TextureKey>,
-    /// The target over title memory last bound or cleared at each address
-    /// (`Target::address`): what a sampled T# names there, as the title may
-    /// lay several resources over one address in turn.
-    // shortcut: one the title only writes by compute there is not followed;
-    // note it where a dispatch that writes a texture is made.
+    /// The texture over title memory last bound as a target, cleared or
+    /// stored to at each address (`Target::address`): what a T# names there,
+    /// as the title may lay several resources over one address in turn.
     by_address: HashMap<u64, TextureKey>,
-    /// The mip levels of the textures a made draw drew to.
+    /// The mip levels of the textures a made draw drew to or a made dispatch
+    /// stored to.
     written: HashSet<(TextureKey, u32)>,
-    /// Each sampled texture's SRV slot in the image heap, by texture and
-    /// view.
-    srvs: HashMap<(TextureKey, HostView), u32>,
-    /// Slots of the image heap whose texture was released, given out
-    /// again before a new one.
-    free_srvs: Vec<u32>,
+    /// The views of the image heap given out since the last
+    /// [`Resolve::ran`], from its first.
+    image_views: usize,
     /// Made draws still to probe (`ANACONDA_DRAW_PROBE`), and how many
     /// were.
     probes_left: u64,
@@ -483,11 +510,13 @@ impl DrawResolver {
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             "stop",
         )?;
-        let images = shader_visible_heap(&device, IMAGE_VIEWS)?;
+        // A table spans its root signature's ranges, inside the heap also
+        // where it is the last and shorter.
+        let images = shader_visible_heap(&device, (IMAGE_VIEWS + TABLE_VIEWS) as u32)?;
         // SAFETY: a live device.
         let image_step = unsafe {
             device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
-        };
+        } as usize;
         Ok(DrawResolver {
             device,
             descriptions,
@@ -525,8 +554,7 @@ impl DrawResolver {
                 filled: HashSet::new(),
                 by_address: HashMap::new(),
                 written: HashSet::new(),
-                srvs: HashMap::new(),
-                free_srvs: Vec::new(),
+                image_views: 0,
                 probes_left: 0,
                 probed: 0,
                 probed_descriptions: HashSet::new(),
@@ -534,6 +562,7 @@ impl DrawResolver {
                 waves: None,
                 retired: Vec::new(),
             }),
+            viewed: Mutex::default(),
         })
     }
 
@@ -625,34 +654,9 @@ impl DrawResolver {
         if let Some(view) = inner.views.get(&(key, target.view)) {
             return view.as_ref().map(|(_, handle)| *handle);
         }
-        let texture = match inner.textures.get(&key) {
-            Some(texture) => texture.clone(),
-            None => {
-                let resource = target.view.resource;
-                let used = match target.view.kind {
-                    TargetKind::RenderTarget => STATE_RENDER_TARGET,
-                    TargetKind::Depth => STATE_DEPTH_WRITE,
-                };
-                // The barriers noted before the resource's first texture
-                // say its state; a later texture of it starts in the state
-                // its draws use, and so does one left in unordered access,
-                // which no draw uses a target in and not every texture can
-                // be made in.
-                let state = match inner.states.get(&resource) {
-                    Some(&noted)
-                        if inner.made_for(resource) == 0 && noted != STATE_UNORDERED_ACCESS =>
-                    {
-                        held_state(target.view.kind, noted)
-                    }
-                    _ => used,
-                };
-                inner.states.insert(resource, state);
-                let made = texture(&self.device, target, state);
-                let texture = inner.logged_ok(made);
-                inner.textures.insert(key, texture.clone());
-                texture
-            }
-        };
+        let unordered = target.allows_unordered_access();
+        let used = target_state(target.view.kind);
+        let texture = inner.texture_for(&self.device, key, unordered, used);
         let view = texture.and_then(|texture| {
             let made = view(&self.device, &texture, &target.view);
             inner.logged_ok(made)
@@ -711,81 +715,147 @@ impl DrawResolver {
         }
     }
 
-    /// The T# a draw's pixel entry loads at `site`, read where its wave
-    /// reads it (launch `sgprs`, memory region of `len` bytes at `base`),
-    /// and the target it names; or why the draw cannot sample it.
-    fn image(
+    /// What a program of `what` is given for each image of `uses`, in order:
+    /// what the T# holds that its waves load there, by their launch `sgprs`
+    /// and memory `regions`. It reads one in the legacy state `read`. One
+    /// not given, logged the first time, stops only the lanes that reach it.
+    fn images(
         &self,
+        what: Subject,
+        uses: &[ImageUse],
         sgprs: &[(u8, u32)],
-        site: ImageSite,
-        base: u64,
-        len: u64,
-    ) -> Result<([u32; T_DWORDS], SampledImage), String> {
-        let at = image_address(sgprs, site, base, len)
-            .ok_or_else(|| format!("{site:?} is not in the memory region {base:#x}+{len:#x}"))?;
-        let (_, words) = self
-            .title_dwords::<T_DWORDS>(at)
-            .map_err(|why| format!("the T# at {at:#x}: {why}"))?;
-        Ok((words, self.image_named(at, words)?))
-    }
-
-    /// The target the T# `words`, read at `at`, names, as
-    /// [`DrawResolver::image`].
-    fn image_named(&self, at: u64, words: [u32; T_DWORDS]) -> Result<SampledImage, String> {
-        let named = image_base(words);
-        let mut inner = self.inner.lock().unwrap();
-        let key = *inner.by_address.get(&named).ok_or_else(|| {
-            format!("the T# at {at:#x} names {named:#x}, which holds no target the host made")
-        })?;
-        let texture = inner
-            .textures
-            .get(&key)
-            .cloned()
-            .flatten()
-            .ok_or_else(|| format!("the target at {named:#x} has no host texture"))?;
-        let view = sampled(words, named, &key.1)
-            .map_err(|why| format!("the T# at {at:#x} for {named:#x}: {why}"))?;
-        let state = inner.state_of(key);
-        if !state.is_some_and(|state| state & STATE_PIXEL_SHADER_RESOURCE != 0) {
-            return Err(format!(
-                "the target at {named:#x} is in state {state:#x?}, which a pixel shader cannot read"
-            ));
-        }
-        let slot = match inner.srvs.get(&(key, view)) {
-            Some(&slot) => slot,
-            None => {
-                let slot = inner
-                    .free_srvs
-                    .pop()
-                    .unwrap_or_else(|| u32::try_from(inner.srvs.len()).unwrap_or(u32::MAX));
-                if slot >= IMAGE_VIEWS {
-                    return Err(format!("the image heap's {IMAGE_VIEWS} views are taken"));
-                }
-                // SAFETY: a live heap.
-                let start = unsafe { self.images.GetCPUDescriptorHandleForHeapStart() };
-                let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
-                    ptr: start.ptr + (slot * self.image_step) as usize,
-                };
-                shader_view(&self.device, &texture, view, handle);
-                inner.srvs.insert((key, view), slot);
-                slot
+        regions: &[Region],
+        read: u32,
+    ) -> Vec<Option<GivenImage>> {
+        let spans = regions
+            .iter()
+            .map(|region| (region.base, u64::from(region.dwords) * DWORD_BYTES));
+        let given = |image: &ImageUse| {
+            let at = image_address(sgprs, image.site, spans.clone())
+                .ok_or_else(|| format!("{:?} is in no memory region it has", image.site))?;
+            let (_, words) = self
+                .title_dwords::<T_DWORDS>(at)
+                .map_err(|why| format!("the T# at {at:#x}: {why}"))?;
+            let used = if image.stored {
+                STATE_UNORDERED_ACCESS
+            } else {
+                read
+            };
+            self.image_named(&mut self.inner.lock().unwrap(), at, words, used)
+        };
+        let said = |image: &ImageUse, why: String| {
+            let key = Said::ImageNotGiven(what, *image);
+            if self.inner.lock().unwrap().said.first_time(key) {
+                eprintln!("[graphics] resolve: {what}: {image:?} not given: {why}");
             }
         };
-        // SAFETY: a live heap.
-        let start = unsafe { self.images.GetGPUDescriptorHandleForHeapStart() };
-        let table = D3D12_GPU_DESCRIPTOR_HANDLE {
-            ptr: start.ptr + u64::from(slot * self.image_step),
+        uses.iter()
+            .map(|image| given(image).map_err(|why| said(image, why)).ok())
+            .collect()
+    }
+
+    /// The image the T# `words`, read at `at`, names, or why a shader that
+    /// uses it in the legacy state `used` cannot. The texture last bound,
+    /// cleared or stored to at the T#'s address comes first; where there is
+    /// none or the T# is not one of it, the resource of the newest texture
+    /// view the title made there, its texture made when a store needs it.
+    // shortcut: a view counts from the call that made it, not from its
+    // place in the title's lists, so an older resource's T# still to be
+    // replayed finds the newer one; note views in list order once a run
+    // refuses such a T#.
+    fn image_named(
+        &self,
+        inner: &mut Inner,
+        at: u64,
+        words: [u32; T_DWORDS],
+        used: u32,
+    ) -> Result<GivenImage, String> {
+        let named = image_base(words);
+        let refused = |why: &dyn Display| format!("the T# at {at:#x} for {named:#x}: {why}");
+        let stores = used == STATE_UNORDERED_ACCESS;
+        let view = if stores { stored } else { sampled };
+        let view_of = |key: TextureKey| view(words, named, &key.1).map(|view| (key, view));
+        let target = inner.by_address.get(&named).map(|&key| view_of(key));
+        let viewed = self.viewed.lock().unwrap().get(&named).copied();
+        let (key, view) = match (target, viewed) {
+            (Some(Ok(target)), _) => target,
+            (_, Some(viewed)) => {
+                let (key, view) = view_of(viewed_key(&viewed)).map_err(|why| refused(&why))?;
+                if stores {
+                    let unordered = viewed.allows_unordered_access();
+                    inner.texture_for(&self.device, key, unordered, used);
+                }
+                (key, view)
+            }
+            (Some(Err(why)), None) => return Err(refused(&why)),
+            (None, None) => return Err(refused(&"the title made no view there")),
         };
-        Ok(SampledImage {
-            table,
+        let texture = match inner.textures.get(&key) {
+            None => None,
+            Some(None) => return Err(refused(&"no host texture could be made")),
+            Some(texture) => {
+                let state = inner.state_of(key);
+                if !state.is_some_and(|state| state & used == used) {
+                    return Err(refused(&format_args!(
+                        "its texture is in state {state:#x?}, and the shader needs {used:#x}"
+                    )));
+                }
+                texture.clone()
+            }
+        };
+        Ok(GivenImage {
+            words,
             key,
-            probed: ProbedImage {
-                base: named,
-                resource: key.0,
-                mip: view.mip,
-                written: inner.written.contains(&(key, view.mip)),
-            },
+            view,
+            texture,
         })
+    }
+
+    /// The table of `images`, one for each of `uses` in order, in the image
+    /// heap until the next [`Resolve::ran`]: the GPU handle to bind it by,
+    /// or `None` for a program that names none. One not given gets a null
+    /// view, which no lane reads.
+    // shortcut: every draw makes its views anew; keep each in a heap of its
+    // own and copy it here once a run shows the calls cost a frame.
+    fn image_table(
+        &self,
+        inner: &mut Inner,
+        what: Subject,
+        uses: &[ImageUse],
+        images: &[Option<GivenImage>],
+    ) -> Result<Option<u64>, Unresolved> {
+        if uses.is_empty() {
+            return Ok(None);
+        }
+        let stored = uses.iter().filter(|image| image.stored).count();
+        let (read, stored) = images.split_at(images.len() - stored);
+        // Every writable view of a bound table must be one, null or not
+        // (D3D12's resource binding tier 2).
+        let views = if stored.is_empty() {
+            read.len()
+        } else {
+            TABLE_VIEWS
+        };
+        let first = inner.image_views;
+        if first + views > IMAGE_VIEWS {
+            return Err(inner.arguments_refused(what, ArgumentsRefusal::ImageHeap));
+        }
+        inner.image_views += views;
+        // SAFETY: a live heap.
+        let start = unsafe { self.images.GetCPUDescriptorHandleForHeapStart() };
+        let place = |n: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: start.ptr + (first + n) * self.image_step,
+        };
+        for (n, image) in read.iter().enumerate() {
+            read_view(&self.device, image.as_ref(), place(n));
+        }
+        for n in read.len().max(IMAGES_READ)..views {
+            let image = stored.get(n - IMAGES_READ).and_then(Option::as_ref);
+            stored_view(&self.device, image, place(n));
+        }
+        // SAFETY: as above.
+        let start = unsafe { self.images.GetGPUDescriptorHandleForHeapStart() };
+        Ok(Some(start.ptr + (first * self.image_step) as u64))
     }
 
     /// Logs, once per description, each table `draw` binds: the committed
@@ -1437,6 +1507,50 @@ impl NotTaken {
 }
 
 impl Inner {
+    /// `key`'s host texture, or `None` when making it failed; made at first
+    /// use, for one in the legacy state `used`, with unordered access where
+    /// `unordered` says the title allows it.
+    fn texture_for(
+        &mut self,
+        device: &ID3D12Device,
+        key: TextureKey,
+        unordered: bool,
+        used: u32,
+    ) -> Option<ID3D12Resource> {
+        if let Some(texture) = self.textures.get(&key) {
+            return texture.clone();
+        }
+        let (resource, _, kind) = key;
+        let bound = target_state(kind);
+        // The barriers noted before the resource's first texture say its
+        // state; a later texture of it starts in the state it is used in,
+        // and so does a target left in unordered access, which no draw uses
+        // one in.
+        let noted = self.states.get(&resource).map(|&s| held_state(kind, s));
+        let noted = noted
+            .filter(|_| self.made_for(resource) == 0)
+            .filter(|&s| s != STATE_UNORDERED_ACCESS || used != bound);
+        // A texture the host makes without unordered access cannot start in
+        // it: it starts in the state it is used in, or as a target.
+        let state = |unordered: bool| {
+            let mut wanted = noted.into_iter().chain([used]);
+            wanted
+                .find(|&s| unordered || s != STATE_UNORDERED_ACCESS)
+                .unwrap_or(bound)
+        };
+        let made = texture(device, key, unordered, state);
+        let (texture, state) = self.logged_ok(made).unzip();
+        self.states.insert(resource, state.unwrap_or(bound));
+        self.textures.insert(key, texture.clone());
+        texture
+    }
+
+    /// Whether one of `images` is of a mip level nothing made has written.
+    fn any_unwritten<'a>(&self, images: impl IntoIterator<Item = &'a GivenImage>) -> bool {
+        let mut levels = images.into_iter().map(GivenImage::level);
+        levels.any(|level| !self.written.contains(&level))
+    }
+
     /// Notes the mip levels a made draw with `targets` drew to.
     // shortcut: a draw with no pixel shader still marks the colour targets
     // it binds as written, though it writes none; depth-only passes bind
@@ -1446,7 +1560,7 @@ impl Inner {
         self.written.extend(drawn);
     }
 
-    /// Drops every texture, view and image slot made for the title's
+    /// Drops every texture and view made for the title's
     /// `resource`, which it released for good. Every texture of a resource
     /// has its state noted first, so a resource with none has nothing to
     /// drop and no map is walked for it.
@@ -1463,14 +1577,6 @@ impl Inner {
         if self.shown.is_some_and(|key| of(&key)) {
             self.shown = None;
         }
-        let free = &mut self.free_srvs;
-        self.srvs.retain(|(key, _), slot| {
-            let keep = !of(key);
-            if !keep {
-                free.push(*slot);
-            }
-            keep
-        });
     }
 
     /// How many host textures were made, or tried, for the title resource
@@ -1628,9 +1734,27 @@ impl Pending {
 fn texture_key(target: &Target) -> TextureKey {
     (
         target.view.resource,
-        resource_description(target),
+        resource_description(&target.resource),
         target.view.kind,
     )
+}
+
+/// The key of the host texture of the resource the title made a texture
+/// view over: that of it as a target, so one bound later finds the same.
+fn viewed_key(viewed: &Viewed) -> TextureKey {
+    (
+        viewed.resource,
+        resource_description(&viewed.desc),
+        viewed.kind(),
+    )
+}
+
+/// The legacy state a draw uses a target of `kind` in.
+fn target_state(kind: TargetKind) -> u32 {
+    match kind {
+        TargetKind::RenderTarget => STATE_RENDER_TARGET,
+        TargetKind::Depth => STATE_DEPTH_WRITE,
+    }
 }
 
 /// The state a texture of `kind` holds for a barrier to `state`: a depth
@@ -1650,19 +1774,21 @@ fn allows_unordered_access(texture: &ID3D12Resource) -> bool {
     flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
 }
 
-/// The host texture of `target`'s resource: its copied description with
-/// the layout left to the host, one sample quality, and the use its view
-/// kind needs, made in the legacy `state`; and unordered access where the
-/// title allows it, when the host can make the texture so. Logged.
-fn texture(device: &ID3D12Device, target: &Target, state: u32) -> Result<ID3D12Resource, String> {
-    let d = resource_description(target);
+/// The host texture of `key`'s resource: its copied description with the
+/// layout left to the host, one sample quality, and the use its target kind
+/// needs; and unordered access where the title allows it (`unordered`),
+/// when the host can make the texture so. With the legacy state it is made
+/// in, which `state` gives for one with unordered access or without. Logged.
+fn texture(
+    device: &ID3D12Device,
+    (resource, d, kind): TextureKey,
+    unordered: bool,
+    state: impl Fn(bool) -> u32,
+) -> Result<(ID3D12Resource, u32), String> {
     // D3D12 has no depth texture with unordered access, so a barrier of one
     // into it stays refused (`Resolve::resource`).
-    let (flags, unordered) = match target.view.kind {
-        TargetKind::RenderTarget => (
-            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-            target.allows_unordered_access(),
-        ),
+    let (flags, unordered) = match kind {
+        TargetKind::RenderTarget => (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, unordered),
         TargetKind::Depth => (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, false),
     };
     let desc = D3D12_RESOURCE_DESC {
@@ -1681,20 +1807,22 @@ fn texture(device: &ID3D12Device, target: &Target, state: u32) -> Result<ID3D12R
         Flags: flags,
     };
     let line = format!(
-        "target resource {:#x}: {}x{}, {} slices, {} mips, format {:#x}, for {:?} views, state {state:#x}",
-        target.view.resource, d.width, d.height, d.depth_or_array, d.mips, d.format, target.view.kind
+        "target resource {resource:#x}: {}x{}, {} slices, {} mips, format {:#x}, for {kind:?} views",
+        d.width, d.height, d.depth_or_array, d.mips, d.format
     );
-    let state = D3D12_RESOURCE_STATES(state as i32);
     let make = |flags| {
         let desc = D3D12_RESOURCE_DESC {
             Flags: flags,
             ..desc
         };
-        committed(device, D3D12_HEAP_TYPE_DEFAULT, &desc, state, None)
-            .map_err(|e| format!("{line}: no host texture: {e}"))
+        let state = state(flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+        let made_in = D3D12_RESOURCE_STATES(state as i32);
+        committed(device, D3D12_HEAP_TYPE_DEFAULT, &desc, made_in, None)
+            .map(|made| (made, state))
+            .map_err(|e| format!("{line}, state {state:#x}: no host texture: {e}"))
     };
     // A format the host has no unordered access in still draws.
-    let (made, refused) = if unordered {
+    let ((made, state), refused) = if unordered {
         writable_first(
             [flags | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, flags],
             make,
@@ -1707,8 +1835,8 @@ fn texture(device: &ID3D12Device, target: &Target, state: u32) -> Result<ID3D12R
         None if unordered => ", for unordered access too".to_string(),
         None => String::new(),
     };
-    eprintln!("[graphics] resolve: texture made for {line}{access}");
-    Ok(made)
+    eprintln!("[graphics] resolve: texture made for {line}, state {state:#x}{access}");
+    Ok((made, state))
 }
 
 /// A descriptor of `view` over `texture`, in a heap of its own.
@@ -1780,22 +1908,36 @@ fn view(
     Ok((heap, handle))
 }
 
-/// The SRV `view` of `texture`, a 2D texture view of one level and of
-/// plane 0 with the identity mapping (the form `list::shader_view`'s
-/// `sampled` takes), at `handle`.
-fn shader_view(
+/// A view of an image as `list::shader_view`'s `sampled` takes one: its
+/// texture, DXGI format and mip level; of no texture, its first level in a
+/// format every device views, where it is null or not given.
+fn host_view(image: Option<&GivenImage>) -> (Option<&ID3D12Resource>, DXGI_FORMAT, u32) {
+    match image.and_then(|image| Some((image.texture.as_ref()?, image.view))) {
+        Some((texture, view)) => (
+            Some(texture),
+            DXGI_FORMAT(host_format(view.format) as i32),
+            view.mip,
+        ),
+        None => (None, DXGI_FORMAT_R8G8B8A8_UNORM, 0),
+    }
+}
+
+/// The view at `handle` a program reads `image` by, a 2D texture view of
+/// one level and of plane 0 with the identity mapping; null for one not
+/// given.
+fn read_view(
     device: &ID3D12Device,
-    texture: &ID3D12Resource,
-    view: HostView,
+    image: Option<&GivenImage>,
     handle: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
+    let (texture, format, mip) = host_view(image);
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: DXGI_FORMAT(host_format(view.format) as i32),
+        Format: format,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
             Texture2D: D3D12_TEX2D_SRV {
-                MostDetailedMip: view.mip,
+                MostDetailedMip: mip,
                 MipLevels: 1,
                 PlaneSlice: 0,
                 ResourceMinLODClamp: 0.0,
@@ -1807,8 +1949,42 @@ fn shader_view(
     unsafe { device.CreateShaderResourceView(texture, Some(&desc), handle) };
 }
 
+/// As [`read_view`], the view a program stores to `image` by.
+fn stored_view(
+    device: &ID3D12Device,
+    image: Option<&GivenImage>,
+    handle: D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
+    let (texture, format, mip) = host_view(image);
+    let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_UAV {
+                MipSlice: mip,
+                PlaneSlice: 0,
+            },
+        },
+    };
+    // SAFETY: as in `read_view`; a texture in unordered access allows it.
+    unsafe { device.CreateUnorderedAccessView(texture, None, Some(&desc), handle) };
+}
+
 impl Resolve for DrawResolver {
-    fn released(&self, resource: u64) {
+    fn texture_viewed(&self, viewed: &Viewed) {
+        let mut noted = self.viewed.lock().unwrap();
+        if noted.get(&viewed.address) != Some(viewed) {
+            noted.insert(viewed.address, *viewed);
+        }
+    }
+
+    fn released(&self, resource: u64, address: u64) {
+        let mut viewed = self.viewed.lock().unwrap();
+        // A newer resource's view at the address stays.
+        if viewed.get(&address).is_some_and(|v| v.resource == resource) {
+            viewed.remove(&address);
+        }
+        drop(viewed);
         self.inner.lock().unwrap().released(resource);
     }
 
@@ -1849,10 +2025,10 @@ impl Resolve for DrawResolver {
             .flatten()
     }
 
-    /// The title's dispatches may write the texture now and none of theirs
-    /// is made, so what a draw left in it is not what a read after them
-    /// wants: that read counts as a placeholder's until a draw writes it
-    /// again.
+    /// The title's dispatches may write the texture now and not all of
+    /// theirs are made, so what a draw left in it is not what a read after
+    /// them wants: that read counts as a placeholder's until a made draw or
+    /// dispatch writes it again.
     // shortcut: a record of one mip level unmarks them all, which counts a
     // read of another too many and none too few; take the record's range
     // when the count is to be exact.
@@ -2203,22 +2379,32 @@ impl Resolve for DrawResolver {
             })
             .collect();
         let groups = dispatch.groups[0];
+        let what = Subject::Program(program);
+        let images = self.images(
+            what,
+            &facts.images,
+            &sgprs,
+            &regions,
+            STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
         let mut inner = self.inner.lock().unwrap();
         // Made before any ring space is taken: it is what can fail. A
         // dispatch of 0 groups runs no pass but still gets a buffer, as a
         // buffer of 0 bytes cannot be made.
         let pass = groups.clamp(1, COMPUTE_GROUPS_PER_PASS);
         // Each group's waves have a state each (§12.4 step 35).
-        let what = Subject::Program(program);
         let waves = u64::from(pass)
             .checked_mul(facts.waves_a_group as u64)
             .ok_or_else(|| inner.arguments_refused(what, ArgumentsRefusal::WaveCount))?;
         let bytes = compute_waves_bytes(waves, facts.wave_dwords)
             .ok_or_else(|| inner.arguments_refused(what, ArgumentsRefusal::WavesBytes))?;
         let waves = self.waves(&mut inner, what, bytes)?;
+        let table = self.image_table(&mut inner, what, &facts.images, &images)?;
+        let words = image_words(&images);
         let mut passes = Vec::new();
         for (first, groups) in compute_passes(groups) {
-            let block = compute_pass_launch(&sgprs, &regions, first, group_sgpr);
+            let mut block = compute_pass_launch(&sgprs, &regions, first, group_sgpr);
+            give_images(&mut block, &words, &[]);
             let at = inner
                 .launch
                 .write(&block)
@@ -2360,6 +2546,15 @@ impl Resolve for DrawResolver {
             first_made: false,
         });
         let stops = inner.stops.address + stops_at;
+        let reads = facts.images.iter().filter(|image| !image.stored).count();
+        let (read, images) = images.split_at(reads);
+        let placeholder = inner.any_unwritten(read.iter().flatten());
+        let mut stored = Vec::new();
+        for image in images.iter().flatten() {
+            inner.written.insert(image.level());
+            inner.by_address.insert(image_base(image.words), image.key);
+            stored.extend(image.texture.clone());
+        }
         // Once a program, at its first made dispatch that found a heap
         // record's buffer: the regions opened for each.
         let say_heap =
@@ -2436,9 +2631,14 @@ impl Resolve for DrawResolver {
             waves,
             stops,
             passes,
+            images: table,
+            stored,
             slots_passed_over: passed_over.len() as u64,
             heap_records,
-            assumes: facts.assumes,
+            assumes: MadeDispatch {
+                placeholder,
+                ..facts.assumes
+            },
         })
     }
 
@@ -2586,6 +2786,7 @@ impl Resolve for DrawResolver {
         // capture of any frame shows what that frame's draws wrote.
         inner.filled.clear();
         let execute = inner.executes;
+        inner.image_views = 0;
         inner.launch.free(execute);
         inner.stops.free(execute);
         inner.retired.clear();
@@ -2839,49 +3040,35 @@ impl DrawResolver {
             }
             _ => Vec::new(),
         };
-        let image = match facts.image {
-            None => None,
-            Some(site) => {
-                // shortcut: the T# is looked up in the first region only,
-                // though a draw now has two; look in region1 too when a
-                // T# is found in a table's region.
-                match self.image(&sgprs, site, region.base, first_len) {
-                    Ok(image) => Some(image),
-                    Err(why) => {
-                        // Keyed on the description, so another reason logs
-                        // nothing more.
-                        let key = format!("image {}", draw.description);
-                        if self.inner.lock().unwrap().logged.insert(key) {
-                            eprintln!(
-                                "[graphics] resolve: description {}: image: {why}",
-                                draw.description
-                            );
-                        }
-                        return Err(Unresolved::Image);
-                    }
-                }
-            }
-        };
         let buffer = fetched.as_ref().map(|(_, buffer)| buffer);
-        let words = image.map(|(words, ..)| words);
         let regions = [region, region1];
+        let subject = Subject::Description(draw.description);
+        let images = {
+            let of = |uses, read| self.images(subject, uses, &sgprs, &regions, read);
+            [
+                of(&facts.images[0], STATE_NON_PIXEL_SHADER_RESOURCE),
+                of(&facts.images[1], STATE_PIXEL_SHADER_RESOURCE),
+            ]
+        };
+        let [vertex_words, pixel_words] = [0, 1].map(|stage: usize| image_words(&images[stage]));
         // One block for a draw; one for each pass of a mesh draw.
-        let blocks: Vec<(Vec<u32>, u32)> = match work {
+        let mut blocks: Vec<(Vec<u32>, u32)> = match work {
             Work::Draw(_) => {
-                let block = draw_launch(&sgprs, launch.prim_mask_sgpr, regions, buffer, words);
+                let block = draw_launch(&sgprs, launch.prim_mask_sgpr, regions, buffer);
                 vec![(block, 0)]
             }
             Work::Mesh(mesh) => mesh_passes(mesh.groups)
                 .map(|(first, groups)| {
-                    let block =
-                        mesh_pass_launch(&sgprs, launch.prim_mask_sgpr, regions, words, first);
+                    let block = mesh_pass_launch(&sgprs, launch.prim_mask_sgpr, regions, first);
                     (block, groups)
                 })
                 .collect(),
         };
+        for (block, _) in &mut blocks {
+            give_images(block, &vertex_words, &pixel_words);
+        }
         let slots = facts.stop_slots.iter().sum();
         let mut inner = self.inner.lock().unwrap();
-        let subject = Subject::Description(draw.description);
         // Made before any ring space is taken: it is what can fail.
         let waves = match (work, wave_dwords) {
             (Work::Mesh(mesh), Some(wave_dwords)) => {
@@ -2895,6 +3082,11 @@ impl DrawResolver {
             }
             _ => None,
         };
+        let mut tables = [None; 2];
+        for (stage, table) in tables.iter_mut().enumerate() {
+            let (uses, images) = (&facts.images[stage], &images[stage]);
+            *table = self.image_table(&mut inner, subject, uses, images)?;
+        }
         let mut launches = Vec::with_capacity(blocks.len());
         for (block, groups) in &blocks {
             let at = inner
@@ -2941,8 +3133,23 @@ impl DrawResolver {
             targets: Some(draw.targets.len()),
             first_made,
         });
+        // A mip level nothing made has written holds none of the title's
+        // texels.
+        let unwritten = inner.any_unwritten(images.iter().flatten().flatten());
         if inner.probes_left != 0 {
-            inner.last_image = image.map(|(_, image)| (image.key, image.probed));
+            // shortcut: of several images the pixel entry reads, the first
+            // given one is probed.
+            let image = images[1].iter().flatten().next();
+            let image = image.map(|image| {
+                let probed = ProbedImage {
+                    base: image_base(image.words),
+                    resource: image.key.0,
+                    mip: image.view.mip,
+                    written: inner.written.contains(&image.level()),
+                };
+                (image.key, probed)
+            });
+            inner.last_image = image;
         }
         let first = draw.targets.first().map(texture_key);
         // A draw with no colour target (a pipeline with no pixel shader,
@@ -2952,9 +3159,6 @@ impl DrawResolver {
         }
         inner.drew(&draw.targets);
         let placeholder = placeholder(&facts, draw);
-        // A sampled mip level no made draw has drawn to holds none of the
-        // title's texels.
-        let unwritten = image.is_some_and(|(_, image)| !image.probed.written);
         // The target replay fills is this draw's first, not the one shown.
         let fill = inner.fill && placeholder && first.is_some_and(|key| inner.filled.insert(key));
         let [vertex_stops, pixel_stops, geometry_stops] =
@@ -2979,7 +3183,7 @@ impl DrawResolver {
             interpolation_assumed: facts.interpolates,
             placeholder: placeholder || unwritten,
             fill,
-            image: image.map(|(_, image)| image.table.ptr),
+            images: tables,
         };
         Ok((arguments, waves.map(|waves| (waves, launches))))
     }
@@ -3020,7 +3224,7 @@ impl DrawResolver {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::gpu::timeline::tests::warp;
     use anaconda_harness::require_gpu;
@@ -3029,7 +3233,7 @@ mod tests {
     use anaconda_memory::list::shader_view::TextureView;
     use anaconda_memory::list::target::{fixture, READ_ONLY_DEPTH};
 
-    struct NoDescriptions;
+    pub(in crate::gpu) struct NoDescriptions;
 
     impl Descriptions for NoDescriptions {
         fn make(
@@ -3077,13 +3281,27 @@ mod tests {
         matches!(held, Some(replay::Held::Made(_)))
     }
 
-    /// What this proves (docs/shader-draw-form.md §12.4, 83): a sampled T#
-    /// of one mip level gets a view of that level, and the level counts as
-    /// drawn to only when a draw drew to it, and not once the title put the
+    /// What `resolver` gives a shader that uses an image in the state `used`
+    /// for the T# of a view in `format` of level `mip` of `viewed`.
+    fn given(
+        resolver: &DrawResolver,
+        viewed: &Viewed,
+        (format, mip): (u32, u32),
+        used: u32,
+    ) -> Result<GivenImage, String> {
+        let view = unordered_texture_desc(format, mip);
+        let (resource, desc) = (viewed.resource, &viewed.desc);
+        let view = TextureView::unordered(resource, viewed.address, &view, desc).unwrap();
+        let mut inner = resolver.inner.lock().unwrap();
+        resolver.image_named(&mut inner, 0, view.texture.words(), used)
+    }
+
+    /// What this proves (docs/shader-draw-form.md §12.4, 83): a T# of one
+    /// mip level gets a view of that level, and the level counts as
+    /// written only when a draw drew to it, and not once the title put the
     /// resource in unordered access.
     #[test]
     fn a_sampled_mip_level_is_drawn_to_by_its_own_draws_until_unordered_access() {
-        const RGBA8: u32 = 28;
         let gpu = require_gpu!(warp());
         let resolver = resolver(&gpu);
         let target = target(
@@ -3093,29 +3311,34 @@ mod tests {
             &fixture::render_target_desc(RGBA8, 1),
         );
         assert!(resolver.render_target(&target).is_some());
-        let level = |mip: u32| {
-            let view = unordered_texture_desc(RGBA8, mip);
-            let view = TextureView::unordered(1, address_of(1), &view, &target.resource).unwrap();
-            resolver.image_named(0, view.texture.words())
+        let viewed = Viewed {
+            resource: 1,
+            address: address_of(1),
+            desc: target.resource,
+        };
+        let level = |mip| {
+            given(
+                &resolver,
+                &viewed,
+                (RGBA8, mip),
+                STATE_PIXEL_SHADER_RESOURCE,
+            )
+        };
+        let written = |mip| {
+            let level = level(mip).unwrap();
+            !resolver.inner.lock().unwrap().any_unwritten([&level])
         };
         // In the render target state no pixel shader reads it.
         assert!(level(1).is_err());
         assert!(made(barrier(&resolver, 1, STATE_TEXTURE_READ)));
         resolver.inner.lock().unwrap().drew(&[target]);
-        let [first, second] = [0, 1].map(|mip| level(mip).unwrap());
-        let probed = |mip, written| ProbedImage {
-            base: address_of(1),
-            resource: 1,
-            mip,
-            written,
-        };
-        assert_eq!(first.probed, probed(0, false));
-        assert_eq!(second.probed, probed(1, true));
-        assert_ne!(first.table.ptr, second.table.ptr, "a view of each level");
+        let named = [0, 1].map(|mip| level(mip).unwrap().level());
+        assert_eq!(named, [0, 1].map(|mip| (viewed_key(&viewed), mip)));
+        assert_eq!([0, 1].map(written), [false, true]);
         resolver.opened_unordered(2);
-        assert!(level(1).unwrap().probed.written, "another resource");
+        assert!(written(1), "another resource");
         resolver.opened_unordered(1);
-        assert_eq!(level(1).unwrap().probed, probed(1, false));
+        assert!(!written(1));
     }
 
     /// What this proves (docs/shader-draw-form.md §12.4, 83): of two
@@ -3123,7 +3346,6 @@ mod tests {
     /// the one bound last, made first or not.
     #[test]
     fn a_sampled_t_sharp_names_the_target_last_bound_at_its_address() {
-        const RGBA8: u32 = 28;
         let gpu = require_gpu!(warp());
         let resolver = resolver(&gpu);
         let view = fixture::render_target_desc(RGBA8, 0);
@@ -3131,20 +3353,245 @@ mod tests {
             address: address_of(1),
             ..target(n, TargetKind::RenderTarget, RGBA8, &view)
         });
-        let sampled = || {
-            let view = unordered_texture_desc(RGBA8, 0);
-            let view = TextureView::unordered(1, address_of(1), &view, &first.resource).unwrap();
-            resolver
-                .image_named(0, view.texture.words())
-                .unwrap()
-                .probed
-        };
+        let viewed = viewed(1, RGBA8, UNORDERED);
         for target in [&first, &second, &first] {
             assert!(resolver.render_target(target).is_some());
             let resource = target.view.resource;
             assert!(made(barrier(&resolver, resource, STATE_TEXTURE_READ)));
-            assert_eq!(sampled().resource, resource);
+            let given = given(&resolver, &viewed, (RGBA8, 0), STATE_PIXEL_SHADER_RESOURCE);
+            assert_eq!(given.unwrap().key.0, resource);
         }
+    }
+
+    /// `DXGI_FORMAT_R8G8B8A8_UNORM` and its sRGB form.
+    const RGBA8: u32 = 28;
+    const RGBA8_SRGB: u32 = 29;
+    /// The resource flags that allow a depth target and unordered access.
+    const DEPTH: u32 = 2;
+    const UNORDERED: u32 = 4;
+
+    /// The resource `n` at the title address of resource 1, a texture of
+    /// two mip levels in `format` with the resource flags `flags`, as the
+    /// title's texture view of it is noted.
+    pub(in crate::gpu) fn viewed(n: u64, format: u32, flags: u32) -> Viewed {
+        let desc = fixture::with_flags(fixture::texture_desc(format, 1, 2), flags);
+        Viewed {
+            resource: n,
+            address: address_of(1),
+            desc: desc.try_into().unwrap(),
+        }
+    }
+
+    /// Holds `resolver` as an execute's draw does.
+    pub(in crate::gpu) fn executing(resolver: &DrawResolver) -> impl Sized + '_ {
+        resolver.inner.lock().unwrap()
+    }
+
+    /// Whether `resolver` has `viewed`'s resource noted at its address.
+    pub(in crate::gpu) fn is_noted(resolver: &DrawResolver, viewed: &Viewed) -> bool {
+        resolver.viewed.lock().unwrap().get(&viewed.address) == Some(viewed)
+    }
+
+    /// The target `viewed`'s resource is bound as through the view `view`.
+    fn bound(viewed: &Viewed, kind: TargetKind, view: &[u8]) -> Target {
+        Target {
+            handle: 0x40,
+            view: TargetView::checked(kind, viewed.resource, view, &viewed.desc).unwrap(),
+            resource: viewed.desc,
+            address: viewed.address,
+        }
+    }
+
+    /// The resource and texture of what [`given`] gives for level 0.
+    fn named(
+        resolver: &DrawResolver,
+        viewed: &Viewed,
+        format: u32,
+        used: u32,
+    ) -> Result<(u64, Option<ID3D12Resource>), String> {
+        given(resolver, viewed, (format, 0), used).map(|image| (image.key.0, image.texture))
+    }
+
+    /// What this proves: a table past the image heap's end is refused, one
+    /// that fills it is not, and the heap is free again once the work of an
+    /// execute has run; a program that names no image takes none of it.
+    #[test]
+    fn a_full_image_heap_refuses_tables_until_the_execute_has_run() {
+        let gpu = require_gpu!(warp());
+        let resolver = resolver(&gpu);
+        let site = anaconda_shader::ImageSite {
+            sgpr: 0,
+            paired: true,
+            offset: 0,
+        };
+        let image = |stored| ImageUse { site, stored };
+        let table = |uses: &[ImageUse]| {
+            let images: Vec<_> = uses.iter().map(|_| None).collect();
+            let inner = &mut resolver.inner.lock().unwrap();
+            resolver.image_table(inner, Subject::Program(0), uses, &images)
+        };
+        let first = table(&[image(false)]).unwrap();
+        assert!(first.is_some());
+        resolver.inner.lock().unwrap().image_views = IMAGE_VIEWS - TABLE_VIEWS;
+        assert!(table(&[image(false), image(true)]).is_ok());
+        assert!(matches!(table(&[image(false)]), Err(Unresolved::Arguments)));
+        assert!(matches!(table(&[]), Ok(None)));
+        resolver.ran();
+        assert_eq!(table(&[image(false)]).unwrap(), first);
+    }
+
+    /// What this proves: a T# of a resource never bound as a target finds
+    /// it by the view the title made; neither the note nor a read makes its
+    /// texture, whose every texel would be unwritten; a store does, in the
+    /// state noted before, so a shader that reads it is refused until a
+    /// barrier; and a target of it bound later has the same texture.
+    #[test]
+    fn a_t_sharp_of_a_resource_only_viewed_finds_its_texture() {
+        let gpu = require_gpu!(warp());
+        let resolver = resolver(&gpu);
+        let written = viewed(1, RGBA8, UNORDERED);
+        let named = |used| named(&resolver, &written, RGBA8, used);
+        let refused = named(STATE_UNORDERED_ACCESS).unwrap_err();
+        assert!(
+            refused.contains("the title made no view there"),
+            "{refused}"
+        );
+        assert!(!made(barrier(&resolver, 1, STATE_UNORDERED_ACCESS)));
+        resolver.texture_viewed(&written);
+        assert_eq!(named(STATE_PIXEL_SHADER_RESOURCE), Ok((1, None)));
+        assert!(resolver.host_target(1).is_none(), "noted and read");
+
+        let (resource, texture) = named(STATE_UNORDERED_ACCESS).unwrap();
+        let texture = texture.expect("made for the store");
+        assert_eq!(
+            (resource, resolver.state(1)),
+            (1, Some(STATE_UNORDERED_ACCESS))
+        );
+        assert_eq!(resolver.host_target(1).as_ref(), Some(&texture));
+        assert!(allows_unordered_access(&texture));
+        let refused = named(STATE_PIXEL_SHADER_RESOURCE).unwrap_err();
+        assert!(refused.contains("the shader needs 0x80"), "{refused}");
+        assert!(made(barrier(&resolver, 1, STATE_TEXTURE_READ)));
+        assert!(named(STATE_PIXEL_SHADER_RESOURCE).is_ok());
+
+        let view = fixture::render_target_desc(RGBA8, 0);
+        let target = bound(&written, TargetKind::RenderTarget, &view);
+        assert!(resolver.render_target(&target).is_some());
+        assert_eq!(resolver.inner.lock().unwrap().made_for(1), 1);
+        assert_eq!(resolver.host_target(1), Some(texture));
+    }
+
+    /// What this proves: a resource only viewed is made for a store in the
+    /// state noted for it, or in unordered access with none noted; one that
+    /// cannot be in unordered access is made as a target, refused but not
+    /// lost to a later draw; and a texture the title may bind as a depth
+    /// target is a depth one.
+    #[test]
+    fn a_texture_only_viewed_starts_in_a_state_it_can_be_in() {
+        let gpu = require_gpu!(warp());
+        let write = STATE_UNORDERED_ACCESS;
+        // The flags and the state a barrier noted; the state the texture is
+        // then made in.
+        for (flags, noted, state) in [
+            (UNORDERED, None, write),
+            (UNORDERED, Some(write), write),
+            (0, Some(write), STATE_RENDER_TARGET),
+            (UNORDERED, Some(STATE_RENDER_TARGET), STATE_RENDER_TARGET),
+        ] {
+            let resolver = resolver(&gpu);
+            let viewed = viewed(1, RGBA8, flags);
+            resolver.texture_viewed(&viewed);
+            if let Some(noted) = noted {
+                assert!(!made(barrier(&resolver, 1, noted)));
+            }
+            let case = format!("{flags:#x} {noted:#x?}");
+            let named = named(&resolver, &viewed, RGBA8, write);
+            assert_eq!(named.is_ok(), state == write, "{case}");
+            assert_eq!(resolver.state(1), Some(state), "{case}");
+            assert!(resolver.host_target(1).is_some(), "{case}");
+        }
+
+        // A format no store runs to, whatever the title's flag: nothing is
+        // made for it.
+        let resolver = resolver(&gpu);
+        let srgb = viewed(1, RGBA8_SRGB, UNORDERED);
+        resolver.texture_viewed(&srgb);
+        let refused = named(&resolver, &srgb, RGBA8_SRGB, write).unwrap_err();
+        assert!(refused.contains("no store runs through"), "{refused}");
+        assert!(resolver.host_target(1).is_none());
+
+        // Stored to as R32_FLOAT, refused, and bound as D32_FLOAT.
+        const R32_TYPELESS: u32 = 39;
+        const R32_FLOAT: u32 = 41;
+        let depth = viewed(2, R32_TYPELESS, DEPTH | UNORDERED);
+        resolver.texture_viewed(&depth);
+        assert!(named(&resolver, &depth, R32_FLOAT, write).is_err());
+        let texture = resolver.host_target(2);
+        assert!(texture.is_some());
+        let view = fixture::depth_desc(fixture::DEPTH_FORMAT, DSV_TEXTURE2D, 0, 0, 0);
+        let target = bound(&depth, TargetKind::Depth, &view);
+        assert!(resolver.depth_target(&target).is_some());
+        assert_eq!(resolver.inner.lock().unwrap().made_for(2), 1);
+        assert_eq!(resolver.host_target(2), texture);
+    }
+
+    /// What this proves: the target last bound at an address answers a T#
+    /// of it there before a newer view's resource does; a T# not of that
+    /// target names the viewed resource, and one of neither is refused; and
+    /// of two resources viewed at one address the newest view's is named.
+    #[test]
+    fn a_target_at_the_address_comes_first_then_the_newest_view() {
+        const R16G16_FLOAT: u32 = 34;
+        let gpu = require_gpu!(warp());
+        let resolver = resolver(&gpu);
+        let read = STATE_PIXEL_SHADER_RESOURCE;
+        let [target, same] = [1, 2].map(|n| viewed(n, RGBA8, 0));
+        let other = viewed(3, R16G16_FLOAT, 0);
+        let view = fixture::render_target_desc(RGBA8, 0);
+        let bound = bound(&target, TargetKind::RenderTarget, &view);
+        assert!(!made(barrier(&resolver, 1, STATE_TEXTURE_READ)));
+        assert!(resolver.render_target(&bound).is_some());
+        let found = |viewed: &Viewed, format| {
+            named(&resolver, viewed, format, read).map(|(resource, _)| resource)
+        };
+        let mismatch = "no served view format matches";
+        assert!(found(&other, R16G16_FLOAT).unwrap_err().contains(mismatch));
+        resolver.texture_viewed(&same);
+        assert_eq!(found(&same, RGBA8), Ok(1), "the target");
+        assert!(found(&other, R16G16_FLOAT).unwrap_err().contains(mismatch));
+        resolver.texture_viewed(&other);
+        assert_eq!(found(&other, R16G16_FLOAT), Ok(3), "not of the target");
+        assert_eq!(found(&same, RGBA8), Ok(1), "still the target");
+
+        resolver.released(1, address_of(1));
+        for newest in [&same, &target, &same] {
+            resolver.texture_viewed(newest);
+            assert_eq!(found(&same, RGBA8), Ok(newest.resource), "the newest");
+        }
+    }
+
+    /// What this proves: a resource the title releases takes its note and
+    /// the texture made from it along, and a note of a newer resource at
+    /// its address stays.
+    #[test]
+    fn a_released_resource_takes_its_view_s_note_and_texture_along() {
+        let gpu = require_gpu!(warp());
+        let resolver = resolver(&gpu);
+        let write = STATE_UNORDERED_ACCESS;
+        let [first, second] = [1, 2].map(|n| viewed(n, RGBA8, UNORDERED));
+        resolver.texture_viewed(&first);
+        assert!(named(&resolver, &first, RGBA8, write).is_ok());
+        assert!(resolver.host_target(1).is_some());
+        resolver.released(1, address_of(1));
+        assert!(resolver.host_target(1).is_none());
+        assert!(named(&resolver, &first, RGBA8, write).is_err());
+        assert!(resolver.viewed.lock().unwrap().is_empty());
+
+        resolver.texture_viewed(&first);
+        resolver.texture_viewed(&second);
+        resolver.released(1, address_of(1));
+        let (resource, _) = named(&resolver, &second, RGBA8, write).unwrap();
+        assert_eq!(resource, 2);
     }
 
     /// What this proves (docs/shader-draw-form.md §12.4, 83): a colour
@@ -3183,6 +3630,12 @@ mod tests {
         assert!(!made(barrier(&resolver, 4, STATE_TEXTURE_READ)));
         assert!(resolver.render_target(&colored(4)).is_some());
         assert_eq!(resolver.state(4), held);
+        // A later texture of the resource starts in the state it is used in.
+        let view = fixture::render_target_desc(RGBA8, 0);
+        let later = target(4, TargetKind::RenderTarget, RGBA8, &view);
+        assert!(resolver.render_target(&later).is_some());
+        let states = &resolver.inner.lock().unwrap().states;
+        assert_eq!(states.get(&4), Some(&STATE_RENDER_TARGET));
     }
 
     #[test]

@@ -251,33 +251,70 @@ fn every_image_access_lowers_and_its_worlds_end_and_stop() {
             );
         }
     }
-    let outcomes = corpus::image::outcomes();
+    let refused = corpus::image::outcomes();
     for access in &corpus::image::ACCESSES {
-        let refused: Vec<&str> = outcomes
-            .iter()
-            .filter(|(name, _, ended)| *name == access.name && ended.is_err())
-            .map(|(_, world, _)| *world)
-            .collect();
-        // An S# not run stops every wave with a lane, and an instruction
-        // not run every wave.
-        let worlds = corpus::image::worlds().len();
-        if access.name.contains("not run") {
-            assert_eq!(refused.len(), worlds - 1, "{}", access.name);
-            continue;
+        for (sampler, words) in access.samplers() {
+            let refused: Vec<&str> = refused
+                .iter()
+                .filter(|[name, through, _]| (*name, through) == (access.name, sampler))
+                .map(|[.., world]| *world)
+                .collect();
+            let all = corpus::image::worlds(*words).into_iter();
+            let mut all: Vec<&str> = all.map(|(name, _)| name).collect();
+            let at = format!("{}, {sampler}", access.name);
+            if access.name.contains("without unorm") {
+                assert_eq!(refused, all, "{at}");
+                continue;
+            }
+            // An S# not run stops every wave with a lane, as does an
+            // anisotropic one in a sample with no quads.
+            let gathers = access.name.contains("gather");
+            let sample = access.name.contains("image_sample ");
+            let filters = sampler.contains("one filter") || sampler.contains("a filter not run");
+            if access.samples() && !filters && sampler.contains("not run")
+                || access.samples() && !gathers && filters
+                || sample && sampler.contains("anisotropic")
+            {
+                all.retain(|name| *name != "no lane");
+                assert_eq!(refused, all, "{at}");
+                continue;
+            }
+            let mut want = Vec::new();
+            if access.samples() {
+                // The integer -1 is a NaN as a float, and only a wrapped
+                // coordinate has a largest one.
+                want.extend(["texels", "some lanes' texels", "a NaN coordinate"]);
+                let wraps = sampler.contains("wrapped") && !sampler.contains("down");
+                want.extend(wraps.then_some("one past the snap"));
+            }
+            want.extend(["no image", "another image's T#"]);
+            assert_eq!(refused, want, "{at}");
         }
-        if access.name.contains("without unorm") {
-            assert_eq!(refused.len(), worlds, "{}", access.name);
-            continue;
-        }
-        let mut want = Vec::new();
-        if access.name.contains("sample") || access.name.contains("gather") {
-            // The integer -1 is a NaN as a float, and only a wrapped
-            // coordinate has a largest one.
-            want.extend(["texels", "some lanes' texels", "a NaN coordinate"]);
-            want.extend(access.wraps_across().then_some("one past the snap"));
-        }
-        want.extend(["no image", "another image's T#"]);
-        assert_eq!(refused, want, "{}", access.name);
+    }
+}
+
+#[test]
+fn the_program_of_several_images_stops_at_the_first_not_given() {
+    use corpus::image::{several_worlds, SEVERAL};
+    let lowered = lower_compute(SEVERAL, corpus::STEP_LIMIT);
+    let stored: Vec<bool> = lowered.images().iter().map(|image| image.stored).collect();
+    assert_eq!(stored, [false, false, true, true]);
+    // The loads and the wait are dwords 0 to 10; the sample is at 13 and the
+    // stores at 17 and 19.
+    let stops = [None, Some(11), Some(13), Some(17), Some(19)];
+    for ((name, mut wave), stop) in several_worlds().into_iter().zip(stops) {
+        let ended = corpus::interpreted(&mut wave, SEVERAL, None);
+        let stopped = match ended {
+            Ok(_) => None,
+            Err(Error::Refused {
+                offset, refusal, ..
+            }) => {
+                assert_eq!(refusal, anaconda_wave::image::NOT_GIVEN, "{name}");
+                Some(offset)
+            }
+            Err(other) => panic!("{name}: {other}"),
+        };
+        assert_eq!(stopped, stop, "{name}");
     }
 }
 

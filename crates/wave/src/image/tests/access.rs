@@ -130,7 +130,7 @@ fn a_load_takes_the_selects_past_an_edge_too() {
     let t = t_words(WIDTH, HEIGHT, [6, 1, 0, 4], (0, 0), 9);
     let mut wave = placed(|lane| (if lane == 0 { 1 } else { WIDTH }, 1));
     wave.sgprs[T_SGPR..T_SGPR + 8].copy_from_slice(&t);
-    wave.image = Some(image(t, WIDTH, HEIGHT));
+    wave.images = vec![image(t, WIDTH, HEIGHT)];
     run(&mut wave, LOAD).unwrap();
     let one = 1.0f32.to_bits();
     assert_eq!(data(&wave, 0, 4), [texel(1, 1, 2), one, 0, texel(1, 1, 0)]);
@@ -221,7 +221,7 @@ fn a_stored_small_float_is_rounded_towards_zero() {
 
 /// The image of `wave` after a run.
 fn texels(wave: &Wave64) -> &[[u32; CHANNELS]] {
-    &wave.image.as_ref().unwrap().texels
+    &wave.images[0].texels
 }
 
 #[test]
@@ -297,9 +297,9 @@ fn lanes_storing_to_one_texel_write_in_ascending_order_and_are_counted() {
 fn a_store_is_refused_in_a_read_only_wave_and_through_other_selects() {
     let mut read_only = placed(|_| (0, 0));
     read_only.writable = false;
-    let before = read_only.image.clone();
+    let before = read_only.images.clone();
     assert_eq!(refusal(run(&mut read_only, STORE)), store::READ_ONLY);
-    assert!(read_only.image == before);
+    assert!(read_only.images == before);
     // Whatever EXEC holds: it is the wave's rule.
     read_only.exec = 0;
     assert_eq!(refusal(run(&mut read_only, STORE)), store::READ_ONLY);
@@ -310,14 +310,14 @@ fn a_store_is_refused_in_a_read_only_wave_and_through_other_selects() {
         let t = t_words(WIDTH, HEIGHT, sel, (0, 0), 9);
         let mut wave = placed(|_| (0, 0));
         wave.sgprs[T_SGPR..T_SGPR + 8].copy_from_slice(&t);
-        wave.image = Some(image(t, WIDTH, HEIGHT));
-        let before = wave.image.clone();
+        wave.images = vec![image(t, WIDTH, HEIGHT)];
+        let before = wave.images.clone();
         assert_eq!(
             refusal(run(&mut wave, STORE)),
             store::STORE_SELECT,
             "{sel:?}"
         );
-        assert!(wave.image == before, "{sel:?}");
+        assert!(wave.images == before, "{sel:?}");
     }
 }
 
@@ -351,7 +351,7 @@ fn a_store_keeps_the_channels_its_format_holds() {
         let mut wave = placed(|_| (0, 0));
         wave.exec = 1;
         wave.sgprs[T_SGPR..T_SGPR + 8].copy_from_slice(&t.words());
-        wave.image = Some(image(t.words(), WIDTH, HEIGHT));
+        wave.images = vec![image(t.words(), WIDTH, HEIGHT)];
         for channel in 0..4 {
             wave.set_vgpr(4 + channel, 0, (1.0f32 + 1.0 / 32.0 + 1.0 / 64.0).to_bits());
         }
@@ -374,11 +374,11 @@ fn a_store_keeps_the_channels_its_format_holds() {
             dst_sel: sel,
             ..t
         });
-        let before = wave.image.clone();
+        let before = wave.images.clone();
         assert_eq!(refusal(run(&mut wave, STORE)), why, "{format}");
-        let named = Texture::of(wave.image.as_ref().unwrap().t);
+        let named = Texture::of(wave.images[0].t);
         assert_eq!(named.check_op(ImageOp::Store), Err(why));
-        assert!(wave.image == before);
+        assert!(wave.images == before);
     }
     for (format, _) in STORED_FORMATS {
         assert!(KNOWN_FORMATS.contains(&format), "{format}");
@@ -439,7 +439,7 @@ fn a_gather_gives_one_channel_of_four_texels_from_the_lower_left_round() {
     let t = t_words(WIDTH, HEIGHT, [4, 5, 5, 7], (0, 0), 9);
     let mut nsa = decoyed(between(at));
     nsa.sgprs[T_SGPR..T_SGPR + 8].copy_from_slice(&t);
-    nsa.image = Some(image(t, WIDTH, HEIGHT));
+    nsa.images = vec![image(t, WIDTH, HEIGHT)];
     run(&mut nsa, GATHER_LZ_Z_NSA).unwrap();
     assert_eq!(data(&nsa, 5, 4), round(2, 1));
     // The filters are not looked at (point, one of each kind, anisotropic
@@ -484,19 +484,19 @@ fn each_access_is_refused_by_name_and_writes_nothing() {
         let mut access = |case: &str, want: Refusal, change: &dyn Fn(&mut Wave64)| {
             let mut wave = between(|_| (0.0, 0.0));
             change(&mut wave);
-            let before = wave.image.clone();
+            let before = wave.images.clone();
             let vgprs = results(&wave);
             assert_eq!(refusal(run(&mut wave, line)), want, "{}: {case}", line.0);
-            assert!(wave.image == before && results(&wave) == vgprs, "{case}");
+            assert!(wave.images == before && results(&wave) == vgprs, "{case}");
             named.insert(case.to_string());
         };
         let through = |t: [u32; 8]| {
             move |wave: &mut Wave64| {
                 wave.sgprs[T_SGPR..T_SGPR + 8].copy_from_slice(&t);
-                wave.image = Some(image(t, WIDTH, HEIGHT));
+                wave.images = vec![image(t, WIDTH, HEIGHT)];
             }
         };
-        access("no image", NOT_GIVEN, &|wave| wave.image = None);
+        access("no image", NOT_GIVEN, &|wave| wave.images.clear());
         access("another T#", NOT_GIVEN, &|wave| wave.sgprs[T_SGPR + 7] ^= 1);
         access("an array", TEXTURE_FORM, &through(array));
         let levels = match line == SAMPLE {

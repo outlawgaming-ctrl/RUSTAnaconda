@@ -63,7 +63,11 @@ pub(super) const RESOURCE_TEXTURE2D: u32 = 3;
 /// `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`. The console's description
 /// has the PC's bit: run 334 read it set on all 58 resources whose refused
 /// barrier into unordered access it could trace to a description.
-const ALLOW_UNORDERED_ACCESS: u32 = 4;
+pub const ALLOW_UNORDERED_ACCESS: u32 = 4;
+
+/// `D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL`, the PC's bit too, as the
+/// flags run 334 read hold it.
+pub(super) const ALLOW_DEPTH_STENCIL: u32 = 2;
 
 /// The typeless DXGI formats a depth view may view in a depth format of
 /// their family, as `(resource, view)`: R32G8X24_TYPELESS as
@@ -360,8 +364,13 @@ impl Target {
 
     /// Whether the title may put the resource in unordered access.
     pub fn allows_unordered_access(&self) -> bool {
-        u32_at(&self.resource, in_resource::FLAGS) & ALLOW_UNORDERED_ACCESS != 0
+        allows(&self.resource, ALLOW_UNORDERED_ACCESS)
     }
+}
+
+/// Whether the resource `desc` describes has the resource flag `flag`.
+pub(super) fn allows(desc: &[u8; RESOURCE_DESC_BYTES], flag: u32) -> bool {
+    u32_at(desc, in_resource::FLAGS) & flag != 0
 }
 
 /// The render targets and the depth target `targets` bind in `recording`,

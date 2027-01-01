@@ -51,7 +51,7 @@ fn pass(gpu: &GpuContext, lowered: &Lowered, memory: &Memory) -> Vec<u32> {
     let regions = [Region::of(memory), Region::NONE];
     let launch = lowered
         .layout
-        .mesh_launch(&head(memory), regions, None, FIRST_GROUP);
+        .mesh_launch(&head(memory), regions, FIRST_GROUP);
     let waves = GROUPS as usize * GROUP_WAVES;
     let before = vec![0; waves * lowered.layout.wave_dwords()];
     let image = memory_image(memory);
@@ -311,10 +311,7 @@ impl MeshDraw {
     fn run(&self, gpu: &GpuContext, memory: &Memory, waves: &[u32]) -> Drawn {
         let device = gpu.device();
         let regions = [Region::of(memory), Region::NONE];
-        let launch = self
-            .lowered
-            .layout
-            .launch(&head(memory), regions, None, None);
+        let launch = self.lowered.layout.launch(&head(memory), regions, None);
         let launch = uploaded(device, &launch);
         let bound = uploaded(device, &memory_image(memory));
         let waves = uploaded(device, waves);

@@ -1194,10 +1194,10 @@ method is proven.
   `LAUNCH_BUFFER_VERTICES`, emitted from the Rust constants; vertex
   fetch 6b), and `Layout::launch` fills it when given a buffer, which the
   resolver gives `draw_launch` for each draw whose entry fetches, from
-  the view at its plan's slot (vertex fetch 7b), then the sampled image's
-  header at `LAUNCH_IMAGE`, then the second memory region's header at
-  `LAUNCH_REGION1`, shaped as the first's (all zero with none; after the
-  image header so no earlier offset moved), then at `LAUNCH_MESH_GROUP`
+  the view at its plan's slot (vertex fetch 7b), then where each
+  entry's list of images starts at `LAUNCH_IMAGES` (0 for none; the lists
+  come after all else, §11.10), then the second memory region's header at
+  `LAUNCH_REGION1`, shaped as the first's (all zero with none), then at `LAUNCH_MESH_GROUP`
   the first group of a mesh pass (§12.4 step 3; 0 for every other draw,
   `Layout::mesh_launch` sets it), then at
   `LAUNCH_SITES` the given bits of the
@@ -1366,8 +1366,7 @@ method is proven.
 - Whether one memory region for each draw is enough.
 - Whether the title's sampling pixels only read render targets the host
   drew (a texture no made draw drew to holds none of the title's texels,
-  `Hatch::PlaceholderTexture`), whether one image a program and one view
-  format a texture are enough (§11.10), and whether the console's
+  `Hatch::PlaceholderTexture`), and whether the console's
   bilinear weights and footprint gate are the interpreter's (the sample
   counts `Hatch::ShaderApproximate`).
 - Whether serving methods changes what the title calls next. Slots may
@@ -1818,8 +1817,7 @@ The line, with each part after the first left out when it holds nothing:
 The parts from `sites:` on come from one dataflow pass
 (`provenance.rs`, the shader resources plan's D2 and D5) over the cases
 the survey reaches. It is a report, and one reader: lowering an image
-sample reads it to find where the sample's T# is loaded from and that its
-S# is constant (§11.10).
+access reads it to find where the access's T# is loaded from (§11.10).
 
 - **Values.** Each SGPR dword at each case holds one of: `launch` (the
   launch block's SGPR, unchanged), a constant, `loaded` (a dword of a
@@ -2177,32 +2175,40 @@ Each step is one PR on a branch, names this section, and updates the part of thi
 
 Order of value: the motivating program gets past `s_wqm` after steps 2 and 5, runs p1/p2 after steps 1 and 4, and draws after steps 6 and 7.
 
-### 11.10 Image samples
+### 11.10 Images
 
-Lowering an `image_sample` (built) follows `anaconda_wave::image`: one 2D
-level, bilinear (the title's S#, anisotropic with MAX_ANISO 2, filters
-bilinear when the footprint is isotropic), wrap or clamp per axis.
+Lowering an image access (built) follows `anaconda_wave::image`: one 2D
+level, point or bilinear filters as the S# the wave holds says (the
+title's is anisotropic with MAX_ANISO 2, its filters bilinear when the
+footprint is isotropic), wrap or clamp per axis.
 
-- **Two passes.** The first lowering notes that the program samples. A
-  second runs with what `sample::facts` finds over the first's cases,
-  through the provenance pass (§10.1): the T# must be one scalar load's
-  run of eight dwords through launch SGPR `n` with `n + 1` or a high half
-  of 0, at a constant offset and with no offset register (the site,
-  `ImageSite`), and the S# four constants. Else the sample stops by name
-  (`DESCRIPTOR_NOT_TRACED`, `SAMPLER_SOURCE`); a point-filtered S#
-  (`FILTER_NOT_LOWERED`) and every sample after a program's first
-  (`SECOND_SITE`, so each sample helper has one call site) stop too.
-  A program that samples nothing lowers to the same text as before.
-- **The image.** One `Texture2D<float4>` at t2 (`IMAGE_REGISTER`), read
-  with `Load` only, never `Sample`: four texels and the interpreter's
-  weights, in its order of single-float operations (`precise`, denormals
-  flushed as D3D does; the interpreter flushes them too, `image::ftz`).
-  A wrapped coordinate is snapped to 256ths in integers; one whose fixed
-  point reaches 2^31 stops the lane (`float::NAN`, `image::SNAP_LIMIT`).
-- **The launch header.** The launch block holds the image's T# words and
-  level size after the buffer header (`LAUNCH_IMAGE`). A lane whose
-  loaded T# is not those words stops (`image::NOT_GIVEN`): the host bound
-  the texture for those words only.
+- **Two passes.** The first lowering notes that the program holds image
+  accesses. A second runs with what `sample::facts` finds over the first's
+  cases, through the provenance pass (§10.1): each T# must be one scalar
+  load's run of eight dwords through launch SGPR `n` with `n + 1` or a high
+  half of 0, at a constant offset and with no offset register (the site,
+  `ImageSite`), else the access stops by name (`DESCRIPTOR_NOT_TRACED`).
+  The S# may come from anywhere: the entry tests and decodes it as it runs.
+  A program with no image lowers to the same text as before.
+- **The images.** Accesses of one site name one image
+  (`Lowered::images`). Those read are `Texture2D<float4>` from t7 on
+  (`IMAGE_REGISTER`), at most 64 (`IMAGES_READ`); those a compute program
+  stores to `RWTexture2D<float4>` from u10 on (`WRITABLE_IMAGE_REGISTER`),
+  at most 16 (`IMAGES_STORED`). An image past those, and one a program both
+  reads and stores to, stops its accesses by name (`TOO_MANY_IMAGES`,
+  `READ_AND_STORED`). A texel is read with `Load` only, never `Sample`: a
+  sample reads four and blends them by the interpreter's weights, in its
+  order of single-float operations (`precise`, denormals flushed as D3D
+  does; the interpreter flushes them too, `image::ftz`). A wrapped
+  coordinate is snapped to 256ths in integers; one whose fixed point
+  reaches 2^31 stops the lane (`float::NAN`, `image::SNAP_LIMIT`).
+- **The launch block.** After all else it holds two lists (`give_images`),
+  the vertex or compute entry's and the pixel entry's, with the place of
+  each at `LAUNCH_IMAGES`: for each image its T# words and level size, all
+  zero for one the host does not give. A lane whose loaded T# is not those
+  words stops (`image::NOT_GIVEN`): the host bound the texture for those
+  words only. So an image that cannot be given stops only the lanes that
+  reach it, and the draw or dispatch is still made.
 - **The footprint.** For a lane whose coordinates are p2 of one attribute
   channel on J over p1 on I (`input::Tag`), the gradient along x is
   `(P10 * dI/dx + P20 * dJ/dx) * texels`, and along y the same with dy,
@@ -2216,36 +2222,44 @@ bilinear when the footprint is isotropic), wrap or clamp per axis.
   between them and only narrowed between the p2 and the sample. A sample
   that fails it, or with no barycentrics, stops every lane with
   `launch::LOD_FROM_QUAD`.
-- **The host.** A render target entry carries its resource's title
-  address (`Target::address`). The resolver reads the eight dwords where
-  the wave loads them (`resolve::image_address`), finds the texture made
-  for the target at the T#'s base, checks the T# is the one device
-  method 18 wrote for it (`shader_view::sampled`) and that the title's
-  barriers left it readable by a pixel shader, and binds one SRV of it
-  from a shader-visible heap at root parameter 5 (`IMAGE_ROOT`). Any
-  failure drops the draw (`Unresolved::Image`, logged once a
-  description). A mip level no made draw drew to, or none since the title
-  put the texture or a part of it in unordered access, counts
-  `Hatch::PlaceholderTexture`. Of targets laid over one address, a T#
-  there names the one last bound or cleared.
 - **The other accesses** (§12.4 step 84). `image_sample_lz`,
   `image_gather4_lz`, `image_load` and `image_store` go through the same
-  passes, header and refusals, and look at no footprint. The sample blends
+  passes, lists and refusals, and look at no footprint. The sample blends
   as above; the gather gives the channel its dmask names of the same four
   texels, whatever the filter, lower left, lower right, upper right, upper
   left. The load reads the texel its integers name, 0 past an edge. The
-  store declares the image `RWTexture2D<float4>` at u10
-  (`WRITABLE_IMAGE_REGISTER`) in its place, and writes each active lane's
-  texel, lowest lane first, each channel what the T#'s format holds of it
-  (its nearest step, by `image_stored`, or a small float, which the host
-  rounds towards zero)
+  store writes each active lane's texel, lowest lane first, each channel
+  what the T#'s format holds of it (its nearest step, by `image_stored`, or
+  a small float, which the host rounds towards zero)
   and 0 where the dmask names none; past an edge it writes nothing.
-- **Shortcuts.** One image access a program; pixel entries only (a vertex
-  or compute program with one is refused, `DrawError::VertexImage` and
-  `ComputeImage`); bilinear only; a fixed heap of 1,024 views, each kept
-  until its resource is released. Since §12.4 step 83 the T# may name any
-  one mip level, in 16 formats; one of several levels is refused
-  (`SampleMismatch::Levels`).
+- **The host** (§12.4 steps 83 and 87). For each image of an entry the
+  resolver reads the eight dwords where the wave loads them
+  (`resolve::image_address`) and finds the texture at the T#'s base: the
+  one last bound as a target, cleared or stored to there, if the T# is one
+  of it, else that of the newest texture view the title made there (device
+  methods 18 and 19, `Resolve::texture_viewed`). The T# must be the one
+  those methods write for it (`shader_view::sampled`, and `stored` for a
+  store, whose format the host must store to), and the title's barriers must
+  have left it in the state the entry uses it in. A failure is logged once
+  an image (`Said::ImageNotGiven`). An entry's views lie together in one
+  shader-visible heap of 65,536, used anew each execute, and are bound as one
+  table: at root parameter 8 for a vertex entry (`VERTEX_IMAGE_ROOT`), 5 for
+  a pixel entry (`IMAGE_ROOT`), and 3 for a compute entry and a mesh pass's
+  waves (`COMPUTE_IMAGE_ROOT`). A program that stores takes a second root
+  signature, whose table has the 16 stored images too, null views where it
+  has fewer.
+- **Textures nothing wrote.** Only a store makes the texture of a resource
+  that was never a target; a read of one gets a null view, whose texels are
+  0. A draw or dispatch that reads a mip level no made draw drew to and no
+  made dispatch stored to, or none since the title put the texture or a part
+  of it in unordered access, counts `Hatch::PlaceholderTexture`.
+- **Limits.** One mip level a T# (`SampleMismatch::Levels`), in the formats
+  of §12.4 step 83. A program that reads, through a second T#, a texture
+  while it is open for unordered access is not given it. A resource whose
+  flags allow both a depth target and unordered access is a depth texture on
+  the host, so a store to it is not given. A view counts from the title's
+  call, not from its place in the lists. Textures the title loads from its
+  files are not uploaded: they read as 0, counted as above.
 
 ### 11.9 Open questions that need a run on the PC
 
@@ -2398,9 +2412,8 @@ compute, and drawn from what the waves exported.
    other draws. A dispatch runs in passes of at most
    `MESH_GROUPS_PER_PASS` (64, proposed, not measured) groups, each with
    its own launch block (`mesh_pass_launch`, which carries the draw's
-   SGPRs, regions and the pixel entry's sampled image); a mesh program
-   that samples has no compute entry (`DrawError::VertexImage`, images in
-   compute are step 5), so a pass binds no image table; each pass dispatches exactly two
+   SGPRs, regions and images; until step 87 a mesh program of images had no
+   compute entry); each pass dispatches exactly two
    waves a group into one default-heap `waves` buffer a resolver keeps,
    grown to the largest pass (so it is not cleared: the assembly entry
    reads no wave the pass did not write), turns it into a non-pixel
@@ -3159,12 +3172,9 @@ compute, and drawn from what the waves exported.
    passes over such a slot whatever it holds, so no region is opened for
    a buffer view there, and checks every other slot as before (a table
    not read is still refused). An image instruction the lowering does
-   not run (its T# not traced, or point-filtered) still stops the wave by
-   its own name. A traced bilinear sample is lowered, and a compute
-   program with one is refused whole at pipeline creation as
-   `ComputeImage` ("a compute program reads or writes an image"), before any
-   slot is checked. So the acceptance run looks for both
-   `ComputeDescriptor` and that refusal for the program. A dispatch is also given up to three memory regions
+   not run (its T# not traced) still stops the wave by
+   its own name. (Until step 87 a compute program of a traced image was
+   refused whole.) A dispatch is also given up to three memory regions
    (`COMPUTE_REGIONS`), not two: `dispatch_regions` gives the table's
    region, then for each named buffer no region given holds the region
    at its address, and refuses a buffer past the third
@@ -7748,17 +7758,15 @@ compute, and drawn from what the waves exported.
     - A program that only the lowering refuses, one that samples an image, which
       has no compute entry, is now refused `PipelineNotMade` at its dispatches and
       not `ComputeUndescribed`, logged once with why. None of the 57 refusals run
-      334 logged was one. Two kinds of run still lower every program in its
-      create call, and tell such a one there as before: a survey run, which says
-      there what stops each entry, and one that makes pipelines at creation, which
-      counts it `Hatch::PipelineMissing`.
+      334 logged was one, and since step 87 no program is: one of images has an
+      entry. A survey run still lowers every program in its create call, and says
+      there what stops each entry.
     - Gone: the store of untaken entries and the bound on texts compiling, with
       `ANACONDA_COMPUTE_ENTRIES_MIB`, `ANACONDA_COMPILE_TEXT_MIB`,
       `Hatch::ComputeEntryRebuilt` and `Hatch::ComputeCompileDeferred`. The RAM
       cap's shed drops draw text only.
     - In the log, `compute entry made` comes from the job, so only for programs a
-      dispatch used (in the two kinds of run above the create call says it too).
-      The tally says
+      dispatch used (in a survey run the create call says it too). The tally says
       how many programs have an entry (`with an entry`). `compute entries` is gone
       from the title calls line. From the measure lines went `compute entries
       left`, `compute entries compiled again`, the key bytes `compiled`, `compute
@@ -7767,7 +7775,7 @@ compute, and drawn from what the waves exported.
       code too.
     Proof: compiled for Linux and Windows; unit tests that a program's lowering
     is handed out once and outlives the title's code, that its create call lowers
-    nothing but in the two kinds of run above, that a refused program leaves none,
+    nothing but in a survey run, that a refused program leaves none,
     that the create call's check gives the lowering's reason, that the host is
     told all an entry holds, that a text is made once, that no job is held while
     another makes its text or a different one, that a text whose maker stopped is
@@ -7971,18 +7979,12 @@ compute, and drawn from what the waves exported.
     call are lowered as any other's: they, and an `image_sample` there before
     this step, were passed over without a stop until the review found it.
 
-    **What the title sees before step 87.** A program still has one image
-    access, the first by dword, and a vertex or compute entry none (§11.10).
-    A vertex or compute program whose first access is one of these four, or an
-    `image_sample` with its addresses apart, was made before and stopped its
-    lanes there; it is now refused whole by name (`DrawError::VertexImage`,
-    `ComputeImage`), unless its T# is not traced or its S# not taken, which
-    still stop the lanes. A pixel program whose first access is one of them
-    no longer lowers an `image_sample` after it. So step 87 follows at once.
+    A program had one image access, the first by dword, and a vertex or
+    compute entry none, until step 87.
 
     **Left out:** 3D, array and multisampled images, several levels,
     `image_load_mip`, the `_l`, `_b`, `_c` and `_o` forms, 16-bit addresses
-    and data, and point filters in the lowering.
+    and data, and point filters in the lowering (built in step 87).
 
     Proof: unit tested in the interpreter (each access inside and past each
     edge, selects, dmask, NSA addresses, data ending at v255, the steps a
@@ -7994,6 +7996,59 @@ compute, and drawn from what the waves exported.
     loaded back: run in a container by the real FXC on a software adapter,
     and written for WARP. Seen failing there: a gather's point filter
     refused, a footprint asked of a level-zero sample, a gather's order, a
-    store without the half step or with another format's steps, a load's and a store's channels taken by position, the T# not
-    compared, the second address taken from the next VGPR, and stores highest
+    store without the half step or with another format's steps, a load's and a
+    store's channels taken by position, the T# not compared, the second address taken from the next VGPR, and stores highest
     lane first. Not run in the game.
+87. Built, several images a program, in vertex, pixel, mesh and compute
+    entries (§11.10): up to 64 read and 16 stored to, where a program had one
+    image read by a pixel entry. About half of the scene's pixel programs
+    name more than one (up to 10), 41 vertex or mesh programs load from one,
+    and its compute programs read up to 41 and store to up to 11. The
+    interpreter's wave is given any number of images too and finds each by
+    its T#.
+
+    - The S# is read as the program runs, from wherever it was loaded, and
+      point filters are lowered: most of the scene's S#s come from memory.
+      Coordinates are flushed and refused alike with either filter.
+    - A compute entry reads and stores to textures, which step 83 left out.
+      A dispatch notes each mip level it stored to as written, so what reads
+      it later is no placeholder, and ends with a barrier on each of them.
+    - A texture that was never a target is found by the views the title makes
+      of it, and made on the host when something first stores to it.
+    - An image that cannot be given stops only the lanes that reach it.
+      Before, it dropped the whole draw (`Unresolved::Image`, gone). So draws
+      refused before are made, many of them from textures the title loads,
+      which read as 0: `Hatch::PlaceholderTexture` counts them, and made
+      dispatches now too. It may rise by much.
+    - `DrawError::VertexImage` and `ComputeImage` are gone: no compute
+      program is refused by the lowering.
+    - Each `s_load`'s local array starts at zero. Without that FXC refused a
+      vertex entry whose path hangs on a loaded value (X4580, `SV_Position`
+      not written on every path), images or none.
+
+    Measured on the development machine's own compilers, an entry of 41 loads
+    each from its own image takes DXC 1.3 s (every entry's compiler by
+    default), and one of 10 about 0.2 s. FXC takes over 25 s for the 10 and
+    had not finished the 41 in 50 s; it compiles entries only without DXC.
+
+    **Left out:** uploading the textures the title loads from its files, an
+    image a program both reads and stores to, a read of a texture that is
+    open for unordered access, several levels, arrays and integer formats.
+
+    Proof: unit tested in the interpreter, the lowering and the host's
+    resolver. Nine image accesses, each that samples with nine S#s loaded
+    from memory, and a program of four images, two of them stored to, with
+    all given and with each in turn not, compared with the interpreter wave by
+    wave and lane by lane, with what the stores left. End to end
+    through the title's own lists, a dispatch stores to two textures, one at
+    its second mip level, and a later dispatch, a vertex and pixel draw and a
+    mesh draw each draw or count only what it left there. These ran in a
+    container with the real FXC on a software adapter, and are written for
+    WARP. Seen failing without its rule, each: the tables swapped or not
+    bound, the heap not set, the lists swapped, the level of a view, the
+    levels written, the placeholder count, the texture last stored to, a
+    store's format, a read that makes a texture, the state, the heap's end
+    and its reuse, and the array's zeros. Not proven by a test: the barrier
+    after a store, which a software adapter does not need. Not run in the
+    game. To read from the next run: the `not given` lines by reason, the
+    placeholder count, and the compute programs that stop at an image.

@@ -280,7 +280,7 @@ fn three_inputs() -> Result<Option<VertexInputs>, InputRefusal> {
 }
 
 #[test]
-fn an_image_access_behind_the_fetch_makes_no_vertex_entry() {
+fn an_image_access_behind_the_fetch_is_in_the_vertex_entry() {
     // `s_load_dwordx8 s[8:15], s[8:9], 0x0`, then each into v20 on, which
     // nothing wrote before, at v[4:5].
     const LOAD_T: [u32; 2] = [0xf40c_0204, 0xfa00_0000];
@@ -302,8 +302,12 @@ fn an_image_access_behind_the_fetch_makes_no_vertex_entry() {
         let (lowered, fetch) =
             vertex_lowering(&program, &three_inputs(), Some(&layout), STEP_LIMIT);
         assert_eq!(fetch, Some(plan_of(&three_layout())), "{name}");
-        let refused = Err(DrawError::VertexImage);
-        assert_eq!(lowered.vertex(&Launch::default()), refused, "{name}");
+        assert_eq!(lowered.images().len(), 1, "{name}");
+        let launch = Launch {
+            vertex_index: Some(0),
+        };
+        let vertex = lowered.vertex(&launch).unwrap();
+        assert!(vertex.contains("Texture2D<float4> image0 :"), "{name}");
     }
 }
 

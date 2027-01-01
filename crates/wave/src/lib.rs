@@ -167,9 +167,9 @@ pub struct Wave64 {
     /// Whether the wave is a pixel's, whose launched lanes' quads hold
     /// helper lanes (see [`launch`]).
     pub pixel_quads: bool,
-    /// The image level an image access reads or writes, if the wave is
-    /// given one (see [`image`]).
-    pub image: Option<image::Image>,
+    /// The image levels the wave's image accesses read and write, each
+    /// found by its T# (see [`image`]).
+    pub images: Vec<image::Image>,
     /// The value every texel an image gather reads is assumed to hold, if
     /// the wave is given one (see [`image`]): a compute wave is launched
     /// with [`image::FAR_DEPTH`] ([`compute::launch`]).
@@ -322,7 +322,7 @@ impl Wave64 {
             past_bound_zeroed: 0,
             launched: LANES,
             pixel_quads: false,
-            image: None,
+            images: Vec::new(),
             gather_assumed: None,
             alloc: None,
             lds: None,

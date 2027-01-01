@@ -17,13 +17,17 @@
 //! RGBA8 resource run 132 showed, and no unordered-access view). Every
 //! other form is refused.
 
-use super::target::RESOURCE_TEXTURE2D;
+use super::target::{
+    allows, TargetKind, ALLOW_DEPTH_STENCIL, ALLOW_UNORDERED_ACCESS, RESOURCE_TEXTURE2D,
+};
 use super::u32_at;
 use super::view::{
     DEFAULT_COMPONENT_MAPPING, DESCRIPTOR_BYTES, RESOURCE_DESC_BYTES, UNORDERED_DESC_BYTES,
 };
 use anaconda_texture::{Description, DESCRIPTION_BYTES};
-use anaconda_wave::image::{Texture, CHANNELS, IMG_2D, KNOWN_FORMATS, SEL_0, SEL_1, SEL_X};
+use anaconda_wave::image::{
+    ImageOp, Texture, CHANNELS, IMG_2D, KNOWN_FORMATS, SEL_0, SEL_1, SEL_X,
+};
 
 /// The bytes of the view description the title passes: a
 /// `D3D12_SHADER_RESOURCE_VIEW_DESC`, its union at 0x10 (8-aligned for
@@ -259,6 +263,35 @@ impl TextureView {
     }
 }
 
+/// The resource a [`TextureView`] is of, as the title's device call tells
+/// the GPU side: what a T# naming its address may mean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Viewed {
+    /// The resource object, by its address.
+    pub resource: u64,
+    /// The title address of its memory.
+    pub address: u64,
+    /// Its `D3D12_RESOURCE_DESC`.
+    pub desc: [u8; RESOURCE_DESC_BYTES],
+}
+
+impl Viewed {
+    /// The kind of target the title may bind it as: a depth one where its
+    /// description allows that, which D3D12 allows no other target.
+    pub fn kind(&self) -> TargetKind {
+        if allows(&self.desc, ALLOW_DEPTH_STENCIL) {
+            TargetKind::Depth
+        } else {
+            TargetKind::RenderTarget
+        }
+    }
+
+    /// Whether the title may put it in unordered access.
+    pub fn allows_unordered_access(&self) -> bool {
+        allows(&self.desc, ALLOW_UNORDERED_ACCESS)
+    }
+}
+
 /// The T# the host writes for a view in `format` of the mip levels `first`
 /// to `last` of the resource described by `d` at `address`, or `None` when
 /// the resource is not one the taken form views or the T# cannot hold it.
@@ -292,8 +325,8 @@ fn image(
     (Texture::of(texture.words()) == texture).then_some(texture)
 }
 
-/// Why a T# a draw's sample loads is not a view of the target found at
-/// its base address ([`sampled`]).
+/// Why a T# a shader loads is not a view of the texture found at its base
+/// address ([`sampled`], [`stored`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SampleMismatch {
     /// No served view format reads the resource's format as the T#'s, or a
@@ -301,6 +334,9 @@ pub enum SampleMismatch {
     Format,
     /// The T# names several mip levels, which a sample would choose among.
     Levels,
+    /// No `image_store` runs through the T#: one into its format, or with
+    /// its channel selects ([`stored`]).
+    Stored,
     /// The words are not a T# the host writes for a view of it: another
     /// size, channel select, tiling or type, or a level it lacks.
     Texture,
@@ -311,6 +347,7 @@ impl std::fmt::Display for SampleMismatch {
         f.write_str(match self {
             SampleMismatch::Format => "no served view format matches the T# and the resource",
             SampleMismatch::Levels => "the T# names several mip levels",
+            SampleMismatch::Stored => "no store runs through the T#'s format or selects",
             SampleMismatch::Texture => "the T# is not the one the host writes for the resource",
         })
     }
@@ -355,6 +392,16 @@ pub fn sampled(words: [u32; 8], address: u64, d: &Description) -> Result<HostVie
         }),
         _ => Err(SampleMismatch::Texture),
     }
+}
+
+/// As [`sampled`], the host unordered access view of a T# a store writes
+/// through: one a wave's `image_store` runs
+/// (`anaconda_wave::image::Texture::check_op`), so its format is one a host
+/// stores to.
+pub fn stored(words: [u32; 8], address: u64, d: &Description) -> Result<HostView, SampleMismatch> {
+    let view = sampled(words, address, d)?;
+    let checked = Texture::of(words).check_op(ImageOp::Store);
+    checked.map(|()| view).map_err(|_| SampleMismatch::Stored)
 }
 
 /// Descriptions as the call site builds them, for this crate's tests and
@@ -402,7 +449,7 @@ pub mod fixture {
 
 #[cfg(test)]
 mod tests {
-    use super::super::target::fixture::{texture_desc, with, SIDE};
+    use super::super::target::fixture::{texture_desc, with, with_flags, SIDE};
     use super::fixture::*;
     use super::*;
 
@@ -554,6 +601,9 @@ mod tests {
         ];
         // An integer texture is not one of floats, so no sample reads it.
         let integers = [5, 11, 20];
+        // What a store runs through: no sRGB, no stencil, and the selects in
+        // turn, which A8 and B8G8R8A8 are not.
+        let stores = [2, 10, 16, 21, 26, 28, 34, 35, 41, 49, 54, 56, 61];
         for (view, typeless, image, selects) in forms {
             for resource in [view, typeless] {
                 let (t, read) = written(view, resource).expect("a served format");
@@ -570,6 +620,12 @@ mod tests {
                 };
                 assert_eq!(read, want, "{view} over {resource}");
                 assert_eq!(t.check().is_ok(), want.is_ok(), "the wave agrees on {view}");
+                let d = description(&texture_desc(resource, 1, 1));
+                let want = match want {
+                    Ok(_) if !stores.contains(&view) => Err(SampleMismatch::Stored),
+                    other => other,
+                };
+                assert_eq!(stored(t.words(), ADDRESS, &d), want, "{view} stored");
             }
             assert!(written(typeless, typeless).is_none() || typeless == view);
         }
@@ -659,6 +715,26 @@ mod tests {
             assert_eq!(unordered(&refused, &desc), None, "{refused:x?}");
         }
         assert_eq!(unordered(&good, &texture_desc(R8G8B8A8_UNORM, 2, 1)), None);
+    }
+
+    #[test]
+    fn a_viewed_resource_s_flags_say_what_target_it_may_be() {
+        for (flags, kind, unordered) in [
+            (0, TargetKind::RenderTarget, false),
+            (0x30_0001, TargetKind::RenderTarget, false),
+            (0x30_0004, TargetKind::RenderTarget, true),
+            (0x100_0002, TargetKind::Depth, false),
+            (0x100_0006, TargetKind::Depth, true),
+        ] {
+            let desc = with_flags(texture_desc(R8G8B8A8_UNORM, 1, 1), flags);
+            let viewed = Viewed {
+                resource: RESOURCE,
+                address: ADDRESS,
+                desc: desc.try_into().unwrap(),
+            };
+            let said = (viewed.kind(), viewed.allows_unordered_access());
+            assert_eq!(said, (kind, unordered), "{flags:#x}");
+        }
     }
 
     #[test]

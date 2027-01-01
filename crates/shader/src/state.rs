@@ -178,28 +178,24 @@ pub(crate) const LAUNCH_BUFFER_STRIDE: usize = LAUNCH_BUFFER + PAIR_DWORDS;
 pub(crate) const LAUNCH_BUFFER_VERTICES: usize = LAUNCH_BUFFER_STRIDE + 1;
 /// Dwords of the buffer header.
 const BUFFER_DWORDS: usize = LAUNCH_BUFFER_VERTICES + 1 - LAUNCH_BUFFER;
-/// Then the image an image access reads or writes as `image0` (t2, or u10
-/// written), [`IMAGE_DWORDS`] long: 1 when one is bound, else 0, then the
-/// eight T# words the host checked it against ([`LAUNCH_IMAGE_WORDS`]),
-/// then its width and its height ([`LAUNCH_IMAGE_SIZE`]). All zero with
-/// none. The lowered access runs only for exactly those words (`emit.rs`).
-pub(crate) const LAUNCH_IMAGE: usize = LAUNCH_BUFFER + BUFFER_DWORDS;
-/// The image header's T# words.
-pub(crate) const LAUNCH_IMAGE_WORDS: usize = LAUNCH_IMAGE + 1;
-/// The image header's width; its height follows.
-pub(crate) const LAUNCH_IMAGE_SIZE: usize = LAUNCH_IMAGE_WORDS + T_DWORDS;
+/// Then where the block's two lists of images start, 0 for none: that of
+/// the vertex entry, the mesh pass's compute entry or the compute entry,
+/// then that of the pixel entry of the same draw ([`give_images`]).
+pub(crate) const LAUNCH_IMAGES: usize = LAUNCH_BUFFER + BUFFER_DWORDS;
+/// How many lists.
+const IMAGE_LISTS: usize = 2;
 /// Dwords of a T#.
-const T_DWORDS: usize = 8;
-/// Dwords of the image header.
-const IMAGE_DWORDS: usize = LAUNCH_IMAGE_SIZE + PAIR_DWORDS - LAUNCH_IMAGE;
+pub(crate) const T_DWORDS: usize = 8;
+/// Dwords an image takes in its list: the T# words the host checked it
+/// against, then its width and height, all zero for one not given. An
+/// access runs only for exactly those words (`emit.rs`).
+pub(crate) const IMAGE_DWORDS: usize = T_DWORDS + 2;
 /// Then the header of the second memory region a shader reads as
 /// `memory1` (t3), shaped as the first's ([`LAUNCH_REGION`]): the title
 /// region of the draw's first descriptor table, when that is not the
-/// first region. All zero with none. It comes after the image header so
-/// the offsets before it did not move.
-pub(crate) const LAUNCH_REGION1: usize = LAUNCH_IMAGE + IMAGE_DWORDS;
-/// The SRV register (`t3`) of `memory1`, the second region's dwords; t2 is
-/// the sampled image's (`IMAGE_REGISTER`).
+/// first region. All zero with none.
+pub(crate) const LAUNCH_REGION1: usize = LAUNCH_IMAGES + IMAGE_LISTS;
+/// The SRV register (`t3`) of `memory1`, the second region's dwords.
 pub const MEMORY1_REGISTER: u8 = 3;
 /// Then the number of the first group a mesh or compute pass runs: a
 /// mesh pass's compute entry's thread `x` runs wave `x % 2` of group
@@ -223,12 +219,10 @@ pub(crate) const LAUNCH_GROUP_SGPR: usize = LAUNCH_FIRST_GROUP + 1;
 /// wide compute entry ([`COMPUTE_REGIONS`]) goes on with the header of
 /// each region after the third, in order ([`launch_region`]).
 pub(crate) const LAUNCH_REGION2: usize = LAUNCH_GROUP_SGPR + 1;
-/// Where the rest of the tail starts: the given bits of the program's
-/// scalar-load sites, one bit a site and 32 to a dword, then each site's
-/// dwords in site order (shader resources plan D1). No program has sites
-/// yet, so today the block ends here; a wide compute entry's block ends
-/// after its last region's header, where its sites would start.
-pub(crate) const LAUNCH_SITES: usize = LAUNCH_REGION2 + REGION_DWORDS;
+/// Where the rest of the tail starts: the lists of images
+/// ([`give_images`]). In a wide compute entry's block they start after its
+/// last region's header.
+pub(crate) const LAUNCH_END: usize = LAUNCH_REGION2 + REGION_DWORDS;
 
 /// The memory regions a compute program's waves are given at most:
 /// `memory` to `memory7`, by its wide entry
@@ -298,9 +292,8 @@ pub const DRAW_PRIM_MASK: u32 = 0x0000_a5a5;
 /// The launch block of a replayed draw (§9.9 step 8) whose entries take
 /// each `(sgpr, value)` of `sgprs` and the primitive mask in
 /// `s[prim_mask_sgpr]` (none for a draw with no pixel stage), read `regions` as `memory` and `memory1`
-/// ([`Layout::launch`]), fetch their
-/// vertices from `buffer` (all zero with none) and sample the image bound
-/// for the T# `image`, if any. Every other SGPR is 0. The
+/// ([`Layout::launch`]) and fetch their
+/// vertices from `buffer` (all zero with none). Every other SGPR is 0. The
 /// scalar head does not depend on the program's layout, as
 /// [`Layout::launch`] keeps only the head.
 ///
@@ -311,9 +304,30 @@ pub fn draw_launch(
     prim_mask_sgpr: Option<u8>,
     regions: [Region; 2],
     buffer: Option<&Buffer>,
-    image: Option<[u32; 8]>,
 ) -> Vec<u32> {
-    Layout::default().launch(&launched(sgprs, prim_mask_sgpr), regions, buffer, image)
+    Layout::default().launch(&launched(sgprs, prim_mask_sgpr), regions, buffer)
+}
+
+/// Gives `block`, a launch block, the images its entries' accesses name:
+/// `first` those of the vertex entry, the mesh pass's compute entry or the
+/// compute entry, `pixel` those of the pixel entry, each in the order of its
+/// program's images ([`Lowered::images`](crate::Lowered::images)) by the T#
+/// words of the image bound, or `None` for one not given. An entry whose
+/// program names an image must be given them all: its accesses read their
+/// places in the list.
+pub fn give_images(block: &mut Vec<u32>, first: &[Option<[u32; 8]>], pixel: &[Option<[u32; 8]>]) {
+    for (list, images) in [first, pixel].into_iter().enumerate() {
+        if images.is_empty() {
+            continue;
+        }
+        block[LAUNCH_IMAGES + list] = block.len() as u32;
+        for image in images {
+            let words = image.unwrap_or_default();
+            let (width, height) = image.map_or((0, 0), |t| Texture::of(t).level_size());
+            block.extend(words);
+            block.extend([width, height]);
+        }
+    }
 }
 
 /// The launch block of one pass of a replayed mesh draw
@@ -327,11 +341,10 @@ pub fn mesh_pass_launch(
     sgprs: &[(u8, u32)],
     prim_mask_sgpr: Option<u8>,
     regions: [Region; 2],
-    image: Option<[u32; 8]>,
     first_group: u32,
 ) -> Vec<u32> {
     let wave = launched(sgprs, prim_mask_sgpr);
-    Layout::default().mesh_launch(&wave, regions, image, first_group)
+    Layout::default().mesh_launch(&wave, regions, first_group)
 }
 
 /// The launch block of one pass of a replayed compute dispatch (compute
@@ -577,13 +590,12 @@ impl Layout {
     }
 
     /// The launch block (`launch`, t1) of a draw or dispatch that launches
-    /// `wave`, binds `regions` as `memory` and `memory1`, fetches its
-    /// vertices from `buffer` and binds as `image0` an image for the T#
-    /// `image`: the scalar head of the state [`store`](Layout::store)
-    /// makes of `wave`, then the tail: the first region's header
-    /// ([`LAUNCH_REGION`]), then the buffer header ([`LAUNCH_BUFFER`]),
-    /// all zero with no buffer, then the image header ([`LAUNCH_IMAGE`]),
-    /// the size its base level's, all zero with no image, then the second
+    /// `wave`, binds `regions` as `memory` and `memory1` and fetches its
+    /// vertices from `buffer`: the scalar head of the state
+    /// [`store`](Layout::store) makes of `wave`, then the tail: the first
+    /// region's header ([`LAUNCH_REGION`]), then the buffer header
+    /// ([`LAUNCH_BUFFER`]), all zero with no buffer, then no list of images
+    /// ([`LAUNCH_IMAGES`], which [`give_images`] gives), then the second
     /// region's header ([`LAUNCH_REGION1`]), [`Region::NONE`] for none,
     /// then the first mesh group ([`LAUNCH_FIRST_GROUP`]), 0: a mesh pass's
     /// block is [`mesh_launch`](Layout::mesh_launch)'s. This is the only
@@ -594,7 +606,6 @@ impl Layout {
         wave: &Wave64,
         [region, region1]: [Region; 2],
         buffer: Option<&Buffer>,
-        image: Option<[u32; 8]>,
     ) -> Vec<u32> {
         let mut block = self.store(wave);
         block.truncate(LAUNCH_REGION);
@@ -607,38 +618,23 @@ impl Layout {
                 buffer.vertices(),
             ]
         }));
-        block.extend(image.map_or([0; IMAGE_DWORDS], |words| {
-            let (width, height) = Texture::of(words).level_size();
-            let mut header = [0; IMAGE_DWORDS];
-            header[0] = 1;
-            header[1..=T_DWORDS].copy_from_slice(&words);
-            header[T_DWORDS + 1..].copy_from_slice(&[width, height]);
-            header
-        }));
+        block.extend([0; IMAGE_LISTS]);
         block.extend(region1.header());
         // No pass's first group, nor a compute group's SGPR.
         block.extend([0, 0]);
         // A third region is a compute pass's only.
         block.extend(Region::NONE.header());
-        debug_assert_eq!(block.len(), LAUNCH_SITES, "no sites yet");
+        debug_assert_eq!(block.len(), LAUNCH_END);
         block
     }
 
     /// The launch block of a mesh pass whose first group is `first_group`
     /// (docs/shader-draw-form.md §12.3): [`launch`](Layout::launch)'s with
-    /// no vertex buffer, the T# `image` the pass's pixel entry samples, if
-    /// any, and `first_group` at [`LAUNCH_FIRST_GROUP`]. Its head is what
-    /// every wave of the pass is launched with before its place in its
-    /// group is set; the waves read no image (a program that samples has
-    /// no compute entry, [`Lowered::mesh_waves`](crate::Lowered::mesh_waves)).
-    pub fn mesh_launch(
-        &self,
-        wave: &Wave64,
-        regions: [Region; 2],
-        image: Option<[u32; 8]>,
-        first_group: u32,
-    ) -> Vec<u32> {
-        let mut block = self.launch(wave, regions, None, image);
+    /// no vertex buffer and `first_group` at [`LAUNCH_FIRST_GROUP`]. Its
+    /// head is what every wave of the pass is launched with before its place
+    /// in its group is set.
+    pub fn mesh_launch(&self, wave: &Wave64, regions: [Region; 2], first_group: u32) -> Vec<u32> {
+        let mut block = self.launch(wave, regions, None);
         block[LAUNCH_FIRST_GROUP] = first_group;
         block
     }
@@ -647,7 +643,7 @@ impl Layout {
     /// `first_group` and whose waves take their group's number in
     /// `s[group_sgpr]` ([`Lowered::compute_waves`](crate::Lowered::compute_waves)):
     /// [`launch`](Layout::launch)'s for the first two of `regions`, with
-    /// no vertex buffer and no image, `first_group` at
+    /// no vertex buffer, `first_group` at
     /// [`LAUNCH_FIRST_GROUP`], `group_sgpr` at [`LAUNCH_GROUP_SGPR`] and
     /// the third region's header and each after it from
     /// [`LAUNCH_REGION2`] ([`launch_region`]). `regions` are as many as the
@@ -675,14 +671,14 @@ impl Layout {
             "{} regions: an entry has {COMPUTE_REGIONS_FIRST} or {COMPUTE_REGIONS}",
             regions.len()
         );
-        let mut block = self.launch(wave, [regions[0], regions[1]], None, None);
+        let mut block = self.launch(wave, [regions[0], regions[1]], None);
         block[LAUNCH_FIRST_GROUP] = first_group;
         block[LAUNCH_GROUP_SGPR] = group_sgpr.into();
         block.truncate(LAUNCH_REGION2);
         for region in &regions[2..] {
             block.extend(region.header());
         }
-        debug_assert_eq!(block.len(), launch_region(regions.len()), "no sites yet");
+        debug_assert_eq!(block.len(), launch_region(regions.len()));
         block
     }
 
@@ -961,8 +957,8 @@ mod tests {
                 dwords: 3
             }
         );
-        let block = layout.launch(&wave, [region, Region::NONE], None, None);
-        assert_eq!(block.len(), LAUNCH_SITES);
+        let block = layout.launch(&wave, [region, Region::NONE], None);
+        assert_eq!(block.len(), LAUNCH_END);
         assert_eq!(block[..SLOTS], layout.store(&wave)[..SLOTS], "the head");
         assert_eq!(
             block[LAUNCH_REGION..LAUNCH_BUFFER],
@@ -970,13 +966,13 @@ mod tests {
             "the region header"
         );
         assert_eq!(
-            block[LAUNCH_BUFFER..LAUNCH_IMAGE],
+            block[LAUNCH_BUFFER..LAUNCH_IMAGES],
             [0; BUFFER_DWORDS],
             "no buffer"
         );
         assert_eq!(
-            block[LAUNCH_IMAGE..LAUNCH_REGION1],
-            [0; IMAGE_DWORDS],
+            block[LAUNCH_IMAGES..LAUNCH_REGION1],
+            [0; IMAGE_LISTS],
             "no image"
         );
         assert_eq!(
@@ -986,38 +982,21 @@ mod tests {
         );
         // A fetching draw's buffer: its address, stride and whole vertices.
         let buffer = Buffer::checked(0x12_3456_7900, 100, 24, 24).unwrap();
-        let block = layout.launch(&wave, [region, Region::NONE], Some(&buffer), None);
-        assert_eq!(block.len(), LAUNCH_SITES);
+        let block = layout.launch(&wave, [region, Region::NONE], Some(&buffer));
+        assert_eq!(block.len(), LAUNCH_END);
         assert_eq!(
-            block[LAUNCH_BUFFER..LAUNCH_IMAGE],
+            block[LAUNCH_BUFFER..LAUNCH_IMAGES],
             [0x3456_7900, 0x12, 24, 4]
         );
         assert_eq!(block[LAUNCH_BUFFER_STRIDE], 24);
         assert_eq!(block[LAUNCH_BUFFER_VERTICES], 4);
-        // An image's header: bound, its T# words, its base level's size.
-        let t = Texture {
-            base: 0x12_3456_7a00,
-            format: anaconda_wave::image::FORMAT_8_8_8_8_UNORM,
-            width: 12,
-            height: 5,
-            dst_sel: [4, 5, 6, 7],
-            base_level: 0,
-            last_level: 0,
-            sw_mode: 0,
-            kind: anaconda_wave::image::IMG_2D,
-        };
-        let block = layout.launch(&wave, [region, Region::NONE], None, Some(t.words()));
-        assert_eq!(block.len(), LAUNCH_SITES);
-        assert_eq!(block[LAUNCH_IMAGE], 1);
-        assert_eq!(block[LAUNCH_IMAGE_WORDS..LAUNCH_IMAGE_SIZE], t.words());
-        assert_eq!(block[LAUNCH_IMAGE_SIZE..LAUNCH_REGION1], [12, 5]);
-        // A second region's header, after the image's, shaped as the first.
+        // A second region's header, shaped as the first.
         let second = Region {
             base: 0x1_2f2f_0000,
             dwords: 0x80,
         };
-        let block = layout.launch(&wave, [region, second], None, None);
-        assert_eq!(block.len(), LAUNCH_SITES);
+        let block = layout.launch(&wave, [region, second], None);
+        assert_eq!(block.len(), LAUNCH_END);
         assert_eq!(
             block[LAUNCH_REGION..LAUNCH_BUFFER],
             [0x3456_7800, 0x12, 3],
@@ -1030,7 +1009,7 @@ mod tests {
         assert_eq!(block[LAUNCH_FIRST_GROUP], 0, "not a mesh pass");
         assert_eq!(block[LAUNCH_GROUP_SGPR], 0, "not a compute pass");
         assert_eq!(
-            block[LAUNCH_REGION2..LAUNCH_SITES],
+            block[LAUNCH_REGION2..LAUNCH_END],
             [0; REGION_DWORDS],
             "a draw has no third region"
         );
@@ -1041,7 +1020,7 @@ mod tests {
             dwords: 0x20,
         };
         let compute = layout.compute_launch(&wave, &[region, second, third], 9, 12);
-        assert_eq!(compute.len(), LAUNCH_SITES);
+        assert_eq!(compute.len(), LAUNCH_END);
         assert_eq!(compute[..LAUNCH_FIRST_GROUP], block[..LAUNCH_FIRST_GROUP]);
         assert_eq!(compute[LAUNCH_FIRST_GROUP..], [9, 12, 0x4040_0000, 3, 0x20]);
         // A wide entry's block goes on with each later region's header in
@@ -1063,7 +1042,7 @@ mod tests {
         regions[..4].copy_from_slice(&[region, second, third, fourth]);
         regions[7] = eighth;
         let compute = layout.compute_launch(&wave, &regions, 9, 12);
-        assert_eq!(compute.len(), LAUNCH_SITES + 5 * REGION_DWORDS);
+        assert_eq!(compute.len(), LAUNCH_END + 5 * REGION_DWORDS);
         assert_eq!(compute.len(), launch_region(COMPUTE_REGIONS));
         assert_eq!(compute[..LAUNCH_FIRST_GROUP], block[..LAUNCH_FIRST_GROUP]);
         assert_eq!(
@@ -1100,8 +1079,8 @@ mod tests {
             );
         }
         // A mesh pass's block: the same, with its first group.
-        let mesh = layout.mesh_launch(&wave, [region, second], None, 7);
-        assert_eq!(mesh.len(), LAUNCH_SITES);
+        let mesh = layout.mesh_launch(&wave, [region, second], 7);
+        assert_eq!(mesh.len(), LAUNCH_END);
         assert_eq!(mesh[..LAUNCH_FIRST_GROUP], block[..LAUNCH_FIRST_GROUP]);
         assert_eq!(mesh[LAUNCH_FIRST_GROUP], 7);
         // The binding holds the dwords alone, at index 0.
@@ -1121,8 +1100,8 @@ mod tests {
             base: 0x12_3456_0000,
             dwords: 0x40,
         };
-        let block = draw_launch(&sgprs, Some(10), [region, Region::NONE], None, None);
-        assert_eq!(block.len(), LAUNCH_SITES);
+        let block = draw_launch(&sgprs, Some(10), [region, Region::NONE], None);
+        assert_eq!(block.len(), LAUNCH_END);
         assert_eq!(block[8..11], [0x3456_7890, 0x12, DRAW_PRIM_MASK]);
         assert_eq!(block[M0], DRAW_PRIM_MASK);
         assert_eq!(block[PRIM_MASK], DRAW_PRIM_MASK);
@@ -1138,13 +1117,13 @@ mod tests {
             "the region header"
         );
         assert_eq!(
-            block[LAUNCH_BUFFER..LAUNCH_IMAGE],
+            block[LAUNCH_BUFFER..LAUNCH_IMAGES],
             [0; BUFFER_DWORDS],
             "no buffer"
         );
         assert_eq!(
-            block[LAUNCH_IMAGE..LAUNCH_REGION1],
-            [0; IMAGE_DWORDS],
+            block[LAUNCH_IMAGES..LAUNCH_REGION1],
+            [0; IMAGE_LISTS],
             "no image"
         );
         assert_eq!(
@@ -1153,19 +1132,14 @@ mod tests {
             "no second region"
         );
         let buffer = Buffer::checked(0x12_3456_7900, 100, 24, 24).unwrap();
-        let block = draw_launch(
-            &sgprs,
-            Some(10),
-            [region, Region::NONE],
-            Some(&buffer),
-            None,
-        );
+        let regions = [region, Region::NONE];
+        let block = draw_launch(&sgprs, Some(10), regions, Some(&buffer));
         assert_eq!(
-            block[LAUNCH_BUFFER..LAUNCH_IMAGE],
+            block[LAUNCH_BUFFER..LAUNCH_IMAGES],
             [0x3456_7900, 0x12, 24, 4]
         );
         // With no pixel stage no SGPR holds a mask: only those given.
-        let block = draw_launch(&sgprs, None, [region, Region::NONE], None, None);
+        let block = draw_launch(&sgprs, None, [region, Region::NONE], None);
         assert_eq!(block[8..10], [0x3456_7890, 0x12]);
         let mut others = block[..8].iter().chain(&block[10..SGPRS]);
         assert!(others.all(|&sgpr| sgpr == 0), "only those given");
@@ -1179,25 +1153,50 @@ mod tests {
             dwords: 0x40,
         };
         let regions = [region, Region::NONE];
-        let draw = draw_launch(&sgprs, Some(10), regions, None, None);
-        let pass = mesh_pass_launch(&sgprs, Some(10), regions, None, 64);
+        let draw = draw_launch(&sgprs, Some(10), regions, None);
+        let pass = mesh_pass_launch(&sgprs, Some(10), regions, 64);
         assert_eq!(pass[..LAUNCH_FIRST_GROUP], draw[..LAUNCH_FIRST_GROUP]);
         assert_eq!(pass[LAUNCH_FIRST_GROUP], 64);
-        // The pixel entry of the pass samples the image the block names.
-        let t = Texture {
-            base: 0x12_3456_7a00,
-            format: anaconda_wave::image::FORMAT_8_8_8_8_UNORM,
-            width: 12,
-            height: 5,
-            dst_sel: [4, 5, 6, 7],
-            base_level: 0,
-            last_level: 0,
-            sw_mode: 0,
-            kind: anaconda_wave::image::IMG_2D,
+    }
+
+    #[test]
+    fn a_block_keeps_each_entrys_list_of_images_after_all_else() {
+        let t = |base, width, height| {
+            Texture {
+                base,
+                format: anaconda_wave::image::FORMAT_8_8_8_8_UNORM,
+                width,
+                height,
+                dst_sel: [4, 5, 6, 7],
+                base_level: 0,
+                last_level: 0,
+                sw_mode: 0,
+                kind: anaconda_wave::image::IMG_2D,
+            }
+            .words()
         };
-        let pass = mesh_pass_launch(&sgprs, Some(10), regions, Some(t.words()), 0);
-        assert_eq!(pass[LAUNCH_IMAGE], 1);
-        assert_eq!(pass[LAUNCH_IMAGE_WORDS..LAUNCH_IMAGE_SIZE], t.words());
+        let (a, b) = (t(0x12_3456_7a00, 12, 5), t(0x100, 640, 480));
+        let header = |t: [u32; 8], width, height| [&t[..], &[width, height]].concat();
+        let none = vec![0; IMAGE_DWORDS];
+        for regions in [COMPUTE_REGIONS_FIRST, COMPUTE_REGIONS] {
+            let plain = compute_pass_launch(&[], &vec![Region::NONE; regions], 1, 9);
+            let given = |first: &[_], pixel: &[_]| {
+                let mut block = plain.clone();
+                give_images(&mut block, first, pixel);
+                let lists = [block[LAUNCH_IMAGES], block[LAUNCH_IMAGES + 1]];
+                let mut head = block[..plain.len()].to_vec();
+                head[LAUNCH_IMAGES..LAUNCH_IMAGES + IMAGE_LISTS].fill(0);
+                assert_eq!(head, plain, "all else is as it was");
+                (lists, block[plain.len()..].to_vec())
+            };
+            let end = plain.len() as u32;
+            assert_eq!(given(&[], &[]), ([0, 0], vec![]));
+            let (lists, images) = given(&[Some(a), None], &[Some(b)]);
+            assert_eq!(lists, [end, end + 2 * IMAGE_DWORDS as u32]);
+            let want = [header(a, 12, 5), none.clone(), header(b, 640, 480)].concat();
+            assert_eq!(images, want);
+            assert_eq!(given(&[], &[Some(b)]), ([0, end], header(b, 640, 480)));
+        }
     }
 
     #[test]

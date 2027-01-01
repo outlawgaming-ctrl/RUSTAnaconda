@@ -52,7 +52,7 @@ impl Group {
     /// as [`Wave64::run`] gives it: the instructions it ran, or why it
     /// stopped.
     ///
-    /// The waves share the first wave's memory and image as they share the
+    /// The waves share the first wave's memory and images as they share the
     /// LDS: each turn sees every write made before it, and each wave holds
     /// both as the run left them.
     pub fn run(&mut self, program: &[u32], step_limit: u64) -> Vec<Result<u64, Error>> {
@@ -60,7 +60,7 @@ impl Group {
         let mut runs: Vec<Resume> = self.waves.iter().map(|_| Resume::new(&code)).collect();
         let mut ended: Vec<Option<Result<u64, Error>>> = vec![None; self.waves.len()];
         let mut memory = std::mem::take(&mut self.waves[0].memory);
-        let mut image = self.waves[0].image.take();
+        let mut images = std::mem::take(&mut self.waves[0].images);
         loop {
             let mut waiting = false;
             for ((wave, run), ended) in self.waves.iter_mut().zip(&mut runs).zip(&mut ended) {
@@ -69,10 +69,10 @@ impl Group {
                 }
                 wave.lds = Some(std::mem::take(&mut self.lds));
                 std::mem::swap(&mut wave.memory, &mut memory);
-                std::mem::swap(&mut wave.image, &mut image);
+                std::mem::swap(&mut wave.images, &mut images);
                 let turn = wave.run_to_barrier(&code, run, step_limit);
                 std::mem::swap(&mut wave.memory, &mut memory);
-                std::mem::swap(&mut wave.image, &mut image);
+                std::mem::swap(&mut wave.images, &mut images);
                 self.lds = wave.lds.take().expect("the group's LDS, kept by its wave");
                 match turn {
                     Ok(None) => waiting = true,
@@ -83,7 +83,7 @@ impl Group {
             if !waiting {
                 for wave in &mut self.waves {
                     wave.memory = memory.clone();
-                    wave.image = image.clone();
+                    wave.images = images.clone();
                 }
                 return ended.into_iter().flatten().collect();
             }
@@ -282,17 +282,17 @@ mod tests {
         .words();
         let mut head = Wave64::new();
         head.sgprs[8..16].copy_from_slice(&t);
-        head.image = Some(Image {
+        head.images = vec![Image {
             t,
             width: 2,
             height: 1,
             texels: vec![[0; 4]; 2].into(),
-        });
+        }];
         let mut group = Group::launch(&head, GROUP_SGPR, 0, 128, LDS_DWORDS);
         assert_eq!(group.run(&program, STEP_LIMIT), [Ok(8), Ok(8)]);
         for wave in &group.waves {
             assert_eq!(wave.vgpr(3, 0), ONE);
-            let left = &wave.image.as_ref().unwrap().texels;
+            let left = &wave.images[0].texels;
             assert_eq!(left[..], [[ONE, 0, 0, 0]; 2], "both stores are kept");
         }
     }

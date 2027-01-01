@@ -224,7 +224,7 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
     list::count(
         hatches,
         Hatch::PlaceholderTexture,
-        executed.draws_placeholder,
+        executed.draws_placeholder + executed.dispatches_placeholder,
     );
     list::count(
         hatches,
@@ -1429,6 +1429,7 @@ mod tests {
             group_shared_skipped: 7,
             dispatches_past_bound_zero: 1,
             dispatches_lds_assumed: 4,
+            dispatches_placeholder: 2,
             slots_in_no_commit: 5,
             heap_records_partly: 3,
             regions_learned_from_stop: 2,
@@ -1452,7 +1453,7 @@ mod tests {
         assert_eq!(hatches.get(Hatch::VertexFetchAssumed), 2);
         assert_eq!(hatches.get(Hatch::InterpolationAssumed), 1);
         assert_eq!(hatches.get(Hatch::RectangleCullAssumed), 2);
-        assert_eq!(hatches.get(Hatch::PlaceholderTexture), 3);
+        assert_eq!(hatches.get(Hatch::PlaceholderTexture), 3 + 2);
         assert_eq!(hatches.get(Hatch::MeshLaunchAssumed), 1);
         assert_eq!(hatches.get(Hatch::MeshIndirectAssumed), 1 + 2);
         assert_eq!(hatches.get(Hatch::ComputeLaunchAssumed), 3);

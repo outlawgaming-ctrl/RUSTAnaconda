@@ -44,7 +44,8 @@
 
 use crate::container::WritesUnknown;
 use crate::emit::{Behind, Reached};
-use crate::sample::{DESCRIPTOR_NOT_TRACED, SAMPLER_SOURCE, S_DWORDS, T_DWORDS};
+use crate::sample::DESCRIPTOR_NOT_TRACED;
+use crate::state::T_DWORDS;
 use crate::survey::{count, loads, tallied, Tally};
 use anaconda_pipeline::launch::{SlotMask, SLOT_DWORDS};
 use anaconda_rdna::table::Field;
@@ -748,54 +749,50 @@ fn site_dwords(sites: &BTreeMap<usize, usize>) -> Vec<usize> {
     sites.keys().copied().collect()
 }
 
-/// Where the image access at dword `at` of `cases` (a lowering's) loads
-/// its T#, from SGPR `texture` on, and the S# words it reads from SGPR
-/// `sampler` on, if it reads one, by the pass: the T# must be one scalar load's run of
-/// eight dwords whose address is static and whose base is a launch SGPR
-/// pair, or a launch SGPR and a constant 0 high half
-/// ([`DESCRIPTOR_NOT_TRACED`] otherwise); every S# dword must be a
-/// constant ([`SAMPLER_SOURCE`] otherwise).
-pub(crate) fn image_sources(
-    cases: &BTreeMap<usize, Reached>,
-    at: usize,
-    texture: usize,
-    sampler: Option<usize>,
-) -> Result<(ImageSite, Option<[u32; S_DWORDS]>), Refusal> {
-    let sites = sites_of(cases);
-    let states = flow(cases, &sites);
-    let site_dwords = site_dwords(&sites);
-    let state = states.get(&at).ok_or(DESCRIPTOR_NOT_TRACED)?;
-    let tuple = |first: usize, count: usize| state.sgprs.get(first..first + count);
-    let t = tuple(texture, T_DWORDS).ok_or(DESCRIPTOR_NOT_TRACED)?;
-    // The address is checked here, whatever the pass calls it: a base of
-    // a launch SGPR with the next or with a high half of 0 (uniform to the
-    // pass, not static), and no offset register.
-    let loaded = loaded_whole(cases, &site_dwords, &states, t).and_then(|whole| {
-        let paired = match whole.high {
-            Origin::Const(0) => false,
-            Origin::Launch(high) if high == whole.sgpr + 1 => true,
-            _ => return None,
-        };
-        Some(ImageSite {
-            sgpr: u8::try_from(whole.sgpr).ok()?,
-            paired,
-            offset: u32::try_from(whole.offset).ok()?,
-        })
-    });
-    let site = loaded.ok_or(DESCRIPTOR_NOT_TRACED)?;
-    let Some(sampler) = sampler else {
-        return Ok((site, None));
-    };
-    let s = tuple(sampler, S_DWORDS).ok_or(SAMPLER_SOURCE)?;
-    let words: Vec<u32> = s
-        .iter()
-        .map_while(|origin| match origin {
-            Origin::Const(word) => Some(*word),
-            _ => None,
-        })
-        .collect();
-    let words = words.try_into().map_err(|_| SAMPLER_SOURCE)?;
-    Ok((site, Some(words)))
+/// Where the image accesses of `cases`, a lowering's, load their T#s: the
+/// pass, run once for them all.
+pub(crate) struct ImageSources<'a> {
+    cases: &'a BTreeMap<usize, Reached>,
+    site_dwords: Vec<usize>,
+    states: BTreeMap<usize, State>,
+}
+
+impl<'a> ImageSources<'a> {
+    pub(crate) fn of(cases: &'a BTreeMap<usize, Reached>) -> Self {
+        let sites = sites_of(cases);
+        ImageSources {
+            cases,
+            states: flow(cases, &sites),
+            site_dwords: site_dwords(&sites),
+        }
+    }
+
+    /// Where the access at dword `at` loads its T#, from SGPR `texture` on:
+    /// one scalar load's run of eight dwords whose address is static and
+    /// whose base is a launch SGPR pair, or a launch SGPR and a constant 0
+    /// high half ([`DESCRIPTOR_NOT_TRACED`] otherwise).
+    pub(crate) fn site(&self, at: usize, texture: usize) -> Result<ImageSite, Refusal> {
+        let state = self.states.get(&at).ok_or(DESCRIPTOR_NOT_TRACED)?;
+        let t = state.sgprs.get(texture..texture + T_DWORDS);
+        let t = t.ok_or(DESCRIPTOR_NOT_TRACED)?;
+        // The address is checked here, whatever the pass calls it: a base of
+        // a launch SGPR with the next or with a high half of 0 (uniform to the
+        // pass, not static), and no offset register.
+        let loaded = loaded_whole(self.cases, &self.site_dwords, &self.states, t);
+        let site = loaded.and_then(|whole| {
+            let paired = match whole.high {
+                Origin::Const(0) => false,
+                Origin::Launch(high) if high == whole.sgpr + 1 => true,
+                _ => return None,
+            };
+            Some(ImageSite {
+                sgpr: u8::try_from(whole.sgpr).ok()?,
+                paired,
+                offset: u32::try_from(whole.offset).ok()?,
+            })
+        });
+        site.ok_or(DESCRIPTOR_NOT_TRACED)
+    }
 }
 
 /// Where a descriptor was loaded whole ([`loaded_whole`]): off the launch

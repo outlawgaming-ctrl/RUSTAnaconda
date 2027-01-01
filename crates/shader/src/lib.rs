@@ -66,7 +66,7 @@ extern crate self as anaconda_shader;
 mod corpus;
 
 pub use anaconda_wave::export::ColourFormat;
-pub use anaconda_wave::image::ImageSite;
+pub use anaconda_wave::image::{ImageSite, ImageUse};
 pub use anaconda_wave::mesh::GROUP_WAVES;
 pub use compute::{
     lower_compute, lower_compute_shared, lower_compute_wide, COMPUTE_GROUP_WAVES, COMPUTE_STOPS,
@@ -82,10 +82,10 @@ pub use draw::{
 pub use mesh::{assembly, mesh_stop_names, GROUP_VERTICES, WAVES_REGISTER};
 pub use provenance::{Most, Provenance};
 pub use rect::{fourth, Corner, GeometryStop, Rect};
-pub use sample::{IMAGE_REGISTER, WRITABLE_IMAGE_REGISTER};
+pub use sample::{IMAGES_READ, IMAGES_STORED, IMAGE_REGISTER, WRITABLE_IMAGE_REGISTER};
 pub use state::{
-    compute_pass_launch, draw_launch, memory_image, mesh_pass_launch, Layout, Region, Slot, Stop,
-    COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, DRAW_PRIM_MASK, MEMORY1_REGISTER,
+    compute_pass_launch, draw_launch, give_images, memory_image, mesh_pass_launch, Layout, Region,
+    Slot, Stop, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, DRAW_PRIM_MASK, MEMORY1_REGISTER,
 };
 pub use survey::{survey, survey_inputs, Count, Survey, Tally};
 
@@ -295,10 +295,8 @@ pub struct Lowered {
     /// Whether a fetch runs in place of the call at dword 0
     /// ([`lower_fetching`]): it reads the vertex index from v0.
     fetches: bool,
-    /// Where the T# of the image the program reads or writes is loaded from.
-    image: Option<ImageSite>,
-    /// Whether it stores to that image.
-    image_written: bool,
+    /// The images its accesses name ([`Lowered::images`]).
+    images: Vec<ImageUse>,
     /// Whether the waves were given writable memory ([`lower_compute`]).
     writable: bool,
     /// The memory regions the waves are given ([`Lowered::memory_regions`]).
@@ -418,7 +416,7 @@ fn lowered(emitter: Emitter, step_limit: u32) -> Lowered {
 /// emitter that lowered them.
 ///
 /// A program with an image access is lowered twice: the first lowering's
-/// cases say where the access's T#, S# and coordinates come from
+/// cases say where each access's T# and coordinates come from
 /// (`sample::facts`), which the second lowers it by. A program with none
 /// is lowered once, as it always was.
 pub(crate) fn reached(mut emitter: Emitter) -> (Emitter, BTreeMap<usize, emit::Reached>) {
@@ -427,7 +425,11 @@ pub(crate) fn reached(mut emitter: Emitter) -> (Emitter, BTreeMap<usize, emit::R
         return (emitter, cases);
     }
     let mut again = emitter.again();
-    again.images = Some(sample::facts(&cases, emitter.barycentrics));
+    again.images = Some(sample::facts(
+        &cases,
+        emitter.barycentrics,
+        emitter.writable,
+    ));
     let cases = emit::reach(&mut again);
     (again, cases)
 }
@@ -564,8 +566,9 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     text += &emit::typed_constants();
     let wide = emitter.writable && emitter.regions > COMPUTE_REGIONS_FIRST;
     let mut program = String::from(if wide { PRELUDE_WIDE } else { PRELUDE });
-    if emitter.image_site.is_some() {
-        program += &sample::image_text(emitter.image_written);
+    let images = emitter.images.map(|facts| facts.uses).unwrap_or_default();
+    if !images.is_empty() {
+        program += &sample::image_text(&images);
     }
     program += &emitter.tables;
     let (float_state, float_unit) = float_unit(&emitter.float_ops);
@@ -602,8 +605,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         reasons: emitter.reasons,
         approximate: emitter.approximate,
         fetches: emitter.fetches,
-        image: emitter.image_site,
-        image_written: emitter.image_written,
+        images,
         writable: emitter.writable,
         regions,
         depth_assumed: emitter.gathers,
@@ -1011,23 +1013,16 @@ impl Lowered {
         &self.reasons
     }
 
-    /// Where the program loads the T# of the one image it reads or writes,
-    /// if any: the launch SGPR of the address and the T#'s offset from it.
-    /// The launch block's image header ([`Layout::launch`]) must then hold
-    /// the words of the T# read there, for the image bound at `image0` (t2,
-    /// or u10 when [`image_written`](Lowered::image_written)), or every lane
-    /// that reaches the access stops (`anaconda_wave::image::NOT_GIVEN`).
-    pub fn image(&self) -> Option<ImageSite> {
-        self.image
-    }
-
-    /// Whether the program stores to the image at [`image`](Lowered::image)
-    /// rather than read it: the host then binds it as the
-    /// `RWTexture2D<float4> image0` at [`WRITABLE_IMAGE_REGISTER`], not the
-    /// texture at [`IMAGE_REGISTER`]. Only a program lowered with writable
-    /// memory ([`lower_compute`]) stores.
-    pub fn image_written(&self) -> bool {
-        self.image_written
+    /// The images the program's accesses name, each once: first those it
+    /// reads, the `Texture2D<float4>` at [`IMAGE_REGISTER`] and each after
+    /// it, then those it stores to, the `RWTexture2D<float4>` at
+    /// [`WRITABLE_IMAGE_REGISTER`] and each after it. The launch block must
+    /// then say, in this order, which T# each is given for
+    /// ([`give_images`]), or every lane that reaches an access of one not
+    /// given stops (`anaconda_wave::image::NOT_GIVEN`). Only a program
+    /// lowered with writable memory ([`lower_compute`]) stores.
+    pub fn images(&self) -> &[ImageUse] {
+        &self.images
     }
 
     /// Whether the program gathers from an image whose every texel is
@@ -1781,9 +1776,10 @@ pub(crate) mod tests {
         // LAUNCH_REGION2 line (a compute program's third region's header),
         // then by the function per instruction shape and its tables
         // (docs/shader-draw-form.md §12.4 step 31), whose cases the shape
-        // tests put back as they were; the rest of the programs' own text
-        // is as it was.
-        assert_eq!(digest(&all), 4_328_173_979_775_864_240, "{all}");
+        // tests put back as they were, then by the launch block's offsets
+        // after its images (step 87); the rest of the programs' own text is
+        // as it was.
+        assert_eq!(digest(&all), 7_459_020_790_072_475_000, "{all}");
     }
 
     #[test]

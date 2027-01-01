@@ -41,8 +41,9 @@
 //! over a resource the host made with an address, in a format the T# table
 //! knows, the 32 descriptor bytes readable and writable. The host writes a
 //! real T# there, not a record: the shader reads those words as they are.
-//! Nothing makes a host view from it yet, so it counts and logs as the
-//! others.
+//! The run's GPU is told of the view's resource
+//! (`GpuMemory::texture_viewed`) and makes its host texture when a shader
+//! names it by that T#; the view still counts and logs as the others.
 //!
 //! Slot 19 takes the PC's `(resource, counter, description, handle)` (251
 //! logged calls of run 225 name a resource and a heap index in that
@@ -51,9 +52,10 @@
 //! three forms `BufferView::unordered` takes; the record goes into the
 //! descriptor as slot 70's does, tagged writable, and a dispatch binds
 //! the buffer from it (compute replay plan D). A texture's is one mip of
-//! the 2D form slot 18 takes, and gets the same T# (§12.4 step 83). Both
-//! count and log as the others. An unserved call's line holds the description's dwords, so a
-//! run names a form not taken.
+//! the 2D form slot 18 takes, and gets the same T# (§12.4 step 83), the
+//! GPU told of its resource too. Both count and log as the others. An
+//! unserved call's line holds the description's dwords, so a run names a
+//! form not taken.
 
 use super::{
     callers, is_kind, trace, unserved, Object, Resource, COPY_DESCRIPTORS_SIMPLE,
@@ -65,7 +67,7 @@ use crate::shaders::{
     title_bytes, title_readable, title_write, TitlePages, PAGE_BYTES, RESIDENT_PAGES_MAX,
 };
 use anaconda_measure::Hatch;
-use anaconda_memory::list::shader_view::{self, TextureView};
+use anaconda_memory::list::shader_view::{self, TextureView, Viewed};
 use anaconda_memory::list::table::WriteTargets;
 use anaconda_memory::list::target::{self, TargetKind, TargetView};
 use anaconda_memory::list::view::{
@@ -196,9 +198,12 @@ pub(super) extern "win64" fn create_shader_resource_view(
     s4: usize,
 ) -> u32 {
     let words = [a, b, c, s0, s1, s2, s3, s4];
-    let made =
-        with_run(|run| counted_in(run, || read_noted(shader_view_made(this, words), words[2])))
-            .flatten();
+    let made = with_run(|run| {
+        counted_in(run, || {
+            read_noted(shader_view_made(run, this, words), words[2])
+        })
+    })
+    .flatten();
     serve(
         CREATE_SHADER_RESOURCE_VIEW,
         made.map(|v| shader_view_line(&v, words[2])),
@@ -222,7 +227,7 @@ pub(super) extern "win64" fn create_unordered_access_view(
     s4: usize,
 ) -> u32 {
     let words = [a, b, c, s0, s1, s2, s3, s4];
-    let made = with_run(|run| counted_in(run, || unordered_noted(this, words))).flatten();
+    let made = with_run(|run| counted_in(run, || unordered_noted(run, this, words))).flatten();
     serve(
         CREATE_UNORDERED_ACCESS_VIEW,
         made.map(|v| unordered_line(&v, words[3])),
@@ -487,10 +492,10 @@ fn target_made(kind: TargetKind, this: *const Object, words: Words) -> Option<Ta
     title_write(descriptor, &made.descriptor()).then_some(made)
 }
 
-/// The shader resource view the call makes, its T# written into the
-/// title's descriptor, or `None` when an argument fails a check. Nothing
-/// is written unless every check passed.
-fn shader_view_made(this: *const Object, words: Words) -> Option<TextureView> {
+/// The shader resource view the call makes in `run`, its T# written into
+/// the title's descriptor and the GPU told of it, or `None` when an
+/// argument fails a check. Nothing is written unless every check passed.
+fn shader_view_made(run: &RunContext, this: *const Object, words: Words) -> Option<TextureView> {
     let [resource, view, descriptor] = [0, 1, 2].map(|i| words[i] as u64);
     if !is_kind(this.cast(), DEVICE_KIND) {
         return None;
@@ -502,13 +507,30 @@ fn shader_view_made(this: *const Object, words: Words) -> Option<TextureView> {
     // As a target view's: the title copies the descriptor, so its bytes
     // must be there to read back, not only to write.
     title_bytes(descriptor, DESCRIPTOR_BYTES as u64)?;
-    title_write(descriptor, &made.descriptor()).then_some(made)
+    if !title_write(descriptor, &made.descriptor()) {
+        return None;
+    }
+    texture_viewed(run, resource, &made_over);
+    Some(made)
 }
 
-/// The unordered-access view the call makes, its record written into the
-/// title's descriptor, or `None` when an argument fails a check. Nothing
-/// is written unless every check passed.
-fn unordered_made(this: *const Object, words: Words) -> Option<Unordered> {
+/// Tells the GPU of `run` that the title made a texture view over its
+/// resource object `resource`, `made_over`.
+fn texture_viewed(run: &RunContext, resource: u64, made_over: &Resource) {
+    if let Some(gpu) = run.gpu() {
+        gpu.texture_viewed(&Viewed {
+            resource,
+            address: made_over.address,
+            desc: made_over.desc,
+        });
+    }
+}
+
+/// The unordered-access view the call makes in `run`, its record written
+/// into the title's descriptor and the GPU told of a texture's, or `None`
+/// when an argument fails a check. Nothing is written unless every check
+/// passed.
+fn unordered_made(run: &RunContext, this: *const Object, words: Words) -> Option<Unordered> {
     let [resource, counter, view, descriptor] = [0, 1, 2, 3].map(|i| words[i] as u64);
     if !is_kind(this.cast(), DEVICE_KIND) || counter != 0 {
         return None;
@@ -529,7 +551,13 @@ fn unordered_made(this: *const Object, words: Words) -> Option<Unordered> {
     // As a target view's: the title copies the descriptor, so its bytes
     // must be there to read back, not only to write.
     title_bytes(descriptor, DESCRIPTOR_BYTES as u64)?;
-    title_write(descriptor, &bytes).then_some(made)
+    if !title_write(descriptor, &bytes) {
+        return None;
+    }
+    if let Unordered::Texture(_) = made {
+        texture_viewed(run, resource, &made_over);
+    }
+    Some(made)
 }
 
 /// [`unordered_made`], noted in the write targets by its descriptor: a
@@ -538,8 +566,8 @@ fn unordered_made(this: *const Object, words: Words) -> Option<Unordered> {
 /// (docs/shader-draw-form.md §12.4 step 18). A texture's T# does not say
 /// that it is written, nor its bytes, so it is noted as one too (§12.4
 /// step 83).
-fn unordered_noted(this: *const Object, words: Words) -> Option<Unordered> {
-    let made = unordered_made(this, words);
+fn unordered_noted(run: &RunContext, this: *const Object, words: Words) -> Option<Unordered> {
+    let made = unordered_made(run, this, words);
     // A null handle names no descriptor a table can hold.
     let descriptor = words[3] as u64;
     if descriptor != 0 {
@@ -1298,8 +1326,10 @@ pub(super) mod tests {
 
     /// A slot 18 call as the vtable entry makes it, in `run`.
     fn call_shader_view(run: &RunContext, this: *const Object, words: Words) -> u32 {
-        let made = counted_in(run, || read_noted(shader_view_made(this, words), words[2]))
-            .map(|v| shader_view_line(&v, words[2]));
+        let made = counted_in(run, || {
+            read_noted(shader_view_made(run, this, words), words[2])
+        })
+        .map(|v| shader_view_line(&v, words[2]));
         serve(CREATE_SHADER_RESOURCE_VIEW, made, this, words)
     }
 
@@ -1540,8 +1570,8 @@ pub(super) mod tests {
     fn call_unordered(run: &RunContext, this: *const Object, words: [usize; 4]) -> u32 {
         let [a, b, c, d] = words;
         let words = [a, b, c, d, 7, 7, 7, 7];
-        let made =
-            counted_in(run, || unordered_noted(this, words)).map(|v| unordered_line(&v, words[3]));
+        let made = counted_in(run, || unordered_noted(run, this, words))
+            .map(|v| unordered_line(&v, words[3]));
         serve(CREATE_UNORDERED_ACCESS_VIEW, made, this, words)
     }
 
@@ -1610,6 +1640,65 @@ pub(super) mod tests {
         let targets = super::super::write_targets();
         let read = TableRead::of(0, r as u64, Some(&read_only), &targets, false);
         assert_eq!(read.writes_through(SLOT_0), Some(Vec::new()));
+    }
+
+    /// A GPU that replays lists and keeps each texture view's resource it
+    /// is told of.
+    #[derive(Debug, Default)]
+    struct Views(std::sync::Mutex<Vec<Viewed>>);
+
+    impl anaconda_memory::GpuMemory for Views {
+        fn commit(&self, _address: u64, _len: u64) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn replays_lists(&self) -> bool {
+            true
+        }
+
+        fn texture_viewed(&self, viewed: &Viewed) {
+            self.0.lock().unwrap().push(*viewed);
+        }
+    }
+
+    #[test]
+    fn the_gpu_is_told_the_resource_of_each_texture_view_made() {
+        let gpu = Arc::new(Views::default());
+        let run = RunContext::new(0, Arc::default(), Some(gpu.clone()));
+        let desc = texture_desc(R8G8B8A8_UNORM, 1, 1);
+        let texture = resource_at(desc.clone(), TARGET_AT);
+        let buffer = resource_at(resource_desc(0x8000), BUFFER_AT);
+        let view = texture_view_desc(R8G8B8A8_UNORM);
+        let written = unordered_texture_desc(R8G8B8A8_UNORM, 0);
+        let records = unordered_desc(0, 0, 0x400, 32, 0);
+        let mut descriptor = free_slot();
+        let d = descriptor.as_mut_ptr() as usize;
+        let told = || std::mem::take(&mut *gpu.0.lock().unwrap());
+        let viewed = Viewed {
+            resource: texture as u64,
+            address: TARGET_AT,
+            desc: desc.try_into().unwrap(),
+        };
+
+        assert_eq!(
+            call_shader_view(&run, device(), w([texture, at(&view), d])),
+            S_OK
+        );
+        assert_eq!(told(), [viewed]);
+        let words = [texture, 0, at(&written), d];
+        assert_eq!(call_unordered(&run, device(), words), S_OK);
+        assert_eq!(told(), [viewed]);
+        // A buffer has no T#, and a view not made, here for want of a
+        // descriptor, names nothing.
+        let words = [buffer, 0, at(&records), d];
+        assert_eq!(call_unordered(&run, device(), words), S_OK);
+        assert_eq!(
+            call_shader_view(&run, device(), w([texture, at(&view), 0])),
+            E_NOTIMPL
+        );
+        let words = [texture, 0, at(&written), 0];
+        assert_eq!(call_unordered(&run, device(), words), E_NOTIMPL);
+        assert_eq!(told(), []);
     }
 
     #[test]

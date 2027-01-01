@@ -373,8 +373,9 @@ fn a_compute_entry_without_lds_or_barrier_is_what_it_was() {
 /// moved only by the prelude's 24-bit multiply (step 37); step 61's
 /// launch test is the draw entries' alone. A default entry is given three
 /// regions, as before step 46; only a wide one ([`lower_compute_wide`]) is
-/// given more.
-const PINNED_ENTRIES: u64 = 2_055_670_204_638_256_535;
+/// given more. Then moved by the launch block's offsets after its images
+/// (step 87), the texts diffed to differ in those lines alone.
+const PINNED_ENTRIES: u64 = 2_370_099_613_968_330_283;
 
 #[test]
 fn a_group_entry_launches_each_wave_and_runs_them_from_barrier_to_barrier() {
@@ -627,7 +628,7 @@ fn a_gather_is_lowered_with_the_far_depth_in_a_compute_program_alone() {
         );
         assert_eq!(refusals(&compute), [SAMPLER_FORM]);
         assert!(compute.depth_assumed());
-        assert_eq!(compute.image(), None);
+        assert!(compute.images().is_empty());
         assert!(compute.approximations().is_empty(), "no sample");
         let entry = compute.compute_waves(GROUP_THREADS).unwrap();
         assert!(!entry.contains("image0") && !entry.contains("LAUNCH_IMAGE"));
@@ -707,8 +708,9 @@ fn a_draw_entry_and_a_mesh_entry_are_what_they_were_before_wide_entries() {
 /// digest, computed on the text before step 46: no draw or mesh entry
 /// changed with the wide compute entries. Moved only by the draw entry's
 /// launch test of step 61 (`RUN_UNLESS_LIMITED` in place of `run();`,
-/// the text diffed to differ in that alone).
-const PINNED_DRAW_ENTRIES: u64 = 7_791_197_946_750_593_798;
+/// the text diffed to differ in that alone), and as [`PINNED_ENTRIES`] by
+/// step 87.
+const PINNED_DRAW_ENTRIES: u64 = 6_093_955_379_978_897_774;
 
 #[test]
 fn a_wide_entry_reports_its_last_missed_address_after_the_stop_slots_and_no_other_entry_does() {

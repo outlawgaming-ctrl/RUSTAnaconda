@@ -1,6 +1,7 @@
-//! A compute program's image access on WARP (docs/shader-draw-form.md
-//! §11.10): the corpus's loads, stores, samples and gathers each leave the
-//! wave and the texture as the interpreter leaves the wave and its image.
+//! A program's image accesses on WARP (docs/shader-draw-form.md §11.10):
+//! the corpus's loads, stores, samples and gathers, and its program of
+//! several images, each leave the wave and the textures as the interpreter
+//! leaves the wave and its images.
 
 use super::draw::{texture_of, Readback};
 use super::{image_root_signature, run, run_writing, turn, Compiled};
@@ -9,7 +10,7 @@ use crate::corpus::{interpreted, STEP_LIMIT};
 use anaconda_d3d12::gpu::blit::{blob_bytes, shader_visible_heap};
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
-use anaconda_shader::{lower_compute, Region, PROFILE};
+use anaconda_shader::{give_images, lower_compute, Region, IMAGES_READ, IMAGES_STORED, PROFILE};
 use anaconda_wave::fetch::{unorm8, UNORM8_MAX};
 use anaconda_wave::image::{Image, STORED_FORMATS};
 use anaconda_wave::{Wave64, LANES};
@@ -45,35 +46,42 @@ fn bound(gpu: &GpuContext, image: &Image, titles: bool, written: bool) -> ID3D12
     texture_of(gpu, &packed, size, DXGI_FORMAT_R8G8B8A8_UNORM, how)
 }
 
-/// The images' table of a compute root signature: `texture` as the view
-/// its program declares, and a null view in the read one's place when it
-/// stores.
-fn table(
+/// The images' table of a root signature: the textures a program reads, in
+/// order, then those it stores to, and null views in every other place.
+pub(super) fn table(
     gpu: &GpuContext,
-    texture: &ID3D12Resource,
-    format: DXGI_FORMAT,
-    written: bool,
+    read: &[Option<&ID3D12Resource>],
+    stored: &[Option<&ID3D12Resource>],
 ) -> ID3D12DescriptorHeap {
     let device = gpu.device();
-    let heap = shader_visible_heap(device, 2).unwrap();
+    let heap = shader_visible_heap(device, (IMAGES_READ + IMAGES_STORED) as u32).unwrap();
     let no_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: format,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         ..Default::default()
     };
-    // SAFETY: the texture and heap are live, and the heap has two places.
+    let no_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        ..Default::default()
+    };
+    // SAFETY: the textures and heap are live, and the heap has every place.
     unsafe {
         let first = heap.GetCPUDescriptorHandleForHeapStart();
         let size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        let second = D3D12_CPU_DESCRIPTOR_HANDLE {
-            ptr: first.ptr + size as usize,
+        let place = |n: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: first.ptr + n * size as usize,
         };
-        if written {
-            device.CreateShaderResourceView(None, Some(&no_srv), first);
-            device.CreateUnorderedAccessView(texture, None, None, second);
-        } else {
-            device.CreateShaderResourceView(texture, None, first);
+        for n in 0..IMAGES_READ {
+            let texture = read.get(n).copied().flatten();
+            let null = texture.is_none().then_some(std::ptr::from_ref(&no_srv));
+            device.CreateShaderResourceView(texture, null, place(n));
+        }
+        for n in 0..IMAGES_STORED {
+            let texture = stored.get(n).copied().flatten();
+            let null = texture.is_none().then_some(std::ptr::from_ref(&no_uav));
+            device.CreateUnorderedAccessView(texture, None, null, place(IMAGES_READ + n));
         }
     }
     heap
@@ -87,14 +95,19 @@ fn every_image_access_leaves_each_wave_and_the_image_as_the_interpreter_does() {
             .and_then(|adapter| GpuContext::new(&adapter)));
     let roots = [false, true].map(|stores| image_root_signature(&gpu, stores));
     let mut compiled = Compiled::default();
-    check_images(|lowered, before, memory, launch, waves, image| {
+    check_images(|lowered, before, memory, launch, waves, images| {
         let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
-        let written = lowered.image_written();
         // A store in the title's format, so the host's conversion is
         // checked; a read in floats, so its bits are (the conversion is
         // the test below's).
-        let texture = bound(&gpu, image, written, written);
-        let heap = table(&gpu, &texture, DXGI_FORMAT_R8G8B8A8_UNORM, written);
+        let uses = lowered.images();
+        let textures = uses.iter().zip(images).map(|(named, image)| {
+            image.map(|image| bound(&gpu, image, named.stored, named.stored))
+        });
+        let textures: Vec<Option<ID3D12Resource>> = textures.collect();
+        let views: Vec<Option<&ID3D12Resource>> = textures.iter().map(Option::as_ref).collect();
+        let (read, stored) = views.split_at(uses.iter().filter(|named| !named.stored).count());
+        let heap = table(&gpu, read, stored);
         if lowered.layout.lanes() == 1 {
             let root = &roots[0];
             let states = run(
@@ -108,11 +121,14 @@ fn every_image_access_leaves_each_wave_and_the_image_as_the_interpreter_does() {
                 waves,
                 Some(&heap),
             );
-            return (states, image.texels.to_vec());
+            return (states, Vec::new());
         }
         let [states, _, _]: [Vec<u32>; 3] = run_writing(
             &gpu,
-            (&roots[usize::from(written)], lowered.memory_regions()),
+            (
+                &roots[usize::from(!stored.is_empty())],
+                lowered.memory_regions(),
+            ),
             blob_bytes(&code),
             before,
             &[memory],
@@ -124,14 +140,14 @@ fn every_image_access_leaves_each_wave_and_the_image_as_the_interpreter_does() {
         )
         .try_into()
         .unwrap();
-        if !written {
-            return (states, image.texels.to_vec());
-        }
-        let left = Readback::of_state(&gpu, &texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        let texels = left
-            .into_iter()
-            .map(|[packed]: [u32; 1]| packed.to_le_bytes().map(unorm8));
-        (states, texels.collect())
+        let left = stored.iter().flatten().map(|texture| {
+            let left = Readback::of_state(&gpu, texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let texels = left.into_iter();
+            texels
+                .map(|[packed]: [u32; 1]| packed.to_le_bytes().map(unorm8))
+                .collect()
+        });
+        (states, left.collect())
     });
 }
 
@@ -149,7 +165,6 @@ fn run_on(
     waves: &[Wave64],
     image: &Image,
     texture: &ID3D12Resource,
-    format: DXGI_FORMAT,
 ) -> Vec<Wave64> {
     let lowered = lower_compute(&access.program(), STEP_LIMIT);
     let code = Compiled::default().code(&lowered.hlsl(), PROFILE).unwrap();
@@ -158,19 +173,18 @@ fn run_on(
         .flat_map(|wave| lowered.layout.store(wave))
         .collect();
     let memory = &waves[0].memory;
-    let launch = lowered.layout.launch(
-        &Wave64::new(),
-        [Region::of(memory), Region::NONE],
-        None,
-        Some(image.t),
-    );
-    let written = lowered.image_written();
+    let regions = [Region::of(memory), Region::NONE];
+    let mut launch = lowered.layout.launch(&Wave64::new(), regions, None);
+    give_images(&mut launch, &[Some(image.t)], &[]);
+    let stores = lowered.images()[0].stored;
+    let texture = [Some(texture)];
+    let heap = match stores {
+        true => table(gpu, &[], &texture),
+        false => table(gpu, &texture, &[]),
+    };
     let [states, _, _]: [Vec<u32>; 3] = run_writing(
         gpu,
-        (
-            &image_root_signature(gpu, written),
-            lowered.memory_regions(),
-        ),
+        (&image_root_signature(gpu, stores), lowered.memory_regions()),
         blob_bytes(&code),
         &before,
         &[&memory.dwords],
@@ -178,7 +192,7 @@ fn run_on(
         &launch,
         waves.len(),
         1,
-        Some(&table(gpu, texture, format, written)),
+        Some(&heap),
     )
     .try_into()
     .unwrap();
@@ -199,8 +213,7 @@ fn a_load_gives_each_step_of_the_titles_format_as_the_interpreter_does() {
             .and_then(|adapter| GpuContext::new(&adapter)));
     let (image, waves) = every_step();
     let texture = bound(&gpu, &image, true, false);
-    let format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    let ended = run_on(&gpu, &ACCESSES[0], &waves, &image, &texture, format);
+    let ended = run_on(&gpu, &ACCESSES[0], &waves, &image, &texture);
     for (wave, texels) in ended.iter().zip(image.texels.chunks(LANES)) {
         for (lane, texel) in texels.iter().enumerate() {
             for (c, want) in texel.iter().enumerate() {
@@ -247,19 +260,19 @@ fn a_store_leaves_each_format_what_the_interpreter_does_and_a_load_gives_it_back
         // The first dword of each row; the others are 0 too.
         let zeros = vec![0; size.1 as usize];
         let texture = texture_of(&gpu, &zeros, size, format, how);
-        run_on(&gpu, store, &waves, &image, &texture, format);
-        let loaded = run_on(&gpu, load, &waves, &image, &texture, format);
+        run_on(&gpu, store, &waves, &image, &texture);
+        let loaded = run_on(&gpu, load, &waves, &image, &texture);
 
         let mut kept = image;
         for wave in &waves {
             let mut wave = wave.clone();
-            wave.image = Some(kept);
+            wave.images = vec![kept];
             interpreted(&mut wave, &store.program(), None).unwrap();
-            kept = wave.image.unwrap();
+            kept = wave.images.remove(0);
         }
         for (wave, got) in waves.iter().zip(&loaded) {
             let mut wave = wave.clone();
-            wave.image = Some(kept.clone());
+            wave.images = vec![kept.clone()];
             interpreted(&mut wave, &load.program(), None).unwrap();
             for lane in 0..LANES {
                 for reg in 4..8 {

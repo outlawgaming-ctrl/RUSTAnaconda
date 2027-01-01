@@ -396,7 +396,7 @@ fn a_load_reads_the_first_region_where_it_gives_the_address_else_the_second() {
         .iter()
         .flat_map(|wave| lowered.layout.store(wave))
         .collect();
-    let launch = lowered.layout.launch(&Wave64::new(), regions, None, None);
+    let launch = lowered.layout.launch(&Wave64::new(), regions, None);
     let code = compile(&lowered.hlsl(), PROFILE).unwrap();
     let after = run(
         &gpu,

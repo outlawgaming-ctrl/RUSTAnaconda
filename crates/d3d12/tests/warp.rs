@@ -555,7 +555,7 @@ void main(triangle Corner corners[{CORNERS}], inout TriangleStream<Corner> outpu
                 interpolation_assumed: false,
                 placeholder: false,
                 fill: false,
-                image: None,
+                images: [None; 2],
             },
             index: Some(address(&self.indices)),
             resource: Some(self.target.clone()),

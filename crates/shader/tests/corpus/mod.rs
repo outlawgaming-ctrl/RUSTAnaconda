@@ -12,8 +12,8 @@ pub mod mesh;
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_rdna::{decode_wave, Wave};
 use anaconda_shader::{
-    lower, lower_compute, lower_fetching, lower_lane, lower_lane_fetching, lower_lane_with,
-    memory_image, LaneLaunch, Lowered, Region, Stop,
+    give_images, lower, lower_compute, lower_fetching, lower_lane, lower_lane_fetching,
+    lower_lane_with, memory_image, LaneLaunch, Lowered, Region, Stop,
 };
 use anaconda_wave::fetch::{Buffer, Fetch, Fetching, Format, Input, FLOAT_BYTES};
 use anaconda_wave::input::Param;
@@ -1913,7 +1913,7 @@ pub fn check_fetching(mut run: impl Run) {
 
 /// Runs `program`, lowered as `lowered`, on `worlds` both ways and
 /// compares them; with `fetching`, its fetch from that buffer. The worlds
-/// are given one image, if any.
+/// are given the first's images.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn check(
     lowered: &Lowered,
@@ -1928,15 +1928,15 @@ fn check(
         .iter()
         .flat_map(|world| lowered.layout.store(world))
         .collect();
-    // The compute entry reads only the block's tail: the region's header
-    // and the buffer's.
+    // The compute entry reads only the block's tail: the region's header,
+    // the buffer's and the images'.
     let buffer = fetching.map(|(_, buffer)| buffer);
-    let launch = lowered.layout.launch(
-        &Wave64::new(),
-        [region, Region::NONE],
-        buffer.as_ref(),
-        worlds[0].image.as_ref().map(|image| image.t),
-    );
+    let regions = [region, Region::NONE];
+    let layout = &lowered.layout;
+    let mut launch = layout.launch(&Wave64::new(), regions, buffer.as_ref());
+    let images = image::named(lowered, &worlds[0]);
+    let images: Vec<_> = images.iter().map(|image| image.map(|i| i.t)).collect();
+    give_images(&mut launch, &images, &[]);
     let after = run(lowered, &before, image, &launch, worlds.len());
     assert_eq!(after.len(), before.len(), "{program:#x?}: states back");
 

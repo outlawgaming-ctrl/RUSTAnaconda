@@ -19,14 +19,14 @@ use super::replay::{Bindings, ComputeDispatch, Draw, MeshDraw, Unresolved};
 use super::shader_view::R8G8B8A8_UNORM;
 use super::table::{ReadDescriptor, TableDescriptor, TableRead, DESCRIPTOR_DWORDS};
 use super::target::Target;
-use super::view::{BufferView, DESCRIPTOR_BYTES};
+use super::view::{BufferView, DESCRIPTOR_BYTES, RESOURCE_DESC_BYTES};
 use super::{RootView, VertexBuffer, ViewHeap};
 use crate::DrawPipeline;
 use anaconda_pipeline::launch::{Launch, LaunchRefusal, Source, SourceKind, StageMap};
 use anaconda_pipeline::{overwrites_all, Blend};
 use anaconda_texture::{Description, DESCRIPTION_BYTES};
 use anaconda_wave::fetch::{Buffer, BufferRefusal, FLOAT_BYTES};
-use anaconda_wave::image::ImageSite;
+use anaconda_wave::image::{ImageSite, ImageUse};
 use anaconda_wave::memory::widened;
 use anaconda_wave::mesh::GROUP_WAVES;
 use std::collections::BTreeMap;
@@ -64,9 +64,10 @@ pub struct DrawFacts {
     /// Whether the pixel entry interpolates
     /// (`Hatch::InterpolationAssumed`).
     pub interpolates: bool,
-    /// Where the pixel entry loads its sampled image's T# from, if it
-    /// samples one.
-    pub image: Option<ImageSite>,
+    /// The images the vertex entry reads, or a mesh pipeline's waves, then
+    /// the pixel entry (`crate::DrawPipeline::images`); shared, as every
+    /// draw of the description reads it.
+    pub images: Arc<[Vec<ImageUse>; 2]>,
     /// The blend state the host pipeline was made with, for the draw
     /// probe's line ([`probe_line`]).
     pub blend: Blend,
@@ -116,7 +117,7 @@ impl DrawFacts {
             stop_names: Arc::new(pipeline.stop_names.map(<[String]>::to_vec)),
             fetch: pipeline.fetch.cloned(),
             interpolates: pipeline.interpolates,
-            image: pipeline.image,
+            images: Arc::new(pipeline.images.map(<[ImageUse]>::to_vec)),
             blend: pipeline.state.blend,
             mesh: pipeline.mesh.map(|mesh| mesh.wave_dwords),
         }
@@ -1463,14 +1464,19 @@ fn filled(sources: &[Source], arguments: RootArguments<'_>) -> Result<Filled, Un
 /// The bytes of a T#.
 pub const T_BYTES: u64 = 32;
 
-/// The title address of the T# a draw's pixel entry loads at `site`, as
+/// The title address of the T# a program loads at `site`, as
 /// its wave addresses it: the launch SGPRs `sgprs` (the last value of an
 /// SGPR wins, as the launch block takes them) give the base, its high
 /// half 0 unless `site.paired`, plus the offset; a result whose high half
-/// is 0 lies in the 4 GiB window of the region of `len` bytes at `base`
-/// (`anaconda_wave::memory::Memory::dword`). `None` when the T#'s bytes
-/// are not all in that region, where the wave's load would stop.
-pub fn image_address(sgprs: &[(u8, u32)], site: ImageSite, base: u64, len: u64) -> Option<u64> {
+/// is 0 lies in the 4 GiB window of a region
+/// (`anaconda_wave::memory::Memory::dword`). Of the wave's `regions`, base
+/// and bytes, the first that holds the T#'s bytes, in the order the wave
+/// reads them; `None` when none does, where the wave's load would stop.
+pub fn image_address(
+    sgprs: &[(u8, u32)],
+    site: ImageSite,
+    regions: impl IntoIterator<Item = (u64, u64)>,
+) -> Option<u64> {
     let launched = |n: u8| {
         sgprs
             .iter()
@@ -1485,13 +1491,15 @@ pub fn image_address(sgprs: &[(u8, u32)], site: ImageSite, base: u64, len: u64) 
     };
     let full = (u64::from(high) << u32::BITS | u64::from(launched(site.sgpr)))
         .checked_add(u64::from(site.offset))?;
-    let address = widened(full, base);
-    // The wave's scalar load refuses an address off a dword; the host reads
-    // the T# as dwords.
-    let inside = address % 4 == 0
-        && address >= base
-        && address.checked_add(T_BYTES)? <= base.checked_add(len)?;
-    inside.then_some(address)
+    regions.into_iter().find_map(|(base, len)| {
+        let address = widened(full, base);
+        // The wave's scalar load refuses an address off a dword; the host
+        // reads the T# as dwords.
+        let inside = address % 4 == 0
+            && address >= base
+            && address.checked_add(T_BYTES)? <= base.checked_add(len)?;
+        inside.then_some(address)
+    })
 }
 
 /// One line that says what a draw binding `draw` is drawn on and over,
@@ -1501,7 +1509,7 @@ pub fn image_address(sgprs: &[(u8, u32)], site: ImageSite, base: u64, len: u64) 
 /// [`mesh_work`]), and the first viewport and scissor.
 pub fn made_line(draw: &Bindings, work: &str) -> String {
     let target = |t: &Target| {
-        let d = resource_description(t);
+        let d = resource_description(&t.resource);
         format!(
             "{:#x} format {} {}x{}",
             t.view.resource, t.view.format, d.width, d.height
@@ -1643,13 +1651,13 @@ pub fn mesh_fault_guard(draw: &Bindings) -> Option<Unresolved> {
 
 /// The samples of `target`'s resource, as its copied description says.
 fn resource_samples(target: &Target) -> u32 {
-    resource_description(target).samples
+    resource_description(&target.resource).samples
 }
 
-/// The fields of `target`'s copied resource description, its padding left
+/// The fields of the copied resource description `desc`, its padding left
 /// out.
-pub fn resource_description(target: &Target) -> Description {
-    let bytes = target.resource[..DESCRIPTION_BYTES]
+pub fn resource_description(desc: &[u8; RESOURCE_DESC_BYTES]) -> Description {
+    let bytes = desc[..DESCRIPTION_BYTES]
         .try_into()
         .expect("a resource description holds a texture description");
     Description::from_bytes(bytes)
@@ -1846,7 +1854,7 @@ pub fn probe_line(n: u64, draw: &Bindings, blend: &Blend, image: Option<ProbedIm
         .iter()
         .enumerate()
         .map(|(i, t)| {
-            let d = resource_description(t);
+            let d = resource_description(&t.resource);
             // Without independent blend D3D12 blends every target as the first.
             let b = blend.targets[if blend.independent { i } else { 0 }];
             format!(
@@ -2146,42 +2154,54 @@ mod tests {
         let sgprs = [(4, 0x1000), (5, 7), (4, 0x1100)];
         // The last value wins, in the region's window, the high SGPR
         // ignored unless paired.
-        assert_eq!(image_address(&sgprs, SITE, BASE, LEN), Some(0x2_0000_1120));
+        assert_eq!(
+            image_address(&sgprs, SITE, [(BASE, LEN)]),
+            Some(0x2_0000_1120)
+        );
         let paired = ImageSite {
             paired: true,
             ..SITE
         };
-        assert_eq!(image_address(&sgprs, paired, BASE, LEN), None);
+        assert_eq!(image_address(&sgprs, paired, [(BASE, LEN)]), None);
         let full = [(4, 0x1100), (5, 2)];
-        assert_eq!(image_address(&full, paired, BASE, LEN), Some(0x2_0000_1120));
+        assert_eq!(
+            image_address(&full, paired, [(BASE, LEN)]),
+            Some(0x2_0000_1120)
+        );
         // The T#'s last byte at the region's last, and one past it.
         let last = ImageSite {
             offset: 0xfe0 - 0x100,
             ..SITE
         };
         assert_eq!(
-            image_address(&sgprs, last, BASE, LEN),
+            image_address(&sgprs, last, [(BASE, LEN)]),
             Some(BASE + LEN - T_BYTES)
         );
         let past = ImageSite {
             offset: last.offset + 4,
             ..SITE
         };
-        assert_eq!(image_address(&sgprs, past, BASE, LEN), None);
+        assert_eq!(image_address(&sgprs, past, [(BASE, LEN)]), None);
         // An address off a dword, which the wave's load refuses.
         let unaligned = ImageSite {
             offset: 0x22,
             ..SITE
         };
-        assert_eq!(image_address(&sgprs, unaligned, BASE, LEN), None);
+        assert_eq!(image_address(&sgprs, unaligned, [(BASE, LEN)]), None);
         // Below the region, an SGPR never launched (0), and an offset past
         // 32 bits of the base.
-        assert_eq!(image_address(&[(4, 0xf00)], SITE, BASE, LEN), None);
-        assert_eq!(image_address(&[], SITE, BASE, LEN), None);
+        assert_eq!(image_address(&[(4, 0xf00)], SITE, [(BASE, LEN)]), None);
+        assert_eq!(image_address(&[], SITE, [(BASE, LEN)]), None);
         let wraps = [(4, u32::MAX)];
-        assert_eq!(image_address(&wraps, SITE, BASE, LEN), None);
+        assert_eq!(image_address(&wraps, SITE, [(BASE, LEN)]), None);
+        // Of several regions, the first that holds it, and no window.
+        const OTHER: (u64, u64) = (0x3_0000_1000, LEN);
+        let of = |regions: [(u64, u64); 2]| image_address(&sgprs, SITE, regions);
+        assert_eq!(of([(BASE, LEN), OTHER]), Some(0x2_0000_1120));
+        assert_eq!(of([(0, 0), OTHER]), Some(0x3_0000_1120));
+        assert_eq!(of([(BASE, 0x100), OTHER]), Some(0x3_0000_1120));
         // A region across two windows.
-        assert_eq!(image_address(&sgprs, SITE, 0xffff_f000, 0x2000), None);
+        assert_eq!(image_address(&sgprs, SITE, [(0xffff_f000, 0x2000)]), None);
     }
 
     fn facts(targets: Vec<u32>, depth: u32) -> DrawFacts {
@@ -2195,7 +2215,7 @@ mod tests {
             stop_names: Default::default(),
             fetch: None,
             interpolates: false,
-            image: None,
+            images: Default::default(),
             blend: OPAQUE.blend,
             mesh: None,
         }
@@ -2445,6 +2465,10 @@ mod tests {
     #[test]
     fn a_pipelines_facts_are_what_it_was_made_with() {
         let names = vec!["the step limit".to_string()];
+        let image = ImageUse {
+            site: SITE,
+            stored: false,
+        };
         let fetch = three_inputs();
         let launch = Launch {
             sources: vec![view_at(8, 0)],
@@ -2468,7 +2492,7 @@ mod tests {
             stop_names: [&names, &[]],
             fetch: Some(&fetch),
             interpolates: true,
-            image: Some(SITE),
+            images: [&[], &[image]],
             mesh: None,
         };
         assert_eq!(
@@ -2483,7 +2507,7 @@ mod tests {
                 stop_names: Arc::new([names.clone(), Vec::new()]),
                 fetch: Some(fetch.clone()),
                 interpolates: true,
-                image: Some(SITE),
+                images: Arc::new([Vec::new(), vec![image]]),
                 blend: OPAQUE.blend,
                 mesh: None,
             }

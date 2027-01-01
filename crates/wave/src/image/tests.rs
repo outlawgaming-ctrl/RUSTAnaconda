@@ -79,7 +79,7 @@ fn wave(t: [u32; 8], s: [u32; 4], coords: impl Fn(usize) -> (f32, f32)) -> Wave6
     wave.exec = SOME_LANES;
     wave.sgprs[T_SGPR..T_SGPR + 8].copy_from_slice(&t);
     wave.sgprs[S_SGPR..S_SGPR + 4].copy_from_slice(&s);
-    wave.image = Some(image(t, WIDTH, HEIGHT));
+    wave.images = vec![image(t, WIDTH, HEIGHT)];
     for lane in 0..LANES {
         let (u, v) = coords(lane);
         wave.set_vgpr(0, lane, u.to_bits());
@@ -323,22 +323,22 @@ fn each_sampler_refusal_is_at_its_edge() {
 fn a_sample_of_an_image_not_given_is_refused() {
     let s = s_words(TEX_WRAP);
     let mut none = wave(plain_t(), s, |_| (0.5, 0.5));
-    none.image = None;
+    none.images.clear();
     refused(none, SAMPLE, NOT_GIVEN, "no image");
 
     // Bound for other T# words: each word compared, the last unread one too.
     for word in [0, 7] {
         let mut other = wave(plain_t(), s, |_| (0.5, 0.5));
-        other.image.as_mut().unwrap().t[word] ^= 1;
+        other.images[0].t[word] ^= 1;
         refused(other, SAMPLE, NOT_GIVEN, &format!("word {word} differs"));
     }
 
     // Not the T#'s size, or texels missing.
     let mut wide = wave(plain_t(), s, |_| (0.5, 0.5));
-    wide.image = Some(image(plain_t(), WIDTH + 1, HEIGHT));
+    wide.images = vec![image(plain_t(), WIDTH + 1, HEIGHT)];
     refused(wide, SAMPLE, NOT_GIVEN, "wider");
     let mut short = wave(plain_t(), s, |_| (0.5, 0.5));
-    let texels = &mut short.image.as_mut().unwrap().texels;
+    let texels = &mut short.images[0].texels;
     *texels = texels[1..].into();
     refused(short, SAMPLE, NOT_GIVEN, "a texel short");
 }
@@ -392,9 +392,42 @@ fn point_wraps() {
     ] {
         assert_eq!(x_of(w, u), Ok(want), "u {u}");
     }
-    for u in [f32::INFINITY, f32::NEG_INFINITY] {
+    // 2^31 texels and more are refused, as a bilinear sample's are; a
+    // denormal is 0, not just below it.
+    for u in [f32::INFINITY, f32::NEG_INFINITY, SNAP_LIMIT / 4.0] {
         assert_eq!(x_of(w, u), Err(float::NAN), "u {u}");
     }
+    assert_eq!(
+        x_of(w, f32::from_bits(SNAP_LIMIT.to_bits() - 1) / 4.0),
+        Ok(0)
+    );
+    assert_eq!(x_of(w, -1e-40), Ok(0));
+}
+
+#[test]
+fn an_s_sharp_with_any_bit_not_run_is_refused() {
+    for bit in (0..u32::BITS).filter(|bit| CLAMP.iter().all(|f| f.1.mask() >> bit & 1 == 0)) {
+        let refused = Sampler::of([1 << bit, 0, 0, 0])
+            .check(ImageOp::SampleZero)
+            .is_err();
+        assert_eq!(refused, SAMPLER_NOT_RUN >> bit & 1 == 1, "bit {bit}");
+    }
+}
+
+#[test]
+fn an_access_takes_the_image_its_t_sharp_names() {
+    // Two images alike but for the address: the second's texels are its own.
+    let mut other = image(plain_t(), WIDTH, HEIGHT);
+    other.t[0] += 1;
+    other.texels = vec![[7; CHANNELS]; other.texels.len()].into();
+    let sampled = |t: [u32; 8]| {
+        let mut wave = wave(t, s_words(TEX_WRAP), |_| (0.0, 0.0));
+        wave.images = vec![image(plain_t(), WIDTH, HEIGHT), other.clone()];
+        run(&mut wave, SAMPLE).unwrap();
+        wave.vgpr(5, 0)
+    };
+    assert_eq!(sampled(plain_t()), texel(0, 0, 1));
+    assert_eq!(sampled(other.t), 7);
 }
 
 #[test]
@@ -461,7 +494,7 @@ fn data_registers_may_end_at_v255() {
 fn with_no_lane_active_nothing_is_read() {
     // No image, a refused S# and a NaN coordinate: none is looked at.
     let mut wave = wave(plain_t(), [1, 0, 0, 0], |_| (f32::NAN, 0.5));
-    wave.image = None;
+    wave.images.clear();
     wave.exec = 0;
     let before = results(&wave);
     run(&mut wave, SAMPLE).unwrap();
@@ -819,7 +852,7 @@ fn the_titles_sampler_on_two_levels_is_refused() {
     let t = t_words(WIDTH, HEIGHT, [4, 5, 6, 7], (0, 1), 9);
     let mut wave = pixel_wave(LANES, 1, TITLE_S, one_to_one);
     wave.sgprs[T_SGPR..T_SGPR + 8].copy_from_slice(&t);
-    wave.image.as_mut().unwrap().t = t;
+    wave.images[0].t = t;
     refused(wave, SAMPLE, launch::LOD_FROM_QUAD, "levels 0 and 1");
 }
 
@@ -1011,7 +1044,7 @@ fn interpolating_wave(derivatives: Option<[f32; DERIVATIVES]>) -> Wave64 {
     wave.exec = 1;
     wave.sgprs[T_SGPR..T_SGPR + 8].copy_from_slice(&plain_t());
     wave.sgprs[S_SGPR..S_SGPR + 4].copy_from_slice(&TITLE_S);
-    wave.image = Some(image(plain_t(), WIDTH, HEIGHT));
+    wave.images = vec![image(plain_t(), WIDTH, HEIGHT)];
     wave.set_vgpr(0, 0, (1.0f32 / 16.0).to_bits());
     wave.set_vgpr(1, 0, 0.0f32.to_bits());
     for (chan, [p0, p10, p20]) in [(0, [0.0625f32, 2.0, 0.0]), (1, [0.125, 0.0, 4.0])] {
@@ -1129,7 +1162,7 @@ const GATHER_L_O: Line = (
 /// [`UNTOUCHED`].
 fn gather_wave(assumed: Option<u32>, s: [u32; 4]) -> Wave64 {
     let mut wave = wave([u32::MAX; 8], s, |_| (f32::NAN, 0.25));
-    wave.image = None;
+    wave.images.clear();
     wave.gather_assumed = assumed;
     for lane in 0..LANES {
         wave.set_vgpr(2, lane, 3.5f32.to_bits());

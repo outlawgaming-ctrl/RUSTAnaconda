@@ -9,11 +9,10 @@
 //! drawn through the geometry entry too (design/rect-list.md §7), counting
 //! how often each pixel is covered by blending.
 
+use super::image::table;
 use super::{compile, turn, uploaded};
 use crate::corpus::{PIXEL_SHAPE, STEP_LIMIT, VERTEX_SHAPE};
-use anaconda_d3d12::gpu::blit::{
-    blob_bytes, buffer_desc, committed, shader_visible_heap, texture_desc, transition,
-};
+use anaconda_d3d12::gpu::blit::{blob_bytes, buffer_desc, committed, texture_desc, transition};
 use anaconda_d3d12::gpu::draw::{
     pipeline, root_signature, DrawPipelines, Targets, GEOMETRY_STOPS_ROOT, IMAGE_ROOT, LAUNCH_ROOT,
     MEMORY1_ROOT, MEMORY_ROOT, PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT,
@@ -29,8 +28,8 @@ use anaconda_pipeline::launch::LaunchRefusal;
 use anaconda_pipeline::{Carried, OPAQUE};
 use anaconda_rdna::{EXP_PARAM_FIRST, EXP_POS_FIRST};
 use anaconda_shader::{
-    lower_lane, lower_lane_with, memory_image, rectangle, triangle, ColourTarget, DrawStop,
-    GeometryStop, LaneLaunch, Launch, Linkage, Lowered, PixelLaunch, Region, Stop,
+    give_images, lower_lane, lower_lane_with, memory_image, rectangle, triangle, ColourTarget,
+    DrawStop, GeometryStop, LaneLaunch, Launch, Linkage, Lowered, PixelLaunch, Region, Stop,
     GEOMETRY_PROFILE, PIXEL_PROFILE, VERTEX_PROFILE,
 };
 use anaconda_wave::export::{meaning, ColourFormat, Output};
@@ -388,7 +387,7 @@ fn shape_pipeline<'a>(
         stop_names: [&[], &[]],
         fetch: None,
         interpolates: false,
-        image: None,
+        images: [&[], &[]],
         mesh: None,
     }
 }
@@ -1060,7 +1059,7 @@ fn sampled(
             wave.set_attribute_param(0, chan, param, 0, value);
         }
     }
-    wave.image = Some(image.clone());
+    wave.images = vec![image.clone()];
     wave.give_barycentric_derivatives(0, [derivatives.map(f32::to_bits); LANES]);
     wave.run(SAMPLING, u64::from(STEP_LIMIT)).unwrap();
     match meaning(&wave.exports[&0], 0, ColourFormat::Abgr32) {
@@ -1098,7 +1097,7 @@ fn a_sampling_pixel_draws_what_the_interpreter_samples() {
         barycentrics: Some(0),
     };
     let ps = lower_lane_with(SAMPLING, STEP_LIMIT, quads);
-    assert!(ps.image().is_some(), "{:?}", ps.stops());
+    assert_eq!(ps.images().len(), 1, "{:?}", ps.stops());
     let bound = uploaded(gpu.device(), &memory_image(&memory));
     let launch = PixelLaunch {
         barycentrics: Some(0),
@@ -1179,7 +1178,7 @@ struct Draw {
     launch: ID3D12Resource,
     target: ID3D12Resource,
     rtv_heap: ID3D12DescriptorHeap,
-    /// The sampled image's heap, its one SRV first, and its texture, for
+    /// The sampled image's table, its heap's start, and its texture, for
     /// a pixel that samples.
     image: Option<(ID3D12DescriptorHeap, ID3D12Resource)>,
 }
@@ -1230,12 +1229,9 @@ impl Draw {
         let triangles = setup.as_ref().map(|setup| triangle(&handed_on, setup));
         // Both entries read the block's scalar head, the same in either
         // program's layout, and the region's header in its tail.
-        let launch = vs.layout.launch(
-            &launched(memory),
-            [Region::of(memory), Region::NONE],
-            None,
-            None,
-        );
+        let launch = vs
+            .layout
+            .launch(&launched(memory), [Region::of(memory), Region::NONE], None);
         let rtv_heap: ID3D12DescriptorHeap = unsafe {
             device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
@@ -1283,7 +1279,7 @@ impl Draw {
     }
 
     /// The draw with its launch block's scalar head taken from `wave` and
-    /// its image header holding `words`, and `texture` bound as the
+    /// the pixel's image given as `words`, and `texture` bound as the
     /// sampled image (`IMAGE_ROOT`), as the resolver binds one.
     fn sampling(
         mut self,
@@ -1294,20 +1290,11 @@ impl Draw {
         texture: ID3D12Resource,
     ) -> Draw {
         let device = gpu.device();
-        let launch = vs
-            .layout
-            .launch(wave, [Region::of(memory), Region::NONE], None, Some(words));
+        let regions = [Region::of(memory), Region::NONE];
+        let mut launch = vs.layout.launch(wave, regions, None);
+        give_images(&mut launch, &[], &[Some(words)]);
         self.launch = uploaded(device, &launch);
-        let heap = shader_visible_heap(device, 1).unwrap();
-        // SAFETY: the texture and heap are live; a 2D texture's whole
-        // view.
-        unsafe {
-            device.CreateShaderResourceView(
-                &texture,
-                None,
-                heap.GetCPUDescriptorHandleForHeapStart(),
-            )
-        };
+        let heap = table(gpu, &[Some(&texture)], &[]);
         self.image = Some((heap, texture));
         self
     }

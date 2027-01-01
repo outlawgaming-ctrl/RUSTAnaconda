@@ -4,6 +4,7 @@
 //! §12.4). Pure logic, tested headless; the resolver that logs is in the
 //! D3D12 code.
 
+use anaconda_shader::ImageUse;
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
@@ -179,6 +180,8 @@ pub enum ArgumentsRefusal {
     WavesBuffer,
     /// No room in the launch ring for a pass's launch block.
     LaunchRing,
+    /// No room in the image heap for the table of its images' views.
+    ImageHeap,
     /// No room in the stops ring for the stop slots.
     StopsRing,
 }
@@ -190,6 +193,7 @@ impl fmt::Display for ArgumentsRefusal {
             ArgumentsRefusal::WavesBytes => "a pass's wave states are past 64 bits of bytes",
             ArgumentsRefusal::WavesBuffer => "the waves buffer could not be made",
             ArgumentsRefusal::LaunchRing => "the launch ring has no room for a pass's block",
+            ArgumentsRefusal::ImageHeap => "the image heap has no room for its views",
             ArgumentsRefusal::StopsRing => "the stops ring has no room for the stop slots",
         })
     }
@@ -251,6 +255,9 @@ pub enum Said {
     /// A draw or dispatch whose arguments were refused, and which check
     /// refused them (docs/shader-draw-form.md §12.4 step 38).
     Arguments(Subject, ArgumentsRefusal),
+    /// An image a draw's or dispatch's program names and was not given
+    /// (docs/shader-draw-form.md §12.4 step 87): its first such one only.
+    ImageNotGiven(Subject, ImageUse),
 }
 
 impl fmt::Display for Said {
@@ -275,6 +282,7 @@ impl fmt::Display for Said {
             Said::HeapRecordCommit(base) => write!(f, "heap record commit {base:#x}"),
             Said::Miss(program, kind) => write!(f, "miss {program} {kind:?}"),
             Said::Unreached(subject) => write!(f, "{subject}: no stop reached"),
+            Said::ImageNotGiven(subject, image) => write!(f, "{subject}: {image:?} not given"),
             Said::Arguments(subject, why) => write!(f, "{subject}: arguments refused: {why}"),
         }
     }

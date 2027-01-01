@@ -233,8 +233,11 @@ pub const STATE_RENDER_TARGET: u32 = 0x4;
 pub const STATE_UNORDERED_ACCESS: u32 = 0x8;
 /// `D3D12_RESOURCE_STATE_DEPTH_WRITE`.
 pub const STATE_DEPTH_WRITE: u32 = 0x10;
-/// `D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE`: the state a sampled
-/// image's texture must be in.
+/// `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE`: the state the texture
+/// of an image a vertex, mesh or compute program reads must be in.
+pub const STATE_NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+/// `D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE`: the state the texture of
+/// an image a pixel program reads must be in.
 pub const STATE_PIXEL_SHADER_RESOURCE: u32 = 0x80;
 /// `D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE`.
 pub const STATE_ALL_SHADER_RESOURCE: u32 = 0xc0;
