@@ -22,6 +22,7 @@ use anaconda_rdna::{EXP_MRT_LAST, EXP_PARAM_FIRST, EXP_POS_FIRST};
 use anaconda_wave::export::{ColourFormat, Kind, SOURCES};
 use anaconda_wave::input::Param;
 use anaconda_wave::memory::NOT_GIVEN;
+use anaconda_wave::sdwa::Field;
 use anaconda_wave::Error;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write};
@@ -99,10 +100,14 @@ pub struct Setup {
     /// The parameters whose P0, vertex 0's value, the pixel reads.
     pub read: Vec<u8>,
     /// The parameters whose P10 it reads, each with the channels read
-    /// (bit `c` for channel `c`).
+    /// (bit `c` for channel `c`), or of one in `halves` the half floats
+    /// read: bit `c` for channel `c`'s low word, bit `4 + c` for its high.
     pub diff10: Vec<(u8, u8)>,
     /// The parameters whose P20 it reads, likewise.
     pub diff20: Vec<(u8, u8)>,
+    /// The parameters whose differences it reads as half floats, two to a
+    /// dword (`anaconda_wave::input::setup_halves`).
+    pub halves: Vec<u8>,
 }
 
 impl Setup {
@@ -113,29 +118,37 @@ impl Setup {
         2 + self.read.len() + self.diff10.len() + self.diff20.len()
     }
 
-    /// The parameters with a difference read, in order: the places of a
-    /// geometry entry's `values`.
-    fn differenced(&self) -> Vec<u8> {
-        let all = self.diff10.iter().chain(&self.diff20).map(|(p, _)| *p);
-        all.collect::<BTreeSet<u8>>().into_iter().collect()
+    /// The single floats parameter `p` holds: a channel each, or two.
+    fn floats(&self, p: u8) -> usize {
+        if self.halves.contains(&p) {
+            2 * CHANNELS
+        } else {
+            CHANNELS
+        }
     }
 
-    /// Each difference a geometry entry makes, in order: its dword in
-    /// `values` (4 per differenced parameter) and the vertex, 1 or 2,
-    /// whose value less vertex 0's it is.
+    /// The parameters with a difference read, in order, each with its first
+    /// place in a geometry entry's `values`; then the places in all.
+    fn differenced(&self) -> (BTreeMap<u8, usize>, usize) {
+        let all = self.diff10.iter().chain(&self.diff20).map(|(p, _)| *p);
+        let mut places = 0;
+        let differenced = all.collect::<BTreeSet<u8>>().into_iter().map(|p| {
+            let first = places;
+            places += self.floats(p);
+            (p, first)
+        });
+        (differenced.collect(), places)
+    }
+
+    /// Each difference a geometry entry makes, in order: its place in
+    /// `values` and the vertex, 1 or 2, whose value less vertex 0's it is.
     fn differences(&self) -> Vec<(usize, u8)> {
-        let differenced = self.differenced();
-        let place = |p: &u8| {
-            differenced
-                .iter()
-                .position(|d| d == p)
-                .expect("differenced")
-        };
+        let (differenced, _) = self.differenced();
         let mut made = Vec::new();
         for (vertex, list) in [(1, &self.diff10), (2, &self.diff20)] {
-            for (p, channels) in list {
-                for chan in (0..CHANNELS).filter(|c| channels >> c & 1 == 1) {
-                    made.push((place(p) * CHANNELS + chan, vertex));
+            for (p, read) in list {
+                for at in (0..self.floats(*p)).filter(|at| read >> at & 1 == 1) {
+                    made.push((differenced[p] + at, vertex));
                 }
             }
         }
@@ -145,6 +158,12 @@ impl Setup {
 
 /// Channels of a parameter.
 const CHANNELS: usize = 4;
+
+/// The shift of half float `at` of a parameter in its channel's dword: the
+/// low words of the channels first, then the high ones.
+fn half_shift(at: usize) -> u32 {
+    Field::word(at >= CHANNELS).shift
+}
 
 /// The barycentrics (I, J) a setup geometry entry gives each corner of a
 /// triangle: 0 at vertex 0, I at vertex 1, J at vertex 2.
@@ -195,6 +214,10 @@ pub enum DrawError {
     /// The pixel takes in more registers than a stage has
     /// ([`Setup::inputs`]).
     TooManyInputs(usize),
+    /// The pixel reads the differences of a parameter both as single and as
+    /// half floats: the console interpolates an attribute as one or the
+    /// other.
+    MixedInterpolation(u8),
     /// The pixel interpolates and its pipeline has no setup geometry
     /// entry to give it the differences and barycentrics.
     NoSetupStage,
@@ -236,6 +259,9 @@ impl fmt::Display for DrawError {
             }
             DrawError::TooManyInputs(n) => {
                 write!(f, "{n} pixel inputs, a stage has {STAGE_REGISTERS}")
+            }
+            DrawError::MixedInterpolation(p) => {
+                write!(f, "parameter {p} is interpolated as single and half floats")
             }
             DrawError::NoSetupStage => write!(
                 f,
@@ -841,7 +867,7 @@ static const uint2 DIFFERENCE[{}] = {{ {} }};
 ",
         corners.join(", "),
         fourth.join(", "),
-        (setup.differenced().len() * CHANNELS).max(1),
+        setup.differenced().1.max(1),
         differences.len(),
         table.len(),
         table.join(", ")
@@ -855,19 +881,22 @@ static const uint2 DIFFERENCE[{}] = {{ {} }};
 /// barycentrics. There is one `float_add` call: FXC inlines every call.
 fn setup_body(setup: &Setup, out: &str) -> String {
     let mut text = String::from("uint values[3][VALUES];\n");
+    let (differenced, _) = setup.differenced();
     // Each corner written out: `v` takes literal indices only (X4576).
     for k in 0..3 {
-        if setup.differenced().is_empty() {
+        if differenced.is_empty() {
             // Never read: no difference is made, but FXC wants it written.
             let _ = writeln!(text, "values[{k}][0u] = 0u;");
         }
-        for (place, n) in setup.differenced().iter().enumerate() {
-            for chan in 0..CHANNELS {
-                let _ = writeln!(
-                    text,
-                    "values[{k}][{}u] = v[{k}].param{n}[{chan}u];",
-                    place * CHANNELS + chan
-                );
+        for (n, first) in &differenced {
+            for at in 0..setup.floats(*n) {
+                let dword = format!("v[{k}].param{n}[{}u]", at % CHANNELS);
+                let value = if setup.halves.contains(n) {
+                    format!("widened_half({dword} >> {}u)", half_shift(at))
+                } else {
+                    dword
+                };
+                let _ = writeln!(text, "values[{k}][{}u] = {value};", first + at);
             }
         }
     }
@@ -899,16 +928,21 @@ return;
     for n in &setup.read {
         let _ = writeln!(text, "{out}.param{n} = v[0].param{n};");
     }
-    let differenced = setup.differenced();
     for (index, name, list) in [(0, "diff10", &setup.diff10), (1, "diff20", &setup.diff20)] {
         for (n, _) in list {
-            let place = differenced
-                .iter()
-                .position(|d| d == n)
-                .expect("differenced")
-                * CHANNELS;
-            let dwords: Vec<String> = (place..place + CHANNELS)
-                .map(|at| format!("diffs[{index}][{at}u]"))
+            let difference = |at: usize| format!("diffs[{index}][{}u]", differenced[n] + at);
+            let half = |at: usize| {
+                format!(
+                    "(half_rounded({}, false) << {}u)",
+                    difference(at),
+                    half_shift(at)
+                )
+            };
+            let dwords: Vec<String> = (0..CHANNELS)
+                .map(|chan| match setup.halves.contains(n) {
+                    true => format!("{} | {}", half(chan), half(CHANNELS + chan)),
+                    false => difference(chan),
+                })
                 .collect();
             let _ = writeln!(text, "{out}.{name}_{n} = uint4({});", dwords.join(", "));
         }
@@ -1153,15 +1187,24 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
     ) -> Result<Option<Setup>, DrawError> {
         let (mut read, mut diff10, mut diff20) =
             (BTreeSet::new(), BTreeMap::new(), BTreeMap::new());
-        for (attr, chan, param, _) in self.attributes() {
+        // Whether each parameter's differences are read as half floats.
+        let mut halves = BTreeMap::new();
+        for (attr, chan, param, word, _) in self.attributes() {
             let p = linked(linkage, attr)?;
-            match param {
+            let list = match param {
                 Param::P0 => {
                     read.insert(p);
+                    continue;
                 }
-                Param::P10 => *diff10.entry(p).or_insert(0u8) |= 1 << chan,
-                Param::P20 => *diff20.entry(p).or_insert(0u8) |= 1 << chan,
+                Param::P10 => &mut diff10,
+                Param::P20 => &mut diff20,
+            };
+            if *halves.entry(p).or_insert(word.is_some()) != word.is_some() {
+                return Err(DrawError::MixedInterpolation(p));
             }
+            let high = word == Some(Field::HIGH_WORD);
+            *list.entry(p).or_insert(0u8) |=
+                1 << (usize::from(chan) + usize::from(high) * CHANNELS);
         }
         let reads_barycentrics = launch.barycentrics.is_some_and(|first| {
             [first, first.saturating_add(1)]
@@ -1175,6 +1218,11 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
             read: read.into_iter().collect(),
             diff10: diff10.into_iter().collect(),
             diff20: diff20.into_iter().collect(),
+            halves: halves
+                .into_iter()
+                .filter(|(_, h)| *h)
+                .map(|(p, _)| p)
+                .collect(),
         };
         match setup.inputs() {
             n if n > STAGE_REGISTERS => Err(DrawError::TooManyInputs(n)),
@@ -1182,11 +1230,15 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
         }
     }
 
-    /// The attribute slots the program reads, with their first dwords.
-    fn attributes(&self) -> Vec<(u8, u8, Param, usize)> {
+    /// The attribute slots the program reads, each with the word it reads
+    /// as a half float, if it does, and its first dword.
+    fn attributes(&self) -> Vec<(u8, u8, Param, Option<Field>, usize)> {
         let placed = self.layout.placed();
         let slots = placed.filter_map(|(slot, first)| match slot {
-            Slot::Attribute(attr, chan, param) => Some((attr, chan, param, first)),
+            Slot::Attribute(attr, chan, param) => Some((attr, chan, param, None, first)),
+            Slot::HalfAttribute(attr, chan, param, word) => {
+                Some((attr, chan, param, Some(word), first))
+            }
             _ => None,
         });
         slots.collect()
@@ -1219,7 +1271,7 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
         }
         let attributes = self.attributes();
         let mut inputs = BTreeSet::new();
-        for (attr, _, _, _) in &attributes {
+        for (attr, ..) in &attributes {
             inputs.insert(linked(linkage, *attr)?);
         }
         let setup = self.setup(linkage, launch)?;
@@ -1284,14 +1336,19 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
                 }
             }
         }
-        for (attr, chan, param, first) in &attributes {
+        for (attr, chan, param, word, first) in &attributes {
             let p = linkage.parameters[usize::from(*attr)];
             let field = match param {
                 Param::P0 => format!("param{p}"),
                 Param::P10 => format!("diff10_{p}"),
                 Param::P20 => format!("diff20_{p}"),
             };
-            let _ = writeln!(text, "st({first}u, linked.{field}[{chan}u]);");
+            let dword = format!("linked.{field}[{chan}u]");
+            let value = match word {
+                Some(word) => format!("({dword} >> {}u) & {:#x}u", word.shift, u16::MAX),
+                None => dword,
+            };
+            let _ = writeln!(text, "st({first}u, {value});");
         }
         text += "run_unless_limited();\nPixel result;\nbool ok = ld(STATUS) == ENDED;\nbool kill = false;\n";
         if targets.is_empty() {
@@ -1701,6 +1758,7 @@ mod tests {
                     read: vec![4],
                     diff10: vec![(4, 1)],
                     diff20: vec![(4, 3)],
+                    halves: Vec::new(),
                 })
             )
         );
@@ -1799,6 +1857,7 @@ mod tests {
                 read: vec![4],
                 diff10: vec![(4, 0b1)],
                 diff20: vec![(6, 0b10)],
+                halves: Vec::new(),
             }
         );
         assert_eq!(setup.inputs(), 5);
@@ -1874,6 +1933,89 @@ mod tests {
             flat.pixel(&linkage, &[target(0, 0)], &PixelLaunch::default())
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn half_float_differences_are_made_by_word_and_packed_in_the_channels_dword() {
+        let low = Field::LOW_WORD;
+        let high = Field::HIGH_WORD;
+        // attr0.y's high halves, attr1.x's low P20, and attr2.z as singles.
+        let slots = [
+            Slot::HalfAttribute(0, 1, Param::P10, high),
+            Slot::HalfAttribute(0, 1, Param::P0, high),
+            Slot::HalfAttribute(0, 1, Param::P20, high),
+            Slot::HalfAttribute(1, 0, Param::P20, low),
+            Slot::Attribute(2, 2, Param::P10),
+        ];
+        let linkage = Linkage {
+            parameters: vec![4, 6, 7],
+            handed_on: Some(vec![4, 6, 7]),
+        };
+        let lowered = naming(&slots);
+        let setup = lowered.setup(&linkage, &PERSP_CENTER).unwrap().unwrap();
+        assert_eq!(
+            setup,
+            Setup {
+                read: vec![4],
+                diff10: vec![(4, 0b10_0000), (7, 0b100)],
+                diff20: vec![(4, 0b10_0000), (6, 0b1)],
+                halves: vec![4, 6],
+            }
+        );
+        // Eight places each for parameters 4 and 6, then four for 7.
+        for gs in [
+            triangle(&[4, 6, 7], &setup),
+            rectangle(&[4, 6, 7], Some(&setup)),
+        ] {
+            for line in [
+                "static const uint VALUES = 20u;",
+                "static const uint2 DIFFERENCE[4] = { uint2(5u, 1u), uint2(18u, 1u), uint2(5u, 2u), uint2(8u, 2u) };",
+                "values[1][1u] = widened_half(v[1].param4[1u] >> 0u);",
+                "values[1][5u] = widened_half(v[1].param4[1u] >> 16u);",
+                "values[2][18u] = v[2].param7[2u];",
+                "diff10_7 = uint4(diffs[0][16u], diffs[0][17u], diffs[0][18u], diffs[0][19u]);",
+            ] {
+                assert!(gs.contains(line), "{line}: {gs}");
+            }
+            assert!(gs.contains(
+                "diff20_6 = uint4((half_rounded(diffs[1][8u], false) << 0u) | (half_rounded(diffs[1][12u], false) << 16u), "
+            ));
+        }
+        let pixel = lowered
+            .pixel(&linkage, &[target(0, 0)], &PERSP_CENTER)
+            .unwrap();
+        for (slot, value) in [
+            (slots[0], "(linked.diff10_4[1u] >> 16u) & 0xffffu"),
+            (slots[1], "(linked.param4[1u] >> 16u) & 0xffffu"),
+            (slots[2], "(linked.diff20_4[1u] >> 16u) & 0xffffu"),
+            (slots[3], "(linked.diff20_6[0u] >> 0u) & 0xffffu"),
+            (slots[4], "linked.diff10_7[2u]"),
+        ] {
+            let first = lowered.layout.first(slot).unwrap();
+            assert!(
+                pixel.contains(&format!("st({first}u, {value});")),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_parameter_interpolated_as_single_and_as_half_floats_is_refused() {
+        let linkage = Linkage {
+            parameters: vec![4, 4],
+            handed_on: None,
+        };
+        let half = Slot::HalfAttribute(0, 0, Param::P10, Field::LOW_WORD);
+        let made = |other| naming(&[half, other]).setup(&linkage, &PERSP_CENTER);
+        // By another attribute of the same parameter too.
+        for other in [
+            Slot::Attribute(0, 0, Param::P20),
+            Slot::Attribute(1, 3, Param::P10),
+        ] {
+            assert_eq!(made(other), Err(DrawError::MixedInterpolation(4)));
+        }
+        // P0 is the vertex's dword either way.
+        assert!(made(Slot::Attribute(0, 0, Param::P0)).is_ok());
     }
 
     /// FXC refuses a geometry input array indexed by anything but a

@@ -9,6 +9,7 @@ use anaconda_wave::fetch::Buffer;
 use anaconda_wave::image::Texture;
 use anaconda_wave::input::Param;
 use anaconda_wave::memory::Memory;
+use anaconda_wave::sdwa::Field;
 use anaconda_wave::{Error, Wave64, LANES, SGPRS};
 use std::fmt;
 
@@ -38,9 +39,12 @@ pub(crate) const EXPORTS_DONE: usize = PRIM_MASK + 1;
 pub(crate) const ALLOC_SENT: usize = EXPORTS_DONE + 1;
 /// M0 at the allocation request (`Wave64::alloc`); 0 with none.
 pub(crate) const ALLOC: usize = ALLOC_SENT + 1;
+/// Whether half floats round toward zero (`Wave64::half_toward_zero`): 0
+/// or 1.
+pub(crate) const HALF_TOWARD_ZERO: usize = ALLOC + 1;
 /// The first slot's first dword. Every offset after the scalar head,
 /// the launch block's tail too, follows from it.
-pub(crate) const SLOTS: usize = ALLOC + 1;
+pub(crate) const SLOTS: usize = HALF_TOWARD_ZERO + 1;
 
 /// The bit of [`EXPORTS_DONE`] for `kind`.
 pub(crate) fn done_bit(kind: Kind) -> u32 {
@@ -112,6 +116,10 @@ pub enum Slot {
     /// channel and which of its per-primitive values (P0, P10 or P20): a
     /// dword for each lane held.
     Attribute(u8, u8, Param),
+    /// The half float in one word of a channel of an attribute, by the same
+    /// and the word, for a program that interpolates the attribute as half
+    /// floats: a dword for each lane held, its high word 0.
+    HalfAttribute(u8, u8, Param, Field),
     /// An export target, by number (see [`ExportSlot`]).
     Export(u8),
     /// A screen derivative of the barycentrics a pixel is launched with,
@@ -125,7 +133,9 @@ impl Slot {
     /// Dwords of the slot's state where `lanes` lanes are held.
     fn dwords(self, lanes: usize) -> usize {
         match self {
-            Slot::Vgpr(_) | Slot::Attribute(..) | Slot::Derivative(_) => lanes,
+            Slot::Vgpr(_) | Slot::Attribute(..) | Slot::HalfAttribute(..) | Slot::Derivative(_) => {
+                lanes
+            }
             Slot::Export(_) => ExportSlot::dwords(lanes),
         }
     }
@@ -594,10 +604,14 @@ impl Layout {
         state[PRIM_MASK] = wave.prim_mask;
         state[ALLOC_SENT] = u32::from(wave.alloc.is_some());
         state[ALLOC] = wave.alloc.unwrap_or(0);
+        state[HALF_TOWARD_ZERO] = u32::from(wave.half_toward_zero);
         for (slot, lane, at) in self.by_lane() {
             state[at] = match slot {
                 Slot::Vgpr(reg) => wave.vgpr(reg, lane),
                 Slot::Attribute(attr, chan, param) => wave.attribute_param(attr, chan, param, lane),
+                Slot::HalfAttribute(attr, chan, param, word) => {
+                    word.read(wave.attribute_param(attr, chan, param, lane), false)
+                }
                 Slot::Derivative(k) => wave
                     .barycentric_derivatives()
                     .map_or(0, |lanes| lanes[lane][usize::from(k)]),
@@ -742,9 +756,10 @@ impl Layout {
         block
     }
 
-    /// Sets `wave`'s scalar registers, its allocation request, the VGPRs the program names in the
-    /// lanes held and its exports to the targets the program names from
-    /// one wave's `state`; an export's dwords in a lane not held are 0.
+    /// Sets `wave`'s scalar registers, its half-float rounding, its
+    /// allocation request, the VGPRs the program names in the lanes held
+    /// and its exports to the targets the program names from one wave's
+    /// `state`; an export's dwords in a lane not held are 0.
     /// Other VGPRs and exports keep their values, and so does what the wave
     /// was given (its primitive mask and attributes): the program cannot
     /// have changed them.
@@ -758,6 +773,7 @@ impl Layout {
         wave.m0 = state[M0];
         wave.scc = state[SCC] != 0;
         wave.alloc = (state[ALLOC_SENT] != 0).then_some(state[ALLOC]);
+        wave.half_toward_zero = state[HALF_TOWARD_ZERO] != 0;
         for (slot, lane, at) in self.by_lane() {
             if let Slot::Vgpr(reg) = slot {
                 wave.set_vgpr(reg, lane, state[at]);
@@ -841,6 +857,7 @@ mod tests {
         wave.scc = true;
         wave.prim_mask = 0x0c03_8421;
         wave.alloc = Some(0x0004_0003);
+        wave.half_toward_zero = true;
         for lane in 0..LANES {
             wave.set_attribute(3, 1, lane, 3100 + lane as u32);
             wave.set_attribute(3, 2, lane, 3200 + lane as u32);
@@ -852,7 +869,7 @@ mod tests {
         assert_eq!(state[STATUS], Status::NOT_RUN);
         assert_eq!(state[SCC], 1);
         assert_eq!(state[PRIM_MASK], 0x0c03_8421);
-        assert_eq!(state[ALLOC_SENT..SLOTS], [1, 0x0004_0003]);
+        assert_eq!(state[ALLOC_SENT..SLOTS], [1, 0x0004_0003, 1]);
         assert_eq!(state[SLOTS + 5], 705);
         assert_eq!(state[SLOTS + LANES + 9], 3109, "attr3.y, not attr3.z");
         assert_eq!(state[SLOTS + 2 * LANES + 63], 263);
@@ -865,6 +882,7 @@ mod tests {
             (loaded.vcc, loaded.exec, loaded.m0, loaded.scc, loaded.alloc),
             (wave.vcc, wave.exec, wave.m0, wave.scc, wave.alloc)
         );
+        assert!(loaded.half_toward_zero);
         // No request, and a request of M0 = 0, are told apart.
         for alloc in [None, Some(0)] {
             wave.alloc = alloc;

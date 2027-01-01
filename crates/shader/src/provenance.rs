@@ -62,7 +62,7 @@ use anaconda_wave::scalar::{
     EXTRACT_SIGNED_FIELD, MODE_REGISTER, MOVE_CONSTANT, MULTIPLY_CONSTANT, PURE, SET_BIT,
     SET_BIT_64,
 };
-use anaconda_wave::vector::{lanewise, split, Lanewise};
+use anaconda_wave::vector::{lanewise, rests_on_half_mode, split, Lanewise};
 use anaconda_wave::{base_name, Refusal, SGPRS};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1121,20 +1121,22 @@ fn is_return(tuple: &[Origin]) -> bool {
 
 /// Whether `inst` is a float operation whose result rests on the mode:
 /// one that rounds, or a stand-in's (`float::Basis`), an interpolation
-/// among them (`input::INTERPOLATED_AS`), and the mixed-precision fused
-/// multiply-add (`anaconda_wave::mix`), which rounds its f32 result.
+/// among them (`input::INTERPOLATED_AS`), the mixed-precision fused
+/// multiply-add (`anaconda_wave::mix`), which rounds its f32 result, and a
+/// half-float conversion (`vector::rests_on_half_mode`).
 fn rounds(inst: &Instruction, name: &str) -> bool {
     let mixes = inst.encoding == Encoding::Vop3p && name == anaconda_wave::mix::NAME;
     let vector = matches!(
         inst.encoding,
         Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3
     );
-    let interpolates = inst.encoding == Encoding::Vintrp
-        && matches!(Interpolated::of(inst, name), Ok(read) if !matches!(read.read, Read::Mov(_)));
+    let interpolates =
+        matches!(Interpolated::of(inst, name), Ok(read) if !matches!(read.read, Read::Mov(_)));
     mixes
         || interpolates
         || vector
-            && matches!(lanewise(name), Some((Lanewise::Float(op), _)) if op.basis != Basis::Exact)
+            && (rests_on_half_mode(name)
+                || matches!(lanewise(name), Some((Lanewise::Float(op), _)) if op.basis != Basis::Exact))
 }
 
 /// The state on entry to each case of `cases` that a path from the first

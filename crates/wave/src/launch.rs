@@ -81,11 +81,24 @@ const MEMORY_WRITES: [&str; 2] = ["_store", "_atomic"];
 
 /// The scalar operations, less their `_b32` or `_b64`, that give each bit
 /// of a lane mask from the same lane's bits (`s_wqm` from its quad's, and
-/// the lanes it adds are refused when they run): what a program moves and
-/// combines masks with.
-const MASK_TO_MASK: [&str; 11] = [
-    "s_mov", "s_not", "s_and", "s_or", "s_xor", "s_andn2", "s_orn2", "s_nand", "s_nor", "s_xnor",
+/// the lanes it adds are refused when they run; `s_cselect` from one of two
+/// masks, all lanes from the same one): what a program moves and combines
+/// masks with. SCC, by which `s_cselect` picks, is one value a wave: where
+/// it comes from a mask only the packing check sees it
+/// (docs/shader-draw-form.md §1 rule 4).
+const MASK_TO_MASK: [&str; 12] = [
+    "s_mov",
+    "s_not",
+    "s_and",
+    "s_or",
+    "s_xor",
+    "s_andn2",
+    "s_orn2",
+    "s_nand",
+    "s_nor",
+    "s_xnor",
     "s_wqm",
+    "s_cselect",
 ];
 
 /// The instructions that move a value between lanes whatever their
@@ -299,9 +312,10 @@ impl Wave64 {
     /// Lane `lane` of this wave as a wave of its own, as launched: the
     /// lane is lane 0 and the only one launched, active if it was here,
     /// with its bit of VCC, its barycentric derivatives and where its
-    /// VGPR values come from. The other scalar registers, the memory and
-    /// whether it may be written are the wave's (a lane mask held in SGPRs
-    /// is not moved), so a compute wave's lane writes alone as it did.
+    /// VGPR values come from. The other scalar registers, the half-float
+    /// rounding, the memory and whether it may be written are the wave's (a
+    /// lane mask held in SGPRs is not moved), so a compute wave's lane
+    /// writes alone as it did.
     /// Exports and the lane order count are not carried over.
     ///
     /// Panics on a lane past 63.
@@ -309,6 +323,7 @@ impl Wave64 {
         let mut wave = Wave64::new();
         wave.sgprs = self.sgprs;
         (wave.m0, wave.scc) = (self.m0, self.scc);
+        wave.half_toward_zero = self.half_toward_zero;
         wave.vcc = self.vcc >> lane & 1;
         wave.prim_mask = self.prim_mask;
         wave.memory = self.memory.clone();

@@ -93,7 +93,10 @@
 //! given ([`NOT_GIVEN`]). Each dword is checked in order, the bound first.
 
 use crate::access::{first_sgpr, Register};
+use crate::export::half_to_single;
+use crate::float;
 use crate::store::LaneWrite;
+use crate::vector::half_rounded;
 use crate::{Refusal, Wave64, LANES};
 use anaconda_rdna::{Buffer as BufferModifiers, Instruction, Modifiers, Operand, Special, Value};
 
@@ -316,18 +319,6 @@ pub const TYPED_FORMATS: [(u32, Typed); 39] = [
     (77, typed(4, 4, Number::Float)),
 ];
 
-/// A half float's sign bit.
-const HALF_SIGN: u32 = 0x8000;
-/// A half float's fraction bits.
-const HALF_FRACTION_BITS: u32 = 10;
-/// A half float's exponent field, all ones for an infinity or NaN.
-const HALF_EXPONENT: u32 = 0x1f;
-/// A half float's exponent bias plus its fraction bits: a normal half
-/// float is its significand times 2 to its exponent field less this.
-const HALF_SCALE: i32 = 25;
-/// The power of 2 a subnormal half float's fraction counts.
-const HALF_SUBNORMAL_SCALE: i32 = -24;
-
 impl Typed {
     /// The format numbered `format`, or [`FORMAT`].
     pub fn of(format: u32) -> Result<Typed, Refusal> {
@@ -362,7 +353,13 @@ impl Typed {
             Number::Uint => raw,
             Number::Sint => signed,
             Number::Float if bits == u32::BITS => raw,
-            Number::Float => widened_half(raw)?,
+            Number::Float => {
+                let single = half_to_single(raw as u16);
+                if float::is_nan(single) {
+                    return Err(HALF_NAN);
+                }
+                single
+            }
             Number::Unorm => quotient(f64::from(raw), u32::MAX >> (u32::BITS - bits)),
             Number::Snorm => quotient(f64::from(signed as i32), sign - 1),
         })
@@ -383,7 +380,7 @@ impl Typed {
             Number::Uint | Number::Sint => value & mask,
             Number::Unorm => nearest(float, mask, 0.0),
             Number::Snorm => nearest(float, mask >> 1, -1.0) & mask,
-            Number::Float => half_candidate(value),
+            Number::Float => half_rounded(value, true),
         };
         match self.channel(candidate) {
             Ok(read) if read == value => Ok(candidate),
@@ -435,56 +432,6 @@ fn quotient(c: f64, max: u32) -> u32 {
 fn nearest(float: f64, max: u32, low: f64) -> u32 {
     let max = f64::from(max);
     (float * max).round().clamp(low * max, max) as i32 as u32
-}
-
-/// A single float's fraction bits.
-const SINGLE_FRACTION_BITS: u32 = 23;
-/// A single float's exponent field.
-const SINGLE_EXPONENT: u32 = 0xff;
-/// A single float's exponent field less a half float's, for one value.
-const HALF_TO_SINGLE_BIAS: u32 = 112;
-
-/// The half float whose bits [`widened_half`] makes single float `value`,
-/// when one does: the fraction cut to a half's, a magnitude past the
-/// largest half an infinity, and one below the smallest normal half the
-/// subnormal its magnitude times 2^24 cuts to. [`Typed::stored`] keeps it
-/// only when it widens back to `value`.
-fn half_candidate(value: u32) -> u32 {
-    let sign = value >> HALF_DWORD_BITS & HALF_SIGN;
-    let field =
-        (value >> SINGLE_FRACTION_BITS & SINGLE_EXPONENT).saturating_sub(HALF_TO_SINGLE_BIAS);
-    let magnitude = f32::from_bits(value).abs();
-    sign | match field {
-        0 => (magnitude * 2f32.powi(-HALF_SUBNORMAL_SCALE)) as u32,
-        field if field >= HALF_EXPONENT => HALF_EXPONENT << HALF_FRACTION_BITS,
-        field => {
-            let fraction = (value & ((1 << SINGLE_FRACTION_BITS) - 1))
-                >> (SINGLE_FRACTION_BITS - HALF_FRACTION_BITS);
-            field << HALF_FRACTION_BITS | fraction
-        }
-    }
-}
-
-/// Bits in half a dword.
-const HALF_DWORD_BITS: u32 = 16;
-
-/// The single float of half float `raw`, or [`HALF_NAN`]. Every half float
-/// is a single float, so each product is exact.
-fn widened_half(raw: u32) -> Result<u32, Refusal> {
-    let exponent = raw >> HALF_FRACTION_BITS & HALF_EXPONENT;
-    let fraction = raw & ((1 << HALF_FRACTION_BITS) - 1);
-    let magnitude = match exponent {
-        HALF_EXPONENT if fraction != 0 => return Err(HALF_NAN),
-        HALF_EXPONENT => f32::INFINITY,
-        0 => fraction as f32 * 2f32.powi(HALF_SUBNORMAL_SCALE),
-        _ => (fraction | 1 << HALF_FRACTION_BITS) as f32 * 2f32.powi(exponent as i32 - HALF_SCALE),
-    };
-    let value = if raw & HALF_SIGN != 0 {
-        -magnitude
-    } else {
-        magnitude
-    };
-    Ok(value.to_bits())
 }
 
 /// What it gives a pointer load whose base pair is not a canonical

@@ -115,6 +115,9 @@ pub const MODE_FIELD_BITS: u16 = 8;
 pub const FLAT_SCRATCH_REGISTERS: [u16; 2] = [20, 21];
 /// MODE's single-float round mode, bits 1:0; 0 rounds to nearest even.
 const SINGLE_ROUND: u8 = 0b11;
+/// MODE's half- and double-float round mode, bits 3:2: both clear rounds
+/// to nearest even, both set toward zero.
+const HALF_ROUND: u8 = 0b1100;
 
 /// What the interpreter gives a write of hardware register bits other than
 /// MODE's round and denormal fields and the flat scratch base: another
@@ -127,6 +130,13 @@ pub const REGISTER_BITS: Refusal =
 /// only ([`float::Basis::NearestEven`](crate::float::Basis)).
 pub const MODE_ROUND: Refusal =
     Refusal::Unestablished("a single-float round mode other than nearest even");
+
+/// What it gives a write that leaves the half- and double-float round mode
+/// neither nearest even nor toward zero, or that writes one of its bits
+/// alone. No program surveyed has one (run 82).
+pub const MODE_HALF_ROUND: Refusal = Refusal::Unestablished(
+    "a half-float round mode other than nearest even or toward zero, or half a write of it",
+);
 
 /// The hardware register bits an `s_setreg` or `s_getreg` immediate
 /// names; none for an immediate wider than the field.
@@ -161,31 +171,35 @@ pub fn mode_write(bits: Hwreg, literal: u32) -> Result<(u8, u8), Refusal> {
     Ok((covered, (literal << bits.offset) as u8 & covered))
 }
 
-/// `s_setreg_imm32_b32`, which the interpreter runs when what it runs
-/// after the write is what it ran before it, under the launch's mode.
+/// What an `s_setreg_imm32_b32` the interpreter runs leaves for what runs
+/// after it: whether half floats then round toward zero
+/// ([`Wave64::half_toward_zero`]), or `None` when it does not write their
+/// round mode.
 ///
-/// The one field of MODE bits 7:0 it assumes a value of is the
-/// single-float round mode: its float arithmetic that rounds assumes
-/// nearest even. So a write may leave that field or set it to nearest
-/// even, and one that sets it to another mode is refused
-/// ([`MODE_ROUND`]). It reads none of the other fields: it refuses a
-/// single-float denormal in or out of float arithmetic by value
-/// ([`float::DENORMAL`](crate::float::DENORMAL)), runs no double-float
-/// and no half-float arithmetic, and its one half-float result,
-/// `v_cvt_pkrtz_f16_f32`'s, ignores the round mode (ISA XML) and takes
-/// half denormals as kept whatever a write sets: a flushing mode differs
-/// by at most 2^-14, under the draw's `Hatch::ShaderApproximate`. So the
-/// mode is not kept. A write of any other bits is refused ([`REGISTER_BITS`]).
-pub fn set_mode(inst: &Instruction) -> Result<(), Refusal> {
+/// Of MODE bits 7:0 the interpreter keeps that field alone. Its single-float
+/// arithmetic assumes nearest even, so a write that sets another
+/// single-float mode is refused ([`MODE_ROUND`]), as is one that sets a half-float
+/// mode it does not round by ([`MODE_HALF_ROUND`]). The denormal fields it
+/// does not read: it refuses a single-float denormal in or out of float
+/// arithmetic by value ([`float::DENORMAL`](crate::float::DENORMAL)), and
+/// takes half denormals as kept whatever a write sets: a flushing mode
+/// differs by at most 2^-14, under the draw's `Hatch::ShaderApproximate`.
+/// A write of any other bits is refused ([`REGISTER_BITS`]).
+pub fn set_mode(inst: &Instruction) -> Result<Option<bool>, Refusal> {
     let (bits, literal) = register_write(inst).ok_or(Refusal::Operand)?;
     if FLAT_SCRATCH_REGISTERS.contains(&bits.id) {
-        return Ok(());
+        return Ok(None);
     }
-    let (_, written) = mode_write(bits, literal)?;
+    let (covered, written) = mode_write(bits, literal)?;
     if written & SINGLE_ROUND != 0 {
         return Err(MODE_ROUND);
     }
-    Ok(())
+    match (covered & HALF_ROUND, written & HALF_ROUND) {
+        (0, _) => Ok(None),
+        (HALF_ROUND, 0) => Ok(Some(false)),
+        (HALF_ROUND, HALF_ROUND) => Ok(Some(true)),
+        _ => Err(MODE_HALF_ROUND),
+    }
 }
 
 /// A scalar operation: its result and new SCC (`None`: unchanged) from
@@ -441,7 +455,10 @@ impl Wave64 {
             CONDITIONAL_MOVE | CONDITIONAL_MOVE_64 => return self.conditional_move(inst),
             CLEAR_BIT | CLEAR_BIT_64 => return self.set_bit(inst, false),
             SET_BIT | SET_BIT_64 => return self.set_bit(inst, true),
-            SET_REGISTER => return set_mode(inst),
+            SET_REGISTER => {
+                self.half_toward_zero = set_mode(inst)?.unwrap_or(self.half_toward_zero);
+                return Ok(());
+            }
             _ => {}
         }
         let (_, op) = PURE

@@ -52,6 +52,7 @@ use anaconda_rdna::{Encoding, Instruction, Modifiers, Special, Value};
 use anaconda_wave::base_name;
 use anaconda_wave::fetch::Format;
 use anaconda_wave::float::Third;
+use anaconda_wave::input::interpolates;
 use anaconda_wave::jump::{CALL_REGISTER, JUMP_REGISTER};
 use anaconda_wave::lanes::{PERMLANE_BOUND_CTRL, PERMLANE_FI};
 use anaconda_wave::scalar::{Condition, Control, EXEC_OPS};
@@ -890,7 +891,9 @@ fn loads_lanes(inst: &Instruction) -> bool {
 /// by it, VCC for a branch on it, M0 for interpolation and an allocation
 /// request, the destination
 /// of an opcode that adds it, `v_fmac_f32` and `v_interp_p2_f32`). EXEC read that
-/// way is left out: every vector instruction reads it (F5).
+/// way is left out: every vector instruction reads it (F5). So is the word
+/// a half-float or SDWA result keeps of its destination: one no path has
+/// written is as arbitrary on the console.
 fn reads_of(inst: &Instruction, name: &str) -> Vec<Reg> {
     let mut read: Vec<Reg> = provenance::reads(inst, name)
         .filter(|(op, _)| !(loads_lanes(inst) && op.field == Field::Vdata))
@@ -923,7 +926,7 @@ fn reads_of(inst: &Instruction, name: &str) -> Vec<Reg> {
     if matches!(Control::of(inst, name), Ok(Control::Alloc)) && inst.encoding == Encoding::Sopp {
         read.push(Reg::M0);
     }
-    if inst.encoding == Encoding::Vintrp {
+    if interpolates(inst, name) {
         read.push(Reg::M0);
         // `v_interp_p2_f32` adds to its destination's value.
         if name == "v_interp_p2_f32" {

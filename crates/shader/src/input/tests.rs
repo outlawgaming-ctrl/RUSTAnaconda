@@ -860,6 +860,8 @@ const WRITE_LANE_V1: [u32; 2] = [0xd761_0001, 0x0001_0008];
 const VCCZ_SKIP: u32 = 0xbf86_0001;
 /// `v_interp_p1_f32_e32 v20, v4, attr0.x`: it reads M0.
 const INTERP: u32 = 0xc850_0004;
+/// `v_interp_p1ll_f16 v20, v4, attr0.x`: it reads M0.
+const INTERP_HALF: [u32; 2] = [0xd742_0014, 0x0002_0800];
 /// `s_mov_b32 s8, s0`.
 const READ_S0: u32 = 0xbe88_0300;
 /// `s_mov_b32 s8, s6`.
@@ -932,6 +934,7 @@ fn each_scanned_word_is_the_instruction_meant() {
         (PERMUTE_FI, "v_permlane16_b32 v20, v4, s8, s9 op_sel:[1,0]"),
         (WRITE_LANE_V1, "v_writelane_b32 v1, s8, 0"),
         (LOAD_V1, "buffer_load_dword v1, v4, s[8:11], 0 offen"),
+        (INTERP_HALF, "v_interp_p1ll_f16 v20, v4, attr0.x"),
     ] {
         let (inst, dwords) = decode_wave(&words, 0, Wave::Wave64).unwrap();
         assert_eq!((inst.to_string().as_str(), dwords), (text, 2));
@@ -1130,8 +1133,8 @@ fn a_misaligned_tuple_writes_nothing_for_certain() {
 fn interpolation_and_an_allocation_request_read_m0() {
     /// `s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)`: it reads M0.
     const ALLOC_REQ: u32 = 0xbf90_0009;
-    for words in [INTERP, ALLOC_REQ] {
-        let (inst, name) = decoded(&[words]);
+    for words in [&[INTERP][..], &INTERP_HALF, &[ALLOC_REQ]] {
+        let (inst, name) = decoded(words);
         assert!(reads_of(&inst, name).contains(&Reg::M0), "{name}");
     }
 }

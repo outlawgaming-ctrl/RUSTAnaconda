@@ -37,7 +37,7 @@ use crate::state::{
     VCC,
 };
 use crate::{Cost, COMPUTE_REGIONS_FIRST};
-use anaconda_rdna::table::Field;
+use anaconda_rdna::table::{Field, LiteralClass};
 use anaconda_rdna::{
     decode_wave, Encoding, InputMods, Instruction, Modifiers, Operand, Value, Wave,
 };
@@ -50,7 +50,9 @@ use anaconda_wave::image::{
     DERIVATIVES, FORMAT as IMAGE_FORMAT, GATHER_NOT_GIVEN, GATHER_TEXELS, MAX_ANISO_RATIO,
     NOT_GIVEN as IMAGE_NOT_GIVEN, SAMPLER_FORM, XY_MAG_FILTER,
 };
-use anaconda_wave::input::{interpolation_op, Interpolated, Param, Read, NOT_THE_PRIM_MASK};
+use anaconda_wave::input::{
+    interpolates, interpolation_op, Interpolated, Param, Read, NOT_THE_PRIM_MASK,
+};
 use anaconda_wave::jump::{
     link, link_destination, CALLS, CALL_PLACE, CALL_REGISTER, CODE_NOT_GIVEN, JUMP_REGISTER,
 };
@@ -72,7 +74,7 @@ use anaconda_wave::memory::{
 use anaconda_wave::mesh::SECOND_ALLOC;
 use anaconda_wave::mix::{self, Part};
 use anaconda_wave::scalar::{
-    destination, immediate, is_64, Condition, Control, Saved, ADD_CONSTANT, CLEAR_BIT,
+    destination, immediate, is_64, set_mode, Condition, Control, Saved, ADD_CONSTANT, CLEAR_BIT,
     CLEAR_BIT_64, CONDITIONAL_MOVE, CONDITIONAL_MOVE_64, COUNTER_WAITS, EXEC_OPS, EXTRACT_FIELD,
     EXTRACT_SIGNED_FIELD, FIELD_WIDTH, MOVE_CONSTANT, MULTIPLY_CONSTANT, PURE, SET_BIT, SET_BIT_64,
     SET_REGISTER, SIGNED_FIELD_END,
@@ -82,7 +84,8 @@ use anaconda_wave::store::{
     Atomic, LaneWrite, WriteOp, ATOMIC_RETURN, SHARED_BARRIER, STORE_CHANNELS, STORE_SELECT,
 };
 use anaconda_wave::vector::{
-    clamps, dpp16_ctrl, lanewise, split, Lanewise, MASK_BIT_OF_DISABLED_LANE, MASK_SOURCE,
+    clamps, dpp16_ctrl, lanewise, rests_on_half_mode, split, Lanewise, MASK_BIT_OF_DISABLED_LANE,
+    MASK_SOURCE,
 };
 use anaconda_wave::LANES;
 use anaconda_wave::{base_name, branch_target, Error, Refusal, Wave64, HALF_LANES};
@@ -102,6 +105,8 @@ const HELD_EXEC: &str = "lane_exec()";
 const FIRST_LANE_HELPER: &str = "nonzero(pair(EXEC)) && first_lane(pair(EXEC)) >= HELD";
 /// A 64-bit zero, the value of a source an opcode does not have.
 const ZERO: &str = "uint2(0u, 0u)";
+/// Whether the wave rounds half floats toward zero.
+const TOWARD_ZERO: &str = "ld(HALF_TOWARD_ZERO) != 0u";
 /// What a lane pattern holds where a lane has no source.
 pub(crate) const NO_LANE: u32 = u32::MAX;
 
@@ -711,12 +716,12 @@ impl<'a> Emitter<'a> {
         let body = match inst.encoding {
             Encoding::Sopp => return self.control(at, inst, name, next, successors),
             Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => scalar(inst, name),
+            _ if interpolates(inst, name) => self.interpolated(inst, name),
             Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 => {
                 self.vector(at, inst, name)
             }
             Encoding::Vop3p if name == mix::NAME => self.mix(inst),
             Encoding::Ds => self.data_share(at, inst, name),
-            Encoding::Vintrp => self.interpolated(inst, name),
             Encoding::Exp => self.exported(inst),
             Encoding::Smem => self.scalar_load(inst, name),
             Encoding::Mubuf | Encoding::Mtbuf => match LaneWrite::of(inst, name) {
@@ -899,22 +904,35 @@ impl<'a> Emitter<'a> {
         format!("if ({condition})\n{{\n{taken}}}\nelse\n{{\ngo = {next}u;\n}}\n")
     }
 
-    /// A VINTRP instruction, while M0 is the wave's primitive mask: every
+    /// An interpolation, while M0 is the wave's primitive mask: every
     /// active lane takes a copy of its attribute's parameter (`Read::Mov`),
     /// or the float unit's `I * P10 + P0` (`Read::P1`) or `J * P20 + D`
-    /// (`Read::P2`), run as `input::INTERPOLATED_AS`. Each lane's inputs
-    /// are read before any lane is written.
+    /// (`Read::P2`), run as `input::INTERPOLATED_AS`. A half-float form
+    /// widens its attribute's half floats first, and the second of them
+    /// (`Read::P2Half`) rounds its result to one. Each lane's inputs are
+    /// read before any lane is written.
     fn interpolated(&mut self, inst: &Instruction, name: &str) -> Option<Body> {
         let read = Interpolated::of(inst, name).ok()?;
         self.cost.lane_loops += 1;
+        let half = read.half();
         let mut slot = |param| {
-            self.layout
-                .slot(Slot::Attribute(read.attr, read.chan, param))
+            self.layout.slot(match half {
+                Some(word) => Slot::HalfAttribute(read.attr, read.chan, param, word),
+                None => Slot::Attribute(read.attr, read.chan, param),
+            })
         };
         let inputs = match read.read {
             Read::Mov(param) => Err(slot(param)),
-            Read::P1 { i } => Ok((i, slot(Param::P10), Ok(slot(Param::P0)))),
+            Read::P1 { i } | Read::P1Half { i, .. } => {
+                Ok((i, slot(Param::P10), Ok(slot(Param::P0))))
+            }
             Read::P2 { j } => Ok((j, slot(Param::P20), Err(read.dst))),
+            Read::P2Half { j, sum, .. } => Ok((j, slot(Param::P20), Err(sum))),
+        };
+        // What the attribute's slot at `first` gives a lane.
+        let given = |first: usize| match half {
+            Some(_) => format!("widened_half(ld({first}u + lane))"),
+            None => format!("ld({first}u + lane)"),
         };
         let dst = self.layout.vgpr(read.dst);
         let exec = self.exec();
@@ -927,22 +945,24 @@ impl<'a> Emitter<'a> {
             Ok((weight, difference, addend)) => {
                 let weight = self.layout.vgpr(weight);
                 let addend = match addend {
-                    Ok(p0) => p0,
-                    Err(reg) => self.layout.vgpr(reg),
+                    Ok(p0) => given(p0),
+                    Err(reg) => format!("ld({}u + lane)", self.layout.vgpr(reg)),
                 };
                 let float = interpolation_op();
-                let gather = self.float_gather(
-                    inst,
-                    name,
-                    &float,
-                    false,
-                    &format!("ld({addend}u + lane)"),
-                    refusals.len(),
-                );
+                let gather = self.float_gather(inst, name, &float, false, &addend, refusals.len());
                 refusals.extend(float.stops(false));
                 compute += &format!("uint2 written = {ZERO};\n");
+                let value = match read.placed() {
+                    Some(sub) => sdwa_place(
+                        &format!("half_rounded(value, {TOWARD_ZERO})"),
+                        sub,
+                        &format!("ld({dst}u + lane)"),
+                    ),
+                    None => "value".to_string(),
+                };
                 let lane = format!(
-                    "uint a = ld({weight}u + lane);\nuint b = ld({difference}u + lane);\n{gather}if (why == 0u)\n{{\nlane_result[lane] = value;\nwritten |= lane_mask(lane);\n}}\n"
+                    "uint a = ld({weight}u + lane);\nuint b = {};\n{gather}if (why == 0u)\n{{\nlane_result[lane] = {value};\nwritten |= lane_mask(lane);\n}}\n",
+                    given(difference)
                 );
                 (lane, "written")
             }
@@ -1665,6 +1685,9 @@ refused = {number}u;
         writes_exec: bool,
     ) -> Option<Body> {
         self.cost.lane_loops += 1;
+        if rests_on_half_mode(name) {
+            self.approximate.push(inst.info.name);
+        }
         let (destinations, sources) = split(inst);
         let is_vgpr = |o: &&Operand| matches!(o.value, Value::Vgpr { .. });
         let vector_dst = destinations.iter().find(is_vgpr);
@@ -1693,8 +1716,9 @@ refused = {number}u;
         let writes_mask = mask_dst.is_some() || writes_exec;
         let fetch = self.source0(at, inst, sources.first()?, &mut compute)?;
         // SDWA's fields (`anaconda_wave::sdwa`), on lane-wise integer
-        // opcodes and the conversions of an integer to a float only: the
-        // interpreter refuses it elsewhere.
+        // opcodes and the conversions of an integer to a float and between
+        // float sizes only: the interpreter refuses it elsewhere. A half
+        // float result has them without SDWA.
         let sub_dword = SubDword::of(inst, op).ok()?;
         let selects = sub_dword.map_or(String::new(), |sub| {
             let [(a, a_sext), (b, b_sext)] = sub.sources;
@@ -1710,6 +1734,11 @@ refused = {number}u;
         let carried = "if (carry)\n{\nmask |= lane_mask(lane);\n}\n";
         let apply = match op {
             Lanewise::Value(_) => result(&placed(format!("{name}(a, b)"))),
+            Lanewise::ToHalf => format!(
+                "uint value = {name}(a, {TOWARD_ZERO});\n{}",
+                result(&placed("value".to_string()))
+            ),
+            Lanewise::OfHalf => result(&placed(format!("{name}(a)"))),
             Lanewise::Three(_) => result(&format!("{name}(a, b, {c})")),
             Lanewise::Numbered(_) => result(&format!("{name}(lane, a, b)")),
             Lanewise::Checked(..) => format!(
@@ -1872,7 +1901,8 @@ refused = {number}u;
     }
 
     /// What `op` gives a lane, as an expression in the lane loop, with
-    /// the operand's abs and neg (a float opcode's). A scalar is read
+    /// the operand's abs and neg (a float opcode's), which act on the sign
+    /// of a half float for a half-float operand. A scalar is read
     /// once, before the loop, into `every`.
     fn lane_source(
         &mut self,
@@ -1888,10 +1918,11 @@ refused = {number}u;
                 every.to_string()
             }
         };
-        Some(if op.input.abs || op.input.neg {
-            format!("float_modified({bits}, {}, {})", op.input.abs, op.input.neg)
-        } else {
-            bits
+        let (abs, neg) = (op.input.abs, op.input.neg);
+        Some(match op.consts.literal {
+            _ if !abs && !neg => bits,
+            LiteralClass::F16 => format!("(float_modified({bits} << 16u, {abs}, {neg}) >> 16u)"),
+            _ => format!("float_modified({bits}, {abs}, {neg})"),
         })
     }
 
@@ -2712,9 +2743,18 @@ fn scalar(inst: &Instruction, name: &str) -> Option<Body> {
         CONDITIONAL_MOVE | CONDITIONAL_MOVE_64 => return conditional_move(inst),
         CLEAR_BIT | CLEAR_BIT_64 => return set_bit(inst, "old & ~bit"),
         SET_BIT | SET_BIT_64 => return set_bit(inst, "old | bit"),
-        // What the interpreter runs of it changes nothing it keeps
-        // (`scalar::set_mode`); the rest it refuses whatever a wave holds.
-        SET_REGISTER => return Some(Body::default()),
+        // What the interpreter runs of it changes the half-float rounding or
+        // nothing it keeps (`set_mode`); the rest it refuses whatever a wave
+        // holds.
+        SET_REGISTER => {
+            let set = set_mode(inst).ok()?;
+            return Some(Body {
+                commit: set.map_or(String::new(), |toward_zero| {
+                    format!("st(HALF_TOWARD_ZERO, {}u);\n", u32::from(toward_zero))
+                }),
+                ..Body::default()
+            });
+        }
         _ => {}
     }
     PURE.iter().find(|(n, _)| *n == name)?;

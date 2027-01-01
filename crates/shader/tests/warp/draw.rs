@@ -35,9 +35,9 @@ use anaconda_shader::{
 use anaconda_wave::export::{meaning, ColourFormat, Output};
 use anaconda_wave::float;
 use anaconda_wave::image::{Image, Texture, FORMAT_8_8_8_8_UNORM, IMG_2D, SEL_X};
-use anaconda_wave::input::{setup, Param};
+use anaconda_wave::input::{setup, setup_halves, Param};
 use anaconda_wave::memory::Memory;
-use anaconda_wave::{Wave64, LANES};
+use anaconda_wave::{Refusal, Wave64, LANES};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
@@ -774,10 +774,19 @@ const INTERPOLATING: &[u32] = &[
 const TINY: u32 = 0x0100_0000;
 const TINY_NEXT: u32 = TINY + 1;
 
-/// The interpreter's pixel of [`INTERPOLATING`] given barycentrics `i` and
-/// `j` and attribute 0 set up from the vertices' `parameters`: its
+/// A pixel program and how its attribute is set up from three vertices'
+/// dwords of a channel.
+type Interpolating = (&'static [u32], fn([u32; 3]) -> Result<[u32; 3], Refusal>);
+
+/// The interpreter's pixel of `program` given barycentrics `i` and `j` and
+/// attribute 0 set up by `set_up` from the vertices' `parameters`: its
 /// colour's dwords.
-fn interpolated(memory: &Memory, [i, j]: [u32; 2], parameters: [[u32; 4]; 3]) -> [u32; CHANNELS] {
+fn interpolated(
+    memory: &Memory,
+    (program, set_up): Interpolating,
+    [i, j]: [u32; 2],
+    parameters: [[u32; 4]; 3],
+) -> [u32; CHANNELS] {
     let mut wave = launched(memory);
     wave.pixel_quads = true;
     wave.set_vgpr(0, 0, i);
@@ -785,16 +794,113 @@ fn interpolated(memory: &Memory, [i, j]: [u32; 2], parameters: [[u32; 4]; 3]) ->
     for chan in 0..4u8 {
         let c = usize::from(chan);
         let values = parameters.map(|parameter| parameter[c]);
-        let params = setup(values).unwrap_or_else(|why| panic!("{values:x?}: {why:?}"));
+        let params = set_up(values).unwrap_or_else(|why| panic!("{values:x?}: {why:?}"));
         for (param, value) in [Param::P0, Param::P10, Param::P20].into_iter().zip(params) {
             wave.set_attribute_param(0, chan, param, 0, value);
         }
     }
-    wave.run(INTERPOLATING, u64::from(STEP_LIMIT)).unwrap();
+    wave.run(program, u64::from(STEP_LIMIT)).unwrap();
     match meaning(&wave.exports[&0], 0, ColourFormat::Abgr32) {
         Ok(Output::Colour(colour)) => colour.map(|c| c.unwrap_or(0)),
         other => panic!("pixel at {i:#x}, {j:#x}: {other:?}"),
     }
+}
+
+/// [`INTERPOLATING`] of an attribute of half floats: it exports I, J and
+/// the values of the high halves of attr0.x and attr0.y, the first rounded
+/// toward zero into v4's low word, the second to nearest into its high one.
+const INTERPOLATING_HALVES: &[u32] = &[
+    0xbe84_047e, // s_mov_b64 s[4:5], exec
+    0xbefe_0a7e, // s_wqm_b64 exec, exec
+    0xba80_0881, // s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2), 3
+    0x0000_0003,
+    0xd742_0002, // v_interp_p1ll_f16 v2, v0, attr0.x high
+    0x0002_0100,
+    0xd75a_0004, // v_interp_p2_f16 v4, v1, attr0.x, v2 high
+    0x040a_0300,
+    0xba80_0881, // s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2), 0
+    0x0000_0000,
+    0xd742_0003, // v_interp_p1ll_f16 v3, v0, attr0.y high
+    0x0002_0140,
+    0xd75a_4004, // v_interp_p2_f16 v4, v1, attr0.y, v3 high, op_sel's bit 3
+    0x040e_0340,
+    0x87fe_047e, // s_and_b64 exec, exec, s[4:5]
+    0x7e0a_1704, // v_cvt_f32_f16_e32 v5, v4
+    0x7e0c_16f9, // v_cvt_f32_f16_sdwa v6, v4 dst_sel:DWORD
+    0x0005_0604, // dst_unused:UNUSED_PAD src0_sel:WORD_1
+    0xf800_180f, // exp mrt0 v0, v1, v5, v6 done vm
+    0x0605_0100,
+    0xbf81_0000, // s_endpgm
+];
+
+/// Draws a triangle and a rectangle of the vertices `corners` with the
+/// pixel `interpolating` and checks each pixel drawn against the
+/// interpreter's for the barycentrics it exports; gives the pixel's
+/// lowering and the draw.
+fn draws_its_barycentrics(
+    gpu: &GpuContext,
+    memory: &Memory,
+    interpolating: Interpolating,
+    corners: ([u32; 3], [u32; 3]),
+) -> (Lowered, Draw) {
+    let vs = lower_lane(VERTEX_SHAPE, STEP_LIMIT);
+    let quads = LaneLaunch {
+        pixel_quads: true,
+        ..LaneLaunch::default()
+    };
+    let ps = lower_lane_with(interpolating.0, STEP_LIMIT, quads);
+    let bound = uploaded(gpu.device(), &memory_image(memory));
+    let launch = PixelLaunch {
+        barycentrics: Some(0),
+    };
+    let draw = Draw::with(gpu, &vs, &ps, memory, bound, (launch, ColourFormat::Abgr32));
+    let clear = [CLEAR.to_bits(); CHANNELS];
+    for (corners, rectangle) in [(corners.0, false), (corners.1, true)] {
+        let parameters = corners.map(|i| vertex(memory, i).1);
+        let drawn = if rectangle {
+            draw.rectangles(gpu, &corners, &OPAQUE)
+        } else {
+            draw.triangles(gpu, &corners, &OPAQUE)
+        };
+        let covered: Vec<&[u32; CHANNELS]> = drawn.pixels.iter().filter(|p| **p != clear).collect();
+        assert!(covered.len() > 4, "{corners:?}: {} pixels", covered.len());
+        for colour in covered {
+            let barycentrics = [colour[0], colour[1]];
+            assert_eq!(
+                *colour,
+                interpolated(memory, interpolating, barycentrics, parameters),
+                "{corners:?}"
+            );
+        }
+        let tally = HatchTally::new();
+        assert_eq!(vs.draw_outcome(&drawn.vertex_stops, &tally), []);
+        assert_eq!(ps.draw_outcome(&drawn.pixel_stops, &tally), []);
+        assert_eq!(GeometryStop::outcome(&drawn.geometry_stops, &tally), []);
+        assert_eq!(tally.get(Hatch::ShaderApproximate), 1, "p1 and p2");
+    }
+    (ps, draw)
+}
+
+#[test]
+fn a_half_float_pixel_draws_what_the_interpreter_gives_its_barycentrics() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let mut memory = Memory {
+        base: MEMORY_BASE,
+        dwords: vec![0; 128],
+    };
+    let mut slot = 0;
+    let mut place = |corners: [(f32, f32); 3]| {
+        corners.map(|at| {
+            slot += 1;
+            placed(&mut memory, slot * INDEX_STEP, at);
+            slot * INDEX_STEP
+        })
+    };
+    let corners = (place(TRIANGLE), place(RECTANGLES[2]));
+    draws_its_barycentrics(&gpu, &memory, (INTERPOLATING_HALVES, setup_halves), corners);
 }
 
 #[test]
@@ -826,48 +932,9 @@ fn an_interpolating_pixel_draws_what_the_interpreter_gives_its_barycentrics() {
         &mut memory,
         [(f32::INFINITY, -1.0), (f32::INFINITY, 1.0), (0.0, 0.0)],
     );
-    let vs = lower_lane(VERTEX_SHAPE, STEP_LIMIT);
-    let quads = LaneLaunch {
-        pixel_quads: true,
-        ..LaneLaunch::default()
-    };
-    let ps = lower_lane_with(INTERPOLATING, STEP_LIMIT, quads);
-    let bound = uploaded(gpu.device(), &memory_image(&memory));
-    let launch = PixelLaunch {
-        barycentrics: Some(0),
-    };
-    let draw = Draw::with(
-        &gpu,
-        &vs,
-        &ps,
-        &memory,
-        bound,
-        (launch, ColourFormat::Abgr32),
-    );
+    let corners = (drawn_whole, rectangle_corners);
+    let (ps, draw) = draws_its_barycentrics(&gpu, &memory, (INTERPOLATING, setup), corners);
     let clear = [CLEAR.to_bits(); CHANNELS];
-    for (corners, rectangle) in [(drawn_whole, false), (rectangle_corners, true)] {
-        let parameters = corners.map(|i| vertex(&memory, i).1);
-        let drawn = if rectangle {
-            draw.rectangles(&gpu, &corners, &OPAQUE)
-        } else {
-            draw.triangles(&gpu, &corners, &OPAQUE)
-        };
-        let covered: Vec<&[u32; CHANNELS]> = drawn.pixels.iter().filter(|p| **p != clear).collect();
-        assert!(covered.len() > 4, "{corners:?}: {} pixels", covered.len());
-        for colour in covered {
-            let barycentrics = [colour[0], colour[1]];
-            assert_eq!(
-                *colour,
-                interpolated(&memory, barycentrics, parameters),
-                "{corners:?}"
-            );
-        }
-        let tally = HatchTally::new();
-        assert_eq!(vs.draw_outcome(&drawn.vertex_stops, &tally), []);
-        assert_eq!(ps.draw_outcome(&drawn.pixel_stops, &tally), []);
-        assert_eq!(GeometryStop::outcome(&drawn.geometry_stops, &tally), []);
-        assert_eq!(tally.get(Hatch::ShaderApproximate), 1, "p1 and p2");
-    }
     // A difference the interpreter refuses drops the primitive, counted by
     // its reason, and none of its pixels is drawn.
     for (corners, stop, refusal) in [

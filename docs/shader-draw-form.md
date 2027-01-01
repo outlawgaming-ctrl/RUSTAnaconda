@@ -51,8 +51,9 @@ these ways, and each is closed or checked:
 3. **A lane mask is read as a number** (`s_bcnt1_i32_b64 s0, exec`, a
    compare or an add of VCC, `src_execz` as a value). Refused where the
    instruction reads EXEC or VCC itself (`launch::MASK_AS_NUMBER`);
-   moving and combining masks as masks, the `saveexec` family and the
-   branches on `execz` and `vccz` are not such a read.
+   moving, combining and selecting masks as masks (`s_cselect_b64 vcc,
+   exec, 0`), the `saveexec` family and the branches on `execz` and
+   `vccz` are not such a read.
 4. **What rule 3 cannot see**: a mask copied to an SGPR and counted
    there, SCC after a mask operation, a launch SGPR that is per wave (a
    lane count). These are not refused. The **packing check** (§6) runs a
@@ -469,28 +470,32 @@ through a table of 128 entries (`TYPED_FACTS`) and an MTBUF load's as a
 constant, and normalizes by constant shifts only.
 
 A write of the float mode (`s_setreg_imm32_b32`, the shader resources
-plan's D5) runs, and changes nothing the shader keeps, when it writes
-only MODE bits 7:0 and leaves single floats rounding to nearest even: the
-one field the float work assumes a value of. The others it does not
-read: denormals in and out of float arithmetic stop by value, no half-
-or double-float arithmetic runs, and the half floats
-`v_cvt_pkrtz_f16_f32` packs ignore the round mode, while a value not zero
-below the smallest normal half float (2^-14), which the denormal mode
-decides, stops by value (`vector::PACKED_HALF`), as a NaN does.
-Every other write stops every wave that reaches it, with the instruction
+plan's D5) runs when it writes only MODE bits 7:0 and leaves single floats
+rounding to nearest even, which the float work assumes. Of those bits the
+shader keeps one field, the round mode of half and double floats (bits
+3:2; step 85), as a dword that says whether half floats round toward zero:
+the title's only writes set that field alone, to nearest even or toward
+zero (run 82's survey). `v_cvt_f16_f32` and `v_interp_p2_f16` round
+by it, and a launch is taken to give nearest even (§11.9). The
+denormal fields it does not read: denormals in and out of float arithmetic
+stop by value, and a half denormal is kept, counted as approximate. Every
+other write stops every wave that reaches it, with the instruction
 (its register, bits and literal) in the stop's text
 (`anaconda_wave::scalar`): `MODE_ROUND` for a single-float round mode
-other than nearest even, and `REGISTER_BITS` for another register,
-MODE bits above 7 or a range reaching past them. `s_setreg_b32` and
-`s_getreg_b32` are not run. The written mode is not kept, so a shader
-that rounds stays counted as approximate below.
+other than nearest even, `MODE_HALF_ROUND` for a half-float one that is
+neither of the two or a write of one of its bits, and `REGISTER_BITS` for
+another register, MODE bits above 7 or a range reaching past them.
+`s_setreg_b32` and `s_getreg_b32` are not run. The mode at launch is not
+known, so a shader that rounds stays counted as approximate below.
 
 A shader that holds a float result that is not established says so
 (`Lowered::approximations`), and each read of a wave's or a draw's outcome
 counts it once as `Hatch::ShaderApproximate`, whether or not a lane ran
-the instruction. There are two kinds: a result that rounds (sums,
+the instruction. There are three kinds: a result that rounds (sums,
 products, the fused multiply-add, the fraction, an integer made a float),
-on the assumption that the console rounds to nearest even, and the
+on the assumption that the console rounds to nearest even; a conversion to
+or from a half float, on the assumption that the console keeps half
+denormals and a NaN's payload (`vector::rests_on_half_mode`); and the
 reciprocal and roots, which run as a stand-in for the console's results,
 known only to about one unit in the last place: the reciprocal and the
 square root correctly rounded, and `v_rsq_f32` as the reciprocal of that
@@ -1965,6 +1970,10 @@ These changes go in `crates/wave/src/input.rs` and `float.rs`.
 | `v_interp_mov_f32 vD, pK, attrN.c` (K = 0, 10, 20) | copy of P0, P10 or P20 |
 | `v_interp_p1_f32 vD, vI, attrN.c` | `fused([I, P10, P0])`, rounded once |
 | `v_interp_p2_f32 vD, vJ, attrN.c` | `fused([J, P20, D])`, D read before the write |
+| `v_interp_p1ll_f16 vD, vI, attrN.c [high]` | `fused([I, P10.half, P0.half])`, a single float |
+| `v_interp_p2_f16 vD, vJ, attrN.c, vS [high]` | `fused([J, P20.half, S])`, then rounded to a half float by the mode's half-float rounding, into one word of D; the other word is kept |
+
+`.half` is the low or the `high` word of the dword, a half float. The console sets an attribute up for half floats as a whole (`FP16_INTERP_MODE` of its parameter's control register): each dword of P0, P10 and P20 is then two half floats, each word with its own differences. So the setup of an attribute follows from how the program reads it, and `setup_halves` gives it from the three vertices' dwords, each difference rounded once to a half float, to nearest even.
 
 P10 and P20 are the console's per-primitive LDS values. Here they are **given** to the wave, and filled by a headless setup function.
 
@@ -1980,7 +1989,8 @@ P10 and P20 are the console's per-primitive LDS values. Here they are **given** 
 
 - `v_interp_mov_f32` with P10 or P20 is accepted: an exact copy. This replaces the test near tests.rs:843 that refuses it.
 - The VINTRP forms of `v_interp_p1_f32` and `v_interp_p2_f32` are accepted.
-- The VOP3 (`_e64`) interp forms, the `f16`, `p1ll` and `p1lv` forms, and `p2_f16` are refused with `Refusal::Opcode` until one is seen. A test pins that the VOP3 encoding of `v_interp_p1_f32` is refused.
+- `v_interp_p1ll_f16` and `v_interp_p2_f16`, both of the VOP3 encoding, are accepted (step 85) as `Read::P1Half` and `Read::P2Half`. Their clamp, output modifier, source abs and neg, and every op_sel bit but p2's for the destination word are refused by name.
+- The VOP3 (`_e64`) forms of the f32 opcodes and `v_interp_p1lv_f16` are refused with `Refusal::Opcode` until one is seen. A test pins that the VOP3 encoding of `v_interp_p1_f32` is refused.
 
 As built, `float::OPS` gains no row. p1 and p2 run the existing `v_fma_f32` row (`input::INTERPOLATED_AS`, `input::interpolation_op`) with `[I, P10, P0]` and `[J, P20, D]`: the same fused arithmetic, rounded once. That row is reached from `interpolate` only through this name, so the VOP3 interp forms cannot reach the `Lanewise::Float` path, and no vector-lookup skip is needed. A program that holds p1 or p2 counts `Hatch::ShaderApproximate` because the row's basis is not `Basis::Exact` (§11.4 `float_gather`).
 
@@ -2003,6 +2013,7 @@ These changes go in `crates/shader/src/state.rs`, `emit.rs` and `lib.rs`.
   - Mov reads the `(attr, chan, param)` slot, as P0 is read today.
   - P1 has `a = ld(vI + lane)`, `b = ld(P10 slot + lane)`, `c = ld(P0 slot + lane)`.
   - P2 has `a = ld(vJ + lane)`, `b = ld(P20 slot + lane)`, `c = ld(vD + lane)`.
+  - The half-float forms (step 85) read a `Slot::HalfAttribute`, which holds the one word the instruction reads, through `widened_half`, and p2 writes `half_rounded(value, <the mode's dword>)` into its word of vD.
   - The M0 check stays first. It now reads `lane_exec()` (§11.2), the same narrowed mask the interpreter tests.
 
 ### 11.5 How the values reach the pixel entry
@@ -2018,6 +2029,8 @@ The vertex entry is unchanged and hands on `nointerpolation uint4 paramN : PARAM
 | `diff10_N` for each N read as P10 or by p1/p2 | `DIFF10_n` | `nointerpolation uint4` | `setup` P10, 4 channels, unread ones 0 |
 | `diff20_N` likewise | `DIFF20_n` | `nointerpolation uint4` | `setup` P20 |
 | `bary` | `BARY` | default (perspective-correct) `float2` | (0,0), (1,0), (0,1) at corners 0, 1, 2 |
+
+A parameter whose differences the pixel reads as half floats (`Setup::halves`, step 85) has eight differences to an edge, two to a channel: the geometry entry widens each word, subtracts, rounds the difference to a half float as `setup_halves` does, and hands both on in the channel's dword, so the registers are as many as for single floats. The console sets a parameter up one way, so a pixel that reads the differences of one parameter as both is refused (`DrawError::MixedInterpolation`).
 
 The GS passes on only the parameters the pixel reads, not every one the vertex hands on. This frees registers: a vertex can hand on up to `PARAMETERS_OUT = 31`, which would leave no room for the differences. The budget at the GS output and at the pixel input is `2 + read + |diff10| + |diff20| <= 32` (`Setup::inputs`): a parameter read only as P10 takes one register, not two. Past that the draw is `DrawError::TooManyInputs(n)`. The GS output scalars are at most 6 × 32 × 4 = 768, within 1024.
 
@@ -2057,7 +2070,7 @@ A pixel that reads I/J or a difference with no setup GS in its pipeline is `Draw
 **Bit-exact between host and interpreter:**
 
 - I/J: the same dwords. The host reads them, and the interpreter is given them.
-- P10/P20: `input::setup` against the GS's `float_add`. The prelude's `float_add` is already checked against `float::add`.
+- P10/P20: `input::setup` against the GS's `float_add`. The prelude's `float_add` is already checked against `float::add`. Of half floats, `input::setup_halves` against the same `float_add` between the `widened_half` and `half_rounded` of `float.hlsl`, the conversions' own helpers.
 - p1/p2: `float::fused` against the prelude's `float_fma`, through one float-unit row each.
 - EXEC and VCC under helpers: the same narrowing on both sides. Every case where they could differ is refused by name.
 - Exports: lane 0 only on both sides.
@@ -2067,7 +2080,8 @@ A pixel that reads I/J or a difference with no setup GS in its pipeline is `Draw
 - `HELPER_MASK`, `HELPER_FIRST`, `HELPER_STORE`.
 - EXEC outside the held lane's quad (`LANE_NOT_LAUNCHED`).
 - Rule 2 crossings (`CROSSES_UNLAUNCHED`).
-- The VOP3, f16, p1ll and p1lv interp forms (`Refusal::Opcode`).
+- The VOP3 forms of the f32 interpolations and p1lv (`Refusal::Opcode`), and the modifiers of the f16 forms (§11.3).
+- One parameter's differences read both as single and as half floats (`DrawError::MixedInterpolation`).
 - A NaN or denormal at a p1/p2 (`float::NAN`, `float::DENORMAL`).
 - A NaN or denormal difference: the primitive is dropped and counted as `GeometryStop`.
 - Strips, fans, points and lines with interpolation.
@@ -2076,12 +2090,12 @@ A pixel that reads I/J or a difference with no setup GS in its pipeline is `Draw
 
 **Counted hatches:**
 
-1. `Hatch::ShaderApproximate` (existing, no switch): `v_interp_p1/p2` as one rounding, through the `v_fma_f32` row (`input::INTERPOLATED_AS`), whose basis is not `Exact`. It goes, with the other stand-ins, when a captured run establishes the console's interpolator rounding. If the capture shows two roundings, `float.rs` gains an unfused row and the alias changes. The count stays until then.
+1. `Hatch::ShaderApproximate` (existing, no switch): `v_interp_p1/p2` as one rounding, through the `v_fma_f32` row (`input::INTERPOLATED_AS`), whose basis is not `Exact`. It goes, with the other stand-ins, when a captured run establishes the console's interpolator rounding. If the capture shows two roundings, `float.rs` gains an unfused row and the alias changes. The count stays until then. The f16 forms run the same row, and count the same way for two roundings more: p1ll's single float to nearest even, though the title's programs set the half-float mode toward zero for it, and p2's second rounding, to a half float.
 2. `Hatch::InterpolationAssumed` (new, in `crates/measure/src/lib.rs`, and listed in the census near line 247). It is counted once per made draw whose pixel lowering reads I/J or a P10/P20 slot. It covers:
    - host-rasteriser I/J;
    - I/J in v0/v1 (PERSP_CENTER only, with `SPI_PS_INPUT_ENA/ADDR` not read);
    - the host GS vertex order;
-   - P10/P20 as correctly rounded fp32 differences of vertex 0;
+   - P10/P20 as correctly rounded fp32 differences of vertex 0, or fp16 ones of each word for a parameter read as half floats (the record's `FP16_INTERP_MODE` is not read: the reads say it);
    - the rectangle fourth-corner plane.
 
    Removal text: *"Removed when the pixel stage record's input enables and the console's attribute and provoking-vertex state are read (draw-form §8 step 7), and a captured frame matches I/J and the interpolated values."*
@@ -2114,7 +2128,7 @@ Each step is one PR on a branch, names this section, and updates the part of thi
      - NaN I gives `NAN`, and a denormal result gives `DENORMAL`;
      - M0 ≠ prim mask gives `NOT_THE_PRIM_MASK`;
      - exec 0 is a no-op;
-     - the VOP3 p1 and the f16 forms give `Opcode`;
+     - the VOP3 p1 and the f16 forms give `Opcode` (the f16 forms until step 85, §12.4);
      - `setup` exact cases, cancellation to +0, a NaN vertex and a denormal difference;
      - `alone` carries all three params.
 
@@ -2275,7 +2289,8 @@ footprint is isotropic), wrap or clamp per axis.
 8. **The rectangle's fourth corner.** Does the console interpolate it on the plane of the three given corners, as `bary_fourth = prev + next − pivot` assumes?
 9. **Parameter budget.** How many parameters does the motivating pixel read, and how many with p1/p2? Do they fit `2 + read + |diff10| + |diff20| <= 32`?
 10. **Integer channels.** Does any channel read by p1/p2 hold integer bits whose differences would refuse as NaN or denormal and drop primitives?
-11. **Cost.** What do the extra GS stage and the per-pixel stores cost at 3840×2160, and what does `float.hlsl` add to FXC compile time for the GS? Measure with `anaconda-measure` and the CI compile-time print.
+11. **Half floats (step 85).** What float mode does a launch give? Nearest even is taken for half floats: the stage records hold a dword at +0x44 (0xc0) that, read as the mode, says so, but it is not established to be the mode and is not read. Against it, 588 programs of run 82 write nearest even and only 24 toward zero, so most write what would already hold. Does p1ll's single float round by that field? Are P10/P20 of half floats fp16 differences rounded to nearest even? A captured frame of a known-input draw answers the last two, as question 6.
+12. **Cost.** What do the extra GS stage and the per-pixel stores cost at 3840×2160, and what does `float.hlsl` add to FXC compile time for the GS? Measure with `anaconda-measure` and the CI compile-time print.
 
 ## 12. Mesh shaders: the primitive shader record
 
@@ -8301,6 +8316,50 @@ compute, and drawn from what the waves exported.
     store without the half step or with another format's steps, a load's and a
     store's channels taken by position, the T# not compared, the second address taken from the next VGPR, and stores highest
     lane first. Not run in the game.
+85. Built, half-float interpolation and conversions, and a select between
+    two lane masks (the scene plan's 9b and 9c). By run 334's log, 90 scene
+    descriptions hold a pixel program with a half-float interpolation, and
+    the select is the only stop seen in 638 of the 1,094 pipelines whose
+    programs were not linked.
+
+    **Half floats** (§11.3 to §11.6). `v_interp_p1ll_f16` and
+    `v_interp_p2_f16` run, with the setup of a parameter's half floats in the
+    geometry entry; so do `v_cvt_f16_f32` and `v_cvt_f32_f16`, whose SDWA
+    form packs and unpacks the two words of a dword. A half result leaves the
+    other word of its register as it was. The round mode of half floats is now
+    part of the wave, set by the title's own writes of it (§5). `half_rounded`
+    and `widened` in `vector.rs`, and `half_rounded` and `widened_half` in
+    `float.hlsl`, are one helper each for the pack, the conversions, the
+    interpolation and the setup, and the typed stores and loads use them too.
+
+    Refused by name: clamp and the output modifier on a conversion, abs and
+    neg with SDWA, a dword destination of a half float, another half-float
+    round mode, and what §11.6 lists.
+
+    **The select** (§1 rule 3). `s_cselect_b64` and `_b32` with a lane mask
+    give each lane's bit from the same lane's bit of one of two masks, as a
+    move or a combination does, so a wave of one lane runs them.
+
+    No switch, and no new hatch: both conversions, the pack (which was said
+    to count and did not) and both interpolations count as
+    `Hatch::ShaderApproximate`, and a draw that interpolates as
+    `Hatch::InterpolationAssumed`. Every program's state has one dword more,
+    so a folder of compiled shaders and the driver's cache miss once.
+
+    Proof: unit tested: the conversions of all 65,536 half floats, ties,
+    denormals, infinities and NaNs in both modes, each interpolation against
+    worked values, the words read, written and kept, the setup by word, and
+    every refusal; each rule seen failing without it. The differential corpus
+    gains two programs written for it, one of the conversions and one of the
+    interpolations, each under both round modes. In a container, on a software Vulkan
+    adapter through a compiler other than the host's, every corpus program in
+    both forms, the conversions on 471,040 values in both modes, and the
+    geometry and pixel entries on 20,000 random primitives gave the
+    interpreter's bits. Written for WARP and not yet run there: a triangle
+    and a rectangle with a half-float attribute, each pixel against the
+    interpreter. Not run in the game. To read from the next run: how many
+    scene descriptions still stop at `v_interp_p1ll_f16` and pipelines at
+    `s_cselect_b64`, and what each stops at behind them.
 86. Built, a mesh draw's waves are given a region for each table their launch
     names and for the buffers those tables name, as a compute dispatch is
     (steps 43, 46 and 80). Before, they had two: the root view's commit and
