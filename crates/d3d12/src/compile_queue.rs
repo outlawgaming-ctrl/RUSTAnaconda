@@ -1,7 +1,8 @@
 //! The order the shader compile workers take queued entries in: by
 //! [`Tier`] first, held in each job's [`Urgent`] mark: the wide entries
 //! of compute programs a made dispatch ran short of regions on (§12.4
-//! step 56), then the entries of a
+//! step 56), then the entries of a pipeline a plain draw is refused for
+//! while they compile (step 70), then those of a
 //! mesh pipeline a dispatch is refused for while they compile, then the
 //! programs that write a refused mesh dispatch's arguments, then the rest
 //! of what a mesh draw waits on, then all others
@@ -33,9 +34,14 @@ use anaconda_memory::StageTime;
 use crate::shader_compiler::queue_length;
 
 /// What a queued entry is for, declared in the order the workers take
-/// them. A dispatch refused while its program compiles leaves the buffers
-/// it may write stale, so every later read of them is refused; a draw
-/// refused while its pipeline compiles costs only that draw.
+/// them within a [`Tier`]. A dispatch refused while its program compiles
+/// leaves the buffers it may write stale, so every later read of them is
+/// refused; a draw refused while its pipeline compiles costs only that
+/// draw. A plain draw's entries do not keep this order: the draw that
+/// queues them is refused for them, so they rise to
+/// [`Tier::DrawRefused`], before compute, or they would wait for as long
+/// as compute entries keep coming (docs/shader-draw-form.md §12.4 step
+/// 70).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Class {
     /// A compute program's entry.
@@ -106,6 +112,11 @@ pub enum Tier {
     /// made (docs/shader-draw-form.md §12.4 step 56). Before the mesh
     /// tiers: such programs write what mesh draws read.
     Wide,
+    /// An entry of a pipeline a plain draw was refused for while it
+    /// compiles (docs/shader-draw-form.md §12.4 step 70): a short compile
+    /// next to most compute entries, and the draw is asked for again each
+    /// frame.
+    DrawRefused,
     /// An entry of a mesh pipeline a dispatch was refused for while it
     /// compiles: the dispatch would draw now.
     MeshRefused,
@@ -120,8 +131,9 @@ pub enum Tier {
 
 impl Tier {
     /// The tiers by their number, as [`Urgent`] stores them.
-    const ALL: [Tier; 5] = [
+    const ALL: [Tier; 6] = [
         Tier::Wide,
+        Tier::DrawRefused,
         Tier::MeshRefused,
         Tier::MeshStaler,
         Tier::Urgent,
@@ -129,7 +141,7 @@ impl Tier {
     ];
 
     /// This tier with the two mesh tiers stored as `Urgent`, as they are
-    /// unless `ANACONDA_MESH_TIERS` is on; [`Tier::Wide`] is kept.
+    /// unless `ANACONDA_MESH_TIERS` is on; the others are kept.
     pub fn as_urgent(self) -> Tier {
         match self {
             Tier::MeshRefused | Tier::MeshStaler => Tier::Urgent,
@@ -1100,6 +1112,41 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_draw_s_entry_goes_before_all_compute_but_the_wide_entries() {
+        // Step 70: once the scene started the compute queue never emptied,
+        // so a draw refused while its entries compiled stayed refused.
+        let mut queue = CompileQueue::new();
+        let now = Instant::now();
+        let jobs = [
+            (Class::Compute, Tier::Rest, "compute"),
+            (Class::Compute, Tier::Urgent, "urgent compute"),
+            (Class::Compute, Tier::MeshStaler, "staler"),
+            (Class::Draw, Tier::MeshRefused, "mesh"),
+            (Class::Compute, Tier::Wide, "wide"),
+            (Class::Draw, Tier::Rest, "draw not refused"),
+        ];
+        for (class, tier, job) in jobs {
+            queue.push(class, 10, false, raised(tier), job, now);
+        }
+        // Queued last and the longest: only its tier puts it first.
+        let refused = raised(Tier::DrawRefused);
+        queue.push(Class::Draw, 90_000, false, refused, "refused draw", now);
+        assert_eq!((queue.wide(), queue.wanted(), queue.urgent()), (1, 2, 5));
+        assert_eq!(
+            drained(&mut queue),
+            [
+                "wide",
+                "refused draw",
+                "mesh",
+                "staler",
+                "urgent compute",
+                "compute",
+                "draw not refused"
+            ]
+        );
+    }
+
+    #[test]
     fn a_tier_only_rises() {
         let mark = Urgent::default();
         assert_eq!((mark.tier(), mark.get()), (Tier::Rest, false));
@@ -1114,6 +1161,8 @@ mod tests {
             "nor below the most pressing"
         );
         assert!(mark.get());
+        mark.raise(Tier::DrawRefused);
+        assert_eq!(mark.tier(), Tier::DrawRefused);
         mark.raise(Tier::Wide);
         mark.raise(Tier::MeshRefused);
         assert_eq!(
@@ -1184,6 +1233,7 @@ mod tests {
         assert_eq!(Tier::Urgent.as_urgent(), Tier::Urgent);
         assert_eq!(Tier::Rest.as_urgent(), Tier::Rest);
         assert_eq!(Tier::Wide.as_urgent(), Tier::Wide, "not a mesh tier");
+        assert_eq!(Tier::DrawRefused.as_urgent(), Tier::DrawRefused, "nor this");
     }
 
     #[test]

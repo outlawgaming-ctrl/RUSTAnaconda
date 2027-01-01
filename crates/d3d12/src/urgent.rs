@@ -6,8 +6,10 @@
 //! and most writers of a buffer stale bytes no argument reads (step 47).
 //! Each program and description is marked once, so the host's lock is not
 //! taken at every refusal; a program is marked again once only, when it
-//! rises to a more pressing [`Tier`] (step 51). Pure logic, tested
-//! headless; the replay hooks that feed it are in the D3D12 code.
+//! rises to a more pressing [`Tier`] (step 51). Also which descriptions a
+//! draw or mesh dispatch was refused for while their pipelines compile,
+//! raised once each (steps 51 and 70). Pure logic, tested headless; the
+//! replay hooks that feed it are in the D3D12 code.
 
 use std::collections::{HashMap, HashSet};
 
@@ -26,8 +28,9 @@ pub struct UrgentMarks {
     programs: HashMap<usize, Tier>,
     /// The mesh pipeline descriptions marked.
     descriptions: HashSet<usize>,
-    /// The mesh pipeline descriptions a dispatch was refused for while
-    /// they compile (step 51).
+    /// The descriptions a draw or mesh dispatch was refused for while
+    /// their pipelines compile (steps 51 and 70). One set for both: replay
+    /// refuses a plain draw under a mesh pipeline before the host sees it.
     refused: HashSet<usize>,
 }
 
@@ -85,13 +88,12 @@ impl UrgentMarks {
             .map(|(program, _)| program)
     }
 
-    /// A mesh dispatch of `description` was refused for `why`: true the
-    /// first time it is refused while its pipeline compiles, when its
-    /// entries are raised to
-    /// [`Tier::MeshRefused`](crate::compile_queue::Tier::MeshRefused)
-    /// (docs/shader-draw-form.md §12.4 step 51). Once a description, so
-    /// the host's lock is not taken at every refusal.
-    pub fn mesh_refused(&mut self, description: usize, why: Unresolved) -> bool {
+    /// A draw or mesh dispatch of `description` was refused for `why`: true
+    /// the first time it is refused while its pipeline compiles, when its
+    /// entries are raised to [`Tier::DrawRefused`] or [`Tier::MeshRefused`]
+    /// (docs/shader-draw-form.md §12.4 steps 70 and 51). Once a
+    /// description, so the host's lock is not taken at every refusal.
+    pub fn refused_compiling(&mut self, description: usize, why: Unresolved) -> bool {
         why == Unresolved::PipelineCompiling && self.refused.insert(description)
     }
 
@@ -168,19 +170,19 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_mesh_description_is_raised_once() {
+    fn a_description_refused_while_it_compiles_is_raised_once() {
         let mut marks = watching();
         let compiling = Unresolved::PipelineCompiling;
         assert!(
-            !marks.mesh_refused(3, Unresolved::PipelineNotMade),
+            !marks.refused_compiling(3, Unresolved::PipelineNotMade),
             "refused for another reason: not raised"
         );
         assert!(
-            marks.mesh_refused(3, compiling),
+            marks.refused_compiling(3, compiling),
             "marked urgent before: raised all the same"
         );
-        assert!(!marks.mesh_refused(3, compiling), "once");
-        assert!(marks.mesh_refused(4, compiling));
+        assert!(!marks.refused_compiling(3, compiling), "once");
+        assert!(marks.refused_compiling(4, compiling));
         assert_eq!(marks.len(), 1, "a raise is not an urgent mark");
     }
 
