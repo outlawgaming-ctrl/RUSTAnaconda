@@ -8,7 +8,7 @@
 //! addresses, so the map is many-to-one: several title ranges may name the
 //! same bytes of one resource.
 
-use anaconda_pipeline::launch::{Launch, LaunchRefusal, StageMap};
+use anaconda_pipeline::launch::{Launch, LaunchRefusal, Source, StageMap};
 use anaconda_pipeline::Carried;
 use anaconda_wave::compute::GroupForm;
 use anaconda_wave::image::ImageUse;
@@ -911,6 +911,14 @@ pub struct MeshPipeline<'a> {
     /// Dwords of one wave's state in the `waves` buffer: a pass of `n`
     /// groups needs `2 * n` of them.
     pub wave_dwords: usize,
+    /// The root arguments the mesh stage's own launch rows name, without
+    /// the pixel stage's: the tables its waves are given regions of
+    /// (docs/shader-draw-form.md §12.4 step 86).
+    pub sources: &'a [Source],
+    /// The descriptor table slots those rows name, root parameter and
+    /// slot, once each: the buffers its waves are given regions of
+    /// (`list::resolve::table_buffers`).
+    pub table_slots: &'a [(u8, u16)],
 }
 
 /// A compute program's entry as the GPU side takes it (compute replay

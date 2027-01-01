@@ -30,7 +30,9 @@ use crate::corpus::compute::{
     TABLE_STORES_CONSTANT_SGPR, TABLE_STORES_RECORD, TABLE_STORES_TABLE_SGPR,
     TABLE_STORES_USER_SGPRS,
 };
-use crate::corpus::mesh::{self, FIRST_GROUP, GROUPS, MESH_GROUP};
+use crate::corpus::mesh::{
+    self, mesh_group_of_table, FIRST_GROUP, GROUPS, MESH_GROUP, MESH_TABLE_SGPR,
+};
 use crate::corpus::{PIXEL_SHAPE, STEP_LIMIT, VERTEX_FROM_SGPRS};
 use anaconda_d3d12::compile_queue::Tier;
 use anaconda_d3d12::gpu::draw::DrawPipelines;
@@ -44,7 +46,9 @@ use anaconda_memory::list::barrier::{
 };
 use anaconda_memory::list::indirect::{Argument, Writer};
 use anaconda_memory::list::replay::{Executed, Unresolved};
-use anaconda_memory::list::resolve::{FetchFacts, FetchInput, COMPUTE_GROUPS_PER_PASS};
+use anaconda_memory::list::resolve::{
+    FetchFacts, FetchInput, COMPUTE_GROUPS_PER_PASS, COMPUTE_PASSES_MAX,
+};
 use anaconda_memory::list::shader_view::fixture::unordered_texture_desc;
 use anaconda_memory::list::shader_view::{TextureView, Viewed};
 use anaconda_memory::list::table::{TableRead, WriteTargets, TABLE_READ_BYTES};
@@ -67,9 +71,10 @@ use anaconda_pipeline::launch::{
 use anaconda_pipeline::root_signature::Descriptor;
 use anaconda_pipeline::{OPAQUE, TOPOLOGY_TRIANGLE};
 use anaconda_shader::{
-    assembly, draw_stop_names, lower, lower_compute, lower_compute_shared, lower_lane,
-    lower_lane_fetching, mesh_stop_names, not_given_stop_slots, ColourTarget, GroupForm, ImageUse,
-    Launch, Linkage, Lowered, PixelLaunch, COMPUTE_REGIONS, STATIC_SHAPE_BYTES,
+    assembly, draw_stop_names, lower_compute, lower_compute_shared, lower_lane,
+    lower_lane_fetching, lower_mesh, mesh_stop_names, not_given_stop_slots, ColourTarget,
+    GroupForm, ImageUse, Launch, Linkage, Lowered, PixelLaunch, COMPUTE_REGIONS,
+    STATIC_SHAPE_BYTES,
 };
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::export::ColourFormat;
@@ -280,17 +285,27 @@ fn mesh_pipeline() -> DrawPipeline<'static> {
 /// [`mesh_pipeline`] of the mesh program `mesh` and the pixel program
 /// `pixel`, which takes root view 0 in s[8:9].
 fn mesh_pipeline_with(mesh: &[u32], pixel: &[u32]) -> DrawPipeline<'static> {
-    let lowered = lower(mesh, STEP_LIMIT);
-    let ps = lower_lane(pixel, STEP_LIMIT);
-    let launch = SgprLaunch {
-        sources: [0, PAIR_FIRST]
-            .map(|first| Source {
-                first,
-                kind: SourceKind::View { parameter: 0 },
-            })
-            .into(),
-        prim_mask_sgpr: Some(USER_SGPRS as u8),
+    let view = |first| Source {
+        first,
+        kind: SourceKind::View { parameter: 0 },
     };
+    mesh_pipeline_of(mesh, pixel, [0, PAIR_FIRST].map(view).into(), &[])
+}
+
+/// As [`mesh_pipeline_with`], launched from `sources`, its rows naming the
+/// table slots `table_slots`.
+fn mesh_pipeline_of(
+    mesh: &[u32],
+    pixel: &[u32],
+    sources: Vec<Source>,
+    table_slots: &'static [(u8, u16)],
+) -> DrawPipeline<'static> {
+    let lowered = lower_mesh(mesh, STEP_LIMIT);
+    let ps = lower_lane(pixel, STEP_LIMIT);
+    let launch: &SgprLaunch = Box::leak(Box::new(SgprLaunch {
+        sources,
+        prim_mask_sgpr: Some(USER_SGPRS as u8),
+    }));
     DrawPipeline {
         vertex: super::shared(assembly(&lowered).unwrap()),
         geometry: None,
@@ -300,7 +315,7 @@ fn mesh_pipeline_with(mesh: &[u32], pixel: &[u32]) -> DrawPipeline<'static> {
         topology: TOPOLOGY_TRIANGLE,
         samples: 1,
         state: &OPAQUE,
-        launch: Ok(Box::leak(Box::new(launch))),
+        launch: Ok(launch),
         stop_slots: [
             mesh_stop_names(lowered.stops()).len(),
             ps.draw_stop_slots(),
@@ -313,6 +328,8 @@ fn mesh_pipeline_with(mesh: &[u32], pixel: &[u32]) -> DrawPipeline<'static> {
         mesh: Some(MeshPipeline {
             waves: super::shared(lowered.mesh_waves().unwrap()),
             wave_dwords: lowered.layout.wave_dwords(),
+            sources: &launch.sources,
+            table_slots,
         }),
     }
 }
@@ -861,6 +878,12 @@ fn mesh_list(address: u64, groups: u32) -> Recording {
 
 /// As [`mesh_list`], ending with the mesh `dispatch`.
 fn mesh_list_ending(address: u64, dispatch: Command) -> Recording {
+    mesh_list_of(address, &[], dispatch)
+}
+
+/// As [`mesh_list_ending`], with each of `tables` bound at its root
+/// parameter.
+fn mesh_list_of(address: u64, tables: &[(u32, u64)], dispatch: Command) -> Recording {
     let mut r = Recording::new();
     let side = SIDE as f32;
     let scissor: Vec<u8> = [0, 0, SIDE as i32, SIDE as i32]
@@ -893,9 +916,11 @@ fn mesh_list_ending(address: u64, dispatch: Command) -> Recording {
             kind: Some(Descriptor::Srv),
         },
         bound_render_target(&mut r, HANDLE, FLOAT4, RESOURCE),
-        dispatch,
     ];
-    for command in commands {
+    let tables = tables
+        .iter()
+        .map(|&(index, handle)| Command::GraphicsRootTable { index, handle });
+    for command in commands.into_iter().chain(tables).chain([dispatch]) {
         r.push(command);
     }
     r
@@ -939,19 +964,7 @@ fn a_mesh_dispatch_through_the_resolver_draws_its_groups_triangles() {
     );
 
     let target = title.heaps().host_target(RESOURCE).expect("a host target");
-    let pixels = Readback::of(&gpu, &target);
-    let expected: Vec<_> = meshlets(&scene)
-        .iter()
-        .flat_map(|meshlet| triangles(meshlet.as_ref().unwrap(), &scene))
-        .collect();
-    assert_eq!(expected.len(), GROUPS as usize, "a triangle a group");
-    let list: Vec<_> = expected
-        .iter()
-        .map(|(c, colour)| (&c[..], *colour))
-        .collect();
-    let clear = [CLEAR.to_bits(); CHANNELS];
-    let inside = triangles_drawn(&pixels, SIDE, &list, clear);
-    assert!(inside.iter().all(|n| *n > 0), "{inside:?}");
+    let pixels = assert_scene_drawn(&gpu, &title);
 
     // An indirect mesh dispatch with no count read stays refused, by name.
     let indirect = Command::DispatchMeshIndirect {
@@ -977,6 +990,27 @@ fn a_mesh_dispatch_through_the_resolver_draws_its_groups_triangles() {
     assert_eq!(executed.draws_mesh_indirect_assumed, 1);
     assert_eq!(executed.indirect_flushes, 0, "the CPU's: no wait");
     assert_eq!(Readback::of(&gpu, &target), pixels);
+}
+
+/// The target of `title` after a draw of the mesh scene, checked to hold
+/// the triangles of its groups over [`CLEAR`] and nothing else.
+fn assert_scene_drawn(gpu: &GpuContext, title: &Title) -> Vec<[u32; CHANNELS]> {
+    let target = title.heaps().host_target(RESOURCE).expect("a host target");
+    let pixels = Readback::of(gpu, &target);
+    let scene = mesh::memory(None);
+    let expected: Vec<_> = meshlets(&scene)
+        .iter()
+        .flat_map(|meshlet| triangles(meshlet.as_ref().unwrap(), &scene))
+        .collect();
+    assert_eq!(expected.len(), GROUPS as usize, "a triangle a group");
+    let list: Vec<_> = expected
+        .iter()
+        .map(|(c, colour)| (&c[..], *colour))
+        .collect();
+    let clear = [CLEAR.to_bits(); CHANNELS];
+    let inside = triangles_drawn(&pixels, SIDE, &list, clear);
+    assert!(inside.iter().all(|n| *n > 0), "{inside:?}");
+    pixels
 }
 
 /// Where the indirect tests' argument lies in the allocation: past the
@@ -1843,8 +1877,9 @@ impl Descriptions for Programs {
 /// that stores to two textures, one at its second mip level, each through
 /// the T# the title's view wrote, leaves in both what the vertex, pixel and
 /// mesh entries of later draws and the entry of a later dispatch read, each
-/// through its own table. Before it, a dispatch that reads one reads 0,
-/// counted as a placeholder, and makes no texture for it. On WARP.
+/// through its own table, the mesh entry's in a region past its first two
+/// (step 86). Before it, a dispatch that reads one reads 0, counted as a
+/// placeholder, and makes no texture for it. On WARP.
 #[test]
 fn a_dispatch_writes_textures_that_later_draws_and_dispatches_read() {
     let _turn = turn();
@@ -1854,8 +1889,9 @@ fn a_dispatch_writes_textures_that_later_draws_and_dispatches_read() {
     let gpu = Arc::new(gpu);
     const DRAW: usize = 1;
     const FROM_APART: usize = 2;
-    /// The root parameter of a table in a region of its own.
-    const APART: u32 = 1;
+    /// The root parameter of a table in a region of its own, past the mesh
+    /// draw's first two.
+    const APART: u32 = 2;
     const MESH_IMAGES: usize = IMAGE_TABLE_AT + IMAGES_IN_TABLE;
     const DRAW_IMAGES: usize = MESH_IMAGES - IMAGE_SCENE_AT;
     let gated = once_stored(
@@ -1864,7 +1900,8 @@ fn a_dispatch_writes_textures_that_later_draws_and_dispatches_read() {
         FIRST_IN_A,
         VERTEX_FROM_SGPRS,
     );
-    let mesh = once_stored(0, MESH_IMAGES, FIRST_IN_A, MESH_GROUP);
+    let mut mesh = vec![0xbe87_0380]; // s_mov_b32 s7, 0
+    mesh.extend(once_stored(6, 0, FIRST_IN_A, MESH_GROUP));
     let mut from_apart = vec![0xbe81_0380]; // s_mov_b32 s1, 0
     from_apart.extend(once_stored(0, 0, ZERO, VERTEX_FROM_SGPRS));
     let mut with_table = sgpr_launch();
@@ -1878,9 +1915,19 @@ fn a_dispatch_writes_textures_that_later_draws_and_dispatches_read() {
             kind: table,
         },
     );
+    let view = SourceKind::View { parameter: 0 };
+    let first_table = SourceKind::Table { parameter: 1 };
+    let mesh_sources = [(0, view), (PAIR_FIRST, view), (4, first_table), (6, table)]
+        .map(|(first, kind)| Source { first, kind })
+        .into();
     let described = Listed {
         pipelines: vec![
-            mesh_pipeline_with(&mesh, &image_pixel(MESH_IMAGES)),
+            mesh_pipeline_of(
+                &mesh,
+                &image_pixel(MESH_IMAGES),
+                mesh_sources,
+                &[(APART as u8, 0)],
+            ),
             pipeline_with(
                 &lower_lane(&gated, STEP_LIMIT),
                 &lower_lane(&image_pixel(DRAW_IMAGES), STEP_LIMIT),
@@ -1945,7 +1992,18 @@ fn a_dispatch_writes_textures_that_later_draws_and_dispatches_read() {
     let counting = dispatch_list(1, Some(table), [1, 1, 1]);
     let scene_at = title.host as u64 + IMAGE_SCENE_AT as u64;
     let drawing = list(DRAW, 0, scene_at, 3, true);
-    let meshes = mesh_list(title.host as u64, FIRST_GROUP + GROUPS);
+    let apart = clear_of_title(&title, &spare);
+    apart.commit(title.heaps());
+    let t_sharp = dwords_at(table + IMAGES_IN_TABLE as u64, T_BYTES);
+    // SAFETY: as `count`'s, of an allocation no list has used yet.
+    unsafe { std::ptr::copy_nonoverlapping(t_sharp.as_ptr(), apart.0.cast(), t_sharp.len()) };
+    let tables = [(1, table), (APART, apart.address())];
+    let mesh_groups = Command::DispatchMesh {
+        x: FIRST_GROUP + GROUPS,
+        y: 1,
+        z: 1,
+    };
+    let meshes = mesh_list_of(title.host as u64, &tables, mesh_groups);
     // No view says what the T#s name: the lanes stop, nothing is refused.
     for (list, of) in [(&counting, [0, 1]), (&drawing, [1, 0]), (&meshes, [1, 0])] {
         let executed = title.execute(list);
@@ -1989,11 +2047,6 @@ fn a_dispatch_writes_textures_that_later_draws_and_dispatches_read() {
     assert_eq!(count(), 0, "a texel nothing wrote is 0");
 
     viewed(TEXTURE_A);
-    let apart = clear_of_title(&title, &spare);
-    apart.commit(title.heaps());
-    let t_sharp = dwords_at(table + IMAGES_IN_TABLE as u64, T_BYTES);
-    // SAFETY: as `count`'s, of an allocation no list has used yet.
-    unsafe { std::ptr::copy_nonoverlapping(t_sharp.as_ptr(), apart.0.cast(), t_sharp.len()) };
     let mut from_apart = list(FROM_APART, 0, scene_at, 0, true);
     from_apart.push(Command::GraphicsRootTable {
         index: APART,
@@ -3260,6 +3313,228 @@ fn a_dispatch_reads_its_second_table_from_a_region_before_its_buffers() {
     assert!(dwords_at(tables.address(), ALLOCATION_BYTES) == before.1);
 }
 
+/// A title of [`mesh_group_of_table`]'s description, launched from root
+/// view 0 and table 1, which the program reads nothing through, and from
+/// table [`READ_TABLE`], whose first two slots its rows name; and of
+/// [`counts`]' program.
+fn table_mesh_title(gpu: &Arc<GpuContext>) -> Title {
+    let source = |first, kind| Source { first, kind };
+    let table = |parameter| SourceKind::Table { parameter };
+    let sources = vec![
+        source(6, SourceKind::View { parameter: 0 }),
+        source(4, table(1)),
+        source(MESH_TABLE_SGPR, table(READ_TABLE)),
+    ];
+    let slots = &[(READ_TABLE, 0), (READ_TABLE, 1)];
+    let described = Listed {
+        pipelines: vec![mesh_pipeline_of(
+            &mesh_group_of_table(),
+            PIXEL_SHAPE,
+            sources,
+            slots,
+        )],
+        asked: AtomicUsize::new(0),
+    };
+    let described = DrawsAndCounts(described, counts());
+    Title::of(gpu, described, [MESH].into(), |dwords| {
+        dwords.fill(UNTOUCHED)
+    })
+}
+
+/// A list of `title`'s mesh draw ([`table_mesh_title`]), its root view and
+/// table 1 in the title's window and table [`READ_TABLE`] at `table`.
+fn table_mesh_list(title: &Title, table: u64) -> Recording {
+    let host = title.host as u64;
+    let tables = [
+        (1, host + STORE_TABLE_AT as u64),
+        (u32::from(READ_TABLE), table),
+    ];
+    let dispatch = Command::DispatchMesh {
+        x: FIRST_GROUP + GROUPS,
+        y: 1,
+        z: 1,
+    };
+    mesh_list_of(host, &tables, dispatch)
+}
+
+/// What a made draw of [`table_mesh_title`] leaves of its execute.
+fn table_mesh_made() -> Executed {
+    Executed {
+        draws_made: 1,
+        clears_made: 1,
+        draws_approximate: 1,
+        draws_placeholder: 1,
+        draws_mesh_launch_assumed: 1,
+        ..Executed::default()
+    }
+}
+
+/// Writes the mesh scene at `at`, in a test's allocations, and gives a raw
+/// bounded V# of it, as the title writes one.
+fn write_mesh_scene(at: u64) -> [u8; DESCRIPTOR_BYTES] {
+    let scene = mesh::memory(None).dwords;
+    // SAFETY: the allocations hold the scene there, not yet shared.
+    unsafe { std::ptr::copy_nonoverlapping(scene.as_ptr(), at as *mut u32, scene.len()) };
+    let bytes = 4 * scene.len() as u32;
+    let mut record = [0; DESCRIPTOR_BYTES];
+    let v_sharp = [at as u32, (at >> 32) as u32, bytes, RAW_BOUNDED];
+    for (to, dword) in record.chunks_exact_mut(4).zip(v_sharp) {
+        to.copy_from_slice(&dword.to_le_bytes());
+    }
+    record
+}
+
+/// What this proves (§12.4 step 86): a mesh draw whose waves read through a
+/// later table, in a commit of its own, a buffer in another, draws that
+/// buffer's triangles with no stop. The buffer's commit lies 4 GiB above
+/// the table's, so it would serve the table's low half were it given
+/// first. A slot the rows name whose buffer is in no held commit, never
+/// read, is counted and the draw the same. A dispatch of the same execute
+/// that writes the buffer's commit, a region past the first two, gets a
+/// host list of its own. With the later table in no held commit the draw
+/// is refused `Memory`.
+#[test]
+fn a_mesh_draw_reads_its_buffer_through_a_later_table_each_in_its_own_commit() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Declared first, so freed after the heaps.
+    let (tables, target);
+    let title = table_mesh_title(&gpu);
+    (tables, target) = places_apart(&title)
+        .find_map(|at| {
+            let tables = Allocation::at(at, UNTOUCHED)?;
+            Some((tables, Allocation::at(at + (1 << 32), UNTOUCHED)?))
+        })
+        .expect("room for two allocations 4 GiB apart");
+    tables.commit(title.heaps());
+    target.commit(title.heaps());
+    let table = tables.address() + STORE_TABLE_AT as u64;
+    let scene = write_mesh_scene(target.address());
+    write_table(table, &[scene, [0; DESCRIPTOR_BYTES]]);
+    let draw = table_mesh_list(&title, table);
+    let first = title.execute(&draw);
+    let waited = Executed {
+        draws_waited: 1,
+        ..table_mesh_made()
+    };
+    assert_eq!(first, waited);
+    let pixels = assert_scene_drawn(&gpu, &title);
+
+    write_table(table, &[scene, store_record(UNHELD_AT)]);
+    let passed_over = Executed {
+        slots_in_no_commit: 1,
+        ..table_mesh_made()
+    };
+    assert_eq!(title.execute(&draw), passed_over);
+    assert_eq!(assert_scene_drawn(&gpu, &title), pixels);
+
+    // Past the scene, in the target's commit, which holds the descriptor
+    // the dispatch's table is given a region for.
+    let count = target.address() + (ALLOCATION_BYTES - DESCRIPTOR_BYTES) as u64;
+    let sent = gpu.queue().timeline().sent();
+    let writes = count_list(Some(count), [1, 1, 1]);
+    let executed = title.execute_all(&[&draw, &writes]);
+    assert_eq!((executed.draws_made, executed.dispatches_made), (1, 1));
+    assert_eq!(executed.stops_reached, 0);
+    assert_eq!(
+        gpu.queue().timeline().sent(),
+        sent + 2,
+        "the draw's list, then the dispatch's"
+    );
+    assert_eq!(dwords_at(count, 4), [UNTOUCHED + GROUP_LANES]);
+
+    let refused = title.execute(&table_mesh_list(&title, UNHELD_AT));
+    assert_eq!(refused.draws_made, 0, "{refused:?}");
+    assert_eq!(refused.draws_refused.of(Unresolved::Memory), 1);
+}
+
+/// What this proves (§12.4 steps 82 and 86): a host list holds the passes
+/// of the mesh draws and dispatches of an execute up to the most, whichever
+/// comes first; one pass more starts a second list. The draw reads nothing
+/// the dispatches write, so no list is split for that.
+#[test]
+fn a_host_list_holds_the_most_passes_of_mesh_draws_and_dispatches_together() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Declared first, so freed after the heaps.
+    let apart: Vec<Allocation>;
+    let title = table_mesh_title(&gpu);
+    apart = places_apart(&title)
+        .filter_map(|at| Allocation::at(at, UNTOUCHED))
+        .take(2)
+        .collect();
+    let [target, counted] = &apart[..] else {
+        panic!("no room for two allocations above 4 GiB");
+    };
+    target.commit(title.heaps());
+    counted.commit(title.heaps());
+    let table = title.host as u64 + STORE_TABLE_AT as u64;
+    write_table(
+        table,
+        &[write_mesh_scene(target.address()), [0; DESCRIPTOR_BYTES]],
+    );
+    let draw = table_mesh_list(&title, table);
+    // A pass each.
+    let dispatches = |count| {
+        let mut list = count_list(Some(counted.address()), [1, 1, 1]);
+        for _ in 1..count {
+            list.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+        }
+        list
+    };
+    for (count, lists) in [(COMPUTE_PASSES_MAX - 1, 1), (COMPUTE_PASSES_MAX, 2)] {
+        let writes = dispatches(count);
+        for order in [[&draw, &writes], [&writes, &draw]] {
+            let sent = gpu.queue().timeline().sent();
+            let executed = title.execute_all(&order);
+            let made = (executed.draws_made, executed.dispatches_made);
+            assert_eq!(made, (1, u64::from(count)));
+            assert_eq!(gpu.queue().timeline().sent(), sent + lists);
+        }
+    }
+}
+
+/// What this proves (§12.4 step 86): a mesh draw's buffer that runs on into
+/// the commit after its base's is given both, a region each, and read with
+/// no stop.
+#[test]
+fn a_mesh_draws_buffer_over_two_adjacent_commits_is_read_in_both() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Declared first, so freed after the heaps.
+    let (before, after);
+    let title = table_mesh_title(&gpu);
+    (before, after) = places_apart(&title)
+        .find_map(|at| {
+            let before = Allocation::at(at, UNTOUCHED)?;
+            let next = at + ALLOCATION_BYTES as u64;
+            Some((before, Allocation::at(next, UNTOUCHED)?))
+        })
+        .expect("room for two adjacent allocations");
+    before.commit(title.heaps());
+    after.commit(title.heaps());
+    let table = title.host as u64 + STORE_TABLE_AT as u64;
+    // The records lie on both sides of the boundary.
+    let scene = write_mesh_scene(after.address() - 0x1000);
+    write_table(table, &[scene, [0; DESCRIPTOR_BYTES]]);
+    let executed = title.execute(&table_mesh_list(&title, table));
+    let made = Executed {
+        draws_waited: 1,
+        ..table_mesh_made()
+    };
+    assert_eq!(executed, made);
+    assert_scene_drawn(&gpu, &title);
+}
+
 /// What this proves (§12.4 steps 46 and 80), compiled in line: a dispatch
 /// whose launch names four tables, each in a commit of its own, is refused
 /// at the fourth on the default entry's three regions, its program is
@@ -3358,9 +3633,10 @@ fn a_stopped_wide_dispatch_teaches_its_program_the_commit_it_missed() {
     }
 }
 
-/// A made-up base above 4 GiB that no test commits: a named slot's buffer
-/// in no held commit (§12.4 step 48).
-const UNHELD_AT: u64 = 0x7e_0000_1000;
+/// A made-up base above 4 GiB that no test commits, below every place one
+/// tries ([`ABOVE_4_GIB`]): a named slot's buffer in no held commit (§12.4
+/// step 48).
+const UNHELD_AT: u64 = ABOVE_4_GIB - (1 << 32) + 0x1000;
 
 /// What this proves (§12.4 step 48): a named slot whose buffer lies at a
 /// base above 4 GiB in no held commit is passed over, not refused: with

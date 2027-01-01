@@ -272,8 +272,10 @@ fn each_entry_declares_its_images_and_finds_its_own_list() {
         handed_on: None,
     };
     let pixel = pixel.pixel(&linkage, &[], &launch).unwrap();
-    let mesh = crate::lower(&title_shaped(&[]), STEPS);
+    let mesh = crate::lower_mesh(&title_shaped(&[]), STEPS);
     let mesh = mesh.mesh_waves().unwrap();
+    // The waves' third region is past every register an image may have.
+    assert!(mesh.contains("memory2 : register(t71);"));
     let compute = accessing(&LOAD).compute_waves(64).unwrap();
     for (entry, hlsl, of_pixel) in [
         ("vertex", vertex, false),

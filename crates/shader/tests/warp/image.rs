@@ -20,7 +20,12 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 /// A texture of `image`'s texels: in the title's format, as the run binds
 /// one, if `titles`, or else in floats, whose bits are the interpreter's;
 /// for the program to store to if `written`, or else to read.
-fn bound(gpu: &GpuContext, image: &Image, titles: bool, written: bool) -> ID3D12Resource {
+pub(super) fn bound(
+    gpu: &GpuContext,
+    image: &Image,
+    titles: bool,
+    written: bool,
+) -> ID3D12Resource {
     let size = (image.width, image.height);
     let how = if written {
         (
@@ -115,8 +120,7 @@ fn every_image_access_leaves_each_wave_and_the_image_as_the_interpreter_does() {
                 root,
                 &code,
                 before,
-                memory,
-                None,
+                &[memory],
                 launch,
                 waves,
                 Some(&heap),

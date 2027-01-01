@@ -190,7 +190,8 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
 /// program that reads 0 for a scalar dword past its bound
 /// (`ScalarLoadPastBoundZero`), and each made dispatch of a program on an
 /// LDS of the assumed size (`LdsSizeAssumed`), and each named slot a made
-/// dispatch passed over in no held commit (`SlotInNoCommitPassedOver`),
+/// dispatch passed over in no held commit, or a made mesh draw's waves
+/// were not given whole (`SlotInNoCommitPassedOver`),
 /// and each heap record of a made dispatch whose buffer was given regions
 /// for part of its span or none of it (`HeapRecordPartlyGiven`), and each
 /// made dispatch whose stop taught its program a held commit

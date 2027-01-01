@@ -1351,6 +1351,8 @@ fn draw_pipeline<'a>(
             .map(|(mesh, waves)| MeshPipeline {
                 waves,
                 wave_dwords: mesh.wave_dwords,
+                sources: vertex.user_sgprs.as_ref().map_or(&[], |map| &map.sources),
+                table_slots: &mesh.table_slots,
             }),
     }
 }
@@ -2324,6 +2326,7 @@ pub(crate) mod tests {
     }
 
     use crate::device::PIPELINE_DESC_BYTES;
+    use anaconda_pipeline::launch::{Source, SourceKind, StageMap};
     use anaconda_pipeline::TOPOLOGY_LINE;
     use anaconda_shader::input::SignatureElement;
 
@@ -2818,13 +2821,25 @@ pub(crate) mod tests {
     /// makes without lowering.
     static MESH_CODE: [u8; 8] = *b"meshlet!";
 
+    /// The one root argument the mesh stage of [`described_mesh`] is
+    /// launched with: table 3, in s8.
+    const MESH_TABLE: Source = Source {
+        first: 8,
+        kind: SourceKind::Table { parameter: 3 },
+    };
+
     /// A mesh stream whose entries are already made: an assembly entry
     /// with its compute pass, and a pixel entry.
     fn described_mesh() -> Vec<u8> {
-        let mesh = DrawEntry {
+        let mut mesh = DrawEntry {
             stops: vec![anaconda_shader::Stop::NotRun],
+            user_sgprs: Ok(StageMap {
+                user_sgprs: 9,
+                sources: vec![MESH_TABLE],
+            }),
             ..handing_on("assembly", Some("waves"))
         };
+        mesh.mesh.as_mut().unwrap().table_slots = vec![(3, 1)];
         let pixel = Held::new(text_entry("pixel", None));
         let made = entries(Held::new(mesh), Some(pixel));
         seed(&MESH_CODE, true, Ok(None), None, made);
@@ -2846,10 +2861,17 @@ pub(crate) mod tests {
         let start = "mesh pipeline: draw entries: vertex made";
         assert!(line.starts_with(start), "{line}");
         // Its description hands the GPU side the compute pass with the
-        // assembly and pixel entries.
+        // assembly and pixel entries, and the tables and slots its waves
+        // are given regions of.
         let mut made = None;
         let n = Described.make(bound.description, &mut |p| {
-            let mesh = p.mesh.map(|m| (text_of(m.waves), m.wave_dwords));
+            let mesh = p.mesh.map(|m| {
+                assert_eq!(
+                    (m.sources, m.table_slots),
+                    (&[MESH_TABLE][..], &[(3, 1)][..])
+                );
+                (text_of(m.waves), m.wave_dwords)
+            });
             // Its stop slots are named as a mesh entry's.
             let stops = [anaconda_shader::Stop::NotRun];
             assert_eq!(p.stop_names[0], anaconda_shader::mesh_stop_names(&stops));
@@ -2878,7 +2900,6 @@ pub(crate) mod tests {
     /// render targets of `targets`, whose entries are already made: the
     /// vertex or mesh entry of `code` alone, launched from no SGPR.
     fn described_depth_only(code: &'static [u8], mesh: bool, targets: &[u32]) -> Vec<u8> {
-        use anaconda_pipeline::launch::StageMap;
         let entry = DrawEntry {
             user_sgprs: Ok(StageMap {
                 user_sgprs: 9,
@@ -3427,6 +3448,7 @@ pub(crate) mod tests {
             mesh: waves.map(|waves| anaconda_shader::container::MeshEntry {
                 waves_hlsl: waves.to_string(),
                 wave_dwords: 4,
+                table_slots: Vec::new(),
             }),
         }
     }

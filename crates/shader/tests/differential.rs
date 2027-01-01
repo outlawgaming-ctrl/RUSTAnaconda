@@ -1405,10 +1405,11 @@ fn the_vertex_shape_from_sgprs_takes_its_base_from_s8_and_s9() {
 #[test]
 fn the_mesh_program_is_lowered_and_hands_on_its_two_triangles() {
     use anaconda_rdna::decode;
-    use anaconda_shader::assembly;
+    use anaconda_shader::{assembly, lower_mesh};
     use anaconda_wave::mesh::{assemble, Meshlet, COUNTS};
     use corpus::mesh::{
-        interpreted, memory, mesh_group_past_sharing, request, MESH_GROUP, SHARING_STEP_LIMIT,
+        interpreted, memory, mesh_group_of_table, mesh_group_past_sharing, request, MESH_BASE,
+        MESH_GROUP, MESH_TABLE_SGPR, SHARING_STEP_LIMIT,
     };
 
     // A Windows checkout may end its lines with CR LF.
@@ -1433,9 +1434,14 @@ fn the_mesh_program_is_lowered_and_hands_on_its_two_triangles() {
             let lowered = !matches!(stop, Stop::NotLowered { .. });
             assert!(lowered, "every instruction is lowered: {stop}");
         }
-        let waves = lowered.mesh_waves().unwrap();
-        assert_eq!(waves.contains("shape_args["), shared);
-        assert!(anaconda_shader::fxc_takes(&waves), "compiled by FXC");
+        // A draw's waves, given eight regions, share in either; the
+        // two-region form past the bound.
+        let of_draw = lower_mesh(program, step_limit);
+        for (lowered, shared) in [(&lowered, shared), (&of_draw, true)] {
+            let waves = lowered.mesh_waves().unwrap();
+            assert_eq!(waves.contains("shape_args["), shared);
+            assert!(anaconda_shader::fxc_takes(&waves), "compiled by FXC");
+        }
         assert!(assembly(&lowered).is_ok());
     }
 
@@ -1474,6 +1480,28 @@ fn the_mesh_program_is_lowered_and_hands_on_its_two_triangles() {
         let shaded = meshlet.vertices.iter().flatten().count();
         assert_eq!(shaded, 3, "each triangle's corners are shaded");
     }
+
+    // Its memory's address loaded from a table, it hands on the same: the
+    // table here in the memory itself, past the records.
+    let of_table = mesh_group_of_table();
+    assert!(!lower(&of_table, corpus::STEP_LIMIT)
+        .stops()
+        .iter()
+        .any(|stop| matches!(stop, Stop::NotLowered { .. })));
+    let mut held = memory(None);
+    let table = MESH_BASE + held.dwords.len() as u64 * 4;
+    held.dwords
+        .extend([MESH_BASE as u32, (MESH_BASE >> 32) as u32]);
+    let mut wave = corpus::mesh::head(&held);
+    wave.sgprs[usize::from(MESH_TABLE_SGPR)] = table as u32;
+    wave.sgprs[usize::from(MESH_TABLE_SGPR) + 1] = (table >> 32) as u32;
+    wave.sgprs[..2].fill(0);
+    let group: [Wave64; 2] = std::array::from_fn(|n| {
+        let mut wave = anaconda_wave::mesh::launch(&wave, corpus::mesh::FIRST_GROUP, n);
+        wave.run(&of_table, u64::from(corpus::STEP_LIMIT)).unwrap();
+        wave
+    });
+    assert_eq!(assemble(&group), meshlets[0]);
 
     // More than 128 vertices: the first group is refused, the second not.
     let refused = groups(memory(Some(request((129, 1)))));

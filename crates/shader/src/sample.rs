@@ -257,7 +257,9 @@ fn narrows_exec(inst: &Instruction) -> bool {
 }
 
 /// The SRV register of the first image a program reads (`image0`), each
-/// other at the next: after every other SRV an entry declares, so the host
+/// other at the next: after every other SRV an entry declares but a mesh
+/// shader's waves' later regions
+/// ([`READ_MEMORY_REGISTERS`](crate::READ_MEMORY_REGISTERS)), so the host
 /// binds them as one range of a descriptor table.
 pub const IMAGE_REGISTER: u8 = crate::SHAPE_ARGS_REGISTER + 1;
 /// The UAV register of the first image a compute program stores to

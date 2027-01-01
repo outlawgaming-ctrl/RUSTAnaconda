@@ -1,9 +1,9 @@
 use super::*;
 use crate::emit::{reach, Emitter};
 use crate::{
-    fxc_takes, lower, lower_compute, lower_compute_shared, lower_lane, shape_table_entries,
-    tables_in_buffers, COMPUTE_SHARE_LEAST_BYTES, FXC_SHAPE_ENTRIES, LANES, ROW_LANES,
-    SHARE_LEAST_BYTES, STATIC_ARRAY_BYTES, STATIC_SHAPE_BYTES,
+    fxc_takes, lower, lower_compute, lower_compute_shared, lower_lane, lower_mesh,
+    shape_table_entries, tables_in_buffers, COMPUTE_SHARE_LEAST_BYTES, FXC_SHAPE_ENTRIES, LANES,
+    ROW_LANES, SHARE_LEAST_BYTES, STATIC_ARRAY_BYTES, STATIC_SHAPE_BYTES,
 };
 use anaconda_wave::image::FAR_DEPTH;
 use std::collections::BTreeMap;
@@ -356,6 +356,8 @@ fn whole_waves_share_functions_from_their_own_bound_and_a_lane_does_not() {
         assert!(shares(&lowering(&many_instances(past), 1).program));
         assert!(!shares(&lowering(&many_instances(past - 1), 1).program));
     }
+    // A mesh pass's given eight regions share whatever their size.
+    assert!(shares(&lower_mesh(&many_instances(2), 1).program));
     // A draw entry's registers are FXC's indexed temporaries.
     assert!(!shares(&lower_lane(&many_instances(past), 1).program));
 }
@@ -413,6 +415,9 @@ fn whole_waves_with_no_table_buffers_share_only_while_their_arrays_fit() {
     assert!(constant_bytes(&full) <= DRIVER_ARRAY_BYTES);
     let own = waves(fill + 1);
     assert!(!shares(&own));
+    // So does a mesh pass's that shares however small.
+    let pass = |gap| lower_mesh(&with_gap(past, gap), 1).mesh_waves().unwrap();
+    assert!(shares(&pass(fill)) && !shares(&pass(fill + 1)));
     assert!(constant_bytes(&own) <= DRIVER_ARRAY_BYTES, "its rows alone");
     // A compute program's go to buffers instead.
     let compute = lower_compute(&with_gap(past, fill + 1), 1);
