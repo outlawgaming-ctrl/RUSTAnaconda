@@ -273,8 +273,8 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
         None
     }
 
-    /// The title made a texture view over `viewed` (device methods 18 and
-    /// 19), so a shader may now name it by a T#. Told on the title's thread
+    /// The title made a texture view over `viewed` (device methods 18, 19
+    /// and 70), so a shader may now name it by a T#. Told on the title's thread
     /// at every such call, so it never waits for a replay in progress.
     /// Nothing to do for a GPU that replays nothing.
     fn texture_viewed(&self, viewed: &list::shader_view::Viewed) {

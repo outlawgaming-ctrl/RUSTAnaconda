@@ -3,7 +3,7 @@
 //! several images, each leave the wave and the textures as the interpreter
 //! leaves the wave and its images.
 
-use super::draw::{texture_of, Readback};
+use super::draw::{texture_of, texture_of_levels, Readback};
 use super::{image_root_signature, run, run_writing, turn, Compiled};
 use crate::corpus::image::{check_images, every_step, every_store, Access, ACCESSES};
 use crate::corpus::{interpreted, STEP_LIMIT};
@@ -13,7 +13,7 @@ use anaconda_harness::require_gpu;
 use anaconda_rdna::Wave;
 use anaconda_shader::{give_images, lower_compute, Region, IMAGES_READ, IMAGES_STORED, PROFILE};
 use anaconda_wave::fetch::{unorm8, UNORM8_MAX};
-use anaconda_wave::image::{Image, STORED_FORMATS};
+use anaconda_wave::image::{Image, Texture, CHANNELS, STORED_FORMATS};
 use anaconda_wave::{Wave64, LANES};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -52,21 +52,58 @@ pub(super) fn bound(
     texture_of(gpu, &packed, size, DXGI_FORMAT_R8G8B8A8_UNORM, how)
 }
 
+/// A texture in floats of each level `image`'s T# names, `image`'s texels,
+/// and those before them, which each hold a number `image` does not, for a
+/// program to read.
+fn of_levels(gpu: &GpuContext, image: &Image) -> ID3D12Resource {
+    let t = Texture::of(image.t);
+    let format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    let mut named = &image.texels[..];
+    let levels: Vec<Vec<_>> = (0..=t.last_level)
+        .map(|level| {
+            let of = Texture {
+                base_level: level,
+                ..t
+            };
+            let (width, height) = of.level_size();
+            let size = (width * height) as usize;
+            if level < t.base_level {
+                return vec![[(level as f32 + 2.0).to_bits(); CHANNELS]; size];
+            }
+            let (texels, after) = named.split_at(size);
+            named = after;
+            texels.to_vec()
+        })
+        .collect();
+    let levels: Vec<_> = levels.iter().map(|level| level.as_flattened()).collect();
+    let how = (
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    );
+    texture_of_levels(gpu, &levels, (t.width, t.height), format, how)
+}
+
 /// The images' table of a root signature: the textures a program reads, in
-/// order, then those it stores to, and null views in every other place.
+/// order and every level of each, then those it stores to, and null views in
+/// every other place.
 pub(super) fn table(
     gpu: &GpuContext,
     read: &[Option<&ID3D12Resource>],
     stored: &[Option<&ID3D12Resource>],
 ) -> ID3D12DescriptorHeap {
+    let read = read.iter().map(|texture| texture.map(|t| (t, 0)));
+    table_of_levels(gpu, &read.collect::<Vec<_>>(), stored)
+}
+
+/// As [`table`], each texture read through a view from the level it is given
+/// with to its last, as the host views one.
+fn table_of_levels(
+    gpu: &GpuContext,
+    read: &[Option<(&ID3D12Resource, u32)>],
+    stored: &[Option<&ID3D12Resource>],
+) -> ID3D12DescriptorHeap {
     let device = gpu.device();
     let heap = shader_visible_heap(device, (IMAGES_READ + IMAGES_STORED) as u32).unwrap();
-    let no_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        ..Default::default()
-    };
     let no_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
@@ -80,9 +117,21 @@ pub(super) fn table(
             ptr: first.ptr + n * size as usize,
         };
         for n in 0..IMAGES_READ {
-            let texture = read.get(n).copied().flatten();
-            let null = texture.is_none().then_some(std::ptr::from_ref(&no_srv));
-            device.CreateShaderResourceView(texture, null, place(n));
+            let (texture, level) = read.get(n).copied().flatten().unzip();
+            let format = texture.map(|texture| texture.GetDesc().Format);
+            let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: format.unwrap_or(DXGI_FORMAT_R8G8B8A8_UNORM),
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV {
+                        MostDetailedMip: level.unwrap_or(0),
+                        MipLevels: u32::MAX,
+                        ..Default::default()
+                    },
+                },
+            };
+            device.CreateShaderResourceView(texture, Some(&view), place(n));
         }
         for n in 0..IMAGES_STORED {
             let texture = stored.get(n).copied().flatten();
@@ -119,12 +168,22 @@ fn every_image_access_leaves_waves_of(wave: Wave) {
         // the test below's).
         let uses = lowered.images();
         let textures = uses.iter().zip(images).map(|(named, image)| {
-            image.map(|image| bound(&gpu, image, named.stored, named.stored))
+            image.map(|image| match Texture::of(image.t).last_level {
+                0 => bound(&gpu, image, named.stored, named.stored),
+                _ => of_levels(&gpu, image),
+            })
         });
         let textures: Vec<Option<ID3D12Resource>> = textures.collect();
         let views: Vec<Option<&ID3D12Resource>> = textures.iter().map(Option::as_ref).collect();
         let (read, stored) = views.split_at(uses.iter().filter(|named| !named.stored).count());
-        let heap = table(&gpu, read, stored);
+        let levels = images
+            .iter()
+            .map(|image| image.map(|image| Texture::of(image.t).base_level));
+        let read = read
+            .iter()
+            .zip(levels)
+            .map(|(texture, level)| texture.zip(level));
+        let heap = table_of_levels(&gpu, &read.collect::<Vec<_>>(), stored);
         if lowered.layout.lanes() == 1 {
             let root = &roots[0];
             let states = run(

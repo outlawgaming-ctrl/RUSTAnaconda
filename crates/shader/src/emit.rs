@@ -47,8 +47,8 @@ use anaconda_wave::fetch::{self, unorm8_table, Format, FETCH_RANGE, UNORM8_VALUE
 use anaconda_wave::float::{self, Basis};
 use anaconda_wave::image::{
     ImageAccess, ImageGather, ImageOp, CHANNELS, DEPTH_COMPARE_FUNC, DEPTH_COMPARE_NEVER,
-    DERIVATIVES, FORMAT as IMAGE_FORMAT, GATHER_NOT_GIVEN, GATHER_TEXELS, MAX_ANISO_RATIO,
-    NOT_GIVEN as IMAGE_NOT_GIVEN, SAMPLER_FORM, XY_MAG_FILTER,
+    DERIVATIVES, FORMAT as IMAGE_FORMAT, GATHER_NOT_GIVEN, GATHER_TEXELS, LEVEL_MOVED,
+    NOT_GIVEN as IMAGE_NOT_GIVEN, SAMPLER_FORM,
 };
 use anaconda_wave::input::{
     interpolates, interpolation_op, Interpolated, Param, Read, NOT_THE_PRIM_MASK,
@@ -1407,12 +1407,14 @@ impl<'a> Emitter<'a> {
     /// words the SGPRs hold; the T# loaded against the words the launch block
     /// names the access's image for
     /// ([`NOT_GIVEN`](anaconda_wave::image::NOT_GIVEN)), which the host
-    /// checked holds one level of the T#'s size and format; for an
-    /// anisotropic S#, each lane's footprint from its coordinates'
-    /// analytic gradients (`launch::LOD_FROM_QUAD`), in an `image_sample`
-    /// alone; then each lane's filtered or gathered texels, a NaN coordinate
-    /// or one too large to snap refused (`float::NAN`), or the texel its
-    /// integer coordinates name, 0 past the image's edge
+    /// checked holds the T#'s levels, of its size and format; for a T# of
+    /// several levels, an S# the access does not run through
+    /// (`SAMPLER_FORM`). Then, lane by lane, an `image_sample`'s levels and
+    /// taps where it has several to choose from, by the footprint its
+    /// coordinates' analytic gradients give (`launch::LOD_FROM_QUAD` with
+    /// none or one not finite), and the filtered or gathered texels, a NaN
+    /// coordinate or one too large to snap refused (`float::NAN`), or the
+    /// texel its integer coordinates name, 0 past the image's edge
     /// (`crate::sample::image_text`). A store writes each active
     /// lane's texel once nothing refused ([`Emitter::texels_stored`]). The
     /// host's view gives the channels the T# selects, which the host's check
@@ -1448,8 +1450,7 @@ impl<'a> Emitter<'a> {
                 // It takes a bilinear sample's texels whatever the filters.
                 ImageOp::GatherZero => "bool blends = true;\nbool run = true;\n".to_string(),
                 _ => format!(
-                    "uint filter = image_filter(ld({}u));\nbool blends = filter != IMAGE_POINT;\nbool run = filter < {};\n",
-                    sampler + XY_MAG_FILTER.0,
+                    "uint filter = image_filter({sampler}u);\nbool blends = filter != IMAGE_POINT;\nbool run = filter < {};\n",
                     // Which of two filters is the footprint's to say.
                     match access.op {
                         ImageOp::Sample => "IMAGE_NOT_RUN",
@@ -1461,9 +1462,11 @@ impl<'a> Emitter<'a> {
                 "uint s = ld({sampler}u);\nif (!image_sampler_run(s) || !run)\n{{\nrefused = 1u;\n}}\n"
             );
         }
-        if access.op == ImageOp::Sample {
+        if let (ImageOp::Sample, Some(sampler)) = (access.op, access.sampler) {
             refusals.push(LOD_FROM_QUAD);
-            before += "else if (filter == IMAGE_MIXED)\n{\nrefused = 2u;\n}\n";
+            before += &format!(
+                "else if (image_filters_differ({sampler}u, filter))\n{{\nrefused = 2u;\n}}\n"
+            );
         }
         let footprint = refusals.len();
         refusals.push(IMAGE_NOT_GIVEN);
@@ -1473,23 +1476,33 @@ impl<'a> Emitter<'a> {
             access.texture,
             refusals.len()
         );
-        if access.op == ImageOp::Sample {
-            // shortcut: a pixel wave holding whole quads would take the
-            // footprint from them; no lowering launches one.
-            let analytic = traced
-                .coordinates
-                .filter(|_| !(self.pixel_quads && self.layout.lanes() == self.wave.lanes()));
-            let gate = match analytic {
-                None => format!("refused = {footprint}u;\n"),
-                Some(channels) => {
-                    self.cost.lane_loops += 1;
-                    self.footprint_gate(channels, footprint)
+        // A load reads the base level of several. A store through them is not
+        // reached: the host gives it no such image
+        // (`anaconda_memory::list::shader_view::stored`).
+        if let Some(sampler) = access.sampler {
+            let not_run = match access.op {
+                ImageOp::Sample => format!(
+                    "image_field({sampler}u, LOD_BIAS_SEC) != 0u || image_field({sampler}u, MIP_FILTER) > MIP_LINEAR"
+                ),
+                _ => {
+                    let moved =
+                        LEVEL_MOVED.map(|(at, bits)| format!("(ld({}u) & {bits}u)", sampler + at));
+                    format!("({}) != 0u", moved.join(" | "))
                 }
             };
-            let (_, ratio) = MAX_ANISO_RATIO;
             before += &format!(
-                "if (refused == 0u && (s & {}u) != 0u)\n{{\n{gate}}}\n",
-                ratio.mask()
+                "uint last = image_field({t}u, LAST_LEVEL) - image_field({t}u, BASE_LEVEL);\nif (refused == 0u && last != 0u && ({not_run}))\n{{\nrefused = 1u;\n}}\n",
+                t = access.texture
+            );
+        }
+        // shortcut: a pixel wave holding whole quads would take the
+        // footprint from them; no lowering launches one.
+        let whole = self.pixel_quads && self.layout.lanes() == self.wave.lanes();
+        let sampled = access.op == ImageOp::Sample && !whole;
+        let analytic = traced.coordinates.filter(|_| sampled);
+        if let (ImageOp::Sample, None, Some(sampler)) = (access.op, analytic, access.sampler) {
+            before += &format!(
+                "if (refused == 0u && image_chooses({sampler}u, last))\n{{\nrefused = {footprint}u;\n}}\n"
             );
         }
         let place = self.coordinates(&access);
@@ -1503,22 +1516,29 @@ impl<'a> Emitter<'a> {
             }
             _ => {
                 refusals.push(float::NAN);
-                let bits = match access.op {
-                    ImageOp::GatherZero => {
-                        let channel = access.channels().next().unwrap_or_default();
-                        format!("image_gathered({image}, corners, {channel}u)")
-                    }
-                    _ => format!("image_blended({image}, corners, w, blends)"),
-                };
+                let nan = refusals.len();
                 // A gather's VGPRs hold its four texels, as `bits` does.
                 let loaded = match access.op {
                     ImageOp::GatherZero => self.texel_loaded(0..usize::from(GATHER_TEXELS)),
                     _ => self.texel_loaded(access.channels()),
                 };
-                format!(
-                    "uint4 corners;\nfloat2 w;\nif (!image_corners({place}, dims, s, blends, corners, w))\n{{\nrefused = {}u;\n}}\nelse\n{{\nuint4 bits = {bits};\n{loaded}}}\n",
-                    refusals.len()
-                )
+                if let (Some(channels), Some(sampler)) = (analytic, access.sampler) {
+                    let gradients = self.gradients(channels);
+                    format!(
+                        "{gradients}ImageReads reads;\nuint4 bits;\nif (!image_reads({sampler}u, d, p10, p20, dims, last, reads))\n{{\nrefused = {footprint}u;\n}}\nelse if (!image_filtered({image}, {place}, dims, s, blends, reads, bits))\n{{\nrefused = {nan}u;\n}}\nelse\n{{\n{loaded}}}\n"
+                    )
+                } else {
+                    let bits = match access.op {
+                        ImageOp::GatherZero => {
+                            let channel = access.channels().next().unwrap_or_default();
+                            format!("image_gathered({image}, corners, {channel}u)")
+                        }
+                        _ => format!("image_blended({image}, 0u, corners, w, blends)"),
+                    };
+                    format!(
+                        "uint4 corners;\nfloat2 w;\nif (!image_corners({place}, dims, s, blends, corners, w))\n{{\nrefused = {nan}u;\n}}\nelse\n{{\nuint4 bits = {bits};\n{loaded}}}\n"
+                    )
+                }
             }
         };
         if access.op != ImageOp::Store {
@@ -1598,15 +1618,15 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// The footprint gate of an image sample whose u and v are
-    /// interpolated from attribute channels `channels`: each active
-    /// lane's texel-space derivatives from the barycentrics' derivatives
-    /// it was launched with (`anaconda_wave::image::derivative`, then
-    /// scaled by the size), refused as `number` unless isotropic.
-    fn footprint_gate(&mut self, channels: [(u8, u8); 2], number: usize) -> String {
+    /// What the footprint of an image sample whose u and v are interpolated
+    /// from attribute channels `channels` is formed from, for lane `lane`:
+    /// the barycentrics' derivatives it was launched with, `d`, and the two
+    /// coordinates' gradients along them, `p10` and `p20`
+    /// (`anaconda_wave::image::derivative`).
+    fn gradients(&mut self, channels: [(u8, u8); 2]) -> String {
         let mut slot = |slot| self.layout.slot(slot);
-        let d: Vec<usize> = (0..DERIVATIVES as u8)
-            .map(|k| slot(Slot::Derivative(k)))
+        let d: Vec<String> = (0..DERIVATIVES as u8)
+            .map(|k| format!("ld({}u + lane)", slot(Slot::Derivative(k))))
             .collect();
         let [(ua, uc), (va, vc)] = channels;
         let [u10, v10, u20, v20] = [
@@ -1616,21 +1636,13 @@ impl<'a> Emitter<'a> {
             (va, vc, Param::P20),
         ]
         .map(|(attr, chan, param)| slot(Slot::Attribute(attr, chan, param)));
-        let lane = format!(
-            "float2 size = float2(dims);
-float4 d = asfloat(uint4(ld({}u + lane), ld({}u + lane), ld({}u + lane), ld({}u + lane)));
+        format!(
+            "float4 d = asfloat(uint4({}));
 float2 p10 = asfloat(uint2(ld({u10}u + lane), ld({v10}u + lane)));
 float2 p20 = asfloat(uint2(ld({u20}u + lane), ld({v20}u + lane)));
-precise float2 along_x = (p10 * d.x + p20 * d.y) * size;
-precise float2 along_y = (p10 * d.z + p20 * d.w) * size;
-if (!image_isotropic(along_x, along_y))
-{{
-refused = {number}u;
-}}
 ",
-            d[0], d[1], d[2], d[3]
-        );
-        each_unrefused_lane(&lane)
+            d.join(", ")
+        )
     }
 
     /// An EXP instruction: its fields, EXEC and each source's lanes are

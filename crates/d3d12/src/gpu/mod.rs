@@ -9,6 +9,7 @@ pub mod draw;
 pub mod dxc;
 pub mod event;
 pub mod homes;
+mod loaded;
 pub mod offscreen;
 pub(crate) mod pool;
 pub(crate) mod pool_copy;

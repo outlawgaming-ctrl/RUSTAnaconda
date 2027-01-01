@@ -1,9 +1,10 @@
 use super::*;
+use crate::emit::Emitter;
 use crate::{lower_compute, lower_lane_with, LaneLaunch, Launch, Lowered, Slot, Stop};
 use anaconda_wave::image::ImageSite;
 use anaconda_wave::launch::LOD_FROM_QUAD;
 use anaconda_wave::store::READ_ONLY;
-use anaconda_wave::Error;
+use anaconda_wave::{Error, HALF_LANES, LANES};
 
 /// `s_endpgm`.
 const ENDPGM: u32 = 0xbf81_0000;
@@ -76,6 +77,24 @@ fn pixel_of(program: &[u32], wave: Wave) -> Lowered {
     lower_lane_with(program, STEPS, launch)
 }
 
+/// `program`, its EXEC operations those of a wave of 32 lanes: each of the
+/// one dword EXEC has there, and s12 alone the mask kept of it.
+fn narrowed(mut program: Vec<u32>) -> Vec<u32> {
+    for word in &mut program {
+        *word = match *word {
+            0xbe8c_047e => 0xbe8c_037e,
+            0xbefe_0a7e => 0xbefe_097e,
+            0xbefe_040c => 0xbefe_030c,
+            NARROW => 0x877e_0c7e,
+            0x88fe_0c7e => 0x887e_0c7e,
+            0x87fe_0c0c => 0x877e_0c0c,
+            0x85fe_0c7e => 0x857e_0c7e,
+            word => word,
+        };
+    }
+    program
+}
+
 /// The refusals `lowered` can stop with.
 fn refusals(lowered: &Lowered) -> Vec<Refusal> {
     lowered
@@ -99,6 +118,15 @@ fn read(paired: bool, offset: u32) -> ImageUse {
     ImageUse {
         site,
         stored: false,
+        sampled: false,
+    }
+}
+
+/// [`read`]'s image, read by an `image_sample`.
+fn sampled(paired: bool, offset: u32) -> ImageUse {
+    ImageUse {
+        sampled: true,
+        ..read(paired, offset)
     }
 }
 
@@ -122,15 +150,25 @@ fn analytic(lowered: &Lowered) -> bool {
 
 #[test]
 fn the_title_shaped_sample_lowers_to_loads_of_its_image() {
-    let lowered = pixel(&title_shaped(&[]));
+    for lowered in [
+        pixel(&title_shaped(&[])),
+        pixel_of(&narrowed(title_shaped(&[])), Wave::Wave32),
+    ] {
+        is_title_shaped(&lowered);
+    }
+}
+
+/// Checks `lowered` is [`title_shaped`]'s lowering, its sample's footprint
+/// its interpolation's.
+fn is_title_shaped(lowered: &Lowered) {
     let own = &lowered.program;
-    assert_eq!(own.matches("image_blended(image0").count(), 1, "{own}");
+    assert_eq!(own.matches("image_filtered(image0").count(), 1, "{own}");
     assert!(!own.contains("Sample"), "no host sampler: {own}");
     assert!(own.contains("Texture2D<float4> image0 : register(t7);"));
     assert!(lowered.approximations().contains(&"image_sample"));
-    assert_eq!(lowered.images(), [read(false, 0x20)]);
-    assert!(analytic(&lowered));
-    assert!(!refusals(&lowered).contains(&DESCRIPTOR_NOT_TRACED));
+    assert_eq!(lowered.images(), [sampled(false, 0x20)]);
+    assert!(analytic(lowered));
+    assert!(!refusals(lowered).contains(&DESCRIPTOR_NOT_TRACED));
 }
 
 #[test]
@@ -138,7 +176,7 @@ fn a_t_sharp_through_a_launch_pair_names_both_halves() {
     let mut program = title_shaped(&[]);
     program.retain(|&w| w != HIGH_ZERO);
     let lowered = pixel(&program);
-    assert_eq!(lowered.images(), [read(true, 0x20)]);
+    assert_eq!(lowered.images(), [sampled(true, 0x20)]);
 }
 
 #[test]
@@ -198,7 +236,7 @@ fn each_link_of_the_interpolation_chain_is_needed_for_its_footprint() {
         p.insert(at, inst);
         p
     };
-    let broken: [(&str, Vec<u32>); 12] = [
+    let broken: [(&str, Vec<u32>); 15] = [
         // v_mov_b32 v1, v4 between u's p1 and p2: J is not as given.
         ("J rewritten before p2", between_u(0x7e02_0304)),
         // s_mov_b64 exec, s[12:13] between u's p1 and p2.
@@ -229,6 +267,16 @@ fn each_link_of_the_interpolation_chain_is_needed_for_its_footprint() {
         ("exec widened", title_shaped(&[0x88fe_0c7e])),
         // s_and_b64 exec, s[12:13], s[12:13]: of no mask that is EXEC.
         ("exec replaced", title_shaped(&[0x87fe_0c0c])),
+        // s_cselect_b64 exec, exec, s[12:13]: one of two masks.
+        ("exec selected", title_shaped(&[0x85fe_0c7e])),
+        // v_interp_p1ll_f16 v2, v0, attr0.x, then v_interp_p2_f16 v2, v1,
+        // attr0.x, v2: the chain again, of half floats.
+        (
+            "u a half float",
+            title_shaped(&[0xd742_0002, 0x0002_0000, 0xd75a_0002, 0x040a_0200]),
+        ),
+        // The second of them alone, over the p2.
+        ("a half over u", title_shaped(&[0xd75a_0002, 0x040a_0200])),
         ("p1 on J", {
             let mut p = title_shaped(&[]);
             let at = p.iter().position(|&w| w == U[0]).unwrap();
@@ -249,11 +297,14 @@ fn each_link_of_the_interpolation_chain_is_needed_for_its_footprint() {
             p
         }),
     ];
-    for (why, program) in &broken {
-        let lowered = pixel(program);
-        assert_eq!(lowered.images().len(), 1, "{why}");
-        assert!(!analytic(&lowered), "{why}");
-        assert!(refusals(&lowered).contains(&LOD_FROM_QUAD), "{why}");
+    for (why, program) in broken {
+        let narrow = pixel_of(&narrowed(program.clone()), Wave::Wave32);
+        for (size, lowered) in [(64, pixel(&program)), (32, narrow)] {
+            let case = format!("{why}, {size} lanes");
+            assert_eq!(lowered.images().len(), 1, "{case}");
+            assert!(!analytic(&lowered), "{case}");
+            assert!(refusals(&lowered).contains(&LOD_FROM_QUAD), "{case}");
+        }
     }
     // With no barycentrics launched there is nothing to form it from.
     let flat = lower_lane_with(
@@ -266,6 +317,30 @@ fn each_link_of_the_interpolation_chain_is_needed_for_its_footprint() {
         },
     );
     assert!(!analytic(&flat));
+}
+
+/// What this proves: a wave that holds the lanes of whole quads, 32 or 64 as
+/// its size is, is not given the footprint of its interpolation, which is a
+/// lane's alone.
+#[test]
+fn a_wave_of_whole_quads_takes_no_footprint_from_the_interpolation() {
+    let program = title_shaped(&[]);
+    for (wave, lanes, program) in [
+        (Wave::Wave64, LANES, program.clone()),
+        (Wave::Wave32, HALF_LANES, narrowed(program)),
+    ] {
+        let of = |lanes| {
+            let mut emitter = Emitter::new(&program, lanes);
+            emitter.wave = wave;
+            emitter.pixel_quads = true;
+            emitter.barycentrics = Some(0);
+            crate::lowered(emitter, STEPS)
+        };
+        assert!(analytic(&of(1)), "{wave:?}");
+        let whole = of(lanes);
+        assert!(!analytic(&whole), "{wave:?}");
+        assert!(refusals(&whole).contains(&LOD_FROM_QUAD), "{wave:?}");
+    }
 }
 
 /// Every entry binds the images of its program, each finding its own list
@@ -347,6 +422,52 @@ fn each_access_declares_its_image_read_or_stored_to_and_is_counted() {
     assert!(refusals(&accessing(&SAMPLE)).contains(&LOD_FROM_QUAD));
 }
 
+#[test]
+fn an_access_with_a_sampler_asks_whether_its_t_sharp_has_several_levels() {
+    // The T# is in s[4:11]; of the S# in s[16:19], MIN_LOD and the two biases
+    // move a level-zero read's level, and a second bias or the mip filter no
+    // name has stops an `image_sample`.
+    let last = "uint last = image_field(4u, LAST_LEVEL) - image_field(4u, BASE_LEVEL);\n";
+    let moved = "((ld(17u) & 4095u) | (ld(18u) & 1048575u)) != 0u";
+    let unnamed =
+        "image_field(16u, LOD_BIAS_SEC) != 0u || image_field(16u, MIP_FILTER) > MIP_LINEAR";
+    for (access, not_run) in [(SAMPLE, unnamed), (SAMPLE_LZ, moved), (GATHER_LZ, moved)] {
+        let own = accessing(&access).program;
+        let stop =
+            format!("if (refused == 0u && last != 0u && ({not_run}))\n{{\nrefused = 1u;\n}}\n");
+        // After whether its image is given.
+        let given = own.find("image_given(0u, 4u, dims)").expect("asked");
+        assert!(own[given..].contains(&format!("{last}{stop}")), "{own}");
+    }
+    for access in [LOAD, STORE] {
+        assert!(!accessing(&access)
+            .program
+            .contains("uint last = image_field"));
+    }
+}
+
+/// What this proves: a sample whose footprint cannot be formed stops where it
+/// has levels or taps to choose from, and reads one tap of the base level
+/// where it has not; and a level-zero read does so whatever its coordinates.
+#[test]
+fn a_sample_with_no_footprint_stops_where_it_would_choose_by_it() {
+    let chooses = "if (refused == 0u && image_chooses(16u, last))\n{\nrefused = 2u;\n}\n";
+    let has = |lowered: Lowered| {
+        [
+            chooses,
+            "image_blended(image0, 0u, corners, w, blends)",
+            "image_filtered(image0, ",
+        ]
+        .map(|text| lowered.program.contains(text))
+    };
+    assert_eq!(has(accessing(&SAMPLE)), [true, true, false]);
+    let mut interpolated = title_shaped(&[]);
+    assert_eq!(has(pixel(&interpolated)), [false, false, true]);
+    let sample = interpolated.iter().position(|&w| w == SAMPLE[0]).unwrap();
+    interpolated[sample..sample + 2].copy_from_slice(&SAMPLE_LZ);
+    assert_eq!(has(pixel(&interpolated)), [false, true, false]);
+}
+
 /// `s_load_dwordx8 s[4:11], s[0:1], offset`.
 fn load_t(offset: u32) -> [u32; 2] {
     [LOAD_T[0], 0xfa00_0000 | offset]
@@ -356,6 +477,28 @@ fn load_t(offset: u32) -> [u32; 2] {
 fn in_turn(accesses: &[(u32, [u32; 2])]) -> Vec<u32> {
     let one = |&(offset, access)| [load_t(offset), access].concat();
     accesses.iter().flat_map(one).collect()
+}
+
+/// What this proves: an image is `sampled` when any access of it is an
+/// `image_sample`, in either order.
+#[test]
+fn an_image_is_sampled_whatever_else_reads_it_too() {
+    let lowered = accessing(&in_turn(&[
+        (0x20, SAMPLE),
+        (0x40, SAMPLE),
+        (0x40, LOAD),
+        (0x60, SAMPLE_LZ),
+        (0x60, SAMPLE),
+        (0x80, SAMPLE_LZ),
+        (0x80, LOAD),
+    ]));
+    let images = [
+        sampled(false, 0x20),
+        sampled(false, 0x40),
+        sampled(false, 0x60),
+        read(false, 0x80),
+    ];
+    assert_eq!(lowered.images(), images);
 }
 
 #[test]
@@ -436,17 +579,8 @@ fn a_store_in_a_wave_without_writable_memory_is_refused_by_name() {
 
 #[test]
 fn a_pixel_of_waves_of_32_lanes_samples_by_its_one_dword_of_exec() {
-    // s_mov_b32 s12, exec_lo; s_wqm_b32 exec_lo, exec_lo;
+    let narrow = |before: &[u32]| narrowed(title_shaped(before));
     // s_and_b32 exec_lo, exec_lo, s12.
-    let narrow = |before: &[u32]| -> Vec<u32> {
-        let narrowed = |word| match word {
-            0xbe8c_047e => 0xbe8c_037e,
-            0xbefe_0a7e => 0xbefe_097e,
-            NARROW => NARROW_LOW,
-            word => word,
-        };
-        title_shaped(before).into_iter().map(narrowed).collect()
-    };
     const NARROW_LOW: u32 = 0x877e_0c7e;
     let shaped = pixel_of(&narrow(&[]), Wave::Wave32);
     assert_eq!(shaped.images(), pixel(&title_shaped(&[])).images());

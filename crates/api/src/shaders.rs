@@ -90,22 +90,8 @@ fn copied_len(len: u64) -> Option<usize> {
 /// not the run.
 #[cfg(windows)]
 pub(crate) fn title_bytes(address: u64, len: u64) -> Option<Vec<u8>> {
-    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut bytes = vec![0u8; copied_len(len)?];
-    let mut read = 0;
-    // SAFETY: a copy into `bytes`, of its length; an unreadable source is
-    // the call's failure.
-    let copied = unsafe {
-        ReadProcessMemory(
-            GetCurrentProcess(),
-            address as *const _,
-            bytes.as_mut_ptr().cast(),
-            bytes.len(),
-            &mut read,
-        )
-    };
-    (copied != 0 && read == bytes.len()).then_some(bytes)
+    anaconda_watch::read_memory(address, &mut bytes).then_some(bytes)
 }
 
 /// As on Windows, for the tests elsewhere: they name only their own
@@ -1474,6 +1460,7 @@ fn host_program(entry: ComputeEntry, dumped: bool) -> ComputeProgram {
             past_bound_zero: entry.past_bound_zero,
             lds_assumed: entry.lds_assumed,
             placeholder: false,
+            loaded: false,
         },
     }
 }
@@ -3438,7 +3425,11 @@ pub(crate) mod tests {
             paired: false,
             offset,
         };
-        anaconda_shader::ImageUse { site, stored }
+        anaconda_shader::ImageUse {
+            site,
+            stored,
+            sampled: false,
+        }
     }
 
     /// A draw entry of `text`, a mesh entry's with `waves` when given.
@@ -3682,6 +3673,7 @@ pub(crate) mod tests {
                     past_bound_zero,
                     lds_assumed,
                     placeholder: false,
+                    loaded: false,
                 },
             };
             assert_eq!(host_program(entry, true), program);

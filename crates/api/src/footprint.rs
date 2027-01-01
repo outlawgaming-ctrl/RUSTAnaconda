@@ -2,14 +2,16 @@
 //! device's `GetResourceAllocationInfo` and committed resources answer it
 //! (§5 step 3, run 34).
 //!
-//! The sizes are the PC's packed footprint: each mip of each slice, its
-//! texels at the format's bits (block formats in 4x4 blocks).
-// shortcut: the console tiles textures and pads them differently, so a
+//! A 2D texture in the console's 64 KiB tiles is sized by them. The other
+//! sizes are the PC's packed footprint: each mip of each slice, its texels
+//! at the format's bits (block formats in 4x4 blocks).
+// shortcut: the console's other tiled modes pad textures differently, so a
 // console size can be larger; the translator takes sizes from the console's
 // layout rules (step 3) and these become a host-side lower bound.
 
+use anaconda_memory::tiles::TILE_BYTES;
 use anaconda_texture::format::{texel, Texel};
-use anaconda_texture::{Description, Rows, DESCRIPTION_BYTES};
+use anaconda_texture::{Description, Layout, Rows, Tiles, DESCRIPTION_BYTES, TILES_64K_MODE};
 
 /// A `D3D12_RESOURCE_DESC`'s bytes: the description, then its flags.
 pub(crate) const DESC_BYTES: usize = 56;
@@ -34,7 +36,17 @@ pub(crate) fn footprint(desc: &[u8; DESC_BYTES]) -> (u64, u64, bool) {
     let d = Description::from_bytes(description);
     let samples = u64::from(d.samples);
     let format = texel(d.format);
-    let size = Rows::new(&d, format.unwrap_or(LARGEST_TEXEL)).size();
+    // The title streams such a texture's file into it as tiles, and whole
+    // tiles can take more than its rows do: at a row size the last of them
+    // would lie past the memory it was told to allocate.
+    let tiles = match (Layout::from_field(d.layout), format) {
+        (Ok(Layout::Mode(TILES_64K_MODE)), Some(texel)) => Tiles::new(&d, texel),
+        _ => None,
+    };
+    let size = tiles.map_or_else(
+        || Rows::new(&d, format.unwrap_or(LARGEST_TEXEL)).size(),
+        |tiles| u64::from(tiles.count) * TILE_BYTES,
+    );
     let alignment = match d.alignment {
         SMALL_ALIGNMENT if samples == 1 && size <= DEFAULT_ALIGNMENT => SMALL_ALIGNMENT,
         DEFAULT_ALIGNMENT if samples > 1 && size <= MSAA_ALIGNMENT => DEFAULT_ALIGNMENT,
@@ -121,6 +133,45 @@ mod tests {
             9
         );
         assert_eq!(footprint(&deep).0, footprint(&one).0);
+    }
+
+    #[test]
+    fn a_texture_in_64_kib_tiles_is_sized_by_its_tiles() {
+        let sized = |layout: u32, desc: [u8; DESC_BYTES]| {
+            let mut d = desc;
+            d[44..48].copy_from_slice(&layout.to_le_bytes());
+            footprint(&d)
+        };
+        let (rows, tiled) = (0x100, 0x10a);
+        // 1024 x 512 BC7 (98), 256 x 128 blocks: 8 tiles, and as many bytes
+        // of rows.
+        let one_level = desc(3, 1024, 512, 1, 1, 98);
+        for layout in [0, rows, tiled] {
+            let known = (8 * 0x1_0000, 0x1_0000, true);
+            assert_eq!(sized(layout, one_level), known, "{layout:#x}");
+        }
+        // Its full chain: 8, 2 and 1 tiles, then the tail's; its rows are
+        // 699,088 bytes, 11 times 64 KiB.
+        let chain = desc(3, 1024, 512, 1, 0, 98);
+        for (layout, blocks) in [(0, 11), (rows, 11), (0x109, 11), (tiled, 12)] {
+            assert_eq!(sized(layout, chain).0, blocks * 0x1_0000, "{layout:#x}");
+        }
+        // Two slices, each of its own tiles.
+        let slices = desc(3, 1024, 512, 2, 0, 98);
+        assert_eq!(sized(tiled, slices).0, 24 * 0x1_0000);
+        // The small alignment stays one a tile may have.
+        let mut small = desc(3, 4, 4, 1, 1, 98);
+        small[8..16].copy_from_slice(&SMALL_ALIGNMENT.to_le_bytes());
+        assert_eq!(sized(rows, small), (0x1000, 0x1000, true));
+        assert_eq!(sized(tiled, small), (0x1_0000, 0x1000, true));
+        // What the tiles are not known for is sized as rows: a 3D texture,
+        // and a format not in the table.
+        for other in [
+            desc(TEXTURE_3D, 1024, 512, 1, 0, 98),
+            desc(3, 1024, 512, 1, 0, 0),
+        ] {
+            assert_eq!(sized(tiled, other), sized(rows, other));
+        }
     }
 
     #[test]

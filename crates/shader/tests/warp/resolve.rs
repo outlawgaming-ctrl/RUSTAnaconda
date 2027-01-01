@@ -37,6 +37,7 @@ use crate::corpus::{PIXEL_SHAPE, STEP_LIMIT, VERTEX_FROM_SGPRS};
 use anaconda_d3d12::compile_queue::Tier;
 use anaconda_d3d12::gpu::draw::DrawPipelines;
 use anaconda_d3d12::gpu::dxc;
+use anaconda_d3d12::gpu::tiles::HostPages;
 use anaconda_d3d12::gpu::title_memory::TitleHeaps;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::{require_dxc, require_gpu};
@@ -49,11 +50,13 @@ use anaconda_memory::list::replay::{Executed, Unresolved};
 use anaconda_memory::list::resolve::{
     FetchFacts, FetchInput, COMPUTE_GROUPS_PER_PASS, COMPUTE_PASSES_MAX,
 };
-use anaconda_memory::list::shader_view::fixture::unordered_texture_desc;
+use anaconda_memory::list::shader_view::fixture::{
+    streamed_desc, texture_view_desc_at, unordered_texture_desc, MIP_LEVELS, MOST_DETAILED_MIP,
+};
 use anaconda_memory::list::shader_view::{TextureView, Viewed};
 use anaconda_memory::list::table::{TableRead, WriteTargets, TABLE_READ_BYTES};
 use anaconda_memory::list::target::fixture::{
-    bound_render_target, render_target_entry, texture_desc, with_flags, SIDE,
+    bound_render_target, render_target_entry, texture_desc, with, with_flags, SIDE,
 };
 use anaconda_memory::list::target::ALLOW_UNORDERED_ACCESS;
 use anaconda_memory::list::view::fixture::{unordered_desc, R32_TYPELESS, UNORDERED_RAW};
@@ -73,9 +76,9 @@ use anaconda_pipeline::{OPAQUE, TOPOLOGY_TRIANGLE};
 use anaconda_rdna::Wave;
 use anaconda_shader::{
     assembly, draw_stop_names, lower_compute, lower_compute_shared, lower_compute_sized,
-    lower_lane, lower_lane_fetching, lower_mesh, mesh_stop_names, not_given_stop_slots,
-    ColourTarget, GroupForm, ImageUse, Launch, Linkage, Lowered, PixelLaunch, COMPUTE_REGIONS,
-    COMPUTE_REGIONS_FIRST, STATIC_SHAPE_BYTES,
+    lower_lane, lower_lane_fetching, lower_lane_with, lower_mesh, mesh_stop_names,
+    not_given_stop_slots, triangle, ColourTarget, GroupForm, ImageUse, LaneLaunch, Launch, Linkage,
+    Lowered, PixelLaunch, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, STATIC_SHAPE_BYTES,
 };
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::export::ColourFormat;
@@ -233,15 +236,22 @@ fn pipeline_of(vs: &Lowered) -> DrawPipeline<'static> {
 /// [`pipeline_of`] of the pixel program `ps`, which exports as the pixel
 /// shape does.
 fn pipeline_with(vs: &Lowered, ps: &Lowered) -> DrawPipeline<'static> {
+    pipeline_launched(vs, ps, &PixelLaunch::default())
+}
+
+/// [`pipeline_with`] of a pixel program launched as `pixel` says, with the
+/// setup geometry entry its interpolations need if any.
+fn pipeline_launched(vs: &Lowered, ps: &Lowered, pixel: &PixelLaunch) -> DrawPipeline<'static> {
     let vertex = vs
         .vertex(&Launch {
             vertex_index: Some(0),
         })
         .unwrap();
-    let pixel = pixel_shape(vs, ps);
+    let setup = ps.setup(&linked(vs), pixel).unwrap();
+    let pixel = pixel_shape(vs, ps, pixel);
     DrawPipeline {
         vertex: super::shared(vertex),
-        geometry: None,
+        geometry: (setup.as_ref()).map(|setup| super::shared(triangle(&vs.handed_on(), setup))),
         pixel: Some(super::shared(pixel)),
         targets: &[FLOAT4],
         depth: 0,
@@ -252,27 +262,30 @@ fn pipeline_with(vs: &Lowered, ps: &Lowered) -> DrawPipeline<'static> {
         stop_slots: [vs.draw_stop_slots(), ps.draw_stop_slots(), 0],
         stop_names: [&[], &[]],
         fetch: None,
-        interpolates: false,
+        interpolates: setup.is_some(),
         images: [images_of(vs), images_of(ps)],
         mesh: None,
     }
 }
 
-/// The pixel shape `ps`'s entry, linked to what `vs` hands on and drawing
-/// to the float target.
-fn pixel_shape(vs: &Lowered, ps: &Lowered) -> String {
-    let linkage = Linkage {
+/// What links a pixel program's attribute 0 to what `vs` hands on.
+fn linked(vs: &Lowered) -> Linkage {
+    Linkage {
         parameters: vec![0],
         handed_on: Some(vs.handed_on()),
-    };
+    }
+}
+
+/// The pixel shape `ps`'s entry, launched as `launch` says, linked to what
+/// `vs` hands on and drawing to the float target.
+fn pixel_shape(vs: &Lowered, ps: &Lowered, launch: &PixelLaunch) -> String {
     let targets = [ColourTarget {
         slot: 0,
         target: 0,
         format: ColourFormat::Abgr16Float,
         integer: false,
     }];
-    ps.pixel(&linkage, &targets, &PixelLaunch::default())
-        .unwrap()
+    ps.pixel(&linked(vs), &targets, launch).unwrap()
 }
 
 /// The mesh description: [`MESH_GROUP`]'s assembly entry and the pixel
@@ -310,7 +323,11 @@ fn mesh_pipeline_of(
     DrawPipeline {
         vertex: super::shared(assembly(&lowered).unwrap()),
         geometry: None,
-        pixel: Some(super::shared(pixel_shape(&lowered, &ps))),
+        pixel: Some(super::shared(pixel_shape(
+            &lowered,
+            &ps,
+            &PixelLaunch::default(),
+        ))),
         targets: &[FLOAT4],
         depth: 0,
         topology: TOPOLOGY_TRIANGLE,
@@ -1857,6 +1874,40 @@ const fn image_pixel(offset: usize) -> [u32; 17] {
 /// What it draws after [`IMAGE_STORES`].
 const IMAGE_COLOUR: [f32; CHANNELS] = [3.0, 4.0, 4.0, 2.0];
 
+/// The root parameter of a table in a region of its own, past a mesh draw's
+/// first two.
+const APART: u32 = 2;
+
+/// A mesh pipeline of pixel program `pixel`, its waves run only when the
+/// image whose T# is first in table [`APART`] holds `value`
+/// ([`once_stored`]).
+fn mesh_pipeline_apart(value: u32, pixel: &[u32]) -> DrawPipeline<'static> {
+    let mut mesh = vec![0xbe87_0380]; // s_mov_b32 s7, 0
+    mesh.extend(once_stored(6, 0, value, MESH_GROUP));
+    let view = SourceKind::View { parameter: 0 };
+    let table = |parameter| SourceKind::Table { parameter };
+    let sources = [
+        (0, view),
+        (PAIR_FIRST, view),
+        (4, table(1)),
+        (6, table(APART as u8)),
+    ]
+    .map(|(first, kind)| Source { first, kind });
+    mesh_pipeline_of(&mesh, pixel, sources.into(), &[(APART as u8, 0)])
+}
+
+/// A list of `title`'s mesh draw of [`mesh_pipeline_apart`], its table 1 at
+/// `table` and table [`APART`] the first bytes of `apart`.
+fn mesh_list_apart(title: &Title, table: u64, apart: &Allocation) -> Recording {
+    let tables = [(1, table), (APART, apart.address())];
+    let groups = Command::DispatchMesh {
+        x: FIRST_GROUP + GROUPS,
+        y: 1,
+        z: 1,
+    };
+    mesh_list_of(title.host as u64, &tables, groups)
+}
+
 /// Compute programs by number.
 struct Programs([Counts; 2]);
 
@@ -1904,9 +1955,6 @@ fn dispatches_write_textures_that_later_work_reads(wave: Wave) {
     let gpu = Arc::new(gpu);
     const DRAW: usize = 1;
     const FROM_APART: usize = 2;
-    /// The root parameter of a table in a region of its own, past the mesh
-    /// draw's first two.
-    const APART: u32 = 2;
     const MESH_IMAGES: usize = IMAGE_TABLE_AT + IMAGES_IN_TABLE;
     const DRAW_IMAGES: usize = MESH_IMAGES - IMAGE_SCENE_AT;
     let gated = once_stored(
@@ -1915,8 +1963,6 @@ fn dispatches_write_textures_that_later_work_reads(wave: Wave) {
         FIRST_IN_A,
         VERTEX_FROM_SGPRS,
     );
-    let mut mesh = vec![0xbe87_0380]; // s_mov_b32 s7, 0
-    mesh.extend(once_stored(6, 0, FIRST_IN_A, MESH_GROUP));
     let mut from_apart = vec![0xbe81_0380]; // s_mov_b32 s1, 0
     from_apart.extend(once_stored(0, 0, ZERO, VERTEX_FROM_SGPRS));
     let mut with_table = sgpr_launch();
@@ -1930,19 +1976,9 @@ fn dispatches_write_textures_that_later_work_reads(wave: Wave) {
             kind: table,
         },
     );
-    let view = SourceKind::View { parameter: 0 };
-    let first_table = SourceKind::Table { parameter: 1 };
-    let mesh_sources = [(0, view), (PAIR_FIRST, view), (4, first_table), (6, table)]
-        .map(|(first, kind)| Source { first, kind })
-        .into();
     let described = Listed {
         pipelines: vec![
-            mesh_pipeline_of(
-                &mesh,
-                &image_pixel(MESH_IMAGES),
-                mesh_sources,
-                &[(APART as u8, 0)],
-            ),
+            mesh_pipeline_apart(FIRST_IN_A, &image_pixel(MESH_IMAGES)),
             pipeline_with(
                 &lower_lane(&gated, STEP_LIMIT),
                 &lower_lane(&image_pixel(DRAW_IMAGES), STEP_LIMIT),
@@ -2018,13 +2054,7 @@ fn dispatches_write_textures_that_later_work_reads(wave: Wave) {
     let t_sharp = dwords_at(table + IMAGES_IN_TABLE as u64, T_BYTES);
     // SAFETY: as `count`'s, of an allocation no list has used yet.
     unsafe { std::ptr::copy_nonoverlapping(t_sharp.as_ptr(), apart.0.cast(), t_sharp.len()) };
-    let tables = [(1, table), (APART, apart.address())];
-    let mesh_groups = Command::DispatchMesh {
-        x: FIRST_GROUP + GROUPS,
-        y: 1,
-        z: 1,
-    };
-    let meshes = mesh_list_of(title.host as u64, &tables, mesh_groups);
+    let meshes = mesh_list_apart(&title, table, apart);
     // No view says what the T#s name: the lanes stop, nothing is refused.
     for (list, of) in [(&counting, [0, 1]), (&drawing, [1, 0]), (&meshes, [1, 0])] {
         let executed = title.execute(list);
@@ -2126,6 +2156,453 @@ fn dispatches_write_textures_that_later_work_reads(wave: Wave) {
     let list: Vec<_> = expected.iter().map(|(c, _)| (&c[..], colour)).collect();
     let inside = triangles_drawn(&drawn(), SIDE, &list, clear);
     assert!(inside.iter().all(|n| *n > 0), "{inside:?}");
+}
+
+/// Bytes of a 64 KiB tile.
+const TILE_BYTES: usize = 0x1_0000;
+
+/// What [`TEXELS`] multiplies a lane's place by, at the table's start, and
+/// where it leaves each lane's texel, four floats.
+const TEXEL_STEP_AT: usize = 0;
+const TEXELS_AT: usize = 0x100;
+const TEXEL_LANES: usize = 64;
+
+/// A compute program that reads an image, synthetic encodings: lane `l`
+/// leaves the texel at x = `l % 8`, y = `l / 8`, both times the table's
+/// first dword, [`TEXELS_AT`] bytes past the table. The T# is the one at
+/// [`IMAGES_IN_TABLE`], the table's low half is in s8, and the buffer is
+/// as in [`COUNTS`].
+#[rustfmt::skip]
+const TEXELS: &[u32] = &[
+    0xbe89_0380, // s_mov_b32 s9, 0
+    0xf400_0284, 0xfa00_0000, // s_load_dword s10, s[8:9], 0
+    0xf40c_0a04, 0xfa00_0020, // s_load_dwordx8 s[40:47], s[8:9], 0x20
+    0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+    0xd765_0000, 0x0001_00c1, // v_mbcnt_lo_u32_b32 v0, -1, 0
+    0xd766_0000, 0x0002_00c1, // v_mbcnt_hi_u32_b32 v0, -1, v0
+    0x3602_0087, // v_and_b32_e32 v1, 7, v0
+    0x2c04_0083, // v_lshrrev_b32_e32 v2, 3, v0
+    0xd569_0001, 0x0000_1501, // v_mul_lo_u32 v1, v1, s10
+    0xd569_0002, 0x0000_1502, // v_mul_lo_u32 v2, v2, s10
+    0xf000_1f08, 0x000a_0401, // image_load v[4:7], v[1:2], s[40:47] dmask:0xf unorm
+    0xbf8c_3f70, // s_waitcnt vmcnt(0)
+    0xbe80_0308, // s_mov_b32 s0, s8
+    0xbe81_03ff, 0x0001_0000, // s_mov_b32 s1, 0x10000
+    0xbe82_03c1, // s_mov_b32 s2, -1
+    0xbe83_03ff, 0x1101_4fac, // s_mov_b32 s3, 0x11014fac
+    0x3406_0084, // v_lshlrev_b32_e32 v3, 4, v0
+    0xe078_1100, 0x8000_0403, // buffer_store_dwordx4 v[4:7], v3, s[0:3], 0 offen offset:256
+    0xbf81_0000, // s_endpgm
+];
+
+/// A pixel program that samples two images at its interpolated attribute
+/// 0's x and y, their T#s as [`image_pixel`]'s, each by the nearest texel of
+/// the nearest level, the second through an S# of a bias of a level down.
+/// It draws the first two channels of each, exported as the pixel shape
+/// does; encodings by llvm-mc.
+#[rustfmt::skip]
+const fn level_pixel(offset: usize) -> [u32; 31] {
+    [
+        0xf40c_0a04, 0xfa00_0000 | offset as u32, // s_load_dwordx8 s[40:47], s[8:9]
+        0xf40c_0c04, 0xfa00_0020 + offset as u32, // s_load_dwordx8 s[48:55], s[8:9]
+        0xbe90_0380, // s_mov_b32 s16, 0
+        0xbe91_03ff, 0x00ff_f000, // s_mov_b32 s17, 0xfff000
+        0xbe92_03ff, 0x0400_0000, // s_mov_b32 s18, 0x4000000
+        0xbe93_0380, // s_mov_b32 s19, 0
+        0xbe94_0380, // s_mov_b32 s20, 0
+        0xbe95_03ff, 0x00ff_f000, // s_mov_b32 s21, 0xfff000
+        0xbe96_03ff, 0x0400_3f00, // s_mov_b32 s22, 0x4003f00
+        0xbe97_0380, // s_mov_b32 s23, 0
+        0xc808_0000, // v_interp_p1_f32_e32 v2, v0, attr0.x
+        0xc809_0001, // v_interp_p2_f32_e32 v2, v1, attr0.x
+        0xc80c_0100, // v_interp_p1_f32_e32 v3, v0, attr0.y
+        0xc80d_0101, // v_interp_p2_f32_e32 v3, v1, attr0.y
+        0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+        0xf080_0308, 0x008a_0402, // image_sample v[4:5], v[2:3], s[40:47], s[16:19] dmask:0x3
+        0xf080_0308, 0x00ac_0602, // image_sample v[6:7], v[2:3], s[48:55], s[20:23] dmask:0x3
+        0xbf8c_3f70, // s_waitcnt vmcnt(0)
+        0x5e10_0b04, // v_cvt_pkrtz_f16_f32_e32 v8, v4, v5
+        0x5e12_0f06, // v_cvt_pkrtz_f16_f32_e32 v9, v6, v7
+        0xf800_1c0f, 0x0000_0908, // exp mrt0 v8, v8, v9, v9 done compr vm
+        0xbf81_0000, // s_endpgm
+    ]
+}
+
+/// A streamed texture of the tests: its resource description, the view the
+/// title makes of it, and its first byte's address.
+struct Streamed {
+    desc: Vec<u8>,
+    format: u32,
+    mips: u32,
+    address: u64,
+}
+
+impl Streamed {
+    /// One in `format`, `side` texels across and down and of `mips` levels,
+    /// its first byte the first of `memory`.
+    fn of(format: u32, side: u32, mips: u16, memory: &HostPages) -> Streamed {
+        Streamed {
+            desc: streamed_desc(format, side, mips),
+            format,
+            mips: mips.into(),
+            address: memory.at() as u64,
+        }
+    }
+
+    /// The title's view call of it: tells `title`, as the api does.
+    fn view(&self, title: &Title) {
+        title.heaps().texture_viewed(&Viewed {
+            resource: 0,
+            address: self.address,
+            desc: self.desc.clone().try_into().unwrap(),
+        });
+    }
+
+    /// The T# of a view of its levels from `first` on.
+    fn t_sharp(&self, first: u32) -> [u32; T_BYTES / 4] {
+        let view = with(
+            texture_view_desc_at(self.format, self.address),
+            MOST_DETAILED_MIP,
+            first,
+        );
+        let view = with(view, MIP_LEVELS, self.mips - first);
+        let view = TextureView::at_address(&self.desc, &view).unwrap();
+        view.texture.words()
+    }
+}
+
+/// The byte of the block at column `x` and row `y` of 16-byte blocks in a
+/// 64 KiB tile of the console's order, its bits from bit 4 up: the vendor's
+/// table, written out apart from the one `anaconda_texture::Order` holds.
+fn in_tile(x: usize, y: usize) -> usize {
+    let bits = [
+        x,
+        y,
+        x >> 1,
+        y >> 1,
+        y >> 2,
+        x >> 2,
+        y >> 3,
+        x >> 3,
+        y >> 4,
+        x >> 4,
+        y >> 5,
+        x >> 5,
+    ];
+    let place = |(n, bit): (usize, &usize)| (bit & 1) << (4 + n);
+    bits.iter().enumerate().map(place).sum()
+}
+
+/// What this proves (docs/shader-draw-form.md §12.4 step 89): a texture the
+/// title reads from its files into its own memory and views there reaches the
+/// shaders. A dispatch reads, at the base level its T# names of a full chain
+/// in the console's order, the title's blocks, in a tile, across tiles and in
+/// the mip tail; bytes changed in place show after the title's next view of
+/// it and not before; a block of BC1, BC3, BC4, BC5 and BC7 gives its texel;
+/// and the programs of a draw and of a mesh draw read two of them, the mesh
+/// waves' T# in a region past their first two (step 86). A dispatch that gets
+/// a host list of its own after that draw (step 82) reads what was loaded for
+/// it while the draw's was still open. Each is counted as loaded, and no
+/// dispatch as a placeholder's; a draw and a mesh draw whose pixel program
+/// samples one it is given count that, whatever its levels, and a draw that
+/// loads its texels does not. On WARP.
+#[test]
+fn a_texture_streamed_into_title_memory_reaches_dispatches_and_draws() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Made first, so freed after the heaps.
+    let spare = [0; 3].map(Allocation::of);
+    const BC1: u32 = 71;
+    const BC3: u32 = 77;
+    const BC4: u32 = 80;
+    const BC5: u32 = 83;
+    const BC7: u32 = 98;
+    const BC5_SIDE: u32 = 512;
+    const BC5_LEVELS: u16 = 10;
+    const BLOCK_BYTES: usize = 16;
+    const BLOCK_TEXELS: u32 = 4;
+    const TILE_BLOCKS: usize = 64;
+    /// Levels of it, where each starts, and how many texels apart its lanes
+    /// read: the mip tail is first, its biggest level (2) in the tail's
+    /// upper half, then the whole tiles. At these steps no two bits of a
+    /// block's column or row agree in all lanes.
+    const LEVELS: [(u32, usize, u32); 4] = [
+        (0, 0x2_0000, 52),
+        (1, 0x1_0000, 28),
+        (3, 0x4000, 5),
+        (4, 0x2000, 4),
+    ];
+    /// Tiles of it: the tail's, level 1's and level 0's four.
+    const BC5_TILES: u32 = 6;
+
+    // Every texel of a block is one colour, its column and its row, both
+    // past its level; `turned` the other way round.
+    let colour = |level: u32, x: u32, y: u32, turned: bool| {
+        if turned { [y, x] } else { [x, y] }.map(|n| (n + 1 + level) as u8)
+    };
+    let blocks = |memory: &mut [u8], turned: bool| {
+        for (level, start, _) in LEVELS {
+            let across = (BC5_SIDE >> level) / BLOCK_TEXELS;
+            for (x, y) in
+                (0..across * across).map(|n| ((n % across) as usize, (n / across) as usize))
+            {
+                let tile =
+                    y / TILE_BLOCKS * (across as usize).div_ceil(TILE_BLOCKS) + x / TILE_BLOCKS;
+                let at = start + tile * TILE_BYTES + in_tile(x % TILE_BLOCKS, y % TILE_BLOCKS);
+                let [red, green] = colour(level, x as u32, y as u32, turned);
+                let mut block = [0; BLOCK_BYTES];
+                block[..2].fill(red);
+                block[BLOCK_BYTES / 2..][..2].fill(green);
+                memory[at..][..BLOCK_BYTES].copy_from_slice(&block);
+            }
+        }
+    };
+    // One colour each: yellow, a blue of no alpha, red, white.
+    let yellow = [0xe0, 0xff, 0xe0, 0xff, 0, 0, 0, 0];
+    let blue = [0x1f, 0, 0x1f, 0, 0, 0, 0, 0];
+    let white = (0x40 | ((1u128 << 58) - 1) << 7).to_le_bytes();
+    let solid: [(u32, Vec<u8>, [f32; CHANNELS]); 4] = [
+        (BC1, yellow.into(), [1.0, 1.0, 0.0, 1.0]),
+        (BC3, [[0; 8], blue].concat(), [0.0, 0.0, 1.0, 0.0]),
+        (
+            BC4,
+            vec![0xff, 0xff, 0, 0, 0, 0, 0, 0],
+            [1.0, 0.0, 0.0, 1.0],
+        ),
+        (BC7, white.into(), [1.0; CHANNELS]),
+    ];
+    let mut chain = HostPages::new(BC5_TILES).unwrap();
+    blocks(chain.bytes(), false);
+    let singles = solid.each_ref().map(|(_, block, _)| {
+        let mut memory = HostPages::new(1).unwrap();
+        let blocks = memory.bytes().chunks_exact_mut(block.len());
+        blocks.for_each(|b| b.copy_from_slice(block));
+        memory
+    });
+
+    const DRAW: usize = 1;
+    const SAMPLING_DRAW: usize = 2;
+    const LEVEL_DRAW: usize = 3;
+    const MESH_IMAGES: usize = IMAGE_TABLE_AT + IMAGES_IN_TABLE;
+    const DRAW_IMAGES: usize = MESH_IMAGES - IMAGE_SCENE_AT;
+    /// A second table for [`TEXELS`], past what it leaves for the first.
+    const SECOND_TABLE: usize = TEXELS_AT + TEXEL_LANES * CHANNELS * 4;
+    // A program's loads made image_samples through the S# in s[16:19].
+    let by_sample = |dword| match dword {
+        0xf000_1f08 => 0xf080_0f08,
+        0x000a_0028 | 0x000c_0428 | 0x000a_2a28 => dword | 4 << 21,
+        _ => dword,
+    };
+    let sampling = |images| image_pixel(images).map(by_sample);
+    // Run where the first's first channel is 0.
+    let sampling_vertex: Vec<u32> =
+        (once_stored(PAIR_FIRST.into(), DRAW_IMAGES, ZERO, VERTEX_FROM_SGPRS).into_iter())
+            .map(by_sample)
+            .collect();
+    let interpolated = LaneLaunch {
+        pixel_quads: true,
+        barycentrics: Some(0),
+        ..LaneLaunch::default()
+    };
+    let described = Listed {
+        pipelines: vec![
+            mesh_pipeline_apart(FIRST_IN_A, &sampling(MESH_IMAGES)),
+            pipeline_with(
+                &lower_lane(&sampling_vertex, STEP_LIMIT),
+                &lower_lane(&image_pixel(DRAW_IMAGES), STEP_LIMIT),
+            ),
+            pipeline_with(
+                &lower_lane(VERTEX_FROM_SGPRS, STEP_LIMIT),
+                &lower_lane(&sampling(DRAW_IMAGES), STEP_LIMIT),
+            ),
+            pipeline_launched(
+                &lower_lane(VERTEX_FROM_SGPRS, STEP_LIMIT),
+                &lower_lane_with(&level_pixel(DRAW_IMAGES), STEP_LIMIT, interpolated),
+                &PixelLaunch {
+                    barycentrics: interpolated.barycentrics,
+                },
+            ),
+        ],
+        asked: AtomicUsize::new(0),
+    };
+    let texels = counts_of(TEXELS, &lower_compute(TEXELS, STEP_LIMIT), GROUP_THREADS);
+    let scenes = [mesh::memory(None), scene()];
+    let described = DrawsAndCounts(described, texels);
+    let listed = [MESH, DRAW, SAMPLING_DRAW, LEVEL_DRAW].into();
+    let title = Title::of(&gpu, described, listed, |dwords| {
+        for (scene, at) in scenes.iter().zip([0, IMAGE_SCENE_AT]) {
+            dwords[at / 4..][..scene.dwords.len()].copy_from_slice(&scene.dwords);
+        }
+    });
+    let table = title.host as u64 + IMAGE_TABLE_AT as u64;
+    let write = |at: usize, words: &[u32]| {
+        // SAFETY: inside the allocation, which lives as long as `title`;
+        // the replayer has waited for its lists before `execute` returns.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                words.as_ptr(),
+                (table as *mut u32).add(at / 4),
+                words.len(),
+            )
+        };
+    };
+    let loaded = Executed {
+        dispatches_made: 1,
+        dispatches_loaded: 1,
+        ..Executed::default()
+    };
+    // The texels the lanes read `step` texels apart through `t_sharp`.
+    let read = |t_sharp: [u32; T_BYTES / 4], step: u32| -> Vec<[f32; CHANNELS]> {
+        write(TEXEL_STEP_AT, &[step]);
+        write(IMAGES_IN_TABLE, &t_sharp);
+        let executed = title.execute(&dispatch_list(0, Some(table), [1, 1, 1]));
+        assert_eq!(executed, loaded);
+        let read = dwords_at(table + TEXELS_AT as u64, TEXEL_LANES * CHANNELS * 4);
+        let texel = |texel: &[u32]| std::array::from_fn(|n| f32::from_bits(texel[n]));
+        read.chunks_exact(CHANNELS).map(texel).collect()
+    };
+    let assert_blocks = |streamed: &Streamed, turned: bool| {
+        for (level, _, step) in LEVELS {
+            for (lane, texel) in read(streamed.t_sharp(level), step).iter().enumerate() {
+                let [x, y] = [lane % 8, lane / 8].map(|n| n as u32 * step / BLOCK_TEXELS);
+                let [red, green] = colour(level, x, y, turned).map(f32::from);
+                // A host may be a unit in the last place off.
+                let got = texel.map(|c| (c * 255.0 * 4096.0).round() / 4096.0);
+                assert_eq!(got, [red, green, 0.0, 255.0], "level {level}, lane {lane}");
+            }
+        }
+    };
+    let streamed = Streamed::of(BC5, BC5_SIDE, BC5_LEVELS, &chain);
+    streamed.view(&title);
+    assert_blocks(&streamed, false);
+    blocks(chain.bytes(), true);
+    assert_blocks(&streamed, false);
+    streamed.view(&title);
+    assert_blocks(&streamed, true);
+
+    // Two blocks a side: the draws read texel (3, 4).
+    let singles: Vec<Streamed> = (solid.iter().zip(&singles))
+        .map(|(&(format, ..), memory)| Streamed::of(format, 2 * BLOCK_TEXELS, 1, memory))
+        .collect();
+    for (streamed, (format, _, colour)) in singles.iter().zip(&solid) {
+        streamed.view(&title);
+        let read = read(streamed.t_sharp(0), 0);
+        assert!(
+            read.iter().all(|texel| texel == colour),
+            "format {format}: {read:?}"
+        );
+    }
+
+    let counted = |executed: &Executed| {
+        [
+            executed.draws_made,
+            executed.draws_loaded,
+            executed.draws_footprint_assumed,
+        ]
+    };
+    // An image_sample is given a T# of several levels, and stops where no
+    // footprint chooses among them, as at the same texel in each pixel.
+    let scene_at = title.host as u64 + IMAGE_SCENE_AT as u64;
+    for (t_sharp, stops) in [(streamed.t_sharp(0), true), (singles[0].t_sharp(0), false)] {
+        write(IMAGES_IN_TABLE, &[t_sharp; 2].concat());
+        let executed = title.execute(&list(SAMPLING_DRAW, 0, scene_at, 3, true));
+        assert_eq!(counted(&executed), [1; 3], "{executed:?}");
+        assert_eq!(executed.stops_reached > 0, stops);
+    }
+
+    let clear = [CLEAR.to_bits(); CHANNELS];
+    let drawn = |list: &Recording, sampled: u64| {
+        let executed = title.execute(list);
+        assert_eq!(
+            (counted(&executed), executed.stops_reached),
+            ([1, 1, sampled], 0),
+            "{executed:?}"
+        );
+        let target = title.heaps().host_target(RESOURCE).expect("a host target");
+        Readback::of(&gpu, &target)
+    };
+    // The coordinates are the pixel's place in clip space, so the image lies
+    // twice across the target each way: of 512 texels at level 0, a pixel
+    // covers one at level 4, and level 3 is where the bias leads. The second
+    // T#'s base level is not the texture's.
+    const NEAREST: u32 = 4;
+    assert_eq!(2 * (BC5_SIDE >> NEAREST), SIDE);
+    write(
+        IMAGES_IN_TABLE,
+        &[streamed.t_sharp(0), streamed.t_sharp(1)].concat(),
+    );
+    let pixels = drawn(&list(LEVEL_DRAW, 0, scene_at, 3, true), 1);
+    let mut inside = 0;
+    for (n, got) in (0u32..).zip(&pixels).filter(|(_, got)| **got != clear) {
+        // From the top, as v falls.
+        let place = [n % SIDE, SIDE - 1 - n / SIDE].map(|at| (2 * at + 1) as f32 / SIDE as f32);
+        let want = [NEAREST, NEAREST - 1].map(|level| {
+            let side = BC5_SIDE >> level;
+            let [x, y] = place.map(|at| (at * side as f32) as u32 % side / BLOCK_TEXELS);
+            colour(level, x, y, true).map(u32::from)
+        });
+        let got = got.map(|c| (f32::from_bits(c) * 255.0).round() as u32);
+        assert_eq!(got, *want.as_flattened(), "pixel {n}");
+        inside += 1;
+    }
+
+    // The pixel program reads blue's second and third channels, and
+    // yellow's third and fourth.
+    write(
+        IMAGES_IN_TABLE,
+        &[singles[1].t_sharp(0), singles[0].t_sharp(0)].concat(),
+    );
+    let colour = [0.0f32, 1.0, 0.0, 1.0].map(f32::to_bits);
+    let corner = [0, 1, 2].map(|n| vertex(&scenes[1], n * VERTEX_BYTES).0);
+    let triangle = drawn(&list(DRAW, 0, scene_at, 3, true), 0);
+    assert!(triangle_drawn(&triangle, SIDE, &corner, colour, clear) > 0);
+    let same = triangle.iter().filter(|pixel| **pixel != clear).count();
+    assert_eq!(inside, same, "each pixel of the triangle sampled");
+    let apart = clear_of_title(&title, &spare);
+    apart.commit(title.heaps());
+    let apart_t_sharp = singles[0].t_sharp(0);
+    // SAFETY: the allocation is not yet shared.
+    unsafe {
+        std::ptr::copy_nonoverlapping(apart_t_sharp.as_ptr(), apart.0.cast(), apart_t_sharp.len())
+    };
+    let meshes = mesh_list_apart(&title, table, apart);
+    let corners: Vec<_> = (meshlets(&scenes[0]).iter())
+        .flat_map(|meshlet| triangles(meshlet.as_ref().unwrap(), &scenes[0]))
+        .collect();
+    let expected: Vec<_> = corners.iter().map(|(c, _)| (&c[..], colour)).collect();
+    let drawn_whole = |pixels: &[[u32; CHANNELS]]| {
+        let inside = triangles_drawn(pixels, SIDE, &expected, clear);
+        assert!(inside.iter().all(|n| *n > 0), "{inside:?}");
+    };
+    drawn_whole(&drawn(&meshes, 1));
+
+    // The dispatch writes the region the mesh draw reads.
+    let second = table + SECOND_TABLE as u64;
+    write(SECOND_TABLE + TEXEL_STEP_AT, &[0]);
+    write(SECOND_TABLE + IMAGES_IN_TABLE, &singles[2].t_sharp(0));
+    singles[0].view(&title);
+    singles[2].view(&title);
+    let sent = gpu.queue().timeline().sent();
+    let executed = title.execute_all(&[&meshes, &dispatch_list(0, Some(second), [1; 3])]);
+    assert_eq!(counted(&executed), [1; 3], "{executed:?}");
+    assert_eq!(
+        [executed.dispatches_made, executed.dispatches_loaded],
+        [1; 2]
+    );
+    assert_eq!(executed.stops_reached, 0, "{executed:?}");
+    assert_eq!(
+        gpu.queue().timeline().sent(),
+        sent + 4,
+        "two host lists, and the copies of two loads"
+    );
+    let target = title.heaps().host_target(RESOURCE).expect("a host target");
+    drawn_whole(&Readback::of(&gpu, &target));
+    let texels = dwords_at(second + TEXELS_AT as u64, TEXEL_LANES * CHANNELS * 4);
+    let red = solid[2].2.map(f32::to_bits);
+    assert!(texels.chunks_exact(CHANNELS).all(|texel| texel == red));
 }
 
 /// `D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT`, which the title closes an

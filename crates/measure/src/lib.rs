@@ -141,6 +141,27 @@ pub enum Hatch {
     ReadbackDropped,
     /// A placeholder or neutral texture drawn instead of the real one.
     PlaceholderTexture,
+    /// A texture the host loaded from title memory, where the title reads
+    /// its files' bytes (docs/shader-draw-form.md §12.4 step 89). Two things
+    /// are assumed: that its bytes lie in the order the GPU vendor's public
+    /// address library gives for the description's layout, which no run has
+    /// checked yet, and that they do not change between two views the title
+    /// makes of them, as nothing watches them. Counted once for each made
+    /// draw or dispatch that reads one. Removed when a run has checked the
+    /// order and the pool's write watch answers for the bytes.
+    TextureLoadAssumed,
+    /// An `image_sample` whose level of detail and anisotropic taps are not
+    /// shown to be the console's own (docs/shader-draw-form.md §11.10): the
+    /// level and the ratio come from D3D's reference rules, the taps' places
+    /// from Khronos' anisotropic extension, and its S#'s `PERF_MIP` and
+    /// `MIP_POINT_PRECLAMP` are not looked at. Counted once for each made
+    /// draw whose pixel program is given an image an `image_sample` reads,
+    /// whether or not its S# and T# leave anything to choose. One of a
+    /// dispatch, a vertex program or a mesh wave has no footprint: it stops
+    /// where there is a level or a tap to choose, and assumes nothing where
+    /// there is none, so it is not counted. Removed when the console's rules
+    /// are established.
+    SampleFootprintAssumed,
     /// An unimplemented console function that returned a value under
     /// `ANACONDA_STUBS=log` (its declared failure, else 0) so the run could
     /// go on. Deleted in step 11, when the stub report is empty.
@@ -764,7 +785,7 @@ impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 99] = [
+    pub const ALL: [Hatch; 101] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -776,6 +797,8 @@ impl Hatch {
         Hatch::CopySkipped,
         Hatch::ReadbackDropped,
         Hatch::PlaceholderTexture,
+        Hatch::TextureLoadAssumed,
+        Hatch::SampleFootprintAssumed,
         Hatch::StubReturned,
         Hatch::FrameDropped,
         Hatch::PresentFallback,

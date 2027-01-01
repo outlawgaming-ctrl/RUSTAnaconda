@@ -17,8 +17,8 @@
 //! creation, which takes a 16-byte description. A command list serves
 //! `Close` (slot 9), its reset (slot 139) and, while lists are recorded,
 //! the state methods of the `list` module; the queue then serves its
-//! execute (slot 35, the `queue` module) and the device its buffer view at
-//! an address (slot 70, the `view` module). Run 26's showed slots 78 and 79
+//! execute (slot 35, the `queue` module) and the device its buffer or
+//! texture view at an address (slot 70, the `view` module). Run 26's showed slots 78 and 79
 //! set the frame interval and schedule frame events; both are taken. Run
 //! 27's showed slot 15 is
 //! `GetDescriptorHandleIncrementSize`, as on the PC. Run 30's showed slot
@@ -55,7 +55,9 @@ use anaconda_memory::sections::{run_sections, Access};
 use anaconda_native::{with_run, HostTable, RunContext};
 use anaconda_pipeline::root_signature::RootLayout;
 use anaconda_texture::format::texel;
-use anaconda_texture::{Description, Layout, Rows, Tiles, DESCRIPTION_BYTES};
+use anaconda_texture::{
+    Description, Layout, Rows, Tiles, DESCRIPTION_BYTES, ROWS_MODE, TILES_64K_MODE,
+};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -166,9 +168,6 @@ const LAYOUT_MIPS: usize = 0x38;
 const LAYOUT_MIP_BYTES: usize = 0x70;
 const LAYOUT_MIP_COUNT: usize = 15;
 const LAYOUT_BYTES: usize = LAYOUT_PLANES + 4 * LAYOUT_PLANE_BYTES;
-/// The console's mode with 64 KiB tiles (run 47: layout 0x10a on every
-/// texture the title asks about tiles).
-const TILES_64K_MODE: u8 = 10;
 /// `GetResourceAllocationInfo(visible mask, count, descs)`, buffer first
 /// (run 34's call site).
 const GET_RESOURCE_ALLOCATION_INFO: usize = 25;
@@ -205,10 +204,10 @@ const GET_TIMESTAMP_FREQUENCY: usize = 18;
 /// The console queue's execute, `(u32 count, *const *list, u64 frame
 /// token, u32 flags)` (run 78; the `queue` module).
 const EXECUTE_COMMAND_LISTS: usize = 35;
-/// The console device's buffer view at an address, `(*const resource
+/// The console device's buffer or texture view at an address, `(*const resource
 /// description, *const view description, *mut descriptor)` (run 78; the
 /// `view` module).
-const CREATE_BUFFER_VIEW: usize = 70;
+const CREATE_VIEW_AT_ADDRESS: usize = 70;
 /// The console device's `CreateShaderResourceView(resource, *const
 /// D3D12_SHADER_RESOURCE_VIEW_DESC, CPU handle)`, at the PC's slot (run
 /// 132; the `view` module).
@@ -462,10 +461,15 @@ fn not_served(
         eprintln!("[graphics] {line} not served, callers {}", callers());
         if kind == DEVICE_KIND {
             // Asked again only here: a logged call, never a served one.
-            let refused = (n == CREATE_BUFFER_VIEW).then(|| {
+            let refused = (n == CREATE_VIEW_AT_ADDRESS).then(|| {
                 let replays = with_run(view::replays) == Some(true);
                 let refuse_unchecked = view::early_views_refused();
-                view::buffer_view_refusal(replays, refuse_unchecked, this as *const Object, args)
+                view::view_at_address_refusal(
+                    replays,
+                    refuse_unchecked,
+                    this as *const Object,
+                    args,
+                )
             });
             let line = view::unserved_view_line(
                 n,
@@ -1944,7 +1948,7 @@ struct TextureComputer {
 // shortcut: the computer answers texel offsets and plane 0's layout
 // (`texel_offset`, `resource_layout`) and copies
 // every mode but the 64 KiB tiled one into the rows layout, the layout this
-// program sizes every resource in (`footprint`); a tiled texture gets no data,
+// program sizes every other resource in (`footprint`); a tiled texture gets no data,
 // counted. Modes 2, 5 and 9 take the console's swizzle when `anaconda-texture`
 // holds its bit patterns and `footprint` its sizes (step 6).
 extern "win64" fn xg_create_texture_computer(
@@ -2249,11 +2253,7 @@ struct SubresourceTiling {
 const SUBRESOURCE_TILING_BYTES: usize = std::mem::size_of::<SubresourceTiling>();
 const _: () = assert!(std::mem::size_of::<PackedMipInfo>() == 12 && SUBRESOURCE_TILING_BYTES == 12);
 
-/// The console mode whose order is rows: what `XGSuggestSwizzleMode`
-/// answers.
-const ROWS_MODE: u8 = 0;
-
-/// `XGSuggestSwizzleMode(..)`: the linear mode (0), written to its out
+/// `XGSuggestSwizzleMode(..)`: the linear mode ([`ROWS_MODE`]), written to its out
 /// value (run 37: the third argument), counted.
 extern "win64" fn xg_suggest_swizzle_mode(_a: usize, _b: usize, out: *mut u32) -> u32 {
     with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
@@ -2505,7 +2505,7 @@ const fn device_vtable() -> Vtable {
     v.0[GET_DESCRIPTOR_HANDLE_INCREMENT_SIZE] = get_descriptor_handle_increment_size as *const ();
     v.0[SCHEDULE_FRAME_EVENT] = schedule_frame_event as *const ();
     v.0[DEVICE_80] = device_80 as *const ();
-    v.0[CREATE_BUFFER_VIEW] = view::create_buffer_view as *const ();
+    v.0[CREATE_VIEW_AT_ADDRESS] = view::create_view_at_address as *const ();
     v.0[CREATE_SHADER_RESOURCE_VIEW] = view::create_shader_resource_view as *const ();
     v.0[CREATE_UNORDERED_ACCESS_VIEW] = view::create_unordered_access_view as *const ();
     v.0[CREATE_RENDER_TARGET_VIEW] = view::create_render_target_view as *const ();

@@ -490,7 +490,7 @@ fn every_image_access_lowers_and_its_worlds_end_and_stop() {
 /// registers and in the images what the wave of 64 leaves.
 #[test]
 fn two_waves_of_32_lanes_access_images_as_one_of_64_does() {
-    use corpus::image::{several_worlds, waves_of, worlds, ACCESSES, SEVERAL};
+    use corpus::image::{level_worlds, several_worlds, waves_of, worlds, ACCESSES, SEVERAL};
     let several = several_worlds().into_iter();
     let mut runs: Vec<_> = several
         .map(|(name, world)| (SEVERAL.to_vec(), name.to_string(), world))
@@ -501,6 +501,11 @@ fn two_waves_of_32_lanes_access_images_as_one_of_64_does() {
             let worlds = worlds(*words).into_iter();
             runs.extend(worlds.map(|(name, world)| (access.program(), at(name), world)));
         }
+        let worlds = level_worlds(access).into_iter();
+        runs.extend(worlds.map(|(sampler, name, world)| {
+            let at = format!("{}, {sampler}, several levels, {name}", access.name);
+            (access.program(), at, world)
+        }));
     }
     let mut ended = 0;
     for (program, at, mut whole) in runs {

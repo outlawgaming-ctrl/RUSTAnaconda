@@ -61,11 +61,11 @@ pub const HELPER_FIRST: Refusal = Refusal::Unestablished(
 pub const HELPER_STORE: Refusal =
     Refusal::Unestablished("a memory write by lanes while a lane the wave does not hold is active");
 
-/// What it gives an image sample whose T# or S# leave its result to the
-/// level of detail (more than one level, a magnification filter not the
-/// minification one), or whose S# allows anisotropy where a quad's
-/// footprint is not isotropic or its lanes are not all held: the level
-/// or the taps would come from the quad's other lanes
+/// What it gives an image sample whose T# has several levels or whose S#
+/// allows anisotropy where the footprint cannot be known (the quad's lanes
+/// not all held, the coordinates not straight from an interpolation) or is
+/// not finite, and one whose magnification filter is not its minification
+/// one: the level or the taps would come from the quad's other lanes
 /// (docs/shader-draw-form.md §1 rule 2).
 pub const LOD_FROM_QUAD: Refusal =
     Refusal::Unestablished("an image sample's level of detail from the quad's other lanes");

@@ -7,22 +7,26 @@
 //! GPU takes rows. This crate is the one place that converts between the
 //! two: [`Description`] reads what the title asked for, [`format`] sizes its
 //! elements, [`Layout`] names the order it asked for, [`Tiling`] copies
-//! tiled elements out as rows, and [`Rows`] says where each subresource
-//! lies in those rows.
+//! tiled elements out as rows, [`Rows`] says where each subresource lies in
+//! those rows, and [`Tiles`] which 64 KiB tiles each level of a tiled
+//! texture takes. [`Order`] puts them together: where one level of a
+//! description lies in the console's memory, and its copy out as rows.
 //!
-//! The bit patterns of the console's own modes are not here yet: until they
-//! are checked against a real texture, [`Tiling`] takes its [`Equation`]
-//! from the caller.
+//! Of the console's own modes [`Order`] knows mode 10 (64 KiB blocks), for
+//! elements of 1, 2, 8 and 16 bytes, and mode 0 (rows) where its padding
+//! makes no difference. It refuses the rest by name.
 
 mod description;
 pub mod format;
 mod layout;
+mod order;
 mod rows;
 mod tiles;
 mod tiling;
 
 pub use description::{Description, DESCRIPTION_BYTES};
-pub use layout::{Layout, UnknownLayout};
+pub use layout::{Layout, UnknownLayout, ROWS_MODE, TILES_64K_MODE};
+pub use order::{Order, OrderRefusal};
 pub use rows::{CopyError, Rows, Subresource};
 pub use tiles::{PackedMips, SubresourceTiles, TileShape, Tiles, PACKED_TILE};
 pub use tiling::{AddressBit, Equation, Tiling, TilingError};
