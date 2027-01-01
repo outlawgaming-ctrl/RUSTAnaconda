@@ -647,6 +647,10 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   not say whether the float mode makes a denormal a zero before its class is
   read, nor how `V_CVT_PK_U8_F32` rounds or what a value outside 0 to 255
   gives.
+- Use, for an export to `null` (docs/shader-draw-form.md §12.4 step 106):
+  sections 11.1, 11.2.1 and 12.17 (it sends no data, only it may enable no
+  channel, EXEC at an export with VM is which pixels are valid, and the last
+  export has DONE).
 - The sentence under LLVM llvm-mc above ("no AMD manual text or table was
   read or copied") is about `crates/rdna`'s tables and still holds for
   them.

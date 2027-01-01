@@ -3,18 +3,20 @@
 //! `exp` sends up to four dwords per lane to a target: a colour (`mrt0`
 //! ..`mrt7`), a position (`pos0`..`pos3`), a parameter the pixel shaders
 //! interpolate (`param0`..`param31`) or a mesh shader's primitive (`prim`,
-//! one dword, read by [`mesh`](crate::mesh)). What the hardware makes of the
-//! dwords (two half floats each with `compr`, the valid mask with `vm`) is
-//! the consumer's to establish, so an export is recorded as the
-//! instruction gives it: its fields, the lanes active and each source's
-//! dword in each of those lanes.
+//! one dword, read by [`mesh`](crate::mesh)). One to `null` sends none: a
+//! pixel shader says by it only which pixels are valid ([`valid`]). What the
+//! hardware makes of the dwords (two half floats each with `compr`) is the
+//! consumer's to establish, so an export is recorded as the instruction
+//! gives it: its fields, the lanes active and each source's dword in each of
+//! those lanes.
 
 use crate::access::vgpr;
 use crate::{Refusal, Wave64, LANES};
 use anaconda_rdna::{
-    Export, Instruction, Modifiers, Value, EXP_MRT_LAST, EXP_PARAM_FIRST, EXP_PARAM_LAST,
+    Export, Instruction, Modifiers, Value, EXP_MRT_LAST, EXP_NULL, EXP_PARAM_FIRST, EXP_PARAM_LAST,
     EXP_POS_FIRST, EXP_PRIM,
 };
+use std::collections::BTreeMap;
 
 /// Sources of an export.
 pub const SOURCES: usize = 4;
@@ -39,7 +41,7 @@ pub const PRIMITIVE_FIELDS: Refusal =
 /// The kinds of export target; `done` ends the exports of one kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// `mrt0`..`mrt7`.
+    /// `mrt0`..`mrt7`, and `null`: the same type of export, of no data.
     Colour,
     /// `pos0`..`pos3`.
     Position,
@@ -51,10 +53,10 @@ pub enum Kind {
 
 impl Kind {
     /// The kind of export target `target`; `None` for the targets not
-    /// modelled (`mrtz`, `null`, `pos4` and those with no name).
+    /// modelled (`mrtz`, `pos4` and those with no name).
     pub fn of(target: u8) -> Option<Kind> {
         match target {
-            0..=EXP_MRT_LAST => Some(Kind::Colour),
+            0..=EXP_MRT_LAST | EXP_NULL => Some(Kind::Colour),
             t if (EXP_POS_FIRST..EXP_POS_FIRST + POSITIONS).contains(&t) => Some(Kind::Position),
             EXP_PARAM_FIRST..=EXP_PARAM_LAST => Some(Kind::Parameter),
             EXP_PRIM => Some(Kind::Primitive),
@@ -85,6 +87,9 @@ impl Plan {
         let kind = Kind::of(how.target).ok_or(Refusal::Operand)?;
         if kind == Kind::Primitive && (how.compr || how.vm || how.enable != PRIMITIVE_ENABLE) {
             return Err(PRIMITIVE_FIELDS);
+        }
+        if how.target == EXP_NULL && (how.compr || how.enable != 0) {
+            return Err(FIELDS);
         }
         if inst.operands.len() != SOURCES {
             return Err(Refusal::Operand);
@@ -221,7 +226,8 @@ const COMPRESSED_DWORDS: [usize; 2] = [0, 2];
 pub const FORMAT: Refusal = Refusal::Unestablished("a colour export format not seen in a shader");
 /// What it gives an export whose fields its format or kind does not take:
 /// `compr` where the format is not compressed or the reverse, a channel
-/// outside the format, no channel at all, or a position missing one.
+/// outside the format, no channel at all, or a position missing one. Also
+/// what the interpreter gives one to `null` that sends any data.
 pub const FIELDS: Refusal =
     Refusal::Unestablished("export fields its format or target kind does not take");
 /// What it gives a primitive export: its meaning is the mesh group's,
@@ -233,6 +239,29 @@ pub const PRIMITIVE: Refusal =
 pub const INACTIVE: Refusal =
     Refusal::Unestablished("a lane not active at an export that does not discard it");
 
+/// What [`valid`] gives a lane the exports with `vm` say different things of,
+/// where none of those is known to be the last.
+pub const VALID_MASKS: Refusal =
+    Refusal::Unestablished("exports with vm that differ, and none of them the done one");
+
+/// Whether the pixel of lane `lane` is valid, by `exports`: whether it was
+/// active at the last of them with `vm`, which replaces the ones before
+/// (the vendor guide's §11.2.1); `None` if none has it. Their order is not
+/// kept, but the one with `done` is the last of all. Where none with `vm` has
+/// it and they differ, it is refused.
+pub fn valid(exports: &BTreeMap<u8, Exported>, lane: usize) -> Result<Option<bool>, Refusal> {
+    let active = |export: &Exported| export.lanes >> lane & 1 == 1;
+    let sent = || exports.values().filter(|export| export.how.vm);
+    if let Some(last) = sent().find(|export| export.how.done) {
+        return Ok(Some(active(last)));
+    }
+    let said: Vec<bool> = sent().map(active).collect();
+    match said.windows(2).all(|pair| pair[0] == pair[1]) {
+        true => Ok(said.first().copied()),
+        false => Err(VALID_MASKS),
+    }
+}
+
 /// What one lane hands on through one export.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Output {
@@ -241,9 +270,10 @@ pub enum Output {
     /// A parameter's dwords, by channel; `None` where it is not enabled.
     Parameter([Option<u32>; SOURCES]),
     /// A colour as single floats, red to alpha; `None` where the export
-    /// gives no value.
+    /// gives no value: every channel of one to `null`.
     Colour([Option<u32>; SOURCES]),
-    /// The pixel is discarded: not active at a colour export with `vm`.
+    /// None, as the lane was not active at a colour export with `vm`:
+    /// whether the pixel is discarded is [`valid`]'s to say.
     Discard,
 }
 
@@ -268,6 +298,7 @@ pub fn meaning(exported: &Exported, lane: usize, format: ColourFormat) -> Result
         Kind::Parameter => Ok(Output::Parameter(std::array::from_fn(|source| {
             enabled(source).then(|| value(source))
         }))),
+        Kind::Colour if how.target == EXP_NULL => Ok(Output::Colour([None; SOURCES])),
         Kind::Colour => colour(exported, lane, format),
     }
 }

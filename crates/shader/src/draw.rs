@@ -26,7 +26,7 @@ use crate::rect::{GeometryStop, INFINITY, MAGNITUDE};
 use crate::state::{ExportFlags, ExportSlot, Slot, SLOTS};
 use crate::{float_constants, indented, Lowered, Stop, FLOAT};
 use anaconda_measure::{Hatch, HatchTally};
-use anaconda_rdna::{EXP_MRT_LAST, EXP_PARAM_FIRST, EXP_POS_FIRST};
+use anaconda_rdna::{EXP_MRT_LAST, EXP_NULL, EXP_PARAM_FIRST, EXP_POS_FIRST};
 use anaconda_wave::export::{ColourFormat, Kind, SOURCES};
 use anaconda_wave::input::Param;
 use anaconda_wave::memory::NOT_GIVEN;
@@ -1366,7 +1366,8 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
     /// `nointerpolation uint4` input `PARAMp`, `p` its parameter in
     /// `linkage`; each colour slot in `targets` is drawn to its target,
     /// read by its format, as `SV_Targett`. A pixel not active at a colour
-    /// export with `vm` is discarded. A program that reads a P10 or P20
+    /// export with `vm`, or at one to `null`, is discarded; one active at
+    /// that to `null` needs no target. A program that reads a P10 or P20
     /// ([`Lowered::setup`]) takes what its setup geometry entry hands on,
     /// and I and J from its barycentrics into the VGPRs `launch` names
     /// (docs/shader-draw-form.md §11.5).
@@ -1428,7 +1429,7 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
             let _ = writeln!(text, "{kind} target{0} : SV_Target{0};", t.target);
         }
         if targets.is_empty() {
-            // Not drawn: such a pixel is always discarded.
+            // Of no target: such a pixel gives its depth or is discarded.
             text += "float4 target0 : SV_Target0;\n";
         }
         text += "};\n\n";
@@ -1518,50 +1519,43 @@ uint4 covers = quad_dwords(covered);
         }
         text += "run_unless_limited();\n";
         text += if quad { "}\n" } else { "" };
-        text += "Pixel result;\nbool ok = ld(STATUS) == ENDED;\nbool kill = false;\n";
+        text += "Pixel result;\nbool ok = ld(STATUS) == ENDED;\n";
+        let colours = exports(self, Kind::Colour);
+        text += &validity(&colours);
         if targets.is_empty() {
-            text += "result.target0 = float4(0.0f, 0.0f, 0.0f, 0.0f);\nok = false;\n";
+            // Its depth, if an export says it is valid. A colour goes
+            // nowhere, so it is refused below.
+            text += "result.target0 = float4(0.0f, 0.0f, 0.0f, 0.0f);\nok = ok && (valid || not_valid);\n";
         }
         // Only colour exports have a meaning in a pixel.
         refuse_written(&mut text, &exports(self, Kind::Position));
         refuse_written(&mut text, &exports(self, Kind::Parameter));
         refuse_written(&mut text, &exports(self, Kind::Primitive));
         refuse_alloc(&mut text);
-        let colours = exports(self, Kind::Colour);
         for (slot, first) in &colours {
-            if !slots.contains(slot) {
+            if !slots.contains(slot) && *slot != EXP_NULL {
                 refuse_written(&mut text, &[(*slot, *first)]);
             }
         }
         for t in targets {
             // An integer target takes the export's dwords as bits.
             let cast = if t.integer { "asuint" } else { "" };
+            let _ = writeln!(
+                text,
+                "result.target{} = {cast}(float4(0.0f, 0.0f, 0.0f, 0.0f));",
+                t.target
+            );
+            // A pixel that is not valid needs no colour.
             let Some((_, first)) = colours.iter().find(|(slot, _)| *slot == t.slot) else {
                 // A target its pixels never export to.
-                let _ = writeln!(
-                    text,
-                    "result.target{} = {cast}(float4(0.0f, 0.0f, 0.0f, 0.0f));\nok = false;",
-                    t.target
-                );
+                text += "ok = ok && not_valid;\n";
                 continue;
             };
             let _ = write!(
                 text,
-                "result.target{target} = {cast}(float4(0.0f, 0.0f, 0.0f, 0.0f));
-if (!written({first}u))
+                "if (not_valid || !written({first}u) || !active({first}u))
 {{
-ok = false;
-}}
-else if (!active({first}u))
-{{
-if (valid_mask({first}u))
-{{
-kill = true;
-}}
-else
-{{
-ok = false;
-}}
+ok = ok && not_valid;
 }}
 else
 {{
@@ -1573,7 +1567,7 @@ result.target{target} = {cast}(colour({first}u, {format}u, ok));
             );
         }
         text +=
-            "if (!ok)\n{\ncount_stop();\n}\nif (kill || !ok)\n{\ndiscard;\n}\nreturn result;\n}\n";
+            "if (!ok)\n{\ncount_stop();\n}\nif (not_valid || !ok)\n{\ndiscard;\n}\nreturn result;\n}\n";
         Ok(indented(&(self.head.clone() + &text)))
     }
 
@@ -1583,6 +1577,42 @@ result.target{target} = {cast}(colour({first}u, {format}u, ok));
             lanes => Err(DrawError::NotOneLane(lanes)),
         }
     }
+}
+
+/// The statements that say whether the pixel is valid, by its exports to
+/// `colours`, each with its slot's first dword, as [`export::valid`] does:
+/// `valid`, `not_valid`, or neither where no export says so. Where they
+/// differ and the last is not known, `ok` is false.
+fn validity(colours: &[(u8, usize)]) -> String {
+    let mut text = "bool valid = false;\nbool not_valid = false;\n".to_string();
+    for (_, first) in colours {
+        let _ = write!(
+            text,
+            "if (valid_mask({first}u))
+{{
+valid = valid || active({first}u);
+not_valid = not_valid || !active({first}u);
+}}
+"
+        );
+    }
+    // Of one export there is none to differ from.
+    if colours.len() > 1 {
+        for (_, first) in colours {
+            let _ = write!(
+                text,
+                "if (valid_mask({first}u) && (ld({first}u) & {}u) != 0u)
+{{
+valid = active({first}u);
+not_valid = !valid;
+}}
+",
+                ExportFlags::DONE
+            );
+        }
+        text += "ok = ok && !(valid && not_valid);\n";
+    }
+    text
 }
 
 /// Sources of an export, as the entries' loops count them.
@@ -1745,6 +1775,38 @@ mod tests {
         let alloc = format!("if (ld({}u) != 0u)", crate::state::ALLOC_SENT);
         assert!(vertex.contains(&alloc), "{vertex}");
         assert!(pixel.contains(&alloc), "{pixel}");
+    }
+
+    #[test]
+    fn an_export_to_null_draws_with_no_target_and_hands_nothing_on_in_a_vertex() {
+        let text = |lowered: &Lowered, targets: &[ColourTarget]| {
+            let launch = PixelLaunch::default();
+            lowered
+                .pixel(&Linkage::default(), targets, &launch)
+                .unwrap()
+        };
+        let lowered = naming(&[Slot::Export(0), Slot::Export(EXP_NULL)]);
+        let [mrt0, null] =
+            [0, EXP_NULL].map(|slot| lowered.layout.first(Slot::Export(slot)).unwrap());
+        let refused = |first| format!("if (written({first}u))\n    {{\n        ok = false;");
+        // With no target, a pixel that reached one is drawn; a colour goes
+        // nowhere, so it is refused.
+        let depth = text(&lowered, &[]);
+        assert!(depth.contains("ok = ok && (valid || not_valid);"));
+        assert!(depth.contains(&refused(mrt0)) && !depth.contains(&refused(null)));
+        // With one, a pixel it did not discard needs its colour.
+        let colour = text(&lowered, &[target(0, 0), target(1, 1)]);
+        assert_eq!(
+            colour.matches("ok = ok && not_valid;").count(),
+            2,
+            "{colour}"
+        );
+        assert!(!colour.contains(&refused(null)));
+        // The last export, the done one, says which pixels are valid.
+        let last = |first| format!("if (valid_mask({first}u) && (ld({first}u) & 64u) != 0u)");
+        assert!(colour.contains(&last(mrt0)) && colour.contains(&last(null)));
+        let vertex = lowered.vertex(&Launch::default()).unwrap();
+        assert!(vertex.contains(&refused(null)), "{vertex}");
     }
 
     #[test]

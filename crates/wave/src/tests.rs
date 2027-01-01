@@ -2039,9 +2039,8 @@ fn a_target_exported_twice_or_after_its_kinds_done_is_refused() {
 
 #[test]
 fn exports_to_targets_not_modelled_are_refused_whatever_the_wave_holds() {
-    let lines: [Line; 4] = [
+    let lines: [Line; 3] = [
         ("exp mrtz v0, off, off, off", &[0xf8000081, 0x00000000]),
-        ("exp null off, off, off, off", &[0xf8000090, 0x00000000]),
         ("exp pos4 v0, off, off, off", &[0xf8000101, 0x00000000]),
         (
             "exp invalid_target_10 v0, off, off, off",
@@ -2063,6 +2062,100 @@ fn exports_to_targets_not_modelled_are_refused_whatever_the_wave_holds() {
     let mut wave = numbered_wave(ALL_LANES);
     run(&mut wave, &[last, ENDPGM]).unwrap();
     assert_eq!(wave.exports[&63].values[0][5], 305);
+}
+
+/// What a program that draws depth alone ends with.
+const EXPORT_NULL: Line = (
+    "exp null off, off, off, off done vm",
+    &[0xf8001890, 0x00000000],
+);
+
+#[test]
+fn an_export_to_null_gives_no_colour_and_says_which_lanes_are_valid() {
+    use crate::export::{meaning, ColourFormat, Output, INACTIVE};
+    let given = |wave: &Wave64, lane| meaning(&wave.exports[&9], lane, ColourFormat::Abgr32);
+    let not_valid: Line = ("exp null off, off, off, off", &[0xf8000090, 0x00000000]);
+    for (line, inactive) in [
+        (EXPORT_NULL, Ok(Output::Discard)),
+        (not_valid, Err(INACTIVE)),
+    ] {
+        let mut wave = numbered_wave(0b10);
+        run(&mut wave, &[line, ENDPGM]).unwrap();
+        assert_eq!(wave.exports[&9].values, [[0; LANES]; SOURCES]);
+        assert_eq!(given(&wave, 1), Ok(Output::Colour([None; SOURCES])));
+        assert_eq!(given(&wave, 0), inactive, "{}", line.0);
+    }
+    // It is of the colours' type: done ends both.
+    for lines in [[EXPORT_NULL, EXPORT_MRT1], [EXPORT_MRT0, EXPORT_NULL]] {
+        let mut wave = numbered_wave(ALL_LANES);
+        let stopped = run(&mut wave, &[lines[0], lines[1], ENDPGM]);
+        assert_eq!(refusal(stopped), REPEATED);
+    }
+}
+
+#[test]
+fn a_pixel_is_valid_by_the_last_export_with_vm() {
+    use crate::export::{valid, VALID_MASKS};
+    // Lane 0 is active at the first export of each and not at the second,
+    // lane 1 at the second alone.
+    let run_of = |first: Line, second: Line| {
+        let narrow: Line = ("s_mov_b64 exec, 2", &[0xbefe0482]);
+        let mut wave = numbered_wave(1);
+        run(&mut wave, &[first, narrow, second, ENDPGM]).unwrap();
+        [0, 1, 2].map(|lane| valid(&wave.exports, lane))
+    };
+    let colour: Line = ("exp mrt0 v1, v2, v3, v4", &[0xf800000f, 0x04030201]);
+    let colour_vm: Line = ("exp mrt0 v1, v2, v3, v4 vm", &[0xf800100f, 0x04030201]);
+    let second_last: Line = ("exp mrt1 v1, v2, v3, v4 done vm", &[0xf800181f, 0x04030201]);
+    let null: Line = ("exp null off, off, off, off done", &[0xf8000890, 0]);
+    let null_vm: Line = ("exp null off, off, off, off vm", &[0xf8001090, 0]);
+    let yes = Ok(Some(true));
+    let no = Ok(Some(false));
+    for (first, second, lanes) in [
+        (colour_vm, EXPORT_NULL, [no, yes, no]),
+        // As the slots are numbered, the last is not the highest.
+        (null_vm, second_last, [no, yes, no]),
+        (colour, EXPORT_NULL, [no, yes, no]),
+        // The last does not say, and only one before it does.
+        (colour_vm, null, [yes, no, no]),
+        (colour, null, [Ok(None); 3]),
+        // Two say it, and neither is known to be the last.
+        (colour_vm, null_vm, [Err(VALID_MASKS), Err(VALID_MASKS), no]),
+    ] {
+        assert_eq!(
+            run_of(first, second),
+            lanes,
+            "{} then {}",
+            first.0,
+            second.0
+        );
+    }
+}
+
+#[test]
+fn an_export_to_null_that_sends_data_is_refused_whatever_the_wave_holds() {
+    let lines: [Line; 2] = [
+        (
+            "exp null v0, off, off, off done vm",
+            &[0xf8001891, 0x00000000],
+        ),
+        (
+            "exp null off, off, off, off done compr vm",
+            &[0xf8001c90, 0x00000000],
+        ),
+    ];
+    for line in lines {
+        let mut wave = numbered_wave(ALL_LANES);
+        let stopped = run(&mut wave, &[line, ENDPGM]);
+        assert_eq!(refusal(stopped), crate::export::FIELDS, "{}", line.0);
+        assert!(wave.exports.is_empty(), "{}", line.0);
+        assert_eq!(
+            Wave64::refusal(&decoded(line)),
+            Some(crate::export::FIELDS),
+            "{}",
+            line.0
+        );
+    }
 }
 
 const EXPORT_PRIM: Line = ("exp prim v1, off, off, off done", &[0xf8000941, 0x00000001]);

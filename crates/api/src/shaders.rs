@@ -48,7 +48,7 @@ use anaconda_pipeline::launch::{
 };
 use anaconda_pipeline::{
     carried, depth_unnamed, dual_source, host_topology, input_layout_bytes, parse,
-    rectangle_cull_ignored, Blob, Carried, InputElement, Rasterizer, Stage, Subobject,
+    rectangle_cull_ignored, Blend, Blob, Carried, InputElement, Rasterizer, Stage, Subobject,
     APPEND_ALIGNED, INPUT_ELEMENT_BYTES, MAX_RENDER_TARGETS, MOST_SEMANTIC_BYTES,
     TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE,
 };
@@ -1381,8 +1381,11 @@ fn make_described(
     }
     let fetch = fetch_facts(entries.0.fetch.as_ref());
     let unwritten = unwritten(entries, &state);
-    if entries.1.is_some() && dual_source(&carried.blend) && unwritten.contains(&1) {
-        return Err("state not carried: dual-source blend with no second colour".into());
+    if let (true, Some(why)) = (
+        entries.1.is_some(),
+        colour_missing(&carried.blend, state.targets.len(), &unwritten),
+    ) {
+        return Err(format!("state not carried: {why}"));
     }
     let carried = unwritten_masked(carried, &unwritten);
     let geometry = geometry(entries, &state).map_err(|e| format!("geometry not made: {e}"))?;
@@ -1475,6 +1478,17 @@ fn unwritten(entries: &Entries, state: &State) -> Vec<u8> {
         // At most eight targets, so each index fits a byte.
         None => (0..state.targets.len()).map(|t| t as u8).collect(),
     }
+}
+
+/// Why `blend` cannot be made with a pixel entry of `targets` render targets
+/// that leaves `unwritten`: it reads a colour the entry does not give.
+fn colour_missing(blend: &Blend, targets: usize, unwritten: &[u8]) -> Option<&'static str> {
+    if dual_source(blend) && unwritten.contains(&1) {
+        return Some("dual-source blend with no second colour");
+    }
+    // The entry gives zeros there, so no sample would be covered.
+    let no_first = targets == 0 || unwritten.contains(&0);
+    (blend.alpha_to_coverage && no_first).then_some("alpha to coverage with no first colour")
 }
 
 /// `carried` with no write to the render targets the pixel entry leaves
@@ -2105,6 +2119,37 @@ pub(crate) mod tests {
         assert!(masked.blend.independent);
         let masks: Vec<u8> = masked.blend.targets.iter().map(|t| t.write_mask).collect();
         assert_eq!(masks, [0xf, 0, 0xf, 0xf, 0xf, 0xf, 0xf, 0xf]);
+    }
+
+    /// A blend that reads a colour the pixel entry does not give is refused
+    /// by name, and one that reads none of it is not.
+    #[test]
+    fn a_blend_that_needs_a_missing_colour_is_refused() {
+        let plain = anaconda_pipeline::OPAQUE.blend;
+        let covered = Blend {
+            alpha_to_coverage: true,
+            ..plain
+        };
+        let first = Some("alpha to coverage with no first colour");
+        for (blend, targets, unwritten, want) in [
+            (&covered, 1, &[][..], None),
+            (&covered, 2, &[1], None),
+            (&covered, 2, &[0], first),
+            (&covered, 0, &[], first),
+            (&plain, 2, &[0, 1], None),
+            (&plain, 0, &[], None),
+        ] {
+            let got = colour_missing(blend, targets, unwritten);
+            assert_eq!(got, want, "{targets} targets, {unwritten:?} unwritten");
+        }
+        let mut dual = plain;
+        dual.targets[0].blend = true;
+        // D3D12_BLEND_SRC1_COLOR.
+        dual.targets[0].source = 16;
+        assert!(dual_source(&dual));
+        assert_eq!(colour_missing(&dual, 2, &[0]), None);
+        let second = Some("dual-source blend with no second colour");
+        assert_eq!(colour_missing(&dual, 2, &[1]), second);
     }
 
     /// An unaligned range of the most pages, as a served view of 64 KiB

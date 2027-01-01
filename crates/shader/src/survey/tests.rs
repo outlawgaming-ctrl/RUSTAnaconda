@@ -416,6 +416,11 @@ fn the_rarer_forms_of_loads_images_and_exports_are_named() {
         kinds(&EXPORT_PARAMETER, |found| found.exports),
         ["param en:0xf: lowered"]
     );
+    // `exp null off, off, off, off done vm`.
+    assert_eq!(
+        kinds(&[0xf800_1890, 0], |found| found.exports),
+        ["null en:0x0 done vm: lowered"]
+    );
     // An export the interpreter runs and lowering has no form for.
     let not_lowered = Stop::NotLowered {
         offset: 0,

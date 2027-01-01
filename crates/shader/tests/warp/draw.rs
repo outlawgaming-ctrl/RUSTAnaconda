@@ -37,7 +37,7 @@ use anaconda_shader::{
     ColourTarget, DrawStop, GeometryStop, LaneLaunch, Launch, Linkage, Lowered, PixelLaunch,
     Region, Stop, COMPUTE_REGIONS, GEOMETRY_PROFILE, PIXEL_PROFILE, VERTEX_PROFILE,
 };
-use anaconda_wave::export::{meaning, ColourFormat, Output};
+use anaconda_wave::export::{meaning, valid, ColourFormat, Output};
 use anaconda_wave::float;
 use anaconda_wave::image::{
     Image, MIP_FILTER_LINEAR, MIP_FILTER_POINT, SAMPLER_FORM, SNAP_LIMIT, SUBTEXEL_BITS,
@@ -56,8 +56,8 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT,
-    DXGI_FORMAT_R32_UINT, DXGI_FORMAT_UNKNOWN,
+    DXGI_FORMAT, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT,
+    DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32_UINT,
 };
 use windows::Win32::System::Memory::{
     VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
@@ -558,6 +558,182 @@ fn points_and_a_triangle_draw_as_interpreted(wide: bool) {
             || (back == untouched && front == drawn.pixels),
         "one cull mode removes the triangle, the other keeps it"
     );
+}
+
+/// `v_interp_mov_f32_e32 v0, p0, attr0.x`, then `v_cmp_lt_f32_e32 vcc, 0,
+/// v0`: VCC is the lane to the right of the target's middle.
+const RIGHT_OF_MIDDLE: [u32; 2] = [0xc802_0002, 0x7c02_0080];
+/// `exp mrt0 v0, v0, v0, v0 done vm`.
+const ITS_COLOUR: [u32; 2] = [0xf800_180f, 0];
+/// The same not `done`, and to `mrt1`.
+const ITS_COLOUR_FIRST: [u32; 2] = [0xf800_100f, 0];
+const ITS_SECOND_COLOUR: [u32; 2] = [0xf800_181f, 0];
+/// The first with `compr`, which its target's format does not take.
+const ITS_COLOUR_PACKED: [u32; 2] = [0xf800_140f, 0];
+/// `exp null off, off, off, off done vm`, with no `vm`, and with no `done`.
+const TO_NULL: [u32; 2] = [0xf800_1890, 0];
+const TO_NULL_NOT_VALID: [u32; 2] = [0xf800_0890, 0];
+const TO_NULL_FIRST: [u32; 2] = [0xf800_1090, 0];
+/// `s_endpgm`.
+const ENDPGM: u32 = 0xbf81_0000;
+
+/// What a pixel leaves.
+#[derive(Clone, Debug)]
+enum Left {
+    /// Its depth and a colour for each target.
+    Drawn(Vec<[u32; CHANNELS]>),
+    Discarded,
+    /// Nothing, and a stop counted.
+    Stopped,
+}
+
+/// What the interpreter's pixel of `program` leaves, given `parameter` as
+/// attribute 0 and a target for each of the first `targets` colours.
+fn left(program: &[u32], memory: &Memory, parameter: [u32; 4], targets: usize) -> Left {
+    let mut wave = launched(memory);
+    wave.set_attribute(0, 0, 0, parameter[0]);
+    wave.run(program, u64::from(STEP_LIMIT)).unwrap();
+    match valid(&wave.exports, 0) {
+        Ok(Some(false)) => return Left::Discarded,
+        // With no target, its depth is all there is to say of it.
+        Ok(None) if targets == 0 => return Left::Stopped,
+        Err(_) => return Left::Stopped,
+        Ok(_) => {}
+    }
+    let colour = |slot: usize| {
+        let export = wave.exports.get(&(slot as u8))?;
+        match meaning(export, 0, ColourFormat::Abgr32) {
+            Ok(Output::Colour(colour)) => Some(colour.map(|channel| channel.unwrap_or(0))),
+            _ => None,
+        }
+    };
+    let colours: Option<Vec<_>> = (0..targets).map(colour).collect();
+    colours.map_or(Left::Stopped, Left::Drawn)
+}
+
+/// What this proves (§12.4 step 106): a pixel that exports to `null` gives
+/// its depth, or is discarded where the lane is not active, with no colour
+/// target and with one; the last export with `vm` says which, whatever one
+/// before it said; and one whose target it leaves without a colour, or that
+/// no export says is valid, draws nothing and is counted.
+#[test]
+fn a_pixel_that_exports_to_null_draws_its_depth_or_is_discarded() {
+    const FAR: f32 = 1.0;
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let (memory, points, _) = scene();
+    let vs = lower_lane(VERTEX_SHAPE, STEP_LIMIT);
+    let bound = uploaded(gpu.device(), &memory_image(&memory));
+    let mut state = OPAQUE;
+    state.depth_stencil.depth = true;
+    state.depth_stencil.depth_write_mask = D3D12_DEPTH_WRITE_MASK_ALL.0 as u32;
+    // `s_and_b64 exec, exec, vcc`; `s_mov_b64 exec, 0` and `, 1`;
+    // `s_cbranch_vccz`.
+    let to_the_right = &[0x87fe_6a7e][..];
+    let (no_lane, the_lane) = (&[0xbefe_0480][..], &[0xbefe_0481][..]);
+    let unless_right = |skipped: u32| vec![0xbf86_0000 | skipped];
+    let colour = [&ITS_COLOUR[..], &[ENDPGM]].concat();
+    let colours = [&ITS_COLOUR_FIRST[..], &ITS_SECOND_COLOUR, &[ENDPGM]].concat();
+    let drawn = || Left::Drawn(Vec::new());
+    // What is left to the left of the target's middle, and to the right.
+    let cases: [(&str, Vec<u32>, [Left; 2]); 11] = [
+        (
+            "the depth of the lanes still active",
+            [to_the_right, &TO_NULL].concat(),
+            [Left::Discarded, drawn()],
+        ),
+        (
+            "a depth no export says is valid",
+            [to_the_right, &TO_NULL_NOT_VALID].concat(),
+            [Left::Stopped, Left::Stopped],
+        ),
+        (
+            "no export on one path",
+            [&unless_right(2)[..], &TO_NULL].concat(),
+            [Left::Stopped, drawn()],
+        ),
+        (
+            "a colour, or the pixel discarded",
+            [&unless_right(3)[..], &colour, no_lane, &TO_NULL].concat(),
+            [Left::Discarded, drawn()],
+        ),
+        (
+            "a colour, or none for its target",
+            [&unless_right(3)[..], &colour, &TO_NULL].concat(),
+            [Left::Stopped, drawn()],
+        ),
+        (
+            "valid by the last export, not by the first",
+            [to_the_right, &TO_NULL_FIRST, the_lane, &ITS_COLOUR].concat(),
+            [drawn(), drawn()],
+        ),
+        (
+            "valid by the last export, with no colour from the first",
+            [to_the_right, &ITS_COLOUR_FIRST, the_lane, &TO_NULL].concat(),
+            [Left::Stopped, drawn()],
+        ),
+        (
+            "a colour its target does not take, looked at where valid",
+            [&ITS_COLOUR_PACKED, to_the_right, &TO_NULL].concat(),
+            [Left::Discarded, Left::Stopped],
+        ),
+        (
+            "two exports that differ, and none the last",
+            [to_the_right, &TO_NULL_FIRST, the_lane, &ITS_COLOUR_FIRST].concat(),
+            [Left::Stopped, drawn()],
+        ),
+        (
+            "not valid, by the first of two colours alone",
+            [&unless_right(5)[..], &colours, no_lane, &ITS_COLOUR].concat(),
+            [Left::Discarded, drawn()],
+        ),
+        (
+            "not valid, by the second alone",
+            [&unless_right(5)[..], &colours, no_lane, &ITS_SECOND_COLOUR].concat(),
+            [Left::Discarded, drawn()],
+        ),
+    ];
+    for (name, body, sides) in cases {
+        let program = [&RIGHT_OF_MIDDLE[..], &body, &[ENDPGM]].concat();
+        let ps = lower_lane(&program, STEP_LIMIT);
+        let how = (PixelLaunch::default(), ColourFormat::Abgr32);
+        let draw = Draw::with(&gpu, &vs, &ps, &memory, bound.clone(), how);
+        let targets = draw.targets.len();
+        let result = draw.run(&gpu, D3D_PRIMITIVE_TOPOLOGY_POINTLIST, &points, &state);
+
+        let clear = vec![[CLEAR.to_bits(); CHANNELS]; (SIZE * SIZE) as usize];
+        let mut pixels = vec![clear; targets];
+        let mut depths = vec![[FAR.to_bits()]; (SIZE * SIZE) as usize];
+        let mut stopped = 0;
+        for (index, at) in points.iter().zip(POINTS) {
+            let (_, parameter) = vertex(&memory, *index);
+            let left = left(&program, &memory, parameter, targets);
+            let want = &sides[usize::from(at.0 >= SIZE / 2)];
+            let same = std::mem::discriminant(&left) == std::mem::discriminant(want);
+            assert!(same, "{name}, at {at:?}: {left:?}");
+            let place = (at.1 * SIZE + at.0) as usize;
+            match left {
+                Left::Drawn(colours) => {
+                    for (pixels, colour) in pixels.iter_mut().zip(colours) {
+                        pixels[place] = colour;
+                    }
+                    depths[place] = [DEPTH.to_bits()];
+                }
+                Left::Discarded => {}
+                Left::Stopped => stopped += 1,
+            }
+        }
+        assert_eq!(result.depths, depths, "{name}");
+        let drawn = std::iter::once(result.pixels).chain(result.more);
+        for (target, (drawn, pixels)) in drawn.zip(pixels).enumerate() {
+            assert_eq!(drawn, pixels, "{name}, target {target}");
+        }
+        let reached = ps.draw_outcome(&result.pixel_stops, &HatchTally::new());
+        let counted = [(DrawStop::NoMeaning, stopped)];
+        assert_eq!(reached, counted[usize::from(stopped == 0)..], "{name}");
+    }
 }
 
 /// How many pixels of the square target `pixels`, `size` across, a
@@ -1820,6 +1996,8 @@ struct Drawn {
     pixels: Vec<[u32; CHANNELS]>,
     /// The same of each target after it.
     more: Vec<Vec<[u32; CHANNELS]>>,
+    /// Each pixel's depth, a float's dword, over one cleared to 1.
+    depths: Vec<[u32; 1]>,
     vertex_stops: Vec<u32>,
     pixel_stops: Vec<u32>,
     /// The geometry entry's, zero when the draw had none.
@@ -1881,6 +2059,8 @@ struct Draw {
     /// One for each colour slot the pixel exports to, its view in `rtv_heap`.
     targets: Vec<ID3D12Resource>,
     rtv_heap: ID3D12DescriptorHeap,
+    /// The depth target, and its view.
+    depth: (ID3D12Resource, ID3D12DescriptorHeap),
     /// The sampled image's table, its heap's start, and its texture, for
     /// a pixel that samples.
     image: Option<(ID3D12DescriptorHeap, ID3D12Resource)>,
@@ -1928,15 +2108,21 @@ impl Draw {
         // Both entries read the block's scalar head, the same in either
         // program's layout, and the region's header in its tail.
         let launch = block(vs, (&launched(memory), std::slice::from_ref(memory)), 0);
-        let rtv_heap: ID3D12DescriptorHeap = unsafe {
-            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-                NumDescriptors: targets.len() as u32,
-                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
-                NodeMask: 0,
-            })
-        }
-        .unwrap();
+        let heap_of = |kind, views| -> ID3D12DescriptorHeap {
+            unsafe {
+                device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: views,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    NodeMask: 0,
+                })
+            }
+            .unwrap()
+        };
+        // A heap is of one view at least.
+        let views_of = targets.len().max(1) as u32;
+        let rtv_heap = heap_of(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, views_of);
+        let dsv_heap = heap_of(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1);
         let desc = texture_desc(
             SIZE,
             SIZE,
@@ -1952,6 +2138,15 @@ impl Draw {
             // SAFETY: the heap and target are live.
             unsafe { device.CreateRenderTargetView(target, None, view) };
         }
+        let of_depth = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        let desc = texture_desc(SIZE, SIZE, DXGI_FORMAT_D32_FLOAT, of_depth);
+        let state = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+        let depth = committed(device, heap, &desc, state, None).unwrap();
+        // SAFETY: as above.
+        unsafe {
+            let view = dsv_heap.GetCPUDescriptorHandleForHeapStart();
+            device.CreateDepthStencilView(&depth, None, view);
+        }
         Draw {
             vertex_slots: vs.draw_stop_slots(),
             pixel_slots: ps.draw_stop_slots(),
@@ -1965,6 +2160,7 @@ impl Draw {
             launch: uploaded(device, &launch),
             targets,
             rtv_heap,
+            depth: (depth, dsv_heap),
             image: None,
         }
     }
@@ -2054,6 +2250,8 @@ impl Draw {
         }
         .unwrap();
         let rtv = unsafe { self.rtv_heap.GetCPUDescriptorHandleForHeapStart() };
+        let (depth, dsv_heap) = &self.depth;
+        let dsv = unsafe { dsv_heap.GetCPUDescriptorHandleForHeapStart() };
         let size = std::mem::size_of_val(indices) as u32;
         let slots = [self.vertex_slots, self.pixel_slots, GeometryStop::ALL.len()];
         let counters = slots.map(|slots| Counter::new(device, slots));
@@ -2064,7 +2262,9 @@ impl Draw {
                 counter.fill(&list);
             }
             // The targets' views follow each other from the first on.
-            list.OMSetRenderTargets(self.targets.len() as u32, Some(&rtv), true, None);
+            let count = self.targets.len() as u32;
+            list.OMSetRenderTargets(count, (count != 0).then_some(&rtv as _), true, Some(&dsv));
+            list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None);
             for (_, view) in self.targets.iter().zip(views(device, &self.rtv_heap)) {
                 list.ClearRenderTargetView(view, &[CLEAR; CHANNELS], None);
             }
@@ -2121,6 +2321,7 @@ impl Draw {
         let targets: Vec<Readback> = targets
             .map(|target| Readback::record(device, &list, target, held))
             .collect();
+        let depths = Readback::record(device, &list, depth, D3D12_RESOURCE_STATE_DEPTH_WRITE);
         // SAFETY: as above.
         unsafe {
             for counter in &counters {
@@ -2141,8 +2342,9 @@ impl Draw {
         let [vertex_stops, pixel_stops, geometry_stops] = counters.map(|counter| counter.read());
         let mut targets = targets.iter().map(Readback::pixels);
         Drawn {
-            pixels: targets.next().expect("a target"),
+            pixels: targets.next().unwrap_or_default(),
             more: targets.collect(),
+            depths: depths.pixels(),
             vertex_stops,
             pixel_stops,
             geometry_stops,
@@ -2160,7 +2362,7 @@ impl Draw {
     ) -> ID3D12PipelineState {
         let targets = Targets {
             formats: vec![DXGI_FORMAT_R32G32B32A32_FLOAT; self.targets.len()],
-            depth: DXGI_FORMAT_UNKNOWN,
+            depth: DXGI_FORMAT_D32_FLOAT,
             topology: if topology == D3D_PRIMITIVE_TOPOLOGY_POINTLIST {
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
             } else {

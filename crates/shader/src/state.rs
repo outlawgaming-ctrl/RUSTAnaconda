@@ -76,7 +76,7 @@ impl ExportFlags {
     /// The instruction's four enable bits start here.
     pub(crate) const ENABLE_SHIFT: u32 = 1;
     pub(crate) const COMPR: u32 = 1 << 5;
-    const DONE: u32 = 1 << 6;
+    pub(crate) const DONE: u32 = 1 << 6;
     pub(crate) const VM: u32 = 1 << 7;
 
     /// The flags of an export with fields `how`.

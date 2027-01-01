@@ -135,7 +135,8 @@ shader and its reference agree on what an export means:
 | `pos0` | `SV_Position`, the four dwords as floats |
 | `paramN` | `nointerpolation uint4 PARAMn`, raw dwords |
 | `mrtN` | the colour target its slot is mapped to, read by the target's export format: which channels a dword pair holds, and with `compr` whether the 16-bit halves are floats or integers. The export is the one patched in for the bound target's format (§8 step 6), not the shipped one |
-| lane not active at a colour export with `vm` | `discard` |
+| `null` | nothing: the pixel gives its depth alone, or leaves its targets to the colours it exports (§12.4 step 106) |
+| lane not active at the last colour export with `vm`, one to `null` too (`export::valid`) | `discard` |
 
 `export::meaning` takes the export format of the target the slot is
 mapped to; the caller looks the target up in the slot-to-target map. Both
@@ -145,10 +146,12 @@ are console pipeline state (§4). The formats read are `32_R`, `32_GR`,
 shader is seen to use them.
 
 Refused until established, as stops of their own: an export whose enabled
-channels are not the ones its format needs, an export from a lane not
-active without `vm`, a vertex program that ends without `pos0` or exports
-`pos1`..`pos3` (point size, layer, clip distances), a pixel program that
-ends with no colour export, two colour slots for one target (dual-source
+channels are not the ones its format needs, an export from a lane not active
+that no export with `vm` says is not valid, exports with `vm` that differ
+with none of them the `done` one, a vertex program that ends without `pos0`
+or exports `pos1`..`pos3` (point size, layer, clip distances), a pixel
+program that ends with no colour for a target it is drawn to, or with none
+and no export to `null`, two colour slots for one target (dual-source
 blending), more parameters than the host stage has outputs.
 
 **Code runs and calls (interpreter built; shader resources PR 10a).**
@@ -9844,3 +9847,44 @@ compute, and drawn from what the waves exported.
     of a value its format does not hold exactly` at a `_d16_` store is to be
     expected where the format is normalized: how the console rounds it is the
     next thing to settle.
+
+106. Built, an export to `null` (§3): 203 of the 1,669 pixel shaders in run
+     82's survey end with `exp null off, off, off, off done vm`. It sends no
+     data. Its EXEC says which pixels are valid, so a program that cuts holes
+     in a shape and draws its depth alone ends with it, and so may one that
+     found its pixel cut out before it has a colour. Before, each pixel that
+     reached it was stopped and counted: a program of depth alone drew
+     nothing, and one with a colour path lost the pixels it cut out to a stop
+     each, not a discard.
+
+     By the vendor's guide (CREDITS.md), it is a colour export of no channel:
+     its `done` ends the colours'. Of several exports with `vm` the EXEC of
+     the last one says which pixels are valid (`export::valid`), and a pixel
+     that is not is discarded. Until this step one not active at any of them
+     was, so an EXEC that grows from one to the next lost pixels. The last one
+     is the one with `done`; where none with `vm` has it and they differ, the
+     pixel is refused and counted. So a pixel entry with no colour target
+     draws the depth of each pixel an export says is valid. With a target, a
+     pixel that is not valid needs no colour; one that is and that exports
+     none is still refused and counted. An export to `null` that sends data is
+     refused by name, as is one in a vertex or mesh program. No switch and no
+     new hatch.
+
+     With no colour the first target's alpha is not known, so a pipeline that
+     makes its coverage of it is refused by name, whether the program exports
+     none or has no target for it.
+
+     Left out, and refused by name as before: a depth the program itself
+     exports (`mrtz`), in 7 of those shaders.
+
+     **Proof:** unit tests without the game: what the export gives a lane
+     that is active and one that is not, its `done`, its refusals, which
+     export says what is valid, the blend that needs a colour, and the
+     entries' text with a target and with none. On a software adapter in a
+     container, eleven programs draw three points each with a depth target: the
+     depth, the colours and the stops counted are what the interpreter's
+     exports say. Each rule was seen failing when taken out. Not yet run on
+     WARP. Not run in the game or on a real card.
+
+     **To read from the next run:** no `target 9` or `exp null` may be left in
+     the `survey:` lines, and what the programs that held it stop at next.

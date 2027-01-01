@@ -199,8 +199,8 @@ pub fn set_up(
 }
 
 /// What [`PIXEL`] hands on in each launched lane of `wave` on the
-/// interpreter; `None` where the lane was not active, as the pixel is then
-/// discarded.
+/// interpreter; `None` where the lane was not active at either export, as
+/// the pixel is then discarded.
 pub fn handed_on(mut wave: Wave64) -> Vec<Option<Drawn>> {
     let program = program_of(PIXEL, wave.wave);
     wave.run(&program, u64::from(STEP_LIMIT)).unwrap();

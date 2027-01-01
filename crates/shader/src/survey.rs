@@ -23,7 +23,7 @@ use crate::input::{behind_call, BehindCall, InputRecord};
 use crate::provenance::{trace, Provenance};
 use crate::{stop_name, Stop};
 use anaconda_rdna::table::Field;
-use anaconda_rdna::{Hwreg, Image, Instruction, Modifiers, Special, Value, Wave};
+use anaconda_rdna::{Hwreg, Image, Instruction, Modifiers, Special, Value, Wave, EXP_NULL};
 use anaconda_wave::export::Kind;
 use anaconda_wave::memory::DWORD_BYTES;
 use anaconda_wave::scalar::register_write;
@@ -127,6 +127,7 @@ pub fn survey_inputs(program: &[u32], wave: Wave, record: Option<&InputRecord>) 
             Modifiers::Image(image) => (&mut found.images, image_kind(inst, &image)),
             Modifiers::Export(export) => {
                 let target = match Kind::of(export.target) {
+                    Some(Kind::Colour) if export.target == EXP_NULL => "null".to_string(),
                     Some(Kind::Colour) => "mrt".to_string(),
                     Some(Kind::Position) => "pos".to_string(),
                     Some(Kind::Parameter) => "param".to_string(),

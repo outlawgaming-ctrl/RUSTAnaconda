@@ -44,8 +44,8 @@ pub use operand::{
     Consts, InlineFloat, InputMods, Operand, OperandClass, Special, Value, SGPR_LAST, VGPR_COUNT,
 };
 pub use special::{
-    DppCtrl, Hwreg, Swizzle, EXP_MRT_LAST, EXP_PARAM_FIRST, EXP_PARAM_LAST, EXP_POS_FIRST,
-    EXP_PRIM, MSG_GS_ALLOC_REQ,
+    DppCtrl, Hwreg, Swizzle, EXP_MRT_LAST, EXP_NULL, EXP_PARAM_FIRST, EXP_PARAM_LAST,
+    EXP_POS_FIRST, EXP_PRIM, MSG_GS_ALLOC_REQ,
 };
 
 /// Decodes the instruction at dword `at` of `words` (wave32). Returns it and

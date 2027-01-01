@@ -333,7 +333,8 @@ pub fn dpp_ctrl(ctrl: u16) -> Option<String> {
 /// The last colour target, `mrt7`; `mrt0` is 0.
 pub const EXP_MRT_LAST: u8 = 7;
 const EXP_MRTZ: u8 = 8;
-const EXP_NULL: u8 = 9;
+/// The target that takes no data, `null`.
+pub const EXP_NULL: u8 = 9;
 /// The first position target, `pos0`.
 pub const EXP_POS_FIRST: u8 = 12;
 const EXP_POS_LAST: u8 = 16;
