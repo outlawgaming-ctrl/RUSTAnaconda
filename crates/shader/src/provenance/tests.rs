@@ -118,6 +118,8 @@ const VCC_AND_S9: &[u32] = &[0x8002_096a];
 const S9_AND_VCC: &[u32] = &[0x8002_6a09];
 /// `s_add_u32 s2, s2, s2`.
 const DOUBLE: &[u32] = &[0x8002_0202];
+/// `s_add_u32 s2, s2, s0`.
+const ADD_S0: &[u32] = &[0x8002_0002];
 /// `v_cmp_eq_u32_e64 s[2:3], v0, v1`.
 const COMPARE_LANES: &[u32] = &[0xd4c2_0002, 0x0002_0300];
 
@@ -185,6 +187,7 @@ fn each_word_is_the_instruction_meant() {
         (VCC_AND_S9, "s_add_u32 s2, vcc_lo, s9"),
         (S9_AND_VCC, "s_add_u32 s2, s9, vcc_lo"),
         (DOUBLE, "s_add_u32 s2, s2, s2"),
+        (ADD_S0, "s_add_u32 s2, s2, s0"),
         (COMPARE_LANES, "v_cmp_eq_u32_e64 s[2:3], v0, v1"),
         (&FMA_MIX_LOW, "v_fma_mixlo_f16 v1, v0, v2, v4"),
         (&FMA_MIX_HIGH, "v_fma_mixhi_f16 v1, v0, v2, v4"),
@@ -291,7 +294,7 @@ fn a_t_sharp_not_followed_says_what_it_rests_on() {
     assert!(all
         .filter(|leaf| *leaf != Leaf::TooLong)
         .eq(named.into_iter()));
-    // Of two, the one no work before the draw could find, in either order.
+    // Of two, the one that may be lane data, in either order.
     for both in [VCC_AND_S9, S9_AND_VCC] {
         let lane = image_site(&[FIRST_LANE_S9, both, LOAD_16]);
         assert_eq!(lane, Err(Leaf::Vector));
@@ -320,6 +323,18 @@ fn a_t_sharp_is_followed_through_32_steps_each_named_once() {
     // A walk as deep as a program is long would be no better than a list
     // as long.
     assert_eq!(doubled(20_000), Err(Leaf::TooLong));
+    // Nor is the limit lower for steps side by side: 15 sums of a term that
+    // no other rests on.
+    let summed = |doubles: usize| {
+        let sums = [ADD_LINK, ADD_S0].repeat(15);
+        let parts = [vec![DOUBLE; doubles], sums, vec![LOAD_16]].concat();
+        image_site(&parts).map(|site| site.steps.len())
+    };
+    assert_eq!(summed(1), Ok(STEPS_MOST - 1));
+    assert_eq!(summed(2), Err(Leaf::TooLong));
+    // The refusal's text holds the number too.
+    let refusal = Leaf::TooLong.refusal().to_string();
+    assert!(refusal.contains(&format!(" {STEPS_MOST} ")), "{refusal}");
 }
 
 #[test]

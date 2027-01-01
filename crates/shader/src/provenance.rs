@@ -119,8 +119,8 @@ const MULTIPLY: &str = "s_mul_i32";
 
 /// What a value rests on that the host cannot work out before a draw, for
 /// the log (docs/shader-draw-form.md §12.4 step 108). Of several the last
-/// named here is kept: what no host work can find before the draw outweighs
-/// what the pass could be taught to follow.
+/// named here is kept: what may be lane data, which no host work can find
+/// before the draw, outweighs what the pass could be taught to follow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Leaf {
     /// Each dword is followed, but the T# is not one load's eight in order.
@@ -138,7 +138,8 @@ pub(crate) enum Leaf {
     /// A value that differs by the path taken or changes in a loop.
     Paths,
     /// What a vector instruction gave, such as `v_readfirstlane_b32`: lane
-    /// data.
+    /// data, or a value of the whole draw that only passed through a VGPR,
+    /// which the pass does not tell apart.
     Vector,
 }
 
@@ -993,7 +994,9 @@ impl Walk<'_> {
                 scc: Word::Constant(0),
             }
         } else {
-            // shortcut: no `s_bitset*`, `s_cmov*`, `s_cmpk_*`, `s_addk_i32` or `s_bfe_i32`; run them here once a run's stops ask for a scalar instruction.
+            // shortcut: no `s_bitset*`, `s_cmov*`, `s_cmpk_*`, `s_addk_i32`
+            // or `s_bfe_i32`; run them here once a run's stops ask for a
+            // scalar instruction.
             let pure = PURE.iter().map(|(name, _)| *name);
             let mut run = pure.chain([EXTRACT_FIELD]);
             let name = run.find(|run| *run == name).ok_or(Leaf::Scalar)?;

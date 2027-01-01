@@ -10294,8 +10294,11 @@ compute, and drawn from what the waves exported.
      - M0 or EXEC; VCC; neither is followed by the pass;
      - what a call with no callee linked left;
      - a value that differs by the path taken or in a loop;
-     - a vector instruction's result, such as `v_readfirstlane_b32`: no work
-       before the draw can find that one.
+     - a vector instruction's result, such as `v_readfirstlane_b32`. If that
+       is lane data, no work before the draw can find it. But a value of the
+       whole draw that only passed through a VGPR (`v_mov_b32` and then
+       `v_readfirstlane_b32`, or a spill by `v_writelane_b32` and
+       `v_readlane_b32`) is named so too, and the host could follow it.
 
      The passes that name the table slots a program writes, or reads as
      buffers (`writes_within_tables`, `table_slots_read_as_buffers`), still
@@ -10318,6 +10321,12 @@ compute, and drawn from what the waves exported.
        them uncached. Two T#s of a draw that share a load read it twice.
      - An image more in a program can push a later one past the 64 that are
        bound (`TOO_MANY_IMAGES`).
+     - An image more is also a view more in the heap of 65,536 that the draws
+       of one execute share. Once it is full, whole draws are refused, as
+       `arguments refused: the image heap has no room for its views`, where
+       only some lanes stopped before. Run 334 had about 2,380 refused draws
+       a frame: were they all in one execute, 28 images for each, its stages
+       together, would be too many.
      - A program's S# may still come from the sampler heap, whose SGPR is 0
        (step 104), and stops there.
 
@@ -10336,13 +10345,14 @@ compute, and drawn from what the waves exported.
      the wave stops; two negative factors; a sum with its carry; operations on
      two dwords; a pointer in memory; a high half of 0; an offset register off
      a dword; part of a wider load; and a pointer off a dword, where the wave
-     stops. In the walk: 32 steps followed and 33 not, each instruction one
-     step, each reason above by its name, the later of two in either order,
-     and one T# one image however its address is made. In the host: the order
-     of the regions and which answer a 32-bit address, a T# past its buffer's
-     bound or its region's end, an SGPR not launched, dwords in two regions,
-     31 loads each read once, and an index that changes between two draws. A
-     store and a buffer read at an offset register are still of no known slot.
+     stops. In the walk: 32 steps followed and 33 not, in a chain and side by
+     side, each instruction one step, each reason above by its name, the later
+     of two in either order, and one T# one image however its address is made.
+     In the host: the order of the regions and which answer a 32-bit address,
+     a T# past its buffer's bound or its region's end, an SGPR not launched,
+     dwords in two regions, 31 loads each read once, and an index that changes
+     between two draws. A store and a buffer read at an offset register are
+     still of no known slot.
 
      23,326 texts of the test programs in every form of entry, and 468 of
      entries made from containers, made by this tree and by the one before it,
@@ -10366,11 +10376,17 @@ compute, and drawn from what the waves exported.
 
      - a lost device, and the lists before it;
      - `textures loaded so far`, its time and `let go for room`;
-     - the reasons above by stage, on the `draw entries:` and stop lines: many
-       of a vector instruction's result say that the shader must index the
-       textures itself, many of VCC that the pass should follow it;
+     - the reasons above by stage, on the `draw entries:` and stop lines. Many
+       of VCC say that the pass should follow it. Many of a vector
+       instruction's result may say that the shader must index the textures
+       itself, but values that only passed through a VGPR are counted there
+       too. Before that is built, see which instructions they are: no line
+       says, the entries' texts do (`ANACONDA_HLSL_DUMP`);
      - why images are `not given`, on the `resolve:` lines, which hold each
-       T#'s steps: null views (heap indexes 0 to 9) are likely;
+       T#'s steps: null views (heap indexes 0 to 9) are likely. Each image
+       of a description is logged once, with its first reason, though its
+       index may change at each draw: a later reason is not seen, and the
+       lines are no count of draws;
      - the 54 descriptions of method 61;
      - `T#s N totalling T ms, longest L ms` in the `[measure] replay:` line:
        the time to find and read the T#s alone, without the textures' loading

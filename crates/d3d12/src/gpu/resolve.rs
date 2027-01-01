@@ -905,7 +905,8 @@ impl DrawResolver {
     /// The title address of the T# at `site` and its words, read there, for a
     /// wave launched with `sgprs` and given `regions`, as
     /// [`DrawResolver::images`] says, or why there are none.
-    // shortcut: a load two T#s of a draw share is read for each; keep a draw's dwords once the `T#s` time on the measure line asks for it.
+    // shortcut: a load two T#s of a draw share is read for each; keep a
+    // draw's dwords once the `T#s` time on the measure line asks for it.
     fn t_sharp(
         &self,
         site: &ImageSite,
