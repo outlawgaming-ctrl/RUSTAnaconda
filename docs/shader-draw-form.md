@@ -8080,14 +8080,15 @@ compute, and drawn from what the waves exported.
     wrong with no stop: a compare writes two SGPRs where it means one. So
     this step refused the 225 by this name, and left the 1,300 of one
     dimension that have the mark, which got an entry before it, running as
-    waves of 64 lanes. Step 88 runs them all as waves of 32 lanes.
+    waves of 64 lanes. Step 88 runs them all as waves of 32 lanes, so the
+    size is no longer among the limits below.
 
     **Limits.** By the scene notes' count only 10 of the 982 need nothing
     else: the others go on to stop or be refused for images, a second root
-    table or, until step 88, waves of 32 lanes. The cost of 450 passes on a
-    graphics card is not measured. An execute may now hold 14 times the
-    passes it could, in lists of at most as many as before, so a frame may
-    take much longer, and one list past the driver's limit is not ruled out.
+    table or waves of 32 lanes. The cost of 450 passes on a graphics card is
+    not measured. An execute may now hold 14 times the passes it could, in
+    lists of at most as many as before, so a frame may take much longer, and
+    one list past the driver's limit is not ruled out.
 
     Proof: unit tested: each lane's numbers over partial, whole and several
     waves; the numbers given only as the record asks; each refusal above;
@@ -8187,7 +8188,7 @@ compute, and drawn from what the waves exported.
     helper lanes; passes of groups of 16 to 256 threads, in x and in y and z;
     the records with each mark, in the entries, the reports, the log lines
     and the slots; and the flag of a draw. Seen failing, one rule at a time,
-    61 in all: each place above that asks the size asking for 64 lanes instead,
+    60 in all: each place above that asks the size asking for 64 lanes instead,
     each refusal let through, the refusals of EXEC's upper half given in
     waves of 64 lanes too, a mark taken for the wrong size, a second lowering
     of one program forgetting its size, and the flag and the log lines
