@@ -38,9 +38,11 @@
 //! its first calls are named on stderr with their arguments (the `trace`
 //! module).
 //!
-//! The console's graphics objects keep their reference count in the object
-//! itself, which the title's inline `AddRef` and `Release` change directly,
-//! so each object holds zeroed room for such fields after its vtable.
+//! The title's inline code touches some objects itself: it reads a
+//! pipeline's +0x10 to +0x2f as it binds one and writes a command list's
+//! fields, so each object holds zeroed room for fields after its vtable. A
+//! pipeline and a resource are counted through the vtable, as far as the
+//! title's code was read (§12.4 step 79); the other kinds were not checked.
 
 pub use capture::capture_frames;
 pub use memory_line::{memory_line_every, MemoryLineWriter};
@@ -388,24 +390,31 @@ unsafe impl Sync for Vtable {}
 /// inline methods touch. A list's fields stay zero on purpose: the title
 /// then finds no room in the list's own buffer and makes every command a
 /// method call (run 63; docs/shader-draw-form.md §9.1).
-#[repr(C)]
-struct Object {
+#[repr(C, align(16))]
+struct Object<const FIELDS: usize = OBJECT_FIELDS> {
     vtable: &'static Vtable,
-    _fields: [AtomicU64; OBJECT_BYTES / 8 - 1],
+    _fields: [AtomicU64; FIELDS],
 }
 
 /// Bytes of an object. The title writes a command list's fields up to
 /// +0x564 itself (run 42: a bound pipeline's 32 bytes at +0x544).
-// shortcut: one page for every kind, as no console object's size is known;
-// size each kind from the console's layout when the translator serves its
-// fields (step 3).
+// shortcut: one page for every kind but the two of `SMALL_OBJECT_BYTES`,
+// as no console object's size is known; size each kind from the console's
+// layout when the translator serves its fields (step 3).
 const OBJECT_BYTES: usize = 0x1000;
+/// Bytes of a pipeline and of a resource, the kinds a title makes by the
+/// ten thousand (§12.4 step 79). The title's inline pipeline bind reads
+/// +0x10 to +0x2f with aligned loads.
+const SMALL_OBJECT_BYTES: usize = 0x400;
+/// The fields after the vtable in an object of each size.
+const OBJECT_FIELDS: usize = OBJECT_BYTES / 8 - 1;
+const SMALL_OBJECT_FIELDS: usize = SMALL_OBJECT_BYTES / 8 - 1;
 
-impl Object {
-    const fn new(vtable: &'static Vtable) -> Object {
+impl<const FIELDS: usize> Object<FIELDS> {
+    const fn new(vtable: &'static Vtable) -> Self {
         Object {
             vtable,
-            _fields: [const { AtomicU64::new(0) }; OBJECT_BYTES / 8 - 1],
+            _fields: [const { AtomicU64::new(0) }; FIELDS],
         }
     }
 }
@@ -571,17 +580,17 @@ fn bytes<const N: usize>(at: *const [u8; N]) -> Option<[u8; N]> {
 // shortcut: these objects only name their methods, and live as long as the
 // process; the translator gives each a host object (step 3).
 fn made(kind: usize, iid: *const [u8; 16], detail: String, out: *mut *const c_void) -> u32 {
-    made_as(kind, iid, detail, out, |object| object)
+    made_as(kind, iid, detail, out, |object: Object| object)
 }
 
 /// As [`made`], for a typed object: `typed` puts the new object first in
 /// a `#[repr(C)]` type, its host fields after.
-fn made_as<T: 'static>(
+fn made_as<T: 'static, const FIELDS: usize>(
     kind: usize,
     iid: *const [u8; 16],
     detail: String,
     out: *mut *const c_void,
-    typed: impl FnOnce(Object) -> T,
+    typed: impl FnOnce(Object<FIELDS>) -> T,
 ) -> u32 {
     if out.is_null() {
         return E_POINTER;
@@ -614,7 +623,7 @@ fn count_kept(kind: usize, bytes: usize) {
 
 /// `object`, a `kind` object, kept for the run and counted.
 // shortcut: every object but a committed resource lives as long as the
-// process (one page each, `OBJECT_BYTES`); give them a reference count as
+// process (`OBJECT_BYTES` or `SMALL_OBJECT_BYTES` each); give them a reference count as
 // resources have when the count shows them grow in a run.
 fn kept<T>(kind: usize, object: T) -> &'static T {
     count_kept(kind, std::mem::size_of::<T>());
@@ -639,7 +648,7 @@ pub fn objects_kept() -> Vec<(&'static str, u64, u64)> {
 /// answer.
 #[repr(C)]
 struct Resource {
-    object: Object,
+    object: Object<SMALL_OBJECT_FIELDS>,
     address: u64,
     desc: [u8; RESOURCE_DESC_BYTES],
     /// Made over title memory (`CreateResourceAtAddress`), not host memory.
@@ -1580,7 +1589,7 @@ extern "win64" fn get_timestamp_frequency(_this: *const Object, out: *mut u64) -
 /// draw entries.
 #[repr(C)]
 struct Pipeline {
-    object: Object,
+    object: Object<SMALL_OBJECT_FIELDS>,
     description: Option<anaconda_memory::list::Pipeline>,
     /// Made by the description form, which makes only compute pipelines.
     compute: bool,
@@ -3080,6 +3089,19 @@ mod tests {
     fn an_object_holds_the_fields_the_title_writes_itself() {
         assert_eq!(std::mem::size_of::<Object>(), OBJECT_BYTES);
         const { assert!(0x544 + 32 <= OBJECT_BYTES) };
+    }
+
+    #[test]
+    fn a_pipeline_and_a_resource_take_less_than_half_a_page() {
+        // What the title's inline bind reads of a pipeline, aligned.
+        const { assert!(0x10 + 32 <= SMALL_OBJECT_BYTES) };
+        assert_eq!(std::mem::align_of::<Pipeline>() % 16, 0);
+        assert_eq!(
+            std::mem::size_of::<Object<SMALL_OBJECT_FIELDS>>(),
+            SMALL_OBJECT_BYTES
+        );
+        assert!(std::mem::size_of::<Pipeline>() < 0x800);
+        assert!(std::mem::size_of::<Resource>() < 0x800);
     }
 
     #[test]

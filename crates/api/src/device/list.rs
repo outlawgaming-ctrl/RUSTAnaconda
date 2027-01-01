@@ -1945,7 +1945,7 @@ mod tests {
         };
         let u: *const c_void = (&undescribed as *const Pipeline).cast();
         assert_eq!(pipeline_state(true, l, w(&[u as usize])), E_NOTIMPL);
-        let not_one = Object::new(&VTABLES[LIST_KIND]);
+        let not_one: Object = Object::new(&VTABLES[LIST_KIND]);
         let n: *const c_void = (&not_one as *const Object).cast();
         assert_eq!(pipeline_state(true, l, w(&[n as usize])), E_NOTIMPL);
         assert_eq!(pipeline_state(true, l, w(&[0])), E_NOTIMPL);
@@ -2468,11 +2468,11 @@ mod tests {
     #[test]
     fn root_signatures_are_recorded_by_id_and_nothing_else_is() {
         let l = list();
-        let signature = Object::new(&VTABLES[ROOT_SIGNATURE_KIND]);
+        let signature: Object = Object::new(&VTABLES[ROOT_SIGNATURE_KIND]);
         let id = address(&signature);
         assert_eq!(graphics_root_signature(true, l, w(&[id])), S_OK);
         assert_eq!(compute_root_signature(true, l, w(&[id])), S_OK);
-        let not_one = Object::new(&VTABLES[PIPELINE_KIND]);
+        let not_one: Object = Object::new(&VTABLES[PIPELINE_KIND]);
         for words in [w(&[address(&not_one)]), w(&[0])] {
             assert_eq!(graphics_root_signature(true, l, words), E_NOTIMPL);
             assert_eq!(compute_root_signature(true, l, words), E_NOTIMPL);
@@ -4159,7 +4159,7 @@ mod tests {
             .collect();
         let mut flagged = good.clone();
         flagged[anaconda_memory::list::barrier::FLAGS_AT] = 2;
-        let heap = Object::new(&VTABLES[HEAP_KIND]);
+        let heap: Object = Object::new(&VTABLES[HEAP_KIND]);
         let plain = [0u64; 8];
         // Each record lives to the end of the test: a group points at it.
         let null = barrier_record(0);
