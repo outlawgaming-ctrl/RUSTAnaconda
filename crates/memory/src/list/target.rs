@@ -21,7 +21,7 @@
 //! its stencil or both read-only, which run 334's scene depth is bound
 //! with. Every other form is refused.
 
-use super::view::{DESCRIPTOR_BYTES, FORMAT_UNKNOWN, RESOURCE_DESC_BYTES};
+use super::view::{in_resource, DESCRIPTOR_BYTES, FORMAT_UNKNOWN, RESOURCE_DESC_BYTES};
 use super::{u32_at, u64_at, Recording, RenderTargets, CPU_HANDLE_BYTES};
 use anaconda_texture::{Description, DESCRIPTION_BYTES};
 
@@ -59,6 +59,11 @@ pub const DSV_TEXTURE2DARRAY: u32 = 4;
 
 /// `D3D12_RESOURCE_DIMENSION_TEXTURE2D`.
 pub(super) const RESOURCE_TEXTURE2D: u32 = 3;
+
+/// `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`. The console's description
+/// has the PC's bit: run 334 read it set on all 58 resources whose refused
+/// barrier into unordered access it could trace to a description.
+const ALLOW_UNORDERED_ACCESS: u32 = 4;
 
 /// The typeless DXGI formats a depth view may view in a depth format of
 /// their family, as `(resource, view)`: R32G8X24_TYPELESS as
@@ -352,6 +357,11 @@ impl Target {
             address: u64_at(address, 0),
         })
     }
+
+    /// Whether the title may put the resource in unordered access.
+    pub fn allows_unordered_access(&self) -> bool {
+        u32_at(&self.resource, in_resource::FLAGS) & ALLOW_UNORDERED_ACCESS != 0
+    }
 }
 
 /// The render targets and the depth target `targets` bind in `recording`,
@@ -464,6 +474,11 @@ pub mod fixture {
         b
     }
 
+    /// `desc`, a resource description, with the resource flags `flags`.
+    pub fn with_flags(desc: Vec<u8>, flags: u32) -> Vec<u8> {
+        with(desc, in_resource::FLAGS, flags)
+    }
+
     /// A render target view description of mip `mip` as method 20's site
     /// builds it: a 2D texture view, plane 0, the rest zero.
     pub fn render_target_desc(format: u32, mip: u32) -> Vec<u8> {
@@ -548,8 +563,6 @@ mod tests {
         let desc = texture_desc(DEPTH_FORMAT, array, 1);
         TargetView::checked(TargetKind::Depth, RESOURCE, view, &desc)
     }
-
-    use super::super::view::in_resource;
 
     #[test]
     fn the_taken_forms_are_made_and_round_trip_through_a_descriptor() {
@@ -731,6 +744,25 @@ mod tests {
         let desc = texture_desc(DEPTH_FORMAT, 1, 1);
         let as_color = TargetView::checked(TargetKind::RenderTarget, RESOURCE, &plain(), &desc);
         assert_eq!(as_color, None);
+    }
+
+    #[test]
+    fn a_targets_description_says_whether_it_allows_unordered_access() {
+        let made = render_target(0).unwrap();
+        // Flags as run 334 read them: the low bits are render target, depth
+        // and unordered access.
+        for (flags, allows) in [
+            (0x30_0004, true),
+            (0x30_0005, true),
+            (0x30_0001, false),
+            (0x100_0002, false),
+            (0, false),
+        ] {
+            let desc = with_flags(texture_desc(COLOR_FORMAT, 1, 2), flags);
+            let entry = entry(&made, &desc);
+            let target = Target::bound(0x40, Some(&entry), TargetKind::RenderTarget).unwrap();
+            assert_eq!(target.allows_unordered_access(), allows, "{flags:#x}");
+        }
     }
 
     #[test]

@@ -78,7 +78,7 @@ use anaconda_memory::list::replay::{
 use anaconda_memory::list::resolve::{
     differing_texels, probe_points, texels_line, StopsRead, HANG_PIECES_LOGGED, PROBE_POINTS,
 };
-use anaconda_memory::list::target::Target;
+use anaconda_memory::list::target::{self, Target};
 use anaconda_memory::list::{
     IndexBuffer, IndexFormat, Recording, Refusal, Topology, MESH_ARGUMENT_BYTES,
     RENDER_TARGETS_MAX, VIEWPORTS_MAX,
@@ -100,14 +100,15 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature,
     D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_LAYOUT_COPY_DEST,
     D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ,
-    D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_RENDER_TARGET,
-    D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNDEFINED,
-    D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_BOX, D3D12_BUFFER_BARRIER, D3D12_CLEAR_FLAGS, D3D12_CPU_DESCRIPTOR_HANDLE,
-    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_TYPE_READBACK, D3D12_INDEX_BUFFER_VIEW,
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RANGE, D3D12_RESOURCE_BARRIER,
-    D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV,
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATES,
+    D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ,
+    D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+    D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+    D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_TEXTURE, D3D12_BOX, D3D12_BUFFER_BARRIER,
+    D3D12_CLEAR_FLAGS, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DSV_FLAG_READ_ONLY_DEPTH,
+    D3D12_DSV_FLAG_READ_ONLY_STENCIL, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_TYPE_READBACK,
+    D3D12_INDEX_BUFFER_VIEW, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RANGE,
+    D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
+    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATES,
     D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
     D3D12_RESOURCE_STATE_DEPTH_READ, D3D12_RESOURCE_STATE_DEPTH_WRITE,
@@ -184,6 +185,13 @@ const _: () = {
     assert!(barrier::STATE_DEPTH_READ == D3D12_RESOURCE_STATE_DEPTH_READ.0 as u32);
     assert!(barrier::STATE_COPY_SOURCE == D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
     assert!(barrier::STATE_COPY_DEST == D3D12_RESOURCE_STATE_COPY_DEST.0 as u32);
+    assert!(
+        barrier::LAYOUT_DIRECT_QUEUE_GENERIC_READ
+            == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ.0 as u32
+    );
+    // A depth view's flags, which the resolver passes on as they are.
+    assert!(target::READ_ONLY_DEPTH == D3D12_DSV_FLAG_READ_ONLY_DEPTH.0 as u32);
+    assert!(target::READ_ONLY_STENCIL == D3D12_DSV_FLAG_READ_ONLY_STENCIL.0 as u32);
 };
 
 /// The host lists a replayer keeps.
@@ -1935,6 +1943,22 @@ fn state(state: u32) -> D3D12_RESOURCE_STATES {
     D3D12_RESOURCE_STATES(state as i32)
 }
 
+/// The states a barrier of `kind` moves a host texture between, which was
+/// in `held_in` and is noted in `noted` now, where the resolver knows: a
+/// title's own state may be one the texture cannot take (run 203:
+/// unordered access, which closes the list with an error), or hold a read
+/// it cannot be in (`DrawResolver`'s `held_state`). `None` for contents
+/// dropped from a state not known.
+fn moved(kind: HostBarrier, held_in: Option<u32>, noted: Option<u32>) -> Option<[u32; 2]> {
+    let after = noted.unwrap_or(kind.after());
+    let before = match kind {
+        HostBarrier::Transition { before, .. } => held_in.unwrap_or(before),
+        HostBarrier::Unordered => held_in.unwrap_or(after),
+        HostBarrier::Discard { .. } => held_in?,
+    };
+    Some([before, after])
+}
+
 /// An unordered access barrier on all of `resource`.
 fn unordered(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
@@ -2610,26 +2634,19 @@ impl Recorder<'_> {
     fn barrier_on_host(&mut self, barrier: &Barrier) -> Result<(), Unresolved> {
         // Asked before `resource`, which notes the state the barrier leaves.
         // A made texture always has a noted state (`DrawResolver::view`
-        // notes it before making one), so the `Discard` arm below cannot
-        // fail after `resource` noted the new state.
+        // notes it before making one), so a `Discard` cannot be refused
+        // after `resource` noted the new state.
         let held_in = self.resolve.state(barrier.resource);
         let resource = match self.resolve.resource(barrier).ok_or(Unresolved::Resource)? {
             Held::Made(resource) => resource,
             Held::NotYet => return Ok(()),
         };
-        let host = match barrier.kind {
-            // From the state the host texture is in, where known: the
-            // title's before state may be one the texture cannot take (run
-            // 203: unordered access, which closes the list with an error).
-            HostBarrier::Transition { before, after } => match held_in.unwrap_or(before) {
-                before if before == after => return Ok(()),
-                before => transition(&resource, state(before), state(after)),
-            },
-            HostBarrier::Unordered => unordered(&resource),
-            HostBarrier::Discard { after } => match held_in.ok_or(Unresolved::Resource)? {
-                before if before == after => return Ok(()),
-                before => transition(&resource, state(before), state(after)),
-            },
+        let noted = self.resolve.state(barrier.resource);
+        let [before, after] = moved(barrier.kind, held_in, noted).ok_or(Unresolved::Resource)?;
+        let host = match after {
+            after if before != after => transition(&resource, state(before), state(after)),
+            barrier::STATE_UNORDERED_ACCESS => unordered(&resource),
+            _ => return Ok(()),
         };
         let list = self.list()?;
         // SAFETY: the list is open; the resource is the resolver's, live
@@ -2645,7 +2662,10 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    use super::{log_pieces_at_end, note_failure, note_refused, reads_in, Resolve, Unresolved};
+    use super::{
+        barrier, log_pieces_at_end, moved, note_failure, note_refused, reads_in, HostBarrier,
+        Resolve, Unresolved,
+    };
     use crate::compile_queue::Tier;
     use crate::urgent::UrgentMarks;
 
@@ -2668,6 +2688,23 @@ mod tests {
             self.description.store(description + 1, Ordering::Relaxed);
             self.tiers.lock().unwrap()[1] = Some(tier);
         }
+    }
+
+    #[test]
+    fn a_barrier_moves_a_texture_from_and_to_the_states_the_resolver_knows() {
+        let (before, after) = (barrier::STATE_RENDER_TARGET, barrier::STATE_TEXTURE_READ);
+        let held = after & !barrier::STATE_DEPTH_READ;
+        let uav = barrier::STATE_UNORDERED_ACCESS;
+        let transition = HostBarrier::Transition { before, after };
+        assert_eq!(moved(transition, None, None), Some([before, after]));
+        assert_eq!(moved(transition, Some(uav), Some(held)), Some([uav, held]));
+        let discard = HostBarrier::Discard { after };
+        assert_eq!(moved(discard, None, Some(held)), None);
+        assert_eq!(moved(discard, Some(uav), Some(held)), Some([uav, held]));
+        // A write's barrier on a texture still in another state moves it.
+        let write = HostBarrier::Unordered;
+        assert_eq!(moved(write, None, None), Some([uav, uav]));
+        assert_eq!(moved(write, Some(before), Some(uav)), Some([before, uav]));
     }
 
     /// The product hands the replayer its resolver as an `Arc` behind a
