@@ -81,11 +81,24 @@ const MEMORY_WRITES: [&str; 2] = ["_store", "_atomic"];
 
 /// The scalar operations, less their `_b32` or `_b64`, that give each bit
 /// of a lane mask from the same lane's bits (`s_wqm` from its quad's, and
-/// the lanes it adds are refused when they run): what a program moves and
-/// combines masks with.
-const MASK_TO_MASK: [&str; 11] = [
-    "s_mov", "s_not", "s_and", "s_or", "s_xor", "s_andn2", "s_orn2", "s_nand", "s_nor", "s_xnor",
+/// the lanes it adds are refused when they run; `s_cselect` from one of two
+/// masks, all lanes from the same one): what a program moves and combines
+/// masks with. SCC, by which `s_cselect` picks, is one value a wave: where
+/// it comes from a mask only the packing check sees it
+/// (docs/shader-draw-form.md §1 rule 4).
+const MASK_TO_MASK: [&str; 12] = [
+    "s_mov",
+    "s_not",
+    "s_and",
+    "s_or",
+    "s_xor",
+    "s_andn2",
+    "s_orn2",
+    "s_nand",
+    "s_nor",
+    "s_xnor",
     "s_wqm",
+    "s_cselect",
 ];
 
 /// The instructions that move a value between lanes whatever their

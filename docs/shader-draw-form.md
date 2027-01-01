@@ -51,8 +51,9 @@ these ways, and each is closed or checked:
 3. **A lane mask is read as a number** (`s_bcnt1_i32_b64 s0, exec`, a
    compare or an add of VCC, `src_execz` as a value). Refused where the
    instruction reads EXEC or VCC itself (`launch::MASK_AS_NUMBER`);
-   moving and combining masks as masks, the `saveexec` family and the
-   branches on `execz` and `vccz` are not such a read.
+   moving, combining and selecting masks as masks (`s_cselect_b64 vcc,
+   exec, 0`), the `saveexec` family and the branches on `execz` and
+   `vccz` are not such a read.
 4. **What rule 3 cannot see**: a mask copied to an SGPR and counted
    there, SCC after a mask operation, a launch SGPR that is per wave (a
    lane count). These are not refused. The **packing check** (§6) runs a

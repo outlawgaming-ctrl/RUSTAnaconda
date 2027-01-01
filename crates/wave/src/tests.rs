@@ -6274,6 +6274,8 @@ const LSHL_ADD_VCC_LO: Line = (
     &[0xd7460001, 0x01aa0500],
 );
 const MOV_V1_VCC_LO: Line = ("v_mov_b32_e32 v1, vcc_lo", &[0x7e02026a]);
+const CSELECT_VCC_EXEC: Line = ("s_cselect_b64 vcc, vcc, exec", &[0x85ea7e6a]);
+const CSELECT_EXECZ: Line = ("s_cselect_b32 s1, src_execz, s0", &[0x850100fc]);
 
 /// The instructions that reach another lane or read a lane's number.
 const CROSSING: [Line; 11] = [
@@ -6394,6 +6396,7 @@ fn a_lane_mask_is_not_read_as_a_number_in_a_wave_not_launched_whole() {
         BCNT1_EXEC,
         FF1_EXEC,
         MOV_S1_EXECZ,
+        CSELECT_EXECZ,
         MOV_V1_VCC_LO,
         // A destination multiplied is read, and so is a third value.
         MULK_EXEC_LO,
@@ -6412,9 +6415,10 @@ fn a_lane_mask_is_not_read_as_a_number_in_a_wave_not_launched_whole() {
         // Launched whole, it runs.
         run(&mut source_wave(), &[line, ENDPGM]).unwrap();
     }
-    // Masks moved and combined as masks, a mask read by lane (a carry in),
-    // and a count of something else are not such a read.
+    // Masks moved, combined and selected as masks, a mask read by lane (a
+    // carry in), and a count of something else are not such a read.
     for line in [
+        CSELECT_VCC_EXEC,
         MOV_S1_EXEC_LO,
         MOV_S4_EXEC,
         WQM_EXEC_EXEC,
@@ -6428,6 +6432,32 @@ fn a_lane_mask_is_not_read_as_a_number_in_a_wave_not_launched_whole() {
         let mut wave = source_wave().alone(5);
         wave.exec = 0;
         run(&mut wave, &[line, ENDPGM]).unwrap();
+    }
+}
+
+#[test]
+fn a_lane_takes_its_own_bit_of_a_selected_mask_alone_as_in_its_wave() {
+    let program = program(&[
+        ("v_cmp_gt_u32_e32 vcc, 3, v0", &[0x7d880083]),
+        ("s_cmp_eq_u32 s0, 0", &[0xbf068000]),
+        CSELECT_VCC_EXEC,
+        ("v_cndmask_b32_e32 v1, 1, v0, vcc", &[0x02020081]),
+        EXPORT_PARAM0_V1,
+        ENDPGM,
+    ]);
+    for s0 in [0, 1] {
+        let mut wave = Wave64::new();
+        wave.exec = 0b1111_0000_1111;
+        wave.sgprs[0] = s0;
+        fill(&mut wave, 0, |lane| lane as u32);
+        assert_eq!(packing_difference(&program, &wave, STEP_LIMIT), Ok(None));
+        wave.run(&program, STEP_LIMIT).unwrap();
+        // VCC, the lanes below 3, where s0 is 0, and EXEC where it is not.
+        let by = |lane: u32| if s0 == 1 || lane < 3 { lane } else { 1 };
+        for lane in [0, 2, 3, 8, 11] {
+            let got = wave.exports[&32].values[0][lane as usize];
+            assert_eq!(got, by(lane), "s0 {s0}, lane {lane}");
+        }
     }
 }
 
