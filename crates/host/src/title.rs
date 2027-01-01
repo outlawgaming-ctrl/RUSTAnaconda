@@ -36,8 +36,8 @@ pub struct Ended {
     /// ([`counters_text`]).
     pub counters: String,
     /// The memory held at the end, as one `[measure] memory` line
-    /// ([`memory_line`]) and the `[measure] sections` line after it
-    /// ([`memory_text`]).
+    /// ([`memory_line`]) and the `[measure] sections` and `[measure] title
+    /// calls` lines after it ([`memory_text`]).
     pub memory: String,
 }
 
@@ -616,10 +616,10 @@ fn stopped(
 /// then the `[measure] sections` line of what the run did with each 2 MiB
 /// section of GPU-visible memory (step 67.1), then the `[measure] title
 /// calls` line of the host's time inside the title's own calls (step 69):
-/// all read running totals only. While `ANACONDA_POOL_TOUCH_CENSUS` is on, the `[measure] pool
-/// touch` line follows at a frame's line (step 67.9), sampled after the
-/// memory line is read, so its trim lowers the next line's resident
-/// figures, not this one's.
+/// all read running totals only. While `ANACONDA_POOL_TOUCH_CENSUS` is on,
+/// the `[measure] pool touch` line follows at a frame's line (step 67.9),
+/// sampled after the memory line is read, so its trim lowers the next
+/// line's resident figures, not this one's.
 fn memory_text(
     frame: Option<u64>,
     host: Option<HostCounters>,

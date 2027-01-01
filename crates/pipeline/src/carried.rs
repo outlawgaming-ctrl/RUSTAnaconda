@@ -253,10 +253,10 @@ pub fn carried(pipeline: &Pipeline<'_>) -> Result<Carried, String> {
 /// `state` for a rectangle list, which the host draws as triangles that
 /// have a facing of their own. Under cull mode back a rectangle is taken
 /// never to be a back face ([`rectangle_cull_ignored`]): it is not culled,
-/// and both host faces do the front stencil operations. What else turns on
-/// the facing is refused: cull mode front, which some hardware does apply
-/// to rectangles, and with no culling, stencil operations that differ by
-/// face.
+/// and both host faces do the front stencil operations. What else of this
+/// state turns on the facing is refused: cull mode front, which some
+/// hardware does apply to rectangles, and with no culling, stencil
+/// operations that differ by face.
 fn carried_rectangle(mut state: Carried) -> Result<Carried, String> {
     let depth_stencil = &mut state.depth_stencil;
     match state.rasterizer.cull_mode {

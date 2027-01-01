@@ -13,9 +13,11 @@ use std::time::{Duration, Instant};
 /// Work timed, in the order the line says it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Work {
-    /// A whole graphics pipeline-state create call, its log lines written.
+    /// A whole graphics pipeline-state create call, its log lines and its
+    /// object made.
     GraphicsCreate,
-    /// A whole compute pipeline-state create call, its log lines written.
+    /// A whole compute pipeline-state create call, its log lines and its
+    /// object made.
     ComputeCreate,
     /// Lowering a shader seen for the first time for its log line.
     ShaderReport,
@@ -72,7 +74,8 @@ impl fmt::Display for TitleTimes {
     }
 }
 
-/// The run's times.
+/// The run's times. A process total, as the title's create calls carry no
+/// host state (coding rule 16).
 static TIMES: Mutex<TitleTimes> = Mutex::new(TitleTimes::new());
 
 /// Runs `work`, counting its time as `kind`. Nested work counts in each
@@ -85,14 +88,22 @@ pub(crate) fn timed<T>(kind: Work, work: impl FnOnce() -> T) -> T {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .add(kind, took);
+    #[cfg(test)]
+    HERE.with_borrow_mut(|here| here.push(kind));
     done
 }
 
-/// How many times `work` was timed so far, for the tests of the calls it is
-/// timed in.
 #[cfg(test)]
-pub(crate) fn timed_so_far(work: Work) -> u64 {
-    title_times().0[work as usize].count
+thread_local! {
+    /// What [`timed`] ended on this thread, for [`timed_here`].
+    static HERE: std::cell::RefCell<Vec<Work>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The work timed on this thread since the last call, in the order it
+/// ended, so a test sees its own calls only.
+#[cfg(test)]
+pub(crate) fn timed_here() -> Vec<Work> {
+    HERE.with_borrow_mut(std::mem::take)
 }
 
 /// The times so far.

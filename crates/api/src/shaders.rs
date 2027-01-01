@@ -2730,22 +2730,19 @@ pub(crate) mod tests {
 
     #[test]
     fn what_a_create_call_lowers_is_timed_under_its_own_name() {
-        use crate::title_time::timed_so_far;
+        use crate::title_time::timed_here;
         // Code no other test reads, so each is lowered here.
         let (draw, compute) = (*b"timed draw code.", *b"timed compute...");
-        let counts = |work: [Work; 2]| work.map(timed_so_far);
-        let work = [Work::ShaderReport, Work::DrawEntries];
-        let before = counts(work);
+        timed_here();
         let stream = graphics_stream(&draw, FLOAT4, 0);
         of_stream(stream.as_ptr() as u64, stream.len() as u64);
-        let after = counts(work);
-        assert!(after[0] > before[0] && after[1] > before[1], "{after:?}");
-
-        let work = [Work::ComputeEntry, Work::ComputeWrites];
-        let before = counts(work);
+        // Both stages name the same code, reported once.
+        assert_eq!(timed_here(), [Work::ShaderReport, Work::DrawEntries]);
         of_compute(&compute_description(&compute));
-        let after = counts(work);
-        assert!(after[0] > before[0] && after[1] > before[1], "{after:?}");
+        assert_eq!(
+            timed_here(),
+            [Work::ComputeEntry, Work::ComputeWrites, Work::ShaderReport]
+        );
     }
 
     /// The console's primitive shader record, as `anaconda-pipeline`

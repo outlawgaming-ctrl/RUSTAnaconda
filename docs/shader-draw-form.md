@@ -7268,24 +7268,25 @@ compute, and drawn from what the waves exported.
 69. Measured: the host's work inside the calls the title makes while it
     loads. The black frames of step 68 are loading screens, and the title
     stays on them far longer than it did: its application state 1 came 55 s
-    into run 327 and 14.6 s into run 84, its state 3 at 87 s and 19 s.
-    A title thread that creates a pipeline state waits while the host
-    lowers its shaders: each shader once for its log line, each vertex and
-    pixel pair once for its entries, each compute program for its entry and
-    again for the survey of what it may write. How the time splits is not
-    known, and it is measured before any of it is moved (coding rule 10).
-    `crates/api/src/title_time.rs` counts seven kinds of work, each
-    with its number, total and longest: the whole graphics and compute
-    create calls, the four lowerings inside them, and the storage requests
-    served. The parts are also in their whole, and the totals add up every
-    thread's time, so they can pass the clock's. A `[measure] title calls`
-    line follows the memory and sections lines through the run
-    (`ANACONDA_MEMORY_LINE_FRAMES`) and at its end, so the lines before and
-    after the title's state lines give what the loading took. Nothing is
-    skipped, moved or cached; each piece of work costs two clock reads and
-    one short lock. To read from the next run: which of the seven grows
-    with the loading screens. The first candidate to move is the compute
-    write survey, to the first use of its program. Proof: compiled for
-    Linux; each call unit tested to count under its own name, each timer
-    removed in turn and its test seen failing. Not run in the game; nothing
+    into run 327 and 14.6 s into run 84, its state 3 at 87 s and 19 s. A
+    title thread that creates a pipeline state waits while the host lowers
+    its shaders: each shader once for its log line, each vertex and pixel
+    pair once for its entries, each compute program for its entry and again
+    for the survey of what it may write. How the time splits is not known,
+    and it is measured before any of it is moved (coding rule 10).
+    `crates/api/src/title_time.rs` counts seven kinds of work, each with
+    its number, total and longest: the whole graphics and compute create
+    calls with their log lines, the four lowerings inside them, and the
+    storage requests served. The parts are also in their whole, and the
+    totals add up every thread's time, so they can pass the clock's. A
+    `[measure] title calls` line follows the memory and sections lines
+    through the run (`ANACONDA_MEMORY_LINE_FRAMES`) and at its end, so the
+    lines before and after the title's state lines give what the loading
+    took. Nothing is skipped, moved or cached; each piece of work costs two
+    clock reads and one short lock. To read from the next run: which of the
+    seven grows with the loading screens. The first candidate to move is
+    the compute write survey, to the first use of its program. Proof:
+    compiled for Linux; each call unit tested to count under its own name
+    and in its order, each timer removed in turn, and names swapped between
+    timers, and the test seen failing. Not run in the game; nothing
     measured yet.

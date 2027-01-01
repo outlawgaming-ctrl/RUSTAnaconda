@@ -456,7 +456,7 @@ pub(super) extern "win64" fn create_status_array(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::title_time::timed_so_far;
+    use crate::title_time::timed_here;
 
     fn slot(object: *const c_void, n: usize) -> *const () {
         // SAFETY: an object made here.
@@ -640,12 +640,12 @@ mod tests {
             offset: 0,
             source_size: 8,
         };
-        let timed_before = timed_so_far(Work::StorageRequest);
+        timed_here();
         enqueue(queue, &request_bytes(&good));
         mark(queue, status, 0);
         submit(queue);
         assert_eq!(destination, source);
-        assert!(timed_so_far(Work::StorageRequest) > timed_before);
+        assert_eq!(timed_here(), [Work::StorageRequest]);
         assert_eq!((done(status, 0), result(status, 0)), (1, S_OK));
 
         // Unknown options fail; the next status entry sees it.
