@@ -6155,7 +6155,7 @@ compute, and drawn from what the waves exported.
     `DrawTextRebuilt`, `DrawTextLost` and `ComputeEntryRebuilt` and their
     cost; the objects kept by kind, to choose what to free next; pipeline
     create time no worse than before.
-67. Stages 67.0, 67.0a, 67.1, 67.8, 67.9, 67.10, 67.11, 67.13, 67.14, 67.15 and 67.16 built, 67.3 begun,
+67. Stages 67.0, 67.0a, 67.1, 67.8, 67.9, 67.10, 67.11, 67.13, 67.13b, 67.14, 67.15 and 67.16 built, 67.3 begun,
     the first slices of 67.5 and 67.6 built: what the device and the run
     say about GPU-first memory (design §2.1, §2.5), measured before any
     home moves, the gate and pure half of the queue's tile mappings,
@@ -6835,9 +6835,9 @@ compute, and drawn from what the waves exported.
     `ANACONDA_COMPUTE_ENTRIES_MIB` 256 to 96. Every setting draws the
     same frames; lower bounds cost more lowering, made-again pipelines
     and read-backs, which the lines count.
-    Not in this stage: the stop names a description copies from its
-    halves are still copied (sharing them changes the facts type the
-    resolver reads), the title's pipeline records are not freed or their
+    Not in this stage: the stop names a description's facts copy are
+    still copied (sharing them changes the facts type the resolver reads;
+    since 67.13b the halves hold none), the title's pipeline records are not freed or their
     releases counted (a bind dereferences the title's pointer with no
     registry check), and the 67.8 shed does not drop compiled code.
     (f) Hatches: the six hatches above are kept as running totals on the
@@ -6851,6 +6851,33 @@ compute, and drawn from what the waves exported.
     Not run on Windows, on hardware or in the game: the real pipeline
     count, remake rate and time at 8192, spilled bytes and the heap's fall
     are not measured.
+    (67.13b) A draw entry's stop names written when asked for, not kept
+    (design §2.5). Runs 329 and 330 ended with 2,817 and 3,290 MiB of
+    Rust heap, about 70% of it on no counter; the largest holder found
+    by reading the code is the stop table every vertex, pixel and mesh
+    half keeps for the run, held twice: as its `stops` and as one written
+    name a slot. The names follow from the stops alone, and only the
+    facts of a description a draw asked for hold them (`DrawFacts`), to
+    word a log line. So `DrawEntry` has `stop_names()` in place of the
+    field, `Described::make` writes them for the pipeline it hands over,
+    and the title's create of a pipeline, which never read them, is given
+    none. The log's words are unchanged, nothing is skipped, so there is
+    no switch and no hatch. A compute entry's names stay a field: the
+    resolver sizes its `stops` buffer by them, and the entry is taken
+    once. Not in this stage: the names each description's facts copy, the
+    stops themselves (an instruction's text is cloned for each of its
+    stops), the stops and names of compute entries not yet taken, which
+    their bound does not count, and a counter for what the halves hold.
+    Proof: the names of a vertex, a pixel and a mesh entry equal to those
+    written from the lowered program and one a slot, and those a made
+    description hands over, unit tested headless.
+    Run 333 (this change, run 330's settings; headless on the owner's PC):
+    1,975 MiB of Rust heap once the loading is done, against 2,769 in
+    runs 331 and 332 without it, so about 790 MiB less. The run still
+    stopped at the 12,000 MiB cap, at 304 s: in its last 28 s private
+    memory beside the Rust heap grew by about 1.8 GiB while the driver
+    made the pipelines of four compute programs of 1.3 to 1.6 MB at
+    once, which this stage does not touch.
     (67.10) The pool keyed by chunk, `ANACONDA_POOL_VRAM`
     (`Kind::Performance`, default off; default on in step 67.13 once a PC
     run passes the gate of 67.12; the per-view path for pool views is

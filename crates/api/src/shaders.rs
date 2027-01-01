@@ -1046,7 +1046,17 @@ fn of_draw(
             .map_err(|e| format!("{line}; state not carried: {e}"))?;
         let line = format!("{line}; {}", carried_said(carried));
         let geometry = geometry.map(|g| Arc::new(ShaderText::new(g)));
-        let wanted = draw_pipeline(&entries, geometry.as_ref(), state, carried, fetch.as_ref());
+        // No stop names: only the facts a draw logs by hold them, and
+        // `Described::make` gives those.
+        let no_names = Default::default();
+        let wanted = draw_pipeline(
+            &entries,
+            geometry.as_ref(),
+            state,
+            carried,
+            fetch.as_ref(),
+            &no_names,
+        );
         match with_run(|r| r.gpu()?.draw_pipeline(&wanted)).flatten() {
             Some(Ok(n)) => Ok(format!("{line}; host pipeline {n}")),
             Some(Err(e)) => Err(format!("{line}; host pipeline not made: {e}")),
@@ -1226,12 +1236,15 @@ fn carried_said(carried: &Carried) -> String {
 /// The host pipeline of `entries` and the `geometry` entry drawing with
 /// `state`, whose blend, rasteriser and depth-stencil state the host
 /// carries as `carried`, and whose vertex entry's plan reads `fetch`.
+/// `stop_names` are its vertex and pixel entries'
+/// ([`DrawEntry::stop_names`]), for the log.
 fn draw_pipeline<'a>(
     entries: &'a Entries,
     geometry: Option<&'a Arc<ShaderText>>,
     state: &'a State,
     carried: &'a Carried,
     fetch: Option<&'a FetchFacts>,
+    stop_names: &'a [Vec<String>; 2],
 ) -> DrawPipeline<'a> {
     let (vertex, pixel, launch) = entries;
     let geometry_slots = if geometry.is_some() {
@@ -1254,10 +1267,7 @@ fn draw_pipeline<'a>(
             pixel.as_ref().map_or(0, |p| p.stop_slots()),
             geometry_slots,
         ],
-        stop_names: [
-            &vertex.stop_names,
-            pixel.as_ref().map_or(&[], |p| &p.stop_names),
-        ],
+        stop_names: [&stop_names[0], &stop_names[1]],
         fetch,
         interpolates: pixel.as_ref().is_some_and(|p| p.setup.is_some()),
         image: pixel.as_ref().and_then(|p| p.image),
@@ -1304,12 +1314,17 @@ impl Descriptions for Described {
         let carried = unwritten_masked(carried, &unwritten);
         let geometry = geometry(&entries, &state).map_err(|e| format!("geometry not made: {e}"))?;
         let geometry = geometry.map(|g| Arc::new(ShaderText::new(g)));
+        let stop_names = [
+            entries.0.stop_names(),
+            entries.1.as_ref().map_or_else(Vec::new, |p| p.stop_names()),
+        ];
         make(&draw_pipeline(
             &entries,
             geometry.as_ref(),
             &state,
             &carried,
             fetch.as_ref(),
+            &stop_names,
         ))
     }
 
@@ -2639,7 +2654,6 @@ pub(crate) mod tests {
         let entry = DrawEntry {
             hlsl: "entry".to_string(),
             stops: Vec::new(),
-            stop_names: Vec::new(),
             handed_on: vec![HANDED_ON],
             user_sgprs: Err(LaunchRefusal::NotRead),
             inputs,
@@ -2775,7 +2789,6 @@ pub(crate) mod tests {
         let pixel = DrawEntry {
             hlsl: "pixel".to_string(),
             stops: Vec::new(),
-            stop_names: Vec::new(),
             handed_on: Vec::new(),
             user_sgprs: Err(LaunchRefusal::NotRead),
             inputs: Ok(None),
@@ -2787,8 +2800,8 @@ pub(crate) mod tests {
         };
         let mesh = DrawEntry {
             hlsl: "assembly".to_string(),
+            stops: vec![anaconda_shader::Stop::NotRun],
             handed_on: vec![HANDED_ON],
-            stop_names: vec!["a stop".to_string()],
             mesh: Some(MeshEntry {
                 waves_hlsl: "waves".to_string(),
                 wave_dwords: 77,
@@ -2827,6 +2840,10 @@ pub(crate) mod tests {
         let mut made = None;
         let n = Described.make(bound.description, &mut |p| {
             let mesh = p.mesh.map(|m| (text_of(m.waves), m.wave_dwords));
+            // Its stop slots are named as a mesh entry's.
+            let stops = [anaconda_shader::Stop::NotRun];
+            assert_eq!(p.stop_names[0], anaconda_shader::mesh_stop_names(&stops));
+            assert_eq!(p.stop_names.map(<[String]>::len), p.stop_slots[..2]);
             made = Some((text_of(p.vertex), p.pixel.map(|p| text_of(p)), mesh));
             Ok(5)
         });
@@ -2856,7 +2873,6 @@ pub(crate) mod tests {
         let entry = DrawEntry {
             hlsl: "depth".to_string(),
             stops: Vec::new(),
-            stop_names: Vec::new(),
             handed_on: vec![HANDED_ON],
             user_sgprs: Ok(StageMap {
                 user_sgprs: 9,
@@ -2906,6 +2922,7 @@ pub(crate) mod tests {
         let bound = bound.unwrap_or_else(|| panic!("{lines:?}"));
         let mut handed = None;
         let n = Described.make(bound.description, &mut |p| {
+            assert_eq!(p.stop_names.map(<[String]>::len), p.stop_slots[..2]);
             let masks = p.state.blend.targets[..p.targets.len()]
                 .iter()
                 .map(|t| t.write_mask)
@@ -3030,7 +3047,6 @@ pub(crate) mod tests {
         let entry = |setup: Option<Setup>| DrawEntry {
             hlsl: String::new(),
             stops: Vec::new(),
-            stop_names: Vec::new(),
             handed_on: vec![HANDED_ON],
             user_sgprs: Err(LaunchRefusal::NotRead),
             inputs: Ok(None),
@@ -3086,16 +3102,18 @@ pub(crate) mod tests {
         let carried = anaconda_pipeline::OPAQUE;
         let geometry = geometry(&interpolating, &triangles).unwrap();
         let geometry = geometry.map(|g| Arc::new(ShaderText::new(g)));
+        let no_names = Default::default();
         let pipeline = draw_pipeline(
             &interpolating,
             geometry.as_ref(),
             &triangles,
             &carried,
             None,
+            &no_names,
         );
         assert!(pipeline.interpolates);
         assert_eq!(pipeline.stop_slots[2], GeometryStop::ALL.len());
-        let pipeline = draw_pipeline(&flat, None, &triangles, &carried, None);
+        let pipeline = draw_pipeline(&flat, None, &triangles, &carried, None, &no_names);
         assert!(!pipeline.interpolates);
         assert_eq!(pipeline.image, None);
         // It carries where the pixel entry loads its sampled image.
@@ -3107,7 +3125,7 @@ pub(crate) mod tests {
         let mut sampling = entry(None);
         sampling.image = Some(site);
         let sampling = entries(Held::new(entry(None)), Some(Held::new(sampling)));
-        let pipeline = draw_pipeline(&sampling, None, &triangles, &carried, None);
+        let pipeline = draw_pipeline(&sampling, None, &triangles, &carried, None, &no_names);
         assert_eq!(pipeline.image, Some(site));
     }
 
@@ -3135,6 +3153,8 @@ pub(crate) mod tests {
         let mut seen = Vec::new();
         let mut make = |p: &DrawPipeline<'_>| {
             seen.push((p.geometry.map(|g| text_of(g)), p.topology, p.stop_slots));
+            // Each slot of its vertex and pixel entries is named.
+            assert_eq!(p.stop_names.map(<[String]>::len), p.stop_slots[..2]);
             Ok(0)
         };
         assert_eq!(Described.make(rectangles.description, &mut make), Ok(0));
@@ -3533,7 +3553,6 @@ pub(crate) mod tests {
         DrawEntry {
             hlsl: text.to_string(),
             stops: Vec::new(),
-            stop_names: Vec::new(),
             handed_on: Vec::new(),
             user_sgprs: Err(LaunchRefusal::NotRead),
             inputs: Ok(None),
@@ -3881,7 +3900,6 @@ pub(crate) mod tests {
         let entry = DrawEntry {
             hlsl: "vertex text".to_string(),
             stops: Vec::new(),
-            stop_names: Vec::new(),
             handed_on: Vec::new(),
             user_sgprs: Err(LaunchRefusal::NotRead),
             inputs: Ok(None),
@@ -3908,8 +3926,9 @@ pub(crate) mod tests {
             samples: 1,
             carried: Ok(carried),
         };
-        let a = draw_pipeline(&entries, None, &state, &carried, None);
-        let b = draw_pipeline(&entries, None, &state, &carried, None);
+        let no_names = Default::default();
+        let a = draw_pipeline(&entries, None, &state, &carried, None, &no_names);
+        let b = draw_pipeline(&entries, None, &state, &carried, None, &no_names);
         assert!(Arc::ptr_eq(a.vertex, b.vertex) && Arc::ptr_eq(a.vertex, &held.text));
         assert!(Arc::ptr_eq(
             a.mesh.unwrap().waves,
@@ -3922,7 +3941,6 @@ pub(crate) mod tests {
         let entry = DrawEntry {
             hlsl: String::new(),
             stops: Vec::new(),
-            stop_names: Vec::new(),
             handed_on: Vec::new(),
             user_sgprs: Err(LaunchRefusal::NotRead),
             inputs: Ok(None),
