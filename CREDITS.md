@@ -158,6 +158,13 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   title's programs write (run 82: 24 programs write it and 24 hold the
   interpolations), and that on gfx10 an instruction with a
   16-bit result leaves the other half of its register as it was.
+- Use, for `v_fma_legacy_f32` (§12.4 step 95): that a zero times anything,
+  a NaN or an infinity included, gives +0, which is then added to the third
+  source, so a -0 there gives +0 (`AMDGPUInstCombineIntrinsic.cpp`, as
+  https://llvm.org/doxygen serves it, read on 2027-01-01). The RDNA 2
+  guide's formula gives the same. The "RDNA3" guide's text of the opcode
+  differs for this one input: it gives the third source as it is, so a -0
+  there stays -0. This generation's guide is followed.
 
 ## LLVM "User Guide for AMDGPU Backend" (reference only)
 
@@ -293,6 +300,17 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   16-bit instructions keep the other half of their register on gfx10
   (`instr_is_16bit` in `src/amd/compiler/aco_ir.cpp`). No Mesa code or file
   is copied into this repository.
+- Use: for the constants of a mixed fused multiply-add
+  (docs/shader-draw-form.md §12.4 step 95), read at the tag `mesa-24.2.0`
+  on 2027-01-01: that a constant in a source read as a single float is that
+  float's 32 bits, and that one literal holds two half floats, a source
+  reading either by its select (`src/amd/compiler/aco_ir.cpp`,
+  `aco_optimizer.cpp` and `tests/test_optimizer.cpp`). No Mesa code or file
+  is copied into this repository.
+- Use: for the output modifier (`float::Output` of `crates/wave`;
+  docs/shader-draw-form.md §12.4 step 97): that the clamp is done after it
+  (`src/amd/compiler/tests/test_optimizer.cpp`, same tag). No Mesa code or
+  file is copied into this repository.
 
 ## AMD address library, as shipped in Mesa (reference only)
 
@@ -365,6 +383,10 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   §7.18.10 and §7.18.11, and the 0.5 ULP of an addition and a
   multiplication against the 1 ULP of a reciprocal and a root (§3.1.3.1,
   §3.1.3.2), and the error a logarithm may have (§22.10.8).
+- Use, for a pixel program run with its whole quad (`crates/shader/src`,
+  docs/shader-draw-form.md §11.7): the input coverage is 0 on a pixel that
+  runs only for its neighbours (§16.3.2), and the fine derivatives are the
+  differences along the pixel's own row and column (§22.5.4, §22.5.5).
 - Use, for the typed buffer loads in `crates/wave/src/memory.rs` and
   `crates/shader/src/prelude.hlsl` (docs/shader-draw-form.md §12.4
   step 5), the same copy read again on 2026-12-07: integer conversions
@@ -572,6 +594,19 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   lane modulo the wave's size), `V_MBCNT_HI_U32_B32` and the 32-bit
   `S_*_SAVEEXEC` and `S_*_WREXEC`. The guide does not say what a read of
   EXEC's upper half gives there, so it is refused (`access::EXEC_UPPER`).
+- Use, for `V_SIN_F32` and `V_COS_F32` (`crates/wave/src/float/turn.rs`;
+  docs/shader-draw-form.md §12.4 step 92): their opcode entries, which give
+  the unit of the input and the results of five values each.
+- Use, for the output modifier (`float::Output` of `crates/wave`;
+  docs/shader-draw-form.md §12.4 step 97): section 6.2 (the three factors; a
+  result of -0 is made +0; ignored where the mode keeps denormals in results,
+  or where the IEEE bit is set).
+- Use, for the small opcodes of docs/shader-draw-form.md §12.4 step 95: the
+  entries of the `S_CMPK_*` (which relations sign-extend the constant and
+  which zero-extend it), `V_BFI_B32`, `V_MED3_U32`, `V_MED3_I32`,
+  `V_PACK_B32_F16`, `V_FMAMK_F32`, `V_FMAAK_F32`, `V_FMA_LEGACY_F32` (a zero
+  times anything is 0), `V_FMA_MIXLO_F16` and `V_FMA_MIXHI_F16`, with what
+  `OP_SEL` and `OP_SEL_HI` select for the three mixed opcodes.
 - The sentence under LLVM llvm-mc above ("no AMD manual text or table was
   read or copied") is about `crates/rdna`'s tables and still holds for
   them.
@@ -626,8 +661,9 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   dated 15 August 2023, and the "RDNA4" Instruction Set Architecture
   Reference Guide, as AMD publishes them. Neither could be fetched again
   from this environment on 2026-12-08 (AMD's site answered with a page,
-  not the document), so no SHA-256 is recorded; record one when they are
-  next fetched.
+  not the document). The first was fetched on 2027-01-01 (SHA-256
+  `d87bdd09e85839e86c1374b5485f76c57cbb81a3bfbd4eb8a5ab197509151a72`); no
+  SHA-256 of the second is recorded; record one when it is next fetched.
 - Licence: not an open one. They are used as a reference for behaviour
   only: no text, table or pseudo-code of them is copied, and the rules
   are written in this project's own words and code.
@@ -639,6 +675,15 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   out-of-range dwords of a load read zero, and a partly out-of-range
   load's in-range dwords read as usual). The RDNA 2 guide above does not
   contradict this; the zero is counted as `Hatch::ScalarLoadPastBoundZero`.
+- Use, for the mixed opcodes of `crates/wave/src/mix.rs` and
+  `v_pack_b32_f16` (docs/shader-draw-form.md §12.4 step 95), the "RDNA3"
+  guide alone: that a half result is the single-float sum rounded again,
+  that a source not read as a half float is 32 bits read as a single one
+  (section 7.5's table of `OP_SEL`), and that an inline constant read as a
+  half float is in the low word. This generation's guide above says the
+  first two less plainly and does not contradict them. It does not say what
+  the constant's high word then holds; this one says zeros, and that read is
+  refused.
 
 ## AMD "Graphics Core Next Architecture, Generation 3" reference guide (reference only)
 

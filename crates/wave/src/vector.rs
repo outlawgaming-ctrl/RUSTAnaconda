@@ -10,7 +10,7 @@ use crate::access::{vgpr, Register, DWORD_BITS};
 use crate::export::half_to_single;
 use crate::float::{self, Third};
 use crate::sdwa::SubDword;
-use crate::{lane_set, Half, Refusal, Wave64, HALF_LANES, HALVES};
+use crate::{base_name, lane_set, Half, Refusal, Wave64, HALF_LANES, HALVES};
 use anaconda_rdna::table::{Field, Mods};
 use anaconda_rdna::{Dpp16, DppCtrl, InputMods, Instruction, Modifiers, Operand, Special, Value};
 
@@ -304,7 +304,7 @@ pub(crate) fn widened(bits: u32) -> u32 {
 /// the float mode that are not carried, or on what the hardware makes of a
 /// half NaN ([`half_rounded`]): a shader that holds one is counted approximate.
 pub fn rests_on_half_mode(name: &str) -> bool {
-    name == PACK_HALVES
+    [PACK_HALVES, PACK_WORDS].contains(&name)
         || matches!(
             lanewise(name),
             Some((Lanewise::ToHalf | Lanewise::OfHalf, _))
@@ -317,6 +317,21 @@ const PACK_HALVES: &str = "v_cvt_pkrtz_f16_f32";
 /// `v_cvt_pkrtz_f16_f32`: the half floats of S0, in the low word, and S1.
 fn pack_halves(a: u32, b: u32) -> u32 {
     half_rounded(a, true) | half_rounded(b, true) << u16::BITS
+}
+
+/// The pack of two half floats, S0's in the low word: the word its op_sel
+/// bit names of each source ([`SubDword::of`]), as it is. That a half
+/// denormal and a half NaN pass unchanged is an inference, as
+/// [`half_rounded`]'s is: the vendor's guide calls both words floats, and
+/// LLVM's table gives the opcode a float's modifiers, which are not run.
+pub const PACK_WORDS: &str = "v_pack_b32_f16";
+
+/// The op_sel bits of [`PACK_WORDS`]: one a source.
+const PACK_WORDS_OP_SEL: u8 = 0b11;
+
+/// The median of `a`, `b` and `c`.
+fn median<T: Ord + Copy>(a: T, b: T, c: T) -> T {
+    a.min(b).max(a.max(b).min(c))
 }
 
 /// The vector opcodes computed lane by lane, by name without `_e32`/`_e64`.
@@ -363,6 +378,7 @@ pub const LANEWISE: &[(&str, Lanewise)] = &[
     ),
     ("v_or3_b32", Lanewise::Three(|a, b, c| a | b | c)),
     ("v_and_or_b32", Lanewise::Three(|a, b, c| a & b | c)),
+    ("v_bfi_b32", Lanewise::Three(|a, b, c| a & b | !a & c)),
     (
         "v_add3_u32",
         Lanewise::Three(|a, b, c| a.wrapping_add(b).wrapping_add(c)),
@@ -405,6 +421,11 @@ pub const LANEWISE: &[(&str, Lanewise)] = &[
     (
         "v_max3_i32",
         Lanewise::Three(|a, b, c| (a as i32).max(b as i32).max(c as i32) as u32),
+    ),
+    ("v_med3_u32", Lanewise::Three(median)),
+    (
+        "v_med3_i32",
+        Lanewise::Three(|a, b, c| median(a as i32, b as i32, c as i32) as u32),
     ),
     // The bits above the highest set bit, below the lowest set bit, and
     // from bit 31 down to the highest bit unlike bit 31.
@@ -453,6 +474,7 @@ pub const LANEWISE: &[(&str, Lanewise)] = &[
     ),
     ("v_cndmask_b32", Lanewise::Select),
     (PACK_HALVES, Lanewise::Value(pack_halves)),
+    (PACK_WORDS, Lanewise::Value(|a, b| a | b << u16::BITS)),
     ("v_cvt_f16_f32", Lanewise::ToHalf),
     ("v_cvt_f32_f16", Lanewise::OfHalf),
 ];
@@ -539,7 +561,11 @@ impl Wave64 {
     ) -> Result<(), Refusal> {
         let sub_dword = SubDword::of(inst, op)?;
         if !matches!(inst.modifiers, Modifiers::Sdwa(_)) {
-            modifiers(inst, 0, modified_sources(op))?;
+            let op_sel = match base_name(inst.info.name) {
+                PACK_WORDS => PACK_WORDS_OP_SEL,
+                _ => 0,
+            };
+            modifiers(inst, op_sel, modified_sources(op))?;
         }
         let dpp = matches!(inst.modifiers, Modifiers::Dpp16(_) | Modifiers::Dpp8(_));
         // No float compare's table entry has DPP today: named so that one
@@ -617,7 +643,7 @@ impl Wave64 {
         (sub_dword, destination): (Option<SubDword>, Option<u8>),
         half: Half,
     ) -> Result<HalfResult, Refusal> {
-        let clamp = clamps(inst);
+        let output = float::Output::of(inst);
         let exec = half.bits(self.exec);
         let mask_in = half.bits(mask_in);
         let src0 = sources.first().ok_or(Refusal::Operand)?;
@@ -648,11 +674,8 @@ impl Wave64 {
                 }
                 (_, value, _) => value,
             };
-            // Only a float result is clamped (`modifiers`).
-            let value = match value {
-                Some(value) if clamp => Some(float::clamped(value)?),
-                value => value,
-            };
+            // Only a float result has one (`modifiers`).
+            let value = value.map(|value| output.apply(value)).transpose()?;
             if let Some(value) = value {
                 out.values[lane] = value;
                 out.written |= 1 << lane;
@@ -743,16 +766,9 @@ pub fn split(inst: &Instruction) -> (&[Operand], &[Operand]) {
     inst.operands.split_at(first_source)
 }
 
-/// Whether `inst` clamps its result to 0..1: a VOP3 clamp bit. Only read
-/// once [`Wave64::refusal`] has passed, which leaves the bit to float
-/// results.
-pub fn clamps(inst: &Instruction) -> bool {
-    matches!(inst.modifiers, Modifiers::Vop3 { clamp: true, .. })
-}
-
 /// Whether `op`'s sources take abs and neg, and then whether its result is
-/// a float whose clamp is run. A float opcode's do, as do the half-float
-/// conversions', whose clamp is not run, and so do
+/// a float whose output modifier and clamp are run. A float opcode's do, as
+/// do the half-float conversions', whose two are not run, and so do
 /// `v_cndmask_b32`'s: LLVM gives its VOP3 form the float source modifiers
 /// and folds a float negation or absolute value of either choice into
 /// them, so they act on the sign bit as a float's do.
@@ -787,10 +803,9 @@ pub(crate) fn plain(inst: &Instruction, op_sel_used: u8) -> Result<(), Refusal> 
 /// As [`plain`], but for an opcode whose sources take abs and neg
 /// (`float_result`: whether its result is a float, see
 /// [`modified_sources`]): there the abs and neg of a source are applied
-/// where the opcode's table entry has them, and so is a clamp of a float
-/// result.
-/// A bit set where the entry has none is still refused, and so are omod,
-/// which the hardware ignores under one float mode, and sext.
+/// where the opcode's table entry has them, and so are the output modifier
+/// and the clamp of a float result.
+/// A bit set where the entry has none is still refused, and so is sext.
 fn modifiers(
     inst: &Instruction,
     op_sel_used: u8,
@@ -800,9 +815,9 @@ fn modifiers(
         Some(_) => source_bits(inst),
         None => (0, 0),
     };
-    // Every float result's table entry has the clamp today: checked so
-    // that one without it has the bit refused, as abs and neg are.
-    let clamp_applied = float_result == Some(true) && inst.info.mods.contains(Mods::CLAMP);
+    // Every float result's table entry has both today: checked so that one
+    // without has the bit refused, as abs and neg are.
+    let applied = |modifier| float_result == Some(true) && inst.info.mods.contains(modifier);
     match inst.modifiers {
         Modifiers::Sdwa(_) => return Err(Refusal::Modifier("sdwa")),
         Modifiers::Dpp16(Dpp16 {
@@ -821,8 +836,8 @@ fn modifiers(
     } = inst.modifiers
     {
         let unused = [
-            (clamp && !clamp_applied, "clamp"),
-            (omod != 0, "omod"),
+            (clamp && !applied(Mods::CLAMP), "clamp"),
+            (omod != 0 && !applied(Mods::OMOD), "omod"),
             (op_sel & !op_sel_used != 0, "op_sel"),
             (abs != abs_applied, "abs"),
             (neg != neg_applied, "neg"),

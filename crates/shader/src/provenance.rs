@@ -20,7 +20,8 @@
 //!
 //! - A scalar operation gives `Uniform` only when the interpreter runs it
 //!   as a function of its sources (`scalar::PURE`, `s_mulk_i32`,
-//!   `s_bfe_u32`, `s_bitset*`) and every source, SCC included where the
+//!   `s_bfe_u32`, `s_bitset*`, and the `s_cmpk_*`, which write SCC alone)
+//!   and every source, SCC included where the
 //!   ISA names it as an input, is `Launch`, `Const`, `Uniform` or `Loaded`
 //!   through an address that is not unknown. A `Uniform` value names the
 //!   instruction that made it, so two different ones meeting where paths
@@ -51,16 +52,16 @@ use anaconda_pipeline::launch::{SlotMask, SLOT_DWORDS};
 use anaconda_rdna::table::Field;
 use anaconda_rdna::{Encoding, Instruction, Operand, Special, Value};
 use anaconda_wave::access::Source;
-use anaconda_wave::float::Basis;
+use anaconda_wave::float::{Basis, Output};
 use anaconda_wave::image::ImageSite;
 use anaconda_wave::input::{Interpolated, Read};
 use anaconda_wave::jump::{CALLS, CALL_PLACE, CALL_REGISTER, JUMP_REGISTER};
 use anaconda_wave::memory::{ScalarLoad, DWORD_BYTES};
 use anaconda_wave::scalar::{
     hardware_register, immediate, mode_write, register_write, Pure, ADD_CONSTANT, CLEAR_BIT,
-    CLEAR_BIT_64, CONDITIONAL_MOVE, CONDITIONAL_MOVE_64, COUNTER_WAITS, EXTRACT_FIELD,
-    EXTRACT_SIGNED_FIELD, MODE_REGISTER, MOVE_CONSTANT, MULTIPLY_CONSTANT, PURE, SET_BIT,
-    SET_BIT_64,
+    CLEAR_BIT_64, COMPARE_CONSTANT, CONDITIONAL_MOVE, CONDITIONAL_MOVE_64, COUNTER_WAITS,
+    EXTRACT_FIELD, EXTRACT_SIGNED_FIELD, MODE_REGISTER, MOVE_CONSTANT, MULTIPLY_CONSTANT, PURE,
+    SET_BIT, SET_BIT_64,
 };
 use anaconda_wave::vector::{lanewise, rests_on_half_mode, split, Lanewise};
 use anaconda_wave::{base_name, Refusal, SGPRS};
@@ -83,7 +84,8 @@ pub(crate) const READS_SCC: [&str; 2] = ["s_addc_u32", "s_subb_u32"];
 pub(crate) const SELECTS: [&str; 2] = ["s_cselect_b32", "s_cselect_b64"];
 /// The scalar operations, beside [`PURE`], that the interpreter runs as a
 /// function of their sources and destination (`scalar.rs`). Of them only
-/// `s_addk_i32` writes SCC ([`writes_scc`]).
+/// `s_addk_i32` writes SCC ([`writes_scc`]). The `s_cmpk_*`, which write
+/// nothing else, are followed apart ([`COMPARE_CONSTANT`]).
 const READS_DESTINATION: [&str; 6] = [
     MULTIPLY_CONSTANT,
     ADD_CONSTANT,
@@ -94,9 +96,6 @@ const READS_DESTINATION: [&str; 6] = [
 ];
 /// The scalar field extracts, which write SCC (`scalar.rs`).
 const EXTRACT_FIELDS: [&str; 2] = [EXTRACT_FIELD, EXTRACT_SIGNED_FIELD];
-/// How the SOPK compares' names start. Their SDST operand is a source:
-/// they write SCC only (ISA XML).
-const COMPARE_CONSTANT: &str = "s_cmpk_";
 /// The copies: what they write is what they read.
 const COPIES: [&str; 2] = ["s_mov_b32", "s_mov_b64"];
 /// The conditional copies: what they write is what they read or what the
@@ -507,14 +506,17 @@ impl State {
             self.write(dst, iter::once(Origin::Const(i32::from(constant) as u32)));
             return true;
         }
-        if pure.is_none() && !EXTRACT_FIELDS.contains(&name) && !READS_DESTINATION.contains(&name) {
+        // A compare with a constant reads its SDST operand and writes none.
+        let compares = name.starts_with(COMPARE_CONSTANT);
+        let reads_destination = compares || READS_DESTINATION.contains(&name);
+        if pure.is_none() && !EXTRACT_FIELDS.contains(&name) && !reads_destination {
             return false;
         }
         let dst = inst.operand(Field::Sdst);
         let mut sources: Vec<Origin> = [Field::Ssrc0, Field::Ssrc1]
             .iter()
             .filter_map(|&field| inst.operand(field))
-            .chain(dst.filter(|_| READS_DESTINATION.contains(&name)))
+            .chain(dst.filter(|_| reads_destination))
             .flat_map(|op| self.read(inst, op))
             .collect();
         if READS_SCC.contains(&name) {
@@ -525,7 +527,7 @@ impl State {
             true => Origin::Uniform { at, dword },
             false => Origin::Unknown,
         };
-        if let Some(dst) = dst {
+        if let Some(dst) = dst.filter(|_| !compares) {
             self.write(dst, (0..).map(made));
         }
         if writes_scc(name) {
@@ -599,11 +601,14 @@ fn sets_scc(op: Pure) -> bool {
 
 /// Whether the scalar operation named `name` that the interpreter runs as
 /// a function of its sources writes SCC: one of [`PURE`] that sets it, a
-/// field extract, or `s_addk_i32` (its signed overflow).
+/// field extract, `s_addk_i32` (its signed overflow), or a compare with a
+/// constant.
 pub(crate) fn writes_scc(name: &str) -> bool {
     let pure = PURE.iter().find(|(n, _)| *n == name);
     pure.map_or(
-        EXTRACT_FIELDS.contains(&name) || name == ADD_CONSTANT,
+        EXTRACT_FIELDS.contains(&name)
+            || name == ADD_CONSTANT
+            || name.starts_with(COMPARE_CONSTANT),
         |(_, op)| sets_scc(*op),
     )
 }
@@ -726,7 +731,8 @@ pub struct Provenance {
     /// Each read of a return address by something but a copy or a return,
     /// as `read by <mnemonic>`.
     pub links: Tally,
-    /// The mode at each float operation that rounds or runs a stand-in.
+    /// The mode at each float operation whose result rests on it
+    /// ([`rounds`]).
     pub modes: Tally,
     /// The most distinct static resource tuples.
     pub most: Most,
@@ -1122,10 +1128,11 @@ fn is_return(tuple: &[Origin]) -> bool {
 /// Whether `inst` is a float operation whose result rests on the mode:
 /// one that rounds, or a stand-in's (`float::Basis`), an interpolation
 /// among them (`input::INTERPOLATED_AS`), the mixed-precision fused
-/// multiply-add (`anaconda_wave::mix`), which rounds its f32 result, and a
-/// half-float conversion (`vector::rests_on_half_mode`).
+/// multiply-adds (`anaconda_wave::mix`), which round their result, one with
+/// an output modifier (`float::Output`), and a half-float conversion or pack
+/// (`vector::rests_on_half_mode`).
 fn rounds(inst: &Instruction, name: &str) -> bool {
-    let mixes = inst.encoding == Encoding::Vop3p && name == anaconda_wave::mix::NAME;
+    let mixes = anaconda_wave::mix::result(name).is_some();
     let vector = matches!(
         inst.encoding,
         Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3
@@ -1136,7 +1143,8 @@ fn rounds(inst: &Instruction, name: &str) -> bool {
         || interpolates
         || vector
             && (rests_on_half_mode(name)
-                || matches!(lanewise(name), Some((Lanewise::Float(op), _)) if op.basis != Basis::Exact))
+                || matches!(lanewise(name), Some((Lanewise::Float(op), _))
+                    if op.basis != Basis::Exact || Output::of(inst).omod != 0))
 }
 
 /// The state on entry to each case of `cases` that a path from the first

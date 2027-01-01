@@ -147,6 +147,40 @@ fn unsigned_bytes_are_written_as_they_are_without_the_table() {
     assert!(!lowered.hlsl().contains("UNORM8"));
 }
 
+/// Half floats alone, and beside each other kind: one read a dword, the word
+/// by its shift, widened by the function of `v_cvt_f32_f16`.
+#[test]
+fn half_floats_are_widened_from_the_words_of_two_dwords() {
+    let mut fetch = three_fetch();
+    fetch.inputs[2].format = Format::Float16x4;
+    fetch.inputs[2].used = XYZW;
+    let lowered = lower_lane_fetching(&CALL_THEN_READ_V4, STEP_LIMIT, &fetch, false);
+    let hlsl = lowered.hlsl();
+    for declared in [
+        "static const uint FETCH_OFFSETS[6] = { 0u, 4u, 8u, 12u, 16u, 20u };",
+        "static const uint FETCH_AT[11] = { 0u, 4u, 8u, 12u, 12u, 12u, 12u, 16u, 16u, 20u, 20u };",
+        "static const uint FETCH_SHIFT[11] = { 0u, 0u, 0u, 0u, 8u, 16u, 24u, 0u, 16u, 0u, 16u };",
+        "static const uint FETCH_KIND[11] = { 0u, 0u, 0u, 1u, 1u, 1u, 1u, 3u, 3u, 3u, 3u };",
+    ] {
+        assert!(hlsl.contains(declared), "{declared}");
+    }
+    let float = "FETCH_KIND[k] == 0u ? word : ";
+    let bytes = "FETCH_KIND[k] == 1u ? UNORM8[byte] : ";
+    let half = "widened_half(word >> FETCH_SHIFT[k])";
+    let written = |fetch: &_, value: String| {
+        let lowered = lower_lane_fetching(&CALL_THEN_READ_V4, STEP_LIMIT, fetch, false);
+        let text = fetch_text(&lowered);
+        let store = format!("st(FETCH_TO[k] + lane, {value});");
+        assert!(text.contains(&store), "{store}\n{text}");
+    };
+    written(&fetch, format!("{float}{bytes}{half}"));
+    fetch.inputs[0].format = Format::Uint8x4;
+    let unsigned = "FETCH_KIND[k] == 2u ? byte : ";
+    written(&fetch, format!("{float}{bytes}{unsigned}{half}"));
+    fetch.inputs.drain(..2);
+    written(&fetch, format!("{float}{half}"));
+}
+
 #[test]
 fn the_fetch_reads_each_used_component_by_its_format() {
     let lowered = lower_lane_fetching(&CALL_THEN_READ_V4, STEP_LIMIT, &three_fetch(), false);
@@ -391,11 +425,14 @@ fn a_draw_entry_is_lowered_with_its_plan_once_the_scan_passes() {
 
 /// What this proves (§12.4 step 93): a vertex entry asked for wide is so
 /// whether its fetch is taken, refused or not tried, and stops where the
-/// narrow one does.
+/// narrow one does; and a fetch taken is the narrow one's, half floats among
+/// its inputs (step 96).
 #[test]
 fn a_wide_vertex_entry_declares_every_region_fetching_or_not() {
     let layout: InputLayout = Ok(three_layout());
+    let halves: InputLayout = Ok(changed(2, |e| e.format = R16G16B16A16_FLOAT));
     for (program, layout) in [
+        (CALL_THEN_READ_V4, Some(&halves)),
         (CALL_THEN_READ_V4, Some(&layout)),
         ([CALL, READ_S4, ENDPGM], Some(&layout)),
         (CALL_THEN_READ_V4, None),
@@ -404,6 +441,11 @@ fn a_wide_vertex_entry_declares_every_region_fetching_or_not() {
         let ((narrow, tried), (wide, wide_tried)) = (made(false), made(true));
         assert_eq!(tried, wide_tried);
         assert_eq!(refusals(&narrow), refusals(&wide));
+        if let Some(Ok(_)) = tried {
+            let text = fetch_text(&wide);
+            assert_eq!(text, fetch_text(&narrow));
+            assert_eq!(text.contains("widened_half("), layout == Some(&halves));
+        }
         let regions = |lowered: &Lowered| {
             let launch = Launch {
                 vertex_index: Some(VERTEX_INDEX),

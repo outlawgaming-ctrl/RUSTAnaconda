@@ -30,11 +30,14 @@
 //! hardware reference exists. The lowering emits [`unorm8_table`] and
 //! runs no float arithmetic, so both sides are bit-equal by construction.
 //! An unsigned byte ([`Format::Uint8x4`]) is the byte zero-extended,
-//! exact on both sides.
+//! exact on both sides. A half float ([`Format::Float16x4`]) is widened
+//! as `v_cvt_f32_f16` widens it, exactly but for what becomes of a NaN,
+//! which is that opcode's inference.
 
 use crate::jump::{link_destination, CALL_REGISTER};
 use crate::launch::LANE_NOT_LAUNCHED;
 use crate::memory::{DWORD_BYTES, NOT_GIVEN};
+use crate::vector::widened;
 use crate::{Refusal, Wave64, LANES};
 use anaconda_rdna::Instruction;
 
@@ -44,6 +47,12 @@ pub const FETCH_ALIGNMENT: u32 = DWORD_BYTES as u32;
 
 /// The bytes of one 32-bit float component the fetch reads.
 pub const FLOAT_BYTES: u32 = DWORD_BYTES as u32;
+
+/// The bytes of one half float component the fetch reads.
+pub const HALF_BYTES: u32 = 2;
+
+/// The components of [`Format::Float16x4`].
+pub const HALF_COMPONENTS: u8 = 4;
 
 /// The bytes of one normalised 8-bit component the fetch reads.
 pub const UNORM8_BYTES: u32 = 1;
@@ -86,6 +95,9 @@ pub enum Format {
     Unorm8x4,
     /// Four unsigned bytes in one dword, x in byte 0, each zero-extended.
     Uint8x4,
+    /// Four half floats in two dwords, x in the low word of the first, each
+    /// widened to a single float.
+    Float16x4,
 }
 
 impl Format {
@@ -94,6 +106,7 @@ impl Format {
         match self {
             Format::Float32 { components } => components,
             Format::Unorm8x4 | Format::Uint8x4 => UNORM8_COMPONENTS,
+            Format::Float16x4 => HALF_COMPONENTS,
         }
     }
 
@@ -102,6 +115,7 @@ impl Format {
         match self {
             Format::Float32 { components } => u32::from(components) * FLOAT_BYTES,
             Format::Unorm8x4 | Format::Uint8x4 => u32::from(UNORM8_COMPONENTS) * UNORM8_BYTES,
+            Format::Float16x4 => u32::from(HALF_COMPONENTS) * HALF_BYTES,
         }
     }
 }
@@ -304,6 +318,9 @@ impl Wave64 {
                         Format::Uint8x4 => {
                             u32::from((dword(0)? >> (u32::from(c) * u8::BITS)) as u8)
                         }
+                        Format::Float16x4 => {
+                            widened(dword(c / 2)? >> (u32::from(c % 2) * u16::BITS))
+                        }
                     };
                     fetched.push((input.first_vgpr + c, lane, value));
                 }
@@ -486,6 +503,58 @@ mod tests {
                 assert_eq!(wave.vgpr(COLOUR_VGPR + c as u8, lane), want);
             }
         }
+    }
+
+    /// Four half floats in two dwords: 1.0 and -2.0, then the smallest
+    /// denormal and a NaN of the smallest payload. Four single floats beside
+    /// them are fetched as they are.
+    #[test]
+    fn half_floats_are_widened_and_four_floats_fetched() {
+        const HALVES: [u32; 2] = [0xc000_3c00, 0x7c01_0001];
+        const WIDE: [u32; 4] = [0x3f80_0000, 0xc000_0000, 0x3380_0000, 0x7fc0_2000];
+        const FLOATS: [u32; 4] = [1, 2, 3, 4];
+        const HALVES_AT: u32 = FLOATS.len() as u32 * FLOAT_BYTES;
+        let input = |first_vgpr, used, format, offset| Input {
+            first_vgpr,
+            used,
+            format,
+            offset,
+        };
+        let floats = Format::Float32 { components: 4 };
+        let of = |used| Fetch {
+            inputs: vec![
+                input(POSITION_VGPR, XYZW, floats, 0),
+                input(POSITION_VGPR + 4, used, Format::Float16x4, HALVES_AT),
+            ],
+            vertex_id: true,
+            instance_id: false,
+        };
+        let stride = HALVES_AT + HALVES.len() as u32 * FLOAT_BYTES;
+        let main = program(&[CALL, ENDPGM]);
+        // With y and z unused, too: each half by its own place.
+        for used in [XYZW, 0b1001] {
+            let (mut wave, fetch) = (wave(), of(used));
+            wave.exec = 1;
+            wave.memory.dwords = [&FLOATS[..], &HALVES].concat();
+            let fetching = Fetching {
+                fetch: &fetch,
+                buffer: Buffer::checked(ADDRESS, stride, stride, stride).unwrap(),
+                vertex_indices: [0; LANES],
+            };
+            assert_eq!(run(&mut wave, &main, fetching), Ok(2));
+            for c in 0..HALF_COMPONENTS {
+                let at = usize::from(c);
+                assert_eq!(wave.vgpr(POSITION_VGPR + c, 0), FLOATS[at]);
+                let want = if used >> c & 1 == 1 {
+                    WIDE[at]
+                } else {
+                    UNTOUCHED
+                };
+                assert_eq!(wave.vgpr(POSITION_VGPR + 4 + c, 0), want, "{c}");
+            }
+        }
+        let halves = of(XYZW).inputs[1];
+        assert!(halves.within(stride) && !halves.within(stride - 1));
     }
 
     #[test]

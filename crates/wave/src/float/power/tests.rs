@@ -2,6 +2,7 @@
 //! apart (correctly rounded, from 60-digit logarithms and powers), and the
 //! host's double-precision `log2` and `exp2` over a sweep of inputs.
 
+use super::super::tests::units_off;
 use super::*;
 
 const MINUS: u32 = SIGN;
@@ -69,13 +70,6 @@ fn the_special_values_and_worked_results_are_given() {
     for (input, want) in EXPS {
         assert_eq!(exp(input), want, "exp2 {input:#010x}");
     }
-}
-
-/// How far `got` is from `want`, in units in the last place of a single
-/// float of `want`'s exponent.
-fn units_off(got: u32, want: f64) -> f64 {
-    let unit = 2f64.powi(want.abs().log2().floor() as i32 - FRACTION_BITS as i32);
-    (f64::from(f32::from_bits(got)) - want).abs() / unit
 }
 
 /// The bound every swept result keeps: the rounding's half a unit, and

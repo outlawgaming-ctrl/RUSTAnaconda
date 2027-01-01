@@ -617,14 +617,66 @@ fn an_opcode_gives_exactly_the_refusals_it_lists() {
         for refusal in op.refusals {
             assert!(REFUSALS.iter().any(|(_, known)| known == refusal), "{name}");
         }
-        // A clamp adds its own once, last.
-        let clamped = op.stops(true);
-        assert_eq!(op.stops(false), op.refusals, "{name}");
-        assert_eq!(clamped.iter().filter(|r| **r == SIGNED_ZERO).count(), 1);
-        if !op.refusals.contains(&SIGNED_ZERO) {
-            assert_eq!(clamped.last(), Some(&SIGNED_ZERO), "{name}");
+        // What an output modifier and a clamp do adds its own, each once:
+        // what the grid's values, taken as results, give.
+        for (omod, clamp) in (0..4).flat_map(|omod| [(omod, false), (omod, true)]) {
+            let output = Output { omod, clamp };
+            let stops = op.stops(output);
+            let (own, added) = stops.split_at(op.refusals.len());
+            assert_eq!(own, op.refusals, "{name}");
+            let mut given: Vec<Refusal> = Vec::new();
+            let results = GRID
+                .iter()
+                .filter(|bits| !is_nan(**bits) && !is_denormal(**bits));
+            for refusal in results.filter_map(|bits| output.apply(*bits).err()) {
+                if !own.contains(&refusal) && !given.contains(&refusal) {
+                    given.push(refusal);
+                }
+            }
+            assert!(
+                added.iter().all(|stop| given.contains(stop)),
+                "{name}: {added:?}"
+            );
+            assert_eq!(added.len(), given.len(), "{name}: {output:?}");
         }
     }
+}
+
+#[test]
+fn an_output_modifier_moves_the_exponent_and_clears_a_zeros_sign() {
+    for (omod, steps) in [(0, 0), (1, 1), (2, 2), (3, -1)] {
+        let output = Output { omod, clamp: false };
+        for sign in [0, SIGN] {
+            let of = |bits: u32| output.apply(bits | sign);
+            let zero = if omod == 0 { sign } else { 0 };
+            assert_eq!(of(0), Ok(zero), "{omod}");
+            for exponent in 1..=254 {
+                for fraction in [0, 1, 0x55_5555, 0x7f_ffff] {
+                    let bits = (exponent as u32) << 23 | fraction;
+                    let want = match (exponent + steps, fraction) {
+                        (255.., _) => Ok(INFINITY | sign),
+                        (..=0, _) | (1, 0) if steps < 0 => Err(DENORMAL),
+                        (moved, _) => Ok((moved as u32) << 23 | fraction | sign),
+                    };
+                    assert_eq!(of(bits), want, "{omod} of {bits:#x}");
+                }
+            }
+            let infinite = match omod {
+                3 => Err(HALVED_INFINITY),
+                _ => Ok(INFINITY | sign),
+            };
+            assert_eq!(of(INFINITY), infinite, "{omod}");
+        }
+    }
+    // The clamp comes after: 0.75 twice is more than 1, and a zero has no
+    // sign left to refuse.
+    let twice = Output {
+        omod: 1,
+        clamp: true,
+    };
+    assert_eq!(twice.apply(0x3f40_0000), Ok(ONE));
+    assert_eq!(twice.apply(MINUS_ZERO), Ok(0));
+    assert_eq!(twice.apply(MAX), Ok(ONE));
 }
 
 #[test]
@@ -642,6 +694,9 @@ fn the_opcodes_that_round_or_stand_in_are_the_ones_named() {
             "v_mul_f32",
             "v_mul_legacy_f32",
             "v_fma_f32",
+            "v_fmaak_f32",
+            "v_fmamk_f32",
+            "v_fma_legacy_f32",
             "v_fmac_f32",
             "v_fract_f32",
             "v_cvt_f32_i32",
@@ -656,7 +711,9 @@ fn the_opcodes_that_round_or_stand_in_are_the_ones_named() {
             "v_rsq_f32",
             "v_sqrt_f32",
             "v_exp_f32",
-            "v_log_f32"
+            "v_log_f32",
+            "v_sin_f32",
+            "v_cos_f32"
         ]
     );
     // Only a float result is clamped: not the conversions to integers.
@@ -681,25 +738,13 @@ fn the_opcodes_that_round_or_stand_in_are_the_ones_named() {
     );
 }
 
-#[test]
-fn a_half_float_widens_exactly_or_to_what_is_refused() {
-    let widened = [
-        // 1, -2, the largest half (65504), the smallest normal (2^-14).
-        (0x3c00, ONE),
-        (0xc000, 0xc000_0000),
-        (0x7bff, 0x477f_e000),
-        (0x0400, 0x3880_0000),
-        (0x0000, ZERO),
-        (0x8000, MINUS_ZERO),
-        (0x7c00, INF),
-        (0xfc00, MINUS_INF),
-        // A denormal stays one, and a NaN a NaN, with their signs.
-        (0x0001, TINIEST),
-        (0x83ff, TINIEST | SIGN),
-        (0x7e00, QUIET),
-        (0xfc01, QUIET | SIGN),
-    ];
-    for (half, single) in widened {
-        assert_eq!(of_half(half), single, "{half:#06x}");
+/// How far `got` is from `want`, in units in the last place of a single
+/// float of `want`'s exponent; for a `want` of 0, `got`'s own size.
+pub(super) fn units_off(got: u32, want: f64) -> f64 {
+    let got = f64::from(f32::from_bits(got));
+    if want == 0.0 {
+        return got.abs();
     }
+    let unit = 2f64.powi(want.abs().log2().floor() as i32 - (f32::MANTISSA_DIGITS - 1) as i32);
+    (got - want).abs() / unit
 }

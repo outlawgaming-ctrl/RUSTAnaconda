@@ -1,8 +1,10 @@
 //! What lowering an image access needs to know before it writes one
 //! (docs/shader-draw-form.md §11.10; the image sample plan's PR 4 and its
 //! second amendment): where the T# is loaded from, and whether each
-//! coordinate comes straight from an interpolation, so its screen gradient
-//! can be formed from the barycentrics' derivatives.
+//! coordinate comes straight from an interpolation, so a wave of one lane
+//! can form its screen gradient from the barycentrics' derivatives. A
+//! pixel's wave of its whole quad (§11.7) needs no such rule: it takes each
+//! gradient from its lanes' coordinates.
 //!
 //! The lowered access (`emit.rs`) runs exactly as `anaconda_wave::image`
 //! does, for the image the launch block names for its T#'s place: it
@@ -23,8 +25,8 @@
 //! The rule for the coordinates ([`coordinates`]) is the interpreter's
 //! ([`anaconda_wave::input::Tag`]) made static, and stricter: it holds
 //! only in the program's entry block, so a sample past a branch or a join
-//! stops here with `launch::LOD_FROM_QUAD` where the interpreter's
-//! per-lane marks may still let it run.
+//! stops a wave of one lane here with `launch::LOD_FROM_QUAD` where the
+//! interpreter's per-lane marks may still let it run.
 
 use crate::compute::WRITABLE_MEMORY_REGISTERS;
 use crate::emit::Reached;
@@ -249,7 +251,7 @@ fn writes_vgpr(inst: &Instruction, reg: u8) -> bool {
 
 /// Whether `inst` may write EXEC: a destination naming it, an EXEC
 /// operation (`s_and_saveexec_b64` and the others), or a `v_cmpx`.
-fn writes_exec(inst: &Instruction) -> bool {
+pub(crate) fn writes_exec(inst: &Instruction) -> bool {
     let name = base_name(inst.info.name);
     let named = destinations(inst).into_iter().any(|op| {
         Register::written(inst, op)
@@ -631,12 +633,12 @@ bool image_chooses(uint at, uint last)
 }
 
 // What an image_sample reads through the S# at state dword `at`, of an image
-// of `dims` texels and `last` levels after that one, at coordinates of
-// attribute gradients p10 and p20 where the barycentrics' screen derivatives
-// are `d`: as anaconda_wave::image::Reads::chosen has it, in its order of
-// operations. False for a footprint that has no finite square, which is not
-// looked at where there is nothing to choose.
-bool image_reads(uint at, float4 d, float2 p10, float2 p20, uint2 dims, uint last, out ImageReads reads)
+// of `dims` texels and `last` levels after that one, where the coordinates
+// change by along_x and along_y to the next pixel: as
+// anaconda_wave::image::Reads::chosen has it, in its order of operations.
+// False for a footprint that has no finite square, which is not looked at
+// where there is nothing to choose.
+bool image_reads(uint at, float2 along_x, float2 along_y, uint2 dims, uint last, out ImageReads reads)
 {
     reads = IMAGE_ONE;
     if (!image_chooses(at, last))
@@ -644,8 +646,6 @@ bool image_reads(uint at, float4 d, float2 p10, float2 p20, uint2 dims, uint las
         return true;
     }
     uint most = image_aniso_ratio(at);
-    precise float2 along_x = p10 * d.x + p20 * d.y;
-    precise float2 along_y = p10 * d.z + p20 * d.w;
     precise float2 x = along_x * float2(dims);
     precise float2 y = along_y * float2(dims);
     precise float2 squared = float2(x.x * x.x + x.y * x.y, y.x * y.x + y.y * y.y);

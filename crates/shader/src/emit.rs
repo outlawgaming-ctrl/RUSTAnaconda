@@ -19,7 +19,11 @@
 //! any other. A pixel's wave of one lane ([`Emitter::pixel_quads`]) may
 //! widen EXEC to its lane's quad: its lane bodies read the launched lanes
 //! only (`lane_exec()`), and what a helper lane would hand on stops by
-//! name after those two (docs/shader-draw-form.md §11.2).
+//! name after those two (docs/shader-draw-form.md §11.2). A pixel's wave of
+//! its whole quad (§11.7) holds the helpers as lanes of its own: nothing
+//! stops for them, a move inside the quad runs
+//! (`anaconda_wave::launch::stays_in_quad`), and an image sample's footprint
+//! is the difference of the quad's own coordinates.
 //!
 //! A vertex program lowered with a fetch ([`Emitter::fetching`], design
 //! vertex-fetch.md F5, vertex fetch 6b) has its `s_swappc_b64` at dword 0
@@ -38,9 +42,7 @@ use crate::state::{
 };
 use crate::{Cost, COMPUTE_REGIONS_FIRST};
 use anaconda_rdna::table::{Field, LiteralClass};
-use anaconda_rdna::{
-    decode_wave, Encoding, InputMods, Instruction, Modifiers, Operand, Value, Wave,
-};
+use anaconda_rdna::{decode_wave, Encoding, Instruction, Modifiers, Operand, Value, Wave};
 use anaconda_wave::access::{vgpr, LaneSource, Register, Source, DWORD_BITS};
 use anaconda_wave::export::{Plan, REPEATED};
 use anaconda_wave::fetch::{self, unorm8_table, Format, FETCH_RANGE, UNORM8_VALUES};
@@ -74,20 +76,20 @@ use anaconda_wave::memory::{
 use anaconda_wave::mesh::SECOND_ALLOC;
 use anaconda_wave::mix::{self, Part};
 use anaconda_wave::scalar::{
-    self, destination, immediate, is_64, set_mode, Condition, Control, Saved, ADD_CONSTANT,
-    CLEAR_BIT, CLEAR_BIT_64, CONDITIONAL_MOVE, CONDITIONAL_MOVE_64, COUNTER_WAITS, EXTRACT_FIELD,
-    EXTRACT_SIGNED_FIELD, FIELD_WIDTH, MOVE_CONSTANT, MULTIPLY_CONSTANT, PURE, SET_BIT, SET_BIT_64,
-    SET_REGISTER, SIGNED_FIELD_END,
+    self, compare_constant, compared_constant, destination, immediate, is_64, set_mode, Condition,
+    Control, Saved, ADD_CONSTANT, CLEAR_BIT, CLEAR_BIT_64, CONDITIONAL_MOVE, CONDITIONAL_MOVE_64,
+    COUNTER_WAITS, EXTRACT_FIELD, EXTRACT_SIGNED_FIELD, FIELD_WIDTH, MOVE_CONSTANT,
+    MULTIPLY_CONSTANT, PURE, SET_BIT, SET_BIT_64, SET_REGISTER, SIGNED_FIELD_END,
 };
 use anaconda_wave::sdwa::{self, SubDword, Unused};
 use anaconda_wave::store::{
     Atomic, LaneWrite, WriteOp, ATOMIC_RETURN, SHARED_BARRIER, STORE_CHANNELS, STORE_SELECT,
 };
 use anaconda_wave::vector::{
-    clamps, dpp16_ctrl, lanewise, rests_on_half_mode, split, Lanewise, MASK_BIT_OF_DISABLED_LANE,
+    dpp16_ctrl, lanewise, rests_on_half_mode, split, Lanewise, MASK_BIT_OF_DISABLED_LANE,
     MASK_SOURCE,
 };
-use anaconda_wave::{base_name, branch_target, Error, Refusal, Wave64, HALF_LANES};
+use anaconda_wave::{base_name, branch_target, Error, Refusal, Wave64, HALF_LANES, QUAD_LANES};
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -470,8 +472,9 @@ pub(crate) struct Emitter<'a> {
     /// The float opcode, by number, the case being made asks the float
     /// unit for.
     float_pass: Option<usize>,
-    /// Whether the waves are a pixel's, with helper lanes in the launched
-    /// lanes' quads (`Wave64::pixel_quads`).
+    /// Whether the waves are a pixel's (`Wave64::pixel_quads`): the lanes of
+    /// the launched lanes' quads that are not launched are helper lanes, none
+    /// where whole quads are.
     pub(crate) pixel_quads: bool,
     /// What is known of the image accesses, once a first lowering found
     /// them (`crate::sample::facts`); `None` in that first
@@ -621,11 +624,17 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// Whether the waves are a pixel's that hold every lane of their quads.
+    fn holds_quads(&self) -> bool {
+        self.pixel_quads && self.layout.lanes() % QUAD_LANES == 0
+    }
+
     /// The refusal `inst` gets while a helper lane is active
     /// (`launch::refusal_with_helpers`), and the test of the state for
     /// it; `None` in waves that have no helpers.
     fn helper_test(&self, inst: &Instruction) -> Option<(Refusal, &'static str)> {
-        let refusal = refusal_with_helpers(inst).filter(|_| self.pixel_quads)?;
+        let helpers = self.pixel_quads && !self.holds_quads();
+        let refusal = refusal_with_helpers(inst).filter(|_| helpers)?;
         let test = if refusal == HELPER_FIRST {
             FIRST_LANE_HELPER
         } else {
@@ -710,8 +719,9 @@ impl<'a> Emitter<'a> {
         // A wave not launched whole refuses first what no such wave runs,
         // then a lane instruction run with a lane active that was not
         // launched (`Wave64::launch_refusal`).
-        let partial = self.layout.lanes() < self.wave.lanes();
-        if let Some(refusal) = refusal_unlaunched(inst).filter(|_| partial) {
+        let lanes = self.layout.lanes();
+        let partial = lanes < self.wave.lanes();
+        if let Some(refusal) = refusal_unlaunched(inst, lanes).filter(|_| partial) {
             self.stops_always(at, inst, next, successors);
             return self.stop(refused(refusal));
         }
@@ -752,7 +762,7 @@ impl<'a> Emitter<'a> {
             Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 => {
                 self.vector(at, inst, name)
             }
-            Encoding::Vop3p if name == mix::NAME => self.mix(inst),
+            Encoding::Vop3p => self.mix(inst, name),
             Encoding::Ds => self.data_share(at, inst, name),
             Encoding::Exp => self.exported(inst),
             Encoding::Smem => self.scalar_load(inst, name),
@@ -982,8 +992,15 @@ impl<'a> Emitter<'a> {
                     Err(reg) => format!("ld({}u + lane)", self.layout.vgpr(reg)),
                 };
                 let float = interpolation_op();
-                let gather = self.float_gather(inst, name, &float, false, &addend, refusals.len());
-                refusals.extend(float.stops(false));
+                let gather = self.float_gather(
+                    inst,
+                    name,
+                    &float,
+                    float::Output::default(),
+                    &addend,
+                    refusals.len(),
+                );
+                refusals.extend(float.refusals);
                 compute += &format!("uint2 written = {ZERO};\n");
                 let value = match read.placed() {
                     Some(sub) => sdwa_place(
@@ -1428,9 +1445,9 @@ impl<'a> Emitter<'a> {
     /// checked holds the T#'s levels, of its size and format; for a T# of
     /// several levels, an S# the access does not run through
     /// (`SAMPLER_FORM`). Then, lane by lane, an `image_sample`'s levels and
-    /// taps where it has several to choose from, by the footprint its
-    /// coordinates' analytic gradients give (`launch::LOD_FROM_QUAD` with
-    /// none or one not finite), and the filtered or gathered texels, a NaN
+    /// taps where it has several to choose from, by its footprint
+    /// ([`Emitter::gradients`]; `launch::LOD_FROM_QUAD` with none or one not
+    /// finite), and the filtered or gathered texels, a NaN
     /// coordinate or one too large to snap refused (`float::NAN`), or the
     /// texel its integer coordinates name, 0 past the image's edge
     /// (`crate::sample::image_text`). A store writes each active
@@ -1513,17 +1530,16 @@ impl<'a> Emitter<'a> {
                 t = access.texture
             );
         }
-        // shortcut: a pixel wave holding whole quads would take the
-        // footprint from them; no lowering launches one.
-        let whole = self.pixel_quads && self.layout.lanes() == self.wave.lanes();
-        let sampled = access.op == ImageOp::Sample && !whole;
-        let analytic = traced.coordinates.filter(|_| sampled);
-        if let (ImageOp::Sample, None, Some(sampler)) = (access.op, analytic, access.sampler) {
+        let place = self.coordinates(&access);
+        let gradients = match access.op {
+            ImageOp::Sample => self.gradients(access.address, traced.coordinates),
+            _ => None,
+        };
+        if let (ImageOp::Sample, None, Some(sampler)) = (access.op, &gradients, access.sampler) {
             before += &format!(
                 "if (refused == 0u && image_chooses({sampler}u, last))\n{{\nrefused = {footprint}u;\n}}\n"
             );
         }
-        let place = self.coordinates(&access);
         let lanes = match access.op {
             ImageOp::Store => String::new(),
             ImageOp::Load => {
@@ -1540,10 +1556,9 @@ impl<'a> Emitter<'a> {
                     ImageOp::GatherZero => self.texel_loaded(0..usize::from(GATHER_TEXELS)),
                     _ => self.texel_loaded(access.channels()),
                 };
-                if let (Some(channels), Some(sampler)) = (analytic, access.sampler) {
-                    let gradients = self.gradients(channels);
+                if let (Some(gradients), Some(sampler)) = (gradients, access.sampler) {
                     format!(
-                        "{gradients}ImageReads reads;\nuint4 bits;\nif (!image_reads({sampler}u, d, p10, p20, dims, last, reads))\n{{\nrefused = {footprint}u;\n}}\nelse if (!image_filtered({image}, {place}, dims, s, blends, reads, bits))\n{{\nrefused = {nan}u;\n}}\nelse\n{{\n{loaded}}}\n"
+                        "{gradients}ImageReads reads;\nuint4 bits;\nif (!image_reads({sampler}u, along_x, along_y, dims, last, reads))\n{{\nrefused = {footprint}u;\n}}\nelse if (!image_filtered({image}, {place}, dims, s, blends, reads, bits))\n{{\nrefused = {nan}u;\n}}\nelse\n{{\n{loaded}}}\n"
                     )
                 } else {
                     let bits = match access.op {
@@ -1636,12 +1651,27 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// What the footprint of an image sample whose u and v are interpolated
-    /// from attribute channels `channels` is formed from, for lane `lane`:
-    /// the barycentrics' derivatives it was launched with, `d`, and the two
-    /// coordinates' gradients along them, `p10` and `p20`
-    /// (`anaconda_wave::image::derivative`).
-    fn gradients(&mut self, channels: [(u8, u8); 2]) -> String {
+    /// The footprint of lane `lane`'s image sample at the coordinates in
+    /// VGPRs `address`, `along_x` and `along_y`, as the interpreter's
+    /// `Wave64::footprint` takes it: from its quad's lanes where the wave
+    /// holds them, else from the attribute channels `traced` the coordinates
+    /// are interpolated from and the barycentrics' derivatives the wave was
+    /// launched with (`anaconda_wave::image::derivative`). `None` with
+    /// neither.
+    fn gradients(&mut self, address: [u8; 2], traced: Option<[(u8, u8); 2]>) -> Option<String> {
+        if self.holds_quads() {
+            let [u, v] = address.map(|reg| self.layout.vgpr(reg));
+            // The quad's lanes are its top left, top right, bottom left and
+            // bottom right pixels.
+            return Some(format!(
+                "uint left = lane - lane % QUAD_LANES;
+float2 at_left = asfloat(uint2(ld({u}u + left), ld({v}u + left)));
+precise float2 along_x = asfloat(uint2(ld({u}u + left + 1u), ld({v}u + left + 1u))) - at_left;
+precise float2 along_y = asfloat(uint2(ld({u}u + left + 2u), ld({v}u + left + 2u))) - at_left;
+"
+            ));
+        }
+        let channels = traced?;
         let mut slot = |slot| self.layout.slot(slot);
         let d: Vec<String> = (0..DERIVATIVES as u8)
             .map(|k| format!("ld({}u + lane)", slot(Slot::Derivative(k))))
@@ -1654,13 +1684,15 @@ impl<'a> Emitter<'a> {
             (va, vc, Param::P20),
         ]
         .map(|(attr, chan, param)| slot(Slot::Attribute(attr, chan, param)));
-        format!(
+        Some(format!(
             "float4 d = asfloat(uint4({}));
 float2 p10 = asfloat(uint2(ld({u10}u + lane), ld({v10}u + lane)));
 float2 p20 = asfloat(uint2(ld({u20}u + lane), ld({v20}u + lane)));
+precise float2 along_x = p10 * d.x + p20 * d.y;
+precise float2 along_y = p10 * d.z + p20 * d.w;
 ",
             d.join(", ")
-        )
+        ))
     }
 
     /// An EXP instruction: its fields, EXEC and each source's lanes are
@@ -1763,7 +1795,8 @@ float2 p20 = asfloat(uint2(ld({u20}u + lane), ld({v20}u + lane)));
         // SDWA's fields (`anaconda_wave::sdwa`), on lane-wise integer
         // opcodes and the conversions of an integer to a float and between
         // float sizes only: the interpreter refuses it elsewhere. A half
-        // float result has them without SDWA.
+        // float result has them without SDWA, and so do the sources of
+        // `v_pack_b32_f16`, by op_sel.
         let sub_dword = SubDword::of(inst, op).ok()?;
         let selects = sub_dword.map_or(String::new(), |sub| {
             let [(a, a_sext), (b, b_sext)] = sub.sources;
@@ -1808,7 +1841,8 @@ float2 p20 = asfloat(uint2(ld({u20}u + lane), ld({v20}u + lane)));
             ),
             Lanewise::Select => result("lane_bit(mask_in, lane) ? b : a"),
             Lanewise::Float(float) => {
-                let gather = self.float_gather(inst, name, &float, clamps(inst), &c, 0);
+                let output = float::Output::of(inst);
+                let gather = self.float_gather(inst, name, &float, output, &c, 0);
                 format!(
                     "{gather}if (why == 0u)\n{{\n{}}}\n",
                     result(&placed("value".to_string()))
@@ -1846,7 +1880,7 @@ float2 p20 = asfloat(uint2(ld({u20}u + lane), ld({v20}u + lane)));
         // is the only one here.
         let unestablished = match op {
             Lanewise::Checked(_, refusal) => vec![refusal],
-            Lanewise::Float(float) => float.stops(clamps(inst)),
+            Lanewise::Float(float) => float.stops(float::Output::of(inst)),
             Lanewise::FloatCompare(relations) => float::compare_refusals(relations).to_vec(),
             _ => Vec::new(),
         };
@@ -1860,10 +1894,12 @@ float2 p20 = asfloat(uint2(ld({u20}u + lane), ld({v20}u + lane)));
         })
     }
 
-    /// `v_fma_mix_f32` (`anaconda_wave::mix`): each source read whole, its
-    /// part widened, then its abs and neg, and the float unit's fused
-    /// multiply-add of the three, clamped where the instruction says.
-    fn mix(&mut self, inst: &Instruction) -> Option<Body> {
+    /// A fused multiply-add of mixed precision (`anaconda_wave::mix`): each
+    /// source read whole, its part widened, then its abs and neg, and the
+    /// float unit's fused multiply-add of the three, clamped where the
+    /// instruction says and rounded into a word for a half-float result.
+    fn mix(&mut self, inst: &Instruction, name: &str) -> Option<Body> {
+        let written = mix::result(name)?.written();
         self.cost.lane_loops += 1;
         let parts = mix::parts(inst).ok()?;
         let (destinations, sources) = split(inst);
@@ -1873,38 +1909,38 @@ float2 p20 = asfloat(uint2(ld({u20}u + lane), ld({v20}u + lane)));
         let mut values = Vec::new();
         let everies = ["every_a", "every_b", "every_c"];
         for ((source, part), every) in sources.iter().zip(parts).zip(everies) {
-            let whole = Operand {
-                input: InputMods::default(),
-                ..source.clone()
-            };
-            let bits = self.lane_source(inst, &whole, every, &mut compute)?;
+            let bits = self.lane_source(inst, &mix::whole(source, part), every, &mut compute)?;
             let single = match part {
                 Part::Single => bits,
-                Part::LowHalf => format!("float_of_half({bits} & 0xffffu)"),
-                Part::HighHalf => format!("float_of_half({bits} >> 16u)"),
+                Part::LowHalf => format!("widened_half({bits})"),
+                Part::HighHalf => format!("widened_half({bits} >> 16u)"),
             };
             let (abs, neg) = (source.input.abs, source.input.neg);
             values.push(format!("float_modified({single}, {abs}, {neg})"));
         }
-        let clamp = matches!(inst.modifiers, Modifiers::Vop3p { clamp: true, .. });
+        let output = float::Output::of(inst);
         let fused = float::FUSED;
-        let gather = self.float_gather(inst, mix::NAME, &fused, clamp, &values[2], 0);
+        let gather = self.float_gather(inst, mix::NAME, &fused, output, &values[2], 0);
+        let value = written.map_or("value".to_string(), |word| {
+            let rounded = format!("half_rounded(value, {TOWARD_ZERO})");
+            sdwa_place(&rounded, word, &format!("ld({first}u + lane)"))
+        });
         let lane = format!(
-            "uint a = {};\nuint b = {};\n{gather}if (why == 0u)\n{{\nlane_result[lane] = value;\nwritten |= lane_mask(lane);\n}}\n",
+            "uint a = {};\nuint b = {};\n{gather}if (why == 0u)\n{{\nlane_result[lane] = {value};\nwritten |= lane_mask(lane);\n}}\n",
             values[0], values[1]
         );
         compute += &each_active_lane(&lane);
         Some(Body {
             compute,
             commit: format!("write_lanes({first}u, written);\n"),
-            refusals: fused.stops(clamp),
+            refusals: fused.stops(output),
         })
     }
 
     /// The lane text that asks the float unit for float opcode `name`
     /// (run as the function `FLOAT_ALIASES` names for it) of `a` and `b`,
     /// declared before it, and `c`, and on the case's second run gives
-    /// `value` and `why`, clamped where `clamp` says, with its refusals
+    /// `value` and `why`, as `output` leaves it, with its refusals
     /// numbered after the body's first `before`. One call of each float
     /// function in the program, in the float unit: FXC inlines every
     /// call, and run 128's 17 inlined fused multiply-adds took 10 s to
@@ -1915,18 +1951,25 @@ float2 p20 = asfloat(uint2(ld({u20}u + lane), ld({v20}u + lane)));
         inst: &Instruction,
         name: &str,
         float: &float::Op,
-        clamp: bool,
+        output: float::Output,
         c: &str,
         before: usize,
     ) -> String {
-        if float.basis != Basis::Exact {
+        if float.basis != Basis::Exact || output.omod != 0 {
             self.approximate.push(inst.info.name);
         }
-        let clamped = if clamp {
-            "if (why == 0u)\n{\nvalue = float_clamp(value, why);\n}\n"
-        } else {
-            ""
-        };
+        let mut after = String::new();
+        for (runs, call) in [
+            (
+                output.omod != 0,
+                format!("float_output(value, {}u, why)", output.omod),
+            ),
+            (output.clamp, "float_clamp(value, why)".to_string()),
+        ] {
+            if runs {
+                after += &format!("if (why == 0u)\n{{\nvalue = {call};\n}}\n");
+            }
+        }
         let called = crate::FLOAT_ALIASES
             .iter()
             .find(|(alias, _)| *alias == name)
@@ -1940,8 +1983,8 @@ float2 p20 = asfloat(uint2(ld({u20}u + lane), ld({v20}u + lane)));
         };
         self.float_pass = Some(number);
         format!(
-            "uint c = {c};\nuint why = 0u;\nuint value = 0u;\nif (float_given)\n{{\nvalue = float_out[lane];\nwhy = float_why[lane];\n}}\nelse\n{{\nfloat_in[lane] = a;\nfloat_in[HELD + lane] = b;\nfloat_in[2u * HELD + lane] = c;\nfloat_lanes |= lane_mask(lane);\n}}\n{clamped}{}",
-            float_refusal(&float.stops(clamp), before)
+            "uint c = {c};\nuint why = 0u;\nuint value = 0u;\nif (float_given)\n{{\nvalue = float_out[lane];\nwhy = float_why[lane];\n}}\nelse\n{{\nfloat_in[lane] = a;\nfloat_in[HELD + lane] = b;\nfloat_in[2u * HELD + lane] = c;\nfloat_lanes |= lane_mask(lane);\n}}\n{after}{}",
+            float_refusal(&float.stops(output), before)
         )
     }
 
@@ -2421,8 +2464,9 @@ const FETCH_REFUSALS: [Refusal; 2] = [FETCH_RANGE, NOT_GIVEN];
 /// it). `commit`, run only when nothing refused, reads again and writes
 /// each used component to its VGPR: a float as it is, a normalised byte
 /// through `UNORM8`, the bit patterns of [`unorm8_table`], so no float
-/// arithmetic runs in HLSL, and an unsigned byte masked out as it is. The
-/// VGPRs it names are placed in `layout`.
+/// arithmetic runs in HLSL, an unsigned byte masked out as it is, and a
+/// half float through `widened_half`. The VGPRs it names are placed in
+/// `layout`.
 fn fetch_function(
     layout: &mut Layout,
     fetch: &fetch::Fetch,
@@ -2432,7 +2476,8 @@ fn fetch_function(
     let index = layout.vgpr(VERTEX_INDEX);
     // Every dword a vertex is read for, by its offset, for the check; and
     // every component written, as (dword offset, VGPR, shift, kind) with
-    // kind 0 a float, 1 a normalised byte, 2 an unsigned byte.
+    // kind 0 a float, 1 a normalised byte, 2 an unsigned byte, 3 a half
+    // float.
     let (mut offsets, mut writes) = (Vec::new(), Vec::new());
     for input in &fetch.inputs {
         for c in input.used_components() {
@@ -2441,6 +2486,10 @@ fn fetch_function(
                 Format::Float32 { .. } => (input.offset + u32::from(c) * fetch::FLOAT_BYTES, 0, 0),
                 Format::Unorm8x4 => (input.offset, u32::from(c) * u8::BITS, 1),
                 Format::Uint8x4 => (input.offset, u32::from(c) * u8::BITS, 2),
+                Format::Float16x4 => {
+                    let dword = u32::from(c / 2) * fetch::FLOAT_BYTES;
+                    (input.offset + dword, u32::from(c % 2) * u16::BITS, 3)
+                }
             };
             if !offsets.contains(&at) {
                 offsets.push(at);
@@ -2534,12 +2583,19 @@ refused = {not_launched};
 {}",
         each_active_lane(&check)
     );
-    let value = match (unorm, writes.iter().any(|w| w.3 == 2)) {
-        (true, true) => "FETCH_KIND[k] == 0u ? word : FETCH_KIND[k] == 1u ? UNORM8[byte] : byte",
-        (true, false) => "FETCH_KIND[k] == 0u ? word : UNORM8[byte]",
-        (false, true) => "FETCH_KIND[k] == 0u ? word : byte",
-        (false, false) => "word",
-    };
+    // A kind past 0 is named only when an input is of it, the last unasked.
+    let mut value = "word".to_string();
+    let mut asked = "FETCH_KIND[k] == 0u ? word : ".to_string();
+    for (kind, read) in [
+        (1, "UNORM8[byte]"),
+        (2, "byte"),
+        (3, "widened_half(word >> FETCH_SHIFT[k])"),
+    ] {
+        if writes.iter().any(|w| w.3 == kind) {
+            value = format!("{asked}{read}");
+            asked += &format!("FETCH_KIND[k] == {kind}u ? {read} : ");
+        }
+    }
     let commit = if components == 0 {
         String::new()
     } else {
@@ -2783,6 +2839,9 @@ fn scalar(inst: &Instruction, name: &str) -> Option<Body> {
     if let Some((operation, _, saved)) = scalar::exec_op(inst) {
         return exec_op(inst, operation, *saved);
     }
+    if let Some((relation, _)) = compare_constant(name) {
+        return compare_with(inst, relation);
+    }
     match name {
         MOVE_CONSTANT => return move_constant(inst),
         MULTIPLY_CONSTANT => return multiply_constant(inst),
@@ -2853,6 +2912,21 @@ fn move_constant(inst: &Instruction) -> Option<Body> {
             value(Source::Constant(constant), false)
         ),
         commit: write(inst, destination(inst).ok()?, "value")?,
+        refusals: Vec::new(),
+    })
+}
+
+/// A compare of the destination field's register with the instruction's
+/// constant, by the function of the compare of two registers, `relation`.
+fn compare_with(inst: &Instruction, relation: &str) -> Option<Body> {
+    let constant = Source::Constant(compared_constant(inst).ok()?.into());
+    Some(Body {
+        compute: format!(
+            "bool scc = false;\n{relation}({}, {}, scc);\n",
+            read(inst, destination(inst).ok()?)?,
+            value(constant, false)
+        ),
+        commit: "st(SCC, scc ? 1u : 0u);\n".to_string(),
         refusals: Vec::new(),
     })
 }

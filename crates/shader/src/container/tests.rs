@@ -18,8 +18,8 @@ const FILLED_RECORD_BYTES: usize = 0x60;
 const NOP: u32 = 0xbf80_0000;
 /// `s_endpgm`.
 const ENDPGM: u32 = 0xbf81_0000;
-/// `v_sin_f32_e32 v0, v1`, which the interpreter refuses.
-const FLOAT_SINE: u32 = 0x7e00_6b01;
+/// `v_sin_f16_e32 v0, v1`, which the interpreter refuses.
+const HALF_SINE: u32 = 0x7e00_c101;
 /// Bytes of the stage record before the code in the test shaders: the
 /// title's records are longer than the two fields read.
 const RECORD_BYTES: usize = 0x40;
@@ -457,16 +457,16 @@ fn a_report_names_the_stage_the_size_and_what_stops_the_program() {
     );
     // The survey line names the stop whole and goes on past it.
     assert_eq!(
-        report(&container(&[FLOAT_SINE, ENDPGM]), true),
+        report(&container(&[HALF_SINE, ENDPGM]), true),
         (
-            "hardware stage 5, 2 dwords, 0 instructions lowered, stops at: v_sin_f32_e32 x1"
+            "hardware stage 5, 2 dwords, 0 instructions lowered, stops at: v_sin_f16_e32 x1"
                 .to_string(),
             vec![
                 "survey: hardware stage 5, 2 dwords, 2 instructions reached | first stops: \
-                 dword 0: v_sin_f32_e32 v0, v1: opcode not run by the reference interpreter | \
-                 stops: v_sin_f32_e32 x1"
+                 dword 0: v_sin_f16_e32 v0, v1: opcode not run by the reference interpreter | \
+                 stops: v_sin_f16_e32 x1"
                     .to_string(),
-                evidence(&[FLOAT_SINE, ENDPGM])
+                evidence(&[HALF_SINE, ENDPGM])
             ]
         )
     );
@@ -481,10 +481,10 @@ fn a_report_names_the_stage_the_size_and_what_stops_the_program() {
     // Not asked for: the program is not lowered, so nothing is said of its
     // stops, and no survey is made.
     assert_eq!(
-        report(&container(&[FLOAT_SINE, ENDPGM]), false),
+        report(&container(&[HALF_SINE, ENDPGM]), false),
         (
             "hardware stage 5, 2 dwords".to_string(),
-            vec![evidence(&[FLOAT_SINE, ENDPGM])]
+            vec![evidence(&[HALF_SINE, ENDPGM])]
         )
     );
 }
@@ -500,10 +500,10 @@ fn a_pipelines_draw_entries_are_made_or_say_why_not() {
     );
     // Each made entry names what stops its program, counted by its stop
     // table, which has a row for each place the lane form stops.
-    let stopping = container(&[FLOAT_SINE, ENDPGM]);
+    let stopping = container(&[HALF_SINE, ENDPGM]);
     assert_eq!(
         report_of(&stopping, &pixel, &one),
-        "draw entries: vertex made (stops at: v_sin_f32_e32 x2), pixel made (runs whole)"
+        "draw entries: vertex made (stops at: v_sin_f16_e32 x2), pixel made (runs whole)"
     );
     // A pixel entry draws to at most seven targets.
     let line = report_of(&shader, &patched_pixel(8), &[ColourFormat::R32; 8]);
@@ -564,9 +564,58 @@ fn a_draw_lowers_its_pixel_with_helper_lanes_and_its_vertex_without() {
     assert!(vertex.hlsl.contains("static const uint HELPERS_LOW = 0u;"));
 }
 
+/// The pixel entry of `program` before the shipped pixel's export.
+fn pixel_entry_of(program: &[u32]) -> DrawEntry {
+    let record = pixel_record_for(1, (IDENTITY_DWORDS + program.len()) as u32);
+    let program = [program, &shipped_pixel_program()].concat();
+    let pixel = container_of(&fssm_with(&[PIXEL_STAGE], &record, &code(&program), &[]));
+    let targets = [ColourFormat::Abgr32];
+    pixel_entry(&pixel, &targets, 0, None, StepLimits::BUILT_IN).unwrap()
+}
+
+/// A pixel program that needs its quad and, of 20 attributes or more, has
+/// a state past the bound of one: [`RIGHT_OF_ROW`](crate::tests::RIGHT_OF_ROW),
+/// `v_mov_b32_e32 vN, v2` to every VGPR, an export of v0 to v3 to every
+/// colour target but mrt0 and every parameter, and the four channels of
+/// `attributes` attributes read by `v_interp_mov_f32_e32 v2, p0`.
+fn large_in_quad(attributes: u32) -> Vec<u32> {
+    use anaconda_rdna::{EXP_MRT_LAST, EXP_PARAM_FIRST, EXP_PARAM_LAST};
+    let moves = (0..256).map(|reg| 0x7e00_0302 | reg << 17);
+    let targets = (1..=EXP_MRT_LAST).chain(EXP_PARAM_FIRST..=EXP_PARAM_LAST);
+    let exports = targets.flat_map(|to| [0xf800_000f | u32::from(to) << 4, 0x0302_0100]);
+    let channels = (0..attributes * 4).map(|channel| 0xc80a_0002 | channel << 8);
+    let program = crate::tests::RIGHT_OF_ROW.into_iter().chain(moves);
+    program.chain(exports).chain(channels).collect()
+}
+
+#[test]
+fn a_pixel_runs_its_whole_quad_only_where_it_needs_it_and_its_state_fits() {
+    use crate::tests::RIGHT_OF_ROW;
+    let held = |entry: &DrawEntry| {
+        let lanes = [1, 4].map(|n| format!("static const uint HELD = {n}u;"));
+        let held = lanes.map(|line| entry.hlsl.contains(&line));
+        // The quad form's own stop is in the table the draw's counts are
+        // read by.
+        let unread = entry.stop_names().last().unwrap().contains("whose quad");
+        assert_eq!((held[1], held[0]), (unread, !unread));
+        // These take in no I or J: only the quad's EXEC is assumed.
+        assert_eq!(entry.launch_assumed(), held[1]);
+        if held[1] {
+            4
+        } else {
+            1
+        }
+    };
+    assert_eq!(held(&pixel_entry_of(&[NOP])), 1);
+    assert_eq!(held(&pixel_entry_of(&RIGHT_OF_ROW)), 4);
+    assert_eq!(held(&pixel_entry_of(&large_in_quad(0))), 4);
+    let past = pixel_entry_of(&large_in_quad(20));
+    assert_eq!(held(&past), 1, "its state is past the bound");
+}
+
 #[test]
 fn each_draw_entry_keeps_its_programs_stop_table() {
-    let stopping = container(&[FLOAT_SINE, ENDPGM]);
+    let stopping = container(&[HALF_SINE, ENDPGM]);
     let whole = patched_pixel(1);
     let (vertex, pixel) = draw_entries(
         &stopping,
@@ -577,7 +626,7 @@ fn each_draw_entry_keeps_its_programs_stop_table() {
     );
     let (vertex, pixel) = (vertex.unwrap(), pixel.unwrap());
     let refused =
-        |stop: &Stop| matches!(stop, Stop::Program(e) if e.to_string().contains("v_sin_f32_e32"));
+        |stop: &Stop| matches!(stop, Stop::Program(e) if e.to_string().contains("v_sin_f16_e32"));
     assert!(!vertex.stops.is_empty(), "{:?}", vertex.stops);
     assert!(vertex.stops.iter().all(refused), "{:?}", vertex.stops);
     assert!(pixel.stops.is_empty());
@@ -586,7 +635,7 @@ fn each_draw_entry_keeps_its_programs_stop_table() {
 
 #[test]
 fn each_draw_entry_carries_its_launch_pair_or_why_not_and_its_stop_slots() {
-    let code = code(&[FLOAT_SINE, ENDPGM]);
+    let code = code(&[HALF_SINE, ENDPGM]);
     let (record, tail) = filled_record(FILLED_RECORD_BYTES, &code);
     let vertex = container_of(&fssm_with(&[VERTEX_SLOT], &record, &code, &tail));
     let (vertex, pixel) = draw_entries(
@@ -623,7 +672,7 @@ fn each_draw_entry_carries_its_launch_pair_or_why_not_and_its_stop_slots() {
     );
     assert_eq!(unread.unwrap().user_sgprs, Err(LaunchRefusal::NotRead));
     // The stops buffer's dwords are the lowered program's.
-    let lowered = crate::lower_lane(&[FLOAT_SINE, ENDPGM], VERTEX_STEP_LIMIT);
+    let lowered = crate::lower_lane(&[HALF_SINE, ENDPGM], VERTEX_STEP_LIMIT);
     assert!(!vertex.stops.is_empty());
     assert_eq!(vertex.stop_slots(), lowered.draw_stop_slots());
     assert_eq!(pixel.stop_slots(), 2, "the step limit and no meaning");
@@ -640,7 +689,7 @@ type Pairs = (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<ColourFormat>>);
 /// Vertex containers, pixel containers and target formats whose pairs
 /// make and refuse entries in each way the tests above show.
 fn pairs_corpus() -> Pairs {
-    let stopping = code(&[FLOAT_SINE, ENDPGM]);
+    let stopping = code(&[HALF_SINE, ENDPGM]);
     let (record, tail) = filled_record(FILLED_RECORD_BYTES, &stopping);
     let launched = container_of(&fssm_with(&[VERTEX_SLOT], &record, &stopping, &tail));
     // `s_wqm_b64 exec, exec; v_mov_b32_e32 v1, 7`, then the export.
@@ -650,7 +699,7 @@ fn pairs_corpus() -> Pairs {
     let helpers = container_of(&fssm_with(&[PIXEL_STAGE], &record, &code(&program), &[]));
     let vertices = vec![
         container(&[NOP, ENDPGM]),
-        container(&[FLOAT_SINE, ENDPGM]),
+        container(&[HALF_SINE, ENDPGM]),
         container(&[quad[0], quad[1], ENDPGM]),
         launched,
         b"DXBC".to_vec(),
@@ -1121,12 +1170,12 @@ fn a_pixel_entry_is_a_lane_of_the_waves_its_record_marks() {
     let vertex = container(&[NOP, ENDPGM]);
     // Of v2: v0 and v1 hold I and J, which are assumed in themselves.
     let compare = [COMPARE_TO_S3[0], COMPARE_TO_S3[1] + (2 << 9)];
-    let whole = container_of(&fssm_with(
-        &[PIXEL_STAGE],
-        &pixel_record(IDENTITY_DWORDS as u32),
-        &code(&[&compare[..], &[ENDPGM]].concat()),
-        &[],
-    ));
+    let pixel_of = |program: &[&[u32]]| {
+        let code = code(&[program.concat(), vec![ENDPGM]].concat());
+        let record = pixel_record(IDENTITY_DWORDS as u32);
+        container_of(&fssm_with(&[PIXEL_STAGE], &record, &code, &[]))
+    };
+    let whole = pixel_of(&[&compare]);
     let made = |pixel: &[u8]| pixel_entry(pixel, &[], 0, None, StepLimits::BUILT_IN);
     let said = |pixel: &[u8]| report_of(&vertex, pixel, &[]);
     let misaligned = |entry: &DrawEntry| {
@@ -1147,6 +1196,14 @@ fn a_pixel_entry_is_a_lane_of_the_waves_its_record_marks() {
         "{}",
         said(&marked_32)
     );
+    // And so is the wave of its whole quad, where it needs that (§11.7).
+    let quad = pixel_of(&[&crate::tests::RIGHT_OF_ROW, &compare]);
+    for (quad, wide) in [(marked(&quad, WAVE_32_MARK), false), (quad, true)] {
+        let entry = made(&quad).unwrap();
+        assert!(entry.stop_names().last().unwrap().contains("whose quad"));
+        assert!(entry.launch_assumed());
+        assert_eq!(misaligned(&entry), wide);
+    }
     assert_eq!(
         made(&marked(&whole, 0x4)),
         Err("not made: marked 0x4, no known wave size".to_string())
@@ -1623,22 +1680,40 @@ fn record_with_rows(
 /// parameter other than 0, that one alone too; with rows of table 0 only
 /// its text is the one of no row. A slot no region can be given for refuses
 /// the launch of a stage that would be wide, and changes nothing of one
-/// that is not.
+/// that is not. So too for a pixel run as its whole quad (step 91), one too
+/// large for that, and one of waves of 32 lanes (step 88): each keeps its
+/// form either way.
 #[test]
 fn a_draw_entry_is_wide_when_its_rows_name_a_later_table() {
     // v_mov_b32_e32 v0, 0; v_mov_b32_e32 v1, 3: one shape.
-    let code = code(&[0x7e00_0280, 0x7e02_0283, ENDPGM]);
+    let moves = [0x7e00_0280, 0x7e02_0283];
+    let in_quad = [&moves[..], &crate::tests::RIGHT_OF_ROW].concat();
+    let large = [&moves[..], &large_in_quad(20)].concat();
     let row = |parameter: u32, slot: u32, sgpr: u32| [3, slot * 8, 1, 0, parameter << 8 | sgpr];
-    for stage in [VERTEX_SLOT, PIXEL_STAGE] {
+    for (stage, program, mark, lanes, held) in [
+        (VERTEX_SLOT, &moves[..], 0, 64, 1),
+        (PIXEL_STAGE, &moves, 0, 64, 1),
+        (PIXEL_STAGE, &moves, WAVE_32_MARK, 32, 1),
+        (PIXEL_STAGE, &in_quad, 0, 64, 4),
+        (PIXEL_STAGE, &in_quad, WAVE_32_MARK, 32, 4),
+        (PIXEL_STAGE, &large, 0, 64, 1),
+    ] {
+        let code = code(&[program, &[ENDPGM]].concat());
         let made = |rows: &[_]| {
             let (mut record, tail) = record_with_rows(PIXEL_RECORD_BYTES, &code, rows);
             put(&mut record, EXPORT_PATCH_DWORDS_AT, PATCH_DWORDS as u32);
             let container = container_of(&fssm_with(&[stage], &record, &code, &tail));
+            let container = marked(&container, mark);
             let entry = match stage {
                 PIXEL_STAGE => pixel_entry(&container, &[], 0, None, StepLimits::BUILT_IN),
                 _ => vertex_entry(&container, None, StepLimits::BUILT_IN).0,
             };
-            entry.unwrap()
+            let entry = entry.unwrap();
+            for constant in [format!("LANES = {lanes}u"), format!("HELD = {held}u")] {
+                let line = format!("static const uint {constant};");
+                assert!(entry.hlsl.contains(&line), "{line} {rows:?}");
+            }
+            entry
         };
         let regions = |entry: &DrawEntry| {
             let declared = |register: &&u8| entry.hlsl.contains(&format!("(t{register})"));

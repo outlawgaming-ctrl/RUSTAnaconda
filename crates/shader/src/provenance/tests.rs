@@ -165,6 +165,11 @@ fn each_word_is_the_instruction_meant() {
         ),
         (MODE_FROM_SGPR, "s_setreg_b32 hwreg(HW_REG_MODE, 0, 8), s0"),
         (ROUND_MODE, "s_round_mode 0x1"),
+        (&FMA_MIX_LOW, "v_fma_mixlo_f16 v1, v0, v2, v4"),
+        (&FMA_MIX_HIGH, "v_fma_mixhi_f16 v1, v0, v2, v4"),
+        (&PACK_WORDS, "v_pack_b32_f16 v1, v0, v2"),
+        (&LARGER, "v_max_f32_e64 v1, v0, v2"),
+        (&LARGER_TIMES_4, "v_max_f32_e64 v1, v0, v2 mul:4"),
     ] {
         let (inst, dwords) = decode_wave(words, 0, Wave::Wave64).unwrap();
         assert_eq!(inst.to_string(), text);
@@ -398,6 +403,23 @@ fn a_choice_by_scc_is_uniform_only_when_scc_is() {
         base(&[COMPARE, CONDITIONAL_COPY, POINTER, ENDPGM]),
         "uniform"
     );
+    // So does a compare with a constant, of a uniform value only.
+    assert_eq!(
+        base(&[COMPARE_CONSTANT_S2, SELECT, POINTER, ENDPGM]),
+        "uniform"
+    );
+    assert_eq!(
+        base(&[
+            COMPARE,
+            FIRST_LANE,
+            COMPARE_CONSTANT_S2,
+            CONSTANT_S2,
+            SELECT,
+            POINTER,
+            ENDPGM
+        ]),
+        "unknown"
+    );
 }
 
 #[test]
@@ -555,6 +577,14 @@ const FMA_MIX: [u32; 2] = [0xcc20_1001, 0x1202_0500];
 const INTERPOLATE_HALF: [u32; 2] = [0xd742_0008, 0x0002_0000];
 /// `v_cvt_f16_f32_e32 v1, v4`.
 const TO_HALF: [u32; 1] = [0x7e02_1504];
+/// `v_fma_mixlo_f16 v1, v0, v2, v4`, `v_fma_mixhi_f16` of the same and
+/// `v_pack_b32_f16 v1, v0, v2`.
+const FMA_MIX_LOW: [u32; 2] = [0xcc21_0001, 0x0412_0500];
+const FMA_MIX_HIGH: [u32; 2] = [0xcc22_0001, 0x0412_0500];
+const PACK_WORDS: [u32; 2] = [0xd711_0001, 0x0002_0500];
+/// `v_max_f32_e64 v1, v0, v2`, and with `mul:4`.
+const LARGER: [u32; 2] = [0xd510_0001, 0x0002_0500];
+const LARGER_TIMES_4: [u32; 2] = [0xd510_0001, 0x1002_0500];
 
 #[test]
 fn the_mode_is_followed_through_its_accepted_writes() {
@@ -579,9 +609,20 @@ fn the_mode_is_followed_through_its_accepted_writes() {
     assert_eq!(mode(&[SKIP_TWO, MODE_F0]), "not static");
     // An exact float operation does not rest on the mode.
     assert_eq!(traced(&[VECTOR_COPY, ENDPGM]).modes, Tally::new());
-    // The mixed-precision fused multiply-add rounds its f32 result, as the
-    // half-float interpolation and conversion do theirs.
-    for rounding in [&FMA_MIX[..], &INTERPOLATE_HALF, &TO_HALF] {
+    assert_eq!(traced(&[&LARGER, ENDPGM]).modes, Tally::new());
+    // The mixed-precision fused multiply-adds round their results, as the
+    // half-float interpolation and conversion do theirs; the pack rests on
+    // what the mode makes of a half denormal, and the output modifier on
+    // whether it keeps single ones.
+    for rounding in [
+        &FMA_MIX[..],
+        &FMA_MIX_LOW,
+        &FMA_MIX_HIGH,
+        &INTERPOLATE_HALF,
+        &TO_HALF,
+        &PACK_WORDS,
+        &LARGER_TIMES_4,
+    ] {
         let modes = traced(&[rounding, ENDPGM]).modes;
         assert_eq!(modes.into_keys().collect::<Vec<_>>(), ["launch"]);
     }
@@ -621,8 +662,8 @@ fn the_parts_are_in_the_survey_line() {
 }
 
 #[test]
-fn the_extracts_and_the_constant_add_write_scc() {
-    for name in ["s_bfe_u32", "s_bfe_i32", "s_addk_i32"] {
+fn the_extracts_and_the_constant_add_and_compares_write_scc() {
+    for name in ["s_bfe_u32", "s_bfe_i32", "s_addk_i32", "s_cmpk_lg_i32"] {
         assert!(writes_scc(name), "{name}");
     }
     assert!(!writes_scc("s_mulk_i32"));

@@ -258,6 +258,22 @@ pub(crate) fn first_sgpr(first: u8, misaligned: bool) -> Result<usize, Refusal> 
     Ok(usize::from(first))
 }
 
+/// What a source that is the high word of an inline constant gives: a half
+/// float one has its value in the low word, and this generation's guide does
+/// not say what the other then holds (the next one's says zeros, CREDITS.md).
+pub const INLINE_HIGH_WORD: Refusal =
+    Refusal::Unestablished("the high word of an inline constant other than 0");
+
+/// Refuses `source` as a half float from its high word where that is an
+/// inline constant's ([`INLINE_HIGH_WORD`]). A literal has both words.
+pub(crate) fn has_high_word(source: &Operand) -> Result<(), Refusal> {
+    match source.value {
+        Value::InlineInt(0) => Ok(()),
+        Value::InlineInt(_) | Value::InlineFloat(_) => Err(INLINE_HIGH_WORD),
+        _ => Ok(()),
+    }
+}
+
 /// The VGPR a 32-bit operand names; VGPR tuples are not modelled.
 pub fn vgpr(op: &Operand) -> Result<u8, Refusal> {
     match op.value {

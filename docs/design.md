@@ -137,9 +137,10 @@ Chosen 2026-12-03. The exact wave64 form is a compute shader that runs a
 whole wave, which a draw cannot call once a vertex or a pixel. A draw's
 shader runs the same lowering as a console wave launched with that one
 lane, checked against the interpreter running that wave, and stops by name
-where the program could tell what other lanes shared its wave. The rule,
-its limits and the build order are in
-[shader-draw-form.md](shader-draw-form.md).
+where the program could tell what other lanes shared its wave. A pixel
+program that needs its 2x2 block's other pixels runs as a wave of the
+block's four lanes instead (its §11.7). The rule, its limits and the build
+order are in [shader-draw-form.md](shader-draw-form.md).
 
 ### Decision: memory-value waits are fence waits where they can be
 

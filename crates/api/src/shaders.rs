@@ -1085,10 +1085,9 @@ fn draw_said(
         (Ok(Some(_)), TOPOLOGY_RECTANGLE) => ", geometry made for a rectangle list".to_string(),
         (Ok(Some(_)), _) => ", setup geometry made for a triangle list".to_string(),
     };
-    // The pixel's I/J and differences rest on assumptions, counted per
+    // What the pixel's wave is launched with rests on assumptions, counted per
     // made draw (`Hatch::InterpolationAssumed`).
-    let interpolates = pixel.as_ref().is_some_and(|p| p.setup.is_some());
-    let assumed = if interpolates {
+    let assumed = if pixel.as_ref().is_some_and(|p| p.launch_assumed()) {
         ", interpolation assumed"
     } else {
         ""
@@ -3102,6 +3101,16 @@ pub(crate) mod tests {
         assert!(pipeline.interpolates);
         let pipeline = draw_pipeline(&flat, None, &triangles, &carried, None, &no_names);
         assert!(!pipeline.interpolates);
+        // One that runs its pixel's whole quad, whatever it reads, is launched
+        // with an EXEC that is assumed.
+        let swizzling = [0xd8d4_80f5, 0x0300_0002, 0xbf81_0000];
+        let quad =
+            anaconda_shader::lower_quad(&swizzling, 1, anaconda_shader::container::PIXEL_LAUNCH);
+        let mut alone = entry(None);
+        alone.stops = quad.stops().to_vec();
+        let quad = entries(Held::new(entry(None)), Some(Held::new(alone)));
+        let pipeline = draw_pipeline(&quad, None, &triangles, &carried, None, &no_names);
+        assert!(pipeline.interpolates);
         assert_eq!(pipeline.images, [&[]; 2]);
         // It carries where each entry loads its images' T#s.
         let [read, sampled] = [0x40, 0x20].map(|offset| image(offset, false));

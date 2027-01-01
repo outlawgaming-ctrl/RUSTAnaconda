@@ -74,6 +74,7 @@ use anaconda_pipeline::launch::{
 use anaconda_pipeline::root_signature::Descriptor;
 use anaconda_pipeline::{OPAQUE, TOPOLOGY_TRIANGLE};
 use anaconda_rdna::Wave;
+use anaconda_shader::container::PIXEL_LAUNCH;
 use anaconda_shader::{
     assembly, draw_stop_names, lower_compute, lower_compute_shared, lower_compute_sized,
     lower_lane, lower_lane_fetching, lower_lane_with, lower_mesh, mesh_stop_names,
@@ -2438,11 +2439,6 @@ fn a_texture_streamed_into_title_memory_reaches_dispatches_and_draws() {
         (once_stored(PAIR_FIRST.into(), DRAW_IMAGES, ZERO, VERTEX_FROM_SGPRS).into_iter())
             .map(by_sample)
             .collect();
-    let interpolated = LaneLaunch {
-        pixel_quads: true,
-        barycentrics: Some(0),
-        ..LaneLaunch::default()
-    };
     let described = Listed {
         pipelines: vec![
             mesh_pipeline_apart(FIRST_IN_A, &sampling(MESH_IMAGES)),
@@ -2456,9 +2452,9 @@ fn a_texture_streamed_into_title_memory_reaches_dispatches_and_draws() {
             ),
             pipeline_launched(
                 &lower_lane(VERTEX_FROM_SGPRS, STEP_LIMIT),
-                &lower_lane_with(&level_pixel(DRAW_IMAGES), STEP_LIMIT, interpolated),
+                &lower_lane_with(&level_pixel(DRAW_IMAGES), STEP_LIMIT, PIXEL_LAUNCH),
                 &PixelLaunch {
-                    barycentrics: interpolated.barycentrics,
+                    barycentrics: PIXEL_LAUNCH.barycentrics,
                 },
             ),
         ],

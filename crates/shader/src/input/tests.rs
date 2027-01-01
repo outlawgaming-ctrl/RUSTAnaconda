@@ -712,6 +712,26 @@ fn unsigned_bytes_are_read_as_their_own_format() {
     assert_eq!(fetch_format(R8G8B8A8_UINT), Some(Format::Uint8x4));
 }
 
+/// The formats of step 96: one and four floats, and four half floats, whose
+/// eight bytes count in what a vertex is read for.
+#[test]
+fn one_and_four_floats_and_four_half_floats_are_read() {
+    for (format, read, bytes) in [
+        (R32_FLOAT, Format::Float32 { components: 1 }, 4),
+        (R32G32B32A32_FLOAT, Format::Float32 { components: 4 }, 16),
+        (R16G16B16A16_FLOAT, Format::Float16x4, 8),
+    ] {
+        assert_eq!(fetch_format(format), Some(read), "{format}");
+        let components = u32::from(read.components());
+        assert_eq!(format_shape(format), Some((components, bytes)), "{format}");
+    }
+    let layout = changed(2, |e| e.format = R16G16B16A16_FLOAT);
+    let planned = plan_of(&layout).unwrap();
+    assert_eq!(planned.reads, 24, "eight bytes from 16");
+    let run = planned.executable(&three_record());
+    assert_eq!(run.inputs[2].format, Format::Float16x4);
+}
+
 #[test]
 fn a_used_component_the_format_lacks_is_refused() {
     let layout = changed(1, |e| e.format = R32G32B32_FLOAT);
@@ -838,8 +858,8 @@ const ZERO_V1: u32 = 0x7e02_0280;
 const fn copy_to_v20(n: u32) -> u32 {
     0x7e28_0300 | n
 }
-/// `v_sin_f32_e32 v0, v1`, which the interpreter refuses.
-const FLOAT_SINE: u32 = 0x7e00_6b01;
+/// `v_sin_f16_e32 v0, v1`, which the interpreter refuses.
+const HALF_SINE: u32 = 0x7e00_c101;
 /// `s_mov_b64 s[8:9], exec`.
 const READ_EXEC: u32 = 0xbe88_047e;
 /// `s_nop 0`.
@@ -882,8 +902,8 @@ const ZERO_EXEC_LO: u32 = 0xbefe_0380;
 const LOAD_V1: [u32; 2] = [0xe030_1000, 0x8002_0104];
 /// `s_cbranch_scc1 65532`, from dword 4 back to dword 1.
 const BACK_TO_1: u32 = 0xbf85_fffc;
-/// `v_sin_f32_e32 v0, s4`, which the interpreter refuses.
-const FLOAT_SINE_S4: u32 = 0x7e00_6a04;
+/// `v_sin_f16_e32 v0, s4`, which the interpreter refuses.
+const HALF_SINE_S4: u32 = 0x7e00_c004;
 /// `s_endpgm`.
 const ENDPGM: u32 = 0xbf81_0000;
 
@@ -904,7 +924,7 @@ fn each_scanned_word_is_the_instruction_meant() {
         (JUMP_ONE, "s_branch 1"),
         (ZERO_V1, "v_mov_b32_e32 v1, 0"),
         (copy_to_v20(7), "v_mov_b32_e32 v20, v7"),
-        (FLOAT_SINE, "v_sin_f32_e32 v0, v1"),
+        (HALF_SINE, "v_sin_f16_e32 v0, v1"),
         (READ_EXEC, "s_mov_b64 s[8:9], exec"),
         (FMAC_V7, "v_fmac_f32_e32 v7, v4, v5"),
         (VCCZ_SKIP, "s_cbranch_vccz 1"),
@@ -917,7 +937,7 @@ fn each_scanned_word_is_the_instruction_meant() {
         (ZERO_S0_PAIR_MISALIGNED, "s_mov_b64 s[0:1], 0"),
         (ZERO_EXEC_LO, "s_mov_b32 exec_lo, 0"),
         (BACK_TO_1, "s_cbranch_scc1 65532"),
-        (FLOAT_SINE_S4, "v_sin_f32_e32 v0, s4"),
+        (HALF_SINE_S4, "v_sin_f16_e32 v0, s4"),
     ] {
         let (inst, dwords) = decode_wave(&[word], 0, Wave::Wave64).unwrap();
         assert_eq!((inst.to_string().as_str(), dwords), (text, 1));
@@ -1044,7 +1064,7 @@ fn a_write_on_one_branch_only_leaves_the_read_after_the_join_fetch_reads() {
 #[test]
 fn what_stops_every_wave_reads_nothing_and_ends_the_path() {
     // The refused v_sin reads v1; the read of v7 after it is not reached.
-    let program = [CALL, FLOAT_SINE, copy_to_v20(7), ENDPGM];
+    let program = [CALL, HALF_SINE, copy_to_v20(7), ENDPGM];
     assert_eq!(scan(&program), Ok(()));
 }
 
@@ -1151,10 +1171,10 @@ fn a_loop_bodys_later_write_does_not_count_at_its_head() {
 #[test]
 fn what_stops_every_wave_is_still_looked_at_for_link_read() {
     assert_eq!(
-        scan(&[CALL, FLOAT_SINE_S4, ENDPGM]),
+        scan(&[CALL, HALF_SINE_S4, ENDPGM]),
         Err(InputRefusal::LinkRead {
             at: 1,
-            mnemonic: "v_sin_f32_e32",
+            mnemonic: "v_sin_f16_e32",
         })
     );
 }

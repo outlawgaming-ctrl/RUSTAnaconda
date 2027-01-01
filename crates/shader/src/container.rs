@@ -41,8 +41,8 @@
 
 use crate::input::{self, Fetch, InputRecord, InputRefusal, SignatureElement};
 use crate::{
-    ColourTarget, DrawError, ImageUse, Launch, Linkage, Lowered, PixelLaunch, Setup, Stop,
-    PARAMETERS_OUT,
+    ColourTarget, DrawError, ImageUse, LaneLaunch, Launch, Linkage, Lowered, PixelLaunch, Setup,
+    Stop, PARAMETERS_OUT,
 };
 use anaconda_pipeline::dxbc::{self, PartError, DXBC_TAG};
 use anaconda_pipeline::launch::{self as sgprs, LaunchRefusal, SourceKind, StageMap};
@@ -51,6 +51,8 @@ use anaconda_rdna::layout::{vop3, vop3_sources, LITERAL};
 use anaconda_rdna::Wave;
 use anaconda_wave::compute::GroupForm;
 use anaconda_wave::export::ColourFormat;
+use anaconda_wave::launch::QUAD_NOT_READ;
+use anaconda_wave::Error;
 use std::fmt::{self, Write};
 use std::ops::Range;
 
@@ -237,13 +239,14 @@ const NO_STEP_LIMIT: u32 = u32::MAX;
 const REPORT_STEP_LIMIT: u32 = NO_STEP_LIMIT;
 
 /// The steps a pixel lane runs before it stops at the step limit
-/// (docs/shader-draw-form.md §12.4 step 61). A one-lane step is one
-/// instruction of one pixel. The longest honest pixel program is taken as
-/// a 128-turn march of a 100-instruction body plus its setup. It matters
-/// most of the four, as it runs once per covered pixel. Proposed, not
-/// measured: a limit that cuts an honest program shows as
-/// `Hatch::GpuStepLimitHit` rising with the switch at its default and
-/// falling with a larger value.
+/// (docs/shader-draw-form.md §12.4 step 61). A step is one instruction of
+/// one pixel, or of the four of its quad (§11.7), whose loops run to the
+/// longest lane's count. The longest honest pixel program is taken as a
+/// 128-turn march of a 100-instruction body plus its setup. It matters
+/// most of the four, as it runs once per covered pixel, and in the quad
+/// form also in the helper pixels the host adds. Proposed, not measured: a
+/// limit that cuts an honest program shows as `Hatch::GpuStepLimitHit`
+/// rising with the switch at its default and falling with a larger value.
 pub const PIXEL_STEP_LIMIT: u32 = 16_384;
 /// The steps a vertex lane runs before it stops at the step limit: the
 /// pixel's, as it is of the same one-lane form and vertex programs are
@@ -271,7 +274,7 @@ pub struct StepLimits {
     pub mesh: u32,
     /// A vertex lane.
     pub vertex: u32,
-    /// A pixel lane.
+    /// A pixel's lane, or its quad's wave.
     pub pixel: u32,
 }
 
@@ -823,8 +826,9 @@ fn table(
 /// made. With it, when the program is read, the lines for the log's one
 /// mention of each distinct shader: its container's [`evidence_line`].
 /// When `surveyed` the program is also lowered as a wave and walked again:
-/// the line ends with what stops the wave, by mnemonic and count, and what
-/// the program holds behind those stops ([`crate::survey`]), in counts,
+/// the line ends with what stops the wave, by name ([`crate::stop_name`]) and
+/// count, and what the program holds behind those stops
+/// ([`crate::survey`]), in counts,
 /// goes before the evidence. Only when asked for: the title waits in its
 /// create call meanwhile, and nothing but the log reads either
 /// (docs/shader-draw-form.md §12.4 step 72).
@@ -1028,12 +1032,17 @@ pub struct MeshEntry {
 }
 
 impl DrawEntry {
-    /// Whether a made draw with this pixel entry rests on what the host
-    /// assumes of a pixel's launch (`Hatch::InterpolationAssumed`): what
-    /// it interpolates with, or the meaning of its record's mark of waves
-    /// of 32 lanes.
+    /// Whether what this pixel entry launches its wave with is assumed, as
+    /// `Hatch::InterpolationAssumed` counts: it interpolates (takes in I, J or
+    /// an attribute's differences), runs its pixel's whole quad, or has its
+    /// record's mark of waves of 32 lanes, whose meaning is assumed.
     pub fn launch_assumed(&self) -> bool {
-        self.setup.is_some() || self.wave == Wave::Wave32
+        // The quad form's last stop (`crate::lower_quad`).
+        let quad = matches!(
+            self.stops.last(),
+            Some(Stop::Program(Error::Refused { refusal, .. })) if *refusal == QUAD_NOT_READ
+        );
+        self.setup.is_some() || quad || self.wave == Wave::Wave32
     }
 
     /// Dwords of the entry's `stops` buffer, as
@@ -1136,11 +1145,35 @@ pub fn vertex_entry(
     (vertex, handed_on)
 }
 
+/// The most dwords of state ([`Layout::wave_dwords`](crate::Layout::wave_dwords))
+/// a pixel entry holds for its quad's lanes. Each is one of the 4,096
+/// temporary registers Direct3D gives a stage, which the code's own share:
+/// FXC took 4,050 with two small programs and refused 4,096 (X4505). Half
+/// leaves room for any program's own, and is more than one that names every
+/// VGPR, all a stage's inputs and every colour target has, unless it reads
+/// nearly all of those inputs as half floats in both words.
+const QUAD_STATE_MOST: usize = 2048;
+
+/// How a pixel entry launches its wave, its I and J in v0 and v1 as its
+/// [`PixelLaunch`] gives them: with its lane's quad, as helper lanes
+/// (docs/shader-draw-form.md §11.2) or held (§11.7). A vertex's has none.
+/// The wave is of the size its record marks ([`Evidence::marked_wave`]), and
+/// wide by its rows ([`DrawEntry::table_slots`]).
+pub const PIXEL_LAUNCH: LaneLaunch = LaneLaunch {
+    wave: Wave::Wave64,
+    pixel_quads: true,
+    barycentrics: Some(0),
+    wide: false,
+};
+
 /// The pixel half of [`draw_entries`]: the entry of the pixel `container`
 /// patched for `targets`, those whose bit is set in `integer` integer
 /// targets, taking in what the vertex hands on ([`vertex_entry`]), or why
 /// it is not made. A lane stops at [`StepLimits::pixel`] steps of
-/// `limits`.
+/// `limits`. A program that needs its neighbours ([`Lowered::needs_quad`])
+/// is lowered for its quad's four lanes ([`crate::lower_quad`]), unless
+/// their state is past [`QUAD_STATE_MOST`]: then it stops where it needs
+/// them.
 pub fn pixel_entry(
     container: &[u8],
     targets: &[ColourFormat],
@@ -1159,18 +1192,19 @@ pub fn pixel_entry(
                 .unwritten(targets.len())
                 .map_err(|error| format!("not patched: {error}"))?;
             let wave = shader.evidence.marked_wave();
-            let launch = shader.evidence.lane_launch();
-            let lane = crate::LaneLaunch {
+            let launched = shader.evidence.lane_launch();
+            let launch = LaneLaunch {
                 wave: wave.map_err(|error| format!("not made: {error}"))?,
-                // The pixel's wave has helper lanes in its lane's quad
-                // (§11.2); the vertex's has none.
-                pixel_quads: true,
-                // Its I and J in v0 and v1, as its launch below gives them.
-                barycentrics: Some(0),
-                wide: !launch.1.is_empty(),
+                wide: !launched.1.is_empty(),
+                ..PIXEL_LAUNCH
             };
-            let lowered = crate::lower_lane_with(&program, limits.pixel, lane);
-            Ok((launch, lowered, unwritten, lane.wave))
+            let lane = crate::lower_lane_with(&program, limits.pixel, launch);
+            let quad = lane
+                .needs_quad()
+                .then(|| crate::lower_quad(&program, limits.pixel, launch))
+                .filter(|quad| quad.layout.wave_dwords() <= QUAD_STATE_MOST);
+            let lowered = quad.unwrap_or(lane);
+            Ok((launched, lowered, unwritten, launch.wave))
         });
     pixel.and_then(|(lane, lowered, unwritten, wave)| {
         let linkage = Linkage {
@@ -1190,7 +1224,7 @@ pub fn pixel_entry(
         // The pipeline's setup geometry entry gives I and J to v0 and v1
         // (PERSP_CENTER, assumed: `Hatch::InterpolationAssumed`).
         let launch = PixelLaunch {
-            barycentrics: Some(0),
+            barycentrics: PIXEL_LAUNCH.barycentrics,
         };
         let setup = lowered
             .setup(&linkage, &launch)
@@ -1924,7 +1958,8 @@ pub(crate) fn vertex_lowering(
     }
 }
 
-/// `stops` by mnemonic and count, or that the program runs whole.
+/// `stops` by name ([`crate::stop_name`]) and count, or that the program runs
+/// whole.
 fn stops_said(stops: &[Stop]) -> String {
     let counts = crate::stops_by_name(stops);
     if counts.is_empty() {

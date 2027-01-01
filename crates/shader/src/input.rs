@@ -27,8 +27,8 @@
 //! 2b): each entry's signature element names a semantic, and the layout
 //! element with that name (without case, as D3D12 compares) and index says
 //! where its bytes are. The plan is refused by name where the fetch could
-//! not read it: a format outside F5's four (run 116 added `R8G8B8A8_UINT`), an offset that is not a
-//! multiple of [`OFFSET_ALIGNMENT`] (F5: the fetch reads aligned dwords
+//! not read it: a format outside F5's (run 116 added `R8G8B8A8_UINT`, run
+//! 334 the three of step 96), an offset that is not a multiple of [`OFFSET_ALIGNMENT`] (F5: the fetch reads aligned dwords
 //! only), a second slot (F7). [`Fetch::executable`] is the plan as the
 //! interpreter and the lowering run it; the draw entries lower a plan
 //! when given a layout (vertex fetch 6b), and nothing is keyed on it.
@@ -127,14 +127,20 @@ pub const VERTEX_ID: u32 = 6;
 pub const INSTANCE_ID: u32 = 8;
 
 /// The DXGI formats the fetch reads (design vertex-fetch.md F5, as
-/// revised), and no other: three 32-bit floats,
+/// revised), and no other: four 32-bit floats,
+pub const R32G32B32A32_FLOAT: u32 = 2;
+/// three 32-bit floats,
 pub const R32G32B32_FLOAT: u32 = 6;
+/// four half floats,
+pub const R16G16B16A16_FLOAT: u32 = 10;
 /// two 32-bit floats,
 pub const R32G32_FLOAT: u32 = 16;
 /// four normalised bytes,
 pub const R8G8B8A8_UNORM: u32 = 28;
-/// and four unsigned bytes.
+/// four unsigned bytes,
 pub const R8G8B8A8_UINT: u32 = 30;
+/// and one 32-bit float.
+pub const R32_FLOAT: u32 = 41;
 /// The class of an element read once a vertex
 /// (`D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA`).
 pub const PER_VERTEX: u32 = 0;
@@ -673,8 +679,7 @@ pub struct Input {
     pub first_vgpr: u8,
     /// The components the shader uses, x in bit 0.
     pub used: u8,
-    /// One of [`R32G32B32_FLOAT`], [`R32G32_FLOAT`], [`R8G8B8A8_UNORM`]
-    /// and [`R8G8B8A8_UINT`].
+    /// A DXGI format [`fetch_format`] reads.
     pub format: u32,
     /// The vertex buffer slot.
     pub slot: u32,
@@ -696,8 +701,11 @@ pub struct Fetch {
 /// How the fetch reads DXGI `format`, if it reads it.
 pub fn fetch_format(format: u32) -> Option<Format> {
     match format {
+        R32G32B32A32_FLOAT => Some(Format::Float32 { components: 4 }),
         R32G32B32_FLOAT => Some(Format::Float32 { components: 3 }),
         R32G32_FLOAT => Some(Format::Float32 { components: 2 }),
+        R32_FLOAT => Some(Format::Float32 { components: 1 }),
+        R16G16B16A16_FLOAT => Some(Format::Float16x4),
         R8G8B8A8_UNORM => Some(Format::Unorm8x4),
         R8G8B8A8_UINT => Some(Format::Uint8x4),
         _ => None,
