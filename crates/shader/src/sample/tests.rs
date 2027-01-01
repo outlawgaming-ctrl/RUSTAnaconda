@@ -197,7 +197,7 @@ fn each_link_of_the_interpolation_chain_is_needed_for_its_footprint() {
         p.insert(at, inst);
         p
     };
-    let broken: [(&str, Vec<u32>); 10] = [
+    let broken: [(&str, Vec<u32>); 12] = [
         // v_mov_b32 v1, v4 between u's p1 and p2: J is not as given.
         ("J rewritten before p2", between_u(0x7e02_0304)),
         // s_mov_b64 exec, s[12:13] between u's p1 and p2.
@@ -224,6 +224,10 @@ fn each_link_of_the_interpolation_chain_is_needed_for_its_footprint() {
         }),
         // s_mov_b64 exec, s[12:13]: EXEC widened before the sample.
         ("exec set", title_shaped(&[0xbefe_040c])),
+        // s_or_b64 exec, exec, s[12:13]: the lanes an `if` left out again.
+        ("exec widened", title_shaped(&[0x88fe_0c7e])),
+        // s_and_b64 exec, s[12:13], s[12:13]: of no mask that is EXEC.
+        ("exec replaced", title_shaped(&[0x87fe_0c0c])),
         ("p1 on J", {
             let mut p = title_shaped(&[]);
             let at = p.iter().position(|&w| w == U[0]).unwrap();
@@ -280,10 +284,17 @@ fn a_pixel_of_waves_of_32_lanes_samples_by_its_one_dword_of_exec() {
     let shaped = pixel_of(&narrow(&[]), Wave::Wave32);
     assert_eq!(shaped.image(), pixel(&title_shaped(&[])).image());
     assert!(analytic(&shaped));
-    // s_or_saveexec_b32 s20, -1 before the sample widens it again.
-    let widened = pixel_of(&narrow(&[0xbe94_3dc1]), Wave::Wave32);
-    assert!(widened.image().is_some());
-    assert!(!analytic(&widened));
+    for (why, before) in [
+        ("s_or_saveexec_b32 s20, -1", 0xbe94_3dc1),
+        ("s_or_b32 exec_lo, exec_lo, s12", 0x887e_0c7e),
+        ("s_and_b32 exec_lo, s12, s12", 0x877e_0c0c),
+    ] {
+        // Each may give it lanes back before the sample.
+        let widened = pixel_of(&narrow(&[before]), Wave::Wave32);
+        assert!(widened.image().is_some(), "{why}");
+        assert!(!analytic(&widened), "{why}");
+        assert!(refusals(&widened).contains(&LOD_FROM_QUAD), "{why}");
+    }
     // In a wave of 64 lanes that dword is half of EXEC.
     let half = pixel(&title_shaped(&[NARROW_LOW]));
     assert!(half.image().is_some());

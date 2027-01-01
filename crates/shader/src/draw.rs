@@ -214,7 +214,8 @@ pub enum DrawError {
     /// pixel stage only (compute replay plan, images in compute).
     ComputeImage,
     /// The compute entry was asked for a group of no threads, or of more
-    /// than one wave's (`anaconda_wave::compute::GROUP_THREADS`).
+    /// than [`COMPUTE_GROUP_WAVES`](crate::COMPUTE_GROUP_WAVES) waves of 64
+    /// lanes hold.
     GroupThreads(usize),
     /// The compute entry was asked for groups of waves of another size than
     /// the program was lowered for, which is waves of this many lanes: its
@@ -264,7 +265,7 @@ impl fmt::Display for DrawError {
             DrawError::GroupThreads(threads) => write!(
                 f,
                 "a compute group of {threads} threads, not 1 to {}",
-                anaconda_wave::compute::GROUP_THREADS
+                crate::COMPUTE_GROUP_WAVES * anaconda_wave::compute::GROUP_THREADS
             ),
             DrawError::WaveSize(lanes) => {
                 write!(

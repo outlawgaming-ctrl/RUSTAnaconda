@@ -108,8 +108,8 @@ pub enum Hatch {
     /// says (§12.4 step 88). Counted once per such draw. No switch turns
     /// it off. Removed when the pixel stage record's input enables and the
     /// console's attribute and provoking-vertex state are read (draw-form
-    /// §8 step 7), and a captured frame matches I/J and the interpolated
-    /// values.
+    /// §8 step 7), a captured frame matches I/J and the interpolated
+    /// values, and the mark's meaning is confirmed.
     InterpolationAssumed,
     /// A made draw of a rectangle list whose pipeline asks to cull back
     /// faces: the host draws it with no culling and its front stencil

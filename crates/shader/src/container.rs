@@ -149,6 +149,10 @@ const USER_SGPRS_AT: u64 = 0x14;
 /// which is an instruction of a wave of 32 lanes alone, have it
 /// (docs/shader-draw-form.md §12.4 step 88).
 const WAVE_32_MARK: u32 = 0x20;
+/// The low half of that dword in a vertex record that calls a fetch: 337 of
+/// run 334's 1,163, which like all its 6,685 primitive records have 0
+/// otherwise. It is not a wave size.
+const FETCH_MARK: u32 = 4;
 /// Where a stage record keeps its VGPR count, in the low half: one above
 /// the highest VGPR each shader seen used.
 pub(crate) const VGPRS_AT: u64 = 0x50;
@@ -372,15 +376,32 @@ impl Evidence {
 
     /// The size of the waves a compute or pixel program was compiled for,
     /// by the mark in its record ([`WAVE_32_MARK`]), or why it is not
-    /// known. A vertex record that calls a fetch holds 4 there, which is
-    /// not a size.
+    /// known. A vertex record that calls a fetch holds [`FETCH_MARK`]
+    /// there, which is not a size.
     pub fn marked_wave(&self) -> Result<Wave, String> {
-        let dword = u32_at(&self.record, USER_SGPRS_AT, "wave size mark");
-        match dword.map_err(|e| e.to_string())? & LOW_HALF {
+        match self.wave_mark()? {
             0 => Ok(Wave::Wave64),
             WAVE_32_MARK => Ok(Wave::Wave32),
             mark => Err(format!("marked {mark:#x}, no known wave size")),
         }
+    }
+
+    /// Why a vertex or primitive program has no entry, when its record is
+    /// marked as of anything but waves of 64 lanes: its entries run no
+    /// other.
+    fn marked_otherwise(&self) -> Result<(), String> {
+        match self.wave_mark()? {
+            0 | FETCH_MARK => Ok(()),
+            mark => Err(format!(
+                "marked {mark:#x}, where a vertex or primitive entry runs waves of 64 lanes alone"
+            )),
+        }
+    }
+
+    /// The low half of the record's dword that holds [`WAVE_32_MARK`].
+    fn wave_mark(&self) -> Result<u32, String> {
+        let dword = u32_at(&self.record, USER_SGPRS_AT, "wave size mark");
+        Ok(dword.map_err(|e| e.to_string())? & LOW_HALF)
     }
 
     /// Which root arguments fill the shader's launch SGPRs
@@ -939,7 +960,7 @@ pub struct DrawEntry {
     pub setup: Option<Setup>,
     /// The size of the wave the entry's program runs as a lane of: what a
     /// pixel's record marks ([`Evidence::marked_wave`]), and 64 lanes for
-    /// every other, whose mark is not read.
+    /// every other, which is not made of a record marked otherwise.
     pub wave: Wave,
     /// A vertex entry's fetch plan, which its lowering runs in place of
     /// the call at dword 0 (design vertex-fetch.md F6), or why the entry
@@ -1053,9 +1074,10 @@ pub fn vertex_inputs(code: &[u8], mesh: bool) -> Result<Option<VertexInputs>, In
 /// The vertex half of [`draw_entries`]: the entry of the vertex
 /// `container` lowered with the pipeline's input `layout`, or why it is
 /// not made; and what its lowering hands on to the pixel
-/// ([`Lowered::handed_on`]), none when the container is not read. The
-/// two depend on nothing else, so the api lowers each vertex shader once
-/// for every pixel shader it is paired with. A lane stops at
+/// ([`Lowered::handed_on`]), none when the container is not read or is
+/// marked for waves of another size than 64 lanes, which no vertex entry
+/// runs. The two depend on nothing else, so the api lowers each vertex
+/// shader once for every pixel shader it is paired with. A lane stops at
 /// [`StepLimits::vertex`] steps of `limits`.
 pub fn vertex_entry(
     container: &[u8],
@@ -1064,11 +1086,13 @@ pub fn vertex_entry(
 ) -> (Result<DrawEntry, String>, Option<Vec<u8>>) {
     let vertex = read(container)
         .map_err(|error| format!("not read: {error}"))
-        .map(|shader| {
+        .and_then(|shader| {
             let evidence = &shader.evidence;
+            let marked = evidence.marked_otherwise();
+            marked.map_err(|error| format!("not made: {error}"))?;
             let inputs = evidence.vertex_inputs();
             let (lowered, fetch) = vertex_lowering(&shader.program, &inputs, layout, limits.vertex);
-            ((evidence.launch_sgprs(), fetch), lowered)
+            Ok(((evidence.launch_sgprs(), fetch), lowered))
         });
     // The pixel takes in what the vertex hands on (`Linkage::handed_on`).
     let handed_on = vertex.as_ref().ok().map(|(_, lowered)| lowered.handed_on());
@@ -1161,8 +1185,9 @@ pub fn pixel_entry(
 /// The entry of a mesh pipeline's primitive `container`, in place of
 /// [`vertex_entry`]'s (docs/shader-draw-form.md §12.3), or why it is not
 /// made; and what its lowering hands on to the pixel
-/// ([`Lowered::handed_on`]), none when the container is not read or is
-/// not of [`PRIMITIVE_STAGE`]. The program is lowered for whole waves
+/// ([`Lowered::handed_on`]), none when the container is not read, is not
+/// of [`PRIMITIVE_STAGE`] or is marked for waves of another size than 64
+/// lanes. The program is lowered for whole waves
 /// ([`crate::lower`]); the entry's `hlsl` is its assembly entry
 /// ([`crate::assembly`]), its `mesh` the compute entry of its waves, and
 /// [`stop_names`](DrawEntry::stop_names) those of a mesh shader. A mesh
@@ -1175,10 +1200,14 @@ pub fn mesh_entry(
     let mesh = read(container)
         .map_err(|error| format!("not read: {error}"))
         .and_then(|shader| match shader.hardware_stage {
-            PRIMITIVE_STAGE => Ok((
-                shader.evidence.launch_sgprs(),
-                crate::lower(&shader.program, limits.mesh),
-            )),
+            PRIMITIVE_STAGE => {
+                let marked = shader.evidence.marked_otherwise();
+                marked.map_err(|error| format!("not made: {error}"))?;
+                Ok((
+                    shader.evidence.launch_sgprs(),
+                    crate::lower(&shader.program, limits.mesh),
+                ))
+            }
             stage => Err(format!(
                 "not made: hardware stage {stage}, not the primitive stage {PRIMITIVE_STAGE}"
             )),
@@ -1308,8 +1337,9 @@ pub enum ComputeNotMade {
     /// not read as the plan reads them, or its lowering has no compute
     /// entry.
     Undescribed(String),
-    /// Its groups are more waves than a compute entry runs together
-    /// ([`COMPUTE_GROUP_WAVES`](crate::COMPUTE_GROUP_WAVES)).
+    /// Its groups are of more threads than a compute entry runs together:
+    /// those of [`COMPUTE_GROUP_WAVES`](crate::COMPUTE_GROUP_WAVES) waves
+    /// of 64 lanes, whatever size its own waves are.
     GroupShared(String),
 }
 
@@ -1325,9 +1355,9 @@ impl fmt::Display for ComputeNotMade {
 /// The compute entry of a compute pipeline's `container` (compute replay
 /// plan C3), or why it is not made, refused in this order: the container
 /// not read, its threads a group not read ([`group_threads`]), more than
-/// [`COMPUTE_GROUP_WAVES`](crate::COMPUTE_GROUP_WAVES) waves a group
-/// (group shared), the record's launch word not read or asking for what no
-/// wave is given ([`LAUNCH_WORD_AT`]), no known wave size
+/// [`COMPUTE_GROUP_WAVES`](crate::COMPUTE_GROUP_WAVES) waves of 64 lanes
+/// hold (group shared), the record's launch word not read or asking for
+/// what no wave is given ([`LAUNCH_WORD_AT`]), no known wave size
 /// ([`Evidence::marked_wave`]), the launch SGPR rows not read, then the
 /// lowering's own refusal of the entry. The program is lowered given
 /// writable memory ([`crate::lower_compute_sized`]), as a compute group's
@@ -1403,11 +1433,10 @@ impl ComputeRead {
         let total = threads
             .iter()
             .try_fold(1u64, |total, &n| total.checked_mul(u64::from(n)));
-        if total.map_or(true, |total| {
-            total > (COMPUTE_GROUP_WAVES * GROUP_THREADS) as u64
-        }) {
+        let most = COMPUTE_GROUP_WAVES * GROUP_THREADS;
+        if total.map_or(true, |total| total > most as u64) {
             return Err(ComputeNotMade::GroupShared(format!(
-                "{threads:?} threads a group, more than {COMPUTE_GROUP_WAVES} waves"
+                "{threads:?} threads a group, more than {most}"
             )));
         }
         let group = shader.evidence.group_form(threads).map_err(undescribed)?;

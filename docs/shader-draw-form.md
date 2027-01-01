@@ -19,7 +19,8 @@ A host invocation runs the console program as a console wave **launched
 with only its own lane**, as lane 0. Everything else is the wave form's:
 the same instructions, by the same rules of `anaconda-wave`, with EXEC, VCC
 and every scalar register whole. Nothing is reinterpreted "per lane"; a
-lane mask is still 64 bits, and a branch on `execz` still asks whether any
+lane mask is still the whole wave's (64 bits, or 32 in a pixel marked for
+such waves, §12.4 step 88), and a branch on `execz` still asks whether any
 lane is active.
 
 The interpreter runs that very wave (`Wave64::launched`, `Wave64::alone`),
@@ -8162,8 +8163,12 @@ compute, and drawn from what the waves exported.
     run; a `ds_permute_b32` or `ds_bpermute_b32` whose address names a lane
     past the wave; and a compute or pixel record whose mark is neither 0 nor
     0x20 ("marked 0x.., no known wave size", `ComputeUndescribed` for a
-    compute program; no record of either stage in run 334 has one). Still
-    refused are the 6 marked programs of more than 256 threads a group.
+    compute program; no record of either stage in run 334 has one). A vertex
+    or primitive entry runs waves of 64 lanes alone, so none is made of a
+    record marked with anything but 0, or the 4 that a vertex record which
+    calls a fetch holds there: 337 of run 334's 7,848 such records hold that
+    4 and the rest 0, so none is refused. Still refused are the 6 marked
+    programs of more than 256 threads a group.
 
     **The mark is a correlation.** No document names the field. Each of the
     551 compute programs of run 334 seen to stop at a 32-bit EXEC operation
@@ -8174,8 +8179,18 @@ compute, and drawn from what the waves exported.
     draw whose pixel is so marked counts `Hatch::InterpolationAssumed`, the
     hatch of a pixel's assumed launch. No new hatch and no switch.
 
-    **Limits.** Vertex and primitive records are not asked for the mark: none
-    of run 334's 7,847 has 0x20. A pixel that reads VCC's high half as a
+    **Limits.** How much code the host now compiles and runs is not
+    measured. Nothing behind an instruction that always stops is lowered, and
+    547 of the compute programs held a 32-bit EXEC operation that stopped
+    them: of their 9,511,886 dwords of code 331,474 instructions were
+    lowered, about 606 in a program of 17,389 dwords. What is behind those
+    operations now becomes shader text for the first time, as far as no other
+    stop cuts it off, so the texts, the compile times of DXC and of the
+    driver, the `PipelineCompiling` refusals and the GPU's time may all grow
+    many times over. The step limit is each wave's own, and one host thread
+    runs all the waves of a group, so a marked group of 256 threads that
+    never ends runs 8 times 65,536 steps before it is stopped, where it ran
+    4 times. A pixel that reads VCC's high half as a
     number stays refused as a lane mask read as a number, though in a wave of
     32 lanes it is an ordinary register. A marked group of 33 to 256 threads
     has up to twice as many waves as before, and so up to twice the scalar
@@ -8183,31 +8198,34 @@ compute, and drawn from what the waves exported.
     54 ms in waves of 32 lanes and 48 in waves of 64, and of 32 threads 28
     and 44. Neither is measured on a graphics card.
 
-    Proof: unit tested: each rule above; the lowered text and its stops
-    against the interpreter's in whole waves, lanes alone and pixels with
-    helper lanes; passes of groups of 16 to 256 threads, in x and in y and z;
-    the records with each mark, in the entries, the reports, the log lines
-    and the slots; and the flag of a draw. Seen failing, one rule at a time,
-    60 in all: each place above that asks the size asking for 64 lanes instead,
-    each refusal let through, the refusals of EXEC's upper half given in
-    waves of 64 lanes too, a mark taken for the wrong size, a second lowering
-    of one program forgetting its size, and the flag and the log lines
-    without the size. Five rules of the shader's text show only when it runs,
+    Proof: unit tested: each rule above; the lowered text and its stops against
+    the interpreter's in whole waves, lanes alone and pixels with helper lanes;
+    passes of groups of 16 to 256 threads, in x and in y and z; the records
+    with each mark, in the entries, the reports, the log lines and the slots;
+    and the flag of a draw. Seen failing, one rule at a time, 68 in all: each
+    place above that asks the size asking for 64 lanes instead, each refusal
+    let through, the refusals of EXEC's upper half given in waves of 64 lanes
+    too, a mark taken for the wrong size, a second lowering of one program
+    forgetting its size, the flag and the log lines without the size, a vertex
+    or a primitive entry made whatever its mark, and each part of what counts
+    as EXEC narrowed. Five rules of the shader's text show only when it runs,
     and were seen failing on the software device. Run on a software Vulkan
-    device in a container, not on a graphics card: 816 programs in whole
-    waves of 32 lanes, the 171 of them whose instructions follow the size as
-    lanes alone too, ten pixel programs with helper lanes, 48 writing
-    programs, and the passes, with each register, the memory and the stops as
-    the interpreter's. Left out there: four programs of signed atomics, which
-    its compiler turns into unsigned ones in waves of both sizes. Written for
-    WARP and not yet run there: the same 171 programs in both forms, the
-    helper programs, and the passes compiled by FXC and by DXC. The one line
-    that hands a dispatch's size to the check of its table slots is compiled
-    for Windows only, and no test sees it.
+    device in a container, not on a graphics card: 816 programs in whole waves
+    of 32 lanes, the 171 of them whose instructions follow the size as lanes
+    alone too, ten pixel programs with helper lanes, 48 writing programs, and
+    the passes, with each register, the memory and the stops as the
+    interpreter's. Left out there: four programs of signed atomics, which its
+    compiler turns into unsigned ones in waves of both sizes. Written for WARP
+    and not yet run there: the same 171 programs in both forms, the helper
+    programs, and the passes compiled by FXC and by DXC. The one line that
+    hands a dispatch's size to the check of its table slots is compiled for
+    Windows only, and no test sees it.
     Not run in the game. To read from the next run: how far
     `ComputeUndescribed` falls (225 programs fewer); which stops name EXEC's
     upper half, and how many marked programs have none, as such a stop, a
     64-bit EXEC operation in a marked program or a 32-bit one in an unmarked
     one speaks against the reading of the mark; whether `s_and_saveexec_b32`
-    is gone from the survey lines; and the `waves of 32 lanes` on the launch
-    and draw lines.
+    is gone from the survey lines; the `waves of 32 lanes` on the launch
+    and draw lines; and what the code behind the old stops costs: the
+    instructions lowered of the marked programs, their compile times, how
+    often `PipelineCompiling` refuses, and the waits for the GPU.

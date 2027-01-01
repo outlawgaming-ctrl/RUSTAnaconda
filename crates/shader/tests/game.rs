@@ -7,7 +7,7 @@ use anaconda_pipeline::dxbc::{DXBC_TAG, PART_COUNT_AT};
 use anaconda_rdna::{Program, Wave};
 use anaconda_shader::container::{evidence_line, read, VERTEX_STAGE};
 use anaconda_shader::input::{signature, signature_differs};
-use anaconda_shader::{lower_lane, lower_sized, survey_inputs, Stop};
+use anaconda_shader::{lower_lane_with, lower_sized, survey_inputs, LaneLaunch, Stop};
 use anaconda_wave::launch::{CROSSES_UNLAUNCHED, MASK_AS_NUMBER};
 use anaconda_wave::Error;
 
@@ -50,7 +50,11 @@ fn every_shader_container_in_the_executables_reads_and_decodes() {
                 .unwrap_or_else(|e| panic!("container at {at:#x}: {e}"));
             let stops = lower_sized(&shader.program, wave, STEP_LIMIT).stops().len();
             // The instructions a draw's form of one lane never runs.
-            let lane = lower_lane(&shader.program, STEP_LIMIT);
+            let launch = LaneLaunch {
+                wave,
+                ..LaneLaunch::default()
+            };
+            let lane = lower_lane_with(&shader.program, STEP_LIMIT, launch);
             let never = lane.stops().iter().filter_map(|stop| match stop {
                 Stop::Program(Error::Refused {
                     instruction,

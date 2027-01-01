@@ -275,7 +275,7 @@ const INDENT: usize = 4;
 pub struct Cost {
     /// Instructions with a lowering.
     pub instructions: u32,
-    /// Of those, the ones that loop over the wave's 64 lanes.
+    /// Of those, the ones that loop over the wave's lanes.
     pub lane_loops: u32,
     /// Of those, the ones that move a value between lanes.
     pub cross_lane: u32,

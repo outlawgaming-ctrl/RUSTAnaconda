@@ -450,8 +450,8 @@ impl std::error::Error for Stop {}
 /// so one keeps its place when a later one is added.
 ///
 /// The state holds the lanes the wave is launched with, from lane 0: all
-/// 64, or fewer in the draw form (`lower_lanes`). The other lanes of such
-/// a wave are never active, so they have nothing to hold.
+/// of its size's, or fewer in the draw form (`lower_lanes`). The other
+/// lanes of such a wave are never active, so they have nothing to hold.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
     /// What has state, in state order.

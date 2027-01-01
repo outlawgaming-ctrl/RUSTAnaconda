@@ -1398,6 +1398,38 @@ fn a_primitive_shader_gets_a_mesh_entry_and_any_other_stage_none() {
     assert_eq!(vertex.unwrap().mesh, None);
 }
 
+/// What this proves (§12.4 step 88): a vertex or primitive entry, which
+/// runs waves of 64 lanes alone, is not made of a program marked for any
+/// other, and the mark of a vertex program that calls a fetch is no size.
+#[test]
+fn a_vertex_or_primitive_program_marked_for_other_waves_gets_no_entry() {
+    let code = code(&[ENDPGM]);
+    let (record, tail) = filled_record(FILLED_RECORD_BYTES, &code);
+    let container = |slot| container_of(&fssm_with(&[slot], &record, &code, &tail));
+    let (vertex, primitive) = (container(VERTEX_SLOT), container(PRIMITIVE_STAGE));
+    let made = |mark| {
+        [
+            vertex_entry(&marked(&vertex, mark), None, StepLimits::BUILT_IN),
+            mesh_entry(&marked(&primitive, mark), StepLimits::BUILT_IN),
+        ]
+    };
+    for mark in [0, FETCH_MARK] {
+        for (entry, handed_on) in made(mark) {
+            assert_eq!(entry.unwrap().wave, Wave::Wave64, "{mark:#x}");
+            assert!(handed_on.is_some(), "{mark:#x}");
+        }
+    }
+    for mark in [WAVE_32_MARK, WAVE_32_MARK | FETCH_MARK, 0x40] {
+        let why = format!(
+            "not made: marked {mark:#x}, where a vertex or primitive entry runs waves of 64 \
+             lanes alone"
+        );
+        for refused in made(mark) {
+            assert_eq!(refused, (Err(why.clone()), None));
+        }
+    }
+}
+
 /// `s_barrier`.
 const BARRIER: u32 = 0xbf8a_0000;
 /// `ds_read_b32 v1, v0`, an LDS read.
@@ -1516,6 +1548,10 @@ fn a_group_shared_program_of_one_or_more_waves_gets_its_group_entry() {
         compute_entry_wide(&program, 257.into(), COMPUTE_STEP_LIMIT),
         Err(format!("not made: {refused}"))
     );
+    assert_eq!(
+        refused.to_string(),
+        "a compute group of 257 threads, not 1 to 256"
+    );
     // A barrier alone shares the group but assumes no LDS size.
     let one_wave = psv0(PSV0_INFO_SIZE, [64, 1, 1]);
     let made = compute_entry(
@@ -1529,7 +1565,7 @@ fn a_group_shared_program_of_one_or_more_waves_gets_its_group_entry() {
     assert_eq!(
         compute_entry(&compute_container(&program, &past), StepLimits::BUILT_IN),
         Err(ComputeNotMade::GroupShared(
-            "[257, 1, 1] threads a group, more than 4 waves".to_string()
+            "[257, 1, 1] threads a group, more than 256".to_string()
         ))
     );
 }
@@ -2054,7 +2090,7 @@ fn a_compute_program_is_refused_by_the_first_reason_in_order() {
     ] {
         assert_eq!(
             entry(&[], &psv0(PSV0_INFO_SIZE, threads)),
-            shared(&format!("{threads:?} threads a group, more than 4 waves"))
+            shared(&format!("{threads:?} threads a group, more than 256"))
         );
     }
     // A launch word that is not followed: of another user SGPR count than
