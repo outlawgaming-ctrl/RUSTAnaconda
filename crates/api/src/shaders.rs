@@ -40,7 +40,7 @@ use anaconda_memory::list::resolve::{FetchFacts, FetchInput};
 use anaconda_memory::list::table::SLOTS_READ_MOST;
 use anaconda_memory::list::{MeshGap, PlanChanged};
 use anaconda_memory::{
-    ComputeProgram, Descriptions, DrawPipeline, KeptCode, MeshPipeline, ShaderText,
+    ComputeLowering, ComputeProgram, Descriptions, DrawPipeline, KeptCode, MeshPipeline, ShaderText,
 };
 use anaconda_native::with_run;
 use anaconda_pipeline::launch::{
@@ -53,9 +53,9 @@ use anaconda_pipeline::{
     TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE,
 };
 use anaconda_shader::container::{
-    compute_entry, compute_launch_line, compute_line, compute_rows_line, compute_writes, draw_line,
-    mesh_entry, pixel_entry, read, report, vertex_entry, ComputeEntry, ComputeNotMade, DrawEntry,
-    InputLayout, StepLimits, VertexInputs,
+    compute_entry, compute_launch_line, compute_line, compute_refusal, compute_rows_line,
+    compute_writes, draw_line, mesh_entry, pixel_entry, read, report, vertex_entry, ComputeNotMade,
+    DrawEntry, InputLayout, StepLimits, VertexInputs,
 };
 use anaconda_shader::input::{
     format_shape, highest_component, plan, Fetch, InputRecord, InputRefusal,
@@ -63,7 +63,7 @@ use anaconda_shader::input::{
 use anaconda_shader::{rectangle, triangle, ColourFormat, DrawError, GeometryStop};
 use sha2::{Digest, Sha256};
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// Where the console's compute pipeline description keeps its shader's
@@ -1381,35 +1381,31 @@ impl Descriptions for Described {
         ))
     }
 
-    /// Hands the host compute program `program`'s made entry once: the
-    /// host keeps what it makes of it, so the entry's text is not kept
-    /// twice (rule 19).
-    fn compute(&self, program: usize) -> Result<ComputeProgram, String> {
-        let taken = COMPUTE_ENTRIES
+    /// Gives the host what lowers compute program `program`'s entry, once:
+    /// the code goes with it, as the host keeps what it makes of it
+    /// (rule 19).
+    fn compute(&self, program: usize) -> Result<ComputeLowering, String> {
+        let code = COMPUTE_CODES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take(program)
+            .remove(&program)
             .ok_or_else(|| format!("no compute entry for program {program}, or taken before"))?;
-        taken_program(program, taken)
+        Ok(ComputeLowering {
+            code_bytes: code.bytes().len(),
+            lower: Box::new(move || lowered_program(program, code.bytes())),
+        })
     }
 }
 
-/// The host's form of compute program `program`'s `taken` entry; an entry
-/// dropped for the bound is lowered again here, on the caller's thread.
-fn taken_program(program: usize, taken: Taken) -> Result<ComputeProgram, String> {
-    let entry = match taken {
-        Taken::Made(entry) => *entry,
-        // Dropped for the bound: lowered again here, with the lock
-        // free. The lowering is deterministic, so a failure is a bug,
-        // said and not panicked on.
-        Taken::Evicted(code) => {
-            with_run(|r| r.hatches.add(Hatch::ComputeEntryRebuilt));
-            compute_entry(&code, step_limits()).map_err(|e| {
-                let line = compute_line(&Err(e));
-                format!("compute program {program}: second lowering failed: {line}")
-            })?
-        }
-    };
+/// The entry of compute program `program`, lowered from its `code`
+/// (`anaconda_shader::container::compute_entry`, compute replay plan C3),
+/// as the host takes it, with the line on what stops its waves; or the
+/// line on why it is not made.
+fn lowered_program(program: usize, code: &[u8]) -> Result<ComputeProgram, String> {
+    let entry = compute_entry(code, step_limits());
+    let line = compute_line(&entry);
+    let Ok(entry) = entry else { return Err(line) };
+    eprintln!("[shader] compute program {program}: {line}");
     Ok(ComputeProgram {
         hlsl: entry.hlsl,
         launch: entry.launch,
@@ -1772,17 +1768,10 @@ static COMPUTE_FORMS: Mutex<BTreeMap<usize, ComputeForm>> = Mutex::new(BTreeMap:
 /// ([`recorded::Recording::set_program_slots`]).
 pub(crate) type ComputeForm = (recorded::ComputePipeline, recorded::ProgramSlots);
 
-/// Each made compute entry ([`compute_form`]) the host has not taken yet
-/// ([`Described::compute`]), by its program's number.
-static COMPUTE_ENTRIES: Mutex<ComputeEntries> = Mutex::new(ComputeEntries::new());
-
-/// Switch bounding the MiB of untaken compute entries kept
-/// (docs/shader-draw-form.md §12.4 step 66).
-const COMPUTE_ENTRIES_SWITCH: &str = "ANACONDA_COMPUTE_ENTRIES_MIB";
-
-/// The MiB [`COMPUTE_ENTRIES_SWITCH`] keeps by default, also read for a
-/// value of 0: there is no unbounded setting, so no old path to keep.
-const COMPUTE_ENTRIES_MIB_DEFAULT: u64 = 96;
+/// The code of each compute program with an entry to lower
+/// ([`compute_form`]) that the host has not asked for yet
+/// ([`Described::compute`]), by its number.
+static COMPUTE_CODES: Mutex<BTreeMap<usize, KeptCode>> = Mutex::new(BTreeMap::new());
 
 /// Bytes in a MiB.
 const BYTES_PER_MIB: u64 = 1 << 20;
@@ -1801,221 +1790,17 @@ fn mib_bound(name: &str, default: u64) -> usize {
     bound_of(mib, default)
 }
 
-/// The bytes of untaken compute entries this run keeps, as
-/// [`COMPUTE_ENTRIES_SWITCH`] gives them, read once.
-fn entries_bound() -> usize {
-    static BOUND: OnceLock<usize> = OnceLock::new();
-    *BOUND.get_or_init(|| mib_bound(COMPUTE_ENTRIES_SWITCH, COMPUTE_ENTRIES_MIB_DEFAULT))
-}
-
-/// An untaken compute program's entry, or its code alone once the entry
-/// was dropped for the bound, to lower it again when the host asks.
-#[derive(Debug)]
-enum Untaken {
-    Made(Box<ComputeEntry>, Arc<[u8]>),
-    Evicted(Arc<[u8]>),
-}
-
-/// What [`ComputeEntries::take`] gives: the made entry, or the code of an
-/// entry dropped for the bound, to be lowered again.
-#[derive(Debug)]
-enum Taken {
-    Made(Box<ComputeEntry>),
-    Evicted(Arc<[u8]>),
-}
-
-/// How many made compute entries the host has not taken and what they
-/// hold, for the run's measure lines ([`compute_entries_left`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ComputeEntriesLeft {
-    /// Made entries kept.
-    pub entries: usize,
-    /// Bytes of HLSL they hold.
-    pub hlsl: usize,
-    /// Bytes of program dwords they hold, kept for replay's slot survey.
-    pub program: usize,
-    /// Bytes of shape tables the host uploads to buffers (§12.4 step 36).
-    pub tables: usize,
-    /// Bytes of title code kept to lower an entry again, made or dropped.
-    pub code: usize,
-    /// Entries dropped for the bound so far.
-    pub evicted: u64,
-    /// Dropped entries the host asked for, lowered a second time.
-    pub rebuilt: u64,
-}
-
-/// Untaken compute entries by program number, kept under a bound of bytes
-/// (docs/shader-draw-form.md §12.4 step 66), with the bytes they hold kept
-/// as they change, so the run's measure line walks no map.
-#[derive(Debug)]
-struct ComputeEntries {
-    by_program: BTreeMap<usize, Untaken>,
-    /// The programs whose entry is made, oldest insert first.
-    order: VecDeque<usize>,
-    left: ComputeEntriesLeft,
-}
-
-/// The bytes of HLSL, program dwords and shape tables `entry` holds.
-fn entry_bytes(entry: &ComputeEntry) -> (usize, usize, usize) {
-    (
-        entry.hlsl.capacity(),
-        std::mem::size_of_val(entry.program.as_slice()),
-        std::mem::size_of_val(entry.shape_image.as_slice()),
-    )
-}
-
-impl ComputeEntries {
-    /// None yet.
-    const fn new() -> ComputeEntries {
-        ComputeEntries {
-            by_program: BTreeMap::new(),
-            order: VecDeque::new(),
-            left: ComputeEntriesLeft {
-                entries: 0,
-                hlsl: 0,
-                program: 0,
-                tables: 0,
-                code: 0,
-                evicted: 0,
-                rebuilt: 0,
-            },
-        }
-    }
-
-    /// The bytes the made entries hold.
-    fn made_bytes(&self) -> usize {
-        self.left.hlsl + self.left.program + self.left.tables
-    }
-
-    /// Counts `entry`'s bytes in (`sign` true) or out.
-    fn count(&mut self, entry: &ComputeEntry, sign: bool) {
-        let (hlsl, program, tables) = entry_bytes(entry);
-        let left = &mut self.left;
-        if sign {
-            (left.hlsl, left.program, left.tables) = (
-                left.hlsl + hlsl,
-                left.program + program,
-                left.tables + tables,
-            );
-            left.entries += 1;
-        } else {
-            (left.hlsl, left.program, left.tables) = (
-                left.hlsl - hlsl,
-                left.program - program,
-                left.tables - tables,
-            );
-            left.entries -= 1;
-        }
-    }
-
-    /// Takes compute program `program`'s entry or code out, with its
-    /// bytes; None when none is kept.
-    fn remove(&mut self, program: usize) -> Option<Taken> {
-        let untaken = self.by_program.remove(&program)?;
-        Some(match untaken {
-            Untaken::Made(entry, code) => {
-                self.count(&entry, false);
-                self.left.code -= code.len();
-                // shortcut: a linear scan of the made programs, a few
-                // thousand at most and on a take, not a create; keep a
-                // position map if a run shows takes in the profile.
-                if let Some(at) = self.order.iter().position(|&p| p == program) {
-                    self.order.remove(at);
-                }
-                Taken::Made(entry)
-            }
-            Untaken::Evicted(code) => {
-                self.left.code -= code.len();
-                Taken::Evicted(code)
-            }
-        })
-    }
-
-    /// Keeps `entry`, lowered from `code`, as compute program `program`'s,
-    /// in place of any before; then drops the oldest made entries, keeping
-    /// their code, until those left hold at most `bound` bytes. The entry
-    /// just kept is never dropped, so one larger than the bound stays.
-    fn insert(&mut self, program: usize, entry: ComputeEntry, code: Arc<[u8]>, bound: usize) {
-        self.remove(program);
-        self.count(&entry, true);
-        self.left.code += code.len();
-        self.by_program
-            .insert(program, Untaken::Made(Box::new(entry), code));
-        self.order.push_back(program);
-        self.trim(bound, 1);
-    }
-
-    /// Drops the oldest made entries, keeping their code, until those left
-    /// hold at most `bound` bytes or only the newest `keep` are left.
-    fn trim(&mut self, bound: usize, keep: usize) {
-        while self.made_bytes() > bound && self.order.len() > keep {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            let Some(Untaken::Made(entry, code)) = self.by_program.remove(&oldest) else {
-                unreachable!("the order holds only made programs");
-            };
-            self.count(&entry, false);
-            self.by_program.insert(oldest, Untaken::Evicted(code));
-            self.left.evicted += 1;
-        }
-    }
-
-    /// Compute program `program`'s entry, or the code of an entry dropped
-    /// for the bound (counted rebuilt: the caller lowers it again), taken
-    /// out; None when none is kept.
-    fn take(&mut self, program: usize) -> Option<Taken> {
-        let taken = self.remove(program)?;
-        if matches!(taken, Taken::Evicted(_)) {
-            self.left.rebuilt += 1;
-        }
-        Some(taken)
-    }
-}
-
-/// How many made compute entries the host has not taken and what they
-/// hold, for the run's measure line: entries of programs the host never
-/// asks for stay held for the run, up to [`COMPUTE_ENTRIES_SWITCH`].
-pub fn compute_entries_left() -> ComputeEntriesLeft {
-    COMPUTE_ENTRIES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .left
-}
-
-/// Drops every made compute entry the host has not taken, keeping its
-/// code to lower it again if asked for (counted rebuilt, as past the
-/// bound): what the RAM cap sheds (§12.4 step 67.8). Returns the bytes of
-/// entries dropped.
-pub fn shed_compute_entries() -> usize {
-    let mut entries = COMPUTE_ENTRIES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    let before = entries.made_bytes();
-    entries.trim(0, 0);
-    before - entries.made_bytes()
-}
-
-/// The bytes the untaken compute entries hold, their HLSL, program dwords,
-/// shape tables and kept code together, for the `[measure] memory` line;
-/// `None`, without waiting, while another thread holds them.
-pub fn compute_entries_bytes() -> Option<usize> {
-    anaconda_memory::if_free(&COMPUTE_ENTRIES, |entries| {
-        entries.made_bytes() + entries.left.code
-    })
-}
-
-/// Compute programs whose entry and launch lines are logged whatever they
-/// are; after them only a made program's, or one the dump switch names.
+/// Compute programs whose lines are logged whatever they are; after them
+/// only those of one with an entry, or one the dump switch names.
 const COMPUTE_PROGRAMS_LOGGED: u64 = 64;
 
-/// Compute programs seen so far, by what their entry came to: a run of
+/// Compute programs seen so far, by whether they have an entry: a run of
 /// thousands of programs logs a tally instead of two lines each (compute
 /// replay plan D).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ComputeTally {
     programs: u64,
-    made: u64,
+    with_entry: u64,
     group_shared: u64,
     undescribed: u64,
 }
@@ -2025,21 +1810,21 @@ impl ComputeTally {
     const fn new() -> ComputeTally {
         ComputeTally {
             programs: 0,
-            made: 0,
+            with_entry: 0,
             group_shared: 0,
             undescribed: 0,
         }
     }
 
     /// Counts a program of `form`, and says whether its lines are logged:
-    /// for the first [`COMPUTE_PROGRAMS_LOGGED`], a made one, or one the
+    /// for the first [`COMPUTE_PROGRAMS_LOGGED`], one with an entry, or one the
     /// dump switch `named`. With it the tally line, when the count reaches
     /// [`COMPUTE_PROGRAMS_LOGGED`] and each time it doubles after.
     fn count(&mut self, form: recorded::ComputeForm, named: bool) -> (bool, Option<String>) {
         use recorded::ComputeForm::{GroupShared, Undescribed, Waves};
         self.programs += 1;
         match form {
-            Waves => self.made += 1,
+            Waves => self.with_entry += 1,
             GroupShared => self.group_shared += 1,
             Undescribed => self.undescribed += 1,
         }
@@ -2047,8 +1832,8 @@ impl ComputeTally {
         let logged = n <= COMPUTE_PROGRAMS_LOGGED || form == Waves || named;
         let tally = (n >= COMPUTE_PROGRAMS_LOGGED && n.is_power_of_two()).then(|| {
             format!(
-                "compute programs so far {n}: made {}, group shared {}, undescribed {}",
-                self.made, self.group_shared, self.undescribed
+                "compute programs so far {n}: with an entry {}, group shared {}, undescribed {}",
+                self.with_entry, self.group_shared, self.undescribed
             )
         });
         (logged, tally)
@@ -2058,36 +1843,33 @@ impl ComputeTally {
 /// The compute programs seen in this process ([`ComputeTally`]).
 static COMPUTE_TALLY: Mutex<ComputeTally> = Mutex::new(ComputeTally::new());
 
-/// The form of compute program `program`, whose code is `code`: its entry
-/// is lowered once a program (`anaconda_shader::container::compute_entry`,
-/// compute replay plan C3), with the lock free, and a made one is kept in
-/// [`COMPUTE_ENTRIES`] for the host (plan step C4); with it, at that first
-/// time, the line on it: what stops its waves, or why it is not made; and
-/// a short line on its launch (threads a group, user-SGPR rows by kind,
-/// the launch map), made or not, so a run shows them without
+/// The form of compute program `program`, whose code is `code`: whether it
+/// has an entry to lower (`anaconda_shader::container::compute_refusal`),
+/// told once a program, with the lock free. The entry itself waits for the
+/// first dispatch that asks for it, and the code of one that has an entry is
+/// kept for that in [`COMPUTE_CODES`] (docs/shader-draw-form.md §12.4 step
+/// 75). With it, at that first time, the line on why it has none, and a
+/// short line on its launch (threads a group, user-SGPR rows by kind, the
+/// launch map), with an entry or not, so a run shows them without
 /// `ANACONDA_SHADER_SURVEY` (compute replay plan E). Past the first
-/// programs both lines are kept to the made ones and the dumped ones, and
-/// a tally is logged instead ([`ComputeTally`]); a dumped program's raw
+/// programs both lines are kept to those with an entry and the dumped ones,
+/// and a tally is logged instead ([`ComputeTally`]); a dumped program's raw
 /// rows are logged too (plan D). The pipeline returned says too what a
 /// refused dispatch of it may write ([`program_writes`],
 /// docs/shader-draw-form.md §12.4 step 18).
 fn compute_form(program: usize, code: &[u8]) -> (ComputeForm, Vec<String>) {
     first_seen_unlocked(&COMPUTE_FORMS, program, |&program| {
-        let entry = timed(Work::ComputeEntry, || compute_entry(code, step_limits()));
-        let line = format!("compute program {program}: {}", compute_line(&entry));
-        let form = match entry {
-            Ok(mut entry) => {
-                // Lowered into twice its length: kept for long, so only
-                // what it holds (§12.4 step 66).
-                entry.hlsl.shrink_to_fit();
-                COMPUTE_ENTRIES
+        let refused = compute_refusal(code);
+        let form = match &refused {
+            None => {
+                COMPUTE_CODES
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .insert(program, entry, Arc::from(code), entries_bound());
+                    .insert(program, KeptCode::new(code));
                 recorded::ComputeForm::Waves
             }
-            Err(ComputeNotMade::Undescribed(_)) => recorded::ComputeForm::Undescribed,
-            Err(ComputeNotMade::GroupShared(_)) => recorded::ComputeForm::GroupShared,
+            Some(ComputeNotMade::Undescribed(_)) => recorded::ComputeForm::Undescribed,
+            Some(ComputeNotMade::GroupShared(_)) => recorded::ComputeForm::GroupShared,
         };
         let named = dumped_programs().0.contains(&program);
         let (logged, tally) = COMPUTE_TALLY
@@ -2106,9 +1888,10 @@ fn compute_form(program: usize, code: &[u8]) -> (ComputeForm, Vec<String>) {
                 .map(|past| format!("compute program {program}: {past}")),
         );
         if logged {
-            let launch = compute_launch_line(code);
-            let launch = format!("compute program {program}: {launch}, {code_writes}");
-            lines.extend([line, launch]);
+            let why = refused.map(|why| compute_line(&Err(why)));
+            let launch = format!("{}, {code_writes}", compute_launch_line(code));
+            let said = why.into_iter().chain([launch]);
+            lines.extend(said.map(|said| format!("compute program {program}: {said}")));
         }
         if named {
             lines.push(format!(
@@ -2825,16 +2608,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn what_a_compute_create_call_lowers_is_timed_under_its_own_name() {
+    fn what_a_compute_create_call_surveys_is_timed_under_its_own_name() {
         use crate::title_time::timed_here;
-        // Code no other test reads, so it is lowered here.
+        // Code no other test reads, so it is surveyed here.
         let code = *b"timed compute...";
         timed_here();
         of_compute(&compute_description(&code));
-        assert_eq!(
-            timed_here(),
-            [Work::ComputeEntry, Work::ComputeWrites, Work::ShaderReport]
-        );
+        assert_eq!(timed_here(), [Work::ComputeWrites, Work::ShaderReport]);
     }
 
     /// The console's primitive shader record, as `anaconda-pipeline`
@@ -3475,194 +3255,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_compute_entry_is_handed_to_the_host_once() {
-        // A number no test's program reaches.
-        const PROGRAM: usize = usize::MAX;
-        let launch = anaconda_pipeline::launch::StageMap {
-            user_sgprs: 4,
-            sources: Vec::new(),
-        };
-        let entry = ComputeEntry {
-            hlsl: "entry".to_string(),
-            stops: Vec::new(),
-            stop_names: vec!["the step limit".to_string()],
-            launch: launch.clone(),
-            table_slots: Vec::new(),
-            program: vec![1, 2],
-            wave_dwords: 9,
-            waves_a_group: 1,
-            depth_assumed: false,
-            past_bound_zero: true,
-            lds_assumed: false,
-            shape_image: vec![3, 0, 0, 0, 7],
-            shape_rows: 2,
-            threads: 64,
-            step_limit: 7,
-        };
-        let mut entries = COMPUTE_ENTRIES.lock().unwrap();
-        entries.insert(PROGRAM, entry, code_of(1), usize::MAX);
-        drop(entries);
-        let program = ComputeProgram {
-            hlsl: "entry".to_string(),
-            launch,
-            table_slots: Vec::new(),
-            program: vec![1, 2],
-            wave_dwords: 9,
-            waves_a_group: 1,
-            stop_names: vec!["the step limit".to_string()],
-            not_given_stops: Vec::new(),
-            shape_image: vec![3, 0, 0, 0, 7],
-            shape_rows: 2,
-            threads: 64,
-            step_limit: 7,
-            dumped: false,
-            assumes: MadeDispatch {
-                past_bound_zero: true,
-                ..MadeDispatch::default()
-            },
-        };
-        assert_eq!(Described.compute(PROGRAM), Ok(program));
-        assert!(Described.compute(PROGRAM).is_err(), "taken");
-    }
-
-    /// A synthetic compute entry of `hlsl`, `dwords` program dwords and
-    /// `tables` shape table dwords.
-    fn sized_entry(hlsl: &str, dwords: usize, tables: usize) -> ComputeEntry {
-        ComputeEntry {
-            hlsl: hlsl.to_string(),
-            stops: Vec::new(),
-            stop_names: Vec::new(),
-            launch: anaconda_pipeline::launch::StageMap {
-                user_sgprs: 0,
-                sources: Vec::new(),
-            },
-            table_slots: Vec::new(),
-            program: vec![0; dwords],
-            wave_dwords: 1,
-            waves_a_group: 1,
-            depth_assumed: false,
-            past_bound_zero: false,
-            lds_assumed: false,
-            shape_image: vec![0; tables],
-            shape_rows: tables / 2,
-            threads: 64,
-            step_limit: 7,
-        }
-    }
-
-    /// Synthetic code of `len` bytes.
-    fn code_of(len: usize) -> Arc<[u8]> {
-        vec![0xA5; len].into()
-    }
-
-    /// `left` as (entries, hlsl, program, tables, code).
-    fn sums(left: ComputeEntriesLeft) -> (usize, usize, usize, usize, usize) {
-        (
-            left.entries,
-            left.hlsl,
-            left.program,
-            left.tables,
-            left.code,
-        )
-    }
-
-    #[test]
-    fn compute_entries_keep_the_bytes_of_hlsl_and_program_they_hold() {
-        let all = usize::MAX;
-        let mut entries = ComputeEntries::new();
-        assert_eq!(entries.left, ComputeEntriesLeft::default());
-        entries.insert(1, sized_entry("abcd", 3, 4), code_of(5), all);
-        entries.insert(2, sized_entry("ef", 2, 0), code_of(1), all);
-        assert_eq!(sums(entries.left), (2, 6, 20, 16, 6));
-        entries.insert(1, sized_entry("g", 1, 2), code_of(3), all);
-        assert_eq!(sums(entries.left), (2, 3, 12, 8, 4), "replaced");
-        assert_eq!(entries.order, [2, 1], "no program twice");
-        let Some(Taken::Made(taken)) = entries.take(2) else {
-            panic!("made");
-        };
-        assert_eq!(taken.hlsl, "ef");
-        assert!(entries.take(2).is_none(), "taken");
-        assert_eq!(sums(entries.left), (1, 1, 4, 8, 3));
-        assert!(entries.take(1).is_some());
-        assert_eq!(entries.left, ComputeEntriesLeft::default(), "all released");
-        assert!(entries.order.is_empty());
-    }
-
-    #[test]
-    fn past_the_bound_the_oldest_compute_entries_are_dropped_for_their_code() {
-        // Each entry holds 4 HLSL + 4 program + 0 table bytes.
-        const EACH: usize = 8;
-        let mut entries = ComputeEntries::new();
-        for program in 0..3 {
-            entries.insert(program, sized_entry("abcd", 1, 0), code_of(2), 2 * EACH);
-        }
-        assert_eq!(entries.left.evicted, 1, "the oldest went");
-        assert_eq!(sums(entries.left), (2, 8, 8, 0, 6), "its code is kept");
-        assert!(entries.made_bytes() <= 2 * EACH);
-        assert_eq!(entries.order, [1, 2]);
-        let Some(Taken::Evicted(code)) = entries.take(0) else {
-            panic!("dropped for the bound");
-        };
-        assert_eq!(code.len(), 2);
-        assert_eq!(entries.left.rebuilt, 1);
-        assert!(entries.take(0).is_none(), "taken");
-        assert!(matches!(entries.take(1), Some(Taken::Made(_))));
-        assert_eq!(entries.left.rebuilt, 1, "a made take is no rebuild");
-    }
-
-    #[test]
-    fn the_newest_compute_entry_is_kept_even_alone_above_the_bound() {
-        let mut entries = ComputeEntries::new();
-        entries.insert(7, sized_entry("abcd", 1, 0), code_of(1), 1);
-        assert_eq!(entries.left.entries, 1);
-        entries.insert(8, sized_entry("abcd", 1, 0), code_of(1), 1);
-        assert_eq!((entries.left.entries, entries.left.evicted), (1, 1));
-        assert_eq!(entries.order, [8]);
-    }
-
-    #[test]
-    fn a_trim_to_nothing_drops_every_made_entry_and_keeps_its_code() {
-        let mut entries = ComputeEntries::new();
-        for program in 0..3 {
-            entries.insert(program, sized_entry("abcd", 1, 0), code_of(2), usize::MAX);
-        }
-        entries.trim(0, 0);
-        assert_eq!(entries.made_bytes(), 0);
-        assert_eq!((entries.left.entries, entries.left.evicted), (0, 3));
-        assert_eq!(entries.left.code, 6, "the code is kept");
-        assert!(entries.order.is_empty());
-        assert!(matches!(entries.take(2), Some(Taken::Evicted(_))));
-        assert_eq!(entries.left.rebuilt, 1);
-    }
-
-    #[test]
     fn a_bound_of_no_mib_is_the_default() {
-        let bound = |mib| bound_of(mib, COMPUTE_ENTRIES_MIB_DEFAULT);
-        let default = bound(COMPUTE_ENTRIES_MIB_DEFAULT);
+        let bound = |mib| bound_of(mib, DRAW_TEXT_MIB_DEFAULT);
+        let default = bound(DRAW_TEXT_MIB_DEFAULT);
         assert_eq!(bound(0), default);
         assert_eq!(bound(1), 1 << 20);
         assert_eq!(bound(u64::MAX), usize::MAX, "saturated");
-    }
-
-    #[test]
-    fn an_evicted_compute_entry_is_lowered_again_when_the_host_takes_it() {
-        // Not a container: the second lowering is refused, and said.
-        let hatches = Arc::new(anaconda_measure::HatchTally::new());
-        let run = anaconda_native::RunContext::new(0, Arc::clone(&hatches), None);
-        let refused = anaconda_native::with_current(&run, || {
-            taken_program(3, Taken::Evicted(code_of(4))).unwrap_err()
-        });
-        assert!(refused.contains("second lowering failed"), "{refused}");
-        assert_eq!(hatches.get(Hatch::ComputeEntryRebuilt), 1, "counted");
-        let made = anaconda_native::with_current(&run, || {
-            taken_program(3, Taken::Made(Box::new(sized_entry("x", 1, 0))))
-        });
-        assert_eq!(made.map(|p| p.hlsl), Ok("x".to_string()));
-        assert_eq!(
-            hatches.get(Hatch::ComputeEntryRebuilt),
-            1,
-            "a made one is not"
-        );
     }
 
     /// A draw entry of `text`, a mesh entry's with `waves` when given.
@@ -3812,6 +3410,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_compute_program_s_lowering_is_handed_out_once_with_its_own_code() {
+        // A number no other test gives.
+        let program = usize::MAX - 0xd;
+        let title = b"title code".to_vec();
+        let codes = || COMPUTE_CODES.lock().unwrap();
+        codes().insert(program, KeptCode::new(&title));
+        // The title may free its code once the create call returned.
+        drop(title);
+        let lowering = Described.compute(program).unwrap();
+        assert_eq!(lowering.code_bytes, b"title code".len());
+        let again = Described.compute(program).err().unwrap();
+        assert!(again.ends_with("or taken before"), "{again}");
+        let why = (lowering.lower)().err().unwrap();
+        let start = "compute entry undescribed: not read: ";
+        assert!(why.starts_with(start), "{why}");
+        // A program with no entry to lower leaves no code.
+        compute_form(program, b"DXBC");
+        assert!(!codes().contains_key(&program));
+    }
+
+    #[test]
     fn compute_programs_past_the_first_log_a_tally_and_the_made_ones() {
         use recorded::ComputeForm::{GroupShared, Undescribed, Waves};
         let mut tally = ComputeTally::new();
@@ -3824,7 +3443,7 @@ pub(crate) mod tests {
         assert!(logged);
         assert_eq!(
             line.as_deref(),
-            Some("compute programs so far 64: made 1, group shared 31, undescribed 32")
+            Some("compute programs so far 64: with an entry 1, group shared 31, undescribed 32")
         );
         // The 65th undescribed one logs nothing; a made or named one does.
         assert_eq!(tally.count(Undescribed, false), (false, None));
@@ -3837,7 +3456,7 @@ pub(crate) mod tests {
         assert!(!logged);
         assert!(line
             .unwrap()
-            .starts_with("compute programs so far 128: made 2, "));
+            .starts_with("compute programs so far 128: with an entry 2, "));
         assert_eq!(tally.count(Undescribed, false), (false, None));
     }
 

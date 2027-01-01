@@ -92,8 +92,9 @@ pub fn text_counts() -> TextCounts {
 /// called with no lock held.
 pub type Rebuild = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
-/// A copy of shader code a [`Rebuild`] lowers again, counted in
-/// [`TextCounts`] while it lives: the title may free or reuse its own.
+/// A copy of shader code to lower at its first use, or again by a
+/// [`Rebuild`], counted in [`TextCounts`] while it lives: the title may
+/// free or reuse its own.
 pub struct KeptCode(Box<[u8]>);
 
 impl KeptCode {

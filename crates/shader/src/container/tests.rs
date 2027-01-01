@@ -2114,15 +2114,19 @@ fn a_gather_s_slot_is_a_non_buffer_slot_and_its_entry_assumes_the_depth() {
     assert!(!compute_line(&Ok(plain)).contains("gathers"));
 }
 
+/// `container`'s entry, or why it is not made, which is what
+/// `compute_refusal` says before anything is lowered.
+fn entry_as_refused(container: &[u8]) -> Result<ComputeEntry, ComputeNotMade> {
+    let entry = compute_entry(container, StepLimits::BUILT_IN);
+    assert_eq!(compute_refusal(container).as_ref(), entry.as_ref().err());
+    entry
+}
+
 #[test]
 fn a_ds_nop_is_not_an_lds_access() {
     let program = [DS_NOP[0], DS_NOP[1], ENDPGM];
     let one_wave = psv0(PSV0_INFO_SIZE, [64, 1, 1]);
-    assert!(compute_entry(
-        &compute_container(&program, &one_wave),
-        StepLimits::BUILT_IN
-    )
-    .is_ok());
+    assert!(entry_as_refused(&compute_container(&program, &one_wave)).is_ok());
 }
 
 #[test]
@@ -2130,12 +2134,12 @@ fn a_compute_program_is_refused_by_the_first_reason_in_order() {
     let one_wave = psv0(PSV0_INFO_SIZE, [64, 1, 1]);
     let entry = |program: &[u32], psv0: &[u8]| {
         let program = [program, &[ENDPGM]].concat();
-        compute_entry(&compute_container(&program, psv0), StepLimits::BUILT_IN).unwrap_err()
+        entry_as_refused(&compute_container(&program, psv0)).unwrap_err()
     };
     let undescribed = |why: &str| ComputeNotMade::Undescribed(why.to_string());
     let shared = |why: &str| ComputeNotMade::GroupShared(why.to_string());
     assert!(matches!(
-        compute_entry(b"DXBC", StepLimits::BUILT_IN),
+        entry_as_refused(b"DXBC"),
         Err(ComputeNotMade::Undescribed(why)) if why.starts_with("not read: ")
     ));
     // No PSV0 part, or one with no threads.
@@ -2145,10 +2149,7 @@ fn a_compute_program_is_refused_by_the_first_reason_in_order() {
     let block = xbch(&shader, shader.len() as u64);
     let part = dxil(&[(XDAT_PACKED_SHADER, &block)]);
     let no_psv0 = dxbc(&[(b"DXIL", &part)]);
-    assert_eq!(
-        compute_entry(&no_psv0, StepLimits::BUILT_IN),
-        Err(undescribed("no PSV0 part"))
-    );
+    assert_eq!(entry_as_refused(&no_psv0), Err(undescribed("no PSV0 part")));
     assert_eq!(
         entry(&[], &psv0(24, [64, 1, 1])),
         undescribed("a PSV0 runtime info of 24 bytes, too short for the threads a group")
@@ -2175,10 +2176,7 @@ fn a_compute_program_is_refused_by_the_first_reason_in_order() {
     bad_row[..DWORD].copy_from_slice(&0x7fu32.to_le_bytes());
     let shader = fssm_with(&[COMPUTE_TEST_SLOT], &record, &code, &bad_row);
     assert_eq!(
-        compute_entry(
-            &container_with_psv0(&shader, &one_wave),
-            StepLimits::BUILT_IN
-        ),
+        entry_as_refused(&container_with_psv0(&shader, &one_wave)),
         Err(undescribed(
             "launch SGPRs: row kind 0x7f, which is not known"
         ))
@@ -2190,10 +2188,7 @@ fn a_compute_program_is_refused_by_the_first_reason_in_order() {
     put(&mut record, USER_SGPR_TABLE.count_at, 0);
     let shader = fssm_with(&[COMPUTE_TEST_SLOT], &record, &code, &tail);
     assert_eq!(
-        compute_entry(
-            &container_with_psv0(&shader, &one_wave),
-            StepLimits::BUILT_IN
-        ),
+        entry_as_refused(&container_with_psv0(&shader, &one_wave)),
         Err(undescribed(&format!(
             "the group's number in s{past}, past the SGPRs"
         )))

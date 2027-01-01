@@ -9,18 +9,18 @@ use super::blit::{blob_bytes, blob_text, uploaded};
 use super::dxc;
 use super::replay::{Pipeline, WavesPipeline};
 use crate::compile_queue::{
-    next_ready, reply, try_again, workers, Class, CompileQueue, JobOver, Shared, Stage, Tier,
+    next_ready, reply, try_again, workers, Class, CompileQueue, JobOver, OncePerText, Stage, Tier,
     Urgent, WorkerTimes,
 };
 use crate::host_heap::{
     mib_bound, CodeStore, PipelinesKept, COMPILED_CODE_MIB_DEFAULT, COMPILED_CODE_SWITCH,
-    COMPILE_TEXT_MIB_DEFAULT, COMPILE_TEXT_SWITCH, PIPELINES_KEPT_DEFAULT, PIPELINES_KEPT_SWITCH,
+    PIPELINES_KEPT_DEFAULT, PIPELINES_KEPT_SWITCH,
 };
 use crate::shader_compiler::{dxc_profile, uses_dxc};
 use anaconda_memory::list::replay::{MadeDispatch, Unresolved};
 use anaconda_memory::list::resolve::DrawFacts;
 use anaconda_memory::{
-    CallingCreates, CompileCounts, ComputeProgram, Descriptions, DrawPipeline, HostCaches,
+    CallingCreates, CompileCounts, ComputeLowering, Descriptions, DrawPipeline, HostCaches,
     KeyBytes, PipelineCounts, ShaderText, StageTime, TextId,
 };
 use anaconda_pipeline::launch::StageMap;
@@ -923,9 +923,6 @@ pub struct DrawPipelines {
     kept: PipelinesKept,
     /// The executes seen ([`finish_wanted`](DrawPipelines::finish_wanted)).
     execute: u64,
-    /// The bytes of compute text compiling over which a new compute
-    /// program is not taken (`ANACONDA_COMPILE_TEXT_MIB`).
-    compile_text_bound: usize,
     /// What the host's own caches did (step 67.13).
     caches: HostCaches,
     /// Each api description number asked for, and the number of its
@@ -938,15 +935,13 @@ pub struct DrawPipelines {
     /// Each compute program asked for ([`compute`](DrawPipelines::compute)):
     /// its pipeline, or why it has none, or its entry compiling aside.
     computes: HashMap<usize, Computed>,
-    /// The compute entries compiled aside, each with its pipeline state
-    /// made on the same worker, one job a text while it runs.
-    compute_states: Shared<ComputeState>,
-    /// The urgent mark of each job of `compute_states`, by its slot.
-    compute_urgent: Vec<Urgent>,
+    /// The pipeline state of each compute entry's text, shared by the
+    /// programs whose entries are the same.
+    compute_states: Arc<OncePerText<ComputeState>>,
     /// Each compute program a dispatch of which wanted more regions than
     /// its entry has, with its wide entry ([`widen`](DrawPipelines::widen),
     /// §12.4 step 46). Keyed by program, not by text.
-    // shortcut: two programs of one text each compile their own wide entry; share them through Shared once a run shows such a pair widened.
+    // shortcut: two programs of one text each compile their own wide entry; share them through OncePerText once a run shows such a pair widened.
     wide: HashMap<usize, Wide>,
     /// The compute programs marked urgent ([`urgent_compute`](DrawPipelines::urgent_compute))
     /// and the tier each was raised to, so a wide entry started after the
@@ -1159,17 +1154,17 @@ impl ComputeFacts {
     }
 }
 
+/// A compute program's pipeline state and what its dispatches need
+/// besides.
+type ComputeMade = (ID3D12PipelineState, Arc<ComputeFacts>);
+
 /// What a compute program's host pipeline came to.
 enum Computed {
-    /// Made, or why not (logged once).
-    Made(Result<(ID3D12PipelineState, Arc<ComputeFacts>), ()>),
-    /// Its entry's HLSL, asked for and not tried yet.
-    Entry(String, Arc<ComputeFacts>),
-    /// Its entry compiling aside, and then its pipeline state being made,
-    /// on a worker: the slot of `compute_states` its state comes in. The
-    /// worker holds the entry's text, so a dispatch that finds it still
-    /// compiling neither copies nor hashes it.
-    Aside(usize, Arc<ComputeFacts>),
+    /// Made, or not (logged once).
+    Made(Result<ComputeMade, ()>),
+    /// Being lowered, compiled and made on a worker, in one job
+    /// ([`compute_made`]), with the job's mark.
+    Aside(Receiver<Result<ComputeMade, String>>, Urgent),
 }
 
 /// A compute entry's pipeline state, or why it has none.
@@ -1232,13 +1227,11 @@ impl DrawPipelines {
             pipelines: Vec::new(),
             kept: PipelinesKept::new(pipelines_kept()),
             execute: 0,
-            compile_text_bound: switch_bound(COMPILE_TEXT_SWITCH, COMPILE_TEXT_MIB_DEFAULT),
             caches: HostCaches::default(),
             described: HashMap::new(),
             facts: HashMap::new(),
             computes: HashMap::new(),
-            compute_states: Shared::new(),
-            compute_urgent: Vec::new(),
+            compute_states: Arc::default(),
             wide: HashMap::new(),
             urgent_programs: HashMap::new(),
             wide_not_first: false,
@@ -1273,7 +1266,6 @@ impl DrawPipelines {
         let now = Instant::now();
         PipelineCounts {
             not_made: self.not_made,
-            compiled_again: self.compute_states.again(),
             draw_driver: self.draw_driver,
             calling_creates: self.calling_creates,
             never_queued_programs: indirect_stale.iter().filter(never_asked).count(),
@@ -1334,12 +1326,11 @@ impl DrawPipelines {
         }
         let tier = self.stored(tier);
         let new = !self.computes.contains_key(&program);
-        // Marked first: an urgent program is taken over the text bound.
         let kept = self.urgent_programs.entry(program).or_insert(tier);
         *kept = (*kept).min(tier);
         let _ = self.compute(program, descriptions);
-        if let Some(Computed::Aside(slot, _)) = self.computes.get(&program) {
-            self.compute_urgent[*slot].raise(tier);
+        if let Some(Computed::Aside(_, urgent)) = self.computes.get(&program) {
+            urgent.raise(tier);
             self.flagged += 1;
             self.started_by_mark += u64::from(new);
         }
@@ -1434,8 +1425,8 @@ impl DrawPipelines {
     /// Ends the execute that just settled and starts the next: lets go of
     /// the pipelines past `ANACONDA_PIPELINES_KEPT` least recently asked
     /// for, never one the ended execute drew, and takes the answers of a
-    /// few compute and draw jobs that are over, so their texts go and their
-    /// code is bounded (docs/shader-draw-form.md §12.4 step 67.13). A list
+    /// few draw jobs that are over, so their texts go and their code is
+    /// bounded (docs/shader-draw-form.md §12.4 step 67.13). A list
     /// the GPU has not run holds its own reference to a state let go here.
     fn next_execute(&mut self) {
         let (dropped, over) = self.kept.over(self.execute);
@@ -1445,10 +1436,6 @@ impl DrawPipelines {
             self.caches.pipelines_dropped += 1;
         }
         self.caches.over_kept += u64::from(over);
-        self.compute_states.sweep(
-            WANTED_LOOKED_AT,
-            || Err("the compile worker stopped".into()),
-        );
         self.sweep_draws();
     }
 
@@ -1483,15 +1470,13 @@ impl DrawPipelines {
         eprintln!("[graphics] compute program {program}: no host pipeline: {why}");
     }
 
-    /// The bytes their keys hold now, and the compute texts compiling:
-    /// those are counted where they are, so the kept `compiled` is unused.
+    /// The bytes their keys hold now, and what the host's caches came to.
     pub fn key_bytes(&self) -> KeyBytes {
         let code = self.code.counts();
         let made = |c: &Computed| matches!(c, Computed::Made(Ok(_)));
         let waves = |c: &Compile<ComputeState>| matches!(c, Compile::Done(Ok(_)));
         let wide = |w: &Wide| matches!(w, Wide::Made(Some(_)));
         KeyBytes {
-            compiled: self.compute_states.text_bytes(),
             host: HostCaches {
                 pipelines: self.kept.len(),
                 // Walks the compute maps: one per program, a few thousand.
@@ -1639,10 +1624,10 @@ impl DrawPipelines {
 
     /// The host compute pipeline of compute program `program` (compute
     /// replay plan C4), over the compute root signature, and what its
-    /// dispatches need; made at its first use from the entry
-    /// `descriptions` gives, compiled as a draw's entries are (aside when
-    /// [`compile_aside`](DrawPipelines::compile_aside) was called). Refused
-    /// as [`Unresolved::PipelineCompiling`] while it compiles aside and as
+    /// dispatches need; made at its first use by what `descriptions` gives
+    /// ([`compute_made`]), aside when
+    /// [`compile_aside`](DrawPipelines::compile_aside) was called. Refused
+    /// as [`Unresolved::PipelineCompiling`] while it is made aside and as
     /// [`Unresolved::PipelineNotMade`] when there is no entry or it is not
     /// made, logged once.
     pub fn compute(
@@ -1650,153 +1635,55 @@ impl DrawPipelines {
         program: usize,
         descriptions: &dyn Descriptions,
     ) -> Result<(Pipeline, Arc<ComputeFacts>), Unresolved> {
-        let over = self.aside
-            && self.compute_states.text_bytes() > self.compile_text_bound
-            && !self.urgent_programs.contains_key(&program);
-        let computed = match self.computes.remove(&program) {
-            Some(computed) => computed,
-            // Left with the api side, under its own bound, until texts go.
-            None if over => {
-                self.caches.compute_deferred += 1;
-                return Err(Unresolved::PipelineCompiling);
-            }
-            None => match descriptions.compute(program) {
-                Ok(entry) => match self.shape_tables(&entry) {
-                    Ok(tables) => {
-                        let facts = ComputeFacts {
-                            launch: entry.launch,
-                            table_slots: entry.table_slots,
-                            program: entry.program,
-                            surveyed: OnceLock::new(),
-                            wave_dwords: entry.wave_dwords,
-                            waves_a_group: entry.waves_a_group,
-                            stop_names: Arc::new([entry.stop_names, Vec::new()]),
-                            not_given_stops: entry.not_given_stops.into(),
-                            tables,
-                            dumped: entry.dumped,
-                            assumes: entry.assumes,
-                            threads: entry.threads,
-                            step_limit: entry.step_limit,
-                            rank: (entry.hlsl.len(), goes_to_dxc(&entry.hlsl, PROFILE)),
-                        };
-                        Computed::Entry(entry.hlsl, Arc::new(facts))
+        let root = self
+            .compute_root
+            .clone()
+            .map_err(|_| Unresolved::PipelineNotMade)?;
+        // What it came to, and whether that is known only now.
+        let (made, new) = match self.computes.remove(&program) {
+            Some(Computed::Made(made)) => (made, false),
+            Some(Computed::Aside(done, urgent)) => {
+                let made = match done.try_recv() {
+                    Ok(made) => made,
+                    Err(TryRecvError::Empty) => {
+                        self.computes.insert(program, Computed::Aside(done, urgent));
+                        return Err(Unresolved::PipelineCompiling);
                     }
-                    Err(e) => {
-                        self.not_made(program, &format!("the shape tables' buffer: {e}"));
-                        Computed::Made(Err(()))
-                    }
-                },
-                Err(e) => {
-                    self.not_made(program, &e);
-                    Computed::Made(Err(()))
-                }
-            },
-        };
-        let (computed, made) = self.compute_made(program, computed);
-        self.computes.insert(program, computed);
-        made
-    }
-
-    /// The buffer of `entry`'s shape tables, uploaded here, when its entry
-    /// reads them from one; the entry's copy is dropped with it.
-    fn shape_tables(&self, entry: &ComputeProgram) -> Result<Option<ShapeTableBuffer>, String> {
-        if entry.shape_image.is_empty() {
-            return Ok(None);
-        }
-        ShapeTableBuffer::new(&self.device, &entry.shape_image, entry.shape_rows).map(Some)
-    }
-
-    /// What `computed`, compute program `program`'s, comes to now, and its
-    /// pipeline or why there is none ([`compute`](DrawPipelines::compute)).
-    fn compute_made(
-        &mut self,
-        program: usize,
-        computed: Computed,
-    ) -> (Computed, Result<(Pipeline, Arc<ComputeFacts>), Unresolved>) {
-        let root = match &self.compute_root {
-            Ok(root) => root.clone(),
-            Err(_) => return (computed, Err(Unresolved::PipelineNotMade)),
-        };
-        let (slot, facts) = match computed {
-            Computed::Made(Ok((state, facts))) => {
-                let made = Ok((
-                    compute_pipeline_of(&state, root, false, &facts),
-                    facts.clone(),
-                ));
-                return (Computed::Made(Ok((state, facts))), made);
+                    Err(TryRecvError::Disconnected) => Err(WORKER_STOPPED.into()),
+                };
+                (made.map_err(|e| self.not_made(program, &e)), true)
             }
-            Computed::Made(Err(())) => {
-                return (computed, Err(Unresolved::PipelineNotMade));
-            }
-            Computed::Entry(hlsl, facts) => {
-                // Taken before the text moves to the worker.
-                let large = facts.rank.1;
-                let tables = tables_note(&hlsl, facts.table_counts());
-                if !self.aside {
-                    let code = self
-                        .code(Source::Here(&hlsl), PROFILE, true, &mut Vec::new())
-                        .expect("waited for")
-                        .map(|code| code.to_vec());
-                    let state =
-                        compute_state(&self.device, &root, program, code, large, &tables, None);
-                    return self.compute_from(program, root, state, facts);
-                }
-                let (device, worker_root) = (self.device.clone(), root.clone());
-                let mut urgent = None;
-                let (slot, started) = self.compute_states.slot(hlsl.into(), |text| {
-                    let state = move |code, worker: &Worker| {
-                        let worker = Some(worker);
-                        compute_state(&device, &worker_root, program, code, large, &tables, worker)
+            None => {
+                let made = descriptions.compute(program).and_then(|lowering| {
+                    let rank = rank_unlowered(lowering.code_bytes);
+                    let (device, root) = (self.device.clone(), root.clone());
+                    let states = Arc::clone(&self.compute_states);
+                    let make = move |worker: Option<&Worker>| {
+                        compute_made((&device, &root), &states, program, lowering, worker)
                     };
-                    let (done, _, mark) = aside(text, PROFILE, Class::Compute, state);
-                    urgent = Some(mark);
-                    done
+                    if !self.aside {
+                        return make(None).map(Some);
+                    }
+                    let job = move |worker: &Worker| make(Some(worker));
+                    let (done, _, urgent) = queue_job(rank, false, Class::Compute, job);
+                    self.computes.insert(program, Computed::Aside(done, urgent));
+                    Ok(None)
                 });
-                if let Some(urgent) = urgent {
-                    // A new slot is the next number.
-                    self.compute_urgent.push(urgent);
-                    debug_assert_eq!(slot + 1, self.compute_urgent.len(), "marks by slot");
+                match made.transpose() {
+                    Some(made) => (made.map_err(|e| self.not_made(program, &e)), true),
+                    None => return Err(Unresolved::PipelineCompiling),
                 }
-                if !started {
-                    eprintln!("[graphics] compute program {program}: same entry as one compiling");
-                }
-                (slot, facts)
             }
-            Computed::Aside(slot, facts) => (slot, facts),
         };
-        let stopped = || Err("the compile worker stopped".into());
-        match self.compute_states.answer(slot, stopped) {
-            Some(state) => self.compute_from(program, root, state, facts),
-            None => (
-                Computed::Aside(slot, facts),
-                Err(Unresolved::PipelineCompiling),
-            ),
-        }
-    }
-
-    /// What compute program `program` comes to from its pipeline `state`,
-    /// made over `root` by [`compute_state`]: the pipeline, or why there
-    /// is none, logged once.
-    fn compute_from(
-        &mut self,
-        program: usize,
-        root: ID3D12RootSignature,
-        state: ComputeState,
-        facts: Arc<ComputeFacts>,
-    ) -> (Computed, Result<(Pipeline, Arc<ComputeFacts>), Unresolved>) {
-        match state {
-            Ok(state) => {
-                let made = Ok((
-                    compute_pipeline_of(&state, root, true, &facts),
-                    facts.clone(),
-                ));
-                (Computed::Made(Ok((state, facts))), made)
-            }
-            Err(e) => {
-                self.not_made(program, &e);
-                (Computed::Made(Err(())), Err(Unresolved::PipelineNotMade))
-            }
-        }
+        let answer = match &made {
+            Ok((state, facts)) => Ok((
+                compute_pipeline_of(state, root, new, facts),
+                Arc::clone(facts),
+            )),
+            Err(()) => Err(Unresolved::PipelineNotMade),
+        };
+        self.computes.insert(program, Computed::Made(made));
+        answer
     }
 
     /// The pipeline of compute program `program`'s wide entry, given
@@ -1829,7 +1716,10 @@ impl DrawPipelines {
                 facts.table_counts(),
             );
             let asked = Instant::now();
-            let lowered = move || {
+            let lowered = move |worker: Option<&Worker>| {
+                if let Some(worker) = worker {
+                    worker.enter(Stage::Lower);
+                }
                 let started = Instant::now();
                 let text = compute_entry_wide(&dwords, threads, step_limit);
                 eprintln!(
@@ -1863,9 +1753,9 @@ impl DrawPipelines {
                     );
                     state
                 };
-                let text = move || {
+                let text = move |worker: &Worker| {
                     let taken = Instant::now();
-                    let text = lowered().map(Arc::from);
+                    let text = lowered(Some(worker)).map(Arc::from);
                     let _ = took.set((taken, Instant::now()));
                     text
                 };
@@ -1880,7 +1770,7 @@ impl DrawPipelines {
                 }
                 Wide::Compiling(done, urgent, asked)
             } else {
-                let state = lowered().and_then(|hlsl| {
+                let state = lowered(None).and_then(|hlsl| {
                     let large = goes_to_dxc(&hlsl, PROFILE);
                     let code = self.code(Source::Here(&hlsl), PROFILE, true, &mut Vec::new());
                     let code = code.expect("waited for").map(|code| code.to_vec());
@@ -1916,7 +1806,7 @@ impl DrawPipelines {
             let state = match done.try_recv() {
                 Ok(state) => state,
                 Err(TryRecvError::Empty) => return None,
-                Err(TryRecvError::Disconnected) => Err("the compile worker stopped".into()),
+                Err(TryRecvError::Disconnected) => Err(WORKER_STOPPED.into()),
             };
             let made = self.wide_made(program, state, asked);
             self.wide.insert(program, made);
@@ -2190,7 +2080,8 @@ impl DrawPipelines {
                     let dxc = text.held().is_some_and(|hlsl| goes_to_dxc(&hlsl, profile));
                     let rank = (text.len(), dxc);
                     let text = Arc::clone(text);
-                    let read = move || text.text().ok_or_else(|| TEXT_DROPPED.to_string());
+                    let read =
+                        move |_: &Worker| text.text().ok_or_else(|| TEXT_DROPPED.to_string());
                     let then = |code: Code, _: &str, _: &Worker| code.map(Arc::from);
                     let (done, over, urgent) =
                         aside_made(read, rank, false, profile, Class::Draw, then);
@@ -2353,6 +2244,60 @@ fn waves_state(
         cs.len()
     );
     Ok(state)
+}
+
+/// Why a job's answer never came.
+const WORKER_STOPPED: &str = "the compile worker stopped";
+
+/// Compute program `program`'s pipeline state over `root` and what its
+/// dispatches need, or why it has none: its entry made by `lowering`, its
+/// shape tables uploaded, then compiled and its state made, unless
+/// `states` has that of an entry with the same text. All of it in one job
+/// of a compile `worker`, so the replay thread waits for none of it and no
+/// text is held between two jobs (docs/shader-draw-form.md §12.4 step 75);
+/// on the calling thread with no worker.
+fn compute_made(
+    (device, root): (&ID3D12Device, &ID3D12RootSignature),
+    states: &OncePerText<ComputeState>,
+    program: usize,
+    lowering: ComputeLowering,
+    worker: Option<&Worker>,
+) -> Result<ComputeMade, String> {
+    if let Some(worker) = worker {
+        worker.enter(Stage::Lower);
+    }
+    let entry = (lowering.lower)()?;
+    let hlsl = entry.hlsl;
+    let tables = (!entry.shape_image.is_empty())
+        .then(|| ShapeTableBuffer::new(device, &entry.shape_image, entry.shape_rows))
+        .transpose()
+        .map_err(|e| format!("the shape tables' buffer: {e}"))?;
+    let large = goes_to_dxc(&hlsl, PROFILE);
+    let facts = ComputeFacts {
+        launch: entry.launch,
+        table_slots: entry.table_slots,
+        program: entry.program,
+        surveyed: OnceLock::new(),
+        wave_dwords: entry.wave_dwords,
+        waves_a_group: entry.waves_a_group,
+        stop_names: Arc::new([entry.stop_names, Vec::new()]),
+        not_given_stops: entry.not_given_stops.into(),
+        tables,
+        dumped: entry.dumped,
+        assumes: entry.assumes,
+        threads: entry.threads,
+        step_limit: entry.step_limit,
+        rank: (hlsl.len(), large),
+    };
+    let (state, first) = states.get_or_make(TextId::of(&hlsl), || {
+        let code = compiled(&hlsl, PROFILE, worker);
+        let tables = tables_note(&hlsl, facts.table_counts());
+        compute_state(device, root, program, code, large, &tables, worker)
+    });
+    if !first {
+        eprintln!("[graphics] compute program {program}: same entry as another program's");
+    }
+    Ok((state?, Arc::new(facts)))
 }
 
 /// `code`'s compute pipeline state over `root`, for compute program
@@ -2622,6 +2567,14 @@ fn goes_to_dxc(hlsl: &str, profile: &str) -> bool {
     dxc_target(hlsl, profile).is_some() && dxc::loaded().is_ok()
 }
 
+/// What the job of a compute program of `code_bytes` is ranked by while
+/// its text is not made: its code's length for the text's, and whether DXC
+/// compiles a text that long.
+fn rank_unlowered(code_bytes: usize) -> (usize, bool) {
+    let dxc = uses_dxc(code_bytes, true, dxc::least_bytes()) && dxc::loaded().is_ok();
+    (code_bytes, dxc)
+}
+
 /// Starts compiling `hlsl` for `profile` on a worker, which then runs
 /// `then` on the code; its answer comes on the receiver, and the job is
 /// over once it can be received or the worker stopped. Workers take
@@ -2638,7 +2591,7 @@ fn aside<T: Send + 'static>(
     // The rank matches the compile.
     let rank = (hlsl.len(), goes_to_dxc(&hlsl, profile));
     let then = move |code, _: &str, worker: &Worker| then(code, worker);
-    aside_made(move || Ok(hlsl), rank, true, profile, class, then)
+    aside_made(move |_| Ok(hlsl), rank, true, profile, class, then)
 }
 
 /// As [`aside`], for an entry whose text the worker makes first with
@@ -2647,12 +2600,32 @@ fn aside<T: Send + 'static>(
 /// (docs/shader-draw-form.md §12.4 step 46). `then` is also given the
 /// text, empty when `text` failed; that failure is the code's error.
 fn aside_made<T: Send + 'static>(
-    text: impl FnOnce() -> Result<Arc<str>, String> + Send + 'static,
-    (length, dxc): (usize, bool),
+    text: impl FnOnce(&Worker) -> Result<Arc<str>, String> + Send + 'static,
+    rank: (usize, bool),
     held: bool,
     profile: &'static str,
     class: Class,
     then: impl FnOnce(Code, &str, &Worker) -> T + Send + 'static,
+) -> (Receiver<T>, JobOver, Urgent) {
+    queue_job(rank, held, class, move |worker| {
+        let (code, hlsl) = match text(worker) {
+            Ok(hlsl) => (compiled(&hlsl, profile, Some(worker)), hlsl),
+            Err(e) => (Err(e), Arc::from("")),
+        };
+        then(code, &hlsl, worker)
+    })
+}
+
+/// Queues `job` for the compile workers, starting them at the first one:
+/// its answer comes on the receiver, as [`aside`] says. Ranked within its
+/// `class` by the length of its text, the shortest first, one DXC compiles
+/// (`dxc`) as the shortest; the length counts as text held while it is
+/// queued when `held`.
+fn queue_job<T: Send + 'static>(
+    (length, dxc): (usize, bool),
+    held: bool,
+    class: Class,
+    job: impl FnOnce(&Worker) -> T + Send + 'static,
 ) -> (Receiver<T>, JobOver, Urgent) {
     let jobs = JOBS.get_or_init(|| {
         let queued = Queued {
@@ -2691,13 +2664,7 @@ fn aside_made<T: Send + 'static>(
     let (done, answer, over) = reply();
     let urgent = Urgent::default();
     // The pipelines may be gone: nothing waits then.
-    let job: Job = Box::new(move |worker| {
-        let (code, hlsl) = match text() {
-            Ok(hlsl) => (compiled(&hlsl, profile, Some(worker)), hlsl),
-            Err(e) => (Err(e), Arc::from("")),
-        };
-        done.send(then(code, &hlsl, worker))
-    });
+    let job: Job = Box::new(move |worker| done.send(job(worker)));
     let (queue, queued) = &**jobs;
     // With no worker live (none started, or all stopped) `done` is
     // dropped: the job is over and the receiver says the worker stopped.

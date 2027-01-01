@@ -438,9 +438,9 @@ pub struct CompileCounts {
     pub longest_wait: std::time::Duration,
     /// Bytes of text the queued entries compile (§12.4 step 66).
     pub queued_text_bytes: usize,
-    /// The compile workers' time in FXC, DXC, the driver (a compute
-    /// pipeline state) and idle, in that order.
-    pub stages: [StageTime; 4],
+    /// The compile workers' time lowering a compute entry, in FXC, in DXC,
+    /// in the driver (a compute pipeline state) and idle, in that order.
+    pub stages: [StageTime; 5],
     /// Workers in a stage other than idle now.
     pub busy: usize,
     /// The longest a worker has been in its stage now, idle excepted.
@@ -456,9 +456,6 @@ pub struct PipelineCounts {
     /// Programs and descriptions that got no host pipeline ("no host
     /// pipeline" lines).
     pub not_made: u64,
-    /// Compute entries whose same text was compiled again after its first
-    /// job's answer was taken.
-    pub compiled_again: u64,
     /// The graphics pipeline states made on the replay thread (a mesh
     /// pipeline's waves are made on a compile worker, §12.4 step 55).
     pub draw_driver: StageTime,
@@ -505,12 +502,12 @@ pub struct PipelineCounts {
 impl fmt::Display for CompileCounts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let [compute_dxc, compute_fxc, draw_dxc, draw_fxc] = self.queued;
-        let [fxc, dxc, driver, idle] = &self.stages;
+        let [lowering, fxc, dxc, driver, idle] = &self.stages;
         write!(
             f,
             "compile queue {} deep (compute {compute_dxc} DXC {compute_fxc} FXC, draw \
              {draw_dxc} DXC {draw_fxc} FXC, urgent {}, wanted {}), longest compile wait {} ms, \
-             FXC {fxc}, DXC {dxc}, driver {driver}, idle {idle}, {} busy (longest {} ms), ",
+             lowering {lowering}, FXC {fxc}, DXC {dxc}, driver {driver}, idle {idle}, {} busy (longest {} ms), ",
             self.queued.iter().sum::<usize>(),
             self.queued_urgent,
             self.queued_wanted,
@@ -521,12 +518,11 @@ impl fmt::Display for CompileCounts {
         match self.pipelines {
             Some(p) => write!(
                 f,
-                "not made {}, compiled again {}, draw driver {}, calling-thread creates {} \
+                "not made {}, draw driver {}, calling-thread creates {} \
                  ({} slow, longest {} ms), never queued {} programs {} descriptions, marked urgent {} ({} flagged, {} started by a mark), \
                  wanted mesh pipelines {} (made {}, longest wait {} ms, waiting {}, longest \
                  so far {} ms), widened {} (made {}, longest wait {} ms, queued {})",
                 p.not_made,
-                p.compiled_again,
                 p.draw_driver,
                 p.calling_creates.count,
                 p.calling_creates.slow,
@@ -729,15 +725,12 @@ impl fmt::Display for ReleaseCounts {
     }
 }
 
-/// The bytes the host draw pipelines' keys hold beyond their fixed size,
-/// and the compute texts compiling: running totals, so the measure line
-/// walks no map. A draw entry's text is shared, not held by a key, and
-/// counted by [`shader_text_bytes`] (docs/shader-draw-form.md §12.4 step
+/// The bytes the host draw pipelines' keys hold beyond their fixed size:
+/// running totals, so the measure line walks no map. A draw entry's text is
+/// shared, not held by a key, and counted by [`shader_text_bytes`] (docs/shader-draw-form.md §12.4 step
 /// 66).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeyBytes {
-    /// The compute entries' texts compiling on a worker.
-    pub compiled: usize,
     /// The made pipelines' keys: their formats.
     pub made: usize,
     /// The keys of descriptions waiting for their entries: their formats.
@@ -775,9 +768,6 @@ pub struct HostCaches {
     pub code_reread: u64,
     /// Times the spill file was refused: every blob after stays in memory.
     pub code_spill_failed: u64,
-    /// New compute programs not taken while the texts compiling were over
-    /// `ANACONDA_COMPILE_TEXT_MIB`: their dispatches refused as compiling.
-    pub compute_deferred: u64,
 }
 
 impl fmt::Display for HostCaches {
@@ -786,7 +776,7 @@ impl fmt::Display for HostCaches {
             f,
             "host pipelines {} (dropped {}, made again {}, not made again {}, over the cap {}), \
              host compute states {}, host compiled code {} holding {} bytes (spilled {} bytes, \
-             read back {}, spill refused {}), compute compiles deferred {}",
+             read back {}, spill refused {})",
             self.pipelines,
             self.pipelines_dropped,
             self.pipelines_remade,
@@ -797,8 +787,7 @@ impl fmt::Display for HostCaches {
             self.code_bytes,
             self.code_spilled,
             self.code_reread,
-            self.code_spill_failed,
-            self.compute_deferred
+            self.code_spill_failed
         )
     }
 }
@@ -820,12 +809,9 @@ impl fmt::Display for HostCounters {
         }
         write!(f, "{}, key bytes ", self.compile)?;
         match self.key_bytes {
-            Some(KeyBytes {
-                compiled,
-                made,
-                aside,
-                host,
-            }) => write!(f, "compiled {compiled} made {made} aside {aside}, {host}"),
+            Some(KeyBytes { made, aside, host }) => {
+                write!(f, "made {made} aside {aside}, {host}")
+            }
             None => write!(f, "busy"),
         }
     }
@@ -969,6 +955,17 @@ pub struct ComputeProgram {
     pub assumes: list::replay::MadeDispatch,
 }
 
+/// A compute program's entry, to be made on a compile worker
+/// ([`Descriptions::compute`], docs/shader-draw-form.md §12.4 step 75).
+pub struct ComputeLowering {
+    /// The bytes of its code: what its job is ranked by, as the length of
+    /// its HLSL is not known before it is lowered.
+    pub code_bytes: usize,
+    /// Lowers it, or says why it cannot be.
+    #[allow(clippy::type_complexity)]
+    pub lower: Box<dyn FnOnce() -> Result<ComputeProgram, String> + Send>,
+}
+
 /// The title's graphics pipeline descriptions by number
 /// (docs/shader-draw-form.md §9.5), and its compute programs' entries,
 /// kept by the api side, for a GPU side that makes host pipelines from
@@ -986,9 +983,10 @@ pub trait Descriptions: Send + Sync {
         make: &mut dyn FnMut(&DrawPipeline<'_>) -> Result<usize, String>,
     ) -> Result<usize, String>;
 
-    /// Compute program `program`'s entry (compute replay plan C4), or why
-    /// there is none. By default there is none.
-    fn compute(&self, program: usize) -> Result<ComputeProgram, String> {
+    /// What makes compute program `program`'s entry (compute replay plan
+    /// C4), given once, or why there is nothing to make. By default there
+    /// is none.
+    fn compute(&self, program: usize) -> Result<ComputeLowering, String> {
         Err(format!("no compute program {program}"))
     }
 }
@@ -1204,6 +1202,7 @@ mod tests {
                 longest_wait: std::time::Duration::from_millis(1500),
                 queued_text_bytes: 0,
                 stages: [
+                    stage(3, 90),
                     stage(1, 40_000),
                     stage(2, 9000),
                     stage(2, 100_000),
@@ -1213,7 +1212,6 @@ mod tests {
                 longest_busy: std::time::Duration::from_millis(60_000),
                 pipelines: Some(PipelineCounts {
                     not_made: 4,
-                    compiled_again: 1,
                     draw_driver: stage(8, 300),
                     calling_creates: CallingCreates {
                         count: 9,
@@ -1234,7 +1232,6 @@ mod tests {
                 }),
             },
             key_bytes: Some(KeyBytes {
-                compiled: 100,
                 made: 60,
                 aside: 7,
                 host: HostCaches {
@@ -1249,7 +1246,6 @@ mod tests {
                     code_spilled: 400,
                     code_reread: 1,
                     code_spill_failed: 0,
-                    compute_deferred: 6,
                 },
             }),
             twins: None,
@@ -1266,18 +1262,17 @@ mod tests {
              release lock waits 4 totalling 6 ms, longest 6 ms, buffers open 3 \
              (most 9), refusals of unknown writes 20 of named \
              writes 5, stale ranges 6 (most 11), range caps hit 1, reopenings 7, dispatch writes in all buffers: named 0x0 bytes in 0 views by 0 dispatches, unnamed by 0 dispatches in 0 buffers, partly by 0 dispatches in 0 buffers, skipped 0 dispatches, compile queue 12 deep (compute 1 DXC 2 FXC, draw 3 DXC 6 FXC, urgent 2, wanted 1), \
-             longest compile wait 1500 ms, FXC 1 totalling 40000 ms, longest 40000 ms, \
+             longest compile wait 1500 ms, lowering 3 totalling 90 ms, longest 90 ms, FXC 1 totalling 40000 ms, longest 40000 ms, \
              DXC 2 totalling 9000 ms, longest 9000 ms, driver 2 totalling 100000 ms, \
              longest 100000 ms, idle 5 totalling 7 ms, longest 7 ms, 3 busy (longest \
-             60000 ms), not made 4, compiled again 1, draw driver 8 totalling 300 ms, \
+             60000 ms), not made 4, draw driver 8 totalling 300 ms, \
              longest 300 ms, calling-thread creates 9 (1 slow, longest 2500 ms), never \
              queued 17 programs 5 descriptions, marked urgent 9 (7 flagged, \
              6 started by a mark), wanted mesh pipelines 3 (made 2, longest wait 40000 ms, \
              waiting 1, longest so far 9000 ms), widened 2 (made 1, longest wait 70000 ms, \
-             queued 1), key bytes compiled 100 made 60 aside 7, host pipelines 5 (dropped 2, made \
+             queued 1), key bytes made 60 aside 7, host pipelines 5 (dropped 2, made \
              again 1 totalling 3 ms, longest 3 ms, not made again 2, over the cap 0), host compute \
-             states 4, host compiled code 3 holding 900 bytes (spilled 400 bytes, read back 1, spill refused 0), \
-             compute compiles deferred 6"
+             states 4, host compiled code 3 holding 900 bytes (spilled 400 bytes, read back 1, spill refused 0)"
         );
         counters.list_splits = None;
         counters.written = None;
@@ -1294,7 +1289,7 @@ mod tests {
             "list splits busy, GPU waits busy, releases untracked 0 closed 0 open 0, release \
              write waits 0 totalling 0 ms, longest 0 ms, release lock waits 0 totalling 0 ms, \
              longest 0 ms, buffers busy, compile queue 12 deep (compute 0 \
-             DXC 0 FXC, draw 0 DXC 12 FXC, urgent 0, wanted 0), longest compile wait 0 ms, FXC 0 totalling 0 ms, \
+             DXC 0 FXC, draw 0 DXC 12 FXC, urgent 0, wanted 0), longest compile wait 0 ms, lowering 0 totalling 0 ms, longest 0 ms, FXC 0 totalling 0 ms, \
              longest 0 ms, DXC 0 totalling 0 ms, longest 0 ms, driver 0 totalling 0 ms, \
              longest 0 ms, idle 0 totalling 0 ms, longest 0 ms, 0 busy (longest 0 ms), \
              pipelines busy, key bytes busy"

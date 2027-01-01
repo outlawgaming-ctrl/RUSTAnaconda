@@ -1224,48 +1224,18 @@ impl fmt::Display for ComputeNotMade {
 /// code shows: the rows end at the user SGPR count, the group's number is
 /// in the SGPR after them and the thread's number in its group in v0.
 pub fn compute_entry(container: &[u8], limits: StepLimits) -> Result<ComputeEntry, ComputeNotMade> {
-    use crate::COMPUTE_GROUP_WAVES;
     use anaconda_wave::compute::GROUP_THREADS;
-    let undescribed = ComputeNotMade::Undescribed;
-    let shader = read(container).map_err(|e| undescribed(format!("not read: {e}")))?;
-    let threads = evidence_threads(&shader.evidence).map_err(undescribed)?;
-    // Checked: three u32 counts from the title can overflow a u64 product.
-    let total = threads
-        .iter()
-        .try_fold(1u64, |total, &n| total.checked_mul(u64::from(n)));
-    if total.map_or(true, |total| {
-        total > (COMPUTE_GROUP_WAVES * GROUP_THREADS) as u64
-    }) {
-        return Err(ComputeNotMade::GroupShared(format!(
-            "{threads:?} threads a group, more than {COMPUTE_GROUP_WAVES} waves"
-        )));
-    }
-    let [x, y, z] = threads;
-    if y != 1 || z != 1 {
-        return Err(undescribed(format!(
-            "{threads:?} threads a group, not one dimension in x"
-        )));
-    }
-    let lowered = crate::lower_compute(&shader.program, limits.compute);
-    let launch = shader
-        .evidence
-        .compute_launch_sgprs()
-        .map_err(|e| undescribed(format!("launch SGPRs: {e}")))?;
-    // The rows were just read whole, so a refusal here is a table slot's.
-    let table_slots = shader
-        .evidence
-        .table_slots()
-        .map_err(|e| undescribed(format!("table slots: {e}")))?;
-    if usize::from(launch.user_sgprs) >= anaconda_wave::SGPRS {
-        return Err(undescribed(format!(
-            "the group's number in s{}, past the SGPRs",
-            launch.user_sgprs
-        )));
-    }
+    let ComputeRead {
+        program,
+        threads,
+        launch,
+        table_slots,
+    } = ComputeRead::of(container)?;
+    let lowered = crate::lower_compute(&program, limits.compute);
     let hlsl = lowered
-        // At most COMPUTE_GROUP_WAVES waves, checked above, so it fits.
-        .compute_waves(x as usize)
-        .map_err(|e| undescribed(format!("not made: {e}")))?;
+        // At most COMPUTE_GROUP_WAVES waves, as read, so it fits.
+        .compute_waves(threads)
+        .map_err(|e| ComputeNotMade::Undescribed(format!("not made: {e}")))?;
     Ok(ComputeEntry {
         hlsl,
         stops: lowered.stops().to_vec(),
@@ -1273,16 +1243,84 @@ pub fn compute_entry(container: &[u8], limits: StepLimits) -> Result<ComputeEntr
         launch,
         table_slots,
         wave_dwords: lowered.layout.wave_dwords(),
-        waves_a_group: (x as usize).div_ceil(GROUP_THREADS),
+        waves_a_group: threads.div_ceil(GROUP_THREADS),
         depth_assumed: lowered.depth_assumed(),
         past_bound_zero: lowered.past_bound_zero(),
         lds_assumed: lowered.lds_assumed(),
         shape_image: lowered.shape_image().0.to_vec(),
         shape_rows: lowered.shape_image().1,
-        program: shader.program,
-        threads: x as usize,
+        program,
+        threads,
         step_limit: limits.compute,
     })
+}
+
+/// Why [`compute_entry`] would refuse `container` before it lowers it, in
+/// the same order, or none when there is an entry to lower: what a
+/// pipeline's creation tells of its program without the lowering
+/// (docs/shader-draw-form.md §12.4 step 75). The lowering can still refuse
+/// a program that samples an image.
+pub fn compute_refusal(container: &[u8]) -> Option<ComputeNotMade> {
+    ComputeRead::of(container).err()
+}
+
+/// What [`compute_entry`] reads of a container before it lowers its
+/// program.
+struct ComputeRead {
+    program: Vec<u32>,
+    /// The threads of a group, all in x.
+    threads: usize,
+    launch: StageMap,
+    table_slots: Vec<(u8, u16)>,
+}
+
+impl ComputeRead {
+    /// Read from `container`, or why there is no entry to lower.
+    fn of(container: &[u8]) -> Result<ComputeRead, ComputeNotMade> {
+        use crate::COMPUTE_GROUP_WAVES;
+        use anaconda_wave::compute::GROUP_THREADS;
+        let undescribed = ComputeNotMade::Undescribed;
+        let shader = read(container).map_err(|e| undescribed(format!("not read: {e}")))?;
+        let threads = evidence_threads(&shader.evidence).map_err(undescribed)?;
+        // Checked: three u32 counts from the title can overflow a u64 product.
+        let total = threads
+            .iter()
+            .try_fold(1u64, |total, &n| total.checked_mul(u64::from(n)));
+        if total.map_or(true, |total| {
+            total > (COMPUTE_GROUP_WAVES * GROUP_THREADS) as u64
+        }) {
+            return Err(ComputeNotMade::GroupShared(format!(
+                "{threads:?} threads a group, more than {COMPUTE_GROUP_WAVES} waves"
+            )));
+        }
+        let [x, y, z] = threads;
+        if y != 1 || z != 1 {
+            return Err(undescribed(format!(
+                "{threads:?} threads a group, not one dimension in x"
+            )));
+        }
+        let launch = shader
+            .evidence
+            .compute_launch_sgprs()
+            .map_err(|e| undescribed(format!("launch SGPRs: {e}")))?;
+        // The rows were just read whole, so a refusal here is a table slot's.
+        let table_slots = shader
+            .evidence
+            .table_slots()
+            .map_err(|e| undescribed(format!("table slots: {e}")))?;
+        if usize::from(launch.user_sgprs) >= anaconda_wave::SGPRS {
+            return Err(undescribed(format!(
+                "the group's number in s{}, past the SGPRs",
+                launch.user_sgprs
+            )));
+        }
+        Ok(ComputeRead {
+            program: shader.program,
+            threads: x as usize,
+            launch,
+            table_slots,
+        })
+    }
 }
 
 /// The wide compute entry of `program`, a [`ComputeEntry::program`], for

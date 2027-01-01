@@ -526,13 +526,6 @@ pub enum Hatch {
     /// resource. Removed when views carry what they need and the address
     /// table of design §2.1 replaces the object (step 67).
     ResourceKeptPastRelease,
-    /// An untaken compute entry dropped to stay under
-    /// `ANACONDA_COMPUTE_ENTRIES_MIB` was lowered a second time when the
-    /// host took it: the lowering ran twice, the second time on the thread
-    /// that asked (docs/shader-draw-form.md §12.4 step 66). Counted once
-    /// per such take. Removed when entries are lowered at first dispatch or
-    /// a run shows none.
-    ComputeEntryRebuilt,
     /// A draw entry text dropped to stay under `ANACONDA_DRAW_TEXT_MIB` was
     /// lowered again from the copy of the title's code kept for it when the
     /// host asked for it: the
@@ -632,7 +625,7 @@ pub enum Hatch {
     /// Counted once per decommit. Removed with residency (design step 9).
     UploadHomeDecommitKept,
     /// The host's commit was over `ANACONDA_RAM_MIB` (§12.4 step 67.8):
-    /// the kept draw text and untaken compute entries were dropped, to be
+    /// the kept draw text was dropped, to be
     /// made again if asked for. Counted once per shed. Removed when
     /// residency gives system RAM a budget of its own (design step 9).
     RamCapShed,
@@ -687,12 +680,6 @@ pub enum Hatch {
     /// `ANACONDA_COMPILED_CODE_MIB` (step 67.13). Counted once per run.
     /// Expected 0. Removed with the bound.
     CompiledCodeSpillFailed,
-    /// A new compute program's entry not taken while the compute texts
-    /// compiling were over `ANACONDA_COMPILE_TEXT_MIB` (step 67.13): its
-    /// dispatch was refused as compiling, so it is missing from that frame.
-    /// Counted once per refused dispatch. Removed when a run shows none, or
-    /// with the bound.
-    ComputeCompileDeferred,
     /// `ANACONDA_POOL_VRAM` is on and the pool cannot be kept in card
     /// memory: the device has no card memory the CPU writes, the adapter is
     /// integrated, heaps open at commit, or the write-fault handler did not
@@ -750,7 +737,7 @@ impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 101] = [
+    pub const ALL: [Hatch; 99] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -815,7 +802,6 @@ impl Hatch {
         Hatch::GpuStepLimitHit,
         Hatch::MeshDrawFaultGuarded,
         Hatch::ResourceKeptPastRelease,
-        Hatch::ComputeEntryRebuilt,
         Hatch::DrawTextRebuilt,
         Hatch::DrawTextLost,
         Hatch::PageMappingNotTiled,
@@ -842,7 +828,6 @@ impl Hatch {
         Hatch::PipelinesOverKept,
         Hatch::CompiledCodeReread,
         Hatch::CompiledCodeSpillFailed,
-        Hatch::ComputeCompileDeferred,
         Hatch::PoolVramUnavailable,
         Hatch::PoolChunkCrossed,
         Hatch::PoolChunkNoSection,

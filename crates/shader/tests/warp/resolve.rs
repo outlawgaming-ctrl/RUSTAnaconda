@@ -49,7 +49,9 @@ use anaconda_memory::list::view::{BufferView, DESCRIPTOR_BYTES};
 use anaconda_memory::list::{
     self as recorded, Command, Recording, Topology, VertexBuffer, ViewHeap,
 };
-use anaconda_memory::{ComputeProgram, Descriptions, DrawPipeline, GpuMemory, MeshPipeline};
+use anaconda_memory::{
+    ComputeLowering, ComputeProgram, Descriptions, DrawPipeline, GpuMemory, MeshPipeline,
+};
 use anaconda_pipeline::launch::{
     Launch as SgprLaunch, LaunchRefusal, Source, SourceKind, StageMap,
 };
@@ -1011,10 +1013,14 @@ impl Descriptions for Counts {
         Err(format!("no description {description}"))
     }
 
-    fn compute(&self, program: usize) -> Result<ComputeProgram, String> {
-        (program == 0 || program == SAME_ENTRY)
+    fn compute(&self, program: usize) -> Result<ComputeLowering, String> {
+        let entry = (program == 0 || program == SAME_ENTRY)
             .then(|| self.0.clone())
-            .ok_or_else(|| format!("no compute program {program}"))
+            .ok_or_else(|| format!("no compute program {program}"))?;
+        Ok(ComputeLowering {
+            code_bytes: std::mem::size_of_val(entry.program.as_slice()),
+            lower: Box::new(move || Ok(entry)),
+        })
     }
 }
 
@@ -1075,12 +1081,11 @@ fn counts_of(program: &[u32], lowered: &Lowered, threads: usize) -> Counts {
     })
 }
 
-/// What this proves: compiled aside, a compute program's dispatches are
-/// refused as compiling until its entry is done; then its pipeline is
-/// made, by the dispatch that waited for it, and found by the next. A
-/// second program with the same entry, asked for while it compiles, gets
-/// its pipeline; that it shares the job is shown by the unit tests. On
-/// WARP.
+/// What this proves: made aside, a compute program's dispatches are
+/// refused as compiling until its job is done; then its pipeline is
+/// waited for by the dispatch that finds it, and found by the next. A
+/// second program with the same entry gets the same pipeline state
+/// (docs/shader-draw-form.md §12.4 step 75). On WARP.
 #[test]
 fn compute_pipelines_compiled_aside_refuse_dispatches_until_done() {
     let _turn = turn();
@@ -1092,7 +1097,8 @@ fn compute_pipelines_compiled_aside_refuse_dispatches_until_done() {
     let program = counts();
     let compiling = Err(Unresolved::PipelineCompiling);
     assert_eq!(computes.compute(0, &program).map(|_| ()), compiling);
-    // Asked for while program 0's entry compiles: it shares that job.
+    // Asked for while program 0's entry compiles: a job of its own, which
+    // waits for that one's state.
     let twin = computes.compute(SAME_ENTRY, &program).map(|_| ());
     let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
     let mut made_when_done = |n| loop {
@@ -1108,7 +1114,7 @@ fn compute_pipelines_compiled_aside_refuse_dispatches_until_done() {
         panic!("compute program 0 not made: {:?}", made.err());
     };
     assert!(first.waited);
-    // Not compiling only when the shared job was already done.
+    // Not compiling only when its job was already done.
     assert!(twin == compiling || twin == Ok(()), "{twin:?}");
     let made = made_when_done(SAME_ENTRY);
     let Ok((same, _)) = made else {
@@ -1119,6 +1125,7 @@ fn compute_pipelines_compiled_aside_refuse_dispatches_until_done() {
         twin == compiling,
         "made by the call that found it"
     );
+    assert_eq!(same.state, first.state, "one state a text");
     let Ok((again, _)) = computes.compute(0, &program) else {
         panic!("compute program 0 not found");
     };
@@ -1569,7 +1576,7 @@ impl Descriptions for DrawsAndCounts {
         self.0.make(description, make)
     }
 
-    fn compute(&self, program: usize) -> Result<ComputeProgram, String> {
+    fn compute(&self, program: usize) -> Result<ComputeLowering, String> {
         self.1.compute(program)
     }
 }

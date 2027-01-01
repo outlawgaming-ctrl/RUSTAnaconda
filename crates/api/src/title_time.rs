@@ -27,8 +27,6 @@ pub(crate) enum Work {
     /// create call of a run that surveys its shaders or makes draw
     /// pipelines (docs/shader-draw-form.md §12.4 step 74).
     DrawEntries,
-    /// Making a compute program's entry.
-    ComputeEntry,
     /// Surveying what a compute program may write.
     ComputeWrites,
     /// Serving a storage request: its read and its decoding.
@@ -36,12 +34,11 @@ pub(crate) enum Work {
 }
 
 /// Each [`Work`] and its name on the line, at the index of its number.
-const NAMES: [(Work, &str); 7] = [
+const NAMES: [(Work, &str); 6] = [
     (Work::GraphicsCreate, "graphics creates"),
     (Work::ComputeCreate, "compute creates"),
     (Work::ShaderReport, "shader reports"),
     (Work::DrawEntries, "draw entries"),
-    (Work::ComputeEntry, "compute entries"),
     (Work::ComputeWrites, "compute write surveys"),
     (Work::StorageRequest, "storage requests"),
 ];
@@ -134,7 +131,7 @@ mod tests {
             times.to_string(),
             format!(
                 "title calls: graphics creates {none}, compute creates {none}, \
-                 shader reports {none}, draw entries {none}, compute entries {none}, \
+                 shader reports {none}, draw entries {none}, \
                  compute write surveys 2 totalling 70 ms, longest 50 ms, \
                  storage requests 1 totalling 7 ms, longest 7 ms"
             )
