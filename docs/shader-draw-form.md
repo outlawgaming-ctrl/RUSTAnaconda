@@ -955,7 +955,8 @@ and no list field set, so no command copies fields.
   instance or a start instance other than 0 (§4), or pipeline state the
   host does not carry.
 - The list object becomes a typed object in the way resources, heaps and
-  fences are: the 4 KiB object first, host fields after it. It holds its
+  fences are: the 4 KiB object first (1 KiB for a resource since §12.4
+  step 79), host fields after it. It holds its
   `Recording` behind one mutex. Reset clears it and keeps its capacity.
   Close keeps it.
 - Handlers live in a child module of the device module, so they see its
@@ -6137,7 +6138,8 @@ compute, and drawn from what the waves exported.
     the thread that asked, `Hatch::ComputeEntryRebuilt`. The newest is
     never dropped.
     Not bounded, only counted: the objects other than committed resources
-    (one page each, for the run), the code of untaken compute programs,
+    (one page each, 1 KiB for a pipeline since step 79, for the run),
+    the code of untaken compute programs,
     and the host textures of resources over title memory. Where title
     memory and committed resources live on the GPU is step 67.
     Risks: a lowering again runs under the host's pipeline lock, on the
@@ -6795,7 +6797,8 @@ compute, and drawn from what the waves exported.
     same text `draw text` and `host compute text compiling` count, and a
     draw text dropped for its bound stayed alive in the queue, uncounted),
     `committed resources` are Rust heap, and `pipeline state N kept` is
-    the title's pipeline records (one page each, never freed), not host
+    the title's pipeline records (one page each, 1 KiB since step 79,
+    never freed), not host
     pipeline states, whose count was on no line.
     (a) Named: the counters line's key bytes add `host pipelines` (kept,
     dropped, made again with the creates' time, executes over the cap),
@@ -7593,10 +7596,48 @@ compute, and drawn from what the waves exported.
     held the file's bytes, its parse, its scan and its patch plan in
     locals until the title ended, though `Loaded` owns all that it needs
     of them. They are now made in a block that gives only `Loaded`. The
-    file is 114.6 MiB of Rust heap; 114.6, 73.7 and 1.7 MiB of it were
-    still resident at the end of runs 335, 336 and 338, as Windows had
-    written the rest out. No switch, no hatch: nothing read them. Proof:
-    the borrow checker, as nothing that outlives the block borrows from
-    it. No test: there is no new logic. Not run in the game. To read from
-    the next run: the Rust heap on the memory line of frame 40, 1,120 to
-    1,188 MiB in runs 335, 336 and 338, lower by about 115.
+    file alone is 114.6 MiB of Rust heap; 114.6, 73.7 and 1.7 MiB of it
+    were still resident at the end of runs 335, 336 and 338, as Windows
+    had written the rest out. No switch, no hatch: nothing read them.
+    Proof: nothing that outlives the block borrows from it. The borrow
+    checker does not see the plain addresses in the trampolines, the
+    host table and the exception table; they were read, and point at
+    what `Loaded` owns, at the mapped image, or at functions that live
+    as long as the process. No test: there is no new logic. Not run in
+    the game. To read from the next run: the single heap block of 114.6
+    MiB, in every memory map sample of runs 333 to 338, is gone; and the
+    Rust heap on the memory line of frame 40, 1,120 to 1,216 MiB in runs
+    335 to 338, is lower by about 115.
+79. Built, a pipeline and a resource take 1 KiB, not a page. Every
+    object the title is given was 4 KiB, as no console object's size is
+    known; at the end of run 335, 84,195 pipelines held 351 MiB and
+    14,104 resources 56 MiB. Both kinds now have `SMALL_OBJECT_BYTES`
+    (0x400) of vtable and zeroed fields, then the host's own: 288 MiB
+    less by those counts. Lists, queues, allocators, the device and
+    every other kind keep the page: the title writes a list's fields up
+    to +0x564.
+
+    **What the title's own code touches** (read in its code, not
+    measured in a run). In a pipeline, +0x10 to +0x2f and only reads: 18
+    of them in three functions, around the three binds at title+0x327b6,
+    title+0x248c33b and title+0x248c72e. The nine 16-byte loads are
+    aligned ones, so an object is now 16-byte aligned by its type. In a
+    resource, the vtable pointer alone. Both are counted through the
+    vtable: release is slot 2 (title+0x108660, its 27 callers, and three
+    direct calls), and the one `AddRef` found is slot 1
+    (title+0x247a09e). The device module said that the title changes a
+    count in the object itself; no site was ever named for it, and none
+    was found for these two kinds. Lists, queues and the device were not
+    checked for one.
+
+    **Limits.** The reading did not follow pointers through virtual
+    calls, globals or arrays. Past the new size a title write would land
+    in the host's fields of the same object, and a read would see them,
+    not zeros. So this is not to be merged until a run with whole pages
+    has shown no field of either kind at +0x400 or above that is not
+    zero (it misses a field that went back to zero, and reads), and a
+    run with the smaller objects matches one without them in faults,
+    refusals and draws made.
+
+    Proof so far: the sizes and the alignment unit tested. Not run in
+    the game.
