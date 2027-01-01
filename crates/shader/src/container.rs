@@ -41,8 +41,8 @@
 
 use crate::input::{self, Fetch, InputRecord, InputRefusal, SignatureElement};
 use crate::{
-    ColourTarget, DrawError, ImageUse, Launch, Linkage, Lowered, PixelLaunch, Setup, Stop,
-    PARAMETERS_OUT,
+    ColourTarget, DrawError, ImageUse, LaneLaunch, Launch, Linkage, Lowered, PixelLaunch, Setup,
+    Stop, PARAMETERS_OUT,
 };
 use anaconda_pipeline::dxbc::{self, PartError, DXBC_TAG};
 use anaconda_pipeline::launch::{self as sgprs, LaunchRefusal, SourceKind, StageMap};
@@ -50,6 +50,8 @@ use anaconda_pipeline::InputElement;
 use anaconda_rdna::layout::{vop3, vop3_sources, LITERAL};
 use anaconda_wave::compute::GroupForm;
 use anaconda_wave::export::ColourFormat;
+use anaconda_wave::launch::QUAD_NOT_READ;
+use anaconda_wave::Error;
 use std::fmt::{self, Write};
 use std::ops::Range;
 
@@ -222,13 +224,14 @@ const NO_STEP_LIMIT: u32 = u32::MAX;
 const REPORT_STEP_LIMIT: u32 = NO_STEP_LIMIT;
 
 /// The steps a pixel lane runs before it stops at the step limit
-/// (docs/shader-draw-form.md §12.4 step 61). A one-lane step is one
-/// instruction of one pixel. The longest honest pixel program is taken as
-/// a 128-turn march of a 100-instruction body plus its setup. It matters
-/// most of the four, as it runs once per covered pixel. Proposed, not
-/// measured: a limit that cuts an honest program shows as
-/// `Hatch::GpuStepLimitHit` rising with the switch at its default and
-/// falling with a larger value.
+/// (docs/shader-draw-form.md §12.4 step 61). A step is one instruction of
+/// one pixel, or of the four of its quad (§11.7), whose loops run to the
+/// longest lane's count. The longest honest pixel program is taken as a
+/// 128-turn march of a 100-instruction body plus its setup. It matters
+/// most of the four, as it runs once per covered pixel, and in the quad
+/// form also in the helper pixels the host adds. Proposed, not measured: a
+/// limit that cuts an honest program shows as `Hatch::GpuStepLimitHit`
+/// rising with the switch at its default and falling with a larger value.
 pub const PIXEL_STEP_LIMIT: u32 = 16_384;
 /// The steps a vertex lane runs before it stops at the step limit: the
 /// pixel's, as it is of the same one-lane form and vertex programs are
@@ -256,7 +259,7 @@ pub struct StepLimits {
     pub mesh: u32,
     /// A vertex lane.
     pub vertex: u32,
-    /// A pixel lane.
+    /// A pixel's lane, or its quad's wave.
     pub pixel: u32,
 }
 
@@ -963,6 +966,18 @@ pub struct MeshEntry {
 }
 
 impl DrawEntry {
+    /// Whether what this pixel entry launches its wave with is assumed, as
+    /// `Hatch::InterpolationAssumed` counts: it interpolates (takes in I, J or
+    /// an attribute's differences), or runs its pixel's whole quad.
+    pub fn launch_assumed(&self) -> bool {
+        // The quad form's last stop (`crate::lower_quad`).
+        let quad = matches!(
+            self.stops.last(),
+            Some(Stop::Program(Error::Refused { refusal, .. })) if *refusal == QUAD_NOT_READ
+        );
+        self.setup.is_some() || quad
+    }
+
     /// Dwords of the entry's `stops` buffer, as
     /// [`Lowered::draw_stop_slots`] gives them, or for a mesh shader's
     /// entry as [`mesh_stop_names`](crate::mesh_stop_names) names them.
@@ -1057,11 +1072,30 @@ pub fn vertex_entry(
     (vertex, handed_on)
 }
 
+/// The most dwords of state ([`Layout::wave_dwords`](crate::Layout::wave_dwords))
+/// a pixel entry holds for its quad's lanes. Each is one of the 4,096
+/// temporary registers Direct3D gives a stage, which the code's own share:
+/// FXC took 4,050 with two small programs and refused 4,096 (X4505). Half
+/// leaves room for any program's own, and is more than one that names every
+/// VGPR, all a stage's inputs and every colour target has.
+const QUAD_STATE_MOST: usize = 2048;
+
+/// How a pixel entry launches its wave, its I and J in v0 and v1 as its
+/// [`PixelLaunch`] gives them: with its lane's quad, as helper lanes
+/// (docs/shader-draw-form.md §11.2) or held (§11.7). A vertex's has none.
+pub const PIXEL_LAUNCH: LaneLaunch = LaneLaunch {
+    pixel_quads: true,
+    barycentrics: Some(0),
+};
+
 /// The pixel half of [`draw_entries`]: the entry of the pixel `container`
 /// patched for `targets`, those whose bit is set in `integer` integer
 /// targets, taking in what the vertex hands on ([`vertex_entry`]), or why
 /// it is not made. A lane stops at [`StepLimits::pixel`] steps of
-/// `limits`.
+/// `limits`. A program that needs its neighbours ([`Lowered::needs_quad`])
+/// is lowered for its quad's four lanes ([`crate::lower_quad`]), unless
+/// their state is past [`QUAD_STATE_MOST`]: then it stops where it needs
+/// them.
 pub fn pixel_entry(
     container: &[u8],
     targets: &[ColourFormat],
@@ -1069,13 +1103,6 @@ pub fn pixel_entry(
     handed_on: Option<Vec<u8>>,
     limits: StepLimits,
 ) -> Result<DrawEntry, String> {
-    // The pixel's wave has helper lanes in its lane's quad (§11.2); the
-    // vertex's has none.
-    // Its I and J in v0 and v1, as its launch below gives them.
-    let pixel_quads = crate::LaneLaunch {
-        pixel_quads: true,
-        barycentrics: Some(0),
-    };
     // The container is read; its export patch is what a refusal here names.
     let pixel = read(container)
         .map_err(|error| format!("not read: {error}"))
@@ -1086,7 +1113,12 @@ pub fn pixel_entry(
             let unwritten = shader
                 .unwritten(targets.len())
                 .map_err(|error| format!("not patched: {error}"))?;
-            let lowered = crate::lower_lane_with(&program, limits.pixel, pixel_quads);
+            let lane = crate::lower_lane_with(&program, limits.pixel, PIXEL_LAUNCH);
+            let quad = lane
+                .needs_quad()
+                .then(|| crate::lower_quad(&program, limits.pixel, PIXEL_LAUNCH))
+                .filter(|quad| quad.layout.wave_dwords() <= QUAD_STATE_MOST);
+            let lowered = quad.unwrap_or(lane);
             Ok((shader.evidence.launch_sgprs(), lowered, unwritten))
         });
     pixel.and_then(|(user_sgprs, lowered, unwritten)| {
@@ -1107,7 +1139,7 @@ pub fn pixel_entry(
         // The pipeline's setup geometry entry gives I and J to v0 and v1
         // (PERSP_CENTER, assumed: `Hatch::InterpolationAssumed`).
         let launch = PixelLaunch {
-            barycentrics: Some(0),
+            barycentrics: PIXEL_LAUNCH.barycentrics,
         };
         let setup = lowered
             .setup(&linkage, &launch)

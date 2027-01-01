@@ -1,5 +1,6 @@
 use super::*;
-use crate::{lower_compute, lower_lane_with, LaneLaunch, Launch, Lowered, Slot, Stop};
+use crate::container::PIXEL_LAUNCH;
+use crate::{lower_compute, lower_lane_with, lower_quad, LaneLaunch, Launch, Lowered, Slot, Stop};
 use anaconda_wave::image::ImageSite;
 use anaconda_wave::launch::LOD_FROM_QUAD;
 use anaconda_wave::store::READ_ONLY;
@@ -63,11 +64,7 @@ fn title_shaped(before: &[u32]) -> Vec<u32> {
 /// `program` lowered as the pixel entry lowers it: quads, I and J in v0
 /// and v1.
 fn pixel(program: &[u32]) -> Lowered {
-    let launch = LaneLaunch {
-        pixel_quads: true,
-        barycentrics: Some(0),
-    };
-    lower_lane_with(program, STEPS, launch)
+    lower_lane_with(program, STEPS, PIXEL_LAUNCH)
 }
 
 /// The refusals `lowered` can stop with.
@@ -264,6 +261,56 @@ fn each_link_of_the_interpolation_chain_is_needed_for_its_footprint() {
         },
     );
     assert!(!analytic(&flat));
+}
+
+/// `v_mov_b32 v2, v4`: u is then computed, not interpolated.
+const U_COMPUTED: u32 = 0x7e04_0304;
+
+#[test]
+fn a_lane_needs_its_quad_for_a_sample_of_computed_coordinates_only() {
+    assert!(!pixel(&title_shaped(&[])).needs_quad());
+    let computed = title_shaped(&[U_COMPUTED]);
+    assert!(pixel(&computed).needs_quad());
+    // A sample at level zero looks at no footprint: `image_sample_lz` of the
+    // same operands.
+    let mut level_zero = computed.clone();
+    let sample = level_zero.iter().position(|&w| w == SAMPLE[0]).unwrap();
+    level_zero[sample] = 0xf09c_0308;
+    let level_zero = pixel(&level_zero);
+    assert_eq!(level_zero.images(), [read(false, 0x20)]);
+    assert!(!level_zero.needs_quad());
+    // One whose T# is not traced stops in the quad form too.
+    let mut untraced = computed;
+    untraced.retain(|&w| !LOAD_T.contains(&w));
+    let untraced = pixel(&untraced);
+    assert!(refusals(&untraced).contains(&DESCRIPTOR_NOT_TRACED));
+    assert!(!untraced.needs_quad());
+}
+
+#[test]
+fn a_held_quads_footprint_is_the_difference_of_its_lanes_coordinates() {
+    // Of interpolated coordinates too, as the interpreter takes it.
+    for program in [title_shaped(&[]), title_shaped(&[U_COMPUTED])] {
+        let quad = lower_quad(&program, STEPS, PIXEL_LAUNCH);
+        let hlsl = quad.hlsl();
+        let [u, v] = [2, 3].map(|reg| quad.layout.first(Slot::Vgpr(reg)).unwrap());
+        let of = |to: &str| format!("asfloat(uint2(ld({u}u + left{to}), ld({v}u + left{to})))");
+        for line in [
+            "uint left = lane - lane % QUAD_LANES;".to_string(),
+            format!("float2 at_left = {};", of("")),
+            format!("precise float2 along_x = {} - at_left;", of(" + 1u")),
+            format!("precise float2 along_y = {} - at_left;", of(" + 2u")),
+        ] {
+            assert_eq!(hlsl.matches(&line).count(), 1, "{line}");
+        }
+        assert!(!analytic(&quad));
+        // One reason stands for both: the filters', and a footprint that is
+        // not finite. None is for want of one.
+        assert!(!hlsl.contains("&& image_chooses("), "{hlsl}");
+    }
+    assert!(pixel(&title_shaped(&[U_COMPUTED]))
+        .hlsl()
+        .contains("&& image_chooses("));
 }
 
 /// Every entry binds the images of its program, each finding its own list

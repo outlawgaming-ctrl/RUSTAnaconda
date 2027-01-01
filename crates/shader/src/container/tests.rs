@@ -550,6 +550,51 @@ fn a_draw_lowers_its_pixel_with_helper_lanes_and_its_vertex_without() {
     assert!(vertex.hlsl.contains("static const uint HELPERS_LOW = 0u;"));
 }
 
+/// The pixel entry of `program` before the shipped pixel's export.
+fn pixel_entry_of(program: &[u32]) -> DrawEntry {
+    let record = pixel_record_for(1, (IDENTITY_DWORDS + program.len()) as u32);
+    let program = [program, &shipped_pixel_program()].concat();
+    let pixel = container_of(&fssm_with(&[PIXEL_STAGE], &record, &code(&program), &[]));
+    let targets = [ColourFormat::Abgr32];
+    pixel_entry(&pixel, &targets, 0, None, StepLimits::BUILT_IN).unwrap()
+}
+
+#[test]
+fn a_pixel_runs_its_whole_quad_only_where_it_needs_it_and_its_state_fits() {
+    use crate::tests::RIGHT_OF_ROW;
+    use anaconda_rdna::{EXP_MRT_LAST, EXP_PARAM_FIRST, EXP_PARAM_LAST};
+    let held = |entry: &DrawEntry| {
+        let lanes = [1, 4].map(|n| format!("static const uint HELD = {n}u;"));
+        let held = lanes.map(|line| entry.hlsl.contains(&line));
+        // The quad form's own stop is in the table the draw's counts are
+        // read by.
+        let unread = entry.stop_names().last().unwrap().contains("whose quad");
+        assert_eq!((held[1], held[0]), (unread, !unread));
+        // These take in no I or J: only the quad's EXEC is assumed.
+        assert_eq!(entry.launch_assumed(), held[1]);
+        if held[1] {
+            4
+        } else {
+            1
+        }
+    };
+    assert_eq!(held(&pixel_entry_of(&[NOP])), 1);
+    assert_eq!(held(&pixel_entry_of(&RIGHT_OF_ROW)), 4);
+    // `v_mov_b32_e32 vN, v2` to every VGPR, an export of v0 to v3 to every
+    // colour target but mrt0 and every parameter, and the four channels of
+    // `attributes` attributes read by `v_interp_mov_f32_e32 v2, p0`.
+    let wide = |attributes: u32| {
+        let moves = (0..256).map(|reg| 0x7e00_0302 | reg << 17);
+        let targets = (1..=EXP_MRT_LAST).chain(EXP_PARAM_FIRST..=EXP_PARAM_LAST);
+        let exports = targets.flat_map(|to| [0xf800_000f | u32::from(to) << 4, 0x0302_0100]);
+        let channels = (0..attributes * 4).map(|channel| 0xc80a_0002 | channel << 8);
+        let program = RIGHT_OF_ROW.into_iter().chain(moves);
+        pixel_entry_of(&program.chain(exports).chain(channels).collect::<Vec<_>>())
+    };
+    assert_eq!(held(&wide(0)), 4);
+    assert_eq!(held(&wide(20)), 1, "its state is past the bound");
+}
+
 #[test]
 fn each_draw_entry_keeps_its_programs_stop_table() {
     let stopping = container(&[FLOAT_SINE, ENDPGM]);

@@ -2,15 +2,23 @@
 //! a program lowered for one lane ([`lower_lane`](crate::lower_lane)) run
 //! as one vertex or one pixel of a draw.
 //!
+//! A pixel program that needs its neighbours is lowered for its quad's four
+//! lanes ([`lower_quad`](crate::lower_quad), §11.7). Each of the quad's four
+//! host invocations then launches the same wave: it takes the other pixels'
+//! inputs from the host's fine screen derivatives, which are exact on the
+//! 16-bit halves of a dword, checks that they are, and after the run takes
+//! its own lane's exports.
+//!
 //! The wave's state is the invocation's own array, `static uint state[]`.
 //! The entry fills its scalar head from the draw's launch block, every
-//! other dword with zero and EXEC with the one lane, puts what the draw
-//! gives in the registers the launch map names, runs the same loop as the
-//! compute entry and turns the export slots into the stage's outputs by
-//! the rules of `anaconda_wave::export::meaning`. A lane that stops, or
-//! whose exports have no meaning there, draws nothing: a vertex gives a NaN
-//! position and a pixel is discarded, and the entry counts it in its
-//! `stops` buffer by reason (§5; [`Lowered::draw_outcome`]).
+//! other dword with zero and EXEC with the one lane (a quad's: with the
+//! lanes of the pixels the host covers), puts what the draw gives in the
+//! registers the launch map names, runs the same loop as the compute entry
+//! and turns the export slots into the stage's outputs by the rules of
+//! `anaconda_wave::export::meaning`. A lane that stops, or whose exports
+//! have no meaning there, draws nothing: a vertex gives a NaN position and
+//! a pixel is discarded, and the entry counts it in its `stops` buffer by
+//! reason (§5; [`Lowered::draw_outcome`]).
 
 use crate::container::VERTEX_INDEX;
 use crate::input::INSTANCE_ID_VGPR;
@@ -22,7 +30,7 @@ use anaconda_rdna::{EXP_MRT_LAST, EXP_PARAM_FIRST, EXP_POS_FIRST};
 use anaconda_wave::export::{ColourFormat, Kind, SOURCES};
 use anaconda_wave::input::Param;
 use anaconda_wave::memory::NOT_GIVEN;
-use anaconda_wave::Error;
+use anaconda_wave::{Error, QUAD_LANES};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write};
 
@@ -176,7 +184,8 @@ pub struct ColourTarget {
 /// the host stage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DrawError {
-    /// The program was lowered for a wave of more than one lane.
+    /// The program was lowered for a wave of more than one lane, and not
+    /// for a pixel's quad.
     NotOneLane(usize),
     /// A mesh shader's program was lowered for a wave of fewer than 64
     /// lanes: a mesh group's waves are launched whole.
@@ -214,7 +223,10 @@ impl fmt::Display for DrawError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DrawError::NotOneLane(lanes) => {
-                write!(f, "a draw runs a wave of one lane, not {lanes}")
+                write!(
+                    f,
+                    "a draw runs a wave of one lane, or of a pixel's quad, not {lanes}"
+                )
             }
             DrawError::NotWholeWave(lanes) => {
                 write!(f, "a mesh group runs waves of 64 lanes, not {lanes}")
@@ -390,7 +402,12 @@ fn draw_state(lowered: &Lowered, stops: u8) -> String {
     text += &lowered.program;
     text += COUNT_STOP;
     text += RUN_UNLESS_LIMITED;
-    text += DRAW_HELPERS;
+    text += DRAW_LAUNCH;
+    text += match lowered.layout.lanes() {
+        QUAD_LANES => QUAD_LANE,
+        _ => ONE_LANE,
+    };
+    text += EXPORT_HELPERS;
     text
 }
 
@@ -437,7 +454,7 @@ InterlockedAdd(stops[slot], 1u);
 /// Runs the wave unless a lane of its piece already stopped at the step
 /// limit (docs/shader-draw-form.md §12.4 step 61): then it is left stopped
 /// there unrun, so [`COUNT_STOP`] counts it in the same slot and a runaway
-/// piece costs about one lane's run to the limit, not every lane's. The
+/// piece costs about one wave's run to the limit, not every wave's. The
 /// read races on purpose: a lane that misses the count runs to the limit
 /// itself, and the piece was already a stopped piece. With no limit
 /// (`u32::MAX`) the slot never counts, so every lane runs. Both draw
@@ -475,9 +492,9 @@ run();
 }
 ";
 
-/// What both entries use after the program: the launch, and an export
-/// slot's fields and dwords (the one lane's).
-const DRAW_HELPERS: &str = "
+/// What both entries use after the program: the launch of one lane (a
+/// quad's pixel entry then sets its own EXEC), and an export slot's fields.
+const DRAW_LAUNCH: &str = "
 // The state as the draw launches the wave: the launch block's scalar head
 // (`launch`, declared with `memory`), zero elsewhere, EXEC the one lane.
 void begin()
@@ -509,7 +526,11 @@ bool valid_mask(uint first)
 {
 return (ld(first) & EXPORT_VM) != 0u;
 }
+";
 
+/// Whether the invocation's lane is active at an export, and its dword of a
+/// source: the one lane's.
+const ONE_LANE: &str = "
 bool active(uint first)
 {
 return (ld(first + EXPORT_LANES_AT) & 1u) != 0u;
@@ -519,7 +540,66 @@ uint source(uint first, uint index)
 {
 return ld(first + EXPORT_VALUES_AT + index);
 }
+";
 
+/// [`ONE_LANE`] for a pixel's wave of its quad, and how each invocation of
+/// the quad learns what all four are launched with.
+const QUAD_LANE: &str = "
+// The lane of this invocation's pixel: 0 to 3 are its quad's top left, top
+// right, bottom left and bottom right pixels.
+static uint own_lane = 0u;
+
+bool active(uint first)
+{
+return (ld(first + EXPORT_LANES_AT) >> own_lane & 1u) != 0u;
+}
+
+uint source(uint first, uint index)
+{
+return ld(first + EXPORT_VALUES_AT + index * HELD + own_lane);
+}
+
+// The dword each pixel of the quad has as `own`, by lane. A float holds
+// 16 bits, and the difference of two such numbers, exactly, so the fine
+// derivatives of the two halves give the other pixels' as they are.
+uint4 quad_dwords(uint own)
+{
+// To the right and below is a step on, to the left and above a step back.
+float2 side = float2((own_lane & 1u) != 0u ? -1.0f : 1.0f, (own_lane & 2u) != 0u ? -1.0f : 1.0f);
+precise float2 here = float2(own & 0xffffu, own >> 16);
+precise float2 beside = here + side.x * ddx_fine(here);
+precise float2 above_below = here + side.y * ddy_fine(here);
+precise float2 across = beside + side.y * ddy_fine(beside);
+uint4 low = uint4(here.x, beside.x, above_below.x, across.x);
+uint4 high = uint4(here.y, beside.y, above_below.y, across.y);
+uint4 dwords = low | high << 16;
+dwords = (own_lane & 1u) != 0u ? dwords.yxwz : dwords;
+return (own_lane & 2u) != 0u ? dwords.zwxy : dwords;
+}
+
+// A number of its own for each pixel of a quad, which the others can work
+// out: what quad_read checks the derivatives with. Any two odd numbers whose
+// halves have bits all over do.
+static const uint MARK_X = 0x9e3779b1u;
+static const uint MARK_Y = 0x85ebca77u;
+uint quad_mark(uint2 pixel)
+{
+return pixel.x * MARK_X ^ pixel.y * MARK_Y;
+}
+
+// Whether quad_dwords gives `pixel` its quad's dwords: a host is not held to
+// exact derivatives.
+bool quad_read(uint2 pixel)
+{
+uint2 first = pixel & ~1u;
+uint4 want = uint4(quad_mark(first), quad_mark(first + uint2(1u, 0u)), quad_mark(first + uint2(0u, 1u)), quad_mark(first + 1u));
+return all(quad_dwords(quad_mark(pixel)) == want);
+}
+";
+
+/// What both entries use after [`ONE_LANE`] or [`QUAD_LANE`]: an export
+/// slot's dwords and colour.
+const EXPORT_HELPERS: &str = "
 // The dwords of the export at first, zero where a source is not enabled.
 uint4 sources(uint first)
 {
@@ -1192,7 +1272,8 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
         slots.collect()
     }
 
-    /// The pixel entry of a program lowered for one lane: HLSL for
+    /// The pixel entry of a program lowered for one lane, or for its quad's
+    /// four ([`lower_quad`](crate::lower_quad)): HLSL for
     /// [`PIXEL_PROFILE`], entry point [`ENTRY`](crate::ENTRY), with the
     /// vertex entry's bindings but `stops`, at UAV register
     /// [`PIXEL_STOPS`]. Attribute `n` reads the
@@ -1203,13 +1284,25 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
     /// ([`Lowered::setup`]) takes what its setup geometry entry hands on,
     /// and I and J from its barycentrics into the VGPRs `launch` names
     /// (docs/shader-draw-form.md §11.5).
+    ///
+    /// A quad's entry launches the wave of its pixel's quad
+    /// (docs/shader-draw-form.md §11.7): EXEC is the pixels the host covers
+    /// (`SV_Coverage`, which is 0 in the invocation it adds for a pixel it
+    /// does not), I and J are each pixel's own, and an attribute, the same
+    /// for the whole primitive, is in every lane. Where the host's
+    /// derivatives do not give the other pixels' values exactly, the wave is
+    /// not run and stops as
+    /// [`QUAD_NOT_READ`](anaconda_wave::launch::QUAD_NOT_READ).
     pub fn pixel(
         &self,
         linkage: &Linkage,
         targets: &[ColourTarget],
         launch: &PixelLaunch,
     ) -> Result<String, DrawError> {
-        self.one_lane()?;
+        let quad = self.layout.lanes() == QUAD_LANES;
+        if !quad {
+            self.one_lane()?;
+        }
         let (mut slots, mut ends) = (BTreeSet::new(), BTreeSet::new());
         for t in targets {
             let fits = t.slot <= EXP_MRT_LAST && t.target < TARGETS;
@@ -1252,7 +1345,33 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
             // Not drawn: such a pixel is always discarded.
             text += "float4 target0 : SV_Target0;\n";
         }
-        text += "};\n\nPixel main(Linked linked)\n{\n";
+        text += "};\n\n";
+        // What only a quad's entry takes in before it begins, in uniform
+        // flow as the derivatives need.
+        text += if quad {
+            "Pixel main(Linked linked, uint covered : SV_Coverage)
+{
+uint2 pixel = uint2(linked.position.xy);
+own_lane = (pixel.x & 1u) | (pixel.y & 1u) << 1;
+bool read = quad_read(pixel);
+uint4 covers = quad_dwords(covered);
+"
+        } else {
+            "Pixel main(Linked linked)\n{\n"
+        };
+        let launched_barycentrics: Vec<(usize, &str)> = barycentrics
+            .into_iter()
+            .flat_map(|first| [(first, "x"), (first.saturating_add(1), "y")])
+            .filter_map(|(reg, channel)| Some((self.layout.first(Slot::Vgpr(reg))?, channel)))
+            .collect();
+        if quad {
+            for (_, channel) in &launched_barycentrics {
+                let _ = writeln!(
+                    text,
+                    "uint4 bary_{channel} = quad_dwords(asuint(linked.bary.{channel}));"
+                );
+            }
+        }
         let derivatives: Vec<(u8, usize)> = self
             .layout
             .placed()
@@ -1270,6 +1389,9 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
             text += "float2 bary_dx = ddx_fine(linked.bary);\nfloat2 bary_dy = ddy_fine(linked.bary);\n";
         }
         text += "begin();\n";
+        if quad {
+            text += "st(EXEC, dot(uint4(covers != 0u), uint4(1u, 2u, 4u, 8u)));\n";
+        }
         if !self.images.is_empty() {
             text += "images_at = LAUNCH_IMAGES + 1u;\n";
         }
@@ -1277,11 +1399,13 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
             let value = ["bary_dx.x", "bary_dx.y", "bary_dy.x", "bary_dy.y"][usize::from(k)];
             let _ = writeln!(text, "st({first}u, asuint({value}));");
         }
-        if let Some(first) = barycentrics {
-            for (reg, channel) in [(first, "x"), (first.saturating_add(1), "y")] {
-                if let Some(at) = self.layout.first(Slot::Vgpr(reg)) {
-                    let _ = writeln!(text, "st({at}u, asuint(linked.bary.{channel}));");
+        for (at, channel) in launched_barycentrics {
+            if quad {
+                for lane in 0..QUAD_LANES {
+                    let _ = writeln!(text, "st({}u, bary_{channel}[{lane}u]);", at + lane);
                 }
+            } else {
+                let _ = writeln!(text, "st({at}u, asuint(linked.bary.{channel}));");
             }
         }
         for (attr, chan, param, first) in &attributes {
@@ -1291,9 +1415,18 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
                 Param::P10 => format!("diff10_{p}"),
                 Param::P20 => format!("diff20_{p}"),
             };
-            let _ = writeln!(text, "st({first}u, linked.{field}[{chan}u]);");
+            for lane in 0..self.layout.lanes() {
+                let _ = writeln!(text, "st({}u, linked.{field}[{chan}u]);", first + lane);
+            }
         }
-        text += "run_unless_limited();\nPixel result;\nbool ok = ld(STATUS) == ENDED;\nbool kill = false;\n";
+        if quad {
+            // Its last stop is the quad not read (`lower_quad`).
+            let unread = self.stops().len();
+            let _ = writeln!(text, "if (!read)\n{{\nst(STATUS, {unread}u);\n}}\nelse\n{{");
+        }
+        text += "run_unless_limited();\n";
+        text += if quad { "}\n" } else { "" };
+        text += "Pixel result;\nbool ok = ld(STATUS) == ENDED;\nbool kill = false;\n";
         if targets.is_empty() {
             text += "result.target0 = float4(0.0f, 0.0f, 0.0f, 0.0f);\nok = false;\n";
         }
@@ -1761,6 +1894,78 @@ mod tests {
             .pixel(&linkage, &[target(0, 0)], &PERSP_CENTER)
             .unwrap();
         assert!(!text.contains("ddx_fine"));
+    }
+
+    /// `v_mov_b32_e32 v2, v1`, `v_interp_p1_f32_e32 v2, v0, attr0.x`, `exp
+    /// mrt0 v0, v1, v2, v3 done vm`, `s_endpgm`.
+    const NAMES_I_AND_J: [u32; 5] = [0x7e04_0301, 0xc808_0000, 0xf800_180f, 0x0302_0100, ENDPGM];
+
+    #[test]
+    fn a_quads_pixel_launches_its_four_lanes_and_takes_its_own_lanes_export() {
+        let launch = crate::container::PIXEL_LAUNCH;
+        let linkage = Linkage {
+            parameters: vec![4],
+            handed_on: None,
+        };
+        let quad = crate::lower_quad(&NAMES_I_AND_J, STEP_LIMIT, launch);
+        let text = quad
+            .pixel(&linkage, &[target(0, 0)], &PERSP_CENTER)
+            .unwrap();
+        let (helpers, body) = text
+            .split_once("Pixel main(Linked linked, uint covered : SV_Coverage)\n{\n")
+            .unwrap();
+        // First what the derivatives give, in uniform flow.
+        let lines: Vec<&str> = body.lines().map(str::trim).collect();
+        assert_eq!(
+            lines[..8],
+            [
+                "uint2 pixel = uint2(linked.position.xy);",
+                "own_lane = (pixel.x & 1u) | (pixel.y & 1u) << 1;",
+                "bool read = quad_read(pixel);",
+                "uint4 covers = quad_dwords(covered);",
+                "uint4 bary_x = quad_dwords(asuint(linked.bary.x));",
+                "uint4 bary_y = quad_dwords(asuint(linked.bary.y));",
+                "begin();",
+                "st(EXEC, dot(uint4(covers != 0u), uint4(1u, 2u, 4u, 8u)));",
+            ]
+        );
+        // Each lane's own I and J, and the primitive's P0 and P10 in all.
+        for (slot, value) in [
+            (Slot::Vgpr(0), ["bary_x[0u]", "bary_x[3u]"]),
+            (Slot::Vgpr(1), ["bary_y[0u]", "bary_y[3u]"]),
+            (Slot::Attribute(0, 0, Param::P0), ["linked.param4[0u]"; 2]),
+            (
+                Slot::Attribute(0, 0, Param::P10),
+                ["linked.diff10_4[0u]"; 2],
+            ),
+        ] {
+            let first = quad.layout.first(slot).unwrap();
+            for (at, value) in [first, first + 3].into_iter().zip(value) {
+                let line = format!("st({at}u, {value});");
+                assert!(lines.contains(&line.as_str()), "{line}");
+            }
+        }
+        // A quad not read is not run: it stops for the last reason.
+        let not_read = format!("st(STATUS, {}u);", quad.stops().len());
+        let unrun = ["if (!read)", "{", &not_read, "}", "else", "{"];
+        let run = [&unrun[..], &["run_unless_limited();", "}"]].concat();
+        assert!(lines.windows(run.len()).any(|w| w == run), "{body}");
+        // The export's bit and dword are the invocation's own lane's.
+        assert!(helpers.contains("(ld(first + EXPORT_LANES_AT) >> own_lane & 1u) != 0u"));
+        assert!(helpers.contains("ld(first + EXPORT_VALUES_AT + index * HELD + own_lane)"));
+
+        // The one-lane form has none of it, and a vertex has no quad.
+        let lane = crate::lower_lane_with(&NAMES_I_AND_J, STEP_LIMIT, launch);
+        let lane = lane
+            .pixel(&linkage, &[target(0, 0)], &PERSP_CENTER)
+            .unwrap();
+        for quads in ["SV_Coverage", "own_lane", "quad_dwords"] {
+            assert!(!lane.contains(quads), "{quads}");
+        }
+        assert_eq!(
+            quad.vertex(&Launch::default()),
+            Err(DrawError::NotOneLane(QUAD_LANES))
+        );
     }
 
     /// A pixel lowering that reads attr0.x's P0 and P10, attr1.y's P20,

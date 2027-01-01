@@ -887,8 +887,8 @@ pub struct DrawPipeline<'a> {
     /// for an entry that fetches nothing or whose plan is refused.
     pub fetch: Option<&'a FetchFacts>,
     /// Whether the pixel entry interpolates, given its differences and
-    /// barycentrics by the geometry entry
-    /// (`Hatch::InterpolationAssumed`, docs/shader-draw-form.md §11.6).
+    /// barycentrics by the geometry entry, or runs its pixel's whole quad
+    /// (`Hatch::InterpolationAssumed`, docs/shader-draw-form.md §11.6, §11.7).
     pub interpolates: bool,
     /// The images the vertex entry reads (a mesh pipeline's waves do), then
     /// the pixel entry (docs/shader-draw-form.md §11.10): the draw's

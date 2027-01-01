@@ -99,17 +99,23 @@ pub enum Hatch {
     /// per such draw. Removed when a picture and a hardware reference
     /// confirm those assumptions (vertex-fetch.md F1, F4, F5).
     VertexFetchAssumed,
-    /// A made draw whose pixel entry interpolates (reads I/J or a P10 or
-    /// P20 difference, docs/shader-draw-form.md §11.6): I and J from the
-    /// host rasteriser, in v0 and v1 (PERSP_CENTER only, the input
-    /// enables not read), the host geometry entry's vertex order, P10 and
-    /// P20 as correctly rounded single-float differences of vertex 0, and
-    /// a rectangle's fourth corner on the plane of the other three are
-    /// assumed. Counted once per such draw. No switch turns it off.
-    /// Removed when the pixel stage record's input enables and the
-    /// console's attribute and provoking-vertex state are read (draw-form
-    /// §8 step 7), and a captured frame matches I/J and the interpolated
-    /// values.
+    /// A made draw whose pixel entry interpolates (reads I/J or a P10 or P20
+    /// difference, docs/shader-draw-form.md §11.6) or runs its pixel's whole
+    /// quad (§11.7): I and J from the host rasteriser, in v0 and v1
+    /// (PERSP_CENTER only, the input enables not read), the host geometry
+    /// entry's vertex order, P10 and P20 as correctly rounded single-float
+    /// differences of vertex 0, and a rectangle's fourth corner on the plane
+    /// of the other three are assumed. So are, for a whole quad, I and J at
+    /// the pixels of it the host does not cover, 0 in a register such a pixel
+    /// never wrote, and EXEC at launch: the pixels the host covers, where one
+    /// that failed an early depth test may count as covered, and where a
+    /// rectangle list's quad on its diagonal is launched twice, once for each
+    /// of the host's two triangles. Counted once per such draw. No switch
+    /// turns it off.
+    /// Removed when the pixel stage record's input enables and the console's
+    /// attribute and provoking-vertex state are read (draw-form §8 step 7), a
+    /// captured frame matches I/J and the interpolated values, and a run has
+    /// shown what the console launches a quad's other pixels with.
     InterpolationAssumed,
     /// A made draw of a rectangle list whose pipeline asks to cull back
     /// faces: the host draws it with no culling and its front stencil

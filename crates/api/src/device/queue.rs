@@ -15,7 +15,7 @@
 //! Each made draw counts `Hatch::ShaderApproximate` when its launch SGPRs
 //! come from an assumed map, `Hatch::VertexFetchAssumed` when its vertex
 //! entry fetches, `Hatch::InterpolationAssumed` when its pixel entry
-//! interpolates, `Hatch::RectangleCullAssumed` when its pipeline asks to
+//! interpolates or runs its pixel's whole quad, `Hatch::RectangleCullAssumed` when its pipeline asks to
 //! cull a rectangle list, and `Hatch::PlaceholderTexture` when its targets'
 //! earlier contents are not carried; each made mesh draw counts
 //! `Hatch::MeshLaunchAssumed` (docs/shader-draw-form.md §12.4 step 4);
@@ -173,7 +173,7 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
 /// (`BarrierNotApplied`), each made draw whose launch
 /// SGPRs come from an assumed map (`ShaderApproximate`), whose vertex
 /// entry fetches (`VertexFetchAssumed`), whose pixel entry interpolates
-/// (`InterpolationAssumed`), whose pipeline asks to cull a rectangle list
+/// or runs its pixel's whole quad (`InterpolationAssumed`), whose pipeline asks to cull a rectangle list
 /// (`RectangleCullAssumed`), or whose targets' earlier contents are not
 /// carried (`PlaceholderTexture`), each made mesh draw (`MeshLaunchAssumed`), each made dispatch
 /// (`ComputeLaunchAssumed`), each stop reason a made draw or dispatch

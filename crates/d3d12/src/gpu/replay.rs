@@ -733,8 +733,8 @@ pub struct Arguments {
     /// Whether the vertex entry fetches its inputs, as the host writes
     /// the fetch (`Hatch::VertexFetchAssumed`).
     pub fetch_assumed: bool,
-    /// Whether the pixel entry interpolates, its I/J and differences
-    /// assumed (`Hatch::InterpolationAssumed`).
+    /// Whether the pixel entry interpolates or runs its pixel's whole quad,
+    /// what its wave is launched with assumed (`Hatch::InterpolationAssumed`).
     pub interpolation_assumed: bool,
     /// Whether the draw's targets' earlier contents count and are not
     /// carried (`Hatch::PlaceholderTexture`).
