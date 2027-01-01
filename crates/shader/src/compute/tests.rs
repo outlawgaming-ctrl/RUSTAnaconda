@@ -370,11 +370,12 @@ fn a_compute_entry_without_lds_or_barrier_is_what_it_was() {
 }
 
 /// [`a_compute_entry_without_lds_or_barrier_is_what_it_was`]'s digest,
-/// moved only by the prelude's 24-bit multiply (step 37); step 61's
-/// launch test is the draw entries' alone. A default entry is given three
-/// regions, as before step 46; only a wide one ([`lower_compute_wide`]) is
-/// given more.
-const PINNED_ENTRIES: u64 = 2_055_670_204_638_256_535;
+/// moved only by the prelude's 24-bit multiply (step 37) and by step 85's
+/// half floats: the prelude's helpers and the half rounding's dword, which
+/// moves each state offset after it; step 61's launch test is the draw
+/// entries' alone. A default entry is given three regions, as before step
+/// 46; only a wide one ([`lower_compute_wide`]) is given more.
+const PINNED_ENTRIES: u64 = 10_407_806_692_595_224_333;
 
 #[test]
 fn a_group_entry_launches_each_wave_and_runs_them_from_barrier_to_barrier() {
@@ -706,9 +707,10 @@ fn a_draw_entry_and_a_mesh_entry_are_what_they_were_before_wide_entries() {
 /// [`a_draw_entry_and_a_mesh_entry_are_what_they_were_before_wide_entries`]'s
 /// digest, computed on the text before step 46: no draw or mesh entry
 /// changed with the wide compute entries. Moved only by the draw entry's
-/// launch test of step 61 (`RUN_UNLESS_LIMITED` in place of `run();`,
-/// the text diffed to differ in that alone).
-const PINNED_DRAW_ENTRIES: u64 = 7_791_197_946_750_593_798;
+/// launch test of step 61 (`RUN_UNLESS_LIMITED` in place of `run();`)
+/// and by step 85's half floats (the prelude's helpers and the half
+/// rounding's dword), the text diffed each time to differ in that alone.
+const PINNED_DRAW_ENTRIES: u64 = 7_817_467_164_029_510_955;
 
 #[test]
 fn a_wide_entry_reports_its_last_missed_address_after_the_stop_slots_and_no_other_entry_does() {

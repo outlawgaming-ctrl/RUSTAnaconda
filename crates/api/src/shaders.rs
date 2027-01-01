@@ -3043,6 +3043,7 @@ pub(crate) mod tests {
             read: vec![HANDED_ON],
             diff10: vec![(HANDED_ON, 1)],
             diff20: Vec::new(),
+            halves: Vec::new(),
         };
         let interpolating = entries(
             Held::new(entry(None)),

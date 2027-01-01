@@ -155,26 +155,6 @@ bool select_fits(uint select, uint facts)
         || (select >= SELECT_X && select - SELECT_X < typed_channels(facts));
 }
 
-// `c` shifted left until it is at least `limit / 2` (a power of 2, `c` not
-// 0 and below it), and the shift, by constant shifts only.
-uint2 normalised(uint c, uint limit)
-{
-    uint shift = 0u;
-    bool by8 = c < (limit >> 8u);
-    c = by8 ? c << 8u : c;
-    shift += by8 ? 8u : 0u;
-    bool by4 = c < (limit >> 4u);
-    c = by4 ? c << 4u : c;
-    shift += by4 ? 4u : 0u;
-    bool by2 = c < (limit >> 2u);
-    c = by2 ? c << 2u : c;
-    shift += by2 ? 2u : 0u;
-    bool by1 = c < (limit >> 1u);
-    c = by1 ? c << 1u : c;
-    shift += by1 ? 1u : 0u;
-    return uint2(c, shift);
-}
-
 // The guard bit's place in a 32-bit window whose top bit is the leading
 // 1: below the 24 bits a single float keeps (the leading 1 and its
 // fraction).
@@ -198,35 +178,6 @@ uint norm_quotient(uint c, uint limit)
     uint significand = window >> (WINDOW_GUARD_BITS + 1u);
     uint guard = (window >> WINDOW_GUARD_BITS) & 1u;
     return (exponent << FLOAT_FRACTION_BITS) + significand - FLOAT_MIN_NORMAL + guard;
-}
-
-// A half float's fields.
-static const uint HALF_SIGN = 0x8000u;
-static const uint HALF_FRACTION_BITS = 10u;
-static const uint HALF_FRACTION = (1u << HALF_FRACTION_BITS) - 1u;
-static const uint HALF_EXPONENT = 0x1fu;
-// A single float's exponent field less a half float's, for one value.
-static const uint HALF_TO_FLOAT_BIAS = 112u;
-// What normalised shifts a subnormal half's fraction below.
-static const uint HALF_NORMAL_LIMIT = 1u << (HALF_FRACTION_BITS + 1u);
-
-// The single float of half float `raw`, exact: a subnormal one is
-// normalised (anaconda_wave::memory's `widened_half`). A NaN gives an
-// infinity here; typed_channel refuses it.
-uint widened_half(uint raw)
-{
-    uint exponent = (raw >> HALF_FRACTION_BITS) & HALF_EXPONENT;
-    uint fraction = raw & HALF_FRACTION;
-    uint sign = (raw & HALF_SIGN) << HALF_DWORD_BITS;
-    uint2 n = normalised(fraction, HALF_NORMAL_LIMIT);
-    bool subnormal = exponent == 0u;
-    // A subnormal is a normal of exponent field 1 less the shift.
-    uint field = subnormal ? 1u - n.y : exponent;
-    uint kept = subnormal ? n.x & HALF_FRACTION : fraction;
-    uint finite = sign | ((field + HALF_TO_FLOAT_BIAS) << FLOAT_FRACTION_BITS)
-        | (kept << (FLOAT_FRACTION_BITS - HALF_FRACTION_BITS));
-    return exponent == HALF_EXPONENT ? sign | FLOAT_INFINITY
-        : subnormal && fraction == 0u ? sign : finite;
 }
 
 // The dword typed format `facts` makes of channel bits `raw`, with y 1,
@@ -918,32 +869,14 @@ uint v_mbcnt_hi_u32_b32(uint lane, uint a, uint b)
     return countbits(a & below) + b;
 }
 
-// The half float nearest single float `bits` on the side of zero: a
-// finite value past the largest half float gives the largest, a value
-// below 2^-14 a half denormal, a NaN a quiet half NaN with its sign and
-// the top of its payload (anaconda_wave::vector::half_toward_zero, where
-// the two inferred cases are said).
-uint half_toward_zero(uint bits)
-{
-    uint sign = (bits >> 16u) & 0x8000u;
-    uint exponent = (bits >> 23u) & 0xffu;
-    uint fraction = bits & 0x7fffffu;
-    uint normal = ((exponent - 112u) << 10u) | (fraction >> 13u);
-    // In units of 2^-24; a shift of 32 or more leaves nothing.
-    uint shift = 126u - exponent;
-    uint denormal = shift < 32u ? (0x800000u | fraction) >> shift : 0u;
-    uint magnitude = exponent == 0xffu ? (fraction != 0u ? 0x7e00u | (fraction >> 13u) : 0x7c00u)
-        : exponent >= 143u ? 0x7bffu
-        : exponent > 112u ? normal
-        : exponent != 0u ? denormal
-        : 0u;
-    return sign | magnitude;
-}
-
 uint v_cvt_pkrtz_f16_f32(uint a, uint b)
 {
-    return half_toward_zero(a) | (half_toward_zero(b) << 16u);
+    return half_rounded(a, true) | (half_rounded(b, true) << 16u);
 }
+
+// The half-float round mode is given: it is the wave's (HALF_TOWARD_ZERO).
+uint v_cvt_f16_f32(uint a, bool toward_zero) { return half_rounded(a, toward_zero); }
+uint v_cvt_f32_f16(uint a) { return widened_half(a); }
 
 uint v_add_co_u32(uint a, uint b, out bool carry)
 {

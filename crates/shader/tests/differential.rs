@@ -820,6 +820,14 @@ const COPY_P10: &[u32] = &[0xc80a_0000];
 const POWER: &[u32] = &[0x7e02_4b00];
 const LOGARITHM: &[u32] = &[0x7e02_4f00];
 const MIXED: &[u32] = &[0xcc20_1001, 0x1202_0500];
+/// `v_cvt_f16_f32_e32 v1, v0`, `v_cvt_f32_f16_e32 v1, v0`,
+/// `v_cvt_pkrtz_f16_f32_e32 v1, v0, v2`, `v_interp_p1ll_f16 v2, v0,
+/// attr0.x` and `v_interp_p2_f16 v3, v1, attr0.x, v2`.
+const TO_HALF: &[u32] = &[0x7e02_1500];
+const OF_HALF: &[u32] = &[0x7e02_1700];
+const PACK_HALVES: &[u32] = &[0x5e02_0500];
+const INTERPOLATE_P1_HALF: &[u32] = &[0xd742_0002, 0x0002_0000];
+const INTERPOLATE_P2_HALF: &[u32] = &[0xd75a_0003, 0x040a_0200];
 
 #[test]
 fn a_shader_that_rounds_or_stands_in_says_so() {
@@ -837,6 +845,12 @@ fn a_shader_that_rounds_or_stands_in_says_so() {
         (INTERPOLATE_P1, vec!["v_interp_p1_f32_e32"]),
         (INTERPOLATE_P2, vec!["v_interp_p2_f32_e32"]),
         (COPY_P10, vec![]),
+        // Half floats rest on the mode and on what becomes of a NaN.
+        (TO_HALF, vec!["v_cvt_f16_f32_e32"]),
+        (OF_HALF, vec!["v_cvt_f32_f16_e32"]),
+        (PACK_HALVES, vec!["v_cvt_pkrtz_f16_f32_e32"]),
+        (INTERPOLATE_P1_HALF, vec!["v_interp_p1ll_f16"]),
+        (INTERPOLATE_P2_HALF, vec!["v_interp_p2_f16"]),
     ] {
         let program = alone_program(words);
         for form in [lower, lower_lane] {

@@ -7,6 +7,7 @@
 //! writes zeros.
 
 use crate::access::{vgpr, Register, DWORD_BITS};
+use crate::export::half_to_single;
 use crate::float::{self, Third};
 use crate::sdwa::SubDword;
 use crate::{lane_set, Half, Refusal, Wave64, HALF_LANES, HALVES};
@@ -53,6 +54,12 @@ pub enum Lanewise {
     /// A lane-mask bit: whether S0 has one of these relations to S1 as
     /// single floats ([`float::compare`]), or the refusal.
     FloatCompare(u8),
+    /// D's low word = the half float of S0, rounded as the wave's mode says
+    /// ([`half_rounded`]); its high word is kept.
+    ToHalf,
+    /// D = the single float of the half float in S0's low word
+    /// ([`widened`]).
+    OfHalf,
 }
 
 impl Lanewise {
@@ -80,6 +87,9 @@ impl Lanewise {
                 (Some(d), Some(carry))
             }
             Lanewise::Select => (Some(if mask_bit { b } else { a }), None),
+            // C is whether the wave's mode rounds half floats toward zero.
+            Lanewise::ToHalf => (Some(half_rounded(a, c != 0)), None),
+            Lanewise::OfHalf => (Some(widened(a)), None),
         })
     }
 
@@ -227,49 +237,86 @@ const EXPONENT_REBIAS: u32 = 112;
 const HALF_SIGN: u32 = 1 << (u16::BITS - 1);
 /// A half NaN's quiet bit, the top of its fraction.
 const HALF_QUIET: u32 = 1 << (HALF_FRACTION_BITS - 1);
+/// A single NaN's quiet bit.
+const SINGLE_QUIET: u32 = 1 << (SINGLE_FRACTION_BITS - 1);
 /// A normal single float's hidden leading bit, above its fraction.
 const SINGLE_HIDDEN: u32 = 1 << SINGLE_FRACTION_BITS;
 
-/// The half float nearest single float `bits` on the side of zero. A
-/// finite value past the largest half float gives that largest one, as
-/// rounding toward zero does.
+/// The half float of single float `bits`, rounded toward zero or to nearest
+/// even. A finite value past the largest half float gives that largest one
+/// toward zero, and to nearest the infinity from halfway to the next on.
 ///
 /// Two cases rest on an inference, not a read (run 176: 7,190 pixel waves
 /// of the first scene draws stopped here when they were refused). A value
-/// below 2^-14, the smallest normal half float, gives a half denormal:
-/// the float mode the console launches graphics waves with is not carried
-/// (MODE bits 7:4), and half denormals are taken as kept, the D3D12
-/// drivers' default; a flushing mode would give a zero instead, at most
-/// 2^-14 away. A single denormal is below the smallest half denormal, so
-/// it gives a zero either way. A NaN gives a quiet half NaN with its sign
-/// and the top of its payload, as a narrowing conversion keeps them. The
-/// draws that run this are counted as `Hatch::ShaderApproximate`.
-fn half_toward_zero(bits: u32) -> u32 {
+/// below the smallest normal half float gives a half denormal: of the
+/// float mode's half- and double-float denormal field only what a title's
+/// write sets is known, not what a launch does, but an input it makes zero
+/// instead is less than 2^-14 away. A single denormal is below the smallest
+/// half denormal, so it gives a zero either way. A NaN gives a quiet half
+/// NaN with its sign and the top of its payload, as a narrowing conversion
+/// keeps them. The draws that run this are counted as
+/// `Hatch::ShaderApproximate` ([`rests_on_half_mode`]).
+pub(crate) fn half_rounded(bits: u32, toward_zero: bool) -> u32 {
     let sign = bits >> u16::BITS & HALF_SIGN;
     let exponent = bits >> SINGLE_FRACTION_BITS & SINGLE_EXPONENT_MAX;
-    let fraction = bits & ((1 << SINGLE_FRACTION_BITS) - 1);
+    let fraction = bits & (SINGLE_HIDDEN - 1);
     let dropped = SINGLE_FRACTION_BITS - HALF_FRACTION_BITS;
     let infinity = HALF_EXPONENT_MAX << HALF_FRACTION_BITS;
+    // The exponent field of 2^-14.
+    let normal = EXPONENT_REBIAS + 1;
     let magnitude = match exponent {
         SINGLE_EXPONENT_MAX if fraction != 0 => infinity | HALF_QUIET | fraction >> dropped,
         SINGLE_EXPONENT_MAX => infinity,
-        e if e >= EXPONENT_REBIAS + HALF_EXPONENT_MAX => infinity - 1,
-        e if e > EXPONENT_REBIAS => {
-            (e - EXPONENT_REBIAS) << HALF_FRACTION_BITS | fraction >> dropped
-        }
-        // A half denormal, in units of 2^-24: the significand shifted down
-        // by 126 - e; a single denormal (e 0) is below one unit.
+        e if e >= EXPONENT_REBIAS + HALF_EXPONENT_MAX => infinity - u32::from(toward_zero),
         0 => 0,
-        e => (SINGLE_HIDDEN | fraction)
-            .checked_shr(EXPONENT_REBIAS + HALF_FRACTION_BITS + 4 - e)
-            .unwrap_or(0),
+        e => {
+            // The hidden bit adds one to the exponent field of a normal; a
+            // half denormal is the significand alone, in units of 2^-24.
+            // Two bits past the significand leave less than half a unit.
+            let significand = SINGLE_HIDDEN | fraction;
+            let shift = (dropped + normal.saturating_sub(e)).min(SINGLE_FRACTION_BITS + 2);
+            let kept = significand >> shift;
+            let tie = 1 << (shift - 1);
+            let rest = significand & (2 * tie - 1);
+            let up = rest > tie || rest == tie && kept & 1 == 1;
+            let field = e.saturating_sub(normal) << HALF_FRACTION_BITS;
+            // Out of the largest fraction this is the next exponent's first.
+            field + kept + u32::from(up && !toward_zero)
+        }
     };
     sign | magnitude
 }
 
+/// The single float of the half float in `bits`' low word, exactly. A half
+/// denormal is read as the value it is and a NaN gives a quiet NaN with its
+/// sign and payload: the same two inferences as [`half_rounded`]'s, counted
+/// as they are.
+pub(crate) fn widened(bits: u32) -> u32 {
+    let single = half_to_single(bits as u16);
+    if float::is_nan(single) {
+        single | SINGLE_QUIET
+    } else {
+        single
+    }
+}
+
+/// Whether the result of the vector opcode named `name` rests on fields of
+/// the float mode that are not carried, or on what the hardware makes of a
+/// half NaN ([`half_rounded`]): a shader that holds one is counted approximate.
+pub fn rests_on_half_mode(name: &str) -> bool {
+    name == PACK_HALVES
+        || matches!(
+            lanewise(name),
+            Some((Lanewise::ToHalf | Lanewise::OfHalf, _))
+        )
+}
+
+/// The pack of two single floats into half floats.
+const PACK_HALVES: &str = "v_cvt_pkrtz_f16_f32";
+
 /// `v_cvt_pkrtz_f16_f32`: the half floats of S0, in the low word, and S1.
 fn pack_halves(a: u32, b: u32) -> u32 {
-    half_toward_zero(a) | half_toward_zero(b) << u16::BITS
+    half_rounded(a, true) | half_rounded(b, true) << u16::BITS
 }
 
 /// The vector opcodes computed lane by lane, by name without `_e32`/`_e64`.
@@ -405,7 +452,9 @@ pub const LANEWISE: &[(&str, Lanewise)] = &[
         Lanewise::CarryIn(|a, b, borrow| subtract_with_borrow(b, a, borrow)),
     ),
     ("v_cndmask_b32", Lanewise::Select),
-    ("v_cvt_pkrtz_f16_f32", Lanewise::Value(pack_halves)),
+    (PACK_HALVES, Lanewise::Value(pack_halves)),
+    ("v_cvt_f16_f32", Lanewise::ToHalf),
+    ("v_cvt_f32_f16", Lanewise::OfHalf),
 ];
 
 /// A lane's compare result from source 0 and source 1.
@@ -489,7 +538,7 @@ impl Wave64 {
         writes_exec: bool,
     ) -> Result<(), Refusal> {
         let sub_dword = SubDword::of(inst, op)?;
-        if sub_dword.is_none() {
+        if !matches!(inst.modifiers, Modifiers::Sdwa(_)) {
             modifiers(inst, 0, modified_sources(op))?;
         }
         let dpp = matches!(inst.modifiers, Modifiers::Dpp16(_) | Modifiers::Dpp8(_));
@@ -511,7 +560,7 @@ impl Wave64 {
             .find(|o| matches!(o.value, Value::Vgpr { .. }));
         let third = op.third_value(vector_dst, sources);
         let vector_dst = vector_dst.map(vgpr).transpose()?;
-        // An SDWA destination keeps or replaces its other bits.
+        // A part of a dword written keeps or replaces its other bits.
         let held = (sub_dword, vector_dst);
         let mask_dst = destinations
             .iter()
@@ -588,6 +637,9 @@ impl Wave64 {
             if let Some(sub) = sub_dword {
                 values[0] = sub.source(0, values[0]);
                 values[1] = sub.source(1, values[1]);
+            }
+            if matches!(op, Lanewise::ToHalf) {
+                values[2] = self.half_toward_zero.into();
             }
             let (value, bit) = op.apply(half.wave_lane(lane), values, lane_set(mask_in, lane))?;
             let value = match (sub_dword, value, destination) {
@@ -699,14 +751,17 @@ pub fn clamps(inst: &Instruction) -> bool {
 }
 
 /// Whether `op`'s sources take abs and neg, and then whether its result is
-/// a float, which a clamp applies to. A float opcode's do, and so do
+/// a float whose clamp is run. A float opcode's do, as do the half-float
+/// conversions', whose clamp is not run, and so do
 /// `v_cndmask_b32`'s: LLVM gives its VOP3 form the float source modifiers
 /// and folds a float negation or absolute value of either choice into
 /// them, so they act on the sign bit as a float's do.
 fn modified_sources(op: Lanewise) -> Option<bool> {
     match op {
         Lanewise::Float(op) => Some(op.clamps),
-        Lanewise::FloatCompare(_) | Lanewise::Select => Some(false),
+        Lanewise::FloatCompare(_) | Lanewise::Select | Lanewise::ToHalf | Lanewise::OfHalf => {
+            Some(false)
+        }
         _ => None,
     }
 }

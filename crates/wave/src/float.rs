@@ -568,9 +568,18 @@ pub fn of_half(half: u32) -> u32 {
 /// `bits` as a source with `input`'s modifiers reads them: the absolute
 /// value first, then the negation.
 pub fn modified(bits: u32, input: InputMods) -> u32 {
-    let bits = if input.abs { bits & !SIGN } else { bits };
+    modified_at(SIGN, bits, input)
+}
+
+/// [`modified`], of the half float in `bits`' low word.
+pub fn modified_half(bits: u32, input: InputMods) -> u32 {
+    modified_at(1 << (u16::BITS - 1), bits, input)
+}
+
+fn modified_at(sign: u32, bits: u32, input: InputMods) -> u32 {
+    let bits = if input.abs { bits & !sign } else { bits };
     if input.neg {
-        bits ^ SIGN
+        bits ^ sign
     } else {
         bits
     }

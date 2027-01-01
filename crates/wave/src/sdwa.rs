@@ -14,9 +14,12 @@
 //! ([`INTEGER_SOURCE_FLOATS`]) take SDWA too: their source is an integer,
 //! so its field is read as an integer opcode's is (LLVM gives their SDWA
 //! form `sext`, not abs and neg), and the float result is placed as an
-//! integer result is. Every other float opcode, a compare and every other
-//! kind with SDWA stay refused, as do a reserved select, an SDWA clamp or
-//! output modifier, and a source abs or neg. (The decoder keeps abs and
+//! integer result is. So do the conversions between half and single
+//! floats, which pack and unpack the two words of a dword by it; the one
+//! to a half float writes a word, never the whole dword. Every other float
+//! opcode, a compare and every other kind with SDWA stay refused, as do a
+//! reserved select, an SDWA clamp or output modifier, and a source abs or
+//! neg. (The decoder keeps abs and
 //! neg only on opcodes that take them, and these conversions take
 //! neither, so on them those bits are dropped before this check.)
 //!
@@ -51,13 +54,38 @@ pub struct Field {
 }
 
 impl Field {
+    /// The whole dword.
+    pub const DWORD: Field = Field {
+        shift: 0,
+        width: DWORD_BITS,
+    };
+    /// The low word.
+    pub const LOW_WORD: Field = Field {
+        shift: 0,
+        width: u16::BITS,
+    };
+    /// The high word.
+    pub const HIGH_WORD: Field = Field {
+        shift: u16::BITS,
+        width: u16::BITS,
+    };
+
+    /// The high word, or the low one.
+    pub const fn word(high: bool) -> Field {
+        if high {
+            Field::HIGH_WORD
+        } else {
+            Field::LOW_WORD
+        }
+    }
+
     /// The field select `code` names; a reserved code is refused.
     pub fn of(code: u8) -> Result<Field, Refusal> {
         let (shift, width) = match code {
             0..=3 => (u32::from(code) * u8::BITS, u8::BITS),
-            WORD_0 => (0, u16::BITS),
-            WORD_1 => (u16::BITS, u16::BITS),
-            DWORD_SELECT => (0, DWORD_BITS),
+            WORD_0 => return Ok(Field::LOW_WORD),
+            WORD_1 => return Ok(Field::HIGH_WORD),
+            DWORD_SELECT => return Ok(Field::DWORD),
             _ => return Err(Refusal::Modifier("sdwa select")),
         };
         Ok(Field { shift, width })
@@ -102,7 +130,7 @@ pub enum Unused {
     Preserve,
 }
 
-/// The SDWA fields of one instruction.
+/// The parts of dwords one instruction reads and writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SubDword {
     /// Each source's field, and whether it is sign-extended.
@@ -114,18 +142,31 @@ pub struct SubDword {
 }
 
 impl SubDword {
-    /// The SDWA fields of `inst`, run as opcode kind `op`; `None` when it
-    /// has none. What the interpreter does not run is refused.
+    /// A half-float result without SDWA, in `word` of its destination: the
+    /// other word is kept, as by every 16-bit result of this generation
+    /// (CREDITS.md: Mesa, LLVM).
+    pub const fn half_result(word: Field) -> SubDword {
+        SubDword {
+            sources: [(Field::DWORD, false); 2],
+            destination: word,
+            unused: Unused::Preserve,
+        }
+    }
+
+    /// The SDWA fields of `inst`, run as opcode kind `op`, or what it writes
+    /// of a dword without them; `None` when it reads and writes dwords.
+    /// What the interpreter does not run is refused.
     pub fn of(inst: &Instruction, op: Lanewise) -> Result<Option<SubDword>, Refusal> {
+        let half_result = matches!(op, Lanewise::ToHalf);
         let Modifiers::Sdwa(sdwa) = inst.modifiers else {
-            return Ok(None);
+            return Ok(half_result.then(|| SubDword::half_result(Field::LOW_WORD)));
         };
-        let integer_source = match op {
-            Lanewise::Value(_) => true,
+        let takes_fields = match op {
+            Lanewise::Value(_) | Lanewise::ToHalf | Lanewise::OfHalf => true,
             Lanewise::Float(_) => INTEGER_SOURCE_FLOATS.contains(&base_name(inst.info.name)),
             _ => false,
         };
-        if !integer_source || sdwa.sdst.is_some() {
+        if !takes_fields || sdwa.sdst.is_some() {
             return Err(Refusal::Modifier("sdwa"));
         }
         if sdwa.clamp {
@@ -137,6 +178,10 @@ impl SubDword {
         let (_, sources) = crate::vector::split(inst);
         if sources.iter().any(|o| o.input.abs || o.input.neg) {
             return Err(Refusal::Modifier("source abs, neg or sext"));
+        }
+        let destination = Field::of(sdwa.dst_sel)?;
+        if half_result && destination.width != u16::BITS {
+            return Err(Refusal::Modifier("sdwa dst_sel not a word of a half float"));
         }
         let sext = |place: usize| sources.get(place).is_some_and(|o| o.input.sext);
         let unused = match sdwa.dst_unused {
@@ -150,7 +195,7 @@ impl SubDword {
                 (Field::of(sdwa.src0_sel)?, sext(0)),
                 (Field::of(sdwa.src1_sel)?, sext(1)),
             ],
-            destination: Field::of(sdwa.dst_sel)?,
+            destination,
             unused,
         }))
     }
