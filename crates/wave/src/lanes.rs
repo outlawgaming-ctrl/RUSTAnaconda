@@ -345,7 +345,8 @@ fn permute_lane(
     }
 }
 
-/// The one destination and `N` sources of a cross-lane instruction.
+/// The one destination and `N` sources of an instruction that is not
+/// lane-wise: one that moves values between lanes, or a 64-bit shift.
 pub fn one_destination<const N: usize>(
     inst: &Instruction,
 ) -> Result<(&Operand, [&Operand; N]), Refusal> {

@@ -16,12 +16,12 @@
 //! form `sext`, not abs and neg), and the float result is placed as an
 //! integer result is. So do the conversions between half and single
 //! floats, which pack and unpack the two words of a dword by it; the one
-//! to a half float writes a word, never the whole dword. Every other float
-//! opcode, a compare and every other kind with SDWA stay refused, as do a
-//! reserved select, an SDWA clamp or output modifier, and a source abs or
-//! neg. (The decoder keeps abs and neg only on opcodes that take them. The
-//! conversions of an integer take neither, so on them those bits are
-//! dropped before this check.)
+//! to a half float writes a word, never the whole dword. An integer
+//! compare's sources are fields as well; it has no destination select, as
+//! it writes a whole lane mask. Every other float opcode, a float compare
+//! and every other kind with SDWA stay refused, as do a reserved select, an
+//! SDWA clamp or output modifier, and a source abs or neg, also on an
+//! opcode that takes neither.
 //!
 //! Two parts of the conversions' SDWA rest on the ISA guide's field
 //! definitions, which are the same for every opcode, and not on a check
@@ -30,12 +30,13 @@
 //! placement rests on the same definitions.
 //!
 //! The sources of `v_pack_b32_f16` are words too, named by op_sel and not
-//! by SDWA.
+//! by SDWA; and a 16-bit shift's sources and destination are low words.
 
 use crate::access::{has_high_word, DWORD_BITS};
 use crate::vector::{split, Lanewise, PACK_WORDS};
 use crate::{base_name, Refusal};
-use anaconda_rdna::{Instruction, Modifiers};
+use anaconda_rdna::table::Field as Operands;
+use anaconda_rdna::{Instruction, Modifiers, Value};
 
 /// The select of a whole dword.
 const DWORD_SELECT: u8 = 6;
@@ -178,6 +179,24 @@ impl SubDword {
         })
     }
 
+    /// The low words a 16-bit shift reads, and the one it writes: the other
+    /// is kept, as by every 16-bit result ([`SubDword::half_result`]). An
+    /// inline float is refused: which format's bits a 16-bit integer gets
+    /// of one is not established.
+    fn words(inst: &Instruction) -> Result<SubDword, Refusal> {
+        let (_, sources) = split(inst);
+        if sources
+            .iter()
+            .any(|o| matches!(o.value, Value::InlineFloat(_)))
+        {
+            return Err(Refusal::Operand);
+        }
+        Ok(SubDword {
+            sources: [(Field::LOW_WORD, false); 2],
+            ..SubDword::half_result(Field::LOW_WORD)
+        })
+    }
+
     /// The SDWA fields of `inst`, run as opcode kind `op`, or what it reads
     /// and writes of a dword without them; `None` when it reads and writes
     /// dwords.
@@ -186,16 +205,22 @@ impl SubDword {
         if base_name(inst.info.name) == PACK_WORDS {
             return SubDword::packed(inst).map(Some);
         }
+        if matches!(op, Lanewise::Words(_)) {
+            return SubDword::words(inst).map(Some);
+        }
         let half_result = matches!(op, Lanewise::ToHalf);
         let Modifiers::Sdwa(sdwa) = inst.modifiers else {
             return Ok(half_result.then(|| SubDword::half_result(Field::LOW_WORD)));
         };
         let takes_fields = match op {
             Lanewise::Value(_) | Lanewise::ToHalf | Lanewise::OfHalf => true,
+            // A mask's destination in place of the fields of one, and none
+            // for a `v_cmpx`.
+            Lanewise::Compare(_) => sdwa.sdst.is_none() || inst.operand(Operands::Vcc).is_some(),
             Lanewise::Float(_) => INTEGER_SOURCE_FLOATS.contains(&base_name(inst.info.name)),
             _ => false,
         };
-        if !takes_fields || sdwa.sdst.is_some() {
+        if !takes_fields {
             return Err(Refusal::Modifier("sdwa"));
         }
         if sdwa.clamp {
@@ -204,14 +229,14 @@ impl SubDword {
         if sdwa.omod != 0 {
             return Err(Refusal::Modifier("omod"));
         }
-        let (_, sources) = split(inst);
-        if sources.iter().any(|o| o.input.abs || o.input.neg) {
+        if sdwa.source_mods {
             return Err(Refusal::Modifier("source abs, neg or sext"));
         }
         let destination = Field::of(sdwa.dst_sel)?;
         if half_result && destination.width != u16::BITS {
             return Err(Refusal::Modifier("sdwa dst_sel not a word of a half float"));
         }
+        let (_, sources) = split(inst);
         let sext = |place: usize| sources.get(place).is_some_and(|o| o.input.sext);
         let unused = match sdwa.dst_unused {
             0 => Unused::Pad,

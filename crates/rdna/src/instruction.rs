@@ -147,6 +147,8 @@ pub struct Sdwa {
     pub src0_sel: u8,
     /// Which part of src1 is read.
     pub src1_sel: u8,
+    /// Whether any source neg or abs bit is set, as [`Dpp16::source_mods`].
+    pub source_mods: bool,
     /// VOPC: the scalar destination code when not VCC.
     pub sdst: Option<u8>,
 }

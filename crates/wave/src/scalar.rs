@@ -3,6 +3,7 @@
 //! bits, or 32 in a wave of 32 lanes.
 
 use crate::access::{Register, DWORD_BITS, LOW_DWORD};
+use crate::vector::{field_mask, signed_product_high};
 use crate::{base_name, mesh, store, Flow, Refusal, Wave64, LANES, QUAD_LANES};
 use anaconda_rdna::table::Field;
 use anaconda_rdna::{Hwreg, Instruction, Operand, Special, Value, Wave, MSG_GS_ALLOC_REQ};
@@ -252,11 +253,6 @@ fn chosen(first: bool, a: u64, b: u64) -> (u64, Option<bool>) {
     (if first { a } else { b }, Some(first))
 }
 
-/// The high dword of the 64-bit product of two signed dwords.
-fn signed_product_high(a: u64, b: u64) -> u64 {
-    u64::from(((signed(a) * signed(b)) >> DWORD_BITS) as u32)
-}
-
 /// A 32-bit signed sum or difference, with SCC its overflow.
 fn overflow(exact: i64) -> (u64, Option<bool>) {
     let wrapped = exact as i32;
@@ -337,7 +333,14 @@ pub const PURE: &[(&str, Pure)] = &[
     ("s_brev_b32", |a, _, _| {
         keep(u64::from((a as u32).reverse_bits()))
     }),
+    // The smallest integer is its own.
+    ("s_abs_i32", |a, _, _| {
+        nonzero(u64::from((a as i32).wrapping_abs() as u32))
+    }),
     // SOP2
+    ("s_bfm_b32", |a, b, _| {
+        keep(u64::from(field_mask(a as u32, b as u32)))
+    }),
     ("s_add_u32", |a, b, _| carry(a + b, a + b > LOW_DWORD)),
     ("s_sub_u32", |a, b, _| carry(a.wrapping_sub(b), b > a)),
     ("s_addc_u32", |a, b, c| {
@@ -356,7 +359,9 @@ pub const PURE: &[(&str, Pure)] = &[
     ("s_mul_hi_u32", |a, b, _| {
         keep(((a & LOW_DWORD) * (b & LOW_DWORD)) >> DWORD_BITS)
     }),
-    ("s_mul_hi_i32", |a, b, _| keep(signed_product_high(a, b))),
+    ("s_mul_hi_i32", |a, b, _| {
+        keep(signed_product_high(a as u32, b as u32).into())
+    }),
     ("s_min_u32", |a, b, _| chosen(a < b, a, b)),
     ("s_max_u32", |a, b, _| chosen(a >= b, a, b)),
     ("s_min_i32", |a, b, _| chosen(signed(a) < signed(b), a, b)),

@@ -161,7 +161,7 @@ impl Wave64 {
     }
 
     /// The value of `source`: its low dword, or two dwords when `wide`.
-    fn value(&self, source: Source, wide: bool) -> u64 {
+    pub(crate) fn value(&self, source: Source, wide: bool) -> u64 {
         let value = match source {
             Source::Register(Register::Sgpr(first)) if wide => {
                 u64::from(self.sgprs[first]) | u64::from(self.sgprs[first + 1]) << DWORD_BITS
@@ -274,7 +274,40 @@ pub(crate) fn has_high_word(source: &Operand) -> Result<(), Refusal> {
     }
 }
 
-/// The VGPR a 32-bit operand names; VGPR tuples are not modelled.
+/// The two VGPRs a 64-bit operand names, its low dword's first.
+pub fn vgpr_pair(op: &Operand) -> Result<[u8; PAIR as usize], Refusal> {
+    match op.value {
+        Value::Vgpr { first, count: PAIR } => {
+            let second = first.checked_add(1).ok_or(Refusal::Operand)?;
+            Ok([first, second])
+        }
+        _ => Err(Refusal::Operand),
+    }
+}
+
+/// What a vector source of two dwords gives a lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LanePair {
+    /// The lane's own values of these VGPRs, the low dword's first.
+    Vgprs([u8; PAIR as usize]),
+    /// A scalar source, the same for every lane.
+    Scalar(Source),
+}
+
+impl LanePair {
+    /// What 64-bit operand `op` of `inst` gives each lane.
+    pub fn of(inst: &Instruction, op: &Operand) -> Result<LanePair, Refusal> {
+        match op.value {
+            Value::Vgpr { .. } => vgpr_pair(op).map(LanePair::Vgprs),
+            _ => match Source::of(inst, op)? {
+                (source, true) => Ok(LanePair::Scalar(source)),
+                _ => Err(Refusal::Operand),
+            },
+        }
+    }
+}
+
+/// The VGPR a 32-bit operand names.
 pub fn vgpr(op: &Operand) -> Result<u8, Refusal> {
     match op.value {
         Value::Vgpr { first, count: 1 } => Ok(first),

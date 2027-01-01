@@ -534,6 +534,7 @@ fn sdwa(
         },
         src0_sel: byte(e, sdwa_bits::SRC0_SEL),
         src1_sel: byte(e, sdwa_bits::SRC1_SEL),
+        source_mods: e & sdwa_bits::SOURCE_MODS != 0,
         sdst,
     }))
 }

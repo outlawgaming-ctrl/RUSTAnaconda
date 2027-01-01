@@ -43,7 +43,7 @@ use crate::state::{
 use crate::{Cost, COMPUTE_REGIONS_FIRST};
 use anaconda_rdna::table::{Field, LiteralClass};
 use anaconda_rdna::{decode_wave, Encoding, Instruction, Modifiers, Operand, Value, Wave};
-use anaconda_wave::access::{vgpr, LaneSource, Register, Source, DWORD_BITS};
+use anaconda_wave::access::{vgpr, vgpr_pair, LanePair, LaneSource, Register, Source, DWORD_BITS};
 use anaconda_wave::export::{Plan, REPEATED};
 use anaconda_wave::fetch::{self, unorm8_table, Format, FETCH_RANGE, UNORM8_VALUES};
 use anaconda_wave::float::{self, Basis};
@@ -87,7 +87,7 @@ use anaconda_wave::store::{
 };
 use anaconda_wave::vector::{
     dpp16_ctrl, lanewise, rests_on_half_mode, split, Lanewise, MASK_BIT_OF_DISABLED_LANE,
-    MASK_SOURCE,
+    MASK_SOURCE, WIDE_SHIFTS,
 };
 use anaconda_wave::{base_name, branch_target, Error, Refusal, Wave64, HALF_LANES, QUAD_LANES};
 use std::collections::btree_map::Entry;
@@ -1842,11 +1842,39 @@ precise float2 along_y = p10 * d.z + p20 * d.w;
             "v_writelane_b32" => self.write_lane(inst),
             "v_permlane16_b32" => self.permute_rows(inst, false),
             "v_permlanex16_b32" => self.permute_rows(inst, true),
+            _ if WIDE_SHIFTS.iter().any(|(n, _)| *n == name) => self.shift_wide(inst, name),
             _ => {
                 let (op, writes_exec) = lanewise(name)?;
                 self.lanewise(at, inst, name, op, writes_exec)
             }
         }
+    }
+
+    /// A shift of a 64-bit value: each active lane's two dwords, both read
+    /// before either is written, as they may be the same registers.
+    fn shift_wide(&mut self, inst: &Instruction, name: &str) -> Option<Body> {
+        self.cost.lane_loops += 1;
+        let (dst, [count, shifted]) = one_destination(inst).ok()?;
+        let [low, high] = vgpr_pair(dst).ok()?.map(|reg| self.layout.vgpr(reg));
+        let mut compute = format!("uint2 exec = {};\n", self.exec());
+        let count = self.lane_source(inst, count, "every_count", &mut compute)?;
+        let pair = match LanePair::of(inst, shifted).ok()? {
+            LanePair::Vgprs(regs) => {
+                let [low, high] = regs.map(|reg| self.layout.vgpr(reg));
+                format!("uint2(ld({low}u + lane), ld({high}u + lane))")
+            }
+            LanePair::Scalar(source) => {
+                compute += &format!("uint2 every_value = {};\n", value(source, true));
+                "every_value".to_string()
+            }
+        };
+        Some(Body {
+            compute,
+            commit: each_active_lane(&format!(
+                "uint2 shifted = {name}({count}, {pair});\nst({low}u + lane, shifted.x);\nst({high}u + lane, shifted.y);\n"
+            )),
+            refusals: Vec::new(),
+        })
     }
 
     /// A lane-wise instruction: every active lane computes, then the mask
@@ -1892,10 +1920,10 @@ precise float2 along_y = p10 * d.z + p20 * d.w;
         let writes_mask = mask_dst.is_some() || writes_exec;
         let fetch = self.source0(at, inst, sources.first()?, &mut compute)?;
         // SDWA's fields (`anaconda_wave::sdwa`), on lane-wise integer
-        // opcodes and the conversions of an integer to a float and between
-        // float sizes only: the interpreter refuses it elsewhere. A half
-        // float result has them without SDWA, and so do the sources of
-        // `v_pack_b32_f16`, by op_sel.
+        // opcodes and compares and the conversions of an integer to a float
+        // and between float sizes only: the interpreter refuses it
+        // elsewhere. A half float result has them without SDWA, and so do
+        // the sources of `v_pack_b32_f16`, by op_sel, and a 16-bit shift.
         let sub_dword = SubDword::of(inst, op).ok()?;
         let selects = sub_dword.map_or(String::new(), |sub| {
             let [(a, a_sext), (b, b_sext)] = sub.sources;
@@ -1911,6 +1939,10 @@ precise float2 along_y = p10 * d.z + p20 * d.w;
         let carried = "if (carry)\n{\nmask |= lane_mask(lane);\n}\n";
         let apply = match op {
             Lanewise::Value(_) => result(&placed(format!("{name}(a, b)"))),
+            Lanewise::Words(_) => format!(
+                "uint value = {name}(a, b);\n{}",
+                result(&placed("value".to_string()))
+            ),
             Lanewise::ToHalf => format!(
                 "uint value = {name}(a, {TOWARD_ZERO});\n{}",
                 result(&placed("value".to_string()))
@@ -1951,6 +1983,10 @@ precise float2 along_y = p10 * d.z + p20 * d.w;
                 "uint why;\nif (float_compare({relations}u, a, b, why))\n{{\nmask |= lane_mask(lane);\n}}\n{}",
                 float_refusal(float::compare_refusals(relations), 0)
             ),
+            Lanewise::Class => format!(
+                "uint why;\nif (float_class(a, b, why))\n{{\nmask |= lane_mask(lane);\n}}\n{}",
+                float_refusal(&[float::DENORMAL], 0)
+            ),
         };
         let run = format!("uint b = {b};\n{selects}{apply}");
         let lane = match (fetch.guarded, writes_mask) {
@@ -1981,6 +2017,7 @@ precise float2 along_y = p10 * d.z + p20 * d.w;
             Lanewise::Checked(_, refusal) => vec![refusal],
             Lanewise::Float(float) => float.stops(float::Output::of(inst)),
             Lanewise::FloatCompare(relations) => float::compare_refusals(relations).to_vec(),
+            Lanewise::Class => vec![float::DENORMAL],
             _ => Vec::new(),
         };
         Some(Body {

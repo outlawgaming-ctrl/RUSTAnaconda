@@ -25,7 +25,7 @@
 //! a move between lanes that keeps each quad to itself
 //! ([`stays_in_quad`]) runs.
 
-use crate::access::{LaneSource, Register, Source};
+use crate::access::{Register, Source};
 use crate::lanes::{dpp16_source, swizzle_source, DPP8_LANES};
 use crate::scalar::{destination, exec_op, ADD_CONSTANT, COMPARE_CONSTANT, MULTIPLY_CONSTANT};
 use crate::vector::{dpp16_ctrl, lanewise, split, Lanewise, MASK_SOURCE};
@@ -227,9 +227,9 @@ pub fn reads_mask_as_number(inst: &Instruction) -> bool {
                 _ => MASK_SOURCE,
             };
             let given = sources.iter().take(values);
-            given.into_iter().any(|op| {
-                matches!(LaneSource::of(inst, op), Ok(LaneSource::Scalar(s)) if is_mask(s) || is_test(s))
-            })
+            given
+                .into_iter()
+                .any(|op| matches!(Source::of(inst, op), Ok((s, _)) if is_mask(s) || is_test(s)))
         }
         _ => false,
     }

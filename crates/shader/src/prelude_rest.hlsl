@@ -522,9 +522,18 @@ uint2 s_wqm_b32(uint2 a, uint2 b, inout bool scc) { return flagged(whole_quads(a
 uint2 s_wqm_b64(uint2 a, uint2 b, inout bool scc) { return flagged(whole_quads(a), scc); }
 uint2 s_quadmask_b32(uint2 a, uint2 b, inout bool scc) { return flagged(quad_mask(a), scc); }
 uint2 s_quadmask_b64(uint2 a, uint2 b, inout bool scc) { return flagged(quad_mask(a), scc); }
+
+uint2 s_abs_i32(uint2 a, uint2 b, inout bool scc)
+{
+    return flagged(uint2(sign_bit(a.x) ? 0u - a.x : a.x, 0u), scc);
+}
 uint2 s_brev_b32(uint2 a, uint2 b, inout bool scc) { return uint2(reversebits(a.x), 0u); }
 
 // --- SOP2 ------------------------------------------------------------------
+
+// As many ones as `a[4:0]` says, from bit `b[4:0]`.
+uint v_bfm_b32(uint a, uint b) { return ((1u << (a & 31u)) - 1u) << (b & 31u); }
+uint2 s_bfm_b32(uint2 a, uint2 b, inout bool scc) { return uint2(v_bfm_b32(a.x, b.x), 0u); }
 
 uint2 s_add_u32(uint2 a, uint2 b, inout bool scc)
 {
@@ -573,13 +582,14 @@ uint2 s_mul_hi_u32(uint2 a, uint2 b, inout bool scc) { return uint2(v_mul_hi_u32
 
 // The signed product's high dword is the unsigned one's less each source
 // that the other's sign bit made 2^32 too large.
-uint2 s_mul_hi_i32(uint2 a, uint2 b, inout bool scc)
+uint v_mul_hi_i32(uint a, uint b)
 {
-    uint high = v_mul_hi_u32(a.x, b.x);
-    high -= sign_bit(a.x) ? b.x : 0u;
-    high -= sign_bit(b.x) ? a.x : 0u;
-    return uint2(high, 0u);
+    uint high = v_mul_hi_u32(a, b);
+    high -= sign_bit(a) ? b : 0u;
+    return high - (sign_bit(b) ? a : 0u);
 }
+
+uint2 s_mul_hi_i32(uint2 a, uint2 b, inout bool scc) { return uint2(v_mul_hi_i32(a.x, b.x), 0u); }
 
 // A minimum or maximum: source 0 when `first`, else source 1, and SCC set
 // when source 0 is the one chosen; on equal sources a minimum chooses
@@ -790,11 +800,32 @@ uint v_mul_u32_u24(uint a, uint b)
     return v_mad_u32_u24(a, b, 0u);
 }
 
-uint v_mad_i32_i24(uint a, uint b, uint c)
+int low_24_signed(uint a)
 {
     uint unused = 32u - MULTIPLY_24_BITS;
-    return uint((int(a << unused) >> unused) * (int(b << unused) >> unused)) + c;
+    return int(a << unused) >> unused;
 }
+
+uint v_mul_i32_i24(uint a, uint b) { return uint(low_24_signed(a) * low_24_signed(b)); }
+uint v_mad_i32_i24(uint a, uint b, uint c) { return v_mul_i32_i24(a, b) + c; }
+uint v_mul_hi_i32_i24(uint a, uint b)
+{
+    return v_mul_hi_i32(uint(low_24_signed(a)), uint(low_24_signed(b)));
+}
+
+// The low dword of `a` and `b`, `a` the high one, shifted right.
+uint v_alignbit_b32(uint a, uint b, uint c) { return shift_right_64(uint2(b, a), c & 31u).x; }
+
+// The 16-bit shifts of low words: the caller keeps the low word of each.
+static const uint WORD_SHIFT = 15u;
+uint v_lshlrev_b16(uint a, uint b) { return b << (a & WORD_SHIFT); }
+uint v_lshrrev_b16(uint a, uint b) { return b >> (a & WORD_SHIFT); }
+uint v_ashrrev_i16(uint a, uint b) { return uint(int(b << 16u) >> (16u + (a & WORD_SHIFT))); }
+
+// The shifts of two dwords, by a count of bits 5:0.
+uint2 v_lshlrev_b64(uint a, uint2 b) { return shift_left_64(b, a); }
+uint2 v_lshrrev_b64(uint a, uint2 b) { return shift_right_64(b, a); }
+uint2 v_ashrrev_i64(uint a, uint2 b) { return arithmetic_shift_right_64(b, a); }
 
 // The `c[4:0]` bits of `a` from bit `b[4:0]`: a width of 0 gives 0, and
 // bits past bit 31 are 0, or copies of bit 31 for the signed field, whose

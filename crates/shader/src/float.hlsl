@@ -980,6 +980,29 @@ bool float_compare(uint relations, uint a, uint b, out uint why)
     return (relations & relation) != 0u;
 }
 
+static const uint FLOAT_QUIET = 0x00400000u;
+
+// Whether `a` is of one of `classes`: signaling and quiet NaNs, then a
+// negative infinity, normal, denormal and zero, and last the same four,
+// positive, in reverse order (anaconda_wave::float, of_class).
+bool float_class(uint a, uint classes, out uint why)
+{
+    why = 0u;
+    uint magnitude = float_magnitude(a);
+    bool negative = (a & FLOAT_SIGN) != 0u;
+    uint zero = (classes >> (negative ? 5u : 6u)) & 1u;
+    uint own = is_nan(a) ? ((a & FLOAT_QUIET) == 0u ? 0u : 1u)
+        : magnitude == FLOAT_INFINITY ? (negative ? 2u : 9u)
+        : magnitude >= FLOAT_MIN_NORMAL ? (negative ? 3u : 8u)
+        : negative ? 5u : 6u;
+    if (is_denormal(a) && ((classes >> (negative ? 4u : 7u)) & 1u) != zero)
+    {
+        why = FLOAT_DENORMAL;
+        return false;
+    }
+    return ((classes >> own) & 1u) != 0u;
+}
+
 // --- The single-float opcodes, one lane: D from up to three values ----------
 
 uint v_add_f32(uint a, uint b, uint c, out uint why) { return float_add(a, b, why); }
@@ -1062,6 +1085,73 @@ uint v_cvt_f32_ubyte2(uint a, uint b, uint c, out uint why) { return float_of_by
 uint v_cvt_f32_ubyte3(uint a, uint b, uint c, out uint why) { return float_of_byte(a, 3u, why); }
 uint v_cvt_i32_f32(uint a, uint b, uint c, out uint why) { return float_to_integer(a, true, why); }
 uint v_cvt_u32_f32(uint a, uint b, uint c, out uint why) { return float_to_integer(a, false, why); }
+
+// Byte b[1:0] of `c` replaced by `a`, toward zero and held to 0 to 255
+// (anaconda_wave::float, packed_byte).
+uint v_cvt_pk_u8_f32(uint a, uint b, uint c, out uint why)
+{
+    why = is_nan(a) ? FLOAT_NAN : 0u;
+    uint exponent = a >> FLOAT_FRACTION_BITS;
+    // Of 2^0 to under 2^8: a negative one's exponent is over every other.
+    uint whole = exponent < FLOAT_BIAS || (a & FLOAT_SIGN) != 0u ? 0u
+        : exponent >= FLOAT_BIAS + BYTE_BITS ? BYTE
+        : float_significand(a) >> (FLOAT_WHOLE - exponent);
+    uint shift = (b & 3u) * BYTE_BITS;
+    return (c & ~(BYTE << shift)) | (whole << shift);
+}
+
+// The axis a cube map's face is across, of a direction a, b, c without a
+// NaN or a denormal: the one furthest from 0, the last of those equal
+// (anaconda_wave::float, major_axis).
+uint cube_axis(uint a, uint b, uint c)
+{
+    uint x = float_magnitude(a);
+    uint y = float_magnitude(b);
+    uint z = float_magnitude(c);
+    return z >= x && z >= y ? 2u : y >= x ? 1u : 0u;
+}
+
+bool float_is_below_zero(uint a) { return (a & FLOAT_SIGN) != 0u && !float_is_zero(a); }
+
+uint v_cubeid_f32(uint a, uint b, uint c, out uint why)
+{
+    why = float_admit(a, b, c);
+    uint axis = cube_axis(a, b, c);
+    uint across = axis == 2u ? c : axis == 1u ? b : a;
+    uint ignored;
+    return float_of_integer(0u, 2u * axis + (float_is_below_zero(across) ? 1u : 0u), ignored);
+}
+
+uint v_cubesc_f32(uint a, uint b, uint c, out uint why)
+{
+    why = float_admit(a, b, c);
+    uint axis = cube_axis(a, b, c);
+    if (axis == 2u) { return float_is_below_zero(c) ? a ^ FLOAT_SIGN : a; }
+    if (axis == 1u) { return a; }
+    return float_is_below_zero(a) ? c : c ^ FLOAT_SIGN;
+}
+
+uint v_cubetc_f32(uint a, uint b, uint c, out uint why)
+{
+    why = float_admit(a, b, c);
+    if (cube_axis(a, b, c) != 1u) { return b ^ FLOAT_SIGN; }
+    return float_is_below_zero(b) ? c ^ FLOAT_SIGN : c;
+}
+
+uint v_cubema_f32(uint a, uint b, uint c, out uint why)
+{
+    why = float_admit(a, b, c);
+    uint axis = cube_axis(a, b, c);
+    // Twice: the next exponent, an infinity's the same, a zero's none.
+    uint across = axis == 2u ? c : axis == 1u ? b : a;
+    uint magnitude = float_magnitude(across);
+    if (magnitude != 0u && magnitude < FLOAT_INFINITY)
+    {
+        magnitude = min(magnitude + FLOAT_MIN_NORMAL, FLOAT_INFINITY);
+    }
+    return (across & FLOAT_SIGN) | magnitude;
+}
+
 uint v_rcp_f32(uint a, uint b, uint c, out uint why) { return float_rcp(a, why); }
 uint v_rcp_iflag_f32(uint a, uint b, uint c, out uint why) { return float_rcp(a, why); }
 uint v_sqrt_f32(uint a, uint b, uint c, out uint why) { return float_sqrt(a, why); }

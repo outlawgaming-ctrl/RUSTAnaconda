@@ -19,10 +19,11 @@
 //! [`OUT_OF_RANGE`] and [`HALVED_INFINITY`]. They are lifted when the
 //! register reaches the launch.
 //!
-//! Three classes of result are not established and are counted as
+//! Four classes of result are not established and are counted as
 //! `Hatch::ShaderApproximate` by the shader that holds one: one with an
 //! output modifier, as the mode says whether it applies, and ([`Basis`])
-//! those that round, which assume the mode rounds to nearest even, and the
+//! those that round, which assume the mode rounds to nearest even, the byte
+//! of `v_cvt_pk_u8_f32`, whose rounding and range are assumed, and the
 //! reciprocal and roots, which the console gives to about one unit in the
 //! last place and which run here as a stand-in: the reciprocal and the
 //! square root correctly rounded, and `v_rsq_f32` as the reciprocal of
@@ -100,8 +101,9 @@ pub(crate) const SIGN: u32 = 1 << 31;
 pub const INFINITY: u32 = 0x7f80_0000;
 /// The smallest normal's magnitude.
 const MIN_NORMAL: u32 = 0x0080_0000;
-/// 1.0.
+/// 1.0 and 2.0.
 const ONE: u32 = 0x3f80_0000;
+const TWO: u32 = 0x4000_0000;
 /// 2^31 and 2^32, the first floats past the 32-bit integers.
 const I32_END: f32 = 2_147_483_648.0;
 const U32_END: f32 = 4_294_967_296.0;
@@ -118,7 +120,8 @@ pub enum Basis {
     /// The hardware's result is approximate and no reference gives it: a
     /// stand-in runs, correctly rounded but for `v_rsq_f32`, which rounds
     /// twice, and `v_exp_f32`, `v_log_f32`, `v_sin_f32` and `v_cos_f32`,
-    /// within 0.51 units ([`power`], [`turn`]; the module's text).
+    /// within 0.51 units ([`power`], [`turn`]; the module's text). Or how it
+    /// rounds is not stated (`v_cvt_pk_u8_f32`).
     StandIn,
 }
 
@@ -338,6 +341,44 @@ fn whole(a: u32, round: fn(f32) -> f32) -> Result<u32, Refusal> {
     Ok(round(float(a)).to_bits())
 }
 
+/// The axis a cube map's face is across, the one of x, y and z furthest
+/// from 0 (z before y before x where they are equal), by number, and
+/// whether the direction is to its negative side.
+fn major_axis(direction: [u32; 3]) -> Result<(usize, bool), Refusal> {
+    admit(&direction)?;
+    let [x, y, z] = direction.map(|bits| float(bits).abs());
+    let axis = if z >= x && z >= y {
+        2
+    } else if y >= x {
+        1
+    } else {
+        0
+    };
+    Ok((axis, float(direction[axis]) < 0.0))
+}
+
+/// The coordinates on a cube map's face, before they are divided, of each
+/// axis and then its positive and negative side: an axis of the direction,
+/// and whether it is negated. The RDNA 2 ISA guide's `V_CUBESC_F32` and
+/// `V_CUBETC_F32`.
+type Across = [[(usize, bool); 2]; 3];
+const CUBE_S: Across = [
+    [(2, true), (2, false)],
+    [(0, false), (0, false)],
+    [(0, false), (0, true)],
+];
+const CUBE_T: Across = [
+    [(1, true), (1, true)],
+    [(2, false), (2, true)],
+    [(1, true), (1, true)],
+];
+
+fn across(direction: [u32; 3], face: &Across) -> Result<u32, Refusal> {
+    let (axis, negative) = major_axis(direction)?;
+    let (of, negated) = face[axis][usize::from(negative)];
+    Ok(direction[of] ^ if negated { SIGN } else { 0 })
+}
+
 /// `a - floor(a)`, rounded.
 fn fraction(a: u32) -> Result<u32, Refusal> {
     admit(&[a])?;
@@ -368,6 +409,19 @@ fn to_integer(a: u32, first: f32, end: f32) -> Result<f32, Refusal> {
 /// CREDITS.md).
 fn byte(a: u32, index: u32) -> Result<u32, Refusal> {
     Ok(f32::from((a >> (index * u8::BITS)) as u8).to_bits())
+}
+
+/// `v_cvt_pk_u8_f32`: byte `b[1:0]` of `c` replaced by `a` as a whole number
+/// held to 0..255. The guide says neither how it rounds nor what a value
+/// outside them gives: toward zero, as the other conversions to an integer
+/// do, and the nearer end are taken.
+fn packed_byte([a, b, c]: [u32; 3]) -> Result<u32, Refusal> {
+    if is_nan(a) {
+        return Err(NAN);
+    }
+    let shift = (b & 3) * u8::BITS;
+    let byte = u32::from(float(a) as u8);
+    Ok(c & !(u32::from(u8::MAX) << shift) | byte << shift)
 }
 
 fn reciprocal(a: u32) -> Result<u32, Refusal> {
@@ -426,6 +480,14 @@ const fn of_byte(run: fn([u32; 3]) -> Result<u32, Refusal>) -> Op {
     Op {
         clamps: false,
         ..exact(run, &[])
+    }
+}
+
+/// An opcode of a direction to a cube map: its x, y and z.
+const fn of_direction(op: Op) -> Op {
+    Op {
+        third: Third::Source,
+        ..op
     }
 }
 
@@ -502,6 +564,41 @@ pub const OPS: &[(&str, Op)] = &[
                 },
                 ORDERING,
             )
+        },
+    ),
+    (
+        "v_cubeid_f32",
+        of_direction(exact(
+            |d| {
+                major_axis(d)
+                    .map(|(axis, negative)| (2 * axis + usize::from(negative)) as f32)
+                    .map(f32::to_bits)
+            },
+            ARITHMETIC,
+        )),
+    ),
+    (
+        "v_cubesc_f32",
+        of_direction(exact(|d| across(d, &CUBE_S), ARITHMETIC)),
+    ),
+    (
+        "v_cubetc_f32",
+        of_direction(exact(|d| across(d, &CUBE_T), ARITHMETIC)),
+    ),
+    // Twice the axis the face is across.
+    (
+        "v_cubema_f32",
+        of_direction(rounded(|d| {
+            major_axis(d).and_then(|(axis, _)| multiply(TWO, d[axis]))
+        })),
+    ),
+    (
+        "v_cvt_pk_u8_f32",
+        Op {
+            third: Third::Source,
+            clamps: false,
+            refusals: &[NAN],
+            ..stand_in(packed_byte)
         },
     ),
     (
@@ -624,6 +721,46 @@ pub fn compare(relations: u8, a: u32, b: u32) -> Result<bool, Refusal> {
         return Err(DENORMAL);
     }
     Ok(relations & relation(a, b) != 0)
+}
+
+/// A single float's classes are bits of `v_cmp_class_f32`'s source 1:
+/// signaling and quiet NaNs, then an infinity, a normal, a denormal and a
+/// zero that are negative, and last the same four, positive, in reverse
+/// order (the RDNA 2 ISA guide).
+const SIGNALING_CLASS: u32 = 0;
+const QUIET_CLASS: u32 = 1;
+const INFINITE_CLASS: u32 = 2;
+const NORMAL_CLASS: u32 = 3;
+const DENORMAL_CLASS: u32 = 4;
+const ZERO_CLASS: u32 = 5;
+/// A negative class and the positive one like it, added.
+const BOTH_SIGNS: u32 = 11;
+/// A NaN's quiet bit.
+pub(crate) const QUIET: u32 = 0x0040_0000;
+
+/// Whether `a` is of one of `classes`. A denormal is refused where a zero
+/// of its sign would give the other answer: whether the wave's float mode
+/// makes it one for this opcode is not stated.
+pub fn of_class(a: u32, classes: u32) -> Result<bool, Refusal> {
+    let holds = |class: u32| {
+        let class = match a & SIGN {
+            0 if class > QUIET_CLASS => BOTH_SIGNS - class,
+            _ => class,
+        };
+        classes >> class & 1 == 1
+    };
+    Ok(match a & !SIGN {
+        _ if is_nan(a) => holds(if a & QUIET == 0 {
+            SIGNALING_CLASS
+        } else {
+            QUIET_CLASS
+        }),
+        INFINITY => holds(INFINITE_CLASS),
+        0 => holds(ZERO_CLASS),
+        _ if !is_denormal(a) => holds(NORMAL_CLASS),
+        _ if holds(DENORMAL_CLASS) == holds(ZERO_CLASS) => holds(ZERO_CLASS),
+        _ => return Err(DENORMAL),
+    })
 }
 
 /// `bits` as a source with `input`'s modifiers reads them: the absolute

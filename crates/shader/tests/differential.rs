@@ -25,7 +25,7 @@ use anaconda_wave::memory::{Memory, DWORD_BYTES, NOT_GIVEN, SCALAR_PAST_BOUND};
 use anaconda_wave::scalar::{
     extracted_signed, field_width, EXEC_OPS, FIELD_WIDTH, PURE, SIGNED_FIELD_END,
 };
-use anaconda_wave::vector::{Lanewise, COMPARES, LANEWISE};
+use anaconda_wave::vector::{Lanewise, COMPARES, LANEWISE, WIDE_SHIFTS};
 use anaconda_wave::{Error, Refusal, Wave64, LANES, QUAD_LANES};
 
 /// Instructions in the interpreter's tests when this was written; the
@@ -72,6 +72,7 @@ fn the_corpus_is_the_interpreters_tests_and_every_program_lowers() {
         .iter()
         .filter(|(_, op)| !matches!(op, Lanewise::Select));
     let tables = tables.chain(functions.map(|(name, _)| *name));
+    let tables = tables.chain(WIDE_SHIFTS.iter().map(|(name, _)| *name));
     // A called name the helpers do not define is found only when the
     // shader is compiled, which no Linux test does: each is defined at the
     // start of a line, as a function is.
@@ -105,6 +106,7 @@ fn the_corpus_is_the_interpreters_tests_and_every_program_lowers() {
             "{name}: no program"
         );
     }
+    assert!(named.contains("float_class("), "no program");
 }
 
 #[test]

@@ -698,6 +698,7 @@ fn the_opcodes_that_round_or_stand_in_are_the_ones_named() {
             "v_fmamk_f32",
             "v_fma_legacy_f32",
             "v_fmac_f32",
+            "v_cubema_f32",
             "v_fract_f32",
             "v_cvt_f32_i32",
             "v_cvt_f32_u32",
@@ -706,6 +707,7 @@ fn the_opcodes_that_round_or_stand_in_are_the_ones_named() {
     assert_eq!(
         of(Basis::StandIn),
         [
+            "v_cvt_pk_u8_f32",
             "v_rcp_f32",
             "v_rcp_iflag_f32",
             "v_rsq_f32",
@@ -723,6 +725,7 @@ fn the_opcodes_that_round_or_stand_in_are_the_ones_named() {
     assert_eq!(
         unclamped,
         [
+            "v_cvt_pk_u8_f32",
             "v_cvt_f32_ubyte0",
             "v_cvt_f32_ubyte1",
             "v_cvt_f32_ubyte2",

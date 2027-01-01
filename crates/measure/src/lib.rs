@@ -75,7 +75,7 @@ pub enum Hatch {
     /// established (`anaconda_shader::Lowered::approximations`): once
     /// each time the outcome of a wave or of a draw is read, when the
     /// program holds such an instruction, whether or not that wave ran
-    /// it. There are five kinds. A result that rounds assumes the console
+    /// it. There are six kinds. A result that rounds assumes the console
     /// rounds to nearest even; that count goes when the program resource
     /// register, which holds the float mode, reaches the launch. A
     /// conversion to or from a half float assumes that the console keeps
@@ -90,11 +90,13 @@ pub enum Hatch {
     /// of the rounded root, and `v_exp_f32` and `v_log_f32`, within 0.51
     /// units), and so does each sine and cosine (within 0.51 units too; no
     /// reference says how near the console's are); that
-    /// count goes when a captured run establishes the console's results.
-    /// A typed buffer load of 16 bits a result (`d16`) assumes how the
-    /// console makes a wider one 16 bits: a float cut toward zero, a
-    /// normalized value rounded to nearest, an integer clamped; that count
-    /// goes when a captured run shows its results.
+    /// count goes when a captured run establishes the console's results. A
+    /// float made a byte of a dword (`v_cvt_pk_u8_f32`) is taken to round
+    /// toward zero and to be held to 0 to 255; that count goes when a
+    /// captured run shows the console's bytes. A typed buffer load of 16 bits
+    /// a result (`d16`) assumes how the console makes a wider one 16 bits: a
+    /// float cut toward zero, a normalized value rounded to nearest, an
+    /// integer clamped; that count goes when a captured run shows its results.
     ///
     /// Every write whose result can hang on the lanes' order counts it too:
     /// a store or atomic to memory, an LDS write, and an LDS atomic that

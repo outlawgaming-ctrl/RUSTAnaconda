@@ -21,9 +21,10 @@
 //! checked against, so it is exact or it refuses: an opcode, modifier or
 //! operand it does not run, and any case whose hardware result is not
 //! established, stops the run with a [`Refusal`] naming the instruction.
-//! Three classes of single-float result are the exception, and are named
+//! Four classes of single-float result are the exception, and are named
 //! so that a shader holding one is counted as approximate: results that
-//! round, which assume the console rounds to nearest even, and the
+//! round, which assume the console rounds to nearest even, a float made a
+//! byte of a dword, whose rounding and range are assumed, and the
 //! reciprocal, roots, power of two, base-two logarithm, sine and cosine,
 //! which run as a stand-in for the console's (correctly rounded, but for
 //! `v_rsq_f32`, the reciprocal of the rounded root, and the last four,
@@ -41,7 +42,8 @@
 //! nearest even or toward zero
 //! ([`scalar::set_mode`]), and the 32-bit
 //! integer vector ALU (the high dword of a product and a shift and add of
-//! three sources among it), the pack of two single floats into half floats
+//! three sources among it), the shifts of low words and of 64-bit values,
+//! the pack of two single floats into half floats
 //! or of two half floats, the converts of one to and from a half float, a
 //! pixel shader's read and interpolation of an attribute, of single or of
 //! half floats ([`input`]), exports
@@ -50,27 +52,26 @@
 //! products, the fused multiply-add, also of half floats and to one
 //! ([`mix`]), minimum, maximum and median, the roundings to a whole number,
 //! the fraction, the conversions to and from 32-bit integers and from a
-//! byte, the 16 compares, the reciprocal, the roots, the power of two, the
-//! base-two logarithm, the sine and the cosine, with the abs, neg, clamp and
-//! output modifiers of VOP3, for the values whose result does not depend on
-//! the console's float mode (but for the output modifier,
-//! [`float::Output`]): a NaN, a denormal and a few more cases are refused
-//! by value.
-//! The other float opcodes (`v_fmac_legacy_f32`, `v_cmp_class_f32`, half
-//! and double float arithmetic), 16- and
-//! 64-bit vector operations, memory other than a scalar buffer load,
-//! the lane loads `buffer_load_dword` to `x4` and the typed
-//! `buffer_load_format_*` and `tbuffer_load_format_*`, and the global
-//! loads `global_load_dword` to `x4` ([`memory`]), the
-//! stores `buffer_store_dword` to `x4` and the 32-bit buffer atomics in a
-//! wave given writable memory ([`store`]), the `image_sample`,
-//! `image_sample_b`, `image_sample_l`, `image_sample_lz`,
-//! `image_gather4_lz` and `image_load` of a 2D image the
-//! wave is given, its `image_store` in a wave given writable memory, and an
-//! `image_gather4_l` or `_l_o` in a wave given its assumed result
-//! ([`image`]), and SDWA are refused for now. A compute group's waves
-//! share an LDS and wait for each other at `s_barrier` ([`group`]); its
-//! dword reads, writes and atomics run there ([`lds`]).
+//! byte, that to a byte of a dword, the face and coordinates of a cube map
+//! direction, the 16 compares, the test of a float's class, the reciprocal,
+//! the roots, the power of two, the base-two logarithm, the sine and the
+//! cosine, with the abs, neg, clamp and output modifiers of VOP3, for the
+//! values whose result does not depend on the console's float mode (but for
+//! the output modifier, [`float::Output`]): a NaN, a denormal and a few more
+//! cases are refused by value. The other float opcodes (`v_fmac_legacy_f32`,
+//! half and double float arithmetic), the other 16- and 64-bit vector
+//! operations, memory other than a scalar buffer load, the lane loads
+//! `buffer_load_dword` to `x4` and the typed `buffer_load_format_*` and
+//! `tbuffer_load_format_*`, and the global loads `global_load_dword` to `x4`
+//! ([`memory`]), the stores `buffer_store_dword` to `x4` and the 32-bit
+//! buffer atomics in a wave given writable memory ([`store`]), the
+//! `image_sample`, `image_sample_b`, `image_sample_l`, `image_sample_lz`,
+//! `image_gather4_lz` and `image_load` of a 2D image the wave is given, its
+//! `image_store` in a wave given writable memory, and an `image_gather4_l` or
+//! `_l_o` in a wave given its assumed result ([`image`]), and SDWA but on the
+//! opcodes [`sdwa`] names are refused for now. A compute group's waves share
+//! an LDS and wait for each other at `s_barrier` ([`group`]); its dword
+//! reads, writes and atomics run there ([`lds`]).
 //!
 //! Each instruction reads all its sources before it writes anything, as one
 //! wave64 instruction does, so a half never sees the other half's results

@@ -498,13 +498,15 @@ known, so a shader that rounds stays counted as approximate below.
 A shader that holds a float result that is not established says so
 (`Lowered::approximations`), and each read of a wave's or a draw's outcome
 counts it once as `Hatch::ShaderApproximate`, whether or not a lane ran
-the instruction. There are five kinds: a result that rounds (sums,
+the instruction. There are six kinds: a result that rounds (sums,
 products, the fused multiply-add, the fraction, an integer made a float),
 on the assumption that the console rounds to nearest even; a conversion to
 or from a half float or a pack of two, on the assumption that the console
 keeps half denormals and a NaN's payload (`vector::rests_on_half_mode`); a
 result with an output modifier, on the assumption that the mode lets it
-apply (`float::Output`, step 97); a typed load of 16 bits a result, on the
+apply (`float::Output`, step 97); a float made a byte of a dword, on the
+assumption that it rounds toward zero and is held to 0 to 255
+(`v_cvt_pk_u8_f32`, step 101); a typed load of 16 bits a result, on the
 assumption of how the console narrows it (`memory::Typed::narrowed`, step
 103); and the
 reciprocal and roots, which run as a stand-in for the console's results,
@@ -2899,7 +2901,8 @@ compute, and drawn from what the waves exported.
    SDWA on the lane-wise integer opcodes (`anaconda_wave::sdwa`) reads
    each source's byte, word or dword field, zero- or sign-extended, and
    places the result in the destination field padded, sign-extended or
-   with the other bits kept; refused: SDWA on a compare, a carry, a
+   with the other bits kept; refused: SDWA on a compare (step 101 runs it
+   on an integer compare), a carry, a
    select or any non-lane-wise opcode, clamp, omod, source neg or abs,
    and `dst_unused` 3. `v_exp_f32` and `v_log_f32` run integer stand-ins
    for exp2 and log2 (`float::power`): table and series steps whose
@@ -4180,8 +4183,9 @@ compute, and drawn from what the waves exported.
     lowering reads the field before the float unit's input and places
     the float unit's value the same way. Every other float opcode with
     SDWA, a compare, an SDWA clamp or output modifier and a source abs
-    or neg stay refused (the decoder drops abs and neg bits on opcodes
-    that take neither, these conversions among them, as before). Two
+    or neg stay refused (the decoder dropped abs and neg bits on opcodes
+    that take neither, these conversions among them; step 101 refuses
+    them by name, and runs SDWA on an integer compare). Two
     parts rest on the ISA guide's field definitions, the same for every
     opcode, and not on hardware: a sign-extended field read by the
     unsigned conversion, and a float result written to part of a dword
@@ -9642,6 +9646,63 @@ compute, and drawn from what the waves exported.
      **To read from the next run:** the lines `gs_6_0 compiled by DXC in N ms`
      (`gs_5_0 compiled in N ms` where DXC is not found): their sum and their
      largest, against run 334's.
+
+101. Built, twenty instructions no scene step had named, and SDWA on an
+     integer compare. Run 82's survey of 4,865 of the title's shaders gives
+     how many hold each: `v_cmp_class_f32` 1,197, `v_alignbit_b32` 714, the
+     cube map ones about 345 (`v_cubeid_f32`, `v_cubesc_f32`,
+     `v_cubetc_f32`, `v_cubema_f32`), `v_lshrrev_b16` 195, a compare with
+     SDWA about 300, `v_cvt_pk_u8_f32` 63, `v_lshlrev_b64` 54, and
+     `v_mul_i32_i24`, `v_mul_hi_i32`, `v_bfm_b32`, `s_bfm_b32` and
+     `s_abs_i32` 5 to 35 each. The rest complete a kind:
+     `v_cmpx_class_f32`, `v_mul_hi_i32_i24`, `v_lshlrev_b16`,
+     `v_ashrrev_i16`, `v_lshrrev_b64` and `v_ashrrev_i64`. How many stop at
+     nothing else is not counted.
+
+     What each gives is the vendor's guide's (CREDITS.md):
+
+     - A float's class is one of ten, a bit of source 1 each. Whether the
+       float mode makes a denormal a zero first is not said, so one whose two
+       classes the bits do not treat alike stops the lane, by the stop the
+       other opcodes give a denormal.
+     - The cube map four pick the axis furthest from 0, z before y before x
+       where two are equal, and give the face's number, its two coordinates
+       not yet divided, and twice that axis. Only the last rounds, and only
+       past the largest float, so it counts `Hatch::ShaderApproximate` as
+       every result that rounds does. They stop at a NaN or a denormal.
+     - `v_cvt_pk_u8_f32` writes a byte of source 2 over. The guide says
+       neither how it rounds nor what a value outside 0 to 255 gives: toward
+       zero, as by the other conversions to an integer, and the nearer end
+       are taken, and it counts `Hatch::ShaderApproximate`.
+     - A 16-bit shift reads and writes low words; its destination's high word
+       is kept, as that of a half float's result is.
+     - A 64-bit shift reads both dwords before it writes either, as they may
+       be the same registers.
+     - A compare with SDWA reads the fields its sources name and writes a
+       whole lane mask. A source neg or abs bit on an opcode that takes
+       neither is refused by name, where the decoder dropped it before.
+     - EXEC or VCC shifted as a 64-bit number is refused in a wave not
+       launched whole, as by every other opcode.
+
+     The other eighteen are exact. No switch and no new hatch.
+
+     Left out, and refused by name as before: `v_alignbyte_b32`, whose count
+     the guide takes from five bits, for shifts past the 64 it shifts; the
+     high words of a 16-bit shift (op_sel); SDWA on `v_cmp_class_f32`, on a
+     float compare and on a conversion of a float to an integer; the other
+     16-bit integer opcodes; and the arithmetic of half floats, packed or
+     not.
+
+     **Proof:** unit tests without the game: the values of each opcode at
+     its edges, every stop by name, and the words against an assembler's. The
+     corpus runs each row through the lowering as well, on a software adapter
+     in a container, where every wave ends as the interpreter's. Each rule
+     was seen failing when taken out, on both sides. Not yet run on WARP.
+     Not run in the game or on a real card.
+
+     **To read from the next run:** none of the twenty may be left in the
+     `survey:` lines but with a modifier named above, nor an integer
+     compare's SDWA form, and the next stop of the programs that held them.
 
 103. Built, the LDS atomics, the 16-bit forms of the typed buffer loads and
     stores, and the global loads. The shaders surveyed (run 82) hold them in

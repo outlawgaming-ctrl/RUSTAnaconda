@@ -348,6 +348,71 @@ type LanewiseCase = (
 /// the interpreter.
 const LANEWISE_CASES: &[LanewiseCase] = &[
     (
+        ("v_alignbit_b32 v1, v0, v0, 7", &[0xd54e0001, 0x021e0100]),
+        Some([
+            0x28000000, 0x01000000, 0x42000000, 0xffffffff, 0x28000000, 0x01000000, 0x42000000,
+            0xffffffff,
+        ]),
+        None,
+    ),
+    (
+        ("v_mul_i32_i24_e32 v1, v0, v2", &[0x12020500]),
+        Some([
+            0xffffffd8, 0x00000000, 0x00001ef0, 0x00000000, 0xffffffd8, 0x00000000, 0x00001ef0,
+            0x00000000,
+        ]),
+        None,
+    ),
+    (
+        ("v_mul_hi_i32_i24_e32 v1, v0, v2", &[0x14020500]),
+        Some([
+            0xffffffff, 0x00000000, 0x00000000, 0x00000000, 0xffffffff, 0x00000000, 0x00000000,
+            0x00000000,
+        ]),
+        None,
+    ),
+    (
+        ("v_mul_hi_i32 v1, v0, v2", &[0xd56c0001, 0x00020500]),
+        Some([
+            0xffffffff, 0x40000000, 0xffffffef, 0x00000000, 0xffffffff, 0x40000000, 0xffffffef,
+            0x00000000,
+        ]),
+        None,
+    ),
+    (
+        ("v_bfm_b32 v1, v0, v2", &[0xd7630001, 0x00020500]),
+        Some([
+            0xc0000000, 0x00000000, 0x00010000, 0x7fffffff, 0xc0000000, 0x00000000, 0x00010000,
+            0x7fffffff,
+        ]),
+        None,
+    ),
+    // The high word of v1 is kept.
+    (
+        ("v_lshlrev_b16 v1, v0, v2", &[0xd7140001, 0x00020500]),
+        Some([
+            0xdeadffe0, 0xdead0000, 0xdead01e0, 0xdead0000, 0xdeadffe0, 0xdead0000, 0xdead01e0,
+            0xdead0000,
+        ]),
+        None,
+    ),
+    (
+        ("v_lshrrev_b16 v1, v0, v2", &[0xd7070001, 0x00020500]),
+        Some([
+            0xdead0fff, 0xdead0000, 0xdead0078, 0xdead0000, 0xdead0fff, 0xdead0000, 0xdead0078,
+            0xdead0000,
+        ]),
+        None,
+    ),
+    (
+        ("v_ashrrev_i16 v1, v0, v2", &[0xd7080001, 0x00020500]),
+        Some([
+            0xdeadffff, 0xdead0000, 0xdead0078, 0xdead0000, 0xdeadffff, 0xdead0000, 0xdead0078,
+            0xdead0000,
+        ]),
+        None,
+    ),
+    (
         ("v_mov_b32_e32 v1, v0", &[0x7e020300]),
         Some([
             0x00000014, 0x80000000, 0x00000021, 0xffffffff, 0x00000014, 0x80000000, 0x00000021,
@@ -1007,7 +1072,15 @@ const SDWA_OLD: u32 = 0x1234_5678;
 /// Lane-wise integer opcodes and conversions of an integer to a float with
 /// SDWA, and v1 in each active lane after, worked out by hand from the
 /// selects.
-const SDWA_CASES: [(Line, u32); 10] = [
+const SDWA_CASES: [(Line, u32); 11] = [
+    // -3614 (0xf1e2) * 223 (0xdf).
+    (
+        (
+            "v_mul_i32_i24_sdwa v1, sext(v0), v2 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:WORD_1 src1_sel:BYTE_0",
+            &[0x120204f9, 0x000d0600],
+        ),
+        0xfff3_b3de,
+    ),
     // 0xd3c4 & v2.
     (
         (
@@ -3092,6 +3165,31 @@ type ScalarCase = (Line, [(u64, bool); 2]);
 /// the interpreter.
 const SCALAR_CASES: &[ScalarCase] = &[
     (
+        ("s_abs_i32 s4, s0", &[0xbe843400]),
+        [(0xdeadbeef_7ffff0e0, true), (0xdeadbeef_7ffff0e0, true)],
+    ),
+    (
+        ("s_abs_i32 s4, s1", &[0xbe843401]),
+        [(0xdeadbeef_00000034, true), (0xdeadbeef_00000034, true)],
+    ),
+    (
+        ("s_abs_i32 s4, 0", &[0xbe843480]),
+        [(0xdeadbeef_00000000, false), (0xdeadbeef_00000000, false)],
+    ),
+    // The one value without a positive twin stays as it is.
+    (
+        ("s_abs_i32 s4, 0x80000000", &[0xbe8434ff, 0x80000000]),
+        [(0xdeadbeef_80000000, true), (0xdeadbeef_80000000, true)],
+    ),
+    (
+        ("s_bfm_b32 s4, s1, s2", &[0x92040201]),
+        [(0xdeadbeef_07ffff80, false), (0xdeadbeef_07ffff80, true)],
+    ),
+    (
+        ("s_bfm_b32 s4, 5, 31", &[0x92049f85]),
+        [(0xdeadbeef_80000000, false), (0xdeadbeef_80000000, true)],
+    ),
+    (
         ("s_mov_b32 s4, s0", &[0xbe840300]),
         [(0xdeadbeef_80000f20, false), (0xdeadbeef_80000f20, true)],
     ),
@@ -3575,6 +3673,90 @@ const NONE_FOUND: u32 = crate::scalar::NOT_FOUND as u32;
 /// past bit 4, fields past bit 31, the bits above a 24-bit source, every
 /// kind of `v_perm_b32` selector, and the bit searches of 0 and of all ones.
 const INTEGER_EDGES: &[(Line, &[EdgeCase])] = &[
+    (
+        ("v_alignbit_b32 v1, v0, v2, v3", &[0xd54e0001, 0x040e0500]),
+        &[
+            (0x1234_5678, 0x9abc_def0, 0, 0x9abc_def0),
+            (0x1234_5678, 0x9abc_def0, 4, 0x89ab_cdef),
+            (0x1234_5678, 0x9abc_def0, 0x0000_001f, 0x2468_acf1),
+            (0x1234_5678, 0x9abc_def0, 0x0000_0024, 0x89ab_cdef),
+            (0xffff_ffff, 0, 1, 0x8000_0000),
+        ],
+    ),
+    (
+        ("v_mul_i32_i24_e32 v1, v0, v2", &[0x12020500]),
+        &[
+            (0xffff_ffff, 0xffff_ffff, 0, 1),
+            (0x0080_0000, 0x0080_0000, 0, 0),
+            (0x0100_0002, 0x0300_fffd, 0, 0x0001_fffa),
+            (0x007f_ffff, 0x00ff_ffff, 0, 0xff80_0001),
+        ],
+    ),
+    (
+        ("v_mul_hi_i32_i24_e32 v1, v0, v2", &[0x14020500]),
+        &[
+            (0xffff_ffff, 0xffff_ffff, 0, 0),
+            (0x0080_0000, 0x0080_0000, 0, 0x0000_4000),
+            (0x0080_0000, 0x007f_ffff, 0, 0xffff_c000),
+            (0x0100_0002, 0xff00_0003, 0, 0),
+            (0x00ff_ffff, 1, 0, 0xffff_ffff),
+        ],
+    ),
+    (
+        ("v_mul_hi_i32 v1, v0, v2", &[0xd56c0001, 0x00020500]),
+        &[
+            (0xffff_ffff, 0xffff_ffff, 0, 0),
+            (0x8000_0000, 0x8000_0000, 0, 0x4000_0000),
+            (0x8000_0000, 0x7fff_ffff, 0, 0xc000_0000),
+            (0x7fff_ffff, 0x7fff_ffff, 0, 0x3fff_ffff),
+            (0xffff_ffff, 1, 0, 0xffff_ffff),
+        ],
+    ),
+    (
+        ("v_bfm_b32 v1, v0, v2", &[0xd7630001, 0x00020500]),
+        &[
+            (0, 5, 0, 0),
+            (8, 4, 0, 0x0000_0ff0),
+            (0x0000_001f, 0, 0, 0x7fff_ffff),
+            (0x0000_001f, 0x0000_001f, 0, 0x8000_0000),
+            (0x0000_0020, 0, 0, 0),
+            (0x0000_0028, 0x0000_0024, 0, 0x0000_0ff0),
+        ],
+    ),
+    (
+        ("v_lshrrev_b16 v1, v0, v2", &[0xd7070001, 0x00020500]),
+        &[
+            (0, 0x1234_f00f, 0, 0xdead_f00f),
+            (4, 0x1234_f00f, 0, 0xdead_0f00),
+            (0x0000_000f, 0x1234_f00f, 0, 0xdead_0001),
+            (0x0000_0010, 0x1234_f00f, 0, 0xdead_f00f),
+            (0x0001_0004, 0xffff_700f, 0, 0xdead_0700),
+        ],
+    ),
+    (
+        ("v_ashrrev_i16 v1, v0, v2", &[0xd7080001, 0x00020500]),
+        &[
+            (0, 0x1234_f00f, 0, 0xdead_f00f),
+            (4, 0x1234_f00f, 0, 0xdead_ff00),
+            (0x0000_000f, 0x1234_f00f, 0, 0xdead_ffff),
+            (0x0000_0010, 0x1234_f00f, 0, 0xdead_f00f),
+            (0x0001_0004, 0xffff_700f, 0, 0xdead_0700),
+        ],
+    ),
+    (
+        ("v_lshlrev_b16 v1, v0, v2", &[0xd7140001, 0x00020500]),
+        &[
+            (0, 0x1234_f00f, 0, 0xdead_f00f),
+            (4, 0x1234_f00f, 0, 0xdead_00f0),
+            (0x0000_000f, 0x1234_f00f, 0, 0xdead_8000),
+            (0x0000_0010, 0x1234_f00f, 0, 0xdead_f00f),
+            (0x0001_0004, 0xffff_700f, 0, 0xdead_00f0),
+        ],
+    ),
+    (
+        ("v_lshrrev_b16 v1, 4, v2", &[0xd7070001, 0x00020484]),
+        &[(4, 0x1234_f00f, 0, 0xdead_0f00)],
+    ),
     (
         ("v_bfe_u32 v1, v0, v2, v3", &[0xd5480001, 0x040e0500]),
         &[
@@ -4362,6 +4544,82 @@ type FloatCase = (Line, &'static [([u32; 3], Result<u32, Refusal>)]);
 
 /// The results IEEE arithmetic gives, worked out by hand.
 const FLOAT_CASES: &[FloatCase] = &[
+    // Cube map directions (x, y, z): the face, its coordinates and twice the
+    // axis it is across. z goes before y, and y before x, where they are equal.
+    (
+        ("v_cubeid_f32 v1, v0, v2, v3", &[0xd5440001, 0x040e0500]),
+        &[
+            ([F4, F1_5, F2_5 | MINUS], Ok(0)),
+            ([F4 | MINUS, F1_5, F2_5], Ok(F1)),
+            ([F1_5, F2_5, F2_5 | MINUS], Ok(0x40a0_0000)),
+            ([F2_5, F2_5, F1_5], Ok(0x4000_0000)),
+            ([F2_5, F2_5 | MINUS, F1_5], Ok(0x4040_0000)),
+            ([F1_5, F2_5, F4], Ok(F4)),
+            // A zero is not below 0, whatever its sign.
+            ([0, 0, MINUS], Ok(F4)),
+            ([NAN, F1, F1], Err(float::NAN)),
+            ([F1, DENORMAL_FLOAT, F1], Err(float::DENORMAL)),
+        ],
+    ),
+    (
+        ("v_cubesc_f32 v1, v0, v2, v3", &[0xd5450001, 0x040e0500]),
+        &[
+            ([F4, F1_5, F2_5], Ok(F2_5 | MINUS)),
+            ([F4 | MINUS, F1_5, F2_5], Ok(F2_5)),
+            ([F1_5, F4, F2_5], Ok(F1_5)),
+            ([F1_5, F4 | MINUS, F2_5], Ok(F1_5)),
+            ([F1_5, F2_5, F4], Ok(F1_5)),
+            ([F1_5, F2_5, F4 | MINUS], Ok(F1_5 | MINUS)),
+        ],
+    ),
+    (
+        ("v_cubetc_f32 v1, v0, v2, v3", &[0xd5460001, 0x040e0500]),
+        &[
+            ([F4, F1_5, F2_5], Ok(F1_5 | MINUS)),
+            ([F4 | MINUS, F1_5, F2_5], Ok(F1_5 | MINUS)),
+            ([F1_5, F4, F2_5], Ok(F2_5)),
+            ([F1_5, F4 | MINUS, F2_5], Ok(F2_5 | MINUS)),
+            ([F1_5, F2_5, F4], Ok(F2_5 | MINUS)),
+            ([F1_5, F2_5, F4 | MINUS], Ok(F2_5 | MINUS)),
+        ],
+    ),
+    (
+        ("v_cubema_f32 v1, v0, v2, v3", &[0xd5470001, 0x040e0500]),
+        &[
+            ([F4, F1_5, F2_5], Ok(0x4100_0000)),
+            ([F1_5, F4 | MINUS, F2_5], Ok(0xc100_0000)),
+            ([F1_5, F2_5, F2_5], Ok(0x40a0_0000)),
+            ([0, MINUS, MINUS], Ok(MINUS)),
+            // Twice the largest float is past it.
+            ([F1, 0x7f7f_ffff, F1], Ok(INFINITE)),
+            ([F1, INFINITE | MINUS, F1], Ok(INFINITE | MINUS)),
+            ([0x0080_0000, 0, 0], Ok(0x0100_0000)),
+        ],
+    ),
+    // |-4| and -(-2.5): the face across z, and its negative side.
+    (
+        ("v_cubeid_f32 v1, |v0|, -v2, v3", &[0xd5440101, 0x440e0500]),
+        &[
+            ([F4 | MINUS, F2_5, F1_5], Ok(0)),
+            ([F1_5, F2_5, F1_5], Ok(0x4040_0000)),
+        ],
+    ),
+    // Byte v2[1:0] of v3.
+    (
+        ("v_cvt_pk_u8_f32 v1, v0, v2, v3", &[0xd55e0001, 0x040e0500]),
+        &[
+            ([F2_5, 0, BYTES], Ok(0x4433_2202)),
+            ([F1_5, 5, BYTES], Ok(0x4433_01ff)),
+            ([0x437f_8000, 2, BYTES], Ok(0x44ff_22ff)),
+            ([INFINITE, 3, BYTES], Ok(0xff33_22ff)),
+            ([INFINITE | MINUS, 3, BYTES], Ok(0x0033_22ff)),
+            ([F4 | MINUS, 1, BYTES], Ok(0x4433_00ff)),
+            ([0x437e_ffff, 1, BYTES], Ok(0x4433_feff)),
+            ([DENORMAL_FLOAT, 0, BYTES], Ok(0x4433_2200)),
+            ([0x3f7f_ffff, 0, BYTES], Ok(0x4433_2200)),
+            ([NAN, 0, BYTES], Err(float::NAN)),
+        ],
+    ),
     (
         ("v_add_f32_e32 v1, v0, v2", &[0x06020500]),
         &[
@@ -5201,6 +5459,269 @@ fn a_float_compare_reads_its_sources_with_their_modifiers() {
     }
 }
 
+// --- The class of a float, compares with SDWA, shifts of 64 bits --------------
+
+/// A single float of each class, by its bit of `v_cmp_class_f32`'s source 1.
+const OF_CLASSES: [u32; 10] = [
+    0xff80_0001,
+    0x7fc0_0000,
+    INFINITE | MINUS,
+    F1_5 | MINUS,
+    1 | MINUS,
+    MINUS,
+    0,
+    DENORMAL_FLOAT,
+    0x0080_0000,
+    INFINITE,
+];
+
+/// The test in each encoding, and where each leaves its mask.
+const CLASS_TESTS: [(Line, MaskTo); 4] = [
+    (
+        ("v_cmp_class_f32_e32 vcc, v0, v2", &[0x7d100500]),
+        MaskTo::Vcc,
+    ),
+    (
+        (
+            "v_cmp_class_f32_e64 s[4:5], v0, v2",
+            &[0xd4880004, 0x00020500],
+        ),
+        MaskTo::S4,
+    ),
+    (("v_cmpx_class_f32_e32 v0, v2", &[0x7d300500]), MaskTo::Exec),
+    (
+        ("v_cmpx_class_f32_e64 v0, v2", &[0xd498007e, 0x00020500]),
+        MaskTo::Exec,
+    ),
+];
+
+/// The lane mask `to` names after `line` runs in [`float_wave`] on `values`.
+fn mask_after(line: Line, to: MaskTo, values: [u32; 3]) -> Result<u64, Refusal> {
+    const LANE: usize = 37;
+    let mut wave = float_wave(LANE, values);
+    run(&mut wave, &[line, ENDPGM]).map_err(|e| refusal(Err(e)))?;
+    Ok(match to {
+        MaskTo::Vcc => wave.vcc,
+        MaskTo::Exec => wave.exec,
+        MaskTo::S4 => pair(&wave, 4),
+    } >> LANE)
+}
+
+#[test]
+fn a_float_is_of_the_one_class_it_is_and_a_denormal_of_none_told_from_a_zero() {
+    for (line, to) in CLASS_TESTS {
+        for (class, bits) in OF_CLASSES.into_iter().enumerate() {
+            let at = format!("{} {bits:#x}", line.0);
+            let of = |classes: u32| mask_after(line, to, [bits, classes, 0]);
+            // A denormal's bit and the zero's of its sign.
+            let zero = match class {
+                4 => 5,
+                7 => 6,
+                _ => class,
+            };
+            if zero != class {
+                assert_eq!(of(1 << class), Err(float::DENORMAL), "{at}");
+                assert_eq!(of(1 << zero), Err(float::DENORMAL), "{at}");
+            }
+            let own = 1 << class | 1 << zero;
+            assert_eq!(of(own), Ok(1), "{at}");
+            // Every other class, and the bits above, which name none.
+            assert_eq!(of(!own), Ok(0), "{at}");
+        }
+    }
+    // A literal: a signalling NaN, and an infinity and a zero of each sign.
+    const SOME: u32 = 0x265;
+    let some = (
+        "v_cmp_class_f32_e64 s[4:5], v0, 0x265",
+        &[0xd4880004, 0x0001ff00, 0x00000265][..],
+    );
+    for (class, bits) in OF_CLASSES.into_iter().enumerate() {
+        let want = match class {
+            4 | 7 => Err(float::DENORMAL),
+            _ => Ok(u64::from(SOME >> class & 1)),
+        };
+        assert_eq!(mask_after(some, MaskTo::S4, [bits, 0, 0]), want, "{class}");
+    }
+    // The modifiers act on the sign.
+    let not = (
+        "v_cmp_class_f32_e64 s[4:5], -v0, v2",
+        &[0xd4880004, 0x20020500][..],
+    );
+    let size = (
+        "v_cmp_class_f32_e64 s[4:5], |v0|, v2",
+        &[0xd4880104, 0x00020500][..],
+    );
+    for (line, bits, class) in [
+        (not, INFINITE, 2),
+        (not, MINUS, 6),
+        (size, INFINITE | MINUS, 9),
+        (size, 0xffc0_0000, 1),
+    ] {
+        let got = mask_after(line, MaskTo::S4, [bits, 1 << class, 0]);
+        assert_eq!(got, Ok(1), "{} {bits:#x}", line.0);
+    }
+}
+
+/// Compares with SDWA, where each leaves its mask, and values of v0 and v2
+/// with what it says of them, worked out by hand from the selects.
+type SdwaCompare = (Line, MaskTo, &'static [(u32, u32, u64)]);
+const SDWA_COMPARES: [SdwaCompare; 5] = [
+    (
+        (
+            "v_cmp_eq_u32_sdwa vcc, v0, v2 src0_sel:BYTE_1 src1_sel:DWORD",
+            &[0x7d8404f9, 0x06010000],
+        ),
+        MaskTo::Vcc,
+        &[(0xf1e2_d3c4, 0xd3, 1), (0xf1e2_d3c4, 0xd3c4, 0)],
+    ),
+    (
+        (
+            "v_cmp_eq_u32_sdwa s[4:5], v0, v2 src0_sel:WORD_0 src1_sel:BYTE_0",
+            &[0x7d8404f9, 0x00048400],
+        ),
+        MaskTo::S4,
+        &[(0x1234_00c4, 0x8070_60c4, 1), (0x1234_01c4, 0xc4, 0)],
+    ),
+    // -128 is below 1, and 127 is not.
+    (
+        (
+            "v_cmp_lt_i32_sdwa vcc, sext(v0), sext(v2) src0_sel:BYTE_0 src1_sel:WORD_1",
+            &[0x7d0204f9, 0x0d080000],
+        ),
+        MaskTo::Vcc,
+        &[(0x80, 0x0001_0000, 1), (0x7f, 0x0001_0000, 0)],
+    ),
+    (
+        (
+            "v_cmpx_ne_u32_sdwa v0, v2 src0_sel:BYTE_0 src1_sel:DWORD",
+            &[0x7daa04f9, 0x06000000],
+        ),
+        MaskTo::Exec,
+        &[(0x1234_0005, 5, 0), (0x1234_0005, 0x1234_0005, 1)],
+    ),
+    (
+        (
+            "v_cmpx_eq_u32_sdwa 0, v0 src0_sel:DWORD src1_sel:BYTE_3",
+            &[0x7da400f9, 0x03860080],
+        ),
+        MaskTo::Exec,
+        &[(0x00ff_ffff, 0, 1), (0x0100_0000, 0, 0)],
+    ),
+];
+
+#[test]
+fn a_compare_reads_the_fields_sdwa_selects() {
+    for (line, to, cases) in SDWA_COMPARES {
+        for &(a, b, holds) in cases {
+            let got = mask_after(line, to, [a, b, 0]);
+            assert_eq!(got, Ok(holds), "{} {a:#x} {b:#x}", line.0);
+        }
+    }
+}
+
+/// Shifts of v[2:3] or a constant by v0, with v0, v2 and v3, the first
+/// register written and the value left there.
+type WideCase = (Line, u8, &'static [([u32; 3], u64)]);
+const WIDE_CASES: [WideCase; 8] = [
+    (
+        (
+            "v_lshlrev_b64 v[4:5], v0, v[2:3]",
+            &[0xd6ff0004, 0x00020500],
+        ),
+        4,
+        &[
+            ([0, 0x89ab_cdef, 0x0123_4567], 0x0123_4567_89ab_cdef),
+            ([4, 0x89ab_cdef, 0x0123_4567], 0x1234_5678_9abc_def0),
+            ([32, 0x89ab_cdef, 0x0123_4567], 0x89ab_cdef_0000_0000),
+            ([36, 0x89ab_cdef, 0x0123_4567], 0x9abc_def0_0000_0000),
+            // Bits 5:0 of the count.
+            ([64, 0x89ab_cdef, 0x0123_4567], 0x0123_4567_89ab_cdef),
+        ],
+    ),
+    (
+        (
+            "v_lshrrev_b64 v[4:5], v0, v[2:3]",
+            &[0xd7000004, 0x00020500],
+        ),
+        4,
+        &[
+            ([4, 0x89ab_cdef, 0x8123_4567], 0x0812_3456_789a_bcde),
+            ([63, 0x89ab_cdef, 0x8123_4567], 1),
+        ],
+    ),
+    (
+        (
+            "v_ashrrev_i64 v[4:5], v0, v[2:3]",
+            &[0xd7010004, 0x00020500],
+        ),
+        4,
+        &[
+            ([4, 0x89ab_cdef, 0x8123_4567], 0xf812_3456_789a_bcde),
+            ([4, 0x89ab_cdef, 0x7123_4567], 0x0712_3456_789a_bcde),
+            ([63, 0x89ab_cdef, 0x8123_4567], u64::MAX),
+        ],
+    ),
+    // Over its own sources: both dwords are read first.
+    (
+        (
+            "v_lshlrev_b64 v[3:4], v2, v[2:3]",
+            &[0xd6ff0003, 0x00020502],
+        ),
+        3,
+        &[([0, 4, 0x0123_4567], 0x1234_5670_0000_0040)],
+    ),
+    (
+        (
+            "v_lshrrev_b64 v[2:3], v2, v[2:3]",
+            &[0xd7000002, 0x00020502],
+        ),
+        2,
+        &[([0, 4, 0x0123_4567], 0x0012_3456_7000_0000)],
+    ),
+    (
+        ("v_lshlrev_b64 v[4:5], v0, 1", &[0xd6ff0004, 0x00010300]),
+        4,
+        &[([40, 0, 0], 1 << 40)],
+    ),
+    // An inline integer has its sign in both dwords.
+    (
+        ("v_lshlrev_b64 v[4:5], v0, -1", &[0xd6ff0004, 0x00018300]),
+        4,
+        &[([8, 0, 0], 0xffff_ffff_ffff_ff00)],
+    ),
+    (
+        (
+            "v_lshlrev_b64 v[4:5], v0, s[2:3]",
+            &[0xd6ff0004, 0x00000500],
+        ),
+        4,
+        &[([1, 0, 0], 0x2222_2222_4444_4444)],
+    ),
+];
+
+#[test]
+fn a_shift_of_64_bits_moves_bits_between_its_two_dwords() {
+    const LANE: usize = 37;
+    for (line, to, cases) in WIDE_CASES {
+        for (values, want) in cases {
+            let mut wave = float_wave(LANE, *values);
+            set_pair(&mut wave, 2, 0x1111_1111_2222_2222);
+            let other = wave.clone();
+            run(&mut wave, &[line, ENDPGM]).unwrap();
+            let [low, high] = [to, to + 1].map(|reg| u64::from(wave.vgpr(reg, LANE)));
+            assert_eq!(low | high << 32, *want, "{} {values:x?}", line.0);
+            // A lane that is not active keeps both.
+            for reg in [to, to + 1] {
+                assert_eq!(wave.vgpr(reg, 5), other.vgpr(reg, 5), "{}", line.0);
+            }
+        }
+    }
+    for (name, _) in crate::vector::WIDE_SHIFTS {
+        let cased = WIDE_CASES.iter().any(|case| case.0 .0.starts_with(name));
+        assert!(cased, "{name}");
+    }
+}
+
 /// `v_add_f32` with DPP (`quad_perm:[0,1,2,3]`): llvm-mc assembles it.
 const FLOAT_ADD_DPP: Line = (
     "v_add_f32_dpp v1, v0, v2 quad_perm:[0,1,2,3] row_mask:0xf bank_mask:0xf",
@@ -5349,7 +5870,7 @@ fn the_first_lane_to_refuse_names_the_stop() {
 fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
     let misaligned = Refusal::Unestablished("a misaligned SGPR tuple");
     let dpp16_source_mods = Refusal::Modifier("DPP16 source neg or abs");
-    let cases: [(Line, Refusal); 47] = [
+    let cases: [(Line, Refusal); 52] = [
         (("v_sin_f16_e32 v0, v1", &[0x7e00c101]), Refusal::Opcode),
         // Hardware register writes: a single-float round mode other than
         // nearest even, single-float denormals kept in results, MODE bits
@@ -5365,11 +5886,24 @@ fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
         (SETREG_TRAPSTS, REGISTER_BITS),
         (SETREG_FROM_SGPR, Refusal::Opcode),
         (GETREG_MODE, Refusal::Opcode),
-        // The clamp bit of an opcode of three sources, which the decoder
-        // takes and cannot print, and a field width that is a constant.
+        // The clamp bit of an opcode of three sources and of a shift of 64
+        // bits, which the decoder takes and cannot print, and a field width
+        // that is a constant.
         (
             ("v_lshl_add_u32 v1, v0, v2, v0", &[0xd7468001, 0x04020500]),
             Refusal::Modifier("clamp"),
+        ),
+        (
+            ("v_lshlrev_b64 v[0:1], v2, v[3:4]", &[0xd6ff8000, 0x00020702]),
+            Refusal::Modifier("clamp"),
+        ),
+        // A count that is not run.
+        (
+            (
+                "v_lshlrev_b64 v[4:5], src_shared_limit, v[2:3]",
+                &[0xd6ff0004, 0x000204ec],
+            ),
+            Refusal::Operand,
         ),
         (
             ("s_bfe_u32 s4, s0, 0x200000", &[0x9384ff00, 0x00200000]),
@@ -5385,7 +5919,10 @@ fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
             ("s_load_dword s0, s[0:1], 0x2", &[0xf4000000, 0xfa000002]),
             Refusal::Operand,
         ),
-        (("s_abs_i32 s0, s1", &[0xbe803401]), Refusal::Opcode),
+        (
+            ("s_bitreplicate_b64_b32 s[0:1], s2", &[0xbe803b02]),
+            Refusal::Opcode,
+        ),
         (
             ("ds_read_b32 v1, v0", &[0xd8d80000, 0x01000000]),
             Refusal::Opcode,
@@ -5447,10 +5984,33 @@ fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
         // SDWA on what is not a lane-wise integer opcode, and its clamp.
         (
             (
-                "v_cmp_eq_u32_sdwa vcc, v0, v2 src0_sel:WORD_0 src1_sel:DWORD",
-                &[0x7d8404f9, 0x06040000],
+                "v_cmp_class_f32_sdwa vcc, v0, v2 src0_sel:WORD_0 src1_sel:DWORD",
+                &[0x7d1004f9, 0x06040000],
             ),
             Refusal::Modifier("sdwa"),
+        ),
+        // SDWA's bit that negates source 0, on an opcode that takes none:
+        // llvm-mc refuses the words.
+        (
+            (
+                "v_cmp_eq_u32_sdwa vcc, v0, v2 src0_sel:BYTE_1 src1_sel:DWORD",
+                &[0x7d8404f9, 0x06110000],
+            ),
+            Refusal::Modifier("source abs, neg or sext"),
+        ),
+        // A `v_cmpx` has no destination for the words to name: bit 15 set,
+        // which llvm-mc does not print.
+        (
+            (
+                "v_cmpx_ne_u32_sdwa v0, v2 src0_sel:BYTE_0 src1_sel:DWORD",
+                &[0x7daa04f9, 0x06008000],
+            ),
+            Refusal::Modifier("sdwa"),
+        ),
+        // The words hold inline 1.0, which llvm-mc prints as half float bits.
+        (
+            ("v_lshrrev_b16 v1, v0, 0x3c00", &[0xd7070001, 0x0001e500]),
+            Refusal::Operand,
         ),
         (
             (
@@ -7662,6 +8222,9 @@ fn a_lane_mask_is_not_read_as_a_number_in_a_wave_not_launched_whole() {
         MOV_S1_EXECZ,
         CSELECT_EXECZ,
         MOV_V1_VCC_LO,
+        // A mask shifted is one of two dwords.
+        ("v_lshrrev_b64 v[4:5], v0, exec", &[0xd7000004, 0x0000fd00]),
+        ("v_lshrrev_b64 v[4:5], v0, vcc", &[0xd7000004, 0x0000d500]),
         // A destination multiplied is read, and so is a third value.
         MULK_EXEC_LO,
         MULK_VCC_LO,

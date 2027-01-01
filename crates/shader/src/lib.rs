@@ -19,8 +19,8 @@
 //! the shader uses no host float, so no compiler folding, host denormal
 //! mode or host rounding decides a result, and the interpreter, which
 //! uses the host's floats, is an independent check of it. Where the
-//! interpreter's own result is not established (a result that rounds, a
-//! reciprocal or root: `anaconda_wave::float::Basis`; one with an output
+//! interpreter's own result is not established (a result that rounds or is
+//! a stand-in: `anaconda_wave::float::Basis`; one with an output
 //! modifier: `anaconda_wave::float::Output`; a half-float conversion or
 //! pack; a typed load of 16 bits a result), the shader gives the same
 //! result and says so ([`Lowered::approximations`]); reading its outcome
@@ -1253,7 +1253,8 @@ impl Lowered {
     /// The mnemonic of each instruction lowered whose result is not
     /// established: one that rounds, on the assumption that the console
     /// rounds to nearest even, a reciprocal, root, power of two, base-two
-    /// logarithm, sine or cosine, which runs as a stand-in for the console's
+    /// logarithm, sine or cosine, which runs as a stand-in for the console's,
+    /// a float made a byte of a dword, whose rounding and range are assumed
     /// (`anaconda_wave::float::Basis`), one with an output modifier
     /// (`anaconda_wave::float::Output`), a half-float conversion or pack
     /// (`anaconda_wave::vector::rests_on_half_mode`), a typed load of 16

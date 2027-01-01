@@ -304,8 +304,9 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   each hold a half-float interpolation mode (`FP16_INTERP_MODE`,
   `src/amd/registers/gfx103.json`), so it is a whole parameter's, and which
   16-bit instructions keep the other half of their register on gfx10
-  (`instr_is_16bit` in `src/amd/compiler/aco_ir.cpp`). No Mesa code or file
-  is copied into this repository.
+  (`instr_is_16bit` in `src/amd/compiler/aco_ir.cpp`), the three 16-bit
+  shifts of docs/shader-draw-form.md §12.4 step 101 among them. No Mesa code
+  or file is copied into this repository.
 - Use: for the constants of a mixed fused multiply-add
   (docs/shader-draw-form.md §12.4 step 95), read at the tag `mesa-24.2.0`
   on 2027-01-01: that a constant in a source read as a single float is that
@@ -632,6 +633,16 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   `V_PACK_B32_F16`, `V_FMAMK_F32`, `V_FMAAK_F32`, `V_FMA_LEGACY_F32` (a zero
   times anything is 0), `V_FMA_MIXLO_F16` and `V_FMA_MIXHI_F16`, with what
   `OP_SEL` and `OP_SEL_HI` select for the three mixed opcodes.
+- Use, for the opcodes of docs/shader-draw-form.md §12.4 step 101: the
+  entries of `V_CMP_CLASS_F32` and `V_CMPX_CLASS_F32` (the ten classes, in
+  the order of their bits), `V_CUBEID_F32`, `V_CUBESC_F32`, `V_CUBETC_F32`
+  and `V_CUBEMA_F32` (the axis taken of two equal ones, and each face's
+  signs), `V_CVT_PK_U8_F32`, `V_ALIGNBIT_B32`, `V_BFM_B32`, `S_BFM_B32`,
+  `S_ABS_I32`, `V_MUL_HI_I32`, `V_MUL_I32_I24`, `V_MUL_HI_I32_I24`, and the
+  16-bit and 64-bit shifts (how many bits of the count each reads). It does
+  not say whether the float mode makes a denormal a zero before its class is
+  read, nor how `V_CVT_PK_U8_F32` rounds or what a value outside 0 to 255
+  gives.
 - The sentence under LLVM llvm-mc above ("no AMD manual text or table was
   read or copied") is about `crates/rdna`'s tables and still holds for
   them.

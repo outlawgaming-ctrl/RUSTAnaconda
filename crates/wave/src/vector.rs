@@ -6,9 +6,10 @@
 //! for `v_cmpx`) have 0 for every lane it does not run, so an inactive half
 //! writes zeros.
 
-use crate::access::{vgpr, Register, DWORD_BITS};
+use crate::access::{vgpr, vgpr_pair, LanePair, Register, DWORD_BITS};
 use crate::export::half_to_single;
 use crate::float::{self, Third};
+use crate::lanes::one_destination;
 use crate::sdwa::SubDword;
 use crate::{base_name, lane_set, Half, Refusal, Wave64, HALF_LANES, HALVES};
 use anaconda_rdna::table::{Field, Mods};
@@ -60,6 +61,12 @@ pub enum Lanewise {
     /// D = the single float of the half float in S0's low word
     /// ([`widened`]).
     OfHalf,
+    /// D's low word = the low word of f(S0's low word, S1's low word); its
+    /// high word is kept.
+    Words(fn(u32, u32) -> u32),
+    /// A lane-mask bit: whether S0, a single float, is of a class S1 names
+    /// ([`float::of_class`]), or the refusal.
+    Class,
 }
 
 impl Lanewise {
@@ -73,7 +80,8 @@ impl Lanewise {
         Ok(match self {
             Lanewise::Float(op) => (Some((op.run)([a, b, c])?), None),
             Lanewise::FloatCompare(relations) => (None, Some(float::compare(relations, a, b)?)),
-            Lanewise::Value(f) => (Some(f(a, b)), None),
+            Lanewise::Class => (None, Some(float::of_class(a, b)?)),
+            Lanewise::Value(f) | Lanewise::Words(f) => (Some(f(a, b)), None),
             Lanewise::Three(f) => (Some(f(a, b, c)), None),
             Lanewise::Checked(f, refusal) => (Some(f(a, b).ok_or(refusal)?), None),
             Lanewise::Numbered(f) => (Some(f(lane as u32, a, b)), None),
@@ -99,7 +107,7 @@ impl Lanewise {
     pub fn third(self) -> Option<Third> {
         match self {
             Lanewise::Float(op) => Some(op.third),
-            Lanewise::FloatCompare(_) => Some(Third::None),
+            Lanewise::FloatCompare(_) | Lanewise::Class => Some(Third::None),
             Lanewise::Three(_) => Some(Third::Source),
             _ => None,
         }
@@ -131,6 +139,11 @@ fn product_high(a: u32, b: u32) -> u32 {
     ((u64::from(a) * u64::from(b)) >> DWORD_BITS) as u32
 }
 
+/// As [`product_high`], of two signed dwords (`v_mul_hi_i32`).
+pub(crate) fn signed_product_high(a: u32, b: u32) -> u32 {
+    ((i64::from(a as i32) * i64::from(b as i32)) >> DWORD_BITS) as u32
+}
+
 fn add_with_carry(a: u32, b: u32, carry: bool) -> (u32, bool) {
     let (sum, first) = a.overflowing_add(b);
     let (sum, second) = sum.overflowing_add(u32::from(carry));
@@ -144,7 +157,8 @@ fn subtract_with_borrow(a: u32, b: u32, borrow: bool) -> (u32, bool) {
 }
 
 /// The bits of a 24-bit multiply's sources that it reads (`v_mul_u32_u24`,
-/// `v_mad_u32_u24`, `v_mad_i32_i24`): 23:0.
+/// `v_mad_u32_u24`, `v_mad_i32_i24`, `v_mul_i32_i24`, `v_mul_hi_i32_i24`):
+/// 23:0.
 const MULTIPLY_24_BITS: u32 = 24;
 
 /// Source `a`'s low 24 bits, as an unsigned number.
@@ -181,6 +195,15 @@ fn field_signed(a: u32, b: u32, c: u32) -> u32 {
     let above = u32::BITS - width;
     (shifted << above >> above) as u32
 }
+
+/// `v_bfm_b32` and `s_bfm_b32`: as many ones as `a[4:0]` says, from bit
+/// `b[4:0]`.
+pub(crate) fn field_mask(a: u32, b: u32) -> u32 {
+    ((1 << (a & VECTOR_FIELD_BITS)) - 1) << (b & VECTOR_FIELD_BITS)
+}
+
+/// The bits of a 16-bit shift's count that it reads: 3:0.
+const WORD_SHIFT_BITS: u32 = u16::BITS - 1;
 
 /// A `v_perm_b32` selector byte that gives a zero byte.
 const PERM_ZERO: u32 = 0x0c;
@@ -237,8 +260,6 @@ const EXPONENT_REBIAS: u32 = 112;
 const HALF_SIGN: u32 = 1 << (u16::BITS - 1);
 /// A half NaN's quiet bit, the top of its fraction.
 const HALF_QUIET: u32 = 1 << (HALF_FRACTION_BITS - 1);
-/// A single NaN's quiet bit.
-const SINGLE_QUIET: u32 = 1 << (SINGLE_FRACTION_BITS - 1);
 /// A normal single float's hidden leading bit, above its fraction.
 const SINGLE_HIDDEN: u32 = 1 << SINGLE_FRACTION_BITS;
 
@@ -294,7 +315,7 @@ pub(crate) fn half_rounded(bits: u32, toward_zero: bool) -> u32 {
 pub(crate) fn widened(bits: u32) -> u32 {
     let single = half_to_single(bits as u16);
     if float::is_nan(single) {
-        single | SINGLE_QUIET
+        single | float::QUIET
     } else {
         single
     }
@@ -345,6 +366,7 @@ pub const LANEWISE: &[(&str, Lanewise)] = &[
     ("v_subrev_nc_u32", Lanewise::Value(|a, b| b.wrapping_sub(a))),
     ("v_mul_lo_u32", Lanewise::Value(u32::wrapping_mul)),
     ("v_mul_hi_u32", Lanewise::Value(product_high)),
+    ("v_mul_hi_i32", Lanewise::Value(signed_product_high)),
     ("v_and_b32", Lanewise::Value(|a, b| a & b)),
     ("v_or_b32", Lanewise::Value(|a, b| a | b)),
     ("v_xor_b32", Lanewise::Value(|a, b| a ^ b)),
@@ -392,12 +414,42 @@ pub const LANEWISE: &[(&str, Lanewise)] = &[
         Lanewise::Three(|a, b, c| low_24(a).wrapping_mul(low_24(b)).wrapping_add(c)),
     ),
     (
+        "v_mul_i32_i24",
+        Lanewise::Value(|a, b| low_24_signed(a).wrapping_mul(low_24_signed(b))),
+    ),
+    (
+        "v_mul_hi_i32_i24",
+        Lanewise::Value(|a, b| signed_product_high(low_24_signed(a), low_24_signed(b))),
+    ),
+    (
         "v_mad_i32_i24",
         Lanewise::Three(|a, b, c| {
             low_24_signed(a)
                 .wrapping_mul(low_24_signed(b))
                 .wrapping_add(c)
         }),
+    ),
+    // The low dword of S0 and S1, S0 the high one, shifted right.
+    (
+        "v_alignbit_b32",
+        Lanewise::Three(|a, b, c| {
+            let both = u64::from(a) << DWORD_BITS | u64::from(b);
+            (both >> (c & VECTOR_FIELD_BITS)) as u32
+        }),
+    ),
+    ("v_bfm_b32", Lanewise::Value(field_mask)),
+    // A count of bits 3:0, and the low words alone.
+    (
+        "v_lshlrev_b16",
+        Lanewise::Words(|a, b| b << (a & WORD_SHIFT_BITS)),
+    ),
+    (
+        "v_lshrrev_b16",
+        Lanewise::Words(|a, b| b >> (a & WORD_SHIFT_BITS)),
+    ),
+    (
+        "v_ashrrev_i16",
+        Lanewise::Words(|a, b| (b as i16 >> (a & WORD_SHIFT_BITS)) as u32),
     ),
     ("v_bfe_u32", Lanewise::Three(field_unsigned)),
     ("v_bfe_i32", Lanewise::Three(field_signed)),
@@ -502,6 +554,22 @@ pub const COMPARES: &[(&str, Compare)] = &[
     ("t_u32", |_, _| true),
 ];
 
+/// The test of a single float's class, by name after `v_cmp_`/`v_cmpx_`.
+const CLASS: &str = "class_f32";
+
+/// A shift of a 64-bit value: from the value and the count, of which it reads
+/// bits 5:0.
+pub type WideShift = fn(u64, u32) -> u64;
+
+/// The [`WideShift`]s, by name.
+pub const WIDE_SHIFTS: &[(&str, WideShift)] = &[
+    ("v_lshlrev_b64", u64::wrapping_shl),
+    ("v_lshrrev_b64", u64::wrapping_shr),
+    ("v_ashrrev_i64", |value, count| {
+        (value as i64).wrapping_shr(count) as u64
+    }),
+];
+
 /// A lane-wise opcode by name (see [`base_name`](crate::base_name)), and
 /// whether it writes EXEC (`v_cmpx`).
 pub fn lanewise(name: &str) -> Option<(Lanewise, bool)> {
@@ -515,6 +583,9 @@ pub fn lanewise(name: &str) -> Option<(Lanewise, bool)> {
         Some(condition) => (condition, true),
         None => (name.strip_prefix("v_cmp_")?, false),
     };
+    if condition == CLASS {
+        return Some((Lanewise::Class, writes_exec));
+    }
     if let Some(relations) = float::COMPARES.iter().position(|n| *n == condition) {
         return Some((Lanewise::FloatCompare(relations as u8), writes_exec));
     }
@@ -543,11 +614,42 @@ impl Wave64 {
             "v_writelane_b32" => self.write_lane(inst),
             "v_permlane16_b32" => self.permute_rows(inst, false),
             "v_permlanex16_b32" => self.permute_rows(inst, true),
-            _ => {
-                let (op, writes_exec) = lanewise(name).ok_or(Refusal::Opcode)?;
-                self.lanewise(inst, op, writes_exec)
+            _ => match WIDE_SHIFTS.iter().find(|(n, _)| *n == name) {
+                Some((_, shift)) => self.shift_wide(inst, *shift),
+                None => {
+                    let (op, writes_exec) = lanewise(name).ok_or(Refusal::Opcode)?;
+                    self.lanewise(inst, op, writes_exec)
+                }
+            },
+        }
+    }
+
+    /// A shift of a 64-bit value ([`WIDE_SHIFTS`]): each active lane's two
+    /// dwords, read before either is written.
+    fn shift_wide(&mut self, inst: &Instruction, shift: WideShift) -> Result<(), Refusal> {
+        plain(inst, 0)?;
+        let (dst, [count, value]) = one_destination(inst)?;
+        let dst = vgpr_pair(dst)?;
+        let value = LanePair::of(inst, value)?;
+        // Refuses a count it does not read before any lane is written.
+        self.lane_value(inst, count, Half::Low, 0)?;
+        for half in Half::BOTH {
+            let exec = half.bits(self.exec);
+            for lane in (0..HALF_LANES).filter(|l| lane_set(exec, *l)) {
+                let count = self.lane_value(inst, count, half, lane)?;
+                let value = match value {
+                    LanePair::Vgprs(regs) => {
+                        let [low, high] = regs.map(|reg| u64::from(self.vgpr_in(half, reg, lane)));
+                        low | high << DWORD_BITS
+                    }
+                    LanePair::Scalar(source) => self.value(source, true),
+                };
+                let result = shift(value, count);
+                self.set_vgpr_in(half, dst[0], lane, result as u32);
+                self.set_vgpr_in(half, dst[1], lane, (result >> DWORD_BITS) as u32);
             }
         }
+        Ok(())
     }
 
     /// A lane-wise instruction: each half computes its lanes, then the mask
@@ -572,7 +674,10 @@ impl Wave64 {
         // given it is refused too.
         let refuses_values = matches!(
             op,
-            Lanewise::Checked(..) | Lanewise::Float(_) | Lanewise::FloatCompare(_)
+            Lanewise::Checked(..)
+                | Lanewise::Float(_)
+                | Lanewise::FloatCompare(_)
+                | Lanewise::Class
         );
         if dpp && refuses_values {
             return Err(Refusal::Modifier("DPP on an opcode that refuses a value"));
@@ -775,9 +880,11 @@ pub fn split(inst: &Instruction) -> (&[Operand], &[Operand]) {
 fn modified_sources(op: Lanewise) -> Option<bool> {
     match op {
         Lanewise::Float(op) => Some(op.clamps),
-        Lanewise::FloatCompare(_) | Lanewise::Select | Lanewise::ToHalf | Lanewise::OfHalf => {
-            Some(false)
-        }
+        Lanewise::FloatCompare(_)
+        | Lanewise::Class
+        | Lanewise::Select
+        | Lanewise::ToHalf
+        | Lanewise::OfHalf => Some(false),
         _ => None,
     }
 }

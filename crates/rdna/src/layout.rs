@@ -276,6 +276,9 @@ pub mod sdwa {
     pub const SRC1_SPARE: Bits = Bits::bit(30);
     /// src1 is a scalar source code, not a VGPR.
     pub const SRC1_SCALAR: Bits = Bits::bit(31);
+    /// Every source modifier bit: neg and abs of src0 and src1.
+    pub const SOURCE_MODS: u32 =
+        SRC0_NEG.mask() | SRC0_ABS.mask() | SRC1_NEG.mask() | SRC1_ABS.mask();
 }
 
 /// The DPP16 extension dword.
