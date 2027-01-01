@@ -507,10 +507,11 @@ pub fn next_ready(
 }
 
 /// The most compiled code, in bytes, of a graphics state made on the
-/// calling thread: a third more than the largest made so far (196,648 in run
-/// 334), as entries have grown since. At the 17 ms a KiB the driver took at
-/// the most over compute states of 300 to 450 KiB, it bounds the one slow
-/// create that thread waits for at about 4.5 s.
+/// calling thread: a third more than the largest made so far, 196,648 in run
+/// 334, of which 64,560 were a setup geometry entry from before §12.4 step
+/// 100 made those smaller. At the 17 ms a KiB the driver took at the most
+/// over compute states of 300 to 450 KiB, it bounds the one slow create that
+/// thread waits for at about 4.5 s.
 pub const STATE_AT_ONCE_BYTES: usize = 256 * 1024;
 
 /// Whether a graphics state is made on the calling thread, by the draw that

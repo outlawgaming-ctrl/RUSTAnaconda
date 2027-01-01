@@ -3057,10 +3057,10 @@ mod tests {
     /// are compiled is a compile worker's job, taken before the compute
     /// entries. One waited for, as at creation, is made in line all the
     /// same, and a later ask finds that one. With no slow create, a plain
-    /// state is a worker's when its entries' code, added up, is past the
-    /// bound. The time of a create in line is counted, as the slow ones are
-    /// told by it: the driver's alone, not that of reading the texts for a
-    /// refusal. On WARP.
+    /// state is a worker's when the code of its entries, the setup geometry
+    /// one too, is past the bound added up. The time of a create in line is
+    /// counted, as the slow ones are told by it: the driver's alone, not
+    /// that of reading the texts for a refusal. On WARP.
     #[test]
     fn a_plain_state_is_a_workers_after_a_slow_create_or_past_the_bound() {
         const VERTEX: &str = "float4 main(uint n : SV_VertexID) : SV_Position { return n; }";
@@ -3069,11 +3069,12 @@ mod tests {
         let text = |hlsl| Some(Arc::new(ShaderText::new(hlsl)));
         let texts: Texts = [
             text(VERTEX),
-            None,
+            text("a setup geometry entry, in one key alone"),
             text("float4 main() : SV_Target { return 1; }"),
             None,
         ];
-        let [vertex, _, pixel, _] = texts.each_ref().map(|text| text.as_ref().map(|t| t.id()));
+        let [vertex, geometry, pixel, _] =
+            texts.each_ref().map(|text| text.as_ref().map(|t| t.id()));
         let key = |topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE| -> PipelineKey {
             let targets = vec![DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32];
             let sizes = [0, topology.0 as u32, 1];
@@ -3088,7 +3089,7 @@ mod tests {
                 false,
             )
         };
-        let [triangles, points, lines] = [
+        let [triangles, points, mut lines] = [
             D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT,
             D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE,
@@ -3109,11 +3110,20 @@ mod tests {
         assert!(draws.states.is_empty());
         assert_eq!(finish(&mut draws, &points, false), Ok(Some(1)), "found");
         draws.calling_creates.slow = 0;
-        // No code the driver takes: only its size is looked at here.
-        let at_bound = vec![0; STATE_AT_ONCE_BYTES].into();
-        let vertex_entry = (vertex.unwrap(), VERTEX_PROFILE);
-        draws.code.insert(vertex_entry, at_bound);
+        lines.1 = geometry;
+        // No code the driver takes: only its size is looked at here, past
+        // the bound with all three entries and not with any two.
+        let a_third: Blob = Ok(vec![0; STATE_AT_ONCE_BYTES / 3 + 1].into());
+        for (id, profile) in [
+            (vertex, VERTEX_PROFILE),
+            (geometry, GEOMETRY_PROFILE),
+            (pixel, PIXEL_PROFILE),
+        ] {
+            let compiled = (Compile::Done(a_third.clone()), false);
+            draws.compiled.insert((id.unwrap(), profile), compiled);
+        }
         assert_eq!(finish(&mut draws, &lines, false), Ok(None), "past it");
+        assert!(draws.states.contains_key(&lines), "no entry waited for");
         // Refused for its nine targets. Its vertex text, dropped since it
         // was compiled, takes longer to make again than a slow create.
         let rebuild = || {
