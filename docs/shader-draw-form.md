@@ -8433,8 +8433,9 @@ compute, and drawn from what the waves exported.
 
     **Left out:** 3D and array images (but see step 102), multisampled ones,
     several levels (but see step 89), `image_load_mip`, the `_l` and `_b`
-    forms (built for samples in step 98), the `_c` and `_o` forms, 16-bit
-    addresses and data, and point filters in the lowering (built in step 87).
+    forms (built for samples in step 98), the `_c` forms (but see step 107),
+    the `_o` ones, 16-bit addresses and data, and point filters in the
+    lowering (built in step 87).
 
     Proof: unit tested in the interpreter (each access inside and past each
     edge, selects, dmask, NSA addresses, data ending at v255, the steps a
@@ -10034,12 +10035,14 @@ compute, and drawn from what the waves exported.
      compile.
 
      - It has a pixel entry and the root signature of eight regions: every
-       mesh pipeline but the depth-only ones, and the plain ones step 93
-       widened. Many of these may take under a second each, so the third test
-       would never see them, and all of them take minutes.
+       mesh pipeline with a pixel entry, also one that only exports to `null`
+       (step 106), and the plain ones steps 93 and 104 widened. Many of these
+       may take under a second each, so the third test would never see them,
+       and all of them take minutes.
      - Its entries' code is over 256 KiB, a third more than the largest made in
-       run 334. It would take many seconds alone. At the rates above, 256 KiB is
-       about 4.5 s.
+       run 334, 196,648 bytes. Of those, 64,560 were a setup geometry entry from
+       before step 100 made such entries smaller. A state over the bound would
+       take many seconds alone: at the rates above, 256 KiB is about 4.5 s.
      - A create on the calling thread was slow before in the run, over 1 s by
        step 53's counter. The driver's cache is then cold, and the next ones
        are due in the same few frames.
@@ -10079,9 +10082,9 @@ compute, and drawn from what the waves exported.
        come over minutes, as their states finish. A create the run's end cuts
        off is begun again in the next run.
      - Until the first slow create the calling thread still makes the small
-       plain and the depth-only states when the cache is cold, each under 1 s.
-       It also makes again a state let go past `ANACONDA_PIPELINES_KEPT`
-       (step 67.13), whatever its size.
+       states of two regions and those with no pixel entry when the cache is
+       cold, each under 1 s. It also makes again a state let go past
+       `ANACONDA_PIPELINES_KEPT` (step 67.13), whatever its size.
      - In its tier a state waits behind the plain draws' entries queued before
        it, and while states are queued no compute entry but the wide ones is
        taken, so what those programs write stays stale for longer. A run whose
@@ -10133,12 +10136,12 @@ compute, and drawn from what the waves exported.
        draw: every state made aside; every pixel taken for a wide one.
      - In the D3D12 crate, a small plain state left to a worker after a slow
        create and raised to `Tier::DrawRefused`, one waited for made in line
-       all the same, one over 256 KiB by the sum of its entries, and the
-       driver's time of a create in line counted, without the time a refusal
-       takes to read its texts: the slow create not passed on; the raise, or
-       the look at `wait`, taken out; the vertex code counted alone; no time
-       given to `calling-thread creates`, or to `draw driver`; the reading of
-       the texts timed too.
+       all the same, one over 256 KiB only by the sum of its three entries,
+       and the driver's time of a create in line counted, without the time a
+       refusal takes to read its texts: the slow create not passed on; the
+       raise, or the look at `wait`, taken out; the code of any one entry left
+       out of the sum; no time given to `calling-thread creates`, or to
+       `draw driver`; the reading of the texts timed too.
 
      The other tests of the draws and the resolver pass there as well, but for
      the four of a pixel that needs its quad, which that adapter does not run
