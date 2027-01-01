@@ -66,8 +66,17 @@ pub struct DecodeError {
 
 impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "dword {} (0x{:08x}): ", self.offset, self.word)?;
-        match self.kind {
+        write!(
+            f,
+            "dword {} (0x{:08x}): {}",
+            self.offset, self.word, self.kind
+        )
+    }
+}
+
+impl fmt::Display for ErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
             ErrorKind::OutOfRange => f.write_str("offset is past the end of the program"),
             ErrorKind::Truncated { needed, available } => write!(
                 f,

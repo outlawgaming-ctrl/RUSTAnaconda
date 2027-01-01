@@ -65,8 +65,8 @@ pub struct Survey {
     /// in dword order: what lowering alone shows of the program.
     pub first_stops: Vec<String>,
     /// The instructions that stop every wave reaching them (refused, or
-    /// not lowered), by mnemonic; and the faults that end a path, by
-    /// [`Lowered::stops_by_name`](crate::Lowered::stops_by_name)'s names,
+    /// not lowered) and the faults that end a path, by
+    /// [`Lowered::stops_by_name`](crate::Lowered::stops_by_name)'s names, a fault
     /// after `behind a stop ` when no wave can reach the fault.
     pub stops: Tally,
     /// Each `s_setreg_imm32_b32`, by `(id, offset, size, literal)`.
@@ -114,7 +114,7 @@ pub fn survey_inputs(program: &[u32], wave: Wave, record: Option<&InputRecord>) 
             count(&mut found.stops, name, assumed);
         }
         if let Some(stop) = always {
-            count(&mut found.stops, stop_name(stop).to_string(), assumed);
+            count(&mut found.stops, stop_name(stop), assumed);
         }
         if let Some(stop) = always.filter(|_| reached.behind == Behind::Nothing) {
             found.first_stops.push(stop.to_string());

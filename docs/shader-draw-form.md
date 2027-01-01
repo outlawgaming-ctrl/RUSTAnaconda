@@ -1763,16 +1763,17 @@ The line, with each part after the first left out when it holds nothing:
   with their operands; that line's faults and the stops that depend on a
   wave's values are not among them. At most 8 are named; then
   `and <n> more`.
-- **stops:** every instruction that stops every wave, by mnemonic, and the
-  faults that end a path under the names of the shader's own line
-  (`(undecoded word)`, `(ran past the program end)`, `(branch outside the
-  program)`). A fault that only a path past a stop reaches has
-  `behind a stop ` before its name, as in
-  `behind a stop (ran past the program end)`: no wave gets there, and the
-  survey may have made it by walking into data or off the code, so it is
-  not counted with the program's own faults. Stops that depend on a
-  wave's values are not here: the survey goes on past those as lowering
-  does.
+- **stops:** every instruction that stops every wave, by mnemonic, with the
+  modifier or operand where that is what is refused of it (`v_fma_f32
+  (modifier not applied: omod)`), and the faults that end a path under the
+  names of the shader's own line (`(undecoded word: VOP2 opcode 0x1f is not
+  valid on gfx1030)`, `(ran past the program end)`, `(branch outside the
+  program)`). A fault that only a path past a stop reaches has `behind a
+  stop ` before its name, as in `behind a stop (ran past the program end)`:
+  no wave gets there, and the survey may have made it by walking into data
+  or off the code, so it is not counted with the program's own faults.
+  Stops that depend on a wave's values are not here: the survey goes on
+  past those as lowering does.
 - **setreg:** each `s_setreg_imm32_b32` as `(id, offset, size, literal)`:
   the hardware register's number, the first bit and the number of bits
   written, and the literal in hex.
@@ -9127,6 +9128,32 @@ compute, and drawn from what the waves exported.
     refused), and the next stop of the programs that held them. The `stops
     at:` lines still name both, for a NaN or a denormal read, as they name
     every float opcode.
+
+94. Built, what a program stops at is named whole. Of run 334's scene, the
+    word that does not decode is what is left most often: 31 of the 370
+    descriptions refused there have one, 23 of them with no other stop seen,
+    and so have 128 of the 1,094 pipelines not linked, 118 of them alone.
+    An output modifier is the only stop of 47 more. The log could name
+    neither: its `stops at:` lines said `(undecoded word)` and `v_fma_f32`,
+    and only a survey run (`ANACONDA_SHADER_SURVEY`), which lowers each
+    shader twice, says more.
+
+    The name now holds what of the word does not decode, as the decoder says
+    it (the encoding and the opcode, the field and its code, the modifier),
+    or its six high bits where no encoding has them; and the modifier or the
+    operand where that is what is refused of an instruction. A stop that
+    hangs on a wave's values keeps the bare mnemonic. Nothing else changes:
+    what is lowered and what stops is as before, and no switch or hatch is
+    needed.
+
+    **Proof:** unit tests without the game: an opcode and high bits no
+    encoding has, an output modifier, an aperture as a source, and the
+    survey's forms; each name seen missing with its rule taken out. Not run
+    in the game.
+
+    **To read from the next run:** the words after `(undecoded word:` and
+    after `(modifier not applied:` on the draw, mesh and compute entry lines,
+    with their counts. They decide which opcode or form is built next.
 
 96. Built, three more formats of a vertex input. A vertex program's fetch is
     written by the host (§4) and read four formats; another one refused the

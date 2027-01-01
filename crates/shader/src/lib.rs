@@ -118,7 +118,7 @@ use anaconda_wave::memory::{
     TYPED_FIELDS, TYPE_BITS,
 };
 use anaconda_wave::scalar::{FIELD_OFFSET, FIELD_WIDTH_BITS, FIELD_WIDTH_SHIFT, NOT_FOUND};
-use anaconda_wave::{Error, HALF_LANES, LANES, QUAD_LANES};
+use anaconda_wave::{Error, Refusal, HALF_LANES, LANES, QUAD_LANES};
 use emit::{later_places, region_buffer, region_place, Emitter, INDEXED_REFUSALS, NO_LANE, PLACES};
 use input::{InputRecord, InputRefusal};
 use state::{
@@ -246,10 +246,8 @@ fn array_entries(text: &str) -> usize {
 /// and no 64-bit integers, so every Direct3D 12 driver runs it.
 pub const PROFILE: &str = "cs_5_0";
 
-/// What [`Lowered::stops_by_name`] calls a word that does not decode.
-pub const UNDECODED: &str = "(undecoded word)";
-/// What it calls a program that runs past its last dword: no `s_endpgm`
-/// on the way, or an instruction the end cuts.
+/// What [`Lowered::stops_by_name`] calls a program that runs past its last
+/// dword: no `s_endpgm` on the way, or an instruction the end cuts.
 pub const PAST_END: &str = "(ran past the program end)";
 /// What it calls a branch outside the program.
 pub const BRANCH_OUTSIDE: &str = "(branch outside the program)";
@@ -1026,7 +1024,7 @@ st(STEPS, steps);
 
 /// `stops` counted by [`stop_name`], as [`Lowered::stops_by_name`] gives
 /// them.
-pub(crate) fn stops_by_name(stops: &[Stop]) -> BTreeMap<&str, usize> {
+pub(crate) fn stops_by_name(stops: &[Stop]) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
     for stop in stops {
         *counts.entry(stop_name(stop)).or_default() += 1;
@@ -1035,23 +1033,37 @@ pub(crate) fn stops_by_name(stops: &[Stop]) -> BTreeMap<&str, usize> {
 }
 
 /// What stops the wave at `stop`: the mnemonic of an instruction that is
-/// refused or not lowered, or the kind of fault in the program.
-pub(crate) fn stop_name(stop: &Stop) -> &str {
-    match stop {
+/// refused or not lowered, with the modifier or operand if that is what is
+/// refused of it, or the kind of fault in the program, with what a word
+/// that does not decode holds.
+pub(crate) fn stop_name(stop: &Stop) -> String {
+    let mnemonic = |instruction: &str| {
+        let name = instruction.split_whitespace().next();
+        name.unwrap_or_default().to_string()
+    };
+    let fault = match stop {
+        Stop::Program(Error::Refused {
+            instruction,
+            refusal: refusal @ (Refusal::Modifier(_) | Refusal::Operand),
+            ..
+        }) => return format!("{} ({refusal})", mnemonic(instruction)),
         Stop::Program(Error::Refused { instruction, .. })
-        | Stop::NotLowered { instruction, .. } => {
-            instruction.split_whitespace().next().unwrap_or_default()
-        }
+        | Stop::NotLowered { instruction, .. } => return mnemonic(instruction),
         Stop::Program(Error::Decode(e)) => match e.kind {
             ErrorKind::OutOfRange | ErrorKind::Truncated { .. } => PAST_END,
-            _ => UNDECODED,
+            // The bits every encoding but the scalar ones is told by.
+            ErrorKind::UnknownEncoding => {
+                return format!("(undecoded word: high bits {:#x})", e.word >> 26)
+            }
+            kind => return format!("(undecoded word: {kind})"),
         },
         Stop::Program(Error::BranchOutside { .. }) => BRANCH_OUTSIDE,
         // The shader gives these for a run, never for a program.
         Stop::Program(Error::StepLimit { .. }) | Stop::NotRun | Stop::BadStatus(_) => NO_REASON,
         // A lowering is of one code run, with no callee.
         Stop::Program(Error::Code(_) | Error::InRun { .. }) => NO_REASON,
-    }
+    };
+    fault.to_string()
 }
 
 /// `text` with each line indented by the braces around it.
@@ -1238,11 +1250,12 @@ impl Lowered {
     }
 
     /// [`stops`](Lowered::stops) counted by what stops the wave: the
-    /// mnemonic of an instruction that is refused or not lowered, or the
-    /// kind of fault in the program. This is the list of what the
+    /// mnemonic of an instruction that is refused or not lowered, with the
+    /// modifier or operand if that is what is refused of it, or the kind of
+    /// fault in the program, with what a word that does not decode holds. This is the list of what the
     /// translator still owes the program, and of the instructions it
     /// lowers that stop for some values a wave can hold.
-    pub fn stops_by_name(&self) -> BTreeMap<&str, usize> {
+    pub fn stops_by_name(&self) -> BTreeMap<String, usize> {
         stops_by_name(&self.reasons)
     }
 
@@ -1794,7 +1807,7 @@ pub(crate) mod tests {
         const HALF_SINE: u32 = 0x7e00_c101;
         /// No encoding has these high bits.
         const NO_ENCODING: u32 = 0xec44_60cd;
-        // Branches lead to each fault: two float exponentials, a word that does
+        // Branches lead to each fault: two half-float sines, a word that does
         // not decode and a branch outside.
         let program = [
             0xbf85_0002, // s_cbranch_scc1 2
@@ -1806,20 +1819,35 @@ pub(crate) mod tests {
             NO_ENCODING,
             BRANCH_5,
         ];
-        let lowered = lower(&program, STEP_LIMIT);
-        let counts: Vec<_> = lowered.stops_by_name().into_iter().collect();
-        assert_eq!(
-            counts,
-            [(BRANCH_OUTSIDE, 1), (UNDECODED, 1), ("v_sin_f16_e32", 2)]
+        let counted = |program: &[u32], want: &[(&str, usize)]| {
+            let lowered = lower(program, STEP_LIMIT);
+            let counts = lowered.stops_by_name();
+            let counts: Vec<_> = counts.iter().map(|(name, n)| (&name[..], *n)).collect();
+            assert_eq!(counts, want, "{program:#x?}");
+        };
+        let no_encoding = "(undecoded word: high bits 0x3b)";
+        counted(
+            &program,
+            &[(BRANCH_OUTSIDE, 1), (no_encoding, 1), ("v_sin_f16_e32", 2)],
         );
+        // An opcode its encoding does not have, and a select that names no
+        // part of a register: what does not decode of a word is named.
+        const NO_OPCODE: u32 = 0x3e00_0000;
+        let no_opcode = "(undecoded word: VOP2 opcode 0x1f is not valid on gfx1030)";
+        counted(&[NO_OPCODE, ENDPGM], &[(no_opcode, 1)]);
+        // So is the modifier or the operand refused of an instruction that
+        // runs without it: `v_fma_f32 v0, v1, v2, v3 div:2` and
+        // `v_mov_b32_e32 v0, src_shared_base`.
+        let omod = "v_fma_f32 (modifier not applied: omod)";
+        counted(&[0xd54b_0000, 0x1c0e_0501, ENDPGM], &[(omod, 1)]);
+        let base = "v_mov_b32_e32 (operand not modelled)";
+        counted(&[0x7e00_02eb, ENDPGM], &[(base, 1)]);
         // No `s_endpgm`, and a literal the end cuts (`s_mov_b32 s0, lit`).
         const MOV_LITERAL: u32 = 0xbe80_03ff;
         for program in [&[0xbf80_0000][..], &[MOV_LITERAL]] {
-            let lowered = lower(program, STEP_LIMIT);
-            let counts: Vec<_> = lowered.stops_by_name().into_iter().collect();
-            assert_eq!(counts, [(PAST_END, 1)], "{program:#x?}");
+            counted(program, &[(PAST_END, 1)]);
         }
-        assert!(lower(&[ENDPGM], STEP_LIMIT).stops_by_name().is_empty());
+        counted(&[ENDPGM], &[]);
     }
 
     #[test]

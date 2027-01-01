@@ -42,6 +42,8 @@ const EXPORT_PARAMETER: [u32; 2] = [0xf800_020f, 0x0302_0100];
 const HALF_SINE: u32 = 0x7e00_c101;
 /// No encoding has these high bits.
 const NO_ENCODING: u32 = 0xec44_60cd;
+/// What the log calls it.
+const UNDECODED: &str = "(undecoded word: high bits 0x3b)";
 /// `s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 8), 0x1c3`: single floats
 /// rounded toward zero, which the interpreter refuses.
 const SET_MODE: [u32; 2] = [0xba80_3801, 0x0000_01c3];
@@ -102,7 +104,7 @@ fn a_word_that_does_not_decode_ends_the_path() {
     assert_eq!(
         found.stops,
         tally([
-            one(&format!("{BEHIND_A_STOP}{}", crate::UNDECODED), 0),
+            one(&format!("{BEHIND_A_STOP}{UNDECODED}"), 0),
             one("v_sin_f16_e32", 0)
         ])
     );
@@ -219,11 +221,12 @@ fn register_writes_images_exports_and_loads_are_counted_by_their_forms() {
     assert_eq!(
         stops,
         [
-            ("exp", 1),
+            ("exp (operand not modelled)", 1),
             // No `image_sample` or `s_load_dwordx8`: the plain forms are
             // lowered, and stop a wave by its values or the lowering's
             // own refusals only (docs/shader-draw-form.md §11.10).
-            ("s_load_dwordx4", 2),
+            ("s_load_dwordx4 (modifier not applied: dlc)", 1),
+            ("s_load_dwordx4 (modifier not applied: glc)", 1),
             ("s_setreg_imm32_b32", 2),
             ("s_swappc_b64", 1),
         ]
@@ -292,7 +295,7 @@ fn a_long_line_is_cut_and_the_rest_counted() {
 fn a_fault_only_a_path_past_a_stop_reaches_is_counted_apart() {
     // A wave reaches these: they are the program's own faults.
     for (program, fault) in [
-        (&[NO_ENCODING][..], crate::UNDECODED),
+        (&[NO_ENCODING][..], UNDECODED),
         (&[NOP], crate::PAST_END),
         (&[AHEAD_FIVE], crate::BRANCH_OUTSIDE),
     ] {

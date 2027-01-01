@@ -1926,7 +1926,8 @@ pub(crate) fn vertex_lowering(
     }
 }
 
-/// `stops` by mnemonic and count, or that the program runs whole.
+/// `stops` by name ([`crate::stop_name`]) and count, or that the program runs
+/// whole.
 fn stops_said(stops: &[Stop]) -> String {
     let counts = crate::stops_by_name(stops);
     if counts.is_empty() {
