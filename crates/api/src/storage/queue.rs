@@ -36,6 +36,7 @@
 // shows the title waiting on them.
 
 use super::{unserved, Object, Vtable, E_NOINTERFACE, E_NOTIMPL, E_POINTER, IID_IUNKNOWN, S_OK};
+use crate::title_time::{timed, Work};
 use anaconda_bcpack::format::Mode;
 use anaconda_measure::Hatch;
 use anaconda_native::with_run;
@@ -285,22 +286,24 @@ impl Queue {
     /// Serves `request` now, remembering a failure.
     fn run(&self, request: &Request) {
         let size = request.destination_size as usize;
-        let served = if request.destination == 0 {
-            Err(E_INVALIDARG)
-        } else if request.options & PAGED != 0 {
-            let mut data = vec![0; size];
-            serve(request, &mut data, read_file).and_then(|()| {
-                let entries = request.destination as *const u64;
-                crate::physical::write_pages(entries, request.page_offset.into(), &data)
-                    .then_some(())
-                    .ok_or(E_INVALIDARG)
-            })
-        } else {
+        let served = timed(Work::StorageRequest, || {
+            if request.destination == 0 {
+                return Err(E_INVALIDARG);
+            }
+            if request.options & PAGED != 0 {
+                let mut data = vec![0; size];
+                return serve(request, &mut data, read_file).and_then(|()| {
+                    let entries = request.destination as *const u64;
+                    crate::physical::write_pages(entries, request.page_offset.into(), &data)
+                        .then_some(())
+                        .ok_or(E_INVALIDARG)
+                });
+            }
             // SAFETY: the title's destination, `destination_size` bytes.
             let destination =
                 unsafe { std::slice::from_raw_parts_mut(request.destination as *mut u8, size) };
             serve(request, destination, read_file)
-        };
+        });
         if let Err(e) = served {
             eprintln!("[api] storage request failed with {e:#x}: {request:x?}");
             self.fail(e);
@@ -453,6 +456,7 @@ pub(super) extern "win64" fn create_status_array(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::title_time::timed_here;
 
     fn slot(object: *const c_void, n: usize) -> *const () {
         // SAFETY: an object made here.
@@ -636,10 +640,12 @@ mod tests {
             offset: 0,
             source_size: 8,
         };
+        timed_here();
         enqueue(queue, &request_bytes(&good));
         mark(queue, status, 0);
         submit(queue);
         assert_eq!(destination, source);
+        assert_eq!(timed_here(), [Work::StorageRequest]);
         assert_eq!((done(status, 0), result(status, 0)), (1, S_OK));
 
         // Unknown options fail; the next status entry sees it.
