@@ -196,8 +196,9 @@ pub enum Unresolved {
     /// No host pipeline for the description number.
     Pipeline,
     /// The host pipeline of the description number could not be made
-    /// (logged once): an entry the host compiler refuses, a pipeline
-    /// D3D12 refuses, or a number with no description.
+    /// (logged once): an entry that cannot be lowered or that the host
+    /// compiler refuses, a pipeline D3D12 refuses, or a number with no
+    /// description.
     PipelineNotMade,
     /// The host pipeline's entries are still compiling on workers; a draw
     /// after they are done is made.

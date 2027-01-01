@@ -22,7 +22,10 @@ pub(crate) enum Work {
     /// Reading a shader seen for the first time for its log lines, and
     /// lowering it too in a run that surveys its shaders.
     ShaderReport,
-    /// Making a pipeline's vertex or mesh and pixel entries.
+    /// Making a pipeline's vertex or mesh and pixel entries: at the first
+    /// draw that asks for them, inside the title's execute call, or in the
+    /// create call of a run that surveys its shaders or makes draw
+    /// pipelines (docs/shader-draw-form.md §12.4 step 74).
     DrawEntries,
     /// Making a compute program's entry.
     ComputeEntry,

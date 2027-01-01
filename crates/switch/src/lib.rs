@@ -230,7 +230,7 @@ pub const REGISTRY: &[Switch] = &[
         name: "ANACONDA_SHADER_SURVEY",
         kind: Kind::Debug,
         default: Default::Flag(false),
-        doc: "1: each shader's line at pipeline creation also says how much of it is lowered and what stops a wave (docs/shader-draw-form.md §12.4 step 72), and the first time its code is seen one more line says what it holds behind those stops, in counts (§10). Two more passes over each distinct shader inside the title's create calls; slows the loading.",
+        doc: "1: each shader's line at pipeline creation also says how much of it is lowered and what stops a wave (docs/shader-draw-form.md §12.4 step 72), and the first time its code is seen one more line says what it holds behind those stops, in counts (§10). Each pipeline's draw entries are then lowered as it is made, not at its first draw, so that what stops them is logged for every pipeline (step 74). All of it runs inside the title's create calls; slows the loading.",
     },
     Switch {
         name: "ANACONDA_DRAW_REPLAY",

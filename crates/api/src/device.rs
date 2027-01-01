@@ -1572,8 +1572,8 @@ extern "win64" fn get_timestamp_frequency(_this: *const Object, out: *mut u64) -
 
 /// A pipeline: the object, then the number of its description in the
 /// shader module (docs/shader-draw-form.md §9.5) and whether the host
-/// carries its state, as a bind records them; none for a pipeline with no
-/// draw entries.
+/// carries its state, as a bind records them; none for a pipeline whose
+/// stream gives no draw entries.
 #[repr(C)]
 struct Pipeline {
     object: Object,
@@ -1625,8 +1625,8 @@ extern "win64" fn create_pipeline_state(
 /// typed pipeline that names its methods and keeps the number of its
 /// description.
 // shortcut: as `create_pipeline_state`; the stream is parsed only to report
-// its shaders and whether their draw entries are made, build the host
-// pipeline from that parse next (docs/shader-draw-form.md §8 step 6).
+// its shaders and describe it for its draws, build the host pipeline from
+// that parse next (docs/shader-draw-form.md §8 step 6).
 extern "win64" fn create_pipeline_state_stream(
     _this: *const Object,
     desc: *const [u64; 2],

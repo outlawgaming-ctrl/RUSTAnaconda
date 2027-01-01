@@ -1,13 +1,15 @@
 //! What the shader translator makes of each shader the title gives
 //! pipeline creation (design.md §5 step 5): a line per shader for the run
 //! log, which with `ANACONDA_SHADER_SURVEY` says which instructions the
-//! translator still owes it, and a line per graphics pipeline on whether its
-//! draw entries are made (docs/shader-draw-form.md §8 step 6) and, where
-//! the run's GPU makes draw pipelines (`ANACONDA_DRAW_PIPELINES`), whether
-//! it made one from them. Each graphics pipeline whose draw entries are
-//! made is given the number of its description (docs/shader-draw-form.md
-//! §9.5), shared by every pipeline described the same, and whether the host
-//! carries its blend, rasteriser and depth-stencil state (§9.9 step 9).
+//! translator still owes it. Each graphics pipeline is given the number of
+//! its description (docs/shader-draw-form.md §9.5), shared by every pipeline
+//! described the same, and whether the host carries its blend, rasteriser
+//! and depth-stencil state (§9.9 step 9), unless its shaders have no
+//! readable code or draw to targets no entry is made for. Its draw entries
+//! (§8 step 6) are lowered from a copy of its code when the first draw asks
+//! for them, which gives the description's draw line (§12.4 step 74); a run
+//! that surveys its shaders, or whose GPU makes draw pipelines
+//! (`ANACONDA_DRAW_PIPELINES`), makes them in the create call.
 //! The first time a shader's code is seen it also gets a line of what its
 //! container says besides the code, as hex dwords (shader-resources.md
 //! PR 3, Q7); with `ANACONDA_SHADER_SURVEY`, a survey line before it too:
@@ -17,8 +19,8 @@
 //! §9.9, vertex fetch 1); nothing is keyed on it. A fetching vertex
 //! shader's line adds its inputs joined to that layout, or the refusal
 //! (`anaconda_shader::input::plan`, vertex fetch 2b). The entries of a
-//! code pair are made with the first layout seen with it, and lowered with
-//! that plan's fetch, which goes to the GPU side with their descriptions
+//! code pair are lowered with the first layout created with it, by that
+//! plan's fetch, which goes to the GPU side with their descriptions
 //! (vertex fetch 4, 7a). A pipeline whose own plan is another keeps its
 //! description number and says both layouts
 //! (`recorded::Pipeline::plan_changed`), so its draws are dropped
@@ -51,7 +53,7 @@ use anaconda_pipeline::{
 };
 use anaconda_shader::container::{
     compute_entry, compute_launch_line, compute_line, compute_rows_line, compute_writes, draw_line,
-    mesh_entry, pixel_entry, report, vertex_entry, ComputeEntry, ComputeNotMade, DrawEntry,
+    mesh_entry, pixel_entry, read, report, vertex_entry, ComputeEntry, ComputeNotMade, DrawEntry,
     InputLayout, StepLimits, VertexInputs,
 };
 use anaconda_shader::input::{
@@ -620,16 +622,17 @@ fn of_read(
 }
 
 /// A line per shader of the pipeline stream of `size` bytes at `address`,
-/// or the one line that says why the stream gives no pipeline; when its
-/// draw entries are made, the number of its description and whether the
-/// host carries its state; and, for a mesh pipeline with no description,
-/// why ([`MeshGap`], §12.4 step 25). A mesh pipeline is one whose stream
-/// holds the console's primitive shader record (§12), whose entries are
-/// its mesh entry (`anaconda_shader::container::mesh_entry`) in place of a
-/// vertex entry, and the pixel entry linked to it; a described one says so
-/// in its description ([`recorded::Pipeline::mesh`]). A pipeline with no
-/// pixel shader that names a depth format is described from its vertex or
-/// mesh entry alone, drawing depth and stencil only (§12.4 step 27).
+/// or the one line that says why the stream gives no pipeline, and lines on
+/// what keeps its draws from being made as it asks ([`of_draw`]); the number
+/// of its description and whether the host carries its state; and, for a
+/// mesh pipeline with no description, why ([`MeshGap`], §12.4 step 25). A
+/// mesh pipeline is one whose stream holds the console's primitive shader
+/// record (§12), whose entries are its mesh entry
+/// (`anaconda_shader::container::mesh_entry`) in place of a vertex entry,
+/// and the pixel entry linked to it; a described one says so in its
+/// description ([`recorded::Pipeline::mesh`]). A pipeline with no pixel
+/// shader that names a depth format is described from its vertex or mesh
+/// entry alone, drawing depth and stencil only (§12.4 step 27).
 pub(crate) fn of_stream(
     address: u64,
     size: u64,
@@ -701,19 +704,16 @@ pub(crate) fn of_stream(
     match vertex {
         // With no pixel shader only a depth target is drawn to.
         Some(vertex) if pixel.is_some() || state.depth != 0 => {
-            let (line, described) = of_draw(vertex, pixel, layout.as_ref(), &state, mesh);
+            let (said, described) = of_draw(vertex, pixel, layout.as_ref(), &state, mesh);
+            lines.extend(said);
             // Of a carried state only: a refused one draws nothing.
             let ignored = rectangle_cull_ignored(&pipeline).filter(|_| state.carried.is_ok());
-            let line = match &ignored {
-                Some(asked) => format!("{line}; {}", cull_ignored_said(asked)),
-                None => line,
-            };
-            lines.push(if mesh {
-                format!("{MESH_PREFIX}{line}")
-            } else {
-                line
-            });
-            lines.extend(lowerings_said());
+            if let Some((asked, (description, _))) = ignored.as_ref().zip(described) {
+                lines.push(format!(
+                    "description {description}: {}",
+                    cull_ignored_said(asked)
+                ));
+            }
             bound = described.map(|(description, plan_changed)| recorded::Pipeline {
                 description,
                 state_carried: state.carried.is_ok(),
@@ -769,8 +769,9 @@ struct State {
 /// A graphics pipeline's vertex and pixel entries (no pixel entry for a
 /// pipeline with no pixel shader), and how a draw of them fills their
 /// launch SGPRs (`anaconda_pipeline::launch::combined`), or why it cannot:
-/// worked out once for every description that shares them. Each entry is
-/// shared with every pair of the same half ([`VERTICES`], [`PIXELS`]).
+/// worked out once for every description that shares them ([`Pair`]). Each
+/// entry is shared with every pair of the same half ([`VERTICES`],
+/// [`PIXELS`]).
 type Entries = (Arc<Held>, Option<Arc<Held>>, Result<Launch, LaunchRefusal>);
 
 /// A draw entry as api keeps it: its HLSL, and a mesh entry's waves HLSL,
@@ -833,99 +834,94 @@ impl std::ops::Deref for Held {
 /// entries are shared by every state), and whether it is a mesh pipeline.
 type Code = (CodeHash, Option<CodeHash>, Vec<u32>, bool);
 
-/// What a graphics pipeline is drawn with (docs/shader-draw-form.md §9.5):
-/// its entries, with their stop tables, and the rest of its state.
+/// A shader of a [`Pair`]: where the title's code was when the pair was
+/// made, which the shader's own line names too; a copy of it, as the title
+/// may free or reuse its own before a draw needs it ([`kept_code`]); and its
+/// hash.
+type Kept = (Blob, Arc<KeptCode>, CodeHash);
+
+/// A graphics pipeline's shaders, as the first create call of its [`Code`]
+/// gave them, and their entries once a draw asks for them. The title makes
+/// some 80,000 pipelines while it loads and draws with a few hundred, and
+/// each create call waits for what the host does inside it, so nothing is
+/// lowered there (docs/shader-draw-form.md §12.4 step 74).
 #[derive(Debug)]
-struct Description {
-    /// Shared with every description of the same code and target formats.
-    entries: Arc<Entries>,
-    state: State,
+struct Pair {
+    /// The vertex code, or a mesh pipeline's primitive code.
+    vertex: Kept,
+    pixel: Option<Kept>,
+    /// Each target's export format, and which targets are integer
+    /// ([`integer_targets`]).
+    formats: Vec<ColourFormat>,
+    integer: u8,
+    mesh: bool,
+    /// The numbered input layout of the first pipeline, which the vertex
+    /// entry is lowered with.
+    layout: Option<(usize, InputLayout)>,
+    /// What the vertex shader reads, or why that is not taken; none for a
+    /// mesh shader, and for code that is not read, whose entry says why.
+    inputs: Result<Option<VertexInputs>, InputRefusal>,
+    /// The fetch plan of `inputs` from `layout`; none with no fetch. A
+    /// pipeline of other plan is dropped at its draws (design
+    /// vertex-fetch.md F3).
+    plan: Option<Result<Fetch, InputRefusal>>,
+    /// The entries, or the line on why they are not made, once asked for.
+    entries: OnceLock<Result<Entries, String>>,
 }
 
-/// The draw entries made, and the descriptions given numbers.
-struct Draws {
-    /// The entries of each vertex code, pixel code and target formats seen,
-    /// or the line on why they are not made, so a pair of shaders many
-    /// pipelines share is lowered once.
-    entries: BTreeMap<Code, Result<Arc<Entries>, String>>,
-    /// Each description once; a description's number is its place here.
-    descriptions: Vec<Description>,
-    /// Each description's number, by the address of its entries and its
-    /// state; the `Arc` in `descriptions` keeps the address taken.
-    numbers: BTreeMap<(usize, State), usize>,
-    /// The input layout each entries were first drawn with, by the
-    /// address of the entries.
-    layouts: BTreeMap<usize, Option<usize>>,
-    /// The fetch plan each entries were made with, from the first input
-    /// layout they were drawn with, by the address of the entries; `None`
-    /// for entries with no fetch. A pipeline of other plan is dropped at
-    /// its draws (design vertex-fetch.md F3).
-    plans: BTreeMap<usize, Option<Result<Fetch, InputRefusal>>>,
-    /// The entries seen with a second input layout, by address: what
-    /// keying descriptions on the layout would split (docs/shader-draw-form.md
-    /// §9.9). Entries are keyed by vertex code, pixel code and target
-    /// formats, so the same code with other formats is other entries.
-    two_layouts: BTreeSet<usize>,
-    /// The halves lowered for the pairs lowered, logged now and then.
-    lowerings: Lowerings,
-}
-
-/// How many pairs' entries were lowered, and how many of their vertex and
-/// pixel halves were lowered rather than shared ([`lowered_entries`]). A
-/// pipeline with no pixel shader counts as a pair whose pixel half was not
-/// lowered.
-struct Lowerings {
-    pairs: usize,
-    vertices: usize,
-    pixels: usize,
-    /// `pairs` when they were last logged.
-    logged: usize,
-}
-
-/// Pairs lowered between two lines on how many halves were shared: about
-/// one line over a first frame of ~4,100 to 5,150 new pairs (run 137; its
-/// ~50,000 entries lines are one a pipeline stream, not one a pair).
-const LOWERINGS_LOGGED_EVERY: usize = 4096;
-
-impl Lowerings {
-    /// None lowered yet.
-    const NONE: Lowerings = Lowerings {
-        pairs: 0,
-        vertices: 0,
-        pixels: 0,
-        logged: 0,
-    };
-
-    /// The line on the halves lowered and shared, once every
-    /// [`LOWERINGS_LOGGED_EVERY`] pairs.
-    fn said(&mut self) -> Option<String> {
-        let due = self.pairs / LOWERINGS_LOGGED_EVERY > self.logged / LOWERINGS_LOGGED_EVERY;
-        due.then(|| {
-            self.logged = self.pairs;
-            let Lowerings {
-                pairs,
-                vertices,
-                pixels,
-                ..
-            } = *self;
-            format!(
-                "draw entry halves after {pairs} pairs: vertex lowered {vertices}, \
-                 shared {}; pixel lowered {pixels}, shared {}",
-                pairs - vertices,
-                pairs - pixels
-            )
-        })
+impl Pair {
+    /// The pair's entries, lowered by the first call: another meanwhile
+    /// waits for it. Called with [`DRAWS`] free.
+    fn entries(&self) -> Result<&Entries, &String> {
+        fn code((_, code, hash): &Kept) -> ReadCode<'_> {
+            ReadCode {
+                bytes: code.bytes(),
+                hash: *hash,
+            }
+        }
+        let made = self.entries.get_or_init(|| {
+            timed(Work::DrawEntries, || {
+                lowered_entries(
+                    code(&self.vertex),
+                    self.pixel.as_ref().map(code),
+                    &self.formats,
+                    self.integer,
+                    self.layout.as_ref(),
+                    self.mesh,
+                )
+            })
+        });
+        made.as_ref()
     }
 }
 
+/// What a graphics pipeline is drawn with (docs/shader-draw-form.md §9.5):
+/// its shaders, whose entries hold their stop tables, and the rest of its
+/// state.
+#[derive(Debug)]
+struct Description {
+    /// Shared with every description of the same code and target formats.
+    pair: Arc<Pair>,
+    state: State,
+}
+
+/// The pairs of shaders seen, and the descriptions given numbers.
+struct Draws {
+    /// The pair of each vertex code, pixel code and target formats seen, so
+    /// a pair many pipelines share is lowered once. Not keyed on the input
+    /// layout (design vertex-fetch.md F3).
+    pairs: BTreeMap<Code, Arc<Pair>>,
+    /// Each description once; a description's number is its place here.
+    descriptions: Vec<Description>,
+    /// Each description's number, by the address of its pair and its
+    /// state; the `Arc` in `descriptions` keeps the address taken.
+    numbers: BTreeMap<(usize, State), usize>,
+}
+
 static DRAWS: Mutex<Draws> = Mutex::new(Draws {
-    entries: BTreeMap::new(),
+    pairs: BTreeMap::new(),
     descriptions: Vec::new(),
     numbers: BTreeMap::new(),
-    layouts: BTreeMap::new(),
-    plans: BTreeMap::new(),
-    two_layouts: BTreeSet::new(),
-    lowerings: Lowerings::NONE,
 });
 
 /// A draw entry, shared by every pair that has its half, or why it is not
@@ -958,135 +954,153 @@ static PIXELS: Mutex<BTreeMap<PixelCode, Half>> = Mutex::new(BTreeMap::new());
 static MESHES: Mutex<BTreeMap<CodeHash, VertexHalf>> = Mutex::new(BTreeMap::new());
 
 impl Draws {
-    /// The number of the description of `entries` drawing with `state`,
-    /// given now if it has none.
-    fn number(&mut self, entries: &Arc<Entries>, state: &State) -> usize {
-        let key = (Arc::as_ptr(entries) as usize, state.clone());
+    /// The number of the description of `pair` drawing with `state`, given
+    /// now if it has none.
+    fn number(&mut self, pair: &Arc<Pair>, state: &State) -> usize {
+        let key = (Arc::as_ptr(pair) as usize, state.clone());
         *self.numbers.entry(key).or_insert_with(|| {
             self.descriptions.push(Description {
-                entries: Arc::clone(entries),
+                pair: Arc::clone(pair),
                 state: state.clone(),
             });
             self.descriptions.len() - 1
         })
     }
-
-    /// The input layout of a draw of `entries` with `layout`, as its line
-    /// says it; with the layout the entries were first seen with when that
-    /// was another, and how many entries have been seen with two.
-    fn layout_said(&mut self, entries: &Arc<Entries>, layout: Option<usize>) -> String {
-        let key = Arc::as_ptr(entries) as usize;
-        let first = *self.layouts.entry(key).or_insert(layout);
-        let said = layout_named(layout);
-        if first == layout {
-            return said;
-        }
-        self.two_layouts.insert(key);
-        format!(
-            "{said}, its entries first seen with {}; entries seen with two layouts {}",
-            layout_named(first),
-            self.two_layouts.len()
-        )
-    }
 }
 
-/// The draw entries' line (docs/shader-draw-form.md §8 step 6) for a
-/// pipeline's vertex and pixel code drawing with `state`, and, when the
-/// run's GPU makes draw pipelines, whether it made one from them; and the
-/// number of the pipeline's description, when its entries are made, with
-/// its input layouts when its fetch plan is not its entries'. For a
+/// Whether this run makes a pipeline's draw entries in its create call and
+/// not only at its first draw: to survey them, or to make a host pipeline
+/// of each.
+fn entries_at_creation() -> bool {
+    surveyed() || with_run(|r| r.gpu().is_some_and(|g| g.makes_draw_pipelines())) == Some(true)
+}
+
+/// Describes the pipeline of a vertex and pixel code drawing with `state`:
+/// the number of its description, with its input layouts when its fetch plan
+/// is not its pair's; none when its shaders are refused ([`pair_of`]). For a
 /// `mesh` pipeline the vertex code is its primitive shader's; with no
-/// `pixel` code, the pipeline draws depth and stencil only.
+/// `pixel` code, the pipeline draws depth and stencil only. With it, the
+/// lines of its create call: why it has no description, why its state is
+/// not carried, or what [`at_creation`] says in a run that makes its entries
+/// now. Its draw line comes as they are made ([`Described::make`]), in any
+/// other run at its first draw.
 fn of_draw(
     vertex: Shader,
     pixel: Option<Shader>,
     layout: Option<&(usize, InputLayout)>,
     state: &State,
     mesh: bool,
-) -> (String, Option<(usize, Option<PlanChanged>)>) {
-    let mut number = None;
-    let made = entries_of(vertex, pixel, layout, state, mesh).and_then(|(entries, described)| {
-        // Planned once, for the line and to compare with the entries'.
-        let planned = planned(&entries.0.inputs, layout);
-        let inputs =
-            inputs_said(planned.as_ref(), layout).map_or(String::new(), |said| format!("; {said}"));
-        let numbered = layout.map(|(n, _)| *n);
-        let (layout, plan_changed) = {
-            let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
-            let key = Arc::as_ptr(&entries) as usize;
-            let own = planned.map(|planned| planned.map(|(_, fetch)| fetch));
-            // Plans, not layouts: an element the shader does not read
-            // changes nothing.
-            // The entries' plan is recorded where they are made
-            // (`entries_of`); only entries a test seeds take this one's.
-            let same = *draws.plans.entry(key).or_insert_with(|| own.clone()) == own;
-            let said = draws.layout_said(&entries, numbered);
-            let plan_changed = (!same).then(|| PlanChanged {
-                entries: draws.layouts.get(&key).copied().flatten(),
-                pipeline: numbered,
-            });
-            (said, plan_changed)
-        };
-        number = Some((described, plan_changed));
-        let fetch = fetch_facts(entries.0.fetch.as_ref());
-        let line = entries_line(
-            Ok(&entries.0.entry),
-            entries.1.as_ref().map(|p| Ok(&p.entry)),
-        );
-        let geometry =
-            geometry(&entries, state).map_err(|e| format!("{line}, geometry not made: {e}"))?;
-        let line = match (&geometry, state.topology) {
-            (Some(_), TOPOLOGY_RECTANGLE) => format!("{line}, geometry made for a rectangle list"),
-            (Some(_), _) => format!("{line}, setup geometry made for a triangle list"),
-            (None, _) => line,
-        };
-        // The pixel's I/J and differences rest on assumptions, counted per
-        // made draw (`Hatch::InterpolationAssumed`).
-        let line = if entries.1.as_ref().is_some_and(|p| p.setup.is_some()) {
-            format!("{line}, interpolation assumed")
-        } else {
-            line
-        };
-        let line = format!(
-            "{line}; description {described}; {layout}{inputs}; targets {:?}, depth {}; {}",
-            state.targets,
-            state.depth,
-            launch_said(&entries.2)
-        );
-        let carried = state
-            .carried
-            .as_ref()
-            .map_err(|e| format!("{line}; state not carried: {e}"))?;
-        let line = format!("{line}; {}", carried_said(carried));
-        let geometry = geometry.map(|g| Arc::new(ShaderText::new(g)));
-        // No stop names: only the facts a draw logs by hold them, and
-        // `Described::make` gives those.
-        let no_names = Default::default();
-        let wanted = draw_pipeline(
-            &entries,
-            geometry.as_ref(),
-            state,
-            carried,
-            fetch.as_ref(),
-            &no_names,
-        );
-        match with_run(|r| r.gpu()?.draw_pipeline(&wanted)).flatten() {
-            Some(Ok(n)) => Ok(format!("{line}; host pipeline {n}")),
-            Some(Err(e)) => Err(format!("{line}; host pipeline not made: {e}")),
-            None => Ok(line),
+) -> (Vec<String>, Option<(usize, Option<PlanChanged>)>) {
+    let (pair, number) = match pair_of(vertex, pixel, layout, state, mesh) {
+        Ok(described) => described,
+        Err(why) => {
+            count_missing();
+            return (vec![said_of(mesh, &why)], None);
+        }
+    };
+    // Plans, not layouts: an element the shader does not read changes
+    // nothing.
+    let own = fetch_planned(&pair.inputs, layout);
+    let numbered = |layout: Option<&(usize, InputLayout)>| layout.map(|(n, _)| *n);
+    let plan_changed = (own != pair.plan).then(|| PlanChanged {
+        entries: numbered(pair.layout.as_ref()),
+        pipeline: numbered(layout),
+    });
+    let lines = match &state.carried {
+        Err(why) => {
+            count_missing();
+            vec![format!("description {number}: state not carried: {why}")]
+        }
+        Ok(_) if entries_at_creation() => at_creation(number).into_iter().collect(),
+        Ok(_) => Vec::new(),
+    };
+    (lines, Some((number, plan_changed)))
+}
+
+/// What [`at_creation`] answers for a run whose GPU makes no draw pipelines.
+const NOT_ASKED: &str = "no host pipeline asked for";
+
+/// Makes the entries of description `number` in its pipeline's create call,
+/// and, where the run's GPU makes draw pipelines, its host pipeline: the
+/// line with its number, or on why either is not made.
+fn at_creation(number: usize) -> Option<String> {
+    let made = Described.make(number, &mut |pipeline| {
+        let made = with_run(|r| r.gpu()?.draw_pipeline(pipeline));
+        made.flatten().unwrap_or_else(|| Err(NOT_ASKED.to_string()))
+    });
+    match made {
+        Ok(n) => Some(format!("description {number}: host pipeline {n}")),
+        Err(why) if why == NOT_ASKED => None,
+        Err(why) => {
+            count_missing();
+            Some(format!("description {number}: no host pipeline: {why}"))
+        }
+    }
+}
+
+/// Counts a graphics or compute pipeline with no host pipeline, only where
+/// the run's GPU makes them at creation: elsewhere none is missing, none
+/// being asked for.
+fn count_missing() {
+    with_run(|r| {
+        if r.gpu().is_some_and(|gpu| gpu.makes_draw_pipelines()) {
+            r.hatches.add(Hatch::PipelineMissing);
         }
     });
-    let line = made.unwrap_or_else(|line| {
-        // Counted only where the run's GPU makes draw pipelines: elsewhere
-        // none is missing, none being asked for.
-        with_run(|r| {
-            if r.gpu().is_some_and(|gpu| gpu.makes_draw_pipelines()) {
-                r.hatches.add(Hatch::PipelineMissing);
-            }
-        });
-        line
-    });
-    (line, number)
+}
+
+/// `line` on a pipeline's draws, said of a mesh pipeline when it is a
+/// `mesh` one's.
+fn said_of(mesh: bool, line: &str) -> String {
+    let prefix = if mesh { MESH_PREFIX } else { "" };
+    format!("{prefix}{line}")
+}
+
+/// The draw line (docs/shader-draw-form.md §8 step 6) of description
+/// `number`: what `entries`, made of `pair`, hold and how a draw of them
+/// with `state` is set up, its blend, rasteriser and depth-stencil state
+/// carried as `carried`.
+fn draw_said(
+    pair: &Pair,
+    entries: &Entries,
+    number: usize,
+    state: &State,
+    carried: &Carried,
+) -> String {
+    let (vertex, pixel, launch) = entries;
+    let line = entries_line(Ok(&vertex.entry), pixel.as_ref().map(|p| Ok(&p.entry)));
+    let geometry = match (geometry(entries, state), state.topology) {
+        (Err(why), _) => format!(", geometry not made: {why}"),
+        (Ok(None), _) => String::new(),
+        (Ok(Some(_)), TOPOLOGY_RECTANGLE) => ", geometry made for a rectangle list".to_string(),
+        (Ok(Some(_)), _) => ", setup geometry made for a triangle list".to_string(),
+    };
+    // The pixel's I/J and differences rest on assumptions, counted per
+    // made draw (`Hatch::InterpolationAssumed`).
+    let interpolates = pixel.as_ref().is_some_and(|p| p.setup.is_some());
+    let assumed = if interpolates {
+        ", interpolation assumed"
+    } else {
+        ""
+    };
+    let layout = pair.layout.as_ref();
+    let named = layout_named(layout.map(|(n, _)| *n));
+    let inputs = inputs_said(planned(&pair.inputs, layout).as_ref(), layout);
+    let inputs = inputs.map_or(String::new(), |said| format!("; {said}"));
+    let code = |(at, ..): &Kept| format!("{:#x} bytes at {:#x}", at.len, at.address);
+    let pixel = pair.pixel.as_ref().map_or(NO_PIXEL.to_string(), code);
+    said_of(
+        pair.mesh,
+        &format!(
+            "{line}{geometry}{assumed}; description {number}; vertex code {}, pixel code {pixel}; \
+             {named}{inputs}; targets {:?}, depth {}; {}; {}",
+            code(&pair.vertex),
+            state.targets,
+            state.depth,
+            launch_said(launch),
+            carried_said(carried)
+        ),
+    )
 }
 
 /// A planned fetch: the record and its plan, or why there is none.
@@ -1106,6 +1120,14 @@ fn planned<'a>(
             Some(plan(record, signature, elements(layout)).map(|fetch| (record, fetch)))
         }
     }
+}
+
+/// The fetch of [`planned`], without its record.
+fn fetch_planned(
+    inputs: &Result<Option<VertexInputs>, InputRefusal>,
+    layout: Option<&(usize, InputLayout)>,
+) -> Option<Result<Fetch, InputRefusal>> {
+    planned(inputs, layout).map(|planned| planned.map(|(_, fetch)| fetch))
 }
 
 /// The `planned` join with the draw's numbered input `layout`, as the
@@ -1307,42 +1329,49 @@ fn draw_pipeline<'a>(
 
 /// The run's descriptions, by number, for the GPU side that makes a
 /// description's host pipeline at its first use (first-draw PR I, §9.9
-/// step 11). No run resolver asks yet: `Unproven` answers no pipeline.
+/// step 11).
 pub struct Described;
 
 impl Descriptions for Described {
+    /// Lowers the description's entries when no other of its pair has, on
+    /// the calling thread, and logs its draw line.
     fn make(
         &self,
         description: usize,
         make: &mut dyn FnMut(&DrawPipeline<'_>) -> Result<usize, String>,
     ) -> Result<usize, String> {
-        // Copied out, so the host compiles with the lock free.
-        let (entries, state) = {
+        // Copied out, so the host lowers and compiles with the lock free.
+        let (pair, state) = {
             let draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
             let described = draws
                 .descriptions
                 .get(description)
                 .ok_or_else(|| format!("no description {description}"))?;
-            (Arc::clone(&described.entries), described.state.clone())
+            (Arc::clone(&described.pair), described.state.clone())
         };
-        let fetch = fetch_facts(entries.0.fetch.as_ref());
         let carried = state
             .carried
             .as_ref()
             .map_err(|e| format!("state not carried: {e}"))?;
-        let unwritten = unwritten(&entries, &state);
+        let entries = pair.entries().map_err(|why| said_of(pair.mesh, why))?;
+        eprintln!(
+            "[shader] {}",
+            draw_said(&pair, entries, description, &state, carried)
+        );
+        let fetch = fetch_facts(entries.0.fetch.as_ref());
+        let unwritten = unwritten(entries, &state);
         if entries.1.is_some() && dual_source(&carried.blend) && unwritten.contains(&1) {
             return Err("state not carried: dual-source blend with no second colour".into());
         }
         let carried = unwritten_masked(carried, &unwritten);
-        let geometry = geometry(&entries, &state).map_err(|e| format!("geometry not made: {e}"))?;
+        let geometry = geometry(entries, &state).map_err(|e| format!("geometry not made: {e}"))?;
         let geometry = geometry.map(|g| Arc::new(ShaderText::new(g)));
         let stop_names = [
             entries.0.stop_names(),
             entries.1.as_ref().map_or_else(Vec::new, |p| p.stop_names()),
         ];
         make(&draw_pipeline(
-            &entries,
+            entries,
             geometry.as_ref(),
             &state,
             &carried,
@@ -1428,21 +1457,20 @@ fn unwritten_masked(carried: &Carried, unwritten: &[u8]) -> Carried {
     masked
 }
 
-/// The vertex (for a `mesh` pipeline, mesh) and pixel entries of a
-/// pipeline's code drawing with `state` and the number of its
-/// description, or the line on why they are not made. With no `pixel`
-/// code the entries are lowered for no target, so every state shares
-/// them. Entries are made with the numbered input `layout` of the first
-/// pipeline of their code to be inserted, and its plan and number are kept
-/// with them under the same lock, so a pipeline made at once on another
-/// thread cannot claim them. They are lowered with the lock free.
-fn entries_of(
+/// The pair of a pipeline's vertex (for a `mesh` pipeline, primitive) and
+/// pixel code drawing with `state`, and the number of its description, or
+/// the line on why it has none: no readable code, or targets no entry is
+/// made for. With no `pixel` code the pair has no target, so every state
+/// shares it. A new pair keeps a copy of its codes and the numbered input
+/// `layout` of this pipeline; of two threads that make one at once, the
+/// first to insert wins.
+fn pair_of(
     vertex: Shader,
     pixel: Option<Shader>,
     layout: Option<&(usize, InputLayout)>,
     state: &State,
     mesh: bool,
-) -> Result<(Arc<Entries>, usize), String> {
+) -> Result<(Arc<Pair>, usize), String> {
     // Dual-source blending reads a second colour from the pixel's target 1
     // export into the one bound target, so the pixel is lowered as if a
     // second target of its format were bound.
@@ -1464,68 +1492,48 @@ fn entries_of(
         &state.targets
     };
     let no_code = "draw entries: no readable code";
-    let read = |(at, read): Shader| read.map(|(bytes, hash)| (at, bytes, hash)).ok_or(no_code);
-    let vertex = read(vertex)?;
-    let pixel = pixel.map(read).transpose()?;
+    let code = |(at, read): Shader| read.map(|(bytes, hash)| (at, bytes, hash)).ok_or(no_code);
+    let vertex = code(vertex)?;
+    let pixel = pixel.map(code).transpose()?;
     let formats: Option<Vec<_>> = targets.iter().map(|&f| export_format(f)).collect();
     let formats = formats.ok_or_else(|| {
         format!("draw entries: a target format of {targets:?} has no export format")
     })?;
     let lock = || DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
     let key = (vertex.2, pixel.as_ref().map(|p| p.2), targets.clone(), mesh);
-    let seen = lock().entries.get(&key).cloned();
-    // Lowered with the lock free, so other threads' pipelines are not held
-    // behind it (run 119: up to 16,466 new pairs in the long tick).
-    let mut lowerings = None;
-    let made = seen.is_none().then(|| {
-        let integer = integer_targets(targets);
-        fn code((_, bytes, hash): &(Blob, Vec<u8>, CodeHash)) -> ReadCode<'_> {
-            ReadCode { bytes, hash: *hash }
-        }
-        let (made, lowered) = timed(Work::DrawEntries, || {
-            lowered_entries(
-                code(&vertex),
-                pixel.as_ref().map(code),
-                &formats,
-                integer,
-                layout,
-                mesh,
-            )
-        });
-        lowerings = Some(lowered);
-        made
+    let seen = lock().pairs.get(&key).cloned();
+    // Copied and read with the lock free, so other threads' pipelines are
+    // not held behind it.
+    let pair = seen.unwrap_or_else(|| {
+        let kept = |(at, bytes, hash): &(Blob, Vec<u8>, CodeHash)| {
+            let code = ReadCode { bytes, hash: *hash };
+            (*at, kept_code(code), *hash)
+        };
+        // A mesh shader has no inputs: it reads its vertices itself.
+        let read = (!mesh).then(|| read(&vertex.1).ok()).flatten();
+        let inputs = read.map_or(Ok(None), |shader| shader.evidence.vertex_inputs());
+        Arc::new(Pair {
+            vertex: kept(&vertex),
+            pixel: pixel.as_ref().map(kept),
+            formats,
+            integer: integer_targets(targets),
+            mesh,
+            layout: layout.cloned(),
+            plan: fetch_planned(&inputs, layout),
+            inputs,
+            entries: OnceLock::new(),
+        })
     });
     let mut draws = lock();
-    if let Some((vertex, pixel)) = lowerings {
-        let counted = &mut draws.lowerings;
-        counted.pairs += 1;
-        counted.vertices += usize::from(vertex);
-        counted.pixels += usize::from(pixel);
-    }
-    let fresh = !draws.entries.contains_key(&key);
-    // Not keyed on the layout (design vertex-fetch.md F3): the entries are
-    // made with the first one inserted, and no description renumbers. A
-    // pair lowered by two threads at once keeps the first thread's.
-    let entries = draws
-        .entries
-        .entry(key)
-        .or_insert_with(|| made.or(seen).expect("made when not seen"));
-    let entries = entries.clone()?;
-    if fresh {
-        let at = Arc::as_ptr(&entries) as usize;
-        let plan = planned(&entries.0.inputs, layout).map(|planned| planned.map(|(_, f)| f));
-        draws.plans.insert(at, plan);
-        draws.layouts.insert(at, layout.map(|(n, _)| *n));
-    }
-    let number = draws.number(&entries, state);
-    Ok((entries, number))
+    let pair = Arc::clone(draws.pairs.entry(key).or_insert(pair));
+    let number = draws.number(&pair, state);
+    Ok((pair, number))
 }
 
 /// The entries of `vertex` and `pixel` code (none for a pipeline with no
 /// pixel shader, whose pixel half is not lowered) drawing to export `formats`
 /// with the numbered input `layout`, as [`draw_entries`] makes them, or the
-/// line on why not; and whether its vertex and pixel halves were lowered
-/// here rather than shared. For a `mesh` pipeline the vertex half is the
+/// line on why not. For a `mesh` pipeline the vertex half is the
 /// mesh entry of its primitive code ([`mesh_entry`]), cached apart
 /// ([`MESHES`]), and `layout` is not read. Each half is lowered once and shared by every
 /// pair with the same code (run 137: 43% fewer lowerings), with the lock
@@ -1540,11 +1548,9 @@ fn lowered_entries(
     integer: u8,
     layout: Option<&(usize, InputLayout)>,
     mesh: bool,
-) -> (Result<Arc<Entries>, String>, (bool, bool)) {
-    let mut lowered = (false, false);
+) -> Result<Entries, String> {
     let ((vertex, handed_on), _) = if mesh {
         first_seen_unlocked(&MESHES, vertex.hash, |_| {
-            lowered.0 = true;
             let lower = |code: &[u8]| mesh_entry(code, step_limits());
             let (entry, handed_on) = lower(vertex.bytes);
             let again = relower(vertex, move |code| lower(code).0.ok());
@@ -1556,7 +1562,6 @@ fn lowered_entries(
     } else {
         let key = (vertex.hash, layout.map(|(n, _)| *n));
         first_seen_unlocked(&VERTICES, key, |_| {
-            lowered.0 = true;
             let layout = layout.map(|(_, layout)| layout.clone());
             let (entry, handed_on) = vertex_entry(vertex.bytes, layout.as_ref(), step_limits());
             let again = relower(vertex, move |code| {
@@ -1571,7 +1576,6 @@ fn lowered_entries(
     let pixel = pixel.map(|pixel| {
         let key = (pixel.hash, formats.to_vec(), integer, handed_on);
         let (made, _) = first_seen_unlocked(&PIXELS, key, |(_, formats, integer, handed_on)| {
-            lowered.1 = true;
             let (formats, integer, handed_on) = (formats.clone(), *integer, handed_on.clone());
             let lower = move |code: &[u8]| {
                 pixel_entry(code, &formats, integer, handed_on.clone(), step_limits())
@@ -1582,15 +1586,14 @@ fn lowered_entries(
         });
         made
     });
-    let made = match (vertex, pixel) {
-        (Ok(vertex), None) => Ok(Arc::new(entries(vertex, None))),
-        (Ok(vertex), Some(Ok(pixel))) => Ok(Arc::new(entries(vertex, Some(pixel)))),
+    match (vertex, pixel) {
+        (Ok(vertex), None) => Ok(entries(vertex, None)),
+        (Ok(vertex), Some(Ok(pixel))) => Ok(entries(vertex, Some(pixel))),
         (vertex, pixel) => Err(entries_line(
             vertex.as_ref().map(|v| &v.entry),
             pixel.as_ref().map(|p| p.as_ref().map(|p| &p.entry)),
         )),
-    };
-    (made, lowered)
+    }
 }
 
 /// Shader code read from the title for a pipeline: the bytes and their
@@ -1648,9 +1651,9 @@ const KEPT_CODES_PRUNED_FROM: usize = 1024;
 
 /// The kept copy of `code`: the one another half of it keeps, or a new
 /// one. Not bounded by [`draw_text_bound`]: a bound would drop code that a
-/// text needs again, which is the loss this keeps from happening; the code
-/// is dropped with the last text made from it to be released, and is
-/// counted on the `[measure] memory` line (§12.4 step 66).
+/// text needs again, which is the loss this keeps from happening. A
+/// [`Pair`] keeps its codes for the run. Counted on the `[measure] memory`
+/// line (§12.4 step 66).
 fn kept_code(code: ReadCode<'_>) -> Arc<KeptCode> {
     static KEPT: OnceLock<Mutex<KeptCodes>> = OnceLock::new();
     let mut kept = KEPT
@@ -1692,13 +1695,6 @@ fn draw_text_bound() -> usize {
 /// memory` line (§12.4 step 66).
 pub fn draw_text_counts() -> anaconda_memory::TextCounts {
     anaconda_memory::text_counts()
-}
-
-/// The line on the draw entry halves lowered and shared so far, once every
-/// [`LOWERINGS_LOGGED_EVERY`] pairs lowered.
-fn lowerings_said() -> Option<String> {
-    let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
-    draws.lowerings.said()
 }
 
 /// The export format a pixel shader writes a render target of the DXGI
@@ -2285,13 +2281,7 @@ pub(crate) fn of_compute(description: &[u8]) -> (String, Option<ComputeForm>) {
             eprintln!("[shader] {line}");
         }
         if pipeline.form != recorded::ComputeForm::Waves {
-            // As a draw pipeline whose entries are not made: counted only
-            // where the run's GPU makes pipelines.
-            with_run(|r| {
-                if r.gpu().is_some_and(|gpu| gpu.makes_draw_pipelines()) {
-                    r.hatches.add(Hatch::PipelineMissing);
-                }
-            });
+            count_missing();
         }
         (pipeline, slots)
     });
@@ -2660,77 +2650,128 @@ pub(crate) mod tests {
     /// The one parameter [`described_stream`]'s entries hand on.
     const HANDED_ON: u8 = 3;
 
+    /// A vertex or mesh entry of `text` that hands on [`HANDED_ON`].
+    fn handing_on(text: &str, waves: Option<&str>) -> DrawEntry {
+        DrawEntry {
+            handed_on: vec![HANDED_ON],
+            ..text_entry(text, waves)
+        }
+    }
+
+    /// Keeps the pair of `code`, as a vertex or a `mesh` pipeline's shader
+    /// that reads `inputs` of the numbered `layout`, and as the pixel shader
+    /// drawing to [`FLOAT4`] when `entries` has a pixel entry, with `entries`
+    /// already made, so no shader is lowered for it.
+    fn seed(
+        code: &[u8],
+        mesh: bool,
+        inputs: Result<Option<VertexInputs>, InputRefusal>,
+        layout: Option<(usize, InputLayout)>,
+        entries: Entries,
+    ) {
+        let hash = CodeHash::of(code);
+        let at = Blob {
+            address: code.as_ptr() as u64,
+            len: code.len() as u64,
+        };
+        let kept = || (at, kept_code(read_code(code)), hash);
+        let pixel = entries.1.is_some();
+        let targets = if pixel { vec![FLOAT4] } else { Vec::new() };
+        let key = (hash, pixel.then_some(hash), targets, mesh);
+        let pair = Pair {
+            vertex: kept(),
+            pixel: pixel.then(kept),
+            formats: Vec::new(),
+            integer: 0,
+            mesh,
+            plan: fetch_planned(&inputs, layout.as_ref()),
+            layout,
+            inputs,
+            entries: OnceLock::from(Ok(entries)),
+        };
+        let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
+        draws.pairs.entry(key).or_insert_with(|| Arc::new(pair));
+    }
+
+    /// The pair and state of description `number`.
+    fn description(number: usize) -> (Arc<Pair>, State) {
+        let draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
+        let Description { pair, state } = &draws.descriptions[number];
+        (Arc::clone(pair), state.clone())
+    }
+
+    /// The draw line of description `number`, which its first draw logs.
+    fn draw_line_of(number: usize) -> String {
+        let (pair, state) = description(number);
+        let carried = state.carried.as_ref().expect("a state carried");
+        let entries = pair.entries().expect("entries made");
+        draw_said(&pair, entries, number, &state, carried)
+    }
+
     /// A graphics stream with the depth format `depth` whose draw entries
     /// are already made, so it is described without real shaders.
     pub(crate) fn described_stream(depth: u32) -> Vec<u8> {
-        described_with(&DESCRIBED_CODE, depth)
+        let entry = || Held::new(handing_on("entry", None));
+        let made = entries(entry(), Some(entry()));
+        seed(&DESCRIBED_CODE, false, Ok(None), None, made);
+        graphics_stream(&DESCRIBED_CODE, FLOAT4, depth)
     }
 
-    /// [`described_stream`] with its own `code`, so a test whose streams
-    /// change what is said of the entries shares them with no other.
-    fn described_with(code: &'static [u8], depth: u32) -> Vec<u8> {
-        described_reading(code, Ok(None), depth)
+    /// `stream` with the state records of a pipeline that culls nothing, so
+    /// its state is carried.
+    fn carried_stream(mut stream: Vec<u8>) -> Vec<u8> {
+        stream.extend(state_records(CULL_NONE));
+        stream
     }
 
-    /// [`described_with`] whose vertex entry reads `inputs`.
-    fn described_reading(
-        code: &'static [u8],
-        inputs: Result<Option<VertexInputs>, InputRefusal>,
-        depth: u32,
-    ) -> Vec<u8> {
-        let entry = DrawEntry {
-            hlsl: "entry".to_string(),
-            stops: Vec::new(),
-            handed_on: vec![HANDED_ON],
-            user_sgprs: Err(LaunchRefusal::NotRead),
-            inputs,
-            setup: None,
-            fetch: None,
-            image: None,
-            unwritten: Vec::new(),
-            mesh: None,
-        };
-        let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
-        draws
-            .entries
-            .entry((
-                CodeHash::of(code),
-                Some(CodeHash::of(code)),
-                vec![FLOAT4],
-                false,
-            ))
-            .or_insert_with(|| {
-                Ok(Arc::new(entries(
-                    Held::new(entry.clone()),
-                    Some(Held::new(entry)),
-                )))
-            });
-        graphics_stream(code, FLOAT4, depth)
+    /// What a description whose entries are refused answers the GPU side,
+    /// which it hands nothing.
+    fn refused(number: usize) -> String {
+        let never = &mut |_: &DrawPipeline<'_>| panic!("handed over");
+        Described.make(number, never).expect_err("no entries")
     }
 
     #[test]
-    fn a_pipeline_with_vertex_and_pixel_code_gets_a_draw_line() {
-        let code = *b"not a container!";
-        let stream = graphics_stream(&code, FLOAT4, 0);
-        let (lines, bound, _) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
-        let [_, _, draw] = lines.as_slice() else {
-            panic!("{lines:?}");
-        };
-        assert!(
-            draw.starts_with("draw entries: vertex not read: "),
-            "{draw}"
-        );
-        assert!(draw.contains(", pixel not read: "), "{draw}");
-        // Entries not made give no description.
-        assert_eq!(bound, None);
-
-        // A target format with no export format makes no entry.
-        let stream = graphics_stream(&code, TYPELESS4, 0);
-        let (lines, _, _) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
+    fn a_pipeline_is_numbered_when_created_and_lowered_when_first_drawn() {
+        use crate::title_time::timed_here;
+        // No container, so its entries are refused; named by no other test.
+        let first = *b"lowered at first";
+        let mut code = first;
+        let stream = carried_stream(graphics_stream(&code, FLOAT4, 0));
+        timed_here();
+        let (lines, bound, gap) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
+        // Both stages name the same code, reported once, and nothing is
+        // lowered.
+        assert_eq!(timed_here(), [Work::ShaderReport]);
+        assert_eq!((lines.len(), gap), (2, None), "a line a shader: {lines:?}");
+        let number = bound.expect("numbered").description;
+        // The title may reuse its code before it draws.
+        code.fill(0);
+        let why = refused(number);
+        assert_eq!(timed_here(), [Work::DrawEntries]);
+        let unread = read(&first).expect_err("no container");
         assert_eq!(
-            lines[2],
-            "draw entries: a target format of [1] has no export format"
+            why,
+            format!("draw entries: vertex not read: {unread}, pixel not read: {unread}")
         );
+        assert_ne!(read(&code).expect_err("no container"), unread);
+        // Asked again, it is refused without another lowering.
+        assert_eq!((refused(number), timed_here()), (why, Vec::new()));
+    }
+
+    #[test]
+    fn a_target_format_with_no_export_format_is_refused_when_created() {
+        let code = *b"not a container!";
+        let stream = graphics_stream(&code, TYPELESS4, 0);
+        let (lines, bound, gap) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
+        let why = "draw entries: a target format of [1] has no export format";
+        assert_eq!(lines[2], why);
+        assert_eq!((bound, gap), (None, None));
+        // A mesh pipeline's dispatches say so by name.
+        let stream = as_mesh(stream);
+        let (lines, bound, gap) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
+        assert_eq!(lines[2], format!("mesh pipeline: {why}"));
+        assert_eq!((bound, gap), (None, Some(MeshGap::EntriesRefused)));
         assert_eq!(export_format(87), Some(ColourFormat::Abgr16Float));
         assert_eq!(export_format(56), Some(ColourFormat::Abgr16Unorm));
         assert_eq!(export_format(62), Some(ColourFormat::Abgr16Uint));
@@ -2742,17 +2783,58 @@ pub(crate) mod tests {
         );
     }
 
+    /// A GPU that makes each draw pipeline as host pipeline 7.
+    #[derive(Debug)]
+    struct MakesDraws;
+
+    impl anaconda_memory::GpuMemory for MakesDraws {
+        fn commit(&self, _: u64, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn draw_pipeline(&self, _: &DrawPipeline<'_>) -> Option<Result<usize, String>> {
+            Some(Ok(7))
+        }
+
+        fn makes_draw_pipelines(&self) -> bool {
+            true
+        }
+    }
+
     #[test]
-    fn what_a_create_call_lowers_is_timed_under_its_own_name() {
+    fn a_run_that_makes_draw_pipelines_makes_them_when_created() {
+        let hatches = Arc::new(anaconda_measure::HatchTally::new());
+        let gpu = Arc::new(MakesDraws);
+        let run = anaconda_native::RunContext::new(0, Arc::clone(&hatches), Some(gpu));
+        let last = |stream: Vec<u8>| {
+            let (lines, bound, _) = anaconda_native::with_current(&run, || {
+                of_stream(stream.as_ptr() as u64, stream.len() as u64)
+            });
+            let number = bound.expect("numbered").description;
+            (lines.last().expect("a line").clone(), number)
+        };
+        let (line, number) = last(carried_stream(described_stream(0)));
+        assert_eq!(line, format!("description {number}: host pipeline 7"));
+        assert_eq!(hatches.get(Hatch::PipelineMissing), 0);
+        // One whose entries are refused is missing.
+        static CODE: [u8; 16] = *b"made at creation";
+        let (line, number) = last(carried_stream(graphics_stream(&CODE, FLOAT4, 0)));
+        let start =
+            format!("description {number}: no host pipeline: draw entries: vertex not read");
+        assert!(line.starts_with(&start), "{line}");
+        assert_eq!(hatches.get(Hatch::PipelineMissing), 1);
+        // And one whose state is not carried.
+        last(described_stream(0));
+        assert_eq!(hatches.get(Hatch::PipelineMissing), 2);
+    }
+
+    #[test]
+    fn what_a_compute_create_call_lowers_is_timed_under_its_own_name() {
         use crate::title_time::timed_here;
-        // Code no other test reads, so each is lowered here.
-        let (draw, compute) = (*b"timed draw code.", *b"timed compute...");
+        // Code no other test reads, so it is lowered here.
+        let code = *b"timed compute...";
         timed_here();
-        let stream = graphics_stream(&draw, FLOAT4, 0);
-        of_stream(stream.as_ptr() as u64, stream.len() as u64);
-        // Both stages name the same code, reported once.
-        assert_eq!(timed_here(), [Work::ShaderReport, Work::DrawEntries]);
-        of_compute(&compute_description(&compute));
+        of_compute(&compute_description(&code));
         assert_eq!(
             timed_here(),
             [Work::ComputeEntry, Work::ComputeWrites, Work::ShaderReport]
@@ -2777,45 +2859,36 @@ pub(crate) mod tests {
         // vertex shader it is described from the seeded entries, but a
         // mesh shader is lowered from its own key, and the code is no
         // container.
-        let described = described_stream(0);
-        assert!(of_stream(described.as_ptr() as u64, described.len() as u64)
-            .1
-            .is_some());
+        let described = carried_stream(described_stream(0));
+        let vertex = bound(described.clone()).expect("described");
+        assert!(!vertex.mesh);
         let stream = as_mesh(described.clone());
-        let (lines, bound, gap) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
-        assert_eq!(gap, Some(MeshGap::EntriesRefused), "its entries failed");
-        assert_eq!(bound, None, "no description");
+        let (lines, mesh, gap) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
         assert!(
             lines[0].starts_with("Primitive shader of 0x8 bytes"),
             "{lines:?}"
         );
-        let draw = lines.last().unwrap();
-        assert!(
-            draw.starts_with("mesh pipeline: draw entries: vertex not read: "),
-            "{lines:?}"
-        );
+        assert_eq!(gap, None, "described");
+        let mesh = mesh.expect("described");
+        assert!(mesh.mesh && mesh.description != vertex.description);
+        let why = refused(mesh.description);
+        let start = "mesh pipeline: draw entries: vertex not read: ";
+        assert!(why.starts_with(start), "{why}");
         // With no pixel shader and no depth format it is a mesh pipeline
         // with nothing to draw.
         let alone = shader_record(PRIMITIVE_SHADER, &DESCRIBED_CODE);
-        let (lines, bound, gap) = of_stream(alone.as_ptr() as u64, alone.len() as u64);
+        let (lines, none, gap) = of_stream(alone.as_ptr() as u64, alone.len() as u64);
         assert_eq!(gap, Some(MeshGap::NoPixelShader));
-        assert!(bound.is_none());
+        assert!(none.is_none());
         assert_eq!(lines.last().map(String::as_str), Some(MESH_LINE));
         // With a depth format its mesh entry alone is lowered, and code
         // that is no container refuses it as any mesh pipeline's.
         let mut deep = alone.clone();
         deep.extend(record(DEPTH_STENCIL_FORMAT, &[DEPTH_D32]));
-        let (lines, bound, gap) = of_stream(deep.as_ptr() as u64, deep.len() as u64);
-        assert_eq!(gap, Some(MeshGap::EntriesRefused), "{lines:?}");
-        assert!(bound.is_none());
-        let draw = lines.last().unwrap();
-        assert!(
-            draw.starts_with("mesh pipeline: draw entries: vertex not read: "),
-            "{draw}"
-        );
-        assert!(draw.ends_with(", pixel none, depth only"), "{draw}");
-        let (_, _, gap) = of_stream(described.as_ptr() as u64, described.len() as u64);
-        assert_eq!(gap, None, "a vertex shader's pipeline is not a mesh one");
+        let deep = bound(carried_stream(deep)).expect("described");
+        let why = refused(deep.description);
+        assert!(why.starts_with(start), "{why}");
+        assert!(why.ends_with(", pixel none, depth only"), "{why}");
         // A vertex shader with no pixel shader is no mesh pipeline either.
         let vertex = shader_record(VERTEX_SHADER, &DESCRIBED_CODE);
         let (_, bound, gap) = of_stream(vertex.as_ptr() as u64, vertex.len() as u64);
@@ -2829,35 +2902,13 @@ pub(crate) mod tests {
     /// A mesh stream whose entries are already made: an assembly entry
     /// with its compute pass, and a pixel entry.
     fn described_mesh() -> Vec<u8> {
-        use anaconda_shader::container::MeshEntry;
-        let pixel = DrawEntry {
-            hlsl: "pixel".to_string(),
-            stops: Vec::new(),
-            handed_on: Vec::new(),
-            user_sgprs: Err(LaunchRefusal::NotRead),
-            inputs: Ok(None),
-            setup: None,
-            fetch: None,
-            image: None,
-            unwritten: Vec::new(),
-            mesh: None,
-        };
         let mesh = DrawEntry {
-            hlsl: "assembly".to_string(),
             stops: vec![anaconda_shader::Stop::NotRun],
-            handed_on: vec![HANDED_ON],
-            mesh: Some(MeshEntry {
-                waves_hlsl: "waves".to_string(),
-                wave_dwords: 77,
-            }),
-            ..pixel.clone()
+            ..handing_on("assembly", Some("waves"))
         };
-        let code = CodeHash::of(&MESH_CODE);
-        let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
-        draws
-            .entries
-            .entry((code, Some(code), vec![FLOAT4], true))
-            .or_insert_with(|| Ok(Arc::new(entries(Held::new(mesh), Some(Held::new(pixel))))));
+        let pixel = Held::new(text_entry("pixel", None));
+        let made = entries(Held::new(mesh), Some(pixel));
+        seed(&MESH_CODE, true, Ok(None), None, made);
         as_mesh(graphics_stream(&MESH_CODE, FLOAT4, 0))
     }
 
@@ -2866,19 +2917,15 @@ pub(crate) mod tests {
 
     #[test]
     fn a_mesh_pipeline_whose_entries_are_made_is_described_as_mesh() {
-        let mut stream = described_mesh();
-        stream.extend(state_records(CULL_NONE));
+        let stream = carried_stream(described_mesh());
         let (lines, bound, gap) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
         assert_eq!(gap, None, "described, so no gap");
         let bound = bound.expect("a description");
         assert!(bound.mesh, "its bind is a mesh pipeline's");
-        assert!(
-            lines
-                .last()
-                .unwrap()
-                .starts_with("mesh pipeline: draw entries: vertex made"),
-            "{lines:?}"
-        );
+        assert_eq!(lines.len(), 2, "a line a shader: {lines:?}");
+        let line = draw_line_of(bound.description);
+        let start = "mesh pipeline: draw entries: vertex made";
+        assert!(line.starts_with(start), "{line}");
         // Its description hands the GPU side the compute pass with the
         // assembly and pixel entries.
         let mut made = None;
@@ -2897,14 +2944,14 @@ pub(crate) mod tests {
             Some((
                 "assembly".to_string(),
                 Some("pixel".to_string()),
-                Some(("waves".to_string(), 77))
+                Some(("waves".to_string(), 4))
             ))
         );
-        // The same code as a vertex shader is other entries: not described
-        // from the mesh ones.
-        let graphics = graphics_stream(&MESH_CODE, FLOAT4, 0);
-        let (_, bound, gap) = of_stream(graphics.as_ptr() as u64, graphics.len() as u64);
-        assert!(gap.is_none() && bound.is_none(), "{bound:?}");
+        // The same code as a vertex shader is another pair: its entries are
+        // not the mesh ones.
+        let graphics = self::bound(carried_stream(graphics_stream(&MESH_CODE, FLOAT4, 0)));
+        let why = refused(graphics.expect("described").description);
+        assert!(why.starts_with("draw entries: vertex not read: "), "{why}");
     }
 
     /// A stream of `code` as a mesh (primitive) or vertex shader with no
@@ -2913,32 +2960,14 @@ pub(crate) mod tests {
     /// vertex or mesh entry of `code` alone, launched from no SGPR.
     fn described_depth_only(code: &'static [u8], mesh: bool, targets: &[u32]) -> Vec<u8> {
         use anaconda_pipeline::launch::StageMap;
-        use anaconda_shader::container::MeshEntry;
         let entry = DrawEntry {
-            hlsl: "depth".to_string(),
-            stops: Vec::new(),
-            handed_on: vec![HANDED_ON],
             user_sgprs: Ok(StageMap {
                 user_sgprs: 9,
                 sources: Vec::new(),
             }),
-            inputs: Ok(None),
-            setup: None,
-            fetch: None,
-            image: None,
-            unwritten: Vec::new(),
-            mesh: mesh.then(|| MeshEntry {
-                waves_hlsl: "waves".to_string(),
-                wave_dwords: 77,
-            }),
+            ..handing_on("depth", mesh.then_some("waves"))
         };
-        let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
-        // No pixel: keyed on no target formats.
-        draws
-            .entries
-            .entry((CodeHash::of(code), None, Vec::new(), mesh))
-            .or_insert_with(|| Ok(Arc::new(entries(Held::new(entry), None))));
-        drop(draws);
+        seed(code, mesh, Ok(None), None, entries(Held::new(entry), None));
         let tag = if mesh {
             PRIMITIVE_SHADER
         } else {
@@ -2949,8 +2978,7 @@ pub(crate) mod tests {
             stream.extend(target_record(target));
         }
         stream.extend(record(DEPTH_STENCIL_FORMAT, &[DEPTH_D32]));
-        stream.extend(state_records(CULL_NONE));
-        stream
+        carried_stream(stream)
     }
 
     /// What `stream`'s description hands the GPU side: the pixel entry,
@@ -2958,7 +2986,7 @@ pub(crate) mod tests {
     /// SGPR, the targets and the write mask of each.
     type Handed = (Option<String>, usize, bool, Option<u8>, Vec<u32>, Vec<u8>);
 
-    /// `stream` described, its line, and what its description hands the
+    /// `stream` described, its draw line, and what its description hands the
     /// GPU side.
     fn depth_only_described(stream: &[u8]) -> (recorded::Pipeline, String, Handed) {
         let (lines, bound, gap) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
@@ -2982,7 +3010,7 @@ pub(crate) mod tests {
             Ok(3)
         });
         assert_eq!(n, Ok(3));
-        (bound, lines.last().unwrap().clone(), handed.unwrap())
+        (bound, draw_line_of(bound.description), handed.unwrap())
     }
 
     #[test]
@@ -3089,16 +3117,8 @@ pub(crate) mod tests {
         use anaconda_pipeline::TOPOLOGY_LINE;
         use anaconda_shader::Setup;
         let entry = |setup: Option<Setup>| DrawEntry {
-            hlsl: String::new(),
-            stops: Vec::new(),
-            handed_on: vec![HANDED_ON],
-            user_sgprs: Err(LaunchRefusal::NotRead),
-            inputs: Ok(None),
             setup,
-            fetch: None,
-            image: None,
-            unwritten: Vec::new(),
-            mesh: None,
+            ..handing_on("", None)
         };
         let setup = Setup {
             read: vec![HANDED_ON],
@@ -3201,15 +3221,16 @@ pub(crate) mod tests {
                 (lines.last().unwrap().clone(), bound)
             });
         assert!(culled.1.state_carried && culled.1.rectangle_cull_ignored);
-        assert!(
-            culled.0.contains(", cull 1, ")
-                && culled.0.ends_with(
-                    "; rectangle list drawn with no culling, \
-                     asked for cull 3, front counter-clockwise false"
-                ),
-            "{}",
-            culled.0
+        let number = culled.1.description;
+        assert_eq!(
+            culled.0,
+            format!(
+                "description {number}: rectangle list drawn with no culling, \
+                 asked for cull 3, front counter-clockwise false"
+            )
         );
+        let line = draw_line_of(number);
+        assert!(line.contains(", cull 1, "), "{line}");
         let counter_clockwise = Rasterizer {
             cull_mode: CULL_BACK,
             front_counter_clockwise: true,
@@ -3234,7 +3255,7 @@ pub(crate) mod tests {
         let rectangles = rectangles.unwrap_or_else(|| panic!("{lines:?}"));
         assert!(rectangles.state_carried);
         assert_eq!(rectangles.topology_type, TOPOLOGY_RECTANGLE);
-        let line = lines.last().unwrap();
+        let line = draw_line_of(rectangles.description);
         assert!(
             line.contains(", geometry made for a rectangle list; "),
             "{line}"
@@ -3254,9 +3275,7 @@ pub(crate) mod tests {
         assert_eq!(seen, [(Some(geometry), TOPOLOGY_TRIANGLE, slots)]);
 
         // A triangle list of the same entries has none.
-        let mut stream = described_stream(0);
-        stream.extend(state_records(NONE));
-        let triangles = bound(stream).expect("entries made");
+        let triangles = bound(carried_stream(described_stream(0))).expect("described");
         assert_ne!(triangles.description, rectangles.description);
         seen.clear();
         let mut make = |p: &DrawPipeline<'_>| {
@@ -3314,13 +3333,22 @@ pub(crate) mod tests {
         // and the line says why.
         let stream = described_stream(0);
         let (lines, bare, _) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
-        let line = lines.last().unwrap();
-        let bare = bare.expect("entries made");
+        let bare = bare.expect("described");
         let said = format!(
-            "; description {}; no input layout; targets [{FLOAT4}], depth 0; launch not taken: \
-             the user-SGPR table was not read; state not carried: no blend record",
+            "description {}: state not carried: no blend record",
             bare.description
         );
+        assert_eq!(lines.last(), Some(&said));
+        // The carried one's draw line says what it is drawn with.
+        let at = DESCRIBED_CODE.as_ptr() as u64;
+        let said = format!(
+            "; description {}; vertex code 0x8 bytes at {at:#x}, pixel code 0x8 bytes at {at:#x}; \
+             no input layout; targets [{FLOAT4}], depth 0; launch not taken: \
+             the user-SGPR table was not read; depth test false function 2 write 0, \
+             stencil false, cull {NONE}, blend false write mask 0xf",
+            flat.description
+        );
+        let line = draw_line_of(flat.description);
         assert!(line.ends_with(&said), "{line}");
         assert!(!bare.state_carried);
         assert_ne!(bare.description, flat.description);
@@ -3358,7 +3386,7 @@ pub(crate) mod tests {
 
         let draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
         let (first, deep) = (&draws.descriptions[first], &draws.descriptions[deep]);
-        assert!(Arc::ptr_eq(&first.entries, &deep.entries));
+        assert!(Arc::ptr_eq(&first.pair, &deep.pair));
         assert_eq!((first.state.depth, deep.state.depth), (0, DEPTH));
         assert_eq!(first.state.targets, [FLOAT4]);
     }
@@ -3644,7 +3672,6 @@ pub(crate) mod tests {
             stops: Vec::new(),
             handed_on: Vec::new(),
             user_sgprs: Err(LaunchRefusal::NotRead),
-            inputs: Ok(None),
             setup: None,
             fetch: None,
             image: None,
@@ -3852,10 +3879,6 @@ pub(crate) mod tests {
         assert_eq!(of_stream(8, 16).0, ["no readable pipeline stream"]);
     }
 
-    /// Code only the input layout tests name: their layouts are seen with
-    /// its entries, and with no other test's.
-    static LAYOUT_CODE: [u8; 8] = *b"layouts!";
-
     /// An input layout record naming `count` elements at `elements`: a pad
     /// word, so the pointer is aligned, then the pointer and the count.
     fn layout_record(elements: u64, count: u32) -> Vec<u8> {
@@ -3892,12 +3915,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn each_input_layout_is_logged_once_and_named_on_the_draw_line() {
+    fn each_input_layout_is_logged_once_and_the_first_created_is_the_pairs() {
         use anaconda_shader::input::{R32G32B32_FLOAT, R8G8B8A8_UNORM};
         let name = name_buffer(b"LOGGEDONCE");
         let mut descs = element_desc(&name, 0, R32G32B32_FLOAT, 0);
         descs.extend(element_desc(&name, 1, R8G8B8A8_UNORM, APPEND_ALIGNED));
-        let mut stream = described_with(&LAYOUT_CODE, 0);
+        // Code no other test names, so no other layout is its first.
+        static CODE: [u8; 8] = *b"layouts!";
+        let mut stream = graphics_stream(&CODE, FLOAT4, 0);
         stream.extend(layout_record(descs.as_ptr() as u64, 2));
         let (lines, bound, _) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
         let logged = line_starting(&lines, "input layout ");
@@ -3912,13 +3937,18 @@ pub(crate) mod tests {
              append-aligned offsets 1, "
         );
         assert!(logged.starts_with(&said), "{logged}");
-        let named = format!("; input layout {number}");
-        assert!(lines.last().unwrap().contains(&named), "{lines:?}");
-        assert!(bound.is_some());
-        // Seen again: named, not logged.
-        let (lines, _, _) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
+        // Seen again: the same pipeline, not logged.
+        let (lines, again, _) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
         assert!(!lines.iter().any(|l| l.starts_with("input layout ")));
-        assert!(lines.last().unwrap().contains(&named), "{lines:?}");
+        assert_eq!(again, bound);
+        // A pipeline created later with other elements is the same
+        // description, whose entries are lowered with the first's.
+        let mut later = graphics_stream(&CODE, FLOAT4, 0);
+        later.extend(layout_record(descs.as_ptr() as u64, 1));
+        let later = self::bound(later).expect("described").description;
+        assert_eq!(later, bound.expect("described").description);
+        let (pair, _) = description(later);
+        assert_eq!(pair.layout.as_ref().map(|(n, _)| *n), Some(number));
     }
 
     #[test]
@@ -3934,7 +3964,7 @@ pub(crate) mod tests {
             ),
         ];
         for (record, why) in refused {
-            let mut stream = described_with(&LAYOUT_CODE, 0);
+            let mut stream = described_stream(0);
             stream.extend(record);
             let (lines, bound, _) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
             let logged = line_starting(&lines, "input layout ");
@@ -3948,7 +3978,7 @@ pub(crate) mod tests {
         // logged again.
         let elsewhere = [b'A'; MOST_SEMANTIC_BYTES];
         let elsewhere = element_desc(&elsewhere, 0, 0, 0);
-        let mut stream = described_with(&LAYOUT_CODE, 0);
+        let mut stream = described_stream(0);
         stream.extend(layout_record(elsewhere.as_ptr() as u64, 1));
         let (lines, _, _) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
         assert!(
@@ -3986,21 +4016,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_held_entry_keeps_its_texts_apart_and_shares_them() {
-        let entry = DrawEntry {
-            hlsl: "vertex text".to_string(),
-            stops: Vec::new(),
-            handed_on: Vec::new(),
-            user_sgprs: Err(LaunchRefusal::NotRead),
-            inputs: Ok(None),
-            setup: None,
-            fetch: None,
-            image: None,
-            unwritten: Vec::new(),
-            mesh: Some(anaconda_shader::container::MeshEntry {
-                waves_hlsl: "waves text".to_string(),
-                wave_dwords: 4,
-            }),
-        };
+        let entry = text_entry("vertex text", Some("waves text"));
         let held = Held::new(entry);
         assert!(held.hlsl.is_empty() && held.mesh.as_ref().unwrap().waves_hlsl.is_empty());
         assert_eq!(text_of(&held.text), "vertex text");
@@ -4025,55 +4041,6 @@ pub(crate) mod tests {
         ));
     }
 
-    #[test]
-    fn code_seen_with_a_second_layout_is_counted() {
-        let entry = DrawEntry {
-            hlsl: String::new(),
-            stops: Vec::new(),
-            handed_on: Vec::new(),
-            user_sgprs: Err(LaunchRefusal::NotRead),
-            inputs: Ok(None),
-            setup: None,
-            fetch: None,
-            image: None,
-            unwritten: Vec::new(),
-            mesh: None,
-        };
-        let mut draws = Draws {
-            entries: BTreeMap::new(),
-            descriptions: Vec::new(),
-            numbers: BTreeMap::new(),
-            layouts: BTreeMap::new(),
-            plans: BTreeMap::new(),
-            two_layouts: BTreeSet::new(),
-            lowerings: Lowerings::NONE,
-        };
-        let entry = Held::new(entry);
-        let (a, b) = (
-            Arc::new(entries(entry.clone(), Some(entry.clone()))),
-            Arc::new(entries(entry.clone(), Some(entry))),
-        );
-        assert_eq!(draws.layout_said(&a, Some(1)), "input layout 1");
-        assert_eq!(draws.layout_said(&a, Some(1)), "input layout 1");
-        assert_eq!(
-            draws.layout_said(&a, None),
-            "no input layout, its entries first seen with input layout 1; \
-             entries seen with two layouts 1"
-        );
-        assert_eq!(draws.layout_said(&b, None), "no input layout");
-        let second = draws.layout_said(&b, Some(2));
-        assert!(
-            second.ends_with("entries seen with two layouts 2"),
-            "{second}"
-        );
-        // The same code again counts once.
-        let again = draws.layout_said(&a, Some(3));
-        assert!(
-            again.ends_with("entries seen with two layouts 2"),
-            "{again}"
-        );
-    }
-
     /// `code`, as a pipeline's stream would have it read.
     fn read_code(code: &[u8]) -> ReadCode<'_> {
         ReadCode {
@@ -4088,53 +4055,35 @@ pub(crate) mod tests {
         let (vertex, pixel, other) = (b"halves v", b"halves p", b"halves o");
         let (vertex, pixel, other) = (read_code(vertex), read_code(pixel), read_code(other));
         let one = [ColourFormat::Abgr32];
-        let (made, lowered) = lowered_entries(vertex, Some(pixel), &one, 0, None, false);
-        let line = made.expect_err("not containers");
-        assert!(
-            line.starts_with("draw entries: vertex not read: "),
-            "{line}"
-        );
-        assert_eq!(lowered, (true, true));
-        // Another pixel shares the vertex half; the same pair shares both.
-        assert_eq!(
-            lowered_entries(vertex, Some(other), &one, 0, None, false).1,
-            (false, true)
-        );
-        let (again, lowered) = lowered_entries(vertex, Some(pixel), &one, 0, None, false);
-        assert_eq!(lowered, (false, false));
-        assert_eq!(again.expect_err("not containers"), line);
-        // Other formats or another layout are other halves.
-        let two = [ColourFormat::R32; 2];
-        assert_eq!(
-            lowered_entries(vertex, Some(pixel), &two, 0, None, false).1,
-            (false, true)
-        );
-        let layout = (usize::MAX, Ok(Vec::new()));
-        let lowered = lowered_entries(vertex, Some(pixel), &one, 0, Some(&layout), false).1;
-        assert_eq!(lowered, (true, false));
-    }
-
-    #[test]
-    fn the_halves_shared_are_said_once_every_so_many_pairs() {
-        let mut lowerings = Lowerings::NONE;
-        lowerings.pairs = LOWERINGS_LOGGED_EVERY - 1;
-        assert_eq!(lowerings.said(), None);
-        lowerings.pairs += 1;
-        lowerings.vertices = 3;
-        lowerings.pixels = 5;
-        let said = lowerings.said().expect("due");
-        assert_eq!(
-            said,
-            format!(
-                "draw entry halves after {LOWERINGS_LOGGED_EVERY} pairs: vertex lowered 3, \
-                 shared {}; pixel lowered 5, shared {}",
-                LOWERINGS_LOGGED_EVERY - 3,
-                LOWERINGS_LOGGED_EVERY - 5
+        let lower = |pixel, formats: &[_], layout| {
+            lowered_entries(vertex, Some(pixel), formats, 0, layout, false)
+                .expect_err("not containers")
+        };
+        // The halves of these codes lowered so far.
+        let halves = || {
+            let vertices = VERTICES.lock().unwrap_or_else(PoisonError::into_inner);
+            let pixels = PIXELS.lock().unwrap_or_else(PoisonError::into_inner);
+            let codes = [pixel.hash, other.hash];
+            (
+                vertices.keys().filter(|key| key.0 == vertex.hash).count(),
+                pixels.keys().filter(|key| codes.contains(&key.0)).count(),
             )
-        );
-        assert_eq!(lowerings.said(), None, "said once");
-        lowerings.pairs = 2 * LOWERINGS_LOGGED_EVERY + 1;
-        assert!(lowerings.said().is_some());
+        };
+        let line = lower(pixel, &one, None);
+        let start = "draw entries: vertex not read: ";
+        assert!(line.starts_with(start), "{line}");
+        assert_eq!(halves(), (1, 1));
+        // Another pixel shares the vertex half; the same pair shares both.
+        lower(other, &one, None);
+        assert_eq!(halves(), (1, 2));
+        assert_eq!(lower(pixel, &one, None), line);
+        assert_eq!(halves(), (1, 2));
+        // Other formats or another layout are other halves.
+        lower(pixel, &[ColourFormat::R32; 2], None);
+        assert_eq!(halves(), (1, 3));
+        let layout = (usize::MAX, Ok(Vec::new()));
+        lower(pixel, &one, Some(&layout));
+        assert_eq!(halves(), (2, 3));
     }
 
     static PLANNED_CODE: [u8; 8] = *b"planned!";
@@ -4167,11 +4116,16 @@ pub(crate) mod tests {
         let mut more = first.clone();
         more.extend(element_desc(&unused, 0, R32G32B32_FLOAT, LATER));
         let moved = element_desc(&name, 0, R32G32B32_FLOAT, LATER);
+        let count = |descs: &[u8]| (descs.len() / INPUT_ELEMENT_BYTES) as u32;
+        let (layout, _) = of_layout(first.as_ptr() as u64, count(&first));
+        let number = layout.0;
+        let inputs = Ok(Some((record, signature)));
+        let entry = || Held::new(handing_on("entry", None));
+        let made = entries(entry(), Some(entry()));
+        seed(&PLANNED_CODE, false, inputs, Some(layout), made);
         let pipeline = |descs: &[u8]| {
-            let inputs = Ok(Some((record.clone(), signature.clone())));
-            let mut stream = described_reading(&PLANNED_CODE, inputs, 0);
-            let count = (descs.len() / INPUT_ELEMENT_BYTES) as u32;
-            stream.extend(layout_record(descs.as_ptr() as u64, count));
+            let mut stream = carried_stream(graphics_stream(&PLANNED_CODE, FLOAT4, 0));
+            stream.extend(layout_record(descs.as_ptr() as u64, count(descs)));
             bound(stream).expect("described")
         };
         let planned = pipeline(&first);
@@ -4184,10 +4138,17 @@ pub(crate) mod tests {
         assert_eq!(other.description, planned.description);
         assert_eq!(unread.description, planned.description);
         let changed = other.plan_changed.expect("another plan");
-        assert!(changed.entries.is_some() && changed.pipeline.is_some());
-        assert_ne!(changed.entries, changed.pipeline);
+        assert_eq!(changed.entries, Some(number));
+        assert!(changed.pipeline.is_some_and(|n| n != number));
         // The first plan's pipelines are still not changed.
         assert_eq!(pipeline(&first).plan_changed, None);
+        // The draw line names the layout the entries are lowered with.
+        let line = draw_line_of(other.description);
+        let said = format!(
+            "; input layout {number}; vertex inputs: layout {number}; \
+             PLANNED0 -> register 0 -> v4-v6; slot 0 reads 12 bytes; "
+        );
+        assert!(line.contains(&said), "{line}");
     }
 
     #[test]

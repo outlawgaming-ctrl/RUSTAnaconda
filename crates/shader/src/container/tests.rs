@@ -1477,10 +1477,7 @@ fn a_primitive_shader_gets_a_mesh_entry_and_any_other_stage_none() {
     let launch = read(&primitive).unwrap().evidence.launch_sgprs();
     assert!(launch.is_ok());
     assert_eq!(made.user_sgprs, launch);
-    assert_eq!(
-        (made.inputs, made.fetch, made.setup),
-        (Ok(None), None, None)
-    );
+    assert_eq!((made.fetch, made.setup), (None, None));
 
     // A vertex shader's container is not a mesh shader's.
     let vertex = container_of(&fssm_with(&[VERTEX_SLOT], &record, &code, &tail));

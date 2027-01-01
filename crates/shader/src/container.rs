@@ -851,10 +851,6 @@ pub struct DrawEntry {
     /// container's user-SGPR table ([`Evidence::launch_sgprs`]), or why
     /// they are not taken.
     pub user_sgprs: Result<StageMap, LaunchRefusal>,
-    /// A vertex entry's input record and signature
-    /// ([`Evidence::vertex_inputs`]), or why they are not taken; none for
-    /// a shader with no fetch and for a pixel entry.
-    pub inputs: Result<Option<VertexInputs>, InputRefusal>,
     /// What a pixel entry takes from a setup geometry entry
     /// ([`Lowered::setup`]): `None` when it reads no I, J, P10 or P20, so
     /// needs none, and for a vertex entry.
@@ -863,8 +859,8 @@ pub struct DrawEntry {
     /// the call at dword 0 (design vertex-fetch.md F6), or why the entry
     /// is lowered without it, stopping there with `NO_CALLEE`; none when
     /// [`draw_entries`] was given no layout, for a shader with no fetch,
-    /// when `inputs` is refused (the refusal is there) and for a pixel
-    /// entry.
+    /// when its inputs are refused ([`Evidence::vertex_inputs`]) and for a
+    /// pixel entry.
     pub fetch: Option<Result<Fetch, InputRefusal>>,
     /// Where a pixel entry loads the T# of the image it samples
     /// ([`Lowered::image`]); none for a vertex entry, which is not made
@@ -967,15 +963,15 @@ pub fn vertex_entry(
             let evidence = &shader.evidence;
             let inputs = evidence.vertex_inputs();
             let (lowered, fetch) = vertex_lowering(&shader.program, &inputs, layout, limits.vertex);
-            ((evidence.launch_sgprs(), inputs, fetch), lowered)
+            ((evidence.launch_sgprs(), fetch), lowered)
         });
     // The pixel takes in what the vertex hands on (`Linkage::handed_on`).
     let handed_on = vertex.as_ref().ok().map(|(_, lowered)| lowered.handed_on());
-    let vertex = vertex.and_then(|((user_sgprs, inputs, fetch), lowered)| {
+    let vertex = vertex.and_then(|((user_sgprs, fetch), lowered)| {
         let launch = Launch {
             vertex_index: Some(VERTEX_INDEX),
         };
-        let made = entry(lowered.vertex(&launch), &lowered, user_sgprs, inputs);
+        let made = entry(lowered.vertex(&launch), &lowered, user_sgprs);
         made.map(|made| DrawEntry { fetch, ..made })
     });
     (vertex, handed_on)
@@ -1040,7 +1036,6 @@ pub fn pixel_entry(
             lowered.pixel(&linkage, &targets, &launch),
             &lowered,
             user_sgprs,
-            Ok(None),
         );
         made.map(|made| DrawEntry {
             setup,
@@ -1078,7 +1073,7 @@ pub fn mesh_entry(
     let handed_on = mesh.as_ref().ok().map(|(_, lowered)| lowered.handed_on());
     let mesh = mesh.and_then(|(user_sgprs, lowered)| {
         let waves_hlsl = lowered.mesh_waves().map_err(|e| format!("not made: {e}"))?;
-        let made = entry(crate::assembly(&lowered), &lowered, user_sgprs, Ok(None))?;
+        let made = entry(crate::assembly(&lowered), &lowered, user_sgprs)?;
         Ok(DrawEntry {
             mesh: Some(MeshEntry {
                 waves_hlsl,
@@ -1664,7 +1659,7 @@ pub fn compute_line(entry: &Result<ComputeEntry, ComputeNotMade>) -> String {
 /// place of the call ([`crate::lower_lane_fetching`]). A refused plan or
 /// scan is lowered as with no layout, stopping at dword 0 with
 /// `NO_CALLEE`, beside the refusal. No layout, no record or `inputs`
-/// refused (its refusal is said once, in `inputs`): no fetch is tried.
+/// refused (the api's draw line says why): no fetch is tried.
 /// Either way a lane stops at `step_limit` steps.
 pub(crate) fn vertex_lowering(
     program: &[u32],
@@ -1705,12 +1700,11 @@ fn stops_said(stops: &[Stop]) -> String {
 }
 
 /// The entry of `lowered` whose HLSL is `hlsl`, launched from
-/// `user_sgprs`, with the vertex `inputs`, or why it is not made.
+/// `user_sgprs`, or why it is not made.
 fn entry(
     hlsl: Result<String, DrawError>,
     lowered: &Lowered,
     user_sgprs: Result<StageMap, LaunchRefusal>,
-    inputs: Result<Option<VertexInputs>, InputRefusal>,
 ) -> Result<DrawEntry, String> {
     let hlsl = hlsl.map_err(|e| format!("not made: {e}"))?;
     Ok(DrawEntry {
@@ -1718,7 +1712,6 @@ fn entry(
         stops: lowered.stops().to_vec(),
         handed_on: lowered.handed_on(),
         user_sgprs,
-        inputs,
         setup: None,
         fetch: None,
         image: lowered.image(),

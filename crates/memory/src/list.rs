@@ -192,9 +192,11 @@ pub enum MeshGap {
     /// no depth format, so it draws nothing. No draw entries were tried;
     /// with a depth format it is described depth-only (§12.4 step 27).
     NoPixelShader,
-    /// Its draw entries were refused: no readable code, a target format
-    /// with no export format, a blend the entries cannot make, or the mesh
-    /// or pixel entry not made. Creation logs which, once a pipeline.
+    /// Its stream gives no draw entries: no readable code, a target format
+    /// with no export format, or a blend the entries cannot make. Creation
+    /// logs which, once a pipeline. One whose mesh or pixel entry cannot be
+    /// lowered is described, and found out at its first draw
+    /// (docs/shader-draw-form.md §12.4 step 74).
     EntriesRefused,
 }
 
@@ -613,7 +615,7 @@ pub enum Command {
     Pipeline(Pipeline),
     /// Slot 25 called with a pipeline the recording cannot describe: a
     /// compute pipeline whose code was not read, a graphics pipeline whose
-    /// draw entries were not made, or no pipeline object at all. It
+    /// stream gives no draw entries, or no pipeline object at all. It
     /// unbinds, so no draw or dispatch after it is made with the pipeline
     /// bound before it.
     NoPipeline,
@@ -623,12 +625,11 @@ pub enum Command {
     /// it (compute replay plan C3) and names the program when it logs them
     /// (docs/shader-draw-form.md §12.4 step 7).
     ComputePipeline(ComputePipeline),
-    /// Slot 25 called with a mesh pipeline whose draw entries were not
-    /// made: one whose stream holds the console's primitive shader record,
+    /// Slot 25 called with a mesh pipeline with no description: one whose stream holds the console's primitive shader record,
     /// which a mesh dispatch draws with (docs/shader-draw-form.md §12). It
     /// unbinds the graphics pipeline as [`Command::NoPipeline`] does; a
     /// draw after it and a mesh dispatch after it are refused by name. A
-    /// mesh pipeline whose entries were made binds as
+    /// mesh pipeline with a description binds as
     /// [`Command::Pipeline`], with [`Pipeline::mesh`] set. It carries why
     /// the pipeline has no description.
     MeshPipeline(MeshGap),

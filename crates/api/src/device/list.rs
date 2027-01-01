@@ -982,7 +982,7 @@ fn pipeline_state(on: bool, this: *const List, words: Words) -> u32 {
                 description: Some(d),
                 ..
             }) => Some(Command::Pipeline(*d)),
-            // A mesh pipeline whose entries were not made: its mesh
+            // A mesh pipeline with no description: its mesh
             // dispatches are recorded, and refused by replay by why
             // (§12, §12.4 step 25).
             Some(Pipeline {
@@ -990,8 +990,8 @@ fn pipeline_state(on: bool, this: *const List, words: Words) -> u32 {
                 ..
             }) => Some(Command::MeshPipeline(*gap)),
             _ => {
-                // Not a pipeline, or a graphics pipeline whose draw entries
-                // were not made: the call stays unserved, and the unbind is
+                // Not a pipeline, or a graphics pipeline whose stream gives
+                // no draw entries: the call stays unserved, and the unbind is
                 // recorded so no replayed draw uses the pipeline bound before
                 // it.
                 r.push(Command::NoPipeline);

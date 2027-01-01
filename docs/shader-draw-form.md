@@ -970,8 +970,8 @@ and no list field set, so no command copies fields.
   target formats, depth format, topology, samples, and the state the host
   carries or why it carries none) in `anaconda-api`'s shader module.
   Descriptions are shared, and `DRAWS` stays the only entry cache.
-  Lowering stays at creation, because the title may free its shader code
-  later. `container::draw_entries` lowers the pixel code patched for the
+  Lowering waits for the first draw (§12.4 step 74), from a copy of the
+  code, because the title may free its own. `container::draw_entries` lowers the pixel code patched for the
   bound targets' export formats (`ConsoleShader::patched_program`, §8
   step 6), and also hands back each entry's stop table (built, §9.9
   step 3).
@@ -1013,6 +1013,7 @@ method is proven.
   the number of draws that waited for a compile, and the run summary prints
   it. The count must reach zero with preload (design §3). A disk cache of
   compiled shaders under `ANACONDA_WORK` (never in git) is the preload.
+  Its entries are lowered by the same first use (§12.4 step 74).
   `ANACONDA_DRAW_PIPELINES` keeps its meaning: make every pipeline at
   creation, as a preload check.
 - The host side is a replayer owned by `TitleHeaps`. It keeps the
@@ -1303,7 +1304,9 @@ method is proven.
 - New `ANACONDA_SHADER_SURVEY`: `Kind::Debug`, a flag, off by default. On,
   the survey (§10) is made and logged the first time each distinct shader
   is seen, and the shader's own line says what stops it (§12.4 step 72):
-  two passes over the shader, so it slows the start. It has no hatch: it
+  two passes over the shader, so it slows the start. Every pipeline's draw
+  entries are then made and their draw line logged at creation, not at the
+  first draw (§12.4 step 74). It has no hatch: it
   skips, forces and approximates nothing, and the entries made are the
   same either way.
 
@@ -1542,9 +1545,8 @@ Runs happen on real hardware, and their logs stay out of git.
    a strip cut value and a console record. The input layout is not
    carried or keyed: its element descs (`anaconda_pipeline::InputElement`)
    are copied inside the title's create call, each distinct layout is
-   logged once with a number and the draw line names it, and entries
-   seen with two layouts and append-aligned offsets over distinct layouts
-   are counted on the log (vertex fetch 1). A name is logged escaped, and
+   logged once with a number and the draw line names it, and append-aligned
+   offsets over distinct layouts are counted on the log (vertex fetch 1). A name is logged escaped, and
    a refusal is keyed without its address so it is logged once. A layout that cannot be read (more than 32 elements,
    an unreadable array or name, a name with no end within 64 bytes) is
    logged as not read and the pipeline is still described. A fetching
@@ -1557,7 +1559,7 @@ Runs happen on real hardware, and their logs stay out of git.
    description keeps the result, so pipelines that differ only in state
    get different numbers, and the pipeline object keeps whether the state
    is carried for the pipeline command. A description whose state is not
-   carried gets a draw line that says why, makes no host pipeline, and
+   carried gets a line at creation that says why, makes no host pipeline, and
    under `ANACONDA_DRAW_PIPELINES` counts `Hatch::PipelineMissing` once
    for the pipeline; each draw recorded with it still counts
    `Hatch::DrawDropped`. `anaconda_d3d12::gpu::draw::pipeline` takes the
@@ -7455,3 +7457,46 @@ compute, and drawn from what the waves exported.
     the game. To read from the next run: the write surveys' and the entries'
     totals on the `[measure] title calls` line, and that the launch lines end
     as before.
+74. Built: a pipeline's draw entries are lowered at its first draw. The title
+    makes some 80,000 graphics pipelines while it loads, and the host lowered
+    the shaders of each new pair inside the create call, which the title waits
+    for: 267.4 s of run 337's 298.7 s of graphics creates. Run 334 made 24,059
+    pairs, and the host was asked for 376 descriptions. A create call now keeps
+    a copy of both codes (the title may free or reuse its own), reads the
+    vertex inputs, plans the fetch and gives the description its number. The
+    first draw that asks for the description lowers the entries, on the thread
+    that replays, holding neither `DRAWS` nor the map of a shared half while it
+    lowers; every other description of the pair takes the same entries, or the
+    same refusal. A run that surveys its shaders, or whose GPU makes draw
+    pipelines, still does it in the create call.
+    What changes with it:
+    - A pipeline whose entries cannot be lowered now has a number (1,122 create
+      calls in run 334), so numbers above it shift against older runs. Its
+      draws are refused `PipelineNotMade`, logged once with why, and no longer
+      for having no pipeline bound; a mesh pipeline's dispatches are refused
+      the same way. Only a refusal the stream itself shows (no readable code, a
+      target format with no export format, a dual-source blend over other than
+      one target) still leaves a pipeline with no description.
+    - The draw line comes once a description, when its entries are first asked
+      for, and names both codes by length and address as the `[shader]` lines
+      do. The create call keeps one line for a state not carried and one for a
+      culling not applied, each with the description's number. A changed fetch
+      plan is said where its draws are dropped, as before.
+    - Two counts that no longer guard anything are gone with their lines: code
+      seen with a second input layout (0 in run 334; a changed plan is still
+      found and its draws dropped) and how many pairs share a lowered half.
+    The copies are kept for the run. They come to at most about 131 MiB by run
+    334's counts, where 127 MiB were already kept to lower dropped texts again.
+    The first draw now waits for the lowering. Run 334 already did this, for a
+    worse reason: texts made at creation were dropped to keep the text bound and
+    lowered again at their draws, 1,093 of them by 249 s, a mesh shader twice,
+    once for each of its two texts. Proof: compiled for Linux and Windows; unit
+    tests that a create call lowers nothing and two draws lower once, that the
+    copy outlives the title's code, that the first layout created is the one
+    lowered with, that a state not carried is said and counted at creation, and
+    that a run which makes draw pipelines makes them there, each seen failing
+    without its rule. Not run in the game. To read from the next run: `draw
+    entries` on the `[measure] title calls` line (how many, in all, and the
+    longest, which is the longest wait inside an execute), the graphics
+    creates' total, the texts dropped and made again (near 0), the Rust heap,
+    and when the title's states 1, 3 and 11 come.

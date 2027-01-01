@@ -974,7 +974,10 @@ pub struct ComputeProgram {
 pub trait Descriptions: Send + Sync {
     /// Hands description `description`'s draw pipeline to `make` and gives
     /// back what it made, or says why the description has none: no
-    /// description has that number, or the host does not carry its state.
+    /// description has that number, the host does not carry its state, or
+    /// its entries cannot be made. They are lowered by the first call that
+    /// needs them, on the calling thread (docs/shader-draw-form.md §12.4
+    /// step 74).
     fn make(
         &self,
         description: usize,
