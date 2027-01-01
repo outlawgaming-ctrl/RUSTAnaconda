@@ -2342,6 +2342,20 @@ fn a_dispatch_stores_to_an_image_of_each_shape_and_the_next_reads_it() {
         let executed = title.execute_all(&[&storing, &reading]);
         assert_eq!(counted(executed), (2, 0, 0), "{shape:?}");
         assert_eq!(sum(), all, "{shape:?}");
+        if shape == Shape::Volume {
+            let held = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+            let made = title.heaps().host_target(resource).unwrap();
+            let level_0 = Readback::of_state::<CHANNELS>(&gpu, &made, held);
+            let texels = level_0.iter().enumerate();
+            let left: Vec<_> = texels.filter(|(_, texel)| **texel != [0; 4]).collect();
+            let some = &left[..left.len().min(8)];
+            assert!(
+                left.is_empty(),
+                "{} of {}: {some:x?}",
+                left.len(),
+                level_0.len()
+            );
+        }
         assert_eq!(counted(title.execute(&apart)), (1, 1, 0), "{shape:?}");
         assert_eq!(sum(), all + left, "{shape:?}");
     }

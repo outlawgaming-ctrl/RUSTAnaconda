@@ -3725,7 +3725,7 @@ impl DrawResolver {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::gpu::blit::{blob_bytes, transition};
+    use crate::gpu::blit::{blob_bytes, copy_level, transition, uploaded};
     use crate::gpu::draw::{
         compile, compute_pipeline, compute_root_signature, COMPUTE_IMAGE_ROOT, COMPUTE_WAVES_ROOT,
     };
@@ -4112,6 +4112,76 @@ pub(super) mod tests {
             let [across, down, slices] = size;
             let want = [across, down, slices, 2, 7.5f32.to_bits()];
             assert_eq!(seen, want, "{shape:?}");
+        }
+    }
+
+    /// What this proves (docs/shader-draw-form.md §12.4, 102): a texture is
+    /// made with 0 in every level and slice, also over memory that another
+    /// texture held before it.
+    #[test]
+    fn a_texture_is_made_with_zeros_over_memory_used_before() {
+        const RGBA32F: u32 = 2;
+        const ROUNDS: usize = 4;
+        let gpu = Arc::new(require_gpu!(warp()));
+        let device = gpu.device();
+        let state = D3D12_RESOURCE_STATE_COPY_DEST;
+        for shape in SHAPES {
+            let key = viewed_key(&shaped(1, shape, RGBA32F));
+            let make = || {
+                let made = texture(device, key, true, |_| state.0 as u32);
+                made.unwrap().0
+            };
+            let first = make();
+            // SAFETY: a live texture.
+            let desc = unsafe { first.GetDesc() };
+            let slices = if shape == Shape::Layers {
+                desc.DepthOrArraySize
+            } else {
+                1
+            };
+            let count = u32::from(desc.MipLevels * slices);
+            let mut rows = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
+            let mut bytes = 0;
+            // SAFETY: a live device; `rows` has one for each subresource.
+            unsafe {
+                let rows = Some(rows.as_mut_ptr());
+                device.GetCopyableFootprints(
+                    &desc,
+                    0,
+                    count,
+                    0,
+                    rows,
+                    None,
+                    None,
+                    Some(&mut bytes),
+                );
+            }
+            let used = uploaded(device, &vec![1e30f32.to_bits(); bytes as usize / 4]).unwrap();
+            let none = D3D12_RESOURCE_STATE_COMMON;
+            let heap = D3D12_HEAP_TYPE_DEFAULT;
+            let mut held = Some(first);
+            for round in 0..ROUNDS {
+                let made = held.take().unwrap_or_else(make);
+                let seen = committed(device, heap, &buffer_desc(bytes), none, None).unwrap();
+                // SAFETY: each resource lives until the GPU has run the list.
+                run_once(&gpu, |list| unsafe {
+                    for (n, &rows) in (0..).zip(&rows) {
+                        replay::record_copies(list, &made, n, state, &seen, &[(rows, None)]);
+                        copy_level(list, (&used, rows), (&made, n));
+                    }
+                })
+                .unwrap();
+                let seen = read_back(&gpu, &seen, 0, bytes as usize).unwrap();
+                let seen = seen.chunks_exact(4).enumerate();
+                let left: Vec<_> = seen.filter(|(_, dword)| **dword != [0; 4]).collect();
+                assert!(
+                    left.is_empty(),
+                    "{shape:?}, texture {round}: {} of {} dwords are not 0, the first {:x?}",
+                    left.len(),
+                    bytes / 4,
+                    &left[..left.len().min(8)],
+                );
+            }
         }
     }
 
