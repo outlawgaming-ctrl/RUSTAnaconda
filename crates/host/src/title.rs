@@ -741,7 +741,7 @@ fn memory_line(
         ("lowered again", Holder::Count(text.rebuilt)),
         ("lost", Holder::Count(text.lost)),
         (
-            "shader code kept",
+            "shader code",
             Holder::Objects {
                 count: text.code_kept,
                 bytes: text.code_bytes as u64,
@@ -996,7 +996,7 @@ mod tests {
                 && line.contains(", committed waiting to free ")
                 && line.contains(", draw text ")
                 && line.contains(", draw texts dropped ")
-                && line.contains(", shader code kept ")
+                && line.contains(", shader code 0 kept in ")
                 && !line.contains("host text")
                 && !line.contains("host keys")
                 && !line.contains("VRAM"),

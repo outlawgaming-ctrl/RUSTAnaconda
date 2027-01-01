@@ -3557,9 +3557,12 @@ pub(crate) mod tests {
 
     #[test]
     fn a_compute_program_s_lowering_is_handed_out_once_with_its_own_code() {
+        // `s_load_dwordx8 s[4:11], s[0:1], 0x20`, whose memory may not be
+        // given.
+        const LOADS: [u32; 3] = [0xf40c_0100, 0xfa00_0020, ENDPGM];
         // Numbers no other test gives.
         let [program, surveyed, refused] = [0xd, 0xc, 0xb].map(|n| usize::MAX - n);
-        let mut title = one_wave_compute(&[ENDPGM]);
+        let mut title = one_wave_compute(&LOADS);
         let len = title.len();
         let ((pipeline, _), lines) = compute_form(program, &title, false);
         assert_eq!(pipeline.form, recorded::ComputeForm::Waves);
@@ -3579,7 +3582,12 @@ pub(crate) mod tests {
         let again = Described.compute(program).err().unwrap();
         assert!(again.ends_with("or taken before"), "{again}");
         let made = (lowering.lower)().unwrap();
-        assert_eq!((made.program, made.threads), (vec![ENDPGM], 64));
+        assert_eq!((made.program, made.threads), (LOADS.to_vec(), 64));
+        let [slot] = made.not_given_stops[..] else {
+            panic!("its one load: {:?}", made.stop_names);
+        };
+        let why = "a load from memory the wave was not given";
+        assert!(made.stop_names[slot].contains(why), "{:?}", made.stop_names);
         // A program with no entry to lower leaves no code.
         compute_form(refused, b"DXBC", false);
         assert!(Described.compute(refused).is_err());

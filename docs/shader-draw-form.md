@@ -7572,7 +7572,8 @@ compute, and drawn from what the waves exported.
       `Hatch::ComputeEntryRebuilt` and `Hatch::ComputeCompileDeferred`. The RAM
       cap's shed drops draw text only.
     - In the log, `compute entry made` comes from the job, so only for programs a
-      dispatch used (in a survey run the create call says it too). The tally says
+      dispatch used (in the two kinds of run above the create call says it too).
+      The tally says
       how many programs have an entry (`with an entry`). `compute entries` is gone
       from the title calls line. From the measure lines went `compute entries
       left`, `compute entries compiled again`, the key bytes `compiled`, `compute

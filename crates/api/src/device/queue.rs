@@ -1051,10 +1051,10 @@ mod tests {
                 zero.repeat(6)
             )
         );
-        // Past the program's cap a dispatch of a program whose entry was
-        // made is still read, for the buffers its slots name; one whose
-        // entry was not made is too, for what it may write; one after a
-        // mark is not.
+        // Past the program's cap a dispatch of a program that has an entry
+        // is still read, for the buffers its slots name; one of a program
+        // that has none is too, for what it may write; one after a mark is
+        // not.
         for _ in 1..anaconda_memory::list::replay::DISPATCHES_LOGGED_EACH {
             hand_over(&Fake::default(), &[list(&commands)], &HatchTally::new());
         }

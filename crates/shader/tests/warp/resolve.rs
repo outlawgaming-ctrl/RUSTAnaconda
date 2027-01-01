@@ -1100,6 +1100,7 @@ fn compute_pipelines_compiled_aside_refuse_dispatches_until_done() {
     // Asked for while program 0's entry compiles: a job of its own, whose
     // program is given that one's state.
     let twin = computes.compute(SAME_ENTRY, &program).map(|_| ());
+    assert_eq!(twin, compiling);
     let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
     let mut made_when_done = |n| loop {
         match computes.compute(n, &program) {
@@ -1114,13 +1115,7 @@ fn compute_pipelines_compiled_aside_refuse_dispatches_until_done() {
     let Ok((same, _)) = made else {
         panic!("compute program {SAME_ENTRY} not made: {:?}", made.err());
     };
-    // Not compiling only when its state was already made.
-    assert!(twin == compiling || twin == Ok(()), "{twin:?}");
-    assert_eq!(
-        same.waited,
-        twin == compiling,
-        "made by the call that found it"
-    );
+    assert!(same.waited, "made by the call that found it");
     let made = made_when_done(0);
     let Ok((first, _)) = made else {
         panic!("compute program 0 not made: {:?}", made.err());
