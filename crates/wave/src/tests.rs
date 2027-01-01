@@ -27,8 +27,8 @@ use crate::memory::{
 };
 use crate::mesh::{MESSAGE, SECOND_ALLOC};
 use crate::scalar::{
-    extracted, extracted_signed, COMPARE_CONSTANT, COUNTER_WAITS, FIELD_WIDTH, MODE_HALF_ROUND,
-    MODE_ROUND, PURE, REGISTER_BITS, SIGNED_FIELD_END,
+    extracted, extracted_signed, COMPARE_CONSTANT, COUNTER_WAITS, FIELD_WIDTH, MODE_DENORMALS_KEPT,
+    MODE_HALF_ROUND, MODE_ROUND, PURE, REGISTER_BITS, SIGNED_FIELD_END,
 };
 use crate::store::{ATOMIC_RETURN, READ_ONLY, SHARED_BARRIER, STORE_CHANNELS, STORE_SELECT};
 use crate::vector::{plain, COMPARES, LANEWISE};
@@ -4889,6 +4889,82 @@ const FLOAT_CASES: &[FloatCase] = &[
             ([0xffff_ffff, 0, 0], Ok(0)),
         ],
     ),
+    // The output modifier, before the clamp: a zero loses its sign, a result
+    // past the largest float is an infinity, and halving stops at the
+    // smallest normal, as every result does, and for an infinity.
+    (
+        ("v_add_f32_e64 v1, v0, v2 mul:2", &[0xd5030001, 0x08020500]),
+        &[
+            ([F1_5, F2_5, 0], Ok(0x4100_0000)),
+            ([MINUS, MINUS, 0], Ok(0)),
+            ([0x7f00_0000, 0, 0], Ok(INFINITE)),
+            ([INFINITE | MINUS, F1, 0], Ok(INFINITE | MINUS)),
+            ([NAN, F1, 0], Err(float::NAN)),
+        ],
+    ),
+    (
+        (
+            "v_sub_f32_e64 v1, v0, -|v2| mul:4",
+            &[0xd5040201, 0x50020500],
+        ),
+        &[([F1_5 | MINUS, F2_5, 0], Ok(0x4080_0000))],
+    ),
+    (
+        (
+            "v_add_f32_e64 v1, v0, v2 clamp mul:2",
+            &[0xd5038001, 0x08020500],
+        ),
+        &[
+            ([F0_5, 0x3e80_0000, 0], Ok(F1)),
+            ([0x3e00_0000, 0x3e00_0000, 0], Ok(F0_5)),
+            ([MINUS, MINUS, 0], Ok(0)),
+        ],
+    ),
+    (
+        ("v_max_f32_e64 v1, v0, v2 mul:4", &[0xd5100001, 0x10020500]),
+        &[
+            ([0x0080_0000, 0, 0], Ok(0x0180_0000)),
+            ([0xff7f_ffff, 0xff7f_ffff, 0], Ok(INFINITE | MINUS)),
+            ([MINUS, MINUS, 0], Ok(0)),
+        ],
+    ),
+    // Halved to the smallest normal itself, and to the next float.
+    (
+        ("v_max_f32_e64 v1, v0, v2 div:2", &[0xd5100001, 0x18020500]),
+        &[
+            ([0x0100_0000, 0x8080_0000, 0], Err(float::DENORMAL)),
+            ([0x0100_0001, 0x8080_0000, 0], Ok(0x0080_0001)),
+        ],
+    ),
+    (
+        ("v_mul_f32_e64 v1, v0, v2 div:2", &[0xd5080001, 0x18020500]),
+        &[
+            ([F1_5, F2_5, 0], Ok(0x3ff0_0000)),
+            ([0x8100_0001, F1, 0], Ok(0x8080_0001)),
+            ([0x0100_0000, F1, 0], Err(float::DENORMAL)),
+            ([INFINITE, F1, 0], Err(float::HALVED_INFINITY)),
+            ([0x7f00_0000, F2_5 | MINUS, 0], Err(float::HALVED_INFINITY)),
+        ],
+    ),
+    (
+        (
+            "v_fma_f32 v1, v0, v2, v3 clamp mul:4",
+            &[0xd54b8001, 0x140e0500],
+        ),
+        &[([F0_5, 0x3e80_0000, 0], Ok(F0_5))],
+    ),
+    (
+        ("v_fmac_f32_e64 v1, v0, v2 div:2", &[0xd52b0001, 0x18020500]),
+        &[([F1_5, F2_5, F0_5], Ok(0x4008_0000))],
+    ),
+    (
+        ("v_cvt_f32_i32_e64 v1, v0 mul:2", &[0xd5850001, 0x08000100]),
+        &[([3, 0, 0], Ok(0x40c0_0000)), ([0, 0, 0], Ok(0))],
+    ),
+    (
+        ("v_rcp_f32_e64 v1, v0 div:2", &[0xd5aa0001, 0x18000100]),
+        &[([F0_5, 0, 0], Ok(F1))],
+    ),
     // Constants and scalars as sources: 1.0 + 2.5; 1.5 times VCC's low
     // dword, and plus it; the median of a value, 0 and 1.0.
     (
@@ -5188,9 +5264,9 @@ fn float_modifiers_not_applied_are_refused_whatever_the_wave_holds() {
             ("v_fma_f32 v1, v0, v2, ttmp0", &[0xd54b0001, 0x01b20500]),
             Refusal::Operand,
         ),
-        // The hardware ignores omod under one float mode.
+        // An output modifier of an integer result.
         (
-            ("v_add_f32_e64 v1, v0, v2 mul:2", &[0xd5030001, 0x08020500]),
+            ("v_cvt_i32_f32_e64 v1, v0 mul:2", &[0xd5880001, 0x08000100]),
             Refusal::Modifier("omod"),
         ),
         // A clamp of an integer result, and of a compare, where it asks
@@ -5273,14 +5349,16 @@ fn the_first_lane_to_refuse_names_the_stop() {
 fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
     let misaligned = Refusal::Unestablished("a misaligned SGPR tuple");
     let dpp16_source_mods = Refusal::Modifier("DPP16 source neg or abs");
-    let cases: [(Line, Refusal); 46] = [
+    let cases: [(Line, Refusal); 47] = [
         (("v_sin_f16_e32 v0, v1", &[0x7e00c101]), Refusal::Opcode),
         // Hardware register writes: a single-float round mode other than
-        // nearest even, MODE bits past 7, another register, and the
+        // nearest even, single-float denormals kept in results, MODE bits
+        // past 7, another register, and the
         // forms that read or write a register's value.
         (SETREG_ROUND_UP, MODE_ROUND),
         (SETREG_ROUND_BIT_1, MODE_ROUND),
         (SETREG_TOWARD_ZERO, MODE_ROUND),
+        (SETREG_SINGLE_KEPT, MODE_DENORMALS_KEPT),
         (SETREG_MODE_10, REGISTER_BITS),
         (SETREG_MODE_BIT_8, REGISTER_BITS),
         (SETREG_MODE_WHOLE, REGISTER_BITS),
@@ -5501,18 +5579,19 @@ fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
     }
 }
 
-/// `s_setreg_imm32_b32` writes of MODE (id 1) that run: round and
-/// denormal modes nearest even and kept, of both precisions; literal bits
+/// `s_setreg_imm32_b32` writes of MODE (id 1) that run: round modes nearest
+/// even, and denormals kept of both precisions but in single-float
+/// results; literal bits
 /// past the size, which are not written; the half and double round mode
 /// toward zero, and to nearest even; the single-float denormal mode
 /// flushing both ways; bit 1 of the single-float round mode cleared.
-const SETREG_MODE_F0: Line = (
-    "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 8), 0xf0",
-    &[0xba803801, 0x000000f0],
+const SETREG_MODE_D0: Line = (
+    "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 8), 0xd0",
+    &[0xba803801, 0x000000d0],
 );
 const SETREG_MODE_HIGH_LITERAL: Line = (
-    "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 8), 0x3f0",
-    &[0xba803801, 0x000003f0],
+    "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 8), 0x3d0",
+    &[0xba803801, 0x000003d0],
 );
 const SETREG_HALF_ROUND: Line = (
     "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2), 3",
@@ -5531,7 +5610,8 @@ const SETREG_ROUND_BIT_1_CLEAR: Line = (
     &[0xba800041, 0x00000000],
 );
 /// Writes refused: the single-float round mode toward +infinity, toward
-/// -infinity by its bit 1 alone, and toward zero; MODE bits 9:0, bit 8,
+/// -infinity by its bit 1 alone, and toward zero; single-float denormals
+/// kept in results; MODE bits 9:0, bit 8,
 /// all 32; TRAPSTS (id 3); a register's value written and read.
 const SETREG_ROUND_UP: Line = (
     "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 8), 0xf1",
@@ -5544,6 +5624,10 @@ const SETREG_ROUND_BIT_1: Line = (
 const SETREG_TOWARD_ZERO: Line = (
     "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 2), 3",
     &[0xba800801, 0x00000003],
+);
+const SETREG_SINGLE_KEPT: Line = (
+    "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 5, 1), 1",
+    &[0xba800141, 0x00000001],
 );
 const SETREG_MODE_10: Line = (
     "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 10), 0",
@@ -5575,7 +5659,7 @@ const GETREG_MODE: Line = ("s_getreg_b32 s0, hwreg(HW_REG_MODE, 0, 8)", &[0xb900
 #[test]
 fn a_mode_write_that_keeps_single_floats_nearest_even_runs_and_changes_nothing() {
     for line in [
-        SETREG_MODE_F0,
+        SETREG_MODE_D0,
         SETREG_MODE_HIGH_LITERAL,
         SETREG_HALF_NEAREST,
         SETREG_SINGLE_FLUSH,
@@ -5595,7 +5679,8 @@ fn a_mode_write_that_keeps_single_floats_nearest_even_runs_and_changes_nothing()
 /// What a write of `literal` to `size` bits of hardware register `id` from
 /// bit `offset` does, bit by bit: it runs when it writes the flat scratch
 /// base, or only MODE bits 7:0, no set bit to the single-float round mode,
-/// bits 1:0, and both bits of the half-float one, 3:2, alike or neither.
+/// bits 1:0, nor to the one that keeps single-float denormals in results,
+/// 5, and both bits of the half-float one, 3:2, alike or neither.
 fn mode_write_expected(id: u32, offset: u32, size: u32, literal: u32) -> Option<Refusal> {
     const MODE: u32 = 1;
     const MODE_FIELDS: u32 = 8;
@@ -5616,6 +5701,9 @@ fn mode_write_expected(id: u32, offset: u32, size: u32, literal: u32) -> Option<
         let held = (offset..offset + size).contains(&bit);
         held.then(|| literal >> (bit - offset) & 1)
     };
+    if written(5) == Some(1) {
+        return Some(MODE_DENORMALS_KEPT);
+    }
     (written(2) != written(3)).then_some(MODE_HALF_ROUND)
 }
 

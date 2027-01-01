@@ -1340,6 +1340,8 @@ const MULTIPLY: &[u32] = &[0x1002_0500];
 const FUSED: &[u32] = &[0xd54b_0001, 0x040e_0500];
 const FUSED_ONTO: &[u32] = &[0x5602_0500];
 const LEAST: &[u32] = &[0xd551_0001, 0x040e_0500];
+/// `v_max_f32_e64 v1, v0, v2 mul:4`.
+const LARGER_TIMES_4: &[u32] = &[0xd510_0001, 0x1002_0500];
 /// `v_sqrt_f32_e32 v1, v0` and `v_rcp_f32_e32 v1, v0`.
 const ROOT: &[u32] = &[0x7e02_6700];
 const RECIPROCAL: &[u32] = &[0x7e02_5500];
@@ -1378,8 +1380,10 @@ fn a_shader_that_rounds_or_stands_in_says_so() {
         (SINE, vec!["v_sin_f32_e32"]),
         (COSINE, vec!["v_cos_f32_e32"]),
         (MIXED, vec!["v_fma_mix_f32"]),
-        // A minimum is exact whatever the float mode.
+        // A minimum and a maximum are exact whatever the float mode, but
+        // whether the output modifier applies is the mode's.
         (LEAST, vec![]),
+        (LARGER_TIMES_4, vec!["v_max_f32_e64"]),
         // An interpolation rounds once as a fused sum; a copy is exact.
         (INTERPOLATE_P1, vec!["v_interp_p1_f32_e32"]),
         (INTERPOLATE_P2, vec!["v_interp_p2_f32_e32"]),

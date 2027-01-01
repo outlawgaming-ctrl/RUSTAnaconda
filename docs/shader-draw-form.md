@@ -422,9 +422,10 @@ A float instruction has a stop for each refusal its values can bring
 (`anaconda_wave::float`): a NaN, a denormal or a result at or below the
 smallest normal, zeros of both signs in a minimum, maximum or median or a
 clamp of -0, a fraction that rounds to 1.0, a float past the range of the
-integer it is converted to. Each is a slot of the buffer, none to four an
-instruction (a compare has at most the denormal's, an integer made a
-float none), and in a wave the first lane to refuse names the stop. They
+integer it is converted to, an infinity that the output modifier halves. Each is a slot of the buffer, none to four an
+instruction, before its clamp and output modifier (a compare has at most
+the denormal's, an integer made a float none), and in a wave the first lane
+to refuse names the stop. They
 go when the program resource register, which holds the console's float
 mode, reaches the launch block (`Launch`); until then a program's float
 work is done only for the values whose result does not depend on that
@@ -472,21 +473,24 @@ through a table of 128 entries (`TYPED_FACTS`) and an MTBUF load's as a
 constant, and normalizes by constant shifts only.
 
 A write of the float mode (`s_setreg_imm32_b32`, the shader resources
-plan's D5) runs when it writes only MODE bits 7:0 and leaves single floats
-rounding to nearest even, which the float work assumes. Of those bits the
+plan's D5) runs when it writes only MODE bits 7:0, leaves single floats
+rounding to nearest even and does not keep their denormals in results, which
+the float work assumes. Of those bits the
 shader keeps one field, the round mode of half and double floats (bits
 3:2; step 85), as a dword that says whether half floats round toward zero:
 the title's only writes set that field alone, to nearest even or toward
 zero (run 82's survey). `v_cvt_f16_f32`, `v_interp_p2_f16` and the
 `v_fma_mixlo_f16` and `v_fma_mixhi_f16` of step 95 round
-by it, and a launch is taken to give nearest even (§11.9). The
+by it, and a launch is taken to give nearest even (§11.9). The rest of the
 denormal fields it does not read: denormals in and out of float arithmetic
 stop by value, and a half denormal is kept, counted as approximate. Every
 other write stops every wave that reaches it, with the instruction
 (its register, bits and literal) in the stop's text
 (`anaconda_wave::scalar`): `MODE_ROUND` for a single-float round mode
 other than nearest even, `MODE_HALF_ROUND` for a half-float one that is
-neither of the two or a write of one of its bits, and `REGISTER_BITS` for
+neither of the two or a write of one of its bits, `MODE_DENORMALS_KEPT` for
+a mode that keeps single-float denormals in results (step 97), and
+`REGISTER_BITS` for
 another register, MODE bits above 7 or a range reaching past them.
 `s_setreg_b32` and `s_getreg_b32` are not run. The mode at launch is not
 known, so a shader that rounds stays counted as approximate below.
@@ -494,12 +498,13 @@ known, so a shader that rounds stays counted as approximate below.
 A shader that holds a float result that is not established says so
 (`Lowered::approximations`), and each read of a wave's or a draw's outcome
 counts it once as `Hatch::ShaderApproximate`, whether or not a lane ran
-the instruction. There are three kinds: a result that rounds (sums,
+the instruction. There are four kinds: a result that rounds (sums,
 products, the fused multiply-add, the fraction, an integer made a float),
 on the assumption that the console rounds to nearest even; a conversion to
 or from a half float or a pack of two, on the assumption that the console
-keeps half denormals and a NaN's payload (`vector::rests_on_half_mode`);
-and the
+keeps half denormals and a NaN's payload (`vector::rests_on_half_mode`); a
+result with an output modifier, on the assumption that the mode lets it
+apply (`float::Output`, step 97); and the
 reciprocal and roots, which run as a stand-in for the console's results,
 known only to about one unit in the last place: the reciprocal and the
 square root correctly rounded, and `v_rsq_f32` as the reciprocal of that
@@ -1766,8 +1771,9 @@ The line, with each part after the first left out when it holds nothing:
   wave's values are not among them. At most 8 are named; then
   `and <n> more`.
 - **stops:** every instruction that stops every wave, by mnemonic, with the
-  modifier or operand where that is what is refused of it (`v_fma_f32
-  (modifier not applied: omod)`), and the faults that end a path under the
+  modifier or operand where that is what is refused of it
+  (`v_cvt_f32_ubyte0_e64 (modifier not applied: omod)`), and the faults that
+  end a path under the
   names of the shader's own line (`(undecoded word: VOP2 opcode 0x1f is not
   valid on gfx1030)`, `(ran past the program end)`, `(branch outside the
   program)`). A fault that only a path past a stop reaches has `behind a
@@ -1896,7 +1902,7 @@ other static values (as a site's dwords with one overwritten):
   return, as `read by <mnemonic>`.
 - **mode:** the mode, as above or its byte in hex, at each float operation
   whose result rests on it (one that rounds or runs a stand-in,
-  `float::Basis`).
+  `float::Basis`, or has an output modifier, `float::Output`).
 - **most:** the distinct tuples of class `launch`, `loaded` or `const`
   used as buffer resources (regions), images and samplers.
 
@@ -9128,8 +9134,9 @@ compute, and drawn from what the waves exported.
     a test seen to fail. Not run in the game or on a real card.
 
     **To read from the next run:** the `survey:` lines, in which neither
-    opcode may be left (but with an output modifier, SDWA or DPP, which stay
-    refused), and the next stop of the programs that held them. The `stops
+    opcode may be left (but with SDWA or DPP, which stay refused; an output
+    modifier runs since step 97), and the next stop of the programs that held
+    them. The `stops
     at:` lines still name both, for a NaN or a denormal read, as they name
     every float opcode.
 
@@ -9189,17 +9196,16 @@ compute, and drawn from what the waves exported.
     denormals count `Hatch::ShaderApproximate`, as their kinds did; the
     others are exact. No switch and no new hatch.
 
-    Left out, and refused by name as before: the output modifier, abs and
-    neg on `v_pack_b32_f16`, its clamp, `v_fmac_legacy_f32`, and every other
+    Left out, and refused by name as before: the output modifier (step 97),
+    abs and neg on `v_pack_b32_f16`, its clamp, `v_fmac_legacy_f32`, and every other
     opcode of packed halves.
 
     **Proof:** unit tests without the game of each opcode, its edges and its
     refusals, in the interpreter. Seen failing, one rule at a time: 34 of the
     interpreter and of the survey's pass, 11 of the shader text. On a software
     adapter in a container every program of the corpus, with these in it,
-    leaves the interpreter's bits in waves of 64 and of 32 lanes. The same
-    tests run on WARP in Windows CI, not yet with these programs. Not run in
-    the game or on a real card.
+    leaves the interpreter's bits in waves of 64 and of 32 lanes, and the
+    same on WARP in Windows CI. Not run in the game or on a real card.
 
     **To read from the next run:** none of the 21 may be left in the
     `survey:` lines but with a modifier above or, by its bare name, for the
@@ -9240,3 +9246,46 @@ compute, and drawn from what the waves exported.
     **To read from the next run:** `fetch refused:`, in which `Format` may be
     left for no layout of run 334, and the vertex 0 lines of the new inputs,
     whose numbers should be those of a position.
+
+97. Built, the output modifier: a float result times 2, times 4 or halved,
+    before the clamp. By its counts of stops, run 334 has 44 of the 1,094
+    pipelines not linked that stop at nothing else, and 3 of the 370
+    descriptions refused. That it is this modifier those stop at is worked
+    out from the counts: the log did not name it before step 94.
+
+    The vendor's guide applies it only where the float mode flushes
+    single-float denormals in results and the IEEE bit is clear, and then a
+    result of -0 is +0. That the clamp comes after it is from a public
+    compiler's tests (CREDITS.md). The mode a launch gives is not read, so this is an
+    assumption: every stage record studied holds 0xc0 at +0x44, which, read
+    as the mode, flushes them (question 11 of §11.9), and nothing seen says
+    what the IEEE bit is. A program with an output modifier counts
+    `Hatch::ShaderApproximate`, those of an otherwise exact opcode (a
+    maximum, a rounding to a whole number) too. A write of the mode that keeps
+    these denormals is refused by name; no program surveyed has one (run 82).
+
+    Doubling or halving drops no bit of a result between the smallest normal
+    and the largest float, so it does not matter that the result is rounded
+    first. Outside, a doubled result past the largest float is an infinity; a
+    halved one at or below the smallest normal stops, as every such result
+    does; and a halved infinity stops, as it may have been a value too large
+    only before the halving.
+
+    Left out, and refused by name as before: the modifier of an integer or
+    half-float result, of a half float (`v_cvt_f32_f16`) or a byte made a
+    single one, of an interpolation and of an SDWA form. No switch and no new
+    hatch.
+
+    **Proof:** unit tests without the game: each factor over each exponent,
+    of both signs, against the exponent moved by hand, and the clamp after it;
+    each opcode's stops against what a grid of results gives; ten rows of
+    eight opcodes; the mode writes. Seen failing, one rule at a time: 14 in
+    the interpreter and the lowering, 9 of the shader text. On a software
+    adapter in a container every program of the corpus, with these in it,
+    leaves the interpreter's bits in waves of 64 and of 32 lanes. The same
+    tests run on WARP in Windows CI, not yet with these programs. Not run in
+    the game or on a real card.
+
+    **To read from the next run:** `(modifier not applied: omod)` may be left
+    only for the forms above. If the dword at +0x44 of any stage record is
+    not 0xc0, this step's assumption is wrong for that shader.

@@ -20,8 +20,9 @@
 //! mode or host rounding decides a result, and the interpreter, which
 //! uses the host's floats, is an independent check of it. Where the
 //! interpreter's own result is not established (a result that rounds, a
-//! reciprocal or root: `anaconda_wave::float::Basis`; a half-float
-//! conversion or pack), the shader gives the same result and says so
+//! reciprocal or root: `anaconda_wave::float::Basis`; one with an output
+//! modifier: `anaconda_wave::float::Output`; a half-float conversion or
+//! pack), the shader gives the same result and says so
 //! ([`Lowered::approximations`]); reading its outcome counts
 //! `Hatch::ShaderApproximate`.
 //!
@@ -1235,7 +1236,8 @@ impl Lowered {
     /// established: one that rounds, on the assumption that the console
     /// rounds to nearest even, a reciprocal, root, power of two, base-two
     /// logarithm, sine or cosine, which runs as a stand-in for the console's
-    /// (`anaconda_wave::float::Basis`), or a half-float conversion or pack
+    /// (`anaconda_wave::float::Basis`), one with an output modifier
+    /// (`anaconda_wave::float::Output`), or a half-float conversion or pack
     /// (`anaconda_wave::vector::rests_on_half_mode`). Empty for a program
     /// that is exact.
     pub fn approximations(&self) -> &[&'static str] {
@@ -1839,10 +1841,10 @@ pub(crate) mod tests {
         let no_opcode = "(undecoded word: VOP2 opcode 0x1f is not valid on gfx1030)";
         counted(&[NO_OPCODE, ENDPGM], &[(no_opcode, 1)]);
         // So is the modifier or the operand refused of an instruction that
-        // runs without it: `v_fma_f32 v0, v1, v2, v3 div:2` and
+        // runs without it: `v_cvt_f32_ubyte0_e64 v0, v1 mul:2` and
         // `v_mov_b32_e32 v0, src_shared_base`.
-        let omod = "v_fma_f32 (modifier not applied: omod)";
-        counted(&[0xd54b_0000, 0x1c0e_0501, ENDPGM], &[(omod, 1)]);
+        let omod = "v_cvt_f32_ubyte0_e64 (modifier not applied: omod)";
+        counted(&[0xd591_0000, 0x0800_0101, ENDPGM], &[(omod, 1)]);
         let base = "v_mov_b32_e32 (operand not modelled)";
         counted(&[0x7e00_02eb, ENDPGM], &[(base, 1)]);
         // No `s_endpgm`, and a literal the end cuts (`s_mov_b32 s0, lit`).
@@ -1962,10 +1964,11 @@ pub(crate) mod tests {
         // (docs/shader-draw-form.md §12.4 step 31), whose cases the shape
         // tests put back as they were, then by the launch block's offsets
         // after its images (step 87), by the half rounding's dword (step
-        // 85), which moves every state offset after it, and by the three
-        // constants of the sine and the cosine in the head (step 92); the
+        // 85), which moves every state offset after it, by the three
+        // constants of the sine and the cosine in the head (step 92), and by
+        // the output modifier's there (step 97); the
         // rest of the programs' own text is as it was.
-        assert_eq!(digest(&all), 14_850_148_505_887_349_918, "{all}");
+        assert_eq!(digest(&all), 14_165_226_762_048_619_386, "{all}");
     }
 
     #[test]

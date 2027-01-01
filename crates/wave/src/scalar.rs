@@ -121,6 +121,9 @@ const SINGLE_ROUND: u8 = 0b11;
 /// MODE's half- and double-float round mode, bits 3:2: both clear rounds
 /// to nearest even, both set toward zero.
 const HALF_ROUND: u8 = 0b1100;
+/// MODE's bit that keeps single-float denormals in results: the high one of
+/// their two, bits 5:4.
+const SINGLE_DENORMALS_KEPT: u8 = 1 << 5;
 
 /// What the interpreter gives a write of hardware register bits other than
 /// MODE's round and denormal fields and the flat scratch base: another
@@ -140,6 +143,14 @@ pub const MODE_ROUND: Refusal =
 pub const MODE_HALF_ROUND: Refusal = Refusal::Unestablished(
     "a half-float round mode other than nearest even or toward zero, or half a write of it",
 );
+
+/// What it gives a write that keeps single-float denormals in results: the
+/// output modifier is ignored then (the vendor's reference guide,
+/// CREDITS.md), and is run as if none were kept
+/// ([`float::Output`](crate::float::Output)). No program surveyed has one
+/// (run 82).
+pub const MODE_DENORMALS_KEPT: Refusal =
+    Refusal::Unestablished("a float mode that keeps single-float denormals in results");
 
 /// The hardware register bits an `s_setreg` or `s_getreg` immediate
 /// names; none for an immediate wider than the field.
@@ -182,10 +193,11 @@ pub fn mode_write(bits: Hwreg, literal: u32) -> Result<(u8, u8), Refusal> {
 /// Of MODE bits 7:0 the interpreter keeps that field alone. Its single-float
 /// arithmetic assumes nearest even, so a write that sets another
 /// single-float mode is refused ([`MODE_ROUND`]), as is one that sets a half-float
-/// mode it does not round by ([`MODE_HALF_ROUND`]). The denormal fields it
-/// does not read: it refuses a single-float denormal in or out of float
-/// arithmetic by value ([`float::DENORMAL`](crate::float::DENORMAL)), and
-/// takes half denormals as kept whatever a write sets: a flushing mode
+/// mode it does not round by ([`MODE_HALF_ROUND`]) or keeps single-float
+/// denormals in results ([`MODE_DENORMALS_KEPT`]). The rest of the denormal
+/// fields it does not read: it refuses a single-float denormal in or out of
+/// float arithmetic by value ([`float::DENORMAL`](crate::float::DENORMAL)),
+/// and takes half denormals as kept whatever a write sets: a flushing mode
 /// differs by at most 2^-14, under the draw's `Hatch::ShaderApproximate`.
 /// A write of any other bits is refused ([`REGISTER_BITS`]).
 pub fn set_mode(inst: &Instruction) -> Result<Option<bool>, Refusal> {
@@ -196,6 +208,9 @@ pub fn set_mode(inst: &Instruction) -> Result<Option<bool>, Refusal> {
     let (covered, written) = mode_write(bits, literal)?;
     if written & SINGLE_ROUND != 0 {
         return Err(MODE_ROUND);
+    }
+    if written & SINGLE_DENORMALS_KEPT != 0 {
+        return Err(MODE_DENORMALS_KEPT);
     }
     match (covered & HALF_ROUND, written & HALF_ROUND) {
         (0, _) => Ok(None),

@@ -8,15 +8,20 @@
 //! title writes with a draw's state (LLVM's `SIDefines.h` names its
 //! fields `FLOAT_MODE`, `IEEE_MODE` and `DX10_CLAMP`), which no launch
 //! carries yet, and `s_setreg_imm32_b32` runs only when it keeps single
-//! floats rounding to nearest even ([`crate::scalar::set_mode`]), so no
+//! floats rounding to nearest even and does not keep their denormals in
+//! results ([`crate::scalar::set_mode`]), so no
 //! write changes what the float work assumes of the mode: nearest-even
-//! rounding, and denormals refused by value whichever way it sets them.
+//! rounding, denormals refused by value, and for the output modifier that
+//! single denormals are not kept in results and the IEEE bit is clear
+//! ([`Output`]).
 //! Outside the domain a lane refuses by value:
-//! [`NAN`], [`DENORMAL`], [`SIGNED_ZERO`], [`FRACT_ONE`] and
-//! [`OUT_OF_RANGE`]. They are lifted when the register reaches the launch.
+//! [`NAN`], [`DENORMAL`], [`SIGNED_ZERO`], [`FRACT_ONE`],
+//! [`OUT_OF_RANGE`] and [`HALVED_INFINITY`]. They are lifted when the
+//! register reaches the launch.
 //!
-//! Two classes of result are not established and are counted as
-//! `Hatch::ShaderApproximate` by the shader that holds one ([`Basis`]):
+//! Three classes of result are not established and are counted as
+//! `Hatch::ShaderApproximate` by the shader that holds one: one with an
+//! output modifier, as the mode says whether it applies, and ([`Basis`])
 //! those that round, which assume the mode rounds to nearest even, and the
 //! reciprocal and roots, which the console gives to about one unit in the
 //! last place and which run here as a stand-in: the reciprocal and the
@@ -33,7 +38,7 @@
 //! its result, so a lane has one reason to stop.
 
 use crate::Refusal;
-use anaconda_rdna::InputMods;
+use anaconda_rdna::{InputMods, Instruction, Modifiers};
 use std::cmp::Ordering;
 
 /// What the interpreter gives a NaN read by float arithmetic, or a NaN
@@ -72,14 +77,21 @@ pub const FRACT_ONE: Refusal =
 pub const OUT_OF_RANGE: Refusal =
     Refusal::Unestablished("a float past the range of the integer it is converted to");
 
+/// What halving an infinite result by the output modifier gives: whether a
+/// result past the largest float is halved before it is rounded to an
+/// infinity is not established.
+pub const HALVED_INFINITY: Refusal =
+    Refusal::Unestablished("an infinite float result halved by the output modifier");
+
 /// The refusals of float arithmetic with the names a lowered shader knows
 /// them by; a refusal's number there is its place here, from 1.
-pub const REFUSALS: [(&str, Refusal); 5] = [
+pub const REFUSALS: [(&str, Refusal); 6] = [
     ("FLOAT_NAN", NAN),
     ("FLOAT_DENORMAL", DENORMAL),
     ("FLOAT_SIGNED_ZERO", SIGNED_ZERO),
     ("FLOAT_FRACT_ONE", FRACT_ONE),
     ("FLOAT_OUT_OF_RANGE", OUT_OF_RANGE),
+    ("FLOAT_HALVED_INFINITY", HALVED_INFINITY),
 ];
 
 /// The sign bit.
@@ -129,8 +141,8 @@ pub struct Op {
     pub run: fn([u32; 3]) -> Result<u32, Refusal>,
     /// Where the third value comes from.
     pub third: Third,
-    /// Whether a VOP3 clamp applies to the result: a float result's, but
-    /// for a byte made a float, which takes no modifier.
+    /// Whether a VOP3 output modifier and clamp apply to the result: a float
+    /// result's, but for a byte made a float, which takes no modifier.
     pub clamps: bool,
     /// The refusals `run` can give, in the order it checks them.
     pub refusals: &'static [Refusal],
@@ -140,13 +152,70 @@ pub struct Op {
 
 impl Op {
     /// The refusals a lane can stop for, in the order they are checked:
-    /// the opcode's own, then a clamp's.
-    pub fn stops(&self, clamped: bool) -> Vec<Refusal> {
+    /// the opcode's own, then those of what `output` does to its result.
+    pub fn stops(&self, output: Output) -> Vec<Refusal> {
         let mut stops = self.refusals.to_vec();
-        if clamped && !stops.contains(&SIGNED_ZERO) {
-            stops.push(SIGNED_ZERO);
+        let added: &[Refusal] = match (output.omod, output.clamp) {
+            (HALVED, _) => &[HALVED_INFINITY, DENORMAL],
+            (0, true) => &[SIGNED_ZERO],
+            _ => &[],
+        };
+        for refusal in added {
+            if !stops.contains(refusal) {
+                stops.push(*refusal);
+            }
         }
         stops
+    }
+}
+
+/// What an instruction does to its float result: the output modifier, then
+/// the clamp. Only read once [`Wave64::refusal`](crate::Wave64::refusal)
+/// has passed, which leaves both to float results.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Output {
+    /// The output modifier's field: 0 none, 1 times two, 2 times four, 3
+    /// halved.
+    pub omod: u8,
+    /// Whether the result is clamped to 0..1.
+    pub clamp: bool,
+}
+
+/// The output modifier that halves.
+const HALVED: u8 = 3;
+/// What each output modifier multiplies by.
+const OUTPUT_FACTORS: [f32; 4] = [1.0, 2.0, 4.0, 0.5];
+
+impl Output {
+    /// That of `inst`.
+    pub fn of(inst: &Instruction) -> Output {
+        match inst.modifiers {
+            Modifiers::Vop3 { omod, clamp, .. } => Output { omod, clamp },
+            Modifiers::Vop3p { clamp, .. } => Output { omod: 0, clamp },
+            _ => Output::default(),
+        }
+    }
+
+    /// Float result `bits` as the instruction writes it. The output modifier
+    /// runs as the vendor's guide says (CREDITS.md) for a wave whose
+    /// single-float denormals are flushed, which a launch is taken to give
+    /// and no write changes ([`crate::scalar::MODE_DENORMALS_KEPT`]): a zero
+    /// loses its sign. Multiplying by a power of two drops no bit, so it does
+    /// not matter that the result is rounded already, but below the smallest
+    /// normal, which is refused as it is everywhere, and above the largest
+    /// float ([`HALVED_INFINITY`]).
+    pub fn apply(self, bits: u32) -> Result<u32, Refusal> {
+        let scaled = match self.omod {
+            0 => bits,
+            _ if is_zero(bits) => 0,
+            HALVED if bits & !SIGN == INFINITY => return Err(HALVED_INFINITY),
+            omod => settle(float(bits) * OUTPUT_FACTORS[usize::from(omod)], true)?,
+        };
+        if self.clamp {
+            clamped(scaled)
+        } else {
+            Ok(scaled)
+        }
     }
 }
 
@@ -579,7 +648,7 @@ fn modified_at(sign: u32, bits: u32, input: InputMods) -> u32 {
 
 /// A float result clamped to 0..1. No NaN reaches a clamp: every opcode
 /// with a float result refuses one.
-pub fn clamped(bits: u32) -> Result<u32, Refusal> {
+fn clamped(bits: u32) -> Result<u32, Refusal> {
     if bits == SIGN {
         Err(SIGNED_ZERO)
     } else if bits & SIGN != 0 {

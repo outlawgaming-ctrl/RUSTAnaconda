@@ -137,7 +137,7 @@ impl Wave64 {
     pub(crate) fn mix(&mut self, inst: &Instruction, name: &str) -> Result<(), Refusal> {
         let written = result(name).ok_or(Refusal::Opcode)?.written();
         let parts = parts(inst)?;
-        let clamp = matches!(inst.modifiers, Modifiers::Vop3p { clamp: true, .. });
+        let output = float::Output::of(inst);
         let (destinations, sources) = split(inst);
         let dst = vgpr(destinations.first().ok_or(Refusal::Operand)?)?;
         // The sources' bits as they are: the parts are read first.
@@ -156,8 +156,7 @@ impl Wave64 {
                     let bits = self.lane_value(inst, &raw[place], half, lane)?;
                     *value = read(parts[place], bits, sources[place].input);
                 }
-                let value = (op.run)(values)?;
-                let value = if clamp { float::clamped(value)? } else { value };
+                let value = output.apply((op.run)(values)?)?;
                 let value = written.map_or(value, |word| {
                     let rounded = half_rounded(value, self.half_toward_zero);
                     word.place(rounded, self.vgpr_in(half, dst, lane))

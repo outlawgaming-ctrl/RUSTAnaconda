@@ -75,12 +75,15 @@ pub enum Hatch {
     /// established (`anaconda_shader::Lowered::approximations`): once
     /// each time the outcome of a wave or of a draw is read, when the
     /// program holds such an instruction, whether or not that wave ran
-    /// it. There are three kinds. A result that rounds assumes the console
+    /// it. There are four kinds. A result that rounds assumes the console
     /// rounds to nearest even; that count goes when the program resource
     /// register, which holds the float mode, reaches the launch. A
     /// conversion to or from a half float assumes that the console keeps
     /// half denormals and a NaN's payload; that count goes when that
     /// register does and a captured run shows the console's half NaNs. A
+    /// result with an output modifier assumes that single denormals are
+    /// flushed and the IEEE bit is clear, without which the console ignores
+    /// the modifier; that count goes with that register too. A
     /// reciprocal, root, power of two or base-two logarithm runs as a
     /// stand-in for the console's, which is within about one unit in the
     /// last place (correctly rounded, but for `v_rsq_f32`, the reciprocal

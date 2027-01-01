@@ -643,7 +643,7 @@ impl Wave64 {
         (sub_dword, destination): (Option<SubDword>, Option<u8>),
         half: Half,
     ) -> Result<HalfResult, Refusal> {
-        let clamp = clamps(inst);
+        let output = float::Output::of(inst);
         let exec = half.bits(self.exec);
         let mask_in = half.bits(mask_in);
         let src0 = sources.first().ok_or(Refusal::Operand)?;
@@ -674,11 +674,8 @@ impl Wave64 {
                 }
                 (_, value, _) => value,
             };
-            // Only a float result is clamped (`modifiers`).
-            let value = match value {
-                Some(value) if clamp => Some(float::clamped(value)?),
-                value => value,
-            };
+            // Only a float result has one (`modifiers`).
+            let value = value.map(|value| output.apply(value)).transpose()?;
             if let Some(value) = value {
                 out.values[lane] = value;
                 out.written |= 1 << lane;
@@ -769,16 +766,9 @@ pub fn split(inst: &Instruction) -> (&[Operand], &[Operand]) {
     inst.operands.split_at(first_source)
 }
 
-/// Whether `inst` clamps its result to 0..1: a VOP3 clamp bit. Only read
-/// once [`Wave64::refusal`] has passed, which leaves the bit to float
-/// results.
-pub fn clamps(inst: &Instruction) -> bool {
-    matches!(inst.modifiers, Modifiers::Vop3 { clamp: true, .. })
-}
-
 /// Whether `op`'s sources take abs and neg, and then whether its result is
-/// a float whose clamp is run. A float opcode's do, as do the half-float
-/// conversions', whose clamp is not run, and so do
+/// a float whose output modifier and clamp are run. A float opcode's do, as
+/// do the half-float conversions', whose two are not run, and so do
 /// `v_cndmask_b32`'s: LLVM gives its VOP3 form the float source modifiers
 /// and folds a float negation or absolute value of either choice into
 /// them, so they act on the sign bit as a float's do.
@@ -813,10 +803,9 @@ pub(crate) fn plain(inst: &Instruction, op_sel_used: u8) -> Result<(), Refusal> 
 /// As [`plain`], but for an opcode whose sources take abs and neg
 /// (`float_result`: whether its result is a float, see
 /// [`modified_sources`]): there the abs and neg of a source are applied
-/// where the opcode's table entry has them, and so is a clamp of a float
-/// result.
-/// A bit set where the entry has none is still refused, and so are omod,
-/// which the hardware ignores under one float mode, and sext.
+/// where the opcode's table entry has them, and so are the output modifier
+/// and the clamp of a float result.
+/// A bit set where the entry has none is still refused, and so is sext.
 fn modifiers(
     inst: &Instruction,
     op_sel_used: u8,
@@ -826,9 +815,9 @@ fn modifiers(
         Some(_) => source_bits(inst),
         None => (0, 0),
     };
-    // Every float result's table entry has the clamp today: checked so
-    // that one without it has the bit refused, as abs and neg are.
-    let clamp_applied = float_result == Some(true) && inst.info.mods.contains(Mods::CLAMP);
+    // Every float result's table entry has both today: checked so that one
+    // without has the bit refused, as abs and neg are.
+    let applied = |modifier| float_result == Some(true) && inst.info.mods.contains(modifier);
     match inst.modifiers {
         Modifiers::Sdwa(_) => return Err(Refusal::Modifier("sdwa")),
         Modifiers::Dpp16(Dpp16 {
@@ -847,8 +836,8 @@ fn modifiers(
     } = inst.modifiers
     {
         let unused = [
-            (clamp && !clamp_applied, "clamp"),
-            (omod != 0, "omod"),
+            (clamp && !applied(Mods::CLAMP), "clamp"),
+            (omod != 0 && !applied(Mods::OMOD), "omod"),
             (op_sel & !op_sel_used != 0, "op_sel"),
             (abs != abs_applied, "abs"),
             (neg != neg_applied, "neg"),

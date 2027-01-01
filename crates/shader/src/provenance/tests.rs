@@ -168,6 +168,8 @@ fn each_word_is_the_instruction_meant() {
         (&FMA_MIX_LOW, "v_fma_mixlo_f16 v1, v0, v2, v4"),
         (&FMA_MIX_HIGH, "v_fma_mixhi_f16 v1, v0, v2, v4"),
         (&PACK_WORDS, "v_pack_b32_f16 v1, v0, v2"),
+        (&LARGER, "v_max_f32_e64 v1, v0, v2"),
+        (&LARGER_TIMES_4, "v_max_f32_e64 v1, v0, v2 mul:4"),
     ] {
         let (inst, dwords) = decode_wave(words, 0, Wave::Wave64).unwrap();
         assert_eq!(inst.to_string(), text);
@@ -580,6 +582,9 @@ const TO_HALF: [u32; 1] = [0x7e02_1504];
 const FMA_MIX_LOW: [u32; 2] = [0xcc21_0001, 0x0412_0500];
 const FMA_MIX_HIGH: [u32; 2] = [0xcc22_0001, 0x0412_0500];
 const PACK_WORDS: [u32; 2] = [0xd711_0001, 0x0002_0500];
+/// `v_max_f32_e64 v1, v0, v2`, and with `mul:4`.
+const LARGER: [u32; 2] = [0xd510_0001, 0x0002_0500];
+const LARGER_TIMES_4: [u32; 2] = [0xd510_0001, 0x1002_0500];
 
 #[test]
 fn the_mode_is_followed_through_its_accepted_writes() {
@@ -604,9 +609,11 @@ fn the_mode_is_followed_through_its_accepted_writes() {
     assert_eq!(mode(&[SKIP_TWO, MODE_F0]), "not static");
     // An exact float operation does not rest on the mode.
     assert_eq!(traced(&[VECTOR_COPY, ENDPGM]).modes, Tally::new());
+    assert_eq!(traced(&[&LARGER, ENDPGM]).modes, Tally::new());
     // The mixed-precision fused multiply-adds round their results, as the
     // half-float interpolation and conversion do theirs; the pack rests on
-    // what the mode makes of a half denormal.
+    // what the mode makes of a half denormal, and the output modifier on
+    // whether it keeps single ones.
     for rounding in [
         &FMA_MIX[..],
         &FMA_MIX_LOW,
@@ -614,6 +621,7 @@ fn the_mode_is_followed_through_its_accepted_writes() {
         &INTERPOLATE_HALF,
         &TO_HALF,
         &PACK_WORDS,
+        &LARGER_TIMES_4,
     ] {
         let modes = traced(&[rounding, ENDPGM]).modes;
         assert_eq!(modes.into_keys().collect::<Vec<_>>(), ["launch"]);

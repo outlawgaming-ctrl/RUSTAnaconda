@@ -120,6 +120,27 @@ uint float_kept(uint bits, out uint why)
     return bits;
 }
 
+// A float result as output modifier `omod` leaves it (float::Output): one
+// or two steps of the exponent up (1 and 2), or one down (3). No NaN and no
+// denormal reaches it.
+uint float_output(uint bits, uint omod, out uint why)
+{
+    why = 0u;
+    uint magnitude = float_magnitude(bits);
+    if (magnitude == 0u) { return 0u; }
+    bool halved = omod == 3u;
+    if (magnitude == FLOAT_INFINITY)
+    {
+        why = halved ? FLOAT_HALVED_INFINITY : 0u;
+        return bits;
+    }
+    uint scaled = halved
+        ? magnitude - FLOAT_MIN_NORMAL
+        : magnitude + omod * FLOAT_MIN_NORMAL;
+    if (halved && scaled <= FLOAT_MIN_NORMAL) { why = FLOAT_DENORMAL; }
+    return (bits & FLOAT_SIGN) | min(scaled, FLOAT_INFINITY);
+}
+
 // A float result clamped to 0..1; no NaN reaches it.
 uint float_clamp(uint bits, out uint why)
 {

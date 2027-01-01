@@ -411,10 +411,10 @@ pub const FLOWS: &[&[u32]] = &[
     &[0x7e00_02ea, 0x0539_7700, ENDPGM],
     &[0xd777_0000, 0x0004_0100, ENDPGM],
     PIXEL_SHAPE,
-    // s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 8) of 0xf0, which keeps
+    // s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 8) of 0xd0, which keeps
     // single floats nearest even, then v_add_f32_e32 v1, v0, v2, which
     // rounds; then of 0xf3, toward zero, which stops before the sum.
-    &[0xba80_3801, 0x0000_00f0, 0x0602_0500, ENDPGM],
+    &[0xba80_3801, 0x0000_00d0, 0x0602_0500, ENDPGM],
     &[0xba80_3801, 0x0000_00f3, 0x0602_0500, ENDPGM],
     // The same write of 0x00, which flushes denormals, then
     // v_cvt_pkrtz_f16_f32_e32 v1, v0, v2.

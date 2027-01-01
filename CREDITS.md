@@ -307,6 +307,10 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   reading either by its select (`src/amd/compiler/aco_ir.cpp`,
   `aco_optimizer.cpp` and `tests/test_optimizer.cpp`). No Mesa code or file
   is copied into this repository.
+- Use: for the output modifier (`float::Output` of `crates/wave`;
+  docs/shader-draw-form.md §12.4 step 97): that the clamp is done after it
+  (`src/amd/compiler/tests/test_optimizer.cpp`, same tag). No Mesa code or
+  file is copied into this repository.
 
 ## AMD address library, as shipped in Mesa (reference only)
 
@@ -593,6 +597,10 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
 - Use, for `V_SIN_F32` and `V_COS_F32` (`crates/wave/src/float/turn.rs`;
   docs/shader-draw-form.md §12.4 step 92): their opcode entries, which give
   the unit of the input and the results of five values each.
+- Use, for the output modifier (`float::Output` of `crates/wave`;
+  docs/shader-draw-form.md §12.4 step 97): section 6.2 (the three factors; a
+  result of -0 is made +0; ignored where the mode keeps denormals in results,
+  or where the IEEE bit is set).
 - Use, for the small opcodes of docs/shader-draw-form.md §12.4 step 95: the
   entries of the `S_CMPK_*` (which relations sign-extend the constant and
   which zero-extend it), `V_BFI_B32`, `V_MED3_U32`, `V_MED3_I32`,

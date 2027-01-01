@@ -52,7 +52,7 @@ use anaconda_pipeline::launch::{SlotMask, SLOT_DWORDS};
 use anaconda_rdna::table::Field;
 use anaconda_rdna::{Encoding, Instruction, Operand, Special, Value};
 use anaconda_wave::access::Source;
-use anaconda_wave::float::Basis;
+use anaconda_wave::float::{Basis, Output};
 use anaconda_wave::image::ImageSite;
 use anaconda_wave::input::{Interpolated, Read};
 use anaconda_wave::jump::{CALLS, CALL_PLACE, CALL_REGISTER, JUMP_REGISTER};
@@ -731,7 +731,8 @@ pub struct Provenance {
     /// Each read of a return address by something but a copy or a return,
     /// as `read by <mnemonic>`.
     pub links: Tally,
-    /// The mode at each float operation that rounds or runs a stand-in.
+    /// The mode at each float operation whose result rests on it
+    /// ([`rounds`]).
     pub modes: Tally,
     /// The most distinct static resource tuples.
     pub most: Most,
@@ -1127,8 +1128,9 @@ fn is_return(tuple: &[Origin]) -> bool {
 /// Whether `inst` is a float operation whose result rests on the mode:
 /// one that rounds, or a stand-in's (`float::Basis`), an interpolation
 /// among them (`input::INTERPOLATED_AS`), the mixed-precision fused
-/// multiply-adds (`anaconda_wave::mix`), which round their result, and a
-/// half-float conversion or pack (`vector::rests_on_half_mode`).
+/// multiply-adds (`anaconda_wave::mix`), which round their result, one with
+/// an output modifier (`float::Output`), and a half-float conversion or pack
+/// (`vector::rests_on_half_mode`).
 fn rounds(inst: &Instruction, name: &str) -> bool {
     let mixes = anaconda_wave::mix::result(name).is_some();
     let vector = matches!(
@@ -1141,7 +1143,8 @@ fn rounds(inst: &Instruction, name: &str) -> bool {
         || interpolates
         || vector
             && (rests_on_half_mode(name)
-                || matches!(lanewise(name), Some((Lanewise::Float(op), _)) if op.basis != Basis::Exact))
+                || matches!(lanewise(name), Some((Lanewise::Float(op), _))
+                    if op.basis != Basis::Exact || Output::of(inst).omod != 0))
 }
 
 /// The state on entry to each case of `cases` that a path from the first

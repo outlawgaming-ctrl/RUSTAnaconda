@@ -21,20 +21,22 @@
 //! checked against, so it is exact or it refuses: an opcode, modifier or
 //! operand it does not run, and any case whose hardware result is not
 //! established, stops the run with a [`Refusal`] naming the instruction.
-//! Two classes of single-float result are the exception, and are named
-//! so that a shader holding one is counted as approximate
-//! ([`float::Basis`]): results that round, which assume the console
-//! rounds to nearest even, and the reciprocal, roots, power of two,
-//! base-two logarithm, sine and cosine, which run as a stand-in for the
-//! console's (correctly rounded, but for `v_rsq_f32`, the reciprocal of the
-//! rounded root, and the last four, within 0.51 units in the last place).
+//! Three classes of single-float result are the exception, and are named
+//! so that a shader holding one is counted as approximate: results that
+//! round, which assume the console rounds to nearest even, and the
+//! reciprocal, roots, power of two, base-two logarithm, sine and cosine,
+//! which run as a stand-in for the console's (correctly rounded, but for
+//! `v_rsq_f32`, the reciprocal of the rounded root, and the last four,
+//! within 0.51 units in the last place; [`float::Basis`]); and those with an
+//! output modifier, which assume the mode lets it apply ([`float::Output`]).
 //!
 //! It runs the instructions around the wave operations: the scalar ALU and
 //! compares on 32- and 64-bit values, program control, jumps and calls
 //! between code runs ([`jump`]), the host-written vertex fetch in place of
 //! a vertex program's call at dword 0 ([`fetch`]), a write of the
-//! float mode that keeps single floats rounding to nearest even, and with
-//! it the rounding of half floats to nearest even or toward zero
+//! float mode that keeps single floats rounding to nearest even and not
+//! their denormals in results, and with it the rounding of half floats to
+//! nearest even or toward zero
 //! ([`scalar::set_mode`]), and the 32-bit
 //! integer vector ALU (the high dword of a product and a shift and add of
 //! three sources among it), the pack of two single floats into half floats
@@ -47,12 +49,13 @@
 //! ([`mix`]), minimum, maximum and median, the roundings to a whole number,
 //! the fraction, the conversions to and from 32-bit integers and from a
 //! byte, the 16 compares, the reciprocal, the roots, the power of two, the
-//! base-two logarithm, the sine and the cosine, with the abs, neg and clamp
-//! modifiers of VOP3, for the values whose result does not depend on the
-//! console's float mode: a NaN, a denormal and a few more cases are refused
+//! base-two logarithm, the sine and the cosine, with the abs, neg, clamp and
+//! output modifiers of VOP3, for the values whose result does not depend on
+//! the console's float mode (but for the output modifier,
+//! [`float::Output`]): a NaN, a denormal and a few more cases are refused
 //! by value.
 //! The other float opcodes (`v_fmac_legacy_f32`, `v_cmp_class_f32`, half
-//! and double float arithmetic), the omod modifier, 16- and
+//! and double float arithmetic), 16- and
 //! 64-bit vector operations, memory other than a scalar buffer load,
 //! the lane loads `buffer_load_dword` to `x4` and the typed
 //! `buffer_load_format_*` and `tbuffer_load_format_*` ([`memory`]), the

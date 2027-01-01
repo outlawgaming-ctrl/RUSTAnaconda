@@ -86,7 +86,7 @@ use anaconda_wave::store::{
     Atomic, LaneWrite, WriteOp, ATOMIC_RETURN, SHARED_BARRIER, STORE_CHANNELS, STORE_SELECT,
 };
 use anaconda_wave::vector::{
-    clamps, dpp16_ctrl, lanewise, rests_on_half_mode, split, Lanewise, MASK_BIT_OF_DISABLED_LANE,
+    dpp16_ctrl, lanewise, rests_on_half_mode, split, Lanewise, MASK_BIT_OF_DISABLED_LANE,
     MASK_SOURCE,
 };
 use anaconda_wave::{base_name, branch_target, Error, Refusal, Wave64, HALF_LANES, QUAD_LANES};
@@ -974,8 +974,15 @@ impl<'a> Emitter<'a> {
                     Err(reg) => format!("ld({}u + lane)", self.layout.vgpr(reg)),
                 };
                 let float = interpolation_op();
-                let gather = self.float_gather(inst, name, &float, false, &addend, refusals.len());
-                refusals.extend(float.stops(false));
+                let gather = self.float_gather(
+                    inst,
+                    name,
+                    &float,
+                    float::Output::default(),
+                    &addend,
+                    refusals.len(),
+                );
+                refusals.extend(float.refusals);
                 compute += &format!("uint2 written = {ZERO};\n");
                 let value = match read.placed() {
                     Some(sub) => sdwa_place(
@@ -1816,7 +1823,8 @@ precise float2 along_y = p10 * d.z + p20 * d.w;
             ),
             Lanewise::Select => result("lane_bit(mask_in, lane) ? b : a"),
             Lanewise::Float(float) => {
-                let gather = self.float_gather(inst, name, &float, clamps(inst), &c, 0);
+                let output = float::Output::of(inst);
+                let gather = self.float_gather(inst, name, &float, output, &c, 0);
                 format!(
                     "{gather}if (why == 0u)\n{{\n{}}}\n",
                     result(&placed("value".to_string()))
@@ -1854,7 +1862,7 @@ precise float2 along_y = p10 * d.z + p20 * d.w;
         // is the only one here.
         let unestablished = match op {
             Lanewise::Checked(_, refusal) => vec![refusal],
-            Lanewise::Float(float) => float.stops(clamps(inst)),
+            Lanewise::Float(float) => float.stops(float::Output::of(inst)),
             Lanewise::FloatCompare(relations) => float::compare_refusals(relations).to_vec(),
             _ => Vec::new(),
         };
@@ -1892,9 +1900,9 @@ precise float2 along_y = p10 * d.z + p20 * d.w;
             let (abs, neg) = (source.input.abs, source.input.neg);
             values.push(format!("float_modified({single}, {abs}, {neg})"));
         }
-        let clamp = matches!(inst.modifiers, Modifiers::Vop3p { clamp: true, .. });
+        let output = float::Output::of(inst);
         let fused = float::FUSED;
-        let gather = self.float_gather(inst, mix::NAME, &fused, clamp, &values[2], 0);
+        let gather = self.float_gather(inst, mix::NAME, &fused, output, &values[2], 0);
         let value = written.map_or("value".to_string(), |word| {
             let rounded = format!("half_rounded(value, {TOWARD_ZERO})");
             sdwa_place(&rounded, word, &format!("ld({first}u + lane)"))
@@ -1907,14 +1915,14 @@ precise float2 along_y = p10 * d.z + p20 * d.w;
         Some(Body {
             compute,
             commit: format!("write_lanes({first}u, written);\n"),
-            refusals: fused.stops(clamp),
+            refusals: fused.stops(output),
         })
     }
 
     /// The lane text that asks the float unit for float opcode `name`
     /// (run as the function `FLOAT_ALIASES` names for it) of `a` and `b`,
     /// declared before it, and `c`, and on the case's second run gives
-    /// `value` and `why`, clamped where `clamp` says, with its refusals
+    /// `value` and `why`, as `output` leaves it, with its refusals
     /// numbered after the body's first `before`. One call of each float
     /// function in the program, in the float unit: FXC inlines every
     /// call, and run 128's 17 inlined fused multiply-adds took 10 s to
@@ -1925,18 +1933,25 @@ precise float2 along_y = p10 * d.z + p20 * d.w;
         inst: &Instruction,
         name: &str,
         float: &float::Op,
-        clamp: bool,
+        output: float::Output,
         c: &str,
         before: usize,
     ) -> String {
-        if float.basis != Basis::Exact {
+        if float.basis != Basis::Exact || output.omod != 0 {
             self.approximate.push(inst.info.name);
         }
-        let clamped = if clamp {
-            "if (why == 0u)\n{\nvalue = float_clamp(value, why);\n}\n"
-        } else {
-            ""
-        };
+        let mut after = String::new();
+        for (runs, call) in [
+            (
+                output.omod != 0,
+                format!("float_output(value, {}u, why)", output.omod),
+            ),
+            (output.clamp, "float_clamp(value, why)".to_string()),
+        ] {
+            if runs {
+                after += &format!("if (why == 0u)\n{{\nvalue = {call};\n}}\n");
+            }
+        }
         let called = crate::FLOAT_ALIASES
             .iter()
             .find(|(alias, _)| *alias == name)
@@ -1950,8 +1965,8 @@ precise float2 along_y = p10 * d.z + p20 * d.w;
         };
         self.float_pass = Some(number);
         format!(
-            "uint c = {c};\nuint why = 0u;\nuint value = 0u;\nif (float_given)\n{{\nvalue = float_out[lane];\nwhy = float_why[lane];\n}}\nelse\n{{\nfloat_in[lane] = a;\nfloat_in[HELD + lane] = b;\nfloat_in[2u * HELD + lane] = c;\nfloat_lanes |= lane_mask(lane);\n}}\n{clamped}{}",
-            float_refusal(&float.stops(clamp), before)
+            "uint c = {c};\nuint why = 0u;\nuint value = 0u;\nif (float_given)\n{{\nvalue = float_out[lane];\nwhy = float_why[lane];\n}}\nelse\n{{\nfloat_in[lane] = a;\nfloat_in[HELD + lane] = b;\nfloat_in[2u * HELD + lane] = c;\nfloat_lanes |= lane_mask(lane);\n}}\n{after}{}",
+            float_refusal(&float.stops(output), before)
         )
     }
 
