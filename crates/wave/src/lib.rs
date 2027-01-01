@@ -29,6 +29,8 @@
 //! `v_rsq_f32`, the reciprocal of the rounded root, and the last four,
 //! within 0.51 units in the last place; [`float::Basis`]); and those with an
 //! output modifier, which assume the mode lets it apply ([`float::Output`]).
+//! So is a typed buffer load of 16 bits a result, whose rounding or clamp
+//! is assumed ([`memory::Typed::narrowed`]).
 //!
 //! It runs the instructions around the wave operations: the scalar ALU and
 //! compares on 32- and 64-bit values, program control, jumps and calls
@@ -58,15 +60,16 @@
 //! and double float arithmetic), 16- and
 //! 64-bit vector operations, memory other than a scalar buffer load,
 //! the lane loads `buffer_load_dword` to `x4` and the typed
-//! `buffer_load_format_*` and `tbuffer_load_format_*` ([`memory`]), the
+//! `buffer_load_format_*` and `tbuffer_load_format_*`, and the global
+//! loads `global_load_dword` to `x4` ([`memory`]), the
 //! stores `buffer_store_dword` to `x4` and the 32-bit buffer atomics in a
 //! wave given writable memory ([`store`]), the `image_sample`,
 //! `image_sample_lz`, `image_gather4_lz` and `image_load` of a 2D image the
 //! wave is given, its `image_store` in a wave given writable memory, and an
 //! `image_gather4_l` or `_l_o` in a wave given its assumed result
 //! ([`image`]), and SDWA are refused for now. A compute group's waves
-//! share an LDS and wait for each other at `s_barrier` ([`group`]); seven
-//! LDS instructions run there ([`lds`]).
+//! share an LDS and wait for each other at `s_barrier` ([`group`]); its
+//! dword reads, writes and atomics run there ([`lds`]).
 //!
 //! Each instruction reads all its sources before it writes anything, as one
 //! wave64 instruction does, so a half never sees the other half's results
@@ -545,8 +548,8 @@ impl Wave64 {
     }
 
     /// As [`writable_refusal`](Wave64::writable_refusal), in a wave of a
-    /// compute group ([`group`]), which holds an LDS: the seven LDS
-    /// instructions run ([`lds`]), refused whatever the wave holds only for
+    /// compute group ([`group`]), which holds an LDS: the LDS
+    /// instructions of [`lds`] run, refused whatever the wave holds only for
     /// [`lds::SAME_OFFSETS`] and `gds`, and `s_barrier` waits for the
     /// group.
     pub fn group_refusal(inst: &Instruction) -> Option<Refusal> {
@@ -631,6 +634,7 @@ impl Wave64 {
             Encoding::Exp => self.export(inst).map(|()| Flow::Next),
             Encoding::Smem => self.scalar_memory(inst, name).map(|()| Flow::Next),
             Encoding::Mubuf | Encoding::Mtbuf => self.lane_memory(inst, name).map(|()| Flow::Next),
+            Encoding::Global => self.global_memory(inst, name).map(|()| Flow::Next),
             Encoding::Mimg => self.image_access(inst, name).map(|()| Flow::Next),
             _ => Err(Refusal::Opcode),
         }

@@ -75,6 +75,29 @@
 //! and a 16-bit float NaN, whose widened payload is not established
 //! ([`HALF_NAN`]).
 //!
+//! The `d16` forms of the typed loads (docs/shader-draw-form.md §12.4 step
+//! 103) write 16 bits a result, two results to a VGPR, the first in its low
+//! half (the RDNA 2 ISA guide's §8.1.4). Of an odd number of results the
+//! last VGPR's high half is kept: the RDNA3 guide's text of the opcodes,
+//! which Mesa's and LLVM's compilers count on for gfx10 too. Each result
+//! is what the 32-bit form gives, made 16 bits ([`Typed::narrowed`]): a
+//! 32-bit float rounded toward zero and a normalized value to the nearest
+//! half float (the RDNA3 guide's §9.3.1), an integer clamped to 16 bits
+//! (Mesa). This generation's guide says none of the three, so the lowering
+//! counts the instruction as approximate.
+//!
+//! A global load (`global_load_dword` to `x4`, [`GlobalLoad`], step 103
+//! too) names no descriptor: each active lane reads the dwords at a 64-bit
+//! address, an SGPR pair's plus the lane's VGPR zero-extended, or a VGPR
+//! pair's, plus the instruction's signed offset (the RDNA 2 ISA guide's
+//! §9.1 and §9.3.1). The address is not checked against any bound; a dword
+//! the wave was not given, or not dword-aligned, is refused
+//! ([`NOT_GIVEN`]), as what an unaligned one reads hangs on a mode the
+//! guide leaves to the driver.
+//! An address whose high half is 0 is the 32-bit form of one in the memory
+//! given, as it is to every load ([`widened`]), so a null pointer is not
+//! told apart.
+//!
 //! A scalar load reads through either such a descriptor
 //! (`s_buffer_load_dword` to `s_buffer_load_dwordx16`) or a pointer in an SGPR pair (`s_load_dword`
 //! to `s_load_dwordx16`). Only a canonical pointer is read: its upper 16
@@ -96,7 +119,7 @@ use crate::access::{first_sgpr, Register};
 use crate::export::half_to_single;
 use crate::float;
 use crate::store::LaneWrite;
-use crate::vector::half_rounded;
+use crate::vector::{self, half_rounded};
 use crate::{Refusal, Wave64, LANES};
 use anaconda_rdna::{Buffer as BufferModifiers, Instruction, Modifiers, Operand, Special, Value};
 
@@ -238,6 +261,9 @@ pub const HALF_NAN: Refusal = Refusal::Unestablished("a 16-bit float NaN widened
 /// console rounds, clamps or wraps such a value is not established.
 pub const STORE_VALUE: Refusal =
     Refusal::Unestablished("a typed store of a value its format does not hold exactly");
+/// Values a VGPR holds in a `d16` typed load or store, the first in its low
+/// half.
+pub const D16_VALUES: u8 = 2;
 
 /// How a typed load makes a channel's bits a dword (D3D11.3 §3.2.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -385,6 +411,36 @@ impl Typed {
         match self.channel(candidate) {
             Ok(read) if read == value => Ok(candidate),
             _ => Err(STORE_VALUE),
+        }
+    }
+
+    /// The 16 bits a `d16` load makes of `value`, a dword the 32-bit load
+    /// gives: an integer format's integer, clamped, else a half float (see
+    /// the [module text](self)).
+    pub fn narrowed(&self, value: u32) -> u32 {
+        match self.number {
+            Number::Uint => value.min(u32::from(u16::MAX)),
+            Number::Sint => {
+                let clamped = (value as i32).clamp(i16::MIN.into(), i16::MAX.into());
+                u32::from(clamped as u16)
+            }
+            Number::Float => half_rounded(value, true),
+            // `value` is the exact quotient rounded once. Halfway between
+            // two half floats it was rounded up to there, so the quotient's
+            // nearest is the lower one; a unit off moves no other value's
+            // nearest (a test checks every quotient).
+            Number::Unorm | Number::Snorm => half_rounded(value.saturating_sub(1), false),
+        }
+    }
+
+    /// The dword `half`, the 16 bits of a channel a `d16` store is given,
+    /// stands for: an integer format's integer, else the half float
+    /// widened as `v_cvt_f32_f16` widens it, a NaN's payload kept.
+    pub fn widened(&self, half: u32) -> u32 {
+        match self.number {
+            Number::Uint => half,
+            Number::Sint => half as u16 as i16 as u32,
+            Number::Unorm | Number::Snorm | Number::Float => vector::widened(half),
         }
     }
 
@@ -872,11 +928,7 @@ impl ScalarLoad {
         let Modifiers::Smem { glc, dlc, offset } = inst.modifiers else {
             return Err(Refusal::Opcode);
         };
-        for (set, name) in [(glc, "glc"), (dlc, "dlc")] {
-            if set {
-                return Err(Refusal::Modifier(name));
-            }
-        }
+        unset(&[(glc, "glc"), (dlc, "dlc")])?;
         let offset = u32::try_from(offset).map_err(|_| Refusal::Operand)?;
         let [dst, base, soffset] = inst.operands.as_slice() else {
             return Err(Refusal::Operand);
@@ -969,7 +1021,8 @@ const LANE_LOADS: [(&str, u8); 4] = [
     ("buffer_load_dwordx3", 3),
     ("buffer_load_dwordx4", 4),
 ];
-/// The typed lane loads, MUBUF and MTBUF, and the dwords each writes.
+/// The typed lane loads, MUBUF and MTBUF, and the dwords each writes, or
+/// with `_d16` in the name ([`typed_named`]) the results of 16 bits.
 const TYPED_LOADS: [(&str, u8); 8] = [
     ("buffer_load_format_x", 1),
     ("buffer_load_format_xy", 2),
@@ -979,6 +1032,14 @@ const TYPED_LOADS: [(&str, u8); 8] = [
     ("tbuffer_load_format_xy", 2),
     ("tbuffer_load_format_xyz", 3),
     ("tbuffer_load_format_xyzw", 4),
+];
+
+/// The global loads and the dwords each reads.
+const GLOBAL_LOADS: [(&str, u8); 4] = [
+    ("global_load_dword", 1),
+    ("global_load_dwordx2", 2),
+    ("global_load_dwordx3", 3),
+    ("global_load_dwordx4", 4),
 ];
 
 /// Where a typed load's format comes from.
@@ -997,8 +1058,11 @@ pub enum TypedFrom {
 pub struct LaneLoad {
     /// The first VGPR written.
     pub dst: u8,
-    /// Dwords each lane reads, into `dst..dst + dwords`.
+    /// Dwords each lane reads, into `dst..dst + dwords`; with `d16`,
+    /// results of 16 bits, [`D16_VALUES`] to a VGPR from `dst`.
     pub dwords: u8,
+    /// Whether it is a typed load's `d16` form.
+    pub d16: bool,
     /// The VGPR holding each lane's record index (`idxen`).
     pub index_vgpr: Option<u8>,
     /// The VGPR holding each lane's byte offset (`offen`).
@@ -1012,37 +1076,67 @@ pub struct LaneLoad {
     pub typed: Option<TypedFrom>,
 }
 
+/// The refusal of the first of `modifiers` that is set.
+fn unset(modifiers: &[(bool, &'static str)]) -> Result<(), Refusal> {
+    match modifiers.iter().find(|(set, _)| *set) {
+        Some((_, name)) => Err(Refusal::Modifier(name)),
+        None => Ok(()),
+    }
+}
+
+/// The values `table`, of typed loads or stores, gives the one named
+/// `name`, and whether that is its `d16` form, named as the 32-bit one
+/// with `_d16` in it.
+pub(crate) fn typed_named(table: &[(&str, u8)], name: &str) -> Option<(u8, bool)> {
+    let whole = name.replace("_d16", "");
+    let (_, values) = table.iter().find(|(n, _)| *n == whole)?;
+    Some((*values, whole != name))
+}
+
+/// The VGPRs `values` dwords take, or with `d16` as many of 16 bits.
+pub(crate) fn registers(values: u8, d16: bool) -> u8 {
+    match d16 {
+        true => values.div_ceil(D16_VALUES),
+        false => values,
+    }
+}
+
 impl LaneLoad {
+    /// The VGPRs written, from `dst`.
+    pub fn registers(&self) -> u8 {
+        registers(self.dwords, self.d16)
+    }
+
     /// The load of MUBUF or MTBUF instruction `inst`, named `name`, or why
-    /// it is not run: other opcodes (stores, bytes, shorts, half-float
-    /// results), the cache and LDS modifiers, an SGPR offset (`soffset`
-    /// other than 0), and an MTBUF format not read ([`FORMAT`]). With
-    /// neither `offen` nor `idxen` no address VGPR is read: each lane's
-    /// offset is the instruction's and its index 0.
+    /// it is not run: other opcodes (stores, bytes, shorts), the cache
+    /// and LDS modifiers, an SGPR offset (`soffset` other than 0), and an
+    /// MTBUF format not read ([`FORMAT`]). With neither `offen` nor `idxen`
+    /// no address VGPR is read: each lane's offset is the instruction's and
+    /// its index 0.
     pub fn of(inst: &Instruction, name: &str) -> Result<LaneLoad, Refusal> {
-        let named = |loads: &[(&str, u8)]| loads.iter().find(|(n, _)| *n == name).map(|(_, d)| *d);
-        let (dwords, typed) = match (named(&LANE_LOADS), named(&TYPED_LOADS)) {
-            (Some(dwords), _) => (dwords, false),
-            (None, Some(dwords)) => (dwords, true),
-            (None, None) => return Err(Refusal::Opcode),
-        };
+        let dword = LANE_LOADS.iter().find(|(n, _)| *n == name);
+        let (dwords, d16) = dword
+            .map(|(_, dwords)| (*dwords, false))
+            .or_else(|| typed_named(&TYPED_LOADS, name))
+            .ok_or(Refusal::Opcode)?;
         let Modifiers::Buffer(m) = inst.modifiers else {
             return Err(Refusal::Opcode);
         };
-        let place = LanePlace::of(inst, &m, dwords, false)?;
+        let place = LanePlace::of(inst, &m, registers(dwords, d16), false)?;
         // An SGPR offset is run for writes only (`store`); its range rule
         // for a load is not established.
         if place.soffset.is_some() {
             return Err(Refusal::Operand);
         }
-        let typed = match (typed, m.format) {
-            (false, _) => None,
-            (true, None) => Some(TypedFrom::Descriptor),
-            (true, Some(format)) => Some(TypedFrom::Instruction(Typed::of(u32::from(format))?)),
+        let typed = match (dword, m.format) {
+            (Some(_), _) => None,
+            (None, None) => Some(TypedFrom::Descriptor),
+            (None, Some(format)) => Some(TypedFrom::Instruction(Typed::of(u32::from(format))?)),
         };
         Ok(LaneLoad {
             dst: place.data,
             dwords,
+            d16,
             index_vgpr: place.index_vgpr,
             offset_vgpr: place.offset_vgpr,
             descriptor: place.descriptor,
@@ -1088,17 +1182,13 @@ impl LanePlace {
         dwords: u8,
         takes_glc: bool,
     ) -> Result<LanePlace, Refusal> {
-        for (set, name) in [
+        unset(&[
             (m.glc && !takes_glc, "glc"),
             (m.slc, "slc"),
             (m.dlc, "dlc"),
             (m.lds, "lds"),
             (m.tfe, "tfe"),
-        ] {
-            if set {
-                return Err(Refusal::Modifier(name));
-            }
-        }
+        ])?;
         let [data, address, base, soffset] = inst.operands.as_slice() else {
             return Err(Refusal::Operand);
         };
@@ -1146,7 +1236,95 @@ impl LanePlace {
     }
 }
 
+/// A `global_load_dword` to `x4`: what each active lane reads and where it
+/// goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GlobalLoad {
+    /// The first VGPR written.
+    pub dst: u8,
+    /// Dwords each lane reads, into `dst..dst + dwords`.
+    pub dwords: u8,
+    /// The first SGPR of the pair holding the address every lane starts
+    /// from, if any.
+    pub base: Option<usize>,
+    /// The VGPR holding each lane's byte offset from `base`, or with none
+    /// the first of the pair holding its address.
+    pub address: u8,
+    /// The instruction's own byte offset, added to each lane's address.
+    pub offset: i64,
+}
+
+impl GlobalLoad {
+    /// The load of GLOBAL instruction `inst`, named `name`, or why it is
+    /// not run: other opcodes (stores, atomics, bytes, shorts), the cache
+    /// and LDS modifiers, and a base that is not an SGPR pair.
+    pub fn of(inst: &Instruction, name: &str) -> Result<GlobalLoad, Refusal> {
+        let (_, dwords) = *GLOBAL_LOADS
+            .iter()
+            .find(|(n, _)| *n == name)
+            .ok_or(Refusal::Opcode)?;
+        let Modifiers::Flat(m) = inst.modifiers else {
+            return Err(Refusal::Opcode);
+        };
+        unset(&[
+            (m.glc, "glc"),
+            (m.slc, "slc"),
+            (m.dlc, "dlc"),
+            (m.lds, "lds"),
+        ])?;
+        let [dst, address, base] = inst.operands.as_slice() else {
+            return Err(Refusal::Operand);
+        };
+        let (Value::Vgpr { first: dst, .. }, Value::Vgpr { first: address, .. }) =
+            (&dst.value, &address.value)
+        else {
+            return Err(Refusal::Operand);
+        };
+        let base = match base.value {
+            Value::Off => None,
+            Value::Sgpr {
+                first, misaligned, ..
+            } => Some(first_sgpr(first, misaligned)?),
+            _ => return Err(Refusal::Operand),
+        };
+        Ok(GlobalLoad {
+            dst: *dst,
+            dwords,
+            base,
+            address: *address,
+            offset: i64::from(m.offset),
+        })
+    }
+}
+
 impl Wave64 {
+    /// A GLOBAL instruction: a load. Every active lane's dwords must be
+    /// given before any is written, so a refused load writes nothing.
+    pub(crate) fn global_memory(&mut self, inst: &Instruction, name: &str) -> Result<(), Refusal> {
+        let load = GlobalLoad::of(inst, name)?;
+        let pair = |low: u32, high: u32| u64::from(high) << u32::BITS | u64::from(low);
+        let mut read = Vec::new();
+        for lane in (0..LANES).filter(|lane| self.exec >> lane & 1 == 1) {
+            let low = self.vgpr(load.address, lane);
+            let address = match load.base {
+                Some(first) => {
+                    pair(self.sgprs[first], self.sgprs[first + 1]).wrapping_add(u64::from(low))
+                }
+                None => pair(low, self.vgpr(load.address + 1, lane)),
+            }
+            .wrapping_add_signed(load.offset);
+            for i in 0..load.dwords {
+                let at = address.wrapping_add(u64::from(i) * DWORD_BYTES);
+                let value = self.memory.dword(at).ok_or(NOT_GIVEN)?;
+                read.push((load.dst + i, lane, value));
+            }
+        }
+        for (reg, lane, value) in read {
+            self.set_vgpr(reg, lane, value);
+        }
+        Ok(())
+    }
+
     /// A MUBUF or MTBUF instruction: a write ([`store`](crate::store)), or a
     /// load. With no lane active a load reads nothing,
     /// the descriptor included; otherwise every active lane's dwords must
@@ -1235,7 +1413,21 @@ impl Wave64 {
             };
             for (j, select) in (0..).zip(selects(format, load.dwords)) {
                 let value = channels.map_or(0, |channels| typed.selected(select, &channels));
-                read.push((load.dst + j, lane, value));
+                if !load.d16 {
+                    read.push((load.dst + j, lane, value));
+                    continue;
+                }
+                let (reg, half) = (load.dst + j / D16_VALUES, typed.narrowed(value));
+                match read.last_mut() {
+                    Some((_, _, low)) if j % D16_VALUES == 1 => {
+                        *low = *low & u32::from(u16::MAX) | half << u16::BITS;
+                    }
+                    // A high half no result replaces is kept.
+                    _ => {
+                        let kept = self.vgpr(reg, lane) & !u32::from(u16::MAX);
+                        read.push((reg, lane, kept | half));
+                    }
+                }
             }
         }
         Ok(read)

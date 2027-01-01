@@ -1,5 +1,6 @@
-//! The seven LDS instructions in a wave holding an LDS, each with an
-//! encoding a group-shared program was seen to use, and their refusals.
+//! The LDS instructions in a wave holding an LDS, the reads, writes and
+//! the or each with an encoding a group-shared program was seen to use,
+//! and their refusals.
 
 use super::*;
 use crate::tests::{decoded, program, refusal, Line, ENDPGM, STEP_LIMIT};
@@ -36,6 +37,80 @@ const SAME_OFFSET_WRITE2: Line = (
     &[0xd8380101, 0x00020108],
 );
 const GDS_WRITE: Line = ("ds_write_b32 v8, v3 gds", &[0xd8360000, 0x00000308]);
+const ADD: Line = ("ds_add_u32 v8, v3 offset:12", &[0xd800000c, 0x00000308]);
+const ADD_RTN: Line = (
+    "ds_add_rtn_u32 v6, v8, v3 offset:12",
+    &[0xd880000c, 0x06000308],
+);
+const ADD_RTN_OVER_ADDRESS: Line = ("ds_add_rtn_u32 v8, v8, v3", &[0xd8800000, 0x08000308]);
+const GDS_ADD_RTN: Line = ("ds_add_rtn_u32 v6, v8, v3 gds", &[0xd8820000, 0x06000308]);
+const WRXCHG_RTN: Line = ("ds_wrxchg_rtn_b32 v6, v8, v3", &[0xd8b40000, 0x06000308]);
+const CMPST: Line = ("ds_cmpst_b32 v8, v3, v4", &[0xd8400000, 0x00040308]);
+const CMPST_RTN: Line = ("ds_cmpst_rtn_b32 v6, v8, v3, v4", &[0xd8c00000, 0x06040308]);
+/// Every other atomic at v8 with v3, without a return and with one to v6,
+/// and what it runs.
+const ATOMICS: [(Line, Line, Atomic); 9] = [
+    (
+        ("ds_add_u32 v8, v3", &[0xd8000000, 0x00000308]),
+        ("ds_add_rtn_u32 v6, v8, v3", &[0xd8800000, 0x06000308]),
+        Atomic::Add,
+    ),
+    (
+        ("ds_sub_u32 v8, v3", &[0xd8040000, 0x00000308]),
+        ("ds_sub_rtn_u32 v6, v8, v3", &[0xd8840000, 0x06000308]),
+        Atomic::Sub,
+    ),
+    (
+        ("ds_min_i32 v8, v3", &[0xd8140000, 0x00000308]),
+        ("ds_min_rtn_i32 v6, v8, v3", &[0xd8940000, 0x06000308]),
+        Atomic::Smin,
+    ),
+    (
+        ("ds_min_u32 v8, v3", &[0xd81c0000, 0x00000308]),
+        ("ds_min_rtn_u32 v6, v8, v3", &[0xd89c0000, 0x06000308]),
+        Atomic::Umin,
+    ),
+    (
+        ("ds_max_i32 v8, v3", &[0xd8180000, 0x00000308]),
+        ("ds_max_rtn_i32 v6, v8, v3", &[0xd8980000, 0x06000308]),
+        Atomic::Smax,
+    ),
+    (
+        ("ds_max_u32 v8, v3", &[0xd8200000, 0x00000308]),
+        ("ds_max_rtn_u32 v6, v8, v3", &[0xd8a00000, 0x06000308]),
+        Atomic::Umax,
+    ),
+    (
+        ("ds_and_b32 v8, v3", &[0xd8240000, 0x00000308]),
+        ("ds_and_rtn_b32 v6, v8, v3", &[0xd8a40000, 0x06000308]),
+        Atomic::And,
+    ),
+    (
+        ("ds_or_b32 v8, v3", &[0xd8280000, 0x00000308]),
+        ("ds_or_rtn_b32 v6, v8, v3", &[0xd8a80000, 0x06000308]),
+        Atomic::Or,
+    ),
+    (
+        ("ds_xor_b32 v8, v3", &[0xd82c0000, 0x00000308]),
+        ("ds_xor_rtn_b32 v6, v8, v3", &[0xd8ac0000, 0x06000308]),
+        Atomic::Xor,
+    ),
+];
+
+/// An access of each form that runs in a group's wave.
+const RUN: [Line; 11] = [
+    WRITE_OFFSET,
+    READ_OFFSET,
+    WRITE2,
+    READ2ST64,
+    WRITE2ST64,
+    OR,
+    ADD,
+    ADD_RTN,
+    WRXCHG_RTN,
+    CMPST,
+    CMPST_RTN,
+];
 
 /// A wave of every lane active holding an LDS of [`DWORDS`], none
 /// written: v3 of lane `l` holds `DATA + l`, v8 `address(l)`.
@@ -131,6 +206,146 @@ fn an_or_from_every_lane_leaves_the_union_and_a_read_returns_it() {
     assert_eq!(wave.lane_order_chosen, 0, "an or's lanes commute");
 }
 
+/// An LDS of [`DWORDS`] whose dword `i` a wave wrote `value(i)` to.
+fn written(value: impl Fn(usize) -> u32) -> Option<Lds> {
+    Some(Lds {
+        dwords: (0..DWORDS).map(value).collect(),
+        written: vec![true; DWORDS],
+    })
+}
+
+#[test]
+fn each_atomic_leaves_its_result_and_returns_the_dword_as_it_was() {
+    // Each lane has a dword of its own; the values lie on both sides of
+    // zero, where the signed and unsigned orders differ.
+    let old = |lane: usize| [5, 0xffff_fff0, 0x8000_0000, 7][lane % 4];
+    let data = |lane: usize| [0xffff_fffb, 3, 0x7fff_ffff, 7][lane / 4 % 4];
+    for (plain, returning, atomic) in ATOMICS {
+        for (line, returns) in [(plain, false), (returning, true)] {
+            let mut wave = wave(|lane| 4 * lane as u32);
+            wave.lds = written(old);
+            for lane in 0..LANES {
+                wave.set_vgpr(3, lane, data(lane));
+                wave.set_vgpr(6, lane, 0x6666);
+            }
+            assert_eq!(run(&mut wave, &[line]), Ok(2), "{}", line.0);
+            for lane in 0..LANES {
+                let left = atomic.apply(old(lane), [data(lane), 0]);
+                let case = format!("{} lane {lane}", line.0);
+                assert_eq!(lds(&wave).dwords[lane], left, "{case}");
+                let kept = if returns { old(lane) } else { 0x6666 };
+                assert_eq!(wave.vgpr(6, lane), kept, "{case}");
+            }
+            assert_eq!(lds(&wave).dwords[LANES], old(LANES), "no other dword");
+            assert_eq!(wave.lane_order_chosen, 0, "{}: no two met", line.0);
+        }
+    }
+}
+
+#[test]
+fn a_returning_atomics_lanes_run_lowest_first_and_are_counted() {
+    // Every lane at dword 3; lane 5 is inactive and adds nothing.
+    let mut wave = wave(|_| 0);
+    wave.exec &= !(1 << 5);
+    wave.lds = written(|_| 100);
+    for lane in 0..LANES {
+        wave.set_vgpr(3, lane, 1 + lane as u32);
+        wave.set_vgpr(6, lane, 0x6666);
+    }
+    assert_eq!(run(&mut wave, &[ADD_RTN]), Ok(2));
+    let mut sum = 100;
+    for lane in 0..LANES {
+        if lane == 5 {
+            assert_eq!(wave.vgpr(6, lane), 0x6666, "the inactive lane");
+            continue;
+        }
+        assert_eq!(wave.vgpr(6, lane), sum, "lane {lane}");
+        sum += 1 + lane as u32;
+    }
+    assert_eq!(lds(&wave).dwords[3], sum);
+    assert_eq!(wave.lane_order_chosen, 1, "the order gave each its return");
+    // Without a return the lanes commute, and nothing is counted.
+    assert_eq!(run(&mut wave, &[ADD]), Ok(2));
+    assert_eq!(wave.lane_order_chosen, 1);
+}
+
+#[test]
+fn a_returning_atomic_may_return_over_its_own_address() {
+    // Lane l adds at dword l and its return replaces its address.
+    let mut wave = wave(|lane| 4 * lane as u32);
+    wave.lds = written(|i| 0x1000 + 4 * i as u32);
+    assert_eq!(run(&mut wave, &[ADD_RTN_OVER_ADDRESS]), Ok(2));
+    for lane in 0..LANES {
+        let old = 0x1000 + 4 * lane as u32;
+        assert_eq!(wave.vgpr(8, lane), old, "lane {lane}");
+        assert_eq!(lds(&wave).dwords[lane], old + DATA + lane as u32);
+    }
+}
+
+#[test]
+fn an_exchange_leaves_the_last_lanes_data_and_is_counted() {
+    let mut wave = wave(|_| 0);
+    wave.lds = written(|_| 9);
+    assert_eq!(run(&mut wave, &[WRXCHG_RTN]), Ok(2));
+    assert_eq!(wave.vgpr(6, 0), 9);
+    for lane in 1..LANES {
+        assert_eq!(wave.vgpr(6, lane), DATA + lane as u32 - 1, "lane {lane}");
+    }
+    assert_eq!(lds(&wave).dwords[0], DATA + LANES as u32 - 1);
+    assert_eq!(wave.lane_order_chosen, 1);
+}
+
+#[test]
+fn a_compare_store_compares_its_first_data_register_and_stores_its_second() {
+    for (line, returns) in [(CMPST, false), (CMPST_RTN, true)] {
+        // Two lanes a dword: v3, the compare value, holds the dword in the
+        // even lane and what that lane stored in the odd one, but for
+        // dword 1, which neither's equals.
+        let mut wave = wave(|lane| 4 * (lane as u32 / 2));
+        wave.lds = written(|i| 0x100 + i as u32);
+        for lane in 0..LANES {
+            let dword = lane as u32 / 2;
+            let compare = match (dword, lane % 2) {
+                (1, _) => 0xdead,
+                (_, 0) => 0x100 + dword,
+                _ => 0x200 + dword,
+            };
+            wave.set_vgpr(3, lane, compare);
+            wave.set_vgpr(4, lane, 0x200 + 0x100 * (lane as u32 % 2) + dword);
+        }
+        assert_eq!(run(&mut wave, &[line]), Ok(2), "{}", line.0);
+        for dword in 0..LANES / 2 {
+            let number = dword as u32;
+            let (first, second, left) = match dword {
+                1 => (0x101, 0x101, 0x101),
+                _ => (0x100 + number, 0x200 + number, 0x300 + number),
+            };
+            assert_eq!(lds(&wave).dwords[dword], left, "{} dword {dword}", line.0);
+            if returns {
+                assert_eq!(wave.vgpr(6, 2 * dword), first, "dword {dword}");
+                assert_eq!(wave.vgpr(6, 2 * dword + 1), second, "dword {dword}");
+            }
+        }
+        // With or without a return, the order decides what is stored.
+        assert_eq!(wave.lane_order_chosen, 1, "{}", line.0);
+    }
+}
+
+#[test]
+fn an_atomic_on_a_dword_no_wave_wrote_changes_nothing() {
+    for line in [ADD, ADD_RTN, CMPST_RTN] {
+        let mut wave = wave(|lane| 4 * lane as u32);
+        let mut lds_before = written(|_| 1).unwrap();
+        lds_before.written[40] = false;
+        lds_before.written[43] = false;
+        wave.lds = Some(lds_before.clone());
+        wave.set_vgpr(6, 0, 0x6666);
+        assert_eq!(refusal(run(&mut wave, &[line])), UNWRITTEN, "{}", line.0);
+        assert_eq!(lds(&wave), &lds_before, "{}", line.0);
+        assert_eq!(wave.vgpr(6, 0), 0x6666, "{}", line.0);
+    }
+}
+
 #[test]
 fn two_lanes_writing_one_dword_write_in_lane_order_and_are_counted() {
     let mut wave = wave(|_| 0);
@@ -179,16 +394,18 @@ fn an_inactive_lane_is_not_placed() {
 fn a_write2_of_equal_offsets_and_gds_are_refused_whatever_the_wave_holds() {
     let same = decoded(SAME_OFFSET_WRITE2);
     assert_eq!(Wave64::group_refusal(&same), Some(SAME_OFFSETS));
-    let gds = decoded(GDS_WRITE);
-    assert_eq!(Wave64::group_refusal(&gds), Some(Refusal::Modifier("gds")));
-    for line in [WRITE_OFFSET, READ_OFFSET, WRITE2, READ2ST64, WRITE2ST64, OR] {
+    for line in [GDS_WRITE, GDS_ADD_RTN] {
+        let gds = Wave64::group_refusal(&decoded(line));
+        assert_eq!(gds, Some(Refusal::Modifier("gds")), "{}", line.0);
+    }
+    for line in RUN {
         assert_eq!(Wave64::group_refusal(&decoded(line)), None, "{}", line.0);
     }
 }
 
 #[test]
 fn outside_a_group_every_lds_access_stays_refused() {
-    for line in [WRITE_OFFSET, READ_OFFSET, WRITE2, READ2ST64, WRITE2ST64, OR] {
+    for line in RUN {
         let inst = decoded(line);
         assert_eq!(Wave64::writable_refusal(&inst), Some(Refusal::Opcode));
         assert_eq!(Wave64::refusal(&inst), Some(Refusal::Opcode));

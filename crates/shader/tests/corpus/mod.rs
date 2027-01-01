@@ -1135,6 +1135,158 @@ pub const FLOWS: &[&[u32]] = &[
         0x8000_0401,
         ENDPGM,
     ],
+    // d16 loads, two results a VGPR, odd counts keeping the last high half:
+    // the descriptor's 8_8_8_8_UNORM, then the instruction's formats, a
+    // single float cut toward zero among them.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11038fac
+        0x1103_8fac,
+        0x3602_00ff, // v_and_b32 v1, 0x3fc, v0
+        0x0000_03fc,
+        0xe20c_1000, // buffer_load_format_d16_xyzw v[4:5], v1, s[0:3], 0 offen
+        0x8000_0401,
+        0xe8b0_1000, // tbuffer_load_format_d16_x v6, v1, s[0:3], 0 format:[BUF_FMT_32_FLOAT] offen
+        0x8020_0601,
+        0xe8c1_1000, // tbuffer_load_format_d16_xy v7, v1, s[0:3], 0 format:[BUF_FMT_16_16_SNORM] offen
+        0x8020_0701,
+        ENDPGM,
+    ],
+    // Integers that fit 16 bits, then two single floats.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11038fac
+        0x1103_8fac,
+        0x3604_00ff, // v_and_b32 v2, 0x3f8, v0
+        0x0000_03f8,
+        0xe9e2_1000, // tbuffer_load_format_d16_xyz v[8:9], v2, s[0:3], 0 format:[BUF_FMT_8_8_8_8_UINT] offen
+        0x8020_0802,
+        0xea33_1000, // tbuffer_load_format_d16_xyzw v[10:11], v2, s[0:3], 0 format:[BUF_FMT_16_16_16_16_SINT] offen
+        0x8020_0a02,
+        0xea01_1000, // tbuffer_load_format_d16_xy v12, v2, s[0:3], 0 format:[BUF_FMT_32_32_FLOAT] offen
+        0x8020_0c02,
+        ENDPGM,
+    ],
+    // 16-bit quotients, then integers clamped to 16 bits.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11038fac
+        0x1103_8fac,
+        0x3604_00ff, // v_and_b32 v2, 0x3f8, v0
+        0x0000_03f8,
+        0xea0a_1000, // tbuffer_load_format_d16_xyz v[13:14], v2, s[0:3], 0 format:[BUF_FMT_16_16_16_16_UNORM] offen
+        0x8020_0d02,
+        0xe9f1_1000, // tbuffer_load_format_d16_xy v15, v2, s[0:3], 0 format:[BUF_FMT_32_32_UINT] offen
+        0x8020_0f02,
+        0xe9f9_1000, // tbuffer_load_format_d16_xy v16, v2, s[0:3], 0 format:[BUF_FMT_32_32_SINT] offen
+        0x8020_1002,
+        ENDPGM,
+    ],
+    // The four 16-bit quotients a d16 load rounds right only from a unit
+    // below (Typed::narrowed), stored, then loaded as 16_16_UNORM and _SNORM.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11038fac
+        0x1103_8fac,
+        0x7e08_02ff, // v_mov_b32 v4, 0xffefffaf
+        0xffef_ffaf,
+        0x7e0a_02ff, // v_mov_b32 v5, 0x80097ff7
+        0x8009_7ff7,
+        0xe9f5_0000, // tbuffer_store_format_xy v[4:5], off, s[0:3], 0 format:[BUF_FMT_32_32_UINT]
+        0x8000_0400,
+        0xe8b9_0000, // tbuffer_load_format_d16_xy v6, off, s[0:3], 0 format:[BUF_FMT_16_16_UNORM]
+        0x8020_0600,
+        0xe8c1_0004, // tbuffer_load_format_d16_xy v7, off, s[0:3], 0 format:[BUF_FMT_16_16_SNORM] offset:4
+        0x8020_0700,
+        ENDPGM,
+    ],
+    // d16 stores: 16-bit integers as they are, zero-extended to dwords,
+    // a half float widened to a single one (NaNs too) and two with bit 14
+    // clear to half floats, bytes, then halves 8 bits hold in few worlds
+    // (STORE_VALUE).
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x1103cfac
+        0x1103_cfac,
+        0x3602_00ff, // v_and_b32 v1, 0x3f8, v0
+        0x0000_03f8,
+        0xea37_1000, // tbuffer_store_format_d16_xyzw v[4:5], v1, s[0:3], 0 format:[BUF_FMT_16_16_16_16_SINT] offen
+        0x8020_0401,
+        0x3604_00ff, // v_and_b32 v2, 0x1fc, v0
+        0x0000_01fc,
+        0xea46_1000, // tbuffer_store_format_d16_xyz v[6:7], v2, s[0:3], 0 format:[BUF_FMT_32_32_32_UINT] offen
+        0x8020_0602,
+        0xe8b4_1000, // tbuffer_store_format_d16_x v8, v1, s[0:3], 4 format:[BUF_FMT_32_FLOAT] offen
+        0x8420_0801,
+        0x3612_12ff, // v_and_b32 v9, 0xbfffbfff, v9
+        0xbfff_bfff,
+        0xe8ed_1200, // tbuffer_store_format_d16_xy v9, v2, s[0:3], 0 format:[BUF_FMT_16_16_FLOAT] offen offset:512
+        0x8020_0902,
+        0x3614_14ff, // v_and_b32 v10, 0xff00ff, v10
+        0x00ff_00ff,
+        0x3616_16ff, // v_and_b32 v11, 0xff00ff, v11
+        0x00ff_00ff,
+        0xe21c_1100, // buffer_store_format_d16_xyzw v[10:11], v2, s[0:3], 0 offen offset:256
+        0x8000_0a02,
+        0xe21c_1000, // buffer_store_format_d16_xyzw v[11:12], v2, s[0:3], 0 offen
+        0x8000_0b02,
+        ENDPGM,
+    ],
+    // Global loads at v_and_b32 v1, 0x1fc, v0 from an SGPR pair: one with
+    // the memory's full address, whose sums carry into its high dword, and
+    // one of a 32-bit address; then at a VGPR pair's, with offsets down and
+    // up, over the pair itself; then at v0, past the memory or unaligned
+    // in most worlds (NOT_GIVEN).
+    &[
+        0xbe82_03ff, // s_mov_b32 s2, 0xffffff00
+        0xffff_ff00,
+        0xbe83_0381, // s_mov_b32 s3, 1
+        0xbe86_03ff, // s_mov_b32 s6, 0xffffff08
+        0xffff_ff08,
+        0xbe87_0380, // s_mov_b32 s7, 0
+        0x3602_00ff, // v_and_b32 v1, 0x1fc, v0
+        0x0000_01fc,
+        0xdc30_8000, // global_load_dword v4, v1, s[2:3]
+        0x0402_0001,
+        0xdc34_8200, // global_load_dwordx2 v[5:6], v1, s[2:3] offset:512
+        0x0502_0001,
+        0xdc38_8010, // global_load_dwordx4 v[10:13], v1, s[2:3] offset:16
+        0x0a02_0001,
+        0x3602_02ff, // v_and_b32 v1, 0xfc, v1
+        0x0000_00fc,
+        0xdc3c_8ff8, // global_load_dwordx3 v[7:9], v1, s[6:7] offset:-8
+        0x0706_0001,
+        0x7e06_0281, // v_mov_b32 v3, 1
+        0x7e04_02ff, // v_mov_b32 v2, 0xffffffc0
+        0xffff_ffc0,
+        0xdc38_8fc0, // global_load_dwordx4 v[14:17], v[2:3], off offset:-64
+        0x0e7d_0002,
+        0xdc38_803c, // global_load_dwordx4 v[2:5], v[2:3], off offset:60
+        0x027d_0002,
+        0xdc30_8000, // global_load_dword v4, v0, s[2:3]
+        0x0402_0000,
+        ENDPGM,
+    ],
     // A typed store refused by its descriptor: buffer_store_format_x v4,
     // v1 offen through 32_32_32_32_UINT (STORE_CHANNELS), through
     // 32_UINT with x selecting y (STORE_SELECT), and through 8_USCALED

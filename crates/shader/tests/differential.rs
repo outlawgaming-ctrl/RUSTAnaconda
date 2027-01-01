@@ -883,6 +883,35 @@ fn a_group_pass_stops_at_its_two_offset_and_waiting_refusals() {
 }
 
 #[test]
+fn a_group_pass_runs_its_lds_atomics_lane_by_lane() {
+    use anaconda_wave::lds::UNALIGNED;
+    use corpus::compute::{interpreted_groups, GROUP_ATOMICS};
+    // What the WARP group passes of the atomics are compared with (§12.4
+    // step 103): in each wave the returns of the first, an add, are the
+    // running sums of v3 in lane order at each of the 16 dwords; each wave
+    // then stops at the last, and a whole one counts as its order's choice
+    // the 12 that return and the compare-store that does not.
+    let threads = 2 * LANES + 9;
+    let (waves, _) = interpreted_groups(GROUP_ATOMICS, threads, corpus::STEP_LIMIT);
+    for (n, (_, ran, ended)) in waves.iter().enumerate() {
+        assert!(
+            matches!(ended, Err(Error::Refused { refusal, .. }) if *refusal == UNALIGNED),
+            "wave {n}: {ended:?}"
+        );
+        // The third wave's 9 lanes each have a dword of their own.
+        let met = if n % 3 == 2 { 0 } else { 13 };
+        assert_eq!(ran.lane_order_chosen, met, "wave {n}");
+        for lane in (16..LANES).filter(|lane| ran.exec >> lane & 1 == 1) {
+            let before = lane - 16;
+            let sum = ran.vgpr(10, before).wrapping_add(ran.vgpr(3, before));
+            assert_eq!(ran.vgpr(10, lane), sum, "wave {n}, lane {lane}");
+        }
+    }
+    // Wave 0 starts from what its own lanes wrote.
+    assert_eq!(waves[0].1.vgpr(10, 5), waves[0].1.vgpr(4, 5));
+}
+
+#[test]
 fn a_group_pass_stopped_at_its_step_limit_is_counted_as_its_stops_buffer_counts_it() {
     use anaconda_measure::HatchTally;
     use anaconda_shader::{draw_stop_names, lower_compute, lower_compute_shared};
@@ -1776,7 +1805,11 @@ fn every_typed_program_that_builds_its_descriptor_runs_whole_on_some_world() {
         let whole = corpus::worlds()
             .into_iter()
             .filter(|world| world.exec != 0)
-            .filter_map(|mut world| world.run(program, u64::from(corpus::STEP_LIMIT)).ok())
+            .filter_map(|mut world| {
+                // For the program that stores what it then loads.
+                world.writable = true;
+                world.run(program, u64::from(corpus::STEP_LIMIT)).ok()
+            })
             .count();
         assert!(whole > 0, "{program:#x?} runs whole on no world");
     }

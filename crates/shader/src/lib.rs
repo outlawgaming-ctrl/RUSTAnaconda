@@ -22,9 +22,9 @@
 //! interpreter's own result is not established (a result that rounds, a
 //! reciprocal or root: `anaconda_wave::float::Basis`; one with an output
 //! modifier: `anaconda_wave::float::Output`; a half-float conversion or
-//! pack), the shader gives the same result and says so
-//! ([`Lowered::approximations`]); reading its outcome counts
-//! `Hatch::ShaderApproximate`.
+//! pack; a typed load of 16 bits a result), the shader gives the same
+//! result and says so ([`Lowered::approximations`]); reading its outcome
+//! counts `Hatch::ShaderApproximate`.
 //!
 //! Each wave's registers are a run of dwords in one buffer ([`Layout`]). A
 //! wave that stopped did not do its work; reading its outcome counts
@@ -1255,9 +1255,11 @@ impl Lowered {
     /// rounds to nearest even, a reciprocal, root, power of two, base-two
     /// logarithm, sine or cosine, which runs as a stand-in for the console's
     /// (`anaconda_wave::float::Basis`), one with an output modifier
-    /// (`anaconda_wave::float::Output`), or a half-float conversion or pack
-    /// (`anaconda_wave::vector::rests_on_half_mode`). Empty for a program
-    /// that is exact.
+    /// (`anaconda_wave::float::Output`), a half-float conversion or pack
+    /// (`anaconda_wave::vector::rests_on_half_mode`), a typed load of 16
+    /// bits a result (`anaconda_wave::memory::Typed::narrowed`), an image
+    /// access, or a write whose result can hang on the lanes' order
+    /// ([`lower_compute`]). Empty for a program that is exact.
     pub fn approximations(&self) -> &[&'static str] {
         &self.approximate
     }

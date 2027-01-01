@@ -165,6 +165,12 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   guide's formula gives the same. The "RDNA3" guide's text of the opcode
   differs for this one input: it gives the third source as it is, so a -0
   there stays -0. This generation's guide is followed.
+- Use, as checks of what the guides below give for §12.4 step 103
+  (`DSInstructions.td`, `AMDGPU.td`, `GCNSubtarget.h` and
+  `FLATInstructions.td` on the main branch, read on 2027-01-01): the order
+  of the data registers of `ds_cmpst*` before gfx11, that gfx10 packs 16-bit
+  typed data two to a register and keeps the half a load does not write, and
+  that the register of a global address with an SGPR pair is zero-extended.
 
 ## LLVM "User Guide for AMDGPU Backend" (reference only)
 
@@ -307,6 +313,15 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   reading either by its select (`src/amd/compiler/aco_ir.cpp`,
   `aco_optimizer.cpp` and `tests/test_optimizer.cpp`). No Mesa code or file
   is copied into this repository.
+- Use: for the 16-bit typed loads (docs/shader-draw-form.md §12.4 step 103),
+  read on 2027-01-01: the messages of the commits `9f155c21`, `3a35522c`
+  (a 32-bit float rounds toward zero, a normalized value to the nearest half
+  float) and `77252687` (a 32-bit integer clamps), written of texture reads,
+  which `src/compiler/nir/nir_lower_mediump.c` on `main` counts on for
+  buffers too; that gfx10 packs two results to a register
+  (`src/amd/common/ac_gpu_info.c`) and keeps the half a load does not write
+  (`src/amd/compiler/aco_ir.cpp`). No Mesa code or file is copied into this
+  repository.
 - Use: for the output modifier (`float::Output` of `crates/wave`;
   docs/shader-draw-form.md §12.4 step 97): that the clamp is done after it
   (`src/amd/compiler/tests/test_optimizer.cpp`, same tag). No Mesa code or
@@ -601,6 +616,12 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   docs/shader-draw-form.md §12.4 step 97): section 6.2 (the three factors; a
   result of -0 is made +0; ignored where the mode keeps denormals in results,
   or where the IEEE bit is set).
+- Use, for docs/shader-draw-form.md §12.4 step 103: the `DS_*` entries of
+  section 12.13 (what each LDS atomic does and returns, and that the compare
+  value of `DS_CMPST_B32` comes first); section 8.1.4 (two 16-bit results to
+  a register); and sections 9.1 and 9.3.1 (a global access's two forms of
+  address, and its signed 12-bit offset). The guide calls the LDS atomics
+  unordered and gives no order of the lanes.
 - Use, for the small opcodes of docs/shader-draw-form.md §12.4 step 95: the
   entries of the `S_CMPK_*` (which relations sign-extend the constant and
   which zero-extend it), `V_BFI_B32`, `V_MED3_U32`, `V_MED3_I32`,
@@ -684,6 +705,12 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   first two less plainly and does not contradict them. It does not say what
   the constant's high word then holds; this one says zeros, and that read is
   refused.
+- Use, for docs/shader-draw-form.md §12.4 step 103: section 9.3.1 of each
+  (how a typed buffer load rounds to 16 bits) and section 12.5.1 of each (the
+  lanes of an LDS atomic run in no stated order, one at a time); and the
+  "RDNA3" guide's `BUFFER_LOAD_D16_FORMAT_X` and `_XYZ` (the last high half is
+  kept). Its LDS compare-store takes its data registers the other way round
+  from this generation's, whose guide is followed.
 
 ## AMD "Graphics Core Next Architecture, Generation 3" reference guide (reference only)
 

@@ -886,7 +886,9 @@ const TABLE_SLOT_BYTES: u64 = SLOT_DWORDS as u64 * DWORD_BYTES;
 /// [`writes_within_tables`] does not follow (an instruction not decoded,
 /// a jump or call to a register, a path behind a call with no callee
 /// linked). So a slot outside the set is one the program reads no buffer
-/// from through its table, whatever it holds.
+/// from through its table, whatever it holds, unless it takes a scalar
+/// or global load's address from it: that is no descriptor and is not
+/// followed.
 // shortcut: a launch SGPR that is no table is assumed not to alias a
 // table's records. Once the view heap's base is loaded into its own
 // launch SGPR (the kind 5 view heap, compute replay plan PR B), a load

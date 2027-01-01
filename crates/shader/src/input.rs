@@ -900,8 +900,8 @@ fn loads_lanes(inst: &Instruction) -> bool {
 /// request, the destination
 /// of an opcode that adds it, `v_fmac_f32` and `v_interp_p2_f32`). EXEC read that
 /// way is left out: every vector instruction reads it (F5). So is the word
-/// a half-float or SDWA result keeps of its destination: one no path has
-/// written is as arbitrary on the console.
+/// a half-float, SDWA or odd `d16` load's result keeps of its destination:
+/// one no path has written is as arbitrary on the console.
 fn reads_of(inst: &Instruction, name: &str) -> Vec<Reg> {
     let mut read: Vec<Reg> = provenance::reads(inst, name)
         .filter(|(op, _)| !(loads_lanes(inst) && op.field == Field::Vdata))
