@@ -235,12 +235,11 @@ geometry stage, not run in the game.
 The second step carries it to the host (design/rect-list.md §5):
 
 - `anaconda_pipeline::carried` takes topology type 19
-  (`TOPOLOGY_RECTANGLE`) as a rectangle pipeline, refused as "rectangle
-  with cull mode N" unless the cull mode is none, since how the console
-  culls a rectangle and which way it faces is not established;
-  conservative rasterisation is refused for every topology already.
-  `host_topology` gives the host type, triangle, and the description
-  keeps 19 as its mark.
+  (`TOPOLOGY_RECTANGLE`) as a rectangle pipeline, drawn with cull mode
+  none also when its stream asks to cull back faces (§12.4 step 68). It
+  refuses by name one that culls front faces and one whose stencil
+  operations differ by face. `host_topology` gives the host type,
+  triangle, and the description keeps 19 as its mark.
 - The api's draw line builds the vertex, geometry and pixel entries for a
   rectangle pipeline (", geometry made for a rectangle list"); the
   geometry entry is `rectangle` of what the vertex entry hands on
@@ -263,7 +262,8 @@ The second step carries it to the host (design/rect-list.md §5):
   (`Unresolved::RectangleVertices`); the draw dump names the same.
 
 Checked: compiled for Linux and for Windows (clippy), unit tested, each
-of the cull and vertex-count guards removed in turn to see a test fail;
+of the cull (replaced in §12.4 step 68) and vertex-count guards removed in
+turn to see a test fail;
 the generated geometry text compiled with glslang. The WARP tests (each
 corner order covering each pixel once by additive blending with vertex
 0's parameter, a rotated and an unflat rectangle drawing nothing and
@@ -1326,6 +1326,14 @@ method is proven.
   vertex, but that fits the title's corner order only. The host takes the
   corner opposite the right angle (§3, rectangle lists), which is inferred
   and fits Mesa's order too; no picture has shown it.
+- Which way a rectangle list faces on the console, and whether it is culled
+  by that. The host takes it not to be culled as back-facing (§12.4 step
+  68), which is inferred from public drivers and counted
+  (`Hatch::RectangleCullAssumed`); other public implementations pass the
+  cull mode on, and no hardware text or picture has settled it. A rectangle
+  pipeline that culls front faces, or whose stencil operations differ by
+  face, needs the same answer and is refused. Four of run 327's rectangle
+  pipelines test stencil; the log does not say whether by face.
 - What the 32-byte descriptors the title builds hold, whether title code
   reads one other than to copy it, and where the third call site of
   device method 70 gets its arguments.
@@ -1527,7 +1535,7 @@ Runs happen on real hardware, and their logs stay out of git.
    depth format; hull, domain or geometry code, stream output, view
    instancing, pipeline flags, a sample count of 0 or sample quality, a
    topology type other than point, line, triangle or the console's
-   rectangle list (19, carried only with no culling; §3, rectangle lists),
+   rectangle list (19, drawn with no culling; §3, rectangle lists),
    a strip cut value and a console record. The input layout is not
    carried or keyed: its element descs (`anaconda_pipeline::InputElement`)
    are copied inside the title's create call, each distinct layout is
@@ -7199,3 +7207,55 @@ compute, and drawn from what the waves exported.
     with `ANACONDA_POOL_AGE_TRIM=0` against `1`, same scene and length,
     comparing shared resident, available RAM, hard faults and frame
     times; frames must match.
+68. The loading screens' refused fill: a rectangle list drawn when its
+    pipeline culls back faces. Runs 327, 329 and 330 captured mostly black
+    frames (90 of 100 in run 327). In those frames the title is loading and
+    records three draws: a clear of its scene target to opaque black
+    (description 3), a fill of that target with one constant colour
+    (description 50450, a full-screen rectangle list) and the copy of it to
+    the swap target (description 50451). The fill was refused in every
+    frame (4014 times by the first tally after frame 4000); past the first
+    frames, while pipelines compile, and the movie's own draws near frame
+    2240, no other draw of a black frame is known to be refused. Its
+    pipeline asks to cull back faces, which the host did not carry for a
+    rectangle list. Now `anaconda_pipeline::carried` carries such a
+    pipeline with cull mode none (six of run 327's 406 rectangle pipelines
+    change; the rest ask for none), and `rectangle_cull_ignored` gives the
+    record it left out. The rule is inferred (CREDITS.md, "AMD rectangle
+    facing sources"; behaviour references only, no code taken):
+    - Mesa's r600 driver says of cull mode front that it "should have no
+      effect" on points, lines and rectangles, and in the same sentence
+      that one old GPU generation (R6xx) culls them all with it, which the
+      driver works around. It says nothing of cull mode back, which is what
+      these six pipelines ask for.
+    - AMD's LLPC turns its software triangle culling off for rectangles, as
+      they are not made of triangles.
+    - AMD's register reference for an older generation (Sea Islands) gives
+      the non-triangle primitives one polygon offset enable
+      (`POLY_OFFSET_PARA_ENABLE`), called the front offset, and no back one.
+
+    So a rectangle is taken never to be a back face. Other public
+    implementations pass the cull mode on, and the two host triangles would
+    be culled together, so carrying it was the alternative: it was not
+    taken because with the default clockwise front faces this fill, wound
+    the other way, would vanish with nothing counted. Each made draw under
+    such a pipeline counts `Hatch::RectangleCullAssumed` (removed when a
+    console picture or a hardware reference settles it), counted headless
+    in the replay (`Executed::draws_rectangle_cull_assumed`), and the draw
+    line ends with the cull mode and facing the title asked for. What the
+    sources leave open stays refused by name: a rectangle pipeline that
+    culls front faces ("rectangle with cull mode 2"; none is logged), and
+    one whose stencil operations differ by face ("rectangle with stencil
+    operations that differ by face"). The second is new: before, the host
+    triangles' winding picked the face with nothing counted, so it may
+    refuse a pipeline that was drawn. No switch. Proof: compiled for Linux;
+    the carried state, the two refusals, the pipelines told apart, the
+    count (made, refused, indexed, a failed host) and the line unit tested,
+    each guard removed in turn and its test seen failing. Not run in the
+    game: the fill's colour has never been logged, so the frames may stay
+    black if it is black, as a loading screen's may be. To read from the
+    next run: description 50450's draw line (blend, write mask, depth test,
+    facing asked for) and probe, no refusal "state not carried: rectangle
+    with cull mode 3", whether any says "differ by face", and captures of
+    the loading frames and of the menu frames after them, which it may
+    change too.

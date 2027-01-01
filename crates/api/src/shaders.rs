@@ -43,9 +43,10 @@ use anaconda_pipeline::launch::{
     combined, Launch, LaunchRefusal, SlotMask, SlotsNamed, WriteSlots,
 };
 use anaconda_pipeline::{
-    carried, depth_unnamed, dual_source, host_topology, input_layout_bytes, parse, Blob, Carried,
-    InputElement, Stage, Subobject, APPEND_ALIGNED, INPUT_ELEMENT_BYTES, MAX_RENDER_TARGETS,
-    MOST_SEMANTIC_BYTES, TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE,
+    carried, depth_unnamed, dual_source, host_topology, input_layout_bytes, parse,
+    rectangle_cull_ignored, Blob, Carried, InputElement, Rasterizer, Stage, Subobject,
+    APPEND_ALIGNED, INPUT_ELEMENT_BYTES, MAX_RENDER_TARGETS, MOST_SEMANTIC_BYTES,
+    TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE,
 };
 use anaconda_shader::container::{
     compute_entry, compute_launch_line, compute_line, compute_rows_line, compute_writes, draw_line,
@@ -696,6 +697,12 @@ pub(crate) fn of_stream(
         // With no pixel shader only a depth target is drawn to.
         Some(vertex) if pixel.is_some() || state.depth != 0 => {
             let (line, described) = of_draw(vertex, pixel, layout.as_ref(), &state, mesh);
+            // Of a carried state only: a refused one draws nothing.
+            let ignored = rectangle_cull_ignored(&pipeline).filter(|_| state.carried.is_ok());
+            let line = match &ignored {
+                Some(asked) => format!("{line}; {}", cull_ignored_said(asked)),
+                None => line,
+            };
             lines.push(if mesh {
                 format!("{MESH_PREFIX}{line}")
             } else {
@@ -709,6 +716,7 @@ pub(crate) fn of_stream(
                 plan_changed,
                 mesh,
                 depth_unnamed: depth_unnamed(&pipeline),
+                rectangle_cull_ignored: ignored.is_some(),
             });
             if mesh && bound.is_none() {
                 gap = Some(MeshGap::EntriesRefused);
@@ -1220,6 +1228,16 @@ fn carried_said(carried: &Carried) -> String {
         carried.rasterizer.cull_mode,
         t.blend,
         t.write_mask
+    )
+}
+
+/// What the draw line of a rectangle pipeline ends with when its stream
+/// asks for the culling of `asked`: the title's own values, in D3D12's
+/// numbers, as [`carried_said`] says what the host draws with.
+fn cull_ignored_said(asked: &Rasterizer) -> String {
+    format!(
+        "rectangle list drawn with no culling, asked for cull {}, front counter-clockwise {}",
+        asked.cull_mode, asked.front_counter_clockwise
     )
 }
 
@@ -3111,18 +3129,57 @@ pub(crate) mod tests {
         assert_eq!(pipeline.image, Some(site));
     }
 
+    /// [`described_stream`] of the depth format `depth` under a rectangle
+    /// list, asking for cull mode `cull`.
+    fn rectangle_stream(cull: u32, depth: u32) -> Vec<u8> {
+        // The state records with the rectangle list's topology record in
+        // place of the triangle's, their last.
+        let triangle = record(PRIMITIVE_TOPOLOGY, &[TOPOLOGY_TRIANGLE]);
+        let mut state = state_records(cull);
+        state.truncate(state.len() - triangle.len());
+        state.extend(record(PRIMITIVE_TOPOLOGY, &[TOPOLOGY_RECTANGLE]));
+        let mut stream = described_stream(depth);
+        stream.extend(state);
+        stream
+    }
+
+    #[test]
+    fn a_rectangle_list_that_asks_for_culling_is_drawn_with_none_and_says_so() {
+        // D3D12's cull mode back.
+        const CULL_BACK: u32 = 3;
+        // A DXGI format that is no depth format, which refuses the state.
+        const NO_DEPTH: u32 = 1;
+        let [unculled, culled, refused] = [(CULL_NONE, 0), (CULL_BACK, 0), (CULL_BACK, NO_DEPTH)]
+            .map(|(cull, depth)| {
+                let stream = rectangle_stream(cull, depth);
+                let (lines, bound, _) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
+                let bound = bound.unwrap_or_else(|| panic!("{lines:?}"));
+                (lines.last().unwrap().clone(), bound)
+            });
+        assert!(culled.1.state_carried && culled.1.rectangle_cull_ignored);
+        assert!(
+            culled.0.contains(", cull 1, ")
+                && culled.0.ends_with(
+                    "; rectangle list drawn with no culling, \
+                     asked for cull 3, front counter-clockwise false"
+                ),
+            "{}",
+            culled.0
+        );
+        assert!(!unculled.1.rectangle_cull_ignored);
+        assert!(!unculled.0.contains("asked for cull"), "{}", unculled.0);
+        // A refused state draws nothing, so nothing is left out of it.
+        assert!(!refused.1.state_carried && !refused.1.rectangle_cull_ignored);
+        assert!(!refused.0.contains("asked for cull"), "{}", refused.0);
+        // Both draw the same, so one description and host pipeline serves.
+        assert_eq!(culled.1.description, unculled.1.description);
+    }
+
     #[test]
     fn a_rectangle_list_is_drawn_with_a_geometry_entry_as_triangles() {
         // D3D12's cull mode none.
         const NONE: u32 = 1;
-        // The state records with the rectangle list's topology record in
-        // place of the triangle's, their last.
-        let triangle = record(PRIMITIVE_TOPOLOGY, &[TOPOLOGY_TRIANGLE]);
-        let mut state = state_records(NONE);
-        state.truncate(state.len() - triangle.len());
-        state.extend(record(PRIMITIVE_TOPOLOGY, &[TOPOLOGY_RECTANGLE]));
-        let mut stream = described_stream(0);
-        stream.extend(state);
+        let stream = rectangle_stream(NONE, 0);
         let (lines, rectangles, _) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
         let rectangles = rectangles.unwrap_or_else(|| panic!("{lines:?}"));
         assert!(rectangles.state_carried);

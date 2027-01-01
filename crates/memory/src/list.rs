@@ -175,6 +175,11 @@ pub struct Pipeline {
     /// depth target, and a draw with one bound is refused
     /// ([`Refusal::DepthTargetUnnamed`]).
     pub depth_unnamed: bool,
+    /// Whether it is a rectangle pipeline whose stream asks to cull back
+    /// faces, which its host pipeline leaves out
+    /// (`anaconda_pipeline::rectangle_cull_ignored`): each made draw under
+    /// it is counted (`Hatch::RectangleCullAssumed`).
+    pub rectangle_cull_ignored: bool,
 }
 
 /// Why a mesh pipeline has no description ([`Command::MeshPipeline`]), as
@@ -1452,6 +1457,7 @@ mod tests {
         plan_changed: None,
         mesh: false,
         depth_unnamed: false,
+        rectangle_cull_ignored: false,
     };
     const TARGET: u64 = 0x100;
     const DEPTH: u64 = 0x200;
