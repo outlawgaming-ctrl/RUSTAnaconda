@@ -574,8 +574,8 @@ static ROOT_SIGNATURES_SAID: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 /// title's GPU work. Read after the mesh counts, which decide which mesh
 /// dispatches are logged.
 ///
-/// The tables of every dispatch, direct or indirect, of a program whose
-/// entry was made are read too, once each with the logged ones: the host
+/// The tables of every dispatch, direct or indirect, of a program that has
+/// an entry are read too, once each with the logged ones: the host
 /// binds the buffers its program's slots name from them (compute replay
 /// plan D). So are those of every other dispatch not after a mark: what a
 /// refused one may write is named by its tables' writable views, each

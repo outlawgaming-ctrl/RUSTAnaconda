@@ -1097,8 +1097,8 @@ fn compute_pipelines_compiled_aside_refuse_dispatches_until_done() {
     let program = counts();
     let compiling = Err(Unresolved::PipelineCompiling);
     assert_eq!(computes.compute(0, &program).map(|_| ()), compiling);
-    // Asked for while program 0's entry compiles: a job of its own, which
-    // waits for that one's state.
+    // Asked for while program 0's entry compiles: a job of its own, whose
+    // program is given that one's state.
     let twin = computes.compute(SAME_ENTRY, &program).map(|_| ());
     let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
     let mut made_when_done = |n| loop {
@@ -1109,22 +1109,23 @@ fn compute_pipelines_compiled_aside_refuse_dispatches_until_done() {
             made => break made,
         }
     };
-    let made = made_when_done(0);
-    let Ok((first, _)) = made else {
-        panic!("compute program 0 not made: {:?}", made.err());
-    };
-    assert!(first.waited);
-    // Not compiling only when its job was already done.
-    assert!(twin == compiling || twin == Ok(()), "{twin:?}");
+    // Asked for first, so its dispatches find program 0's still being made.
     let made = made_when_done(SAME_ENTRY);
     let Ok((same, _)) = made else {
         panic!("compute program {SAME_ENTRY} not made: {:?}", made.err());
     };
+    // Not compiling only when its state was already made.
+    assert!(twin == compiling || twin == Ok(()), "{twin:?}");
     assert_eq!(
         same.waited,
         twin == compiling,
         "made by the call that found it"
     );
+    let made = made_when_done(0);
+    let Ok((first, _)) = made else {
+        panic!("compute program 0 not made: {:?}", made.err());
+    };
+    assert!(first.waited);
     assert_eq!(same.state, first.state, "one state a text");
     let Ok((again, _)) = computes.compute(0, &program) else {
         panic!("compute program 0 not found");
@@ -1346,10 +1347,11 @@ fn count_list(table: Option<u64>, groups: [u32; 3]) -> Recording {
 /// the resolver runs its compute entry in passes over the title region
 /// its root table lies in, written in place through a UAV: the count its
 /// lanes add lands in the title's bytes, and no other dword changes. It is
-/// counted made (each made dispatch counts `Hatch::ComputeLaunchAssumed`)
-/// with no stop reached. One with groups in y, one with no table bound
-/// for the root table its launch map names, and one whose table lies in
-/// no title region, are refused by name and write nothing.
+/// counted made (each made dispatch counts `Hatch::ComputeLaunchAssumed`),
+/// with what its entry is said to assume, and no stop reached. One with
+/// groups in y, one with no table bound for the root table its launch map
+/// names, and one whose table lies in no title region, are refused by name
+/// and write nothing.
 #[test]
 fn a_dispatch_through_the_resolver_writes_its_count_into_the_title_region() {
     let _turn = turn();
@@ -1357,7 +1359,10 @@ fn a_dispatch_through_the_resolver_writes_its_count_into_the_title_region() {
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
     let gpu = Arc::new(gpu);
-    let title = Title::of(&gpu, counts(), BTreeSet::new(), |dwords| {
+    let mut program = counts();
+    program.0.assumes.depth_assumed = true;
+    program.0.assumes.lds_assumed = true;
+    let title = Title::of(&gpu, program, BTreeSet::new(), |dwords| {
         dwords.fill(UNTOUCHED);
         dwords[COUNT_AT / 4] = 0;
     });
@@ -1372,6 +1377,8 @@ fn a_dispatch_through_the_resolver_writes_its_count_into_the_title_region() {
         executed,
         Executed {
             dispatches_made: 1,
+            dispatches_depth_assumed: 1,
+            dispatches_lds_assumed: 1,
             ..Executed::default()
         }
     );

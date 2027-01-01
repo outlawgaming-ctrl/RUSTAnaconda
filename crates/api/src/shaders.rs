@@ -55,7 +55,7 @@ use anaconda_pipeline::{
 use anaconda_shader::container::{
     compute_entry, compute_launch_line, compute_line, compute_refusal, compute_rows_line,
     compute_writes, draw_line, mesh_entry, pixel_entry, report, vertex_entry, vertex_inputs,
-    ComputeNotMade, DrawEntry, InputLayout, StepLimits, VertexInputs,
+    ComputeEntry, ComputeNotMade, DrawEntry, InputLayout, StepLimits, VertexInputs,
 };
 use anaconda_shader::input::{
     format_shape, highest_component, plan, Fetch, InputRecord, InputRefusal,
@@ -1446,7 +1446,13 @@ fn lowered_program(program: usize, code: &[u8]) -> Result<ComputeProgram, String
     let line = compute_line(&entry);
     let Ok(entry) = entry else { return Err(line) };
     eprintln!("[shader] compute program {program}: {line}");
-    Ok(ComputeProgram {
+    Ok(host_program(entry, dumped_programs().0.contains(&program)))
+}
+
+/// `entry` as the host takes it, `dumped` when the owner named its program
+/// for evidence.
+fn host_program(entry: ComputeEntry, dumped: bool) -> ComputeProgram {
+    ComputeProgram {
         hlsl: entry.hlsl,
         launch: entry.launch,
         table_slots: entry.table_slots,
@@ -1459,13 +1465,13 @@ fn lowered_program(program: usize, code: &[u8]) -> Result<ComputeProgram, String
         shape_rows: entry.shape_rows,
         threads: entry.threads,
         step_limit: entry.step_limit,
-        dumped: dumped_programs().0.contains(&program),
+        dumped,
         assumes: MadeDispatch {
             depth_assumed: entry.depth_assumed,
             past_bound_zero: entry.past_bound_zero,
             lds_assumed: entry.lds_assumed,
         },
-    })
+    }
 }
 
 /// The render targets `entries` drawing with `state` leave unwritten: the
@@ -1859,7 +1865,10 @@ static COMPUTE_TALLY: Mutex<ComputeTally> = Mutex::new(ComputeTally::new());
 /// told once a program, with the lock free. The entry itself waits for the
 /// first dispatch that asks for it, and the code of one that has an entry is
 /// kept for that in [`COMPUTE_CODES`] (docs/shader-draw-form.md §12.4 step
-/// 75). With it, at that first time, the line on why it has none, and a
+/// 75). It is lowered here as well when `surveyed`, to say what stops it, or
+/// when the run's GPU makes pipelines at creation, to count one it lacks: its
+/// form then knows a refusal of the lowering too. With it, at that first
+/// time, the line on its entry when lowered here or why it has none, and a
 /// short line on its launch (threads a group, user-SGPR rows by kind, the
 /// launch map), with an entry or not, so a run shows them without
 /// `ANACONDA_SHADER_SURVEY` (compute replay plan E). Past the first
@@ -1868,19 +1877,23 @@ static COMPUTE_TALLY: Mutex<ComputeTally> = Mutex::new(ComputeTally::new());
 /// rows are logged too (plan D). The pipeline returned says too what a
 /// refused dispatch of it may write ([`program_writes`],
 /// docs/shader-draw-form.md §12.4 step 18).
-fn compute_form(program: usize, code: &[u8]) -> (ComputeForm, Vec<String>) {
+fn compute_form(program: usize, code: &[u8], surveyed: bool) -> (ComputeForm, Vec<String>) {
     first_seen_unlocked(&COMPUTE_FORMS, program, |&program| {
-        let refused = compute_refusal(code);
-        let form = match &refused {
-            None => {
+        let entry = if surveyed || pipelines_at_creation() {
+            Some(compute_entry(code, step_limits()))
+        } else {
+            compute_refusal(code).map(Err)
+        };
+        let form = match &entry {
+            None | Some(Ok(_)) => {
                 COMPUTE_CODES
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .insert(program, KeptCode::new(code));
                 recorded::ComputeForm::Waves
             }
-            Some(ComputeNotMade::Undescribed(_)) => recorded::ComputeForm::Undescribed,
-            Some(ComputeNotMade::GroupShared(_)) => recorded::ComputeForm::GroupShared,
+            Some(Err(ComputeNotMade::Undescribed(_))) => recorded::ComputeForm::Undescribed,
+            Some(Err(ComputeNotMade::GroupShared(_))) => recorded::ComputeForm::GroupShared,
         };
         let named = dumped_programs().0.contains(&program);
         let (logged, tally) = COMPUTE_TALLY
@@ -1899,9 +1912,9 @@ fn compute_form(program: usize, code: &[u8]) -> (ComputeForm, Vec<String>) {
                 .map(|past| format!("compute program {program}: {past}")),
         );
         if logged {
-            let why = refused.map(|why| compute_line(&Err(why)));
+            let entry = entry.as_ref().map(compute_line);
             let launch = format!("{}, {code_writes}", compute_launch_line(code));
-            let said = why.into_iter().chain([launch]);
+            let said = entry.into_iter().chain([launch]);
             lines.extend(said.map(|said| format!("compute program {program}: {said}")));
         }
         if named {
@@ -2054,7 +2067,7 @@ pub(crate) fn of_compute(description: &[u8]) -> (String, Option<ComputeForm>) {
         number
     });
     let form = program.zip(code.as_deref());
-    let form = form.map(|(program, code)| compute_form(program, code));
+    let form = form.map(|(program, code)| compute_form(program, code, surveyed()));
     let (line, first) = of_read(Stage::Compute, address, len, code.as_deref().zip(hash));
     // shortcut: the caller logs the one line it is given, so the first-seen
     // lines go out here under the caller's tag; return them all and print
@@ -2082,6 +2095,7 @@ pub(crate) fn of_compute(description: &[u8]) -> (String, Option<ComputeForm>) {
 pub(crate) mod tests {
     use super::*;
     use anaconda_shader::container::read;
+    use anaconda_shader::container::testcontainer::one_wave_compute;
 
     /// A held text's content, for a test to compare.
     fn text_of(text: &ShaderText) -> String {
@@ -3518,7 +3532,7 @@ pub(crate) mod tests {
     fn a_compute_program_s_first_lines_say_its_entry_and_its_launch() {
         // A number no other test gives, so this test sees the first lines.
         let program = usize::MAX - 0xe;
-        let ((pipeline, _), lines) = compute_form(program, b"DXBC");
+        let ((pipeline, _), lines) = compute_form(program, b"DXBC", false);
         assert_eq!(pipeline.form, recorded::ComputeForm::Undescribed);
         assert_eq!(
             pipeline.writes,
@@ -3533,30 +3547,133 @@ pub(crate) mod tests {
         let why = ", write slots not known: launch rows not read";
         assert!(lines[1].ends_with(why), "{lines:?}");
         assert!(
-            compute_form(program, b"DXBC").1.is_empty(),
+            compute_form(program, b"DXBC", false).1.is_empty(),
             "once a program"
         );
     }
 
+    /// `s_endpgm`.
+    const ENDPGM: u32 = 0xbf81_0000;
+
     #[test]
     fn a_compute_program_s_lowering_is_handed_out_once_with_its_own_code() {
-        // A number no other test gives.
-        let program = usize::MAX - 0xd;
-        let title = b"title code".to_vec();
-        let codes = || COMPUTE_CODES.lock().unwrap();
-        codes().insert(program, KeptCode::new(&title));
-        // The title may free its code once the create call returned.
-        drop(title);
+        // Numbers no other test gives.
+        let [program, surveyed, refused] = [0xd, 0xc, 0xb].map(|n| usize::MAX - n);
+        let mut title = one_wave_compute(&[ENDPGM]);
+        let len = title.len();
+        let ((pipeline, _), lines) = compute_form(program, &title, false);
+        assert_eq!(pipeline.form, recorded::ComputeForm::Waves);
+        assert_eq!(lines.len(), 1, "its launch, nothing lowered: {lines:?}");
+        // A survey lowers it there and says what stops it, and a dispatch
+        // still finds its code.
+        let ((pipeline, _), lines) = compute_form(surveyed, &title, true);
+        assert_eq!(pipeline.form, recorded::ComputeForm::Waves);
+        let made = format!("compute program {surveyed}: compute entry made (");
+        assert!(lines[0].starts_with(&made), "{lines:?}");
+        assert!(Described.compute(surveyed).is_ok());
+        // The title may use its code's memory again once the create call
+        // returned.
+        title.fill(0);
         let lowering = Described.compute(program).unwrap();
-        assert_eq!(lowering.code_bytes, b"title code".len());
+        assert_eq!(lowering.code_bytes, len);
         let again = Described.compute(program).err().unwrap();
         assert!(again.ends_with("or taken before"), "{again}");
-        let why = (lowering.lower)().err().unwrap();
-        let start = "compute entry undescribed: not read: ";
-        assert!(why.starts_with(start), "{why}");
+        let made = (lowering.lower)().unwrap();
+        assert_eq!((made.program, made.threads), (vec![ENDPGM], 64));
         // A program with no entry to lower leaves no code.
-        compute_form(program, b"DXBC");
-        assert!(!codes().contains_key(&program));
+        compute_form(refused, b"DXBC", false);
+        assert!(Described.compute(refused).is_err());
+    }
+
+    #[test]
+    fn a_compute_entry_is_told_to_the_host_whole() {
+        let launch = anaconda_pipeline::launch::StageMap {
+            user_sgprs: 4,
+            sources: Vec::new(),
+        };
+        // No assumption, then each alone.
+        for flags in [
+            [false; 3],
+            [true, false, false],
+            [false, true, false],
+            [false, false, true],
+        ] {
+            let [depth_assumed, past_bound_zero, lds_assumed] = flags;
+            let entry = ComputeEntry {
+                hlsl: "entry".to_string(),
+                stops: Vec::new(),
+                stop_names: vec!["the step limit".to_string()],
+                launch: launch.clone(),
+                table_slots: vec![(1, 2)],
+                program: vec![1, 2],
+                wave_dwords: 9,
+                waves_a_group: 2,
+                depth_assumed,
+                past_bound_zero,
+                lds_assumed,
+                shape_image: vec![3, 0, 0, 0, 7],
+                shape_rows: 2,
+                threads: 128,
+                step_limit: 7,
+            };
+            let program = ComputeProgram {
+                hlsl: "entry".to_string(),
+                launch: launch.clone(),
+                table_slots: vec![(1, 2)],
+                program: vec![1, 2],
+                wave_dwords: 9,
+                waves_a_group: 2,
+                stop_names: vec!["the step limit".to_string()],
+                not_given_stops: Vec::new(),
+                shape_image: vec![3, 0, 0, 0, 7],
+                shape_rows: 2,
+                threads: 128,
+                step_limit: 7,
+                dumped: true,
+                assumes: MadeDispatch {
+                    depth_assumed,
+                    past_bound_zero,
+                    lds_assumed,
+                },
+            };
+            assert_eq!(host_program(entry, true), program);
+        }
+    }
+
+    #[test]
+    fn a_program_only_the_lowering_refuses_is_missing_where_pipelines_are_made_at_creation() {
+        // A T# through the launch SGPRs, a constant S#, then the sample,
+        // which no compute entry has.
+        const SAMPLES: [u32; 13] = [
+            0xbe81_0380,
+            0xf40c_0100,
+            0xfa00_0020,
+            0xbe90_03ff,
+            0x400,
+            0xbe91_03ff,
+            0x00c0_0000,
+            0xbe92_03ff,
+            0x18f0_0000,
+            0xbe93_0380,
+            0xf080_0308,
+            0x0081_0b02,
+            ENDPGM,
+        ];
+        let hatches = Arc::new(anaconda_measure::HatchTally::new());
+        let gpu = Arc::new(MakesDraws);
+        let run = anaconda_native::RunContext::new(0, Arc::clone(&hatches), Some(gpu));
+        // Two distinct codes, so each is a program of its own.
+        let form = |step: u32| {
+            let code = one_wave_compute(&[&[step], &SAMPLES[..]].concat());
+            let (_, compute) = of_compute(&compute_description(&code));
+            compute.expect("read").0.form
+        };
+        let made_there = anaconda_native::with_current(&run, || form(0xbf80_0000));
+        assert_eq!(made_there, recorded::ComputeForm::Undescribed);
+        assert_eq!(hatches.get(Hatch::PipelineMissing), 1);
+        // Elsewhere its first dispatch finds out.
+        assert_eq!(form(0xbf80_0001), recorded::ComputeForm::Waves);
+        assert_eq!(hatches.get(Hatch::PipelineMissing), 1);
     }
 
     #[test]

@@ -206,7 +206,7 @@ pub enum MeshGap {
 pub struct ComputePipeline {
     /// The program's number (`[shader] compute program N` in the log).
     pub program: usize,
-    /// Whether its compute entry was made, and if not, why.
+    /// Whether it has a compute entry, and if not, why.
     pub form: ComputeForm,
     /// What a refused dispatch of it may write (docs/shader-draw-form.md
     /// §12.4 step 18).
@@ -327,12 +327,13 @@ pub enum ProgramWrites {
 /// section 2.2): the reasons replay refuses its dispatches by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComputeForm {
-    /// Its compute entry was made: a group is one wave, and its waves share
-    /// nothing.
+    /// It has a compute entry, lowered at its first use, where the lowering
+    /// may still refuse it (docs/shader-draw-form.md §12.4 step 75).
     Waves,
-    /// No compute entry was made (logged once a program): its container
-    /// was not read, its threads a group or launch SGPR rows were not read
-    /// as the plan reads them, or its lowering has no compute entry.
+    /// It has no compute entry (logged once a program): its container was
+    /// not read, or its threads a group or launch SGPR rows were not read as
+    /// the plan reads them; or its lowering refused it, where its create
+    /// call lowers it all the same (step 75).
     Undescribed,
     /// Its groups are more than one wave, or it reaches a barrier or LDS:
     /// a group's waves share memory, which needs the group form (plan step
@@ -1382,7 +1383,7 @@ pub fn u32_at(bytes: &[u8], at: usize) -> u32 {
 mod fixtures {
     use super::{Command, ComputeForm, ComputePipeline};
 
-    /// A bind of compute program `program`, whose entry was made.
+    /// A bind of compute program `program`, which has an entry.
     pub fn compute(program: usize) -> Command {
         Command::ComputePipeline(ComputePipeline {
             program,

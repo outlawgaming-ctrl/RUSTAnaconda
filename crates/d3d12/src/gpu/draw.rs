@@ -9,8 +9,8 @@ use super::blit::{blob_bytes, blob_text, uploaded};
 use super::dxc;
 use super::replay::{Pipeline, WavesPipeline};
 use crate::compile_queue::{
-    next_ready, reply, try_again, workers, Class, CompileQueue, JobOver, OncePerText, Stage, Tier,
-    Urgent, WorkerTimes,
+    next_ready, reply, try_again, workers, Class, CompileQueue, JobOver, OncePerText, Stage,
+    TextSlot, Tier, Urgent, WorkerTimes,
 };
 use crate::host_heap::{
     mib_bound, CodeStore, PipelinesKept, COMPILED_CODE_MIB_DEFAULT, COMPILED_CODE_SWITCH,
@@ -1064,8 +1064,8 @@ pub struct ComputeFacts {
     /// (`anaconda_memory::ComputeProgram::step_limit`): its wide entry is
     /// lowered with the same (§12.4 step 61).
     pub step_limit: u32,
-    /// Its entry's length and whether DXC compiles it, taken before the
-    /// text went to a worker: its wide entry's rank in the compile queue.
+    /// Its entry's length and whether DXC compiles it: its wide entry's
+    /// rank in the compile queue.
     /// The wide text is about 3.6 KB longer, so a default entry just
     /// under `ANACONDA_DXC_LEAST_BYTES` gets a wide one DXC compiles that
     /// is queued and counted as an FXC job of the default length.
@@ -1158,13 +1158,21 @@ impl ComputeFacts {
 /// besides.
 type ComputeMade = (ID3D12PipelineState, Arc<ComputeFacts>);
 
+/// What a compute program's job gives ([`compute_made`]): its entry's
+/// pipeline state, which another program's job may still be making, and
+/// what its dispatches need besides.
+type ComputeLowered = (TextSlot<ComputeState>, Arc<ComputeFacts>);
+
 /// What a compute program's host pipeline came to.
 enum Computed {
     /// Made, or not (logged once).
     Made(Result<ComputeMade, ()>),
     /// Being lowered, compiled and made on a worker, in one job
     /// ([`compute_made`]), with the job's mark.
-    Aside(Receiver<Result<ComputeMade, String>>, Urgent),
+    Aside(Receiver<Result<ComputeLowered, String>>, Urgent),
+    /// Lowered, its state being made by the job of another program whose
+    /// entry has the same text.
+    Twin(ComputeLowered),
 }
 
 /// A compute entry's pipeline state, or why it has none.
@@ -1639,49 +1647,54 @@ impl DrawPipelines {
             .compute_root
             .clone()
             .map_err(|_| Unresolved::PipelineNotMade)?;
-        // What it came to, and whether that is known only now.
-        let (made, new) = match self.computes.remove(&program) {
-            Some(Computed::Made(made)) => (made, false),
-            Some(Computed::Aside(done, urgent)) => {
-                let made = match done.try_recv() {
-                    Ok(made) => made,
-                    Err(TryRecvError::Empty) => {
-                        self.computes.insert(program, Computed::Aside(done, urgent));
-                        return Err(Unresolved::PipelineCompiling);
-                    }
-                    Err(TryRecvError::Disconnected) => Err(WORKER_STOPPED.into()),
-                };
-                (made.map_err(|e| self.not_made(program, &e)), true)
-            }
-            None => {
-                let made = descriptions.compute(program).and_then(|lowering| {
+        // `waited`: this dispatch is the first that finds it made.
+        let found = |made: &Result<ComputeMade, ()>, waited| match made {
+            Ok((state, facts)) => Ok((
+                compute_pipeline_of(state, root.clone(), waited, facts),
+                Arc::clone(facts),
+            )),
+            Err(()) => Err(Unresolved::PipelineNotMade),
+        };
+        let lowered = match self.computes.get(&program) {
+            Some(Computed::Made(made)) => return found(made, false),
+            Some(Computed::Twin(lowered)) => Ok(lowered.clone()),
+            Some(Computed::Aside(done, _)) => match done.try_recv() {
+                Ok(lowered) => lowered,
+                Err(TryRecvError::Empty) => return Err(Unresolved::PipelineCompiling),
+                Err(TryRecvError::Disconnected) => Err(WORKER_STOPPED.into()),
+            },
+            None => match descriptions.compute(program) {
+                Err(why) => Err(why),
+                Ok(lowering) => {
                     let rank = rank_unlowered(lowering.code_bytes);
                     let (device, root) = (self.device.clone(), root.clone());
                     let states = Arc::clone(&self.compute_states);
                     let make = move |worker: Option<&Worker>| {
                         compute_made((&device, &root), &states, program, lowering, worker)
                     };
-                    if !self.aside {
-                        return make(None).map(Some);
+                    if self.aside {
+                        let job = move |worker: &Worker| make(Some(worker));
+                        let (done, _, urgent) = queue_job(rank, false, Class::Compute, job);
+                        self.computes.insert(program, Computed::Aside(done, urgent));
+                        return Err(Unresolved::PipelineCompiling);
                     }
-                    let job = move |worker: &Worker| make(Some(worker));
-                    let (done, _, urgent) = queue_job(rank, false, Class::Compute, job);
-                    self.computes.insert(program, Computed::Aside(done, urgent));
-                    Ok(None)
-                });
-                match made.transpose() {
-                    Some(made) => (made.map_err(|e| self.not_made(program, &e)), true),
-                    None => return Err(Unresolved::PipelineCompiling),
+                    make(None)
                 }
+            },
+        };
+        let made = lowered.and_then(|(slot, facts)| match slot.get() {
+            Some(Some(state)) => Ok(Some((state.clone()?, facts))),
+            Some(None) => Err(WORKER_STOPPED.into()),
+            None => {
+                self.computes.insert(program, Computed::Twin((slot, facts)));
+                Ok(None)
             }
+        });
+        let Some(made) = made.transpose() else {
+            return Err(Unresolved::PipelineCompiling);
         };
-        let answer = match &made {
-            Ok((state, facts)) => Ok((
-                compute_pipeline_of(state, root, new, facts),
-                Arc::clone(facts),
-            )),
-            Err(()) => Err(Unresolved::PipelineNotMade),
-        };
+        let made = made.map_err(|e| self.not_made(program, &e));
+        let answer = found(&made, true);
         self.computes.insert(program, Computed::Made(made));
         answer
     }
@@ -2252,17 +2265,18 @@ const WORKER_STOPPED: &str = "the compile worker stopped";
 /// Compute program `program`'s pipeline state over `root` and what its
 /// dispatches need, or why it has none: its entry made by `lowering`, its
 /// shape tables uploaded, then compiled and its state made, unless
-/// `states` has that of an entry with the same text. All of it in one job
-/// of a compile `worker`, so the replay thread waits for none of it and no
-/// text is held between two jobs (docs/shader-draw-form.md §12.4 step 75);
-/// on the calling thread with no worker.
+/// `states` has that of an entry with the same text or another job is
+/// making it, which then fills the slot given. All of it in one job of a
+/// compile `worker`, so the replay thread waits for none of it and no text
+/// is held between two jobs (docs/shader-draw-form.md §12.4 step 75); on
+/// the calling thread with no worker.
 fn compute_made(
     (device, root): (&ID3D12Device, &ID3D12RootSignature),
     states: &OncePerText<ComputeState>,
     program: usize,
     lowering: ComputeLowering,
     worker: Option<&Worker>,
-) -> Result<ComputeMade, String> {
+) -> Result<ComputeLowered, String> {
     if let Some(worker) = worker {
         worker.enter(Stage::Lower);
     }
@@ -2289,7 +2303,7 @@ fn compute_made(
         step_limit: entry.step_limit,
         rank: (hlsl.len(), large),
     };
-    let (state, first) = states.get_or_make(TextId::of(&hlsl), || {
+    let (state, first) = states.slot(TextId::of(&hlsl), || {
         let code = compiled(&hlsl, PROFILE, worker);
         let tables = tables_note(&hlsl, facts.table_counts());
         compute_state(device, root, program, code, large, &tables, worker)
@@ -2297,7 +2311,7 @@ fn compute_made(
     if !first {
         eprintln!("[graphics] compute program {program}: same entry as another program's");
     }
-    Ok((state?, Arc::new(facts)))
+    Ok((state, Arc::new(facts)))
 }
 
 /// `code`'s compute pipeline state over `root`, for compute program
@@ -2569,7 +2583,9 @@ fn goes_to_dxc(hlsl: &str, profile: &str) -> bool {
 
 /// What the job of a compute program of `code_bytes` is ranked by while
 /// its text is not made: its code's length for the text's, and whether DXC
-/// compiles a text that long.
+/// compiles a text that long. The text is far longer, so under an
+/// `ANACONDA_DXC_LEAST_BYTES` above 1, set to compare the compilers, an
+/// entry DXC compiles may be ranked and counted as an FXC one.
 fn rank_unlowered(code_bytes: usize) -> (usize, bool) {
     let dxc = uses_dxc(code_bytes, true, dxc::least_bytes()) && dxc::loaded().is_ok();
     (code_bytes, dxc)
@@ -2618,9 +2634,10 @@ fn aside_made<T: Send + 'static>(
 
 /// Queues `job` for the compile workers, starting them at the first one:
 /// its answer comes on the receiver, as [`aside`] says. Ranked within its
-/// `class` by the length of its text, the shortest first, one DXC compiles
-/// (`dxc`) as the shortest; the length counts as text held while it is
-/// queued when `held`.
+/// `class` by the `length` given, its text's or its program's code's
+/// ([`rank_unlowered`]), the shortest first, one DXC compiles (`dxc`) as
+/// the shortest; the length counts as text held while it is queued when
+/// `held`.
 fn queue_job<T: Send + 'static>(
     (length, dxc): (usize, bool),
     held: bool,

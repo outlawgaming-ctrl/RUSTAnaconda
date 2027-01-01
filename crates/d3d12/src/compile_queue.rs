@@ -7,7 +7,8 @@
 //! programs that write a refused mesh dispatch's arguments, then the rest
 //! of what a mesh draw waits on, then all others
 //! (docs/shader-draw-form.md §12.4 steps 39 and 51). Within a tier compute
-//! entries go first ([`Class`]), then the shortest text, so a small entry
+//! entries go first ([`Class`]), then the shortest, by its text, or by its
+//! program's code when a worker makes the text (step 75), so a small entry
 //! is not left behind many large ones for the whole run, and entries of
 //! the same class and length in the order they were queued. Among entries
 //! in no tier the order is the same every run; when an entry rises
@@ -21,6 +22,7 @@
 //! answer a text for every job that asks for it ([`OncePerText`]). Pure logic,
 //! tested headless; the workers and their lock are in the D3D12 code.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -48,8 +50,7 @@ pub enum Class {
     Draw,
 }
 
-/// Queued jobs, each with its class and the length of the text it
-/// compiles.
+/// Queued jobs, each with its class and the length it is ranked by.
 #[derive(Debug)]
 pub struct CompileQueue<J> {
     /// The jobs, in no order: each is ranked when one is taken, as an
@@ -70,7 +71,8 @@ pub struct CompileQueue<J> {
 struct Queued<J> {
     /// What the job is for: compute jobs go first.
     class: Class,
-    /// The length of the job's text, in bytes.
+    /// The length it is ranked by, in bytes: its text's, or its program's
+    /// code's when its text is not made yet (§12.4 step 75).
     length: usize,
     /// The bytes of text it holds while queued: its length, or 0 for a job
     /// that makes or reads its text when taken.
@@ -529,39 +531,52 @@ pub fn reply<T>() -> (Reply<T>, Receiver<T>, JobOver) {
     (reply, answered, over)
 }
 
+/// What a text came to: empty while a job makes it, and `None` when that
+/// job stopped without an answer.
+pub type TextSlot<T> = Arc<OnceLock<Option<T>>>;
+
 /// What came of each text, made once however many jobs ask for it: two
 /// compute programs with the same entry cost one compile. A job that asks
-/// while another makes it waits for that one, which costs no more than
-/// making it again. An answer is kept for the run, its text is not.
+/// while another makes it is not held: it is given the slot the other
+/// fills, so one compile that stalls holds one worker
+/// (docs/shader-draw-form.md §12.4 step 75). An answer is kept for the run,
+/// its text is not.
 #[derive(Debug)]
-pub struct OncePerText<T>(Mutex<HashMap<TextId, Arc<OnceLock<T>>>>);
+pub struct OncePerText<T>(Mutex<HashMap<TextId, TextSlot<T>>>);
 
-impl<T: Clone> OncePerText<T> {
+/// Fills a slot its maker left empty, so nothing waits on it for ever; no
+/// change to one filled.
+struct Filled<T>(TextSlot<T>);
+
+impl<T> Drop for Filled<T> {
+    fn drop(&mut self) {
+        let _ = self.0.set(None);
+    }
+}
+
+impl<T> OncePerText<T> {
     /// None made.
     pub fn new() -> OncePerText<T> {
         OncePerText(Mutex::new(HashMap::new()))
     }
 
-    /// What `text` came to, and whether this call ran `make` for it.
-    pub fn get_or_make(&self, text: TextId, make: impl FnOnce() -> T) -> (T, bool) {
+    /// The slot of what `text` came to, and whether this call ran `make`
+    /// for it, which the first call for a text does.
+    pub fn slot(&self, text: TextId, make: impl FnOnce() -> T) -> (TextSlot<T>, bool) {
+        let filled = {
+            let mut slots = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            match slots.entry(text) {
+                Entry::Occupied(slot) => return (Arc::clone(slot.get()), false),
+                Entry::Vacant(new) => Filled(Arc::clone(new.insert(TextSlot::default()))),
+            }
+        };
         // Made with the lock free, so other texts are not held behind it.
-        let slot = Arc::clone(
-            self.0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .entry(text)
-                .or_default(),
-        );
-        let mut made = false;
-        let answer = slot.get_or_init(|| {
-            made = true;
-            make()
-        });
-        (answer.clone(), made)
+        let _ = filled.0.set(Some(make()));
+        (Arc::clone(&filled.0), true)
     }
 }
 
-impl<T: Clone> Default for OncePerText<T> {
+impl<T> Default for OncePerText<T> {
     fn default() -> OncePerText<T> {
         OncePerText::new()
     }
@@ -1186,27 +1201,54 @@ mod tests {
     }
 
     #[test]
-    fn a_text_is_made_once_for_every_job_that_asks_meanwhile_or_later() {
-        let texts = OncePerText::new();
-        let (first, twin) = (TextId::of("entry"), TextId::of("entry"));
+    fn a_text_is_made_once_and_no_job_is_held_while_another_makes_it() {
+        /// Longer than any of these takes, so one that is held fails.
+        const HELD: Duration = Duration::from_secs(10);
+        let texts = Arc::new(OncePerText::new());
+        let entry = || TextId::of("entry");
         let (running, go) = (mpsc::channel(), mpsc::channel::<()>());
-        std::thread::scope(|s| {
-            let texts = &texts;
-            let job = s.spawn(move || {
-                texts.get_or_make(first, || {
+        let first = {
+            let texts = Arc::clone(&texts);
+            std::thread::spawn(move || {
+                let (slot, made) = texts.slot(entry(), || {
                     running.0.send(()).unwrap();
                     go.1.recv().unwrap();
                     7
-                })
-            });
-            running.1.recv().unwrap();
-            // Another text is not held behind the one being made.
-            assert_eq!(texts.get_or_make(TextId::of("other"), || 1), (1, true));
-            let waits = s.spawn(move || texts.get_or_make(twin, || 8));
-            go.0.send(()).unwrap();
-            assert_eq!(job.join().unwrap(), (7, true));
-            assert_eq!(waits.join().unwrap(), (7, false));
+                });
+                (slot.get().copied(), made)
+            })
+        };
+        running.1.recv().unwrap();
+        // While it is made, on a thread of its own in case one is held:
+        // the same text again, then another.
+        let (asked, answers) = mpsc::channel();
+        let others = Arc::clone(&texts);
+        std::thread::spawn(move || {
+            asked.send(others.slot(entry(), || 8)).unwrap();
+            asked.send(others.slot(TextId::of("other"), || 1)).unwrap();
         });
-        assert_eq!(texts.get_or_make(twin, || 9), (7, false));
+        let (twin, made) = answers
+            .recv_timeout(HELD)
+            .expect("the same text is not held");
+        assert_eq!((twin.get(), made), (None, false), "the first is making it");
+        let (other, made) = answers
+            .recv_timeout(HELD)
+            .expect("another text is not held");
+        assert_eq!((other.get(), made), (Some(&Some(1)), true));
+        go.0.send(()).unwrap();
+        assert_eq!(first.join().unwrap(), (Some(Some(7)), true));
+        assert_eq!(twin.get(), Some(&Some(7)), "filled for the job that asked");
+        let (later, made) = texts.slot(entry(), || 9);
+        assert_eq!((later.get(), made), (Some(&Some(7)), false));
+    }
+
+    #[test]
+    fn a_text_whose_maker_stopped_is_over_and_not_made_again() {
+        let texts = Arc::new(OncePerText::<u32>::new());
+        let maker = Arc::clone(&texts);
+        let stops = move || maker.slot(TextId::of("entry"), || panic!("the compiler stops"));
+        assert!(std::thread::spawn(stops).join().is_err());
+        let (slot, made) = texts.slot(TextId::of("entry"), || 7);
+        assert_eq!((slot.get(), made), (Some(&None), false));
     }
 }

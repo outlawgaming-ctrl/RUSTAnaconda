@@ -2566,8 +2566,9 @@ compute, and drawn from what the waves exported.
    the title's bytes in place. A group in y or z is refused
    (`ComputeGroups`, after `ComputeIndirect`). The api keeps each made
    compute entry and hands it to the host once
-   (`Descriptions::compute`); a compute pipeline whose entry is not made
-   counts `Hatch::PipelineMissing` where the run's GPU makes pipelines.
+   (`Descriptions::compute`; since step 75, what lowers it); a compute
+   pipeline whose entry is not made counts `Hatch::PipelineMissing` where
+   the run's GPU makes pipelines at creation.
    The host compiles the entry through the draw pipelines' cache and
    aside workers over the compute root signature
    (`DrawPipelines::compute`: `PipelineCompiling`, `PipelineNotMade`),
@@ -2870,9 +2871,9 @@ compute, and drawn from what the waves exported.
    descriptor line); a pending piece is found by its stop ring offset,
    not a scan. Each run report adds a `[measure] replay:` line: dispatches
    made, indirect flushes, list splits, compile queue depth and longest
-   wait, key bytes held by the compiled entries, made pipelines and
-   descriptions aside, and, until step 75, compute entries left with their
-   HLSL bytes (and, since step 26, their program bytes),
+   wait, key bytes held by made pipelines and descriptions aside, and,
+   until step 75, by the compiled entries, and the compute entries left
+   with their HLSL bytes (and, since step 26, their program bytes),
    all running totals (`HostCounters`). The report never waits on the
    replay or pipeline lock: a count behind one held is said `busy`, so a
    stuck replay still ends at the time limit. What is made or refused and
@@ -3559,10 +3560,12 @@ compute, and drawn from what the waves exported.
    worker, right after its code; the replay thread only receives it. A
    line is logged when the driver work starts for an entry DXC compiled,
    for a draw pipeline too. A compute entry with the same text as one
-   still compiling shares its job, so one stall holds one worker, and a
-   line says so; the text is a key until its answer is first taken, so a
-   later one compiles again, and a text whose answer is never taken stays
-   for the run (counted in the compiled key bytes). Limits: entries between
+   still compiling shares its compile, so one stall holds one worker, and a
+   line says so. Until step 75 it shared the job, the text was a key until
+   its answer was first taken, so a later one compiled again, and a text
+   whose answer was never taken stayed for the run (counted in the compiled
+   key bytes); since then each has a job of its own and an answer is kept,
+   no text. Limits: entries between
    100 KB and 1 MiB are not measured with either compiler; the GPU speed
    of unoptimized DXIL and the driver's time to make a pipeline from it
    (now on the "host pipeline made" line) are not measured; a draw
@@ -3960,8 +3963,8 @@ compute, and drawn from what the waves exported.
     in place of the arrays; the reads, the shape functions and `run` are
     the same text. `shape::shaped` decides the form in one place.
     `Lowered::shape_image` gives the values, rows then arguments, handed
-    through `ComputeEntry` and `ComputeProgram` (counted on the replay
-    measure line as shape table bytes until the host takes them); the
+    through `ComputeEntry` and `ComputeProgram` (until step 75 counted on
+    the replay measure line as shape table bytes until the host took them); the
     host uploads them once per program to one upload-heap buffer
     (`ShapeTableBuffer`, a `shortcut:` until a default heap is shown to
     be needed), kept per program, not per text, as two programs of one
@@ -6076,10 +6079,10 @@ compute, and drawn from what the waves exported.
     presented frames (`Kind::Debug`, 600; 0 for the end line only):
     resident, Rust heap, and each large holder: committed resources live,
     made and waiting to free; draw text held, texts dropped for the bound,
-    lowered again and lost; compute entries left; the objects kept for
-    the run by kind, with their count and bytes (resources over title
-    memory among them); with a host GPU its compute text compiling, keys
-    aside and text queued. (66c) On Windows the line also splits resident
+    lowered again and lost; until step 75, compute entries left; the objects
+    kept for the run by kind, with their count and bytes (resources over title
+    memory among them); with a host GPU its compute text compiling (until
+    step 75), keys aside and text queued. (66c) On Windows the line also splits resident
     memory (`PROCESS_MEMORY_COUNTERS_EX2`, Windows 10 22H2 with the
     September 2023 update or later; left out on an older system): private
     and shared resident, private commit (the commit charge) and shared
@@ -6127,7 +6130,8 @@ compute, and drawn from what the waves exported.
     rebuild once the text was released, so only halves with a text not yet
     compiled kept code, until step 74, which keeps the code of every
     pipeline for the run; the memory line counts it (`draw code N kept
-    in X`). The newest text is never dropped.
+    in X`, since step 75 `shader code N kept in X`). The newest text is never
+    dropped.
     (d) The report, vertex, pixel, mesh, draw entries and compute program
     caches are keyed by the SHA-256 of the title's code, taken once
     where the code is read for the pipeline and passed down, not by a
@@ -6645,9 +6649,8 @@ compute, and drawn from what the waves exported.
     split every 250 ms, one system call a check (`anaconda_measure::memory::
     cap_step`). Over the cap, it drops what can be made again: every kept
     rebuildable draw text (`anaconda_memory::shed_text`, as the step 66
-    bound evicts) and every made compute entry the host has not taken
-    (`anaconda_api::shed_compute_entries`, its code kept), counted
-    `Hatch::RamCapShed`, with one `[measure] ANACONDA_RAM_MIB:` line of
+    bound evicts) and, until step 75, every made compute entry the host had
+    not taken, its code kept, counted `Hatch::RamCapShed`, with one `[measure] ANACONDA_RAM_MIB:` line of
     resident memory, the commit (private and shared), the cap and the bytes dropped. Still
     over it at the next check, the run is ended through the time limit's
     path, its full report then `process::exit(1)`, counted
@@ -6793,9 +6796,11 @@ compute, and drawn from what the waves exported.
     The plan's WARP test of a draw surviving a trim under an opened heap
     is not written. Not run on Windows, on hardware or in the game;
     nothing measured.
-    (67.13) The host's own heap under a bound. Its bound on compute texts
-    compiling, its deferred dispatches and the sweep of compute answers in (d)
-    went with step 75, which keeps no such text; the rest stands. The pool
+    (67.13) The host's own heap under a bound. Step 75 keeps no compute
+    text and no untaken entry, so these went with it: `compute compiles
+    deferred` in (a), the bound on compute texts compiling, its deferred
+    dispatches and the sweep of compute answers in (d),
+    `ANACONDA_COMPUTE_ENTRIES_MIB` in (e) and one of (f)'s six hatches. The pool
     moves to card memory in 67.10 to 67.12; this stage cuts the host's own
     RAM, by bounding the caches it can rebuild, default on. Read of the last
     memory line: the named holders overlap (a queued compile job held the same
@@ -7535,40 +7540,58 @@ compute, and drawn from what the waves exported.
     one job that lowers, uploads the shape tables, compiles and makes the
     pipeline state. The dispatch is refused as compiling meanwhile, as before,
     and what it may write is known from the create call, so what it leaves stale
-    is as before. No job waits for a second job, and no HLSL is held between two.
+    is as before. A program's work is never split between two jobs, so no HLSL
+    is held from one to the next.
     What changes with it:
     - Programs whose entries have the same text share one compile and one state
       (`compile_queue::OncePerText`; 27 of run 334's did), for the run and not
       only while the first compiles. Each still has its own launch map, table
-      slots and shape tables, so only its state is shared. A worker that asks
-      for a text another is compiling waits for it.
+      slots and shape tables, so only its state is shared. A job that finds
+      another making its text does not wait for it: it ends, and its program's
+      dispatches stay refused as compiling until the other is done, or are
+      refused for good if that one's worker stopped. So a compile that stalls
+      holds one worker, and one that stops a worker stops one.
     - The queue ranks such a job by the length of its code, as the text's is not
-      known. Entries DXC compiles rank alike, in the order asked for, as before.
-    - What an entry assumes (a depth, a read past a bound, LDS order) is known
-      once it is lowered, so it is told per made dispatch (`MadeDispatch`) and
-      no longer carried by the bind. The same three hatches count the same
-      dispatches.
+      known. Under the default `ANACONDA_DXC_LEAST_BYTES` of 1, entries DXC
+      compiles rank alike, in the order asked for, as before. Under a larger one,
+      set to compare the compilers, an entry whose text only grows past it is
+      ranked and counted as FXC's.
+    - What an entry assumes (a far depth, a read of 0 past a bound, the LDS size)
+      is known once it is lowered, so it is told per made dispatch
+      (`MadeDispatch`) and no longer carried by the bind. The same three hatches
+      count the same dispatches.
     - A program that only the lowering refuses, one that samples an image, which
       has no compute entry, is now refused `PipelineNotMade` at its dispatches and
       not `ComputeUndescribed`, logged once with why. None of the 57 refusals run
-      334 logged was one.
+      334 logged was one. Two kinds of run still lower every program in its
+      create call, and tell such a one there as before: a survey run, which says
+      there what stops each entry, and one that makes pipelines at creation, which
+      counts it `Hatch::PipelineMissing`.
     - Gone: the store of untaken entries and the bound on texts compiling, with
       `ANACONDA_COMPUTE_ENTRIES_MIB`, `ANACONDA_COMPILE_TEXT_MIB`,
       `Hatch::ComputeEntryRebuilt` and `Hatch::ComputeCompileDeferred`. The RAM
       cap's shed drops draw text only.
     - In the log, `compute entry made` comes from the job, so only for programs a
-      dispatch used, also in a survey run; each shader's own survey line still
-      says what stops it. The tally says how many programs have an entry (`with
-      an entry`). `compute entries` is gone from the title calls and the measure
-      lines; the workers' stages start with `lowering`; `draw code` is now `shader
-      code kept` and counts compute code too.
+      dispatch used (in a survey run the create call says it too). The tally says
+      how many programs have an entry (`with an entry`). `compute entries` is gone
+      from the title calls line. From the measure lines went `compute entries
+      left`, `compute entries compiled again`, the key bytes `compiled`, `compute
+      compiles deferred` and `host compute text compiling`. The workers' stages
+      start with `lowering`; `draw code` is now `shader code` and counts compute
+      code too.
     Proof: compiled for Linux and Windows; unit tests that a program's lowering
-    is handed out once and outlives the title's code, that a refused program
-    leaves none, that the create call's check gives the lowering's reason, that
-    a text is made once for every job that asks, without holding up another
-    text, and that a made dispatch counts what its entry assumes, each seen
+    is handed out once and outlives the title's code, that its create call lowers
+    nothing but in the two kinds of run above, that a refused program leaves none,
+    that the create call's check gives the lowering's reason, that the host is
+    told all an entry holds, that a text is made once, that no job is held while
+    another makes its text or a different one, that a text whose maker stopped is
+    over, and that a made dispatch counts what its entry assumes, each seen
     failing without its rule. The WARP tests of a compute pipeline made aside now
-    also ask that two programs of one text share a state. Not run in the game. To
+    also ask that two programs of one text share a state, and the one of a made
+    dispatch that it counts its entry's assumptions. By hand, under Wine with a
+    stand-in text: a program whose text a slowed job is making stays refused as
+    compiling with its own job over, then gets the state, or is refused by name
+    when that job's worker stops. Not run in the game. To
     read from the next run: the compute creates' total, the workers' `lowering`
     time and the longest wait in the queue, how many programs were asked for, and
     the Rust heap.

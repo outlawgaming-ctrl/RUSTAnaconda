@@ -19,8 +19,8 @@
 //! candidate for the pass that writes them. The read is unordered with the
 //! title's own writes: evidence only, never a dispatch's input.
 //!
-//! The tables of every dispatch, direct or indirect, under a program whose
-//! entry was made are read the same way ([`WantedTables::made`]): a host-made
+//! The tables of every dispatch, direct or indirect, under a program that
+//! has an entry are read the same way ([`WantedTables::made`]): a host-made
 //! view's record in a slot the program names is where the dispatch's
 //! buffers are found (compute replay plan D). Those reads are a
 //! dispatch's input: the title wrote its tables when it recorded the list,
@@ -814,7 +814,7 @@ pub struct WantedTables {
     /// count that [`FirstMeshIndirects`] takes, by command index, with the
     /// graphics root tables bound.
     pub meshes: Vec<(usize, BTreeMap<u32, u64>)>,
-    /// The dispatches whose program's entry was made and that replay may
+    /// The dispatches whose program has an entry and that replay may
     /// make ([`may_be_made`]), by command index, with the compute root
     /// tables bound.
     pub made: Vec<(usize, BTreeMap<u32, u64>)>,
@@ -841,7 +841,7 @@ pub struct WantedTables {
 ///   makes of them, and logs those it refuses
 ///   ([`crate::list::replay::Host::unshown_mesh_indirect`], compute replay
 ///   plan E). Read after the queue has kept where the counts lie;
-/// - each dispatch under a compute program whose entry was made
+/// - each dispatch under a compute program that has an entry
 ///   ([`ComputeForm::Waves`]) that replay may make ([`may_be_made`]): the
 ///   host finds the buffers its program's slots name in its tables
 ///   (compute replay plan D). An indirect one may be made once its counts

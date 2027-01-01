@@ -70,7 +70,8 @@ pub struct TextCounts {
     /// Dropped texts asked for again that could not be made again, or came
     /// out other than they were.
     pub lost: u64,
-    /// [`KeptCode`]s alive: the shader code the rebuilds make texts from.
+    /// [`KeptCode`]s alive: the shader code texts are made from, and made
+    /// again, compute programs' not lowered yet included.
     pub code_kept: u64,
     /// Their bytes.
     pub code_bytes: usize,

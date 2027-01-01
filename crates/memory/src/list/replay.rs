@@ -17,7 +17,7 @@
 //! mark lasts to the list's reset, since the dropped call may have set
 //! state any later draw depends on.
 //!
-//! A direct dispatch (slot 14) of a compute program whose entry was made
+//! A direct dispatch (slot 14) of a compute program that has an entry
 //! is handed to the host as a [`ComputeDispatch`] (compute replay plan
 //! C3): the program, the compute root tables and constants bound and the
 //! groups. An indirect one (slot 61) is too, with the groups the host
@@ -25,7 +25,7 @@
 //! replay plan C7), and counted
 //! [`Executed::dispatches_indirect_assumed`]. It is refused by name under
 //! no compute program
-//! ([`Unresolved::ComputeNotBound`]), one whose entry was not made
+//! ([`Unresolved::ComputeNotBound`]), one that has no entry
 //! ([`Unresolved::ComputeUndescribed`]) or whose group's waves share memory
 //! ([`Unresolved::ComputeGroupShared`]; one of a program the owner named
 //! a partial writer whose writes are not known stales nothing, counted in
@@ -241,7 +241,7 @@ pub enum Unresolved {
     /// none in this list, a graphics or mesh one, or one whose code was not
     /// read ([`Command::NoPipeline`]).
     ComputeNotBound,
-    /// A dispatch of a compute program whose compute entry was not made
+    /// A dispatch of a compute program that has no compute entry
     /// ([`super::ComputeForm::Undescribed`], why logged once a program).
     ComputeUndescribed,
     /// A dispatch of a compute program whose group's waves share memory
@@ -1082,7 +1082,7 @@ impl std::ops::Deref for MeshDraw {
 /// ([`super::resolve::dispatch_sgprs`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComputeDispatch<'a> {
-    /// The compute program's number; its entry was made
+    /// The compute program's number; it has an entry
     /// ([`super::ComputeForm::Waves`]).
     pub program: usize,
     /// The bound compute root signature's id, `None` when none is bound in
@@ -2200,7 +2200,7 @@ fn dispatch(
 
 /// The number of the compute program `bound` holds (compute replay plan
 /// C3), or why a dispatch under it cannot be decoded: none bound
-/// ([`Unresolved::ComputeNotBound`]), one whose entry was not made
+/// ([`Unresolved::ComputeNotBound`]), one that has no entry
 /// ([`Unresolved::ComputeUndescribed`]), one whose group's waves share
 /// memory ([`Unresolved::ComputeGroupShared`]).
 fn compute_program(bound: &Bound) -> Result<usize, Unresolved> {
@@ -7075,7 +7075,7 @@ mod tests {
         assert_eq!(executed.dispatches_refused.of(stale), 1);
         assert_eq!(executed.group_shared_skipped, 0);
         assert_eq!(host.every_open.len(), 1);
-        // Named, but its entry was made and the host refused it.
+        // Named, but it has an entry and the host refused it.
         let made = writer(ComputeForm::Waves, ProgramWrites::PartlyUnknown);
         let r = written_through_tables(made, None);
         let mut host = Fake {

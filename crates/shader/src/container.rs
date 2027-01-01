@@ -1342,7 +1342,7 @@ impl ComputeRead {
 /// §12.4 step 46), or why the lowering made none. As costly as lowering
 /// the program: for a compile worker, made only for a program whose
 /// dispatch wants more regions than its entry has, never by
-/// [`compute_entry`] on the title's thread.
+/// [`compute_entry`].
 pub fn compute_entry_wide(
     program: &[u32],
     threads: usize,
@@ -2031,5 +2031,7 @@ fn program(code: &[u8]) -> Result<([u32; IDENTITY_DWORDS], Vec<u32>), ContainerE
     Ok((identity, dwords.collect()))
 }
 
+#[cfg(any(test, feature = "testcontainer"))]
+pub mod testcontainer;
 #[cfg(test)]
 mod tests;
