@@ -11,11 +11,11 @@
 //! ([`text_counts`]). So the texts of entries no draw asks for do not grow
 //! the heap for the whole run.
 //!
-//! What a text is made again from is the rebuild's own: the api side keeps
-//! a copy of the title's shader code ([`KeptCode`]), shared by every text
-//! lowered from it, so a text is made again also after the title freed or
-//! reused that code. The copy goes with the rebuild once the text is
-//! released, so only texts not yet compiled keep code.
+//! What a text is made again from is the api side's: it keeps a copy of the
+//! title's shader code ([`KeptCode`]) for the run from the pipeline's create
+//! call, shared by every text lowered from it, so a text is made again also
+//! after the title freed or reused that code. Releasing a text frees no
+//! code (docs/shader-draw-form.md §12.4 step 74).
 
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
@@ -253,7 +253,7 @@ impl ShaderText {
     }
 
     /// Drops the text, its id and length kept, for good: it is not made
-    /// again, so its rebuild and the code that holds go too. Uncounted from
+    /// again, so its rebuild goes too. Uncounted from
     /// [`shader_text_bytes`] once, however often it is called.
     pub fn release(&self) {
         self.id();

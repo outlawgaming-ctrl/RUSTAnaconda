@@ -573,7 +573,7 @@ pub enum Command {
     /// Slot 129, `DispatchMesh(u32 x, u32 y, u32 z)`: the thread group
     /// counts of a mesh dispatch, each 1 to [`DISPATCH_GROUPS_MAX`], drawn
     /// with the mesh pipeline bound before it ([`Pipeline::mesh`], or
-    /// [`Command::MeshPipeline`] when its entries were not made). Work,
+    /// [`Command::MeshPipeline`] when it has no description). Work,
     /// not bound state; replay hands one of `x` groups to the host as a
     /// [`replay::MeshDraw`] (docs/shader-draw-form.md §12.4 step 4).
     DispatchMesh { x: u32, y: u32, z: u32 },
@@ -1054,7 +1054,7 @@ pub struct Bound {
     /// The pipeline slot 25 bound.
     pub pipeline: Option<Pipeline>,
     /// Whether the last slot 25 call bound a mesh pipeline: one
-    /// described ([`Pipeline::mesh`]), or one whose entries were not made
+    /// described ([`Pipeline::mesh`]), or one with no description
     /// ([`Command::MeshPipeline`]), with `pipeline` `None`.
     pub mesh: bool,
     /// Why the bound mesh pipeline has no description: `Some` after

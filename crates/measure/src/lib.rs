@@ -538,7 +538,8 @@ pub enum Hatch {
     /// host asked for it: the
     /// lowering ran twice, the second time on the thread that asked
     /// (docs/shader-draw-form.md §12.4 step 66). Counted once per such
-    /// lowering. Removed when draw halves are lowered at first draw.
+    /// lowering. Removed, with the bound, once a run that lowers entries at
+    /// the first draw (step 74) counts none.
     DrawTextRebuilt,
     /// A draw entry text dropped for the bound could not be lowered again:
     /// the lowering of its kept code failed, as it did not the first time,

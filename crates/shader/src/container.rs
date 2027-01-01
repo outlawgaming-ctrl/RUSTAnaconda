@@ -945,6 +945,17 @@ pub fn draw_entries(
     (vertex, pixel_entry(pixel, targets, 0, handed_on, limits))
 }
 
+/// What a pipeline whose vertex stage is `code` reads from its vertex
+/// buffers ([`Evidence::vertex_inputs`]): none for a `mesh` shader, which
+/// reads its vertices itself, and for code that is not read, whose entry
+/// says why.
+pub fn vertex_inputs(code: &[u8], mesh: bool) -> Result<Option<VertexInputs>, InputRefusal> {
+    match read(code) {
+        Ok(shader) if !mesh => shader.evidence.vertex_inputs(),
+        _ => Ok(None),
+    }
+}
+
 /// The vertex half of [`draw_entries`]: the entry of the vertex
 /// `container` lowered with the pipeline's input `layout`, or why it is
 /// not made; and what its lowering hands on to the pixel

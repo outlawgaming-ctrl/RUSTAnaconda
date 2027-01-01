@@ -590,9 +590,10 @@ one turn, so a vector instruction costs one lane's work. What remains:
    the pipeline-state stand-ins, with the launch block filled from the
    console's draw state, and the packing check on the title's shaders.
    This step belongs with the run loop's owner. **Begun:** each graphics
-   pipeline the title makes gets a run-log line on whether its vertex and
-   pixel entries are made (`container::draw_entries`, reported by
-   `container::draw_line`), with the launch map,
+   pipeline the title makes (since §12.4 step 74, each it draws with) gets a
+   run-log line on whether its vertex and pixel entries are made
+   (`container::draw_entries`, reported by `container::draw_line`), with the
+   launch map,
    a one-to-one attribute linkage, slot `n` to target `n` and export
    formats taken from the target formats all assumed. The shipped pixel
    code holds one format's export whatever the target, and the console
@@ -1462,7 +1463,8 @@ Runs happen on real hardware, and their logs stay out of git.
    not prove; and every slot §9.3 leaves open. The pipeline
    command carries whether the host carries the pipeline's state (step 9).
    A pipeline with no description
-   number (a compute pipeline, or a graphics pipeline whose draw entries
+   number (a compute pipeline, or a graphics pipeline whose stream is
+   refused when it is made; until §12.4 step 74 also one whose draw entries
    were not made) stays unserved, and so does a pointer that is no
    pipeline; either is recorded as an unbind (`NoPipeline`), so a draw
    after it is refused (a mesh pipeline is now served as `MeshPipeline`,
@@ -6121,9 +6123,10 @@ compute, and drawn from what the waves exported.
     the title had freed or reused that code. So `Hatch::DrawTextLost`, its
     pipeline refused, now means only that the lowering itself failed, a
     bug. The kept code is not part of the `ANACONDA_DRAW_TEXT_MIB` bound,
-    as a bound on it would bring the loss back: it goes with the text's
-    rebuild once the text is released, so only halves with a text not yet
-    compiled keep code, and the memory line counts it (`draw code N kept
+    as a bound on it would bring the loss back: it went with the text's
+    rebuild once the text was released, so only halves with a text not yet
+    compiled kept code, until step 74, which keeps the code of every
+    pipeline for the run; the memory line counts it (`draw code N kept
     in X`). The newest text is never dropped.
     (d) The report, vertex, pixel, mesh, draw entries and compute program
     caches are keyed by the SHA-256 of the title's code, taken once
@@ -6166,7 +6169,8 @@ compute, and drawn from what the waves exported.
     game; nothing measured.
     What a run must show: the memory line flat after load; `draw text`
     at or under its bound; `committed waiting to free` near 0; `lost` 0
-    and `draw code` well under `draw text`; how much of resident memory
+    and `draw code` well under `draw text` (until step 74, which keeps it
+    for the run); how much of resident memory
     is shared (mostly title, also mapped images) and how much private
     (host);
     `DrawTextRebuilt`, `DrawTextLost` and `ComputeEntryRebuilt` and their
@@ -7281,8 +7285,9 @@ compute, and drawn from what the waves exported.
     vanish with nothing counted. Each made draw under such a pipeline
     counts `Hatch::RectangleCullAssumed` (removed when a console picture or
     a hardware reference settles it), counted headless in the replay
-    (`Executed::draws_rectangle_cull_assumed`), and the draw line ends with
-    the cull mode and facing the title asked for. What the sources leave
+    (`Executed::draws_rectangle_cull_assumed`), and the draw line (since step
+    74 a line of the create call) ends with the cull mode and facing the
+    title asked for. What the sources leave
     open is refused by name: a rectangle pipeline that culls front faces
     ("rectangle with cull mode 2"; none is logged), and one that culls none
     and whose stencil operations differ by face ("rectangle with stencil
@@ -7476,32 +7481,41 @@ compute, and drawn from what the waves exported.
     pipelines, still does it in the create call.
     What changes with it:
     - A pipeline whose entries cannot be lowered now has a number (1,122 create
-      calls in run 334), so numbers above it shift against older runs. Its
-      draws are refused `PipelineNotMade`, logged once with why, and no longer
+      calls in run 334), so numbers above it shift against older runs. Binding
+      it is a served call, so `Hatch::GraphicsNotServed` and the `not served`
+      lines of list method 25 fall. Its draws are refused `PipelineNotMade`, logged once with why, and no longer
       for having no pipeline bound; a mesh pipeline's dispatches are refused
       the same way. Only a refusal the stream itself shows (no readable code, a
       target format with no export format, a dual-source blend over other than
       one target) still leaves a pipeline with no description.
     - The draw line comes once a description, when its entries are first asked
-      for, and names both codes by length and address as the `[shader]` lines
-      do. The create call keeps one line for a state not carried and one for a
-      culling not applied, each with the description's number. A changed fetch
-      plan is said where its draws are dropped, as before.
+      for. It names both codes by length and address as the `[shader]` lines
+      do, and so does the line on why entries are not made. The create call
+      keeps a line with the description's number for a state not carried, for a
+      culling not applied and for a fetch plan that is not the entries'. Draws
+      of a changed plan are dropped and said there, as before.
+    - An indirect mesh dispatch refused for its count under a pipeline whose
+      entries cannot be lowered is no longer counted again on the line of what
+      would refuse it next: replay sees only that it has a description.
     - Two counts that no longer guard anything are gone with their lines: code
       seen with a second input layout (0 in run 334; a changed plan is still
       found and its draws dropped) and how many pairs share a lowered half.
     The copies are kept for the run. They come to at most about 131 MiB by run
-    334's counts, where 127 MiB were already kept to lower dropped texts again.
+    334's counts, where 127 MiB were already kept to lower dropped texts again,
+    so `draw code` on the memory line no longer falls as texts are compiled.
+    The bound on texts (`ANACONDA_DRAW_TEXT_MIB`) and its two hatches stay until
+    a run shows whether any text is still dropped and lowered again.
     The first draw now waits for the lowering. Run 334 already did this, for a
     worse reason: texts made at creation were dropped to keep the text bound and
     lowered again at their draws, 1,093 of them by 249 s, a mesh shader twice,
     once for each of its two texts. Proof: compiled for Linux and Windows; unit
     tests that a create call lowers nothing and two draws lower once, that the
-    copy outlives the title's code, that the first layout created is the one
-    lowered with, that a state not carried is said and counted at creation, and
-    that a run which makes draw pipelines makes them there, each seen failing
-    without its rule. Not run in the game. To read from the next run: `draw
-    entries` on the `[measure] title calls` line (how many, in all, and the
-    longest, which is the longest wait inside an execute), the graphics
-    creates' total, the texts dropped and made again (near 0), the Rust heap,
+    copy outlives the title's code, that a pair is lowered with its own codes,
+    formats, kind and the first layout created, that a state not carried and a
+    plan not the entries' are said at creation, that the draw line comes once,
+    and that a survey and a run which makes draw pipelines make the entries
+    there, each seen failing without its rule. Not run in the game. To read from
+    the next run: `draw entries` on the `[measure] title calls` line (how many,
+    in all, and the longest single pair; one execute may lower several in a
+    row), the graphics creates' total, the texts dropped and made again (near 0), the Rust heap,
     and when the title's states 1, 3 and 11 come.
