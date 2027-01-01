@@ -4266,9 +4266,9 @@ compute, and drawn from what the waves exported.
     what a mesh draw waits on first. **Worker time (measure only):** the
     compile workers report each stage they enter to a headless tally
     under the queue's lock (`compile_queue::WorkerTimes`): lowering (since
-    step 76), FXC, DXC, the driver's compute pipeline state, and idle, each
-    with its count, total and longest, and the stage each worker is in now and since
-    when, so a compile or driver call that never ends shows while it
+    step 76), FXC, DXC, the driver's pipeline state (a compute one, and
+    since step 105 a graphics one), and idle, each with its count, total and
+    longest, and the stage each worker is in now and since when, so a compile or driver call that never ends shows while it
     lasts. The queue says its depth by class and compiler
     (`CompileQueue::counts`; whether DXC compiles an entry is kept beside
     its length, and the rank reads it as before). The measure line's
@@ -9602,9 +9602,11 @@ compute, and drawn from what the waves exported.
       compiled code is kept and whose driver cache is cold queues hundreds of
       states together.
     - A queued job holds the code of its entries, also past the bound of step
-      67.13 on compiled code, and its description's texts are kept until the
-      state is made. A pipeline no draw asks for again keeps both for the
-      run; the texts can still be dropped for their own bound.
+      67.13 on compiled code, until it has run, and its description's texts
+      are kept until the state is taken. A pipeline nothing asks for
+      again keeps its texts, which can still be dropped for their own bound,
+      and its made state for the run. That state is not counted in `host
+      pipelines` or `draw driver`, and is not under the cap of step 67.13.
     - The workers make more large states, and step 73 saw the process hold
       0.66 MiB a KB of code while the driver works. Whether these fit under
       the memory cap was not seen.
@@ -9645,9 +9647,12 @@ compute, and drawn from what the waves exported.
       draw: every state made aside; every pixel taken for a wide one.
     - In the D3D12 crate, a small plain state left to a worker after a slow
       create and raised to `Tier::DrawRefused`, one waited for made in line
-      all the same, and one over 256 KiB by the sum of its entries: the slow
-      create not passed on; the raise, or the look at `wait`, taken out; the
-      vertex code counted alone.
+      all the same, one over 256 KiB by the sum of its entries, and the
+      driver's time of a create in line counted, without the time a refusal
+      takes to read its texts: the slow create not passed on; the raise, or
+      the look at `wait`, taken out; the vertex code counted alone; no time
+      given to `calling-thread creates`, or to `draw driver`; the reading of
+      the texts timed too.
 
     The other tests of the draws and the resolver pass there as well, but for
     the four of a pixel that needs its quad, which that adapter does not run

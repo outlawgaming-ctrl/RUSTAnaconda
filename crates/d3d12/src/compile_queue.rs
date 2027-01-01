@@ -8,13 +8,14 @@
 //! programs that write a refused mesh dispatch's arguments, then the rest
 //! of what a mesh draw waits on, then all others
 //! (docs/shader-draw-form.md §12.4 steps 39 and 51). Within a tier compute
-//! entries go first ([`Class`]), then the shortest, by its text, or by its
-//! program's code when a worker makes the text (step 76), so a small entry
-//! is not left behind many large ones for the whole run, and entries of
-//! the same class and length in the order they were queued. Among entries
-//! in no tier the order is the same every run; when an entry rises
-//! depends on the frame that refused its program, so the place of a
-//! raised one may differ between runs.
+//! entries go first ([`Class`]), then the shortest, by its text, by its
+//! program's code when a worker makes the text (step 76), or by its
+//! entries' compiled code for a graphics state, so a small entry is not
+//! left behind many large ones for the whole run, and entries of the same
+//! class and length in the order they were queued. Among entries in no
+//! tier the order is the same every run; when an entry rises depends on
+//! the frame that refused its program, so the place of a raised one may
+//! differ between runs.
 //!
 //! And how a job's answer comes back ([`Reply`]), with whether the job is
 //! over ([`JobOver`]); and which graphics states need no job
@@ -48,7 +49,8 @@ use crate::shader_compiler::queue_length;
 pub enum Class {
     /// A compute program's entry.
     Compute,
-    /// A draw pipeline's entry, a mesh pipeline's waves entry included.
+    /// A draw pipeline's entry, a mesh pipeline's waves entry included, or
+    /// its graphics state.
     Draw,
 }
 
@@ -73,14 +75,15 @@ pub struct CompileQueue<J> {
 struct Queued<J> {
     /// What the job is for: compute jobs go first.
     class: Class,
-    /// The length it is ranked by, in bytes: its text's, or its program's
-    /// code's when its text is not made yet (§12.4 step 76).
+    /// The length it is ranked by, in bytes: its text's, its program's
+    /// code's when its text is not made yet (§12.4 step 76), or that of its
+    /// entries' compiled code for a graphics state (step 105).
     length: usize,
     /// The bytes of text it holds while queued: its length, or 0 for a job
-    /// that makes or reads its text when taken.
+    /// that makes or reads its text when taken, or has none.
     held: usize,
-    /// Whether DXC compiles it: it then ranks as the shortest
-    /// ([`queue_length`]).
+    /// Whether DXC compiles it, or compiled an entry of its graphics
+    /// state: it then ranks as the shortest ([`queue_length`]).
     dxc: bool,
     /// Its tier, read when a job is taken.
     urgent: Urgent,
@@ -215,8 +218,9 @@ impl<J> CompileQueue<J> {
     }
 
     /// As [`push`](Self::push), for a job that holds no text while queued
-    /// (it makes or reads its text when taken): ranked by `length`, not
-    /// counted in [`text_bytes`](Self::text_bytes) (step 67.13).
+    /// (it makes or reads its text when taken, or has none): ranked by
+    /// `length`, not counted in [`text_bytes`](Self::text_bytes) (step
+    /// 67.13).
     pub fn push_unheld(
         &mut self,
         class: Class,

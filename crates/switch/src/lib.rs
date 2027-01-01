@@ -446,7 +446,7 @@ pub const REGISTRY: &[Switch] = &[
         name: "ANACONDA_COMPILE_WORKERS",
         kind: Kind::Performance,
         default: Default::Count(0),
-        doc: "Host shader compile workers (docs/shader-draw-form.md §12.4 step 39). 0: half the cores, at most 4. Any other number: that many, at most the number of cores. Each worker compiles an entry and makes a compute pipeline state in the driver; more workers make more pipelines at once but take more cores and memory beside the title's threads. Every count must give the same frames.",
+        doc: "Host shader compile workers (docs/shader-draw-form.md §12.4 step 39). 0: half the cores, at most 4. Any other number: that many, at most the number of cores. Each worker compiles an entry and makes a pipeline state in the driver; more workers make more pipelines at once but take more cores and memory beside the title's threads. Every count must give the same frames.",
     },
     Switch {
         name: "ANACONDA_REQUIRE_DXC",

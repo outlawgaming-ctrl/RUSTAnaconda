@@ -1111,7 +1111,7 @@ pub struct DrawPipelines {
     draw_driver: StageTime,
     /// Each create on the calling thread: the graphics states made there,
     /// and a waves state made in line (§12.4 step 53). After a slow one no
-    /// new state is made there (§12.4 step 105).
+    /// new state is made there unless it is waited for (§12.4 step 105).
     calling_creates: CallingCreates,
 }
 
@@ -2192,7 +2192,7 @@ impl DrawPipelines {
         // The waves' state is made already, aside unless `wait`.
         let make = {
             let (device, key, texts) = (self.device.clone(), key.clone(), texts.clone());
-            move |worker: Option<&Worker>| -> StateMade {
+            move |worker: Option<&Worker>| -> (StateMade, Duration) {
                 // The driver may take minutes over unoptimized DXIL: a line
                 // at the start shows a stall there, not after.
                 eprintln!(
@@ -2200,17 +2200,17 @@ impl DrawPipelines {
                     asked.elapsed().as_millis()
                 );
                 let code = (&vs[..], gs.as_deref(), ps.as_deref());
-                let (state, took) = graphics_state(&device, &root, code, &key, &texts, worker)?;
-                Ok(((state, cs), took))
+                let (state, took) = graphics_state(&device, &root, code, &key, &texts, worker);
+                // A refusal's time too: a slow one counts as a slow create.
+                (state.map(|state| ((state, cs), took)), took)
             }
         };
         if here {
-            let creating = Instant::now();
-            let made = make(None);
-            self.calling_creates.add(creating.elapsed());
+            let (made, took) = make(None);
+            self.calling_creates.add(took);
             return self.state_made(key, texts, description, compiled, made, "");
         }
-        let job = move |worker: &Worker| make(Some(worker));
+        let job = move |worker: &Worker| make(Some(worker)).0;
         let (done, over, urgent) = queue_job((bytes, dxc), false, Class::Draw, job);
         // Its description may have been raised already, for its entries, and
         // is raised once: at `Rest` it would wait behind all compute entries.
@@ -2426,9 +2426,10 @@ impl DrawPipelines {
 }
 
 /// The graphics state of pipeline `key` over `root`, from the code of its
-/// vertex, geometry and pixel entries, and the driver's time; or the
-/// driver's refusal with what it refused, for which `texts` are read
-/// ([`refusal_facts`]). On a `worker`, the time is its [`Stage::Driver`].
+/// vertex, geometry and pixel entries, or the driver's refusal with what it
+/// refused, for which `texts` are read ([`refusal_facts`]); and the driver's
+/// time, without that read. On a `worker`, the time is its
+/// [`Stage::Driver`].
 fn graphics_state(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
@@ -2436,7 +2437,7 @@ fn graphics_state(
     key: &PipelineKey,
     texts: &Texts,
     worker: Option<&Worker>,
-) -> Result<(ID3D12PipelineState, Duration), String> {
+) -> (Result<ID3D12PipelineState, String>, Duration) {
     if let Some(worker) = worker {
         worker.enter(Stage::Driver);
     }
@@ -2449,8 +2450,8 @@ fn graphics_state(
         let bytes = [Some(vs), gs, ps].map(|code| code.map_or(0, <[u8]>::len));
         let facts = refusal_facts(texts, state, &targets, bytes, took);
         format!("{e}; {facts}")
-    })?;
-    Ok((made, took))
+    });
+    (made, took)
 }
 
 /// The compute state of a mesh pipeline's waves `code` over `root`,
@@ -2873,10 +2874,10 @@ fn aside_made<T: Send + 'static>(
 
 /// Queues `job` for the compile workers, starting them at the first one:
 /// its answer comes on the receiver, as [`aside`] says. Ranked within its
-/// `class` by the `length` given, its text's or its program's code's
-/// ([`rank_unlowered`]), the shortest first, one DXC compiles (`dxc`) as
-/// the shortest; the length counts as text held while it is queued when
-/// `held`.
+/// `class` by the `length` given, its text's, its program's code's
+/// ([`rank_unlowered`]) or, for a graphics state, its entries' compiled
+/// code's, the shortest first, one DXC compiles (`dxc`) as the shortest;
+/// the length counts as text held while it is queued when `held`.
 fn queue_job<T: Send + 'static>(
     (length, dxc): (usize, bool),
     held: bool,
@@ -3051,6 +3052,7 @@ mod tests {
     use crate::compile_queue::STATE_AT_ONCE_BYTES;
     use crate::gpu::timeline::tests::warp;
     use anaconda_harness::require_gpu;
+    use anaconda_memory::SLOW_CALLING_CREATE;
     use anaconda_pipeline::OPAQUE;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 
@@ -3060,14 +3062,17 @@ mod tests {
     /// entries. One waited for, as at creation, is made in line all the
     /// same, and a later ask finds that one. With no slow create, a plain
     /// state is a worker's when its entries' code, added up, is past the
-    /// bound. On WARP.
+    /// bound. The time of a create in line is counted, as the slow ones are
+    /// told by it: the driver's alone, not that of reading the texts for a
+    /// refusal. On WARP.
     #[test]
     fn a_plain_state_is_a_workers_after_a_slow_create_or_past_the_bound() {
+        const VERTEX: &str = "float4 main(uint n : SV_VertexID) : SV_Position { return n; }";
         let gpu = require_gpu!(warp());
         let mut draws = DrawPipelines::new(gpu.device().clone());
         let text = |hlsl| Some(Arc::new(ShaderText::new(hlsl)));
         let texts: Texts = [
-            text("float4 main(uint n : SV_VertexID) : SV_Position { return n; }"),
+            text(VERTEX),
             None,
             text("float4 main() : SV_Target { return 1; }"),
             None,
@@ -3097,6 +3102,8 @@ mod tests {
             draws.finish(key, &texts, None, wait, &mut Vec::new())
         };
         assert_eq!(finish(&mut draws, &triangles, true), Ok(Some(0)));
+        assert!(draws.calling_creates.longest > Duration::ZERO);
+        assert!(draws.draw_driver.total > Duration::ZERO);
         draws.calling_creates.slow = 1;
         assert_eq!(finish(&mut draws, &points, false), Ok(None), "aside");
         let tier = draws.states[&points].urgent().map(Urgent::tier);
@@ -3111,6 +3118,22 @@ mod tests {
         let vertex_entry = (vertex.unwrap(), VERTEX_PROFILE);
         draws.code.insert(vertex_entry, at_bound);
         assert_eq!(finish(&mut draws, &lines, false), Ok(None), "past it");
+        // Refused for its nine targets. Its vertex text, dropped since it
+        // was compiled, takes longer to make again than a slow create.
+        let rebuild = || {
+            std::thread::sleep(SLOW_CALLING_CREATE);
+            Some(VERTEX.to_string())
+        };
+        let dropped = ShaderText::rebuildable(VERTEX, Arc::new(rebuild), usize::MAX);
+        dropped.id();
+        anaconda_memory::shed_text();
+        let mut nine_targets = triangles.clone();
+        nine_targets.3 = vec![DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32; 9];
+        let texts = [Some(dropped), None, texts[2].clone(), None];
+        let refused = draws.finish(&nine_targets, &texts, None, true, &mut Vec::new());
+        assert!(refused.is_err());
+        let creates = draws.calling_creates;
+        assert_eq!((creates.count, creates.slow), (3, 0), "texts not timed");
     }
 
     #[test]

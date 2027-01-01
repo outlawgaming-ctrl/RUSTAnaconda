@@ -565,7 +565,7 @@ impl fmt::Display for CompileCounts {
 /// A driver create on the thread that asked for it (a title thread when
 /// it replays) longer than this is slow: about 30 s with no title frame
 /// ends a run (docs/shader-draw-form.md §12.4 step 53). After one, a compile
-/// worker makes each new graphics state (step 105).
+/// worker makes each new graphics state that is not waited for (step 105).
 pub const SLOW_CALLING_CREATE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The driver creates made on the calling thread, not a compile worker:
