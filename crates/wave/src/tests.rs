@@ -9,10 +9,11 @@
 //! refuses, and each such line says so.
 
 use crate::export::{Exported, PRIMITIVE_FIELDS, REPEATED, SOURCES};
-use crate::input::{setup, Param, NOT_THE_PRIM_MASK};
+use crate::input::{setup, Param, Tag, NOT_THE_PRIM_MASK};
 use crate::launch::{
-    crosses, packing_difference, reads_mask_as_number, refusal_with_helpers, CROSSES_UNLAUNCHED,
-    HELPER_FIRST, HELPER_MASK, HELPER_STORE, LANE_NOT_LAUNCHED, MASK_AS_NUMBER,
+    crosses, packing_difference, reads_mask_as_number, refusal_unlaunched, refusal_with_helpers,
+    stays_in_quad, CROSSES_UNLAUNCHED, HELPER_FIRST, HELPER_MASK, HELPER_STORE, LANE_NOT_LAUNCHED,
+    MASK_AS_NUMBER,
 };
 use crate::memory::{
     widened, Memory, ADD_TID, ADD_TID_ENABLE, DESCRIPTOR, DWORD_BYTES, ELEMENT_STRADDLES, FORMAT,
@@ -29,7 +30,7 @@ use crate::scalar::{
 };
 use crate::store::{ATOMIC_RETURN, READ_ONLY, SHARED_BARRIER, STORE_CHANNELS, STORE_SELECT};
 use crate::vector::{plain, COMPARES, LANEWISE};
-use crate::{base_name, float, Error, Refusal, Wave64, HALF_LANES, HALVES, LANES};
+use crate::{base_name, float, Error, Refusal, Wave64, HALF_LANES, HALVES, LANES, QUAD_LANES};
 use anaconda_rdna::{decode_wave, ErrorKind, Instruction, Modifiers, Wave};
 
 /// One instruction: its text and its words.
@@ -6445,31 +6446,34 @@ fn a_program_that_counts_its_wave_hands_on_another_value_alone() {
     wave.exec = 0b1100;
     // Each lane exports its own value: the same alone and together.
     let own = program(&[ADD_V1_V0_10, EXPORT_PARAM0_V1, ENDPGM]);
-    assert_eq!(packing_difference(&own, &wave, STEP_LIMIT), Ok(None));
+    assert_eq!(packing_difference(&own, &wave, STEP_LIMIT, 1), Ok(None));
     // The number of active lanes is 2 together and 1 alone. Counted in a
     // copy of EXEC, no instruction is refused alone: only the values tell.
     let lines = [MOV_S4_EXEC, BCNT1_S4, MOV_V1_S0, EXPORT_PARAM0_V1, ENDPGM];
     let counted = program(&lines);
-    assert_eq!(packing_difference(&counted, &wave, STEP_LIMIT), Ok(Some(2)));
+    assert_eq!(
+        packing_difference(&counted, &wave, STEP_LIMIT, 1),
+        Ok(Some(2))
+    );
     let mut alone = wave.alone(2);
     alone.run(&counted, STEP_LIMIT).unwrap();
     assert_eq!(alone.exports[&32].values[0][0], 1);
     // One active lane counts 1 either way.
     wave.exec = 1 << 9;
-    assert_eq!(packing_difference(&counted, &wave, STEP_LIMIT), Ok(None));
+    assert_eq!(packing_difference(&counted, &wave, STEP_LIMIT, 1), Ok(None));
     // A lane that stops alone differs, and a whole wave that stops gives
     // its error.
     wave.exec = 0b1100;
     let crossing = program(&[DPP_QUAD_REVERSE, EXPORT_PARAM0_V1, ENDPGM]);
     assert_eq!(
-        packing_difference(&crossing, &wave, STEP_LIMIT),
+        packing_difference(&crossing, &wave, STEP_LIMIT, 1),
         Ok(Some(2))
     );
     let refused = program(&[SWIZZLE_NO_FORM, ENDPGM]);
-    assert!(packing_difference(&refused, &wave, STEP_LIMIT).is_err());
+    assert!(packing_difference(&refused, &wave, STEP_LIMIT, 1).is_err());
     // With no lane active there is no lane to differ.
     wave.exec = 0;
-    assert_eq!(packing_difference(&own, &wave, STEP_LIMIT), Ok(None));
+    assert_eq!(packing_difference(&own, &wave, STEP_LIMIT, 1), Ok(None));
 }
 
 // --- Helper lanes of a pixel's wave (docs/shader-draw-form.md §11.2) -------
@@ -6612,7 +6616,7 @@ fn a_pixel_that_widens_to_its_quad_hands_on_the_same_alone() {
     let mut wave = pixel_wave(1 << 4 | 1 << 9 | 1 << 40);
     wave.pixel_quads = true;
     wave.sgprs[2] = PRIM_MASK;
-    assert_eq!(packing_difference(&shape, &wave, STEP_LIMIT), Ok(None));
+    assert_eq!(packing_difference(&shape, &wave, STEP_LIMIT, 1), Ok(None));
     // The same shape interpolating as the motivating program does
     // (§11.3): I in v0, J in v1, p1 then p2 into v2.
     let interpolating = program(&[
@@ -6634,7 +6638,7 @@ fn a_pixel_that_widens_to_its_quad_hands_on_the_same_alone() {
         lit.set_attribute(0, 0, lane, ONE);
     }
     assert_eq!(
-        packing_difference(&interpolating, &lit, STEP_LIMIT),
+        packing_difference(&interpolating, &lit, STEP_LIMIT, 1),
         Ok(None)
     );
     let mut alone = lit.alone(9);
@@ -6655,10 +6659,289 @@ fn a_pixel_that_widens_to_its_quad_hands_on_the_same_alone() {
     ]);
     set_pair(&mut wave, 6, 1 << 1);
     wave.sgprs[0] = 0;
-    assert_eq!(packing_difference(&branch, &wave, STEP_LIMIT), Ok(Some(4)));
+    assert_eq!(
+        packing_difference(&branch, &wave, STEP_LIMIT, 1),
+        Ok(Some(4))
+    );
     let mut alone = wave.alone(4);
     alone.run(&branch, STEP_LIMIT).unwrap();
     assert_eq!(alone.exports[&32].values[0][0], 5);
+}
+
+// --- A pixel's wave of whole quads (docs/shader-draw-form.md §11.7) --------
+
+const DPP_QUAD_ROWS_0_2: Line = (
+    "v_mov_b32_dpp v1, v0 quad_perm:[3,2,1,0] row_mask:0x7 bank_mask:0xf",
+    &[0x7e0202fa, 0x7f001b00],
+);
+const DPP_QUAD_BANKS_1_3: Line = (
+    "v_mov_b32_dpp v1, v0 quad_perm:[3,2,1,0] row_mask:0xf bank_mask:0xe",
+    &[0x7e0202fa, 0xfe001b00],
+);
+const DPP_XMASK_4: Line = (
+    "v_mov_b32_dpp v1, v0 row_xmask:4 row_mask:0xf bank_mask:0xf",
+    &[0x7e0202fa, 0xff016400],
+);
+const DPP_SHARE_1: Line = (
+    "v_mov_b32_dpp v1, v0 row_share:1 row_mask:0xf bank_mask:0xf",
+    &[0x7e0202fa, 0xff015100],
+);
+const DPP8_QUADS: Line = (
+    "v_mov_b32_dpp v1, v0 dpp8:[1,0,3,2,5,4,7,6]",
+    &[0x7e0202e9, 0xde54c100],
+);
+const DPP8_QUADS_DIFFER: Line = (
+    "v_mov_b32_dpp v1, v0 dpp8:[1,0,3,2,6,7,4,5]",
+    &[0x7e0202e9, 0xb3e4c100],
+);
+const SWIZZLE_SWAP_2: Line = (
+    "ds_swizzle_b32 v1, v0 offset:swizzle(SWAP,2)",
+    &[0xd8d4081f, 0x01000000],
+);
+const SWIZZLE_SWAP_4: Line = (
+    "ds_swizzle_b32 v1, v0 offset:swizzle(SWAP,4)",
+    &[0xd8d4101f, 0x01000000],
+);
+
+/// The moves that are the same in every quad and keep to it.
+const IN_QUAD: [Line; 6] = [
+    DPP_QUAD_REVERSE,
+    DPP_XMASK_1,
+    DPP_ADD_SWAP,
+    DPP8_QUADS,
+    SWIZZLE_QUAD,
+    SWIZZLE_SWAP_2,
+];
+
+/// The other moves: what each asks is which lane of the wave it runs in, or
+/// for a lane of another quad.
+const PAST_QUAD: [Line; 19] = [
+    DPP_QUAD_ROWS_0_2,
+    DPP_QUAD_BANKS_1_3,
+    DPP_XMASK_4,
+    DPP_SHARE_1,
+    DPP_SHR,
+    DPP_SHL_15,
+    DPP_HALF_MIRROR,
+    DPP8_REVERSE_FI,
+    DPP8_QUADS_DIFFER,
+    SWIZZLE_SWAP_4,
+    SWIZZLE_SWAP_16,
+    SWIZZLE_BROADCAST,
+    SWIZZLE_NO_FORM,
+    READLANE_40,
+    WRITELANE_63,
+    PERMLANE,
+    MBCNT_LO_ALL,
+    BPERMUTE,
+    PERMUTE,
+];
+
+/// `line`'s instruction with the modifiers of `other`'s, as no encoding of
+/// gfx10.3 has them together.
+fn with_modifiers(line: Line, other: Line) -> Instruction {
+    Instruction {
+        modifiers: decoded(other).modifiers,
+        ..decoded(line)
+    }
+}
+
+#[test]
+fn a_move_stays_in_its_quad_only_if_every_quad_moves_alike_within_itself() {
+    for line in IN_QUAD {
+        assert!(stays_in_quad(&decoded(line)), "{}", line.0);
+    }
+    for line in PAST_QUAD.into_iter().chain([MOV_V1_7, READFIRSTLANE]) {
+        assert!(!stays_in_quad(&decoded(line)), "{}", line.0);
+    }
+    // A lane's number read through a quad's DPP is still its number.
+    let counted = with_modifiers(MBCNT_LO_ALL, DPP_QUAD_REVERSE);
+    assert!(!stays_in_quad(&counted));
+    // The other data share moves read their offset as another thing.
+    for line in [BPERMUTE, PERMUTE] {
+        assert!(!stays_in_quad(&with_modifiers(line, SWIZZLE_QUAD)));
+    }
+    // A DPP control no name has.
+    let mut reserved = decoded(DPP_QUAD_REVERSE);
+    let Modifiers::Dpp16(dpp) = &mut reserved.modifiers else {
+        panic!("{reserved}");
+    };
+    dpp.ctrl = 0x100;
+    assert!(!stays_in_quad(&reserved));
+}
+
+#[test]
+fn a_move_in_its_quad_runs_only_where_whole_quads_are_launched() {
+    for line in IN_QUAD {
+        let inst = decoded(line);
+        for (launched, want) in [
+            (1, Some(CROSSES_UNLAUNCHED)),
+            (2, Some(CROSSES_UNLAUNCHED)),
+            (6, Some(CROSSES_UNLAUNCHED)),
+            (QUAD_LANES, None),
+            (2 * QUAD_LANES, None),
+        ] {
+            let got = refusal_unlaunched(&inst, launched);
+            assert_eq!(got, want, "{}, {launched} lanes", line.0);
+        }
+    }
+}
+
+/// The quad the tests below take out of a wave, its lanes 8 to 11.
+const TAKEN: usize = 2;
+const TAKEN_FIRST: usize = TAKEN * QUAD_LANES;
+/// The active lanes of that quad, and so of its wave.
+const TAKEN_EXEC: u64 = 0b0110;
+
+/// A pixel's whole wave with each lane's v0 and v1 as [`source_wave`]'s, v2
+/// to v5 other numbers, and lanes active in the quad [`TAKEN`] only.
+fn quads_wave() -> Wave64 {
+    let mut wave = source_wave();
+    for reg in 2..6 {
+        fill(&mut wave, reg, |l| u32::MAX - (l * usize::from(reg)) as u32);
+    }
+    wave.pixel_quads = true;
+    wave.exec = TAKEN_EXEC << TAKEN_FIRST;
+    wave.vcc = 0xa5 << (TAKEN_FIRST - 1);
+    (wave.m0, wave.prim_mask) = (PRIM_MASK, PRIM_MASK);
+    wave
+}
+
+#[test]
+fn a_quad_is_lanes_0_to_3_of_a_wave_of_its_own() {
+    let mut whole = quads_wave();
+    // Lanes of the quads beside it, active here and not there.
+    whole.exec |= 1 << (TAKEN_FIRST - 1) | 1 << (TAKEN_FIRST + QUAD_LANES) | 1 << 63;
+    whole.sgprs[7] = 77;
+    for lane in 0..LANES {
+        whole.set_attribute_param(2, 1, Param::P20, lane, 1000 + lane as u32);
+    }
+    let derivatives = std::array::from_fn(|lane| [0, 1, 2, 3].map(|k| 10 * lane as u32 + k));
+    whole.give_barycentric_derivatives(0, derivatives);
+    // Lane 2 of the quad no longer holds I.
+    whole.set_vgpr(0, TAKEN_FIRST + 2, 7);
+    let quad = whole.quad(TAKEN);
+    assert_eq!(quad.launched, QUAD_LANES);
+    assert!(quad.pixel_quads);
+    assert_eq!(quad.exec, TAKEN_EXEC, "only its own lanes");
+    // 0xa5 from the lane before its first on: 0, 1, 0, 0 in its own.
+    assert_eq!(quad.vcc, 0b0010, "only its own bits");
+    assert_eq!(quad.sgprs[7], 77);
+    for lane in 0..LANES {
+        let held = lane < QUAD_LANES;
+        let from = TAKEN_FIRST + lane;
+        let of = |value: u32| if held { value } else { 0 };
+        for reg in 0..6 {
+            let want = if held { whole.vgpr(reg, from) } else { 0 };
+            assert_eq!(quad.vgpr(reg, lane), want, "v{reg} lane {lane}");
+        }
+        let attribute = quad.attribute_param(2, 1, Param::P20, lane);
+        assert_eq!(attribute, of(1000 + from as u32), "lane {lane}");
+        let given = quad.barycentric_derivatives().unwrap()[lane];
+        let want = [0, 1, 2, 3].map(|k| of(10 * from as u32 + k));
+        assert_eq!(given, want, "lane {lane}");
+        let marks = [0, 1].map(|reg| quad.tag(reg, lane));
+        let want = [
+            (held && lane != 2).then_some(Tag::I),
+            held.then_some(Tag::J),
+        ];
+        assert_eq!(marks, want, "lane {lane}");
+    }
+}
+
+#[test]
+fn a_quad_alone_runs_as_it_did_in_its_wave() {
+    let quad_bits = |mask: u64| mask >> TAKEN_FIRST & QUAD;
+    // Each under `s_wqm`, as a pixel's program runs them.
+    for line in [
+        WQM_EXEC_EXEC,
+        CMP_LT_3_VCC,
+        CMP_GT_40_S4,
+        CMPX_GT_32,
+        ADD_CO,
+        ADD_CO_CI,
+        READFIRSTLANE,
+    ]
+    .into_iter()
+    .chain(IN_QUAD)
+    {
+        let lines = [WQM_EXEC_EXEC, line, MOV_S1_EXEC_LO, ENDPGM];
+        let mut whole = quads_wave();
+        // 32 is above v0 in lanes 0 to 2 of the quad.
+        for lane in 0..3 {
+            whole.set_vgpr(0, TAKEN_FIRST + lane, lane as u32);
+        }
+        let mut quad = whole.quad(TAKEN);
+        run(&mut whole, &lines).unwrap();
+        run(&mut quad, &lines).unwrap();
+        assert_eq!(quad.exec, quad_bits(whole.exec), "{}", line.0);
+        assert_eq!(quad.sgprs[1], quad.exec as u32, "{}", line.0);
+        assert_eq!(quad.vcc, quad_bits(whole.vcc), "{}", line.0);
+        assert_eq!(quad.sgprs[2], whole.sgprs[2], "{}", line.0);
+        assert_eq!(pair(&quad, 4), quad_bits(pair(&whole, 4)), "{}", line.0);
+        for (reg, lane) in (0..6).flat_map(|reg| (0..QUAD_LANES).map(move |l| (reg, l))) {
+            assert_eq!(
+                quad.vgpr(reg, lane),
+                whole.vgpr(reg, TAKEN_FIRST + lane),
+                "{}: v{reg} lane {lane}",
+                line.0
+            );
+        }
+        // What it ran is not a lane's to run alone, but for `s_wqm` and the
+        // first lane's read by the first lane.
+        let mut alone = quads_wave().alone(TAKEN_FIRST + 1);
+        let alone = run(&mut alone, &lines);
+        let runs = [WQM_EXEC_EXEC, READFIRSTLANE].contains(&line);
+        assert_eq!(alone.is_ok(), runs, "{}", line.0);
+    }
+}
+
+#[test]
+fn a_quad_alone_is_refused_what_looks_past_it() {
+    let masks = [BCNT1_EXEC, MOV_S1_EXECZ, MOV_V1_VCC_LO, MULK_EXEC_LO];
+    let crossing = PAST_QUAD.map(|line| (line, CROSSES_UNLAUNCHED));
+    let counting = masks.map(|line| (line, MASK_AS_NUMBER));
+    for (line, want) in crossing.into_iter().chain(counting) {
+        let mut wave = quads_wave().quad(TAKEN);
+        let before = snapshot(&wave);
+        assert_eq!(refusal(run(&mut wave, &[line, ENDPGM])), want, "{}", line.0);
+        assert!(snapshot(&wave) == before, "{}: wrote", line.0);
+    }
+    // Nor may a lane past it become active.
+    let mut wave = quads_wave().quad(TAKEN);
+    let widened = [MOV_EXEC_NEG_1, MOV_V1_7, ENDPGM];
+    assert_eq!(refusal(run(&mut wave, &widened)), LANE_NOT_LAUNCHED);
+}
+
+#[test]
+fn a_quad_hands_on_the_same_alone_unless_it_counts_its_wave() {
+    let quads =
+        |program: &[u32], wave: &Wave64| packing_difference(program, wave, STEP_LIMIT, QUAD_LANES);
+    // The quad's first lane is not active, so a lane takes its own place in
+    // the quad's exports and not the first.
+    let mut wave = quads_wave();
+    wave.exec |= 1 << 41;
+    let moved = program(&[
+        MOV_S4_EXEC,
+        WQM_EXEC_EXEC,
+        DPP_QUAD_REVERSE,
+        AND_EXEC_S4,
+        EXPORT_PARAM0_V1,
+        ENDPGM,
+    ]);
+    let first = TAKEN_FIRST + 1;
+    assert_eq!(quads(&moved, &wave), Ok(None));
+    assert_eq!(
+        packing_difference(&moved, &wave, STEP_LIMIT, 1),
+        Ok(Some(first)),
+        "a lane alone stops"
+    );
+    // Three lanes are active together, and two or one in their quads.
+    let counted = program(&[MOV_S4_EXEC, BCNT1_S4, MOV_V1_S0, EXPORT_PARAM0_V1, ENDPGM]);
+    assert_eq!(quads(&counted, &wave), Ok(Some(first)));
+    // One quad's lanes count themselves either way.
+    wave.exec = TAKEN_EXEC << TAKEN_FIRST;
+    assert_eq!(quads(&counted, &wave), Ok(None));
 }
 
 /// An export to `target` with `enable`, `compr` and `vm`, active in `lanes`,

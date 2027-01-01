@@ -162,10 +162,11 @@ pub struct Wave64 {
     /// guides' rule, so an approximation, counted.
     pub past_bound_zeroed: u64,
     /// How many lanes the wave was launched with, from lane 0: all 64, or
-    /// fewer for the wave of a draw's one vertex or pixel (see [`launch`]).
+    /// fewer for the wave of a draw's one vertex or pixel, or of a pixel's
+    /// quad (see [`launch`]).
     pub launched: usize,
-    /// Whether the wave is a pixel's, whose launched lanes' quads hold
-    /// helper lanes (see [`launch`]).
+    /// Whether the wave is a pixel's: the lanes of its launched lanes' quads
+    /// that are not launched are helper lanes (see [`launch`]).
     pub pixel_quads: bool,
     /// The image levels the wave's image accesses read and write, each
     /// found by its T# (see [`image`]).

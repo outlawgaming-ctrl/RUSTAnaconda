@@ -671,8 +671,9 @@ impl<'a> Emitter<'a> {
         // A wave not launched whole refuses first what no such wave runs,
         // then a lane instruction run with a lane active that was not
         // launched (`Wave64::launch_refusal`).
-        let partial = self.layout.lanes() < LANES;
-        if let Some(refusal) = refusal_unlaunched(inst).filter(|_| partial) {
+        let lanes = self.layout.lanes();
+        let partial = lanes < LANES;
+        if let Some(refusal) = refusal_unlaunched(inst, lanes).filter(|_| partial) {
             self.stops_always(at, inst, next, successors);
             return self.stop(refused(refusal));
         }

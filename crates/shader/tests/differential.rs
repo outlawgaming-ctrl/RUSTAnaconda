@@ -1162,7 +1162,7 @@ fn a_lane_of_the_shapes_hands_on_the_same_alone_as_in_its_wave() {
     ] {
         let mut compared = 0;
         for (index, world) in corpus::worlds().iter().enumerate() {
-            match packing_difference(shape, world, u64::from(corpus::STEP_LIMIT)) {
+            match packing_difference(shape, world, u64::from(corpus::STEP_LIMIT), 1) {
                 Ok(lane) => {
                     assert_eq!(lane, None, "{name} shape, world {index}");
                     compared += usize::from(world.exec != 0);
