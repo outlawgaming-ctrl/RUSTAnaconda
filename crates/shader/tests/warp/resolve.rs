@@ -25,7 +25,7 @@ use super::draw::{
 use super::mesh::{meshlets, triangles};
 use super::turn;
 use crate::corpus::compute::{
-    table_stores_through, HEAP_LOADS, HEAP_LOADS_HEAP_SGPR, HEAP_LOADS_INDEX,
+    lshl_add, table_stores_through, HEAP_LOADS, HEAP_LOADS_HEAP_SGPR, HEAP_LOADS_INDEX,
     HEAP_LOADS_INDEX_SGPR, HEAP_LOADS_TABLE_SGPR, HEAP_LOADS_USER_SGPRS, TABLE_STORES,
     TABLE_STORES_CONSTANT_SGPR, TABLE_STORES_RECORD, TABLE_STORES_TABLE_SGPR,
     TABLE_STORES_USER_SGPRS,
@@ -47,10 +47,11 @@ use anaconda_memory::list::target::fixture::{bound_render_target, render_target_
 use anaconda_memory::list::view::fixture::{unordered_desc, R32_TYPELESS, UNORDERED_RAW};
 use anaconda_memory::list::view::{BufferView, DESCRIPTOR_BYTES};
 use anaconda_memory::list::{
-    self as recorded, Command, Recording, Topology, VertexBuffer, ViewHeap,
+    self as recorded, Command, Recording, Topology, VertexBuffer, ViewHeap, DISPATCH_GROUPS_MAX,
 };
 use anaconda_memory::{
     ComputeLowering, ComputeProgram, Descriptions, DrawPipeline, GpuMemory, MeshPipeline,
+    WaitCaller,
 };
 use anaconda_pipeline::launch::{
     Launch as SgprLaunch, LaunchRefusal, Source, SourceKind, StageMap,
@@ -59,8 +60,8 @@ use anaconda_pipeline::root_signature::Descriptor;
 use anaconda_pipeline::{OPAQUE, TOPOLOGY_TRIANGLE};
 use anaconda_shader::{
     assembly, draw_stop_names, lower, lower_compute, lower_compute_shared, lower_lane,
-    lower_lane_fetching, mesh_stop_names, not_given_stop_slots, ColourTarget, Launch, Linkage,
-    Lowered, PixelLaunch, COMPUTE_REGIONS, STATIC_SHAPE_BYTES,
+    lower_lane_fetching, mesh_stop_names, not_given_stop_slots, ColourTarget, GroupForm, Launch,
+    Linkage, Lowered, PixelLaunch, COMPUTE_REGIONS, STATIC_SHAPE_BYTES,
 };
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::export::ColourFormat;
@@ -1054,11 +1055,12 @@ fn far_counts() -> Counts {
     counts_of(&program, &lowered, GROUP_THREADS)
 }
 
-/// The entry of `lowered`, `program` lowered, for groups of `threads`
-/// threads, its launch map naming root table 0 at [`COUNT_TABLE_SGPR`].
-fn counts_of(program: &[u32], lowered: &Lowered, threads: usize) -> Counts {
+/// The entry of `lowered`, `program` lowered, for groups of the form
+/// `group`, its launch map naming root table 0 at [`COUNT_TABLE_SGPR`].
+fn counts_of(program: &[u32], lowered: &Lowered, group: impl Into<GroupForm>) -> Counts {
+    let group = group.into();
     Counts(ComputeProgram {
-        hlsl: lowered.compute_waves(threads).unwrap(),
+        hlsl: lowered.compute_waves(group).unwrap(),
         launch: StageMap {
             user_sgprs: COUNT_USER_SGPRS,
             sources: vec![Source {
@@ -1069,12 +1071,12 @@ fn counts_of(program: &[u32], lowered: &Lowered, threads: usize) -> Counts {
         table_slots: Vec::new(),
         program: program.to_vec(),
         wave_dwords: lowered.layout.wave_dwords(),
-        waves_a_group: threads.div_ceil(GROUP_THREADS),
+        waves_a_group: group.threads_in_all().div_ceil(GROUP_THREADS),
         stop_names: draw_stop_names(lowered.stops()),
         not_given_stops: not_given_stop_slots(lowered.stops()),
         shape_image: lowered.shape_image().0.to_vec(),
         shape_rows: lowered.shape_image().1,
-        threads,
+        group,
         step_limit: STEP_LIMIT,
         dumped: false,
         assumes: Default::default(),
@@ -1343,10 +1345,10 @@ fn count_list(table: Option<u64>, groups: [u32; 3]) -> Recording {
 /// its root table lies in, written in place through a UAV: the count its
 /// lanes add lands in the title's bytes, and no other dword changes. It is
 /// counted made (each made dispatch counts `Hatch::ComputeLaunchAssumed`),
-/// with what its entry is said to assume, and no stop reached. One with
-/// groups in y, one with no table bound for the root table its launch map
-/// names, and one whose table lies in no title region, are refused by name
-/// and write nothing.
+/// with what its entry is said to assume, and no stop reached. One of more
+/// groups than are made for one, one with no table bound for the root table
+/// its launch map names, and one whose table lies in no title region, are
+/// refused by name and write nothing.
 #[test]
 fn a_dispatch_through_the_resolver_writes_its_count_into_the_title_region() {
     let _turn = turn();
@@ -1392,13 +1394,71 @@ fn a_dispatch_through_the_resolver_writes_its_count_into_the_title_region() {
         assert_eq!(executed.dispatches_refused.of(why), 1, "{executed:?}");
     };
     refused(
-        count_list(Some(handle), [1, 2, 1]),
+        count_list(Some(handle), [DISPATCH_GROUPS_MAX; 3]),
         Unresolved::ComputeGroups,
     );
     // The launch SGPRs are filled before the region is looked for.
     refused(count_list(None, [1, 1, 1]), Unresolved::RootTable);
     refused(count_list(Some(UNTRACKED), [1, 1, 1]), Unresolved::Memory);
     assert!(dwords() == expected, "a refused dispatch writes nothing");
+}
+
+/// What this proves (§12.4 step 82): a dispatch of groups in x, y and z
+/// made through the resolver runs every group once, over more than one
+/// pass, each given its numbers in y and z: each adds its count at a dword
+/// of its y and z. On WARP.
+#[test]
+fn a_dispatch_in_y_and_z_through_the_resolver_gives_each_group_its_numbers() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    const GROUPS_Y: u32 = 3;
+    const GROUPS_Z: u32 = 2;
+    // As COUNTS, its address moved 4 bytes a group in y and 16 one in z,
+    // whose numbers come after the one in x.
+    let (group_y, group_z) = (COUNT_USER_SGPRS as u32 + 1, COUNT_USER_SGPRS as u32 + 2);
+    let (head, adds) = COUNTS.split_at(7);
+    let program = [
+        head,
+        &lshl_add(1, group_y, 2, 1),
+        &lshl_add(1, group_z, 4, 1),
+        adds,
+    ]
+    .concat();
+    let form = GroupForm {
+        group_numbers: [true; 3],
+        ..GROUP_THREADS.into()
+    };
+    let counts = counts_of(&program, &lower_compute(&program, STEP_LIMIT), form);
+    let at = |y, z| (COUNT_AT / 4) + (y + 4 * z) as usize;
+    let places = || (0..GROUPS_Z).flat_map(|z| (0..GROUPS_Y).map(move |y| (y, z)));
+    let title = Title::of(&gpu, counts, BTreeSet::new(), |dwords| {
+        dwords.fill(UNTOUCHED);
+        for (y, z) in places() {
+            dwords[at(y, z)] = 0;
+        }
+    });
+    let handle = title.host as u64 + COUNT_AT as u64;
+    let executed = title.execute(&count_list(
+        Some(handle),
+        [COUNT_GROUPS, GROUPS_Y, GROUPS_Z],
+    ));
+    assert_eq!(
+        executed,
+        Executed {
+            dispatches_made: 1,
+            ..Executed::default()
+        }
+    );
+    let mut expected = vec![UNTOUCHED; HOST_BYTES / 4];
+    for (y, z) in places() {
+        expected[at(y, z)] = COUNT_GROUPS * GROUP_LANES;
+    }
+    // SAFETY: as in the one-dimension dispatch's test.
+    let dwords = unsafe { std::slice::from_raw_parts(title.host.cast::<u32>(), HOST_BYTES / 4) };
+    assert!(dwords == expected, "each group counted once, at its place");
 }
 
 /// What this proves (§12.4 step 35): a dispatch of a program that waits
@@ -1583,6 +1643,12 @@ impl Descriptions for DrawsAndCounts {
     }
 }
 
+/// The waits inside `title`'s executes for their own earlier lists.
+fn waits_inside(title: &Title) -> u64 {
+    let counters = title.heaps().counters().unwrap();
+    counters.gpu_waits.unwrap().of(WaitCaller::Inside).count
+}
+
 /// What this proves (compute replay plan C4): a dispatch that writes the
 /// title region a draw earlier in the same execute read is recorded in a
 /// host list of its own, submitted after the draw's, so the buffer is in
@@ -1625,6 +1691,7 @@ fn a_dispatch_after_a_draw_that_read_its_region_starts_a_new_host_list() {
         sent + 2,
         "the draw's list, then the dispatch's"
     );
+    assert_eq!(waits_inside(&title), 1);
     // SAFETY: the allocation lives as long as `title`; the replayer has
     // waited for its lists before `execute_all` returns.
     let count = unsafe { *title.host.cast::<u32>().add(COUNT_AT / 4) };
@@ -1733,6 +1800,7 @@ fn an_indirect_dispatch_runs_the_groups_a_dispatch_before_it_wrote() {
         sent + 2,
         "the writer's list, then the reader's"
     );
+    assert_eq!(waits_inside(&title), 1);
     assert_eq!(dword(&title, COUNT_AT), GROUP_LANES, "the argument's x");
     assert_eq!(dword(&title, SECOND_COUNT_AT), GROUP_LANES * GROUP_LANES);
 
@@ -1982,7 +2050,7 @@ fn lowered_program(program: &[u32], launch: StageMap, slots: Vec<(u8, u16)>) -> 
         not_given_stops: not_given_stop_slots(lowered.stops()),
         shape_image: lowered.shape_image().0.to_vec(),
         shape_rows: lowered.shape_image().1,
-        threads: GROUP_THREADS,
+        group: GROUP_THREADS.into(),
         step_limit: STEP_LIMIT,
         dumped: false,
         assumes: Default::default(),
@@ -2012,6 +2080,11 @@ fn write_table(table: u64, descriptors: &[[u8; DESCRIPTOR_BYTES]]) {
 /// constant 1 the stride, and dispatches [`STORE_GROUPS`]; with the table
 /// read as the queue reads it at the execute.
 fn store_list(table: u64) -> Recording {
+    store_list_of(&[(0, table)])
+}
+
+/// As [`store_list`], with each of `tables` bound at its root parameter.
+fn store_list_of(tables: &[(u32, u64)]) -> Recording {
     let mut r = Recording::new();
     r.push(Command::ComputePipeline(recorded::ComputePipeline {
         program: 0,
@@ -2020,10 +2093,9 @@ fn store_list(table: u64) -> Recording {
         view_heap: false,
     }));
     r.push(Command::ComputeRootSignature(1));
-    r.push(Command::ComputeRootTable {
-        index: 0,
-        handle: table,
-    });
+    for &(index, handle) in tables {
+        r.push(Command::ComputeRootTable { index, handle });
+    }
     let values = r.copy(&STORE_STRIDE.to_le_bytes()).unwrap();
     r.push(Command::ComputeRootConstants { index: 1, values });
     r.push(Command::Dispatch {
@@ -2031,11 +2103,13 @@ fn store_list(table: u64) -> Recording {
         y: 1,
         z: 1,
     });
-    let bytes = dwords_at(table, TABLE_READ_BYTES as usize);
-    let bytes: Vec<u8> = bytes.iter().flat_map(|d| d.to_le_bytes()).collect();
-    let read = TableRead::of(0, table, Some(&bytes), &WriteTargets::new(), false);
+    let reads = tables.iter().map(|&(index, table)| {
+        let bytes = dwords_at(table, TABLE_READ_BYTES as usize);
+        let bytes: Vec<u8> = bytes.iter().flat_map(|d| d.to_le_bytes()).collect();
+        TableRead::of(index, table, Some(&bytes), &WriteTargets::new(), false)
+    });
     let index = r.commands().len() - 1;
-    r.set_dispatch_tables(vec![(index, vec![read])]);
+    r.set_dispatch_tables(vec![(index, reads.collect())]);
     r
 }
 
@@ -2735,6 +2809,131 @@ fn learned_title(
     learned.commit(title.heaps());
     write_heap_record_at(span.start, OTHER_INDEX, store_record(learned.address()));
     (title, span, table)
+}
+
+/// The root parameter of the table [`tables_store`]'s program reads.
+const READ_TABLE: u8 = 2;
+
+/// [`TABLE_STORES`]' entry as program 0, reading root table
+/// [`READ_TABLE`], with the tables `before` named before it in s0 and on,
+/// which the program never reads.
+fn tables_store(before: &[u8]) -> Counts {
+    let row = |first, kind| Source { first, kind };
+    let table = |parameter| SourceKind::Table { parameter };
+    let before = (0..).zip(before).map(|(n, &p)| row(n, table(p)));
+    let constant = SourceKind::Constants {
+        parameter: 1,
+        count: 1,
+    };
+    let read = [
+        row(TABLE_STORES_TABLE_SGPR, table(READ_TABLE)),
+        row(TABLE_STORES_CONSTANT_SGPR, constant),
+    ];
+    let launch = StageMap {
+        user_sgprs: TABLE_STORES_USER_SGPRS,
+        sources: before.chain(read).collect(),
+    };
+    lowered_program(TABLE_STORES, launch, vec![(READ_TABLE, 0)])
+}
+
+/// The places above 4 GiB to try for an allocation that `title`'s window
+/// serves none of, no two alike in their low halves.
+fn places_apart(title: &Title) -> impl Iterator<Item = u64> + '_ {
+    (0..ADJACENT_TRIES as u64)
+        .map(|n| ABOVE_4_GIB + n * ABOVE_4_GIB_STEP)
+        .filter(|&at| clear_of(title, at, ALLOCATION_BYTES as u64))
+}
+
+/// What this proves (§12.4 step 80): a dispatch whose launch names two
+/// tables, the second in a commit of its own, is given that commit before
+/// its buffer's: the wave loads the buffer's record through the second
+/// table's low half, which the buffer's commit, 4 GiB above, would serve
+/// as well. Counted made with no stop, every thread's record stored, and
+/// both tables' commits unchanged.
+#[test]
+fn a_dispatch_reads_its_second_table_from_a_region_before_its_buffers() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Declared first, so freed after the heaps.
+    let (tables, target);
+    let title = Title::of(&gpu, tables_store(&[0]), BTreeSet::new(), |dwords| {
+        dwords.fill(UNTOUCHED);
+    });
+    (tables, target) = places_apart(&title)
+        .find_map(|at| {
+            let tables = Allocation::at(at, UNTOUCHED)?;
+            Some((tables, Allocation::at(at + (1 << 32), STORE_PATTERN)?))
+        })
+        .expect("room for two allocations 4 GiB apart");
+    tables.commit(title.heaps());
+    target.commit(title.heaps());
+    let first = title.host as u64 + STORE_TABLE_AT as u64;
+    let second = tables.address() + STORE_TABLE_AT as u64;
+    write_table(second, &[store_record(target.address())]);
+    let before = (
+        dwords_at(title.host as u64, HOST_BYTES),
+        dwords_at(tables.address(), ALLOCATION_BYTES),
+    );
+    let list = store_list_of(&[(0, first), (u32::from(READ_TABLE), second)]);
+    assert_eq!(
+        title.execute(&list),
+        Executed {
+            dispatches_made: 1,
+            ..Executed::default()
+        }
+    );
+    assert_stored(&dwords_at(target.address(), STORE_BYTES));
+    assert!(dwords_at(title.host as u64, HOST_BYTES) == before.0);
+    assert!(dwords_at(tables.address(), ALLOCATION_BYTES) == before.1);
+}
+
+/// What this proves (§12.4 steps 46 and 80), compiled in line: a dispatch
+/// whose launch names four tables, each in a commit of its own, is refused
+/// at the fourth on the default entry's three regions, its program is
+/// widened (counted once), and the dispatch is made on the wide entry: the
+/// wave reads the fourth table, and every thread's record is stored.
+#[test]
+fn a_dispatch_whose_tables_pass_three_regions_runs_on_the_wide_entry() {
+    /// The tables named and not read, the first in the title's region.
+    const UNREAD: [u8; 3] = [0, 3, 4];
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Made first, so freed after the heaps.
+    let target = Allocation::of(STORE_PATTERN);
+    let apart: Vec<Allocation>;
+    let title = Title::of(&gpu, tables_store(&UNREAD), BTreeSet::new(), |dwords| {
+        dwords.fill(UNTOUCHED);
+    });
+    apart = places_apart(&title)
+        .filter_map(|at| Allocation::at(at, UNTOUCHED))
+        .take(UNREAD.len())
+        .collect();
+    assert_eq!(apart.len(), UNREAD.len(), "room above 4 GiB");
+    for allocation in apart.iter().chain([&target]) {
+        allocation.commit(title.heaps());
+    }
+    let first = title.host as u64 + STORE_TABLE_AT as u64;
+    let handles = apart.iter().map(|a| a.address() + STORE_TABLE_AT as u64);
+    let parameters = UNREAD.into_iter().chain([READ_TABLE]).map(u32::from);
+    let tables: Vec<_> = parameters.zip([first].into_iter().chain(handles)).collect();
+    let (_, read) = tables[UNREAD.len()];
+    write_table(read, &[store_record(target.address())]);
+    assert_eq!(widened(&title), 0);
+    assert_eq!(
+        title.execute(&store_list_of(&tables)),
+        Executed {
+            dispatches_made: 1,
+            ..Executed::default()
+        }
+    );
+    assert_eq!(widened(&title), 1);
+    assert_stored(&dwords_at(target.address(), STORE_BYTES));
 }
 
 /// What this proves (§12.4 step 56), compiled in line: a dispatch on the

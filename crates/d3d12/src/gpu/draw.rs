@@ -27,9 +27,9 @@ use anaconda_pipeline::launch::StageMap;
 use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
 use anaconda_shader::container::compute_entry_wide;
 use anaconda_shader::{
-    declared_parameters, fxc_takes, shape_table_entries, tables_in_buffers, COMPUTE_REGIONS,
-    COMPUTE_REGIONS_FIRST, COMPUTE_STOPS, ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS, IMAGE_REGISTER,
-    MEMORY1_REGISTER, PIXEL_PROFILE, PIXEL_STOPS, PROFILE, SHAPE_ARGS_REGISTER,
+    declared_parameters, fxc_takes, shape_table_entries, tables_in_buffers, GroupForm,
+    COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, COMPUTE_STOPS, ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS,
+    IMAGE_REGISTER, MEMORY1_REGISTER, PIXEL_PROFILE, PIXEL_STOPS, PROFILE, SHAPE_ARGS_REGISTER,
     SHAPE_ROWS_REGISTER, VERTEX_PROFILE, VERTEX_STOPS, WAVES_REGISTER, WRITABLE_MEMORY1_REGISTER,
     WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER, WRITABLE_MEMORY_REGISTERS,
 };
@@ -1025,8 +1025,8 @@ fn key_bytes(key: &PipelineKey) -> usize {
 /// What a compute program's dispatches need besides its pipeline (compute
 /// replay plan C4): `anaconda_memory::ComputeProgram` without its HLSL.
 pub struct ComputeFacts {
-    /// Which root arguments fill the launch SGPRs; the group's number goes
-    /// in `s[launch.user_sgprs]`.
+    /// Which root arguments fill the launch SGPRs; the group's numbers go
+    /// in the SGPRs from `s[launch.user_sgprs]`.
     pub launch: StageMap,
     /// The descriptor table slots its launch rows name, root parameter and
     /// slot, once each: where a dispatch's buffers are read from.
@@ -1056,10 +1056,10 @@ pub struct ComputeFacts {
     /// What its entry assumes (`anaconda_memory::ComputeProgram::assumes`),
     /// the same in its wide entry.
     pub assumes: MadeDispatch,
-    /// The threads of a group its entry was made for
-    /// (`anaconda_memory::ComputeProgram::threads`): its wide entry is made
-    /// for as many (§12.4 step 46).
-    pub threads: usize,
+    /// The form of a group its entry was made for
+    /// (`anaconda_memory::ComputeProgram::group`): its wide entry is made
+    /// for the same (§12.4 step 46).
+    pub group: GroupForm,
     /// The step limit its entry was lowered with
     /// (`anaconda_memory::ComputeProgram::step_limit`): its wide entry is
     /// lowered with the same (§12.4 step 61).
@@ -1722,9 +1722,9 @@ impl DrawPipelines {
             eprintln!(
                 "[graphics] compute program {program}: a dispatch wants more than {COMPUTE_REGIONS_FIRST} regions; making its {COMPUTE_REGIONS}-region entry"
             );
-            let (dwords, threads, step_limit, counts) = (
+            let (dwords, group, step_limit, counts) = (
                 facts.program.clone(),
-                facts.threads,
+                facts.group,
                 facts.step_limit,
                 facts.table_counts(),
             );
@@ -1734,7 +1734,7 @@ impl DrawPipelines {
                     worker.enter(Stage::Lower);
                 }
                 let started = Instant::now();
-                let text = compute_entry_wide(&dwords, threads, step_limit);
+                let text = compute_entry_wide(&dwords, group, step_limit);
                 eprintln!(
                     "[graphics] compute program {program}: {COMPUTE_REGIONS}-region entry lowered in {} ms",
                     started.elapsed().as_millis()
@@ -2299,7 +2299,7 @@ fn compute_made(
         tables,
         dumped: entry.dumped,
         assumes: entry.assumes,
-        threads: entry.threads,
+        group: entry.group,
         step_limit: entry.step_limit,
         rank: (hlsl.len(), large),
     };

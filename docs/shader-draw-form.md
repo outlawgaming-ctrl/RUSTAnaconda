@@ -2312,8 +2312,8 @@ compute, and drawn from what the waves exported.
    refused as `Unresolved::MeshDispatch`, and refuses a draw call while a
    mesh pipeline is bound as `Unresolved::MeshPipeline`. The logged forms
    no longer mark their list, so the work after them in the list is made;
-   a count out of range, another slot 61 form, or a call while not
-   recording still marks it. The
+   a count out of range, another slot 61 form (but for one draw, since
+   step 81), or a call while not recording still marks it. The
    `[shader]` line of each primitive shader names, in a run that surveys its
    shaders (step 72), what stops its wave-form lowering. That line names
    only the first stop on each path (the walk ends there) and also names sites that stop only for some
@@ -2555,7 +2555,8 @@ compute, and drawn from what the waves exported.
    order. Every host refuses it as `Compute` until the host pass (C4), so
    `Compute` splits into those names and no other count changes. A group
    in y or z is handed on as the title gave it: the launch sets one group
-   number, so C4 must refuse or launch it. Proof: compiled and unit tested
+   number, so C4 must refuse or launch it (refused in step 9, launched
+   since step 82). Proof: compiled and unit tested
    (the entry and each refusal from containers built in the tests, the
    threads' read and its edges, the decode, the refusal order through a
    fake host, `Unresolved::ALL`; the group-shared stop and the indirect
@@ -2565,8 +2566,8 @@ compute, and drawn from what the waves exported.
    resolver makes a decoded dispatch. Title memory's placed buffers
    allow unordered access beside cross-adapter use, so a dispatch writes
    the title's bytes in place. A group in y or z is refused
-   (`ComputeGroups`, after `ComputeIndirect`). The api keeps each made
-   compute entry and hands it to the host once
+   (`ComputeGroups`, after `ComputeIndirect`; made since step 82). The
+   api keeps each made compute entry and hands it to the host once
    (`Descriptions::compute`; since step 76, what lowers it); a compute
    pipeline whose entry is not made counts `Hatch::PipelineMissing` where
    the run's GPU makes pipelines at creation.
@@ -2581,8 +2582,9 @@ compute, and drawn from what the waves exported.
    and runs the dispatch in passes of at
    most `COMPUTE_GROUPS_PER_PASS` (128, as many waves as a mesh pass;
    proposed, not measured), each with its own launch block
-   (`compute_pass_launch`: the SGPRs, the region, the pass's first group
-   and the group's SGPR; `Arguments` when the ring is full), in the
+   (`compute_pass_launches` since step 82: the SGPRs, the region, the
+   pass's first group and the group's SGPR; `Arguments` when the ring is
+   full), in the
    resolver's one `waves` buffer, grown to the largest pass. Around the
    passes the region goes from the common state to unordered access and
    back after a UAV barrier, so later reads see the writes; `waves` takes
@@ -2721,7 +2723,8 @@ compute, and drawn from what the waves exported.
    compute program's user-SGPR rows start at s4, not s8
    (`launch::compute_stage`; draws keep `stage` and s8), as the title's
    compute programs' code reads them; the group's number is in the SGPR
-   after the user SGPRs and the thread's in v0. Device method 19, the
+   after the user SGPRs and the thread's in v0 (since step 82 also those
+   in y and z, after them). Device method 19, the
    PC's `CreateUnorderedAccessView(resource, counter, description,
    handle)`, is served for a buffer the host made over title memory with
    no counter and a structured, raw or typed buffer description: the
@@ -2802,7 +2805,8 @@ compute, and drawn from what the waves exported.
    mesh's are. The queue finds the logged, mesh and made dispatches'
    tables in one fold of each list (`table::wanted_tables`) and reads a
    made program's dispatch tables only where replay may make it: not
-   after a mark, not a direct one of groups in y or z, not an indirect
+   after a mark, not a direct one of groups in y or z (since step 82, of
+   more groups in all than are made), not an indirect
    one whose argument was not found or that a copy marked. Indirect mesh
    arguments past the first 16 are read for the non-zero log only once a
    dispatch was made in the run, and each buffer is noted in the write
@@ -2820,7 +2824,8 @@ compute, and drawn from what the waves exported.
    Not run on Windows CI, WARP or in the game from this change.
 16. Built, interpreter and lowering only (after run 226 plan, PR 2): a
    partial wave. A compute group of 1 to 64 threads in x
-   (`[n, 1, 1]`) gets its entry; y or z above 1 stays undescribed, and
+   (`[n, 1, 1]`) gets its entry; y or z above 1 stays undescribed (until
+   step 82), and
    more than 64 threads stays group shared, as in step 8.
    `anaconda_wave::compute::launch` takes the group's thread count and
    launches EXEC as its first `n` lanes (`launch_exec`);
@@ -3094,9 +3099,9 @@ compute, and drawn from what the waves exported.
    tables and their named slots only: a heap, or a buffer a heap record
    names, outside them stops the wave, counted as any other read outside
    them, and the dispatch is still counted made. Neither the heap's low
-   half nor a compute table's is checked for aliasing into the first
+   half nor a compute table's was checked for aliasing into the first
    region from another 4 GiB window (`table_shadowed` is checked for
-   draws only; a `shortcut:` in `dispatch_sgprs`). A dispatch refused
+   draws only) until steps 43 and 80. A dispatch refused
    with no view heap bound logs its own line, once per program
    (`Said::ViewHeapUnbound`). The extra heap reads are not measured with
    `anaconda-measure`; measure them against the local baseline in the
@@ -4345,8 +4350,9 @@ compute, and drawn from what the waves exported.
     buffer, the regions its tables, view heap and named buffers want
     folded with no cap (`regions_wanted`: a `PastMost` count stops at the
     first buffer past the most, so it does not size them), each span
-    marked when its last byte lies in another commit, with how many of
-    those regions hold a buffer or the first table, and each table's
+    marked when its last byte lies in another commit (and, until step 80
+    gave every table a region, how many of those regions hold a buffer or
+    the first table), and each table's
     and the heap's commit with whether it is all committed and whether,
     open, it takes unordered access. Nothing is opened for these lines.
     No switch and no hatch. Not measured: the queue now reads and copies
@@ -4446,13 +4452,12 @@ compute, and drawn from what the waves exported.
     program's writes are not known, as before; one test pins it.
     **Evidence:** the first made dispatch's line names the heap's
     region, or says the heap lies in region 0; step 41's regions-wanted
-    line counts the heap's commit among those given and spans the
-    heap's true bytes. No switch and no hatch: nothing is skipped or
-    approximated. Not built: giving a region to the buffer a heap record
-    names, which the host cannot know before the wave runs (a load
-    through it in no region stops as any such load does); a later
-    table's low half is still not checked for aliasing; a read-only
-    binding for the heap's region. The heap's region is bound as the
+    line spans the heap's true bytes. No switch and no hatch: nothing is
+    skipped or approximated. Not built: giving a region to the buffer a
+    heap record names, which the host cannot know before the wave runs (a
+    load through it in no region stops as any such load does); a later
+    table's low half is not checked for aliasing (step 80 does); a
+    read-only binding for the heap's region. The heap's region is bound as the
     others are, as written: the replay moves its commit to unordered
     access and back and may split the execute before it, though the wave
     only reads it, and the commit is opened during the execute even when
@@ -7460,8 +7465,9 @@ compute, and drawn from what the waves exported.
     that note is gone, also where the stubs' missing writes are a real
     gap. The translator lowers no ray instruction yet, so a wave that
     reaches one still stops there by name.
-    No switch: the old path only refused more, and
-    `ANACONDA_LIST_UNMARKED` no longer needs 26.
+    No switch: the new path is the more exact one (step 81 says which work
+    a mark let through may now be refused), and `ANACONDA_LIST_UNMARKED` no
+    longer needs 26.
     Proof: the record check and the handler unit tested headless (the
     served call counted once, recording nothing, the draw after it not
     refused for the mark; a count of 0 or 2, a record not readable, another
@@ -7815,11 +7821,10 @@ compute, and drawn from what the waves exported.
     count fitting beside it; the mesh tests' program giving the same triangles
     after the additions. Seen failing: whole waves at 1 MiB, a lane at 128
     KiB, no bound on the tables, an instruction's own not counted, the bound
-    kept past 1 MiB, and the bound put on a compute program. Written for WARP
-    and not yet run there: the shared program's waves against the interpreter,
-    every register compared. Not run in the game. To read from the next runs:
-    the `mesh waves: compute state made` lines' bytes and times, and the
-    workers' DXC time.
+    kept past 1 MiB, and the bound put on a compute program. On WARP, compiled
+    by FXC: the shared program's waves against the interpreter, every register
+    compared. Not run in the game. To read from the next runs: the `mesh waves:
+    compute state made` lines' bytes and times, and the workers' DXC time.
 78. Built, the title's file is freed once its image is laid out. `run`
     held the file's bytes, its parse, its scan and its patch plan in
     locals until the title ended, though `Loaded` owns all that it needs
@@ -7831,3 +7836,291 @@ compute, and drawn from what the waves exported.
     it. No test: there is no new logic. Not run in the game. To read from
     the next run: the Rust heap on the memory line of frame 40, 1,120 to
     1,188 MiB in runs 335, 336 and 338, lower by about 115.
+80. Built, a compute dispatch is given a region for each table its launch
+    names, not only the first. In run 334, 1,451 of 1,817 compute programs
+    launch from two or three root tables. 14 of the 34 whose dispatches
+    were made stopped at their first load through root table 1, in a
+    commit they were not given; three more had that commit only because
+    a named buffer lies in it. In the run's last 262,529 refused
+    dispatches, 94,501 were refused for arguments a stopped dispatch left
+    stale.
+
+    **The rule.** After the first table's region and the view heap's
+    (step 43), each other table the launch names gets the region at its
+    handle when no region given so far holds it (`table_regions`), then
+    the named buffers get theirs (`dispatch_regions`), then the learned
+    commits and the heap records, as before. A table is taken as far as
+    the program's rows name its slots; where those run into the next
+    commit, that one is given too, for the first table as for the others.
+    A dispatch whose tables all lie in the regions it has keeps them. One
+    that had its table's commit from a buffer keeps the same regions, the
+    table's now before the buffers'.
+
+    **Why before the buffers.** A table's SGPR holds the low half of its
+    handle, and a wave widens it against each region in order. The
+    title's main buffer commit is 2.15 GiB, so it serves 54 % of all low
+    halves, and the commit that holds the second tables was at another
+    address in run 330 than in run 334. With the buffers first, a
+    run where the two overlap would read the buffer's bytes as
+    descriptors.
+
+    **What is refused**, each as `Memory` and logged once a program, root
+    parameter and kind, as a table in a ring has another handle at nearly
+    every dispatch (`Said::Table`): a table whose named slots, by their
+    low halves, land in a region before the one that holds them, at an
+    address not their own (the check step 43 left open); a table at or
+    above 4 GiB whose low half plus its named bytes crosses 4 GiB, as step
+    43 refuses such a heap, since the wave's sum is then a true address
+    another region may hold; a table whose region would so serve bytes of
+    the view heap that no region before it holds; and a table whose region
+    cannot be opened. These hold for the first table too: one whose named
+    slots run past its commit into none was made before, and is refused
+    now. Each of the 14,064 tables of the dispatches run 334 logged starts
+    4,096 slots or more before its commit's end and over 2 GiB before a
+    4 GiB line. All 6,419 of those dispatches with a second table had it
+    in a held commit, and so had run 330's 6,482. A table past the default
+    entry's three regions starts the program's wide entry (step 46) and is
+    refused as compiling until that is made; the slot survey is not run
+    for it, as it cannot lift it. No switch and no hatch: nothing is
+    skipped or approximated.
+
+    **Limits.** 1,258 of those 1,451 programs also name the view heap.
+    In both runs the heap, the first table and the second lie in three
+    commits, so a named buffer in a fourth asks for the wide entry: one
+    survey and one more compile for many of these programs. Of the 14,
+    five want four regions. The commit that holds the second tables is
+    now bound for writing at more dispatches, and a list whose draw read
+    it before is split there. Neither cost is measured. A load past the
+    slots the rows name is not checked. A heap record past the heap's own
+    region can still be served by a buffer's region by its low half, as
+    since step 43. Draws and mesh passes still get the first table's
+    region only.
+
+    Proof: unit tested, and each seen failing with its rule out: each
+    table given its region once, in launch order, after those given; a
+    dispatch whose tables are held keeping its regions; a table past the
+    most refused by its parameter and asking for the wide entry; the
+    shadow check, on every named slot and against the regions before the
+    table's only; a table through two commits, the first one too; a table
+    whose low half crosses 4 GiB, and not one below 4 GiB or up to the
+    line; the heap's bytes no region before holds, and only those; the
+    tables a launch names and how far; a refused table said once whatever
+    its handle. Also unit tested: that a table after a buffer commit which
+    would serve it is refused, and before it is given; the refusals'
+    lines. That the resolver asks for the tables first is Windows code,
+    proved only by the WARP test. Written for WARP in Windows CI,
+    compiled and not run here: a dispatch that reads its second table from
+    a commit of its own, its buffer 4 GiB above it; and one whose fourth
+    table asks for the wide entry. Not run in the game. To read from the
+    next run: `for root table` on the `first made dispatch` lines, the
+    `root table` lines among the `memory:` ones, where the 14 programs
+    stop now, how many programs were widened, `list splits`, and
+    `stopped` among the first stalers of the refused dispatches.
+81. Built, the title's indirect draws no longer mark their list. List slot
+    61 (`ExecuteIndirect`) was served for one dispatch or one mesh dispatch
+    only. Run 334 made five command signatures; two of them hold a draw
+    (argument type 0) or an indexed draw (type 1), and a call with either
+    marked its list. At the end of that run slot 61 was the mark of 220,403
+    refused draws, 124,910 direct and 5,796 indirect mesh dispatches among
+    them, and of 8,703 refused dispatches. Those are upper bounds on the
+    work this gives back: a list keeps its first mark only (slots 75, 85, 86
+    and 30 mark too), and the work may be refused for its own reason next.
+    The rule: one command, no count buffer, an argument buffer this module
+    made, and a signature whose only argument is type 0 or 1 is recorded as
+    `Command::DrawIndirect`, with the buffer, the offset and which of the
+    two it is. Replay refuses each one as `Unresolved::DrawIndirect`,
+    whatever is bound; only a mark before it comes first. Its argument is
+    not read, and its pipeline is not asked for, so its entries are not
+    lowered for it (step 75).
+    Why the work after it may go on: a signature of one draw binds nothing,
+    so the state after the call is the state before it, and a refused
+    indirect draw leaves just what a refused direct draw leaves. No target
+    changes its state, no buffer becomes stale, and the draw is counted. The
+    gap both share: replay follows the buffer writes of dispatches only. 474
+    of the 56,025 draw entry lines of run 334 that are not a mesh pipeline's
+    name a `buffer_store_dword` among what stops the vertex program, and
+    there may be more, as a line names only the first stops. If a refused
+    draw was to write an indirect argument that way, the argument is read as
+    if nothing was missing. The mark used to note unknown work over every
+    buffer open for unordered access, which counted such a read as
+    `IndirectSeenPastUnknown` or `IndirectUnseenPastUnknown` (refused only
+    with `ANACONDA_UNKNOWN_STALES_ARGUMENTS` on). Those counts fall for that
+    reason too. Whether any draw of the title writes an argument was not
+    looked into.
+    What still marks the list: more than one command or none, a count
+    buffer, an argument buffer that is not ours, a signature of several
+    arguments or of one that is no draw or dispatch, and a call while not
+    recording.
+    No switch: the new path is the more exact one. But it does not only make
+    more: some work the mark let through may now be refused. After the mark
+    a dispatch was refused as `Marked`, its tables not read (but for the
+    first few, for the log), and its writes counted as unknown. So an
+    indirect argument that a later list read from the same open buffer was
+    still read, and its dispatch or mesh draw made. Now the queue reads the
+    tables of that dispatch. When it is refused for its own reason, or is
+    made and one of its waves stops, the bytes its writable views name may
+    be left stale, and the later call is then refused as
+    `ComputeIndirectStale` or `MeshIndirectStale`. The views read can also
+    show that the title's GPU writes an argument that before was read as the
+    CPU's (`Writer::Unseen`); it then falls under the same rule.
+    The hatch moves: the call was `GraphicsNotServed`, and is now
+    `DrawDropped`, once, at the execute or at the reset of a list no execute
+    took. Before, no count held these draws as dropped. One whose instance
+    count the GPU leaves at 0 would draw nothing and is counted too, since
+    nobody reads the count. The calls leave the "not served" lines, and the
+    log says `a draw refused: DrawIndirect` once a run.
+    Proof: unit tested headless. The two forms are recorded and mark
+    nothing, and every other form above marks; an indirect draw is refused
+    by its name with nothing bound, with a draw's whole state and under a
+    mesh pipeline, and as `Marked`, by the mark's slot, after a mark; a list
+    with an indirect draw in it leaves the counts, the host's calls, the
+    buffers left stale and the resources out of step that the same list
+    with a refused direct draw leaves, and the draw, clear, dispatch and
+    indirect dispatch after it are made; the execute counts `DrawDropped`
+    and not `GraphicsNotServed`. Each check was removed once and its test
+    seen failing. No code for the graphics card changed. Not run in the
+    game.
+    To read from the next run: `Marked by list slot` without 61 in the
+    draws', mesh dispatches' and dispatches' lines (if 61 stays, the "not
+    served" lines of method 61 show the form); `DrawIndirect` in "draws
+    refused so far", which is how many such draws come before any mark; and
+    the reasons the freed work moves to. `ComputeIndirectStale` and
+    `MeshIndirectStale` may rise and fewer indirect dispatches and mesh
+    draws may be made, for the reason above; that alone is no regression.
+    Run 334 counted 1,127,176 `IndirectSeenPastUnknown` reads by its end,
+    from unknown work of every kind. In run 334 the four logged calls
+    followed a bind of a pipeline whose pixel entry was not made
+    (`attribute 8 is not linked`), so making these draws needs that solved
+    too, besides reading their 16 or 20 bytes in command order.
+82. Built, compute thread groups and dispatches in y and z. A compute
+    program got an entry only when its thread group was one dimension in x,
+    and a dispatch ran only when its groups were. Of the 982 compute
+    programs of the 3D scene that run 334 refused, 348 were refused for
+    their thread group (8x8x1, 8x4x1, 16x16x1, 4x4x4 and others) and 17 for
+    groups in y. The whole run counted 274,572 `ComputeUndescribed` and
+    13,880 `ComputeGroups` refusals. By their records, 643 more of the run's
+    2,682 compute programs pass these checks now.
+
+    **What the record says.** A compute record's dword at +0x78 is the
+    hardware's `COMPUTE_PGM_RSRC2`, laid out as the public LLVM AMDGPU usage
+    document gives it. Two of its fields repeat what the record holds
+    elsewhere, and agree in all 2,682 records of run 334: the user SGPR
+    count (bits 1 to 5) is the one at +0x14, and the group memory (bits 15
+    to 23) is the bytes at +0x4c in units of 512. Bits 7 to 9 ask for the
+    group's numbers in x, y and z, each in the SGPR after the one before,
+    after the user SGPRs; bits 11 and 12 say how many of its thread's
+    numbers a lane is given, x in v0, then y in v1, then z in v2. The
+    document gives both orders. `GroupForm` (`anaconda_wave::compute`) holds
+    this with the threads of a group, and the interpreter, the lowered
+    entry, its wide entry and the host take it where they took a count.
+
+    **Which lane is which thread.** A group's threads fill its waves' lanes
+    along x, then y, then z, as `SV_GroupIndex` counts them. The document
+    does not say so: it is assumed, and `Hatch::ComputeLaunchAssumed`, which
+    every made dispatch counts, now says it. Lanes past the threads of a
+    group of more than one dimension hold wrapped numbers; a group in x
+    alone keeps its lane numbers there, as before.
+
+    **The passes.** A pass still runs up to 128 groups from a first one, now
+    counted along x, then y, then z over the whole dispatch
+    (`groups_in_all`). The launch block ends with two new dwords, the
+    dispatch's groups in x and in y, from which the entry makes each group's
+    numbers. They come after the regions' headers, so nothing else in the
+    block moved and the draws' and mesh passes' blocks are as before. A
+    dispatch of 320 by 180 groups is 450 passes. The queue reads the tables
+    of a dispatch in y or z for making (`may_be_made`).
+
+    **Room for them, and a bound.** Run 334 logs up to 11,394 passes of the
+    dispatches this step allows in one frame, and it logs only the first
+    refused dispatches of each program. Draws and dispatches took their
+    launch blocks from one ring of 1 MiB, 1 KiB a pass, so 1,024 passes
+    would have left the rest of the execute, draws too, refused as
+    `Arguments`. Three rules keep what ran before running:
+    - The dispatches have a launch ring of their own, 8 MiB (proposed, not
+      measured), and the draws keep theirs. When the dispatches' is full,
+      later dispatches of that execute are refused `Arguments`, those that
+      ran before this step too, and no draw is. The ring of the stop counts
+      stays shared, as a dispatch takes one place in it for all its passes,
+      some 3.5 pieces of 512 bytes as a draw does. At 1 MiB it held about
+      590 draws and dispatches together, and run 334's scene frames refuse
+      some 780 an execute which the steps after 79 begin to make, so it is
+      8 MiB too (proposed): past it a draw is refused as a dispatch is.
+    - A dispatch's blocks are one piece of the ring, 592 bytes a pass or 656
+      on a wide entry (`compute_pass_launches`), so one refused for room in
+      it takes none and a smaller one after it may still fit. 30 dispatches
+      of 450 passes fit in an execute, 28 on a wide entry.
+    - One dispatch runs at most 1,024 passes, 131,072 groups
+      (`COMPUTE_GROUPS_MAX`, proposed), and a host list holds at most as
+      many: a dispatch that would pass it starts a new list
+      (`Recorder::split_before_passes`), one more submission and wait, in
+      the count of split lists and, with the waits before an indirect
+      count, in the GPU waits `inside an execute`, which no wait counted
+      before. Before, no execute could hold more. Without
+      the bound an indirect count of garbage could ask for any number of
+      passes, and a list that the GPU works on past the driver's time limit
+      can lose the device, which ends replay for the run. The largest dispatch
+      run 334 logged, 320 by 360 groups, takes 900.
+
+    **What ran before launches as before.** The entry of a program of one
+    dimension has the same statements but for the group's numbers, made from
+    the two new dwords; with the old lines put back its text is the old one
+    byte for byte. A program of one dimension that asks for its numbers in y
+    is now given them, and they are the 0 it read before. Every compute
+    entry's text changed, so each misses the DXC folder and the driver's
+    cache once.
+
+    **Refused by name:** a launch word not read, one whose user SGPR count
+    is not the record's, one that asks for scratch memory's offset or the
+    group's size in an SGPR, one of the undefined count of thread numbers
+    (all `ComputeUndescribed`; none of the 2,682 has one); a group of more
+    than one dimension whose record is marked as of waves of 32 lanes
+    (`ComputeUndescribed`, 225 programs, 108 of them among the scene's 348);
+    a group of more than 256 threads (`ComputeGroupShared`, 54 programs, as
+    before); a dispatch of more than 131,072 groups in all
+    (`ComputeGroups`). No switch and no new hatch.
+
+    **The mark of 32 lanes** is the low half of the dword at +0x14: 0x20 in
+    1,531 of the 2,682 records and 0 in the rest. Each of the 551 programs
+    seen to stop at a 32-bit EXEC operation has it and none without it does;
+    no document names it. Such a program read as waves of 64 lanes can be
+    wrong with no stop: a compare writes two SGPRs where it means one. So
+    the 225 stay refused, by this name, until a step runs waves of 32 lanes.
+    The 1,300 of one dimension that have the mark got an entry before this
+    step and still run as waves of 64 lanes, which nothing counts: that step
+    must settle them too.
+
+    **Limits.** By the scene notes' count only 10 of the 982 need nothing
+    else: the others go on to stop or be refused for images, waves of 32
+    lanes or, before step 80, a second root table. The cost of 450 passes on a graphics card is
+    not measured. An execute may now hold 14 times the passes it could, in
+    lists of at most as many as before, so a frame may take much longer, and
+    one list past the driver's limit is not ruled out.
+
+    Proof: unit tested: each lane's numbers over partial, whole and several
+    waves; the numbers given only as the record asks; each refusal above;
+    the entry's lines and the block's place for the counts; and five
+    dispatches of two to sixteen groups in up to three dimensions in the
+    interpreter, whose every thread stores its numbers at its own place.
+    Seen failing, one rule at a time: z before y, a group of one dimension
+    wrapped, every thread number or group number given, a later number past
+    the SGPRs not caught, the entry's x, y and z lines, both of its filters,
+    its counts read one dword early, the counts left out of the block or
+    shifted, each of the word's four refusals, its two fields not read, the
+    mark of 32 lanes not refused, refused in one dimension too or looked for
+    in y alone, the 32-bit count and the y and z refusal at replay and at
+    the queue, the most groups at replay, the group's numbers past the
+    SGPRs, a list taking any number of passes or one fewer, a pass's block
+    without its first group or not aligned, a refused piece of a ring taking
+    room, and the log line without the numbers. Run on a software adapter in
+    a container, not on a graphics card: the five dispatches in both
+    lowerings, and the corpus's programs of one dimension, in passes of
+    three groups, with each register, the memory and the stops as the
+    interpreter's. Written for WARP and not yet run there: the same five
+    dispatches, and one of 780 groups in x, y and z through the resolver.
+    The split of a list for its passes and the dispatches' own ring are
+    compiled for Windows only, with no test there of a full ring or a split.
+    Not run in the game. To read from the next run: how far the
+    `ComputeUndescribed` and `ComputeGroups` counts fall, the `first made
+    dispatch: groups [x, y, z] in n passes` lines, any `the launch ring has
+    no room` line, the count of split lists, and the group and thread
+    numbers the launch line of each compute program now names.

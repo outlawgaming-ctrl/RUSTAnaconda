@@ -10,7 +10,7 @@
 //! lowered compute entry runs the same schedule, so the two agree bit for
 //! bit even then. The step limit counts each wave's own instructions.
 
-use crate::compute::launch_wave;
+use crate::compute::{launch_wave, GroupForm};
 use crate::lds::Lds;
 use crate::{jump, Error, Resume, Wave64, LANES};
 
@@ -24,24 +24,26 @@ pub struct Group {
 }
 
 impl Group {
-    /// Group `group` of `threads` threads, as the host launches it: each
-    /// of its waves as [`launch_wave`] launches it from `head`, given the
-    /// group's number in `s[group_sgpr]`, and an LDS of `lds_dwords`
-    /// dwords, none written.
+    /// Group `group`, its numbers in x, y and z, of the form `form`, as
+    /// the host launches it: each of its waves as [`launch_wave`] launches
+    /// it from `head`, given the group's numbers from `s[group_sgpr]`, and
+    /// an LDS of `lds_dwords` dwords, none written.
     ///
-    /// Panics when `threads` is 0 or `group_sgpr` is not an SGPR.
+    /// Panics when a group has no threads or a group's number is given
+    /// past the SGPRs.
     pub fn launch(
         head: &Wave64,
         group_sgpr: usize,
-        group: u32,
-        threads: usize,
+        group: [u32; 3],
+        form: GroupForm,
         lds_dwords: usize,
     ) -> Group {
+        let threads = form.threads_in_all();
         assert!(threads > 0, "a group of no threads");
         let waves = threads.div_ceil(LANES);
         Group {
             waves: (0..waves)
-                .map(|wave| launch_wave(head, group_sgpr, group, threads, wave))
+                .map(|wave| launch_wave(head, group_sgpr, group, form, wave))
                 .collect(),
             lds: Lds::new(lds_dwords),
         }
@@ -150,7 +152,13 @@ mod tests {
     }
 
     fn launched(threads: usize) -> Group {
-        Group::launch(&Wave64::new(), GROUP_SGPR, 7, threads, LDS_DWORDS)
+        Group::launch(
+            &Wave64::new(),
+            GROUP_SGPR,
+            [7, 0, 0],
+            threads.into(),
+            LDS_DWORDS,
+        )
     }
 
     #[test]
@@ -267,7 +275,7 @@ mod tests {
             ),
             ENDPGM,
         ]);
-        let mut group = Group::launch(&head, GROUP_SGPR, 0, 128, LDS_DWORDS);
+        let mut group = Group::launch(&head, GROUP_SGPR, [0; 3], 128.into(), LDS_DWORDS);
         assert_eq!(group.run(&program, STEP_LIMIT), [Ok(6), Ok(6)]);
         for (w, wave) in group.waves.iter().enumerate() {
             assert_eq!(wave.memory.dwords, (0..DWORDS).collect::<Vec<_>>());

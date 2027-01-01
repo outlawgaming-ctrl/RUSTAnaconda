@@ -6,9 +6,9 @@
 //! slots 12, 13, 14, 20, 21, 22, 23, 25, 32, 33, 34, 35, 36, 39, 40, 44, 47, 48, 50, 52
 //! and 71, and slot 146, whose record shape at the call site run 88 read (run 86
 //! logged its records; its buffer group and layout 0x1f stay refused and
-//! counted until a later PR), and slot 61's one-command indirect dispatch,
-//! whose shape run 182 logged, and slot 26's barrier on every resource,
-//! whose call sites were read for §12.4 step 71. Each handler checks every
+//! counted until a later PR), and slot 61's one-command indirect dispatch
+//! or draw, whose shapes runs 182 and 334 logged, and slot 26's barrier on
+//! every resource, whose call sites were read for §12.4 step 71. Each handler checks every
 //! argument and records one [`Command`], or nothing where no replay would
 //! read one; payloads passed by pointer are copied through [`title_bytes`]
 //! at call time. A failed check,
@@ -1442,11 +1442,19 @@ handler!(
     /// makes as slot 129's. Each from the group counts replay reads in
     /// command order where the queue found them at the execute
     /// ([`indirect_argument`], [`mesh_argument`], docs/shader-draw-form.md
-    /// §12.4 step 6, compute replay plan C6 and C7).
+    /// §12.4 step 6, compute replay plan C6 and C7). The calls run 334
+    /// logged from frame 4224 pass an indexed draw's argument in the same
+    /// form: a draw, indexed or not, is recorded as one
+    /// `Command::DrawIndirect`, which replay refuses by name (§12.4 step
+    /// 81).
     execute_indirect,
     executed_indirect
 );
 
+/// `D3D12_INDIRECT_ARGUMENT_TYPE_DRAW`.
+const INDIRECT_DRAW: u32 = 0;
+/// `D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED`.
+const INDIRECT_DRAW_INDEXED: u32 = 1;
 /// `D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH`.
 const INDIRECT_DISPATCH: u32 = 2;
 /// The console's own dispatch argument type: its signature's stride is a
@@ -1462,6 +1470,12 @@ fn executed_indirect(on: bool, this: *const List, words: Words) -> u32 {
         let taken = commands == 1 && count == 0 && host_object(arguments, RESOURCE_KIND);
         taken.then_some(())?;
         match sole_argument(signature)? {
+            // Its one argument is the draw, so the call binds nothing.
+            kind @ (INDIRECT_DRAW | INDIRECT_DRAW_INDEXED) => Some(Command::DrawIndirect {
+                arguments,
+                offset,
+                indexed: kind == INDIRECT_DRAW_INDEXED,
+            }),
             INDIRECT_DISPATCH | INDIRECT_DISPATCH_CONSOLE => {
                 Some(Command::DispatchIndirect { arguments, offset })
             }
@@ -3018,7 +3032,6 @@ mod tests {
         };
         assert_eq!(commands(l), [indirect], "a mesh dispatch");
         let refused = [
-            (w(&[signature(Some(vec![0])), 1, arguments]), "a draw"),
             (
                 w(&[
                     signature(Some(vec![INDIRECT_DISPATCH_MESH, 5])),
@@ -3054,6 +3067,51 @@ mod tests {
             Some(EXECUTE_INDIRECT),
             "nothing while not recording"
         );
+    }
+
+    #[test]
+    fn an_indirect_draw_of_one_command_is_recorded_and_marks_nothing() {
+        let arguments = resource(vec![0; super::super::RESOURCE_DESC_BYTES]);
+        for (kind, indexed) in [(INDIRECT_DRAW, false), (INDIRECT_DRAW_INDEXED, true)] {
+            let one = signature(Some(vec![kind]));
+            let l = list();
+            // Run 334's form: the stack words past the count are leftovers.
+            let words = w(&[one, 1, arguments, 0x30, 0, 0, 1, 0x7fff]);
+            assert_eq!(executed_indirect(true, l, words), S_OK);
+            let recorded = Command::DrawIndirect {
+                arguments: arguments as u64,
+                offset: 0x30,
+                indexed,
+            };
+            assert_eq!(commands(l), [recorded]);
+            assert_eq!(marked(l), (0, None), "the work after it is not marked");
+            let two = signature(Some(vec![kind, kind]));
+            let marks = [
+                (w(&[one, 0, arguments]), "no command"),
+                (w(&[one, 2, arguments]), "two commands"),
+                (w(&[one, 1, arguments, 0, arguments]), "a count buffer"),
+                (w(&[one, 1, one]), "no resource"),
+                (w(&[one, 1, 0]), "a null resource"),
+                (w(&[two, 1, arguments]), "two arguments"),
+            ];
+            for (words, why) in marks {
+                let l = list();
+                assert_eq!(executed_indirect(true, l, words), E_NOTIMPL, "{why}");
+                assert_eq!(marked(l), (0, Some(EXECUTE_INDIRECT)), "{kind}: {why}");
+                assert!(commands(l).is_empty(), "{kind}: {why}");
+            }
+            let off = list();
+            assert_eq!(executed_indirect(false, off, words), E_NOTIMPL);
+            assert_eq!(marked(off).1, Some(EXECUTE_INDIRECT), "not recording");
+        }
+        // Each other argument type of the PC, alone: buffer views, root
+        // values, rays, and the incrementing constant, 11.
+        for kind in (3..INDIRECT_DISPATCH_MESH).chain([11]) {
+            let l = list();
+            let words = w(&[signature(Some(vec![kind])), 1, arguments]);
+            assert_eq!(executed_indirect(true, l, words), E_NOTIMPL, "{kind}");
+            assert_eq!(marked(l).1, Some(EXECUTE_INDIRECT), "{kind}");
+        }
     }
 
     #[test]

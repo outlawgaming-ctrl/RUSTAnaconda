@@ -11,6 +11,9 @@ use anaconda_pipeline::launch::{
 };
 use anaconda_rdna::decode;
 
+/// A record long enough for its decoded fields and its tables' counts.
+const FILLED_RECORD_BYTES: usize = 0x60;
+
 /// `s_nop 0`.
 const NOP: u32 = 0xbf80_0000;
 /// `s_endpgm`.
@@ -1444,10 +1447,10 @@ fn a_group_shared_program_of_one_or_more_waves_gets_its_group_entry() {
         assert!(made.lds_assumed);
         assert!(made.hlsl.contains("groupshared uint lds[LDS_DWORDS];"));
         // Its wide entry, made from what the entry keeps (§12.4 step 46).
-        assert_eq!(made.threads, threads as usize);
+        assert_eq!(made.group, (threads as usize).into());
         let wide = crate::lower_compute_wide(&program, COMPUTE_STEP_LIMIT);
         assert_eq!(
-            compute_entry_wide(&made.program, made.threads, made.step_limit),
+            compute_entry_wide(&made.program, made.group, made.step_limit),
             Ok(wide.compute_waves(threads as usize).unwrap())
         );
     }
@@ -1456,7 +1459,7 @@ fn a_group_shared_program_of_one_or_more_waves_gets_its_group_entry() {
     let wide = crate::lower_compute_wide(&program, COMPUTE_STEP_LIMIT);
     let refused = wide.compute_waves(257).unwrap_err();
     assert_eq!(
-        compute_entry_wide(&program, 257, COMPUTE_STEP_LIMIT),
+        compute_entry_wide(&program, 257.into(), COMPUTE_STEP_LIMIT),
         Err(format!("not made: {refused}"))
     );
     // A barrier alone shares the group but assumes no LDS size.
@@ -1485,10 +1488,11 @@ fn compute_container_with_rows(
     rows: &[[u32; TABLE_ROW_DWORDS]],
 ) -> Vec<u8> {
     let code = code(program);
-    let (mut record, _) = filled_record(FILLED_RECORD_BYTES, &code);
-    let tail_at = after_code(FILLED_RECORD_BYTES, &code);
+    let (mut record, _) = filled_record(COMPUTE_RECORD_BYTES, &code);
+    let tail_at = after_code(COMPUTE_RECORD_BYTES, &code);
     let row_bytes = (TABLE_ROW_DWORDS * DWORD) as u64;
     put(&mut record, USER_SGPRS_AT, user_sgprs << HIGH_HALF_SHIFT);
+    put(&mut record, LAUNCH_WORD_AT, launch_word(user_sgprs, 1, 1));
     put(&mut record, USER_SGPR_TABLE.count_at, rows.len() as u32);
     let second_at = tail_at + rows.len() as u64 * row_bytes;
     put_qword(&mut record, SECOND_TABLE.offset_at, second_at);
@@ -1554,7 +1558,8 @@ fn a_launch_line_of_a_long_table_is_short_and_holds_no_raw_row() {
         line,
         "threads a group [64, 1, 1], user SGPRs 7, rows 302 (kind 0 x1, kind 3 x20, kind 4 \
          x280, kind 5 x1), launch s4 from root table 0, s5 from root constants 1, s6 from the \
-         view heap, group s7, PSV0 info past the threads [00000000]"
+         view heap, group s7, group numbers \"x\", thread numbers \"x\", PSV0 info past the \
+         threads [00000000]"
     );
     assert!(line.len() < 300, "{} bytes", line.len());
     // More than eight runs: the rest are counted.
@@ -1967,7 +1972,8 @@ fn a_compute_program_is_refused_by_the_first_reason_in_order() {
     ));
     // No PSV0 part, or one with no threads.
     let code = code(&[ENDPGM]);
-    let (record, tail) = filled_record(FILLED_RECORD_BYTES, &code);
+    let (mut record, tail) = filled_record(COMPUTE_RECORD_BYTES, &code);
+    put(&mut record, LAUNCH_WORD_AT, launch_word(10, 1, 1));
     let shader = fssm_with(&[COMPUTE_TEST_SLOT], &record, &code, &tail);
     let block = xbch(&shader, shader.len() as u64);
     let part = dxil(&[(XDAT_PACKED_SHADER, &block)]);
@@ -1977,23 +1983,66 @@ fn a_compute_program_is_refused_by_the_first_reason_in_order() {
         entry(&[], &psv0(24, [64, 1, 1])),
         undescribed("a PSV0 runtime info of 24 bytes, too short for the threads a group")
     );
-    // More waves a group than an entry runs together, before its shape.
+    // More waves a group than an entry runs together, before its launch.
     // The last overflows a u64 product of the three counts.
-    for threads in [[257, 1, 1], [512, 1, 1], [32, 16, 1], [1 << 31, 1 << 31, 4]] {
+    for threads in [
+        [257, 1, 1],
+        [512, 1, 1],
+        [32, 16, 1],
+        [8, 8, 8],
+        [1 << 31, 1 << 31, 4],
+    ] {
         assert_eq!(
             entry(&[], &psv0(PSV0_INFO_SIZE, threads)),
             shared(&format!("{threads:?} threads a group, more than 4 waves"))
         );
     }
-    // Four waves or less, of another shape.
-    for threads in [[8, 8, 1], [1, 64, 1], [1, 1, 2], [32, 1, 2], [64, 4, 1]] {
+    // A launch word that is not followed: of another user SGPR count than
+    // the record's, one that asks for scratch memory's offset or the
+    // group's size, one of the undefined thread numbers, and none.
+    let launched = |word: u32| {
+        entry_as_refused(&compute_container_launched(&[ENDPGM], &one_wave, word)).unwrap_err()
+    };
+    assert_eq!(
+        launched(launch_word(9, 1, 1)),
+        undescribed("launch word 0x92 of 9 user SGPRs, where the record has 10")
+    );
+    for (bit, word) in [(1, "0x95"), (1 << 10, "0x494")] {
         assert_eq!(
-            entry(&[], &psv0(PSV0_INFO_SIZE, threads)),
+            launched(launch_word(10, 1, 1) | bit),
             undescribed(&format!(
-                "{threads:?} threads a group, not one dimension in x"
+                "launch word {word} asks for scratch or the group's size in an SGPR"
             ))
         );
     }
+    assert_eq!(
+        launched(launch_word(10, 1, 4)),
+        undescribed("launch word 0x1894 of no known thread numbers")
+    );
+    let (short, tail_of_short) = filled_record(FILLED_RECORD_BYTES, &code);
+    let shader = fssm_with(&[COMPUTE_TEST_SLOT], &short, &code, &tail_of_short);
+    let refused = entry_as_refused(&container_with_psv0(&shader, &one_wave));
+    assert!(
+        matches!(&refused, Err(ComputeNotMade::Undescribed(why)) if why.starts_with("launch word not read: ")),
+        "{refused:?}"
+    );
+    // A group of more than one dimension marked as of waves of 32 lanes;
+    // one in x alone is still made.
+    let mut marked = record.clone();
+    put(&mut marked, USER_SGPRS_AT, 10 << HIGH_HALF_SHIFT | 0x20);
+    let shader = fssm_with(&[COMPUTE_TEST_SLOT], &marked, &code, &tail);
+    let of = |threads| {
+        entry_as_refused(&container_with_psv0(
+            &shader,
+            &psv0(PSV0_INFO_SIZE, threads),
+        ))
+        .map(|_| ())
+    };
+    for threads in [[8, 8, 1], [8, 1, 8]] {
+        let why = format!("{threads:?} threads a group marked 0x20, waves of 32 lanes");
+        assert_eq!(of(threads), Err(undescribed(&why)));
+    }
+    assert_eq!(of([64, 1, 1]), Ok(()));
     // Launch rows not read: a row kind no table has.
     let mut bad_row = tail.clone();
     bad_row[..DWORD].copy_from_slice(&0x7fu32.to_le_bytes());
@@ -2004,18 +2053,39 @@ fn a_compute_program_is_refused_by_the_first_reason_in_order() {
             "launch SGPRs: row kind 0x7f, which is not known"
         ))
     );
-    // The group's number past the SGPRs: no row, and every SGPR a user one.
-    let mut record = record;
-    let past = anaconda_wave::SGPRS as u32;
-    put(&mut record, USER_SGPRS_AT, past << HIGH_HALF_SHIFT);
-    put(&mut record, USER_SGPR_TABLE.count_at, 0);
-    let shader = fssm_with(&[COMPUTE_TEST_SLOT], &record, &code, &tail);
-    assert_eq!(
-        entry_as_refused(&container_with_psv0(&shader, &one_wave)),
-        Err(undescribed(&format!(
-            "the group's number in s{past}, past the SGPRs"
-        )))
-    );
+}
+
+#[test]
+fn a_group_of_any_dimensions_gets_the_launch_its_record_asks_for() {
+    let lowered = crate::lower_compute(&[ENDPGM], COMPUTE_STEP_LIMIT);
+    // The threads of a group, the group's numbers by their bits and how
+    // many of a thread's, as the title's records pair them, and the one
+    // that asks for z without y.
+    for (threads, groups, numbers, waves) in [
+        ([64, 1, 1], 0b001, 1, 1),
+        ([64, 1, 1], 0b011, 2, 1),
+        ([8, 8, 1], 0b011, 2, 1),
+        ([8, 8, 1], 0b001, 1, 1),
+        ([4, 4, 4], 0b111, 3, 1),
+        ([1, 1, 64], 0b101, 3, 1),
+        ([16, 16, 1], 0b011, 2, 4),
+        ([8, 8, 2], 0b111, 3, 2),
+    ] {
+        let container = compute_container_launched(
+            &[ENDPGM],
+            &psv0(PSV0_INFO_SIZE, threads),
+            launch_word(10, groups, numbers),
+        );
+        let made = compute_entry(&container, StepLimits::BUILT_IN).unwrap();
+        let group = GroupForm {
+            threads: threads.map(|n| n as usize),
+            thread_numbers: numbers as usize,
+            group_numbers: [0, 1, 2].map(|axis| groups >> axis & 1 != 0),
+        };
+        assert_eq!(made.group, group);
+        assert_eq!(made.waves_a_group, waves, "{threads:?}");
+        assert_eq!(made.hlsl, lowered.compute_waves(group).unwrap());
+    }
 }
 
 #[test]
@@ -2027,12 +2097,29 @@ fn a_compute_launch_line_says_the_threads_rows_and_launch_made_or_not() {
     assert_eq!(
         line,
         "threads a group [64, 1, 1], user SGPRs 10, rows 1 (kind 1 x1), launch s[8:9] from \
-         root view 0, group s10, PSV0 info past the threads [00000000]"
+         root view 0, group s10, group numbers \"x\", thread numbers \"x\", PSV0 info past the \
+         threads [00000000]"
     );
     // A runtime info that ends at the threads has nothing past them.
     let second = psv0(PSV0_INFO_WITH_THREADS as u32, [64, 1, 1]);
     let line = compute_launch_line(&compute_container(&program, &second));
-    assert!(line.ends_with(", group s10"), "{line}");
+    assert!(
+        line.ends_with(", group s10, group numbers \"x\", thread numbers \"x\""),
+        "{line}"
+    );
+    let word = |word| compute_launch_line(&compute_container_launched(&program, &second, word));
+    let line = word(launch_word(10, 0b101, 3));
+    assert!(
+        line.ends_with(", group numbers \"xz\", thread numbers \"xyz\""),
+        "{line}"
+    );
+    let line = word(launch_word(9, 1, 1));
+    assert!(
+        line.ends_with(
+            ", launch not followed: launch word 0x92 of 9 user SGPRs, where the record has 10"
+        ),
+        "{line}"
+    );
     assert_eq!(
         compute_rows_line(&container),
         "user SGPR table [[00000001, 00000000, 00000002, 00000000, 00000008]]"
@@ -2095,7 +2182,7 @@ fn branch_to_self_entries(limits: StepLimits) -> [(&'static str, String, u32); 5
     let mesh = mesh_entry(&primitive, limits).0.unwrap().mesh.unwrap();
     let one_wave = psv0(PSV0_INFO_SIZE, [64, 1, 1]);
     let compute = compute_entry(&compute_container(&looping, &one_wave), limits).unwrap();
-    let wide = compute_entry_wide(&compute.program, compute.threads, compute.step_limit).unwrap();
+    let wide = compute_entry_wide(&compute.program, compute.group, compute.step_limit).unwrap();
     [
         ("vertex", vertex.unwrap().hlsl, limits.vertex),
         ("pixel", pixel.unwrap().hlsl, limits.pixel),

@@ -370,11 +370,12 @@ fn a_compute_entry_without_lds_or_barrier_is_what_it_was() {
 }
 
 /// [`a_compute_entry_without_lds_or_barrier_is_what_it_was`]'s digest,
-/// moved only by the prelude's 24-bit multiply (step 37); step 61's
-/// launch test is the draw entries' alone. A default entry is given three
-/// regions, as before step 46; only a wide one ([`lower_compute_wide`]) is
-/// given more.
-const PINNED_ENTRIES: u64 = 2_055_670_204_638_256_535;
+/// moved only by the prelude's 24-bit multiply (step 37) and by the
+/// group's number taken from its place in the dispatch (step 82), which
+/// changes those lines of the launch alone; step 61's launch test is the
+/// draw entries' alone. A default entry is given three regions, as before
+/// step 46; only a wide one ([`lower_compute_wide`]) is given more.
+const PINNED_ENTRIES: u64 = 14_458_845_962_255_345_011;
 
 #[test]
 fn a_group_entry_launches_each_wave_and_runs_them_from_barrier_to_barrier() {
@@ -385,7 +386,7 @@ fn a_group_entry_launches_each_wave_and_runs_them_from_barrier_to_barrier() {
         "static const uint LAUNCH_EXEC_LOW = 7u;",
         "static const uint LAUNCH_EXEC_HIGH = 0u;",
         "st(EXEC, last ? LAUNCH_EXEC_LOW : WHOLE_EXEC);",
-        "st(group_sgpr, launch[LAUNCH_FIRST_GROUP] + group_x);",
+        "uint group = launch[LAUNCH_FIRST_GROUP] + group_x;",
         "+ lane, w * LANES + lane);",
         "if (ld(STATUS) == AT_BARRIER)",
         "count_stop();",
@@ -421,8 +422,10 @@ fn the_compute_entry_launches_each_group_as_compute_launch_does() {
         constant("STOP_FIRST_REASON", FIRST_REASON_SLOT),
         format!("RWStructuredBuffer<uint> stops : register(u{COMPUTE_STOPS});"),
         format!("RWByteAddressBuffer memory : register(u{WRITABLE_MEMORY_REGISTER});"),
-        "if (group_sgpr < SGPRS)".to_string(),
-        "st(group_sgpr, launch[LAUNCH_FIRST_GROUP] + wave.x);".to_string(),
+        constant("LAUNCH_GROUPS", launch_region(COMPUTE_REGIONS_FIRST)),
+        "uint group = launch[LAUNCH_FIRST_GROUP] + wave.x;".to_string(),
+        "if (group_sgpr + 1u <= SGPRS)".to_string(),
+        "st(group_sgpr + 0u, group % groups_x);".to_string(),
         format!(
             "st({}u + lane, lane);",
             lowered.layout.first(Slot::Vgpr(THREAD_VGPR)).unwrap()
@@ -436,6 +439,53 @@ fn the_compute_entry_launches_each_group_as_compute_launch_does() {
         .compute_waves(GROUP_THREADS)
         .unwrap();
     assert!(!unnamed.contains("+ lane, lane);"));
+}
+
+#[test]
+fn the_compute_entry_gives_the_numbers_the_form_asks_for() {
+    // v_mov_b32 v1, v2: the program names v1 and v2, not v0.
+    let program = [0x7e02_0302, ENDPGM];
+    let form = |threads, thread_numbers, group_numbers| GroupForm {
+        threads,
+        thread_numbers,
+        group_numbers,
+    };
+    let lowered = lower_compute(&program, STEP_LIMIT);
+    let vgpr = |n| lowered.layout.first(Slot::Vgpr(n)).unwrap();
+    let launch = |form: GroupForm| {
+        let hlsl = lowered.compute_waves(form).unwrap();
+        let lines = hlsl.lines().map(str::trim);
+        let launched = lines.skip_while(|line| !line.starts_with("uint group = "));
+        let launched = launched.take_while(|line| *line != "run();");
+        let launched = launched.filter(|line| line.starts_with("st("));
+        launched.map(str::to_string).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        launch(form([4, 4, 4], 3, [true; 3])),
+        [
+            "st(group_sgpr + 0u, group % groups_x);".to_string(),
+            "st(group_sgpr + 1u, group / groups_x % groups_y);".into(),
+            "st(group_sgpr + 2u, group / groups_x / groups_y);".into(),
+            format!("st({}u + lane, (lane) / 4u % 4u);", vgpr(1)),
+            format!("st({}u + lane, (lane) / 16u % 4u);", vgpr(2)),
+        ]
+    );
+    // A number not asked for takes no SGPR and is not stored, nor is one
+    // in a dimension of one thread.
+    assert_eq!(
+        launch(form([8, 8, 1], 3, [true, false, true])),
+        [
+            "st(group_sgpr + 0u, group % groups_x);".to_string(),
+            "st(group_sgpr + 1u, group / groups_x / groups_y);".into(),
+            format!("st({}u + lane, (lane) / 8u % 8u);", vgpr(1)),
+        ]
+    );
+    assert_eq!(launch(form([8, 8, 1], 1, [false; 3])), [""; 0]);
+    // A wide entry's groups follow its eighth region.
+    let wide = lower_compute_wide(&program, STEP_LIMIT);
+    let at = launch_region(COMPUTE_REGIONS);
+    let constant = format!("static const uint LAUNCH_GROUPS = {at}u;");
+    assert!(wide.compute_waves(1).unwrap().contains(&constant));
 }
 
 #[test]

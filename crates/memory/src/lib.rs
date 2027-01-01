@@ -10,6 +10,7 @@
 
 use anaconda_pipeline::launch::{Launch, LaunchRefusal, StageMap};
 use anaconda_pipeline::Carried;
+use anaconda_wave::compute::GroupForm;
 use anaconda_wave::image::ImageSite;
 use list::indirect::WrittenCounts;
 use list::resolve::FetchFacts;
@@ -347,14 +348,14 @@ impl fmt::Debug for Released {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HostCounters {
     /// Host lists closed and submitted early so a dispatch could write a
-    /// region the list's draws read; `None` when the host could not read
+    /// region the list's draws read or its passes had room; `None` when the host could not read
     /// it without waiting.
     pub list_splits: Option<u64>,
     /// The indirect argument buffers replay follows and the refusals that
     /// staled them ([`WrittenCounts`]); `None` when the host could not
     /// read them without waiting.
     pub written: Option<WrittenCounts>,
-    /// The waits for the GPU to run each execute's host list; `None` when
+    /// The waits for the GPU to run each execute's host lists; `None` when
     /// the host could not read them without waiting.
     pub gpu_waits: Option<GpuWaits>,
     /// The title's frees of GPU-visible memory and what they waited for
@@ -602,6 +603,9 @@ pub enum WaitCaller {
     FinishWork,
     /// The execute itself, when no finish came first.
     Execute,
+    /// A wait inside an execute for its own earlier lists: before a fresh
+    /// indirect argument is read, or when it splits its list.
+    Inside,
     /// A commit of new pages into a region already open.
     Commit,
     /// A free of title memory ([`GpuMemory::release`]).
@@ -614,9 +618,10 @@ pub enum WaitCaller {
 
 impl WaitCaller {
     /// Every caller, in the order the measure line says them.
-    pub const ALL: [WaitCaller; 6] = [
+    pub const ALL: [WaitCaller; 7] = [
         WaitCaller::FinishWork,
         WaitCaller::Execute,
+        WaitCaller::Inside,
         WaitCaller::Commit,
         WaitCaller::Release,
         WaitCaller::ReadBack,
@@ -628,6 +633,7 @@ impl WaitCaller {
         match self {
             WaitCaller::FinishWork => "finish work",
             WaitCaller::Execute => "execute",
+            WaitCaller::Inside => "inside an execute",
             WaitCaller::Commit => "commit",
             WaitCaller::Release => "release",
             WaitCaller::ReadBack => "read-back",
@@ -907,8 +913,8 @@ pub struct ComputeProgram {
     /// thread `x` of a pass running group `first + x`, its waves one after
     /// another.
     pub hlsl: String,
-    /// Which root arguments fill the launch SGPRs; the group's number goes
-    /// in `s[launch.user_sgprs]`.
+    /// Which root arguments fill the launch SGPRs; the group's numbers go
+    /// in the SGPRs from `s[launch.user_sgprs]`.
     pub launch: StageMap,
     /// The descriptor table slots its launch rows name, root parameter and
     /// slot, once each: where a dispatch's buffers are read from
@@ -938,12 +944,13 @@ pub struct ComputeProgram {
     pub shape_image: Vec<u32>,
     /// The rows at the start of `shape_image`; 0 when it is empty.
     pub shape_rows: usize,
-    /// The threads of a group, all in x: what `hlsl` was made for, and
-    /// what the host makes the program's wide entry for when a dispatch
-    /// wants more regions than `hlsl` has
+    /// The form of a group, its threads and the numbers it is launched
+    /// with: what `hlsl` was made for, and what the host makes the
+    /// program's wide entry for when a dispatch wants more regions than
+    /// `hlsl` has
     /// (`anaconda_shader::container::compute_entry_wide`,
     /// docs/shader-draw-form.md §12.4 step 46).
-    pub threads: usize,
+    pub group: GroupForm,
     /// The step limit `hlsl` was lowered with, which the program's wide
     /// entry is lowered with too (docs/shader-draw-form.md §12.4 step 61).
     pub step_limit: u32,
@@ -1182,6 +1189,7 @@ mod tests {
                     stage(1, 110),
                     StageTime::default(),
                     StageTime::default(),
+                    StageTime::default(),
                     stage(1, 20),
                     StageTime::default(),
                     StageTime::default(),
@@ -1255,7 +1263,8 @@ mod tests {
         assert_eq!(
             counters.to_string(),
             "list splits 4, GPU waits 2 totalling 130 ms, longest 110 ms (finish work 1 \
-             totalling 110 ms, longest 110 ms, execute 0 totalling 0 ms, longest 0 ms, commit 0 \
+             totalling 110 ms, longest 110 ms, execute 0 totalling 0 ms, longest 0 ms, inside an \
+             execute 0 totalling 0 ms, longest 0 ms, commit 0 \
              totalling 0 ms, longest 0 ms, release 1 totalling 20 ms, longest 20 ms, read-back 0 \
              totalling 0 ms, longest 0 ms, drop 0 totalling 0 ms, longest 0 ms), releases \
              untracked 5 closed 3 open 1, release write waits 2 totalling 30 ms, longest 30 ms, \
@@ -1360,6 +1369,7 @@ mod tests {
         assert_eq!(waits.of(WaitCaller::Execute), stage(1, 5));
         for caller in [
             WaitCaller::FinishWork,
+            WaitCaller::Inside,
             WaitCaller::Commit,
             WaitCaller::ReadBack,
             WaitCaller::Drop,

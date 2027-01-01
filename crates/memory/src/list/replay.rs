@@ -35,7 +35,7 @@
 //! fresh ([`Unresolved::ComputeIndirectGpuWritten`], or
 //! [`Unresolved::ComputeIndirectStale`] after a refused writer) or past
 //! [`super::DISPATCH_GROUPS_MAX`] ([`Unresolved::ComputeIndirectRange`]),
-//! and with groups in y or z
+//! and with more groups in all than the host runs for one
 //! ([`Unresolved::ComputeGroups`]); the host refuses it for its launch
 //! SGPRs ([`super::resolve::dispatch_sgprs`]), and a host that makes no
 //! compute work as [`Unresolved::Compute`]. Each refused
@@ -100,7 +100,9 @@
 //! bound in [`Draw::tables`]. An indexed draw
 //! (slot 13) decodes as a draw does, then needs an index buffer bound
 //! (slot 47, [`Unresolved::IndexBuffer`]) that holds its indices
-//! ([`Unresolved::IndexRange`]).
+//! ([`Unresolved::IndexRange`]). An indirect draw (slot 61) is refused by
+//! name whatever is bound ([`Unresolved::DrawIndirect`]), and leaves the
+//! work after it alone, as any refused draw does.
 //!
 //! A value write (slot 71) is the queue's to make at the execute, not
 //! replay's: replay skips it.
@@ -135,6 +137,7 @@ use super::barrier::{
 use super::indirect::{
     Argument, Freshness, StaledBy, Staler, ViewWrite, Writer, Writes, Written, WrittenCounts,
 };
+use super::resolve::COMPUTE_GROUPS_MAX;
 use super::table::TableRead;
 use super::target::{bound_targets, Target, TargetKind};
 use super::{
@@ -166,6 +169,11 @@ pub enum Unresolved {
     /// A list call before it was not recorded (the draw dump names its
     /// slot): an unserved slot, or a served slot whose check failed.
     Marked,
+    /// An indirect draw (slot 61 with a draw argument): replay reads no
+    /// draw's numbers from an argument buffer, so it refuses each one
+    /// before it looks at the state bound (docs/shader-draw-form.md §12.4
+    /// step 81).
+    DrawIndirect,
     /// [`draw_refusal`] gave a reason (the draw dump names which).
     State,
     /// No viewports, scissor rectangles or blend factor were set in this
@@ -267,10 +275,9 @@ pub enum Unresolved {
     /// [`super::DISPATCH_GROUPS_MAX`] in x, y or z: D3D12 takes no such
     /// dispatch, so the bytes are most likely not a count.
     ComputeIndirectRange,
-    /// A direct dispatch of groups in y or z: the host launch gives a wave
-    /// one group number (`anaconda_wave::compute::launch`), and where a
-    /// console wave finds its y and z is not seen yet (compute replay plan
-    /// C4).
+    /// A dispatch of more groups in all, x times y times z, than the host
+    /// runs for one ([`groups_in_all`], docs/shader-draw-form.md §12.4 step
+    /// 82).
     ComputeGroups,
     /// A dispatch whose program's launch rows name a table slot that holds
     /// no view the host made when the queue read it at the execute: a view
@@ -391,6 +398,7 @@ impl Unresolved {
     /// Every reason, in order.
     pub const ALL: [Unresolved; Unresolved::COUNT] = [
         Unresolved::Marked,
+        Unresolved::DrawIndirect,
         Unresolved::State,
         Unresolved::Unset,
         Unresolved::Payload,
@@ -1905,6 +1913,7 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
             match command {
                 Command::Draw { .. }
                 | Command::DrawIndexed { .. }
+                | Command::DrawIndirect { .. }
                 | Command::DispatchMesh { .. }
                 | Command::DispatchMeshIndirect { .. }
                     if marked =>
@@ -1916,6 +1925,11 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                         count_marked(&MARKED_MESH[usize::from(indirect)], mark.unwrap_or(0));
                         executed.mesh_refused(indirect).add(Unresolved::Marked)
                     }
+                }
+                // It stales nothing, as a refused direct draw does not:
+                // replay follows the buffer writes of dispatches only.
+                Command::DrawIndirect { .. } => {
+                    executed.draws_refused.add(Unresolved::DrawIndirect)
                 }
                 // A mesh dispatch draws: it is counted with the draws.
                 Command::DispatchMesh { x, y, z } => {
@@ -2212,11 +2226,18 @@ fn compute_program(bound: &Bound) -> Result<usize, Unresolved> {
     }
 }
 
+/// The groups of a dispatch of `groups` in x, y and z in all, or none past
+/// [`COMPUTE_GROUPS_MAX`].
+pub fn groups_in_all([x, y, z]: [u32; 3]) -> Option<u32> {
+    let groups = x.checked_mul(y)?.checked_mul(z)?;
+    (groups <= COMPUTE_GROUPS_MAX).then_some(groups)
+}
+
 /// The dispatch of `groups` of compute `program` with the state `bound`
 /// holds in `recording` (compute replay plan C3), or the first reason it
-/// cannot be decoded: groups in y or z ([`Unresolved::ComputeGroups`]),
+/// cannot be decoded: too many groups in all ([`Unresolved::ComputeGroups`]),
 /// then a root constants span the recording does not hold whole
-/// ([`Unresolved::Payload`]). The x groups are handed on as given: slot 14
+/// ([`Unresolved::Payload`]). The groups are handed on as given: slot 14
 /// recorded only counts D3D12 takes, and an indirect count past them is
 /// refused when read.
 fn decode_dispatch<'a>(
@@ -2225,9 +2246,7 @@ fn decode_dispatch<'a>(
     program: usize,
     groups: [u32; 3],
 ) -> Result<ComputeDispatch<'a>, Unresolved> {
-    if groups[1] != 1 || groups[2] != 1 {
-        return Err(Unresolved::ComputeGroups);
-    }
+    groups_in_all(groups).ok_or(Unresolved::ComputeGroups)?;
     let constants = root_constants(recording, &bound.compute_constants)?;
     Ok(ComputeDispatch {
         program,
@@ -4761,11 +4780,16 @@ mod tests {
                 Command::ComputeRootConstants { index: 1, values },
             ]
         };
-        // Groups in y or z, before the constants.
-        for (y, z) in [(2, 1), (1, 2), (0, 1), (1, 0)] {
-            let dispatch = Command::Dispatch { x: 1, y, z };
-            let why = refused(&outside, dispatch, none());
-            assert_eq!(why, (Unresolved::ComputeGroups, 0), "y {y}, z {z}");
+        // More groups in all than are made, and than 32 bits count, before
+        // the constants.
+        let max = DISPATCH_GROUPS_MAX;
+        for [x, y, z] in [[COMPUTE_GROUPS_MAX / 4 + 1, 2, 2], [1 << 15, 1 << 15, 4]] {
+            let why = refused(&outside, Command::Dispatch { x, y, z }, none());
+            assert_eq!(why, (Unresolved::ComputeGroups, 0), "{x} {y} {z}");
+        }
+        for [x, y, z] in [[COMPUTE_GROUPS_MAX / 4, 2, 2], [max, 1, 1]] {
+            let why = refused(&outside, Command::Dispatch { x, y, z }, none());
+            assert_eq!(why, (Unresolved::Payload, 0), "{x} {y} {z}");
         }
         assert_eq!(refused(&outside, direct, none()), (Unresolved::Payload, 0));
         // Then the host's: each launch SGPR run in SGPR order, filled from
@@ -4982,6 +5006,110 @@ mod tests {
         assert_eq!(executed.draws_refused.of(Unresolved::Marked), 1);
         assert_eq!(executed.mesh_direct_refused.of(Unresolved::Marked), 1);
         assert_eq!(executed.mesh_indirect_refused.total(), 0);
+    }
+
+    /// An indirect draw on an argument buffer at offset 0x30.
+    fn draw_indirect(indexed: bool) -> Command {
+        Command::DrawIndirect {
+            arguments: 0x1000,
+            offset: 0x30,
+            indexed,
+        }
+    }
+
+    #[test]
+    fn an_indirect_draw_is_refused_by_name_whatever_is_bound() {
+        let why = Unresolved::DrawIndirect;
+        for command in [false, true].map(draw_indirect) {
+            // Nothing bound, a draw's whole state, a mesh pipeline.
+            for mut r in [Recording::new(), bound(), mesh_bound()] {
+                r.push(command);
+                assert_eq!(refusal(&r), why, "{command:?}");
+                assert_eq!(r.work(), 1, "a reset before an execute drops it");
+                let refused = refuse_all(&[&r]);
+                assert_eq!(refused.draws_refused.of(why), 1);
+                assert_eq!(refused.draws_refused.total(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn an_indirect_draw_after_a_mark_is_counted_by_the_marks_slot() {
+        /// A slot no other test marks at.
+        const SLOT: usize = 202;
+        let mut r = bound();
+        r.mark(SLOT);
+        r.push(draw_indirect(true));
+        let counted = || MARKED_REFUSED[SLOT].load(Ordering::Relaxed);
+        let before = counted();
+        assert_eq!(refusal(&r), Unresolved::Marked);
+        assert_eq!(counted(), before + 1);
+    }
+
+    /// What a replay left: its counts but for the draws' refusals, the
+    /// host's calls, the buffers it was shown left stale and the writers
+    /// shown as staling every open one, and what is out of step or stale.
+    type Left = (
+        Executed,
+        Vec<&'static str>,
+        Vec<(u64, Option<usize>, StaledBy)>,
+        Vec<(Option<usize>, Unresolved)>,
+        Stale,
+    );
+
+    /// The draws' refusals and what was left of a list that puts its depth
+    /// target out of step, opens an argument's buffer, holds what `between`
+    /// pushes, and then draws, clears, dispatches and reads the argument.
+    fn left_after(between: impl FnOnce(&mut Recording)) -> (Tally, Left) {
+        let mut r = bound();
+        let refused = r.copy(&record(DEPTH_RESOURCE, [4, 0x1f])).unwrap();
+        r.push(Command::Barrier(refused));
+        push_buffer_barrier(&mut r, &[access(COMPUTE_BUFFER, 0, 0x10)]);
+        between(&mut r);
+        r.push(DRAW);
+        let whole = clear(&mut r, &[]);
+        r.push(whole);
+        r.push(compute(2));
+        r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+        push_compute_indirect(&mut r, Writer::Barrier);
+        let mut host = making([3, 1, 1]);
+        // The old rule, under which an unknown writer refuses the read.
+        let mut stale = Stale::with_unknown_stales(OLD_RULE);
+        let mut executed = super::replay(&[&r], &mut host, &mut stale);
+        let refused = std::mem::take(&mut executed.draws_refused);
+        let left = (executed, host.calls, host.staled, host.every_open, stale);
+        (refused, left)
+    }
+
+    #[test]
+    fn a_refused_indirect_draw_leaves_what_a_refused_direct_draw_leaves() {
+        // A start instance is refused for its state.
+        let direct = Command::Draw {
+            vertices: 3,
+            instances: 1,
+            start_vertex: 0,
+            start_instance: 1,
+        };
+        let (refused, direct) = left_after(|r| r.push(direct));
+        assert_eq!((refused.total(), refused.of(Unresolved::State)), (1, 1));
+        let executed = &direct.0;
+        assert_eq!((executed.draws_made, executed.clears_made), (1, 1));
+        assert_eq!(executed.dispatches_made, 2, "the count is read fresh");
+        assert!(!direct.4.in_step(), "the depth target, as before the draw");
+        for command in [false, true].map(draw_indirect) {
+            let (refused, indirect) = left_after(|r| r.push(command));
+            let named = refused.of(Unresolved::DrawIndirect);
+            assert_eq!((refused.total(), named), (1, 1), "{command:?}");
+            assert_eq!(indirect, direct, "{command:?}");
+        }
+        // The mark it left before: nothing after it is made, and every
+        // open buffer is stale.
+        let (refused, marked) = left_after(|r| r.mark(UNSERVED));
+        assert_eq!(refused.of(Unresolved::Marked), 1);
+        let executed = &marked.0;
+        assert_eq!((executed.draws_made, executed.clears_made), (0, 0));
+        assert_eq!(executed.dispatches_refused.of(Unresolved::Marked), 2);
+        assert_eq!(marked.3[0], (None, Unresolved::Marked));
     }
 
     #[test]
@@ -7184,8 +7312,10 @@ mod tests {
         let (range, _) = of([past, 1, 1], waves());
         let why = Unresolved::ComputeIndirectRange;
         assert_eq!(range.dispatches_refused.of(why), 1);
-        let (groups, _) = of([2, 2, 1], waves());
+        let (groups, _) = of([DISPATCH_GROUPS_MAX; 3], waves());
         assert_eq!(groups.dispatches_refused.of(Unresolved::ComputeGroups), 1);
+        let (groups, _) = of([2, 2, 3], waves());
+        assert_eq!(groups.dispatches_made, 1);
         // The program's form first: no read for an undescribed program.
         let (undescribed, reads) = of([2, 1, 1], compute_of(2, ComputeForm::Undescribed));
         let why = Unresolved::ComputeUndescribed;

@@ -76,7 +76,8 @@ use anaconda_memory::list::replay::{
     VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
 };
 use anaconda_memory::list::resolve::{
-    differing_texels, probe_points, texels_line, StopsRead, HANG_PIECES_LOGGED, PROBE_POINTS,
+    differing_texels, list_takes_passes, probe_points, texels_line, StopsRead, HANG_PIECES_LOGGED,
+    PROBE_POINTS,
 };
 use anaconda_memory::list::target::Target;
 use anaconda_memory::list::{
@@ -594,9 +595,10 @@ pub struct ComputeArguments {
     /// [`COMPUTE_WRITABLE_MEMORY_ROOTS`] and again for each region after
     /// it not given, at that region's root there.
     pub memory: u64,
-    /// The regions after the first, holding the buffers the program's
-    /// table slots name that the ones before do not (compute replay plan
-    /// D; `anaconda_memory::list::resolve::dispatch_regions`), fewer than
+    /// The regions after the first, holding the view heap, the other
+    /// tables and the buffers the program's table slots name that the ones
+    /// before do not (compute replay plan D;
+    /// `anaconda_memory::list::resolve::dispatch_regions`), fewer than
     /// `regions`: each the buffer placed over it, in the common state
     /// outside the dispatch, and its GPU address, bound in order at the
     /// roots after the first in [`COMPUTE_WRITABLE_MEMORY_ROOTS`].
@@ -615,7 +617,7 @@ pub struct ComputeArguments {
     pub stops: u64,
     /// Each pass in order
     /// (`anaconda_memory::list::resolve::compute_passes`): its launch block
-    /// (`anaconda_shader::compute_pass_launch`) and its groups.
+    /// (`anaconda_shader::compute_pass_launches`) and its groups.
     pub passes: Vec<MeshPass>,
     /// The named table slots passed over with no region, their buffer in
     /// no held commit (`anaconda_memory::list::resolve::without_unheld`,
@@ -882,8 +884,7 @@ pub struct Replayer {
     indirect_refused: Tally,
     /// The kinds of indirect dispatch whose first count of 0 was logged.
     empty_logged: BTreeSet<IndirectKind>,
-    /// Host lists split so far in the run
-    /// ([`Recorder::split_before_writing`]).
+    /// Host lists split so far in the run ([`Recorder::split`]).
     list_splits: u64,
     /// What made dispatches' heap records were given so far in the run
     /// (docs/shader-draw-form.md §12.4 step 52).
@@ -906,7 +907,7 @@ pub struct Replayer {
     mesh_stale_descriptions: HashSet<usize>,
     /// The programs and descriptions a mesh draw waits on, marked urgent.
     urgent: UrgentMarks,
-    /// The waits for each execute's host list to run, so far in the run.
+    /// The waits for each execute's host lists to run, so far in the run.
     gpu_waits: GpuWaits,
     /// The last execute's host list, while the GPU may still run it.
     pending: Option<Pending>,
@@ -1005,13 +1006,13 @@ impl Replayer {
         self.copied_in = self.copied_in.max(Some(value));
     }
 
-    /// The waits for each execute's host list to run, so far in the run.
+    /// The waits for each execute's host lists to run, so far in the run.
     pub fn gpu_waits(&self) -> GpuWaits {
         self.gpu_waits
     }
 
     /// Host lists split so far in the run, so a dispatch could write a
-    /// region its list's draws read.
+    /// region its list's draws read or its passes had room in a list.
     pub fn list_splits(&self) -> u64 {
         self.list_splits
     }
@@ -1099,10 +1100,12 @@ impl Replayer {
             indirect_stale_programs: &mut self.indirect_stale_programs,
             mesh_stale_descriptions: &mut self.mesh_stale_descriptions,
             urgent: &mut self.urgent,
+            gpu_waits: &mut self.gpu_waits,
             submitted: None,
             unwaited: Vec::new(),
             ran: 0,
             splits: 0,
+            passes_held: 0,
             slots_passed_over: 0,
             heap_records: HeapRecordCounts::default(),
         };
@@ -1704,6 +1707,8 @@ struct Recorder<'a> {
     /// The programs and descriptions marked urgent, across the replayer's
     /// executes.
     urgent: &'a mut UrgentMarks,
+    /// The waits for the GPU, across the replayer's executes.
+    gpu_waits: &'a mut GpuWaits,
     /// The fence value of the last list this execute submitted before its
     /// end ([`Recorder::submit_open`]).
     submitted: Option<u64>,
@@ -1714,8 +1719,10 @@ struct Recorder<'a> {
     /// Made pieces a wait in this execute showed to have run
     /// ([`Resolve::pending_count`] after it).
     ran: usize,
-    /// Lists this execute split ([`Recorder::split_before_writing`]).
+    /// Lists this execute split ([`Recorder::split`]).
     splits: u64,
+    /// Compute passes of the dispatches in the open list.
+    passes_held: usize,
     /// Named slots this execute's made dispatches passed over in no held
     /// commit (docs/shader-draw-form.md §12.4 step 48).
     slots_passed_over: u64,
@@ -1768,8 +1775,44 @@ impl Recorder<'_> {
         if self.list.is_none() || !reads_in(&self.read, start, bytes) {
             return Ok(());
         }
+        self.split()
+    }
+
+    /// Closes and submits the open list when a dispatch of `passes` more
+    /// would take it past the compute passes one list holds, as a list the
+    /// GPU works on for too long can lose the device ([`list_takes_passes`],
+    /// `anaconda_memory::list::resolve::COMPUTE_PASSES_MAX`).
+    fn split_before_passes(&mut self, passes: usize) -> Result<(), Unresolved> {
+        if list_takes_passes(self.passes_held, passes) {
+            return Ok(());
+        }
+        self.split()
+    }
+
+    /// Closes and submits the open list for the dispatch last resolved and
+    /// begins the next one, which waits until the GPU has run it
+    /// ([`REPLAY_SLOTS`] is 1): every piece made before that dispatch ran.
+    fn split(&mut self) -> Result<(), Unresolved> {
         self.splits += 1;
-        self.submit_open()
+        let made = self.resolve.pending_count().saturating_sub(1);
+        self.submit_open()?;
+        let started = Instant::now();
+        self.list()?;
+        self.count_inside(started);
+        self.ran = made;
+        Ok(())
+    }
+
+    /// Counts the wait inside the execute begun at `started`, and logs it
+    /// when it is one of the first slow ones.
+    fn count_inside(&mut self, started: Instant) {
+        let waited = started.elapsed();
+        if self.gpu_waits.add(WaitCaller::Inside, waited) {
+            eprintln!(
+                "[graphics] replay: a GPU wait of {} ms inside an execute",
+                waited.as_millis()
+            );
+        }
     }
 
     /// Submits everything recorded so far and blocks until the GPU has run
@@ -1782,9 +1825,11 @@ impl Recorder<'_> {
             self.submit_open()?;
         }
         if let Some(value) = self.submitted {
+            let started = Instant::now();
             if let Err(e) = self.gpu.queue().timeline().wait(value, self.event) {
                 return Err(self.fail(e));
             }
+            self.count_inside(started);
             self.ran = self.resolve.pending_count();
         }
         Ok(())
@@ -1823,6 +1868,7 @@ impl Recorder<'_> {
         // The pipelines stay in `kept` until the execute's last wait, which
         // comes after this list's.
         self.list = None;
+        self.passes_held = 0;
         self.read.clear();
         self.depth_bounds = NO_DEPTH_BOUNDS;
         match submitted {
@@ -2369,6 +2415,7 @@ impl Recorder<'_> {
         for (more, _) in &arguments.more {
             self.split_before_writing(more)?;
         }
+        self.split_before_passes(arguments.passes.len())?;
         let list = self.list()?;
         let ComputeArguments {
             pipeline,
@@ -2452,6 +2499,7 @@ impl Recorder<'_> {
             list.ResourceBarrier(&back);
         }
         self.kept.push(pipeline);
+        self.passes_held += passes.len();
         // Counted only once the dispatch is made.
         self.slots_passed_over += slots_passed_over;
         self.heap_records.add(heap_records);
