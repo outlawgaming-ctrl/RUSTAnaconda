@@ -277,8 +277,14 @@ fn a_store_leaves_each_format_what_the_interpreter_does_and_a_load_gives_it_back
             for lane in 0..LANES {
                 for reg in 4..8 {
                     let [got, want] = [got, &wave].map(|wave| wave.vgpr(reg, lane));
+                    // D3D does not say which NaN a small float keeps.
+                    let same = if want == f32::NAN.to_bits() {
+                        f32::from_bits(got).is_nan()
+                    } else {
+                        got.abs_diff(want) <= LOADED_ULP
+                    };
                     assert!(
-                        got.abs_diff(want) <= LOADED_ULP,
+                        same,
                         "format {number}, lane {lane}, v{reg}: {got:#x}, not {want:#x}"
                     );
                 }

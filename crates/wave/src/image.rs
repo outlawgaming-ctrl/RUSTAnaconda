@@ -673,7 +673,8 @@ fn stored_channels(format: u32) -> Result<&'static [Kept], Refusal> {
 const SMALL_NORMAL: u32 = 0x3880_0000;
 /// 2^16, past its largest number, as single-float bits.
 const SMALL_LIMIT: u32 = 0x4780_0000;
-/// The one NaN a store leaves, whichever it is given.
+/// The NaN a store leaves, whichever it is given. D3D keeps that it is a
+/// NaN, not its bits, and hosts differ in them.
 const STORED_NAN: u32 = 0x7fc0_0000;
 const INFINITE: u32 = 0x7f80_0000;
 

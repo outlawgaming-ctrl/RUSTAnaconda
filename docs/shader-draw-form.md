@@ -8289,7 +8289,9 @@ compute, and drawn from what the waves exported.
     every register and the whole texture compared with the interpreter's,
     and in each of the 12 formats a store is run to, 1,024 values stored and
     loaded back: run in a container by the real FXC on a software adapter,
-    and written for WARP. Seen failing there: a gather's point filter
+    and by CI on WARP. The two keep different NaNs in a small float, which
+    D3D leaves open, so there any NaN stands for a stored one. Seen failing
+    in the container: a gather's point filter
     refused, a footprint asked of a level-zero sample, a gather's order, a
     store without the half step or with another format's steps, a load's and a
     store's channels taken by position, the T# not compared, the second address taken from the next VGPR, and stores highest
@@ -8346,8 +8348,8 @@ compute, and drawn from what the waves exported.
     before the title makes its views, each is made and its lanes stop. A draw
     finds its T# in a region of its own, and a dispatch on the wide entry
     declares an image it stores to. These ran in a
-    container with the real FXC on a software adapter, and are written for
-    WARP. Seen failing without its rule, each: the tables swapped or not
+    container with the real FXC on a software adapter, and in CI on WARP.
+    Seen failing without its rule, each: the tables swapped or not
     bound, the heap not set, the lists swapped, the level of a view, the
     levels written, the placeholder count, the texture last stored to, a
     store's format, a read that makes a texture, the state, the heap's end
