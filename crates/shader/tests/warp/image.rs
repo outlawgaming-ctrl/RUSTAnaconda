@@ -10,6 +10,7 @@ use crate::corpus::{interpreted, STEP_LIMIT};
 use anaconda_d3d12::gpu::blit::{blob_bytes, shader_visible_heap};
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
+use anaconda_rdna::Wave;
 use anaconda_shader::{give_images, lower_compute, Region, IMAGES_READ, IMAGES_STORED, PROFILE};
 use anaconda_wave::fetch::{unorm8, UNORM8_MAX};
 use anaconda_wave::image::{Image, STORED_FORMATS};
@@ -94,13 +95,24 @@ pub(super) fn table(
 
 #[test]
 fn every_image_access_leaves_each_wave_and_the_image_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave64);
+}
+
+#[test]
+fn every_image_access_leaves_each_wave_of_32_lanes_and_the_image_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave32);
+}
+
+/// Every image access leaves each wave of size `wave`, and the image, as
+/// the interpreter does.
+fn every_image_access_leaves_waves_of(wave: Wave) {
     let _turn = turn();
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
     let roots = [false, true].map(|stores| image_root_signature(&gpu, stores));
     let mut compiled = Compiled::default();
-    check_images(|lowered, before, memory, launch, waves, images| {
+    check_images(wave, |lowered, before, memory, launch, waves, images| {
         let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
         // A store in the title's format, so the host's conversion is
         // checked; a read in floats, so its bits are (the conversion is

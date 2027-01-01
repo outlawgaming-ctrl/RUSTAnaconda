@@ -21,7 +21,7 @@
 //! ([`HELPER_MASK`], [`HELPER_FIRST`], [`HELPER_STORE`]).
 
 use crate::access::{LaneSource, Register, Source};
-use crate::scalar::{destination, ADD_CONSTANT, EXEC_OPS, MULTIPLY_CONSTANT};
+use crate::scalar::{destination, exec_op, ADD_CONSTANT, MULTIPLY_CONSTANT};
 use crate::vector::{lanewise, split, Lanewise, MASK_SOURCE};
 use crate::{base_name, Error, Refusal, Wave64, LANES, QUAD_LANES, VGPRS};
 use anaconda_rdna::{Encoding, Instruction, Modifiers, Value};
@@ -160,14 +160,14 @@ pub fn reads_mask_as_number(inst: &Instruction) -> bool {
     use Register::{ExecHi, ExecLo, VccHi, VccLo};
     let is_mask = |source| matches!(source, Source::Register(ExecLo | ExecHi | VccLo | VccHi));
     // Whether a mask is zero is a number whatever reads it.
-    let is_test = |source| matches!(source, Source::Vccz | Source::Execz);
+    let is_test = |source| matches!(source, Source::Vccz(_) | Source::Execz);
     let (_, sources) = split(inst);
     match inst.encoding {
         Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => {
             let name = base_name(inst.info.name);
             let sized = name.strip_suffix("_b32").or(name.strip_suffix("_b64"));
-            let mask_to_mask = sized.is_some_and(|op| MASK_TO_MASK.contains(&op))
-                || EXEC_OPS.iter().any(|(op, _, _)| *op == name);
+            let mask_to_mask =
+                sized.is_some_and(|op| MASK_TO_MASK.contains(&op)) || exec_op(inst).is_some();
             let by_constant = [MULTIPLY_CONSTANT, ADD_CONSTANT].contains(&name);
             let constant_onto = destination(inst).ok().filter(|_| by_constant);
             let read = sources.iter().chain(constant_onto);
@@ -312,15 +312,16 @@ impl Wave64 {
     /// Lane `lane` of this wave as a wave of its own, as launched: the
     /// lane is lane 0 and the only one launched, active if it was here,
     /// with its bit of VCC, its barycentric derivatives and where its
-    /// VGPR values come from. The other scalar registers, the half-float
-    /// rounding, the memory and whether it may be written are the wave's (a
-    /// lane mask held in SGPRs is not moved), so a compute wave's lane
-    /// writes alone as it did.
+    /// VGPR values come from, in a wave of the same size. The other scalar
+    /// registers, the half-float rounding, the memory and whether it may be
+    /// written are the wave's (a lane mask held in SGPRs is not moved), so a
+    /// compute wave's lane writes alone as it did.
     /// Exports and the lane order count are not carried over.
     ///
     /// Panics on a lane past 63.
     pub fn alone(&self, lane: usize) -> Wave64 {
         let mut wave = Wave64::new();
+        wave.wave = self.wave;
         wave.sgprs = self.sgprs;
         (wave.m0, wave.scc) = (self.m0, self.scc);
         wave.half_toward_zero = self.half_toward_zero;
@@ -360,7 +361,7 @@ impl Wave64 {
     /// what a helper lane active would change ([`refusal_with_helpers`]).
     /// Nothing is refused in a wave launched whole.
     pub(crate) fn launch_refusal(&self, inst: &Instruction) -> Option<Refusal> {
-        if self.launched == LANES {
+        if self.launched == self.wave.lanes() {
             return None;
         }
         refusal_unlaunched(inst)

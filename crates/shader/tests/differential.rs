@@ -10,11 +10,12 @@ mod corpus;
 #[cfg(windows)]
 mod warp;
 
-use anaconda_rdna::{decode_wave, Wave};
+use anaconda_rdna::{decode_wave, Program, Wave};
 use anaconda_shader::{
-    lower, lower_compute, lower_fetching, lower_lane, lower_lane_fetching, Lowered, Stop,
-    FLOAT_ALIASES,
+    lower, lower_compute_sized, lower_fetching, lower_lane, lower_lane_fetching, lower_lane_with,
+    lower_sized, LaneLaunch, Lowered, Stop, COMPUTE_REGIONS_FIRST, FLOAT_ALIASES,
 };
+use anaconda_wave::access::EXEC_UPPER;
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::fetch::FETCH_RANGE;
 use anaconda_wave::float;
@@ -142,16 +143,18 @@ fn the_helper_programs_reach_each_refusal_for_helpers_and_run_whole() {
     use anaconda_wave::launch::{HELPER_FIRST, HELPER_MASK, HELPER_STORE};
     // The WARP check compares pixel waves that run, and that stop for
     // each reason a helper lane gives and for the launch's others.
-    let outcomes = corpus::helper_outcomes();
-    for outcome in [
-        Ok(()),
-        Err(HELPER_MASK),
-        Err(HELPER_FIRST),
-        Err(HELPER_STORE),
-        Err(LANE_NOT_LAUNCHED),
-        Err(CROSSES_UNLAUNCHED),
-    ] {
-        assert!(outcomes.contains(&outcome), "{outcome:?}");
+    for wave in [Wave::Wave64, Wave::Wave32] {
+        let outcomes = corpus::helper_outcomes(wave);
+        for outcome in [
+            Ok(()),
+            Err(HELPER_MASK),
+            Err(HELPER_FIRST),
+            Err(HELPER_STORE),
+            Err(LANE_NOT_LAUNCHED),
+            Err(CROSSES_UNLAUNCHED),
+        ] {
+            assert!(outcomes.contains(&outcome), "{wave:?}: {outcome:?}");
+        }
     }
 }
 
@@ -238,83 +241,325 @@ fn the_writing_programs_lower_as_compute_programs_and_reach_each_outcome() {
     assert!(chosen > 0, "no run where the lane order decides");
 }
 
+/// `hlsl` without its digits: what two wave sizes, whose states lie at
+/// other places, may not differ in.
+fn without_numbers(hlsl: &str) -> String {
+    hlsl.chars().filter(|c| !c.is_ascii_digit()).collect()
+}
+
+/// What this proves (§12.4 step 88): every program lowers for waves of 32
+/// lanes, and one with no instruction [`corpus::sized`] names is the same
+/// program in both sizes, to the interpreter and to the lowering. So only
+/// the others need a run of their own on WARP.
 #[test]
-fn every_image_access_lowers_and_its_worlds_end_and_stop() {
-    // What the WARP check compares: each access run to its end, and each
-    // refusal a lane, a T# or an instruction can bring.
-    for access in &corpus::image::ACCESSES {
-        for stop in lower_compute(&access.program(), corpus::STEP_LIMIT).stops() {
+fn a_program_runs_the_same_in_both_wave_sizes_but_for_the_instructions_named() {
+    let instructions_of = |lowered: &Lowered| {
+        let hlsl = lowered.hlsl();
+        let (_, instructions) = hlsl.split_once(INSTRUCTIONS).unwrap_or_default();
+        without_numbers(instructions)
+    };
+    let worlds = corpus::worlds_of(Wave::Wave32);
+    let (mut same, mut sized) = (0, 0);
+    let mut programs = corpus::programs();
+    programs.extend(corpus::narrow_programs());
+    for program in &programs {
+        let narrow = lower_sized(program, Wave::Wave32, corpus::STEP_LIMIT);
+        for stop in narrow.stops() {
             assert!(
                 !matches!(stop, Stop::NotLowered { .. }),
-                "{}: {stop}",
-                access.name
+                "{program:#x?}: the interpreter runs what the translator does not: {stop}"
             );
         }
-    }
-    let refused = corpus::image::outcomes();
-    for access in &corpus::image::ACCESSES {
-        for (sampler, words) in access.samplers() {
-            let refused: Vec<&str> = refused
-                .iter()
-                .filter(|[name, through, _]| (*name, through) == (access.name, sampler))
-                .map(|[.., world]| *world)
-                .collect();
-            let all = corpus::image::worlds(*words).into_iter();
-            let mut all: Vec<&str> = all.map(|(name, _)| name).collect();
-            let at = format!("{}, {sampler}", access.name);
-            if access.name.contains("without unorm") {
-                assert_eq!(refused, all, "{at}");
-                continue;
-            }
-            // An S# not run stops every wave with a lane, as does an
-            // anisotropic one in a sample with no quads.
-            let gathers = access.name.contains("gather");
-            let sample = access.name.contains("image_sample ");
-            let filters = sampler.contains("one filter") || sampler.contains("a filter not run");
-            if access.samples() && !filters && sampler.contains("not run")
-                || access.samples() && !gathers && filters
-                || sample && sampler.contains("anisotropic")
-            {
-                all.retain(|name| *name != "no lane");
-                assert_eq!(refused, all, "{at}");
-                continue;
-            }
-            let mut want = Vec::new();
-            if access.samples() {
-                // The integer -1 is a NaN as a float, and only a wrapped
-                // coordinate has a largest one.
-                want.extend(["texels", "some lanes' texels", "a NaN coordinate"]);
-                let wraps = sampler.contains("wrapped") && !sampler.contains("down");
-                want.extend(wraps.then_some("one past the snap"));
-            }
-            want.extend(["no image", "another image's T#"]);
-            assert_eq!(refused, want, "{at}");
+        if corpus::sized(program) {
+            sized += 1;
+            continue;
         }
+        same += 1;
+        let wide = lower(program, corpus::STEP_LIMIT);
+        assert_eq!(
+            instructions_of(&wide),
+            instructions_of(&narrow),
+            "{program:#x?}"
+        );
+        let lane = |wave| {
+            let launch = LaneLaunch {
+                wave,
+                ..LaneLaunch::default()
+            };
+            instructions_of(&lower_lane_with(program, corpus::STEP_LIMIT, launch))
+        };
+        assert_eq!(lane(Wave::Wave64), lane(Wave::Wave32), "{program:#x?}");
+        for world in &worlds {
+            let run = |wave: Wave| {
+                let mut ran = world.clone();
+                (ran.wave, ran.launched) = (wave, wave.lanes());
+                let ended = ran.run(program, corpus::STEP_LIMIT.into());
+                (ended, narrow.layout.store(&ran))
+            };
+            assert_eq!(run(Wave::Wave32), run(Wave::Wave64), "{program:#x?}");
+        }
+    }
+    // Most of the corpus is the same, and a fair part is not.
+    assert!(same > 500 && sized > 100, "{same} the same, {sized} sized");
+}
+
+/// What this proves (§12.4 step 88): the programs run in waves of 32 lanes
+/// reach each instruction whose meaning follows the wave's size and each
+/// refusal such a wave has of its own.
+#[test]
+fn the_narrow_programs_run_each_instruction_that_follows_the_size_and_meet_each_refusal() {
+    use anaconda_wave::lanes::PERMUTE_PAST_WAVE;
+    let worlds = corpus::worlds_of(Wave::Wave32);
+    let mut whole = std::collections::BTreeSet::new();
+    let mut refused = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for program in corpus::narrow_programs() {
+        let named: Vec<String> = Program::new(&program, Wave::Wave32)
+            .map_while(Result::ok)
+            .map(|(_, inst)| inst.to_string())
+            .collect();
+        for world in &worlds {
+            match world.clone().run(&program, u64::from(corpus::STEP_LIMIT)) {
+                Ok(_) => whole.extend(named.iter().cloned()),
+                Err(Error::Refused {
+                    refusal,
+                    instruction,
+                    ..
+                }) => refused
+                    .entry(refusal.to_string())
+                    .or_default()
+                    .push(instruction),
+                // A branch alone leaves its program.
+                Err(_) => {}
+            }
+        }
+    }
+    let ran = |name: &str| whole.iter().any(|said| said.contains(name));
+    for (name, _, _) in EXEC_OPS {
+        let narrow = name.replace("_b64", "_b32");
+        assert!(ran(&narrow), "{narrow} runs in no world");
+        let met = &refused[&Refusal::Opcode.to_string()];
+        assert!(
+            met.iter().any(|said| said.contains(name)) || name.contains("wrexec"),
+            "{name}"
+        );
+    }
+    for name in [
+        "v_cmp_lt_u32_e64 s5,", // an odd mask
+        "v_cmp_lt_u32_e64 vcc_hi,",
+        "v_cmpx_",
+        "v_cndmask_b32_e64 v1, 1, 2, s5",
+        "v_add_co_u32 v1, s5,",
+        "v_add_co_ci_u32_e64 v3, s7,",
+        "v_add_co_ci_u32_e32",
+        "s_cbranch_vccz",
+        "s_cbranch_vccnz",
+        "src_vccz",
+        "v_readlane_b32",
+        "v_writelane_b32",
+        "ds_permute_b32",
+        "ds_bpermute_b32",
+        "s_mov_b32 vcc_hi,",
+    ] {
+        assert!(ran(name), "{name} runs in no world");
+    }
+    for refusal in [EXEC_UPPER, PERMUTE_PAST_WAVE] {
+        assert!(refused.contains_key(&refusal.to_string()), "{refusal}");
+    }
+}
+
+/// What the WARP passes of waves of 32 lanes are compared with (§12.4 step
+/// 88): each thread's number follows from its masks, a register beside each
+/// and VCC's own half; and what waves of 64 lanes make of the program.
+#[test]
+fn a_pass_of_waves_of_32_lanes_keeps_what_lies_beside_its_masks() {
+    use corpus::compute::{
+        interpreted_grid, narrow, narrow_mask_value, narrow_passes, GROUPS, GROUP_EXCHANGE,
+        NARROW_MASKS, NARROW_MASKS_ODD,
+    };
+    const A_GROUP: usize = 64;
+    let run =
+        |program: &[u32], form, groups| interpreted_grid(program, form, groups, corpus::STEP_LIMIT);
+    for (program, form, groups) in narrow_passes() {
+        let at = format!("{form:?} in {groups:?}");
+        let regions = COMPUTE_REGIONS_FIRST;
+        let lowered = lower_compute_sized(program, form.wave, regions, corpus::STEP_LIMIT);
+        assert!(lowered.compute_waves(form).is_ok(), "{at}");
+        let (waves, after) = run(program, form, groups);
+        assert_eq!(waves.len(), groups[0] as usize * form.waves(), "{at}");
+        assert!(waves.iter().all(|(_, _, ended)| ended.is_ok()), "{at}");
+        let mut want = corpus::memory().dwords;
+        for group in 0..groups[0] as usize {
+            for thread in 0..form.threads_in_all() {
+                if program == GROUP_EXCHANGE {
+                    // Waves 2 and 3 store last, their partners' numbers.
+                    want[A_GROUP * group + thread % A_GROUP] = (thread % A_GROUP) as u32;
+                } else {
+                    want[A_GROUP * group + thread] = narrow_mask_value(thread as u32);
+                }
+            }
+        }
+        assert_eq!(after.dwords, want, "{at}");
+    }
+    // Run as waves of 64 lanes it stops at the odd mask; without that one
+    // it ends, and what it kept beside the other two is lost unsaid.
+    let (waves, _) = run(NARROW_MASKS, 32.into(), [GROUPS, 1, 1]);
+    for (_, _, ended) in waves {
+        assert!(
+            matches!(&ended, Err(Error::Refused { refusal, .. })
+                if *refusal == Refusal::Unestablished("a misaligned SGPR tuple")),
+            "{ended:?}"
+        );
+    }
+    let mut even = NARROW_MASKS.to_vec();
+    even.drain(NARROW_MASKS_ODD);
+    for (form, lost) in [(narrow(32), 0), (32.into(), 0x300)] {
+        let (waves, after) = run(&even, form, [GROUPS, 1, 1]);
+        assert!(waves.iter().all(|(_, _, ended)| ended.is_ok()));
+        let stored = narrow_mask_value(0) - lost;
+        assert_eq!(after.dwords[0], stored, "{form:?}");
     }
 }
 
 #[test]
+fn every_image_access_lowers_and_its_worlds_end_and_stop() {
+    // What the WARP check compares: each access run to its end, and each
+    // refusal a lane, a T# or an instruction can bring.
+    for wave in [Wave::Wave64, Wave::Wave32] {
+        for access in &corpus::image::ACCESSES {
+            for stop in lower_compute_sized(
+                &access.program(),
+                wave,
+                COMPUTE_REGIONS_FIRST,
+                corpus::STEP_LIMIT,
+            )
+            .stops()
+            {
+                assert!(
+                    !matches!(stop, Stop::NotLowered { .. }),
+                    "{wave:?}, {}: {stop}",
+                    access.name
+                );
+            }
+        }
+        let refused = corpus::image::refused(wave);
+        for access in &corpus::image::ACCESSES {
+            for (sampler, words) in access.samplers() {
+                let refused: Vec<&str> = refused
+                    .iter()
+                    .filter(|[name, through, _]| (*name, through) == (access.name, sampler))
+                    .map(|[.., world]| *world)
+                    .collect();
+                let all = corpus::image::worlds(*words).into_iter();
+                let mut all: Vec<&str> = all.map(|(name, _)| name).collect();
+                let at = format!("{wave:?}, {}, {sampler}", access.name);
+                if access.name.contains("without unorm") {
+                    assert_eq!(refused, all, "{at}");
+                    continue;
+                }
+                // An S# not run stops every wave with a lane, as does an
+                // anisotropic one in a sample with no quads.
+                let gathers = access.name.contains("gather");
+                let sample = access.name.contains("image_sample ");
+                let filters =
+                    sampler.contains("one filter") || sampler.contains("a filter not run");
+                if access.samples() && !filters && sampler.contains("not run")
+                    || access.samples() && !gathers && filters
+                    || sample && sampler.contains("anisotropic")
+                {
+                    all.retain(|name| *name != "no lane");
+                    assert_eq!(refused, all, "{at}");
+                    continue;
+                }
+                let mut want = Vec::new();
+                if access.samples() {
+                    // The integer -1 is a NaN as a float, and only a wrapped
+                    // coordinate has a largest one.
+                    want.extend(["texels", "some lanes' texels", "a NaN coordinate"]);
+                    let wraps = sampler.contains("wrapped") && !sampler.contains("down");
+                    want.extend(wraps.then_some("one past the snap"));
+                }
+                want.extend(["no image", "another image's T#"]);
+                assert_eq!(refused, want, "{at}");
+            }
+        }
+    }
+}
+
+/// What this proves (§12.4 step 88): the halves of a wave's lanes, run one
+/// after the other as waves of 32 over the same images, leave in their
+/// registers and in the images what the wave of 64 leaves.
+#[test]
+fn two_waves_of_32_lanes_access_images_as_one_of_64_does() {
+    use corpus::image::{several_worlds, waves_of, worlds, ACCESSES, SEVERAL};
+    let several = several_worlds().into_iter();
+    let mut runs: Vec<_> = several
+        .map(|(name, world)| (SEVERAL.to_vec(), name.to_string(), world))
+        .collect();
+    for access in &ACCESSES {
+        for (sampler, words) in access.samplers() {
+            let at = |name| format!("{}, {sampler}, {name}", access.name);
+            let worlds = worlds(*words).into_iter();
+            runs.extend(worlds.map(|(name, world)| (access.program(), at(name), world)));
+        }
+    }
+    let mut ended = 0;
+    for (program, at, mut whole) in runs {
+        let mut halves = waves_of(&whole, Wave::Wave32);
+        let mut images = whole.images.clone();
+        let mut ran = true;
+        for half in &mut halves {
+            half.images = images;
+            ran &= corpus::interpreted(half, &program, None).is_ok();
+            images = half.images.clone();
+        }
+        assert_eq!(
+            corpus::interpreted(&mut whole, &program, None).is_ok(),
+            ran,
+            "{at}"
+        );
+        if !ran {
+            continue;
+        }
+        ended += 1;
+        for (lane, reg) in (0..LANES).flat_map(|lane| (0..=u8::MAX).map(move |reg| (lane, reg))) {
+            let of = lane % Wave::Wave32.lanes();
+            let got = halves[lane / Wave::Wave32.lanes()].vgpr(reg, of);
+            assert_eq!(got, whole.vgpr(reg, lane), "{at}: v{reg} lane {lane}");
+        }
+        for (got, want) in images.iter().zip(&whole.images) {
+            assert_eq!(got.texels, want.texels, "{at}");
+        }
+    }
+    assert!(ended > 100, "{ended} worlds run to their end");
+}
+
+#[test]
 fn the_program_of_several_images_stops_at_the_first_not_given() {
-    use corpus::image::{several_worlds, SEVERAL};
-    let lowered = lower_compute(SEVERAL, corpus::STEP_LIMIT);
-    let stored: Vec<bool> = lowered.images().iter().map(|image| image.stored).collect();
-    assert_eq!(stored, [false, false, true, true]);
+    use corpus::image::{several_worlds, waves_of, SEVERAL};
     // The loads and the wait are dwords 0 to 10; the sample is at 13 and the
     // stores at 17 and 19.
     let stops = [None, Some(11), Some(13), Some(17), Some(19)];
-    for ((name, mut wave), stop) in several_worlds().into_iter().zip(stops) {
-        let ended = corpus::interpreted(&mut wave, SEVERAL, None);
-        let stopped = match ended {
-            Ok(_) => None,
-            Err(Error::Refused {
-                offset, refusal, ..
-            }) => {
-                assert_eq!(refusal, anaconda_wave::image::NOT_GIVEN, "{name}");
-                Some(offset)
+    for size in [Wave::Wave64, Wave::Wave32] {
+        let limit = corpus::STEP_LIMIT;
+        let lowered = lower_compute_sized(SEVERAL, size, COMPUTE_REGIONS_FIRST, limit);
+        let stored: Vec<bool> = lowered.images().iter().map(|image| image.stored).collect();
+        assert_eq!(stored, [false, false, true, true]);
+        for ((name, world), stop) in several_worlds().into_iter().zip(stops) {
+            for mut wave in waves_of(&world, size) {
+                let ended = corpus::interpreted(&mut wave, SEVERAL, None);
+                let stopped = match ended {
+                    Ok(_) => None,
+                    Err(Error::Refused {
+                        offset, refusal, ..
+                    }) => {
+                        assert_eq!(refusal, anaconda_wave::image::NOT_GIVEN, "{name}");
+                        Some(offset)
+                    }
+                    Err(other) => panic!("{name}: {other}"),
+                };
+                assert_eq!(stopped, stop, "{size:?}, {name}");
             }
-            Err(other) => panic!("{name}: {other}"),
-        };
-        assert_eq!(stopped, stop, "{name}");
+        }
     }
 }
 
@@ -390,10 +635,11 @@ fn every_thread_of_a_dispatch_in_y_and_z_stores_its_numbers_at_its_place() {
     for (form, groups) in GRIDS {
         let program = grid_program(form, groups);
         let at = format!("{form:?} in {groups:?}");
-        let lowered = anaconda_shader::lower_compute(&program, corpus::STEP_LIMIT);
+        let regions = COMPUTE_REGIONS_FIRST;
+        let lowered = lower_compute_sized(&program, form.wave, regions, corpus::STEP_LIMIT);
         assert!(lowered.shares_group() && lowered.compute_waves(form).is_ok());
         let (waves, after) = interpreted_grid(&program, form, groups, corpus::STEP_LIMIT);
-        let a_group = form.threads_in_all().div_ceil(LANES);
+        let a_group = form.waves();
         assert_eq!(
             waves.len(),
             groups.iter().product::<u32>() as usize * a_group
@@ -798,7 +1044,7 @@ fn the_stores_through_slots_store_through_each_and_survey_the_rest() {
     let slots: Vec<(u8, u16)> = (0..SLOTS).map(|slot| (0, slot)).collect();
     let unread: Vec<(u8, u16)> = (0..READ[0]).map(|slot| (0, slot)).collect();
     assert_eq!(
-        anaconda_shader::container::non_buffer_slots(&program, &launch_map, &slots),
+        anaconda_shader::container::non_buffer_slots(&program, Wave::Wave64, &launch_map, &slots),
         unread
     );
     // A table at the memory's base whose read slots each hold a raw
@@ -1103,28 +1349,49 @@ fn the_float_worlds_run_the_arithmetic_whole_and_every_edge_alone() {
 fn a_shader_names_each_stop_as_the_interpreter_does() {
     // However a wave stops on the interpreter, but for the step limit,
     // the shader has that stop to give: a whole wave in the wave form, and
-    // a lane alone in the form of one lane.
-    type Form = fn(&[u32], u32) -> Lowered;
-    let forms: [(Form, _); 2] = [
-        (lower, corpus::worlds()),
-        (lower_lane, corpus::lone_worlds()),
-    ];
-    for program in corpus::programs() {
-        for (form, worlds) in &forms {
-            let lowered = form(&program, corpus::STEP_LIMIT);
-            let launched = lowered.layout.lanes();
-            for world in worlds {
-                let limit = u64::from(corpus::STEP_LIMIT);
-                let stopped = match world.clone().run(&program, limit) {
-                    Err(Error::StepLimit { .. }) | Ok(_) => continue,
-                    Err(stopped) => Stop::Program(stopped),
-                };
-                assert!(
-                    lowered.stops().contains(&stopped),
-                    "{program:#x?}, {launched} lanes: {stopped} is not in {:?}",
-                    lowered.stops()
-                );
-            }
+    // a lane alone in the form of one lane, a pixel's with its helpers
+    // too; each in waves of both sizes.
+    let limit = corpus::STEP_LIMIT;
+    let lane = |wave, pixel_quads| LaneLaunch {
+        wave,
+        pixel_quads,
+        ..LaneLaunch::default()
+    };
+    let programs = corpus::programs();
+    names_each_stop(&programs, &corpus::worlds(), |p| lower(p, limit));
+    names_each_stop(&programs, &corpus::lone_worlds(), |p| lower_lane(p, limit));
+    let narrow = corpus::narrow_programs();
+    names_each_stop(&narrow, &corpus::worlds_of(Wave::Wave32), |p| {
+        lower_sized(p, Wave::Wave32, limit)
+    });
+    names_each_stop(&narrow, &corpus::lone_worlds_of(Wave::Wave32), |p| {
+        lower_lane_with(p, limit, lane(Wave::Wave32, false))
+    });
+    for wave in [Wave::Wave64, Wave::Wave32] {
+        let (programs, worlds) = (corpus::helper_programs(wave), corpus::pixel_worlds(wave));
+        names_each_stop(&programs, &worlds, |p| {
+            lower_lane_with(p, limit, lane(wave, true))
+        });
+    }
+}
+
+/// Checks that each of `programs`, lowered by `form`, has the stop each of
+/// `worlds` ends it with on the interpreter.
+fn names_each_stop(programs: &[Vec<u32>], worlds: &[Wave64], form: impl Fn(&[u32]) -> Lowered) {
+    for program in programs {
+        let lowered = form(program);
+        let launched = lowered.layout.lanes();
+        for world in worlds {
+            let limit = u64::from(corpus::STEP_LIMIT);
+            let stopped = match world.clone().run(program, limit) {
+                Err(Error::StepLimit { .. }) | Ok(_) => continue,
+                Err(stopped) => Stop::Program(stopped),
+            };
+            assert!(
+                lowered.stops().contains(&stopped),
+                "{program:#x?}, {launched} lanes: {stopped} is not in {:?}",
+                lowered.stops()
+            );
         }
     }
 }
@@ -1231,7 +1498,10 @@ fn every_world_drops_the_stores_and_reads_0_through_a_descriptor_of_no_records()
     // wave as memory not given; WARP compares the lowered compute program
     // with this ([`warp`], docs/shader-draw-form.md §12.4 step 40).
     assert!(corpus::writing_programs().contains(&corpus::NO_RECORDS.to_vec()));
-    for (index, mut wave) in corpus::writable_worlds().into_iter().enumerate() {
+    for (index, mut wave) in corpus::writable_worlds(Wave::Wave64)
+        .into_iter()
+        .enumerate()
+    {
         let dwords = wave.memory.dwords.clone();
         let exec = wave.exec;
         wave.run(corpus::NO_RECORDS, u64::from(corpus::STEP_LIMIT))

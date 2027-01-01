@@ -57,8 +57,8 @@ use anaconda_wave::jump::{
     link, link_destination, CALLS, CALL_PLACE, CALL_REGISTER, CODE_NOT_GIVEN, JUMP_REGISTER,
 };
 use anaconda_wave::lanes::{
-    dpp16_source, one_destination, swizzle_pattern, swizzle_source, DPP8_INACTIVE_SOURCE,
-    PERMLANE_BOUND_CTRL, PERMLANE_FI, PERMUTE_ACROSS_HALVES, ROW_LANES,
+    dpp16_source, one_destination, permute_refusal, swizzle_pattern, swizzle_source,
+    DPP8_INACTIVE_SOURCE, PERMLANE_BOUND_CTRL, PERMLANE_FI, ROW_LANES,
 };
 use anaconda_wave::launch::{
     refusal_unlaunched, refusal_with_helpers, runs_lanes, HELPER_FIRST, LANE_NOT_LAUNCHED,
@@ -74,8 +74,8 @@ use anaconda_wave::memory::{
 use anaconda_wave::mesh::SECOND_ALLOC;
 use anaconda_wave::mix::{self, Part};
 use anaconda_wave::scalar::{
-    destination, immediate, is_64, set_mode, Condition, Control, Saved, ADD_CONSTANT, CLEAR_BIT,
-    CLEAR_BIT_64, CONDITIONAL_MOVE, CONDITIONAL_MOVE_64, COUNTER_WAITS, EXEC_OPS, EXTRACT_FIELD,
+    self, destination, immediate, is_64, set_mode, Condition, Control, Saved, ADD_CONSTANT,
+    CLEAR_BIT, CLEAR_BIT_64, CONDITIONAL_MOVE, CONDITIONAL_MOVE_64, COUNTER_WAITS, EXTRACT_FIELD,
     EXTRACT_SIGNED_FIELD, FIELD_WIDTH, MOVE_CONSTANT, MULTIPLY_CONSTANT, PURE, SET_BIT, SET_BIT_64,
     SET_REGISTER, SIGNED_FIELD_END,
 };
@@ -87,7 +87,6 @@ use anaconda_wave::vector::{
     clamps, dpp16_ctrl, lanewise, rests_on_half_mode, split, Lanewise, MASK_BIT_OF_DISABLED_LANE,
     MASK_SOURCE,
 };
-use anaconda_wave::LANES;
 use anaconda_wave::{base_name, branch_target, Error, Refusal, Wave64, HALF_LANES};
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
@@ -440,6 +439,9 @@ pub(crate) fn reach(emitter: &mut Emitter) -> BTreeMap<usize, Reached> {
 /// shader needs: its VGPRs, lane patterns and stop reasons.
 pub(crate) struct Emitter<'a> {
     program: &'a [u32],
+    /// The size of the waves the program is compiled for, by which it is
+    /// decoded: what an instruction's operands are follows from it.
+    pub(crate) wave: Wave,
     /// Whether this is a survey (`crate::survey`): the dword after an
     /// instruction that stops every wave is then a successor too.
     survey: bool,
@@ -518,10 +520,12 @@ pub(crate) struct Emitter<'a> {
 }
 
 impl<'a> Emitter<'a> {
-    /// An emitter for `program` in waves launched with `launched` lanes.
+    /// An emitter for `program` in waves of 64 lanes launched with
+    /// `launched` of them.
     pub(crate) fn new(program: &'a [u32], launched: usize) -> Self {
         Emitter {
             program,
+            wave: Wave::Wave64,
             survey: false,
             always: false,
             called: None,
@@ -551,10 +555,20 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// An emitter for `program` in whole waves of size `wave`, each of
+    /// which holds its own lanes alone.
+    pub(crate) fn whole(program: &'a [u32], wave: Wave) -> Self {
+        Emitter {
+            wave,
+            ..Emitter::new(program, wave.lanes())
+        }
+    }
+
     /// A new emitter for the same program and launch, to lower it again
     /// knowing what this one found.
     pub(crate) fn again(&self) -> Self {
         Emitter {
+            wave: self.wave,
             survey: self.survey,
             fetching: self.fetching,
             pixel_quads: self.pixel_quads,
@@ -602,13 +616,13 @@ impl<'a> Emitter<'a> {
         Some((refusal, test))
     }
 
-    /// An emitter that surveys `program` in a whole wave: as
-    /// [`Emitter::new`], and its worklist goes on past an instruction that
-    /// stops every wave. Its shader is not one to run.
-    pub(crate) fn surveying(program: &'a [u32]) -> Self {
+    /// An emitter that surveys `program` in a whole wave of size `wave`:
+    /// as [`Emitter::whole`], and its worklist goes on past an instruction
+    /// that stops every wave. Its shader is not one to run.
+    pub(crate) fn surveying(program: &'a [u32], wave: Wave) -> Self {
         Emitter {
             survey: true,
-            ..Emitter::new(program, LANES)
+            ..Emitter::whole(program, wave)
         }
     }
 
@@ -619,7 +633,7 @@ impl<'a> Emitter<'a> {
     fn case(&mut self, at: usize, successors: &mut Vec<usize>) -> Case {
         let first_stop = self.reasons.len();
         self.always = false;
-        let (text, inst) = match decode_wave(self.program, at, Wave::Wave64) {
+        let (text, inst) = match decode_wave(self.program, at, self.wave) {
             Ok((inst, dwords)) => {
                 let code = self.instruction(at, &inst, at + dwords, successors);
                 (format!("// {inst}\n{code}"), Some(inst))
@@ -678,7 +692,7 @@ impl<'a> Emitter<'a> {
         // A wave not launched whole refuses first what no such wave runs,
         // then a lane instruction run with a lane active that was not
         // launched (`Wave64::launch_refusal`).
-        let partial = self.layout.lanes() < LANES;
+        let partial = self.layout.lanes() < self.wave.lanes();
         if let Some(refusal) = refusal_unlaunched(inst).filter(|_| partial) {
             self.stops_always(at, inst, next, successors);
             return self.stop(refused(refusal));
@@ -826,7 +840,7 @@ impl<'a> Emitter<'a> {
         self.fetches = true;
         // As a lane instruction, in a wave not launched whole
         // (`Wave64::fetch`); tested first in `fetch`.
-        let partial = self.layout.lanes() < LANES;
+        let partial = self.layout.lanes() < self.wave.lanes();
         let mut refusals = FETCH_REFUSALS.to_vec();
         if partial {
             refusals.push(LANE_NOT_LAUNCHED);
@@ -891,14 +905,15 @@ impl<'a> Emitter<'a> {
             }
             Err(outside) => self.stop(Stop::Program(outside)),
         };
+        let vcc = vcc_mask(inst.wave);
         let condition = match when {
             Condition::Always => return taken,
-            Condition::Scc(true) => "ld(SCC) != 0u",
-            Condition::Scc(false) => "ld(SCC) == 0u",
-            Condition::VccZero(true) => "!nonzero(pair(VCC))",
-            Condition::VccZero(false) => "nonzero(pair(VCC))",
-            Condition::ExecZero(true) => "!nonzero(pair(EXEC))",
-            Condition::ExecZero(false) => "nonzero(pair(EXEC))",
+            Condition::Scc(true) => "ld(SCC) != 0u".to_string(),
+            Condition::Scc(false) => "ld(SCC) == 0u".to_string(),
+            Condition::VccZero(true) => format!("!nonzero({vcc})"),
+            Condition::VccZero(false) => format!("nonzero({vcc})"),
+            Condition::ExecZero(true) => "!nonzero(pair(EXEC))".to_string(),
+            Condition::ExecZero(false) => "nonzero(pair(EXEC))".to_string(),
         };
         successors.push(next);
         format!("if ({condition})\n{{\n{taken}}}\nelse\n{{\ngo = {next}u;\n}}\n")
@@ -1463,7 +1478,7 @@ impl<'a> Emitter<'a> {
             // footprint from them; no lowering launches one.
             let analytic = traced
                 .coordinates
-                .filter(|_| !(self.pixel_quads && self.layout.lanes() == LANES));
+                .filter(|_| !(self.pixel_quads && self.layout.lanes() == self.wave.lanes()));
             let gate = match analytic {
                 None => format!("refused = {footprint}u;\n"),
                 Some(channels) => {
@@ -2022,7 +2037,7 @@ have = {bound_ctrl};
     }
 
     /// `v_readlane_b32`: one lane's VGPR value, whatever EXEC holds. The
-    /// lane select is taken modulo 64.
+    /// lane select is taken modulo the wave's lanes.
     fn read_lane(&mut self, inst: &Instruction) -> Option<Body> {
         self.cost.cross_lane += 1;
         let (dst, [src, select]) = one_destination(inst).ok()?;
@@ -2250,13 +2265,13 @@ lane_result[lane] = lane_bit(exec, named) ? ld({data}u + named) : 0u;
 written |= lane_mask(lane);
 }}
 ",
-            named_lane(address, offset)
+            named_lane(inst, address, offset)
         );
         Some(gathered(
             self.exec(),
             dst,
             &each_active_lane(&lane),
-            Some(PERMUTE_ACROSS_HALVES),
+            Some(permute_refusal(inst.wave)),
         ))
     }
 
@@ -2268,7 +2283,7 @@ written |= lane_mask(lane);
         let (dst, address, data) = (self.vgpr(dst)?, self.vgpr(address)?, self.vgpr(data)?);
         let send = format!(
             "{}else\n{{\nlane_received[named] = ld({data}u + lane);\n}}\n",
-            named_lane(address, offset)
+            named_lane(inst, address, offset)
         );
         let receive = "lane_result[lane] = lane_received[lane];\nwritten |= lane_mask(lane);\n";
         let lanes = format!(
@@ -2280,7 +2295,7 @@ written |= lane_mask(lane);
             self.exec(),
             dst,
             &lanes,
-            Some(PERMUTE_ACROSS_HALVES),
+            Some(permute_refusal(inst.wave)),
         ))
     }
 }
@@ -2639,11 +2654,17 @@ impl Emitter<'_> {
     }
 }
 
-/// Declares `named`, the lane a `ds_permute_b32`/`ds_bpermute_b32` address
-/// names, and refuses one in the other half; the caller adds the `else`.
-fn named_lane(address: usize, offset: u16) -> String {
+/// Declares `named`, the lane, modulo 64, the address of `inst`, a
+/// `ds_permute_b32` or `ds_bpermute_b32`, names, and refuses one outside
+/// the 32 lanes it reaches; the caller adds the `else`.
+fn named_lane(inst: &Instruction, address: usize, offset: u16) -> String {
+    // LANES is 64 in a wave of 64 lanes alone.
+    let most = match inst.wave {
+        Wave::Wave32 => "(2u * HALF_LANES)",
+        Wave::Wave64 => "LANES",
+    };
     format!(
-        "uint named = (ld({address}u + lane) + {offset}u) / PERMUTE_LANE_BYTES % LANES;
+        "uint named = (ld({address}u + lane) + {offset}u) / PERMUTE_LANE_BYTES % {most};
 if (named / HALF_LANES != lane / HALF_LANES)
 {{
 refused = 1u;
@@ -2729,8 +2750,8 @@ fn refusal_number(refusals: &[Refusal], refusal: Refusal) -> usize {
 
 /// A SOP1, SOP2, SOPC or SOPK instruction.
 fn scalar(inst: &Instruction, name: &str) -> Option<Body> {
-    if let Some((_, _, saved)) = EXEC_OPS.iter().find(|(n, _, _)| *n == name) {
-        return exec_op(inst, name, *saved);
+    if let Some((operation, _, saved)) = scalar::exec_op(inst) {
+        return exec_op(inst, operation, *saved);
     }
     match name {
         MOVE_CONSTANT => return move_constant(inst),
@@ -2770,18 +2791,21 @@ fn scalar(inst: &Instruction, name: &str) -> Option<Body> {
     })
 }
 
-/// An EXEC operation: the destination gets the old or the new EXEC, then
-/// EXEC and SCC are set.
+/// The EXEC operation `name` of `scalar::EXEC_OPS`: the destination gets
+/// the old or the new EXEC, then EXEC and SCC are set.
 fn exec_op(inst: &Instruction, name: &str, saved: Saved) -> Option<Body> {
     let kept = match saved {
         Saved::Before => "before",
         Saved::After => "after",
     };
+    let after = format!("{name}({}, before)", source(inst, Field::Ssrc0)?);
+    let after = match inst.wave {
+        // The operations that invert set bits past the wave's mask.
+        Wave::Wave32 => format!("uint2({after}.x, 0u)"),
+        Wave::Wave64 => after,
+    };
     Some(Body {
-        compute: format!(
-            "uint2 before = pair(EXEC);\nuint2 after = {name}({}, before);\n",
-            source(inst, Field::Ssrc0)?
-        ),
+        compute: format!("uint2 before = pair(EXEC);\nuint2 after = {after};\n"),
         commit: format!(
             "{}store_pair(EXEC, after);\nst(SCC, nonzero(after) ? 1u : 0u);\n",
             write(inst, destination(inst).ok()?, kept)?
@@ -2909,6 +2933,15 @@ fn read(inst: &Instruction, op: &Operand) -> Option<String> {
     Some(value(source, wide))
 }
 
+/// The VCC of a wave of size `wave` as a `uint2` expression: in one of 32
+/// lanes its low half alone.
+fn vcc_mask(wave: Wave) -> &'static str {
+    match wave {
+        Wave::Wave32 => "single(VCC)",
+        Wave::Wave64 => "pair(VCC)",
+    }
+}
+
 /// The value of `source` as a `uint2` expression: its low dword, or two
 /// dwords when `wide`.
 fn value(source: Source, wide: bool) -> String {
@@ -2921,7 +2954,7 @@ fn value(source: Source, wide: bool) -> String {
         Source::Register(Register::ExecHi) => format!("single({}u)", EXEC + 1),
         Source::Register(Register::M0) => format!("single({M0}u)"),
         Source::Register(Register::Null) => ZERO.to_string(),
-        Source::Vccz => "is_zero(pair(VCC))".to_string(),
+        Source::Vccz(wave) => format!("is_zero({})", vcc_mask(wave)),
         Source::Execz => "is_zero(pair(EXEC))".to_string(),
         Source::Scc => format!("single({SCC}u)"),
         Source::Constant(value) => {
@@ -2932,8 +2965,8 @@ fn value(source: Source, wide: bool) -> String {
 }
 
 /// The statements that write `uint2` variable `value` to scalar destination
-/// `op` of `inst`: its low dword, or both for a 64-bit or lane-mask
-/// operand. `null` drops it.
+/// `op` of `inst`: its low dword, or both for a wide operand
+/// (`Register::written`). `null` drops it.
 fn write(inst: &Instruction, op: &Operand, value: &str) -> Option<String> {
     let (register, wide) = Register::written(inst, op).ok()?;
     let low = |first: usize| {

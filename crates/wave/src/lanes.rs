@@ -6,12 +6,13 @@
 //! `ds_bpermute_b32` (refused where a lane names the other half).
 //!
 //! Across the halves: `v_readlane_b32`, `v_writelane_b32` and
-//! `v_readfirstlane_b32`, which ignore EXEC and address all 64 lanes.
+//! `v_readfirstlane_b32`, which ignore EXEC and address every lane of the
+//! wave. A wave of 32 lanes has the low half alone.
 
 use crate::access::{vgpr, DWORD_BITS};
 use crate::vector::{dpp16_ctrl, plain, split};
 use crate::{lane_set, Half, Refusal, Wave64, HALF_LANES, HALVES, LANES, QUAD_LANES};
-use anaconda_rdna::{Dpp16, Dpp8, DppCtrl, Instruction, Modifiers, Operand, Swizzle};
+use anaconda_rdna::{Dpp16, Dpp8, DppCtrl, Instruction, Modifiers, Operand, Swizzle, Wave};
 
 /// Lanes in a DPP row, and in each `v_permlane16_b32` group.
 pub const ROW_LANES: usize = 16;
@@ -39,6 +40,20 @@ pub const DPP8_INACTIVE_SOURCE: Refusal =
 /// whose address names a lane in the other half (see `permute_lane`).
 pub const PERMUTE_ACROSS_HALVES: Refusal =
     Refusal::Unestablished("a wave64 ds_permute_b32/ds_bpermute_b32 lane in the other half");
+
+/// What the interpreter gives one in a wave of 32 lanes whose address
+/// names, modulo 64, a lane past the wave (see `permute_lane`).
+pub const PERMUTE_PAST_WAVE: Refusal =
+    Refusal::Unestablished("a ds_permute_b32/ds_bpermute_b32 lane past a wave of 32 lanes");
+
+/// The refusal a permute of a wave of size `wave` gives a lane outside the
+/// 32 it reaches.
+pub fn permute_refusal(wave: Wave) -> Refusal {
+    match wave {
+        Wave::Wave32 => PERMUTE_PAST_WAVE,
+        Wave::Wave64 => PERMUTE_ACROSS_HALVES,
+    }
+}
 
 /// The lane of its half that `lane` reads under DPP16 control `ctrl`, or
 /// `None` when that falls outside its row.
@@ -130,11 +145,11 @@ impl Wave64 {
     }
 
     /// `v_readlane_b32`: one lane's VGPR value, whatever EXEC holds. The
-    /// lane select is taken modulo 64.
+    /// lane select is taken modulo the wave's lanes.
     pub(crate) fn read_lane(&mut self, inst: &Instruction) -> Result<(), Refusal> {
         plain(inst, 0)?;
         let (dst, [src, select]) = one_destination(inst)?;
-        let (half, lane) = Half::of(self.read(inst, select)? as usize % LANES);
+        let (half, lane) = Half::of(self.read(inst, select)? as usize % inst.wave.lanes());
         self.lane_to_scalar(inst, dst, src, half, lane)
     }
 
@@ -168,13 +183,13 @@ impl Wave64 {
     }
 
     /// `v_writelane_b32`: a scalar into one lane, whatever EXEC holds. The
-    /// lane select is taken modulo 64.
+    /// lane select is taken modulo the wave's lanes.
     pub(crate) fn write_lane(&mut self, inst: &Instruction) -> Result<(), Refusal> {
         plain(inst, 0)?;
         let (dst, [value, select]) = one_destination(inst)?;
         let reg = vgpr(dst)?;
         let value = self.read(inst, value)? as u32;
-        let (half, lane) = Half::of(self.read(inst, select)? as usize % LANES);
+        let (half, lane) = Half::of(self.read(inst, select)? as usize % inst.wave.lanes());
         self.set_vgpr_in(half, reg, lane, value);
         Ok(())
     }
@@ -245,7 +260,7 @@ impl Wave64 {
         let (dst, [address, data]) = one_destination(inst)?;
         let (dst, address, data) = (vgpr(dst)?, vgpr(address)?, vgpr(data)?);
         self.gather(dst, |wave, half, lane, exec| {
-            let source = permute_lane(wave.vgpr_in(half, address, lane), offset, half)?;
+            let source = permute_lane(inst, wave.vgpr_in(half, address, lane), offset, half)?;
             Ok(Some(if lane_set(exec, source) {
                 wave.vgpr_in(half, data, source)
             } else {
@@ -264,7 +279,7 @@ impl Wave64 {
         for half in Half::BOTH {
             let exec = half.bits(self.exec);
             for lane in (0..HALF_LANES).filter(|l| lane_set(exec, *l)) {
-                let target = permute_lane(self.vgpr_in(half, address, lane), offset, half)?;
+                let target = permute_lane(inst, self.vgpr_in(half, address, lane), offset, half)?;
                 received[half.index()][target] = self.vgpr_in(half, data, lane);
             }
         }
@@ -308,17 +323,25 @@ pub fn swizzle_pattern(offset: u16) -> Result<Swizzle, Refusal> {
     ))
 }
 
-/// The lane of `half` a `ds_permute_b32`/`ds_bpermute_b32` address names.
+/// The lane of `half` the address of `inst`, a `ds_permute_b32` or
+/// `ds_bpermute_b32`, names.
 ///
 /// The ISA takes the lane modulo 64, but on this hardware a wave64 permute
 /// is known to reach only its own half (compilers emulate a full-wave one).
 /// The two readings agree when the lane is in the same half; a lane in the
-/// other half is refused.
-fn permute_lane(address: u32, offset: u16, half: Half) -> Result<usize, Refusal> {
+/// other half is refused. So is one in a wave of 32 lanes, by its own name
+/// ([`permute_refusal`]): modulo 64 it is no lane of the wave, modulo 32 it
+/// is one.
+fn permute_lane(
+    inst: &Instruction,
+    address: u32,
+    offset: u16,
+    half: Half,
+) -> Result<usize, Refusal> {
     let lane = (address.wrapping_add(u32::from(offset)) / PERMUTE_LANE_BYTES) as usize % LANES;
     match Half::of(lane) {
         (named, lane) if named == half => Ok(lane),
-        _ => Err(PERMUTE_ACROSS_HALVES),
+        _ => Err(permute_refusal(inst.wave)),
     }
 }
 

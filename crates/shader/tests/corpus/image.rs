@@ -1,9 +1,14 @@
 //! Image accesses (docs/shader-draw-form.md §11.10): each loads its T#
 //! and its S# from the worlds' memory and runs over the images the world
-//! is given, textures on the GPU. Encodings by llvm-mc (gfx1030, wave64).
+//! is given, textures on the GPU, in waves of 64 lanes and of 32.
+//! Encodings by llvm-mc (gfx1030, the same for both).
 
 use super::{check, interpreted, memory, ALONE, ENDPGM, STEP_LIMIT};
-use anaconda_shader::{lower_compute, lower_lane, memory_image, Lowered, Region};
+use anaconda_rdna::Wave;
+use anaconda_shader::{
+    lower_compute_sized, lower_lane_with, memory_image, LaneLaunch, Lowered, Region,
+    COMPUTE_REGIONS_FIRST,
+};
 use anaconda_wave::fetch::unorm8;
 use anaconda_wave::image::{
     Image, Texture, CHANNELS, FORMAT_8_8_8_8_UNORM, IMG_2D, SEL_0, SEL_1, SEL_X,
@@ -237,6 +242,25 @@ fn between(lane: usize) -> [u32; 2] {
     [u, v].map(f32::to_bits)
 }
 
+/// `world`, whose every lane is launched, in waves of size `wave`: itself,
+/// or each half of its lanes as a wave of 32 (docs/shader-draw-form.md
+/// §12.4 step 88).
+pub fn waves_of(world: &Wave64, wave: Wave) -> Vec<Wave64> {
+    let firsts = (0..LANES).step_by(wave.lanes());
+    let waves = firsts.map(|first| {
+        let mut part = world.clone();
+        (part.wave, part.launched) = (wave, wave.lanes());
+        part.exec = world.exec >> first & u64::MAX >> (LANES - wave.lanes());
+        for reg in 0..=u8::MAX {
+            for lane in 0..wave.lanes() {
+                part.set_vgpr(reg, lane, world.vgpr(reg, first + lane));
+            }
+        }
+        part
+    });
+    waves.collect()
+}
+
 /// The waves each access is run on, by name, its S# `sampler`.
 pub fn worlds(sampler: [u32; 4]) -> Vec<(&'static str, Wave64)> {
     const SOME: u64 = 0x8001_0000_0420_0021;
@@ -366,17 +390,21 @@ pub fn named<'a>(lowered: &Lowered, wave: &'a Wave64) -> Vec<Option<&'a Image>> 
     image.collect()
 }
 
-/// How the interpreter ends each access through each S# on each world: the
-/// access, the S#, the world and the end.
-pub fn outcomes() -> Vec<[&'static str; 3]> {
+/// Each access, S# and world whose waves of size `wave` the interpreter
+/// refuses, or one of them.
+pub fn refused(wave: Wave) -> Vec<[&'static str; 3]> {
     let mut refused = Vec::new();
     for access in &ACCESSES {
         for (sampler, words) in access.samplers() {
-            for (name, mut wave) in worlds(*words) {
-                match interpreted(&mut wave, &access.program(), None) {
-                    Ok(_) => {}
-                    Err(Error::Refused { .. }) => refused.push([access.name, sampler, name]),
-                    Err(other) => panic!("{other}"),
+            for (name, world) in worlds(*words) {
+                let refuses =
+                    |mut wave: Wave64| match interpreted(&mut wave, &access.program(), None) {
+                        Ok(_) => false,
+                        Err(Error::Refused { .. }) => true,
+                        Err(other) => panic!("{other}"),
+                    };
+                if waves_of(&world, wave).into_iter().any(refuses) {
+                    refused.push([access.name, sampler, name]);
                 }
             }
         }
@@ -385,13 +413,14 @@ pub fn outcomes() -> Vec<[&'static str; 3]> {
 }
 
 /// Checks each access through each S# on each world, and [`SEVERAL`] on
-/// its own, and on some of its lanes each alone in a wave with no writable
-/// memory, as a pixel's or vertex's is: `run` runs the lowered shader on the
-/// states of some waves with the memory, the launch block and the images of
-/// [`named`], and gives the states back and the texels of each image stored
-/// to.
+/// its own, in waves of size `wave`, and on some of its lanes each alone in
+/// a wave with no writable memory, as a pixel's or vertex's is: `run` runs
+/// the lowered shader on the states of some waves with the memory, the
+/// launch block and the images of [`named`], and gives the states back and
+/// the texels of each image stored to.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn check_images(
+    wave: Wave,
     mut run: impl FnMut(
         &Lowered,
         &[u32],
@@ -421,7 +450,15 @@ pub fn check_images(
     }
     let several = several_worlds().into_iter();
     runs.extend(several.map(|(name, world)| (SEVERAL.to_vec(), name.to_string(), world)));
-    for (program, name, world) in runs {
+    let waves = runs.into_iter().flat_map(|(program, name, world)| {
+        let waves = waves_of(&world, wave).into_iter().enumerate();
+        waves.map(move |(n, wave)| (program.clone(), format!("{name}, wave {n}"), wave))
+    });
+    let lane = LaneLaunch {
+        wave,
+        ..LaneLaunch::default()
+    };
+    for (program, name, world) in waves {
         let mut compare = |lowered: &Lowered, waves: &[Wave64]| {
             let images = named(lowered, &world);
             let mut left = Vec::new();
@@ -442,7 +479,7 @@ pub fn check_images(
             );
             left
         };
-        let whole = lower_compute(&program, STEP_LIMIT);
+        let whole = lower_compute_sized(&program, wave, COMPUTE_REGIONS_FIRST, STEP_LIMIT);
         let left = compare(&whole, std::slice::from_ref(&world));
         let mut expected = world.clone();
         let _ = interpreted(&mut expected, &program, None);
@@ -458,7 +495,7 @@ pub fn check_images(
 
         let mut lanes = ALONE.map(|lane| world.alone(lane));
         lanes.iter_mut().for_each(|wave| wave.writable = false);
-        compare(&lower_lane(&program, STEP_LIMIT), &lanes);
+        compare(&lower_lane_with(&program, STEP_LIMIT, lane), &lanes);
     }
 }
 

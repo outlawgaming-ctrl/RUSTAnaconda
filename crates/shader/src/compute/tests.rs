@@ -450,6 +450,7 @@ fn the_compute_entry_gives_the_numbers_the_form_asks_for() {
     // v_mov_b32 v1, v2: the program names v1 and v2, not v0.
     let program = [0x7e02_0302, ENDPGM];
     let form = |threads, thread_numbers, group_numbers| GroupForm {
+        wave: Wave::Wave64,
         threads,
         thread_numbers,
         group_numbers,
@@ -516,6 +517,53 @@ fn the_compute_entry_launches_a_partial_groups_lanes_only() {
             Err(DrawError::GroupThreads(threads))
         );
     }
+}
+
+/// What this proves (§12.4 step 88): an entry of waves of 32 lanes holds
+/// and launches 32 lanes a wave, as many waves a group as its threads
+/// take, and is made for no other size.
+#[test]
+fn an_entry_of_waves_of_32_lanes_holds_and_launches_32_lanes_a_wave() {
+    // v_mov_b32 v1, v0, then v_readlane_b32 s5, v0, 33: a lane instruction
+    // and one that reads across lanes, both of which a wave not launched
+    // whole tests or refuses.
+    let program = [0x7e02_0300, 0xd760_0005, 0x0001_4300, ENDPGM];
+    let lowered = lower_compute_sized(&program, Wave::Wave32, COMPUTE_REGIONS_FIRST, STEP_LIMIT);
+    assert_eq!(lowered.stops(), []);
+    assert_eq!(lowered.layout.lanes(), 32);
+    assert_eq!(lowered.layout.wave_dwords(), SLOTS + 2 * 32, "v0 and v1");
+    let form = |threads: usize| GroupForm {
+        wave: Wave::Wave32,
+        ..threads.into()
+    };
+    let entry = |threads| lowered.compute_waves(form(threads)).unwrap();
+    for constant in ["LANES = 32u", "HELD = 32u", "LAUNCHED_HIGH = 0u"] {
+        assert!(entry(1).contains(&format!("static const uint {constant};")));
+    }
+    assert!(!entry(1).contains("if (outside_launched())"));
+    for (threads, waves, exec) in [
+        (1, 1, 1),
+        (32, 1, u32::MAX),
+        (33, 2, 1),
+        (72, 3, 0xff),
+        (256, 8, u32::MAX),
+    ] {
+        let hlsl = entry(threads);
+        let has = |name: &str, value: u32| {
+            hlsl.contains(&format!("static const uint {name} = {value}u;"))
+        };
+        assert!(has("LAUNCH_EXEC_LOW", exec) && has("LAUNCH_EXEC_HIGH", 0));
+        assert_eq!(has("GROUP_WAVES", waves), waves > 1, "{threads} threads");
+        // No wave before the last has an upper half either.
+        assert!(hlsl.contains("st(EXEC + 1u, LAUNCH_EXEC_HIGH);"), "{hlsl}");
+    }
+    assert_eq!(
+        lowered.compute_waves(form(257)),
+        Err(DrawError::GroupThreads(257))
+    );
+    assert_eq!(lowered.compute_waves(32), Err(DrawError::WaveSize(32)));
+    let wide = lower_compute(&program, STEP_LIMIT);
+    assert_eq!(wide.compute_waves(form(32)), Err(DrawError::WaveSize(64)));
 }
 
 /// `buffer_store_dword v4, off, s[0:3], s4 offset:8`: the plain form.

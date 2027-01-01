@@ -28,7 +28,7 @@ use crate::emit::Reached;
 use crate::provenance::{destinations, ImageSources};
 use crate::state::{COMPUTE_REGIONS, IMAGE_DWORDS, LAUNCH_IMAGES, T_DWORDS};
 use anaconda_rdna::table::Field;
-use anaconda_rdna::{Instruction, Value};
+use anaconda_rdna::{Instruction, Value, Wave};
 use anaconda_wave::access::{Register, Source};
 use anaconda_wave::image::{
     ImageAccess, ImageOp, ImageUse, Kept, CLAMP, FORMAT, ISOTROPY_LIMIT, SAMPLER_NOT_RUN,
@@ -36,7 +36,7 @@ use anaconda_wave::image::{
     XY_FILTER_ANISO_BILINEAR, XY_FILTER_BILINEAR, XY_FILTER_POINT, XY_MAG_FILTER, XY_MIN_FILTER,
 };
 use anaconda_wave::input::{Interpolated, Read};
-use anaconda_wave::scalar::EXEC_OPS;
+use anaconda_wave::scalar::exec_op;
 use anaconda_wave::{base_name, Refusal};
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -149,8 +149,9 @@ pub(crate) fn facts(
 ///   channel on I (`barycentrics`), with I unwritten before the p1 and J
 ///   before the p2;
 /// - EXEC is not written between the p1 and the p2, and between the p2 and
-///   the sample only narrowed (`s_and_b64 exec, exec, s[n:n+1]`), so a
-///   lane active at the sample ran both.
+///   the sample only narrowed (`s_and_b64 exec, exec, s[n:n+1]`, or
+///   `s_and_b32 exec_lo, exec_lo, sn` in a wave of 32 lanes), so a lane
+///   active at the sample ran both.
 pub(crate) fn coordinates(
     cases: &BTreeMap<usize, Reached>,
     at: usize,
@@ -237,23 +238,29 @@ fn writes_exec(inst: &Instruction) -> bool {
         Register::written(inst, op)
             .is_ok_and(|(register, _)| matches!(register, Register::ExecLo | Register::ExecHi))
     });
-    named || name.starts_with("v_cmpx") || EXEC_OPS.iter().any(|(op, _, _)| *op == name)
+    named || name.starts_with("v_cmpx") || exec_op(inst).is_some()
 }
 
-/// Whether `inst` is `s_and_b64 exec, exec, s` (either order): EXEC
-/// narrowed, never widened.
+/// Whether `inst` is `s_and_b64 exec, exec, s` (either order), or in a
+/// wave of 32 lanes `s_and_b32` of its one dword of EXEC: EXEC narrowed,
+/// never widened.
 fn narrows_exec(inst: &Instruction) -> bool {
+    let whole = inst.wave == Wave::Wave64;
     let is_exec = |op| {
         matches!(
             Source::of(inst, op),
-            Ok((Source::Register(Register::ExecLo), true))
+            Ok((Source::Register(Register::ExecLo), wide)) if wide == whole
         )
     };
     let [dst, a, b] = inst.operands.as_slice() else {
         return false;
     };
-    let to_exec = matches!(Register::written(inst, dst), Ok((Register::ExecLo, true)));
-    base_name(inst.info.name) == "s_and_b64" && to_exec && (is_exec(a) || is_exec(b))
+    let to_exec = matches!(
+        Register::written(inst, dst),
+        Ok((Register::ExecLo, wide)) if wide == whole
+    );
+    let name = base_name(inst.info.name);
+    matches!(name, "s_and_b32" | "s_and_b64") && to_exec && (is_exec(a) || is_exec(b))
 }
 
 /// The SRV register of the first image a program reads (`image0`), each

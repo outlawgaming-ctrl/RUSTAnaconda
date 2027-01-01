@@ -159,6 +159,15 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   interpolations), and that on gfx10 an instruction with a
   16-bit result leaves the other half of its register as it was.
 
+## LLVM "User Guide for AMDGPU Backend" (reference only)
+
+- Document: https://llvm.org/docs/AMDGPUUsage.html, read for behaviour only;
+  nothing of it is copied. Licence: Apache-2.0 WITH LLVM-exception.
+- Use: the fields of `COMPUTE_PGM_RSRC2` and the order of the launch SGPRs
+  and VGPRs (`compute::GroupForm`, docs/shader-draw-form.md §12.4 step 82),
+  and that a program says by itself whether its waves are of 32 lanes
+  (`ENABLE_WAVEFRONT_SIZE32`, step 88).
+
 ## iced-x86
 
 - Project: https://github.com/icedland/iced (x86/x64 decoder)
@@ -508,6 +517,14 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   `IMAGE_GATHER4_LZ`. It does not say what an access past an edge does nor
   the order of a gather's texels: those are the Direct3D specification's
   above.
+- Use, for waves of 32 lanes (`Wave64::wave`; docs/shader-draw-form.md
+  §12.4 step 88): sections 2.1, 3.3, 3.9 and 6.2.3 (a program is compiled
+  for one wave size; in a wave of 32 lanes the upper halves of EXEC and VCC
+  are not used, and EXECZ and VCCZ follow the lower ones; which operands are
+  lane masks), and the entries of `V_READLANE_B32`, `V_WRITELANE_B32` (the
+  lane modulo the wave's size), `V_MBCNT_HI_U32_B32` and the 32-bit
+  `S_*_SAVEEXEC` and `S_*_WREXEC`. The guide does not say what a read of
+  EXEC's upper half gives there, so it is refused (`access::EXEC_UPPER`).
 - The sentence under LLVM llvm-mc above ("no AMD manual text or table was
   read or copied") is about `crates/rdna`'s tables and still holds for
   them.

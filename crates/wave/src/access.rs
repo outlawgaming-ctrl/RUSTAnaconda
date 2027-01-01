@@ -7,7 +7,7 @@
 
 use crate::{float, Half, Refusal, Wave64};
 use anaconda_rdna::table::LiteralClass;
-use anaconda_rdna::{Instruction, Operand, Special, Value};
+use anaconda_rdna::{Instruction, Operand, Special, Value, Wave};
 
 /// Bits in a dword.
 pub const DWORD_BITS: u32 = 32;
@@ -17,6 +17,12 @@ pub(crate) const LOW_DWORD: u64 = 0xffff_ffff;
 const DWORD_SIGN: u32 = 1 << 31;
 /// Dwords in a 64-bit operand.
 const PAIR: u8 = 2;
+
+/// What the interpreter gives an instruction of a wave of 32 lanes that
+/// names EXEC's upper half: the vendor's guide says such a wave ignores it
+/// (CREDITS.md), and not what a read of it gives. VCC's upper half is an
+/// ordinary register there, which the guide keeps in the SGPR file.
+pub const EXEC_UPPER: Refusal = Refusal::Unestablished("EXEC's upper half in a wave of 32 lanes");
 
 /// A scalar register the interpreter reads and writes. An operand of two
 /// dwords names the register and the dword after it.
@@ -40,10 +46,11 @@ pub enum Register {
 
 impl Register {
     /// The register scalar destination `op` of `inst` names, and whether
-    /// the operand is two dwords (a 64-bit operand or a lane mask).
+    /// the operand is two dwords (a 64-bit operand, or a lane mask in a
+    /// wave of 64 lanes).
     pub fn written(inst: &Instruction, op: &Operand) -> Result<(Register, bool), Refusal> {
         let wide = wide(inst, op)?;
-        match named(&op.value)? {
+        match named(inst, &op.value, wide)? {
             Some(Source::Register(register)) => Ok((register, wide)),
             _ => Err(Refusal::Operand),
         }
@@ -55,8 +62,9 @@ impl Register {
 pub enum Source {
     /// A register.
     Register(Register),
-    /// 1 when VCC is zero.
-    Vccz,
+    /// 1 when VCC is zero, in a wave of this size: a wave of 32 lanes
+    /// looks at its low half alone.
+    Vccz(Wave),
     /// 1 when EXEC is zero.
     Execz,
     /// SCC.
@@ -67,10 +75,10 @@ pub enum Source {
 
 impl Source {
     /// What scalar operand `op` of `inst` reads, and whether the operand is
-    /// two dwords (a 64-bit operand or a lane mask).
+    /// two dwords (a 64-bit operand, or a lane mask in a wave of 64 lanes).
     pub fn of(inst: &Instruction, op: &Operand) -> Result<(Source, bool), Refusal> {
         let wide = wide(inst, op)?;
-        let source = match (named(&op.value)?, &op.value) {
+        let source = match (named(inst, &op.value, wide)?, &op.value) {
             (Some(source), _) => source,
             (None, Value::InlineInt(n)) if wide => Source::Constant(i64::from(*n) as u64),
             (None, Value::InlineInt(n)) => Source::Constant(i64::from(*n) as u64 & LOW_DWORD),
@@ -88,19 +96,26 @@ impl Source {
     }
 }
 
-/// The register or special value `value` names; `None` for anything else.
-fn named(value: &Value) -> Result<Option<Source>, Refusal> {
+/// The register or special value operand value `value` of `inst`, two
+/// dwords when `wide`, names; `None` for anything else.
+fn named(inst: &Instruction, value: &Value, wide: bool) -> Result<Option<Source>, Refusal> {
     Ok(Some(match *value {
         Value::Sgpr {
             first, misaligned, ..
         } => Source::Register(Register::Sgpr(first_sgpr(first, misaligned)?)),
-        Value::Special { reg, .. } => special(reg)?,
+        Value::Special { reg, .. } => {
+            let upper = reg == Special::ExecHi || reg == Special::ExecLo && wide;
+            if upper && inst.wave == Wave::Wave32 {
+                return Err(EXEC_UPPER);
+            }
+            special(reg, inst.wave)?
+        }
         _ => return Ok(None),
     }))
 }
 
-/// What a special register reads.
-fn special(reg: Special) -> Result<Source, Refusal> {
+/// What a special register reads in a wave of size `wave`.
+fn special(reg: Special, wave: Wave) -> Result<Source, Refusal> {
     Ok(match reg {
         Special::VccLo => Source::Register(Register::VccLo),
         Special::VccHi => Source::Register(Register::VccHi),
@@ -108,7 +123,7 @@ fn special(reg: Special) -> Result<Source, Refusal> {
         Special::ExecHi => Source::Register(Register::ExecHi),
         Special::M0 => Source::Register(Register::M0),
         Special::Null => Source::Register(Register::Null),
-        Special::Vccz => Source::Vccz,
+        Special::Vccz => Source::Vccz(wave),
         Special::Execz => Source::Execz,
         Special::Scc => Source::Scc,
         _ => return Err(Refusal::Operand),
@@ -139,7 +154,7 @@ impl LaneSource {
 
 impl Wave64 {
     /// The value of scalar operand `op` of `inst`: one dword, or two for a
-    /// 64-bit or lane-mask operand, zero-extended.
+    /// wide operand ([`Source::of`]), zero-extended.
     pub(crate) fn read(&self, inst: &Instruction, op: &Operand) -> Result<u64, Refusal> {
         let (source, wide) = Source::of(inst, op)?;
         Ok(self.value(source, wide))
@@ -158,7 +173,7 @@ impl Wave64 {
             Source::Register(Register::ExecHi) => self.exec >> DWORD_BITS,
             Source::Register(Register::M0) => u64::from(self.m0),
             Source::Register(Register::Null) => 0,
-            Source::Vccz => u64::from(self.vcc == 0),
+            Source::Vccz(wave) => u64::from(self.vcc_zero(wave)),
             Source::Execz => u64::from(self.exec == 0),
             Source::Scc => u64::from(self.scc),
             Source::Constant(value) => value,
@@ -170,8 +185,17 @@ impl Wave64 {
         }
     }
 
+    /// Whether the VCC of a wave of size `wave` is zero: in one of 32 lanes
+    /// its low half alone.
+    pub(crate) fn vcc_zero(&self, wave: Wave) -> bool {
+        match wave {
+            Wave::Wave32 => self.vcc as u32 == 0,
+            Wave::Wave64 => self.vcc == 0,
+        }
+    }
+
     /// Writes `value` to scalar destination `op` of `inst`: its low dword,
-    /// or both for a 64-bit or lane-mask operand. `null` drops it.
+    /// or both for a wide operand ([`Register::written`]). `null` drops it.
     pub(crate) fn write(
         &mut self,
         inst: &Instruction,
@@ -242,14 +266,14 @@ pub fn vgpr(op: &Operand) -> Result<u8, Refusal> {
     }
 }
 
-/// Whether `op` holds two dwords in a wave of 64: a 64-bit operand or a
-/// lane mask. Wider scalar tuples are not modelled.
+/// Whether `op` holds two dwords: a 64-bit operand, or a lane mask in a
+/// wave of 64 lanes. Wider scalar tuples are not modelled.
 fn wide(inst: &Instruction, op: &Operand) -> Result<bool, Refusal> {
     let Some(slot) = inst.info.slot(op.field) else {
         return Ok(false);
     };
     match slot.dwords {
-        _ if slot.lane_mask => Ok(true),
+        _ if slot.lane_mask => Ok(inst.wave.mask_dwords() == PAIR),
         0 | 1 => Ok(false),
         PAIR => Ok(true),
         _ => Err(Refusal::Operand),

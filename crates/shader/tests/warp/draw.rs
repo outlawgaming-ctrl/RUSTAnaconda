@@ -11,7 +11,7 @@
 
 use super::image::table;
 use super::{compile, turn, uploaded};
-use crate::corpus::{PIXEL_SHAPE, STEP_LIMIT, VERTEX_SHAPE};
+use crate::corpus::{program_of, PIXEL_SHAPE, STEP_LIMIT, VERTEX_SHAPE};
 use anaconda_d3d12::gpu::blit::{blob_bytes, buffer_desc, committed, texture_desc, transition};
 use anaconda_d3d12::gpu::draw::{
     pipeline, root_signature, DrawPipelines, Targets, GEOMETRY_STOPS_ROOT, IMAGE_ROOT, LAUNCH_ROOT,
@@ -26,7 +26,7 @@ use anaconda_memory::list::replay::Unresolved;
 use anaconda_memory::{Descriptions, DrawPipeline};
 use anaconda_pipeline::launch::LaunchRefusal;
 use anaconda_pipeline::{Carried, OPAQUE};
-use anaconda_rdna::{EXP_PARAM_FIRST, EXP_POS_FIRST};
+use anaconda_rdna::{Wave, EXP_PARAM_FIRST, EXP_POS_FIRST};
 use anaconda_shader::{
     give_images, lower_lane, lower_lane_with, memory_image, rectangle, triangle, ColourTarget,
     DrawStop, GeometryStop, LaneLaunch, Launch, Linkage, Lowered, PixelLaunch, Region, Stop,
@@ -774,20 +774,25 @@ const INTERPOLATING: &[u32] = &[
 const TINY: u32 = 0x0100_0000;
 const TINY_NEXT: u32 = TINY + 1;
 
-/// A pixel program and how its attribute is set up from three vertices'
-/// dwords of a channel.
-type Interpolating = (&'static [u32], fn([u32; 3]) -> Result<[u32; 3], Refusal>);
+/// The size of a pixel's waves, its program ([`program_of`] that size) and
+/// how its attribute is set up from three vertices' dwords of a channel.
+type Interpolating = (
+    Wave,
+    &'static [u32],
+    fn([u32; 3]) -> Result<[u32; 3], Refusal>,
+);
 
 /// The interpreter's pixel of `program` given barycentrics `i` and `j` and
 /// attribute 0 set up by `set_up` from the vertices' `parameters`: its
 /// colour's dwords.
 fn interpolated(
     memory: &Memory,
-    (program, set_up): Interpolating,
+    (size, program, set_up): Interpolating,
     [i, j]: [u32; 2],
     parameters: [[u32; 4]; 3],
 ) -> [u32; CHANNELS] {
     let mut wave = launched(memory);
+    wave.wave = size;
     wave.pixel_quads = true;
     wave.set_vgpr(0, 0, i);
     wave.set_vgpr(1, 0, j);
@@ -799,7 +804,8 @@ fn interpolated(
             wave.set_attribute_param(0, chan, param, 0, value);
         }
     }
-    wave.run(program, u64::from(STEP_LIMIT)).unwrap();
+    let program = program_of(program, size);
+    wave.run(&program, u64::from(STEP_LIMIT)).unwrap();
     match meaning(&wave.exports[&0], 0, ColourFormat::Abgr32) {
         Ok(Output::Colour(colour)) => colour.map(|c| c.unwrap_or(0)),
         other => panic!("pixel at {i:#x}, {j:#x}: {other:?}"),
@@ -844,11 +850,13 @@ fn draws_its_barycentrics(
     corners: ([u32; 3], [u32; 3]),
 ) -> (Lowered, Draw) {
     let vs = lower_lane(VERTEX_SHAPE, STEP_LIMIT);
+    let (wave, program, _) = interpolating;
     let quads = LaneLaunch {
+        wave,
         pixel_quads: true,
         ..LaneLaunch::default()
     };
-    let ps = lower_lane_with(interpolating.0, STEP_LIMIT, quads);
+    let ps = lower_lane_with(&program_of(program, wave), STEP_LIMIT, quads);
     let bound = uploaded(gpu.device(), &memory_image(memory));
     let launch = PixelLaunch {
         barycentrics: Some(0),
@@ -900,7 +908,10 @@ fn a_half_float_pixel_draws_what_the_interpreter_gives_its_barycentrics() {
         })
     };
     let corners = (place(TRIANGLE), place(RECTANGLES[2]));
-    draws_its_barycentrics(&gpu, &memory, (INTERPOLATING_HALVES, setup_halves), corners);
+    for wave in [Wave::Wave64, Wave::Wave32] {
+        let interpolating = (wave, INTERPOLATING_HALVES, setup_halves as _);
+        draws_its_barycentrics(&gpu, &memory, interpolating, corners);
+    }
 }
 
 #[test]
@@ -933,7 +944,8 @@ fn an_interpolating_pixel_draws_what_the_interpreter_gives_its_barycentrics() {
         [(f32::INFINITY, -1.0), (f32::INFINITY, 1.0), (0.0, 0.0)],
     );
     let corners = (drawn_whole, rectangle_corners);
-    let (ps, draw) = draws_its_barycentrics(&gpu, &memory, (INTERPOLATING, setup), corners);
+    let (ps, draw) =
+        draws_its_barycentrics(&gpu, &memory, (Wave::Wave64, INTERPOLATING, setup), corners);
     let clear = [CLEAR.to_bits(); CHANNELS];
     // A difference the interpreter refuses drops the primitive, counted by
     // its reason, and none of its pixels is drawn.
@@ -962,7 +974,7 @@ fn an_interpolating_pixel_draws_what_the_interpreter_gives_its_barycentrics() {
 /// the title's S# (aniso bilinear, wrap) into s[16:19], `s_waitcnt
 /// lgkmcnt(0)`, `image_sample v[11:12], v[2:3], s[4:11], s[16:19]
 /// dmask:0x3` (2D), `exp mrt0 v0, v1, v11, v12 done vm`, `s_endpgm`.
-/// Encodings by llvm-mc (gfx1030, wave64).
+/// Encodings by llvm-mc (gfx1030, the same in waves of 64 lanes and of 32).
 const SAMPLING: &[u32] = &[
     0xbe81_0380,
     0xf40c_0100,
@@ -1141,6 +1153,14 @@ fn a_sampling_pixel_draws_what_the_interpreter_samples() {
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
+    for wave in [Wave::Wave64, Wave::Wave32] {
+        samples_in_waves_of(&gpu, wave);
+    }
+}
+
+/// Draws [`SAMPLING`] in waves of `size` and checks each pixel drawn
+/// against the interpreter's for the barycentrics it exports.
+fn samples_in_waves_of(gpu: &GpuContext, size: Wave) {
     // The T# at the memory's first dword, the vertices after it.
     let mut memory = Memory {
         base: MEMORY_BASE,
@@ -1157,9 +1177,11 @@ fn a_sampling_pixel_draws_what_the_interpreter_samples() {
         placed(&mut memory, *index, at);
     }
     let mut wave = launched(&memory);
+    wave.wave = size;
     wave.sgprs[0] = (MEMORY_BASE as u32).wrapping_sub(T_OFFSET);
     let vs = lower_lane(VERTEX_SHAPE, STEP_LIMIT);
     let quads = LaneLaunch {
+        wave: size,
         pixel_quads: true,
         barycentrics: Some(0),
     };
@@ -1171,7 +1193,7 @@ fn a_sampling_pixel_draws_what_the_interpreter_samples() {
     };
     let texels = sampled_texels();
     let texture = texture_of(
-        &gpu,
+        gpu,
         texels.as_flattened(),
         (IMAGE_SIDE, IMAGE_SIDE),
         DXGI_FORMAT_R32G32B32A32_FLOAT,
@@ -1181,14 +1203,14 @@ fn a_sampling_pixel_draws_what_the_interpreter_samples() {
         ),
     );
     let draw = Draw::with(
-        &gpu,
+        gpu,
         &vs,
         &ps,
         &memory,
         bound,
         (launch, ColourFormat::Abgr32),
     )
-    .sampling(&gpu, &vs, (&wave, &memory), words, texture);
+    .sampling(gpu, &vs, (&wave, &memory), words, texture);
     let image = Image {
         t: words,
         width: IMAGE_SIDE,
@@ -1200,7 +1222,7 @@ fn a_sampling_pixel_draws_what_the_interpreter_samples() {
     let step = 1.0 / SIZE as f32;
     let derivatives = [0.0, step, step, 0.0];
     let parameters = indices.map(|i| vertex(&memory, i).1);
-    let drawn = draw.triangles(&gpu, &indices, &OPAQUE);
+    let drawn = draw.triangles(gpu, &indices, &OPAQUE);
     let clear = [CLEAR.to_bits(); CHANNELS];
     let covered: Vec<&[u32; CHANNELS]> = drawn.pixels.iter().filter(|p| **p != clear).collect();
     assert!(covered.len() > 4, "{} pixels", covered.len());

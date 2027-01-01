@@ -23,13 +23,15 @@
 //! Dispatches of groups in x, y and z, of threads in one to three
 //! dimensions, launch and run each thread as the interpreter does
 //! (§12.4 step 82).
+//! Passes of groups of one to eight waves of 32 lanes, by FXC and by DXC,
+//! leave what the interpreter does (§12.4 step 88).
 
 use super::{compile, run_writing, turn, wide_root_signature};
 use crate::corpus::compute::{
     appended, counted_by_reason, grid_program, head, interpreted_grid, interpreted_groups,
-    interpreted_threads, interpreted_within, many_instances, region_images, region_wave,
-    regions_interpreted_within, stopped_by_reason, Group, APPEND_ENTRIES, GRIDS, GROUPS,
-    GROUP_APPENDS, GROUP_EXCHANGE, GROUP_FLAGS, GROUP_GATHERS, GROUP_PAIRS, GROUP_SGPR,
+    interpreted_threads, interpreted_within, many_instances, narrow_passes, region_images,
+    region_wave, regions_interpreted_within, stopped_by_reason, Group, APPEND_ENTRIES, GRIDS,
+    GROUPS, GROUP_APPENDS, GROUP_EXCHANGE, GROUP_FLAGS, GROUP_GATHERS, GROUP_PAIRS, GROUP_SGPR,
     GROUP_STOPS, GROUP_WAITS, GROUP_WAITS_STEP_LIMIT, GROUP_WRITES, LAST_REGION_COPY, REFUSED_SINE,
     REGIONS, THREE_REGION_WRITES,
 };
@@ -41,9 +43,9 @@ use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::{require_dxc, require_gpu};
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_shader::{
-    lower_compute, lower_compute_shared, lower_compute_wide, memory_image, shape_table_entries,
-    DrawStop, GroupForm, Lowered, Region, Stop, COMPUTE_REGIONS, ENTRY, FXC_SHAPE_ENTRIES, PROFILE,
-    STATIC_SHAPE_BYTES,
+    lower_compute, lower_compute_shared, lower_compute_sized, lower_compute_wide, memory_image,
+    shape_table_entries, DrawStop, GroupForm, Lowered, Region, Stop, COMPUTE_REGIONS,
+    COMPUTE_REGIONS_FIRST, ENTRY, FXC_SHAPE_ENTRIES, PROFILE, STATIC_SHAPE_BYTES,
 };
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::memory::Memory;
@@ -574,9 +576,44 @@ fn a_group_pass_compiled_by_dxc_leaves_what_the_group_interpreter_does() {
     group_passes_as_interpreted(&gpu, |hlsl| dxc.compile(hlsl, ENTRY, target).unwrap());
 }
 
+/// Checks WARP passes of groups in waves of 32 lanes ([`narrow_passes`])
+/// against the interpreter's (§12.4 step 88), each entry compiled by
+/// `compile`.
+fn narrow_passes_as_interpreted(gpu: &GpuContext, compile: impl Fn(&str) -> Vec<u8>) {
+    for (program, form, groups) in narrow_passes() {
+        let lowered = lower_compute_sized(program, form.wave, COMPUTE_REGIONS_FIRST, STEP_LIMIT);
+        let code = compile(&lowered.compute_waves(form).unwrap());
+        let passed = group_pass(gpu, &lowered, &code, form.waves(), groups);
+        let interpreted = interpreted_grid(program, form, groups, STEP_LIMIT);
+        compared(&lowered, &passed, interpreted);
+    }
+}
+
+#[test]
+fn a_pass_of_waves_of_32_lanes_compiled_by_fxc_leaves_what_the_interpreter_does() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    narrow_passes_as_interpreted(&gpu, |hlsl| {
+        blob_bytes(&compile(hlsl, PROFILE).unwrap()).to_vec()
+    });
+}
+
+#[test]
+fn a_pass_of_waves_of_32_lanes_compiled_by_dxc_leaves_what_the_interpreter_does() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let dxc = require_dxc!(dxc::loaded());
+    let target = dxc_profile(PROFILE).unwrap();
+    narrow_passes_as_interpreted(&gpu, |hlsl| dxc.compile(hlsl, ENTRY, target).unwrap());
+}
+
 /// What this proves (§12.4 step 82): each thread of a dispatch of groups
 /// in x, y and z is launched with the numbers the interpreter gives it,
-/// and stores where the interpreter's does, by FXC.
+/// and stores where the interpreter's does, by FXC, in both wave sizes.
 #[test]
 fn a_pass_of_groups_in_y_and_z_leaves_what_the_interpreter_does() {
     let _turn = turn();
@@ -585,9 +622,9 @@ fn a_pass_of_groups_in_y_and_z_leaves_what_the_interpreter_does() {
             .and_then(|adapter| GpuContext::new(&adapter)));
     for (form, groups) in GRIDS {
         let program = grid_program(form, groups);
-        let lowered = lower_compute(&program, STEP_LIMIT);
-        let waves = form.threads_in_all().div_ceil(LANES);
-        let passed = group_pass(&gpu, &lowered, &fxc_code(&lowered, form), waves, groups);
+        let lowered = lower_compute_sized(&program, form.wave, COMPUTE_REGIONS_FIRST, STEP_LIMIT);
+        let code = fxc_code(&lowered, form);
+        let passed = group_pass(&gpu, &lowered, &code, form.waves(), groups);
         let interpreted = interpreted_grid(&program, form, groups, STEP_LIMIT);
         compared(&lowered, &passed, interpreted);
     }

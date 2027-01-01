@@ -1134,7 +1134,7 @@ fn counts_of(program: &[u32], lowered: &Lowered, group: impl Into<GroupForm>) ->
         images: lowered.images().to_vec(),
         program: program.to_vec(),
         wave_dwords: lowered.layout.wave_dwords(),
-        waves_a_group: group.threads_in_all().div_ceil(GROUP_THREADS),
+        waves_a_group: group.waves(),
         stop_names: draw_stop_names(lowered.stops()),
         not_given_stops: not_given_stop_slots(lowered.stops()),
         shape_image: lowered.shape_image().0.to_vec(),

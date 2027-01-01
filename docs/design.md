@@ -95,7 +95,9 @@ one shared pool work on that split without copying everything every frame.
   still compiling is counted, and the count must reach zero with preload.
 - wave64: each console wave runs as two host wave32 halves (or one host lane
   for console lanes t and t+32), with exact lane masks and cross-lane
-  operations. There is no approximate form, not even as a fallback. The
+  operations. A program whose record marks it for waves of 32 lanes runs as
+  such waves (docs/shader-draw-form.md §12.4 step 88). There is no
+  approximate form, not even as a fallback. The
   exact form is known to be costly, so its cost is designed for from the
   start (measured per program, with the translator's choices shared by every
   program) rather than avoided with a cheaper wrong path.

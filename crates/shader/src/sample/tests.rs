@@ -63,7 +63,13 @@ fn title_shaped(before: &[u32]) -> Vec<u32> {
 /// `program` lowered as the pixel entry lowers it: quads, I and J in v0
 /// and v1.
 fn pixel(program: &[u32]) -> Lowered {
+    pixel_of(program, Wave::Wave64)
+}
+
+/// [`pixel`] of a wave of `wave`.
+fn pixel_of(program: &[u32], wave: Wave) -> Lowered {
     let launch = LaneLaunch {
+        wave,
         pixel_quads: true,
         barycentrics: Some(0),
     };
@@ -192,7 +198,7 @@ fn each_link_of_the_interpolation_chain_is_needed_for_its_footprint() {
         p.insert(at, inst);
         p
     };
-    let broken: [(&str, Vec<u32>); 10] = [
+    let broken: [(&str, Vec<u32>); 12] = [
         // v_mov_b32 v1, v4 between u's p1 and p2: J is not as given.
         ("J rewritten before p2", between_u(0x7e02_0304)),
         // s_mov_b64 exec, s[12:13] between u's p1 and p2.
@@ -219,6 +225,10 @@ fn each_link_of_the_interpolation_chain_is_needed_for_its_footprint() {
         }),
         // s_mov_b64 exec, s[12:13]: EXEC widened before the sample.
         ("exec set", title_shaped(&[0xbefe_040c])),
+        // s_or_b64 exec, exec, s[12:13]: the lanes an `if` left out again.
+        ("exec widened", title_shaped(&[0x88fe_0c7e])),
+        // s_and_b64 exec, s[12:13], s[12:13]: of no mask that is EXEC.
+        ("exec replaced", title_shaped(&[0x87fe_0c0c])),
         ("p1 on J", {
             let mut p = title_shaped(&[]);
             let at = p.iter().position(|&w| w == U[0]).unwrap();
@@ -252,6 +262,7 @@ fn each_link_of_the_interpolation_chain_is_needed_for_its_footprint() {
         LaneLaunch {
             pixel_quads: true,
             barycentrics: None,
+            ..LaneLaunch::default()
         },
     );
     assert!(!analytic(&flat));
@@ -421,4 +432,38 @@ fn a_store_in_a_wave_without_writable_memory_is_refused_by_name() {
     let lowered = pixel(&program);
     assert!(refusals(&lowered).contains(&READ_ONLY));
     assert!(lowered.images().is_empty());
+}
+
+#[test]
+fn a_pixel_of_waves_of_32_lanes_samples_by_its_one_dword_of_exec() {
+    // s_mov_b32 s12, exec_lo; s_wqm_b32 exec_lo, exec_lo;
+    // s_and_b32 exec_lo, exec_lo, s12.
+    let narrow = |before: &[u32]| -> Vec<u32> {
+        let narrowed = |word| match word {
+            0xbe8c_047e => 0xbe8c_037e,
+            0xbefe_0a7e => 0xbefe_097e,
+            NARROW => NARROW_LOW,
+            word => word,
+        };
+        title_shaped(before).into_iter().map(narrowed).collect()
+    };
+    const NARROW_LOW: u32 = 0x877e_0c7e;
+    let shaped = pixel_of(&narrow(&[]), Wave::Wave32);
+    assert_eq!(shaped.images(), pixel(&title_shaped(&[])).images());
+    assert!(analytic(&shaped));
+    for (why, before) in [
+        ("s_or_saveexec_b32 s20, -1", 0xbe94_3dc1),
+        ("s_or_b32 exec_lo, exec_lo, s12", 0x887e_0c7e),
+        ("s_and_b32 exec_lo, s12, s12", 0x877e_0c0c),
+    ] {
+        // Each may give it lanes back before the sample.
+        let widened = pixel_of(&narrow(&[before]), Wave::Wave32);
+        assert!(!widened.images().is_empty(), "{why}");
+        assert!(!analytic(&widened), "{why}");
+        assert!(refusals(&widened).contains(&LOD_FROM_QUAD), "{why}");
+    }
+    // In a wave of 64 lanes that dword is half of EXEC.
+    let half = pixel(&title_shaped(&[NARROW_LOW]));
+    assert!(!half.images().is_empty());
+    assert!(!analytic(&half));
 }

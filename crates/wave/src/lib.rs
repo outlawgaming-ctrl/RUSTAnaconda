@@ -12,6 +12,11 @@
 //! `v_permlanex16_b32`, `ds_swizzle_b32`, `ds_permute_b32`,
 //! `ds_bpermute_b32`) stays inside its half.
 //!
+//! A program compiled for waves of 32 lanes runs as one
+//! ([`Wave64::wave`]): its lane masks are one dword, it has the low half
+//! alone, and the upper half of EXEC stays 0. Each rule that differs reads
+//! the size from the decoded instruction.
+//!
 //! Its results are the reference the generated shaders of step 5 are
 //! checked against, so it is exact or it refuses: an opcode, modifier or
 //! operand it does not run, and any case whose hardware result is not
@@ -105,7 +110,7 @@ use std::collections::BTreeMap;
 pub const HALF_LANES: usize = 32;
 /// Wave32 halves in the wave.
 const HALVES: usize = 2;
-/// Lanes in the wave.
+/// Lanes in a wave of 64, the most a wave has.
 pub const LANES: usize = HALVES * HALF_LANES;
 /// SGPRs addressed by number: s0..s105.
 pub const SGPRS: usize = SGPR_LAST as usize + 1;
@@ -124,12 +129,16 @@ pub fn branch_target(at: usize, next: usize, dwords: i16, len: usize) -> Result<
         .ok_or(Error::BranchOutside { offset: at, target })
 }
 
-/// One wave of 64 lanes, as two wave32 halves.
+/// One wave of 64 lanes, as two wave32 halves, or of 32, as the low one.
 ///
 /// A new wave has every register zero and no lane active: set EXEC and the
 /// inputs, then [`run`](Wave64::run) a program.
 #[derive(Clone)]
 pub struct Wave64 {
+    /// The wave size its programs are compiled for, by which they are
+    /// decoded. A wave of 32 lanes holds them in lanes 0 to 31; its lanes
+    /// past them are never active, and `launched` is at most 32.
+    pub wave: Wave,
     /// s0..s105.
     pub sgprs: [u32; SGPRS],
     /// VCC; lane `n` is bit `n`.
@@ -168,8 +177,9 @@ pub struct Wave64 {
     /// bound and read 0 ([`memory`]): the zero is the RDNA3 and RDNA4
     /// guides' rule, so an approximation, counted.
     pub past_bound_zeroed: u64,
-    /// How many lanes the wave was launched with, from lane 0: all 64, or
-    /// fewer for the wave of a draw's one vertex or pixel (see [`launch`]).
+    /// How many lanes the wave was launched with, from lane 0: all of its
+    /// size's, or fewer for the wave of a draw's one vertex or pixel (see
+    /// [`launch`]).
     pub launched: usize,
     /// Whether the wave is a pixel's, whose launched lanes' quads hold
     /// helper lanes (see [`launch`]).
@@ -308,12 +318,13 @@ impl Default for Wave64 {
 }
 
 impl Wave64 {
-    /// A wave with every register zero and no lane active.
+    /// A wave of 64 lanes with every register zero and no lane active.
     pub fn new() -> Wave64 {
         let half = HalfLanes {
             vgprs: vec![[0; HALF_LANES]; VGPRS],
         };
         Wave64 {
+            wave: Wave::Wave64,
             sgprs: [0; SGPRS],
             vcc: 0,
             exec: 0,
@@ -452,7 +463,7 @@ impl Wave64 {
         place: jump::Place,
     ) -> Result<Stepped, Error> {
         let (program, at) = (code.run(place.run), place.at);
-        let (inst, len) = decode_wave(program, at, Wave::Wave64).map_err(Error::Decode)?;
+        let (inst, len) = decode_wave(program, at, self.wave).map_err(Error::Decode)?;
         let refused = |refusal| Error::Refused {
             offset: at,
             instruction: inst.to_string(),
@@ -492,7 +503,7 @@ impl Wave64 {
     /// The refusal `inst` gets whatever the wave holds: for its opcode, a
     /// modifier, or what an operand names. `None` when the interpreter runs
     /// it, which leaves only the refusals that depend on the wave's values
-    /// ([`lanes::DPP8_INACTIVE_SOURCE`], [`lanes::PERMUTE_ACROSS_HALVES`],
+    /// ([`lanes::DPP8_INACTIVE_SOURCE`], [`lanes::permute_refusal`]'s,
     /// [`vector::MASK_BIT_OF_DISABLED_LANE`],
     /// those of float arithmetic ([`float::REFUSALS`]),
     /// [`input::NOT_THE_PRIM_MASK`], [`export::REPEATED`],

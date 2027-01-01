@@ -742,7 +742,8 @@ pub struct Arguments {
     /// the fetch (`Hatch::VertexFetchAssumed`).
     pub fetch_assumed: bool,
     /// Whether the pixel entry interpolates, its I/J and differences
-    /// assumed (`Hatch::InterpolationAssumed`).
+    /// assumed, or is marked for waves of 32 lanes
+    /// (`Hatch::InterpolationAssumed`).
     pub interpolation_assumed: bool,
     /// Whether the draw's targets' earlier contents count and are not
     /// carried (`Hatch::PlaceholderTexture`).

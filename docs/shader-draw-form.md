@@ -19,7 +19,8 @@ A host invocation runs the console program as a console wave **launched
 with only its own lane**, as lane 0. Everything else is the wave form's:
 the same instructions, by the same rules of `anaconda-wave`, with EXEC, VCC
 and every scalar register whole. Nothing is reinterpreted "per lane"; a
-lane mask is still 64 bits, and a branch on `execz` still asks whether any
+lane mask is still the whole wave's (64 bits, or 32 in a pixel marked for
+such waves, §12.4 step 88), and a branch on `execz` still asks whether any
 lane is active.
 
 The interpreter runs that very wave (`Wave64::launched`, `Wave64::alone`),
@@ -7958,13 +7959,13 @@ compute, and drawn from what the waves exported.
     its handle. Also unit tested: that a table after a buffer commit which
     would serve it is refused, and before it is given; the refusals'
     lines. That the resolver asks for the tables first is Windows code,
-    proved only by the WARP test. On WARP, in Windows CI: a dispatch that reads its second table from
-    a commit of its own, its buffer 4 GiB above it; and one whose fourth
-    table asks for the wide entry. Not run in the game. To read from the
-    next run: `for root table` on the `first made dispatch` lines, the
-    `root table` lines among the `memory:` ones, where the 14 programs
-    stop now, how many programs were widened, `list splits`, and
-    `stopped` among the first stalers of the refused dispatches.
+    proved only by the WARP test. On WARP, in Windows CI: a dispatch that
+    reads its second table from a commit of its own, its buffer 4 GiB above
+    it; and one whose fourth table asks for the wide entry. Not run in the
+    game. To read from the next run: `for root table` on the `first made
+    dispatch` lines, the `root table` lines among the `memory:` ones, where
+    the 14 programs stop now, how many programs were widened, `list splits`,
+    and `stopped` among the first stalers of the refused dispatches.
 81. Built, the title's indirect draws no longer mark their list. List slot
     61 (`ExecuteIndirect`) was served for one dispatch or one mesh dispatch
     only. Run 334 made five command signatures; two of them hold a draw
@@ -8123,11 +8124,11 @@ compute, and drawn from what the waves exported.
     **Refused by name:** a launch word not read, one whose user SGPR count
     is not the record's, one that asks for scratch memory's offset or the
     group's size in an SGPR, one of the undefined count of thread numbers
-    (all `ComputeUndescribed`; none of the 2,682 has one); a group of more
-    than one dimension whose record is marked as of waves of 32 lanes
-    (`ComputeUndescribed`, 225 programs, 108 of them among the scene's 348);
-    a group of more than 256 threads (`ComputeGroupShared`, 54 programs, as
-    before); a dispatch of more than 131,072 groups in all
+    (all `ComputeUndescribed`; none of the 2,682 has one); until step 88, a
+    group of more than one dimension whose record is marked as of waves of 32
+    lanes (`ComputeUndescribed`, 225 programs, 108 of them among the scene's
+    348); a group of more than 256 threads (`ComputeGroupShared`, 54
+    programs, as before); a dispatch of more than 131,072 groups in all
     (`ComputeGroups`). No switch and no new hatch.
 
     **The mark of 32 lanes** is the low half of the dword at +0x14: 0x20 in
@@ -8135,17 +8136,17 @@ compute, and drawn from what the waves exported.
     seen to stop at a 32-bit EXEC operation has it and none without it does;
     no document names it. Such a program read as waves of 64 lanes can be
     wrong with no stop: a compare writes two SGPRs where it means one. So
-    the 225 stay refused, by this name, until a step runs waves of 32 lanes.
-    The 1,300 of one dimension that have the mark got an entry before this
-    step and still run as waves of 64 lanes, which nothing counts: that step
-    must settle them too.
+    this step refused the 225 by this name, and left the 1,300 of one
+    dimension that have the mark, which got an entry before it, running as
+    waves of 64 lanes. Step 88 runs them all as waves of 32 lanes.
 
-    **Limits.** By the scene notes' count only 10 of the 982 need nothing
-    else: the others go on to stop or be refused for images, waves of 32
-    lanes or, before step 80, a second root table. The cost of 450 passes on a graphics card is
-    not measured. An execute may now hold 14 times the passes it could, in
-    lists of at most as many as before, so a frame may take much longer, and
-    one list past the driver's limit is not ruled out.
+    **Limits.** By the scene notes' count this step alone was enough for only
+    10 of the 982: the others went on to stop or be refused for images (built
+    in steps 84 and 87), waves of 32 lanes (step 88) or a second root table
+    (step 80). The cost of 450 passes on a graphics card is not measured. An
+    execute may now hold 14 times the passes it could, in lists of at most as
+    many as before, so a frame may take much longer, and one list past the
+    driver's limit is not ruled out.
 
     Proof: unit tested: each lane's numbers over partial, whole and several
     waves; the numbers given only as the record asks; each refusal above;
@@ -8224,13 +8225,13 @@ compute, and drawn from what the waves exported.
     title's dispatches that would write it are not made yet (until step 87),
     so from any record into unordered access on, applied or refused, whole
     or part, a sample of it counts `Hatch::PlaceholderTexture` until a draw
-    writes it again. A depth texture never allows it in D3D12, so 315 of the run's
-    resources, which have both flags, stay refused there by name. Layout
-    0x13, the direct queue's generic read, is every read state of a texture,
-    the depth read only for a depth texture. A record to undefined asks the
-    host nothing: the title keeps no contents, and its next record is from
-    undefined. If that one is refused, the resource counts as left in the
-    layout it had before undefined, where the host still has it.
+    writes it again. A depth texture never allows it in D3D12, so 315 of the
+    run's resources, which have both flags, stay refused there by name.
+    Layout 0x13, the direct queue's generic read, is every read state of a
+    texture, the depth read only for a depth texture. A record to undefined
+    asks the host nothing: the title keeps no contents, and its next record
+    is from undefined. If that one is refused, the resource counts as left in
+    the layout it had before undefined, where the host still has it.
 
     **Depth views** (method 21) take the read-only flags, 1 to 3, the
     stencil's only in a format with one, and keep them in the descriptor's
@@ -8290,9 +8291,10 @@ compute, and drawn from what the waves exported.
     left out, a store to one Direct3D cannot write (the sRGB one too) or in
     a wave without writable memory (`store::READ_ONLY`), and one whose T#
     does not select each channel its format holds as that channel
-    (`store::STORE_SELECT`: 8_UNORM as alpha, or blue first). A vertex program's accesses behind its fetch
-    call are lowered as any other's: they, and an `image_sample` there before
-    this step, were passed over without a stop until the review found it.
+    (`store::STORE_SELECT`: 8_UNORM as alpha, or blue first). A vertex
+    program's accesses behind its fetch call are lowered as any other's:
+    they, and an `image_sample` there before this step, were passed over
+    without a stop until the review found it.
 
     A program had one image access, the first by dword, and a vertex or
     compute entry none, until step 87.
@@ -8314,8 +8316,9 @@ compute, and drawn from what the waves exported.
     in the container: a gather's point filter
     refused, a footprint asked of a level-zero sample, a gather's order, a
     store without the half step or with another format's steps, a load's and a
-    store's channels taken by position, the T# not compared, the second address taken from the next VGPR, and stores highest
-    lane first. Not run in the game.
+    store's channels taken by position, the T# not compared, the second
+    address taken from the next VGPR, and stores highest lane first. Not run
+    in the game.
 85. Built, half-float interpolation and conversions, and a select between
     two lane masks (the scene plan's 9b and 9c). By run 334's log, 90 scene
     descriptions hold a pixel program with a half-float interpolation, and
@@ -8351,13 +8354,13 @@ compute, and drawn from what the waves exported.
     worked values, the words read, written and kept, the setup by word, and
     every refusal; each rule seen failing without it. The differential corpus
     gains two programs written for it, one of the conversions and one of the
-    interpolations, each under both round modes. In a container, on a software Vulkan
-    adapter through a compiler other than the host's, every corpus program in
-    both forms, the conversions on 471,040 values in both modes, and the
-    geometry and pixel entries on 20,000 random primitives gave the
-    interpreter's bits. Written for WARP and not yet run there: a triangle
-    and a rectangle with a half-float attribute, each pixel against the
-    interpreter. Not run in the game. To read from the next run: how many
+    interpolations, each under both round modes. In a container, on a
+    software Vulkan adapter through a compiler other than the host's, every
+    corpus program in both forms, the conversions on 471,040 values in both
+    modes, and the geometry and pixel entries on 20,000 random primitives
+    gave the interpreter's bits. Written for WARP and not yet run there: a
+    triangle and a rectangle with a half-float attribute, each pixel against
+    the interpreter. Not run in the game. To read from the next run: how many
     scene descriptions still stop at `v_interp_p1ll_f16` and pipelines at
     `s_cselect_b64`, and what each stops at behind them.
 86. Built, a mesh draw's waves are given a region for each table their launch
@@ -8522,31 +8525,34 @@ compute, and drawn from what the waves exported.
     of dispatches and a mesh draw in either order, and is split at one more
     (seen failing with the draw's passes not counted, and with no split
     before the draw). On that stack the assembly entry of a mesh test whose
-    pixel entry reads no image does not read its waves, before this step as
-    after it, so the two resolver tests that compare drawn triangles fail
-    there. With that comparison and the stop count left out they pass: a mesh
+    pixel entry reads no image did not read its waves, before this step as
+    after it, so the two resolver tests that compare drawn triangles failed
+    there. With that comparison and the stop count left out they passed: a mesh
     draw given a later table and its buffer, each in a commit of its own; a
     buffer given two adjacent commits; a named slot in no held commit passed
     over, counted; a later table in none refused; and a dispatch that writes a
     later region starting a new list
-    (seen failing with only the first two regions noted as read). That such
-    draws read the right bytes rests on WARP in CI. With the images of step 87,
-    also under Wine: a mesh draw whose T# lies in its third region draws the
-    triangles only once a dispatch has stored to that image (seen failing with
-    the T# looked for in the first two regions, and with the waves' images not
-    bound); and each wave of a pass reads the image of a T# in its sixth
-    region, or stops when only five answer (seen failing with the later regions
-    at the images' registers). Not run in the game, and no title entry was
-    compiled by DXC. To read from the next run: the `description N: mesh waves
-    given` lines, one a description, with each region, what it is for and each
-    buffer not given whole (one that ends `the entry's regions full` says eight
-    are too few); the `memory:` lines that start with a description, which are
-    the new refusals; whether the mesh stops named `a load from memory the wave
-    was not given` are gone; the `SlotInNoCommitPassedOver` and `list splits`
-    counts; `title heaps opened` on the memory lines and the time of the first
-    mesh draws made; the GPU waits of executes that made mesh draws; and the
-    bytes and times of the `mesh waves: compute state made` lines, the times
-    from the second run on.
+    (seen failing with only the first two regions noted as read). Joined with
+    step 85, which gives every program's state one dword more, the entry reads
+    its waves there, and the same tests pass whole, triangles and stop count
+    too; why that dword matters to that stack is not known. With the images
+    of step 87, also under Wine: a mesh draw whose T# lies in its third
+    region draws the triangles only once a dispatch has stored to that image
+    (seen failing with the T# looked for in the first two regions, and with
+    the waves' images not bound); and each wave of a pass reads the image of
+    a T# in its sixth region, or stops when only five answer (seen failing
+    with the later regions at the images' registers). Not run in the game,
+    and no title entry was compiled by DXC. To read from the next run: the
+    `description N: mesh waves given` lines, one a description, with each
+    region, what it is for and each buffer not given whole (one that ends
+    `the entry's regions full` says eight are too few); the `memory:` lines
+    that start with a description, which are the new refusals; whether the
+    mesh stops named `a load from memory the wave was not given` are gone;
+    the `SlotInNoCommitPassedOver` and `list splits` counts; `title heaps
+    opened` on the memory lines and the time of the first mesh draws made;
+    the GPU waits of executes that made mesh draws; and the bytes and times
+    of the `mesh waves: compute state made` lines, the times from the second
+    run on.
 87. Built, several images a program, in vertex, pixel, mesh and compute
     entries (§11.10): up to 64 read and 16 stored to, where a program had one
     image read by a pixel entry. About half of the scene's pixel programs
@@ -8611,6 +8617,153 @@ compute, and drawn from what the waves exported.
     on, one read and stored to, a T# of zeros, each S# field refused, a point
     sample's own bits and a denormal coordinate. Not proven by a test: the
     barrier after a store, which a software adapter does not need, and that a
-    draw counts a texture nothing wrote, as every made draw counts. Not run in the
-    game. To read from the next run: the `not given` lines by reason, the
-    placeholder count, and the compute programs that stop at an image.
+    draw counts a texture nothing wrote, as every made draw counts. Not run
+    in the game. To read from the next run: the `not given` lines by reason,
+    the placeholder count, and the compute programs that stop at an image.
+88. Built, programs marked for waves of 32 lanes run as such waves. The low
+    half of the dword at +0x14 of a stage's record is 0x20 in 1,531 of run
+    334's 2,682 compute programs and in 904 of its 8,522 pixel programs, and
+    0 in the rest of both. Of the compute ones, 225 of more than one
+    dimension were refused for it (step 82), 1,300 of one dimension ran as
+    waves of 64 lanes, as every pixel did, and 6 have more than 256 threads a
+    group. Read as a wave of 64 lanes such a program can be wrong with no
+    stop: a compare writes two SGPRs where the program means one, and so
+    overwrites the next.
+
+    **The rule.** `Evidence::marked_wave` reads the mark: 0x20 is a wave of
+    32 lanes and 0 one of 64. The size goes with a group's form
+    (`GroupForm::wave`), a pixel's launch (`LaneLaunch::wave`) and each
+    decoded instruction, and the interpreter and the lowering both ask it
+    wherever it changes a meaning. In a wave of 32 lanes:
+    - a lane mask is one SGPR, of any number: what a compare writes, a
+      select reads and a carry takes and gives. VCC is its low half alone,
+      for `vccz` too, and its high half is an ordinary register;
+    - the EXEC operations are the twelve 32-bit ones, `s_and_saveexec_b32`
+      and the others, and EXEC's upper half stays 0;
+    - `v_readlane_b32` and `v_writelane_b32` take their lane modulo 32;
+    - a group has one wave for each 32 threads, so up to eight, and the last
+      one starts with the lanes of the threads left;
+    - an image sample in a pixel keeps its footprint when EXEC is narrowed
+      by `s_and_b32` of its one dword, and loses it when a 32-bit EXEC
+      operation may widen it.
+
+    The other lane operations (DPP, `v_permlane16`, `ds_swizzle_b32`,
+    `s_wqm_b32`) already work inside 32 lanes or on one dword. The reports,
+    the survey and the slots a dispatch writes through follow the size too.
+
+    **What steps 84, 85 and 87 added** was written for waves of 64 lanes and
+    joined with this step afterwards. It follows the size as well. The image
+    accesses, a sample's footprint and the half-float operations go over the
+    lanes the wave holds. The second lowering, which places a program's
+    images, is of waves of the same size. An `s_cselect_b32` between two lane
+    masks, `vcc_lo` and `exec_lo` among them, moves a mask, so a lane alone
+    runs it (§1 rule 3); an `s_cselect_b64` that names EXEC is refused as
+    below. The entries of a mesh shader (step 86) have waves of 64 lanes
+    alone, as its records have no mark.
+
+    **What ran before.** A program without the mark keeps its text byte for
+    byte: 22,359 texts of 798 programs, in every form and entry, are equal to
+    the ones made before this step, and so are the interpreter's results. So
+    are 24,578 texts of 847 programs, those with images, half floats and a
+    mesh shader's eight regions among them, before and after this step was
+    joined with steps 80 to 87. The text of each marked program changes, so
+    up to 1,525 compute and 904 pixel entries miss the DXC folder and the
+    driver's cache once.
+
+    **Refused by name:** an instruction that names EXEC's upper half, or
+    EXEC as two dwords, in a wave of 32 lanes ("EXEC's upper half in a wave
+    of 32 lanes"), as no document says what a read of it gives; a 64-bit EXEC
+    operation there, and a 32-bit one in a wave of 64 lanes, as an opcode not
+    run; a `ds_permute_b32` or `ds_bpermute_b32` whose address names a lane
+    past the wave; and a compute or pixel record whose mark is neither 0 nor
+    0x20 ("marked 0x.., no known wave size", `ComputeUndescribed` for a
+    compute program; no record of either stage in run 334 has one). A vertex
+    or primitive entry runs waves of 64 lanes alone, so none is made of a
+    record marked with anything but 0, or the 4 that a vertex record which
+    calls a fetch holds there: 337 of run 334's 7,848 such records hold that
+    4 and the rest 0, so none is refused. Still refused are the 6 marked
+    programs of more than 256 threads a group.
+
+    **The mark is a correlation.** No document names the field. Each of the
+    551 compute programs of run 334 seen to stop at a 32-bit EXEC operation
+    has it and none without it does, and the public LLVM AMDGPU usage
+    document has a flag of each program for waves of 32 lanes, so a size a
+    program is what the GPU family takes. `Hatch::ComputeLaunchAssumed`, which
+    every made dispatch counts, lists it among its assumptions, and a made
+    draw whose pixel is so marked counts `Hatch::InterpolationAssumed`, the
+    hatch of a pixel's assumed launch. No new hatch and no switch.
+
+    **Limits.** How much code the host now compiles and runs is not
+    measured. Nothing behind an instruction that always stops is lowered, and
+    547 of the compute programs held a 32-bit EXEC operation that stopped
+    them: of their 9,511,886 dwords of code 331,474 instructions were
+    lowered, about 606 in a program of 17,389 dwords. What is behind those
+    operations now becomes shader text for the first time, as far as no other
+    stop cuts it off, so the texts, the compile times of DXC and of the
+    driver, the `PipelineCompiling` refusals and the GPU's time may all grow
+    many times over. The step limit is each wave's own, and one host thread
+    runs all the waves of a group, so a marked group of 256 threads that
+    never ends runs 8 times 65,536 steps before it is stopped, where it ran
+    4 times. A pixel that reads VCC's high half as a
+    number stays refused as a lane mask read as a number, though in a wave of
+    32 lanes it is an ordinary register. A marked group of 33 to 256 threads
+    has up to twice as many waves as before, and so up to twice the scalar
+    work: on the software device below, 20,000 groups of 64 threads took
+    54 ms in waves of 32 lanes and 48 in waves of 64, and of 32 threads 28
+    and 44. Neither is measured on a graphics card.
+
+    Proof: unit tested: each rule above; the lowered text and its stops against
+    the interpreter's in whole waves, lanes alone and pixels with helper lanes;
+    passes of groups of 16 to 256 threads, in x and in y and z; the records
+    with each mark, in the entries, the reports, the log lines and the slots;
+    and the flag of a draw. Seen failing, one rule at a time, 68 in all: each
+    place above that asks the size asking for 64 lanes instead, each refusal
+    let through, the refusals of EXEC's upper half given in waves of 64 lanes
+    too, a mark taken for the wrong size, a second lowering of one program
+    forgetting its size, the flag and the log lines without the size, a vertex
+    or a primitive entry made whatever its mark, and each part of what counts
+    as EXEC narrowed. Five rules of the shader's text show only when it runs,
+    and were seen failing on the software device. Run on a software Vulkan
+    device in a container, not on a graphics card: 816 programs in whole waves
+    of 32 lanes, the 171 of them whose instructions follow the size as lanes
+    alone too, ten pixel programs with helper lanes, 48 writing programs, and
+    the passes, with each register, the memory and the stops as the
+    interpreter's. Left out there: four programs of signed atomics, which its
+    compiler turns into unsigned ones in waves of both sizes. Written for WARP
+    and not yet run there: the same 171 programs in both forms, the helper
+    programs, and the passes compiled by FXC and by DXC. The one line that
+    hands a dispatch's size to the check of its table slots is compiled for
+    Windows only, and no test sees it.
+
+    Proof of the join with steps 84, 85 and 87: in the interpreter, the two
+    halves of a wave's lanes, run as waves of 32 over the same images, leave
+    what the wave of 64 does, for each access through each S# and for the
+    program of four images; a select between masks gives one dword, whole and
+    alone; and two waves of 32 lanes load what the group's other two stored
+    before a barrier. On the software device, 857 programs in waves of 32
+    lanes and 807 in waves of 64, whole and as lanes alone, the half floats
+    and the selects among them, leave the interpreter's registers. Seen
+    failing: the second lowering without the size, an operation on a 32-bit
+    mask or a select taken for a mask read as a number, `s_and_b32` not
+    taken as EXEC narrowed, the survey of waves of 64 lanes alone, EXEC's
+    upper half let through, and a store over lanes the wave does not have.
+    Under Wine, over vkd3d-proton on the same device, with the entries
+    compiled by FXC: each of the nine image accesses and the program of four
+    images, with what the stores left, in waves of 32 lanes as in waves of
+    64, and the pixel draws that sample and that interpolate half floats, in
+    both too. Of the programs in waves of 32 lanes one of the two parts
+    passes there. The other fails on the last bit of a float. Seven of the
+    eight parts in waves of 64 lanes fail too, on such a bit or on a refusal
+    that hangs on one, and so does the interpreter's own test of its float
+    arithmetic in that build, with no device in it.
+    Written for WARP and not yet run there: the accesses and the two draws in
+    waves of 32 lanes.
+    Not run in the game. To read from the next run: how far
+    `ComputeUndescribed` falls (225 programs fewer); which stops name EXEC's
+    upper half, and how many marked programs have none, as such a stop, a
+    64-bit EXEC operation in a marked program or a 32-bit one in an unmarked
+    one speaks against the reading of the mark; whether `s_and_saveexec_b32`
+    is gone from the survey lines; the `waves of 32 lanes` on the launch
+    and draw lines; and what the code behind the old stops costs: the
+    instructions lowered of the marked programs, their compile times, how
+    often `PipelineCompiling` refuses, and the waits for the GPU.

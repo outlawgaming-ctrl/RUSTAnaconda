@@ -448,11 +448,11 @@ fn a_calling_vertex_shader_is_scanned_behind_its_call_and_others_are_not() {
         vertex_id: false,
         instance_id: false,
     };
-    let line = survey_inputs(&[CALL, READ_V7, ENDPGM], Some(&record)).to_string();
+    let line = survey_inputs(&[CALL, READ_V7, ENDPGM], Wave::Wave64, Some(&record)).to_string();
     assert!(line.ends_with(" | behind call: FetchReads v7"), "{line}");
     // No call at dword 0, or no record: no scan.
     assert_eq!(
-        survey_inputs(&[READ_V7, ENDPGM], Some(&record)).behind_call,
+        survey_inputs(&[READ_V7, ENDPGM], Wave::Wave64, Some(&record)).behind_call,
         None
     );
     assert_eq!(survey(&[CALL, READ_V7, ENDPGM]).behind_call, None);

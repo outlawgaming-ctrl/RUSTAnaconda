@@ -7,7 +7,7 @@ use anaconda_pipeline::dxbc::{DXBC_TAG, PART_COUNT_AT};
 use anaconda_rdna::{Program, Wave};
 use anaconda_shader::container::{evidence_line, read, VERTEX_STAGE};
 use anaconda_shader::input::{signature, signature_differs};
-use anaconda_shader::{lower, lower_lane, survey, Stop};
+use anaconda_shader::{lower_lane_with, lower_sized, survey_inputs, LaneLaunch, Stop};
 use anaconda_wave::launch::{CROSSES_UNLAUNCHED, MASK_AS_NUMBER};
 use anaconda_wave::Error;
 
@@ -43,12 +43,18 @@ fn every_shader_container_in_the_executables_reads_and_decodes() {
                 continue;
             }
             let shader = read(&file[at..]).unwrap_or_else(|e| panic!("container at {at:#x}: {e}"));
-            let decoded = Program::new(&shader.program, Wave::Wave64)
+            // A vertex record that calls a fetch holds no wave size.
+            let wave = shader.evidence.marked_wave().unwrap_or(Wave::Wave64);
+            let decoded = Program::new(&shader.program, wave)
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap_or_else(|e| panic!("container at {at:#x}: {e}"));
-            let stops = lower(&shader.program, STEP_LIMIT).stops().len();
+            let stops = lower_sized(&shader.program, wave, STEP_LIMIT).stops().len();
             // The instructions a draw's form of one lane never runs.
-            let lane = lower_lane(&shader.program, STEP_LIMIT);
+            let launch = LaneLaunch {
+                wave,
+                ..LaneLaunch::default()
+            };
+            let lane = lower_lane_with(&shader.program, STEP_LIMIT, launch);
             let never = lane.stops().iter().filter_map(|stop| match stop {
                 Stop::Program(Error::Refused {
                     instruction,
@@ -66,7 +72,7 @@ fn every_shader_container_in_the_executables_reads_and_decodes() {
             );
             // The survey goes on past the stops: it reaches no less than
             // lowering does, and names no stop lowering does not have.
-            let found = survey(&shader.program);
+            let found = survey_inputs(&shader.program, wave, None);
             assert!(found.first_stops.len() <= stops, "container at {at:#x}");
             eprintln!("container at {at:#x}: survey: {found}");
             // Every record seen names its own slot, and a pixel record's

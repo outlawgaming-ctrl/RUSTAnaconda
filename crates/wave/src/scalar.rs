@@ -1,11 +1,11 @@
 //! Scalar instructions (SOP1, SOP2, SOPC, SOPK) and program control (SOPP).
-//! Scalar state belongs to the wave, so these see all 64 bits of a lane
-//! mask.
+//! Scalar state belongs to the wave, so these see a whole lane mask: 64
+//! bits, or 32 in a wave of 32 lanes.
 
 use crate::access::{Register, DWORD_BITS, LOW_DWORD};
 use crate::{base_name, mesh, store, Flow, Refusal, Wave64, LANES, QUAD_LANES};
 use anaconda_rdna::table::Field;
-use anaconda_rdna::{Hwreg, Instruction, Operand, Special, Value, MSG_GS_ALLOC_REQ};
+use anaconda_rdna::{Hwreg, Instruction, Operand, Special, Value, Wave, MSG_GS_ALLOC_REQ};
 
 /// What `s_ff*` and `s_flbit*` give when no bit is found: -1.
 pub const NOT_FOUND: u64 = LOW_DWORD;
@@ -418,8 +418,12 @@ pub enum Saved {
 /// The new EXEC from source 0 and EXEC.
 pub type ExecOp = fn(u64, u64) -> u64;
 
-/// The EXEC operations: the new EXEC from source 0 and EXEC. Each sets SCC
-/// when the new EXEC is not zero.
+/// The suffixes of the EXEC operations of a wave of 32 lanes and of 64.
+const EXEC_OP_SIZES: [&str; 2] = ["_b32", "_b64"];
+
+/// The EXEC operations, by their names in a wave of 64 lanes: the new EXEC
+/// from source 0 and EXEC. Each sets SCC when the new EXEC is not zero.
+/// [`exec_op`] finds the one an instruction is.
 pub const EXEC_OPS: &[(&str, ExecOp, Saved)] = &[
     ("s_and_saveexec_b64", |s, e| s & e, Saved::Before),
     ("s_or_saveexec_b64", |s, e| s | e, Saved::Before),
@@ -435,10 +439,26 @@ pub const EXEC_OPS: &[(&str, ExecOp, Saved)] = &[
     ("s_andn2_wrexec_b64", |s, e| s & !e, Saved::After),
 ];
 
+/// The entry of [`EXEC_OPS`] `inst` runs as, if it is an EXEC operation of
+/// its wave's size. One of the other size is none: what it leaves in the
+/// half of EXEC it does not write, or in the one the wave does not have, is
+/// not established, so it is refused as an opcode not run.
+pub fn exec_op(inst: &Instruction) -> Option<&'static (&'static str, ExecOp, Saved)> {
+    let [narrow, wide] = EXEC_OP_SIZES;
+    let size = match inst.wave {
+        Wave::Wave32 => narrow,
+        Wave::Wave64 => wide,
+    };
+    let operation = base_name(inst.info.name).strip_suffix(size)?;
+    EXEC_OPS
+        .iter()
+        .find(|(name, _, _)| name.strip_suffix(wide) == Some(operation))
+}
+
 impl Wave64 {
     /// A SOP1, SOP2, SOPC or SOPK instruction.
     pub(crate) fn scalar(&mut self, inst: &Instruction, name: &str) -> Result<(), Refusal> {
-        if let Some((_, op, saved)) = EXEC_OPS.iter().find(|(n, _, _)| *n == name) {
+        if let Some((_, op, saved)) = exec_op(inst) {
             return self.exec_op(inst, *op, *saved);
         }
         match name {
@@ -485,7 +505,9 @@ impl Wave64 {
     fn exec_op(&mut self, inst: &Instruction, op: ExecOp, saved: Saved) -> Result<(), Refusal> {
         let dst = destination(inst)?;
         let before = self.exec;
-        let after = op(self.source(inst, Field::Ssrc0)?, before);
+        // The operations that invert set bits past a wave of 32 lanes' mask.
+        let lanes = u64::MAX >> (LANES - inst.wave.lanes());
+        let after = op(self.source(inst, Field::Ssrc0)?, before) & lanes;
         let kept = match saved {
             Saved::Before if is_exec(dst) => return Err(SAVEEXEC_TO_EXEC),
             Saved::Before => before,
@@ -587,17 +609,17 @@ impl Wave64 {
                 self.alloc = Some(self.m0);
                 Flow::Next
             }
-            Control::Branch { when, dwords } if self.meets(when) => Flow::Branch(dwords),
+            Control::Branch { when, dwords } if self.meets(when, inst.wave) => Flow::Branch(dwords),
             Control::Branch { .. } => Flow::Next,
         })
     }
 
-    /// Whether the wave meets a branch's condition.
-    fn meets(&self, when: Condition) -> bool {
+    /// Whether the wave, of size `wave`, meets a branch's condition.
+    fn meets(&self, when: Condition, wave: Wave) -> bool {
         match when {
             Condition::Always => true,
             Condition::Scc(set) => self.scc == set,
-            Condition::VccZero(zero) => (self.vcc == 0) == zero,
+            Condition::VccZero(zero) => self.vcc_zero(wave) == zero,
             Condition::ExecZero(zero) => (self.exec == 0) == zero,
         }
     }
@@ -610,7 +632,8 @@ pub enum Condition {
     Always,
     /// When SCC is this (`s_cbranch_scc0`, `s_cbranch_scc1`).
     Scc(bool),
-    /// When "VCC is zero" is this (`s_cbranch_vccz`, `s_cbranch_vccnz`).
+    /// When "VCC is zero" is this (`s_cbranch_vccz`, `s_cbranch_vccnz`),
+    /// as [`Source::Vccz`](crate::access::Source::Vccz) reads it.
     VccZero(bool),
     /// When "EXEC is zero" is this (`s_cbranch_execz`, `s_cbranch_execnz`).
     ExecZero(bool),
