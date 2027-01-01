@@ -45,6 +45,8 @@ pub enum Lanewise {
     Checked(fn(u32, u32) -> Option<u32>, Refusal),
     /// A lane-mask bit = f(S0, S1); no VGPR is written.
     Compare(Compare),
+    /// As [`Lanewise::Compare`], of two sources of 64 bits.
+    WideCompare(WideCompare),
     /// D and a carry-out bit = f(S0, S1).
     CarryOut(fn(u32, u32) -> (u32, bool)),
     /// D and a carry-out bit = f(S0, S1, carry-in bit).
@@ -92,8 +94,8 @@ impl Lanewise {
                 let met = float::compare(relations, widened(a), widened(b))?;
                 (None, Some(met))
             }
-            // Runs by its plan (`Wave64::mix`).
-            Lanewise::Half(_) => return Err(Refusal::Opcode),
+            // Run by `Wave64::mix` and `Wave64::compare_wide`.
+            Lanewise::Half(_) | Lanewise::WideCompare(_) => return Err(Refusal::Opcode),
             Lanewise::Class => (None, Some(float::of_class(a, b)?)),
             Lanewise::Value(f) | Lanewise::Words(f) => (Some(f(a, b)), None),
             Lanewise::Three(f) => (Some(f(a, b, c)), None),
@@ -553,7 +555,8 @@ pub const LANEWISE: &[(&str, Lanewise)] = &[
 /// A lane's compare result from source 0 and source 1.
 pub type Compare = fn(u32, u32) -> bool;
 
-/// The 32-bit integer compares, by name after `v_cmp_`/`v_cmpx_`.
+/// The integer compares of 32 bits, and those of the low 16 bits of each
+/// source, by name after `v_cmp_`/`v_cmpx_`.
 pub const COMPARES: &[(&str, Compare)] = &[
     ("f_i32", |_, _| false),
     ("lt_i32", |a, b| (a as i32) < (b as i32)),
@@ -571,6 +574,41 @@ pub const COMPARES: &[(&str, Compare)] = &[
     ("ne_u32", |a, b| a != b),
     ("ge_u32", |a, b| a >= b),
     ("t_u32", |_, _| true),
+    ("lt_i16", |a, b| (a as i16) < (b as i16)),
+    ("eq_i16", |a, b| (a as i16) == (b as i16)),
+    ("le_i16", |a, b| (a as i16) <= (b as i16)),
+    ("gt_i16", |a, b| (a as i16) > (b as i16)),
+    ("ne_i16", |a, b| (a as i16) != (b as i16)),
+    ("ge_i16", |a, b| (a as i16) >= (b as i16)),
+    ("lt_u16", |a, b| (a as u16) < (b as u16)),
+    ("eq_u16", |a, b| (a as u16) == (b as u16)),
+    ("le_u16", |a, b| (a as u16) <= (b as u16)),
+    ("gt_u16", |a, b| (a as u16) > (b as u16)),
+    ("ne_u16", |a, b| (a as u16) != (b as u16)),
+    ("ge_u16", |a, b| (a as u16) >= (b as u16)),
+];
+
+/// A lane's compare result from two sources of 64 bits.
+pub type WideCompare = fn(u64, u64) -> bool;
+
+/// The [`WideCompare`]s, by name after `v_cmp_`/`v_cmpx_`.
+pub const WIDE_COMPARES: &[(&str, WideCompare)] = &[
+    ("f_i64", |_, _| false),
+    ("lt_i64", |a, b| (a as i64) < (b as i64)),
+    ("eq_i64", |a, b| a == b),
+    ("le_i64", |a, b| (a as i64) <= (b as i64)),
+    ("gt_i64", |a, b| (a as i64) > (b as i64)),
+    ("ne_i64", |a, b| a != b),
+    ("ge_i64", |a, b| (a as i64) >= (b as i64)),
+    ("t_i64", |_, _| true),
+    ("f_u64", |_, _| false),
+    ("lt_u64", |a, b| a < b),
+    ("eq_u64", |a, b| a == b),
+    ("le_u64", |a, b| a <= b),
+    ("gt_u64", |a, b| a > b),
+    ("ne_u64", |a, b| a != b),
+    ("ge_u64", |a, b| a >= b),
+    ("t_u64", |_, _| true),
 ];
 
 /// The test of a single float's class, by name after `v_cmp_`/`v_cmpx_`.
@@ -619,6 +657,9 @@ pub fn lanewise(name: &str) -> Option<(Lanewise, bool)> {
     if let Some(relations) = relations("_f16") {
         return Some((Lanewise::HalfCompare(relations as u8), writes_exec));
     }
+    if let Some((_, compare)) = WIDE_COMPARES.iter().find(|(n, _)| *n == condition) {
+        return Some((Lanewise::WideCompare(*compare), writes_exec));
+    }
     let (_, compare) = COMPARES.iter().find(|(n, _)| *n == condition)?;
     Some((Lanewise::Compare(*compare), writes_exec))
 }
@@ -650,6 +691,9 @@ impl Wave64 {
                     let (op, writes_exec) = lanewise(name).ok_or(Refusal::Opcode)?;
                     match op {
                         Lanewise::Half(_) => self.mix(inst, name),
+                        Lanewise::WideCompare(compare) => {
+                            self.compare_wide(inst, compare, writes_exec)
+                        }
                         _ => self.lanewise(inst, op, writes_exec),
                     }
                 }
@@ -670,17 +714,54 @@ impl Wave64 {
             let exec = half.bits(self.exec);
             for lane in (0..HALF_LANES).filter(|l| lane_set(exec, *l)) {
                 let count = self.lane_value(inst, count, half, lane)?;
-                let value = match value {
-                    LanePair::Vgprs(regs) => {
-                        let [low, high] = regs.map(|reg| u64::from(self.vgpr_in(half, reg, lane)));
-                        low | high << DWORD_BITS
-                    }
-                    LanePair::Scalar(source) => self.value(source, true),
-                };
-                let result = shift(value, count);
+                let result = shift(self.pair_value(value, half, lane), count);
                 self.set_vgpr_in(half, dst[0], lane, result as u32);
                 self.set_vgpr_in(half, dst[1], lane, (result >> DWORD_BITS) as u32);
             }
+        }
+        Ok(())
+    }
+
+    /// The 64 bits `pair` gives lane `lane` of `half`.
+    fn pair_value(&self, pair: LanePair, half: Half, lane: usize) -> u64 {
+        match pair {
+            LanePair::Vgprs(regs) => {
+                let [low, high] = regs.map(|reg| u64::from(self.vgpr_in(half, reg, lane)));
+                low | high << DWORD_BITS
+            }
+            LanePair::Scalar(source) => self.value(source, true),
+        }
+    }
+
+    /// A compare of two sources of 64 bits ([`WIDE_COMPARES`]): a lane that
+    /// is not active has a 0 in the mask written.
+    fn compare_wide(
+        &mut self,
+        inst: &Instruction,
+        compare: WideCompare,
+        writes_exec: bool,
+    ) -> Result<(), Refusal> {
+        plain(inst, 0)?;
+        if writes_exec {
+            refuse_cmpx_destination_field(inst)?;
+        }
+        let (destinations, sources) = split(inst);
+        let [a, b] = sources else {
+            return Err(Refusal::Operand);
+        };
+        let (a, b) = (LanePair::of(inst, a)?, LanePair::of(inst, b)?);
+        let mask = Half::join(Half::BOTH.map(|half| {
+            let exec = half.bits(self.exec);
+            (0..HALF_LANES)
+                .filter(|l| lane_set(exec, *l))
+                .filter(|l| compare(self.pair_value(a, half, *l), self.pair_value(b, half, *l)))
+                .fold(0, |mask, lane| mask | 1 << lane)
+        }));
+        if let Some(dst) = destinations.first() {
+            self.write(inst, dst, mask)?;
+        }
+        if writes_exec {
+            self.exec = mask;
         }
         Ok(())
     }

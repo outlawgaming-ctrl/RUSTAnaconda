@@ -956,7 +956,7 @@ uint v_subrev_co_ci_u32(uint a, uint b, bool borrow_in, out bool carry)
     return v_sub_co_ci_u32(b, a, borrow_in, carry);
 }
 
-// --- The 32-bit integer compares, one lane ---------------------------------
+// --- The integer compares, one lane -----------------------------------------
 
 bool cmp_f_i32(uint a, uint b) { return false; }
 bool cmp_lt_i32(uint a, uint b) { return int(a) < int(b); }
@@ -974,3 +974,38 @@ bool cmp_gt_u32(uint a, uint b) { return a > b; }
 bool cmp_ne_u32(uint a, uint b) { return a != b; }
 bool cmp_ge_u32(uint a, uint b) { return a >= b; }
 bool cmp_t_u32(uint a, uint b) { return true; }
+
+// Of the low 16 bits of each source.
+bool cmp_lt_i16(uint a, uint b) { return int(a << 16u) < int(b << 16u); }
+bool cmp_eq_i16(uint a, uint b) { return int(a << 16u) == int(b << 16u); }
+bool cmp_le_i16(uint a, uint b) { return int(a << 16u) <= int(b << 16u); }
+bool cmp_gt_i16(uint a, uint b) { return int(a << 16u) > int(b << 16u); }
+bool cmp_ne_i16(uint a, uint b) { return int(a << 16u) != int(b << 16u); }
+bool cmp_ge_i16(uint a, uint b) { return int(a << 16u) >= int(b << 16u); }
+bool cmp_lt_u16(uint a, uint b) { return (a & 0xffffu) < (b & 0xffffu); }
+bool cmp_eq_u16(uint a, uint b) { return (a & 0xffffu) == (b & 0xffffu); }
+bool cmp_le_u16(uint a, uint b) { return (a & 0xffffu) <= (b & 0xffffu); }
+bool cmp_gt_u16(uint a, uint b) { return (a & 0xffffu) > (b & 0xffffu); }
+bool cmp_ne_u16(uint a, uint b) { return (a & 0xffffu) != (b & 0xffffu); }
+bool cmp_ge_u16(uint a, uint b) { return (a & 0xffffu) >= (b & 0xffffu); }
+
+// Of two dwords each, the low one in x.
+bool cmp_eq_u64(uint2 a, uint2 b) { return a.x == b.x && a.y == b.y; }
+bool cmp_lt_u64(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
+bool cmp_f_u64(uint2 a, uint2 b) { return false; }
+bool cmp_le_u64(uint2 a, uint2 b) { return !cmp_lt_u64(b, a); }
+bool cmp_gt_u64(uint2 a, uint2 b) { return cmp_lt_u64(b, a); }
+bool cmp_ne_u64(uint2 a, uint2 b) { return !cmp_eq_u64(a, b); }
+bool cmp_ge_u64(uint2 a, uint2 b) { return !cmp_lt_u64(a, b); }
+bool cmp_t_u64(uint2 a, uint2 b) { return true; }
+
+// Signed: the sign bit flipped puts them in the unsigned order.
+uint2 unsigned_order(uint2 a) { return uint2(a.x, a.y ^ 0x80000000u); }
+bool cmp_f_i64(uint2 a, uint2 b) { return cmp_f_u64(unsigned_order(a), unsigned_order(b)); }
+bool cmp_lt_i64(uint2 a, uint2 b) { return cmp_lt_u64(unsigned_order(a), unsigned_order(b)); }
+bool cmp_eq_i64(uint2 a, uint2 b) { return cmp_eq_u64(unsigned_order(a), unsigned_order(b)); }
+bool cmp_le_i64(uint2 a, uint2 b) { return cmp_le_u64(unsigned_order(a), unsigned_order(b)); }
+bool cmp_gt_i64(uint2 a, uint2 b) { return cmp_gt_u64(unsigned_order(a), unsigned_order(b)); }
+bool cmp_ne_i64(uint2 a, uint2 b) { return cmp_ne_u64(unsigned_order(a), unsigned_order(b)); }
+bool cmp_ge_i64(uint2 a, uint2 b) { return cmp_ge_u64(unsigned_order(a), unsigned_order(b)); }
+bool cmp_t_i64(uint2 a, uint2 b) { return cmp_t_u64(unsigned_order(a), unsigned_order(b)); }

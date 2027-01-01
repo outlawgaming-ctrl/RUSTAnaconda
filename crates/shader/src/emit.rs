@@ -2025,10 +2025,62 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
                 let (op, writes_exec) = lanewise(name)?;
                 match op {
                     Lanewise::Half(_) => self.mix(inst, name),
+                    Lanewise::WideCompare(_) => {
+                        self.compare_wide(inst, compared(name)?, writes_exec)
+                    }
                     _ => self.lanewise(at, inst, name, op, writes_exec),
                 }
             }
         }
+    }
+
+    /// What a lane reads of a source of two dwords: the lane's own two, or
+    /// the scalar one `before` the lanes names `every`.
+    fn lane_pair(
+        &mut self,
+        inst: &Instruction,
+        op: &Operand,
+        every: &str,
+        before: &mut String,
+    ) -> Option<String> {
+        Some(match LanePair::of(inst, op).ok()? {
+            LanePair::Vgprs(regs) => {
+                let [low, high] = regs.map(|reg| self.layout.vgpr(reg));
+                format!("uint2(ld({low}u + lane), ld({high}u + lane))")
+            }
+            LanePair::Scalar(source) => {
+                *before += &format!("uint2 {every} = {};\n", value(source, true));
+                every.to_string()
+            }
+        })
+    }
+
+    /// A compare of two sources of 64 bits, `name` without its `v_cmp_` or
+    /// `v_cmpx_`.
+    fn compare_wide(&mut self, inst: &Instruction, name: &str, writes_exec: bool) -> Option<Body> {
+        self.cost.lane_loops += 1;
+        let (destinations, sources) = split(inst);
+        let [a, b] = sources else {
+            return None;
+        };
+        let mut compute = format!("uint2 exec = {};\nuint2 mask = {ZERO};\n", self.exec());
+        let a = self.lane_pair(inst, a, "every_a", &mut compute)?;
+        let b = self.lane_pair(inst, b, "every_b", &mut compute)?;
+        compute += &each_active_lane(&format!(
+            "if (cmp_{name}({a}, {b}))\n{{\nmask |= lane_mask(lane);\n}}\n"
+        ));
+        let mut commit = match destinations.first() {
+            Some(dst) => write(inst, dst, "mask")?,
+            None => String::new(),
+        };
+        if writes_exec {
+            commit += "store_pair(EXEC, mask);\n";
+        }
+        Some(Body {
+            compute,
+            commit,
+            refusals: Vec::new(),
+        })
     }
 
     /// A shift of a 64-bit value: each active lane's two dwords, both read
@@ -2039,16 +2091,7 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
         let [low, high] = vgpr_pair(dst).ok()?.map(|reg| self.layout.vgpr(reg));
         let mut compute = format!("uint2 exec = {};\n", self.exec());
         let count = self.lane_source(inst, count, "every_count", &mut compute)?;
-        let pair = match LanePair::of(inst, shifted).ok()? {
-            LanePair::Vgprs(regs) => {
-                let [low, high] = regs.map(|reg| self.layout.vgpr(reg));
-                format!("uint2(ld({low}u + lane), ld({high}u + lane))")
-            }
-            LanePair::Scalar(source) => {
-                compute += &format!("uint2 every_value = {};\n", value(source, true));
-                "every_value".to_string()
-            }
-        };
+        let pair = self.lane_pair(inst, shifted, "every_value", &mut compute)?;
         Some(Body {
             compute,
             commit: each_active_lane(&format!(
@@ -2136,9 +2179,7 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
                 result(&format!("{name}(a, b)"))
             ),
             Lanewise::Compare(_) => {
-                let condition = name
-                    .strip_prefix("v_cmpx_")
-                    .or_else(|| name.strip_prefix("v_cmp_"))?;
+                let condition = compared(name)?;
                 format!("if (cmp_{condition}(a, b))\n{{\nmask |= lane_mask(lane);\n}}\n")
             }
             Lanewise::CarryOut(_) => {
@@ -2171,8 +2212,8 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
                     float_refusal(float::compare_refusals(relations), 0)
                 )
             }
-            // Made by its plan ([`Emitter::mix`]).
-            Lanewise::Half(_) => return None,
+            // Lowered by `Emitter::mix` and `Emitter::compare_wide`.
+            Lanewise::Half(_) | Lanewise::WideCompare(_) => return None,
             Lanewise::Class => format!(
                 "uint why;\nif (float_class(a, b, why))\n{{\nmask |= lane_mask(lane);\n}}\n{}",
                 float_refusal(&[float::DENORMAL], 0)
@@ -3008,6 +3049,12 @@ refused = {not_launched};
         each_active_lane(&lane)
     };
     (tables, compute, commit)
+}
+
+/// What the compare `name` asks: its condition and type.
+fn compared(name: &str) -> Option<&str> {
+    name.strip_prefix("v_cmpx_")
+        .or_else(|| name.strip_prefix("v_cmp_"))
 }
 
 /// The statement that makes lane variable `name` the field SDWA selects of

@@ -10665,3 +10665,33 @@ compute, and drawn from what the waves exported.
      be, and what their programs stop at next. A stop that names a NaN at
      one of them says a program works with half NaNs, whose bits are not
      established.
+
+115. Built, the compares of 64-bit integers, which step 101 left out, and
+     those of 16-bit ones. In run 82's survey 15 shaders, 13 of them compute,
+     hold 34 of the first: `v_cmp_eq_u64` 17 times, `v_cmpx_ne_u64` 10,
+     `v_cmp_ne_u64` 4, `v_cmpx_lt_u64` 2 and `v_cmpx_eq_u64` once. Of the
+     second it has `v_cmpx_ne_u16` and `v_cmp_eq_u16` with SDWA, one each.
+
+     Now run: the eight conditions of a signed and of an unsigned 64-bit
+     integer, the six of a 16-bit one, and the `v_cmpx` forms of all. A
+     source of 64 bits is two VGPRs, or a scalar every lane reads, as step
+     101's shifts read theirs; a literal is extended by its sign for a signed
+     compare alone. A 16-bit compare reads the low word of each
+     source, or with SDWA the field it names. What each gives is the
+     vendor's guide's (CREDITS.md), and exact. No switch and no new hatch.
+
+     Left out, and refused by name as before: a literal with bit 31 set as a
+     64-bit source of no type (`b64`), of which the guide does not say how it
+     is extended; an inline float as a 16-bit source, the high word of an
+     inline integer, and the high words op_sel names, as for step 101's 16-bit
+     shifts.
+
+     **Proof:** unit tests without the game: each condition's words against
+     an assembler's, on sources that are equal, that differ in one dword, and
+     whose order is another signed than unsigned; a lane that is not active
+     gives a 0; each mask written; a scalar source; and every refusal. The
+     lowered program agrees with the interpreter on all of them.
+     @GPU115@
+
+     **To read from the next run:** no `v_cmp_*_u64` may be left in the
+     `survey:` lines, and what those programs stop at next.

@@ -26,7 +26,7 @@ use anaconda_wave::memory::{Memory, DWORD_BYTES, NOT_GIVEN, SCALAR_PAST_BOUND};
 use anaconda_wave::scalar::{
     extracted_signed, field_width, EXEC_OPS, FIELD_WIDTH, PURE, SIGNED_FIELD_END,
 };
-use anaconda_wave::vector::{Lanewise, COMPARES, LANEWISE, WIDE_SHIFTS};
+use anaconda_wave::vector::{Lanewise, COMPARES, LANEWISE, WIDE_COMPARES, WIDE_SHIFTS};
 use anaconda_wave::{Error, Refusal, Wave64, LANES, QUAD_LANES};
 
 /// Instructions in the interpreter's tests when this was written; the
@@ -86,7 +86,8 @@ fn the_corpus_is_the_interpreters_tests_and_every_program_lowers() {
         assert!(named.contains(&format!(" {name}(")), "{name}: no program");
         assert!(defines(name), "{name}: no helper defines it");
     }
-    for (name, _) in COMPARES {
+    let wide = WIDE_COMPARES.iter().map(|(name, _)| *name);
+    for name in COMPARES.iter().map(|(name, _)| *name).chain(wide) {
         assert!(
             named.contains(&format!("cmp_{name}(")),
             "{name}: no program"

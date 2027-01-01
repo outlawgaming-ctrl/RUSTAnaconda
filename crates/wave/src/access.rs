@@ -5,7 +5,7 @@
 //! [`Register`], [`LaneSource`]), so the translator resolves operands, and
 //! refuses them, by the same rules.
 
-use crate::{float, Half, Refusal, Wave64};
+use crate::{base_name, float, Half, Refusal, Wave64};
 use anaconda_rdna::table::LiteralClass;
 use anaconda_rdna::{Instruction, Operand, Special, Value, Wave};
 
@@ -90,7 +90,8 @@ impl Source {
             }
             (None, Value::InlineFloat(c)) => Source::Constant(u64::from(c.single_bits())),
             (None, Value::Literal(bits)) => {
-                Source::Constant(literal(*bits, wide, op.consts.literal)?)
+                let name = base_name(inst.info.name);
+                Source::Constant(literal(*bits, wide, op.consts.literal, name)?)
             }
             _ => return Err(Refusal::Operand),
         };
@@ -331,15 +332,18 @@ fn wide(inst: &Instruction, op: &Operand) -> Result<bool, Refusal> {
     }
 }
 
-/// A 32-bit literal as a source of `class`: a 64-bit float's high dword, or
-/// an integer zero-extended. Bit 31 of a literal in a 64-bit integer operand
-/// is refused: whether the hardware sign- or zero-extends it is not
-/// established.
-fn literal(bits: u32, wide: bool, class: LiteralClass) -> Result<u64, Refusal> {
+/// A 32-bit literal as a source of `class` of opcode `name`: a 64-bit float's
+/// high dword, or an integer. In a 64-bit integer operand of a vector opcode
+/// its sign is extended as the opcode's type says (the guide's §6.2.1). With
+/// bit 31 set it is refused where the type is neither (`b64`) or the opcode a
+/// scalar one, of which the guide says nothing.
+fn literal(bits: u32, wide: bool, class: LiteralClass, name: &str) -> Result<u64, Refusal> {
     match class {
         _ if !wide => Ok(u64::from(bits)),
         LiteralClass::F64 => Ok(u64::from(bits) << DWORD_BITS),
         _ if bits & DWORD_SIGN == 0 => Ok(u64::from(bits)),
+        _ if name.starts_with("v_") && name.ends_with("_i64") => Ok(i64::from(bits as i32) as u64),
+        _ if name.starts_with("v_") && name.ends_with("_u64") => Ok(u64::from(bits)),
         _ => Err(Refusal::Unestablished(
             "a literal with bit 31 set in a 64-bit integer operand",
         )),

@@ -161,9 +161,10 @@ fn power(a: u32) -> Result<u32, Refusal> {
     })
 }
 
-/// `word` of half-float `source`, where what it holds is established.
+/// `word` of 16-bit `source`, or the byte of it, where what it holds is
+/// established.
 pub(crate) fn read_word(source: &Operand, word: Field) -> Result<Field, Refusal> {
-    if word == Field::HIGH_WORD {
+    if word.shift >= u16::BITS {
         has_high_word(source)?;
     }
     Ok(word)

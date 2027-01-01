@@ -34,6 +34,7 @@ use crate::store::{ATOMIC_RETURN, READ_ONLY, SHARED_BARRIER, STORE_CHANNELS, STO
 use crate::vector::{plain, COMPARES, LANEWISE};
 use crate::{base_name, float, Error, Refusal, Wave64, HALF_LANES, HALVES, LANES, QUAD_LANES};
 use anaconda_rdna::{decode_wave, Encoding, ErrorKind, Instruction, Modifiers, Wave};
+use std::cmp::Ordering::{self, Equal, Greater, Less};
 
 mod narrow;
 
@@ -4319,9 +4320,12 @@ fn every_table_opcode_has_a_case() {
     for name in LANEWISE.iter().map(|(n, _)| *n).filter(|n| !own(n)) {
         assert!(lanewise.iter().any(|n| n == name), "{name}");
     }
-    for (condition, _) in COMPARES {
+    let compared = names(&mut WORD_COMPARES.into_iter().chain(WIDE_COMPARES));
+    let wide = crate::vector::WIDE_COMPARES.iter().map(|(n, _)| *n);
+    for condition in COMPARES.iter().map(|(n, _)| *n).chain(wide) {
         let name = format!("v_cmp_{condition}");
-        assert!(lanewise.contains(&name), "{name}");
+        let mut cased = lanewise.iter().chain(&compared);
+        assert!(cased.any(|n| *n == name), "{name}");
     }
     // The float opcodes have cases of their own, in both encodings where
     // the opcode has two.
@@ -6003,7 +6007,7 @@ fn a_float_is_of_the_one_class_it_is_and_a_denormal_of_none_told_from_a_zero() {
 /// Compares with SDWA, where each leaves its mask, and values of v0 and v2
 /// with what it says of them, worked out by hand from the selects.
 type SdwaCompare = (Line, MaskTo, &'static [(u32, u32, u64)]);
-const SDWA_COMPARES: [SdwaCompare; 5] = [
+const SDWA_COMPARES: [SdwaCompare; 7] = [
     (
         (
             "v_cmp_eq_u32_sdwa vcc, v0, v2 src0_sel:BYTE_1 src1_sel:DWORD",
@@ -6045,6 +6049,22 @@ const SDWA_COMPARES: [SdwaCompare; 5] = [
         MaskTo::Exec,
         &[(0x00ff_ffff, 0, 1), (0x0100_0000, 0, 0)],
     ),
+    (
+        (
+            "v_cmp_eq_u16_sdwa s[4:5], v0, v2 src0_sel:WORD_1 src1_sel:BYTE_1",
+            &[0x7d5404f9, 0x01058400],
+        ),
+        MaskTo::S4,
+        &[(0x0012_9999, 0x9999_1299, 1), (0x0112_9999, 0x9999_1299, 0)],
+    ),
+    (
+        (
+            "v_cmp_lt_i16_sdwa vcc, sext(v0), v2 src0_sel:BYTE_0 src1_sel:WORD_1",
+            &[0x7d1204f9, 0x05080000],
+        ),
+        MaskTo::Vcc,
+        &[(0x80, 0xff81_0000, 1), (0x80, 0xff80_0000, 0), (0x7f, 0, 0)],
+    ),
 ];
 
 #[test]
@@ -6054,6 +6074,218 @@ fn a_compare_reads_the_fields_sdwa_selects() {
             let got = mask_after(line, to, [a, b, 0]);
             assert_eq!(got, Ok(holds), "{} {a:#x} {b:#x}", line.0);
         }
+    }
+}
+
+// --- The integer compares of 16 and of 64 bits ------------------------------
+
+/// The compares of v0 and v2 as 16-bit integers.
+const WORD_COMPARES: [Line; 12] = [
+    ("v_cmp_lt_i16_e32 vcc, v0, v2", &[0x7d120500]),
+    ("v_cmp_eq_i16_e32 vcc, v0, v2", &[0x7d140500]),
+    ("v_cmp_le_i16_e32 vcc, v0, v2", &[0x7d160500]),
+    ("v_cmp_gt_i16_e32 vcc, v0, v2", &[0x7d180500]),
+    ("v_cmp_ne_i16_e32 vcc, v0, v2", &[0x7d1a0500]),
+    ("v_cmp_ge_i16_e32 vcc, v0, v2", &[0x7d1c0500]),
+    ("v_cmp_lt_u16_e32 vcc, v0, v2", &[0x7d520500]),
+    ("v_cmp_eq_u16_e32 vcc, v0, v2", &[0x7d540500]),
+    ("v_cmp_le_u16_e32 vcc, v0, v2", &[0x7d560500]),
+    ("v_cmp_gt_u16_e32 vcc, v0, v2", &[0x7d580500]),
+    ("v_cmp_ne_u16_e32 vcc, v0, v2", &[0x7d5a0500]),
+    ("v_cmp_ge_u16_e32 vcc, v0, v2", &[0x7d5c0500]),
+];
+
+/// The compares of v[0:1] and v[2:3] as 64-bit integers.
+const WIDE_COMPARES: [Line; 16] = [
+    ("v_cmp_f_i64_e32 vcc, v[0:1], v[2:3]", &[0x7d400500]),
+    ("v_cmp_lt_i64_e32 vcc, v[0:1], v[2:3]", &[0x7d420500]),
+    ("v_cmp_eq_i64_e32 vcc, v[0:1], v[2:3]", &[0x7d440500]),
+    ("v_cmp_le_i64_e32 vcc, v[0:1], v[2:3]", &[0x7d460500]),
+    ("v_cmp_gt_i64_e32 vcc, v[0:1], v[2:3]", &[0x7d480500]),
+    ("v_cmp_ne_i64_e32 vcc, v[0:1], v[2:3]", &[0x7d4a0500]),
+    ("v_cmp_ge_i64_e32 vcc, v[0:1], v[2:3]", &[0x7d4c0500]),
+    ("v_cmp_t_i64_e32 vcc, v[0:1], v[2:3]", &[0x7d4e0500]),
+    ("v_cmp_f_u64_e32 vcc, v[0:1], v[2:3]", &[0x7dc00500]),
+    ("v_cmp_lt_u64_e32 vcc, v[0:1], v[2:3]", &[0x7dc20500]),
+    ("v_cmp_eq_u64_e32 vcc, v[0:1], v[2:3]", &[0x7dc40500]),
+    ("v_cmp_le_u64_e32 vcc, v[0:1], v[2:3]", &[0x7dc60500]),
+    ("v_cmp_gt_u64_e32 vcc, v[0:1], v[2:3]", &[0x7dc80500]),
+    ("v_cmp_ne_u64_e32 vcc, v[0:1], v[2:3]", &[0x7dca0500]),
+    ("v_cmp_ge_u64_e32 vcc, v[0:1], v[2:3]", &[0x7dcc0500]),
+    ("v_cmp_t_u64_e32 vcc, v[0:1], v[2:3]", &[0x7dce0500]),
+];
+
+/// Two sources, and how the first stands to the second as signed and as
+/// unsigned integers.
+const WORD_PAIRS: [(u32, u32, [Ordering; 2]); 6] = [
+    (5, 5, [Equal; 2]),
+    (5, 6, [Less; 2]),
+    // The high words say the opposite, and are not read.
+    (0xffff_0005, 0x0000_0006, [Less; 2]),
+    (0x0000_0006, 0xffff_0006, [Equal; 2]),
+    (0x8000, 0x7fff, [Less, Greater]),
+    (0xffff, 0xfffe, [Greater; 2]),
+];
+const WIDE_PAIRS: [(u64, u64, [Ordering; 2]); 8] = [
+    (0, 0, [Equal; 2]),
+    (0x1_0000_0000, 0x1_0000_0000, [Equal; 2]),
+    // One dword alike, each in turn.
+    (0x1_0000_0001, 0x1_0000_0002, [Less; 2]),
+    (0x2_0000_0001, 0x1_0000_0001, [Greater; 2]),
+    // The high dwords say one thing, the low ones the other.
+    (0x1_ffff_ffff, 0x2_0000_0000, [Less; 2]),
+    (
+        0x8000_0000_0000_0000,
+        0x7fff_ffff_ffff_ffff,
+        [Less, Greater],
+    ),
+    // The low dword has no sign of its own.
+    (0x8000_0000, 0x7fff_ffff, [Greater; 2]),
+    (u64::MAX, u64::MAX - 1, [Greater; 2]),
+];
+
+/// Whether the integer compare `line` names holds of sources that stand as
+/// `orders` says, signed and unsigned.
+fn holds(line: Line, orders: [Ordering; 2]) -> bool {
+    let name = base_name(line.0.split(' ').next().unwrap());
+    let mut words = name.split('_').skip(2);
+    let (condition, kind) = (words.next().unwrap(), words.next().unwrap());
+    let order = orders[usize::from(kind.starts_with('u'))];
+    match condition {
+        "f" => false,
+        "lt" => order == Less,
+        "eq" => order == Equal,
+        "le" => order != Greater,
+        "gt" => order == Greater,
+        "ne" => order != Equal,
+        "ge" => order != Less,
+        "t" => true,
+        _ => panic!("{condition}"),
+    }
+}
+
+#[test]
+fn a_compare_of_16_bit_integers_reads_the_low_word_of_each_source() {
+    for line in WORD_COMPARES {
+        for (a, b, orders) in WORD_PAIRS {
+            let got = mask_after(line, MaskTo::Vcc, [a, b, 0]);
+            let want = u64::from(holds(line, orders));
+            assert_eq!(got, Ok(want), "{} {a:#x} {b:#x}", line.0);
+        }
+    }
+}
+
+/// A wave of every pair of [`WIDE_PAIRS`] in v[0:1] and v[2:3], over and
+/// over, with every third lane inactive.
+fn wide_pairs_wave() -> Wave64 {
+    let mut wave = Wave64::new();
+    wave.exec = 0x6db6_db6d_b6db_6db6;
+    wave.vcc = ALL_LANES;
+    for (reg, dword) in [(0, 0), (1, 1), (2, 2), (3, 3)] {
+        fill(&mut wave, reg, |lane| {
+            let (a, b, _) = WIDE_PAIRS[lane % WIDE_PAIRS.len()];
+            ([a, b][dword / 2] >> (dword % 2 * 32)) as u32
+        });
+    }
+    wave
+}
+
+#[test]
+fn a_compare_of_64_bit_integers_reads_two_dwords_as_one_number() {
+    for line in WIDE_COMPARES {
+        let mut wave = wide_pairs_wave();
+        run(&mut wave, &[line, ENDPGM]).unwrap();
+        for lane in 0..LANES {
+            let (a, b, orders) = WIDE_PAIRS[lane % WIDE_PAIRS.len()];
+            // A lane that is not active has a 0.
+            let want = wave.exec >> lane & 1 == 1 && holds(line, orders);
+            let got = wave.vcc >> lane & 1 == 1;
+            assert_eq!(got, want, "{} {a:#x} {b:#x} lane {lane}", line.0);
+        }
+    }
+}
+
+/// Compares whose mask goes elsewhere or whose source is a scalar, and the
+/// lanes of [`wide_pairs_wave`]'s first eight, all active, they hold for.
+const WIDE_COMPARES_ELSEWHERE: [(Line, MaskTo, u64); 8] = [
+    (
+        ("v_cmpx_ne_u64_e32 0, v[2:3]", &[0x7dea0480]),
+        MaskTo::Exec,
+        0b1111_1110,
+    ),
+    (
+        (
+            "v_cmpx_lt_u64_e64 v[0:1], v[2:3]",
+            &[0xd4f1007e, 0x00020500],
+        ),
+        MaskTo::Exec,
+        0b0001_0100,
+    ),
+    (
+        (
+            "v_cmp_ne_u64_e64 s[4:5], v[0:1], v[2:3]",
+            &[0xd4e50004, 0x00020500],
+        ),
+        MaskTo::S4,
+        0b1111_1100,
+    ),
+    (
+        (
+            "v_cmp_eq_u64_e64 s[4:5], s[2:3], v[2:3]",
+            &[0xd4e20004, 0x00020402],
+        ),
+        MaskTo::S4,
+        0b0000_0100,
+    ),
+    // An inline integer has its sign in both dwords.
+    (
+        (
+            "v_cmp_gt_i64_e64 s[4:5], -1, v[2:3]",
+            &[0xd4a40004, 0x000204c1],
+        ),
+        MaskTo::S4,
+        0b1000_0000,
+    ),
+    (
+        (
+            "v_cmp_lt_u64_e32 vcc, 0x12345678, v[2:3]",
+            &[0x7dc204ff, 0x12345678],
+        ),
+        MaskTo::Vcc,
+        0b1111_1110,
+    ),
+    // A literal's bit 31 is its sign for a signed compare alone.
+    (
+        (
+            "v_cmp_lt_u64_e32 vcc, 0x92345678, v[2:3]",
+            &[0x7dc204ff, 0x92345678],
+        ),
+        MaskTo::Vcc,
+        0b1011_1110,
+    ),
+    (
+        (
+            "v_cmp_lt_i64_e32 vcc, 0xffffff00, v[2:3]",
+            &[0x7d4204ff, 0xffffff00],
+        ),
+        MaskTo::Vcc,
+        0b1111_1111,
+    ),
+];
+
+#[test]
+fn a_compare_of_64_bit_integers_takes_a_scalar_and_writes_any_mask() {
+    for (line, to, want) in WIDE_COMPARES_ELSEWHERE {
+        let mut wave = wide_pairs_wave();
+        wave.exec = 0xff;
+        set_pair(&mut wave, 2, 0x1_0000_0002);
+        run(&mut wave, &[line, ENDPGM]).unwrap();
+        let (exec, mask) = match to {
+            MaskTo::Vcc => (0xff, wave.vcc),
+            MaskTo::S4 => (0xff, pair(&wave, 4)),
+            MaskTo::Exec => (want, wave.exec),
+        };
+        assert_eq!((wave.exec, mask), (exec, want), "{}", line.0);
     }
 }
 
@@ -6432,7 +6664,7 @@ fn the_first_lane_to_refuse_names_the_stop() {
 fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
     let misaligned = Refusal::Unestablished("a misaligned SGPR tuple");
     let dpp16_source_mods = Refusal::Modifier("DPP16 source neg or abs");
-    let cases: [(Line, Refusal); 52] = [
+    let cases: [(Line, Refusal); 59] = [
         (("v_frexp_mant_f16_e32 v0, v1", &[0x7e00b301]), Refusal::Opcode),
         // Hardware register writes: a single-float round mode other than
         // nearest even, single-float denormals kept in results, MODE bits
@@ -6568,6 +6800,42 @@ fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
                 &[0x7daa04f9, 0x06008000],
             ),
             Refusal::Modifier("sdwa"),
+        ),
+        (
+            ("v_lshlrev_b64 v[4:5], v0, 0x92345678", &[0xd6ff0004, 0x0001ff00, 0x92345678]),
+            Refusal::Unestablished("a literal with bit 31 set in a 64-bit integer operand"),
+        ),
+        (
+            ("s_ashr_i64 s[4:5], 0x92345678, 3", &[0x918483ff, 0x92345678]),
+            Refusal::Unestablished("a literal with bit 31 set in a 64-bit integer operand"),
+        ),
+        // Bits of the words set by hand, which llvm-mc does not take.
+        (
+            ("v_cmp_ne_u64_e64 s[4:5], v[0:1], v[2:3]", &[0xd4e58004, 0x00020500]),
+            Refusal::Modifier("clamp"),
+        ),
+        (
+            ("v_cmpx_lt_u64_e64 v[0:1], v[2:3]", &[0xd4f10004, 0x00020500]),
+            Refusal::Unestablished("a v_cmpx_e64 destination field other than exec_lo"),
+        ),
+        // An inline constant's high word, and a byte of it.
+        (
+            (
+                "v_cmp_eq_u16_sdwa vcc, -1, v2 src0_sel:WORD_1 src1_sel:DWORD",
+                &[0x7d5404f9, 0x068500c1],
+            ),
+            INLINE_HIGH_WORD,
+        ),
+        (
+            (
+                "v_cvt_f32_f16_sdwa v1, -1 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_2",
+                &[0x7e0216f9, 0x008206c1],
+            ),
+            INLINE_HIGH_WORD,
+        ),
+        (
+            ("v_cmp_eq_u16_e32 vcc, 0x3c00, v2", &[0x7d5404f2]),
+            Refusal::Operand,
         ),
         // The words hold inline 1.0, which llvm-mc prints as half float bits.
         (

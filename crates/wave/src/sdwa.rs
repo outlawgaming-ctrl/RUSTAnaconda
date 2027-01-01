@@ -39,7 +39,7 @@ use crate::access::{has_high_word, DWORD_BITS};
 use crate::vector::{split, Lanewise, PACK_WORDS};
 use crate::{base_name, half, Refusal};
 use anaconda_rdna::table::Field as Operands;
-use anaconda_rdna::{Instruction, Modifiers, Sdwa, Value};
+use anaconda_rdna::{Instruction, Modifiers, Operand, Sdwa, Value};
 
 /// The select of a whole dword.
 const DWORD_SELECT: u8 = 6;
@@ -187,18 +187,22 @@ impl SubDword {
         })
     }
 
-    /// The low words a 16-bit shift reads, and the one it writes: the other
-    /// is kept, as by every 16-bit result ([`SubDword::half_result`]). An
-    /// inline float is refused: which format's bits a 16-bit integer gets
-    /// of one is not established.
-    fn words(inst: &Instruction) -> Result<SubDword, Refusal> {
+    /// Refuses an inline float as a source of `inst`, a 16-bit integer
+    /// opcode: which format's bits it gets of one is not established.
+    fn no_inline_float(inst: &Instruction) -> Result<(), Refusal> {
         let (_, sources) = split(inst);
-        if sources
-            .iter()
-            .any(|o| matches!(o.value, Value::InlineFloat(_)))
-        {
-            return Err(Refusal::Operand);
+        let float = |o: &Operand| matches!(o.value, Value::InlineFloat(_));
+        match sources.iter().any(float) {
+            true => Err(Refusal::Operand),
+            false => Ok(()),
         }
+    }
+
+    /// The low words a 16-bit integer opcode reads, and the one it writes:
+    /// the other is kept, as by every 16-bit result
+    /// ([`SubDword::half_result`]).
+    fn words(inst: &Instruction) -> Result<SubDword, Refusal> {
+        SubDword::no_inline_float(inst)?;
         Ok(SubDword {
             sources: [(Field::LOW_WORD, false); 2],
             ..SubDword::half_result(Field::LOW_WORD)
@@ -217,6 +221,12 @@ impl SubDword {
         if matches!(op, Lanewise::Words(_)) {
             return SubDword::words(inst).map(Some);
         }
+        let compares_words = matches!(op, Lanewise::Compare(_))
+            && (name.ends_with("_i16") || name.ends_with("_u16"));
+        if compares_words {
+            SubDword::no_inline_float(inst)?;
+        }
+        let reads_words = compares_words || matches!(op, Lanewise::OfHalf);
         let half_result = matches!(op, Lanewise::ToHalf);
         let Modifiers::Sdwa(sdwa) = inst.modifiers else {
             return Ok(half_result.then(|| SubDword::half_result(Field::LOW_WORD)));
@@ -241,7 +251,7 @@ impl SubDword {
         let (_, sources) = split(inst);
         let field = |place: usize, select: u8| match (op, sources.get(place)) {
             (Lanewise::HalfCompare(_), Some(source)) => half::selected(source, select),
-            (Lanewise::OfHalf, Some(source)) => half::read_word(source, Field::of(select)?),
+            (_, Some(source)) if reads_words => half::read_word(source, Field::of(select)?),
             _ => Field::of(select),
         };
         let source = field(0, sdwa.src0_sel)?;
