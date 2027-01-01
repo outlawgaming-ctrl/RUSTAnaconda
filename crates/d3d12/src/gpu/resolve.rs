@@ -206,9 +206,9 @@ const _: () = {
 
 /// Bytes of the launch ring: the launch blocks of one execute's draws.
 // Proposed, not measured: a block is 40 bytes an image and 548 more, or
-// 612 for a draw with a wide entry and each pass of a mesh draw, so this
-// holds 2048 draws of 37 images
-// an execute. Measure it in the next scene run (rule 19).
+// 612 for a draw with a wide entry and each pass of a mesh draw, rounded
+// up to 512, so this holds 2048 draws of 37 images an execute, or 1638
+// with a wide entry. Measure it in the next scene run (rule 19).
 const LAUNCH_RING_BYTES: u64 = 4 << 20;
 /// Bytes of the dispatches' own launch ring: the launch blocks of one
 /// execute's compute passes, which take no room of its draws

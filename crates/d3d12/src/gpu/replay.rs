@@ -1720,8 +1720,9 @@ struct Recorder<'a> {
     /// 0 to 1 until a draw sets others.
     depth_bounds: [f32; 2],
     /// The title-memory addresses the open list's draws read through
-    /// (their root views and index buffers): each moves the buffer it lies
-    /// in out of the common state ([`Recorder::split_before_writing`]).
+    /// (their memory regions and index buffers): each moves the buffer it
+    /// lies in out of the common state
+    /// ([`Recorder::split_before_writing`]).
     read: Vec<u64>,
     /// The pipelines the list names: a list holds no reference to them, so
     /// they are kept until the GPU has run it.
@@ -1784,9 +1785,9 @@ struct Recorder<'a> {
     /// Compute passes of the dispatches and mesh draws in the open list.
     passes_held: usize,
     /// Named slots this execute's made dispatches passed over in no held
-    /// commit, and those of its made mesh draws whose buffer the waves are
-    /// not given to its end (docs/shader-draw-form.md §12.4 steps 48 and
-    /// 86).
+    /// commit, and those of its made mesh draws and other draws given a
+    /// list of regions whose buffer the draw is not given to its end
+    /// (docs/shader-draw-form.md §12.4 steps 48, 86 and 93).
     slots_passed_over: u64,
     /// What this execute's made dispatches' heap records were given
     /// (docs/shader-draw-form.md §12.4 step 52).

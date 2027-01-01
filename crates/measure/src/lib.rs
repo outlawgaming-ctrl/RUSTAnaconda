@@ -476,13 +476,13 @@ pub enum Hatch {
     /// high half other than 0, passed over with no region
     /// (docs/shader-draw-form.md §12.4 step 48): an access through it
     /// stops the wave, counted `ShaderStopped`, and the dispatch's writes
-    /// go stale. Counted once per such slot of a made dispatch. Also, once
-    /// per such slot of a made mesh draw (step 86), or of a made draw with
-    /// a stage that names a table after the first (step 93), a slot such a
-    /// stage names, the mesh stage always one, holding a buffer the draw is
-    /// not given to its end: in no held
-    /// commit from its base or from a later byte, in a commit not opened,
-    /// or past the most regions; a read there stops the wave.
+    /// go stale. Counted once per such slot of a made dispatch. Also
+    /// counted for a made mesh draw (step 86), and for a made draw with a
+    /// stage that names the table of a root parameter other than 0 (step
+    /// 93): once per slot that its mesh stage or such a stage names, when
+    /// the draw is not given the slot's buffer to its end. Such a buffer is
+    /// in no held commit from its base or from a later byte, in a commit not
+    /// opened, or past the most regions, and a read there stops the wave.
     /// Removed when a run shows what those slots hold and they are either
     /// given memory or shown never to be read.
     SlotInNoCommitPassedOver,

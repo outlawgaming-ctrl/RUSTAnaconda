@@ -5285,7 +5285,9 @@ mod tests {
                 .map(|d| u32::from_le_bytes(d.try_into().unwrap()));
             Ok::<_, String>(dwords.collect())
         };
-        let tables = [table_at(0, TABLE_AT), table_at(1, TABLE_AT)];
+        // Slot 5 of table 1 is where slot 1 of table 0 is.
+        let other = slot_at(1) - 5 * DESCRIPTOR_BYTES as u64;
+        let tables = [table_at(0, TABLE_AT), table_at(1, other)];
         let said = |slots: &StageSlots| -> Result<Vec<_>, _> {
             asked.borrow_mut().clear();
             let named = table_buffers(slots, &tables, read)?;
@@ -5301,17 +5303,18 @@ mod tests {
             Ok::<_, (NamedTable, String)>(said.collect())
         };
 
-        // An image, two buffers of no bytes and another table's slot, whose
-        // slot 0 is named by no row and not read, however far the named one
-        // is. A run is one read.
+        // An image, two buffers of no bytes and a slot of another table,
+        // whose slots before it are named by no row and not read. A run is
+        // one read and ends with its table, though the next table's first
+        // named slot has the next number.
         let slots = [
-            vec![(0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (1, 1)],
+            vec![(0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (1, 5)],
             Vec::new(),
         ];
         let named = [
             (0, 0, BUFFER_AT, 0x400 * 32, false),
             (0, 1, BUFFER_AT + 0x40, 0x2c, true),
-            (1, 1, BUFFER_AT + 0x40, 0x2c, true),
+            (1, 5, BUFFER_AT + 0x40, 0x2c, true),
         ];
         assert_eq!(said(&slots).unwrap(), named);
         assert_eq!(*asked.borrow(), [(slot_at(0), 5), (slot_at(1), 1)]);

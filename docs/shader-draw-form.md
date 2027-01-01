@@ -9009,18 +9009,20 @@ compute, and drawn from what the waves exported.
     computed, interpolated as half floats or read past a branch, the `textures
     loaded so far` line for whole chains, the frame time, and a picture: wrong
     levels show as shimmer or blur, wrong taps as blur on slanted ground.
-93. Built, a vertex or pixel entry whose stage names more tables than the
-    first is given a region for each and for the buffers those tables name,
-    as a compute dispatch (step 80) and a mesh draw's waves (step 86) are.
-    Two kinds of entry still had the root view's commit and the first table's
-    alone: the pixel entry of every mesh pipeline, and the vertex and pixel
-    entries of plain draws. In run 334 all 22,352 descriptions of a mesh
-    pipeline with a pixel have a pixel stage that names table 1, and 20,375
-    of them table 2. Of 54,901 plain descriptions with a pixel, 2,642 name a
-    table past the first. They are few but the scene's: of the 365
-    descriptions the scene's draws asked for and were refused, 224 are of
-    mesh pipelines with a pixel and 59 of these plain ones. Such an entry
-    stops at its first load through the later table.
+93. Built, a vertex or pixel entry whose stage names the table of a root
+    parameter other than 0 is given a region for each table it names and for
+    the buffers those tables name, as a compute dispatch (step 80) and a mesh
+    draw's waves (step 86) are. Two kinds of entry still had the root view's
+    commit and the first table's alone: the pixel entry of every mesh
+    pipeline, and the vertex and pixel entries of plain draws. Run 334 made
+    22,374 descriptions of a mesh pipeline with a pixel entry. The launch rows
+    of 22,352 were read from its log: every pixel stage names table 1, and
+    20,375 of them table 2. It made 54,913 plain descriptions with a pixel
+    entry. Of the 54,901 whose rows were read, 2,642 name such a table, a
+    later one in what follows. They are few but the scene's: of the 365
+    descriptions the scene's draws asked for and were refused, 224 are of mesh
+    pipelines with a pixel and 59 of these plain ones. Such an entry stops at
+    its first load through the later table.
 
     **The rule**, for each stage alone and from its container: an entry reads
     eight regions when its own launch rows name the descriptor table of a
@@ -9036,15 +9038,15 @@ compute, and drawn from what the waves exported.
     root view's or the fetched vertex buffer's, the first table's, then each
     further table's either stage names, then the buffers of the named slots.
     The slots of the vertex or mesh stage come first and then those the pixel
-    stage alone names, as the list ends at eight: a pixel that misses a
-    buffer loses itself, and a wave that misses one its whole group. In run
-    334, 1,680 mesh descriptions have a slot of table 1 that only the pixel
-    names, which in one sorted list would come before the mesh stage's
-    table 2. A stage of two regions beside one of eight reads the first two
-    of the list. So that these are the ones it had, the second region is now
-    that of the bound table of the least root parameter and not of the first
-    SGPR; the two are the same in every row of run 334. A table both stages
-    name in an SGPR each is given, read and counted once.
+    stage alone names, as the list ends at eight: a pixel that misses a buffer
+    loses itself, and a wave that misses one its whole group. In run 334,
+    1,685 mesh descriptions have a slot of table 1 that only the pixel names.
+    In 1,052 of them the mesh stage names table 2, before whose slots it would
+    come in one sorted list. A stage of two regions beside one of eight reads
+    the first two of the list. So that these are the ones it had, the second
+    region is now that of the bound table of the least root parameter and not
+    of the first SGPR; the two are the same in every row of run 334. A table
+    both stages name in an SGPR each is given, read and counted once.
 
     **A second root signature** (`root_signature`): the old parameters and
     six more root views, 28 of 64 dwords, for a pipeline with an entry of
@@ -9082,6 +9084,16 @@ compute, and drawn from what the waves exported.
     code (5,728 dwords: 362 KB before, 375 KB now). What a shared case costs
     the GPU in a pixel is not measured.
 
+    These entries need DXC once they are long. FXC takes constant arrays of at
+    most 4,096 values. A shared entry's are soon past that, where the same
+    entry of two regions had few below 1 MiB of case text. A pixel of 900
+    `v_add_f32` had 904 values and has 6,304, and FXC under Wine refuses it;
+    those of 300 and 400 compile. Such an entry already goes to DXC
+    (`FXC_SHAPE_ENTRIES`). Without DXC, or with `ANACONDA_DXC_LEAST_BYTES=0`,
+    it does not compile and its draws are refused as `PipelineNotMade`. By
+    that rate the title's entries at the middle are past the limit too, which
+    was not tried with them.
+
     **What is refused and was drawn before.** Each case of step 86's list, as
     `Memory`, now for plain draws with such an entry and for slots only a
     pixel names; and a vertex or pixel stage that names a later table and a
@@ -9104,9 +9116,10 @@ compute, and drawn from what the waves exported.
       covers that low half serves, and the title's main commit covers it in
       run 334. That holds for a first region of every draw today; what is new
       is that these draws get that far, and that a later table's commit may
-      answer. Of the 2,671 plain descriptions with such an entry 220 fetch
-      their vertices, have no root view and have a row of kind 5; none of
-      them is one the scene asked for. No hatch names it for a plain draw.
+      answer. Of the 2,671 plain descriptions with such an entry (the 2,642
+      and 29 with no pixel shader) 220 fetch their vertices, have no root view
+      and have a row of kind 5; none of them is one the scene asked for. No
+      hatch names it for a plain draw.
     - Constant arrays over 64 KiB. A driver refused compute pipelines of more
       (step 36), and draw entries have no table buffers. A pixel of about
       2,600 dwords or more has more, before this step as after it. No run has
@@ -9117,13 +9130,27 @@ compute, and drawn from what the waves exported.
       first run, which the title's own watchdog may end. The old texts would
       have cost about as much. Moving that work to a worker, as step 55 did
       for the waves, is a step of its own and best taken before that run.
+    - The T#s of a pixel entry of eight regions are looked for in all of
+      them, so the streamed textures it names through a later table are found
+      for the first time. Each is loaded on the replay thread (step 89), read
+      and put in rows by the CPU, with a wait for the GPU when the staging
+      ring is full. That falls in the same first run as the new pipelines, so
+      its slow frames are not the pipelines' alone.
     - A region is a whole commit, and more of them are noted as read, so more
-      lists are split before a dispatch that writes one. Pixels that stopped
-      at their first load now run whole programs.
+      lists are split before a dispatch that writes one.
+    - **No bound on a list's pixels.** Pixels that stopped at their first load
+      now run whole programs, as mesh waves did from step 86 on. A list the
+      GPU works on for too long can lose the device, which ends the replay
+      for the run. Step 86 counts a mesh draw's compute passes towards the
+      1,024 a list holds; nothing counts the pixels of a mesh draw or of a
+      plain one. How many a draw covers is not known before it runs, so no
+      count is made up here. The stops at a row of kind 5, above, may hide
+      this until they are gone.
 
     The time it takes to give a draw its list, or refuse it there, is counted
     in the `[measure] replay:` line: `draw regions N totalling T ms, longest
-    L ms` (`draw regions busy` while the resolver is at work).
+    L ms` (`draw regions busy` while the resolver is at work). The time to
+    load textures is not in it.
 
     Proof: unit tested, and each seen failing with its rule out: the form of a
     vertex entry, fetching or not, and of a pixel entry by its rows, for a
@@ -9134,11 +9161,13 @@ compute, and drawn from what the waves exported.
     the first stage's before the pixel's, and none for a draw of two regions;
     the second region by the least parameter; a table named twice taken once;
     the last free region given to the first stage's buffer and not the
-    pixel's; a run of slots read at once, nothing between two runs, and a run
-    through two commits slot by slot. Besides the pinned digests, 7,960 texts
-    of the forms that should not change, of 886 test programs as lanes,
-    vertices, pixels, compute programs, mesh waves and their assembly, were
-    made by this tree and by the one before it, and are the same.
+    pixel's; a run of slots read at once, nothing between two runs, a run
+    ended with its table though the next table's first named slot has the next
+    number, and a run through two commits slot by slot. Besides the pinned
+    digests, 7,960 texts of the forms that should not change, of 886 test
+    programs as lanes, vertices, pixels, compute programs, mesh waves and
+    their assembly, were made by this tree and by the one before it, and are
+    the same.
 
     The tests written for WARP were run under Wine, over vkd3d-proton on a
     software Vulkan adapter with the entries compiled by FXC; not on WARP,
@@ -9161,10 +9190,12 @@ compute, and drawn from what the waves exported.
     the game, and no title entry was compiled.
 
     To read from the next run: the names of the pixel stops, and whether a
-    load from memory not given is among them; the `waves given` lines of
-    plain descriptions; the `draw regions` times; the
-    `SlotInNoCommitPassedOver` and `list splits` counts and the GPU waits; the
-    `memory:` lines that start with a description; the `ps_6_0` compile lines;
-    `made in N ms` on the `host pipeline` lines and the calling-thread
-    creates, the times from the second run on; and any refused pipeline whose
-    pixel has over 64 KiB of constant arrays.
+    load from memory not given is among them; the `waves given` lines of plain
+    descriptions; the `draw regions` times; the `SlotInNoCommitPassedOver` and
+    `list splits` counts and the GPU waits; the `memory:` lines that start
+    with a description; the `ps_6_0` compile lines; `made in N ms` on the
+    `host pipeline` lines and the calling-thread creates, the times from the
+    second run on; the `textures loaded so far` line, its time and its waits,
+    and the images `not given`; a lost device, and the draws named by the
+    lines that start `replay: the list that failed`; and any refused pipeline
+    whose pixel has over 64 KiB of constant arrays.
