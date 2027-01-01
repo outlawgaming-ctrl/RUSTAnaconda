@@ -875,10 +875,13 @@ fn regs(value: &Value) -> Vec<Reg> {
     }
 }
 
-/// Whether `inst` is a MUBUF or MTBUF instruction, whose data VGPRs a
-/// load writes rather than reads.
+/// Whether `inst` is a MUBUF, MTBUF or MIMG instruction, whose data VGPRs
+/// a load writes rather than reads.
 fn loads_lanes(inst: &Instruction) -> bool {
-    matches!(inst.encoding, Encoding::Mubuf | Encoding::Mtbuf)
+    matches!(
+        inst.encoding,
+        Encoding::Mubuf | Encoding::Mtbuf | Encoding::Mimg
+    )
 }
 
 /// What `inst`, named `name`, reads: its source operands, as the survey's

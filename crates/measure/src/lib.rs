@@ -82,12 +82,15 @@ pub enum Hatch {
     /// stand-in for the console's, which is within about one unit in the
     /// last place (correctly rounded, but for `v_rsq_f32`, the reciprocal
     /// of the rounded root, and `v_exp_f32` and `v_log_f32`, within 0.51
-    /// units); that
+    /// units), and so does each sine and cosine (within 0.51 units too; no
+    /// reference says how near the console's are); that
     /// count goes when a captured run establishes the console's results.
-    /// An `image_sample` counts it too: its bilinear weights, snapped to
-    /// 256ths, and its footprint gate (docs/shader-draw-form.md §11.10)
-    /// are the interpreter's, not established on the console; that goes
-    /// when a captured sample matches them. No switch turns any off.
+    /// Every image access counts it too (docs/shader-draw-form.md §11.10):
+    /// a sample's bilinear weights, snapped to 256ths, and its footprint
+    /// gate, a gather's order of texels, a store's rounding, and what a
+    /// load or store past an edge does are D3D's rules, not established on
+    /// the console; that goes when a captured run matches them. No switch
+    /// turns any off.
     ShaderApproximate,
     /// A made draw whose vertex entry fetches its inputs from a vertex
     /// buffer as the host writes the fetch (design vertex-fetch.md F8):
@@ -97,17 +100,23 @@ pub enum Hatch {
     /// per such draw. Removed when a picture and a hardware reference
     /// confirm those assumptions (vertex-fetch.md F1, F4, F5).
     VertexFetchAssumed,
-    /// A made draw whose pixel entry interpolates (reads I/J or a P10 or
-    /// P20 difference, docs/shader-draw-form.md §11.6): I and J from the
-    /// host rasteriser, in v0 and v1 (PERSP_CENTER only, the input
-    /// enables not read), the host geometry entry's vertex order, P10 and
-    /// P20 as correctly rounded single-float differences of vertex 0, and
-    /// a rectangle's fourth corner on the plane of the other three are
-    /// assumed. Counted once per such draw. No switch turns it off.
-    /// Removed when the pixel stage record's input enables and the
-    /// console's attribute and provoking-vertex state are read (draw-form
-    /// §8 step 7), and a captured frame matches I/J and the interpolated
-    /// values.
+    /// A made draw whose pixel entry interpolates (reads I/J or a P10 or P20
+    /// difference, docs/shader-draw-form.md §11.6) or runs its pixel's whole
+    /// quad (§11.7): I and J from the host rasteriser, in v0 and v1
+    /// (PERSP_CENTER only, the input enables not read), the host geometry
+    /// entry's vertex order, P10 and P20 as correctly rounded single-float
+    /// differences of vertex 0, and a rectangle's fourth corner on the plane
+    /// of the other three are assumed. So are, for a whole quad, I and J at
+    /// the pixels of it the host does not cover, 0 in a register such a pixel
+    /// never wrote, and EXEC at launch: the pixels the host covers, where one
+    /// that failed an early depth test may count as covered, and where a
+    /// rectangle list's quad on its diagonal is launched twice, once for each
+    /// of the host's two triangles. Counted once per such draw. No switch
+    /// turns it off.
+    /// Removed when the pixel stage record's input enables and the console's
+    /// attribute and provoking-vertex state are read (draw-form §8 step 7), a
+    /// captured frame matches I/J and the interpolated values, and a run has
+    /// shown what the console launches a quad's other pixels with.
     InterpolationAssumed,
     /// A made draw of a rectangle list whose pipeline asks to cull back
     /// faces: the host draws it with no culling and its front stencil
@@ -133,6 +142,27 @@ pub enum Hatch {
     ReadbackDropped,
     /// A placeholder or neutral texture drawn instead of the real one.
     PlaceholderTexture,
+    /// A texture the host loaded from title memory, where the title reads
+    /// its files' bytes (docs/shader-draw-form.md §12.4 step 89). Two things
+    /// are assumed: that its bytes lie in the order the GPU vendor's public
+    /// address library gives for the description's layout, which no run has
+    /// checked yet, and that they do not change between two views the title
+    /// makes of them, as nothing watches them. Counted once for each made
+    /// draw or dispatch that reads one. Removed when a run has checked the
+    /// order and the pool's write watch answers for the bytes.
+    TextureLoadAssumed,
+    /// An `image_sample` whose level of detail and anisotropic taps are not
+    /// shown to be the console's own (docs/shader-draw-form.md §11.10): the
+    /// level and the ratio come from D3D's reference rules, the taps' places
+    /// from Khronos' anisotropic extension, and its S#'s `PERF_MIP` and
+    /// `MIP_POINT_PRECLAMP` are not looked at. Counted once for each made
+    /// draw whose pixel program is given an image an `image_sample` reads,
+    /// whether or not its S# and T# leave anything to choose. One of a
+    /// dispatch, a vertex program or a mesh wave has no footprint: it stops
+    /// where there is a level or a tap to choose, and assumes nothing where
+    /// there is none, so it is not counted. Removed when the console's rules
+    /// are established.
+    SampleFootprintAssumed,
     /// An unimplemented console function that returned a value under
     /// `ANACONDA_STUBS=log` (its declared failure, else 0) so the run could
     /// go on. Deleted in step 11, when the stub report is empty.
@@ -230,7 +260,8 @@ pub enum Hatch {
     /// Removed in step 3, when the translator serves the device.
     GraphicsNotServed,
     /// A list barrier record (list slot 146) the host did not apply: its
-    /// layouts have no host state, the host names no resource for it, the
+    /// layouts have no host state (one to undefined needs none and is not
+    /// counted), the host names no resource for it, the
     /// host failed, or its list was reset before any execute took it.
     /// Counted once per record. Removed in step 3, when the resolver names
     /// every title resource and every logged layout maps.
@@ -747,7 +778,7 @@ impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 99] = [
+    pub const ALL: [Hatch; 101] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -759,6 +790,8 @@ impl Hatch {
         Hatch::CopySkipped,
         Hatch::ReadbackDropped,
         Hatch::PlaceholderTexture,
+        Hatch::TextureLoadAssumed,
+        Hatch::SampleFootprintAssumed,
         Hatch::StubReturned,
         Hatch::FrameDropped,
         Hatch::PresentFallback,

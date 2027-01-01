@@ -5,16 +5,22 @@ use std::fmt;
 /// Set in the layout field when the title names one of the console's own
 /// modes; the mode's number is in the bits below it.
 const CONSOLE_MODE: u32 = 0x100;
+/// The console mode whose order is rows.
+pub const ROWS_MODE: u8 = 0;
+/// The console mode of 64 KiB tiles: `ADDR_SW_64KB_D` in the vendor's
+/// address library.
+pub const TILES_64K_MODE: u8 = 10;
 /// The mode numbers runs have shown.
-const SEEN_MODES: [u8; 5] = [0, 2, 5, 9, 10];
+const SEEN_MODES: [u8; 5] = [ROWS_MODE, 2, 5, 9, TILES_64K_MODE];
 
 /// The element order a description asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layout {
-    /// The field is 0: the title leaves the order to the console.
+    /// The field is 0: normally the host's own answer to the title's
+    /// `XGSuggestSwizzleMode`, sent back as the layout.
     Unspecified,
-    /// One of the console's own modes, by its number. Mode 0 is rows (the
-    /// title sends it after `XGSuggestSwizzleMode` answers 0).
+    /// One of the console's own modes, by its number. [`ROWS_MODE`] here
+    /// is the title's own explicit choice of rows.
     Mode(u8),
 }
 
@@ -32,8 +38,9 @@ impl std::error::Error for UnknownLayout {}
 
 impl Layout {
     /// Reads a description's layout field. Runs have shown 0, 0x100, 0x102,
-    /// 0x105, 0x109 (run 98: ten texture computers, 2D, one mip) and 0x10a; the PC's own values (1 to 3) and anything else are
-    /// refused until a run shows them.
+    /// 0x105, 0x109 (run 98: ten texture computers, 2D, one mip) and 0x10a;
+    /// the PC's own values (1 to 3) and anything else are refused until a
+    /// run shows them.
     pub fn from_field(field: u32) -> Result<Self, UnknownLayout> {
         match field {
             0 => Ok(Self::Unspecified),

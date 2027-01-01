@@ -19,14 +19,14 @@ use super::replay::{Bindings, ComputeDispatch, Draw, MeshDraw, Unresolved};
 use super::shader_view::R8G8B8A8_UNORM;
 use super::table::{ReadDescriptor, TableDescriptor, TableRead, DESCRIPTOR_DWORDS};
 use super::target::Target;
-use super::view::{BufferView, DESCRIPTOR_BYTES};
+use super::view::{BufferView, DESCRIPTOR_BYTES, RESOURCE_DESC_BYTES};
 use super::{RootView, VertexBuffer, ViewHeap};
 use crate::DrawPipeline;
 use anaconda_pipeline::launch::{Launch, LaunchRefusal, Source, SourceKind, StageMap};
 use anaconda_pipeline::{overwrites_all, Blend};
 use anaconda_texture::{Description, DESCRIPTION_BYTES};
 use anaconda_wave::fetch::{Buffer, BufferRefusal, FLOAT_BYTES};
-use anaconda_wave::image::ImageSite;
+use anaconda_wave::image::{ImageSite, ImageUse};
 use anaconda_wave::memory::widened;
 use anaconda_wave::mesh::GROUP_WAVES;
 use std::collections::BTreeMap;
@@ -61,12 +61,13 @@ pub struct DrawFacts {
     /// What the vertex entry's fetch plan reads, `None` when it fetches
     /// nothing.
     pub fetch: Option<FetchFacts>,
-    /// Whether the pixel entry interpolates
+    /// Whether the pixel entry interpolates or runs its pixel's whole quad
     /// (`Hatch::InterpolationAssumed`).
     pub interpolates: bool,
-    /// Where the pixel entry loads its sampled image's T# from, if it
-    /// samples one.
-    pub image: Option<ImageSite>,
+    /// The images the vertex entry reads, or a mesh pipeline's waves, then
+    /// the pixel entry (`crate::DrawPipeline::images`); shared, as every
+    /// draw of the description reads it.
+    pub images: Arc<[Vec<ImageUse>; 2]>,
     /// The blend state the host pipeline was made with, for the draw
     /// probe's line ([`probe_line`]).
     pub blend: Blend,
@@ -116,7 +117,7 @@ impl DrawFacts {
             stop_names: Arc::new(pipeline.stop_names.map(<[String]>::to_vec)),
             fetch: pipeline.fetch.cloned(),
             interpolates: pipeline.interpolates,
-            image: pipeline.image,
+            images: Arc::new(pipeline.images.map(<[ImageUse]>::to_vec)),
             blend: pipeline.state.blend,
             mesh: pipeline.mesh.map(|mesh| mesh.wave_dwords),
         }
@@ -248,10 +249,10 @@ fn read_slot(read: Option<&TableRead>, slot: u16) -> Option<&ReadDescriptor> {
 /// The buffers in the table `slots` a compute program's rows name
 /// (`anaconda_pipeline::launch::table_slots`), from what the queue read of
 /// `dispatch`'s tables at the execute, every named slot alike
-/// (docs/shader-draw-form.md §12.4 step 41); or the first named slot that
-/// holds no buffer (an image's T#, a handle number whose decode bounds no
-/// bytes) or whose table, or whose slot of it, was not read. A host's
-/// record names its view. A V# the title wrote itself, with a bound, is
+/// (docs/shader-draw-form.md §12.4 step 41); or the first named slot whose
+/// bytes an unserved view creation left, or whose table, or whose slot of
+/// it, was not read. An image's T# is no buffer and is passed over (step
+/// 83). A host's record names its view. A V# the title wrote itself, with a bound, is
 /// the buffer of the bytes it bounds, as the console's wave reads it,
 /// unless a view creation of any kind the host did not serve last named
 /// the slot: the title's GPU then uses a view there that the bytes do not
@@ -299,20 +300,16 @@ pub fn dispatch_buffers(
         if descriptor.names_no_bytes() && !unserved {
             continue;
         }
-        // An image's T# (or a swizzled buffer's) past the first eight
-        // slots is passed over with no region, as every slot past them was
-        // before step 41: an image instruction takes it or stops by its
-        // own name, and a buffer access through it reads outside the
-        // wave's regions and stops, counted. Under eight it is still
-        // refused until the survey names the slot.
+        // An image's T# (or a swizzled buffer's) is passed over with no
+        // region, as the free-list link the title left there was before
+        // its view was served (§12.4 step 83): an image instruction takes
+        // it or stops by its own name, and a buffer access through it
+        // fails the wave's check of the descriptor and stops, counted.
         // shortcut: the survey returns no slots both when it finds none
-        // and when it cannot tell, so past eight an image is not refused;
-        // make the survey say "cannot tell" and refuse by it, then drop
-        // the slot bound here.
-        if descriptor.decoded == TableDescriptor::NotBuffer
-            && usize::from(slot) >= super::table::DESCRIPTORS_READ
-            && !unserved
-        {
+        // and when it cannot tell, so a program that reads a buffer there
+        // stops and is not refused; make the survey say "cannot tell" and
+        // refuse by it.
+        if descriptor.decoded == TableDescriptor::NotBuffer && !unserved {
             continue;
         }
         let bytes: Vec<u8> = descriptor
@@ -1591,14 +1588,19 @@ fn filled(sources: &[Source], arguments: RootArguments<'_>) -> Result<Filled, Un
 /// The bytes of a T#.
 pub const T_BYTES: u64 = 32;
 
-/// The title address of the T# a draw's pixel entry loads at `site`, as
+/// The title address of the T# a program loads at `site`, as
 /// its wave addresses it: the launch SGPRs `sgprs` (the last value of an
 /// SGPR wins, as the launch block takes them) give the base, its high
 /// half 0 unless `site.paired`, plus the offset; a result whose high half
-/// is 0 lies in the 4 GiB window of the region of `len` bytes at `base`
-/// (`anaconda_wave::memory::Memory::dword`). `None` when the T#'s bytes
-/// are not all in that region, where the wave's load would stop.
-pub fn image_address(sgprs: &[(u8, u32)], site: ImageSite, base: u64, len: u64) -> Option<u64> {
+/// is 0 lies in the 4 GiB window of a region
+/// (`anaconda_wave::memory::Memory::dword`). Of the wave's `regions`, base
+/// and bytes, the first that holds the T#'s bytes, in the order the wave
+/// reads them; `None` when none does, where the wave's load would stop.
+pub fn image_address(
+    sgprs: &[(u8, u32)],
+    site: ImageSite,
+    regions: impl IntoIterator<Item = (u64, u64)>,
+) -> Option<u64> {
     let launched = |n: u8| {
         sgprs
             .iter()
@@ -1613,13 +1615,15 @@ pub fn image_address(sgprs: &[(u8, u32)], site: ImageSite, base: u64, len: u64) 
     };
     let full = (u64::from(high) << u32::BITS | u64::from(launched(site.sgpr)))
         .checked_add(u64::from(site.offset))?;
-    let address = widened(full, base);
-    // The wave's scalar load refuses an address off a dword; the host reads
-    // the T# as dwords.
-    let inside = address % 4 == 0
-        && address >= base
-        && address.checked_add(T_BYTES)? <= base.checked_add(len)?;
-    inside.then_some(address)
+    regions.into_iter().find_map(|(base, len)| {
+        let address = widened(full, base);
+        // The wave's scalar load refuses an address off a dword; the host
+        // reads the T# as dwords.
+        let inside = address % 4 == 0
+            && address >= base
+            && address.checked_add(T_BYTES)? <= base.checked_add(len)?;
+        inside.then_some(address)
+    })
 }
 
 /// One line that says what a draw binding `draw` is drawn on and over,
@@ -1629,7 +1633,7 @@ pub fn image_address(sgprs: &[(u8, u32)], site: ImageSite, base: u64, len: u64) 
 /// [`mesh_work`]), and the first viewport and scissor.
 pub fn made_line(draw: &Bindings, work: &str) -> String {
     let target = |t: &Target| {
-        let d = resource_description(t);
+        let d = resource_description(&t.resource);
         format!(
             "{:#x} format {} {}x{}",
             t.view.resource, t.view.format, d.width, d.height
@@ -1790,13 +1794,13 @@ pub fn mesh_fault_guard(draw: &Bindings) -> Option<Unresolved> {
 
 /// The samples of `target`'s resource, as its copied description says.
 fn resource_samples(target: &Target) -> u32 {
-    resource_description(target).samples
+    resource_description(&target.resource).samples
 }
 
-/// The fields of `target`'s copied resource description, its padding left
+/// The fields of the copied resource description `desc`, its padding left
 /// out.
-pub fn resource_description(target: &Target) -> Description {
-    let bytes = target.resource[..DESCRIPTION_BYTES]
+pub fn resource_description(desc: &[u8; RESOURCE_DESC_BYTES]) -> Description {
+    let bytes = desc[..DESCRIPTION_BYTES]
         .try_into()
         .expect("a resource description holds a texture description");
     Description::from_bytes(bytes)
@@ -1973,12 +1977,15 @@ pub fn probe_points(width: u64, height: u32) -> [(u32, u32); PROBE_POINTS] {
 pub const PROBE_POINTS: usize = 5;
 
 /// The sampled image of a probed draw: the base address its T# names,
-/// the title resource whose host texture the resolver bound for it, and
-/// whether a made draw had drawn to that texture.
+/// the title resource whose host texture the resolver bound for it (0 for
+/// a texture loaded from title memory, §12.4 step 89), the first mip level
+/// its T# names, which is the one probed, and whether that level holds what
+/// it does in the title: a made draw had drawn to it, or it was loaded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProbedImage {
     pub base: u64,
     pub resource: u64,
+    pub mip: u32,
     pub written: bool,
 }
 
@@ -1992,7 +1999,7 @@ pub fn probe_line(n: u64, draw: &Bindings, blend: &Blend, image: Option<ProbedIm
         .iter()
         .enumerate()
         .map(|(i, t)| {
-            let d = resource_description(t);
+            let d = resource_description(&t.resource);
             // Without independent blend D3D12 blends every target as the first.
             let b = blend.targets[if blend.independent { i } else { 0 }];
             format!(
@@ -2013,9 +2020,13 @@ pub fn probe_line(n: u64, draw: &Bindings, blend: &Blend, image: Option<ProbedIm
         })
         .collect();
     let image = image.map_or("none".to_string(), |i| {
+        let of = match i.resource {
+            0 => "loaded from title memory".to_string(),
+            resource => format!("host texture of resource {resource:#x}"),
+        };
         format!(
-            "T# base {:#x}, host texture of resource {:#x}, written {}",
-            i.base, i.resource, i.written
+            "T# base {:#x}, {of}, mip level {}, written {}",
+            i.base, i.mip, i.written
         )
     });
     format!(
@@ -2108,6 +2119,7 @@ mod tests {
             mip: 0,
             first_slice: 0,
             slices: 1,
+            read_only: 0,
         };
         let mut resource = texture_desc(format, 1, 1);
         let at = in_resource::SAMPLE_COUNT;
@@ -2300,42 +2312,54 @@ mod tests {
         let sgprs = [(4, 0x1000), (5, 7), (4, 0x1100)];
         // The last value wins, in the region's window, the high SGPR
         // ignored unless paired.
-        assert_eq!(image_address(&sgprs, SITE, BASE, LEN), Some(0x2_0000_1120));
+        assert_eq!(
+            image_address(&sgprs, SITE, [(BASE, LEN)]),
+            Some(0x2_0000_1120)
+        );
         let paired = ImageSite {
             paired: true,
             ..SITE
         };
-        assert_eq!(image_address(&sgprs, paired, BASE, LEN), None);
+        assert_eq!(image_address(&sgprs, paired, [(BASE, LEN)]), None);
         let full = [(4, 0x1100), (5, 2)];
-        assert_eq!(image_address(&full, paired, BASE, LEN), Some(0x2_0000_1120));
+        assert_eq!(
+            image_address(&full, paired, [(BASE, LEN)]),
+            Some(0x2_0000_1120)
+        );
         // The T#'s last byte at the region's last, and one past it.
         let last = ImageSite {
             offset: 0xfe0 - 0x100,
             ..SITE
         };
         assert_eq!(
-            image_address(&sgprs, last, BASE, LEN),
+            image_address(&sgprs, last, [(BASE, LEN)]),
             Some(BASE + LEN - T_BYTES)
         );
         let past = ImageSite {
             offset: last.offset + 4,
             ..SITE
         };
-        assert_eq!(image_address(&sgprs, past, BASE, LEN), None);
+        assert_eq!(image_address(&sgprs, past, [(BASE, LEN)]), None);
         // An address off a dword, which the wave's load refuses.
         let unaligned = ImageSite {
             offset: 0x22,
             ..SITE
         };
-        assert_eq!(image_address(&sgprs, unaligned, BASE, LEN), None);
+        assert_eq!(image_address(&sgprs, unaligned, [(BASE, LEN)]), None);
         // Below the region, an SGPR never launched (0), and an offset past
         // 32 bits of the base.
-        assert_eq!(image_address(&[(4, 0xf00)], SITE, BASE, LEN), None);
-        assert_eq!(image_address(&[], SITE, BASE, LEN), None);
+        assert_eq!(image_address(&[(4, 0xf00)], SITE, [(BASE, LEN)]), None);
+        assert_eq!(image_address(&[], SITE, [(BASE, LEN)]), None);
         let wraps = [(4, u32::MAX)];
-        assert_eq!(image_address(&wraps, SITE, BASE, LEN), None);
+        assert_eq!(image_address(&wraps, SITE, [(BASE, LEN)]), None);
+        // Of several regions, the first that holds it, and no window.
+        const OTHER: (u64, u64) = (0x3_0000_1000, LEN);
+        let of = |regions: [(u64, u64); 2]| image_address(&sgprs, SITE, regions);
+        assert_eq!(of([(BASE, LEN), OTHER]), Some(0x2_0000_1120));
+        assert_eq!(of([(0, 0), OTHER]), Some(0x3_0000_1120));
+        assert_eq!(of([(BASE, 0x100), OTHER]), Some(0x3_0000_1120));
         // A region across two windows.
-        assert_eq!(image_address(&sgprs, SITE, 0xffff_f000, 0x2000), None);
+        assert_eq!(image_address(&sgprs, SITE, [(0xffff_f000, 0x2000)]), None);
     }
 
     fn facts(targets: Vec<u32>, depth: u32) -> DrawFacts {
@@ -2349,7 +2373,7 @@ mod tests {
             stop_names: Default::default(),
             fetch: None,
             interpolates: false,
-            image: None,
+            images: Default::default(),
             blend: OPAQUE.blend,
             mesh: None,
         }
@@ -2599,6 +2623,11 @@ mod tests {
     #[test]
     fn a_pipelines_facts_are_what_it_was_made_with() {
         let names = vec!["the step limit".to_string()];
+        let image = ImageUse {
+            site: SITE,
+            stored: false,
+            sampled: false,
+        };
         let fetch = three_inputs();
         let launch = Launch {
             sources: vec![view_at(8, 0)],
@@ -2622,7 +2651,7 @@ mod tests {
             stop_names: [&names, &[]],
             fetch: Some(&fetch),
             interpolates: true,
-            image: Some(SITE),
+            images: [&[], &[image]],
             mesh: None,
         };
         assert_eq!(
@@ -2637,7 +2666,7 @@ mod tests {
                 stop_names: Arc::new([names.clone(), Vec::new()]),
                 fetch: Some(fetch.clone()),
                 interpolates: true,
-                image: Some(SITE),
+                images: Arc::new([Vec::new(), vec![image]]),
                 blend: OPAQUE.blend,
                 mesh: None,
             }
@@ -3140,6 +3169,7 @@ mod tests {
         let image = ProbedImage {
             base: 0xabc000,
             resource: 0x5000,
+            mip: 3,
             written: false,
         };
         let line = probe_line(2, &draw, &blend, Some(image));
@@ -3153,10 +3183,17 @@ mod tests {
         assert!(line.contains("blend factor [0.5, 0.5, 0.5, 0.5]"), "{line}");
         assert!(
             line.ends_with(
-                "image T# base 0xabc000, host texture of resource 0x5000, written false"
+                "image T# base 0xabc000, host texture of resource 0x5000, mip level 3, written false"
             ),
             "{line}"
         );
+        let loaded = ProbedImage {
+            resource: 0,
+            ..image
+        };
+        let line = probe_line(2, &draw, &blend, Some(loaded));
+        let said = "image T# base 0xabc000, loaded from title memory, mip level 3, written false";
+        assert!(line.ends_with(said), "{line}");
         blend.independent = true;
         let line = probe_line(2, &draw, &blend, None);
         assert_eq!(line.matches("blend true").count(), 1, "{line}");
@@ -3297,15 +3334,15 @@ mod tests {
         // (step 40), passed over with no region.
         let handle = read_slots(10, &[(8, title_v_sharp(0x98, 0))]);
         assert_eq!(dispatch_buffers(&[(0, 8)], &[], &handle).unwrap(), []);
-        // An image's descriptor past the first eight slots: passed over
-        // with no region, as before every named slot was read; under
-        // eight still refused until the survey names the slot.
+        // An image's descriptor, under the first eight slots or past them:
+        // passed over with no region.
         let mut image = [0u8; 32];
         image[12..16].copy_from_slice(&(2u32 << 30).to_le_bytes());
-        let past_eight = read_slots(10, &[(8, image)]);
-        assert_eq!(dispatch_buffers(&[(0, 8)], &[], &past_eight).unwrap(), []);
-        let under_eight = read_slots(10, &[(7, image)]);
-        assert!(dispatch_buffers(&[(0, 7)], &[], &under_eight).is_err());
+        for slot in [7, 8] {
+            let dispatch = read_slots(10, &[(slot, image)]);
+            let named = [(0, slot as u16)];
+            assert_eq!(dispatch_buffers(&named, &[], &dispatch).unwrap(), []);
+        }
         // Named last by a creation the host did not serve: refused.
         let mut targets = WriteTargets::new();
         targets.view_created(TABLE_AT + 8 * 32, false);
@@ -3334,28 +3371,28 @@ mod tests {
             (buffers[0].view.address, buffers[0].view.bytes()),
             (0x63, 0x10)
         );
-        // The same dwords typed as an image's: no buffer, refused by name.
+        // Dwords that are no buffer descriptor, swizzled or typed as an
+        // image's: no buffer, so passed over; refused by name when a
+        // creation the host did not serve left them.
+        for (dword, bit) in [(1, 31), (3, 30)] {
+            let mut not_buffer = [0u8; 32];
+            not_buffer[dword * 4..][..4].copy_from_slice(&(1u32 << bit).to_le_bytes());
+            let slots = [not_buffer, target];
+            let buffers = dispatch_buffers(&[(0, 0)], &[], &read_dispatch(&slots));
+            assert_eq!(buffers.unwrap(), [], "{dword}");
+            let unserved = unserved_dispatch(&slots, 0);
+            assert!(dispatch_buffers(&[(0, 0)], &[], &unserved).is_err());
+        }
         let mut image = link;
         image[12..16].copy_from_slice(&(1u32 << 30).to_le_bytes());
-        let refusal =
-            dispatch_buffers(&[(0, 0), (0, 1)], &[], &read_dispatch(&[image, target])).unwrap_err();
+        let unserved = unserved_dispatch(&[image, target], 0);
+        let refusal = dispatch_buffers(&[(0, 0), (0, 1)], &[], &unserved).unwrap_err();
         assert_eq!((refusal.parameter, refusal.slot), (0, 0));
         assert_eq!(
             refusal.to_string(),
             "root table 0 slot 0 holds no view the host made: [00000063, 00000000, 00000010, \
              40000000, 00000000, 00000000, 00000000, 00000000]"
         );
-        // Nor are dwords that are not a buffer descriptor: swizzled, or an
-        // image's type, though their num_records is 0.
-        for (dword, bit) in [(1, 31), (3, 30)] {
-            let mut not_buffer = [0u8; 32];
-            not_buffer[dword * 4..][..4].copy_from_slice(&(1u32 << bit).to_le_bytes());
-            let dispatch = read_dispatch(&[not_buffer]);
-            assert!(
-                dispatch_buffers(&[(0, 0)], &[], &dispatch).is_err(),
-                "{dword}"
-            );
-        }
         // A table not read, or read at another handle, or another parameter.
         let mut unread = read_dispatch(&[target]);
         unread.tables_read = &[];
@@ -3472,6 +3509,19 @@ mod tests {
         }
     }
 
+    /// A dispatch of a table holding `records`, `slot` of it last named by a
+    /// view creation the host did not serve.
+    fn unserved_dispatch(records: &[[u8; 32]], slot: u64) -> ComputeDispatch<'static> {
+        let mut targets = WriteTargets::new();
+        targets.view_created(TABLE_AT + slot * 32, false);
+        let mut bytes = records.concat();
+        bytes.resize(TABLE_READ_BYTES as usize, 0);
+        let read = TableRead::of(0, TABLE_AT, Some(&bytes), &targets, false);
+        let mut dispatch = read_dispatch(&[]);
+        dispatch.tables_read = Box::leak(Box::new([read]));
+        dispatch
+    }
+
     /// An image's descriptor (a T#) of a one-texel texture: what a slot an
     /// image instruction reads holds.
     fn image_descriptor() -> [u8; 32] {
@@ -3488,16 +3538,22 @@ mod tests {
     }
 
     #[test]
-    fn a_named_slot_holding_an_image_passes_only_when_the_program_reads_no_buffer_there() {
+    fn a_named_slot_holding_an_image_is_passed_over_unless_its_creation_was_not_served() {
         let image = image_descriptor();
         let target = record(BUFFER_AT, 0x400);
-        let dispatch = read_dispatch(&[target, image]);
         let named = [(0, 0), (0, 1)];
-        // Read as no buffer: passed over, the buffer beside it still taken.
+        // Passed over, surveyed or not, the buffer beside it still taken.
+        let served = read_dispatch(&[target, image]);
+        for non_buffer in [&[][..], &[(0, 1)]] {
+            let buffers = dispatch_buffers(&named, non_buffer, &served).unwrap();
+            assert_eq!(buffers.len(), 1);
+            assert_eq!((buffers[0].slot, buffers[0].view.address), (0, BUFFER_AT));
+        }
+        // Left by a creation not served, the slot's bytes are not what the
+        // title's GPU uses: passed only when read as no buffer.
+        let dispatch = unserved_dispatch(&[target, image], 1);
         let buffers = dispatch_buffers(&named, &[(0, 1)], &dispatch).unwrap();
         assert_eq!(buffers.len(), 1);
-        assert_eq!((buffers[0].slot, buffers[0].view.address), (0, BUFFER_AT));
-        // Not shown to be read as no buffer: refused, as before.
         let refusal = dispatch_buffers(&named, &[], &dispatch).unwrap_err();
         assert_eq!((refusal.parameter, refusal.slot), (0, 1));
         // The other slot is still checked.
@@ -3541,8 +3597,12 @@ mod tests {
         // Every named slot a buffer's: no survey.
         let buffers = lazily(&read_dispatch(&[target, target]), &[(0, 1)]).unwrap();
         assert_eq!((buffers.len(), surveys.get()), (2, 0));
-        // An image in a slot read as no buffer: surveyed, then passed over.
-        let images = read_dispatch(&[target, image]);
+        // Nor for an image's.
+        assert!(lazily(&read_dispatch(&[target, image]), &[]).is_ok());
+        assert_eq!(surveys.get(), 0);
+        // A creation not served in a slot read as no buffer: surveyed, then
+        // passed over.
+        let images = unserved_dispatch(&[target, image], 1);
         let buffers = lazily(&images, &[(0, 1)]).unwrap();
         assert_eq!((buffers.len(), buffers[0].slot, surveys.get()), (1, 0, 1));
         // Surveyed to name no slot: refused as without it.

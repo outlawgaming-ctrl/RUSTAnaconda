@@ -1,109 +1,162 @@
-//! What lowering an image sample needs to know before it writes one
+//! What lowering an image access needs to know before it writes one
 //! (docs/shader-draw-form.md §11.10; the image sample plan's PR 4 and its
-//! second amendment): where the T# is loaded from, the S# words, and
-//! whether each coordinate comes straight from an interpolation, so its
-//! screen gradient can be formed from the barycentrics' derivatives.
+//! second amendment): where the T# is loaded from, and whether each
+//! coordinate comes straight from an interpolation, so a wave of one lane
+//! can form its screen gradient from the barycentrics' derivatives. A
+//! pixel's wave of its whole quad (§11.7) needs no such rule: it takes each
+//! gradient from its lanes' coordinates.
 //!
-//! The lowered sample (`emit.rs`) runs exactly as `anaconda_wave::image`
-//! does, for the one image the launch block names: it compares the T# the
-//! program loaded with the words the host checked its image against
-//! ([`state::LAUNCH_IMAGE`](crate::state)), gates an anisotropic S# on the
-//! footprint by [`anaconda_wave::image::isotropic`], then filters
-//! bilinearly with `Texture2D.Load`, in host single floats in the
-//! interpreter's order of operations ([`image_text`]). Where the lowering
-//! cannot know what the interpreter does, it stops by name: the refusals
-//! below are the lowering's own, as `emit::NO_CALLEE` is.
+//! The lowered access (`emit.rs`) runs exactly as `anaconda_wave::image`
+//! does, for the image the launch block names for its T#'s place: it
+//! compares the T# the program loaded with the words the host checked that
+//! image against ([`state::give_images`](crate::state::give_images)), reads
+//! the S# from the SGPRs as the wave holds it, takes from an
+//! `image_sample`'s footprint its levels and taps as
+//! [`anaconda_wave::image::Reads::chosen`] does, then filters with
+//! `Texture2D.Load`, in host single floats in the interpreter's order of
+//! operations ([`image_text`]). A load, a store and the level-zero sample
+//! and gather do the same without the footprint; a store writes the image
+//! as an `RWTexture2D`. The image bound is a view of every level the T#
+//! names, its base level the view's first: a load and the level-zero sample
+//! and gather read that one, and a store is given no image of several.
+//! Where the lowering cannot know what the interpreter does, it stops by
+//! name: the refusals below are the lowering's own, as `emit::NO_CALLEE` is.
 //!
 //! The rule for the coordinates ([`coordinates`]) is the interpreter's
 //! ([`anaconda_wave::input::Tag`]) made static, and stricter: it holds
 //! only in the program's entry block, so a sample past a branch or a join
-//! stops here with `launch::LOD_FROM_QUAD` where the interpreter's
-//! per-lane marks may still let it run.
+//! stops a wave of one lane here with `launch::LOD_FROM_QUAD` where the
+//! interpreter's per-lane marks may still let it run.
 
+use crate::compute::WRITABLE_MEMORY_REGISTERS;
 use crate::emit::Reached;
-use crate::provenance::{destinations, image_sources};
+use crate::provenance::{destinations, ImageSources};
+use crate::state::{COMPUTE_REGIONS, IMAGE_DWORDS, LAUNCH_IMAGES, T_DWORDS};
 use anaconda_rdna::table::Field;
 use anaconda_rdna::{Instruction, Value};
 use anaconda_wave::access::{Register, Source};
-use anaconda_wave::image::{ImageSample, ImageSite, Sampler, ISOTROPY_LIMIT, SNAP_LIMIT};
+use anaconda_wave::image::{
+    ImageAccess, ImageOp, ImageUse, Kept, ANISO_OVERRIDE, BASE_LEVEL, CLAMP, FORMAT, LAST_LEVEL,
+    LOD_BIAS, LOD_BIAS_SEC, LOD_BITS, LOG_BITS, MAX_ANISO_RATIO, MAX_LOD, MIN_LOD, MIP_FILTER,
+    MIP_FILTER_LINEAR, MIP_FILTER_POINT, MOST_ANISO_RATIO, RATIO_ALLOWANCE, RECIPROCALS,
+    SAMPLER_NOT_RUN, SNAP_LIMIT, STORED_FORMATS, SUBTEXEL_BITS, TEX_CLAMP_LAST_TEXEL, TEX_WRAP,
+    XY_FILTER_ANISO_BILINEAR, XY_FILTER_BILINEAR, XY_FILTER_POINT, XY_MAG_FILTER, XY_MIN_FILTER,
+};
 use anaconda_wave::input::{Interpolated, Read};
 use anaconda_wave::scalar::EXEC_OPS;
 use anaconda_wave::{base_name, Refusal};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-/// What the lowering stops an image sample with when its T# is not one
+/// What the lowering stops an image access with when its T# is not one
 /// scalar load's run of eight dwords through a launch SGPR pair at a
 /// constant offset: the host would not know where to read it.
 pub(crate) const DESCRIPTOR_NOT_TRACED: Refusal = Refusal::Unestablished(
-    "an image sample whose T# is not one scalar load through a launch address",
+    "an image access whose T# is not one scalar load through a launch address",
 );
-/// What it stops a sample with whose S# dwords are not all constants.
-pub(crate) const SAMPLER_SOURCE: Refusal =
-    Refusal::Unestablished("an image sample whose S# is not constant");
-/// What it stops a sample with whose S# runs the point filter.
-// shortcut: bilinear only, as the title's S# is aniso bilinear; lower the
-// point filter when a sampled S# runs it.
-pub(crate) const FILTER_NOT_LOWERED: Refusal =
-    Refusal::Unestablished("an image sample with a filter the lowering has no form for");
-/// What it stops every image sample after a program's first with, so
-/// each sample helper has one call site.
-// shortcut: one sample a program, its image bound at t2; upgrade when a
-// program samples twice.
-pub(crate) const SECOND_SITE: Refusal =
-    Refusal::Unestablished("a second image sample in one program");
+/// What it stops each access with of an image a program both reads and
+/// stores to, which the host would have to bind twice.
+pub(crate) const READ_AND_STORED: Refusal =
+    Refusal::Unestablished("an image one program both reads and stores to");
+/// What it stops the accesses with of each image past the
+/// [`IMAGES_READ`] and [`IMAGES_STORED`] a program is bound.
+pub(crate) const TOO_MANY_IMAGES: Refusal =
+    Refusal::Unestablished("more images than a program is bound");
 
-/// Dwords of a T#.
-pub(crate) const T_DWORDS: usize = 8;
-/// Dwords of an S#.
-pub(crate) const S_DWORDS: usize = 4;
-
-/// What the lowering knows of one image sample.
+/// What the lowering knows of one image access.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Traced {
-    /// Where its T# is loaded from.
-    pub(crate) site: ImageSite,
-    /// Its S#.
-    pub(crate) sampler: Sampler,
+    /// Its image, as a place in [`ImageFacts::uses`].
+    pub(crate) image: usize,
     /// The attribute and channel each coordinate, u then v, is
     /// interpolated from, when [`coordinates`]' rule holds.
     pub(crate) coordinates: Option<[(u8, u8); 2]>,
 }
 
-/// What the lowering knows of each image sample of `cases`, a first
-/// lowering's, by dword, or the refusal it stops with; the barycentrics
-/// are launched in VGPR `barycentrics` and the next, if at all. Only the
-/// first sample, in dword order, is lowered ([`SECOND_SITE`]).
+/// What the lowering knows of a program's image accesses.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ImageFacts {
+    /// The images it names, each once: those it reads, in the order of
+    /// their first accesses, then those it stores to
+    /// ([`Lowered::images`](crate::Lowered::images)).
+    pub(crate) uses: Vec<ImageUse>,
+    /// Each access by dword, or the refusal it stops with.
+    pub(crate) accesses: BTreeMap<usize, Result<Traced, Refusal>>,
+}
+
+/// What the lowering knows of the image accesses of `cases`, a first
+/// lowering's; the barycentrics are launched in VGPR `barycentrics` and the
+/// next, if at all. A store counts only in `writable` waves: the others
+/// refuse it whatever it names.
 pub(crate) fn facts(
     cases: &BTreeMap<usize, Reached>,
     barycentrics: Option<u8>,
-) -> BTreeMap<usize, Result<Traced, Refusal>> {
-    let mut found = BTreeMap::new();
-    let mut first = None;
+    writable: bool,
+) -> ImageFacts {
+    let sources = ImageSources::of(cases);
+    let mut named = Vec::new();
     for (&at, reached) in cases {
         let Some(inst) = &reached.case.inst else {
             continue;
         };
-        let Ok(sample) = ImageSample::of(inst, base_name(inst.info.name)) else {
+        let Ok(access) = ImageAccess::of(inst, base_name(inst.info.name)) else {
             continue;
         };
-        if *first.get_or_insert(at) != at {
-            found.insert(at, Err(SECOND_SITE));
-            continue;
+        let stored = access.op == ImageOp::Store;
+        if writable || !stored {
+            let site = sources.site(at, access.texture);
+            named.push((
+                at,
+                access,
+                site.map(|site| ImageUse {
+                    site,
+                    stored,
+                    sampled: false,
+                }),
+            ));
         }
-        let traced =
-            image_sources(cases, at, sample.texture, sample.sampler).map(|(site, words)| Traced {
-                site,
-                sampler: Sampler::of(words),
-                coordinates: coordinates(cases, at, sample.vaddr, barycentrics),
-            });
-        found.insert(at, traced);
     }
-    found
+    // Its accesses are refused, so the host is not asked for it either.
+    let used_both_ways = |image: &ImageUse| {
+        let other = ImageUse {
+            stored: !image.stored,
+            ..*image
+        };
+        named.iter().any(|(.., image)| *image == Ok(other))
+    };
+    let mut uses: Vec<ImageUse> = Vec::new();
+    for (stored, most) in [(false, IMAGES_READ), (true, IMAGES_STORED)] {
+        let first = uses.len();
+        for image in named.iter().filter_map(|(.., image)| image.as_ref().ok()) {
+            let new = image.stored == stored && !uses.contains(image) && !used_both_ways(image);
+            if new && uses.len() - first < most {
+                uses.push(*image);
+            }
+        }
+    }
+    let traced = |at, access: &ImageAccess, image: ImageUse| {
+        if used_both_ways(&image) {
+            return Err(READ_AND_STORED);
+        }
+        let image = uses.iter().position(|used| *used == image);
+        Ok(Traced {
+            image: image.ok_or(TOO_MANY_IMAGES)?,
+            coordinates: coordinates(cases, at, access.address, barycentrics),
+        })
+    };
+    let accesses = named
+        .iter()
+        .map(|(at, access, image)| (*at, image.and_then(|image| traced(*at, access, image))))
+        .collect();
+    for image in &mut uses {
+        let mut of_it = named.iter().filter(|(.., named)| *named == Ok(*image));
+        image.sampled = of_it.any(|(_, access, _)| access.op == ImageOp::Sample);
+    }
+    ImageFacts { uses, accesses }
 }
 
-/// The attribute and channel each of the coordinates in VGPR `vaddr` and
-/// the next is interpolated from at the image sample at dword `at`, when
+/// The attribute and channel each of the coordinates in VGPRs `address`
+/// is interpolated from at the image sample at dword `at`, when
 /// the interpreter's marks ([`anaconda_wave::input::Tag::P2`]) are sure to
 /// hold for every lane the sample runs: `None` unless
 ///
@@ -120,7 +173,7 @@ pub(crate) fn facts(
 pub(crate) fn coordinates(
     cases: &BTreeMap<usize, Reached>,
     at: usize,
-    vaddr: u8,
+    address: [u8; 2],
     barycentrics: Option<u8>,
 ) -> Option<[(u8, u8); 2]> {
     let i = barycentrics?;
@@ -149,7 +202,7 @@ pub(crate) fn coordinates(
                 .all(|inst| !writes_exec(inst) || narrows_exec(inst));
         (chained && given && steady).then_some((p2.attr, p2.chan))
     };
-    Some([channel(vaddr)?, channel(vaddr.checked_add(1)?)?])
+    Some([channel(address[0])?, channel(address[1])?])
 }
 
 /// The dwords from dword 0 up to, not including, `at`, when they are one
@@ -197,7 +250,7 @@ fn writes_vgpr(inst: &Instruction, reg: u8) -> bool {
 
 /// Whether `inst` may write EXEC: a destination naming it, an EXEC
 /// operation (`s_and_saveexec_b64` and the others), or a `v_cmpx`.
-fn writes_exec(inst: &Instruction) -> bool {
+pub(crate) fn writes_exec(inst: &Instruction) -> bool {
     let name = base_name(inst.info.name);
     let named = destinations(inst).into_iter().any(|op| {
         Register::written(inst, op)
@@ -222,56 +275,429 @@ fn narrows_exec(inst: &Instruction) -> bool {
     base_name(inst.info.name) == "s_and_b64" && to_exec && (is_exec(a) || is_exec(b))
 }
 
-/// The SRV register of the image a pixel entry samples (`image0`): after
-/// `memory` (t0) and `launch` (t1). The host binds it through a
-/// descriptor table.
-pub const IMAGE_REGISTER: u8 = 2;
+/// The SRV register of the first image a program reads (`image0`), each
+/// other at the next: after every other SRV an entry declares, so the host
+/// binds them as one range of a descriptor table.
+pub const IMAGE_REGISTER: u8 = crate::SHAPE_ARGS_REGISTER + 1;
+/// The UAV register of the first image a compute program stores to
+/// (`stored0`), each other at the next: after the last of
+/// [`WRITABLE_MEMORY_REGISTERS`].
+pub const WRITABLE_IMAGE_REGISTER: u8 = 1 + WRITABLE_MEMORY_REGISTERS[COMPUTE_REGIONS - 1];
+/// The images a program is bound to read at most. The most a scene's
+/// program reads is 41.
+pub const IMAGES_READ: usize = 64;
+/// The images a program is bound to store to at most. The most a scene's
+/// program stores to is 11.
+pub const IMAGES_STORED: usize = 16;
 
-/// The declarations and helper a program with a lowered image sample
-/// adds after the prelude: the image (`image0`, t2), the launch block's
-/// image header, and the footprint gate.
-pub(crate) fn image_text() -> String {
+/// The name of image `n` of `uses` in the text.
+pub(crate) fn image_name(uses: &[ImageUse], n: usize) -> String {
+    match uses[n].stored {
+        false => format!("image{n}"),
+        true => format!("stored{}", n - reads(uses)),
+    }
+}
+
+/// How many of `uses` are read: the first of them.
+fn reads(uses: &[ImageUse]) -> usize {
+    uses.iter().filter(|image| !image.stored).count()
+}
+
+/// The declarations and helpers a program whose accesses name the images
+/// `uses` adds after the prelude: each image, what the launch block says of
+/// it, the filters and what a footprint chooses, and for a store what the
+/// format holds ([`stored_text`]).
+pub(crate) fn image_text(uses: &[ImageUse]) -> String {
     let mut text = String::new();
+    for (n, image) in uses.iter().enumerate() {
+        let name = image_name(uses, n);
+        let _ = match image.stored {
+            false => writeln!(
+                text,
+                "Texture2D<float4> {name} : register(t{});",
+                usize::from(IMAGE_REGISTER) + n
+            ),
+            true => writeln!(
+                text,
+                "RWTexture2D<float4> {name} : register(u{});",
+                usize::from(WRITABLE_IMAGE_REGISTER) + n - reads(uses)
+            ),
+        };
+    }
+    let field = |(_, bits): anaconda_wave::image::Field| bits;
     for (name, value) in [
-        ("LAUNCH_IMAGE", crate::state::LAUNCH_IMAGE),
-        ("LAUNCH_IMAGE_WORDS", crate::state::LAUNCH_IMAGE_WORDS),
-        ("LAUNCH_IMAGE_SIZE", crate::state::LAUNCH_IMAGE_SIZE),
+        ("LAUNCH_IMAGES", LAUNCH_IMAGES as u32),
+        ("IMAGE_DWORDS", IMAGE_DWORDS as u32),
+        ("T_DWORDS", T_DWORDS as u32),
+        ("SAMPLER_NOT_RUN", SAMPLER_NOT_RUN),
+        ("CLAMP_X_SHIFT", field(CLAMP[0]).shift),
+        ("CLAMP_Y_SHIFT", field(CLAMP[1]).shift),
+        (
+            "CLAMP_BITS",
+            field(CLAMP[0]).mask() >> field(CLAMP[0]).shift,
+        ),
+        ("TEX_WRAP", TEX_WRAP),
+        ("TEX_CLAMP_LAST_TEXEL", TEX_CLAMP_LAST_TEXEL),
+        ("XY_POINT", XY_FILTER_POINT),
+        ("XY_BILINEAR", XY_FILTER_BILINEAR),
+        ("XY_ANISO_BILINEAR", XY_FILTER_ANISO_BILINEAR),
+        // A wrapped coordinate at least this large stops the lane.
+        ("IMAGE_SNAP_LIMIT", SNAP_LIMIT.to_bits()),
+        ("IMAGE_RATIO_ALLOWANCE", RATIO_ALLOWANCE.to_bits()),
+        ("SUBTEXEL_BITS", SUBTEXEL_BITS),
+        ("SUBTEXEL_STEPS", 1 << SUBTEXEL_BITS),
+        ("MIP_POINT", MIP_FILTER_POINT),
+        ("MIP_LINEAR", MIP_FILTER_LINEAR),
+        ("MOST_ANISO_RATIO", MOST_ANISO_RATIO),
+        ("IMAGE_LOG_BITS", LOG_BITS),
+        ("IMAGE_LOD_BITS", LOD_BITS),
+        ("IMAGE_LOD_STEP", (1.0 / (1 << LOD_BITS) as f32).to_bits()),
     ] {
         let _ = writeln!(text, "static const uint {name} = {value}u;");
     }
-    text + &IMAGE_HELPERS
-        .replace(
-            "ISOTROPY_LIMIT_BITS",
-            &format!("{:#x}u", ISOTROPY_LIMIT.to_bits()),
-        )
-        .replace("SNAP_LIMIT_BITS", &format!("{:#x}u", SNAP_LIMIT.to_bits()))
-        .replace("IMAGE_REGISTER", &IMAGE_REGISTER.to_string())
+    // Each field's dword, shift and bits, as `image_field` reads one.
+    for (name, (word, bits)) in [
+        ("BASE_LEVEL", BASE_LEVEL),
+        ("LAST_LEVEL", LAST_LEVEL),
+        ("MAX_ANISO_RATIO", MAX_ANISO_RATIO),
+        ("ANISO_OVERRIDE", ANISO_OVERRIDE),
+        ("MIN_LOD", MIN_LOD),
+        ("MAX_LOD", MAX_LOD),
+        ("LOD_BIAS", LOD_BIAS),
+        ("LOD_BIAS_SEC", LOD_BIAS_SEC),
+        ("XY_MAG_FILTER", XY_MAG_FILTER),
+        ("XY_MIN_FILTER", XY_MIN_FILTER),
+        ("MIP_FILTER", MIP_FILTER),
+    ] {
+        let (shift, mask) = (bits.shift, bits.mask() >> bits.shift);
+        let _ = writeln!(
+            text,
+            "static const uint3 {name} = uint3({word}u, {shift}u, {mask}u);"
+        );
+    }
+    // By their bits: a compiler may read a decimal another way.
+    let reciprocals = RECIPROCALS.map(|of| format!("{}u", of.to_bits()));
+    let _ = writeln!(
+        text,
+        "static const uint RECIPROCALS[{}] = {{{}}};",
+        reciprocals.len(),
+        reciprocals.join(", ")
+    );
+    text += IMAGE_HELPERS;
+    if reads(uses) < uses.len() {
+        text += &stored_text();
+    }
+    text
 }
 
-/// The image binding and the footprint gate, as text with the limits'
-/// bits to fill in. Single floats, `precise` so FXC fuses nothing; D3D
-/// flushes every denormal input and result, as the interpreter's `ftz`
-/// does.
-const IMAGE_HELPERS: &str = "
-// The one image a program samples (see sample.rs): the level the host
-// checked against the T# words in the launch block's image header.
-Texture2D<float4> image0 : register(tIMAGE_REGISTER);
-// A wrapped fixed-point coordinate at least this large stops the lane.
-static const uint IMAGE_SNAP_LIMIT = SNAP_LIMIT_BITS;
+/// The helper `image_stored`: `value` as a store writes it to an image of
+/// the format a T#'s dword `word` names. A normalized channel is made the
+/// step it is nearest here, in [`Kept::stored`]'s order of single-float
+/// operations, as Direct3D lets a host's own conversion be 0.6 of a step
+/// off; a host must round to a small float as that rule does.
+fn stored_text() -> String {
+    let steps = STORED_FORMATS
+        .iter()
+        .filter_map(|(format, channels)| match channels[0] {
+            Kept::Step(steps) => Some(format!("format == {format}u ? {steps:?}f : ")),
+            _ => None,
+        });
+    format!(
+        "
+// A texel stored through a T# with this second dword: each channel of a
+// normalized format the step of it nearest (sample.rs).
+float4 image_stored(uint word, uint4 value)
+{{
+    uint format = (word >> {}u) & {:#x}u;
+    float steps = {}0.0f;
+    precise float4 nearest = floor(saturate(asfloat(value)) * steps + 0.5f) / max(steps, 1.0f);
+    return steps != 0.0f ? nearest : asfloat(value);
+}}
+",
+        FORMAT.1.shift,
+        FORMAT.1.mask() >> FORMAT.1.shift,
+        steps.collect::<String>(),
+    )
+}
 
-// Whether the footprint with texel-space derivatives along_x and along_y
-// is isotropic, as anaconda_wave::image::isotropic decides it. A NaN is
-// found by its bits: min, max and compares may drop it.
-bool image_isotropic(float2 along_x, float2 along_y)
+/// What every image access is made of (`emit.rs`). Single floats,
+/// `precise` so FXC fuses nothing; D3D flushes every denormal input and
+/// result, as the interpreter's `ftz` does.
+const IMAGE_HELPERS: &str = "
+// Where the launch block keeps the place of the entry's list of images
+// (state::give_images): a pixel entry's main sets its own.
+static uint images_at = LAUNCH_IMAGES;
+
+// Whether the host gave image `n` of the entry for the T# at state dword
+// `t`, and its size.
+bool image_given(uint n, uint t, out uint2 dims)
 {
-    uint4 magnitude = asuint(float4(along_x, along_y)) & 0x7fffffffu;
-    bool nan = any(magnitude > 0x7f800000u);
-    precise float major = max(along_x.x * along_x.x + along_x.y * along_x.y,
-        along_y.x * along_y.x + along_y.y * along_y.y);
-    precise float det = abs(along_x.x * along_y.y - along_x.y * along_y.x);
-    precise float limit = det * asfloat(ISOTROPY_LIMIT_BITS);
-    bool finite = (asuint(major) & 0x7f800000u) != 0x7f800000u;
-    return !nan && det > 0.0f && finite && major <= limit;
+    dims = uint2(0u, 0u);
+    bool same = true;
+    uint list = launch[images_at];
+    // With no list the block has no header to read.
+    [branch] if (list != 0u)
+    {
+        uint at = list + n * IMAGE_DWORDS;
+        dims = uint2(launch[at + T_DWORDS], launch[at + T_DWORDS + 1u]);
+        [unroll] for (uint i = 0u; i < T_DWORDS; i++)
+        {
+            same = same && launch[at + i] == ld(t + i);
+        }
+    }
+    return same && dims.x != 0u;
+}
+
+// A field of the T# or S# at state dword `at`: its dword, shift and bits.
+uint image_field(uint at, uint3 field)
+{
+    return (ld(at + field.x) >> field.y) & field.z;
+}
+
+// Whether an access runs through an S# of first dword `s`, its filters
+// aside (`check` of anaconda_wave::image).
+bool image_sampler_run(uint s)
+{
+    uint x = (s >> CLAMP_X_SHIFT) & CLAMP_BITS;
+    uint y = (s >> CLAMP_Y_SHIFT) & CLAMP_BITS;
+    bool x_run = x == TEX_WRAP || x == TEX_CLAMP_LAST_TEXEL;
+    bool y_run = y == TEX_WRAP || y == TEX_CLAMP_LAST_TEXEL;
+    return (s & SAMPLER_NOT_RUN) == 0u && x_run && y_run;
+}
+
+// The filter of a sample through the S# at state dword `at`: IMAGE_POINT,
+// IMAGE_BLENDS, IMAGE_MIXED for one of each, which the level of detail
+// chooses between, or IMAGE_NOT_RUN.
+static const uint IMAGE_POINT = 0u;
+static const uint IMAGE_BLENDS = 1u;
+static const uint IMAGE_MIXED = 2u;
+static const uint IMAGE_NOT_RUN = 3u;
+uint image_filter(uint at)
+{
+    uint mag = image_field(at, XY_MAG_FILTER);
+    uint min_ = image_field(at, XY_MIN_FILTER);
+    bool mag_blends = mag == XY_BILINEAR || mag == XY_ANISO_BILINEAR;
+    bool min_blends = min_ == XY_BILINEAR || min_ == XY_ANISO_BILINEAR;
+    bool run = (mag_blends || mag == XY_POINT) && (min_blends || min_ == XY_POINT);
+    uint same = mag_blends ? IMAGE_BLENDS : IMAGE_POINT;
+    return !run ? IMAGE_NOT_RUN : (mag_blends == min_blends ? same : IMAGE_MIXED);
+}
+
+// Texel `texel` along an axis of `size` texels, by addressing `how`.
+uint image_index(int texel, uint size, uint how)
+{
+    uint wrapped = texel >= 0 ? uint(texel) % size : size - 1u - uint(-1 - texel) % size;
+    return how == TEX_WRAP ? wrapped : uint(clamp(texel, 0, int(size) - 1));
+}
+
+// The two texels a sample at single-float bits `coord` reads along an axis
+// and the weight of the second, as anaconda_wave::image::bilinear_taps
+// gives them in its order of operations; or with no blend the one texel of
+// its point. False for a NaN coordinate or one too large to snap. A NaN is
+// found by its bits: clamps and compares may drop it. The snap to a step is
+// done in integers, which is exact below IMAGE_SNAP_LIMIT.
+bool image_taps(uint coord, uint size, uint how, bool blends, out uint2 taps, out float weight)
+{
+    // By its bits, as a shader model 6 driver may keep a denormal.
+    if ((coord & 0x7f800000u) == 0u)
+    {
+        coord &= 0x80000000u;
+    }
+    precise float scaled = asfloat(coord) * float(size);
+    if (blends)
+    {
+        scaled = scaled - 0.5f;
+    }
+    bool nan = (asuint(scaled) & 0x7fffffffu) > 0x7f800000u;
+    if (how != TEX_WRAP)
+    {
+        scaled = clamp(scaled, -1.0f, float(size));
+    }
+    precise float fixed = blends ? round(scaled * float(SUBTEXEL_STEPS)) : floor(scaled);
+    int q = int(fixed);
+    int first = blends ? q >> SUBTEXEL_BITS : q;
+    taps = uint2(image_index(first, size, how), image_index(first + 1, size, how));
+    weight = blends ? float(uint(q) & (SUBTEXEL_STEPS - 1u)) / float(SUBTEXEL_STEPS) : 0.0f;
+    return !nan && abs(fixed) < asfloat(IMAGE_SNAP_LIMIT);
+}
+
+// The columns (xy) and rows (zw) of the texels round the single-float bits
+// `coord`, and the weights of the second of each, through an S# of first
+// dword `s`; false as image_taps is.
+bool image_corners(uint2 coord, uint2 dims, uint s, bool blends, out uint4 corners, out float2 w)
+{
+    uint2 columns;
+    uint2 rows;
+    bool x = image_taps(coord.x, dims.x, (s >> CLAMP_X_SHIFT) & CLAMP_BITS, blends, columns, w.x);
+    bool y = image_taps(coord.y, dims.y, (s >> CLAMP_Y_SHIFT) & CLAMP_BITS, blends, rows, w.y);
+    corners = uint4(columns, rows);
+    return x && y;
+}
+
+// Texels `a` and `b` blended by weight `w` of `b`, as
+// anaconda_wave::image::blend does in its order of operations.
+uint4 image_mixed(uint4 a, uint4 b, float w)
+{
+    precise float4 mixed = asfloat(a) + (asfloat(b) - asfloat(a)) * w;
+    return asuint(mixed);
+}
+
+// The blend of the four texels at `corners` of level `level`
+// (anaconda_wave::image::bilinear); with no blend the first, its bits as
+// they are.
+uint4 image_blended(Texture2D<float4> image, uint level, uint4 corners, float2 w, bool blends)
+{
+    uint4 t00 = asuint(image.Load(int3(corners.xz, level)));
+    uint4 t10 = asuint(image.Load(int3(corners.yz, level)));
+    uint4 t01 = asuint(image.Load(int3(corners.xw, level)));
+    uint4 t11 = asuint(image.Load(int3(corners.yw, level)));
+    uint4 top = image_mixed(t00, t10, w.x);
+    uint4 bottom = image_mixed(t01, t11, w.x);
+    return blends ? image_mixed(top, bottom, w.y) : t00;
+}
+
+// Channel `c` of the texels at `corners` in a gather's order: lower left,
+// lower right, upper right, upper left.
+uint4 image_gathered(Texture2D<float4> image, uint4 corners, uint c)
+{
+    float4 texels = float4(
+        image.Load(int3(corners.xw, 0))[c],
+        image.Load(int3(corners.yw, 0))[c],
+        image.Load(int3(corners.yz, 0))[c],
+        image.Load(int3(corners.xz, 0))[c]);
+    return asuint(texels);
+}
+
+// The base-2 logarithm of `value`'s magnitude in steps of
+// 2^-IMAGE_LOG_BITS, as anaconda_wave::image::log2 works it: by squaring, as
+// a host's own may be off. Of 0 or a denormal that of its exponent field, not
+// LOG_OF_ZERO: a level of detail from either is below 0 with the largest
+// bias added.
+int image_log2(float value)
+{
+    uint bits = asuint(value);
+    int steps = int(float_exponent(bits)) - int(FLOAT_BIAS);
+    precise float rest = asfloat((bits & FLOAT_FRACTION) | FLOAT_ONE);
+    [loop] for (uint i = 0u; i < IMAGE_LOG_BITS; i++)
+    {
+        rest = rest * rest;
+        bool over = rest >= 2.0f;
+        steps = steps * 2 + int(over);
+        rest = over ? rest * 0.5f : rest;
+    }
+    return steps;
+}
+
+// What a sample reads for its footprint (anaconda_wave::image::Reads);
+// IMAGE_ONE is one tap of the base level.
+struct ImageReads
+{
+    uint2 levels;
+    float weight;
+    uint taps;
+    float2 across;
+};
+static const ImageReads IMAGE_ONE = { uint2(0u, 0u), 0.0f, 1u, float2(0.0f, 0.0f) };
+
+// Whether the two filters of the S# at state dword `at` take other texels in
+// an image_sample (`check` of anaconda_wave::image), `filter` what
+// image_filter gives.
+bool image_filters_differ(uint at, uint filter)
+{
+    bool differ = image_field(at, XY_MAG_FILTER) != image_field(at, XY_MIN_FILTER);
+    return filter == IMAGE_MIXED || (differ && image_field(at, MAX_ANISO_RATIO) != 0u);
+}
+
+// The base-2 logarithm of the most taps an image_sample through the S# at
+// state dword `at` takes (`aniso_ratio` of anaconda_wave::image).
+uint image_aniso_ratio(uint at)
+{
+    uint ratio = min(image_field(at, MAX_ANISO_RATIO), MOST_ANISO_RATIO);
+    return image_field(at, XY_MIN_FILTER) == XY_ANISO_BILINEAR ? ratio : 0u;
+}
+
+// Whether an image_sample through the S# at state dword `at` has levels or
+// taps to choose, of an image of `last` levels after its base level.
+bool image_chooses(uint at, uint last)
+{
+    return last != 0u || (image_aniso_ratio(at) != 0u && image_field(at, ANISO_OVERRIDE) == 0u);
+}
+
+// What an image_sample reads through the S# at state dword `at`, of an image
+// of `dims` texels and `last` levels after that one, where the coordinates
+// change by along_x and along_y to the next pixel: as
+// anaconda_wave::image::Reads::chosen has it, in its order of operations.
+// False for a footprint that has no finite square, which is not looked at
+// where there is nothing to choose.
+bool image_reads(uint at, float2 along_x, float2 along_y, uint2 dims, uint last, out ImageReads reads)
+{
+    reads = IMAGE_ONE;
+    if (!image_chooses(at, last))
+    {
+        return true;
+    }
+    uint most = image_aniso_ratio(at);
+    precise float2 x = along_x * float2(dims);
+    precise float2 y = along_y * float2(dims);
+    precise float2 squared = float2(x.x * x.x + x.y * x.y, y.x * y.x + y.y * y.y);
+    bool x_longer = squared.x > squared.y;
+    float major = x_longer ? squared.x : squared.y;
+    precise float det = x.x * y.y - x.y * y.x;
+
+    [loop] for (uint less = 1u; less < (1u << most); less++)
+    {
+        precise float taps = float(less) * asfloat(IMAGE_RATIO_ALLOWANCE);
+        precise float2 reached = taps * float2(abs(det), taps);
+        reads.taps += uint(reached.x < major && reached.y < major);
+    }
+
+    int major_log = image_log2(major);
+    int twice = max(major_log - int((2u * most) << IMAGE_LOG_BITS), 2 * image_log2(det) - major_log);
+    uint drop = IMAGE_LOG_BITS + 1u - IMAGE_LOD_BITS;
+    int lod = (twice + int(1u << (drop - 1u))) >> drop;
+    uint sign_bit = (LOD_BIAS.z >> 1u) + 1u;
+    lod += int((image_field(at, LOD_BIAS) ^ sign_bit) - sign_bit);
+    lod = max(min(lod, int(image_field(at, MAX_LOD))), int(image_field(at, MIN_LOD)));
+
+    uint one = 1u << IMAGE_LOD_BITS;
+    uint mip = image_field(at, MIP_FILTER);
+    lod = clamp(mip == MIP_POINT ? lod + int(one / 2u) : lod, 0, int(last * one));
+    uint chosen = mip == MIP_POINT || mip == MIP_LINEAR ? uint(lod) : 0u;
+    uint part = mip == MIP_LINEAR ? chosen & (one - 1u) : 0u;
+    uint level = chosen >> IMAGE_LOD_BITS;
+    reads.levels = uint2(level, level + uint(part != 0u));
+    reads.weight = float(part) * asfloat(IMAGE_LOD_STEP);
+    reads.across = x_longer ? along_x : along_y;
+    return float_exponent(asuint(squared.x)) != FLOAT_EXPONENT_MAX
+        && float_exponent(asuint(squared.y)) != FLOAT_EXPONENT_MAX;
+}
+
+// The channels a filter gives at the single-float bits `coord` for what
+// `reads` says (anaconda_wave::image::Filter::taps), of an image whose base
+// level is `dims` texels: each tap the blend of its levels, and blended into
+// the mean of those before it. False as image_taps is.
+bool image_filtered(Texture2D<float4> image, uint2 coord, uint2 dims, uint s, bool blends, ImageReads reads, out uint4 mean)
+{
+    bool run = true;
+    mean = uint4(0u, 0u, 0u, 0u);
+    uint levels = reads.levels.x == reads.levels.y ? 1u : 2u;
+    [loop] for (uint tap = 1u; tap <= reads.taps; tap++)
+    {
+        precise float place = float(tap) * asfloat(RECIPROCALS[reads.taps + 1u]) - 0.5f;
+        precise float2 moved = asfloat(coord) + reads.across * place;
+        uint4 texel = uint4(0u, 0u, 0u, 0u);
+        [loop] for (uint i = 0u; i < levels; i++)
+        {
+            uint level = reads.levels[i];
+            uint4 corners;
+            float2 w;
+            run = image_corners(asuint(moved), max(dims >> level, 1u), s, blends, corners, w) && run;
+            uint4 next = image_blended(image, level, corners, w, blends);
+            texel = i == 0u ? next : image_mixed(texel, next, reads.weight);
+        }
+        mean = tap == 1u ? texel : image_mixed(mean, texel, asfloat(RECIPROCALS[tap]));
+    }
+    return run;
 }
 ";
 

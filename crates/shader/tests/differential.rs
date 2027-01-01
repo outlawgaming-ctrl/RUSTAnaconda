@@ -12,18 +12,20 @@ mod warp;
 
 use anaconda_rdna::{decode_wave, Wave};
 use anaconda_shader::{
-    lower, lower_fetching, lower_lane, lower_lane_fetching, Lowered, Stop, FLOAT_ALIASES,
+    lower, lower_compute, lower_fetching, lower_lane, lower_lane_fetching, lower_quad, Lowered,
+    Stop, FLOAT_ALIASES,
 };
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::fetch::FETCH_RANGE;
 use anaconda_wave::float;
+use anaconda_wave::image::Image;
 use anaconda_wave::launch::{packing_difference, CROSSES_UNLAUNCHED, LANE_NOT_LAUNCHED};
-use anaconda_wave::memory::{DWORD_BYTES, NOT_GIVEN, SCALAR_PAST_BOUND};
+use anaconda_wave::memory::{Memory, DWORD_BYTES, NOT_GIVEN, SCALAR_PAST_BOUND};
 use anaconda_wave::scalar::{
     extracted_signed, field_width, EXEC_OPS, FIELD_WIDTH, PURE, SIGNED_FIELD_END,
 };
 use anaconda_wave::vector::{Lanewise, COMPARES, LANEWISE};
-use anaconda_wave::{Error, Refusal, Wave64, LANES};
+use anaconda_wave::{Error, Refusal, Wave64, LANES, QUAD_LANES};
 
 /// Instructions in the interpreter's tests when this was written; the
 /// corpus reads them from that file's source, and a change of its layout
@@ -141,7 +143,7 @@ fn the_helper_programs_reach_each_refusal_for_helpers_and_run_whole() {
     use anaconda_wave::launch::{HELPER_FIRST, HELPER_MASK, HELPER_STORE};
     // The WARP check compares pixel waves that run, and that stop for
     // each reason a helper lane gives and for the launch's others.
-    let outcomes = corpus::helper_outcomes();
+    let outcomes = corpus::outcomes(corpus::HELPER_PROGRAMS, &corpus::pixel_worlds());
     for outcome in [
         Ok(()),
         Err(HELPER_MASK),
@@ -151,6 +153,151 @@ fn the_helper_programs_reach_each_refusal_for_helpers_and_run_whole() {
         Err(CROSSES_UNLAUNCHED),
     ] {
         assert!(outcomes.contains(&outcome), "{outcome:?}");
+    }
+}
+
+/// The programs of the interpreter's tests that move a value inside each
+/// quad when this was written.
+const QUAD_MOVES: usize = 11;
+
+#[test]
+fn a_quad_s_programs_lower_with_each_stop_the_interpreter_gives() {
+    use anaconda_wave::launch::MASK_AS_NUMBER;
+    use corpus::quad;
+    let (programs, worlds) = (quad::programs(), quad::worlds());
+    let written = corpus::HELPER_PROGRAMS.len() + quad::QUAD_PROGRAMS.len();
+    assert!(programs.len() >= QUAD_MOVES + written, "{}", programs.len());
+    // What the WARP check compares: quads that run, covered whole and in
+    // part, and that stop for what even a whole quad does not hold. None
+    // stops for a helper lane, as it holds them all.
+    let mut reached = Vec::new();
+    for program in &programs {
+        let lowered = lower_quad(program, corpus::STEP_LIMIT, corpus::QUADS_LAUNCH);
+        assert_eq!(lowered.layout.lanes(), QUAD_LANES);
+        let ends = corpus::outcomes([&program[..]], &worlds);
+        for (world, end) in worlds.iter().zip(ends) {
+            reached.push((world.exec, end));
+            let Err(refusal) = end else { continue };
+            let named = lowered.stops().iter().any(
+                |stop| matches!(stop, Stop::Program(Error::Refused { refusal: r, .. }) if *r == refusal),
+            );
+            assert!(named, "{program:#x?}: {refusal:?}");
+        }
+    }
+    let launched = [
+        LANE_NOT_LAUNCHED,
+        CROSSES_UNLAUNCHED,
+        MASK_AS_NUMBER,
+        anaconda_wave::store::READ_ONLY,
+    ];
+    for refusal in launched {
+        assert!(
+            reached.iter().any(|(_, end)| *end == Err(refusal)),
+            "{refusal:?}"
+        );
+    }
+    for covered in [0b1111, 0b0011, 0b1010, 0b1000] {
+        assert!(reached.contains(&(covered, Ok(()))), "{covered:#b}");
+    }
+    let helpers = anaconda_wave::launch::HELPER_MASK;
+    assert!(!reached.iter().any(|(_, end)| *end == Err(helpers)));
+}
+
+/// What the draw of [`corpus::quad::PIXEL`] (`warp::draw`) takes as given:
+/// its exports show each rule of a quad's wave, in the interpreter.
+#[test]
+fn the_pixel_that_needs_its_quad_shows_the_quad_s_lanes_and_what_is_covered() {
+    use anaconda_shader::container::PIXEL_LAUNCH;
+    use corpus::image::{sampled_image, sampled_t, sampled_texels, LAST_LEVEL, TITLE_SAMPLER};
+    use corpus::quad::{barycentrics, handed_on, launched, Drawn, PARAMETERS, PIXEL};
+    let lowered = lower_quad(PIXEL, corpus::STEP_LIMIT, PIXEL_LAUNCH);
+    assert_eq!(lowered.images().len(), 1, "{:?}", lowered.stops());
+    let image_of = |last_level| {
+        let t = sampled_t(last_level);
+        sampled_image(&t, &sampled_texels(&t))
+    };
+    let image = image_of(LAST_LEVEL);
+    let mut memory = corpus::memory();
+    memory.dwords[..8].copy_from_slice(&image.t);
+    memory.dwords[8..12].copy_from_slice(&TITLE_SAMPLER);
+    // A target of 8 by 8 pixels, a quad every four lanes, I and J across it.
+    let places: Vec<[u32; 2]> = (0..LANES)
+        .map(|lane| {
+            let (quad, at) = (lane / QUAD_LANES, lane % QUAD_LANES);
+            let (x, y) = (quad % 4 * 2 + at % 2, quad / 4 * 2 + at / 2);
+            [y, x].map(|place| ((place as f32 + 0.5) / 8.0).to_bits())
+        })
+        .collect();
+    let float = f32::from_bits;
+    for (quad, places) in places.chunks(QUAD_LANES).enumerate() {
+        for covered in 1..1u64 << QUAD_LANES {
+            let wave = launched(&memory, 1, places, covered, &image);
+            let of = |lane: usize| covered >> lane & 1 == 1;
+            let interpolated = |lane: usize| {
+                let [i, j] = places[lane].map(float);
+                [0, 1].map(|chan| {
+                    let [first, second, third] = PARAMETERS.map(|at| float(at[chan]));
+                    first + i * (second - first) + j * (third - first)
+                })
+            };
+            let chosen = |lane| {
+                let [u, v] = interpolated(lane);
+                if u * v > v {
+                    2.0 * v
+                } else {
+                    u
+                }
+            };
+            for (lane, drawn) in handed_on(wave).into_iter().enumerate() {
+                let at = format!("quad {quad}, covered {covered:#b}, lane {lane}");
+                assert_eq!(drawn.is_some(), of(lane), "{at}");
+                let Some(drawn) = drawn else { continue };
+                assert_eq!(barycentrics(lane, &drawn)[..], *places, "{at}");
+                let [[_, _, u, v], _, [_, _, select, change], _, marks]: Drawn = drawn;
+                let [across, down] = interpolated(lane);
+                assert_eq!([u, v].map(float), [across * down, 2.0 * down], "{at}");
+                let other = chosen(lane ^ 1) - chosen(lane);
+                assert_eq!([select, change].map(float), [chosen(lane), other], "{at}");
+                let mark = |of: bool, on, off| if of { on } else { off };
+                let want = [
+                    mark(of(lane ^ 1), 1.0, 0.0),
+                    mark(of(lane ^ 2), 1.0, 0.0),
+                    mark(of(lane ^ 3), 1.0, 0.0),
+                    mark(of(lane ^ 1), 1.0, 2.0),
+                ];
+                assert_eq!(marks.map(float), want, "{at}");
+            }
+        }
+    }
+    // A quad alone hands on what it does in its wave; a lane alone stops, the
+    // first active one first. The mask has an empty quad, whole ones and
+    // ones covered in part.
+    let covered = 0xf731_8421_c35a_96f0_u64;
+    let whole = launched(&memory, 1, &places, covered, &image);
+    let steps = u64::from(corpus::STEP_LIMIT);
+    let differs = |group| packing_difference(PIXEL, &whole, steps, group);
+    assert_eq!(differs(QUAD_LANES), Ok(None));
+    assert_eq!(differs(1), Ok(Some(covered.trailing_zeros() as usize)));
+    // The sample is of the levels and the taps the footprint asks for: other
+    // texels than of the first level alone, or by one tap.
+    let samples = |memory: &Memory, image: &Image| {
+        let wave = launched(memory, 1, &places, u64::MAX, image);
+        let drawn = handed_on(wave)
+            .into_iter()
+            .map(|drawn| drawn.expect("active")[3]);
+        drawn.collect::<Vec<_>>()
+    };
+    let sampled = samples(&memory, &image);
+    let mut one_tap = memory.clone();
+    one_tap.dwords[8] &= !(7 << 9); // `MAX_ANISO_RATIO`
+    let one_level = image_of(0);
+    let mut of_one_level = memory.clone();
+    of_one_level.dwords[..8].copy_from_slice(&one_level.t);
+    for other in [
+        samples(&one_tap, &image),
+        samples(&of_one_level, &one_level),
+    ] {
+        assert!(sampled.iter().zip(&other).all(|(a, b)| a != b));
     }
 }
 
@@ -235,6 +382,86 @@ fn the_writing_programs_lower_as_compute_programs_and_reach_each_outcome() {
         assert!(outcomes.contains(&outcome), "{outcome:?}");
     }
     assert!(chosen > 0, "no run where the lane order decides");
+}
+
+#[test]
+fn every_image_access_lowers_and_its_worlds_end_and_stop() {
+    // What the WARP check compares: each access run to its end, and each
+    // refusal a lane, a T# or an instruction can bring.
+    for access in &corpus::image::ACCESSES {
+        for stop in lower_compute(&access.program(), corpus::STEP_LIMIT).stops() {
+            assert!(
+                !matches!(stop, Stop::NotLowered { .. }),
+                "{}: {stop}",
+                access.name
+            );
+        }
+    }
+    let refused = corpus::image::outcomes();
+    for access in &corpus::image::ACCESSES {
+        for (sampler, words) in access.samplers() {
+            let refused: Vec<&str> = refused
+                .iter()
+                .filter(|[name, through, _]| (*name, through) == (access.name, sampler))
+                .map(|[.., world]| *world)
+                .collect();
+            let all = corpus::image::worlds(*words).into_iter();
+            let mut all: Vec<&str> = all.map(|(name, _)| name).collect();
+            let at = format!("{}, {sampler}", access.name);
+            if access.name.contains("without unorm") {
+                assert_eq!(refused, all, "{at}");
+                continue;
+            }
+            // An S# not run stops every wave with a lane, as does an
+            // anisotropic one in a sample with no quads.
+            let gathers = access.name.contains("gather");
+            let sample = access.name.contains("image_sample ");
+            let filters = sampler.contains("one filter") || sampler.contains("a filter not run");
+            if access.samples() && !filters && sampler.contains("not run")
+                || access.samples() && !gathers && filters
+                || sample && sampler.contains("anisotropic")
+            {
+                all.retain(|name| *name != "no lane");
+                assert_eq!(refused, all, "{at}");
+                continue;
+            }
+            let mut want = Vec::new();
+            if access.samples() {
+                // The integer -1 is a NaN as a float, and only a wrapped
+                // coordinate has a largest one.
+                want.extend(["texels", "some lanes' texels", "a NaN coordinate"]);
+                let wraps = sampler.contains("wrapped") && !sampler.contains("down");
+                want.extend(wraps.then_some("one past the snap"));
+            }
+            want.extend(["no image", "another image's T#"]);
+            assert_eq!(refused, want, "{at}");
+        }
+    }
+}
+
+#[test]
+fn the_program_of_several_images_stops_at_the_first_not_given() {
+    use corpus::image::{several_worlds, SEVERAL};
+    let lowered = lower_compute(SEVERAL, corpus::STEP_LIMIT);
+    let stored: Vec<bool> = lowered.images().iter().map(|image| image.stored).collect();
+    assert_eq!(stored, [false, false, true, true]);
+    // The loads and the wait are dwords 0 to 10; the sample is at 13 and the
+    // stores at 17 and 19.
+    let stops = [None, Some(11), Some(13), Some(17), Some(19)];
+    for ((name, mut wave), stop) in several_worlds().into_iter().zip(stops) {
+        let ended = corpus::interpreted(&mut wave, SEVERAL, None);
+        let stopped = match ended {
+            Ok(_) => None,
+            Err(Error::Refused {
+                offset, refusal, ..
+            }) => {
+                assert_eq!(refusal, anaconda_wave::image::NOT_GIVEN, "{name}");
+                Some(offset)
+            }
+            Err(other) => panic!("{name}: {other}"),
+        };
+        assert_eq!(stopped, stop, "{name}");
+    }
 }
 
 #[test]
@@ -839,10 +1066,13 @@ const RECIPROCAL: &[u32] = &[0x7e02_5500];
 const INTERPOLATE_P1: &[u32] = &[0xc808_0000];
 const INTERPOLATE_P2: &[u32] = &[0xc809_0001];
 const COPY_P10: &[u32] = &[0xc80a_0000];
-/// `v_exp_f32_e32 v1, v0`, `v_log_f32_e32 v1, v0` and `v_fma_mix_f32 v1,
-/// v0, v2, 0 op_sel:[0,1,0] op_sel_hi:[0,1,0]`.
+/// `v_exp_f32_e32 v1, v0`, `v_log_f32_e32 v1, v0`, `v_sin_f32_e32 v1, v0`,
+/// `v_cos_f32_e32 v1, v0` and `v_fma_mix_f32 v1, v0, v2, 0 op_sel:[0,1,0]
+/// op_sel_hi:[0,1,0]`.
 const POWER: &[u32] = &[0x7e02_4b00];
 const LOGARITHM: &[u32] = &[0x7e02_4f00];
+const SINE: &[u32] = &[0x7e02_6b00];
+const COSINE: &[u32] = &[0x7e02_6d00];
 const MIXED: &[u32] = &[0xcc20_1001, 0x1202_0500];
 
 #[test]
@@ -851,9 +1081,12 @@ fn a_shader_that_rounds_or_stands_in_says_so() {
         (ADD, vec!["v_add_f32_e32"]),
         (FUSED, vec!["v_fma_f32"]),
         (ROOT, vec!["v_sqrt_f32_e32"]),
-        // The power and logarithm stand in; a mixed-precision sum rounds.
+        // The power, the logarithm, the sine and the cosine stand in; a
+        // mixed-precision sum rounds.
         (POWER, vec!["v_exp_f32_e32"]),
         (LOGARITHM, vec!["v_log_f32_e32"]),
+        (SINE, vec!["v_sin_f32_e32"]),
+        (COSINE, vec!["v_cos_f32_e32"]),
         (MIXED, vec!["v_fma_mix_f32"]),
         // A minimum is exact whatever the float mode.
         (LEAST, vec![]),
@@ -1081,7 +1314,7 @@ fn a_lane_of_the_shapes_hands_on_the_same_alone_as_in_its_wave() {
     ] {
         let mut compared = 0;
         for (index, world) in corpus::worlds().iter().enumerate() {
-            match packing_difference(shape, world, u64::from(corpus::STEP_LIMIT)) {
+            match packing_difference(shape, world, u64::from(corpus::STEP_LIMIT), 1) {
                 Ok(lane) => {
                     assert_eq!(lane, None, "{name} shape, world {index}");
                     compared += usize::from(world.exec != 0);

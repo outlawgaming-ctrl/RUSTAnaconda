@@ -7,15 +7,16 @@
 //! (MIT). The mip tail sits in the first block and larger mips follow,
 //! smallest first, so mip 0's tiles are the last. An array's slices
 //! follow one another, each a whole chain with its own tail.
-// shortcut: the tile order (tail first) is the GPU's memory order; that the
-// console's query reports this order is a lead, not checked. Check it
-// against a streamed texture's tile mappings once a run shows one.
+// shortcut: the tile order (tail first) is the GPU's memory order, which
+// `Order` finds a level's elements by; that the console's query reports this
+// order is a lead, not checked. Check it against a streamed texture's tile
+// mappings once a run shows one.
 
 use crate::format::Texel;
 use crate::Description;
 
 /// A tile's bytes, as a power of two.
-const TILE_LOG2: u32 = 16;
+pub(crate) const TILE_LOG2: u32 = 16;
 /// `D3D12_PACKED_TILE`: the start of a mip that has no whole tiles.
 pub const PACKED_TILE: u32 = u32::MAX;
 

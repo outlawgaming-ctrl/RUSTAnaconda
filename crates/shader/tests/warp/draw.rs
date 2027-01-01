@@ -9,11 +9,13 @@
 //! drawn through the geometry entry too (design/rect-list.md §7), counting
 //! how often each pixel is covered by blending.
 
-use super::{compile, turn, uploaded};
-use crate::corpus::{PIXEL_SHAPE, STEP_LIMIT, VERTEX_SHAPE};
-use anaconda_d3d12::gpu::blit::{
-    blob_bytes, buffer_desc, committed, shader_visible_heap, texture_desc, transition,
+use super::image::table;
+use super::{colour_targets, compile, turn, uploaded};
+use crate::corpus::image::{
+    sampled_image, sampled_t, sampled_texels, IMAGE_SIZE, LAST_LEVEL, TITLE_SAMPLER, T_OFFSET,
 };
+use crate::corpus::{quad, PIXEL_SHAPE, STEP_LIMIT, VERTEX_SHAPE};
+use anaconda_d3d12::gpu::blit::{blob_bytes, buffer_desc, committed, texture_desc, transition};
 use anaconda_d3d12::gpu::draw::{
     pipeline, root_signature, DrawPipelines, Targets, GEOMETRY_STOPS_ROOT, IMAGE_ROOT, LAUNCH_ROOT,
     MEMORY1_ROOT, MEMORY_ROOT, PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT,
@@ -28,17 +30,22 @@ use anaconda_memory::{Descriptions, DrawPipeline};
 use anaconda_pipeline::launch::LaunchRefusal;
 use anaconda_pipeline::{Carried, OPAQUE};
 use anaconda_rdna::{EXP_PARAM_FIRST, EXP_POS_FIRST};
+use anaconda_shader::container::PIXEL_LAUNCH;
 use anaconda_shader::{
-    lower_lane, lower_lane_with, memory_image, rectangle, triangle, ColourTarget, DrawStop,
-    GeometryStop, LaneLaunch, Launch, Linkage, Lowered, PixelLaunch, Region, Stop,
-    GEOMETRY_PROFILE, PIXEL_PROFILE, VERTEX_PROFILE,
+    give_images, lower_lane, lower_lane_with, lower_quad, memory_image, rectangle, triangle,
+    ColourTarget, DrawStop, GeometryStop, LaneLaunch, Launch, Linkage, Lowered, PixelLaunch,
+    Region, Stop, GEOMETRY_PROFILE, PIXEL_PROFILE, VERTEX_PROFILE,
 };
 use anaconda_wave::export::{meaning, ColourFormat, Output};
 use anaconda_wave::float;
-use anaconda_wave::image::{Image, Texture, FORMAT_8_8_8_8_UNORM, IMG_2D, SEL_X};
-use anaconda_wave::input::{setup, Param};
+use anaconda_wave::image::{
+    Image, MIP_FILTER_LINEAR, MIP_FILTER_POINT, SAMPLER_FORM, SNAP_LIMIT, SUBTEXEL_BITS,
+    TEX_CLAMP_LAST_TEXEL, TEX_WRAP, XY_FILTER_ANISO_BILINEAR, XY_FILTER_BILINEAR, XY_FILTER_POINT,
+};
+use anaconda_wave::input::setup;
+use anaconda_wave::launch::{LOD_FROM_QUAD, QUAD_NOT_READ};
 use anaconda_wave::memory::Memory;
-use anaconda_wave::{Wave64, LANES};
+use anaconda_wave::{Error, Wave64, LANES, QUAD_LANES};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
@@ -48,8 +55,8 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32_UINT,
-    DXGI_FORMAT_UNKNOWN,
+    DXGI_FORMAT, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    DXGI_FORMAT_R32_UINT, DXGI_FORMAT_UNKNOWN,
 };
 use windows::Win32::System::Memory::{
     VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
@@ -388,7 +395,7 @@ fn shape_pipeline<'a>(
         stop_names: [&[], &[]],
         fetch: None,
         interpolates: false,
-        image: None,
+        images: [&[], &[]],
         mesh: None,
     }
 }
@@ -783,14 +790,7 @@ fn interpolated(memory: &Memory, [i, j]: [u32; 2], parameters: [[u32; 4]; 3]) ->
     wave.pixel_quads = true;
     wave.set_vgpr(0, 0, i);
     wave.set_vgpr(1, 0, j);
-    for chan in 0..4u8 {
-        let c = usize::from(chan);
-        let values = parameters.map(|parameter| parameter[c]);
-        let params = setup(values).unwrap_or_else(|why| panic!("{values:x?}: {why:?}"));
-        for (param, value) in [Param::P0, Param::P10, Param::P20].into_iter().zip(params) {
-            wave.set_attribute_param(0, chan, param, 0, value);
-        }
-    }
+    quad::set_up(&mut wave, 0, parameters);
     wave.run(INTERPOLATING, u64::from(STEP_LIMIT)).unwrap();
     match meaning(&wave.exports[&0], 0, ColourFormat::Abgr32) {
         Ok(Output::Colour(colour)) => colour.map(|c| c.unwrap_or(0)),
@@ -891,27 +891,22 @@ fn an_interpolating_pixel_draws_what_the_interpreter_gives_its_barycentrics() {
 }
 
 /// A pixel shaped as the title's that samples: `s_mov_b32 s1, 0`,
-/// `s_load_dwordx8 s[4:11], s[0:1], 0x20` (the T#), attr0.x and attr0.y
-/// interpolated into v2 and v3 (`v_interp_p1_f32` on v0, `p2` on v1),
-/// the title's S# (aniso bilinear, wrap) into s[16:19], `s_waitcnt
-/// lgkmcnt(0)`, `image_sample v[11:12], v[2:3], s[4:11], s[16:19]
-/// dmask:0x3` (2D), `exp mrt0 v0, v1, v11, v12 done vm`, `s_endpgm`.
-/// Encodings by llvm-mc (gfx1030, wave64).
+/// `s_load_dwordx8 s[4:11], s[0:1], 0x20` (the T#), `s_load_dwordx4
+/// s[16:19], s[0:1], 0x40` (the S#), attr0.x and attr0.y interpolated into
+/// v2 and v3 (`v_interp_p1_f32` on v0, `p2` on v1), `s_waitcnt lgkmcnt(0)`,
+/// `image_sample v[11:12], v[2:3], s[4:11], s[16:19] dmask:0x3` (2D), `exp
+/// mrt0 v0, v1, v11, v12 done vm`, `s_endpgm`. Encodings by llvm-mc
+/// (gfx1030, wave64).
 const SAMPLING: &[u32] = &[
     0xbe81_0380,
     0xf40c_0100,
     0xfa00_0020,
+    0xf408_0400,
+    0xfa00_0040,
     0xc808_0000,
     0xc809_0001,
     0xc80c_0100,
     0xc80d_0101,
-    0xbe90_03ff,
-    0x0000_0400,
-    0xbe91_03ff,
-    0x00c0_0000,
-    0xbe92_03ff,
-    0x18f0_0000,
-    0xbe93_0380,
     0xbf8c_c07f,
     0xf080_0308,
     0x0081_0b02,
@@ -920,50 +915,132 @@ const SAMPLING: &[u32] = &[
     0xbf81_0000,
 ];
 
-/// The sampled image's side in texels.
-const IMAGE_SIDE: u32 = 4;
-/// The byte offset [`SAMPLING`] loads its T# at from the address in s0.
-const T_OFFSET: u32 = 0x20;
-/// The T# [`SAMPLING`] loads: an [`IMAGE_SIDE`]-square 2D image of one
-/// level, the identity selects. Only its words matter to the draw: the
-/// host checked the image it binds against them.
-fn sampled_t() -> [u32; 8] {
-    Texture {
-        base: 0x40_0000_0000,
-        format: FORMAT_8_8_8_8_UNORM,
-        width: IMAGE_SIDE,
-        height: IMAGE_SIDE,
-        dst_sel: [0, 1, 2, 3].map(|c| SEL_X + c),
-        base_level: 0,
-        last_level: 0,
-        sw_mode: 0,
-        kind: IMG_2D,
+/// The S#s the image is sampled through: the clamp of both axes, then
+/// `MAX_ANISO_RATIO`; `MIN_LOD` and `MAX_LOD`; then `LOD_BIAS`,
+/// `LOD_BIAS_SEC`, the magnification and minification filters, and
+/// `MIP_FILTER`.
+const SAMPLED_THROUGH: [[u32; 4]; 11] = {
+    const fn sampler(
+        clamp: u32,
+        ratio: u32,
+        lods: [u32; 2],
+        bias: u32,
+        xy: u32,
+        mip: u32,
+    ) -> [u32; 4] {
+        let clamps = clamp | clamp << 3;
+        let filters = xy << 20 | xy << 22 | mip << 26;
+        [
+            clamps | ratio << 9,
+            lods[0] | lods[1] << 12,
+            bias | filters,
+            0,
+        ]
     }
-    .words()
-}
+    const ANY: [u32; 2] = [0, 0xc00];
+    let (wrap, last) = (TEX_WRAP, TEX_CLAMP_LAST_TEXEL);
+    let (point, blend) = (XY_FILTER_POINT, XY_FILTER_BILINEAR);
+    let aniso = XY_FILTER_ANISO_BILINEAR;
+    [
+        TITLE_SAMPLER,
+        sampler(wrap, 0, ANY, 0, blend, MIP_FILTER_LINEAR),
+        // 16 taps at most, and a ratio no name has, taken as no more.
+        sampler(last, 4, ANY, 0, aniso, MIP_FILTER_LINEAR),
+        sampler(wrap, 7, ANY, 0, aniso, MIP_FILTER_POINT),
+        sampler(last, 0, ANY, 0, point, MIP_FILTER_POINT),
+        sampler(wrap, 2, ANY, 0, aniso, 0),
+        // Limits of 1.5 and 2.25 levels, and biases of 0.75 up and down.
+        sampler(wrap, 1, [0x180, 0x240], 0, aniso, MIP_FILTER_LINEAR),
+        sampler(last, 2, ANY, 0xc0, point, MIP_FILTER_LINEAR),
+        sampler(last, 2, ANY, 0x3f40, aniso, MIP_FILTER_POINT),
+        // The limits the other way round, and a ratio its filters do not
+        // ask for.
+        sampler(wrap, 2, [0x240, 0x180], 0, blend, MIP_FILTER_LINEAR),
+        // The title's with `ANISO_OVERRIDE`.
+        [0x400, 0x00c0_0000, 0x38f0_0000, 0],
+    ]
+};
 
-/// The image's texels, row by row: channel `c` of (`x`, `y`) is
-/// 100c + 10y + x, as a float.
-fn sampled_texels() -> Vec<[u32; CHANNELS]> {
-    (0..IMAGE_SIDE)
-        .flat_map(|y| {
-            (0..IMAGE_SIDE).map(move |x| {
-                std::array::from_fn(|c| ((100 * c as u32 + 10 * y + x) as f32).to_bits())
-            })
-        })
+/// The coordinates of the target's top left corner, and their derivatives
+/// along the screen's x and then its y in texels of the base level.
+type Footprint = ([f32; 2], [[f32; 2]; 2]);
+
+/// The footprints the image is sampled at: each level they choose is the
+/// middle of one of its 256 steps or well inside it, each count of taps a
+/// whole ratio or well past one, and no tap near the edge of a texel's step,
+/// so the last bits a rasteriser is free in choose no other.
+fn footprints() -> Vec<Footprint> {
+    let square = |level: f32| [[level.exp2(), 0.0], [0.0, level.exp2()]];
+    let mut footprints = [-1.0, 0.0, 0.5, 1.0, 2.0, 3.0 + 77.0 / 256.0, 5.25, 7.0]
+        .map(square)
+        .to_vec();
+    footprints.extend([
+        [[2.0, 0.0], [0.0, 1.0]],
+        [[1.0, 0.0], [0.0, 3.0]],
+        [[0.0, 2.0], [8.0, 0.0]],
+        [[8.0, 0.0], [0.0, 1.0]],
+        [[32.0, 0.0], [0.0, 1.0]],
+        // No wider than a quarter of a texel: 3 taps, not 10; and one,
+        // though the last bits make the other side longer than a texel.
+        [[2.5, 0.0], [0.0, 0.25]],
+        [[1.0 + 1.0 / 2048.0, 0.0], [0.0, 0.25]],
+        // Skewed, of ratios 5 and 2.5 and a determinant less than 0.
+        [[3.0, 4.0], [1.0, 3.0]],
+        [[-0.5, -4.0], [3.0, 4.0]],
+        // Past what squares, which is looked at only where there is a level
+        // or a tap to choose.
+        [[1e30, 0.0], [0.0, 1.0]],
+        [[1.0, 0.0], [0.0, 1e30]],
+    ]);
+    // Across the largest coordinate that snaps, which a pixel's first taps
+    // alone are past.
+    let largest = SNAP_LIMIT / (1 << SUBTEXEL_BITS) as f32;
+    let far = (largest + 3.5 * 16.0 - 4.0) / IMAGE_SIZE.0 as f32;
+    let near = footprints
+        .into_iter()
+        .map(|footprint| ([0.3137, -0.2071], footprint));
+    near.chain([([far, 0.0], [[-16.0, 0.0], [0.0, 1.0]])])
         .collect()
 }
 
-/// A texture of `texels`, `side` square, four 32-bit float channels,
-/// uploaded on `gpu`'s queue and left readable by a pixel shader.
-fn texture_of(gpu: &GpuContext, texels: &[[u32; CHANNELS]], side: u32) -> ID3D12Resource {
+/// Attribute 0 of the vertices at the target's top left, bottom left and top
+/// right for a footprint.
+fn parameters((first, along): Footprint) -> [[u32; 4]; 3] {
+    // What each axis adds from one side of the target to the other.
+    let [x, y] = along.map(|[u, v]| {
+        let side = |texels: f32, size: u32| texels * SIZE as f32 / size as f32;
+        [side(u, IMAGE_SIZE.0), side(v, IMAGE_SIZE.1)]
+    });
+    let at = |by: [f32; 2]| [first[0] + by[0], first[1] + by[1], 0.0, 0.0].map(f32::to_bits);
+    [at([0.0; 2]), at(y), at(x)]
+}
+
+/// [`texture_of_levels`] of one level.
+pub(super) fn texture_of(
+    gpu: &GpuContext,
+    texels: &[u32],
+    size: (u32, u32),
+    format: DXGI_FORMAT,
+    how: (D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATES),
+) -> ID3D12Resource {
+    texture_of_levels(gpu, &[texels], size, format, how)
+}
+
+/// A texture of `levels` in `format`, each as many of the dwords in rows,
+/// level 0 of `width` by `height` texels, made with `flags`, uploaded on
+/// `gpu`'s queue and left in the state `after`.
+pub(super) fn texture_of_levels(
+    gpu: &GpuContext,
+    levels: &[&[u32]],
+    (width, height): (u32, u32),
+    format: DXGI_FORMAT,
+    (flags, after): (D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATES),
+) -> ID3D12Resource {
     let device = gpu.device();
-    let desc = texture_desc(
-        side,
-        side,
-        DXGI_FORMAT_R32G32B32A32_FLOAT,
-        D3D12_RESOURCE_FLAG_NONE,
-    );
+    let desc = D3D12_RESOURCE_DESC {
+        MipLevels: levels.len() as u16,
+        ..texture_desc(width, height, format, flags)
+    };
     let texture = committed(
         device,
         D3D12_HEAP_TYPE_DEFAULT,
@@ -972,57 +1049,58 @@ fn texture_of(gpu: &GpuContext, texels: &[[u32; CHANNELS]], side: u32) -> ID3D12
         None,
     )
     .unwrap();
-    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-    let mut total = 0u64;
-    // SAFETY: out pointers are to locals.
-    unsafe {
-        device.GetCopyableFootprints(
-            &desc,
-            0,
-            1,
-            0,
-            Some(&mut footprint),
-            None,
-            None,
-            Some(&mut total),
-        )
-    };
-    let pitch = footprint.Footprint.RowPitch as usize / 4;
-    let mut dwords = vec![0u32; total as usize / 4];
-    for (y, row) in texels.chunks_exact(side as usize).enumerate() {
-        let at = &mut dwords[y * pitch..][..row.len() * CHANNELS];
-        at.copy_from_slice(row.as_flattened());
-    }
-    let upload = uploaded(device, &dwords);
     let allocator: ID3D12CommandAllocator =
         unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
     let list: ID3D12GraphicsCommandList =
         unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
             .unwrap();
-    let to = D3D12_TEXTURE_COPY_LOCATION {
-        // Borrowed pointers: not released when the locations drop.
-        pResource: unsafe { std::mem::transmute_copy(&texture) },
-        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            SubresourceIndex: 0,
-        },
-    };
-    let from = D3D12_TEXTURE_COPY_LOCATION {
-        pResource: unsafe { std::mem::transmute_copy(&upload) },
-        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            PlacedFootprint: footprint,
-        },
-    };
-    // SAFETY: the texture and the upload buffer live until the GPU has
-    // run the list.
+    let mut uploads = Vec::new();
+    for (level, texels) in (0..).zip(levels) {
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total = 0u64;
+        // SAFETY: out pointers are to locals.
+        unsafe {
+            device.GetCopyableFootprints(
+                &desc,
+                level,
+                1,
+                0,
+                Some(&mut footprint),
+                None,
+                None,
+                Some(&mut total),
+            )
+        };
+        let pitch = footprint.Footprint.RowPitch as usize / 4;
+        let mut dwords = vec![0u32; total as usize / 4];
+        let rows = texels.chunks_exact(texels.len() / footprint.Footprint.Height as usize);
+        for (y, row) in rows.enumerate() {
+            dwords[y * pitch..][..row.len()].copy_from_slice(row);
+        }
+        let upload = uploaded(device, &dwords);
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            // Borrowed pointers: not released when the locations drop.
+            pResource: unsafe { std::mem::transmute_copy(&texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: level,
+            },
+        };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(&upload) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: footprint,
+            },
+        };
+        // SAFETY: the texture and the upload buffers live until the GPU has
+        // run the list.
+        unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        uploads.push(upload);
+    }
+    // SAFETY: as above.
     unsafe {
-        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-        list.ResourceBarrier(&[transition(
-            &texture,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-        )]);
+        list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, after)]);
         list.Close().unwrap();
     }
     let ran = gpu
@@ -1037,123 +1115,385 @@ fn texture_of(gpu: &GpuContext, texels: &[[u32; CHANNELS]], side: u32) -> ID3D12
     texture
 }
 
+/// The texture the drawn pixels sample, of the levels `texels`
+/// ([`sampled_texels`]).
+fn sampled_texture(gpu: &GpuContext, texels: &[Vec<[u32; CHANNELS]>]) -> ID3D12Resource {
+    let levels: Vec<_> = texels.iter().map(|level| level.as_flattened()).collect();
+    let how = (
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    );
+    let format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    texture_of_levels(gpu, &levels, IMAGE_SIZE, format, how)
+}
+
 /// The interpreter's pixel of [`SAMPLING`] given barycentrics `i` and `j`,
-/// attribute 0 set up from the vertices' `parameters`, the barycentrics'
-/// screen derivatives `derivatives`, and `image`, in `wave` as launched:
-/// its colour's dwords.
+/// attribute 0 set up from the vertices' `parameters`, and `image`, in `wave`
+/// as launched: its colour's dwords, or why it stops. I is y / 8 and J is
+/// x / 8 across the target.
 fn sampled(
     wave: &Wave64,
     [i, j]: [u32; 2],
     parameters: [[u32; 4]; 3],
-    derivatives: [f32; 4],
     image: &Image,
-) -> [u32; CHANNELS] {
+) -> Result<[u32; CHANNELS], Stop> {
+    // dI/dx, dJ/dx, dI/dy, dJ/dy as the rasteriser gives them, near enough
+    // (`footprints`).
+    let step = 1.0 / SIZE as f32;
+    let derivatives = [0.0, step, step, 0.0];
     let mut wave = wave.clone();
     wave.pixel_quads = true;
     wave.set_vgpr(0, 0, i);
     wave.set_vgpr(1, 0, j);
-    for chan in 0..4u8 {
-        let c = usize::from(chan);
-        let values = parameters.map(|parameter| parameter[c]);
-        let params = setup(values).unwrap_or_else(|why| panic!("{values:x?}: {why:?}"));
-        for (param, value) in [Param::P0, Param::P10, Param::P20].into_iter().zip(params) {
-            wave.set_attribute_param(0, chan, param, 0, value);
-        }
-    }
-    wave.image = Some(image.clone());
+    quad::set_up(&mut wave, 0, parameters);
+    wave.images = vec![image.clone()];
     wave.give_barycentric_derivatives(0, [derivatives.map(f32::to_bits); LANES]);
-    wave.run(SAMPLING, u64::from(STEP_LIMIT)).unwrap();
+    let ran = wave.run(SAMPLING, u64::from(STEP_LIMIT));
+    ran.map_err(Stop::Program)?;
     match meaning(&wave.exports[&0], 0, ColourFormat::Abgr32) {
-        Ok(Output::Colour(colour)) => colour.map(|c| c.unwrap_or(0)),
+        Ok(Output::Colour(colour)) => Ok(colour.map(|c| c.unwrap_or(0))),
         other => panic!("pixel at {i:#x}, {j:#x}: {other:?}"),
     }
 }
 
+/// Checks that each of the `pixels` inside the triangle is as the interpreter
+/// samples it ([`sampled`]), or not drawn where that stops, and gives each of
+/// its stops in turn.
+fn as_sampled(
+    pixels: &[[u32; CHANNELS]],
+    wave: &Wave64,
+    parameters: [[u32; 4]; 3],
+    image: &Image,
+    at: &str,
+) -> Vec<Stop> {
+    let mut stops = Vec::new();
+    for (n, colour) in (0..).zip(pixels) {
+        let [i, j] = [n / SIZE, n % SIZE].map(|at| (at as f32 + 0.5) / SIZE as f32);
+        let drawn = *colour != [CLEAR.to_bits(); CHANNELS];
+        // Outside the triangle, or on the edge that is not its own.
+        if !drawn && i + j >= 1.0 {
+            continue;
+        }
+        let barycentrics = match drawn {
+            true => [colour[0], colour[1]],
+            false => [i, j].map(f32::to_bits),
+        };
+        match sampled(wave, barycentrics, parameters, image) {
+            Ok(want) => assert_eq!(*colour, want, "{at}: {i}, {j}"),
+            Err(why) => {
+                assert!(!drawn, "{at}: {i}, {j}: {why:?}");
+                stops.push(why);
+            }
+        }
+    }
+    stops.dedup();
+    stops
+}
+
+/// What the draws of a pixel that samples share.
+struct SampledScene<const N: usize> {
+    vs: Lowered,
+    /// The T# and the S#, not yet given, at the memory's first dwords, then
+    /// the vertices, each with its parameter ([`put_parameters`]) in the
+    /// dwords after its position's.
+    memory: Memory,
+    /// Each triangle's.
+    indices: [[u32; 3]; N],
+    draw: Draw,
+}
+
+/// The scene of `triangles`, in clip space, drawn by `ps`, which reads one
+/// image.
+fn sampled_scene<const N: usize>(
+    gpu: &GpuContext,
+    ps: &Lowered,
+    triangles: [[(f32, f32); 3]; N],
+) -> SampledScene<N> {
+    let mut memory = Memory {
+        base: MEMORY_BASE,
+        dwords: vec![0; 128],
+    };
+    let mut slots = (3..).step_by(2).map(|slot| slot * INDEX_STEP);
+    let indices = triangles.map(|corners| {
+        corners.map(|at| {
+            let index = slots.next().expect("without end");
+            placed(&mut memory, index, at);
+            index
+        })
+    });
+    // The vertex shape with its parameter loaded from the dwords after its
+    // position's, so a footprint is whatever its vertices say.
+    let mut shape = VERTEX_SHAPE.to_vec();
+    shape[9] |= INDEX_STEP;
+    let vs = lower_lane(&shape, STEP_LIMIT);
+    assert_eq!(ps.images().len(), 1, "{:?}", ps.stops());
+    let launch = PixelLaunch {
+        barycentrics: PIXEL_LAUNCH.barycentrics,
+    };
+    let bound = uploaded(gpu.device(), &memory_image(&memory));
+    let format = (launch, ColourFormat::Abgr32);
+    let draw = Draw::with(gpu, &vs, ps, &memory, bound, format);
+    SampledScene {
+        vs,
+        memory,
+        indices,
+        draw,
+    }
+}
+
+/// Puts each of a triangle's `parameters` after the position of its index.
+fn put_parameters(memory: &mut Memory, indices: &[u32; 3], parameters: [[u32; 4]; 3]) {
+    for (index, parameter) in indices.iter().zip(parameters) {
+        let dword = ((index + INDEX_STEP) / 4) as usize;
+        memory.dwords[dword..dword + 4].copy_from_slice(&parameter);
+    }
+}
+
+/// The wave a [`SampledScene`] is launched from: s0 leads to the T#.
+fn sampling_head(memory: &Memory) -> Wave64 {
+    let mut head = launched(memory);
+    head.sgprs[0] = (MEMORY_BASE as u32).wrapping_sub(T_OFFSET);
+    head
+}
+
+/// A triangle over half the target, in clip space.
+const HALF_DRAWN: [(f32, f32); 3] = [(-1.0, 1.0), (-1.0, -1.0), (1.0, 1.0)];
+
+/// What this proves: an `image_sample` of one level or of several reads, for
+/// each footprint and through each S#, the levels and taps the interpreter
+/// does, blended to the same bits; and stops where it stops.
 #[test]
 fn a_sampling_pixel_draws_what_the_interpreter_samples() {
     let _turn = turn();
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
-    // The T# at the memory's first dword, the vertices after it.
-    let mut memory = Memory {
-        base: MEMORY_BASE,
-        dwords: vec![0; 128],
-    };
-    let words = sampled_t();
-    memory.dwords[..8].copy_from_slice(&words);
-    // Top left, bottom left, top right: I is y / 8 and J is x / 8 across
-    // the target, so attr0.x (the corners' x) runs along x and attr0.y
-    // along y, one texel a pixel each way.
-    let corners = [(-1.0, 1.0), (-1.0, -1.0), (1.0, 1.0)];
-    let indices = [2, 3, 4].map(|slot| slot * INDEX_STEP);
-    for (index, at) in indices.iter().zip(corners) {
-        placed(&mut memory, *index, at);
+    let ps = lower_lane_with(SAMPLING, STEP_LIMIT, PIXEL_LAUNCH);
+    let SampledScene {
+        vs,
+        mut memory,
+        indices: [indices],
+        mut draw,
+    } = sampled_scene(&gpu, &ps, [HALF_DRAWN]);
+    let triangles = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    let pipeline = draw.pipeline(gpu.device(), triangles, draw.triangle_gs.as_ref(), &OPAQUE);
+    let cases = footprints();
+    // Beside the S#s run, `LOD_BIAS_SEC` 1, `MIP_FILTER` 3, and a plain
+    // magnification filter with an anisotropic minification one.
+    let mut samplers = SAMPLED_THROUGH.to_vec();
+    let [first, lods, filters, last] = SAMPLED_THROUGH[2];
+    let plain = (XY_FILTER_ANISO_BILINEAR ^ XY_FILTER_BILINEAR) << 20;
+    samplers.extend(
+        [filters | 1 << 14, filters | 3 << 26, filters ^ plain]
+            .map(|filters| [first, lods, filters, last]),
+    );
+    let mut stopped = Vec::new();
+    for last_level in [0, LAST_LEVEL] {
+        let t = sampled_t(last_level);
+        let texels = sampled_texels(&t);
+        let texture = sampled_texture(&gpu, &texels);
+        let image = sampled_image(&t, &texels);
+        memory.dwords[..8].copy_from_slice(&image.t);
+        let head = sampling_head(&memory);
+        draw = draw.sampling(&gpu, &vs, (&head, &memory), image.t, texture);
+        for (s, case) in samplers
+            .iter()
+            .flat_map(|s| cases.iter().map(move |case| (s, case)))
+        {
+            let at = format!("last level {last_level}, {s:x?}, {case:?}");
+            memory.dwords[8..12].copy_from_slice(s);
+            let parameters = parameters(*case);
+            put_parameters(&mut memory, &indices, parameters);
+            draw.memory = uploaded(gpu.device(), &memory_image(&memory));
+            let drawn = draw.drawn(&gpu, triangles, &pipeline, &indices);
+            let mut wave = head.clone();
+            wave.memory = memory.clone();
+            let stops = as_sampled(&drawn.pixels, &wave, parameters, &image, &at);
+            let tally = HatchTally::new();
+            assert_eq!(vs.draw_outcome(&drawn.vertex_stops, &tally), [], "{at}");
+            assert_eq!(GeometryStop::outcome(&drawn.geometry_stops, &tally), []);
+            let reached = ps.draw_outcome(&drawn.pixel_stops, &tally).into_iter();
+            let reached: Vec<_> = reached.map(|(stop, _)| stop).collect();
+            let want: Vec<_> = stops.iter().cloned().map(DrawStop::Program).collect();
+            assert_eq!(reached, want, "{at}");
+            // The interpolations and the sample.
+            assert_eq!(tally.get(Hatch::ShaderApproximate), 1);
+            stopped.extend(stops);
+        }
     }
-    let mut wave = launched(&memory);
-    wave.sgprs[0] = (MEMORY_BASE as u32).wrapping_sub(T_OFFSET);
-    let vs = lower_lane(VERTEX_SHAPE, STEP_LIMIT);
-    let quads = LaneLaunch {
-        pixel_quads: true,
-        barycentrics: Some(0),
-    };
-    let ps = lower_lane_with(SAMPLING, STEP_LIMIT, quads);
-    assert!(ps.image().is_some(), "{:?}", ps.stops());
-    let bound = uploaded(gpu.device(), &memory_image(&memory));
-    let launch = PixelLaunch {
-        barycentrics: Some(0),
-    };
-    let texels = sampled_texels();
-    let texture = texture_of(&gpu, &texels, IMAGE_SIDE);
-    let draw = Draw::with(
-        &gpu,
-        &vs,
-        &ps,
-        &memory,
-        bound,
-        (launch, ColourFormat::Abgr32),
-    )
-    .sampling(&gpu, &vs, (&wave, &memory), words, texture);
-    let image = Image {
-        t: words,
-        width: IMAGE_SIDE,
-        height: IMAGE_SIDE,
-        texels: texels.into(),
-    };
-    // dI/dx, dJ/dx, dI/dy, dJ/dy as the rasteriser gives them, near
-    // enough: only the footprint gate reads them, and it passes by far.
-    let step = 1.0 / SIZE as f32;
-    let derivatives = [0.0, step, step, 0.0];
-    let parameters = indices.map(|i| vertex(&memory, i).1);
-    let drawn = draw.triangles(&gpu, &indices, &OPAQUE);
-    let clear = [CLEAR.to_bits(); CHANNELS];
-    let covered: Vec<&[u32; CHANNELS]> = drawn.pixels.iter().filter(|p| **p != clear).collect();
-    assert!(covered.len() > 4, "{} pixels", covered.len());
-    for colour in covered {
-        let barycentrics = [colour[0], colour[1]];
-        let want = sampled(&wave, barycentrics, parameters, derivatives, &image);
-        assert_eq!(*colour, want, "at {barycentrics:#x?}");
+    for refusal in [SAMPLER_FORM, LOD_FROM_QUAD, float::NAN] {
+        let why = |why: &Stop| matches!(why, Stop::Program(Error::Refused { refusal: r, .. }) if *r == refusal);
+        assert!(stopped.iter().any(why), "{refusal:?}");
     }
-    let tally = HatchTally::new();
-    assert_eq!(vs.draw_outcome(&drawn.vertex_stops, &tally), []);
-    assert_eq!(ps.draw_outcome(&drawn.pixel_stops, &tally), []);
-    assert_eq!(GeometryStop::outcome(&drawn.geometry_stops, &tally), []);
-    // The interpolations and the sample.
-    assert_eq!(tally.get(Hatch::ShaderApproximate), 1);
 }
 
-/// What a draw left: the target and each stage's stops buffer.
+/// Half the target, some of whose quads it covers whole, and a small triangle
+/// aslant, in clip space.
+const QUADS_DRAWN: [[(f32, f32); 3]; 2] = [HALF_DRAWN, [(-0.7, 0.72), (-0.35, -0.7), (0.68, 0.15)]];
+
+/// The scene of [`quad::PIXEL`] drawn on [`QUADS_DRAWN`], its lowering and
+/// its image.
+fn quad_scene(gpu: &GpuContext) -> (SampledScene<2>, Lowered, Image) {
+    let t = sampled_t(LAST_LEVEL);
+    let texels = sampled_texels(&t);
+    let image = sampled_image(&t, &texels);
+    let ps = lower_quad(quad::PIXEL, STEP_LIMIT, PIXEL_LAUNCH);
+    let mut scene = sampled_scene(gpu, &ps, QUADS_DRAWN);
+    let memory = &mut scene.memory;
+    memory.dwords[..8].copy_from_slice(&image.t);
+    memory.dwords[8..12].copy_from_slice(&TITLE_SAMPLER);
+    for indices in &scene.indices {
+        put_parameters(memory, indices, quad::PARAMETERS);
+    }
+    let texture = sampled_texture(gpu, &texels);
+    let head = sampling_head(memory);
+    let draw = scene.draw;
+    scene.draw = draw.sampling(gpu, &scene.vs, (&head, memory), image.t, texture);
+    scene.draw.memory = uploaded(gpu.device(), &memory_image(memory));
+    (scene, ps, image)
+}
+
+/// What this proves: a pixel that needs its quad's other pixels is drawn as
+/// the interpreter's wave of that quad hands it on, every export to the bit,
+/// also where the triangle covers only part of the quad. Each pixel reads of
+/// the quad's others what those export themselves, and EXEC at launch is the
+/// pixels covered.
+#[test]
+fn a_pixel_that_needs_its_quad_draws_what_the_interpreters_quad_hands_on() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let (scene, ps, image) = quad_scene(&gpu);
+    let SampledScene {
+        vs,
+        memory,
+        indices,
+        draw,
+    } = scene;
+    let clear: quad::Drawn = [[CLEAR.to_bits(); CHANNELS]; quad::TARGETS];
+    for (triangle, indices) in indices.iter().enumerate() {
+        let drawn = draw.triangles(&gpu, indices, &OPAQUE);
+        let tally = HatchTally::new();
+        assert_eq!(vs.draw_outcome(&drawn.vertex_stops, &tally), []);
+        assert_eq!(GeometryStop::outcome(&drawn.geometry_stops, &tally), []);
+        assert_eq!(ps.draw_outcome(&drawn.pixel_stops, &tally), []);
+        // Every pixel inside is drawn: one discarded for another lane's bit
+        // would pass below for one not covered.
+        let corner: Vec<[f32; 4]> = indices.iter().map(|i| vertex(&memory, *i).0).collect();
+        let (mark, none) = ([0; CHANNELS], clear[0]);
+        let marked = drawn
+            .pixels
+            .iter()
+            .map(|p| if *p == none { none } else { mark });
+        triangle_drawn(&marked.collect::<Vec<_>>(), SIZE, &corner, mark, none);
+        let pixel = |x: u32, y: u32| -> quad::Drawn {
+            let at = (y * SIZE + x) as usize;
+            let mut targets = std::iter::once(&drawn.pixels).chain(&drawn.more);
+            std::array::from_fn(|_| targets.next().expect("a target")[at])
+        };
+        let (mut whole, mut partly) = (0, 0);
+        for (x, y) in (0..SIZE * SIZE / 4).map(|n| (n % (SIZE / 2) * 2, n / (SIZE / 2) * 2)) {
+            let pixels =
+                [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(right, down)| pixel(x + right, y + down));
+            let covered: Vec<usize> = (0..QUAD_LANES)
+                .filter(|lane| pixels[*lane] != clear)
+                .collect();
+            let Some(first) = covered.first() else {
+                continue;
+            };
+            let at = format!("triangle {triangle}, quad at {x}, {y}, covered {covered:?}");
+            // What one pixel reads of the others is what they export.
+            let barycentrics = quad::barycentrics(*first, &pixels[*first]);
+            for lane in &covered {
+                let read = quad::barycentrics(*lane, &pixels[*lane]);
+                assert_eq!(read, barycentrics, "{at}: lane {lane}");
+            }
+            // The pixels not covered lie on the triangle's plane too.
+            for of in 0..2 {
+                let [left, right, below, far] = barycentrics.map(|ij| f32::from_bits(ij[of]));
+                let off = (left + far) - (right + below);
+                assert!(off.abs() < 1.0 / 1024.0, "{at}: {barycentrics:x?}");
+            }
+            let exec = covered.iter().fold(0, |exec, lane| exec | 1 << lane);
+            let wave = quad::launched(&memory, PRIM_MASK, &barycentrics, exec, &image);
+            for (lane, want) in quad::handed_on(wave).into_iter().enumerate() {
+                assert_eq!(pixels[lane], want.unwrap_or(clear), "{at}: lane {lane}");
+            }
+            if covered.len() == QUAD_LANES {
+                whole += 1;
+            } else {
+                partly += 1;
+            }
+        }
+        assert!(
+            whole > 0 && partly > 0,
+            "triangle {triangle}: {whole}, {partly}"
+        );
+    }
+}
+
+/// A host whose screen derivatives are not the quad's differences, here those
+/// of the diagonal pixel alone, runs no wave: each pixel stops by name.
+#[test]
+fn a_pixel_whose_quad_the_derivatives_do_not_give_draws_nothing_and_is_counted() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let (scene, ps, _) = quad_scene(&gpu);
+    let SampledScene {
+        indices, mut draw, ..
+    } = scene;
+    let spoilt = draw.pixel.replace("ddy_fine(beside)", "ddy_fine(here)");
+    assert!(spoilt != draw.pixel, "the exchange is in the entry");
+    draw.ps = compile(&spoilt, PIXEL_PROFILE).unwrap();
+    let drawn = draw.triangles(&gpu, &indices[0], &OPAQUE);
+    let clear = [CLEAR.to_bits(); CHANNELS];
+    for target in std::iter::once(&drawn.pixels).chain(&drawn.more) {
+        assert!(target.iter().all(|pixel| *pixel == clear), "drew");
+    }
+    let tally = HatchTally::new();
+    let reached = ps.draw_outcome(&drawn.pixel_stops, &tally);
+    let [(DrawStop::Program(Stop::Program(Error::Refused { refusal, .. })), _)] = &reached[..]
+    else {
+        panic!("{reached:?}");
+    };
+    assert_eq!(*refusal, QUAD_NOT_READ);
+    assert_eq!(tally.get(Hatch::ShaderStopped), 1);
+}
+
+/// What a draw left: the targets and each stage's stops buffer.
 struct Drawn {
-    /// Each pixel's four channels' dwords, row by row.
+    /// Each pixel's four channels' dwords, row by row, of the first target.
     pixels: Vec<[u32; CHANNELS]>,
+    /// The same of each target after it.
+    more: Vec<Vec<[u32; CHANNELS]>>,
     vertex_stops: Vec<u32>,
     pixel_stops: Vec<u32>,
     /// The geometry entry's, zero when the draw had none.
     geometry_stops: Vec<u32>,
 }
 
+/// The places of `heap`'s render target views, from the first on.
+fn views(
+    device: &ID3D12Device,
+    heap: &ID3D12DescriptorHeap,
+) -> impl Iterator<Item = D3D12_CPU_DESCRIPTOR_HANDLE> {
+    // SAFETY: a live heap of the device's.
+    let (first, step) = unsafe {
+        (
+            heap.GetCPUDescriptorHandleForHeapStart().ptr,
+            device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize,
+        )
+    };
+    (0..).map(move |n| D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: first + n * step,
+    })
+}
+
 /// What the draws share: the pipelines' shaders, root signature, the
-/// buffer bound as `memory`, launch block and target.
+/// buffer bound as `memory`, launch block and targets.
 struct Draw {
     /// Each stage's stops buffer's dwords.
     vertex_slots: usize,
@@ -1165,12 +1505,15 @@ struct Draw {
     /// The triangle list's setup geometry entry, for a pixel that
     /// interpolates.
     triangle_gs: Option<ID3DBlob>,
+    /// The pixel entry's text, and as compiled.
+    pixel: String,
     ps: ID3DBlob,
     memory: ID3D12Resource,
     launch: ID3D12Resource,
-    target: ID3D12Resource,
+    /// One for each colour slot the pixel exports to, its view in `rtv_heap`.
+    targets: Vec<ID3D12Resource>,
     rtv_heap: ID3D12DescriptorHeap,
-    /// The sampled image's heap, its one SRV first, and its texture, for
+    /// The sampled image's table, its heap's start, and its texture, for
     /// a pixel that samples.
     image: Option<(ID3D12DescriptorHeap, ID3D12Resource)>,
 }
@@ -1209,54 +1552,40 @@ impl Draw {
             parameters: vec![0],
             handed_on: Some(vs.handed_on()),
         };
-        let targets = [ColourTarget {
-            slot: 0,
-            target: 0,
-            format,
-            integer: false,
-        }];
+        let targets = colour_targets(ps, format);
         let pixel = ps.pixel(&linkage, &targets, &launch).unwrap();
         let setup = ps.setup(&linkage, &launch).unwrap();
         let handed_on = vs.handed_on();
         let triangles = setup.as_ref().map(|setup| triangle(&handed_on, setup));
         // Both entries read the block's scalar head, the same in either
         // program's layout, and the region's header in its tail.
-        let launch = vs.layout.launch(
-            &launched(memory),
-            [Region::of(memory), Region::NONE],
-            None,
-            None,
-        );
+        let launch = vs
+            .layout
+            .launch(&launched(memory), [Region::of(memory), Region::NONE], None);
         let rtv_heap: ID3D12DescriptorHeap = unsafe {
             device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-                NumDescriptors: 1,
+                NumDescriptors: targets.len() as u32,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
                 NodeMask: 0,
             })
         }
         .unwrap();
-        let target = committed(
-            device,
-            D3D12_HEAP_TYPE_DEFAULT,
-            &texture_desc(
-                SIZE,
-                SIZE,
-                DXGI_FORMAT_R32G32B32A32_FLOAT,
-                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-            ),
-            D3D12_RESOURCE_STATE_RENDER_TARGET,
-            None,
-        )
-        .unwrap();
-        // SAFETY: the heap and target are live.
-        unsafe {
-            device.CreateRenderTargetView(
-                &target,
-                None,
-                rtv_heap.GetCPUDescriptorHandleForHeapStart(),
-            )
-        };
+        let desc = texture_desc(
+            SIZE,
+            SIZE,
+            DXGI_FORMAT_R32G32B32A32_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        );
+        let (heap, state) = (D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        let targets: Vec<ID3D12Resource> = targets
+            .iter()
+            .map(|_| committed(device, heap, &desc, state, None).unwrap())
+            .collect();
+        for (target, view) in targets.iter().zip(views(device, &rtv_heap)) {
+            // SAFETY: the heap and target are live.
+            unsafe { device.CreateRenderTargetView(target, None, view) };
+        }
         Draw {
             vertex_slots: vs.draw_stop_slots(),
             pixel_slots: ps.draw_stop_slots(),
@@ -1265,16 +1594,17 @@ impl Draw {
             gs: compile(&rectangle(&handed_on, setup.as_ref()), GEOMETRY_PROFILE).unwrap(),
             triangle_gs: triangles.map(|hlsl| compile(&hlsl, GEOMETRY_PROFILE).unwrap()),
             ps: compile(&pixel, PIXEL_PROFILE).unwrap(),
+            pixel,
             memory: bound,
             launch: uploaded(device, &launch),
-            target,
+            targets,
             rtv_heap,
             image: None,
         }
     }
 
     /// The draw with its launch block's scalar head taken from `wave` and
-    /// its image header holding `words`, and `texture` bound as the
+    /// the pixel's image given as `words`, and `texture` bound as the
     /// sampled image (`IMAGE_ROOT`), as the resolver binds one.
     fn sampling(
         mut self,
@@ -1285,26 +1615,17 @@ impl Draw {
         texture: ID3D12Resource,
     ) -> Draw {
         let device = gpu.device();
-        let launch = vs
-            .layout
-            .launch(wave, [Region::of(memory), Region::NONE], None, Some(words));
+        let regions = [Region::of(memory), Region::NONE];
+        let mut launch = vs.layout.launch(wave, regions, None);
+        give_images(&mut launch, 1, &[], &[Some(words)]);
         self.launch = uploaded(device, &launch);
-        let heap = shader_visible_heap(device, 1).unwrap();
-        // SAFETY: the texture and heap are live; a 2D texture's whole
-        // view.
-        unsafe {
-            device.CreateShaderResourceView(
-                &texture,
-                None,
-                heap.GetCPUDescriptorHandleForHeapStart(),
-            )
-        };
+        let heap = table(gpu, &[Some(&texture)], &[]);
         self.image = Some((heap, texture));
         self
     }
 
     /// What `indices` drawn as `topology` with the title's `state` leave,
-    /// into the target cleared and stops buffers zeroed.
+    /// into the targets cleared and stops buffers zeroed.
     fn run(
         &self,
         gpu: &GpuContext,
@@ -1312,7 +1633,8 @@ impl Draw {
         indices: &[u32],
         state: &Carried,
     ) -> Drawn {
-        self.drawn(gpu, topology, None, indices, state)
+        let pipeline = self.pipeline(gpu.device(), topology, None, state);
+        self.drawn(gpu, topology, &pipeline, indices)
     }
 
     /// What `indices` drawn as the console's rectangle list with the
@@ -1320,7 +1642,8 @@ impl Draw {
     /// as the replay draws one.
     fn rectangles(&self, gpu: &GpuContext, indices: &[u32], state: &Carried) -> Drawn {
         let topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-        self.drawn(gpu, topology, Some(&self.gs), indices, state)
+        let pipeline = self.pipeline(gpu.device(), topology, Some(&self.gs), state);
+        self.drawn(gpu, topology, &pipeline, indices)
     }
 
     /// What `indices` drawn as a triangle list with the title's `state`
@@ -1328,26 +1651,20 @@ impl Draw {
     /// interpolates, as the api's pipeline draws one.
     fn triangles(&self, gpu: &GpuContext, indices: &[u32], state: &Carried) -> Drawn {
         let topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-        self.drawn(gpu, topology, self.triangle_gs.as_ref(), indices, state)
+        let pipeline = self.pipeline(gpu.device(), topology, self.triangle_gs.as_ref(), state);
+        self.drawn(gpu, topology, &pipeline, indices)
     }
 
-    /// What `indices` drawn as `topology`, through the geometry entry `gs`
-    /// if any, with the title's `state` leave.
+    /// What `indices` drawn as `topology` through `pipeline`, one of
+    /// [`Draw::pipeline`]'s, leave.
     fn drawn(
         &self,
         gpu: &GpuContext,
         topology: D3D_PRIMITIVE_TOPOLOGY,
-        gs: Option<&ID3DBlob>,
+        pipeline: &ID3D12PipelineState,
         indices: &[u32],
-        state: &Carried,
     ) -> Drawn {
         let device = gpu.device();
-        let kind = if topology == D3D_PRIMITIVE_TOPOLOGY_POINTLIST {
-            D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
-        } else {
-            D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
-        };
-        let pipeline = self.pipeline(device, kind, gs, state);
         let index_buffer = uploaded(device, indices);
         let allocator: ID3D12CommandAllocator =
             unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
@@ -1365,10 +1682,13 @@ impl Draw {
             for counter in &counters {
                 counter.fill(&list);
             }
-            list.OMSetRenderTargets(1, Some(&rtv), false, None);
-            list.ClearRenderTargetView(rtv, &[CLEAR; CHANNELS], None);
+            // The targets' views follow each other from the first on.
+            list.OMSetRenderTargets(self.targets.len() as u32, Some(&rtv), true, None);
+            for (_, view) in self.targets.iter().zip(views(device, &self.rtv_heap)) {
+                list.ClearRenderTargetView(view, &[CLEAR; CHANNELS], None);
+            }
             list.SetGraphicsRootSignature(&self.root);
-            list.SetPipelineState(&pipeline);
+            list.SetPipelineState(pipeline);
             list.SetGraphicsRootShaderResourceView(MEMORY_ROOT, self.memory.GetGPUVirtualAddress());
             list.SetGraphicsRootShaderResourceView(LAUNCH_ROOT, self.launch.GetGPUVirtualAddress());
             // No second region (its header's count is 0): `memory` stands in.
@@ -1414,7 +1734,11 @@ impl Draw {
             }));
             list.DrawIndexedInstanced(indices.len() as u32, 1, 0, 0, 0);
         }
-        let pixels = Readback::record(device, &list, &self.target);
+        let held = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        let targets = self.targets.iter();
+        let targets: Vec<Readback> = targets
+            .map(|target| Readback::record(device, &list, target, held))
+            .collect();
         // SAFETY: as above.
         unsafe {
             for counter in &counters {
@@ -1433,27 +1757,33 @@ impl Draw {
             .unwrap();
 
         let [vertex_stops, pixel_stops, geometry_stops] = counters.map(|counter| counter.read());
+        let mut targets = targets.iter().map(Readback::pixels);
         Drawn {
-            pixels: pixels.pixels(),
+            pixels: targets.next().expect("a target"),
+            more: targets.collect(),
             vertex_stops,
             pixel_stops,
             geometry_stops,
         }
     }
 
-    /// The pipeline drawing `kind` primitives, through `gs` if any, into
-    /// the target with `state`.
+    /// The pipeline drawing primitives of `topology`, through the geometry
+    /// entry `gs` if any, into the targets with the title's `state`.
     fn pipeline(
         &self,
         device: &ID3D12Device,
-        kind: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
+        topology: D3D_PRIMITIVE_TOPOLOGY,
         gs: Option<&ID3DBlob>,
         state: &Carried,
     ) -> ID3D12PipelineState {
         let targets = Targets {
-            formats: vec![DXGI_FORMAT_R32G32B32A32_FLOAT],
+            formats: vec![DXGI_FORMAT_R32G32B32A32_FLOAT; self.targets.len()],
             depth: DXGI_FORMAT_UNKNOWN,
-            topology: kind,
+            topology: if topology == D3D_PRIMITIVE_TOPOLOGY_POINTLIST {
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
+            } else {
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+            },
             samples: 1,
         };
         pipeline(
@@ -1477,12 +1807,13 @@ pub(super) struct Readback {
 }
 
 impl Readback {
-    /// Records into `list` copying `target`, a 2D texture of four 32-bit
-    /// channels in the render target state, which it is left in.
+    /// Records into `list` copying `target`, a 2D texture in the state
+    /// `held`, which it is left in.
     pub(super) fn record(
         device: &ID3D12Device,
         list: &ID3D12GraphicsCommandList,
         target: &ID3D12Resource,
+        held: D3D12_RESOURCE_STATES,
     ) -> Readback {
         // SAFETY: a live texture.
         let desc = unsafe { target.GetDesc() };
@@ -1527,17 +1858,9 @@ impl Readback {
         // SAFETY: the target and the buffer live until the GPU has run the
         // list.
         unsafe {
-            list.ResourceBarrier(&[transition(
-                target,
-                D3D12_RESOURCE_STATE_RENDER_TARGET,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
+            list.ResourceBarrier(&[transition(target, held, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-            list.ResourceBarrier(&[transition(
-                target,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_RENDER_TARGET,
-            )]);
+            list.ResourceBarrier(&[transition(target, D3D12_RESOURCE_STATE_COPY_SOURCE, held)]);
         }
         Readback {
             buffer,
@@ -1546,9 +1869,9 @@ impl Readback {
         }
     }
 
-    /// Each pixel's four channels' dwords, row by row, once the list has
-    /// run.
-    pub(super) fn pixels(&self) -> Vec<[u32; CHANNELS]> {
+    /// Each pixel's `N` dwords, the texture's format's, row by row, once the
+    /// list has run.
+    pub(super) fn pixels<const N: usize>(&self) -> Vec<[u32; N]> {
         let mut mapped = std::ptr::null_mut();
         let all = D3D12_RANGE {
             Begin: 0,
@@ -1559,7 +1882,7 @@ impl Readback {
         let bytes = unsafe { std::slice::from_raw_parts(mapped as *const u8, self.total as usize) };
         let size = self.footprint.Footprint;
         let pitch = size.RowPitch as usize;
-        let pixel_bytes = CHANNELS * 4;
+        let pixel_bytes = N * 4;
         let mut out = Vec::with_capacity((size.Width * size.Height) as usize);
         for y in 0..size.Height as usize {
             let row = &bytes[y * pitch..][..size.Width as usize * pixel_bytes];
@@ -1571,8 +1894,19 @@ impl Readback {
         out
     }
 
-    /// The pixels of `target`, copied by a list of its own on `gpu`'s queue.
+    /// The pixels of `target`, a render target of four 32-bit channels,
+    /// copied by a list of its own on `gpu`'s queue.
     pub(super) fn of(gpu: &GpuContext, target: &ID3D12Resource) -> Vec<[u32; CHANNELS]> {
+        Readback::of_state(gpu, target, D3D12_RESOURCE_STATE_RENDER_TARGET)
+    }
+
+    /// As [`of`](Readback::of), of a texture of `N` dwords a pixel in the
+    /// state `held`.
+    pub(super) fn of_state<const N: usize>(
+        gpu: &GpuContext,
+        target: &ID3D12Resource,
+        held: D3D12_RESOURCE_STATES,
+    ) -> Vec<[u32; N]> {
         let device = gpu.device();
         let allocator: ID3D12CommandAllocator =
             unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
@@ -1580,7 +1914,7 @@ impl Readback {
             device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
         }
         .unwrap();
-        let readback = Readback::record(device, &list, target);
+        let readback = Readback::record(device, &list, target, held);
         unsafe { list.Close() }.unwrap();
         let ran = gpu
             .queue()

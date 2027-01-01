@@ -15,8 +15,9 @@
 //! Each made draw counts `Hatch::ShaderApproximate` when its launch SGPRs
 //! come from an assumed map, `Hatch::VertexFetchAssumed` when its vertex
 //! entry fetches, `Hatch::InterpolationAssumed` when its pixel entry
-//! interpolates, `Hatch::RectangleCullAssumed` when its pipeline asks to
-//! cull a rectangle list, and `Hatch::PlaceholderTexture` when its targets'
+//! interpolates or runs its pixel's whole quad,
+//! `Hatch::RectangleCullAssumed` when its pipeline asks to cull a rectangle
+//! list, and `Hatch::PlaceholderTexture` when its targets'
 //! earlier contents are not carried; each made mesh draw counts
 //! `Hatch::MeshLaunchAssumed` (docs/shader-draw-form.md §12.4 step 4);
 //! and each stop reason a made draw reached counts
@@ -173,7 +174,8 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
 /// (`BarrierNotApplied`), each made draw whose launch
 /// SGPRs come from an assumed map (`ShaderApproximate`), whose vertex
 /// entry fetches (`VertexFetchAssumed`), whose pixel entry interpolates
-/// (`InterpolationAssumed`), whose pipeline asks to cull a rectangle list
+/// or runs its pixel's whole quad (`InterpolationAssumed`), whose
+/// pipeline asks to cull a rectangle list
 /// (`RectangleCullAssumed`), or whose targets' earlier contents are not
 /// carried (`PlaceholderTexture`), each made mesh draw (`MeshLaunchAssumed`), each made dispatch
 /// (`ComputeLaunchAssumed`), each stop reason a made draw or dispatch
@@ -197,7 +199,10 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
 /// (`RegionLearnedFromStop`), and each barrier record applied from the
 /// host's state (`BarrierFromHostState`), and each mesh draw the fault
 /// guard refused (`MeshDrawFaultGuarded`, docs/shader-draw-form.md §12.4
-/// step 64), which is also a draw not made.
+/// step 64), which is also a draw not made, and each made draw or dispatch
+/// that reads a texture loaded from title memory (`TextureLoadAssumed`), and
+/// each made draw whose pixel entry reads an image by an `image_sample`
+/// (`SampleFootprintAssumed`).
 fn count_hatches(hatches: &HatchTally, executed: &Executed) {
     list::count_dropped(hatches, not_made(executed));
     list::count_unapplied(hatches, executed.barriers_refused.total());
@@ -224,7 +229,17 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
     list::count(
         hatches,
         Hatch::PlaceholderTexture,
-        executed.draws_placeholder,
+        executed.draws_placeholder + executed.dispatches_placeholder,
+    );
+    list::count(
+        hatches,
+        Hatch::TextureLoadAssumed,
+        executed.draws_loaded + executed.dispatches_loaded,
+    );
+    list::count(
+        hatches,
+        Hatch::SampleFootprintAssumed,
+        executed.draws_footprint_assumed,
     );
     list::count(
         hatches,
@@ -1443,6 +1458,10 @@ mod tests {
             group_shared_skipped: 7,
             dispatches_past_bound_zero: 1,
             dispatches_lds_assumed: 4,
+            dispatches_placeholder: 2,
+            draws_loaded: 4,
+            dispatches_loaded: 3,
+            draws_footprint_assumed: 2,
             slots_in_no_commit: 5,
             heap_records_partly: 3,
             regions_learned_from_stop: 2,
@@ -1466,7 +1485,9 @@ mod tests {
         assert_eq!(hatches.get(Hatch::VertexFetchAssumed), 2);
         assert_eq!(hatches.get(Hatch::InterpolationAssumed), 1);
         assert_eq!(hatches.get(Hatch::RectangleCullAssumed), 2);
-        assert_eq!(hatches.get(Hatch::PlaceholderTexture), 3);
+        assert_eq!(hatches.get(Hatch::PlaceholderTexture), 3 + 2);
+        assert_eq!(hatches.get(Hatch::TextureLoadAssumed), 4 + 3);
+        assert_eq!(hatches.get(Hatch::SampleFootprintAssumed), 2);
         assert_eq!(hatches.get(Hatch::MeshLaunchAssumed), 1);
         assert_eq!(hatches.get(Hatch::MeshIndirectAssumed), 1 + 2);
         assert_eq!(hatches.get(Hatch::ComputeLaunchAssumed), 3);

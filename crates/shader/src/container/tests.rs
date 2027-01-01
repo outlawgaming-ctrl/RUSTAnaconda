@@ -18,8 +18,8 @@ const FILLED_RECORD_BYTES: usize = 0x60;
 const NOP: u32 = 0xbf80_0000;
 /// `s_endpgm`.
 const ENDPGM: u32 = 0xbf81_0000;
-/// `v_sin_f32_e32 v0, v1`, which the interpreter refuses.
-const FLOAT_SINE: u32 = 0x7e00_6b01;
+/// `v_sin_f16_e32 v0, v1`, which the interpreter refuses.
+const HALF_SINE: u32 = 0x7e00_c101;
 /// Bytes of the stage record before the code in the test shaders: the
 /// title's records are longer than the two fields read.
 const RECORD_BYTES: usize = 0x40;
@@ -443,16 +443,16 @@ fn a_report_names_the_stage_the_size_and_what_stops_the_program() {
     );
     // The survey line names the stop whole and goes on past it.
     assert_eq!(
-        report(&container(&[FLOAT_SINE, ENDPGM]), true),
+        report(&container(&[HALF_SINE, ENDPGM]), true),
         (
-            "hardware stage 5, 2 dwords, 0 instructions lowered, stops at: v_sin_f32_e32 x1"
+            "hardware stage 5, 2 dwords, 0 instructions lowered, stops at: v_sin_f16_e32 x1"
                 .to_string(),
             vec![
                 "survey: hardware stage 5, 2 dwords, 2 instructions reached | first stops: \
-                 dword 0: v_sin_f32_e32 v0, v1: opcode not run by the reference interpreter | \
-                 stops: v_sin_f32_e32 x1"
+                 dword 0: v_sin_f16_e32 v0, v1: opcode not run by the reference interpreter | \
+                 stops: v_sin_f16_e32 x1"
                     .to_string(),
-                evidence(&[FLOAT_SINE, ENDPGM])
+                evidence(&[HALF_SINE, ENDPGM])
             ]
         )
     );
@@ -467,10 +467,10 @@ fn a_report_names_the_stage_the_size_and_what_stops_the_program() {
     // Not asked for: the program is not lowered, so nothing is said of its
     // stops, and no survey is made.
     assert_eq!(
-        report(&container(&[FLOAT_SINE, ENDPGM]), false),
+        report(&container(&[HALF_SINE, ENDPGM]), false),
         (
             "hardware stage 5, 2 dwords".to_string(),
-            vec![evidence(&[FLOAT_SINE, ENDPGM])]
+            vec![evidence(&[HALF_SINE, ENDPGM])]
         )
     );
 }
@@ -486,10 +486,10 @@ fn a_pipelines_draw_entries_are_made_or_say_why_not() {
     );
     // Each made entry names what stops its program, counted by its stop
     // table, which has a row for each place the lane form stops.
-    let stopping = container(&[FLOAT_SINE, ENDPGM]);
+    let stopping = container(&[HALF_SINE, ENDPGM]);
     assert_eq!(
         report_of(&stopping, &pixel, &one),
-        "draw entries: vertex made (stops at: v_sin_f32_e32 x2), pixel made (runs whole)"
+        "draw entries: vertex made (stops at: v_sin_f16_e32 x2), pixel made (runs whole)"
     );
     // A pixel entry draws to at most seven targets.
     let line = report_of(&shader, &patched_pixel(8), &[ColourFormat::R32; 8]);
@@ -550,9 +550,54 @@ fn a_draw_lowers_its_pixel_with_helper_lanes_and_its_vertex_without() {
     assert!(vertex.hlsl.contains("static const uint HELPERS_LOW = 0u;"));
 }
 
+/// The pixel entry of `program` before the shipped pixel's export.
+fn pixel_entry_of(program: &[u32]) -> DrawEntry {
+    let record = pixel_record_for(1, (IDENTITY_DWORDS + program.len()) as u32);
+    let program = [program, &shipped_pixel_program()].concat();
+    let pixel = container_of(&fssm_with(&[PIXEL_STAGE], &record, &code(&program), &[]));
+    let targets = [ColourFormat::Abgr32];
+    pixel_entry(&pixel, &targets, 0, None, StepLimits::BUILT_IN).unwrap()
+}
+
+#[test]
+fn a_pixel_runs_its_whole_quad_only_where_it_needs_it_and_its_state_fits() {
+    use crate::tests::RIGHT_OF_ROW;
+    use anaconda_rdna::{EXP_MRT_LAST, EXP_PARAM_FIRST, EXP_PARAM_LAST};
+    let held = |entry: &DrawEntry| {
+        let lanes = [1, 4].map(|n| format!("static const uint HELD = {n}u;"));
+        let held = lanes.map(|line| entry.hlsl.contains(&line));
+        // The quad form's own stop is in the table the draw's counts are
+        // read by.
+        let unread = entry.stop_names().last().unwrap().contains("whose quad");
+        assert_eq!((held[1], held[0]), (unread, !unread));
+        // These take in no I or J: only the quad's EXEC is assumed.
+        assert_eq!(entry.launch_assumed(), held[1]);
+        if held[1] {
+            4
+        } else {
+            1
+        }
+    };
+    assert_eq!(held(&pixel_entry_of(&[NOP])), 1);
+    assert_eq!(held(&pixel_entry_of(&RIGHT_OF_ROW)), 4);
+    // `v_mov_b32_e32 vN, v2` to every VGPR, an export of v0 to v3 to every
+    // colour target but mrt0 and every parameter, and the four channels of
+    // `attributes` attributes read by `v_interp_mov_f32_e32 v2, p0`.
+    let wide = |attributes: u32| {
+        let moves = (0..256).map(|reg| 0x7e00_0302 | reg << 17);
+        let targets = (1..=EXP_MRT_LAST).chain(EXP_PARAM_FIRST..=EXP_PARAM_LAST);
+        let exports = targets.flat_map(|to| [0xf800_000f | u32::from(to) << 4, 0x0302_0100]);
+        let channels = (0..attributes * 4).map(|channel| 0xc80a_0002 | channel << 8);
+        let program = RIGHT_OF_ROW.into_iter().chain(moves);
+        pixel_entry_of(&program.chain(exports).chain(channels).collect::<Vec<_>>())
+    };
+    assert_eq!(held(&wide(0)), 4);
+    assert_eq!(held(&wide(20)), 1, "its state is past the bound");
+}
+
 #[test]
 fn each_draw_entry_keeps_its_programs_stop_table() {
-    let stopping = container(&[FLOAT_SINE, ENDPGM]);
+    let stopping = container(&[HALF_SINE, ENDPGM]);
     let whole = patched_pixel(1);
     let (vertex, pixel) = draw_entries(
         &stopping,
@@ -563,7 +608,7 @@ fn each_draw_entry_keeps_its_programs_stop_table() {
     );
     let (vertex, pixel) = (vertex.unwrap(), pixel.unwrap());
     let refused =
-        |stop: &Stop| matches!(stop, Stop::Program(e) if e.to_string().contains("v_sin_f32_e32"));
+        |stop: &Stop| matches!(stop, Stop::Program(e) if e.to_string().contains("v_sin_f16_e32"));
     assert!(!vertex.stops.is_empty(), "{:?}", vertex.stops);
     assert!(vertex.stops.iter().all(refused), "{:?}", vertex.stops);
     assert!(pixel.stops.is_empty());
@@ -572,7 +617,7 @@ fn each_draw_entry_keeps_its_programs_stop_table() {
 
 #[test]
 fn each_draw_entry_carries_its_launch_pair_or_why_not_and_its_stop_slots() {
-    let code = code(&[FLOAT_SINE, ENDPGM]);
+    let code = code(&[HALF_SINE, ENDPGM]);
     let (record, tail) = filled_record(FILLED_RECORD_BYTES, &code);
     let vertex = container_of(&fssm_with(&[VERTEX_SLOT], &record, &code, &tail));
     let (vertex, pixel) = draw_entries(
@@ -609,7 +654,7 @@ fn each_draw_entry_carries_its_launch_pair_or_why_not_and_its_stop_slots() {
     );
     assert_eq!(unread.unwrap().user_sgprs, Err(LaunchRefusal::NotRead));
     // The stops buffer's dwords are the lowered program's.
-    let lowered = crate::lower_lane(&[FLOAT_SINE, ENDPGM], VERTEX_STEP_LIMIT);
+    let lowered = crate::lower_lane(&[HALF_SINE, ENDPGM], VERTEX_STEP_LIMIT);
     assert!(!vertex.stops.is_empty());
     assert_eq!(vertex.stop_slots(), lowered.draw_stop_slots());
     assert_eq!(pixel.stop_slots(), 2, "the step limit and no meaning");
@@ -626,7 +671,7 @@ type Pairs = (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<ColourFormat>>);
 /// Vertex containers, pixel containers and target formats whose pairs
 /// make and refuse entries in each way the tests above show.
 fn pairs_corpus() -> Pairs {
-    let stopping = code(&[FLOAT_SINE, ENDPGM]);
+    let stopping = code(&[HALF_SINE, ENDPGM]);
     let (record, tail) = filled_record(FILLED_RECORD_BYTES, &stopping);
     let launched = container_of(&fssm_with(&[VERTEX_SLOT], &record, &stopping, &tail));
     // `s_wqm_b64 exec, exec; v_mov_b32_e32 v1, 7`, then the export.
@@ -636,7 +681,7 @@ fn pairs_corpus() -> Pairs {
     let helpers = container_of(&fssm_with(&[PIXEL_STAGE], &record, &code(&program), &[]));
     let vertices = vec![
         container(&[NOP, ENDPGM]),
-        container(&[FLOAT_SINE, ENDPGM]),
+        container(&[HALF_SINE, ENDPGM]),
         container(&[quad[0], quad[1], ENDPGM]),
         launched,
         b"DXBC".to_vec(),
@@ -1871,9 +1916,35 @@ fn a_store_through_a_heap_record_at_a_run_time_index_is_not_known() {
 const TABLE_T_SHARP_SLOT_2: [u32; 2] = [0xf40c_0202, 0xfa00_0040];
 /// `image_sample v[0:3], v[4:5], s[8:15], s[16:19]`: reads the T# at s8.
 const SAMPLE_S8: [u32; 2] = [0xf080_0f08, 0x0082_0004];
+/// The image a program reads through it.
+const SLOT_2_READ: ImageUse = ImageUse {
+    site: anaconda_wave::image::ImageSite {
+        sgpr: 4,
+        paired: true,
+        offset: 0x40,
+    },
+    stored: false,
+    sampled: true,
+};
 /// `s_load_dwordx4 s[8:11], s[4:5], s9`: a V# off the table at s4 at an
 /// offset register.
 const TABLE_V_SHARP_AT_S9: [u32; 2] = [0xf408_0202, 0x1200_0000];
+
+#[test]
+fn each_entry_hands_on_the_images_it_reads() {
+    let program = [&TABLE_T_SHARP_SLOT_2[..], &SAMPLE_S8, &[ENDPGM]].concat();
+    let (vertex, _) = vertex_entry(&container(&program), None, StepLimits::BUILT_IN);
+    assert_eq!(vertex.unwrap().images, [SLOT_2_READ]);
+    let code = code(&program);
+    let (record, tail) = filled_record(FILLED_RECORD_BYTES, &code);
+    let primitive = container_of(&fssm_with(&[PRIMITIVE_STAGE], &record, &code, &tail));
+    let (mesh, _) = mesh_entry(&primitive, StepLimits::BUILT_IN);
+    assert_eq!(mesh.unwrap().images, [SLOT_2_READ]);
+    let rows = [[3, 0, 1, 0, 4], [0, 0, 1, 0, 0x105]];
+    let compute = compute_container_with_rows(&program, 6, &rows);
+    let compute = compute_entry(&compute, StepLimits::BUILT_IN);
+    assert_eq!(compute.unwrap().images, [SLOT_2_READ]);
+}
 
 #[test]
 fn a_named_slot_the_program_reads_no_buffer_from_is_a_non_buffer_slot() {

@@ -252,7 +252,7 @@ fn a_compute_shader_writes_title_memory_in_place_through_a_root_uav() {
         let memory = unsafe { TitleMemory::open(device, region) }.unwrap();
         assert_eq!(memory.writes_refused(), None, "placed writable");
         let buffer = memory.buffer();
-        let root = compute_root_signature(device, COMPUTE_REGIONS_FIRST).unwrap();
+        let root = compute_root_signature(device, COMPUTE_REGIONS_FIRST, false).unwrap();
         let code = compile(&writes_each_dword(), ENTRY, PROFILE).unwrap();
         let pipeline = compute_pipeline(device, &root, blob_bytes(&code)).unwrap();
         // SAFETY: the pipeline, its root signature and the buffer live

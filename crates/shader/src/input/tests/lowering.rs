@@ -280,6 +280,38 @@ fn three_inputs() -> Result<Option<VertexInputs>, InputRefusal> {
 }
 
 #[test]
+fn an_image_access_behind_the_fetch_is_in_the_vertex_entry() {
+    // `s_load_dwordx8 s[8:15], s[8:9], 0x0`, then each into v20 on, which
+    // nothing wrote before, at v[4:5].
+    const LOAD_T: [u32; 2] = [0xf40c_0204, 0xfa00_0000];
+    let layout: InputLayout = Ok(three_layout());
+    for (name, access) in [
+        ("image_load", [0xf000_1f08, 0x0002_1404]),
+        ("image_sample_lz", [0xf09c_0f08, 0x0082_1404]),
+        ("image_gather4_lz", [0xf11c_0108, 0x0082_1404]),
+    ] {
+        // s_mov_b32 s16..s19: wrapped, bilinear.
+        let sampler = [
+            0xbe90_0380,
+            0xbe91_0380,
+            0xbe92_03ff,
+            0x0050_0000,
+            0xbe93_0380,
+        ];
+        let program = [&[CALL][..], &LOAD_T, &sampler, &access, &[ENDPGM]].concat();
+        let (lowered, fetch) =
+            vertex_lowering(&program, &three_inputs(), Some(&layout), STEP_LIMIT);
+        assert_eq!(fetch, Some(plan_of(&three_layout())), "{name}");
+        assert_eq!(lowered.images().len(), 1, "{name}");
+        let launch = Launch {
+            vertex_index: Some(0),
+        };
+        let vertex = lowered.vertex(&launch).unwrap();
+        assert!(vertex.contains("Texture2D<float4> image0 :"), "{name}");
+    }
+}
+
+#[test]
 fn a_draw_entry_is_lowered_with_its_plan_once_the_scan_passes() {
     let layout: InputLayout = Ok(three_layout());
     let (lowered, fetch) = vertex_lowering(

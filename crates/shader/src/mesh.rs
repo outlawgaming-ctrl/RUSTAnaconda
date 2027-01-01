@@ -22,8 +22,8 @@ use anaconda_wave::{Refusal, LANES};
 use std::fmt::Write;
 
 /// The SRV register of the assembly entry's `waves`: the compute entry's
-/// `waves` (u0), read as a resource. t0 to t3 are the draw's (`memory`,
-/// `launch`, the sampled image and `memory1`).
+/// `waves` (u0), read as a resource. t0, t1 and t3 are the draw's
+/// (`memory`, `launch` and `memory1`).
 pub const WAVES_REGISTER: u8 = 4;
 
 /// Host vertices of a primitive: its corners.
@@ -115,14 +115,8 @@ impl Lowered {
     /// its place in the group in `s3`, each lane's thread number in `v5`)
     /// and runs it; the state, exports and allocation request included,
     /// stays in `waves` for [`assembly`].
-    ///
-    /// A program that samples is refused ([`DrawError::VertexImage`]): the
-    /// image is bound for the pixel stage only.
     pub fn mesh_waves(&self) -> Result<String, DrawError> {
         whole_waves(self)?;
-        if self.image().is_some() {
-            return Err(DrawError::VertexImage);
-        }
         let wave_field = ((1u32 << WAVE_BITS) - 1) << WAVE_SHIFT;
         let mut text = self.head.clone();
         for (name, value) in [

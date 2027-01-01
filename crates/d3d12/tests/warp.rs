@@ -554,8 +554,10 @@ void main(triangle Corner corners[{CORNERS}], inout TriangleStream<Corner> outpu
                 fetch_assumed: false,
                 interpolation_assumed: false,
                 placeholder: false,
+                loaded: false,
+                footprint_assumed: false,
                 fill: false,
-                image: None,
+                images: [None; 2],
             },
             index: Some(address(&self.indices)),
             resource: Some(self.target.clone()),
@@ -1296,6 +1298,105 @@ fn the_run_resolver_makes_textures_and_views_for_clears_and_barriers() {
     };
     let resolver = heaps.resolver().expect("replays through the resolver");
     assert!(resolver.render_target(&as_depth).is_none());
+    drop(heaps);
+}
+
+/// One list that clears [`TITLE_RESOURCE`]'s target, an RGBA8 texture whose
+/// description holds the resource flags `flags`, then moves it into
+/// unordered access, through a write's barrier there, and out to the direct
+/// queue's read layout.
+fn unordered_recording(flags: u32) -> Recording {
+    use anaconda_memory::list::barrier::{
+        LAYOUT_DIRECT_QUEUE_GENERIC_READ, LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE,
+        LAYOUT_UNORDERED_ACCESS,
+    };
+    let (made, _) = title_view(TargetKind::RenderTarget, RGBA8);
+    let desc = target_fixture::with_flags(target_fixture::texture_desc(RGBA8, 1, 1), flags);
+    let mut r = Recording::new();
+    let barriers = [
+        [LAYOUT_SHADER_RESOURCE, LAYOUT_RENDER_TARGET],
+        [LAYOUT_RENDER_TARGET, LAYOUT_UNORDERED_ACCESS],
+        [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS],
+        [LAYOUT_UNORDERED_ACCESS, LAYOUT_DIRECT_QUEUE_GENERIC_READ],
+    ]
+    .map(|[before, after]| Command::Barrier(r.copy(&barrier_record(before, after)).unwrap()));
+    let color: Vec<u8> = CLEAR.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let clear = Command::ClearRenderTarget {
+        handle: TARGET_HANDLE,
+        color: r.copy(&color).unwrap(),
+        rects: r.copy(&[]).unwrap(),
+        view: r.copy(&target_fixture::entry(&made, &desc)).unwrap(),
+    };
+    let [first, rest @ ..] = barriers;
+    for command in [first, clear].into_iter().chain(rest) {
+        r.push(command);
+    }
+    r
+}
+
+/// What this proves (docs/shader-draw-form.md §12.4, 83): a target whose
+/// description allows unordered access gets a host texture that goes into
+/// it, stays there over a write's barrier and comes out readable with what
+/// it held, in a read state a colour texture has; one that does not allow
+/// it refuses the barrier in, and so the resource stays out of step until
+/// a barrier the host can apply.
+#[test]
+fn a_target_goes_into_unordered_access_and_back_where_its_description_allows_it() {
+    use anaconda_memory::list::barrier::{
+        STATE_COPY_SOURCE, STATE_DEPTH_READ, STATE_TEXTURE_READ, STATE_UNORDERED_ACCESS,
+    };
+    let (_turn, gpu) = require_gpu!(warp());
+    let side = target_fixture::SIDE as usize;
+    for (flags, made, refused) in [(0x30_0004, 4, 0), (0x30_0000, 2, 2)] {
+        let heaps = TitleHeaps::new(gpu.device().clone())
+            .with_draw_resolve(gpu.clone(), Arc::new(NoDescriptions), [KNOWN].into())
+            .unwrap();
+        let executed = heaps.execute(&[&unordered_recording(flags)]);
+        assert_eq!(executed.clears_made, 1, "{executed:?}");
+        assert_eq!(executed.barriers_made, made, "{flags:#x}: {executed:?}");
+        let of = executed.barriers_refused.of(Unresolved::Resource);
+        assert_eq!(of, refused, "{flags:#x}: {executed:?}");
+        assert_eq!(executed.barriers_refused.total(), refused, "{executed:?}");
+        let held = heaps.resolver().unwrap().state(TITLE_RESOURCE).unwrap();
+        assert_eq!(held, STATE_TEXTURE_READ & !STATE_DEPTH_READ, "{flags:#x}");
+        assert_eq!(
+            held & (STATE_COPY_SOURCE | STATE_UNORDERED_ACCESS),
+            STATE_COPY_SOURCE
+        );
+        let pixels = read_back(
+            &gpu,
+            &heaps.host_target(TITLE_RESOURCE).unwrap(),
+            D3D12_RESOURCE_STATES(held as i32),
+            gpu.queue().timeline().sent(),
+        );
+        assert_eq!(pixels, vec![CLEARED; side * side], "{flags:#x}");
+        drop(heaps);
+    }
+}
+
+/// A resolver that makes nothing and keeps each resource the replayer says
+/// the title put in unordered access.
+struct Opened(Arc<Mutex<Vec<u64>>>);
+
+impl Resolve for Opened {
+    fn opened_unordered(&self, resource: u64) {
+        self.0.lock().unwrap().push(resource);
+    }
+}
+
+/// What this proves (docs/shader-draw-form.md §12.4, 83): the replayer
+/// tells its resolver of each record into unordered access, though the
+/// barrier is refused.
+#[test]
+fn the_resolver_is_told_of_a_refused_barrier_into_unordered_access() {
+    let (_turn, gpu) = require_gpu!(warp());
+    let opened = Arc::default();
+    let heaps = TitleHeaps::new(gpu.device().clone())
+        .with_draw_replay(gpu.clone(), Box::new(Opened(Arc::clone(&opened))))
+        .unwrap();
+    let executed = heaps.execute(&[&unordered_recording(0)]);
+    assert_eq!(executed.barriers_made, 0, "{executed:?}");
+    assert_eq!(*opened.lock().unwrap(), [TITLE_RESOURCE; 2]);
     drop(heaps);
 }
 

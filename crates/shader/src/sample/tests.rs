@@ -1,6 +1,9 @@
 use super::*;
-use crate::{lower_lane_with, DrawError, LaneLaunch, Launch, Lowered, Slot, Stop};
+use crate::container::PIXEL_LAUNCH;
+use crate::{lower_compute, lower_lane_with, lower_quad, LaneLaunch, Launch, Lowered, Slot, Stop};
+use anaconda_wave::image::ImageSite;
 use anaconda_wave::launch::LOD_FROM_QUAD;
+use anaconda_wave::store::READ_ONLY;
 use anaconda_wave::Error;
 
 /// `s_endpgm`.
@@ -61,11 +64,7 @@ fn title_shaped(before: &[u32]) -> Vec<u32> {
 /// `program` lowered as the pixel entry lowers it: quads, I and J in v0
 /// and v1.
 fn pixel(program: &[u32]) -> Lowered {
-    let launch = LaneLaunch {
-        pixel_quads: true,
-        barycentrics: Some(0),
-    };
-    lower_lane_with(program, STEPS, launch)
+    lower_lane_with(program, STEPS, PIXEL_LAUNCH)
 }
 
 /// The refusals `lowered` can stop with.
@@ -80,6 +79,37 @@ fn refusals(lowered: &Lowered) -> Vec<Refusal> {
         .collect()
 }
 
+/// An image read through the T# at byte `offset` off launch SGPR 0, its
+/// high half the next when `paired`.
+fn read(paired: bool, offset: u32) -> ImageUse {
+    let site = ImageSite {
+        sgpr: 0,
+        paired,
+        offset,
+    };
+    ImageUse {
+        site,
+        stored: false,
+        sampled: false,
+    }
+}
+
+/// [`read`]'s image, read by an `image_sample`.
+fn sampled(paired: bool, offset: u32) -> ImageUse {
+    ImageUse {
+        sampled: true,
+        ..read(paired, offset)
+    }
+}
+
+/// [`read`]'s image through a high half of 0, stored to.
+fn stored(offset: u32) -> ImageUse {
+    ImageUse {
+        stored: true,
+        ..read(false, offset)
+    }
+}
+
 /// Whether `lowered` reads the barycentrics' derivatives: its sample's
 /// footprint is formed from the interpolation, not refused outright.
 fn analytic(lowered: &Lowered) -> bool {
@@ -91,31 +121,16 @@ fn analytic(lowered: &Lowered) -> bool {
 }
 
 #[test]
-fn the_title_shaped_sample_lowers_to_four_loads_of_the_image() {
+fn the_title_shaped_sample_lowers_to_loads_of_its_image() {
     let lowered = pixel(&title_shaped(&[]));
     let own = &lowered.program;
-    assert_eq!(own.matches(".Load(").count(), 4, "{own}");
+    assert_eq!(own.matches("image_filtered(image0").count(), 1, "{own}");
     assert!(!own.contains("Sample"), "no host sampler: {own}");
-    assert!(own.contains("register(t2)"));
+    assert!(own.contains("Texture2D<float4> image0 : register(t7);"));
     assert!(lowered.approximations().contains(&"image_sample"));
-    assert_eq!(
-        lowered.image(),
-        Some(ImageSite {
-            sgpr: 0,
-            paired: false,
-            offset: 0x20,
-        })
-    );
+    assert_eq!(lowered.images(), [sampled(false, 0x20)]);
     assert!(analytic(&lowered));
-    // A vertex entry binds no image.
-    assert_eq!(
-        lowered.vertex(&Launch::default()),
-        Err(DrawError::VertexImage)
-    );
-    let refused = refusals(&lowered);
-    for named in [SAMPLER_SOURCE, DESCRIPTOR_NOT_TRACED, FILTER_NOT_LOWERED] {
-        assert!(!refused.contains(&named), "{named:?}: {refused:?}");
-    }
+    assert!(!refusals(&lowered).contains(&DESCRIPTOR_NOT_TRACED));
 }
 
 #[test]
@@ -123,44 +138,36 @@ fn a_t_sharp_through_a_launch_pair_names_both_halves() {
     let mut program = title_shaped(&[]);
     program.retain(|&w| w != HIGH_ZERO);
     let lowered = pixel(&program);
-    assert_eq!(
-        lowered.image(),
-        Some(ImageSite {
-            sgpr: 0,
-            paired: true,
-            offset: 0x20,
-        })
-    );
+    assert_eq!(lowered.images(), [sampled(true, 0x20)]);
 }
 
 #[test]
 fn a_program_that_samples_nothing_declares_no_image() {
     let lowered = pixel(&[U[0], U[1], ENDPGM]);
-    assert_eq!(lowered.image(), None);
+    assert!(lowered.images().is_empty());
     assert!(!lowered.program.contains("image0"));
     assert!(!lowered.program.contains("IMAGE_SNAP_LIMIT"));
     assert!(!analytic(&lowered));
 }
 
 #[test]
-fn a_second_sample_from_the_same_site_is_refused_by_name() {
-    let lowered = pixel(&title_shaped(&SAMPLE));
-    let own = &lowered.program;
-    assert!(refusals(&lowered).contains(&SECOND_SITE));
-    // One sample lowered: one call of each sample helper.
-    assert_eq!(own.matches(".Load(").count(), 4, "{own}");
-    assert_eq!(own.matches("image_isotropic(").count(), 2, "{own}");
-}
-
-#[test]
-fn a_sampler_not_made_of_constants_is_refused_by_name() {
-    let mut program = title_shaped(&[]);
-    // s_mov_b32 s16, s20: a launch SGPR, not a constant.
-    let at = program.iter().position(|&w| w == SAMPLER[0]).unwrap();
-    program.splice(at..at + 2, [0xbe90_0314]);
-    let lowered = pixel(&program);
-    assert!(refusals(&lowered).contains(&SAMPLER_SOURCE));
-    assert_eq!(lowered.image(), None);
+fn a_footprint_is_of_the_registers_named() {
+    // v interpolated into v5, v3 never, and `image_sample v[11:12],
+    // [v2, v5], s[4:11], s[16:19] dmask:0x3`.
+    const V5: [u32; 2] = [0xc814_0100, 0xc815_0101];
+    const SAMPLE_V5: [u32; 3] = [0xf080_030a, 0x0081_0b02, 5];
+    let apart = |before: &[u32]| {
+        let mut p = title_shaped(before);
+        let v = p.iter().position(|&w| w == V[0]).unwrap();
+        p[v..v + 2].copy_from_slice(&V5);
+        let sample = p.iter().position(|&w| w == SAMPLE[0]).unwrap();
+        p.splice(sample..sample + 2, SAMPLE_V5);
+        pixel(&p)
+    };
+    // v_mov_b32 v3, v4, then v_mov_b32 v5, v4, before the sample.
+    assert!(analytic(&apart(&[])) && analytic(&apart(&[0x7e06_0304])));
+    let rewritten = apart(&[0x7e0a_0304]);
+    assert!(!analytic(&rewritten) && refusals(&rewritten).contains(&LOD_FROM_QUAD));
 }
 
 #[test]
@@ -171,13 +178,13 @@ fn a_t_sharp_not_loaded_through_a_launch_address_is_refused_by_name() {
     program[at] = 0xbe81_0302;
     let lowered = pixel(&program);
     assert!(refusals(&lowered).contains(&DESCRIPTOR_NOT_TRACED));
-    assert_eq!(lowered.image(), None);
+    assert!(lowered.images().is_empty());
     // s_load_dwordx8 s[4:11], s[0:1], s20 offset:0x20: an offset register
     // the site would not hold (the load itself is refused).
     let mut program = title_shaped(&[]);
     let at = program.iter().position(|&w| w == LOAD_T[0]).unwrap();
     program[at + 1] = 0x2800_0020;
-    assert_eq!(pixel(&program).image(), None);
+    assert!(pixel(&program).images().is_empty());
 }
 
 #[test]
@@ -240,7 +247,7 @@ fn each_link_of_the_interpolation_chain_is_needed_for_its_footprint() {
     ];
     for (why, program) in &broken {
         let lowered = pixel(program);
-        assert!(lowered.image().is_some(), "{why}");
+        assert_eq!(lowered.images().len(), 1, "{why}");
         assert!(!analytic(&lowered), "{why}");
         assert!(refusals(&lowered).contains(&LOD_FROM_QUAD), "{why}");
     }
@@ -256,9 +263,284 @@ fn each_link_of_the_interpolation_chain_is_needed_for_its_footprint() {
     assert!(!analytic(&flat));
 }
 
+/// `v_mov_b32 v2, v4`: u is then computed, not interpolated.
+const U_COMPUTED: u32 = 0x7e04_0304;
+
 #[test]
-fn a_mesh_program_that_samples_has_no_compute_entry() {
-    let lowered = crate::lower(&title_shaped(&[]), STEPS);
-    assert!(lowered.image().is_some());
-    assert_eq!(lowered.mesh_waves(), Err(DrawError::VertexImage));
+fn a_lane_needs_its_quad_for_a_sample_of_computed_coordinates_only() {
+    assert!(!pixel(&title_shaped(&[])).needs_quad());
+    let computed = title_shaped(&[U_COMPUTED]);
+    assert!(pixel(&computed).needs_quad());
+    // A sample at level zero looks at no footprint: `image_sample_lz` of the
+    // same operands.
+    let mut level_zero = computed.clone();
+    let sample = level_zero.iter().position(|&w| w == SAMPLE[0]).unwrap();
+    level_zero[sample] = 0xf09c_0308;
+    let level_zero = pixel(&level_zero);
+    assert_eq!(level_zero.images(), [read(false, 0x20)]);
+    assert!(!level_zero.needs_quad());
+    // One whose T# is not traced stops in the quad form too.
+    let mut untraced = computed;
+    untraced.retain(|&w| !LOAD_T.contains(&w));
+    let untraced = pixel(&untraced);
+    assert!(refusals(&untraced).contains(&DESCRIPTOR_NOT_TRACED));
+    assert!(!untraced.needs_quad());
+}
+
+#[test]
+fn a_held_quads_footprint_is_the_difference_of_its_lanes_coordinates() {
+    // Of interpolated coordinates too, as the interpreter takes it.
+    for program in [title_shaped(&[]), title_shaped(&[U_COMPUTED])] {
+        let quad = lower_quad(&program, STEPS, PIXEL_LAUNCH);
+        let hlsl = quad.hlsl();
+        let [u, v] = [2, 3].map(|reg| quad.layout.first(Slot::Vgpr(reg)).unwrap());
+        let of = |to: &str| format!("asfloat(uint2(ld({u}u + left{to}), ld({v}u + left{to})))");
+        for line in [
+            "uint left = lane - lane % QUAD_LANES;".to_string(),
+            format!("float2 at_left = {};", of("")),
+            format!("precise float2 along_x = {} - at_left;", of(" + 1u")),
+            format!("precise float2 along_y = {} - at_left;", of(" + 2u")),
+        ] {
+            assert_eq!(hlsl.matches(&line).count(), 1, "{line}");
+        }
+        assert!(!analytic(&quad));
+        // One reason stands for both: the filters', and a footprint that is
+        // not finite. None is for want of one.
+        assert!(!hlsl.contains("&& image_chooses("), "{hlsl}");
+    }
+    assert!(pixel(&title_shaped(&[U_COMPUTED]))
+        .hlsl()
+        .contains("&& image_chooses("));
+}
+
+/// Every entry binds the images of its program, each finding its own list
+/// in the launch block.
+#[test]
+fn each_entry_declares_its_images_and_finds_its_own_list() {
+    let own_list = "images_at = LAUNCH_IMAGES + 1u;";
+    let pixel = pixel(&title_shaped(&[]));
+    let vertex = pixel.vertex(&Launch::default()).unwrap();
+    let launch = crate::PixelLaunch {
+        barycentrics: Some(0),
+    };
+    let linkage = crate::Linkage {
+        parameters: vec![0],
+        handed_on: None,
+    };
+    let pixel = pixel.pixel(&linkage, &[], &launch).unwrap();
+    let mesh = crate::lower(&title_shaped(&[]), STEPS);
+    let mesh = mesh.mesh_waves().unwrap();
+    let compute = accessing(&LOAD).compute_waves(64).unwrap();
+    for (entry, hlsl, of_pixel) in [
+        ("vertex", vertex, false),
+        ("pixel", pixel, true),
+        ("mesh", mesh, false),
+        ("compute", compute, false),
+    ] {
+        let declared = "Texture2D<float4> image0 : register(t7);";
+        assert!(hlsl.contains(declared), "{entry}");
+        assert_eq!(hlsl.contains(own_list), of_pixel, "{entry}");
+    }
+}
+
+/// `image_load v[4:7], v[2:3], s[4:11] dmask:0xf unorm`, 2D as all here.
+const LOAD: [u32; 2] = [0xf000_1f08, 0x0001_0402];
+/// `image_store v[4:7], v[2:3], s[4:11] dmask:0xf unorm`.
+const STORE: [u32; 2] = [0xf020_1f08, 0x0001_0402];
+/// `image_sample_lz v[4:7], v[2:3], s[4:11], s[16:19] dmask:0xf`.
+const SAMPLE_LZ: [u32; 2] = [0xf09c_0f08, 0x0081_0402];
+/// `image_gather4_lz v[4:7], v[2:3], s[4:11], s[16:19] dmask:0x1`.
+const GATHER_LZ: [u32; 2] = [0xf11c_0108, 0x0081_0402];
+
+/// The title-shaped T# and S# loads, then `accesses`, as a compute program.
+fn accessing(accesses: &[u32]) -> Lowered {
+    let mut p = vec![HIGH_ZERO];
+    p.extend(LOAD_T);
+    p.extend(SAMPLER);
+    p.push(WAIT);
+    p.extend(accesses);
+    p.push(ENDPGM);
+    lower_compute(&p, STEPS)
+}
+
+#[test]
+fn each_access_declares_its_image_read_or_stored_to_and_is_counted() {
+    let as_read = "Texture2D<float4> image0 : register(t7);";
+    let as_stored = "RWTexture2D<float4> stored0 : register(u10);";
+    for (access, name, image, named) in [
+        (LOAD, "image_load", as_read, read(false, 0x20)),
+        (STORE, "image_store", as_stored, stored(0x20)),
+        (SAMPLE_LZ, "image_sample_lz", as_read, read(false, 0x20)),
+        (GATHER_LZ, "image_gather4_lz", as_read, read(false, 0x20)),
+    ] {
+        let lowered = accessing(&access);
+        assert_eq!(lowered.images(), [named], "{name}");
+        let own = lowered.hlsl();
+        let declared: Vec<&str> = own
+            .lines()
+            .filter(|l| l.contains(" : register(t7)") || l.contains(" : register(u10)"))
+            .collect();
+        assert_eq!(declared, [image], "{name}");
+        assert_eq!(lowered.approximations(), [name]);
+        assert!(!own.contains("Sample") && !own.contains("Gather"), "{own}");
+        // No footprint is looked at, whatever the S#.
+        assert!(!analytic(&lowered) && !refusals(&lowered).contains(&LOD_FROM_QUAD));
+    }
+    // In the same words, an image_sample does look at it.
+    assert!(refusals(&accessing(&SAMPLE)).contains(&LOD_FROM_QUAD));
+}
+
+#[test]
+fn an_access_with_a_sampler_asks_whether_its_t_sharp_has_several_levels() {
+    // The T# is in s[4:11]; of the S# in s[16:19], MIN_LOD and the two biases
+    // move a level-zero read's level, and a second bias or the mip filter no
+    // name has stops an `image_sample`.
+    let last = "uint last = image_field(4u, LAST_LEVEL) - image_field(4u, BASE_LEVEL);\n";
+    let moved = "((ld(17u) & 4095u) | (ld(18u) & 1048575u)) != 0u";
+    let unnamed =
+        "image_field(16u, LOD_BIAS_SEC) != 0u || image_field(16u, MIP_FILTER) > MIP_LINEAR";
+    for (access, not_run) in [(SAMPLE, unnamed), (SAMPLE_LZ, moved), (GATHER_LZ, moved)] {
+        let own = accessing(&access).program;
+        let stop =
+            format!("if (refused == 0u && last != 0u && ({not_run}))\n{{\nrefused = 1u;\n}}\n");
+        // After whether its image is given.
+        let given = own.find("image_given(0u, 4u, dims)").expect("asked");
+        assert!(own[given..].contains(&format!("{last}{stop}")), "{own}");
+    }
+    for access in [LOAD, STORE] {
+        assert!(!accessing(&access)
+            .program
+            .contains("uint last = image_field"));
+    }
+}
+
+/// What this proves: a sample whose footprint cannot be formed stops where it
+/// has levels or taps to choose from, and reads one tap of the base level
+/// where it has not; and a level-zero read does so whatever its coordinates.
+#[test]
+fn a_sample_with_no_footprint_stops_where_it_would_choose_by_it() {
+    let chooses = "if (refused == 0u && image_chooses(16u, last))\n{\nrefused = 2u;\n}\n";
+    let has = |lowered: Lowered| {
+        [
+            chooses,
+            "image_blended(image0, 0u, corners, w, blends)",
+            "image_filtered(image0, ",
+        ]
+        .map(|text| lowered.program.contains(text))
+    };
+    assert_eq!(has(accessing(&SAMPLE)), [true, true, false]);
+    let mut interpolated = title_shaped(&[]);
+    assert_eq!(has(pixel(&interpolated)), [false, false, true]);
+    let sample = interpolated.iter().position(|&w| w == SAMPLE[0]).unwrap();
+    interpolated[sample..sample + 2].copy_from_slice(&SAMPLE_LZ);
+    assert_eq!(has(pixel(&interpolated)), [false, true, false]);
+}
+
+/// `s_load_dwordx8 s[4:11], s[0:1], offset`.
+fn load_t(offset: u32) -> [u32; 2] {
+    [LOAD_T[0], 0xfa00_0000 | offset]
+}
+
+/// Accesses of the T#s at `offsets`, in turn.
+fn in_turn(accesses: &[(u32, [u32; 2])]) -> Vec<u32> {
+    let one = |&(offset, access)| [load_t(offset), access].concat();
+    accesses.iter().flat_map(one).collect()
+}
+
+/// What this proves: an image is `sampled` when any access of it is an
+/// `image_sample`, in either order.
+#[test]
+fn an_image_is_sampled_whatever_else_reads_it_too() {
+    let lowered = accessing(&in_turn(&[
+        (0x20, SAMPLE),
+        (0x40, SAMPLE),
+        (0x40, LOAD),
+        (0x60, SAMPLE_LZ),
+        (0x60, SAMPLE),
+        (0x80, SAMPLE_LZ),
+        (0x80, LOAD),
+    ]));
+    let images = [
+        sampled(false, 0x20),
+        sampled(false, 0x40),
+        sampled(false, 0x60),
+        read(false, 0x80),
+    ];
+    assert_eq!(lowered.images(), images);
+}
+
+#[test]
+fn each_image_is_bound_once_those_read_before_those_stored_to() {
+    let lowered = accessing(&in_turn(&[
+        (0x40, STORE),
+        (0x60, SAMPLE_LZ),
+        (0x80, STORE),
+        (0x20, LOAD),
+        (0x60, LOAD),
+        (0x40, STORE),
+    ]));
+    let images = [
+        read(false, 0x60),
+        read(false, 0x20),
+        stored(0x40),
+        stored(0x80),
+    ];
+    assert_eq!(lowered.images(), images);
+    let own = lowered.hlsl();
+    // Each access names its own image, by its place in the block's list too.
+    for (named, times) in [
+        ("image_blended(image0, ", 1),
+        ("image0.Load(", 1),
+        ("image1.Load(", 1),
+        ("stored0[", 2),
+        ("stored1[", 1),
+        ("image_given(0u, 4u, dims)", 2),
+        ("image_given(1u, 4u, dims)", 1),
+        ("image_given(2u, 4u, dims)", 2),
+        ("image_given(3u, 4u, dims)", 1),
+        ("image1 : register(t8)", 1),
+        ("stored1 : register(u11)", 1),
+    ] {
+        assert_eq!(own.matches(named).count(), times, "{named}\n{own}");
+    }
+}
+
+#[test]
+fn an_image_both_read_and_stored_to_is_refused_by_name() {
+    for both in [[(0x40, LOAD), (0x40, STORE)], [(0x40, STORE), (0x40, LOAD)]] {
+        let lowered = accessing(&in_turn(&both));
+        let refused = refusals(&lowered);
+        let times = refused.iter().filter(|r| **r == READ_AND_STORED).count();
+        assert_eq!(times, 2, "{refused:?}");
+        assert!(lowered.images().is_empty(), "the host binds and notes none");
+    }
+    let apart = accessing(&in_turn(&[(0x40, LOAD), (0x60, STORE)]));
+    assert!(!refusals(&apart).contains(&READ_AND_STORED));
+}
+
+#[test]
+fn an_image_past_the_most_bound_is_refused_by_name() {
+    for (access, most) in [(LOAD, IMAGES_READ), (STORE, IMAGES_STORED)] {
+        let of = |count: usize| {
+            let images: Vec<_> = (1..=count as u32).map(|n| (0x20 * n, access)).collect();
+            let lowered = lower_compute(
+                &[&[HIGH_ZERO][..], &in_turn(&images), &[ENDPGM]].concat(),
+                STEPS,
+            );
+            let refused = refusals(&lowered).contains(&TOO_MANY_IMAGES);
+            (lowered.images().len(), refused)
+        };
+        assert_eq!(of(most), (most, false));
+        assert_eq!(of(most + 1), (most, true));
+    }
+}
+
+#[test]
+fn a_store_in_a_wave_without_writable_memory_is_refused_by_name() {
+    let mut program = title_shaped(&[]);
+    let at = program.len() - 1 - EXPORT.len() - SAMPLE.len();
+    program[at..at + 2].copy_from_slice(&STORE);
+    let lowered = pixel(&program);
+    assert!(refusals(&lowered).contains(&READ_ONLY));
+    assert!(lowered.images().is_empty());
 }

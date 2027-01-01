@@ -1,6 +1,7 @@
-//! Image samples: `image_sample` of one level of a 2D image, point or
-//! bilinear filtered (the image sample plan's PR 2 and its second
-//! amendment).
+//! Image accesses: `image_sample`, `image_sample_lz`, `image_gather4_lz`,
+//! `image_load` and `image_store` of a 2D image (the image sample plan's
+//! PR 2 and its second amendment; docs/shader-draw-form.md §12.4 step 84),
+//! their address VGPRs in a run or each named (NSA).
 //!
 //! An image sample names an eight-dword image descriptor (T#) and a
 //! four-dword sampler (S#) in SGPRs. Their fields, by the register layout
@@ -11,25 +12,32 @@
 //! and height hold the size less one and its base address the address
 //! shifted right by 8, as Mesa's RADV writes them.
 //!
-//! The wave does not read texels from memory: it is given the one image
+//! The wave does not read texels from memory: it is given each image
 //! level the host binds ([`Image`]), its texels already as single floats,
-//! for exactly the T# words it was bound for. So no tiling or texel
+//! for exactly the T# words it was bound for, and an access finds its own
+//! by those. So no tiling or texel
 //! format is modelled; a format only has to be one the table knows
 //! ([`KNOWN_FORMATS`]).
 //!
-//! A sample is run only when the T# and S# leave its level of detail
-//! nothing to choose: one level (`BASE_LEVEL == LAST_LEVEL`), and a
-//! magnification and a minification filter of one kind, point or
-//! bilinear (`SQ_TEX_XY_FILTER_BILINEAR` and `_ANISO_BILINEAR` are both
-//! bilinear here). The mip filter is then not looked at: the levels it
-//! chooses are clamped to the ones available (D3D11.3 functional spec
-//! §7.18.10), so with one level any mip blend mixes the base level's
-//! result with itself. An S# with an anisotropy ratio other than 1x may
-//! still take several taps on that one level (Mesa's `ac_descriptors.c`
-//! leaves `ANISO_OVERRIDE` clear, which keeps anisotropy on single-level
-//! images), so such a sample runs only where each lane's footprint is
-//! isotropic (the D3D11.3 spec's anisotropic ratio, [`isotropic`]). The
-//! footprint comes from the quad's lanes where the wave holds them all
+//! An `image_sample` takes its level of detail and its anisotropic taps
+//! from the screen derivatives of its lane's coordinates, its footprint, by
+//! the D3D11.3 functional spec's rules (§7.18.10 and §7.18.11;
+//! [`Reads::chosen`]). Through a T# of one level (`BASE_LEVEL ==
+//! LAST_LEVEL`) and an S# of anisotropy ratio 1x ([`Sampler::aniso_ratio`]),
+//! or one that takes its anisotropy off for one level (`ANISO_OVERRIDE`, by
+//! the RDNA 2 ISA guide's S# table), neither has anything to choose, so no
+//! footprint is looked at: with one level any mip blend mixes its result
+//! with itself. The magnification and the minification filter must be of one
+//! kind, point or bilinear (`SQ_TEX_XY_FILTER_BILINEAR` and
+//! `_ANISO_BILINEAR` are both bilinear taps), and with a ratio above 1x both
+//! or neither anisotropic. D3D leaves a host room in all of this and the
+//! console's own rules are not established: how it rounds a level, how many
+//! taps it takes and where, and what the S#'s `PERF_MIP` and
+//! `MIP_POINT_PRECLAMP` change, which are not looked at. So a draw given an
+//! image an `image_sample` reads is counted
+//! (`Hatch::SampleFootprintAssumed`).
+//!
+//! The footprint comes from the quad's lanes where the wave holds them all
 //! (coarse differences, helper lanes included); else, where the wave was
 //! given its barycentrics' screen derivatives
 //! ([`Wave64::give_barycentric_derivatives`]) and each coordinate is the
@@ -50,7 +58,43 @@
 //! established, so a shader holding a sample is counted as approximate by
 //! the lowering.
 //!
-//! Image gathers: `image_gather4_l` and `image_gather4_l_o` of a 2D image,
+//! `image_load`, `image_sample_lz` and `image_gather4_lz` read the T#'s
+//! base level, however many follow it: the RDNA 2 ISA guide has a load
+//! read the largest level of the view, which its T# table names the base
+//! level, and `_LZ` force level 0, which its S# table counts from the base
+//! level. Of several levels an S# may still have level 0 be another: it is
+//! raised to `MIN_LOD`, and D3D biases a given level too (the spec's
+//! §7.18.11), so an S# with one of [`LEVEL_MOVED`] set is then refused.
+//! Nothing else of it moves the level: `MAX_LOD` has no sign, so it never
+//! lowers one of 0, and at 0 exactly each mip filter takes the base level
+//! alone (none always does, point rounds to it, linear gives the next level
+//! no weight: §7.18.10). The T#'s own `MIN_LOD` is 0 in every T# the host
+//! gives an image for.
+//!
+//! `image_sample_lz` samples at level of detail 0. An anisotropic S# then
+//! takes one tap, as one at a given level does (the D3D11.3 spec's
+//! §7.18.11), so no footprint is looked at.
+//!
+//! `image_gather4_lz` gives one channel, the one its dmask names after the
+//! T#'s selects, of the four texels [`bilinear_taps`] names, unblended: to
+//! its data VGPRs the lower left, lower right, upper right, then upper left
+//! one (the spec's §22.4.2; v grows downwards). The S#'s filter is not
+//! looked at.
+//!
+//! `image_load` and `image_store` take their coordinates as unsigned texel
+//! numbers, and no S#. Past the image's edge a load reads 0 in every
+//! channel, before the T#'s selects, and a store writes nothing (the spec's
+//! §22.4.6 and §22.4.9). The RDNA 2 ISA guide gives neither; that the
+//! console does what D3D asks is assumed, not checked on hardware. A store
+//! writes a whole texel: the channels its dmask names from its data VGPRs
+//! in turn and 0 to the others (the guide's table 41), each made what the
+//! format holds of it ([`Kept::stored`]). Like a buffer store it runs only in
+//! a wave given writable memory ([`store::READ_ONLY`]), its lanes write in
+//! ascending order, and an instruction whose lanes meet at a texel is
+//! counted in [`Wave64::lane_order_chosen`]. Only the image the wave was
+//! given for the T# changes, not the memory it may lie in.
+//!
+//! Assumed gathers: `image_gather4_l` and `image_gather4_l_o` of a 2D image,
 //! channel x only (dmask 0x1), run in a wave given an assumed result
 //! ([`Wave64::gather_assumed`]): each of the four texels gathered is that
 //! value, and no image is read ([`ImageGather`]). A cull program gathers
@@ -58,37 +102,49 @@
 //! wave is given [`FAR_DEPTH`], as if the pyramid hid nothing.
 
 use crate::access::first_sgpr;
+use crate::fetch::UNORM8_MAX;
 use crate::input::{Param, Tag};
-use crate::{float, launch, Refusal, Wave64, LANES, QUAD_LANES};
+use crate::{float, launch, store, Refusal, Wave64, LANES, QUAD_LANES};
 use anaconda_rdna::layout::Bits;
 use anaconda_rdna::{Instruction, Modifiers, Operand, Value};
+use std::collections::BTreeSet;
 
-/// What the interpreter gives an image instruction other than a plain
-/// `image_sample` of a 2D image: another opcode, NSA addresses, an empty
-/// dmask, 16-bit addresses or data, a status dword, unnormalized
-/// coordinates, a 128-bit resource, a cache modifier, or operands of
-/// another shape.
+/// What the interpreter gives an image instruction it does not run:
+/// another opcode than [`ImageOp`]'s and the two assumed gathers', another
+/// dimension than 2D, an empty dmask, a gather's dmask of several channels,
+/// 16-bit addresses or data, a status dword, unnormalized coordinates with
+/// a sampler or normalized ones without, a 128-bit resource, a cache
+/// modifier, or operands of another shape.
 pub const FORM: Refusal = Refusal::Unestablished(
-    "an image instruction other than image_sample of a 2D image with 32-bit addresses and data",
+    "an image instruction other than a sample, level-zero sample or gather, load or store of a 2D image with 32-bit addresses and data",
 );
 /// What it gives a sample through a T# that is not a 2D image of a known
-/// format, or whose channel selects name a reserved select.
+/// format, whose channel selects name a reserved select, or whose last
+/// level comes before its base level.
 pub const TEXTURE_FORM: Refusal = Refusal::Unestablished(
-    "an image descriptor other than a 2D image of a known format with named channel selects",
+    "an image descriptor other than a 2D image of a known format with named channel selects and its levels in order",
 );
 /// What it gives a sample through an S# other than point or bilinear
 /// filtering with wrap or clamp-to-last-texel addressing: unnormalized
 /// coordinates, a depth compare, a min or max reduction, truncated
 /// coordinates, degamma, an anisotropy threshold or bias, another clamp
-/// or another filter.
+/// or another filter; and a level-zero read of several levels through one
+/// that moves the level ([`LEVEL_MOVED`]), or an `image_sample` of several
+/// through one with a second bias or an unnamed mip filter.
 pub const SAMPLER_FORM: Refusal = Refusal::Unestablished(
-    "a sampler other than point or bilinear filtering with wrap or clamp-to-last-texel addressing",
+    "a sampler other than point or bilinear filtering with wrap or clamp-to-last-texel addressing, or one whose choice among several levels is not run",
 );
-/// What it gives a sample with a lane active when the wave holds no
+/// What it gives an `image_store` through a T# of more than one level.
+// shortcut: one level, as every image the host binds to store to has; store
+// to the base level of several (`image_store`'s entry in the ISA guide) when
+// a program is seen to.
+pub const LEVELS: Refusal =
+    Refusal::Unestablished("an image store to an image of more than one level");
+/// What it gives an access with a lane active when the wave holds no
 /// image for the T# words named, or one whose size is not that of the
 /// T#'s level.
 pub const NOT_GIVEN: Refusal =
-    Refusal::Unestablished("an image sample of an image the wave was not given");
+    Refusal::Unestablished("an image access to an image the wave was not given");
 /// What it gives an image gather with a lane active in a wave given no
 /// assumed result ([`Wave64::gather_assumed`]): a draw's or a mesh
 /// pass's wave.
@@ -107,8 +163,38 @@ pub const FAR_DEPTH: u32 = 0;
 /// The texels a gather writes, one VGPR each: the 2 by 2 footprint.
 pub const GATHER_TEXELS: u8 = 4;
 
-/// The opcode run.
-const IMAGE_SAMPLE: &str = "image_sample";
+/// What an image access does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageOp {
+    /// `image_sample`: filters at the level of detail its lanes' footprint
+    /// asks for.
+    Sample,
+    /// `image_sample_lz`: filters at level 0.
+    SampleZero,
+    /// `image_gather4_lz`: one channel of the four texels round the
+    /// coordinates.
+    GatherZero,
+    /// `image_load`: the texel the integer coordinates name.
+    Load,
+    /// `image_store`: writes that texel.
+    Store,
+}
+
+impl ImageOp {
+    /// Whether it reads through an S#, at normalized coordinates.
+    pub fn samples(self) -> bool {
+        !matches!(self, ImageOp::Load | ImageOp::Store)
+    }
+}
+
+/// The accesses run.
+const OPS: [(&str, ImageOp); 5] = [
+    ("image_sample", ImageOp::Sample),
+    ("image_sample_lz", ImageOp::SampleZero),
+    ("image_gather4_lz", ImageOp::GatherZero),
+    ("image_load", ImageOp::Load),
+    ("image_store", ImageOp::Store),
+];
 /// The gathers run, each with its address VGPRs: u, v and the level;
 /// the packed offset, then those.
 const GATHERS: [(&str, u8); 2] = [("image_gather4_l", 3), ("image_gather4_l_o", 4)];
@@ -121,8 +207,8 @@ const DIM_2D: u8 = 1;
 const TEXTURE_SGPRS: u8 = 8;
 /// SGPRs an S# takes.
 const SAMPLER_SGPRS: u8 = 4;
-/// Address VGPRs of a 2D sample: u, then v.
-const ADDRESSES_2D: u8 = 2;
+/// Address VGPRs of a 2D access: u, then v.
+const ADDRESSES_2D: usize = 2;
 /// Channels of a texel and of a result.
 pub const CHANNELS: usize = 4;
 
@@ -141,7 +227,8 @@ const BASE_ADDRESS: Field = (0, Bits::at(0, 32));
 const BASE_ADDRESS_HI: Field = (1, Bits::at(0, 8));
 /// The bits `BASE_ADDRESS` drops from the address.
 const BASE_ADDRESS_SHIFT: u32 = 8;
-const FORMAT: Field = (1, Bits::at(20, 9));
+/// `FORMAT`; the lowering of a store reads it too.
+pub const FORMAT: Field = (1, Bits::at(20, 9));
 /// The low bits of the width less one.
 const WIDTH_LO: Field = (1, Bits::at(30, 2));
 /// The high bits of the width less one, above [`WIDTH_LO`].
@@ -155,16 +242,20 @@ const DST_SEL: [Field; CHANNELS] = [
     (3, Bits::at(6, 3)),
     (3, Bits::at(9, 3)),
 ];
-const BASE_LEVEL: Field = (3, Bits::at(12, 4));
-const LAST_LEVEL: Field = (3, Bits::at(16, 4));
+/// `BASE_LEVEL`; the lowering reads it and [`LAST_LEVEL`] too.
+pub const BASE_LEVEL: Field = (3, Bits::at(12, 4));
+/// `LAST_LEVEL`, in the dword [`BASE_LEVEL`] is in.
+pub const LAST_LEVEL: Field = (BASE_LEVEL.0, Bits::at(16, 4));
 const SW_MODE: Field = (3, Bits::at(20, 5));
 const TYPE: Field = (3, Bits::at(28, 4));
 
-// The S# fields (`SQ_IMG_SAMP_WORD*`, gfx10.3).
+// The S# fields (`SQ_IMG_SAMP_WORD*`, gfx10.3). The lowering tests the
+// public ones too.
 /// `CLAMP_X` and `CLAMP_Y`.
-const CLAMP: [Field; 2] = [(0, Bits::at(0, 3)), (0, Bits::at(3, 3))];
-const MAX_ANISO_RATIO: Field = (0, Bits::at(9, 3));
-/// `DEPTH_COMPARE_FUNC`; the lowering tests it too.
+pub const CLAMP: [Field; 2] = [(0, Bits::at(0, 3)), (0, Bits::at(3, 3))];
+/// `MAX_ANISO_RATIO`.
+pub const MAX_ANISO_RATIO: Field = (0, Bits::at(9, 3));
+/// `DEPTH_COMPARE_FUNC`.
 pub const DEPTH_COMPARE_FUNC: Field = (0, Bits::at(12, 3));
 const FORCE_UNNORMALIZED: Field = (0, Bits::bit(15));
 const ANISO_THRESHOLD: Field = (0, Bits::at(16, 3));
@@ -173,10 +264,40 @@ const FORCE_DEGAMMA: Field = (0, Bits::bit(20));
 const ANISO_BIAS: Field = (0, Bits::at(21, 6));
 const TRUNC_COORD: Field = (0, Bits::bit(27));
 const FILTER_MODE: Field = (0, Bits::at(29, 2));
-const XY_MAG_FILTER: Field = (2, Bits::at(20, 2));
-const XY_MIN_FILTER: Field = (2, Bits::at(22, 2));
-const MIP_FILTER: Field = (2, Bits::at(26, 2));
+/// `MIN_LOD`, in 256ths of a level.
+pub const MIN_LOD: Field = (1, Bits::at(0, 12));
+/// `MAX_LOD`, as [`MIN_LOD`].
+pub const MAX_LOD: Field = (1, Bits::at(12, 12));
+/// `LOD_BIAS`, in signed 256ths of a level.
+pub const LOD_BIAS: Field = (2, Bits::at(0, 14));
+/// `LOD_BIAS_SEC`.
+pub const LOD_BIAS_SEC: Field = (2, Bits::at(14, 6));
+/// `XY_MAG_FILTER`.
+pub const XY_MAG_FILTER: Field = (2, Bits::at(20, 2));
+/// `XY_MIN_FILTER`.
+pub const XY_MIN_FILTER: Field = (2, Bits::at(22, 2));
+/// `MIP_FILTER`.
+pub const MIP_FILTER: Field = (2, Bits::at(26, 2));
+/// `ANISO_OVERRIDE`: no anisotropy through a T# of one level.
+pub const ANISO_OVERRIDE: Field = (2, Bits::bit(29));
 const BORDER_COLOR_TYPE: Field = (3, Bits::at(30, 2));
+/// The bits of an S#'s first dword no sample is run with any of set
+/// ([`Sampler::check`]).
+pub const SAMPLER_NOT_RUN: u32 = FORCE_UNNORMALIZED.1.mask()
+    | DEPTH_COMPARE_FUNC.1.mask()
+    | FILTER_MODE.1.mask()
+    | TRUNC_COORD.1.mask()
+    | MC_COORD_TRUNC.1.mask()
+    | FORCE_DEGAMMA.1.mask()
+    | ANISO_THRESHOLD.1.mask()
+    | ANISO_BIAS.1.mask();
+/// The dwords of an S#, each with its bits, that may have level of detail 0
+/// be another level than the base level: `MIN_LOD`, `LOD_BIAS` and
+/// `LOD_BIAS_SEC`.
+pub const LEVEL_MOVED: [(usize, u32); 2] = [
+    (MIN_LOD.0, MIN_LOD.1.mask()),
+    (LOD_BIAS.0, LOD_BIAS.1.mask() | LOD_BIAS_SEC.1.mask()),
+];
 
 /// `SQ_RSRC_IMG_2D`.
 pub const IMG_2D: u32 = 9;
@@ -193,10 +314,38 @@ const SEL_W: u32 = 7;
 const ONE: u32 = 0x3f80_0000;
 /// `GFX10_FORMAT_8_8_8_8_UNORM`.
 pub const FORMAT_8_8_8_8_UNORM: u32 = 56;
-/// The image formats a sample is run through.
-// shortcut: only the common render target format, until the evidence run
-// (plan PR 0) records the formats sampled; add each with its Mesa value.
-pub const KNOWN_FORMATS: [u32; 1] = [FORMAT_8_8_8_8_UNORM];
+/// The image formats a sample is run through: the float and normalized
+/// ones of the views served (`anaconda-memory`'s `list::shader_view`,
+/// docs/shader-draw-form.md §12.4 step 83), by Mesa's `GFX10_FORMAT_*`
+/// values. No store runs to the sRGB and block ones
+/// ([`STORED_FORMATS`]).
+// shortcut: no integer format, as the host binds a texture of floats and
+// an integer one cannot be read through it; add them with a way to read one.
+pub const KNOWN_FORMATS: [u32; 23] = [
+    1,  // 8_UNORM
+    7,  // 16_UNORM
+    13, // 16_FLOAT
+    14, // 8_8_UNORM
+    22, // 32_FLOAT
+    23, // 16_16_UNORM
+    29, // 16_16_FLOAT
+    36, // 10_11_11_FLOAT
+    FORMAT_8_8_8_8_UNORM,
+    64,  // 32_32_FLOAT
+    71,  // 16_16_16_16_FLOAT
+    77,  // 32_32_32_32_FLOAT
+    130, // 8_8_8_8_SRGB
+    169, // BC1_UNORM
+    170, // BC1_SRGB
+    173, // BC3_UNORM
+    174, // BC3_SRGB
+    175, // BC4_UNORM
+    176, // BC4_SNORM
+    177, // BC5_UNORM
+    178, // BC5_SNORM
+    181, // BC7_UNORM
+    182, // BC7_SRGB
+];
 /// `SQ_TEX_WRAP`.
 pub const TEX_WRAP: u32 = 0;
 /// `SQ_TEX_CLAMP_LAST_TEXEL`.
@@ -208,28 +357,108 @@ pub const XY_FILTER_BILINEAR: u32 = 1;
 /// `SQ_TEX_XY_FILTER_ANISO_BILINEAR`: bilinear taps, as many as the
 /// footprint's anisotropy asks for, up to `MAX_ANISO_RATIO`.
 pub const XY_FILTER_ANISO_BILINEAR: u32 = 3;
+/// `SQ_TEX_MIP_FILTER_POINT`: the nearest level. 0 takes the base level
+/// alone.
+pub const MIP_FILTER_POINT: u32 = 1;
+/// `SQ_TEX_MIP_FILTER_LINEAR`: the two nearest levels, blended.
+pub const MIP_FILTER_LINEAR: u32 = 2;
+/// The largest `MAX_ANISO_RATIO`, 16x.
+pub const MOST_ANISO_RATIO: u32 = 4;
 /// `SQ_TEX_DEPTH_COMPARE_NEVER`: no compare.
 pub const DEPTH_COMPARE_NEVER: u32 = 0;
 /// `SQ_IMG_FILTER_MODE_BLEND`: no min or max reduction.
 const FILTER_MODE_BLEND: u32 = 0;
 
-/// The image one sample reads: the level the host binds for the T#
-/// `t`, `width` by `height` texels in rows from the top, each texel's
-/// channels as single-float bits.
+/// The image an access reads: the levels the host binds for the T# `t`, the
+/// base level `width` by `height` texels, each in rows from the top, each
+/// texel's channels as single-float bits.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Image {
     /// The T# words it is bound for.
     pub t: [u32; 8],
-    /// Texels in a row.
+    /// Texels in a row of the base level.
     pub width: u32,
-    /// Rows.
+    /// Its rows.
     pub height: u32,
-    /// The texels, row by row: x, y, z and w channels. Shared, so a
-    /// wave cloned per lane does not copy them.
+    /// The texels, row by row: x, y, z and w channels. The base level's,
+    /// then those of each level after it that the T# names, which only an
+    /// `image_sample` needs. Shared, so a wave cloned per lane does not copy
+    /// them.
     pub texels: std::sync::Arc<[[u32; CHANNELS]]>,
 }
 
-/// A T# read: the fields a sample looks at.
+/// A side of `size` texels `level` levels on: halved each level, and at
+/// least 1.
+fn side(size: u32, level: u32) -> u32 {
+    (size >> level).max(1)
+}
+
+/// One level of an [`Image`].
+struct Level<'a> {
+    width: u32,
+    height: u32,
+    texels: &'a [[u32; CHANNELS]],
+}
+
+impl Level<'_> {
+    /// The texel at (`x`, `y`), inside the level.
+    fn texel(&self, x: u32, y: u32) -> [u32; CHANNELS] {
+        self.texels[(y * self.width + x) as usize]
+    }
+}
+
+impl Image {
+    /// The texels of its first `levels` levels.
+    fn texels_of(&self, levels: u32) -> u64 {
+        let area = |l| u64::from(side(self.width, l)) * u64::from(side(self.height, l));
+        (0..levels).map(area).sum()
+    }
+
+    /// Its level `level`, counted from the base level, which it holds.
+    fn level(&self, level: u32) -> Level<'_> {
+        Level {
+            width: side(self.width, level),
+            height: side(self.height, level),
+            texels: &self.texels[self.texels_of(level) as usize..],
+        }
+    }
+
+    /// The texel at (`x`, `y`), inside the base level.
+    fn texel(&self, x: u32, y: u32) -> [u32; CHANNELS] {
+        self.level(0).texel(x, y)
+    }
+
+    /// The texel a load at (`x`, `y`) reads: 0 in every channel past an
+    /// edge.
+    fn loaded(&self, x: u32, y: u32) -> [u32; CHANNELS] {
+        if x < self.width && y < self.height {
+            self.texel(x, y)
+        } else {
+            [0; CHANNELS]
+        }
+    }
+
+    /// The four texels a gather at coordinates `u` and `v` (single-float
+    /// bits) gives by addressing `clamp`, in its result's order: lower left,
+    /// lower right, upper right, upper left.
+    fn gathered(
+        &self,
+        u: u32,
+        v: u32,
+        clamp: [u32; 2],
+    ) -> Result<[[u32; CHANNELS]; GATHER_TEXELS as usize], Refusal> {
+        let ([left, right], _) = bilinear_taps(u, self.width, clamp[0])?;
+        let ([upper, lower], _) = bilinear_taps(v, self.height, clamp[1])?;
+        Ok([
+            self.texel(left, lower),
+            self.texel(right, lower),
+            self.texel(right, upper),
+            self.texel(left, upper),
+        ])
+    }
+}
+
+/// A T# read: the fields an access looks at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Texture {
     /// The address of the image's first byte.
@@ -274,22 +503,42 @@ impl Texture {
     /// The width and height of the base level: each halved per level,
     /// and at least 1.
     pub fn level_size(&self) -> (u32, u32) {
-        let at_level = |size: u32| (size >> self.base_level).max(1);
+        let at_level = |size| side(size, self.base_level);
         (at_level(self.width), at_level(self.height))
     }
 
-    /// Why a sample through this T# is not run: [`TEXTURE_FORM`], or
-    /// [`launch::LOD_FROM_QUAD`] for more than one level.
+    /// Why an `image_sample` through this T# is not run: [`TEXTURE_FORM`].
     pub fn check(&self) -> Result<(), Refusal> {
+        self.check_op(ImageOp::Sample)
+    }
+
+    /// Whether it names more than one level.
+    pub fn several_levels(&self) -> bool {
+        self.last_level != self.base_level
+    }
+
+    /// Why `op` through this T# is not run: [`TEXTURE_FORM`]; for a store
+    /// also [`LEVELS`] for more than one level, [`TEXTURE_FORM`] for a
+    /// format of none of [`STORED_FORMATS`], and [`store::STORE_SELECT`]
+    /// unless the select of each channel the format holds is that channel.
+    pub fn check_op(&self, op: ImageOp) -> Result<(), Refusal> {
         let named = |sel: &u32| matches!(*sel, SEL_0 | SEL_1 | SEL_X..=SEL_W);
         if self.kind != IMG_2D
             || !KNOWN_FORMATS.contains(&self.format)
             || !self.dst_sel.iter().all(named)
+            || self.last_level < self.base_level
         {
             return Err(TEXTURE_FORM);
         }
-        if self.last_level != self.base_level {
-            return Err(launch::LOD_FROM_QUAD);
+        if op == ImageOp::Store {
+            if self.several_levels() {
+                return Err(LEVELS);
+            }
+            let held = stored_channels(self.format)?.len();
+            let in_turn = (SEL_X..).zip(self.dst_sel).take(held);
+            if !in_turn.into_iter().all(|(c, sel)| c == sel) {
+                return Err(store::STORE_SELECT);
+            }
         }
         Ok(())
     }
@@ -317,6 +566,8 @@ pub struct Sampler {
     pub mip_filter: u32,
     /// `MAX_ANISO_RATIO`: 0 for none (1x), else 2 to the value.
     pub max_aniso_ratio: u32,
+    /// `ANISO_OVERRIDE`.
+    pub aniso_override: bool,
     /// `ANISO_THRESHOLD`.
     pub aniso_threshold: u32,
     /// `ANISO_BIAS`.
@@ -335,6 +586,22 @@ pub struct Sampler {
     pub filter_mode: u32,
     /// `BORDER_COLOR_TYPE`.
     pub border_color_type: u32,
+    /// `MIN_LOD`, in 256ths of a level.
+    pub min_lod: i32,
+    /// `MAX_LOD`, as [`Sampler::min_lod`].
+    pub max_lod: i32,
+    /// `LOD_BIAS`, as [`Sampler::min_lod`].
+    pub lod_bias: i32,
+    /// `LOD_BIAS_SEC`.
+    pub lod_bias_sec: u32,
+    /// Whether any of [`LEVEL_MOVED`] is set.
+    pub level_moved: bool,
+}
+
+/// The value of a signed field of `bits`, read as `value`.
+fn signed(value: u32, bits: Bits) -> i32 {
+    let above = u32::BITS - bits.width;
+    (value << above) as i32 >> above
 }
 
 impl Sampler {
@@ -347,6 +614,7 @@ impl Sampler {
             min_filter: get(&words, XY_MIN_FILTER),
             mip_filter: get(&words, MIP_FILTER),
             max_aniso_ratio: get(&words, MAX_ANISO_RATIO),
+            aniso_override: set(ANISO_OVERRIDE),
             aniso_threshold: get(&words, ANISO_THRESHOLD),
             aniso_bias: get(&words, ANISO_BIAS),
             depth_compare: get(&words, DEPTH_COMPARE_FUNC),
@@ -356,15 +624,21 @@ impl Sampler {
             force_degamma: set(FORCE_DEGAMMA),
             filter_mode: get(&words, FILTER_MODE),
             border_color_type: get(&words, BORDER_COLOR_TYPE),
+            min_lod: get(&words, MIN_LOD) as i32,
+            max_lod: get(&words, MAX_LOD) as i32,
+            lod_bias: signed(get(&words, LOD_BIAS), LOD_BIAS.1),
+            lod_bias_sec: get(&words, LOD_BIAS_SEC),
+            level_moved: LEVEL_MOVED.iter().any(|&(at, bits)| words[at] & bits != 0),
         }
     }
 
-    /// The filter a sample through this S# runs, given one level, or why
-    /// it is not run: [`SAMPLER_FORM`], or [`launch::LOD_FROM_QUAD`] for
-    /// a magnification filter of another kind than the minification one.
-    /// An anisotropy ratio other than 1x is checked by the sample, from
-    /// the quads ([`Sampler::anisotropic`]).
-    pub fn check(&self) -> Result<Filter, Refusal> {
+    /// The filter `op` through this S# runs on a level, or why it is not
+    /// run: [`SAMPLER_FORM`], or for an `image_sample`
+    /// [`launch::LOD_FROM_QUAD`] for a magnification filter that takes other
+    /// texels than the minification one. A gather takes a bilinear sample's texels
+    /// whatever the filters. How many taps and which levels an
+    /// `image_sample` takes is asked of its footprint ([`Reads::chosen`]).
+    pub fn check(&self, op: ImageOp) -> Result<Filter, Refusal> {
         let clamp_run = |clamp: &u32| matches!(*clamp, TEX_WRAP | TEX_CLAMP_LAST_TEXEL);
         // The threshold and bias change how many taps an anisotropic
         // footprint takes, by rules not established: refused, not guessed.
@@ -382,24 +656,192 @@ impl Sampler {
         if not_run.contains(&true) {
             return Err(SAMPLER_FORM);
         }
+        if op == ImageOp::GatherZero {
+            return Ok(Filter::Bilinear);
+        }
         let mag = Filter::of(self.mag_filter).ok_or(SAMPLER_FORM)?;
         let min = Filter::of(self.min_filter).ok_or(SAMPLER_FORM)?;
-        if mag != min {
-            return Err(launch::LOD_FROM_QUAD);
+        let taps_differ = self.max_aniso_ratio != 0 && self.mag_filter != self.min_filter;
+        match op {
+            ImageOp::Sample if mag != min || taps_differ => Err(launch::LOD_FROM_QUAD),
+            _ if mag == min => Ok(mag),
+            // Which of the two level 0 itself takes is not established.
+            _ => Err(SAMPLER_FORM),
         }
-        Ok(mag)
     }
 
-    /// Whether the S# lets an anisotropic footprint take more than one
-    /// tap: any ratio other than 1x. Whether the hardware looks at the
-    /// ratio for the plain point and bilinear filters too is not
-    /// established, so they are held to it as well.
-    pub fn anisotropic(&self) -> bool {
-        self.max_aniso_ratio != 0
+    /// The base-2 logarithm of the most taps an `image_sample` takes: of
+    /// `MAX_ANISO_RATIO`, 16x at most, through the filters that ask for it,
+    /// and 0 through the plain ones, whose ratio neither D3D (§7.18.11) nor
+    /// the RDNA 2 ISA guide's table of filters has looked at.
+    pub fn aniso_ratio(&self) -> u32 {
+        match self.min_filter {
+            XY_FILTER_ANISO_BILINEAR => self.max_aniso_ratio.min(MOST_ANISO_RATIO),
+            _ => 0,
+        }
+    }
+
+    /// Whether `op` runs through this S# and a T# of several levels: a
+    /// level-zero read when nothing moves level 0 ([`LEVEL_MOVED`]), an
+    /// `image_sample` with a mip filter named here and no second bias, which
+    /// the RDNA 2 ISA guide has a field of the T# scale.
+    fn levels_run(&self, op: ImageOp) -> bool {
+        match op {
+            ImageOp::Sample => self.lod_bias_sec == 0 && self.mip_filter <= MIP_FILTER_LINEAR,
+            _ => !self.level_moved,
+        }
     }
 }
 
-/// The filter of a sample that takes one level.
+/// The steps of `log2` in a whole one, as a power of two.
+pub const LOG_BITS: u32 = 10;
+/// What [`log2`] gives for 0: below that of any number, and far enough from
+/// the ends of an `i32` for [`Reads::chosen`]'s sums.
+const LOG_OF_ZERO: i32 = -(1 << 20);
+/// The steps of a level of detail: the 8 bits of fraction the D3D11.3
+/// functional spec asks for (§7.18.16.1), as the S#'s own fields have.
+pub const LOD_BITS: u32 = 8;
+/// The most taps an anisotropic sample takes.
+const MOST_TAPS: usize = 1 << MOST_ANISO_RATIO;
+/// 1 over each number of taps and the next; the lowering writes them out, as
+/// D3D lets a host's own division be off.
+pub const RECIPROCALS: [f32; MOST_TAPS + 2] = {
+    let mut of = [0.0; MOST_TAPS + 2];
+    let mut n = 1;
+    while n < of.len() {
+        of[n] = 1.0 / n as f32;
+        n += 1;
+    }
+    of
+};
+
+/// The base-2 logarithm of `value`, finite and not negative, in steps of
+/// `2^-`[`LOG_BITS`], rounded down, or one step off for the few values
+/// whose logarithm is next to a whole step; [`LOG_OF_ZERO`] for 0 or a
+/// denormal. Its whole part is the float's exponent, and squaring what is
+/// left gives its fraction a bit at a time: D3D gives a host's `log2` room
+/// to be off, and its single-float multiplication none.
+fn log2(value: f32) -> i32 {
+    if ftz(value) == 0.0 {
+        return LOG_OF_ZERO;
+    }
+    let bits = value.to_bits();
+    let one = 1.0f32.to_bits();
+    let fraction = u32::MAX >> (u32::BITS - (f32::MANTISSA_DIGITS - 1));
+    let mut log = (bits >> fraction.count_ones()) as i32 - (f32::MAX_EXP - 1);
+    let mut rest = f32::from_bits(bits & fraction | one);
+    for _ in 0..LOG_BITS {
+        rest *= rest;
+        let over = rest >= 2.0;
+        log = log * 2 + i32::from(over);
+        if over {
+            rest *= 0.5;
+        }
+    }
+    log
+}
+
+/// A footprint: the derivatives of the coordinates u and v along the
+/// screen's x, then along its y, in the coordinates' own units.
+pub type Footprint = [[f32; 2]; 2];
+
+/// What a sample reads for its footprint.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reads {
+    /// Its two levels, counted from the base level; one twice when it takes
+    /// one.
+    pub levels: [u32; 2],
+    /// The weight of the second.
+    pub weight: f32,
+    /// How many taps it takes along `line`.
+    pub taps: u32,
+    /// The longer derivative of the footprint, whose middle is the sample's
+    /// coordinates.
+    pub line: [f32; 2],
+}
+
+impl Reads {
+    /// One tap of the base level: what a sample of one level reads when its
+    /// S# allows no more, whatever its footprint.
+    const ONE: Reads = Reads {
+        levels: [0; 2],
+        weight: 0.0,
+        taps: 1,
+        line: [0.0; 2],
+    };
+
+    /// What an `image_sample` through `sampler` reads, for `footprint`, of
+    /// an image whose base level is `size` texels and whose last level comes
+    /// `last` after it; `None` for a footprint with a NaN or too long to
+    /// square.
+    ///
+    /// The level of detail and the anisotropic ratio are the D3D11.3
+    /// functional spec's (§7.18.11), worked so that every host gives the
+    /// same: no division, root or logarithm of its own. With `major` the
+    /// larger squared length of the two derivatives in texels and `det`
+    /// their determinant, its ratio is `major / det`, at most the S#'s, and
+    /// the level the logarithm of the minor length,
+    /// `det / sqrt(major)`, or `sqrt(major)` over the S#'s ratio where that
+    /// cuts the ratio off, which is where it is the larger of the two. With
+    /// a ratio of 1x that is the spec's isotropic rule. Where the minor
+    /// length is under a texel the spec takes the major one for the ratio.
+    /// The taps are the ratio rounded up, [`RATIO_ALLOWANCE`] allowed for.
+    /// The spec lets a host leave out its turning of the two derivatives
+    /// into the ellipse's axes, as is done here.
+    ///
+    /// The level is biased, clamped to the S#'s limits, and then picks the
+    /// base level alone, the nearest level or the two nearest, by the mip
+    /// filter (§7.18.10).
+    pub fn chosen(
+        sampler: &Sampler,
+        footprint: Footprint,
+        size: (u32, u32),
+        last: u32,
+    ) -> Option<Reads> {
+        let [along_x, along_y] = footprint.map(|[u, v]| {
+            let scaled = |d: f32, texels: u32| ftz(ftz(d) * texels as f32);
+            [scaled(u, size.0), scaled(v, size.1)]
+        });
+        let mul = |a: f32, b: f32| ftz(a * b);
+        let squared = |d: [f32; 2]| ftz(mul(d[0], d[0]) + mul(d[1], d[1]));
+        let [x, y] = [squared(along_x), squared(along_y)];
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let major = x.max(y);
+        let det = ftz(mul(along_x[0], along_y[1]) - mul(along_x[1], along_y[0])).abs();
+
+        let most = sampler.aniso_ratio();
+        let short = |taps: &u32| {
+            let taps = *taps as f32 * RATIO_ALLOWANCE;
+            mul(taps, det) < major && taps * taps < major
+        };
+        let taps = 1 + (1..1 << most).filter(short).count() as u32;
+
+        let (major, det) = (log2(major), log2(det));
+        // Twice the level, as the lengths are squared.
+        let twice = (major - (2 * most as i32) * (1 << LOG_BITS)).max(2 * det - major);
+        let drop = LOG_BITS + 1 - LOD_BITS;
+        let lod = (twice + (1 << (drop - 1))) >> drop;
+        let lod = (lod + sampler.lod_bias).min(sampler.max_lod);
+        // Never below the base level, as MIN_LOD has no sign.
+        let one = 1 << LOD_BITS;
+        let lod = lod.max(sampler.min_lod).min(last as i32 * one);
+        let (level, part) = match sampler.mip_filter {
+            MIP_FILTER_POINT => ((lod + one / 2) / one, 0),
+            MIP_FILTER_LINEAR => (lod / one, lod % one),
+            _ => (0, 0),
+        };
+        Some(Reads {
+            levels: [level, level + i32::from(part != 0)].map(|level| level as u32),
+            weight: part as f32 / one as f32,
+            taps,
+            line: if x > y { footprint[0] } else { footprint[1] },
+        })
+    }
+}
+
+/// What a tap of a sample takes of a level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Filter {
     /// The texel the coordinate falls in ([`point`]).
@@ -409,9 +851,8 @@ pub enum Filter {
 }
 
 impl Filter {
-    /// The filter of `XY_MAG_FILTER` or `XY_MIN_FILTER` value `xy` on one
-    /// level with an isotropic footprint; `None` for the anisotropic
-    /// point filter, which is not run.
+    /// The filter of `XY_MAG_FILTER` or `XY_MIN_FILTER` value `xy`; `None`
+    /// for the anisotropic point filter, which is not run.
     fn of(xy: u32) -> Option<Filter> {
         match xy {
             XY_FILTER_POINT => Some(Filter::Point),
@@ -421,15 +862,52 @@ impl Filter {
     }
 
     /// The channels of `image` this filter gives at coordinates `u` and
+    /// `v` (single-float bits), by addressing `clamp`, for what `reads` says:
+    /// each tap the blend of its levels, and the mean of the taps.
+    ///
+    /// The places of the taps are those Khronos' extension for anisotropic
+    /// filtering gives, `n` of them: `i / (n + 1) - 1/2` of the line, `i`
+    /// from 1 (CREDITS.md). Each is blended into the mean of those before it,
+    /// so an image of one value gives that value exactly.
+    fn taps(
+        self,
+        image: &Image,
+        [u, v]: [u32; ADDRESSES_2D],
+        clamp: [u32; 2],
+        reads: &Reads,
+    ) -> Result<[u32; CHANNELS], Refusal> {
+        let mut mean = [0; CHANNELS];
+        for tap in 1..=reads.taps {
+            let place = tap as f32 * RECIPROCALS[reads.taps as usize + 1] - 0.5;
+            let moved = |coord: u32, line: f32| {
+                let by = ftz(ftz(line) * place);
+                ftz(ftz(f32::from_bits(coord)) + by).to_bits()
+            };
+            let (u, v) = (moved(u, reads.line[0]), moved(v, reads.line[1]));
+            let [first, second] = reads.levels;
+            let mut texel = self.sample(&image.level(first), u, v, clamp)?;
+            if second != first {
+                let next = self.sample(&image.level(second), u, v, clamp)?;
+                texel = blend(texel, next, reads.weight);
+            }
+            mean = match tap {
+                1 => texel,
+                _ => blend(mean, texel, RECIPROCALS[tap as usize]),
+            };
+        }
+        Ok(mean)
+    }
+
+    /// The channels of `image` this filter gives at coordinates `u` and
     /// `v` (single-float bits), by addressing `clamp`.
     fn sample(
         self,
-        image: &Image,
+        image: &Level,
         u: u32,
         v: u32,
         clamp: [u32; 2],
     ) -> Result<[u32; CHANNELS], Refusal> {
-        let texel = |x: u32, y: u32| image.texels[(y * image.width + x) as usize];
+        let texel = |x, y| image.texel(x, y);
         match self {
             Filter::Point => {
                 let x = point(u, image.width, clamp[0])?;
@@ -452,27 +930,142 @@ impl Filter {
     }
 }
 
-/// The texel index along one axis of `size` texels for coordinate
-/// `coord` (single-float bits), by addressing `clamp`; [`float::NAN`]
-/// for a NaN coordinate, or an infinite one wrapped.
-pub fn point(coord: u32, size: u32, clamp: u32) -> Result<u32, Refusal> {
-    let size = size as f32;
-    let texel = (f32::from_bits(coord) * size).floor();
-    let index = match clamp {
-        TEX_WRAP => texel.rem_euclid(size),
-        _ => texel.clamp(0.0, size - 1.0),
-    };
-    // A NaN coordinate stays NaN through the clamp.
-    if index.is_nan() {
-        return Err(float::NAN);
-    }
-    Ok(index as u32)
+/// What a format keeps of a value stored to one of its channels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kept {
+    /// The nearest step of one part in this many, from 0 to 1.
+    Step(f32),
+    /// A float of 5 exponent bits.
+    Small {
+        /// Its fraction bits.
+        fraction: u32,
+        /// Whether it has a sign bit.
+        signed: bool,
+    },
+    /// The single float.
+    Single,
 }
 
-/// Sub-texel steps per texel a bilinear weight is snapped to: the 8 bits
-/// of fraction the D3D11.3 functional spec asks of texel addressing
-/// (§7.18.16.1, `D3D11_SUBTEXEL_FRACTIONAL_BIT_COUNT`).
-const SUBTEXEL_STEPS: f32 = 256.0;
+const UNORM8: Kept = Kept::Step(UNORM8_MAX);
+const UNORM16: Kept = Kept::Step(u16::MAX as f32);
+const HALF: Kept = Kept::Small {
+    fraction: 10,
+    signed: true,
+};
+/// An 11-bit and a 10-bit float.
+const SMALL11: Kept = Kept::Small {
+    fraction: 6,
+    signed: false,
+};
+const SMALL10: Kept = Kept::Small {
+    fraction: 5,
+    signed: false,
+};
+
+/// The formats an image store is run to, each with its channels: those of
+/// [`KNOWN_FORMATS`] Direct3D has an unordered-access view in, which leaves
+/// out the sRGB one and the blocks.
+pub const STORED_FORMATS: [(u32, &[Kept]); 12] = [
+    (1, &[UNORM8]),
+    (7, &[UNORM16]),
+    (13, &[HALF]),
+    (14, &[UNORM8; 2]),
+    (22, &[Kept::Single]),
+    (23, &[UNORM16; 2]),
+    (29, &[HALF; 2]),
+    (36, &[SMALL11, SMALL11, SMALL10]),
+    (FORMAT_8_8_8_8_UNORM, &[UNORM8; 4]),
+    (64, &[Kept::Single; 2]),
+    (71, &[HALF; 4]),
+    (77, &[Kept::Single; 4]),
+];
+
+/// The channels of image format `format` a store writes, or
+/// [`TEXTURE_FORM`] for one it is not run to ([`STORED_FORMATS`]).
+fn stored_channels(format: u32) -> Result<&'static [Kept], Refusal> {
+    let found = STORED_FORMATS.iter().find(|(f, _)| *f == format);
+    found.map_or(Err(TEXTURE_FORM), |(_, channels)| Ok(*channels))
+}
+
+/// The exponent field of 2^-14, the smallest normal number of a float of 5
+/// exponent bits, as single-float bits.
+const SMALL_NORMAL: u32 = 0x3880_0000;
+/// 2^16, past its largest number, as single-float bits.
+const SMALL_LIMIT: u32 = 0x4780_0000;
+/// The NaN a store leaves, whichever it is given. D3D keeps that it is a
+/// NaN, not its bits, and hosts differ in them.
+const STORED_NAN: u32 = 0x7fc0_0000;
+const INFINITE: u32 = 0x7f80_0000;
+
+impl Kept {
+    /// The single float (bits) a load gives back once `value` is stored.
+    ///
+    /// The conversions are the D3D11.3 spec's, in single floats, unfused.
+    /// A step (§3.2.3.6): a NaN is 0, the value is clamped to 0..=1, scaled
+    /// by the steps, 0.5 added and the fraction dropped. The spec lets
+    /// hardware be 0.6 of a step off. A small float (§3.2.2): rounded
+    /// towards zero, so a number past the largest is the largest, an
+    /// infinity and a NaN kept, and with no sign every number below zero 0
+    /// (§3.1.6). What the console does is not established: the lowering
+    /// counts a store as approximate.
+    pub fn stored(self, value: u32) -> u32 {
+        let magnitude = value & !float::SIGN;
+        match self {
+            Kept::Step(steps) => {
+                let value = f32::from_bits(value);
+                let clamped = if value.is_nan() {
+                    0.0
+                } else {
+                    value.clamp(0.0, 1.0)
+                };
+                ((clamped * steps + 0.5).floor() / steps).to_bits()
+            }
+            Kept::Small { .. } if magnitude > INFINITE => STORED_NAN,
+            Kept::Small { signed: false, .. } if value != magnitude => 0,
+            Kept::Small { fraction, .. } => {
+                let dropped = (1 << (f32::MANTISSA_DIGITS - 1 - fraction)) - 1;
+                let kept = if magnitude == INFINITE {
+                    magnitude
+                } else if magnitude >= SMALL_LIMIT {
+                    SMALL_LIMIT - 1 - dropped
+                } else if magnitude >= SMALL_NORMAL {
+                    magnitude & !dropped
+                } else {
+                    // Below it the numbers are evenly spaced.
+                    let steps = f32::from_bits(SMALL_NORMAL).recip() * (1 << fraction) as f32;
+                    ((f32::from_bits(magnitude) * steps).floor() / steps).to_bits()
+                };
+                value & float::SIGN | kept
+            }
+            Kept::Single => value,
+        }
+    }
+}
+
+/// The texel index along one axis of `size` texels for coordinate
+/// `coord` (single-float bits), by addressing `clamp`; [`float::NAN`]
+/// for a NaN coordinate, or a wrapped one of [`SNAP_LIMIT`] texels or
+/// more, which [`bilinear_taps`] refuses too.
+pub fn point(coord: u32, size: u32, clamp: u32) -> Result<u32, Refusal> {
+    let size = size as f32;
+    let texel = (ftz(f32::from_bits(coord)) * size).floor();
+    let wraps = clamp == TEX_WRAP;
+    if texel.is_nan() || wraps && texel.abs() >= SNAP_LIMIT {
+        return Err(float::NAN);
+    }
+    Ok(if wraps {
+        texel.rem_euclid(size) as u32
+    } else {
+        texel.clamp(0.0, size - 1.0) as u32
+    })
+}
+
+/// The bits of fraction a bilinear weight is snapped to: those the D3D11.3
+/// functional spec asks of texel addressing (§7.18.16.1,
+/// `D3D11_SUBTEXEL_FRACTIONAL_BIT_COUNT`).
+pub const SUBTEXEL_BITS: u32 = 8;
+/// The sub-texel steps per texel that gives.
+const SUBTEXEL_STEPS: f32 = (1 << SUBTEXEL_BITS) as f32;
 
 /// The two texel indices along one axis of `size` texels a bilinear
 /// sample at coordinate `coord` (single-float bits) reads, by addressing
@@ -518,32 +1111,35 @@ pub fn bilinear_taps(coord: u32, size: u32, clamp: u32) -> Result<([u32; 2], f32
     Ok((taps, weight))
 }
 
-/// The bilinear blend of `texels` (rows top then bottom, each left then
-/// right, channels as single-float bits) by weights `wx` of the right
-/// and `wy` of the bottom: per channel, `lerp(a, b, w) = a + (b - a) * w`
-/// in single floats, unfused, along x in each row (`top`, `bottom`),
-/// then `lerp(top, bottom, wy)`. That form gives a constant image's
-/// finite value exactly (an infinite one gives NaN: `inf - inf`), as the spec's invariants ask (§7.18.16.3); the spec's
-/// own sum of four weighted texels need not.
-pub fn bilinear(texels: [[[u32; CHANNELS]; 2]; 2], wx: f32, wy: f32) -> [u32; CHANNELS] {
-    let lerp = |a: f32, b: f32, w: f32| a + (b - a) * w;
-    let along_x = |row: [[u32; CHANNELS]; 2], c: usize| {
-        lerp(f32::from_bits(row[0][c]), f32::from_bits(row[1][c]), wx)
-    };
-    std::array::from_fn(|c| lerp(along_x(texels[0], c), along_x(texels[1], c), wy).to_bits())
+/// The blend of texels `a` and `b` (channels as single-float bits) by weight
+/// `w` of `b`: per channel `a + (b - a) * w` in single floats, unfused, a
+/// denormal flushed from each ([`ftz`]; a denormal difference gives a
+/// denormal product whatever the weight). That form gives two equal finite
+/// values' own value exactly (two infinite ones give NaN: `inf - inf`), as
+/// the spec's invariants ask (§7.18.16.3); the spec's own sum of weighted
+/// texels need not.
+fn blend(a: [u32; CHANNELS], b: [u32; CHANNELS], w: f32) -> [u32; CHANNELS] {
+    std::array::from_fn(|c| {
+        let [a, b] = [a[c], b[c]].map(|bits| ftz(f32::from_bits(bits)));
+        ftz(a + ftz((b - a) * w)).to_bits()
+    })
 }
 
-/// How far a footprint ratio may be above 1 and still count as
-/// isotropic: 2^-10, as the factor [`ISOTROPY_LIMIT`]. It covers the
-/// single-float rounding of the coordinates the derivatives are
-/// differences of (about 2^-13 of a derivative for a 2048-texel image),
-/// and is well inside the 8 bits of fraction the spec asks of a level of
-/// detail (§7.18.16.1). How the console rounds its own ratio is not
-/// established, so no more is let through. Under the spec's tap count
-/// (`ceil` of the ratio) a ratio in (1, 1 + 2^-10] may still take 2 taps
-/// on hardware: a near-identical result, within what the lowering already
-/// counts as approximate.
-pub const ISOTROPY_LIMIT: f32 = 1.0 + 1.0 / 1024.0;
+/// The bilinear blend of `texels` (rows top then bottom, each left then
+/// right, channels as single-float bits) by weights `wx` of the right
+/// and `wy` of the bottom: [`blend`] along x in each row, then of the rows.
+pub fn bilinear(texels: [[[u32; CHANNELS]; 2]; 2], wx: f32, wy: f32) -> [u32; CHANNELS] {
+    let [top, bottom] = texels.map(|[left, right]| blend(left, right, wx));
+    blend(top, bottom, wy)
+}
+
+/// How far a footprint's ratio may be above a whole number and still take
+/// that many taps: 2^-10 of it, as this factor. It covers the single-float
+/// rounding of the coordinates the derivatives are differences of (about
+/// 2^-13 of a derivative for a 2048-texel image), so a square footprint
+/// takes one tap, and is well inside the 8 bits of fraction the spec asks of
+/// a level of detail (§7.18.16.1).
+pub const RATIO_ALLOWANCE: f32 = 1.0 + 1.0 / 1024.0;
 
 /// The magnitude a bilinear sample's fixed-point coordinate must stay
 /// below ([`bilinear_taps`]): 2^31, so it is a 32-bit signed integer.
@@ -577,30 +1173,7 @@ pub fn derivative(p10: f32, p20: f32, di: f32, dj: f32) -> f32 {
     ftz(mul(p10, di) + mul(p20, dj))
 }
 
-/// Whether the footprint with texel-space derivatives `dx` (of u and v
-/// along the screen's x) and `dy` is isotropic: by the D3D11.3 functional
-/// spec's `ratioOfAnisotropy = squaredLengthMajor / determinant`
-/// (§7.18.11), before its clamp to the S#'s maximum, `major <= det *`
-/// [`ISOTROPY_LIMIT`], with `major` the larger of the two squared lengths
-/// and `det = |dx.u * dy.v - dx.v * dy.u|`. In single floats, unfused, in
-/// that order, every input and result flushed ([`ftz`]), so the lowering's
-/// host floats give the same answer. The ratio is at least 1, and 1 only
-/// for derivatives of equal length at right angles, a circle under any
-/// reading of the footprint. A NaN derivative, a zero or NaN determinant
-/// and an infinite major length are not isotropic.
-pub fn isotropic(dx: [f32; 2], dy: [f32; 2]) -> bool {
-    let [dx, dy] = [dx, dy].map(|d| d.map(ftz));
-    if dx.iter().chain(&dy).any(|d| d.is_nan()) {
-        return false;
-    }
-    let mul = |a: f32, b: f32| ftz(a * b);
-    let squared_length = |d: [f32; 2]| ftz(mul(d[0], d[0]) + mul(d[1], d[1]));
-    let major = squared_length(dx).max(squared_length(dy));
-    let determinant = ftz(mul(dx[0], dy[1]) - mul(dx[1], dy[0])).abs();
-    determinant > 0.0 && major.is_finite() && major <= mul(determinant, ISOTROPY_LIMIT)
-}
-
-/// Where an image sample's T# is loaded from, when it is one scalar
+/// Where an image access's T# is loaded from, when it is one scalar
 /// load's run of dwords through a launch SGPR pair: the launch SGPR that
 /// holds the address's low half, where the high half comes from, and the
 /// byte offset of the T# from the address.
@@ -617,62 +1190,109 @@ pub struct ImageSite {
     pub offset: u32,
 }
 
-/// An `image_sample` the interpreter runs: where it reads and writes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ImageSample {
-    /// The first VGPR written.
-    pub vdata: u8,
-    /// The result channels written, in order, to `vdata` on: bit `c` for
-    /// channel `c`.
-    pub dmask: u8,
-    /// The VGPR holding u; v is the next.
-    pub vaddr: u8,
-    /// The T#'s first SGPR.
-    pub texture: usize,
-    /// The S#'s first SGPR.
-    pub sampler: usize,
+/// One image a program's accesses name: where its T# is loaded from, and
+/// how it is bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ImageUse {
+    /// Where the T# is loaded from.
+    pub site: ImageSite,
+    /// Whether the program stores to it, never reads it.
+    pub stored: bool,
+    /// Whether an `image_sample` reads it, whose footprint chooses among all
+    /// its levels ([`Reads::chosen`]); the other accesses read the base
+    /// level alone.
+    pub sampled: bool,
 }
 
-impl ImageSample {
-    /// The sample of MIMG instruction `inst`, named `name`, or [`FORM`]
-    /// when it is not a plain `image_sample` of a 2D image with a
-    /// non-empty dmask.
+/// An image access the interpreter runs: what it does, and where it reads
+/// and writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageAccess {
+    /// What it does.
+    pub op: ImageOp,
+    /// The first data VGPR: written, or read by a store.
+    pub vdata: u8,
+    /// The channels read or written, in order, from `vdata` on: bit `c` for
+    /// channel `c`. A gather's one bit names the channel gathered.
+    pub dmask: u8,
+    /// The VGPRs holding u and v, or the texel's x and y.
+    pub address: [u8; ADDRESSES_2D],
+    /// The T#'s first SGPR.
+    pub texture: usize,
+    /// The S#'s first SGPR, for an access that samples.
+    pub sampler: Option<usize>,
+}
+
+impl ImageAccess {
+    /// The access of MIMG instruction `inst`, named `name`, or [`FORM`]
+    /// when it is not one of a 2D image with a dmask it takes, with no flag
+    /// set but, for a load or store, `unorm` (the ISA guide's table 41
+    /// has it set for them).
     ///
-    /// NSA addresses, an empty dmask, 16-bit addresses and a status dword
-    /// each decode to operands of another shape than one data VGPR per
-    /// dmask bit and two address VGPRs in a run, so the operand checks
-    /// refuse them; 16-bit data with one channel does not, so it is
-    /// refused by its flag.
-    pub fn of(inst: &Instruction, name: &str) -> Result<ImageSample, Refusal> {
-        let m = plain_2d(inst)?;
-        if name != IMAGE_SAMPLE {
-            return Err(FORM);
-        }
-        let [data, address, texture, sampler] = inst.operands.as_slice() else {
-            return Err(FORM);
+    /// An empty dmask, 16-bit addresses and a status dword each decode to
+    /// operands of another shape than one data VGPR per channel and two
+    /// address VGPRs, so the operand checks refuse them; 16-bit data with
+    /// one channel does not, so it is refused by its flag.
+    pub fn of(inst: &Instruction, name: &str) -> Result<ImageAccess, Refusal> {
+        let (_, op) = *OPS.iter().find(|(run, _)| *run == name).ok_or(FORM)?;
+        let m = plain_2d(inst, !op.samples())?;
+        let (data, address, texture, sampler) = match inst.operands.as_slice() {
+            [data, address, texture] if !op.samples() => (data, address, texture, None),
+            [data, address, texture, sampler] if op.samples() => {
+                (data, address, texture, Some(sgprs(sampler, SAMPLER_SGPRS)?))
+            }
+            _ => return Err(FORM),
         };
-        Ok(ImageSample {
-            vdata: vgprs(data, m.dmask.count_ones() as u8)?,
+        let channels = m.dmask.count_ones() as u8;
+        let data_vgprs = match op {
+            ImageOp::GatherZero if channels == 1 => GATHER_TEXELS,
+            ImageOp::GatherZero => return Err(FORM),
+            _ => channels,
+        };
+        Ok(ImageAccess {
+            op,
+            vdata: vgprs(data, data_vgprs)?,
             dmask: m.dmask,
-            vaddr: vgprs(address, ADDRESSES_2D)?,
+            address: address_2d(address)?,
             texture: sgprs(texture, TEXTURE_SGPRS)?,
-            sampler: sgprs(sampler, SAMPLER_SGPRS)?,
+            sampler,
         })
+    }
+
+    /// The channels its dmask names, in order: the i-th is the i-th data
+    /// VGPR's, but for a gather, whose four VGPRs hold the one.
+    pub fn channels(&self) -> impl Iterator<Item = usize> {
+        let dmask = self.dmask;
+        (0..CHANNELS).filter(move |c| dmask >> c & 1 == 1)
     }
 }
 
 /// The modifiers of MIMG instruction `inst`, or [`FORM`] unless it is of
-/// a 2D image with no flag set: 16-bit data, an LOD warning, unnormalized
-/// coordinates, a 128-bit resource or a cache modifier.
-fn plain_2d(inst: &Instruction) -> Result<anaconda_rdna::Image, Refusal> {
+/// a 2D image with unnormalized coordinates as `unorm` says and no other
+/// flag set: 16-bit data, an LOD warning, a 128-bit resource or a cache
+/// modifier.
+fn plain_2d(inst: &Instruction, unorm: bool) -> Result<anaconda_rdna::Image, Refusal> {
     let Modifiers::Image(m) = inst.modifiers else {
         return Err(FORM);
     };
-    let flags = [m.d16, m.lwe, m.unorm, m.r128, m.glc, m.slc, m.dlc];
-    if m.dim != DIM_2D || flags.contains(&true) {
+    let flags = [m.d16, m.lwe, m.r128, m.glc, m.slc, m.dlc];
+    if m.dim != DIM_2D || m.unorm != unorm || flags.contains(&true) {
         return Err(FORM);
     }
     Ok(m)
+}
+
+/// The two VGPRs address operand `op` names, in a run or one by one
+/// (NSA), else [`FORM`].
+fn address_2d(op: &Operand) -> Result<[u8; ADDRESSES_2D], Refusal> {
+    match &op.value {
+        Value::VgprList(regs) => regs.as_slice().try_into().map_err(|_| FORM),
+        _ => {
+            // The decoder refuses a run past v255.
+            let first = vgprs(op, ADDRESSES_2D as u8)?;
+            Ok([first, first + 1])
+        }
+    }
 }
 
 /// The first VGPR of operand `op` when it names `want` in a run, else
@@ -719,7 +1339,7 @@ impl ImageGather {
     /// addresses, 16-bit addresses and a status dword decode to operands
     /// of another shape, so the operand checks refuse them.
     pub fn of(inst: &Instruction, name: &str) -> Result<ImageGather, Refusal> {
-        let m = plain_2d(inst)?;
+        let m = plain_2d(inst, false)?;
         let Some(&(_, addresses)) = GATHERS.iter().find(|(gather, _)| *gather == name) else {
             return Err(FORM);
         };
@@ -738,57 +1358,128 @@ impl ImageGather {
     }
 }
 
+/// A texel's place in an image: x, then y.
+type Place = [u32; ADDRESSES_2D];
+
 impl Wave64 {
-    /// A MIMG instruction: a gather ([`Wave64::image_gather`]), else a
-    /// sample. With no lane active nothing is read, the descriptors
-    /// included. Otherwise the S# is checked, then that the wave holds the
-    /// image for the T#, then the T#; every active lane's result is found
-    /// before any is written, so a refused sample writes nothing.
-    pub(crate) fn image_sample(&mut self, inst: &Instruction, name: &str) -> Result<(), Refusal> {
+    /// A MIMG instruction: an assumed gather ([`Wave64::image_gather`]),
+    /// else an access. A store in a wave whose memory is read-only is
+    /// [`store::READ_ONLY`]. With no lane active nothing is read, the
+    /// descriptors included. Otherwise the S# is checked, if the access has
+    /// one, then that the wave holds the image for the T#, then the T#, then
+    /// the S#'s level of detail if the T# has several levels; every active
+    /// lane's result is found before any is written, so a refused access
+    /// writes nothing.
+    pub(crate) fn image_access(&mut self, inst: &Instruction, name: &str) -> Result<(), Refusal> {
         if let Ok(gather) = ImageGather::of(inst, name) {
             return self.image_gather(&gather);
         }
-        let sample = ImageSample::of(inst, name)?;
+        let access = ImageAccess::of(inst, name)?;
+        if access.op == ImageOp::Store && !self.writable {
+            return Err(store::READ_ONLY);
+        }
         if self.exec == 0 {
             return Ok(());
         }
-        let sampler = Sampler::of(std::array::from_fn(|i| self.sgprs[sample.sampler + i]));
-        let filter = sampler.check()?;
-        let t: [u32; 8] = std::array::from_fn(|i| self.sgprs[sample.texture + i]);
-        let image = self
-            .image
-            .as_ref()
-            .filter(|image| image.t == t)
-            .ok_or(NOT_GIVEN)?;
+        let sampling = match access.sampler {
+            None => None,
+            Some(at) => {
+                let sampler = Sampler::of(std::array::from_fn(|i| self.sgprs[at + i]));
+                Some((sampler, sampler.check(access.op)?))
+            }
+        };
+        let t: [u32; 8] = std::array::from_fn(|i| self.sgprs[access.texture + i]);
+        let given = self.images.iter().position(|image| image.t == t);
+        let given = given.ok_or(NOT_GIVEN)?;
+        let image = &self.images[given];
         let texture = Texture::of(t);
-        texture.check()?;
-        let (width, height) = (image.width, image.height);
-        if (width, height) != texture.level_size()
-            || image.texels.len() as u64 != u64::from(width) * u64::from(height)
-        {
+        texture.check_op(access.op)?;
+        let several = texture.several_levels();
+        if several && sampling.is_some_and(|(sampler, _)| !sampler.levels_run(access.op)) {
+            return Err(SAMPLER_FORM);
+        }
+        let size = (image.width, image.height);
+        let last = texture.last_level - texture.base_level;
+        let held = image.texels.len() as u64;
+        let base_alone = access.op != ImageOp::Sample && held == image.texels_of(1);
+        if size != texture.level_size() || !(base_alone || held == image.texels_of(last + 1)) {
             return Err(NOT_GIVEN);
         }
-        if sampler.anisotropic() {
-            self.check_isotropic(sample.vaddr, (width, height))?;
+        if access.op == ImageOp::Store {
+            return self.image_store(&access, given, texture.format);
         }
         let mut written = Vec::new();
         for lane in (0..LANES).filter(|lane| self.exec >> lane & 1 == 1) {
-            let (u, v) = (
-                self.vgpr(sample.vaddr, lane),
-                self.vgpr(sample.vaddr + 1, lane),
-            );
-            let texel = filter.sample(image, u, v, sampler.clamp)?;
-            let channels = (0..CHANNELS).filter(|c| sample.dmask >> c & 1 == 1);
-            for (i, channel) in channels.enumerate() {
-                written.push((
-                    sample.vdata + i as u8,
-                    lane,
-                    texture.select(&texel, channel),
-                ));
-            }
+            let place @ [u, v] = access.address.map(|reg| self.vgpr(reg, lane));
+            let results: Vec<u32> = match sampling {
+                Some((sampler, _)) if access.op == ImageOp::GatherZero => {
+                    let texels = image.gathered(u, v, sampler.clamp)?;
+                    let channel = access.channels().next().expect("one channel gathered");
+                    let gathered = texels.iter().map(|texel| texture.select(texel, channel));
+                    gathered.collect()
+                }
+                _ => {
+                    let texel = match sampling {
+                        Some((sampler, filter)) => {
+                            let chooses =
+                                several || sampler.aniso_ratio() != 0 && !sampler.aniso_override;
+                            let reads = if access.op == ImageOp::Sample && chooses {
+                                self.footprint(lane, access.address)
+                                    .and_then(|by| Reads::chosen(&sampler, by, size, last))
+                                    .ok_or(launch::LOD_FROM_QUAD)?
+                            } else {
+                                Reads::ONE
+                            };
+                            filter.taps(image, place, sampler.clamp, &reads)?
+                        }
+                        None => image.loaded(u, v),
+                    };
+                    let channels = access.channels();
+                    channels.map(|c| texture.select(&texel, c)).collect()
+                }
+            };
+            let results = results.into_iter().enumerate();
+            written.extend(results.map(|(i, r)| (access.vdata + i as u8, lane, r)));
         }
         for (reg, lane, value) in written {
             self.set_vgpr(reg, lane, value);
+        }
+        Ok(())
+    }
+
+    /// An `image_store`, `access`, to the wave's image number `given`, its
+    /// texels in `format`: every active lane's texel, its channels from the
+    /// data VGPRs and 0 where the dmask names none, each as the format holds
+    /// it ([`Kept::stored`]), 0 in a channel it lacks; then those inside the image are written, lane 0's
+    /// first.
+    fn image_store(
+        &mut self,
+        access: &ImageAccess,
+        given: usize,
+        format: u32,
+    ) -> Result<(), Refusal> {
+        let held = stored_channels(format)?;
+        let (width, height) = (self.images[given].width, self.images[given].height);
+        let mut writes: Vec<(Place, [u32; CHANNELS])> = Vec::new();
+        for lane in (0..LANES).filter(|lane| self.exec >> lane & 1 == 1) {
+            let mut texel = [0; CHANNELS];
+            for (i, channel) in access.channels().enumerate() {
+                texel[channel] = self.vgpr(access.vdata + i as u8, lane);
+            }
+            for (value, kept) in texel.iter_mut().zip(held) {
+                *value = kept.stored(*value);
+            }
+            texel[held.len()..].fill(0);
+            let place @ [x, y] = access.address.map(|reg| self.vgpr(reg, lane));
+            if x < width && y < height {
+                writes.push((place, texel));
+            }
+        }
+        let places: BTreeSet<Place> = writes.iter().map(|(place, _)| *place).collect();
+        self.lane_order_chosen += u64::from(places.len() < writes.len());
+        let texels = std::sync::Arc::make_mut(&mut self.images[given].texels);
+        for ([x, y], texel) in writes {
+            texels[(y * width + x) as usize] = texel;
         }
         Ok(())
     }
@@ -819,90 +1510,62 @@ impl Wave64 {
 }
 
 impl Wave64 {
-    /// [`launch::LOD_FROM_QUAD`] unless the footprint is isotropic
-    /// ([`isotropic`]) at every active lane, for coordinates u in VGPR
-    /// `vaddr` and v in the next, on an image of `size` texels: measured
-    /// from the lane's quad where the wave holds its lanes, else from the
-    /// analytic gradient ([`Wave64::analytic_footprint`]).
+    /// The footprint of lane `lane`'s coordinates u and v in VGPRs
+    /// `address`: measured from the lane's quad where the wave holds its
+    /// lanes, else from the analytic gradient
+    /// ([`Wave64::analytic_footprint`]); `None` where neither can be.
     ///
     /// A quad's derivatives are coarse, as Mesa's `ac_build_ddxy` forms
     /// them for the same hardware: along x lane 1 less lane 0, along y
     /// lane 2 less lane 0 (lanes 0, 1, 2 and 3 of a quad are its top
     /// left, top right, bottom left and bottom right pixels), in single
-    /// floats, then scaled by the image's width and height. Those lanes
-    /// are read whether active or not, as the console reads its helper
-    /// lanes. The wave must hold them: a pixel's wave holds the lanes it
-    /// was launched with, not its helpers, and a wave that is not a
-    /// pixel's has no quads. A held lane outside EXEC holds what the
+    /// floats. Those lanes are read whether active or not, as the console
+    /// reads its helper lanes. The wave must hold them: a pixel's wave holds
+    /// the lanes it was launched with, not its helpers, and a wave that is
+    /// not a pixel's has no quads. A held lane outside EXEC holds what the
     /// console's would, since the wave runs its lanes' instructions as the
     /// console does; shortcut: a VGPR never written reads 0 here while the
     /// console's start value is unknown, upgrade by tracking written
     /// lanes if a shader is seen to derive from one.
-    fn check_isotropic(&self, vaddr: u8, size: (u32, u32)) -> Result<(), Refusal> {
+    fn footprint(&self, lane: usize, address: [u8; ADDRESSES_2D]) -> Option<Footprint> {
         let held = if self.pixel_quads {
             self.launched_mask()
         } else {
             0
         };
-        let quad_mask = (1 << QUAD_LANES) - 1;
-        let quads = (0..LANES).step_by(QUAD_LANES);
-        for quad in quads.filter(|quad| self.exec >> quad & quad_mask != 0) {
-            let [left, right, below] = [quad, quad + 1, quad + 2];
-            let quad_held = [left, right, below]
-                .iter()
-                .all(|lane| held >> lane & 1 == 1);
-            let footprints = if quad_held {
-                let coord = |reg: u8, lane: usize| f32::from_bits(self.vgpr(reg, lane));
-                let derivative = |lane: usize| {
-                    [(vaddr, size.0), (vaddr + 1, size.1)]
-                        .map(|(reg, texels)| (coord(reg, lane) - coord(reg, left)) * texels as f32)
-                };
-                vec![Some((derivative(right), derivative(below)))]
-            } else {
-                let active = (quad..quad + QUAD_LANES).filter(|lane| self.exec >> lane & 1 == 1);
-                active
-                    .map(|lane| self.analytic_footprint(lane, vaddr, size))
-                    .collect()
-            };
-            let all_isotropic = footprints
-                .into_iter()
-                .all(|footprint| footprint.is_some_and(|(dx, dy)| isotropic(dx, dy)));
-            if !all_isotropic {
-                return Err(launch::LOD_FROM_QUAD);
-            }
+        let left = lane - lane % QUAD_LANES;
+        let [right, below] = [left + 1, left + 2];
+        if ![left, right, below]
+            .iter()
+            .all(|lane| held >> lane & 1 == 1)
+        {
+            return self.analytic_footprint(lane, address);
         }
-        Ok(())
+        let coord = |reg: u8, lane: usize| ftz(f32::from_bits(self.vgpr(reg, lane)));
+        Some([right, below].map(|to| address.map(|reg| ftz(coord(reg, to) - coord(reg, left)))))
     }
 
-    /// The texel-space derivatives along x and along y of lane `lane`'s
-    /// coordinates in VGPR `vaddr` and the next, on an image of `size`
-    /// texels, from their analytic gradients ([`derivative`], then
-    /// scaled by the size, flushed): `None` unless the wave was given its
-    /// barycentrics' derivatives and both registers hold, in that lane, a
-    /// p2 result of the p1 chain [`Tag::P2`] names.
-    fn analytic_footprint(
-        &self,
-        lane: usize,
-        vaddr: u8,
-        size: (u32, u32),
-    ) -> Option<([f32; 2], [f32; 2])> {
+    /// The footprint of lane `lane`'s coordinates in VGPRs `address` from
+    /// their analytic gradients ([`derivative`]): `None` unless the wave was
+    /// given its barycentrics' derivatives and both registers hold, in that
+    /// lane, a p2 result of the p1 chain [`Tag::P2`] names.
+    fn analytic_footprint(&self, lane: usize, address: [u8; ADDRESSES_2D]) -> Option<Footprint> {
         let given = self.barycentric_derivatives.as_ref()?[lane].map(f32::from_bits);
         let [di_dx, dj_dx, di_dy, dj_dy] = given;
-        let gradient = |reg: u8, texels: u32| {
+        let gradient = |reg: u8| {
             let Some(Tag::P2 { attr, chan }) = self.tag(reg, lane) else {
                 return None;
             };
             let param = |p| f32::from_bits(self.attribute_param(attr, chan, p, lane));
             let (p10, p20) = (param(Param::P10), param(Param::P20));
-            let scaled = |d: f32| ftz(d * texels as f32);
             Some((
-                scaled(derivative(p10, p20, di_dx, dj_dx)),
-                scaled(derivative(p10, p20, di_dy, dj_dy)),
+                derivative(p10, p20, di_dx, dj_dx),
+                derivative(p10, p20, di_dy, dj_dy),
             ))
         };
-        let (u_x, u_y) = gradient(vaddr, size.0)?;
-        let (v_x, v_y) = gradient(vaddr + 1, size.1)?;
-        Some(([u_x, v_x], [u_y, v_y]))
+        let (u_x, u_y) = gradient(address[0])?;
+        let (v_x, v_y) = gradient(address[1])?;
+        Some([[u_x, v_x], [u_y, v_y]])
     }
 }
 

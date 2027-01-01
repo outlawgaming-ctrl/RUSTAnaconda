@@ -374,8 +374,11 @@ fn a_compute_entry_without_lds_or_barrier_is_what_it_was() {
 /// group's number taken from its place in the dispatch (step 82), which
 /// changes those lines of the launch alone; step 61's launch test is the
 /// draw entries' alone. A default entry is given three regions, as before
-/// step 46; only a wide one ([`lower_compute_wide`]) is given more.
-const PINNED_ENTRIES: u64 = 14_458_845_962_255_345_011;
+/// step 46; only a wide one ([`lower_compute_wide`]) is given more. Then
+/// moved by the launch block's offsets after its images (step 87), and by
+/// the sine and the cosine in the prelude and their constants (step 92), the
+/// texts diffed to differ in those lines alone.
+const PINNED_ENTRIES: u64 = 15_989_640_607_660_397_015;
 
 #[test]
 fn a_group_entry_launches_each_wave_and_runs_them_from_barrier_to_barrier() {
@@ -677,7 +680,7 @@ fn a_gather_is_lowered_with_the_far_depth_in_a_compute_program_alone() {
         );
         assert_eq!(refusals(&compute), [SAMPLER_FORM]);
         assert!(compute.depth_assumed());
-        assert_eq!(compute.image(), None);
+        assert!(compute.images().is_empty());
         assert!(compute.approximations().is_empty(), "no sample");
         let entry = compute.compute_waves(GROUP_THREADS).unwrap();
         assert!(!entry.contains("image0") && !entry.contains("LAUNCH_IMAGE"));
@@ -725,6 +728,8 @@ fn a_scalar_load_through_a_descriptor_reads_0_wholly_past_its_bound_and_says_so(
             assert!(
                 text.contains("bool zeroed = buffer_past(base, at);")
                     && text.contains("loaded[i] = zeroed ? 0u : d.x;")
+                    // FXC refuses a path that hangs on a value not set.
+                    && text.contains("] = (uint[")
                     && text.contains("uint reason = zeroed ? 0u : !buffer_holds("),
                 "{words:#x?}: {text}"
             );
@@ -757,8 +762,9 @@ fn a_draw_entry_and_a_mesh_entry_are_what_they_were_before_wide_entries() {
 /// digest, computed on the text before step 46: no draw or mesh entry
 /// changed with the wide compute entries. Moved only by the draw entry's
 /// launch test of step 61 (`RUN_UNLESS_LIMITED` in place of `run();`,
-/// the text diffed to differ in that alone).
-const PINNED_DRAW_ENTRIES: u64 = 7_791_197_946_750_593_798;
+/// the text diffed to differ in that alone), and as [`PINNED_ENTRIES`] by
+/// steps 87 and 92.
+const PINNED_DRAW_ENTRIES: u64 = 306_182_673_682_480_042;
 
 #[test]
 fn a_wide_entry_reports_its_last_missed_address_after_the_stop_slots_and_no_other_entry_does() {

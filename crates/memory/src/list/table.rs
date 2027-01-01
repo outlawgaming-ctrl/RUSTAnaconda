@@ -304,7 +304,10 @@ impl WriteTargets {
     /// Notes an unordered-access view creation into the descriptor at
     /// title address `descriptor`, `served` or not: an unserved one leaves
     /// bytes there (a handle number, zeros, an older record) that do not
-    /// name the buffer the title's GPU writes through it.
+    /// name the buffer the title's GPU writes through it. A texture's view
+    /// is noted as not served too, though its T# is written: the T# does
+    /// not say that it is written (docs/shader-draw-form.md §12.4 step 83).
+    /// "Not served" below holds both.
     // Every unserved descriptor copy notes its destinations here too, so
     // a copy of an unserved descriptor is unserved where it lands
     // (§12.4 step 40). shortcut: a copy into no heap the device made
@@ -482,9 +485,13 @@ impl ReadDescriptor {
     /// other buffer descriptor (a V# of some records the title wrote
     /// itself, or a handle number read as one) may name a buffer the
     /// title's GPU writes that no record shows.
-    // shortcut: an image descriptor is taken to write no buffer; a buffer
-    // aliased as an image would be missed. Upgrade when an image's
-    // unordered-access view over title buffer memory is served.
+    // An image descriptor of a shader resource view writes nothing. One of
+    // an unordered-access view has the same form, so its creation is noted
+    // as not served ([`WriteTargets::view_created`]).
+    // shortcut: the title's own copy of one is not found by that note and
+    // counts as writing nothing. What a dispatch stores through it stays in
+    // the host's texture (docs/shader-draw-form.md §11.10, Limits), so that
+    // holds until those texels reach the title's memory.
     fn writes_known(&self) -> bool {
         self.names_no_bytes()
             || self.decoded == TableDescriptor::NotBuffer

@@ -41,7 +41,7 @@ fn dxc_is_loaded_at_first_use_and_its_entry_becomes_a_warp_compute_pipeline() {
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
-    let root = compute_root_signature(gpu.device(), COMPUTE_REGIONS_FIRST).unwrap();
+    let root = compute_root_signature(gpu.device(), COMPUTE_REGIONS_FIRST, false).unwrap();
     compute_pipeline(gpu.device(), &root, &code).unwrap();
     let e = dxc.compile(WRONG, "main", "cs_6_0").unwrap_err();
     assert!(e.contains("undeclared_name"), "{e}");

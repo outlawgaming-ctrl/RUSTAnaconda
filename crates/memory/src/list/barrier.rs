@@ -224,6 +224,8 @@ pub const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
 pub const LAYOUT_COPY_SOURCE: u32 = 7;
 /// `D3D12_BARRIER_LAYOUT_COPY_DEST`.
 pub const LAYOUT_COPY_DEST: u32 = 8;
+/// `D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ`.
+pub const LAYOUT_DIRECT_QUEUE_GENERIC_READ: u32 = 0x13;
 
 /// `D3D12_RESOURCE_STATE_RENDER_TARGET`.
 pub const STATE_RENDER_TARGET: u32 = 0x4;
@@ -231,8 +233,11 @@ pub const STATE_RENDER_TARGET: u32 = 0x4;
 pub const STATE_UNORDERED_ACCESS: u32 = 0x8;
 /// `D3D12_RESOURCE_STATE_DEPTH_WRITE`.
 pub const STATE_DEPTH_WRITE: u32 = 0x10;
-/// `D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE`: the state a sampled
-/// image's texture must be in.
+/// `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE`: the state the texture
+/// of an image a vertex, mesh or compute program reads must be in.
+pub const STATE_NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+/// `D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE`: the state the texture of
+/// an image a pixel program reads must be in.
 pub const STATE_PIXEL_SHADER_RESOURCE: u32 = 0x80;
 /// `D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE`.
 pub const STATE_ALL_SHADER_RESOURCE: u32 = 0xc0;
@@ -242,6 +247,11 @@ pub const STATE_DEPTH_READ: u32 = 0x20;
 pub const STATE_COPY_DEST: u32 = 0x400;
 /// `D3D12_RESOURCE_STATE_COPY_SOURCE`.
 pub const STATE_COPY_SOURCE: u32 = 0x800;
+/// The states of [`LAYOUT_DIRECT_QUEUE_GENERIC_READ`]: every read of a
+/// texture the host makes. Only a depth texture may be in the depth read
+/// one, so whoever knows the texture leaves it out for the others.
+pub const STATE_TEXTURE_READ: u32 =
+    STATE_ALL_SHADER_RESOURCE | STATE_COPY_SOURCE | STATE_DEPTH_READ;
 
 /// One barrier group as the title passes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -372,14 +382,15 @@ pub fn layout_state(layout: u32) -> Option<u32> {
         LAYOUT_DEPTH_STENCIL_READ => Some(STATE_DEPTH_READ),
         LAYOUT_COPY_SOURCE => Some(STATE_COPY_SOURCE),
         LAYOUT_COPY_DEST => Some(STATE_COPY_DEST),
+        LAYOUT_DIRECT_QUEUE_GENERIC_READ => Some(STATE_TEXTURE_READ),
         _ => None,
     }
 }
 
 /// The host barrier for `barrier`, or `None` when its layouts have no host
-/// state: common, undefined, a layout the PC does not number (run 86 logs
-/// 0x1f) and any other not named above. An unchanged layout is a barrier
-/// only for unordered access.
+/// state: common, to undefined (replay asks the host nothing for one), a
+/// layout the PC does not number (run 86 logs 0x1f) and any other not named
+/// above. An unchanged layout is a barrier only for unordered access.
 pub fn host_barrier(barrier: &TextureBarrier) -> Option<HostBarrier> {
     match barrier.layout {
         [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS] => Some(HostBarrier::Unordered),
@@ -486,7 +497,8 @@ pub(super) mod tests {
         // Any other flag is refused.
         bytes[FLAGS_AT] = 2;
         assert_eq!(TextureBarrier::of_record(&bytes), None);
-        // Copy and depth-read layouts map; an undefined after does not.
+        // Copy and depth-read layouts map; an undefined after does not, as
+        // replay asks the host nothing for one.
         let to = |layout| TextureBarrier::of_record(&record(1, layout)).unwrap();
         assert_eq!(
             host_barrier(&to([LAYOUT_COPY_SOURCE, LAYOUT_COPY_DEST])),
@@ -580,9 +592,18 @@ pub(super) mod tests {
         assert_eq!(mapped([2, 6]), transition(0x4, 0xc0));
         assert_eq!(mapped([4, 3]), transition(0x10, 0x8));
         assert_eq!(mapped([3, 3]), Some(HostBarrier::Unordered));
+        // The direct queue's generic read: pixel and other shader resource,
+        // copy source and depth read.
+        assert_eq!(mapped([4, 0x13]), transition(0x10, 0x8e0));
+        assert_eq!(mapped([0x13, 2]), transition(0x8e0, 0x4));
         for layout in [
             [2, 2],
             [6, 6],
+            [0x13, 0x13],
+            // The layouts either side of it: direct queue common and
+            // unordered access.
+            [2, 0x12],
+            [2, 0x14],
             [0, 2],
             [2, 0],
             [2, u32::MAX],

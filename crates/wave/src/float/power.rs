@@ -19,9 +19,9 @@
 use super::{admit, Refusal, DENORMAL, INFINITY, NAN, ONE, SIGN};
 
 /// Bits of a single float's fraction.
-const FRACTION_BITS: u32 = 23;
+pub(super) const FRACTION_BITS: u32 = 23;
 /// A normal float's hidden leading one.
-const HIDDEN: u32 = 1 << FRACTION_BITS;
+pub(super) const HIDDEN: u32 = 1 << FRACTION_BITS;
 /// The exponent field of 1.0.
 const BIAS: i32 = 127;
 /// Bits of a dword.
@@ -215,7 +215,7 @@ pub fn exp(a: u32) -> Result<u32, Refusal> {
 /// the magnitude, not zero, is cut to 32 bits with its lower bits as one
 /// sticky bit, then rounded once. A result at or below the smallest
 /// normal is refused.
-fn pack(sign: u32, magnitude: u64, scale: i32) -> Result<u32, Refusal> {
+pub(super) fn pack(sign: u32, magnitude: u64, scale: i32) -> Result<u32, Refusal> {
     let zeros = magnitude.leading_zeros();
     let (significand, scale) = if zeros >= DWORD_BITS {
         (magnitude as u32, scale)

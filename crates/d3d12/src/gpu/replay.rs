@@ -50,10 +50,10 @@ use super::blit::{buffer_desc, committed, transition};
 use super::commands::Commands;
 use super::context::GpuContext;
 use super::draw::{
-    ShapeTableBuffer, COMPUTE_LAUNCH_ROOT, COMPUTE_MEMORY1_ROOT, COMPUTE_MEMORY_ROOT,
-    COMPUTE_STOPS_ROOT, COMPUTE_WAVES_ROOT, COMPUTE_WRITABLE_MEMORY_ROOTS, GEOMETRY_STOPS_ROOT,
-    IMAGE_ROOT, LAUNCH_ROOT, MEMORY1_ROOT, MEMORY_ROOT, PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT,
-    WAVES_ROOT,
+    ShapeTableBuffer, COMPUTE_IMAGE_ROOT, COMPUTE_LAUNCH_ROOT, COMPUTE_MEMORY1_ROOT,
+    COMPUTE_MEMORY_ROOT, COMPUTE_STOPS_ROOT, COMPUTE_WAVES_ROOT, COMPUTE_WRITABLE_MEMORY_ROOTS,
+    GEOMETRY_STOPS_ROOT, IMAGE_ROOT, LAUNCH_ROOT, MEMORY1_ROOT, MEMORY_ROOT, PIXEL_STOPS_ROOT,
+    VERTEX_IMAGE_ROOT, VERTEX_STOPS_ROOT, WAVES_ROOT,
 };
 use super::event::Event;
 use super::title_memory;
@@ -79,7 +79,8 @@ use anaconda_memory::list::resolve::{
     differing_texels, list_takes_passes, probe_points, texels_line, StopsRead, HANG_PIECES_LOGGED,
     PROBE_POINTS,
 };
-use anaconda_memory::list::target::Target;
+use anaconda_memory::list::shader_view::Viewed;
+use anaconda_memory::list::target::{self, Target};
 use anaconda_memory::list::{
     IndexBuffer, IndexFormat, Recording, Refusal, Topology, MESH_ARGUMENT_BYTES,
     RENDER_TARGETS_MAX, VIEWPORTS_MAX,
@@ -101,14 +102,15 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature,
     D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_LAYOUT_COPY_DEST,
     D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ,
-    D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_RENDER_TARGET,
-    D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNDEFINED,
-    D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_BOX, D3D12_BUFFER_BARRIER, D3D12_CLEAR_FLAGS, D3D12_CPU_DESCRIPTOR_HANDLE,
-    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_TYPE_READBACK, D3D12_INDEX_BUFFER_VIEW,
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RANGE, D3D12_RESOURCE_BARRIER,
-    D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV,
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATES,
+    D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ,
+    D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+    D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+    D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_TEXTURE, D3D12_BOX, D3D12_BUFFER_BARRIER,
+    D3D12_CLEAR_FLAGS, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DSV_FLAG_READ_ONLY_DEPTH,
+    D3D12_DSV_FLAG_READ_ONLY_STENCIL, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_TYPE_READBACK,
+    D3D12_INDEX_BUFFER_VIEW, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RANGE,
+    D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
+    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATES,
     D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
     D3D12_RESOURCE_STATE_DEPTH_READ, D3D12_RESOURCE_STATE_DEPTH_WRITE,
@@ -185,6 +187,13 @@ const _: () = {
     assert!(barrier::STATE_DEPTH_READ == D3D12_RESOURCE_STATE_DEPTH_READ.0 as u32);
     assert!(barrier::STATE_COPY_SOURCE == D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
     assert!(barrier::STATE_COPY_DEST == D3D12_RESOURCE_STATE_COPY_DEST.0 as u32);
+    assert!(
+        barrier::LAYOUT_DIRECT_QUEUE_GENERIC_READ
+            == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ.0 as u32
+    );
+    // A depth view's flags, which the resolver passes on as they are.
+    assert!(target::READ_ONLY_DEPTH == D3D12_DSV_FLAG_READ_ONLY_DEPTH.0 as u32);
+    assert!(target::READ_ONLY_STENCIL == D3D12_DSV_FLAG_READ_ONLY_STENCIL.0 as u32);
 };
 
 /// The host lists a replayer keeps.
@@ -305,8 +314,9 @@ pub trait Resolve: Send + Sync {
         let _ = (description, tier);
     }
 
-    /// The shader-visible heap that [`Arguments::image`] handles lie in,
-    /// set on the list before a draw that samples.
+    /// The shader-visible heap that the tables of [`Arguments::images`] and
+    /// [`ComputeArguments::images`] lie in, set on each list when it
+    /// begins: a resolver that gives a table gives its heap.
     fn image_heap(&self) -> Option<ID3D12DescriptorHeap> {
         None
     }
@@ -328,12 +338,20 @@ pub trait Resolve: Send + Sync {
         0
     }
 
-    /// Lets go of what is kept for the title's `resource`, which it
-    /// released for good: called with no host list in flight, so nothing
-    /// submitted can still use it (docs/shader-draw-form.md §12.4 step 66).
-    /// By default nothing is kept.
-    fn released(&self, resource: u64) {
-        let _ = resource;
+    /// Notes that the title made a texture view over `viewed`, so a T# may
+    /// name it. Called on the title's threads, also while an execute runs:
+    /// it waits for none and makes nothing on the host. By default nothing
+    /// is noted.
+    fn texture_viewed(&self, viewed: &Viewed) {
+        let _ = viewed;
+    }
+
+    /// Lets go of what is kept for the title's `resource`, its memory at
+    /// `address`, which it released for good: called with no host list in
+    /// flight, so nothing submitted can still use it
+    /// (docs/shader-draw-form.md §12.4 step 66). By default nothing is kept.
+    fn released(&self, resource: u64, address: u64) {
+        let _ = (resource, address);
     }
 
     /// Counts the host's CPU read of the `bytes` of title memory at
@@ -377,6 +395,13 @@ pub trait Resolve: Send + Sync {
     fn resource(&self, barrier: &Barrier) -> Option<Held> {
         let _ = barrier;
         None
+    }
+
+    /// Sees that the title put the texture of its resource object
+    /// `resource`, or a part of it, in unordered access, before
+    /// [`Resolve::resource`] and when that is not asked.
+    fn opened_unordered(&self, resource: u64) {
+        let _ = resource;
     }
 
     /// The legacy state the host texture of the title resource object
@@ -446,8 +471,12 @@ impl<R: Resolve + ?Sized> Resolve for Arc<R> {
         (**self).learned_from_stop()
     }
 
-    fn released(&self, resource: u64) {
-        (**self).released(resource)
+    fn texture_viewed(&self, viewed: &Viewed) {
+        (**self).texture_viewed(viewed)
+    }
+
+    fn released(&self, resource: u64, address: u64) {
+        (**self).released(resource, address)
     }
 
     fn read_title(&self, address: u64, bytes: u64) {
@@ -470,6 +499,10 @@ impl<R: Resolve + ?Sized> Resolve for Arc<R> {
         (**self).resource(barrier)
     }
 
+    fn opened_unordered(&self, resource: u64) {
+        (**self).opened_unordered(resource)
+    }
+
     fn state(&self, resource: u64) -> Option<u32> {
         (**self).state(resource)
     }
@@ -486,9 +519,9 @@ pub struct Probe {
     /// The line said of it before it runs.
     pub line: String,
     /// Each texture whose texels are read right after it: what the texel
-    /// line calls it, the texture and the legacy state it is in, which it
-    /// is left in.
-    pub textures: Vec<(String, ID3D12Resource, D3D12_RESOURCE_STATES)>,
+    /// line calls it, the texture, the mip level read and the legacy state
+    /// it is in, which it is left in.
+    pub textures: Vec<(String, ID3D12Resource, u32, D3D12_RESOURCE_STATES)>,
 }
 
 /// One texture's probe texels, copied in the host list after its draw
@@ -497,7 +530,7 @@ struct Probed {
     n: u64,
     description: usize,
     what: String,
-    /// The texture's first subresource, whole.
+    /// The mip level read, whole.
     buffer: ID3D12Resource,
     image: ProbedImage,
 }
@@ -619,6 +652,12 @@ pub struct ComputeArguments {
     /// (`anaconda_memory::list::resolve::compute_passes`): its launch block
     /// (`anaconda_shader::compute_pass_launches`) and its groups.
     pub passes: Vec<MeshPass>,
+    /// The table of the program's images in [`Resolve::image_heap`], by its
+    /// GPU handle, bound at [`COMPUTE_IMAGE_ROOT`]; `None` for a program
+    /// that names none.
+    pub images: Option<u64>,
+    /// The textures of those it stores to, in the unordered access state.
+    pub stored: Vec<ID3D12Resource>,
     /// The named table slots passed over with no region, their buffer in
     /// no held commit (`anaconda_memory::list::resolve::without_unheld`,
     /// `Hatch::SlotInNoCommitPassedOver`).
@@ -626,7 +665,8 @@ pub struct ComputeArguments {
     /// What the dispatch's heap records were given
     /// (docs/shader-draw-form.md §12.4 step 52).
     pub heap_records: HeapRecordCounts,
-    /// What the program's entry assumes, for the made dispatch.
+    /// What the program's entry assumes and was given, for the made
+    /// dispatch.
     pub assumes: MadeDispatch,
 }
 
@@ -693,20 +733,28 @@ pub struct Arguments {
     /// Whether the vertex entry fetches its inputs, as the host writes
     /// the fetch (`Hatch::VertexFetchAssumed`).
     pub fetch_assumed: bool,
-    /// Whether the pixel entry interpolates, its I/J and differences
-    /// assumed (`Hatch::InterpolationAssumed`).
+    /// Whether the pixel entry interpolates or runs its pixel's whole quad,
+    /// what its wave is launched with assumed (`Hatch::InterpolationAssumed`).
     pub interpolation_assumed: bool,
     /// Whether the draw's targets' earlier contents count and are not
     /// carried (`Hatch::PlaceholderTexture`).
     pub placeholder: bool,
+    /// Whether the draw reads a texture loaded from title memory
+    /// (`Hatch::TextureLoadAssumed`).
+    pub loaded: bool,
+    /// Whether the pixel entry reads an image it was given by an
+    /// `image_sample` (`Hatch::SampleFootprintAssumed`).
+    pub footprint_assumed: bool,
     /// Whether the first render target is cleared to
     /// [`PLACEHOLDER_FILL`] before the draw: only for a placeholder draw,
     /// behind `ANACONDA_PLACEHOLDER_FILL`.
     pub fill: bool,
-    /// The pixel entry's sampled image, a table of one SRV in
-    /// [`Resolve::image_heap`] by its GPU handle, bound at [`IMAGE_ROOT`];
-    /// `None` for a pixel entry that samples nothing.
-    pub image: Option<u64>,
+    /// The tables of the images the vertex entry, or a mesh draw's waves,
+    /// and the pixel entry read, in [`Resolve::image_heap`] by their GPU
+    /// handles: bound at [`VERTEX_IMAGE_ROOT`], or the waves' at
+    /// [`COMPUTE_IMAGE_ROOT`], and at [`IMAGE_ROOT`]. `None` for an entry
+    /// that reads none.
+    pub images: [Option<u64>; 2],
 }
 
 /// Lines [`log_some`] prints in a run, at most.
@@ -1063,7 +1111,7 @@ impl Replayer {
             .map(|r| {
                 self.stale.released(r.resource, r.address);
                 if self.failed.is_none() {
-                    self.resolve.released(r.resource);
+                    self.resolve.released(r.resource, r.address);
                 }
                 r.keep
             })
@@ -1413,7 +1461,7 @@ impl Replayer {
         let list = self.commands.begin(self.gpu.queue().timeline())?.clone();
         // SAFETY: the list is open; the texture and buffer outlive the
         // wait in `submit`, and the texture is in `state`.
-        unsafe { record_copies(&list, texture, state, buffer, &[(footprint, None)]) };
+        unsafe { record_copies(&list, texture, 0, state, buffer, &[(footprint, None)]) };
         let value = self.submit_list()?;
         self.gpu.queue().timeline().wait(value, &mut self.event)
     }
@@ -1526,7 +1574,7 @@ fn log_pieces_at_end(seen_inside: bool, resolve: &dyn Resolve, ran: usize) {
 }
 
 /// Records into the open `list` a copy of each of `regions` of
-/// `texture`'s first subresource (a box of it, `None` for all of it) into
+/// `texture`'s `subresource` (a box of it, `None` for all of it) into
 /// `buffer` at its footprint. The texture is in the legacy `state` and is
 /// left in it.
 ///
@@ -1534,9 +1582,10 @@ fn log_pieces_at_end(seen_inside: bool, resolve: &dyn Resolve, ran: usize) {
 ///
 /// `list` is open, `texture` is in `state` where the copies run, and both
 /// resources outlive the list's run.
-unsafe fn record_copies(
+pub(super) unsafe fn record_copies(
     list: &ID3D12GraphicsCommandList,
     texture: &ID3D12Resource,
+    subresource: u32,
     state: D3D12_RESOURCE_STATES,
     buffer: &ID3D12Resource,
     regions: &[(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, Option<D3D12_BOX>)],
@@ -1547,7 +1596,7 @@ unsafe fn record_copies(
         pResource: unsafe { std::mem::transmute_copy(texture) },
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            SubresourceIndex: 0,
+            SubresourceIndex: subresource,
         },
     };
     let source = D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -1735,8 +1784,6 @@ struct Recorder<'a> {
 struct Set<'a> {
     pipeline: &'a Pipeline,
     arguments: &'a Arguments,
-    /// The sampled image's table and its heap.
-    image: Option<&'a (u64, ID3D12DescriptorHeap)>,
     targets: &'a [D3D12_CPU_DESCRIPTOR_HANDLE],
     depth: Option<&'a D3D12_CPU_DESCRIPTOR_HANDLE>,
     /// What [`WAVES_ROOT`] reads: a mesh pass's `waves` buffer.
@@ -1751,7 +1798,14 @@ impl Recorder<'_> {
         }
         if self.list.is_none() {
             match self.commands.begin(self.gpu.queue().timeline()) {
-                Ok(list) => self.list = Some(list.clone()),
+                Ok(list) => {
+                    if let Some(heap) = self.resolve.image_heap() {
+                        // SAFETY: the list is open; the heap is the
+                        // resolver's, live for its life.
+                        unsafe { list.SetDescriptorHeaps(&[Some(heap)]) };
+                    }
+                    self.list = Some(list.clone());
+                }
                 Err(e) => return Err(self.fail(e)),
             }
         }
@@ -1889,8 +1943,8 @@ impl Recorder<'_> {
             return;
         };
         eprintln!("[graphics] replay: {}", probe.line);
-        for (what, texture, state) in probe.textures {
-            match self.probe_texture(list, &texture, state) {
+        for (what, texture, mip, state) in probe.textures {
+            match self.probe_texture(list, &texture, mip, state) {
                 Ok((buffer, image)) => self.probes.push(Probed {
                     n: probe.n,
                     description: draw.description,
@@ -1906,12 +1960,13 @@ impl Recorder<'_> {
         }
     }
 
-    /// Records into `list` the copy of `texture`'s first subresource, in
-    /// `state` and left in it, into a new read-back buffer.
+    /// Records into `list` the copy of mip level `mip` of `texture`, one of
+    /// one slice, in `state` and left in it, into a new read-back buffer.
     fn probe_texture(
         &self,
         list: &ID3D12GraphicsCommandList,
         texture: &ID3D12Resource,
+        mip: u32,
         state: D3D12_RESOURCE_STATES,
     ) -> Result<(ID3D12Resource, ProbedImage), String> {
         // SAFETY: a live texture.
@@ -1922,7 +1977,6 @@ impl Recorder<'_> {
                 desc.Dimension.0, desc.SampleDesc.Count
             ));
         }
-        let points = probe_points(desc.Width, desc.Height);
         let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         let mut row_bytes = 0u64;
         let mut total = 0u64;
@@ -1931,7 +1985,7 @@ impl Recorder<'_> {
         unsafe {
             device.GetCopyableFootprints(
                 &desc,
-                0,
+                mip,
                 1,
                 0,
                 Some(&mut footprint),
@@ -1963,11 +2017,12 @@ impl Recorder<'_> {
         // SAFETY: the list is open; the texture is the resolver's, live
         // until the execute is settled and in `state` after the draw (see
         // `Resolve::probe`); the buffer is kept in `probes` past the wait.
-        unsafe { record_copies(list, texture, state, &buffer, &[(footprint, None)]) };
+        unsafe { record_copies(list, texture, mip, state, &buffer, &[(footprint, None)]) };
+        let height = footprint.Footprint.Height;
         let image = ProbedImage {
-            points,
+            points: probe_points(u64::from(width), height),
             width,
-            height: footprint.Footprint.Height,
+            height,
             row_pitch: footprint.Footprint.RowPitch as usize,
             texel_bytes: texel_bytes as usize,
             total: total as usize,
@@ -1979,6 +2034,22 @@ impl Recorder<'_> {
 /// The legacy state numbered `state`.
 fn state(state: u32) -> D3D12_RESOURCE_STATES {
     D3D12_RESOURCE_STATES(state as i32)
+}
+
+/// The states a barrier of `kind` moves a host texture between, which was
+/// in `held_in` and is noted in `noted` now, where the resolver knows: a
+/// title's own state may be one the texture cannot take (run 203:
+/// unordered access, which closes the list with an error), or hold a read
+/// it cannot be in (`DrawResolver`'s `held_state`). `None` for contents
+/// dropped from a state not known.
+fn moved(kind: HostBarrier, held_in: Option<u32>, noted: Option<u32>) -> Option<[u32; 2]> {
+    let after = noted.unwrap_or(kind.after());
+    let before = match kind {
+        HostBarrier::Transition { before, .. } => held_in.unwrap_or(before),
+        HostBarrier::Unordered => held_in.unwrap_or(after),
+        HostBarrier::Discard { .. } => held_in?,
+    };
+    Some([before, after])
 }
 
 /// An unordered access barrier on all of `resource`.
@@ -2056,6 +2127,10 @@ impl Host for Recorder<'_> {
 
     fn barrier(&mut self, barrier: &Barrier) -> Result<(), Unresolved> {
         self.barrier_on_host(barrier)
+    }
+
+    fn opened_unordered(&mut self, resource: u64) {
+        self.resolve.opened_unordered(resource);
     }
 
     fn clear_depth_stencil(&mut self, clear: &DepthStencilClear) -> Result<(), Unresolved> {
@@ -2270,7 +2345,6 @@ impl Recorder<'_> {
         // name the frame's shown target, so only a draw about to be made
         // asks for them.
         let arguments = self.resolve.arguments(draw)?;
-        let image = self.image(&arguments)?;
         let list = self.list()?;
         if let Some((view, _)) = &indices {
             self.read.push(view.BufferLocation);
@@ -2280,7 +2354,6 @@ impl Recorder<'_> {
         let set = Set {
             pipeline: &pipeline,
             arguments: &arguments,
-            image: image.as_ref(),
             targets: &targets,
             depth: depth.as_ref(),
             waves: arguments.memory,
@@ -2308,6 +2381,8 @@ impl Recorder<'_> {
             fetch_assumed: arguments.fetch_assumed,
             interpolation_assumed: arguments.interpolation_assumed,
             placeholder: arguments.placeholder,
+            loaded: arguments.loaded,
+            footprint_assumed: arguments.footprint_assumed,
             mesh_launch_assumed: false,
             mesh_indirect_assumed: false,
         })
@@ -2327,7 +2402,6 @@ impl Recorder<'_> {
         let compute = pipeline.waves.clone().ok_or(Unresolved::PipelineNotMade)?;
         let (targets, depth) = self.targets(mesh)?;
         let arguments = self.resolve.mesh_arguments(mesh)?;
-        let image = self.image(&arguments.draw)?;
         let list = self.list()?;
         let waves = &arguments.waves;
         // SAFETY: a live buffer, held by the resolver until the list ran.
@@ -2346,6 +2420,10 @@ impl Recorder<'_> {
                 list.SetComputeRootShaderResourceView(COMPUTE_MEMORY_ROOT, arguments.draw.memory);
                 list.SetComputeRootShaderResourceView(COMPUTE_LAUNCH_ROOT, pass.launch);
                 list.SetComputeRootShaderResourceView(COMPUTE_MEMORY1_ROOT, arguments.draw.memory1);
+                if let Some(ptr) = arguments.draw.images[0] {
+                    let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr };
+                    list.SetComputeRootDescriptorTable(COMPUTE_IMAGE_ROOT, table);
+                }
                 list.Dispatch(pass.groups * GROUP_WAVES as u32, 1, 1);
                 list.ResourceBarrier(&[transition(
                     waves,
@@ -2357,12 +2435,14 @@ impl Recorder<'_> {
                 launch: pass.launch,
                 // A placeholder target is filled once, before the first pass.
                 fill: arguments.draw.fill && n == 0,
+                // The vertex stage is the assembly entry, which reads no
+                // image: the waves' table is bound above.
+                images: [None, arguments.draw.images[1]],
                 ..arguments.draw
             };
             let set = Set {
                 pipeline: &pipeline,
                 arguments: &pass_arguments,
-                image: image.as_ref(),
                 targets: &targets,
                 depth: depth.as_ref(),
                 waves: at,
@@ -2389,6 +2469,8 @@ impl Recorder<'_> {
             fetch_assumed: false,
             interpolation_assumed: arguments.draw.interpolation_assumed,
             placeholder: arguments.draw.placeholder,
+            loaded: arguments.draw.loaded,
+            footprint_assumed: arguments.draw.footprint_assumed,
             mesh_launch_assumed: true,
             mesh_indirect_assumed: false,
         })
@@ -2402,7 +2484,8 @@ impl Recorder<'_> {
     /// goes from the common state to unordered access and back, after a
     /// UAV barrier on it, so the reads after the dispatch see its writes;
     /// it is in the common state first, as
-    /// [`Recorder::split_before_writing`] makes sure.
+    /// [`Recorder::split_before_writing`] makes sure. Each texture the
+    /// program stores to gets a UAV barrier of its own after the passes.
     ///
     /// The `waves` buffer is not cleared: each wave's thread fills its
     /// whole state from the launch block before it runs.
@@ -2426,6 +2509,8 @@ impl Recorder<'_> {
             waves,
             stops,
             passes,
+            images,
+            stored,
             slots_passed_over,
             heap_records,
             assumes,
@@ -2464,6 +2549,7 @@ impl Recorder<'_> {
                     ),
                 ]
             })
+            .chain(stored.iter().map(unordered))
             .collect();
         // SAFETY: a live buffer, held by the resolver until the list ran.
         let at = unsafe { waves.GetGPUVirtualAddress() };
@@ -2488,6 +2574,10 @@ impl Recorder<'_> {
                 list.SetComputeRootUnorderedAccessView(root, at);
             }
             list.SetComputeRootUnorderedAccessView(COMPUTE_STOPS_ROOT, stops);
+            if let Some(ptr) = images {
+                let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr };
+                list.SetComputeRootDescriptorTable(COMPUTE_IMAGE_ROOT, table);
+            }
             if let Some(tables) = &pipeline.tables {
                 tables.bind(&list);
             }
@@ -2534,22 +2624,6 @@ impl Recorder<'_> {
             None => None,
         };
         Ok((targets, depth))
-    }
-
-    /// The sampled image's table in `arguments` with the heap it lies in.
-    /// A resolver that gives an image gives its heap; a draw that samples
-    /// with no heap to bind is refused, never made with t2 unbound.
-    fn image(
-        &self,
-        arguments: &Arguments,
-    ) -> Result<Option<(u64, ID3D12DescriptorHeap)>, Unresolved> {
-        match arguments.image {
-            None => Ok(None),
-            Some(ptr) => Ok(Some((
-                ptr,
-                self.resolve.image_heap().ok_or(Unresolved::Host)?,
-            ))),
-        }
     }
 
     /// Sets on `list` all the graphics state a draw of `draw` reads but
@@ -2608,12 +2682,14 @@ impl Recorder<'_> {
             list.SetGraphicsRootUnorderedAccessView(VERTEX_STOPS_ROOT, arguments.vertex_stops);
             list.SetGraphicsRootUnorderedAccessView(PIXEL_STOPS_ROOT, arguments.pixel_stops);
             list.SetGraphicsRootUnorderedAccessView(GEOMETRY_STOPS_ROOT, arguments.geometry_stops);
-            if let Some((ptr, heap)) = set.image {
-                list.SetDescriptorHeaps(&[Some(heap.clone())]);
-                list.SetGraphicsRootDescriptorTable(
-                    IMAGE_ROOT,
-                    D3D12_GPU_DESCRIPTOR_HANDLE { ptr: *ptr },
-                );
+            for (root, table) in [VERTEX_IMAGE_ROOT, IMAGE_ROOT]
+                .into_iter()
+                .zip(arguments.images)
+            {
+                if let Some(ptr) = table {
+                    let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr };
+                    list.SetGraphicsRootDescriptorTable(root, table);
+                }
             }
             list.OMSetRenderTargets(
                 targets.len() as u32,
@@ -2657,27 +2733,20 @@ impl Recorder<'_> {
     /// [`Host::barrier`].
     fn barrier_on_host(&mut self, barrier: &Barrier) -> Result<(), Unresolved> {
         // Asked before `resource`, which notes the state the barrier leaves.
-        // A made texture always has a noted state (`DrawResolver::view`
-        // notes it before making one), so the `Discard` arm below cannot
-        // fail after `resource` noted the new state.
+        // A made texture always has a noted state (the resolver's
+        // `texture_for` notes it with the texture, under one lock), so a
+        // `Discard` cannot be refused after `resource` noted the new state.
         let held_in = self.resolve.state(barrier.resource);
         let resource = match self.resolve.resource(barrier).ok_or(Unresolved::Resource)? {
             Held::Made(resource) => resource,
             Held::NotYet => return Ok(()),
         };
-        let host = match barrier.kind {
-            // From the state the host texture is in, where known: the
-            // title's before state may be one the texture cannot take (run
-            // 203: unordered access, which closes the list with an error).
-            HostBarrier::Transition { before, after } => match held_in.unwrap_or(before) {
-                before if before == after => return Ok(()),
-                before => transition(&resource, state(before), state(after)),
-            },
-            HostBarrier::Unordered => unordered(&resource),
-            HostBarrier::Discard { after } => match held_in.ok_or(Unresolved::Resource)? {
-                before if before == after => return Ok(()),
-                before => transition(&resource, state(before), state(after)),
-            },
+        let noted = self.resolve.state(barrier.resource);
+        let [before, after] = moved(barrier.kind, held_in, noted).ok_or(Unresolved::Resource)?;
+        let host = match after {
+            after if before != after => transition(&resource, state(before), state(after)),
+            barrier::STATE_UNORDERED_ACCESS => unordered(&resource),
+            _ => return Ok(()),
         };
         let list = self.list()?;
         // SAFETY: the list is open; the resource is the resolver's, live
@@ -2693,17 +2762,24 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    use super::{log_pieces_at_end, note_failure, note_refused, reads_in, Resolve, Unresolved};
+    use super::{
+        barrier, log_pieces_at_end, moved, note_failure, note_refused, reads_in, HostBarrier,
+        Resolve, Unresolved, Viewed,
+    };
     use crate::compile_queue::Tier;
     use crate::urgent::UrgentMarks;
+    use anaconda_memory::list::view::RESOURCE_DESC_BYTES;
 
     /// A resolver that keeps the last program and description marked
-    /// urgent, each plus one so 0 is none, and the last tier each got.
+    /// urgent, each plus one so 0 is none, the last tier each got, the last
+    /// resource put in unordered access and the last viewed.
     #[derive(Default)]
     struct Marks {
         program: AtomicUsize,
         description: AtomicUsize,
         tiers: std::sync::Mutex<[Option<Tier>; 2]>,
+        opened: AtomicUsize,
+        viewed: AtomicUsize,
     }
 
     impl Resolve for Marks {
@@ -2716,11 +2792,38 @@ mod tests {
             self.description.store(description + 1, Ordering::Relaxed);
             self.tiers.lock().unwrap()[1] = Some(tier);
         }
+
+        fn opened_unordered(&self, resource: u64) {
+            self.opened.store(resource as usize, Ordering::Relaxed);
+        }
+
+        fn texture_viewed(&self, viewed: &Viewed) {
+            self.viewed
+                .store(viewed.resource as usize, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn a_barrier_moves_a_texture_from_and_to_the_states_the_resolver_knows() {
+        let (before, after) = (barrier::STATE_RENDER_TARGET, barrier::STATE_TEXTURE_READ);
+        let held = after & !barrier::STATE_DEPTH_READ;
+        let uav = barrier::STATE_UNORDERED_ACCESS;
+        let transition = HostBarrier::Transition { before, after };
+        assert_eq!(moved(transition, None, None), Some([before, after]));
+        assert_eq!(moved(transition, Some(uav), Some(held)), Some([uav, held]));
+        let discard = HostBarrier::Discard { after };
+        assert_eq!(moved(discard, None, Some(held)), None);
+        assert_eq!(moved(discard, Some(uav), Some(held)), Some([uav, held]));
+        // A write's barrier on a texture still in another state moves it.
+        let write = HostBarrier::Unordered;
+        assert_eq!(moved(write, None, None), Some([uav, uav]));
+        assert_eq!(moved(write, Some(before), Some(uav)), Some([before, uav]));
     }
 
     /// The product hands the replayer its resolver as an `Arc` behind a
-    /// box (§12.4 step 39): an urgent mark must reach the resolver, not
-    /// the trait's default that does nothing.
+    /// box (§12.4 step 39): an urgent mark, a resource put in unordered
+    /// access and one viewed must reach the resolver, not the trait's
+    /// default that does nothing.
     #[test]
     fn a_shared_resolver_is_handed_its_urgent_marks() {
         let marks = Arc::new(Marks::default());
@@ -2734,6 +2837,14 @@ mod tests {
             [Some(Tier::Urgent), Some(Tier::MeshRefused)],
             "each tier reaches the resolver"
         );
+        resolve.opened_unordered(9);
+        assert_eq!(marks.opened.load(Ordering::Relaxed), 9);
+        resolve.texture_viewed(&Viewed {
+            resource: 11,
+            address: 0,
+            desc: [0; RESOURCE_DESC_BYTES],
+        });
+        assert_eq!(marks.viewed.load(Ordering::Relaxed), 11);
     }
 
     /// A draw's or mesh dispatch's refusal while its pipeline compiles

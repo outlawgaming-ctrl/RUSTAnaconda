@@ -90,22 +90,8 @@ fn copied_len(len: u64) -> Option<usize> {
 /// not the run.
 #[cfg(windows)]
 pub(crate) fn title_bytes(address: u64, len: u64) -> Option<Vec<u8>> {
-    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut bytes = vec![0u8; copied_len(len)?];
-    let mut read = 0;
-    // SAFETY: a copy into `bytes`, of its length; an unreadable source is
-    // the call's failure.
-    let copied = unsafe {
-        ReadProcessMemory(
-            GetCurrentProcess(),
-            address as *const _,
-            bytes.as_mut_ptr().cast(),
-            bytes.len(),
-            &mut read,
-        )
-    };
-    (copied != 0 && read == bytes.len()).then_some(bytes)
+    anaconda_watch::read_memory(address, &mut bytes).then_some(bytes)
 }
 
 /// As on Windows, for the tests elsewhere: they name only their own
@@ -1099,10 +1085,9 @@ fn draw_said(
         (Ok(Some(_)), TOPOLOGY_RECTANGLE) => ", geometry made for a rectangle list".to_string(),
         (Ok(Some(_)), _) => ", setup geometry made for a triangle list".to_string(),
     };
-    // The pixel's I/J and differences rest on assumptions, counted per
+    // What the pixel's wave is launched with rests on assumptions, counted per
     // made draw (`Hatch::InterpolationAssumed`).
-    let interpolates = pixel.as_ref().is_some_and(|p| p.setup.is_some());
-    let assumed = if interpolates {
+    let assumed = if pixel.as_ref().is_some_and(|p| p.launch_assumed()) {
         ", interpolation assumed"
     } else {
         ""
@@ -1342,8 +1327,8 @@ fn draw_pipeline<'a>(
         ],
         stop_names: [&stop_names[0], &stop_names[1]],
         fetch,
-        interpolates: pixel.as_ref().is_some_and(|p| p.setup.is_some()),
-        image: pixel.as_ref().and_then(|p| p.image),
+        interpolates: pixel.as_ref().is_some_and(|p| p.launch_assumed()),
+        images: [&vertex.images, pixel.as_ref().map_or(&[], |p| &p.images)],
         mesh: vertex
             .mesh
             .as_ref()
@@ -1456,6 +1441,7 @@ fn host_program(entry: ComputeEntry, dumped: bool) -> ComputeProgram {
         hlsl: entry.hlsl,
         launch: entry.launch,
         table_slots: entry.table_slots,
+        images: entry.images,
         program: entry.program,
         wave_dwords: entry.wave_dwords,
         waves_a_group: entry.waves_a_group,
@@ -1470,6 +1456,8 @@ fn host_program(entry: ComputeEntry, dumped: bool) -> ComputeProgram {
             depth_assumed: entry.depth_assumed,
             past_bound_zero: entry.past_bound_zero,
             lds_assumed: entry.lds_assumed,
+            placeholder: false,
+            loaded: false,
         },
     }
 }
@@ -1865,10 +1853,8 @@ static COMPUTE_TALLY: Mutex<ComputeTally> = Mutex::new(ComputeTally::new());
 /// told once a program, with the lock free. The entry itself waits for the
 /// first dispatch that asks for it, and the code of one that has an entry is
 /// kept for that in [`COMPUTE_CODES`] (docs/shader-draw-form.md §12.4 step
-/// 76). It is lowered here as well when `surveyed`, to say what stops it, or
-/// when the run's GPU makes pipelines at creation, to count one it lacks: its
-/// form then knows a refusal of the lowering too. With it, at that first
-/// time, the line on its entry when lowered here or why it has none, and a
+/// 76). It is lowered here as well when `surveyed`, to say what stops it.
+/// With it, at that first time, the line on its entry when lowered here or why it has none, and a
 /// short line on its launch (threads a group, user-SGPR rows by kind, the
 /// launch map), with an entry or not, so a run shows them without
 /// `ANACONDA_SHADER_SURVEY` (compute replay plan E). Past the first
@@ -1879,7 +1865,7 @@ static COMPUTE_TALLY: Mutex<ComputeTally> = Mutex::new(ComputeTally::new());
 /// docs/shader-draw-form.md §12.4 step 18).
 fn compute_form(program: usize, code: &[u8], surveyed: bool) -> (ComputeForm, Vec<String>) {
     first_seen_unlocked(&COMPUTE_FORMS, program, |&program| {
-        let entry = if surveyed || pipelines_at_creation() {
+        let entry = if surveyed {
             Some(compute_entry(code, step_limits()))
         } else {
             compute_refusal(code).map(Err)
@@ -3098,18 +3084,25 @@ pub(crate) mod tests {
         assert_eq!(pipeline.stop_slots[2], GeometryStop::ALL.len());
         let pipeline = draw_pipeline(&flat, None, &triangles, &carried, None, &no_names);
         assert!(!pipeline.interpolates);
-        assert_eq!(pipeline.image, None);
-        // It carries where the pixel entry loads its sampled image.
-        let site = anaconda_shader::ImageSite {
-            sgpr: 0,
-            paired: false,
-            offset: 0x20,
-        };
-        let mut sampling = entry(None);
-        sampling.image = Some(site);
-        let sampling = entries(Held::new(entry(None)), Some(Held::new(sampling)));
+        // One that runs its pixel's whole quad, whatever it reads, is launched
+        // with an EXEC that is assumed.
+        let swizzling = [0xd8d4_80f5, 0x0300_0002, 0xbf81_0000];
+        let quad =
+            anaconda_shader::lower_quad(&swizzling, 1, anaconda_shader::container::PIXEL_LAUNCH);
+        let mut alone = entry(None);
+        alone.stops = quad.stops().to_vec();
+        let quad = entries(Held::new(entry(None)), Some(Held::new(alone)));
+        let pipeline = draw_pipeline(&quad, None, &triangles, &carried, None, &no_names);
+        assert!(pipeline.interpolates);
+        assert_eq!(pipeline.images, [&[]; 2]);
+        // It carries where each entry loads its images' T#s.
+        let [read, sampled] = [0x40, 0x20].map(|offset| image(offset, false));
+        let [mut reading, mut sampling] = [entry(None), entry(None)];
+        reading.images = vec![read];
+        sampling.images = vec![sampled];
+        let sampling = entries(Held::new(reading), Some(Held::new(sampling)));
         let pipeline = draw_pipeline(&sampling, None, &triangles, &carried, None, &no_names);
-        assert_eq!(pipeline.image, Some(site));
+        assert_eq!(pipeline.images, [&[read], &[sampled]]);
     }
 
     /// [`described_stream`] of the depth format `depth` under a rectangle
@@ -3406,6 +3399,20 @@ pub(crate) mod tests {
         assert_eq!(bound(u64::MAX), usize::MAX, "saturated");
     }
 
+    /// An image of the T# at byte `offset` from launch SGPR 0's address.
+    fn image(offset: u32, stored: bool) -> anaconda_shader::ImageUse {
+        let site = anaconda_shader::ImageSite {
+            sgpr: 0,
+            paired: false,
+            offset,
+        };
+        anaconda_shader::ImageUse {
+            site,
+            stored,
+            sampled: false,
+        }
+    }
+
     /// A draw entry of `text`, a mesh entry's with `waves` when given.
     fn text_entry(text: &str, waves: Option<&str>) -> DrawEntry {
         DrawEntry {
@@ -3415,7 +3422,7 @@ pub(crate) mod tests {
             user_sgprs: Err(LaunchRefusal::NotRead),
             setup: None,
             fetch: None,
-            image: None,
+            images: Vec::new(),
             unwritten: Vec::new(),
             mesh: waves.map(|waves| anaconda_shader::container::MeshEntry {
                 waves_hlsl: waves.to_string(),
@@ -3613,6 +3620,7 @@ pub(crate) mod tests {
                 stop_names: vec!["the step limit".to_string()],
                 launch: launch.clone(),
                 table_slots: vec![(1, 2)],
+                images: vec![image(0x40, true)],
                 program: vec![1, 2],
                 wave_dwords: 9,
                 waves_a_group: 2,
@@ -3628,6 +3636,7 @@ pub(crate) mod tests {
                 hlsl: "entry".to_string(),
                 launch: launch.clone(),
                 table_slots: vec![(1, 2)],
+                images: vec![image(0x40, true)],
                 program: vec![1, 2],
                 wave_dwords: 9,
                 waves_a_group: 2,
@@ -3642,46 +3651,12 @@ pub(crate) mod tests {
                     depth_assumed,
                     past_bound_zero,
                     lds_assumed,
+                    placeholder: false,
+                    loaded: false,
                 },
             };
             assert_eq!(host_program(entry, true), program);
         }
-    }
-
-    #[test]
-    fn a_program_only_the_lowering_refuses_is_missing_where_pipelines_are_made_at_creation() {
-        // A T# through the launch SGPRs, a constant S#, then the sample,
-        // which no compute entry has.
-        const SAMPLES: [u32; 13] = [
-            0xbe81_0380,
-            0xf40c_0100,
-            0xfa00_0020,
-            0xbe90_03ff,
-            0x400,
-            0xbe91_03ff,
-            0x00c0_0000,
-            0xbe92_03ff,
-            0x18f0_0000,
-            0xbe93_0380,
-            0xf080_0308,
-            0x0081_0b02,
-            ENDPGM,
-        ];
-        let hatches = Arc::new(anaconda_measure::HatchTally::new());
-        let gpu = Arc::new(MakesDraws);
-        let run = anaconda_native::RunContext::new(0, Arc::clone(&hatches), Some(gpu));
-        // Two distinct codes, so each is a program of its own.
-        let form = |step: u32| {
-            let code = one_wave_compute(&[&[step], &SAMPLES[..]].concat());
-            let (_, compute) = of_compute(&compute_description(&code));
-            compute.expect("read").0.form
-        };
-        let made_there = anaconda_native::with_current(&run, || form(0xbf80_0000));
-        assert_eq!(made_there, recorded::ComputeForm::Undescribed);
-        assert_eq!(hatches.get(Hatch::PipelineMissing), 1);
-        // Elsewhere its first dispatch finds out.
-        assert_eq!(form(0xbf80_0001), recorded::ComputeForm::Waves);
-        assert_eq!(hatches.get(Hatch::PipelineMissing), 1);
     }
 
     #[test]

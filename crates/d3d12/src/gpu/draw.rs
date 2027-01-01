@@ -27,11 +27,12 @@ use anaconda_pipeline::launch::StageMap;
 use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
 use anaconda_shader::container::compute_entry_wide;
 use anaconda_shader::{
-    declared_parameters, fxc_takes, shape_table_entries, tables_in_buffers, GroupForm,
+    declared_parameters, fxc_takes, shape_table_entries, tables_in_buffers, GroupForm, ImageUse,
     COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, COMPUTE_STOPS, ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS,
-    IMAGE_REGISTER, MEMORY1_REGISTER, PIXEL_PROFILE, PIXEL_STOPS, PROFILE, SHAPE_ARGS_REGISTER,
-    SHAPE_ROWS_REGISTER, VERTEX_PROFILE, VERTEX_STOPS, WAVES_REGISTER, WRITABLE_MEMORY1_REGISTER,
-    WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER, WRITABLE_MEMORY_REGISTERS,
+    IMAGES_READ, IMAGES_STORED, IMAGE_REGISTER, MEMORY1_REGISTER, PIXEL_PROFILE, PIXEL_STOPS,
+    PROFILE, SHAPE_ARGS_REGISTER, SHAPE_ROWS_REGISTER, VERTEX_PROFILE, VERTEX_STOPS,
+    WAVES_REGISTER, WRITABLE_IMAGE_REGISTER, WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER,
+    WRITABLE_MEMORY_REGISTER, WRITABLE_MEMORY_REGISTERS,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{c_void, CString};
@@ -60,9 +61,9 @@ pub const PIXEL_STOPS_ROOT: u32 = 3;
 /// The geometry entry's `stops` (design/rect-list.md §5,
 /// docs/shader-draw-form.md §11.5).
 pub const GEOMETRY_STOPS_ROOT: u32 = 4;
-/// The pixel entry's sampled image, a table of one SRV at
+/// The images the pixel entry reads, a table of [`IMAGES_READ`] SRVs from
 /// [`IMAGE_REGISTER`] in a shader-visible heap; bound only for a draw
-/// whose pixel entry samples.
+/// whose pixel entry reads one.
 pub const IMAGE_ROOT: u32 = 5;
 /// `memory1` ([`MEMORY1_REGISTER`]), the draw's second region of title
 /// memory: a descriptor table's, read where the first region gives
@@ -72,6 +73,9 @@ pub const MEMORY1_ROOT: u32 = 6;
 /// pass left, read by its assembly entry; a draw that is not a mesh draw
 /// binds `memory` there, as no entry of it reads the register.
 pub const WAVES_ROOT: u32 = 7;
+/// The images the vertex entry reads, as [`IMAGE_ROOT`]'s are the pixel
+/// entry's.
+pub const VERTEX_IMAGE_ROOT: u32 = 8;
 
 /// The root parameters of [`compute_root_signature`], by index: the
 /// wave form's bindings (`anaconda_shader::Lowered::hlsl`).
@@ -81,10 +85,10 @@ pub const COMPUTE_WAVES_ROOT: u32 = 0;
 pub const COMPUTE_MEMORY_ROOT: u32 = 1;
 /// `launch` (t1).
 pub const COMPUTE_LAUNCH_ROOT: u32 = 2;
-/// The sampled image's table (t2), which a program that samples declares
-/// and reads only while the launch block's image header says it is
-/// bound; a mesh pass binds none, as a mesh program that samples has no
-/// compute entry.
+/// The images' table: the [`IMAGES_READ`] a program may read, then, of a
+/// signature that stores, the [`IMAGES_STORED`] it may store to
+/// ([`WRITABLE_IMAGE_REGISTER`]). A program touches one only while the
+/// launch block says it is given; a program that names none binds no table.
 pub const COMPUTE_IMAGE_ROOT: u32 = 3;
 /// `memory1` (t3).
 pub const COMPUTE_MEMORY1_ROOT: u32 = 4;
@@ -246,10 +250,11 @@ fn shader_model_6(device: &ID3D12Device) -> bool {
 /// for every stage; and each stage's `stops`, a UAV in the root seen by
 /// that stage alone, the geometry entry's bound only for a pipeline with a
 /// geometry entry: a rectangle list, or a triangle list whose pixel
-/// interpolates; the pixel entry's sampled image, a table of one SRV
+/// interpolates; the pixel entry's images, a table of SRVs
 /// ([`IMAGE_ROOT`]); `memory1` ([`MEMORY1_ROOT`]), a second region's
-/// dwords raw, as `memory`; and a mesh draw's `waves` ([`WAVES_ROOT`]),
-/// for the vertex stage.
+/// dwords raw, as `memory`; a mesh draw's `waves` ([`WAVES_ROOT`]),
+/// for the vertex stage; and the vertex entry's images
+/// ([`VERTEX_IMAGE_ROOT`]).
 pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
     let parameter = |kind, register, visibility| D3D12_ROOT_PARAMETER {
         ParameterType: kind,
@@ -262,19 +267,20 @@ pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, Stri
         ShaderVisibility: visibility,
     };
     let (srv, uav) = (D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV);
-    let image = image_range();
+    let images = &[image_range()];
     // In the order of MEMORY_ROOT, LAUNCH_ROOT, VERTEX_STOPS_ROOT,
-    // PIXEL_STOPS_ROOT, GEOMETRY_STOPS_ROOT, IMAGE_ROOT, MEMORY1_ROOT and
-    // WAVES_ROOT.
+    // PIXEL_STOPS_ROOT, GEOMETRY_STOPS_ROOT, IMAGE_ROOT, MEMORY1_ROOT,
+    // WAVES_ROOT and VERTEX_IMAGE_ROOT.
     let parameters = [
         parameter(srv, 0, D3D12_SHADER_VISIBILITY_ALL),
         parameter(srv, 1, D3D12_SHADER_VISIBILITY_ALL),
         parameter(uav, VERTEX_STOPS.into(), D3D12_SHADER_VISIBILITY_VERTEX),
         parameter(uav, PIXEL_STOPS.into(), D3D12_SHADER_VISIBILITY_PIXEL),
         parameter(uav, GEOMETRY_STOPS.into(), D3D12_SHADER_VISIBILITY_GEOMETRY),
-        image_table(&image),
+        image_table(images, D3D12_SHADER_VISIBILITY_PIXEL),
         parameter(srv, MEMORY1_REGISTER.into(), D3D12_SHADER_VISIBILITY_ALL),
         parameter(srv, WAVES_REGISTER.into(), D3D12_SHADER_VISIBILITY_VERTEX),
+        image_table(images, D3D12_SHADER_VISIBILITY_VERTEX),
     ];
     let desc = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: parameters.len() as u32,
@@ -289,7 +295,7 @@ pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, Stri
 /// The root signature of the wave form's compute entries
 /// (`anaconda_shader::Lowered::hlsl`), a mesh pass's included: `waves`
 /// (u0, [`COMPUTE_WAVES_ROOT`]), `memory` (t0) and `launch` (t1), the
-/// sampled image's table (t2, [`COMPUTE_IMAGE_ROOT`]) and `memory1` (t3),
+/// images' table ([`COMPUTE_IMAGE_ROOT`]) and `memory1` (t3),
 /// then a compute program's writable `memory` and `memory1` (u1, u2),
 /// `stops` (u3) and writable `memory2` (u4), a compute entry's
 /// `shape_rows` and `shape_args` (t5, t6) when its shape tables are read
@@ -300,11 +306,17 @@ pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, Stri
 /// writable buffer, `memory3` to `memory7` (u5 to u9,
 /// [`COMPUTE_WRITABLE_MEMORY_ROOTS`]): 31 dwords with eight.
 ///
+/// The table holds the images an entry reads, and after them, only when
+/// it `stores`, those it stores to: binding tier 2 wants every
+/// unordered-access view a signature declares bound, and an entry that
+/// names no image binds no table.
+///
 /// Panics when `regions` is not [`COMPUTE_REGIONS_FIRST`] to
 /// [`COMPUTE_REGIONS`].
 pub fn compute_root_signature(
     device: &ID3D12Device,
     regions: usize,
+    stores: bool,
 ) -> Result<ID3D12RootSignature, String> {
     assert!(
         (COMPUTE_REGIONS_FIRST..=COMPUTE_REGIONS).contains(&regions),
@@ -321,9 +333,8 @@ pub fn compute_root_signature(
         ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
     };
     let (srv, uav) = (D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV);
-    let range = image_range();
-    let mut image = image_table(&range);
-    image.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    let ranges = [image_range(), writable_image_range()];
+    let ranges = &ranges[..1 + usize::from(stores)];
     // In the order of COMPUTE_WAVES_ROOT, COMPUTE_MEMORY_ROOT,
     // COMPUTE_LAUNCH_ROOT, COMPUTE_IMAGE_ROOT, COMPUTE_MEMORY1_ROOT,
     // COMPUTE_WRITABLE_MEMORY_ROOT, COMPUTE_WRITABLE_MEMORY1_ROOT,
@@ -334,7 +345,7 @@ pub fn compute_root_signature(
         parameter(uav, 0),
         parameter(srv, 0),
         parameter(srv, 1),
-        image,
+        image_table(ranges, D3D12_SHADER_VISIBILITY_ALL),
         parameter(srv, MEMORY1_REGISTER),
         parameter(uav, WRITABLE_MEMORY_REGISTER),
         parameter(uav, WRITABLE_MEMORY1_REGISTER),
@@ -379,29 +390,44 @@ pub fn compute_pipeline(
         .map_err(|e| refused(device, "compute pipeline", &e))
 }
 
-/// The one SRV at [`IMAGE_REGISTER`] a sampling pixel entry reads.
-pub fn image_range() -> D3D12_DESCRIPTOR_RANGE {
+/// The SRVs from [`IMAGE_REGISTER`] on of the images an entry reads.
+fn image_range() -> D3D12_DESCRIPTOR_RANGE {
     D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        NumDescriptors: 1,
+        NumDescriptors: IMAGES_READ as u32,
         BaseShaderRegister: IMAGE_REGISTER.into(),
         RegisterSpace: 0,
         OffsetInDescriptorsFromTableStart: 0,
     }
 }
 
-/// A pixel-visible table parameter of the one range `range`, which must
-/// outlive the parameter's use.
-pub fn image_table(range: &D3D12_DESCRIPTOR_RANGE) -> D3D12_ROOT_PARAMETER {
+/// The UAVs from [`WRITABLE_IMAGE_REGISTER`] on of the images a compute
+/// entry stores to: the descriptors after [`image_range`]'s in the table.
+fn writable_image_range() -> D3D12_DESCRIPTOR_RANGE {
+    D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+        NumDescriptors: IMAGES_STORED as u32,
+        BaseShaderRegister: WRITABLE_IMAGE_REGISTER.into(),
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: IMAGES_READ as u32,
+    }
+}
+
+/// A table parameter of `ranges`, which must outlive the parameter's use,
+/// seen by `stages`.
+fn image_table(
+    ranges: &[D3D12_DESCRIPTOR_RANGE],
+    stages: D3D12_SHADER_VISIBILITY,
+) -> D3D12_ROOT_PARAMETER {
     D3D12_ROOT_PARAMETER {
         ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
         Anonymous: D3D12_ROOT_PARAMETER_0 {
             DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
-                NumDescriptorRanges: 1,
-                pDescriptorRanges: range,
+                NumDescriptorRanges: ranges.len() as u32,
+                pDescriptorRanges: ranges.as_ptr(),
             },
         },
-        ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        ShaderVisibility: stages,
     }
 }
 
@@ -882,19 +908,23 @@ impl Source<'_> {
 /// pipeline of its waves.
 type Made = (ID3D12PipelineState, Option<ID3D12PipelineState>);
 
+/// The compute root signatures of one number of regions: of an entry that
+/// stores to no image, then of one that does ([`compute_root_signature`]).
+type ComputeRoots = [ID3D12RootSignature; 2];
+
 /// The draw pipelines a run has made, each made once: the entries compiled
 /// once each, over one root signature.
 pub struct DrawPipelines {
     device: ID3D12Device,
     /// The root signature, or why the device makes no draw pipelines.
     root: Result<ID3D12RootSignature, String>,
-    /// The compute root signature of mesh pipelines' waves and of compute
+    /// The compute root signatures of mesh pipelines' waves and of compute
     /// entries of three regions, or why the device makes no mesh
     /// pipelines.
-    compute_root: Result<ID3D12RootSignature, String>,
-    /// The compute root signature of wide compute entries
+    compute_roots: Result<ComputeRoots, String>,
+    /// The compute root signatures of wide compute entries
     /// ([`COMPUTE_REGIONS`] regions), or why the device has none.
-    compute_root_wide: Result<ID3D12RootSignature, String>,
+    compute_roots_wide: Result<ComputeRoots, String>,
     /// Each entry compiled, or the compiler's refusal, so a refused entry
     /// many pipelines share is compiled once; or being compiled aside.
     /// With each, whether DXC compiles it.
@@ -1031,6 +1061,9 @@ pub struct ComputeFacts {
     /// The descriptor table slots its launch rows name, root parameter and
     /// slot, once each: where a dispatch's buffers are read from.
     pub table_slots: Vec<(u8, u16)>,
+    /// The images it reads, then those it stores to, the same in its wide
+    /// entry (`anaconda_memory::ComputeProgram::images`).
+    pub images: Vec<ImageUse>,
     /// The program's dwords, surveyed for [`ComputeFacts::non_buffer_slots`].
     pub program: Vec<u32>,
     /// The survey's slots once made: none until a dispatch needs it.
@@ -1131,6 +1164,12 @@ impl ShapeTableBuffer {
 const SHAPE_ROW_DWORDS: usize = 2;
 
 impl ComputeFacts {
+    /// Its entry's one of `roots`.
+    fn root(&self, roots: &ComputeRoots) -> ID3D12RootSignature {
+        let stores = self.images.iter().any(|image| image.stored);
+        roots[usize::from(stores)].clone()
+    }
+
     /// The rows and arguments of the program's shape tables in buffers,
     /// both 0 for none.
     fn table_counts(&self) -> [usize; 2] {
@@ -1199,16 +1238,15 @@ impl DrawPipelines {
             }
             root_signature(&device)
         });
-        let compute_root = match &root {
-            Ok(_) => compute_root_signature(&device, COMPUTE_REGIONS_FIRST),
-            Err(e) => Err(e.clone()),
+        let compute_roots_of = |regions| -> Result<ComputeRoots, String> {
+            root.as_ref().map_err(Clone::clone)?;
+            let root = |stores| compute_root_signature(&device, regions, stores);
+            Ok([root(false)?, root(true)?])
         };
-        let compute_root_wide = match &root {
-            Ok(_) => compute_root_signature(&device, COMPUTE_REGIONS),
-            Err(e) => Err(e.clone()),
-        };
+        let compute_roots = compute_roots_of(COMPUTE_REGIONS_FIRST);
+        let compute_roots_wide = compute_roots_of(COMPUTE_REGIONS);
         // Said once here: `widen` refuses every dispatch that wants it.
-        if let (Ok(_), Err(e)) = (&compute_root, &compute_root_wide) {
+        if let (Ok(_), Err(e)) = (&compute_roots, &compute_roots_wide) {
             eprintln!(
                 "[graphics] the {COMPUTE_REGIONS}-region compute root signature: {e}; no program gets a wide entry"
             );
@@ -1221,8 +1259,8 @@ impl DrawPipelines {
         DrawPipelines {
             device,
             root,
-            compute_root,
-            compute_root_wide,
+            compute_roots,
+            compute_roots_wide,
             compiled: HashMap::new(),
             code: CodeStore::new(switch_bound(
                 COMPILED_CODE_SWITCH,
@@ -1615,9 +1653,10 @@ impl DrawPipelines {
             Some(state) => Some(WavesPipeline {
                 state,
                 root: self
-                    .compute_root
-                    .clone()
-                    .map_err(|_| Unresolved::PipelineNotMade)?,
+                    .compute_roots
+                    .as_ref()
+                    .map_err(|_| Unresolved::PipelineNotMade)?[0]
+                    .clone(),
             }),
         };
         Ok(Pipeline {
@@ -1643,14 +1682,14 @@ impl DrawPipelines {
         program: usize,
         descriptions: &dyn Descriptions,
     ) -> Result<(Pipeline, Arc<ComputeFacts>), Unresolved> {
-        let root = self
-            .compute_root
+        let roots = self
+            .compute_roots
             .clone()
             .map_err(|_| Unresolved::PipelineNotMade)?;
         // `waited`: this dispatch is the first that finds it made.
         let found = |made: &Result<ComputeMade, ()>, waited| match made {
             Ok((state, facts)) => Ok((
-                compute_pipeline_of(state, root.clone(), waited, facts),
+                compute_pipeline_of(state, facts.root(&roots), waited, facts),
                 Arc::clone(facts),
             )),
             Err(()) => Err(Unresolved::PipelineNotMade),
@@ -1667,10 +1706,10 @@ impl DrawPipelines {
                 Err(why) => Err(why),
                 Ok(lowering) => {
                     let rank = rank_unlowered(lowering.code_bytes);
-                    let (device, root) = (self.device.clone(), root.clone());
+                    let (device, roots) = (self.device.clone(), roots.clone());
                     let states = Arc::clone(&self.compute_states);
                     let make = move |worker: Option<&Worker>| {
-                        compute_made((&device, &root), &states, program, lowering, worker)
+                        compute_made((&device, &roots), &states, program, lowering, worker)
                     };
                     if self.aside {
                         let job = move |worker: &Worker| make(Some(worker));
@@ -1713,10 +1752,11 @@ impl DrawPipelines {
     /// as [`Unresolved::PipelineNotMade`] when it is not made, logged
     /// once.
     pub fn widen(&mut self, program: usize, facts: &ComputeFacts) -> Result<Pipeline, Unresolved> {
-        let root = self
-            .compute_root_wide
-            .clone()
+        let roots = self
+            .compute_roots_wide
+            .as_ref()
             .map_err(|_| Unresolved::PipelineNotMade)?;
+        let root = facts.root(roots);
         let new = !self.wide.contains_key(&program);
         if new {
             eprintln!(
@@ -1826,7 +1866,7 @@ impl DrawPipelines {
         }
         match self.wide.get(&program)? {
             Wide::Made(Some(state)) => {
-                let root = self.compute_root_wide.clone().ok()?;
+                let root = facts.root(self.compute_roots_wide.as_ref().ok()?);
                 Some(compute_pipeline_of(state, root, false, facts))
             }
             _ => None,
@@ -1958,7 +1998,7 @@ impl DrawPipelines {
             Source::Shared(text.as_ref().expect("a text for each id of the key"))
         }
         let compute_root = match waves {
-            Some(_) => Some(self.compute_root.as_ref().map_err(Clone::clone)?.clone()),
+            Some(_) => Some(self.compute_roots.as_ref().map_err(Clone::clone)?[0].clone()),
             None => None,
         };
         let started = Instant::now();
@@ -2262,8 +2302,8 @@ fn waves_state(
 /// Why a job's answer never came.
 const WORKER_STOPPED: &str = "the compile worker stopped";
 
-/// Compute program `program`'s pipeline state over `root` and what its
-/// dispatches need, or why it has none: its entry made by `lowering`, its
+/// Compute program `program`'s pipeline state over its one of `roots` and
+/// what its dispatches need, or why it has none: its entry made by `lowering`, its
 /// shape tables uploaded, then compiled and its state made, unless
 /// `states` has that of an entry with the same text or another job is
 /// making it, which then fills the slot given. All of it in one job of a
@@ -2271,7 +2311,7 @@ const WORKER_STOPPED: &str = "the compile worker stopped";
 /// is held between two jobs (docs/shader-draw-form.md §12.4 step 76); on
 /// the calling thread with no worker.
 fn compute_made(
-    (device, root): (&ID3D12Device, &ID3D12RootSignature),
+    (device, roots): (&ID3D12Device, &ComputeRoots),
     states: &OncePerText<ComputeState>,
     program: usize,
     lowering: ComputeLowering,
@@ -2290,6 +2330,7 @@ fn compute_made(
     let facts = ComputeFacts {
         launch: entry.launch,
         table_slots: entry.table_slots,
+        images: entry.images,
         program: entry.program,
         surveyed: OnceLock::new(),
         wave_dwords: entry.wave_dwords,
@@ -2306,7 +2347,15 @@ fn compute_made(
     let (state, first) = states.slot(TextId::of(&hlsl), || {
         let code = compiled(&hlsl, PROFILE, worker);
         let tables = tables_note(&hlsl, facts.table_counts());
-        compute_state(device, root, program, code, large, &tables, worker)
+        compute_state(
+            device,
+            &facts.root(roots),
+            program,
+            code,
+            large,
+            &tables,
+            worker,
+        )
     });
     if !first {
         eprintln!("[graphics] compute program {program}: same entry as another program's");

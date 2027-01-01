@@ -11,7 +11,7 @@
 use anaconda_pipeline::launch::{Launch, LaunchRefusal, StageMap};
 use anaconda_pipeline::Carried;
 use anaconda_wave::compute::GroupForm;
-use anaconda_wave::image::ImageSite;
+use anaconda_wave::image::ImageUse;
 use list::indirect::WrittenCounts;
 use list::resolve::FetchFacts;
 use std::collections::BTreeMap;
@@ -271,6 +271,14 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
     /// the run's measure line; `None` when it keeps no count.
     fn counters(&self) -> Option<HostCounters> {
         None
+    }
+
+    /// The title made a texture view over `viewed` (device methods 18, 19
+    /// and 70), so a shader may now name it by a T#. Told on the title's thread
+    /// at every such call, so it never waits for a replay in progress.
+    /// Nothing to do for a GPU that replays nothing.
+    fn texture_viewed(&self, viewed: &list::shader_view::Viewed) {
+        let _ = viewed;
     }
 
     /// Lets go of what this GPU keeps for `released.resource` and its
@@ -879,13 +887,14 @@ pub struct DrawPipeline<'a> {
     /// for an entry that fetches nothing or whose plan is refused.
     pub fetch: Option<&'a FetchFacts>,
     /// Whether the pixel entry interpolates, given its differences and
-    /// barycentrics by the geometry entry
-    /// (`Hatch::InterpolationAssumed`, docs/shader-draw-form.md §11.6).
+    /// barycentrics by the geometry entry, or runs its pixel's whole quad
+    /// (`Hatch::InterpolationAssumed`, docs/shader-draw-form.md §11.6, §11.7).
     pub interpolates: bool,
-    /// Where the pixel entry's one sampled image's T# is loaded from, when
-    /// it lowers a sample (docs/shader-draw-form.md §11.10): the draw's
-    /// resolver reads the T# there and binds the image it names.
-    pub image: Option<ImageSite>,
+    /// The images the vertex entry reads (a mesh pipeline's waves do), then
+    /// the pixel entry (docs/shader-draw-form.md §11.10): the draw's
+    /// resolver reads each one's T# where it says and binds the image it
+    /// names.
+    pub images: [&'a [ImageUse]; 2],
     /// For a mesh pipeline (docs/shader-draw-form.md §12.3), the compute
     /// pass that runs its waves before `vertex`, its assembly entry, draws
     /// them; `None` for every other.
@@ -920,6 +929,10 @@ pub struct ComputeProgram {
     /// slot, once each: where a dispatch's buffers are read from
     /// (`list::resolve::dispatch_buffers`).
     pub table_slots: Vec<(u8, u16)>,
+    /// The images it reads, then those it stores to
+    /// (`anaconda_shader::Lowered::images`), the same in its wide entry: as
+    /// [`DrawPipeline::images`].
+    pub images: Vec<ImageUse>,
     /// The program's dwords, from which the slots of `table_slots` it
     /// never reads a buffer descriptor from are surveyed at replay, only
     /// once a dispatch is refused for a reason they can lift
