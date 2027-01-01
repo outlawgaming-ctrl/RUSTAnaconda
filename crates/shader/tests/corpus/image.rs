@@ -12,8 +12,9 @@ use anaconda_shader::{
 use anaconda_wave::fetch::unorm8;
 use anaconda_wave::float::NAN;
 use anaconda_wave::image::{
-    Image, Shape, Texture, CHANNELS, FORM, FORMAT_8_8_8_8_UNORM, IMG_2D, MIP_FILTER_LINEAR,
-    MIP_FILTER_POINT, NOT_GIVEN, SAMPLER_FORM, SEL_0, SEL_1, SEL_X, TEX_CLAMP_LAST_TEXEL, TEX_WRAP,
+    Image, Shape, Texture, CHANNELS, COMPARED_FORMATS, DEPTH_COMPARE_EQUAL, DEPTH_COMPARE_LESS,
+    FORM, FORMAT_16_UNORM, FORMAT_8_8_8_8_UNORM, IMG_2D, MIP_FILTER_LINEAR, MIP_FILTER_POINT,
+    NOT_GIVEN, SAMPLER_FORM, SEL_0, SEL_1, SEL_X, TEX_CLAMP_LAST_TEXEL, TEX_WRAP,
     XY_FILTER_ANISO_BILINEAR, XY_FILTER_BILINEAR, XY_FILTER_POINT, Z_FILTER_LINEAR, Z_FILTER_POINT,
 };
 use anaconda_wave::launch::LOD_FROM_QUAD;
@@ -897,6 +898,135 @@ const NAN_IN: &str = "a NaN in v";
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn check_shapes(wave: Wave, run: &mut Run) {
     check_runs(shaped_runs(), wave, run);
+}
+
+/// The depth compares, as [`SHAPED`]: each with its reference in v3.
+pub const COMPARES: [(Shape, Access); 2] = [
+    (
+        Shape::Plane,
+        Access {
+            name: "image_sample_c_lz v4, [v3, v0, v1] dmask:0x1",
+            words: &[0xf0bc_010a, 0x0082_0403, 0x0000_0100],
+        },
+    ),
+    (
+        Shape::Layers,
+        Access {
+            name: "image_sample_c_lz v4, [v3, v0, v1, v2] dmask:0x1 2D_ARRAY",
+            words: &[0xf0bc_012a, 0x0082_0403, 0x0002_0100],
+        },
+    ),
+];
+
+/// Eight depths an image of `format` holds, and eight references: for the
+/// float format the same numbers of every kind, and for 16_UNORM steps, with
+/// numbers beside them, past each end and none.
+fn depths(format: u32) -> [[f32; 8]; 2] {
+    if format != FORMAT_16_UNORM {
+        let inf = f32::INFINITY;
+        return [[0.25, 0.5, -0.0, 1e-40, f32::NAN, inf, 1.5, -2.0]; 2];
+    }
+    let steps = |of: [f32; 8]| of.map(|step| step / f32::from(u16::MAX));
+    let held = [0.0, 1.0, 100.0, 101.0, 32768.0, 40000.0, 65534.0, 65535.0];
+    let beside = [-7.0, 0.4, 99.6, 100.5, 32768.4, f32::NAN, 65534.4, 131070.0];
+    [steps(held), steps(beside)]
+}
+
+/// What the name of each of [`compare_runs`] that is refused ends with.
+pub const REFUSED: &str = "refused";
+
+/// The runs [`check_compares`] makes: each access of [`COMPARES`] on images of
+/// each format, through each compare, with each of the depths against each
+/// reference and blends of them; then, through one, what is refused.
+pub fn compare_runs() -> Vec<(Vec<u32>, String, Wave64)> {
+    let mut runs = Vec::new();
+    for ((shape, access), format) in COMPARES
+        .iter()
+        .flat_map(|access| COMPARED_FORMATS.map(|format| (access, format)))
+    {
+        let [held, references] = depths(format).map(|of| of.map(f32::to_bits));
+        // Every channel but the one compared holds a number past them.
+        let image = |levels| {
+            let image = shaped_image(*shape, levels);
+            let t = Texture {
+                format,
+                dst_sel: [SEL_X, SEL_0, SEL_0, SEL_1],
+                ..Texture::of(image.t)
+            };
+            let far = 9.0f32.to_bits();
+            let texels = (0..image.texels.len()).map(|n| [held[n % held.len()], far, far, far]);
+            Image {
+                t: t.words(),
+                texels: texels.collect(),
+                ..image
+            }
+        };
+        let mut run = |name: &str, world| {
+            let name = format!("{}, format {format}, {name}", access.name);
+            runs.push((access.program(), name, world));
+        };
+        // Each depth with each reference, a lane each, in the second layer.
+        let pairs = |lane: usize| {
+            let (texel, reference) = (lane as u32 % 8, references[lane / 8]);
+            let middle = |at: u32, size: u32| ((at as f32 + 0.5) / size as f32).to_bits();
+            let [u, v] = [middle(texel % WIDTH, WIDTH), middle(texel / WIDTH, HEIGHT)];
+            [u, v, 1.0f32.to_bits(), reference]
+        };
+        let blends = |lane: usize| {
+            let [u, v] = between(lane);
+            let w = (lane * 29 % 24) as f32 * 0.25 - 1.0;
+            [u, v, w.to_bits(), references[lane * 5 % 8]]
+        };
+        let s = |func: u32| sampler([TEX_WRAP, TEX_CLAMP_LAST_TEXEL], BILINEAR, func << 12);
+        for func in 0..8 {
+            let point = sampler(CLAMPED, [XY_FILTER_POINT; 2], func << 12);
+            let world = shaped_world(&image(1), point, pairs);
+            run(&format!("compare {func}, each pair"), world);
+            let world = shaped_world(&image(1), s(func), blends);
+            run(&format!("compare {func}, blends"), world);
+        }
+
+        let less_equal = s(DEPTH_COMPARE_LESS | DEPTH_COMPARE_EQUAL);
+        let several = shaped_world(&image(3), less_equal, blends);
+        run("several levels", several.clone());
+        let mut refused = |name: &str, world| run(&format!("{name}, {REFUSED}"), world);
+        let mut moved = several;
+        moved.memory.dwords[9] |= 1;
+        refused("a least level", moved);
+        let world = shaped_world(&image(1), less_equal, blends);
+        for (name, bits) in [("a clamp not run", 1), ("a field not run", 1 << 27)] {
+            let mut world = world.clone();
+            world.memory.dwords[8] |= bits;
+            refused(name, world);
+        }
+        let mut none = world.clone();
+        none.images.clear();
+        refused("no image", none);
+        for (name, reg) in [("a NaN coordinate", 1), ("a NaN layer", 2)] {
+            if reg == 1 || *shape == Shape::Layers {
+                let mut nan = world.clone();
+                nan.set_vgpr(reg, LANES - 1, f32::NAN.to_bits());
+                refused(name, nan);
+            }
+        }
+        let other = |change: &dyn Fn(&mut Texture)| {
+            let mut image = image(1);
+            let mut t = Texture::of(image.t);
+            change(&mut t);
+            image.t = t.words();
+            shaped_world(&image, less_equal, blends)
+        };
+        let color = other(&|t| t.format = FORMAT_8_8_8_8_UNORM);
+        refused("a format not compared", color);
+        refused("another first select", other(&|t| t.dst_sel[0] = SEL_X + 1));
+    }
+    runs
+}
+
+/// As [`check_images`], of the depth compares ([`compare_runs`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn check_compares(wave: Wave, run: &mut Run) {
+    check_runs(compare_runs(), wave, run);
 }
 
 /// Whether `program` samples in some quad of `world` ([`quad::of`]) for the

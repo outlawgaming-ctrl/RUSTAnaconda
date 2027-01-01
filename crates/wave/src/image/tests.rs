@@ -602,7 +602,7 @@ fn a_nan_coordinate_of_an_active_lane_is_refused() {
 
 #[test]
 fn image_forms_not_run_are_refused_whatever_the_wave_holds() {
-    let forms: [Line; 32] = [
+    let forms: [Line; 39] = [
         // Two addresses, as a 2D sample has.
         (
             "image_sample v4, v[0:1], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_1D_ARRAY",
@@ -633,6 +633,36 @@ fn image_forms_not_run_are_refused_whatever_the_wave_holds() {
         (
             "image_sample_lz v4, v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_CUBE",
             &[0xf09c0118, 0x00820400],
+        ),
+        // A compare: another shape, another channel than the one it gives,
+        // a footprint, a status dword.
+        (
+            "image_sample_c_lz v4, v[0:1], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_1D",
+            &[0xf0bc0100, 0x00820400],
+        ),
+        (
+            "image_sample_c_lz v4, v[0:3], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_3D",
+            &[0xf0bc0110, 0x00820400],
+        ),
+        (
+            "image_sample_c_lz v4, v[0:3], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_CUBE",
+            &[0xf0bc0118, 0x00820400],
+        ),
+        (
+            "image_sample_c_lz v4, v[0:2], s[8:15], s[16:19] dmask:0x2 dim:SQ_RSRC_IMG_2D",
+            &[0xf0bc0208, 0x00820400],
+        ),
+        (
+            "image_sample_c_lz v[4:5], v[0:2], s[8:15], s[16:19] dmask:0x3 dim:SQ_RSRC_IMG_2D",
+            &[0xf0bc0308, 0x00820400],
+        ),
+        (
+            "image_sample_c v4, v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D",
+            &[0xf0a00108, 0x00820400],
+        ),
+        (
+            "image_sample_c_lz v[4:5], v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D tfe",
+            &[0xf0bd0108, 0x00820400],
         ),
         (
             "image_sample v[4:7], v[0:1], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D unorm",
@@ -1489,5 +1519,6 @@ fn a_compute_wave_is_given_the_far_depth_and_others_none() {
 }
 
 mod access;
+mod compare;
 mod footprint;
 mod shape;

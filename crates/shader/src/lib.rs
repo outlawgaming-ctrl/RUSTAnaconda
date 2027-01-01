@@ -678,8 +678,8 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         (true, false) => PRELUDE_READ.replace(TRY_REGIONS, &mesh::try_regions(emitter.regions)),
         (false, _) => PRELUDE.to_string(),
     };
-    let images = emitter.images.map(|facts| facts.uses).unwrap_or_default();
-    if !images.is_empty() {
+    let images = emitter.images.unwrap_or_default();
+    if !images.uses.is_empty() {
         program += &sample::image_text(&images);
     }
     program += &emitter.tables;
@@ -717,7 +717,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         reasons: emitter.reasons,
         approximate: emitter.approximate,
         fetches: emitter.fetches,
-        images,
+        images: images.uses,
         writable: emitter.writable,
         regions,
         depth_assumed: emitter.gathers,

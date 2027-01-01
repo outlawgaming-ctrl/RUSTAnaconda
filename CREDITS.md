@@ -402,7 +402,9 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   For a bias and a level a program gives (step 98): `sample_b` (§22.4.16),
   with the range of its bias, and `sample_l` (§22.4.18). For 1D, 3D and 2D
   array images (step 102): an array's layer is the coordinate rounded to
-  nearest even (§5.3.6.1) and is not filtered across.
+  nearest even (§5.3.6.1) and is not filtered across. For a depth compare
+  (step 107): `sample_c` and `sample_c_lz` (§22.4.19, §22.4.20), the compare
+  of each texel before the filter, and the reference held to the format.
 - Use, for a pixel program run with its whole quad (`crates/shader/src`,
   docs/shader-draw-form.md §11.7): the input coverage is 0 on a pixel that
   runs only for its neighbours (§16.3.2), and the fine derivatives are the
@@ -609,7 +611,9 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   (step 98): sections 8.2.4 and 8.2.5 (where the address VGPRs hold the bias
   and the level) and their opcode entries. For 1D, 3D and 2D array images
   (step 102): the address VGPRs of each (sections 8.2.3 to 8.2.5), the T#'s
-  types, depth and first layer, and the S#'s clamp and filter along z.
+  types, depth and first layer, and the S#'s clamp and filter along z. For
+  `IMAGE_SAMPLE_C_LZ` (step 107): section 8.2.5 (where the address VGPRs hold
+  the reference) and the S#'s compare function.
 - Use, for waves of 32 lanes (`Wave64::wave`; docs/shader-draw-form.md
   §12.4 step 88): sections 2.1, 3.3, 3.9 and 6.2.3 (a program is compiled
   for one wave size; in a wave of 32 lanes the upper halves of EXEC and VCC

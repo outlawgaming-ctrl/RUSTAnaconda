@@ -1,10 +1,10 @@
 //! Image accesses: `image_sample`, `image_sample_b`, `image_sample_l`,
-//! `image_sample_lz`, `image_gather4_lz`, `image_load` and `image_store`
-//! (the image sample plan's PR 2 and its second amendment;
-//! docs/shader-draw-form.md §12.4 steps 84, 98 and 102), their address VGPRs
-//! in a run or each named (NSA). The image is a 2D one. Every access but a gather
-//! runs for a 2D array too, and every one of those but the two of a footprint
-//! for a 1D and a 3D image ([`Shape`]).
+//! `image_sample_lz`, `image_sample_c_lz`, `image_gather4_lz`, `image_load`
+//! and `image_store` (the image sample plan's PR 2 and its second amendment;
+//! docs/shader-draw-form.md §12.4 steps 84, 98, 102 and 107), their address
+//! VGPRs in a run or each named (NSA). The image is a 2D one. Every access but
+//! a gather runs for a 2D array too, and every one of those but the compare
+//! and the two of a footprint for a 1D and a 3D image ([`Shape`]).
 //!
 //! An image sample names an eight-dword image descriptor (T#) and a
 //! four-dword sampler (S#) in SGPRs. Their fields, by the register layout
@@ -91,6 +91,14 @@
 //! level has ([`given_level`]), which is not established either, so both
 //! count as an `image_sample` does.
 //!
+//! `image_sample_c_lz` samples as `image_sample_lz` does, but of each texel it
+//! takes 1.0 or 0.0: whether the S#'s `DEPTH_COMPARE_FUNC` holds of its first
+//! address VGPR, the reference, and the texel's red channel ([`compared`]). It
+//! gives that one channel. The compare is D3D's (the D3D11.3 spec's §22.4.19):
+//! of the reference as the image's format would hold it, so it runs for the
+//! formats of a depth buffer alone ([`COMPARED_FORMATS`]). That the console
+//! rounds the reference so is not checked on hardware.
+//!
 //! `image_gather4_lz` gives one channel, the one its dmask names after the
 //! T#'s selects, of the four texels [`bilinear_taps`] names, unblended: to
 //! its data VGPRs the lower left, lower right, upper right, then upper left
@@ -123,6 +131,7 @@ use crate::input::{Param, Tag};
 use crate::{float, launch, store, Refusal, Wave64, LANES, QUAD_LANES};
 use anaconda_rdna::layout::Bits;
 use anaconda_rdna::{Instruction, Modifiers, Operand, Value};
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 /// What the interpreter gives an image instruction it does not run:
@@ -133,17 +142,20 @@ use std::collections::BTreeSet;
 /// ones without, a 128-bit resource, a cache modifier, or operands of
 /// another shape.
 pub const FORM: Refusal = Refusal::Unestablished(
-    "an image instruction other than a sample, biased or given-level sample, level-zero sample or gather, load or store of a 2D image, or those of them run for a 1D, 3D or 2D array one, with 32-bit addresses and data",
+    "an image instruction other than a sample, biased or given-level sample, level-zero sample, compare or gather, load or store of a 2D image, or those of them run for a 1D, 3D or 2D array one, with 32-bit addresses and data",
 );
 /// What it gives an access through a T# that is not an image of the shape the
 /// instruction names and of a known format, whose channel selects name a
-/// reserved select, or whose last level or layer comes before its first.
+/// reserved select, or whose last level or layer comes before its first; and a
+/// compare through one of another format than [`COMPARED_FORMATS`], or whose
+/// first select is not x.
 pub const TEXTURE_FORM: Refusal = Refusal::Unestablished(
     "an image descriptor other than an image of the instruction's shape and a known format with named channel selects and its levels and layers in order",
 );
 /// What it gives a sample through an S# other than point or bilinear
 /// filtering with wrap or clamp-to-last-texel addressing: unnormalized
-/// coordinates, a depth compare, a min or max reduction, truncated
+/// coordinates, a depth compare but for an `image_sample_c_lz`, a min or max
+/// reduction, truncated
 /// coordinates, degamma, an anisotropy threshold or bias, another clamp
 /// or another filter, or of a 3D image one along z that is not that of x and
 /// y; and a level-zero read of several levels through one
@@ -194,6 +206,8 @@ pub enum ImageOp {
     SampleLevel,
     /// `image_sample_lz`: filters at level 0.
     SampleZero,
+    /// `image_sample_c_lz`: the same, of each texel's depth compare.
+    CompareZero,
     /// `image_gather4_lz`: one channel of the four texels round the
     /// coordinates.
     GatherZero,
@@ -222,11 +236,12 @@ impl ImageOp {
 }
 
 /// The accesses run.
-const OPS: [(&str, ImageOp); 7] = [
+const OPS: [(&str, ImageOp); 8] = [
     ("image_sample", ImageOp::Sample),
     ("image_sample_b", ImageOp::SampleBias),
     ("image_sample_l", ImageOp::SampleLevel),
     ("image_sample_lz", ImageOp::SampleZero),
+    ("image_sample_c_lz", ImageOp::CompareZero),
     ("image_gather4_lz", ImageOp::GatherZero),
     ("image_load", ImageOp::Load),
     ("image_store", ImageOp::Store),
@@ -236,6 +251,8 @@ const OPS: [(&str, ImageOp); 7] = [
 const GATHERS: [(&str, u8); 2] = [("image_gather4_l", 3), ("image_gather4_l_o", 4)];
 /// The one channel a gather is run for: x.
 const GATHER_DMASK: u8 = 1;
+/// The one channel a compare gives.
+const COMPARE_DMASK: u8 = 1;
 
 /// How an image's texels are placed, and so the coordinates an access names
 /// one by.
@@ -323,8 +340,9 @@ const WIDTH_LO: Field = (1, Bits::at(30, 2));
 const WIDTH_HI: Field = (2, Bits::at(0, 12));
 /// The height less one.
 const HEIGHT: Field = (2, Bits::at(14, 14));
-/// `DST_SEL_X`, `_Y`, `_Z` and `_W`.
-const DST_SEL: [Field; CHANNELS] = [
+/// `DST_SEL_X`, `_Y`, `_Z` and `_W`; the lowering of a compare reads the
+/// first.
+pub const DST_SEL: [Field; CHANNELS] = [
     (3, Bits::at(0, 3)),
     (3, Bits::at(3, 3)),
     (3, Bits::at(6, 3)),
@@ -381,7 +399,8 @@ pub const MIP_FILTER: Field = (2, Bits::at(26, 2));
 pub const ANISO_OVERRIDE: Field = (2, Bits::bit(29));
 const BORDER_COLOR_TYPE: Field = (3, Bits::at(30, 2));
 /// The bits of an S#'s first dword no sample is run with any of set
-/// ([`Sampler::check`]).
+/// ([`Sampler::check`]), but for `DEPTH_COMPARE_FUNC`'s, which are an
+/// `image_sample_c_lz`'s compare.
 pub const SAMPLER_NOT_RUN: u32 = FORCE_UNNORMALIZED.1.mask()
     | DEPTH_COMPARE_FUNC.1.mask()
     | FILTER_MODE.1.mask()
@@ -413,6 +432,11 @@ const SEL_W: u32 = 7;
 const ONE: u32 = 0x3f80_0000;
 /// `GFX10_FORMAT_8_8_8_8_UNORM`.
 pub const FORMAT_8_8_8_8_UNORM: u32 = 56;
+/// `GFX10_FORMAT_16_UNORM`.
+pub const FORMAT_16_UNORM: u32 = 7;
+/// The formats a depth compare is run through: those of a depth buffer's
+/// views, 16_UNORM and 32_FLOAT.
+pub const COMPARED_FORMATS: [u32; 2] = [FORMAT_16_UNORM, 22];
 /// The image formats a sample is run through: the float and normalized
 /// ones of the views served (`anaconda-memory`'s `list::shader_view`,
 /// docs/shader-draw-form.md §12.4 step 83), by Mesa's `GFX10_FORMAT_*`
@@ -421,8 +445,8 @@ pub const FORMAT_8_8_8_8_UNORM: u32 = 56;
 // shortcut: no integer format, as the host binds a texture of floats and
 // an integer one cannot be read through it; add them with a way to read one.
 pub const KNOWN_FORMATS: [u32; 23] = [
-    1,  // 8_UNORM
-    7,  // 16_UNORM
+    1, // 8_UNORM
+    FORMAT_16_UNORM,
     13, // 16_FLOAT
     14, // 8_8_UNORM
     22, // 32_FLOAT
@@ -469,6 +493,13 @@ pub const MIP_FILTER_LINEAR: u32 = 2;
 pub const MOST_ANISO_RATIO: u32 = 4;
 /// `SQ_TEX_DEPTH_COMPARE_NEVER`: no compare.
 pub const DEPTH_COMPARE_NEVER: u32 = 0;
+/// The bits of a `SQ_TEX_DEPTH_COMPARE_*`: each way the reference may stand to
+/// the texel that passes. So `LESSEQUAL` is two of them, and `ALWAYS` all.
+pub const DEPTH_COMPARE_LESS: u32 = 1;
+/// The bit of an equal one.
+pub const DEPTH_COMPARE_EQUAL: u32 = 2;
+/// The bit of a greater one.
+pub const DEPTH_COMPARE_GREATER: u32 = 4;
 /// `SQ_IMG_FILTER_MODE_BLEND`: no min or max reduction.
 const FILTER_MODE_BLEND: u32 = 0;
 
@@ -504,12 +535,31 @@ fn side(size: u32, level: u32) -> u32 {
 struct Level<'a> {
     size: [u32; 3],
     texels: &'a [[u32; CHANNELS]],
+    /// The depth compare to give in place of each texel's red channel.
+    compare: Option<Compare>,
+}
+
+/// What [`compared`] compares a texel with, and how.
+#[derive(Clone, Copy)]
+struct Compare {
+    func: u32,
+    format: u32,
+    reference: u32,
 }
 
 impl Level<'_> {
     /// The texel at `place`, inside the level.
     fn texel(&self, place: Place) -> [u32; CHANNELS] {
-        self.texels[at(place, self.size)]
+        let texel = self.texels[at(place, self.size)];
+        match self.compare {
+            Some(of) => [
+                compared(of.func, of.format, of.reference, texel[0]),
+                0,
+                0,
+                0,
+            ],
+            None => texel,
+        }
     }
 }
 
@@ -554,6 +604,7 @@ impl Image {
         Level {
             size: self.size(level),
             texels: &self.texels[self.texels_of(level) as usize..],
+            compare: None,
         }
     }
 
@@ -671,7 +722,9 @@ impl Texture {
     /// [`TEXTURE_FORM`], for a T# of another shape too; for a store also
     /// [`LEVELS`] for more than one level, [`TEXTURE_FORM`] for a format of
     /// none of [`STORED_FORMATS`], and [`store::STORE_SELECT`] unless the
-    /// select of each channel the format holds is that channel.
+    /// select of each channel the format holds is that channel; for a compare
+    /// [`TEXTURE_FORM`] for a format of none of [`COMPARED_FORMATS`] or
+    /// another first select than x.
     pub fn check_op(&self, op: ImageOp, shape: Shape) -> Result<(), Refusal> {
         let named = |sel: &u32| matches!(*sel, SEL_0 | SEL_1 | SEL_X..=SEL_W);
         if self.shape() != Some(shape)
@@ -680,6 +733,10 @@ impl Texture {
             || !self.dst_sel.iter().all(named)
             || self.last_level < self.base_level
         {
+            return Err(TEXTURE_FORM);
+        }
+        let compares = COMPARED_FORMATS.contains(&self.format) && self.dst_sel[0] == SEL_X;
+        if op == ImageOp::CompareZero && !compares {
             return Err(TEXTURE_FORM);
         }
         if op == ImageOp::Store {
@@ -806,7 +863,7 @@ impl Sampler {
         // footprint takes, by rules not established: refused, not guessed.
         let not_run = [
             self.force_unnormalized,
-            self.depth_compare != DEPTH_COMPARE_NEVER,
+            op != ImageOp::CompareZero && self.depth_compare != DEPTH_COMPARE_NEVER,
             self.filter_mode != FILTER_MODE_BLEND,
             self.trunc_coord,
             self.mc_coord_trunc,
@@ -1081,6 +1138,7 @@ impl Filter {
         clamp: [u32; MOST_COORDINATES],
         reads: &Reads,
     ) -> Result<[u32; CHANNELS], Refusal> {
+        let shape = image.shape();
         let mut mean = [0; CHANNELS];
         for tap in 1..=reads.taps {
             let place = tap as f32 * RECIPROCALS[reads.taps as usize + 1] - 0.5;
@@ -1090,9 +1148,9 @@ impl Filter {
             };
             let place = [moved(u, reads.line[0]), moved(v, reads.line[1]), w];
             let [first, second] = reads.levels;
-            let mut texel = self.sample(image, first, place, clamp)?;
+            let mut texel = self.sample(shape, &image.level(first), place, clamp)?;
             if second != first {
-                let next = self.sample(image, second, place, clamp)?;
+                let next = self.sample(shape, &image.level(second), place, clamp)?;
                 texel = blend(texel, next, reads.weight);
             }
             mean = match tap {
@@ -1103,18 +1161,17 @@ impl Filter {
         Ok(mean)
     }
 
-    /// The channels level `level` of `image` gives by this filter at
+    /// The channels `level` of an image of `shape` gives by this filter at
     /// coordinates `place` (single-float bits), by addressing `clamp`:
     /// blended along each axis of its shape, x first, then y, then z, which
     /// no filter of the others goes along.
     fn sample(
         self,
-        image: &Image,
-        level: u32,
+        shape: Shape,
+        level: &Level,
         [u, v, w]: Place,
         clamp: [u32; MOST_COORDINATES],
     ) -> Result<[u32; CHANNELS], Refusal> {
-        let (shape, level) = (image.shape(), image.level(level));
         let [width, height, depth] = level.size;
         let slice = |z| match self {
             Filter::Point => {
@@ -1180,7 +1237,7 @@ const SMALL10: Kept = Kept::Small {
 /// out the sRGB one and the blocks.
 pub const STORED_FORMATS: [(u32, &[Kept]); 12] = [
     (1, &[UNORM8]),
-    (7, &[UNORM16]),
+    (FORMAT_16_UNORM, &[UNORM16]),
     (13, &[HALF]),
     (14, &[UNORM8; 2]),
     (22, &[Kept::Single]),
@@ -1252,6 +1309,33 @@ impl Kept {
             }
             Kept::Single => value,
         }
+    }
+}
+
+/// 1.0 if `reference` stands to `texel`, both as single-float bits, as
+/// `SQ_TEX_DEPTH_COMPARE_*` `func` asks, else 0.0: what a depth compare gives
+/// of one texel of an image of format `format`.
+///
+/// The D3D11.3 spec's `sample_c` (§22.4.19): `reference func texel`, the
+/// reference first made what the format holds of it, as a depth is stored.
+/// Of the float format that is the number itself, compared as any float: a
+/// denormal is 0, and a NaN is not equal to anything.
+pub fn compared(func: u32, format: u32, reference: u32, texel: u32) -> u32 {
+    let held = |bits| match format {
+        FORMAT_16_UNORM => UNORM16.stored(bits),
+        _ => bits,
+    };
+    let [reference, texel] = [reference, texel].map(|bits| ftz(f32::from_bits(held(bits))));
+    let stands = match reference.partial_cmp(&texel) {
+        Some(Ordering::Less) => DEPTH_COMPARE_LESS,
+        Some(Ordering::Equal) => DEPTH_COMPARE_EQUAL,
+        Some(Ordering::Greater) => DEPTH_COMPARE_GREATER,
+        // D3D has a NaN pass "not equal", which is both of these.
+        None => DEPTH_COMPARE_LESS | DEPTH_COMPARE_GREATER,
+    };
+    match func & stands == stands {
+        true => ONE,
+        false => 0,
     }
 }
 
@@ -1449,9 +1533,9 @@ pub struct ImageAccess {
     /// along x, y and z, or the layer as the last; `None` for one its shape
     /// has not.
     pub address: [Option<u8>; MOST_COORDINATES],
-    /// The VGPR holding the level of detail of an `image_sample_l`, or the
-    /// bias of an `image_sample_b`.
-    pub level: Option<u8>,
+    /// The VGPR holding the level of detail of an `image_sample_l`, the bias
+    /// of an `image_sample_b`, or the reference of an `image_sample_c_lz`.
+    pub given: Option<u8>,
     /// The T#'s first SGPR.
     pub texture: usize,
     /// The S#'s first SGPR, for an access that samples.
@@ -1466,17 +1550,20 @@ impl ImageAccess {
     ///
     /// An empty dmask, 16-bit addresses and a status dword each decode to
     /// operands of another shape than one data VGPR per channel and an
-    /// address VGPR per coordinate (one more with a level or bias), so the
+    /// address VGPR per coordinate (one more with a level, a bias or a
+    /// reference), so the
     /// operand checks refuse them; 16-bit data with one channel does not, so
     /// it is refused by its flag.
     pub fn of(inst: &Instruction, name: &str) -> Result<ImageAccess, Refusal> {
         let (_, op) = *OPS.iter().find(|(run, _)| *run == name).ok_or(FORM)?;
         let m = plain(inst, !op.samples())?;
         let shape = Shape::of_dim(m.dim).ok_or(FORM)?;
-        // shortcut: a footprint of u and v alone, and a gather of a 2D image
-        // alone; model the others when a program is seen to stop at one.
+        // shortcut: a footprint of u and v alone, a compare in those shapes
+        // and a gather of a 2D image alone; model the others when a program
+        // is seen to stop at one.
         let run = match op {
             ImageOp::GatherZero => shape == Shape::Plane,
+            ImageOp::CompareZero => matches!(shape, Shape::Plane | Shape::Layers),
             _ => !op.derives() || matches!(shape, Shape::Plane | Shape::Layers),
         };
         if !run {
@@ -1493,14 +1580,18 @@ impl ImageAccess {
         let data_vgprs = match op {
             ImageOp::GatherZero if channels == 1 => GATHER_TEXELS,
             ImageOp::GatherZero => return Err(FORM),
+            // It gives one value.
+            ImageOp::CompareZero if m.dmask != COMPARE_DMASK => return Err(FORM),
             _ => channels,
         };
-        // The bias comes before the coordinates, a level after them.
+        // The bias or reference comes before the coordinates, a level after
+        // them.
         let coordinates = shape.coordinates();
-        let extra = usize::from(matches!(op, ImageOp::SampleBias | ImageOp::SampleLevel));
+        let first = matches!(op, ImageOp::SampleBias | ImageOp::CompareZero);
+        let extra = usize::from(first || op == ImageOp::SampleLevel);
         let mut regs = addresses(address, coordinates + extra)?;
-        let level = match op {
-            ImageOp::SampleBias => Some(regs.remove(0)),
+        let given = match op {
+            _ if first => Some(regs.remove(0)),
             ImageOp::SampleLevel => regs.pop(),
             _ => None,
         };
@@ -1511,7 +1602,7 @@ impl ImageAccess {
             vdata: vgprs(data, data_vgprs)?,
             dmask: m.dmask,
             address,
-            level,
+            given,
             texture: sgprs(texture, TEXTURE_SGPRS)?,
             sampler,
         })
@@ -1680,10 +1771,21 @@ impl Wave64 {
                 }
                 _ => {
                     let texel = match sampling {
+                        Some((sampler, filter)) if access.op == ImageOp::CompareZero => {
+                            let level = Level {
+                                compare: access.given.map(|reg| Compare {
+                                    func: sampler.depth_compare,
+                                    format: texture.format,
+                                    reference: self.vgpr(reg, lane),
+                                }),
+                                ..image.level(0)
+                            };
+                            filter.sample(access.shape, &level, place, sampler.clamp)?
+                        }
                         Some((sampler, filter)) => {
                             let chooses =
                                 several || sampler.aniso_ratio() != 0 && !sampler.aniso_override;
-                            let given = |most| match access.level {
+                            let given = |most| match access.given {
                                 Some(reg) => given_level(self.vgpr(reg, lane), most),
                                 None => Ok(0),
                             };

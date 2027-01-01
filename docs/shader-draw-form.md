@@ -2319,6 +2319,15 @@ level and the taps its footprint asks for.
   the T#'s first. The filter helpers are written once for each shape a
   program reads. A gather is run for a 2D image, and a sample with a
   footprint for a 2D one and an array.
+- **A depth compare** (§12.4 step 107). `image_sample_c_lz` takes the taps of
+  `image_sample_lz`, and of each texel 1.0 or 0.0 in place of its channels:
+  whether the compare its S# names holds of the reference, its first address
+  VGPR, and the texel's red channel (`image::compared`). It gives that one
+  channel, blended as any other. The reference is first made what the T#'s
+  format holds of it, so the access runs for a depth buffer's formats alone,
+  `16_UNORM` and `32_FLOAT`, whose T# selects red as x, and for 2D images and
+  arrays; another T# stops the lanes (`image::TEXTURE_FORM`). The host's
+  `SampleCmp` is no more used than its `Sample`.
 - **The other accesses** (§12.4 step 84). `image_sample_lz`,
   `image_gather4_lz`, `image_load` and `image_store` go through the same
   passes, lists and refusals, and look at no footprint. The sample blends
@@ -9888,3 +9897,43 @@ compute, and drawn from what the waves exported.
 
      **To read from the next run:** no `target 9` or `exp null` may be left in
      the `survey:` lines, and what the programs that held it stop at next.
+
+107. Built, `image_sample_c_lz`, a depth compare at level zero (§11.10). Run
+     82's survey has it in 725 shaders, 705 of them compute and 20 pixel: 605
+     read a 2D image by it with each address VGPR named, 205 with them in a
+     run, and 531 an array (one shader may do more than one). It is how a
+     shader looks up a shadow. Each of them stopped there, or before it.
+
+     The vendor's guide places the reference before the coordinates and names
+     the S#'s compare; what it gives is Direct3D's reference rule (CREDITS.md).
+     Each of the texels a filter reads is compared on its own and the 1.0 or
+     0.0 it gives is what the filter blends, so a bilinear one gives the share
+     that passed. All eight compares run. With a NaN on either side of a
+     `32_FLOAT` compare only "always" and "not equal" hold; a NaN reference to
+     a `16_UNORM` image is 0, as a stored depth is.
+
+     The reference is rounded to the steps of a `16_UNORM` image before it is
+     compared, and a denormal is taken as 0 on both sides, as Direct3D asks.
+     The guide says neither, so that the console does the same is not
+     established. It counts `Hatch::ShaderApproximate`, as every image access
+     does. No switch and no new hatch.
+
+     Left out, and refused by name as before: a compare at a given level, with
+     a bias, a footprint, an offset or a clamp, and a gather of one; a compare
+     of a 1D or cube image; an S# that clamps to a border, which a shadow
+     lookup may ask for; and an image of another format than the two.
+
+     **Proof:** unit tests without the game: where the reference and the
+     coordinates come from, in a run of VGPRs and each named; each compare
+     below, at and above the texel and with a NaN; the steps of a 16-bit
+     depth; the share a bilinear filter gives; an array's layer; and each
+     refusal. On a software adapter in a container, waves of 64 and of 32
+     lanes leave the interpreter's bits over each shape, format, filter and
+     compare. Each rule was seen failing when taken out, on both sides. Not
+     yet run on WARP. Not run in the game or on a real card.
+
+     **To read from the next run:** the opcode may not be left in the
+     `survey:` lines. How many of its stops are then `TEXTURE_FORM` (another
+     format) and how many the S#'s form (a border), and how many of its images
+     are not given, as a shadow map may be a depth target the host does not
+     bind yet.

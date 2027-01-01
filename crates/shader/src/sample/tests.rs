@@ -2,7 +2,7 @@ use super::*;
 use crate::container::PIXEL_LAUNCH;
 use crate::{lower_compute, lower_lane_with, lower_quad, LaneLaunch, Launch, Lowered, Slot, Stop};
 use anaconda_wave::float;
-use anaconda_wave::image::{ImageSite, Shape};
+use anaconda_wave::image::{ImageSite, Shape, TEXTURE_FORM};
 use anaconda_wave::launch::LOD_FROM_QUAD;
 use anaconda_wave::store::READ_ONLY;
 use anaconda_wave::Error;
@@ -466,6 +466,9 @@ const SAMPLE_LZ: [u32; 2] = [0xf09c_0f08, 0x0081_0402];
 const SAMPLE_L: [u32; 2] = [0xf090_0f08, 0x0081_0402];
 /// `image_gather4_lz v[4:7], v[2:3], s[4:11], s[16:19] dmask:0x1`.
 const GATHER_LZ: [u32; 2] = [0xf11c_0108, 0x0081_0402];
+/// `image_sample_c_lz v4, v[2:4], s[4:11], s[16:19] dmask:0x1`: the reference
+/// is in v2.
+const COMPARE_LZ: [u32; 2] = [0xf0bc_0108, 0x0081_0402];
 
 /// The title-shaped T# and S# loads, then `accesses`, as a compute program.
 fn accessing(accesses: &[u32]) -> Lowered {
@@ -488,6 +491,7 @@ fn each_access_declares_its_image_read_or_stored_to_and_is_counted() {
         (SAMPLE_LZ, "image_sample_lz", as_read, read(false, 0x20)),
         (SAMPLE_L, "image_sample_l", as_read, sampled(false, 0x20)),
         (GATHER_LZ, "image_gather4_lz", as_read, read(false, 0x20)),
+        (COMPARE_LZ, "image_sample_c_lz", as_read, read(false, 0x20)),
     ] {
         let lowered = accessing(&access);
         assert_eq!(lowered.images(), [named], "{name}");
@@ -564,6 +568,7 @@ fn an_access_with_a_sampler_asks_whether_its_t_sharp_has_several_levels() {
         (&SAMPLE_L, unnamed),
         (&SAMPLE_LZ, moved),
         (&GATHER_LZ, moved),
+        (&COMPARE_LZ, moved),
     ] {
         let own = accessing(access).program;
         let stop =
@@ -576,6 +581,37 @@ fn an_access_with_a_sampler_asks_whether_its_t_sharp_has_several_levels() {
         assert!(!accessing(&access)
             .program
             .contains("uint last = image_field"));
+    }
+}
+
+/// What this proves: a depth compare alone runs through an S# of any compare,
+/// stops by name at a T# it is not run for, and brings the helpers of its own
+/// shapes; and every other program's text is without them.
+#[test]
+fn a_depth_compare_asks_its_t_sharp_and_brings_its_helpers_alone() {
+    let blend = |name| format!("uint4 image_compared(Texture{name}<float4> image, ");
+    let of_array = [COMPARE_LZ[0] | 4 << 3, COMPARE_LZ[1]];
+    for (access, own, other) in [(COMPARE_LZ, "2D", "2DArray"), (of_array, "2DArray", "2D")] {
+        let lowered = accessing(&access);
+        assert!(refusals(&lowered).contains(&TEXTURE_FORM));
+        let text = lowered.program;
+        // The S#'s bits 14:12 are its compare.
+        assert!(text.contains("if (!image_sampler_run(s & 4294938623u) || !run)"));
+        let given = text.find("image_given(0u, 4u, dims)").expect("asked");
+        let asked = text.find("if (refused == 0u && !image_compares(4u))");
+        let last = text.find("uint last = image_field(4u, LAST_LEVEL)");
+        assert!(Some(given) < asked && asked < last, "{text}");
+        assert!(text.contains(&blend(own)) && !text.contains(&blend(other)));
+    }
+    let both = accessing(&in_turn(&[(0x20, COMPARE_LZ), (0x40, of_array)]));
+    assert!(both.program.contains(&blend("2D")) && both.program.contains(&blend("2DArray")));
+
+    for access in [LOAD, SAMPLE_LZ, SAMPLE_L, GATHER_LZ] {
+        let lowered = accessing(&access);
+        assert!(!refusals(&lowered).contains(&TEXTURE_FORM));
+        let text = lowered.program;
+        assert!(!text.contains("image_passed") && !text.contains("image_compares"));
+        assert!(access == LOAD || text.contains("if (!image_sampler_run(s) || !run)"));
     }
 }
 

@@ -50,7 +50,7 @@ use anaconda_wave::float::{self, Basis};
 use anaconda_wave::image::{
     ImageAccess, ImageGather, ImageOp, Shape, CHANNELS, DEPTH_COMPARE_FUNC, DEPTH_COMPARE_NEVER,
     DERIVATIVES, FORMAT as IMAGE_FORMAT, GATHER_NOT_GIVEN, GATHER_TEXELS, LEVEL_MOVED, MOST_BIAS,
-    MOST_LEVEL, NOT_GIVEN as IMAGE_NOT_GIVEN, SAMPLER_FORM,
+    MOST_LEVEL, NOT_GIVEN as IMAGE_NOT_GIVEN, SAMPLER_FORM, TEXTURE_FORM,
 };
 use anaconda_wave::input::{
     interpolates, interpolation_op, Interpolated, Param, Read, NOT_THE_PRIM_MASK,
@@ -1520,7 +1520,8 @@ impl<'a> Emitter<'a> {
     /// words the SGPRs hold; the T# loaded against the words the launch block
     /// names the access's image for
     /// ([`NOT_GIVEN`](anaconda_wave::image::NOT_GIVEN)), which the host
-    /// checked holds the T#'s levels, of its size and format; for a T# of
+    /// checked holds the T#'s levels, of its size and format; for a depth
+    /// compare a T# it does not run through (`TEXTURE_FORM`); for a T# of
     /// several levels, an S# the access does not run through
     /// (`SAMPLER_FORM`). Then, lane by lane, an `image_sample`'s levels and
     /// taps where it has several to choose from, by its footprint
@@ -1577,8 +1578,12 @@ impl<'a> Emitter<'a> {
                 Shape::Volume => format!(" || !image_z_run({sampler}u)"),
                 _ => String::new(),
             };
+            let looked_at = match access.op {
+                ImageOp::CompareZero => format!("s & {}u", !DEPTH_COMPARE_FUNC.1.mask()),
+                _ => "s".to_string(),
+            };
             before += &format!(
-                "uint s = ld({sampler}u);\nif (!image_sampler_run(s) || !run{along_z})\n{{\nrefused = 1u;\n}}\n"
+                "uint s = ld({sampler}u);\nif (!image_sampler_run({looked_at}) || !run{along_z})\n{{\nrefused = 1u;\n}}\n"
             );
         }
         if let (true, Some(sampler)) = (access.op.derives(), access.sampler) {
@@ -1597,6 +1602,13 @@ impl<'a> Emitter<'a> {
         );
         // The host checked the T#, its type and so these fields too.
         let t = access.texture;
+        if access.op == ImageOp::CompareZero {
+            refusals.push(TEXTURE_FORM);
+            before += &format!(
+                "if (refused == 0u && !image_compares({t}u))\n{{\nrefused = {}u;\n}}\n",
+                refusals.len()
+            );
+        }
         let depth = match access.shape {
             Shape::Line | Shape::Plane => None,
             Shape::Volume => Some(format!(
@@ -1631,7 +1643,7 @@ impl<'a> Emitter<'a> {
             );
         }
         let place = self.coordinates(&access);
-        let level = access.level.map(|reg| self.layout.vgpr(reg));
+        let given = access.given.map(|reg| self.layout.vgpr(reg));
         let plane = access.plane().filter(|_| access.op.derives());
         let gradients = plane.and_then(|plane| self.gradients(plane, traced.coordinates));
         if let (true, None, Some(sampler)) = (access.op.derives(), &gradients, access.sampler) {
@@ -1661,23 +1673,38 @@ impl<'a> Emitter<'a> {
                 if let (Some(gradients), Some(sampler)) = (gradients, access.sampler) {
                     // A bias is looked at only where there is a level or a tap
                     // to choose, and refused after the footprint.
-                    let (given, bias, run) = match level {
-                        Some(level) => (
-                            format!("int bias;\nbool biased = image_given_level(ld({level}u + lane), {MOST_BIAS:?}f, bias) || !image_chooses({sampler}u, last);\n"),
+                    let (biased, bias, run) = match given {
+                        Some(bias) => (
+                            format!("int bias;\nbool biased = image_given_level(ld({bias}u + lane), {MOST_BIAS:?}f, bias) || !image_chooses({sampler}u, last);\n"),
                             "bias",
                             format!("({filtered} && biased)"),
                         ),
                         None => (String::new(), "0", filtered),
                     };
                     format!(
-                        "{gradients}{given}ImageReads reads;\nuint4 bits;\nif (!image_reads({sampler}u, along_x, along_y, dims, last, {bias}, reads))\n{{\nrefused = {footprint}u;\n}}\nelse if (!{run})\n{{\nrefused = {nan}u;\n}}\nelse\n{{\n{loaded}}}\n"
+                        "{gradients}{biased}ImageReads reads;\nuint4 bits;\nif (!image_reads({sampler}u, along_x, along_y, dims, last, {bias}, reads))\n{{\nrefused = {footprint}u;\n}}\nelse if (!{run})\n{{\nrefused = {nan}u;\n}}\nelse\n{{\n{loaded}}}\n"
                     )
                 } else if let (ImageOp::SampleLevel, Some(level), Some(sampler)) =
-                    (access.op, level, access.sampler)
+                    (access.op, given, access.sampler)
                 {
                     // Of one level none is looked at.
                     format!(
                         "int lod;\nbool level_given = image_given_level(ld({level}u + lane), {MOST_LEVEL:?}f, lod) || last == 0u;\nImageReads reads = IMAGE_ONE;\nif (last != 0u)\n{{\nimage_levels({sampler}u, lod, last, reads);\n}}\nuint4 bits;\nif (!({filtered} && level_given))\n{{\nrefused = {nan}u;\n}}\nelse\n{{\n{loaded}}}\n"
+                    )
+                } else if let (ImageOp::CompareZero, Some(reference), Some(sampler)) =
+                    (access.op, given, access.sampler)
+                {
+                    let (named, plane, slice, inside) = match access.shape {
+                        Shape::Layers => (
+                            format!("uint3 at = {place};\nuint slice;\nbool layered = image_layer(at.z, sides.z, slice);\n"),
+                            "at.xy",
+                            "slice, ",
+                            " && layered",
+                        ),
+                        _ => (String::new(), place.as_str(), "", ""),
+                    };
+                    format!(
+                        "{named}uint4 corners;\nfloat2 w;\nif (!(image_corners({plane}, dims, s, blends, corners, w){inside}))\n{{\nrefused = {nan}u;\n}}\nelse\n{{\nuint3 compare = uint3(image_field({sampler}u, DEPTH_COMPARE_FUNC), image_field({t}u, IMAGE_FORMAT), ld({reference}u + lane));\nuint4 bits = image_compared({image}, 0u, {slice}corners, w, blends, compare);\n{loaded}}}\n"
                     )
                 } else if access.shape != Shape::Plane {
                     format!(

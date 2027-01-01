@@ -663,6 +663,25 @@ fn every_image_access_lowers_and_its_worlds_end_and_stop() {
     }
 }
 
+#[test]
+fn every_depth_compare_lowers_and_its_worlds_end_or_stop_as_named() {
+    use corpus::image::{compare_runs, waves_of, COMPARES, REFUSED};
+    for wave in [Wave::Wave64, Wave::Wave32] {
+        for (_, access) in &COMPARES {
+            let limit = corpus::STEP_LIMIT;
+            let program = access.program();
+            let lowered = lower_compute_sized(&program, wave, COMPUTE_REGIONS_FIRST, limit);
+            let whole = |stop: &Stop| !matches!(stop, Stop::NotLowered { .. });
+            assert!(lowered.stops().iter().all(whole), "{}", access.name);
+        }
+        for (program, name, world) in compare_runs() {
+            let ended = |mut wave| corpus::interpreted(&mut wave, &program, None).is_ok();
+            let ended = waves_of(&world, wave).into_iter().all(ended);
+            assert_eq!(ended, !name.ends_with(REFUSED), "{wave:?}, {name}");
+        }
+    }
+}
+
 /// What this proves (§12.4 step 88): the halves of a wave's lanes, run one
 /// after the other as waves of 32 over the same images, leave in their
 /// registers and in the images what the wave of 64 leaves.

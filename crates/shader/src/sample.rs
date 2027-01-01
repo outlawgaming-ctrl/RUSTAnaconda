@@ -16,9 +16,10 @@
 //! filters with the texture's `Load`, in host single floats in the
 //! interpreter's order of operations ([`image_text`]). A load, a store and
 //! the level-zero sample and gather do the same without either; a store
-//! writes the image as an `RWTexture2D`, or the type of its shape. The
-//! image bound is a view of every level the T# names, its base level the
-//! view's first: a load and the level-zero sample and gather read that
+//! writes the image as an `RWTexture2D`, or the type of its shape. A depth
+//! compare filters its texels' compares in their place ([`compare_text`]).
+//! The image bound is a view of every level the T# names, its base level
+//! the view's first: a load and the level-zero sample and gather read that
 //! one, and a store is given no image of several. Where the lowering
 //! cannot know what the interpreter does, it stops by name: the refusals
 //! below are the lowering's own, as `emit::NO_CALLEE` is.
@@ -38,16 +39,18 @@ use anaconda_rdna::{Instruction, Value, Wave};
 use anaconda_wave::access::{Register, Source};
 use anaconda_wave::image::{
     ImageAccess, ImageOp, ImageUse, Kept, Shape, ANISO_OVERRIDE, BASE_ARRAY, BASE_LEVEL, CLAMP,
-    DEPTH, FORMAT, LAST_LEVEL, LOD_BIAS, LOD_BIAS_SEC, LOD_BITS, LOG_BITS, MAX_ANISO_RATIO,
-    MAX_LOD, MIN_LOD, MIP_FILTER, MIP_FILTER_LINEAR, MIP_FILTER_POINT, MOST_ANISO_RATIO,
-    RATIO_ALLOWANCE, RECIPROCALS, SAMPLER_NOT_RUN, SNAP_LIMIT, STORED_FORMATS, SUBTEXEL_BITS,
-    TEX_CLAMP_LAST_TEXEL, TEX_WRAP, XY_FILTER_ANISO_BILINEAR, XY_FILTER_BILINEAR, XY_FILTER_POINT,
-    XY_MAG_FILTER, XY_MIN_FILTER, Z_FILTER, Z_FILTER_LINEAR, Z_FILTER_POINT,
+    COMPARED_FORMATS, DEPTH, DEPTH_COMPARE_EQUAL, DEPTH_COMPARE_FUNC, DEPTH_COMPARE_GREATER,
+    DEPTH_COMPARE_LESS, DST_SEL, FORMAT, FORMAT_16_UNORM, LAST_LEVEL, LOD_BIAS, LOD_BIAS_SEC,
+    LOD_BITS, LOG_BITS, MAX_ANISO_RATIO, MAX_LOD, MIN_LOD, MIP_FILTER, MIP_FILTER_LINEAR,
+    MIP_FILTER_POINT, MOST_ANISO_RATIO, RATIO_ALLOWANCE, RECIPROCALS, SAMPLER_NOT_RUN, SEL_X,
+    SNAP_LIMIT, STORED_FORMATS, SUBTEXEL_BITS, TEX_CLAMP_LAST_TEXEL, TEX_WRAP,
+    XY_FILTER_ANISO_BILINEAR, XY_FILTER_BILINEAR, XY_FILTER_POINT, XY_MAG_FILTER, XY_MIN_FILTER,
+    Z_FILTER, Z_FILTER_LINEAR, Z_FILTER_POINT,
 };
 use anaconda_wave::input::{Interpolated, Read};
 use anaconda_wave::scalar::exec_op;
 use anaconda_wave::{base_name, Refusal};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 /// What the lowering stops an image access with when its T# is not one
@@ -82,6 +85,8 @@ pub(crate) struct ImageFacts {
     /// their first accesses, then those it stores to
     /// ([`Lowered::images`](crate::Lowered::images)).
     pub(crate) uses: Vec<ImageUse>,
+    /// The shapes of image it makes a depth compare in.
+    pub(crate) compared: BTreeSet<Shape>,
     /// Each access by dword, or the refusal it stops with.
     pub(crate) accesses: BTreeMap<usize, Result<Traced, Refusal>>,
 }
@@ -157,7 +162,13 @@ pub(crate) fn facts(
         let mut of_it = named.iter().filter(|(.., named)| *named == Ok(*image));
         image.sampled = of_it.any(|(_, access, _)| access.op.takes_levels());
     }
-    ImageFacts { uses, accesses }
+    let compares = named.iter().map(|(_, access, _)| access);
+    let compares = compares.filter(|access| access.op == ImageOp::CompareZero);
+    ImageFacts {
+        uses,
+        compared: compares.map(|access| access.shape).collect(),
+        accesses,
+    }
 }
 
 /// The attribute and channel each of the coordinates in VGPRs `address`
@@ -317,11 +328,26 @@ fn reads(uses: &[ImageUse]) -> usize {
     uses.iter().filter(|image| !image.stored).count()
 }
 
-/// The declarations and helpers a program whose accesses name the images
-/// `uses` adds after the prelude: each image, what the launch block says of
-/// it, the filters and what a footprint chooses, and for a store what the
-/// format holds ([`stored_text`]).
-pub(crate) fn image_text(uses: &[ImageUse]) -> String {
+/// A constant of each field's dword, shift and bits, as `image_field` reads
+/// one.
+fn fields_text(fields: &[(&str, anaconda_wave::image::Field)]) -> String {
+    let mut text = String::new();
+    for (name, (word, bits)) in fields {
+        let (shift, mask) = (bits.shift, bits.mask() >> bits.shift);
+        let _ = writeln!(
+            text,
+            "static const uint3 {name} = uint3({word}u, {shift}u, {mask}u);"
+        );
+    }
+    text
+}
+
+/// The declarations and helpers a program of these `facts` adds after the
+/// prelude: each image, what the launch block says of it, the filters and what
+/// a footprint chooses, for a depth compare its own ([`compare_text`]), and
+/// for a store what the format holds ([`stored_text`]).
+pub(crate) fn image_text(facts: &ImageFacts) -> String {
+    let uses = &facts.uses;
     let mut text = String::new();
     for (n, image) in uses.iter().enumerate() {
         let (name, dimension) = (image_name(uses, n), dimension(image.shape));
@@ -372,8 +398,7 @@ pub(crate) fn image_text(uses: &[ImageUse]) -> String {
     ] {
         let _ = writeln!(text, "static const uint {name} = {value}u;");
     }
-    // Each field's dword, shift and bits, as `image_field` reads one.
-    for (name, (word, bits)) in [
+    text += &fields_text(&[
         ("BASE_LEVEL", BASE_LEVEL),
         ("LAST_LEVEL", LAST_LEVEL),
         ("DEPTH", DEPTH),
@@ -388,13 +413,7 @@ pub(crate) fn image_text(uses: &[ImageUse]) -> String {
         ("XY_MIN_FILTER", XY_MIN_FILTER),
         ("MIP_FILTER", MIP_FILTER),
         ("Z_FILTER", Z_FILTER),
-    ] {
-        let (shift, mask) = (bits.shift, bits.mask() >> bits.shift);
-        let _ = writeln!(
-            text,
-            "static const uint3 {name} = uint3({word}u, {shift}u, {mask}u);"
-        );
-    }
+    ]);
     // By their bits: a compiler may read a decimal another way.
     let reciprocals = RECIPROCALS.map(|of| format!("{}u", of.to_bits()));
     let _ = writeln!(
@@ -412,6 +431,9 @@ pub(crate) fn image_text(uses: &[ImageUse]) -> String {
     shapes.sort();
     shapes.dedup();
     text.extend(shapes.into_iter().map(filters));
+    if !facts.compared.is_empty() {
+        text += &compare_text(&facts.compared);
+    }
     if reads(uses) < uses.len() {
         text += &stored_text();
     }
@@ -428,14 +450,14 @@ fn dimension(shape: Shape) -> &'static str {
     }
 }
 
-/// The helpers that filter an image of `shape`, overloaded by its type: the
-/// third coordinate of one that has it comes after the first two, and its
-/// depth after its sides.
-fn filters(shape: Shape) -> String {
+/// The helper that blends texels of an image of `shape`, overloaded by its
+/// type: `image_blended`, or for one that `compares` `image_compared`, which
+/// blends what each texel's depth compare gives.
+fn blended(shape: Shape, compares: bool) -> String {
     let texture = format!("Texture{}<float4>", dimension(shape));
-    let (size, plane, slice) = match shape {
-        Shape::Line | Shape::Plane => ("uint2", "", ""),
-        Shape::Volume | Shape::Layers => ("uint3", ".xy", "uint slice, "),
+    let slice = match shape {
+        Shape::Line | Shape::Plane => "",
+        Shape::Volume | Shape::Layers => "uint slice, ",
     };
     // Where the texel of a column and a row of `corners` is.
     let texel = |at: &str| match shape {
@@ -443,7 +465,13 @@ fn filters(shape: Shape) -> String {
         Shape::Plane => format!("int3(corners.{at}, level)"),
         Shape::Volume | Shape::Layers => format!("int4(corners.{at}, slice, level)"),
     };
-    let load = |name: &str, at| format!("    uint4 {name} = asuint(image.Load({}));\n", texel(at));
+    let load = |name: &str, at| {
+        let bits = format!("asuint(image.Load({}))", texel(at));
+        match compares {
+            true => format!("    uint4 {name} = image_passed({bits}, compare);\n"),
+            false => format!("    uint4 {name} = {bits};\n"),
+        }
+    };
     let row = load("t00", "xz") + &load("t10", "yz");
     let blend = match shape {
         // No blend along y: of one row with itself it is a NaN at an infinity.
@@ -456,6 +484,31 @@ fn filters(shape: Shape) -> String {
             load("t01", "xw"),
             load("t11", "yw"),
         ),
+    };
+    let (name, compare) = match compares {
+        true => ("image_compared", ", uint3 compare"),
+        false => ("image_blended", ""),
+    };
+    format!(
+        "
+// The blend of the texels at `corners` of level `level`
+// (anaconda_wave::image::bilinear); with no blend the first, its bits as
+// they are.
+uint4 {name}({texture} image, uint level, {slice}uint4 corners, float2 w, bool blends{compare})
+{{
+{blend}}}
+"
+    )
+}
+
+/// The helpers that filter an image of `shape`, overloaded by its type: the
+/// third coordinate of one that has it comes after the first two, and its
+/// depth after its sides.
+fn filters(shape: Shape) -> String {
+    let texture = format!("Texture{}<float4>", dimension(shape));
+    let (size, plane) = match shape {
+        Shape::Line | Shape::Plane => ("uint2", ""),
+        Shape::Volume | Shape::Layers => ("uint3", ".xy"),
     };
     let layer = match shape {
         Shape::Layers => {
@@ -474,15 +527,8 @@ fn filters(shape: Shape) -> String {
             next = blends ? image_mixed(next, behind, wz) : next;
 ",
     };
-    format!(
+    let helpers = format!(
         "
-// The blend of the texels at `corners` of level `level`
-// (anaconda_wave::image::bilinear); with no blend the first, its bits as
-// they are.
-uint4 image_blended({texture} image, uint level, {slice}uint4 corners, float2 w, bool blends)
-{{
-{blend}}}
-
 // The channels a filter gives at the single-float bits `coord` for what
 // `reads` says (anaconda_wave::image::Filter::taps), of an image whose base
 // level is `dims` texels: each tap the blend of its levels, and blended into
@@ -511,7 +557,64 @@ bool image_filtered({texture} image, {size} coord, {size} dims, uint s, bool ble
     return lost == 0u;
 }}
 "
-    )
+    );
+    blended(shape, false) + &helpers
+}
+
+/// The helpers of an `image_sample_c_lz` of an image of one of `shapes`:
+/// whether it runs through a T#, the depth compare of one texel
+/// ([`anaconda_wave::image::compared`]) and the blend of those. Floats are
+/// compared as the integers that stand in their order, as a compiler may
+/// take a compare of a NaN either way and a driver may keep a denormal.
+fn compare_text(shapes: &BTreeSet<Shape>) -> String {
+    let mut text = fields_text(&[
+        ("IMAGE_FORMAT", FORMAT),
+        ("IMAGE_SEL_X", DST_SEL[0]),
+        ("DEPTH_COMPARE_FUNC", DEPTH_COMPARE_FUNC),
+    ]);
+    let run = COMPARED_FORMATS.map(|format| format!("format == {format}u"));
+    let _ = write!(
+        text,
+        "
+// Whether a depth compare runs through the T# at state dword `at`.
+bool image_compares(uint at)
+{{
+    uint format = image_field(at, IMAGE_FORMAT);
+    return ({}) && image_field(at, IMAGE_SEL_X) == {SEL_X}u;
+}}
+
+// The single-float bits `value` as a depth of format `format`, by its place
+// among them: of 16_UNORM the step it is stored as, else the float's, a
+// denormal a zero and both zeros one.
+int image_depth(uint value, uint format)
+{{
+    precise float nearest = floor(saturate(asfloat(value)) * {:?}f + 0.5f);
+    uint magnitude = (value & 0x7f800000u) == 0u ? 0u : value & 0x7fffffffu;
+    int single = value >> 31u != 0u ? -int(magnitude) : int(magnitude);
+    return format == {FORMAT_16_UNORM}u ? int(nearest) : single;
+}}
+
+// 1.0 in the red channel if `compare` holds of `texel`'s, else 0: its
+// DEPTH_COMPARE_FUNC, the image's format and the reference
+// (anaconda_wave::image::compared).
+uint4 image_passed(uint4 texel, uint3 compare)
+{{
+    int reference = image_depth(compare.z, compare.y);
+    int depth = image_depth(texel.x, compare.y);
+    uint stands = reference < depth ? {DEPTH_COMPARE_LESS}u : reference == depth ? {DEPTH_COMPARE_EQUAL}u : {DEPTH_COMPARE_GREATER}u;
+    if (compare.y != {FORMAT_16_UNORM}u && (is_nan(compare.z) || is_nan(texel.x)))
+    {{
+        stands = {}u;
+    }}
+    return uint4((compare.x & stands) == stands ? FLOAT_ONE : 0u, 0u, 0u, 0u);
+}}
+",
+        run.join(" || "),
+        f32::from(u16::MAX),
+        DEPTH_COMPARE_LESS | DEPTH_COMPARE_GREATER,
+    );
+    text.extend(shapes.iter().map(|shape| blended(*shape, true)));
+    text
 }
 
 /// The helper `image_stored`: `value` as a store writes it to an image of
