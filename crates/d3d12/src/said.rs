@@ -280,6 +280,10 @@ pub enum Said {
     /// table only, as a title's ring gives nearly every dispatch another
     /// ([`SaidOnce::memory_refused`]).
     Table(usize, u8, std::mem::Discriminant<TableRefusal>, usize),
+    /// A compute program refused for the buffer named at this table and
+    /// slot, in none of that many regions: its first such buffer only, as
+    /// [`Said::Table`].
+    BufferPastMost(usize, u8, u16, usize),
     /// A dumped compute program's evidence of what its tables want
     /// (docs/shader-draw-form.md §12.4 step 41): its first dispatch the
     /// host takes, made or refused.
@@ -328,6 +332,9 @@ impl fmt::Display for Said {
             }
             Said::Table(program, parameter, why, regions) => {
                 write!(f, "table {program} {parameter} {why:?} {regions}")
+            }
+            Said::BufferPastMost(program, parameter, slot, regions) => {
+                write!(f, "buffer past most {program} {parameter} {slot} {regions}")
             }
             Said::TablesWanted(program) => write!(f, "tables wanted {program}"),
             Said::UnheldSlots(program) => write!(f, "unheld slots {program}"),
@@ -404,8 +411,9 @@ impl SaidOnce {
     }
 
     /// The line on compute program `program` refused for its memory for
-    /// `why`, the first time it is refused for that reason; a table's is
-    /// the same reason at another address ([`Said::Table`]).
+    /// `why`, the first time it is refused for that reason; a table's, or
+    /// a buffer's past the most regions, is the same reason at another
+    /// address ([`Said::Table`], [`Said::BufferPastMost`]).
     pub fn memory_refused(&mut self, program: usize, why: RegionRefusal) -> Option<String> {
         let key = match &why {
             RegionRefusal::Table { parameter, why, .. } => {
@@ -415,6 +423,12 @@ impl SaidOnce {
                 };
                 Said::Table(program, *parameter, std::mem::discriminant(why), regions)
             }
+            RegionRefusal::PastMost {
+                parameter,
+                slot,
+                regions,
+                ..
+            } => Said::BufferPastMost(program, *parameter, *slot, regions.len()),
             _ => return self.first(Said::Memory(program, why), Said::to_string),
         };
         self.first(key, |_| Said::Memory(program, why).to_string())
@@ -462,7 +476,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_table_is_said_once_a_program_parameter_and_kind_whatever_its_handle() {
+    fn a_region_refused_is_said_once_a_program_place_and_kind_whatever_its_address() {
         let mut said = SaidOnce::default();
         let past = |regions| TableRefusal::PastMost(vec![Span { base: 0, bytes: 1 }; regions]);
         let mut refuse = |program, parameter, base, why| {
@@ -491,6 +505,20 @@ mod tests {
         ] {
             assert!(refuse(program, parameter, 0x5000, why).is_some());
         }
+        // A buffer past the most regions, by its slot.
+        let mut past = |base, slot, regions| {
+            let why = RegionRefusal::PastMost {
+                buffer: Span { base, bytes: 4 },
+                parameter: 1,
+                slot,
+                regions: vec![Span { base: 0, bytes: 1 }; regions],
+            };
+            said.memory_refused(3, why)
+        };
+        assert!(past(0x5000, 2, 3).is_some());
+        assert_eq!(past(0x6000, 2, 3), None, "another address");
+        assert!(past(0x5000, 3, 3).is_some(), "another slot");
+        assert!(past(0x5000, 2, 8).is_some(), "on the wide entry");
         // Any other refusal is its own, as its addresses say it.
         assert!(said
             .memory_refused(3, RegionRefusal::NotHeld(0x1000))

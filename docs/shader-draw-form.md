@@ -8040,16 +8040,22 @@ compute, and drawn from what the waves exported.
       measured), and the draws keep theirs. When the dispatches' is full,
       later dispatches of that execute are refused `Arguments`, those that
       ran before this step too, and no draw is. The ring of the stop counts
-      stays shared, as a dispatch takes one piece of it for all its passes.
+      stays shared, as a dispatch takes one place in it for all its passes,
+      some 3.5 pieces of 512 bytes as a draw does. At 1 MiB it held about
+      590 draws and dispatches together, and run 334's scene frames refuse
+      some 780 an execute which the steps after 79 begin to make, so it is
+      8 MiB too (proposed): past it a draw is refused as a dispatch is.
     - A dispatch's blocks are one piece of the ring, 592 bytes a pass or 656
-      on a wide entry (`compute_pass_launches`), so one refused for room
-      takes none and a smaller one after it may still fit. 31 dispatches of
-      450 passes fit in an execute.
+      on a wide entry (`compute_pass_launches`), so one refused for room in
+      it takes none and a smaller one after it may still fit. 30 dispatches
+      of 450 passes fit in an execute, 28 on a wide entry.
     - One dispatch runs at most 1,024 passes, 131,072 groups
       (`COMPUTE_GROUPS_MAX`, proposed), and a host list holds at most as
       many: a dispatch that would pass it starts a new list
       (`Recorder::split_before_passes`), one more submission and wait, in
-      the count of split lists. Before, no execute could hold more. Without
+      the count of split lists and, with the waits before an indirect
+      count, in the GPU waits `inside an execute`, which no wait counted
+      before. Before, no execute could hold more. Without
       the bound an indirect count of garbage could ask for any number of
       passes, and a list that the GPU works on past the driver's time limit
       can lose the device, which ends replay for the run. The largest dispatch
@@ -8084,8 +8090,8 @@ compute, and drawn from what the waves exported.
     must settle them too.
 
     **Limits.** By the scene notes' count only 10 of the 982 need nothing
-    else: the others go on to stop or be refused for images, a second root
-    table or waves of 32 lanes. The cost of 450 passes on a graphics card is
+    else: the others go on to stop or be refused for images, waves of 32
+    lanes or, before step 80, a second root table. The cost of 450 passes on a graphics card is
     not measured. An execute may now hold 14 times the passes it could, in
     lists of at most as many as before, so a frame may take much longer, and
     one list past the driver's limit is not ruled out.

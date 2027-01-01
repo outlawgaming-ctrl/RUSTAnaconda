@@ -51,6 +51,7 @@ use anaconda_memory::list::{
 };
 use anaconda_memory::{
     ComputeLowering, ComputeProgram, Descriptions, DrawPipeline, GpuMemory, MeshPipeline,
+    WaitCaller,
 };
 use anaconda_pipeline::launch::{
     Launch as SgprLaunch, LaunchRefusal, Source, SourceKind, StageMap,
@@ -1642,6 +1643,12 @@ impl Descriptions for DrawsAndCounts {
     }
 }
 
+/// The waits inside `title`'s executes for their own earlier lists.
+fn waits_inside(title: &Title) -> u64 {
+    let counters = title.heaps().counters().unwrap();
+    counters.gpu_waits.unwrap().of(WaitCaller::Inside).count
+}
+
 /// What this proves (compute replay plan C4): a dispatch that writes the
 /// title region a draw earlier in the same execute read is recorded in a
 /// host list of its own, submitted after the draw's, so the buffer is in
@@ -1684,6 +1691,7 @@ fn a_dispatch_after_a_draw_that_read_its_region_starts_a_new_host_list() {
         sent + 2,
         "the draw's list, then the dispatch's"
     );
+    assert_eq!(waits_inside(&title), 1);
     // SAFETY: the allocation lives as long as `title`; the replayer has
     // waited for its lists before `execute_all` returns.
     let count = unsafe { *title.host.cast::<u32>().add(COUNT_AT / 4) };
@@ -1792,6 +1800,7 @@ fn an_indirect_dispatch_runs_the_groups_a_dispatch_before_it_wrote() {
         sent + 2,
         "the writer's list, then the reader's"
     );
+    assert_eq!(waits_inside(&title), 1);
     assert_eq!(dword(&title, COUNT_AT), GROUP_LANES, "the argument's x");
     assert_eq!(dword(&title, SECOND_COUNT_AT), GROUP_LANES * GROUP_LANES);
 

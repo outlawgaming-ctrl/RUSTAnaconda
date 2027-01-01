@@ -348,14 +348,14 @@ impl fmt::Debug for Released {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HostCounters {
     /// Host lists closed and submitted early so a dispatch could write a
-    /// region the list's draws read; `None` when the host could not read
+    /// region the list's draws read or its passes had room; `None` when the host could not read
     /// it without waiting.
     pub list_splits: Option<u64>,
     /// The indirect argument buffers replay follows and the refusals that
     /// staled them ([`WrittenCounts`]); `None` when the host could not
     /// read them without waiting.
     pub written: Option<WrittenCounts>,
-    /// The waits for the GPU to run each execute's host list; `None` when
+    /// The waits for the GPU to run each execute's host lists; `None` when
     /// the host could not read them without waiting.
     pub gpu_waits: Option<GpuWaits>,
     /// The title's frees of GPU-visible memory and what they waited for
@@ -603,6 +603,9 @@ pub enum WaitCaller {
     FinishWork,
     /// The execute itself, when no finish came first.
     Execute,
+    /// A wait inside an execute for its own earlier lists: before a fresh
+    /// indirect argument is read, or when it splits its list.
+    Inside,
     /// A commit of new pages into a region already open.
     Commit,
     /// A free of title memory ([`GpuMemory::release`]).
@@ -615,9 +618,10 @@ pub enum WaitCaller {
 
 impl WaitCaller {
     /// Every caller, in the order the measure line says them.
-    pub const ALL: [WaitCaller; 6] = [
+    pub const ALL: [WaitCaller; 7] = [
         WaitCaller::FinishWork,
         WaitCaller::Execute,
+        WaitCaller::Inside,
         WaitCaller::Commit,
         WaitCaller::Release,
         WaitCaller::ReadBack,
@@ -629,6 +633,7 @@ impl WaitCaller {
         match self {
             WaitCaller::FinishWork => "finish work",
             WaitCaller::Execute => "execute",
+            WaitCaller::Inside => "inside an execute",
             WaitCaller::Commit => "commit",
             WaitCaller::Release => "release",
             WaitCaller::ReadBack => "read-back",
@@ -1184,6 +1189,7 @@ mod tests {
                     stage(1, 110),
                     StageTime::default(),
                     StageTime::default(),
+                    StageTime::default(),
                     stage(1, 20),
                     StageTime::default(),
                     StageTime::default(),
@@ -1257,7 +1263,8 @@ mod tests {
         assert_eq!(
             counters.to_string(),
             "list splits 4, GPU waits 2 totalling 130 ms, longest 110 ms (finish work 1 \
-             totalling 110 ms, longest 110 ms, execute 0 totalling 0 ms, longest 0 ms, commit 0 \
+             totalling 110 ms, longest 110 ms, execute 0 totalling 0 ms, longest 0 ms, inside an \
+             execute 0 totalling 0 ms, longest 0 ms, commit 0 \
              totalling 0 ms, longest 0 ms, release 1 totalling 20 ms, longest 20 ms, read-back 0 \
              totalling 0 ms, longest 0 ms, drop 0 totalling 0 ms, longest 0 ms), releases \
              untracked 5 closed 3 open 1, release write waits 2 totalling 30 ms, longest 30 ms, \
@@ -1362,6 +1369,7 @@ mod tests {
         assert_eq!(waits.of(WaitCaller::Execute), stage(1, 5));
         for caller in [
             WaitCaller::FinishWork,
+            WaitCaller::Inside,
             WaitCaller::Commit,
             WaitCaller::ReadBack,
             WaitCaller::Drop,

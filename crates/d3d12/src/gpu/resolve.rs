@@ -183,8 +183,10 @@ const LAUNCH_RING_BYTES: u64 = 1 << 20;
 const COMPUTE_LAUNCH_RING_BYTES: u64 = 8 << 20;
 /// Bytes of the stop ring: the `stops` buffers of one execute's draws and
 /// dispatches.
-// Proposed, not measured. Measure it with LAUNCH_RING_BYTES.
-const STOP_RING_BYTES: u64 = 1 << 20;
+// Proposed, not measured: a piece is 512 bytes or a few of them, near 3.5
+// in run 334's programs, so this holds some 4,600 draws and dispatches an
+// execute. Measure it with LAUNCH_RING_BYTES.
+const STOP_RING_BYTES: u64 = 8 << 20;
 /// Bytes of a dword.
 const DWORD_BYTES: u64 = 4;
 /// Dwords of a T#.

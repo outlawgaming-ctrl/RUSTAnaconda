@@ -884,8 +884,7 @@ pub struct Replayer {
     indirect_refused: Tally,
     /// The kinds of indirect dispatch whose first count of 0 was logged.
     empty_logged: BTreeSet<IndirectKind>,
-    /// Host lists split so far in the run
-    /// ([`Recorder::split_before_writing`]).
+    /// Host lists split so far in the run ([`Recorder::split`]).
     list_splits: u64,
     /// What made dispatches' heap records were given so far in the run
     /// (docs/shader-draw-form.md §12.4 step 52).
@@ -908,7 +907,7 @@ pub struct Replayer {
     mesh_stale_descriptions: HashSet<usize>,
     /// The programs and descriptions a mesh draw waits on, marked urgent.
     urgent: UrgentMarks,
-    /// The waits for each execute's host list to run, so far in the run.
+    /// The waits for each execute's host lists to run, so far in the run.
     gpu_waits: GpuWaits,
     /// The last execute's host list, while the GPU may still run it.
     pending: Option<Pending>,
@@ -1007,13 +1006,13 @@ impl Replayer {
         self.copied_in = self.copied_in.max(Some(value));
     }
 
-    /// The waits for each execute's host list to run, so far in the run.
+    /// The waits for each execute's host lists to run, so far in the run.
     pub fn gpu_waits(&self) -> GpuWaits {
         self.gpu_waits
     }
 
     /// Host lists split so far in the run, so a dispatch could write a
-    /// region its list's draws read.
+    /// region its list's draws read or its passes had room in a list.
     pub fn list_splits(&self) -> u64 {
         self.list_splits
     }
@@ -1101,6 +1100,7 @@ impl Replayer {
             indirect_stale_programs: &mut self.indirect_stale_programs,
             mesh_stale_descriptions: &mut self.mesh_stale_descriptions,
             urgent: &mut self.urgent,
+            gpu_waits: &mut self.gpu_waits,
             submitted: None,
             unwaited: Vec::new(),
             ran: 0,
@@ -1707,6 +1707,8 @@ struct Recorder<'a> {
     /// The programs and descriptions marked urgent, across the replayer's
     /// executes.
     urgent: &'a mut UrgentMarks,
+    /// The waits for the GPU, across the replayer's executes.
+    gpu_waits: &'a mut GpuWaits,
     /// The fence value of the last list this execute submitted before its
     /// end ([`Recorder::submit_open`]).
     submitted: Option<u64>,
@@ -1717,8 +1719,7 @@ struct Recorder<'a> {
     /// Made pieces a wait in this execute showed to have run
     /// ([`Resolve::pending_count`] after it).
     ran: usize,
-    /// Lists this execute split ([`Recorder::split_before_writing`],
-    /// [`Recorder::split_before_passes`]).
+    /// Lists this execute split ([`Recorder::split`]).
     splits: u64,
     /// Compute passes of the dispatches in the open list.
     passes_held: usize,
@@ -1774,8 +1775,7 @@ impl Recorder<'_> {
         if self.list.is_none() || !reads_in(&self.read, start, bytes) {
             return Ok(());
         }
-        self.splits += 1;
-        self.submit_open()
+        self.split()
     }
 
     /// Closes and submits the open list when a dispatch of `passes` more
@@ -1786,8 +1786,33 @@ impl Recorder<'_> {
         if list_takes_passes(self.passes_held, passes) {
             return Ok(());
         }
+        self.split()
+    }
+
+    /// Closes and submits the open list for the dispatch last resolved and
+    /// begins the next one, which waits until the GPU has run it
+    /// ([`REPLAY_SLOTS`] is 1): every piece made before that dispatch ran.
+    fn split(&mut self) -> Result<(), Unresolved> {
         self.splits += 1;
-        self.submit_open()
+        let made = self.resolve.pending_count().saturating_sub(1);
+        self.submit_open()?;
+        let started = Instant::now();
+        self.list()?;
+        self.count_inside(started);
+        self.ran = made;
+        Ok(())
+    }
+
+    /// Counts the wait inside the execute begun at `started`, and logs it
+    /// when it is one of the first slow ones.
+    fn count_inside(&mut self, started: Instant) {
+        let waited = started.elapsed();
+        if self.gpu_waits.add(WaitCaller::Inside, waited) {
+            eprintln!(
+                "[graphics] replay: a GPU wait of {} ms inside an execute",
+                waited.as_millis()
+            );
+        }
     }
 
     /// Submits everything recorded so far and blocks until the GPU has run
@@ -1800,9 +1825,11 @@ impl Recorder<'_> {
             self.submit_open()?;
         }
         if let Some(value) = self.submitted {
+            let started = Instant::now();
             if let Err(e) = self.gpu.queue().timeline().wait(value, self.event) {
                 return Err(self.fail(e));
             }
+            self.count_inside(started);
             self.ran = self.resolve.pending_count();
         }
         Ok(())
