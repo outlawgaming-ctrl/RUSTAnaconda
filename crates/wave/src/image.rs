@@ -1640,7 +1640,7 @@ fn plain(inst: &Instruction, unorm: bool) -> Result<anaconda_rdna::Image, Refusa
 /// (NSA), else [`FORM`].
 fn addresses(op: &Operand, count: usize) -> Result<Vec<u8>, Refusal> {
     match &op.value {
-        Value::VgprList(regs) if regs.len() == count => Ok(regs.as_slice().to_vec()),
+        Value::VgprList(regs) if regs.len() == count => Ok(regs.to_vec()),
         _ => {
             // The decoder refuses a run past v255.
             let first = vgprs(op, count as u8)?;
