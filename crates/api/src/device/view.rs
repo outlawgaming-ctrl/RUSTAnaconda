@@ -37,8 +37,8 @@
 //! Run 132 logged slot 18's calls, all from one call site: a 2D texture
 //! view of a host-made render target sits in the descriptor the title
 //! later copies into the root table a pixel shader loads its T# from.
-//! Only that form is served (`anaconda_memory::list::shader_view`), over a
-//! resource the host made with an address, in a format the T# table
+//! Only a 2D texture view is served (`anaconda_memory::list::shader_view`),
+//! over a resource the host made with an address, in a format the T# table
 //! knows, the 32 descriptor bytes readable and writable. The host writes a
 //! real T# there, not a record: the shader reads those words as they are.
 //! Nothing makes a host view from it yet, so it counts and logs as the
@@ -46,12 +46,13 @@
 //!
 //! Slot 19 takes the PC's `(resource, counter, description, handle)` (251
 //! logged calls of run 225 name a resource and a heap index in that
-//! order; none passed a counter). Only a buffer the host made over title
-//! memory is served, with no counter and its description one of the three
-//! buffer forms `BufferView::unordered` takes; the record goes into the
+//! order; none passed a counter). Only a resource the host made over title
+//! memory is served, with no counter. A buffer's description is one of the
+//! three forms `BufferView::unordered` takes; the record goes into the
 //! descriptor as slot 70's does, tagged writable, and a dispatch binds
-//! the buffer from it (compute replay plan D). It counts and logs as the
-//! others. An unserved call's line holds the description's dwords, so a
+//! the buffer from it (compute replay plan D). A texture's is one mip of
+//! the 2D form slot 18 takes, and gets the same T# (§12.4 step 83). Both
+//! count and log as the others. An unserved call's line holds the description's dwords, so a
 //! run names a form not taken.
 
 use super::{
@@ -230,8 +231,21 @@ pub(super) extern "win64" fn create_unordered_access_view(
     )
 }
 
+/// A made unordered-access view: of a buffer, whose record a dispatch
+/// binds, or of a texture, whose T# a shader loads.
+enum Unordered {
+    Buffer(BufferView),
+    Texture(TextureView),
+}
+
 /// A made unordered-access view as logged.
-fn unordered_line(view: &BufferView, handle: usize) -> String {
+fn unordered_line(view: &Unordered, handle: usize) -> String {
+    let view = match view {
+        Unordered::Buffer(view) => view,
+        Unordered::Texture(view) => {
+            return format!("unordered access view {}", view.line(handle as u64));
+        }
+    };
     format!(
         "unordered access view {handle:#x} -> buffer {:#x}, {:#x} bytes, stride {}, format {}",
         view.address,
@@ -494,31 +508,43 @@ fn shader_view_made(this: *const Object, words: Words) -> Option<TextureView> {
 /// The unordered-access view the call makes, its record written into the
 /// title's descriptor, or `None` when an argument fails a check. Nothing
 /// is written unless every check passed.
-fn unordered_made(this: *const Object, words: Words) -> Option<BufferView> {
+fn unordered_made(this: *const Object, words: Words) -> Option<Unordered> {
     let [resource, counter, view, descriptor] = [0, 1, 2, 3].map(|i| words[i] as u64);
     if !is_kind(this.cast(), DEVICE_KIND) || counter != 0 {
         return None;
     }
-    // A buffer over title memory: the wave writes the title's bytes.
+    // Over title memory: a wave writes the title's bytes through a buffer
+    // view, and a T# names a texture by its title address.
     let made_over = host_resource(resource).filter(|r| r.title)?;
     let view = title_bytes(view, UNORDERED_DESC_BYTES as u64)?;
-    let made = BufferView::unordered(made_over.address, made_over.width(), &view)?;
+    let buffer = BufferView::unordered(made_over.address, made_over.width(), &view);
+    let (made, bytes) = match buffer {
+        Some(made) => (Unordered::Buffer(made), made.descriptor()),
+        None => {
+            let (address, desc) = (made_over.address, &made_over.desc);
+            let made = TextureView::unordered(resource, address, &view, desc)?;
+            (Unordered::Texture(made), made.descriptor())
+        }
+    };
     // As a target view's: the title copies the descriptor, so its bytes
     // must be there to read back, not only to write.
     title_bytes(descriptor, DESCRIPTOR_BYTES as u64)?;
-    title_write(descriptor, &made.descriptor()).then_some(made)
+    title_write(descriptor, &bytes).then_some(made)
 }
 
 /// [`unordered_made`], noted in the write targets by its descriptor: a
 /// descriptor whose last creation was not served holds bytes that do not
 /// name the buffer the title's GPU writes through it
-/// (docs/shader-draw-form.md §12.4 step 18).
-fn unordered_noted(this: *const Object, words: Words) -> Option<BufferView> {
+/// (docs/shader-draw-form.md §12.4 step 18). A texture's T# does not say
+/// that it is written, nor its bytes, so it is noted as one too (§12.4
+/// step 83).
+fn unordered_noted(this: *const Object, words: Words) -> Option<Unordered> {
     let made = unordered_made(this, words);
     // A null handle names no descriptor a table can hold.
     let descriptor = words[3] as u64;
     if descriptor != 0 {
-        super::write_targets().view_created(descriptor, made.is_some());
+        let written_known = matches!(made, Some(Unordered::Buffer(_)));
+        super::write_targets().view_created(descriptor, written_known);
     }
     made
 }
@@ -1321,11 +1347,12 @@ pub(super) mod tests {
         let word = [0u64; 8];
         let no_address = resource_at(desc.clone(), 0);
         let host_memory = resource_over(desc, TARGET_AT, false);
-        let two_mips = resource_at(texture_desc(R8G8B8A8_UNORM, 1, 2), TARGET_AT);
-        let unknown = resource_at(texture_desc(0x1a, 1, 1), TARGET_AT);
+        let two_slices = resource_at(texture_desc(R8G8B8A8_UNORM, 2, 1), TARGET_AT);
+        // R10G10B10A2_UNORM, not in the table.
+        let unknown = resource_at(texture_desc(0x18, 1, 1), TARGET_AT);
         let other_dimension = with(view.clone(), DIMENSION, 1);
         let all_levels = with(view.clone(), MIP_LEVELS, u32::MAX);
-        let unknown_view = texture_view_desc(0x1a);
+        let unknown_view = texture_view_desc(0x18);
         // R8G8B8A8_TYPELESS: a resource format in the table, never a view
         // format.
         let typeless_view = texture_view_desc(R8G8B8A8_UNORM - 1);
@@ -1345,7 +1372,7 @@ pub(super) mod tests {
             (&on, device(), [r, v, 0]),
             (&on, device(), [r, at(&other_dimension), d]),
             (&on, device(), [r, at(&all_levels), d]),
-            (&on, device(), [two_mips, v, d]),
+            (&on, device(), [two_slices, v, d]),
             (&on, device(), [unknown, at(&unknown_view), d]),
             // A view format the resource's does not match.
             (&on, device(), [unknown, v, d]),
@@ -1505,6 +1532,7 @@ pub(super) mod tests {
         );
     }
 
+    use anaconda_memory::list::shader_view::fixture::unordered_texture_desc;
     use anaconda_memory::list::table::TableRead;
     use anaconda_memory::list::view::fixture::{unordered_desc, R32_TYPELESS, UNORDERED_RAW};
 
@@ -1554,6 +1582,37 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn an_unordered_view_of_a_host_texture_writes_a_t_sharp_of_unknown_writes() {
+        let (run, hatches) = run(Some(Replays(true)));
+        let desc = texture_desc(R8G8B8A8_UNORM, 1, 3);
+        let texture = resource_at(desc.clone(), TARGET_AT);
+        let view = unordered_texture_desc(R8G8B8A8_UNORM, 2);
+        let mut descriptor = free_slot();
+        let d = descriptor.as_mut_ptr() as usize;
+        let words = [texture, 0, at(&view), d];
+        assert_eq!(call_unordered(&run, device(), words), S_OK);
+        let want = TextureView::unordered(texture as u64, TARGET_AT, &view, &desc).unwrap();
+        assert_eq!(descriptor, want.descriptor());
+        assert_eq!(hatches.get(Hatch::GraphicsNotServed), 1);
+        // What a dispatch writes through its slot is not known, though the
+        // T# alone reads as an image that writes no buffer.
+        let writes = || {
+            let targets = super::super::write_targets();
+            TableRead::of(0, d as u64, Some(&descriptor), &targets, false).writes_through(SLOT_0)
+        };
+        assert_eq!(writes(), None);
+        // A shader resource view in another slot is known to write nothing.
+        let mut read_only = free_slot();
+        let r = read_only.as_mut_ptr() as usize;
+        let view = texture_view_desc(R8G8B8A8_UNORM);
+        let words = w([texture, at(&view), r]);
+        assert_eq!(call_shader_view(&run, device(), words), S_OK);
+        let targets = super::super::write_targets();
+        let read = TableRead::of(0, r as u64, Some(&read_only), &targets, false);
+        assert_eq!(read.writes_through(SLOT_0), Some(Vec::new()));
+    }
+
+    #[test]
     fn an_unordered_view_that_fails_a_check_leaves_the_descriptor_alone() {
         let (on, hatches) = run(Some(Replays(true)));
         let (off, off_hatches) = run(Some(Replays(false)));
@@ -1572,7 +1631,7 @@ pub(super) mod tests {
             // A counter resource.
             (&on, device(), [r, r, v, d]),
             // No resource, not a resource made here, one over host memory,
-            // a texture.
+            // a texture under a buffer's description.
             (&on, device(), [0, 0, v, d]),
             (&on, device(), [address(&word), 0, v, d]),
             (&on, device(), [host_memory, 0, v, d]),

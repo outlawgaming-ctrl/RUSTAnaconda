@@ -230,7 +230,8 @@ pub enum Hatch {
     /// Removed in step 3, when the translator serves the device.
     GraphicsNotServed,
     /// A list barrier record (list slot 146) the host did not apply: its
-    /// layouts have no host state, the host names no resource for it, the
+    /// layouts have no host state (one to undefined needs none and is not
+    /// counted), the host names no resource for it, the
     /// host failed, or its list was reset before any execute took it.
     /// Counted once per record. Removed in step 3, when the resolver names
     /// every title resource and every logged layout maps.

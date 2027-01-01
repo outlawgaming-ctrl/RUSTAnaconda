@@ -1377,8 +1377,8 @@ impl<'a> Emitter<'a> {
     /// anisotropic S#, each lane's footprint from its coordinates'
     /// analytic gradients (`launch::LOD_FROM_QUAD`); then each lane's
     /// bilinear sample ([`image_lane`]), a NaN coordinate or one too large
-    /// to snap refused (`float::NAN`). The T# is assumed to select x, y, z
-    /// and w, which the host's check makes sure of.
+    /// to snap refused (`float::NAN`). The host's view gives the channels the
+    /// T# selects, which the host's check makes sure of.
     fn image_sample(&mut self, at: usize, inst: &Instruction, name: &str) -> Option<Body> {
         let sample = ImageSample::of(inst, name).ok()?;
         let Some(images) = &self.images else {

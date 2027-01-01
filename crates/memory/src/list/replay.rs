@@ -109,7 +109,9 @@
 //! record, between the draws and clears around it, and after a mark too: it
 //! reads no bound state, and skipping it would leave the host resource's
 //! state out of step with the title's for later lists. A record whose
-//! layouts have no host state is refused ([`Unresolved::Layout`]). A
+//! layouts have no host state is refused ([`Unresolved::Layout`]). One to
+//! undefined, whole or part, is taken and asks the host nothing, and its
+//! resource stays as it was, in step or out (§12.4 step 83). A
 //! refused record leaves its resource out of step, which [`Stale`] keeps
 //! across lists and executes: every later record on that resource is
 //! refused ([`Unresolved::Barrier`]) until one moves the title's resource
@@ -130,7 +132,7 @@
 use super::barrier::TEXTURE_BARRIER_BYTES;
 use super::barrier::{
     host_barrier, layout_state, BufferEntry, HostBarrier, TextureBarrier, BUFFER_ENTRY_BYTES,
-    LAYOUT_UNDEFINED, TEXTURE_BARRIERS_MAX,
+    LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, TEXTURE_BARRIERS_MAX,
 };
 use super::indirect::{
     Argument, Freshness, StaledBy, Staler, ViewWrite, Writer, Writes, Written, WrittenCounts,
@@ -661,7 +663,8 @@ pub struct Executed {
     pub dispatches_made: u64,
     /// Dispatches not made, by reason.
     pub dispatches_refused: Tally,
-    /// Barrier records (slot 146) the host applied.
+    /// Barrier records (slot 146) applied. One to undefined is, though the
+    /// host is asked nothing for it.
     pub barriers_made: u64,
     /// Barrier records not applied, by reason.
     pub barriers_refused: Tally,
@@ -1150,6 +1153,10 @@ pub struct Stale {
     /// Each out-of-step resource, by the title's object, with the layout the
     /// host resource was left in and why.
     left: BTreeMap<u64, Left>,
+    /// Each resource the title took to undefined and not back, with the
+    /// layout it had before: where the host resource still is if it was in
+    /// step, and so what `left` holds once the next record is refused.
+    undefined: BTreeMap<u64, u32>,
     /// A barrier on resources replay cannot name was not applied, so no
     /// resource is known to be in step for the rest of the run.
     lost: bool,
@@ -1163,7 +1170,7 @@ pub struct Stale {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Left {
     /// The layout the host resource was left in: the before-layout of its
-    /// first refused record.
+    /// first refused record, or of the one to undefined before that.
     layout: u32,
     /// Why that record was refused.
     why: Unresolved,
@@ -1193,8 +1200,14 @@ impl Stale {
     /// resource made later with the same object or address starts in step
     /// and never named.
     pub fn released(&mut self, resource: u64, address: u64) {
-        self.left.remove(&resource);
+        self.back_in_step(resource);
         self.buffers.released(address);
+    }
+
+    /// The host's `resource` is where the title's is.
+    fn back_in_step(&mut self, resource: u64) {
+        self.left.remove(&resource);
+        self.undefined.remove(&resource);
     }
 
     /// Whether a barrier call that was not recorded put every resource out
@@ -1690,6 +1703,10 @@ pub trait Host {
     fn clear(&mut self, clear: &Clear) -> Result<(), Unresolved>;
     /// Applies `barrier`.
     fn barrier(&mut self, barrier: &Barrier) -> Result<(), Unresolved>;
+    /// Sees that the title put its texture `resource`, or a part of it, in
+    /// unordered access, before the record's [`Host::barrier`] and when it
+    /// gets none: its dispatches may write the texture from here on.
+    fn opened_unordered(&mut self, _resource: u64) {}
     /// Makes `clear`.
     fn clear_depth_stencil(&mut self, clear: &DepthStencilClear) -> Result<(), Unresolved>;
     /// Makes `dispatch`. No host makes one yet (compute replay plan C4):
@@ -2576,8 +2593,20 @@ fn apply_barrier(
         return Err(Unresolved::Payload);
     };
     let [before, after] = barrier.layout;
+    if after == LAYOUT_UNORDERED_ACCESS {
+        host.opened_unordered(barrier.resource);
+    }
     if stale.lost {
         return Err(Unresolved::Barrier);
+    }
+    // To undefined: the title keeps neither the contents nor a state, and
+    // its next record is from undefined, which moves the host resource from
+    // wherever it is. So the host is asked nothing, for a part too, and an
+    // out-of-step resource stays so (docs/shader-draw-form.md §12.4 step
+    // 83).
+    if after == LAYOUT_UNDEFINED {
+        stale.undefined.entry(barrier.resource).or_insert(before);
+        return Ok(Applied::AsRecorded);
     }
     // A record from undefined keeps no contents, so it can move the host
     // resource from wherever it was left (`HostBarrier::Discard`).
@@ -2591,7 +2620,7 @@ fn apply_barrier(
         // The host resource stays where it was left: back in step once the
         // title's comes back to it.
         if left == after {
-            stale.left.remove(&barrier.resource);
+            stale.back_in_step(barrier.resource);
             return Err(Unresolved::Barrier);
         }
         // A whole record says the resource's state after it: the host moves
@@ -2606,7 +2635,7 @@ fn apply_barrier(
             resource: barrier.resource,
             kind,
         })?;
-        stale.left.remove(&barrier.resource);
+        stale.back_in_step(barrier.resource);
         return Ok(Applied::FromHostState);
     }
     let whole = if barrier.whole() {
@@ -2623,22 +2652,22 @@ fn apply_barrier(
             })
         });
     match applied {
-        Ok(()) if discard => {
-            stale.left.remove(&barrier.resource);
-        }
+        Ok(()) => stale.back_in_step(barrier.resource),
         // After a host failure nothing more reaches the GPU: nothing is out
         // of step on it.
-        // The first refused record's before is the layout the host holds:
-        // a later one from undefined does not move it.
+        // The first refused record's before is the layout the host holds,
+        // or that of the one to undefined before it: a later one from
+        // undefined does not move it.
         Err(why) if why != Unresolved::Host && before != after => {
+            let held = stale.undefined.remove(&barrier.resource);
             let left = Left {
-                layout: before,
+                layout: held.unwrap_or(before),
                 why,
                 after,
             };
             stale.left.entry(barrier.resource).or_insert(left);
         }
-        _ => {}
+        Err(_) => {}
     }
     applied.map(|()| Applied::AsRecorded)
 }
@@ -3172,6 +3201,8 @@ mod tests {
         clears: Vec<Clear>,
         stencil_clears: Vec<DepthStencilClear>,
         barriers: Vec<Barrier>,
+        /// Each texture it was told the title may write.
+        opened: Vec<u64>,
         /// Each refused dispatch it was shown, as a host logs it.
         dispatches: Vec<String>,
         /// Each refused indirect mesh dispatch it was shown: its reason and
@@ -3332,6 +3363,10 @@ mod tests {
             self.barrier_answers.get(next).copied().unwrap_or(Ok(()))
         }
 
+        fn opened_unordered(&mut self, resource: u64) {
+            self.opened.push(resource);
+        }
+
         fn refused_dispatch(&mut self, dispatch: &Dispatch) {
             self.dispatches.push(dispatch.to_string());
         }
@@ -3421,6 +3456,122 @@ mod tests {
                 kind: HostBarrier::Discard { after: 0x4 },
             }]
         );
+    }
+
+    #[test]
+    fn a_record_to_undefined_asks_the_host_nothing_and_leaves_its_resource_as_it_was() {
+        const UNDEFINED: u32 = u32::MAX;
+        // In step, the whole resource and a part of it: still in step, and
+        // the next record, from undefined, is applied.
+        for bytes in [record(RESOURCE, [2, UNDEFINED]), part([2, UNDEFINED])] {
+            let mut r = bound();
+            let gone = r.copy(&bytes).unwrap();
+            r.push(Command::Barrier(gone));
+            let back = barrier(&mut r, &[[UNDEFINED, 2]]);
+            r.push(back);
+            r.push(DRAW);
+            let mut host = Fake::default();
+            let mut stale = Stale::default();
+            let executed = super::replay(&[&r], &mut host, &mut stale);
+            assert_eq!(executed.barriers_refused.total(), 0);
+            assert_eq!((executed.barriers_made, executed.draws_made), (2, 1));
+            let discard = Barrier {
+                resource: RESOURCE,
+                kind: HostBarrier::Discard { after: 0x4 },
+            };
+            assert_eq!(host.barriers, [discard]);
+            assert!(stale.in_step());
+        }
+        // Out of step: it stays so, with the layout first left, and the
+        // work on it stays refused.
+        let mut stale = out_of_step_by_unordered_access();
+        let mut r = bound();
+        let gone = barrier(&mut r, &[[3, UNDEFINED]]);
+        r.push(gone);
+        r.push(DRAW);
+        let mut host = Fake::default();
+        let executed = super::replay(&[&r], &mut host, &mut stale);
+        assert!(host.calls.is_empty(), "{:?}", host.calls);
+        assert_eq!(executed.barriers_refused.total(), 0);
+        assert_eq!(executed.draws_refused.of(Unresolved::Barrier), 1);
+        assert_eq!(stale.left().collect::<Vec<_>>(), [(RESOURCE, 2)]);
+    }
+
+    /// The bytes of a record of one subresource of [`RESOURCE`].
+    fn part(layout: [u32; 2]) -> Vec<u8> {
+        let mut part = TextureBarrier::of_record(&record(RESOURCE, layout)).unwrap();
+        part.range = [5, 0, 0, 0, 0, 0];
+        part.to_record().to_vec()
+    }
+
+    /// Replays one barrier command for each of `records`.
+    fn replay_records(records: &[Vec<u8>], host: &mut Fake, stale: &mut Stale) -> Executed {
+        let mut r = bound();
+        for bytes in records {
+            let barrier = r.copy(bytes).unwrap();
+            r.push(Command::Barrier(barrier));
+        }
+        super::replay(&[&r], host, stale)
+    }
+
+    #[test]
+    fn a_refused_record_from_undefined_leaves_the_layout_held_before_undefined() {
+        const UNDEFINED: u32 = u32::MAX;
+        let mut host = Fake::default();
+        let mut stale = Stale::default();
+        let whole = |layout| record(RESOURCE, layout);
+        // Layout 5, then undefined, then a refused part record: the host
+        // never left 5.
+        let records = [whole([5, UNDEFINED]), part([UNDEFINED, 4])];
+        replay_records(&records, &mut host, &mut stale);
+        assert_eq!(stale.left().collect::<Vec<_>>(), [(RESOURCE, 5)]);
+        // So the title's texture is back where the host's is at 5.
+        replay_records(&[part([4, 5])], &mut host, &mut stale);
+        assert!(stale.in_step() && host.barriers.is_empty());
+        // An applied record, or a release, ends it: the layout left is then
+        // the refused record's own.
+        for released in [false, true] {
+            replay_records(&[whole([5, UNDEFINED])], &mut host, &mut stale);
+            if released {
+                stale.released(RESOURCE, 0);
+            } else {
+                replay_records(&[whole([UNDEFINED, 2])], &mut host, &mut stale);
+            }
+            replay_records(&[part([2, 4])], &mut host, &mut stale);
+            assert_eq!(stale.left().collect::<Vec<_>>(), [(RESOURCE, 2)]);
+            stale.released(RESOURCE, 0);
+        }
+    }
+
+    #[test]
+    fn the_host_is_told_of_every_record_into_unordered_access() {
+        let whole = |layout| record(RESOURCE, layout);
+        let told = |records: &[Vec<u8>], host: Fake, mut stale: Stale| {
+            let mut host = host;
+            replay_records(records, &mut host, &mut stale);
+            host.opened
+        };
+        let in_step = Stale::default;
+        // Applied, a write's barrier, a part, and refused by the host.
+        for record in [whole([2, 3]), whole([3, 3]), part([6, 3])] {
+            assert_eq!(told(&[record], Fake::default(), in_step()), [RESOURCE]);
+        }
+        let refuses = Fake {
+            barrier_answers: vec![Err(Unresolved::Resource)],
+            ..Fake::default()
+        };
+        assert_eq!(told(&[whole([2, 3])], refuses, in_step()), [RESOURCE]);
+        // Out of step, and with every resource lost.
+        let out = out_of_step_by_unordered_access();
+        assert_eq!(told(&[part([6, 3])], Fake::default(), out), [RESOURCE]);
+        let lost = Stale {
+            lost: true,
+            ..Stale::default()
+        };
+        assert_eq!(told(&[whole([2, 3])], Fake::default(), lost), [RESOURCE]);
+        // Out of it, and to any other layout, it is not.
+        let others = [whole([3, 6]), whole([6, 2]), part([2, u32::MAX])];
+        assert_eq!(told(&others, Fake::default(), in_step()), []);
     }
 
     #[test]

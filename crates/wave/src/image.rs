@@ -193,10 +193,27 @@ const SEL_W: u32 = 7;
 const ONE: u32 = 0x3f80_0000;
 /// `GFX10_FORMAT_8_8_8_8_UNORM`.
 pub const FORMAT_8_8_8_8_UNORM: u32 = 56;
-/// The image formats a sample is run through.
-// shortcut: only the common render target format, until the evidence run
-// (plan PR 0) records the formats sampled; add each with its Mesa value.
-pub const KNOWN_FORMATS: [u32; 1] = [FORMAT_8_8_8_8_UNORM];
+/// The image formats a sample is run through: the float and normalized
+/// ones of the views served (`anaconda-memory`'s `list::shader_view`,
+/// docs/shader-draw-form.md §12.4 step 83), by Mesa's `GFX10_FORMAT_*`
+/// values.
+// shortcut: no integer format, as the host binds a texture of floats and
+// an integer one cannot be read through it; add them with a way to read one.
+pub const KNOWN_FORMATS: [u32; 13] = [
+    1,  // 8_UNORM
+    7,  // 16_UNORM
+    13, // 16_FLOAT
+    14, // 8_8_UNORM
+    22, // 32_FLOAT
+    23, // 16_16_UNORM
+    29, // 16_16_FLOAT
+    36, // 10_11_11_FLOAT
+    FORMAT_8_8_8_8_UNORM,
+    64,  // 32_32_FLOAT
+    71,  // 16_16_16_16_FLOAT
+    77,  // 32_32_32_32_FLOAT
+    130, // 8_8_8_8_SRGB
+];
 /// `SQ_TEX_WRAP`.
 pub const TEX_WRAP: u32 = 0;
 /// `SQ_TEX_CLAMP_LAST_TEXEL`.

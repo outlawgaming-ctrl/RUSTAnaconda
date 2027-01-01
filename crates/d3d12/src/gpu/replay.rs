@@ -78,7 +78,7 @@ use anaconda_memory::list::replay::{
 use anaconda_memory::list::resolve::{
     differing_texels, probe_points, texels_line, StopsRead, HANG_PIECES_LOGGED, PROBE_POINTS,
 };
-use anaconda_memory::list::target::Target;
+use anaconda_memory::list::target::{self, Target};
 use anaconda_memory::list::{
     IndexBuffer, IndexFormat, Recording, Refusal, Topology, MESH_ARGUMENT_BYTES,
     RENDER_TARGETS_MAX, VIEWPORTS_MAX,
@@ -100,14 +100,15 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature,
     D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_LAYOUT_COPY_DEST,
     D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ,
-    D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_RENDER_TARGET,
-    D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNDEFINED,
-    D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_BOX, D3D12_BUFFER_BARRIER, D3D12_CLEAR_FLAGS, D3D12_CPU_DESCRIPTOR_HANDLE,
-    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_TYPE_READBACK, D3D12_INDEX_BUFFER_VIEW,
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RANGE, D3D12_RESOURCE_BARRIER,
-    D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV,
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATES,
+    D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ,
+    D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+    D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+    D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_TEXTURE, D3D12_BOX, D3D12_BUFFER_BARRIER,
+    D3D12_CLEAR_FLAGS, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DSV_FLAG_READ_ONLY_DEPTH,
+    D3D12_DSV_FLAG_READ_ONLY_STENCIL, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_TYPE_READBACK,
+    D3D12_INDEX_BUFFER_VIEW, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RANGE,
+    D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
+    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATES,
     D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
     D3D12_RESOURCE_STATE_DEPTH_READ, D3D12_RESOURCE_STATE_DEPTH_WRITE,
@@ -184,6 +185,13 @@ const _: () = {
     assert!(barrier::STATE_DEPTH_READ == D3D12_RESOURCE_STATE_DEPTH_READ.0 as u32);
     assert!(barrier::STATE_COPY_SOURCE == D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
     assert!(barrier::STATE_COPY_DEST == D3D12_RESOURCE_STATE_COPY_DEST.0 as u32);
+    assert!(
+        barrier::LAYOUT_DIRECT_QUEUE_GENERIC_READ
+            == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ.0 as u32
+    );
+    // A depth view's flags, which the resolver passes on as they are.
+    assert!(target::READ_ONLY_DEPTH == D3D12_DSV_FLAG_READ_ONLY_DEPTH.0 as u32);
+    assert!(target::READ_ONLY_STENCIL == D3D12_DSV_FLAG_READ_ONLY_STENCIL.0 as u32);
 };
 
 /// The host lists a replayer keeps.
@@ -378,6 +386,13 @@ pub trait Resolve: Send + Sync {
         None
     }
 
+    /// Sees that the title put the texture of its resource object
+    /// `resource`, or a part of it, in unordered access, before
+    /// [`Resolve::resource`] and when that is not asked.
+    fn opened_unordered(&self, resource: u64) {
+        let _ = resource;
+    }
+
     /// The legacy state the host texture of the title resource object
     /// `resource` is in, when the resolver knows it: what a barrier from
     /// undefined moves it from.
@@ -469,6 +484,10 @@ impl<R: Resolve + ?Sized> Resolve for Arc<R> {
         (**self).resource(barrier)
     }
 
+    fn opened_unordered(&self, resource: u64) {
+        (**self).opened_unordered(resource)
+    }
+
     fn state(&self, resource: u64) -> Option<u32> {
         (**self).state(resource)
     }
@@ -485,9 +504,9 @@ pub struct Probe {
     /// The line said of it before it runs.
     pub line: String,
     /// Each texture whose texels are read right after it: what the texel
-    /// line calls it, the texture and the legacy state it is in, which it
-    /// is left in.
-    pub textures: Vec<(String, ID3D12Resource, D3D12_RESOURCE_STATES)>,
+    /// line calls it, the texture, the mip level read and the legacy state
+    /// it is in, which it is left in.
+    pub textures: Vec<(String, ID3D12Resource, u32, D3D12_RESOURCE_STATES)>,
 }
 
 /// One texture's probe texels, copied in the host list after its draw
@@ -496,7 +515,7 @@ struct Probed {
     n: u64,
     description: usize,
     what: String,
-    /// The texture's first subresource, whole.
+    /// The mip level read, whole.
     buffer: ID3D12Resource,
     image: ProbedImage,
 }
@@ -1410,7 +1429,7 @@ impl Replayer {
         let list = self.commands.begin(self.gpu.queue().timeline())?.clone();
         // SAFETY: the list is open; the texture and buffer outlive the
         // wait in `submit`, and the texture is in `state`.
-        unsafe { record_copies(&list, texture, state, buffer, &[(footprint, None)]) };
+        unsafe { record_copies(&list, texture, 0, state, buffer, &[(footprint, None)]) };
         let value = self.submit_list()?;
         self.gpu.queue().timeline().wait(value, &mut self.event)
     }
@@ -1523,7 +1542,7 @@ fn log_pieces_at_end(seen_inside: bool, resolve: &dyn Resolve, ran: usize) {
 }
 
 /// Records into the open `list` a copy of each of `regions` of
-/// `texture`'s first subresource (a box of it, `None` for all of it) into
+/// `texture`'s `subresource` (a box of it, `None` for all of it) into
 /// `buffer` at its footprint. The texture is in the legacy `state` and is
 /// left in it.
 ///
@@ -1534,6 +1553,7 @@ fn log_pieces_at_end(seen_inside: bool, resolve: &dyn Resolve, ran: usize) {
 unsafe fn record_copies(
     list: &ID3D12GraphicsCommandList,
     texture: &ID3D12Resource,
+    subresource: u32,
     state: D3D12_RESOURCE_STATES,
     buffer: &ID3D12Resource,
     regions: &[(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, Option<D3D12_BOX>)],
@@ -1544,7 +1564,7 @@ unsafe fn record_copies(
         pResource: unsafe { std::mem::transmute_copy(texture) },
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            SubresourceIndex: 0,
+            SubresourceIndex: subresource,
         },
     };
     let source = D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -1843,8 +1863,8 @@ impl Recorder<'_> {
             return;
         };
         eprintln!("[graphics] replay: {}", probe.line);
-        for (what, texture, state) in probe.textures {
-            match self.probe_texture(list, &texture, state) {
+        for (what, texture, mip, state) in probe.textures {
+            match self.probe_texture(list, &texture, mip, state) {
                 Ok((buffer, image)) => self.probes.push(Probed {
                     n: probe.n,
                     description: draw.description,
@@ -1860,12 +1880,13 @@ impl Recorder<'_> {
         }
     }
 
-    /// Records into `list` the copy of `texture`'s first subresource, in
-    /// `state` and left in it, into a new read-back buffer.
+    /// Records into `list` the copy of mip level `mip` of `texture`, one of
+    /// one slice, in `state` and left in it, into a new read-back buffer.
     fn probe_texture(
         &self,
         list: &ID3D12GraphicsCommandList,
         texture: &ID3D12Resource,
+        mip: u32,
         state: D3D12_RESOURCE_STATES,
     ) -> Result<(ID3D12Resource, ProbedImage), String> {
         // SAFETY: a live texture.
@@ -1876,7 +1897,6 @@ impl Recorder<'_> {
                 desc.Dimension.0, desc.SampleDesc.Count
             ));
         }
-        let points = probe_points(desc.Width, desc.Height);
         let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         let mut row_bytes = 0u64;
         let mut total = 0u64;
@@ -1885,7 +1905,7 @@ impl Recorder<'_> {
         unsafe {
             device.GetCopyableFootprints(
                 &desc,
-                0,
+                mip,
                 1,
                 0,
                 Some(&mut footprint),
@@ -1917,11 +1937,12 @@ impl Recorder<'_> {
         // SAFETY: the list is open; the texture is the resolver's, live
         // until the execute is settled and in `state` after the draw (see
         // `Resolve::probe`); the buffer is kept in `probes` past the wait.
-        unsafe { record_copies(list, texture, state, &buffer, &[(footprint, None)]) };
+        unsafe { record_copies(list, texture, mip, state, &buffer, &[(footprint, None)]) };
+        let height = footprint.Footprint.Height;
         let image = ProbedImage {
-            points,
+            points: probe_points(u64::from(width), height),
             width,
-            height: footprint.Footprint.Height,
+            height,
             row_pitch: footprint.Footprint.RowPitch as usize,
             texel_bytes: texel_bytes as usize,
             total: total as usize,
@@ -1933,6 +1954,22 @@ impl Recorder<'_> {
 /// The legacy state numbered `state`.
 fn state(state: u32) -> D3D12_RESOURCE_STATES {
     D3D12_RESOURCE_STATES(state as i32)
+}
+
+/// The states a barrier of `kind` moves a host texture between, which was
+/// in `held_in` and is noted in `noted` now, where the resolver knows: a
+/// title's own state may be one the texture cannot take (run 203:
+/// unordered access, which closes the list with an error), or hold a read
+/// it cannot be in (`DrawResolver`'s `held_state`). `None` for contents
+/// dropped from a state not known.
+fn moved(kind: HostBarrier, held_in: Option<u32>, noted: Option<u32>) -> Option<[u32; 2]> {
+    let after = noted.unwrap_or(kind.after());
+    let before = match kind {
+        HostBarrier::Transition { before, .. } => held_in.unwrap_or(before),
+        HostBarrier::Unordered => held_in.unwrap_or(after),
+        HostBarrier::Discard { .. } => held_in?,
+    };
+    Some([before, after])
 }
 
 /// An unordered access barrier on all of `resource`.
@@ -2010,6 +2047,10 @@ impl Host for Recorder<'_> {
 
     fn barrier(&mut self, barrier: &Barrier) -> Result<(), Unresolved> {
         self.barrier_on_host(barrier)
+    }
+
+    fn opened_unordered(&mut self, resource: u64) {
+        self.resolve.opened_unordered(resource);
     }
 
     fn clear_depth_stencil(&mut self, clear: &DepthStencilClear) -> Result<(), Unresolved> {
@@ -2610,26 +2651,19 @@ impl Recorder<'_> {
     fn barrier_on_host(&mut self, barrier: &Barrier) -> Result<(), Unresolved> {
         // Asked before `resource`, which notes the state the barrier leaves.
         // A made texture always has a noted state (`DrawResolver::view`
-        // notes it before making one), so the `Discard` arm below cannot
-        // fail after `resource` noted the new state.
+        // notes it before making one), so a `Discard` cannot be refused
+        // after `resource` noted the new state.
         let held_in = self.resolve.state(barrier.resource);
         let resource = match self.resolve.resource(barrier).ok_or(Unresolved::Resource)? {
             Held::Made(resource) => resource,
             Held::NotYet => return Ok(()),
         };
-        let host = match barrier.kind {
-            // From the state the host texture is in, where known: the
-            // title's before state may be one the texture cannot take (run
-            // 203: unordered access, which closes the list with an error).
-            HostBarrier::Transition { before, after } => match held_in.unwrap_or(before) {
-                before if before == after => return Ok(()),
-                before => transition(&resource, state(before), state(after)),
-            },
-            HostBarrier::Unordered => unordered(&resource),
-            HostBarrier::Discard { after } => match held_in.ok_or(Unresolved::Resource)? {
-                before if before == after => return Ok(()),
-                before => transition(&resource, state(before), state(after)),
-            },
+        let noted = self.resolve.state(barrier.resource);
+        let [before, after] = moved(barrier.kind, held_in, noted).ok_or(Unresolved::Resource)?;
+        let host = match after {
+            after if before != after => transition(&resource, state(before), state(after)),
+            barrier::STATE_UNORDERED_ACCESS => unordered(&resource),
+            _ => return Ok(()),
         };
         let list = self.list()?;
         // SAFETY: the list is open; the resource is the resolver's, live
@@ -2645,17 +2679,22 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    use super::{log_pieces_at_end, note_failure, note_refused, reads_in, Resolve, Unresolved};
+    use super::{
+        barrier, log_pieces_at_end, moved, note_failure, note_refused, reads_in, HostBarrier,
+        Resolve, Unresolved,
+    };
     use crate::compile_queue::Tier;
     use crate::urgent::UrgentMarks;
 
     /// A resolver that keeps the last program and description marked
-    /// urgent, each plus one so 0 is none, and the last tier each got.
+    /// urgent, each plus one so 0 is none, the last tier each got, and the
+    /// last resource put in unordered access.
     #[derive(Default)]
     struct Marks {
         program: AtomicUsize,
         description: AtomicUsize,
         tiers: std::sync::Mutex<[Option<Tier>; 2]>,
+        opened: AtomicUsize,
     }
 
     impl Resolve for Marks {
@@ -2668,11 +2707,33 @@ mod tests {
             self.description.store(description + 1, Ordering::Relaxed);
             self.tiers.lock().unwrap()[1] = Some(tier);
         }
+
+        fn opened_unordered(&self, resource: u64) {
+            self.opened.store(resource as usize, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn a_barrier_moves_a_texture_from_and_to_the_states_the_resolver_knows() {
+        let (before, after) = (barrier::STATE_RENDER_TARGET, barrier::STATE_TEXTURE_READ);
+        let held = after & !barrier::STATE_DEPTH_READ;
+        let uav = barrier::STATE_UNORDERED_ACCESS;
+        let transition = HostBarrier::Transition { before, after };
+        assert_eq!(moved(transition, None, None), Some([before, after]));
+        assert_eq!(moved(transition, Some(uav), Some(held)), Some([uav, held]));
+        let discard = HostBarrier::Discard { after };
+        assert_eq!(moved(discard, None, Some(held)), None);
+        assert_eq!(moved(discard, Some(uav), Some(held)), Some([uav, held]));
+        // A write's barrier on a texture still in another state moves it.
+        let write = HostBarrier::Unordered;
+        assert_eq!(moved(write, None, None), Some([uav, uav]));
+        assert_eq!(moved(write, Some(before), Some(uav)), Some([before, uav]));
     }
 
     /// The product hands the replayer its resolver as an `Arc` behind a
-    /// box (§12.4 step 39): an urgent mark must reach the resolver, not
-    /// the trait's default that does nothing.
+    /// box (§12.4 step 39): an urgent mark, and a resource put in unordered
+    /// access, must reach the resolver, not the trait's default that does
+    /// nothing.
     #[test]
     fn a_shared_resolver_is_handed_its_urgent_marks() {
         let marks = Arc::new(Marks::default());
@@ -2686,6 +2747,8 @@ mod tests {
             [Some(Tier::Urgent), Some(Tier::MeshRefused)],
             "each tier reaches the resolver"
         );
+        resolve.opened_unordered(9);
+        assert_eq!(marks.opened.load(Ordering::Relaxed), 9);
     }
 
     /// A draw's or mesh dispatch's refusal while its pipeline compiles

@@ -128,17 +128,18 @@ const READ_ONLY_FLAGS: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAG_ALLOW_CROSS_AD
 const VIDMEM_WRITES_REFUSED: &str =
     "a home in an upload-type heap (NVIDIA CPU-visible video memory) takes no GPU write";
 
-/// What `place` makes with [`WRITABLE_FLAGS`], or, when it refuses them,
-/// with [`READ_ONLY_FLAGS`] and why the first was refused: a driver that
-/// takes no unordered access on an opened heap then loses only the
-/// dispatches, not every draw's title memory. Both errors when neither is
-/// placed.
-fn place_writable_first<T>(
-    mut place: impl FnMut(D3D12_RESOURCE_FLAGS) -> Result<T, String>,
+/// What `make` makes with the flags `writable`, which hold unordered
+/// access, or, when it refuses them, with `read_only` and why the first
+/// were refused: a host that takes no unordered access on an opened heap,
+/// or in a texture's format, then loses only the dispatches, not every
+/// draw's memory or target. Both errors when neither is made.
+pub(crate) fn writable_first<T>(
+    [writable, read_only]: [D3D12_RESOURCE_FLAGS; 2],
+    mut make: impl FnMut(D3D12_RESOURCE_FLAGS) -> Result<T, String>,
 ) -> Result<(T, Option<String>), String> {
-    match place(WRITABLE_FLAGS) {
+    match make(writable) {
         Ok(made) => Ok((made, None)),
-        Err(writable) => match place(READ_ONLY_FLAGS) {
+        Err(writable) => match make(read_only) {
             Ok(made) => Ok((made, Some(writable))),
             Err(read_only) => Err(format!(
                 "{writable}; and without unordered access: {read_only}"
@@ -191,16 +192,17 @@ impl TitleMemory {
             .map_err(|e| format!("cannot open a heap over the memory at {address:p}: {e}"))?;
         // SAFETY: a live heap.
         let size = unsafe { heap.GetDesc() }.SizeInBytes;
-        let (buffer, writes_refused) = place_writable_first(|flags| {
-            place_buffer(
-                device,
-                &heap,
-                size,
-                flags,
-                D3D12_RESOURCE_STATE_COMMON,
-                &format!("the memory at {address:p}"),
-            )
-        })?;
+        let (buffer, writes_refused) =
+            writable_first([WRITABLE_FLAGS, READ_ONLY_FLAGS], |flags| {
+                place_buffer(
+                    device,
+                    &heap,
+                    size,
+                    flags,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    &format!("the memory at {address:p}"),
+                )
+            })?;
         Ok(TitleMemory {
             heap,
             buffer,
@@ -2861,8 +2863,8 @@ pub fn readable(address: u64, len: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        heap_opened_text, place_writable_first, Held, OpenSlot, Region, ResidentSplit,
-        READ_ONLY_FLAGS, WRITABLE_FLAGS,
+        heap_opened_text, writable_first, Held, OpenSlot, Region, ResidentSplit, READ_ONLY_FLAGS,
+        WRITABLE_FLAGS,
     };
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS;
 
@@ -2889,7 +2891,7 @@ mod tests {
         );
     }
 
-    /// What [`place_writable_first`] gave: the flags placed with and why
+    /// What [`writable_first`] gave: the flags placed with and why
     /// unordered access was refused, or both refusals.
     type Placed = Result<(i32, Option<String>), String>;
 
@@ -2897,7 +2899,7 @@ mod tests {
     /// `refused`, and notes the attempts.
     fn attempts(refused: &[D3D12_RESOURCE_FLAGS]) -> (Placed, Vec<D3D12_RESOURCE_FLAGS>) {
         let mut tried = Vec::new();
-        let placed = place_writable_first(|flags| {
+        let placed = writable_first([WRITABLE_FLAGS, READ_ONLY_FLAGS], |flags| {
             tried.push(flags);
             if refused.contains(&flags) {
                 Err(format!("refused {:#x}", flags.0))

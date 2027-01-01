@@ -246,6 +246,12 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   RADV's `src/amd/vulkan/radv_image_view.c` at the same tag. They name the
   fields `crates/wave` decodes in `image.rs` (image sample plan PR 2).
   No Mesa code or file is copied into this repository.
+- Use: for the texture view formats of `crates/memory/src/list/shader_view.rs`
+  (docs/shader-draw-form.md §12.4 step 83), read at the tag `mesa-24.0.0` on
+  2027-01-01: the values of the `GFX10_FORMAT_*` it names
+  (`gfx10-rsrc.json`), and which of them D3D's packed 11-11-10 float is
+  (`src/amd/common/gfx10_format_table.py`). No Mesa code or file is copied
+  into this repository.
 - Use: for the bilinear and anisotropy gate in `crates/wave/src/image.rs`,
   read on `main` on 2026-12-06: the sampler fields `ANISO_THRESHOLD`,
   `ANISO_BIAS` and `ANISO_OVERRIDE` (`gfx10-rsrc.json`), the values of
