@@ -10695,3 +10695,37 @@ compute, and drawn from what the waves exported.
 
      **To read from the next run:** no `v_cmp_*_u64` may be left in the
      `survey:` lines, and what those programs stop at next.
+
+116. Built, the two moves through a register index, `v_movrels_b32` (249
+     times in 12 compute shaders of run 82's survey) and `v_movreld_b32` (80
+     times, in 8 compute and 3 pixel shaders): M0 is added to the number of
+     the VGPR the first reads, or of the one the second writes.
+
+     Up to now the lowering gave state only to the VGPRs a program names,
+     in the order it names them. An index names a VGPR by its place, so a
+     program with such a move is lowered a second time, as one that samples
+     is, with state for every VGPR it is given, in order. That makes its
+     state larger and no other program's text changes. How many VGPRs it is
+     given is its stage record's count (+0x50), which the compute, pixel,
+     vertex and mesh entries all hand on.
+
+     Left out, and refused by name: an index that reaches past that count
+     while a lane is active, where the hardware reads v0 or writes nothing
+     and no compiled program should rest on either; the same moves with SDWA
+     or DPP; and the other opcodes that index (`v_movrelsd_*`,
+     `v_movrelsd_2_b32`, `s_movrel*`), which the survey does not hold. A
+     vertex program with one behind its fetch call keeps its
+     `LinkUnchecked` (§10).
+
+     **Proof:** unit tests without the game: each move's words against an
+     assembler's, with a VGPR, an SGPR and a constant as the source; every
+     other register and every lane that is not active is left alone; the
+     last register given is reached and the next refused, and with no lane
+     active nothing is; a moved register ends what a sample knew of its
+     coordinates; the places of the state; and the refusals. The lowered
+     program agrees with the interpreter on all of them.
+     @GPU116@
+
+     **To read from the next run:** no `v_movrel*` may be left in the
+     `survey:` lines; what those programs stop at next; and the count of the
+     stop `an index in M0 past the program's VGPRs`, which should stay 0.

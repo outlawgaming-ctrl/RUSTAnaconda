@@ -49,6 +49,7 @@ use anaconda_wave::image::{
 };
 use anaconda_wave::input::{Interpolated, Read};
 use anaconda_wave::scalar::exec_op;
+use anaconda_wave::vector::INDEXED_DESTINATION;
 use anaconda_wave::{base_name, Refusal};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -265,11 +266,12 @@ fn entry_path(cases: &BTreeMap<usize, Reached>, at: usize) -> Option<Vec<usize>>
     (!joins).then_some(path)
 }
 
-/// Whether `inst` may write VGPR `reg`: as a destination, or as a memory
-/// instruction's data (a store's data counts too, which errs on the safe
-/// side).
+/// Whether `inst` may write VGPR `reg`: as a destination, as the one an
+/// index in M0 names, or as a memory instruction's data (a store's data
+/// counts too, which errs on the safe side).
 fn writes_vgpr(inst: &Instruction, reg: u8) -> bool {
-    inst.operands.iter().any(|op| {
+    let any = base_name(inst.info.name) == INDEXED_DESTINATION;
+    any || inst.operands.iter().any(|op| {
         matches!(op.field, Field::Vdst | Field::Vdata)
             && matches!(op.value, Value::Vgpr { first, count }
                 if (u16::from(first)..u16::from(first) + u16::from(count)).contains(&u16::from(reg)))

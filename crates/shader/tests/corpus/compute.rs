@@ -9,7 +9,7 @@ use anaconda_shader::{DrawStop, Region, Stop, COMPUTE_REGIONS, LDS_ASSUMED_BYTES
 use anaconda_wave::compute::{launch, GroupForm, GROUP_THREADS};
 use anaconda_wave::group::Group as GroupWaves;
 use anaconda_wave::memory::{Memory, DWORD_BYTES};
-use anaconda_wave::{Error, Wave64};
+use anaconda_wave::{Error, Wave64, VGPRS};
 use std::collections::BTreeMap;
 
 /// Groups in the pass: each writes its own 256 bytes of the memory's
@@ -414,6 +414,7 @@ const fn grid(wave: Wave, threads: [usize; 3], group_numbers: [bool; 3]) -> Grou
         threads,
         thread_numbers: 3,
         group_numbers,
+        vgprs: VGPRS,
     }
 }
 

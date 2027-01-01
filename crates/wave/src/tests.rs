@@ -31,8 +31,10 @@ use crate::scalar::{
     MODE_HALF_ROUND, MODE_ROUND, PURE, REGISTER_BITS, SIGNED_FIELD_END,
 };
 use crate::store::{ATOMIC_RETURN, READ_ONLY, SHARED_BARRIER, STORE_CHANNELS, STORE_SELECT};
-use crate::vector::{plain, COMPARES, LANEWISE};
-use crate::{base_name, float, Error, Refusal, Wave64, HALF_LANES, HALVES, LANES, QUAD_LANES};
+use crate::vector::{plain, COMPARES, LANEWISE, PAST_THE_VGPRS};
+use crate::{
+    base_name, float, Error, Refusal, Wave64, HALF_LANES, HALVES, LANES, QUAD_LANES, VGPRS,
+};
 use anaconda_rdna::{decode_wave, Encoding, ErrorKind, Instruction, Modifiers, Wave};
 use std::cmp::Ordering::{self, Equal, Greater, Less};
 
@@ -6392,6 +6394,129 @@ fn a_shift_of_64_bits_moves_bits_between_its_two_dwords() {
     }
 }
 
+// --- Moves through an index in M0 -------------------------------------------
+
+/// What lane `lane` of VGPR `reg` holds in [`registers_wave`].
+fn in_register(reg: usize, lane: usize) -> u32 {
+    (reg * 0x100 + lane) as u32
+}
+
+/// A wave whose every VGPR lane says which it is, with M0 `index`.
+fn registers_wave(index: u32) -> Wave64 {
+    let mut wave = Wave64::new();
+    wave.exec = 0x8000_0001_0000_0005;
+    wave.m0 = index;
+    wave.sgprs[5] = 0x5555;
+    for reg in 0..VGPRS {
+        fill(&mut wave, reg as u8, |lane| in_register(reg, lane));
+    }
+    wave
+}
+
+/// What a move through an index writes to each lane.
+enum Moved {
+    /// The lane's own value of this VGPR.
+    Register(usize),
+    /// This value.
+    Value(u32),
+}
+
+/// A move, M0, and the VGPR it writes with what.
+const INDEXED_MOVES: [(Line, u32, usize, Moved); 8] = [
+    (
+        ("v_movrels_b32_e32 v5, v1", &[0x7e0a8701]),
+        3,
+        5,
+        Moved::Register(4),
+    ),
+    // To its own first register, of which the index reads the next.
+    (
+        ("v_movrels_b32_e32 v2, v2", &[0x7e048702]),
+        1,
+        2,
+        Moved::Register(3),
+    ),
+    (
+        ("v_movrels_b32_e64 v4, v0", &[0xd5c30004, 0x00000100]),
+        0,
+        4,
+        Moved::Register(0),
+    ),
+    (
+        ("v_movrels_b32_e32 v4, v250", &[0x7e0887fa]),
+        5,
+        4,
+        Moved::Register(255),
+    ),
+    (
+        ("v_movreld_b32_e32 v5, v1", &[0x7e0a8501]),
+        2,
+        7,
+        Moved::Register(1),
+    ),
+    (
+        ("v_movreld_b32_e32 v6, s5", &[0x7e0c8405]),
+        1,
+        7,
+        Moved::Value(0x5555),
+    ),
+    (
+        ("v_movreld_b32_e32 v4, 1.0", &[0x7e0884f2]),
+        0,
+        4,
+        Moved::Value(0x3f80_0000),
+    ),
+    (
+        ("v_movreld_b32_e32 v250, v0", &[0x7ff48500]),
+        5,
+        255,
+        Moved::Register(0),
+    ),
+];
+
+#[test]
+fn a_move_through_an_index_adds_m0_to_the_number_of_one_register() {
+    for (line, index, to, moved) in INDEXED_MOVES {
+        let mut wave = registers_wave(index);
+        run(&mut wave, &[line, ENDPGM]).unwrap();
+        for (reg, lane) in (0..VGPRS).flat_map(|reg| (0..LANES).map(move |l| (reg, l))) {
+            let active = wave.exec >> lane & 1 == 1;
+            let want = match moved {
+                Moved::Register(from) if active && reg == to => in_register(from, lane),
+                Moved::Value(value) if active && reg == to => value,
+                _ => in_register(reg, lane),
+            };
+            let got = wave.vgpr(reg as u8, lane);
+            assert_eq!(got, want, "{} v{reg} lane {lane}", line.0);
+        }
+    }
+}
+
+#[test]
+fn an_index_past_the_vgprs_a_program_is_given_is_refused_while_a_lane_is_active() {
+    // The register each adds M0 to is v1, or v5.
+    for (line, first) in [(INDEXED_MOVES[0].0, 1), (INDEXED_MOVES[4].0, 5)] {
+        for given in [8, VGPRS] {
+            let ran = |index: u32, exec| {
+                let mut wave = registers_wave(index);
+                (wave.vgpr_count, wave.exec) = (given, exec);
+                let ran = run(&mut wave, &[line, ENDPGM]);
+                ran.map(|_| wave).map_err(|e| refusal(Err(e)))
+            };
+            let last = given as u32 - 1 - first;
+            assert!(ran(last, 1).is_ok(), "{} of {given}", line.0);
+            for past in [last + 1, u32::MAX] {
+                let at = format!("{} of {given}, {past:#x}", line.0);
+                assert_eq!(ran(past, 1).err(), Some(PAST_THE_VGPRS), "{at}");
+                // With no lane active nothing is read and nothing written.
+                let wave = ran(past, 0).unwrap();
+                let kept = (0..VGPRS).all(|r| wave.vgpr(r as u8, 0) == in_register(r, 0));
+                assert!(kept, "{at}");
+            }
+        }
+    }
+}
+
 /// `v_add_f32` with DPP (`quad_perm:[0,1,2,3]`): llvm-mc assembles it.
 const FLOAT_ADD_DPP: Line = (
     "v_add_f32_dpp v1, v0, v2 quad_perm:[0,1,2,3] row_mask:0xf bank_mask:0xf",
@@ -6664,7 +6789,7 @@ fn the_first_lane_to_refuse_names_the_stop() {
 fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
     let misaligned = Refusal::Unestablished("a misaligned SGPR tuple");
     let dpp16_source_mods = Refusal::Modifier("DPP16 source neg or abs");
-    let cases: [(Line, Refusal); 59] = [
+    let cases: [(Line, Refusal); 62] = [
         (("v_frexp_mant_f16_e32 v0, v1", &[0x7e00b301]), Refusal::Opcode),
         // Hardware register writes: a single-float round mode other than
         // nearest even, single-float denormals kept in results, MODE bits
@@ -6832,6 +6957,25 @@ fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
                 &[0x7e0216f9, 0x008206c1],
             ),
             INLINE_HIGH_WORD,
+        ),
+        // llvm-mc disassembles the words of the first but refuses its text.
+        (
+            ("v_movrels_b32_e64 v1, null", &[0xd5c30001, 0x0000007d]),
+            Refusal::Operand,
+        ),
+        (
+            (
+                "v_movreld_b32_sdwa v4, v0 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:WORD_0",
+                &[0x7e0884f9, 0x00040600],
+            ),
+            Refusal::Modifier("sdwa"),
+        ),
+        (
+            (
+                "v_movrels_b32_dpp v4, v0 quad_perm:[0,1,2,3] row_mask:0xf bank_mask:0xf",
+                &[0x7e0886fa, 0xff00e400],
+            ),
+            Refusal::Modifier("DPP on an opcode that refuses a value"),
         ),
         (
             ("v_cmp_eq_u16_e32 vcc, 0x3c00, v2", &[0x7d5404f2]),
@@ -8954,7 +9098,7 @@ fn a_lane_alone_is_lane_0_of_a_wave_of_its_own_and_runs_as_it_did() {
     whole.exec = 1 << 40 | 1 << 3;
     whole.vcc = 1 << 40 | 1;
     whole.sgprs[7] = 77;
-    whole.half_toward_zero = true;
+    (whole.half_toward_zero, whole.vgpr_count) = (true, 9);
     whole.set_attribute(2, 1, 40, 0x21);
     whole.set_attribute_param(2, 1, Param::P10, 40, 0x10);
     whole.set_attribute_param(2, 1, Param::P20, 40, 0x20);
@@ -8963,7 +9107,7 @@ fn a_lane_alone_is_lane_0_of_a_wave_of_its_own_and_runs_as_it_did() {
     assert_eq!(alone.vcc, 1, "its own bit of VCC, as lane 0's");
     assert_eq!(whole.alone(3).vcc, 0);
     assert_eq!(alone.sgprs[7], 77);
-    assert!(alone.half_toward_zero);
+    assert_eq!((alone.half_toward_zero, alone.vgpr_count), (true, 9));
     assert_eq!(alone.vgpr(0, 0), SOURCE + 40);
     assert_eq!(alone.attribute(2, 1, 0), 0x21);
     assert_eq!(alone.attribute_param(2, 1, Param::P10, 0), 0x10);

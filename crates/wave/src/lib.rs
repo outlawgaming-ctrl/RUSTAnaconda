@@ -194,6 +194,10 @@ pub struct Wave64 {
     /// bound and read 0 ([`memory`]): the zero is the RDNA3 and RDNA4
     /// guides' rule, so an approximation, counted.
     pub past_bound_zeroed: u64,
+    /// How many VGPRs the program is given, from v0: an index in M0 may
+    /// reach these ([`vector::PAST_THE_VGPRS`]). All of them unless its
+    /// launch says.
+    pub vgpr_count: usize,
     /// How many lanes the wave was launched with, from lane 0: all of its
     /// size's, or fewer for the wave of a draw's one vertex or pixel, or of a
     /// pixel's quad (see [`launch`]).
@@ -351,6 +355,7 @@ impl Wave64 {
             scc: false,
             half_toward_zero: false,
             prim_mask: 0,
+            vgpr_count: VGPRS,
             halves: [half.clone(), half],
             attributes: BTreeMap::new(),
             exports: BTreeMap::new(),
@@ -529,7 +534,7 @@ impl Wave64 {
     /// modifier, or what an operand names. `None` when the interpreter runs
     /// it, which leaves only the refusals that depend on the wave's values
     /// ([`lanes::DPP8_INACTIVE_SOURCE`], [`lanes::permute_refusal`]'s,
-    /// [`vector::MASK_BIT_OF_DISABLED_LANE`],
+    /// [`vector::MASK_BIT_OF_DISABLED_LANE`], [`vector::PAST_THE_VGPRS`],
     /// those of float arithmetic ([`float::REFUSALS`]),
     /// [`input::NOT_THE_PRIM_MASK`], [`export::REPEATED`],
     /// [`mesh::SECOND_ALLOC`],
@@ -545,7 +550,7 @@ impl Wave64 {
     /// other. A call's [`jump::LINK_DESTINATION`] and
     /// [`jump::CALL_LITERAL`] are among those it gives.
     ///
-    /// The first four, float arithmetic's and the prim mask's need an
+    /// The first five, float arithmetic's and the prim mask's need an
     /// active lane, [`export::REPEATED`] an earlier export,
     /// [`mesh::SECOND_ALLOC`] an earlier request and
     /// [`scalar::FIELD_WIDTH`] a width no register of a new wave holds (a

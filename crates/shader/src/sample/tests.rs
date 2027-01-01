@@ -290,7 +290,7 @@ fn each_link_of_the_interpolation_chain_is_needed_for_its_footprint() {
     // attr0.x, v2: u's two links in half floats.
     const HALF_P1: [u32; 2] = [0xd742_0002, 0x0002_0000];
     const HALF_P2: [u32; 2] = [0xd75a_0002, 0x040a_0200];
-    let broken: [(&str, Vec<u32>); 17] = [
+    let broken: [(&str, Vec<u32>); 18] = [
         // v_mov_b32 v1, v4 between u's p1 and p2: J is not as given.
         ("J rewritten before p2", between_u(0x7e02_0304)),
         // s_mov_b64 exec, s[12:13] between u's p1 and p2.
@@ -308,6 +308,8 @@ fn each_link_of_the_interpolation_chain_is_needed_for_its_footprint() {
         }),
         // v_mov_b32 v2, v4: the last write to u is not the p2.
         ("u rewritten", title_shaped(&[0x7e04_0304])),
+        // v_movreld_b32 v9, v4: M0 may name any register.
+        ("any rewritten", title_shaped(&[0x7e12_8504])),
         ("I rewritten before p1", {
             let mut p = title_shaped(&[]);
             let at = p.iter().position(|&w| w == U[0]).unwrap();

@@ -3651,7 +3651,12 @@ pub(crate) mod tests {
         let again = Described.compute(program).err().unwrap();
         assert!(again.ends_with("or taken before"), "{again}");
         let made = (lowering.lower)().unwrap();
-        assert_eq!((made.program, made.group), (LOADS.to_vec(), 64.into()));
+        // Its stage record gives it 3 VGPRs.
+        let group = anaconda_shader::GroupForm {
+            vgprs: 3,
+            ..64.into()
+        };
+        assert_eq!((made.program, made.group), (LOADS.to_vec(), group));
         let [slot] = made.not_given_stops[..] else {
             panic!("its one load: {:?}", made.stop_names);
         };

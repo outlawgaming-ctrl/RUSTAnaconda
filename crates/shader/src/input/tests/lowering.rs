@@ -7,8 +7,8 @@ use super::*;
 use crate::container::{vertex_lowering, InputLayout, VertexInputs, VERTEX_INDEX};
 use crate::emit::NO_CALLEE;
 use crate::{
-    lower_lane, lower_lane_fetching, DrawError, Launch, Lowered, Slot, Stop, COMPUTE_REGIONS,
-    READ_MEMORY_REGISTERS,
+    lower_lane, lower_lane_fetching, DrawError, LaneLaunch, Launch, Lowered, Slot, Stop,
+    COMPUTE_REGIONS, READ_MEMORY_REGISTERS,
 };
 use anaconda_wave::fetch::{Format, FETCH_RANGE};
 use anaconda_wave::jump::{link, LINK_DESTINATION};
@@ -336,8 +336,13 @@ fn an_image_access_behind_the_fetch_is_in_the_vertex_entry() {
             0xbe93_0380,
         ];
         let program = [&[CALL][..], &LOAD_T, &sampler, &access, &[ENDPGM]].concat();
-        let (lowered, fetch) =
-            vertex_lowering(&program, &three_inputs(), Some(&layout), STEP_LIMIT, false);
+        let (lowered, fetch) = vertex_lowering(
+            &program,
+            &three_inputs(),
+            Some(&layout),
+            STEP_LIMIT,
+            LaneLaunch::default(),
+        );
         assert_eq!(fetch, Some(plan_of(&three_layout())), "{name}");
         assert_eq!(lowered.images().len(), 1, "{name}");
         let launch = Launch {
@@ -356,7 +361,7 @@ fn a_draw_entry_is_lowered_with_its_plan_once_the_scan_passes() {
         &three_inputs(),
         Some(&layout),
         STEP_LIMIT,
-        false,
+        LaneLaunch::default(),
     );
     assert_eq!(fetch, Some(plan_of(&three_layout())));
     assert_eq!(refusals(&lowered), FETCHED_STOPS);
@@ -366,7 +371,7 @@ fn a_draw_entry_is_lowered_with_its_plan_once_the_scan_passes() {
         &three_inputs(),
         Some(&layout),
         STEP_LIMIT,
-        false,
+        LaneLaunch::default(),
     );
     let link_read = InputRefusal::LinkRead {
         at: 1,
@@ -375,12 +380,23 @@ fn a_draw_entry_is_lowered_with_its_plan_once_the_scan_passes() {
     assert_eq!(fetch, Some(Err(link_read)));
     assert_eq!(refusals(&lowered), [(0, NO_CALLEE)]);
     let reads_v7 = [CALL, copy_to_v20(7), ENDPGM];
-    let (_, fetch) = vertex_lowering(&reads_v7, &three_inputs(), Some(&layout), STEP_LIMIT, false);
+    let (_, fetch) = vertex_lowering(
+        &reads_v7,
+        &three_inputs(),
+        Some(&layout),
+        STEP_LIMIT,
+        LaneLaunch::default(),
+    );
     let registers = vec!["v7".to_string()];
     assert_eq!(fetch, Some(Err(InputRefusal::FetchReads { registers })));
     // A record with no call at dword 0.
-    let (lowered, fetch) =
-        vertex_lowering(&[ENDPGM], &three_inputs(), Some(&layout), STEP_LIMIT, false);
+    let (lowered, fetch) = vertex_lowering(
+        &[ENDPGM],
+        &three_inputs(),
+        Some(&layout),
+        STEP_LIMIT,
+        LaneLaunch::default(),
+    );
     assert_eq!(fetch, Some(Err(InputRefusal::NoCall)));
     assert!(lowered.stops().is_empty());
     // The plan refuses.
@@ -390,7 +406,7 @@ fn a_draw_entry_is_lowered_with_its_plan_once_the_scan_passes() {
         &three_inputs(),
         Some(&unread),
         STEP_LIMIT,
-        false,
+        LaneLaunch::default(),
     );
     assert_eq!(fetch, Some(Err(InputRefusal::Layout)));
     assert_eq!(refusals(&lowered), [(0, NO_CALLEE)]);
@@ -401,20 +417,30 @@ fn a_draw_entry_is_lowered_with_its_plan_once_the_scan_passes() {
         &refused_inputs,
         Some(&layout),
         STEP_LIMIT,
-        false,
+        LaneLaunch::default(),
     );
     assert_eq!(fetch, None);
     assert_eq!(refusals(&lowered), [(0, NO_CALLEE)]);
     // A call whose link the lowering refuses: the fetch is not lowered.
     let to_vcc = [CALL_TO_VCC, copy_to_v20(4), ENDPGM];
-    let (lowered, fetch) =
-        vertex_lowering(&to_vcc, &three_inputs(), Some(&layout), STEP_LIMIT, false);
+    let (lowered, fetch) = vertex_lowering(
+        &to_vcc,
+        &three_inputs(),
+        Some(&layout),
+        STEP_LIMIT,
+        LaneLaunch::default(),
+    );
     assert_eq!(fetch, Some(Err(InputRefusal::NoCall)));
     assert_eq!(refusals(&lowered), [(0, LINK_DESTINATION)]);
     // A way back to the call would fetch again from v0 as it is then.
     let again = [CALL_FROM_S8, ZERO_V0, BACK_TO_0];
-    let (lowered, fetch) =
-        vertex_lowering(&again, &three_inputs(), Some(&layout), STEP_LIMIT, false);
+    let (lowered, fetch) = vertex_lowering(
+        &again,
+        &three_inputs(),
+        Some(&layout),
+        STEP_LIMIT,
+        LaneLaunch::default(),
+    );
     let link_read = InputRefusal::LinkRead {
         at: 0,
         mnemonic: "s_swappc_b64",
@@ -437,7 +463,13 @@ fn a_wide_vertex_entry_declares_every_region_fetching_or_not() {
         ([CALL, READ_S4, ENDPGM], Some(&layout)),
         (CALL_THEN_READ_V4, None),
     ] {
-        let made = |wide| vertex_lowering(&program, &three_inputs(), layout, STEP_LIMIT, wide);
+        let made = |wide| {
+            let lane = LaneLaunch {
+                wide,
+                ..LaneLaunch::default()
+            };
+            vertex_lowering(&program, &three_inputs(), layout, STEP_LIMIT, lane)
+        };
         let ((narrow, tried), (wide, wide_tried)) = (made(false), made(true));
         assert_eq!(tried, wide_tried);
         assert_eq!(refusals(&narrow), refusals(&wide));
@@ -480,8 +512,13 @@ fn a_wave_launched_whole_has_no_launch_check_in_its_fetch() {
 
 #[test]
 fn with_no_layout_or_no_record_no_fetch_is_tried() {
-    let (lowered, fetch) =
-        vertex_lowering(&CALL_THEN_READ_V4, &three_inputs(), None, STEP_LIMIT, false);
+    let (lowered, fetch) = vertex_lowering(
+        &CALL_THEN_READ_V4,
+        &three_inputs(),
+        None,
+        STEP_LIMIT,
+        LaneLaunch::default(),
+    );
     assert_eq!(fetch, None);
     assert_eq!(refusals(&lowered), [(0, NO_CALLEE)]);
     let layout: InputLayout = Ok(three_layout());
@@ -490,7 +527,7 @@ fn with_no_layout_or_no_record_no_fetch_is_tried() {
         &Ok(None),
         Some(&layout),
         STEP_LIMIT,
-        false,
+        LaneLaunch::default(),
     );
     assert_eq!(fetch, None);
     assert_eq!(refusals(&lowered), [(0, NO_CALLEE)]);

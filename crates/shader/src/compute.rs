@@ -112,16 +112,20 @@ pub fn lower_compute_wide(program: &[u32], step_limit: u32) -> Lowered {
 }
 
 /// As [`lower_compute`], or as [`lower_compute_wide`] when `regions` is
-/// [`COMPUTE_REGIONS`], for a program compiled for waves of size `wave`,
-/// which its container names (`Evidence::marked_wave`,
-/// docs/shader-draw-form.md §12.4 step 88).
+/// [`COMPUTE_REGIONS`], for a program whose groups are of the form `group`:
+/// compiled for waves of its size, which its container names
+/// (`Evidence::marked_wave`, docs/shader-draw-form.md §12.4 step 88), and
+/// given its VGPRs.
 pub fn lower_compute_sized(
     program: &[u32],
-    wave: Wave,
+    group: impl Into<GroupForm>,
     regions: usize,
     step_limit: u32,
 ) -> Lowered {
-    lowered(compute_emitter(program, wave, false, regions), step_limit)
+    let group = group.into();
+    let mut emitter = compute_emitter(program, group.wave, false, regions);
+    emitter.vgprs = group.vgprs;
+    lowered(emitter, step_limit)
 }
 
 /// As [`lower_compute`], with cases alike in all but their literals

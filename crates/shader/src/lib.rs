@@ -120,7 +120,7 @@ use anaconda_wave::memory::{
     TYPED_FIELDS, TYPE_BITS,
 };
 use anaconda_wave::scalar::{FIELD_OFFSET, FIELD_WIDTH_BITS, FIELD_WIDTH_SHIFT, NOT_FOUND};
-use anaconda_wave::{Error, Refusal, HALF_LANES, LANES, QUAD_LANES};
+use anaconda_wave::{Error, Refusal, HALF_LANES, LANES, QUAD_LANES, VGPRS};
 use emit::{later_places, region_buffer, region_place, Emitter, INDEXED_REFUSALS, NO_LANE, PLACES};
 use input::{InputRecord, InputRefusal};
 use provenance::Leaf;
@@ -425,6 +425,8 @@ pub struct LaneLaunch {
     /// whose launch names the table of a root parameter other than 0 or the
     /// view heap (docs/shader-draw-form.md §12.4 steps 93 and 104).
     pub wide: bool,
+    /// The VGPRs the program is given (`Wave64::vgpr_count`).
+    pub vgprs: usize,
 }
 
 /// [`lower_lane`]'s launch: a vertex's, in a wave of 64 lanes.
@@ -436,6 +438,7 @@ impl Default for LaneLaunch {
             pixel_quads: false,
             barycentrics: None,
             wide: false,
+            vgprs: VGPRS,
         }
     }
 }
@@ -471,6 +474,7 @@ fn lower_launched(program: &[u32], lanes: usize, step_limit: u32, launch: LaneLa
     emitter.wave = launch.wave;
     emitter.pixel_quads = launch.pixel_quads;
     emitter.barycentrics = launch.barycentrics;
+    emitter.vgprs = launch.vgprs;
     lowered(emitter, step_limit)
 }
 
@@ -500,9 +504,11 @@ pub(crate) fn lower_lane_behind_call(
     step_limit: u32,
     fetch: &Fetch,
     record: &InputRecord,
-    wide: bool,
+    launch: LaneLaunch,
 ) -> Result<Lowered, InputRefusal> {
-    let (emitter, cases) = reached(Emitter::fetching(program, 1, fetch).wide(wide));
+    let mut emitter = Emitter::fetching(program, 1, fetch).wide(launch.wide);
+    emitter.vgprs = launch.vgprs;
+    let (emitter, cases) = reached(emitter);
     let scan = input::behind_call(&cases, record).ok_or(InputRefusal::NoCall)?;
     scan.result()?;
     // A call whose link the lowering refuses stops there for every wave.
@@ -523,19 +529,23 @@ fn lowered(emitter: Emitter, step_limit: u32) -> Lowered {
 ///
 /// A program with an image access is lowered twice: the first lowering's
 /// cases say where each access's T# and coordinates come from
-/// (`sample::facts`), which the second lowers it by. A program with none
-/// is lowered once, as it always was.
+/// (`sample::facts`), which the second lowers it by. So is one with a move
+/// through an index in M0, for the places of its VGPRs
+/// (`Emitter::again`). A program with neither is lowered once, as it always
+/// was.
 pub(crate) fn reached(mut emitter: Emitter) -> (Emitter, BTreeMap<usize, emit::Reached>) {
     let cases = emit::reach(&mut emitter);
-    if !emitter.samples {
+    if !emitter.samples && !emitter.indexes {
         return (emitter, cases);
     }
     let mut again = emitter.again();
-    again.images = Some(sample::facts(
-        &cases,
-        emitter.barycentrics,
-        emitter.writable,
-    ));
+    if emitter.samples {
+        again.images = Some(sample::facts(
+            &cases,
+            emitter.barycentrics,
+            emitter.writable,
+        ));
+    }
     let cases = emit::reach(&mut again);
     (again, cases)
 }
@@ -2154,6 +2164,54 @@ pub(crate) mod tests {
         // the output modifier's there (step 97); the
         // rest of the programs' own text is as it was.
         assert_eq!(digest(&all), 14_165_226_762_048_619_386, "{all}");
+    }
+
+    /// An index in M0 names a VGPR by its place in the state, so a program
+    /// with an indexed move has state for every VGPR it is given (§12.4
+    /// step 116), and any other only for those it names.
+    #[test]
+    fn an_indexed_move_places_every_vgpr_a_program_is_given_in_order() {
+        use state::M0;
+        let given = |vgprs| LaneLaunch {
+            vgprs,
+            ..LaneLaunch::default()
+        };
+        let places = |lowered: &Lowered| -> Vec<_> {
+            (0..=u8::MAX)
+                .filter_map(|reg| Some((reg, lowered.layout.first(Slot::Vgpr(reg))?)))
+                .collect()
+        };
+        // v_mov_b32_e32 v9, v5, which is past the 8 VGPRs given.
+        let past = 0x7e12_0305;
+        // v_movrels_b32_e32 v6, v2 and v_movreld_b32_e32 v2, v6.
+        for indexed in [0x7e0c_8702, 0x7e04_8506] {
+            let program = [past, indexed, ENDPGM];
+            let lowered = lower_lane_with(&program, STEP_LIMIT, given(8));
+            let placed = places(&lowered);
+            let first = placed[0].1;
+            let mut want: Vec<_> = (0..8).map(|reg| (reg, first + usize::from(reg))).collect();
+            want.push((9, first + 8));
+            assert_eq!(placed, want, "{indexed:#x}");
+            // v2 is the register the index counts from, so v7 is 5 on.
+            let hlsl = lowered.hlsl();
+            assert!(hlsl.contains(&format!("ld({M0}u) > 5u")), "{hlsl}");
+            assert!(hlsl.contains(&format!("min(ld({M0}u), 5u) * HELD")));
+
+            // Given two VGPRs, no index is one of them.
+            let none = lower_lane_with(&program, STEP_LIMIT, given(2));
+            assert!(!none.hlsl().contains(&format!("min(ld({M0}u)")));
+            let refused = none.stops().iter().any(|stop| {
+                matches!(stop, Stop::Program(Error::Refused { offset: 1, refusal, .. })
+                    if *refusal == anaconda_wave::vector::PAST_THE_VGPRS)
+            });
+            assert!(refused);
+        }
+        let plain = lower_lane_with(&[past, ENDPGM], STEP_LIMIT, given(8));
+        assert_eq!(places(&plain).len(), 2);
+        // Lowered twice too, for its image: image_load v4, v[0:1].
+        let loads = [past, 0xf000_1108, 0x0002_0400, ENDPGM];
+        let loads = lower_lane_with(&loads, STEP_LIMIT, given(8));
+        assert_eq!(places(&loads).len(), 2);
     }
 
     #[test]

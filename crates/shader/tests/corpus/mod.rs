@@ -105,6 +105,18 @@ const fn toward_zero<const N: usize, const WITH_MODE: usize>(
     words
 }
 
+/// Moves through an index each world makes for itself: from the register
+/// one names, into the one it names, of a scalar, and into its own source.
+const INDEXED: &[u32] = &[
+    0x7e0a_0500, // v_readfirstlane_b32 s5, v0
+    0x877c_8305, // s_and_b32 m0, s5, 3
+    0x7e0a_8701, // v_movrels_b32 v5, v1
+    0x7e0a_8501, // v_movreld_b32 v5, v1
+    0x7e0c_8405, // v_movreld_b32 v6, s5
+    0x7e04_8702, // v_movrels_b32 v2, v2
+    ENDPGM,
+];
+
 /// `s_getpc_b64 s[0:1]`: the address of the dword after it.
 const READ_OWN: u32 = 0xbe80_1f00;
 /// The first dword of `s_load_dword s6, s[0:1]`, its offset in the second.
@@ -1514,6 +1526,20 @@ pub const FLOWS: &[&[u32]] = &[
     &toward_zero::<23, 25>(&HALF_SUMS),
     &HALF_ROUNDS,
     &toward_zero::<21, 23>(&HALF_ROUNDS),
+    INDEXED,
+    &[
+        0xbefc_03ff, // s_mov_b32 m0, 0xfd
+        0x0000_00fd,
+        0x7e06_8701, // v_movrels_b32 v3, v1
+        0x7e06_8702, // v_movrels_b32 v3, v2
+        0xbefe_0480, // s_mov_b64 exec, 0
+        0x7e06_8703, // v_movrels_b32 v3, v3, of no lane
+        0x7e06_8503, // v_movreld_b32 v3, v3
+        ENDPGM,
+    ],
+    // The first past v255, each way.
+    &[0xbefc_03ff, 0x0000_00fd, 0x7e06_8703, ENDPGM],
+    &[0xbefc_03ff, 0x0000_00fd, 0x7e06_8503, ENDPGM],
     OWN_DATA,
     OWN_DATA_STORED,
     // One dword of it at each of its edges: the last, past it, the program's
@@ -2378,6 +2404,7 @@ pub const QUADS_LAUNCH: LaneLaunch = LaneLaunch {
     pixel_quads: true,
     barycentrics: None,
     wide: false,
+    vgprs: VGPRS,
 };
 
 /// How each of `programs` ends on each of `worlds` on the interpreter: run

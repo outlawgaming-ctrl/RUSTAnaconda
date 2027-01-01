@@ -384,6 +384,7 @@ impl Wave64 {
         wave.sgprs = self.sgprs;
         (wave.m0, wave.scc) = (self.m0, self.scc);
         wave.half_toward_zero = self.half_toward_zero;
+        wave.vgpr_count = self.vgpr_count;
         wave.launched = count;
         wave.vcc = self.vcc >> first & wave.launched_mask();
         wave.prim_mask = self.prim_mask;

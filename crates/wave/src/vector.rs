@@ -21,6 +21,19 @@ use anaconda_rdna::{Dpp16, DppCtrl, InputMods, Instruction, Modifiers, Operand, 
 pub const MASK_BIT_OF_DISABLED_LANE: Refusal =
     Refusal::Unestablished("the lane-mask bit of an active lane whose write DPP disables");
 
+/// What it gives a move through an index while a lane is active and M0
+/// reaches a VGPR past those the program is given
+/// ([`Wave64::vgpr_count`]): the hardware then reads v0 or writes nothing,
+/// and no program is compiled to rest on that.
+pub const PAST_THE_VGPRS: Refusal =
+    Refusal::Unestablished("an index in M0 past the program's VGPRs");
+
+/// The move from the VGPR its source and M0 name, and the one to the VGPR
+/// its destination and M0 name.
+pub const INDEXED_SOURCE: &str = "v_movrels_b32";
+/// See [`INDEXED_SOURCE`].
+pub const INDEXED_DESTINATION: &str = "v_movreld_b32";
+
 /// What it gives DPP on an opcode that refuses a lane by its values.
 pub(crate) const DPP_REFUSES: Refusal = Refusal::Modifier("DPP on an opcode that refuses a value");
 
@@ -683,6 +696,8 @@ impl Wave64 {
             "v_readlane_b32" => self.read_lane(inst),
             "v_readfirstlane_b32" => self.read_first_lane(inst),
             "v_writelane_b32" => self.write_lane(inst),
+            INDEXED_SOURCE => self.move_indexed(inst, true),
+            INDEXED_DESTINATION => self.move_indexed(inst, false),
             "v_permlane16_b32" => self.permute_rows(inst, false),
             "v_permlanex16_b32" => self.permute_rows(inst, true),
             _ => match WIDE_SHIFTS.iter().find(|(n, _)| *n == name) {
@@ -717,6 +732,37 @@ impl Wave64 {
                 let result = shift(self.pair_value(value, half, lane), count);
                 self.set_vgpr_in(half, dst[0], lane, result as u32);
                 self.set_vgpr_in(half, dst[1], lane, (result >> DWORD_BITS) as u32);
+            }
+        }
+        Ok(())
+    }
+
+    /// A move in each active lane, M0 added to the VGPR number of its
+    /// source, or else of its destination.
+    fn move_indexed(&mut self, inst: &Instruction, source: bool) -> Result<(), Refusal> {
+        plain(inst, 0)?;
+        if matches!(inst.modifiers, Modifiers::Dpp16(_) | Modifiers::Dpp8(_)) {
+            return Err(DPP_REFUSES);
+        }
+        let (dst, [src]) = one_destination(inst)?;
+        let dst = vgpr(dst)?;
+        let first = if source { vgpr(src)? } else { dst };
+        // Refuses a source it does not read before any lane is written.
+        self.lane_value(inst, src, Half::Low, 0)?;
+        if self.exec == 0 {
+            return Ok(());
+        }
+        let named = usize::from(first).checked_add(self.m0 as usize);
+        let named = named.filter(|reg| *reg < self.vgpr_count);
+        let named = u8::try_from(named.ok_or(PAST_THE_VGPRS)?).map_err(|_| PAST_THE_VGPRS)?;
+        for half in Half::BOTH {
+            let exec = half.bits(self.exec);
+            for lane in (0..HALF_LANES).filter(|l| lane_set(exec, *l)) {
+                let (to, value) = match source {
+                    true => (dst, self.vgpr_in(half, named, lane)),
+                    false => (named, self.lane_value(inst, src, half, lane)?),
+                };
+                self.set_vgpr_in(half, to, lane, value);
             }
         }
         Ok(())

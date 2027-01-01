@@ -52,7 +52,7 @@ use anaconda_rdna::Wave;
 use anaconda_wave::compute::GroupForm;
 use anaconda_wave::export::ColourFormat;
 use anaconda_wave::launch::QUAD_NOT_READ;
-use anaconda_wave::Error;
+use anaconda_wave::{Error, VGPRS};
 use std::fmt::{self, Write};
 use std::ops::Range;
 
@@ -481,6 +481,7 @@ impl Evidence {
             thread_numbers: 1 + more_numbers as usize,
             group_numbers: [0, 1, 2]
                 .map(|axis| word >> (LAUNCH_GROUP_NUMBERS_SHIFT + axis) & 1 != 0),
+            vgprs: self.vgprs_given(),
         })
     }
 
@@ -498,6 +499,13 @@ impl Evidence {
     pub fn vgprs(&self) -> Result<u16, ContainerError> {
         let dword = u32_at(&self.record, VGPRS_AT, "VGPR count")?;
         Ok((dword & LOW_HALF) as u16)
+    }
+
+    /// How far an index in M0 may reach (docs/shader-draw-form.md §12.4 step
+    /// 116): [`Evidence::vgprs`], of those a wave has, and none where that is
+    /// not read.
+    fn vgprs_given(&self) -> usize {
+        self.vgprs().map_or(0, |n| usize::from(n).min(VGPRS))
     }
 
     /// A vertex shader's input record ([`input::input_record`]): none for a
@@ -1136,9 +1144,13 @@ pub fn vertex_entry(
             marked.map_err(|error| format!("not made: {error}"))?;
             let inputs = evidence.vertex_inputs();
             let lane = evidence.lane_launch();
-            let wide = !lane.1.is_empty();
+            let launch = LaneLaunch {
+                wide: !lane.1.is_empty(),
+                vgprs: evidence.vgprs_given(),
+                ..LaneLaunch::default()
+            };
             let (lowered, fetch) =
-                vertex_lowering(&shader.program, &inputs, layout, limits.vertex, wide);
+                vertex_lowering(&shader.program, &inputs, layout, limits.vertex, launch);
             Ok(((lane, fetch), lowered))
         });
     // The pixel takes in what the vertex hands on (`Linkage::handed_on`).
@@ -1172,6 +1184,7 @@ pub const PIXEL_LAUNCH: LaneLaunch = LaneLaunch {
     pixel_quads: true,
     barycentrics: Some(0),
     wide: false,
+    vgprs: VGPRS,
 };
 
 /// The pixel half of [`draw_entries`]: the entry of the pixel `container`
@@ -1204,6 +1217,7 @@ pub fn pixel_entry(
             let launch = LaneLaunch {
                 wave: wave.map_err(|error| format!("not made: {error}"))?,
                 wide: !launched.1.is_empty(),
+                vgprs: shader.evidence.vgprs_given(),
                 ..PIXEL_LAUNCH
             };
             let lane = crate::lower_lane_with(&program, limits.pixel, launch);
@@ -1271,12 +1285,13 @@ pub fn mesh_entry(
             PRIMITIVE_STAGE => {
                 let marked = shader.evidence.marked_otherwise();
                 marked.map_err(|error| format!("not made: {error}"))?;
+                let vgprs = shader.evidence.vgprs_given();
                 Ok((
                     (
                         shader.evidence.launch_sgprs(),
                         shader.evidence.table_slots(),
                     ),
-                    crate::lower_mesh(&shader.program, limits.mesh),
+                    crate::mesh::lower_mesh_given(&shader.program, vgprs, limits.mesh),
                 ))
             }
             stage => Err(format!(
@@ -1456,7 +1471,7 @@ pub fn compute_entry(container: &[u8], limits: StepLimits) -> Result<ComputeEntr
         table_slots,
     } = ComputeRead::of(container)?;
     let regions = crate::COMPUTE_REGIONS_FIRST;
-    let lowered = crate::lower_compute_sized(&program, group.wave, regions, limits.compute);
+    let lowered = crate::lower_compute_sized(&program, group, regions, limits.compute);
     let hlsl = lowered
         // No more threads than COMPUTE_GROUP_WAVES waves', as read, so it
         // fits.
@@ -1550,7 +1565,7 @@ pub fn compute_entry_wide(
     group: GroupForm,
     step_limit: u32,
 ) -> Result<String, String> {
-    crate::lower_compute_sized(program, group.wave, crate::COMPUTE_REGIONS, step_limit)
+    crate::lower_compute_sized(program, group, crate::COMPUTE_REGIONS, step_limit)
         .compute_waves(group)
         .map_err(|e| format!("not made: {e}"))
 }
@@ -1933,19 +1948,15 @@ pub fn compute_line(entry: &Result<ComputeEntry, ComputeNotMade>) -> String {
 /// scan is lowered as with no layout, stopping at dword 0 with
 /// `NO_CALLEE`, beside the refusal. No layout, no record or `inputs`
 /// refused (the api's draw line says why): no fetch is tried.
-/// Either way a lane stops at `step_limit` steps and is given the regions
-/// [`LaneLaunch::wide`](crate::LaneLaunch::wide) says by `wide`.
+/// Either way a lane stops at `step_limit` steps and is launched as `lane`
+/// says.
 pub(crate) fn vertex_lowering(
     program: &[u32],
     inputs: &Result<Option<VertexInputs>, InputRefusal>,
     layout: Option<&InputLayout>,
     step_limit: u32,
-    wide: bool,
+    lane: LaneLaunch,
 ) -> (Lowered, Option<Result<Fetch, InputRefusal>>) {
-    let lane = crate::LaneLaunch {
-        wide,
-        ..Default::default()
-    };
     let unfetched = || crate::lower_lane_with(program, step_limit, lane);
     let Some(layout) = layout else {
         return (unfetched(), None);
@@ -1957,7 +1968,7 @@ pub(crate) fn vertex_lowering(
     let fetched = input::plan(record, signature, elements).and_then(|plan| {
         let executable = plan.executable(record);
         let lowered =
-            crate::lower_lane_behind_call(program, step_limit, &executable, record, wide)?;
+            crate::lower_lane_behind_call(program, step_limit, &executable, record, lane)?;
         Ok((lowered, plan))
     });
     match fetched {

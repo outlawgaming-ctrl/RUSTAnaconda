@@ -1605,7 +1605,12 @@ fn a_group_shared_program_of_one_or_more_waves_gets_its_group_entry() {
         assert!(made.lds_assumed);
         assert!(made.hlsl.contains("groupshared uint lds[LDS_DWORDS];"));
         // Its wide entry, made from what the entry keeps (§12.4 step 46).
-        assert_eq!(made.group, (threads as usize).into());
+        // The record gives each lane 3 VGPRs (step 116).
+        let form = GroupForm {
+            vgprs: 3,
+            ..(threads as usize).into()
+        };
+        assert_eq!(made.group, form);
         let wide = crate::lower_compute_wide(&program, COMPUTE_STEP_LIMIT);
         assert_eq!(
             compute_entry_wide(&made.program, made.group, made.step_limit),
@@ -2160,6 +2165,30 @@ fn each_entry_hands_on_the_images_it_reads() {
     assert_eq!(compute.unwrap().images, [slot_2_read()]);
 }
 
+/// What this proves (§12.4 step 116): each entry of one shader holds an index
+/// in M0 to the VGPRs its stage record gives.
+#[test]
+fn each_entry_ends_an_index_at_the_vgprs_its_record_gives() {
+    // v_movrels_b32_e32 v1, v0.
+    let code = code(&[0x7e02_8700, ENDPGM]);
+    let limits = StepLimits::BUILT_IN;
+    for stage in [VERTEX_SLOT, PIXEL_STAGE, PRIMITIVE_STAGE] {
+        let (mut record, tail) = filled_record(PIXEL_RECORD_BYTES, &code);
+        put(&mut record, VGPRS_AT, 7);
+        put(&mut record, EXPORT_PATCH_DWORDS_AT, PATCH_DWORDS as u32);
+        let container = container_of(&fssm_with(&[stage], &record, &code, &tail));
+        let entry = match stage {
+            PIXEL_STAGE => pixel_entry(&container, &[], 0, None, limits),
+            VERTEX_SLOT => vertex_entry(&container, None, limits).0,
+            _ => mesh_entry(&container, limits).0,
+        };
+        let entry = entry.unwrap();
+        let waves = entry.mesh.map_or(entry.hlsl, |mesh| mesh.waves_hlsl);
+        let past = format!("ld({}u) > 6u", crate::state::M0);
+        assert!(waves.contains(&past), "{stage}");
+    }
+}
+
 #[test]
 fn a_named_slot_the_program_reads_no_buffer_from_is_a_non_buffer_slot() {
     let slots = |program: &[u32]| {
@@ -2365,6 +2394,7 @@ fn a_group_of_any_dimensions_gets_the_launch_its_record_asks_for() {
             threads: threads.map(|n| n as usize),
             thread_numbers: numbers as usize,
             group_numbers: [0, 1, 2].map(|axis| groups >> axis & 1 != 0),
+            vgprs: made.group.vgprs,
         };
         assert_eq!(made.group, group);
         assert_eq!(made.waves_a_group, waves, "{threads:?}");
@@ -2400,6 +2430,7 @@ fn a_marked_compute_program_is_read_and_made_as_waves_of_32_lanes() {
         let group = GroupForm {
             wave: Wave::Wave32,
             threads: threads.map(|n| n as usize),
+            vgprs: 3,
             ..1.into()
         };
         assert_eq!(made.group, group);

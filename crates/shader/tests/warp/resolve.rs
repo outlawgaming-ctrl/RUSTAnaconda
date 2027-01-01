@@ -89,6 +89,7 @@ use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::export::ColourFormat;
 use anaconda_wave::fetch::{Fetch, Format, Input, FLOAT_BYTES};
 use anaconda_wave::memory::{Memory, RAW_BOUNDED};
+use anaconda_wave::VGPRS;
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4623,6 +4624,7 @@ const WIDE_LANE: LaneLaunch = LaneLaunch {
     pixel_quads: false,
     barycentrics: None,
     wide: true,
+    vgprs: VGPRS,
 };
 /// The table [`COLOUR_PIXEL`] reads, past the tables of any first stage,
 /// and the SGPR its low half is in, the next launched with 0.

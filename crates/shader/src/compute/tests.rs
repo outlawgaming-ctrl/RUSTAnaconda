@@ -4,7 +4,7 @@ use anaconda_rdna::{decode_wave, Wave};
 use anaconda_wave::memory::ADD_TID;
 use anaconda_wave::memory::{DESCRIPTOR, NOT_GIVEN, OOB_MODE, STRADDLES, SWIZZLED};
 use anaconda_wave::store::{ATOMIC_RETURN, READ_ONLY, SHARED_BARRIER};
-use anaconda_wave::{Error, Refusal, Wave64};
+use anaconda_wave::{Error, Refusal, Wave64, VGPRS};
 
 /// `s_endpgm`.
 const ENDPGM: u32 = 0xbf81_0000;
@@ -491,6 +491,7 @@ fn the_compute_entry_gives_the_numbers_the_form_asks_for() {
         threads,
         thread_numbers,
         group_numbers,
+        vgprs: VGPRS,
     };
     let lowered = lower_compute(&program, STEP_LIMIT);
     let vgpr = |n| lowered.layout.first(Slot::Vgpr(n)).unwrap();

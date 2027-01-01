@@ -23,7 +23,7 @@ use anaconda_wave::mesh::{
     NULL_PRIMITIVE, PRIM_FIELDS, PRIM_NOT_EXPORTED, THREAD_VGPR, UNSEEN_PRIMITIVE_BITS,
     VERTEX_NOT_EXPORTED, WAVE_BITS, WAVE_SGPR, WAVE_SHIFT,
 };
-use anaconda_wave::{Refusal, LANES};
+use anaconda_wave::{Refusal, LANES, VGPRS};
 use std::fmt::Write;
 
 /// The SRV register of the assembly entry's `waves`: the compute entry's
@@ -139,7 +139,15 @@ pub fn mesh_stop_names(stops: &[Stop]) -> Vec<String> {
 /// [`COMPUTE_SHARE_LEAST_BYTES`](crate::COMPUTE_SHARE_LEAST_BYTES) passes
 /// the size a driver slows from.
 pub fn lower_mesh(program: &[u32], step_limit: u32) -> Lowered {
-    lowered(Emitter::new(program, LANES).wide(true), step_limit)
+    lower_mesh_given(program, VGPRS, step_limit)
+}
+
+/// As [`lower_mesh`], for a program given `vgprs` VGPRs
+/// (`Wave64::vgpr_count`).
+pub(crate) fn lower_mesh_given(program: &[u32], vgprs: usize, step_limit: u32) -> Lowered {
+    let mut emitter = Emitter::new(program, LANES).wide(true);
+    emitter.vgprs = vgprs;
+    lowered(emitter, step_limit)
 }
 
 /// The declarations of the `regions` memory regions a wide read-only entry

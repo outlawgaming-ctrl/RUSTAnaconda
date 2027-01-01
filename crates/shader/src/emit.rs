@@ -88,10 +88,12 @@ use anaconda_wave::store::{
     Atomic, LaneWrite, WriteOp, ATOMIC_RETURN, SHARED_BARRIER, STORE_CHANNELS, STORE_SELECT,
 };
 use anaconda_wave::vector::{
-    dpp16_ctrl, lanewise, rests_on_half_mode, split, Lanewise, MASK_BIT_OF_DISABLED_LANE,
-    MASK_SOURCE, WIDE_SHIFTS,
+    dpp16_ctrl, lanewise, rests_on_half_mode, split, Lanewise, INDEXED_DESTINATION, INDEXED_SOURCE,
+    MASK_BIT_OF_DISABLED_LANE, MASK_SOURCE, PAST_THE_VGPRS, WIDE_SHIFTS,
 };
-use anaconda_wave::{base_name, branch_target, Error, Refusal, Wave64, HALF_LANES, QUAD_LANES};
+use anaconda_wave::{
+    base_name, branch_target, Error, Refusal, Wave64, HALF_LANES, QUAD_LANES, VGPRS,
+};
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -488,6 +490,11 @@ pub(crate) struct Emitter<'a> {
     pub(crate) images: Option<ImageFacts>,
     /// Whether an image access was met with no facts to lower it by.
     pub(crate) samples: bool,
+    /// The VGPRs the program is given (`Wave64::vgpr_count`).
+    pub(crate) vgprs: usize,
+    /// Whether a move through an index in M0 was met
+    /// ([`Emitter::move_indexed`]).
+    pub(crate) indexes: bool,
     /// Whether the program reads its own address, and so may read its own
     /// data ([`Emitter::read_place`]).
     pub(crate) reads_place: bool,
@@ -554,6 +561,8 @@ impl<'a> Emitter<'a> {
             pixel_quads: false,
             images: None,
             samples: false,
+            vgprs: VGPRS,
+            indexes: false,
             reads_place: false,
             barycentrics: None,
             writable: false,
@@ -579,9 +588,17 @@ impl<'a> Emitter<'a> {
     }
 
     /// A new emitter for the same program and launch, to lower it again
-    /// knowing what this one found.
+    /// knowing what this one found: an index in M0 names a VGPR by its
+    /// place, so a program with one has state for each it is given, in
+    /// order.
     pub(crate) fn again(&self) -> Self {
+        let mut layout = Layout::holding(self.layout.lanes());
+        for reg in (0..self.vgprs).filter(|_| self.indexes) {
+            layout.vgpr(reg as u8);
+        }
         Emitter {
+            layout,
+            vgprs: self.vgprs,
             wave: self.wave,
             survey: self.survey,
             fetching: self.fetching,
@@ -2018,6 +2035,8 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
             "v_readlane_b32" => self.read_lane(inst),
             "v_readfirstlane_b32" => self.read_first_lane(inst),
             "v_writelane_b32" => self.write_lane(inst),
+            INDEXED_SOURCE => self.move_indexed(inst, true),
+            INDEXED_DESTINATION => self.move_indexed(inst, false),
             "v_permlane16_b32" => self.permute_rows(inst, false),
             "v_permlanex16_b32" => self.permute_rows(inst, true),
             _ if WIDE_SHIFTS.iter().any(|(n, _)| *n == name) => self.shift_wide(inst, name),
@@ -2032,6 +2051,41 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
                 }
             }
         }
+    }
+
+    /// A move in each active lane, M0 added to the VGPR number of its
+    /// source, or else of its destination. The first lowering's places are
+    /// not in order yet; its text is not kept ([`crate::reached`]).
+    fn move_indexed(&mut self, inst: &Instruction, source: bool) -> Option<Body> {
+        self.cost.lane_loops += 1;
+        self.indexes = true;
+        let (dst, [src]) = one_destination(inst).ok()?;
+        let named = vgpr(if source { src } else { dst }).ok()?;
+        let mut compute = format!("uint2 exec = {};\n", self.exec());
+        let value = self.lane_source(inst, src, "every_value", &mut compute)?;
+        let dst = self.vgpr(dst)?;
+        // An index past every VGPR reaches none.
+        let Some(most) = self.vgprs.checked_sub(1 + usize::from(named)) else {
+            return Some(Body {
+                compute: compute + "refused = nonzero(exec) ? 1u : 0u;\n",
+                commit: String::new(),
+                refusals: vec![PAST_THE_VGPRS],
+            });
+        };
+        compute += &format!("if (nonzero(exec) && ld({M0}u) > {most}u)\n{{\nrefused = 1u;\n}}\n");
+        let index = format!("min(ld({M0}u), {most}u) * HELD");
+        let commit = each_active_lane(&match source {
+            true => format!(
+                "st({dst}u + lane, ld({index} + {}u + lane));\n",
+                self.layout.vgpr(named)
+            ),
+            false => format!("st({dst}u + {index} + lane, {value});\n"),
+        });
+        Some(Body {
+            compute,
+            commit,
+            refusals: vec![PAST_THE_VGPRS],
+        })
     }
 
     /// What a lane reads of a source of two dwords: the lane's own two, or

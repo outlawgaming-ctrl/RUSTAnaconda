@@ -28,7 +28,7 @@
 //!
 //! [`store`]: crate::store
 
-use crate::{Wave64, LANES, SGPRS};
+use crate::{Wave64, LANES, SGPRS, VGPRS};
 use anaconda_rdna::Wave;
 
 /// The most threads a wave of a group holds: the lanes of a wave of 64.
@@ -48,6 +48,8 @@ pub struct GroupForm {
     pub thread_numbers: usize,
     /// Which of its group's numbers, in x, y and z, a wave is given.
     pub group_numbers: [bool; 3],
+    /// The VGPRs its program is given ([`Wave64::vgpr_count`]).
+    pub vgprs: usize,
 }
 
 impl From<usize> for GroupForm {
@@ -59,6 +61,18 @@ impl From<usize> for GroupForm {
             threads: [threads, 1, 1],
             thread_numbers: 1,
             group_numbers: [true, false, false],
+            vgprs: VGPRS,
+        }
+    }
+}
+
+impl From<Wave> for GroupForm {
+    /// Groups of one whole wave of size `wave`, as [`GroupForm::from`] a
+    /// number of threads.
+    fn from(wave: Wave) -> GroupForm {
+        GroupForm {
+            wave,
+            ..wave.lanes().into()
         }
     }
 }
@@ -153,6 +167,7 @@ pub fn launch_wave(
         .min(lanes);
     let mut launched = head.clone();
     (launched.wave, launched.launched) = (form.wave, lanes);
+    launched.vgpr_count = form.vgprs;
     launched.writable = true;
     launched.gather_assumed = Some(crate::image::FAR_DEPTH);
     launched.exec = launch_exec(left);
@@ -235,6 +250,7 @@ mod tests {
             threads: THREADS,
             thread_numbers: 3,
             group_numbers: [true; 3],
+            vgprs: 12,
         };
         assert_eq!(form.threads_in_all(), 160);
         let mut head = Wave64::new();
@@ -244,6 +260,7 @@ mod tests {
         assert_eq!(execs, [u64::MAX, u64::MAX, u64::MAX >> 32]);
         for wave in &waves {
             assert_eq!(wave.sgprs[3..8], [9, 7, 8, 0, 9], "x, y and z from s4");
+            assert_eq!(wave.vgpr_count, 12);
         }
         let mut thread = 0;
         for z in 0..THREADS[2] {
@@ -297,6 +314,7 @@ mod tests {
                 threads: [8, 8, 1],
                 thread_numbers,
                 group_numbers,
+                vgprs: VGPRS,
             };
             let wave = launch_wave(&head, 4, [1, 2, 3], form, 0);
             let thread = [0, 1, 2].map(|v| wave.vgpr(v, 9));
