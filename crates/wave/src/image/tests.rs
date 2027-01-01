@@ -202,16 +202,25 @@ fn sampler_fields_decode_at_mesas_bit_positions() {
             force_degamma: true,
             filter_mode: 2,
             border_color_type: 2,
+            level_moved: false,
         }
     );
     // The bits between the fields read as none of them.
     let between = [
         !(0x3f | 7 << 9 | 7 << 12 | 1 << 15 | 7 << 16 | 3 << 19 | 0x3f << 21 | 1 << 27 | 3 << 29),
-        u32::MAX,
-        !(0xf << 20 | 3 << 26),
+        !0xfff,
+        !(0x3fff | 0x3f << 14 | 0xf << 20 | 3 << 26),
         !(3 << 30),
     ];
     assert_eq!(Sampler::of(between), Sampler::of([0; 4]));
+    // MIN_LOD, LOD_BIAS and LOD_BIAS_SEC, each bit of them.
+    for (word, bits) in [(1, 0..12), (2, 0..14), (2, 14..20)] {
+        for bit in bits {
+            let mut words = [0; 4];
+            words[word] = 1 << bit;
+            assert!(Sampler::of(words).level_moved, "word {word} bit {bit}");
+        }
+    }
 }
 
 #[test]
@@ -241,6 +250,11 @@ fn each_texture_refusal_is_at_its_edge() {
             "two levels",
             t_words(WIDTH, HEIGHT, [4, 5, 6, 7], (0, 1), 9),
             launch::LOD_FROM_QUAD,
+        ),
+        (
+            "levels 1 to 0",
+            t_words(WIDTH * 2, HEIGHT * 2, [4, 5, 6, 7], (1, 0), 9),
+            TEXTURE_FORM,
         ),
     ];
     for (case, t, want) in cases {

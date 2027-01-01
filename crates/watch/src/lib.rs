@@ -18,7 +18,7 @@ pub mod guard;
 #[cfg(windows)]
 mod os;
 #[cfg(windows)]
-pub use os::{overlapped_done, query_working_set, watched, WriteWatch};
+pub use os::{overlapped_done, query_working_set, read_memory, watched, WriteWatch};
 
 /// `MEM_WRITE_WATCH`: the allocation type flag that makes the OS keep which
 /// pages of a reserve are written. It goes on the reserve, and the OS

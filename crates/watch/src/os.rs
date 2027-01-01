@@ -115,30 +115,36 @@ impl WriteWatch {
 /// flight.
 const STATUS_PENDING: u64 = 0x103;
 
+/// Copies this process's memory at `at` into `bytes`, or gives `false` when
+/// not all of it is readable. Through `ReadProcessMemory`, so memory freed
+/// meanwhile cannot fault the host.
+pub fn read_memory(at: u64, bytes: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut read = 0usize;
+    // SAFETY: a copy into `bytes`, of its length; the OS checks that the
+    // source is readable and fails the call when it is not.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            at as usize as *const c_void,
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+            &mut read,
+        )
+    };
+    ok != 0 && read == bytes.len()
+}
+
 /// Whether the overlapped read whose `OVERLAPPED` is at `overlapped` in
 /// this process has ended: its `Internal` field no longer reads
 /// `STATUS_PENDING`, as the SDK's `HasOverlappedIoCompleted` tests. The OS
 /// sets the field after the bytes are in the buffer. `None` when the memory
 /// cannot be read, which the caller takes as ended and counts: the title
-/// lets go of an `OVERLAPPED` only once its read is over. Read with
-/// `ReadProcessMemory`, so memory freed meanwhile cannot fault the host.
+/// lets go of an `OVERLAPPED` only once its read is over, and may free it.
 pub fn overlapped_done(overlapped: u64) -> Option<bool> {
-    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let mut internal = 0u64;
-    let mut read = 0usize;
-    // SAFETY: reads 8 bytes of this process into `internal`; the OS checks
-    // that the source is readable and fails the call when it is not.
-    let ok = unsafe {
-        ReadProcessMemory(
-            GetCurrentProcess(),
-            overlapped as usize as *const c_void,
-            (&mut internal as *mut u64).cast(),
-            std::mem::size_of::<u64>(),
-            &mut read,
-        )
-    };
-    (ok != 0 && read == std::mem::size_of::<u64>()).then_some(internal != STATUS_PENDING)
+    let mut internal = [0; std::mem::size_of::<u64>()];
+    read_memory(overlapped, &mut internal).then(|| u64::from_ne_bytes(internal) != STATUS_PENDING)
 }
 
 /// Fills each of `pages` from the working set of this process, one call

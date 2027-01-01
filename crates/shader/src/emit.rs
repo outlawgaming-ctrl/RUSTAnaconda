@@ -46,9 +46,10 @@ use anaconda_wave::export::{Plan, REPEATED};
 use anaconda_wave::fetch::{self, unorm8_table, Format, FETCH_RANGE, UNORM8_VALUES};
 use anaconda_wave::float::{self, Basis};
 use anaconda_wave::image::{
-    ImageAccess, ImageGather, ImageOp, CHANNELS, DEPTH_COMPARE_FUNC, DEPTH_COMPARE_NEVER,
-    DERIVATIVES, FORMAT as IMAGE_FORMAT, GATHER_NOT_GIVEN, GATHER_TEXELS, MAX_ANISO_RATIO,
-    NOT_GIVEN as IMAGE_NOT_GIVEN, SAMPLER_FORM, XY_MAG_FILTER,
+    ImageAccess, ImageGather, ImageOp, BASE_LEVEL, CHANNELS, DEPTH_COMPARE_FUNC,
+    DEPTH_COMPARE_NEVER, DERIVATIVES, FORMAT as IMAGE_FORMAT, GATHER_NOT_GIVEN, GATHER_TEXELS,
+    LAST_LEVEL, LEVEL_MOVED, MAX_ANISO_RATIO, NOT_GIVEN as IMAGE_NOT_GIVEN, SAMPLER_FORM,
+    XY_MAG_FILTER,
 };
 use anaconda_wave::input::{interpolation_op, Interpolated, Param, Read, NOT_THE_PRIM_MASK};
 use anaconda_wave::jump::{
@@ -1370,12 +1371,14 @@ impl<'a> Emitter<'a> {
     /// words the SGPRs hold; the T# loaded against the words the launch block
     /// names the access's image for
     /// ([`NOT_GIVEN`](anaconda_wave::image::NOT_GIVEN)), which the host
-    /// checked holds one level of the T#'s size and format; for an
-    /// anisotropic S#, each lane's footprint from its coordinates'
-    /// analytic gradients (`launch::LOD_FROM_QUAD`), in an `image_sample`
-    /// alone; then each lane's filtered or gathered texels, a NaN coordinate
-    /// or one too large to snap refused (`float::NAN`), or the texel its
-    /// integer coordinates name, 0 past the image's edge
+    /// checked holds the T#'s base level, of its size and format; for a T#
+    /// of several levels, an `image_sample`'s level of detail
+    /// (`launch::LOD_FROM_QUAD`) and a level-zero read's S# that moves it
+    /// (`SAMPLER_FORM`); for an anisotropic S#, each lane's footprint from
+    /// its coordinates' analytic gradients (`launch::LOD_FROM_QUAD`), in an
+    /// `image_sample` alone; then each lane's filtered or gathered texels, a
+    /// NaN coordinate or one too large to snap refused (`float::NAN`), or
+    /// the texel its integer coordinates name, 0 past the image's edge
     /// (`crate::sample::image_text`). A store writes each active
     /// lane's texel once nothing refused ([`Emitter::texels_stored`]). The
     /// host's view gives the channels the T# selects, which the host's check
@@ -1436,6 +1439,24 @@ impl<'a> Emitter<'a> {
             access.texture,
             refusals.len()
         );
+        // A load reads the base level of several. A store through them is not
+        // reached: the host gives it no such image
+        // (`anaconda_memory::list::shader_view::stored`).
+        if let Some(sampler) = access.sampler {
+            let moved = LEVEL_MOVED.map(|(at, bits)| format!("(ld({}u) & {bits}u)", sampler + at));
+            let (chosen, refused) = match access.op {
+                ImageOp::Sample => (String::new(), footprint),
+                _ => (format!(" && ({}) != 0u", moved.join(" | ")), 1),
+            };
+            let ((word, base), (_, last)) = (BASE_LEVEL, LAST_LEVEL);
+            before += &format!(
+                "uint levels = ld({}u);\nbool several = ((levels >> {}u) & {bits}u) != ((levels >> {}u) & {bits}u);\nif (refused == 0u && several{chosen})\n{{\nrefused = {refused}u;\n}}\n",
+                access.texture + word,
+                base.shift,
+                last.shift,
+                bits = base.mask() >> base.shift,
+            );
+        }
         if access.op == ImageOp::Sample {
             // shortcut: a pixel wave holding whole quads would take the
             // footprint from them; no lowering launches one.

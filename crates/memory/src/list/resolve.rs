@@ -1977,8 +1977,10 @@ pub fn probe_points(width: u64, height: u32) -> [(u32, u32); PROBE_POINTS] {
 pub const PROBE_POINTS: usize = 5;
 
 /// The sampled image of a probed draw: the base address its T# names,
-/// the title resource whose host texture the resolver bound for it, and
-/// whether a made draw had drawn to the mip level it samples.
+/// the title resource whose host texture the resolver bound for it (0 for
+/// a texture loaded from title memory, §12.4 step 89), and whether that
+/// holds what the mip level it samples does in the title: a made draw had
+/// drawn to it, or it was loaded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProbedImage {
     pub base: u64,
@@ -2018,9 +2020,13 @@ pub fn probe_line(n: u64, draw: &Bindings, blend: &Blend, image: Option<ProbedIm
         })
         .collect();
     let image = image.map_or("none".to_string(), |i| {
+        let of = match i.resource {
+            0 => "loaded from title memory".to_string(),
+            resource => format!("host texture of resource {resource:#x}"),
+        };
         format!(
-            "T# base {:#x}, host texture of resource {:#x}, mip level {}, written {}",
-            i.base, i.resource, i.mip, i.written
+            "T# base {:#x}, {of}, mip level {}, written {}",
+            i.base, i.mip, i.written
         )
     });
     format!(
@@ -2620,6 +2626,7 @@ mod tests {
         let image = ImageUse {
             site: SITE,
             stored: false,
+            sampled: false,
         };
         let fetch = three_inputs();
         let launch = Launch {
@@ -3180,6 +3187,13 @@ mod tests {
             ),
             "{line}"
         );
+        let loaded = ProbedImage {
+            resource: 0,
+            ..image
+        };
+        let line = probe_line(2, &draw, &blend, Some(loaded));
+        let said = "image T# base 0xabc000, loaded from title memory, mip level 3, written false";
+        assert!(line.ends_with(said), "{line}");
         blend.independent = true;
         let line = probe_line(2, &draw, &blend, None);
         assert_eq!(line.matches("blend true").count(), 1, "{line}");

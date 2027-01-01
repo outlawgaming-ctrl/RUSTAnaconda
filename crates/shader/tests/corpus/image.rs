@@ -5,10 +5,13 @@
 use super::{check, interpreted, memory, ALONE, ENDPGM, STEP_LIMIT};
 use anaconda_shader::{lower_compute, lower_lane, memory_image, Lowered, Region};
 use anaconda_wave::fetch::unorm8;
+use anaconda_wave::float::NAN;
 use anaconda_wave::image::{
-    Image, Texture, CHANNELS, FORMAT_8_8_8_8_UNORM, IMG_2D, SEL_0, SEL_1, SEL_X,
-    TEX_CLAMP_LAST_TEXEL, TEX_WRAP, XY_FILTER_ANISO_BILINEAR, XY_FILTER_BILINEAR, XY_FILTER_POINT,
+    Image, Texture, CHANNELS, FORM, FORMAT_8_8_8_8_UNORM, IMG_2D, NOT_GIVEN, SAMPLER_FORM, SEL_0,
+    SEL_1, SEL_X, TEX_CLAMP_LAST_TEXEL, TEX_WRAP, XY_FILTER_ANISO_BILINEAR, XY_FILTER_BILINEAR,
+    XY_FILTER_POINT,
 };
+use anaconda_wave::launch::LOD_FROM_QUAD;
 use anaconda_wave::{Error, Wave64, LANES};
 
 /// The image's size in texels: no side is the other's, nor a power of two
@@ -287,6 +290,60 @@ fn infinite(mut world: Wave64) -> Wave64 {
     world
 }
 
+/// The S#s each access with one is given through a T# of several levels, by
+/// name.
+const LEVEL_SAMPLERS: [(&str, [u32; 4]); 5] = [
+    ("the level kept", SAMPLERS[0].1),
+    ("a clamp not run", SAMPLERS[8].1),
+    // `MIN_LOD`, `LOD_BIAS` and `LOD_BIAS_SEC`.
+    ("a least level", moving(1, 1)),
+    ("a bias", moving(2, 1 << 13)),
+    ("a second bias", moving(2, 1 << 14)),
+];
+
+/// The first S# of [`SAMPLERS`] with `bits` of dword `word` set.
+const fn moving(word: usize, bits: u32) -> [u32; 4] {
+    let mut s = SAMPLERS[0].1;
+    s[word] |= bits;
+    s
+}
+
+/// The waves each access but a store is run on through a T# of levels 1 to
+/// 3, by S# and name: [`image`] is its level 1. A store is not, as the host
+/// gives it no image of several.
+pub fn level_worlds(access: &Access) -> Vec<(&'static str, &'static str, Wave64)> {
+    let t = Texture {
+        width: 2 * WIDTH + 1,
+        height: 2 * HEIGHT + 1,
+        base_level: 1,
+        last_level: 3,
+        ..Texture::of(t_sharp())
+    }
+    .words();
+    let samplers = match (access.name.contains("store"), access.samples()) {
+        (true, _) => &[],
+        (false, samples) => &LEVEL_SAMPLERS[..if samples { LEVEL_SAMPLERS.len() } else { 1 }],
+    };
+    let of = |(sampler, words): &(&'static str, [u32; 4])| {
+        let through = |at: fn(usize) -> [u32; 2]| {
+            let mut wave = world(!0, at);
+            wave.memory.dwords[..8].copy_from_slice(&t);
+            wave.memory.dwords[8..12].copy_from_slice(words);
+            wave.images[0].t = t;
+            wave
+        };
+        let mut none = through(between);
+        none.images.clear();
+        [
+            ("texels", through(texels)),
+            ("between texels", through(between)),
+            ("no image", none),
+        ]
+        .map(|(name, wave)| (*sampler, name, wave))
+    };
+    samplers.iter().flat_map(of).collect()
+}
+
 /// A compute program of several images: it loads from that of the T# at
 /// 0x0, samples and gathers from that at 0x20, stores to that at 0x40, then
 /// what it loaded to that at 0x60; its S# is at 0x80.
@@ -384,12 +441,12 @@ pub fn outcomes() -> Vec<[&'static str; 3]> {
     refused
 }
 
-/// Checks each access through each S# on each world, and [`SEVERAL`] on
-/// its own, and on some of its lanes each alone in a wave with no writable
-/// memory, as a pixel's or vertex's is: `run` runs the lowered shader on the
-/// states of some waves with the memory, the launch block and the images of
-/// [`named`], and gives the states back and the texels of each image stored
-/// to.
+/// Checks each access through each S# on each world, those of
+/// [`level_worlds`] too, and [`SEVERAL`] on its own, and on some of its
+/// lanes each alone in a wave with no writable memory, as a pixel's or
+/// vertex's is: `run` runs the lowered shader on the states of some waves
+/// with the memory, the launch block and the images of [`named`], and gives
+/// the states back and the texels of each image stored to.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn check_images(
     mut run: impl FnMut(
@@ -408,6 +465,11 @@ pub fn check_images(
             let worlds = worlds(*words).into_iter();
             runs.extend(worlds.map(|(name, world)| (access.program(), named(name), world)));
         }
+        let worlds = level_worlds(access).into_iter();
+        runs.extend(worlds.map(|(sampler, name, world)| {
+            let name = format!("{}, {sampler}, several levels, {name}", access.name);
+            (access.program(), name, world)
+        }));
     }
     let (_, point) = SAMPLERS[3];
     for access in ACCESSES.iter().filter(|access| access.samples()) {
@@ -546,4 +608,36 @@ pub fn every_store(format: u32, channels: usize) -> (Image, Vec<Wave64>) {
         }
     }
     (image, waves)
+}
+
+#[test]
+fn an_access_of_several_levels_reads_the_base_level_or_stops() {
+    // What the WARP check compares.
+    for access in &ACCESSES {
+        for (sampler, name, mut wave) in level_worlds(access) {
+            let at = format!("{}, {sampler}, {name}", access.name);
+            let ended = match interpreted(&mut wave, &access.program(), None) {
+                Ok(_) => Ok(()),
+                Err(Error::Refused { refusal, .. }) => Err(refusal),
+                Err(other) => panic!("{at}: {other}"),
+            };
+            let want = if access.name.contains("without unorm") {
+                Err(FORM)
+            } else if sampler == "a clamp not run" {
+                Err(SAMPLER_FORM)
+            } else if name == "no image" {
+                Err(NOT_GIVEN)
+            } else if access.name.contains("image_sample ") {
+                Err(LOD_FROM_QUAD)
+            } else if sampler != "the level kept" {
+                Err(SAMPLER_FORM)
+            } else if access.samples() && name == "texels" {
+                // The integer -1 is a NaN as a float.
+                Err(NAN)
+            } else {
+                Ok(())
+            };
+            assert_eq!(ended, want, "{at}");
+        }
+    }
 }

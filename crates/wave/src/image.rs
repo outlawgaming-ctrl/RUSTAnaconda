@@ -19,8 +19,8 @@
 //! format is modelled; a format only has to be one the table knows
 //! ([`KNOWN_FORMATS`]).
 //!
-//! A sample is run only when the T# and S# leave its level of detail
-//! nothing to choose: one level (`BASE_LEVEL == LAST_LEVEL`), and a
+//! An `image_sample` is run only when the T# and S# leave its level of
+//! detail nothing to choose: one level (`BASE_LEVEL == LAST_LEVEL`), and a
 //! magnification and a minification filter of one kind, point or
 //! bilinear (`SQ_TEX_XY_FILTER_BILINEAR` and `_ANISO_BILINEAR` are both
 //! bilinear here). The mip filter is then not looked at: the levels it
@@ -51,6 +51,19 @@
 //! snaps a coordinate to its sub-texel grid and rounds its weights is not
 //! established, so a shader holding a sample is counted as approximate by
 //! the lowering.
+//!
+//! `image_load`, `image_sample_lz` and `image_gather4_lz` read the T#'s
+//! base level, however many follow it: the RDNA 2 ISA guide has a load
+//! read the largest level of the view, which its T# table names the base
+//! level, and `_LZ` force level 0, which its S# table counts from the base
+//! level. Of several levels an S# may still have level 0 be another: it is
+//! raised to `MIN_LOD`, and D3D biases a given level too (the spec's
+//! §7.18.11), so an S# with one of [`LEVEL_MOVED`] set is then refused.
+//! Nothing else of it moves the level: `MAX_LOD` has no sign, so it never
+//! lowers one of 0, and at 0 exactly each mip filter takes the base level
+//! alone (none always does, point rounds to it, linear gives the next level
+//! no weight: §7.18.10). The T#'s own `MIN_LOD` is 0 in every T# the host
+//! gives an image for.
 //!
 //! `image_sample_lz` samples at level of detail 0. An anisotropic S# then
 //! takes one tap, as one at a given level does (the D3D11.3 spec's
@@ -100,26 +113,26 @@ pub const FORM: Refusal = Refusal::Unestablished(
     "an image instruction other than a sample, level-zero sample or gather, load or store of a 2D image with 32-bit addresses and data",
 );
 /// What it gives a sample through a T# that is not a 2D image of a known
-/// format, or whose channel selects name a reserved select.
+/// format, whose channel selects name a reserved select, or whose last
+/// level comes before its base level.
 pub const TEXTURE_FORM: Refusal = Refusal::Unestablished(
-    "an image descriptor other than a 2D image of a known format with named channel selects",
+    "an image descriptor other than a 2D image of a known format with named channel selects and its levels in order",
 );
 /// What it gives a sample through an S# other than point or bilinear
 /// filtering with wrap or clamp-to-last-texel addressing: unnormalized
 /// coordinates, a depth compare, a min or max reduction, truncated
 /// coordinates, degamma, an anisotropy threshold or bias, another clamp
-/// or another filter.
+/// or another filter; and a level-zero read of several levels through one
+/// that moves the level ([`LEVEL_MOVED`]).
 pub const SAMPLER_FORM: Refusal = Refusal::Unestablished(
-    "a sampler other than point or bilinear filtering with wrap or clamp-to-last-texel addressing",
+    "a sampler other than point or bilinear filtering with wrap or clamp-to-last-texel addressing, or one that moves the level of a level-zero read of several",
 );
-/// What it gives an access other than `image_sample` through a T# of more
-/// than one level.
-// shortcut: one level, as every image the host binds holds; read the base
-// level of several (`image_load`'s entry in the ISA guide) when a view of
-// several is bound.
-pub const LEVELS: Refusal = Refusal::Unestablished(
-    "an image load, store or level-zero read of an image of more than one level",
-);
+/// What it gives an `image_store` through a T# of more than one level.
+// shortcut: one level, as every image the host binds to store to has; store
+// to the base level of several (`image_store`'s entry in the ISA guide) when
+// a program is seen to.
+pub const LEVELS: Refusal =
+    Refusal::Unestablished("an image store to an image of more than one level");
 /// What it gives an access with a lane active when the wave holds no
 /// image for the T# words named, or one whose size is not that of the
 /// T#'s level.
@@ -222,8 +235,10 @@ const DST_SEL: [Field; CHANNELS] = [
     (3, Bits::at(6, 3)),
     (3, Bits::at(9, 3)),
 ];
-const BASE_LEVEL: Field = (3, Bits::at(12, 4));
-const LAST_LEVEL: Field = (3, Bits::at(16, 4));
+/// `BASE_LEVEL`; the lowering reads it and [`LAST_LEVEL`] too.
+pub const BASE_LEVEL: Field = (3, Bits::at(12, 4));
+/// `LAST_LEVEL`, in the dword [`BASE_LEVEL`] is in.
+pub const LAST_LEVEL: Field = (BASE_LEVEL.0, Bits::at(16, 4));
 const SW_MODE: Field = (3, Bits::at(20, 5));
 const TYPE: Field = (3, Bits::at(28, 4));
 
@@ -242,6 +257,9 @@ const FORCE_DEGAMMA: Field = (0, Bits::bit(20));
 const ANISO_BIAS: Field = (0, Bits::at(21, 6));
 const TRUNC_COORD: Field = (0, Bits::bit(27));
 const FILTER_MODE: Field = (0, Bits::at(29, 2));
+const MIN_LOD: Field = (1, Bits::at(0, 12));
+const LOD_BIAS: Field = (2, Bits::at(0, 14));
+const LOD_BIAS_SEC: Field = (2, Bits::at(14, 6));
 /// `XY_MAG_FILTER`.
 pub const XY_MAG_FILTER: Field = (2, Bits::at(20, 2));
 /// `XY_MIN_FILTER`.
@@ -258,6 +276,13 @@ pub const SAMPLER_NOT_RUN: u32 = FORCE_UNNORMALIZED.1.mask()
     | FORCE_DEGAMMA.1.mask()
     | ANISO_THRESHOLD.1.mask()
     | ANISO_BIAS.1.mask();
+/// The dwords of an S#, each with its bits, that may have level of detail 0
+/// be another level than the base level: `MIN_LOD`, `LOD_BIAS` and
+/// `LOD_BIAS_SEC`.
+pub const LEVEL_MOVED: [(usize, u32); 2] = [
+    (MIN_LOD.0, MIN_LOD.1.mask()),
+    (LOD_BIAS.0, LOD_BIAS.1.mask() | LOD_BIAS_SEC.1.mask()),
+];
 
 /// `SQ_RSRC_IMG_2D`.
 pub const IMG_2D: u32 = 9;
@@ -277,10 +302,11 @@ pub const FORMAT_8_8_8_8_UNORM: u32 = 56;
 /// The image formats a sample is run through: the float and normalized
 /// ones of the views served (`anaconda-memory`'s `list::shader_view`,
 /// docs/shader-draw-form.md §12.4 step 83), by Mesa's `GFX10_FORMAT_*`
-/// values.
+/// values. No store runs to the sRGB and block ones
+/// ([`STORED_FORMATS`]).
 // shortcut: no integer format, as the host binds a texture of floats and
 // an integer one cannot be read through it; add them with a way to read one.
-pub const KNOWN_FORMATS: [u32; 13] = [
+pub const KNOWN_FORMATS: [u32; 23] = [
     1,  // 8_UNORM
     7,  // 16_UNORM
     13, // 16_FLOAT
@@ -294,6 +320,16 @@ pub const KNOWN_FORMATS: [u32; 13] = [
     71,  // 16_16_16_16_FLOAT
     77,  // 32_32_32_32_FLOAT
     130, // 8_8_8_8_SRGB
+    169, // BC1_UNORM
+    170, // BC1_SRGB
+    173, // BC3_UNORM
+    174, // BC3_SRGB
+    175, // BC4_UNORM
+    176, // BC4_SNORM
+    177, // BC5_UNORM
+    178, // BC5_SNORM
+    181, // BC7_UNORM
+    182, // BC7_SRGB
 ];
 /// `SQ_TEX_WRAP`.
 pub const TEX_WRAP: u32 = 0;
@@ -418,26 +454,32 @@ impl Texture {
         self.check_op(ImageOp::Sample)
     }
 
+    /// Whether it names more than one level.
+    pub fn several_levels(&self) -> bool {
+        self.last_level != self.base_level
+    }
+
     /// Why `op` through this T# is not run: [`TEXTURE_FORM`], or for more
     /// than one level [`launch::LOD_FROM_QUAD`] (`image_sample`) or
-    /// [`LEVELS`]; for a store also [`TEXTURE_FORM`] for a format of none
-    /// of [`STORED_FORMATS`], and [`store::STORE_SELECT`] unless the select
-    /// of each channel the format holds is that channel.
+    /// [`LEVELS`] (`image_store`); for a store also [`TEXTURE_FORM`] for a
+    /// format of none of [`STORED_FORMATS`], and [`store::STORE_SELECT`]
+    /// unless the select of each channel the format holds is that channel.
     pub fn check_op(&self, op: ImageOp) -> Result<(), Refusal> {
         let named = |sel: &u32| matches!(*sel, SEL_0 | SEL_1 | SEL_X..=SEL_W);
         if self.kind != IMG_2D
             || !KNOWN_FORMATS.contains(&self.format)
             || !self.dst_sel.iter().all(named)
+            || self.last_level < self.base_level
         {
             return Err(TEXTURE_FORM);
         }
-        if self.last_level != self.base_level {
-            return Err(match op {
-                ImageOp::Sample => launch::LOD_FROM_QUAD,
-                _ => LEVELS,
-            });
+        if op == ImageOp::Sample && self.several_levels() {
+            return Err(launch::LOD_FROM_QUAD);
         }
         if op == ImageOp::Store {
+            if self.several_levels() {
+                return Err(LEVELS);
+            }
             let held = stored_channels(self.format)?.len();
             let in_turn = (SEL_X..).zip(self.dst_sel).take(held);
             if !in_turn.into_iter().all(|(c, sel)| c == sel) {
@@ -488,6 +530,8 @@ pub struct Sampler {
     pub filter_mode: u32,
     /// `BORDER_COLOR_TYPE`.
     pub border_color_type: u32,
+    /// Whether any of [`LEVEL_MOVED`] is set.
+    pub level_moved: bool,
 }
 
 impl Sampler {
@@ -509,6 +553,7 @@ impl Sampler {
             force_degamma: set(FORCE_DEGAMMA),
             filter_mode: get(&words, FILTER_MODE),
             border_color_type: get(&words, BORDER_COLOR_TYPE),
+            level_moved: LEVEL_MOVED.iter().any(|&(at, bits)| words[at] & bits != 0),
         }
     }
 
@@ -645,7 +690,7 @@ const SMALL10: Kept = Kept::Small {
 
 /// The formats an image store is run to, each with its channels: those of
 /// [`KNOWN_FORMATS`] Direct3D has an unordered-access view in, which leaves
-/// out the sRGB one.
+/// out the sRGB one and the blocks.
 pub const STORED_FORMATS: [(u32, &[Kept]); 12] = [
     (1, &[UNORM8]),
     (7, &[UNORM16]),
@@ -900,6 +945,9 @@ pub struct ImageUse {
     pub site: ImageSite,
     /// Whether the program stores to it, never reads it.
     pub stored: bool,
+    /// Whether the program reads it by `image_sample` alone, which runs with
+    /// a T# of one mip level ([`Texture::check_op`]).
+    pub sampled: bool,
 }
 
 /// An image access the interpreter runs: what it does, and where it reads
@@ -1064,9 +1112,10 @@ impl Wave64 {
     /// else an access. A store in a wave whose memory is read-only is
     /// [`store::READ_ONLY`]. With no lane active nothing is read, the
     /// descriptors included. Otherwise the S# is checked, if the access has
-    /// one, then that the wave holds the image for the T#, then the T#;
-    /// every active lane's result is found before any is written, so a
-    /// refused access writes nothing.
+    /// one, then that the wave holds the image for the T#, then the T#, then
+    /// the S#'s level of detail if the T# has several levels; every active
+    /// lane's result is found before any is written, so a refused access
+    /// writes nothing.
     pub(crate) fn image_access(&mut self, inst: &Instruction, name: &str) -> Result<(), Refusal> {
         if let Ok(gather) = ImageGather::of(inst, name) {
             return self.image_gather(&gather);
@@ -1091,6 +1140,9 @@ impl Wave64 {
         let image = &self.images[given];
         let texture = Texture::of(t);
         texture.check_op(access.op)?;
+        if texture.several_levels() && sampling.is_some_and(|(sampler, _)| sampler.level_moved) {
+            return Err(SAMPLER_FORM);
+        }
         let (width, height) = (image.width, image.height);
         if (width, height) != texture.level_size()
             || image.texels.len() as u64 != u64::from(width) * u64::from(height)

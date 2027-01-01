@@ -3526,7 +3526,11 @@ pub(super) mod tests {
             paired: true,
             offset: 0,
         };
-        let image = |stored| ImageUse { site, stored };
+        let image = |stored| ImageUse {
+            site,
+            stored,
+            sampled: false,
+        };
         let table = |uses: &[ImageUse]| {
             let images: Vec<_> = uses.iter().map(|_| None).collect();
             let inner = &mut resolver.inner.lock().unwrap();

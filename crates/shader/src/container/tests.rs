@@ -1879,6 +1879,7 @@ const SLOT_2_READ: ImageUse = ImageUse {
         offset: 0x40,
     },
     stored: false,
+    sampled: true,
 };
 /// `s_load_dwordx4 s[8:11], s[4:5], s9`: a V# off the table at s4 at an
 /// offset register.

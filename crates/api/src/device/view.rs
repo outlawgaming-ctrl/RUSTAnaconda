@@ -1,14 +1,15 @@
 //! The console device's views (docs/shader-draw-form.md §9.2): the buffer
-//! view at an address (slot 70), where the title describes a buffer and a
-//! view of it and names a descriptor to fill and no resource object
-//! exists, and the render target and depth views of a resource the host
-//! made (slots 20 and 21).
+//! or texture view at an address (slot 70), where the title describes a
+//! resource and a view of it and names a descriptor to fill and no resource
+//! object exists, and the render target and depth views of a resource the
+//! host made (slots 20 and 21).
 //!
-//! Run 78 read the two call sites that make one view each a frame. Only
-//! their two forms are served (`anaconda_memory::list::view`), with the
-//! descriptor writable; any other call, and every call while lists are
-//! not recorded, goes to `unserved` as before, its line naming the check
-//! that refused it. A view whose bytes are past the cap of the readable
+//! Run 78 read the two call sites that make one buffer view each a frame.
+//! Of buffer views only their two forms are served
+//! (`anaconda_memory::list::view`), with the descriptor writable; any other
+//! call but a texture's (below), and every call while lists are not
+//! recorded, goes to `unserved` as before, its line naming the check that
+//! refused it. A buffer view whose bytes are past the cap of the readable
 //! check or not readable when it is made is served all the same and
 //! counted `Hatch::ViewOverUncheckedBytes` (docs/shader-draw-form.md §12.4
 //! step 50): on the console a view is an address and a size, and the
@@ -22,6 +23,15 @@
 //! copies descriptors into its root tables itself, so the record reaches
 //! whatever table the view is bound through. Nothing decodes a table yet,
 //! so each view made counts `Hatch::GraphicsNotServed`.
+//!
+//! Slot 70 is also how the title views a streamed texture, whose bytes its
+//! storage requests put at the address (§12.4 step 89). A call that is no
+//! buffer view is tried as the 2D texture view slot 18 takes
+//! (`TextureView::at_address`), gets the same T#, and the GPU is told of
+//! the texture, with no resource object to name. The title repeats the call
+//! after each streaming change, so each one fills the descriptor and tells
+//! the GPU, even one equal to the last: the bytes may have changed. They
+//! are not checked here, as the GPU checks the pages it loads a level from.
 //!
 //! Run 86 read the one call site of slot 20 and of slot 21: each builds
 //! the PC's description on its stack, never passes a null description or
@@ -59,9 +69,9 @@
 
 use super::{
     callers, is_kind, trace, unserved, Object, Resource, COPY_DESCRIPTORS_SIMPLE,
-    CREATE_BUFFER_VIEW, CREATE_CONSTANT_BUFFER_VIEW, CREATE_DEPTH_STENCIL_VIEW,
-    CREATE_RENDER_TARGET_VIEW, CREATE_SHADER_RESOURCE_VIEW, CREATE_UNORDERED_ACCESS_VIEW,
-    DEVICE_KIND, S_OK,
+    CREATE_CONSTANT_BUFFER_VIEW, CREATE_DEPTH_STENCIL_VIEW, CREATE_RENDER_TARGET_VIEW,
+    CREATE_SHADER_RESOURCE_VIEW, CREATE_UNORDERED_ACCESS_VIEW, CREATE_VIEW_AT_ADDRESS, DEVICE_KIND,
+    S_OK,
 };
 use crate::shaders::{
     title_bytes, title_readable, title_write, TitlePages, PAGE_BYTES, RESIDENT_PAGES_MAX,
@@ -100,7 +110,7 @@ const _: () = assert!(VIEW_BYTES_MAX / PAGE_BYTES < RESIDENT_PAGES_MAX as u64);
 
 /// The served device slots, in the order [`SERVED`] counts them.
 const SERVED_SLOTS: [usize; 5] = [
-    CREATE_BUFFER_VIEW,
+    CREATE_VIEW_AT_ADDRESS,
     CREATE_RENDER_TARGET_VIEW,
     CREATE_DEPTH_STENCIL_VIEW,
     CREATE_SHADER_RESOURCE_VIEW,
@@ -118,10 +128,11 @@ static SERVED: [AtomicU32; SERVED_SLOTS.len()] = [const { AtomicU32::new(0) }; S
 /// them.
 type Words = [usize; trace::ARGS];
 
-/// Slot 70, `(*const resource description, *const view description, *mut
-/// descriptor)`: no stack argument (run 78).
+/// Slot 70, a buffer or texture view at an address, `(*const resource
+/// description, *const view description, *mut descriptor)`: no stack
+/// argument (run 78).
 #[allow(clippy::too_many_arguments)]
-pub(super) extern "win64" fn create_buffer_view(
+pub(super) extern "win64" fn create_view_at_address(
     this: *const Object,
     a: usize,
     b: usize,
@@ -140,8 +151,8 @@ pub(super) extern "win64" fn create_buffer_view(
     })
     .flatten();
     serve(
-        CREATE_BUFFER_VIEW,
-        made.map(|_| "buffer view".into()),
+        CREATE_VIEW_AT_ADDRESS,
+        made.map(|v| at_address_line(&v, words[2])),
         this,
         words,
     )
@@ -236,18 +247,26 @@ pub(super) extern "win64" fn create_unordered_access_view(
     )
 }
 
-/// A made unordered-access view: of a buffer, whose record a dispatch
-/// binds, or of a texture, whose T# a shader loads.
-enum Unordered {
+/// A made slot 19 or 70 view: of a buffer, whose record a dispatch binds,
+/// or of a texture, whose T# a shader loads.
+enum Made {
     Buffer(BufferView),
     Texture(TextureView),
 }
 
+/// A made view at an address as logged.
+fn at_address_line(view: &Made, handle: usize) -> String {
+    match view {
+        Made::Buffer(_) => "buffer view".into(),
+        Made::Texture(view) => shader_view_line(view, handle),
+    }
+}
+
 /// A made unordered-access view as logged.
-fn unordered_line(view: &Unordered, handle: usize) -> String {
+fn unordered_line(view: &Made, handle: usize) -> String {
     let view = match view {
-        Unordered::Buffer(view) => view,
-        Unordered::Texture(view) => {
+        Made::Buffer(view) => view,
+        Made::Texture(view) => {
             return format!("unordered access view {}", view.line(handle as u64));
         }
     };
@@ -336,23 +355,35 @@ pub(super) fn replays(run: &RunContext) -> bool {
     run.gpu().is_some_and(|gpu| gpu.replays_lists())
 }
 
-/// The view the call makes in `run`, its record written into the title's
-/// descriptor, or `None` when an argument fails a check. Nothing is
-/// written unless every check passed. Bytes not checked readable refuse
-/// the view only when `refuse_unchecked` says so (asked only then); else
-/// the view is served and counted `Hatch::ViewOverUncheckedBytes`.
+/// The view the slot 70 call makes in `run`, its record or T# written into
+/// the title's descriptor and the GPU told of a texture's, or `None` when an
+/// argument fails a check. Nothing is written unless every check passed. A
+/// buffer's bytes not checked readable refuse the view only when
+/// `refuse_unchecked` says so (asked only then); else the view is served and
+/// counted `Hatch::ViewOverUncheckedBytes`.
 fn made(
     run: &RunContext,
     refuse_unchecked: fn() -> bool,
     this: *const Object,
     words: Words,
-) -> Option<BufferView> {
-    let made = described_view(this, words).ok()?;
+) -> Option<Made> {
+    let (view, desc) = described_view(this, words).ok()?;
+    let descriptor = words[2] as u64;
+    let made = match view {
+        Made::Buffer(made) => made,
+        Made::Texture(made) => {
+            if !filled(descriptor, &made.descriptor()) {
+                return None;
+            }
+            // No resource object: the address and description name it.
+            texture_viewed(run, 0, made.texture.base, desc);
+            return Some(view);
+        }
+    };
     let unchecked = bytes_unchecked(&made);
     if unchecked.is_some() && refuse_unchecked() {
         return None;
     }
-    let descriptor = words[2] as u64;
     if !title_write(descriptor, &made.descriptor()) {
         return None;
     }
@@ -363,7 +394,14 @@ fn made(
             eprintln!("[graphics] frame {}: {line}", trace::frame());
         }
     }
-    Some(made)
+    Some(view)
+}
+
+/// Writes `bytes` into the title's descriptor at `descriptor`, or says
+/// `false`. The title copies or binds the descriptor itself, so its bytes
+/// must be there to read back, not only to write.
+fn filled(descriptor: u64, bytes: &[u8; DESCRIPTOR_BYTES]) -> bool {
+    title_bytes(descriptor, DESCRIPTOR_BYTES as u64).is_some() && title_write(descriptor, bytes)
 }
 
 /// Whether [`EARLY_VIEWS_REFUSED_SWITCH`] is set, read once.
@@ -396,7 +434,8 @@ pub(super) enum Refused {
     ResourceDescription,
     /// The view description's bytes are not readable.
     ViewDescription,
-    /// The descriptions are not a form `BufferView::checked` takes.
+    /// The descriptions are not a form `BufferView::checked` or
+    /// `TextureView::at_address` takes.
     Form,
     /// The view spans more than [`VIEW_BYTES_MAX`] bytes.
     PastCap,
@@ -422,9 +461,13 @@ impl std::fmt::Display for Refused {
     }
 }
 
-/// The view a slot 70 call describes, from the device and its two
-/// descriptions alone: nothing about the bytes it views, nothing written.
-fn described_view(this: *const Object, words: Words) -> Result<BufferView, Refused> {
+/// The view a slot 70 call describes, a buffer's or else a texture's, and
+/// the resource description it was read from: from the device and the two
+/// descriptions alone, nothing about the bytes it views, nothing written.
+fn described_view(
+    this: *const Object,
+    words: Words,
+) -> Result<(Made, [u8; RESOURCE_DESC_BYTES]), Refused> {
     let [resource, view] = [0, 1].map(|i| words[i] as u64);
     if !is_kind(this.cast(), DEVICE_KIND) {
         return Err(Refused::NotDevice);
@@ -439,7 +482,11 @@ fn described_view(this: *const Object, words: Words) -> Result<BufferView, Refus
     let view = pages
         .read::<VIEW_DESC_BYTES>(view)
         .ok_or(Refused::ViewDescription)?;
-    BufferView::checked(&resource, &view).ok_or(Refused::Form)
+    BufferView::checked(&resource, &view)
+        .map(Made::Buffer)
+        .or_else(|| TextureView::at_address(&resource, &view).map(Made::Texture))
+        .map(|made| (made, resource))
+        .ok_or(Refused::Form)
 }
 
 /// Why the bytes `made` views were not checked readable, or `None` when
@@ -459,7 +506,7 @@ fn bytes_unchecked(made: &BufferView) -> Option<Refused> {
 /// [`made`]'s order. Only for the log: it costs a served call nothing. A
 /// call that passes every check now names the one check left, the
 /// descriptor's write.
-pub(super) fn buffer_view_refusal(
+pub(super) fn view_at_address_refusal(
     replays: bool,
     refuse_unchecked: bool,
     this: *const Object,
@@ -468,9 +515,11 @@ pub(super) fn buffer_view_refusal(
     if !replays {
         return Refused::NoReplay;
     }
-    match described_view(this, words).map(|made| bytes_unchecked(&made)) {
+    match described_view(this, words) {
         Err(refused) => refused,
-        Ok(Some(why)) if refuse_unchecked => why,
+        Ok((Made::Buffer(made), _)) if refuse_unchecked => {
+            bytes_unchecked(&made).unwrap_or(Refused::Descriptor)
+        }
         Ok(_) => Refused::Descriptor,
     }
 }
@@ -486,10 +535,7 @@ fn target_made(kind: TargetKind, this: *const Object, words: Words) -> Option<Ta
     let made_over = host_resource(resource)?;
     let view = title_bytes(view, target::VIEW_DESC_BYTES as u64)?;
     let made = TargetView::checked(kind, resource, &view, &made_over.desc)?;
-    // The handle names a descriptor the title will copy or bind: its bytes
-    // must be there to read back, not only to write.
-    title_bytes(descriptor, DESCRIPTOR_BYTES as u64)?;
-    title_write(descriptor, &made.descriptor()).then_some(made)
+    filled(descriptor, &made.descriptor()).then_some(made)
 }
 
 /// The shader resource view the call makes in `run`, its T# written into
@@ -504,24 +550,22 @@ fn shader_view_made(run: &RunContext, this: *const Object, words: Words) -> Opti
     let made_over = host_resource(resource).filter(|r| r.title)?;
     let view = title_bytes(view, shader_view::VIEW_DESC_BYTES as u64)?;
     let made = TextureView::checked(resource, made_over.address, &view, &made_over.desc)?;
-    // As a target view's: the title copies the descriptor, so its bytes
-    // must be there to read back, not only to write.
-    title_bytes(descriptor, DESCRIPTOR_BYTES as u64)?;
-    if !title_write(descriptor, &made.descriptor()) {
+    if !filled(descriptor, &made.descriptor()) {
         return None;
     }
-    texture_viewed(run, resource, &made_over);
+    texture_viewed(run, resource, made_over.address, made_over.desc);
     Some(made)
 }
 
-/// Tells the GPU of `run` that the title made a texture view over its
-/// resource object `resource`, `made_over`.
-fn texture_viewed(run: &RunContext, resource: u64, made_over: &Resource) {
+/// Tells the GPU of `run` that the title made a texture view of its
+/// resource object `resource`, or of none (0), over the texture at
+/// `address` that `desc` describes.
+fn texture_viewed(run: &RunContext, resource: u64, address: u64, desc: [u8; RESOURCE_DESC_BYTES]) {
     if let Some(gpu) = run.gpu() {
         gpu.texture_viewed(&Viewed {
             resource,
-            address: made_over.address,
-            desc: made_over.desc,
+            address,
+            desc,
         });
     }
 }
@@ -530,7 +574,7 @@ fn texture_viewed(run: &RunContext, resource: u64, made_over: &Resource) {
 /// into the title's descriptor and the GPU told of a texture's, or `None`
 /// when an argument fails a check. Nothing is written unless every check
 /// passed.
-fn unordered_made(run: &RunContext, this: *const Object, words: Words) -> Option<Unordered> {
+fn unordered_made(run: &RunContext, this: *const Object, words: Words) -> Option<Made> {
     let [resource, counter, view, descriptor] = [0, 1, 2, 3].map(|i| words[i] as u64);
     if !is_kind(this.cast(), DEVICE_KIND) || counter != 0 {
         return None;
@@ -541,21 +585,18 @@ fn unordered_made(run: &RunContext, this: *const Object, words: Words) -> Option
     let view = title_bytes(view, UNORDERED_DESC_BYTES as u64)?;
     let buffer = BufferView::unordered(made_over.address, made_over.width(), &view);
     let (made, bytes) = match buffer {
-        Some(made) => (Unordered::Buffer(made), made.descriptor()),
+        Some(made) => (Made::Buffer(made), made.descriptor()),
         None => {
             let (address, desc) = (made_over.address, &made_over.desc);
             let made = TextureView::unordered(resource, address, &view, desc)?;
-            (Unordered::Texture(made), made.descriptor())
+            (Made::Texture(made), made.descriptor())
         }
     };
-    // As a target view's: the title copies the descriptor, so its bytes
-    // must be there to read back, not only to write.
-    title_bytes(descriptor, DESCRIPTOR_BYTES as u64)?;
-    if !title_write(descriptor, &bytes) {
+    if !filled(descriptor, &bytes) {
         return None;
     }
-    if let Unordered::Texture(_) = made {
-        texture_viewed(run, resource, &made_over);
+    if let Made::Texture(_) = made {
+        texture_viewed(run, resource, made_over.address, made_over.desc);
     }
     Some(made)
 }
@@ -566,12 +607,12 @@ fn unordered_made(run: &RunContext, this: *const Object, words: Words) -> Option
 /// (docs/shader-draw-form.md §12.4 step 18). A texture's T# does not say
 /// that it is written, nor its bytes, so it is noted as one too (§12.4
 /// step 83).
-fn unordered_noted(run: &RunContext, this: *const Object, words: Words) -> Option<Unordered> {
+fn unordered_noted(run: &RunContext, this: *const Object, words: Words) -> Option<Made> {
     let made = unordered_made(run, this, words);
     // A null handle names no descriptor a table can hold.
     let descriptor = words[3] as u64;
     if descriptor != 0 {
-        let written_known = matches!(made, Some(Unordered::Buffer(_)));
+        let written_known = matches!(made, Some(Made::Buffer(_)));
         super::write_targets().view_created(descriptor, written_known);
     }
     made
@@ -688,15 +729,15 @@ fn view_shape(slot: usize) -> Option<ViewShape> {
         CREATE_UNORDERED_ACCESS_VIEW => (Some(0), Some(1), &[(3, "descriptor")][..]),
         // CopyDescriptorsSimple(count, destination, source, type).
         24 => (None, None, &[(1, "destination"), (2, "source")][..]),
-        // The buffer view at an address: (resource desc, view desc, handle).
-        CREATE_BUFFER_VIEW => (None, None, DESCRIPTOR_THIRD),
+        // The view at an address: (resource desc, view desc, handle).
+        CREATE_VIEW_AT_ADDRESS => (None, None, DESCRIPTOR_THIRD),
         _ => return None,
     };
     // The descriptions of the slots whose forms a run must name.
     let descriptions: &[(usize, usize, &str)] = match slot {
         18 => &[(1, shader_view::VIEW_DESC_BYTES, "description")],
         CREATE_UNORDERED_ACCESS_VIEW => &[(2, UNORDERED_DESC_BYTES, "description")],
-        CREATE_BUFFER_VIEW => &[
+        CREATE_VIEW_AT_ADDRESS => &[
             (0, RESOURCE_DESC_BYTES, "resource description"),
             (1, VIEW_DESC_BYTES, "view description"),
         ],
@@ -783,7 +824,9 @@ pub(super) mod tests {
     use super::super::tests::{run, Replays};
     use super::super::{DEVICE, E_NOTIMPL, QUEUE_KIND, VTABLES};
     use super::*;
-    use anaconda_memory::list::shader_view::fixture::{texture_view_desc, DIMENSION, MIP_LEVELS};
+    use anaconda_memory::list::shader_view::fixture::{
+        texture_view_desc, texture_view_desc_at, DIMENSION, MIP_LEVELS,
+    };
     use anaconda_memory::list::shader_view::R8G8B8A8_UNORM;
     use anaconda_memory::list::target::fixture::{
         depth_desc, render_target_desc, texture_desc, with_dimension, COLOR_FORMAT, DEPTH_FORMAT,
@@ -865,14 +908,14 @@ pub(super) mod tests {
              source 0x1040 = heap 0x1000 index 0x2"
         );
         assert_eq!(
-            line(CREATE_BUFFER_VIEW, &[0x777, 0x778, 0x1000]).unwrap(),
+            line(CREATE_VIEW_AT_ADDRESS, &[0x777, 0x778, 0x1000]).unwrap(),
             "view creation by method 70 not served: descriptor 0x1000 = heap 0x1000 index 0x0, \
              resource description 0x777, not readable, view description 0x778, not readable"
         );
         let both = |at, len| Some(vec![at as u8; len as usize]);
         let refused = Refused::Form;
         let named = unserved_view_line(
-            CREATE_BUFFER_VIEW,
+            CREATE_VIEW_AT_ADDRESS,
             &[0x33, 0x44, 0x1000],
             resource,
             heap,
@@ -913,8 +956,8 @@ pub(super) mod tests {
         let made = counted_in(run, || {
             read_noted(made(run, refuse_unchecked, this, words), words[2])
         })
-        .map(|_| "buffer view".into());
-        serve(CREATE_BUFFER_VIEW, made, this, words)
+        .map(|v| at_address_line(&v, words[2]));
+        serve(CREATE_VIEW_AT_ADDRESS, made, this, words)
     }
 
     fn address<T>(value: &T) -> usize {
@@ -930,7 +973,7 @@ pub(super) mod tests {
     }
 
     fn calls() -> u32 {
-        super::super::tests::calls(DEVICE_KIND, CREATE_BUFFER_VIEW)
+        super::super::tests::calls(DEVICE_KIND, CREATE_VIEW_AT_ADDRESS)
     }
 
     /// `words` as a method's eight, the rest stale.
@@ -1056,7 +1099,7 @@ pub(super) mod tests {
         ];
         for (n, (run, this, words, refused)) in cases.into_iter().enumerate() {
             let refuse_unchecked = n < 9;
-            let got = buffer_view_refusal(replays(run), refuse_unchecked, this, w(words));
+            let got = view_at_address_refusal(replays(run), refuse_unchecked, this, w(words));
             assert_eq!(got, refused, "case {n}");
         }
         assert_eq!(descriptor, [0; DESCRIPTOR_BYTES], "nothing written");
@@ -1551,14 +1594,14 @@ pub(super) mod tests {
         let [a, b, c, ..] = w([at(&resource), at(&view), address(&descriptor)]);
         let before = calls();
         assert_eq!(
-            create_buffer_view(device(), a, b, c, 0, 0, 0, 0, 0),
+            create_view_at_address(device(), a, b, c, 0, 0, 0, 0, 0),
             E_NOTIMPL
         );
         assert!(calls() > before);
         assert_eq!(descriptor, [0; DESCRIPTOR_BYTES]);
         assert_eq!(
-            VTABLES[DEVICE_KIND].0[CREATE_BUFFER_VIEW],
-            create_buffer_view as *const ()
+            VTABLES[DEVICE_KIND].0[CREATE_VIEW_AT_ADDRESS],
+            create_view_at_address as *const ()
         );
     }
 
@@ -1699,6 +1742,74 @@ pub(super) mod tests {
         let words = [texture, 0, at(&written), 0];
         assert_eq!(call_unordered(&run, device(), words), E_NOTIMPL);
         assert_eq!(told(), []);
+    }
+
+    /// `DXGI_FORMAT_BC7_UNORM`, a streamed texture's format.
+    const BC7_UNORM: u32 = 98;
+
+    #[test]
+    fn each_texture_view_at_an_address_fills_its_descriptor_and_tells_the_gpu() {
+        let gpu = Arc::new(Views::default());
+        let run = RunContext::new(0, Arc::default(), Some(gpu.clone()));
+        let desc = texture_desc(BC7_UNORM, 1, 7);
+        let view = with(texture_view_desc_at(BC7_UNORM, TARGET_AT), MIP_LEVELS, 7);
+        let want = TextureView::at_address(&desc, &view).unwrap();
+        let viewed = Viewed {
+            resource: 0,
+            address: TARGET_AT,
+            desc: desc.clone().try_into().unwrap(),
+        };
+        let told = || std::mem::take(&mut *gpu.0.lock().unwrap());
+        let mut descriptor = free_slot();
+        let d = descriptor.as_mut_ptr() as usize;
+        let words = w([at(&desc), at(&view), d]);
+        // The title repeats the call after each streaming change, and its
+        // free list may have been through the slot between. The switch that
+        // refuses buffers of unchecked bytes is not asked.
+        for made in 1..=2 {
+            descriptor = free_slot();
+            assert_eq!(call_refusing(&run, || true, device(), words), S_OK);
+            assert_eq!(descriptor, want.descriptor());
+            assert_eq!(told(), [viewed], "call {made}");
+            assert_eq!(run.hatches.get(Hatch::GraphicsNotServed), made);
+        }
+        assert!(!slot_unserved(d), "served");
+        assert_eq!(run.hatches.get(Hatch::ViewOverUncheckedBytes), 0);
+
+        // A view not made, for its form or for want of a descriptor, and a
+        // buffer's tell the GPU nothing.
+        let other_form = with(view.clone(), DIMENSION, 9);
+        let refused = |words| {
+            assert_eq!(call(&run, device(), w(words)), E_NOTIMPL);
+            view_at_address_refusal(true, true, device(), w(words))
+        };
+        let before = descriptor;
+        let form = refused([at(&desc), at(&other_form), d]);
+        assert_eq!(form, Refused::Form);
+        assert!(slot_unserved(d), "noted unserved");
+        let no_descriptor = refused([at(&desc), at(&view), 0]);
+        assert_eq!(no_descriptor, Refused::Descriptor);
+        assert_eq!(descriptor, before);
+        let buffer = [0u32; 6];
+        let (plain, view) = (resource_desc(24), view_desc(6, 0, address(&buffer) as u64));
+        assert_eq!(call(&run, device(), w([at(&plain), at(&view), d])), S_OK);
+        assert!(BufferView::from_descriptor(&descriptor).is_some());
+        assert_eq!(told(), []);
+    }
+
+    #[test]
+    fn a_served_view_at_an_address_says_what_was_made() {
+        let desc = texture_desc(BC7_UNORM, 1, 7);
+        let view = texture_view_desc_at(BC7_UNORM, TARGET_AT);
+        let texture = TextureView::at_address(&desc, &view).unwrap();
+        assert_eq!(
+            at_address_line(&Made::Texture(texture), 0x1000),
+            "shader resource view 0x1000 -> no resource, format 0x62, image at 0xd5f060000, \
+             64x64, levels 0 to 0"
+        );
+        let buffer = BufferView::checked(&resource_desc(24), &view_desc(6, 0, BUFFER_AT));
+        let buffer = Made::Buffer(buffer.unwrap());
+        assert_eq!(at_address_line(&buffer, 0x1000), "buffer view");
     }
 
     #[test]

@@ -93,6 +93,15 @@ fn read(paired: bool, offset: u32) -> ImageUse {
     ImageUse {
         site,
         stored: false,
+        sampled: false,
+    }
+}
+
+/// [`read`]'s image, read by `image_sample` alone.
+fn sampled(paired: bool, offset: u32) -> ImageUse {
+    ImageUse {
+        sampled: true,
+        ..read(paired, offset)
     }
 }
 
@@ -122,7 +131,7 @@ fn the_title_shaped_sample_lowers_to_loads_of_its_image() {
     assert!(!own.contains("Sample"), "no host sampler: {own}");
     assert!(own.contains("Texture2D<float4> image0 : register(t7);"));
     assert!(lowered.approximations().contains(&"image_sample"));
-    assert_eq!(lowered.images(), [read(false, 0x20)]);
+    assert_eq!(lowered.images(), [sampled(false, 0x20)]);
     assert!(analytic(&lowered));
     assert!(!refusals(&lowered).contains(&DESCRIPTOR_NOT_TRACED));
 }
@@ -132,7 +141,7 @@ fn a_t_sharp_through_a_launch_pair_names_both_halves() {
     let mut program = title_shaped(&[]);
     program.retain(|&w| w != HIGH_ZERO);
     let lowered = pixel(&program);
-    assert_eq!(lowered.images(), [read(true, 0x20)]);
+    assert_eq!(lowered.images(), [sampled(true, 0x20)]);
 }
 
 #[test]
@@ -334,6 +343,29 @@ fn each_access_declares_its_image_read_or_stored_to_and_is_counted() {
     assert!(refusals(&accessing(&SAMPLE)).contains(&LOD_FROM_QUAD));
 }
 
+#[test]
+fn an_access_with_a_sampler_asks_whether_its_t_sharp_has_several_levels() {
+    // BASE_LEVEL and LAST_LEVEL of the T# in s[4:11], MIN_LOD and the two
+    // biases of the S# in s[16:19].
+    let several = "bool several = ((levels >> 12u) & 15u) != ((levels >> 16u) & 15u);\n";
+    let moved = " && ((ld(17u) & 4095u) | (ld(18u) & 1048575u)) != 0u";
+    for (access, moved, refused) in [
+        (SAMPLE, "", 2),
+        (SAMPLE_LZ, moved, 1),
+        (GATHER_LZ, moved, 1),
+    ] {
+        let own = accessing(&access).program;
+        let stop = format!("if (refused == 0u && several{moved})\n{{\nrefused = {refused}u;\n}}\n");
+        let asked = format!("uint levels = ld(7u);\n{several}{stop}");
+        // After whether its image is given.
+        let given = own.find("image_given(0u, 4u, dims)").expect("asked");
+        assert!(own[given..].contains(&asked), "{own}");
+    }
+    for access in [LOAD, STORE] {
+        assert!(!accessing(&access).program.contains("several"));
+    }
+}
+
 /// `s_load_dwordx8 s[4:11], s[0:1], offset`.
 fn load_t(offset: u32) -> [u32; 2] {
     [LOAD_T[0], 0xfa00_0000 | offset]
@@ -343,6 +375,22 @@ fn load_t(offset: u32) -> [u32; 2] {
 fn in_turn(accesses: &[(u32, [u32; 2])]) -> Vec<u32> {
     let one = |&(offset, access)| [load_t(offset), access].concat();
     accesses.iter().flat_map(one).collect()
+}
+
+/// What this proves: an image is `sampled` only when each access of it is
+/// an `image_sample`, in either order.
+#[test]
+fn an_image_read_by_another_access_too_is_not_sampled_alone() {
+    let lowered = accessing(&in_turn(&[
+        (0x20, SAMPLE),
+        (0x40, SAMPLE),
+        (0x40, LOAD),
+        (0x60, SAMPLE_LZ),
+        (0x60, SAMPLE),
+        (0x20, SAMPLE),
+    ]));
+    let images = [sampled(false, 0x20), read(false, 0x40), read(false, 0x60)];
+    assert_eq!(lowered.images(), images);
 }
 
 #[test]

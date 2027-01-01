@@ -953,18 +953,32 @@ fn sampled_texels() -> Vec<[u32; CHANNELS]> {
         .collect()
 }
 
-/// A texture of `texels`, rows of `width` by `height` of them in `format`,
-/// each as many of the dwords, made with `flags`, uploaded on `gpu`'s queue
-/// and left in the state `after`.
+/// [`texture_of_levels`] of one level.
 pub(super) fn texture_of(
     gpu: &GpuContext,
     texels: &[u32],
+    size: (u32, u32),
+    format: DXGI_FORMAT,
+    how: (D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATES),
+) -> ID3D12Resource {
+    texture_of_levels(gpu, &[texels], size, format, how)
+}
+
+/// A texture of `levels` in `format`, each as many of the dwords in rows,
+/// level 0 of `width` by `height` texels, made with `flags`, uploaded on
+/// `gpu`'s queue and left in the state `after`.
+pub(super) fn texture_of_levels(
+    gpu: &GpuContext,
+    levels: &[&[u32]],
     (width, height): (u32, u32),
     format: DXGI_FORMAT,
     (flags, after): (D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATES),
 ) -> ID3D12Resource {
     let device = gpu.device();
-    let desc = texture_desc(width, height, format, flags);
+    let desc = D3D12_RESOURCE_DESC {
+        MipLevels: levels.len() as u16,
+        ..texture_desc(width, height, format, flags)
+    };
     let texture = committed(
         device,
         D3D12_HEAP_TYPE_DEFAULT,
@@ -973,54 +987,57 @@ pub(super) fn texture_of(
         None,
     )
     .unwrap();
-    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-    let mut total = 0u64;
-    // SAFETY: out pointers are to locals.
-    unsafe {
-        device.GetCopyableFootprints(
-            &desc,
-            0,
-            1,
-            0,
-            Some(&mut footprint),
-            None,
-            None,
-            Some(&mut total),
-        )
-    };
-    let pitch = footprint.Footprint.RowPitch as usize / 4;
-    let mut dwords = vec![0u32; total as usize / 4];
-    for (y, row) in texels
-        .chunks_exact(texels.len() / height as usize)
-        .enumerate()
-    {
-        dwords[y * pitch..][..row.len()].copy_from_slice(row);
-    }
-    let upload = uploaded(device, &dwords);
     let allocator: ID3D12CommandAllocator =
         unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
     let list: ID3D12GraphicsCommandList =
         unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
             .unwrap();
-    let to = D3D12_TEXTURE_COPY_LOCATION {
-        // Borrowed pointers: not released when the locations drop.
-        pResource: unsafe { std::mem::transmute_copy(&texture) },
-        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            SubresourceIndex: 0,
-        },
-    };
-    let from = D3D12_TEXTURE_COPY_LOCATION {
-        pResource: unsafe { std::mem::transmute_copy(&upload) },
-        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            PlacedFootprint: footprint,
-        },
-    };
-    // SAFETY: the texture and the upload buffer live until the GPU has
-    // run the list.
+    let mut uploads = Vec::new();
+    for (level, texels) in (0..).zip(levels) {
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total = 0u64;
+        // SAFETY: out pointers are to locals.
+        unsafe {
+            device.GetCopyableFootprints(
+                &desc,
+                level,
+                1,
+                0,
+                Some(&mut footprint),
+                None,
+                None,
+                Some(&mut total),
+            )
+        };
+        let pitch = footprint.Footprint.RowPitch as usize / 4;
+        let mut dwords = vec![0u32; total as usize / 4];
+        let rows = texels.chunks_exact(texels.len() / footprint.Footprint.Height as usize);
+        for (y, row) in rows.enumerate() {
+            dwords[y * pitch..][..row.len()].copy_from_slice(row);
+        }
+        let upload = uploaded(device, &dwords);
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            // Borrowed pointers: not released when the locations drop.
+            pResource: unsafe { std::mem::transmute_copy(&texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: level,
+            },
+        };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(&upload) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: footprint,
+            },
+        };
+        // SAFETY: the texture and the upload buffers live until the GPU has
+        // run the list.
+        unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        uploads.push(upload);
+    }
+    // SAFETY: as above.
     unsafe {
-        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
         list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, after)]);
         list.Close().unwrap();
     }

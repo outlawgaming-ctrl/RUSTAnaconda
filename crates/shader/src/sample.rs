@@ -13,9 +13,11 @@
 //! `Texture2D.Load`, in host single floats in the interpreter's order of
 //! operations ([`image_text`]). A load, a store and the level-zero sample
 //! and gather do the same without the footprint; a store writes the image
-//! as an `RWTexture2D`. Where the lowering cannot know what the interpreter
-//! does, it stops by name: the refusals below are the lowering's own, as
-//! `emit::NO_CALLEE` is.
+//! as an `RWTexture2D`. The image bound is the T#'s base level alone: of a
+//! T# of several, an `image_sample` stops, a load and the level-zero sample
+//! and gather read that level, and a store is given no image. Where the
+//! lowering cannot know what the interpreter does, it stops by name: the
+//! refusals below are the lowering's own, as `emit::NO_CALLEE` is.
 //!
 //! The rule for the coordinates ([`coordinates`]) is the interpreter's
 //! ([`anaconda_wave::input::Tag`]) made static, and stricter: it holds
@@ -98,7 +100,15 @@ pub(crate) fn facts(
         let stored = access.op == ImageOp::Store;
         if writable || !stored {
             let site = sources.site(at, access.texture);
-            named.push((at, access, site.map(|site| ImageUse { site, stored })));
+            named.push((
+                at,
+                access,
+                site.map(|site| ImageUse {
+                    site,
+                    stored,
+                    sampled: false,
+                }),
+            ));
         }
     }
     // Its accesses are refused, so the host is not asked for it either.
@@ -133,6 +143,10 @@ pub(crate) fn facts(
         .iter()
         .map(|(at, access, image)| (*at, image.and_then(|image| traced(*at, access, image))))
         .collect();
+    for image in &mut uses {
+        let mut of_it = named.iter().filter(|(.., named)| *named == Ok(*image));
+        image.sampled = of_it.all(|(_, access, _)| access.op == ImageOp::Sample);
+    }
     ImageFacts { uses, accesses }
 }
 

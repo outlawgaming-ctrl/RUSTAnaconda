@@ -383,6 +383,16 @@ fn a_store_keeps_the_channels_its_format_holds() {
     for (format, _) in STORED_FORMATS {
         assert!(KNOWN_FORMATS.contains(&format), "{format}");
     }
+    // The known formats no store runs to: 8_8_8_8_SRGB and the blocks.
+    let read_only = [130, 169, 170, 173, 174, 175, 176, 177, 178, 181, 182];
+    assert_eq!(KNOWN_FORMATS.len(), STORED_FORMATS.len() + read_only.len());
+    for format in read_only {
+        let t = Texture { format, ..t };
+        for op in [ImageOp::Sample, ImageOp::SampleZero, ImageOp::Load] {
+            assert_eq!(t.check_op(op), Ok(()), "{format} {op:?}");
+        }
+        assert_eq!(t.check_op(ImageOp::Store), Err(TEXTURE_FORM), "{format}");
+    }
 }
 
 #[test]
@@ -477,7 +487,7 @@ fn a_gather_gives_one_channel_of_four_texels_from_the_lower_left_round() {
 
 #[test]
 fn each_access_is_refused_by_name_and_writes_nothing() {
-    let several = t_words(WIDTH, HEIGHT, [4, 5, 6, 7], (0, 1), 9);
+    let backwards = t_words(2 * WIDTH, 2 * HEIGHT, [4, 5, 6, 7], (1, 0), 9);
     let array = t_words(WIDTH, HEIGHT, [4, 5, 6, 7], (0, 0), 13);
     let mut named = BTreeSet::new();
     for line in ALL {
@@ -499,11 +509,7 @@ fn each_access_is_refused_by_name_and_writes_nothing() {
         access("no image", NOT_GIVEN, &|wave| wave.images.clear());
         access("another T#", NOT_GIVEN, &|wave| wave.sgprs[T_SGPR + 7] ^= 1);
         access("an array", TEXTURE_FORM, &through(array));
-        let levels = match line == SAMPLE {
-            true => launch::LOD_FROM_QUAD,
-            false => LEVELS,
-        };
-        access("several levels", levels, &through(several));
+        access("levels out of order", TEXTURE_FORM, &through(backwards));
         if line != LOAD && line != STORE {
             access("a depth compare", SAMPLER_FORM, &|wave| {
                 wave.sgprs[S_SGPR] |= 1 << 12
@@ -519,4 +525,97 @@ fn each_access_is_refused_by_name_and_writes_nothing() {
         run(&mut idle, line).unwrap();
     }
     assert_eq!(named.len(), 6);
+}
+
+/// `wave` with its image given for a T# of levels 1 to 3 instead: the test
+/// image's size is level 1's alone, each of its sides rounded down.
+fn of_several_levels(mut wave: Wave64) -> Wave64 {
+    let t = t_words(2 * WIDTH + 1, 2 * HEIGHT + 1, [4, 5, 6, 7], (1, 3), 9);
+    wave.sgprs[T_SGPR..T_SGPR + 8].copy_from_slice(&t);
+    wave.images = vec![image(t, WIDTH, HEIGHT)];
+    wave
+}
+
+/// Where `line` reads a texel inside the image, or stores one.
+fn inside(line: Line) -> Wave64 {
+    match line == LOAD || line == STORE {
+        true => placed(|lane| (lane as u32 % WIDTH, 1)),
+        false => between(|lane| ((lane % 3) as f32, 0.0)),
+    }
+}
+
+#[test]
+fn a_load_and_the_level_zero_reads_take_the_base_level_of_several() {
+    for line in [LOAD, SAMPLE_LZ, GATHER_LZ] {
+        let mut one = inside(line);
+        let mut several = of_several_levels(one.clone());
+        run(&mut one, line).unwrap();
+        run(&mut several, line).unwrap();
+        assert!(results(&several) == results(&one), "{}", line.0);
+        assert_ne!(one.vgpr(4, 5), UNTOUCHED, "{}", line.0);
+
+        // An image of level 0's size is not the one read.
+        let mut wrong = several;
+        let t = wrong.images[0].t;
+        wrong.images = vec![image(t, 2 * WIDTH + 1, 2 * HEIGHT + 1)];
+        refused(wrong, line, NOT_GIVEN, line.0);
+    }
+    for (line, why) in [(SAMPLE, launch::LOD_FROM_QUAD), (STORE, LEVELS)] {
+        let wave = of_several_levels(inside(line));
+        let before = wave.images.clone();
+        let mut ran = wave.clone();
+        assert_eq!(refusal(run(&mut ran, line)), why, "{}", line.0);
+        assert!(ran.images == before);
+        refused(wave, line, why, line.0);
+    }
+}
+
+#[test]
+fn an_s_sharp_that_moves_the_level_is_refused_for_several_levels_alone() {
+    let with = |mut wave: Wave64, (word, bits): (usize, u32)| {
+        wave.sgprs[S_SGPR + word] |= bits;
+        wave
+    };
+    for line in [SAMPLE_LZ, GATHER_LZ] {
+        let mut plain = inside(line);
+        run(&mut plain, line).unwrap();
+        // The least and the largest of MIN_LOD, LOD_BIAS and LOD_BIAS_SEC.
+        for moved in [
+            (1, 1),
+            (1, 1 << 11),
+            (2, 1),
+            (2, 1 << 13),
+            (2, 1 << 14),
+            (2, 1 << 19),
+        ] {
+            let case = format!("{}, {moved:x?}", line.0);
+            let wave = with(inside(line), moved);
+            let mut one = wave.clone();
+            run(&mut one, line).unwrap();
+            assert!(results(&one) == results(&plain), "{case}");
+
+            let several = of_several_levels(wave);
+            refused(several.clone(), line, SAMPLER_FORM, &case);
+            // After the image is looked for, before the coordinates are.
+            let mut none = several.clone();
+            none.images.clear();
+            refused(none, line, NOT_GIVEN, &case);
+            let mut nan = several;
+            nan.set_vgpr(1, 0, f32::NAN.to_bits());
+            refused(nan, line, SAMPLER_FORM, &case);
+        }
+        // What does not move level 0: MAX_LOD, PERF_MIP and PERF_Z, each mip
+        // filter and MIP_POINT_PRECLAMP.
+        for still in [
+            (1, 0xfff << 12),
+            (1, 0xff << 24),
+            (2, 1 << 26),
+            (2, 2 << 26),
+            (2, 1 << 28),
+        ] {
+            let mut wave = of_several_levels(with(inside(line), still));
+            run(&mut wave, line).unwrap();
+            assert!(results(&wave) == results(&plain), "{}, {still:x?}", line.0);
+        }
+    }
 }
