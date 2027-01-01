@@ -112,27 +112,31 @@ pub fn run(
         ));
     }
     let at = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
-    let file = std::fs::read(path).map_err(|e| at(&e))?;
-    let exe = Executable::parse(&file).map_err(|e| at(&e))?;
-    let host = HostIsa::detect();
-    let scanned = scan(&exe, &Caps::default()).map_err(|e| at(&e))?;
-    let plan = plan::build(&exe, &scanned, &host).map_err(|e| at(&e))?;
-    let table = anaconda_api::table(exe.imports.iter().chain(&exe.delay_imports));
     let stubs = Arc::new(StubLog::with_sink(policy, sink));
     let hatches = Arc::new(HatchTally::new());
-    let patching = Patching {
-        plan: &plan,
-        host: &host,
+    // In a block: the file, its scan and its plan are some 115 MiB, and
+    // nothing reads them once the image is laid out (§12.4 step 78).
+    let mut loaded = {
+        let file = std::fs::read(path).map_err(|e| at(&e))?;
+        let exe = Executable::parse(&file).map_err(|e| at(&e))?;
+        let host = HostIsa::detect();
+        let scanned = scan(&exe, &Caps::default()).map_err(|e| at(&e))?;
+        let plan = plan::build(&exe, &scanned, &host).map_err(|e| at(&e))?;
+        let table = anaconda_api::table(exe.imports.iter().chain(&exe.delay_imports));
+        let patching = Patching {
+            plan: &plan,
+            host: &host,
+        };
+        load(
+            &exe,
+            &table,
+            placement,
+            &patching,
+            Arc::clone(&stubs),
+            Arc::clone(&hatches),
+        )
+        .map_err(|e| at(&e))?
     };
-    let mut loaded = load(
-        &exe,
-        &table,
-        placement,
-        &patching,
-        Arc::clone(&stubs),
-        Arc::clone(&hatches),
-    )
-    .map_err(|e| at(&e))?;
     if let Some(dir) = game_dir {
         loaded.set_game_dir(dir);
     }
