@@ -20,14 +20,18 @@
 //! barriers, run in groups of one, two and two and a partial third wave
 //! as `anaconda_wave::group::Group` runs them, in both lowerings, by FXC
 //! and by DXC (§12.4 step 35).
+//! Dispatches of groups in x, y and z, of threads in one to three
+//! dimensions, launch and run each thread as the interpreter does
+//! (§12.4 step 82).
 
 use super::{compile, run_writing, turn, wide_root_signature};
 use crate::corpus::compute::{
-    appended, counted_by_reason, head, interpreted_groups, interpreted_threads, interpreted_within,
-    many_instances, region_images, region_wave, regions_interpreted_within, stopped_by_reason,
-    Group, APPEND_ENTRIES, GROUPS, GROUP_APPENDS, GROUP_EXCHANGE, GROUP_FLAGS, GROUP_GATHERS,
-    GROUP_PAIRS, GROUP_SGPR, GROUP_STOPS, GROUP_WAITS, GROUP_WAITS_STEP_LIMIT, GROUP_WRITES,
-    LAST_REGION_COPY, REFUSED_SINE, REGIONS, THREE_REGION_WRITES,
+    appended, counted_by_reason, grid_program, head, interpreted_grid, interpreted_groups,
+    interpreted_threads, interpreted_within, many_instances, region_images, region_wave,
+    regions_interpreted_within, stopped_by_reason, Group, APPEND_ENTRIES, GRIDS, GROUPS,
+    GROUP_APPENDS, GROUP_EXCHANGE, GROUP_FLAGS, GROUP_GATHERS, GROUP_PAIRS, GROUP_SGPR,
+    GROUP_STOPS, GROUP_WAITS, GROUP_WAITS_STEP_LIMIT, GROUP_WRITES, LAST_REGION_COPY, REFUSED_SINE,
+    REGIONS, THREE_REGION_WRITES,
 };
 use crate::corpus::{memory, STEP_LIMIT};
 use anaconda_d3d12::gpu::blit::blob_bytes;
@@ -38,17 +42,17 @@ use anaconda_harness::{require_dxc, require_gpu};
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_shader::{
     lower_compute, lower_compute_shared, lower_compute_wide, memory_image, shape_table_entries,
-    DrawStop, Lowered, Region, Stop, COMPUTE_REGIONS, ENTRY, FXC_SHAPE_ENTRIES, PROFILE,
+    DrawStop, GroupForm, Lowered, Region, Stop, COMPUTE_REGIONS, ENTRY, FXC_SHAPE_ENTRIES, PROFILE,
     STATIC_SHAPE_BYTES,
 };
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::memory::Memory;
 use anaconda_wave::{Wave64, LANES};
 
-/// `lowered`'s compute entry for groups of `threads` threads, compiled
-/// by FXC.
-fn fxc_code(lowered: &Lowered, threads: usize) -> Vec<u8> {
-    let code = compile(&lowered.compute_waves(threads).unwrap(), PROFILE).unwrap();
+/// `lowered`'s compute entry for groups of the form `group`, compiled by
+/// FXC.
+fn fxc_code(lowered: &Lowered, group: impl Into<GroupForm>) -> Vec<u8> {
+    let code = compile(&lowered.compute_waves(group).unwrap(), PROFILE).unwrap();
     blob_bytes(&code).to_vec()
 }
 
@@ -59,21 +63,29 @@ fn fxc_code(lowered: &Lowered, threads: usize) -> Vec<u8> {
 /// group SGPR is [`GROUP_SGPR`]. The states it starts from are zero: the
 /// entry fills each itself.
 fn pass(gpu: &GpuContext, lowered: &Lowered, code: &[u8]) -> [Vec<u32>; 3] {
-    group_pass(gpu, lowered, code, 1)
+    group_pass(gpu, lowered, code, 1, [GROUPS, 1, 1])
 }
 
-/// As [`pass`], of a group entry whose groups are `waves` waves: the
-/// `waves` buffer holds as many states a group (§12.4 step 35).
-fn group_pass(gpu: &GpuContext, lowered: &Lowered, code: &[u8], waves: usize) -> [Vec<u32>; 3] {
+/// As [`pass`], of a dispatch of `dispatched` groups in x, y and z of a
+/// group entry whose groups are `waves` waves: the `waves` buffer holds as
+/// many states a group (§12.4 step 35).
+fn group_pass(
+    gpu: &GpuContext,
+    lowered: &Lowered,
+    code: &[u8],
+    waves: usize,
+    dispatched: [u32; 3],
+) -> [Vec<u32>; 3] {
     let given = lowered.memory_regions();
     let root = wide_root_signature(gpu, given);
     let memory = memory();
     let mut regions = [Region::NONE; COMPUTE_REGIONS];
     regions[0] = Region::of(&memory);
-    let launch = lowered
-        .layout
-        .compute_launch(&head(), &regions[..given], 0, GROUP_SGPR);
-    let groups = GROUPS as usize;
+    let launch =
+        lowered
+            .layout
+            .compute_launch(&head(), &regions[..given], 0, GROUP_SGPR, dispatched);
+    let groups = dispatched.iter().product::<u32>() as usize;
     let before = vec![0; groups * waves * lowered.layout.wave_dwords()];
     let image = memory_image(&memory);
     // A wide entry reports a missed address after its stop slots (§12.4
@@ -317,9 +329,10 @@ fn regions_as_interpreted(program: &[u32], lowering: fn(&[u32], u32) -> Lowered,
     let wave = region_wave();
     let before = lowered.layout.store(&wave);
     // The state entry reads only the block's tail: its regions' headers.
-    let launch = lowered
-        .layout
-        .compute_launch(&Wave64::new(), &REGIONS[..regions], 0, GROUP_SGPR);
+    let launch =
+        lowered
+            .layout
+            .compute_launch(&Wave64::new(), &REGIONS[..regions], 0, GROUP_SGPR, [1; 3]);
     let mut images = region_images();
     images[0].extend(PAST_FIRST);
     let bound: Vec<&[u32]> = images[..regions].iter().map(Vec::as_slice).collect();
@@ -529,7 +542,7 @@ fn group_passes_as_interpreted(gpu: &GpuContext, compile: impl Fn(&str) -> Vec<u
             for threads in GROUP_PASS_THREADS {
                 let code = compile(&lowered.compute_waves(threads).unwrap());
                 let waves = threads.div_ceil(LANES);
-                let passed = group_pass(gpu, &lowered, &code, waves);
+                let passed = group_pass(gpu, &lowered, &code, waves, [GROUPS, 1, 1]);
                 let interpreted = interpreted_groups(program, threads, step_limit);
                 compared(&lowered, &passed, interpreted);
             }
@@ -557,4 +570,23 @@ fn a_group_pass_compiled_by_dxc_leaves_what_the_group_interpreter_does() {
     let dxc = require_dxc!(dxc::loaded());
     let target = dxc_profile(PROFILE).unwrap();
     group_passes_as_interpreted(&gpu, |hlsl| dxc.compile(hlsl, ENTRY, target).unwrap());
+}
+
+/// What this proves (§12.4 step 82): each thread of a dispatch of groups
+/// in x, y and z is launched with the numbers the interpreter gives it,
+/// and stores where the interpreter's does, by FXC.
+#[test]
+fn a_pass_of_groups_in_y_and_z_leaves_what_the_interpreter_does() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    for (form, groups) in GRIDS {
+        let program = grid_program(form, groups);
+        let lowered = lower_compute(&program, STEP_LIMIT);
+        let waves = form.threads_in_all().div_ceil(LANES);
+        let passed = group_pass(&gpu, &lowered, &fxc_code(&lowered, form), waves, groups);
+        let interpreted = interpreted_grid(&program, form, groups, STEP_LIMIT);
+        compared(&lowered, &passed, interpreted);
+    }
 }

@@ -5,7 +5,7 @@
 
 use super::{memory, ENDPGM, STEP_LIMIT};
 use anaconda_shader::{DrawStop, Region, Stop, COMPUTE_REGIONS, LDS_ASSUMED_BYTES};
-use anaconda_wave::compute::{launch, GROUP_THREADS};
+use anaconda_wave::compute::{launch, GroupForm, GROUP_THREADS};
 use anaconda_wave::group::Group as GroupWaves;
 use anaconda_wave::memory::{Memory, DWORD_BYTES};
 use anaconda_wave::{Error, Wave64};
@@ -244,6 +244,92 @@ pub const GROUP_WAITS: &[u32] = &[
     0x0200_0001,
     0xbf81_0000,
 ];
+
+/// Dispatches whose threads each store at a dword of their own in the
+/// worlds' memory (docs/shader-draw-form.md §12.4 step 82): the form of a
+/// group, then the groups in x, y and z. Threads of a partial wave, of one
+/// wave and of two over every dimension; threads in x alone in groups of
+/// y; and groups in z of a program not given their number in z, each of
+/// which stores what the others do.
+pub const GRIDS: [(GroupForm, [u32; 3]); 5] = [
+    (grid([4, 2, 2], [true; 3]), [2, 4, 2]),
+    (grid([8, 8, 1], [true, true, false]), [2, 2, 1]),
+    (grid([8, 4, 4], [true; 3]), [1, 2, 1]),
+    (grid([64, 1, 1], [true, true, false]), [1, 4, 1]),
+    (grid([4, 8, 1], [true, true, false]), [2, 2, 3]),
+];
+
+/// Groups of `threads` threads given all of a thread's numbers and the
+/// `group_numbers`.
+const fn grid(threads: [usize; 3], group_numbers: [bool; 3]) -> GroupForm {
+    GroupForm {
+        threads,
+        thread_numbers: 3,
+        group_numbers,
+    }
+}
+
+/// `v_lshl_add_u32 v<dst>, <src0>, <shift>, v<src2>`.
+pub fn lshl_add(dst: u32, src0: u32, shift: u32, src2: u32) -> [u32; 2] {
+    const INLINE_ZERO: u32 = 128;
+    [
+        0xd746_0000 | dst,
+        src0 | (INLINE_ZERO + shift) << 9 | (VGPR_SOURCE + src2) << 18,
+    ]
+}
+
+/// The program of one of the [`GRIDS`]: builds [`GROUP_WRITES`]'
+/// descriptor in s[0:3], adds to each thread's numbers in v0 to v2 those
+/// of its group, from s4, times the threads of a group (v3 to v5), waits
+/// at a barrier, which runs a group's waves together, and stores the three
+/// in one dword (v7) at the dword of the thread's place in the dispatch,
+/// counted along x, then y, then z (v6). Every count is a power of two.
+pub fn grid_program(form: GroupForm, groups: [u32; 3]) -> Vec<u32> {
+    let threads = form.threads.map(|n| n as u32);
+    let [wide, high, _] = [0, 1, 2].map(|axis| threads[axis] * groups[axis]);
+    let mut program = GROUP_WRITES[..7].to_vec();
+    let mut sgpr = u32::from(GROUP_SGPR);
+    for axis in 0..3 {
+        let (number, thread) = (3 + axis as u32, axis as u32);
+        if form.group_numbers[axis] {
+            program.extend(lshl_add(number, sgpr, threads[axis].ilog2(), thread));
+            sgpr += 1;
+        } else {
+            program.push(vop2(V_ADD_NC_U32, number, 128, thread));
+        }
+    }
+    let (x, y, z) = (3, VGPR_SOURCE + 4, VGPR_SOURCE + 5);
+    program.extend(lshl_add(6, y, wide.ilog2(), x));
+    program.extend(lshl_add(6, z, (wide * high).ilog2(), 6));
+    program.push(0x340c_0c82); // v_lshlrev_b32 v6, 2, v6
+    program.extend(lshl_add(7, y, 8, x));
+    program.extend(lshl_add(7, z, 16, 7));
+    program.push(0xbf8a_0000); // s_barrier
+    program.extend([0xe070_1000, 0x8000_0706]); // buffer_store_dword v7, v6, s[0:3], 0 offen
+    program.push(ENDPGM);
+    program
+}
+
+/// What one of the [`GRIDS`] leaves in the memory's first dwords: each
+/// thread's numbers in the dispatch, x in the low byte, then y, then z.
+pub fn grid_stored(form: GroupForm, groups: [u32; 3]) -> Vec<u32> {
+    let size = [0, 1, 2].map(|axis| {
+        let groups = if form.group_numbers[axis] {
+            groups[axis]
+        } else {
+            1
+        };
+        form.threads[axis] as u32 * groups
+    });
+    let mut stored = Vec::new();
+    for z in 0..size[2] {
+        for y in 0..size[1] {
+            stored.extend((0..size[0]).map(|x| x | y << 8 | z << 16));
+        }
+    }
+    stored
+}
+
 /// The VOP2 opcode field's shift.
 const VOP2_OP_SHIFT: u32 = 25;
 /// The VOP2 destination field's shift.
@@ -345,23 +431,37 @@ pub fn interpreted_within(
     (waves, memory)
 }
 
-/// Each group of a pass of `program` in groups of `threads` threads, run
-/// as `anaconda_wave::group::Group` runs one, the groups in order on one
-/// memory, each wave stopped after `step_limit` steps: each wave as
-/// launched, as run and how its run ended, in the order of their states
-/// in the pass (group by group, wave by wave); and the memory after.
+/// Each group of a pass of `program` in groups of `threads` threads in x,
+/// run as [`interpreted_grid`] runs them.
 pub fn interpreted_groups(
     program: &[u32],
     threads: usize,
     step_limit: u32,
 ) -> (Vec<Group>, Memory) {
+    interpreted_grid(program, threads.into(), [GROUPS, 1, 1], step_limit)
+}
+
+/// Each group of a dispatch of `program` of `groups` groups of the form
+/// `form`, run as `anaconda_wave::group::Group` runs one, the groups in
+/// order, along x, then y, then z, on one memory, each wave stopped after
+/// `step_limit` steps: each wave as launched, as run and how its run
+/// ended, in the order of their states in the pass (group by group, wave
+/// by wave); and the memory after.
+pub fn interpreted_grid(
+    program: &[u32],
+    form: GroupForm,
+    [groups_x, groups_y, groups_z]: [u32; 3],
+    step_limit: u32,
+) -> (Vec<Group>, Memory) {
     let lds_dwords = (LDS_ASSUMED_BYTES / DWORD_BYTES as u32) as usize;
     let mut memory = memory();
     let mut waves = Vec::new();
-    for group in 0..GROUPS {
+    let along_x = |y, z| (0..groups_x).map(move |x| [x, y, z]);
+    let numbers = (0..groups_z).flat_map(|z| (0..groups_y).flat_map(move |y| along_x(y, z)));
+    for group in numbers {
         let mut from = head();
         from.memory = memory.clone();
-        let mut ran = GroupWaves::launch(&from, GROUP_SGPR.into(), group, threads, lds_dwords);
+        let mut ran = GroupWaves::launch(&from, GROUP_SGPR.into(), group, form, lds_dwords);
         let launched = ran.waves.clone();
         let ended = ran.run(program, u64::from(step_limit));
         memory = ran.waves[0].memory.clone();

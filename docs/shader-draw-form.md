@@ -2555,7 +2555,8 @@ compute, and drawn from what the waves exported.
    order. Every host refuses it as `Compute` until the host pass (C4), so
    `Compute` splits into those names and no other count changes. A group
    in y or z is handed on as the title gave it: the launch sets one group
-   number, so C4 must refuse or launch it. Proof: compiled and unit tested
+   number, so C4 must refuse or launch it (refused in step 9, launched
+   since step 82). Proof: compiled and unit tested
    (the entry and each refusal from containers built in the tests, the
    threads' read and its edges, the decode, the refusal order through a
    fake host, `Unresolved::ALL`; the group-shared stop and the indirect
@@ -2565,8 +2566,8 @@ compute, and drawn from what the waves exported.
    resolver makes a decoded dispatch. Title memory's placed buffers
    allow unordered access beside cross-adapter use, so a dispatch writes
    the title's bytes in place. A group in y or z is refused
-   (`ComputeGroups`, after `ComputeIndirect`). The api keeps each made
-   compute entry and hands it to the host once
+   (`ComputeGroups`, after `ComputeIndirect`; made since step 82). The
+   api keeps each made compute entry and hands it to the host once
    (`Descriptions::compute`; since step 76, what lowers it); a compute
    pipeline whose entry is not made counts `Hatch::PipelineMissing` where
    the run's GPU makes pipelines at creation.
@@ -2581,8 +2582,9 @@ compute, and drawn from what the waves exported.
    and runs the dispatch in passes of at
    most `COMPUTE_GROUPS_PER_PASS` (128, as many waves as a mesh pass;
    proposed, not measured), each with its own launch block
-   (`compute_pass_launch`: the SGPRs, the region, the pass's first group
-   and the group's SGPR; `Arguments` when the ring is full), in the
+   (`compute_pass_launches` since step 82: the SGPRs, the region, the
+   pass's first group and the group's SGPR; `Arguments` when the ring is
+   full), in the
    resolver's one `waves` buffer, grown to the largest pass. Around the
    passes the region goes from the common state to unordered access and
    back after a UAV barrier, so later reads see the writes; `waves` takes
@@ -2721,7 +2723,8 @@ compute, and drawn from what the waves exported.
    compute program's user-SGPR rows start at s4, not s8
    (`launch::compute_stage`; draws keep `stage` and s8), as the title's
    compute programs' code reads them; the group's number is in the SGPR
-   after the user SGPRs and the thread's in v0. Device method 19, the
+   after the user SGPRs and the thread's in v0 (since step 82 also those
+   in y and z, after them). Device method 19, the
    PC's `CreateUnorderedAccessView(resource, counter, description,
    handle)`, is served for a buffer the host made over title memory with
    no counter and a structured, raw or typed buffer description: the
@@ -2802,7 +2805,8 @@ compute, and drawn from what the waves exported.
    mesh's are. The queue finds the logged, mesh and made dispatches'
    tables in one fold of each list (`table::wanted_tables`) and reads a
    made program's dispatch tables only where replay may make it: not
-   after a mark, not a direct one of groups in y or z, not an indirect
+   after a mark, not a direct one of groups in y or z (since step 82, of
+   more groups in all than are made), not an indirect
    one whose argument was not found or that a copy marked. Indirect mesh
    arguments past the first 16 are read for the non-zero log only once a
    dispatch was made in the run, and each buffer is noted in the write
@@ -2820,7 +2824,8 @@ compute, and drawn from what the waves exported.
    Not run on Windows CI, WARP or in the game from this change.
 16. Built, interpreter and lowering only (after run 226 plan, PR 2): a
    partial wave. A compute group of 1 to 64 threads in x
-   (`[n, 1, 1]`) gets its entry; y or z above 1 stays undescribed, and
+   (`[n, 1, 1]`) gets its entry; y or z above 1 stays undescribed (until
+   step 82), and
    more than 64 threads stays group shared, as in step 8.
    `anaconda_wave::compute::launch` takes the group's thread count and
    launches EXEC as its first `n` lanes (`launch_exec`);
@@ -7988,3 +7993,129 @@ compute, and drawn from what the waves exported.
     followed a bind of a pipeline whose pixel entry was not made
     (`attribute 8 is not linked`), so making these draws needs that solved
     too, besides reading their 16 or 20 bytes in command order.
+82. Built, compute thread groups and dispatches in y and z. A compute
+    program got an entry only when its thread group was one dimension in x,
+    and a dispatch ran only when its groups were. Of the 982 compute
+    programs of the 3D scene that run 334 refused, 348 were refused for
+    their thread group (8x8x1, 8x4x1, 16x16x1, 4x4x4 and others) and 17 for
+    groups in y. The whole run counted 274,572 `ComputeUndescribed` and
+    13,880 `ComputeGroups` refusals. By their records, 643 more of the run's
+    2,682 compute programs pass these checks now.
+
+    **What the record says.** A compute record's dword at +0x78 is the
+    hardware's `COMPUTE_PGM_RSRC2`, laid out as the public LLVM AMDGPU usage
+    document gives it. Two of its fields repeat what the record holds
+    elsewhere, and agree in all 2,682 records of run 334: the user SGPR
+    count (bits 1 to 5) is the one at +0x14, and the group memory (bits 15
+    to 23) is the bytes at +0x4c in units of 512. Bits 7 to 9 ask for the
+    group's numbers in x, y and z, each in the SGPR after the one before,
+    after the user SGPRs; bits 11 and 12 say how many of its thread's
+    numbers a lane is given, x in v0, then y in v1, then z in v2. The
+    document gives both orders. `GroupForm` (`anaconda_wave::compute`) holds
+    this with the threads of a group, and the interpreter, the lowered
+    entry, its wide entry and the host take it where they took a count.
+
+    **Which lane is which thread.** A group's threads fill its waves' lanes
+    along x, then y, then z, as `SV_GroupIndex` counts them. The document
+    does not say so: it is assumed, and `Hatch::ComputeLaunchAssumed`, which
+    every made dispatch counts, now says it. Lanes past the threads of a
+    group of more than one dimension hold wrapped numbers; a group in x
+    alone keeps its lane numbers there, as before.
+
+    **The passes.** A pass still runs up to 128 groups from a first one, now
+    counted along x, then y, then z over the whole dispatch
+    (`groups_in_all`). The launch block ends with two new dwords, the
+    dispatch's groups in x and in y, from which the entry makes each group's
+    numbers. They come after the regions' headers, so nothing else in the
+    block moved and the draws' and mesh passes' blocks are as before. A
+    dispatch of 320 by 180 groups is 450 passes. The queue reads the tables
+    of a dispatch in y or z for making (`may_be_made`).
+
+    **Room for them, and a bound.** Run 334 logs up to 11,394 passes of the
+    dispatches this step allows in one frame, and it logs only the first
+    refused dispatches of each program. Draws and dispatches took their
+    launch blocks from one ring of 1 MiB, 1 KiB a pass, so 1,024 passes
+    would have left the rest of the execute, draws too, refused as
+    `Arguments`. Three rules keep what ran before running:
+    - The dispatches have a launch ring of their own, 8 MiB (proposed, not
+      measured), and the draws keep theirs. When the dispatches' is full,
+      later dispatches of that execute are refused `Arguments`, those that
+      ran before this step too, and no draw is. The ring of the stop counts
+      stays shared, as a dispatch takes one piece of it for all its passes.
+    - A dispatch's blocks are one piece of the ring, 592 bytes a pass or 656
+      on a wide entry (`compute_pass_launches`), so one refused for room
+      takes none and a smaller one after it may still fit. 31 dispatches of
+      450 passes fit in an execute.
+    - One dispatch runs at most 1,024 passes, 131,072 groups
+      (`COMPUTE_GROUPS_MAX`, proposed), and a host list holds at most as
+      many: a dispatch that would pass it starts a new list
+      (`Recorder::split_before_passes`), one more submission and wait, in
+      the count of split lists. Before, no execute could hold more. Without
+      the bound an indirect count of garbage could ask for any number of
+      passes, and a list that the GPU works on past the driver's time limit
+      can lose the device, which ends replay for the run. The largest dispatch
+      run 334 logged, 320 by 360 groups, takes 900.
+
+    **What ran before launches as before.** The entry of a program of one
+    dimension has the same statements but for the group's numbers, made from
+    the two new dwords; with the old lines put back its text is the old one
+    byte for byte. A program of one dimension that asks for its numbers in y
+    is now given them, and they are the 0 it read before. Every compute
+    entry's text changed, so each misses the DXC folder and the driver's
+    cache once.
+
+    **Refused by name:** a launch word not read, one whose user SGPR count
+    is not the record's, one that asks for scratch memory's offset or the
+    group's size in an SGPR, one of the undefined count of thread numbers
+    (all `ComputeUndescribed`; none of the 2,682 has one); a group of more
+    than one dimension whose record is marked as of waves of 32 lanes
+    (`ComputeUndescribed`, 225 programs, 108 of them among the scene's 348);
+    a group of more than 256 threads (`ComputeGroupShared`, 54 programs, as
+    before); a dispatch of more than 131,072 groups in all
+    (`ComputeGroups`). No switch and no new hatch.
+
+    **The mark of 32 lanes** is the low half of the dword at +0x14: 0x20 in
+    1,531 of the 2,682 records and 0 in the rest. Each of the 551 programs
+    seen to stop at a 32-bit EXEC operation has it and none without it does;
+    no document names it. Such a program read as waves of 64 lanes can be
+    wrong with no stop: a compare writes two SGPRs where it means one. So
+    the 225 stay refused, by this name, until a step runs waves of 32 lanes.
+    The 1,300 of one dimension that have the mark got an entry before this
+    step and still run as waves of 64 lanes, which nothing counts: that step
+    must settle them too.
+
+    **Limits.** By the scene notes' count only 10 of the 982 need nothing
+    else: the others go on to stop or be refused for images, a second root
+    table or waves of 32 lanes. The cost of 450 passes on a graphics card is
+    not measured. An execute may now hold 14 times the passes it could, in
+    lists of at most as many as before, so a frame may take much longer, and
+    one list past the driver's limit is not ruled out.
+
+    Proof: unit tested: each lane's numbers over partial, whole and several
+    waves; the numbers given only as the record asks; each refusal above;
+    the entry's lines and the block's place for the counts; and five
+    dispatches of two to sixteen groups in up to three dimensions in the
+    interpreter, whose every thread stores its numbers at its own place.
+    Seen failing, one rule at a time: z before y, a group of one dimension
+    wrapped, every thread number or group number given, a later number past
+    the SGPRs not caught, the entry's x, y and z lines, both of its filters,
+    its counts read one dword early, the counts left out of the block or
+    shifted, each of the word's four refusals, its two fields not read, the
+    mark of 32 lanes not refused, refused in one dimension too or looked for
+    in y alone, the 32-bit count and the y and z refusal at replay and at
+    the queue, the most groups at replay, the group's numbers past the
+    SGPRs, a list taking any number of passes or one fewer, a pass's block
+    without its first group or not aligned, a refused piece of a ring taking
+    room, and the log line without the numbers. Run on a software adapter in
+    a container, not on a graphics card: the five dispatches in both
+    lowerings, and the corpus's programs of one dimension, in passes of
+    three groups, with each register, the memory and the stops as the
+    interpreter's. Written for WARP and not yet run there: the same five
+    dispatches, and one of 780 groups in x, y and z through the resolver.
+    The split of a list for its passes and the dispatches' own ring are
+    compiled for Windows only, with no test there of a full ring or a split.
+    Not run in the game. To read from the next run: how far the
+    `ComputeUndescribed` and `ComputeGroups` counts fall, the `first made
+    dispatch: groups [x, y, z] in n passes` lines, any `the launch ring has
+    no room` line, the count of split lists, and the group and thread
+    numbers the launch line of each compute program now names.

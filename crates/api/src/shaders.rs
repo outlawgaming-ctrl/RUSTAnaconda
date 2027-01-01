@@ -1463,7 +1463,7 @@ fn host_program(entry: ComputeEntry, dumped: bool) -> ComputeProgram {
         not_given_stops: anaconda_shader::not_given_stop_slots(&entry.stops),
         shape_image: entry.shape_image,
         shape_rows: entry.shape_rows,
-        threads: entry.threads,
+        group: entry.group,
         step_limit: entry.step_limit,
         dumped,
         assumes: MadeDispatch {
@@ -3582,7 +3582,7 @@ pub(crate) mod tests {
         let again = Described.compute(program).err().unwrap();
         assert!(again.ends_with("or taken before"), "{again}");
         let made = (lowering.lower)().unwrap();
-        assert_eq!((made.program, made.threads), (LOADS.to_vec(), 64));
+        assert_eq!((made.program, made.group), (LOADS.to_vec(), 64.into()));
         let [slot] = made.not_given_stops[..] else {
             panic!("its one load: {:?}", made.stop_names);
         };
@@ -3621,7 +3621,7 @@ pub(crate) mod tests {
                 lds_assumed,
                 shape_image: vec![3, 0, 0, 0, 7],
                 shape_rows: 2,
-                threads: 128,
+                group: 128.into(),
                 step_limit: 7,
             };
             let program = ComputeProgram {
@@ -3635,7 +3635,7 @@ pub(crate) mod tests {
                 not_given_stops: Vec::new(),
                 shape_image: vec![3, 0, 0, 0, 7],
                 shape_rows: 2,
-                threads: 128,
+                group: 128.into(),
                 step_limit: 7,
                 dumped: true,
                 assumes: MadeDispatch {
