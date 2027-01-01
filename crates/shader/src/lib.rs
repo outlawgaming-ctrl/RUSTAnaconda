@@ -735,7 +735,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
 /// The memory regions' declarations and readers, before the program: for
 /// waves given writable memory [`compute::written_memory`] of `regions`,
 /// else read-only, [`READ_MEMORY`] or for a mesh shader's waves and a wide
-/// lane [`mesh::read_memory`] of `regions`.
+/// lane or quad [`mesh::read_memory`] of `regions`.
 fn memory_state(writable: bool, regions: usize) -> String {
     match (writable, regions) {
         (true, _) => compute::written_memory(regions),
@@ -745,7 +745,7 @@ fn memory_state(writable: bool, regions: usize) -> String {
 }
 
 /// The regions every entry is given ([`READ_MEMORY`]) but a compute
-/// program's, a mesh shader's waves and a wide lane's.
+/// program's, a mesh shader's waves and a wide lane's or quad's.
 const READ_REGIONS: usize = 2;
 
 pub(crate) const READ_MEMORY: &str = "
@@ -1128,7 +1128,7 @@ impl Lowered {
     /// instead, and the others of its [`COMPUTE_REGIONS`] as `memory2`
     /// and on at [`WRITABLE_MEMORY_REGISTERS`], and writes them. One
     /// lowered for a mesh shader's waves ([`lower_mesh`]) or for a wide
-    /// lane ([`LaneLaunch::wide`]) reads eight, at
+    /// lane or quad ([`LaneLaunch::wide`]) reads eight, at
     /// [`READ_MEMORY_REGISTERS`], by the launch block of
     /// [`Layout::wide_launch`].
     ///
@@ -1206,8 +1206,8 @@ impl Lowered {
     /// buffer and given a header in the launch block:
     /// [`COMPUTE_REGIONS_FIRST`] for [`lower_compute`]'s,
     /// [`COMPUTE_REGIONS`] for [`lower_compute_wide`]'s, [`lower_mesh`]'s
-    /// and a wide lane's ([`LaneLaunch::wide`]), and 2 for every other
-    /// entry.
+    /// and a wide lane's or quad's ([`LaneLaunch::wide`]), and 2 for every
+    /// other entry.
     pub fn memory_regions(&self) -> usize {
         self.regions
     }

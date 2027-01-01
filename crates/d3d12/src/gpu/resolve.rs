@@ -1406,9 +1406,9 @@ impl DrawResolver {
     /// table's, each of 0 dwords when it has none, then those of every
     /// table its `launch` names ([`table_regions`]), then those of the
     /// buffers the named `slots` hold ([`named_buffer_regions`]), the first
-    /// stage's before the pixel's own: past the most regions a pixel stops
-    /// and not a whole group. Refused
-    /// as [`Unresolved::Memory`], said once a description and reason.
+    /// stage's before the pixel's own: past the most regions a pixel, or
+    /// its quad, stops and not a whole group. Refused as
+    /// [`Unresolved::Memory`], said once a description and reason.
     /// Takes the held lock, then `inner`, never both.
     fn given_regions(
         &self,

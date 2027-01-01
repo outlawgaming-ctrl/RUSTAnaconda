@@ -9186,14 +9186,15 @@ compute, and drawn from what the waves exported.
     further table's either stage names, then the buffers of the named slots.
     The slots of the vertex or mesh stage come first and then those the pixel
     stage alone names, as the list ends at eight: a pixel that misses a buffer
-    loses itself, and a wave that misses one its whole group. In run 334,
-    1,685 mesh descriptions have a slot of table 1 that only the pixel names.
-    In 1,052 of them the mesh stage names table 2, before whose slots it would
-    come in one sorted list. A stage of two regions beside one of eight reads
-    the first two of the list. So that these are the ones it had, the second
-    region is now that of the bound table of the least root parameter and not
-    of the first SGPR; the two are the same in every row of run 334. A table
-    both stages name in an SGPR each is given, read and counted once.
+    loses itself, or its quad's four where it runs as one (step 91), and a
+    wave that misses one its whole group. In run 334, 1,685 mesh descriptions
+    have a slot of table 1 that only the pixel names. In 1,052 of them the
+    mesh stage names table 2, before whose slots it would come in one sorted
+    list. A stage of two regions beside one of eight reads the first two of
+    the list. So that these are the ones it had, the second region is now that
+    of the bound table of the least root parameter and not of the first SGPR;
+    the two are the same in every row of run 334. A table both stages name in
+    an SGPR each is given, read and counted once.
 
     **A second root signature** (`root_signature`): the old parameters and
     six more root views, 28 of 64 dwords, for a pipeline with an entry of
