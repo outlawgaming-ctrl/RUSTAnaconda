@@ -85,7 +85,9 @@
 //!   the heap does not start in that region, the region at the heap's
 //!   start ([`heap_region`], docs/shader-draw-form.md §12.4 step 43;
 //!   `Memory` when it cannot be opened or its low half would read the
-//!   first region at addresses not its own), the regions of the named buffers those do not hold,
+//!   first region at addresses not its own), the regions of the other
+//!   tables its launch names ([`table_regions`], step 80, refused alike),
+//!   then those of the named buffers these do not hold,
 //!   up to `COMPUTE_REGIONS_FIRST` in all, the regions of the program's
 //!   entry ([`dispatch_regions`]; a named buffer in no held commit, based
 //!   at or above 4 GiB, is passed over with none, [`without_unheld`],
@@ -110,7 +112,7 @@ use crate::compile_queue::Tier;
 use crate::refused_opens::{RefusedOpens, SKIPPED_TRIES};
 use crate::said::{
     no_region_line, ArgumentsRefusal, MemoryFrom, RegionRefusal, Said, SaidOnce, Span, Subject,
-    Unheld,
+    TableRefusal, Unheld,
 };
 use crate::upload_ring::UploadRing;
 use anaconda_memory::list::barrier::{
@@ -129,12 +131,13 @@ use anaconda_memory::list::resolve::{
     dispatch_sgprs, dispatch_table_address, draw_work, entry_regions, fetch_assumed_line,
     fetch_buffer, fetch_view, heap_indexes, heap_record_line, heap_record_regions, heap_region,
     image_address, last_piece_lines, launch_sgprs, made_line, memory_address, mesh_fault_guard,
-    mesh_passes, mesh_work, named_slots_line, named_view_heap, placeholder, probe_line,
-    region_refusal, regions_wanted, regions_wanted_line, resource_description, stops_reached,
-    straddling_line, table_address, table_shadowed, target_refusal, vertex_line, wanted_addresses,
-    wants_wider, waves_bytes, with_non_buffer_slots, without_unheld, DescriptorRefusal, DrawFacts,
-    GivenRegion, HeapBuffer, HeapRecordsGiven, OpenedFor, PieceWork, ProbedImage, RegionsRefusal,
-    SlotBuffer, StopsRead, WalkEnd, WantedFor, COMPUTE_GROUPS_PER_PASS, MESH_GROUPS_PER_PASS,
+    mesh_passes, mesh_work, named_slots_line, named_tables, named_view_heap, placeholder,
+    probe_line, region_refusal, regions_wanted, regions_wanted_line, resource_description,
+    stops_reached, straddling_line, table_address, table_regions, table_shadowed, target_refusal,
+    vertex_line, wanted_addresses, wants_wider, waves_bytes, with_non_buffer_slots, without_unheld,
+    DescriptorRefusal, DrawFacts, GivenRegion, HeapBuffer, HeapRecordsGiven, NamedTable, OpenedFor,
+    PieceWork, ProbedImage, RegionsRefusal, SlotBuffer, StopsRead, WalkEnd, WantedFor,
+    COMPUTE_GROUPS_PER_PASS, MESH_GROUPS_PER_PASS,
 };
 use anaconda_memory::list::shader_view::{image_base, sampled};
 use anaconda_memory::list::table::tables_said;
@@ -1238,7 +1241,7 @@ fn arena_said(held: &title_memory::Held, at: u64) -> String {
     format!("in commit {base:#x}+{len:#x}, {committed}, {open}")
 }
 
-/// The refusal a resolve line names for `refusal`, a
+/// The refusal a resolve line names for `refusal`, a [`table_regions`] or
 /// [`dispatch_regions`] one over writable regions.
 fn regions_refusal(refusal: RegionsRefusal<WritableRegion, RegionRefusal>) -> RegionRefusal {
     let named = |b: SlotBuffer| {
@@ -1273,6 +1276,16 @@ fn regions_refusal(refusal: RegionsRefusal<WritableRegion, RegionRefusal>) -> Re
             region: region.span(),
         },
         RegionsRefusal::HeapCarries { heap } => RegionRefusal::HeapCarries(heap_span(heap)),
+        RegionsRefusal::TableNotOpened { table, why } => {
+            table_refusal(table, TableRefusal::NotOpened(Box::new(why)))
+        }
+        RegionsRefusal::TablePastMost { table, regions } => table_refusal(
+            table,
+            TableRefusal::PastMost(regions.iter().map(WritableRegion::span).collect()),
+        ),
+        RegionsRefusal::TableShadowed { table, region } => {
+            table_refusal(table, TableRefusal::Shadowed(region.span()))
+        }
         RegionsRefusal::BufferShadowed { buffer, region } => {
             let (buffer, parameter, slot) = named(buffer);
             RegionRefusal::BufferShadowed {
@@ -1282,6 +1295,18 @@ fn regions_refusal(refusal: RegionsRefusal<WritableRegion, RegionRefusal>) -> Re
                 region: region.span(),
             }
         }
+    }
+}
+
+/// The refusal a resolve line names for `table`, given no region for `why`.
+fn table_refusal(table: NamedTable, why: TableRefusal) -> RegionRefusal {
+    RegionRefusal::Table {
+        table: Span {
+            base: table.address,
+            bytes: table.bytes,
+        },
+        parameter: table.parameter,
+        why,
     }
 }
 
@@ -1868,6 +1893,7 @@ impl Resolve for DrawResolver {
             }
         })?;
         let named_heap = named_view_heap(launch, dispatch);
+        let tables = named_tables(&launch.sources, &facts.table_slots, &dispatch.tables);
         // At most LEARNED_COMMITS_MOST bases, copied under the lock the
         // flags take.
         let (refuse_unheld, no_heap_records, learned) = {
@@ -1899,11 +1925,11 @@ impl Resolve for DrawResolver {
             None => COMPUTE_REGIONS_FIRST,
         };
         // Buffers, then regions for them; a step refused is why the
-        // dispatch is refused. A refusal of regions says whether a wider
+        // dispatch is refused. One of regions or a table says whether a wider
         // entry would lift it.
         enum Refused {
             Descriptor(DescriptorRefusal),
-            Table(RegionRefusal),
+            Table(RegionRefusal, bool),
             Regions(RegionRefusal, bool),
         }
         let attempt = |most: usize, non_buffer: &[(u8, u16)]| {
@@ -1918,8 +1944,10 @@ impl Resolve for DrawResolver {
                 without_unheld(buffers, |at| held.region_of(at).is_some())
             };
             let address = dispatch_table_address(launch, dispatch)
-                .ok_or(Refused::Table(RegionRefusal::NoTable))?;
-            let first = self.writable_region(address).map_err(Refused::Table)?;
+                .ok_or(Refused::Table(RegionRefusal::NoTable, false))?;
+            let first = self
+                .writable_region(address)
+                .map_err(|why| Refused::Table(why, false))?;
             // The view heap's region next, when the launch names the heap
             // and the table's region does not hold it; `dispatch_sgprs`
             // refused a launch naming an unbound heap. Not liftable: the
@@ -1932,7 +1960,7 @@ impl Resolve for DrawResolver {
                         |at| self.writable_region(at),
                         |r| (r.base, r.len),
                     )
-                    .map_err(|refusal| Refused::Table(heap_refusal(heap, refusal)))
+                    .map_err(|refusal| Refused::Table(heap_refusal(heap, refusal), false))
                 })
                 .transpose()?
                 .flatten();
@@ -1944,6 +1972,20 @@ impl Resolve for DrawResolver {
                 region,
                 opened_for: OpenedFor::ViewHeap,
             }));
+            // Then each other table's, before any buffer's could serve its
+            // low half. Not liftable by the survey either.
+            let given = table_regions(
+                given,
+                &tables,
+                named_heap,
+                most,
+                |at| self.writable_region(at),
+                |r| (r.base, r.len),
+            )
+            .map_err(|refusal| {
+                let wider = wants_wider(&refusal, most, COMPUTE_REGIONS);
+                Refused::Table(regions_refusal(refusal), wider)
+            })?;
             // Each named buffer no region given holds is given the region
             // at its address, up to the regions the launch block holds.
             let given = dispatch_regions(
@@ -1985,10 +2027,10 @@ impl Resolve for DrawResolver {
         };
         // The slots read as no buffer lift a slot read that holds no buffer
         // view, or a region opened for a buffer view in one; not a table
-        // not read nor the table's own region.
+        // not read nor the tables' own regions.
         let liftable = |refused: &Refused| match refused {
             Refused::Descriptor(refusal) => refusal.raw.is_some(),
-            Refused::Table(_) => false,
+            Refused::Table(..) => false,
             Refused::Regions(..) => true,
         };
         let made_with = |most: usize| {
@@ -2016,7 +2058,7 @@ impl Resolve for DrawResolver {
         // Past the default entry's regions after the survey: its wide
         // entry is made (aside, on a compile worker) and used once made.
         let mut wide = wide;
-        if let Err(Refused::Regions(why, true)) = made {
+        if let Err(Refused::Regions(why, true) | Refused::Table(why, true)) = made {
             self.memory_refused_once(program, why);
             let widened = self.draws.lock().unwrap().widen(program, &facts);
             match widened {
@@ -2059,7 +2101,7 @@ impl Resolve for DrawResolver {
                     }
                     Unresolved::ComputeDescriptor
                 }
-                Refused::Table(why) | Refused::Regions(why, _) => {
+                Refused::Table(why, _) | Refused::Regions(why, _) => {
                     self.memory_refused_once(program, why);
                     Unresolved::Memory
                 }
@@ -2143,6 +2185,9 @@ impl Resolve for DrawResolver {
                     let span = g.region.span();
                     match g.opened_for {
                         OpenedFor::Table => None,
+                        OpenedFor::LaterTable(parameter) => {
+                            Some(format!("region {n} {span} for root table {parameter}"))
+                        }
                         OpenedFor::ViewHeap => {
                             Some(format!("region {n} {span} from the view heap"))
                         }
