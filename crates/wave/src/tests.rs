@@ -1535,7 +1535,7 @@ fn an_interpolation_needs_m0_to_be_the_prim_mask_and_an_active_lane() {
 
 #[test]
 fn the_other_interpolation_forms_are_refused_whatever_the_wave_holds() {
-    let cases: [(Line, Refusal); 10] = [
+    let cases: [(Line, Refusal); 11] = [
         (
             ("v_interp_mov_f32_e32 v2, p0, attr32.x", &[0xc80a8002]),
             Refusal::Operand,
@@ -1580,7 +1580,15 @@ fn the_other_interpolation_forms_are_refused_whatever_the_wave_holds() {
                 "v_interp_p1ll_f16 v2, -v0, attr0.x",
                 &[0xd7420002, 0x40020000],
             ),
-            Refusal::Modifier("source abs, neg or sext"),
+            Refusal::Modifier("neg"),
+        ),
+        // The attribute's neg bit, which the decoder does not show.
+        (
+            (
+                "v_interp_p1ll_f16 v2, v0, attr0.x",
+                &[0xd7420002, 0x20020000],
+            ),
+            Refusal::Modifier("neg"),
         ),
         (
             (
@@ -1675,13 +1683,11 @@ fn op_sel_puts_a_half_attribute_in_the_high_word() {
     assert_eq!(wave.vgpr(3, 0), 0x4500_5555);
     // The first half gives a single, which has no high word; a source's
     // high word is not read.
-    for (line, bits, want) in [
-        (P1_HALF, 8, Refusal::Operand),
-        (P2_HALF, 1, Refusal::Modifier("op_sel")),
-    ] {
+    for (line, bits) in [(P1_HALF, 8), (P2_HALF, 1)] {
         let words = with_op_sel(line, bits);
         let (inst, _) = decode_wave(&words, 0, Wave::Wave64).unwrap();
-        assert_eq!(Wave64::refusal(&inst), Some(want), "{}", line.0);
+        let want = Some(Refusal::Modifier("op_sel"));
+        assert_eq!(Wave64::refusal(&inst), want, "{}", line.0);
     }
 }
 

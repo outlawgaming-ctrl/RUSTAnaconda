@@ -1047,8 +1047,7 @@ fn lanes_alone_run_the_shapes_and_stop_where_a_wave_of_one_lane_must() {
     let lanes = corpus::lone_worlds().len();
     assert_eq!(lanes, corpus::worlds().len() * corpus::ALONE.len());
     // The vertex shape runs in every lane; the pixel shape where the
-    // world's M0 is its primitive mask and it packs no NaN and nothing
-    // below the smallest normal half float.
+    // world's M0 is its primitive mask.
     assert_eq!(alone(corpus::VERTEX_SHAPE, LANE_NOT_LAUNCHED), (0, lanes));
     let (_, pixels) = alone(corpus::PIXEL_SHAPE, LANE_NOT_LAUNCHED);
     assert!(pixels > lanes / 4, "{pixels} of {lanes}");
@@ -1076,8 +1075,7 @@ fn a_lane_of_the_shapes_hands_on_the_same_alone_as_in_its_wave() {
                     assert_eq!(lane, None, "{name} shape, world {index}");
                     compared += usize::from(world.exec != 0);
                 }
-                // A world whose M0 is not its mask, or that packs what
-                // stops a pack.
+                // A world whose M0 is not its mask.
                 Err(Error::Refused { .. }) => {}
                 Err(other) => panic!("{name} shape, world {index}: {other}"),
             }

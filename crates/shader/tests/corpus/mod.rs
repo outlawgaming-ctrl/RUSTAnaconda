@@ -412,8 +412,7 @@ pub const FLOWS: &[&[u32]] = &[
     &[0xba80_3801, 0x0000_00f0, 0x0602_0500, ENDPGM],
     &[0xba80_3801, 0x0000_00f3, 0x0602_0500, ENDPGM],
     // The same write of 0x00, which flushes denormals, then
-    // v_cvt_pkrtz_f16_f32_e32 v1, v0, v2, which stops on a value not
-    // zero below the smallest normal half float, as without the write.
+    // v_cvt_pkrtz_f16_f32_e32 v1, v0, v2.
     &[0xba80_3801, 0x0000_0000, 0x5e02_0500, ENDPGM],
     // Half floats rounded by the mode a write sets: s_setreg_imm32_b32
     // hwreg(HW_REG_MODE, 2, 2) of 3, toward zero, v_cvt_f16_f32_e32 v1, v0,
@@ -1213,7 +1212,7 @@ const EDGES: [u32; 12] = [
 /// Single floats at the edges of the half floats, and no NaN: exact
 /// values, values between two half floats, the largest half float and
 /// values past it, the infinities, both zeros, and values around the
-/// smallest normal half float, which below it stop a pack.
+/// smallest normal half float.
 const FLOATS: [u32; 17] = [
     0x3f80_0000,
     0xc000_0000,

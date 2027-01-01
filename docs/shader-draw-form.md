@@ -2090,7 +2090,7 @@ A pixel that reads I/J or a difference with no setup GS in its pipeline is `Draw
 
 **Counted hatches:**
 
-1. `Hatch::ShaderApproximate` (existing, no switch): `v_interp_p1/p2` as one rounding, through the `v_fma_f32` row (`input::INTERPOLATED_AS`), whose basis is not `Exact`. It goes, with the other stand-ins, when a captured run establishes the console's interpolator rounding. If the capture shows two roundings, `float.rs` gains an unfused row and the alias changes. The count stays until then. The f16 forms run the same row, and count the same way for two roundings more: p1ll's single float to nearest even, though the title's programs set the half-float mode to zero for it, and p2's second rounding, to a half float.
+1. `Hatch::ShaderApproximate` (existing, no switch): `v_interp_p1/p2` as one rounding, through the `v_fma_f32` row (`input::INTERPOLATED_AS`), whose basis is not `Exact`. It goes, with the other stand-ins, when a captured run establishes the console's interpolator rounding. If the capture shows two roundings, `float.rs` gains an unfused row and the alias changes. The count stays until then. The f16 forms run the same row, and count the same way for two roundings more: p1ll's single float to nearest even, though the title's programs set the half-float mode toward zero for it, and p2's second rounding, to a half float.
 2. `Hatch::InterpolationAssumed` (new, in `crates/measure/src/lib.rs`, and listed in the census near line 247). It is counted once per made draw whose pixel lowering reads I/J or a P10/P20 slot. It covers:
    - host-rasteriser I/J;
    - I/J in v0/v1 (PERSP_CENTER only, with `SPI_PS_INPUT_ENA/ADDR` not read);
@@ -7849,17 +7849,18 @@ compute, and drawn from what the waves exported.
 85. Built, half-float interpolation and conversions, and a select between
     two lane masks (the scene plan's 9b and 9c). By run 334's log, 90 scene
     descriptions hold a pixel program with a half-float interpolation, and
-    the select is the only stop of 638 of the 1,094 pipelines whose programs
-    were not linked.
+    the select is the only stop seen in 638 of the 1,094 pipelines whose
+    programs were not linked.
 
     **Half floats** (§11.3 to §11.6). `v_interp_p1ll_f16` and
     `v_interp_p2_f16` run, with the setup of a parameter's half floats in the
     geometry entry; so do `v_cvt_f16_f32` and `v_cvt_f32_f16`, whose SDWA
     form packs and unpacks the two words of a dword. A half result leaves the
     other word of its register as it was. The round mode of half floats is now
-    part of the wave, set by the title's own writes of it (§5). `half_rounded` and
-    `widened_half` are one helper each for the pack, the conversions, the
-    interpolation and the setup, in `vector.rs` and `float.hlsl`.
+    part of the wave, set by the title's own writes of it (§5). `half_rounded`
+    and `widened` in `vector.rs`, and `half_rounded` and `widened_half` in
+    `float.hlsl`, are one helper each for the pack, the conversions, the
+    interpolation and the setup, and the typed stores and loads use them too.
 
     Refused by name: clamp and the output modifier on a conversion, abs and
     neg with SDWA, a dword destination of a half float, another half-float
@@ -7879,7 +7880,8 @@ compute, and drawn from what the waves exported.
     denormals, infinities and NaNs in both modes, each interpolation against
     worked values, the words read, written and kept, the setup by word, and
     every refusal; each rule seen failing without it. The differential corpus
-    runs both programs the title uses. In a container, on a software Vulkan
+    gains two programs written for it, one of the conversions and one of the
+    interpolations, each under both round modes. In a container, on a software Vulkan
     adapter through a compiler other than the host's, every corpus program in
     both forms, the conversions on 471,040 values in both modes, and the
     geometry and pixel entries on 20,000 random primitives gave the

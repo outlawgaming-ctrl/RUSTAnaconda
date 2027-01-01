@@ -555,7 +555,6 @@ fn a_typed_store_checks_every_lane_before_it_writes_and_adds_its_helpers_once() 
     );
     let own = own_text(&lowered);
     assert_eq!(own.matches("uint typed_store(").count(), 1, "{own}");
-    assert_eq!(own.matches("uint half_candidate(").count(), 1);
     // Its lanes' codes follow the select refusal, 7.
     assert!(own.contains("refused = 7u + got;"), "{own}");
     assert!(!own.contains("refused = 4u + got;"));

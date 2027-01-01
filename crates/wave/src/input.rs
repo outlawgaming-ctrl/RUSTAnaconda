@@ -28,9 +28,9 @@
 use crate::access::vgpr;
 use crate::float::{self, Op};
 use crate::sdwa::{Field, SubDword};
-use crate::vector::{half_rounded, split, widened};
+use crate::vector::{half_rounded, plain, widened};
 use crate::{Refusal, Wave64, LANES};
-use anaconda_rdna::{Encoding, InputMods, Instruction, Modifiers, Value};
+use anaconda_rdna::{Encoding, Instruction, Modifiers, Value};
 
 /// Attributes a pixel shader can read: attr0..attr31.
 pub const ATTRIBUTES: u8 = 32;
@@ -43,7 +43,7 @@ pub const CHANNELS: u8 = 4;
 /// approximate (`Hatch::ShaderApproximate`), as a stand-in does. The
 /// half-float two rest on two more steps the count covers: the single float
 /// is rounded to nearest even though the title's programs set the half-float
-/// round mode to zero for them (one unit in its last place), and
+/// round mode toward zero for them (one unit in its last place), and
 /// `v_interp_p2_f16`'s is then rounded again, to a half float, by that mode.
 pub const INTERPOLATED_AS: &str = "v_fma_f32";
 
@@ -74,7 +74,7 @@ impl Param {
     }
 }
 
-/// What a VINTRP instruction reads besides its attribute.
+/// What an interpolation instruction reads besides its attribute.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Read {
     /// `v_interp_mov_f32`: a copy of the parameter.
@@ -175,7 +175,7 @@ impl Interpolated {
             _ => return Err(Refusal::Operand),
         };
         let (word, to) = if half {
-            half_words(inst)?
+            half_words(inst, name)?
         } else {
             (Field::DWORD, Field::DWORD)
         };
@@ -185,7 +185,7 @@ impl Interpolated {
             }
             ("v_interp_p1_f32", _, None) => Read::P1 { i: vgpr(source)? },
             ("v_interp_p2_f32", _, None) => Read::P2 { j: vgpr(source)? },
-            (P1_HALF, _, None) if to == Field::LOW_WORD => Read::P1Half {
+            (P1_HALF, _, None) => Read::P1Half {
                 i: vgpr(source)?,
                 word,
             },
@@ -248,32 +248,22 @@ pub fn interpolates(inst: &Instruction, name: &str) -> bool {
 /// op_sel's bit for the destination: its high word is written.
 const OP_SEL_DESTINATION: u8 = 1 << 3;
 
-/// The word of the attribute's dword half-float form `inst` reads, the high
-/// one where it says `high`, and the word of its destination op_sel picks.
-/// Any other modifier is refused.
-fn half_words(inst: &Instruction) -> Result<(Field, Field), Refusal> {
-    let Modifiers::Vop3 {
-        clamp,
-        omod,
-        op_sel,
-        high,
-        ..
-    } = inst.modifiers
-    else {
+/// The word of the attribute's dword half-float form `inst`, named `name`,
+/// reads, the high one where it says `high`, and the word of its destination
+/// op_sel picks for `v_interp_p2_f16`. Any other modifier is refused.
+fn half_words(inst: &Instruction, name: &str) -> Result<(Field, Field), Refusal> {
+    let mut rest = inst.clone();
+    let Modifiers::Vop3 { high, op_sel, .. } = &mut rest.modifiers else {
         return Err(Refusal::Opcode);
     };
-    let (_, sources) = split(inst);
-    let changed = sources.iter().any(|op| op.input != InputMods::default());
-    let refused = [
-        (clamp, "clamp"),
-        (omod != 0, "omod"),
-        (op_sel & !OP_SEL_DESTINATION != 0, "op_sel"),
-        (changed, "source abs, neg or sext"),
-    ];
-    match refused.iter().find(|(set, _)| *set) {
-        Some((_, name)) => Err(Refusal::Modifier(name)),
-        None => Ok((Field::word(high), Field::word(op_sel != 0))),
-    }
+    let words = (Field::word(std::mem::take(high)), Field::word(*op_sel != 0));
+    let op_sel_used = if name == P2_HALF {
+        OP_SEL_DESTINATION
+    } else {
+        0
+    };
+    plain(&rest, op_sel_used)?;
+    Ok(words)
 }
 
 /// The float row p1 and p2 run ([`INTERPOLATED_AS`]).

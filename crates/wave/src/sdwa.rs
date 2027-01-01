@@ -19,9 +19,9 @@
 //! to a half float writes a word, never the whole dword. Every other float
 //! opcode, a compare and every other kind with SDWA stay refused, as do a
 //! reserved select, an SDWA clamp or output modifier, and a source abs or
-//! neg. (The decoder keeps abs and
-//! neg only on opcodes that take them, and these conversions take
-//! neither, so on them those bits are dropped before this check.)
+//! neg. (The decoder keeps abs and neg only on opcodes that take them. The
+//! conversions of an integer take neither, so on them those bits are
+//! dropped before this check.)
 //!
 //! Two parts of the conversions' SDWA rest on the ISA guide's field
 //! definitions, which are the same for every opcode, and not on a check
