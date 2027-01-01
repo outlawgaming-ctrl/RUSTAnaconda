@@ -411,6 +411,7 @@ fn a_level_zero_sample_filters_as_a_sample_does_whatever_the_footprint() {
     // quads, takes its one tap.
     let mut aniso = between(at);
     aniso.sgprs[S_SGPR] |= 4 << 9;
+    aniso.sgprs[S_SGPR + 2] = 3 << 20 | 3 << 22;
     refused(aniso.clone(), SAMPLE, launch::LOD_FROM_QUAD, "image_sample");
     run(&mut aniso, SAMPLE_LZ).unwrap();
     assert!(results(&aniso) == results(&plain));
@@ -529,11 +530,9 @@ fn each_access_is_refused_by_name_and_writes_nothing() {
 
 /// `wave` with its image given for a T# of levels 1 to 3 instead: the test
 /// image's size is level 1's alone, each of its sides rounded down.
-fn of_several_levels(mut wave: Wave64) -> Wave64 {
+fn of_several_levels(wave: Wave64) -> Wave64 {
     let t = t_words(2 * WIDTH + 1, 2 * HEIGHT + 1, [4, 5, 6, 7], (1, 3), 9);
-    wave.sgprs[T_SGPR..T_SGPR + 8].copy_from_slice(&t);
-    wave.images = vec![image(t, WIDTH, HEIGHT)];
-    wave
+    given(wave, image(t, WIDTH, HEIGHT))
 }
 
 /// Where `line` reads a texel inside the image, or stores one.
@@ -554,13 +553,25 @@ fn a_load_and_the_level_zero_reads_take_the_base_level_of_several() {
         assert!(results(&several) == results(&one), "{}", line.0);
         assert_ne!(one.vgpr(4, 5), UNTOUCHED, "{}", line.0);
 
+        // All three levels given: 4 by 2, 2 by 1 and 1 by 1 texels.
+        let t = several.images[0].t;
+        let mut all = given(inside(line), image_of_levels(t, 3));
+        run(&mut all, line).unwrap();
+        assert!(results(&all) == results(&one), "{}", line.0);
+        // Neither the base level alone nor all of them.
+        for levels in [2, 4] {
+            let some = given(inside(line), image_of_levels(t, levels));
+            refused(some, line, NOT_GIVEN, line.0);
+        }
+
         // An image of level 0's size is not the one read.
         let mut wrong = several;
         let t = wrong.images[0].t;
         wrong.images = vec![image(t, 2 * WIDTH + 1, 2 * HEIGHT + 1)];
         refused(wrong, line, NOT_GIVEN, line.0);
     }
-    for (line, why) in [(SAMPLE, launch::LOD_FROM_QUAD), (STORE, LEVELS)] {
+    // The levels an image_sample may choose are all asked for.
+    for (line, why) in [(SAMPLE, NOT_GIVEN), (STORE, LEVELS)] {
         let wave = of_several_levels(inside(line));
         let before = wave.images.clone();
         let mut ran = wave.clone();

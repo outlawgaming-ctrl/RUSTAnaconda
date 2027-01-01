@@ -292,13 +292,15 @@ fn infinite(mut world: Wave64) -> Wave64 {
 
 /// The S#s each access with one is given through a T# of several levels, by
 /// name.
-const LEVEL_SAMPLERS: [(&str, [u32; 4]); 5] = [
+const LEVEL_SAMPLERS: [(&str, [u32; 4]); 6] = [
     ("the level kept", SAMPLERS[0].1),
     ("a clamp not run", SAMPLERS[8].1),
     // `MIN_LOD`, `LOD_BIAS` and `LOD_BIAS_SEC`.
     ("a least level", moving(1, 1)),
     ("a bias", moving(2, 1 << 13)),
     ("a second bias", moving(2, 1 << 14)),
+    // `MIP_FILTER` 3.
+    ("a mip filter not run", moving(2, 3 << 26)),
 ];
 
 /// The first S# of [`SAMPLERS`] with `bits` of dword `word` set.
@@ -309,8 +311,9 @@ const fn moving(word: usize, bits: u32) -> [u32; 4] {
 }
 
 /// The waves each access but a store is run on through a T# of levels 1 to
-/// 3, by S# and name: [`image`] is its level 1. A store is not, as the host
-/// gives it no image of several.
+/// 3, by S# and name: [`image`] is its level 1, and each texel of the others
+/// a step no other holds. A store is not, as the host gives it no image of
+/// several.
 pub fn level_worlds(access: &Access) -> Vec<(&'static str, &'static str, Wave64)> {
     let t = Texture {
         width: 2 * WIDTH + 1,
@@ -318,8 +321,18 @@ pub fn level_worlds(access: &Access) -> Vec<(&'static str, &'static str, Wave64)
         base_level: 1,
         last_level: 3,
         ..Texture::of(t_sharp())
-    }
-    .words();
+    };
+    let after: u32 = (t.base_level + 1..=t.last_level)
+        .map(|base_level| Texture { base_level, ..t }.level_size())
+        .map(|(width, height)| width * height)
+        .sum();
+    let mut levels = image().texels.to_vec();
+    levels.extend((0..after).map(|at| [unorm8(200 + at as u8); CHANNELS]));
+    let image = Image {
+        t: t.words(),
+        texels: levels.into(),
+        ..image()
+    };
     let samplers = match (access.name.contains("store"), access.samples()) {
         (true, _) => &[],
         (false, samples) => &LEVEL_SAMPLERS[..if samples { LEVEL_SAMPLERS.len() } else { 1 }],
@@ -327,9 +340,9 @@ pub fn level_worlds(access: &Access) -> Vec<(&'static str, &'static str, Wave64)
     let of = |(sampler, words): &(&'static str, [u32; 4])| {
         let through = |at: fn(usize) -> [u32; 2]| {
             let mut wave = world(!0, at);
-            wave.memory.dwords[..8].copy_from_slice(&t);
+            wave.memory.dwords[..8].copy_from_slice(&image.t);
             wave.memory.dwords[8..12].copy_from_slice(words);
-            wave.images[0].t = t;
+            wave.images = vec![image.clone()];
             wave
         };
         let mut none = through(between);
@@ -628,8 +641,11 @@ fn an_access_of_several_levels_reads_the_base_level_or_stops() {
             } else if name == "no image" {
                 Err(NOT_GIVEN)
             } else if access.name.contains("image_sample ") {
-                Err(LOD_FROM_QUAD)
-            } else if sampler != "the level kept" {
+                match sampler {
+                    "a second bias" | "a mip filter not run" => Err(SAMPLER_FORM),
+                    _ => Err(LOD_FROM_QUAD),
+                }
+            } else if !["the level kept", "a mip filter not run"].contains(&sampler) {
                 Err(SAMPLER_FORM)
             } else if access.samples() && name == "texels" {
                 // The integer -1 is a NaN as a float.

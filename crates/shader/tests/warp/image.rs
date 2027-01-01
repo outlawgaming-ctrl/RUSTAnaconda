@@ -46,12 +46,13 @@ fn bound(gpu: &GpuContext, image: &Image, titles: bool, written: bool) -> ID3D12
     texture_of(gpu, &packed, size, DXGI_FORMAT_R8G8B8A8_UNORM, how)
 }
 
-/// A texture in floats of each level `image`'s T# names and those before
-/// them, for a program to read: its base level is `image`'s texels, and each
-/// other holds a number `image` does not.
+/// A texture in floats of each level `image`'s T# names, `image`'s texels,
+/// and those before them, which each hold a number `image` does not, for a
+/// program to read.
 fn of_levels(gpu: &GpuContext, image: &Image) -> ID3D12Resource {
     let t = Texture::of(image.t);
     let format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    let mut named = &image.texels[..];
     let levels: Vec<Vec<_>> = (0..=t.last_level)
         .map(|level| {
             let of = Texture {
@@ -59,11 +60,13 @@ fn of_levels(gpu: &GpuContext, image: &Image) -> ID3D12Resource {
                 ..t
             };
             let (width, height) = of.level_size();
-            let other = [[(level as f32 + 2.0).to_bits(); CHANNELS]];
-            match level == t.base_level {
-                true => image.texels.to_vec(),
-                false => other.repeat((width * height) as usize),
+            let size = (width * height) as usize;
+            if level < t.base_level {
+                return vec![[(level as f32 + 2.0).to_bits(); CHANNELS]; size];
             }
+            let (texels, after) = named.split_at(size);
+            named = after;
+            texels.to_vec()
         })
         .collect();
     let levels: Vec<_> = levels.iter().map(|level| level.as_flattened()).collect();
@@ -74,9 +77,9 @@ fn of_levels(gpu: &GpuContext, image: &Image) -> ID3D12Resource {
     texture_of_levels(gpu, &levels, (t.width, t.height), format, how)
 }
 
-/// The images' table of a root signature: the textures of one level a
-/// program reads, in order, then those it stores to, and null views in every
-/// other place.
+/// The images' table of a root signature: the textures a program reads, in
+/// order and every level of each, then those it stores to, and null views in
+/// every other place.
 pub(super) fn table(
     gpu: &GpuContext,
     read: &[Option<&ID3D12Resource>],
@@ -86,8 +89,8 @@ pub(super) fn table(
     table_of_levels(gpu, &read.collect::<Vec<_>>(), stored)
 }
 
-/// As [`table`], each texture read through a view of the one level it is
-/// given with, as the host views one.
+/// As [`table`], each texture read through a view from the level it is given
+/// with to its last, as the host views one.
 fn table_of_levels(
     gpu: &GpuContext,
     read: &[Option<(&ID3D12Resource, u32)>],
@@ -117,7 +120,7 @@ fn table_of_levels(
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                     Texture2D: D3D12_TEX2D_SRV {
                         MostDetailedMip: level.unwrap_or(0),
-                        MipLevels: 1,
+                        MipLevels: u32::MAX,
                         ..Default::default()
                     },
                 },

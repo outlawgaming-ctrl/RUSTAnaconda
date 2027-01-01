@@ -34,10 +34,15 @@ use anaconda_shader::{
 };
 use anaconda_wave::export::{meaning, ColourFormat, Output};
 use anaconda_wave::float;
-use anaconda_wave::image::{Image, Texture, FORMAT_8_8_8_8_UNORM, IMG_2D, SEL_X};
+use anaconda_wave::image::{
+    Image, Texture, FORMAT_8_8_8_8_UNORM, IMG_2D, MIP_FILTER_LINEAR, MIP_FILTER_POINT,
+    SAMPLER_FORM, SEL_X, SNAP_LIMIT, SUBTEXEL_BITS, TEX_CLAMP_LAST_TEXEL, TEX_WRAP,
+    XY_FILTER_ANISO_BILINEAR, XY_FILTER_BILINEAR, XY_FILTER_POINT,
+};
 use anaconda_wave::input::{setup, Param};
+use anaconda_wave::launch::LOD_FROM_QUAD;
 use anaconda_wave::memory::Memory;
-use anaconda_wave::{Wave64, LANES};
+use anaconda_wave::{Error, Wave64, LANES};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
@@ -890,27 +895,22 @@ fn an_interpolating_pixel_draws_what_the_interpreter_gives_its_barycentrics() {
 }
 
 /// A pixel shaped as the title's that samples: `s_mov_b32 s1, 0`,
-/// `s_load_dwordx8 s[4:11], s[0:1], 0x20` (the T#), attr0.x and attr0.y
-/// interpolated into v2 and v3 (`v_interp_p1_f32` on v0, `p2` on v1),
-/// the title's S# (aniso bilinear, wrap) into s[16:19], `s_waitcnt
-/// lgkmcnt(0)`, `image_sample v[11:12], v[2:3], s[4:11], s[16:19]
-/// dmask:0x3` (2D), `exp mrt0 v0, v1, v11, v12 done vm`, `s_endpgm`.
-/// Encodings by llvm-mc (gfx1030, wave64).
+/// `s_load_dwordx8 s[4:11], s[0:1], 0x20` (the T#), `s_load_dwordx4
+/// s[16:19], s[0:1], 0x40` (the S#), attr0.x and attr0.y interpolated into
+/// v2 and v3 (`v_interp_p1_f32` on v0, `p2` on v1), `s_waitcnt lgkmcnt(0)`,
+/// `image_sample v[11:12], v[2:3], s[4:11], s[16:19] dmask:0x3` (2D), `exp
+/// mrt0 v0, v1, v11, v12 done vm`, `s_endpgm`. Encodings by llvm-mc
+/// (gfx1030, wave64).
 const SAMPLING: &[u32] = &[
     0xbe81_0380,
     0xf40c_0100,
     0xfa00_0020,
+    0xf408_0400,
+    0xfa00_0040,
     0xc808_0000,
     0xc809_0001,
     0xc80c_0100,
     0xc80d_0101,
-    0xbe90_03ff,
-    0x0000_0400,
-    0xbe91_03ff,
-    0x00c0_0000,
-    0xbe92_03ff,
-    0x18f0_0000,
-    0xbe93_0380,
     0xbf8c_c07f,
     0xf080_0308,
     0x0081_0b02,
@@ -919,38 +919,146 @@ const SAMPLING: &[u32] = &[
     0xbf81_0000,
 ];
 
-/// The sampled image's side in texels.
-const IMAGE_SIDE: u32 = 4;
-/// The byte offset [`SAMPLING`] loads its T# at from the address in s0.
+/// The sampled image's base level in texels.
+const IMAGE_SIZE: (u32, u32) = (64, 32);
+/// The last level of the sampled image of several, a texel each way.
+const LAST_LEVEL: u32 = 6;
+/// The byte offset [`SAMPLING`] loads its T# at from the address in s0; its
+/// S# is after it.
 const T_OFFSET: u32 = 0x20;
-/// The T# [`SAMPLING`] loads: an [`IMAGE_SIDE`]-square 2D image of one
-/// level, the identity selects. Only its words matter to the draw: the
-/// host checked the image it binds against them.
-fn sampled_t() -> [u32; 8] {
+/// The T# [`SAMPLING`] loads: a 2D image of levels 0 to `last_level`, the
+/// identity selects. Only its words matter to the draw: the host checked the
+/// image it binds against them.
+fn sampled_t(last_level: u32) -> Texture {
     Texture {
         base: 0x40_0000_0000,
         format: FORMAT_8_8_8_8_UNORM,
-        width: IMAGE_SIDE,
-        height: IMAGE_SIDE,
+        width: IMAGE_SIZE.0,
+        height: IMAGE_SIZE.1,
         dst_sel: [0, 1, 2, 3].map(|c| SEL_X + c),
         base_level: 0,
-        last_level: 0,
+        last_level,
         sw_mode: 0,
         kind: IMG_2D,
     }
-    .words()
 }
 
-/// The image's texels, row by row: channel `c` of (`x`, `y`) is
-/// 100c + 10y + x, as a float.
-fn sampled_texels() -> Vec<[u32; CHANNELS]> {
-    (0..IMAGE_SIDE)
-        .flat_map(|y| {
-            (0..IMAGE_SIDE).map(move |x| {
-                std::array::from_fn(|c| ((100 * c as u32 + 10 * y + x) as f32).to_bits())
-            })
+/// The texels of each level of `t`, row by row: numbers of 24 bits, no two
+/// near ones alike, so a blend rounds at each step and a wrong texel shows.
+fn sampled_texels(t: &Texture) -> Vec<Vec<[u32; CHANNELS]>> {
+    let mut n = 0u32;
+    let mut number = || {
+        n += 1;
+        ((n.wrapping_mul(0x9e37_79b9) >> 8) as f32).to_bits()
+    };
+    (0..=t.last_level)
+        .map(|base_level| Texture { base_level, ..*t }.level_size())
+        .map(|(width, height)| {
+            let texels = 0..width * height;
+            texels.map(|_| std::array::from_fn(|_| number())).collect()
         })
         .collect()
+}
+
+/// The S#s the image is sampled through: the clamp of both axes, then
+/// `MAX_ANISO_RATIO`; `MIN_LOD` and `MAX_LOD`; then `LOD_BIAS`,
+/// `LOD_BIAS_SEC`, the magnification and minification filters, and
+/// `MIP_FILTER`.
+const SAMPLED_THROUGH: [[u32; 4]; 11] = {
+    const fn sampler(
+        clamp: u32,
+        ratio: u32,
+        lods: [u32; 2],
+        bias: u32,
+        xy: u32,
+        mip: u32,
+    ) -> [u32; 4] {
+        let clamps = clamp | clamp << 3;
+        let filters = xy << 20 | xy << 22 | mip << 26;
+        [
+            clamps | ratio << 9,
+            lods[0] | lods[1] << 12,
+            bias | filters,
+            0,
+        ]
+    }
+    const ANY: [u32; 2] = [0, 0xc00];
+    let (wrap, last) = (TEX_WRAP, TEX_CLAMP_LAST_TEXEL);
+    let (point, blend) = (XY_FILTER_POINT, XY_FILTER_BILINEAR);
+    let aniso = XY_FILTER_ANISO_BILINEAR;
+    [
+        // The title's: 4 taps at most, aniso bilinear, its levels blended.
+        [0x400, 0x00c0_0000, 0x18f0_0000, 0],
+        sampler(wrap, 0, ANY, 0, blend, MIP_FILTER_LINEAR),
+        // 16 taps at most, and a ratio no name has, taken as no more.
+        sampler(last, 4, ANY, 0, aniso, MIP_FILTER_LINEAR),
+        sampler(wrap, 7, ANY, 0, aniso, MIP_FILTER_POINT),
+        sampler(last, 0, ANY, 0, point, MIP_FILTER_POINT),
+        sampler(wrap, 2, ANY, 0, aniso, 0),
+        // Limits of 1.5 and 2.25 levels, and biases of 0.75 up and down.
+        sampler(wrap, 1, [0x180, 0x240], 0, aniso, MIP_FILTER_LINEAR),
+        sampler(last, 2, ANY, 0xc0, point, MIP_FILTER_LINEAR),
+        sampler(last, 2, ANY, 0x3f40, aniso, MIP_FILTER_POINT),
+        // The limits the other way round, and a ratio its filters do not
+        // ask for.
+        sampler(wrap, 2, [0x240, 0x180], 0, blend, MIP_FILTER_LINEAR),
+        // The title's with `ANISO_OVERRIDE`.
+        [0x400, 0x00c0_0000, 0x38f0_0000, 0],
+    ]
+};
+
+/// The coordinates of the target's top left corner, and their derivatives
+/// along the screen's x and then its y in texels of the base level.
+type Footprint = ([f32; 2], [[f32; 2]; 2]);
+
+/// The footprints the image is sampled at: each level they choose is the
+/// middle of one of its 256 steps or well inside it, each count of taps a
+/// whole ratio or well past one, and no tap near the edge of a texel's step,
+/// so the last bits a rasteriser is free in choose no other.
+fn footprints() -> Vec<Footprint> {
+    let square = |level: f32| [[level.exp2(), 0.0], [0.0, level.exp2()]];
+    let mut footprints = [-1.0, 0.0, 0.5, 1.0, 2.0, 3.0 + 77.0 / 256.0, 5.25, 7.0]
+        .map(square)
+        .to_vec();
+    footprints.extend([
+        [[2.0, 0.0], [0.0, 1.0]],
+        [[1.0, 0.0], [0.0, 3.0]],
+        [[0.0, 2.0], [8.0, 0.0]],
+        [[8.0, 0.0], [0.0, 1.0]],
+        [[32.0, 0.0], [0.0, 1.0]],
+        // No wider than a quarter of a texel: 3 taps, not 10; and one,
+        // though the last bits make the other side longer than a texel.
+        [[2.5, 0.0], [0.0, 0.25]],
+        [[1.0 + 1.0 / 2048.0, 0.0], [0.0, 0.25]],
+        // Skewed, of ratios 5 and 2.5 and a determinant less than 0.
+        [[3.0, 4.0], [1.0, 3.0]],
+        [[-0.5, -4.0], [3.0, 4.0]],
+        // Past what squares, which is looked at only where there is a level
+        // or a tap to choose.
+        [[1e30, 0.0], [0.0, 1.0]],
+        [[1.0, 0.0], [0.0, 1e30]],
+    ]);
+    // Across the largest coordinate that snaps, which a pixel's first taps
+    // alone are past.
+    let largest = SNAP_LIMIT / (1 << SUBTEXEL_BITS) as f32;
+    let far = (largest + 3.5 * 16.0 - 4.0) / IMAGE_SIZE.0 as f32;
+    let near = footprints
+        .into_iter()
+        .map(|footprint| ([0.3137, -0.2071], footprint));
+    near.chain([([far, 0.0], [[-16.0, 0.0], [0.0, 1.0]])])
+        .collect()
+}
+
+/// Attribute 0 of the vertices at the target's top left, bottom left and top
+/// right for a footprint.
+fn parameters((first, along): Footprint) -> [[u32; 4]; 3] {
+    // What each axis adds from one side of the target to the other.
+    let [x, y] = along.map(|[u, v]| {
+        let side = |texels: f32, size: u32| texels * SIZE as f32 / size as f32;
+        [side(u, IMAGE_SIZE.0), side(v, IMAGE_SIZE.1)]
+    });
+    let at = |by: [f32; 2]| [first[0] + by[0], first[1] + by[1], 0.0, 0.0].map(f32::to_bits);
+    [at([0.0; 2]), at(y), at(x)]
 }
 
 /// [`texture_of_levels`] of one level.
@@ -1054,16 +1162,19 @@ pub(super) fn texture_of_levels(
 }
 
 /// The interpreter's pixel of [`SAMPLING`] given barycentrics `i` and `j`,
-/// attribute 0 set up from the vertices' `parameters`, the barycentrics'
-/// screen derivatives `derivatives`, and `image`, in `wave` as launched:
-/// its colour's dwords.
+/// attribute 0 set up from the vertices' `parameters`, and `image`, in `wave`
+/// as launched: its colour's dwords, or why it stops. I is y / 8 and J is
+/// x / 8 across the target.
 fn sampled(
     wave: &Wave64,
     [i, j]: [u32; 2],
     parameters: [[u32; 4]; 3],
-    derivatives: [f32; 4],
     image: &Image,
-) -> [u32; CHANNELS] {
+) -> Result<[u32; CHANNELS], Stop> {
+    // dI/dx, dJ/dx, dI/dy, dJ/dy as the rasteriser gives them, near enough
+    // (`footprints`).
+    let step = 1.0 / SIZE as f32;
+    let derivatives = [0.0, step, step, 0.0];
     let mut wave = wave.clone();
     wave.pixel_quads = true;
     wave.set_vgpr(0, 0, i);
@@ -1078,93 +1189,153 @@ fn sampled(
     }
     wave.images = vec![image.clone()];
     wave.give_barycentric_derivatives(0, [derivatives.map(f32::to_bits); LANES]);
-    wave.run(SAMPLING, u64::from(STEP_LIMIT)).unwrap();
+    let ran = wave.run(SAMPLING, u64::from(STEP_LIMIT));
+    ran.map_err(Stop::Program)?;
     match meaning(&wave.exports[&0], 0, ColourFormat::Abgr32) {
-        Ok(Output::Colour(colour)) => colour.map(|c| c.unwrap_or(0)),
+        Ok(Output::Colour(colour)) => Ok(colour.map(|c| c.unwrap_or(0))),
         other => panic!("pixel at {i:#x}, {j:#x}: {other:?}"),
     }
 }
 
+/// Checks that each of the `pixels` inside the triangle is as the interpreter
+/// samples it ([`sampled`]), or not drawn where that stops, and gives each of
+/// its stops in turn.
+fn as_sampled(
+    pixels: &[[u32; CHANNELS]],
+    wave: &Wave64,
+    parameters: [[u32; 4]; 3],
+    image: &Image,
+    at: &str,
+) -> Vec<Stop> {
+    let mut stops = Vec::new();
+    for (n, colour) in (0..).zip(pixels) {
+        let [i, j] = [n / SIZE, n % SIZE].map(|at| (at as f32 + 0.5) / SIZE as f32);
+        let drawn = *colour != [CLEAR.to_bits(); CHANNELS];
+        // Outside the triangle, or on the edge that is not its own.
+        if !drawn && i + j >= 1.0 {
+            continue;
+        }
+        let barycentrics = match drawn {
+            true => [colour[0], colour[1]],
+            false => [i, j].map(f32::to_bits),
+        };
+        match sampled(wave, barycentrics, parameters, image) {
+            Ok(want) => assert_eq!(*colour, want, "{at}: {i}, {j}"),
+            Err(why) => {
+                assert!(!drawn, "{at}: {i}, {j}: {why:?}");
+                stops.push(why);
+            }
+        }
+    }
+    stops.dedup();
+    stops
+}
+
+/// What this proves: an `image_sample` of one level or of several reads, for
+/// each footprint and through each S#, the levels and taps the interpreter
+/// does, blended to the same bits; and stops where it stops.
 #[test]
 fn a_sampling_pixel_draws_what_the_interpreter_samples() {
     let _turn = turn();
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
-    // The T# at the memory's first dword, the vertices after it.
+    // The T# and the S# at the memory's first dwords, the vertices after them.
     let mut memory = Memory {
         base: MEMORY_BASE,
         dwords: vec![0; 128],
     };
-    let words = sampled_t();
-    memory.dwords[..8].copy_from_slice(&words);
-    // Top left, bottom left, top right: I is y / 8 and J is x / 8 across
-    // the target, so attr0.x (the corners' x) runs along x and attr0.y
-    // along y, one texel a pixel each way.
     let corners = [(-1.0, 1.0), (-1.0, -1.0), (1.0, 1.0)];
-    let indices = [2, 3, 4].map(|slot| slot * INDEX_STEP);
+    let indices = [3, 5, 7].map(|slot| slot * INDEX_STEP);
     for (index, at) in indices.iter().zip(corners) {
         placed(&mut memory, *index, at);
     }
-    let mut wave = launched(&memory);
-    wave.sgprs[0] = (MEMORY_BASE as u32).wrapping_sub(T_OFFSET);
-    let vs = lower_lane(VERTEX_SHAPE, STEP_LIMIT);
+    // The vertex shape with its parameter loaded from the dwords after its
+    // position's, so a footprint is whatever its vertices say.
+    let mut shape = VERTEX_SHAPE.to_vec();
+    shape[9] |= INDEX_STEP;
+    let vs = lower_lane(&shape, STEP_LIMIT);
     let quads = LaneLaunch {
         pixel_quads: true,
         barycentrics: Some(0),
     };
     let ps = lower_lane_with(SAMPLING, STEP_LIMIT, quads);
     assert_eq!(ps.images().len(), 1, "{:?}", ps.stops());
-    let bound = uploaded(gpu.device(), &memory_image(&memory));
     let launch = PixelLaunch {
         barycentrics: Some(0),
     };
-    let texels = sampled_texels();
-    let texture = texture_of(
-        &gpu,
-        texels.as_flattened(),
-        (IMAGE_SIDE, IMAGE_SIDE),
-        DXGI_FORMAT_R32G32B32A32_FLOAT,
-        (
-            D3D12_RESOURCE_FLAG_NONE,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-        ),
+    let bound = uploaded(gpu.device(), &memory_image(&memory));
+    let format = (launch, ColourFormat::Abgr32);
+    let mut draw = Draw::with(&gpu, &vs, &ps, &memory, bound, format);
+    let triangles = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    let pipeline = draw.pipeline(gpu.device(), triangles, draw.triangle_gs.as_ref(), &OPAQUE);
+    let cases = footprints();
+    // Beside the S#s run, `LOD_BIAS_SEC` 1, `MIP_FILTER` 3, and a plain
+    // magnification filter with an anisotropic minification one.
+    let mut samplers = SAMPLED_THROUGH.to_vec();
+    let [first, lods, filters, last] = SAMPLED_THROUGH[2];
+    let plain = (XY_FILTER_ANISO_BILINEAR ^ XY_FILTER_BILINEAR) << 20;
+    samplers.extend(
+        [filters | 1 << 14, filters | 3 << 26, filters ^ plain]
+            .map(|filters| [first, lods, filters, last]),
     );
-    let draw = Draw::with(
-        &gpu,
-        &vs,
-        &ps,
-        &memory,
-        bound,
-        (launch, ColourFormat::Abgr32),
-    )
-    .sampling(&gpu, &vs, (&wave, &memory), words, texture);
-    let image = Image {
-        t: words,
-        width: IMAGE_SIDE,
-        height: IMAGE_SIDE,
-        texels: texels.into(),
-    };
-    // dI/dx, dJ/dx, dI/dy, dJ/dy as the rasteriser gives them, near
-    // enough: only the footprint gate reads them, and it passes by far.
-    let step = 1.0 / SIZE as f32;
-    let derivatives = [0.0, step, step, 0.0];
-    let parameters = indices.map(|i| vertex(&memory, i).1);
-    let drawn = draw.triangles(&gpu, &indices, &OPAQUE);
-    let clear = [CLEAR.to_bits(); CHANNELS];
-    let covered: Vec<&[u32; CHANNELS]> = drawn.pixels.iter().filter(|p| **p != clear).collect();
-    assert!(covered.len() > 4, "{} pixels", covered.len());
-    for colour in covered {
-        let barycentrics = [colour[0], colour[1]];
-        let want = sampled(&wave, barycentrics, parameters, derivatives, &image);
-        assert_eq!(*colour, want, "at {barycentrics:#x?}");
+    let mut stopped = Vec::new();
+    for last_level in [0, LAST_LEVEL] {
+        let t = sampled_t(last_level);
+        let texels = sampled_texels(&t);
+        let levels: Vec<_> = texels.iter().map(|level| level.as_flattened()).collect();
+        let texture = texture_of_levels(
+            &gpu,
+            &levels,
+            IMAGE_SIZE,
+            DXGI_FORMAT_R32G32B32A32_FLOAT,
+            (
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            ),
+        );
+        let image = Image {
+            t: t.words(),
+            width: IMAGE_SIZE.0,
+            height: IMAGE_SIZE.1,
+            texels: texels.concat().into(),
+        };
+        memory.dwords[..8].copy_from_slice(&image.t);
+        let mut head = launched(&memory);
+        head.sgprs[0] = (MEMORY_BASE as u32).wrapping_sub(T_OFFSET);
+        draw = draw.sampling(&gpu, &vs, (&head, &memory), image.t, texture);
+        for (s, case) in samplers
+            .iter()
+            .flat_map(|s| cases.iter().map(move |case| (s, case)))
+        {
+            let at = format!("last level {last_level}, {s:x?}, {case:?}");
+            memory.dwords[8..12].copy_from_slice(s);
+            let parameters = parameters(*case);
+            for (index, parameter) in indices.iter().zip(parameters) {
+                let dword = ((index + INDEX_STEP) / 4) as usize;
+                memory.dwords[dword..dword + 4].copy_from_slice(&parameter);
+            }
+            draw.memory = uploaded(gpu.device(), &memory_image(&memory));
+            let drawn = draw.drawn(&gpu, triangles, &pipeline, &indices);
+            let mut wave = head.clone();
+            wave.memory = memory.clone();
+            let stops = as_sampled(&drawn.pixels, &wave, parameters, &image, &at);
+            let tally = HatchTally::new();
+            assert_eq!(vs.draw_outcome(&drawn.vertex_stops, &tally), [], "{at}");
+            assert_eq!(GeometryStop::outcome(&drawn.geometry_stops, &tally), []);
+            let reached = ps.draw_outcome(&drawn.pixel_stops, &tally).into_iter();
+            let reached: Vec<_> = reached.map(|(stop, _)| stop).collect();
+            let want: Vec<_> = stops.iter().cloned().map(DrawStop::Program).collect();
+            assert_eq!(reached, want, "{at}");
+            // The interpolations and the sample.
+            assert_eq!(tally.get(Hatch::ShaderApproximate), 1);
+            stopped.extend(stops);
+        }
     }
-    let tally = HatchTally::new();
-    assert_eq!(vs.draw_outcome(&drawn.vertex_stops, &tally), []);
-    assert_eq!(ps.draw_outcome(&drawn.pixel_stops, &tally), []);
-    assert_eq!(GeometryStop::outcome(&drawn.geometry_stops, &tally), []);
-    // The interpolations and the sample.
-    assert_eq!(tally.get(Hatch::ShaderApproximate), 1);
+    for refusal in [SAMPLER_FORM, LOD_FROM_QUAD, float::NAN] {
+        let why = |why: &Stop| matches!(why, Stop::Program(Error::Refused { refusal: r, .. }) if *r == refusal);
+        assert!(stopped.iter().any(why), "{refusal:?}");
+    }
 }
 
 /// What a draw left: the target and each stage's stops buffer.
@@ -1325,7 +1496,8 @@ impl Draw {
         indices: &[u32],
         state: &Carried,
     ) -> Drawn {
-        self.drawn(gpu, topology, None, indices, state)
+        let pipeline = self.pipeline(gpu.device(), topology, None, state);
+        self.drawn(gpu, topology, &pipeline, indices)
     }
 
     /// What `indices` drawn as the console's rectangle list with the
@@ -1333,7 +1505,8 @@ impl Draw {
     /// as the replay draws one.
     fn rectangles(&self, gpu: &GpuContext, indices: &[u32], state: &Carried) -> Drawn {
         let topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-        self.drawn(gpu, topology, Some(&self.gs), indices, state)
+        let pipeline = self.pipeline(gpu.device(), topology, Some(&self.gs), state);
+        self.drawn(gpu, topology, &pipeline, indices)
     }
 
     /// What `indices` drawn as a triangle list with the title's `state`
@@ -1341,26 +1514,20 @@ impl Draw {
     /// interpolates, as the api's pipeline draws one.
     fn triangles(&self, gpu: &GpuContext, indices: &[u32], state: &Carried) -> Drawn {
         let topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-        self.drawn(gpu, topology, self.triangle_gs.as_ref(), indices, state)
+        let pipeline = self.pipeline(gpu.device(), topology, self.triangle_gs.as_ref(), state);
+        self.drawn(gpu, topology, &pipeline, indices)
     }
 
-    /// What `indices` drawn as `topology`, through the geometry entry `gs`
-    /// if any, with the title's `state` leave.
+    /// What `indices` drawn as `topology` through `pipeline`, one of
+    /// [`Draw::pipeline`]'s, leave.
     fn drawn(
         &self,
         gpu: &GpuContext,
         topology: D3D_PRIMITIVE_TOPOLOGY,
-        gs: Option<&ID3DBlob>,
+        pipeline: &ID3D12PipelineState,
         indices: &[u32],
-        state: &Carried,
     ) -> Drawn {
         let device = gpu.device();
-        let kind = if topology == D3D_PRIMITIVE_TOPOLOGY_POINTLIST {
-            D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
-        } else {
-            D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
-        };
-        let pipeline = self.pipeline(device, kind, gs, state);
         let index_buffer = uploaded(device, indices);
         let allocator: ID3D12CommandAllocator =
             unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
@@ -1381,7 +1548,7 @@ impl Draw {
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.ClearRenderTargetView(rtv, &[CLEAR; CHANNELS], None);
             list.SetGraphicsRootSignature(&self.root);
-            list.SetPipelineState(&pipeline);
+            list.SetPipelineState(pipeline);
             list.SetGraphicsRootShaderResourceView(MEMORY_ROOT, self.memory.GetGPUVirtualAddress());
             list.SetGraphicsRootShaderResourceView(LAUNCH_ROOT, self.launch.GetGPUVirtualAddress());
             // No second region (its header's count is 0): `memory` stands in.
@@ -1459,19 +1626,23 @@ impl Draw {
         }
     }
 
-    /// The pipeline drawing `kind` primitives, through `gs` if any, into
-    /// the target with `state`.
+    /// The pipeline drawing primitives of `topology`, through the geometry
+    /// entry `gs` if any, into the target with the title's `state`.
     fn pipeline(
         &self,
         device: &ID3D12Device,
-        kind: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
+        topology: D3D_PRIMITIVE_TOPOLOGY,
         gs: Option<&ID3DBlob>,
         state: &Carried,
     ) -> ID3D12PipelineState {
         let targets = Targets {
             formats: vec![DXGI_FORMAT_R32G32B32A32_FLOAT],
             depth: DXGI_FORMAT_UNKNOWN,
-            topology: kind,
+            topology: if topology == D3D_PRIMITIVE_TOPOLOGY_POINTLIST {
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
+            } else {
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+            },
             samples: 1,
         };
         pipeline(

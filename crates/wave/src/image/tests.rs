@@ -71,6 +71,31 @@ fn image(t: [u32; 8], width: u32, height: u32) -> Image {
     }
 }
 
+/// The test image as the base level of `levels` levels bound for `t`: each
+/// texel of the `l`th after it is 1000l more than [`texel`].
+fn image_of_levels(t: [u32; 8], levels: u32) -> Image {
+    let sizes = [(WIDTH, HEIGHT), (2, 1), (1, 1), (1, 1)];
+    let each = sizes
+        .into_iter()
+        .zip(0..levels)
+        .flat_map(|((w, h), level)| {
+            let above = move |bits| (f32::from_bits(bits) + 1000.0 * level as f32).to_bits();
+            let texels = image(t, w, h).texels;
+            texels.iter().map(|t| t.map(above)).collect::<Vec<_>>()
+        });
+    Image {
+        texels: each.collect(),
+        ..image(t, WIDTH, HEIGHT)
+    }
+}
+
+/// `wave` with `image` its one image, and the T# it is bound for.
+fn given(mut wave: Wave64, image: Image) -> Wave64 {
+    wave.sgprs[T_SGPR..T_SGPR + 8].copy_from_slice(&image.t);
+    wave.images = vec![image];
+    wave
+}
+
 /// A wave of [`SOME_LANES`] with the test image bound for `t`, `t` and
 /// `s` in the SGPRs, v4..v7 [`UNTOUCHED`], and lane `l` sampling at
 /// `coords(l)`.
@@ -181,8 +206,8 @@ fn sampler_fields_decode_at_mesas_bit_positions() {
             | 0x2a << 21
             | 1 << 27
             | 2 << 29,
-        0,
-        1 << 20 | 2 << 22 | 3 << 26,
+        0x123 | 0xabc << 12,
+        0x0102 | 0x15 << 14 | 1 << 20 | 2 << 22 | 3 << 26 | 1 << 29,
         2 << 30,
     ];
     assert_eq!(
@@ -193,6 +218,7 @@ fn sampler_fields_decode_at_mesas_bit_positions() {
             min_filter: 2,
             mip_filter: 3,
             max_aniso_ratio: 4,
+            aniso_override: true,
             aniso_threshold: 5,
             aniso_bias: 0x2a,
             depth_compare: 6,
@@ -202,14 +228,31 @@ fn sampler_fields_decode_at_mesas_bit_positions() {
             force_degamma: true,
             filter_mode: 2,
             border_color_type: 2,
-            level_moved: false,
+            min_lod: 0x123,
+            max_lod: 0xabc,
+            lod_bias: 0x0102,
+            lod_bias_sec: 0x15,
+            level_moved: true,
         }
     );
+    // LOD_BIAS has a sign, in its top bit, and no other field has.
+    for (bits, want) in [
+        (1, 1),
+        (0x1fff, 8191),
+        (0x2000, -8192),
+        (0x3f00, -256),
+        (0x3fff, -1),
+    ] {
+        assert_eq!(Sampler::of([0, 0, bits, 0]).lod_bias, want, "{bits:#x}");
+    }
+    let most = Sampler::of([0, u32::MAX, 0x3f << 14, 0]);
+    assert_eq!((most.min_lod, most.max_lod), (0xfff, 0xfff));
+    assert_eq!((most.lod_bias, most.lod_bias_sec), (0, 0x3f));
     // The bits between the fields read as none of them.
     let between = [
         !(0x3f | 7 << 9 | 7 << 12 | 1 << 15 | 7 << 16 | 3 << 19 | 0x3f << 21 | 1 << 27 | 3 << 29),
-        !0xfff,
-        !(0x3fff | 0x3f << 14 | 0xf << 20 | 3 << 26),
+        !0xff_ffff,
+        !(0x3fff | 0x3f << 14 | 0xf << 20 | 3 << 26 | 1 << 29),
         !(3 << 30),
     ];
     assert_eq!(Sampler::of(between), Sampler::of([0; 4]));
@@ -245,11 +288,6 @@ fn each_texture_refusal_is_at_its_edge() {
             "reserved select 3",
             t_words(WIDTH, HEIGHT, [4, 5, 6, 3], (0, 0), 9),
             TEXTURE_FORM,
-        ),
-        (
-            "two levels",
-            t_words(WIDTH, HEIGHT, [4, 5, 6, 7], (0, 1), 9),
-            launch::LOD_FROM_QUAD,
         ),
         (
             "levels 1 to 0",
@@ -292,7 +330,11 @@ fn each_sampler_refusal_is_at_its_edge() {
     };
     let cases = [
         // Not a pixel's wave: no quads to measure the footprint on.
-        ("aniso 1", with(0, 1 << 9), launch::LOD_FROM_QUAD),
+        (
+            "aniso 1",
+            [base[0] | 1 << 9, 0, 3 << 20 | 3 << 22, 0],
+            launch::LOD_FROM_QUAD,
+        ),
         ("mag bilinear", with(2, 1 << 20), launch::LOD_FROM_QUAD),
         ("min bilinear", with(2, 1 << 22), launch::LOD_FROM_QUAD),
         (
@@ -317,12 +359,14 @@ fn each_sampler_refusal_is_at_its_edge() {
         refused(wave(plain_t(), s, |_| (0.5, 0.5)), SAMPLE, want, case);
     }
     // The edges that run: wrap, clamp to the last texel, each axis apart,
-    // and the fields a one-level point sample does not look at.
+    // and the fields a one-level point sample does not look at, a ratio
+    // without the filters that ask for it among them.
     for s in [
         s_words(TEX_WRAP),
         base,
         [TEX_WRAP | TEX_CLAMP_LAST_TEXEL << 3, 0, 0, 0],
         with(2, 1 << 26),
+        with(0, 1 << 9),
         with(3, 3 << 30),
         with(2, 1 << 20 | 1 << 22),
         with(2, 1 << 20 | 3 << 22),
@@ -725,7 +769,7 @@ fn the_titles_sampler_decodes_as_aniso_bilinear_with_wrap() {
     assert_eq!((s.mag_filter, s.min_filter), (3, 3));
     assert_eq!((s.mip_filter, s.max_aniso_ratio), (2, 2));
     assert_eq!(s.check(ImageOp::Sample), Ok(Filter::Bilinear));
-    assert!(s.anisotropic());
+    assert_eq!(s.aniso_ratio(), 2);
 }
 
 /// A pixel's wave launched with lanes 0..`launched`, `exec` active, and
@@ -766,6 +810,19 @@ fn one_to_one_want(lane: usize, c: u32) -> u32 {
     (100.0 * c as f32 + along_y + along_x).to_bits()
 }
 
+/// Channel x of lane 0 at [`one_to_one`], its footprint two texels along u
+/// and one along v, worked by hand: two taps a third of a texel left and
+/// right of its place, 1/4 past texel 0's centre. They are 1/12 before and
+/// 7/12 past that centre, in 256ths (to the nearest) 21 before and 149
+/// past: 21/256 of texel 3, which is 3, by wrapping, and 149/256 of texel
+/// 1, which is 1. Along v each has [`one_to_one_want`]'s 2.5.
+const STRETCHED_ALONG_U: f32 = 2.5 + (3.0 * 21.0 / 256.0 + 149.0 / 256.0) / 2.0;
+/// As [`STRETCHED_ALONG_U`], the footprint two texels along v and one along
+/// u: taps a third of a texel above and below its place, 1/4 above row 0's
+/// centre, so 7/12 above and 1/12 below it: 149/256 and 21/256 of row 1,
+/// which is 10. Along u each has [`one_to_one_want`]'s 0.25.
+const STRETCHED_ALONG_V: f32 = 0.25 + 10.0 * (149.0 / 256.0 + 21.0 / 256.0) / 2.0;
+
 #[test]
 fn the_titles_sampler_on_a_one_to_one_footprint_runs_bilinear() {
     let launched = LANES;
@@ -795,8 +852,8 @@ fn the_footprint_is_read_from_lanes_outside_exec() {
     assert_eq!(ok.vgpr(4, 1), UNTOUCHED);
 
     // Lane 1 (along x) two texels away, then lane 2 (along y): the
-    // footprint stretches, and the sample is refused.
-    for (lane, axis) in [(1, 0), (2, 1)] {
+    // footprint stretches to 2 by 1, and the sample takes two taps.
+    for (lane, axis, want) in [(1, 0, STRETCHED_ALONG_U), (2, 1, STRETCHED_ALONG_V)] {
         let stretched = move |l: usize| {
             let (u, v) = one_to_one(l);
             match (l == lane, axis) {
@@ -805,17 +862,15 @@ fn the_footprint_is_read_from_lanes_outside_exec() {
                 _ => (u, v),
             }
         };
-        refused(
-            pixel_wave(LANES, 1, TITLE_S, stretched),
-            SAMPLE,
-            launch::LOD_FROM_QUAD,
-            &format!("lane {lane} stretched"),
-        );
+        let mut wave = pixel_wave(LANES, 1, TITLE_S, stretched);
+        run(&mut wave, SAMPLE).unwrap();
+        assert_eq!(wave.vgpr(4, 0), want.to_bits(), "lane {lane} stretched");
     }
     // Lane 3 is not read: coarse derivatives take lanes 0, 1 and 2.
     let far_corner = |l: usize| if l == 3 { (9.0, 9.0) } else { one_to_one(l) };
     let mut ok = pixel_wave(LANES, 1, TITLE_S, far_corner);
     run(&mut ok, SAMPLE).unwrap();
+    assert_eq!(ok.vgpr(4, 0), one_to_one_want(0, 0));
 }
 
 #[test]
@@ -862,58 +917,8 @@ fn a_footprint_needs_the_quads_lanes_held() {
 }
 
 #[test]
-fn the_titles_sampler_on_two_levels_is_refused() {
-    let t = t_words(WIDTH, HEIGHT, [4, 5, 6, 7], (0, 1), 9);
-    let mut wave = pixel_wave(LANES, 1, TITLE_S, one_to_one);
-    wave.sgprs[T_SGPR..T_SGPR + 8].copy_from_slice(&t);
-    wave.images[0].t = t;
-    refused(wave, SAMPLE, launch::LOD_FROM_QUAD, "levels 0 and 1");
-}
-
-#[test]
-fn the_footprint_ratio_is_at_its_edge() {
-    // Along y, lane 2 is (1 + e) texels from lane 0: the ratio is 1 + e.
-    let ratio_of = |e: f32| {
-        move |l: usize| {
-            let (u, v) = one_to_one(l);
-            (u, if l == 2 { v + e / HEIGHT as f32 } else { v })
-        }
-    };
-    let mut ok = pixel_wave(LANES, 1, TITLE_S, ratio_of(1.0 / 2048.0));
-    run(&mut ok, SAMPLE).unwrap();
-    refused(
-        pixel_wave(LANES, 1, TITLE_S, ratio_of(1.0 / 256.0)),
-        SAMPLE,
-        launch::LOD_FROM_QUAD,
-        "ratio 1 + 2^-8",
-    );
-    // The gate's edges: ratio 1, 1 + 2^-11 and the limit pass; 1 + 2^-9
-    // does not.
-    let ratio = |r: f32| isotropic([1.0, 0.0], [0.0, r]);
-    assert!(ratio(1.0));
-    assert!(ratio(1.0 + 1.0 / 2048.0));
-    assert!(ratio(ISOTROPY_LIMIT));
-    assert!(!ratio(1.0 + 1.0 / 512.0));
-    // Rotated, still a circle.
-    assert!(isotropic([3.0, 4.0], [-4.0, 3.0]));
-    // Equal lengths, not at right angles: an ellipse.
-    assert!(!isotropic([1.0, 0.0], [0.6, 0.8]));
-    // Degenerate, NaN and infinite footprints never pass the gate.
-    assert!(!isotropic([0.0, 0.0], [0.0, 0.0]));
-    assert!(!isotropic([1.0, 0.0], [2.0, 0.0]));
-    assert!(!isotropic([f32::NAN, 0.0], [0.0, 1.0]));
-    assert!(!isotropic([1.0, 0.0], [0.0, f32::NAN]));
-    assert!(!isotropic([f32::INFINITY, 0.0], [0.0, f32::INFINITY]));
-    assert!(!isotropic([f32::INFINITY, 0.0], [0.0, 1.0]));
-}
-
-#[test]
-fn the_footprint_flushes_denormals_as_d3d_does() {
-    // Each product is 1e-40, a denormal: flushed, the determinant is 0.
-    assert!(!isotropic([1e-20, 0.0], [0.0, 1e-20]));
-    // A denormal input is flushed too.
+fn floats_are_flushed_as_d3d_does() {
     let denormal = f32::from_bits(1);
-    assert!(!isotropic([denormal, 0.0], [0.0, denormal]));
     assert_eq!(derivative(1e-20, 0.0, 1e-20, 0.0), 0.0);
     assert_eq!(derivative(denormal, 1.0, 1.0, 0.5), 0.5);
     assert_eq!(ftz(-denormal).to_bits(), (-0.0f32).to_bits());
@@ -1149,13 +1154,11 @@ fn an_interpolated_footprint_needs_each_link_of_the_chain() {
         program(&lines),
         "I written",
     );
-    // An anisotropic gradient: v steps two texels a pixel along y.
-    let stretched = [0.125, 0.0, 0.0, 0.25];
-    refused_with(
-        interpolating_wave(Some(stretched)),
-        interpolated_sample(chain, &[]),
-        "stretched along y",
-    );
+    // An anisotropic gradient runs: v steps two texels a pixel along y.
+    let mut wave = interpolating_wave(Some([0.125, 0.0, 0.0, 0.25]));
+    wave.run(&interpolated_sample(chain, &[]), STEP_LIMIT)
+        .unwrap();
+    assert_eq!(wave.vgpr(4, 0), STRETCHED_ALONG_V.to_bits());
 }
 
 // Gathers: the two forms run, x only, through the same T# and S# SGPRs as
@@ -1360,3 +1363,4 @@ fn a_compute_wave_is_given_the_far_depth_and_others_none() {
 }
 
 mod access;
+mod footprint;

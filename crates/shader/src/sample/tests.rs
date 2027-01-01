@@ -97,7 +97,7 @@ fn read(paired: bool, offset: u32) -> ImageUse {
     }
 }
 
-/// [`read`]'s image, read by `image_sample` alone.
+/// [`read`]'s image, read by an `image_sample`.
 fn sampled(paired: bool, offset: u32) -> ImageUse {
     ImageUse {
         sampled: true,
@@ -127,7 +127,7 @@ fn analytic(lowered: &Lowered) -> bool {
 fn the_title_shaped_sample_lowers_to_loads_of_its_image() {
     let lowered = pixel(&title_shaped(&[]));
     let own = &lowered.program;
-    assert_eq!(own.matches("image_blended(image0").count(), 1, "{own}");
+    assert_eq!(own.matches("image_filtered(image0").count(), 1, "{own}");
     assert!(!own.contains("Sample"), "no host sampler: {own}");
     assert!(own.contains("Texture2D<float4> image0 : register(t7);"));
     assert!(lowered.approximations().contains(&"image_sample"));
@@ -345,25 +345,48 @@ fn each_access_declares_its_image_read_or_stored_to_and_is_counted() {
 
 #[test]
 fn an_access_with_a_sampler_asks_whether_its_t_sharp_has_several_levels() {
-    // BASE_LEVEL and LAST_LEVEL of the T# in s[4:11], MIN_LOD and the two
-    // biases of the S# in s[16:19].
-    let several = "bool several = ((levels >> 12u) & 15u) != ((levels >> 16u) & 15u);\n";
-    let moved = " && ((ld(17u) & 4095u) | (ld(18u) & 1048575u)) != 0u";
-    for (access, moved, refused) in [
-        (SAMPLE, "", 2),
-        (SAMPLE_LZ, moved, 1),
-        (GATHER_LZ, moved, 1),
-    ] {
+    // The T# is in s[4:11]; of the S# in s[16:19], MIN_LOD and the two biases
+    // move a level-zero read's level, and a second bias or the mip filter no
+    // name has stops an `image_sample`.
+    let last = "uint last = image_field(4u, LAST_LEVEL) - image_field(4u, BASE_LEVEL);\n";
+    let moved = "((ld(17u) & 4095u) | (ld(18u) & 1048575u)) != 0u";
+    let unnamed =
+        "image_field(16u, LOD_BIAS_SEC) != 0u || image_field(16u, MIP_FILTER) > MIP_LINEAR";
+    for (access, not_run) in [(SAMPLE, unnamed), (SAMPLE_LZ, moved), (GATHER_LZ, moved)] {
         let own = accessing(&access).program;
-        let stop = format!("if (refused == 0u && several{moved})\n{{\nrefused = {refused}u;\n}}\n");
-        let asked = format!("uint levels = ld(7u);\n{several}{stop}");
+        let stop =
+            format!("if (refused == 0u && last != 0u && ({not_run}))\n{{\nrefused = 1u;\n}}\n");
         // After whether its image is given.
         let given = own.find("image_given(0u, 4u, dims)").expect("asked");
-        assert!(own[given..].contains(&asked), "{own}");
+        assert!(own[given..].contains(&format!("{last}{stop}")), "{own}");
     }
     for access in [LOAD, STORE] {
-        assert!(!accessing(&access).program.contains("several"));
+        assert!(!accessing(&access)
+            .program
+            .contains("uint last = image_field"));
     }
+}
+
+/// What this proves: a sample whose footprint cannot be formed stops where it
+/// has levels or taps to choose from, and reads one tap of the base level
+/// where it has not; and a level-zero read does so whatever its coordinates.
+#[test]
+fn a_sample_with_no_footprint_stops_where_it_would_choose_by_it() {
+    let chooses = "if (refused == 0u && image_chooses(16u, last))\n{\nrefused = 2u;\n}\n";
+    let has = |lowered: Lowered| {
+        [
+            chooses,
+            "image_blended(image0, 0u, corners, w, blends)",
+            "image_filtered(image0, ",
+        ]
+        .map(|text| lowered.program.contains(text))
+    };
+    assert_eq!(has(accessing(&SAMPLE)), [true, true, false]);
+    let mut interpolated = title_shaped(&[]);
+    assert_eq!(has(pixel(&interpolated)), [false, false, true]);
+    let sample = interpolated.iter().position(|&w| w == SAMPLE[0]).unwrap();
+    interpolated[sample..sample + 2].copy_from_slice(&SAMPLE_LZ);
+    assert_eq!(has(pixel(&interpolated)), [false, true, false]);
 }
 
 /// `s_load_dwordx8 s[4:11], s[0:1], offset`.
@@ -377,19 +400,25 @@ fn in_turn(accesses: &[(u32, [u32; 2])]) -> Vec<u32> {
     accesses.iter().flat_map(one).collect()
 }
 
-/// What this proves: an image is `sampled` only when each access of it is
-/// an `image_sample`, in either order.
+/// What this proves: an image is `sampled` when any access of it is an
+/// `image_sample`, in either order.
 #[test]
-fn an_image_read_by_another_access_too_is_not_sampled_alone() {
+fn an_image_is_sampled_whatever_else_reads_it_too() {
     let lowered = accessing(&in_turn(&[
         (0x20, SAMPLE),
         (0x40, SAMPLE),
         (0x40, LOAD),
         (0x60, SAMPLE_LZ),
         (0x60, SAMPLE),
-        (0x20, SAMPLE),
+        (0x80, SAMPLE_LZ),
+        (0x80, LOAD),
     ]));
-    let images = [sampled(false, 0x20), read(false, 0x40), read(false, 0x60)];
+    let images = [
+        sampled(false, 0x20),
+        sampled(false, 0x40),
+        sampled(false, 0x60),
+        read(false, 0x80),
+    ];
     assert_eq!(lowered.images(), images);
 }
 
