@@ -510,6 +510,14 @@ pub fn region_wave() -> Wave64 {
 pub fn regions_interpreted(
     program: &[u32],
 ) -> (Wave64, Result<u64, Error>, [Vec<u32>; COMPUTE_REGIONS]) {
+    regions_interpreted_within(program, STEP_LIMIT)
+}
+
+/// As [`regions_interpreted`], the wave stopped after `step_limit` steps.
+pub fn regions_interpreted_within(
+    program: &[u32],
+    step_limit: u32,
+) -> (Wave64, Result<u64, Error>, [Vec<u32>; COMPUTE_REGIONS]) {
     let at: [usize; COMPUTE_REGIONS] =
         std::array::from_fn(|n| n * REGION_LOW / DWORD_BYTES as usize);
     let mut dwords = vec![0; at[COMPUTE_REGIONS - 1] + REGION_DWORDS];
@@ -521,7 +529,7 @@ pub fn regions_interpreted(
         base: REGIONS[0].base,
         dwords,
     };
-    let ended = wave.run(program, u64::from(STEP_LIMIT));
+    let ended = wave.run(program, u64::from(step_limit));
     let after = &wave.memory.dwords;
     let regions = at.map(|from| after[from..from + REGION_DWORDS].to_vec());
     (wave, ended, regions)

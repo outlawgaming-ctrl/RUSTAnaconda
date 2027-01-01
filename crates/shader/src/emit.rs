@@ -490,7 +490,8 @@ pub(crate) struct Emitter<'a> {
     /// Whether a gather was lowered with that value.
     pub(crate) gathers: bool,
     /// Whether cases alike in all but their literals share a function
-    /// whatever the program's size (`crate::SHARE_LEAST_BYTES`).
+    /// whatever the program's size (`crate::SHARE_LEAST_BYTES`,
+    /// `crate::COMPUTE_SHARE_LEAST_BYTES`).
     pub(crate) share_always: bool,
     /// Whether shape tables past `crate::STATIC_SHAPE_BYTES` are read from
     /// buffers (a compute program's entry, §12.4 step 36); every other

@@ -3640,7 +3640,8 @@ compute, and drawn from what the waves exported.
    and on one pixel entry of a replay run FXC failed with an internal
    error ("source register relative index temp register ... uninitialized").
    So cases share a function only once their text is
-   `SHARE_LEAST_BYTES` (1 MiB) or more; below it each case keeps a
+   `SHARE_LEAST_BYTES` (1 MiB) or more (a compute entry's from 128 KiB,
+   step 73); below it each case keeps a
    function of its own with its literals, through the same rows table.
    In that run the large entry came to 436,555 chars, compiled by DXC in
    about 1 s, and its pipeline was made in about 2 s, where before the
@@ -3975,8 +3976,9 @@ compute, and drawn from what the waves exported.
     (`tables_in_buffers`, by its `shape_rows` declaration) is refused
     before FXC, without DXC or with `ANACONDA_DXC_LEAST_BYTES=0`: FXC
     would accept it and might never finish. Such an entry got no pipeline
-    before either (its static tables were past FXC's), so the result is
-    the same, counted as any refused dispatch is; no switch, no hatch.
+    before either (its static tables were past FXC's; step 73's lower
+    bound changes that, see its limits), so the result is the same,
+    counted as any refused dispatch is; no switch, no hatch.
     Every static entry, of any stage, goes to FXC without DXC as before,
     however large its tables. **Evidence:** a refused
     compute pipeline's line ends with `(code of N bytes; tables: R rows
@@ -7352,3 +7354,101 @@ compute, and drawn from what the waves exported.
     device (a copy of the test that takes that adapter, as Wine has no
     WARP) and runs on WARP in Windows CI. Each of these was seen failing
     with its rule removed or its two tiers swapped. Not run in the game.
+73. Built, a compute program shares its functions from 128 KiB of case
+    text, not 1 MiB. Runs 330, 331, 333 and 334 were stopped at the
+    12,000 MiB cap 304 to 391 s in, with the driver at compute programs
+    of one function per instruction. Run 333 was making 738 to 741, 1.3
+    to 1.6 MB of DXIL each: 738 had taken 80 s and 1,029 MiB of
+    committed memory, about 0.66 MiB per KB, and was not finished. Run
+    330 was making four others of 0.8 to 1.3 MB (837, 1491, 1515 and
+    1566). In runs 331 and 334 no compile was left on a worker, only the
+    second one the driver makes of a pipeline on a D3D background
+    thread, here of 737's wide entry (1.8 MB; seen in run 334, inferred
+    for 331). In run 337 that one took over 85 s and, by what the
+    driver's memory rose, 1.2 to 1.6 GB. Neither compile is kept when
+    the run ends first, so the next run begins it again. Programs 653 to
+    655, past 1 MiB of text and so in the shared form of step 31, came
+    to 224 to 314 KB and 2.1 to 3.3 s.
+
+    **The rule.** A compute program's entry, default or wide, shares one
+    function per shape once its cases' text is
+    `COMPUTE_SHARE_LEAST_BYTES` (128 KiB). Step 31's reasons for 1 MiB
+    do not hold there: a compute entry's registers are in a buffer, so
+    an index read from a table makes no indexed temporary. Draw and lane
+    entries keep 1 MiB for those reasons, and mesh waves entries because
+    they have no table buffers (step 36). Both of a program's entries
+    have the same cases (the region count reaches only the helpers), so
+    both choose the same form and a wide dispatch may bind the default
+    entry's tables. Why 128 KiB: programs just under it still come to
+    about 400 KB and 5 s, and a bound of 256 KiB would leave fifteen of
+    about 620 KB, 12 to 18 s each. Cold driver time for a KiB of DXIL,
+    278 pipelines made outside the game: 9 ms at 200 to 300 KiB, 12 at
+    350 to 450, 22 at 600 to 800 and 45 past 800.
+
+    **Typed stores.** Text does not tell a typed store's size: its case
+    is about 3 KB but calls `typed_store` twice, which DXC writes out in
+    full. In a program of typed stores alone each added 41 KB of DXIL (1
+    store 44,880 bytes, 7 stores 294,092). So program 640, 1,612 bytes
+    of title code with 35 of them, stayed under the bound, came to
+    1,660,000 bytes and took the driver 101.9 s in run 335. A typed
+    store's case now counts as `TYPED_STORE_CASE_BYTES` (16 KiB, the 13
+    KB of other cases that compile to as much, rounded up): eight of
+    them share, and 35 come to 46,880 bytes. Typed loads are not
+    weighed: the programs that hold most of them came to 384 KB or less.
+
+    No switch and no hatch: each case runs the same statements with the
+    same values.
+
+    **Measured** (RTX 5070; main 8201bc0 with step 67.13b and this step,
+    before the typed stores' rule; the settings of run 333, which was
+    main c9f9048 with step 67.13b). Of the programs also met in runs 333
+    and 334, 64 changed form, from 42.8 to 9.4 MB of DXIL with both
+    entries: 735 to 741 from 1.1 to 1.8 MB to 132 to 226 KB, each made
+    in 1.4 to 2.8 s. Runs 335 and 336 went the whole 600 s and ended at
+    11,083 and 10,571 MiB resident; run 333 was stopped at the cap at
+    304 s. Programs dispatched: 47 and 48, against 12 in run 333 and 34
+    in run 334. Run 338 (main 919507f with step 67.13b and the whole
+    step) did the same, ending at 11,173 MiB with 50 programs
+    dispatched: program 640 came to 97,028 bytes in 738 ms, and no
+    compute program over 409,508 bytes was made. The most resident at
+    any time in the three runs was 11,376 MiB (run 335), so the cap is
+    still near.
+
+    **Not measured: the speed.** Another program was drawing on the same
+    graphics card from before run 335 to after run 338, and GPU work
+    took longer for it: lists of 11 or 12 draws and no dispatch, which
+    this step does not touch, were waited for 92 and 99 ms (median) in
+    runs 333 and 334, 180 to 184 ms in 335 to 337 and 243 ms in 338. In
+    the loading phase, where only programs 928 and 930 are dispatched
+    (both changed form here), a frame took 128 and 115 ms in runs 333
+    and 334, 215, 221 and 200 ms in 335, 336 and 338, and 189 ms in run
+    337, which has none of this step (it is main 919507f with step 72,
+    without step 67.13b). So the runs with this step were 6 to 17%
+    slower than 337, where 333 and 334 differ by 11% between themselves:
+    whether the form costs anything is not known. A shared case reads
+    each register number, offset and stop number that differs from a
+    table: a constant array up to 32 KiB of tables, an upload heap past
+    it (the `shortcut:` of step 36). To measure it, run the scene with
+    nothing else on the card and compare the loading phase with runs 333
+    and 334.
+
+    **Limits.** The step makes each compile short; it does not bound how
+    many run at once. Every program that changes form misses the DXC
+    folder and the driver's cache once. Without DXC, or with
+    `ANACONDA_DXC_LEAST_BYTES=0`, a program between the two bounds whose
+    arguments take its tables past 32 KiB is refused, where FXC was
+    given it before. Mesh waves entries are now the largest compiles
+    left: run 338 made 209, of which 20 were not cached and took the
+    driver 322 s, one of 972,460 bytes 65 s. They need table buffers, or
+    a bound on their tables, before they can share.
+
+    Proof: unit tested: the bound and one addition under it, the wave
+    and lane forms not shared past it; the same tables for a default and
+    a wide entry; eight typed stores shared and seven not. On WARP (on
+    the PC, compiled by FXC), against the interpreter: a wide entry of
+    200 additions past the bound that reaches the last region, every
+    register compared, and eight typed stores of four registers at eight
+    offsets. Seen failing: the bound at 1 MiB, the bound for every form,
+    default and wide choosing apart, and the typed stores not weighed.
+    Shared atomics and gathers are not run on WARP. Run in the game as
+    above; no picture compared.

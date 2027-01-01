@@ -2,7 +2,8 @@ use super::*;
 use crate::emit::{reach, Emitter};
 use crate::{
     fxc_takes, lower, lower_compute, lower_compute_shared, lower_lane, shape_table_entries,
-    tables_in_buffers, FXC_SHAPE_ENTRIES, LANES, ROW_LANES, STATIC_SHAPE_BYTES,
+    tables_in_buffers, COMPUTE_SHARE_LEAST_BYTES, FXC_SHAPE_ENTRIES, LANES, ROW_LANES,
+    STATIC_SHAPE_BYTES,
 };
 use anaconda_wave::image::FAR_DEPTH;
 use std::collections::BTreeMap;
@@ -325,6 +326,27 @@ fn a_small_program_keeps_a_function_per_instruction_and_its_literals() {
     assert!(!own.program.contains("shape_args"));
     assert!(functions(&shared) < instructions);
     assert!(shared.program.contains("shape_args"));
+}
+
+#[test]
+fn a_compute_program_shares_functions_from_its_own_bound_and_no_other_form_does() {
+    let case_bytes = |count| -> usize {
+        cases(compute_emitter(&many_instances(count)))
+            .iter()
+            .map(|(_, text)| text.len())
+            .sum()
+    };
+    // The first count whose cases hold the bound: a few kilobytes each.
+    let past = (1..)
+        .find(|count| case_bytes(*count) >= COMPUTE_SHARE_LEAST_BYTES)
+        .unwrap();
+    let shares = |lowered: crate::Lowered| lowered.program.contains("shape_args[");
+    assert!(shares(lower_compute(&many_instances(past), 1)));
+    assert!(!shares(lower_compute(&many_instances(past - 1), 1)));
+    // A draw entry's registers are FXC's indexed temporaries, and a mesh
+    // pass's waves have no table buffers.
+    assert!(!shares(lower(&many_instances(past), 1)));
+    assert!(!shares(lower_lane(&many_instances(past), 1)));
 }
 
 /// [`shaped`] of `cases`, shared, its tables in buffers past `most` bytes.

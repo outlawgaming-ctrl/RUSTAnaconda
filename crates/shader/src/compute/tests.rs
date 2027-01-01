@@ -204,17 +204,28 @@ fn a_wide_entry_declares_and_reaches_the_eighth_region_and_the_default_none_past
 #[test]
 fn the_wide_and_default_entries_agree_on_what_a_dispatch_shares() {
     // A store and an atomic, a gather, an LDS read with a barrier, and a
-    // program shared whatever its size: what `ComputeFacts` keeps of the
-    // default entry serves the wide one's dispatches too.
+    // compare-swap: what `ComputeFacts` keeps of the default entry serves
+    // the wide one's dispatches too. The last is past
+    // `COMPUTE_SHARE_LEAST_BYTES`: both entries share its functions, so
+    // they read the same shape tables (§12.4 step 73).
     let programs = [
         [&STORE_X2[..], &ADD_GLC].concat(),
         program(&GATHER_L),
         [&LDS_WRITE_READ2[..], &[BARRIER, ENDPGM]].concat(),
         program(&CMPSWAP_GLC),
+        crate::corpus::compute::many_instances(200, None),
     ];
-    for words in &programs {
+    let shape_tables = |lowered: &Lowered| {
+        let (_, tables) = lowered.program.split_once("shape_rows[").unwrap();
+        let (tables, _) = tables.split_once("\nuint2 shape_").unwrap();
+        tables.to_string()
+    };
+    for (n, words) in programs.iter().enumerate() {
         let default = lower_compute(words, STEP_LIMIT);
         let wide = lower_compute_wide(words, STEP_LIMIT);
+        let tables = shape_tables(&default);
+        assert_eq!(tables, shape_tables(&wide), "{words:#x?}");
+        assert_eq!(tables.contains("shape_args["), n == programs.len() - 1);
         assert_eq!(wide.stops(), default.stops(), "{words:#x?}");
         assert_eq!(wide.layout.wave_dwords(), default.layout.wave_dwords());
         assert_eq!(wide.shape_image(), default.shape_image());
@@ -498,6 +509,19 @@ fn an_sgpr_offset_is_added_and_its_range_agreement_checked_last() {
     // With no SGPR offset the text is as it was.
     let plain = lower_compute(&program(&STORE_X2), STEP_LIMIT);
     assert!(!own_text(&plain).contains("unshifted"));
+}
+
+#[test]
+fn a_few_typed_stores_share_their_functions_by_what_they_compile_to() {
+    let least = crate::COMPUTE_SHARE_LEAST_BYTES / crate::TYPED_STORE_CASE_BYTES;
+    let shares = |stores: usize| {
+        let lowered = lower_compute(&program(&STORE_FORMAT_IDX.repeat(stores)), STEP_LIMIT);
+        let own = own_text(&lowered);
+        assert!(own.len() < crate::COMPUTE_SHARE_LEAST_BYTES, "small text");
+        own.contains("shape_args[")
+    };
+    assert!(shares(least));
+    assert!(!shares(least - 1));
 }
 
 #[test]

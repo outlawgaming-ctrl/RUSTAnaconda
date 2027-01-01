@@ -150,7 +150,18 @@ pub const STATIC_SHAPE_BYTES: usize = 32 << 10;
 /// error on one such pixel entry. Below this every case keeps a function
 /// of its own with its literals, as before; above it the text of one
 /// function per instruction grows past what compilers and drivers take.
+/// A compute entry has its own bound, [`COMPUTE_SHARE_LEAST_BYTES`].
 pub const SHARE_LEAST_BYTES: usize = 1 << 20;
+/// [`SHARE_LEAST_BYTES`] for a compute program's entry. Its registers are
+/// in a buffer, so an index read from a table makes no indexed temporary,
+/// and a driver's time for one pipeline rises faster than its size past
+/// about 450 KB of code (docs/shader-draw-form.md §12.4 step 73).
+pub const COMPUTE_SHARE_LEAST_BYTES: usize = 1 << 17;
+/// What a typed store's case counts for towards
+/// [`COMPUTE_SHARE_LEAST_BYTES`]: about 3 KB of text that calls
+/// `typed_store` twice, but 41 KB of compiled code, as much as some 13 KB
+/// of other cases, rounded up to a power of two (§12.4 step 73).
+pub const TYPED_STORE_CASE_BYTES: usize = 1 << 14;
 /// The SRV register (`t5`) of `shape_rows` in a compute entry whose shape
 /// tables are read from buffers; t0 to t4 are the other entries'.
 pub const SHAPE_ROWS_REGISTER: u8 = 5;
@@ -450,8 +461,21 @@ fn indexed_refusal(refusal: anaconda_wave::Refusal) -> usize {
 
 /// The shader of `emitter`'s `cases`.
 fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limit: u32) -> Lowered {
-    let case_bytes: usize = cases.values().map(|r| r.case.text.len()).sum();
-    let share = emitter.share_always || case_bytes >= SHARE_LEAST_BYTES;
+    let case_bytes: usize = cases
+        .values()
+        .map(|r| match r.case.text.contains("typed_store(") {
+            true => TYPED_STORE_CASE_BYTES,
+            false => r.case.text.len(),
+        })
+        .sum();
+    // Writable waves are a compute program's, default and wide alike: both
+    // have the same cases, so they choose the same form, which the shape
+    // tables a dispatch binds rest on.
+    let least = match emitter.writable {
+        true => COMPUTE_SHARE_LEAST_BYTES,
+        false => SHARE_LEAST_BYTES,
+    };
+    let share = emitter.share_always || case_bytes >= least;
     let shaped = shape::shaped(
         cases.iter().map(|(at, r)| (*at, r.case.text.as_str())),
         share,

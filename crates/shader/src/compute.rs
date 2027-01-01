@@ -112,8 +112,8 @@ pub fn lower_compute_wide(program: &[u32], step_limit: u32) -> Lowered {
 
 /// As [`lower_compute`], with cases alike in all but their literals
 /// sharing a function however small the program: what a program of
-/// [`SHARE_LEAST_BYTES`](crate::SHARE_LEAST_BYTES) and more is lowered
-/// to, for tests of that form on small programs.
+/// [`COMPUTE_SHARE_LEAST_BYTES`](crate::COMPUTE_SHARE_LEAST_BYTES) and
+/// more is lowered to, for tests of that form on small programs.
 #[doc(hidden)]
 pub fn lower_compute_shared(program: &[u32], step_limit: u32) -> Lowered {
     lowered(
