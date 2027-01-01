@@ -230,7 +230,7 @@ pub const REGISTRY: &[Switch] = &[
         name: "ANACONDA_SHADER_SURVEY",
         kind: Kind::Debug,
         default: Default::Flag(false),
-        doc: "1: the first time a shader's code is seen at pipeline creation, also log one line on what it holds behind its first stops, in counts (docs/shader-draw-form.md §10). A second pass over each distinct shader; slows the start.",
+        doc: "1: each shader's line at pipeline creation also says how much of it is lowered and what stops a wave (docs/shader-draw-form.md §12.4 step 72), and the first time its code is seen one more line says what it holds behind those stops, in counts (§10). Two more passes over each distinct shader inside the title's create calls; slows the loading.",
     },
     Switch {
         name: "ANACONDA_DRAW_REPLAY",

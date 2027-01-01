@@ -1303,9 +1303,10 @@ method is proven.
   write mask. Deleted when target contents are carried.
 - New `ANACONDA_SHADER_SURVEY`: `Kind::Debug`, a flag, off by default. On,
   the survey (§10) is made and logged the first time each distinct shader
-  is seen: a second pass over the shader, so it slows the start. It has no
-  hatch: it skips, forces and approximates nothing, and what is lowered is
-  the same either way.
+  is seen, and the shader's own line says what stops it (§12.4 step 72):
+  two passes over the shader, so it slows the start. It has no hatch: it
+  skips, forces and approximates nothing, and the entries made are the
+  same either way.
 
 ### 9.8 Not known
 
@@ -1695,8 +1696,9 @@ Status: built, compiled and unit tested, the provenance parts too. Not run
 in the game.
 
 Lowering follows only what a wave can reach, and an instruction that stops
-every wave has no successor. So the `stops at:` list of a shader's line is
-its first stop on each path, and what lies behind is unseen. The survey
+every wave has no successor. So the `stops at:` list of a shader's line
+(said in a survey run only, §12.4 step 72) is its first stop on each path,
+and what lies behind is unseen. The survey
 (`anaconda_shader::survey`) shows it, in counts, so the order of the work
 on the title's shaders rests on what they hold.
 
@@ -2308,9 +2310,9 @@ compute, and drawn from what the waves exported.
    no longer mark their list, so the work after them in the list is made;
    a count out of range, another slot 61 form, or a call while not
    recording still marks it. The
-   `[shader]` line of each primitive shader already names what stops its
-   wave-form lowering. That line names only the first stop on each path
-   (the walk ends there) and also names sites that stop only for some
+   `[shader]` line of each primitive shader names, in a run that surveys its
+   shaders (step 72), what stops its wave-form lowering. That line names
+   only the first stop on each path (the walk ends there) and also names sites that stop only for some
    values, so it is a frontier, not the list of what is owed; the survey
    (§10) gives the whole list.
 2. Built. The interpreter runs `s_barrier` as nothing (exact while every
@@ -3641,7 +3643,8 @@ compute, and drawn from what the waves exported.
    and on one pixel entry of a replay run FXC failed with an internal
    error ("source register relative index temp register ... uninitialized").
    So cases share a function only once their text is
-   `SHARE_LEAST_BYTES` (1 MiB) or more; below it each case keeps a
+   `SHARE_LEAST_BYTES` (1 MiB) or more (a compute entry's from 128 KiB,
+   step 73); below it each case keeps a
    function of its own with its literals, through the same rows table.
    In that run the large entry came to 436,555 chars, compiled by DXC in
    about 1 s, and its pipeline was made in about 2 s, where before the
@@ -3976,8 +3979,9 @@ compute, and drawn from what the waves exported.
     (`tables_in_buffers`, by its `shape_rows` declaration) is refused
     before FXC, without DXC or with `ANACONDA_DXC_LEAST_BYTES=0`: FXC
     would accept it and might never finish. Such an entry got no pipeline
-    before either (its static tables were past FXC's), so the result is
-    the same, counted as any refused dispatch is; no switch, no hatch.
+    before either (its static tables were past FXC's; step 73's lower
+    bound changes that, see its limits), so the result is the same,
+    counted as any refused dispatch is; no switch, no hatch.
     Every static entry, of any stage, goes to FXC without DXC as before,
     however large its tables. **Evidence:** a refused
     compute pipeline's line ends with `(code of N bytes; tables: R rows
@@ -7288,39 +7292,64 @@ compute, and drawn from what the waves exported.
     may refuse a pipeline that was drawn. No switch. Proof: compiled for
     Linux; the carried state, the two refusals, the pipelines told apart,
     the count (made, refused, indexed, a failed host) and the line unit
-    tested, each guard removed in turn and its test seen failing. Not run
-    in the game: the fill's colour has never been logged, so the frames may
-    stay black if it is black, as a loading screen's may be. To read from
-    the next run: description 50450's draw line (blend, write mask, depth
-    test, facing asked for) and probe, no refusal "state not carried:
-    rectangle with cull mode 3", whether any says "differ by face", and
-    captures of the loading frames and of the menu frames after them, which
-    it may change too.
-69. Measured: the host's work inside the calls the title makes while it
-    loads. The black frames of step 68 are loading screens, and the title
-    stays on them far longer than it did: its application state 1 came 55 s
-    into run 327 and 14.6 s into run 84, its state 3 at 87 s and 19 s. A
-    title thread that creates a pipeline state waits while the host lowers
-    its shaders: each shader once for its log line, each vertex and pixel
-    pair once for its entries, each compute program for its entry and again
-    for the survey of what it may write. How the time splits is not known,
-    and it is measured before any of it is moved (coding rule 10).
-    `crates/api/src/title_time.rs` counts seven kinds of work, each with
-    its number, total and longest: the whole graphics and compute create
-    calls with their log lines, the four lowerings inside them, and the
-    storage requests served. The parts are also in their whole, and the
-    totals add up every thread's time, so they can pass the clock's. A
-    `[measure] title calls` line follows the memory and sections lines
-    through the run (`ANACONDA_MEMORY_LINE_FRAMES`) and at its end, so the
-    lines before and after the title's state lines give what the loading
-    took. Nothing is skipped, moved or cached; each piece of work costs two
-    clock reads and one short lock. To read from the next run: which of the
-    seven grows with the loading screens. The first candidate to move is
-    the compute write survey, to the first use of its program. Proof:
-    compiled for Linux; each call unit tested to count under its own name
-    and in its order, each timer removed in turn, and names swapped between
-    timers, and the test seen failing. Not run in the game; nothing
-    measured yet.
+    tested, each guard removed in turn and its test seen failing. Run 334
+    (built from cc2d1e0, marked dirty, `ANACONDA_PLACEHOLDER_FILL` off): the
+    fill is made (4,205 draws counted as assumed over 4,880 frames), and no
+    line says "rectangle with cull mode 3" or "differ by face". Its probe reads
+    the layer as opaque black before it (after description 3's draw) and as 0
+    in all four channels after it, at each of five points, so it draws and its
+    colour is transparent black: it empties the UI layer, which 50451 then lays
+    over the swap target with ONE and INV_SRC_ALPHA. So the loading frames stay
+    black (85 of 119 captures by file size, two opened, both 0 in all four
+    channels where run 327's had alpha 255) because the title draws nothing
+    else in them. Two movies are open from 50 s to 81 s, over 21 of the 85, and
+    the host serves a one-frame stand-in for each, so a console may show a
+    picture there. What changed is what the layer hides: the captured menu
+    frames held alpha 255 everywhere in run 329, and of the eight read in run
+    334 six hold 21 to 52 between the menu's bars and two hold 244 (a fade, by
+    the look of it). So the scene can show through once its passes draw. Not
+    seen by a person.
+69. Measured: the host's work inside the calls the title makes while it loads.
+    The black frames of step 68 are loading screens, and the title stays on
+    them far longer than it did: its application state 1 came 55 s into run 327
+    and 14.6 s into run 84, its state 3 at 87 s and 19 s. A title thread that
+    creates a pipeline state waits while the host lowers its shaders: each
+    shader once for its log line (until step 72), each vertex and pixel pair
+    once for its entries, each compute program for its entry and again for the
+    survey of what it may write. How the time splits was not known, and it is
+    measured before any of it is moved (coding rule 10).
+    `crates/api/src/title_time.rs` counts seven kinds of work, each with its
+    number, total and longest: the whole graphics and compute create calls with
+    their log lines, the four lowerings inside them, and the storage requests
+    served. The parts are also in their whole, and the totals add up every
+    thread's time, so they can pass the clock's. A `[measure] title calls` line
+    follows the memory and sections lines through the run
+    (`ANACONDA_MEMORY_LINE_FRAMES`) and at its end, so the lines before and
+    after the title's state lines give what the loading took. Nothing is
+    skipped, moved or cached; each piece of work costs two clock reads and one
+    short lock. Proof: compiled for Linux; each call unit tested to count under
+    its own name and in its order, each timer removed in turn, and names
+    swapped between timers, and the test seen failing. Run 334 (built from
+    cc2d1e0, marked dirty), totals over every thread at its end:
+
+    | Work | Number | Total | Longest |
+    |---|---|---|---|
+    | graphics creates | 81,506 | 494.9 s | 0.2 s |
+    | compute creates | 2,689 | 336.7 s | 3.0 s |
+    | of both, shader reports | 25,501 | 302.8 s | 0.9 s |
+    | of graphics, draw entries | 24,059 | 260.2 s | 0.1 s |
+    | of compute, entries | 2,683 | 102.1 s | 0.7 s |
+    | of compute, write surveys | 2,683 | 135.6 s | 3.0 s |
+    | storage requests | 143,609 | 36.0 s | 0.1 s |
+
+    These calls run through the whole of the loading. Divided by the clock they
+    keep 8 to 15 threads busy with compute creates from 21 s to 49 s, and then
+    close to five with graphics creates from 49 s to 78 s and from 94 s to 156
+    s; 64.2 s of the graphics creates came before the first line at 21 s. 82 of
+    the 85 black captures of step 68 fall in those stretches, which end as the
+    menus come. That the title waits for the calls, and not for something that
+    runs beside them, is likely and not shown. Storage takes under a tenth as
+    much.
 70. A refused plain draw's entries compile before compute entries. Within
     a tier the queue takes compute entries first (step 28), and only mesh
     draws had a tier of their own (step 51), so a plain draw's entries
@@ -7428,3 +7457,135 @@ compute, and drawn from what the waves exported.
     too, and not the PC's slots 28 to 30; §9.3 does not name them yet);
     dispatches refused `Marked` lower, with the reasons they move to; no
     device removed.
+72. Built: a shader is lowered for its log line only in a run that surveys its
+    shaders. Run 334 gave the shader reports of step 69 302.8 s of the 831.6 s
+    its threads spent in create calls, the most of any part: each distinct
+    shader was lowered whole, as a wave, to write how many instructions were
+    lowered and what stops it on its `[shader]` line, and nothing else read
+    that lowering. `container::report` now makes it, like the survey it is the
+    start of (§10), only with `ANACONDA_SHADER_SURVEY`. Without it the line
+    ends after the stage and size. The lines of the draw and compute entries
+    still say what stops those that are made; what stops a program whose entry
+    is not made (865 compute programs in run 334 have no entry line) takes a
+    survey run to see. No hatch: what is lowered for the title is the same.
+    Expected from the numbers above, at most, as the shader is still read and
+    its evidence written: the compute creates lose 29% of their time and the
+    graphics creates 41% or a little more. What is left is work the title's
+    pipelines need only once they are used. Run 334's replay and resolve lines
+    name 376 of 79,682 descriptions and 987 of 2,682 compute programs; draws
+    refused before the host looks at their description are not in the 376, so
+    how many are used is still to be counted. So the next cut is to make a
+    pipeline's entries, and a program's entry and write survey, at their first
+    use; it changes when descriptions get their numbers and is a step of its
+    own. Proof: compiled for Linux; the line unit tested with and without the
+    survey, and the test seen failing before the change. Not run in the game.
+    To read from the next run: the shader reports' total, and when the title's
+    state 1 and 3 come (50.2 s and 78.3 s in run 334).
+73. Built, a compute program shares its functions from 128 KiB of case
+    text, not 1 MiB. Runs 330, 331, 333 and 334 were stopped at the
+    12,000 MiB cap 304 to 391 s in, with the driver at compute programs
+    of one function per instruction. Run 333 was making 738 to 741, 1.3
+    to 1.6 MB of DXIL each: 738 had taken 80 s and 1,029 MiB of
+    committed memory, about 0.66 MiB per KB, and was not finished. Run
+    330 was making four others of 0.8 to 1.3 MB (837, 1491, 1515 and
+    1566). In runs 331 and 334 no compile was left on a worker, only the
+    second one the driver makes of a pipeline on a D3D background
+    thread, here of 737's wide entry (1.8 MB; seen in run 334, inferred
+    for 331). In run 337 that one took over 85 s and, by what the
+    driver's memory rose, 1.2 to 1.6 GB. Neither compile is kept when
+    the run ends first, so the next run begins it again. Programs 653 to
+    655, past 1 MiB of text and so in the shared form of step 31, came
+    to 224 to 314 KB and 2.1 to 3.3 s.
+
+    **The rule.** A compute program's entry, default or wide, shares one
+    function per shape once its cases' text is
+    `COMPUTE_SHARE_LEAST_BYTES` (128 KiB). Step 31's reasons for 1 MiB
+    do not hold there: a compute entry's registers are in a buffer, so
+    an index read from a table makes no indexed temporary. Draw and lane
+    entries keep 1 MiB for those reasons, and mesh waves entries because
+    they have no table buffers (step 36). Both of a program's entries
+    have the same cases (the region count reaches only the helpers), so
+    both choose the same form and a wide dispatch may bind the default
+    entry's tables. Why 128 KiB: programs just under it still come to
+    about 400 KB and 5 s, and a bound of 256 KiB would leave fifteen of
+    about 620 KB, 12 to 18 s each. Cold driver time for a KiB of DXIL,
+    278 pipelines made outside the game: 9 ms at 200 to 300 KiB, 12 at
+    350 to 450, 22 at 600 to 800 and 45 past 800.
+
+    **Typed stores.** Text does not tell a typed store's size: its case
+    is about 3 KB but calls `typed_store` twice, which DXC writes out in
+    full. In a program of typed stores alone each added 41 KB of DXIL (1
+    store 44,880 bytes, 7 stores 294,092). So program 640, 1,612 bytes
+    of title code with 35 of them, stayed under the bound, came to
+    1,660,000 bytes and took the driver 101.9 s in run 335. A typed
+    store's case now counts as `TYPED_STORE_CASE_BYTES` (16 KiB, the 13
+    KB of other cases that compile to as much, rounded up): eight of
+    them share, and 35 come to 46,880 bytes. Typed loads are not
+    weighed: the programs that hold most of them came to 384 KB or less.
+
+    No switch and no hatch: each case runs the same statements with the
+    same values.
+
+    **Measured** (RTX 5070; main 8201bc0 with step 67.13b and this step,
+    before the typed stores' rule; the settings of run 333, which was
+    main c9f9048 with step 67.13b). Of the programs also met in runs 333
+    and 334, 64 changed form, from 42.8 to 9.4 MB of DXIL with both
+    entries: 735 to 741 from 1.1 to 1.8 MB to 132 to 226 KB, each made
+    in 1.4 to 2.8 s. Runs 335 and 336 went the whole 600 s and ended at
+    11,083 and 10,571 MiB resident; run 333 was stopped at the cap at
+    304 s. Programs dispatched: 47 and 48, against 12 in run 333 and 34
+    in run 334. Run 338 (main 919507f with step 67.13b and the whole
+    step) did the same, ending at 11,173 MiB with 50 programs
+    dispatched: program 640 came to 97,028 bytes in 738 ms, and no
+    compute program over 409,508 bytes was made. The most resident at
+    any time in the three runs was 11,376 MiB (run 335), so the cap is
+    still near.
+
+    **Not measured: the speed.** Another program was drawing on the same
+    graphics card from before run 335 to after run 338, and GPU work
+    took longer for it: lists of 11 or 12 draws and no dispatch, which
+    this step does not touch, were waited for 92 and 99 ms (median) in
+    runs 333 and 334, 180 to 184 ms in 335 to 337 and 243 ms in 338. In
+    the loading phase, where only programs 928 and 930 are dispatched
+    (both changed form here), a frame took 128 and 115 ms in runs 333
+    and 334, 215, 221 and 200 ms in 335, 336 and 338, and 189 ms in run
+    337, which has none of this step (it is main 919507f with step 72,
+    without step 67.13b). That phase cannot show what the form costs:
+    928 and 930 are first dispatched with 32 groups each, and its
+    fastest frames take as long as the waits for lists with no dispatch.
+    The system also ran short of memory (916 MiB free at the least in
+    run 338, 6,158 in run 333). So whether the form costs anything is
+    not known. A shared case reads each register number, offset and stop
+    number that differs from a table: a constant array up to 32 KiB of
+    tables, an upload heap past it (the `shortcut:` of step 36). To
+    measure it, with nothing else on the card and memory to spare, run
+    this build and one with the bound at 1 MiB, and compare the GPU
+    waits of executes that made the same numbers of draws and
+    dispatches, once program 657 is in use (hundreds of groups, and it
+    changed form). Executes with no dispatch are the control.
+
+    **Limits.** The step makes each compile short; it does not bound how
+    many run at once. Such a bound was worked out from runs 335, 336 and
+    338 and not built: with their jobs replayed on paper, at most 2 MB
+    of DXIL in the driver at once raised the peaks of runs 336 and 338,
+    because a compile held back lands later, and three workers
+    (`ANACONDA_COMPILE_WORKERS=3`) did better than any such bound. Every
+    program that changes form misses the DXC folder and the driver's
+    cache once. Without DXC, or with `ANACONDA_DXC_LEAST_BYTES=0`, a
+    program between the two bounds whose arguments take its tables past
+    32 KiB is refused, where FXC was given it before. Mesh waves entries
+    are now the largest compiles left: run 338 made 209, of which 20
+    were not cached and took the driver 322 s, one of 972,460 bytes 65
+    s. They need table buffers, or a bound on their tables, before they
+    can share.
+
+    Proof: unit tested: the bound and one addition under it, the wave
+    and lane forms not shared past it; the same tables for a default and
+    a wide entry; eight typed stores shared and seven not. On WARP (on
+    the PC, compiled by FXC), against the interpreter: a wide entry of
+    200 additions past the bound that reaches the last region, every
+    register compared, and eight typed stores of four registers at eight
+    offsets. Seen failing: the bound at 1 MiB, the bound for every form,
+    default and wide choosing apart, and the typed stores not weighed.
+    Shared atomics and gathers are not run on WARP. Run in the game as
+    above; no picture compared.

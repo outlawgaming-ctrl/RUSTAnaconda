@@ -701,39 +701,42 @@ fn table(
 }
 
 /// One line on how the translator takes `container`: where its program
-/// is and what in it stops a wave, by mnemonic and count, or why it gives
-/// no program. For the run log, as each pipeline is made. With it, when the
-/// program is read, the lines for the log's one mention of each distinct
-/// shader: when `surveyed`, what the program holds behind those stops
-/// ([`crate::survey`]), in counts, a second pass over the program made only
-/// when asked for; then the container's [`evidence_line`].
+/// is, or why it gives no program. For the run log, as each pipeline is
+/// made. With it, when the program is read, the lines for the log's one
+/// mention of each distinct shader: its container's [`evidence_line`].
+/// When `surveyed` the program is also lowered as a wave and walked again:
+/// the line ends with what stops the wave, by mnemonic and count, and what
+/// the program holds behind those stops ([`crate::survey`]), in counts,
+/// goes before the evidence. Only when asked for: the title waits in its
+/// create call meanwhile, and nothing but the log reads either
+/// (docs/shader-draw-form.md §12.4 step 72).
 pub fn report(container: &[u8], surveyed: bool) -> (String, Vec<String>) {
     let shader = match read(container) {
         Ok(shader) => shader,
         Err(error) => return (format!("not read: {error}"), Vec::new()),
     };
-    let lowered = crate::lower(&shader.program, REPORT_STEP_LIMIT);
     let place = format!(
-        "hardware stage {}, {} dwords, ",
+        "hardware stage {}, {} dwords",
         shader.hardware_stage,
         shader.program.len(),
     );
+    let evidence = evidence_line(&shader);
+    if !surveyed {
+        return (place, vec![evidence]);
+    }
+    let lowered = crate::lower(&shader.program, REPORT_STEP_LIMIT);
     let line = format!(
-        "{place}{} instructions lowered, {}",
+        "{place}, {} instructions lowered, {}",
         lowered.cost.instructions,
         stops_said(lowered.stops())
     );
-    let survey = surveyed.then(|| {
-        // A record not taken is said on the evidence and draw lines. Only a
-        // vertex shader has a fetch to scan behind.
-        let vertex = shader.hardware_stage == VERTEX_STAGE;
-        let record = shader.evidence.input_record().ok().flatten();
-        let record = record.filter(|_| vertex);
-        let found = crate::survey_inputs(&shader.program, record.as_ref());
-        format!("survey: {place}{found}")
-    });
-    let first_seen = survey.into_iter().chain([evidence_line(&shader)]);
-    (line, first_seen.collect())
+    // A record not taken is said on the evidence and draw lines. Only a
+    // vertex shader has a fetch to scan behind.
+    let vertex = shader.hardware_stage == VERTEX_STAGE;
+    let record = shader.evidence.input_record().ok().flatten();
+    let record = record.filter(|_| vertex);
+    let found = crate::survey_inputs(&shader.program, record.as_ref());
+    (line, vec![format!("survey: {place}, {found}"), evidence])
 }
 
 /// One line on what `shader`'s container says of it besides the code

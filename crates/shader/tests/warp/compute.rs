@@ -24,10 +24,10 @@
 use super::{compile, run_writing, turn, wide_root_signature};
 use crate::corpus::compute::{
     appended, counted_by_reason, head, interpreted_groups, interpreted_threads, interpreted_within,
-    many_instances, region_images, region_wave, regions_interpreted, stopped_by_reason, Group,
-    APPEND_ENTRIES, GROUPS, GROUP_APPENDS, GROUP_EXCHANGE, GROUP_FLAGS, GROUP_GATHERS, GROUP_PAIRS,
-    GROUP_SGPR, GROUP_STOPS, GROUP_WAITS, GROUP_WAITS_STEP_LIMIT, GROUP_WRITES, LAST_REGION_COPY,
-    REFUSED_SINE, REGIONS, THREE_REGION_WRITES,
+    many_instances, region_images, region_wave, regions_interpreted_within, stopped_by_reason,
+    Group, APPEND_ENTRIES, GROUPS, GROUP_APPENDS, GROUP_EXCHANGE, GROUP_FLAGS, GROUP_GATHERS,
+    GROUP_PAIRS, GROUP_SGPR, GROUP_STOPS, GROUP_WAITS, GROUP_WAITS_STEP_LIMIT, GROUP_WRITES,
+    LAST_REGION_COPY, REFUSED_SINE, REGIONS, THREE_REGION_WRITES,
 };
 use crate::corpus::{memory, STEP_LIMIT};
 use anaconda_d3d12::gpu::blit::blob_bytes;
@@ -301,14 +301,15 @@ const PAST_FIRST: [u32; 4] = [0x5e47_1001; 4];
 /// `program` lowered by `lowering` and run on WARP from [`region_wave`]
 /// over as many of [`REGIONS`] as its entry is given, each bound to its
 /// own view, the first followed by [`PAST_FIRST`], compared with the
-/// interpreter's run over all of them ([`regions_interpreted`]): the
-/// outcome, the SGPRs and every bound region's dwords after.
-fn regions_as_interpreted(program: &[u32], lowering: fn(&[u32], u32) -> Lowered) {
+/// interpreter's run over all of them ([`regions_interpreted_within`]):
+/// the outcome within `step_limit` steps, the registers and every bound
+/// region's dwords after.
+fn regions_as_interpreted(program: &[u32], lowering: fn(&[u32], u32) -> Lowered, step_limit: u32) {
     let _turn = turn();
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
-    let lowered = lowering(program, STEP_LIMIT);
+    let lowered = lowering(program, step_limit);
     let regions = lowered.memory_regions();
     let root = wide_root_signature(&gpu, regions);
     let code = compile(&lowered.hlsl, PROFILE).unwrap();
@@ -333,7 +334,7 @@ fn regions_as_interpreted(program: &[u32], lowering: fn(&[u32], u32) -> Lowered)
         1,
         1,
     );
-    let (ran, ended, mut want) = regions_interpreted(program);
+    let (ran, ended, mut want) = regions_interpreted_within(program, step_limit);
     want[0].extend(PAST_FIRST);
     let tally = HatchTally::new();
     assert_eq!(
@@ -343,6 +344,12 @@ fn regions_as_interpreted(program: &[u32], lowering: fn(&[u32], u32) -> Lowered)
     let mut shader = wave.clone();
     lowered.layout.load(&written[0], &mut shader);
     assert_eq!(shader.sgprs, ran.sgprs, "SGPRs");
+    for reg in 0..=u8::MAX {
+        for lane in 0..LANES {
+            let (got, want) = (shader.vgpr(reg, lane), ran.vgpr(reg, lane));
+            assert_eq!(got, want, "v{reg} lane {lane}");
+        }
+    }
     written.pop();
     assert_eq!(written.len(), 1 + regions);
     for (n, (written, want)) in written[1..].iter().zip(&want).enumerate() {
@@ -352,15 +359,50 @@ fn regions_as_interpreted(program: &[u32], lowering: fn(&[u32], u32) -> Lowered)
 
 #[test]
 fn writes_reach_the_region_that_gives_their_address_each_through_its_own_view() {
-    regions_as_interpreted(THREE_REGION_WRITES, lower_compute);
+    regions_as_interpreted(THREE_REGION_WRITES, lower_compute, STEP_LIMIT);
     // The wide entry's loops: still the first region that gives an
     // address wins (§12.4 step 46).
-    regions_as_interpreted(THREE_REGION_WRITES, lower_compute_wide);
+    regions_as_interpreted(THREE_REGION_WRITES, lower_compute_wide, STEP_LIMIT);
 }
 
 #[test]
 fn a_wave_reads_the_last_region_and_writes_it_and_the_first_in_place() {
-    regions_as_interpreted(LAST_REGION_COPY, lower_compute_wide);
+    regions_as_interpreted(LAST_REGION_COPY, lower_compute_wide, STEP_LIMIT);
+}
+
+/// What this proves (§12.4 step 73): typed stores enough for their
+/// functions to be shared each store their own register at their own
+/// offset.
+#[test]
+fn typed_stores_that_share_a_function_write_as_the_interpreter() {
+    let (descriptor, _) = LAST_REGION_COPY.split_at(6);
+    // buffer_store_format_x v<4 + n % 4>, v1, s[0:3], 0 offen offset:<4n>,
+    // in the descriptor's format, one unsigned dword.
+    let store = |n: u32| [0xe010_1000 | (4 * n), 0x8000_0001 | ((4 + n % 4) << 8)];
+    let stores: Vec<u32> = (0..8).flat_map(store).collect();
+    let program = [descriptor, &stores, &[0xbf81_0000]].concat();
+    let lowered = lower_compute(&program, MANY_STEP_LIMIT);
+    assert!(lowered.hlsl.contains("shape_args["), "shared functions");
+    let (_, ended, _) = regions_interpreted_within(&program, MANY_STEP_LIMIT);
+    assert!(ended.is_ok(), "every store runs: {ended:?}");
+    regions_as_interpreted(&program, lower_compute, MANY_STEP_LIMIT);
+}
+
+/// What this proves (§12.4 step 73): a wide entry past
+/// `COMPUTE_SHARE_LEAST_BYTES`, whose cases share functions, still reaches
+/// the last region and ends as the interpreter does.
+#[test]
+fn a_wide_entry_whose_cases_share_functions_runs_as_the_interpreter() {
+    let (_, copy) = LAST_REGION_COPY.split_last().unwrap();
+    // v_mov_b32 v4 to v8, 0: what the copy leaves there is denormal as a
+    // float, which the additions refuse.
+    let zeroed: [u32; 5] = std::array::from_fn(|n| 0x7e00_0280 | ((n as u32 + 4) << 17));
+    let program = [copy, &zeroed, &many_instances(200, None)].concat();
+    let (_, ended, _) = regions_interpreted_within(&program, MANY_STEP_LIMIT);
+    assert!(ended.is_ok(), "every addition runs: {ended:?}");
+    let lowered = lower_compute_wide(&program, MANY_STEP_LIMIT);
+    assert!(lowered.hlsl.contains("shape_args["), "shared functions");
+    regions_as_interpreted(&program, lower_compute_wide, MANY_STEP_LIMIT);
 }
 
 /// Steps enough for every [`many_instances`] program here.
