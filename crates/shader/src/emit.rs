@@ -1384,8 +1384,8 @@ impl<'a> Emitter<'a> {
     /// large to snap refused (`float::NAN`), or the texel its integer
     /// coordinates name, 0 past the image's edge. A store writes each active
     /// lane's texel once nothing refused ([`Emitter::texels_stored`]). The
-    /// T# is assumed to select x, y, z and w, which the host's check makes
-    /// sure of.
+    /// host's view gives the channels the T# selects, which the host's check
+    /// makes sure of.
     fn image_access(&mut self, at: usize, inst: &Instruction, name: &str) -> Option<Body> {
         let access = ImageAccess::of(inst, name).ok()?;
         let Some(images) = &self.images else {

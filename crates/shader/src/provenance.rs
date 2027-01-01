@@ -964,8 +964,8 @@ fn writes_memory(name: &str) -> bool {
 /// other descriptor, or one at an offset that starts no slot or whose
 /// slot is past those read.
 // shortcut: image writes (MIMG) are taken to write no buffer; a buffer
-// aliased as an image would be missed. Upgrade when an image UAV over
-// title buffer memory is served.
+// aliased as an image would be missed. Such views are served since §12.4
+// step 83; upgrade when a dispatch that writes through one is made.
 pub(crate) fn writes_within_tables(
     cases: &BTreeMap<usize, Reached>,
     tables: &BTreeSet<usize>,

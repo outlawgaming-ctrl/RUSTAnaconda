@@ -1,25 +1,29 @@
-//! Shader resource views the title makes over a resource (console device
-//! method 18, the PC's `CreateShaderResourceView`; docs/shader-draw-form.md
-//! §9.2), as pure logic: the checks on the description the title passes
-//! against the resource's own, and the image descriptor (T#) the host
-//! writes into the title's descriptor.
+//! Shader resource and unordered-access views of a texture the title makes
+//! over a resource (console device methods 18 and 19, the PC's
+//! `CreateShaderResourceView` and `CreateUnorderedAccessView`;
+//! docs/shader-draw-form.md §9.2), as pure logic: the checks on the
+//! description the title passes against the resource's own, and the image
+//! descriptor (T#) the host writes into the title's descriptor.
 //!
 //! Unlike a buffer view or a target view, the descriptor holds no host
-//! record: the title copies it into its root tables itself, and a pixel
-//! shader then loads its eight dwords as a T#. So the host writes a real
+//! record: the title copies it into its root tables itself, and a shader
+//! then loads its eight dwords as a T#. So the host writes a real
 //! gfx10.3 T# ([`Texture::words`]), which a resolver decodes with
 //! [`Texture::of`] and matches to the host's texture by its base address.
 //!
-//! Run 132 logged 256 calls from one call site. Only the form it showed
-//! for a host-made render target is taken: a 2D texture view of the whole
-//! one-level resource, identity component mapping, in a format of
-//! [`FORMATS`]. Every other form is refused.
+//! One form is taken, a 2D texture view of a one-sample, one-slice
+//! resource: any run of its mip levels, the identity component mapping, in
+//! a format of [`FORMATS`] (§12.4 step 83; before it, the whole one-level
+//! RGBA8 resource run 132 showed, and no unordered-access view). Every
+//! other form is refused.
 
 use super::target::RESOURCE_TEXTURE2D;
 use super::u32_at;
-use super::view::{DEFAULT_COMPONENT_MAPPING, DESCRIPTOR_BYTES, RESOURCE_DESC_BYTES};
+use super::view::{
+    DEFAULT_COMPONENT_MAPPING, DESCRIPTOR_BYTES, RESOURCE_DESC_BYTES, UNORDERED_DESC_BYTES,
+};
 use anaconda_texture::{Description, DESCRIPTION_BYTES};
-use anaconda_wave::image::{Texture, FORMAT_8_8_8_8_UNORM, IMG_2D, SEL_X};
+use anaconda_wave::image::{Texture, CHANNELS, IMG_2D, KNOWN_FORMATS, SEL_0, SEL_1, SEL_X};
 
 /// The bytes of the view description the title passes: a
 /// `D3D12_SHADER_RESOURCE_VIEW_DESC`, its union at 0x10 (8-aligned for
@@ -29,10 +33,8 @@ pub const VIEW_DESC_BYTES: usize = 0x28;
 /// `D3D12_SRV_DIMENSION_TEXTURE2D`.
 pub const SRV_TEXTURE2D: u32 = 4;
 
-/// The one mip level a taken view and its resource have. A `MipLevels`
-/// of -1 (all levels from the most detailed one) is refused: no logged
-/// call passes it.
-const ONE_LEVEL: u32 = 1;
+/// `D3D12_UAV_DIMENSION_TEXTURE2D`.
+pub const UAV_TEXTURE2D: u32 = 4;
 
 /// `ADDR_SW_LINEAR`, the T#'s `SW_MODE`. The host never lays a texture's
 /// texels out in title memory: they live in its own D3D12 texture, whose
@@ -41,22 +43,97 @@ const ONE_LEVEL: u32 = 1;
 /// none.
 pub const SW_LINEAR: u32 = 0;
 
-/// `DXGI_FORMAT_R8G8B8A8_TYPELESS`.
-const R8G8B8A8_TYPELESS: u32 = 0x1b;
 /// `DXGI_FORMAT_R8G8B8A8_UNORM`.
 pub const R8G8B8A8_UNORM: u32 = 0x1c;
+/// `DXGI_FORMAT_X32_TYPELESS_G8X24_UINT`, the stencil of a 32-bit depth
+/// texture: the one served format on plane 1.
+const X32_TYPELESS_G8X24_UINT: u32 = 0x16;
 
-/// The view formats served, as `(view, resource, IMG_FORMAT)`: the view's
-/// DXGI format, a resource format it may view (its own, or its typeless
-/// family's), and the T#'s `GFX10_FORMAT_*` (Mesa's `gfx10-rsrc.json`).
-// shortcut: run 132's sampled render target's format only; add a format
-// with its Mesa value when a run shows a view of it is sampled.
-const FORMATS: [(u32, u32, u32); 2] = [
-    (R8G8B8A8_UNORM, R8G8B8A8_UNORM, FORMAT_8_8_8_8_UNORM),
-    (R8G8B8A8_UNORM, R8G8B8A8_TYPELESS, FORMAT_8_8_8_8_UNORM),
+const SEL_Y: u32 = SEL_X + 1;
+const SEL_Z: u32 = SEL_X + 2;
+const SEL_W: u32 = SEL_X + 3;
+
+// A format's own channels, then Direct3D's defaults for the ones it lacks
+// (0, 0, 1).
+const X001: [u32; CHANNELS] = [SEL_X, SEL_0, SEL_0, SEL_1];
+const XY01: [u32; CHANNELS] = [SEL_X, SEL_Y, SEL_0, SEL_1];
+const XYZ1: [u32; CHANNELS] = [SEL_X, SEL_Y, SEL_Z, SEL_1];
+const XYZW: [u32; CHANNELS] = [SEL_X, SEL_Y, SEL_Z, SEL_W];
+
+/// A view format served.
+struct Format {
+    /// The view's DXGI format. A resource of it may be viewed in it.
+    view: u32,
+    /// Its family's typeless format, which may be too; itself with none.
+    typeless: u32,
+    /// The T#'s `GFX10_FORMAT_*` (Mesa's `gfx10-rsrc.json`). No two
+    /// formats of one resource format share it, so the T# and the
+    /// resource name the view's format ([`sampled`]).
+    image: u32,
+    /// The T# select (`SQ_SEL_*`) of the view's red, green, blue and alpha.
+    channels: [u32; CHANNELS],
+}
+
+const fn format(view: u32, typeless: u32, image: u32, channels: [u32; CHANNELS]) -> Format {
+    Format {
+        view,
+        typeless,
+        image,
+        channels,
+    }
+}
+
+/// The view formats served: those of the 2D texture views run 334 logged
+/// (its log of them was cut off at 251 calls), and R16_UNORM, in which a
+/// 16-bit depth texture is read.
+// shortcut: no block-compressed format, as no texel of a streamed texture
+// reaches a host texture yet; add them with the texture conversion.
+const FORMATS: [Format; 20] = [
+    // R32G32B32A32_FLOAT: 32_32_32_32_FLOAT.
+    format(2, 1, 77, XYZW),
+    // R16G16B16A16_FLOAT: 16_16_16_16_FLOAT.
+    format(10, 9, 71, XYZW),
+    // R32G32_FLOAT: 32_32_FLOAT.
+    format(16, 15, 64, XY01),
+    // R32_FLOAT_X8X24_TYPELESS, the depth of R32G8X24: 32_FLOAT.
+    format(21, 19, 22, X001),
+    // The stencil of R32G8X24, which Direct3D gives in green: 8_UINT.
+    format(X32_TYPELESS_G8X24_UINT, 19, 5, [SEL_0, SEL_X, SEL_0, SEL_1]),
+    // R11G11B10_FLOAT: 10_11_11_FLOAT.
+    format(26, 26, 36, XYZ1),
+    // R8G8B8A8_UNORM and _UNORM_SRGB: 8_8_8_8_UNORM and _SRGB.
+    format(R8G8B8A8_UNORM, 27, 56, XYZW),
+    format(29, 27, 130, XYZW),
+    // R16G16_FLOAT and _UNORM: 16_16_FLOAT and _UNORM.
+    format(34, 33, 29, XY01),
+    format(35, 33, 23, XY01),
+    // R32_FLOAT and _UINT: 32_FLOAT and _UINT.
+    format(41, 39, 22, X001),
+    format(42, 39, 20, X001),
+    // R8G8_UNORM: 8_8_UNORM.
+    format(49, 48, 14, XY01),
+    // R16_FLOAT, _UNORM and _UINT: 16_FLOAT, _UNORM and _UINT.
+    format(54, 53, 13, X001),
+    format(56, 53, 7, X001),
+    format(57, 53, 11, X001),
+    // R8_UNORM and _UINT: 8_UNORM and _UINT.
+    format(61, 60, 1, X001),
+    format(62, 60, 5, X001),
+    // A8_UNORM: 8_UNORM, its channel in alpha.
+    format(65, 65, 1, [SEL_0, SEL_0, SEL_0, SEL_X]),
+    // B8G8R8A8_UNORM: 8_8_8_8_UNORM, blue in the first byte.
+    format(87, 90, 56, [SEL_Z, SEL_Y, SEL_X, SEL_W]),
 ];
 
-/// Field offsets in the view description.
+impl Format {
+    /// Whether a resource in DXGI `format` may be viewed in this one.
+    fn views(&self, format: u32) -> bool {
+        format == self.view || format == self.typeless
+    }
+}
+
+/// Field offsets in the shader resource view description. A 2D texture view
+/// does not use the union's last two dwords.
 mod in_srv {
     pub const FORMAT: usize = 0x00;
     pub const DIMENSION: usize = 0x04;
@@ -66,13 +143,18 @@ mod in_srv {
     pub const PLANE: usize = 0x18;
     /// `ResourceMinLODClamp`, an f32.
     pub const MIN_LOD_CLAMP: usize = 0x1c;
-    /// The union's two dwords a 2D texture view does not use, zero at the
-    /// site.
-    pub const UNUSED: usize = 0x20;
 }
 
-/// A shader resource view over a resource the host made, in the taken
-/// form.
+/// Field offsets in the unordered-access view description.
+mod in_uav {
+    pub const FORMAT: usize = 0x00;
+    pub const DIMENSION: usize = 0x04;
+    pub const MIP: usize = 0x08;
+    pub const PLANE: usize = 0x0c;
+}
+
+/// A shader resource or unordered-access view of a texture over a resource
+/// the host made, in the taken form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextureView {
     /// The resource object, by its address.
@@ -84,36 +166,73 @@ pub struct TextureView {
 }
 
 impl TextureView {
-    /// The view `view` (the description, [`VIEW_DESC_BYTES`] long) makes
-    /// over `resource`, whose description is `resource_desc` and whose
-    /// memory starts at `address`, or `None` when the form is not taken,
-    /// does not fit the resource, or the T# cannot hold it.
+    /// The shader resource view `view` (the description,
+    /// [`VIEW_DESC_BYTES`] long) makes over `resource`, whose description
+    /// is `resource_desc` and whose memory starts at `address`, or `None`
+    /// when the form is not taken, does not fit the resource, or the T#
+    /// cannot hold it.
     pub fn checked(
         resource: u64,
         address: u64,
         view: &[u8],
         resource_desc: &[u8],
     ) -> Option<TextureView> {
-        if view.len() != VIEW_DESC_BYTES || resource_desc.len() != RESOURCE_DESC_BYTES {
-            return None;
-        }
-        let taken = u32_at(view, in_srv::DIMENSION) == SRV_TEXTURE2D
-            && u32_at(view, in_srv::COMPONENT_MAPPING) == DEFAULT_COMPONENT_MAPPING
-            && u32_at(view, in_srv::MOST_DETAILED_MIP) == 0
-            && u32_at(view, in_srv::MIP_LEVELS) == ONE_LEVEL
-            && u32_at(view, in_srv::PLANE) == 0
+        if view.len() != VIEW_DESC_BYTES
+            || u32_at(view, in_srv::DIMENSION) != SRV_TEXTURE2D
+            || u32_at(view, in_srv::COMPONENT_MAPPING) != DEFAULT_COMPONENT_MAPPING
             // 0.0 exactly: -0.0 is not a logged value.
-            && u32_at(view, in_srv::MIN_LOD_CLAMP) == 0
-            && view[in_srv::UNUSED..VIEW_DESC_BYTES].iter().all(|&b| b == 0);
-        if !taken || resource == 0 || address == 0 {
+            || u32_at(view, in_srv::MIN_LOD_CLAMP) != 0
+        {
             return None;
         }
-        let format = u32_at(view, in_srv::FORMAT);
+        Self::made(
+            (resource, address),
+            resource_desc,
+            [in_srv::FORMAT, in_srv::PLANE].map(|at| u32_at(view, at)),
+            [in_srv::MOST_DETAILED_MIP, in_srv::MIP_LEVELS].map(|at| u32_at(view, at)),
+        )
+    }
+
+    /// The unordered-access view `view` ([`UNORDERED_DESC_BYTES`] long)
+    /// makes of a texture, as [`TextureView::checked`]: of one mip level.
+    /// The bytes past the plane are the call site's stack (run 334).
+    pub fn unordered(
+        resource: u64,
+        address: u64,
+        view: &[u8],
+        resource_desc: &[u8],
+    ) -> Option<TextureView> {
+        if view.len() != UNORDERED_DESC_BYTES || u32_at(view, in_uav::DIMENSION) != UAV_TEXTURE2D {
+            return None;
+        }
+        Self::made(
+            (resource, address),
+            resource_desc,
+            [in_uav::FORMAT, in_uav::PLANE].map(|at| u32_at(view, at)),
+            [u32_at(view, in_uav::MIP), 1],
+        )
+    }
+
+    /// The view in `format` of `plane`, of the `count` mip levels from
+    /// `first` on.
+    fn made(
+        (resource, address): (u64, u64),
+        resource_desc: &[u8],
+        [format, plane]: [u32; 2],
+        [first, count]: [u32; 2],
+    ) -> Option<TextureView> {
+        if resource_desc.len() != RESOURCE_DESC_BYTES || resource == 0 || address == 0 {
+            return None;
+        }
         let d = Description::from_bytes(resource_desc[..DESCRIPTION_BYTES].try_into().ok()?);
-        let (_, _, img_format) = *FORMATS
+        let served = FORMATS
             .iter()
-            .find(|&&(v, r, _)| v == format && r == d.format)?;
-        image(address, img_format, &d).map(|texture| TextureView {
+            .find(|f| f.view == format && f.views(d.format))
+            .filter(|_| plane == u32::from(format == X32_TYPELESS_G8X24_UINT))?;
+        // A count of -1 (every level) is refused: no logged call passes it.
+        let last = first.checked_add(count)?.checked_sub(1)?;
+        let texture = image(address, &d, served, [first, last])?;
+        Some(TextureView {
             resource,
             format,
             texture,
@@ -130,35 +249,41 @@ impl TextureView {
     }
 
     /// The view as logged after `handle`: `handle -> resource, format, T#
-    /// base and size`.
+    /// base and size, levels`.
     pub fn line(&self, handle: u64) -> String {
         let t = &self.texture;
         format!(
-            "{handle:#x} -> {:#x}, format {:#x}, image at {:#x}, {}x{}",
-            self.resource, self.format, t.base, t.width, t.height
+            "{handle:#x} -> {:#x}, format {:#x}, image at {:#x}, {}x{}, levels {} to {}",
+            self.resource, self.format, t.base, t.width, t.height, t.base_level, t.last_level
         )
     }
 }
 
-/// The T# the host writes for a view in `img_format` of the resource
-/// described by `d` at `address`, or `None` when the resource is not one
-/// the taken form views or the T# cannot hold it.
-fn image(address: u64, img_format: u32, d: &Description) -> Option<Texture> {
+/// The T# the host writes for a view in `format` of the mip levels `first`
+/// to `last` of the resource described by `d` at `address`, or `None` when
+/// the resource is not one the taken form views or the T# cannot hold it.
+fn image(
+    address: u64,
+    d: &Description,
+    format: &Format,
+    [first, last]: [u32; 2],
+) -> Option<Texture> {
     let fits = d.dimension == RESOURCE_TEXTURE2D
         && d.samples == 1
         && d.depth_or_array == 1
-        && d.mip_count() == ONE_LEVEL;
+        && first <= last
+        && last < d.mip_count();
     if !fits {
         return None;
     }
     let texture = Texture {
         base: address,
-        format: img_format,
+        format: format.image,
         width: u32::try_from(d.width).ok()?,
         height: d.height,
-        dst_sel: [0, 1, 2, 3].map(|c| SEL_X + c),
-        base_level: 0,
-        last_level: 0,
+        dst_sel: format.channels,
+        base_level: first,
+        last_level: last,
         sw_mode: SW_LINEAR,
         kind: IMG_2D,
     };
@@ -171,10 +296,13 @@ fn image(address: u64, img_format: u32, d: &Description) -> Option<Texture> {
 /// its base address ([`sampled`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SampleMismatch {
-    /// No served view format reads the resource's format as the T#'s.
+    /// No served view format reads the resource's format as the T#'s, or a
+    /// sample is not run through it ([`KNOWN_FORMATS`]).
     Format,
-    /// The words are not the T# the host writes for a view of it: another
-    /// size, swizzle, level range, tiling or type.
+    /// The T# names several mip levels, which a sample would choose among.
+    Levels,
+    /// The words are not a T# the host writes for a view of it: another
+    /// size, channel select, tiling or type, or a level it lacks.
     Texture,
 }
 
@@ -182,6 +310,7 @@ impl std::fmt::Display for SampleMismatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             SampleMismatch::Format => "no served view format matches the T# and the resource",
+            SampleMismatch::Levels => "the T# names several mip levels",
             SampleMismatch::Texture => "the T# is not the one the host writes for the resource",
         })
     }
@@ -194,19 +323,36 @@ pub fn image_base(words: [u32; 8]) -> u64 {
     Texture::of(words).base
 }
 
-/// The DXGI view format a host shader resource view of the resource
-/// described by `d`, over title memory at `address`, takes for the T#
-/// `words` a sample loads, or why the words are not a T# the host wrote
-/// for it. Checked at each draw: the title may have copied a stale or
-/// foreign descriptor into its table.
-pub fn sampled(words: [u32; 8], address: u64, d: &Description) -> Result<u32, SampleMismatch> {
+/// What a host shader resource view reads for a T# ([`sampled`]), through
+/// the identity component mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HostView {
+    /// The DXGI view format.
+    pub format: u32,
+    /// The one mip level.
+    pub mip: u32,
+}
+
+/// The host shader resource view of the resource described by `d`, over
+/// title memory at `address`, that reads what the T# `words` a sample loads
+/// names, or why the words are not a T# the host wrote for it. Checked at
+/// each draw: the title may have copied a stale or foreign descriptor into
+/// its table.
+pub fn sampled(words: [u32; 8], address: u64, d: &Description) -> Result<HostView, SampleMismatch> {
     let t = Texture::of(words);
-    let (format, _, _) = *FORMATS
+    let served = FORMATS
         .iter()
-        .find(|&&(_, r, img)| r == d.format && img == t.format)
+        .find(|f| f.image == t.format && f.views(d.format))
+        .filter(|f| KNOWN_FORMATS.contains(&f.image))
         .ok_or(SampleMismatch::Format)?;
-    match image(address, t.format, d) {
-        Some(want) if want.words() == words => Ok(format),
+    if t.base_level != t.last_level {
+        return Err(SampleMismatch::Levels);
+    }
+    match image(address, d, served, [t.base_level, t.last_level]) {
+        Some(want) if want.words() == words => Ok(HostView {
+            format: served.view,
+            mip: t.base_level,
+        }),
         _ => Err(SampleMismatch::Texture),
     }
 }
@@ -216,11 +362,11 @@ pub fn sampled(words: [u32; 8], address: u64, d: &Description) -> Result<u32, Sa
 #[doc(hidden)]
 pub mod fixture {
     use super::super::view::fixture::put;
-    use super::{in_srv, SRV_TEXTURE2D, VIEW_DESC_BYTES};
-    use crate::list::view::DEFAULT_COMPONENT_MAPPING;
+    use super::{in_srv, in_uav, SRV_TEXTURE2D, UAV_TEXTURE2D, VIEW_DESC_BYTES};
+    use crate::list::view::{DEFAULT_COMPONENT_MAPPING, UNORDERED_DESC_BYTES};
 
     pub use super::in_srv::{
-        COMPONENT_MAPPING, DIMENSION, MIN_LOD_CLAMP, MIP_LEVELS, MOST_DETAILED_MIP, PLANE, UNUSED,
+        COMPONENT_MAPPING, DIMENSION, MIN_LOD_CLAMP, MIP_LEVELS, MOST_DETAILED_MIP, PLANE,
     };
 
     /// A 2D texture view description in `format` as method 18's site
@@ -237,6 +383,21 @@ pub mod fixture {
         }
         b
     }
+
+    /// A 2D texture unordered-access view description in `format` of mip
+    /// `mip` as method 19's site builds it: plane 0, the rest its stack.
+    pub fn unordered_texture_desc(format: u32, mip: u32) -> Vec<u8> {
+        let mut b = vec![0xcc; UNORDERED_DESC_BYTES];
+        for (at, value) in [
+            (in_uav::FORMAT, format),
+            (in_uav::DIMENSION, UAV_TEXTURE2D),
+            (in_uav::MIP, mip),
+            (in_uav::PLANE, 0),
+        ] {
+            put(&mut b, at, &value.to_le_bytes());
+        }
+        b
+    }
 }
 
 #[cfg(test)]
@@ -247,6 +408,22 @@ mod tests {
 
     const RESOURCE: u64 = 0x7000_2000;
     const ADDRESS: u64 = 0xd_5f06_0000;
+    /// `DXGI_FORMAT_R8G8B8A8_TYPELESS`.
+    const R8G8B8A8_TYPELESS: u32 = 0x1b;
+
+    fn description(desc: &[u8]) -> Description {
+        Description::from_bytes(desc[..DESCRIPTION_BYTES].try_into().unwrap())
+    }
+
+    /// The T# of a view in `format` of the whole of a one-level resource
+    /// in `resource`, and what a host view reads for it.
+    fn written(format: u32, resource: u32) -> Option<(Texture, Result<HostView, SampleMismatch>)> {
+        let desc = texture_desc(resource, 1, 1);
+        // The stencil of R32G8X24 is the one view of plane 1.
+        let view = with(texture_view_desc(format), PLANE, u32::from(format == 22));
+        let t = checked(&view, &desc)?.texture;
+        Some((t, sampled(t.words(), ADDRESS, &description(&desc))))
+    }
 
     fn checked(view: &[u8], desc: &[u8]) -> Option<TextureView> {
         TextureView::checked(RESOURCE, ADDRESS, view, desc)
@@ -299,8 +476,10 @@ mod tests {
         let (view, desc) = plain();
         assert!(checked(&view, &desc).is_some());
         let refused_views = [
+            // A buffer, a texture array and a 3D texture.
             with(view.clone(), DIMENSION, 1),
             with(view.clone(), DIMENSION, 5),
+            with(view.clone(), DIMENSION, 8),
             with(view.clone(), COMPONENT_MAPPING, 0x1689),
             with(view.clone(), MOST_DETAILED_MIP, 1),
             with(view.clone(), MIP_LEVELS, 0),
@@ -309,8 +488,6 @@ mod tests {
             with(view.clone(), PLANE, 1),
             with(view.clone(), MIN_LOD_CLAMP, 0x8000_0000),
             with(view.clone(), MIN_LOD_CLAMP, 1.0f32.to_bits()),
-            with(view.clone(), UNUSED, 1),
-            with(view.clone(), UNUSED + 4, 1),
             // View formats not in the table's view column (TYPELESS is a
             // resource format only).
             texture_view_desc(0x1a),
@@ -323,9 +500,6 @@ mod tests {
         use super::super::view::in_resource;
         let refused_resources = [
             texture_desc(R8G8B8A8_UNORM, 2, 1),
-            texture_desc(R8G8B8A8_UNORM, 1, 2),
-            // A count of 0 is the full chain: 7 levels at 64 texels.
-            texture_desc(R8G8B8A8_UNORM, 1, 0),
             // A resource format the view's does not match.
             texture_desc(0x1a, 1, 1),
             with(desc.clone(), in_resource::DIMENSION, 4),
@@ -352,20 +526,156 @@ mod tests {
     }
 
     #[test]
+    fn each_served_format_has_its_gfx10_number_and_channel_selects() {
+        // The view and its typeless family, then `GFX10_FORMAT_*` (Mesa)
+        // and DST_SEL_W to _X as octal digits: 4 to 7 select x to w, 0 and
+        // 1 the constants.
+        let forms = [
+            (2, 1, 77, 0o7654),
+            (10, 9, 71, 0o7654),
+            (16, 15, 64, 0o1054),
+            (21, 19, 22, 0o1004),
+            (22, 19, 5, 0o1040),
+            (26, 26, 36, 0o1654),
+            (28, 27, 56, 0o7654),
+            (29, 27, 130, 0o7654),
+            (34, 33, 29, 0o1054),
+            (35, 33, 23, 0o1054),
+            (41, 39, 22, 0o1004),
+            (42, 39, 20, 0o1004),
+            (49, 48, 14, 0o1054),
+            (54, 53, 13, 0o1004),
+            (56, 53, 7, 0o1004),
+            (57, 53, 11, 0o1004),
+            (61, 60, 1, 0o1004),
+            (62, 60, 5, 0o1004),
+            (65, 65, 1, 0o4000),
+            (87, 90, 56, 0o7456),
+        ];
+        // An integer texture is not one of floats, so no sample reads it.
+        let integers = [5, 11, 20];
+        for (view, typeless, image, selects) in forms {
+            for resource in [view, typeless] {
+                let (t, read) = written(view, resource).expect("a served format");
+                let word_3 = t.words()[3];
+                assert_eq!((t.format, word_3 & 0o7777), (image, selects), "{view}");
+                let host = HostView {
+                    format: view,
+                    mip: 0,
+                };
+                let want = if integers.contains(&image) {
+                    Err(SampleMismatch::Format)
+                } else {
+                    Ok(host)
+                };
+                assert_eq!(read, want, "{view} over {resource}");
+                assert_eq!(t.check().is_ok(), want.is_ok(), "the wave agrees on {view}");
+            }
+            assert!(written(typeless, typeless).is_none() || typeless == view);
+        }
+        assert_eq!(FORMATS.len(), forms.len(), "every format is here");
+        // Another family's resource, and the depth of R32G8X24 as plain
+        // R32_FLOAT.
+        assert!(written(41, 27).is_none());
+        // R10G10B10A2_UNORM, not in the table.
+        assert!(written(24, 24).is_none());
+        assert!(written(41, 19).is_none());
+    }
+
+    #[test]
+    fn the_dwords_past_a_2d_view_are_not_read() {
+        let desc = texture_desc(R8G8B8A8_UNORM, 1, 1);
+        let view = texture_view_desc(R8G8B8A8_UNORM);
+        let stale = with(with(view.clone(), 0x20, 0xcccc_cccc), 0x24, 1);
+        assert!(checked(&view, &desc).is_some());
+        assert_eq!(checked(&stale, &desc), checked(&view, &desc));
+    }
+
+    #[test]
+    fn only_the_stencil_view_is_of_plane_one() {
+        let depth = texture_desc(19, 1, 1);
+        for (format, plane, taken) in [(21, 0, true), (21, 1, false), (22, 0, false)] {
+            let view = with(texture_view_desc(format), PLANE, plane);
+            assert_eq!(checked(&view, &depth).is_some(), taken, "{format} {plane}");
+        }
+    }
+
+    #[test]
+    fn a_view_names_its_mip_levels() {
+        // Seven levels at 64 texels: a count of 0 is the full chain.
+        for mips in [0, 7] {
+            let desc = texture_desc(R8G8B8A8_UNORM, 1, mips);
+            let view = |first, count| {
+                let view = with(texture_view_desc(R8G8B8A8_UNORM), MOST_DETAILED_MIP, first);
+                checked(&with(view, MIP_LEVELS, count), &desc).map(|v| v.texture)
+            };
+            let t = view(2, 3).expect("three levels of seven");
+            assert_eq!((t.base_level, t.last_level), (2, 4));
+            assert_eq!(t.words()[3] >> 12 & 0xff, 4 << 4 | 2, "LAST, BASE_LEVEL");
+            assert_eq!((t.width, t.height), (SIDE, SIDE), "level 0's size");
+            let d = description(&desc);
+            let read = |t: Texture| sampled(t.words(), ADDRESS, &d);
+            assert_eq!(read(t), Err(SampleMismatch::Levels));
+            let last = view(6, 1).expect("the last level");
+            let host = HostView {
+                format: R8G8B8A8_UNORM,
+                mip: 6,
+            };
+            assert_eq!(read(last), Ok(host));
+            let past = Texture {
+                base_level: 7,
+                last_level: 7,
+                ..last
+            };
+            assert_eq!(read(past), Err(SampleMismatch::Texture));
+            for (first, count) in [(7, 1), (6, 2), (0, 8), (3, 0), (0, u32::MAX), (1, u32::MAX)] {
+                assert_eq!(view(first, count), None, "{first} {count}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unordered_texture_view_is_the_t_sharp_of_one_level() {
+        let desc = texture_desc(R8G8B8A8_UNORM, 1, 3);
+        let unordered =
+            |view: &[u8], desc: &[u8]| TextureView::unordered(RESOURCE, ADDRESS, view, desc);
+        for mip in 0..3 {
+            let view = with(texture_view_desc(R8G8B8A8_UNORM), MOST_DETAILED_MIP, mip);
+            let made = unordered(&unordered_texture_desc(R8G8B8A8_UNORM, mip), &desc);
+            assert!(made.is_some());
+            assert_eq!(made, checked(&view, &desc), "as a view of that level");
+        }
+        let good = unordered_texture_desc(R8G8B8A8_UNORM, 0);
+        for refused in [
+            unordered_texture_desc(R8G8B8A8_UNORM, 3),
+            unordered_texture_desc(0x1a, 0),
+            // A buffer, a texture array and a 3D texture; plane 1.
+            with(good.clone(), in_uav::DIMENSION, 1),
+            with(good.clone(), in_uav::DIMENSION, 5),
+            with(good.clone(), in_uav::DIMENSION, 8),
+            with(good.clone(), in_uav::PLANE, 1),
+            good[..UNORDERED_DESC_BYTES - 1].to_vec(),
+        ] {
+            assert_eq!(unordered(&refused, &desc), None, "{refused:x?}");
+        }
+        assert_eq!(unordered(&good, &texture_desc(R8G8B8A8_UNORM, 2, 1)), None);
+    }
+
+    #[test]
     fn a_sampled_t_sharp_must_be_the_one_the_host_wrote() {
         let (view, desc) = plain();
         let words = checked(&view, &desc).unwrap().texture.words();
-        let d = Description::from_bytes(desc[..DESCRIPTION_BYTES].try_into().unwrap());
-        assert_eq!(sampled(words, ADDRESS, &d), Ok(R8G8B8A8_UNORM));
+        let d = description(&desc);
+        let host = HostView {
+            format: R8G8B8A8_UNORM,
+            mip: 0,
+        };
+        assert_eq!(sampled(words, ADDRESS, &d), Ok(host));
         assert_eq!(image_base(words), ADDRESS);
-        let typeless = texture_desc(R8G8B8A8_TYPELESS, 1, 1);
-        let t = Description::from_bytes(typeless[..DESCRIPTION_BYTES].try_into().unwrap());
-        assert_eq!(sampled(words, ADDRESS, &t), Ok(R8G8B8A8_UNORM));
         // A resource of another format.
-        let other = texture_desc(0x1a, 1, 1);
-        let o = Description::from_bytes(other[..DESCRIPTION_BYTES].try_into().unwrap());
-        assert_eq!(sampled(words, ADDRESS, &o), Err(SampleMismatch::Format));
-        // Another address, any changed bit, or a resource of two levels.
+        let other = description(&texture_desc(0x1a, 1, 1));
+        assert_eq!(sampled(words, ADDRESS, &other), Err(SampleMismatch::Format));
+        // Another address or any changed bit.
         assert_eq!(
             sampled(words, ADDRESS + 0x100, &d),
             Err(SampleMismatch::Texture)
@@ -380,8 +690,5 @@ mod tests {
                 );
             }
         }
-        let levels = texture_desc(R8G8B8A8_UNORM, 1, 2);
-        let l = Description::from_bytes(levels[..DESCRIPTION_BYTES].try_into().unwrap());
-        assert_eq!(sampled(words, ADDRESS, &l), Err(SampleMismatch::Texture));
     }
 }
