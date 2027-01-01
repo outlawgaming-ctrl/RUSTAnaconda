@@ -19,8 +19,8 @@
 //! region.
 
 use super::draw::{
-    pixel, placed, triangle_drawn, triangles_drawn, vertex, Listed, Readback, CHANNELS, CLEAR,
-    DEPTH, HOST_BYTES, MEMORY_BASE, TRIANGLE,
+    described_when_done, pixel, placed, triangle_drawn, triangles_drawn, vertex, Listed, Readback,
+    CHANNELS, CLEAR, DEPTH, HOST_BYTES, MEMORY_BASE, TRIANGLE,
 };
 use super::mesh::{meshlets, triangles};
 use super::turn;
@@ -86,7 +86,7 @@ use anaconda_wave::export::ColourFormat;
 use anaconda_wave::fetch::{Fetch, Format, Input, FLOAT_BYTES};
 use anaconda_wave::memory::{Memory, RAW_BOUNDED};
 use std::collections::{BTreeSet, HashSet};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
@@ -1301,15 +1301,7 @@ fn a_mesh_pipeline_raised_while_it_compiles_is_counted_wanted_until_made() {
         draws.urgent_described(MESH, Tier::MeshRefused, &described);
         draws.urgent_described(MESH, Tier::MeshRefused, &described);
         assert_eq!(wanted(&draws), (1, 0, 1), "wanted once, waiting");
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        let made = loop {
-            match draws.described(MESH, &described) {
-                Err(Unresolved::PipelineCompiling) if std::time::Instant::now() < until => {
-                    std::thread::sleep(std::time::Duration::from_millis(5))
-                }
-                made => break made,
-            }
-        };
+        let made = described_when_done(&mut draws, MESH, &described);
         assert!(made.is_ok(), "mesh pipeline not made: {:?}", made.err());
         assert_eq!(wanted(&draws), (1, 1, 0), "made, no longer waiting");
         draws.urgent_described(MESH, Tier::MeshRefused, &described);
@@ -1352,13 +1344,14 @@ fn a_wanted_mesh_pipeline_is_finished_with_no_draw_asking() {
     assert!(!pipeline.waited, "made before the draw");
 }
 
-/// What this proves (§12.4 step 55): with its vertex and pixel entries
-/// compiled already, a mesh description is refused as compiling while
-/// its waves' job runs, and once a draw finds that job over it is made
-/// with its waves' compute state, the graphics state the only create on
-/// the calling thread: the waves' one is made on the compile worker. A
-/// raise to `MeshRefused` reaches the waves' job's mark: with the other
-/// entries done, only that mark can flag the description. On WARP.
+/// What this proves (§12.4 steps 55 and 105): with its vertex and pixel
+/// entries compiled already, a mesh description is refused as compiling
+/// while its waves' job runs, then while its graphics state's does, and is
+/// made with its waves' compute state by the draw that finds that job over:
+/// neither create is on the calling thread, and both graphics states are
+/// counted as made. A raise to `MeshRefused` reaches the waves' job's mark:
+/// with the other entries done, only that mark can flag the description. On
+/// WARP.
 #[test]
 fn a_mesh_pipeline_is_refused_while_its_waves_are_made_aside() {
     let _turn = turn();
@@ -1392,20 +1385,94 @@ fn a_mesh_pipeline_is_refused_while_its_waves_are_made_aside() {
         Err(Unresolved::PipelineCompiling),
         "the waves' job runs"
     );
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    let made = loop {
-        match draws.described(MESH, &described) {
-            Err(Unresolved::PipelineCompiling) if std::time::Instant::now() < until => {
-                std::thread::sleep(std::time::Duration::from_millis(5))
-            }
-            made => break made,
-        }
-    };
+    let made = described_when_done(&mut draws, MESH, &described);
     let Ok(pipeline) = made else {
         panic!("mesh pipeline not made: {:?}", made.err());
     };
     assert!(pipeline.waves.is_some(), "made with its waves");
-    assert_eq!(calling(&draws), 2, "and its graphics state alone");
+    let counts = draws.counts(&none, &none);
+    assert_eq!(counts.calling_creates.count, 1, "both on a worker");
+    assert_eq!(counts.draw_driver.count, 2, "its graphics state made");
+}
+
+/// What this proves (§12.4 step 105): two mesh descriptions of one key,
+/// asked for in turn as a frame's dispatches do, wait for one graphics
+/// state on a compile worker and are both given it. A third of the same
+/// entries without a pixel one, which draws depth only, is made by its
+/// first draw, on the calling thread. On WARP.
+#[test]
+fn mesh_descriptions_of_one_key_share_one_state_made_aside() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let depth_only = DrawPipeline {
+        pixel: None,
+        targets: &[],
+        ..mesh_pipeline()
+    };
+    // Each with texts of its own, as the title's descriptions have.
+    let described = Listed {
+        pipelines: vec![mesh_pipeline(), mesh_pipeline(), depth_only],
+        asked: AtomicUsize::new(0),
+    };
+    let none = HashSet::new();
+    let mut draws = DrawPipelines::new(gpu.device().clone());
+    draws.compile_aside();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let made = loop {
+        let both = [0, 1].map(|description| draws.described(description, &described));
+        let waits = |made: &Result<_, _>| matches!(made, Err(Unresolved::PipelineCompiling));
+        if !both.iter().any(waits) || std::time::Instant::now() >= until {
+            break both;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    let [Ok(first), Ok(second)] = made else {
+        panic!("not both made: {:?}", made.map(|made| made.err()));
+    };
+    assert_eq!(first.state, second.state, "one state a key");
+    let counts = draws.counts(&none, &none);
+    assert_eq!(
+        (counts.draw_driver.count, counts.calling_creates.count),
+        (1, 0),
+        "made once, and on a worker"
+    );
+    let made = draws.described(2, &described);
+    assert!(made.is_ok(), "depth only not made: {:?}", made.err());
+    assert_eq!(draws.counts(&none, &none).calling_creates.count, 1);
+}
+
+/// What this proves (§12.4 step 105): a graphics state the worker cannot
+/// make, here one of more targets than D3D12 has, comes back as its
+/// description's refusal, logged and counted once and not asked for again;
+/// another description of its key is given the same refusal at its first
+/// draw, with no second job. On WARP.
+#[test]
+fn a_mesh_state_refused_on_a_worker_refuses_every_description_of_its_key() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let too_many = || DrawPipeline {
+        targets: &[FLOAT4; 9],
+        ..mesh_pipeline()
+    };
+    let described = Listed {
+        pipelines: vec![too_many(), too_many()],
+        asked: AtomicUsize::new(0),
+    };
+    let none = HashSet::new();
+    let mut draws = DrawPipelines::new(gpu.device().clone());
+    draws.compile_aside();
+    let not_made = Some(Unresolved::PipelineNotMade);
+    let refused = described_when_done(&mut draws, 0, &described);
+    assert_eq!(refused.err(), not_made);
+    assert_eq!(draws.described(0, &described).err(), not_made);
+    assert_eq!(described.asked.load(Ordering::Relaxed), 1, "asked for once");
+    let counts = draws.counts(&none, &none);
+    assert_eq!((counts.not_made, counts.calling_creates.count), (1, 0));
+    assert_eq!(draws.described(1, &described).err(), not_made);
 }
 
 /// A list that binds compute program 0, with root table 0 at `table`

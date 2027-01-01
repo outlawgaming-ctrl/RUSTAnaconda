@@ -3101,7 +3101,8 @@ impl Resolve for DrawResolver {
             eprintln!("[graphics] replay: {counts}");
         }
         drop(inner);
-        // Once an execute, at most one graphics create (§12.4 step 59).
+        // Once an execute, so at most one graphics create here (§12.4 step
+        // 59).
         self.draws
             .lock()
             .unwrap()

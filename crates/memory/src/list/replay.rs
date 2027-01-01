@@ -211,8 +211,8 @@ pub enum Unresolved {
     /// compiler refuses, a pipeline D3D12 refuses, or a number with no
     /// description.
     PipelineNotMade,
-    /// The host pipeline's entries are still compiling on workers; a draw
-    /// after they are done is made.
+    /// The host pipeline's entries are still compiling on workers, or its
+    /// state is being made there; a draw after both are done is made.
     PipelineCompiling,
     /// A handle names no host view, or a single range of more than one
     /// target, whose later handles only the api side can step to.

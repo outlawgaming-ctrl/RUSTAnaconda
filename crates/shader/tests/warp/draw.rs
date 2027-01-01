@@ -22,6 +22,7 @@ use anaconda_d3d12::gpu::draw::{
     IMAGE_ROOT, LAUNCH_ROOT, PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT,
 };
 use anaconda_d3d12::gpu::event::Event;
+use anaconda_d3d12::gpu::replay::Pipeline;
 use anaconda_d3d12::gpu::title_memory::TitleMemory;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
@@ -47,6 +48,7 @@ use anaconda_wave::input::{setup, setup_halves};
 use anaconda_wave::launch::{LOD_FROM_QUAD, QUAD_NOT_READ};
 use anaconda_wave::memory::Memory;
 use anaconda_wave::{Error, Refusal, Wave64, LANES, QUAD_LANES};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
@@ -303,7 +305,9 @@ fn draw_pipelines_are_made_once_for_each_description() {
 /// What this proves: compiled aside, a description's draws are refused as
 /// compiling, without asking for the description again, until its entries
 /// are done; then its pipeline is made, and an entry FXC refuses is
-/// refused as not made. On WARP.
+/// refused as not made. The state of a small plain pipeline is made by the
+/// draw that finds the entries done, so another pipeline of the same entries
+/// is made by its first draw and never refused (§12.4 step 105). On WARP.
 #[test]
 fn draw_pipelines_compiled_aside_refuse_draws_until_done() {
     let _turn = turn();
@@ -318,37 +322,47 @@ fn draw_pipelines_compiled_aside_refuse_draws_until_done() {
         pixel: Some(super::shared("not hlsl")),
         ..triangles
     };
+    let lines = shape_pipeline(&vertex, &pixel, D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE);
     let listed = Listed {
-        pipelines: vec![triangles, broken],
+        pipelines: vec![triangles, broken, lines],
         asked: AtomicUsize::new(0),
     };
+    let none = HashSet::new();
+    let calling = |draws: &DrawPipelines| draws.counts(&none, &none).calling_creates.count;
     let compiling = Err(Unresolved::PipelineCompiling);
     assert_eq!(draws.described(0, &listed).map(|_| ()), compiling);
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    let made = loop {
-        match draws.described(0, &listed) {
-            Err(Unresolved::PipelineCompiling) if std::time::Instant::now() < until => {
-                std::thread::sleep(std::time::Duration::from_millis(5))
-            }
-            made => break made,
-        }
-    };
+    let made = described_when_done(&mut draws, 0, &listed);
     assert!(made.is_ok(), "{:?}", made.err());
     assert!(draws.described(0, &listed).is_ok(), "found once made");
-    let refused = loop {
-        match draws.described(1, &listed) {
-            Err(Unresolved::PipelineCompiling) if std::time::Instant::now() < until => {
-                std::thread::sleep(std::time::Duration::from_millis(5))
-            }
-            refused => break refused,
-        }
-    };
+    assert_eq!(calling(&draws), 1, "made by the draw that found it ready");
+    let made = draws.described(2, &listed);
+    assert!(made.is_ok(), "refused at its first draw: {:?}", made.err());
+    assert_eq!(calling(&draws), 2);
+    let refused = described_when_done(&mut draws, 1, &listed);
     assert_eq!(refused.err(), Some(Unresolved::PipelineNotMade));
     assert_eq!(
         listed.asked.load(Ordering::Relaxed),
-        2,
+        3,
         "each asked for once"
     );
+}
+
+/// What draws of `description` come to once they are not refused as
+/// compiling, asked for again and again as a run's frames do.
+pub(super) fn described_when_done(
+    draws: &mut DrawPipelines,
+    description: usize,
+    listed: &dyn Descriptions,
+) -> Result<Pipeline, Unresolved> {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        match draws.described(description, listed) {
+            Err(Unresolved::PipelineCompiling) if std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(5))
+            }
+            made => return made,
+        }
+    }
 }
 
 /// The vertex and pixel entries of the shapes these tests draw.

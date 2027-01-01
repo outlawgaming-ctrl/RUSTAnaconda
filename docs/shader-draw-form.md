@@ -3699,9 +3699,9 @@ compute, and drawn from what the waves exported.
    100 KB and 1 MiB are not measured with either compiler; the GPU speed
    of unoptimized DXIL and the driver's time to make a pipeline from it
    (now on the "host pipeline made" line) are not measured; a draw
-   pipeline, and a mesh pipeline's compute pipeline, is still made on the
-   replay thread; with draw pipelines made at creation
-   (`ANACONDA_DRAW_PIPELINES`), a draw pipeline from a large entry waits
+   pipeline is still made on the replay thread, but for those of step 105,
+   and a mesh pipeline's compute pipeline was until step 55; with draw
+   pipelines made at creation (`ANACONDA_DRAW_PIPELINES`), a draw pipeline from a large entry waits
    on the title's own thread, holding the lock the replay thread needs;
    a driver call that never returns holds one worker for
    the run; the in-line path (no compiles aside) still waits; whether the
@@ -4275,7 +4275,8 @@ compute, and drawn from what the waves exported.
     `CompileCounts` carries these, with the draw pipelines' counts: "no
     host pipeline" lines, compute entries compiled again after their
     first answer was taken (until step 76, which keeps each answer), the
-    graphics pipeline states made on the replay thread (`draw driver`),
+    graphics pipeline states made (`draw driver`, on the replay thread
+    alone until step 105),
     and the compute programs refused for stale indirect arguments that
     replay never asked a pipeline for. An FXC entry of 64 KiB or more
     (`FXC_START_LOGGED_BYTES`) gets a line when it starts, as a DXC one
@@ -5180,10 +5181,10 @@ compute, and drawn from what the waves exported.
     host turns the tiers on only under the switch. Why off: with it on, the title's own hang watchdog ended the
     run in every run so far, likely because the waves' compute pipeline
     of a mesh pipeline is made on the replay thread (in
-    `DrawPipelines::finish`) and more mesh pipelines are made in a run; a
-    later step moves that create to a compile worker and turns the tiers
-    on. With it off,
-    the wanted mesh pipeline counters and lines below stay on, so the old
+    `DrawPipelines::finish`) and more mesh pipelines are made in a run.
+    Step 55 moved that create to a compile worker, and step 105 the
+    graphics state's when it has a pixel entry; the tiers are still off.
+    With it off, the wanted mesh pipeline counters and lines below stay on, so the old
     order's waits are measured the same way, and the queue's `wanted`
     reads 0, as no job is stored in a mesh tier. No hatch: nothing is skipped or approximated,
     the same jobs run in another order.
@@ -5203,9 +5204,9 @@ compute, and drawn from what the waves exported.
     in `waiting`, its `longest so far` growing.
     Left out: a running job is not pre-empted and no worker is kept for
     the new tiers, so a wanted entry waits for the next free worker; the
-    graphics state and the waves' compute state are still made on the
-    replay thread in `finish`. If the next run shows a long `longest
-    wait` with `wanted` above 0, one worker that takes only the two new
+    graphics state and the waves' compute state were still made on the
+    replay thread in `finish`, until steps 105 and 55. If the next run
+    shows a long `longest wait` with `wanted` above 0, one worker that takes only the two new
     tiers is the follow-up.
 
     **A refused pipeline says why (after the first run):** a few wanted
@@ -5445,16 +5446,17 @@ compute, and drawn from what the waves exported.
     once; the wanted line after it no longer repeats them. `Compile` is generic over
     its answer, and `Compile::answer` serves both entries and waves.
     Log line: `[graphics] mesh waves: compute state made in C ms from B
-    bytes, on a compile worker` (or `in line`). The graphics state stays
-    on the calling thread (old-order runs: at most tens of ms); step
-    53's counter says whether it must move too. No switch: the old path
-    is the fault, nothing to compare. No hatch.
+    bytes, on a compile worker` (or `in line`). This step left the graphics
+    state on the calling thread (old-order runs: at most tens of ms, from
+    the driver's cache); step 105 makes it on a worker too when it has a
+    pixel entry, and any after a slow create. No switch: the old path is
+    the fault, nothing to compare. No hatch.
     Proof: compiled and clippy-clean for a Windows target. A WARP test
     (with its vertex and pixel entries compiled, a mesh description
     refused `PipelineCompiling` while its waves' job runs, then made
-    with waves, its graphics state the only calling-thread create; the
-    old path would count two; a raise to `MeshRefused` flags the
-    description through the waves' job's mark alone, with the tiers on)
+    with waves, its graphics state the only calling-thread create, and
+    since step 105 none; the old path would count two; a raise to
+    `MeshRefused` flags the description through the waves' job's mark alone, with the tiers on)
     is compiled for Windows but not run here.
     Not run in the game. What a run must show: no watchdog exception
     with `ANACONDA_MESH_TIERS=1`, `calling-thread creates` with 0 slow,
@@ -5640,8 +5642,10 @@ compute, and drawn from what the waves exported.
     one wanted description whose jobs are over through `described` (no
     second make path): at most one graphics create an execute, at most
     eight descriptions looked at, rotating (`compile_queue::next_ready`).
-    Nothing on the title thread, nothing per dispatch. No switch, no
-    hatch: the same pipeline is made sooner. Proof: `next_ready` unit
+    Nothing on the title thread, nothing per dispatch. Since step 105 one
+    with a pixel entry takes two executes and no create here: the first
+    queues its graphics state for a worker, a later one takes it. No
+    switch, no hatch: the same pipeline is made sooner. Proof: `next_ready` unit
     tested headless (the take, the drop, the cap and the rotation, seen
     failing without the move to the back); a WARP test (made with no
     draw asking, then found without waiting) compiled for Windows but
@@ -7529,13 +7533,14 @@ compute, and drawn from what the waves exported.
     keep arriving, can happen again while new plain pipelines arrive; each
     is raised once, so it ends when they stop. A long draw entry holds its
     worker, as no running job is pre-empted. More
-    pipelines are made in a short time, and a plain draw's graphics state
-    is still made on the replay thread (`DrawPipelines::finish`), which
-    the title's own hang watchdog may wait on (steps 51 and 55). The 15
-    made in run 327 and the 13 in run 330 took at most 2 ms each, but they
-    are the loading screens' and menus' small shaders; the scene's are not measured. If
-    they prove slow, their create moves to the compile worker as step 55
-    moved the waves'.
+    pipelines are made in a short time, and with this step a plain draw's
+    graphics state was still made on the replay thread
+    (`DrawPipelines::finish`), which the title's own hang watchdog may wait
+    on (steps 51 and 55). The 15 made in run 327 and the 13 in run 330 took at
+    most 2 ms each, but they are the loading screens' and menus' small shaders, from the driver's
+    cache; the scene's are not measured. Step 105 moves those of the scene's
+    wide pixel entries to the compile workers, in this tier, and every new
+    one after a slow create.
     Counted: the measure line's `urgent` now includes these entries, and
     `flagged` these raises, which `marked urgent` does not, so compare
     those two only between runs after this step; `wanted` still counts the
@@ -9273,12 +9278,12 @@ compute, and drawn from what the waves exported.
       (step 36), and draw entries have no table buffers. A pixel of about
       2,600 dwords or more has more, before this step as after it. No run has
       made such a graphics pipeline, so whether the driver takes it is open.
-    - A graphics pipeline is made on the replay thread. The times of 0 to
-      2 ms seen so far are the driver's cache. Each of these texts is new to
-      it, and about 220 pixel texts at step 73's rate come to minutes in the
-      first run, which the title's own watchdog may end. The old texts would
-      have cost about as much. Moving that work to a worker, as step 55 did
-      for the waves, is a step of its own and best taken before that run.
+    - The driver's time. The times of 0 to 2 ms a graphics pipeline seen so
+      far are its cache. Each of these texts is new to it, and about 220
+      pixel texts at step 73's rate come to minutes in the first run. The old
+      texts would have cost about as much. With this step they were made on
+      the replay thread, where the title's own watchdog may end such a run;
+      step 105 makes them on the compile workers.
     - The T#s of a pixel entry of eight regions are looked for in all of
       them, so the streamed textures it names through a later table are found
       for the first time. Each is loaded on the replay thread (step 89), read
@@ -9518,3 +9523,142 @@ compute, and drawn from what the waves exported.
     **To read from the next run:** `(modifier not applied: omod)` may be left
     only for the forms above. If the dword at +0x44 of any stage record is
     not 0xc0, this step's assumption is wrong for that shader.
+
+105. Built, a graphics pipeline state that may take the driver long is made on
+    a compile worker. Steps 30 and 55 moved the compute states there; the
+    graphics state was still made by the draw that found its entries
+    compiled, on the replay thread and under the draws lock. The runs so far
+    do not show what that costs: run 334 made 13 states in 10 ms, the longest
+    1 ms, as the driver had each in its cache. New code costs the driver
+    seconds. The compute states of runs 330 and 334 that took over 20 ms took
+    7 to 13 ms a KiB below 200 KiB of code and 16 to 17 above 300, the
+    longest 6.7 s; what a graphics state costs is not measured. Of the 365
+    descriptions whose draws run 334's scene asked for and was refused, 283
+    have a pixel entry and draw over step 93's list of eight regions, with
+    about 220 different pixel texts. By the sizes of step 93's table they are
+    some 60 MB of code, and by those rates 9 to 17 minutes of the driver's
+    time. They are not asked for one by one: 152 descriptions were first
+    refused `PipelineCompiling` in the one frame 4224. The title's own
+    watchdog ends a run after about 30 s with no frame.
+
+    **The rule** (`compile_queue::state_at_once`). A state is made where it
+    was, by the draw that finds the entries compiled, unless one of these
+    holds; then a job of the compile workers makes it, and its draws are
+    refused `PipelineCompiling` until it has, as they are while the entries
+    compile.
+
+    - It has a pixel entry and the root signature of eight regions: every
+      mesh pipeline but the depth-only ones, and the plain ones step 93
+      widened. Many of these may take under a second each, so the third test
+      would never see them, and all of them take minutes.
+    - Its entries' code is over 256 KiB, a third more than the largest made in
+      run 334. It would take many seconds alone. At the rates above, 256 KiB is
+      about 4.5 s.
+    - A create on the calling thread was slow before in the run, over 1 s by
+      step 53's counter. The driver's cache is then cold, and the next ones
+      are due in the same few frames.
+
+    So the loading screens' and menus' plain states, which are in the
+    driver's cache, stay with the draw: of the 13 of run 334 one, a mesh
+    pipeline's, would go to a worker. No draw of theirs is lost, and a menu
+    description whose entries another one had compiled is still made by its
+    first draw.
+
+    **The job.** It is queued once the entries and the waves' state are done,
+    and raised to `Tier::DrawRefused` (step 70) there and then, a mesh
+    pipeline's too: a description is raised once, mostly before this job
+    exists, and with no tier it would wait behind every compute entry. It is
+    not before `Wide`: a refused draw costs that draw, a dispatch also what it
+    would have written (step 56). States are kept by the pipeline's key
+    (`DrawPipelines::states`), so the descriptions of one key wait on one job.
+    Whichever asks first after it is over takes its answer, and the others
+    then find the pipeline. The driver's refusal is kept too, so the others
+    are refused by it with no second create. The step uses what waves and
+    compute programs use (`Compile`, `queue_job`, `JobOver`): no new tier, no
+    new thread. `finish_wanted` (step 59) needs two executes for such a
+    pipeline, one that queues the state and one that takes it.
+
+    With `wait` (pipelines made at creation, or without `compile_aside`)
+    nothing changes. No switch: the old path is the fault. No hatch: a draw
+    is refused by name and counted, nothing is approximated.
+
+    **What is refused and was drawn before.** Draws of a pipeline whose state
+    is on a worker, for at least one frame, also when the driver has it in its
+    cache. After a slow create that is every new pipeline for the rest of the
+    run.
+
+    **Limits.**
+
+    - No frame of a run with a cold cache is the scene's picture: its parts
+      come over minutes, as their states finish. A create the run's end cuts
+      off is begun again in the next run.
+    - Until the first slow create the calling thread still makes the small
+      plain and the depth-only states when the cache is cold, each under 1 s.
+      It also makes again a state let go past `ANACONDA_PIPELINES_KEPT`
+      (step 67.13), whatever its size.
+    - In its tier a state waits behind the plain draws' entries queued before
+      it, and while states are queued no compute entry but the wide ones is
+      taken, so what those programs write stays stale for longer. A run whose
+      compiled code is kept and whose driver cache is cold queues hundreds of
+      states together.
+    - A queued job holds the code of its entries, also past the bound of step
+      67.13 on compiled code, and its description's texts are kept until the
+      state is made. A pipeline no draw asks for again keeps both for the
+      run; the texts can still be dropped for their own bound.
+    - The workers make more large states, and step 73 saw the process hold
+      0.66 MiB a KB of code while the driver works. Whether these fit under
+      the memory cap was not seen.
+    - Whether the driver holds a lock that the replay thread's submits wait
+      on while a worker creates is not known.
+
+    **Log lines.** `[graphics] description D: making its graphics state from B
+    bytes, W ms after it was asked for`, on the thread that makes it, in place
+    of `host pipeline N: making it from entries DXC compiled`; W is the time
+    in the queue. `host pipeline N: ..., made in T ms on a compile worker, for
+    description D`; without those words the draw made it. In the measure line
+    `draw driver` is all graphics states, `calling-thread creates` those made
+    there, `driver` the workers' of both kinds, and the queue's `draw` and
+    `urgent` counts include the states queued.
+
+    **Proof.** Unit tested headless: the largest state made so far and one at
+    the bound are made at once, one byte more, a small one with a wide pixel
+    and a small one after a slow create are not; seen failing with each of
+    the three tests taken out, and with `<` for `<=`. Compiled for Linux and
+    for a Windows target.
+
+    The tests written for WARP were run under Wine, over vkd3d-proton on a
+    software Vulkan adapter with the entries compiled by FXC; not on WARP,
+    which Windows CI does, and not on a graphics card. Passed there, each
+    with what was seen to fail it:
+
+    - A mesh description refused `PipelineCompiling` while its waves' job
+      runs and then its state's, and made with neither create on the calling
+      thread: no state made aside; the pixel's form not looked at.
+    - Two mesh descriptions of one key given one state, made once; and the
+      same pipeline without its pixel made by its first draw: the state asked
+      for not looked up by its key, or the depth-only one taken for a wide
+      one.
+    - A mesh state of nine targets refused on the worker: the refusal
+      dropped; and another description of its key refused by it at its first
+      draw: the refusal not kept.
+    - A plain pipeline, and another of the same entries made by its first
+      draw: every state made aside; every pixel taken for a wide one.
+    - In the D3D12 crate, a small plain state left to a worker after a slow
+      create and raised to `Tier::DrawRefused`, one waited for made in line
+      all the same, and one over 256 KiB by the sum of its entries: the slow
+      create not passed on; the raise, or the look at `wait`, taken out; the
+      vertex code counted alone.
+
+    The other tests of the draws and the resolver pass there as well, but for
+    the four of a pixel that needs its quad, which that adapter does not run
+    as WARP does (step 91).
+
+    Not tested: what a graphics state costs a real driver, and, here, any of
+    this with entries DXC compiled. Not run in the game.
+
+    To read from the next run: `calling-thread creates` with 0 or 1 slow, and
+    no watchdog exception; `made in T ms on a compile worker` against the
+    bytes of its `making its graphics state` line, the first times of a
+    graphics state not from the cache; the longest W; the `draw driver`
+    total; the `PipelineCompiling` refusals, and whether they stop growing;
+    and the memory the process holds against its cap.
