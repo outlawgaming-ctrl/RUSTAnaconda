@@ -250,10 +250,10 @@ fn read_slot(read: Option<&TableRead>, slot: u16) -> Option<&ReadDescriptor> {
 /// The buffers in the table `slots` a compute program's rows name
 /// (`anaconda_pipeline::launch::table_slots`), from what the queue read of
 /// `dispatch`'s tables at the execute, every named slot alike
-/// (docs/shader-draw-form.md §12.4 step 41); or the first named slot that
-/// holds no buffer (an image's T#, a handle number whose decode bounds no
-/// bytes) or whose table, or whose slot of it, was not read. A host's
-/// record names its view. A V# the title wrote itself, with a bound, is
+/// (docs/shader-draw-form.md §12.4 step 41); or the first named slot whose
+/// bytes an unserved view creation left, or whose table, or whose slot of
+/// it, was not read. An image's T# is no buffer and is passed over (step
+/// 83). A host's record names its view. A V# the title wrote itself, with a bound, is
 /// the buffer of the bytes it bounds, as the console's wave reads it,
 /// unless a view creation of any kind the host did not serve last named
 /// the slot: the title's GPU then uses a view there that the bytes do not
@@ -301,20 +301,16 @@ pub fn dispatch_buffers(
         if descriptor.names_no_bytes() && !unserved {
             continue;
         }
-        // An image's T# (or a swizzled buffer's) past the first eight
-        // slots is passed over with no region, as every slot past them was
-        // before step 41: an image instruction takes it or stops by its
-        // own name, and a buffer access through it reads outside the
-        // wave's regions and stops, counted. Under eight it is still
-        // refused until the survey names the slot.
+        // An image's T# (or a swizzled buffer's) is passed over with no
+        // region, as the free-list link the title left there was before
+        // its view was served (§12.4 step 83): an image instruction takes
+        // it or stops by its own name, and a buffer access through it
+        // fails the wave's check of the descriptor and stops, counted.
         // shortcut: the survey returns no slots both when it finds none
-        // and when it cannot tell, so past eight an image is not refused;
-        // make the survey say "cannot tell" and refuse by it, then drop
-        // the slot bound here.
-        if descriptor.decoded == TableDescriptor::NotBuffer
-            && usize::from(slot) >= super::table::DESCRIPTORS_READ
-            && !unserved
-        {
+        // and when it cannot tell, so a program that reads a buffer there
+        // stops and is not refused; make the survey say "cannot tell" and
+        // refuse by it.
+        if descriptor.decoded == TableDescriptor::NotBuffer && !unserved {
             continue;
         }
         let bytes: Vec<u8> = descriptor
@@ -1831,11 +1827,12 @@ pub const PROBE_POINTS: usize = 5;
 
 /// The sampled image of a probed draw: the base address its T# names,
 /// the title resource whose host texture the resolver bound for it, and
-/// whether a made draw had drawn to that texture.
+/// whether a made draw had drawn to the mip level it samples.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProbedImage {
     pub base: u64,
     pub resource: u64,
+    pub mip: u32,
     pub written: bool,
 }
 
@@ -1871,8 +1868,8 @@ pub fn probe_line(n: u64, draw: &Bindings, blend: &Blend, image: Option<ProbedIm
         .collect();
     let image = image.map_or("none".to_string(), |i| {
         format!(
-            "T# base {:#x}, host texture of resource {:#x}, written {}",
-            i.base, i.resource, i.written
+            "T# base {:#x}, host texture of resource {:#x}, mip level {}, written {}",
+            i.base, i.resource, i.mip, i.written
         )
     });
     format!(
@@ -2989,6 +2986,7 @@ mod tests {
         let image = ProbedImage {
             base: 0xabc000,
             resource: 0x5000,
+            mip: 3,
             written: false,
         };
         let line = probe_line(2, &draw, &blend, Some(image));
@@ -3002,7 +3000,7 @@ mod tests {
         assert!(line.contains("blend factor [0.5, 0.5, 0.5, 0.5]"), "{line}");
         assert!(
             line.ends_with(
-                "image T# base 0xabc000, host texture of resource 0x5000, written false"
+                "image T# base 0xabc000, host texture of resource 0x5000, mip level 3, written false"
             ),
             "{line}"
         );
@@ -3146,15 +3144,15 @@ mod tests {
         // (step 40), passed over with no region.
         let handle = read_slots(10, &[(8, title_v_sharp(0x98, 0))]);
         assert_eq!(dispatch_buffers(&[(0, 8)], &[], &handle).unwrap(), []);
-        // An image's descriptor past the first eight slots: passed over
-        // with no region, as before every named slot was read; under
-        // eight still refused until the survey names the slot.
+        // An image's descriptor, under the first eight slots or past them:
+        // passed over with no region.
         let mut image = [0u8; 32];
         image[12..16].copy_from_slice(&(2u32 << 30).to_le_bytes());
-        let past_eight = read_slots(10, &[(8, image)]);
-        assert_eq!(dispatch_buffers(&[(0, 8)], &[], &past_eight).unwrap(), []);
-        let under_eight = read_slots(10, &[(7, image)]);
-        assert!(dispatch_buffers(&[(0, 7)], &[], &under_eight).is_err());
+        for slot in [7, 8] {
+            let dispatch = read_slots(10, &[(slot, image)]);
+            let named = [(0, slot as u16)];
+            assert_eq!(dispatch_buffers(&named, &[], &dispatch).unwrap(), []);
+        }
         // Named last by a creation the host did not serve: refused.
         let mut targets = WriteTargets::new();
         targets.view_created(TABLE_AT + 8 * 32, false);
@@ -3183,28 +3181,28 @@ mod tests {
             (buffers[0].view.address, buffers[0].view.bytes()),
             (0x63, 0x10)
         );
-        // The same dwords typed as an image's: no buffer, refused by name.
+        // Dwords that are no buffer descriptor, swizzled or typed as an
+        // image's: no buffer, so passed over; refused by name when a
+        // creation the host did not serve left them.
+        for (dword, bit) in [(1, 31), (3, 30)] {
+            let mut not_buffer = [0u8; 32];
+            not_buffer[dword * 4..][..4].copy_from_slice(&(1u32 << bit).to_le_bytes());
+            let slots = [not_buffer, target];
+            let buffers = dispatch_buffers(&[(0, 0)], &[], &read_dispatch(&slots));
+            assert_eq!(buffers.unwrap(), [], "{dword}");
+            let unserved = unserved_dispatch(&slots, 0);
+            assert!(dispatch_buffers(&[(0, 0)], &[], &unserved).is_err());
+        }
         let mut image = link;
         image[12..16].copy_from_slice(&(1u32 << 30).to_le_bytes());
-        let refusal =
-            dispatch_buffers(&[(0, 0), (0, 1)], &[], &read_dispatch(&[image, target])).unwrap_err();
+        let unserved = unserved_dispatch(&[image, target], 0);
+        let refusal = dispatch_buffers(&[(0, 0), (0, 1)], &[], &unserved).unwrap_err();
         assert_eq!((refusal.parameter, refusal.slot), (0, 0));
         assert_eq!(
             refusal.to_string(),
             "root table 0 slot 0 holds no view the host made: [00000063, 00000000, 00000010, \
              40000000, 00000000, 00000000, 00000000, 00000000]"
         );
-        // Nor are dwords that are not a buffer descriptor: swizzled, or an
-        // image's type, though their num_records is 0.
-        for (dword, bit) in [(1, 31), (3, 30)] {
-            let mut not_buffer = [0u8; 32];
-            not_buffer[dword * 4..][..4].copy_from_slice(&(1u32 << bit).to_le_bytes());
-            let dispatch = read_dispatch(&[not_buffer]);
-            assert!(
-                dispatch_buffers(&[(0, 0)], &[], &dispatch).is_err(),
-                "{dword}"
-            );
-        }
         // A table not read, or read at another handle, or another parameter.
         let mut unread = read_dispatch(&[target]);
         unread.tables_read = &[];
@@ -3321,6 +3319,19 @@ mod tests {
         }
     }
 
+    /// A dispatch of a table holding `records`, `slot` of it last named by a
+    /// view creation the host did not serve.
+    fn unserved_dispatch(records: &[[u8; 32]], slot: u64) -> ComputeDispatch<'static> {
+        let mut targets = WriteTargets::new();
+        targets.view_created(TABLE_AT + slot * 32, false);
+        let mut bytes = records.concat();
+        bytes.resize(TABLE_READ_BYTES as usize, 0);
+        let read = TableRead::of(0, TABLE_AT, Some(&bytes), &targets, false);
+        let mut dispatch = read_dispatch(&[]);
+        dispatch.tables_read = Box::leak(Box::new([read]));
+        dispatch
+    }
+
     /// An image's descriptor (a T#) of a one-texel texture: what a slot an
     /// image instruction reads holds.
     fn image_descriptor() -> [u8; 32] {
@@ -3337,16 +3348,22 @@ mod tests {
     }
 
     #[test]
-    fn a_named_slot_holding_an_image_passes_only_when_the_program_reads_no_buffer_there() {
+    fn a_named_slot_holding_an_image_is_passed_over_unless_its_creation_was_not_served() {
         let image = image_descriptor();
         let target = record(BUFFER_AT, 0x400);
-        let dispatch = read_dispatch(&[target, image]);
         let named = [(0, 0), (0, 1)];
-        // Read as no buffer: passed over, the buffer beside it still taken.
+        // Passed over, surveyed or not, the buffer beside it still taken.
+        let served = read_dispatch(&[target, image]);
+        for non_buffer in [&[][..], &[(0, 1)]] {
+            let buffers = dispatch_buffers(&named, non_buffer, &served).unwrap();
+            assert_eq!(buffers.len(), 1);
+            assert_eq!((buffers[0].slot, buffers[0].view.address), (0, BUFFER_AT));
+        }
+        // Left by a creation not served, the slot's bytes are not what the
+        // title's GPU uses: passed only when read as no buffer.
+        let dispatch = unserved_dispatch(&[target, image], 1);
         let buffers = dispatch_buffers(&named, &[(0, 1)], &dispatch).unwrap();
         assert_eq!(buffers.len(), 1);
-        assert_eq!((buffers[0].slot, buffers[0].view.address), (0, BUFFER_AT));
-        // Not shown to be read as no buffer: refused, as before.
         let refusal = dispatch_buffers(&named, &[], &dispatch).unwrap_err();
         assert_eq!((refusal.parameter, refusal.slot), (0, 1));
         // The other slot is still checked.
@@ -3390,8 +3407,12 @@ mod tests {
         // Every named slot a buffer's: no survey.
         let buffers = lazily(&read_dispatch(&[target, target]), &[(0, 1)]).unwrap();
         assert_eq!((buffers.len(), surveys.get()), (2, 0));
-        // An image in a slot read as no buffer: surveyed, then passed over.
-        let images = read_dispatch(&[target, image]);
+        // Nor for an image's.
+        assert!(lazily(&read_dispatch(&[target, image]), &[]).is_ok());
+        assert_eq!(surveys.get(), 0);
+        // A creation not served in a slot read as no buffer: surveyed, then
+        // passed over.
+        let images = unserved_dispatch(&[target, image], 1);
         let buffers = lazily(&images, &[(0, 1)]).unwrap();
         assert_eq!((buffers.len(), buffers[0].slot, surveys.get()), (1, 0, 1));
         // Surveyed to name no slot: refused as without it.

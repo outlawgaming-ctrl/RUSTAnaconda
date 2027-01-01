@@ -386,6 +386,13 @@ pub trait Resolve: Send + Sync {
         None
     }
 
+    /// Sees that the title put the texture of its resource object
+    /// `resource`, or a part of it, in unordered access, before
+    /// [`Resolve::resource`] and when that is not asked.
+    fn opened_unordered(&self, resource: u64) {
+        let _ = resource;
+    }
+
     /// The legacy state the host texture of the title resource object
     /// `resource` is in, when the resolver knows it: what a barrier from
     /// undefined moves it from.
@@ -477,6 +484,10 @@ impl<R: Resolve + ?Sized> Resolve for Arc<R> {
         (**self).resource(barrier)
     }
 
+    fn opened_unordered(&self, resource: u64) {
+        (**self).opened_unordered(resource)
+    }
+
     fn state(&self, resource: u64) -> Option<u32> {
         (**self).state(resource)
     }
@@ -493,9 +504,9 @@ pub struct Probe {
     /// The line said of it before it runs.
     pub line: String,
     /// Each texture whose texels are read right after it: what the texel
-    /// line calls it, the texture and the legacy state it is in, which it
-    /// is left in.
-    pub textures: Vec<(String, ID3D12Resource, D3D12_RESOURCE_STATES)>,
+    /// line calls it, the texture, the mip level read and the legacy state
+    /// it is in, which it is left in.
+    pub textures: Vec<(String, ID3D12Resource, u32, D3D12_RESOURCE_STATES)>,
 }
 
 /// One texture's probe texels, copied in the host list after its draw
@@ -504,7 +515,7 @@ struct Probed {
     n: u64,
     description: usize,
     what: String,
-    /// The texture's first subresource, whole.
+    /// The mip level read, whole.
     buffer: ID3D12Resource,
     image: ProbedImage,
 }
@@ -1418,7 +1429,7 @@ impl Replayer {
         let list = self.commands.begin(self.gpu.queue().timeline())?.clone();
         // SAFETY: the list is open; the texture and buffer outlive the
         // wait in `submit`, and the texture is in `state`.
-        unsafe { record_copies(&list, texture, state, buffer, &[(footprint, None)]) };
+        unsafe { record_copies(&list, texture, 0, state, buffer, &[(footprint, None)]) };
         let value = self.submit_list()?;
         self.gpu.queue().timeline().wait(value, &mut self.event)
     }
@@ -1531,7 +1542,7 @@ fn log_pieces_at_end(seen_inside: bool, resolve: &dyn Resolve, ran: usize) {
 }
 
 /// Records into the open `list` a copy of each of `regions` of
-/// `texture`'s first subresource (a box of it, `None` for all of it) into
+/// `texture`'s `subresource` (a box of it, `None` for all of it) into
 /// `buffer` at its footprint. The texture is in the legacy `state` and is
 /// left in it.
 ///
@@ -1542,6 +1553,7 @@ fn log_pieces_at_end(seen_inside: bool, resolve: &dyn Resolve, ran: usize) {
 unsafe fn record_copies(
     list: &ID3D12GraphicsCommandList,
     texture: &ID3D12Resource,
+    subresource: u32,
     state: D3D12_RESOURCE_STATES,
     buffer: &ID3D12Resource,
     regions: &[(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, Option<D3D12_BOX>)],
@@ -1552,7 +1564,7 @@ unsafe fn record_copies(
         pResource: unsafe { std::mem::transmute_copy(texture) },
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            SubresourceIndex: 0,
+            SubresourceIndex: subresource,
         },
     };
     let source = D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -1851,8 +1863,8 @@ impl Recorder<'_> {
             return;
         };
         eprintln!("[graphics] replay: {}", probe.line);
-        for (what, texture, state) in probe.textures {
-            match self.probe_texture(list, &texture, state) {
+        for (what, texture, mip, state) in probe.textures {
+            match self.probe_texture(list, &texture, mip, state) {
                 Ok((buffer, image)) => self.probes.push(Probed {
                     n: probe.n,
                     description: draw.description,
@@ -1868,12 +1880,13 @@ impl Recorder<'_> {
         }
     }
 
-    /// Records into `list` the copy of `texture`'s first subresource, in
-    /// `state` and left in it, into a new read-back buffer.
+    /// Records into `list` the copy of mip level `mip` of `texture`, one of
+    /// one slice, in `state` and left in it, into a new read-back buffer.
     fn probe_texture(
         &self,
         list: &ID3D12GraphicsCommandList,
         texture: &ID3D12Resource,
+        mip: u32,
         state: D3D12_RESOURCE_STATES,
     ) -> Result<(ID3D12Resource, ProbedImage), String> {
         // SAFETY: a live texture.
@@ -1884,7 +1897,6 @@ impl Recorder<'_> {
                 desc.Dimension.0, desc.SampleDesc.Count
             ));
         }
-        let points = probe_points(desc.Width, desc.Height);
         let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         let mut row_bytes = 0u64;
         let mut total = 0u64;
@@ -1893,7 +1905,7 @@ impl Recorder<'_> {
         unsafe {
             device.GetCopyableFootprints(
                 &desc,
-                0,
+                mip,
                 1,
                 0,
                 Some(&mut footprint),
@@ -1925,11 +1937,12 @@ impl Recorder<'_> {
         // SAFETY: the list is open; the texture is the resolver's, live
         // until the execute is settled and in `state` after the draw (see
         // `Resolve::probe`); the buffer is kept in `probes` past the wait.
-        unsafe { record_copies(list, texture, state, &buffer, &[(footprint, None)]) };
+        unsafe { record_copies(list, texture, mip, state, &buffer, &[(footprint, None)]) };
+        let height = footprint.Footprint.Height;
         let image = ProbedImage {
-            points,
+            points: probe_points(u64::from(width), height),
             width,
-            height: footprint.Footprint.Height,
+            height,
             row_pitch: footprint.Footprint.RowPitch as usize,
             texel_bytes: texel_bytes as usize,
             total: total as usize,
@@ -2034,6 +2047,10 @@ impl Host for Recorder<'_> {
 
     fn barrier(&mut self, barrier: &Barrier) -> Result<(), Unresolved> {
         self.barrier_on_host(barrier)
+    }
+
+    fn opened_unordered(&mut self, resource: u64) {
+        self.resolve.opened_unordered(resource);
     }
 
     fn clear_depth_stencil(&mut self, clear: &DepthStencilClear) -> Result<(), Unresolved> {
@@ -2670,12 +2687,14 @@ mod tests {
     use crate::urgent::UrgentMarks;
 
     /// A resolver that keeps the last program and description marked
-    /// urgent, each plus one so 0 is none, and the last tier each got.
+    /// urgent, each plus one so 0 is none, the last tier each got, and the
+    /// last resource put in unordered access.
     #[derive(Default)]
     struct Marks {
         program: AtomicUsize,
         description: AtomicUsize,
         tiers: std::sync::Mutex<[Option<Tier>; 2]>,
+        opened: AtomicUsize,
     }
 
     impl Resolve for Marks {
@@ -2687,6 +2706,10 @@ mod tests {
         fn urgent_pipeline(&self, description: usize, tier: Tier) {
             self.description.store(description + 1, Ordering::Relaxed);
             self.tiers.lock().unwrap()[1] = Some(tier);
+        }
+
+        fn opened_unordered(&self, resource: u64) {
+            self.opened.store(resource as usize, Ordering::Relaxed);
         }
     }
 
@@ -2708,8 +2731,9 @@ mod tests {
     }
 
     /// The product hands the replayer its resolver as an `Arc` behind a
-    /// box (§12.4 step 39): an urgent mark must reach the resolver, not
-    /// the trait's default that does nothing.
+    /// box (§12.4 step 39): an urgent mark, and a resource put in unordered
+    /// access, must reach the resolver, not the trait's default that does
+    /// nothing.
     #[test]
     fn a_shared_resolver_is_handed_its_urgent_marks() {
         let marks = Arc::new(Marks::default());
@@ -2723,6 +2747,8 @@ mod tests {
             [Some(Tier::Urgent), Some(Tier::MeshRefused)],
             "each tier reaches the resolver"
         );
+        resolve.opened_unordered(9);
+        assert_eq!(marks.opened.load(Ordering::Relaxed), 9);
     }
 
     /// A draw's or mesh dispatch's refusal while its pipeline compiles

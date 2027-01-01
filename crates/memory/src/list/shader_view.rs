@@ -583,6 +583,15 @@ mod tests {
     }
 
     #[test]
+    fn the_dwords_past_a_2d_view_are_not_read() {
+        let desc = texture_desc(R8G8B8A8_UNORM, 1, 1);
+        let view = texture_view_desc(R8G8B8A8_UNORM);
+        let stale = with(with(view.clone(), 0x20, 0xcccc_cccc), 0x24, 1);
+        assert!(checked(&view, &desc).is_some());
+        assert_eq!(checked(&stale, &desc), checked(&view, &desc));
+    }
+
+    #[test]
     fn only_the_stencil_view_is_of_plane_one() {
         let depth = texture_desc(19, 1, 1);
         for (format, plane, taken) in [(21, 0, true), (21, 1, false), (22, 0, false)] {

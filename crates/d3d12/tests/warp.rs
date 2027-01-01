@@ -1372,6 +1372,32 @@ fn a_target_goes_into_unordered_access_and_back_where_its_description_allows_it(
     }
 }
 
+/// A resolver that makes nothing and keeps each resource the replayer says
+/// the title put in unordered access.
+struct Opened(Arc<Mutex<Vec<u64>>>);
+
+impl Resolve for Opened {
+    fn opened_unordered(&self, resource: u64) {
+        self.0.lock().unwrap().push(resource);
+    }
+}
+
+/// What this proves (docs/shader-draw-form.md §12.4, 83): the replayer
+/// tells its resolver of each record into unordered access, though the
+/// barrier is refused.
+#[test]
+fn the_resolver_is_told_of_a_refused_barrier_into_unordered_access() {
+    let (_turn, gpu) = require_gpu!(warp());
+    let opened = Arc::default();
+    let heaps = TitleHeaps::new(gpu.device().clone())
+        .with_draw_replay(gpu.clone(), Box::new(Opened(Arc::clone(&opened))))
+        .unwrap();
+    let executed = heaps.execute(&[&unordered_recording(0)]);
+    assert_eq!(executed.barriers_made, 0, "{executed:?}");
+    assert_eq!(*opened.lock().unwrap(), [TITLE_RESOURCE; 2]);
+    drop(heaps);
+}
+
 /// Sets its flag when dropped: stands in for a released resource's record.
 struct DropFlag(Arc<AtomicBool>);
 
