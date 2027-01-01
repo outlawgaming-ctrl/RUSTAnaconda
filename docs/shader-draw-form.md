@@ -2312,8 +2312,8 @@ compute, and drawn from what the waves exported.
    refused as `Unresolved::MeshDispatch`, and refuses a draw call while a
    mesh pipeline is bound as `Unresolved::MeshPipeline`. The logged forms
    no longer mark their list, so the work after them in the list is made;
-   a count out of range, another slot 61 form, or a call while not
-   recording still marks it. The
+   a count out of range, another slot 61 form (but for one draw, since
+   step 81), or a call while not recording still marks it. The
    `[shader]` line of each primitive shader names, in a run that surveys its
    shaders (step 72), what stops its wave-form lowering. That line names
    only the first stop on each path (the walk ends there) and also names sites that stop only for some
@@ -7831,3 +7831,65 @@ compute, and drawn from what the waves exported.
     it. No test: there is no new logic. Not run in the game. To read from
     the next run: the Rust heap on the memory line of frame 40, 1,120 to
     1,188 MiB in runs 335, 336 and 338, lower by about 115.
+81. Built, the title's indirect draws no longer mark their list. List slot
+    61 (`ExecuteIndirect`) was served for one dispatch or one mesh dispatch
+    only. Run 334 made five command signatures; two of them hold a draw
+    (argument type 0) or an indexed draw (type 1), and a call with either
+    marked its list. At the end of that run slot 61 was the mark of 220,403
+    refused draws, 124,910 direct and 5,796 indirect mesh dispatches among
+    them, and of 8,703 refused dispatches. Those are upper bounds on the
+    work this gives back: a list keeps its first mark only (slots 75, 85, 86
+    and 30 mark too), and the work may be refused for its own reason next.
+    The rule: one command, no count buffer, an argument buffer this module
+    made, and a signature whose only argument is type 0 or 1 is recorded as
+    `Command::DrawIndirect`, with the buffer, the offset and which of the
+    two it is. Replay refuses each one as `Unresolved::DrawIndirect`,
+    whatever is bound; only a mark before it comes first. Its argument is
+    not read, and its pipeline is not asked for, so its entries are not
+    lowered for it (step 75).
+    Why the work after it may go on: a signature of one draw binds nothing,
+    so the state after the call is the state before it, and a refused
+    indirect draw leaves just what a refused direct draw leaves. No target
+    changes its state, no buffer becomes stale, and the draw is counted. The
+    gap both share: replay follows the buffer writes of dispatches only. 482
+    of the 81,506 draw entry lines of run 334 name a store among what stops
+    them (474 a `buffer_store_dword` in the vertex program, 8 an
+    `image_atomic_or` in the pixel one), and there may be more, as a line
+    names only the first stops. If a refused draw was to write an indirect
+    argument that way, the argument is read as if nothing was missing. The
+    mark used to note unknown work over every buffer open for unordered
+    access, which counted such a read as `IndirectSeenPastUnknown` or
+    `IndirectUnseenPastUnknown` (refused only with
+    `ANACONDA_UNKNOWN_STALES_ARGUMENTS` on). Those counts fall for that
+    reason too. Whether any draw of the title writes an argument was not
+    looked into.
+    What still marks the list: more than one command or none, a count
+    buffer, an argument buffer that is not ours, a signature of several
+    arguments or of one that is no draw or dispatch, and a call while not
+    recording.
+    No switch: the old path only refused more. The hatch moves: the call
+    was `GraphicsNotServed`, and is now `DrawDropped`, once, at the execute
+    or at the reset of a list no execute took. Before, no count held these
+    draws as dropped. One whose instance count the GPU leaves at 0 would
+    draw nothing and is counted too, since nobody reads the count. The calls
+    leave the "not served" lines, and the log says `a draw refused:
+    DrawIndirect` once a run.
+    Proof: unit tested headless. The two forms are recorded and mark
+    nothing, and every other form above marks; an indirect draw is refused
+    by its name with nothing bound, with a draw's whole state and under a
+    mesh pipeline, and as `Marked`, by the mark's slot, after a mark; a list
+    with an indirect draw in it leaves the counts, the host's calls, the
+    buffers left stale and the resources out of step that the same list
+    with a refused direct draw leaves, and the draw, clear, dispatch and
+    indirect dispatch after it are made; the execute counts `DrawDropped`
+    and not `GraphicsNotServed`. Each check was removed once and its test
+    seen failing. No code for the graphics card changed. Not run in the
+    game.
+    To read from the next run: `Marked by list slot` without 61 in the
+    draws', mesh dispatches' and dispatches' lines (if 61 stays, the "not
+    served" lines of method 61 show the form); `DrawIndirect` in "draws
+    refused so far", which is how many such draws come before any mark; and
+    the reasons the freed work moves to. In run 334 the four logged calls
+    followed a bind of a pipeline whose pixel entry was not made
+    (`attribute 8 is not linked`), so making these draws needs that solved
+    too, besides reading their 16 or 20 bytes in command order.

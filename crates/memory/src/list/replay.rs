@@ -100,7 +100,9 @@
 //! bound in [`Draw::tables`]. An indexed draw
 //! (slot 13) decodes as a draw does, then needs an index buffer bound
 //! (slot 47, [`Unresolved::IndexBuffer`]) that holds its indices
-//! ([`Unresolved::IndexRange`]).
+//! ([`Unresolved::IndexRange`]). An indirect draw (slot 61) is refused by
+//! name whatever is bound ([`Unresolved::DrawIndirect`]), and leaves the
+//! work after it alone, as any refused draw does.
 //!
 //! A value write (slot 71) is the queue's to make at the execute, not
 //! replay's: replay skips it.
@@ -166,6 +168,11 @@ pub enum Unresolved {
     /// A list call before it was not recorded (the draw dump names its
     /// slot): an unserved slot, or a served slot whose check failed.
     Marked,
+    /// An indirect draw (slot 61 with a draw argument): replay reads no
+    /// draw's numbers from an argument buffer, so it refuses each one
+    /// before it looks at the state bound (docs/shader-draw-form.md §12.4
+    /// step 81).
+    DrawIndirect,
     /// [`draw_refusal`] gave a reason (the draw dump names which).
     State,
     /// No viewports, scissor rectangles or blend factor were set in this
@@ -391,6 +398,7 @@ impl Unresolved {
     /// Every reason, in order.
     pub const ALL: [Unresolved; Unresolved::COUNT] = [
         Unresolved::Marked,
+        Unresolved::DrawIndirect,
         Unresolved::State,
         Unresolved::Unset,
         Unresolved::Payload,
@@ -1905,6 +1913,7 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
             match command {
                 Command::Draw { .. }
                 | Command::DrawIndexed { .. }
+                | Command::DrawIndirect { .. }
                 | Command::DispatchMesh { .. }
                 | Command::DispatchMeshIndirect { .. }
                     if marked =>
@@ -1916,6 +1925,11 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                         count_marked(&MARKED_MESH[usize::from(indirect)], mark.unwrap_or(0));
                         executed.mesh_refused(indirect).add(Unresolved::Marked)
                     }
+                }
+                // It stales nothing, as a refused direct draw does not:
+                // replay follows the buffer writes of dispatches only.
+                Command::DrawIndirect { .. } => {
+                    executed.draws_refused.add(Unresolved::DrawIndirect)
                 }
                 // A mesh dispatch draws: it is counted with the draws.
                 Command::DispatchMesh { x, y, z } => {
@@ -4982,6 +4996,110 @@ mod tests {
         assert_eq!(executed.draws_refused.of(Unresolved::Marked), 1);
         assert_eq!(executed.mesh_direct_refused.of(Unresolved::Marked), 1);
         assert_eq!(executed.mesh_indirect_refused.total(), 0);
+    }
+
+    /// An indirect draw on an argument buffer at offset 0x30.
+    fn draw_indirect(indexed: bool) -> Command {
+        Command::DrawIndirect {
+            arguments: 0x1000,
+            offset: 0x30,
+            indexed,
+        }
+    }
+
+    #[test]
+    fn an_indirect_draw_is_refused_by_name_whatever_is_bound() {
+        let why = Unresolved::DrawIndirect;
+        for command in [false, true].map(draw_indirect) {
+            // Nothing bound, a draw's whole state, a mesh pipeline.
+            for mut r in [Recording::new(), bound(), mesh_bound()] {
+                r.push(command);
+                assert_eq!(refusal(&r), why, "{command:?}");
+                assert_eq!(r.work(), 1, "a reset before an execute drops it");
+                let refused = refuse_all(&[&r]);
+                assert_eq!(refused.draws_refused.of(why), 1);
+                assert_eq!(refused.draws_refused.total(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn an_indirect_draw_after_a_mark_is_counted_by_the_marks_slot() {
+        /// A slot no other test marks at.
+        const SLOT: usize = 202;
+        let mut r = bound();
+        r.mark(SLOT);
+        r.push(draw_indirect(true));
+        let counted = || MARKED_REFUSED[SLOT].load(Ordering::Relaxed);
+        let before = counted();
+        assert_eq!(refusal(&r), Unresolved::Marked);
+        assert_eq!(counted(), before + 1);
+    }
+
+    /// What a replay left: its counts but for the draws' refusals, the
+    /// host's calls, the buffers it was shown left stale and the writers
+    /// shown as staling every open one, and what is out of step or stale.
+    type Left = (
+        Executed,
+        Vec<&'static str>,
+        Vec<(u64, Option<usize>, StaledBy)>,
+        Vec<(Option<usize>, Unresolved)>,
+        Stale,
+    );
+
+    /// The draws' refusals and what was left of a list that puts its depth
+    /// target out of step, opens an argument's buffer, holds what `between`
+    /// pushes, and then draws, clears, dispatches and reads the argument.
+    fn left_after(between: impl FnOnce(&mut Recording)) -> (Tally, Left) {
+        let mut r = bound();
+        let refused = r.copy(&record(DEPTH_RESOURCE, [4, 0x1f])).unwrap();
+        r.push(Command::Barrier(refused));
+        push_buffer_barrier(&mut r, &[access(COMPUTE_BUFFER, 0, 0x10)]);
+        between(&mut r);
+        r.push(DRAW);
+        let whole = clear(&mut r, &[]);
+        r.push(whole);
+        r.push(compute(2));
+        r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+        push_compute_indirect(&mut r, Writer::Barrier);
+        let mut host = making([3, 1, 1]);
+        // The old rule, under which an unknown writer refuses the read.
+        let mut stale = Stale::with_unknown_stales(OLD_RULE);
+        let mut executed = super::replay(&[&r], &mut host, &mut stale);
+        let refused = std::mem::take(&mut executed.draws_refused);
+        let left = (executed, host.calls, host.staled, host.every_open, stale);
+        (refused, left)
+    }
+
+    #[test]
+    fn a_refused_indirect_draw_leaves_what_a_refused_direct_draw_leaves() {
+        // A start instance is refused for its state.
+        let direct = Command::Draw {
+            vertices: 3,
+            instances: 1,
+            start_vertex: 0,
+            start_instance: 1,
+        };
+        let (refused, direct) = left_after(|r| r.push(direct));
+        assert_eq!((refused.total(), refused.of(Unresolved::State)), (1, 1));
+        let executed = &direct.0;
+        assert_eq!((executed.draws_made, executed.clears_made), (1, 1));
+        assert_eq!(executed.dispatches_made, 2, "the count is read fresh");
+        assert!(!direct.4.in_step(), "the depth target, as before the draw");
+        for command in [false, true].map(draw_indirect) {
+            let (refused, indirect) = left_after(|r| r.push(command));
+            let named = refused.of(Unresolved::DrawIndirect);
+            assert_eq!((refused.total(), named), (1, 1), "{command:?}");
+            assert_eq!(indirect, direct, "{command:?}");
+        }
+        // The mark it left before: nothing after it is made, and every
+        // open buffer is stale.
+        let (refused, marked) = left_after(|r| r.mark(UNSERVED));
+        assert_eq!(refused.of(Unresolved::Marked), 1);
+        let executed = &marked.0;
+        assert_eq!((executed.draws_made, executed.clears_made), (0, 0));
+        assert_eq!(executed.dispatches_refused.of(Unresolved::Marked), 2);
+        assert_eq!(marked.3[0], (None, Unresolved::Marked));
     }
 
     #[test]
