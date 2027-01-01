@@ -965,6 +965,8 @@ pub struct ComputeProgram {
     /// its first dispatch the host takes logs what its tables want
     /// (docs/shader-draw-form.md §12.4 step 41).
     pub dumped: bool,
+    /// What the entry assumes, counted for each made dispatch.
+    pub assumes: list::replay::MadeDispatch,
 }
 
 /// The title's graphics pipeline descriptions by number

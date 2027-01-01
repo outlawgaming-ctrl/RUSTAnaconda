@@ -1935,9 +1935,6 @@ mod tests {
             form: anaconda_memory::list::ComputeForm::GroupShared,
             writes: anaconda_memory::list::ProgramWrites::Unknown,
             view_heap: false,
-            depth_assumed: false,
-            past_bound_zero: false,
-            lds_assumed: false,
         };
         let mut write_slots = anaconda_pipeline::launch::WriteSlots::default();
         write_slots[0] = anaconda_pipeline::launch::SlotMask(0x10);

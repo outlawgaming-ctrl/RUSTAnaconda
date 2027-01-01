@@ -17,7 +17,7 @@ use crate::host_heap::{
     COMPILE_TEXT_MIB_DEFAULT, COMPILE_TEXT_SWITCH, PIPELINES_KEPT_DEFAULT, PIPELINES_KEPT_SWITCH,
 };
 use crate::shader_compiler::{dxc_profile, uses_dxc};
-use anaconda_memory::list::replay::Unresolved;
+use anaconda_memory::list::replay::{MadeDispatch, Unresolved};
 use anaconda_memory::list::resolve::DrawFacts;
 use anaconda_memory::{
     CallingCreates, CompileCounts, ComputeProgram, Descriptions, DrawPipeline, HostCaches,
@@ -1058,6 +1058,9 @@ pub struct ComputeFacts {
     /// Whether the owner named it for evidence
     /// (`anaconda_memory::ComputeProgram::dumped`, §12.4 step 41).
     pub dumped: bool,
+    /// What its entry assumes (`anaconda_memory::ComputeProgram::assumes`),
+    /// the same in its wide entry.
+    pub assumes: MadeDispatch,
     /// The threads of a group its entry was made for
     /// (`anaconda_memory::ComputeProgram::threads`): its wide entry is made
     /// for as many (§12.4 step 46).
@@ -1671,6 +1674,7 @@ impl DrawPipelines {
                             not_given_stops: entry.not_given_stops.into(),
                             tables,
                             dumped: entry.dumped,
+                            assumes: entry.assumes,
                             threads: entry.threads,
                             step_limit: entry.step_limit,
                             rank: (entry.hlsl.len(), goes_to_dxc(&entry.hlsl, PROFILE)),

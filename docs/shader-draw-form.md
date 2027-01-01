@@ -3281,7 +3281,7 @@ compute, and drawn from what the waves exported.
    is now lowered where it was not. Each made dispatch of a program that
    holds such a gather counts `Hatch::DepthPyramidAssumed`
    (`Executed::dispatches_depth_assumed`, from
-   `ComputeEntry::depth_assumed` through `ComputePipeline::depth_assumed`),
+   `ComputeEntry::depth_assumed` through `MadeDispatch::depth_assumed`),
    whether or not a lane reached one, and the program's made line says
    "gathers assumed far depth". No switch. Effect: more is drawn than on
    the console, never less, except what the program culls by its own

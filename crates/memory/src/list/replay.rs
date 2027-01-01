@@ -699,18 +699,18 @@ pub struct Executed {
     /// replay plan C7).
     pub dispatches_indirect_assumed: u64,
     /// Made dispatches of a program whose entry gathers from an assumed
-    /// depth pyramid (`ComputePipeline::depth_assumed`,
+    /// depth pyramid (`MadeDispatch::depth_assumed`,
     /// `Hatch::DepthPyramidAssumed`, docs/shader-draw-form.md §12.4 step
     /// 24).
     pub dispatches_depth_assumed: u64,
     /// Made dispatches of a program whose entry reads 0 for a scalar
     /// dword wholly past its descriptor's bound
-    /// (`ComputePipeline::past_bound_zero`,
+    /// (`MadeDispatch::past_bound_zero`,
     /// `Hatch::ScalarLoadPastBoundZero`, docs/shader-draw-form.md §12.4
     /// step 32).
     pub dispatches_past_bound_zero: u64,
     /// Made dispatches of a program whose entry runs LDS instructions on
-    /// an LDS of the assumed size (`ComputePipeline::lds_assumed`,
+    /// an LDS of the assumed size (`MadeDispatch::lds_assumed`,
     /// `Hatch::LdsSizeAssumed`, docs/shader-draw-form.md §12.4 step 35).
     pub dispatches_lds_assumed: u64,
     /// Indirect draws and dispatches whose count read 0 in x, y or z, from
@@ -1269,6 +1269,22 @@ pub struct Made {
     pub mesh_indirect_assumed: bool,
 }
 
+/// A dispatch the host made, by what its program's entry assumes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MadeDispatch {
+    /// Whether the entry gathers from an assumed image, the depth pyramid
+    /// (`Hatch::DepthPyramidAssumed`, docs/shader-draw-form.md §12.4 step
+    /// 24).
+    pub depth_assumed: bool,
+    /// Whether it loads scalars through a descriptor, reading 0 for a
+    /// dword wholly past the bound (`Hatch::ScalarLoadPastBoundZero`, step
+    /// 32).
+    pub past_bound_zero: bool,
+    /// Whether it runs LDS instructions on an LDS of the assumed size
+    /// (`Hatch::LdsSizeAssumed`, step 35).
+    pub lds_assumed: bool,
+}
+
 /// Where a dispatch's group counts come from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Groups {
@@ -1675,7 +1691,7 @@ pub trait Host {
     fn clear_depth_stencil(&mut self, clear: &DepthStencilClear) -> Result<(), Unresolved>;
     /// Makes `dispatch`. No host makes one yet (compute replay plan C4):
     /// by default it is refused as [`Unresolved::Compute`].
-    fn dispatch(&mut self, _dispatch: &ComputeDispatch<'_>) -> Result<(), Unresolved> {
+    fn dispatch(&mut self, _dispatch: &ComputeDispatch<'_>) -> Result<MadeDispatch, Unresolved> {
         Err(Unresolved::Compute)
     }
     /// Sees `dispatch`, which replay or the host refused: a host may log
@@ -2160,16 +2176,13 @@ fn dispatch(
     });
     match made {
         Ok(None) => {}
-        Ok(Some(())) => {
+        Ok(Some(made)) => {
             executed.dispatches_made += 1;
             let indirect = matches!(groups, Groups::Indirect { .. });
             executed.dispatches_indirect_assumed += u64::from(indirect);
-            let depth_assumed = bound.compute.is_some_and(|c| c.depth_assumed);
-            executed.dispatches_depth_assumed += u64::from(depth_assumed);
-            let past_bound_zero = bound.compute.is_some_and(|c| c.past_bound_zero);
-            executed.dispatches_past_bound_zero += u64::from(past_bound_zero);
-            let lds_assumed = bound.compute.is_some_and(|c| c.lds_assumed);
-            executed.dispatches_lds_assumed += u64::from(lds_assumed);
+            executed.dispatches_depth_assumed += u64::from(made.depth_assumed);
+            executed.dispatches_past_bound_zero += u64::from(made.past_bound_zero);
+            executed.dispatches_lds_assumed += u64::from(made.lds_assumed);
             // A stopped wave writes part of what its program may: the
             // refused dispatch's rule (§12.4 step 29).
             let writes = writes_named((recording, index), bound, false);
@@ -3170,6 +3183,8 @@ mod tests {
         /// The launch map it fills a dispatch's SGPRs by, making it when
         /// they fill; with none it makes no dispatch, as no host yet does.
         dispatch_map: Option<StageMap>,
+        /// What the entry of each dispatch it makes assumes.
+        made_dispatch: MadeDispatch,
         /// The counts its title memory holds, by address.
         held: BTreeMap<u64, [u32; 3]>,
         /// Each argument read: its address, and whether after the work.
@@ -3238,7 +3253,7 @@ mod tests {
             self.clear_answers.get(next).copied().unwrap_or(Ok(()))
         }
 
-        fn dispatch(&mut self, dispatch: &ComputeDispatch<'_>) -> Result<(), Unresolved> {
+        fn dispatch(&mut self, dispatch: &ComputeDispatch<'_>) -> Result<MadeDispatch, Unresolved> {
             // Kept past the recording it borrows from: test memory only.
             let tables_read = Box::leak(dispatch.tables_read.to_vec().into_boxed_slice());
             self.computes.push(ComputeDispatch {
@@ -3246,7 +3261,7 @@ mod tests {
                 ..dispatch.clone()
             });
             let made = match &self.dispatch_map {
-                Some(map) => dispatch_sgprs(map, dispatch).map(drop),
+                Some(map) => dispatch_sgprs(map, dispatch).map(|_| self.made_dispatch),
                 None => Err(self.dispatch_refused.unwrap_or(Unresolved::Compute)),
             };
             if made.is_ok() {
@@ -4603,9 +4618,6 @@ mod tests {
             form,
             writes: ProgramWrites::Unknown,
             view_heap: false,
-            depth_assumed: false,
-            past_bound_zero: false,
-            lds_assumed: false,
         })
     }
 
@@ -6240,82 +6252,42 @@ mod tests {
     }
 
     #[test]
-    fn a_made_dispatch_of_a_depth_assumed_program_counts_the_assumption() {
-        let dispatched = |depth_assumed| {
-            let mut r = Recording::new();
-            r.push(Command::ComputePipeline(super::super::ComputePipeline {
-                depth_assumed,
-                ..match compute(2) {
-                    Command::ComputePipeline(pipeline) => pipeline,
-                    _ => unreachable!("a compute pipeline"),
-                }
-            }));
-            r.push(Command::Dispatch { x: 5, y: 1, z: 1 });
-            r
+    fn a_made_dispatch_counts_what_its_entry_assumes() {
+        let mut r = Recording::new();
+        r.push(compute(2));
+        r.push(Command::Dispatch { x: 5, y: 1, z: 1 });
+        let counted = |executed: Executed| {
+            [
+                executed.dispatches_depth_assumed,
+                executed.dispatches_past_bound_zero,
+                executed.dispatches_lds_assumed,
+            ]
         };
-        let assumed = replay(&[&dispatched(true)], &mut making([5, 1, 1]));
-        assert_eq!(assumed.dispatches_made, 1);
-        assert_eq!(assumed.dispatches_depth_assumed, 1);
-        assert_eq!(assumed.host_failed().dispatches_depth_assumed, 0);
-        let plain = replay(&[&dispatched(false)], &mut making([5, 1, 1]));
-        assert_eq!(plain.dispatches_made, 1);
-        assert_eq!(plain.dispatches_depth_assumed, 0);
-        // A host that makes none refuses it: nothing ran, nothing assumed.
-        let refused = replay(&[&dispatched(true)], &mut Fake::default());
-        assert_eq!(refused.dispatches_refused.of(Unresolved::Compute), 1);
-        assert_eq!(refused.dispatches_depth_assumed, 0);
-    }
-
-    #[test]
-    fn a_made_dispatch_of_a_program_that_zero_fills_past_a_bound_counts_it() {
-        let dispatched = |past_bound_zero| {
-            let mut r = Recording::new();
-            r.push(Command::ComputePipeline(super::super::ComputePipeline {
-                past_bound_zero,
-                ..match compute(2) {
-                    Command::ComputePipeline(pipeline) => pipeline,
-                    _ => unreachable!("a compute pipeline"),
-                }
-            }));
-            r.push(Command::Dispatch { x: 5, y: 1, z: 1 });
-            r
-        };
-        let zeroed = replay(&[&dispatched(true)], &mut making([5, 1, 1]));
-        assert_eq!(zeroed.dispatches_made, 1);
-        assert_eq!(zeroed.dispatches_past_bound_zero, 1);
-        assert_eq!(zeroed.host_failed().dispatches_past_bound_zero, 0);
-        let plain = replay(&[&dispatched(false)], &mut making([5, 1, 1]));
-        assert_eq!(plain.dispatches_past_bound_zero, 0);
-        // A host that makes none refuses it: nothing ran, nothing read.
-        let refused = replay(&[&dispatched(true)], &mut Fake::default());
-        assert_eq!(refused.dispatches_refused.of(Unresolved::Compute), 1);
-        assert_eq!(refused.dispatches_past_bound_zero, 0);
-    }
-
-    #[test]
-    fn a_made_dispatch_of_a_program_on_an_assumed_lds_counts_it() {
-        let dispatched = |lds_assumed| {
-            let mut r = Recording::new();
-            r.push(Command::ComputePipeline(super::super::ComputePipeline {
-                lds_assumed,
-                ..match compute(2) {
-                    Command::ComputePipeline(pipeline) => pipeline,
-                    _ => unreachable!("a compute pipeline"),
-                }
-            }));
-            r.push(Command::Dispatch { x: 5, y: 1, z: 1 });
-            r
-        };
-        let assumed = replay(&[&dispatched(true)], &mut making([5, 1, 1]));
-        assert_eq!(assumed.dispatches_made, 1);
-        assert_eq!(assumed.dispatches_lds_assumed, 1);
-        assert_eq!(assumed.host_failed().dispatches_lds_assumed, 0);
-        let plain = replay(&[&dispatched(false)], &mut making([5, 1, 1]));
-        assert_eq!(plain.dispatches_lds_assumed, 0);
-        // A host that makes none refuses it: nothing ran, nothing assumed.
-        let refused = replay(&[&dispatched(true)], &mut Fake::default());
-        assert_eq!(refused.dispatches_refused.of(Unresolved::Compute), 1);
-        assert_eq!(refused.dispatches_lds_assumed, 0);
+        for n in 0..3 {
+            let made_dispatch = MadeDispatch {
+                depth_assumed: n == 0,
+                past_bound_zero: n == 1,
+                lds_assumed: n == 2,
+            };
+            let mut host = Fake {
+                made_dispatch,
+                ..making([5, 1, 1])
+            };
+            let executed = replay(&[&r, &r], &mut host);
+            assert_eq!(executed.dispatches_made, 2);
+            let mut once_each = [0; 3];
+            once_each[n] = 2;
+            assert_eq!(counted(executed), once_each, "{made_dispatch:?}");
+            assert_eq!(counted(executed.host_failed()), [0; 3]);
+            // A host that makes none refuses it: nothing ran.
+            let mut host = Fake {
+                made_dispatch,
+                ..Fake::default()
+            };
+            let refused = replay(&[&r], &mut host);
+            assert_eq!(refused.dispatches_refused.of(Unresolved::Compute), 1);
+            assert_eq!(counted(refused), [0; 3]);
+        }
     }
 
     #[test]
@@ -6552,9 +6524,6 @@ mod tests {
             form,
             writes,
             view_heap: false,
-            depth_assumed: false,
-            past_bound_zero: false,
-            lds_assumed: false,
         })
     }
 
@@ -6896,9 +6865,6 @@ mod tests {
             form: ComputeForm::Waves,
             writes: ProgramWrites::Named,
             view_heap: true,
-            depth_assumed: false,
-            past_bound_zero: false,
-            lds_assumed: false,
         }));
         let mut write_slots = WriteSlots::default();
         write_slots[WRITE_SLOTS_HEAP] = SlotMask(heap_slots);
@@ -6965,9 +6931,6 @@ mod tests {
             form: ComputeForm::Undescribed,
             writes: ProgramWrites::Named,
             view_heap: true,
-            depth_assumed: false,
-            past_bound_zero: false,
-            lds_assumed: false,
         }));
         r.set_program_slots(1, crate::list::ALL_PROGRAM_SLOTS);
         r.push(Command::ComputeRootTable {
@@ -7089,9 +7052,6 @@ mod tests {
             form: ComputeForm::GroupShared,
             writes: ProgramWrites::PartlyUnknown,
             view_heap: true,
-            depth_assumed: false,
-            past_bound_zero: false,
-            lds_assumed: false,
         });
         let r = written_through_tables(heap, None);
         let mut host = making([3, 1, 1]);

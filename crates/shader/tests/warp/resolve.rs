@@ -1071,6 +1071,7 @@ fn counts_of(program: &[u32], lowered: &Lowered, threads: usize) -> Counts {
         threads,
         step_limit: STEP_LIMIT,
         dumped: false,
+        assumes: Default::default(),
     })
 }
 
@@ -1324,9 +1325,6 @@ fn count_list(table: Option<u64>, groups: [u32; 3]) -> Recording {
         form: recorded::ComputeForm::Waves,
         writes: anaconda_memory::list::ProgramWrites::Unknown,
         view_heap: false,
-        depth_assumed: false,
-        past_bound_zero: false,
-        lds_assumed: false,
     }));
     r.push(Command::ComputeRootSignature(1));
     if let Some(handle) = table {
@@ -1501,9 +1499,6 @@ fn heap_count_list(table: u64, view_heap: Option<ViewHeap>) -> Recording {
         form: recorded::ComputeForm::Waves,
         writes: anaconda_memory::list::ProgramWrites::Unknown,
         view_heap: true,
-        depth_assumed: false,
-        past_bound_zero: false,
-        lds_assumed: false,
     }));
     r.push(Command::ComputeRootSignature(1));
     r.push(Command::ComputeRootTable {
@@ -1981,6 +1976,7 @@ fn lowered_program(program: &[u32], launch: StageMap, slots: Vec<(u8, u16)>) -> 
         threads: GROUP_THREADS,
         step_limit: STEP_LIMIT,
         dumped: false,
+        assumes: Default::default(),
     })
 }
 
@@ -2013,9 +2009,6 @@ fn store_list(table: u64) -> Recording {
         form: recorded::ComputeForm::Waves,
         writes: anaconda_memory::list::ProgramWrites::Unknown,
         view_heap: false,
-        depth_assumed: false,
-        past_bound_zero: false,
-        lds_assumed: false,
     }));
     r.push(Command::ComputeRootSignature(1));
     r.push(Command::ComputeRootTable {
@@ -2163,9 +2156,6 @@ fn heap_load_list_at(table: u64, heap: ViewHeap, index: u32) -> Recording {
         form: recorded::ComputeForm::Waves,
         writes: anaconda_memory::list::ProgramWrites::Unknown,
         view_heap: true,
-        depth_assumed: false,
-        past_bound_zero: false,
-        lds_assumed: false,
     }));
     r.push(Command::ComputeRootSignature(1));
     r.push(Command::ComputeRootTable {

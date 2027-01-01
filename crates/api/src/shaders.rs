@@ -35,6 +35,7 @@
 use crate::title_time::{timed, Work};
 use anaconda_measure::Hatch;
 use anaconda_memory::list as recorded;
+use anaconda_memory::list::replay::MadeDispatch;
 use anaconda_memory::list::resolve::{FetchFacts, FetchInput};
 use anaconda_memory::list::table::SLOTS_READ_MOST;
 use anaconda_memory::list::{MeshGap, PlanChanged};
@@ -1423,6 +1424,11 @@ fn taken_program(program: usize, taken: Taken) -> Result<ComputeProgram, String>
         threads: entry.threads,
         step_limit: entry.step_limit,
         dumped: dumped_programs().0.contains(&program),
+        assumes: MadeDispatch {
+            depth_assumed: entry.depth_assumed,
+            past_bound_zero: entry.past_bound_zero,
+            lds_assumed: entry.lds_assumed,
+        },
     })
 }
 
@@ -2064,18 +2070,11 @@ static COMPUTE_TALLY: Mutex<ComputeTally> = Mutex::new(ComputeTally::new());
 /// a tally is logged instead ([`ComputeTally`]); a dumped program's raw
 /// rows are logged too (plan D). The pipeline returned says too what a
 /// refused dispatch of it may write ([`program_writes`],
-/// docs/shader-draw-form.md §12.4 step 18), and whether its entry
-/// gathers from an assumed depth pyramid (§12.4 step 24), reads 0 for a
-/// scalar dword past its bound (§12.4 step 32) or runs on an LDS of the
-/// assumed size (§12.4 step 35).
+/// docs/shader-draw-form.md §12.4 step 18).
 fn compute_form(program: usize, code: &[u8]) -> (ComputeForm, Vec<String>) {
     first_seen_unlocked(&COMPUTE_FORMS, program, |&program| {
         let entry = timed(Work::ComputeEntry, || compute_entry(code, step_limits()));
         let line = format!("compute program {program}: {}", compute_line(&entry));
-        // Read before the entry moves into the host's keeping.
-        let depth_assumed = entry.as_ref().is_ok_and(|entry| entry.depth_assumed);
-        let past_bound_zero = entry.as_ref().is_ok_and(|entry| entry.past_bound_zero);
-        let lds_assumed = entry.as_ref().is_ok_and(|entry| entry.lds_assumed);
         let form = match entry {
             Ok(mut entry) => {
                 // Lowered into twice its length: kept for long, so only
@@ -2125,9 +2124,6 @@ fn compute_form(program: usize, code: &[u8]) -> (ComputeForm, Vec<String>) {
             form,
             writes,
             view_heap: code_writes.view_heap,
-            depth_assumed,
-            past_bound_zero,
-            lds_assumed,
         };
         let slots = recorded::ProgramSlots {
             write_slots,
@@ -3496,7 +3492,7 @@ pub(crate) mod tests {
             wave_dwords: 9,
             waves_a_group: 1,
             depth_assumed: false,
-            past_bound_zero: false,
+            past_bound_zero: true,
             lds_assumed: false,
             shape_image: vec![3, 0, 0, 0, 7],
             shape_rows: 2,
@@ -3520,6 +3516,10 @@ pub(crate) mod tests {
             threads: 64,
             step_limit: 7,
             dumped: false,
+            assumes: MadeDispatch {
+                past_bound_zero: true,
+                ..MadeDispatch::default()
+            },
         };
         assert_eq!(Described.compute(PROGRAM), Ok(program));
         assert!(Described.compute(PROGRAM).is_err(), "taken");
