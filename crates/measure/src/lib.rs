@@ -501,7 +501,8 @@ pub enum Hatch {
     /// go stale. Counted once per such slot of a made dispatch. Also
     /// counted for a made mesh draw (step 86), and for a made draw with a
     /// stage that names the table of a root parameter other than 0 (step
-    /// 93): once per slot that its mesh stage or such a stage names, when
+    /// 93) or the view heap (step 104): once per slot that its mesh stage
+    /// or such a stage names, when
     /// the draw is not given the slot's buffer to its end. Such a buffer is
     /// in no held commit from its base or from a later byte, in a commit not
     /// opened, or past the most regions, and a read there stops the wave.

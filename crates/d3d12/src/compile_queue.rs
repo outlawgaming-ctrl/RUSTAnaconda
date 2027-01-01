@@ -2,21 +2,24 @@
 //! [`Tier`] first, held in each job's [`Urgent`] mark: the wide entries
 //! of compute programs a made dispatch ran short of regions on (§12.4
 //! step 56), then the entries of a pipeline a plain draw is refused for
-//! while they compile (step 70), then those of a
+//! while they compile (step 70) and the graphics state of any pipeline
+//! whose entries are compiled (step 105), then the entries of a
 //! mesh pipeline a dispatch is refused for while they compile, then the
 //! programs that write a refused mesh dispatch's arguments, then the rest
 //! of what a mesh draw waits on, then all others
 //! (docs/shader-draw-form.md §12.4 steps 39 and 51). Within a tier compute
-//! entries go first ([`Class`]), then the shortest, by its text, or by its
-//! program's code when a worker makes the text (step 76), so a small entry
-//! is not left behind many large ones for the whole run, and entries of
-//! the same class and length in the order they were queued. Among entries
-//! in no tier the order is the same every run; when an entry rises
-//! depends on the frame that refused its program, so the place of a
-//! raised one may differ between runs.
+//! entries go first ([`Class`]), then the shortest, by its text, by its
+//! program's code when a worker makes the text (step 76), or by its
+//! entries' compiled code for a graphics state, so a small entry is not
+//! left behind many large ones for the whole run, and entries of the same
+//! class and length in the order they were queued. Among entries in no
+//! tier the order is the same every run; when an entry rises depends on
+//! the frame that refused its program, so the place of a raised one may
+//! differ between runs.
 //!
 //! And how a job's answer comes back ([`Reply`]), with whether the job is
-//! over ([`JobOver`]). The queue also says how deep it is, split by class
+//! over ([`JobOver`]); and which graphics states need no job
+//! ([`state_at_once`]). The queue also says how deep it is, split by class
 //! and compiler, and the longest a job has waited in it, for the run's
 //! measure line; the workers' time by stage ([`WorkerTimes`]); and one
 //! answer a text for every job that asks for it ([`OncePerText`]). Pure logic,
@@ -29,7 +32,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use anaconda_memory::{StageTime, TextId};
+use anaconda_memory::{CallingCreates, StageTime, TextId};
 
 use crate::shader_compiler::queue_length;
 
@@ -46,7 +49,8 @@ use crate::shader_compiler::queue_length;
 pub enum Class {
     /// A compute program's entry.
     Compute,
-    /// A draw pipeline's entry, a mesh pipeline's waves entry included.
+    /// A draw pipeline's entry, a mesh pipeline's waves entry included, or
+    /// its graphics state.
     Draw,
 }
 
@@ -71,14 +75,15 @@ pub struct CompileQueue<J> {
 struct Queued<J> {
     /// What the job is for: compute jobs go first.
     class: Class,
-    /// The length it is ranked by, in bytes: its text's, or its program's
-    /// code's when its text is not made yet (§12.4 step 76).
+    /// The length it is ranked by, in bytes: its text's, its program's
+    /// code's when its text is not made yet (§12.4 step 76), or that of its
+    /// entries' compiled code for a graphics state (step 105).
     length: usize,
     /// The bytes of text it holds while queued: its length, or 0 for a job
-    /// that makes or reads its text when taken.
+    /// that makes or reads its text when taken, or has none.
     held: usize,
-    /// Whether DXC compiles it: it then ranks as the shortest
-    /// ([`queue_length`]).
+    /// Whether DXC compiles it, or compiled an entry of its graphics
+    /// state: it then ranks as the shortest ([`queue_length`]).
     dxc: bool,
     /// Its tier, read when a job is taken.
     urgent: Urgent,
@@ -115,7 +120,10 @@ pub enum Tier {
     /// An entry of a pipeline a plain draw was refused for while it
     /// compiles (docs/shader-draw-form.md §12.4 step 70): a short compile
     /// next to most compute entries, and the draw is asked for again each
-    /// frame.
+    /// frame. Or the graphics state of any pipeline, mesh ones too, whose
+    /// entries are compiled (step 105): the draws that asked are refused
+    /// for it alone, and the compile is paid for. Not before `Wide`: a draw
+    /// refused costs that draw, a dispatch also what it would write.
     DrawRefused,
     /// An entry of a mesh pipeline a dispatch was refused for while it
     /// compiles: the dispatch would draw now.
@@ -210,8 +218,9 @@ impl<J> CompileQueue<J> {
     }
 
     /// As [`push`](Self::push), for a job that holds no text while queued
-    /// (it makes or reads its text when taken): ranked by `length`, not
-    /// counted in [`text_bytes`](Self::text_bytes) (step 67.13).
+    /// (it makes or reads its text when taken, or has none): ranked by
+    /// `length`, not counted in [`text_bytes`](Self::text_bytes) (step
+    /// 67.13).
     pub fn push_unheld(
         &mut self,
         class: Class,
@@ -372,7 +381,7 @@ pub enum Stage {
     Fxc,
     /// Compiling an entry with DXC.
     Dxc,
-    /// Making a compute pipeline state in the driver.
+    /// Making a pipeline state in the driver, a compute or a graphics one.
     Driver,
     /// Waiting for a job, or between a job's stages.
     Idle,
@@ -497,6 +506,26 @@ pub fn next_ready(
     None
 }
 
+/// The most compiled code, in bytes, of a graphics state made on the
+/// calling thread: a third more than the largest made so far (196,648 in run
+/// 334), as entries have grown since. At the 17 ms a KiB the driver took at
+/// the most over compute states of 300 to 450 KiB, it bounds the one slow
+/// create that thread waits for at about 4.5 s.
+pub const STATE_AT_ONCE_BYTES: usize = 256 * 1024;
+
+/// Whether a graphics state is made on the calling thread, by the draw that
+/// finds its entries compiled, and not by a worker's job its draws are
+/// refused for (docs/shader-draw-form.md §12.4 step 105). Not one with a
+/// pixel entry given the list of eight regions (`wide_pixel`): the scene
+/// has hundreds, each of which may take under a second and all of them
+/// minutes. Not one of more code than [`STATE_AT_ONCE_BYTES`], which would
+/// take many seconds alone. And none once a create on that thread was slow
+/// (`creates`): the driver's cache is then cold, and the next ones fall in
+/// the same few frames.
+pub fn state_at_once(wide_pixel: bool, code_bytes: usize, creates: &CallingCreates) -> bool {
+    !wide_pixel && code_bytes <= STATE_AT_ONCE_BYTES && creates.slow == 0
+}
+
 /// Where a worker answers one job: its answer goes on the channel, and the
 /// job's [`JobOver`] is set once the answer is sent or, unanswered, when
 /// this is dropped.
@@ -616,6 +645,20 @@ mod tests {
             next_ready(&mut VecDeque::new(), 2, |_| true, |_| true),
             None
         );
+    }
+
+    #[test]
+    fn a_small_state_of_two_regions_is_made_at_once_until_a_create_was_slow() {
+        let limit = anaconda_memory::SLOW_CALLING_CREATE;
+        let mut creates = CallingCreates::default();
+        creates.add(limit);
+        let most = STATE_AT_ONCE_BYTES;
+        assert!(state_at_once(false, 196_648, &creates), "the largest made");
+        assert!(state_at_once(false, most, &creates), "at the bound");
+        assert!(!state_at_once(false, most + 1, &creates), "over it");
+        assert!(!state_at_once(true, 1024, &creates), "a wide pixel");
+        creates.add(limit + Duration::from_micros(1));
+        assert!(!state_at_once(false, 1024, &creates), "after a slow one");
     }
 
     /// Every job `queue` holds, in the order the workers take them.

@@ -1675,12 +1675,14 @@ fn record_with_rows(
     )
 }
 
-/// What this proves (§12.4 step 93): a vertex or pixel entry is given every
-/// region, and the slots its rows name, when they name the table of a root
-/// parameter other than 0, that one alone too; with rows of table 0 only
+/// What this proves (§12.4 steps 93 and 104): a vertex or pixel entry is
+/// given every region, and the slots its rows name, when they name the table
+/// of a root parameter other than 0, that one alone too, or the view heap;
+/// with rows of table 0 only, a row of kind 6 beside them too,
 /// its text is the one of no row. A slot no region can be given for refuses
 /// the launch of a stage that would be wide, and changes nothing of one
-/// that is not. So too for a pixel run as its whole quad (step 91), one too
+/// that is not; rows that name the heap and no slot refuse it too. So too
+/// for a pixel run as its whole quad (step 91), one too
 /// large for that, and one of waves of 32 lanes (step 88): each keeps its
 /// form either way.
 #[test]
@@ -1690,6 +1692,7 @@ fn a_draw_entry_is_wide_when_its_rows_name_a_later_table() {
     let in_quad = [&moves[..], &crate::tests::RIGHT_OF_ROW].concat();
     let large = [&moves[..], &large_in_quad(20)].concat();
     let row = |parameter: u32, slot: u32, sgpr: u32| [3, slot * 8, 1, 0, parameter << 8 | sgpr];
+    const HEAP: [u32; TABLE_ROW_DWORDS] = [5, 0, 1, 0, 9];
     for (stage, program, mark, lanes, held) in [
         (VERTEX_SLOT, &moves[..], 0, 64, 1),
         (PIXEL_STAGE, &moves, 0, 64, 1),
@@ -1729,9 +1732,12 @@ fn a_draw_entry_is_wide_when_its_rows_name_a_later_table() {
             .is_ok_and(|map| map.sources.len() == 1));
         assert!(first.hlsl == narrow.hlsl, "rows of table 0 change the text");
         assert_eq!(first.table_slots, []);
+        let sampler_heap = made(&[row(0, 0, 8), [6, 0, 1, 0, 9]]);
+        assert!(sampler_heap.hlsl == narrow.hlsl, "a row of kind 6");
         for (rows, slots) in [
             (&[row(0, 0, 8), row(1, 2, 9)][..], &[(0, 0), (1, 2)][..]),
             (&[row(1, 2, 9)], &[(1, 2)]),
+            (&[row(0, 0, 8), HEAP], &[(0, 0)]),
         ] {
             let wide = made(rows);
             assert!(wide.user_sgprs.is_ok(), "{:?}", wide.user_sgprs);
@@ -1748,6 +1754,10 @@ fn a_draw_entry_is_wide_when_its_rows_name_a_later_table() {
         assert_eq!(past.table_slots, []);
         assert!(past.hlsl == narrow.hlsl, "a refused stage's text");
         assert_eq!(made(&[row(0, PAST, 8)]), made(&[row(0, 0, 8)]));
+        let heap_alone = made(&[HEAP]);
+        let refused = Err(LaunchRefusal::HeapWithoutTable);
+        assert_eq!(heap_alone.user_sgprs, refused);
+        assert!(heap_alone.hlsl == narrow.hlsl, "a refused stage's text");
     }
 }
 

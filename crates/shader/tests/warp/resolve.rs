@@ -19,8 +19,8 @@
 //! region.
 
 use super::draw::{
-    layers, pixel, placed, triangle_drawn, triangles_drawn, vertex, Listed, Readback, CHANNELS,
-    CLEAR, DEPTH, HOST_BYTES, MEMORY_BASE, TRIANGLE,
+    described_when_done, layers, pixel, placed, triangle_drawn, triangles_drawn, vertex, Listed,
+    Readback, CHANNELS, CLEAR, DEPTH, HOST_BYTES, MEMORY_BASE, TRIANGLE,
 };
 use super::mesh::{meshlets, triangles};
 use super::{turn, uploaded};
@@ -88,7 +88,7 @@ use anaconda_wave::export::ColourFormat;
 use anaconda_wave::fetch::{Fetch, Format, Input, FLOAT_BYTES};
 use anaconda_wave::memory::{Memory, RAW_BOUNDED};
 use std::collections::{BTreeSet, HashSet};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12Resource, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -514,6 +514,15 @@ fn list_into(
     r
 }
 
+/// Writes the fetched triangle's vertices at [`FETCHED_AT`] of a title's
+/// `dwords`.
+fn write_fetched(dwords: &mut [u32]) {
+    let fetched = (0..TRIANGLE.len()).flat_map(|n| fetched_vertex(n).1[..3].to_vec());
+    for (dword, value) in dwords[FETCHED_AT / 4..].iter_mut().zip(fetched) {
+        *dword = value;
+    }
+}
+
 /// A host allocation holding the scene at [`SCENE_AT`], opened as title
 /// memory under heaps replaying through the resolver, and the root view
 /// address of the scene. The allocation is freed by [`Title::drop`],
@@ -536,10 +545,7 @@ impl Title {
         ];
         Title::of(gpu, described(), listed.into(), |dwords| {
             dwords[SCENE_AT / 4..].copy_from_slice(&scene().dwords);
-            let fetched = (0..TRIANGLE.len()).flat_map(|n| fetched_vertex(n).1[..3].to_vec());
-            for (dword, value) in dwords[FETCHED_AT / 4..].iter_mut().zip(fetched) {
-                *dword = value;
-            }
+            write_fetched(dwords);
         })
     }
 
@@ -1023,8 +1029,16 @@ fn a_mesh_dispatch_through_the_resolver_draws_its_groups_triangles() {
 /// The target of `title` after a draw of the mesh scene, checked to hold
 /// the triangles of its groups over [`CLEAR`] and nothing else.
 fn assert_scene_drawn(gpu: &GpuContext, title: &Title) -> Vec<[u32; CHANNELS]> {
-    let target = title.heaps().host_target(RESOURCE).expect("a host target");
-    let pixels = Readback::of(gpu, &target);
+    assert_scene_drawn_in(gpu, title, None)
+}
+
+/// As [`assert_scene_drawn`], every triangle in `colour` when given.
+fn assert_scene_drawn_in(
+    gpu: &GpuContext,
+    title: &Title,
+    colour: Option<[u32; CHANNELS]>,
+) -> Vec<[u32; CHANNELS]> {
+    let pixels = target_pixels(gpu, title);
     let scene = mesh::memory(None);
     let expected: Vec<_> = meshlets(&scene)
         .iter()
@@ -1033,7 +1047,7 @@ fn assert_scene_drawn(gpu: &GpuContext, title: &Title) -> Vec<[u32; CHANNELS]> {
     assert_eq!(expected.len(), GROUPS as usize, "a triangle a group");
     let list: Vec<_> = expected
         .iter()
-        .map(|(c, colour)| (&c[..], *colour))
+        .map(|(c, own)| (&c[..], colour.unwrap_or(*own)))
         .collect();
     let clear = [CLEAR.to_bits(); CHANNELS];
     let inside = triangles_drawn(&pixels, SIDE, &list, clear);
@@ -1305,15 +1319,7 @@ fn a_mesh_pipeline_raised_while_it_compiles_is_counted_wanted_until_made() {
         draws.urgent_described(MESH, Tier::MeshRefused, &described);
         draws.urgent_described(MESH, Tier::MeshRefused, &described);
         assert_eq!(wanted(&draws), (1, 0, 1), "wanted once, waiting");
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        let made = loop {
-            match draws.described(MESH, &described) {
-                Err(Unresolved::PipelineCompiling) if std::time::Instant::now() < until => {
-                    std::thread::sleep(std::time::Duration::from_millis(5))
-                }
-                made => break made,
-            }
-        };
+        let made = described_when_done(&mut draws, MESH, &described);
         assert!(made.is_ok(), "mesh pipeline not made: {:?}", made.err());
         assert_eq!(wanted(&draws), (1, 1, 0), "made, no longer waiting");
         draws.urgent_described(MESH, Tier::MeshRefused, &described);
@@ -1356,13 +1362,14 @@ fn a_wanted_mesh_pipeline_is_finished_with_no_draw_asking() {
     assert!(!pipeline.waited, "made before the draw");
 }
 
-/// What this proves (§12.4 step 55): with its vertex and pixel entries
-/// compiled already, a mesh description is refused as compiling while
-/// its waves' job runs, and once a draw finds that job over it is made
-/// with its waves' compute state, the graphics state the only create on
-/// the calling thread: the waves' one is made on the compile worker. A
-/// raise to `MeshRefused` reaches the waves' job's mark: with the other
-/// entries done, only that mark can flag the description. On WARP.
+/// What this proves (§12.4 steps 55 and 105): with its vertex and pixel
+/// entries compiled already, a mesh description is refused as compiling
+/// while its waves' job runs, then while its graphics state's does, and is
+/// made with its waves' compute state by the draw that finds that job over:
+/// neither create is on the calling thread, and both graphics states are
+/// counted as made. A raise to `MeshRefused` reaches the waves' job's mark:
+/// with the other entries done, only that mark can flag the description. On
+/// WARP.
 #[test]
 fn a_mesh_pipeline_is_refused_while_its_waves_are_made_aside() {
     let _turn = turn();
@@ -1396,20 +1403,94 @@ fn a_mesh_pipeline_is_refused_while_its_waves_are_made_aside() {
         Err(Unresolved::PipelineCompiling),
         "the waves' job runs"
     );
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    let made = loop {
-        match draws.described(MESH, &described) {
-            Err(Unresolved::PipelineCompiling) if std::time::Instant::now() < until => {
-                std::thread::sleep(std::time::Duration::from_millis(5))
-            }
-            made => break made,
-        }
-    };
+    let made = described_when_done(&mut draws, MESH, &described);
     let Ok(pipeline) = made else {
         panic!("mesh pipeline not made: {:?}", made.err());
     };
     assert!(pipeline.waves.is_some(), "made with its waves");
-    assert_eq!(calling(&draws), 2, "and its graphics state alone");
+    let counts = draws.counts(&none, &none);
+    assert_eq!(counts.calling_creates.count, 1, "both on a worker");
+    assert_eq!(counts.draw_driver.count, 2, "its graphics state made");
+}
+
+/// What this proves (§12.4 step 105): two mesh descriptions of one key,
+/// asked for in turn as a frame's dispatches do, wait for one graphics
+/// state on a compile worker and are both given it. A third of the same
+/// entries without a pixel one, which draws depth only, is made by its
+/// first draw, on the calling thread. On WARP.
+#[test]
+fn mesh_descriptions_of_one_key_share_one_state_made_aside() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let depth_only = DrawPipeline {
+        pixel: None,
+        targets: &[],
+        ..mesh_pipeline()
+    };
+    // Each with texts of its own, as the title's descriptions have.
+    let described = Listed {
+        pipelines: vec![mesh_pipeline(), mesh_pipeline(), depth_only],
+        asked: AtomicUsize::new(0),
+    };
+    let none = HashSet::new();
+    let mut draws = DrawPipelines::new(gpu.device().clone());
+    draws.compile_aside();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let made = loop {
+        let both = [0, 1].map(|description| draws.described(description, &described));
+        let waits = |made: &Result<_, _>| matches!(made, Err(Unresolved::PipelineCompiling));
+        if !both.iter().any(waits) || std::time::Instant::now() >= until {
+            break both;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    let [Ok(first), Ok(second)] = made else {
+        panic!("not both made: {:?}", made.map(|made| made.err()));
+    };
+    assert_eq!(first.state, second.state, "one state a key");
+    let counts = draws.counts(&none, &none);
+    assert_eq!(
+        (counts.draw_driver.count, counts.calling_creates.count),
+        (1, 0),
+        "made once, and on a worker"
+    );
+    let made = draws.described(2, &described);
+    assert!(made.is_ok(), "depth only not made: {:?}", made.err());
+    assert_eq!(draws.counts(&none, &none).calling_creates.count, 1);
+}
+
+/// What this proves (§12.4 step 105): a graphics state the worker cannot
+/// make, here one of more targets than D3D12 has, comes back as its
+/// description's refusal, logged and counted once and not asked for again;
+/// another description of its key is given the same refusal at its first
+/// draw, with no second job. On WARP.
+#[test]
+fn a_mesh_state_refused_on_a_worker_refuses_every_description_of_its_key() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let too_many = || DrawPipeline {
+        targets: &[FLOAT4; 9],
+        ..mesh_pipeline()
+    };
+    let described = Listed {
+        pipelines: vec![too_many(), too_many()],
+        asked: AtomicUsize::new(0),
+    };
+    let none = HashSet::new();
+    let mut draws = DrawPipelines::new(gpu.device().clone());
+    draws.compile_aside();
+    let not_made = Some(Unresolved::PipelineNotMade);
+    let refused = described_when_done(&mut draws, 0, &described);
+    assert_eq!(refused.err(), not_made);
+    assert_eq!(draws.described(0, &described).err(), not_made);
+    assert_eq!(described.asked.load(Ordering::Relaxed), 1, "asked for once");
+    let counts = draws.counts(&none, &none);
+    assert_eq!((counts.not_made, counts.calling_creates.count), (1, 0));
+    assert_eq!(draws.described(1, &described).err(), not_made);
 }
 
 /// A list that binds compute program 0, with root table 0 at `table`
@@ -4461,16 +4542,7 @@ fn a_mesh_draws_pixel_reads_a_buffer_through_a_table_it_alone_names() {
         ..table_mesh_made()
     };
     assert_eq!(title.execute(&list(colours.address())), made);
-    let scene = mesh::memory(None);
-    let expected: Vec<_> = meshlets(&scene)
-        .iter()
-        .flat_map(|meshlet| triangles(meshlet.as_ref().unwrap(), &scene))
-        .collect();
-    let drawn = IMAGE_COLOUR.map(f32::to_bits);
-    let expected: Vec<_> = expected.iter().map(|(c, _)| (&c[..], drawn)).collect();
-    let clear = [CLEAR.to_bits(); CHANNELS];
-    let inside = triangles_drawn(&target_pixels(&gpu, &title), SIDE, &expected, clear);
-    assert!(inside.iter().all(|n| *n > 0), "{inside:?}");
+    assert_scene_drawn_in(&gpu, &title, Some(IMAGE_COLOUR.map(f32::to_bits)));
 
     let refused = title.execute(&list(UNHELD_AT));
     assert_eq!(refused.draws_made, 0, "{refused:?}");
@@ -4548,10 +4620,7 @@ fn a_draw_reads_through_every_table_its_stages_name() {
     let described = DrawsAndCounts(described, counts());
     let title = Title::of(&gpu, described, [NARROW, WIDE].into(), |dwords| {
         dwords[SCENE_AT / 4..].copy_from_slice(&scene().dwords);
-        let fetched = (0..TRIANGLE.len()).flat_map(|n| fetched_vertex(n).1[..3].to_vec());
-        for (dword, value) in dwords[FETCHED_AT / 4..].iter_mut().zip(fetched) {
-            *dword = value;
-        }
+        write_fetched(dwords);
     });
     apart = places_apart(&title)
         .filter_map(|at| Allocation::at(at, UNTOUCHED))
@@ -4634,6 +4703,180 @@ fn a_draw_reads_through_every_table_its_stages_name() {
     let refused = title.execute(&wide(UNHELD_AT, true));
     assert_eq!(refused.draws_made, 0, "{refused:?}");
     assert_eq!(refused.draws_refused.of(Unresolved::Memory), 1);
+}
+
+/// The SGPRs [`heap_load`] takes the view heap's low half and a record's
+/// index, a root constant, from, and that constant's root parameter. The
+/// SGPR between them is launched with 0.
+const DRAW_HEAP_SGPR: u8 = 12;
+const DRAW_INDEX_SGPR: u8 = 14;
+const DRAW_INDEX_PARAMETER: u8 = 4;
+
+/// Loads s[0:1], the address in the V# of the view heap record `past`
+/// records after the one a root constant indexes; synthetic encodings.
+#[rustfmt::skip]
+fn heap_load(past: u32) -> [u32; 3] {
+    [
+        0x8f0e_850e, // s_lshl_b32 s14, s14, 5
+        0xf404_0006, 0x1c00_0000 + past * DESCRIPTOR_BYTES as u32, // s_load_dwordx2 s[0:1], s[12:13], s14 offset:32*past
+    ]
+}
+
+/// What this proves (§12.4 step 104): a mesh stage, a vertex stage and the
+/// pixel stage of each load a V# off the bound view heap at a root constant,
+/// through the low half their launch gives them, and read its buffer. The
+/// heap is in a commit of its own, and so are the buffers, 4 GiB above the
+/// heap's, so that theirs would serve the heap's low half were it given
+/// first. The table that names the buffers' commit lies in the root view's,
+/// so the first table's region has no bytes. Every triangle is right
+/// and no stop. With no heap bound each draw is refused `ViewHeapUnbound`,
+/// and with the heap in no held commit `Memory`.
+#[test]
+fn each_stage_of_a_draw_loads_off_the_view_heap_in_a_commit_of_its_own() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    const PLAIN: usize = MESH + 1;
+    const SCALE: f32 = 2.0;
+    // Declared first, so freed after the heaps.
+    let (heap, buffers);
+    let table_1 = Source {
+        first: PAIR_FIRST,
+        kind: SourceKind::Table { parameter: 1 },
+    };
+    let off_heap = [
+        Source {
+            first: DRAW_HEAP_SGPR,
+            kind: SourceKind::ViewHeap,
+        },
+        Source {
+            first: DRAW_INDEX_SGPR,
+            kind: SourceKind::Constants {
+                parameter: DRAW_INDEX_PARAMETER,
+                count: 1,
+            },
+        },
+    ];
+    let mesh = [&heap_load(0)[..], &mesh_group_of_table()[2..]].concat();
+    let vertex = [&FETCH_AND_LOAD[..1], &heap_load(1), &FETCH_AND_LOAD[3..]].concat();
+    let pixel = [&heap_load(2)[..], &COLOUR_PIXEL[2..]].concat();
+    let pixel = lower_lane_with(&pixel, STEP_LIMIT, WIDE_LANE);
+    let plain = SgprLaunch {
+        sources: [&[table_1][..], &off_heap].concat(),
+        prim_mask_sgpr: Some(USER_SGPRS as u8),
+    };
+    let described = Listed {
+        pipelines: vec![
+            mesh_pipeline_of(
+                &mesh,
+                &pixel,
+                [&table_mesh_sources()[..], &off_heap].concat(),
+                [&[(READ_TABLE, 0)], &[]],
+            ),
+            DrawPipeline {
+                launch: Ok(Box::leak(Box::new(plain))),
+                fetch: Some(Box::leak(Box::new(position_facts()))),
+                table_slots: [&[(1, 0)], &[]],
+                ..pipeline_with(
+                    &lower_lane_fetching(&vertex, STEP_LIMIT, &position_fetch(), true),
+                    &pixel,
+                )
+            },
+        ],
+        asked: AtomicUsize::new(0),
+    };
+    let title = Title::of(&gpu, described, [MESH, PLAIN].into(), write_fetched);
+    (heap, buffers) = places_apart(&title)
+        .find_map(|at| {
+            let heap = Allocation::at(at, UNTOUCHED)?;
+            Some((heap, Allocation::at(at + (1 << 32), UNTOUCHED)?))
+        })
+        .expect("room for two allocations 4 GiB apart");
+    heap.commit(title.heaps());
+    buffers.commit(title.heaps());
+    let scene = write_mesh_scene(buffers.address());
+    // Past the scene, in its commit.
+    let floats = [&[SCALE][..], &IMAGE_COLOUR].concat();
+    let scale = buffers.address() + (ALLOCATION_BYTES / 2) as u64;
+    // SAFETY: a few floats in a live allocation, not yet shared.
+    unsafe { std::ptr::copy_nonoverlapping(floats.as_ptr(), scale as *mut f32, floats.len()) };
+    let records = [scene, raw_record(scale, 4), raw_record(scale + 4, 16)];
+    for (index, record) in (HEAP_LOADS_INDEX..).zip(records) {
+        write_heap_record_at(heap.address(), index, record);
+    }
+    let table = title.host as u64 + STORE_TABLE_AT as u64;
+    write_table(table, &[scene]);
+
+    // `list` with the view heap at `start` bound, the index set, then `draw`.
+    let drawing = |mut list: Recording, start: Option<u64>, draw| {
+        let values = list.copy(&HEAP_LOADS_INDEX.to_le_bytes()).unwrap();
+        let index = DRAW_INDEX_PARAMETER.into();
+        list.push(Command::GraphicsRootConstants { index, values });
+        list.push(Command::DescriptorHeaps {
+            ids: [Some(1), None],
+            view_heap: start.map(|start| ViewHeap {
+                start,
+                bytes: ALLOCATION_BYTES as u64,
+            }),
+        });
+        list.push(draw);
+        list
+    };
+    let bound_table = |index| Command::GraphicsRootTable {
+        index,
+        handle: table,
+    };
+    let mesh_draw = |start| {
+        let host = title.host as u64;
+        let list = mesh_list_of(host, &[(1, table)], bound_table(READ_TABLE.into()));
+        let groups = Command::DispatchMesh {
+            x: FIRST_GROUP + GROUPS,
+            y: 1,
+            z: 1,
+        };
+        drawing(list, start, groups)
+    };
+    let plain_draw = |start| {
+        let root = (0, title.address);
+        let buffer = Some(title.fetched());
+        let mut list = list_into(FLOAT4, RESOURCE, PLAIN, root, buffer, 0, true);
+        list.push(bound_table(1));
+        let vertices = Command::Draw {
+            vertices: 3,
+            instances: 1,
+            start_vertex: 0,
+            start_instance: 0,
+        };
+        drawing(list, start, vertices)
+    };
+    let made = |executed: Executed| (executed.draws_made, executed.stops_reached);
+    let colour = IMAGE_COLOUR.map(f32::to_bits);
+    assert_eq!(
+        made(title.execute(&mesh_draw(Some(heap.address())))),
+        (1, 0)
+    );
+    assert_scene_drawn_in(&gpu, &title, Some(colour));
+    assert_eq!(
+        made(title.execute(&plain_draw(Some(heap.address())))),
+        (1, 0)
+    );
+    let corner = [0, 1, 2].map(|n| fetched_vertex(n).0.map(|c| c / SCALE));
+    let clear = [CLEAR.to_bits(); CHANNELS];
+    let pixels = target_pixels(&gpu, &title);
+    assert!(triangle_drawn(&pixels, SIDE, &corner, colour, clear) > 0);
+
+    for (start, why) in [
+        (None, Unresolved::ViewHeapUnbound),
+        (Some(UNHELD_AT), Unresolved::Memory),
+    ] {
+        for list in [mesh_draw(start), plain_draw(start)] {
+            let refused = title.execute(&list);
+            assert_eq!(refused.draws_made, 0, "{refused:?}");
+            assert_eq!(refused.draws_refused.of(why), 1, "{refused:?}");
+        }
+    }
 }
 
 /// What this proves (§12.4 steps 82 and 86): a host list holds the passes

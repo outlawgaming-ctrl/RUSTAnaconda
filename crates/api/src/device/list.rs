@@ -1161,8 +1161,8 @@ handler!(
     /// Slot 32 (PC slot 28), `SetDescriptorHeaps(u32 count, *const *heap)`.
     /// Each heap is one this module made, shader visible, and of a type no
     /// other heap in the call has, as D3D12 requires. The CBV/SRV/UAV
-    /// heap's start is kept with the ids: a compute program's view heap
-    /// row holds it (docs/shader-draw-form.md §12.4 step 21).
+    /// heap's start is kept with the ids: a launch's view heap row holds
+    /// it (docs/shader-draw-form.md §12.4 steps 21 and 104).
     set_descriptor_heaps,
     descriptor_heaps
 );
