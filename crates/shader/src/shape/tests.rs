@@ -275,13 +275,13 @@ fn a_program_of_many_float_instructions_is_a_few_shapes_and_small() {
     /// of it. One function per instruction was over 1.5 MB.
     const BUDGET: usize = 400_000;
     let lowered = lower_compute_shared(&many_instances(COUNT), 1);
-    assert!(lowered.hlsl.len() < BUDGET, "{}", lowered.hlsl.len());
+    assert!(lowered.hlsl().len() < BUDGET, "{}", lowered.hlsl().len());
     // The stop numbers too: the extra integer additions break their tie
     // to the dword.
     assert!(lowered.program.contains("stop = shape_args["));
     let functions = lowered.program.matches("\nuint2 shape_").count();
     assert!(functions <= 4, "{functions}");
-    let entries = shape_table_entries(&lowered.hlsl);
+    let entries = shape_table_entries(&lowered.hlsl());
     assert!(entries > 2 * COUNT as usize, "{entries}");
     assert!(entries <= FXC_SHAPE_ENTRIES);
 }
@@ -289,7 +289,7 @@ fn a_program_of_many_float_instructions_is_a_few_shapes_and_small() {
 #[test]
 fn the_entry_says_its_table_entries_on_its_first_line() {
     let lowered = lower_compute_shared(&many_instances(3), 1);
-    let entries = shape_table_entries(&lowered.hlsl);
+    let entries = shape_table_entries(&lowered.hlsl());
     assert_eq!(
         entries,
         shaped_of(&cases(compute_emitter(&many_instances(3)))).entries
@@ -300,7 +300,7 @@ fn the_entry_says_its_table_entries_on_its_first_line() {
     );
     // Two instructions an addition: the rows alone are past FXC's tables.
     let past = lower_compute_shared(&many_instances(FXC_SHAPE_ENTRIES as u32 / 2), 1);
-    assert!(shape_table_entries(&past.hlsl) > FXC_SHAPE_ENTRIES);
+    assert!(shape_table_entries(&past.hlsl()) > FXC_SHAPE_ENTRIES);
     // v_mov_b32_dpp v1, v0 row_shr:1 fi:1: its lane table counts too.
     let dpp = [0x7e02_02fa, 0xff05_1100, ENDPGM];
     let shaped = shaped_of(&cases(compute_emitter(&dpp))).entries;
@@ -308,7 +308,7 @@ fn the_entry_says_its_table_entries_on_its_first_line() {
     assert!(lowered
         .program
         .contains(&format!("static const uint lanes_at_0[{ROW_LANES}]")));
-    assert_eq!(shape_table_entries(&lowered.hlsl), shaped + ROW_LANES);
+    assert_eq!(shape_table_entries(&lowered.hlsl()), shaped + ROW_LANES);
     assert_eq!(shape_table_entries("float4 main() : SV_Target"), 0);
     assert_eq!(shape_table_entries(""), 0);
 }
@@ -431,7 +431,7 @@ fn only_a_compute_entry_reads_large_tables_from_buffers() {
     for other in [lower(&program, 1), lower_lane(&program, 1)] {
         assert!(other.shape_image().0.is_empty());
         assert!(other.program.contains("static const uint2 shape_rows["));
-        assert!(!other.hlsl.contains("StructuredBuffer<uint2> shape_rows"));
+        assert!(!other.hlsl().contains("StructuredBuffer<uint2> shape_rows"));
     }
 }
 
@@ -454,7 +454,7 @@ fn only_an_entry_with_its_tables_in_buffers_needs_dxc() {
     // Past FXC's tables but static: FXC is still given it without DXC.
     // The first count past FXC's tables, found by halving.
     let entries =
-        |count| shape_table_entries(&lower_compute_shared(&many_instances(count), 1).hlsl);
+        |count| shape_table_entries(&lower_compute_shared(&many_instances(count), 1).hlsl());
     let (mut taken, mut past) = (1, FXC_SHAPE_ENTRIES as u32 / 2);
     while past - taken > 1 {
         let middle = (taken + past) / 2;
@@ -470,6 +470,6 @@ fn only_an_entry_with_its_tables_in_buffers_needs_dxc() {
     assert!(!tables_in_buffers(&past));
     let program = past_static_tables();
     for other in [lower(&program, 1), lower_lane(&program, 1)] {
-        assert!(!tables_in_buffers(&other.hlsl));
+        assert!(!tables_in_buffers(&other.hlsl()));
     }
 }
