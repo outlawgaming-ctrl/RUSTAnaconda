@@ -50,14 +50,14 @@
 //! its list holds before it, since the list's start or its last mesh
 //! dispatch ([`MeshIndirectRefused`], [`Host::refused_mesh_indirect`]),
 //! the evidence of which pass writes its count. A mesh
-//! dispatch (slot 129) of `(n, 1, 1)` groups under a mesh pipeline whose
-//! entries were made is handed to the host as a [`MeshDraw`]: what a draw
+//! dispatch (slot 129) of `(n, 1, 1)` groups under a mesh pipeline with a
+//! description is handed to the host as a [`MeshDraw`]: what a draw
 //! binds ([`Bindings`], decoded as a draw's is) and its groups
 //! (docs/shader-draw-form.md §12.4 step 4). It is counted with the draws,
 //! and refused by name under no mesh pipeline ([`Unresolved::MeshNotBound`]),
 //! under one with no pixel shader and no depth format
 //! ([`Unresolved::MeshNoPixel`]) or whose
-//! entries were refused ([`Unresolved::MeshUndescribed`]), as its bind
+//! stream was refused ([`Unresolved::MeshUndescribed`]), as its bind
 //! carries ([`super::MeshGap`], step 25), and with groups in y or z
 //! ([`Unresolved::MeshGroups`]). An indirect mesh
 //! dispatch (slot 61) is made as a direct one, from the group counts the
@@ -80,7 +80,8 @@
 //! then a direct dispatch's reasons; one refused for its count is counted
 //! again by the pipeline reason it would meet next
 //! ([`Executed::mesh_indirect_pipelines`]), so a run shows what a count
-//! that reads would still refuse. A draw call under a mesh pipeline is
+//! that reads would still refuse, but for a pipeline the host does not make
+//! ([`Unresolved::PipelineNotMade`]). A draw call under a mesh pipeline is
 //! refused ([`Unresolved::MeshPipeline`]). A draw under
 //! the console's rectangle list is handed to the host as a triangle list,
 //! three vertices a rectangle, for a rectangle pipeline's geometry entry to
@@ -361,8 +362,8 @@ pub enum Unresolved {
     /// nothing, so no draw entries are made (docs/shader-draw-form.md
     /// §12.4 steps 25 and 27).
     MeshNoPixel,
-    /// A mesh dispatch under a mesh pipeline whose draw entries were
-    /// refused ([`MeshGap::EntriesRefused`], logged once a pipeline).
+    /// A mesh dispatch under a mesh pipeline whose stream was refused
+    /// when it was made ([`MeshGap::EntriesRefused`], logged then).
     MeshUndescribed,
     /// A draw (slot 12 or 13) while a mesh pipeline is bound: how the
     /// console draws a pipeline whose vertex stage is its primitive shader
@@ -824,8 +825,10 @@ pub struct Executed {
     /// [`Self::draws_refused`] as `MeshIndirect*`), by the pipeline reason
     /// that would refuse them next ([`mesh_pipeline`]): a second view of
     /// dispatches already counted once, not more refusals. One under a
-    /// described mesh pipeline adds nothing. It says whether a count that
-    /// reads would draw (docs/shader-draw-form.md §12.4 step 25). Kept
+    /// described mesh pipeline adds nothing, also when the host would
+    /// refuse that as [`Unresolved::PipelineNotMade`] (its entries are
+    /// lowered at its first draw, §12.4 step 74). It says whether a count
+    /// that reads would draw (docs/shader-draw-form.md §12.4 step 25). Kept
     /// after a host failure: it describes the recorded state.
     pub mesh_indirect_pipelines: Tally,
     /// The indirect mesh dispatches of [`Self::indirect_empty`], assumed

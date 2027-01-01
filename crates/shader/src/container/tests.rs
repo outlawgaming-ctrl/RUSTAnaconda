@@ -1478,6 +1478,10 @@ fn a_primitive_shader_gets_a_mesh_entry_and_any_other_stage_none() {
     assert!(launch.is_ok());
     assert_eq!(made.user_sgprs, launch);
     assert_eq!((made.fetch, made.setup), (None, None));
+    // Its record would be refused as a vertex shader's.
+    assert_eq!(vertex_inputs(&primitive, true), Ok(None));
+    assert!(vertex_inputs(&primitive, false).is_err());
+    assert_eq!(vertex_inputs(b"DXBC", false), Ok(None), "not read");
 
     // A vertex shader's container is not a mesh shader's.
     let vertex = container_of(&fssm_with(&[VERTEX_SLOT], &record, &code, &tail));
