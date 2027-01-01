@@ -2480,6 +2480,9 @@ fn a_load_of_a_given_level_counts_every_level_of_its_image() {
     let executed = title.execute_all(&[&storing, &whole]);
     assert_eq!(counted(executed), (2, 0, 0));
     assert_eq!(dwords_at(table, 4)[0], GROUP_LANES / 2);
+    // Some of what level 0 may hold, which nothing wrote, stops a lane.
+    let made = title.heaps().host_target(resource).unwrap();
+    zero(&gpu, &made, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
     assert_eq!(counted(title.execute(&apart)), (1, 1, 0));
 }
 
