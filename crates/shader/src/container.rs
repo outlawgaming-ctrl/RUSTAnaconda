@@ -843,9 +843,6 @@ pub struct DrawEntry {
     /// The program's stop table ([`Lowered::stops`]): what each of the
     /// entry's `stops` buffer slots after the first two counts, in order.
     pub stops: Vec<Stop>,
-    /// What each slot of the entry's `stops` buffer counts
-    /// ([`draw_stop_names`](crate::draw_stop_names)).
-    pub stop_names: Vec<String>,
     /// The parameters the entry hands on ([`Lowered::handed_on`]): what a
     /// geometry entry after a vertex entry takes ([`rectangle`](crate::rectangle));
     /// none for a pixel entry.
@@ -908,6 +905,19 @@ impl DrawEntry {
         match self.mesh {
             Some(_) => crate::mesh::stop_slots(self.stops.len()),
             None => crate::draw::stop_slots(self.stops.len()),
+        }
+    }
+
+    /// What each of those slots counts, in slot order
+    /// ([`draw_stop_names`](crate::draw_stop_names), or
+    /// [`mesh_stop_names`](crate::mesh_stop_names) for a mesh shader's
+    /// entry): written from `stops` at each call and not kept, as an entry
+    /// lives for the run and only the log reads them
+    /// (docs/shader-draw-form.md §12.4 step 67.13b).
+    pub fn stop_names(&self) -> Vec<String> {
+        match self.mesh {
+            Some(_) => crate::mesh_stop_names(&self.stops),
+            None => crate::draw_stop_names(&self.stops),
         }
     }
 }
@@ -1047,7 +1057,7 @@ pub fn pixel_entry(
 /// not of [`PRIMITIVE_STAGE`]. The program is lowered for whole waves
 /// ([`crate::lower`]); the entry's `hlsl` is its assembly entry
 /// ([`crate::assembly`]), its `mesh` the compute entry of its waves, and
-/// its stop names [`mesh_stop_names`](crate::mesh_stop_names)'. A mesh
+/// [`stop_names`](DrawEntry::stop_names) those of a mesh shader. A mesh
 /// shader has no fetch. A wave stops at [`StepLimits::mesh`] steps of
 /// `limits`.
 pub fn mesh_entry(
@@ -1070,7 +1080,6 @@ pub fn mesh_entry(
         let waves_hlsl = lowered.mesh_waves().map_err(|e| format!("not made: {e}"))?;
         let made = entry(crate::assembly(&lowered), &lowered, user_sgprs, Ok(None))?;
         Ok(DrawEntry {
-            stop_names: crate::mesh_stop_names(lowered.stops()),
             mesh: Some(MeshEntry {
                 waves_hlsl,
                 wave_dwords: lowered.layout.wave_dwords(),
@@ -1707,7 +1716,6 @@ fn entry(
     Ok(DrawEntry {
         hlsl,
         stops: lowered.stops().to_vec(),
-        stop_names: crate::draw_stop_names(lowered.stops()),
         handed_on: lowered.handed_on(),
         user_sgprs,
         inputs,

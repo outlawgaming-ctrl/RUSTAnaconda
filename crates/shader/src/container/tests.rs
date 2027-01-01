@@ -727,6 +727,11 @@ fn each_draw_entry_carries_its_launch_pair_or_why_not_and_its_stop_slots() {
     assert!(!vertex.stops.is_empty());
     assert_eq!(vertex.stop_slots(), lowered.draw_stop_slots());
     assert_eq!(pixel.stop_slots(), 2, "the step limit and no meaning");
+    // And its names, one a slot.
+    let names = crate::draw_stop_names(lowered.stops());
+    assert_eq!(vertex.stop_names(), names);
+    assert_eq!(names.len(), vertex.stop_slots());
+    assert_eq!(pixel.stop_names(), crate::draw_stop_names(&[]));
 }
 
 /// Vertex containers, pixel containers and target formats.
@@ -1466,8 +1471,8 @@ fn a_primitive_shader_gets_a_mesh_entry_and_any_other_stage_none() {
     assert_eq!(mesh.waves_hlsl, lowered.mesh_waves().unwrap());
     assert_eq!(mesh.wave_dwords, lowered.layout.wave_dwords());
     assert_eq!(made.stops, lowered.stops());
-    assert_eq!(made.stop_names, crate::mesh_stop_names(lowered.stops()));
-    assert_eq!(made.stop_slots(), made.stop_names.len());
+    assert_eq!(made.stop_names(), crate::mesh_stop_names(lowered.stops()));
+    assert_eq!(made.stop_slots(), made.stop_names().len());
     assert!(made.stop_slots() > crate::draw::stop_slots(made.stops.len()));
     let launch = read(&primitive).unwrap().evidence.launch_sgprs();
     assert!(launch.is_ok());
