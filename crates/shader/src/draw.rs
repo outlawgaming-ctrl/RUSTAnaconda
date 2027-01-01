@@ -158,7 +158,8 @@ impl Setup {
     }
 
     /// The parameters with a difference read, in order, each with its first
-    /// place in a geometry entry's `values`; then the places in all.
+    /// place among a corner's `values` in a geometry entry; then a corner's
+    /// places in all.
     fn differenced(&self) -> (BTreeMap<u8, usize>, usize) {
         let all = self.diff10.iter().chain(&self.diff20).map(|(p, _)| *p);
         let mut places = 0;
@@ -170,8 +171,9 @@ impl Setup {
         (differenced.collect(), places)
     }
 
-    /// Each difference a geometry entry makes, in order: its place in
-    /// `values` and the vertex, 1 or 2, whose value less vertex 0's it is.
+    /// Each difference a geometry entry makes, in order: its place among
+    /// a corner's `values` and the vertex, 1 or 2, whose value less vertex 0's
+    /// it is.
     fn differences(&self) -> Vec<(usize, u8)> {
         let (differenced, _) = self.differenced();
         let mut made = Vec::new();
@@ -968,7 +970,7 @@ struct Vertex
 static const float2 FOURTH_BARY[3] = {{ {} }};
 static const uint VALUES = {}u;
 static const uint DIFFERENCES = {}u;
-// Each difference: its dword in values, and the vertex less vertex 0.
+// Each difference: its dword among a corner's values, and the vertex less vertex 0.
 static const uint2 DIFFERENCE[{}] = {{ {} }};
 ",
         corners.join(", "),
@@ -984,15 +986,18 @@ static const uint2 DIFFERENCE[{}] = {{ {} }};
 /// The lines of a geometry entry's `main` that make `setup`'s differences
 /// of the corners `v`, drop the primitive with its reason counted where
 /// one is not established, and fill `out` but for its position and
-/// barycentrics. There is one `float_add` call: FXC inlines every call.
+/// barycentrics. There is one `float_add` call, in a loop: FXC inlines every
+/// call, and took 24 s over 80 of them.
 fn setup_body(setup: &Setup, out: &str) -> String {
-    let mut text = String::from("uint values[3][VALUES];\n");
+    // One array, a corner's values after another's: FXC reads an array of
+    // three back from `v`, which the loop below may not index.
+    let mut text = String::from("uint values[3u * VALUES];\n");
     let (differenced, _) = setup.differenced();
     // Each corner written out: `v` takes literal indices only (X4576).
     for k in 0..3 {
         if differenced.is_empty() {
             // Never read: no difference is made, but FXC wants it written.
-            let _ = writeln!(text, "values[{k}][0u] = 0u;");
+            let _ = writeln!(text, "values[{k}u * VALUES] = 0u;");
         }
         for (n, first) in &differenced {
             for at in 0..setup.floats(*n) {
@@ -1002,7 +1007,7 @@ fn setup_body(setup: &Setup, out: &str) -> String {
                 } else {
                     dword
                 };
-                let _ = writeln!(text, "values[{k}][{}u] = {value};", first + at);
+                let _ = writeln!(text, "values[{k}u * VALUES + {}u] = {value};", first + at);
             }
         }
     }
@@ -1013,11 +1018,11 @@ diffs[0][i] = 0u;
 diffs[1][i] = 0u;
 }
 uint why = 0u;
-[unroll] for (uint d = 0u; d < DIFFERENCES; d++)
+[loop] for (uint d = 0u; d < DIFFERENCES; d++)
 {
 uint2 difference = DIFFERENCE[d];
 uint made = 0u;
-uint value = float_add(values[difference.y][difference.x], values[0][difference.x] ^ FLOAT_SIGN, made);
+uint value = float_add(values[difference.y * VALUES + difference.x], values[difference.x] ^ FLOAT_SIGN, made);
 diffs[difference.y - 1u][difference.x] = value;
 if (why == 0u)
 {
@@ -2114,9 +2119,11 @@ mod tests {
                 struct_fields(&vertex, "Vertex")
             );
             assert!(gs.contains("TriangleStream<Linked> strip"));
-            // One call: FXC inlines every call of a software float.
+            // One call, in a loop: FXC inlines every call of a software
+            // float.
             let calls = gs.matches("float_add(").count() - FLOAT.matches("float_add(").count();
             assert_eq!(calls, 1, "{gs}");
+            assert!(gs.contains("[loop] for (uint d = 0u; d < DIFFERENCES; d++)"));
             assert!(
                 gs.contains("static const uint2 DIFFERENCE[2] = { uint2(0u, 1u), uint2(5u, 2u) };")
             );
@@ -2200,9 +2207,9 @@ mod tests {
             for line in [
                 "static const uint VALUES = 20u;",
                 "static const uint2 DIFFERENCE[4] = { uint2(5u, 1u), uint2(18u, 1u), uint2(5u, 2u), uint2(8u, 2u) };",
-                "values[1][1u] = widened_half(v[1].param4[1u] >> 0u);",
-                "values[1][5u] = widened_half(v[1].param4[1u] >> 16u);",
-                "values[2][18u] = v[2].param7[2u];",
+                "values[1u * VALUES + 1u] = widened_half(v[1].param4[1u] >> 0u);",
+                "values[1u * VALUES + 5u] = widened_half(v[1].param4[1u] >> 16u);",
+                "values[2u * VALUES + 18u] = v[2].param7[2u];",
                 // Each channel read has a dword, its two half floats in it.
                 ".flat0 = uint4(v[0].param4[1u], (half_rounded(diffs[0][1u], false) << 0u) | (half_rounded(diffs[0][5u], false) << 16u), diffs[0][18u], (half_rounded(diffs[1][1u], false) << 0u) | (half_rounded(diffs[1][5u], false) << 16u));",
                 ".flat1 = uint4((half_rounded(diffs[1][8u], false) << 0u) | (half_rounded(diffs[1][12u], false) << 16u), 0u, 0u, 0u);",
@@ -2262,13 +2269,14 @@ mod tests {
             parameters: vec![4],
             handed_on: Some(vec![4]),
         };
-        let lowered = naming(&[Slot::Vgpr(0), Slot::Attribute(0, 0, Param::P0)]);
+        let two_channels = [0, 2].map(|c| Slot::Attribute(0, c, Param::P0));
+        let lowered = naming(&[Slot::Vgpr(0), two_channels[0], two_channels[1]]);
         let setup = lowered.setup(&linkage, &PERSP_CENTER).unwrap();
         let setup = setup.expect("reads I");
         assert_eq!(
             setup,
             Setup {
-                read: vec![(4, 0b1)],
+                read: vec![(4, 0b101)],
                 ..Setup::default()
             }
         );
@@ -2278,12 +2286,17 @@ mod tests {
         indexes_v_by_literals_only(&rectangle(&[4], None));
         assert!(gs.contains("static const uint DIFFERENCES = 0u;"));
         assert!(gs.contains("static const uint2 DIFFERENCE[1] = { uint2(0u, 1u) };"));
-        assert!(gs.contains("values[2][0u] = 0u;"));
+        assert!(gs.contains("values[2u * VALUES] = 0u;"));
         let pixel = lowered
             .pixel(&linkage, &[target(0, 0)], &PERSP_CENTER)
             .unwrap();
         let v0 = lowered.layout.first(Slot::Vgpr(0)).unwrap();
         assert!(pixel.contains(&format!("st({v0}u, asuint(linked.bary.x));")));
+        // A dword each, in its own place.
+        for (at, slot) in two_channels.into_iter().enumerate() {
+            let first = lowered.layout.first(slot).unwrap();
+            assert!(pixel.contains(&format!("st({first}u, linked.flat0[{at}u]);")));
+        }
         assert_eq!(
             struct_fields(&gs, "Linked"),
             struct_fields(&pixel, "Linked")

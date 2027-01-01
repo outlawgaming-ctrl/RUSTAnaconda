@@ -2060,7 +2060,7 @@ The GS passes on only the dwords the pixel reads, not every parameter the vertex
 
 #### Geometry entries (`crates/shader/src/draw.rs`)
 
-- **`triangle(read: &[u8], setup: &[(u8, u8)])`** for triangle lists. It uses `[maxvertexcount(3)]` and takes `triangle Vertex v[3]`. It runs one `[loop]` over a static table of (parameter, channel, vertex ∈ {1, 2}), with a **single** `float_add(v[k].param[c], v[0].param[c] ^ FLOAT_SIGN, why)` call site. Any `why != 0` counts its reason in the GS stops buffer and drops the primitive. A primitive is never drawn on an unestablished difference. It appends v[0], v[1], v[2] in order. The host's provoking vertex is still v[0], so flat P0 is unchanged.
+- **`triangle(read: &[u8], setup: &[(u8, u8)])`** for triangle lists. It uses `[maxvertexcount(3)]` and takes `triangle Vertex v[3]`. It copies the corners' values into one array, then runs one `[loop]` over a static table of (place among a corner's values, vertex ∈ {1, 2}), with a **single** `float_add` call site, the vertex's value less vertex 0's. (Until §12.4 step 100 the loop was unrolled.) Any `why != 0` counts its reason in the GS stops buffer and drops the primitive. A primitive is never drawn on an unestablished difference. It appends v[0], v[1], v[2] in order. The host's provoking vertex is still v[0], so flat P0 is unchanged.
 - **`rectangle(read, setup)`** (the existing entry) takes the same `setup`. A console rectangle is one primitive, so the differences come from the three given corners, and all six vertices carry the same `flatK`. The second strip is `(fourth, corners[(p+2)%3], corners[(p+1)%3])`. Its `bary` values are:
   ```
   bary_fourth = bary[(p+1)%3] + bary[(p+2)%3] - bary[p]
@@ -2372,7 +2372,7 @@ for.
 9. **Parameter budget.** How many parameters does the motivating pixel read, and how many with p1/p2? Do the dwords it reads fit 30 registers (§11.5)?
 10. **Integer channels.** Does any channel read by p1/p2 hold integer bits whose differences would refuse as NaN or denormal and drop primitives?
 11. **Half floats (step 85).** What float mode does a launch give? Nearest even is taken for half floats: the stage records hold a dword at +0x44 (0xc0) that, read as the mode, says so, but it is not established to be the mode and is not read. Against it, 588 programs of run 82 write nearest even and only 24 toward zero, so most write what would already hold. Does p1ll's single float round by that field? Are P10/P20 of half floats fp16 differences rounded to nearest even? A captured frame of a known-input draw answers the last two, as question 6.
-12. **Cost.** What do the extra GS stage and the per-pixel stores cost at 3840×2160, and what does `float.hlsl` add to FXC compile time for the GS? Measure with `anaconda-measure` and the CI compile-time print.
+12. **Cost.** What do the extra GS stage and the per-pixel stores cost at 3840×2160? Measure with `anaconda-measure`. (What the GS takes to compile: §12.4 step 100.)
 
 ## 12. Mesh shaders: the primitive shader record
 
@@ -9604,6 +9604,44 @@ compute, and drawn from what the waves exported.
     **To read from the next run:** `pixel inputs, a stage has 32` may be left
     for none of those 28; its number counts packed registers now, so a
     pipeline still refused reads more than 120 dwords.
+
+100. Built, the differences of a setup geometry entry made in one loop
+     (§11.5), to compile it faster. The loop was unrolled, so FXC wrote out the
+     software subtraction once for each difference, two for each channel the
+     pixel interpolates. Timed with the real FXC in a container, before and
+     now:
+
+     | Parameters and channels of each | Differences | Triangle list | Rectangle list | Code bytes of the first |
+     |---|---|---|---|---|
+     | 5 of 2 | 20 | 1.4 s, 0.15 s | 2.0 s, 0.25 s | 68,244, 9,600 |
+     | 10 of 2 | 40 | 6.7 s, 0.26 s | 8.8 s, 0.38 s | 134,608, 13,664 |
+     | 10 of 3 | 60 | 12.2 s, 0.31 s | 19.0 s, 0.51 s | 196,864, 18,544 |
+     | 10 of 4 | 80 | 24.3 s, 0.45 s | 35.4 s, 0.61 s | 258,408, 19,624 |
+
+     A run compiles with DXC where it finds it. That took 3.8 s before and
+     0.08 s now for a copy of the last row's triangle entry, of 193,764 and
+     30,816 bytes.
+
+     Every pipeline whose pixel interpolates has such an entry, compiled on the
+     threads that compile the others. How many seconds of a run this saves is
+     not measured.
+
+     FXC follows a value copied from the entry's input back to the input, and
+     an input takes literal indices only (X4576). With the three corners in an
+     array of three arrays it refused the loop for an entry of many values.
+     They lie one after another in one array now. The subtractions, their order
+     and the reason a primitive is dropped for are the same. No switch and no
+     new hatch.
+
+     **Proof:** the draw tests on a software adapter in a container draw what
+     the interpreter gives, as before. The loop kept, each corner's own
+     place for its values, and the order of a subtraction were each seen
+     failing when taken out. Not yet run on WARP. Not run in the game or on a
+     real card.
+
+     **To read from the next run:** the lines `gs_6_0 compiled by DXC in N ms`
+     (`gs_5_0 compiled in N ms` where DXC is not found): their sum and their
+     largest, against run 334's.
 
 103. Built, the LDS atomics, the 16-bit forms of the typed buffer loads and
     stores, and the global loads. The shaders surveyed (run 82) hold them in
