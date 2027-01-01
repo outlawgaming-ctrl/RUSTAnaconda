@@ -41,13 +41,15 @@ these ways, and each is closed or checked:
 2. **An instruction moves a value between lanes or reads the lane's
    number** (DPP, `v_permlane*`, `ds_swizzle/permute/bpermute`,
    `v_readlane`, `v_writelane`, `v_mbcnt_*`). In a wave launched with only
-   some lanes it is refused (`launch::CROSSES_UNLAUNCHED`).
-   `v_readfirstlane` is not one: with only launched lanes active it reads
-   a launched lane. An image sample that takes its level of detail from
-   its quad's other lanes is refused when they are not all held
-   (`launch::LOD_FROM_QUAD`), unless its coordinates are interpolated on
-   I and J and the wave was given their screen derivatives: then each
-   lane's footprint is formed from its own interpolation (§11.10).
+   some lanes it is refused (`launch::CROSSES_UNLAUNCHED`), but for one
+   that moves each quad's values alike and within it, in a wave of whole
+   quads (`launch::stays_in_quad`). `v_readfirstlane` is not one: with only
+   launched lanes active it reads a launched lane. An image sample that
+   takes its level of detail from its quad's other lanes is refused when
+   they are not all held (`launch::LOD_FROM_QUAD`), unless its coordinates
+   are interpolated on I and J and the wave was given their screen
+   derivatives: then each lane's footprint is formed from its own
+   interpolation (§11.10).
 3. **A lane mask is read as a number** (`s_bcnt1_i32_b64 s0, exec`, a
    compare or an add of VCC, `src_execz` as a value). Refused where the
    instruction reads EXEC or VCC itself (`launch::MASK_AS_NUMBER`);
@@ -60,40 +62,37 @@ these ways, and each is closed or checked:
    a lane hands on something else. It is a test on the inputs it is
    given, not a proof; a program it fails is not drawn.
 
-The lane is run as lane 0 whatever lane the console would give it. Only
-the instructions of 2 and 3 can tell.
+A lane run alone is run as lane 0 whatever lane the console would give it;
+a quad's pixels are lanes 0 to 3: top left, top right, bottom left and
+bottom right. Only the instructions of 2 and 3 can tell.
 
 A wave of one active lane is the common case here where it is rare on the
 console: every killed pixel is a wave with no lane active. What a program
 does then (a scalar load, a loop left by a compare) runs for each of them,
 and a stop reached that way is counted like any other.
 
-### The quad launch (not built)
+### The quad launch
 
 A pixel's wave on the console starts with the covered pixels active, and a
 program that needs screen-space derivatives adds the other pixels of each
 quad itself (`s_wqm`), then reads them with DPP or an image sample. In the
-form of one lane such a program stops by rule 1 or 2, by name. Running it
-needs a launch of the pixel's quad, which is more than a count of four:
+form of one lane such a program stops by rule 1 or 2, by name. So a pixel
+program that needs its neighbours runs as a wave of its whole quad
+(§11.7): four lanes launched, of which those covered are active, and the
+host pixel's own lane is the one at its place in the quad.
 
-- launched lanes (registers established) and lanes active at launch (the
-  covered ones) become two things;
-- the host pixel sits at its place in the quad, and its three neighbours'
-  inputs are computed by it;
-- rule 2 allows a source inside the launched lanes, and `alone` gets a
-  quad counterpart, in the interpreter and the emitter together.
-
-## 2. One lowering, two sizes
+## 2. One lowering, three sizes
 
 There is one emitter. A lowering is made for the lanes launched:
 
-| | wave form (`lower`) | draw form (`lower_lane`) |
-|---|---|---|
-| lanes launched | 64 | 1 |
-| a VGPR's state | 64 dwords | 1 dword |
-| lane loops and scratch arrays | 64 turns | 1 turn |
-| instructions of rules 2 and 3 | lowered | stop |
-| EXEC outside the launch | cannot happen | stop at the lane instruction |
+| | wave form (`lower`) | draw form (`lower_lane`) | quad form (`lower_quad`) |
+|---|---|---|---|
+| lanes launched | 64 | 1 | 4 |
+| a VGPR's state | 64 dwords | 1 dword | 4 dwords |
+| lane loops and scratch arrays | 64 turns | 1 turn | 4 turns |
+| instructions of rule 2 | lowered | stop | lowered where they stay in the quad |
+| instructions of rule 3 | lowered | stop | stop |
+| EXEC outside the launch | cannot happen | stop at the lane instruction | stop at the lane instruction |
 
 `Layout` sizes each slot by the lanes held. The scalar registers, the
 status dwords, the program counter loop, memory (`mem_dword`), stops and
@@ -123,7 +122,7 @@ What a draw entry is given:
 
 The launch block is an image of the scalar head of a wave state, so the
 host fills it with the code that fills a test's waves. EXEC starts as the
-one lane.
+one lane, or in a quad as the lanes of the pixels the host covers (§11.7).
 
 What it hands on, each from the interpreter's `Exported` record through one
 headless function in `anaconda-wave` (`export::meaning`), so the host
@@ -531,7 +530,8 @@ switch turns either off.
 ## 7. Cost
 
 §3 asks for the cost to be designed for. The draw form's lane loops have
-one turn, so a vector instruction costs one lane's work. What remains:
+one turn, so a vector instruction costs one lane's work, and four for a
+pixel run as its whole quad (§11.7 has its measured cost). What remains:
 
 - the program-counter loop (a switch per instruction) and the state
   array, the same in every program, so they are replaced in one place when
@@ -629,7 +629,7 @@ one turn, so a vector instruction costs one lane's work. What remains:
    Which of these carries the draws is not known. Next: the trace run that
    names each unserved method's arguments and rate, prints list fields at
    draw-shaped calls and checks every close (§9).
-7. When a real shader needs them: the quad launch, the stage record's
+7. When a real shader needs them: the stage record's
    register map, the console's attribute map, export formats read from
    the console's pipeline state (now assumed from the target formats;
    the export patch is applied, step 6) and provoking-vertex state.
@@ -1883,7 +1883,7 @@ other static values (as a site's dwords with one overwritten):
 
 ## 11. Interpolated attributes and helper lanes
 
-This section designs two things. The first is how a pixel program runs `s_wqm_b64 exec, exec` in the one-lane draw form. The second is how it runs `v_interp_p1_f32` and `v_interp_p2_f32`. It replaces the "not designed" in §4 (*Provoking vertex*). It builds the part of §1 (*The quad launch*) that a program needs when it widens EXEC but reads no neighbour. A full quad launch, with neighbours' registers established, stays later work (§11.7).
+This section designs two things. The first is how a pixel program runs `s_wqm_b64 exec, exec` in the one-lane draw form. The second is how it runs `v_interp_p1_f32` and `v_interp_p2_f32`. It replaces the "not designed" in §4 (*Provoking vertex*). It builds the part of §1 (*The quad launch*) that a program needs when it widens EXEC but reads no neighbour. The quad launch, with the neighbours' registers established, is §11.7.
 
 The case that drives this design is a pixel program from a real run. It runs `s_wqm_b64 exec, exec`, then `s_mov_b32 m0, sN`, then `v_interp_p1_f32 v2, v0, attr1.x` at dword 8, then `v_interp_p2_f32`. Today the lane instruction after the `s_wqm` stops with `launch::LANE_NOT_LAUNCHED`. The interpreter also refuses `v_interp_p1/p2` (`Interpolated::of` accepts only `v_interp_mov_f32 p0`).
 
@@ -1913,7 +1913,7 @@ helpers = quad_fill(launched_mask) & !launched_mask
 quad_fill(m) = for each 4-lane group with any bit of m set, all 4 bits
 ```
 
-For `launched = 1` the mask is `0b1110`. For `launched = 64` (the wave form) it is 0. Only a **pixel** launch has helpers. `Wave64` gets a `pixel_quads: bool`, set by a new `Wave64::launched_pixel(n)` and copied by `alone()`. In a vertex wave, the other lanes of a quad are other vertices, not helpers, so `s_wqm` there still stops at `LANE_NOT_LAUNCHED`.
+For `launched = 1` the mask is `0b1110`. For `launched = 64` (the wave form) and 4 (a quad, §11.7) it is 0. Only a **pixel** launch has helpers. `Wave64` gets a `pixel_quads: bool`, set by a new `Wave64::launched_pixel(n)` and copied by `alone()`. In a vertex wave, the other lanes of a quad are other vertices, not helpers, so `s_wqm` there still stops at `LANE_NOT_LAUNCHED`.
 
 Helper bits may sit in EXEC. Scalar code sees them exactly as the console's wave does for the held lane's quad: `s_wqm` gives `0xF`, and saveexec, `s_and exec` and the `execz` branches see the same bits. **Lane instructions never run a helper.** Both sides narrow EXEC to the held lanes for the length of one lane instruction.
 
@@ -1927,8 +1927,8 @@ These go in the interpreter (`crates/wave/src/launch.rs`, `Wave64::execute`) and
    - `HELPER_MASK`: *a lane mask written by lanes while a lane the wave does not hold is active.* This covers VOPC and VOP3 compares, `v_cmpx_*`, carry-outs (`v_add_co_*` and the like), and any VOP3 whose SDST is a mask. The helper's bit would be the console's compare result. Writing 0 there, as an inactive lane gets, would make VCC and EXEC drift from the console. That drift is the flaw of the skip-and-count variant, so it is refused here.
    - `HELPER_FIRST`: `v_readfirstlane_b32` whose lowest active lane is a helper. Today's emitted form clamps with `min(first_lane(pair(EXEC)), HELD - 1u)` and would silently read lane 0.
    - `HELPER_STORE`: a lane memory write or atomic (MUBUF/MTBUF/global stores and atomics, and DS writes), because a helper's side effect would be missing.
-4. **Unchanged.** Rule 2 (DPP, permlane, `ds_*` crossings) stays `CROSSES_UNLAUNCHED`. Rule 3 stays `MASK_AS_NUMBER`. Rule 4 stays the packing check.
-5. **Exports.** An export under helpers records `lanes = held_exec()`. On the console, helper pixels' colour writes are dropped too, and the pixel entry reads only bit 0 (`active()`).
+4. **Unchanged** in the one-lane form. Rule 2 (DPP, permlane, `ds_*` crossings) stays `CROSSES_UNLAUNCHED`. Rule 3 stays `MASK_AS_NUMBER`. Rule 4 stays the packing check.
+5. **Exports.** An export under helpers records `lanes = held_exec()`. On the console, helper pixels' colour writes are dropped too, and the one-lane entry reads only bit 0 (`active()`); a quad's reads its own lane's bit.
 
 `packing_difference` needs no change of shape. The whole-wave run has real lanes where `alone` has helpers, so it compares the two semantics on the inputs it is given. It is a test, not a proof, as §1 says.
 
@@ -1952,7 +1952,7 @@ These changes go in `crates/shader/src/lib.rs`, `emit.rs` and `prelude.hlsl`.
   In the wave form, `HELPERS_* = 0` and `LAUNCHED_* = ~0`, and FXC folds both functions away.
 - Each of the seven lane-body prologues `uint2 exec = pair(EXEC);` (emit.rs, near lines 545, 580, 600, 673, 982, 1195 and 1250) reads one shared const string, `uint2 exec = lane_exec();`. Branch conditions on `execz` keep the full `pair(EXEC)`.
 - `HELPER_MASK`, `HELPER_FIRST` and `HELPER_STORE` are pushed as body refusals with the same pattern as the existing `if (outside_launched())` at emit.rs:392. They are emitted only for the instruction kinds listed in rule 3, and only when `HELPERS_*` is nonzero, so lowerings that cannot have helpers carry no extra text. The readfirstlane test is `nonzero(pair(EXEC)) && first_lane(pair(EXEC)) >= HELD`.
-- FXC cost: a few integer compares at the guarded instructions. No new function is inlined, and `HELD` stays 1.
+- FXC cost: a few integer compares at the guarded instructions. No new function is inlined, and `HELD` stays 1 in this form.
 
 ### 11.3 Interpolation in the interpreter
 
@@ -2044,7 +2044,7 @@ st(ATTR_N_C_P10, linked.diff10_N[c]);     // for each placed P10 / P20 slot
 st(ATTR_N_C_P20, linked.diff20_N[c]);
 ```
 
-A pixel that reads I/J or a difference with no setup GS in its pipeline is `DrawError::NoSetupStage`. `Lowered::setup(linkage, launch)` gives a `Setup` when the pixel reads a P10 or P20, or reads the VGPR `launch` names for I or J; one that reads I/J alone gets a `Setup` with no differences, and its GS a one-entry stand-in `DIFFERENCE` table with `DIFFERENCES = 0`. The pixel stage is still lowered with `HELD = 1` and `Launch { pixel_quads: true }`.
+A pixel that reads I/J or a difference with no setup GS in its pipeline is `DrawError::NoSetupStage`. `Lowered::setup(linkage, launch)` gives a `Setup` when the pixel reads a P10 or P20, or reads the VGPR `launch` names for I or J; one that reads I/J alone gets a `Setup` with no differences, and its GS a one-entry stand-in `DIFFERENCE` table with `DIFFERENCES = 0`. The pixel stage is lowered with `HELD = 1`, or 4 where the program needs its quad (§11.7), and `Launch { pixel_quads: true }`.
 
 #### Wiring
 
@@ -2060,13 +2060,14 @@ A pixel that reads I/J or a difference with no setup GS in its pipeline is `Draw
 - P10/P20: `input::setup` against the GS's `float_add`. The prelude's `float_add` is already checked against `float::add`.
 - p1/p2: `float::fused` against the prelude's `float_fma`, through one float-unit row each.
 - EXEC and VCC under helpers: the same narrowing on both sides. Every case where they could differ is refused by name.
-- Exports: lane 0 only on both sides.
+- Exports: the pixel's own lane on both sides, which is lane 0 in the one-lane form.
 
 **Refused by name, never approximated:**
 
 - `HELPER_MASK`, `HELPER_FIRST`, `HELPER_STORE`.
 - EXEC outside the held lane's quad (`LANE_NOT_LAUNCHED`).
-- Rule 2 crossings (`CROSSES_UNLAUNCHED`).
+- Rule 2 crossings (`CROSSES_UNLAUNCHED`), but for a move inside a held quad (§11.7).
+- A quad whose other pixels the host does not hand over whole (`QUAD_NOT_READ`, §11.7).
 - The VOP3, f16, p1ll and p1lv interp forms (`Refusal::Opcode`).
 - A NaN or denormal at a p1/p2 (`float::NAN`, `float::DENORMAL`).
 - A NaN or denormal difference: the primitive is dropped and counted as `GeometryStop`.
@@ -2077,28 +2078,37 @@ A pixel that reads I/J or a difference with no setup GS in its pipeline is `Draw
 **Counted hatches:**
 
 1. `Hatch::ShaderApproximate` (existing, no switch): `v_interp_p1/p2` as one rounding, through the `v_fma_f32` row (`input::INTERPOLATED_AS`), whose basis is not `Exact`. It goes, with the other stand-ins, when a captured run establishes the console's interpolator rounding. If the capture shows two roundings, `float.rs` gains an unfused row and the alias changes. The count stays until then.
-2. `Hatch::InterpolationAssumed` (new, in `crates/measure/src/lib.rs`, and listed in the census near line 247). It is counted once per made draw whose pixel lowering reads I/J or a P10/P20 slot. It covers:
+2. `Hatch::InterpolationAssumed` (new, in `crates/measure/src/lib.rs`, and listed in the census near line 247). It is counted once per made draw whose pixel lowering reads I/J or a P10/P20 slot, or is of its whole quad. It covers:
    - host-rasteriser I/J;
    - I/J in v0/v1 (PERSP_CENTER only, with `SPI_PS_INPUT_ENA/ADDR` not read);
    - the host GS vertex order;
    - P10/P20 as correctly rounded fp32 differences of vertex 0;
-   - the rectangle fourth-corner plane.
+   - the rectangle fourth-corner plane;
+   - for a whole quad, what §11.7 assumes.
 
-   Removal text: *"Removed when the pixel stage record's input enables and the console's attribute and provoking-vertex state are read (draw-form §8 step 7), and a captured frame matches I/J and the interpolated values."*
+   Removal text: *"Removed when the pixel stage record's input enables and the console's attribute and provoking-vertex state are read (draw-form §8 step 7), a captured frame matches I/J and the interpolated values, and a run has shown what the console launches a quad's other pixels with."*
 
-### 11.7 Later: the full quad launch (not in these steps)
+### 11.7 The quad launch
 
-Build this only when a program needs real neighbour values: an image sample with implicit LOD, quad DPP, or a compare under WQM that stops at `HELPER_MASK`.
+Built in §12.4 step 91, for a program that needs real neighbour values: an `image_sample` whose coordinates are computed, a derivative taken with `ds_swizzle_b32` or DPP, or a compare under `s_wqm`, which §11.2 stops at `HELPER_MASK`.
 
-- **Interpreter.** Add `Wave64::part(first, count)`. `alone(l) = part(l, 1)` and `quad(q) = part(4q, 4)`. `packing_difference` gains `group: usize`, and existing callers pass 1. Rule 2 allows a source inside the launched lanes.
-- **Emitter.** `lower_quad` with `HELD = 4`, chosen only for programs that need it.
-- **Neighbour inputs.** Each of a quad's four host invocations must build the *same* four-lane wave:
-  - Moving each 32-bit input as two 16-bit integer halves through `ddx_fine` and `ddy_fine` is exact in IEEE arithmetic, because integers below 2^16 subtract exactly.
-  - Reconstructing floats as `b + ddx(b)` is not exact and is rejected.
-  - The other candidate is GS plane equations evaluated `precise` at the four pixel centres.
-- **Must be shown first, on WARP and on the PC's GPU:** derivative exactness, `SV_Coverage` on a D3D helper pixel, and that D3D drops helper UAV writes.
+- **The wave.** `Wave64::quad(q)` is lanes `4q` to `4q + 3` of a wave as a wave of their own, as `alone` is one of them. All four are launched, so none is a helper in §11.2's sense: each has its registers, and EXEC says which were covered. What `s_wqm` widens to is then known, and so is every lane mask. A move between lanes runs if it is the same permutation of each quad (`launch::stays_in_quad`). One that could tell where in its wave the quad lies still stops, as does a mask read as a number.
+- **Which programs.** `container::pixel_entry` lowers for one lane first. If that lowering can stop for want of a neighbour (`Lowered::needs_quad`), the program is lowered again with four (`lower_quad`). Every other program keeps the form and the cost of one lane. An instruction that only a helper lane stops counts where one may be active: after an `s_wqm`, and before the program puts EXEC back from a copy it made earlier (`quad::launched_masks` follows such copies through every path). So the common shape, `s_wqm`, interpolate and sample, EXEC put back, then an alpha test, keeps one lane. A program whose state would be past 2,048 dwords (half the temporary registers Direct3D gives a stage) keeps one lane too, and stops where it needs the others.
+- **The neighbours.** Each of a quad's four host invocations builds the same four-lane wave, runs it, and hands on its own lane's exports. What differs between the four is I, J and whether the pixel is covered. Each is moved as two 16-bit halves through `ddx_fine` and `ddy_fine`, which is exact, as integers below 2^16 subtract exactly in single floats. (Adding a float's derivative to it would not be.) It is done before anything else, in uniform flow, as FXC asks.
+- **A check that it is exact.** Direct3D does not say how quads lie on the target, nor how finely a card subtracts. So a 32-bit mark made from the pixel's place goes the same way, and each invocation compares the four it gets with the four it works out. One that differs stops the pixel, counted as `launch::QUAD_NOT_READ`.
+- **EXEC at launch** is the lanes whose `SV_Coverage` is not 0. It is 0 on a pixel that runs only for its neighbours (the D3D11.3 functional specification, §16.3.2).
 
-The cost is 4 lane runs per host pixel. Measure it with `anaconda-measure` before adopting it (rule 19).
+Assumed, and counted with the barycentrics (`Hatch::InterpolationAssumed`):
+
+- The console's helper pixels hold the I and J the host gives its own, and 0 in a register they never wrote.
+- The console starts the lanes the host calls covered. A pixel that failed an early depth test may count as covered here and not there.
+- A rectangle list's quad on the diagonal is launched as the host draws it: once for each of its two triangles, each with the other's pixels not covered, where the console draws the rectangle as one and starts all four.
+
+Only a program that reads a neighbour's value made outside `s_wqm` could tell the last two; a derivative makes both of its values inside it. An exact launch there needs the rectangle's bounds in the pixel entry.
+
+A stop in one lane stops the whole quad's wave, also one in a pixel that is not covered: each of its pixels is then not drawn, and counted by name.
+
+The cost is four lane runs a host pixel. On a software adapter in the cloud container, for a draw of 1,048,576 pixels, the quad form took 1.9 to 2.1 times the one-lane form's time: 160 against 83 ms for an interpolation, 270 against 126 ms with one image sample, and 503 against 238 ms with 24 adds and multiplies. FXC took 28 percent longer on the two short programs and no longer on the long one. A real card is not measured.
 
 ### 11.8 Build steps
 
@@ -2214,12 +2224,16 @@ for.
   takes the derivatives with `ddx_fine` and `ddy_fine` of the barycentrics
   before anything else, in uniform flow, and stores them
   (`Slot::Derivative`). The interpreter takes the same path when the quad's
-  other lanes are not held. The lowering's rule is static and stricter
+  other lanes are not held. In a wave of whole quads (§11.7) the footprint
+  is the quad's own instead: along x its right pixel's coordinates less its
+  left one's, along y the lower left one's less the upper left one's,
+  whatever they were made from. The one-lane lowering's rule is static and stricter
   (`sample::coordinates`): the sample is in the entry block, I is not
   written before the p1 nor J before the p2, EXEC is not written between
   them and only narrowed between the p2 and the sample. A sample that needs
   a footprint and fails that rule, or has no barycentrics, stops every lane
-  with `launch::LOD_FROM_QUAD`. One through a T# of one level needs none
+  with `launch::LOD_FROM_QUAD`, and a pixel program with such a one is
+  lowered for its quad instead. One through a T# of one level needs none
   when its S#'s anisotropy ratio is 1x, its filters are not the anisotropic
   ones, or `ANISO_OVERRIDE` takes the ratio off for one level.
 - **The level and the taps** (§12.4 step 90; `image::Reads::chosen`). Both
@@ -2278,10 +2292,8 @@ for.
   a level-zero sample and a gather read the base level (with an S# that does
   not move the level) and an `image_sample` those its footprint asks for.
   One a program stores to is not given (`SampleMismatch::Levels`). An
-  `image_sample` whose coordinates are computed from interpolated ones, or
-  that lies past a branch, still stops where it needs a footprint, and so
-  does every such one of a program that is no pixel program. The formats are
-  those of §12.4 steps 83 and 89.
+  `image_sample` of a program that is no pixel program still stops where it
+  needs a footprint. The formats are those of §12.4 steps 83 and 89.
   A program that reads, through a second T#, a texture while it is open for
   unordered access is not given it. A resource whose flags allow both a depth
   target and unordered access is a depth texture on the host, so a store to
@@ -2296,7 +2308,7 @@ for.
 
 1. **SPI input enables.** Read `SPI_PS_INPUT_ENA` and `SPI_PS_INPUT_ADDR` from the motivating pixel's stage record. Is only PERSP_CENTER enabled, so that I is in v0 and J in v1? Are any of linear, centroid, sample, pos or face enabled, which would move I/J?
 2. **Topology and vertex count** of the full-screen (3840×2160) draw: a rectangle list, one large triangle, or a strip? This decides whether step 6's rectangle path or a strip resolution comes first.
-3. **What follows the interp.** After `s_wqm`, does the program compare (VOPC or `v_cmpx`), use a carry-out, sample with implicit LOD, or use DPP before it restores EXEC? Any of these stops at `HELPER_MASK` or rule 2 and pulls §11.7 forward. A survey line (§10) over the title's pixel programs, counting these under WQM, answers it for all of them at once.
+3. **What follows the interp.** After `s_wqm`, does the program compare (VOPC or `v_cmpx`), use a carry-out, sample with implicit LOD, or use DPP before it restores EXEC? Any of these has the program run as its whole quad (§11.7), at four times the lanes. A survey line (§10) over the title's pixel programs, counting these under WQM, answers it for all of them at once.
 4. **M0 and the primitive mask.** Which launch SGPR feeds `s_mov_b32 m0, sN`? Does it match the value the host puts in `PRIM_MASK`? What is its LDS offset and format, and is it ever read as a number?
 5. **LDS parameter layout.** Is the console's P10/P20 setup an fp32 subtraction, or something else (higher precision, or done by SPI)? A captured LDS dump or a known-input draw compared against `setup` would answer this.
 6. **Interpolator rounding.** Do p1/p2 round once (fused), twice, or keep extra precision? This needs a captured frame of a known-input draw, compared against the fused and the two-rounding results.
@@ -8521,7 +8533,7 @@ compute, and drawn from what the waves exported.
 
     **Left out:** coordinates computed from interpolated ones, or read past a
     branch, which still stop where a footprint is needed: they need the
-    quad's other lanes (§11.7); an `image_sample` in a program that is no
+    quad's other lanes (step 91); an `image_sample` in a program that is no
     pixel program, which has no quads; a magnification filter of another
     kind than the minification one, or only one of them anisotropic with a
     ratio above 1x; an S# with a second bias, or a mip
@@ -8549,7 +8561,58 @@ compute, and drawn from what the waves exported.
     it.
 
     **To read from the next run:** `Hatch::SampleFootprintAssumed`, the
-    stops' `LOD_FROM_QUAD` count, which is now of coordinates that are
-    computed or read past a branch, the `textures loaded so far` line for
+    stops' `LOD_FROM_QUAD` count (since step 91 only of footprints that are
+    not finite, mixed filters and programs too large for the quad form), the `textures loaded so far` line for
     whole chains, the frame time, and a picture: wrong levels show as
     shimmer or blur, wrong taps as blur on slanted ground.
+91. Built, the quad launch (§11.7): a pixel program that needs its
+    neighbours' values runs as a wave of its whole 2x2 block. Until now one
+    stopped each pixel that reached a `ds_swizzle_b32` or a DPP move (a
+    derivative the program takes itself), an `image_sample` whose coordinates
+    were computed or read past a branch (`launch::LOD_FROM_QUAD`), or a
+    compare under `s_wqm` (`launch::HELPER_MASK`). Of the 370
+    pipeline descriptions refused in the scene of a long run, 39 stopped at a
+    `ds_swizzle_b32`, 26 of them with no other stop seen.
+
+    - **The interpreter** (`Wave64::quad`, `launch::stays_in_quad`) runs a
+      quad of a wave alone, and the packing check compares its lanes with the
+      whole wave's, as it does for one lane.
+    - **The lowering** (`lower_quad`) is the one emitter's with four lanes
+      held, and the program's text is else the same.
+    - **The pixel entry** gets its neighbours' I, J and coverage through
+      `ddx_fine` and `ddy_fine` of 16-bit halves, and checks by a mark that
+      they came whole.
+    - **The pipelines** (`container::pixel_entry`) take the quad form only
+      where the one-lane form can stop for want of a neighbour (`quad.rs`).
+
+    What is assumed is in §11.7 and counted by `Hatch::InterpolationAssumed`,
+    now also for a pixel that runs its whole quad and interpolates nothing.
+    No switch: each of these programs was stopped before.
+
+    **Left out:** DPP on a float opcode (`v_sub_f32_dpp`, by which one
+    compiler takes a derivative in one instruction), which every wave still
+    refuses; a move out of the quad; a mask read as a number; a rectangle
+    list's exact EXEC on its diagonal; and a cheaper form for a program that
+    needs only a derivative.
+
+    **Proof:** unit tests without the game, on Linux: the interpreter's quad
+    against the whole wave's lanes, each rule of `stays_in_quad`, and 24
+    programs, all the corpus's moves inside a quad and helper programs among
+    them, lowered for a quad. Which programs need their quad: each rule of the masks
+    followed, on straight code, branches and a loop. On a software adapter:
+    the same programs and every sample of computed coordinates give the
+    interpreter's bits, and a draw of a pixel program that uses each way to
+    read a neighbour, on two triangles that cover quads whole and in part,
+    exports the interpreter's bits at each pixel; with one derivative of the
+    exchange spoilt nothing is drawn and the only stop is `QUAD_NOT_READ`.
+    Each rule was taken out in turn and its test seen to fail. The cloud
+    container's software adapter gives a helper pixel a coverage that is not
+    0, against Direct3D's text, so there the draw passes only with the
+    coverage worked out from I and J; WARP in CI runs it as it is. Not run in
+    the game or on a real card.
+
+    **To read from the next run:** the stops' counts of `ds_swizzle_b32`,
+    `HELPER_MASK`, `LOD_FROM_QUAD` and `(quad-not-read)`, which should stay
+    0; which pixel programs take the quad form; and the frame time, as each
+    of their pixels costs four lanes.
+

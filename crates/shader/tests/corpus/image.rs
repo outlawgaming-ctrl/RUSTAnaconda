@@ -2,17 +2,17 @@
 //! and its S# from the worlds' memory and runs over the images the world
 //! is given, textures on the GPU. Encodings by llvm-mc (gfx1030, wave64).
 
-use super::{check, interpreted, memory, ALONE, ENDPGM, STEP_LIMIT};
-use anaconda_shader::{lower_compute, lower_lane, memory_image, Lowered, Region};
+use super::{check, interpreted, memory, quad, ALONE, ENDPGM, QUADS_LAUNCH, STEP_LIMIT};
+use anaconda_shader::{lower_compute, lower_lane, lower_quad, memory_image, Lowered, Region};
 use anaconda_wave::fetch::unorm8;
 use anaconda_wave::float::NAN;
 use anaconda_wave::image::{
-    Image, Texture, CHANNELS, FORM, FORMAT_8_8_8_8_UNORM, IMG_2D, NOT_GIVEN, SAMPLER_FORM, SEL_0,
-    SEL_1, SEL_X, TEX_CLAMP_LAST_TEXEL, TEX_WRAP, XY_FILTER_ANISO_BILINEAR, XY_FILTER_BILINEAR,
-    XY_FILTER_POINT,
+    Image, Texture, CHANNELS, FORM, FORMAT_8_8_8_8_UNORM, IMG_2D, MIP_FILTER_LINEAR, NOT_GIVEN,
+    SAMPLER_FORM, SEL_0, SEL_1, SEL_X, TEX_CLAMP_LAST_TEXEL, TEX_WRAP, XY_FILTER_ANISO_BILINEAR,
+    XY_FILTER_BILINEAR, XY_FILTER_POINT,
 };
 use anaconda_wave::launch::LOD_FROM_QUAD;
-use anaconda_wave::{Error, Wave64, LANES};
+use anaconda_wave::{Error, Wave64, LANES, QUAD_LANES};
 
 /// The image's size in texels: no side is the other's, nor a power of two
 /// both ways.
@@ -292,8 +292,13 @@ fn infinite(mut world: Wave64) -> Wave64 {
 
 /// The S#s each access with one is given through a T# of several levels, by
 /// name.
-const LEVEL_SAMPLERS: [(&str, [u32; 4]); 6] = [
+const LEVEL_SAMPLERS: [(&str, [u32; 4]); 7] = [
     ("the level kept", SAMPLERS[0].1),
+    // The largest `MAX_LOD` and a linear `MIP_FILTER`.
+    ("the footprint's levels", {
+        let [clamps, _, filters, last] = SAMPLERS[0].1;
+        [clamps, 0xfff << 12, filters | MIP_FILTER_LINEAR << 26, last]
+    }),
     ("a clamp not run", SAMPLERS[8].1),
     // `MIN_LOD`, `LOD_BIAS` and `LOD_BIAS_SEC`.
     ("a least level", moving(1, 1)),
@@ -454,23 +459,9 @@ pub fn outcomes() -> Vec<[&'static str; 3]> {
     refused
 }
 
-/// Checks each access through each S# on each world, those of
-/// [`level_worlds`] too, and [`SEVERAL`] on its own, and on some of its
-/// lanes each alone in a wave with no writable memory, as a pixel's or
-/// vertex's is: `run` runs the lowered shader on the states of some waves
-/// with the memory, the launch block and the images of [`named`], and gives
-/// the states back and the texels of each image stored to.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn check_images(
-    mut run: impl FnMut(
-        &Lowered,
-        &[u32],
-        &[u32],
-        &[u32],
-        usize,
-        &[Option<&Image>],
-    ) -> (Vec<u32>, Vec<Vec<[u32; CHANNELS]>>),
-) {
+/// The runs [`check_images`] makes: each access through each S# on each
+/// world, those of [`level_worlds`] too, and [`SEVERAL`] on its own.
+fn runs() -> Vec<(Vec<u32>, String, Wave64)> {
     let mut runs: Vec<(Vec<u32>, String, Wave64)> = Vec::new();
     for access in &ACCESSES {
         for (sampler, words) in access.samplers() {
@@ -496,7 +487,40 @@ pub fn check_images(
     }
     let several = several_worlds().into_iter();
     runs.extend(several.map(|(name, world)| (SEVERAL.to_vec(), name.to_string(), world)));
-    for (program, name, world) in runs {
+    runs
+}
+
+/// Whether `program` samples in some quad of `world` ([`quad::of`]) for the
+/// quad's footprint, which its lanes alone do not have.
+fn samples_by_quad(program: &[u32], world: &Wave64) -> bool {
+    let stops = |mut wave: Wave64| {
+        let ran = interpreted(&mut wave, program, None);
+        matches!(ran, Err(Error::Refused { refusal, .. }) if refusal == LOD_FROM_QUAD)
+    };
+    quad::of(world).into_iter().any(|quad| {
+        let alone = (0..QUAD_LANES).any(|lane| stops(quad.alone(lane)));
+        alone && !stops(quad)
+    })
+}
+
+/// Checks each of [`runs`], and on some of its world's lanes each alone in a
+/// wave with no writable memory, as a pixel's or vertex's is, and, for a
+/// sample that asks for a footprint, on some of its quads: `run` runs the
+/// lowered shader on the states of some waves with the memory, the launch
+/// block and the images of [`named`], and gives the states back and the
+/// texels of each image stored to.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn check_images(
+    mut run: impl FnMut(
+        &Lowered,
+        &[u32],
+        &[u32],
+        &[u32],
+        usize,
+        &[Option<&Image>],
+    ) -> (Vec<u32>, Vec<Vec<[u32; CHANNELS]>>),
+) {
+    for (program, name, world) in runs() {
         let mut compare = |lowered: &Lowered, waves: &[Wave64]| {
             let images = named(lowered, &world);
             let mut left = Vec::new();
@@ -534,6 +558,10 @@ pub fn check_images(
         let mut lanes = ALONE.map(|lane| world.alone(lane));
         lanes.iter_mut().for_each(|wave| wave.writable = false);
         compare(&lower_lane(&program, STEP_LIMIT), &lanes);
+        if samples_by_quad(&program, &world) {
+            let quad_form = lower_quad(&program, STEP_LIMIT, QUADS_LAUNCH);
+            compare(&quad_form, &quad::of(&world));
+        }
     }
 }
 
@@ -623,6 +651,61 @@ pub fn every_store(format: u32, channels: usize) -> (Image, Vec<Wave64>) {
     (image, waves)
 }
 
+/// The byte offset the drawn pixels load their T# at from the address in s0;
+/// their S# is after it.
+pub const T_OFFSET: u32 = 0x20;
+/// The base level in texels of the image the drawn pixels sample.
+pub const IMAGE_SIZE: (u32, u32) = (64, 32);
+/// The last level of that image of several, a texel each way.
+pub const LAST_LEVEL: u32 = 6;
+/// The T# they load: a 2D image of levels 0 to `last_level`, the
+/// identity selects. Only its words matter to the draw: the host checked the
+/// image it binds against them.
+pub fn sampled_t(last_level: u32) -> Texture {
+    Texture {
+        base: 0x40_0000_0000,
+        format: FORMAT_8_8_8_8_UNORM,
+        width: IMAGE_SIZE.0,
+        height: IMAGE_SIZE.1,
+        dst_sel: [0, 1, 2, 3].map(|c| SEL_X + c),
+        base_level: 0,
+        last_level,
+        sw_mode: 0,
+        kind: IMG_2D,
+    }
+}
+
+/// The texels of each level of `t`, row by row: numbers of 24 bits, no two
+/// near ones alike, so a blend rounds at each step and a wrong texel shows.
+pub fn sampled_texels(t: &Texture) -> Vec<Vec<[u32; CHANNELS]>> {
+    let mut n = 0u32;
+    let mut number = || {
+        n += 1;
+        ((n.wrapping_mul(0x9e37_79b9) >> 8) as f32).to_bits()
+    };
+    (0..=t.last_level)
+        .map(|base_level| Texture { base_level, ..*t }.level_size())
+        .map(|(width, height)| {
+            let texels = 0..width * height;
+            texels.map(|_| std::array::from_fn(|_| number())).collect()
+        })
+        .collect()
+}
+
+/// The title's S#: 4 taps at most, aniso bilinear, its levels blended.
+pub const TITLE_SAMPLER: [u32; 4] = [0x400, 0x00c0_0000, 0x18f0_0000, 0];
+
+/// The image of T# `t` whose levels are `texels` ([`sampled_texels`]).
+pub fn sampled_image(t: &Texture, texels: &[Vec<[u32; CHANNELS]>]) -> Image {
+    let (width, height) = t.level_size();
+    Image {
+        t: t.words(),
+        width,
+        height,
+        texels: texels.concat().into(),
+    }
+}
+
 #[test]
 fn an_access_of_several_levels_reads_the_base_level_or_stops() {
     // What the WARP check compares.
@@ -645,7 +728,13 @@ fn an_access_of_several_levels_reads_the_base_level_or_stops() {
                     "a second bias" | "a mip filter not run" => Err(SAMPLER_FORM),
                     _ => Err(LOD_FROM_QUAD),
                 }
-            } else if !["the level kept", "a mip filter not run"].contains(&sampler) {
+            } else if ![
+                "the level kept",
+                "the footprint's levels",
+                "a mip filter not run",
+            ]
+            .contains(&sampler)
+            {
                 Err(SAMPLER_FORM)
             } else if access.samples() && name == "texels" {
                 // The integer -1 is a NaN as a float.
@@ -656,4 +745,37 @@ fn an_access_of_several_levels_reads_the_base_level_or_stops() {
             assert_eq!(ended, want, "{at}");
         }
     }
+}
+
+#[test]
+fn the_samples_checked_in_a_quad_are_those_that_ask_for_its_footprint() {
+    let runs = runs().into_iter();
+    let by_quad = runs.filter(|(program, _, world)| samples_by_quad(program, world));
+    let names: Vec<String> = by_quad.map(|(_, name, _)| name).collect();
+    for name in &names {
+        assert!(name.starts_with("image_sample v[4:7], "), "{name}");
+    }
+    for through in [
+        "anisotropic, between texels",
+        "anisotropic, some lanes between",
+    ] {
+        assert!(
+            names.iter().any(|name| name.ends_with(through)),
+            "{names:#?}"
+        );
+    }
+    // The levels are those the footprint asks for, where the S# lets them be.
+    let sample = ACCESSES.iter().find(|a| a.name.contains("image_sample "));
+    let sample = sample.expect("an image_sample");
+    let sampled = |through: &str| {
+        let worlds = level_worlds(sample).into_iter();
+        let mut of = worlds.filter(|(s, name, _)| (*s, *name) == (through, "between texels"));
+        let (.., world) = of.next().expect(through);
+        assert!(samples_by_quad(&sample.program(), &world), "{through}");
+        quad::of(&world).map(|mut quad| {
+            interpreted(&mut quad, &sample.program(), None).unwrap();
+            quad.vgpr(4, 0)
+        })
+    };
+    assert_ne!(sampled("the level kept"), sampled("the footprint's levels"));
 }

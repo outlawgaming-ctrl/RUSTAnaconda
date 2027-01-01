@@ -69,11 +69,12 @@ use anaconda_pipeline::launch::{
 };
 use anaconda_pipeline::root_signature::Descriptor;
 use anaconda_pipeline::{OPAQUE, TOPOLOGY_TRIANGLE};
+use anaconda_shader::container::PIXEL_LAUNCH;
 use anaconda_shader::{
     assembly, draw_stop_names, lower, lower_compute, lower_compute_shared, lower_lane,
     lower_lane_fetching, lower_lane_with, mesh_stop_names, not_given_stop_slots, triangle,
-    ColourTarget, GroupForm, ImageUse, LaneLaunch, Launch, Linkage, Lowered, PixelLaunch,
-    COMPUTE_REGIONS, STATIC_SHAPE_BYTES,
+    ColourTarget, GroupForm, ImageUse, Launch, Linkage, Lowered, PixelLaunch, COMPUTE_REGIONS,
+    STATIC_SHAPE_BYTES,
 };
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::export::ColourFormat;
@@ -2305,10 +2306,6 @@ fn a_texture_streamed_into_title_memory_reaches_dispatches_and_draws() {
         (once_stored(PAIR_FIRST.into(), DRAW_IMAGES, ZERO, VERTEX_FROM_SGPRS).into_iter())
             .map(by_sample)
             .collect();
-    let interpolated = LaneLaunch {
-        pixel_quads: true,
-        barycentrics: Some(0),
-    };
     let described = Listed {
         pipelines: vec![
             // Run where the second's first channel is 1.
@@ -2326,9 +2323,9 @@ fn a_texture_streamed_into_title_memory_reaches_dispatches_and_draws() {
             ),
             pipeline_launched(
                 &lower_lane(VERTEX_FROM_SGPRS, STEP_LIMIT),
-                &lower_lane_with(&level_pixel(DRAW_IMAGES), STEP_LIMIT, interpolated),
+                &lower_lane_with(&level_pixel(DRAW_IMAGES), STEP_LIMIT, PIXEL_LAUNCH),
                 &PixelLaunch {
-                    barycentrics: interpolated.barycentrics,
+                    barycentrics: PIXEL_LAUNCH.barycentrics,
                 },
             ),
         ],

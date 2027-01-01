@@ -167,7 +167,7 @@ fn every_image_access_leaves_each_wave_and_the_image_as_the_interpreter_does() {
             .zip(levels)
             .map(|(texture, level)| texture.zip(level));
         let heap = table_of_levels(&gpu, &read.collect::<Vec<_>>(), stored);
-        if lowered.layout.lanes() == 1 {
+        if lowered.layout.lanes() < LANES {
             let root = &roots[0];
             let states = run(
                 &gpu,

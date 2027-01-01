@@ -336,6 +336,10 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   §7.18.10 and §7.18.11, and the 0.5 ULP of an addition and a
   multiplication against the 1 ULP of a reciprocal and a root (§3.1.3.1,
   §3.1.3.2), and the error a logarithm may have (§22.10.8).
+- Use, for a pixel program run with its whole quad (`crates/shader/src`,
+  docs/shader-draw-form.md §11.7): the input coverage is 0 on a pixel that
+  runs only for its neighbours (§16.3.2), and the fine derivatives are the
+  differences along the pixel's own row and column (§22.5.4, §22.5.5).
 - Use, for the typed buffer loads in `crates/wave/src/memory.rs` and
   `crates/shader/src/prelude.hlsl` (docs/shader-draw-form.md §12.4
   step 5), the same copy read again on 2026-12-07: integer conversions

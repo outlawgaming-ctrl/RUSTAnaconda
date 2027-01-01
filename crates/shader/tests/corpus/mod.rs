@@ -8,9 +8,10 @@
 pub mod compute;
 pub mod image;
 pub mod mesh;
+pub mod quad;
 
 use anaconda_measure::{Hatch, HatchTally};
-use anaconda_rdna::{decode_wave, Wave};
+use anaconda_rdna::{decode_wave, Instruction, Wave};
 use anaconda_shader::{
     give_images, lower, lower_compute, lower_fetching, lower_lane, lower_lane_fetching,
     lower_lane_with, memory_image, LaneLaunch, Lowered, Region, Stop,
@@ -1540,17 +1541,25 @@ pub fn lone_worlds() -> Vec<Wave64> {
 }
 
 /// Whether `program`, run from dword 0 until a word does not decode, has
-/// an instruction a wave given writable memory runs or refuses otherwise
-/// than one whose memory is read-only: a store, an atomic, `s_barrier`.
-fn writes(program: &[u32]) -> bool {
+/// an instruction that `is`.
+fn has(program: &[u32], is: impl Fn(&Instruction) -> bool) -> bool {
     let mut at = 0;
     while let Ok((inst, dwords)) = decode_wave(program, at, Wave::Wave64) {
-        if Wave64::writable_refusal(&inst) != Wave64::refusal(&inst) {
+        if is(&inst) {
             return true;
         }
         at += dwords;
     }
     false
+}
+
+/// Whether `program` has an instruction a wave given writable memory runs
+/// or refuses otherwise than one whose memory is read-only: a store, an
+/// atomic, `s_barrier`.
+fn writes(program: &[u32]) -> bool {
+    has(program, |inst| {
+        Wave64::writable_refusal(inst) != Wave64::refusal(inst)
+    })
 }
 
 /// The programs of [`programs`] a compute program's lowering
@@ -1811,13 +1820,22 @@ pub fn pixel_worlds() -> Vec<Wave64> {
         .collect()
 }
 
-/// How each of [`HELPER_PROGRAMS`] ends on each of [`pixel_worlds`] on
-/// the interpreter: run whole, or the refusal it stops with.
-pub fn helper_outcomes() -> Vec<Result<(), Refusal>> {
+/// How a pixel's lane, and its quad, are lowered.
+pub const QUADS_LAUNCH: LaneLaunch = LaneLaunch {
+    pixel_quads: true,
+    barycentrics: None,
+};
+
+/// How each of `programs` ends on each of `worlds` on the interpreter: run
+/// whole, or the refusal it stops with.
+pub fn outcomes<'a>(
+    programs: impl IntoIterator<Item = &'a [u32]>,
+    worlds: &[Wave64],
+) -> Vec<Result<(), Refusal>> {
     let mut outcomes = Vec::new();
-    for program in HELPER_PROGRAMS {
-        for mut wave in pixel_worlds() {
-            outcomes.push(match wave.run(program, u64::from(STEP_LIMIT)) {
+    for program in programs {
+        for world in worlds {
+            outcomes.push(match interpreted(&mut world.clone(), program, None) {
                 Ok(_) => Ok(()),
                 Err(Error::Refused { refusal, .. }) => Err(refusal),
                 Err(other) => panic!("{other}"),
@@ -1831,18 +1849,29 @@ pub fn helper_outcomes() -> Vec<Result<(), Refusal>> {
 /// interpreter and lowered for a pixel's lane
 /// ([`lower_lane_with`]), and compares them as [`check_all`] does.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn check_helpers(mut run: impl Run) {
-    let alone = pixel_worlds();
+pub fn check_helpers(run: impl Run) {
+    check_pixels(HELPER_PROGRAMS, lower_lane_with, &pixel_worlds(), run);
+}
+
+/// How a program is lowered for a pixel: its lane, or its quad.
+type LowerPixel = fn(&[u32], u32, LaneLaunch) -> Lowered;
+
+/// Runs each of `programs` on the pixel `worlds`, on the interpreter and
+/// lowered by `lower`, and compares them as [`check_all`] does.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn check_pixels(
+    programs: impl IntoIterator<Item = impl AsRef<[u32]>>,
+    lower: LowerPixel,
+    worlds: &[Wave64],
+    mut run: impl Run,
+) {
     let memory = memory();
     let image = memory_image(&memory);
     let region = Region::of(&memory);
-    let pixel = LaneLaunch {
-        pixel_quads: true,
-        ..LaneLaunch::default()
-    };
-    for program in HELPER_PROGRAMS {
-        let lane_form = lower_lane_with(program, STEP_LIMIT, pixel);
-        check(&lane_form, program, &alone, &image, region, None, &mut run);
+    for program in programs {
+        let program = program.as_ref();
+        let lowered = lower(program, STEP_LIMIT, QUADS_LAUNCH);
+        check(&lowered, program, worlds, &image, region, None, &mut run);
     }
 }
 
