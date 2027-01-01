@@ -6,7 +6,8 @@
 //! thread runs one console wave, lane by lane, so the result is the same on
 //! every host: no host wave size, lane order or driver decides it. A lane
 //! mask is a pair of dwords, the two wave32 halves of design §3, and each
-//! instruction reads every lane before it writes one.
+//! instruction reads every lane before it writes one. [`lower_sized`] does
+//! the same with a program of waves of 32 lanes, whose masks are one dword.
 //!
 //! The shader is exact or it stops: it does what `anaconda-wave` does for
 //! every instruction that crate runs, by that crate's own operand rules,

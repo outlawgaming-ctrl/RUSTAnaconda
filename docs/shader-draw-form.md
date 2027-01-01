@@ -8066,11 +8066,11 @@ compute, and drawn from what the waves exported.
     **Refused by name:** a launch word not read, one whose user SGPR count
     is not the record's, one that asks for scratch memory's offset or the
     group's size in an SGPR, one of the undefined count of thread numbers
-    (all `ComputeUndescribed`; none of the 2,682 has one); a group of more
-    than one dimension whose record is marked as of waves of 32 lanes
-    (`ComputeUndescribed`, 225 programs, 108 of them among the scene's 348);
-    a group of more than 256 threads (`ComputeGroupShared`, 54 programs, as
-    before); a dispatch of more than 131,072 groups in all
+    (all `ComputeUndescribed`; none of the 2,682 has one); until step 88, a
+    group of more than one dimension whose record is marked as of waves of 32
+    lanes (`ComputeUndescribed`, 225 programs, 108 of them among the scene's
+    348); a group of more than 256 threads (`ComputeGroupShared`, 54
+    programs, as before); a dispatch of more than 131,072 groups in all
     (`ComputeGroups`). No switch and no new hatch.
 
     **The mark of 32 lanes** is the low half of the dword at +0x14: 0x20 in
@@ -8078,17 +8078,16 @@ compute, and drawn from what the waves exported.
     seen to stop at a 32-bit EXEC operation has it and none without it does;
     no document names it. Such a program read as waves of 64 lanes can be
     wrong with no stop: a compare writes two SGPRs where it means one. So
-    the 225 stay refused, by this name, until a step runs waves of 32 lanes.
-    The 1,300 of one dimension that have the mark got an entry before this
-    step and still run as waves of 64 lanes, which nothing counts: that step
-    must settle them too.
+    this step refused the 225 by this name, and left the 1,300 of one
+    dimension that have the mark, which got an entry before it, running as
+    waves of 64 lanes. Step 88 runs them all as waves of 32 lanes.
 
     **Limits.** By the scene notes' count only 10 of the 982 need nothing
     else: the others go on to stop or be refused for images, a second root
-    table or waves of 32 lanes. The cost of 450 passes on a graphics card is
-    not measured. An execute may now hold 14 times the passes it could, in
-    lists of at most as many as before, so a frame may take much longer, and
-    one list past the driver's limit is not ruled out.
+    table or, until step 88, waves of 32 lanes. The cost of 450 passes on a
+    graphics card is not measured. An execute may now hold 14 times the
+    passes it could, in lists of at most as many as before, so a frame may
+    take much longer, and one list past the driver's limit is not ruled out.
 
     Proof: unit tested: each lane's numbers over partial, whole and several
     waves; the numbers given only as the record asks; each refusal above;
@@ -8118,3 +8117,96 @@ compute, and drawn from what the waves exported.
     dispatch: groups [x, y, z] in n passes` lines, any `the launch ring has
     no room` line, the count of split lists, and the group and thread
     numbers the launch line of each compute program now names.
+88. Built, programs marked for waves of 32 lanes run as such waves. The low
+    half of the dword at +0x14 of a stage's record is 0x20 in 1,531 of run
+    334's 2,682 compute programs and in 904 of its 8,522 pixel programs, and
+    0 in the rest of both. Of the compute ones, 225 of more than one
+    dimension were refused for it (step 82), 1,300 of one dimension ran as
+    waves of 64 lanes, as every pixel did, and 6 have more than 256 threads a
+    group. Read as a wave of 64 lanes such a program can be wrong with no
+    stop: a compare writes two SGPRs where the program means one, and so
+    overwrites the next.
+
+    **The rule.** `Evidence::marked_wave` reads the mark: 0x20 is a wave of
+    32 lanes and 0 one of 64. The size goes with a group's form
+    (`GroupForm::wave`), a pixel's launch (`LaneLaunch::wave`) and each
+    decoded instruction, and the interpreter and the lowering both ask it
+    wherever it changes a meaning. In a wave of 32 lanes:
+    - a lane mask is one SGPR, of any number: what a compare writes, a
+      select reads and a carry takes and gives. VCC is its low half alone,
+      for `vccz` too, and its high half is an ordinary register;
+    - the EXEC operations are the twelve 32-bit ones, `s_and_saveexec_b32`
+      and the others, and EXEC's upper half stays 0;
+    - `v_readlane_b32` and `v_writelane_b32` take their lane modulo 32;
+    - a group has one wave for each 32 threads, so up to eight, and the last
+      one starts with the lanes of the threads left;
+    - an image sample in a pixel keeps its footprint when EXEC is narrowed
+      by `s_and_b32` of its one dword, and loses it when a 32-bit EXEC
+      operation may widen it.
+
+    The other lane operations (DPP, `v_permlane16`, `ds_swizzle_b32`,
+    `s_wqm_b32`) already work inside 32 lanes or on one dword. The reports,
+    the survey and the slots a dispatch writes through follow the size too.
+
+    **What ran before.** A program without the mark keeps its text byte for
+    byte: 22,359 texts of 798 programs, in every form and entry, are equal to
+    the ones made before this step, and so are the interpreter's results. The
+    text of each marked program changes, so up to 1,525 compute and 904 pixel
+    entries miss the DXC folder and the driver's cache once.
+
+    **Refused by name:** an instruction that names EXEC's upper half, or
+    EXEC as two dwords, in a wave of 32 lanes ("EXEC's upper half in a wave
+    of 32 lanes"), as no document says what a read of it gives; a 64-bit EXEC
+    operation there, and a 32-bit one in a wave of 64 lanes, as an opcode not
+    run; a `ds_permute_b32` or `ds_bpermute_b32` whose address names a lane
+    past the wave; and a compute or pixel record whose mark is neither 0 nor
+    0x20 ("marked 0x.., no known wave size", `ComputeUndescribed` for a
+    compute program; no record of either stage in run 334 has one). Still
+    refused are the 6 marked programs of more than 256 threads a group.
+
+    **The mark is a correlation.** No document names the field. Each of the
+    551 compute programs of run 334 seen to stop at a 32-bit EXEC operation
+    has it and none without it does, and the public LLVM AMDGPU usage
+    document has a flag of each program for waves of 32 lanes, so a size a
+    program is what the GPU family takes. `Hatch::ComputeLaunchAssumed`, which
+    every made dispatch counts, lists it among its assumptions, and a made
+    draw whose pixel is so marked counts `Hatch::InterpolationAssumed`, the
+    hatch of a pixel's assumed launch. No new hatch and no switch.
+
+    **Limits.** Vertex and primitive records are not asked for the mark: none
+    of run 334's 7,847 has 0x20. A pixel that reads VCC's high half as a
+    number stays refused as a lane mask read as a number, though in a wave of
+    32 lanes it is an ordinary register. A marked group of 33 to 256 threads
+    has up to twice as many waves as before, and so up to twice the scalar
+    work: on the software device below, 20,000 groups of 64 threads took
+    54 ms in waves of 32 lanes and 48 in waves of 64, and of 32 threads 28
+    and 44. Neither is measured on a graphics card.
+
+    Proof: unit tested: each rule above; the lowered text and its stops
+    against the interpreter's in whole waves, lanes alone and pixels with
+    helper lanes; passes of groups of 16 to 256 threads, in x and in y and z;
+    the records with each mark, in the entries, the reports, the log lines
+    and the slots; and the flag of a draw. Seen failing, one rule at a time,
+    61 in all: each place above that asks the size asking for 64 lanes instead,
+    each refusal let through, the refusals of EXEC's upper half given in
+    waves of 64 lanes too, a mark taken for the wrong size, a second lowering
+    of one program forgetting its size, and the flag and the log lines
+    without the size. Five rules of the shader's text show only when it runs,
+    and were seen failing on the software device. Run on a software Vulkan
+    device in a container, not on a graphics card: 816 programs in whole
+    waves of 32 lanes, the 171 of them whose instructions follow the size as
+    lanes alone too, ten pixel programs with helper lanes, 48 writing
+    programs, and the passes, with each register, the memory and the stops as
+    the interpreter's. Left out there: four programs of signed atomics, which
+    its compiler turns into unsigned ones in waves of both sizes. Written for
+    WARP and not yet run there: the same 171 programs in both forms, the
+    helper programs, and the passes compiled by FXC and by DXC. The one line
+    that hands a dispatch's size to the check of its table slots is compiled
+    for Windows only, and no test sees it.
+    Not run in the game. To read from the next run: how far
+    `ComputeUndescribed` falls (225 programs fewer); which stops name EXEC's
+    upper half, and how many marked programs have none, as such a stop, a
+    64-bit EXEC operation in a marked program or a 32-bit one in an unmarked
+    one speaks against the reading of the mark; whether `s_and_saveexec_b32`
+    is gone from the survey lines; and the `waves of 32 lanes` on the launch
+    and draw lines.
