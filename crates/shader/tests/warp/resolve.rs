@@ -2239,7 +2239,15 @@ fn a_dispatch_stores_to_an_image_of_each_shape_and_the_next_reads_it() {
     // slices stored to, those read where less was, and what is there: in an
     // array, of its second half of the threads alone.
     let second_half = (GROUP_LANES / 2 + 1..=GROUP_LANES).sum();
-    for (shape, accesses, stored, apart, left) in [
+    let mut seen = Vec::new();
+    let images = [
+        (
+            Shape::Volume,
+            [[0xf020_1110, 0x000a_0401], [0xf000_1110, 0x000a_0401]],
+            (1, [0, 2]),
+            (0, [0, 4]),
+            0,
+        ),
         (
             Shape::Line,
             [[0xf020_1100, 0x000a_0400], [0xf000_1100, 0x000a_0400]],
@@ -2261,7 +2269,8 @@ fn a_dispatch_stores_to_an_image_of_each_shape_and_the_next_reads_it() {
             (1, [2, 2]),
             second_half,
         ),
-    ] {
+    ];
+    for (n, (shape, accesses, stored, apart, left)) in images.into_iter().enumerate() {
         let [store, load] = accesses;
         let mut storing = at_a_texel_each(IMAGES_IN_TABLE, store);
         storing.push(0xbf81_0000); // s_endpgm
@@ -2348,17 +2357,19 @@ fn a_dispatch_stores_to_an_image_of_each_shape_and_the_next_reads_it() {
             let level_0 = Readback::of_state::<CHANNELS>(&gpu, &made, held);
             let texels = level_0.iter().enumerate();
             let left: Vec<_> = texels.filter(|(_, texel)| **texel != [0; 4]).collect();
-            let some = &left[..left.len().min(8)];
-            assert!(
-                left.is_empty(),
-                "{} of {}: {some:x?}",
-                left.len(),
-                level_0.len()
-            );
+            if !left.is_empty() {
+                let texel = |(n, texel): &(usize, &[u32; CHANNELS])| {
+                    format!("{},{},{}:{texel:x?}", n % 64, n / 64 % 64, n / 4096)
+                };
+                let left: Vec<_> = left.iter().map(texel).collect();
+                seen.push(format!("image {n}: {} {}", left.len(), left.join(" ")));
+                continue;
+            }
         }
         assert_eq!(counted(title.execute(&apart)), (1, 1, 0), "{shape:?}");
         assert_eq!(sum(), all + left, "{shape:?}");
     }
+    assert!(seen.is_empty(), "{seen:#?}");
 }
 
 /// Bytes of a 64 KiB tile.
