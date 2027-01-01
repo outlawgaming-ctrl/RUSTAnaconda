@@ -1,6 +1,6 @@
 //! Where a program's scalar values come from (docs/shader-draw-form.md §10;
 //! the shader resources plan, D2 and D5). A report, but for one use:
-//! lowering reads it for an image sample's T# and S# ([`image_sources`],
+//! lowering reads it for an image access's T# and S# ([`image_sources`],
 //! docs/shader-draw-form.md §11.10).
 //!
 //! One dataflow pass over the cases a survey reaches gives each SGPR dword,
@@ -748,9 +748,9 @@ fn site_dwords(sites: &BTreeMap<usize, usize>) -> Vec<usize> {
     sites.keys().copied().collect()
 }
 
-/// Where the image sample at dword `at` of `cases` (a lowering's) loads
+/// Where the image access at dword `at` of `cases` (a lowering's) loads
 /// its T#, from SGPR `texture` on, and the S# words it reads from SGPR
-/// `sampler` on, by the pass: the T# must be one scalar load's run of
+/// `sampler` on, if it reads one, by the pass: the T# must be one scalar load's run of
 /// eight dwords whose address is static and whose base is a launch SGPR
 /// pair, or a launch SGPR and a constant 0 high half
 /// ([`DESCRIPTOR_NOT_TRACED`] otherwise); every S# dword must be a
@@ -759,8 +759,8 @@ pub(crate) fn image_sources(
     cases: &BTreeMap<usize, Reached>,
     at: usize,
     texture: usize,
-    sampler: usize,
-) -> Result<(ImageSite, [u32; 4]), Refusal> {
+    sampler: Option<usize>,
+) -> Result<(ImageSite, Option<[u32; S_DWORDS]>), Refusal> {
     let sites = sites_of(cases);
     let states = flow(cases, &sites);
     let site_dwords = site_dwords(&sites);
@@ -783,6 +783,9 @@ pub(crate) fn image_sources(
         })
     });
     let site = loaded.ok_or(DESCRIPTOR_NOT_TRACED)?;
+    let Some(sampler) = sampler else {
+        return Ok((site, None));
+    };
     let s = tuple(sampler, S_DWORDS).ok_or(SAMPLER_SOURCE)?;
     let words: Vec<u32> = s
         .iter()
@@ -792,7 +795,7 @@ pub(crate) fn image_sources(
         })
         .collect();
     let words = words.try_into().map_err(|_| SAMPLER_SOURCE)?;
-    Ok((site, words))
+    Ok((site, Some(words)))
 }
 
 /// Where a descriptor was loaded whole ([`loaded_whole`]): off the launch

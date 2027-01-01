@@ -2222,9 +2222,20 @@ bilinear when the footprint is isotropic), wrap or clamp per axis.
   failure drops the draw (`Unresolved::Image`, logged once a
   description). A texture no made draw drew to counts
   `Hatch::PlaceholderTexture`.
-- **Shortcuts.** One image a program; pixel entries only (a vertex
-  program that samples is refused, `DrawError::VertexImage`); bilinear
-  only; a fixed heap of 64 views kept for the run.
+- **The other accesses** (§12.4 step 84). `image_sample_lz`,
+  `image_gather4_lz`, `image_load` and `image_store` go through the same
+  passes, header and refusals, and look at no footprint. The sample blends
+  as above; the gather gives the channel its dmask names of the same four
+  texels, whatever the filter, lower left, lower right, upper right, upper
+  left. The load reads the texel its integers name, 0 past an edge. The
+  store declares the image `RWTexture2D<float4>` at u10
+  (`WRITABLE_IMAGE_REGISTER`) in its place, and writes each active lane's
+  texel, lowest lane first, each channel the step of 1/255 nearest it and
+  0 where the dmask names none; past an edge it writes nothing.
+- **Shortcuts.** One image access a program; pixel entries only (a vertex
+  or compute program with one is refused, `DrawError::VertexImage` and
+  `ComputeImage`); bilinear only; one level; a fixed heap of 64 views kept
+  for the run.
 
 ### 11.9 Open questions that need a run on the PC
 
@@ -3141,7 +3152,7 @@ compute, and drawn from what the waves exported.
    not run (its T# not traced, or point-filtered) still stops the wave by
    its own name. A traced bilinear sample is lowered, and a compute
    program with one is refused whole at pipeline creation as
-   `ComputeImage` ("a compute program samples an image"), before any
+   `ComputeImage` ("a compute program reads or writes an image"), before any
    slot is checked. So the acceptance run looks for both
    `ComputeDescriptor` and that refusal for the program. A dispatch is also given up to three memory regions
    (`COMPUTE_REGIONS`), not two: `dispatch_regions` gives the table's
@@ -7831,3 +7842,55 @@ compute, and drawn from what the waves exported.
     it. No test: there is no new logic. Not run in the game. To read from
     the next run: the Rust heap on the memory line of frame 40, 1,120 to
     1,188 MiB in runs 335, 336 and 338, lower by about 115.
+84. Built, `image_load`, `image_store`, `image_sample_lz` and
+    `image_gather4_lz` of a 2D image of one level, in the interpreter
+    (`anaconda_wave::image`) and the lowering (§11.10). In run 82's survey
+    they are most of the title's image instructions, and most name each
+    address VGPR apart, so that form is run too, for `image_sample` as well.
+
+    What each does is the RDNA 2 guide's; where the guide is silent the rule
+    is D3D's, assumed to be the console's and not checked on hardware: a load
+    past an edge reads 0 (then the T#'s selects), a store there writes
+    nothing, a stored channel is the format's nearest step, and the order of
+    a gather's texels (CREDITS.md). Lanes that store to one texel write lowest
+    first, which is the interpreter's choice, as for a buffer's stores. So
+    each of them counts `Hatch::ShaderApproximate`. Nothing new is skipped or
+    forced. A gather looks at no filter; a level-zero sample whose two
+    filters differ in kind is refused, as which of them level 0 takes is not
+    established. A compute group's waves share the image as they share their
+    memory (`anaconda_wave::group`).
+
+    Refused by name: a load or store without `unorm` (none was logged), of
+    another format than 8_8_8_8_UNORM, of a T# of several levels
+    (`image::LEVELS`), a store in a wave without writable memory
+    (`store::READ_ONLY`) or through selects other than x, y, z, w
+    (`store::STORE_SELECT`). A vertex program's accesses behind its fetch
+    call are lowered as any other's: they, and an `image_sample` there before
+    this step, were passed over without a stop until the review found it.
+
+    **What the title sees before step 87.** A program still has one image
+    access, the first by dword, and a vertex or compute entry none (§11.10).
+    A vertex or compute program whose first access is one of these four, or an
+    `image_sample` with its addresses apart, was made before and stopped its
+    lanes there; it is now refused whole by name (`DrawError::VertexImage`,
+    `ComputeImage`), unless its T# is not traced or its S# not taken, which
+    still stop the lanes. A pixel program whose first access is one of them
+    no longer lowers an `image_sample` after it. So step 87 follows at once.
+
+    **Left out:** 3D, array and multisampled images, several levels,
+    `image_load_mip`, the `_l`, `_b`, `_c` and `_o` forms, 16-bit addresses
+    and data, point filters in the lowering, and the formats other than
+    8_8_8_8_UNORM, which step 83 begins.
+
+    Proof: unit tested in the interpreter (each access inside and past each
+    edge, selects, dmask, NSA addresses, data ending at v255, the steps a
+    store rounds to, lane order, each refusal writing nothing) and the
+    lowering (the image declared read or written, what is counted, no
+    footprint looked at). Eleven programs of the corpus on ten waves each,
+    every register and the whole texture compared with the interpreter's:
+    run in a container by the real FXC on a software adapter, and written for
+    WARP. Seen failing there: a gather's point filter refused, a footprint
+    asked of a level-zero sample, a gather's order, a store without the half
+    step, a load's and a store's channels taken by position, the T# not
+    compared, the second address taken from the next VGPR, and stores highest
+    lane first. Not run in the game.

@@ -43,12 +43,12 @@ use anaconda_rdna::{
 };
 use anaconda_wave::access::{vgpr, LaneSource, Register, Source, DWORD_BITS};
 use anaconda_wave::export::{Plan, REPEATED};
-use anaconda_wave::fetch::{self, unorm8_table, Format, FETCH_RANGE, UNORM8_VALUES};
+use anaconda_wave::fetch::{self, unorm8_table, Format, FETCH_RANGE, UNORM8_MAX, UNORM8_VALUES};
 use anaconda_wave::float::{self, Basis};
 use anaconda_wave::image::{
-    Filter, ImageGather, ImageSample, ImageSite, CHANNELS, DEPTH_COMPARE_FUNC, DEPTH_COMPARE_NEVER,
-    DERIVATIVES, GATHER_NOT_GIVEN, GATHER_TEXELS, NOT_GIVEN as IMAGE_NOT_GIVEN, SAMPLER_FORM,
-    TEX_WRAP,
+    Filter, ImageAccess, ImageGather, ImageOp, ImageSite, CHANNELS, DEPTH_COMPARE_FUNC,
+    DEPTH_COMPARE_NEVER, DERIVATIVES, GATHER_NOT_GIVEN, GATHER_TEXELS,
+    NOT_GIVEN as IMAGE_NOT_GIVEN, SAMPLER_FORM, TEX_WRAP,
 };
 use anaconda_wave::input::{interpolation_op, Interpolated, Param, Read, NOT_THE_PRIM_MASK};
 use anaconda_wave::jump::{
@@ -466,14 +466,16 @@ pub(crate) struct Emitter<'a> {
     /// Whether the waves are a pixel's, with helper lanes in the launched
     /// lanes' quads (`Wave64::pixel_quads`).
     pub(crate) pixel_quads: bool,
-    /// What is known of each image sample, by dword, once a first
+    /// What is known of each image access, by dword, once a first
     /// lowering found them (`crate::sample::facts`); `None` in that first
     /// lowering, which only notes that there is one ([`Emitter::samples`]).
     pub(crate) images: Option<BTreeMap<usize, Result<Traced, Refusal>>>,
-    /// Whether an image sample was met with no facts to lower it by.
+    /// Whether an image access was met with no facts to lower it by.
     pub(crate) samples: bool,
-    /// Where the T# of the program's lowered image sample is loaded from.
+    /// Where the T# of the program's lowered image access is loaded from.
     pub(crate) image_site: Option<ImageSite>,
+    /// Whether that image is stored to, not read.
+    pub(crate) image_written: bool,
     /// The VGPR a pixel's wave is launched with I in, J in the next, if
     /// any (`crate::LaneLaunch::barycentrics`).
     pub(crate) barycentrics: Option<u8>,
@@ -533,6 +535,7 @@ impl<'a> Emitter<'a> {
             images: None,
             samples: false,
             image_site: None,
+            image_written: false,
             barycentrics: None,
             writable: false,
             regions: COMPUTE_REGIONS_FIRST,
@@ -728,7 +731,7 @@ impl<'a> Emitter<'a> {
             },
             Encoding::Mimg => match ImageGather::of(inst, name) {
                 Ok(gather) => Some(self.image_gather(&gather)),
-                Err(_) => self.image_sample(at, inst, name),
+                Err(_) => self.image_access(at, inst, name),
             },
             _ => None,
         };
@@ -1375,12 +1378,16 @@ impl<'a> Emitter<'a> {
     /// ([`NOT_GIVEN`](anaconda_wave::image::NOT_GIVEN)), whose image the
     /// host checked holds one level of the T#'s size and format; for an
     /// anisotropic S#, each lane's footprint from its coordinates'
-    /// analytic gradients (`launch::LOD_FROM_QUAD`); then each lane's
-    /// bilinear sample ([`image_lane`]), a NaN coordinate or one too large
-    /// to snap refused (`float::NAN`). The T# is assumed to select x, y, z
-    /// and w, which the host's check makes sure of.
-    fn image_sample(&mut self, at: usize, inst: &Instruction, name: &str) -> Option<Body> {
-        let sample = ImageSample::of(inst, name).ok()?;
+    /// analytic gradients (`launch::LOD_FROM_QUAD`), in an `image_sample`
+    /// alone; then each lane's bilinear blend ([`BLENDED`]) or gathered
+    /// texels at its taps ([`bilinear_taps`]), a NaN coordinate or one too
+    /// large to snap refused (`float::NAN`), or the texel its integer
+    /// coordinates name, 0 past the image's edge. A store writes each active
+    /// lane's texel once nothing refused ([`Emitter::texels_stored`]). The
+    /// T# is assumed to select x, y, z and w, which the host's check makes
+    /// sure of.
+    fn image_access(&mut self, at: usize, inst: &Instruction, name: &str) -> Option<Body> {
+        let access = ImageAccess::of(inst, name).ok()?;
         let Some(images) = &self.images else {
             self.samples = true;
             return Some(Body::default());
@@ -1396,12 +1403,13 @@ impl<'a> Emitter<'a> {
             Some(Err(refusal)) => return Some(static_stop(*refusal)),
             None => return Some(static_stop(DESCRIPTOR_NOT_TRACED)),
         };
-        match traced.sampler.check() {
-            Ok(Filter::Bilinear) => {}
-            Ok(Filter::Point) => return Some(static_stop(FILTER_NOT_LOWERED)),
-            Err(refusal) => return Some(static_stop(refusal)),
+        match traced.sampler.map(|sampler| sampler.check(access.op)) {
+            None | Some(Ok(Filter::Bilinear)) => {}
+            Some(Ok(Filter::Point)) => return Some(static_stop(FILTER_NOT_LOWERED)),
+            Some(Err(refusal)) => return Some(static_stop(refusal)),
         }
         self.image_site = Some(traced.site);
+        self.image_written = access.op == ImageOp::Store;
         self.cost.lane_loops += 1;
         self.approximate.push(inst.info.name);
         let mut refusals = vec![IMAGE_NOT_GIVEN];
@@ -1409,12 +1417,13 @@ impl<'a> Emitter<'a> {
             .map(|i| {
                 format!(
                     "ld({}u) == launch[LAUNCH_IMAGE_WORDS + {i}u]",
-                    sample.texture + i
+                    access.texture + i
                 )
             })
             .collect();
         let mut gate = String::new();
-        if traced.sampler.anisotropic() {
+        let footprint = access.op == ImageOp::Sample;
+        if footprint && traced.sampler.is_some_and(|sampler| sampler.anisotropic()) {
             refusals.push(LOD_FROM_QUAD);
             // shortcut: a pixel wave holding whole quads would take the
             // footprint from them; no lowering launches one.
@@ -1429,26 +1438,46 @@ impl<'a> Emitter<'a> {
                 }
             };
         }
-        refusals.push(float::NAN);
-        let lane = image_lane(
-            &mut self.layout,
-            &sample,
-            traced.sampler.clamp,
-            refusals.len(),
-        );
-        let mut commit = String::new();
-        let channels = (0..CHANNELS).filter(|c| sample.dmask >> c & 1 == 1);
-        for i in 0..channels.count() {
-            commit += &format!(
-                "write_loaded({}u, {}u, exec);\n",
-                self.layout.vgpr(sample.vdata + i as u8),
-                i * self.layout.lanes()
-            );
+        let lanes = match traced.sampler {
+            Some(sampler) => {
+                refusals.push(float::NAN);
+                let taps = bilinear_taps(&self.coordinates(&access), sampler.clamp, refusals.len());
+                let texels = if access.op == ImageOp::GatherZero {
+                    self.gathered_texels(&access)
+                } else {
+                    BLENDED.to_string() + &self.texel_loaded(&access)
+                };
+                each_unrefused_lane(&(taps + &texels))
+            }
+            None if access.op == ImageOp::Load => {
+                let place = self.coordinates(&access);
+                // The host reads 0 past an edge (the D3D11.3 functional
+                // specification's `ld`, CREDITS.md).
+                let texel = format!("uint4 bits = asuint(image0.Load(int3({place}, 0)));\n");
+                each_unrefused_lane(&(texel + &self.texel_loaded(&access)))
+            }
+            None => String::new(),
+        };
+        let results = match access.op {
+            ImageOp::Store => 0,
+            ImageOp::GatherZero => usize::from(GATHER_TEXELS),
+            _ => access.channels().count(),
+        };
+        let mut commit: String = (0..results)
+            .map(|i| {
+                format!(
+                    "write_loaded({}u, {}u, exec);\n",
+                    self.layout.vgpr(access.vdata + i as u8),
+                    i * self.layout.lanes()
+                )
+            })
+            .collect();
+        if access.op == ImageOp::Store {
+            commit = self.texels_stored(&access);
         }
         let compute = format!(
-            "uint2 exec = {exec};\nif (nonzero(exec))\n{{\nif (launch[LAUNCH_IMAGE] == 0u || !({}))\n{{\nrefused = 1u;\n}}\nelse\n{{\nuint2 dims = uint2(launch[LAUNCH_IMAGE_SIZE], launch[LAUNCH_IMAGE_SIZE + 1u]);\nfloat2 size = float2(dims);\n{gate}{}}}\n}}\n",
-            compare.join(" && "),
-            each_unrefused_lane(&lane)
+            "uint2 exec = {exec};\nif (nonzero(exec))\n{{\nif (launch[LAUNCH_IMAGE] == 0u || !({}))\n{{\nrefused = 1u;\n}}\nelse\n{{\nuint2 dims = uint2(launch[LAUNCH_IMAGE_SIZE], launch[LAUNCH_IMAGE_SIZE + 1u]);\nfloat2 size = float2(dims);\n{gate}{lanes}}}\n}}\n",
+            compare.join(" && ")
         );
         Some(Body {
             compute,
@@ -2509,17 +2538,15 @@ fn each_unrefused_lane(lane: &str) -> String {
     format!("{{\n[loop] for (uint lane = 0u; lane < HELD; lane++)\n{{\nif (refused == 0u && lane_bit(exec, lane))\n{{\n{lane}}}\n}}\n}}\n")
 }
 
-/// One lane's bilinear image sample (`anaconda_wave::image::bilinear_taps`
-/// along each axis by its clamp, then `bilinear`), in the interpreter's
-/// order of single-float operations, refused as `number` for a NaN
-/// coordinate or one too large to snap; the channels of `sample`'s dmask
-/// into `lane_loaded`, the i-th written at `i * HELD`. The snap to 1/256
-/// is done in integers, which is exact below `SNAP_LIMIT`; the UNORM8
-/// texels give no denormal in the blend, so no flush is needed there.
-fn image_lane(layout: &mut Layout, sample: &ImageSample, clamp: [u32; 2], number: usize) -> String {
-    let [u, v] = [sample.vaddr, sample.vaddr + 1].map(|reg| layout.vgpr(reg));
+/// One lane's taps (`anaconda_wave::image::bilinear_taps` along each axis
+/// by its clamp) at the single-float bits `coordinates`, in the
+/// interpreter's order of single-float operations: their columns `x0` and
+/// `x1`, rows `y0` and `y1`, and weights `w`; refused as `number` for a NaN
+/// coordinate or one too large to snap. The snap to 1/256 is done in
+/// integers, which is exact below `SNAP_LIMIT`.
+fn bilinear_taps(coordinates: &str, clamp: [u32; 2], number: usize) -> String {
     let mut text = format!(
-        "float2 coord = asfloat(uint2(ld({u}u + lane), ld({v}u + lane)));
+        "float2 coord = asfloat({coordinates});
 precise float2 scaled = coord * size - 0.5f;
 uint2 magnitude = asuint(scaled) & 0x7fffffffu;
 bool nan = magnitude.x > 0x7f800000u || magnitude.y > 0x7f800000u;
@@ -2556,7 +2583,14 @@ uint {axis}1 = uint(clamp(first.{axis} + 1, 0, int(dims.{axis}) - 1));
             )
         };
     }
-    text += "float4 t00 = image0.Load(int3(x0, y0, 0));
+    text
+}
+
+/// The blend of the four texels at [`bilinear_taps`]'s taps, into `bits`
+/// (`anaconda_wave::image::bilinear`), in the interpreter's order of
+/// single-float operations. The UNORM8 texels give no denormal in the
+/// blend, so no flush is needed there.
+const BLENDED: &str = "float4 t00 = image0.Load(int3(x0, y0, 0));
 float4 t10 = image0.Load(int3(x1, y0, 0));
 float4 t01 = image0.Load(int3(x0, y1, 0));
 float4 t11 = image0.Load(int3(x1, y1, 0));
@@ -2565,15 +2599,67 @@ precise float4 bottom = t01 + (t11 - t01) * w.x;
 precise float4 texel = top + (bottom - top) * w.y;
 uint4 bits = asuint(texel);
 ";
-    let channels = (0..CHANNELS).filter(|c| sample.dmask >> c & 1 == 1);
-    for (i, c) in channels.enumerate() {
-        let name = ["x", "y", "z", "w"][c];
-        text += &format!(
-            "lane_loaded[{}u + lane] = bits.{name};\n",
-            i * layout.lanes()
-        );
+/// The names of a texel's channels.
+const CHANNEL_NAMES: [&str; CHANNELS] = ["x", "y", "z", "w"];
+
+impl Emitter<'_> {
+    /// The bits of lane `lane`'s two address VGPRs of `access`.
+    fn coordinates(&mut self, access: &ImageAccess) -> String {
+        let [u, v] = access.address.map(|reg| self.layout.vgpr(reg));
+        format!("uint2(ld({u}u + lane), ld({v}u + lane))")
     }
-    text
+
+    /// The channels of `bits` `access`'s dmask names, into `lane_loaded`:
+    /// the i-th written at `i * HELD`.
+    fn texel_loaded(&self, access: &ImageAccess) -> String {
+        let lanes = self.layout.lanes();
+        let channels = access.channels().enumerate();
+        channels
+            .map(|(i, c)| {
+                let (at, name) = (i * lanes, CHANNEL_NAMES[c]);
+                format!("lane_loaded[{at}u + lane] = bits.{name};\n")
+            })
+            .collect()
+    }
+
+    /// The channel `access` gathers of the texels at [`bilinear_taps`]'s
+    /// taps, into `lane_loaded` as [`Emitter::texel_loaded`] does, in the
+    /// order of `anaconda_wave::image`'s gather: lower left, lower right,
+    /// upper right, upper left.
+    fn gathered_texels(&self, access: &ImageAccess) -> String {
+        let lanes = self.layout.lanes();
+        let channel = access.channels().next().map_or("x", |c| CHANNEL_NAMES[c]);
+        let taps = ["x0, y1", "x1, y1", "x1, y0", "x0, y0"]
+            .into_iter()
+            .enumerate();
+        taps.map(|(i, tap)| {
+            let at = i * lanes;
+            format!("lane_loaded[{at}u + lane] = asuint(image0.Load(int3({tap}, 0)).{channel});\n")
+        })
+        .collect()
+    }
+
+    /// The writes of image store `access`: each active lane's texel, lowest
+    /// lane first; the host drops one past an edge and takes the number of a
+    /// number and NaN (the D3D11.3 functional specification's
+    /// `store_uav_typed`, and its min and max, CREDITS.md). Each channel is made the step of 1/255 it is
+    /// nearest here, in the interpreter's order of single-float operations
+    /// (`anaconda_wave::image::stored`), not by the host's conversion, which
+    /// D3D lets be 0.6 of a step off.
+    fn texels_stored(&mut self, access: &ImageAccess) -> String {
+        let mut data = ["0u"; CHANNELS].map(str::to_string);
+        for (i, channel) in access.channels().enumerate() {
+            let reg = self.layout.vgpr(access.vdata + i as u8);
+            data[channel] = format!("ld({reg}u + lane)");
+        }
+        let place = self.coordinates(access);
+        each_active_lane(&format!(
+            "precise float4 steps = floor(saturate(asfloat(uint4({}))) * {UNORM8_MAX:?}f + 0.5f);
+image0[{place}] = steps / {UNORM8_MAX:?}f;
+",
+            data.join(", ")
+        ))
+    }
 }
 
 /// Sub-texel steps a bilinear weight is snapped to, as bits of fraction

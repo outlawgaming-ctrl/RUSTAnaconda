@@ -55,7 +55,9 @@ fn pass(gpu: &GpuContext, lowered: &Lowered, memory: &Memory) -> Vec<u32> {
     let waves = GROUPS as usize * GROUP_WAVES;
     let before = vec![0; waves * lowered.layout.wave_dwords()];
     let image = memory_image(memory);
-    run(gpu, &root, &code, &before, &image, None, &launch, waves)
+    run(
+        gpu, &root, &code, &before, &image, None, &launch, waves, None,
+    )
 }
 
 #[test]
@@ -365,7 +367,12 @@ impl MeshDraw {
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             list.DrawInstanced(GROUP_VERTICES as u32, GROUPS, 0, 0);
         }
-        let pixels = Readback::record(device, &list, &self.target);
+        let pixels = Readback::record(
+            device,
+            &list,
+            &self.target,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+        );
         // SAFETY: as above.
         unsafe {
             for counter in &counters {

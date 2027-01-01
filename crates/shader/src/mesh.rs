@@ -116,7 +116,7 @@ impl Lowered {
     /// and runs it; the state, exports and allocation request included,
     /// stays in `waves` for [`assembly`].
     ///
-    /// A program that samples is refused ([`DrawError::VertexImage`]): the
+    /// A program with an image is refused ([`DrawError::VertexImage`]): the
     /// image is bound for the pixel stage only.
     pub fn mesh_waves(&self) -> Result<String, DrawError> {
         whole_waves(self)?;

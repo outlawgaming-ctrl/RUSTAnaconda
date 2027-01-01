@@ -1,6 +1,7 @@
-//! Image samples: `image_sample` of one level of a 2D image, point or
-//! bilinear filtered (the image sample plan's PR 2 and its second
-//! amendment).
+//! Image accesses: `image_sample`, `image_sample_lz`, `image_gather4_lz`,
+//! `image_load` and `image_store` of one level of a 2D image (the image
+//! sample plan's PR 2 and its second amendment; docs/shader-draw-form.md
+//! §12.4 step 84), their address VGPRs in a run or each named (NSA).
 //!
 //! An image sample names an eight-dword image descriptor (T#) and a
 //! four-dword sampler (S#) in SGPRs. Their fields, by the register layout
@@ -50,7 +51,30 @@
 //! established, so a shader holding a sample is counted as approximate by
 //! the lowering.
 //!
-//! Image gathers: `image_gather4_l` and `image_gather4_l_o` of a 2D image,
+//! `image_sample_lz` samples at level of detail 0. An anisotropic S# then
+//! takes one tap, as one at a given level does (the D3D11.3 spec's
+//! §7.18.11), so no footprint is looked at.
+//!
+//! `image_gather4_lz` gives one channel, the one its dmask names after the
+//! T#'s selects, of the four texels [`bilinear_taps`] names, unblended: to
+//! its data VGPRs the lower left, lower right, upper right, then upper left
+//! one (the spec's §22.4.2; v grows downwards). The S#'s filter is not
+//! looked at.
+//!
+//! `image_load` and `image_store` take their coordinates as unsigned texel
+//! numbers, and no S#. Past the image's edge a load reads 0 in every
+//! channel, before the T#'s selects, and a store writes nothing (the spec's
+//! §22.4.6 and §22.4.9). The RDNA 2 ISA guide gives neither; that the
+//! console does what D3D asks is assumed, not checked on hardware. A store
+//! writes a whole texel: the channels its dmask names from its data VGPRs
+//! in turn and 0 to the others (the guide's table 41), each made the
+//! format's nearest value ([`stored`]). Like a buffer store it runs only in
+//! a wave given writable memory ([`store::READ_ONLY`]), its lanes write in
+//! ascending order, and an instruction whose lanes meet at a texel is
+//! counted in [`Wave64::lane_order_chosen`]. Only the image the wave was
+//! given changes, not the memory it may lie in.
+//!
+//! Assumed gathers: `image_gather4_l` and `image_gather4_l_o` of a 2D image,
 //! channel x only (dmask 0x1), run in a wave given an assumed result
 //! ([`Wave64::gather_assumed`]): each of the four texels gathered is that
 //! value, and no image is read ([`ImageGather`]). A cull program gathers
@@ -58,18 +82,21 @@
 //! wave is given [`FAR_DEPTH`], as if the pyramid hid nothing.
 
 use crate::access::first_sgpr;
+use crate::fetch::{unorm8, UNORM8_MAX};
 use crate::input::{Param, Tag};
-use crate::{float, launch, Refusal, Wave64, LANES, QUAD_LANES};
+use crate::{float, launch, store, Refusal, Wave64, LANES, QUAD_LANES};
 use anaconda_rdna::layout::Bits;
 use anaconda_rdna::{Instruction, Modifiers, Operand, Value};
+use std::collections::BTreeSet;
 
-/// What the interpreter gives an image instruction other than a plain
-/// `image_sample` of a 2D image: another opcode, NSA addresses, an empty
-/// dmask, 16-bit addresses or data, a status dword, unnormalized
-/// coordinates, a 128-bit resource, a cache modifier, or operands of
-/// another shape.
+/// What the interpreter gives an image instruction it does not run:
+/// another opcode than [`ImageOp`]'s and the two assumed gathers', another
+/// dimension than 2D, an empty dmask, a gather's dmask of several channels,
+/// 16-bit addresses or data, a status dword, unnormalized coordinates with
+/// a sampler or normalized ones without, a 128-bit resource, a cache
+/// modifier, or operands of another shape.
 pub const FORM: Refusal = Refusal::Unestablished(
-    "an image instruction other than image_sample of a 2D image with 32-bit addresses and data",
+    "an image instruction other than a sample, level-zero sample or gather, load or store of a 2D image with 32-bit addresses and data",
 );
 /// What it gives a sample through a T# that is not a 2D image of a known
 /// format, or whose channel selects name a reserved select.
@@ -84,11 +111,19 @@ pub const TEXTURE_FORM: Refusal = Refusal::Unestablished(
 pub const SAMPLER_FORM: Refusal = Refusal::Unestablished(
     "a sampler other than point or bilinear filtering with wrap or clamp-to-last-texel addressing",
 );
-/// What it gives a sample with a lane active when the wave holds no
+/// What it gives an access other than `image_sample` through a T# of more
+/// than one level.
+// shortcut: one level, as every image the host binds holds; read the base
+// level of several (`image_load`'s entry in the ISA guide) when a view of
+// several is bound.
+pub const LEVELS: Refusal = Refusal::Unestablished(
+    "an image load, store or level-zero read of an image of more than one level",
+);
+/// What it gives an access with a lane active when the wave holds no
 /// image for the T# words named, or one whose size is not that of the
 /// T#'s level.
 pub const NOT_GIVEN: Refusal =
-    Refusal::Unestablished("an image sample of an image the wave was not given");
+    Refusal::Unestablished("an image access to an image the wave was not given");
 /// What it gives an image gather with a lane active in a wave given no
 /// assumed result ([`Wave64::gather_assumed`]): a draw's or a mesh
 /// pass's wave.
@@ -107,8 +142,38 @@ pub const FAR_DEPTH: u32 = 0;
 /// The texels a gather writes, one VGPR each: the 2 by 2 footprint.
 pub const GATHER_TEXELS: u8 = 4;
 
-/// The opcode run.
-const IMAGE_SAMPLE: &str = "image_sample";
+/// What an image access does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageOp {
+    /// `image_sample`: filters at the level of detail its lanes' footprint
+    /// asks for.
+    Sample,
+    /// `image_sample_lz`: filters at level 0.
+    SampleZero,
+    /// `image_gather4_lz`: one channel of the four texels round the
+    /// coordinates.
+    GatherZero,
+    /// `image_load`: the texel the integer coordinates name.
+    Load,
+    /// `image_store`: writes that texel.
+    Store,
+}
+
+impl ImageOp {
+    /// Whether it reads through an S#, at normalized coordinates.
+    pub fn samples(self) -> bool {
+        !matches!(self, ImageOp::Load | ImageOp::Store)
+    }
+}
+
+/// The accesses run.
+const OPS: [(&str, ImageOp); 5] = [
+    ("image_sample", ImageOp::Sample),
+    ("image_sample_lz", ImageOp::SampleZero),
+    ("image_gather4_lz", ImageOp::GatherZero),
+    ("image_load", ImageOp::Load),
+    ("image_store", ImageOp::Store),
+];
 /// The gathers run, each with its address VGPRs: u, v and the level;
 /// the packed offset, then those.
 const GATHERS: [(&str, u8); 2] = [("image_gather4_l", 3), ("image_gather4_l_o", 4)];
@@ -121,8 +186,8 @@ const DIM_2D: u8 = 1;
 const TEXTURE_SGPRS: u8 = 8;
 /// SGPRs an S# takes.
 const SAMPLER_SGPRS: u8 = 4;
-/// Address VGPRs of a 2D sample: u, then v.
-const ADDRESSES_2D: u8 = 2;
+/// Address VGPRs of a 2D access: u, then v.
+const ADDRESSES_2D: usize = 2;
 /// Channels of a texel and of a result.
 pub const CHANNELS: usize = 4;
 
@@ -229,7 +294,43 @@ pub struct Image {
     pub texels: std::sync::Arc<[[u32; CHANNELS]]>,
 }
 
-/// A T# read: the fields a sample looks at.
+impl Image {
+    /// The texel at (`x`, `y`), inside the image.
+    fn texel(&self, x: u32, y: u32) -> [u32; CHANNELS] {
+        self.texels[(y * self.width + x) as usize]
+    }
+
+    /// The texel a load at (`x`, `y`) reads: 0 in every channel past an
+    /// edge.
+    fn loaded(&self, x: u32, y: u32) -> [u32; CHANNELS] {
+        if x < self.width && y < self.height {
+            self.texel(x, y)
+        } else {
+            [0; CHANNELS]
+        }
+    }
+
+    /// The four texels a gather at coordinates `u` and `v` (single-float
+    /// bits) gives by addressing `clamp`, in its result's order: lower left,
+    /// lower right, upper right, upper left.
+    fn gathered(
+        &self,
+        u: u32,
+        v: u32,
+        clamp: [u32; 2],
+    ) -> Result<[[u32; CHANNELS]; GATHER_TEXELS as usize], Refusal> {
+        let ([left, right], _) = bilinear_taps(u, self.width, clamp[0])?;
+        let ([upper, lower], _) = bilinear_taps(v, self.height, clamp[1])?;
+        Ok([
+            self.texel(left, lower),
+            self.texel(right, lower),
+            self.texel(right, upper),
+            self.texel(left, upper),
+        ])
+    }
+}
+
+/// A T# read: the fields an access looks at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Texture {
     /// The address of the image's first byte.
@@ -278,9 +379,17 @@ impl Texture {
         (at_level(self.width), at_level(self.height))
     }
 
-    /// Why a sample through this T# is not run: [`TEXTURE_FORM`], or
-    /// [`launch::LOD_FROM_QUAD`] for more than one level.
+    /// Why an `image_sample` through this T# is not run: [`TEXTURE_FORM`],
+    /// or [`launch::LOD_FROM_QUAD`] for more than one level.
     pub fn check(&self) -> Result<(), Refusal> {
+        self.check_op(ImageOp::Sample)
+    }
+
+    /// Why `op` through this T# is not run: [`TEXTURE_FORM`], or for more
+    /// than one level [`launch::LOD_FROM_QUAD`] (`image_sample`) or
+    /// [`LEVELS`]; for a store also [`store::STORE_SELECT`], unless the
+    /// selects are x, y, z and w in order.
+    fn check_op(&self, op: ImageOp) -> Result<(), Refusal> {
         let named = |sel: &u32| matches!(*sel, SEL_0 | SEL_1 | SEL_X..=SEL_W);
         if self.kind != IMG_2D
             || !KNOWN_FORMATS.contains(&self.format)
@@ -289,7 +398,13 @@ impl Texture {
             return Err(TEXTURE_FORM);
         }
         if self.last_level != self.base_level {
-            return Err(launch::LOD_FROM_QUAD);
+            return Err(match op {
+                ImageOp::Sample => launch::LOD_FROM_QUAD,
+                _ => LEVELS,
+            });
+        }
+        if op == ImageOp::Store && !(SEL_X..).zip(self.dst_sel).all(|(c, sel)| c == sel) {
+            return Err(store::STORE_SELECT);
         }
         Ok(())
     }
@@ -359,12 +474,13 @@ impl Sampler {
         }
     }
 
-    /// The filter a sample through this S# runs, given one level, or why
-    /// it is not run: [`SAMPLER_FORM`], or [`launch::LOD_FROM_QUAD`] for
-    /// a magnification filter of another kind than the minification one.
-    /// An anisotropy ratio other than 1x is checked by the sample, from
-    /// the quads ([`Sampler::anisotropic`]).
-    pub fn check(&self) -> Result<Filter, Refusal> {
+    /// The filter `op` through this S# runs, given one level, or why it is
+    /// not run: [`SAMPLER_FORM`], or for an `image_sample`
+    /// [`launch::LOD_FROM_QUAD`] for a magnification filter of another kind
+    /// than the minification one. A gather takes a bilinear sample's texels
+    /// whatever the filters. An anisotropy ratio other than 1x is checked by
+    /// the sample, from the quads ([`Sampler::anisotropic`]).
+    pub fn check(&self, op: ImageOp) -> Result<Filter, Refusal> {
         let clamp_run = |clamp: &u32| matches!(*clamp, TEX_WRAP | TEX_CLAMP_LAST_TEXEL);
         // The threshold and bias change how many taps an anisotropic
         // footprint takes, by rules not established: refused, not guessed.
@@ -382,12 +498,17 @@ impl Sampler {
         if not_run.contains(&true) {
             return Err(SAMPLER_FORM);
         }
+        if op == ImageOp::GatherZero {
+            return Ok(Filter::Bilinear);
+        }
         let mag = Filter::of(self.mag_filter).ok_or(SAMPLER_FORM)?;
         let min = Filter::of(self.min_filter).ok_or(SAMPLER_FORM)?;
-        if mag != min {
-            return Err(launch::LOD_FROM_QUAD);
+        match op {
+            _ if mag == min => Ok(mag),
+            ImageOp::Sample => Err(launch::LOD_FROM_QUAD),
+            // Which of the two level 0 itself takes is not established.
+            _ => Err(SAMPLER_FORM),
         }
-        Ok(mag)
     }
 
     /// Whether the S# lets an anisotropic footprint take more than one
@@ -429,7 +550,7 @@ impl Filter {
         v: u32,
         clamp: [u32; 2],
     ) -> Result<[u32; CHANNELS], Refusal> {
-        let texel = |x: u32, y: u32| image.texels[(y * image.width + x) as usize];
+        let texel = |x, y| image.texel(x, y);
         match self {
             Filter::Point => {
                 let x = point(u, image.width, clamp[0])?;
@@ -449,6 +570,31 @@ impl Filter {
                 ))
             }
         }
+    }
+}
+
+/// The single float a texel of image format `format` holds once `value`
+/// (single-float bits) is stored to one of its channels: what a load of it
+/// gives back; [`TEXTURE_FORM`] for a format with no rule here.
+///
+/// For a UNORM channel of 8 bits, the D3D11.3 spec's conversion (§3.2.3.6),
+/// in single floats, unfused: a NaN is 0, the value is clamped to 0..=1,
+/// scaled by 255, 0.5 added and the fraction dropped. The spec lets hardware
+/// be 0.6 of a step off, so beside a halfway value the console may store the
+/// next step: the lowering counts a store as approximate.
+pub fn stored(format: u32, value: u32) -> Result<u32, Refusal> {
+    match format {
+        FORMAT_8_8_8_8_UNORM => {
+            let value = f32::from_bits(value);
+            let clamped = if value.is_nan() {
+                0.0
+            } else {
+                value.clamp(0.0, 1.0)
+            };
+            let step = (clamped * UNORM8_MAX + 0.5).floor();
+            Ok(unorm8(step as u8))
+        }
+        _ => Err(TEXTURE_FORM),
     }
 }
 
@@ -600,7 +746,7 @@ pub fn isotropic(dx: [f32; 2], dy: [f32; 2]) -> bool {
     determinant > 0.0 && major.is_finite() && major <= mul(determinant, ISOTROPY_LIMIT)
 }
 
-/// Where an image sample's T# is loaded from, when it is one scalar
+/// Where an image access's T# is loaded from, when it is one scalar
 /// load's run of dwords through a launch SGPR pair: the launch SGPR that
 /// holds the address's low half, where the high half comes from, and the
 /// byte offset of the T# from the address.
@@ -617,62 +763,95 @@ pub struct ImageSite {
     pub offset: u32,
 }
 
-/// An `image_sample` the interpreter runs: where it reads and writes.
+/// An image access the interpreter runs: what it does, and where it reads
+/// and writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ImageSample {
-    /// The first VGPR written.
+pub struct ImageAccess {
+    /// What it does.
+    pub op: ImageOp,
+    /// The first data VGPR: written, or read by a store.
     pub vdata: u8,
-    /// The result channels written, in order, to `vdata` on: bit `c` for
-    /// channel `c`.
+    /// The channels read or written, in order, from `vdata` on: bit `c` for
+    /// channel `c`. A gather's one bit names the channel gathered.
     pub dmask: u8,
-    /// The VGPR holding u; v is the next.
-    pub vaddr: u8,
+    /// The VGPRs holding u and v, or the texel's x and y.
+    pub address: [u8; ADDRESSES_2D],
     /// The T#'s first SGPR.
     pub texture: usize,
-    /// The S#'s first SGPR.
-    pub sampler: usize,
+    /// The S#'s first SGPR, for an access that samples.
+    pub sampler: Option<usize>,
 }
 
-impl ImageSample {
-    /// The sample of MIMG instruction `inst`, named `name`, or [`FORM`]
-    /// when it is not a plain `image_sample` of a 2D image with a
-    /// non-empty dmask.
+impl ImageAccess {
+    /// The access of MIMG instruction `inst`, named `name`, or [`FORM`]
+    /// when it is not one of a 2D image with a dmask it takes, with no flag
+    /// set but, for a load or store, `unorm` (the ISA guide's table 41
+    /// has it set for them).
     ///
-    /// NSA addresses, an empty dmask, 16-bit addresses and a status dword
-    /// each decode to operands of another shape than one data VGPR per
-    /// dmask bit and two address VGPRs in a run, so the operand checks
-    /// refuse them; 16-bit data with one channel does not, so it is
-    /// refused by its flag.
-    pub fn of(inst: &Instruction, name: &str) -> Result<ImageSample, Refusal> {
-        let m = plain_2d(inst)?;
-        if name != IMAGE_SAMPLE {
-            return Err(FORM);
-        }
-        let [data, address, texture, sampler] = inst.operands.as_slice() else {
-            return Err(FORM);
+    /// An empty dmask, 16-bit addresses and a status dword each decode to
+    /// operands of another shape than one data VGPR per channel and two
+    /// address VGPRs, so the operand checks refuse them; 16-bit data with
+    /// one channel does not, so it is refused by its flag.
+    pub fn of(inst: &Instruction, name: &str) -> Result<ImageAccess, Refusal> {
+        let (_, op) = *OPS.iter().find(|(run, _)| *run == name).ok_or(FORM)?;
+        let m = plain_2d(inst, !op.samples())?;
+        let (data, address, texture, sampler) = match inst.operands.as_slice() {
+            [data, address, texture] if !op.samples() => (data, address, texture, None),
+            [data, address, texture, sampler] if op.samples() => {
+                (data, address, texture, Some(sgprs(sampler, SAMPLER_SGPRS)?))
+            }
+            _ => return Err(FORM),
         };
-        Ok(ImageSample {
-            vdata: vgprs(data, m.dmask.count_ones() as u8)?,
+        let channels = m.dmask.count_ones() as u8;
+        let data_vgprs = match op {
+            ImageOp::GatherZero if channels == 1 => GATHER_TEXELS,
+            ImageOp::GatherZero => return Err(FORM),
+            _ => channels,
+        };
+        Ok(ImageAccess {
+            op,
+            vdata: vgprs(data, data_vgprs)?,
             dmask: m.dmask,
-            vaddr: vgprs(address, ADDRESSES_2D)?,
+            address: address_2d(address)?,
             texture: sgprs(texture, TEXTURE_SGPRS)?,
-            sampler: sgprs(sampler, SAMPLER_SGPRS)?,
+            sampler,
         })
+    }
+
+    /// The channels its dmask names, in order: the i-th is the i-th data
+    /// VGPR's, but for a gather, whose four VGPRs hold the one.
+    pub fn channels(&self) -> impl Iterator<Item = usize> {
+        let dmask = self.dmask;
+        (0..CHANNELS).filter(move |c| dmask >> c & 1 == 1)
     }
 }
 
 /// The modifiers of MIMG instruction `inst`, or [`FORM`] unless it is of
-/// a 2D image with no flag set: 16-bit data, an LOD warning, unnormalized
-/// coordinates, a 128-bit resource or a cache modifier.
-fn plain_2d(inst: &Instruction) -> Result<anaconda_rdna::Image, Refusal> {
+/// a 2D image with unnormalized coordinates as `unorm` says and no other
+/// flag set: 16-bit data, an LOD warning, a 128-bit resource or a cache
+/// modifier.
+fn plain_2d(inst: &Instruction, unorm: bool) -> Result<anaconda_rdna::Image, Refusal> {
     let Modifiers::Image(m) = inst.modifiers else {
         return Err(FORM);
     };
-    let flags = [m.d16, m.lwe, m.unorm, m.r128, m.glc, m.slc, m.dlc];
-    if m.dim != DIM_2D || flags.contains(&true) {
+    let flags = [m.d16, m.lwe, m.r128, m.glc, m.slc, m.dlc];
+    if m.dim != DIM_2D || m.unorm != unorm || flags.contains(&true) {
         return Err(FORM);
     }
     Ok(m)
+}
+
+/// The two VGPRs address operand `op` names, in a run or one by one
+/// (NSA), else [`FORM`].
+fn address_2d(op: &Operand) -> Result<[u8; ADDRESSES_2D], Refusal> {
+    match &op.value {
+        Value::VgprList(regs) => regs.as_slice().try_into().map_err(|_| FORM),
+        _ => {
+            // The decoder refuses a run past v255.
+            let first = vgprs(op, ADDRESSES_2D as u8)?;
+            Ok([first, first + 1])
+        }
+    }
 }
 
 /// The first VGPR of operand `op` when it names `want` in a run, else
@@ -719,7 +898,7 @@ impl ImageGather {
     /// addresses, 16-bit addresses and a status dword decode to operands
     /// of another shape, so the operand checks refuse them.
     pub fn of(inst: &Instruction, name: &str) -> Result<ImageGather, Refusal> {
-        let m = plain_2d(inst)?;
+        let m = plain_2d(inst, false)?;
         let Some(&(_, addresses)) = GATHERS.iter().find(|(gather, _)| *gather == name) else {
             return Err(FORM);
         };
@@ -738,57 +917,112 @@ impl ImageGather {
     }
 }
 
+/// A texel's place in an image: x, then y.
+type Place = [u32; ADDRESSES_2D];
+
 impl Wave64 {
-    /// A MIMG instruction: a gather ([`Wave64::image_gather`]), else a
-    /// sample. With no lane active nothing is read, the descriptors
-    /// included. Otherwise the S# is checked, then that the wave holds the
-    /// image for the T#, then the T#; every active lane's result is found
-    /// before any is written, so a refused sample writes nothing.
-    pub(crate) fn image_sample(&mut self, inst: &Instruction, name: &str) -> Result<(), Refusal> {
+    /// A MIMG instruction: an assumed gather ([`Wave64::image_gather`]),
+    /// else an access. A store in a wave whose memory is read-only is
+    /// [`store::READ_ONLY`]. With no lane active nothing is read, the
+    /// descriptors included. Otherwise the S# is checked, if the access has
+    /// one, then that the wave holds the image for the T#, then the T#;
+    /// every active lane's result is found before any is written, so a
+    /// refused access writes nothing.
+    pub(crate) fn image_access(&mut self, inst: &Instruction, name: &str) -> Result<(), Refusal> {
         if let Ok(gather) = ImageGather::of(inst, name) {
             return self.image_gather(&gather);
         }
-        let sample = ImageSample::of(inst, name)?;
+        let access = ImageAccess::of(inst, name)?;
+        if access.op == ImageOp::Store && !self.writable {
+            return Err(store::READ_ONLY);
+        }
         if self.exec == 0 {
             return Ok(());
         }
-        let sampler = Sampler::of(std::array::from_fn(|i| self.sgprs[sample.sampler + i]));
-        let filter = sampler.check()?;
-        let t: [u32; 8] = std::array::from_fn(|i| self.sgprs[sample.texture + i]);
+        let sampling = match access.sampler {
+            None => None,
+            Some(at) => {
+                let sampler = Sampler::of(std::array::from_fn(|i| self.sgprs[at + i]));
+                Some((sampler, sampler.check(access.op)?))
+            }
+        };
+        let t: [u32; 8] = std::array::from_fn(|i| self.sgprs[access.texture + i]);
         let image = self
             .image
             .as_ref()
             .filter(|image| image.t == t)
             .ok_or(NOT_GIVEN)?;
         let texture = Texture::of(t);
-        texture.check()?;
+        texture.check_op(access.op)?;
         let (width, height) = (image.width, image.height);
         if (width, height) != texture.level_size()
             || image.texels.len() as u64 != u64::from(width) * u64::from(height)
         {
             return Err(NOT_GIVEN);
         }
-        if sampler.anisotropic() {
-            self.check_isotropic(sample.vaddr, (width, height))?;
+        let footprint = |(sampler, _): (Sampler, Filter)| sampler.anisotropic();
+        if access.op == ImageOp::Sample && sampling.is_some_and(footprint) {
+            self.check_isotropic(access.address, (width, height))?;
+        }
+        if access.op == ImageOp::Store {
+            return self.image_store(&access, texture.format, (width, height));
         }
         let mut written = Vec::new();
         for lane in (0..LANES).filter(|lane| self.exec >> lane & 1 == 1) {
-            let (u, v) = (
-                self.vgpr(sample.vaddr, lane),
-                self.vgpr(sample.vaddr + 1, lane),
-            );
-            let texel = filter.sample(image, u, v, sampler.clamp)?;
-            let channels = (0..CHANNELS).filter(|c| sample.dmask >> c & 1 == 1);
-            for (i, channel) in channels.enumerate() {
-                written.push((
-                    sample.vdata + i as u8,
-                    lane,
-                    texture.select(&texel, channel),
-                ));
-            }
+            let [u, v] = access.address.map(|reg| self.vgpr(reg, lane));
+            let results: Vec<u32> = match sampling {
+                Some((sampler, _)) if access.op == ImageOp::GatherZero => {
+                    let texels = image.gathered(u, v, sampler.clamp)?;
+                    let channel = access.channels().next().expect("one channel gathered");
+                    let gathered = texels.iter().map(|texel| texture.select(texel, channel));
+                    gathered.collect()
+                }
+                _ => {
+                    let texel = match sampling {
+                        Some((sampler, filter)) => filter.sample(image, u, v, sampler.clamp)?,
+                        None => image.loaded(u, v),
+                    };
+                    let channels = access.channels();
+                    channels.map(|c| texture.select(&texel, c)).collect()
+                }
+            };
+            let results = results.into_iter().enumerate();
+            written.extend(results.map(|(i, r)| (access.vdata + i as u8, lane, r)));
         }
         for (reg, lane, value) in written {
             self.set_vgpr(reg, lane, value);
+        }
+        Ok(())
+    }
+
+    /// An `image_store`, `access`, to the image the wave holds, of `size`
+    /// texels in `format`: every active lane's texel, its channels from the
+    /// data VGPRs and 0 where the dmask names none, each as the format holds
+    /// it ([`stored`]); then those inside the image are written, lane 0's
+    /// first.
+    fn image_store(
+        &mut self,
+        access: &ImageAccess,
+        format: u32,
+        (width, height): (u32, u32),
+    ) -> Result<(), Refusal> {
+        let mut writes: Vec<(Place, [u32; CHANNELS])> = Vec::new();
+        for lane in (0..LANES).filter(|lane| self.exec >> lane & 1 == 1) {
+            let mut texel = [0; CHANNELS];
+            for (i, channel) in access.channels().enumerate() {
+                texel[channel] = stored(format, self.vgpr(access.vdata + i as u8, lane))?;
+            }
+            let place @ [x, y] = access.address.map(|reg| self.vgpr(reg, lane));
+            if x < width && y < height {
+                writes.push((place, texel));
+            }
+        }
+        let places: BTreeSet<Place> = writes.iter().map(|(place, _)| *place).collect();
+        self.lane_order_chosen += u64::from(places.len() < writes.len());
+        let image = self.image.as_mut().ok_or(NOT_GIVEN)?;
+        let texels = std::sync::Arc::make_mut(&mut image.texels);
+        for ([x, y], texel) in writes {
+            texels[(y * width + x) as usize] = texel;
         }
         Ok(())
     }
@@ -820,8 +1054,8 @@ impl Wave64 {
 
 impl Wave64 {
     /// [`launch::LOD_FROM_QUAD`] unless the footprint is isotropic
-    /// ([`isotropic`]) at every active lane, for coordinates u in VGPR
-    /// `vaddr` and v in the next, on an image of `size` texels: measured
+    /// ([`isotropic`]) at every active lane, for coordinates u and v in
+    /// VGPRs `address`, on an image of `size` texels: measured
     /// from the lane's quad where the wave holds its lanes, else from the
     /// analytic gradient ([`Wave64::analytic_footprint`]).
     ///
@@ -838,7 +1072,11 @@ impl Wave64 {
     /// console does; shortcut: a VGPR never written reads 0 here while the
     /// console's start value is unknown, upgrade by tracking written
     /// lanes if a shader is seen to derive from one.
-    fn check_isotropic(&self, vaddr: u8, size: (u32, u32)) -> Result<(), Refusal> {
+    fn check_isotropic(
+        &self,
+        address: [u8; ADDRESSES_2D],
+        size: (u32, u32),
+    ) -> Result<(), Refusal> {
         let held = if self.pixel_quads {
             self.launched_mask()
         } else {
@@ -854,14 +1092,14 @@ impl Wave64 {
             let footprints = if quad_held {
                 let coord = |reg: u8, lane: usize| f32::from_bits(self.vgpr(reg, lane));
                 let derivative = |lane: usize| {
-                    [(vaddr, size.0), (vaddr + 1, size.1)]
+                    [(address[0], size.0), (address[1], size.1)]
                         .map(|(reg, texels)| (coord(reg, lane) - coord(reg, left)) * texels as f32)
                 };
                 vec![Some((derivative(right), derivative(below)))]
             } else {
                 let active = (quad..quad + QUAD_LANES).filter(|lane| self.exec >> lane & 1 == 1);
                 active
-                    .map(|lane| self.analytic_footprint(lane, vaddr, size))
+                    .map(|lane| self.analytic_footprint(lane, address, size))
                     .collect()
             };
             let all_isotropic = footprints
@@ -875,15 +1113,14 @@ impl Wave64 {
     }
 
     /// The texel-space derivatives along x and along y of lane `lane`'s
-    /// coordinates in VGPR `vaddr` and the next, on an image of `size`
-    /// texels, from their analytic gradients ([`derivative`], then
+    /// coordinates in VGPRs `address`, on an image of `size` texels, from their analytic gradients ([`derivative`], then
     /// scaled by the size, flushed): `None` unless the wave was given its
     /// barycentrics' derivatives and both registers hold, in that lane, a
     /// p2 result of the p1 chain [`Tag::P2`] names.
     fn analytic_footprint(
         &self,
         lane: usize,
-        vaddr: u8,
+        address: [u8; ADDRESSES_2D],
         size: (u32, u32),
     ) -> Option<([f32; 2], [f32; 2])> {
         let given = self.barycentric_derivatives.as_ref()?[lane].map(f32::from_bits);
@@ -900,8 +1137,8 @@ impl Wave64 {
                 scaled(derivative(p10, p20, di_dy, dj_dy)),
             ))
         };
-        let (u_x, u_y) = gradient(vaddr, size.0)?;
-        let (v_x, v_y) = gradient(vaddr + 1, size.1)?;
+        let (u_x, u_y) = gradient(address[0], size.0)?;
+        let (v_x, v_y) = gradient(address[1], size.1)?;
         Some(([u_x, v_x], [u_y, v_y]))
     }
 }

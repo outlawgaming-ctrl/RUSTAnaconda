@@ -89,6 +89,7 @@ fn group_pass(gpu: &GpuContext, lowered: &Lowered, code: &[u8], waves: usize) ->
         &launch,
         groups,
         stops,
+        None,
     )
     .try_into()
     .unwrap()
@@ -333,6 +334,7 @@ fn regions_as_interpreted(program: &[u32], lowering: fn(&[u32], u32) -> Lowered,
         &launch,
         1,
         1,
+        None,
     );
     let (ran, ended, mut want) = regions_interpreted_within(program, step_limit);
     want[0].extend(PAST_FIRST);

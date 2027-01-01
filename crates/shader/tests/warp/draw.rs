@@ -48,8 +48,8 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32_UINT,
-    DXGI_FORMAT_UNKNOWN,
+    DXGI_FORMAT, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    DXGI_FORMAT_R32_UINT, DXGI_FORMAT_UNKNOWN,
 };
 use windows::Win32::System::Memory::{
     VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
@@ -954,16 +954,18 @@ fn sampled_texels() -> Vec<[u32; CHANNELS]> {
         .collect()
 }
 
-/// A texture of `texels`, `side` square, four 32-bit float channels,
-/// uploaded on `gpu`'s queue and left readable by a pixel shader.
-fn texture_of(gpu: &GpuContext, texels: &[[u32; CHANNELS]], side: u32) -> ID3D12Resource {
+/// A texture of `texels`, rows of `width` by `height` of them in `format`,
+/// each as many of the dwords, made with `flags`, uploaded on `gpu`'s queue
+/// and left in the state `after`.
+pub(super) fn texture_of(
+    gpu: &GpuContext,
+    texels: &[u32],
+    (width, height): (u32, u32),
+    format: DXGI_FORMAT,
+    (flags, after): (D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATES),
+) -> ID3D12Resource {
     let device = gpu.device();
-    let desc = texture_desc(
-        side,
-        side,
-        DXGI_FORMAT_R32G32B32A32_FLOAT,
-        D3D12_RESOURCE_FLAG_NONE,
-    );
+    let desc = texture_desc(width, height, format, flags);
     let texture = committed(
         device,
         D3D12_HEAP_TYPE_DEFAULT,
@@ -989,9 +991,11 @@ fn texture_of(gpu: &GpuContext, texels: &[[u32; CHANNELS]], side: u32) -> ID3D12
     };
     let pitch = footprint.Footprint.RowPitch as usize / 4;
     let mut dwords = vec![0u32; total as usize / 4];
-    for (y, row) in texels.chunks_exact(side as usize).enumerate() {
-        let at = &mut dwords[y * pitch..][..row.len() * CHANNELS];
-        at.copy_from_slice(row.as_flattened());
+    for (y, row) in texels
+        .chunks_exact(texels.len() / height as usize)
+        .enumerate()
+    {
+        dwords[y * pitch..][..row.len()].copy_from_slice(row);
     }
     let upload = uploaded(device, &dwords);
     let allocator: ID3D12CommandAllocator =
@@ -1018,11 +1022,7 @@ fn texture_of(gpu: &GpuContext, texels: &[[u32; CHANNELS]], side: u32) -> ID3D12
     // run the list.
     unsafe {
         list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-        list.ResourceBarrier(&[transition(
-            &texture,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-        )]);
+        list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, after)]);
         list.Close().unwrap();
     }
     let ran = gpu
@@ -1104,7 +1104,16 @@ fn a_sampling_pixel_draws_what_the_interpreter_samples() {
         barycentrics: Some(0),
     };
     let texels = sampled_texels();
-    let texture = texture_of(&gpu, &texels, IMAGE_SIDE);
+    let texture = texture_of(
+        &gpu,
+        texels.as_flattened(),
+        (IMAGE_SIDE, IMAGE_SIDE),
+        DXGI_FORMAT_R32G32B32A32_FLOAT,
+        (
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        ),
+    );
     let draw = Draw::with(
         &gpu,
         &vs,
@@ -1414,7 +1423,12 @@ impl Draw {
             }));
             list.DrawIndexedInstanced(indices.len() as u32, 1, 0, 0, 0);
         }
-        let pixels = Readback::record(device, &list, &self.target);
+        let pixels = Readback::record(
+            device,
+            &list,
+            &self.target,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+        );
         // SAFETY: as above.
         unsafe {
             for counter in &counters {
@@ -1477,12 +1491,13 @@ pub(super) struct Readback {
 }
 
 impl Readback {
-    /// Records into `list` copying `target`, a 2D texture of four 32-bit
-    /// channels in the render target state, which it is left in.
+    /// Records into `list` copying `target`, a 2D texture in the state
+    /// `held`, which it is left in.
     pub(super) fn record(
         device: &ID3D12Device,
         list: &ID3D12GraphicsCommandList,
         target: &ID3D12Resource,
+        held: D3D12_RESOURCE_STATES,
     ) -> Readback {
         // SAFETY: a live texture.
         let desc = unsafe { target.GetDesc() };
@@ -1527,17 +1542,9 @@ impl Readback {
         // SAFETY: the target and the buffer live until the GPU has run the
         // list.
         unsafe {
-            list.ResourceBarrier(&[transition(
-                target,
-                D3D12_RESOURCE_STATE_RENDER_TARGET,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
+            list.ResourceBarrier(&[transition(target, held, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-            list.ResourceBarrier(&[transition(
-                target,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_RENDER_TARGET,
-            )]);
+            list.ResourceBarrier(&[transition(target, D3D12_RESOURCE_STATE_COPY_SOURCE, held)]);
         }
         Readback {
             buffer,
@@ -1546,9 +1553,9 @@ impl Readback {
         }
     }
 
-    /// Each pixel's four channels' dwords, row by row, once the list has
-    /// run.
-    pub(super) fn pixels(&self) -> Vec<[u32; CHANNELS]> {
+    /// Each pixel's `N` dwords, the texture's format's, row by row, once the
+    /// list has run.
+    pub(super) fn pixels<const N: usize>(&self) -> Vec<[u32; N]> {
         let mut mapped = std::ptr::null_mut();
         let all = D3D12_RANGE {
             Begin: 0,
@@ -1559,7 +1566,7 @@ impl Readback {
         let bytes = unsafe { std::slice::from_raw_parts(mapped as *const u8, self.total as usize) };
         let size = self.footprint.Footprint;
         let pitch = size.RowPitch as usize;
-        let pixel_bytes = CHANNELS * 4;
+        let pixel_bytes = N * 4;
         let mut out = Vec::with_capacity((size.Width * size.Height) as usize);
         for y in 0..size.Height as usize {
             let row = &bytes[y * pitch..][..size.Width as usize * pixel_bytes];
@@ -1571,8 +1578,19 @@ impl Readback {
         out
     }
 
-    /// The pixels of `target`, copied by a list of its own on `gpu`'s queue.
+    /// The pixels of `target`, a render target of four 32-bit channels,
+    /// copied by a list of its own on `gpu`'s queue.
     pub(super) fn of(gpu: &GpuContext, target: &ID3D12Resource) -> Vec<[u32; CHANNELS]> {
+        Readback::of_state(gpu, target, D3D12_RESOURCE_STATE_RENDER_TARGET)
+    }
+
+    /// As [`of`](Readback::of), of a texture of `N` dwords a pixel in the
+    /// state `held`.
+    pub(super) fn of_state<const N: usize>(
+        gpu: &GpuContext,
+        target: &ID3D12Resource,
+        held: D3D12_RESOURCE_STATES,
+    ) -> Vec<[u32; N]> {
         let device = gpu.device();
         let allocator: ID3D12CommandAllocator =
             unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
@@ -1580,7 +1598,7 @@ impl Readback {
             device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
         }
         .unwrap();
-        let readback = Readback::record(device, &list, target);
+        let readback = Readback::record(device, &list, target, held);
         unsafe { list.Close() }.unwrap();
         let ran = gpu
             .queue()

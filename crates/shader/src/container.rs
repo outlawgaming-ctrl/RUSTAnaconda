@@ -862,9 +862,9 @@ pub struct DrawEntry {
     /// when its inputs are refused ([`Evidence::vertex_inputs`]) and for a
     /// pixel entry.
     pub fetch: Option<Result<Fetch, InputRefusal>>,
-    /// Where a pixel entry loads the T# of the image it samples
+    /// Where a pixel entry loads the T# of the image it reads
     /// ([`Lowered::image`]); none for a vertex entry, which is not made
-    /// when it samples one.
+    /// when it has one.
     pub image: Option<ImageSite>,
     /// The bound render targets a pixel entry does not draw to
     /// ([`ConsoleShader::unwritten`]): the host pipeline must mask their
@@ -1270,7 +1270,7 @@ pub fn compute_entry(container: &[u8], limits: StepLimits) -> Result<ComputeEntr
 /// the same order, or none when there is an entry to lower: what a
 /// pipeline's creation tells of its program without the lowering
 /// (docs/shader-draw-form.md §12.4 step 76). The lowering can still refuse
-/// a program that samples an image.
+/// a program that reads or writes an image.
 pub fn compute_refusal(container: &[u8]) -> Option<ComputeNotMade> {
     ComputeRead::of(container).err()
 }

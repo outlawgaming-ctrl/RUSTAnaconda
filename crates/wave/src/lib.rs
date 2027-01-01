@@ -49,9 +49,10 @@
 //! the lane loads `buffer_load_dword` to `x4` and the typed
 //! `buffer_load_format_*` and `tbuffer_load_format_*` ([`memory`]), the
 //! stores `buffer_store_dword` to `x4` and the 32-bit buffer atomics in a
-//! wave given writable memory ([`store`]), a
-//! point- or bilinear-filtered `image_sample` of a 2D image the wave is given
-//! and an `image_gather4_l` or `_l_o` in a wave given its assumed result
+//! wave given writable memory ([`store`]), the `image_sample`,
+//! `image_sample_lz`, `image_gather4_lz` and `image_load` of a 2D image the
+//! wave is given, its `image_store` in a wave given writable memory, and an
+//! `image_gather4_l` or `_l_o` in a wave given its assumed result
 //! ([`image`]), and SDWA are refused for now. A compute group's waves
 //! share an LDS and wait for each other at `s_barrier` ([`group`]); seven
 //! LDS instructions run there ([`lds`]).
@@ -153,7 +154,8 @@ pub struct Wave64 {
     /// read-only.
     pub writable: bool,
     /// Instructions whose result the lane order decided: two active
-    /// lanes wrote one dword ([`store`]). An approximation, counted.
+    /// lanes wrote one dword ([`store`]) or one texel ([`image`]). An
+    /// approximation, counted.
     pub lane_order_chosen: u64,
     /// Dwords of scalar loads that lay wholly past their descriptor's
     /// bound and read 0 ([`memory`]): the zero is the RDNA3 and RDNA4
@@ -165,8 +167,8 @@ pub struct Wave64 {
     /// Whether the wave is a pixel's, whose launched lanes' quads hold
     /// helper lanes (see [`launch`]).
     pub pixel_quads: bool,
-    /// The image level an image sample reads, if the wave is given one
-    /// (see [`image`]).
+    /// The image level an image access reads or writes, if the wave is
+    /// given one (see [`image`]).
     pub image: Option<image::Image>,
     /// The value every texel an image gather reads is assumed to hold, if
     /// the wave is given one (see [`image`]): a compute wave is launched
@@ -490,9 +492,10 @@ impl Wave64 {
     /// [`memory::DESCRIPTOR`], [`memory::LOAD_POINTER`], [`memory::NOT_GIVEN`],
     /// a write's [`store::ATOMIC_RETURN`], [`store::SHARED_BARRIER`],
     /// [`jump::CODE_NOT_GIVEN`], [`scalar::FIELD_WIDTH`], and an image
-    /// sample's [`image::SAMPLER_FORM`], [`image::NOT_GIVEN`],
-    /// [`image::TEXTURE_FORM`], [`launch::LOD_FROM_QUAD`] and
-    /// [`float::NAN`] of a coordinate), an image gather's
+    /// access's [`image::SAMPLER_FORM`], [`image::NOT_GIVEN`],
+    /// [`image::TEXTURE_FORM`], [`image::LEVELS`],
+    /// [`launch::LOD_FROM_QUAD`], [`store::STORE_SELECT`] and
+    /// [`float::NAN`] of a coordinate), an assumed image gather's
     /// [`image::SAMPLER_FORM`] and [`image::GATHER_NOT_GIVEN`], and those
     /// of a wave not launched whole ([`launch`]), which come before any
     /// other. A call's [`jump::LINK_DESTINATION`] and
@@ -504,7 +507,7 @@ impl Wave64 {
     /// [`scalar::FIELD_WIDTH`] a width no register of a new wave holds (a
     /// constant one is refused whatever the wave holds), so running
     /// `inst` on a new wave finds exactly the others; a scalar or lane
-    /// load, an image sample and an image gather are asked for their own. [`jump::CODE_NOT_GIVEN`] depends on the
+    /// load, an image access and an image gather are asked for their own. [`jump::CODE_NOT_GIVEN`] depends on the
     /// program's entries, and a wave meets it only where a jump's target
     /// is looked up.
     pub fn refusal(inst: &Instruction) -> Option<Refusal> {
@@ -545,12 +548,15 @@ impl Wave64 {
                     Err(refusal) => Some(refusal),
                 }
             }
-            // So does an image sample or gather.
+            // So does an image access.
             Encoding::Mimg => {
                 let name = base_name(inst.info.name);
-                match image::ImageGather::of(inst, name) {
+                match image::ImageAccess::of(inst, name) {
+                    Ok(access) if access.op == image::ImageOp::Store && !writable => {
+                        Some(store::READ_ONLY)
+                    }
                     Ok(_) => None,
-                    Err(_) => image::ImageSample::of(inst, name).err(),
+                    Err(_) => image::ImageGather::of(inst, name).err(),
                 }
             }
             _ => {
@@ -601,7 +607,7 @@ impl Wave64 {
             Encoding::Exp => self.export(inst).map(|()| Flow::Next),
             Encoding::Smem => self.scalar_memory(inst, name).map(|()| Flow::Next),
             Encoding::Mubuf | Encoding::Mtbuf => self.lane_memory(inst, name).map(|()| Flow::Next),
-            Encoding::Mimg => self.image_sample(inst, name).map(|()| Flow::Next),
+            Encoding::Mimg => self.image_access(inst, name).map(|()| Flow::Next),
             _ => Err(Refusal::Opcode),
         }
     }

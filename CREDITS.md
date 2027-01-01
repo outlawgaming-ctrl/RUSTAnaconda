@@ -293,6 +293,14 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   (§7.18.16.1), mipmap selection (§7.18.10), the anisotropic ratio
   (§7.18.11) and the sampling invariants (§7.18.16.3). Only behaviour was
   read; no text or code is copied into this repository.
+- Use, for the image loads, stores and gathers there and in
+  `crates/shader/src/emit.rs` (docs/shader-draw-form.md §12.4 step 84), the
+  same copy read again on 2027-01-01: a load past an edge reads 0 (§22.4.6),
+  a typed store there writes nothing (§22.4.9), a gather's four texels and
+  their order (§22.4.2), a float stored as UNORM, its clamp, its NaN and the
+  0.6 ULP a host may be off by (§3.2.3.6), and the min and max of a NaN.
+  That the console's image unit meets these rules is assumed, not checked
+  on hardware.
 - Use, for the typed buffer loads in `crates/wave/src/memory.rs` and
   `crates/shader/src/prelude.hlsl` (docs/shader-draw-form.md §12.4
   step 5), the same copy read again on 2026-12-07: integer conversions
@@ -465,6 +473,15 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   dword, and an out-of-range dword's read is not performed). The guide
   does not say what the register then holds; the zero is taken from the
   RDNA3 and RDNA4 guides below.
+- Use, for the image accesses of `crates/wave` (`image.rs`;
+  docs/shader-draw-form.md §12.4 step 84), the same copy fetched again on
+  2027-01-01: section 8.2 (UNRM is set for loads and stores; the dmask of
+  a read, a store and a gather; addresses in VGPRs of their own; integer
+  addresses without a sampler, and the order of x and y), and the opcode
+  entries of `IMAGE_LOAD`, `IMAGE_STORE`, `IMAGE_SAMPLE_LZ` and
+  `IMAGE_GATHER4_LZ`. It does not say what an access past an edge does nor
+  the order of a gather's texels: those are the Direct3D specification's
+  above.
 - The sentence under LLVM llvm-mc above ("no AMD manual text or table was
   read or copied") is about `crates/rdna`'s tables and still holds for
   them.

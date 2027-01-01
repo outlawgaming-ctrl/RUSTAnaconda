@@ -6,6 +6,7 @@
 //! interpreter runs, every modifier, and every word it refuses.
 
 pub mod compute;
+pub mod image;
 pub mod mesh;
 
 use anaconda_measure::{Hatch, HatchTally};
@@ -1911,7 +1912,8 @@ pub fn check_fetching(mut run: impl Run) {
 }
 
 /// Runs `program`, lowered as `lowered`, on `worlds` both ways and
-/// compares them; with `fetching`, its fetch from that buffer.
+/// compares them; with `fetching`, its fetch from that buffer. The worlds
+/// are given one image, if any.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn check(
     lowered: &Lowered,
@@ -1933,7 +1935,7 @@ fn check(
         &Wave64::new(),
         [region, Region::NONE],
         buffer.as_ref(),
-        None,
+        worlds[0].image.as_ref().map(|image| image.t),
     );
     let after = run(lowered, &before, image, &launch, worlds.len());
     assert_eq!(after.len(), before.len(), "{program:#x?}: states back");

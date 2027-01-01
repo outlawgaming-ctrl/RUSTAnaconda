@@ -4,14 +4,15 @@
 //!
 //! The draws through the vertex and pixel entries are in [`draw`], a
 //! mesh shader's pass and draw in [`mesh`], a compute program's pass in
-//! [`compute`], and those through the first real resolver in
-//! [`resolve`]. The
+//! [`compute`], its image accesses in [`image`], and those through the
+//! first real resolver in [`resolve`]. The
 //! tests of this binary take turns at WARP ([`turn`]; see
 //! `crates/d3d12/tests/warp.rs`: two queues of one device must not compile
 //! shaders at once).
 
 mod compute;
 mod draw;
+mod image;
 mod mesh;
 mod resolve;
 
@@ -37,22 +38,22 @@ use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::{
-    ID3D12CommandAllocator, ID3D12Device, ID3D12GraphicsCommandList, ID3D12PipelineState,
-    ID3D12Resource, ID3D12RootSignature, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_HEAP_TYPE_DEFAULT,
-    D3D12_HEAP_TYPE_READBACK, D3D12_RANGE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
-    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    ID3D12CommandAllocator, ID3D12DescriptorHeap, ID3D12Device, ID3D12GraphicsCommandList,
+    ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature, D3D12_COMMAND_LIST_TYPE_DIRECT,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK, D3D12_RANGE,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
 };
 
 /// Bytes in a dword.
 const DWORD: usize = 4;
-// The root parameters of the shader's bindings, the run's; no wave-form
-// test binds the sampled image's table, and a reading test's `memory1`
-// is bound to `memory` again when it gives no second region (its
-// header's count is 0).
+// The root parameters of the shader's bindings, the run's; only the tests
+// of image accesses bind the image's table, and a reading test's
+// `memory1` is bound to `memory` again when it gives no second region
+// (its header's count is 0).
 use anaconda_d3d12::gpu::draw::{
-    COMPUTE_LAUNCH_ROOT as LAUNCH, COMPUTE_MEMORY1_ROOT as MEMORY1, COMPUTE_MEMORY_ROOT as MEMORY,
-    COMPUTE_STOPS_ROOT as STOPS, COMPUTE_WAVES_ROOT as WAVES,
+    COMPUTE_IMAGE_ROOT, COMPUTE_LAUNCH_ROOT as LAUNCH, COMPUTE_MEMORY1_ROOT as MEMORY1,
+    COMPUTE_MEMORY_ROOT as MEMORY, COMPUTE_STOPS_ROOT as STOPS, COMPUTE_WAVES_ROOT as WAVES,
     COMPUTE_WRITABLE_MEMORY_ROOTS as WRITABLE_MEMORY,
 };
 use draw::Counter;
@@ -167,7 +168,7 @@ fn every_program_of_part_leaves_each_wave_as_the_interpreter_does(part: usize) {
     assert!(refused.is_empty(), "{}", refused.join("\n"));
     corpus::check_all(&programs, |lowered, before, image, launch, waves| {
         let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
-        run(&gpu, &root, &code, before, image, None, launch, waves)
+        run(&gpu, &root, &code, before, image, None, launch, waves, None)
     });
 }
 
@@ -191,7 +192,7 @@ fn every_fetch_leaves_each_wave_as_the_interpreter_does() {
     let mut compiled = Compiled::default();
     corpus::check_fetching(|lowered, before, image, launch, waves| {
         let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
-        run(&gpu, &root, &code, before, image, None, launch, waves)
+        run(&gpu, &root, &code, before, image, None, launch, waves, None)
     });
 }
 
@@ -205,7 +206,7 @@ fn a_pixels_helper_lanes_leave_each_wave_as_the_interpreter_does() {
     let mut compiled = Compiled::default();
     corpus::check_helpers(|lowered, before, image, launch, waves| {
         let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
-        run(&gpu, &root, &code, before, image, None, launch, waves)
+        run(&gpu, &root, &code, before, image, None, launch, waves, None)
     });
 }
 
@@ -317,6 +318,7 @@ fn every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpre
             launch,
             1,
             1,
+            None,
         )
         .try_into()
         .unwrap();
@@ -346,7 +348,7 @@ fn a_scalar_load_partly_or_wholly_past_its_bound_leaves_each_wave_as_the_interpr
     let mut compiled = Compiled::default();
     corpus::check_all(&programs, |lowered, before, image, launch, waves| {
         let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
-        run(&gpu, &root, &code, before, image, None, launch, waves)
+        run(&gpu, &root, &code, before, image, None, launch, waves, None)
     });
 }
 
@@ -405,6 +407,7 @@ fn a_load_reads_the_first_region_where_it_gives_the_address_else_the_second() {
         Some(&second),
         &launch,
         worlds.len(),
+        None,
     );
     let tally = HatchTally::new();
     let states = after.chunks_exact(lowered.layout.wave_dwords());
@@ -507,7 +510,14 @@ fn root_signature(gpu: &GpuContext) -> ID3D12RootSignature {
 /// As [`root_signature`], for an entry of `regions` regions
 /// (`Lowered::memory_regions`).
 fn wide_root_signature(gpu: &GpuContext, regions: usize) -> ID3D12RootSignature {
-    anaconda_d3d12::gpu::draw::compute_root_signature(gpu.device(), regions).unwrap()
+    anaconda_d3d12::gpu::draw::compute_root_signature(gpu.device(), regions, false).unwrap()
+}
+
+/// As [`root_signature`], for an entry that reads an image, or `stores` to
+/// one.
+fn image_root_signature(gpu: &GpuContext, stores: bool) -> ID3D12RootSignature {
+    let (device, regions) = (gpu.device(), COMPUTE_REGIONS_FIRST);
+    anaconda_d3d12::gpu::draw::compute_root_signature(device, regions, stores).unwrap()
 }
 
 /// `hlsl` compiled for `profile` the way the run compiles its draw
@@ -525,9 +535,9 @@ fn pipeline(gpu: &GpuContext, root: &ID3D12RootSignature, code: &[u8]) -> ID3D12
 
 /// Runs a lowered shader's compiled `code` on the `waves` waves of
 /// `before`, one thread a wave, with the memory `image`, the second
-/// region's `image1` (with none, `image` is bound again) and the `launch`
-/// block, and gives their states back: uploaded, run in place, and read
-/// back.
+/// region's `image1` (with none, `image` is bound again), the `launch`
+/// block and the images' `table` if any, and gives their states back:
+/// uploaded, run in place, and read back.
 #[allow(clippy::too_many_arguments)]
 fn run(
     gpu: &GpuContext,
@@ -538,6 +548,7 @@ fn run(
     image1: Option<&[u32]>,
     launch: &[u32],
     waves: usize,
+    table: Option<&ID3D12DescriptorHeap>,
 ) -> Vec<u32> {
     let device = gpu.device();
     let pipeline = pipeline(gpu, root, blob_bytes(code));
@@ -586,6 +597,7 @@ fn run(
         list.SetComputeRootShaderResourceView(MEMORY, memory.GetGPUVirtualAddress());
         list.SetComputeRootShaderResourceView(LAUNCH, launch.GetGPUVirtualAddress());
         list.SetComputeRootShaderResourceView(MEMORY1, memory1.GetGPUVirtualAddress());
+        bind_images(&list, table);
         list.Dispatch(waves as u32, 1, 1);
         list.ResourceBarrier(&[transition(
             &states,
@@ -622,8 +634,8 @@ fn run(
 /// them bound to the first's buffer again, as the run binds a region not
 /// given (its header gives 0 dwords), the shape tables' image and rows
 /// (`Lowered::shape_image`) bound as buffers when not empty, the `launch`
-/// block, and a `stops` buffer of `stops` zeroed dwords, and gives back
-/// the states, each image and the stops in that order: each filled, run
+/// block, a `stops` buffer of `stops` zeroed dwords and the image's `table`
+/// if any, and gives back the states, each image and the stops in that order: each filled, run
 /// in place, and read back.
 #[allow(clippy::too_many_arguments)]
 fn run_writing(
@@ -636,6 +648,7 @@ fn run_writing(
     launch: &[u32],
     waves: usize,
     stops: usize,
+    table: Option<&ID3D12DescriptorHeap>,
 ) -> Vec<Vec<u32>> {
     assert!((1..=regions).contains(&images.len()) && regions <= COMPUTE_REGIONS);
     let device = gpu.device();
@@ -669,6 +682,7 @@ fn run_writing(
         if let Some(tables) = &tables {
             tables.bind(&list);
         }
+        bind_images(&list, table);
         list.Dispatch(waves as u32, 1, 1);
         for buffer in &written {
             buffer.copy_out(&list);
@@ -685,6 +699,20 @@ fn run_writing(
         .wait(ran, &mut Event::new().unwrap())
         .unwrap();
     written.iter().map(|buffer| buffer.read()).collect()
+}
+
+/// Binds the images' table of a compute root signature, the start of heap
+/// `table`, if any.
+fn bind_images(list: &ID3D12GraphicsCommandList, table: Option<&ID3D12DescriptorHeap>) {
+    let Some(heap) = table else {
+        return;
+    };
+    // SAFETY: the callers keep the heap until the GPU has run the list.
+    unsafe {
+        list.SetDescriptorHeaps(&[Some(heap.clone())]);
+        let first = heap.GetGPUDescriptorHandleForHeapStart();
+        list.SetComputeRootDescriptorTable(COMPUTE_IMAGE_ROOT, first);
+    }
 }
 
 /// A buffer in an upload heap holding `dwords`.

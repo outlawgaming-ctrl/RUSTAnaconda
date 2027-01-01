@@ -490,7 +490,7 @@ fn a_nan_coordinate_of_an_active_lane_is_refused() {
 
 #[test]
 fn image_forms_not_run_are_refused_whatever_the_wave_holds() {
-    let forms: [Line; 16] = [
+    let forms: [Line; 27] = [
         // Two addresses, as a 2D sample has.
         (
             "image_sample v4, v[0:1], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_1D_ARRAY",
@@ -542,16 +542,8 @@ fn image_forms_not_run_are_refused_whatever_the_wave_holds() {
             &[0xf0800f08, 0x80820400],
         ),
         (
-            "image_sample v[4:7], [v0, v2], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D",
-            &[0xf0800f0a, 0x00820400, 0x00000002],
-        ),
-        (
             "image_sample_l v[4:7], v[0:2], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D",
             &[0xf0900f08, 0x00820400],
-        ),
-        (
-            "image_sample_lz v[4:7], v[0:1], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D",
-            &[0xf09c0f08, 0x00820400],
         ),
         // llvm-mc refuses an empty dmask; these words only disassemble, and
         // print with no dmask.
@@ -559,9 +551,65 @@ fn image_forms_not_run_are_refused_whatever_the_wave_holds() {
             "image_sample v4, v[0:1], s[8:15], s[16:19] dim:SQ_RSRC_IMG_2D",
             &[0xf0800008, 0x00820400],
         ),
+        // A load or store: normalized coordinates, a flag, another
+        // dimension, 16-bit data or addresses, a status dword, another
+        // opcode.
+        (
+            "image_load v[4:7], v[0:1], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D",
+            &[0xf0000f08, 0x00020400],
+        ),
+        (
+            "image_load v[4:7], v[0:1], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm glc",
+            &[0xf0003f08, 0x00020400],
+        ),
+        (
+            "image_load v[4:7], v[0:2], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY unorm",
+            &[0xf0001f28, 0x00020400],
+        ),
+        (
+            "image_load v[4:7], v[0:2], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_3D unorm",
+            &[0xf0001f10, 0x00020400],
+        ),
+        (
+            "image_load v4, v[0:1], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm d16",
+            &[0xf0001108, 0x80020400],
+        ),
+        (
+            "image_load v[4:7], v0, s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm a16",
+            &[0xf0001f08, 0x40020400],
+        ),
+        (
+            "image_load v[4:8], v[0:1], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm tfe",
+            &[0xf0011f08, 0x00020400],
+        ),
+        (
+            "image_load_mip v[4:7], v[0:2], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm",
+            &[0xf0041f08, 0x00020400],
+        ),
+        (
+            "image_store v[4:7], v[0:1], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D",
+            &[0xf0200f08, 0x00020400],
+        ),
+        (
+            "image_store v[4:7], v[0:1], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm glc",
+            &[0xf0203f08, 0x00020400],
+        ),
+        (
+            "image_store v4, v[0:1], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm d16",
+            &[0xf0201108, 0x80020400],
+        ),
+        (
+            "image_store_mip v[4:7], v[0:2], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm",
+            &[0xf0241f08, 0x00020400],
+        ),
+        (
+            "image_atomic_add v4, v[0:1], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
+            &[0xf0441108, 0x00020400],
+        ),
     ];
     for line in &forms {
-        let wave = wave(plain_t(), s_words(TEX_WRAP), |_| (0.5, 0.5));
+        let mut wave = wave(plain_t(), s_words(TEX_WRAP), |_| (0.5, 0.5));
+        wave.writable = true;
         refused(wave, *line, FORM, line.0);
         assert_eq!(Wave64::refusal(&decoded(*line)), Some(FORM), "{}", line.0);
         // Refused with no lane active too: the form is the instruction's.
@@ -629,7 +677,7 @@ fn the_titles_sampler_decodes_as_aniso_bilinear_with_wrap() {
     assert_eq!(s.clamp, [TEX_WRAP, TEX_WRAP]);
     assert_eq!((s.mag_filter, s.min_filter), (3, 3));
     assert_eq!((s.mip_filter, s.max_aniso_ratio), (2, 2));
-    assert_eq!(s.check(), Ok(Filter::Bilinear));
+    assert_eq!(s.check(ImageOp::Sample), Ok(Filter::Bilinear));
     assert!(s.anisotropic());
 }
 
@@ -917,6 +965,39 @@ const SAMPLE_V2: Line = (
     &[0xf0800f08, 0x00820402],
 );
 
+/// As [`SAMPLE_V2`], with v in v5: what reads v3 for it goes wrong.
+const SAMPLE_V2_V5: Line = (
+    "image_sample v[4:7], [v2, v5], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D",
+    &[0xf0800f0a, 0x00820402, 0x00000005],
+);
+
+#[test]
+fn a_footprint_is_of_the_registers_named() {
+    // From the quad: u in v2, v in v5, and v3 stretched.
+    let mut wave = pixel_wave(LANES, u64::MAX, TITLE_S, one_to_one);
+    for lane in 0..LANES {
+        let (u, v) = one_to_one(lane);
+        for (reg, value) in [(2, u), (3, 9.0 * v), (5, v)] {
+            wave.set_vgpr(reg, lane, value.to_bits());
+        }
+    }
+    run(&mut wave, SAMPLE_V2_V5).unwrap();
+    assert_eq!(wave.vgpr(4, 0), one_to_one_want(0, 0));
+
+    // From the interpolation: v3 is never interpolated.
+    let lines = [
+        P1_X,
+        P2_X,
+        ("v_interp_p1_f32_e32 v5, v0, attr0.y", &[0xc814_0100]),
+        ("v_interp_p2_f32_e32 v5, v1, attr0.y", &[0xc815_0101]),
+        SAMPLE_V2_V5,
+        ENDPGM,
+    ];
+    let mut wave = interpolating_wave(Some(ONE_TEXEL));
+    wave.run(&program(&lines), STEP_LIMIT).unwrap();
+    assert_eq!(wave.vgpr(4, 0), one_to_one_want(0, 0));
+}
+
 /// The barycentric derivatives [`interpolating_wave`] gives every lane by
 /// default: dI/dx 1/8, dJ/dy 1/8, the others 0, so with the attributes it
 /// sets each pixel steps one texel along each axis of the 4 by 2 image.
@@ -1134,7 +1215,7 @@ fn gather_data_registers_may_end_at_v255() {
 
 #[test]
 fn gather_forms_not_run_are_refused_whatever_the_wave_holds() {
-    let forms: [Line; 15] = [
+    let forms: [Line; 16] = [
         (
             "image_gather4_l v[4:7], v[0:2], s[8:15], s[16:19] dmask:0x2 dim:SQ_RSRC_IMG_2D",
             &[0xf1100208, 0x00820400],
@@ -1148,8 +1229,14 @@ fn gather_forms_not_run_are_refused_whatever_the_wave_holds() {
             &[0xf1000108, 0x00820400],
         ),
         (
-            "image_gather4_lz v[4:7], v[0:1], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D",
-            &[0xf11c0108, 0x00820400],
+            "image_gather4_lz v[4:7], v[0:1], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
+            &[0xf11c1108, 0x00820400],
+        ),
+        // llvm-mc refuses a gather of two channels; these words only
+        // disassemble.
+        (
+            "image_gather4_lz v[4:7], v[0:1], s[8:15], s[16:19] dmask:0x3 dim:SQ_RSRC_IMG_2D",
+            &[0xf11c0308, 0x00820400],
         ),
         (
             "image_gather4_l v[4:7], v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_1D_ARRAY",
@@ -1224,3 +1311,5 @@ fn a_compute_wave_is_given_the_far_depth_and_others_none() {
     assert_eq!(f32::from_bits(FAR_DEPTH), 0.0);
     assert!(f32::from_bits(FAR_DEPTH).is_sign_positive());
 }
+
+mod access;

@@ -1,4 +1,4 @@
-//! What lowering an image sample needs to know before it writes one
+//! What lowering an image access needs to know before it writes one
 //! (docs/shader-draw-form.md §11.10; the image sample plan's PR 4 and its
 //! second amendment): where the T# is loaded from, the S# words, and
 //! whether each coordinate comes straight from an interpolation, so its
@@ -10,7 +10,9 @@
 //! ([`state::LAUNCH_IMAGE`](crate::state)), gates an anisotropic S# on the
 //! footprint by [`anaconda_wave::image::isotropic`], then filters
 //! bilinearly with `Texture2D.Load`, in host single floats in the
-//! interpreter's order of operations ([`image_text`]). Where the lowering
+//! interpreter's order of operations ([`image_text`]). A load, a store and
+//! the level-zero sample and gather do the same without the footprint; a
+//! store writes the image as an `RWTexture2D`. Where the lowering
 //! cannot know what the interpreter does, it stops by name: the refusals
 //! below are the lowering's own, as `emit::NO_CALLEE` is.
 //!
@@ -20,23 +22,25 @@
 //! stops here with `launch::LOD_FROM_QUAD` where the interpreter's
 //! per-lane marks may still let it run.
 
+use crate::compute::WRITABLE_MEMORY_REGISTERS;
 use crate::emit::Reached;
 use crate::provenance::{destinations, image_sources};
+use crate::state::COMPUTE_REGIONS;
 use anaconda_rdna::table::Field;
 use anaconda_rdna::{Instruction, Value};
 use anaconda_wave::access::{Register, Source};
-use anaconda_wave::image::{ImageSample, ImageSite, Sampler, ISOTROPY_LIMIT, SNAP_LIMIT};
+use anaconda_wave::image::{ImageAccess, ImageSite, Sampler, ISOTROPY_LIMIT, SNAP_LIMIT};
 use anaconda_wave::input::{Interpolated, Read};
 use anaconda_wave::scalar::EXEC_OPS;
 use anaconda_wave::{base_name, Refusal};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-/// What the lowering stops an image sample with when its T# is not one
+/// What the lowering stops an image access with when its T# is not one
 /// scalar load's run of eight dwords through a launch SGPR pair at a
 /// constant offset: the host would not know where to read it.
 pub(crate) const DESCRIPTOR_NOT_TRACED: Refusal = Refusal::Unestablished(
-    "an image sample whose T# is not one scalar load through a launch address",
+    "an image access whose T# is not one scalar load through a launch address",
 );
 /// What it stops a sample with whose S# dwords are not all constants.
 pub(crate) const SAMPLER_SOURCE: Refusal =
@@ -46,34 +50,34 @@ pub(crate) const SAMPLER_SOURCE: Refusal =
 // point filter when a sampled S# runs it.
 pub(crate) const FILTER_NOT_LOWERED: Refusal =
     Refusal::Unestablished("an image sample with a filter the lowering has no form for");
-/// What it stops every image sample after a program's first with, so
+/// What it stops every image access after a program's first with, so
 /// each sample helper has one call site.
-// shortcut: one sample a program, its image bound at t2; upgrade when a
-// program samples twice.
+// shortcut: one access a program, its image bound at t2, or u10 for a
+// store; upgrade in step 87 (several images a program).
 pub(crate) const SECOND_SITE: Refusal =
-    Refusal::Unestablished("a second image sample in one program");
+    Refusal::Unestablished("a second image access in one program");
 
 /// Dwords of a T#.
 pub(crate) const T_DWORDS: usize = 8;
 /// Dwords of an S#.
 pub(crate) const S_DWORDS: usize = 4;
 
-/// What the lowering knows of one image sample.
+/// What the lowering knows of one image access.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Traced {
     /// Where its T# is loaded from.
     pub(crate) site: ImageSite,
-    /// Its S#.
-    pub(crate) sampler: Sampler,
+    /// Its S#, if it reads one.
+    pub(crate) sampler: Option<Sampler>,
     /// The attribute and channel each coordinate, u then v, is
     /// interpolated from, when [`coordinates`]' rule holds.
     pub(crate) coordinates: Option<[(u8, u8); 2]>,
 }
 
-/// What the lowering knows of each image sample of `cases`, a first
+/// What the lowering knows of each image access of `cases`, a first
 /// lowering's, by dword, or the refusal it stops with; the barycentrics
 /// are launched in VGPR `barycentrics` and the next, if at all. Only the
-/// first sample, in dword order, is lowered ([`SECOND_SITE`]).
+/// first access, in dword order, is lowered ([`SECOND_SITE`]).
 pub(crate) fn facts(
     cases: &BTreeMap<usize, Reached>,
     barycentrics: Option<u8>,
@@ -84,7 +88,7 @@ pub(crate) fn facts(
         let Some(inst) = &reached.case.inst else {
             continue;
         };
-        let Ok(sample) = ImageSample::of(inst, base_name(inst.info.name)) else {
+        let Ok(access) = ImageAccess::of(inst, base_name(inst.info.name)) else {
             continue;
         };
         if *first.get_or_insert(at) != at {
@@ -92,18 +96,18 @@ pub(crate) fn facts(
             continue;
         }
         let traced =
-            image_sources(cases, at, sample.texture, sample.sampler).map(|(site, words)| Traced {
+            image_sources(cases, at, access.texture, access.sampler).map(|(site, words)| Traced {
                 site,
-                sampler: Sampler::of(words),
-                coordinates: coordinates(cases, at, sample.vaddr, barycentrics),
+                sampler: words.map(Sampler::of),
+                coordinates: coordinates(cases, at, access.address, barycentrics),
             });
         found.insert(at, traced);
     }
     found
 }
 
-/// The attribute and channel each of the coordinates in VGPR `vaddr` and
-/// the next is interpolated from at the image sample at dword `at`, when
+/// The attribute and channel each of the coordinates in VGPRs `address`
+/// is interpolated from at the image sample at dword `at`, when
 /// the interpreter's marks ([`anaconda_wave::input::Tag::P2`]) are sure to
 /// hold for every lane the sample runs: `None` unless
 ///
@@ -120,7 +124,7 @@ pub(crate) fn facts(
 pub(crate) fn coordinates(
     cases: &BTreeMap<usize, Reached>,
     at: usize,
-    vaddr: u8,
+    address: [u8; 2],
     barycentrics: Option<u8>,
 ) -> Option<[(u8, u8); 2]> {
     let i = barycentrics?;
@@ -149,7 +153,7 @@ pub(crate) fn coordinates(
                 .all(|inst| !writes_exec(inst) || narrows_exec(inst));
         (chained && given && steady).then_some((p2.attr, p2.chan))
     };
-    Some([channel(vaddr)?, channel(vaddr.checked_add(1)?)?])
+    Some([channel(address[0])?, channel(address[1])?])
 }
 
 /// The dwords from dword 0 up to, not including, `at`, when they are one
@@ -222,15 +226,18 @@ fn narrows_exec(inst: &Instruction) -> bool {
     base_name(inst.info.name) == "s_and_b64" && to_exec && (is_exec(a) || is_exec(b))
 }
 
-/// The SRV register of the image a pixel entry samples (`image0`): after
+/// The SRV register of the image a pixel entry reads (`image0`): after
 /// `memory` (t0) and `launch` (t1). The host binds it through a
 /// descriptor table.
 pub const IMAGE_REGISTER: u8 = 2;
+/// The UAV register of the image a compute program stores to (`image0`):
+/// after the last of [`WRITABLE_MEMORY_REGISTERS`].
+pub const WRITABLE_IMAGE_REGISTER: u8 = 1 + WRITABLE_MEMORY_REGISTERS[COMPUTE_REGIONS - 1];
 
-/// The declarations and helper a program with a lowered image sample
-/// adds after the prelude: the image (`image0`, t2), the launch block's
-/// image header, and the footprint gate.
-pub(crate) fn image_text() -> String {
+/// The declarations and helper a program with a lowered image access
+/// adds after the prelude: the image (`image0`, t2, or for one `written`
+/// u10), the launch block's image header, and the footprint gate.
+pub(crate) fn image_text(written: bool) -> String {
     let mut text = String::new();
     for (name, value) in [
         ("LAUNCH_IMAGE", crate::state::LAUNCH_IMAGE),
@@ -245,7 +252,14 @@ pub(crate) fn image_text() -> String {
             &format!("{:#x}u", ISOTROPY_LIMIT.to_bits()),
         )
         .replace("SNAP_LIMIT_BITS", &format!("{:#x}u", SNAP_LIMIT.to_bits()))
-        .replace("IMAGE_REGISTER", &IMAGE_REGISTER.to_string())
+        .replace(
+            "IMAGE_BINDING",
+            &if written {
+                format!("RWTexture2D<float4> image0 : register(u{WRITABLE_IMAGE_REGISTER})")
+            } else {
+                format!("Texture2D<float4> image0 : register(t{IMAGE_REGISTER})")
+            },
+        )
 }
 
 /// The image binding and the footprint gate, as text with the limits'
@@ -253,9 +267,9 @@ pub(crate) fn image_text() -> String {
 /// flushes every denormal input and result, as the interpreter's `ftz`
 /// does.
 const IMAGE_HELPERS: &str = "
-// The one image a program samples (see sample.rs): the level the host
-// checked against the T# words in the launch block's image header.
-Texture2D<float4> image0 : register(tIMAGE_REGISTER);
+// The one image a program reads or writes (see sample.rs): the level the
+// host checked against the T# words in the launch block's image header.
+IMAGE_BINDING;
 // A wrapped fixed-point coordinate at least this large stops the lane.
 static const uint IMAGE_SNAP_LIMIT = SNAP_LIMIT_BITS;
 

@@ -178,11 +178,11 @@ pub(crate) const LAUNCH_BUFFER_STRIDE: usize = LAUNCH_BUFFER + PAIR_DWORDS;
 pub(crate) const LAUNCH_BUFFER_VERTICES: usize = LAUNCH_BUFFER_STRIDE + 1;
 /// Dwords of the buffer header.
 const BUFFER_DWORDS: usize = LAUNCH_BUFFER_VERTICES + 1 - LAUNCH_BUFFER;
-/// Then the image an image sample reads as `image0` (t2),
-/// [`IMAGE_DWORDS`] long: 1 when one is bound, else 0, then the eight T#
-/// words the host checked it against ([`LAUNCH_IMAGE_WORDS`]), then its
-/// width and its height ([`LAUNCH_IMAGE_SIZE`]). All zero with none. The
-/// lowered sample runs only for exactly those words (`emit.rs`).
+/// Then the image an image access reads or writes as `image0` (t2, or u10
+/// written), [`IMAGE_DWORDS`] long: 1 when one is bound, else 0, then the
+/// eight T# words the host checked it against ([`LAUNCH_IMAGE_WORDS`]),
+/// then its width and its height ([`LAUNCH_IMAGE_SIZE`]). All zero with
+/// none. The lowered access runs only for exactly those words (`emit.rs`).
 pub(crate) const LAUNCH_IMAGE: usize = LAUNCH_BUFFER + BUFFER_DWORDS;
 /// The image header's T# words.
 pub(crate) const LAUNCH_IMAGE_WORDS: usize = LAUNCH_IMAGE + 1;

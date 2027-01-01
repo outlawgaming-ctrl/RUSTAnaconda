@@ -1,6 +1,7 @@
 use super::*;
-use crate::{lower_lane_with, DrawError, LaneLaunch, Launch, Lowered, Slot, Stop};
+use crate::{lower_compute, lower_lane_with, DrawError, LaneLaunch, Launch, Lowered, Slot, Stop};
 use anaconda_wave::launch::LOD_FROM_QUAD;
+use anaconda_wave::store::READ_ONLY;
 use anaconda_wave::Error;
 
 /// `s_endpgm`.
@@ -164,6 +165,37 @@ fn a_sampler_not_made_of_constants_is_refused_by_name() {
 }
 
 #[test]
+fn a_point_filter_is_refused_by_name_but_not_by_a_gather() {
+    // s_mov_b32 s18, 0: both filters point.
+    const POINT: u32 = 0xbe92_0380;
+    for (access, refused) in [(SAMPLE, true), (SAMPLE_LZ, true), (GATHER_LZ, false)] {
+        let lowered = accessing(&[&[POINT], &access[..]].concat());
+        assert_eq!(refusals(&lowered).contains(&FILTER_NOT_LOWERED), refused);
+        assert_eq!(lowered.image().is_none(), refused);
+    }
+}
+
+#[test]
+fn a_footprint_is_of_the_registers_named() {
+    // v interpolated into v5, v3 never, and `image_sample v[11:12],
+    // [v2, v5], s[4:11], s[16:19] dmask:0x3`.
+    const V5: [u32; 2] = [0xc814_0100, 0xc815_0101];
+    const SAMPLE_V5: [u32; 3] = [0xf080_030a, 0x0081_0b02, 5];
+    let apart = |before: &[u32]| {
+        let mut p = title_shaped(before);
+        let v = p.iter().position(|&w| w == V[0]).unwrap();
+        p[v..v + 2].copy_from_slice(&V5);
+        let sample = p.iter().position(|&w| w == SAMPLE[0]).unwrap();
+        p.splice(sample..sample + 2, SAMPLE_V5);
+        pixel(&p)
+    };
+    // v_mov_b32 v3, v4, then v_mov_b32 v5, v4, before the sample.
+    assert!(analytic(&apart(&[])) && analytic(&apart(&[0x7e06_0304])));
+    let rewritten = apart(&[0x7e0a_0304]);
+    assert!(!analytic(&rewritten) && refusals(&rewritten).contains(&LOD_FROM_QUAD));
+}
+
+#[test]
 fn a_t_sharp_not_loaded_through_a_launch_address_is_refused_by_name() {
     // s_mov_b32 s1, s2: the high half another launch SGPR than the next.
     let mut program = title_shaped(&[]);
@@ -261,4 +293,70 @@ fn a_mesh_program_that_samples_has_no_compute_entry() {
     let lowered = crate::lower(&title_shaped(&[]), STEPS);
     assert!(lowered.image().is_some());
     assert_eq!(lowered.mesh_waves(), Err(DrawError::VertexImage));
+}
+
+/// `image_load v[4:7], v[2:3], s[4:11] dmask:0xf unorm`, 2D as all here.
+const LOAD: [u32; 2] = [0xf000_1f08, 0x0001_0402];
+/// `image_store v[4:7], v[2:3], s[4:11] dmask:0xf unorm`.
+const STORE: [u32; 2] = [0xf020_1f08, 0x0001_0402];
+/// `image_sample_lz v[4:7], v[2:3], s[4:11], s[16:19] dmask:0xf`.
+const SAMPLE_LZ: [u32; 2] = [0xf09c_0f08, 0x0081_0402];
+/// `image_gather4_lz v[4:7], v[2:3], s[4:11], s[16:19] dmask:0x1`.
+const GATHER_LZ: [u32; 2] = [0xf11c_0108, 0x0081_0402];
+
+/// The title-shaped T# and S# loads, then `accesses`, as a compute program.
+fn accessing(accesses: &[u32]) -> Lowered {
+    let mut p = vec![HIGH_ZERO];
+    p.extend(LOAD_T);
+    p.extend(SAMPLER);
+    p.push(WAIT);
+    p.extend(accesses);
+    p.push(ENDPGM);
+    lower_compute(&p, STEPS)
+}
+
+#[test]
+fn each_access_declares_its_image_read_or_written_and_is_counted() {
+    let read = format!("Texture2D<float4> image0 : register(t{IMAGE_REGISTER});");
+    let written = format!("RWTexture2D<float4> image0 : register(u{WRITABLE_IMAGE_REGISTER});");
+    for (access, name, image) in [
+        (LOAD, "image_load", &read),
+        (STORE, "image_store", &written),
+        (SAMPLE_LZ, "image_sample_lz", &read),
+        (GATHER_LZ, "image_gather4_lz", &read),
+    ] {
+        let lowered = accessing(&access);
+        let site = lowered.image().expect("an image");
+        assert_eq!((site.sgpr, site.paired, site.offset), (0, false, 0x20));
+        assert_eq!(lowered.image_written(), access == STORE);
+        let own = lowered.hlsl();
+        let declared: Vec<&str> = own.lines().filter(|l| l.contains(" image0 :")).collect();
+        assert_eq!(declared, [image], "{name}");
+        assert_eq!(lowered.approximations(), [name]);
+        assert!(!own.contains("Sample") && !own.contains("Gather"), "{own}");
+        // No footprint is looked at, though the S# is anisotropic.
+        assert!(!analytic(&lowered) && !refusals(&lowered).contains(&LOD_FROM_QUAD));
+        assert_eq!(lowered.compute_waves(64), Err(DrawError::ComputeImage));
+    }
+    // In the same words, an image_sample does look at it.
+    assert!(refusals(&accessing(&SAMPLE)).contains(&LOD_FROM_QUAD));
+}
+
+#[test]
+fn a_second_access_of_another_kind_is_refused_by_name() {
+    for [first, second] in [[LOAD, STORE], [STORE, LOAD], [LOAD, SAMPLE_LZ]] {
+        let lowered = accessing(&[first, second].concat());
+        assert!(refusals(&lowered).contains(&SECOND_SITE));
+        assert_eq!(lowered.image_written(), first == STORE);
+    }
+}
+
+#[test]
+fn a_store_in_a_wave_without_writable_memory_is_refused_by_name() {
+    let mut program = title_shaped(&[]);
+    let at = program.len() - 1 - EXPORT.len() - SAMPLE.len();
+    program[at..at + 2].copy_from_slice(&STORE);
+    let lowered = pixel(&program);
+    assert!(refusals(&lowered).contains(&READ_ONLY));
+    assert!(lowered.image().is_none() && !lowered.image_written());
 }

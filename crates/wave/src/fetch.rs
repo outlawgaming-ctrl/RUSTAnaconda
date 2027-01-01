@@ -60,10 +60,12 @@ pub const UNORM8_VALUES: usize = 1 << u8::BITS;
 pub const FETCH_RANGE: Refusal =
     Refusal::Unestablished("a vertex fetch past the last vertex of its buffer");
 
+/// The largest normalised byte, which is 1.0.
+pub const UNORM8_MAX: f32 = u8::MAX as f32;
+
 /// The bit pattern of normalised byte `byte`: the byte divided by 255,
 /// as a single float.
 pub fn unorm8(byte: u8) -> u32 {
-    const UNORM8_MAX: f32 = u8::MAX as f32;
     (f32::from(byte) / UNORM8_MAX).to_bits()
 }
 

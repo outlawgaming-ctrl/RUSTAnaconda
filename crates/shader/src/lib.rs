@@ -82,7 +82,7 @@ pub use draw::{
 pub use mesh::{assembly, mesh_stop_names, GROUP_VERTICES, WAVES_REGISTER};
 pub use provenance::{Most, Provenance};
 pub use rect::{fourth, Corner, GeometryStop, Rect};
-pub use sample::IMAGE_REGISTER;
+pub use sample::{IMAGE_REGISTER, WRITABLE_IMAGE_REGISTER};
 pub use state::{
     compute_pass_launch, draw_launch, memory_image, mesh_pass_launch, Layout, Region, Slot, Stop,
     COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, DRAW_PRIM_MASK, MEMORY1_REGISTER,
@@ -295,8 +295,10 @@ pub struct Lowered {
     /// Whether a fetch runs in place of the call at dword 0
     /// ([`lower_fetching`]): it reads the vertex index from v0.
     fetches: bool,
-    /// Where the T# of the image the program samples is loaded from.
+    /// Where the T# of the image the program reads or writes is loaded from.
     image: Option<ImageSite>,
+    /// Whether it stores to that image.
+    image_written: bool,
     /// Whether the waves were given writable memory ([`lower_compute`]).
     writable: bool,
     /// The memory regions the waves are given ([`Lowered::memory_regions`]).
@@ -394,8 +396,7 @@ pub(crate) fn lower_lane_behind_call(
     fetch: &Fetch,
     record: &InputRecord,
 ) -> Result<Lowered, InputRefusal> {
-    let mut emitter = Emitter::fetching(program, 1, fetch);
-    let cases = emit::reach(&mut emitter);
+    let (emitter, cases) = reached(Emitter::fetching(program, 1, fetch));
     let scan = input::behind_call(&cases, record).ok_or(InputRefusal::NoCall)?;
     scan.result()?;
     // A call whose link the lowering refuses stops there for every wave.
@@ -408,20 +409,27 @@ pub(crate) fn lower_lane_behind_call(
 /// The program of `emitter` lowered: every case its first dword leads to.
 // Only waves of 1 and 64 lanes are lowered: a launch of a pixel's quad
 // needs more than the count (docs/shader-draw-form.md, the quad launch).
+fn lowered(emitter: Emitter, step_limit: u32) -> Lowered {
+    let (emitter, cases) = reached(emitter);
+    assembled(emitter, &cases, step_limit)
+}
+
+/// Every case the first dword of `emitter`'s program leads to, with the
+/// emitter that lowered them.
 ///
-/// A program with an image sample is lowered twice: the first lowering's
-/// cases say where the sample's T#, S# and coordinates come from
+/// A program with an image access is lowered twice: the first lowering's
+/// cases say where the access's T#, S# and coordinates come from
 /// (`sample::facts`), which the second lowers it by. A program with none
 /// is lowered once, as it always was.
-fn lowered(mut emitter: Emitter, step_limit: u32) -> Lowered {
+pub(crate) fn reached(mut emitter: Emitter) -> (Emitter, BTreeMap<usize, emit::Reached>) {
     let cases = emit::reach(&mut emitter);
     if !emitter.samples {
-        return assembled(emitter, &cases, step_limit);
+        return (emitter, cases);
     }
     let mut again = emitter.again();
     again.images = Some(sample::facts(&cases, emitter.barycentrics));
     let cases = emit::reach(&mut again);
-    assembled(again, &cases, step_limit)
+    (again, cases)
 }
 
 /// The number an indexed lane load's descriptor refusal is given:
@@ -557,7 +565,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     let wide = emitter.writable && emitter.regions > COMPUTE_REGIONS_FIRST;
     let mut program = String::from(if wide { PRELUDE_WIDE } else { PRELUDE });
     if emitter.image_site.is_some() {
-        program += &sample::image_text();
+        program += &sample::image_text(emitter.image_written);
     }
     program += &emitter.tables;
     let (float_state, float_unit) = float_unit(&emitter.float_ops);
@@ -595,6 +603,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         approximate: emitter.approximate,
         fetches: emitter.fetches,
         image: emitter.image_site,
+        image_written: emitter.image_written,
         writable: emitter.writable,
         regions,
         depth_assumed: emitter.gathers,
@@ -1002,14 +1011,23 @@ impl Lowered {
         &self.reasons
     }
 
-    /// Where the program loads the T# of the one image it samples, if it
-    /// samples one: the launch SGPR of the address and the T#'s offset
-    /// from it. The launch block's image header ([`Layout::launch`]) must
-    /// then hold the words of the T# read there, for the image bound at
-    /// `image0` (t2), or every lane that samples stops
-    /// (`anaconda_wave::image::NOT_GIVEN`).
+    /// Where the program loads the T# of the one image it reads or writes,
+    /// if any: the launch SGPR of the address and the T#'s offset from it.
+    /// The launch block's image header ([`Layout::launch`]) must then hold
+    /// the words of the T# read there, for the image bound at `image0` (t2,
+    /// or u10 when [`image_written`](Lowered::image_written)), or every lane
+    /// that reaches the access stops (`anaconda_wave::image::NOT_GIVEN`).
     pub fn image(&self) -> Option<ImageSite> {
         self.image
+    }
+
+    /// Whether the program stores to the image at [`image`](Lowered::image)
+    /// rather than read it: the host then binds it as the
+    /// `RWTexture2D<float4> image0` at [`WRITABLE_IMAGE_REGISTER`], not the
+    /// texture at [`IMAGE_REGISTER`]. Only a program lowered with writable
+    /// memory ([`lower_compute`]) stores.
+    pub fn image_written(&self) -> bool {
+        self.image_written
     }
 
     /// Whether the program gathers from an image whose every texel is

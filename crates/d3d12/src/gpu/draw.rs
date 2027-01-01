@@ -30,8 +30,9 @@ use anaconda_shader::{
     declared_parameters, fxc_takes, shape_table_entries, tables_in_buffers, COMPUTE_REGIONS,
     COMPUTE_REGIONS_FIRST, COMPUTE_STOPS, ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS, IMAGE_REGISTER,
     MEMORY1_REGISTER, PIXEL_PROFILE, PIXEL_STOPS, PROFILE, SHAPE_ARGS_REGISTER,
-    SHAPE_ROWS_REGISTER, VERTEX_PROFILE, VERTEX_STOPS, WAVES_REGISTER, WRITABLE_MEMORY1_REGISTER,
-    WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER, WRITABLE_MEMORY_REGISTERS,
+    SHAPE_ROWS_REGISTER, VERTEX_PROFILE, VERTEX_STOPS, WAVES_REGISTER, WRITABLE_IMAGE_REGISTER,
+    WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER,
+    WRITABLE_MEMORY_REGISTERS,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{c_void, CString};
@@ -81,10 +82,11 @@ pub const COMPUTE_WAVES_ROOT: u32 = 0;
 pub const COMPUTE_MEMORY_ROOT: u32 = 1;
 /// `launch` (t1).
 pub const COMPUTE_LAUNCH_ROOT: u32 = 2;
-/// The sampled image's table (t2), which a program that samples declares
-/// and reads only while the launch block's image header says it is
-/// bound; a mesh pass binds none, as a mesh program that samples has no
-/// compute entry.
+/// The image's table: the one a program reads (t2), then the one a compute
+/// program stores to ([`WRITABLE_IMAGE_REGISTER`]). A program with an image
+/// access declares one of them and touches it only while the launch
+/// block's image header says it is bound; a mesh pass binds none, as a
+/// mesh program with an image access has no compute entry.
 pub const COMPUTE_IMAGE_ROOT: u32 = 3;
 /// `memory1` (t3).
 pub const COMPUTE_MEMORY1_ROOT: u32 = 4;
@@ -272,7 +274,7 @@ pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, Stri
         parameter(uav, VERTEX_STOPS.into(), D3D12_SHADER_VISIBILITY_VERTEX),
         parameter(uav, PIXEL_STOPS.into(), D3D12_SHADER_VISIBILITY_PIXEL),
         parameter(uav, GEOMETRY_STOPS.into(), D3D12_SHADER_VISIBILITY_GEOMETRY),
-        image_table(&image),
+        image_table(std::slice::from_ref(&image)),
         parameter(srv, MEMORY1_REGISTER.into(), D3D12_SHADER_VISIBILITY_ALL),
         parameter(srv, WAVES_REGISTER.into(), D3D12_SHADER_VISIBILITY_VERTEX),
     ];
@@ -289,7 +291,7 @@ pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, Stri
 /// The root signature of the wave form's compute entries
 /// (`anaconda_shader::Lowered::hlsl`), a mesh pass's included: `waves`
 /// (u0, [`COMPUTE_WAVES_ROOT`]), `memory` (t0) and `launch` (t1), the
-/// sampled image's table (t2, [`COMPUTE_IMAGE_ROOT`]) and `memory1` (t3),
+/// images' table ([`COMPUTE_IMAGE_ROOT`]) and `memory1` (t3),
 /// then a compute program's writable `memory` and `memory1` (u1, u2),
 /// `stops` (u3) and writable `memory2` (u4), a compute entry's
 /// `shape_rows` and `shape_args` (t5, t6) when its shape tables are read
@@ -300,11 +302,17 @@ pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, Stri
 /// writable buffer, `memory3` to `memory7` (u5 to u9,
 /// [`COMPUTE_WRITABLE_MEMORY_ROOTS`]): 31 dwords with eight.
 ///
+/// The table holds the image an entry reads (t2), and after it, only when
+/// `stores_image`, the one it stores to (u10): binding tier 2 wants every
+/// unordered-access view a signature declares bound, and an entry with no
+/// image binds no table.
+///
 /// Panics when `regions` is not [`COMPUTE_REGIONS_FIRST`] to
 /// [`COMPUTE_REGIONS`].
 pub fn compute_root_signature(
     device: &ID3D12Device,
     regions: usize,
+    stores_image: bool,
 ) -> Result<ID3D12RootSignature, String> {
     assert!(
         (COMPUTE_REGIONS_FIRST..=COMPUTE_REGIONS).contains(&regions),
@@ -321,8 +329,8 @@ pub fn compute_root_signature(
         ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
     };
     let (srv, uav) = (D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV);
-    let range = image_range();
-    let mut image = image_table(&range);
+    let ranges = [image_range(), writable_image_range()];
+    let mut image = image_table(&ranges[..1 + usize::from(stores_image)]);
     image.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     // In the order of COMPUTE_WAVES_ROOT, COMPUTE_MEMORY_ROOT,
     // COMPUTE_LAUNCH_ROOT, COMPUTE_IMAGE_ROOT, COMPUTE_MEMORY1_ROOT,
@@ -390,15 +398,26 @@ pub fn image_range() -> D3D12_DESCRIPTOR_RANGE {
     }
 }
 
-/// A pixel-visible table parameter of the one range `range`, which must
-/// outlive the parameter's use.
-pub fn image_table(range: &D3D12_DESCRIPTOR_RANGE) -> D3D12_ROOT_PARAMETER {
+/// The one UAV at [`WRITABLE_IMAGE_REGISTER`] a storing compute entry
+/// writes: the descriptor after [`image_range`]'s in the table.
+fn writable_image_range() -> D3D12_DESCRIPTOR_RANGE {
+    D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+        BaseShaderRegister: WRITABLE_IMAGE_REGISTER.into(),
+        OffsetInDescriptorsFromTableStart: 1,
+        ..image_range()
+    }
+}
+
+/// A pixel-visible table parameter of `ranges`, which must outlive the
+/// parameter's use.
+pub fn image_table(ranges: &[D3D12_DESCRIPTOR_RANGE]) -> D3D12_ROOT_PARAMETER {
     D3D12_ROOT_PARAMETER {
         ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
         Anonymous: D3D12_ROOT_PARAMETER_0 {
             DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
-                NumDescriptorRanges: 1,
-                pDescriptorRanges: range,
+                NumDescriptorRanges: ranges.len() as u32,
+                pDescriptorRanges: ranges.as_ptr(),
             },
         },
         ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -1200,11 +1219,11 @@ impl DrawPipelines {
             root_signature(&device)
         });
         let compute_root = match &root {
-            Ok(_) => compute_root_signature(&device, COMPUTE_REGIONS_FIRST),
+            Ok(_) => compute_root_signature(&device, COMPUTE_REGIONS_FIRST, false),
             Err(e) => Err(e.clone()),
         };
         let compute_root_wide = match &root {
-            Ok(_) => compute_root_signature(&device, COMPUTE_REGIONS),
+            Ok(_) => compute_root_signature(&device, COMPUTE_REGIONS, false),
             Err(e) => Err(e.clone()),
         };
         // Said once here: `widen` refuses every dispatch that wants it.

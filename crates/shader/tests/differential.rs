@@ -12,7 +12,8 @@ mod warp;
 
 use anaconda_rdna::{decode_wave, Wave};
 use anaconda_shader::{
-    lower, lower_fetching, lower_lane, lower_lane_fetching, Lowered, Stop, FLOAT_ALIASES,
+    lower, lower_compute, lower_fetching, lower_lane, lower_lane_fetching, Lowered, Stop,
+    FLOAT_ALIASES,
 };
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::fetch::FETCH_RANGE;
@@ -235,6 +236,49 @@ fn the_writing_programs_lower_as_compute_programs_and_reach_each_outcome() {
         assert!(outcomes.contains(&outcome), "{outcome:?}");
     }
     assert!(chosen > 0, "no run where the lane order decides");
+}
+
+#[test]
+fn every_image_access_lowers_and_its_worlds_end_and_stop() {
+    // What the WARP check compares: each access run to its end, and each
+    // refusal a lane, a T# or an instruction can bring.
+    for access in &corpus::image::ACCESSES {
+        for stop in lower_compute(&access.program(), corpus::STEP_LIMIT).stops() {
+            assert!(
+                !matches!(stop, Stop::NotLowered { .. }),
+                "{}: {stop}",
+                access.name
+            );
+        }
+    }
+    let outcomes = corpus::image::outcomes();
+    for access in &corpus::image::ACCESSES {
+        let refused: Vec<&str> = outcomes
+            .iter()
+            .filter(|(name, _, ended)| *name == access.name && ended.is_err())
+            .map(|(_, world, _)| *world)
+            .collect();
+        // An S# not run stops every wave with a lane, and an instruction
+        // not run every wave.
+        let worlds = corpus::image::worlds().len();
+        if access.name.contains("not run") {
+            assert_eq!(refused.len(), worlds - 1, "{}", access.name);
+            continue;
+        }
+        if access.name.contains("without unorm") {
+            assert_eq!(refused.len(), worlds, "{}", access.name);
+            continue;
+        }
+        let mut want = Vec::new();
+        if access.name.contains("sample") || access.name.contains("gather") {
+            // The integer -1 is a NaN as a float, and only a wrapped
+            // coordinate has a largest one.
+            want.extend(["texels", "some lanes' texels", "a NaN coordinate"]);
+            want.extend(access.wraps_across().then_some("one past the snap"));
+        }
+        want.extend(["no image", "another image's T#"]);
+        assert_eq!(refused, want, "{}", access.name);
+    }
 }
 
 #[test]

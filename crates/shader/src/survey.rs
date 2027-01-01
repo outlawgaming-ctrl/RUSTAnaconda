@@ -18,7 +18,7 @@
 //! under its own name ([`BEHIND_A_STOP`]), apart from the faults a wave
 //! can reach.
 
-use crate::emit::{reach, Behind, Emitter};
+use crate::emit::{Behind, Emitter};
 use crate::input::{behind_call, BehindCall, InputRecord};
 use crate::provenance::{trace, Provenance};
 use crate::{stop_name, Stop};
@@ -93,16 +93,7 @@ pub fn survey(program: &[u32]) -> Survey {
 /// [`survey`] of a vertex shader whose fetch hands back `record`, if it
 /// has one: with the scan behind its call.
 pub fn survey_inputs(program: &[u32], record: Option<&InputRecord>) -> Survey {
-    let mut emitter = Emitter::surveying(program);
-    let mut cases = reach(&mut emitter);
-    // An image sample is lowered by what a first pass found, as
-    // `crate::lowered` lowers it.
-    if emitter.samples {
-        let mut again = emitter.again();
-        again.images = Some(crate::sample::facts(&cases, None));
-        cases = reach(&mut again);
-        emitter = again;
-    }
+    let (emitter, cases) = crate::reached(Emitter::surveying(program));
     let mut found = Survey {
         provenance: trace(&cases),
         behind_call: record.and_then(|record| behind_call(&cases, record)),

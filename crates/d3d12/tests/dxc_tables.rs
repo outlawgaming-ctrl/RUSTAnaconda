@@ -69,7 +69,7 @@ macro_rules! rig {
         let dxc = require_dxc!(dxc::loaded());
         let gpu = require_gpu!(Adapter::enumerate(AdapterKind::Hardware, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
-        let root = compute_root_signature(gpu.device(), COMPUTE_REGIONS_FIRST).unwrap();
+        let root = compute_root_signature(gpu.device(), COMPUTE_REGIONS_FIRST, false).unwrap();
         Rig { gpu, root, dxc }
     }};
 }

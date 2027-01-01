@@ -52,14 +52,15 @@ impl Group {
     /// as [`Wave64::run`] gives it: the instructions it ran, or why it
     /// stopped.
     ///
-    /// The waves share the first wave's memory as they share the LDS:
-    /// each turn sees every write made before it, and each wave holds the
-    /// memory as the run left it.
+    /// The waves share the first wave's memory and image as they share the
+    /// LDS: each turn sees every write made before it, and each wave holds
+    /// both as the run left them.
     pub fn run(&mut self, program: &[u32], step_limit: u64) -> Vec<Result<u64, Error>> {
         let code = jump::Code::main(program);
         let mut runs: Vec<Resume> = self.waves.iter().map(|_| Resume::new(&code)).collect();
         let mut ended: Vec<Option<Result<u64, Error>>> = vec![None; self.waves.len()];
         let mut memory = std::mem::take(&mut self.waves[0].memory);
+        let mut image = self.waves[0].image.take();
         loop {
             let mut waiting = false;
             for ((wave, run), ended) in self.waves.iter_mut().zip(&mut runs).zip(&mut ended) {
@@ -68,8 +69,10 @@ impl Group {
                 }
                 wave.lds = Some(std::mem::take(&mut self.lds));
                 std::mem::swap(&mut wave.memory, &mut memory);
+                std::mem::swap(&mut wave.image, &mut image);
                 let turn = wave.run_to_barrier(&code, run, step_limit);
                 std::mem::swap(&mut wave.memory, &mut memory);
+                std::mem::swap(&mut wave.image, &mut image);
                 self.lds = wave.lds.take().expect("the group's LDS, kept by its wave");
                 match turn {
                     Ok(None) => waiting = true,
@@ -80,6 +83,7 @@ impl Group {
             if !waiting {
                 for wave in &mut self.waves {
                     wave.memory = memory.clone();
+                    wave.image = image.clone();
                 }
                 return ended.into_iter().flatten().collect();
             }
@@ -241,6 +245,56 @@ mod tests {
             );
         }
         assert_eq!(stopping.waves[0].vgpr(1, 0), 1);
+    }
+
+    #[test]
+    fn a_wave_loads_the_texel_the_other_stored_before_the_barrier() {
+        use crate::image::{Image, Texture, FORMAT_8_8_8_8_UNORM, IMG_2D, SEL_X};
+        const ONE: u32 = 1.0f32.to_bits();
+        // Texel (w, 0) is wave w's; each then loads the other's.
+        let program = program(&[
+            ("v_lshrrev_b32_e32 v4, 6, v0", &[0x2c080086]),
+            ("v_mov_b32_e32 v5, 0", &[0x7e0a0280]),
+            ("v_mov_b32_e32 v3, 1.0", &[0x7e0602f2]),
+            (
+                "image_store v3, v[4:5], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
+                &[0xf0201108, 0x00020304],
+            ),
+            BARRIER,
+            ("v_xor_b32_e32 v4, 1, v4", &[0x3a080881]),
+            (
+                "image_load v3, v[4:5], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
+                &[0xf0001108, 0x00020304],
+            ),
+            ENDPGM,
+        ]);
+        let t = Texture {
+            base: 0x1000,
+            format: FORMAT_8_8_8_8_UNORM,
+            width: 2,
+            height: 1,
+            dst_sel: [0, 1, 2, 3].map(|c| SEL_X + c),
+            base_level: 0,
+            last_level: 0,
+            sw_mode: 0,
+            kind: IMG_2D,
+        }
+        .words();
+        let mut head = Wave64::new();
+        head.sgprs[8..16].copy_from_slice(&t);
+        head.image = Some(Image {
+            t,
+            width: 2,
+            height: 1,
+            texels: vec![[0; 4]; 2].into(),
+        });
+        let mut group = Group::launch(&head, GROUP_SGPR, 0, 128, LDS_DWORDS);
+        assert_eq!(group.run(&program, STEP_LIMIT), [Ok(8), Ok(8)]);
+        for wave in &group.waves {
+            assert_eq!(wave.vgpr(3, 0), ONE);
+            let left = &wave.image.as_ref().unwrap().texels;
+            assert_eq!(left[..], [[ONE, 0, 0, 0]; 2], "both stores are kept");
+        }
     }
 
     #[test]

@@ -1,0 +1,404 @@
+//! The loads, stores and level-zero samples and gathers, and addresses
+//! each in a VGPR of its own.
+
+use super::*;
+use std::collections::BTreeSet;
+
+const LOAD: Line = (
+    "image_load v[4:7], v[0:1], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm",
+    &[0xf0001f08, 0x00020400],
+);
+const LOAD_XZ_NSA: Line = (
+    "image_load v[4:5], [v0, v2], s[8:15] dmask:0x5 dim:SQ_RSRC_IMG_2D unorm",
+    &[0xf000150a, 0x00020400, 0x00000002],
+);
+const STORE: Line = (
+    "image_store v[4:7], v[0:1], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm",
+    &[0xf0201f08, 0x00020400],
+);
+const STORE_XW_NSA: Line = (
+    "image_store v[4:5], [v0, v2], s[8:15] dmask:0x9 dim:SQ_RSRC_IMG_2D unorm",
+    &[0xf020190a, 0x00020400, 0x00000002],
+);
+const SAMPLE_LZ: Line = (
+    "image_sample_lz v[4:7], v[0:1], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D",
+    &[0xf09c0f08, 0x00820400],
+);
+const SAMPLE_LZ_YZ_NSA: Line = (
+    "image_sample_lz v[4:5], [v0, v2], s[8:15], s[16:19] dmask:0x6 dim:SQ_RSRC_IMG_2D",
+    &[0xf09c060a, 0x00820400, 0x00000002],
+);
+const SAMPLE_NSA: Line = (
+    "image_sample v[4:7], [v0, v2], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D",
+    &[0xf0800f0a, 0x00820400, 0x00000002],
+);
+const GATHER_LZ: Line = (
+    "image_gather4_lz v[4:7], v[0:1], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D",
+    &[0xf11c0108, 0x00820400],
+);
+const GATHER_LZ_Z_NSA: Line = (
+    "image_gather4_lz v[4:7], [v0, v2], s[8:15], s[16:19] dmask:0x4 dim:SQ_RSRC_IMG_2D",
+    &[0xf11c040a, 0x00820400, 0x00000002],
+);
+/// The accesses, each in one form.
+const ALL: [Line; 5] = [SAMPLE, SAMPLE_LZ, GATHER_LZ, LOAD, STORE];
+
+/// A bilinear S#, clamped to the last texel.
+const BILINEAR: [u32; 4] = [
+    TEX_CLAMP_LAST_TEXEL | TEX_CLAMP_LAST_TEXEL << 3,
+    0,
+    1 << 20 | 1 << 22,
+    0,
+];
+
+/// A wave as [`wave`]'s with a bilinear S#, given writable memory, lane `l`
+/// at the integer coordinates `at(l)`, and v1's in v2 too, where the NSA
+/// lines look.
+fn placed(at: impl Fn(usize) -> (u32, u32)) -> Wave64 {
+    let mut wave = wave(plain_t(), BILINEAR, |_| (0.0, 0.0));
+    wave.writable = true;
+    for lane in 0..LANES {
+        let (x, y) = at(lane);
+        for (reg, value) in [(0, x), (1, y), (2, y)] {
+            wave.set_vgpr(reg, lane, value);
+        }
+    }
+    wave
+}
+
+/// As [`placed`], at the coordinates whose bilinear taps are texels `x` and
+/// `x + 1` across and `y` and `y + 1` down, a quarter of the way along
+/// each, for (`x`, `y`) of `at(l)`.
+fn between(at: impl Fn(usize) -> (f32, f32)) -> Wave64 {
+    placed(|lane| {
+        let (x, y) = at(lane);
+        let along = |texel: f32, size: u32| ((texel + 0.75) / size as f32).to_bits();
+        (along(x, WIDTH), along(y, HEIGHT))
+    })
+}
+
+fn active() -> impl Iterator<Item = usize> {
+    (0..LANES).filter(|lane| SOME_LANES >> lane & 1 == 1)
+}
+
+/// The data VGPRs `line` leaves in lane `lane`, `count` of them.
+fn data(wave: &Wave64, lane: usize, count: u8) -> Vec<u32> {
+    (4..4 + count).map(|reg| wave.vgpr(reg, lane)).collect()
+}
+
+/// Moves each lane's v1 away, so an NSA line that reads the run instead of
+/// its named VGPR goes wrong.
+fn decoyed(mut wave: Wave64) -> Wave64 {
+    for lane in 0..LANES {
+        wave.set_vgpr(1, lane, 0.999f32.to_bits());
+    }
+    wave
+}
+
+#[test]
+fn a_load_gives_the_texel_its_integers_name_and_zero_past_an_edge() {
+    let places = [(3, 1), (0, 0), (WIDTH, 0), (u32::MAX, 1)];
+    let at = |lane: usize| {
+        let nth = active().position(|l| l == lane);
+        places[nth.unwrap_or(0)]
+    };
+    let mut whole = placed(at);
+    run(&mut whole, LOAD).unwrap();
+    for (lane, (x, y)) in active().zip(places) {
+        let inside = x < WIDTH && y < HEIGHT;
+        let want: Vec<u32> = (0..4)
+            .map(|c| if inside { texel(x, y, c) } else { 0 })
+            .collect();
+        assert_eq!(data(&whole, lane, 4), want, "({x}, {y})");
+    }
+    assert_eq!(data(&whole, 1, 4), [UNTOUCHED; 4], "a lane not active");
+    // Past the lower edge alone, which a read by the row's place alone
+    // would take for no texel at all.
+    let mut below = placed(|_| (1, HEIGHT));
+    run(&mut below, LOAD).unwrap();
+    assert_eq!(data(&below, 0, 4), [0; 4]);
+
+    let mut nsa = decoyed(placed(|_| (2, 1)));
+    run(&mut nsa, LOAD_XZ_NSA).unwrap();
+    assert_eq!(data(&nsa, 0, 2), [texel(2, 1, 0), texel(2, 1, 2)]);
+    assert_eq!(nsa.vgpr(6, 0), UNTOUCHED, "two channels are written");
+}
+
+#[test]
+fn a_load_takes_the_selects_past_an_edge_too() {
+    // z, 1, 0, x.
+    let t = t_words(WIDTH, HEIGHT, [6, 1, 0, 4], (0, 0), 9);
+    let mut wave = placed(|lane| (if lane == 0 { 1 } else { WIDTH }, 1));
+    wave.sgprs[T_SGPR..T_SGPR + 8].copy_from_slice(&t);
+    wave.image = Some(image(t, WIDTH, HEIGHT));
+    run(&mut wave, LOAD).unwrap();
+    let one = 1.0f32.to_bits();
+    assert_eq!(data(&wave, 0, 4), [texel(1, 1, 2), one, 0, texel(1, 1, 0)]);
+    assert_eq!(data(&wave, 5, 4), [0, one, 0, 0], "past the edge");
+}
+
+#[test]
+fn a_stored_value_is_the_formats_nearest_step() {
+    let step = |n: u32| (n as f32 / 255.0).to_bits();
+    for (value, want) in [
+        (0.0, 0),
+        (-0.0, 0),
+        (-1.5, 0),
+        (f32::NEG_INFINITY, 0),
+        (f32::NAN, 0),
+        (1e-40, 0),
+        (1.0, 255),
+        (7.25, 255),
+        (f32::INFINITY, 255),
+        (0.5, 128),
+        (0.25, 64),
+        (100.4 / 255.0, 100),
+        (100.6 / 255.0, 101),
+    ] {
+        let got = stored(FORMAT_8_8_8_8_UNORM, f32::to_bits(value));
+        assert_eq!(got, Ok(step(want)), "{value}");
+    }
+    // Each step is stored as itself.
+    for n in 0..=255 {
+        assert_eq!(stored(FORMAT_8_8_8_8_UNORM, step(n)), Ok(step(n)), "{n}");
+    }
+    assert_eq!(stored(FORMAT_8_8_8_8_UNORM + 1, 0), Err(TEXTURE_FORM));
+}
+
+/// The image of `wave` after a run.
+fn texels(wave: &Wave64) -> &[[u32; CHANNELS]] {
+    &wave.image.as_ref().unwrap().texels
+}
+
+#[test]
+fn a_store_writes_whole_texels_inside_the_image() {
+    // Lane 5 stores past the right edge, lane 32 past the lower one.
+    let at = |lane: usize| match lane {
+        0 => (1, 0),
+        5 => (WIDTH, 0),
+        32 => (0, HEIGHT),
+        _ => (3, 1),
+    };
+    let steps = |lane: usize, c: u8| (lane as u32 + 10 * u32::from(c)) as f32 / 255.0;
+    let filled = |mut wave: Wave64| {
+        for lane in 0..LANES {
+            for c in 0..4 {
+                wave.set_vgpr(4 + c, lane, steps(lane, c).to_bits());
+            }
+        }
+        wave
+    };
+    let mut whole = filled(placed(at));
+    let before = whole.clone();
+    run(&mut whole, STORE).unwrap();
+    for (i, (got, was)) in texels(&whole).iter().zip(texels(&before)).enumerate() {
+        let want = match i as u32 {
+            1 => std::array::from_fn(|c| steps(0, c as u8).to_bits()),
+            i if i == WIDTH + 3 => std::array::from_fn(|c| steps(63, c as u8).to_bits()),
+            _ => *was,
+        };
+        assert_eq!(*got, want, "texel {i}");
+    }
+    assert!(results(&whole) == results(&before), "no VGPR is written");
+    assert_eq!(whole.lane_order_chosen, 0, "no two lanes met");
+
+    // The channels the dmask names, from VGPRs in a row; 0 in the others.
+    let mut two = filled(decoyed(placed(|lane| (lane as u32 % 2, 1))));
+    two.exec = 1;
+    run(&mut two, STORE_XW_NSA).unwrap();
+    let want = [steps(0, 0).to_bits(), 0, 0, steps(0, 1).to_bits()];
+    assert_eq!(texels(&two)[WIDTH as usize], want);
+}
+
+#[test]
+fn a_stores_data_may_end_at_v255() {
+    const LINE: Line = (
+        "image_store v[254:255], v[0:1], s[8:15] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm",
+        &[0xf0201308, 0x0002fe00],
+    );
+    let mut wave = placed(|_| (0, 0));
+    wave.exec = 1;
+    wave.set_vgpr(255, 0, 1.0f32.to_bits());
+    run(&mut wave, LINE).unwrap();
+    assert_eq!(texels(&wave)[0], [0, 1.0f32.to_bits(), 0, 0]);
+}
+
+#[test]
+fn lanes_storing_to_one_texel_write_in_ascending_order_and_are_counted() {
+    let mut wave = placed(|_| (2, 1));
+    for lane in 0..LANES {
+        wave.set_vgpr(4, lane, (lane as f32 / 255.0).to_bits());
+    }
+    run(&mut wave, STORE).unwrap();
+    let last = (63.0f32 / 255.0).to_bits();
+    assert_eq!(texels(&wave)[WIDTH as usize + 2][0], last);
+    assert_eq!(wave.lane_order_chosen, 1);
+    // Lanes that meet past the edge write nothing, so nothing was chosen.
+    let mut past = placed(|_| (WIDTH, 1));
+    run(&mut past, STORE).unwrap();
+    assert_eq!(past.lane_order_chosen, 0);
+}
+
+#[test]
+fn a_store_is_refused_in_a_read_only_wave_and_through_other_selects() {
+    let mut read_only = placed(|_| (0, 0));
+    read_only.writable = false;
+    let before = read_only.image.clone();
+    assert_eq!(refusal(run(&mut read_only, STORE)), store::READ_ONLY);
+    assert!(read_only.image == before);
+    // Whatever EXEC holds: it is the wave's rule.
+    read_only.exec = 0;
+    assert_eq!(refusal(run(&mut read_only, STORE)), store::READ_ONLY);
+    assert_eq!(Wave64::refusal(&decoded(STORE)), Some(store::READ_ONLY));
+    assert_eq!(Wave64::writable_refusal(&decoded(STORE)), None);
+
+    for sel in [[6, 5, 4, 7], [4, 5, 6, 1], [4, 4, 4, 4]] {
+        let t = t_words(WIDTH, HEIGHT, sel, (0, 0), 9);
+        let mut wave = placed(|_| (0, 0));
+        wave.sgprs[T_SGPR..T_SGPR + 8].copy_from_slice(&t);
+        wave.image = Some(image(t, WIDTH, HEIGHT));
+        let before = wave.image.clone();
+        assert_eq!(
+            refusal(run(&mut wave, STORE)),
+            store::STORE_SELECT,
+            "{sel:?}"
+        );
+        assert!(wave.image == before, "{sel:?}");
+    }
+}
+
+#[test]
+fn a_level_zero_sample_filters_as_a_sample_does_whatever_the_footprint() {
+    let at = |lane: usize| ((lane % 3) as f32, 0.0);
+    let mut plain = between(at);
+    let mut zero = plain.clone();
+    run(&mut plain, SAMPLE).unwrap();
+    run(&mut zero, SAMPLE_LZ).unwrap();
+    assert!(results(&zero) == results(&plain));
+    // Texels (0, 0), (1, 0), (0, 1) and (1, 1) are 0, 1, 10 and 11: a
+    // quarter along each way is 0.25 + 2.5.
+    assert_eq!(zero.vgpr(4, 0), 2.75f32.to_bits());
+
+    // An anisotropic S#, which an image_sample refuses in a wave with no
+    // quads, takes its one tap.
+    let mut aniso = between(at);
+    aniso.sgprs[S_SGPR] |= 4 << 9;
+    refused(aniso.clone(), SAMPLE, launch::LOD_FROM_QUAD, "image_sample");
+    run(&mut aniso, SAMPLE_LZ).unwrap();
+    assert!(results(&aniso) == results(&plain));
+
+    // Which of two kinds of filter level 0 takes is not established; an
+    // image_sample would ask its quad.
+    let mut mixed = between(at);
+    mixed.sgprs[S_SGPR + 2] = 1 << 20;
+    refused(mixed.clone(), SAMPLE, launch::LOD_FROM_QUAD, "image_sample");
+    refused(mixed, SAMPLE_LZ, SAMPLER_FORM, "image_sample_lz");
+
+    let mut nsa = decoyed(between(at));
+    run(&mut nsa, SAMPLE_LZ_YZ_NSA).unwrap();
+    assert_eq!(data(&nsa, 0, 2), [plain.vgpr(5, 0), plain.vgpr(6, 0)]);
+    let mut nsa = decoyed(between(at));
+    run(&mut nsa, SAMPLE_NSA).unwrap();
+    assert!(results(&nsa) == results(&plain));
+}
+
+#[test]
+fn a_gather_gives_one_channel_of_four_texels_from_the_lower_left_round() {
+    let at = |lane: usize| ((lane % 3) as f32, 0.0);
+    let round =
+        |x: u32, c: u32| [(x, 1), (x + 1, 1), (x + 1, 0), (x, 0)].map(|(x, y)| texel(x, y, c));
+    let mut wave = between(at);
+    run(&mut wave, GATHER_LZ).unwrap();
+    for lane in active() {
+        assert_eq!(
+            data(&wave, lane, 4),
+            round(lane as u32 % 3, 0),
+            "lane {lane}"
+        );
+    }
+    assert_eq!(data(&wave, 1, 4), [UNTOUCHED; 4], "a lane not active");
+    // The channel the dmask names, after the selects: z reads y's.
+    let t = t_words(WIDTH, HEIGHT, [4, 5, 5, 7], (0, 0), 9);
+    let mut nsa = decoyed(between(at));
+    nsa.sgprs[T_SGPR..T_SGPR + 8].copy_from_slice(&t);
+    nsa.image = Some(image(t, WIDTH, HEIGHT));
+    run(&mut nsa, GATHER_LZ_Z_NSA).unwrap();
+    assert_eq!(data(&nsa, 5, 4), round(2, 1));
+    // The filters are not looked at (point, one of each kind, anisotropic
+    // point), nor is the anisotropy ratio; the addressing is.
+    let edge = between(|_| (3.0, 0.0));
+    for (filters, ratio) in [
+        (0, 0),
+        (1 << 20, 0),
+        (1 << 22, 4 << 9),
+        (2 << 20 | 2 << 22, 0),
+    ] {
+        let mut any = edge.clone();
+        any.sgprs[S_SGPR] |= ratio;
+        any.sgprs[S_SGPR + 2] = filters;
+        run(&mut any, GATHER_LZ).unwrap();
+        assert_eq!(
+            data(&any, 0, 4),
+            [(3, 1), (3, 1), (3, 0), (3, 0)].map(|(x, y)| texel(x, y, 0)),
+            "filters {filters:#x}, ratio {ratio:#x}"
+        );
+    }
+    let mut wrapped = edge;
+    wrapped.sgprs[S_SGPR] = TEX_WRAP | TEX_CLAMP_LAST_TEXEL << 3;
+    run(&mut wrapped, GATHER_LZ).unwrap();
+    assert_eq!(
+        data(&wrapped, 0, 4),
+        [(3, 1), (0, 1), (0, 0), (3, 0)].map(|(x, y)| texel(x, y, 0))
+    );
+    // A gather's assumed result is for the gathers of a pyramid only.
+    let mut assumed = between(at);
+    assumed.gather_assumed = Some(FAR_DEPTH);
+    run(&mut assumed, GATHER_LZ).unwrap();
+    assert!(results(&assumed) == results(&wave));
+}
+
+#[test]
+fn each_access_is_refused_by_name_and_writes_nothing() {
+    let several = t_words(WIDTH, HEIGHT, [4, 5, 6, 7], (0, 1), 9);
+    let array = t_words(WIDTH, HEIGHT, [4, 5, 6, 7], (0, 0), 13);
+    let mut named = BTreeSet::new();
+    for line in ALL {
+        let mut access = |case: &str, want: Refusal, change: &dyn Fn(&mut Wave64)| {
+            let mut wave = between(|_| (0.0, 0.0));
+            change(&mut wave);
+            let before = wave.image.clone();
+            let vgprs = results(&wave);
+            assert_eq!(refusal(run(&mut wave, line)), want, "{}: {case}", line.0);
+            assert!(wave.image == before && results(&wave) == vgprs, "{case}");
+            named.insert(case.to_string());
+        };
+        let through = |t: [u32; 8]| {
+            move |wave: &mut Wave64| {
+                wave.sgprs[T_SGPR..T_SGPR + 8].copy_from_slice(&t);
+                wave.image = Some(image(t, WIDTH, HEIGHT));
+            }
+        };
+        access("no image", NOT_GIVEN, &|wave| wave.image = None);
+        access("another T#", NOT_GIVEN, &|wave| wave.sgprs[T_SGPR + 7] ^= 1);
+        access("an array", TEXTURE_FORM, &through(array));
+        let levels = match line == SAMPLE {
+            true => launch::LOD_FROM_QUAD,
+            false => LEVELS,
+        };
+        access("several levels", levels, &through(several));
+        if line != LOAD && line != STORE {
+            access("a depth compare", SAMPLER_FORM, &|wave| {
+                wave.sgprs[S_SGPR] |= 1 << 12
+            });
+            // One lane of several, so the others' results are held back.
+            access("a NaN", float::NAN, &|wave| {
+                wave.set_vgpr(1, 32, f32::NAN.to_bits())
+            });
+        }
+        // With no lane active nothing is read, so nothing is refused.
+        let mut idle = Wave64::new();
+        idle.writable = true;
+        run(&mut idle, line).unwrap();
+    }
+    assert_eq!(named.len(), 6);
+}

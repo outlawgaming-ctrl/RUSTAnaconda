@@ -259,9 +259,10 @@ impl Lowered {
     /// states a group.
     ///
     /// Refused for a program lowered with read-only memory
-    /// ([`DrawError::ReadOnly`]), and for one that samples
+    /// ([`DrawError::ReadOnly`]), and for one that reads or writes an image
     /// ([`DrawError::ComputeImage`]): the image is bound for the pixel
-    /// stage only. A gather reads no image, so it is not refused here.
+    /// stage only. An assumed gather reads no image, so it is not refused
+    /// here.
     /// Refused for a group of no threads or of more than [`COMPUTE_GROUP_WAVES`]
     /// waves' ([`DrawError::GroupThreads`]).
     pub fn compute_waves(&self, threads: usize) -> Result<String, DrawError> {

@@ -198,10 +198,10 @@ pub enum DrawError {
     /// The pixel interpolates and its pipeline has no setup geometry
     /// entry to give it the differences and barycentrics.
     NoSetupStage,
-    /// A vertex program samples an image: the image is bound for the
-    /// pixel stage only.
-    // shortcut: images in the pixel entry only, as the title's one sample
-    // is; bind t2 for every stage when a vertex program samples.
+    /// A vertex program reads or writes an image: the image is bound for
+    /// the pixel stage only.
+    // shortcut: images in the pixel entry only; upgrade in step 87 (images
+    // in every stage).
     VertexImage,
     /// The program was lowered with writable memory
     /// ([`lower_compute`](crate::lower_compute)): it has only the compute
@@ -210,8 +210,8 @@ pub enum DrawError {
     /// The compute entry was asked of a program lowered with read-only
     /// memory: its stores would all stop.
     ReadOnly,
-    /// A compute program samples an image: the image is bound for the
-    /// pixel stage only (compute replay plan, images in compute).
+    /// A compute program reads or writes an image: the image is bound for
+    /// the pixel stage only (compute replay plan, images in compute).
     ComputeImage,
     /// The compute entry was asked for a group of no threads, or of more
     /// than one wave's (`anaconda_wave::compute::GROUP_THREADS`).
@@ -249,14 +249,14 @@ impl fmt::Display for DrawError {
                 f,
                 "the pixel interpolates, and no setup geometry entry gives it differences"
             ),
-            DrawError::VertexImage => f.write_str("a vertex program samples an image"),
+            DrawError::VertexImage => f.write_str("a vertex program reads or writes an image"),
             DrawError::Writable => {
                 f.write_str("a program lowered with writable memory has only the compute entry")
             }
             DrawError::ReadOnly => {
                 f.write_str("a compute entry of a program lowered with read-only memory")
             }
-            DrawError::ComputeImage => f.write_str("a compute program samples an image"),
+            DrawError::ComputeImage => f.write_str("a compute program reads or writes an image"),
             DrawError::GroupThreads(threads) => write!(
                 f,
                 "a compute group of {threads} threads, not 1 to {}",
