@@ -547,6 +547,16 @@ pub enum Command {
         base_vertex: i32,
         start_instance: u32,
     },
+    /// Slot 61, `ExecuteIndirect` of one draw, `indexed` or not, whose
+    /// numbers lie at `offset` in the `arguments` buffer resource, which the
+    /// GPU may write before the list runs. Work, as [`Command::Draw`] is;
+    /// replay refuses every one by name ([`replay::Unresolved::DrawIndirect`],
+    /// docs/shader-draw-form.md §12.4 step 81).
+    DrawIndirect {
+        arguments: u64,
+        offset: u64,
+        indexed: bool,
+    },
     /// Slot 14, `Dispatch(u32 x, u32 y, u32 z)`: the thread group counts,
     /// each 1 to [`DISPATCH_GROUPS_MAX`]. A dispatch is work, not bound
     /// state; replay refuses it until compute work is replayed.
@@ -872,6 +882,7 @@ impl Recording {
                 c,
                 Command::Draw { .. }
                     | Command::DrawIndexed { .. }
+                    | Command::DrawIndirect { .. }
                     | Command::Dispatch { .. }
                     | Command::DispatchIndirect { .. }
                     | Command::DispatchMesh { .. }
@@ -1220,6 +1231,7 @@ impl Bound {
             | Command::LostBarrier
             | Command::Draw { .. }
             | Command::DrawIndexed { .. }
+            | Command::DrawIndirect { .. }
             | Command::Dispatch { .. }
             | Command::DispatchIndirect { .. }
             | Command::DispatchMesh { .. }
