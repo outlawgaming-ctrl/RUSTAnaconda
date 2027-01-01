@@ -1,6 +1,7 @@
 //! Containers built here field by field, in the shape the title's have:
 //! no game bytes (DATA-RULES.md).
 
+use super::testcontainer::*;
 use super::*;
 use crate::lower;
 use anaconda_pipeline::dxbc::{CONTAINER_SIZE_AT, PART_COUNT_AT, PART_HEADER};
@@ -16,30 +17,10 @@ const NOP: u32 = 0xbf80_0000;
 const ENDPGM: u32 = 0xbf81_0000;
 /// `v_sin_f32_e32 v0, v1`, which the interpreter refuses.
 const FLOAT_SINE: u32 = 0x7e00_6b01;
-/// Where the test shaders keep their stage record, clear of the slots.
-const RECORD_AT: u64 = 0xb0;
 /// Bytes of the stage record before the code in the test shaders: the
 /// title's records are longer than the two fields read.
 const RECORD_BYTES: usize = 0x40;
 const STEP_LIMIT: u32 = 16;
-
-/// An identity instruction carrying `bits`: a VOP3 `v_nop` with VGPR
-/// sources and a literal third.
-fn identity_group(bits: u32) -> [u32; IDENTITY_GROUP] {
-    let first = vop3::OPCODE.put(vop3::PREFIX.put(bits & 0xffff), VOP3_NOP);
-    let [a, b, c] = vop3_sources::SRC;
-    let second = c.put(b.put(a.put(0, 0x1a6), 0x194), LITERAL.into());
-    [first, second, bits]
-}
-
-fn identity() -> [u32; IDENTITY_DWORDS] {
-    let (a, b) = (identity_group(0x1234_5678), identity_group(0x9abc_def0));
-    [a[0], a[1], a[2], b[0], b[1], b[2]]
-}
-
-fn bytes(dwords: &[u32]) -> Vec<u8> {
-    dwords.iter().flat_map(|d| d.to_le_bytes()).collect()
-}
 
 /// An unpacked shader whose `slots` each name the one stage record, which
 /// names `code`.
@@ -47,108 +28,10 @@ fn fssm(slots: &[usize], code: &[u8]) -> Vec<u8> {
     fssm_with(slots, &[0; RECORD_BYTES], code, &[])
 }
 
-/// [`fssm`] with the stage record `record`, whose head is filled in, and
-/// `tail` after the code.
-fn fssm_with(slots: &[usize], record: &[u8], code: &[u8], tail: &[u8]) -> Vec<u8> {
-    let mut payload = vec![0; RECORD_AT as usize];
-    payload.extend_from_slice(record);
-    for slot in 0..STAGE_SLOTS {
-        let value = if slots.contains(&slot) {
-            RECORD_AT
-        } else {
-            NO_STAGE
-        };
-        let at = STAGE_SLOTS_AT as usize + slot * 8;
-        payload[at..at + 8].copy_from_slice(&value.to_le_bytes());
-    }
-    let record = RECORD_AT as usize;
-    let code_at = payload.len() as u64;
-    payload[record..record + 8].copy_from_slice(&code_at.to_le_bytes());
-    payload[record + 8..record + 16].copy_from_slice(&(code.len() as u64).to_le_bytes());
-    payload.extend_from_slice(code);
-    payload.extend_from_slice(tail);
-
-    let mut shader = bytes(&[FSSM_TAG, FSSM_VERSION]);
-    shader.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-    shader.extend(payload);
-    shader
-}
-
-/// A packed shader block that declares `unpacked` bytes for `shader`.
-fn xbch(shader: &[u8], unpacked: u64) -> Vec<u8> {
-    let stream = miniz_oxide::deflate::compress_to_vec_zlib(shader, 6);
-    let mut block = bytes(&[XBCH_TAG, XBCH_VERSION]);
-    block.extend_from_slice(&(stream.len() as u64).to_le_bytes());
-    block.extend_from_slice(&unpacked.to_le_bytes());
-    block.extend(stream);
-    block
-}
-
-/// A `DXIL` part's data: the program header, then a table of `blocks`
-/// (type, bytes) and the blocks.
-fn dxil(blocks: &[(u32, &[u8])]) -> Vec<u8> {
-    let mut part = bytes(&[0x66, 0, DXIL_TAG, 0x106, 0, 0]);
-    let rows = blocks.len() as u32;
-    part.extend(bytes(&[XDAT_TAG, rows, rows * XDAT_ROW as u32]));
-    let mut at = part.len() as u32 + rows * XDAT_ROW as u32;
-    for (kind, block) in blocks {
-        part.extend(bytes(&[*kind, at, block.len() as u32]));
-        at += block.len() as u32;
-    }
-    for (_, block) in blocks {
-        part.extend_from_slice(block);
-    }
-    part
-}
-
-/// A DXBC container of `parts` (tag, data).
-fn dxbc(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
-    let header = PART_COUNT_AT + 4 + parts.len() * 4;
-    let size: usize = parts.iter().map(|(_, data)| PART_HEADER + data.len()).sum();
-    let mut container = b"DXBC".to_vec();
-    container.extend([0; 16]);
-    container.extend(bytes(&[1, (header + size) as u32, parts.len() as u32]));
-    let mut at = header;
-    for (_, data) in parts {
-        container.extend((at as u32).to_le_bytes());
-        at += PART_HEADER + data.len();
-    }
-    for (tag, data) in parts {
-        container.extend_from_slice(*tag);
-        container.extend((data.len() as u32).to_le_bytes());
-        container.extend_from_slice(data);
-    }
-    container
-}
-
 /// A container shaped like the title's around the unpacked `shader`:
 /// other parts and blocks on both sides of the ones read.
 fn container_of(shader: &[u8]) -> Vec<u8> {
     container_with_psv0(shader, &[1; 20])
-}
-
-/// [`container_of`] with the `PSV0` part's data `psv0`.
-fn container_with_psv0(shader: &[u8], psv0: &[u8]) -> Vec<u8> {
-    let block = xbch(shader, shader.len() as u64);
-    let part = dxil(&[
-        (XDAT_SAME_IN_ALL, &[7; 16]),
-        (XDAT_PACKED_SHADER, &block),
-        (7, &[9; 28]),
-    ]);
-    dxbc(&[
-        (&PSV0_TAG.to_le_bytes(), psv0),
-        (b"ISG1", &[3; 8]),
-        (b"OSG1", &[4; 6]),
-        (b"DXIL", &part),
-        (b"PRIV", &[2; 12]),
-    ])
-}
-
-/// The identity, then `program`, as a stage's code.
-fn code(program: &[u32]) -> Vec<u8> {
-    let mut dwords = identity().to_vec();
-    dwords.extend_from_slice(program);
-    bytes(&dwords)
 }
 
 fn container(program: &[u32]) -> Vec<u8> {
@@ -808,50 +691,10 @@ fn report_of(vertex: &[u8], pixel: &[u8], targets: &[ColourFormat]) -> String {
 
 /// The slot the title's vertex shaders use.
 const VERTEX_SLOT: usize = 4;
-/// A record long enough for its decoded fields and its tables' counts.
-const FILLED_RECORD_BYTES: usize = 0x60;
 /// A pixel record through its export table.
 const PIXEL_RECORD_BYTES: usize = (EXPORT_TABLE_AT + EXPORT_TARGETS * EXPORT_SLOT_BYTES) as usize;
 /// The test pixel records' patch length, in dwords: any up to a snippet's.
 const PATCH_DWORDS: usize = 4;
-/// Where the test record's table rows go: after the code.
-const ROW: [u32; TABLE_ROW_DWORDS] = [1, 0, 2, 0, 8];
-const SECOND_ROW: [u32; TABLE_ROW_DWORDS] = [0x100, 0, 0, 1, 0x804];
-
-/// `record` with the dword `value` at `at`.
-fn put(record: &mut [u8], at: u64, value: u32) {
-    let at = at as usize;
-    record[at..at + DWORD].copy_from_slice(&value.to_le_bytes());
-}
-
-/// `record` with the qword `value` at `at`.
-fn put_qword(record: &mut [u8], at: u64, value: u64) {
-    let at = at as usize;
-    record[at..at + 8].copy_from_slice(&value.to_le_bytes());
-}
-
-/// The payload offset of whatever follows a record of `record_bytes` and
-/// the code `code`.
-fn after_code(record_bytes: usize, code: &[u8]) -> u64 {
-    (RECORD_AT as usize + record_bytes + code.len()) as u64
-}
-
-/// A record of `len` bytes whose decoded fields and tables are filled in,
-/// for `code`: one row of each table after the code.
-fn filled_record(len: usize, code: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let mut record = vec![0; len];
-    put(&mut record, USER_SGPRS_AT, 10 << HIGH_HALF_SHIFT);
-    put(&mut record, RECORD_STAGE_AT, 0x0002_0105);
-    put(&mut record, VGPRS_AT, 0x00d0_0003);
-    let tail_at = after_code(len, code);
-    put_qword(&mut record, USER_SGPR_TABLE.offset_at, tail_at);
-    put(&mut record, USER_SGPR_TABLE.count_at, 1);
-    let row_bytes = (TABLE_ROW_DWORDS * DWORD) as u64;
-    put_qword(&mut record, SECOND_TABLE.offset_at, tail_at + row_bytes);
-    put(&mut record, SECOND_TABLE.count_at, 1);
-    let tail = bytes(&[ROW, SECOND_ROW].concat());
-    (record, tail)
-}
 
 #[test]
 fn the_user_sgpr_count_leaves_out_the_records_top_byte() {
@@ -1477,10 +1320,11 @@ fn a_primitive_shader_gets_a_mesh_entry_and_any_other_stage_none() {
     let launch = read(&primitive).unwrap().evidence.launch_sgprs();
     assert!(launch.is_ok());
     assert_eq!(made.user_sgprs, launch);
-    assert_eq!(
-        (made.inputs, made.fetch, made.setup),
-        (Ok(None), None, None)
-    );
+    assert_eq!((made.fetch, made.setup), (None, None));
+    // Its record would be refused as a vertex shader's.
+    assert_eq!(vertex_inputs(&primitive, true), Ok(None));
+    assert!(vertex_inputs(&primitive, false).is_err());
+    assert_eq!(vertex_inputs(b"DXBC", false), Ok(None), "not read");
 
     // A vertex shader's container is not a mesh shader's.
     let vertex = container_of(&fssm_with(&[VERTEX_SLOT], &record, &code, &tail));
@@ -1497,19 +1341,6 @@ fn a_primitive_shader_gets_a_mesh_entry_and_any_other_stage_none() {
     assert_eq!(vertex.unwrap().mesh, None);
 }
 
-/// A `PSV0` part's data whose runtime info is `size` bytes, holding
-/// `threads` where the public layout keeps them when it is long enough.
-fn psv0(size: u32, threads: [u32; 3]) -> Vec<u8> {
-    let mut info = vec![0; PSV0_INFO_WITH_THREADS + DWORD];
-    info[PSV0_THREADS_AT..PSV0_INFO_WITH_THREADS].copy_from_slice(&bytes(&threads));
-    info.truncate(size as usize);
-    [size.to_le_bytes().to_vec(), info].concat()
-}
-
-/// The runtime info's size in the third revision of the public layout.
-const PSV0_INFO_SIZE: u32 = 52;
-/// The stage slot the compute test containers use: not checked.
-const COMPUTE_TEST_SLOT: usize = 0;
 /// `s_barrier`.
 const BARRIER: u32 = 0xbf8a_0000;
 /// `ds_read_b32 v1, v0`, an LDS read.
@@ -1519,17 +1350,6 @@ const DS_NOP: [u32; 2] = [0xd850_0000, 0];
 /// `ds_swizzle_b32 v1, v0 offset:swizzle(BITMASK_PERM, ...)`, which moves
 /// data between lanes and runs.
 const SWIZZLE: [u32; 2] = [0xd8d4_001f, 0x0100_0000];
-
-/// A compute container of `program`, its record filled in, whose `PSV0`
-/// part is `psv0`.
-fn compute_container(program: &[u32], psv0: &[u8]) -> Vec<u8> {
-    let code = code(program);
-    let (record, tail) = filled_record(FILLED_RECORD_BYTES, &code);
-    container_with_psv0(
-        &fssm_with(&[COMPUTE_TEST_SLOT], &record, &code, &tail),
-        psv0,
-    )
-}
 
 #[test]
 fn the_threads_a_group_are_read_where_the_public_layout_keeps_them() {
@@ -2117,15 +1937,19 @@ fn a_gather_s_slot_is_a_non_buffer_slot_and_its_entry_assumes_the_depth() {
     assert!(!compute_line(&Ok(plain)).contains("gathers"));
 }
 
+/// `container`'s entry, or why it is not made, which is what
+/// `compute_refusal` says before anything is lowered.
+fn entry_as_refused(container: &[u8]) -> Result<ComputeEntry, ComputeNotMade> {
+    let entry = compute_entry(container, StepLimits::BUILT_IN);
+    assert_eq!(compute_refusal(container).as_ref(), entry.as_ref().err());
+    entry
+}
+
 #[test]
 fn a_ds_nop_is_not_an_lds_access() {
     let program = [DS_NOP[0], DS_NOP[1], ENDPGM];
     let one_wave = psv0(PSV0_INFO_SIZE, [64, 1, 1]);
-    assert!(compute_entry(
-        &compute_container(&program, &one_wave),
-        StepLimits::BUILT_IN
-    )
-    .is_ok());
+    assert!(entry_as_refused(&compute_container(&program, &one_wave)).is_ok());
 }
 
 #[test]
@@ -2133,12 +1957,12 @@ fn a_compute_program_is_refused_by_the_first_reason_in_order() {
     let one_wave = psv0(PSV0_INFO_SIZE, [64, 1, 1]);
     let entry = |program: &[u32], psv0: &[u8]| {
         let program = [program, &[ENDPGM]].concat();
-        compute_entry(&compute_container(&program, psv0), StepLimits::BUILT_IN).unwrap_err()
+        entry_as_refused(&compute_container(&program, psv0)).unwrap_err()
     };
     let undescribed = |why: &str| ComputeNotMade::Undescribed(why.to_string());
     let shared = |why: &str| ComputeNotMade::GroupShared(why.to_string());
     assert!(matches!(
-        compute_entry(b"DXBC", StepLimits::BUILT_IN),
+        entry_as_refused(b"DXBC"),
         Err(ComputeNotMade::Undescribed(why)) if why.starts_with("not read: ")
     ));
     // No PSV0 part, or one with no threads.
@@ -2148,10 +1972,7 @@ fn a_compute_program_is_refused_by_the_first_reason_in_order() {
     let block = xbch(&shader, shader.len() as u64);
     let part = dxil(&[(XDAT_PACKED_SHADER, &block)]);
     let no_psv0 = dxbc(&[(b"DXIL", &part)]);
-    assert_eq!(
-        compute_entry(&no_psv0, StepLimits::BUILT_IN),
-        Err(undescribed("no PSV0 part"))
-    );
+    assert_eq!(entry_as_refused(&no_psv0), Err(undescribed("no PSV0 part")));
     assert_eq!(
         entry(&[], &psv0(24, [64, 1, 1])),
         undescribed("a PSV0 runtime info of 24 bytes, too short for the threads a group")
@@ -2178,10 +1999,7 @@ fn a_compute_program_is_refused_by_the_first_reason_in_order() {
     bad_row[..DWORD].copy_from_slice(&0x7fu32.to_le_bytes());
     let shader = fssm_with(&[COMPUTE_TEST_SLOT], &record, &code, &bad_row);
     assert_eq!(
-        compute_entry(
-            &container_with_psv0(&shader, &one_wave),
-            StepLimits::BUILT_IN
-        ),
+        entry_as_refused(&container_with_psv0(&shader, &one_wave)),
         Err(undescribed(
             "launch SGPRs: row kind 0x7f, which is not known"
         ))
@@ -2193,10 +2011,7 @@ fn a_compute_program_is_refused_by_the_first_reason_in_order() {
     put(&mut record, USER_SGPR_TABLE.count_at, 0);
     let shader = fssm_with(&[COMPUTE_TEST_SLOT], &record, &code, &tail);
     assert_eq!(
-        compute_entry(
-            &container_with_psv0(&shader, &one_wave),
-            StepLimits::BUILT_IN
-        ),
+        entry_as_refused(&container_with_psv0(&shader, &one_wave)),
         Err(undescribed(&format!(
             "the group's number in s{past}, past the SGPRs"
         )))

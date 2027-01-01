@@ -42,10 +42,7 @@ pub use device::{
     MemoryLineWriter, ResourceCounts,
 };
 pub use physical::{available_ram, page_views, pool_touch_line};
-pub use shaders::{
-    compute_entries_bytes, compute_entries_left, draw_text_counts, shed_compute_entries,
-    ComputeEntriesLeft, Described,
-};
+pub use shaders::{draw_text_counts, Described};
 pub use title_time::{title_times, TitleTimes};
 
 mod audio;

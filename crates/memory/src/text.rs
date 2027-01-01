@@ -11,11 +11,11 @@
 //! ([`text_counts`]). So the texts of entries no draw asks for do not grow
 //! the heap for the whole run.
 //!
-//! What a text is made again from is the rebuild's own: the api side keeps
-//! a copy of the title's shader code ([`KeptCode`]), shared by every text
-//! lowered from it, so a text is made again also after the title freed or
-//! reused that code. The copy goes with the rebuild once the text is
-//! released, so only texts not yet compiled keep code.
+//! What a text is made again from is the api side's: it keeps a copy of the
+//! title's shader code ([`KeptCode`]) for the run from the pipeline's create
+//! call, shared by every text lowered from it, so a text is made again also
+//! after the title freed or reused that code. Releasing a text frees no
+//! code (docs/shader-draw-form.md §12.4 step 75).
 
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
@@ -70,7 +70,8 @@ pub struct TextCounts {
     /// Dropped texts asked for again that could not be made again, or came
     /// out other than they were.
     pub lost: u64,
-    /// [`KeptCode`]s alive: the shader code the rebuilds make texts from.
+    /// [`KeptCode`]s alive: the shader code texts are made from, and made
+    /// again, compute programs' not lowered yet included.
     pub code_kept: u64,
     /// Their bytes.
     pub code_bytes: usize,
@@ -92,8 +93,9 @@ pub fn text_counts() -> TextCounts {
 /// called with no lock held.
 pub type Rebuild = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
-/// A copy of shader code a [`Rebuild`] lowers again, counted in
-/// [`TextCounts`] while it lives: the title may free or reuse its own.
+/// A copy of shader code to lower at its first use, or again by a
+/// [`Rebuild`], counted in [`TextCounts`] while it lives: the title may
+/// free or reuse its own.
 pub struct KeptCode(Box<[u8]>);
 
 impl KeptCode {
@@ -253,7 +255,7 @@ impl ShaderText {
     }
 
     /// Drops the text, its id and length kept, for good: it is not made
-    /// again, so its rebuild and the code that holds go too. Uncounted from
+    /// again, so its rebuild goes too. Uncounted from
     /// [`shader_text_bytes`] once, however often it is called.
     pub fn release(&self) {
         self.id();

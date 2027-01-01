@@ -326,13 +326,17 @@ impl State {
 
     /// Joins `other` into this; whether anything changed.
     fn join(&mut self, other: &State) -> bool {
-        let before = self.clone();
-        for (mine, theirs) in self.sgprs.iter_mut().zip(&other.sgprs) {
-            *mine = mine.join(theirs);
+        let mode = self.mode.join(other.mode);
+        let mut changed = mode != self.mode;
+        self.mode = mode;
+        let scc = (&mut self.scc, &other.scc);
+        let origins = self.sgprs.iter_mut().zip(&other.sgprs).chain([scc]);
+        for (mine, theirs) in origins.filter(|(mine, theirs)| mine != theirs) {
+            let joined = mine.join(theirs);
+            changed |= joined != *mine;
+            *mine = joined;
         }
-        self.scc = self.scc.join(&other.scc);
-        self.mode = self.mode.join(other.mode);
-        *self != before
+        changed
     }
 
     /// What operand `op` of `inst` reads, a dword each.
@@ -532,7 +536,8 @@ impl State {
 
     /// What a copy chosen by SCC gives: `first` when SCC is set, `second`
     /// when not. Where they agree, that; where SCC is the same for the
-    /// whole draw and both are, `Uniform`; else `Unknown`.
+    /// whole draw and both are, `Uniform`; else what either path gives, as
+    /// where two paths join.
     fn selected(
         &self,
         at: usize,
@@ -547,7 +552,7 @@ impl State {
             (one, two) if scc && one.is_uniform() && two.is_uniform() => {
                 Origin::Uniform { at, dword }
             }
-            _ => Origin::Unknown,
+            (one, two) => one.join(two),
         };
         let pairs = self.read(inst, first).into_iter().zip(&second);
         pairs.enumerate().map(made).collect()
@@ -1137,9 +1142,21 @@ fn flow(
     cases: &BTreeMap<usize, Reached>,
     sites: &BTreeMap<usize, usize>,
 ) -> BTreeMap<usize, State> {
+    flow_steps(cases, sites).0
+}
+
+/// [`flow`], and how many cases it took up to get there.
+fn flow_steps(
+    cases: &BTreeMap<usize, Reached>,
+    sites: &BTreeMap<usize, usize>,
+) -> (BTreeMap<usize, State>, usize) {
     let mut states = BTreeMap::from([(0, State::launch())]);
-    let mut work = vec![0];
-    while let Some(at) = work.pop() {
+    let mut steps = 0;
+    // Lowest dword first, so that a join waits for the paths before it. Last
+    // in, first out, the second arm of each if-else ran all behind it again.
+    let mut work = BTreeSet::from([0]);
+    while let Some(at) = work.pop_first() {
+        steps += 1;
         let (Some(reached), Some(state)) = (cases.get(&at), states.get(&at)) else {
             continue;
         };
@@ -1149,11 +1166,9 @@ fn flow(
         let mut after = state.clone();
         after.step(at, inst, sites.get(&at).copied());
         // What follows a call with no callee is an assumed return.
-        let next = match reached.case.adds() {
-            Behind::Call => State::unknown(),
-            _ => after.clone(),
-        };
-        let edges = reached.successors.iter().map(|&to| (to, &next));
+        let unknown = (reached.case.adds() == Behind::Call).then(State::unknown);
+        let next = unknown.as_ref().unwrap_or(&after);
+        let edges = reached.successors.iter().map(|&to| (to, next));
         for (to, state) in edges.chain(reached.called.map(|to| (to, &after))) {
             let changed = match states.entry(to) {
                 Entry::Vacant(new) => {
@@ -1163,11 +1178,11 @@ fn flow(
                 Entry::Occupied(mut old) => old.get_mut().join(state),
             };
             if changed {
-                work.push(to);
+                work.insert(to);
             }
         }
     }
-    states
+    (states, steps)
 }
 
 /// The pass's parts of the survey line, each after ` | ` when it holds

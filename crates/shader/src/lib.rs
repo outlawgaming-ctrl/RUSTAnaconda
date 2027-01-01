@@ -272,39 +272,6 @@ pub struct Cost {
 /// A program as a host shader.
 #[derive(Clone, Debug)]
 pub struct Lowered {
-    /// The shader: HLSL for [`PROFILE`], entry point [`ENTRY`]. Its
-    /// bindings are `RWStructuredBuffer<uint> waves : register(u0)`, the
-    /// waves' states end to end, `StructuredBuffer<uint> memory :
-    /// register(t0)`, the dwords of the memory every wave is given
-    /// ([`memory_image`]), `StructuredBuffer<uint> launch :
-    /// register(t1)`, a launch block ([`Layout::launch`]) of which it reads
-    /// only the tail, where that memory's region is, and
-    /// `StructuredBuffer<uint> memory1 : register(t3)`
-    /// ([`MEMORY1_REGISTER`]), a second region's dwords, which the tail
-    /// gives 0 dwords when there is none; thread `x` of a dispatch runs
-    /// wave `x`. A program lowered with writable memory
-    /// ([`lower_compute`]) binds the two regions as
-    /// `RWByteAddressBuffer memory` and `memory1` at UAV registers
-    /// [`WRITABLE_MEMORY_REGISTER`] and [`WRITABLE_MEMORY1_REGISTER`]
-    /// instead, and the others of its [`COMPUTE_REGIONS`] as `memory2`
-    /// and on at [`WRITABLE_MEMORY_REGISTERS`], and writes them.
-    ///
-    /// For a program whose waves share a group ([`Lowered::shares_group`],
-    /// §12.4 step 35) this entry runs each wave alone and once: it neither
-    /// clears the LDS's written bits nor goes on from a barrier, so a wave
-    /// that meets one is left at it and its [`outcome`](Lowered::outcome)
-    /// is the interpreter's for a wave alone: the barrier refused, as one
-    /// in a wave that may write memory its group reads. Such a program
-    /// runs on the host through [`Lowered::compute_waves`] only, whose
-    /// waves never end at a barrier.
-    ///
-    /// Such a compute program whose
-    /// shape tables are over [`STATIC_SHAPE_BYTES`] also binds
-    /// `StructuredBuffer<uint2> shape_rows` at [`SHAPE_ROWS_REGISTER`] and,
-    /// when it has arguments, `StructuredBuffer<uint> shape_args` at
-    /// [`SHAPE_ARGS_REGISTER`], filled from
-    /// [`shape_image`](Lowered::shape_image).
-    pub hlsl: String,
     /// Where the shader keeps a wave's registers.
     pub layout: Layout,
     /// What the shader costs to run.
@@ -597,9 +564,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     } else {
         READ_REGIONS
     };
-    let memory = memory_state(emitter.writable, regions);
     Lowered {
-        hlsl: indented(&(text.clone() + COMPUTE_STATE + &memory + &program + COMPUTE_MAIN)),
         head: text,
         program,
         layout,
@@ -969,6 +934,45 @@ fn indented(text: &str) -> String {
 }
 
 impl Lowered {
+    /// The program as a shader that runs whole waves, which the tests
+    /// compare with the interpreter: HLSL for [`PROFILE`], entry point
+    /// [`ENTRY`]. Made when asked for, since no draw or dispatch uses it. Its
+    /// bindings are `RWStructuredBuffer<uint> waves : register(u0)`, the
+    /// waves' states end to end, `StructuredBuffer<uint> memory :
+    /// register(t0)`, the dwords of the memory every wave is given
+    /// ([`memory_image`]), `StructuredBuffer<uint> launch :
+    /// register(t1)`, a launch block ([`Layout::launch`]) of which it reads
+    /// only the tail, where that memory's region is, and
+    /// `StructuredBuffer<uint> memory1 : register(t3)`
+    /// ([`MEMORY1_REGISTER`]), a second region's dwords, which the tail
+    /// gives 0 dwords when there is none; thread `x` of a dispatch runs
+    /// wave `x`. A program lowered with writable memory
+    /// ([`lower_compute`]) binds the two regions as
+    /// `RWByteAddressBuffer memory` and `memory1` at UAV registers
+    /// [`WRITABLE_MEMORY_REGISTER`] and [`WRITABLE_MEMORY1_REGISTER`]
+    /// instead, and the others of its [`COMPUTE_REGIONS`] as `memory2`
+    /// and on at [`WRITABLE_MEMORY_REGISTERS`], and writes them.
+    ///
+    /// For a program whose waves share a group ([`Lowered::shares_group`],
+    /// §12.4 step 35) this entry runs each wave alone and once: it neither
+    /// clears the LDS's written bits nor goes on from a barrier, so a wave
+    /// that meets one is left at it and its [`outcome`](Lowered::outcome)
+    /// is the interpreter's for a wave alone: the barrier refused, as one
+    /// in a wave that may write memory its group reads. Such a program
+    /// runs on the host through [`Lowered::compute_waves`] only, whose
+    /// waves never end at a barrier.
+    ///
+    /// Such a compute program whose
+    /// shape tables are over [`STATIC_SHAPE_BYTES`] also binds
+    /// `StructuredBuffer<uint2> shape_rows` at [`SHAPE_ROWS_REGISTER`] and,
+    /// when it has arguments, `StructuredBuffer<uint> shape_args` at
+    /// [`SHAPE_ARGS_REGISTER`], filled from
+    /// [`shape_image`](Lowered::shape_image).
+    pub fn hlsl(&self) -> String {
+        let memory = memory_state(self.writable, self.regions);
+        indented(&(self.head.clone() + COMPUTE_STATE + &memory + &self.program + COMPUTE_MAIN))
+    }
+
     /// Every reason the shader can stop a wave for, other than the step
     /// limit: what the program holds that the interpreter refuses or the
     /// translator does not lower yet. Empty for a program that runs whole.
@@ -1306,7 +1310,7 @@ pub(crate) mod tests {
         const BARRIER: u32 = 0xbf8a_0000;
         let program = [NOP, BARRIER, ENDPGM];
         let lowered = lower_compute(&program, STEP_LIMIT);
-        assert!(lowered.shares_group() && lowered.hlsl.contains("stop = AT_BARRIER;"));
+        assert!(lowered.shares_group() && lowered.hlsl().contains("stop = AT_BARRIER;"));
         // A wave alone that may write is refused at the barrier, which is
         // no stop of the group entry's.
         let mut alone = Wave64::new();
@@ -1383,7 +1387,7 @@ pub(crate) mod tests {
             ENDPGM,
         ];
         let lowered = lower(&program, STEP_LIMIT);
-        let hlsl = &lowered.hlsl;
+        let hlsl = &lowered.hlsl();
         // The third source with its modifiers; the clamp after the sum.
         assert!(hlsl.contains("uint c = float_modified(ld("), "{hlsl}");
         assert!(hlsl.contains(", true, true);"));
@@ -1452,8 +1456,8 @@ pub(crate) mod tests {
                 cross_lane: 0
             }
         );
-        assert!(lowered.hlsl.contains("// at 2:"));
-        assert!(!lowered.hlsl.contains("// at 1:"));
+        assert!(lowered.hlsl().contains("// at 2:"));
+        assert!(!lowered.hlsl().contains("// at 1:"));
     }
 
     #[test]
@@ -1548,16 +1552,22 @@ pub(crate) mod tests {
         let whole = lower(&program, STEP_LIMIT);
         assert_eq!(whole.layout.lanes(), LANES);
         assert!(whole.stops().is_empty());
-        assert!(whole.hlsl.contains("static const uint HELD = 64u;"));
+        assert!(whole.hlsl().contains("static const uint HELD = 64u;"));
         let tests = |hlsl: &str| hlsl.matches("if (outside_launched())").count();
-        assert_eq!(tests(&whole.hlsl), 0, "launched whole, no lane is outside");
+        assert_eq!(
+            tests(&whole.hlsl()),
+            0,
+            "launched whole, no lane is outside"
+        );
 
         let lane = lower_lane(&program, STEP_LIMIT);
         assert_eq!(lane.layout.lanes(), 1);
         assert_eq!(lane.layout.wave_dwords(), state::SLOTS + 1, "v1, one lane");
-        assert!(lane.hlsl.contains("static const uint HELD = 1u;"));
-        assert!(lane.hlsl.contains("static const uint LAUNCHED_LOW = 1u;"));
-        assert!(lane.hlsl.contains("static const uint LAUNCHED_HIGH = 0u;"));
+        assert!(lane.hlsl().contains("static const uint HELD = 1u;"));
+        assert!(lane.hlsl().contains("static const uint LAUNCHED_LOW = 1u;"));
+        assert!(lane
+            .hlsl()
+            .contains("static const uint LAUNCHED_HIGH = 0u;"));
         assert_eq!(
             lane.stops(),
             [
@@ -1565,9 +1575,9 @@ pub(crate) mod tests {
                 refused(1, "v_readlane_b32 s0, v0, 40", CROSSES_UNLAUNCHED),
             ]
         );
-        assert_eq!(tests(&lane.hlsl), 1, "the move's");
+        assert_eq!(tests(&lane.hlsl()), 1, "the move's");
         // What comes after an instruction that always stops is not lowered.
-        assert!(!lane.hlsl.contains("// at 3:"));
+        assert!(!lane.hlsl().contains("// at 3:"));
 
         // An instruction refused whatever the wave holds still stops first
         // for a lane that was not launched, as the interpreter does.
@@ -1580,12 +1590,14 @@ pub(crate) mod tests {
         });
         let reasons: Vec<_> = reasons.collect();
         assert_eq!(reasons, [anaconda_wave::Refusal::Opcode, LANE_NOT_LAUNCHED]);
-        assert_eq!(tests(&lane.hlsl), 1);
+        assert_eq!(tests(&lane.hlsl()), 1);
         let high = lowered(Emitter::new(&[ENDPGM], 33), STEP_LIMIT);
         assert!(high
-            .hlsl
+            .hlsl()
             .contains("static const uint LAUNCHED_LOW = 4294967295u;"));
-        assert!(high.hlsl.contains("static const uint LAUNCHED_HIGH = 1u;"));
+        assert!(high
+            .hlsl()
+            .contains("static const uint LAUNCHED_HIGH = 1u;"));
     }
 
     #[test]
@@ -1625,7 +1637,7 @@ pub(crate) mod tests {
     #[test]
     fn memory_is_read_raw_at_the_region_the_launch_blocks_tail_names() {
         let lowered = lower(&[ENDPGM], STEP_LIMIT);
-        let hlsl = &lowered.hlsl;
+        let hlsl = &lowered.hlsl();
         let at = state::LAUNCH_REGION;
         assert!(hlsl.contains(&format!("static const uint LAUNCH_REGION = {at}u;")));
         let at1 = state::LAUNCH_REGION1;
@@ -1755,13 +1767,18 @@ pub(crate) mod tests {
         }
         // Every lane body of these reads the launched lanes.
         let bodies = lower_lane_with(KEPT_LANE_PROGRAMS[2], STEP_LIMIT, pixel);
-        assert_eq!(bodies.hlsl.matches("uint2 exec = lane_exec();").count(), 1);
+        assert_eq!(
+            bodies.hlsl().matches("uint2 exec = lane_exec();").count(),
+            1
+        );
         for whole in [
             lower(&[ENDPGM], STEP_LIMIT),
             lower_lane(&[ENDPGM], STEP_LIMIT),
         ] {
-            assert!(whole.hlsl.contains("static const uint HELPERS_LOW = 0u;"));
-            assert!(whole.hlsl.contains("static const uint HELPERS_HIGH = 0u;"));
+            assert!(whole.hlsl().contains("static const uint HELPERS_LOW = 0u;"));
+            assert!(whole
+                .hlsl()
+                .contains("static const uint HELPERS_HIGH = 0u;"));
         }
 
         // The refusals for helpers, after a lane not launched, each where
@@ -1801,10 +1818,13 @@ pub(crate) mod tests {
                 (3, HELPER_STORE),
             ]
         );
-        assert_eq!(quads.hlsl.matches("if (helpers_active())").count(), 2);
-        assert_eq!(quads.hlsl.matches("else if (helpers_active())").count(), 1);
+        assert_eq!(quads.hlsl().matches("if (helpers_active())").count(), 2);
+        assert_eq!(
+            quads.hlsl().matches("else if (helpers_active())").count(),
+            1
+        );
         let first = "if (nonzero(pair(EXEC)) && first_lane(pair(EXEC)) >= HELD)";
-        assert_eq!(quads.hlsl.matches(first).count(), 1);
+        assert_eq!(quads.hlsl().matches(first).count(), 1);
         let lane = lower_lane(&program, STEP_LIMIT);
         assert_eq!(
             reasons(&lane),
@@ -1815,7 +1835,7 @@ pub(crate) mod tests {
                 (3, LANE_NOT_LAUNCHED),
             ]
         );
-        assert!(!lane.hlsl.contains("helpers_active())\n"));
+        assert!(!lane.hlsl().contains("helpers_active())\n"));
     }
 
     #[test]

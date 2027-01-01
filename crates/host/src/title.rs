@@ -535,16 +535,14 @@ fn ram_cap(
             CapStep::Near => {}
             CapStep::Shed => {
                 let text = anaconda_memory::shed_text();
-                let entries = anaconda_api::shed_compute_entries();
                 hatches.add(Hatch::RamCapShed);
                 write(&format!(
-                    "[measure] {RAM_CAP_SWITCH}: host resident memory {} (commit: private {}, shared {}) over the cap {}: dropped {} of draw text and {} of compute entries",
+                    "[measure] {RAM_CAP_SWITCH}: host resident memory {} (commit: private {}, shared {}) over the cap {}: dropped {} of draw text",
                     size_text(split.resident()),
                     size_text(split.private_commit),
                     size_text(split.shared_commit),
                     size_text(cap),
-                    size_text(text as u64),
-                    size_text(entries as u64)
+                    size_text(text as u64)
                 ));
                 shed_last = true;
             }
@@ -743,15 +741,11 @@ fn memory_line(
         ("lowered again", Holder::Count(text.rebuilt)),
         ("lost", Holder::Count(text.lost)),
         (
-            "draw code",
+            "shader code",
             Holder::Objects {
                 count: text.code_kept,
                 bytes: text.code_bytes as u64,
             },
-        ),
-        (
-            "compute entries left",
-            anaconda_api::compute_entries_bytes().map_or(Holder::Busy, bytes),
         ),
     ]);
     holders.extend(
@@ -762,10 +756,6 @@ fn memory_line(
     if let Some(host) = host {
         let keys = host.key_bytes;
         holders.extend([
-            (
-                "host compute text compiling",
-                keys.map_or(Holder::Busy, |k| bytes(k.compiled)),
-            ),
             (
                 "host keys aside",
                 keys.map_or(Holder::Busy, |k| bytes(k.aside)),
@@ -838,28 +828,16 @@ fn memory_line(
 
 /// The measure line on what the replay cost and holds (docs/shader-draw-form.md
 /// §12.4): dispatches made and indirect flushes from their hatches, the
-/// host GPU's counts (`host`, none without one), the compute entries
-/// the host has not taken with their HLSL, program, shape table and code
-/// bytes and how many were dropped for the bound and lowered again, and
-/// the writable views and GPU-written buffers
-/// the queue holds (`busy` while a thread holds them). Each is a running
+/// host GPU's counts (`host`, none without one), and the writable views and
+/// GPU-written buffers the queue holds (`busy` while a thread holds them). Each is a running
 /// total: the line walks no large map.
 fn counters_text(hatches: &HatchTally, host: Option<HostCounters>) -> String {
-    let anaconda_api::ComputeEntriesLeft {
-        entries,
-        hlsl,
-        program,
-        tables,
-        code,
-        evicted,
-        rebuilt,
-    } = anaconda_api::compute_entries_left();
     let targets = anaconda_api::write_target_counts()
         .map_or("write targets busy".to_string(), |counts| {
             counts.to_string()
         });
     format!(
-        "[measure] replay: dispatches made {}, indirect flushes {}, {}, compute entries left {entries} holding {hlsl} HLSL bytes, {program} program bytes, {tables} shape table bytes and {code} code bytes, {evicted} dropped for the bound and {rebuilt} lowered again, {targets}",
+        "[measure] replay: dispatches made {}, indirect flushes {}, {}, {targets}",
         hatches.get(Hatch::ComputeLaunchAssumed),
         hatches.get(Hatch::IndirectFlush),
         host.map_or("no host GPU counts".to_string(), |c| c.to_string())
@@ -893,11 +871,6 @@ fn count_cache_hatches(
             Hatch::CompiledCodeSpillFailed,
             now.code_spill_failed,
             seen.code_spill_failed,
-        ),
-        (
-            Hatch::ComputeCompileDeferred,
-            now.compute_deferred,
-            seen.compute_deferred,
         ),
     ];
     for (hatch, now, before) in totals {
@@ -954,7 +927,6 @@ mod tests {
         let mut now = HostCaches {
             over_kept: 2,
             code_reread: 3,
-            compute_deferred: 1,
             ..HostCaches::default()
         };
         now.pipelines_remade.add(Duration::from_millis(1));
@@ -965,7 +937,6 @@ mod tests {
         assert_eq!(hatches.get(Hatch::PipelineRemade), 1);
         assert_eq!(hatches.get(Hatch::PipelinesOverKept), 2);
         assert_eq!(hatches.get(Hatch::CompiledCodeReread), 5);
-        assert_eq!(hatches.get(Hatch::ComputeCompileDeferred), 1);
         assert_eq!(hatches.get(Hatch::CompiledCodeSpillFailed), 0);
         assert_eq!(hatches.get(Hatch::PipelineNotRemade), 0);
     }
@@ -1025,7 +996,7 @@ mod tests {
                 && line.contains(", committed waiting to free ")
                 && line.contains(", draw text ")
                 && line.contains(", draw texts dropped ")
-                && line.contains(", compute entries left ")
+                && line.contains(", shader code 0 kept in ")
                 && !line.contains("host text")
                 && !line.contains("host keys")
                 && !line.contains("VRAM"),
@@ -1034,7 +1005,7 @@ mod tests {
         let line = memory_line(None, Some(HostCounters::default()), None).to_string();
         assert!(
             line.starts_with("[measure] memory: end, ")
-                && line.contains(", host compute text compiling busy, host keys aside busy, ")
+                && line.contains(", host keys aside busy, ")
                 && line.contains(", host text queued 0 KiB, ")
                 && line.ends_with(
                     ", host pipelines busy, host compute states busy, host compiled code busy"
@@ -1200,15 +1171,11 @@ mod tests {
         assert!(
             line.starts_with(
                 "[measure] replay: dispatches made 3, indirect flushes 1, list splits 2, "
-            ) && line.contains(", compute entries left "),
+            ),
             "{line}"
         );
         assert!(
-            line.contains(" HLSL bytes, ")
-                && line.contains(" program bytes, ")
-                && line.contains(" shape table bytes and ")
-                && line.contains(" lowered again, writable views ")
-                && line.ends_with(" bytes"),
+            line.contains(", writable views ") && line.ends_with(" bytes"),
             "{line}"
         );
         let line = counters_text(&HatchTally::new(), None);

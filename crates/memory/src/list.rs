@@ -192,9 +192,11 @@ pub enum MeshGap {
     /// no depth format, so it draws nothing. No draw entries were tried;
     /// with a depth format it is described depth-only (§12.4 step 27).
     NoPixelShader,
-    /// Its draw entries were refused: no readable code, a target format
-    /// with no export format, a blend the entries cannot make, or the mesh
-    /// or pixel entry not made. Creation logs which, once a pipeline.
+    /// Its stream gives no draw entries: no readable code, a target format
+    /// with no export format, or a blend the entries cannot make. Creation
+    /// logs which, once a pipeline. One whose mesh or pixel entry cannot be
+    /// lowered is described, and found out at its first draw
+    /// (docs/shader-draw-form.md §12.4 step 75).
     EntriesRefused,
 }
 
@@ -204,7 +206,7 @@ pub enum MeshGap {
 pub struct ComputePipeline {
     /// The program's number (`[shader] compute program N` in the log).
     pub program: usize,
-    /// Whether its compute entry was made, and if not, why.
+    /// Whether it has a compute entry, and if not, why.
     pub form: ComputeForm,
     /// What a refused dispatch of it may write (docs/shader-draw-form.md
     /// §12.4 step 18).
@@ -214,21 +216,6 @@ pub struct ComputePipeline {
     /// reads the heap's first records as it reads a table, and what it
     /// may write is named by them too (§12.4 step 21).
     pub view_heap: bool,
-    /// Whether its entry gathers from an assumed image, the depth pyramid
-    /// (`anaconda_shader::ComputeEntry::depth_assumed`): each made
-    /// dispatch of it counts `Hatch::DepthPyramidAssumed` (§12.4 step
-    /// 24).
-    pub depth_assumed: bool,
-    /// Whether its entry loads scalars through a descriptor, reading 0 for
-    /// a dword wholly past the bound
-    /// (`anaconda_shader::ComputeEntry::past_bound_zero`): each made
-    /// dispatch of it counts `Hatch::ScalarLoadPastBoundZero` (§12.4 step
-    /// 32).
-    pub past_bound_zero: bool,
-    /// Whether its entry runs LDS instructions on an LDS of the assumed
-    /// size (`anaconda_shader::ComputeEntry::lds_assumed`): each made
-    /// dispatch of it counts `Hatch::LdsSizeAssumed` (§12.4 step 35).
-    pub lds_assumed: bool,
 }
 
 impl ComputePipeline {
@@ -340,12 +327,13 @@ pub enum ProgramWrites {
 /// section 2.2): the reasons replay refuses its dispatches by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComputeForm {
-    /// Its compute entry was made: a group is one wave, and its waves share
-    /// nothing.
+    /// It has a compute entry, lowered at its first use, where the lowering
+    /// may still refuse it (docs/shader-draw-form.md §12.4 step 76).
     Waves,
-    /// No compute entry was made (logged once a program): its container
-    /// was not read, its threads a group or launch SGPR rows were not read
-    /// as the plan reads them, or its lowering has no compute entry.
+    /// It has no compute entry (logged once a program): its container was
+    /// not read, or its threads a group or launch SGPR rows were not read as
+    /// the plan reads them; or its lowering refused it, where its create
+    /// call lowers it all the same (step 76).
     Undescribed,
     /// Its groups are more than one wave, or it reaches a barrier or LDS:
     /// a group's waves share memory, which needs the group form (plan step
@@ -571,7 +559,7 @@ pub enum Command {
     /// Slot 129, `DispatchMesh(u32 x, u32 y, u32 z)`: the thread group
     /// counts of a mesh dispatch, each 1 to [`DISPATCH_GROUPS_MAX`], drawn
     /// with the mesh pipeline bound before it ([`Pipeline::mesh`], or
-    /// [`Command::MeshPipeline`] when its entries were not made). Work,
+    /// [`Command::MeshPipeline`] when it has no description). Work,
     /// not bound state; replay hands one of `x` groups to the host as a
     /// [`replay::MeshDraw`] (docs/shader-draw-form.md §12.4 step 4).
     DispatchMesh { x: u32, y: u32, z: u32 },
@@ -613,7 +601,7 @@ pub enum Command {
     Pipeline(Pipeline),
     /// Slot 25 called with a pipeline the recording cannot describe: a
     /// compute pipeline whose code was not read, a graphics pipeline whose
-    /// draw entries were not made, or no pipeline object at all. It
+    /// stream gives no draw entries, or no pipeline object at all. It
     /// unbinds, so no draw or dispatch after it is made with the pipeline
     /// bound before it.
     NoPipeline,
@@ -623,12 +611,11 @@ pub enum Command {
     /// it (compute replay plan C3) and names the program when it logs them
     /// (docs/shader-draw-form.md §12.4 step 7).
     ComputePipeline(ComputePipeline),
-    /// Slot 25 called with a mesh pipeline whose draw entries were not
-    /// made: one whose stream holds the console's primitive shader record,
+    /// Slot 25 called with a mesh pipeline with no description: one whose stream holds the console's primitive shader record,
     /// which a mesh dispatch draws with (docs/shader-draw-form.md §12). It
     /// unbinds the graphics pipeline as [`Command::NoPipeline`] does; a
     /// draw after it and a mesh dispatch after it are refused by name. A
-    /// mesh pipeline whose entries were made binds as
+    /// mesh pipeline with a description binds as
     /// [`Command::Pipeline`], with [`Pipeline::mesh`] set. It carries why
     /// the pipeline has no description.
     MeshPipeline(MeshGap),
@@ -1053,7 +1040,7 @@ pub struct Bound {
     /// The pipeline slot 25 bound.
     pub pipeline: Option<Pipeline>,
     /// Whether the last slot 25 call bound a mesh pipeline: one
-    /// described ([`Pipeline::mesh`]), or one whose entries were not made
+    /// described ([`Pipeline::mesh`]), or one with no description
     /// ([`Command::MeshPipeline`]), with `pipeline` `None`.
     pub mesh: bool,
     /// Why the bound mesh pipeline has no description: `Some` after
@@ -1396,16 +1383,13 @@ pub fn u32_at(bytes: &[u8], at: usize) -> u32 {
 mod fixtures {
     use super::{Command, ComputeForm, ComputePipeline};
 
-    /// A bind of compute program `program`, whose entry was made.
+    /// A bind of compute program `program`, which has an entry.
     pub fn compute(program: usize) -> Command {
         Command::ComputePipeline(ComputePipeline {
             program,
             form: ComputeForm::Waves,
             writes: crate::list::ProgramWrites::Unknown,
             view_heap: false,
-            depth_assumed: false,
-            past_bound_zero: false,
-            lds_assumed: false,
         })
     }
 

@@ -53,7 +53,8 @@ fn the_corpus_is_the_interpreters_tests_and_every_program_lowers() {
         }
         // Only the program's own instructions: the helpers before them
         // define every name.
-        let (before, instructions) = lowered.hlsl.split_once(INSTRUCTIONS).unwrap_or_default();
+        let hlsl = lowered.hlsl();
+        let (before, instructions) = hlsl.split_once(INSTRUCTIONS).unwrap_or_default();
         named += instructions;
         if helpers.is_empty() {
             helpers = before.to_string();
@@ -123,7 +124,7 @@ fn every_fetch_lowers_in_place_of_the_call_and_the_corpus_reaches_each_outcome()
             let lane_stops = [FETCH_RANGE, NOT_GIVEN, LANE_NOT_LAUNCHED];
             for (lowered, stops) in [(whole, &lane_stops[..2]), (lane, &lane_stops[..])] {
                 assert_eq!(at_call(&lowered), stops, "{program:#x?}");
-                assert!(lowered.hlsl.contains("// at 1:"), "{program:#x?}");
+                assert!(lowered.hlsl().contains("// at 1:"), "{program:#x?}");
             }
         }
     }
@@ -182,7 +183,7 @@ fn the_many_case_programs_end_or_stop_at_their_refusal_with_tables_by_the_additi
     }
     let entries = |count| {
         let lowered = lower_compute_shared(&many_instances(count, Some(REFUSED_SINE)), LIMIT);
-        shape_table_entries(&lowered.hlsl)
+        shape_table_entries(&lowered.hlsl())
     };
     let grown: Vec<usize> = (1..=COUNT).map(entries).collect();
     assert!(grown.windows(2).all(|w| w[0] < w[1]), "{grown:?}");
@@ -883,7 +884,7 @@ fn the_small_exact_operations_are_exact_and_only_a_wide_field_stops() {
         let program = alone_program(words);
         for form in [lower, lower_lane] {
             let lowered = form(&program, corpus::STEP_LIMIT);
-            assert!(lowered.hlsl.contains(call), "{words:#x?}: {call}");
+            assert!(lowered.hlsl().contains(call), "{words:#x?}: {call}");
             assert_eq!(lowered.approximations(), [""; 0], "{words:#x?}");
         }
         // A wave launched whole has nothing to stop for.
@@ -903,7 +904,9 @@ fn the_small_exact_operations_are_exact_and_only_a_wide_field_stops() {
     assert!(worlds.iter().any(wide) && !worlds.iter().all(wide));
     for form in [lower, lower_lane] {
         let lowered = form(&program, corpus::STEP_LIMIT);
-        assert!(lowered.hlsl.contains(" s_bfe_u32(single(0u), field, scc)"));
+        assert!(lowered
+            .hlsl()
+            .contains(" s_bfe_u32(single(0u), field, scc)"));
         let refusals = lowered.stops().iter().map(|stop| match stop {
             Stop::Program(Error::Refused { refusal, .. }) => Some(*refusal),
             _ => None,
@@ -925,7 +928,9 @@ fn the_small_exact_operations_are_exact_and_only_a_wide_field_stops() {
     alone_program(&EXTRACT_PAST_BIT_31);
     for form in [lower, lower_lane] {
         let lowered = form(&program, corpus::STEP_LIMIT);
-        assert!(lowered.hlsl.contains(" s_bfe_i32(single(0u), field, scc)"));
+        assert!(lowered
+            .hlsl()
+            .contains(" s_bfe_i32(single(0u), field, scc)"));
         let refusals = lowered.stops().iter().map(|stop| match stop {
             Stop::Program(Error::Refused { refusal, .. }) => Some(*refusal),
             _ => None,

@@ -57,12 +57,10 @@ const FETCHED_STOPS: [(usize, Refusal); 4] = [
 /// The text of `lowered`'s fetch, the case of the call, unindented.
 fn fetch_text(lowered: &Lowered) -> String {
     // The call is at dword 0: the first shape.
-    let start = lowered.hlsl.find("uint2 shape_1(").unwrap();
-    let end = start
-        + lowered.hlsl[start..]
-            .find("return uint2(go, stop);")
-            .unwrap();
-    let lines = lowered.hlsl[start..end].lines().map(str::trim);
+    let hlsl = lowered.hlsl();
+    let start = hlsl.find("uint2 shape_1(").unwrap();
+    let end = start + hlsl[start..].find("return uint2(go, stop);").unwrap();
+    let lines = hlsl[start..end].lines().map(str::trim);
     lines.collect::<Vec<_>>().join("\n")
 }
 
@@ -106,7 +104,7 @@ fn the_fetch_is_lowered_in_place_of_the_call_and_the_layout_holds_what_follows()
     for gap in [1, 2, 3, 7, 14] {
         assert!(lowered.layout.first(Slot::Vgpr(gap)).is_none(), "v{gap}");
     }
-    assert!(lowered.hlsl.contains("// at 1:"));
+    assert!(lowered.hlsl().contains("// at 1:"));
     // The link is written to the call's pair, s[4:5], as a call's.
     let token = link(0, 1);
     let pair = format!(
@@ -114,7 +112,7 @@ fn the_fetch_is_lowered_in_place_of_the_call_and_the_layout_holds_what_follows()
         token as u32,
         token >> 32
     );
-    assert!(lowered.hlsl.contains(&pair), "{pair}");
+    assert!(lowered.hlsl().contains(&pair), "{pair}");
     let text = fetch_text(&lowered);
     assert!(text.contains("uint vertices = launch[LAUNCH_BUFFER_VERTICES];"));
     assert_eq!(
@@ -123,7 +121,7 @@ fn the_fetch_is_lowered_in_place_of_the_call_and_the_layout_holds_what_follows()
         "a check with its dword loop, then the writes with theirs"
     );
     // Nothing is staged in an array indexed at run time.
-    assert!(!lowered.hlsl.contains("fetch_staged"));
+    assert!(!lowered.hlsl().contains("fetch_staged"));
 }
 
 #[test]
@@ -138,12 +136,12 @@ fn unsigned_bytes_are_written_as_they_are_without_the_table() {
         .map(|&r| format!("{}u", v(r)))
         .collect();
     let to = format!("static const uint FETCH_TO[9] = {{ {} }};", to.join(", "));
-    assert!(lowered.hlsl.contains(&to), "{to}");
+    assert!(lowered.hlsl().contains(&to), "{to}");
     assert!(lowered
-        .hlsl
+        .hlsl()
         .contains("static const uint FETCH_KIND[9] = { 0u, 0u, 0u, 2u, 2u, 2u, 2u, 0u, 0u };"));
     assert!(text.contains("st(FETCH_TO[k] + lane, FETCH_KIND[k] == 0u ? word : byte);"));
-    assert!(!lowered.hlsl.contains("UNORM8"));
+    assert!(!lowered.hlsl().contains("UNORM8"));
 }
 
 #[test]
@@ -156,7 +154,7 @@ fn the_fetch_reads_each_used_component_by_its_format() {
     // One dword a used float component, one for a normalised input:
     // position x, y, z, the colour, then the coordinate's u, v.
     assert!(lowered
-        .hlsl
+        .hlsl()
         .contains("static const uint FETCH_OFFSETS[6] = { 0u, 4u, 8u, 12u, 16u, 20u };"));
     assert!(text.contains("[loop] for (uint d = 0u; d < 6u; d++)"));
     assert!(text.contains(
@@ -174,7 +172,7 @@ fn the_fetch_reads_each_used_component_by_its_format() {
         "static const uint FETCH_SHIFT[9] = { 0u, 0u, 0u, 0u, 8u, 16u, 24u, 0u, 0u };".to_string(),
         "static const uint FETCH_KIND[9] = { 0u, 0u, 0u, 1u, 1u, 1u, 1u, 0u, 0u };".to_string(),
     ] {
-        assert!(lowered.hlsl.contains(&declared), "{declared}");
+        assert!(lowered.hlsl().contains(&declared), "{declared}");
     }
     assert!(text.contains(&format!(
         "uint at_vertex = ld({}u + lane) * stride;",
@@ -187,7 +185,7 @@ fn the_fetch_reads_each_used_component_by_its_format() {
     let table = anaconda_wave::fetch::unorm8_table();
     let bits: Vec<String> = table.iter().map(|b| format!("{b:#x}u")).collect();
     let declared = format!("static const uint UNORM8[256] = {{ {} }};", bits.join(", "));
-    assert!(lowered.hlsl.contains(&declared));
+    assert!(lowered.hlsl().contains(&declared));
     // The buffer header's places are the launch block's.
     for (name, at) in [
         ("LAUNCH_BUFFER", crate::state::LAUNCH_BUFFER),
@@ -198,12 +196,12 @@ fn the_fetch_reads_each_used_component_by_its_format() {
         ),
     ] {
         assert!(lowered
-            .hlsl
+            .hlsl()
             .contains(&format!("static const uint {name} = {at}u;")));
     }
     // A sum past the top of the address space is not given.
     assert!(lowered
-        .hlsl
+        .hlsl()
         .contains("return address.y < base.y ? uint2(0u, 0u) : mem_dword(address);"));
 }
 
@@ -216,18 +214,18 @@ fn unused_components_and_floats_alone_read_and_declare_nothing_more() {
     assert!(fetch_text(&lowered).contains("d < 4u"));
     // x and z: y is not used.
     assert!(lowered
-        .hlsl
+        .hlsl()
         .contains("static const uint FETCH_OFFSETS[4] = { 0u, 8u, 16u, 20u };"));
     assert!(lowered.layout.first(Slot::Vgpr(5)).is_none());
-    assert!(!lowered.hlsl.contains("UNORM8"), "no normalised input");
+    assert!(!lowered.hlsl().contains("UNORM8"), "no normalised input");
     // Normalised bytes none of which is used: no dword is read.
     let mut fetch = three_fetch();
     fetch.inputs[1].used = 0;
     let lowered = lower_lane_fetching(&CALL_THEN_READ_V4, STEP_LIMIT, &fetch);
     assert!(lowered
-        .hlsl
+        .hlsl()
         .contains("static const uint FETCH_OFFSETS[5] = { 0u, 4u, 8u, 16u, 20u };"));
-    assert!(!lowered.hlsl.contains("UNORM8"), "no byte used");
+    assert!(!lowered.hlsl().contains("UNORM8"), "no byte used");
 }
 
 #[test]
@@ -235,16 +233,16 @@ fn a_call_with_no_plan_or_not_at_dword_0_still_stops_with_no_callee() {
     let unfetched = lower_lane(&CALL_THEN_READ_V4, STEP_LIMIT);
     assert_eq!(refusals(&unfetched), [(0, NO_CALLEE)]);
     assert!(unfetched.layout.first(Slot::Vgpr(4)).is_none());
-    assert!(!unfetched.hlsl.contains("fetch("));
+    assert!(!unfetched.hlsl().contains("fetch("));
     // A call past dword 0 is not the fetch's.
     let later = [NOP, CALL, ENDPGM];
     let lowered = lower_lane_fetching(&later, STEP_LIMIT, &three_fetch());
     assert_eq!(refusals(&lowered), [(1, NO_CALLEE)]);
-    assert!(!lowered.hlsl.contains("fetch("));
+    assert!(!lowered.hlsl().contains("fetch("));
     // Nor is any other instruction at dword 0.
     let lowered = lower_lane_fetching(&[NOP, ENDPGM], STEP_LIMIT, &three_fetch());
     assert!(lowered.stops().is_empty());
-    assert!(!lowered.hlsl.contains("fetch("));
+    assert!(!lowered.hlsl().contains("fetch("));
 }
 
 #[test]
@@ -354,9 +352,9 @@ fn a_program_lowered_without_a_fetch_is_not_changed() {
     for program in [&[NOP, ENDPGM][..], &[NOP, CALL, ENDPGM]] {
         let unfetched = lower_lane(program, STEP_LIMIT);
         let fetching = lower_lane_fetching(program, STEP_LIMIT, &three_fetch());
-        assert_eq!(unfetched.hlsl, fetching.hlsl);
-        assert!(!unfetched.hlsl.contains("LAUNCH_BUFFER"));
-        assert!(!unfetched.hlsl.contains("fetch_dword"));
+        assert_eq!(unfetched.hlsl(), fetching.hlsl());
+        assert!(!unfetched.hlsl().contains("LAUNCH_BUFFER"));
+        assert!(!unfetched.hlsl().contains("fetch_dword"));
     }
 }
 

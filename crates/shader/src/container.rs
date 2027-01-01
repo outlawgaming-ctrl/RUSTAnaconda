@@ -851,10 +851,6 @@ pub struct DrawEntry {
     /// container's user-SGPR table ([`Evidence::launch_sgprs`]), or why
     /// they are not taken.
     pub user_sgprs: Result<StageMap, LaunchRefusal>,
-    /// A vertex entry's input record and signature
-    /// ([`Evidence::vertex_inputs`]), or why they are not taken; none for
-    /// a shader with no fetch and for a pixel entry.
-    pub inputs: Result<Option<VertexInputs>, InputRefusal>,
     /// What a pixel entry takes from a setup geometry entry
     /// ([`Lowered::setup`]): `None` when it reads no I, J, P10 or P20, so
     /// needs none, and for a vertex entry.
@@ -863,8 +859,8 @@ pub struct DrawEntry {
     /// the call at dword 0 (design vertex-fetch.md F6), or why the entry
     /// is lowered without it, stopping there with `NO_CALLEE`; none when
     /// [`draw_entries`] was given no layout, for a shader with no fetch,
-    /// when `inputs` is refused (the refusal is there) and for a pixel
-    /// entry.
+    /// when its inputs are refused ([`Evidence::vertex_inputs`]) and for a
+    /// pixel entry.
     pub fetch: Option<Result<Fetch, InputRefusal>>,
     /// Where a pixel entry loads the T# of the image it samples
     /// ([`Lowered::image`]); none for a vertex entry, which is not made
@@ -949,6 +945,17 @@ pub fn draw_entries(
     (vertex, pixel_entry(pixel, targets, 0, handed_on, limits))
 }
 
+/// What a pipeline whose vertex stage is `code` reads from its vertex
+/// buffers ([`Evidence::vertex_inputs`]): none for a `mesh` shader, which
+/// reads its vertices itself, and for code that is not read, whose entry
+/// says why.
+pub fn vertex_inputs(code: &[u8], mesh: bool) -> Result<Option<VertexInputs>, InputRefusal> {
+    if mesh {
+        return Ok(None);
+    }
+    read(code).map_or(Ok(None), |shader| shader.evidence.vertex_inputs())
+}
+
 /// The vertex half of [`draw_entries`]: the entry of the vertex
 /// `container` lowered with the pipeline's input `layout`, or why it is
 /// not made; and what its lowering hands on to the pixel
@@ -967,15 +974,15 @@ pub fn vertex_entry(
             let evidence = &shader.evidence;
             let inputs = evidence.vertex_inputs();
             let (lowered, fetch) = vertex_lowering(&shader.program, &inputs, layout, limits.vertex);
-            ((evidence.launch_sgprs(), inputs, fetch), lowered)
+            ((evidence.launch_sgprs(), fetch), lowered)
         });
     // The pixel takes in what the vertex hands on (`Linkage::handed_on`).
     let handed_on = vertex.as_ref().ok().map(|(_, lowered)| lowered.handed_on());
-    let vertex = vertex.and_then(|((user_sgprs, inputs, fetch), lowered)| {
+    let vertex = vertex.and_then(|((user_sgprs, fetch), lowered)| {
         let launch = Launch {
             vertex_index: Some(VERTEX_INDEX),
         };
-        let made = entry(lowered.vertex(&launch), &lowered, user_sgprs, inputs);
+        let made = entry(lowered.vertex(&launch), &lowered, user_sgprs);
         made.map(|made| DrawEntry { fetch, ..made })
     });
     (vertex, handed_on)
@@ -1040,7 +1047,6 @@ pub fn pixel_entry(
             lowered.pixel(&linkage, &targets, &launch),
             &lowered,
             user_sgprs,
-            Ok(None),
         );
         made.map(|made| DrawEntry {
             setup,
@@ -1078,7 +1084,7 @@ pub fn mesh_entry(
     let handed_on = mesh.as_ref().ok().map(|(_, lowered)| lowered.handed_on());
     let mesh = mesh.and_then(|(user_sgprs, lowered)| {
         let waves_hlsl = lowered.mesh_waves().map_err(|e| format!("not made: {e}"))?;
-        let made = entry(crate::assembly(&lowered), &lowered, user_sgprs, Ok(None))?;
+        let made = entry(crate::assembly(&lowered), &lowered, user_sgprs)?;
         Ok(DrawEntry {
             mesh: Some(MeshEntry {
                 waves_hlsl,
@@ -1229,48 +1235,18 @@ impl fmt::Display for ComputeNotMade {
 /// code shows: the rows end at the user SGPR count, the group's number is
 /// in the SGPR after them and the thread's number in its group in v0.
 pub fn compute_entry(container: &[u8], limits: StepLimits) -> Result<ComputeEntry, ComputeNotMade> {
-    use crate::COMPUTE_GROUP_WAVES;
     use anaconda_wave::compute::GROUP_THREADS;
-    let undescribed = ComputeNotMade::Undescribed;
-    let shader = read(container).map_err(|e| undescribed(format!("not read: {e}")))?;
-    let threads = evidence_threads(&shader.evidence).map_err(undescribed)?;
-    // Checked: three u32 counts from the title can overflow a u64 product.
-    let total = threads
-        .iter()
-        .try_fold(1u64, |total, &n| total.checked_mul(u64::from(n)));
-    if total.map_or(true, |total| {
-        total > (COMPUTE_GROUP_WAVES * GROUP_THREADS) as u64
-    }) {
-        return Err(ComputeNotMade::GroupShared(format!(
-            "{threads:?} threads a group, more than {COMPUTE_GROUP_WAVES} waves"
-        )));
-    }
-    let [x, y, z] = threads;
-    if y != 1 || z != 1 {
-        return Err(undescribed(format!(
-            "{threads:?} threads a group, not one dimension in x"
-        )));
-    }
-    let lowered = crate::lower_compute(&shader.program, limits.compute);
-    let launch = shader
-        .evidence
-        .compute_launch_sgprs()
-        .map_err(|e| undescribed(format!("launch SGPRs: {e}")))?;
-    // The rows were just read whole, so a refusal here is a table slot's.
-    let table_slots = shader
-        .evidence
-        .table_slots()
-        .map_err(|e| undescribed(format!("table slots: {e}")))?;
-    if usize::from(launch.user_sgprs) >= anaconda_wave::SGPRS {
-        return Err(undescribed(format!(
-            "the group's number in s{}, past the SGPRs",
-            launch.user_sgprs
-        )));
-    }
+    let ComputeRead {
+        program,
+        threads,
+        launch,
+        table_slots,
+    } = ComputeRead::of(container)?;
+    let lowered = crate::lower_compute(&program, limits.compute);
     let hlsl = lowered
-        // At most COMPUTE_GROUP_WAVES waves, checked above, so it fits.
-        .compute_waves(x as usize)
-        .map_err(|e| undescribed(format!("not made: {e}")))?;
+        // At most COMPUTE_GROUP_WAVES waves, as read, so it fits.
+        .compute_waves(threads)
+        .map_err(|e| ComputeNotMade::Undescribed(format!("not made: {e}")))?;
     Ok(ComputeEntry {
         hlsl,
         stops: lowered.stops().to_vec(),
@@ -1278,16 +1254,84 @@ pub fn compute_entry(container: &[u8], limits: StepLimits) -> Result<ComputeEntr
         launch,
         table_slots,
         wave_dwords: lowered.layout.wave_dwords(),
-        waves_a_group: (x as usize).div_ceil(GROUP_THREADS),
+        waves_a_group: threads.div_ceil(GROUP_THREADS),
         depth_assumed: lowered.depth_assumed(),
         past_bound_zero: lowered.past_bound_zero(),
         lds_assumed: lowered.lds_assumed(),
         shape_image: lowered.shape_image().0.to_vec(),
         shape_rows: lowered.shape_image().1,
-        program: shader.program,
-        threads: x as usize,
+        program,
+        threads,
         step_limit: limits.compute,
     })
+}
+
+/// Why [`compute_entry`] would refuse `container` before it lowers it, in
+/// the same order, or none when there is an entry to lower: what a
+/// pipeline's creation tells of its program without the lowering
+/// (docs/shader-draw-form.md §12.4 step 76). The lowering can still refuse
+/// a program that samples an image.
+pub fn compute_refusal(container: &[u8]) -> Option<ComputeNotMade> {
+    ComputeRead::of(container).err()
+}
+
+/// What [`compute_entry`] reads of a container before it lowers its
+/// program.
+struct ComputeRead {
+    program: Vec<u32>,
+    /// The threads of a group, all in x.
+    threads: usize,
+    launch: StageMap,
+    table_slots: Vec<(u8, u16)>,
+}
+
+impl ComputeRead {
+    /// Read from `container`, or why there is no entry to lower.
+    fn of(container: &[u8]) -> Result<ComputeRead, ComputeNotMade> {
+        use crate::COMPUTE_GROUP_WAVES;
+        use anaconda_wave::compute::GROUP_THREADS;
+        let undescribed = ComputeNotMade::Undescribed;
+        let shader = read(container).map_err(|e| undescribed(format!("not read: {e}")))?;
+        let threads = evidence_threads(&shader.evidence).map_err(undescribed)?;
+        // Checked: three u32 counts from the title can overflow a u64 product.
+        let total = threads
+            .iter()
+            .try_fold(1u64, |total, &n| total.checked_mul(u64::from(n)));
+        if total.map_or(true, |total| {
+            total > (COMPUTE_GROUP_WAVES * GROUP_THREADS) as u64
+        }) {
+            return Err(ComputeNotMade::GroupShared(format!(
+                "{threads:?} threads a group, more than {COMPUTE_GROUP_WAVES} waves"
+            )));
+        }
+        let [x, y, z] = threads;
+        if y != 1 || z != 1 {
+            return Err(undescribed(format!(
+                "{threads:?} threads a group, not one dimension in x"
+            )));
+        }
+        let launch = shader
+            .evidence
+            .compute_launch_sgprs()
+            .map_err(|e| undescribed(format!("launch SGPRs: {e}")))?;
+        // The rows were just read whole, so a refusal here is a table slot's.
+        let table_slots = shader
+            .evidence
+            .table_slots()
+            .map_err(|e| undescribed(format!("table slots: {e}")))?;
+        if usize::from(launch.user_sgprs) >= anaconda_wave::SGPRS {
+            return Err(undescribed(format!(
+                "the group's number in s{}, past the SGPRs",
+                launch.user_sgprs
+            )));
+        }
+        Ok(ComputeRead {
+            program: shader.program,
+            threads: x as usize,
+            launch,
+            table_slots,
+        })
+    }
 }
 
 /// The wide compute entry of `program`, a [`ComputeEntry::program`], for
@@ -1298,7 +1342,7 @@ pub fn compute_entry(container: &[u8], limits: StepLimits) -> Result<ComputeEntr
 /// §12.4 step 46), or why the lowering made none. As costly as lowering
 /// the program: for a compile worker, made only for a program whose
 /// dispatch wants more regions than its entry has, never by
-/// [`compute_entry`] on the title's thread.
+/// [`compute_entry`].
 pub fn compute_entry_wide(
     program: &[u32],
     threads: usize,
@@ -1664,7 +1708,7 @@ pub fn compute_line(entry: &Result<ComputeEntry, ComputeNotMade>) -> String {
 /// place of the call ([`crate::lower_lane_fetching`]). A refused plan or
 /// scan is lowered as with no layout, stopping at dword 0 with
 /// `NO_CALLEE`, beside the refusal. No layout, no record or `inputs`
-/// refused (its refusal is said once, in `inputs`): no fetch is tried.
+/// refused (the api's draw line says why): no fetch is tried.
 /// Either way a lane stops at `step_limit` steps.
 pub(crate) fn vertex_lowering(
     program: &[u32],
@@ -1705,12 +1749,11 @@ fn stops_said(stops: &[Stop]) -> String {
 }
 
 /// The entry of `lowered` whose HLSL is `hlsl`, launched from
-/// `user_sgprs`, with the vertex `inputs`, or why it is not made.
+/// `user_sgprs`, or why it is not made.
 fn entry(
     hlsl: Result<String, DrawError>,
     lowered: &Lowered,
     user_sgprs: Result<StageMap, LaunchRefusal>,
-    inputs: Result<Option<VertexInputs>, InputRefusal>,
 ) -> Result<DrawEntry, String> {
     let hlsl = hlsl.map_err(|e| format!("not made: {e}"))?;
     Ok(DrawEntry {
@@ -1718,7 +1761,6 @@ fn entry(
         stops: lowered.stops().to_vec(),
         handed_on: lowered.handed_on(),
         user_sgprs,
-        inputs,
         setup: None,
         fetch: None,
         image: lowered.image(),
@@ -1989,5 +2031,7 @@ fn program(code: &[u8]) -> Result<([u32; IDENTITY_DWORDS], Vec<u32>), ContainerE
     Ok((identity, dwords.collect()))
 }
 
+#[cfg(any(test, feature = "testcontainer"))]
+pub mod testcontainer;
 #[cfg(test)]
 mod tests;

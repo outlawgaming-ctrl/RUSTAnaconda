@@ -985,7 +985,7 @@ fn pipeline_state(on: bool, this: *const List, words: Words) -> u32 {
                 description: Some(d),
                 ..
             }) => Some(Command::Pipeline(*d)),
-            // A mesh pipeline whose entries were not made: its mesh
+            // A mesh pipeline with no description: its mesh
             // dispatches are recorded, and refused by replay by why
             // (§12, §12.4 step 25).
             Some(Pipeline {
@@ -993,8 +993,8 @@ fn pipeline_state(on: bool, this: *const List, words: Words) -> u32 {
                 ..
             }) => Some(Command::MeshPipeline(*gap)),
             _ => {
-                // Not a pipeline, or a graphics pipeline whose draw entries
-                // were not made: the call stays unserved, and the unbind is
+                // Not a pipeline, or a graphics pipeline whose stream gives
+                // no draw entries: the call stays unserved, and the unbind is
                 // recorded so no replayed draw uses the pipeline bound before
                 // it.
                 r.push(Command::NoPipeline);
@@ -1961,9 +1961,6 @@ mod tests {
             form: anaconda_memory::list::ComputeForm::GroupShared,
             writes: anaconda_memory::list::ProgramWrites::Unknown,
             view_heap: false,
-            depth_assumed: false,
-            past_bound_zero: false,
-            lds_assumed: false,
         };
         let mut write_slots = anaconda_pipeline::launch::WriteSlots::default();
         write_slots[0] = anaconda_pipeline::launch::SlotMask(0x10);
@@ -2022,7 +2019,7 @@ mod tests {
         let off = list();
         assert_eq!(pipeline_state(false, off, w(&[m])), E_NOTIMPL);
         assert_eq!(marked(off).1, Some(SET_PIPELINE_STATE));
-        // One whose entries were made binds as its description.
+        // One with a description binds as it.
         let made = recorded::Pipeline {
             description: 7,
             state_carried: true,

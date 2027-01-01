@@ -49,7 +49,9 @@ use anaconda_memory::list::view::{BufferView, DESCRIPTOR_BYTES};
 use anaconda_memory::list::{
     self as recorded, Command, Recording, Topology, VertexBuffer, ViewHeap,
 };
-use anaconda_memory::{ComputeProgram, Descriptions, DrawPipeline, GpuMemory, MeshPipeline};
+use anaconda_memory::{
+    ComputeLowering, ComputeProgram, Descriptions, DrawPipeline, GpuMemory, MeshPipeline,
+};
 use anaconda_pipeline::launch::{
     Launch as SgprLaunch, LaunchRefusal, Source, SourceKind, StageMap,
 };
@@ -1011,10 +1013,14 @@ impl Descriptions for Counts {
         Err(format!("no description {description}"))
     }
 
-    fn compute(&self, program: usize) -> Result<ComputeProgram, String> {
-        (program == 0 || program == SAME_ENTRY)
+    fn compute(&self, program: usize) -> Result<ComputeLowering, String> {
+        let entry = (program == 0 || program == SAME_ENTRY)
             .then(|| self.0.clone())
-            .ok_or_else(|| format!("no compute program {program}"))
+            .ok_or_else(|| format!("no compute program {program}"))?;
+        Ok(ComputeLowering {
+            code_bytes: std::mem::size_of_val(entry.program.as_slice()),
+            lower: Box::new(move || Ok(entry)),
+        })
     }
 }
 
@@ -1071,15 +1077,15 @@ fn counts_of(program: &[u32], lowered: &Lowered, threads: usize) -> Counts {
         threads,
         step_limit: STEP_LIMIT,
         dumped: false,
+        assumes: Default::default(),
     })
 }
 
-/// What this proves: compiled aside, a compute program's dispatches are
-/// refused as compiling until its entry is done; then its pipeline is
-/// made, by the dispatch that waited for it, and found by the next. A
-/// second program with the same entry, asked for while it compiles, gets
-/// its pipeline; that it shares the job is shown by the unit tests. On
-/// WARP.
+/// What this proves: made aside, a compute program's dispatches are
+/// refused as compiling until its job is done; then its pipeline is
+/// waited for by the dispatch that finds it, and found by the next. A
+/// second program with the same entry gets the same pipeline state
+/// (docs/shader-draw-form.md §12.4 step 76). On WARP.
 #[test]
 fn compute_pipelines_compiled_aside_refuse_dispatches_until_done() {
     let _turn = turn();
@@ -1091,8 +1097,10 @@ fn compute_pipelines_compiled_aside_refuse_dispatches_until_done() {
     let program = counts();
     let compiling = Err(Unresolved::PipelineCompiling);
     assert_eq!(computes.compute(0, &program).map(|_| ()), compiling);
-    // Asked for while program 0's entry compiles: it shares that job.
+    // Asked for while program 0's entry compiles: a job of its own, whose
+    // program is given that one's state.
     let twin = computes.compute(SAME_ENTRY, &program).map(|_| ());
+    assert_eq!(twin, compiling);
     let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
     let mut made_when_done = |n| loop {
         match computes.compute(n, &program) {
@@ -1102,22 +1110,18 @@ fn compute_pipelines_compiled_aside_refuse_dispatches_until_done() {
             made => break made,
         }
     };
+    // Asked for first, so its dispatches find program 0's still being made.
+    let made = made_when_done(SAME_ENTRY);
+    let Ok((same, _)) = made else {
+        panic!("compute program {SAME_ENTRY} not made: {:?}", made.err());
+    };
+    assert!(same.waited, "made by the call that found it");
     let made = made_when_done(0);
     let Ok((first, _)) = made else {
         panic!("compute program 0 not made: {:?}", made.err());
     };
     assert!(first.waited);
-    // Not compiling only when the shared job was already done.
-    assert!(twin == compiling || twin == Ok(()), "{twin:?}");
-    let made = made_when_done(SAME_ENTRY);
-    let Ok((same, _)) = made else {
-        panic!("compute program {SAME_ENTRY} not made: {:?}", made.err());
-    };
-    assert_eq!(
-        same.waited,
-        twin == compiling,
-        "made by the call that found it"
-    );
+    assert_eq!(same.state, first.state, "one state a text");
     let Ok((again, _)) = computes.compute(0, &program) else {
         panic!("compute program 0 not found");
     };
@@ -1324,9 +1328,6 @@ fn count_list(table: Option<u64>, groups: [u32; 3]) -> Recording {
         form: recorded::ComputeForm::Waves,
         writes: anaconda_memory::list::ProgramWrites::Unknown,
         view_heap: false,
-        depth_assumed: false,
-        past_bound_zero: false,
-        lds_assumed: false,
     }));
     r.push(Command::ComputeRootSignature(1));
     if let Some(handle) = table {
@@ -1341,10 +1342,11 @@ fn count_list(table: Option<u64>, groups: [u32; 3]) -> Recording {
 /// the resolver runs its compute entry in passes over the title region
 /// its root table lies in, written in place through a UAV: the count its
 /// lanes add lands in the title's bytes, and no other dword changes. It is
-/// counted made (each made dispatch counts `Hatch::ComputeLaunchAssumed`)
-/// with no stop reached. One with groups in y, one with no table bound
-/// for the root table its launch map names, and one whose table lies in
-/// no title region, are refused by name and write nothing.
+/// counted made (each made dispatch counts `Hatch::ComputeLaunchAssumed`),
+/// with what its entry is said to assume, and no stop reached. One with
+/// groups in y, one with no table bound for the root table its launch map
+/// names, and one whose table lies in no title region, are refused by name
+/// and write nothing.
 #[test]
 fn a_dispatch_through_the_resolver_writes_its_count_into_the_title_region() {
     let _turn = turn();
@@ -1352,7 +1354,10 @@ fn a_dispatch_through_the_resolver_writes_its_count_into_the_title_region() {
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
     let gpu = Arc::new(gpu);
-    let title = Title::of(&gpu, counts(), BTreeSet::new(), |dwords| {
+    let mut program = counts();
+    program.0.assumes.depth_assumed = true;
+    program.0.assumes.lds_assumed = true;
+    let title = Title::of(&gpu, program, BTreeSet::new(), |dwords| {
         dwords.fill(UNTOUCHED);
         dwords[COUNT_AT / 4] = 0;
     });
@@ -1367,6 +1372,8 @@ fn a_dispatch_through_the_resolver_writes_its_count_into_the_title_region() {
         executed,
         Executed {
             dispatches_made: 1,
+            dispatches_depth_assumed: 1,
+            dispatches_lds_assumed: 1,
             ..Executed::default()
         }
     );
@@ -1501,9 +1508,6 @@ fn heap_count_list(table: u64, view_heap: Option<ViewHeap>) -> Recording {
         form: recorded::ComputeForm::Waves,
         writes: anaconda_memory::list::ProgramWrites::Unknown,
         view_heap: true,
-        depth_assumed: false,
-        past_bound_zero: false,
-        lds_assumed: false,
     }));
     r.push(Command::ComputeRootSignature(1));
     r.push(Command::ComputeRootTable {
@@ -1574,7 +1578,7 @@ impl Descriptions for DrawsAndCounts {
         self.0.make(description, make)
     }
 
-    fn compute(&self, program: usize) -> Result<ComputeProgram, String> {
+    fn compute(&self, program: usize) -> Result<ComputeLowering, String> {
         self.1.compute(program)
     }
 }
@@ -1981,6 +1985,7 @@ fn lowered_program(program: &[u32], launch: StageMap, slots: Vec<(u8, u16)>) -> 
         threads: GROUP_THREADS,
         step_limit: STEP_LIMIT,
         dumped: false,
+        assumes: Default::default(),
     })
 }
 
@@ -2013,9 +2018,6 @@ fn store_list(table: u64) -> Recording {
         form: recorded::ComputeForm::Waves,
         writes: anaconda_memory::list::ProgramWrites::Unknown,
         view_heap: false,
-        depth_assumed: false,
-        past_bound_zero: false,
-        lds_assumed: false,
     }));
     r.push(Command::ComputeRootSignature(1));
     r.push(Command::ComputeRootTable {
@@ -2163,9 +2165,6 @@ fn heap_load_list_at(table: u64, heap: ViewHeap, index: u32) -> Recording {
         form: recorded::ComputeForm::Waves,
         writes: anaconda_memory::list::ProgramWrites::Unknown,
         view_heap: true,
-        depth_assumed: false,
-        past_bound_zero: false,
-        lds_assumed: false,
     }));
     r.push(Command::ComputeRootSignature(1));
     r.push(Command::ComputeRootTable {

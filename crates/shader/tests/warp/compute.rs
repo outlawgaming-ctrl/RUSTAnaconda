@@ -312,7 +312,7 @@ fn regions_as_interpreted(program: &[u32], lowering: fn(&[u32], u32) -> Lowered,
     let lowered = lowering(program, step_limit);
     let regions = lowered.memory_regions();
     let root = wide_root_signature(&gpu, regions);
-    let code = compile(&lowered.hlsl, PROFILE).unwrap();
+    let code = compile(&lowered.hlsl(), PROFILE).unwrap();
     let code = blob_bytes(&code);
     let wave = region_wave();
     let before = lowered.layout.store(&wave);
@@ -382,7 +382,7 @@ fn typed_stores_that_share_a_function_write_as_the_interpreter() {
     let stores: Vec<u32> = (0..8).flat_map(store).collect();
     let program = [descriptor, &stores, &[0xbf81_0000]].concat();
     let lowered = lower_compute(&program, MANY_STEP_LIMIT);
-    assert!(lowered.hlsl.contains("shape_args["), "shared functions");
+    assert!(lowered.hlsl().contains("shape_args["), "shared functions");
     let (_, ended, _) = regions_interpreted_within(&program, MANY_STEP_LIMIT);
     assert!(ended.is_ok(), "every store runs: {ended:?}");
     regions_as_interpreted(&program, lower_compute, MANY_STEP_LIMIT);
@@ -401,7 +401,7 @@ fn a_wide_entry_whose_cases_share_functions_runs_as_the_interpreter() {
     let (_, ended, _) = regions_interpreted_within(&program, MANY_STEP_LIMIT);
     assert!(ended.is_ok(), "every addition runs: {ended:?}");
     let lowered = lower_compute_wide(&program, MANY_STEP_LIMIT);
-    assert!(lowered.hlsl.contains("shape_args["), "shared functions");
+    assert!(lowered.hlsl().contains("shape_args["), "shared functions");
     regions_as_interpreted(&program, lower_compute_wide, MANY_STEP_LIMIT);
 }
 
@@ -415,7 +415,7 @@ const MANY_STEP_LIMIT: u32 = 10_000;
 fn most_fxc_takes(last: Option<u32>) -> u32 {
     let entries = |count| {
         let lowered = lower_compute_shared(&many_instances(count, last), MANY_STEP_LIMIT);
-        shape_table_entries(&lowered.hlsl)
+        shape_table_entries(&lowered.hlsl())
     };
     // Each addition adds two rows or more: the tables are past FXC's by
     // then.
@@ -439,7 +439,7 @@ fn most_fxc_takes(last: Option<u32>) -> u32 {
 fn many_instances_as_interpreted(gpu: &GpuContext, count: u32, last: Option<u32>, by_fxc: bool) {
     let program = many_instances(count, last);
     let lowered = lower_compute_shared(&program, MANY_STEP_LIMIT);
-    let fxc_takes = shape_table_entries(&lowered.hlsl) <= FXC_SHAPE_ENTRIES;
+    let fxc_takes = shape_table_entries(&lowered.hlsl()) <= FXC_SHAPE_ENTRIES;
     assert_eq!(fxc_takes, by_fxc, "the route by the shape tables");
     let check = |code: &[u8]| {
         left_as_interpreted(

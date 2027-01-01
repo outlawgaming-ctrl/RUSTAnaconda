@@ -14,6 +14,11 @@ anaconda-rdna = { path = "../rdna" }
 anaconda-wave = { path = "../wave" }
 miniz_oxide = "0.8"
 
+[features]
+# The hand-built shader containers (src/container/testcontainer.rs), for other
+# crates' tests.
+testcontainer = []
+
 [dev-dependencies]
 anaconda-harness = { path = "../harness" }
 

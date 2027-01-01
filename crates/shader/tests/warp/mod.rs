@@ -145,8 +145,8 @@ fn every_program_of_part_leaves_each_wave_as_the_interpreter_does(part: usize) {
         let whole = lower(program, corpus::STEP_LIMIT);
         let lane = lower_lane(program, corpus::STEP_LIMIT);
         let entries = [
-            ("wave", PROFILE, whole.hlsl.clone()),
-            ("lane", PROFILE, lane.hlsl.clone()),
+            ("wave", PROFILE, whole.hlsl()),
+            ("lane", PROFILE, lane.hlsl()),
             (
                 "vertex",
                 VERTEX_PROFILE,
@@ -166,7 +166,7 @@ fn every_program_of_part_leaves_each_wave_as_the_interpreter_does(part: usize) {
     report(&times);
     assert!(refused.is_empty(), "{}", refused.join("\n"));
     corpus::check_all(&programs, |lowered, before, image, launch, waves| {
-        let code = compiled.code(&lowered.hlsl, PROFILE).unwrap();
+        let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
         run(&gpu, &root, &code, before, image, None, launch, waves)
     });
 }
@@ -190,7 +190,7 @@ fn every_fetch_leaves_each_wave_as_the_interpreter_does() {
     }
     let mut compiled = Compiled::default();
     corpus::check_fetching(|lowered, before, image, launch, waves| {
-        let code = compiled.code(&lowered.hlsl, PROFILE).unwrap();
+        let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
         run(&gpu, &root, &code, before, image, None, launch, waves)
     });
 }
@@ -204,7 +204,7 @@ fn a_pixels_helper_lanes_leave_each_wave_as_the_interpreter_does() {
     let root = root_signature(&gpu);
     let mut compiled = Compiled::default();
     corpus::check_helpers(|lowered, before, image, launch, waves| {
-        let code = compiled.code(&lowered.hlsl, PROFILE).unwrap();
+        let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
         run(&gpu, &root, &code, before, image, None, launch, waves)
     });
 }
@@ -295,7 +295,7 @@ fn every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpre
     for program in &programs {
         let lowered = lower_compute(program, corpus::STEP_LIMIT);
         let entries = [
-            ("state", lowered.hlsl.clone()),
+            ("state", lowered.hlsl()),
             ("pass", lowered.compute_waves(GROUP_THREADS).unwrap()),
         ];
         for (form, hlsl) in entries {
@@ -306,7 +306,7 @@ fn every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpre
     }
     assert!(refused.is_empty(), "{}", refused.join("\n"));
     corpus::check_writing(&programs, |lowered, before, image, launch| {
-        let code = compiled.code(&lowered.hlsl, PROFILE).unwrap();
+        let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
         let [states, memory, _]: [Vec<u32>; 3] = run_writing(
             &gpu,
             (&root, lowered.memory_regions()),
@@ -345,7 +345,7 @@ fn a_scalar_load_partly_or_wholly_past_its_bound_leaves_each_wave_as_the_interpr
     .into();
     let mut compiled = Compiled::default();
     corpus::check_all(&programs, |lowered, before, image, launch, waves| {
-        let code = compiled.code(&lowered.hlsl, PROFILE).unwrap();
+        let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
         run(&gpu, &root, &code, before, image, None, launch, waves)
     });
 }
@@ -395,7 +395,7 @@ fn a_load_reads_the_first_region_where_it_gives_the_address_else_the_second() {
         .flat_map(|wave| lowered.layout.store(wave))
         .collect();
     let launch = lowered.layout.launch(&Wave64::new(), regions, None, None);
-    let code = compile(&lowered.hlsl, PROFILE).unwrap();
+    let code = compile(&lowered.hlsl(), PROFILE).unwrap();
     let after = run(
         &gpu,
         &root,

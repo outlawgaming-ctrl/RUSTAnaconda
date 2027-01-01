@@ -17,7 +17,7 @@
 //! mark lasts to the list's reset, since the dropped call may have set
 //! state any later draw depends on.
 //!
-//! A direct dispatch (slot 14) of a compute program whose entry was made
+//! A direct dispatch (slot 14) of a compute program that has an entry
 //! is handed to the host as a [`ComputeDispatch`] (compute replay plan
 //! C3): the program, the compute root tables and constants bound and the
 //! groups. An indirect one (slot 61) is too, with the groups the host
@@ -25,7 +25,7 @@
 //! replay plan C7), and counted
 //! [`Executed::dispatches_indirect_assumed`]. It is refused by name under
 //! no compute program
-//! ([`Unresolved::ComputeNotBound`]), one whose entry was not made
+//! ([`Unresolved::ComputeNotBound`]), one that has no entry
 //! ([`Unresolved::ComputeUndescribed`]) or whose group's waves share memory
 //! ([`Unresolved::ComputeGroupShared`]; one of a program the owner named
 //! a partial writer whose writes are not known stales nothing, counted in
@@ -50,14 +50,14 @@
 //! its list holds before it, since the list's start or its last mesh
 //! dispatch ([`MeshIndirectRefused`], [`Host::refused_mesh_indirect`]),
 //! the evidence of which pass writes its count. A mesh
-//! dispatch (slot 129) of `(n, 1, 1)` groups under a mesh pipeline whose
-//! entries were made is handed to the host as a [`MeshDraw`]: what a draw
+//! dispatch (slot 129) of `(n, 1, 1)` groups under a mesh pipeline with a
+//! description is handed to the host as a [`MeshDraw`]: what a draw
 //! binds ([`Bindings`], decoded as a draw's is) and its groups
 //! (docs/shader-draw-form.md §12.4 step 4). It is counted with the draws,
 //! and refused by name under no mesh pipeline ([`Unresolved::MeshNotBound`]),
 //! under one with no pixel shader and no depth format
 //! ([`Unresolved::MeshNoPixel`]) or whose
-//! entries were refused ([`Unresolved::MeshUndescribed`]), as its bind
+//! stream was refused ([`Unresolved::MeshUndescribed`]), as its bind
 //! carries ([`super::MeshGap`], step 25), and with groups in y or z
 //! ([`Unresolved::MeshGroups`]). An indirect mesh
 //! dispatch (slot 61) is made as a direct one, from the group counts the
@@ -80,7 +80,8 @@
 //! then a direct dispatch's reasons; one refused for its count is counted
 //! again by the pipeline reason it would meet next
 //! ([`Executed::mesh_indirect_pipelines`]), so a run shows what a count
-//! that reads would still refuse. A draw call under a mesh pipeline is
+//! that reads would still refuse, but for a pipeline the host does not make
+//! ([`Unresolved::PipelineNotMade`]). A draw call under a mesh pipeline is
 //! refused ([`Unresolved::MeshPipeline`]). A draw under
 //! the console's rectangle list is handed to the host as a triangle list,
 //! three vertices a rectangle, for a rectangle pipeline's geometry entry to
@@ -196,8 +197,9 @@ pub enum Unresolved {
     /// No host pipeline for the description number.
     Pipeline,
     /// The host pipeline of the description number could not be made
-    /// (logged once): an entry the host compiler refuses, a pipeline
-    /// D3D12 refuses, or a number with no description.
+    /// (logged once): an entry that cannot be lowered or that the host
+    /// compiler refuses, a pipeline D3D12 refuses, or a number with no
+    /// description.
     PipelineNotMade,
     /// The host pipeline's entries are still compiling on workers; a draw
     /// after they are done is made.
@@ -239,7 +241,7 @@ pub enum Unresolved {
     /// none in this list, a graphics or mesh one, or one whose code was not
     /// read ([`Command::NoPipeline`]).
     ComputeNotBound,
-    /// A dispatch of a compute program whose compute entry was not made
+    /// A dispatch of a compute program that has no compute entry
     /// ([`super::ComputeForm::Undescribed`], why logged once a program).
     ComputeUndescribed,
     /// A dispatch of a compute program whose group's waves share memory
@@ -360,8 +362,8 @@ pub enum Unresolved {
     /// nothing, so no draw entries are made (docs/shader-draw-form.md
     /// §12.4 steps 25 and 27).
     MeshNoPixel,
-    /// A mesh dispatch under a mesh pipeline whose draw entries were
-    /// refused ([`MeshGap::EntriesRefused`], logged once a pipeline).
+    /// A mesh dispatch under a mesh pipeline whose stream was refused
+    /// when it was made ([`MeshGap::EntriesRefused`], logged then).
     MeshUndescribed,
     /// A draw (slot 12 or 13) while a mesh pipeline is bound: how the
     /// console draws a pipeline whose vertex stage is its primitive shader
@@ -698,18 +700,18 @@ pub struct Executed {
     /// replay plan C7).
     pub dispatches_indirect_assumed: u64,
     /// Made dispatches of a program whose entry gathers from an assumed
-    /// depth pyramid (`ComputePipeline::depth_assumed`,
+    /// depth pyramid (`MadeDispatch::depth_assumed`,
     /// `Hatch::DepthPyramidAssumed`, docs/shader-draw-form.md §12.4 step
     /// 24).
     pub dispatches_depth_assumed: u64,
     /// Made dispatches of a program whose entry reads 0 for a scalar
     /// dword wholly past its descriptor's bound
-    /// (`ComputePipeline::past_bound_zero`,
+    /// (`MadeDispatch::past_bound_zero`,
     /// `Hatch::ScalarLoadPastBoundZero`, docs/shader-draw-form.md §12.4
     /// step 32).
     pub dispatches_past_bound_zero: u64,
     /// Made dispatches of a program whose entry runs LDS instructions on
-    /// an LDS of the assumed size (`ComputePipeline::lds_assumed`,
+    /// an LDS of the assumed size (`MadeDispatch::lds_assumed`,
     /// `Hatch::LdsSizeAssumed`, docs/shader-draw-form.md §12.4 step 35).
     pub dispatches_lds_assumed: u64,
     /// Indirect draws and dispatches whose count read 0 in x, y or z, from
@@ -823,8 +825,10 @@ pub struct Executed {
     /// [`Self::draws_refused`] as `MeshIndirect*`), by the pipeline reason
     /// that would refuse them next ([`mesh_pipeline`]): a second view of
     /// dispatches already counted once, not more refusals. One under a
-    /// described mesh pipeline adds nothing. It says whether a count that
-    /// reads would draw (docs/shader-draw-form.md §12.4 step 25). Kept
+    /// described mesh pipeline adds nothing, also when the host would
+    /// refuse that as [`Unresolved::PipelineNotMade`] (its entries are
+    /// lowered at its first draw, §12.4 step 75). It says whether a count
+    /// that reads would draw (docs/shader-draw-form.md §12.4 step 25). Kept
     /// after a host failure: it describes the recorded state.
     pub mesh_indirect_pipelines: Tally,
     /// The indirect mesh dispatches of [`Self::indirect_empty`], assumed
@@ -1078,7 +1082,7 @@ impl std::ops::Deref for MeshDraw {
 /// ([`super::resolve::dispatch_sgprs`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComputeDispatch<'a> {
-    /// The compute program's number; its entry was made
+    /// The compute program's number; it has an entry
     /// ([`super::ComputeForm::Waves`]).
     pub program: usize,
     /// The bound compute root signature's id, `None` when none is bound in
@@ -1266,6 +1270,22 @@ pub struct Made {
     /// Whether it is an indirect mesh draw, whose group counts were read
     /// from title memory at the execute (`Hatch::MeshIndirectAssumed`).
     pub mesh_indirect_assumed: bool,
+}
+
+/// A dispatch the host made, by what its program's entry assumes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MadeDispatch {
+    /// Whether the entry gathers from an assumed image, the depth pyramid
+    /// (`Hatch::DepthPyramidAssumed`, docs/shader-draw-form.md §12.4 step
+    /// 24).
+    pub depth_assumed: bool,
+    /// Whether it loads scalars through a descriptor, reading 0 for a
+    /// dword wholly past the bound (`Hatch::ScalarLoadPastBoundZero`, step
+    /// 32).
+    pub past_bound_zero: bool,
+    /// Whether it runs LDS instructions on an LDS of the assumed size
+    /// (`Hatch::LdsSizeAssumed`, step 35).
+    pub lds_assumed: bool,
 }
 
 /// Where a dispatch's group counts come from.
@@ -1674,7 +1694,7 @@ pub trait Host {
     fn clear_depth_stencil(&mut self, clear: &DepthStencilClear) -> Result<(), Unresolved>;
     /// Makes `dispatch`. No host makes one yet (compute replay plan C4):
     /// by default it is refused as [`Unresolved::Compute`].
-    fn dispatch(&mut self, _dispatch: &ComputeDispatch<'_>) -> Result<(), Unresolved> {
+    fn dispatch(&mut self, _dispatch: &ComputeDispatch<'_>) -> Result<MadeDispatch, Unresolved> {
         Err(Unresolved::Compute)
     }
     /// Sees `dispatch`, which replay or the host refused: a host may log
@@ -2159,16 +2179,13 @@ fn dispatch(
     });
     match made {
         Ok(None) => {}
-        Ok(Some(())) => {
+        Ok(Some(made)) => {
             executed.dispatches_made += 1;
             let indirect = matches!(groups, Groups::Indirect { .. });
             executed.dispatches_indirect_assumed += u64::from(indirect);
-            let depth_assumed = bound.compute.is_some_and(|c| c.depth_assumed);
-            executed.dispatches_depth_assumed += u64::from(depth_assumed);
-            let past_bound_zero = bound.compute.is_some_and(|c| c.past_bound_zero);
-            executed.dispatches_past_bound_zero += u64::from(past_bound_zero);
-            let lds_assumed = bound.compute.is_some_and(|c| c.lds_assumed);
-            executed.dispatches_lds_assumed += u64::from(lds_assumed);
+            executed.dispatches_depth_assumed += u64::from(made.depth_assumed);
+            executed.dispatches_past_bound_zero += u64::from(made.past_bound_zero);
+            executed.dispatches_lds_assumed += u64::from(made.lds_assumed);
             // A stopped wave writes part of what its program may: the
             // refused dispatch's rule (§12.4 step 29).
             let writes = writes_named((recording, index), bound, false);
@@ -2183,7 +2200,7 @@ fn dispatch(
 
 /// The number of the compute program `bound` holds (compute replay plan
 /// C3), or why a dispatch under it cannot be decoded: none bound
-/// ([`Unresolved::ComputeNotBound`]), one whose entry was not made
+/// ([`Unresolved::ComputeNotBound`]), one that has no entry
 /// ([`Unresolved::ComputeUndescribed`]), one whose group's waves share
 /// memory ([`Unresolved::ComputeGroupShared`]).
 fn compute_program(bound: &Bound) -> Result<usize, Unresolved> {
@@ -2675,7 +2692,8 @@ fn decode_draw(
 /// The described mesh pipeline `bound` holds for a mesh dispatch, or why
 /// there is none: no mesh pipeline bound ([`Unresolved::MeshNotBound`]),
 /// one with no pixel shader and no depth format
-/// ([`Unresolved::MeshNoPixel`]) or one whose entries were refused ([`Unresolved::MeshUndescribed`]).
+/// ([`Unresolved::MeshNoPixel`]) or one whose stream was refused when it
+/// was made ([`Unresolved::MeshUndescribed`]).
 fn mesh_pipeline(bound: &Bound) -> Result<Pipeline, Unresolved> {
     if !bound.mesh {
         return Err(Unresolved::MeshNotBound);
@@ -3169,6 +3187,8 @@ mod tests {
         /// The launch map it fills a dispatch's SGPRs by, making it when
         /// they fill; with none it makes no dispatch, as no host yet does.
         dispatch_map: Option<StageMap>,
+        /// What the entry of each dispatch it makes assumes.
+        made_dispatch: MadeDispatch,
         /// The counts its title memory holds, by address.
         held: BTreeMap<u64, [u32; 3]>,
         /// Each argument read: its address, and whether after the work.
@@ -3237,7 +3257,7 @@ mod tests {
             self.clear_answers.get(next).copied().unwrap_or(Ok(()))
         }
 
-        fn dispatch(&mut self, dispatch: &ComputeDispatch<'_>) -> Result<(), Unresolved> {
+        fn dispatch(&mut self, dispatch: &ComputeDispatch<'_>) -> Result<MadeDispatch, Unresolved> {
             // Kept past the recording it borrows from: test memory only.
             let tables_read = Box::leak(dispatch.tables_read.to_vec().into_boxed_slice());
             self.computes.push(ComputeDispatch {
@@ -3245,7 +3265,7 @@ mod tests {
                 ..dispatch.clone()
             });
             let made = match &self.dispatch_map {
-                Some(map) => dispatch_sgprs(map, dispatch).map(drop),
+                Some(map) => dispatch_sgprs(map, dispatch).map(|_| self.made_dispatch),
                 None => Err(self.dispatch_refused.unwrap_or(Unresolved::Compute)),
             };
             if made.is_ok() {
@@ -4602,9 +4622,6 @@ mod tests {
             form,
             writes: ProgramWrites::Unknown,
             view_heap: false,
-            depth_assumed: false,
-            past_bound_zero: false,
-            lds_assumed: false,
         })
     }
 
@@ -5178,8 +5195,7 @@ mod tests {
             refused(vec![Command::NoPipeline, mesh(4, 1, 1)]),
             Unresolved::MeshNotBound
         );
-        // A mesh pipeline whose entries were not made, over its groups,
-        // by why.
+        // A mesh pipeline with no description, over its groups, by why.
         assert_eq!(
             refused(vec![
                 Command::MeshPipeline(MeshGap::EntriesRefused),
@@ -6100,7 +6116,7 @@ mod tests {
             1
         );
         // A good count under a graphics pipeline, and under a mesh one
-        // whose entries were not made.
+        // with no description.
         let mut graphics = bound();
         push_indirect(&mut graphics, Some(Writer::Cpu));
         assert_eq!(refused(graphics), Unresolved::MeshNotBound);
@@ -6239,82 +6255,42 @@ mod tests {
     }
 
     #[test]
-    fn a_made_dispatch_of_a_depth_assumed_program_counts_the_assumption() {
-        let dispatched = |depth_assumed| {
-            let mut r = Recording::new();
-            r.push(Command::ComputePipeline(super::super::ComputePipeline {
-                depth_assumed,
-                ..match compute(2) {
-                    Command::ComputePipeline(pipeline) => pipeline,
-                    _ => unreachable!("a compute pipeline"),
-                }
-            }));
-            r.push(Command::Dispatch { x: 5, y: 1, z: 1 });
-            r
+    fn a_made_dispatch_counts_what_its_entry_assumes() {
+        let mut r = Recording::new();
+        r.push(compute(2));
+        r.push(Command::Dispatch { x: 5, y: 1, z: 1 });
+        let counted = |executed: Executed| {
+            [
+                executed.dispatches_depth_assumed,
+                executed.dispatches_past_bound_zero,
+                executed.dispatches_lds_assumed,
+            ]
         };
-        let assumed = replay(&[&dispatched(true)], &mut making([5, 1, 1]));
-        assert_eq!(assumed.dispatches_made, 1);
-        assert_eq!(assumed.dispatches_depth_assumed, 1);
-        assert_eq!(assumed.host_failed().dispatches_depth_assumed, 0);
-        let plain = replay(&[&dispatched(false)], &mut making([5, 1, 1]));
-        assert_eq!(plain.dispatches_made, 1);
-        assert_eq!(plain.dispatches_depth_assumed, 0);
-        // A host that makes none refuses it: nothing ran, nothing assumed.
-        let refused = replay(&[&dispatched(true)], &mut Fake::default());
-        assert_eq!(refused.dispatches_refused.of(Unresolved::Compute), 1);
-        assert_eq!(refused.dispatches_depth_assumed, 0);
-    }
-
-    #[test]
-    fn a_made_dispatch_of_a_program_that_zero_fills_past_a_bound_counts_it() {
-        let dispatched = |past_bound_zero| {
-            let mut r = Recording::new();
-            r.push(Command::ComputePipeline(super::super::ComputePipeline {
-                past_bound_zero,
-                ..match compute(2) {
-                    Command::ComputePipeline(pipeline) => pipeline,
-                    _ => unreachable!("a compute pipeline"),
-                }
-            }));
-            r.push(Command::Dispatch { x: 5, y: 1, z: 1 });
-            r
-        };
-        let zeroed = replay(&[&dispatched(true)], &mut making([5, 1, 1]));
-        assert_eq!(zeroed.dispatches_made, 1);
-        assert_eq!(zeroed.dispatches_past_bound_zero, 1);
-        assert_eq!(zeroed.host_failed().dispatches_past_bound_zero, 0);
-        let plain = replay(&[&dispatched(false)], &mut making([5, 1, 1]));
-        assert_eq!(plain.dispatches_past_bound_zero, 0);
-        // A host that makes none refuses it: nothing ran, nothing read.
-        let refused = replay(&[&dispatched(true)], &mut Fake::default());
-        assert_eq!(refused.dispatches_refused.of(Unresolved::Compute), 1);
-        assert_eq!(refused.dispatches_past_bound_zero, 0);
-    }
-
-    #[test]
-    fn a_made_dispatch_of_a_program_on_an_assumed_lds_counts_it() {
-        let dispatched = |lds_assumed| {
-            let mut r = Recording::new();
-            r.push(Command::ComputePipeline(super::super::ComputePipeline {
-                lds_assumed,
-                ..match compute(2) {
-                    Command::ComputePipeline(pipeline) => pipeline,
-                    _ => unreachable!("a compute pipeline"),
-                }
-            }));
-            r.push(Command::Dispatch { x: 5, y: 1, z: 1 });
-            r
-        };
-        let assumed = replay(&[&dispatched(true)], &mut making([5, 1, 1]));
-        assert_eq!(assumed.dispatches_made, 1);
-        assert_eq!(assumed.dispatches_lds_assumed, 1);
-        assert_eq!(assumed.host_failed().dispatches_lds_assumed, 0);
-        let plain = replay(&[&dispatched(false)], &mut making([5, 1, 1]));
-        assert_eq!(plain.dispatches_lds_assumed, 0);
-        // A host that makes none refuses it: nothing ran, nothing assumed.
-        let refused = replay(&[&dispatched(true)], &mut Fake::default());
-        assert_eq!(refused.dispatches_refused.of(Unresolved::Compute), 1);
-        assert_eq!(refused.dispatches_lds_assumed, 0);
+        for n in 0..3 {
+            let made_dispatch = MadeDispatch {
+                depth_assumed: n == 0,
+                past_bound_zero: n == 1,
+                lds_assumed: n == 2,
+            };
+            let mut host = Fake {
+                made_dispatch,
+                ..making([5, 1, 1])
+            };
+            let executed = replay(&[&r, &r], &mut host);
+            assert_eq!(executed.dispatches_made, 2);
+            let mut once_each = [0; 3];
+            once_each[n] = 2;
+            assert_eq!(counted(executed), once_each, "{made_dispatch:?}");
+            assert_eq!(counted(executed.host_failed()), [0; 3]);
+            // A host that makes none refuses it: nothing ran.
+            let mut host = Fake {
+                made_dispatch,
+                ..Fake::default()
+            };
+            let refused = replay(&[&r], &mut host);
+            assert_eq!(refused.dispatches_refused.of(Unresolved::Compute), 1);
+            assert_eq!(counted(refused), [0; 3]);
+        }
     }
 
     #[test]
@@ -6551,9 +6527,6 @@ mod tests {
             form,
             writes,
             view_heap: false,
-            depth_assumed: false,
-            past_bound_zero: false,
-            lds_assumed: false,
         })
     }
 
@@ -6895,9 +6868,6 @@ mod tests {
             form: ComputeForm::Waves,
             writes: ProgramWrites::Named,
             view_heap: true,
-            depth_assumed: false,
-            past_bound_zero: false,
-            lds_assumed: false,
         }));
         let mut write_slots = WriteSlots::default();
         write_slots[WRITE_SLOTS_HEAP] = SlotMask(heap_slots);
@@ -6964,9 +6934,6 @@ mod tests {
             form: ComputeForm::Undescribed,
             writes: ProgramWrites::Named,
             view_heap: true,
-            depth_assumed: false,
-            past_bound_zero: false,
-            lds_assumed: false,
         }));
         r.set_program_slots(1, crate::list::ALL_PROGRAM_SLOTS);
         r.push(Command::ComputeRootTable {
@@ -7088,9 +7055,6 @@ mod tests {
             form: ComputeForm::GroupShared,
             writes: ProgramWrites::PartlyUnknown,
             view_heap: true,
-            depth_assumed: false,
-            past_bound_zero: false,
-            lds_assumed: false,
         });
         let r = written_through_tables(heap, None);
         let mut host = making([3, 1, 1]);
@@ -7111,7 +7075,7 @@ mod tests {
         assert_eq!(executed.dispatches_refused.of(stale), 1);
         assert_eq!(executed.group_shared_skipped, 0);
         assert_eq!(host.every_open.len(), 1);
-        // Named, but its entry was made and the host refused it.
+        // Named, but it has an entry and the host refused it.
         let made = writer(ComputeForm::Waves, ProgramWrites::PartlyUnknown);
         let r = written_through_tables(made, None);
         let mut host = Fake {

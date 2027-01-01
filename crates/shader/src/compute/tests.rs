@@ -124,7 +124,7 @@ fn a_store_writes_each_lanes_dwords_from_its_data_registers_after_every_check() 
     assert!(checks < writes);
     assert!(!own.contains("write_lanes("), "a store writes no register");
     // The regions are UAVs, written in place.
-    let hlsl = &lowered.hlsl;
+    let hlsl = &lowered.hlsl();
     for line in [
         format!("RWByteAddressBuffer memory : register(u{WRITABLE_MEMORY_REGISTER});"),
         format!("RWByteAddressBuffer memory1 : register(u{WRITABLE_MEMORY1_REGISTER});"),
@@ -145,7 +145,7 @@ fn a_store_writes_each_lanes_dwords_from_its_data_registers_after_every_check() 
 fn a_wide_entry_declares_and_reaches_the_eighth_region_and_the_default_none_past_the_third() {
     let words = [&STORE_X2[..], &ADD_GLC].concat();
     let wide = lower_compute_wide(&program(&words), STEP_LIMIT);
-    let hlsl = &wide.hlsl;
+    let hlsl = &wide.hlsl();
     for line in [
         format!("static const uint MEMORY_REGIONS = {COMPUTE_REGIONS}u;"),
         "RWByteAddressBuffer memory2 : register(u4);".to_string(),
@@ -187,7 +187,7 @@ fn a_wide_entry_declares_and_reaches_the_eighth_region_and_the_default_none_past
     assert_eq!(default.memory_regions(), COMPUTE_REGIONS_FIRST);
     assert_eq!(lower(&program(&words), STEP_LIMIT).memory_regions(), 2);
     let entry = default.compute_waves(GROUP_THREADS).unwrap();
-    for text in [&default.hlsl, &entry] {
+    for text in [&default.hlsl(), &entry] {
         for wide_only in [
             "n == 2u",
             "region_load",
@@ -581,12 +581,12 @@ fn a_typed_store_checks_every_lane_before_it_writes_and_adds_its_helpers_once() 
     assert!(own_text(&mtbuf).contains(&format!("uint facts = {facts}u;")));
     // The bytes merge into their dword where the regions are written.
     assert!(lowered
-        .hlsl
+        .hlsl()
         .contains("void memory_merge(uint2 place, uint value, uint mask)"));
     // A part of a dword is an and then an or, never a compare-exchange
     // loop (FXC refuses one inside the lane loops); a whole dword is a
     // plain store.
-    let merge = &lowered.hlsl[lowered.hlsl.find("void memory_merge").unwrap()..];
+    let merge = &lowered.hlsl()[lowered.hlsl().find("void memory_merge").unwrap()..];
     let merge = &merge[..merge.find("\n}\n").unwrap()];
     for line in [
         "if (mask == 0xffffffffu)",
