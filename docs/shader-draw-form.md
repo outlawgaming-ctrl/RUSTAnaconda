@@ -2046,24 +2046,22 @@ These changes go in `crates/shader/src/state.rs`, `emit.rs` and `lib.rs`.
 
 #### Data layout
 
-The vertex entry is unchanged and hands on `nointerpolation uint4 paramN : PARAMn`. A geometry entry (gs_5_0) sits between the vertex and pixel stages whenever the pixel reads I/J or any P10/P20 slot. It sees all three vertices. It computes the differences **once per primitive** and hands the pixel stage this struct, in this fixed order. The GS output struct, the GS input `Vertex` struct and the pixel `Linked` struct are produced by one `stage_fields` writer:
+The vertex entry is unchanged and hands on `nointerpolation uint4 paramN : PARAMn`. A geometry entry (gs_5_0) sits between the vertex and pixel stages whenever the pixel reads I/J or any P10/P20 slot. It sees all three vertices. It computes the differences **once per primitive** and hands the pixel stage this struct, in this fixed order. One writer, `linked_fields`, gives the GS output struct and the pixel's `Linked`; another, `stage_fields`, the vertex's output and the GS input `Vertex`:
 
 | Field | Semantic | Interpolation | Content |
 |---|---|---|---|
 | `position` | `SV_Position` | — | as today |
-| `paramN` for each N **the pixel reads** | `PARAMn` | `nointerpolation uint4` | vertex 0's value (= P0) |
-| `diff10_N` for each N read as P10 or by p1/p2 | `DIFF10_n` | `nointerpolation uint4` | `setup` P10, 4 channels, unread ones 0 |
-| `diff20_N` likewise | `DIFF20_n` | `nointerpolation uint4` | `setup` P20 |
+| `flatK`, as many as hold the dwords **the pixel reads** | `FLATk` | `nointerpolation uint4` | the dwords of `Setup::dwords`, four to a register, zeros after the last: each channel read of each parameter's P0 (vertex 0's value), then of each P10, then of each P20 (`setup`'s) |
 | `bary` | `BARY` | default (perspective-correct) `float2` | (0,0), (1,0), (0,1) at corners 0, 1, 2 |
 
-A parameter whose differences the pixel reads as half floats (`Setup::halves`, step 85) has eight differences to an edge, two to a channel: the geometry entry widens each word, subtracts, rounds the difference to a half float as `setup_halves` does, and hands both on in the channel's dword, so the registers are as many as for single floats. The console sets a parameter up one way, so a pixel that reads the differences of one parameter as both is refused (`DrawError::MixedInterpolation`).
+A parameter whose differences the pixel reads as half floats (`Setup::halves`, step 85) has eight differences to an edge, two to a channel: the geometry entry widens each word, subtracts, rounds the difference to a half float as `setup_halves` does, and hands both on in the channel's dword, so the dwords are as many as for single floats. The console sets a parameter up one way, so a pixel that reads the differences of one parameter as both is refused (`DrawError::MixedInterpolation`).
 
-The GS passes on only the parameters the pixel reads, not every one the vertex hands on. This frees registers: a vertex can hand on up to `PARAMETERS_OUT = 31`, which would leave no room for the differences. The budget at the GS output and at the pixel input is `2 + read + |diff10| + |diff20| <= 32` (`Setup::inputs`): a parameter read only as P10 takes one register, not two. Past that the draw is `DrawError::TooManyInputs(n)`. The GS output scalars are at most 6 × 32 × 4 = 768, within 1024.
+The GS passes on only the dwords the pixel reads, not every parameter the vertex hands on. This frees registers: a vertex can hand on up to `PARAMETERS_OUT = 31`, which would leave no room for the differences. The budget at the GS output and at the pixel input is two registers and one for every four dwords, 32 in all (`Setup::inputs`), so a pixel reads up to 120 dwords. Past that the draw is `DrawError::TooManyInputs(n)`. (Until §12.4 step 99 each P0, P10 and P20 of a parameter took a register of its own, whichever channels were read.) The GS output scalars are at most 6 × 32 × 4 = 768, within 1024.
 
 #### Geometry entries (`crates/shader/src/draw.rs`)
 
 - **`triangle(read: &[u8], setup: &[(u8, u8)])`** for triangle lists. It uses `[maxvertexcount(3)]` and takes `triangle Vertex v[3]`. It runs one `[loop]` over a static table of (parameter, channel, vertex ∈ {1, 2}), with a **single** `float_add(v[k].param[c], v[0].param[c] ^ FLOAT_SIGN, why)` call site. Any `why != 0` counts its reason in the GS stops buffer and drops the primitive. A primitive is never drawn on an unestablished difference. It appends v[0], v[1], v[2] in order. The host's provoking vertex is still v[0], so flat P0 is unchanged.
-- **`rectangle(read, setup)`** (the existing entry) takes the same `setup`. A console rectangle is one primitive, so the differences come from the three given corners, and all six vertices carry the same `diff10` and `diff20`. The second strip is `(fourth, corners[(p+2)%3], corners[(p+1)%3])`. Its `bary` values are:
+- **`rectangle(read, setup)`** (the existing entry) takes the same `setup`. A console rectangle is one primitive, so the differences come from the three given corners, and all six vertices carry the same `flatK`. The second strip is `(fourth, corners[(p+2)%3], corners[(p+1)%3])`. Its `bary` values are:
   ```
   bary_fourth = bary[(p+1)%3] + bary[(p+2)%3] - bary[p]
   ```
@@ -2079,8 +2077,8 @@ The GS passes on only the parameters the pixel reads, not every one the vertex h
 ```hlsl
 st(VGPR_I + 0u, asuint(linked.bary.x));   // only when the layout holds v0
 st(VGPR_J + 0u, asuint(linked.bary.y));   // only when the layout holds v1
-st(ATTR_N_C_P10, linked.diff10_N[c]);     // for each placed P10 / P20 slot
-st(ATTR_N_C_P20, linked.diff20_N[c]);
+st(ATTR_N_C_P10, linked.flatK[i]);        // for each placed slot: its place
+st(ATTR_N_C_P20, linked.flatK[i]);        // in Setup::dwords is 4 * K + i
 ```
 
 A pixel that reads I/J or a difference with no setup GS in its pipeline is `DrawError::NoSetupStage`. `Lowered::setup(linkage, launch)` gives a `Setup` when the pixel reads a P10 or P20, or reads the VGPR `launch` names for I or J; one that reads I/J alone gets a `Setup` with no differences, and its GS a one-entry stand-in `DIFFERENCE` table with `DIFFERENCES = 0`. The pixel stage is lowered with `HELD = 1`, or 4 where the program needs its quad (§11.7), and `Launch { pixel_quads: true }`.
@@ -2201,7 +2199,7 @@ Each step is one PR on a branch, names this section, and updates the part of thi
      - `HELPERS_LOW = 0u` for `lower`.
    - WARP compute-form test of the step-2 programs, lane by lane against the interpreter.
 6. **shader draw: setup geometry and pixel inputs.** Built.
-   - Work: `GeometryStop`, `triangle()`, `rectangle()` with setup and fourth-corner `bary`, `stage_fields` with read-only params, DIFF10, DIFF20 and BARY, `PixelLaunch`, and `DrawError::{TooManyInputs, NoSetupStage}`.
+   - Work: `GeometryStop`, `triangle()`, `rectangle()` with setup and fourth-corner `bary`, `linked_fields` with the values read (since §12.4 step 99 the dwords read, FLATk) and BARY, `PixelLaunch`, and `DrawError::{TooManyInputs, NoSetupStage}`.
    - Headless:
      - the GS output, GS input and pixel `Linked` structs are equal field for field (as the existing rectangle test does);
      - `float_add(` appears exactly once in each GS;
@@ -2371,7 +2369,7 @@ for.
 6. **Interpolator rounding.** Do p1/p2 round once (fused), twice, or keep extra precision? This needs a captured frame of a known-input draw, compared against the fused and the two-rounding results.
 7. **Vertex order.** For triangle lists and rectangles, is the console's vertex 0..2 for P0/P10/P20 the host's v[0..2]? Is its provoking vertex the first?
 8. **The rectangle's fourth corner.** Does the console interpolate it on the plane of the three given corners, as `bary_fourth = prev + next − pivot` assumes?
-9. **Parameter budget.** How many parameters does the motivating pixel read, and how many with p1/p2? Do they fit `2 + read + |diff10| + |diff20| <= 32`?
+9. **Parameter budget.** How many parameters does the motivating pixel read, and how many with p1/p2? Do the dwords it reads fit 30 registers (§11.5)?
 10. **Integer channels.** Does any channel read by p1/p2 hold integer bits whose differences would refuse as NaN or denormal and drop primitives?
 11. **Half floats (step 85).** What float mode does a launch give? Nearest even is taken for half floats: the stage records hold a dword at +0x44 (0xc0) that, read as the mode, says so, but it is not established to be the mode and is not read. Against it, 588 programs of run 82 write nearest even and only 24 toward zero, so most write what would already hold. Does p1ll's single float round by that field? Are P10/P20 of half floats fp16 differences rounded to nearest even? A captured frame of a known-input draw answers the last two, as question 6.
 12. **Cost.** What do the extra GS stage and the per-pixel stores cost at 3840×2160, and what does `float.hlsl` add to FXC compile time for the GS? Measure with `anaconda-measure` and the CI compile-time print.
@@ -9577,6 +9575,35 @@ compute, and drawn from what the waves exported.
     `survey:` lines, but in the forms above; and
     `Hatch::SampleFootprintAssumed`, which may rise by more than these
     programs, as it counts dispatches and the other stages of a draw now.
+
+99. Built, the values a pixel interpolates from packed by the dword (§11.5).
+    Each parameter's P0, P10 and P20 took a register of its own between the
+    setup geometry entry and the pixel, whichever of its channels the pixel
+    reads, and a stage has 32. In run 334, 28 mesh pipelines were refused for
+    that alone, at 33. The geometry entry now hands on just the dwords the
+    pixel reads, four to a register. That is never more registers than before,
+    and no value changes.
+
+    Those 28 read 31 registers of values, 124 dwords if every channel is read,
+    and 120 fit. So each of them fits if two channels of its interpolated
+    parameters are not read. The log does not say which are. No switch and no
+    new hatch.
+
+    The line of a refused pipeline (step 53) no longer names what its geometry
+    entry hands on: that and what the pixel takes are written by one function,
+    and neither holds a `PARAMn` any more.
+
+    **Proof:** unit tests without the game: the dwords handed on and their
+    order, a half float's two words in one dword, the registers counted, and
+    the most a stage has. Each of 12 rules was seen failing when taken out.
+    On a software adapter in a container, a pixel that reads many parameters
+    draws each from its place, and the other interpolating pixels draw what
+    the interpreter gives. Not yet run on WARP. Not run in the game or on a
+    real card.
+
+    **To read from the next run:** `pixel inputs, a stage has 32` may be left
+    for none of those 28; its number counts packed registers now, so a
+    pipeline still refused reads more than 120 dwords.
 
 103. Built, the LDS atomics, the 16-bit forms of the typed buffer loads and
     stores, and the global loads. The shaders surveyed (run 82) hold them in

@@ -105,8 +105,9 @@ pub struct PixelLaunch {
 /// (docs/shader-draw-form.md §11.5). Each list is in parameter order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Setup {
-    /// The parameters whose P0, vertex 0's value, the pixel reads.
-    pub read: Vec<u8>,
+    /// The parameters whose P0, vertex 0's value, the pixel reads, each
+    /// with the channels read: bit `c` for channel `c`.
+    pub read: Vec<(u8, u8)>,
     /// The parameters whose P10 it reads, each with the channels read
     /// (bit `c` for channel `c`), or of one in `halves` the half floats
     /// read: bit `c` for channel `c`'s low word, bit `4 + c` for its high.
@@ -120,10 +121,31 @@ pub struct Setup {
 
 impl Setup {
     /// Registers the pixel takes in, and the geometry entry hands on: the
-    /// position, the parameters read, each parameter's P10 and P20, and
-    /// the barycentrics.
+    /// position, those of [`Setup::dwords`] and the barycentrics.
     pub fn inputs(&self) -> usize {
-        2 + self.read.len() + self.diff10.len() + self.diff20.len()
+        2 + self.dwords().len().div_ceil(CHANNELS)
+    }
+
+    /// Each dword the pixel reads, in the order the geometry entry hands
+    /// them on, four to a register: which value, of which parameter and
+    /// channel. A dword not read takes no room, as a stage has only
+    /// [`STAGE_REGISTERS`].
+    fn dwords(&self) -> Vec<(Param, u8, usize)> {
+        let lists = [
+            (Param::P0, &self.read),
+            (Param::P10, &self.diff10),
+            (Param::P20, &self.diff20),
+        ];
+        let mut dwords = Vec::new();
+        for (param, list) in lists {
+            for (p, read) in list {
+                // A half float's channel holds its low and its high word.
+                let read = read | read >> CHANNELS;
+                let channels = (0..CHANNELS).filter(|c| read >> c & 1 == 1);
+                dwords.extend(channels.map(|c| (param, *p, c)));
+            }
+        }
+        dwords
     }
 
     /// The single floats parameter `p` holds: a channel each, or two.
@@ -711,33 +733,21 @@ pub(crate) fn exports(lowered: &Lowered, kind: Kind) -> Vec<(u8, usize)> {
 
 /// The fields of the structure a vertex hands on and a pixel takes in: the
 /// position, then each parameter by number, so that the host matches them
-/// register for register; with a `setup`, then each P10 and P20 it reads
-/// and the barycentrics, which the host interpolates.
-pub(crate) fn stage_fields<'a>(
-    parameters: impl IntoIterator<Item = &'a u8>,
-    setup: Option<&Setup>,
-) -> String {
+/// register for register.
+pub(crate) fn stage_fields<'a>(parameters: impl IntoIterator<Item = &'a u8>) -> String {
     let mut text = String::from("float4 position : SV_Position;\n");
     for n in parameters {
         let _ = writeln!(text, "nointerpolation uint4 param{n} : PARAM{n};");
-    }
-    if let Some(setup) = setup {
-        for (name, list) in [("diff10", &setup.diff10), ("diff20", &setup.diff20)] {
-            for (n, _) in list {
-                let semantic = name.to_uppercase();
-                let _ = writeln!(text, "nointerpolation uint4 {name}_{n} : {semantic}_{n};");
-            }
-        }
-        text += "float2 bary : BARY;\n";
     }
     text
 }
 
 /// The parameter numbers structure `name` of entry text `hlsl` declares,
 /// in declaration order (its `PARAMn` semantics, as [`stage_fields`]
-/// writes them): empty for no such structure. A refused pipeline's line
-/// gives the vertex side's `Vertex` and the pixel's `Linked` by it, as
-/// the host matches them register for register.
+/// writes them): empty for no such structure, or for what a setup entry
+/// hands on ([`linked_fields`]). A refused pipeline's line gives the vertex
+/// side's `Vertex` and the pixel's `Linked` by it, as the host matches them
+/// register for register.
 pub fn declared_parameters(hlsl: &str, name: &str) -> Vec<u8> {
     let Some(start) = hlsl.find(&format!("struct {name}\n")) else {
         return Vec::new();
@@ -753,9 +763,14 @@ pub fn declared_parameters(hlsl: &str, name: &str) -> Vec<u8> {
 }
 
 /// The fields a setup geometry entry hands on and an interpolating pixel
-/// takes in.
+/// takes in: the position, the dwords the pixel reads, and the
+/// barycentrics, which the host interpolates.
 fn linked_fields(setup: &Setup) -> String {
-    stage_fields(&setup.read, Some(setup))
+    let mut text = stage_fields(&[]);
+    for k in 0..setup.dwords().len().div_ceil(CHANNELS) {
+        let _ = writeln!(text, "nointerpolation uint4 flat{k} : FLAT{k};");
+    }
+    text + "float2 bary : BARY;\n"
 }
 
 /// The geometry entry that draws a console rectangle list as triangles
@@ -927,7 +942,7 @@ struct Vertex
 {{
 {}}};
 ",
-        stage_fields(handed_on, None)
+        stage_fields(handed_on)
     );
     let Some(setup) = setup else {
         return text;
@@ -1016,27 +1031,30 @@ return;
 }
 ";
     let _ = writeln!(text, "Linked {out};");
-    for n in &setup.read {
-        let _ = writeln!(text, "{out}.param{n} = v[0].param{n};");
-    }
-    for (index, name, list) in [(0, "diff10", &setup.diff10), (1, "diff20", &setup.diff20)] {
-        for (n, _) in list {
-            let difference = |at: usize| format!("diffs[{index}][{}u]", differenced[n] + at);
-            let half = |at: usize| {
-                format!(
-                    "(half_rounded({}, false) << {}u)",
-                    difference(at),
-                    half_shift(at)
-                )
-            };
-            let dwords: Vec<String> = (0..CHANNELS)
-                .map(|chan| match setup.halves.contains(n) {
-                    true => format!("{} | {}", half(chan), half(CHANNELS + chan)),
-                    false => difference(chan),
-                })
-                .collect();
-            let _ = writeln!(text, "{out}.{name}_{n} = uint4({});", dwords.join(", "));
+    let dwords = setup.dwords().into_iter().map(|(param, n, chan)| {
+        let index = match param {
+            Param::P0 => return format!("v[0].param{n}[{chan}u]"),
+            Param::P10 => 0,
+            Param::P20 => 1,
+        };
+        let difference = |at: usize| format!("diffs[{index}][{}u]", differenced[&n] + at);
+        let half = |at: usize| {
+            format!(
+                "(half_rounded({}, false) << {}u)",
+                difference(at),
+                half_shift(at)
+            )
+        };
+        match setup.halves.contains(&n) {
+            true => format!("{} | {}", half(chan), half(CHANNELS + chan)),
+            false => difference(chan),
         }
+    });
+    let mut dwords: Vec<String> = dwords.collect();
+    // A register is written whole, or FXC refuses the entry.
+    dwords.resize(dwords.len().next_multiple_of(CHANNELS), "0u".to_string());
+    for (k, register) in dwords.chunks(CHANNELS).enumerate() {
+        let _ = writeln!(text, "{out}.flat{k} = uint4({});", register.join(", "));
     }
     text
 }
@@ -1193,7 +1211,7 @@ impl Lowered {
         let mut text = draw_state(self, VERTEX_STOPS);
         text += &format!(
             "\nstruct Vertex\n{{\n{}}};\n",
-            stage_fields(&self.handed_on(), None)
+            stage_fields(&self.handed_on())
         );
         text += "\nVertex main(uint vertex : SV_VertexID, uint instance : SV_InstanceID)\n{\nbegin();\n";
         if let Some(reg) = launch.vertex_index {
@@ -1277,14 +1295,14 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
         launch: &PixelLaunch,
     ) -> Result<Option<Setup>, DrawError> {
         let (mut read, mut diff10, mut diff20) =
-            (BTreeSet::new(), BTreeMap::new(), BTreeMap::new());
+            (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
         // Whether each parameter's differences are read as half floats.
         let mut halves = BTreeMap::new();
         for (attr, chan, param, word, _) in self.attributes() {
             let p = linked(linkage, attr)?;
             let list = match param {
                 Param::P0 => {
-                    read.insert(p);
+                    *read.entry(p).or_insert(0u8) |= 1 << chan;
                     continue;
                 }
                 Param::P10 => &mut diff10,
@@ -1395,7 +1413,7 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
                 if let Some(handed) = &linkage.handed_on {
                     inputs.extend(handed.iter().filter(|p| **p < PARAMETERS));
                 }
-                stage_fields(&inputs, None)
+                stage_fields(&inputs)
             }
         };
         text += &format!("\nstruct Linked\n{{\n{fields}}};\n");
@@ -1471,14 +1489,15 @@ uint4 covers = quad_dwords(covered);
                 let _ = writeln!(text, "st({at}u, asuint(linked.bary.{channel}));");
             }
         }
+        // With no setup entry, a pixel reads P0s alone, each in its place.
+        let handed_on = setup.as_ref().map(Setup::dwords);
         for (attr, chan, param, word, first) in &attributes {
             let p = linkage.parameters[usize::from(*attr)];
-            let field = match param {
-                Param::P0 => format!("param{p}"),
-                Param::P10 => format!("diff10_{p}"),
-                Param::P20 => format!("diff20_{p}"),
+            let wanted = (*param, p, usize::from(*chan));
+            let dword = match handed_on.iter().flatten().position(|d| *d == wanted) {
+                Some(at) => format!("linked.flat{}[{}u]", at / CHANNELS, at % CHANNELS),
+                None => format!("linked.param{p}[{chan}u]"),
             };
-            let dword = format!("linked.{field}[{chan}u]");
             let value = match word {
                 Some(word) => format!("({dword} >> {}u) & {:#x}u", word.shift, u16::MAX),
                 None => dword,
@@ -1888,25 +1907,19 @@ mod tests {
 
     #[test]
     fn declared_parameters_are_read_in_declaration_order() {
-        let fields = stage_fields(&[7, 2, 30], None);
+        let fields = stage_fields(&[7, 2, 30]);
         let text = format!("struct Other\n{{\nuint4 a : PARAM5;\n}};\nstruct Vertex\n{{\n{fields}}};\nuint4 b : PARAM9;\n");
         assert_eq!(declared_parameters(&text, "Vertex"), [7, 2, 30]);
         assert_eq!(declared_parameters(&text, "Other"), [5]);
         assert!(declared_parameters(&text, "Linked").is_empty());
-        // Setup fields and the position are not parameters.
-        let setup = format!(
-            "struct Linked\n{{\n{}}};\n",
-            stage_fields(
-                &[4],
-                Some(&Setup {
-                    read: vec![4],
-                    diff10: vec![(4, 1)],
-                    diff20: vec![(4, 3)],
-                    halves: Vec::new(),
-                })
-            )
-        );
-        assert_eq!(declared_parameters(&setup, "Linked"), [4]);
+        // The dwords a setup entry hands on and the position are not
+        // parameters.
+        let setup = linked_fields(&Setup {
+            read: vec![(4, 1)],
+            ..Setup::default()
+        });
+        let setup = format!("struct Linked\n{{\n{setup}}};\n");
+        assert!(declared_parameters(&setup, "Linked").is_empty());
     }
 
     /// The fields of structure `name` in `text`, one a line.
@@ -2004,14 +2017,11 @@ mod tests {
         for (slot, value) in [
             (Slot::Vgpr(0), ["bary_x[0u]", "bary_x[3u]"]),
             (Slot::Vgpr(1), ["bary_y[0u]", "bary_y[3u]"]),
-            (Slot::Attribute(0, 0, Param::P0), ["linked.param4[0u]"; 2]),
-            (
-                Slot::Attribute(0, 0, Param::P10),
-                ["linked.diff10_4[0u]"; 2],
-            ),
+            (Slot::Attribute(0, 0, Param::P0), ["linked.flat0[0u]"; 2]),
+            (Slot::Attribute(0, 0, Param::P10), ["linked.flat0[2u]"; 2]),
             (
                 Slot::HalfAttribute(1, 0, Param::P10, Field::LOW_WORD),
-                ["(linked.diff10_6[0u] >> 0u) & 0xffffu"; 2],
+                ["(linked.flat0[3u] >> 0u) & 0xffffu"; 2],
             ),
         ] {
             let first = quad.layout.first(slot).unwrap();
@@ -2076,13 +2086,14 @@ mod tests {
         assert_eq!(
             setup,
             Setup {
-                read: vec![4],
+                read: vec![(4, 0b1)],
                 diff10: vec![(4, 0b1)],
                 diff20: vec![(6, 0b10)],
                 halves: Vec::new(),
             }
         );
-        assert_eq!(setup.inputs(), 5);
+        // The position, three dwords in one register, the barycentrics.
+        assert_eq!(setup.inputs(), 3);
         let pixel = lowered
             .pixel(&linkage, &[target(0, 0)], &PERSP_CENTER)
             .unwrap();
@@ -2109,19 +2120,16 @@ mod tests {
             assert!(
                 gs.contains("static const uint2 DIFFERENCE[2] = { uint2(0u, 1u), uint2(5u, 2u) };")
             );
-            assert!(
-                gs.contains("out_vertex.param4 = v[0].param4;")
-                    || gs.contains("out_corner.param4 = v[0].param4;")
-            );
-            assert!(!gs.contains(".param2 = v[0]"), "only what the pixel reads");
+            let out = ["out_vertex", "out_corner"].map(|out| {
+                format!("{out}.flat0 = uint4(v[0].param4[0u], diffs[0][0u], diffs[1][5u], 0u);\n")
+            });
+            assert!(out.iter().any(|line| gs.contains(line)), "{gs}");
         }
         assert_eq!(
             struct_fields(&pixel, "Linked"),
             [
                 "float4 position : SV_Position;",
-                "nointerpolation uint4 param4 : PARAM4;",
-                "nointerpolation uint4 diff10_4 : DIFF10_4;",
-                "nointerpolation uint4 diff20_6 : DIFF20_6;",
+                "nointerpolation uint4 flat0 : FLAT0;",
                 "float2 bary : BARY;",
             ]
         );
@@ -2129,9 +2137,9 @@ mod tests {
         assert!(pixel.contains(&format!("st({v0}u, asuint(linked.bary.x));")));
         assert!(pixel.contains(&format!("st({v1}u, asuint(linked.bary.y));")));
         for (slot, field) in [
-            (Slot::Attribute(0, 0, Param::P10), "diff10_4[0u]"),
-            (Slot::Attribute(0, 0, Param::P0), "param4[0u]"),
-            (Slot::Attribute(1, 1, Param::P20), "diff20_6[1u]"),
+            (Slot::Attribute(0, 0, Param::P10), "flat0[1u]"),
+            (Slot::Attribute(0, 0, Param::P0), "flat0[0u]"),
+            (Slot::Attribute(1, 1, Param::P20), "flat0[2u]"),
         ] {
             let first = lowered.layout.first(slot).unwrap();
             assert!(
@@ -2178,7 +2186,7 @@ mod tests {
         assert_eq!(
             setup,
             Setup {
-                read: vec![4],
+                read: vec![(4, 0b10)],
                 diff10: vec![(4, 0b10_0000), (7, 0b100)],
                 diff20: vec![(4, 0b10_0000), (6, 0b1)],
                 halves: vec![4, 6],
@@ -2195,23 +2203,22 @@ mod tests {
                 "values[1][1u] = widened_half(v[1].param4[1u] >> 0u);",
                 "values[1][5u] = widened_half(v[1].param4[1u] >> 16u);",
                 "values[2][18u] = v[2].param7[2u];",
-                "diff10_7 = uint4(diffs[0][16u], diffs[0][17u], diffs[0][18u], diffs[0][19u]);",
+                // Each channel read has a dword, its two half floats in it.
+                ".flat0 = uint4(v[0].param4[1u], (half_rounded(diffs[0][1u], false) << 0u) | (half_rounded(diffs[0][5u], false) << 16u), diffs[0][18u], (half_rounded(diffs[1][1u], false) << 0u) | (half_rounded(diffs[1][5u], false) << 16u));",
+                ".flat1 = uint4((half_rounded(diffs[1][8u], false) << 0u) | (half_rounded(diffs[1][12u], false) << 16u), 0u, 0u, 0u);",
             ] {
                 assert!(gs.contains(line), "{line}: {gs}");
             }
-            assert!(gs.contains(
-                "diff20_6 = uint4((half_rounded(diffs[1][8u], false) << 0u) | (half_rounded(diffs[1][12u], false) << 16u), "
-            ));
         }
         let pixel = lowered
             .pixel(&linkage, &[target(0, 0)], &PERSP_CENTER)
             .unwrap();
         for (slot, value) in [
-            (slots[0], "(linked.diff10_4[1u] >> 16u) & 0xffffu"),
-            (slots[1], "(linked.param4[1u] >> 16u) & 0xffffu"),
-            (slots[2], "(linked.diff20_4[1u] >> 16u) & 0xffffu"),
-            (slots[3], "(linked.diff20_6[0u] >> 0u) & 0xffffu"),
-            (slots[4], "linked.diff10_7[2u]"),
+            (slots[0], "(linked.flat0[1u] >> 16u) & 0xffffu"),
+            (slots[1], "(linked.flat0[0u] >> 16u) & 0xffffu"),
+            (slots[2], "(linked.flat0[3u] >> 16u) & 0xffffu"),
+            (slots[3], "(linked.flat1[0u] >> 0u) & 0xffffu"),
+            (slots[4], "linked.flat0[2u]"),
         ] {
             let first = lowered.layout.first(slot).unwrap();
             assert!(
@@ -2261,7 +2268,7 @@ mod tests {
         assert_eq!(
             setup,
             Setup {
-                read: vec![4],
+                read: vec![(4, 0b1)],
                 ..Setup::default()
             }
         );
@@ -2306,22 +2313,28 @@ mod tests {
 
     #[test]
     fn a_pixels_inputs_fit_a_stages_registers() {
-        // attr0..attr28 at P0 and attr0 at P10, with the position and the
-        // barycentrics: 32.
-        let fits = |read: u8| {
-            let mut slots: Vec<Slot> = (0..read)
-                .map(|a| Slot::Attribute(a, 0, Param::P0))
+        // The registers a pixel takes that reads the first `dwords` values
+        // of: channel c of every attribute, at P0, P10 and P20, c in turn.
+        let inputs = |dwords: usize| {
+            let values =
+                (0..4).flat_map(|c| [Param::P0, Param::P10, Param::P20].map(|param| (c, param)));
+            let slots: Vec<Slot> = values
+                .flat_map(|(c, param)| (0..PARAMETERS).map(move |a| Slot::Attribute(a, c, param)))
+                .take(dwords)
                 .collect();
-            slots.push(Slot::Attribute(0, 0, Param::P10));
             let linkage = Linkage {
                 parameters: (0..PARAMETERS).collect(),
                 handed_on: None,
             };
             naming(&slots)
                 .setup(&linkage, &PERSP_CENTER)
-                .map(|setup| setup.map(|s| s.inputs()))
+                .map(|setup| setup.expect("reads a P10").inputs())
         };
-        assert_eq!(fits(29), Ok(Some(STAGE_REGISTERS)));
-        assert_eq!(fits(30), Err(DrawError::TooManyInputs(STAGE_REGISTERS + 1)));
+        // With the position and the barycentrics.
+        for (dwords, registers) in [(33, 11), (36, 11), (37, 12), (117, 32), (120, 32)] {
+            assert_eq!(inputs(dwords), Ok(registers), "{dwords} dwords");
+        }
+        let one_more = DrawError::TooManyInputs(STAGE_REGISTERS + 1);
+        assert_eq!(inputs(121), Err(one_more));
     }
 }

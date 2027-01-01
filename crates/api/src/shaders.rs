@@ -3037,7 +3037,7 @@ pub(crate) mod tests {
             ..handing_on("", None)
         };
         let setup = Setup {
-            read: vec![HANDED_ON],
+            read: vec![(HANDED_ON, 1)],
             diff10: vec![(HANDED_ON, 1)],
             diff20: Vec::new(),
             halves: Vec::new(),

@@ -176,16 +176,16 @@ pub fn launched(
     for (lane, [i, j]) in barycentrics.iter().enumerate() {
         wave.set_vgpr(0, lane, *i);
         wave.set_vgpr(1, lane, *j);
-        set_up(&mut wave, lane, PARAMETERS, setup);
+        set_up(&mut wave, (0, lane), PARAMETERS, setup);
     }
     wave
 }
 
-/// Gives lane `lane` attribute 0 as `set_up` has it from the three vertices'
-/// `parameters`, a channel each.
+/// Gives lane `lane` attribute `attr` as `set_up` has it from the three
+/// vertices' `parameters`, a channel each.
 pub fn set_up(
     wave: &mut Wave64,
-    lane: usize,
+    (attr, lane): (u8, usize),
     parameters: [[u32; CHANNELS]; 3],
     set_up: fn([u32; 3]) -> Result<[u32; 3], Refusal>,
 ) {
@@ -193,7 +193,7 @@ pub fn set_up(
         let values = parameters.map(|parameter| parameter[chan]);
         let params = set_up(values).unwrap_or_else(|why| panic!("{values:x?}: {why:?}"));
         for (param, value) in [Param::P0, Param::P10, Param::P20].into_iter().zip(params) {
-            wave.set_attribute_param(0, chan as u8, param, lane, value);
+            wave.set_attribute_param(attr, chan as u8, param, lane, value);
         }
     }
 }

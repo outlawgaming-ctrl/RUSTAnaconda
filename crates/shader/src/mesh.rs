@@ -377,7 +377,7 @@ struct Vertex
 {}}};
 ",
         shifts.join(", "),
-        stage_fields(&lowered.handed_on(), None)
+        stage_fields(&lowered.handed_on())
     );
     text += ASSEMBLY_HELPERS;
 

@@ -2555,10 +2555,10 @@ fn compute_pipeline_of(
 
 /// What a graphics pipeline `key` the driver refused was, for its line
 /// (§12.4 step 53): `targets`, the carried state, the vertex, geometry and
-/// pixel code's bytes (`bytes`, 0 for none), the parameters each entry
-/// declares in its `Vertex` and `Linked` structures, in order (the host
-/// matches the stages register for register), and the create's time
-/// `took`. Made only for a refusal.
+/// pixel code's bytes (`bytes`, 0 for none), the parameters the vertex and
+/// geometry entries declare in `Vertex` and the pixel in `Linked`, in order
+/// (the host matches the stages register for register; an interpolating
+/// pixel's has none), and the create's time `took`. Made only for a refusal.
 fn refusal_facts(
     texts: &Texts,
     state: &Carried,
@@ -2581,11 +2581,7 @@ fn refusal_facts(
         .as_ref()
         .map_or_else(none, |pixel| declared(pixel, "Linked"));
     let geometry = geometry.as_ref().map_or(String::new(), |geometry| {
-        format!(
-            ", geometry Vertex {} Linked {}",
-            declared(geometry, "Vertex"),
-            declared(geometry, "Linked")
-        )
+        format!(", geometry Vertex {}", declared(geometry, "Vertex"))
     });
     format!(
         "refused in {} ms; code bytes vertex {vs} geometry {gs} pixel {ps}; parameters: vertex \
