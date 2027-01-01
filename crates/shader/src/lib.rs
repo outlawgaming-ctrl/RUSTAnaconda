@@ -27,7 +27,9 @@
 //! wave that stopped did not do its work; reading its outcome counts
 //! `Hatch::ShaderStopped`.
 //!
-//! [`lower`] gives the wave form: a whole wave of 64 lanes. A draw runs
+//! [`lower`] gives the wave form: a whole wave of 64 lanes, or of 32 for a
+//! program compiled for such waves ([`lower_sized`]), whose state and lane
+//! loops are then of 32 lanes too. A draw runs
 //! each vertex or pixel in a host invocation of its own, as a wave
 //! launched with that one lane; [`lower_lane`] gives that lowering, the
 //! draw form (docs/shader-draw-form.md). It is the same lowering with a
@@ -70,9 +72,9 @@ pub use anaconda_wave::export::ColourFormat;
 pub use anaconda_wave::image::ImageSite;
 pub use anaconda_wave::mesh::GROUP_WAVES;
 pub use compute::{
-    lower_compute, lower_compute_shared, lower_compute_wide, COMPUTE_GROUP_WAVES, COMPUTE_STOPS,
-    LDS_ASSUMED_BYTES, MISS_DWORDS, WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER,
-    WRITABLE_MEMORY_REGISTER, WRITABLE_MEMORY_REGISTERS,
+    lower_compute, lower_compute_shared, lower_compute_sized, lower_compute_wide,
+    COMPUTE_GROUP_WAVES, COMPUTE_STOPS, LDS_ASSUMED_BYTES, MISS_DWORDS, WRITABLE_MEMORY1_REGISTER,
+    WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER, WRITABLE_MEMORY_REGISTERS,
 };
 pub use draw::{
     declared_parameters, draw_stop_names, fourth_barycentrics, not_given_stop_slots, rectangle,
@@ -91,7 +93,7 @@ pub use state::{
 pub use survey::{survey, survey_inputs, Count, Survey, Tally};
 
 use anaconda_measure::{Hatch, HatchTally};
-use anaconda_rdna::ErrorKind;
+use anaconda_rdna::{ErrorKind, Wave};
 use anaconda_wave::fetch::Fetch;
 use anaconda_wave::float;
 use anaconda_wave::lanes::{
@@ -331,7 +333,15 @@ pub struct Lowered {
 /// instruction has no lowering, the shader stops the wave with that reason
 /// ([`Lowered::stops`]) if the wave gets there.
 pub fn lower(program: &[u32], step_limit: u32) -> Lowered {
-    lowered(Emitter::new(program, LANES), step_limit)
+    lower_sized(program, Wave::Wave64, step_limit)
+}
+
+/// As [`lower`], for a program compiled for waves of size `wave`, which its
+/// container names
+/// ([`Evidence::marked_wave`](container::Evidence::marked_wave)): as
+/// `anaconda_wave` runs it in a wave of that size (`Wave64::wave`).
+pub fn lower_sized(program: &[u32], wave: Wave, step_limit: u32) -> Lowered {
+    lowered(Emitter::whole(program, wave), step_limit)
 }
 
 /// As [`lower`], for a wave launched with lane 0 alone
@@ -407,8 +417,8 @@ pub(crate) fn lower_lane_behind_call(
 }
 
 /// The program of `emitter` lowered: every case its first dword leads to.
-// Only waves of 1 and 64 lanes are lowered: a launch of a pixel's quad
-// needs more than the count (docs/shader-draw-form.md, the quad launch).
+// Only whole waves and waves of 1 lane are lowered: a launch of a pixel's
+// quad needs more than the count (docs/shader-draw-form.md, the quad launch).
 ///
 /// A program with an image sample is lowered twice: the first lowering's
 /// cases say where the sample's T#, S# and coordinates come from
@@ -448,9 +458,10 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     // A compute program's default and wide entries have the same cases, so
     // they choose the same form, which the shape tables a dispatch binds
     // rest on.
-    let least = match launched {
-        LANES => COMPUTE_SHARE_LEAST_BYTES,
-        _ => SHARE_LEAST_BYTES,
+    let least = if launched == emitter.wave.lanes() {
+        COMPUTE_SHARE_LEAST_BYTES
+    } else {
+        SHARE_LEAST_BYTES
     };
     let shaped = |share| {
         shape::shaped(
@@ -483,7 +494,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     let entries = shaped.entries + own_entries;
     let mut text = format!("{SHAPE_ENTRIES_LINE}{entries}u;\n");
     for (name, value) in [
-        ("LANES", LANES),
+        ("LANES", emitter.wave.lanes()),
         ("HELD", launched),
         ("LAUNCHED_LOW", launched_mask as u32 as usize),
         ("LAUNCHED_HIGH", (launched_mask >> u32::BITS) as usize),
@@ -1554,6 +1565,23 @@ pub(crate) mod tests {
             refusal: SECOND_ALLOC,
         });
         assert_eq!(lowered.stops(), [refused]);
+    }
+
+    /// A program that samples is lowered twice: the second lowering is of
+    /// the same wave size (§12.4 step 88).
+    #[test]
+    fn a_second_lowering_is_of_waves_of_the_same_size() {
+        // v_cmp_lt_u32_e64 s3, 15, v0, whose mask is a pair in a wave of 64
+        // lanes and may not start there; then image_sample v[0:3],
+        // v[4:5], s[8:15], s[16:19].
+        let program = [0xd4c1_0003, 0x0002_008f, 0xf080_0f08, 0x0082_0004, ENDPGM];
+        let lowered = lower_sized(&program, Wave::Wave32, STEP_LIMIT);
+        let stops = lowered.stops();
+        assert!(!stops.is_empty(), "the sample's");
+        for stop in stops {
+            let of_the_sample = matches!(stop, Stop::Program(Error::Refused { offset: 2, .. }));
+            assert!(of_the_sample, "{stop}");
+        }
     }
 
     #[test]

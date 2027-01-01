@@ -32,6 +32,8 @@ use crate::vector::{plain, COMPARES, LANEWISE};
 use crate::{base_name, float, Error, Refusal, Wave64, HALF_LANES, HALVES, LANES};
 use anaconda_rdna::{decode_wave, ErrorKind, Instruction, Modifiers, Wave};
 
+mod narrow;
+
 /// One instruction: its text and its words.
 pub(crate) type Line = (&'static str, &'static [u32]);
 /// A lane's expected value or source lane.
@@ -54,10 +56,14 @@ const NOP: Line = ("s_nop 0", &[0xbf800000]);
 /// Concatenates `lines`, checking each decodes to exactly its words and
 /// prints as its text.
 pub(crate) fn program(lines: &[Line]) -> Vec<u32> {
+    program_of(Wave::Wave64, lines)
+}
+
+/// As [`program`], for waves of size `size`.
+fn program_of(size: Wave, lines: &[Line]) -> Vec<u32> {
     let mut words = Vec::new();
     for (text, encoded) in lines {
-        let (inst, len) =
-            decode_wave(encoded, 0, Wave::Wave64).unwrap_or_else(|e| panic!("{text}: {e}"));
+        let (inst, len) = decode_wave(encoded, 0, size).unwrap_or_else(|e| panic!("{text}: {e}"));
         assert_eq!(len, encoded.len(), "{text}: dwords");
         let printed = inst.to_string();
         assert_eq!(
@@ -71,7 +77,7 @@ pub(crate) fn program(lines: &[Line]) -> Vec<u32> {
 }
 
 fn run(wave: &mut Wave64, lines: &[Line]) -> Result<u64, Error> {
-    wave.run(&program(lines), STEP_LIMIT)
+    wave.run(&program_of(wave.wave, lines), STEP_LIMIT)
 }
 
 /// The decoded instruction of `line`.

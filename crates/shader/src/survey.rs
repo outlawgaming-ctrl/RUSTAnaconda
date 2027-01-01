@@ -23,7 +23,7 @@ use crate::input::{behind_call, BehindCall, InputRecord};
 use crate::provenance::{trace, Provenance};
 use crate::{stop_name, Stop};
 use anaconda_rdna::table::Field;
-use anaconda_rdna::{Hwreg, Image, Instruction, Modifiers, Special, Value};
+use anaconda_rdna::{Hwreg, Image, Instruction, Modifiers, Special, Value, Wave};
 use anaconda_wave::export::Kind;
 use anaconda_wave::memory::DWORD_BYTES;
 use anaconda_wave::scalar::register_write;
@@ -85,15 +85,16 @@ pub struct Survey {
     pub behind_call: Option<BehindCall>,
 }
 
-/// Surveys `program`, run from its first dword as a whole wave.
+/// Surveys `program`, run from its first dword as a whole wave of 64 lanes.
 pub fn survey(program: &[u32]) -> Survey {
-    survey_inputs(program, None)
+    survey_inputs(program, Wave::Wave64, None)
 }
 
-/// [`survey`] of a vertex shader whose fetch hands back `record`, if it
-/// has one: with the scan behind its call.
-pub fn survey_inputs(program: &[u32], record: Option<&InputRecord>) -> Survey {
-    let mut emitter = Emitter::surveying(program);
+/// [`survey`] of a program compiled for waves of size `wave`, and of a
+/// vertex shader whose fetch hands back `record`, if it has one: with the
+/// scan behind its call.
+pub fn survey_inputs(program: &[u32], wave: Wave, record: Option<&InputRecord>) -> Survey {
+    let mut emitter = Emitter::surveying(program, wave);
     let mut cases = reach(&mut emitter);
     // An image sample is lowered by what a first pass found, as
     // `crate::lowered` lowers it.

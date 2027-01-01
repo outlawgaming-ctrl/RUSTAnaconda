@@ -10,10 +10,12 @@ mod corpus;
 #[cfg(windows)]
 mod warp;
 
-use anaconda_rdna::{decode_wave, Wave};
+use anaconda_rdna::{decode_wave, Program, Wave};
 use anaconda_shader::{
-    lower, lower_fetching, lower_lane, lower_lane_fetching, Lowered, Stop, FLOAT_ALIASES,
+    lower, lower_compute_sized, lower_fetching, lower_lane, lower_lane_fetching, lower_sized,
+    Lowered, Stop, COMPUTE_REGIONS_FIRST, FLOAT_ALIASES,
 };
+use anaconda_wave::access::EXEC_UPPER;
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::fetch::FETCH_RANGE;
 use anaconda_wave::float;
@@ -237,6 +239,177 @@ fn the_writing_programs_lower_as_compute_programs_and_reach_each_outcome() {
     assert!(chosen > 0, "no run where the lane order decides");
 }
 
+/// `hlsl` without its digits: what two wave sizes, whose states lie at
+/// other places, may not differ in.
+fn without_numbers(hlsl: &str) -> String {
+    hlsl.chars().filter(|c| !c.is_ascii_digit()).collect()
+}
+
+/// What this proves (§12.4 step 88): every program lowers for waves of 32
+/// lanes, and one with no instruction [`corpus::sized`] names is the same
+/// program in both sizes, to the interpreter and to the lowering. So only
+/// the others need a run of their own on WARP.
+#[test]
+fn a_program_runs_the_same_in_both_wave_sizes_but_for_the_instructions_named() {
+    let instructions_of = |lowered: &Lowered| {
+        let hlsl = lowered.hlsl();
+        let (_, instructions) = hlsl.split_once(INSTRUCTIONS).unwrap_or_default();
+        without_numbers(instructions)
+    };
+    let worlds = corpus::worlds_of(Wave::Wave32);
+    let (mut same, mut sized) = (0, 0);
+    let mut programs = corpus::programs();
+    programs.extend(corpus::narrow_programs());
+    for program in &programs {
+        let narrow = lower_sized(program, Wave::Wave32, corpus::STEP_LIMIT);
+        for stop in narrow.stops() {
+            assert!(
+                !matches!(stop, Stop::NotLowered { .. }),
+                "{program:#x?}: the interpreter runs what the translator does not: {stop}"
+            );
+        }
+        if corpus::sized(program) {
+            sized += 1;
+            continue;
+        }
+        same += 1;
+        let wide = lower(program, corpus::STEP_LIMIT);
+        assert_eq!(
+            instructions_of(&wide),
+            instructions_of(&narrow),
+            "{program:#x?}"
+        );
+        for world in &worlds {
+            let run = |wave: Wave| {
+                let mut ran = world.clone();
+                (ran.wave, ran.launched) = (wave, wave.lanes());
+                let ended = ran.run(program, corpus::STEP_LIMIT.into());
+                (ended, narrow.layout.store(&ran))
+            };
+            assert_eq!(run(Wave::Wave32), run(Wave::Wave64), "{program:#x?}");
+        }
+    }
+    // Most of the corpus is the same, and a fair part is not.
+    assert!(same > 500 && sized > 100, "{same} the same, {sized} sized");
+}
+
+/// What this proves (§12.4 step 88): the programs run in waves of 32 lanes
+/// reach each instruction whose meaning follows the wave's size and each
+/// refusal such a wave has of its own.
+#[test]
+fn the_narrow_programs_run_each_instruction_that_follows_the_size_and_meet_each_refusal() {
+    use anaconda_wave::lanes::PERMUTE_PAST_WAVE;
+    let worlds = corpus::worlds_of(Wave::Wave32);
+    let mut whole = std::collections::BTreeSet::new();
+    let mut refused = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for program in corpus::narrow_programs() {
+        let named: Vec<String> = Program::new(&program, Wave::Wave32)
+            .map_while(Result::ok)
+            .map(|(_, inst)| inst.to_string())
+            .collect();
+        for world in &worlds {
+            match world.clone().run(&program, u64::from(corpus::STEP_LIMIT)) {
+                Ok(_) => whole.extend(named.iter().cloned()),
+                Err(Error::Refused {
+                    refusal,
+                    instruction,
+                    ..
+                }) => refused
+                    .entry(refusal.to_string())
+                    .or_default()
+                    .push(instruction),
+                // A branch alone leaves its program.
+                Err(_) => {}
+            }
+        }
+    }
+    let ran = |name: &str| whole.iter().any(|said| said.contains(name));
+    for (name, _, _) in EXEC_OPS {
+        let narrow = name.replace("_b64", "_b32");
+        assert!(ran(&narrow), "{narrow} runs in no world");
+        let met = &refused[&Refusal::Opcode.to_string()];
+        assert!(
+            met.iter().any(|said| said.contains(name)) || name.contains("wrexec"),
+            "{name}"
+        );
+    }
+    for name in [
+        "v_cmp_lt_u32_e64 s5,", // an odd mask
+        "v_cmp_lt_u32_e64 vcc_hi,",
+        "v_cmpx_",
+        "v_cndmask_b32_e64 v1, 1, 2, s5",
+        "v_add_co_u32 v1, s5,",
+        "v_add_co_ci_u32_e64 v3, s7,",
+        "v_add_co_ci_u32_e32",
+        "s_cbranch_vccz",
+        "s_cbranch_vccnz",
+        "src_vccz",
+        "v_readlane_b32",
+        "v_writelane_b32",
+        "ds_permute_b32",
+        "ds_bpermute_b32",
+        "s_mov_b32 vcc_hi,",
+    ] {
+        assert!(ran(name), "{name} runs in no world");
+    }
+    for refusal in [EXEC_UPPER, PERMUTE_PAST_WAVE] {
+        assert!(refused.contains_key(&refusal.to_string()), "{refusal}");
+    }
+}
+
+/// What the WARP passes of waves of 32 lanes are compared with (§12.4 step
+/// 88): each thread's number follows from its masks, a register beside each
+/// and VCC's own half; and what waves of 64 lanes make of the program.
+#[test]
+fn a_pass_of_waves_of_32_lanes_keeps_what_lies_beside_its_masks() {
+    use corpus::compute::{
+        interpreted_grid, narrow, narrow_mask_value, narrow_passes, GROUPS, GROUP_EXCHANGE,
+        NARROW_MASKS, NARROW_MASKS_ODD,
+    };
+    const A_GROUP: usize = 64;
+    let run =
+        |program: &[u32], form, groups| interpreted_grid(program, form, groups, corpus::STEP_LIMIT);
+    for (program, form, groups) in narrow_passes() {
+        let at = format!("{form:?} in {groups:?}");
+        let regions = COMPUTE_REGIONS_FIRST;
+        let lowered = lower_compute_sized(program, form.wave, regions, corpus::STEP_LIMIT);
+        assert!(lowered.compute_waves(form).is_ok(), "{at}");
+        let (waves, after) = run(program, form, groups);
+        assert_eq!(waves.len(), groups[0] as usize * form.waves(), "{at}");
+        assert!(waves.iter().all(|(_, _, ended)| ended.is_ok()), "{at}");
+        let mut want = corpus::memory().dwords;
+        for group in 0..groups[0] as usize {
+            for thread in 0..form.threads_in_all() {
+                if program == GROUP_EXCHANGE {
+                    // Waves 2 and 3 store last, their partners' numbers.
+                    want[A_GROUP * group + thread % A_GROUP] = (thread % A_GROUP) as u32;
+                } else {
+                    want[A_GROUP * group + thread] = narrow_mask_value(thread as u32);
+                }
+            }
+        }
+        assert_eq!(after.dwords, want, "{at}");
+    }
+    // Run as waves of 64 lanes it stops at the odd mask; without that one
+    // it ends, and what it kept beside the other two is lost unsaid.
+    let (waves, _) = run(NARROW_MASKS, 32.into(), [GROUPS, 1, 1]);
+    for (_, _, ended) in waves {
+        assert!(
+            matches!(&ended, Err(Error::Refused { refusal, .. })
+                if *refusal == Refusal::Unestablished("a misaligned SGPR tuple")),
+            "{ended:?}"
+        );
+    }
+    let mut even = NARROW_MASKS.to_vec();
+    even.drain(NARROW_MASKS_ODD);
+    for (form, lost) in [(narrow(32), 0), (32.into(), 0x300)] {
+        let (waves, after) = run(&even, form, [GROUPS, 1, 1]);
+        assert!(waves.iter().all(|(_, _, ended)| ended.is_ok()));
+        let stored = narrow_mask_value(0) - lost;
+        assert_eq!(after.dwords[0], stored, "{form:?}");
+    }
+}
+
 #[test]
 fn a_compute_pass_writes_each_groups_bytes_in_lane_order() {
     use corpus::compute::{interpreted, GROUPS, GROUP_STOPS, GROUP_WRITES};
@@ -309,10 +482,11 @@ fn every_thread_of_a_dispatch_in_y_and_z_stores_its_numbers_at_its_place() {
     for (form, groups) in GRIDS {
         let program = grid_program(form, groups);
         let at = format!("{form:?} in {groups:?}");
-        let lowered = anaconda_shader::lower_compute(&program, corpus::STEP_LIMIT);
+        let regions = COMPUTE_REGIONS_FIRST;
+        let lowered = lower_compute_sized(&program, form.wave, regions, corpus::STEP_LIMIT);
         assert!(lowered.shares_group() && lowered.compute_waves(form).is_ok());
         let (waves, after) = interpreted_grid(&program, form, groups, corpus::STEP_LIMIT);
-        let a_group = form.threads_in_all().div_ceil(LANES);
+        let a_group = form.waves();
         assert_eq!(
             waves.len(),
             groups.iter().product::<u32>() as usize * a_group
@@ -717,7 +891,7 @@ fn the_stores_through_slots_store_through_each_and_survey_the_rest() {
     let slots: Vec<(u8, u16)> = (0..SLOTS).map(|slot| (0, slot)).collect();
     let unread: Vec<(u8, u16)> = (0..READ[0]).map(|slot| (0, slot)).collect();
     assert_eq!(
-        anaconda_shader::container::non_buffer_slots(&program, &launch_map, &slots),
+        anaconda_shader::container::non_buffer_slots(&program, Wave::Wave64, &launch_map, &slots),
         unread
     );
     // A table at the memory's base whose read slots each hold a raw
@@ -1138,7 +1312,10 @@ fn every_world_drops_the_stores_and_reads_0_through_a_descriptor_of_no_records()
     // wave as memory not given; WARP compares the lowered compute program
     // with this ([`warp`], docs/shader-draw-form.md §12.4 step 40).
     assert!(corpus::writing_programs().contains(&corpus::NO_RECORDS.to_vec()));
-    for (index, mut wave) in corpus::writable_worlds().into_iter().enumerate() {
+    for (index, mut wave) in corpus::writable_worlds(Wave::Wave64)
+        .into_iter()
+        .enumerate()
+    {
         let dwords = wave.memory.dwords.clone();
         let exec = wave.exec;
         wave.run(corpus::NO_RECORDS, u64::from(corpus::STEP_LIMIT))

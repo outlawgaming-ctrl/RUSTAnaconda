@@ -47,6 +47,7 @@ use anaconda_pipeline::dxbc::{self, PartError, DXBC_TAG};
 use anaconda_pipeline::launch::{self as sgprs, LaunchRefusal, SourceKind, StageMap};
 use anaconda_pipeline::InputElement;
 use anaconda_rdna::layout::{vop3, vop3_sources, LITERAL};
+use anaconda_rdna::Wave;
 use anaconda_wave::compute::GroupForm;
 use anaconda_wave::export::ColourFormat;
 use anaconda_wave::image::ImageSite;
@@ -138,6 +139,15 @@ const RECORD_STAGE_AT: u64 = 0x40;
 /// (0x04, with the low byte 4 and the next dword 4); what it means is not
 /// known, so it is left out of the count and kept in the raw record.
 const USER_SGPRS_AT: u64 = 0x14;
+/// The low half of that dword, in a record of a program compiled for waves
+/// of 32 lanes; 0 is one compiled for waves of 64. No document names the
+/// field: it is a correlation, counted with each made dispatch
+/// (`Hatch::ComputeLaunchAssumed`). In run 334, 1,531 of 2,682 compute
+/// records and 904 of 8,522 pixel records have it and the rest of both 0;
+/// 551 of 551 compute programs seen to stop at a 32-bit EXEC operation,
+/// which is an instruction of a wave of 32 lanes alone, have it
+/// (docs/shader-draw-form.md §12.4 step 88).
+const WAVE_32_MARK: u32 = 0x20;
 /// Where a stage record keeps its VGPR count, in the low half: one above
 /// the highest VGPR each shader seen used.
 pub(crate) const VGPRS_AT: u64 = 0x50;
@@ -359,6 +369,18 @@ impl Evidence {
         Ok(((dword >> HIGH_HALF_SHIFT) & LOW_BYTE) as u16)
     }
 
+    /// The size of the waves a compute program was compiled for, by the
+    /// mark in its record ([`WAVE_32_MARK`]), or why it is not known. A
+    /// vertex record that calls a fetch holds 4 there, which is not a size.
+    pub fn marked_wave(&self) -> Result<Wave, String> {
+        let dword = u32_at(&self.record, USER_SGPRS_AT, "wave size mark");
+        match dword.map_err(|e| e.to_string())? & LOW_HALF {
+            0 => Ok(Wave::Wave64),
+            WAVE_32_MARK => Ok(Wave::Wave32),
+            mark => Err(format!("marked {mark:#x}, no known wave size")),
+        }
+    }
+
     /// Which root arguments fill the shader's launch SGPRs
     /// ([`anaconda_pipeline::launch::stage`]), or why they are not taken.
     pub fn launch_sgprs(&self) -> Result<StageMap, LaunchRefusal> {
@@ -379,16 +401,8 @@ impl Evidence {
 
     /// The launch of a compute program's groups of `threads` threads in x,
     /// y and z, as the record's launch word ([`LAUNCH_WORD_AT`]) asks for
-    /// it, or why it is not followed.
-    ///
-    /// A record whose [`USER_SGPRS_AT`] dword has a low half other than 0
-    /// is refused for a group of more than one dimension. In run 334 that
-    /// half is 0x20 in 1,531 of 2,682 records and 0 in the rest, and each
-    /// of the 551 programs seen to stop at a 32-bit EXEC operation has it:
-    /// it marks waves of 32 lanes, by all that is seen, which nothing here
-    /// runs as such. A group in x alone with the mark is still run as waves
-    /// of 64 lanes, as it was before such groups were
-    /// (docs/shader-draw-form.md §12.4 step 82).
+    /// it and of waves of the size it is marked with
+    /// ([`Evidence::marked_wave`]), or why it is not followed.
     fn group_form(&self, threads: [u32; 3]) -> Result<GroupForm, String> {
         let word = u32_at(&self.record, LAUNCH_WORD_AT, "compute launch word")
             .map_err(|e| format!("launch word not read: {e}"))?;
@@ -408,16 +422,8 @@ impl Evidence {
         if more_numbers == LAUNCH_THREAD_NUMBERS {
             return Err(format!("launch word {word:#x} of no known thread numbers"));
         }
-        let mark = u32_at(&self.record, USER_SGPRS_AT, "wave size mark")
-            .map_err(|e| e.to_string())?
-            & LOW_HALF;
-        let [_, y, z] = threads;
-        if mark != 0 && [y, z] != [1, 1] {
-            return Err(format!(
-                "{threads:?} threads a group marked {mark:#x}, waves of 32 lanes"
-            ));
-        }
         Ok(GroupForm {
+            wave: self.marked_wave()?,
             threads: threads.map(|n| n as usize),
             thread_numbers: 1 + more_numbers as usize,
             group_numbers: [0, 1, 2]
@@ -794,7 +800,11 @@ pub fn report(container: &[u8], surveyed: bool) -> (String, Vec<String>) {
     if !surveyed {
         return (place, vec![evidence]);
     }
-    let lowered = crate::lower(&shader.program, REPORT_STEP_LIMIT);
+    // What is no known size is surveyed as waves of 64 lanes: a vertex
+    // record that calls a fetch holds 4 there, and no entry is made of a
+    // compute program so marked.
+    let wave = shader.evidence.marked_wave().unwrap_or(Wave::Wave64);
+    let lowered = crate::lower_sized(&shader.program, wave, REPORT_STEP_LIMIT);
     let line = format!(
         "{place}, {} instructions lowered, {}",
         lowered.cost.instructions,
@@ -805,7 +815,7 @@ pub fn report(container: &[u8], surveyed: bool) -> (String, Vec<String>) {
     let vertex = shader.hardware_stage == VERTEX_STAGE;
     let record = shader.evidence.input_record().ok().flatten();
     let record = record.filter(|_| vertex);
-    let found = crate::survey_inputs(&shader.program, record.as_ref());
+    let found = crate::survey_inputs(&shader.program, wave, record.as_ref());
     (line, vec![format!("survey: {place}, {found}"), evidence])
 }
 
@@ -1295,12 +1305,13 @@ impl fmt::Display for ComputeNotMade {
 /// not read, its threads a group not read ([`group_threads`]), more than
 /// [`COMPUTE_GROUP_WAVES`](crate::COMPUTE_GROUP_WAVES) waves a group
 /// (group shared), the record's launch word not read or asking for what no
-/// wave is given ([`LAUNCH_WORD_AT`]), a group of more than one dimension
-/// marked as of waves of 32 lanes, the launch SGPR rows not read, then
-/// the lowering's own refusal of the entry. The program is lowered given
-/// writable memory ([`crate::lower_compute`]), as a compute group's waves,
-/// which share an LDS and wait at barriers (docs/shader-draw-form.md §12.4
-/// step 35), each stopping at [`StepLimits::compute`] steps of `limits`.
+/// wave is given ([`LAUNCH_WORD_AT`]), no known wave size
+/// ([`Evidence::marked_wave`]), the launch SGPR rows not read, then the
+/// lowering's own refusal of the entry. The program is lowered given
+/// writable memory ([`crate::lower_compute_sized`]), as a compute group's
+/// waves of the size it is marked with, which share an LDS and wait at
+/// barriers (docs/shader-draw-form.md §12.4 step 35), each stopping at
+/// [`StepLimits::compute`] steps of `limits`.
 ///
 /// The hardware stage is not checked: the pipeline is made by the compute
 /// description form. The launch SGPR rows are read from s4
@@ -1308,16 +1319,17 @@ impl fmt::Display for ComputeNotMade {
 /// code shows: the rows end at the user SGPR count, the group's numbers are
 /// in the SGPRs after them and the thread's numbers in its group from v0.
 pub fn compute_entry(container: &[u8], limits: StepLimits) -> Result<ComputeEntry, ComputeNotMade> {
-    use anaconda_wave::compute::GROUP_THREADS;
     let ComputeRead {
         program,
         group,
         launch,
         table_slots,
     } = ComputeRead::of(container)?;
-    let lowered = crate::lower_compute(&program, limits.compute);
+    let regions = crate::COMPUTE_REGIONS_FIRST;
+    let lowered = crate::lower_compute_sized(&program, group.wave, regions, limits.compute);
     let hlsl = lowered
-        // At most COMPUTE_GROUP_WAVES waves, as read, so it fits.
+        // No more threads than COMPUTE_GROUP_WAVES waves', as read, so it
+        // fits.
         .compute_waves(group)
         .map_err(|e| ComputeNotMade::Undescribed(format!("not made: {e}")))?;
     Ok(ComputeEntry {
@@ -1327,7 +1339,7 @@ pub fn compute_entry(container: &[u8], limits: StepLimits) -> Result<ComputeEntr
         launch,
         table_slots,
         wave_dwords: lowered.layout.wave_dwords(),
-        waves_a_group: group.threads_in_all().div_ceil(GROUP_THREADS),
+        waves_a_group: group.waves(),
         depth_assumed: lowered.depth_assumed(),
         past_bound_zero: lowered.past_bound_zero(),
         lds_assumed: lowered.lds_assumed(),
@@ -1399,7 +1411,7 @@ impl ComputeRead {
 /// groups of the form `group` ([`ComputeEntry::group`]) stopping at
 /// `step_limit` ([`ComputeEntry::step_limit`]): as
 /// [`compute_entry`]'s, given [`COMPUTE_REGIONS`](crate::COMPUTE_REGIONS)
-/// regions ([`crate::lower_compute_wide`], docs/shader-draw-form.md
+/// regions ([`crate::lower_compute_sized`], docs/shader-draw-form.md
 /// §12.4 step 46), or why the lowering made none. As costly as lowering
 /// the program: for a compile worker, made only for a program whose
 /// dispatch wants more regions than its entry has, never by
@@ -1409,27 +1421,29 @@ pub fn compute_entry_wide(
     group: GroupForm,
     step_limit: u32,
 ) -> Result<String, String> {
-    crate::lower_compute_wide(program, step_limit)
+    crate::lower_compute_sized(program, group.wave, crate::COMPUTE_REGIONS, step_limit)
         .compute_waves(group)
         .map_err(|e| format!("not made: {e}"))
 }
 
 /// The slots of `table_slots` (root parameter and slot) that `program`,
-/// launched as `launch` says, never reads a buffer descriptor from, by
-/// the provenance pass (`provenance::table_slots_read_as_buffers`): none
-/// when the pass cannot tell where a buffer descriptor comes from. A slot
-/// read only by an image instruction is among them; that instruction
-/// stops the wave by its own name when the lowering does not run it: a
-/// dispatch passes over such a slot whatever it holds (an image's T#, a
-/// buffer view it opens no region for), where it refuses any other slot
-/// holding no buffer view (`anaconda_memory::list::resolve::dispatch_buffers`).
+/// run as waves of size `wave` and launched as `launch` says, never reads
+/// a buffer descriptor from, by the provenance pass
+/// (`provenance::table_slots_read_as_buffers`): none when the pass cannot
+/// tell where a buffer descriptor comes from. A slot read only by an image
+/// instruction is among them; that instruction stops the wave by its own
+/// name when the lowering does not run it: a dispatch passes over such a
+/// slot whatever it holds (an image's T#, a buffer view it opens no region
+/// for), where it refuses any other slot holding no buffer view
+/// (`anaconda_memory::list::resolve::dispatch_buffers`).
 ///
 /// It surveys the whole program, as costly as its lowering, so it is
 /// asked only when a dispatch is refused without it (docs/shader-draw-form.md
-/// §12.4 step 26), with a [`ComputeEntry`]'s `program`, `launch` and
-/// `table_slots`.
+/// §12.4 step 26), with a [`ComputeEntry`]'s `program`, `group.wave`,
+/// `launch` and `table_slots`.
 pub fn non_buffer_slots(
     program: &[u32],
+    wave: Wave,
     launch: &StageMap,
     table_slots: &[(u8, u16)],
 ) -> Vec<(u8, u16)> {
@@ -1443,7 +1457,7 @@ pub fn non_buffer_slots(
         })
         .collect();
     let tables = parameters.keys().copied().collect();
-    let mut emitter = crate::emit::Emitter::surveying(program);
+    let mut emitter = crate::emit::Emitter::surveying(program, wave);
     let cases = crate::emit::reach(&mut emitter);
     let Some(read) = crate::provenance::table_slots_read_as_buffers(&cases, &tables) else {
         return Vec::new();
@@ -1480,8 +1494,9 @@ const LAUNCH_RUNS_SAID: usize = 8;
 /// kind, and the launch SGPRs they fill (the first [`LAUNCH_RUNS_SAID`]
 /// runs) with the group's first SGPR, or why they are not taken, then which
 /// of its group's and its thread's numbers a wave is given
-/// ([`GroupForm`]), or why its launch word is not followed, and the
-/// `PSV0` runtime info past the threads, if any ([`psv0_past_threads`]).
+/// ([`GroupForm`]) and whether its waves are of 32 lanes, or why its
+/// launch is not followed, and the `PSV0` runtime info past the threads,
+/// if any ([`psv0_past_threads`]).
 /// The raw rows are [`compute_rows_line`]'s.
 pub fn compute_launch_line(container: &[u8]) -> String {
     let shader = match read(container) {
@@ -1496,7 +1511,11 @@ pub fn compute_launch_line(container: &[u8]) -> String {
                     let group = ["x", "y", "z"].iter().zip(form.group_numbers);
                     let group: String = group.filter(|(_, n)| *n).map(|(axis, _)| *axis).collect();
                     let thread = &"xyz"[..form.thread_numbers];
-                    format!(", group numbers {group:?}, thread numbers {thread:?}")
+                    let waves = match form.wave {
+                        Wave::Wave32 => ", waves of 32 lanes",
+                        Wave::Wave64 => "",
+                    };
+                    format!(", group numbers {group:?}, thread numbers {thread:?}{waves}")
                 }
                 Err(why) => format!(", launch not followed: {why}"),
             };
@@ -1625,7 +1644,8 @@ impl fmt::Display for ComputeWrites {
 /// §12.4 step 34).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WritesUnknown {
-    /// Its container or its launch rows were not read or not taken.
+    /// Its container or its launch rows were not read or not taken, or it
+    /// is marked with no known wave size.
     NotRead,
     /// A row is a root view's: its writes are in no table.
     RootView,
@@ -1695,11 +1715,12 @@ pub fn compute_writes(container: &[u8], read_bytes: u64) -> ComputeWrites {
     let Ok(shader) = read(container) else {
         return not_read;
     };
-    let Ok(map) = shader.evidence.compute_launch_sgprs() else {
+    let evidence = &shader.evidence;
+    let (Ok(map), Ok(wave)) = (evidence.compute_launch_sgprs(), evidence.marked_wave()) else {
         return not_read;
     };
     let view_heap = map.sources.iter().any(|s| s.kind == SourceKind::ViewHeap);
-    let slots = write_slots(&shader.program, &map, read_bytes);
+    let slots = write_slots(&shader.program, wave, &map, read_bytes);
     // The rows were read with the map, so this only walks them.
     let table_slots = shader.evidence.table_slots().unwrap_or_default();
     ComputeWrites {
@@ -1709,12 +1730,13 @@ pub fn compute_writes(container: &[u8], read_bytes: u64) -> ComputeWrites {
     }
 }
 
-/// [`ComputeWrites::slots`] of `program`, launched as `map` says, when
-/// the queue reads `read_bytes` of each table: each table SGPR's mask
+/// [`ComputeWrites::slots`] of `program`, run as waves of size `wave` and
+/// launched as `map` says, when the queue reads `read_bytes` of each table: each table SGPR's mask
 /// (`provenance::writes_within_tables`) put at its row's root parameter,
 /// or the heap's index.
 fn write_slots(
     program: &[u32],
+    wave: Wave,
     map: &StageMap,
     read_bytes: u64,
 ) -> Result<sgprs::WriteSlots, WritesUnknown> {
@@ -1731,7 +1753,7 @@ fn write_slots(
         parameters.insert(usize::from(source.first), parameter);
     }
     let tables = parameters.keys().copied().collect();
-    let mut emitter = crate::emit::Emitter::surveying(program);
+    let mut emitter = crate::emit::Emitter::surveying(program, wave);
     let cases = crate::emit::reach(&mut emitter);
     let masks = crate::provenance::writes_within_tables(&cases, &tables, read_bytes)?;
     let mut slots = sgprs::WriteSlots::default();

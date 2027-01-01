@@ -22,6 +22,7 @@ use anaconda_d3d12::gpu::event::Event;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
 use anaconda_measure::HatchTally;
+use anaconda_rdna::Wave;
 use anaconda_shader::{
     lower, lower_compute, lower_lane, lower_lane_fetching, ColourTarget, Launch, Linkage, Lowered,
     PixelLaunch, Region, Slot, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, ENTRY, PIXEL_PROFILE,
@@ -171,6 +172,41 @@ fn every_program_of_part_leaves_each_wave_as_the_interpreter_does(part: usize) {
     });
 }
 
+/// The corpus's programs of waves of 32 lanes are checked in this many
+/// parts, for the reason of [`PARTS`].
+const NARROW_PARTS: usize = 2;
+
+#[test]
+fn every_narrow_program_of_part_0_leaves_each_wave_of_32_lanes_as_the_interpreter_does() {
+    every_narrow_program_of_part_leaves_each_wave_as_the_interpreter_does(0);
+}
+
+#[test]
+fn every_narrow_program_of_part_1_leaves_each_wave_of_32_lanes_as_the_interpreter_does() {
+    every_narrow_program_of_part_leaves_each_wave_as_the_interpreter_does(1);
+}
+
+/// Every [`NARROW_PARTS`]th of the programs whose instructions follow the
+/// wave's size, from the `part`th, leaves each wave of 32 lanes as the
+/// interpreter does (docs/shader-draw-form.md §12.4 step 88).
+fn every_narrow_program_of_part_leaves_each_wave_as_the_interpreter_does(part: usize) {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let root = root_signature(&gpu);
+    let programs: Vec<Vec<u32>> = corpus::narrow_programs()
+        .into_iter()
+        .skip(part)
+        .step_by(NARROW_PARTS)
+        .collect();
+    let mut compiled = Compiled::default();
+    corpus::check_narrow(&programs, |lowered, before, image, launch, waves| {
+        let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
+        run(&gpu, &root, &code, before, image, None, launch, waves)
+    });
+}
+
 #[test]
 fn every_fetch_leaves_each_wave_as_the_interpreter_does() {
     let _turn = turn();
@@ -305,7 +341,7 @@ fn every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpre
         }
     }
     assert!(refused.is_empty(), "{}", refused.join("\n"));
-    corpus::check_writing(&programs, |lowered, before, image, launch| {
+    corpus::check_writing(&programs, Wave::Wave64, |lowered, before, image, launch| {
         let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
         let [states, memory, _]: [Vec<u32>; 3] = run_writing(
             &gpu,

@@ -1,10 +1,11 @@
 use super::*;
 use crate::emit::{reach, Emitter};
 use crate::{
-    fxc_takes, lower, lower_compute, lower_compute_shared, lower_lane, shape_table_entries,
-    tables_in_buffers, COMPUTE_SHARE_LEAST_BYTES, FXC_SHAPE_ENTRIES, LANES, ROW_LANES,
-    SHARE_LEAST_BYTES, STATIC_ARRAY_BYTES, STATIC_SHAPE_BYTES,
+    fxc_takes, lower, lower_compute, lower_compute_shared, lower_lane, lower_sized,
+    shape_table_entries, tables_in_buffers, COMPUTE_SHARE_LEAST_BYTES, FXC_SHAPE_ENTRIES, LANES,
+    ROW_LANES, SHARE_LEAST_BYTES, STATIC_ARRAY_BYTES, STATIC_SHAPE_BYTES,
 };
+use anaconda_rdna::Wave;
 use anaconda_wave::image::FAR_DEPTH;
 use std::collections::BTreeMap;
 
@@ -356,6 +357,9 @@ fn whole_waves_share_functions_from_their_own_bound_and_a_lane_does_not() {
         assert!(shares(&lowering(&many_instances(past), 1).program));
         assert!(!shares(&lowering(&many_instances(past - 1), 1).program));
     }
+    // So are waves of 32 lanes, which hold fewer lanes and are as whole.
+    let narrow = lower_sized(&many_instances(past), Wave::Wave32, 1);
+    assert!(shares(&narrow.program));
     // A draw entry's registers are FXC's indexed temporaries.
     assert!(!shares(&lower_lane(&many_instances(past), 1).program));
 }

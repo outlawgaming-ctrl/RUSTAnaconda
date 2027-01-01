@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::container::{Evidence, VGPRS_AT};
+use anaconda_rdna::Wave;
 
 /// The VGPR count of the test shaders: room for three entries.
 const VGPRS: u16 = 20;
@@ -945,7 +946,7 @@ fn three_record() -> InputRecord {
 
 /// The scan behind the call of `program`, whose fetch hands back `record`.
 fn scanned(program: &[u32], record: &InputRecord) -> Option<BehindCall> {
-    let cases = crate::emit::reach(&mut crate::emit::Emitter::surveying(program));
+    let cases = crate::emit::reach(&mut crate::emit::Emitter::surveying(program, Wave::Wave64));
     behind_call(&cases, record)
 }
 

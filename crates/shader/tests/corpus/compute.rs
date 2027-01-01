@@ -4,6 +4,7 @@
 //! not depend on the order its groups run in.
 
 use super::{memory, ENDPGM, STEP_LIMIT};
+use anaconda_rdna::Wave;
 use anaconda_shader::{DrawStop, Region, Stop, COMPUTE_REGIONS, LDS_ASSUMED_BYTES};
 use anaconda_wave::compute::{launch, GroupForm, GROUP_THREADS};
 use anaconda_wave::group::Group as GroupWaves;
@@ -245,24 +246,114 @@ pub const GROUP_WAITS: &[u32] = &[
     0xbf81_0000,
 ];
 
+/// What a program for waves of 32 lanes keeps beside its lane masks
+/// (docs/shader-draw-form.md §12.4 step 88): builds [`GROUP_WRITES`]'
+/// descriptor in s[0:3], puts 0x100 in s9 and 0x200 in vcc_hi, compares
+/// to s8 and to the odd s11, adds under each mask, branches on a VCC whose
+/// own lanes are set, then not, and stores [`narrow_mask_value`] at the
+/// thread's dword of its group's 256 bytes.
+pub const NARROW_MASKS: &[u32] = &[
+    0xbe80_03ff,
+    0xffff_ff00,
+    0xbe81_03ff,
+    0x0001_0001,
+    0xbe82_03c1,
+    0xbe83_03ff,
+    0x1101_4fac,
+    0x8f05_8804, // s_lshl_b32 s5, s4, 8
+    0x3408_0082, // v_lshlrev_b32_e32 v4, 2, v0
+    0x4a08_0805, // v_add_nc_u32_e32 v4, s5, v4
+    0xb009_0100, // s_movk_i32 s9, 0x100
+    0xb06b_0200, // s_movk_i32 vcc_hi, 0x200
+    0xd4c4_0008, // v_cmp_gt_u32_e64 s8, 16, v0
+    0x0002_0090,
+    0xd501_0001, // v_cndmask_b32_e64 v1, 1, 2, s8
+    0x0021_0481,
+    0xd4c1_000b, // v_cmp_lt_u32_e64 s11, 7, v0
+    0x0002_0087,
+    0xbe8a_3c0b, // s_and_saveexec_b32 s10, s11
+    0x4a02_0288, // v_add_nc_u32_e32 v1, 8, v1
+    0xbefe_030a, // s_mov_b32 exec_lo, s10
+    0x7d88_00ff, // v_cmp_gt_u32_e32 vcc_lo, 0x200, v0
+    0x0000_0200,
+    0xbf86_0001, // s_cbranch_vccz 1
+    0x4a02_0290, // v_add_nc_u32_e32 v1, 16, v1
+    0x7d82_00ff, // v_cmp_lt_u32_e32 vcc_lo, 0x200, v0
+    0x0000_0200,
+    0xbf87_0001, // s_cbranch_vccnz 1
+    0x4a02_02a0, // v_add_nc_u32_e32 v1, 32, v1
+    0xbf86_0001, // s_cbranch_vccz 1
+    0x4a02_02c0, // v_add_nc_u32_e32 v1, 64, v1
+    0x4a02_0209, // v_add_nc_u32_e32 v1, s9, v1
+    0x4a02_026b, // v_add_nc_u32_e32 v1, vcc_hi, v1
+    0xe070_1000, // buffer_store_dword v1, v4, s[0:3], 0 offen
+    0x8000_0104,
+    0xbf81_0000, // s_endpgm
+];
+/// The dwords of [`NARROW_MASKS`] that add under the mask in s11. Without
+/// them a wave of 64 lanes runs the program to its end, and stores what
+/// its two pairs wrote over.
+pub const NARROW_MASKS_ODD: std::ops::Range<usize> = 16..21;
+
+/// What thread `thread` of a group of [`NARROW_MASKS`] stores.
+pub fn narrow_mask_value(thread: u32) -> u32 {
+    let (below_16, above_7) = (thread < 16, thread > 7);
+    1 + u32::from(below_16) + 8 * u32::from(above_7) + 16 + 32 + 0x300
+}
+
+/// A group of `threads` threads in x run as waves of 32 lanes.
+pub fn narrow(threads: usize) -> GroupForm {
+    GroupForm {
+        wave: Wave::Wave32,
+        ..threads.into()
+    }
+}
+
+/// Passes of groups in waves of 32 lanes: a partial wave, one and two, a
+/// partial third and eight, and two pairs of waves that exchange through
+/// their group's LDS.
+pub fn narrow_passes() -> [(&'static [u32], GroupForm, [u32; 3]); 6] {
+    [
+        (NARROW_MASKS, narrow(17), [GROUPS, 1, 1]),
+        (NARROW_MASKS, narrow(32), [GROUPS, 1, 1]),
+        (NARROW_MASKS, narrow(64), [GROUPS, 1, 1]),
+        (NARROW_MASKS, narrow(72), [1; 3]),
+        (NARROW_MASKS, narrow(256), [1; 3]),
+        (GROUP_EXCHANGE, narrow(128), [GROUPS, 1, 1]),
+    ]
+}
+
 /// Dispatches whose threads each store at a dword of their own in the
 /// worlds' memory (docs/shader-draw-form.md §12.4 step 82): the form of a
 /// group, then the groups in x, y and z. Threads of a partial wave, of one
 /// wave and of two over every dimension; threads in x alone in groups of
-/// y; and groups in z of a program not given their number in z, each of
-/// which stores what the others do.
-pub const GRIDS: [(GroupForm, [u32; 3]); 5] = [
-    (grid([4, 2, 2], [true; 3]), [2, 4, 2]),
-    (grid([8, 8, 1], [true, true, false]), [2, 2, 1]),
-    (grid([8, 4, 4], [true; 3]), [1, 2, 1]),
-    (grid([64, 1, 1], [true, true, false]), [1, 4, 1]),
-    (grid([4, 8, 1], [true, true, false]), [2, 2, 3]),
+/// y; groups in z of a program not given their number in z, each of
+/// which stores what the others do; and, in waves of 32 lanes (step 88),
+/// threads of a partial wave and of eight.
+pub const GRIDS: [(GroupForm, [u32; 3]); 7] = [
+    (grid(Wave::Wave64, [4, 2, 2], [true; 3]), [2, 4, 2]),
+    (
+        grid(Wave::Wave64, [8, 8, 1], [true, true, false]),
+        [2, 2, 1],
+    ),
+    (grid(Wave::Wave64, [8, 4, 4], [true; 3]), [1, 2, 1]),
+    (
+        grid(Wave::Wave64, [64, 1, 1], [true, true, false]),
+        [1, 4, 1],
+    ),
+    (
+        grid(Wave::Wave64, [4, 8, 1], [true, true, false]),
+        [2, 2, 3],
+    ),
+    (grid(Wave::Wave32, [4, 2, 2], [true; 3]), [2, 4, 2]),
+    (grid(Wave::Wave32, [8, 8, 4], [true; 3]), [1, 1, 1]),
 ];
 
-/// Groups of `threads` threads given all of a thread's numbers and the
-/// `group_numbers`.
-const fn grid(threads: [usize; 3], group_numbers: [bool; 3]) -> GroupForm {
+/// Groups of `threads` threads run as waves of size `wave`, given all of a
+/// thread's numbers and the `group_numbers`.
+const fn grid(wave: Wave, threads: [usize; 3], group_numbers: [bool; 3]) -> GroupForm {
     GroupForm {
+        wave,
         threads,
         thread_numbers: 3,
         group_numbers,

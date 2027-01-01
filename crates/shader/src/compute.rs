@@ -23,16 +23,18 @@ use crate::draw::{COUNT_STOP, FIRST_REASON_SLOT, STEP_LIMIT_SLOT};
 use crate::emit::{written_regions, Emitter};
 use crate::state::{launch_region, Slot, LAUNCH_FIRST_GROUP, LAUNCH_GROUP_SGPR, SLOTS};
 use crate::{indented, lowered, DrawError, Lowered, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST};
+use anaconda_rdna::Wave;
 use anaconda_wave::access::DWORD_BITS;
 use anaconda_wave::compute::{launch_exec, GroupForm, GROUP_THREADS, THREAD_VGPR};
 use anaconda_wave::memory::DWORD_BYTES;
-use anaconda_wave::{LANES, SGPRS};
+use anaconda_wave::SGPRS;
 use std::fmt::Write;
 
-/// The most waves a group of a compute entry: groups of more threads are
-/// refused by name (`ComputeNotMade::GroupShared`).
-// shortcut: four waves, 256 threads, as one host thread runs them in turn;
-// raise it when a refused program shows a larger group.
+/// The most waves of 64 lanes a group of a compute entry, which is twice
+/// as many waves of 32: groups of more threads are refused by name
+/// (`ComputeNotMade::GroupShared`).
+// shortcut: 256 threads, as one host thread runs the waves in turn; raise
+// it when a refused program shows a larger group.
 pub const COMPUTE_GROUP_WAVES: usize = 4;
 
 /// The bytes of a compute group's LDS: the most a D3D compute shader may
@@ -90,10 +92,7 @@ pub const WRITABLE_MEMORY_REGISTERS: [u8; COMPUTE_REGIONS] = {
 /// ([`shares_group`](Lowered::shares_group)); a program with neither
 /// lowers as it always did.
 pub fn lower_compute(program: &[u32], step_limit: u32) -> Lowered {
-    lowered(
-        compute_emitter(program, false, COMPUTE_REGIONS_FIRST),
-        step_limit,
-    )
+    lower_compute_sized(program, Wave::Wave64, COMPUTE_REGIONS_FIRST, step_limit)
 }
 
 /// As [`lower_compute`], given [`COMPUTE_REGIONS`] regions: the wide
@@ -107,7 +106,20 @@ pub fn lower_compute(program: &[u32], step_limit: u32) -> Lowered {
 /// dispatch shares: the stops, the layout, the shape tables and what it
 /// assumes.
 pub fn lower_compute_wide(program: &[u32], step_limit: u32) -> Lowered {
-    lowered(compute_emitter(program, false, COMPUTE_REGIONS), step_limit)
+    lower_compute_sized(program, Wave::Wave64, COMPUTE_REGIONS, step_limit)
+}
+
+/// As [`lower_compute`], or as [`lower_compute_wide`] when `regions` is
+/// [`COMPUTE_REGIONS`], for a program compiled for waves of size `wave`,
+/// which its container names (`Evidence::marked_wave`,
+/// docs/shader-draw-form.md §12.4 step 88).
+pub fn lower_compute_sized(
+    program: &[u32],
+    wave: Wave,
+    regions: usize,
+    step_limit: u32,
+) -> Lowered {
+    lowered(compute_emitter(program, wave, false, regions), step_limit)
 }
 
 /// As [`lower_compute`], with cases alike in all but their literals
@@ -117,17 +129,17 @@ pub fn lower_compute_wide(program: &[u32], step_limit: u32) -> Lowered {
 #[doc(hidden)]
 pub fn lower_compute_shared(program: &[u32], step_limit: u32) -> Lowered {
     lowered(
-        compute_emitter(program, true, COMPUTE_REGIONS_FIRST),
+        compute_emitter(program, Wave::Wave64, true, COMPUTE_REGIONS_FIRST),
         step_limit,
     )
 }
 
-/// An emitter for `program` as a compute program's, given `regions`
-/// memory regions, sharing functions whatever its size when
-/// `share_always`, its shape tables read from buffers when large
+/// An emitter for `program` as a compute program's, run as waves of size
+/// `wave` given `regions` memory regions, sharing functions whatever its
+/// size when `share_always`, its shape tables read from buffers when large
 /// (`crate::STATIC_SHAPE_BYTES`).
-fn compute_emitter(program: &[u32], share_always: bool, regions: usize) -> Emitter<'_> {
-    let mut emitter = Emitter::new(program, LANES);
+fn compute_emitter(program: &[u32], wave: Wave, share_always: bool, regions: usize) -> Emitter<'_> {
+    let mut emitter = Emitter::whole(program, wave);
     emitter.writable = true;
     emitter.regions = regions;
     emitter.gather_assumed = Some(anaconda_wave::image::FAR_DEPTH);
@@ -266,7 +278,9 @@ impl Lowered {
     /// ([`DrawError::ComputeImage`]): the image is bound for the pixel
     /// stage only. A gather reads no image, so it is not refused here.
     /// Refused for a group of no threads or of more than [`COMPUTE_GROUP_WAVES`]
-    /// waves' ([`DrawError::GroupThreads`]).
+    /// waves' ([`DrawError::GroupThreads`]), and for a form of waves of
+    /// another size than the program was lowered for
+    /// ([`DrawError::WaveSize`]).
     pub fn compute_waves(&self, form: impl Into<GroupForm>) -> Result<String, DrawError> {
         let form = form.into();
         let threads = form.threads_in_all();
@@ -279,10 +293,14 @@ impl Lowered {
         if !(1..=COMPUTE_GROUP_WAVES * GROUP_THREADS).contains(&threads) {
             return Err(DrawError::GroupThreads(threads));
         }
-        let waves = threads.div_ceil(LANES);
+        let lanes = self.layout.lanes();
+        if form.wave.lanes() != lanes {
+            return Err(DrawError::WaveSize(lanes));
+        }
+        let waves = form.waves();
         let grouped = waves > 1 || self.shares_group;
         // The last wave's lanes: every other wave's are whole.
-        let exec = launch_exec(threads - (waves - 1) * LANES);
+        let exec = launch_exec(threads - (waves - 1) * lanes);
         let mut text = self.head.clone();
         for (name, value) in [
             ("LAUNCH_DWORDS", SLOTS as u32),
@@ -434,6 +452,11 @@ if (group_sgpr + {}u <= SGPRS)
     /// the waves are `[fastopt]`, as `run()`'s is, so `run()`, called
     /// once, is not unrolled into copies.
     fn group_main(&self, form: &GroupForm) -> String {
+        // The high dword of a wave of 32 lanes is 0 in every wave.
+        let exec_high = match form.wave {
+            Wave::Wave32 => "LAUNCH_EXEC_HIGH",
+            Wave::Wave64 => "last ? LAUNCH_EXEC_HIGH : WHOLE_EXEC",
+        };
         let mut text = String::from(
             "
 // Launches wave `w` of the pass's group `group_x` at its state.
@@ -446,10 +469,7 @@ bool last = w + 1u == GROUP_WAVES;
         text += &self.launch_statements(
             form,
             "group_x",
-            [
-                "last ? LAUNCH_EXEC_LOW : WHOLE_EXEC",
-                "last ? LAUNCH_EXEC_HIGH : WHOLE_EXEC",
-            ],
+            ["last ? LAUNCH_EXEC_LOW : WHOLE_EXEC", exec_high],
             "w * LANES + lane",
         );
         text += "st(STATUS, RUNNING);

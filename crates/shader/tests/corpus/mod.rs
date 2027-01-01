@@ -9,10 +9,10 @@ pub mod compute;
 pub mod mesh;
 
 use anaconda_measure::{Hatch, HatchTally};
-use anaconda_rdna::{decode_wave, Wave};
+use anaconda_rdna::{decode_wave, Instruction, Wave};
 use anaconda_shader::{
-    lower, lower_compute, lower_fetching, lower_lane, lower_lane_fetching, lower_lane_with,
-    memory_image, LaneLaunch, Lowered, Region, Stop,
+    lower, lower_compute_sized, lower_fetching, lower_lane, lower_lane_fetching, lower_lane_with,
+    lower_sized, memory_image, LaneLaunch, Lowered, Region, Stop, COMPUTE_REGIONS_FIRST,
 };
 use anaconda_wave::fetch::{Buffer, Fetch, Fetching, Format, Input, FLOAT_BYTES};
 use anaconda_wave::input::Param;
@@ -22,6 +22,8 @@ use anaconda_wave::{Error, Refusal, Wave64, HALF_LANES, LANES, SGPRS, VGPRS};
 
 /// The interpreter's tests: each `&[0x...]` in them is one instruction.
 const INTERPRETER_TESTS: &str = include_str!("../../../wave/src/tests.rs");
+/// Its tests of a wave of 32 lanes, read the same.
+const NARROW_TESTS: &str = include_str!("../../../wave/src/tests/narrow.rs");
 /// `s_endpgm`.
 const ENDPGM: u32 = 0xbf81_0000;
 /// More steps than any program here takes, but the one that never ends.
@@ -1136,7 +1138,69 @@ pub const FLOWS: &[&[u32]] = &[
 /// Every program: each instruction of the interpreter's tests followed by
 /// `s_endpgm`, then [`FLOWS`].
 pub fn programs() -> Vec<Vec<u32>> {
-    let mut programs: Vec<Vec<u32>> = INTERPRETER_TESTS
+    let mut programs = instructions_of(INTERPRETER_TESTS);
+    programs.extend(FLOWS.iter().map(|flow| flow.to_vec()));
+    programs
+}
+
+/// The branches on VCC in both senses, each over a write of 1, and the
+/// operand that reads the same: s_cbranch_vccz 1; s_mov_b32 s0, 1;
+/// s_cbranch_vccnz 1; s_mov_b32 s1, 1; s_mov_b32 s2, src_vccz.
+const VCC_BRANCHES: [u32; 6] = [
+    0xbf86_0001,
+    0xbe80_0381,
+    0xbf87_0001,
+    0xbe81_0381,
+    0xbe82_03fb,
+    ENDPGM,
+];
+
+/// The programs run in waves of 32 lanes as well: each of [`programs`]
+/// with an instruction that is another in such a wave ([`sized`]), and of
+/// the interpreter's own tests of one.
+pub fn narrow_programs() -> Vec<Vec<u32>> {
+    let mut narrow = programs();
+    narrow.retain(|program| sized(program));
+    narrow.extend(instructions_of(NARROW_TESTS));
+    narrow.push(VCC_BRANCHES.to_vec());
+    narrow.sort();
+    narrow.dedup();
+    narrow
+}
+
+/// Whether an instruction of `program`, run from dword 0 until a word does
+/// not decode, is not the same in waves of 32 lanes and of 64
+/// (docs/shader-draw-form.md §12.4 step 88): it decodes in one alone, it
+/// has other operands, it is refused otherwise, or what it does is by the
+/// wave's lanes.
+pub fn sized(program: &[u32]) -> bool {
+    const BY_LANES: [&str; 5] = [
+        "vccz",
+        "vccnz",
+        "v_readlane",
+        "v_writelane",
+        "permute_b32", // ds_permute_b32 and ds_bpermute_b32
+    ];
+    let differ = |wide: &Instruction, narrow: &Instruction| {
+        wide.operands != narrow.operands
+            || Wave64::refusal(wide) != Wave64::refusal(narrow)
+            || BY_LANES.iter().any(|name| wide.to_string().contains(name))
+    };
+    let mut at = 0;
+    loop {
+        let read = |wave| decode_wave(program, at, wave);
+        match (read(Wave::Wave64), read(Wave::Wave32)) {
+            (Ok((wide, dwords)), Ok((narrow, _))) if !differ(&wide, &narrow) => at += dwords,
+            (Err(_), Err(_)) => return false,
+            _ => return true,
+        }
+    }
+}
+
+/// Each instruction a file of the interpreter's tests lists, followed by
+/// `s_endpgm`.
+fn instructions_of(tests: &str) -> Vec<Vec<u32>> {
+    let mut programs: Vec<Vec<u32>> = tests
         .split("&[")
         .skip(1)
         .filter_map(|rest| {
@@ -1156,7 +1220,6 @@ pub fn programs() -> Vec<Vec<u32>> {
         .collect();
     programs.sort();
     programs.dedup();
-    programs.extend(FLOWS.iter().map(|flow| flow.to_vec()));
     programs
 }
 
@@ -1524,6 +1587,18 @@ pub fn worlds() -> Vec<Wave64> {
         .collect()
 }
 
+/// The [`worlds`] as waves of size `wave`: those of 32 lanes launch the low
+/// half of each, and keep both halves of its VCC, whose upper one is then
+/// a register of its own.
+pub fn worlds_of(wave: Wave) -> Vec<Wave64> {
+    let mut worlds = worlds();
+    for world in &mut worlds {
+        (world.wave, world.launched) = (wave, wave.lanes());
+        world.exec &= u64::MAX >> (LANES - wave.lanes());
+    }
+    worlds
+}
+
 /// The lanes of each world that are also run alone, as a draw runs a
 /// vertex or a pixel: the ends of both halves and lanes between, active in
 /// some worlds and not in others.
@@ -1553,15 +1628,15 @@ fn writes(program: &[u32]) -> bool {
 }
 
 /// The programs of [`programs`] a compute program's lowering
-/// ([`lower_compute`]) runs otherwise than the other forms.
+/// ([`lower_compute_sized`]) runs otherwise than the other forms.
 pub fn writing_programs() -> Vec<Vec<u32>> {
     programs().into_iter().filter(|p| writes(p)).collect()
 }
 
-/// The worlds as a compute program's waves: [`worlds`] given writable
-/// memory.
-pub fn writable_worlds() -> Vec<Wave64> {
-    let mut worlds = worlds();
+/// The worlds as a compute program's waves of size `wave`:
+/// [`worlds_of`] given writable memory.
+pub fn writable_worlds(wave: Wave) -> Vec<Wave64> {
+    let mut worlds = worlds_of(wave);
     for world in &mut worlds {
         world.writable = true;
     }
@@ -1576,7 +1651,7 @@ pub fn writing_outcomes() -> (Vec<Result<(), Refusal>>, u64) {
     let mut outcomes = Vec::new();
     let mut chosen = 0;
     for program in writing_programs() {
-        for mut wave in writable_worlds() {
+        for mut wave in writable_worlds(Wave::Wave64) {
             outcomes.push(match interpreted(&mut wave, &program, None) {
                 Ok(_) => Ok(()),
                 Err(Error::Refused { refusal, .. }) => Err(refusal),
@@ -1595,19 +1670,20 @@ pub fn writing_outcomes() -> (Vec<Result<(), Refusal>>, u64) {
 pub trait RunWriting: FnMut(&Lowered, &[u32], &[u32], &[u32]) -> (Vec<u32>, Vec<u32>) {}
 impl<F: FnMut(&Lowered, &[u32], &[u32], &[u32]) -> (Vec<u32>, Vec<u32>)> RunWriting for F {}
 
-/// Runs each of [`writing_programs`] lowered as a compute program
-/// ([`lower_compute`]) on each writable world, each world alone with its
-/// own copy of the memory, and compares the wave as [`check_all`] does
-/// and the memory dword for dword with the interpreter's.
+/// Runs each of `programs` lowered as a compute program of waves of size
+/// `wave` ([`lower_compute_sized`]) on each writable world, each world
+/// alone with its own copy of the memory, and compares the wave as
+/// [`check_all`] does and the memory dword for dword with the
+/// interpreter's.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn check_writing(programs: &[Vec<u32>], mut run: impl RunWriting) {
+pub fn check_writing(programs: &[Vec<u32>], wave: Wave, mut run: impl RunWriting) {
     let memory = memory();
     let image = memory_image(&memory);
     let region = Region::of(&memory);
     for program in programs {
         let program = program.clone();
-        let lowered = lower_compute(&program, STEP_LIMIT);
-        for (index, world) in writable_worlds().into_iter().enumerate() {
+        let lowered = lower_compute_sized(&program, wave, COMPUTE_REGIONS_FIRST, STEP_LIMIT);
+        for (index, world) in writable_worlds(wave).into_iter().enumerate() {
             let mut written = Vec::new();
             let mut alone =
                 |lowered: &Lowered, before: &[u32], image: &[u32], launch: &[u32], _| {
@@ -1867,6 +1943,19 @@ pub fn check_all(programs: &[Vec<u32>], mut run: impl Run) {
         check(&wave_form, program, &whole, &image, region, None, &mut run);
         let lane_form = lower_lane(program, STEP_LIMIT);
         check(&lane_form, program, &alone, &image, region, None, &mut run);
+    }
+}
+
+/// As [`check_all`], of whole waves of 32 lanes ([`worlds_of`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn check_narrow(programs: &[Vec<u32>], mut run: impl Run) {
+    let whole = worlds_of(Wave::Wave32);
+    let memory = memory();
+    let image = memory_image(&memory);
+    let region = Region::of(&memory);
+    for program in programs {
+        let lowered = lower_sized(program, Wave::Wave32, STEP_LIMIT);
+        check(&lowered, program, &whole, &image, region, None, &mut run);
     }
 }
 

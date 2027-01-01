@@ -41,6 +41,20 @@ fn container(program: &[u32]) -> Vec<u8> {
     container_of(&fssm(&[PIXEL_STAGE], &code(program)))
 }
 
+/// `container`, its stage record marked `mark` where one of a program for
+/// waves of 32 lanes holds [`WAVE_32_MARK`].
+fn marked(container: &[u8], mark: u32) -> Vec<u8> {
+    let dxil = part(container, DXIL_TAG, "").unwrap().unwrap();
+    let rows = block_rows(dxil).unwrap();
+    let packed = block(dxil, rows, XDAT_PACKED_SHADER, "");
+    let mut shader = unpack(packed.unwrap().unwrap()).unwrap();
+    let at = FSSM_HEADER + RECORD_AT + USER_SGPRS_AT;
+    let field = u32_at(&shader, at, "").unwrap();
+    put(&mut shader, at, field & !LOW_HALF | mark);
+    let psv0 = part(container, PSV0_TAG, "").unwrap().unwrap();
+    container_with_psv0(&shader, psv0)
+}
+
 /// `container` with the dword at `at` of its first `needle` replaced.
 fn with_dword(mut container: Vec<u8>, needle: &[u8], at: usize, value: u32) -> Vec<u8> {
     let found = container
@@ -1887,7 +1901,8 @@ fn a_named_slot_the_program_reads_no_buffer_from_is_a_non_buffer_slot() {
         )
         .unwrap();
         assert_eq!(made.table_slots, [(0, 0), (0, 2)]);
-        non_buffer_slots(&made.program, &made.launch, &made.table_slots)
+        let (launch, table_slots) = (&made.launch, &made.table_slots);
+        non_buffer_slots(&made.program, made.group.wave, launch, table_slots)
     };
     let store_at = |offset| [&table_v_sharp(offset)[..], &STORE_S8].concat();
     let sample = [&TABLE_T_SHARP_SLOT_2[..], &SAMPLE_S8].concat();
@@ -1928,7 +1943,12 @@ fn a_gather_s_slot_is_a_non_buffer_slot_and_its_entry_assumes_the_depth() {
     let gather = [&TABLE_T_SHARP_SLOT_2[..], &GATHER_S8, &store].concat();
     let entry = made(&gather).unwrap();
     assert_eq!(
-        non_buffer_slots(&entry.program, &entry.launch, &entry.table_slots),
+        non_buffer_slots(
+            &entry.program,
+            entry.group.wave,
+            &entry.launch,
+            &entry.table_slots
+        ),
         [(0, 2)]
     );
     assert!(entry.depth_assumed);
@@ -2026,23 +2046,15 @@ fn a_compute_program_is_refused_by_the_first_reason_in_order() {
         matches!(&refused, Err(ComputeNotMade::Undescribed(why)) if why.starts_with("launch word not read: ")),
         "{refused:?}"
     );
-    // A group of more than one dimension marked as of waves of 32 lanes;
-    // one in x alone is still made.
-    let mut marked = record.clone();
-    put(&mut marked, USER_SGPRS_AT, 10 << HIGH_HALF_SHIFT | 0x20);
-    let shader = fssm_with(&[COMPUTE_TEST_SLOT], &marked, &code, &tail);
-    let of = |threads| {
-        entry_as_refused(&container_with_psv0(
-            &shader,
-            &psv0(PSV0_INFO_SIZE, threads),
-        ))
-        .map(|_| ())
-    };
-    for threads in [[8, 8, 1], [8, 1, 8]] {
-        let why = format!("{threads:?} threads a group marked 0x20, waves of 32 lanes");
-        assert_eq!(of(threads), Err(undescribed(&why)));
+    // A mark of no known wave size: what a fetching vertex record holds,
+    // and the known one with another bit.
+    for (mark, said) in [(0x4, "0x4"), (0x21, "0x21")] {
+        let container = marked(&compute_container(&[ENDPGM], &one_wave), mark);
+        assert_eq!(
+            entry_as_refused(&container),
+            Err(undescribed(&format!("marked {said}, no known wave size")))
+        );
     }
-    assert_eq!(of([64, 1, 1]), Ok(()));
     // Launch rows not read: a row kind no table has.
     let mut bad_row = tail.clone();
     bad_row[..DWORD].copy_from_slice(&0x7fu32.to_le_bytes());
@@ -2078,6 +2090,7 @@ fn a_group_of_any_dimensions_gets_the_launch_its_record_asks_for() {
         );
         let made = compute_entry(&container, StepLimits::BUILT_IN).unwrap();
         let group = GroupForm {
+            wave: Wave::Wave64,
             threads: threads.map(|n| n as usize),
             thread_numbers: numbers as usize,
             group_numbers: [0, 1, 2].map(|axis| groups >> axis & 1 != 0),
@@ -2086,6 +2099,102 @@ fn a_group_of_any_dimensions_gets_the_launch_its_record_asks_for() {
         assert_eq!(made.waves_a_group, waves, "{threads:?}");
         assert_eq!(made.hlsl, lowered.compute_waves(group).unwrap());
     }
+}
+
+/// `v_cmp_lt_u32_e64 s3, 15, v0` in a wave of 32 lanes. In one of 64 its
+/// mask is two SGPRs, and a pair does not start at s3.
+const COMPARE_TO_S3: [u32; 2] = [0xd4c1_0003, 0x0002_008f];
+
+/// What this proves (§12.4 step 88): a record marked as of waves of 32
+/// lanes gets, in any dimensions, entries and surveys of such waves.
+#[test]
+fn a_marked_compute_program_is_read_and_made_as_waves_of_32_lanes() {
+    let program = [&COMPARE_TO_S3[..], &[ENDPGM]].concat();
+    let regions = crate::COMPUTE_REGIONS_FIRST;
+    let narrow =
+        |regions| crate::lower_compute_sized(&program, Wave::Wave32, regions, COMPUTE_STEP_LIMIT);
+    let lowered = narrow(regions);
+    assert_eq!(lowered.stops(), []);
+    for (threads, waves) in [
+        ([1, 1, 1], 1),
+        ([32, 1, 1], 1),
+        ([33, 1, 1], 2),
+        ([64, 1, 1], 2),
+        ([8, 8, 1], 2),
+        ([8, 1, 8], 2),
+        ([16, 16, 1], 8),
+    ] {
+        let whole = compute_container(&program, &psv0(PSV0_INFO_SIZE, threads));
+        let made = entry_as_refused(&marked(&whole, WAVE_32_MARK)).unwrap();
+        let group = GroupForm {
+            wave: Wave::Wave32,
+            threads: threads.map(|n| n as usize),
+            ..1.into()
+        };
+        assert_eq!(made.group, group);
+        assert_eq!(made.waves_a_group, waves, "{threads:?}");
+        assert_eq!(made.wave_dwords, lowered.layout.wave_dwords());
+        assert_eq!(made.stops, []);
+        assert_eq!(made.hlsl, lowered.compute_waves(group).unwrap());
+        // The wide entry, made later from what the entry keeps.
+        assert_eq!(
+            compute_entry_wide(&made.program, made.group, made.step_limit),
+            Ok(narrow(crate::COMPUTE_REGIONS).compute_waves(group).unwrap())
+        );
+        // Without the mark it stops at the compare.
+        assert_eq!(entry_as_refused(&whole).unwrap().stops.len(), 1);
+    }
+    let one_wave = compute_container(&program, &psv0(PSV0_INFO_SIZE, [32, 1, 1]));
+    let marked_wave = |mark| {
+        read(&marked(&one_wave, mark))
+            .unwrap()
+            .evidence
+            .marked_wave()
+    };
+    assert_eq!(marked_wave(0), Ok(Wave::Wave64));
+    assert_eq!(marked_wave(WAVE_32_MARK), Ok(Wave::Wave32));
+    // Its report lowers and surveys it so too; one of no known size as
+    // waves of 64.
+    let reported = |container: &[u8]| report(container, true);
+    let (line, more) = reported(&marked(&one_wave, WAVE_32_MARK));
+    assert!(
+        line.ends_with("2 instructions lowered, runs whole"),
+        "{line}"
+    );
+    assert!(more[0].ends_with("2 instructions reached"), "{}", more[0]);
+    for unmarked in [one_wave.clone(), marked(&one_wave, 0x4)] {
+        let (line, more) = reported(&unmarked);
+        assert!(line.ends_with("stops at: v_cmp_lt_u32_e64 x1"), "{line}");
+        assert!(
+            more[0].contains("| stops: v_cmp_lt_u32_e64 x1"),
+            "{}",
+            more[0]
+        );
+    }
+}
+
+#[test]
+fn the_slots_of_a_marked_program_are_read_as_waves_of_32_lanes() {
+    // A table at s4 naming slots 0 and 2; the compare to s3, then a store
+    // through slot 2.
+    let rows = [[3, 0, 1, 0, 4], [3, 0x10, 1, 0, 4], [0, 0, 1, 0, 0x105]];
+    let store = [
+        &COMPARE_TO_S3[..],
+        &table_v_sharp(0x40),
+        &STORE_S8,
+        &[ENDPGM],
+    ]
+    .concat();
+    let whole = compute_container_with_rows(&store, 6, &rows);
+    let narrow = marked(&whole, WAVE_32_MARK);
+    let slots = |container: &[u8]| compute_writes(container, 0x100).slots;
+    assert_eq!(slots(&narrow), only(0, 1 << 2));
+    assert_eq!(slots(&marked(&whole, 0x4)), Err(WritesUnknown::NotRead));
+    assert_ne!(slots(&whole), slots(&narrow), "a pair from s3 writes s4");
+    let made = entry_as_refused(&narrow).unwrap();
+    let passed_over = |wave| non_buffer_slots(&made.program, wave, &made.launch, &made.table_slots);
+    assert_eq!(passed_over(made.group.wave), [(0, 0)]);
+    assert_ne!(passed_over(Wave::Wave64), [(0, 0)]);
 }
 
 #[test]
@@ -2111,6 +2220,16 @@ fn a_compute_launch_line_says_the_threads_rows_and_launch_made_or_not() {
     let line = word(launch_word(10, 0b101, 3));
     assert!(
         line.ends_with(", group numbers \"xz\", thread numbers \"xyz\""),
+        "{line}"
+    );
+    let line = compute_launch_line(&marked(&container, WAVE_32_MARK));
+    assert!(
+        line.contains(", thread numbers \"x\", waves of 32 lanes, PSV0 info"),
+        "{line}"
+    );
+    let line = compute_launch_line(&marked(&container, 0x4));
+    assert!(
+        line.contains(", launch not followed: marked 0x4, no known wave size, PSV0 info"),
         "{line}"
     );
     let line = word(launch_word(9, 1, 1));

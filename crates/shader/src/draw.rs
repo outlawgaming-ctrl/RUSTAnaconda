@@ -216,6 +216,10 @@ pub enum DrawError {
     /// The compute entry was asked for a group of no threads, or of more
     /// than one wave's (`anaconda_wave::compute::GROUP_THREADS`).
     GroupThreads(usize),
+    /// The compute entry was asked for groups of waves of another size than
+    /// the program was lowered for, which is waves of this many lanes: its
+    /// lane masks are of that size.
+    WaveSize(usize),
 }
 
 impl fmt::Display for DrawError {
@@ -262,6 +266,12 @@ impl fmt::Display for DrawError {
                 "a compute group of {threads} threads, not 1 to {}",
                 anaconda_wave::compute::GROUP_THREADS
             ),
+            DrawError::WaveSize(lanes) => {
+                write!(
+                    f,
+                    "lowered for waves of {lanes} lanes, asked for another size"
+                )
+            }
         }
     }
 }

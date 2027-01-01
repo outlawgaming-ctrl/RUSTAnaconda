@@ -421,7 +421,7 @@ fn the_scalar_operations_that_read_scc_are_the_tables() {
 
 /// The state on entry to each case of the program of `parts`.
 fn states(parts: &[&[u32]]) -> BTreeMap<usize, State> {
-    let cases = reach(&mut Emitter::surveying(&parts.concat()));
+    let cases = reach(&mut Emitter::surveying(&parts.concat(), Wave::Wave64));
     flow(&cases, &BTreeMap::new())
 }
 
@@ -459,7 +459,7 @@ fn a_program_that_only_jumps_forward_takes_each_case_up_once() {
         program.extend([SKIP_TWO, &one, JUMP_ONE, &two].concat());
     }
     program.extend(ENDPGM);
-    let cases = reach(&mut Emitter::surveying(&program));
+    let cases = reach(&mut Emitter::surveying(&program, Wave::Wave64));
     let (states, steps) = flow_steps(&cases, &BTreeMap::new());
     assert_eq!(steps, cases.len());
     let end = &states[&(program.len() - 1)];

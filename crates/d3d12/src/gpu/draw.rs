@@ -1147,6 +1147,7 @@ impl ComputeFacts {
         self.surveyed.get_or_init(|| {
             anaconda_shader::container::non_buffer_slots(
                 &self.program,
+                self.group.wave,
                 &self.launch,
                 &self.table_slots,
             )

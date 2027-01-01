@@ -312,13 +312,17 @@ pub enum Hatch {
     /// lanes along x, then y, then z, and the threads a group read from the
     /// container's `PSV0` part. Those facts follow public descriptions of
     /// the GPU family, not a console capture; the order of the threads in
-    /// the lanes is not in the document the rest is from. The
-    /// launch rows starting at s4 (compute replay plan D) are read off the
-    /// title's compute programs' code, not a capture either. The lanes
-    /// past a partial group's threads hold their lane number in `v0` (in a
-    /// group of more than one dimension, numbers as a thread's) and
-    /// zero or the head's values elsewhere, and run if the program widens
-    /// EXEC; the hardware leaves their state undefined.
+    /// the lanes is not in the document the rest is from. A wave is of 32
+    /// lanes when the program's record is marked with 0x20 at +0x14 and of
+    /// 64 when with 0 (§12.4 step 88). No document names that mark: it is a
+    /// correlation of run 334, where each of the 551 compute programs that
+    /// stopped at a 32-bit EXEC operation has it and no program without it
+    /// stopped at one. The launch rows starting at s4 (compute replay plan
+    /// D) are read off the title's compute programs' code, not a capture
+    /// either. The lanes past a partial group's threads hold their lane
+    /// number in `v0` (in a group of more than one dimension, numbers as a
+    /// thread's) and zero or the head's values elsewhere, and run if the
+    /// program widens EXEC; the hardware leaves their state undefined.
     /// Counted once per such dispatch. Removed when a console capture
     /// shows a compute wave's launch registers.
     ComputeLaunchAssumed,

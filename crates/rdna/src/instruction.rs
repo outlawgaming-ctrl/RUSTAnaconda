@@ -122,6 +122,14 @@ impl Wave {
             Wave::Wave64 => 2,
         }
     }
+
+    /// Lanes in a wave.
+    pub fn lanes(self) -> usize {
+        match self {
+            Wave::Wave32 => 32,
+            Wave::Wave64 => 64,
+        }
+    }
 }
 
 /// SDWA (sub-dword addressing) fields of a VOP1, VOP2 or VOPC instruction.
