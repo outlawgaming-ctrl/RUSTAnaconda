@@ -950,10 +950,10 @@ pub fn draw_entries(
 /// reads its vertices itself, and for code that is not read, whose entry
 /// says why.
 pub fn vertex_inputs(code: &[u8], mesh: bool) -> Result<Option<VertexInputs>, InputRefusal> {
-    match read(code) {
-        Ok(shader) if !mesh => shader.evidence.vertex_inputs(),
-        _ => Ok(None),
+    if mesh {
+        return Ok(None);
     }
+    read(code).map_or(Ok(None), |shader| shader.evidence.vertex_inputs())
 }
 
 /// The vertex half of [`draw_entries`]: the entry of the vertex

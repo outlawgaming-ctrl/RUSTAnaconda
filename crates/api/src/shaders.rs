@@ -385,8 +385,8 @@ pub(crate) fn title_write(address: u64, bytes: &[u8]) -> bool {
 
 /// The SHA-256 of a shader's code, which keys the caches of what was made
 /// from it (docs/design.md §2.5, step 66), so a cache holds 32 bytes for
-/// each code and not a copy of the code. Only a draw half whose text may
-/// be dropped keeps a copy, once for every half of it ([`kept_code`]).
+/// each code and not a copy of the code. The code of a described pipeline
+/// is kept once for the run beside them ([`kept_code`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct CodeHash([u8; 32]);
 
@@ -1372,45 +1372,53 @@ fn asked(number: usize) -> Result<(Arc<Pair>, State, bool), String> {
     Ok((Arc::clone(&described.pair), described.state.clone(), first))
 }
 
+/// Makes `description`'s host pipeline with `make`: lowers its entries
+/// when no other of its pair has, on the calling thread, and gives `say`
+/// its draw line the first time.
+fn make_described(
+    description: usize,
+    make: &mut dyn FnMut(&DrawPipeline<'_>) -> Result<usize, String>,
+    say: &mut dyn FnMut(&str),
+) -> Result<usize, String> {
+    // Copied out, so the host lowers and compiles with the lock free.
+    let (pair, state, first) = asked(description)?;
+    let carried = state
+        .carried
+        .as_ref()
+        .map_err(|e| format!("state not carried: {e}"))?;
+    let entries = pair.entries().map_err(|why| said_of(pair.mesh, why))?;
+    if first {
+        say(&draw_said(&pair, entries, description, &state, carried));
+    }
+    let fetch = fetch_facts(entries.0.fetch.as_ref());
+    let unwritten = unwritten(entries, &state);
+    if entries.1.is_some() && dual_source(&carried.blend) && unwritten.contains(&1) {
+        return Err("state not carried: dual-source blend with no second colour".into());
+    }
+    let carried = unwritten_masked(carried, &unwritten);
+    let geometry = geometry(entries, &state).map_err(|e| format!("geometry not made: {e}"))?;
+    let geometry = geometry.map(|g| Arc::new(ShaderText::new(g)));
+    let stop_names = [
+        entries.0.stop_names(),
+        entries.1.as_ref().map_or_else(Vec::new, |p| p.stop_names()),
+    ];
+    make(&draw_pipeline(
+        entries,
+        geometry.as_ref(),
+        &state,
+        &carried,
+        fetch.as_ref(),
+        &stop_names,
+    ))
+}
+
 impl Descriptions for Described {
-    /// Lowers the description's entries when no other of its pair has, on
-    /// the calling thread, and logs its draw line the first time.
     fn make(
         &self,
         description: usize,
         make: &mut dyn FnMut(&DrawPipeline<'_>) -> Result<usize, String>,
     ) -> Result<usize, String> {
-        // Copied out, so the host lowers and compiles with the lock free.
-        let (pair, state, first) = asked(description)?;
-        let carried = state
-            .carried
-            .as_ref()
-            .map_err(|e| format!("state not carried: {e}"))?;
-        let entries = pair.entries().map_err(|why| said_of(pair.mesh, why))?;
-        if first {
-            let line = draw_said(&pair, entries, description, &state, carried);
-            eprintln!("[shader] {line}");
-        }
-        let fetch = fetch_facts(entries.0.fetch.as_ref());
-        let unwritten = unwritten(entries, &state);
-        if entries.1.is_some() && dual_source(&carried.blend) && unwritten.contains(&1) {
-            return Err("state not carried: dual-source blend with no second colour".into());
-        }
-        let carried = unwritten_masked(carried, &unwritten);
-        let geometry = geometry(entries, &state).map_err(|e| format!("geometry not made: {e}"))?;
-        let geometry = geometry.map(|g| Arc::new(ShaderText::new(g)));
-        let stop_names = [
-            entries.0.stop_names(),
-            entries.1.as_ref().map_or_else(Vec::new, |p| p.stop_names()),
-        ];
-        make(&draw_pipeline(
-            entries,
-            geometry.as_ref(),
-            &state,
-            &carried,
-            fetch.as_ref(),
-            &stop_names,
-        ))
+        make_described(description, make, &mut |line| eprintln!("[shader] {line}"))
     }
 
     /// Gives the host what lowers compute program `program`'s entry, once:
@@ -2674,7 +2682,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_description_s_draw_line_is_for_the_first_that_asks_for_it() {
+    fn a_description_s_draw_line_is_said_by_the_first_that_makes_it() {
         static CODE: [u8; 8] = *b"lineonce";
         let entry = || Held::new(handing_on("entry", None));
         seed(
@@ -2684,11 +2692,16 @@ pub(crate) mod tests {
             None,
             entries(entry(), Some(entry())),
         );
-        let number = bound(graphics_stream(&CODE, FLOAT4, 0))
+        let number = bound(carried_stream(graphics_stream(&CODE, FLOAT4, 0)))
             .expect("numbered")
             .description;
-        let first = || asked(number).expect("numbered").2;
-        assert_eq!([first(), first(), first()], [true, false, false]);
+        let mut lines = Vec::new();
+        for host in [7, 8] {
+            let mut say = |line: &str| lines.push(line.to_string());
+            let made = make_described(number, &mut |_| Ok(host), &mut say);
+            assert_eq!(made, Ok(host));
+        }
+        assert_eq!(lines, [draw_line_of(number)]);
         assert!(asked(usize::MAX).is_err());
     }
 
