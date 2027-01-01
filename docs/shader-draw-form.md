@@ -299,8 +299,9 @@ compiled, not run here; they run on Windows CI. Not run in the game.
   fetch 2a: compiled and unit tested, and the game census counts its
   refusals). `input::plan` joins the record to the pipeline's input
   layout by semantic name, without case, and index (vertex fetch 2b),
-  for formats 6, 16, 28 and 30 (6c, from run 116) on one slot at offsets that are multiples of
-  4, and refuses by name otherwise. Compiled and unit tested, not run in
+  for formats 6, 16, 28 and 30 (6c, from run 116), and 2, 10 and 41
+  (§12.4 step 96), on one slot at offsets that are multiples of 4, and
+  refuses by name otherwise. Compiled and unit tested, not run in
   the game.
 - **Vertex fetch (vertex fetch 6b, lowering built; the api passes the
   layout from vertex fetch 7a).** Given the pipeline's input layout, `container::draw_entries`
@@ -312,7 +313,8 @@ compiled, not run here; they run on Windows CI. Not run in the game.
   header (§9.6), each used component written to its VGPR (v4 on, as the
   record says; the others keep their launch value), a float as it is and
   a normalised byte through a table of the interpreter's 256 bit patterns,
-  so no float arithmetic runs in HLSL, and an unsigned byte zero-extended. Then the link token goes to s[4:5]
+  so no float arithmetic runs in HLSL, an unsigned byte zero-extended, and
+  a half float widened as `v_cvt_f32_f16` widens it (§12.4 step 96). Then the link token goes to s[4:5]
   and the wave goes on at dword 1. A lane whose index is past the
   buffer's last vertex stops the wave with `FETCH_RANGE`, a dword not
   given with `NOT_GIVEN`, and, in a wave launched with lane 0 alone, a
@@ -8928,9 +8930,9 @@ compute, and drawn from what the waves exported.
     them. Each of these was seen failing without its rule. Joined with steps
     82 and 86, the mesh waves' T# there lies in their third region, and a
     dispatch that gets a host list of its own after that draw reads a texture
-    loaded for it while the draw's list was still open. Both ran in a container
-    with the real FXC on a software adapter, not yet on WARP, and were seen
-    failing there, with the T# looked for in the first two regions and with the
+    loaded for it while the draw's list was still open. Both run on
+    WARP in Windows CI, and were seen failing in a container, with the real
+    FXC on a software adapter, with the T# looked for in the first two regions and with the
     image heap set on an execute's first list only. Not proven by a test: the
     sRGB and SNORM forms on a device (their numbers are), what
     `ANACONDA_DRAW_PROBE` says of a loaded texture, and that the library's
@@ -9125,3 +9127,38 @@ compute, and drawn from what the waves exported.
     refused), and the next stop of the programs that held them. The `stops
     at:` lines still name both, for a NaN or a denormal read, as they name
     every float opcode.
+
+96. Built, three more formats of a vertex input. A vertex program's fetch is
+    written by the host (§4) and read four formats; another one refused the
+    whole fetch, and the program stopped at its first dword. In run 334 that
+    is 48 draw entry lines, of four input layouts: one or two inputs of four
+    half floats (DXGI format 10), of four floats (format 2), and one of these
+    with an input of one float (format 41). In 19 of them the
+    pipeline was made with no entry that runs: 11 with colour targets, 8 of
+    depth alone.
+
+    Four floats and one are fetched as two and three are, bit by bit. Four
+    half floats are two dwords, x in the low word of the first. Each word is
+    widened by the function of `v_cvt_f32_f16` (step 85), in the interpreter
+    and in the lowered text. That is exact, but for a NaN, which that opcode
+    is taken to make quiet: `Hatch::VertexFetchAssumed`, which every made
+    fetching draw counts, names it now. The log's line of vertex 0 says half
+    floats as numbers. The text of a program without such an input is as it
+    was, byte for byte. No switch and no new hatch.
+
+    Left out, and refused by name as before: every other format, an input on
+    a second vertex buffer (`Slots`, four lines of run 334), and an offset
+    that is not a multiple of 4.
+
+    **Proof:** unit tests without the game: each word of the two dwords, a
+    denormal and a NaN among them, used and unused; the components and bytes
+    of each format; the lowered text with each mix of kinds; and the line of
+    vertex 0. Seen failing, one rule at a time, 11 in all. On a software
+    adapter in a container: the lowered fetch of the corpus, whose second
+    plan now ends in an input of half floats, leaves the interpreter's bits
+    in whole waves and in lanes alone, compiled by glslang and by FXC. The
+    same test runs on WARP in Windows CI, not yet with that plan. Not run in the game.
+
+    **To read from the next run:** `fetch refused:`, in which `Format` may be
+    left for no layout of run 334, and the vertex 0 lines of the new inputs,
+    whose numbers should be those of a position.

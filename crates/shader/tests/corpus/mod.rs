@@ -1765,8 +1765,9 @@ pub const FETCH_PROGRAMS: [&[u32]; 2] = [&[CALL, ENDPGM], &[CALL, READ_V4, ENDPG
 /// §4), which the lowered fetch reads.
 const VERTEX_INDEX: u8 = 0;
 /// The test vertex: three floats at 0 to v4-v6, four normalised (or
-/// unsigned) bytes at 12 to v8-v11 and two floats at 16 to v12-v13, every format the fetch
-/// reads (design vertex-fetch.md F5).
+/// unsigned) bytes at 12 to v8-v11, and two floats at 16 to v12-v13 or four
+/// half floats there to v12-v15: each way the fetch reads a component
+/// (design vertex-fetch.md F5).
 const STRIDE: u32 = 24;
 /// The vertices of each test buffer.
 const VERTICES: u32 = 8;
@@ -1774,9 +1775,9 @@ const VERTICES: u32 = 8;
 /// given.
 const GIVEN_VERTICES: u64 = 2;
 
-/// The fetches: every format with every component used, and with some
-/// components unused; the bytes normalised in the first, unsigned in the
-/// second.
+/// The fetches: every component used, and some unused; the bytes normalised
+/// and the last input floats in the first, the bytes unsigned and the last
+/// input half floats in the second.
 pub fn fetches() -> Vec<Fetch> {
     let input = |first_vgpr, used, format, offset| Input {
         first_vgpr,
@@ -1784,16 +1785,11 @@ pub fn fetches() -> Vec<Fetch> {
         format,
         offset,
     };
-    let fetch = |position, colour, coordinate| Fetch {
+    let fetch = |position, colour, coordinate, coordinates| Fetch {
         inputs: vec![
             input(4, position, Format::Float32 { components: 3 }, 0),
             input(8, 0b1111, colour, 3 * FLOAT_BYTES),
-            input(
-                12,
-                coordinate,
-                Format::Float32 { components: 2 },
-                4 * FLOAT_BYTES,
-            ),
+            input(12, coordinate, coordinates, 4 * FLOAT_BYTES),
         ],
         vertex_id: true,
         instance_id: false,
@@ -1801,8 +1797,13 @@ pub fn fetches() -> Vec<Fetch> {
     // Two fetches only: each is compiled and run on WARP for every
     // program, buffer and form, which is most of the Windows CI time.
     vec![
-        fetch(0b111, Format::Unorm8x4, 0b11),
-        fetch(0b101, Format::Uint8x4, 0b1),
+        fetch(
+            0b111,
+            Format::Unorm8x4,
+            0b11,
+            Format::Float32 { components: 2 },
+        ),
+        fetch(0b101, Format::Uint8x4, 0b1101, Format::Float16x4),
     ]
 }
 

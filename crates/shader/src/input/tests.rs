@@ -712,6 +712,26 @@ fn unsigned_bytes_are_read_as_their_own_format() {
     assert_eq!(fetch_format(R8G8B8A8_UINT), Some(Format::Uint8x4));
 }
 
+/// The formats of step 96: one and four floats, and four half floats, whose
+/// eight bytes count in what a vertex is read for.
+#[test]
+fn one_and_four_floats_and_four_half_floats_are_read() {
+    for (format, read, bytes) in [
+        (R32_FLOAT, Format::Float32 { components: 1 }, 4),
+        (R32G32B32A32_FLOAT, Format::Float32 { components: 4 }, 16),
+        (R16G16B16A16_FLOAT, Format::Float16x4, 8),
+    ] {
+        assert_eq!(fetch_format(format), Some(read), "{format}");
+        let components = u32::from(read.components());
+        assert_eq!(format_shape(format), Some((components, bytes)), "{format}");
+    }
+    let layout = changed(2, |e| e.format = R16G16B16A16_FLOAT);
+    let planned = plan_of(&layout).unwrap();
+    assert_eq!(planned.reads, 24, "eight bytes from 16");
+    let run = planned.executable(&three_record());
+    assert_eq!(run.inputs[2].format, Format::Float16x4);
+}
+
 #[test]
 fn a_used_component_the_format_lacks_is_refused() {
     let layout = changed(1, |e| e.format = R32G32B32_FLOAT);

@@ -25,7 +25,8 @@ use crate::DrawPipeline;
 use anaconda_pipeline::launch::{Launch, LaunchRefusal, Source, SourceKind, StageMap};
 use anaconda_pipeline::{overwrites_all, Blend};
 use anaconda_texture::{Description, DESCRIPTION_BYTES};
-use anaconda_wave::fetch::{Buffer, BufferRefusal, FLOAT_BYTES};
+use anaconda_wave::export::half_to_single;
+use anaconda_wave::fetch::{Buffer, BufferRefusal, FLOAT_BYTES, HALF_BYTES};
 use anaconda_wave::image::{ImageSite, ImageUse};
 use anaconda_wave::memory::widened;
 use anaconda_wave::mesh::GROUP_WAVES;
@@ -111,6 +112,7 @@ pub struct FetchInput {
     /// The components of the element's format.
     pub components: u32,
     /// The bytes of one component: [`FLOAT_BYTES`] for a float,
+    /// [`HALF_BYTES`] for a half float,
     /// [`UNORM8_BYTES`](anaconda_wave::fetch::UNORM8_BYTES) for a
     /// normalised byte.
     pub component_bytes: u32,
@@ -1635,12 +1637,16 @@ fn input_said(input: &FetchInput, vertex: &[u8]) -> String {
     let Some(bytes) = vertex.get(at..at + len) else {
         return format!("{} not in the bytes read", input.semantic.escape_debug());
     };
-    let (kind, values): (&str, Vec<String>) = if input.component_bytes == FLOAT_BYTES {
-        let floats = bytes.chunks_exact(width);
-        let float = |c: &[u8]| f32::from_le_bytes(c.try_into().expect("a float's bytes"));
-        ("", floats.map(|c| format!("{:?}", float(c))).collect())
-    } else {
-        (" bytes", bytes.iter().map(u8::to_string).collect())
+    let float = |c: &[u8]| match *c {
+        [a, b] => f32::from_bits(half_to_single(u16::from_le_bytes([a, b]))),
+        _ => f32::from_le_bytes(c.try_into().expect("a float's bytes")),
+    };
+    let (kind, values): (&str, Vec<String>) = match input.component_bytes {
+        FLOAT_BYTES | HALF_BYTES => {
+            let floats = bytes.chunks_exact(width);
+            ("", floats.map(|c| format!("{:?}", float(c))).collect())
+        }
+        _ => (" bytes", bytes.iter().map(u8::to_string).collect()),
     };
     format!(
         "{}{kind} ({})",
@@ -3342,6 +3348,14 @@ mod tests {
         // Bytes short of an input say so.
         assert!(vertex_line(47, &fetch, &BUFFER, Some(&vertex[..20]))
             .contains("TEXCOORD0 not in the bytes read"));
+        // Two bytes a component are a half float: 0x3f80 is 1.875.
+        let mut halves = fetch;
+        (
+            halves.inputs[2].components,
+            halves.inputs[2].component_bytes,
+        ) = (4, HALF_BYTES);
+        assert!(vertex_line(47, &halves, &BUFFER, Some(&vertex))
+            .contains("TEXCOORD0 (0.0, 0.0, 0.0, 1.875)"));
     }
 
     #[test]

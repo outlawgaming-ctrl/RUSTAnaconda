@@ -98,9 +98,9 @@ pub enum Hatch {
     /// A made draw whose vertex entry fetches its inputs from a vertex
     /// buffer as the host writes the fetch (design vertex-fetch.md F8):
     /// the join of the layout to the shader's inputs by semantic, the
-    /// registers the console's fetch writes and keeps, and UNORM as the
-    /// byte over 255 are assumed, not read from the console. Counted once
-    /// per such draw. Removed when a picture and a hardware reference
+    /// registers the console's fetch writes and keeps, UNORM as the byte
+    /// over 255, and a NaN of a half float widened to a quiet one are
+    /// assumed, not read from the console. Counted once per such draw. Removed when a picture and a hardware reference
     /// confirm those assumptions (vertex-fetch.md F1, F4, F5).
     VertexFetchAssumed,
     /// A made draw whose pixel entry interpolates (reads I/J or a P10 or P20

@@ -2430,8 +2430,9 @@ const FETCH_REFUSALS: [Refusal; 2] = [FETCH_RANGE, NOT_GIVEN];
 /// it). `commit`, run only when nothing refused, reads again and writes
 /// each used component to its VGPR: a float as it is, a normalised byte
 /// through `UNORM8`, the bit patterns of [`unorm8_table`], so no float
-/// arithmetic runs in HLSL, and an unsigned byte masked out as it is. The
-/// VGPRs it names are placed in `layout`.
+/// arithmetic runs in HLSL, an unsigned byte masked out as it is, and a
+/// half float through `widened_half`. The VGPRs it names are placed in
+/// `layout`.
 fn fetch_function(
     layout: &mut Layout,
     fetch: &fetch::Fetch,
@@ -2441,7 +2442,8 @@ fn fetch_function(
     let index = layout.vgpr(VERTEX_INDEX);
     // Every dword a vertex is read for, by its offset, for the check; and
     // every component written, as (dword offset, VGPR, shift, kind) with
-    // kind 0 a float, 1 a normalised byte, 2 an unsigned byte.
+    // kind 0 a float, 1 a normalised byte, 2 an unsigned byte, 3 a half
+    // float.
     let (mut offsets, mut writes) = (Vec::new(), Vec::new());
     for input in &fetch.inputs {
         for c in input.used_components() {
@@ -2450,6 +2452,10 @@ fn fetch_function(
                 Format::Float32 { .. } => (input.offset + u32::from(c) * fetch::FLOAT_BYTES, 0, 0),
                 Format::Unorm8x4 => (input.offset, u32::from(c) * u8::BITS, 1),
                 Format::Uint8x4 => (input.offset, u32::from(c) * u8::BITS, 2),
+                Format::Float16x4 => {
+                    let dword = u32::from(c / 2) * fetch::FLOAT_BYTES;
+                    (input.offset + dword, u32::from(c % 2) * u16::BITS, 3)
+                }
             };
             if !offsets.contains(&at) {
                 offsets.push(at);
@@ -2543,12 +2549,19 @@ refused = {not_launched};
 {}",
         each_active_lane(&check)
     );
-    let value = match (unorm, writes.iter().any(|w| w.3 == 2)) {
-        (true, true) => "FETCH_KIND[k] == 0u ? word : FETCH_KIND[k] == 1u ? UNORM8[byte] : byte",
-        (true, false) => "FETCH_KIND[k] == 0u ? word : UNORM8[byte]",
-        (false, true) => "FETCH_KIND[k] == 0u ? word : byte",
-        (false, false) => "word",
-    };
+    // A kind past 0 is named only when an input is of it, the last unasked.
+    let mut value = "word".to_string();
+    let mut asked = "FETCH_KIND[k] == 0u ? word : ".to_string();
+    for (kind, read) in [
+        (1, "UNORM8[byte]"),
+        (2, "byte"),
+        (3, "widened_half(word >> FETCH_SHIFT[k])"),
+    ] {
+        if writes.iter().any(|w| w.3 == kind) {
+            value = format!("{asked}{read}");
+            asked += &format!("FETCH_KIND[k] == {kind}u ? {read} : ");
+        }
+    }
     let commit = if components == 0 {
         String::new()
     } else {
