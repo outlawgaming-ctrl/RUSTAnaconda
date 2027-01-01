@@ -150,13 +150,20 @@ pub const STATIC_SHAPE_BYTES: usize = 32 << 10;
 /// error on one such pixel entry. Below this every case keeps a function
 /// of its own with its literals, as before; above it the text of one
 /// function per instruction grows past what compilers and drivers take.
-/// A compute entry has its own bound, [`COMPUTE_SHARE_LEAST_BYTES`].
+/// Whole waves have their own bound, [`COMPUTE_SHARE_LEAST_BYTES`].
 pub const SHARE_LEAST_BYTES: usize = 1 << 20;
-/// [`SHARE_LEAST_BYTES`] for a compute program's entry. Its registers are
-/// in a buffer, so an index read from a table makes no indexed temporary,
-/// and a driver's time for one pipeline rises faster than its size past
-/// about 450 KB of code (docs/shader-draw-form.md §12.4 step 73).
+/// [`SHARE_LEAST_BYTES`] for whole waves, which run in a compute entry: a
+/// compute program's or a mesh pass's. Its registers are in a buffer, so
+/// an index read from a table makes no indexed temporary, and a driver's
+/// time for one pipeline rises faster than its size past about 450 KB of
+/// code (docs/shader-draw-form.md §12.4 steps 73 and 77).
 pub const COMPUTE_SHARE_LEAST_BYTES: usize = 1 << 17;
+/// The most bytes of constant arrays, its shape tables and its
+/// instructions' own, with which a whole-wave entry that has no table
+/// buffers, a mesh pass's, shares functions under [`SHARE_LEAST_BYTES`]:
+/// a driver takes 64 KiB in a compute pipeline (§12.4 step 36), and the
+/// prelude's take less than the 2 KiB left.
+pub const STATIC_ARRAY_BYTES: usize = 62 << 10;
 /// What a typed store's case counts for towards
 /// [`COMPUTE_SHARE_LEAST_BYTES`]: about 3 KB of text that calls
 /// `typed_store` twice, but 41 KB of compiled code, as much as some 13 KB
@@ -435,21 +442,36 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
             false => r.case.text.len(),
         })
         .sum();
-    // Writable waves are a compute program's, default and wide alike: both
-    // have the same cases, so they choose the same form, which the shape
-    // tables a dispatch binds rest on.
-    let least = match emitter.writable {
-        true => COMPUTE_SHARE_LEAST_BYTES,
-        false => SHARE_LEAST_BYTES,
-    };
-    let share = emitter.share_always || case_bytes >= least;
-    let shaped = shape::shaped(
-        cases.iter().map(|(at, r)| (*at, r.case.text.as_str())),
-        share,
-        emitter.table_buffers.then_some(STATIC_SHAPE_BYTES),
-    );
     let layout = emitter.layout;
     let launched = layout.lanes();
+    // A compute program's default and wide entries have the same cases, so
+    // they choose the same form, which the shape tables a dispatch binds
+    // rest on.
+    let least = match launched {
+        LANES => COMPUTE_SHARE_LEAST_BYTES,
+        _ => SHARE_LEAST_BYTES,
+    };
+    let shaped = |share| {
+        shape::shaped(
+            cases.iter().map(|(at, r)| (*at, r.case.text.as_str())),
+            share,
+            emitter.table_buffers.then_some(STATIC_SHAPE_BYTES),
+        )
+    };
+    let own_entries = array_entries(&emitter.tables);
+    let share = emitter.share_always || case_bytes >= least;
+    let shaped = match shaped(share) {
+        // shortcut: a mesh pass's entry whose shared tables are past the bound keeps a function per instruction; bind it table buffers as a compute entry's when a run is held up by one.
+        shared
+            if share
+                && !emitter.table_buffers
+                && case_bytes < SHARE_LEAST_BYTES
+                && shared.bytes + shape::ARG_BYTES * own_entries > STATIC_ARRAY_BYTES =>
+        {
+            shaped(false)
+        }
+        shaped => shaped,
+    };
     let launched_mask = u64::MAX >> (LANES - launched);
     let helpers = if emitter.pixel_quads {
         helper_lanes(launched_mask)
@@ -457,7 +479,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         0
     };
     // First, where the compile reads it (shape_table_entries).
-    let entries = shaped.entries + array_entries(&emitter.tables);
+    let entries = shaped.entries + own_entries;
     let mut text = format!("{SHAPE_ENTRIES_LINE}{entries}u;\n");
     for (name, value) in [
         ("LANES", LANES),

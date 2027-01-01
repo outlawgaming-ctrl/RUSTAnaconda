@@ -3650,8 +3650,8 @@ compute, and drawn from what the waves exported.
    and on one pixel entry of a replay run FXC failed with an internal
    error ("source register relative index temp register ... uninitialized").
    So cases share a function only once their text is
-   `SHARE_LEAST_BYTES` (1 MiB) or more (a compute entry's from 128 KiB,
-   step 73); below it each case keeps a
+   `SHARE_LEAST_BYTES` (1 MiB) or more (whole waves from 128 KiB, steps
+   73 and 77); below it each case keeps a
    function of its own with its literals, through the same rows table.
    In that run the large entry came to 436,555 chars, compiled by DXC in
    about 1 s, and its pipeline was made in about 2 s, where before the
@@ -3978,8 +3978,10 @@ compute, and drawn from what the waves exported.
     `FXC_SHAPE_ENTRIES`), DXC `static const` (over that, at most 32 KiB
     of shape tables) and DXC with buffers. Only compute entries buffer;
     lane, wave, mesh and draw entries keep static tables and would fail
-    the same way past the cap (none seen). The first line's count is the
-    same in both forms, so the route to DXC does not move. **Not split
+    the same way past the cap (none seen; step 77 keeps sharing from
+    taking a mesh pass's past it below 1 MiB of case text). The first
+    line's count is the same in both forms, so the route to DXC does not
+    move. **Not split
     arrays:** several arrays each under the cap help only if the cap is
     per array, and turn the hottest read into a chain of range tests.
     **Refused before FXC:** an entry whose tables are in buffers
@@ -7523,8 +7525,9 @@ compute, and drawn from what the waves exported.
     `COMPUTE_SHARE_LEAST_BYTES` (128 KiB). Step 31's reasons for 1 MiB
     do not hold there: a compute entry's registers are in a buffer, so
     an index read from a table makes no indexed temporary. Draw and lane
-    entries keep 1 MiB for those reasons, and mesh waves entries because
-    they have no table buffers (step 36). Both of a program's entries
+    entries keep 1 MiB for those reasons; mesh waves entries, which have
+    no table buffers (step 36), kept it until step 77. Both of a
+    program's entries
     have the same cases (the region count reaches only the helpers), so
     both choose the same form and a wide dispatch may bind the default
     entry's tables. Why 128 KiB: programs just under it still come to
@@ -7585,14 +7588,14 @@ compute, and drawn from what the waves exported.
     folder and the driver's cache once. Without DXC, or with
     `ANACONDA_DXC_LEAST_BYTES=0`, a program between the two bounds whose
     arguments take its tables past 32 KiB is refused, where FXC was
-    given it before. Mesh waves entries are now the largest compiles
+    given it before. Mesh waves entries were then the largest compiles
     left: run 338 made 209, of which 20 were not cached and took the
-    driver 322 s, one of 972,460 bytes 65 s. They need table buffers, or
-    a bound on their tables, before they can share.
+    driver 322 s, one of 972,460 bytes 65 s (step 77).
 
-    Proof: unit tested: the bound and one addition under it, the wave
-    and lane forms not shared past it; the same tables for a default and
-    a wide entry; eight typed stores shared and seven not. On WARP (on
+    Proof: unit tested: the bound and one addition under it, the lane
+    form, and until step 77 the wave form, not shared past it; the same
+    tables for a default and a wide entry; eight typed stores shared and
+    seven not. On WARP (on
     the PC, compiled by FXC), against the interpreter: a wide entry of
     200 additions past the bound that reaches the last region, every
     register compared, and eight typed stores of four registers at eight
@@ -7747,3 +7750,63 @@ compute, and drawn from what the waves exported.
     read from the next run: the compute creates' total, the workers' `lowering`
     time and the longest wait in the queue, how many programs were asked for, and
     the Rust heap.
+77. Built, a mesh pass's waves entry shares its functions from 128 KiB of case
+    text too, while its constant arrays fit the driver. In run 338 these
+    entries were the largest compiles left: 209 states of 87.9 MB of DXIL, 107
+    of them of 400 to 700 KB and 13 larger. 20 were not in the driver's cache
+    and took it 321.8 s, one of 972,460 bytes 65 s, and DXC compiled all 209
+    in 563 s of the workers' time.
+
+    **The rule.** They run as a compute program's do: whole waves in a compute
+    entry, their registers in a buffer, so step 73's reason for 128 KiB
+    (`COMPUTE_SHARE_LEAST_BYTES`) holds for them. They have no table buffers
+    (step 36), and a driver refuses a compute pipeline with more than 64 KiB
+    of constant arrays. So below 1 MiB of case text such an entry shares only
+    while its shape tables and its instructions' own tables come to
+    `STATIC_ARRAY_BYTES` (62 KiB) or less; the prelude's arrays, 1,328 bytes,
+    take less than the rest. Past that it keeps a function per instruction, as
+    before, and from 1 MiB it shares whatever its tables, as before (step 31).
+    By the sizes run 338 logged, about 162 of its 209 entries pass the 128 KiB
+    and about 160 of those fit: an estimate, as the log does not hold the case
+    text. Table buffers, the step 65 that step 64 names, would serve the other
+    two: the pass's root signature has both parameters, and it would take an
+    upload for each pipeline and a bind at each pass. Not built (a `shortcut:`
+    in the code). Compute programs' entries and the one-lane entries of the
+    draw forms are byte for byte as before.
+
+    No switch and no hatch: each case runs the same statements with the same
+    values.
+
+    **Measured** on a software adapter in a container, not on a graphics card:
+    the mesh tests' program after 200 additions and with two more exports (513
+    dwords) went from 731,362 to 153,582 bytes of text and from 1,035,804 to
+    94,128 bytes of SPIR-V, and each wave, allocation request and export was
+    the interpreter's in both forms. That adapter took longer to make the
+    shared pipeline (20 and 25 s against 3 and 4 s) and about as long for
+    making and running it together (65 and 96 s against 68 and 81 s), which
+    says nothing of a graphics card's driver; step 73 has that one's times for
+    compute programs.
+
+    **Limits.** The speed of a shared case on the graphics card is not
+    measured, as for step 73. Every entry that changes form misses the DXC
+    folder and the driver's cache once, so judge the driver's time on the
+    second run. Without DXC, or with `ANACONDA_DXC_LEAST_BYTES=0`, more
+    entries' tables are over the limit FXC takes (step 31), and FXC may refuse
+    them. Step 64 suspects these entries' constant arrays of a device loss.
+    The step gives more entries large ones, each under the 64 KiB the
+    suspicion is about, so its "most table entries" evidence reads differently
+    from here on.
+
+    Proof: unit tested: the bound and one addition under it for both kinds of
+    whole waves, a lane not shared past it; the entry that fills the 62 KiB
+    shared and one row more not, an instruction's own table counted, a compute
+    program's tables in buffers there, and an entry past 1 MiB of case text
+    shared past it; for every corpus program, the arrays the bound does not
+    count fitting beside it; the mesh tests' program giving the same triangles
+    after the additions. Seen failing: whole waves at 1 MiB, a lane at 128
+    KiB, no bound on the tables, an instruction's own not counted, the bound
+    kept past 1 MiB, and the bound put on a compute program. Written for WARP
+    and not yet run there: the shared program's waves against the interpreter,
+    every register compared. Not run in the game. To read from the next runs:
+    the `mesh waves: compute state made` lines' bytes and times, and the
+    workers' DXC time.

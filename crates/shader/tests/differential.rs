@@ -1302,7 +1302,9 @@ fn the_mesh_program_is_lowered_and_hands_on_its_two_triangles() {
     use anaconda_rdna::decode;
     use anaconda_shader::assembly;
     use anaconda_wave::mesh::{assemble, Meshlet, COUNTS};
-    use corpus::mesh::{interpreted, memory, request, MESH_GROUP};
+    use corpus::mesh::{
+        interpreted, memory, mesh_group_past_sharing, request, MESH_GROUP, SHARING_STEP_LIMIT,
+    };
 
     // A Windows checkout may end its lines with CR LF.
     let source = include_str!("corpus/mesh.rs").replace('\r', "");
@@ -1315,16 +1317,25 @@ fn the_mesh_program_is_lowered_and_hands_on_its_two_triangles() {
         at += dwords;
     }
 
-    let lowered = lower(MESH_GROUP, corpus::STEP_LIMIT);
-    for stop in lowered.stops() {
-        let lowered = !matches!(stop, Stop::NotLowered { .. });
-        assert!(lowered, "every instruction is lowered: {stop}");
+    // As it is, and past the bound from which its cases share functions.
+    let sharing = mesh_group_past_sharing();
+    for (program, step_limit, shared) in [
+        (MESH_GROUP, corpus::STEP_LIMIT, false),
+        (&sharing, SHARING_STEP_LIMIT, true),
+    ] {
+        let lowered = lower(program, step_limit);
+        for stop in lowered.stops() {
+            let lowered = !matches!(stop, Stop::NotLowered { .. });
+            assert!(lowered, "every instruction is lowered: {stop}");
+        }
+        let waves = lowered.mesh_waves().unwrap();
+        assert_eq!(waves.contains("shape_args["), shared);
+        assert!(anaconda_shader::fxc_takes(&waves), "compiled by FXC");
+        assert!(assembly(&lowered).is_ok());
     }
-    assert!(lowered.mesh_waves().is_ok());
-    assert!(assembly(&lowered).is_ok());
 
-    let groups = |memory| -> Vec<Result<Meshlet, Refusal>> {
-        let waves = interpreted(&memory, corpus::STEP_LIMIT);
+    let groups_of = |program, memory, step_limit| -> Vec<Result<Meshlet, Refusal>> {
+        let waves = interpreted(program, &memory, step_limit);
         for (_, _, ended) in &waves {
             assert!(ended.is_ok(), "{ended:?}");
         }
@@ -1333,7 +1344,17 @@ fn the_mesh_program_is_lowered_and_hands_on_its_two_triangles() {
             .map(|group| assemble(&[group[0].clone(), group[1].clone()]))
             .collect()
     };
+    let groups = |memory| groups_of(MESH_GROUP, memory, corpus::STEP_LIMIT);
     let meshlets = groups(memory(None));
+    let mut shared = groups_of(&sharing, memory(None), SHARING_STEP_LIMIT);
+    for meshlet in shared.iter_mut().flatten() {
+        for vertex in meshlet.vertices.iter_mut().flatten() {
+            let params = &mut vertex.parameters;
+            assert_eq!(params.remove(&1), params.get(&0).copied());
+            assert_eq!(params.remove(&2), Some(vertex.position));
+        }
+    }
+    assert_eq!(shared, meshlets, "nothing else of a meshlet changes");
     let drawn = |meshlet: &Meshlet| -> Vec<(usize, [u32; 3])> {
         let triangles = meshlet.triangles.iter().enumerate();
         triangles.filter_map(|(p, t)| Some((p, (*t)?))).collect()

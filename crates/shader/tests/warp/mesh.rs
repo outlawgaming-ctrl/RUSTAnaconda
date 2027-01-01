@@ -7,7 +7,10 @@
 
 use super::draw::{pixel, triangles_drawn, Counter, Readback, CHANNELS, CLEAR};
 use super::{compile, root_signature, run, turn, uploaded};
-use crate::corpus::mesh::{head, interpreted, memory, request, FIRST_GROUP, GROUPS, MESH_GROUP};
+use crate::corpus::mesh::{
+    head, interpreted, memory, mesh_group_past_sharing, request, FIRST_GROUP, GROUPS, MESH_GROUP,
+    SHARING_STEP_LIMIT,
+};
 use crate::corpus::{PIXEL_SHAPE, STEP_LIMIT};
 use anaconda_d3d12::gpu::blit::{blob_bytes, committed, texture_desc};
 // The mesh draw is made over the run's draw root signature, whose
@@ -57,14 +60,28 @@ fn pass(gpu: &GpuContext, lowered: &Lowered, memory: &Memory) -> Vec<u32> {
 
 #[test]
 fn a_mesh_pass_leaves_each_wave_as_launch_and_the_interpreter_do() {
+    passes_as_interpreted(MESH_GROUP, STEP_LIMIT);
+}
+
+/// What this proves (§12.4 step 77): an entry whose cases share functions
+/// runs its waves as one with a function per instruction does.
+#[test]
+fn a_mesh_pass_whose_cases_share_functions_leaves_each_wave_as_the_interpreter_does() {
+    passes_as_interpreted(&mesh_group_past_sharing(), SHARING_STEP_LIMIT);
+}
+
+/// The pass of `program`, within `step_limit` steps, compared wave by wave
+/// with [`interpreted`]: the outcome, every register, the allocation
+/// request and the exports.
+fn passes_as_interpreted(program: &[u32], step_limit: u32) {
     let _turn = turn();
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
-    let lowered = lower(MESH_GROUP, STEP_LIMIT);
+    let lowered = lower(program, step_limit);
     let scene = memory(None);
     let after = pass(&gpu, &lowered, &scene);
-    let expected = interpreted(&scene, STEP_LIMIT);
+    let expected = interpreted(program, &scene, step_limit);
     let states = after.chunks_exact(lowered.layout.wave_dwords());
     assert_eq!(states.len(), expected.len());
     let tally = HatchTally::new();
@@ -101,7 +118,7 @@ fn a_mesh_pass_leaves_each_wave_as_launch_and_the_interpreter_do() {
 /// `anaconda_wave::mesh::assemble` of the interpreter's waves over
 /// `memory`.
 pub(super) fn meshlets(memory: &Memory) -> Vec<Result<Meshlet, Refusal>> {
-    let ran: Vec<Wave64> = interpreted(memory, STEP_LIMIT)
+    let ran: Vec<Wave64> = interpreted(MESH_GROUP, memory, STEP_LIMIT)
         .into_iter()
         .map(|(_, ran, _)| ran)
         .collect();
