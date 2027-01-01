@@ -73,9 +73,10 @@
 //!   Any of that failing leaves the image not given, logged once a
 //!   description or program with why, and stops only the lanes that reach
 //!   it. A draw whose pixel program reads any image it is given by an
-//!   `image_sample` counts `Hatch::SampleFootprintAssumed`. Reading a mip level no made draw or dispatch wrote, or none since
-//!   the title put the texture in unordered access, reads none of the
-//!   title's texels (`Hatch::PlaceholderTexture`).
+//!   `image_sample` counts `Hatch::SampleFootprintAssumed`. Reading a mip
+//!   level no made draw or dispatch wrote, or none since the title put the
+//!   texture in unordered access, reads none of the title's texels
+//!   (`Hatch::PlaceholderTexture`).
 //! - Each draw's launch block and `stops` buffers are pieces of two rings
 //!   mapped for the CPU: the launch ring in an upload heap (a dispatch's
 //!   launch blocks are one piece of a ring of their own), the stop ring

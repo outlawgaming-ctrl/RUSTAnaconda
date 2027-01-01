@@ -8863,8 +8863,8 @@ compute, and drawn from what the waves exported.
       own rows (0x100) where the console pads them.
     - **The load** (`gpu::loaded`). When a draw or dispatch first names a
       level, the CPU reads its bytes from title memory, puts them in rows in
-      a 32 MiB staging ring, and a copy ahead of the execute's lists puts
-      them in a texture of that one level (until step 90; now all the
+      a 32 MiB staging ring, and a copy ahead of the list that reads it
+      puts them in a texture of that one level (until step 90; now all the
       levels the T# names go in one). It is kept until the title's next
       view at the address: the next read there lets go of every level loaded
       from it and loads anew, never into the old texture, which a list may

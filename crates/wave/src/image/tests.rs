@@ -1141,21 +1141,30 @@ fn an_interpolated_footprint_needs_each_link_of_the_chain() {
     );
     // The chain in half floats, which the register holds and a sample does
     // not read.
-    let halves: [Line; 2] = [
-        (
-            "v_interp_p1ll_f16 v2, v0, attr0.x",
-            &[0xd742_0002, 0x0002_0000],
-        ),
-        (
-            "v_interp_p2_f16 v2, v1, attr0.x, v2",
-            &[0xd75a_0002, 0x040a_0200],
-        ),
-    ];
+    let p1_half: Line = (
+        "v_interp_p1ll_f16 v2, v0, attr0.x",
+        &[0xd742_0002, 0x0002_0000],
+    );
+    let p2_half: Line = (
+        "v_interp_p2_f16 v2, v1, attr0.x, v2",
+        &[0xd75a_0002, 0x040a_0200],
+    );
     refused_with(
         interpolating_wave(Some(ONE_TEXEL)),
-        interpolated_sample(chain, &halves),
+        interpolated_sample(chain, &[p1_half, p2_half]),
         "u a half float",
     );
+    // One link alone a half float, the other as it was.
+    for (mixed, case) in [
+        ([p1_half, P2_X, P1_Y, P2_Y], "u's p1 a half float"),
+        ([P1_X, p2_half, P1_Y, P2_Y], "u's p2 a half float"),
+    ] {
+        refused_with(
+            interpolating_wave(Some(ONE_TEXEL)),
+            interpolated_sample(mixed, &[]),
+            case,
+        );
+    }
     // p1 of J, not I.
     let p1_of_j: Line = ("v_interp_p1_f32_e32 v2, v1, attr0.x", &[0xc808_0001]);
     refused_with(

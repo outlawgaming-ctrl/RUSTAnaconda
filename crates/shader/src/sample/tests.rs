@@ -236,7 +236,17 @@ fn each_link_of_the_interpolation_chain_is_needed_for_its_footprint() {
         p.insert(at, inst);
         p
     };
-    let broken: [(&str, Vec<u32>); 15] = [
+    let in_place_of = |word: u32, with: &[u32]| {
+        let mut p = title_shaped(&[]);
+        let at = p.iter().position(|&w| w == word).unwrap();
+        p.splice(at..=at, with.iter().copied());
+        p
+    };
+    // v_interp_p1ll_f16 v2, v0, attr0.x, and v_interp_p2_f16 v2, v1,
+    // attr0.x, v2: u's two links in half floats.
+    const HALF_P1: [u32; 2] = [0xd742_0002, 0x0002_0000];
+    const HALF_P2: [u32; 2] = [0xd75a_0002, 0x040a_0200];
+    let broken: [(&str, Vec<u32>); 17] = [
         // v_mov_b32 v1, v4 between u's p1 and p2: J is not as given.
         ("J rewritten before p2", between_u(0x7e02_0304)),
         // s_mov_b64 exec, s[12:13] between u's p1 and p2.
@@ -269,33 +279,16 @@ fn each_link_of_the_interpolation_chain_is_needed_for_its_footprint() {
         ("exec replaced", title_shaped(&[0x87fe_0c0c])),
         // s_cselect_b64 exec, exec, s[12:13]: one of two masks.
         ("exec selected", title_shaped(&[0x85fe_0c7e])),
-        // v_interp_p1ll_f16 v2, v0, attr0.x, then v_interp_p2_f16 v2, v1,
-        // attr0.x, v2: the chain again, of half floats.
-        (
-            "u a half float",
-            title_shaped(&[0xd742_0002, 0x0002_0000, 0xd75a_0002, 0x040a_0200]),
-        ),
-        // The second of them alone, over the p2.
-        ("a half over u", title_shaped(&[0xd75a_0002, 0x040a_0200])),
-        ("p1 on J", {
-            let mut p = title_shaped(&[]);
-            let at = p.iter().position(|&w| w == U[0]).unwrap();
-            p[at] = 0xc808_0001;
-            p
-        }),
-        ("p2 on I", {
-            let mut p = title_shaped(&[]);
-            let at = p.iter().position(|&w| w == U[1]).unwrap();
-            p[at] = 0xc809_0000;
-            p
-        }),
-        ("channels differ", {
-            let mut p = title_shaped(&[]);
-            let at = p.iter().position(|&w| w == V[0]).unwrap();
-            // v_interp_p1_f32 v3, v0, attr0.x: p2 then reads attr0.y.
-            p[at] = 0xc80c_0000;
-            p
-        }),
+        // The chain again, of half floats.
+        ("u a half float", title_shaped(&[HALF_P1, HALF_P2].concat())),
+        ("a half over u", title_shaped(&HALF_P2)),
+        // One link alone a half float, the other as it was.
+        ("u's p1 a half float", in_place_of(U[0], &HALF_P1)),
+        ("u's p2 a half float", in_place_of(U[1], &HALF_P2)),
+        ("p1 on J", in_place_of(U[0], &[0xc808_0001])),
+        ("p2 on I", in_place_of(U[1], &[0xc809_0000])),
+        // v_interp_p1_f32 v3, v0, attr0.x: p2 then reads attr0.y.
+        ("channels differ", in_place_of(V[0], &[0xc80c_0000])),
     ];
     for (why, program) in broken {
         let narrow = pixel_of(&narrowed(program.clone()), Wave::Wave32);
