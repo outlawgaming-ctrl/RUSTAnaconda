@@ -32,7 +32,7 @@
 
 use crate::compute::WRITABLE_MEMORY_REGISTERS;
 use crate::emit::Reached;
-use crate::provenance::{destinations, ImageSources};
+use crate::provenance::{destinations, ImageSources, Leaf};
 use crate::state::{COMPUTE_REGIONS, IMAGE_DWORDS, LAUNCH_IMAGES, T_DWORDS};
 use anaconda_rdna::table::Field;
 use anaconda_rdna::{Instruction, Value, Wave};
@@ -54,11 +54,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 /// What the lowering stops an image access with when its T# is not one
-/// scalar load's run of eight dwords through a launch SGPR pair at a
-/// constant offset: the host would not know where to read it.
-pub(crate) const DESCRIPTOR_NOT_TRACED: Refusal = Refusal::Unestablished(
-    "an image access whose T# is not one scalar load through a launch address",
-);
+/// scalar load's run of eight dwords: the host would not know where to read
+/// it. One loaded so at an address the host cannot work out stops with what
+/// that rests on ([`Leaf::refusal`](crate::provenance::Leaf::refusal)).
+pub(crate) const DESCRIPTOR_NOT_TRACED: Refusal =
+    Refusal::Unestablished("an image access whose T# is not the dwords of one scalar load");
 /// What it stops each access with of an image a program both reads and
 /// stores to, which the host would have to bind twice.
 pub(crate) const READ_AND_STORED: Refusal =
@@ -115,7 +115,7 @@ pub(crate) fn facts(
             named.push((
                 at,
                 access,
-                site.map(|site| ImageUse {
+                site.map_err(Leaf::refusal).map(|site| ImageUse {
                     site,
                     shape: access.shape,
                     stored,
@@ -128,9 +128,9 @@ pub(crate) fn facts(
     let used_both_ways = |image: &ImageUse| {
         let other = ImageUse {
             stored: !image.stored,
-            ..*image
+            ..image.clone()
         };
-        named.iter().any(|(.., image)| *image == Ok(other))
+        named.iter().any(|(.., image)| image.as_ref() == Ok(&other))
     };
     let mut uses: Vec<ImageUse> = Vec::new();
     for (stored, most) in [(false, IMAGES_READ), (true, IMAGES_STORED)] {
@@ -138,15 +138,15 @@ pub(crate) fn facts(
         for image in named.iter().filter_map(|(.., image)| image.as_ref().ok()) {
             let new = image.stored == stored && !uses.contains(image) && !used_both_ways(image);
             if new && uses.len() - first < most {
-                uses.push(*image);
+                uses.push(image.clone());
             }
         }
     }
-    let traced = |at, access: &ImageAccess, image: ImageUse| {
-        if used_both_ways(&image) {
+    let traced = |at, access: &ImageAccess, image: &ImageUse| {
+        if used_both_ways(image) {
             return Err(READ_AND_STORED);
         }
-        let image = uses.iter().position(|used| *used == image);
+        let image = uses.iter().position(|used| used == image);
         Ok(Traced {
             image: image.ok_or(TOO_MANY_IMAGES)?,
             coordinates: access
@@ -156,10 +156,15 @@ pub(crate) fn facts(
     };
     let accesses = named
         .iter()
-        .map(|(at, access, image)| (*at, image.and_then(|image| traced(*at, access, image))))
+        .map(|(at, access, image)| {
+            let image = image.as_ref().map_err(|refusal| *refusal);
+            (*at, image.and_then(|image| traced(*at, access, image)))
+        })
         .collect();
     for image in &mut uses {
-        let mut of_it = named.iter().filter(|(.., named)| *named == Ok(*image));
+        let mut of_it = named
+            .iter()
+            .filter(|(.., named)| named.as_ref() == Ok(image));
         image.sampled = of_it.any(|(_, access, _)| access.op.takes_levels());
     }
     let compares = named.iter().map(|(_, access, _)| access);

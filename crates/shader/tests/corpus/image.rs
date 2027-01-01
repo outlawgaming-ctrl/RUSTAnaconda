@@ -4,6 +4,7 @@
 //! Encodings by llvm-mc (gfx1030, the same for both).
 
 use super::{check, interpreted, memory, outcomes, quad, ALONE, ENDPGM, QUADS_LAUNCH, STEP_LIMIT};
+use anaconda_memory::list::resolve::image_address;
 use anaconda_rdna::Wave;
 use anaconda_shader::{
     lower_compute_sized, lower_lane_with, lower_quad, memory_image, LaneLaunch, Lowered, Region,
@@ -12,10 +13,11 @@ use anaconda_shader::{
 use anaconda_wave::fetch::unorm8;
 use anaconda_wave::float::NAN;
 use anaconda_wave::image::{
-    Image, Shape, Texture, CHANNELS, COMPARED_FORMATS, DEPTH_COMPARE_EQUAL, DEPTH_COMPARE_LESS,
-    FORM, FORMAT_16_UNORM, FORMAT_8_8_8_8_UNORM, IMG_2D, MIP_FILTER_LINEAR, MIP_FILTER_POINT,
-    NOT_GIVEN, SAMPLER_FORM, SEL_0, SEL_1, SEL_X, TEX_CLAMP_LAST_TEXEL, TEX_WRAP,
-    XY_FILTER_ANISO_BILINEAR, XY_FILTER_BILINEAR, XY_FILTER_POINT, Z_FILTER_LINEAR, Z_FILTER_POINT,
+    Image, ImageSite, Shape, Texture, CHANNELS, COMPARED_FORMATS, DEPTH_COMPARE_EQUAL,
+    DEPTH_COMPARE_LESS, FORM, FORMAT_16_UNORM, FORMAT_8_8_8_8_UNORM, IMG_2D, MIP_FILTER_LINEAR,
+    MIP_FILTER_POINT, NOT_GIVEN, SAMPLER_FORM, SEL_0, SEL_1, SEL_X, TEXTURE_SGPRS,
+    TEX_CLAMP_LAST_TEXEL, TEX_WRAP, XY_FILTER_ANISO_BILINEAR, XY_FILTER_BILINEAR, XY_FILTER_POINT,
+    Z_FILTER_LINEAR, Z_FILTER_POINT,
 };
 use anaconda_wave::launch::LOD_FROM_QUAD;
 use anaconda_wave::{Error, Refusal, Wave64, LANES, QUAD_LANES};
@@ -527,20 +529,155 @@ pub fn several_worlds() -> Vec<(&'static str, Wave64)> {
     worlds
 }
 
+/// The bytes of the T# a program of [`FOLLOWED`] loads in
+/// [`followed_world`], from the start of its memory: the first image's, and
+/// the second's at an index of 21 T#s.
+pub const T_BYTES: [u32; 2] = [0, 0x2a0];
+
+/// The scalar instructions of programs that work out where the T# is that
+/// they load into s[8:15], by name, and which of [`T_BYTES`] that is in
+/// [`followed_world`], or `None` when the wave stops on the way.
+#[rustfmt::skip]
+pub const FOLLOWED: [(&str, &[u32], Option<usize>); 14] = [
+    ("an index in a block", &[
+        0xf408_0100, 0xfa00_0040, // s_load_dwordx4 s[4:7], s[0:1], 0x40
+        0x8f10_8402, // s_lshl_b32 s16, s2, 4
+        0xf420_0402, 0x2000_0004, // s_buffer_load_dword s16, s[4:7], s16 offset:0x4
+        0x8f10_8510, // s_lshl_b32 s16, s16, 5
+        0xf40c_0200, 0x2000_0000, // s_load_dwordx8 s[8:15], s[0:1], s16
+    ], Some(1)),
+    ("an index past the block's bound", &[
+        0xf408_0100, 0xfa00_0040, // s_load_dwordx4 s[4:7], s[0:1], 0x40
+        0xf420_0402, 0xfa00_0044, // s_buffer_load_dword s16, s[4:7], 0x44
+        0x8f10_8510, // s_lshl_b32 s16, s16, 5
+        0xf40c_0200, 0x2000_0000, // s_load_dwordx8 s[8:15], s[0:1], s16
+    ], Some(0)),
+    ("the first of a select", &[
+        0xbf06_8302, // s_cmp_eq_u32 s2, 3
+        0x8510_80ff, 0x0000_02a0, // s_cselect_b32 s16, 0x2a0, 0
+        0xf40c_0200, 0x2000_0000, // s_load_dwordx8 s[8:15], s[0:1], s16
+    ], Some(1)),
+    ("the second of a select", &[
+        0xbf06_8402, // s_cmp_eq_u32 s2, 4
+        0x8510_80ff, 0x0000_02a0, // s_cselect_b32 s16, 0x2a0, 0
+        0xf40c_0200, 0x2000_0000, // s_load_dwordx8 s[8:15], s[0:1], s16
+    ], Some(0)),
+    ("a field times a stride", &[
+        0xf400_0400, 0xfa00_0050, // s_load_dword s16, s[0:1], 0x50
+        0x9390_ff10, 0x0007_0007, // s_bfe_u32 s16, s16, 0x70007
+        0xb810_0020, // s_mulk_i32 s16, 0x20
+        0xf40c_0200, 0x2000_0000, // s_load_dwordx8 s[8:15], s[0:1], s16
+    ], Some(1)),
+    ("a field wider than a dword", &[
+        0xf400_0400, 0xfa00_0050, // s_load_dword s16, s[0:1], 0x50
+        0x8f11_9402, // s_lshl_b32 s17, s2, 20
+        0x9390_1110, // s_bfe_u32 s16, s16, s17
+        0xf40c_0200, 0x2000_0000, // s_load_dwordx8 s[8:15], s[0:1], s16
+    ], None),
+    ("two negative factors", &[
+        0xbe90_03ff, 0xffff_ffeb, // s_mov_b32 s16, 0xffffffeb
+        0xb810_ffe0, // s_mulk_i32 s16, 0xffe0
+        0xf40c_0200, 0x2000_0000, // s_load_dwordx8 s[8:15], s[0:1], s16
+    ], Some(1)),
+    ("a sum of two dwords with its carry", &[
+        0x8004_ff00, 0x0000_02a0, // s_add_u32 s4, s0, 0x2a0
+        0x8205_8001, // s_addc_u32 s5, s1, 0
+        0xf40c_0202, 0xfa00_0000, // s_load_dwordx8 s[8:15], s[4:5], 0x0
+    ], Some(1)),
+    ("operations on two dwords", &[
+        0x9084_8300, // s_lshr_b64 s[4:5], s[0:1], 3
+        0x8f84_8304, // s_lshl_b64 s[4:5], s[4:5], 3
+        0x8784_c404, // s_and_b64 s[4:5], s[4:5], -4
+        0x8584_8004, // s_cselect_b64 s[4:5], s[4:5], 0
+        0xf40c_0202, 0xfa00_02a0, // s_load_dwordx8 s[8:15], s[4:5], 0x2a0
+    ], Some(1)),
+    ("a pointer in memory", &[
+        0xf404_0100, 0xfa00_0058, // s_load_dwordx2 s[4:5], s[0:1], 0x58
+        0xf40c_0202, 0xfa00_0000, // s_load_dwordx8 s[8:15], s[4:5], 0x0
+    ], Some(1)),
+    ("a high half of 0", &[
+        0xbe84_0300, // s_mov_b32 s4, s0
+        0xbe85_0380, // s_mov_b32 s5, 0
+        0xf40c_0202, 0xfa00_0000, // s_load_dwordx8 s[8:15], s[4:5], 0x0
+    ], Some(0)),
+    ("an offset register off a dword", &[
+        0x8010_02ff, 0x0000_02a0, // s_add_u32 s16, 0x2a0, s2
+        0xf40c_0200, 0x2000_0000, // s_load_dwordx8 s[8:15], s[0:1], s16
+    ], Some(1)),
+    ("part of a wider load", &[
+        0xf410_0100, 0xfa00_0290, // s_load_dwordx16 s[4:19], s[0:1], 0x290
+    ], Some(1)),
+    ("a pointer off a dword", &[
+        0x8004_0200, // s_add_u32 s4, s0, s2
+        0xbe85_0301, // s_mov_b32 s5, s1
+        0xf40c_0202, 0xfa00_0000, // s_load_dwordx8 s[8:15], s[4:5], 0x0
+    ], None),
+];
+
+/// The program that ends with an image load through the T# the instructions
+/// `words`, of [`FOLLOWED`], load.
+pub fn followed_program(words: &[u32]) -> Vec<u32> {
+    let mut program = words.to_vec();
+    // s_waitcnt lgkmcnt(0), then image_load v[4:7], v[0:1], s[8:15]
+    // dmask:0xf unorm of a 2D image.
+    program.extend([0xbf8c_c07f, 0xf000_1f08, 0x0002_0400, ENDPGM]);
+    program
+}
+
+/// The wave [`FOLLOWED`]'s programs run on: 3 in s2, two images, their T#s at
+/// [`T_BYTES`], and in memory what the T#s' addresses are worked out from: at
+/// 0x40 the descriptor of a block of four entries of four dwords at 0x60,
+/// whose entry 3 holds the second T#'s index at its second dword; that index
+/// in bits 7 to 13 of the dword at 0x50, every other bit set; and the second
+/// T#'s address at 0x58.
+pub fn followed_world() -> Wave64 {
+    let (_, mut world) = several_worlds().swap_remove(0);
+    world.images.truncate(T_BYTES.len());
+    let base = world.memory.base;
+    world.memory.dwords = memory().dwords;
+    world.sgprs[2] = 3;
+    let mut write = |at: u32, words: &[u32]| {
+        let at = at as usize / 4;
+        world.memory.dwords[at..at + words.len()].copy_from_slice(words);
+    };
+    let [_, second] = T_BYTES;
+    let index = second / 32;
+    let halves = |address: u64| [address as u32, (address >> 32) as u32];
+    let [low, high] = halves(base + 0x60);
+    write(0x40, &[low, high, 0x40, 0]);
+    write(0x50, &[index << 7 | !(0x7f << 7)]);
+    write(0x58, &halves(base + u64::from(second)));
+    write(0x60 + 3 * 16 + 4, &[index]);
+    for (at, image) in T_BYTES.into_iter().zip(&world.images) {
+        write(at, &image.t);
+    }
+    world
+}
+
+/// The title address of the T# at `site` and its words for `wave`, as the
+/// host works them out from the wave's SGPRs and memory, or why it finds
+/// none.
+pub fn followed(site: &ImageSite, wave: &Wave64) -> Result<(u64, Vec<u32>), String> {
+    let memory = &wave.memory;
+    let sgprs: Vec<(u8, u32)> = (0..).zip(wave.sgprs).collect();
+    let regions = [(memory.base, 4 * memory.dwords.len() as u64)];
+    let read = |at: u64, count: usize| {
+        let from = (at - memory.base) as usize / 4;
+        Ok(memory.dwords[from..from + count].to_vec())
+    };
+    let at = image_address(&sgprs, site, regions.into_iter(), regions.len(), read)?;
+    Ok((at, read(at, TEXTURE_SGPRS.into())?))
+}
+
 /// Of each image `lowered`'s accesses name, in order, the one `wave` is
-/// given for the T# at its place in the wave's memory; with none, the one
+/// given for the T# the host finds in the wave's memory; with none, the one
 /// in its turn, whose words the access then finds to be others.
 pub fn named<'a>(lowered: &Lowered, wave: &'a Wave64) -> Vec<Option<&'a Image>> {
     let places = lowered.images().iter().enumerate();
     let image = places.map(|(n, image)| {
-        let site = image.site;
-        let sgpr = usize::from(site.sgpr);
-        let high = if site.paired { wave.sgprs[sgpr + 1] } else { 0 };
-        let table = u64::from(wave.sgprs[sgpr]) | u64::from(high) << 32;
-        let at = (table + u64::from(site.offset) - wave.memory.base) as usize / 4;
-        let words = &wave.memory.dwords[at..at + 8];
-        let given = wave.images.iter().find(|image| image.t == words);
-        given.or(wave.images.get(n))
+        let words = followed(&image.site, wave).map(|(_, words)| words);
+        let given = |image: &&Image| words.as_ref().is_ok_and(|words| image.t[..] == words[..]);
+        wave.images.iter().find(given).or(wave.images.get(n))
     });
     image.collect()
 }
@@ -568,7 +705,8 @@ pub fn refused(wave: Wave) -> Vec<[&'static str; 3]> {
 }
 
 /// The runs [`check_images`] makes: each access through each S# on each
-/// world, those of [`level_worlds`] too, and [`SEVERAL`] on its own.
+/// world, those of [`level_worlds`] too, and [`SEVERAL`] and [`FOLLOWED`] on
+/// their own.
 fn runs() -> Vec<(Vec<u32>, String, Wave64)> {
     let mut runs: Vec<(Vec<u32>, String, Wave64)> = Vec::new();
     for access in &ACCESSES {
@@ -604,6 +742,15 @@ fn runs() -> Vec<(Vec<u32>, String, Wave64)> {
     }
     let several = several_worlds().into_iter();
     runs.extend(several.map(|(name, world)| (SEVERAL.to_vec(), name.to_string(), world)));
+    let followed = FOLLOWED.iter().flat_map(|(name, words, which)| {
+        // Not the image whose T# is there but the other: what the wave meets
+        // when that changed after the host read it.
+        let mut other = followed_world();
+        other.images.remove(which.unwrap_or(0));
+        [("", followed_world()), (", another image given", other)]
+            .map(|(given, world)| (followed_program(words), format!("{name}{given}"), world))
+    });
+    runs.extend(followed);
     runs
 }
 

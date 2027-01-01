@@ -2932,6 +2932,179 @@ fn a_texture_streamed_into_title_memory_reaches_dispatches_and_draws() {
     assert!(texels.chunks_exact(CHANNELS).all(|texel| texel == red));
 }
 
+/// Loads into the eight SGPRs from `first` on, for each `(first, byte)` of
+/// `loads`, the T# off the view heap, its low half in s6, at the index in
+/// byte `byte` of the block whose V# is first in the table whose low half is
+/// in s4; synthetic encodings.
+#[rustfmt::skip]
+fn indexed_t_sharps(loads: &[(u32, usize)]) -> Vec<u32> {
+    let mut program = vec![
+        0xbe85_0380, // s_mov_b32 s5, 0
+        0xbe87_0380, // s_mov_b32 s7, 0
+        0xf408_0e02, 0xfa00_0000, // s_load_dwordx4 s[56:59], s[4:5], 0x0
+    ];
+    for &(first, byte) in loads {
+        program.extend([
+            0xf420_0f1c, 0xfa00_0000 | byte as u32, // s_buffer_load_dword s60, s[56:59], byte
+            0x8f3c_853c, // s_lshl_b32 s60, s60, 5
+            0xf40c_0003 | first << 6, 0x7800_0000, // s_load_dwordx8 s[first..], s[6:7], s60
+        ]);
+    }
+    program
+}
+
+/// What this proves (docs/shader-draw-form.md §12.4 step 108): a mesh stage
+/// and the pixel stage of its draw read textures whose T#s they load off the
+/// bound view heap, in a commit of its own, at indexes a block in memory
+/// holds, each draw at the indexes there when it is made. When a dispatch of
+/// the same execute writes the mesh's index, or the pixel's, after the host
+/// read it, the T#s the lanes then load are another texture's, and they stop
+/// before they read it: the draw leaves no colour. On WARP.
+#[test]
+fn a_mesh_draw_reads_textures_off_the_view_heap_at_indexes_in_a_block() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Made first, so freed after the heaps.
+    let spare = [0; 3].map(Allocation::of);
+    // A block of each format is one colour: yellow, a blue of no alpha and
+    // white.
+    const BC1: u32 = 71;
+    const BC3: u32 = 77;
+    let yellow = [0xe0, 0xff, 0xe0, 0xff, 0, 0, 0, 0];
+    let blue = [0, 0, 0, 0, 0, 0, 0, 0, 0x1f, 0, 0x1f, 0, 0, 0, 0, 0];
+    let white = [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0];
+    let solid: [(u32, &[u8]); 3] = [(BC1, &yellow), (BC3, &blue), (BC1, &white)];
+    let memory = solid.map(|(_, block)| {
+        let mut memory = HostPages::new(1).unwrap();
+        let blocks = memory.bytes().chunks_exact_mut(block.len());
+        blocks.for_each(|b| b.copy_from_slice(block));
+        memory
+    });
+    /// Where the block lies past its table, its bytes, and where in it the
+    /// indexes are of the mesh program's texture, which is the pixel's
+    /// second too, and of the pixel's first, each where a table can start.
+    const BLOCK_AT: usize = 0x40;
+    const BLOCK_BYTES: u32 = 0x60;
+    const MESH_INDEX: usize = 0x20;
+    const PIXEL_INDEX: usize = 0x40;
+    // Its waves run only when the texel's first channel is 1.
+    let gated = once_stored(0, 0, FIRST_IN_A, MESH_GROUP);
+    let mesh = [&indexed_t_sharps(&[(40, MESH_INDEX)]), &gated[2..]].concat();
+    let loads = indexed_t_sharps(&[(40, PIXEL_INDEX), (48, MESH_INDEX)]);
+    let pixel = [&loads[..], &image_pixel(0)[4..]].concat();
+    let pixel = lower_lane_with(&pixel, STEP_LIMIT, WIDE_LANE);
+    let view = SourceKind::View { parameter: 0 };
+    let table = SourceKind::Table { parameter: 1 };
+    let sources = [
+        (0, view),
+        (PAIR_FIRST, view),
+        (4, table),
+        (6, SourceKind::ViewHeap),
+    ]
+    .map(|(first, kind)| Source { first, kind });
+    let slots: [&[(u8, u16)]; 2] = [&[(1, 0)], &[(1, 0)]];
+    let described = Listed {
+        pipelines: vec![mesh_pipeline_of(&mesh, &pixel, sources.into(), slots)],
+        asked: AtomicUsize::new(0),
+    };
+    let images = described.pipelines[0].images.map(<[_]>::len);
+    assert_eq!(images, [1, 2], "each T# is followed");
+    let scene = mesh::memory(None);
+    let described = DrawsAndCounts(described, counts());
+    let title = Title::of(&gpu, described, [MESH].into(), |dwords| {
+        dwords[..scene.dwords.len()].copy_from_slice(&scene.dwords);
+    });
+    let table = title.host as u64 + IMAGE_TABLE_AT as u64;
+    let block = table + BLOCK_AT as u64;
+    write_table(table, &[raw_record(block, BLOCK_BYTES)]);
+    let heap = clear_of_title(&title, &spare);
+    heap.commit(title.heaps());
+    let streamed = [0, 1, 2].map(|n| Streamed::of(solid[n].0, 8, 1, &memory[n]));
+    /// Each texture's index, and the one a dispatch leaves in its place,
+    /// where the heap holds the other's T#.
+    const YELLOW: u32 = 5;
+    const BLUE: u32 = 6;
+    const WHITE: u32 = 7;
+    let held = [
+        (YELLOW, 0),
+        (BLUE, 1),
+        (WHITE, 2),
+        (YELLOW + GROUP_LANES, 2),
+        (BLUE + GROUP_LANES, 0),
+    ];
+    for (index, n) in held {
+        let mut record = [0; DESCRIPTOR_BYTES];
+        let words = streamed[n].t_sharp(0);
+        for (to, word) in record.chunks_exact_mut(4).zip(words) {
+            to.copy_from_slice(&word.to_le_bytes());
+        }
+        write_heap_record_at(heap.address(), index, record);
+    }
+    streamed.iter().for_each(|streamed| streamed.view(&title));
+    let write_index = |byte: usize, index: u32| {
+        // SAFETY: inside the allocation, which lives as long as `title`; the
+        // replayer has waited for its lists before `execute` returns.
+        unsafe { ((block + byte as u64) as *mut u32).write_volatile(index) };
+    };
+
+    let bound = Command::GraphicsRootTable {
+        index: 1,
+        handle: table,
+    };
+    let mut meshes = mesh_list_of(title.host as u64, &[], bound);
+    meshes.push(Command::DescriptorHeaps {
+        ids: [Some(1), None],
+        view_heap: Some(ViewHeap {
+            start: heap.address(),
+            bytes: ALLOCATION_BYTES as u64,
+        }),
+    });
+    meshes.push(Command::DispatchMesh {
+        x: FIRST_GROUP + GROUPS,
+        y: 1,
+        z: 1,
+    });
+    let clear = [CLEAR.to_bits(); CHANNELS];
+    let corners: Vec<_> = (meshlets(&scene).iter())
+        .flat_map(|meshlet| triangles(meshlet.as_ref().unwrap(), &scene))
+        .collect();
+    // Blue's second and third channels, then the third and fourth of the
+    // texture the mesh program reads.
+    for (index, third) in [(YELLOW, 0.0f32), (WHITE, 1.0)] {
+        write_index(MESH_INDEX, index);
+        write_index(PIXEL_INDEX, BLUE);
+        let executed = title.execute(&meshes);
+        assert_eq!(executed.draws_made, 1, "{executed:?}");
+        assert_eq!(executed.stops_reached, 0, "{executed:?}");
+        let colour = [0.0, 1.0, third, 1.0].map(f32::to_bits);
+        let expected: Vec<_> = corners.iter().map(|(c, _)| (&c[..], colour)).collect();
+        let inside = triangles_drawn(&target_pixels(&gpu, &title), SIDE, &expected, clear);
+        assert!(inside.iter().all(|n| *n > 0), "{inside:?}");
+    }
+
+    // The mesh program's T# and the pixel's two, at each draw.
+    let timed = title.heaps().counters().unwrap().t_sharps.unwrap();
+    assert_eq!(timed.count, 2 * 3);
+
+    for byte in [MESH_INDEX, PIXEL_INDEX] {
+        write_index(MESH_INDEX, YELLOW);
+        write_index(PIXEL_INDEX, BLUE);
+        let writes = count_list(Some(block + byte as u64), [1, 1, 1]);
+        let executed = title.execute_all(&[&writes, &meshes]);
+        let made = (executed.dispatches_made, executed.draws_made);
+        assert_eq!(made, (1, 1), "{executed:?}");
+        assert!(executed.stops_reached > 0, "{executed:?}");
+        let pixels = target_pixels(&gpu, &title);
+        assert!(
+            pixels.iter().all(|pixel| *pixel == clear),
+            "index at {byte}"
+        );
+    }
+}
+
 /// `D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT`, which the title closes an
 /// argument buffer to after the pass that writes it.
 const INDIRECT_ARGUMENT: u32 = D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32;

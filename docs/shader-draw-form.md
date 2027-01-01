@@ -2244,9 +2244,11 @@ level and the taps its footprint asks for.
 - **Two passes.** The first lowering notes that the program holds image
   accesses. A second runs with what `sample::facts` finds over the first's
   cases, through the provenance pass (§10.1): each T# must be one scalar
-  load's run of eight dwords through launch SGPR `n` with `n + 1` or a high
-  half of 0, at a constant offset and with no offset register (the site,
-  `ImageSite`), else the access stops by name (`DESCRIPTOR_NOT_TRACED`).
+  load's run of eight dwords, at an address the host can work out before the
+  draw from the launch SGPRs, constants and title memory, by at most 32
+  scalar loads and operations (the site, `ImageSite`, §12.4 step 108). Else
+  the access stops by what the address rests on (`provenance::Leaf`), or, for
+  a T# that is no such run, as `DESCRIPTOR_NOT_TRACED`.
   The S# may come from anywhere: the entry tests and decodes it as it runs.
   A program with no image lowers to the same text as before.
 - **The images.** Accesses of one site by instructions of one shape name one
@@ -2344,9 +2346,10 @@ level and the taps its footprint asks for.
   what the T#'s format holds of it (its nearest step, by `image_stored`, or
   a small float, which the host rounds towards zero)
   and 0 where the dmask names none; past an edge it writes nothing.
-- **The host** (§12.4 steps 83 and 87). For each image of an entry the
-  resolver reads the eight dwords where the wave loads them
-  (`resolve::image_address`) and finds the texture at the T#'s base: the one
+- **The host** (§12.4 steps 83, 87 and 108). For each image of an entry the
+  resolver works out the address the wave loads the eight dwords at, step by
+  step by the interpreter's own rules (`resolve::image_address`), reads them
+  there and finds the texture at the T#'s base: the one
   last bound as a target, cleared, put in unordered access or stored to there,
   if the T# is one of it, else that of the newest texture view the title made
   there (device methods 18, 19 and 70, `Resolve::texture_viewed`). The T# must
@@ -2793,7 +2796,8 @@ compute, and drawn from what the waves exported.
    description, graphics root signature, tables and constants, and the
    tables read at the execute. Each logged unserved view creation
    (device methods 17 to 21, 24 and 70; 17 and 70 newly logged, 256
-   calls each) adds `view creation by method M not served: ...`: its
+   calls each, and since step 108 method 61, a sampler's) adds `view
+   creation by method M not served: ...`: its
    resource objects' title addresses and bytes and its descriptor
    handles' heap and index. The compute root view setters (list slots
    41, 43, 45) were already logged and counted by C0. No refusal or count
@@ -9938,8 +9942,9 @@ compute, and drawn from what the waves exported.
     **Limits.**
 
     - A texture's descriptor loaded off the heap at a constant offset is found
-      as one in a table is. At an offset in a register it still stops by name:
-      the host must know the texture before the draw. Of the scene's 271 mesh
+      as one in a table is. At an offset in a register it stopped by name
+      until step 108: the host must know the texture before the draw. Of the
+      scene's 271 mesh
       descriptions with the row, between 35 and 143 have a stage that needs
       such a descriptor or a sampler off a heap; of the 44 plain ones, two at
       most.
@@ -10234,3 +10239,139 @@ compute, and drawn from what the waves exported.
      format) and how many the S#'s form (a border), and how many of its images
      are not given, as a shadow map may be a depth target the host does not
      bind yet.
+
+108. Built, a T# at an address the program works out is found by the host
+     before the draw (§11.10). Until this step only one loaded at a constant
+     offset from an address in launch SGPRs was. Any other access stopped as
+     "not one scalar load through a launch address", with no word of why.
+
+     In run 334 all 278 mesh descriptions that the scene's draws asked for
+     and were refused load a buffer's dword and have root constants. Between
+     21 and 85 of them have a mesh stage that loads a T# it declares no
+     texture for, which is one off the view heap (step 104), and so do 14 to
+     65 of their 224 pixel stages, and none to two of the 81 pixel stages of
+     plain draws. The low ends count programs with a listed image
+     instruction, the high ends any load of eight dwords past the declared
+     textures. No log holds the instructions between. That the heap's index
+     is a dword of the draw's own block, found by a root constant, is
+     inferred: no root constant logged is an index itself. Between 24 and 89
+     of the 278 have no other stop at a T# or an S#.
+
+     **The rule.** The provenance pass already knew which values are the same
+     for a whole draw (`Uniform`). `ImageSources::site` now walks such a
+     value back to the launch SGPRs and constants and gives the host a list
+     of steps (`anaconda_wave::image::ImageSite`): whole scalar loads, and
+     scalar operations the interpreter runs as a function of their sources,
+     `s_mulk_i32` and `s_bfe_u32` among them. Each instruction is one step
+     however often its value is used, and the list, the T#'s own load
+     counted, is at most 32 long. A tree of values could be read 2^30 times,
+     on the replay thread.
+
+     `image_address` runs the list once, in order, before each draw or
+     dispatch. It uses the interpreter's own functions and the wave's regions
+     in the wave's order, so each load is one read, a dword past a buffer's
+     bound is 0, and an address the wave would stop at is none. It does not
+     read an SGPR that the launch does not fill as 0, as it did: the image is
+     then not given, with the SGPR's name. The same for a load whose dwords
+     lie in two regions that are not one run of title memory.
+
+     **What keeps it exact.** The shader's texts do not change but for those
+     whose stop goes: the wave still loads the T# itself and compares its
+     eight dwords with the ones the host bound a texture for, and the lanes
+     stop if they differ (`image::NOT_GIVEN`). So an index that changes after
+     the host read it stops lanes and never shows a wrong texture. No hatch
+     and no switch.
+
+     **What still stops, now by what the T# rests on** (`provenance::Leaf`).
+     The stop's text and `stops_by_name`, so the `draw entries:` lines, say
+     which. Of several the one furthest down this list is said:
+
+     - eight dwords that are not one load's run;
+     - more than 32 steps;
+     - a scalar instruction not followed: among them `s_bitset*`, `s_cmov*`,
+       `s_cmpk_*`, `s_addk_i32` and `s_bfe_i32`, which the pass knows and the
+       host does not run yet;
+     - M0 or EXEC; VCC; neither is followed by the pass;
+     - what a call with no callee linked left;
+     - a value that differs by the path taken or in a loop;
+     - a vector instruction's result, such as `v_readfirstlane_b32`: no work
+       before the draw can find that one.
+
+     The passes that name the table slots a program writes, or reads as
+     buffers (`writes_within_tables`, `table_slots_read_as_buffers`), still
+     take a descriptor loaded at an offset in a register for one of no known
+     slot. If they followed it as a T# is, a store through any slot could be
+     booked to the first, and the memory it wrote would not be marked.
+
+     **Limits.**
+
+     - Whether the scene's chains are of this kind is not known. Run 86's
+       survey of the start-up shaders has 1,310 of 1,459 image accesses of
+       mesh programs at such an address, and 14,511 of 35,826 of pixel
+       programs, the T#s in tables among them.
+     - Mesh stages that stopped now draw, and their pixels run whole
+       programs, so what step 93 says of long lists of pixels holds the more.
+       A list the GPU works on for too long can lose the device.
+     - The streamed textures such a program names are loaded at the first draw
+       that reads them, on the replay thread (step 89).
+     - Three or four reads of title memory a T# where there was one, some of
+       them uncached. Two T#s of a draw that share a load read it twice.
+     - An image more in a program can push a later one past the 64 that are
+       bound (`TOO_MANY_IMAGES`).
+     - A program's S# may still come from the sampler heap, whose SGPR is 0
+       (step 104), and stops there.
+
+     **Every sampler in the log.** Device method 61 makes a sampler's
+     descriptor from a description, and method 24 copies it into the heap the
+     shaders read. Run 334 has 54 samplers, and its log 13 of their
+     descriptions, as it keeps a method's first calls and three frames. Method
+     61 is now logged as the view creations are, each call with its heap
+     index and the first 24 dwords of its description, as `view creation by
+     method 61 not served: ...`. It is no more served than it was.
+
+     **Proof.** Unit tested headless, and each seen failing with its rule
+     out. Through the lowering, the host and the interpreter on one memory,
+     14 programs: an index in a block; one past the block's bound; both sides
+     of a select; a field times a stride; a field of 32 bits or more, where
+     the wave stops; two negative factors; a sum with its carry; operations on
+     two dwords; a pointer in memory; a high half of 0; an offset register off
+     a dword; part of a wider load; and a pointer off a dword, where the wave
+     stops. In the walk: 32 steps followed and 33 not, each instruction one
+     step, each reason above by its name, the later of two in either order,
+     and one T# one image however its address is made. In the host: the order
+     of the regions and which answer a 32-bit address, a T# past its buffer's
+     bound or its region's end, an SGPR not launched, dwords in two regions,
+     31 loads each read once, and an index that changes between two draws. A
+     store and a buffer read at an offset register are still of no known slot.
+
+     23,326 texts of the test programs in every form of entry, and 468 of
+     entries made from containers, made by this tree and by the one before it,
+     are the same, byte for byte. Of the 5,634 programs the crate's tests
+     lowered before, two differ, whose T# is now followed: one with the high
+     half in another launch SGPR than the next, one at an offset register.
+
+     Written for WARP, which Windows CI runs, and run here under Wine, over
+     vkd3d-proton on a software Vulkan adapter with the entries compiled by
+     FXC. The 14 programs leave waves of 64 and of 32 lanes as the
+     interpreter does, and stop where another image than the T#'s is given. A
+     mesh stage and its pixel stage read three textures off the heap, in a
+     commit of its own, at indexes in a block, each draw at the indexes of
+     its time; when a dispatch of the same execute writes the mesh's index or
+     the pixel's after the host read it, the lanes stop and no colour is
+     drawn. That was seen failing with the shader's compare out, where the
+     mesh drew on with no stop. Not run on WARP, on a graphics card or in the
+     game, and no title entry was compiled.
+
+     **To read from the next run**, in this order:
+
+     - a lost device, and the lists before it;
+     - `textures loaded so far`, its time and `let go for room`;
+     - the reasons above by stage, on the `draw entries:` and stop lines: many
+       of a vector instruction's result say that the shader must index the
+       textures itself, many of VCC that the pass should follow it;
+     - why images are `not given`, on the `resolve:` lines, which hold each
+       T#'s steps: null views (heap indexes 0 to 9) are likely;
+     - the 54 descriptions of method 61;
+     - `T#s N totalling T ms, longest L ms` in the `[measure] replay:` line:
+       the time to find and read the T#s alone, without the textures' loading
+       (`T#s busy` while the resolver is at work).

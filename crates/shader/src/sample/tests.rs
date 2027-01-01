@@ -2,10 +2,11 @@ use super::*;
 use crate::container::PIXEL_LAUNCH;
 use crate::{lower_compute, lower_lane_with, lower_quad, LaneLaunch, Launch, Lowered, Slot, Stop};
 use anaconda_wave::float;
-use anaconda_wave::image::{ImageSite, Shape, TEXTURE_FORM};
+use anaconda_wave::image::{ImageSite, Load, LoadBase, Shape, Word, TEXTURE_FORM, TEXTURE_SGPRS};
 use anaconda_wave::launch::LOD_FROM_QUAD;
 use anaconda_wave::store::READ_ONLY;
 use anaconda_wave::Error;
+use std::sync::Arc;
 
 /// `s_endpgm`.
 const ENDPGM: u32 = 0xbf81_0000;
@@ -122,13 +123,8 @@ fn refusals(lowered: &Lowered) -> Vec<Refusal> {
 /// An image read through the T# at byte `offset` off launch SGPR 0, its
 /// high half the next when `paired`.
 fn read(paired: bool, offset: u32) -> ImageUse {
-    let site = ImageSite {
-        sgpr: 0,
-        paired,
-        offset,
-    };
     ImageUse {
-        site,
+        site: ImageSite::through(0, paired, offset),
         shape: Shape::Plane,
         stored: false,
         sampled: false,
@@ -222,20 +218,52 @@ fn a_footprint_is_of_the_registers_named() {
 }
 
 #[test]
-fn a_t_sharp_not_loaded_through_a_launch_address_is_refused_by_name() {
+fn a_t_sharp_at_an_address_of_any_launch_sgprs_is_followed() {
+    let with = |words: &[u32], word: u32| {
+        let mut program = title_shaped(&[]);
+        let at = program.iter().position(|&w| w == words[0]).unwrap();
+        program[at + words.len() - 1] = word;
+        pixel(&program)
+    };
+    let site = |base: [Word; 2], register| ImageSite {
+        steps: Arc::new([]),
+        load: Load {
+            base: LoadBase::Pointer(base),
+            offset: 0x20,
+            register,
+            count: TEXTURE_SGPRS,
+        },
+    };
+    let zero = Word::Constant(0);
     // s_mov_b32 s1, s2: the high half another launch SGPR than the next.
-    let mut program = title_shaped(&[]);
-    let at = program.iter().position(|&w| w == HIGH_ZERO).unwrap();
-    program[at] = 0xbe81_0302;
-    let lowered = pixel(&program);
+    let lowered = with(&[HIGH_ZERO], 0xbe81_0302);
+    let found = &lowered.images()[0].site;
+    assert_eq!(*found, site([Word::Launch(0), Word::Launch(2)], zero));
+    // s_load_dwordx8 s[4:11], s[0:1], s20 offset:0x20.
+    let lowered = with(&LOAD_T, 0x2800_0020);
+    let found = &lowered.images()[0].site;
+    assert_eq!(*found, site([Word::Launch(0), zero], Word::Launch(20)));
+}
+
+#[test]
+fn an_image_access_stops_with_what_its_t_sharp_rests_on() {
+    let high = |word: u32| {
+        let mut program = title_shaped(&[]);
+        let at = program.iter().position(|&w| w == HIGH_ZERO).unwrap();
+        program[at] = word;
+        pixel(&program)
+    };
+    // v_readfirstlane_b32 s1, v4, and s_mov_b32 s1, vcc_lo.
+    for (word, leaf) in [(0x7e02_0504, Leaf::Vector), (0xbe81_036a, Leaf::Vcc)] {
+        let lowered = high(word);
+        assert!(lowered.images().is_empty());
+        assert!(refusals(&lowered).contains(&leaf.refusal()));
+        let name = format!("image_sample ({})", leaf.refusal());
+        assert!(lowered.stops_by_name().contains_key(&name), "{name}");
+    }
+    // s_mov_b32 s5, 0: a dword of the T# that is no load's.
+    let lowered = pixel(&title_shaped(&[0xbe85_0380]));
     assert!(refusals(&lowered).contains(&DESCRIPTOR_NOT_TRACED));
-    assert!(lowered.images().is_empty());
-    // s_load_dwordx8 s[4:11], s[0:1], s20 offset:0x20: an offset register
-    // the site would not hold (the load itself is refused).
-    let mut program = title_shaped(&[]);
-    let at = program.iter().position(|&w| w == LOAD_T[0]).unwrap();
-    program[at + 1] = 0x2800_0020;
-    assert!(pixel(&program).images().is_empty());
 }
 
 #[test]

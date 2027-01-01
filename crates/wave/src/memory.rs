@@ -983,10 +983,7 @@ impl ScalarLoad {
 
     /// The byte offset from the base when the wave's SGPRs are `sgprs`.
     pub fn offset_in(&self, sgprs: &[u32]) -> u64 {
-        let register = self
-            .soffset
-            .map_or(0, |s| sgprs[s] & !(DWORD_BYTES as u32 - 1));
-        u64::from(self.offset) + u64::from(register)
+        scalar_offset(self.offset, self.soffset.map_or(0, |s| sgprs[s]))
     }
 
     /// The first of the SGPRs the load writes as a run: a pointer load's
@@ -999,6 +996,13 @@ impl ScalarLoad {
             _ => None,
         }
     }
+}
+
+/// The byte offset from its base of a scalar load at `offset` whose offset
+/// register holds `register`: the register's two low bits are dropped as the
+/// hardware drops them.
+pub fn scalar_offset(offset: u32, register: u32) -> u64 {
+    u64::from(offset) + u64::from(register & !(DWORD_BYTES as u32 - 1))
 }
 
 /// The first of the `count` SGPRs `op` names, or why not: another register

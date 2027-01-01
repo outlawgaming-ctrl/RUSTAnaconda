@@ -107,6 +107,19 @@ const TRAP_STATUS: &[u32] = &[0xba80_3803, 0x0000_0000];
 const MODE_FROM_SGPR: &[u32] = &[0xb980_3801];
 /// `s_round_mode 0x1`.
 const ROUND_MODE: &[u32] = &[0xbfa4_0001];
+/// `s_mov_b32 s2, vcc_lo`, `s_mov_b32 s2, m0` and `s_mov_b32 s2, exec_lo`.
+const VCC_TO_S2: &[u32] = &[0xbe82_036a];
+const M0_TO_S2: &[u32] = &[0xbe82_037c];
+const EXEC_TO_S2: &[u32] = &[0xbe82_037e];
+/// `s_bitset1_b32 s2, 4`.
+const SET_BIT_S2: &[u32] = &[0xbe82_1d84];
+/// `s_add_u32 s2, vcc_lo, s9` and `s_add_u32 s2, s9, vcc_lo`.
+const VCC_AND_S9: &[u32] = &[0x8002_096a];
+const S9_AND_VCC: &[u32] = &[0x8002_6a09];
+/// `s_add_u32 s2, s2, s2`.
+const DOUBLE: &[u32] = &[0x8002_0202];
+/// `v_cmp_eq_u32_e64 s[2:3], v0, v1`.
+const COMPARE_LANES: &[u32] = &[0xd4c2_0002, 0x0002_0300];
 
 #[test]
 fn each_word_is_the_instruction_meant() {
@@ -165,6 +178,14 @@ fn each_word_is_the_instruction_meant() {
         ),
         (MODE_FROM_SGPR, "s_setreg_b32 hwreg(HW_REG_MODE, 0, 8), s0"),
         (ROUND_MODE, "s_round_mode 0x1"),
+        (VCC_TO_S2, "s_mov_b32 s2, vcc_lo"),
+        (M0_TO_S2, "s_mov_b32 s2, m0"),
+        (EXEC_TO_S2, "s_mov_b32 s2, exec_lo"),
+        (SET_BIT_S2, "s_bitset1_b32 s2, 4"),
+        (VCC_AND_S9, "s_add_u32 s2, vcc_lo, s9"),
+        (S9_AND_VCC, "s_add_u32 s2, s9, vcc_lo"),
+        (DOUBLE, "s_add_u32 s2, s2, s2"),
+        (COMPARE_LANES, "v_cmp_eq_u32_e64 s[2:3], v0, v1"),
         (&FMA_MIX_LOW, "v_fma_mixlo_f16 v1, v0, v2, v4"),
         (&FMA_MIX_HIGH, "v_fma_mixhi_f16 v1, v0, v2, v4"),
         (&PACK_WORDS, "v_pack_b32_f16 v1, v0, v2"),
@@ -198,6 +219,107 @@ fn base(parts: &[&[u32]]) -> String {
     let sites = traced(parts).sites;
     let last = sites.keys().find(|kind| kind.starts_with("s_load_dwordx2"));
     last.expect("a site").split(' ').nth(1).unwrap().to_string()
+}
+
+/// Where the image access that ends the program of `parts` loads its T#.
+fn image_site(parts: &[&[u32]]) -> Result<ImageSite, Leaf> {
+    let program = [parts, &[SAMPLE, ENDPGM]].concat().concat();
+    let cases = reach(&mut Emitter::surveying(&program, Wave::Wave64));
+    let access = program.len() - ENDPGM.len() - SAMPLE.len();
+    ImageSources::of(&cases).site(access, 8)
+}
+
+#[test]
+fn a_t_sharp_not_followed_says_what_it_rests_on() {
+    // Each but the first and the last loads its T# through s[2:3].
+    let cases: [(&str, &[&[u32]], Leaf); 19] = [
+        ("launch SGPRs", &[], Leaf::NotOneLoad),
+        ("a lane's", &[FIRST_LANE, LOAD_16], Leaf::Vector),
+        (
+            "a compare of lanes",
+            &[COMPARE_LANES, LOAD_16],
+            Leaf::Vector,
+        ),
+        (
+            "loaded at a lane's",
+            &[FIRST_LANE, POINTER, LOAD_16],
+            Leaf::Vector,
+        ),
+        (
+            "at a lane's offset",
+            &[FIRST_LANE_S9, POINTER_OFFSET_S9, LOAD_16],
+            Leaf::Vector,
+        ),
+        (
+            "a loop's count",
+            &[ADD, LOAD_16, COMPARE, BACK_FIVE],
+            Leaf::Paths,
+        ),
+        ("one path's", &[SKIP_ONE, ADD, LOAD_16], Leaf::Paths),
+        (
+            "a lane's on one path",
+            &[SKIP_ONE, FIRST_LANE, LOAD_16],
+            Leaf::Vector,
+        ),
+        ("VCC", &[VCC_TO_S2, LOAD_16], Leaf::Vcc),
+        ("M0", &[M0_TO_S2, LOAD_16], Leaf::ExecOrM0),
+        ("EXEC", &[EXEC_TO_S2, LOAD_16], Leaf::ExecOrM0),
+        ("the EXEC saved", &[SAVE_EXEC, LOAD_16], Leaf::ExecOrM0),
+        (
+            "a select by the SCC EXEC set",
+            &[SAVE_EXEC_4, SELECT, LOAD_16],
+            Leaf::ExecOrM0,
+        ),
+        ("M0's index", &[INDEXED, LOAD_16], Leaf::ExecOrM0),
+        ("the program's own place", &[GET_PC, LOAD_16], Leaf::Scalar),
+        // The pass knows it the same for the whole draw; the host does not
+        // run it.
+        ("a bit set", &[SET_BIT_S2, LOAD_16], Leaf::Scalar),
+        ("the launch's SCC", &[SELECT, LOAD_16], Leaf::Scalar),
+        ("a call before", &[CALL_LAUNCHED, LOAD_16], Leaf::Call),
+        (
+            "one dword of its own",
+            &[COPY_PAIR, LOAD_8, ZERO_S9],
+            Leaf::NotOneLoad,
+        ),
+    ];
+    for (name, parts, leaf) in cases {
+        assert_eq!(image_site(parts), Err(leaf), "{name}");
+    }
+    let named: BTreeSet<Leaf> = cases.iter().map(|(.., leaf)| *leaf).collect();
+    let all = Leaf::ALL.into_iter();
+    assert!(all
+        .filter(|leaf| *leaf != Leaf::TooLong)
+        .eq(named.into_iter()));
+    // Of two, the one no work before the draw could find, in either order.
+    for both in [VCC_AND_S9, S9_AND_VCC] {
+        let lane = image_site(&[FIRST_LANE_S9, both, LOAD_16]);
+        assert_eq!(lane, Err(Leaf::Vector));
+        assert_eq!(image_site(&[both, LOAD_16]), Err(Leaf::Vcc));
+    }
+}
+
+#[test]
+fn a_t_sharp_is_followed_through_32_steps_each_named_once() {
+    // Each step takes the one before it twice: as a tree of values the
+    // longest would be read 2^31 times.
+    let doubled = |times: usize| {
+        let parts = [vec![DOUBLE; times], vec![LOAD_16]].concat();
+        image_site(&parts)
+    };
+    let site = doubled(STEPS_MOST - 1).unwrap();
+    assert_eq!(site.steps.len(), STEPS_MOST - 1);
+    let of = |step: u8| [Word::Of(step, 0), Word::Constant(0)];
+    for (step, before) in site.steps.iter().skip(1).zip(0..) {
+        let Step::Operation { name, sources, .. } = step else {
+            panic!("{step:?}");
+        };
+        assert_eq!((*name, *sources), ("s_add_u32", [of(before); 2]));
+    }
+    assert_eq!(doubled(STEPS_MOST), Err(Leaf::TooLong));
+    // A walk as deep as a program is long would be no better than a list
+    // as long.
+    assert_eq!(doubled(20_000), Err(Leaf::TooLong));
 }
 
 #[test]
@@ -359,7 +481,7 @@ fn a_loop_ends_and_what_it_changes_is_unknown_at_its_head() {
     // s0 counts to 8.
     let program = [COUNT_S0, COMPARE_S0, BACK_THREE, ENDPGM];
     let head = &states(&program)[&0];
-    assert_eq!(head.sgprs[0], Origin::Unknown);
+    assert_eq!(head.sgprs[0], Origin::Unknown(Leaf::Paths));
     assert_eq!(head.sgprs[1], Origin::Launch(1));
     // A load whose base the loop changes is no one value.
     let found = traced(&[ADD, LOAD_16, COMPARE, BACK_FIVE, SAMPLE, ENDPGM]);
@@ -486,7 +608,8 @@ fn a_program_that_only_jumps_forward_takes_each_case_up_once() {
     assert_eq!(steps, cases.len());
     let end = &states[&(program.len() - 1)];
     let (written, launched) = end.sgprs.split_at(IF_ELSES as usize);
-    assert!(written.iter().all(|origin| *origin == Origin::Unknown));
+    let paths = Origin::Unknown(Leaf::Paths);
+    assert!(written.iter().all(|origin| *origin == paths));
     assert_eq!(launched[0], Origin::Launch(written.len()));
 }
 

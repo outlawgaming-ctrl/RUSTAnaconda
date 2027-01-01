@@ -27,9 +27,13 @@ use anaconda_pipeline::{overwrites_all, Blend};
 use anaconda_texture::{Description, DESCRIPTION_BYTES};
 use anaconda_wave::export::half_to_single;
 use anaconda_wave::fetch::{Buffer, BufferRefusal, FLOAT_BYTES, HALF_BYTES};
-use anaconda_wave::image::{ImageSite, ImageUse};
-use anaconda_wave::memory::widened;
+use anaconda_wave::image::{ImageSite, ImageUse, Load, LoadBase, Step, Word};
+use anaconda_wave::memory::{
+    pointer_base, scalar_descriptor, scalar_offset, widened, Buffer as ScalarBuffer,
+};
 use anaconda_wave::mesh::GROUP_WAVES;
+use anaconda_wave::scalar::{extracted, EXTRACT_FIELD, FIELD_WIDTH, PURE};
+use anaconda_wave::Refusal;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
@@ -1822,51 +1826,165 @@ fn filled(sources: &[Source], arguments: RootArguments<'_>) -> Result<Filled, Un
     Ok((sgprs, memory))
 }
 
-/// The bytes of a T#.
-pub const T_BYTES: u64 = 32;
-
-/// The title address of the T# a program loads at `site`, as
-/// its wave addresses it: the launch SGPRs `sgprs` (the last value of an
-/// SGPR wins, as the launch block takes them) give the base, its high
-/// half 0 unless `site.paired`, plus the offset; a result whose high half
-/// is 0 lies in the 4 GiB window of a region
-/// (`anaconda_wave::memory::Memory::dword`). Of the wave's `regions`, base
-/// and bytes, the first that holds the T#'s bytes, in the order the wave
-/// reads them; `None` when none does, where the wave's load would stop.
-/// Only the first `low` of them answer a 32-bit address, all of them but
-/// for a wide draw ([`named_buffer_regions`]).
+/// The title address of the T# a program loads at `site`, or why there is
+/// none: the address is worked out as the wave works it out, by the
+/// interpreter's own functions, from the launch SGPRs `sgprs` (the last value
+/// of an SGPR wins, as the launch block takes them) and the title's memory,
+/// whose dwords `read` gives: so many, at an address. Each of the site's
+/// steps runs once, in order, so each scalar load among them is one read.
+///
+/// An SGPR not in `sgprs` is refused and not read as the 0 the launch block
+/// holds for it: the console's launch gives it something, and so may the
+/// host's further on, as it does a dispatch's group number. So is a load the
+/// wave would stop at, or whose dwords are not together in title memory.
+///
+/// Memory is as the wave has it ([`given_at`]): `regions`, base and bytes,
+/// in the order the wave reads them, of which only the first `low` answer a
+/// 32-bit address, all of them but for a wide draw ([`named_buffer_regions`]).
 pub fn image_address(
     sgprs: &[(u8, u32)],
-    site: ImageSite,
-    regions: impl IntoIterator<Item = (u64, u64)>,
+    site: &ImageSite,
+    regions: impl Iterator<Item = (u64, u64)> + Clone,
     low: usize,
-) -> Option<u64> {
-    let launched = |n: u8| {
-        sgprs
-            .iter()
-            .rev()
-            .find(|(sgpr, _)| *sgpr == n)
-            .map_or(0, |(_, value)| *value)
+    read: impl Fn(u64, usize) -> Result<Vec<u32>, String>,
+) -> Result<u64, String> {
+    let mut steps = Steps {
+        sgprs,
+        made: Vec::with_capacity(site.steps.len()),
     };
-    let high = if site.paired {
-        launched(site.sgpr.checked_add(1)?)
-    } else {
-        0
-    };
-    let full = (u64::from(high) << u32::BITS | u64::from(launched(site.sgpr)))
-        .checked_add(u64::from(site.offset))?;
-    let answering = match full >> u32::BITS {
+    for (n, step) in site.steps.iter().enumerate() {
+        let gives = match step {
+            Step::Load(load) => {
+                let placed = steps.placed(load, regions.clone(), low);
+                placed.and_then(|(at, given)| {
+                    let mut dwords = match given {
+                        0 => Vec::new(),
+                        given => read(at, given).map_err(|why| format!("{at:#x}: {why}"))?,
+                    };
+                    dwords.resize(load.count.into(), 0);
+                    Ok((dwords, false))
+                })
+            }
+            Step::Operation { name, sources, scc } => steps.operated(name, sources, *scc),
+        };
+        let gives = gives.map_err(|why| format!("step {n} of its address: {why}"))?;
+        steps.made.push(gives);
+    }
+    match steps.placed(&site.load, regions, low)? {
+        (at, given) if given == usize::from(site.load.count) => Ok(at),
+        _ => Err("its load runs past its buffer's bound".to_string()),
+    }
+}
+
+/// What the steps of a T#'s address are worked out from ([`image_address`]).
+struct Steps<'a> {
+    /// The launch SGPRs.
+    sgprs: &'a [(u8, u32)],
+    /// What each step so far gave: its dwords, and the SCC it left.
+    made: Vec<(Vec<u32>, bool)>,
+}
+
+impl Steps<'_> {
+    /// What `word` holds.
+    fn held(&self, word: Word) -> Result<u32, String> {
+        Ok(match word {
+            Word::Launch(n) => {
+                let mut last = self.sgprs.iter().rev();
+                let (_, value) = last
+                    .find(|(sgpr, _)| *sgpr == n)
+                    .ok_or_else(|| format!("the launch gives no s{n}"))?;
+                *value
+            }
+            Word::Constant(value) => value,
+            Word::Of(step, dword) => self.made[usize::from(step)].0[usize::from(dword)],
+            Word::Scc(step) => self.made[usize::from(step)].1.into(),
+        })
+    }
+
+    /// The source `low` and `high` are, as two dwords.
+    fn wide(&self, [low, high]: [Word; 2]) -> Result<u64, String> {
+        Ok(u64::from(self.held(low)?) | u64::from(self.held(high)?) << u32::BITS)
+    }
+
+    /// Where `load` reads its dwords in title memory, and how many of them:
+    /// the others lie past its buffer's bound and read 0
+    /// (`Wave64::scalar_memory`). Else why the wave stops there, or that they
+    /// are not one run.
+    fn placed(
+        &self,
+        load: &Load,
+        regions: impl Iterator<Item = (u64, u64)> + Clone,
+        low: usize,
+    ) -> Result<(u64, usize), String> {
+        let named = |why: Refusal| why.to_string();
+        let buffer = match load.base {
+            LoadBase::Pointer([low, high]) => {
+                let (low, high) = (self.held(low)?, self.held(high)?);
+                let base = pointer_base(low, high);
+                let base = base.map_err(|_| format!("{high:#x}:{low:#x} is no load's address"))?;
+                ScalarBuffer { base, bound: None }
+            }
+            LoadBase::Descriptor(words) => {
+                let [low, high, records, format] = words.map(|word| self.held(word));
+                let words = [low?, high?, records?, format?];
+                scalar_descriptor(words).map_err(|why| format!("{words:x?}: {why}"))?
+            }
+        };
+        let offset = scalar_offset(load.offset, self.held(load.register)?);
+        let mut first = 0;
+        for n in 0..u64::from(load.count) {
+            let past = n * DWORD_BYTES;
+            let Some(address) = buffer.scalar_dword_at(offset + past).map_err(named)? else {
+                return Ok((first, n as usize));
+            };
+            let at = given_at(address, regions.clone(), low)
+                .ok_or_else(|| format!("{address:#x} is in no memory region it has"))?;
+            if n == 0 {
+                first = at;
+            } else if at != first + past {
+                return Err(format!("{at:#x} is not {past:#x} bytes past {first:#x}"));
+            }
+        }
+        Ok((first, load.count.into()))
+    }
+
+    /// The dwords and the SCC the scalar operation `name` gives from `sources`
+    /// and `scc`, by the interpreter's own table, or why it gives none.
+    fn operated(
+        &self,
+        name: &str,
+        sources: &[[Word; 2]; 2],
+        scc: Word,
+    ) -> Result<(Vec<u32>, bool), String> {
+        let (a, b) = (self.wide(sources[0])?, self.wide(sources[1])?);
+        let (result, scc) = if name == EXTRACT_FIELD {
+            let field = extracted(a as u32, b as u32).ok_or_else(|| FIELD_WIDTH.to_string())?;
+            (field.into(), Some(field != 0))
+        } else {
+            let (_, run) = PURE.iter().find(|(pure, _)| *pure == name).ok_or(name)?;
+            run(a, b, self.held(scc)? != 0)
+        };
+        let dwords = vec![result as u32, (result >> u32::BITS) as u32];
+        Ok((dwords, scc == Some(true)))
+    }
+}
+
+/// The title address at which a wave given `regions` finds the dword it
+/// reads at `address`: in the first that holds it, as
+/// `anaconda_wave::memory::Memory::dword` finds it in one, an address whose
+/// high half is 0 lying in the 4 GiB window of a region and answered by the
+/// first `low` of them alone. `None` when none does or it is off a dword.
+fn given_at(address: u64, regions: impl Iterator<Item = (u64, u64)>, low: usize) -> Option<u64> {
+    let answering = match address >> u32::BITS {
         0 => low,
         _ => usize::MAX,
     };
-    regions.into_iter().take(answering).find_map(|(base, len)| {
-        let address = widened(full, base);
-        // The wave's scalar load refuses an address off a dword; the host
-        // reads the T# as dwords.
-        let inside = address % 4 == 0
-            && address >= base
-            && address.checked_add(T_BYTES)? <= base.checked_add(len)?;
-        inside.then_some(address)
+    regions.take(answering).find_map(|(base, len)| {
+        let at = widened(address, base);
+        let inside = at % DWORD_BYTES == 0
+            && at >= base
+            && at.checked_add(DWORD_BYTES)? <= base.checked_add(len)?;
+        inside.then_some(at)
     })
 }
 
@@ -2366,6 +2484,8 @@ mod tests {
     use anaconda_pipeline::root_signature::Descriptor;
     use anaconda_pipeline::OPAQUE;
     use anaconda_wave::fetch::UNORM8_BYTES;
+    use std::cell::Cell;
+    use std::iter;
 
     /// A target of `kind` and `format` over a resource of `samples`.
     fn target(kind: TargetKind, format: u32, samples: u32) -> Target {
@@ -2563,76 +2683,259 @@ mod tests {
         assert_eq!(dispatch_table_address(&map, &none), None);
     }
 
-    /// A T# site through launch SGPR 4, 0x20 bytes on.
-    const SITE: ImageSite = ImageSite {
-        sgpr: 4,
-        paired: false,
-        offset: 0x20,
-    };
+    /// Dwords of title memory from `base`, and the times they were read.
+    struct Title {
+        base: u64,
+        dwords: Vec<u32>,
+        reads: Cell<usize>,
+    }
+
+    impl Title {
+        fn of(base: u64, dwords: Vec<u32>) -> Title {
+            let reads = Cell::new(0);
+            Title {
+                base,
+                dwords,
+                reads,
+            }
+        }
+
+        /// The title address of the T# at `site` for a wave launched with
+        /// `sgprs` and given `regions`, of which the first `low` answer a
+        /// 32-bit address.
+        fn t_sharp<const N: usize>(
+            &self,
+            sgprs: &[(u8, u32)],
+            site: &ImageSite,
+            regions: [(u64, u64); N],
+            low: usize,
+        ) -> Result<u64, String> {
+            let read = |at: u64, count: usize| {
+                self.reads.set(self.reads.get() + 1);
+                let from = at.checked_sub(self.base).ok_or("below")? as usize / 4;
+                let read = self.dwords.get(from..from + count).ok_or("past")?;
+                Ok(read.to_vec())
+            };
+            image_address(sgprs, site, regions.into_iter(), low, read)
+        }
+    }
+
+    /// A T# through launch SGPR 4, `offset` bytes on, its high half the next
+    /// SGPR when `paired`.
+    fn through_s4(paired: bool, offset: u32) -> ImageSite {
+        ImageSite::through(4, paired, offset)
+    }
+
+    const BASE: u64 = 0x2_0000_1000;
+    const LEN: u64 = 0x1000;
+    /// Why a T# has no address: what its text holds.
+    const IN_NO_REGION: &str = "is in no memory region it has";
+
+    /// Whether `found` is refused with a text that holds `why`.
+    fn refused<T: std::fmt::Debug>(found: Result<T, String>, why: &str) {
+        let said = found.expect_err(why);
+        assert!(said.contains(why), "{said}");
+    }
 
     #[test]
     fn an_image_is_read_where_the_wave_loads_it() {
-        const BASE: u64 = 0x2_0000_1000;
-        const LEN: u64 = 0x1000;
+        let title = Title::of(BASE, Vec::new());
         let sgprs = [(4, 0x1000), (5, 7), (4, 0x1100)];
+        let at = |sgprs: &[(u8, u32)], site, regions| title.t_sharp(sgprs, &site, [regions], 1);
+        let whole = (BASE, LEN);
         // The last value wins, in the region's window, the high SGPR
         // ignored unless paired.
-        assert_eq!(
-            image_address(&sgprs, SITE, [(BASE, LEN)], 1),
-            Some(0x2_0000_1120)
-        );
-        let paired = ImageSite {
-            paired: true,
-            ..SITE
-        };
-        assert_eq!(image_address(&sgprs, paired, [(BASE, LEN)], 1), None);
+        let (near, paired) = (through_s4(false, 0x20), through_s4(true, 0x20));
+        assert_eq!(at(&sgprs, near.clone(), whole), Ok(0x2_0000_1120));
+        refused(at(&sgprs, paired.clone(), whole), IN_NO_REGION);
         let full = [(4, 0x1100), (5, 2)];
-        assert_eq!(
-            image_address(&full, paired, [(BASE, LEN)], 1),
-            Some(0x2_0000_1120)
-        );
+        assert_eq!(at(&full, paired.clone(), whole), Ok(0x2_0000_1120));
         // The T#'s last byte at the region's last, and one past it.
-        let last = ImageSite {
-            offset: 0xfe0 - 0x100,
-            ..SITE
-        };
-        assert_eq!(
-            image_address(&sgprs, last, [(BASE, LEN)], 1),
-            Some(BASE + LEN - T_BYTES)
-        );
-        let past = ImageSite {
-            offset: last.offset + 4,
-            ..SITE
-        };
-        assert_eq!(image_address(&sgprs, past, [(BASE, LEN)], 1), None);
+        let last = 0xfe0 - 0x100;
+        let site = through_s4(false, last);
+        assert_eq!(at(&sgprs, site, whole), Ok(BASE + LEN - 32));
+        refused(at(&sgprs, through_s4(false, last + 4), whole), IN_NO_REGION);
         // An address off a dword, which the wave's load refuses.
-        let unaligned = ImageSite {
-            offset: 0x22,
-            ..SITE
-        };
-        assert_eq!(image_address(&sgprs, unaligned, [(BASE, LEN)], 1), None);
-        // Below the region, an SGPR never launched (0), and an offset past
-        // 32 bits of the base.
-        assert_eq!(image_address(&[(4, 0xf00)], SITE, [(BASE, LEN)], 1), None);
-        assert_eq!(image_address(&[], SITE, [(BASE, LEN)], 1), None);
-        let wraps = [(4, u32::MAX)];
-        assert_eq!(image_address(&wraps, SITE, [(BASE, LEN)], 1), None);
+        let off = [(4, 0x1102)];
+        refused(
+            at(&off, near.clone(), whole),
+            "0x0:0x1102 is no load's address",
+        );
+        // Below the region, and an offset past 32 bits of the base.
+        refused(at(&[(4, 0xf00)], near.clone(), whole), IN_NO_REGION);
+        refused(at(&[(4, !3)], near.clone(), whole), IN_NO_REGION);
         // Of several regions, the first that holds it, and no window.
         const OTHER: (u64, u64) = (0x3_0000_1000, LEN);
-        let of = |regions: [(u64, u64); 2]| image_address(&sgprs, SITE, regions, 2);
-        assert_eq!(of([(BASE, LEN), OTHER]), Some(0x2_0000_1120));
-        assert_eq!(of([(0, 0), OTHER]), Some(0x3_0000_1120));
-        assert_eq!(of([(BASE, 0x100), OTHER]), Some(0x3_0000_1120));
+        let of = |regions: [(u64, u64); 2]| title.t_sharp(&sgprs, &near, regions, 2);
+        assert_eq!(of([whole, OTHER]), Ok(0x2_0000_1120));
+        assert_eq!(of([(0, 0), OTHER]), Ok(0x3_0000_1120));
+        assert_eq!(of([(BASE, 0x100), OTHER]), Ok(0x3_0000_1120));
+        // Of a T# half in one region and half in the next, whose dwords the
+        // wave would take from both.
+        refused(of([(BASE, 0x130), OTHER]), "bytes past");
         // A mesh draw's later region answers an address with both halves
         // alone.
-        let (low, both) = ([(0, 0), (BASE, LEN)], Some(0x2_0000_1120));
-        assert_eq!(image_address(&sgprs, SITE, low, 1), None);
-        assert_eq!(image_address(&full, paired, low, 1), both);
+        let low = [(0, 0), whole];
+        refused(title.t_sharp(&sgprs, &near, low, 1), IN_NO_REGION);
+        let both = title.t_sharp(&full, &paired, low, 1);
+        assert_eq!(both, Ok(0x2_0000_1120));
         // A region across two windows.
-        assert_eq!(
-            image_address(&sgprs, SITE, [(0xffff_f000, 0x2000)], 1),
-            None
+        refused(at(&sgprs, near, (0xffff_f000, 0x2000)), IN_NO_REGION);
+        assert_eq!(title.reads.get(), 0);
+    }
+
+    #[test]
+    fn an_image_through_an_sgpr_the_launch_does_not_give_is_refused() {
+        let title = Title::of(0, vec![0; 16]);
+        let at = |sgprs: &[(u8, u32)], site| title.t_sharp(sgprs, &site, [(0, 64)], 1);
+        refused(
+            at(&[(5, 0)], through_s4(false, 0)),
+            "the launch gives no s4",
         );
+        refused(at(&[(4, 0)], through_s4(true, 0)), "the launch gives no s5");
+        // Given as 0 it is one.
+        assert_eq!(at(&[(4, 0), (5, 0)], through_s4(true, 0)), Ok(0));
+        // In a step, and as its T#'s offset register.
+        let mut site = through_s4(false, 0);
+        site.load.register = Word::Launch(7);
+        refused(at(&[(4, 0)], site.clone()), "the launch gives no s7");
+        site.load.register = Word::Of(0, 0);
+        site.steps = Arc::new([operation("s_mov_b32", [Word::Launch(7), NONE])]);
+        let why = "step 0 of its address: the launch gives no s7";
+        refused(at(&[(4, 0)], site), why);
+    }
+
+    const NONE: Word = Word::Constant(0);
+
+    /// The operation `name` of two dwords.
+    fn operation(name: &'static str, [a, b]: [Word; 2]) -> Step {
+        Step::Operation {
+            name,
+            sources: [[a, NONE], [b, NONE]],
+            scc: NONE,
+        }
+    }
+
+    /// The T# at s4's address, a V# there first: 0x20 bytes on in the buffer
+    /// it describes, `register` bytes more.
+    fn through_a_descriptor(register: Word) -> ImageSite {
+        let ImageSite { mut load, .. } = through_s4(false, 0);
+        let descriptor = Step::Load(Load { count: 4, ..load });
+        load.base = LoadBase::Descriptor([0, 1, 2, 3].map(|n| Word::Of(0, n)));
+        (load.offset, load.register) = (0x20, register);
+        let steps = Arc::new([descriptor]);
+        ImageSite { steps, load }
+    }
+
+    #[test]
+    fn a_descriptors_bound_and_base_are_the_waves() {
+        // A V# of 0x50 bytes from 0x100 bytes into the region.
+        let described = |high: u32| vec![0x1100, high, 0x50, 0];
+        let sgprs = [(4, 0x1000), (6, 0x13)];
+        let at = |high, register| {
+            let title = Title::of(BASE, described(high));
+            title.t_sharp(&sgprs, &through_a_descriptor(register), [(BASE, LEN)], 1)
+        };
+        assert_eq!(at(2, NONE), Ok(0x2_0000_1120));
+        assert_eq!(at(0, NONE), Ok(0x2_0000_1120));
+        // The register's two low bits are dropped: the T# ends at the bound.
+        assert_eq!(at(2, Word::Launch(6)), Ok(0x2_0000_1130));
+        // One dword further the wave reads its last as 0.
+        let past = at(2, Word::Constant(0x14));
+        refused(past, "its load runs past its buffer's bound");
+        // A V# that swizzles, and one of bytes off a dword.
+        refused(at(2 | 1 << 31, NONE), "descriptor");
+        let title = Title::of(BASE, vec![0x1102, 2, 0x50, 0]);
+        let site = through_a_descriptor(NONE);
+        let off = title.t_sharp(&sgprs, &site, [(BASE, LEN)], 1);
+        refused(off, IN_NO_REGION);
+    }
+
+    #[test]
+    fn a_step_past_its_buffers_bound_gives_0_and_reads_no_title_memory() {
+        // A V# of 8 bytes at the region's start: its own first two dwords.
+        let mut site = through_a_descriptor(NONE);
+        let Step::Load(own) = site.steps[0] else {
+            unreachable!("a load");
+        };
+        let partly = Load {
+            base: site.load.base,
+            offset: 4,
+            register: NONE,
+            count: 2,
+        };
+        let wholly = Load {
+            offset: 8,
+            ..partly
+        };
+        site.steps = [own, partly, wholly].map(Step::Load).into();
+        site.load.base = LoadBase::Pointer([Word::Of(0, 0), Word::Of(1, 0)]);
+        for (step, reads) in [(1, 2), (2, 2)] {
+            // 0x40, and what the step gives past the bound.
+            site.load.offset = 0x40;
+            site.load.register = Word::Of(step, 1);
+            let title = Title::of(BASE, vec![0x1000, 2, 8, 0, 0x100]);
+            let at = title.t_sharp(&[(4, 0x1000)], &site, [(BASE, LEN)], 1);
+            assert_eq!(at, Ok(BASE + 0x40), "step {step}");
+            assert_eq!(title.reads.get(), reads, "step {step}");
+        }
+    }
+
+    #[test]
+    fn each_load_of_an_address_is_read_once_however_often_it_is_used() {
+        // A pointer to itself and an offset of 0, by 31 loads each of which
+        // takes the three dwords of the one before it: as a tree of values
+        // the longest would read 3^31 times.
+        let title = Title::of(BASE, vec![0x1000, 2, 0, 0]);
+        let first = Load {
+            base: LoadBase::Pointer([Word::Launch(4), Word::Launch(5)]),
+            offset: 0,
+            register: NONE,
+            count: 4,
+        };
+        let after = |step: u8| Load {
+            base: LoadBase::Pointer([Word::Of(step, 0), Word::Of(step, 1)]),
+            register: Word::Of(step, 2),
+            ..first
+        };
+        let steps = iter::once(first).chain((0..30).map(after));
+        let site = ImageSite {
+            steps: steps.map(Step::Load).collect(),
+            load: Load {
+                count: 8,
+                ..after(30)
+            },
+        };
+        let sgprs = [(4, 0x1000), (5, 2)];
+        assert_eq!(title.t_sharp(&sgprs, &site, [(BASE, LEN)], 1), Ok(BASE));
+        assert_eq!(title.reads.get(), 31);
+    }
+
+    #[test]
+    fn the_index_a_draw_finds_in_memory_is_the_one_there_at_the_draw() {
+        // The T#s from the region's start, the index at s6's address.
+        let load = Load {
+            base: LoadBase::Pointer([Word::Launch(6), NONE]),
+            offset: 0,
+            register: NONE,
+            count: 1,
+        };
+        let mut site = through_s4(false, 0);
+        site.steps = Arc::new([
+            Step::Load(load),
+            operation("s_lshl_b32", [Word::Of(0, 0), Word::Constant(5)]),
+        ]);
+        site.load.register = Word::Of(1, 0);
+        let sgprs = [(4, 0x1000), (6, 0x1000)];
+        for index in [2, 3] {
+            let title = Title::of(BASE, vec![index]);
+            let at = title.t_sharp(&sgprs, &site, [(BASE, LEN)], 1);
+            assert_eq!(at, Ok(BASE + 32 * u64::from(index)));
+        }
+        // Not read where the title's memory cannot be, which names the step.
+        let none = Title::of(BASE, Vec::new());
+        let at = none.t_sharp(&sgprs, &site, [(BASE, LEN)], 1);
+        refused(at, "step 0 of its address: 0x200001000: past");
     }
 
     fn facts(targets: Vec<u32>, depth: u32) -> DrawFacts {
@@ -2898,7 +3201,7 @@ mod tests {
     fn a_pipelines_facts_are_what_it_was_made_with() {
         let names = vec!["the step limit".to_string()];
         let image = ImageUse {
-            site: SITE,
+            site: through_s4(false, 0x20),
             shape: super::super::shader_view::Shape::Plane,
             stored: false,
             sampled: false,
@@ -2926,7 +3229,7 @@ mod tests {
             stop_names: [&names, &[]],
             fetch: Some(&fetch),
             interpolates: true,
-            images: [&[], &[image]],
+            images: [&[], std::slice::from_ref(&image)],
             table_slots: [&[(1, 2)], &[]],
             mesh: Some(crate::MeshPipeline {
                 waves: &vertex,
@@ -2945,7 +3248,7 @@ mod tests {
                 stop_names: Arc::new([names.clone(), Vec::new()]),
                 fetch: Some(fetch.clone()),
                 interpolates: true,
-                images: Arc::new([Vec::new(), vec![image]]),
+                images: Arc::new([Vec::new(), vec![image.clone()]]),
                 blend: OPAQUE.blend,
                 wave_dwords: Some(7),
                 wide_slots: Some(Arc::new([vec![(1, 2)], Vec::new()])),
@@ -5649,11 +5952,12 @@ mod tests {
     fn an_image_is_read_in_the_heaps_region_through_its_sgpr() {
         let regions = [HEAPED[0], HEAPED[2], HEAPED[1], HEAPED[4]];
         let sgprs = [(8, HEAPED[2].0 as u32), (9, LONG_HEAP.start as u32)];
-        let site = ImageSite { sgpr: 9, ..SITE };
-        let at = Some(LONG_HEAP.start + 0x20);
-        assert_eq!(image_address(&sgprs, site, regions, 3), at);
+        let site = ImageSite::through(9, false, 0x20);
+        let title = Title::of(0, Vec::new());
+        let at = Ok(LONG_HEAP.start + 0x20);
+        assert_eq!(title.t_sharp(&sgprs, &site, regions, 3), at);
         // Were the heap's not among those that answer a 32-bit address.
-        assert_eq!(image_address(&sgprs, site, regions, 2), None);
+        refused(title.t_sharp(&sgprs, &site, regions, 2), IN_NO_REGION);
     }
 
     #[test]
