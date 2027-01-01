@@ -77,7 +77,8 @@ fn pass_over(
 /// What this proves (§12.4 step 86): a wave reads an address whose high
 /// half is 0 in the regions the launch block says answer one, and stops,
 /// counted, when only a later region would: that one's bytes are of its own
-/// high half. An address with both halves is read in any region.
+/// high half. Of two that answer it, the first gives the dword. An address
+/// with both halves is read in any region.
 #[test]
 fn a_32_bit_address_is_read_in_a_mesh_passes_low_regions_alone() {
     let _turn = turn();
@@ -94,10 +95,10 @@ fn a_32_bit_address_is_read_in_a_mesh_passes_low_regions_alone() {
         })
         .collect();
     let given = regions[5].clone();
-    let loaded = |high: u32, low: usize| {
+    let loaded = |regions: &[Memory], high: u32, low: usize| {
         let mut head = Wave64::new();
         head.sgprs[..2].copy_from_slice(&[given.base as u32, high]);
-        let after = pass_over(&gpu, &lowered, &head, &regions, low);
+        let after = pass_over(&gpu, &lowered, &head, regions, low);
         let states = after.chunks_exact(lowered.layout.wave_dwords());
         let each: Vec<_> = states
             .map(|state| {
@@ -110,10 +111,17 @@ fn a_32_bit_address_is_read_in_a_mesh_passes_low_regions_alone() {
         assert!(each.iter().all(|wave| *wave == each[0]), "{each:?}");
         each[0]
     };
-    assert_eq!(loaded(0, 6), Some(given.dwords[0]), "the sixth answers");
-    assert_eq!(loaded(0, 5), None, "the sixth does not");
+    let answered = Some(given.dwords[0]);
+    assert_eq!(loaded(&regions, 0, 6), answered, "the sixth answers");
+    assert_eq!(loaded(&regions, 0, 5), None, "the sixth does not");
     let high = (given.base >> 32) as u32;
-    assert_eq!(loaded(high, 0), Some(given.dwords[0]), "by both halves");
+    assert_eq!(loaded(&regions, high, 0), answered, "by both halves");
+    // The third given the sixth's low half.
+    let mut alike = regions;
+    alike[2].base = 3 << 32 | u64::from(given.base as u32);
+    let first = Some(alike[2].dwords[0]);
+    assert_eq!(loaded(&alike, 0, 6), first, "the first that answers");
+    assert_eq!(loaded(&alike, high, 6), answered, "by both halves");
 }
 
 #[test]

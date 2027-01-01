@@ -344,32 +344,34 @@ pub fn dispatch_buffers(
     Ok(buffers)
 }
 
-/// The buffers in the slots of `table` that `slots` name, from its
-/// `dwords` as the waves of a mesh draw find them
-/// (docs/shader-draw-form.md §12.4 step 86): those the waves are given
-/// regions for. Nothing is refused, as a slot is a guess of what the waves
-/// read: a slot holding no buffer (an image's T#, a buffer of no bytes) or
-/// past the dwords is passed over, and a wave that reads through it stops,
-/// counted.
+/// The buffers in the slots of `table` that `slots` name, as the waves of
+/// a mesh draw find them (docs/shader-draw-form.md §12.4 step 86): those
+/// the waves are given regions for. `read` gives the descriptor at a title
+/// address; only the named slots are read, and its failure is given back.
+/// No slot is refused for what it holds, as it is a guess of what the
+/// waves read: one holding no buffer (an image's T#, a buffer of no bytes)
+/// is passed over, and a wave that reads through it stops, counted.
 // shortcut: whether a view creation the host did not serve last named a
 // slot is not known here, unlike a dispatch's slots, so a wave is given the
 // buffer the bytes name; refuse it when the draw's resolver can ask.
-pub fn table_buffers(slots: &[(u8, u16)], table: &NamedTable, dwords: &[u32]) -> Vec<SlotBuffer> {
-    let named = slots
-        .iter()
-        .filter(|&&(parameter, _)| parameter == table.parameter);
-    let buffers = named.filter_map(|&(parameter, slot)| {
-        let at = usize::from(slot) * DESCRIPTOR_DWORDS;
-        let raw = dwords.get(at..at + DESCRIPTOR_DWORDS)?.try_into().ok()?;
-        let (view, title_written) = slot_view(&ReadDescriptor::of(raw, None), false)?;
-        Some(SlotBuffer {
-            parameter,
-            slot,
-            view,
-            title_written,
-        })
-    });
-    buffers.collect()
+pub fn table_buffers<E>(
+    slots: &[(u8, u16)],
+    table: &NamedTable,
+    read: impl Fn(u64) -> Result<[u32; DESCRIPTOR_DWORDS], E>,
+) -> Result<Vec<SlotBuffer>, E> {
+    let mut buffers = Vec::new();
+    for &(parameter, slot) in slots.iter().filter(|named| named.0 == table.parameter) {
+        let raw = read(table.address + u64::from(slot) * DESCRIPTOR_BYTES as u64)?;
+        if let Some((view, title_written)) = slot_view(&ReadDescriptor::of(raw, None), false) {
+            buffers.push(SlotBuffer {
+                parameter,
+                slot,
+                view,
+                title_written,
+            });
+        }
+    }
+    Ok(buffers)
 }
 
 /// The buffer `descriptor` names and whether the title wrote its V# itself:
@@ -1027,14 +1029,16 @@ pub fn heap_record_regions<R: Clone, E>(
 /// slots name (docs/shader-draw-form.md §12.4 step 86), after `given`, its
 /// root view's and its tables' ([`table_regions`]), at most `most` in all;
 /// and how many of them answer a 32-bit address. First the buffers based
-/// below 4 GiB, which the waves read by a low half: each whole in one
-/// region, or refused, as a dispatch's ([`dispatch_regions`]). The regions
-/// so far are those that answer a 32-bit address. Then every other
-/// buffer's span is walked as a heap record's is
-/// ([`heap_record_regions`]): real ones run on through adjacent commits.
-/// Nothing is refused for one: which slots a wave reads through is not
-/// known, and a byte not given stops the wave that reads it, counted. The
-/// ends are of `buffers`, in order.
+/// below 4 GiB in a held commit, which the waves read by a low half: each
+/// whole in one region, or refused, as a dispatch's ([`dispatch_regions`]).
+/// The regions so far are those that answer a 32-bit address. A buffer
+/// based below 4 GiB in no held commit, as leftover bytes in a slot may
+/// read, is refused only when one of them would answer it with bytes at
+/// addresses not its own ([`RegionsRefusal::BufferShadowed`]). Then every buffer's span
+/// is walked as a heap record's is ([`heap_record_regions`]): real ones
+/// run on through adjacent commits. Nothing else is refused: which slots a
+/// wave reads through is not known, and a byte not given stops the wave
+/// that reads it, counted. The ends are of `buffers`, in order.
 pub fn named_buffer_regions<R: Clone, E>(
     given: Vec<GivenRegion<R>>,
     buffers: &[SlotBuffer],
@@ -1043,13 +1047,22 @@ pub fn named_buffer_regions<R: Clone, E>(
     mut open: impl FnMut(u64) -> Result<R, E>,
     span: impl Fn(&R) -> (u64, u64),
 ) -> Result<(usize, WalkedRegions<R>), RegionsRefusal<R, E>> {
-    let low: Vec<_> = buffers
+    let (low, unheld): (Vec<_>, Vec<_>) = buffers
         .iter()
         .filter(|b| b.view.address >> u32::BITS == 0)
         .copied()
-        .collect();
+        .partition(|b| held(b.view.address));
     let given = dispatch_regions(given, &low, most, &mut open, &span)?;
     let answering = given.len();
+    for buffer in unheld {
+        let misreads = |g: &&GivenRegion<R>| {
+            let (base, len) = span(&g.region);
+            low_span_misreads(buffer.view.address, buffer.view.bytes(), base, len)
+        };
+        if let Some(region) = given.iter().find(misreads).map(|g| g.region.clone()) {
+            return Err(RegionsRefusal::BufferShadowed { buffer, region });
+        }
+    }
     let named = buffers.iter().map(|b| (b.view, OpenedFor::Buffer(*b)));
     let walked = walked_regions(given, named, most, held, open, span);
     Ok((answering, walked))
@@ -1853,10 +1866,11 @@ pub fn mesh_passes(groups: u32) -> impl Iterator<Item = (u32, u32)> {
 // that makes dispatches (rule 19).
 pub const COMPUTE_GROUPS_PER_PASS: u32 = MESH_GROUPS_PER_PASS * GROUP_WAVES as u32;
 
-/// The most host passes one compute dispatch runs in, and the dispatches of
-/// one host list together ([`list_takes_passes`]): a list the GPU works on
-/// past the driver's time limit can lose the device, and with it every
-/// replay after (docs/shader-draw-form.md §12.4 step 82).
+/// The most host passes one compute dispatch runs in, and the dispatches
+/// and mesh draws of one host list together ([`list_takes_passes`]): a list
+/// the GPU works on past the driver's time limit can lose the device, and
+/// with it every replay after (docs/shader-draw-form.md §12.4 steps 82 and
+/// 86).
 // Proposed, not measured: what one execute's launch ring held before step
 // 82. The largest dispatch run 334 logged, 320 by 360 groups, takes 900.
 // Measure a pass's GPU time in the first run that makes such dispatches
@@ -1866,7 +1880,8 @@ pub const COMPUTE_PASSES_MAX: u32 = 1024;
 pub const COMPUTE_GROUPS_MAX: u32 = COMPUTE_PASSES_MAX * COMPUTE_GROUPS_PER_PASS;
 
 /// Whether a host list that holds `held` compute passes takes a dispatch
-/// of `more`, or must be submitted before it.
+/// or mesh draw of `more`, or must be submitted before it. An empty one
+/// takes any: neither runs in more than it holds.
 pub fn list_takes_passes(held: usize, more: usize) -> bool {
     held + more <= COMPUTE_PASSES_MAX as usize
 }
@@ -2397,10 +2412,12 @@ mod tests {
     }
 
     #[test]
-    fn a_host_list_takes_dispatches_up_to_the_most_passes() {
+    fn a_host_list_takes_dispatches_and_mesh_draws_up_to_the_most_passes() {
         let most = COMPUTE_PASSES_MAX as usize;
         assert_eq!(compute_passes(COMPUTE_GROUPS_MAX).count(), most);
         assert!(list_takes_passes(0, most), "the largest dispatch alone");
+        let mesh = mesh_passes(super::super::DISPATCH_GROUPS_MAX).count();
+        assert!(list_takes_passes(0, mesh), "the largest mesh draw alone");
         assert!(list_takes_passes(most - 450, 450));
         assert!(!list_takes_passes(most - 449, 450));
     }
@@ -5112,31 +5129,28 @@ mod tests {
         );
     }
 
-    /// The dwords of `descriptors`, one after another, as a table holds
-    /// them.
-    fn table_dwords(descriptors: &[[u8; DESCRIPTOR_BYTES]]) -> Vec<u32> {
-        let bytes = descriptors.concat();
-        let dwords = bytes.chunks_exact(4);
-        dwords
-            .map(|d| u32::from_le_bytes(d.try_into().unwrap()))
-            .collect()
-    }
-
     #[test]
     fn a_mesh_draws_buffers_are_those_its_tables_named_slots_hold() {
         let title = title_v_sharp(BUFFER_AT + 0x40, 0x2c);
-        let dwords = table_dwords(&[
+        let descriptors = [
             record(BUFFER_AT, 0x400),
             title,
             image_descriptor(),
             [0; DESCRIPTOR_BYTES],
             title_v_sharp(BUFFER_AT, 0),
-            record(BUFFER_AT + 0x10_0000, 4),
-        ]);
-        // An image, two buffers of no bytes, a slot past the dwords and
-        // another table's slot; slot 5 is named by no row.
-        let slots = [(0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (0, 6), (1, 0)];
-        let named = table_buffers(&slots, &table_at(0, TABLE_AT), &dwords);
+        ];
+        let asked = std::cell::RefCell::new(Vec::new());
+        let read = |at: u64| {
+            asked.borrow_mut().push(at);
+            let bytes = descriptors.get((at - TABLE_AT) as usize / DESCRIPTOR_BYTES);
+            let bytes = bytes.ok_or(format!("{at:#x} not readable"))?;
+            Ok::<_, String>(std::array::from_fn(|n| {
+                u32::from_le_bytes(bytes[4 * n..][..4].try_into().unwrap())
+            }))
+        };
+        // An image, two buffers of no bytes and another table's slot.
+        let slots = [(0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (1, 1)];
+        let named = table_buffers(&slots, &table_at(0, TABLE_AT), read).unwrap();
         let said: Vec<_> = named
             .iter()
             .map(|b| (b.parameter, b.slot, b.view.address, b.title_written))
@@ -5147,8 +5161,15 @@ mod tests {
         );
         assert_eq!(named[0].view.bytes(), 0x400 * 32);
         assert_eq!(named[1].view.bytes(), 0x2c);
-        let other = table_buffers(&slots, &table_at(1, TABLE_AT), &dwords);
+        // Slot 0 of the other is named by no row and not read, however far
+        // the named one is.
+        asked.borrow_mut().clear();
+        let other = table_buffers(&slots, &table_at(1, TABLE_AT), read).unwrap();
         assert_eq!((other.len(), other[0].parameter), (1, 1));
+        assert_eq!(*asked.borrow(), [TABLE_AT + DESCRIPTOR_BYTES as u64]);
+        // A named slot that cannot be read is said, not passed over.
+        let past = table_buffers(&[(0, 5)], &table_at(0, TABLE_AT), read);
+        assert!(past.unwrap_err().ends_with("not readable"));
     }
 
     /// A mesh draw's first two regions: its root view's and its first
@@ -5327,12 +5348,37 @@ mod tests {
         assert!(
             matches!(refused, Err(RegionsRefusal::BufferShadowed { buffer, .. }) if buffer == low)
         );
-        // One in no held commit is refused too: a low half in none could
-        // be another region's.
+        // So does one that runs on past the region at its base.
+        let straddling = title_buffer(0, 1, commits[0].0, 0x20_0000);
         let given = first_two((0x1_1000_0000, 0x1000), (0x1_2000_0000, 0x1000));
+        let refused = mesh_given(given, &[straddling], &commits);
+        assert!(matches!(refused, Err(RegionsRefusal::Straddles { .. })));
+    }
+
+    #[test]
+    fn a_mesh_draws_low_buffer_in_no_held_commit_is_passed_over_unless_a_region_answers_it() {
+        let commits = [(0x4000_0000, 0x10_0000)];
+        let first = || first_two((0x1_1000_0000, 0x1000), (0x1_2000_0000, 0x1000));
+        let low = title_buffer(0, 0, commits[0].0, 0x10);
         let unheld = title_buffer(0, 1, 0x7000_0000, 0x10);
-        let refused = mesh_given(given, &[unheld], &commits);
-        assert!(matches!(refused, Err(RegionsRefusal::Open(_))));
+        let (answering, walk) = mesh_given(first(), &[unheld, low], &commits).unwrap();
+        assert_eq!((answering, walk.given.len()), (3, 3));
+        assert_eq!(walk.ends, [WalkEnd::Unheld, WalkEnd::Whole]);
+        // Its bytes past the first lie at the table's low half.
+        let over = title_buffer(0, 1, 0x1fff_fff0, 0x20);
+        let refused = mesh_given(first(), &[over], &commits);
+        assert_eq!(
+            refused,
+            Err(RegionsRefusal::BufferShadowed {
+                buffer: over,
+                region: (0x1_2000_0000, 0x1000)
+            })
+        );
+        // Its last bytes in a low buffer's region are read at their own
+        // addresses.
+        let before = title_buffer(0, 1, commits[0].0 - 0x10, 0x20);
+        let (_, walk) = mesh_given(first(), &[before, low], &commits).unwrap();
+        assert_eq!(walk.ends, [WalkEnd::Unheld, WalkEnd::Whole]);
     }
 
     #[test]

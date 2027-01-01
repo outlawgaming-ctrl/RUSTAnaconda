@@ -1728,7 +1728,7 @@ struct Recorder<'a> {
     ran: usize,
     /// Lists this execute split ([`Recorder::split`]).
     splits: u64,
-    /// Compute passes of the dispatches in the open list.
+    /// Compute passes of the dispatches and mesh draws in the open list.
     passes_held: usize,
     /// Named slots this execute's made dispatches passed over in no held
     /// commit, and those of its made mesh draws whose buffer the waves are
@@ -1787,8 +1787,9 @@ impl Recorder<'_> {
         self.split()
     }
 
-    /// Closes and submits the open list when a dispatch of `passes` more
-    /// would take it past the compute passes one list holds, as a list the
+    /// Closes and submits the open list when a dispatch or mesh draw of
+    /// `passes` more would take it past the compute passes one list holds,
+    /// as many waves in a pass of either, as a list the
     /// GPU works on for too long can lose the device ([`list_takes_passes`],
     /// `anaconda_memory::list::resolve::COMPUTE_PASSES_MAX`).
     fn split_before_passes(&mut self, passes: usize) -> Result<(), Unresolved> {
@@ -1798,9 +1799,9 @@ impl Recorder<'_> {
         self.split()
     }
 
-    /// Closes and submits the open list for the dispatch last resolved and
-    /// begins the next one, which waits until the GPU has run it
-    /// ([`REPLAY_SLOTS`] is 1): every piece made before that dispatch ran.
+    /// Closes and submits the open list for the dispatch or mesh draw last
+    /// resolved and begins the next one, which waits until the GPU has run
+    /// it ([`REPLAY_SLOTS`] is 1): every piece made before that one ran.
     fn split(&mut self) -> Result<(), Unresolved> {
         self.splits += 1;
         let made = self.resolve.pending_count().saturating_sub(1);
@@ -2337,6 +2338,7 @@ impl Recorder<'_> {
         let (targets, depth) = self.targets(mesh)?;
         let arguments = self.resolve.mesh_arguments(mesh)?;
         let image = self.image(&arguments.draw)?;
+        self.split_before_passes(arguments.passes.len())?;
         let list = self.list()?;
         let waves = &arguments.waves;
         // SAFETY: a live buffer, held by the resolver until the list ran.
@@ -2393,6 +2395,7 @@ impl Recorder<'_> {
             }
         }
         self.probe(&list, mesh);
+        self.passes_held += arguments.passes.len();
         self.slots_passed_over += arguments.slots_passed_over;
         let waited = pipeline.waited;
         self.kept.push(pipeline);

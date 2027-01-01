@@ -4753,7 +4753,8 @@ compute, and drawn from what the waves exported.
     (`WRITABLE_MEMORY_REGISTERS`); their `memoryN_load` readers;
     `region_header`, `region_place` and `region_load`, one expression of
     a region's number each; `mem_dword` and `mem_place`
-    (regions_wide.hlsl, the only prelude text kept twice) loop over
+    (regions_wide.hlsl, the only prelude text kept twice until
+    regions_read.hlsl, step 86) loop over
     `MEMORY_REGIONS` with `[unroll]`, the last region first, so the
     first region that gives an address wins; `region_load` reads each
     region but `n` at index 0, so a compiler that does not fold `n`
@@ -7788,10 +7789,11 @@ compute, and drawn from what the waves exported.
     By the sizes run 338 logged, about 162 of its 209 entries pass the 128 KiB
     and about 160 of those fit: an estimate, as the log does not hold the case
     text. Table buffers, the step 65 that step 64 names, would serve the other
-    two: the pass's root signature has both parameters, and it would take an
-    upload for each pipeline and a bind at each pass. Not built (a `shortcut:`
-    in the code). Compute programs' entries and the one-lane entries of the
-    draw forms are byte for byte as before.
+    two: the pass's root signature had both parameters until step 86, and it
+    would take an upload for each pipeline and a bind at each pass. Not built
+    (a `shortcut:` in the code). Since step 86 these entries share whatever
+    their case text, within the same 62 KiB. Compute programs' entries and the
+    one-lane entries of the draw forms are byte for byte as before.
 
     No switch and no hatch: each case runs the same statements with the same
     values.
@@ -8054,7 +8056,8 @@ compute, and drawn from what the waves exported.
     - One dispatch runs at most 1,024 passes, 131,072 groups
       (`COMPUTE_GROUPS_MAX`, proposed), and a host list holds at most as
       many: a dispatch that would pass it starts a new list
-      (`Recorder::split_before_passes`), one more submission and wait, in
+      (`Recorder::split_before_passes`; a mesh draw's passes count too
+      since step 86), one more submission and wait, in
       the count of split lists and, with the waits before an indirect
       count, in the GPU waits `inside an execute`, which no wait counted
       before. Before, no execute could hold more. Without
@@ -8141,7 +8144,9 @@ compute, and drawn from what the waves exported.
     those of the buffers in the slots the rows name. The resolver reads the
     slots from title memory as it makes the draw (`table_buffers`). A buffer
     that runs on into the next held commit is given that one too, by the walk
-    step 52 has for heap records. The regions are bound for reading only: a
+    step 52 has for heap records. Only the named slots are read, each by
+    itself: a table may name a far one, and the bytes between two named ones
+    need not be readable. The regions are bound for reading only: a
     mesh shader's waves write no title memory, and their stores stop by name
     as before.
 
@@ -8153,6 +8158,30 @@ compute, and drawn from what the waves exported.
     root signature (`mesh_root_signature`, 21 of 64 dwords) of their own.
     The texts of plain draws, of the assembly and pixel entries and of every
     compute entry are the old ones, byte for byte.
+
+    **Smaller code for eight regions.** A case that loads tests every region,
+    so eight regions more than double the code of an entry that keeps a
+    function for each instruction, and the 128 KiB from which step 77 shares
+    functions was set by sizes at two and three. So these entries share
+    whatever their case text, while their constant arrays fit the 62 KiB of
+    step 77. And `mem_dword` has its eight tests written out
+    (`mesh::try_regions`), not in the unrolled loop of a wide compute entry,
+    over which DXC takes far longer. Measured with DXC (`cs_6_0`, `-O0`) under
+    Wine in a container: the mesh tests' program after 30, 60 and 100 buffer
+    loads, its DXIL and the time to compile it.
+
+    | regions and form | 30 loads | 60 loads | 100 loads |
+    |---|---|---|---|
+    | two, as before | 166 KB, 0.8 s | 307 KB, 2.1 s | 506 KB, 2.7 s |
+    | eight, looped | 400 KB, 9.0 s | 781 KB, 33.6 s | not run |
+    | eight, written out | 336 KB, 1.7 s | 645 KB, 3.5 s | 1,066 KB, 6.6 s |
+    | the same, shared: built | 39 KB, 0.1 s | 41 KB, 0.2 s | 42 KB, 0.2 s |
+
+    The loads differ in two numbers only, so a title's entry, of more shapes,
+    gains less: step 73 has the sizes of real compute programs in both forms.
+    FXC, for a machine without DXC, took 41 s over the looped text of that
+    program with no load added, 8 s with the tests written out and 5.5 s as
+    built, against 3.3 s with two regions.
 
     **Which regions answer a 32-bit address.** A table's SGPR holds the low
     half of its handle, and a wave widens it against each region in order.
@@ -8166,22 +8195,26 @@ compute, and drawn from what the waves exported.
     its whole address, in any region.
 
     **What is refused and was drawn before**, each as `Memory` and logged once
-    a description, root parameter and kind: a table of the mesh stage in no
-    held commit, in one that cannot be opened or is over 4 GiB, or that cannot
-    be read; one not aligned to a dword; one whose named slots run from its
-    commit into none; one at or above 4 GiB whose low half plus its named
-    bytes crosses 4 GiB; one whose named slots, by their low halves, land in a
-    region before its own; tables that need more than eight regions; and a
-    named buffer based below 4 GiB that no one region holds, that an earlier
-    region would serve, or that is past the eight. A mesh stage whose rows
-    name a slot past 64 Ki is refused as `LaunchSgprs`. None of the 11 mesh
-    descriptions first made in those four runs is one of these, by their log
-    lines. Whether a table lands in an earlier region depends on where the
-    title's commits lie in a run, so some runs may refuse draws others make;
-    such a draw read wrong bytes before.
+    a description, root parameter, slot of a buffer, and kind (a buffer's
+    commit that cannot be opened: once a description and reason): a table of
+    the mesh stage in no held commit, in one that cannot be opened or is over
+    4 GiB, or that cannot be read; one not aligned to a dword; one whose named
+    slots run from its commit into none; one at or above 4 GiB whose low half
+    plus its named bytes crosses 4 GiB; one whose named slots, by their low
+    halves, land in a region before its own; tables that need more than eight
+    regions; a named slot whose 32 bytes cannot be read; and a named buffer
+    based below 4 GiB in a held commit that does not hold all of it or cannot
+    be opened, or that is past the eight, or one, held or not, that a region
+    given for another address would serve. A mesh stage whose rows name a slot
+    past 64 Ki is refused as `LaunchSgprs`. None of the 11 mesh descriptions
+    first made in those four runs is one of these, by their log lines. Whether
+    a table lands in an earlier region depends on where the title's commits
+    lie in a run, so some runs may refuse draws others make; such a draw read
+    wrong bytes before.
 
     **What is not refused.** Any other named buffer not given to its end: in
-    no held commit, with a gap, in a commit not opened, or past the eight.
+    no held commit (below 4 GiB too, where leftover bytes in a slot can read
+    as a buffer at 0), with a gap, in a commit not opened, or past the eight.
     The rows do not say which slots a wave reads, so refusing would drop draws
     made today. A wave that reads the missing part stops, counted
     `ShaderStopped`, and its group is not drawn. Each such slot of a made draw
@@ -8198,19 +8231,32 @@ compute, and drawn from what the waves exported.
     is not known to the resolver, so a wave is given the buffer the slot's
     bytes name. Mesh waves report no address at a stop, so they learn no
     commit as compute programs do (step 56). A heap record is given no region
-    of its own. Seven of those 11 descriptions stop earlier, at a load form
-    with no model, and will still stop there.
+    of its own. A load through a launch SGPR left at 0 can still be answered
+    by the commit of a later table, or of a buffer below 4 GiB, when that
+    commit's low half covers the offset: wrong bytes with no stop, where
+    before only the first two regions could give them. Only
+    `Hatch::MeshLaunchAssumed` covers it; the table commits of the logs read
+    do not reach a low half of 0. An entry whose shared functions' tables are
+    past the 62 KiB, two of 209 by step 77's estimate, keeps a function per
+    instruction and so takes about twice the code it had. Seven of those 11
+    descriptions stop earlier, at a load form with no model, and will still
+    stop there.
 
     **Cost.** Every waves text and its launch block changed, so each misses
-    the DXC folder and the driver's cache once. By what wide compute entries
-    took against their default ones in the logs, a waves entry may take DXC
-    three to five times as long, once, on a worker; that is an estimate. A
-    region is a whole commit, so a dispatch that writes anywhere in one a mesh
-    draw read starts a new list and waits for the first. Up to three tables
-    are read for each mesh draw on the replay thread. None of this was
-    measured in the game. On a software adapter the mesh tests' program took
-    43 ms to make against 30 with two regions, and the one whose cases share
-    functions 19.4 s against 20.9.
+    the DXC folder and the driver's cache once. A region is a whole commit, so
+    a dispatch that writes anywhere in one a mesh draw read starts a new list
+    and waits for the first. The named slots of up to three tables are read
+    for each mesh draw on the replay thread. The first read of each commit
+    opens a heap and a buffer over it there too, kept from then on. For
+    queue-mapped pages that is one for each page view, where the pool has no
+    twin of them (step 67.11): run 334 had 110,840 page views and 101 heaps
+    open at its end. What a shared case costs the GPU is not known (step 73).
+    None of this was measured in the game.
+
+    **The list's bound.** Mesh waves that stopped at their first load cost
+    next to nothing; now they run whole programs, as many waves a pass as a
+    compute pass. So a mesh draw's passes count towards the 1,024 a host list
+    holds (step 82), and a mesh draw that would pass it starts a new list.
 
     The refusal lines of dispatches say "regions its waves are given" where
     they said "regions a dispatch is given", as both use them.
@@ -8218,31 +8264,46 @@ compute, and drawn from what the waves exported.
     Proof: unit tested, and each seen failing with its rule out: the eight
     registers; the waves kept read-only; the count of regions that answer a
     32-bit address, in the text, in the block and from the resolver's rules; the
-    first group and each header of the block; the table slots kept from the
+    last region tried first, so that the first that gives an address wins;
+    functions shared however small the program; no ninth region; the first
+    group and each header of the block; the table slots kept from the
     container to the resolver, and a slot past 64 Ki refused; the buffers of a
-    table's named slots, those of another table or past its dwords left out,
-    and one whose V# the title wrote taken; the buffers below 4 GiB first and
-    only they refused; a buffer through adjacent commits given each; a region
+    table's named slots, no other slot read and no other table's, and one
+    whose V# the title wrote taken; the buffers below 4 GiB first and
+    only they refused; one of those in no held commit refused only when a
+    region answers it; a named buffer's refusal said once a slot and kind; a
+    buffer through adjacent commits given each; a region
     of no bytes taking nothing from a later one; the line on what was given;
     a description and a program of one number each said; and no more regions
-    said to answer than are given. Run on a
-    software adapter in a container, not on a graphics card: both mesh test
-    programs with their memory cut into eight regions, each register and
-    export as the interpreter's, and not with one region read for another;
-    and a load by a low half only the sixth
-    region holds, which gives its dword when six regions answer and stops
-    when five do, and no longer stops with that test out. Written for WARP,
-    compiled for Windows and not run: the same comparisons; a mesh draw
-    that reads its vertices through a later table, the table and the buffer
-    each in a commit of its own; a buffer over two adjacent commits; a named
+    said to answer than are given.
+
+    The tests written for WARP were run under Wine, over vkd3d-proton on a
+    software Vulkan adapter, with the entries compiled by FXC; not on WARP,
+    which Windows CI does, and not on a graphics card. Passed there: both mesh
+    test programs with their memory cut into eight regions, each register and
+    export as the interpreter's; a load by a low half only the sixth region
+    holds, which gives its dword when six regions answer and stops when five
+    do, and the third's when that has the same low half (seen failing with
+    the regions tried in the other order); and a list that holds 1,024 passes
+    of dispatches and a mesh draw in either order, and is split at one more
+    (seen failing with the draw's passes not counted, and with no split
+    before the draw). On that stack an assembly entry does not read its
+    waves, before this step as after it, so the two resolver tests that
+    compare drawn triangles fail there. With that comparison and the stop
+    count left out they pass: a mesh draw given a later table and its buffer,
+    each in a commit of its own; a buffer given two adjacent commits; a named
     slot in no held commit passed over, counted; a later table in none
-    refused; and a dispatch that writes a later region starting a new list.
-    That the resolver asks for these regions, and the root signature, are
-    Windows code, proved only by those. Not run in the game. To read from the
+    refused; and a dispatch that writes a later region starting a new list
+    (seen failing with only the first two regions noted as read). That such
+    draws read the right bytes rests on WARP in CI. Not run in the game, and
+    no title entry was compiled by DXC. To read from the
     next run: the `description N: mesh waves given` lines, one a description,
     with each region, what it is for and each buffer not given whole (one that
     ends `the entry's regions full` says eight are too few); the `memory:`
     lines that start with a description, which are the new refusals; whether
     the mesh stops named `a load from memory the wave was not given` are
-    gone; the `SlotInNoCommitPassedOver` and `list splits` counts; and the
-    `mesh waves: compute state made` times, from the second run on.
+    gone; the `SlotInNoCommitPassedOver` and `list splits` counts; `title
+    heaps opened` on the memory lines and the time of the first mesh draws
+    made; the GPU waits of executes that made mesh draws; and the bytes and
+    times of the `mesh waves: compute state made` lines, the times from the
+    second run on.

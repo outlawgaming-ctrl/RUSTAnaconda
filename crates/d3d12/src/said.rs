@@ -282,9 +282,16 @@ pub enum Said {
     /// gives nearly every one another ([`SaidOnce::memory_refused`]).
     Table(Subject, u8, std::mem::Discriminant<TableRefusal>, usize),
     /// A dispatch or mesh draw refused for the buffer named at this table
-    /// and slot, in none of that many regions: its program's or
-    /// description's first such buffer only, as [`Said::Table`].
-    BufferPastMost(Subject, u8, u16, usize),
+    /// and slot, by kind and by how many regions it lies in none of: its
+    /// program's or description's first such buffer only, as
+    /// [`Said::Table`].
+    Buffer(
+        Subject,
+        u8,
+        u16,
+        std::mem::Discriminant<RegionRefusal>,
+        usize,
+    ),
     /// A dumped compute program's evidence of what its tables want
     /// (docs/shader-draw-form.md §12.4 step 41): its first dispatch the
     /// host takes, made or refused.
@@ -336,8 +343,8 @@ impl fmt::Display for Said {
             Said::Table(subject, parameter, why, regions) => {
                 write!(f, "table {subject} {parameter} {why:?} {regions}")
             }
-            Said::BufferPastMost(subject, parameter, slot, regions) => {
-                write!(f, "buffer past most {subject} {parameter} {slot} {regions}")
+            Said::Buffer(subject, parameter, slot, why, regions) => {
+                write!(f, "buffer {subject} {parameter} {slot} {why:?} {regions}")
             }
             Said::TablesWanted(program) => write!(f, "tables wanted {program}"),
             Said::UnheldSlots(program) => write!(f, "unheld slots {program}"),
@@ -416,8 +423,8 @@ impl SaidOnce {
 
     /// The line on a dispatch or mesh draw of `subject` refused for its
     /// memory for `why`, the first time it is refused for that reason; a
-    /// table's, or a buffer's past the most regions, is the same reason at
-    /// another address ([`Said::Table`], [`Said::BufferPastMost`]).
+    /// table's, or a named buffer's, is the same reason at another address
+    /// ([`Said::Table`], [`Said::Buffer`]).
     pub fn memory_refused(&mut self, subject: Subject, why: RegionRefusal) -> Option<String> {
         let key = match &why {
             RegionRefusal::Table { parameter, why, .. } => {
@@ -428,11 +435,21 @@ impl SaidOnce {
                 Said::Table(subject, *parameter, std::mem::discriminant(why), regions)
             }
             RegionRefusal::PastMost {
-                parameter,
-                slot,
-                regions,
-                ..
-            } => Said::BufferPastMost(subject, *parameter, *slot, regions.len()),
+                parameter, slot, ..
+            }
+            | RegionRefusal::Straddles {
+                parameter, slot, ..
+            }
+            | RegionRefusal::BufferShadowed {
+                parameter, slot, ..
+            } => {
+                let regions = match &why {
+                    RegionRefusal::PastMost { regions, .. } => regions.len(),
+                    _ => 0,
+                };
+                let kind = std::mem::discriminant(&why);
+                Said::Buffer(subject, *parameter, *slot, kind, regions)
+            }
             _ => return self.first(Said::Memory(subject, why), Said::to_string),
         };
         self.first(key, |_| Said::Memory(subject, why).to_string())
@@ -531,6 +548,24 @@ mod tests {
         assert_eq!(past(0x6000, 2, 3), None, "another address");
         assert!(past(0x5000, 3, 3).is_some(), "another slot");
         assert!(past(0x5000, 2, 8).is_some(), "on the wide entry");
+        let (parameter, slot) = (1, 2);
+        let [near, far, region] = [0x5000, 0x6000, 0].map(|base| Span { base, bytes: 1 });
+        let straddles = |buffer| RegionRefusal::Straddles {
+            buffer,
+            parameter,
+            slot,
+            region,
+        };
+        let shadowed = |buffer| RegionRefusal::BufferShadowed {
+            buffer,
+            parameter,
+            slot,
+            region,
+        };
+        assert!(said.memory_refused(of(3), straddles(near)).is_some());
+        assert_eq!(said.memory_refused(of(3), straddles(far)), None);
+        assert!(said.memory_refused(of(3), shadowed(near)).is_some());
+        assert_eq!(said.memory_refused(of(3), shadowed(far)), None);
         // Any other refusal is its own, as its addresses say it.
         assert!(said
             .memory_refused(of(3), RegionRefusal::NotHeld(0x1000))

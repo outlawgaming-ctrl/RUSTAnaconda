@@ -1236,6 +1236,12 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "0 low regions of 9")]
+    fn a_mesh_pass_is_given_no_more_regions_than_its_waves_have() {
+        mesh_pass_launch(&[], None, &[Region::NONE; COMPUTE_REGIONS + 1], 0, None, 0);
+    }
+
+    #[test]
     fn a_mesh_pass_block_is_the_draws_with_its_first_group() {
         let sgprs = [(8, 0x3456_7890), (9, 0x12)];
         let region = Region {

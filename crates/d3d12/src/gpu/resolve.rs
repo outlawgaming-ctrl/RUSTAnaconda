@@ -82,10 +82,11 @@
 //!   of every table its mesh stage's rows name ([`table_regions`], refused
 //!   `Memory` as a dispatch's), then those of the buffers the tables'
 //!   named slots hold, read from title memory now ([`table_buffers`],
-//!   [`named_buffer_regions`], step 86): a buffer based below 4 GiB is
-//!   refused as a dispatch's, any other is given the held commits its span
-//!   runs through, and one not given to its end is counted and not
-//!   refused.
+//!   [`named_buffer_regions`], step 86): a buffer based below 4 GiB in a
+//!   held commit is refused as a dispatch's, any other is given the held
+//!   commits its span runs through, and one not given to its end is counted
+//!   and not refused, unless it is based below 4 GiB and a region given for
+//!   another address would answer it.
 //! - A dispatch (compute replay plan C4) gets its compute program's host
 //!   pipeline ([`DrawPipelines::compute`]), its launch SGPRs from its
 //!   root tables and constants
@@ -1238,11 +1239,13 @@ impl DrawResolver {
         .map_err(|refusal| refused(regions_refusal(refusal, read_span)))?;
         let mut buffers = Vec::new();
         for table in &tables {
-            let dwords = self.table_dwords(table).map_err(|why| {
+            // Read at replay, unordered with the title, as the GPU reads them.
+            let read = |at| self.title_dwords(at).map(|(_, raw)| raw);
+            let named = table_buffers(&mesh.table_slots, table, read).map_err(|why| {
                 let why = TableRefusal::NotOpened(Box::new(RegionRefusal::NotOpened(why)));
                 refused(table_refusal(*table, why))
             })?;
-            buffers.extend(table_buffers(&mesh.table_slots, table, &dwords));
+            buffers.extend(named);
         }
         let (low, walked) = named_buffer_regions(
             given,
@@ -1261,23 +1264,6 @@ impl DrawResolver {
             low,
             buffers,
         })
-    }
-
-    /// The dwords of `table`'s named slots, read over each held commit they
-    /// run through, or why not. Read at replay, unordered with the title,
-    /// as the GPU reads them.
-    fn table_dwords(&self, table: &NamedTable) -> Result<Vec<u32>, String> {
-        let (mut at, end) = (table.address, table.address + table.bytes);
-        let mut dwords = Vec::new();
-        while at < end {
-            let commit = self.held.lock().unwrap().region_of(at);
-            let held_end = commit.map_or(end, |(base, len)| end.min(base + len));
-            let count = (held_end - at).div_ceil(DWORD_BYTES) as usize;
-            let (_, read) = self.title_words(at, count)?;
-            at += read.len() as u64 * DWORD_BYTES;
-            dwords.extend(read);
-        }
-        Ok(dwords)
     }
 
     /// The vertex-0 line of `draw`, made with a pipeline of `facts`, when

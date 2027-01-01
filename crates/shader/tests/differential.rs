@@ -1353,8 +1353,10 @@ fn the_mesh_program_is_lowered_and_hands_on_its_two_triangles() {
             let lowered = !matches!(stop, Stop::NotLowered { .. });
             assert!(lowered, "every instruction is lowered: {stop}");
         }
-        // A draw's waves, given eight regions, and the two-region form.
-        for lowered in [&lowered, &lower_mesh(program, step_limit)] {
+        // A draw's waves, given eight regions, share in either; the
+        // two-region form past the bound.
+        let of_draw = lower_mesh(program, step_limit);
+        for (lowered, shared) in [(&lowered, shared), (&of_draw, true)] {
             let waves = lowered.mesh_waves().unwrap();
             assert_eq!(waves.contains("shape_args["), shared);
             assert!(anaconda_shader::fxc_takes(&waves), "compiled by FXC");

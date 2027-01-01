@@ -11,7 +11,7 @@ use crate::state::{
     SLOTS, STATUS,
 };
 use crate::{
-    draw_stop_names, indented, lowered, DrawError, Lowered, Stop, COMPUTE_REGIONS,
+    draw_stop_names, indented, lowered, region_header, DrawError, Lowered, Stop, COMPUTE_REGIONS,
     MEMORY1_REGISTER, PARAMETERS_OUT, VERTEX_STOPS,
 };
 use anaconda_rdna::{EXP_PARAM_FIRST, EXP_POS_FIRST, EXP_PRIM};
@@ -119,9 +119,16 @@ pub fn mesh_stop_names(stops: &[Stop]) -> Vec<String> {
 /// no mesh draw seen fits in fewer than three (docs/shader-draw-form.md
 /// §12.4 step 86). It agrees with [`lower`](crate::lower)'s on everything
 /// but how it reads memory: the stops, the layout and the assembly entry.
+///
+/// Its cases share functions however small the program: a case that loads
+/// tests eight regions, so a function for each instruction comes to twice
+/// the code it had with two, and one under
+/// [`COMPUTE_SHARE_LEAST_BYTES`](crate::COMPUTE_SHARE_LEAST_BYTES) passes
+/// the size a driver slows from.
 pub fn lower_mesh(program: &[u32], step_limit: u32) -> Lowered {
     let mut emitter = Emitter::new(program, LANES);
     emitter.regions = COMPUTE_REGIONS;
+    emitter.share_always = true;
     lowered(emitter, step_limit)
 }
 
@@ -129,8 +136,7 @@ pub fn lower_mesh(program: &[u32], step_limit: u32) -> Lowered {
 /// read ([`READ_MEMORY_REGISTERS`]), before the program: their dword
 /// readers, as [`READ_MEMORY`](crate::READ_MEMORY)'s, where the launch
 /// block says how many answer a 32-bit address
-/// ([`Layout::mesh_launch`](crate::Layout::mesh_launch)), and the
-/// functions that find a region by its number.
+/// ([`Layout::mesh_launch`](crate::Layout::mesh_launch)).
 pub(crate) fn read_memory(regions: usize) -> String {
     let mut text = format!(
         "
@@ -154,7 +160,22 @@ return {buffer}[index];
 "
         );
     }
-    text + &crate::region_functions(regions)
+    text
+}
+
+/// The steps of the `mem_dword` of a mesh shader's waves
+/// (regions_read.hlsl) that try each of `regions` regions, the last first.
+pub(crate) fn try_regions(regions: usize) -> String {
+    let step = |n| {
+        let (header, buffer) = (region_header(n), region_buffer(n));
+        format!(
+            "at = region_index({header}, address);
+at = {n}u < answering ? at : uint2(0u, 0u);
+value = at.y != 0u ? {buffer}_load(at.x) : value;
+given |= at.y;"
+        )
+    };
+    (0..regions).rev().map(step).collect::<Vec<_>>().join("\n")
 }
 
 impl Lowered {

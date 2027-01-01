@@ -156,10 +156,11 @@ pub const STATIC_SHAPE_BYTES: usize = 32 << 10;
 /// Whole waves have their own bound, [`COMPUTE_SHARE_LEAST_BYTES`].
 pub const SHARE_LEAST_BYTES: usize = 1 << 20;
 /// [`SHARE_LEAST_BYTES`] for whole waves, which run in a compute entry: a
-/// compute program's or a mesh pass's. Its registers are in a buffer, so
+/// compute program's; a mesh pass's of eight regions share below it too
+/// ([`lower_mesh`]). Its registers are in a buffer, so
 /// an index read from a table makes no indexed temporary, and a driver's
 /// time for one pipeline rises faster than its size past about 450 KB of
-/// code (docs/shader-draw-form.md §12.4 steps 73 and 77).
+/// code (docs/shader-draw-form.md §12.4 steps 73, 77 and 86).
 pub const COMPUTE_SHARE_LEAST_BYTES: usize = 1 << 17;
 /// The most bytes of constant arrays, its shape tables and its
 /// instructions' own, with which a whole-wave entry that has no table
@@ -255,7 +256,10 @@ const PRELUDE: &str = concat!(
     include_str!("prelude_rest.hlsl")
 );
 /// [`PRELUDE`] for a wide compute entry ([`lower_compute_wide`]): its
-/// memory reads loop over every region (`regions_wide.hlsl`). The prelude
+/// memory reads loop over every region (`regions_wide.hlsl`, whose comment
+/// that it is the only text kept twice is out of date since
+/// `regions_read.hlsl`, and stays, as a changed byte of an entry misses the
+/// compilers' and drivers' caches). The prelude
 /// is in three files so that [`PRELUDE`] stays the text every other entry
 /// had before the wide count, byte for byte (§12.4 step 46).
 const PRELUDE_WIDE: &str = concat!(
@@ -265,14 +269,17 @@ const PRELUDE_WIDE: &str = concat!(
     include_str!("prelude_rest.hlsl")
 );
 /// [`PRELUDE`] for a mesh shader's waves ([`lower_mesh`]), which are given
-/// as many regions as a wide compute entry and write none: its memory
-/// reads loop over every region (`regions_read.hlsl`, §12.4 step 86).
+/// as many regions as a wide compute entry and write none
+/// (`regions_read.hlsl`, §12.4 step 86). [`TRY_REGIONS`] in it stands for
+/// the steps that try each region ([`mesh::try_regions`]).
 const PRELUDE_READ: &str = concat!(
     include_str!("float.hlsl"),
     include_str!("prelude.hlsl"),
     include_str!("regions_read.hlsl"),
     include_str!("prelude_rest.hlsl")
 );
+/// What [`PRELUDE_READ`] holds in place of the steps that try each region.
+const TRY_REGIONS: &str = "TRY_REGIONS;";
 /// Spaces a nested block is indented by.
 const INDENT: usize = 4;
 
@@ -567,11 +574,11 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     text += &float_constants();
     text += &emit::typed_constants();
     let wide = emitter.regions > COMPUTE_REGIONS_FIRST;
-    let mut program = String::from(match (wide, emitter.writable) {
-        (true, true) => PRELUDE_WIDE,
-        (true, false) => PRELUDE_READ,
-        (false, _) => PRELUDE,
-    });
+    let mut program = match (wide, emitter.writable) {
+        (true, true) => PRELUDE_WIDE.to_string(),
+        (true, false) => PRELUDE_READ.replace(TRY_REGIONS, &mesh::try_regions(emitter.regions)),
+        (false, _) => PRELUDE.to_string(),
+    };
     if emitter.image_site.is_some() {
         program += &sample::image_text();
     }
@@ -665,11 +672,24 @@ return 0u;
 }
 ";
 
-/// The functions by which the `mem_dword` and `mem_place` of a wide
-/// compute entry (regions_wide.hlsl) and of a mesh shader's waves
-/// (regions_read.hlsl) take region `n` of the first
+/// Where the launch block holds the header of region `n`
+/// (`state::launch_region`), as an entry's text says it.
+pub(crate) fn region_header(n: usize) -> String {
+    match n {
+        0 => "LAUNCH_REGION".to_string(),
+        1 => "LAUNCH_REGION1".to_string(),
+        2 => "LAUNCH_REGION2".to_string(),
+        n => format!(
+            "LAUNCH_REGION2 + {}u",
+            state::launch_region(n) - LAUNCH_REGION2
+        ),
+    }
+}
+
+/// The functions by which a wide compute entry's `mem_dword` and
+/// `mem_place` (regions_wide.hlsl) take region `n` of the first
 /// `regions`: where its header is in the launch
-/// block (`state::launch_region`), the place a write to it is given
+/// block ([`region_header`]), the place a write to it is given
 /// (`emit::region_place`), and its dword at an index (its buffer's
 /// `_load`). Each is one expression of `n`, which the callers' unrolled
 /// loops give as a literal. A root view has no bounds and a select may run
@@ -682,15 +702,6 @@ pub(crate) fn region_functions(regions: usize) -> String {
             let _ = write!(text, "n == {n}u ? {} : ", of(n));
         }
         text + &of(0)
-    };
-    let header = |n| match n {
-        0 => "LAUNCH_REGION".to_string(),
-        1 => "LAUNCH_REGION1".to_string(),
-        2 => "LAUNCH_REGION2".to_string(),
-        n => format!(
-            "LAUNCH_REGION2 + {}u",
-            state::launch_region(n) - LAUNCH_REGION2
-        ),
     };
     format!(
         "
@@ -713,7 +724,7 @@ uint region_load(uint n, uint index)
 return {};
 }}
 ",
-        chain(&header),
+        chain(&region_header),
         chain(&region_place),
         chain(&|n| format!("{}_load(n == {n}u ? index : 0u)", region_buffer(n)))
     )

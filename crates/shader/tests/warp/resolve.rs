@@ -43,7 +43,9 @@ use anaconda_harness::{require_dxc, require_gpu};
 use anaconda_memory::list::barrier::{BufferEntry, ACCESS_UNORDERED_ACCESS};
 use anaconda_memory::list::indirect::{Argument, Writer};
 use anaconda_memory::list::replay::{Executed, Unresolved};
-use anaconda_memory::list::resolve::{FetchFacts, FetchInput, COMPUTE_GROUPS_PER_PASS};
+use anaconda_memory::list::resolve::{
+    FetchFacts, FetchInput, COMPUTE_GROUPS_PER_PASS, COMPUTE_PASSES_MAX,
+};
 use anaconda_memory::list::table::{TableRead, WriteTargets, TABLE_READ_BYTES};
 use anaconda_memory::list::target::fixture::{bound_render_target, render_target_entry, SIDE};
 use anaconda_memory::list::view::fixture::{unordered_desc, R32_TYPELESS, UNORDERED_RAW};
@@ -3035,8 +3037,9 @@ fn a_mesh_draw_reads_its_buffer_through_a_later_table_each_in_its_own_commit() {
     assert_eq!(title.execute(&draw), passed_over);
     assert_eq!(assert_scene_drawn(&gpu, &title), pixels);
 
-    // Past the scene, in the target's commit.
-    let count = target.address() + ALLOCATION_BYTES as u64 - 4;
+    // Past the scene, in the target's commit, which holds the descriptor
+    // the dispatch's table is given a region for.
+    let count = target.address() + (ALLOCATION_BYTES - DESCRIPTOR_BYTES) as u64;
     let sent = gpu.queue().timeline().sent();
     let writes = count_list(Some(count), [1, 1, 1]);
     let executed = title.execute_all(&[&draw, &writes]);
@@ -3052,6 +3055,55 @@ fn a_mesh_draw_reads_its_buffer_through_a_later_table_each_in_its_own_commit() {
     let refused = title.execute(&table_mesh_list(&title, UNHELD_AT));
     assert_eq!(refused.draws_made, 0, "{refused:?}");
     assert_eq!(refused.draws_refused.of(Unresolved::Memory), 1);
+}
+
+/// What this proves (§12.4 steps 82 and 86): a host list holds the passes
+/// of the mesh draws and dispatches of an execute up to the most, whichever
+/// comes first; one pass more starts a second list. The draw reads nothing
+/// the dispatches write, so no list is split for that.
+#[test]
+fn a_host_list_holds_the_most_passes_of_mesh_draws_and_dispatches_together() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Declared first, so freed after the heaps.
+    let apart: Vec<Allocation>;
+    let title = table_mesh_title(&gpu);
+    apart = places_apart(&title)
+        .filter_map(|at| Allocation::at(at, UNTOUCHED))
+        .take(2)
+        .collect();
+    let [target, counted] = &apart[..] else {
+        panic!("no room for two allocations above 4 GiB");
+    };
+    target.commit(title.heaps());
+    counted.commit(title.heaps());
+    let table = title.host as u64 + STORE_TABLE_AT as u64;
+    write_table(
+        table,
+        &[write_mesh_scene(target.address()), [0; DESCRIPTOR_BYTES]],
+    );
+    let draw = table_mesh_list(&title, table);
+    // A pass each.
+    let dispatches = |count| {
+        let mut list = count_list(Some(counted.address()), [1, 1, 1]);
+        for _ in 1..count {
+            list.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+        }
+        list
+    };
+    for (count, lists) in [(COMPUTE_PASSES_MAX - 1, 1), (COMPUTE_PASSES_MAX, 2)] {
+        let writes = dispatches(count);
+        for order in [[&draw, &writes], [&writes, &draw]] {
+            let sent = gpu.queue().timeline().sent();
+            let executed = title.execute_all(&order);
+            let made = (executed.draws_made, executed.dispatches_made);
+            assert_eq!(made, (1, u64::from(count)));
+            assert_eq!(gpu.queue().timeline().sent(), sent + lists);
+        }
+    }
 }
 
 /// What this proves (§12.4 step 86): a mesh draw's buffer that runs on into
@@ -3187,9 +3239,10 @@ fn a_stopped_wide_dispatch_teaches_its_program_the_commit_it_missed() {
     }
 }
 
-/// A made-up base above 4 GiB that no test commits: a named slot's buffer
-/// in no held commit (§12.4 step 48).
-const UNHELD_AT: u64 = 0x7e_0000_1000;
+/// A made-up base above 4 GiB that no test commits, below every place one
+/// tries ([`ABOVE_4_GIB`]): a named slot's buffer in no held commit (§12.4
+/// step 48).
+const UNHELD_AT: u64 = ABOVE_4_GIB - (1 << 32) + 0x1000;
 
 /// What this proves (§12.4 step 48): a named slot whose buffer lies at a
 /// base above 4 GiB in no held commit is passed over, not refused: with

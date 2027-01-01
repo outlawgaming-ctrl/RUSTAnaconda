@@ -114,7 +114,6 @@ fn a_mesh_lowerings_waves_read_eight_regions_and_agree_with_lower_on_the_rest() 
         for line in [
             format!("StructuredBuffer<uint> {buffer} : register(t{register});"),
             format!("return {buffer}[index];"),
-            format!("{buffer}_load(n == {n}u ? index : 0u)"),
         ] {
             assert_eq!(waves.matches(&line).count(), 1, "{line}");
         }
@@ -140,10 +139,37 @@ fn only_the_low_regions_of_a_mesh_lowering_answer_a_32_bit_address() {
         constant("LAUNCH_LOW_REGIONS", launch_region(COMPUTE_REGIONS)),
         "uint answering = address.y == 0u ? launch[LAUNCH_LOW_REGIONS] : MEMORY_REGIONS;"
             .to_string(),
-        "at = n <= answering ? at : uint2(0u, 0u);".to_string(),
     ] {
         assert!(waves.contains(&line), "{line}");
     }
+    // Each region is tried once, the last first, so that the first one
+    // that gives an address has the last word.
+    let steps = waves.lines().map(str::trim);
+    let steps = steps.skip_while(|line| *line != "uint2 at;").skip(1);
+    let headers = [
+        "LAUNCH_REGION",
+        "LAUNCH_REGION1",
+        "LAUNCH_REGION2",
+        "LAUNCH_REGION2 + 3u",
+        "LAUNCH_REGION2 + 6u",
+        "LAUNCH_REGION2 + 9u",
+        "LAUNCH_REGION2 + 12u",
+        "LAUNCH_REGION2 + 15u",
+    ];
+    let expected = (0..COMPUTE_REGIONS).rev().flat_map(|n| {
+        [
+            format!("at = region_index({}, address);", headers[n]),
+            format!("at = {n}u < answering ? at : uint2(0u, 0u);"),
+            format!(
+                "value = at.y != 0u ? {}_load(at.x) : value;",
+                region_buffer(n)
+            ),
+            "given |= at.y;".to_string(),
+        ]
+    });
+    let last = "return given != 0u ? uint2(value, 1u) : uint2(0u, 0u);";
+    let expected: Vec<_> = expected.chain([last.to_string()]).collect();
+    assert_eq!(steps.take(expected.len()).collect::<Vec<_>>(), expected);
     let regions = [crate::Region::NONE; 2];
     let block = crate::mesh_pass_launch(&[], None, &regions, 2, None, 0);
     assert_eq!(block.len(), launch_region(COMPUTE_REGIONS) + 1);
