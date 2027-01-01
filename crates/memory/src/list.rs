@@ -1016,7 +1016,7 @@ impl Recording {
 /// (docs/shader-draw-form.md §12.4 step 43). A launch row takes the
 /// start's low half; a dispatch or a draw whose launch names the heap is
 /// given the region at its start
-/// ([`heap_region`](resolve::heap_region)).
+/// ([`table_regions`](resolve::table_regions)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ViewHeap {
     /// The title address of its first descriptor.

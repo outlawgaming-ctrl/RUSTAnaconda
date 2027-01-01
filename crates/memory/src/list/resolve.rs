@@ -472,7 +472,7 @@ pub enum OpenedFor {
     /// The table of this root parameter, where no region before held its
     /// named slots ([`table_regions`]).
     LaterTable(u8),
-    /// The bound view heap ([`heap_region`]).
+    /// The bound view heap ([`table_regions`]).
     ViewHeap,
     /// This named buffer.
     Buffer(SlotBuffer),
@@ -572,12 +572,20 @@ pub struct GivenRegion<R> {
     pub opened_for: OpenedFor,
 }
 
-/// Why [`heap_region`], [`table_regions`] or [`dispatch_regions`] gives a
-/// dispatch or a wide draw no regions.
+/// Why [`table_regions`] or [`dispatch_regions`] gives a dispatch or a
+/// wide draw no regions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RegionsRefusal<R, E> {
-    /// A region could not be opened, for the opener's reason.
+    /// A buffer's region could not be opened, for the opener's reason.
     Open(E),
+    /// No region could be opened at the view heap's start, for the opener's
+    /// reason.
+    HeapNotOpened {
+        /// The heap.
+        heap: ViewHeap,
+        /// The opener's reason.
+        why: E,
+    },
     /// The buffer lies in none of the `regions` given, which are already
     /// the most a dispatch is given.
     PastMost {
@@ -605,8 +613,8 @@ pub enum RegionsRefusal<R, E> {
     },
     /// The view heap, read by its low half as its launch row holds it,
     /// would be served bytes of `region` at an address that is not theirs:
-    /// one a wave is given before the heap's own ([`heap_region`]), or a
-    /// table's ([`table_regions`]), for the heap's bytes past its own.
+    /// one a wave is given before the heap's own, or a later table's, for
+    /// the heap's bytes past its own.
     Shadowed {
         /// The heap.
         heap: ViewHeap,
@@ -653,7 +661,7 @@ pub enum RegionsRefusal<R, E> {
 }
 
 /// The region a dispatch or a wide draw whose launch names the view `heap`
-/// is given for it after those of `before`: the first table's, which a
+/// is given for it after those `before`: the first table's, which a
 /// draw has after its root view's (docs/shader-draw-form.md §12.4 steps 43
 /// and 104). `None` when the heap starts in one of them, else the region
 /// `open` gives at its start. `span` gives a region's first byte and
@@ -670,9 +678,9 @@ pub enum RegionsRefusal<R, E> {
 /// holds the heap's start; where one truly lies
 /// inside the heap's span it serves those addresses their own bytes. The
 /// heap's bytes past that region are [`table_regions`]' to check.
-/// Then refused as [`RegionsRefusal::Open`] when none is opened.
-pub fn heap_region<R: Clone, E>(
-    before: &[R],
+/// Then refused as [`RegionsRefusal::HeapNotOpened`] when none is opened.
+fn heap_region<R: Clone, E>(
+    before: &[GivenRegion<R>],
     heap: ViewHeap,
     open: impl FnOnce(u64) -> Result<R, E>,
     span: impl Fn(&R) -> (u64, u64),
@@ -680,18 +688,20 @@ pub fn heap_region<R: Clone, E>(
     if low_sum_carries(heap.start, heap.bytes) {
         return Err(RegionsRefusal::HeapCarries { heap });
     }
-    let misreads = |region: &&R| {
-        let (base, len) = span(region);
+    let misreads = |given: &&GivenRegion<R>| {
+        let (base, len) = span(&given.region);
         low_span_misreads(heap.start, heap.bytes, base, len)
     };
-    if let Some(region) = before.iter().find(misreads).cloned() {
+    if let Some(given) = before.iter().find(misreads) {
+        let region = given.region.clone();
         return Err(RegionsRefusal::Shadowed { heap, region });
     }
-    let holds_start = |region| region_holds(span(region), heap.start, 1);
+    let holds_start = |g: &GivenRegion<R>| region_holds(span(&g.region), heap.start, 1);
     if before.iter().any(holds_start) {
         return Ok(None);
     }
-    open(heap.start).map(Some).map_err(RegionsRefusal::Open)
+    let opened = open(heap.start).map(Some);
+    opened.map_err(|why| RegionsRefusal::HeapNotOpened { heap, why })
 }
 
 /// A bound descriptor table launch rows name, as far as they name its slots.
@@ -737,14 +747,19 @@ pub fn named_tables(
 }
 
 /// The regions waves are given for the `tables` their launch names
-/// ([`named_tables`]), at most `most` in all: `given`, the first table's
-/// and the view `heap`'s, then the region `open` gives at each byte of a
+/// ([`named_tables`]), at most `most` in all: `given`, the first table's,
+/// which a draw has after its root view's; the view `heap`'s, when the
+/// launch names it ([`named_view_heap`]) and none of `given` holds its
+/// start; then the region `open` gives at each byte of a
 /// table's named slots that no region given so far holds; `span` gives a
 /// region's first byte and bytes. A table one holds adds none. Waves take
-/// a table by its low half, widened against each region in order, so these
+/// a table and the heap by their low halves, widened against each region in
+/// order, so these
 /// come before any buffer's: a title's buffer commit can span over half of
 /// the 4 GiB window, and would serve a table after it its own bytes.
-/// Refused as [`RegionsRefusal::TableCarries`] as a heap is, as
+/// Refused as [`RegionsRefusal::HeapCarries`], [`RegionsRefusal::Shadowed`]
+/// or [`RegionsRefusal::HeapNotOpened`] when the heap can be given none, as
+/// [`RegionsRefusal::TableCarries`] as a heap is, as
 /// [`RegionsRefusal::TableShadowed`] when a region before the one that
 /// holds a table's slot would serve it at another address, as
 /// [`RegionsRefusal::Shadowed`] when a region opened here would so serve
@@ -785,6 +800,13 @@ pub fn table_regions<R: Clone, E>(
         }
         false
     };
+    if let Some(heap) = heap {
+        let region = heap_region(&given, heap, &mut open, &span)?;
+        given.extend(region.map(|region| GivenRegion {
+            region,
+            opened_for: OpenedFor::ViewHeap,
+        }));
+    }
     for &table in tables {
         if low_sum_carries(table.address, table.bytes) {
             return Err(RegionsRefusal::TableCarries { table });
@@ -1065,7 +1087,7 @@ pub fn heap_record_regions<R: Clone, E>(
 /// The regions a wide draw's entries are given for the buffers its tables'
 /// slots name (docs/shader-draw-form.md §12.4 steps 86 and 93), after
 /// `given`, its root view's, its tables' and the view heap's
-/// ([`heap_region`], [`table_regions`]), at most
+/// ([`table_regions`]), at most
 /// `most` in all, the earlier of `buffers` first;
 /// and how many of them answer a 32-bit address. First the buffers based
 /// below 4 GiB in a held commit, which the waves read by a low half: each
@@ -4239,7 +4261,8 @@ mod tests {
             at.push(address);
             Ok(opened)
         };
-        (heap_region(before, heap, open, span), at)
+        let before: Vec<_> = before.iter().flat_map(|&r| table_given(r)).collect();
+        (heap_region(&before, heap, open, span), at)
     }
 
     /// [`heap_after`] the first region alone, as a dispatch's.
@@ -4286,8 +4309,9 @@ mod tests {
         // may hold its table rings in the commits after its own.
         let short = (heap.start, heap.bytes - 1);
         assert_eq!(heap_given(first, heap, short).0, Ok(Some(short)));
-        let refused = heap_region(&[first], heap, |_| Err("not held".to_string()), span);
-        assert_eq!(refused, Err(RegionsRefusal::Open("not held".to_string())));
+        let why = "not held".to_string();
+        let refused = heap_region(&table_given(first), heap, |_| Err(why.clone()), span);
+        assert_eq!(refused, Err(RegionsRefusal::HeapNotOpened { heap, why }));
     }
 
     #[test]
@@ -5516,18 +5540,11 @@ mod tests {
     };
 
     /// The regions a wide draw whose launch names [`LONG_HEAP`] has before
-    /// its buffers', as the resolver asks for them: its root view's and
-    /// table 0's, the heap's ([`heap_region`]), then those of `tables`
-    /// ([`table_regions`]), opened in `commits`.
+    /// its buffers' ([`table_regions`]): its root view's and table 0's, the
+    /// heap's, then those of `tables`, opened in `commits`.
     fn heaped(tables: &[NamedTable], commits: &[(u64, u64)]) -> RegionsResult {
+        let given = first_two(commits[0], commits[2]);
         let open = |at| open_in(commits, at);
-        let mut given = first_two(commits[0], commits[2]);
-        let before = [commits[0], commits[2]];
-        let region = heap_region(&before, LONG_HEAP, open, span)?;
-        given.extend(region.map(|region| GivenRegion {
-            region,
-            opened_for: OpenedFor::ViewHeap,
-        }));
         table_regions(given, tables, Some(LONG_HEAP), COMPUTE_MOST, open, span)
     }
 
@@ -5576,6 +5593,19 @@ mod tests {
                 region: commits[3],
             })
         );
+    }
+
+    #[test]
+    fn a_wide_draws_heap_either_region_before_it_would_misread_is_refused() {
+        // The root view's region, then table 0's, 4 GiB above heap bytes.
+        for before in [0, 2] {
+            let mut commits = HEAPED;
+            commits[before].0 = LONG_HEAP.start + LOW_HALF_SPAN;
+            let region = commits[before];
+            let heap = LONG_HEAP;
+            let refused = Err(RegionsRefusal::Shadowed { heap, region });
+            assert_eq!(heaped(&[], &commits), refused);
+        }
     }
 
     #[test]

@@ -285,6 +285,10 @@ pub enum Said {
     /// program's or description's first such table only, as a title's ring
     /// gives nearly every one another ([`SaidOnce::memory_refused`]).
     Table(Subject, u8, std::mem::Discriminant<TableRefusal>, usize),
+    /// A dispatch or wide draw refused for the view heap, which a region
+    /// would serve at another address: its program's or description's first
+    /// such region only, as a title's root views lie in a great many.
+    HeapShadowed(Subject),
     /// A dispatch or wide draw refused for the buffer named at this table
     /// and slot, by kind and by how many regions it lies in none of: its
     /// program's or description's first such buffer only, as
@@ -350,6 +354,7 @@ impl fmt::Display for Said {
             Said::Table(subject, parameter, why, regions) => {
                 write!(f, "table {subject} {parameter} {why:?} {regions}")
             }
+            Said::HeapShadowed(subject) => write!(f, "heap shadowed {subject}"),
             Said::Buffer(subject, parameter, slot, why, regions) => {
                 write!(f, "buffer {subject} {parameter} {slot} {why:?} {regions}")
             }
@@ -431,8 +436,9 @@ impl SaidOnce {
 
     /// The line on a dispatch or wide draw of `subject` refused for its
     /// memory for `why`, the first time it is refused for that reason; a
-    /// table's, or a named buffer's, is the same reason at another address
-    /// ([`Said::Table`], [`Said::Buffer`]).
+    /// table's, a named buffer's, or a region the view heap would be read
+    /// in, is the same reason at another address ([`Said::Table`],
+    /// [`Said::Buffer`], [`Said::HeapShadowed`]).
     pub fn memory_refused(&mut self, subject: Subject, why: RegionRefusal) -> Option<String> {
         let key = match &why {
             RegionRefusal::Table { parameter, why, .. } => {
@@ -458,6 +464,7 @@ impl SaidOnce {
                 let kind = std::mem::discriminant(&why);
                 Said::Buffer(subject, *parameter, *slot, kind, regions)
             }
+            RegionRefusal::Shadowed { .. } => Said::HeapShadowed(subject),
             _ => return self.first(Said::Memory(subject, why), Said::to_string),
         };
         self.first(key, |_| Said::Memory(subject, why).to_string())
@@ -574,6 +581,19 @@ mod tests {
         assert_eq!(said.memory_refused(of(3), straddles(far)), None);
         assert!(said.memory_refused(of(3), shadowed(near)).is_some());
         assert_eq!(said.memory_refused(of(3), shadowed(far)), None);
+        // The view heap in a region at another address, of a mesh draw.
+        let mut heap_in = |subject, base| {
+            let heap = Span {
+                base: 0x2_0000_5000,
+                bytes: 0x2000,
+            };
+            let region = Span { base, bytes: 1 };
+            said.memory_refused(subject, RegionRefusal::Shadowed { heap, region })
+        };
+        let draw = Subject::Description(3);
+        assert!(heap_in(draw, 0x5000).is_some());
+        assert_eq!(heap_in(draw, 0x6000), None, "another region");
+        assert!(heap_in(Subject::Description(4), 0x6000).is_some());
         // Any other refusal is its own, as its addresses say it.
         assert!(said
             .memory_refused(of(3), RegionRefusal::NotHeld(0x1000))

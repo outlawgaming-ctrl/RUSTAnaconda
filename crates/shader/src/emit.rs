@@ -599,9 +599,10 @@ impl<'a> Emitter<'a> {
     /// [`COMPUTE_REGIONS`](crate::COMPUTE_REGIONS) memory regions to read
     /// and none to write: a mesh shader's (docs/shader-draw-form.md §12.4
     /// step 86), and a vertex's or pixel's whose launch names a table after
-    /// the first (step 93). Its cases share functions however small the
-    /// program: a case that loads tests eight regions, so a function for
-    /// each instruction comes to twice the code it had with two.
+    /// the first (step 93) or the view heap (step 104). Its cases share
+    /// functions however small the program: a case that loads tests eight
+    /// regions, so a function for each instruction comes to twice the code it
+    /// had with two.
     pub(crate) fn wide(self, wide: bool) -> Self {
         match wide {
             true => Emitter {

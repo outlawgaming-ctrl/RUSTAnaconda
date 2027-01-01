@@ -120,7 +120,7 @@ What a draw entry is given:
 | launch scalars: the SGPRs the console sets before a wave starts, and the primitive mask | `launch` (t1), the block `Layout::launch` makes: the scalar head of a state as `Layout::store` makes it from a `Wave64`, then the tail (§9.6); a draw binds its own block by the root descriptor's address | SGPRs, VCC, M0, SCC, `PRIM_MASK` |
 | vertex index | `SV_VertexID`, from 0: the draw's start or base vertex moves the fetch's buffer instead (§4) | the VGPR `Launch::vertex_index` names |
 | a flat attribute channel | `nointerpolation uint4` input of the parameter it is linked to | its `Slot::Attribute` |
-| memory | `memory` (t0), one region's dwords raw, as the wave form, and `memory1` (t3), a draw's second region (its first descriptor table's), read where the first gives nothing (a mesh draw's waves, and an entry whose own launch names a later table, read up to eight, §12.4 steps 86 and 93); each region's base and size from the launch block's tail | `mem_dword` |
+| memory | `memory` (t0), one region's dwords raw, as the wave form, and `memory1` (t3), a draw's second region (its first descriptor table's), read where the first gives nothing (a mesh draw's waves, and an entry whose own launch names a later table or the view heap, read up to eight, §12.4 steps 86, 93 and 104); each region's base and size from the launch block's tail | `mem_dword` |
 
 The launch block is an image of the scalar head of a wave state, so the
 host fills it with the code that fills a test's waves. EXEC starts as the
@@ -1163,10 +1163,10 @@ method is proven.
   wave reads the first region first and would take its dword instead of
   the table's. With no second region `memory1` is bound to the
   first's buffer under 0 dwords. A mesh draw, and a draw of a stage whose
-  launch names the table of a root parameter other than 0, is given a list
-  of up to eight (§12.4 steps 86 and 93). With neither, the launch block
-  itself is bound as memory under a region of 0 dwords, so every read stops
-  its lane, and the launch block and stop buffers
+  launch names the table of a root parameter other than 0 or the view heap,
+  is given a list of up to eight (§12.4 steps 86, 93 and 104). With neither,
+  the launch block itself is bound as memory under a region of 0 dwords, so
+  every read stops its lane, and the launch block and stop buffers
   from two mapped rings; the stops are read after the list's fence
   (`Resolve::ran`, `Hatch::ShaderStopped`). D3D12 checks nothing a resolver promises
   (formats, the root signature's layout, resource states, lifetimes); the
@@ -3291,7 +3291,8 @@ compute, and drawn from what the waves exported.
    merges and the atomics reach it after the first two. A draw's and a
    mesh pass's entries are given two regions (`MEMORY_REGIONS`; a mesh
    pass's waves eight since step 86, and a vertex or pixel entry whose
-   launch names a later table since step 93), so
+   launch names a later table since step 93 or the view heap since step
+   104), so
    their reads never test the third. The interpreter still holds one run
    of memory; a test gives it one over the three regions' low halves.
    Proof: compiled and unit tested (a named slot holding a host-written
@@ -9566,7 +9567,9 @@ compute, and drawn from what the waves exported.
     two holds the heap's start. `heap_region` now checks the heap against both
     of them and not against one, each for bytes it would serve in the heap's
     place, before it asks which holds the start: the root view's could
-    misread a heap that the table's holds.
+    misread a heap that the table's holds. `table_regions` calls it, for a
+    draw and a dispatch alike, and then checks each later table's region
+    against the same heap.
 
     **Entries.** A vertex or pixel stage reads eight regions when its rows
     name a later table, as before, or the view heap. That changes the text of
@@ -9580,7 +9583,9 @@ compute, and drawn from what the waves exported.
     one whose low half crosses 4 GiB; and one that the root view's region, the
     first table's or a later table's would serve at another address. So too a
     later table, or a named buffer based below 4 GiB, that the heap's region
-    would serve. The rows say that a stage may use the heap and not that it
+    would serve. A heap that a region would serve is said with the first such
+    region only (`Said::HeapShadowed`): a title's root views lie in a great
+    many. The rows say that a stage may use the heap and not that it
     does, so a draw that never reads it can be refused as well. A vertex or
     pixel stage that names the heap and no table slot is refused
     (`HeapWithoutTable`): an entry is known to be wide by its slots. No such
@@ -9599,6 +9604,16 @@ compute, and drawn from what the waves exported.
       something else holds it. No region is opened for it, and a wave that
       reads it elsewhere stops, counted. Step 52 opens one for a dispatch, by
       a walk too slow for each draw.
+    - A heap record whose view was made by a call the host does not serve
+      still holds a free-list link. Read as a buffer's descriptor it bounds no
+      bytes, so each load through it gives 0, and the wave runs on with no
+      stop. Only a dispatch has a count for that, of its scalar loads
+      (`ScalarLoadPastBoundZero`, step 32); a draw has the blanket
+      `ShaderApproximate` alone. Before, such a load stopped, or read near
+      address 0. Item 50 tells what the same zeros did to a cull program:
+      every lane exited and mesh draws stayed 0. So where a draw that names
+      the heap has no stop and shows no triangles, look at the records on its
+      `first made: view heap` line.
     - The heap's region is one of the eight, so the last buffer of a draw that
       filled them is now past the most: passed over, counted
       `SlotInNoCommitPassedOver`, and a wave that reads it stops.
@@ -9612,7 +9627,12 @@ compute, and drawn from what the waves exported.
     **The line that shows it.** At a description's first made draw that names
     the heap, the heap records at its root constants are logged, as step 49
     does for a dumped compute program: `first made: view heap ... records by
-    root constant: [...]`. The `waves given` line names the heap's region.
+    root constant: [...]`. It knows buffer records the host wrote: a
+    texture's descriptor says `no tag` too, as a free-list link does, so read
+    the eight raw dwords. The `waves given` line names the heap's region when
+    one was opened for it. When the root view's or the first table's commit
+    holds the heap's start, it does not speak of the heap: compare the heap's
+    span on the other line with regions 0 and 1.
 
     **Proof.** Unit tested, and each seen failing with its rule out: kind 5 is
     the heap and kind 6 is not; the SGPR holds the low half and not the high
@@ -9622,9 +9642,10 @@ compute, and drawn from what the waves exported.
     refused, that either may hold the start, and their order; the heap's
     region counted among those that answer a 32-bit address and among the
     eight; a later table it would serve, and one that would serve its bytes,
-    refused; an image's descriptor found in it; the wide entry; and
-    `HeapWithoutTable`. 21,152 texts of 1,177 test programs, made by this tree
-    and by the one before it, are the same. So are 406 of 442 entries made
+    refused; an image's descriptor found in it; the wide entry;
+    `HeapWithoutTable`; and a heap that one region after another would serve
+    said once a description. 21,152 texts of 1,177 test programs, made by this
+    tree and by the one before it, are the same. So are 406 of 442 entries made
     from containers with 13 sets of rows; the other 36 are the vertex and
     pixel entries whose rows name table 0 and the heap.
 
@@ -9634,10 +9655,9 @@ compute, and drawn from what the waves exported.
     bound and with the heap in no held commit. It passed under Wine, over
     vkd3d-proton on a software Vulkan adapter with the entries compiled by
     FXC, not on WARP, which Windows CI does. There it was seen failing with
-    the heap's region left out and with it given after the buffers'. That the
-    resolver hands the heap to the check of the later tables, and the first
-    table's region to the heap's, no test shows. Not run in the game, and no
-    title entry was compiled.
+    the heap's region left out and with it given after the buffers'. The unit
+    tests of a draw's regions go through `table_regions`, as the resolver
+    does. Not run in the game, and no title entry was compiled.
 
     **To read from the next run:** the records on the `first made: view heap`
     lines: descriptors or free-list links at the indexes say the base is

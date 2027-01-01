@@ -366,9 +366,10 @@ pub struct HostCounters {
     /// The waits for the GPU to run each execute's host lists; `None` when
     /// the host could not read them without waiting.
     pub gpu_waits: Option<GpuWaits>,
-    /// The times a draw was given the regions its tables and their buffers
-    /// are in, or refused by them (docs/shader-draw-form.md §12.4 step 93);
-    /// `None` when the host could not read it without waiting.
+    /// The times a draw was given the regions its tables, their buffers and
+    /// the view heap are in, or refused by them (docs/shader-draw-form.md
+    /// §12.4 steps 93 and 104); `None` when the host could not read it
+    /// without waiting.
     pub draw_regions: Option<StageTime>,
     /// The title's frees of GPU-visible memory and what they waited for
     /// (docs/shader-draw-form.md §12.4 step 62).

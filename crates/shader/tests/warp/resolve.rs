@@ -4305,9 +4305,10 @@ fn heap_load(past: u32) -> [u32; 3] {
 /// What this proves (§12.4 step 104): a mesh stage, a vertex stage and the
 /// pixel stage of each load a V# off the bound view heap at a root constant,
 /// through the low half their launch gives them, and read its buffer. The
-/// heap is in a commit of its own, as are the table that names the buffers'
-/// commit and that commit, which lies 4 GiB above the heap's and so would
-/// serve the heap's low half were it given first. Every triangle is right
+/// heap is in a commit of its own, and so are the buffers, 4 GiB above the
+/// heap's, so that theirs would serve the heap's low half were it given
+/// first. The table that names the buffers' commit lies in the root view's,
+/// so the first table's region has no bytes. Every triangle is right
 /// and no stop. With no heap bound each draw is refused `ViewHeapUnbound`,
 /// and with the heap in no held commit `Memory`.
 #[test]

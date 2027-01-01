@@ -49,8 +49,7 @@
 //!   entries read and its others the first two of
 //!   ([`DrawResolver::given_regions`], docs/shader-draw-form.md §12.4 steps
 //!   86, 93 and 104): the view heap's when its launch names the heap
-//!   ([`heap_region`]) and those of every table it names
-//!   ([`table_regions`]), both
+//!   and those of every table it names ([`table_regions`]), both
 //!   refused `Memory` as a dispatch's, then those of the buffers the named
 //!   slots hold, read from title memory now ([`table_buffers`],
 //!   [`named_buffer_regions`]), the slots of the vertex or mesh stage before
@@ -115,10 +114,11 @@
 //!   region, written in place ([`Unresolved::Memory`] when there is none
 //!   or it is over 4 GiB), then, when its launch names the view heap and
 //!   the heap does not start in that region, the region at the heap's
-//!   start ([`heap_region`], docs/shader-draw-form.md §12.4 step 43;
+//!   start (docs/shader-draw-form.md §12.4 step 43;
 //!   `Memory` when it cannot be opened or its low half would read the
 //!   first region at addresses not its own), the regions of the other
-//!   tables its launch names ([`table_regions`], step 80, refused alike),
+//!   tables its launch names (step 80, refused alike; both are
+//!   [`table_regions`]),
 //!   then those of the named buffers these do not hold,
 //!   up to `COMPUTE_REGIONS_FIRST` in all, the regions of the program's
 //!   entry ([`dispatch_regions`]; a named buffer in no held commit, based
@@ -165,10 +165,10 @@ use anaconda_memory::list::replay::{
 use anaconda_memory::list::resolve::{
     compute_passes, compute_waves_bytes, covering, dispatch_buffers, dispatch_regions,
     dispatch_sgprs, dispatch_table_address, draw_work, entry_regions, fetch_assumed_line,
-    fetch_buffer, fetch_view, heap_indexes, heap_record_line, heap_record_regions, heap_region,
-    image_address, last_piece_lines, launch_sgprs, made_line, memory_address, mesh_fault_guard,
-    mesh_passes, mesh_work, named_buffer_regions, named_slots_line, named_tables, named_view_heap,
-    placeholder, probe_line, region_refusal, regions_line, regions_wanted, regions_wanted_line,
+    fetch_buffer, fetch_view, heap_indexes, heap_record_line, heap_record_regions, image_address,
+    last_piece_lines, launch_sgprs, made_line, memory_address, mesh_fault_guard, mesh_passes,
+    mesh_work, named_buffer_regions, named_slots_line, named_tables, named_view_heap, placeholder,
+    probe_line, region_refusal, regions_line, regions_wanted, regions_wanted_line,
     resource_description, stops_reached, straddling_line, table_address, table_buffers,
     table_regions, table_shadowed, target_refusal, vertex_line, wanted_addresses, wants_wider,
     waves_bytes, with_non_buffer_slots, without_unheld, DescriptorRefusal, DrawFacts, GivenRegion,
@@ -1411,8 +1411,8 @@ impl DrawResolver {
     /// [`COMPUTE_REGIONS`] regions: its root view's (or fetched
     /// vertex buffer's) and its first
     /// table's, each of 0 dwords when it has none, then the view heap's when
-    /// its `launch` names the heap and neither holds its start
-    /// ([`heap_region`], step 104), then those of every
+    /// its `launch` names the heap and neither holds its start (step 104),
+    /// then those of every
     /// table the launch names ([`table_regions`]), then those of the
     /// buffers the named `slots` hold ([`named_buffer_regions`]), the first
     /// stage's before the pixel's own: past the most regions a pixel stops
@@ -1434,22 +1434,11 @@ impl DrawResolver {
         };
         let first = [(root, OpenedFor::RootView), (table, OpenedFor::Table)];
         let first = first.map(|(region, opened_for)| GivenRegion { region, opened_for });
-        let mut given = first.to_vec();
-        let named_heap = named_view_heap(&launch.sources, draw.view_heap);
-        if let Some(heap) = named_heap {
-            let open = |at| self.read_region(at);
-            let region = heap_region(&[root, table], heap, open, read_span)
-                .map_err(|refusal| refused(heap_refusal(heap, refusal, read_span)))?;
-            given.extend(region.map(|region| GivenRegion {
-                region,
-                opened_for: OpenedFor::ViewHeap,
-            }));
-        }
         let tables = named_tables(&launch.sources, &slots.concat(), &draw.tables);
         let given = table_regions(
-            given,
+            first.to_vec(),
             &tables,
-            named_heap,
+            named_view_heap(&launch.sources, draw.view_heap),
             COMPUTE_REGIONS,
             |at| self.read_region(at),
             read_span,
@@ -1575,8 +1564,8 @@ fn arena_said(held: &title_memory::Held, at: u64) -> String {
     format!("in commit {base:#x}+{len:#x}, {committed}, {open}")
 }
 
-/// The refusal a resolve line names for `refusal`, a [`heap_region`],
-/// [`table_regions`] or [`dispatch_regions`] one over writable regions.
+/// The refusal a resolve line names for `refusal`, a [`table_regions`] or
+/// [`dispatch_regions`] one, of a dispatch or a draw.
 fn regions_refusal<R>(
     refusal: RegionsRefusal<R, RegionRefusal>,
     span: impl Fn(&R) -> (u64, u64),
@@ -1594,6 +1583,10 @@ fn regions_refusal<R>(
     };
     match refusal {
         RegionsRefusal::Open(why) => why,
+        RegionsRefusal::HeapNotOpened { heap, why } => RegionRefusal::Heap {
+            heap: heap_span(heap),
+            why: Box::new(why),
+        },
         RegionsRefusal::PastMost { buffer, regions } => {
             let (buffer, parameter, slot) = named(buffer);
             RegionRefusal::PastMost {
@@ -1649,22 +1642,6 @@ fn table_refusal(table: NamedTable, why: TableRefusal) -> RegionRefusal {
         },
         parameter: table.parameter,
         why,
-    }
-}
-
-/// The refusal a resolve line names for a [`heap_region`] one: a region
-/// not opened at the view `heap`'s start says it was the heap's.
-fn heap_refusal<R>(
-    heap: ViewHeap,
-    refusal: RegionsRefusal<R, RegionRefusal>,
-    span: impl Fn(&R) -> (u64, u64),
-) -> RegionRefusal {
-    match refusal {
-        RegionsRefusal::Open(why) => RegionRefusal::Heap {
-            heap: heap_span(heap),
-            why: Box::new(why),
-        },
-        other => regions_refusal(other, span),
     }
 }
 
@@ -2513,30 +2490,14 @@ impl Resolve for DrawResolver {
                 .map_err(|why| Refused::Table(why, false))?;
             // The view heap's region next, when the launch names the heap
             // and the table's region does not hold it; `dispatch_sgprs`
-            // refused a launch naming an unbound heap. Not liftable: the
-            // slot survey cannot help.
-            let heap = named_heap
-                .map(|heap| {
-                    let before = std::slice::from_ref(&first);
-                    let open = |at| self.writable_region(at);
-                    heap_region(before, heap, open, written_span).map_err(|refusal| {
-                        Refused::Table(heap_refusal(heap, refusal, written_span), false)
-                    })
-                })
-                .transpose()?
-                .flatten();
-            let mut given = vec![GivenRegion {
-                region: first,
-                opened_for: OpenedFor::Table,
-            }];
-            given.extend(heap.map(|region| GivenRegion {
-                region,
-                opened_for: OpenedFor::ViewHeap,
-            }));
-            // Then each other table's, before any buffer's could serve its
-            // low half. Not liftable by the survey either.
+            // refused a launch naming an unbound heap. Then each other
+            // table's, before any buffer's could serve its low half. Not
+            // liftable: the slot survey cannot help.
             let given = table_regions(
-                given,
+                vec![GivenRegion {
+                    region: first,
+                    opened_for: OpenedFor::Table,
+                }],
                 &tables,
                 named_heap,
                 most,
