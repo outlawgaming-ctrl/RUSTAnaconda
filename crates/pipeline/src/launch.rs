@@ -6,11 +6,11 @@
 //! root views and descriptor tables, `d4` holds the root parameter in bits
 //! 8 to 15 and the first SGPR in bits 0 to 7 (static 104: read for the
 //! structure in every title shader, inferred for the meaning from the
-//! draw dumps). A static sampler takes no SGPR. Two kinds of one SGPR each
-//! are not known; they are kept as [`SourceKind::Unknown`], except that a
-//! compute program's kind 5 row is read as the view heap's base
-//! ([`SourceKind::ViewHeap`], docs/shader-draw-form.md §12.4 step 21).
-//! Every other form is refused by name. The primitive mask is assumed to
+//! draw dumps). A static sampler takes no SGPR. Kind 5, of one SGPR, is
+//! the view heap's base in every stage ([`SourceKind::ViewHeap`],
+//! docs/shader-draw-form.md §12.4 steps 21 and 104). Kind 6, of one SGPR
+//! too, is not filled yet and kept as [`SourceKind::Unknown`]. Every other
+//! form is refused by name. The primitive mask is assumed to
 //! be the SGPR after the pixel stage's user SGPRs; a draw with no pixel
 //! stage has none (§12.4 step 27).
 
@@ -40,11 +40,12 @@ const KIND_CONSTANTS: u32 = 0;
 const KIND_VIEW: u32 = 1;
 const KIND_TABLE: u32 = 3;
 const KIND_STATIC_SAMPLER: u32 = 4;
-/// The two kinds of one SGPR each whose contents are not known.
-const KINDS_UNKNOWN: [u32; 2] = [KIND_VIEW_HEAP, 6];
-/// The kind a compute program's view heap base row has: one of
-/// [`KINDS_UNKNOWN`] for a graphics stage.
+/// The kind of the view heap's base, in one SGPR.
 const KIND_VIEW_HEAP: u32 = 5;
+/// The kind of one SGPR whose contents are not known: by its rows the
+/// sampler heap's base, which nothing fills yet (docs/shader-draw-form.md
+/// §12.4 step 104).
+const KIND_UNKNOWN: u32 = 6;
 
 /// Where a row keeps each field.
 const KIND_AT: usize = 0;
@@ -62,7 +63,8 @@ const PLACE_BITS: u32 = 0xffff;
 
 /// SGPRs of a root view: one 64-bit address.
 const VIEW_SGPRS: u32 = 2;
-/// SGPRs of a descriptor table, and of each unknown kind.
+/// SGPRs of a descriptor table, of the view heap's base and of the unknown
+/// kind.
 const ONE_SGPR: u32 = 1;
 /// A table slot's dword offset (`d1`) is a multiple of this: descriptors
 /// of 32 bytes. [`table_slots`] numbers a table's slots by it, and so
@@ -175,13 +177,13 @@ pub enum SourceKind {
     View { parameter: u8 },
     /// The parameter's descriptor table, in one SGPR.
     Table { parameter: u8 },
-    /// The bound shader-visible view heap's base, in one SGPR: a compute
-    /// program's kind 5 row ([`compute_stage`]). Taken from the code of
-    /// the programs whose writes it bounds: they load buffer descriptors
-    /// at offsets from it, as from a table (inferred, not read from a
-    /// source).
+    /// The bound shader-visible view heap's base, in one SGPR: a kind 5
+    /// row. Inferred, not read from a source: from the code of compute
+    /// programs, which load buffer descriptors at offsets from it as from
+    /// a table, and for a vertex, mesh or pixel stage from which programs
+    /// have the row (docs/shader-draw-form.md §12.4 steps 21 and 104).
     ViewHeap,
-    /// A row kind whose contents are not known, in one SGPR.
+    /// A row kind whose contents are not known (6), in one SGPR.
     Unknown { kind: u8 },
 }
 
@@ -298,6 +300,10 @@ pub enum LaunchRefusal {
     /// The primitive mask SGPR (the pixel's user-SGPR count) is past the
     /// SGPR file or inside a run.
     PrimMask(u16),
+    /// A vertex or pixel stage's rows name the view heap's base and no
+    /// table slot. Its entry would read two memory regions, and the heap's
+    /// is given past them (docs/shader-draw-form.md §12.4 step 104).
+    HeapWithoutTable,
 }
 
 impl fmt::Display for LaunchRefusal {
@@ -322,6 +328,9 @@ impl fmt::Display for LaunchRefusal {
             LaunchRefusal::PrimMask(sgpr) => {
                 write!(f, "a primitive mask in s{sgpr}, past the file or in a run")
             }
+            LaunchRefusal::HeapWithoutTable => {
+                f.write_str("rows that name the view heap and no table slot")
+            }
         }
     }
 }
@@ -334,23 +343,12 @@ pub fn stage(user_sgprs: u16, rows: &[[u32; ROW_DWORDS]]) -> Result<StageMap, La
 }
 
 /// [`stage`] for a compute program, whose rows start at
-/// [`FIRST_COMPUTE_SGPR`] and whose kind 5 row is the view heap's base
-/// ([`SourceKind::ViewHeap`]).
+/// [`FIRST_COMPUTE_SGPR`].
 pub fn compute_stage(
     user_sgprs: u16,
     rows: &[[u32; ROW_DWORDS]],
 ) -> Result<StageMap, LaunchRefusal> {
-    let mut map = stage_from(FIRST_COMPUTE_SGPR, user_sgprs, rows)?;
-    for source in &mut map.sources {
-        if source.kind
-            == (SourceKind::Unknown {
-                kind: KIND_VIEW_HEAP as u8,
-            })
-        {
-            source.kind = SourceKind::ViewHeap;
-        }
-    }
-    Ok(map)
+    stage_from(FIRST_COMPUTE_SGPR, user_sgprs, rows)
 }
 
 /// [`stage`] with rows refused below `lowest`.
@@ -459,12 +457,15 @@ fn source(row: &[u32; ROW_DWORDS]) -> Result<Option<Source>, LaunchRefusal> {
             reserved(PLACE_AT, place <= PLACE_BITS)?;
             SourceKind::Table { parameter }
         }
-        kind if KINDS_UNKNOWN.contains(&kind) => {
+        kind @ (KIND_VIEW_HEAP | KIND_UNKNOWN) => {
             reserved(SLOT_AT, row[SLOT_AT] == 0)?;
             count(row[COUNT_AT] == ONE_SGPR)?;
             reserved(REGISTER_AT, row[REGISTER_AT] == 0)?;
             reserved(PLACE_AT, place <= FIRST_BITS)?;
-            SourceKind::Unknown { kind: kind as u8 }
+            match kind {
+                KIND_VIEW_HEAP => SourceKind::ViewHeap,
+                _ => SourceKind::Unknown { kind: kind as u8 },
+            }
         }
         kind => return Err(LaunchRefusal::Kind(kind)),
     };
@@ -561,7 +562,7 @@ mod tests {
             sampler(0),
             constants(1, 9, 2),
             view(2, 11),
-            unknown(KINDS_UNKNOWN[0], 13),
+            unknown(KIND_UNKNOWN, 13),
         ];
         let map = stage(USER_SGPRS, &rows).unwrap();
         assert_eq!(map.user_sgprs, USER_SGPRS);
@@ -577,7 +578,7 @@ mod tests {
                     }
                 ),
                 at(11, SourceKind::View { parameter: 2 }),
-                at(13, SourceKind::Unknown { kind: 5 }),
+                at(13, SourceKind::Unknown { kind: 6 }),
             ]
         );
         // A view may start at an odd SGPR and end at the last user SGPR.
@@ -825,11 +826,6 @@ mod tests {
             ]
         );
         assert_eq!(map.sources[2].to_string(), "s7 from the view heap");
-        // A graphics stage's kind 5 row stays a kind not known.
-        assert_eq!(
-            stage(9, &[unknown(5, 8)]).unwrap().sources,
-            [at(8, SourceKind::Unknown { kind: 5 })]
-        );
         // With a kind 6 row last, kind 5 is the SGPR before it.
         let mut with_six = rows.clone();
         with_six.pop();
@@ -842,6 +838,29 @@ mod tests {
         assert_eq!(
             table_slots(&rows).unwrap(),
             [(0, 0), (0, 1), (0, 2), (0, 3), (0, 4)]
+        );
+    }
+
+    #[test]
+    fn a_draws_row_of_kind_5_is_the_view_heap_and_of_kind_6_not_known() {
+        let heap = at(9, SourceKind::ViewHeap);
+        let sampled = at(10, SourceKind::Unknown { kind: 6 });
+        let vertex = stage(10, &[table(0, 8, 0), unknown(5, 9)]);
+        assert_eq!(vertex.as_ref().unwrap().sources[1], heap);
+        // Both stages name the heap in one SGPR: one source.
+        let pixel = stage(11, &[table(0, 8, 0), unknown(5, 9), unknown(6, 10)]);
+        let launch = combined(&vertex, Some(&pixel)).unwrap();
+        let first = at(8, SourceKind::Table { parameter: 0 });
+        assert_eq!(launch.sources, [first, heap, sampled]);
+        assert_eq!(
+            launch.to_string(),
+            "s8 from root table 0, s9 from the view heap, s10 from row kind 6, primitive mask s11"
+        );
+        // A stage that holds something else there is not launched with it.
+        let other = stage(11, &[table(0, 8, 0), unknown(6, 9)]);
+        assert_eq!(
+            combined(&vertex, Some(&other)),
+            Err(LaunchRefusal::StagesDiffer)
         );
     }
 

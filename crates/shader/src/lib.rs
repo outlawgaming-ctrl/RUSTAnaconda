@@ -421,8 +421,8 @@ pub struct LaneLaunch {
     /// Whether the wave is given [`COMPUTE_REGIONS`] memory regions to
     /// read at [`READ_MEMORY_REGISTERS`], as a mesh shader's waves
     /// ([`lower_mesh`]), and not the first two alone: a lane, or a quad,
-    /// whose launch names the table of a root parameter other than 0
-    /// (docs/shader-draw-form.md §12.4 step 93).
+    /// whose launch names the table of a root parameter other than 0 or the
+    /// view heap (docs/shader-draw-form.md §12.4 steps 93 and 104).
     pub wide: bool,
 }
 

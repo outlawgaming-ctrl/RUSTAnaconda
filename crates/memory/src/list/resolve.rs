@@ -605,7 +605,7 @@ pub enum RegionsRefusal<R, E> {
     },
     /// The view heap, read by its low half as its launch row holds it,
     /// would be served bytes of `region` at an address that is not theirs:
-    /// the first region, which a wave is given before the heap's own, or a
+    /// one a wave is given before the heap's own ([`heap_region`]), or a
     /// table's ([`table_regions`]), for the heap's bytes past its own.
     Shadowed {
         /// The heap.
@@ -652,9 +652,10 @@ pub enum RegionsRefusal<R, E> {
     },
 }
 
-/// The region a dispatch whose launch names the view `heap` is given for
-/// it after `first`, the first table's (docs/shader-draw-form.md §12.4
-/// step 43): `None` when the heap starts in `first`, else the region
+/// The region a dispatch or a wide draw whose launch names the view `heap`
+/// is given for it after those of `before`: the first table's, which a
+/// draw has after its root view's (docs/shader-draw-form.md §12.4 steps 43
+/// and 104). `None` when the heap starts in one of them, else the region
 /// `open` gives at its start. `span` gives a region's first byte and
 /// bytes. A heap's span may run on past that region: a title's heap can
 /// hold its table rings in the commits after its own, which are then
@@ -662,15 +663,16 @@ pub enum RegionsRefusal<R, E> {
 /// every region stops the wave, counted. Refused, before anything is
 /// opened, as [`RegionsRefusal::HeapCarries`] when the wave's sum of the
 /// heap's low half and an offset would carry into a high half that is
-/// not the heap's. The heap's region comes second, so only `first` can
-/// serve an address in it taken by its low half: refused as
-/// [`RegionsRefusal::Shadowed`] when it would serve any of the heap's at
-/// another true address ([`low_span_misreads`]); where `first` truly lies
+/// not the heap's. Only the regions of `before` can serve an address in the
+/// heap's, taken by its low half, before the heap's own does: refused as
+/// [`RegionsRefusal::Shadowed`] when one would serve any of the heap's at
+/// another true address ([`low_span_misreads`]), though another of them
+/// holds the heap's start; where one truly lies
 /// inside the heap's span it serves those addresses their own bytes. The
 /// heap's bytes past that region are [`table_regions`]' to check.
 /// Then refused as [`RegionsRefusal::Open`] when none is opened.
 pub fn heap_region<R: Clone, E>(
-    first: &R,
+    before: &[R],
     heap: ViewHeap,
     open: impl FnOnce(u64) -> Result<R, E>,
     span: impl Fn(&R) -> (u64, u64),
@@ -678,15 +680,16 @@ pub fn heap_region<R: Clone, E>(
     if low_sum_carries(heap.start, heap.bytes) {
         return Err(RegionsRefusal::HeapCarries { heap });
     }
-    let (base, len) = span(first);
-    if heap.start.wrapping_sub(base) < len {
-        return Ok(None);
+    let misreads = |region: &&R| {
+        let (base, len) = span(region);
+        low_span_misreads(heap.start, heap.bytes, base, len)
+    };
+    if let Some(region) = before.iter().find(misreads).cloned() {
+        return Err(RegionsRefusal::Shadowed { heap, region });
     }
-    if low_span_misreads(heap.start, heap.bytes, base, len) {
-        return Err(RegionsRefusal::Shadowed {
-            heap,
-            region: first.clone(),
-        });
+    let holds_start = |region| region_holds(span(region), heap.start, 1);
+    if before.iter().any(holds_start) {
+        return Ok(None);
     }
     open(heap.start).map(Some).map_err(RegionsRefusal::Open)
 }
@@ -824,11 +827,11 @@ pub fn table_regions<R: Clone, E>(
     Ok(given)
 }
 
-/// The view heap a dispatch is given a region for: the bound one, when
-/// its launch `map` names it (a kind 5 row).
-pub fn named_view_heap(map: &StageMap, dispatch: &ComputeDispatch<'_>) -> Option<ViewHeap> {
-    let names = map.sources.iter().any(|s| s.kind == SourceKind::ViewHeap);
-    dispatch.view_heap.filter(|_| names)
+/// The view heap a dispatch or a draw is given a region for: the `bound`
+/// one, when the launch rows `sources` name it (a kind 5 row).
+pub fn named_view_heap(sources: &[Source], bound: Option<ViewHeap>) -> Option<ViewHeap> {
+    let names = sources.iter().any(|s| s.kind == SourceKind::ViewHeap);
+    bound.filter(|_| names)
 }
 
 /// Whether a dispatch refused `refusal` by [`table_regions`] or
@@ -946,7 +949,7 @@ pub struct HeapBuffer {
 /// known: a wrong guess costs one record read and, when that record is a
 /// host's, a region.
 pub fn heap_indexes(map: &StageMap, dispatch: &ComputeDispatch<'_>) -> (Vec<HeapIndex>, usize) {
-    let Some(heap) = named_view_heap(map, dispatch) else {
+    let Some(heap) = named_view_heap(&map.sources, dispatch.view_heap) else {
         return (Vec::new(), 0);
     };
     let mut given: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
@@ -1061,7 +1064,8 @@ pub fn heap_record_regions<R: Clone, E>(
 
 /// The regions a wide draw's entries are given for the buffers its tables'
 /// slots name (docs/shader-draw-form.md §12.4 steps 86 and 93), after
-/// `given`, its root view's and its tables' ([`table_regions`]), at most
+/// `given`, its root view's, its tables' and the view heap's
+/// ([`heap_region`], [`table_regions`]), at most
 /// `most` in all, the earlier of `buffers` first;
 /// and how many of them answer a 32-bit address. First the buffers based
 /// below 4 GiB in a held commit, which the waves read by a low half: each
@@ -1302,7 +1306,7 @@ pub fn wanted_addresses(
         .iter()
         .map(|t| (WantedFor::Table(t.parameter), t.address, t.bytes))
         .collect();
-    let heap = named_view_heap(map, dispatch);
+    let heap = named_view_heap(&map.sources, dispatch.view_heap);
     wanted.extend(heap.map(|heap| (WantedFor::ViewHeap, heap.start, heap.bytes)));
     let buffers = slots
         .iter()
@@ -1694,23 +1698,24 @@ pub type Filled = (Vec<(u8, u32)>, Option<u64>);
 /// names, at that parameter; as [`Unresolved::RootTable`] when it names a
 /// descriptor table the draw has none bound at; as
 /// [`Unresolved::LaunchSgprs`] when a root view it names is not bound; as
-/// [`Unresolved::ViewHeapUnbound`] when it names the view heap's base and
-/// no view heap is bound (a draw binds none here: only a compute map
-/// names it). A row kind not known (5 and 6 of a graphics stage, 6 of a
-/// compute program) leaves its SGPR 0, assumed: what it holds is open
-/// (static 104), and refusing it refuses 88 % of shaders. A table's SGPR
+/// [`Unresolved::ViewHeapUnbound`] when it names the view heap's base (a
+/// kind 5 row) and the list bound no view heap. The row kind not known (6)
+/// leaves its SGPR 0, assumed: it is most likely the sampler heap's base
+/// (docs/shader-draw-form.md §12.4 step 104), and no sampler the title
+/// makes is written to that heap here; refusing it would refuse most
+/// shaders (static 104). A table's SGPR
 /// holds the low half of its handle: shaders read it as the low half of a
 /// 64-bit base whose high half is 0 (run 108), which a wave reads in its
-/// memory's 4 GiB window (`anaconda_wave::memory::Memory::dword`).
-// shortcut: a graphics stage's kinds 5 and 6 and a compute program's
-// kind 6 are 0 until a run or a read shows what the console's driver puts
-// there (the design note launch-map.md, part C).
+/// memory's 4 GiB window (`anaconda_wave::memory::Memory::dword`). The view
+/// heap's holds the low half of its start alike.
+// shortcut: kind 6 is 0 until the title's samplers are written to the
+// sampler heap and its start is recorded (§12.4 step 104).
 pub fn launch_sgprs(launch: &Launch, draw: &Bindings) -> Result<Filled, Unresolved> {
     let arguments = RootArguments {
         views: &draw.views,
         constants: &draw.constants,
         tables: &draw.tables,
-        view_heap: None,
+        view_heap: draw.view_heap.map(|heap| heap.start),
     };
     filled(&launch.sources, arguments)
 }
@@ -1784,8 +1789,8 @@ fn filled(sources: &[Source], arguments: RootArguments<'_>) -> Result<Filled, Un
             }
             SourceKind::ViewHeap => {
                 let start = arguments.view_heap.ok_or(Unresolved::ViewHeapUnbound)?;
-                // The low half only, as a table's. A dispatch checks both
-                // for aliasing into a region given before their own
+                // The low half only, as a table's. Both are checked for
+                // aliasing into a region given before their own
                 // ([`heap_region`], [`table_regions`]).
                 sgprs.push((source.first, start as u32));
             }
@@ -2368,6 +2373,7 @@ mod tests {
                 depth_bounds: None,
                 targets,
                 depth,
+                view_heap: None,
             },
             plan_changed: None,
             vertex_buffers: Default::default(),
@@ -2992,12 +2998,12 @@ mod tests {
                 view_at(8, 0),
                 Source {
                     first: 10,
-                    kind: SourceKind::Unknown { kind: 5 },
+                    kind: SourceKind::Unknown { kind: 6 },
                 },
             ],
             prim_mask_sgpr: Some(11),
         };
-        // Kind 5's SGPR is not written, so the block holds 0 there.
+        // Kind 6's SGPR is not written, so the block holds 0 there.
         assert_eq!(
             launch_sgprs(&unknown, &d),
             Ok((vec![(8, 0x1000), (9, 0)], Some(0x1000)))
@@ -3189,13 +3195,18 @@ mod tests {
             Ok((vec![(7, 0x1234_5600)], None)),
             "the heap start's low half"
         );
-        // A draw binds no view heap, so a launch naming one is refused.
+        // A draw's row is filled alike.
         let launch = Launch {
             sources: vec![heap_row],
             prim_mask_sgpr: Some(8),
         };
-        let d = draw(Vec::new(), None);
+        let mut d = draw(Vec::new(), None);
         assert_eq!(launch_sgprs(&launch, &d), Err(Unresolved::ViewHeapUnbound));
+        d.bindings.view_heap = Some(heap);
+        assert_eq!(
+            launch_sgprs(&launch, &d),
+            Ok((vec![(7, 0x1234_5600)], None))
+        );
     }
 
     /// A plan of three inputs on slot 0: three floats at 0, four bytes at
@@ -4216,15 +4227,24 @@ mod tests {
         region
     }
 
-    /// [`heap_region`] for `heap` after `first`, its region opened as
+    /// [`heap_region`] for `heap` after `before`, its region opened as
     /// `opened`, and the addresses it was opened at.
-    fn heap_given(first: (u64, u64), heap: ViewHeap, opened: (u64, u64)) -> (HeapResult, Vec<u64>) {
+    fn heap_after(
+        before: &[(u64, u64)],
+        heap: ViewHeap,
+        opened: (u64, u64),
+    ) -> (HeapResult, Vec<u64>) {
         let mut at = Vec::new();
         let open = |address| {
             at.push(address);
             Ok(opened)
         };
-        (heap_region(&first, heap, open, span), at)
+        (heap_region(before, heap, open, span), at)
+    }
+
+    /// [`heap_after`] the first region alone, as a dispatch's.
+    fn heap_given(first: (u64, u64), heap: ViewHeap, opened: (u64, u64)) -> (HeapResult, Vec<u64>) {
+        heap_after(&[first], heap, opened)
     }
 
     #[test]
@@ -4266,7 +4286,7 @@ mod tests {
         // may hold its table rings in the commits after its own.
         let short = (heap.start, heap.bytes - 1);
         assert_eq!(heap_given(first, heap, short).0, Ok(Some(short)));
-        let refused = heap_region(&first, heap, |_| Err("not held".to_string()), span);
+        let refused = heap_region(&[first], heap, |_| Err("not held".to_string()), span);
         assert_eq!(refused, Err(RegionsRefusal::Open("not held".to_string())));
     }
 
@@ -4405,6 +4425,40 @@ mod tests {
                 heap,
                 region: above
             })
+        );
+    }
+
+    #[test]
+    fn a_draws_heap_is_checked_against_its_root_views_region_and_its_tables() {
+        let heap = ViewHeap {
+            start: 0x2_1000_0000,
+            bytes: 0x20_0000,
+        };
+        let own = (heap.start, 0x10_0000);
+        let apart = (0x1_7000_0000, 0x1000);
+        // 4 GiB below the heap, and the commit that truly holds its start.
+        let alias = (0x1_1000_0000, 0x1000);
+        let holding = (heap.start - 0x1000, 0x10_0000);
+        let shadowed = |region| {
+            let refused = Err(RegionsRefusal::Shadowed { heap, region });
+            (refused, Vec::new())
+        };
+        let given = |before: [(u64, u64); 2]| heap_after(&before, heap, own);
+        assert_eq!(given([apart, alias]), shadowed(alias));
+        assert_eq!(given([apart, holding]), (Ok(None), Vec::new()));
+        // The table's region holds the heap's start, and the root view's,
+        // tried before it, would serve bytes of it all the same.
+        assert_eq!(given([alias, holding]), shadowed(alias));
+        // A draw with neither: two regions of no bytes.
+        let none = (0, 0);
+        assert_eq!(given([none, none]), (Ok(Some(own)), vec![heap.start]));
+        let carrying = ViewHeap {
+            bytes: LOW_HALF_SPAN,
+            ..heap
+        };
+        assert_eq!(
+            heap_after(&[apart, holding], carrying, own).0,
+            Err(RegionsRefusal::HeapCarries { heap: carrying })
         );
     }
 
@@ -4784,8 +4838,6 @@ mod tests {
             start: 0x2_0000_0000,
             bytes: 0x100,
         };
-        let mut dispatch = read_slots(1, &[]);
-        dispatch.view_heap = Some(heap);
         let table = Source {
             first: 4,
             kind: SourceKind::Table { parameter: 0 },
@@ -4794,14 +4846,14 @@ mod tests {
             user_sgprs: 8,
             sources: vec![table],
         };
-        assert_eq!(named_view_heap(&map, &dispatch), None, "bound, not named");
+        let named = |map: &StageMap, bound| named_view_heap(&map.sources, bound);
+        assert_eq!(named(&map, Some(heap)), None, "bound, not named");
         map.sources.push(Source {
             first: 5,
             kind: SourceKind::ViewHeap,
         });
-        assert_eq!(named_view_heap(&map, &dispatch), Some(heap));
-        dispatch.view_heap = None;
-        assert_eq!(named_view_heap(&map, &dispatch), None, "named, not bound");
+        assert_eq!(named(&map, Some(heap)), Some(heap));
+        assert_eq!(named(&map, None), None, "named, not bound");
     }
 
     #[test]
@@ -5443,6 +5495,116 @@ mod tests {
         // Were the large commit to answer a low half of 0, it would serve
         // its own bytes there.
         assert!(low_span_lands(0, 1, commits[3].0, commits[3].1));
+    }
+
+    /// The commits of a title whose view heap runs on through its table
+    /// rings: of per-draw constants, the heap's own, table 0's, a ring's,
+    /// then a large one of buffers, which covers the low halves of all
+    /// before it.
+    const HEAPED: [(u64, u64); 5] = [
+        (0x11_1000_0000, 0x10_0000),
+        (0x12_4000_0000, 0xa0_0000),
+        (0x12_40a0_0000, 0x10_0000),
+        (0x12_40b0_0000, 0x1b0_0000),
+        (0x13_0000_0000, 0x8000_0000),
+    ];
+
+    /// The view heap of [`HEAPED`].
+    const LONG_HEAP: ViewHeap = ViewHeap {
+        start: HEAPED[1].0,
+        bytes: 0x260_0000,
+    };
+
+    /// The regions a wide draw whose launch names [`LONG_HEAP`] has before
+    /// its buffers', as the resolver asks for them: its root view's and
+    /// table 0's, the heap's ([`heap_region`]), then those of `tables`
+    /// ([`table_regions`]), opened in `commits`.
+    fn heaped(tables: &[NamedTable], commits: &[(u64, u64)]) -> RegionsResult {
+        let open = |at| open_in(commits, at);
+        let mut given = first_two(commits[0], commits[2]);
+        let before = [commits[0], commits[2]];
+        let region = heap_region(&before, LONG_HEAP, open, span)?;
+        given.extend(region.map(|region| GivenRegion {
+            region,
+            opened_for: OpenedFor::ViewHeap,
+        }));
+        table_regions(given, tables, Some(LONG_HEAP), COMPUTE_MOST, open, span)
+    }
+
+    #[test]
+    fn a_wide_draws_heap_is_given_third_and_answers_low_addresses() {
+        let first = table_at(0, HEAPED[2].0 + 0x40);
+        let tables = [first, table_at(1, HEAPED[3].0 + 0x1000)];
+        let given = heaped(&tables, &HEAPED).unwrap();
+        let buffer = title_buffer(1, 0, HEAPED[4].0 + 0x100, 0x1000);
+        let (low, walk) = wide_given(given, &[buffer], &HEAPED).unwrap();
+        let regions: Vec<_> = walk
+            .given
+            .iter()
+            .map(|g| (g.region, g.opened_for))
+            .collect();
+        assert_eq!(
+            regions,
+            [
+                (HEAPED[0], OpenedFor::RootView),
+                (HEAPED[2], OpenedFor::Table),
+                (HEAPED[1], OpenedFor::ViewHeap),
+                (HEAPED[3], OpenedFor::LaterTable(1)),
+                (HEAPED[4], OpenedFor::Buffer(buffer)),
+            ]
+        );
+        assert_eq!(low, 4, "all but the buffer's");
+        // A table 4 GiB above the heap's own commit, whose region a wave
+        // tries first.
+        let mut commits = HEAPED;
+        commits[3] = (HEAPED[1].0 + LOW_HALF_SPAN, 0x10_0000);
+        let table = table_at(1, commits[3].0 + 0x1000);
+        assert_eq!(
+            heaped(&[first, table], &commits),
+            Err(RegionsRefusal::TableShadowed {
+                table,
+                region: HEAPED[1],
+            })
+        );
+        // One 4 GiB above bytes of the heap past its commit and table 0's.
+        commits[3].0 = HEAPED[3].0 + LOW_HALF_SPAN;
+        let table = table_at(1, commits[3].0 + 0x1000);
+        assert_eq!(
+            heaped(&[first, table], &commits),
+            Err(RegionsRefusal::Shadowed {
+                heap: LONG_HEAP,
+                region: commits[3],
+            })
+        );
+    }
+
+    #[test]
+    fn a_wide_draws_heap_takes_one_of_the_eight_regions_before_its_buffers() {
+        let given = heaped(&[table_at(1, HEAPED[3].0)], &HEAPED).unwrap();
+        assert_eq!(given.len(), 4);
+        // Four regions are left for five buffers, each in its own commit.
+        let commits: Vec<_> = (0x20..0x25).map(far_region).collect();
+        let buffers: Vec<_> = (0..)
+            .zip(&commits)
+            .map(|(slot, commit)| title_buffer(0, slot, commit.0, 0x10))
+            .collect();
+        let (low, walk) = wide_given(given, &buffers, &commits).unwrap();
+        assert_eq!((low, walk.given.len()), (4, COMPUTE_MOST));
+        assert_eq!(walk.given[2].opened_for, OpenedFor::ViewHeap);
+        let mut ends = [WalkEnd::Whole; 5];
+        ends[4] = WalkEnd::Full(commits[4].0);
+        assert_eq!(walk.ends, ends, "the last buffer yields");
+    }
+
+    #[test]
+    fn an_image_is_read_in_the_heaps_region_through_its_sgpr() {
+        let regions = [HEAPED[0], HEAPED[2], HEAPED[1], HEAPED[4]];
+        let sgprs = [(8, HEAPED[2].0 as u32), (9, LONG_HEAP.start as u32)];
+        let site = ImageSite { sgpr: 9, ..SITE };
+        let at = Some(LONG_HEAP.start + 0x20);
+        assert_eq!(image_address(&sgprs, site, regions, 3), at);
+        // Were the heap's not among those that answer a 32-bit address.
+        assert_eq!(image_address(&sgprs, site, regions, 2), None);
     }
 
     #[test]

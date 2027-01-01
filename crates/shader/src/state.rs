@@ -248,7 +248,7 @@ pub(crate) const LAUNCH_END: usize = LAUNCH_REGION2 + REGION_DWORDS;
 /// program whose dispatch wants more than [`COMPUTE_REGIONS_FIRST`]; and
 /// those every mesh shader's waves are given
 /// ([`lower_mesh`](crate::lower_mesh)) and a vertex or pixel entry whose
-/// launch names the table of a root parameter other than 0
+/// launch names the table of a root parameter other than 0 or the view heap
 /// ([`LaneLaunch::wide`](crate::LaneLaunch::wide)). A draw's other entries
 /// read the first two.
 pub const COMPUTE_REGIONS: usize = 8;

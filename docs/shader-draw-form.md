@@ -280,8 +280,9 @@ compiled, not run here; they run on Windows CI. Not run in the game.
   not seen in a run. The stage record's user-SGPR table is read
   (`anaconda_pipeline::launch`, §9.9 step 8): rows of five dwords whose
   kind is the root parameter's type (0 root constants, 1 a root view, 3 a
-  descriptor table slot, 4 a static sampler with no SGPR, 5 and 6 one SGPR
-  each, not known) and whose dword 4 holds the root parameter in bits 8
+  descriptor table slot, 4 a static sampler with no SGPR, 5 the view heap's
+  base in one SGPR, §12.4 step 104, 6 one SGPR, not known) and whose dword 4
+  holds the root parameter in bits 8
   to 15 and the first SGPR in bits 0 to 7. That layout holds in every
   title shader (static 104); its meaning is inferred from the draw dumps.
   The primitive mask's SGPR, the one after the pixel stage's user SGPRs,
@@ -1137,9 +1138,12 @@ method is proven.
   region across two windows is refused as `Unresolved::Memory`,
   `list::resolve::low_window`);
   `Unresolved::LaunchSgprs` when a table is refused or a view it names is
-  not bound. The row kinds not known (5 and 6) are 0, assumed and logged
-  once per description: what they hold is static 104's first open item,
-  and refusing them refused 88 % of shaders. The memory buffer is the title
+  not bound. A row of kind 5 takes the low half of the bound view heap's
+  start since §12.4 step 104, and with none bound the draw is refused as
+  `Unresolved::ViewHeapUnbound`. The row kind not known (6) is 0, assumed
+  and logged once per description: what it holds is static 104's first open
+  item, and refusing it and kind 5, while neither was known, refused 88 %
+  of shaders. The memory buffer is the title
   region the first root view lies in (`Unresolved::Memory` when it lies in
   none), or, with no root view, the region of the vertex buffer the draw
   fetches from (vertex fetch 7b, `list::resolve::memory_address`); a
@@ -1377,10 +1381,11 @@ method is proven.
 - Whether any code calls list slot 14, 20, 35 or 44 from a call site that
   was not read.
 - How the list's slots shift above slot 52.
-- What a graphics stage's user-SGPR rows of kind 5 and every row of
-  kind 6 hold (assumed 0 until known; a compute program's kind 5 is taken
-  as the view heap's base, inferred from its code and not from a source,
-  §12.4 step 21), and what a descriptor table's SGPR holds: shaders read it as the low half
+- What the user-SGPR rows of kind 6 hold (assumed 0 until known; by the
+  programs that have one, the sampler heap's base, §12.4 step 104). Kind 5
+  is taken as the view heap's base, inferred from the programs and not from
+  a source (§12.4 steps 21 and 104). And what a descriptor table's SGPR
+  holds: shaders read it as the low half
   of a base whose high half is 0, and every handle seen lies above 4 GiB
   (run 108; §4, launch map).
 - Why some draws' rows do not match the root signature bound at the draw
@@ -1547,7 +1552,8 @@ Runs happen on real hardware, and their logs stay out of git.
    user-SGPR table is parsed into sources of every kind (§4); root
    views fill their pairs and root constants their runs; a descriptor
    table must be bound (slot 36) and leaves its SGPR unwritten; kinds 5
-   and 6 are 0 (assumed, logged once per description); a map with no root
+   and 6 are 0 (assumed, logged once per description; kind 5 until §12.4
+   step 104); a map with no root
    view reads no memory. Unit tested, the no-view draw by WARP;
    the `require_game!` test counts the maps taken and refused. Not run in
    the game.
@@ -3182,8 +3188,9 @@ compute, and drawn from what the waves exported.
 21. Built, row kind 5 is the view heap's base (after run 228, step 18
    follow-up). A compute program's kind 5 launch row is read as the
    bound CBV/SRV/UAV heap's start (`SourceKind::ViewHeap`, from
-   `launch::compute_stage` only; a graphics stage's kind 5 and every kind
-   6 stay `SourceKind::Unknown`, 0, as before). Slot 32 now records that
+   `launch::compute_stage` only; a graphics stage's kind 5, until step
+   104, and every kind 6 stay `SourceKind::Unknown`, 0, as before). Slot 32
+   now records that
    heap's start beside the heap ids (`Command::DescriptorHeaps`,
    `Bound::view_heap`), and a dispatch carries it
    (`ComputeDispatch::view_heap`). `dispatch_sgprs` writes its low half
@@ -3231,9 +3238,10 @@ compute, and drawn from what the waves exported.
    (`Said::ViewHeapUnbound`). The extra heap reads are not measured with
    `anaconda-measure`; measure them against the local baseline in the
    next run. Proof: compiled and
-   unit tested (the compute stage's kind 5 row is the view heap and a
-   graphics stage's is not; the SGPR takes the heap start's low half and
-   a dispatch with no heap bound, or a draw naming one, is refused; slot
+   unit tested (the compute stage's kind 5 row is the view heap and, until
+   step 104, a graphics stage's is not; the SGPR takes the heap start's low
+   half and a dispatch with no heap bound, or, until step 104, a draw
+   naming one, is refused; slot
    32 keeps the view heap's start and a sampler heap alone keeps none; a
    heap program writing through a record within those read is named,
    one past them or without the heap row is not; the queue reads the
@@ -5000,7 +5008,9 @@ compute, and drawn from what the waves exported.
     `Resolve::ran` too: `[graphics] resolve: compute program P: first
     made dispatch: view heap 0x..+0x.. records by root constant: [record
     I (root constant R[W]) [8 raw dwords] S; ...], K more not read
-    (evidence)`, where S is `host record` (the host's view record
+    (evidence)` (since step 104 `first made:`, and with no switch for a
+    description's first made draw too), where S is `host record` (the host's
+    view record
     exactly, `BufferView::from_descriptor`), `tag, not exact` (a record
     tag in its place but a field the host would not write) or `no tag`
     (such as a free-list link), and K counts the indexes that fit past
@@ -8498,11 +8508,13 @@ compute, and drawn from what the waves exported.
 
     **Which regions answer a 32-bit address.** A table's SGPR holds the low
     half of its handle, and a wave widens it against each region in order.
-    Launch rows of kind 5 and 6 are 0 in a graphics stage, and the title's
+    Launch rows of kind 5, until step 104, and of kind 6 are 0 in a graphics
+    stage, and the title's
     main commit, 2.15 GiB in run 334, covers the low half 0 there. Given as a
     region like the others, it would answer a load through such an SGPR with
     bytes of its own where the wave stops today. So the regions of the root
-    view, of the tables and of the buffers based below 4 GiB come first, and
+    view, of the tables (the view heap's among them since step 104) and of
+    the buffers based below 4 GiB come first, and
     only they answer an address whose high half is 0. Their count is the last
     dword of the pass's launch block. A buffer based higher is reached by
     its whole address, in any region. The host looks for the T# of each
@@ -9166,7 +9178,8 @@ compute, and drawn from what the waves exported.
 
     **The rule**, for each stage alone and from its container: an entry reads
     eight regions when its own launch rows name the descriptor table of a
-    root parameter other than 0 (`Evidence::lane_launch`), and two when they
+    root parameter other than 0 or, since step 104, the view heap
+    (`Evidence::lane_launch`), and two when they
     do not. A mesh stage reads eight always, as since step 86. So whoever
     keeps an entry by its container and targets needs no more to tell the two
     forms apart. An entry of eight regions has step 86's read-only form
@@ -9256,10 +9269,10 @@ compute, and drawn from what the waves exported.
     **Limits.**
 
     - 217 of the 224 mesh pixels and 43 of the 59 plain ones the scene asked
-      for launch with a row of kind 5, left 0 in a graphics stage. Their stop
+      for launch with a row of kind 5, left 0 in a graphics stage until step
+      104. Their stop
       moves from the first later table to the load through that register, so
-      this step alone will not give most of the scene its colour. What the
-      register holds there is not known.
+      this step alone will not give most of the scene its colour.
     - **Wrong bytes with no stop.** A load through an SGPR left 0 has an
       address near 0, which any region that answers a 32-bit address and
       covers that low half serves, and the title's main commit covers it in
@@ -9268,7 +9281,8 @@ compute, and drawn from what the waves exported.
       answer. Of the 2,671 plain descriptions with such an entry (the 2,642
       and 29 with no pixel shader) 220 fetch their vertices, have no root view
       and have a row of kind 5; none of them is one the scene asked for. No
-      hatch names it for a plain draw.
+      hatch names it for a plain draw. Since step 104 only a row of kind 6 is
+      left 0.
     - Constant arrays over 64 KiB. A driver refused compute pipelines of more
       (step 36), and draw entries have no table buffers. A pixel of about
       2,600 dwords or more has more, before this step as after it. No run has
@@ -9518,3 +9532,118 @@ compute, and drawn from what the waves exported.
     **To read from the next run:** `(modifier not applied: omod)` may be left
     only for the forms above. If the dword at +0x44 of any stage record is
     not 0xc0, this step's assumption is wrong for that shader.
+
+104. Built, a graphics stage's launch row of kind 5 is the bound view heap's
+    base, and a draw that has one is given the heap's own commit as a region.
+    Step 21 did this for compute programs; a graphics stage's SGPR was left 0.
+    In run 334 the row is in 7,282 of 8,522 pixel, 6,545 of 6,685 mesh and 642
+    of 1,163 vertex shaders. Of the 365 descriptions the scene's draws asked
+    for and were refused, 271 mesh ones and 44 plain ones have it. A load
+    through such an SGPR has an address near 0, so it stopped, or was served
+    bytes of whatever region covers that low half.
+
+    **That it is the heap's base** is inferred, not read from a source, and no
+    log holds the text of a graphics load through the register. All 2,614
+    programs of run 334 that load more descriptors of eight dwords than they
+    declare textures have the row, and of the 2,934 programs without it none
+    does. In every stage the row comes after those of the root arguments, as
+    in a compute program, whose code shows it. Kind 6 comes right after it
+    where a program has both, and by the programs that sample with no sampler
+    declared it is the sampler heap's base. That SGPR is still 0: the title
+    writes its samplers through calls not served here, so a right base would
+    lead to no sampler.
+
+    **The value.** A draw carries the heap bound by slot 32
+    (`Bindings::view_heap`), and `launch_sgprs` gives the SGPR the low half of
+    its start, as a dispatch's. With no heap bound the draw is refused as
+    `ViewHeapUnbound`.
+
+    **The region.** The list a wide draw is given (steps 86 and 93) holds the
+    heap's commit after the root view's and the first table's and before the
+    later tables' and every buffer's (`given_regions`). It must be among those
+    that answer a 32-bit address, and before a large commit of buffers, which
+    could serve the heap's low half. No region is opened when one of the first
+    two holds the heap's start. `heap_region` now checks the heap against both
+    of them and not against one, each for bytes it would serve in the heap's
+    place, before it asks which holds the start: the root view's could
+    misread a heap that the table's holds.
+
+    **Entries.** A vertex or pixel stage reads eight regions when its rows
+    name a later table, as before, or the view heap. That changes the text of
+    4 vertex and 4 pixel programs of run 334, which name table 0 and the heap,
+    in 306 of its 81,506 descriptions. Without it such an entry could be given
+    no region for the heap, and its first region might serve the heap's low
+    half with wrong bytes. Every other text is as it was, byte for byte.
+
+    **What is refused and was drawn before**, as `Memory` and logged once a
+    description: a heap in no held commit, or in one that cannot be opened;
+    one whose low half crosses 4 GiB; and one that the root view's region, the
+    first table's or a later table's would serve at another address. So too a
+    later table, or a named buffer based below 4 GiB, that the heap's region
+    would serve. The rows say that a stage may use the heap and not that it
+    does, so a draw that never reads it can be refused as well. A vertex or
+    pixel stage that names the heap and no table slot is refused
+    (`HeapWithoutTable`): an entry is known to be wide by its slots. No such
+    stage is in run 334. Nothing is skipped or approximated that was not
+    before: no switch and no new hatch.
+
+    **Limits.**
+
+    - A texture's descriptor loaded off the heap at a constant offset is found
+      as one in a table is. At an offset in a register it still stops by name:
+      the host must know the texture before the draw. Of the scene's 271 mesh
+      descriptions with the row, between 35 and 143 have a stage that needs
+      such a descriptor or a sampler off a heap; of the 44 plain ones, two at
+      most.
+    - A buffer that a heap record names is read when a region given for
+      something else holds it. No region is opened for it, and a wave that
+      reads it elsewhere stops, counted. Step 52 opens one for a dispatch, by
+      a walk too slow for each draw.
+    - The heap's region is one of the eight, so the last buffer of a draw that
+      filled them is now past the most: passed over, counted
+      `SlotInNoCommitPassedOver`, and a wave that reads it stops.
+    - A heap runs on past its own commit: in run 334 through table 0's and a
+      ring's, which most of these draws have as tables. A byte of it in no
+      region given stops, unless a buffer's region based below 4 GiB answers
+      its low half, as for a dispatch (step 80).
+    - Programs run further than before, so what step 93 says of long lists of
+      pixels holds the more.
+
+    **The line that shows it.** At a description's first made draw that names
+    the heap, the heap records at its root constants are logged, as step 49
+    does for a dumped compute program: `first made: view heap ... records by
+    root constant: [...]`. The `waves given` line names the heap's region.
+
+    **Proof.** Unit tested, and each seen failing with its rule out: kind 5 is
+    the heap and kind 6 is not; the SGPR holds the low half and not the high
+    one; a draw, an indexed draw and a mesh draw each carry the heap bound
+    before them, and none once it is unbound; a heap that is not named gives
+    no region; each check of `heap_region`, that either region's alias is
+    refused, that either may hold the start, and their order; the heap's
+    region counted among those that answer a 32-bit address and among the
+    eight; a later table it would serve, and one that would serve its bytes,
+    refused; an image's descriptor found in it; the wide entry; and
+    `HeapWithoutTable`. 21,152 texts of 1,177 test programs, made by this tree
+    and by the one before it, are the same. So are 406 of 442 entries made
+    from containers with 13 sets of rows; the other 36 are the vertex and
+    pixel entries whose rows name table 0 and the heap.
+
+    One test is written for WARP: a mesh stage, a vertex stage and the pixel
+    of each load a buffer's descriptor off the heap at a root constant, with
+    the heap's commit 4 GiB below the buffers', then are refused with no heap
+    bound and with the heap in no held commit. It passed under Wine, over
+    vkd3d-proton on a software Vulkan adapter with the entries compiled by
+    FXC, not on WARP, which Windows CI does. There it was seen failing with
+    the heap's region left out and with it given after the buffers'. That the
+    resolver hands the heap to the check of the later tables, and the first
+    table's region to the heap's, no test shows. Not run in the game, and no
+    title entry was compiled.
+
+    **To read from the next run:** the records on the `first made: view heap`
+    lines: descriptors or free-list links at the indexes say the base is
+    right, other bytes that it is wrong, and links alone that the index is no
+    root constant; any draw refused as `ViewHeapUnbound`, and `memory:` lines
+    that name the view heap; the `waves given` lines with the heap's region,
+    and how many buffers are past the eight; the names the draws stop at now;
+    the `draw regions` times; and the `list splits`, as the heap's commit is
+    now read by draws and bound writable to compute programs.

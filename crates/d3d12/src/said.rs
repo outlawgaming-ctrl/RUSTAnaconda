@@ -102,7 +102,7 @@ pub enum RegionRefusal {
     Shadowed {
         /// The heap's span.
         heap: Span,
-        /// That region: the first one or a table's.
+        /// That region: one given before the heap's or a table's.
         region: Span,
     },
     /// The view heap starts at or above 4 GiB and its low half plus its
