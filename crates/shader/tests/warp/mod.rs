@@ -78,8 +78,9 @@ fn turn() -> MutexGuard<'static, ()> {
 /// The corpus's programs are checked in this many parts, each a test of
 /// its own, so that a runner that gives each test a process (CI runs
 /// cargo-nextest on Windows) runs them on WARP side by side; in one process
-/// the parts take turns.
-const PARTS: usize = 4;
+/// the parts take turns. So many that, with no shader compiled before,
+/// each ends well inside CI's limit per test.
+const PARTS: usize = 8;
 
 #[test]
 fn every_program_of_part_0_leaves_each_wave_as_the_interpreter_does() {
@@ -99,6 +100,26 @@ fn every_program_of_part_2_leaves_each_wave_as_the_interpreter_does() {
 #[test]
 fn every_program_of_part_3_leaves_each_wave_as_the_interpreter_does() {
     every_program_of_part_leaves_each_wave_as_the_interpreter_does(3);
+}
+
+#[test]
+fn every_program_of_part_4_leaves_each_wave_as_the_interpreter_does() {
+    every_program_of_part_leaves_each_wave_as_the_interpreter_does(4);
+}
+
+#[test]
+fn every_program_of_part_5_leaves_each_wave_as_the_interpreter_does() {
+    every_program_of_part_leaves_each_wave_as_the_interpreter_does(5);
+}
+
+#[test]
+fn every_program_of_part_6_leaves_each_wave_as_the_interpreter_does() {
+    every_program_of_part_leaves_each_wave_as_the_interpreter_does(6);
+}
+
+#[test]
+fn every_program_of_part_7_leaves_each_wave_as_the_interpreter_does() {
+    every_program_of_part_leaves_each_wave_as_the_interpreter_does(7);
 }
 
 /// Every [`PARTS`]th program of the corpus from the `part`th compiles in
@@ -189,8 +210,7 @@ fn a_pixels_helper_lanes_leave_each_wave_as_the_interpreter_does() {
 }
 
 /// The corpus's writing programs are checked in this many parts, for the
-/// reason of [`PARTS`]: in half as many, one part came within a minute of
-/// CI's limit per test with no shader compiled before.
+/// reason of [`PARTS`].
 const WRITING_PARTS: usize = 12;
 
 #[test]
