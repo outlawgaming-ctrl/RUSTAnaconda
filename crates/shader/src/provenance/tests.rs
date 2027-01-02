@@ -551,6 +551,10 @@ fn a_call_targets_class_is_named_and_nothing_is_known_behind_it() {
 
 /// `v_fma_mix_f32 v1, v0, v2, 0 op_sel:[0,1,0] op_sel_hi:[0,1,0]`.
 const FMA_MIX: [u32; 2] = [0xcc20_1001, 0x1202_0500];
+/// `v_interp_p1ll_f16 v8, v0, attr0.x`.
+const INTERPOLATE_HALF: [u32; 2] = [0xd742_0008, 0x0002_0000];
+/// `v_cvt_f16_f32_e32 v1, v4`.
+const TO_HALF: [u32; 1] = [0x7e02_1504];
 
 #[test]
 fn the_mode_is_followed_through_its_accepted_writes() {
@@ -575,9 +579,12 @@ fn the_mode_is_followed_through_its_accepted_writes() {
     assert_eq!(mode(&[SKIP_TWO, MODE_F0]), "not static");
     // An exact float operation does not rest on the mode.
     assert_eq!(traced(&[VECTOR_COPY, ENDPGM]).modes, Tally::new());
-    // The mixed-precision fused multiply-add rounds its f32 result.
-    let mixed = traced(&[&FMA_MIX, ENDPGM]).modes;
-    assert_eq!(mixed.into_keys().collect::<Vec<_>>(), ["launch"]);
+    // The mixed-precision fused multiply-add rounds its f32 result, as the
+    // half-float interpolation and conversion do theirs.
+    for rounding in [&FMA_MIX[..], &INTERPOLATE_HALF, &TO_HALF] {
+        let modes = traced(&[rounding, ENDPGM]).modes;
+        assert_eq!(modes.into_keys().collect::<Vec<_>>(), ["launch"]);
+    }
 }
 
 #[test]

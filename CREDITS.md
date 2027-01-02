@@ -146,6 +146,19 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
     with their own syntax, and on assembly written for this project.
 - No TableGen file and no AMD manual text or table was read or copied.
 
+## LLVM AMDGPU code generator (reference only)
+
+- Project: https://github.com/llvm/llvm-project, tag `llvmorg-18.1.3`,
+  `llvm/lib/Target/AMDGPU/SIModeRegister.cpp` and `AMDGPUSubtarget.cpp`,
+  read on 2027-01-01.
+- Licence: Apache-2.0 WITH LLVM-exception. No LLVM code is copied.
+- Use, for the half floats of `crates/wave` (docs/shader-draw-form.md §12.4
+  step 85): that the half-float interpolations want the half- and
+  double-float round mode at toward zero, which is the one other mode the
+  title's programs write (run 82: 24 programs write it and 24 hold the
+  interpolations), and that on gfx10 an instruction with a
+  16-bit result leaves the other half of its register as it was.
+
 ## iced-x86
 
 - Project: https://github.com/icedland/iced (x86/x64 decoder)
@@ -257,6 +270,13 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   derivatives subtract (lane 1 less lane 0 along x, lane 2 less lane 0
   along y) from `ac_build_ddxy` in `src/amd/llvm/ac_llvm_build.c`. No Mesa
   code or file is copied into this repository.
+- Use: for the half-float interpolation in `crates/wave/src/input.rs`, read
+  on `main` on 2027-01-01: that a pixel stage's parameter control registers
+  each hold a half-float interpolation mode (`FP16_INTERP_MODE`,
+  `src/amd/registers/gfx103.json`), so it is a whole parameter's, and which
+  16-bit instructions keep the other half of their register on gfx10
+  (`instr_is_16bit` in `src/amd/compiler/aco_ir.cpp`). No Mesa code or file
+  is copied into this repository.
 
 ## AMD rectangle facing sources (reference only)
 
@@ -505,6 +525,13 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   instruction where two active lanes write one dword is counted in
   `Wave64::lane_order_chosen`, and the shaders lowered from such programs
   are to count it as `Hatch::ShaderApproximate`.
+- Use, for the half floats of `crates/wave` (`input.rs`, `vector.rs`;
+  docs/shader-draw-form.md §12.4 step 85): section 10.4.2.1 and the opcode
+  entries of `V_INTERP_P1LL_F16` and `V_INTERP_P2_F16` (which operands are
+  half and which single floats, and how a word of the attribute is picked),
+  and those of `V_CVT_F16_F32`, `V_CVT_F32_F16` and `V_CVT_PKRTZ_F16_F32`
+  (the first follows the round mode, the last does not, and the first two
+  give and take half denormals).
 
 ## AMD "RDNA3" and "RDNA4" Instruction Set Architecture reference guides (reference only)
 

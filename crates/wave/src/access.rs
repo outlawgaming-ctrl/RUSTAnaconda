@@ -75,6 +75,9 @@ impl Source {
             (None, Value::InlineInt(n)) if wide => Source::Constant(i64::from(*n) as u64),
             (None, Value::InlineInt(n)) => Source::Constant(i64::from(*n) as u64 & LOW_DWORD),
             (None, Value::InlineFloat(c)) if wide => Source::Constant(c.double_bits()),
+            (None, Value::InlineFloat(c)) if op.consts.literal == LiteralClass::F16 => {
+                Source::Constant(c.half_bits().into())
+            }
             (None, Value::InlineFloat(c)) => Source::Constant(u64::from(c.single_bits())),
             (None, Value::Literal(bits)) => {
                 Source::Constant(literal(*bits, wide, op.consts.literal)?)
@@ -213,7 +216,11 @@ impl Wave64 {
             LaneSource::Vgpr(reg) => self.vgpr_in(half, reg, lane),
             LaneSource::Scalar(source) => self.value(source, false) as u32,
         };
-        Ok(float::modified(bits, op.input))
+        Ok(if op.consts.literal == LiteralClass::F16 {
+            float::modified_half(bits, op.input)
+        } else {
+            float::modified(bits, op.input)
+        })
     }
 }
 

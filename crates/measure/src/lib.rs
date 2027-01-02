@@ -75,9 +75,12 @@ pub enum Hatch {
     /// established (`anaconda_shader::Lowered::approximations`): once
     /// each time the outcome of a wave or of a draw is read, when the
     /// program holds such an instruction, whether or not that wave ran
-    /// it. There are two kinds. A result that rounds assumes the console
+    /// it. There are three kinds. A result that rounds assumes the console
     /// rounds to nearest even; that count goes when the program resource
     /// register, which holds the float mode, reaches the launch. A
+    /// conversion to or from a half float assumes that the console keeps
+    /// half denormals and a NaN's payload; that count goes when that
+    /// register does and a captured run shows the console's half NaNs. A
     /// reciprocal, root, power of two or base-two logarithm runs as a
     /// stand-in for the console's, which is within about one unit in the
     /// last place (correctly rounded, but for `v_rsq_f32`, the reciprocal
@@ -101,9 +104,9 @@ pub enum Hatch {
     /// P20 difference, docs/shader-draw-form.md §11.6): I and J from the
     /// host rasteriser, in v0 and v1 (PERSP_CENTER only, the input
     /// enables not read), the host geometry entry's vertex order, P10 and
-    /// P20 as correctly rounded single-float differences of vertex 0, and
-    /// a rectangle's fourth corner on the plane of the other three are
-    /// assumed. Counted once per such draw. No switch turns it off.
+    /// P20 as correctly rounded single-float differences of vertex 0, or
+    /// half-float ones of each word, and a rectangle's fourth corner on the
+    /// plane of the other three are assumed. Counted once per such draw. No switch turns it off.
     /// Removed when the pixel stage record's input enables and the
     /// console's attribute and provoking-vertex state are read (draw-form
     /// §8 step 7), and a captured frame matches I/J and the interpolated

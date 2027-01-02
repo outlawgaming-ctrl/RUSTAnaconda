@@ -4,27 +4,6 @@
 // writable memory the first time one of its instructions is a typed
 // store. They write through memory_merge (compute.rs, written_memory).
 
-// 2 to the power a subnormal half float's fraction counts below 1.
-static const float HALF_SUBNORMAL_UNITS = 16777216.0;
-// A single float's exponent field.
-static const uint SINGLE_EXPONENT = 0xffu;
-
-// The half float whose bits widened_half makes single float `value`, when
-// one does: the fraction cut to a half's, a magnitude past the largest
-// half an infinity, and one below the smallest normal half the subnormal
-// its magnitude times 2^24 cuts to (anaconda_wave::memory's
-// `half_candidate`). Shifts by constants only.
-uint half_candidate(uint value)
-{
-    uint sign = (value >> HALF_DWORD_BITS) & HALF_SIGN;
-    uint exponent = (value >> FLOAT_FRACTION_BITS) & SINGLE_EXPONENT;
-    uint field = exponent > HALF_TO_FLOAT_BIAS ? exponent - HALF_TO_FLOAT_BIAS : 0u;
-    uint subnormal = (uint)(abs(asfloat(value)) * HALF_SUBNORMAL_UNITS);
-    uint normal = (field << HALF_FRACTION_BITS)
-        | ((value & FLOAT_FRACTION) >> (FLOAT_FRACTION_BITS - HALF_FRACTION_BITS));
-    return sign | (field == 0u ? subnormal : field >= HALF_EXPONENT ? HALF_EXPONENT << HALF_FRACTION_BITS : normal);
-}
-
 // The channel bits typed format `facts` stores for dword `value`, with y
 // 1, or y 0 when no bits' typed_channel gives `value` back
 // (anaconda_wave::memory::Typed::stored). The candidate is the nearest
@@ -43,7 +22,7 @@ uint2 typed_stored(uint value, uint facts)
         : number == TYPED_UINT || number == TYPED_SINT ? value & mask
         : number == TYPED_UNORM ? as_unorm
         : number == TYPED_SNORM ? as_snorm
-        : half_candidate(value);
+        : half_rounded(value, true);
     uint2 made = typed_channel(candidate, facts);
     return uint2(candidate, made.y == 1u && made.x == value ? 1u : 0u);
 }

@@ -412,9 +412,41 @@ pub const FLOWS: &[&[u32]] = &[
     &[0xba80_3801, 0x0000_00f0, 0x0602_0500, ENDPGM],
     &[0xba80_3801, 0x0000_00f3, 0x0602_0500, ENDPGM],
     // The same write of 0x00, which flushes denormals, then
-    // v_cvt_pkrtz_f16_f32_e32 v1, v0, v2, which stops on a value not
-    // zero below the smallest normal half float, as without the write.
+    // v_cvt_pkrtz_f16_f32_e32 v1, v0, v2.
     &[0xba80_3801, 0x0000_0000, 0x5e02_0500, ENDPGM],
+    // Half floats rounded by the mode a write sets: s_setreg_imm32_b32
+    // hwreg(HW_REG_MODE, 2, 2) of 3, toward zero, v_cvt_f16_f32_e32 v1, v0,
+    // then of 0, to nearest, and v_cvt_f16_f32_sdwa v1, v0
+    // dst_sel:WORD_1 dst_unused:UNUSED_PRESERVE src0_sel:DWORD.
+    &[
+        0xba80_0881,
+        0x0000_0003,
+        0x7e02_1500,
+        0xba80_0881,
+        0x0000_0000,
+        0x7e02_14f9,
+        0x0006_1500,
+        ENDPGM,
+    ],
+    // An attribute of half floats: the same write of 3, then
+    // v_interp_p1ll_f16 v2, v0, attr0.x and v_interp_p2_f16 v3, v1,
+    // attr0.x, v2; then both with `high`, the second into v3's high word
+    // by op_sel, to nearest.
+    &[
+        0xba80_0881,
+        0x0000_0003,
+        0xd742_0002,
+        0x0002_0000,
+        0xd75a_0003,
+        0x040a_0200,
+        0xba80_0881,
+        0x0000_0000,
+        0xd742_0002,
+        0x0002_0100,
+        0xd75a_4003,
+        0x040a_0300,
+        ENDPGM,
+    ],
     // s_mov_b64 exec, -1, then a lane instruction: v_mov_b32 v1, 7, and
     // one the interpreter refuses whatever a wave holds (v_sin_f32 v0,
     // v1). A wave launched with one lane stops at either for the lanes
@@ -1180,7 +1212,7 @@ const EDGES: [u32; 12] = [
 /// Single floats at the edges of the half floats, and no NaN: exact
 /// values, values between two half floats, the largest half float and
 /// values past it, the infinities, both zeros, and values around the
-/// smallest normal half float, which below it stop a pack.
+/// smallest normal half float.
 const FLOATS: [u32; 17] = [
     0x3f80_0000,
     0xc000_0000,
@@ -1956,6 +1988,10 @@ fn check(
         assert_eq!(shader.m0, expected.m0, "{at}: M0");
         assert_eq!(shader.alloc, expected.alloc, "{at}: allocation request");
         assert_eq!(shader.scc, expected.scc, "{at}: SCC");
+        assert_eq!(
+            shader.half_toward_zero, expected.half_toward_zero,
+            "{at}: half-float rounding"
+        );
         assert_eq!(shader.exports, expected.exports, "{at}: exports");
         for reg in 0..=u8::MAX {
             for lane in 0..LANES {

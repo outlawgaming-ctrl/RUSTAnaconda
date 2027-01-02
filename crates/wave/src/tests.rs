@@ -9,7 +9,7 @@
 //! refuses, and each such line says so.
 
 use crate::export::{Exported, PRIMITIVE_FIELDS, REPEATED, SOURCES};
-use crate::input::{setup, Param, NOT_THE_PRIM_MASK};
+use crate::input::{setup, setup_halves, Param, NOT_THE_PRIM_MASK};
 use crate::launch::{
     crosses, packing_difference, reads_mask_as_number, refusal_with_helpers, CROSSES_UNLAUNCHED,
     HELPER_FIRST, HELPER_MASK, HELPER_STORE, LANE_NOT_LAUNCHED, MASK_AS_NUMBER,
@@ -24,8 +24,8 @@ use crate::memory::{
 };
 use crate::mesh::{MESSAGE, SECOND_ALLOC};
 use crate::scalar::{
-    extracted, extracted_signed, COUNTER_WAITS, FIELD_WIDTH, MODE_ROUND, PURE, REGISTER_BITS,
-    SIGNED_FIELD_END,
+    extracted, extracted_signed, COUNTER_WAITS, FIELD_WIDTH, MODE_HALF_ROUND, MODE_ROUND, PURE,
+    REGISTER_BITS, SIGNED_FIELD_END,
 };
 use crate::store::{ATOMIC_RETURN, READ_ONLY, SHARED_BARRIER, STORE_CHANNELS, STORE_SELECT};
 use crate::vector::{plain, COMPARES, LANEWISE};
@@ -1105,6 +1105,265 @@ fn dpp_is_taken_on_the_pack_now_it_refuses_no_value() {
     assert_eq!(Wave64::refusal(&decoded(PACK_HALVES_DPP)), None);
 }
 
+const TO_HALF: Line = ("v_cvt_f16_f32_e32 v1, v0", &[0x7e021500]);
+const OF_HALF: Line = ("v_cvt_f32_f16_e32 v1, v0", &[0x7e021700]);
+
+/// A wave of lane 0 alone, `source` in its v0 and [`UNTOUCHED`] in v1, that
+/// rounds half floats toward zero or to nearest even.
+fn half_wave(source: u32, toward_zero: bool) -> Wave64 {
+    let mut wave = source_wave();
+    wave.exec = 1;
+    wave.set_vgpr(0, 0, source);
+    wave.half_toward_zero = toward_zero;
+    wave
+}
+
+/// v1 of lane 0 after `line` in [`half_wave`].
+fn half_result(line: Line, source: u32, toward_zero: bool) -> u32 {
+    let mut wave = half_wave(source, toward_zero);
+    run(&mut wave, &[line, ENDPGM]).unwrap_or_else(|e| panic!("{}: {e}", line.0));
+    wave.vgpr(1, 0)
+}
+
+/// Single floats, and the half floats they round to nearest even and toward
+/// zero, worked out by hand.
+const HALVES_BOTH_WAYS: [(u32, u32, u32); 20] = [
+    (0x3f80_0000, 0x3c00, 0x3c00), // 1.0
+    (0x3dcc_cccd, 0x2e66, 0x2e66), // 0.1
+    (0x3eaa_aaab, 0x3555, 0x3555), // 1/3
+    (0x3f2a_aaab, 0x3955, 0x3955), // 2/3
+    (0x3f80_3fff, 0x3c02, 0x3c01), // a unit under 1 + 2/1024
+    (0x3f80_1000, 0x3c00, 0x3c00), // a tie to the even one under it
+    (0x3f80_1001, 0x3c01, 0x3c00), // over that tie
+    (0x3f80_3000, 0x3c02, 0x3c01), // a tie to the even one over it
+    (0xbf80_3000, 0xbc02, 0xbc01),
+    (0x3f7f_ffff, 0x3c00, 0x3bff), // up into the next exponent
+    (0x477f_efff, 0x7bff, 0x7bff), // under 65520
+    (0x477f_f000, 0x7c00, 0x7bff), // 65520: a tie, to the infinity
+    (0xff7f_ffff, 0xfc00, 0xfbff),
+    (0x387f_ffff, 0x0400, 0x03ff), // under 2^-14, up to the smallest normal
+    (0x3800_0000, 0x0200, 0x0200), // 2^-15, a half denormal
+    (0x3340_0000, 0x0001, 0x0000), // 3 * 2^-26, over the tie under 2^-24
+    (0x3300_0000, 0x0000, 0x0000), // 2^-25: a tie, to zero
+    (0x3300_0001, 0x0001, 0x0000),
+    (0x32ff_ffff, 0x0000, 0x0000),
+    (0x807f_ffff, 0x8000, 0x8000), // a single denormal
+];
+
+#[test]
+fn a_single_becomes_the_half_float_the_modes_rounding_gives() {
+    for (single, nearest, toward_zero) in HALVES_BOTH_WAYS {
+        for (mode, want) in [(false, nearest), (true, toward_zero)] {
+            let got = half_result(TO_HALF, single, mode);
+            let kept = UNTOUCHED & !u32::from(u16::MAX);
+            assert_eq!(got, kept | want, "{single:#x}, toward zero {mode}");
+        }
+    }
+    // Neither a zero, an infinity nor a NaN rounds.
+    for (single, half) in [
+        (0, 0),
+        (0x8000_0000, 0x8000),
+        (0x7f80_0000, 0x7c00),
+        (0xff80_0000, 0xfc00),
+        (0x7f80_0001, 0x7e00),
+        (0xffff_ffff, 0xffff),
+    ] {
+        for mode in [false, true] {
+            let got = half_result(TO_HALF, single, mode) & u32::from(u16::MAX);
+            assert_eq!(got, half, "{single:#x}, toward zero {mode}");
+        }
+    }
+}
+
+/// The value of a half float that is not a NaN or an infinity, from its
+/// fields.
+fn half_value(bits: u32) -> f32 {
+    let (exponent, fraction) = (bits >> 10 & 0x1f, (bits & 0x3ff) as f32);
+    let unit = 2f32.powi(-24);
+    let magnitude = match exponent {
+        0 => fraction * unit,
+        e => (1024.0 + fraction) * unit * 2f32.powi(e as i32 - 1),
+    };
+    if bits & 0x8000 == 0 {
+        magnitude
+    } else {
+        -magnitude
+    }
+}
+
+#[test]
+fn every_half_float_widens_to_its_value_and_narrows_back() {
+    const INFINITY: u32 = 0x7c00;
+    const QUIET: u32 = 0x200;
+    let there_and_back = program(&[OF_HALF, ("v_cvt_f16_f32_e32 v2, v1", &[0x7e041501]), ENDPGM]);
+    let mut wave = source_wave();
+    fill(&mut wave, 2, |_| 0);
+    for toward_zero in [false, true] {
+        wave.half_toward_zero = toward_zero;
+        for first in (0..=u16::MAX).step_by(LANES) {
+            let bits = |l: usize| u32::from(first) + l as u32;
+            // The high word is not read.
+            fill(&mut wave, 0, |l| UNTOUCHED << u16::BITS | bits(l));
+            wave.run(&there_and_back, STEP_LIMIT).unwrap();
+            expect(&wave, 1, |l| {
+                let (sign, magnitude) = ((bits(l) & 0x8000) << 16, bits(l) & 0x7fff);
+                match magnitude {
+                    INFINITY => sign | 0x7f80_0000,
+                    // Quiet, with the sign and the payload kept.
+                    m if m > INFINITY => sign | 0x7fc0_0000 | (m & 0x3ff) << 13,
+                    _ => half_value(bits(l)).to_bits(),
+                }
+            });
+            expect(&wave, 2, |l| match bits(l) {
+                nan if nan & 0x7fff > INFINITY => nan | QUIET,
+                same => same,
+            });
+        }
+    }
+}
+
+#[test]
+fn a_half_conversions_sources_and_its_other_word_are_read_as_halves() {
+    // (the instruction, v0, v1 after it).
+    let cases: [(Line, u32, u32); 15] = [
+        (
+            ("v_cvt_f16_f32_e64 v1, -|v0|", &[0xd58a0101, 0x20000100]),
+            TWO,
+            0x5555_c000,
+        ),
+        (
+            (
+                "v_cvt_f16_f32_sdwa v1, v0 dst_sel:WORD_1 dst_unused:UNUSED_PRESERVE src0_sel:DWORD",
+                &[0x7e0214f9, 0x00061500],
+            ),
+            TWO,
+            0x4000_5555,
+        ),
+        (
+            (
+                "v_cvt_f16_f32_sdwa v1, v0 dst_sel:WORD_0 dst_unused:UNUSED_PAD src0_sel:DWORD",
+                &[0x7e0214f9, 0x00060400],
+            ),
+            TWO,
+            0x0000_4000,
+        ),
+        (
+            (
+                "v_cvt_f16_f32_dpp v1, v0 quad_perm:[0,1,2,3] row_mask:0xf bank_mask:0xf",
+                &[0x7e0214fa, 0xff00e400],
+            ),
+            TWO,
+            0x5555_4000,
+        ),
+        // Half floats: an inline constant is one, and abs and neg act on
+        // bit 15.
+        (("v_cvt_f32_f16_e32 v1, 1.0", &[0x7e0216f2]), 0, ONE),
+        // All ones, a NaN.
+        (("v_cvt_f32_f16_e32 v1, -1", &[0x7e0216c1]), 0, 0xffff_e000),
+        // s0 holds 0xc000_3c00.
+        (("v_cvt_f32_f16_e32 v1, s0", &[0x7e021600]), 0, ONE),
+        (
+            ("v_cvt_f32_f16_e64 v1, -v0", &[0xd58b0001, 0x20000100]),
+            0x4000_3c00,
+            0xbf80_0000,
+        ),
+        (
+            ("v_cvt_f32_f16_e64 v1, |v0|", &[0xd58b0101, 0x00000100]),
+            0x4000_bc00,
+            ONE,
+        ),
+        (
+            (
+                "v_cvt_f32_f16_sdwa v1, v0 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:WORD_1",
+                &[0x7e0216f9, 0x00050600],
+            ),
+            0x4000_3c00,
+            TWO,
+        ),
+        (
+            (
+                "v_cvt_f32_f16_sdwa v1, v0 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD",
+                &[0x7e0216f9, 0x00060600],
+            ),
+            0x4000_3c00,
+            ONE,
+        ),
+        (OF_HALF, 0x4000_3c00, ONE),
+        (OF_HALF, 0x0001, 0x3380_0000), // 2^-24, a half denormal
+        (OF_HALF, 0x8000, 0x8000_0000),
+        (TO_HALF, ONE, 0x5555_3c00),
+    ];
+    for (line, source, want) in cases {
+        let mut wave = half_wave(source, false);
+        wave.sgprs[0] = 0xc000_3c00;
+        wave.set_vgpr(1, 0, 0x5555_5555);
+        run(&mut wave, &[line, ENDPGM]).unwrap_or_else(|e| panic!("{}: {e}", line.0));
+        let got = wave.vgpr(1, 0);
+        assert_eq!(got, want, "{}: {got:#x}", line.0);
+        assert_eq!(wave.vgpr(1, 1), UNTOUCHED, "{}: an idle lane", line.0);
+    }
+}
+
+#[test]
+fn a_half_conversions_clamp_omod_and_sdwa_forms_not_run_are_refused_by_name() {
+    let cases: [(Line, &str); 6] = [
+        (
+            ("v_cvt_f16_f32_e64 v1, v0 clamp", &[0xd58a8001, 0x00000100]),
+            "clamp",
+        ),
+        (
+            ("v_cvt_f32_f16_e64 v1, v0 clamp", &[0xd58b8001, 0x00000100]),
+            "clamp",
+        ),
+        (
+            ("v_cvt_f32_f16_e64 v1, v0 mul:2", &[0xd58b0001, 0x08000100]),
+            "omod",
+        ),
+        (
+            (
+                "v_cvt_f16_f32_sdwa v1, v0 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD",
+                &[0x7e0214f9, 0x00060600],
+            ),
+            "sdwa dst_sel not a word of a half float",
+        ),
+        (
+            (
+                "v_cvt_f16_f32_sdwa v1, -v0 dst_sel:WORD_1 dst_unused:UNUSED_PRESERVE src0_sel:DWORD",
+                &[0x7e0214f9, 0x00161500],
+            ),
+            "source abs, neg or sext",
+        ),
+        (
+            (
+                "v_cvt_f32_f16_sdwa v1, |v0| dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:WORD_1",
+                &[0x7e0216f9, 0x00250600],
+            ),
+            "source abs, neg or sext",
+        ),
+    ];
+    for (line, name) in cases {
+        let mut wave = half_wave(ONE, false);
+        let before = snapshot(&wave);
+        let want = Refusal::Modifier(name);
+        assert_eq!(Wave64::refusal(&decoded(line)), Some(want), "{}", line.0);
+        assert_eq!(refusal(run(&mut wave, &[line, ENDPGM])), want, "{}", line.0);
+        assert!(snapshot(&wave) == before, "{} wrote", line.0);
+    }
+}
+
+#[test]
+fn a_mode_write_sets_the_half_rounding_for_what_runs_after_it() {
+    let mut wave = half_wave(0x3f80_3fff, false);
+    let half = |wave: &Wave64| wave.vgpr(1, 0) & u32::from(u16::MAX);
+    run(&mut wave, &[TO_HALF, SETREG_HALF_ROUND, ENDPGM]).unwrap();
+    assert_eq!((half(&wave), wave.half_toward_zero), (0x3c02, true));
+    // A write of other fields leaves it.
+    run(&mut wave, &[SETREG_SINGLE_FLUSH, TO_HALF, ENDPGM]).unwrap();
+    assert_eq!((half(&wave), wave.half_toward_zero), (0x3c01, true));
+    run(&mut wave, &[SETREG_HALF_NEAREST, TO_HALF, ENDPGM]).unwrap();
+    assert_eq!((half(&wave), wave.half_toward_zero), (0x3c02, false));
+}
+
 // --- A pixel shader's attributes ---------------------------------------------
 
 const ATTR0_X: Line = ("v_interp_mov_f32_e32 v2, p0, attr0.x", &[0xc80a0002]);
@@ -1276,7 +1535,7 @@ fn an_interpolation_needs_m0_to_be_the_prim_mask_and_an_active_lane() {
 
 #[test]
 fn the_other_interpolation_forms_are_refused_whatever_the_wave_holds() {
-    let cases: [(Line, Refusal); 5] = [
+    let cases: [(Line, Refusal); 11] = [
         (
             ("v_interp_mov_f32_e32 v2, p0, attr32.x", &[0xc80a8002]),
             Refusal::Operand,
@@ -1304,10 +1563,53 @@ fn the_other_interpolation_forms_are_refused_whatever_the_wave_holds() {
         ),
         (
             (
-                "v_interp_p2_f16 v2, v0, attr0.x, v0",
-                &[0xd75a0002, 0x04020000],
+                "v_interp_p1lv_f16 v2, v0, attr0.x, v1",
+                &[0xd7430002, 0x04060000],
             ),
             Refusal::Opcode,
+        ),
+        (
+            (
+                "v_interp_p1ll_f16 v2, v0, attr32.x",
+                &[0xd7420002, 0x00020020],
+            ),
+            Refusal::Operand,
+        ),
+        (
+            (
+                "v_interp_p1ll_f16 v2, -v0, attr0.x",
+                &[0xd7420002, 0x40020000],
+            ),
+            Refusal::Modifier("neg"),
+        ),
+        // The attribute's neg bit, which the decoder does not show.
+        (
+            (
+                "v_interp_p1ll_f16 v2, v0, attr0.x",
+                &[0xd7420002, 0x20020000],
+            ),
+            Refusal::Modifier("neg"),
+        ),
+        (
+            (
+                "v_interp_p1ll_f16 v2, v0, attr0.x clamp",
+                &[0xd7428002, 0x00020000],
+            ),
+            Refusal::Modifier("clamp"),
+        ),
+        (
+            (
+                "v_interp_p1ll_f16 v2, v0, attr0.x mul:2",
+                &[0xd7420002, 0x08020000],
+            ),
+            Refusal::Modifier("omod"),
+        ),
+        (
+            (
+                "v_interp_p2_f16 v2, v1, attr0.x, v2 clamp",
+                &[0xd75a8002, 0x040a0200],
+            ),
+            Refusal::Modifier("clamp"),
         ),
     ];
     for (line, want) in cases {
@@ -1317,6 +1619,122 @@ fn the_other_interpolation_forms_are_refused_whatever_the_wave_holds() {
         assert!(snapshot(&wave) == before, "{} wrote", line.0);
         assert_eq!(Wave64::refusal(&decoded(line)), Some(want), "{}", line.0);
     }
+}
+
+const P1_HALF: Line = (
+    "v_interp_p1ll_f16 v2, v0, attr0.x",
+    &[0xd7420002, 0x00020000],
+);
+const P1_HALF_HIGH: Line = (
+    "v_interp_p1ll_f16 v2, v0, attr0.x high",
+    &[0xd7420002, 0x00020100],
+);
+const P2_HALF: Line = (
+    "v_interp_p2_f16 v3, v1, attr0.x, v2",
+    &[0xd75a0003, 0x040a0200],
+);
+const P2_HALF_HIGH: Line = (
+    "v_interp_p2_f16 v3, v1, attr0.x, v2 high",
+    &[0xd75a0003, 0x040a0300],
+);
+/// p2 into the register that holds the sum.
+const P2_HALF_OVER_SUM: Line = (
+    "v_interp_p2_f16 v2, v1, attr0.x, v2",
+    &[0xd75a0002, 0x040a0200],
+);
+
+/// An attribute of half floats in both words: P10 2 and 1, P20 3 and -1,
+/// P0 1 and 0.5.
+const HALVES_ATTRIBUTE: [u32; 3] = [0x3c00_4000, 0xbc00_4200, 0x3800_3c00];
+
+#[test]
+fn a_half_attributes_first_half_is_a_single_and_its_second_a_half() {
+    let i_j = || interpolating_wave(HALF, ONE, HALVES_ATTRIBUTE, UNTOUCHED);
+    for (first, second, single, half) in [
+        // 0.5 * 2 + 1, then 1 * 3 + 2.
+        (P1_HALF, P2_HALF, TWO, 0x4500),
+        // 0.5 * 1 + 0.5, then 1 * -1 + 1.
+        (P1_HALF_HIGH, P2_HALF_HIGH, ONE, 0x0000),
+    ] {
+        let mut wave = i_j();
+        wave.set_vgpr(3, 0, 0x5555_5555);
+        run(&mut wave, &[first, second, ENDPGM]).unwrap();
+        assert_eq!(wave.vgpr(2, 0), single, "{}", first.0);
+        // Its high word is kept.
+        assert_eq!(wave.vgpr(3, 0), 0x5555_0000 | half, "{}", second.0);
+    }
+    let mut wave = i_j();
+    wave.set_vgpr(2, 0, TWO);
+    run(&mut wave, &[P2_HALF_OVER_SUM, ENDPGM]).unwrap();
+    assert_eq!(wave.vgpr(2, 0), 0x4000_4500);
+}
+
+/// `line` with op_sel `bits`, which llvm-mc 18 has no text for.
+fn with_op_sel((_, words): Line, bits: u32) -> [u32; 3] {
+    const OP_SEL_SHIFT: u32 = 11;
+    [words[0] | bits << OP_SEL_SHIFT, words[1], ENDPGM.1[0]]
+}
+
+#[test]
+fn op_sel_puts_a_half_attribute_in_the_high_word() {
+    let mut wave = interpolating_wave(HALF, ONE, HALVES_ATTRIBUTE, TWO);
+    wave.set_vgpr(3, 0, 0x5555_5555);
+    wave.run(&with_op_sel(P2_HALF, 8), STEP_LIMIT).unwrap();
+    assert_eq!(wave.vgpr(3, 0), 0x4500_5555);
+    // The first half gives a single, which has no high word; a source's
+    // high word is not read.
+    for (line, bits) in [(P1_HALF, 8), (P2_HALF, 1)] {
+        let words = with_op_sel(line, bits);
+        let (inst, _) = decode_wave(&words, 0, Wave::Wave64).unwrap();
+        let want = Some(Refusal::Modifier("op_sel"));
+        assert_eq!(Wave64::refusal(&inst), want, "{}", line.0);
+    }
+}
+
+#[test]
+fn a_half_attributes_second_half_rounds_as_the_mode_says() {
+    // 0 * 3 and a unit under 1 + 2/1024.
+    let mut wave = interpolating_wave(0, 0, HALVES_ATTRIBUTE, 0x3f80_3fff);
+    wave.set_vgpr(3, 0, 0);
+    run(&mut wave, &[P2_HALF, ENDPGM]).unwrap();
+    assert_eq!(wave.vgpr(3, 0), 0x3c02);
+    run(&mut wave, &[SETREG_HALF_ROUND, P2_HALF, ENDPGM]).unwrap();
+    assert_eq!(wave.vgpr(3, 0), 0x3c01);
+}
+
+#[test]
+fn a_half_attribute_refuses_what_its_float_row_refuses() {
+    // P10 a half NaN; I * P10 a single denormal.
+    let nan = interpolating_wave(ONE, 0, [0x7e00, 0, 0], 0);
+    let denormal = interpolating_wave(0x0100_0000, 0, [0x3400, 0, 0], 0);
+    for (mut wave, want) in [(nan, float::NAN), (denormal, float::DENORMAL)] {
+        let before = snapshot(&wave);
+        assert_eq!(refusal(run(&mut wave, &[P1_HALF, ENDPGM])), want);
+        assert!(snapshot(&wave) == before, "wrote");
+    }
+    let mut wave = interpolating_wave(ONE, ONE, HALVES_ATTRIBUTE, ONE);
+    wave.m0 ^= 1;
+    for line in [P1_HALF, P2_HALF] {
+        assert_eq!(refusal(run(&mut wave, &[line, ENDPGM])), NOT_THE_PRIM_MASK);
+    }
+}
+
+#[test]
+fn setup_of_halves_gives_each_words_differences_as_halves() {
+    // Low words 1, 3, 0.5; high words 0.5, 0.5, -1.
+    assert_eq!(
+        setup_halves([0x3800_3c00, 0x3800_4200, 0xbc00_3800]),
+        Ok([0x3800_3c00, 0x0000_4000, 0xbe00_b800])
+    );
+    // 1 + 1/1024 less -(2^-11 + 2^-12): a quarter of a unit under the next
+    // half float over 1 + 1/1024, to which it rounds.
+    assert_eq!(
+        setup_halves([0x9200, 0x3c01, 0x9200]),
+        Ok([0x9200, 0x3c02, 0])
+    );
+    // Half denormals differ exactly: 3 * 2^-24 less 2^-24.
+    assert_eq!(setup_halves([1, 3, 1]), Ok([1, 2, 0]));
+    assert_eq!(setup_halves([0x3c00, 0x7e00_3c00, 0]), Err(float::NAN));
 }
 
 #[test]
@@ -3420,8 +3838,11 @@ fn every_table_opcode_has_a_case() {
     };
     let lanewise = names(&mut LANEWISE_CASES.iter().map(|case| case.0));
     let scalar = names(&mut SCALAR_CASES.iter().map(|case| case.0));
-    // `v_mbcnt` and the half-float pack have tests of their own.
-    let own = |name: &&str| name.starts_with("v_mbcnt") || PACK_HALVES.0.starts_with(name);
+    // `v_mbcnt` and the half-float conversions have tests of their own.
+    let own = |name: &&str| {
+        let halves = [PACK_HALVES, TO_HALF, OF_HALF];
+        name.starts_with("v_mbcnt") || halves.iter().any(|line| line.0.starts_with(name))
+    };
     for name in LANEWISE.iter().map(|(n, _)| *n).filter(|n| !own(n)) {
         assert!(lanewise.iter().any(|n| n == name), "{name}");
     }
@@ -4773,8 +5194,8 @@ fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
 /// `s_setreg_imm32_b32` writes of MODE (id 1) that run: round and
 /// denormal modes nearest even and kept, of both precisions; literal bits
 /// past the size, which are not written; the half and double round mode
-/// toward zero; the single-float denormal mode flushing both ways; bit 1
-/// of the single-float round mode cleared.
+/// toward zero, and to nearest even; the single-float denormal mode
+/// flushing both ways; bit 1 of the single-float round mode cleared.
 const SETREG_MODE_F0: Line = (
     "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 8), 0xf0",
     &[0xba803801, 0x000000f0],
@@ -4786,6 +5207,10 @@ const SETREG_MODE_HIGH_LITERAL: Line = (
 const SETREG_HALF_ROUND: Line = (
     "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2), 3",
     &[0xba800881, 0x00000003],
+);
+const SETREG_HALF_NEAREST: Line = (
+    "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2), 0",
+    &[0xba800881, 0x00000000],
 );
 const SETREG_SINGLE_FLUSH: Line = (
     "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 4, 2), 0",
@@ -4842,7 +5267,7 @@ fn a_mode_write_that_keeps_single_floats_nearest_even_runs_and_changes_nothing()
     for line in [
         SETREG_MODE_F0,
         SETREG_MODE_HIGH_LITERAL,
-        SETREG_HALF_ROUND,
+        SETREG_HALF_NEAREST,
         SETREG_SINGLE_FLUSH,
         SETREG_ROUND_BIT_1_CLEAR,
         SETREG_FLAT_SCRATCH_LO,
@@ -4859,8 +5284,8 @@ fn a_mode_write_that_keeps_single_floats_nearest_even_runs_and_changes_nothing()
 
 /// What a write of `literal` to `size` bits of hardware register `id` from
 /// bit `offset` does, bit by bit: it runs when it writes the flat scratch
-/// base, or only MODE bits 7:0 and no set bit to the single-float round
-/// mode, bits 1:0.
+/// base, or only MODE bits 7:0, no set bit to the single-float round mode,
+/// bits 1:0, and both bits of the half-float one, 3:2, alike or neither.
 fn mode_write_expected(id: u32, offset: u32, size: u32, literal: u32) -> Option<Refusal> {
     const MODE: u32 = 1;
     const MODE_FIELDS: u32 = 8;
@@ -4874,7 +5299,14 @@ fn mode_write_expected(id: u32, offset: u32, size: u32, literal: u32) -> Option<
     }
     let rounds =
         (offset..offset + size).any(|bit| bit < ROUND_FIELD && literal >> (bit - offset) & 1 == 1);
-    rounds.then_some(MODE_ROUND)
+    if rounds {
+        return Some(MODE_ROUND);
+    }
+    let written = |bit: u32| {
+        let held = (offset..offset + size).contains(&bit);
+        held.then(|| literal >> (bit - offset) & 1)
+    };
+    (written(2) != written(3)).then_some(MODE_HALF_ROUND)
 }
 
 #[test]
@@ -6274,6 +6706,8 @@ const LSHL_ADD_VCC_LO: Line = (
     &[0xd7460001, 0x01aa0500],
 );
 const MOV_V1_VCC_LO: Line = ("v_mov_b32_e32 v1, vcc_lo", &[0x7e02026a]);
+const CSELECT_VCC_EXEC: Line = ("s_cselect_b64 vcc, vcc, exec", &[0x85ea7e6a]);
+const CSELECT_EXECZ: Line = ("s_cselect_b32 s1, src_execz, s0", &[0x850100fc]);
 
 /// The instructions that reach another lane or read a lane's number.
 const CROSSING: [Line; 11] = [
@@ -6296,6 +6730,7 @@ fn a_lane_alone_is_lane_0_of_a_wave_of_its_own_and_runs_as_it_did() {
     whole.exec = 1 << 40 | 1 << 3;
     whole.vcc = 1 << 40 | 1;
     whole.sgprs[7] = 77;
+    whole.half_toward_zero = true;
     whole.set_attribute(2, 1, 40, 0x21);
     whole.set_attribute_param(2, 1, Param::P10, 40, 0x10);
     whole.set_attribute_param(2, 1, Param::P20, 40, 0x20);
@@ -6304,6 +6739,7 @@ fn a_lane_alone_is_lane_0_of_a_wave_of_its_own_and_runs_as_it_did() {
     assert_eq!(alone.vcc, 1, "its own bit of VCC, as lane 0's");
     assert_eq!(whole.alone(3).vcc, 0);
     assert_eq!(alone.sgprs[7], 77);
+    assert!(alone.half_toward_zero);
     assert_eq!(alone.vgpr(0, 0), SOURCE + 40);
     assert_eq!(alone.attribute(2, 1, 0), 0x21);
     assert_eq!(alone.attribute_param(2, 1, Param::P10, 0), 0x10);
@@ -6394,6 +6830,7 @@ fn a_lane_mask_is_not_read_as_a_number_in_a_wave_not_launched_whole() {
         BCNT1_EXEC,
         FF1_EXEC,
         MOV_S1_EXECZ,
+        CSELECT_EXECZ,
         MOV_V1_VCC_LO,
         // A destination multiplied is read, and so is a third value.
         MULK_EXEC_LO,
@@ -6412,9 +6849,10 @@ fn a_lane_mask_is_not_read_as_a_number_in_a_wave_not_launched_whole() {
         // Launched whole, it runs.
         run(&mut source_wave(), &[line, ENDPGM]).unwrap();
     }
-    // Masks moved and combined as masks, a mask read by lane (a carry in),
-    // and a count of something else are not such a read.
+    // Masks moved, combined and selected as masks, a mask read by lane (a
+    // carry in), and a count of something else are not such a read.
     for line in [
+        CSELECT_VCC_EXEC,
         MOV_S1_EXEC_LO,
         MOV_S4_EXEC,
         WQM_EXEC_EXEC,
@@ -6428,6 +6866,32 @@ fn a_lane_mask_is_not_read_as_a_number_in_a_wave_not_launched_whole() {
         let mut wave = source_wave().alone(5);
         wave.exec = 0;
         run(&mut wave, &[line, ENDPGM]).unwrap();
+    }
+}
+
+#[test]
+fn a_lane_takes_its_own_bit_of_a_selected_mask_alone_as_in_its_wave() {
+    let program = program(&[
+        ("v_cmp_gt_u32_e32 vcc, 3, v0", &[0x7d880083]),
+        ("s_cmp_eq_u32 s0, 0", &[0xbf068000]),
+        CSELECT_VCC_EXEC,
+        ("v_cndmask_b32_e32 v1, 1, v0, vcc", &[0x02020081]),
+        EXPORT_PARAM0_V1,
+        ENDPGM,
+    ]);
+    for s0 in [0, 1] {
+        let mut wave = Wave64::new();
+        wave.exec = 0b1111_0000_1111;
+        wave.sgprs[0] = s0;
+        fill(&mut wave, 0, |lane| lane as u32);
+        assert_eq!(packing_difference(&program, &wave, STEP_LIMIT), Ok(None));
+        wave.run(&program, STEP_LIMIT).unwrap();
+        // VCC, the lanes below 3, where s0 is 0, and EXEC where it is not.
+        let by = |lane: u32| if s0 == 1 || lane < 3 { lane } else { 1 };
+        for lane in [0, 2, 3, 8, 11] {
+            let got = wave.exports[&32].values[0][lane as usize];
+            assert_eq!(got, by(lane), "s0 {s0}, lane {lane}");
+        }
     }
 }
 

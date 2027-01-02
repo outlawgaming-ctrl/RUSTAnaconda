@@ -258,8 +258,9 @@ impl InlineFloat {
         }
     }
 
-    /// The IEEE half-precision bits of the constant.
-    fn half_bits(self) -> u16 {
+    /// The IEEE half-precision bits of the constant: what a half-float
+    /// operand reads.
+    pub fn half_bits(self) -> u16 {
         match self {
             InlineFloat::Half => 0x3800,
             InlineFloat::NegHalf => 0xb800,

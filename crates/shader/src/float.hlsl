@@ -585,29 +585,106 @@ uint float_sqrt(uint a, out uint why)
                             (root << 1u) | (remainder != 0u ? 1u : 0u), why);
 }
 
+// --- Half floats, in integers ------------------------------------------------
+
+// A half float's fields.
+static const uint HALF_SIGN = 0x8000u;
+static const uint HALF_FRACTION_BITS = 10u;
+static const uint HALF_FRACTION = (1u << HALF_FRACTION_BITS) - 1u;
+static const uint HALF_EXPONENT = 0x1fu;
+static const uint HALF_INFINITY = HALF_EXPONENT << HALF_FRACTION_BITS;
+// A NaN's quiet bit, the top of its fraction.
+static const uint HALF_QUIET = 1u << (HALF_FRACTION_BITS - 1u);
+// A single float's exponent field less a half float's, for one value.
+static const uint HALF_TO_FLOAT_BIAS = 112u;
+// The fraction bits a half float drops of a single float's.
+static const uint HALF_DROPPED_BITS = FLOAT_FRACTION_BITS - HALF_FRACTION_BITS;
+// What normalised shifts a subnormal half's fraction below.
+static const uint HALF_NORMAL_LIMIT = 1u << (HALF_FRACTION_BITS + 1u);
+
+// `c` shifted left until it is at least `limit / 2` (a power of 2, `c` not
+// 0 and below it), and the shift, by constant shifts only.
+uint2 normalised(uint c, uint limit)
+{
+    uint shift = 0u;
+    bool by8 = c < (limit >> 8u);
+    c = by8 ? c << 8u : c;
+    shift += by8 ? 8u : 0u;
+    bool by4 = c < (limit >> 4u);
+    c = by4 ? c << 4u : c;
+    shift += by4 ? 4u : 0u;
+    bool by2 = c < (limit >> 2u);
+    c = by2 ? c << 2u : c;
+    shift += by2 ? 2u : 0u;
+    bool by1 = c < (limit >> 1u);
+    c = by1 ? c << 1u : c;
+    shift += by1 ? 1u : 0u;
+    return uint2(c, shift);
+}
+
+// The single float of half float `raw`, exact: a subnormal one is
+// normalised, and a NaN is quiet with its sign and payload
+// (anaconda_wave::vector::widened). typed_channel refuses a NaN.
+uint widened_half(uint raw)
+{
+    uint exponent = (raw >> HALF_FRACTION_BITS) & HALF_EXPONENT;
+    uint fraction = raw & HALF_FRACTION;
+    uint sign = (raw & HALF_SIGN) << 16u;
+    uint2 n = normalised(fraction, HALF_NORMAL_LIMIT);
+    bool subnormal = exponent == 0u;
+    // A subnormal is a normal of exponent field 1 less the shift.
+    uint field = subnormal ? 1u - n.y : exponent;
+    uint kept = subnormal ? n.x & HALF_FRACTION : fraction;
+    uint finite = ((field + HALF_TO_FLOAT_BIAS) << FLOAT_FRACTION_BITS) | (kept << HALF_DROPPED_BITS);
+    uint special = FLOAT_INFINITY
+        | (fraction == 0u ? 0u : (fraction | HALF_QUIET) << HALF_DROPPED_BITS);
+    return sign | (exponent == HALF_EXPONENT ? special
+        : subnormal && fraction == 0u ? 0u : finite);
+}
+
+// The half float of single float `bits`, rounded toward zero or to nearest
+// even (anaconda_wave::vector::half_rounded, where its cases are said).
+uint half_rounded(uint bits, bool toward_zero)
+{
+    uint exponent = float_exponent(bits);
+    uint fraction = bits & FLOAT_FRACTION;
+    // The exponent field of the smallest normal half.
+    uint normal = HALF_TO_FLOAT_BIAS + 1u;
+    uint under = exponent < normal ? normal - exponent : 0u;
+    // Two bits past the significand leave less than half a unit.
+    uint shift = min(HALF_DROPPED_BITS + under, FLOAT_FRACTION_BITS + 2u);
+    uint significand = FLOAT_MIN_NORMAL | fraction;
+    uint kept = significand >> shift;
+    uint tie = 1u << (shift - 1u);
+    uint rest = significand & (2u * tie - 1u);
+    bool up = !toward_zero && (rest > tie || (rest == tie && (kept & 1u) != 0u));
+    uint field = (exponent > normal ? exponent - normal : 0u) << HALF_FRACTION_BITS;
+    uint magnitude = exponent == FLOAT_EXPONENT_MAX
+            ? HALF_INFINITY | (fraction == 0u ? 0u : HALF_QUIET | (fraction >> HALF_DROPPED_BITS))
+        : exponent >= HALF_TO_FLOAT_BIAS + HALF_EXPONENT ? HALF_INFINITY - (toward_zero ? 1u : 0u)
+        : exponent == 0u ? 0u
+        : field + kept + (up ? 1u : 0u);
+    return ((bits >> 16u) & HALF_SIGN) | magnitude;
+}
+
 // Half float `bits` (its low word) as a single float, as
 // anaconda_wave::float::of_half: exact for a zero, a normal and an
 // infinity; a half denormal gives the smallest single denormal of its sign
 // and a half NaN a quiet NaN, so either is refused as a single one.
-static const uint FLOAT_HALF_SIGN = 0x8000u;
-static const uint FLOAT_HALF_FRACTION_BITS = 10u;
-static const uint FLOAT_HALF_FRACTION = 0x3ffu;
-static const uint FLOAT_HALF_EXPONENT_MAX = 0x1fu;
-static const uint FLOAT_HALF_REBIAS = 112u;
 static const uint FLOAT_QUIET_NAN = 0x7fc00000u;
 
 uint float_of_half(uint bits)
 {
-    uint sign = (bits & FLOAT_HALF_SIGN) << 16u;
-    uint exponent = (bits >> FLOAT_HALF_FRACTION_BITS) & FLOAT_HALF_EXPONENT_MAX;
-    uint fraction = bits & FLOAT_HALF_FRACTION;
-    uint magnitude = ((exponent + FLOAT_HALF_REBIAS) << FLOAT_FRACTION_BITS)
-        | (fraction << (FLOAT_FRACTION_BITS - FLOAT_HALF_FRACTION_BITS));
+    uint sign = (bits & HALF_SIGN) << 16u;
+    uint exponent = (bits >> HALF_FRACTION_BITS) & HALF_EXPONENT;
+    uint fraction = bits & HALF_FRACTION;
+    uint magnitude = ((exponent + HALF_TO_FLOAT_BIAS) << FLOAT_FRACTION_BITS)
+        | (fraction << HALF_DROPPED_BITS);
     if (exponent == 0u)
     {
         magnitude = fraction != 0u ? 1u : 0u;
     }
-    if (exponent == FLOAT_HALF_EXPONENT_MAX)
+    if (exponent == HALF_EXPONENT)
     {
         magnitude = fraction != 0u ? FLOAT_QUIET_NAN : FLOAT_INFINITY;
     }

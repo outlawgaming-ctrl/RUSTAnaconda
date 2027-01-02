@@ -19,9 +19,10 @@
 //! mode or host rounding decides a result, and the interpreter, which
 //! uses the host's floats, is an independent check of it. Where the
 //! interpreter's own result is not established (a result that rounds, a
-//! reciprocal or root: `anaconda_wave::float::Basis`), the shader gives
-//! the same result and says so ([`Lowered::approximations`]); reading its
-//! outcome counts `Hatch::ShaderApproximate`.
+//! reciprocal or root: `anaconda_wave::float::Basis`; a half-float
+//! conversion), the shader gives the same result and says so
+//! ([`Lowered::approximations`]); reading its outcome counts
+//! `Hatch::ShaderApproximate`.
 //!
 //! Each wave's registers are a run of dwords in one buffer ([`Layout`]). A
 //! wave that stopped did not do its work; reading its outcome counts
@@ -109,7 +110,8 @@ use anaconda_wave::{Error, HALF_LANES, LANES, QUAD_LANES};
 use emit::{later_places, region_buffer, region_place, Emitter, INDEXED_REFUSALS, NO_LANE, PLACES};
 use input::{InputRecord, InputRefusal};
 use state::{
-    Status, AT, EXEC, LAUNCH_REGION, LAUNCH_REGION1, LAUNCH_REGION2, SCC, STATUS, STEPS, VCC,
+    Status, AT, EXEC, HALF_TOWARD_ZERO, LAUNCH_REGION, LAUNCH_REGION1, LAUNCH_REGION2, SCC, STATUS,
+    STEPS, VCC,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -125,6 +127,8 @@ pub const FLOAT_ALIASES: &[(&str, &str)] = &[
     ("v_fma_mix_f32", "v_fma_f32"),
     ("v_interp_p1_f32", "v_fma_f32"),
     ("v_interp_p2_f32", "v_fma_f32"),
+    ("v_interp_p1ll_f16", "v_fma_f32"),
+    ("v_interp_p2_f16", "v_fma_f32"),
 ];
 /// The most entries the tables that grow with the program, the shape
 /// tables and the instructions' own, of an entry FXC compiles may hold
@@ -500,6 +504,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         ("VCC", VCC),
         ("EXEC", EXEC),
         ("SCC", SCC),
+        ("HALF_TOWARD_ZERO", HALF_TOWARD_ZERO),
         ("STATUS", STATUS),
         ("AT", AT),
         ("STEPS", STEPS),
@@ -1072,9 +1077,10 @@ impl Lowered {
 
     /// The mnemonic of each instruction lowered whose result is not
     /// established: one that rounds, on the assumption that the console
-    /// rounds to nearest even, or a reciprocal or root, which runs as a
-    /// stand-in for the console's (`anaconda_wave::float::Basis`). Empty
-    /// for a program that is exact.
+    /// rounds to nearest even, a reciprocal or root, which runs as a
+    /// stand-in for the console's (`anaconda_wave::float::Basis`), or a
+    /// half-float conversion (`anaconda_wave::vector::rests_on_half_mode`).
+    /// Empty for a program that is exact.
     pub fn approximations(&self) -> &[&'static str] {
         &self.approximate
     }
@@ -1763,9 +1769,10 @@ pub(crate) mod tests {
         // LAUNCH_REGION2 line (a compute program's third region's header),
         // then by the function per instruction shape and its tables
         // (docs/shader-draw-form.md §12.4 step 31), whose cases the shape
-        // tests put back as they were; the rest of the programs' own text
-        // is as it was.
-        assert_eq!(digest(&all), 4_328_173_979_775_864_240, "{all}");
+        // tests put back as they were, then by the half rounding's dword
+        // (step 85), which moves every state offset after it; the rest of
+        // the programs' own text is as it was.
+        assert_eq!(digest(&all), 7_802_736_306_273_720_882, "{all}");
     }
 
     #[test]
