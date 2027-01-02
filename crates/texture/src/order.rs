@@ -187,10 +187,10 @@ impl Order {
         if desc.samples != 1 {
             return Err(OrderRefusal::Samples(desc.samples));
         }
-        let texel = format::texel(desc.format).ok_or(OrderRefusal::Format(desc.format))?;
         if desc.plane_count() != 1 {
             return Err(OrderRefusal::Planes(desc.format));
         }
+        let texel = format::texel(desc.format).ok_or(OrderRefusal::Format(desc.format))?;
         let (levels, slices) = (desc.mip_count(), desc.depth_or_array);
         if level >= levels {
             return Err(OrderRefusal::Level { level, levels });
@@ -793,8 +793,8 @@ mod tests {
             OrderRefusal::Format(0x1000),
             "format 4096's texel size is not known",
         );
-        // Each side of the two families is another format.
-        for format in [19, 20, 21, 22, 44, 45, 46, 47] {
+        // Each side of the three families is another format.
+        for format in [19, 20, 21, 22, 44, 45, 46, 47, 118, 119, 120] {
             check(
                 Description { format, ..good },
                 0,
@@ -802,7 +802,7 @@ mod tests {
                 &format!("format {format} keeps its depth and stencil apart"),
             );
         }
-        for format in [18, 23, 43, 48] {
+        for format in [18, 23, 43, 48, 117, 121] {
             let order = Order::of(&Description { format, ..good }, 0, 0);
             assert!(!matches!(order, Err(OrderRefusal::Planes(_))), "{format}");
         }
