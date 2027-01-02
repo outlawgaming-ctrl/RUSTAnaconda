@@ -320,6 +320,10 @@ pub enum Said {
     /// draw's slots name could not open, and why (docs/shader-draw-form.md
     /// §12.4 steps 86 and 93): its first failure only.
     SlotCommit(u64),
+    /// A held commit at this base that a wide compute entry's table of
+    /// learned commits could not be given, and why
+    /// (docs/shader-draw-form.md §12.4 step 123): its first failure only.
+    LearnedCommit(u64),
     /// A compute program's wide entry reported an address its loads were
     /// not given, and what it taught, by kind (docs/shader-draw-form.md
     /// §12.4 step 56): its first such report only.
@@ -363,6 +367,7 @@ impl fmt::Display for Said {
             Said::HeapRecords(program) => write!(f, "heap records {program}"),
             Said::HeapRecordCommit(base) => write!(f, "heap record commit {base:#x}"),
             Said::SlotCommit(base) => write!(f, "mesh slot commit {base:#x}"),
+            Said::LearnedCommit(base) => write!(f, "learned commit {base:#x}"),
             Said::Miss(program, kind) => write!(f, "miss {program} {kind:?}"),
             Said::Unreached(subject) => write!(f, "{subject}: no stop reached"),
             Said::ImageNotGiven(subject, image) => write!(f, "{subject}: {image:?} not given"),
@@ -810,6 +815,11 @@ mod tests {
         assert_eq!(
             Said::SlotCommit(0x1000).to_string(),
             "mesh slot commit 0x1000"
+        );
+        assert!(said.first_time(Said::LearnedCommit(0x1000)), "its own key");
+        assert_eq!(
+            Said::LearnedCommit(0x1000).to_string(),
+            "learned commit 0x1000"
         );
     }
 }

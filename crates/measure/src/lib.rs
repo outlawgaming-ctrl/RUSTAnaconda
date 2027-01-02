@@ -535,11 +535,11 @@ pub enum Hatch {
     /// A made dispatch on a wide compute entry that stopped at a load
     /// whose buffer only its waves knew, and reported its address: the
     /// held commit there is given to the program's later dispatches, up to
-    /// four commits a program, the oldest replaced
-    /// (docs/shader-draw-form.md §12.4 step 56). This dispatch's waves
-    /// stopped, counted `ShaderStopped`. Counted once per such dispatch
-    /// whose address was learned or replaced one. Removed when a run shows
-    /// none.
+    /// 256 commits a program, four where FXC compiled the entry, the oldest
+    /// replaced (docs/shader-draw-form.md §12.4 steps 56 and 123). This
+    /// dispatch's waves stopped, counted `ShaderStopped`. Counted once per
+    /// such dispatch whose address was learned or replaced one. Removed when
+    /// a run shows none.
     RegionLearnedFromStop,
     /// A whole list barrier record (list slot 146) on a resource the host
     /// holds out of step with the title's barriers, applied from the state
@@ -623,33 +623,34 @@ pub enum Hatch {
     /// through a reserved buffer's tiles. Counted once per call served so.
     /// Removed when the tile path serves every call, or with the switch.
     PageMappingNotTiled,
-    /// A write-watched title region that draws read kept in system RAM
-    /// while `ANACONDA_VRAM_TWINS` asks for a card-memory twin: it did not
-    /// fit the card's budget less the reserve, or its buffer was refused
+    /// A write-watched title region that draws, or dispatches' tables of
+    /// learned commits (§12.4 step 123), read, kept in system RAM while
+    /// `ANACONDA_VRAM_TWINS` asks for a card-memory twin: it did not fit
+    /// the card's budget less the reserve, or its buffer was refused
     /// (docs/design.md §2.5; docs/shader-draw-form.md §12.4 step 67.5).
     /// Counted once per region per open: a region opened again tries
     /// again. Removed when residency (design step 9) moves regions.
     TwinSpilled,
-    /// A title region that draws read and the OS does not write-watch (a
-    /// section view, a placeholder, a reserve made before the switch), so
-    /// it keeps the in-place path with `ANACONDA_VRAM_TWINS` on (§12.4
-    /// step 67.5). Counted once per region, at a draw's first read.
+    /// A title region that is read as for `TwinSpilled` and the OS does not
+    /// write-watch (a section view, a placeholder, a reserve made before the
+    /// switch), so it keeps the in-place path with `ANACONDA_VRAM_TWINS` on
+    /// (§12.4 step 67.5). Counted once per region, at its first read.
     /// Removed at stage 67.5d, with page protection or tile homes for
     /// views.
     TwinNotWatched,
-    /// A title region that draws read and a dispatch is given or a value
-    /// write names, so it keeps the in-place path with
-    /// `ANACONDA_VRAM_TWINS` on: a twin the GPU writes needs the tracked
-    /// readback of design §2.3 (§12.4 step 67.5). A twin made before is
-    /// retired. A region only the GPU uses is not counted. Counted once
-    /// per region. Removed at stage 67.5c.
+    /// A title region that is read as for `TwinSpilled` and that a dispatch
+    /// is given as a region or a value write names, so it keeps the in-place
+    /// path with `ANACONDA_VRAM_TWINS` on: a twin the GPU writes needs the
+    /// tracked readback of design §2.3 (§12.4 step 67.5). A twin made
+    /// before is retired. A region only the GPU uses is not counted.
+    /// Counted once per region. Removed at stage 67.5c.
     TwinGpuWritten,
     /// A twin's copy-in failed (its watch read, a written range outside
     /// it, the copy list or its send): the region left the twins (§12.4
     /// step 67.5). Counted once per region. Removed when a run shows it
     /// at 0.
     TwinCopyFailed,
-    /// A twin let go of, or a region a draw read kept in system RAM, with
+    /// A twin let go of, or a region that was read kept in system RAM, with
     /// `ANACONDA_VRAM_TWINS` on, because more of the title's file reads
     /// were in flight than the host tracks: the OS may write such a read
     /// past the write watch (test W7), so no twin is trusted for the rest
@@ -670,7 +671,7 @@ pub enum Hatch {
     TwinOverlappedUnreadable,
     /// A title reserve the OS refused with `MEM_WRITE_WATCH`, made again
     /// without it while `ANACONDA_VRAM_TWINS` is on: its regions keep the
-    /// in-place path, counted `TwinNotWatched` when drawn (§12.4 step
+    /// in-place path, counted `TwinNotWatched` when read (§12.4 step
     /// 67.5). Counted once per reserve. Removed with the switch at stage
     /// 67.6.
     TwinReserveUnwatched,

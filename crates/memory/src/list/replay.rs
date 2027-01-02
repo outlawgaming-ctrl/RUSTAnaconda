@@ -821,11 +821,11 @@ pub struct Executed {
     /// (`Hatch::RegionLearnedFromStop`, docs/shader-draw-form.md §12.4
     /// step 56), reported with the next execute as `stops_reached` is.
     pub regions_learned_from_stop: u64,
-    /// Title regions that draws read kept in system RAM since the last
-    /// execute, with `ANACONDA_VRAM_TWINS` on, for the card's budget or a
-    /// refused buffer (`Hatch::TwinSpilled`, docs/shader-draw-form.md
-    /// §12.4 step 67.5). Kept after a host failure: decided at a use, not
-    /// by the work.
+    /// Title regions that draws, or dispatches' tables of learned commits,
+    /// read, kept in system RAM since the last execute, with
+    /// `ANACONDA_VRAM_TWINS` on, for the card's budget or a refused buffer
+    /// (`Hatch::TwinSpilled`, docs/shader-draw-form.md §12.4 step 67.5).
+    /// Kept after a host failure: decided at a use, not by the work.
     pub twins_spilled: u64,
     /// As [`Self::twins_spilled`], for regions the OS does not
     /// write-watch (`Hatch::TwinNotWatched`).
@@ -1872,6 +1872,9 @@ pub struct MeshRead {
     pub at: u64,
     /// The counts x, y and z, as read.
     pub counts: [u32; 3],
+    /// Whether they were read once the host's work before had run, as it
+    /// wrote their buffer, and not where the CPU left them (step 123).
+    pub after_work: bool,
     /// The description of the mesh pipeline bound, `None` when none is.
     pub description: Option<usize>,
     /// Drawn (`true`), nothing to draw for a count of 0 in y or z
@@ -1884,8 +1887,13 @@ impl fmt::Display for MeshRead {
         let [x, y, z] = self.counts;
         write!(
             f,
-            "indirect mesh read at {:#x}: counts [{x}, {y}, {z}], ",
-            self.at
+            "indirect mesh read at {:#x}{}: counts [{x}, {y}, {z}], ",
+            self.at,
+            if self.after_work {
+                " after GPU work"
+            } else {
+                ""
+            }
         )?;
         match self.description {
             Some(description) => write!(f, "description {description}, ")?,
@@ -2059,10 +2067,12 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                             made.map(|_| true)
                         }
                     });
-                    if let Some((at, counts)) = seen.filter(|&(_, counts)| counts[0] != 0) {
+                    let drawing = seen.filter(|&(_, counts, _)| counts[0] != 0);
+                    if let Some((at, counts, after_work)) = drawing {
                         host.mesh_read(&MeshRead {
                             at,
                             counts,
+                            after_work,
                             description,
                             outcome,
                         });
@@ -2542,6 +2552,10 @@ const COMPUTE_INDIRECT_NAMES: IndirectNames = IndirectNames {
     range: Unresolved::ComputeIndirectRange,
 };
 
+/// Group counts as [`indirect_counts`] read them: where, the counts, and
+/// whether after GPU work.
+type CountsSeen = (u64, [u32; 3], bool);
+
 /// The group counts of the indirect dispatch at command `index` of
 /// `recording`, read by `host` in command order (compute replay plan C6):
 /// `None` when a count is 0, so nothing runs, counted in `executed` and
@@ -2556,12 +2570,12 @@ const COMPUTE_INDIRECT_NAMES: IndirectNames = IndirectNames {
 /// `executed`. Each refusal but the host's is shown to `host`, with where
 /// the argument lies; a stale one with its first staler, and a mesh one
 /// with the description of the mesh pipeline it draws with, `mesh`. Groups in y or z are left to the
-/// direct dispatch's rule. The counts read, and where, are kept in
-/// `seen`, whatever became of them.
+/// direct dispatch's rule. The counts read are kept in `seen`, whatever
+/// became of them.
 fn indirect_counts(
     (recording, index): (&Recording, usize),
     names: &IndirectNames,
-    (mesh, seen): (Option<usize>, &mut Option<(u64, [u32; 3])>),
+    (mesh, seen): (Option<usize>, &mut Option<CountsSeen>),
     written: &mut Written,
     host: &mut dyn Host,
     executed: &mut Executed,
@@ -2593,7 +2607,7 @@ fn indirect_counts(
             }
         }
         let counts = read.counts.ok_or(names.not_read)?;
-        *seen = Some((argument.at, counts));
+        *seen = Some((argument.at, counts, after_work));
         // The read goes ahead, past a writer replay did not make.
         executed.partial_writer_reads += u64::from(freshness == Freshness::Partial);
         executed.unseen_past_unknown_reads += u64::from(written.unseen_past_unknown(&argument));
@@ -5499,6 +5513,7 @@ mod tests {
         let read = |counts, outcome| MeshRead {
             at: MESH_AT,
             counts,
+            after_work: false,
             description: Some(DESCRIPTION),
             outcome,
         };
@@ -5520,12 +5535,21 @@ mod tests {
         let read = MeshRead {
             at: 0x1040,
             counts: [4, 1, 1],
+            after_work: false,
             description: Some(7),
             outcome: Ok(true),
         };
         assert_eq!(
             read.to_string(),
             "indirect mesh read at 0x1040: counts [4, 1, 1], description 7, made"
+        );
+        let after_work = MeshRead {
+            after_work: true,
+            ..read
+        };
+        assert_eq!(
+            after_work.to_string(),
+            "indirect mesh read at 0x1040 after GPU work: counts [4, 1, 1], description 7, made"
         );
         let none = MeshRead {
             description: None,
@@ -5888,6 +5912,8 @@ mod tests {
         assert_eq!(executed.dispatches_made, 1);
         assert_eq!(executed.draws_made, 1);
         assert_eq!(host.meshes[0].groups, 6);
+        // Shown as read after GPU work, so apart from the CPU's counts.
+        assert!(host.mesh_reads[0].after_work);
         // A second read with no dispatch made since does not wait again.
         let mut twice = written_then_read();
         push_indirect(&mut twice, None);
@@ -5917,6 +5943,7 @@ mod tests {
         };
         let executed = replay(&[&cpu], &mut host);
         assert_eq!(host.reads, [(MESH_AT, false)]);
+        assert!(!host.mesh_reads[0].after_work);
         assert_eq!(executed.indirect_flushes, 0);
     }
 

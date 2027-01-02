@@ -103,7 +103,8 @@ pub use sample::{
 };
 pub use state::{
     compute_pass_launches, draw_launch, give_images, memory_image, wide_draw_launch, Layout,
-    Region, Slot, Stop, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, DRAW_PRIM_MASK, MEMORY1_REGISTER,
+    Region, Slot, Stop, COMPUTE_LEARNED, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, DRAW_PRIM_MASK,
+    MEMORY1_REGISTER,
 };
 pub use survey::{survey, survey_inputs, Count, Survey, Tally};
 
@@ -128,8 +129,8 @@ use emit::{later_places, region_buffer, region_place, Emitter, INDEXED_REFUSALS,
 use input::{InputRecord, InputRefusal};
 use provenance::Leaf;
 use state::{
-    Status, AT, EXEC, HALF_TOWARD_ZERO, LAUNCH_REGION, LAUNCH_REGION1, LAUNCH_REGION2, SCC, STATUS,
-    STEPS, VCC,
+    Status, AT, EXEC, HALF_TOWARD_ZERO, LAUNCH_LEARNED, LAUNCH_REGION, LAUNCH_REGION1,
+    LAUNCH_REGION2, REGION_DWORDS, SCC, STATUS, STEPS, VCC,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -279,7 +280,8 @@ pub(crate) const FLOAT: &str = include_str!("float.hlsl");
 /// (`regions.hlsl`) for at most three regions. Its comment that the block
 /// of a wave given two regions holds no third header is out of date: a mesh
 /// draw's does, and a plain draw's with one wide stage, which the other
-/// stage's entry does not read. It stays, as [`PRELUDE_WIDE`]'s does.
+/// stage's entry does not read. It stays, as a changed byte of an entry
+/// misses the compilers' and drivers' caches.
 const PRELUDE: &str = concat!(
     include_str!("float.hlsl"),
     include_str!("prelude.hlsl"),
@@ -287,10 +289,8 @@ const PRELUDE: &str = concat!(
     include_str!("prelude_rest.hlsl")
 );
 /// [`PRELUDE`] for a wide compute entry ([`lower_compute_wide`]): its
-/// memory reads loop over every region (`regions_wide.hlsl`, whose comment
-/// that it is the only text kept twice is out of date since
-/// `regions_read.hlsl`, and stays, as a changed byte of an entry misses the
-/// compilers' and drivers' caches). The prelude
+/// memory reads loop over every region, then search the table of its
+/// program's learned commits (`regions_wide.hlsl`). The prelude
 /// is in three files so that [`PRELUDE`] stays the text every other entry
 /// had before the wide count, byte for byte (§12.4 step 46).
 const PRELUDE_WIDE: &str = concat!(
@@ -303,7 +303,7 @@ const PRELUDE_WIDE: &str = concat!(
 /// vertex or pixel entry ([`LaneLaunch::wide`]), which are given as many
 /// regions as a wide compute entry and write none (`regions_read.hlsl`,
 /// §12.4 steps 86 and 93; its comment names the mesh shader's waves alone
-/// and stays, as [`PRELUDE_WIDE`]'s does). [`TRY_REGIONS`] in it stands
+/// and stays, as [`PRELUDE`]'s does). [`TRY_REGIONS`] in it stands
 /// for the steps that try each region ([`mesh::try_regions`]).
 const PRELUDE_READ: &str = concat!(
     include_str!("float.hlsl"),
@@ -689,6 +689,15 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     text += &float_constants();
     text += &emit::typed_constants();
     let wide = emitter.regions > COMPUTE_REGIONS_FIRST;
+    if wide && emitter.writable {
+        for (name, value) in [
+            ("LAUNCH_LEARNED", LAUNCH_LEARNED),
+            ("LEARNED_MOST", COMPUTE_LEARNED),
+            ("REGION_DWORDS", REGION_DWORDS),
+        ] {
+            let _ = writeln!(text, "static const uint {name} = {value}u;");
+        }
+    }
     let mut program = match (wide, emitter.writable) {
         (true, true) => PRELUDE_WIDE.to_string(),
         (true, false) => PRELUDE_READ.replace(TRY_REGIONS, &mesh::try_regions(emitter.regions)),

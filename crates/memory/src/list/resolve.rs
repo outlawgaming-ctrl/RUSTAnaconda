@@ -484,8 +484,9 @@ pub enum OpenedFor {
     /// ([`heap_record_regions`]).
     HeapRecord(HeapIndex),
     /// A held commit an earlier dispatch's stop on the program's wide
-    /// entry named ([`learned_regions`](super::learned::learned_regions),
-    /// docs/shader-draw-form.md §12.4 step 56).
+    /// entry named, which that entry's table of learned commits cannot
+    /// give ([`learned_regions`](super::learned::learned_regions),
+    /// docs/shader-draw-form.md §12.4 steps 56 and 123).
     Learned,
 }
 
@@ -877,11 +878,18 @@ pub fn wants_wider<R, E>(refusal: &RegionsRefusal<R, E>, most: usize, widest: us
 
 /// The regions of the entry a dispatch `given` regions runs on: `widest`,
 /// the wide entry's, only when it is made (`wide_made`) and the dispatch
-/// was given more than `first`, the default entry's; `first` otherwise,
+/// was given more than `first`, the default entry's, or has a `table` of
+/// learned commits, which only the wide one reads; `first` otherwise,
 /// so a dispatch that fits in the default entry keeps it once the wide
-/// one is made (docs/shader-draw-form.md §12.4 step 46).
-pub fn entry_regions(given: usize, wide_made: bool, first: usize, widest: usize) -> usize {
-    if wide_made && given > first {
+/// one is made (docs/shader-draw-form.md §12.4 steps 46 and 123).
+pub fn entry_regions(
+    given: usize,
+    table: bool,
+    wide_made: bool,
+    first: usize,
+    widest: usize,
+) -> usize {
+    if wide_made && (given > first || table) {
         widest
     } else {
         first
@@ -950,7 +958,7 @@ pub fn dispatch_regions<R: Clone, E>(
 
 /// Whether the region spanning `(base, len)` holds all `bytes` bytes from
 /// `at`.
-fn region_holds((base, len): (u64, u64), at: u64, bytes: u64) -> bool {
+pub(crate) fn region_holds((base, len): (u64, u64), at: u64, bytes: u64) -> bool {
     at >= base && at.checked_add(bytes).is_some_and(|end| end <= base + len)
 }
 
@@ -2490,6 +2498,7 @@ pub fn differing_texels(
 
 #[cfg(test)]
 mod tests {
+    use super::super::learned::{learned_regions, HeldCommit};
     use super::super::target::fixture::{texture_desc, COLOR_FORMAT, DEPTH_FORMAT};
     use super::super::target::{TargetKind, TargetView, DSV_TEXTURE2D, RTV_TEXTURE2D};
     use super::super::view::in_resource;
@@ -4451,19 +4460,18 @@ mod tests {
     }
 
     #[test]
-    fn only_a_dispatch_past_the_first_regions_runs_on_a_made_wide_entry() {
+    fn only_a_dispatch_past_the_first_regions_or_with_a_table_runs_on_a_made_wide_entry() {
         const FIRST: usize = 3;
-        for given in 1..=FIRST {
-            assert_eq!(entry_regions(given, true, FIRST, COMPUTE_MOST), FIRST);
-            assert_eq!(entry_regions(given, false, FIRST, COMPUTE_MOST), FIRST);
-        }
-        for given in FIRST + 1..=COMPUTE_MOST {
-            assert_eq!(
-                entry_regions(given, true, FIRST, COMPUTE_MOST),
-                COMPUTE_MOST
-            );
+        let entry = |given, table, made| entry_regions(given, table, made, FIRST, COMPUTE_MOST);
+        for given in 1..=COMPUTE_MOST {
+            let wide = if given > FIRST { COMPUTE_MOST } else { FIRST };
+            assert_eq!(entry(given, false, true), wide);
+            // Learned commits take no region: a dispatch of three reads
+            // them in the wide entry alone.
+            assert_eq!(entry(given, true, true), COMPUTE_MOST);
             // Not made: only a dispatch given at most the first is made.
-            assert_eq!(entry_regions(given, false, FIRST, COMPUTE_MOST), FIRST);
+            assert_eq!(entry(given, false, false), FIRST);
+            assert_eq!(entry(given, true, false), FIRST);
         }
     }
 
@@ -5583,6 +5591,30 @@ mod tests {
         assert_eq!(walk.regions, 1);
         assert_eq!(walk.ends, [WalkEnd::Gap(RUN[2].0 + RUN[2].1)]);
         assert!(!walk.wants_more);
+    }
+
+    #[test]
+    fn learned_commits_leave_their_regions_to_the_walk() {
+        // Four commits four stops named, which took the last regions.
+        let own = |(base, len)| HeldCommit {
+            base,
+            len,
+            pages: 0..0,
+        };
+        let learned: Vec<_> = (0..4)
+            .map(|n| own((0x7_0000_0000 + n * 0x1000, 0x1000)))
+            .collect();
+        let held = |at| {
+            let named = learned.iter().find(|c| region_holds(c.span(), at, 1));
+            named.cloned().or_else(|| commit_at(at).map(own))
+        };
+        let open = |at| held(at).map(|c| c.span()).ok_or("not held");
+        let given = table_given(REGIONS[0]);
+        let most = given.len() + RUN.len();
+        let taught = learned_regions(given, &learned, true, most, held, open, span);
+        let (walk, _) = walked(taught.given, &[heap_buffer(RUN[0].0, 0x4000)], most);
+        assert_eq!(opened_for_records(&walk), RUN);
+        assert_eq!(walk.ends, [WalkEnd::Whole]);
     }
 
     #[test]

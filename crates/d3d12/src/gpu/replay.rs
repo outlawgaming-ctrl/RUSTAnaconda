@@ -51,10 +51,10 @@ use super::blit::{buffer_desc, committed, transition};
 use super::commands::Commands;
 use super::context::GpuContext;
 use super::draw::{
-    ShapeTableBuffer, COMPUTE_IMAGE_ROOT, COMPUTE_LAUNCH_ROOT, COMPUTE_STOPS_ROOT,
-    COMPUTE_WAVES_ROOT, COMPUTE_WRITABLE_MEMORY_ROOTS, DRAW_MEMORY_ROOTS, GEOMETRY_STOPS_ROOT,
-    IMAGE_ROOT, LAUNCH_ROOT, MESH_MEMORY_ROOTS, PIXEL_STOPS_ROOT, VERTEX_IMAGE_ROOT,
-    VERTEX_STOPS_ROOT, WAVES_ROOT,
+    ShapeTableBuffer, COMPUTE_IMAGE_ROOT, COMPUTE_LAUNCH_ROOT, COMPUTE_LEARNED_ROOT,
+    COMPUTE_STOPS_ROOT, COMPUTE_WAVES_ROOT, COMPUTE_WRITABLE_MEMORY_ROOTS, DRAW_MEMORY_ROOTS,
+    GEOMETRY_STOPS_ROOT, IMAGE_ROOT, LAUNCH_ROOT, MESH_MEMORY_ROOTS, PIXEL_STOPS_ROOT,
+    VERTEX_IMAGE_ROOT, VERTEX_STOPS_ROOT, WAVES_ROOT,
 };
 use super::event::Event;
 use super::title_memory;
@@ -317,9 +317,10 @@ pub trait Resolve: Send + Sync {
         let _ = (description, tier);
     }
 
-    /// The shader-visible heap that the tables of [`Arguments::images`] and
-    /// [`ComputeArguments::images`] lie in, set on each list when it
-    /// begins: a resolver that gives a table gives its heap.
+    /// The shader-visible heap that the tables of [`Arguments::images`],
+    /// [`ComputeArguments::images`] and [`ComputeArguments::learned`] lie
+    /// in, set on each list when it begins: a resolver that gives a table
+    /// gives its heap.
     fn image_heap(&self) -> Option<ID3D12DescriptorHeap> {
         None
     }
@@ -583,6 +584,10 @@ pub struct Pipeline {
     /// buffers (§12.4 step 36), bound with it; `None` for every other
     /// pipeline.
     pub tables: Option<ShapeTableBuffer>,
+    /// Whether its entry reads a program's learned commits through a table
+    /// ([`ComputeArguments::learned`]): a compute program's wide one
+    /// that DXC compiled, as FXC's text has none (§12.4 step 123).
+    pub reads_learned: bool,
 }
 
 /// A mesh pipeline's compute pipeline of its waves
@@ -666,6 +671,13 @@ pub struct ComputeArguments {
     /// GPU handle, bound at [`COMPUTE_IMAGE_ROOT`]; `None` for a program
     /// that names none.
     pub images: Option<u64>,
+    /// The table of the program's learned commits a wide entry reads, there
+    /// too, bound at [`COMPUTE_LEARNED_ROOT`]; `None` for a default entry
+    /// (docs/shader-draw-form.md §12.4 step 123).
+    pub learned: Option<u64>,
+    /// The GPU address of each of those commits, in the common state until
+    /// the dispatch reads it: none lies in a region the dispatch is given.
+    pub learned_read: Vec<u64>,
     /// The textures of those it stores to, in the unordered access state.
     pub stored: Vec<ID3D12Resource>,
     /// The named table slots passed over with no region, their buffer in
@@ -784,7 +796,8 @@ fn log_some(line: String) {
     }
 }
 
-/// The indirect mesh reads of an x not 0 logged in a run
+/// The indirect mesh reads of an x not 0 logged in a run of each kind,
+/// those after GPU work and those of counts the CPU left
 /// ([`Host::mesh_read`]).
 const MESH_READS_LOGGED: u32 = 32;
 
@@ -936,8 +949,9 @@ pub struct Replayer {
     /// Indirect dispatches whose count read 0 so far in the run, and the
     /// mesh ones among them.
     indirect_empty: (u64, u64),
-    /// Indirect mesh reads of an x not 0 logged so far in the run.
-    mesh_reads_logged: u32,
+    /// Indirect mesh reads of an x not 0 logged so far in the run: of
+    /// counts the CPU left, and after GPU work.
+    mesh_reads_logged: [u32; 2],
     /// How many refused dispatches of each compute program were logged.
     dispatches_logged: FirstDispatches,
     /// How many refused indirect mesh dispatches were logged.
@@ -1031,7 +1045,7 @@ impl Replayer {
             mesh_direct_refused: Tally::default(),
             mesh_indirect_refused: Tally::default(),
             indirect_empty: (0, 0),
-            mesh_reads_logged: 0,
+            mesh_reads_logged: [0; 2],
             dispatches_logged: FirstDispatches::default(),
             mesh_indirects_logged: FirstMeshIndirects::default(),
             indirect_refused: Tally::default(),
@@ -1075,8 +1089,8 @@ impl Replayer {
     }
 
     /// Host lists split so far in the run, so a dispatch could write a
-    /// region its list's draws read, or a dispatch or draw had room in a
-    /// list.
+    /// region its list's draws, or a dispatch's table of learned commits,
+    /// read, or a dispatch or draw had room in a list.
     pub fn list_splits(&self) -> u64 {
         self.list_splits
     }
@@ -1750,9 +1764,9 @@ struct Recorder<'a> {
     /// 0 to 1 until a draw sets others.
     depth_bounds: [f32; 2],
     /// The title-memory addresses the open list's draws read through
-    /// (their memory regions and index buffers): each moves the buffer it
-    /// lies in out of the common state
-    /// ([`Recorder::split_before_writing`]).
+    /// (their memory regions and index buffers), and its dispatches by
+    /// their tables of learned commits: each moves the buffer it lies in
+    /// out of the common state ([`Recorder::split_before_writing`]).
     read: Vec<u64>,
     /// The pipelines the list names: a list holds no reference to them, so
     /// they are kept until the GPU has run it.
@@ -1768,9 +1782,9 @@ struct Recorder<'a> {
     /// How many refused indirect mesh dispatches were logged, across the
     /// replayer's executes.
     mesh_indirects_logged: &'a mut FirstMeshIndirects,
-    /// How many indirect mesh reads of an x not 0 were logged, across the
-    /// replayer's executes.
-    mesh_reads_logged: &'a mut u32,
+    /// How many indirect mesh reads of an x not 0 were logged of each kind,
+    /// across the replayer's executes.
+    mesh_reads_logged: &'a mut [u32; 2],
     /// Indirect arguments refused across the replayer's executes, by
     /// reason.
     indirect_refused: &'a mut Tally,
@@ -1857,10 +1871,11 @@ impl Recorder<'_> {
         self.list.clone().ok_or(Unresolved::Host)
     }
 
-    /// Closes and submits the open list when one of its draws read
-    /// `region`, so a dispatch writing it is recorded in a new list.
+    /// Closes and submits the open list when one of its draws, or one of
+    /// its dispatches by its table of learned commits, read `region`, so a
+    /// dispatch writing it is recorded in a new list.
     ///
-    /// Why: a draw's read promotes the buffer from the common state to
+    /// Why: such a read promotes the buffer from the common state to
     /// whichever read states its stages' accesses need, which the recorder
     /// does not know, while the dispatch's transition must name the state
     /// the buffer is in. Every buffer decays to the common state once the
@@ -2255,15 +2270,14 @@ impl Host for Recorder<'_> {
     }
 
     /// Logs the run's first [`MESH_READS_LOGGED`] indirect mesh reads of
-    /// an x not 0, with what became of each (docs/shader-draw-form.md
-    /// §12.4 step 49).
+    /// an x not 0 of each kind, with what became of each
+    /// (docs/shader-draw-form.md §12.4 steps 49 and 123): run 334 spent
+    /// one count for both in a frame, on counts the CPU wrote.
     fn mesh_read(&mut self, read: &MeshRead) {
-        if *self.mesh_reads_logged < MESH_READS_LOGGED {
-            *self.mesh_reads_logged += 1;
-            eprintln!(
-                "[graphics] replay: {} of {MESH_READS_LOGGED}: {read}",
-                self.mesh_reads_logged
-            );
+        let logged = &mut self.mesh_reads_logged[usize::from(read.after_work)];
+        if *logged < MESH_READS_LOGGED {
+            *logged += 1;
+            eprintln!("[graphics] replay: {logged} of {MESH_READS_LOGGED}: {read}");
         }
     }
 
@@ -2566,6 +2580,9 @@ impl Recorder<'_> {
         }
         self.split_before_passes(arguments.passes.len())?;
         let list = self.list()?;
+        // Before a later dispatch writes one of them the list is split, as
+        // for a draw's regions: this one's reads leave it in a read state.
+        self.read.extend(&arguments.learned_read);
         let ComputeArguments {
             pipeline,
             region,
@@ -2576,6 +2593,8 @@ impl Recorder<'_> {
             stops,
             passes,
             images,
+            learned,
+            learned_read: _,
             stored,
             slots_passed_over,
             heap_records,
@@ -2643,6 +2662,10 @@ impl Recorder<'_> {
             if let Some(ptr) = images {
                 let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr };
                 list.SetComputeRootDescriptorTable(COMPUTE_IMAGE_ROOT, table);
+            }
+            if let Some(ptr) = learned {
+                let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr };
+                list.SetComputeRootDescriptorTable(COMPUTE_LEARNED_ROOT, table);
             }
             if let Some(tables) = &pipeline.tables {
                 tables.bind(&list);

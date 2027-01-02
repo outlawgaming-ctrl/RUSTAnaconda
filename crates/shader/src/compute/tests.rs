@@ -1,5 +1,7 @@
 use super::*;
-use crate::{lower, lower_lane, Launch, Stop, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST};
+use crate::{
+    lower, lower_lane, Launch, Stop, COMPUTE_LEARNED, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST,
+};
 use anaconda_rdna::{decode_wave, Wave};
 use anaconda_wave::memory::ADD_TID;
 use anaconda_wave::memory::{DESCRIPTOR, NOT_GIVEN, OOB_MODE, STRADDLES, SWIZZLED};
@@ -912,13 +914,16 @@ fn a_wide_entry_is_what_it_was_before_wide_mesh_waves() {
     // entry is compiled again for it. Moved only by step 87: the launch
     // block's offsets after its images and the zeroed array of the load,
     // and by steps 85, 92, 95, 97, 101, 113, 115, 117 and 121 as
-    // [`PINNED_ENTRIES`], the texts diffed to differ in those lines alone.
+    // [`PINNED_ENTRIES`], the texts diffed to differ in those lines alone;
+    // and by step 123: its three constants, the table of learned commits
+    // with its search and call, and the comments beside them. With those
+    // taken out again the text had the digest before.
     let words = program(&[&STORE_X2[..], &ADD_GLC, &SCALAR_X2].concat());
     let wide = lower_compute_wide(&words, STEP_LIMIT);
     let entry = wide.compute_waves(GROUP_THREADS).unwrap();
     assert_eq!(
         crate::tests::digest(&entry),
-        3_507_679_306_447_522_835,
+        10_075_556_249_140_756_031,
         "{entry}"
     );
 }
@@ -990,6 +995,53 @@ fn a_wide_entry_reports_its_last_missed_address_after_the_stop_slots_and_no_othe
         assert_eq!(default.miss_dwords(), 0);
     }
     assert_eq!(MISS_DWORDS, 3, "a flag, then the address's two halves");
+}
+
+#[test]
+fn a_wide_entrys_learned_commits_and_their_call_stand_where_fxc_does_not_read_them() {
+    // Step 123: FXC refuses an array of buffers indexed by a lane's value,
+    // so the declaration, the search and its one call are for shader model
+    // 6 alone; what stays names neither.
+    let words = program(&[&STORE_X2[..], &ADD_GLC].concat());
+    let entry = |lowered: Lowered| lowered.compute_waves(GROUP_THREADS).unwrap();
+    let text = entry(lower_compute_wide(&words, STEP_LIMIT));
+    assert!(text.contains(&format!(
+        "static const uint LAUNCH_LEARNED = {}u;",
+        launch_region(COMPUTE_REGIONS) + 2
+    )));
+    assert!(text.contains(&format!(
+        "static const uint LEARNED_MOST = {COMPUTE_LEARNED}u;"
+    )));
+    let (mut guarded, mut fxc) = (String::new(), String::new());
+    let mut inside = false;
+    for line in text.lines() {
+        match line.trim() {
+            "#if __SHADER_TARGET_MAJOR >= 6" => inside = true,
+            "#endif" => inside = false,
+            line => {
+                let to = if inside { &mut guarded } else { &mut fxc };
+                to.extend([line, "\n"]);
+            }
+        }
+    }
+    assert!(!inside);
+    for line in [
+        "ByteAddressBuffer learned[LEARNED_MOST] : register(t0, space1);",
+        "uint2 learned_dword(uint2 address)",
+        "[loop] for (uint by = LEARNED_MOST / 2u; by > 0u; by >>= 1u)",
+        // A header past the count is read from the block's start.
+        "uint header = at < count ? LAUNCH_LEARNED + 1u + at * REGION_DWORDS : 0u;",
+        "uint found = count != 0u ? LAUNCH_LEARNED + 1u + last * REGION_DWORDS : 0u;",
+        "learned[NonUniformResourceIndex(last)].Load(at.x * DWORD_BYTES);",
+        "uint2 dword = learned_dword(address);",
+    ] {
+        assert!(guarded.contains(line), "{line}");
+    }
+    let code = fxc.lines().filter(|line| !line.starts_with("//"));
+    assert_eq!(code.filter(|line| line.contains("learned")).count(), 0);
+    let default = entry(lower_compute(&words, STEP_LIMIT));
+    assert!(!default.contains("learned") && !default.contains("#if"));
+    assert!(!default.contains("LEARNED"));
 }
 
 #[test]
