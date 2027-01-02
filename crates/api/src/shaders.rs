@@ -3715,10 +3715,10 @@ pub(crate) mod tests {
         named[2] = SLOTS_READ_MOST as u16;
         assert_eq!(slots_past_read(&named), None, "the last slot read");
         named[2] = SLOTS_READ_MOST as u16 + 1;
-        named[5] = 300;
+        named[5] = 600;
         assert_eq!(
             slots_past_read(&named).unwrap(),
-            "rows name table 2 slot 256, table 5 slot 299, past the 256 slots read of a table: those stay unread"
+            "rows name table 2 slot 512, table 5 slot 599, past the 512 slots read of a table: those stay unread"
         );
     }
 

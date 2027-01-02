@@ -65,10 +65,11 @@ pub const DESCRIPTORS_READ: usize = 8;
 /// The bytes read of each table by default.
 pub const TABLE_READ_BYTES: u64 = (DESCRIPTORS_READ * DESCRIPTOR_BYTES) as u64;
 
-/// The most descriptors read of one table, 8 KiB: a program whose rows
+/// The most descriptors read of one table, 16 KiB: a program whose rows
 /// name a slot past them has that slot left unread, logged once a program
-/// (docs/shader-draw-form.md §12.4 step 41).
-pub const SLOTS_READ_MOST: usize = 256;
+/// (docs/shader-draw-form.md §12.4 steps 41 and 135). The highest slot seen
+/// named is 260; a table is read only as far as its program names.
+pub const SLOTS_READ_MOST: usize = 512;
 
 /// How many descriptors the queue reads of the table at root parameter
 /// `index` for a dispatch whose program kept `slots` on its recording:
@@ -1850,7 +1851,7 @@ mod tests {
         named[1] = 3;
         r.set_program_slots(2, slots(named));
         // Program 3 names a slot past the most read.
-        named[0] = 300;
+        named[0] = SLOTS_READ_MOST as u16 + 1;
         r.set_program_slots(3, slots(named));
         let (first, meshes) = (&mut FirstDispatches::new(), &mut FirstMeshIndirects::new());
         let wanted = wanted_tables(&r, first, meshes);
@@ -1864,6 +1865,9 @@ mod tests {
                 (0x7000_0000, DESCRIPTORS_READ),
             ])
         );
+        // The highest slot seen named is read (step 135).
+        let high = slots([261; ROOT_PARAMETERS]);
+        assert_eq!(descriptors_wanted(Some(&high), 0), 261);
         // No entry, or a parameter past any root signature's: eight.
         assert_eq!(descriptors_wanted(None, 0), DESCRIPTORS_READ);
         let all = slots([SLOTS_READ_MOST as u16; ROOT_PARAMETERS]);

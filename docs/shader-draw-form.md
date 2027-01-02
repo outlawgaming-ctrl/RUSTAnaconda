@@ -4580,9 +4580,10 @@ compute, and drawn from what the waves exported.
     slot plus one, from the rows `compute_writes` already parses, for
     every root parameter a table can be bound at, not only the seven
     whose write slots are kept), at
-    least eight and at most `SLOTS_READ_MOST`, 256 (8 KiB a table); a
-    program naming a slot past that is logged once and the slot stays
-    unread. The view heap's first records, graphics tables and a program
+    least eight and at most `SLOTS_READ_MOST`, 256 (8 KiB a table; 512
+    since step 135); a program naming a slot past that is logged once and
+    the slot stays unread. The view heap's first records, graphics tables
+    and a program
     with no entry keep eight. The read takes the longest readable prefix
     of whole descriptors (`TitlePages::read_prefix`), so a table near the
     end of its commit is read up to the end instead of being lost whole;
@@ -4624,7 +4625,7 @@ compute, and drawn from what the waves exported.
     and the heap's commit with whether it is all committed and whether,
     open, it takes unordered access. Nothing is opened for these lines.
     No switch and no hatch. Not measured: the queue now reads and copies
-    up to 256 descriptors a table at each execute; the
+    up to 256 descriptors a table (512 since step 135) at each execute; the
     `anaconda-measure` numbers before and after are owed from the next
     run. Expected: programs that were made and stopped
     may now be refused `Memory` `PastMost`, as more named buffers want
@@ -12111,3 +12112,23 @@ compute, and drawn from what the waves exported.
      should end once the scene's buffers are learned, by what each taught; the
      waves stopped for memory not given among the scene's mesh draws; and
      `list splits`.
+
+135. Built, compute tables read to slot 511. Step 41 reads each compute table
+     as far as its program's launch rows name, to 256 slots at most. In run
+     334, 11 scene programs have rows up to slot 260, and three of them, 1040,
+     1042 and 1043, read a buffer there: 1040 and 1042 were refused
+     `ComputeDescriptor` at slot 256 of their first table. The most is now 512
+     (`SLOTS_READ_MOST`, 16 KiB a table, proposed). Only a program that names
+     a slot past 255 has more read: the others' tables are read no further
+     than before. A store through a slot past 63 stays not known, as the masks
+     of step 41 have a bit for the first 64 alone.
+
+     No switch and no hatch. Cost: up to 160 bytes more a table for each of
+     those programs, read once an execute. Not measured.
+
+     **Proof:** unit tested without the game: a program that names 261 slots
+     has all of them read, and one that names 513 is read to the most and said
+     in the log. Not run in the game.
+
+     **To read from the next run:** no line `rows name ..., past the 512 slots
+     read of a table`, and what stops programs 1040, 1042 and 1043 next.
