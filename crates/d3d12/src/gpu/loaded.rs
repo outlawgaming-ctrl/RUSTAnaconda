@@ -270,6 +270,10 @@ impl LoadedTextures {
     /// copies sent to the queue as one.
     fn load(&mut self, address: u64, levels: Levels) -> Result<Loaded, String> {
         let plan = Plan::of(levels)?;
+        // Before the pages are asked about, which takes long for a large one.
+        if plan.staged > self.staging_bytes {
+            return Err(self.past_the_ring(plan.staged));
+        }
         let bytes_of = |order: &Order| (address + order.start(), order.bytes());
         let unreadable = |&([level, slice], ref order, _): &PlannedLevel| {
             let (at, bytes) = bytes_of(order);
@@ -338,18 +342,19 @@ impl LoadedTextures {
         };
         let (timeline, waits) = (self.gpu.queue().timeline(), &mut self.totals.waits);
         let space = staging.space(timeline, &mut self.event, bytes, |_| *waits += 1)?;
-        let offset = space.ok_or_else(|| {
-            format!(
-                "its {bytes:#x} bytes of rows are more than the {:#x} of the staging ring",
-                self.staging_bytes
-            )
-        })?;
+        let offset = space.ok_or_else(|| self.past_the_ring(bytes))?;
         let filled = fill(self, offset);
         // With no copy to wait for the piece is free again: 0 has passed.
         let copied = filled.as_ref().map_or(0, |&(_, copied)| copied);
         let staging = self.staging.as_mut().expect("made above");
         staging.ring.close(copied);
         filled
+    }
+
+    /// Why `bytes` of rows are not staged.
+    fn past_the_ring(&self, bytes: u64) -> String {
+        let ring = self.staging_bytes;
+        format!("its {bytes:#x} bytes of rows are more than the {ring:#x} of the staging ring")
     }
 
     /// Sends the copies of `levels`, whose piece of the staging ring starts
@@ -800,6 +805,7 @@ mod tests {
         const SIDE: u32 = 128;
         let gpu = Arc::new(require_gpu!(warp()));
         let ring = u64::from(SIDE * SIDE * TEXEL_BYTES);
+        let mut roomy = loads(&gpu, 2 * ring, u64::MAX);
         let mut loads = loads(&gpu, ring, u64::MAX);
         let mut memory = HostPages::new(3).unwrap();
         fill(memory.bytes(), 1);
@@ -816,11 +822,16 @@ mod tests {
         };
         let whole = (chain, [0, levels], ONE_SLICE);
         let old = protect(PAGE_NOACCESS);
-        let said = loads.levels(level_1 - ring, whole, 1).unwrap_err();
+        let said = roomy.levels(level_1 - ring, whole, 1).unwrap_err();
+        let too_large = loads.levels(level_1 - ring, whole, 1).unwrap_err();
         protect(old);
         assert!(said.contains("its level 1 of slice 0 at"), "{said}");
         assert!(said.contains("readable"), "{said}");
-        assert!(loads.staging.is_none(), "asked before anything is made");
+        // Its pages are not asked about, or they would be named.
+        assert!(too_large.contains("staging ring"), "{too_large}");
+        for loads in [&roomy, &loads] {
+            assert!(loads.staging.is_none(), "asked before anything is made");
+        }
         let blocks = full_chain(rows_of(BC1, SIDE, SIDE)).0;
         let alone = |desc| (desc, [0, 1], ONE_SLICE);
         let too_many = Description {
