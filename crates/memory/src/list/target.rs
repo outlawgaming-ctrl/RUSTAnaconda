@@ -21,6 +21,8 @@
 //! its stencil or both read-only, which run 334's scene depth is bound
 //! with. Every other form is refused.
 
+use super::barrier::{PartCounts, Parts};
+use super::resolve::resource_description;
 use super::view::{in_resource, DESCRIPTOR_BYTES, FORMAT_UNKNOWN, RESOURCE_DESC_BYTES};
 use super::{u32_at, u64_at, Recording, RenderTargets, CPU_HANDLE_BYTES};
 use anaconda_texture::{Description, DESCRIPTION_BYTES};
@@ -69,7 +71,7 @@ pub const ALLOW_UNORDERED_ACCESS: u32 = 4;
 
 /// `D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL`, the PC's bit too, as the
 /// flags run 334 read hold it.
-pub(super) const ALLOW_DEPTH_STENCIL: u32 = 2;
+pub const ALLOW_DEPTH_STENCIL: u32 = 2;
 
 /// The typeless DXGI formats a depth view may view in a depth format of
 /// their family, as `(resource, view)`: R32G8X24_TYPELESS as
@@ -80,6 +82,10 @@ const DEPTH_FAMILIES: [(u32, u32); 4] = [(0x13, 0x14), (0x27, 0x28), (0x2c, 0x2d
 /// `D3D12_DSV_FLAG_READ_ONLY_DEPTH` and `D3D12_DSV_FLAG_READ_ONLY_STENCIL`.
 pub const READ_ONLY_DEPTH: u32 = 1;
 pub const READ_ONLY_STENCIL: u32 = 2;
+
+/// `D3D12_CLEAR_FLAG_DEPTH` and `D3D12_CLEAR_FLAG_STENCIL`.
+pub const CLEAR_DEPTH: u8 = 1;
+pub const CLEAR_STENCIL: u8 = 2;
 
 /// The depth formats with a stencil: D32_FLOAT_S8X24_UINT,
 /// D24_UNORM_S8_UINT and the console's D16_UNORM_S8_UINT.
@@ -362,6 +368,21 @@ impl Target {
             resource: resource.try_into().ok()?,
             address: u64_at(address, 0),
         })
+    }
+
+    /// The subresources the view is of, of every plane, or of those a clear
+    /// of the D3D12 flags `cleared` names; a flag of a plane the format has
+    /// not says nothing. `None` for a resource no texture has the counts of.
+    pub fn parts(&self, cleared: Option<u8>) -> Option<Parts> {
+        let desc = resource_description(&self.resource);
+        let (plane, planes) = match (cleared, desc.plane_count()) {
+            (Some(CLEAR_DEPTH), _) => (0, 1),
+            (Some(CLEAR_STENCIL), 2) => (1, 1),
+            (_, all) => (0, all),
+        };
+        let first = [self.view.mip, self.view.first_slice, plane];
+        let count = [1, self.view.slices, planes];
+        Parts::of(PartCounts::of(&desc)?, first, count)
     }
 
     /// Whether the title may put the resource in unordered access.
@@ -773,6 +794,41 @@ mod tests {
             let entry = entry(&made, &desc);
             let target = Target::bound(0x40, Some(&entry), TargetKind::RenderTarget).unwrap();
             assert_eq!(target.allows_unordered_access(), allows, "{flags:#x}");
+        }
+    }
+
+    #[test]
+    fn a_target_is_of_its_mip_and_slices_in_the_planes_asked_for() {
+        const DEPTH_STENCIL: u32 = 0x14;
+        let numbers = |view: TargetView, desc: Vec<u8>, cleared| {
+            let target = Target {
+                handle: 0,
+                view,
+                resource: desc.try_into().unwrap(),
+                address: 0,
+            };
+            let parts = target.parts(cleared).unwrap();
+            parts.numbers().collect::<Vec<_>>()
+        };
+        let desc = texture_desc(COLOR_FORMAT, 1, 2);
+        assert_eq!(numbers(render_target(1).unwrap(), desc, None), [1]);
+        // Slices 2 and 3 of 6, in 2 mips: mip 1 of each, then the stencil's.
+        let of = |format, cleared| {
+            let desc = texture_desc(format, 6, 2);
+            let view = depth_desc(format, DSV_TEXTURE2DARRAY, 1, 2, 2);
+            let view = TargetView::checked(TargetKind::Depth, RESOURCE, &view, &desc);
+            numbers(view.unwrap(), desc, cleared)
+        };
+        let (depth, stencil) = ([5, 7], [17, 19]);
+        for (cleared, want) in [
+            (None, [depth, stencil].concat()),
+            (Some(CLEAR_DEPTH), depth.to_vec()),
+            (Some(CLEAR_STENCIL), stencil.to_vec()),
+            (Some(CLEAR_DEPTH | CLEAR_STENCIL), [depth, stencil].concat()),
+        ] {
+            assert_eq!(of(DEPTH_STENCIL, cleared), want, "{cleared:?}");
+            // Without a stencil its flag names nothing.
+            assert_eq!(of(DEPTH_FORMAT, cleared), depth, "{cleared:?}");
         }
     }
 

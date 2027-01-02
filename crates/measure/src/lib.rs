@@ -550,14 +550,14 @@ pub enum Hatch {
     /// such dispatch whose address was learned or replaced one. Removed when
     /// a run shows none.
     RegionLearnedFromStop,
-    /// A whole list barrier record (list slot 146) on a resource the host
-    /// holds out of step with the title's barriers, applied from the state
-    /// the host holds it in to the record's after state, not from the
-    /// title's before (docs/shader-draw-form.md §12.4 step 57). The host's
-    /// contents are the ones its own barriers kept, which may not be the
-    /// title's. Counted once per such record applied. Removed when every
-    /// barrier record the title makes is applied, so no resource is left
-    /// out of step.
+    /// A list barrier record (list slot 146) that names a subresource the
+    /// host holds out of step with the title's barriers, applied from the
+    /// states the host holds what it names in to the record's after state,
+    /// not from the title's before (docs/shader-draw-form.md §12.4 steps 57
+    /// and 125). The host's contents are the ones its own barriers kept,
+    /// which may not be the title's. Counted once per such record applied.
+    /// Removed when every barrier record the title makes is applied, so no
+    /// subresource is left out of step.
     BarrierFromHostState,
     /// A call or batch of the queue's page mappings (queue slot 31) not
     /// served: the title GPU ranges it maps or unmaps are not changed on
