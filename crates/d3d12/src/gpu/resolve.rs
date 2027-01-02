@@ -3148,9 +3148,8 @@ impl Resolve for DrawResolver {
             return Err(Unresolved::Barrier);
         }
         let unordered = copy.dst.allows_unordered_access();
-        let used: Vec<_> = onto.numbers().collect();
         let to = inner
-            .texture_for(&self.device, dst, unordered, (STATE_COPY_DEST, &used))
+            .texture_for(&self.device, dst, unordered, (STATE_COPY_DEST, &[]))
             .ok_or(Unresolved::Resource)?;
         if !inner.all_in(dst, onto, |state| state == STATE_COPY_DEST) {
             return Err(Unresolved::Barrier);
