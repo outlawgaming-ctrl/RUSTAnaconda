@@ -143,23 +143,18 @@ const SMALLEST: u64 = 1 << 52;
 const TINY: u64 = 23 << 52;
 const MINUS: u64 = 1 << 63;
 
-/// Pairs of doubles at the edges of a sum, which no world's values reach.
-const EDGE_PAIRS: [[u64; 2]; 14] = [
-    [ONE + 1, ONE | MINUS],
-    [ONE, ONE | MINUS],
-    [ONE, TINY | MINUS],
-    [TINY, ONE | MINUS],
-    [ONE, TINY],
-    [MINUS, MINUS],
-    [MINUS, 0],
-    [MINUS, ONE + 1],
-    [LARGEST, LARGEST],
+/// Pairs of doubles at the edges of a sum, which no world's values reach,
+/// two to a program: the time FXC takes grows with the square of the sums in
+/// one, and all in one took a test of CI past its limit.
+const EDGE_PAIRS: [[[u64; 2]; 2]; 7] = [
+    [[ONE + 1, ONE | MINUS], [ONE, ONE | MINUS]],
+    [[ONE, TINY | MINUS], [TINY, ONE | MINUS]],
+    [[ONE, TINY], [MINUS, MINUS]],
+    [[MINUS, 0], [MINUS, ONE + 1]],
     // 2 to the 970 is half the largest's last place.
-    [LARGEST | MINUS, (1993 << 52) | MINUS],
-    [LARGEST, 1992 << 52],
-    [ONE, INFINITE | MINUS],
-    [INFINITE, INFINITE],
-    [(2 << 52) + 1, SMALLEST | MINUS],
+    [[LARGEST, LARGEST], [LARGEST | MINUS, (1993 << 52) | MINUS]],
+    [[LARGEST, 1992 << 52], [ONE, INFINITE | MINUS]],
+    [[INFINITE, INFINITE], [(2 << 52) + 1, SMALLEST | MINUS]],
 ];
 
 /// The sum of each of `pairs`, in v[4:5] and on.
@@ -1694,8 +1689,6 @@ pub const FLOWS: &[&[u32]] = &[
     &toward_zero::<21, 23>(&HALF_ROUNDS),
     &DOUBLE_SUMS,
     &toward_zero::<37, 39>(&DOUBLE_SUMS),
-    &sums::<14, 141>(&EDGE_PAIRS),
-    &toward_zero::<141, 143>(&sums::<14, 141>(&EDGE_PAIRS)),
     &singles::<4, 21>(&EDGE_SINGLES),
     &toward_zero::<21, 23>(&singles::<4, 21>(&EDGE_SINGLES)),
     &singles::<7, 36>(&EDGE_ROUNDED),
@@ -2587,10 +2580,14 @@ pub const FLOWS: &[&[u32]] = &[
 ];
 
 /// Every program: each instruction of the interpreter's tests followed by
-/// `s_endpgm`, then [`FLOWS`].
+/// `s_endpgm`, then [`FLOWS`], then the sums of [`EDGE_PAIRS`].
 pub fn programs() -> Vec<Vec<u32>> {
     let mut programs = instructions_of(INTERPRETER_TESTS);
     programs.extend(FLOWS.iter().map(|flow| flow.to_vec()));
+    for pairs in &EDGE_PAIRS {
+        let sums = sums::<2, 21>(pairs);
+        programs.extend([sums.to_vec(), toward_zero::<21, 23>(&sums).to_vec()]);
+    }
     programs
 }
 
