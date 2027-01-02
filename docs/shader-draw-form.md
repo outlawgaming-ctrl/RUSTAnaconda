@@ -10419,17 +10419,16 @@ compute, and drawn from what the waves exported.
      lowered before, two differ, whose T# is now followed: one with the high
      half in another launch SGPR than the next, one at an offset register.
 
-     Written for WARP, which Windows CI runs, and run here under Wine, over
-     vkd3d-proton on a software Vulkan adapter with the entries compiled by
-     FXC. The 14 programs leave waves of 64 and of 32 lanes as the
-     interpreter does, and stop where another image than the T#'s is given. A
-     mesh stage and its pixel stage read three textures off the heap, in a
-     commit of its own, at indexes in a block, each draw at the indexes of
-     its time; when a dispatch of the same execute writes the mesh's index or
-     the pixel's after the host read it, the lanes stop and no colour is
-     drawn. That was seen failing with the shader's compare out, where the
-     mesh drew on with no stop. Not run on WARP, on a graphics card or in the
-     game, and no title entry was compiled.
+     These pass on WARP in Windows CI, and under Wine, over vkd3d-proton on a
+     software Vulkan adapter with the entries compiled by FXC. The 14 programs
+     leave waves of 64 and of 32 lanes as the interpreter does, and stop where
+     another image than the T#'s is given. A mesh stage and its pixel stage
+     read three textures off the heap, in a commit of its own, at indexes in a
+     block, each draw at the indexes of its time; when a dispatch of the same
+     execute writes the mesh's index or the pixel's after the host read it, the
+     lanes stop and no colour is drawn. That was seen failing with the shader's
+     compare out, where the mesh drew on with no stop. Not run on a graphics
+     card or in the game, and no title entry was compiled.
 
      **To read from the next run**, in this order:
 
@@ -10562,8 +10561,8 @@ compute, and drawn from what the waves exported.
      under it does not; and a list the GPU is held from for 500 ms as it is
      split asks for them with none of its draws shown to have run. Each rule was
      seen failing when taken out. The lines themselves were read in a run with
-     the 250 ms and 50 ms set to nothing. The tests of lists are written for
-     WARP and not yet run on it. Not run in the game or on a real card.
+     the 250 ms and 50 ms set to nothing. The tests of lists pass on WARP in
+     Windows CI too. Not run in the game or on a real card.
 
      **To read from the next run:** `list splits` and the waits `inside an
      execute`; "GPU submission ... the longest yet" and "unfinished after
