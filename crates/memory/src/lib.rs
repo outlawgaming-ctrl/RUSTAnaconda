@@ -356,8 +356,9 @@ impl fmt::Debug for Released {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HostCounters {
     /// Host lists closed and submitted early so a dispatch could write a
-    /// region the list's draws read, or a dispatch or draw had room; `None`
-    /// when the host could not read it without waiting.
+    /// region the list's draws, or a dispatch's table of learned commits,
+    /// read, or a dispatch or draw had room; `None` when the host could not
+    /// read it without waiting.
     pub list_splits: Option<u64>,
     /// The indirect argument buffers replay follows and the refusals that
     /// staled them ([`WrittenCounts`]); `None` when the host could not

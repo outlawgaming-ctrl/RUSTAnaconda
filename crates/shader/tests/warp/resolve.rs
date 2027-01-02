@@ -68,7 +68,7 @@ use anaconda_memory::list::{
     self as recorded, Command, IndexBuffer, IndexFormat, Recording, Topology, VertexBuffer,
     ViewHeap, DISPATCH_GROUPS_MAX,
 };
-use anaconda_memory::pool::PoolView;
+use anaconda_memory::pool::{PoolView, Section};
 use anaconda_memory::{
     ComputeLowering, ComputeProgram, Descriptions, DrawPipeline, GpuMemory, MeshPipeline,
     WaitCaller,
@@ -95,6 +95,8 @@ use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, HANDLE as OsHandle, INVALID_HANDLE_VALUE};
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12Resource, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT, D3D12_BLEND_BLEND_FACTOR,
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_STATES,
@@ -104,7 +106,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8G8B8A8_UNORM,
 };
 use windows::Win32::System::Memory::{
-    VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+    CreateFileMappingW, MapViewOfFileEx, UnmapViewOfFile, VirtualAlloc, VirtualFree,
+    FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+    PAGE_READWRITE, SEC_COMMIT,
 };
 
 /// The descriptions [`described`] lists, by number.
@@ -5385,7 +5389,8 @@ fn a_dispatch_whose_tables_pass_three_regions_runs_on_the_wide_entry() {
 /// wide entry whose wave loads through a record only the wave reads (its
 /// index is data) stops at that load and reports the address; the held
 /// commit there is learned, and the next dispatch is given it in its table
-/// (step 123) and stores the loaded dword with no stop, the dispatch
+/// (step 123), or as a region where FXC compiled the entry, whose text has
+/// no table, and stores the loaded dword with no stop, the dispatch
 /// counted learned once. With `give_no_learned_regions`
 /// (`ANACONDA_LEARNED_REGIONS_NOT_GIVEN`) a fresh title's dispatches stop
 /// every time and nothing is counted.
@@ -5395,7 +5400,10 @@ fn a_stopped_wide_dispatch_teaches_its_program_the_commit_it_missed() {
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
-    require_dxc!(dxc::loaded());
+    let given = match dxc::loaded() {
+        Ok(_) => (0, 1, 1),
+        Err(_) => (1, 0, 0),
+    };
     let gpu = Arc::new(gpu);
     for not_given in [false, true] {
         // Made first, so freed after the heaps.
@@ -5422,7 +5430,7 @@ fn a_stopped_wide_dispatch_teaches_its_program_the_commit_it_missed() {
             assert_ne!(dwords_at(target.address(), STORE_BYTES)[0], HEAP_SOURCE);
             assert_eq!(learned_given(&title), (0, 0, 0));
         } else {
-            assert_eq!(learned_given(&title), (0, 1, 1), "in its table");
+            assert_eq!(learned_given(&title), given);
             assert_eq!(
                 second,
                 Executed {
@@ -5493,9 +5501,20 @@ fn chain_title(
     heaps: &[Allocation],
     walked: &[Allocation],
 ) -> (Title, ViewHeap) {
+    chain_title_of(TitleHeaps::new(gpu.device().clone()), gpu, heaps, walked)
+}
+
+/// As [`chain_title`], over the title heaps `memory`.
+fn chain_title_of(
+    memory: TitleHeaps,
+    gpu: &Arc<GpuContext>,
+    heaps: &[Allocation],
+    walked: &[Allocation],
+) -> (Title, ViewHeap) {
     let Counts(heap_loads) = heap_loads();
     let chain = lowered_program(CHAIN, heap_loads.launch, vec![(0, 0)]);
-    let title = Title::of(gpu, chain, BTreeSet::new(), |dwords| dwords.fill(UNTOUCHED));
+    let fill = |dwords: &mut [u32]| dwords.fill(UNTOUCHED);
+    let title = Title::of_heaps(memory, gpu, chain, BTreeSet::new(), fill);
     let heap = clear_of_title(&title, heaps);
     let span = ViewHeap {
         start: heap.address(),
@@ -5731,11 +5750,24 @@ fn a_learned_commit_freed_and_mapped_again_reads_its_new_bytes() {
     assert!(stopped && ![0x11, 0x22].contains(&sum), "{sum:#x}");
 }
 
+/// The one page at `at`, page `page` of the pool, as the run tells the
+/// title's views.
+fn page_view(at: u64, page: u64) -> PoolView {
+    PoolView {
+        at,
+        len: ALLOCATION_BYTES as u64,
+        page,
+        writable: true,
+        gpu_visible: true,
+    }
+}
+
 /// What this proves (§12.4 step 123): a learned view of a pool page that
-/// lies under a region of the dispatch too is given as a region, as before
-/// the table, and never in it: a buffer bound for writing and one bound
-/// for reading alone would lie over the same bytes. A view of another page
-/// is read through the table.
+/// lies under a region of the dispatch too, a named slot's or one the heap
+/// records' walk gave, is given as a region, as before the table, and never
+/// in it: a buffer bound for writing and one bound for reading alone would
+/// lie over the same bytes. A view of another page is read through the
+/// table.
 #[test]
 fn a_learned_view_of_a_page_a_region_lies_over_is_a_region_too() {
     let _turn = turn();
@@ -5748,25 +5780,21 @@ fn a_learned_view_of_a_page_a_region_lies_over_is_a_region_too() {
     let target = Allocation::of(STORE_PATTERN);
     let heaps = [Allocation::of(0), Allocation::of(0)];
     let walked = [Allocation::of(OTHER_SOURCE), Allocation::of(OTHER_SOURCE)];
-    let views = [(); 2].map(|_| allocation_above_4_gib(0));
+    let views = [(); 3].map(|_| allocation_above_4_gib(0));
     let (title, span) = chain_title(&gpu, &heaps, &walked);
-    // One page each, told as the run tells the title's views; the first
-    // two are of one page.
-    for (view, page) in [&target, &views[0], &views[1]].into_iter().zip([7, 7, 8]) {
-        let told = PoolView {
-            at: view.address(),
-            len: ALLOCATION_BYTES as u64,
-            page,
-            writable: true,
-            gpu_visible: true,
-        };
-        title.heaps().pool_view(told).unwrap();
+    // The first view is of the named buffer's page, the second of the one
+    // the walk gives a region over, whichever of the two it is.
+    let told = [&target, &walked[0], &walked[1]];
+    for (view, page) in told.into_iter().chain(&views).zip([7, 8, 8, 7, 8, 9]) {
+        let view = page_view(view.address(), page);
+        title.heaps().pool_view(view).unwrap();
     }
-    let [alias, apart] = views.each_ref().map(Allocation::address);
-    write_link(alias, apart, 0x1000);
-    write_link(apart, 0, 0x234);
+    let [alias, walked_alias, apart] = views.each_ref().map(Allocation::address);
+    write_link(alias, walked_alias, 0x1000);
+    write_link(walked_alias, apart, 0x200);
+    write_link(apart, 0, 0x34);
     let list = || chain_list(&title, span, 0, alias, target.address());
-    for given in [(0, 0, 0), (1, 0, 0)] {
+    for given in [(0, 0, 0), (1, 0, 0), (3, 0, 0)] {
         let learning = title.execute(&list());
         assert!(learning.stops_reached >= 1, "{learning:?}");
         assert_eq!(learned_given(&title), given);
@@ -5774,7 +5802,134 @@ fn a_learned_view_of_a_page_a_region_lies_over_is_a_region_too() {
     let whole = title.execute(&list());
     assert_eq!(whole.stops_reached, 0, "{whole:?}");
     assert_eq!(dwords_at(target.address(), STORE_BYTES)[0], 0x1234);
-    assert_eq!(learned_given(&title), (2, 1, 1));
+    assert_eq!(learned_given(&title), (5, 1, 1));
+}
+
+/// A section of the title's page pool with views of one page of it each,
+/// above 4 GiB, as the run maps physical pages; unmapped and closed on
+/// drop, so made before the heaps that hold them.
+struct PoolSection {
+    handle: OsHandle,
+    /// Each view's page in the section, and where it is mapped.
+    views: Vec<(u64, *mut std::ffi::c_void)>,
+}
+
+impl PoolSection {
+    /// The pages of the section, in one chunk.
+    const PAGES: u64 = 4;
+    /// The number of its first page in the pool.
+    const FIRST: u64 = 1;
+
+    /// One with a view of each of `pages`.
+    fn of(pages: &[u64]) -> PoolSection {
+        let bytes = Self::PAGES * ALLOCATION_BYTES as u64;
+        let protect = PAGE_READWRITE | SEC_COMMIT;
+        // SAFETY: a new unnamed section, closed in `drop`.
+        let handle = unsafe {
+            let name = PCWSTR::null();
+            CreateFileMappingW(INVALID_HANDLE_VALUE, None, protect, 0, bytes as u32, name)
+        };
+        let handle = handle.unwrap();
+        let map = |page: u64, at: u64| {
+            let (from, at) = (page * ALLOCATION_BYTES as u64, Some(at as *const _));
+            // SAFETY: a view of pages of the section at a free address,
+            // unmapped in `drop`.
+            unsafe { MapViewOfFileEx(handle, FILE_MAP_WRITE, 0, from as u32, ALLOCATION_BYTES, at) }
+                .Value
+        };
+        let view = |&page: &u64| {
+            let at = (0..ADJACENT_TRIES as u64)
+                .map(|n| map(page, ABOVE_4_GIB + n * ABOVE_4_GIB_STEP))
+                .find(|at| !at.is_null());
+            (page, at.expect("room above 4 GiB"))
+        };
+        let views = pages.iter().map(view).collect();
+        PoolSection { handle, views }
+    }
+
+    /// Tells `heaps` of the section and its views.
+    fn tell(&self, heaps: &TitleHeaps) {
+        heaps.pool_section(Section {
+            first: Self::FIRST,
+            pages: Self::PAGES,
+            handle: self.handle.0 as usize,
+        });
+        for &(page, at) in &self.views {
+            let view = page_view(at as u64, Self::FIRST + page);
+            heaps.pool_view(view).unwrap();
+        }
+    }
+}
+
+impl Drop for PoolSection {
+    fn drop(&mut self) {
+        for &(_, at) in &self.views {
+            // SAFETY: a view made in `of`, no longer used.
+            unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: at }) }.unwrap();
+        }
+        // SAFETY: the section made in `of`, its views unmapped.
+        unsafe { CloseHandle(self.handle) }.unwrap();
+    }
+}
+
+/// What this proves (§12.4 step 123), with the title's page pool kept in
+/// card memory by chunk (`ANACONDA_POOL_VRAM`): a learned view is read from
+/// its chunk's twin, at the place of its page there and not at the twin's
+/// start. Then, in one host list, a dispatch reads the page through its
+/// table, the next writes it through another view of it, for which the
+/// chunk leaves card memory, and the third reads the bytes written, through
+/// a heap over the view alone.
+#[test]
+fn a_learned_view_is_read_at_its_page_of_its_pool_chunks_twin() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    require_dxc!(dxc::loaded());
+    let gpu = Arc::new(gpu);
+    // Made first, so freed after the heaps.
+    let targets = [Allocation::of(STORE_PATTERN), Allocation::of(STORE_PATTERN)];
+    let heaps = [Allocation::of(0), Allocation::of(0)];
+    let walked = [Allocation::of(OTHER_SOURCE), Allocation::of(OTHER_SOURCE)];
+    let other = allocation_above_4_gib(0);
+    let pool = PoolSection::of(&[2, 2]);
+    let memory = TitleHeaps::new(gpu.device().clone())
+        .with_pool_vram(true, None, true, Some(gpu.adapter().clone()))
+        .without_pool_trim_thread();
+    let (title, span) = chain_title_of(memory, &gpu, &heaps, &walked);
+    for allocation in targets.iter().chain([&other]) {
+        allocation.commit(title.heaps());
+    }
+    pool.tell(title.heaps());
+    let [read, other_view] = [0, 1].map(|n| pool.views[n].1 as u64);
+    write_link(read, 0, 0x11);
+    write_link(other.address(), 0, 0x22);
+    let twins = || {
+        let seen = title.heaps().counters().unwrap().pool.unwrap();
+        (seen.twin_chunks, seen.written_chunks)
+    };
+    let [before, after] = targets.each_ref().map(Allocation::address);
+    let sum = |at| dwords_at(at, STORE_BYTES)[0];
+    // Each commit is learned at a stop of its own.
+    for first in [read, other.address()] {
+        let learning = title.execute(&chain_list(&title, span, 3, first, before));
+        assert!(learning.stops_reached >= 1, "{learning:?}");
+    }
+    let whole = title.execute(&chain_list(&title, span, 3, read, before));
+    assert_eq!((whole.stops_reached, sum(before)), (0, 0x11), "{whole:?}");
+    assert_eq!(twins(), (1, 0), "read from the chunk's twin");
+    targets[0].fill(STORE_PATTERN);
+    let written = other_view + LINK_BYTES - 4;
+    let lists = [
+        chain_list(&title, span, 0, read, before),
+        chain_list(&title, span, 1, other.address(), written),
+        chain_list(&title, span, 2, read, after),
+    ];
+    let executed = title.execute_all(&lists.each_ref());
+    assert_eq!(executed.dispatches_made, 3, "{executed:?}");
+    assert_eq!(executed.stops_reached, 0, "{executed:?}");
+    assert_eq!((sum(before), sum(after)), (0x11, 0x22));
+    assert_eq!(twins(), (0, 1), "the write keeps the chunk in system RAM");
 }
 
 /// A made-up base above 4 GiB that no test commits, below every place one

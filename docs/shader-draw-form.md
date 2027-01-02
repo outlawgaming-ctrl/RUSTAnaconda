@@ -5598,15 +5598,16 @@ compute, and drawn from what the waves exported.
     cache goes cold once. The host takes a report only when a stop slot
     of a load not given counted (`not_given_stop_slots`), looks up the
     held commit there with its lock let go, and keeps up to 256
-    commits a program, four before step 123 (`LearnedCommits`, oldest
-    out). Not learned: not
-    dword-aligned, a high half of 0, inside a region given, in no held
-    commit. Later dispatches are given the program's learned commits,
-    never as a refusal: through the wide entry's table since step 123,
-    before it each as a region. One the table cannot give still takes a
-    region after the named buffers and before the walk (a learned commit
-    is known needed, the walk a guess); one past the
-    entry's regions sets `wants_more`, one no longer held is forgotten.
+    commits a program, four before step 123 and still where FXC compiled
+    its entry (`LearnedCommits`, oldest out). Not learned: not
+    dword-aligned, a high half of 0, inside a region or learned commit
+    given, in no held commit. Later dispatches are given the program's
+    learned commits, never as a refusal: through the wide entry's table
+    since step 123, before it, and still on an FXC entry, each as a region.
+    One the table cannot give still takes a region after the named buffers
+    and before the walk (a learned commit is known needed, the walk a
+    guess); one past the entry's regions sets `wants_more`, one no longer
+    held is forgotten.
     The walk's one-commit step is shared (`give_commit`). Counted:
     `Hatch::RegionLearnedFromStop` once per dispatch whose report was
     learned or replaced one; plain totals, checked at every execute
@@ -5616,10 +5617,11 @@ compute, and drawn from what the waves exported.
     D`, and the tables since step 123), D being what "widen a program
     to learn" would serve (not built: the run's programs are widened by the walk already).
     Line once a program and outcome: `compute program P: a wave was not
-    given 0x..: in held commit 0x..+0x.., learned (N of 256)` (or `known`,
-    `replaced the oldest`, `in no held commit`, `high half 0`, `not
-    dword-aligned`, `inside region R given`); made line `region N
-    0x..+0x.. learned from a stop`. `ANACONDA_LEARNED_REGIONS_NOT_GIVEN`
+    given 0x..: in held commit 0x..+0x.., learned (N of 256)`, of 4 on an
+    FXC entry (or `known`, `replaced the oldest`, `in no held commit`, `high
+    half 0`, `not dword-aligned`, `inside region R given`, `inside learned
+    commit 0x..+0x.. given`); made line `region N 0x..+0x.. learned from a
+    stop`. `ANACONDA_LEARNED_REGIONS_NOT_GIVEN`
     (Compare, deleted in step 5) gives none and counts no hatch; the
     reports and lines stay. Stores not given are not reported: no run
     asked for it. Cost before step 123, which says its own: on the
@@ -5636,7 +5638,7 @@ compute, and drawn from what the waves exported.
     wide dispatch (`ArgumentsRefusal::StopsRing` may come that much
     sooner). A learned commit never needed is kept until one past the
     most replaces it or the title frees it; it takes no region from the
-    walk since step 123. Not tested to fail
+    walk since step 123, unless the table cannot give it. Not tested to fail
     without it, by reasoning only: the `Tier::Wide` raise in `widen`
     and the `ANACONDA_WIDE_ENTRY_NOT_FIRST` branch. A fetch whose sum
     wraps the address space stops without calling `mem_dword`, so
@@ -6606,7 +6608,8 @@ compute, and drawn from what the waves exported.
     `[graphics] queue tile mappings:` line, and `PageMappingNotTiled`
     equal to the calls served.
     (67.5, first slice) Card-memory twins of title memory that only draws
-    read, behind `ANACONDA_VRAM_TWINS` (`Kind::Compare`, off; default on
+    read (and, since step 123, dispatches' tables of learned commits),
+    behind `ANACONDA_VRAM_TWINS` (`Kind::Compare`, off; default on
     and deleted at 67.7, in design step 9; design §2.2, §2.5). A held
     region that is a plain commit, write-watched, read by a draw (memory,
     second region or index buffer) and never given to a dispatch or named
@@ -10862,57 +10865,76 @@ compute, and drawn from what the waves exported.
 
      **The rule.** A program keeps up to 256 commits its stops named
      (`LEARNED_COMMITS_MOST`), the oldest replaced past them. Its wide entry
-     reads them through a table of 256 raw views after its eight regions,
-     for reading alone: a load no region gives, dword-aligned and with a
-     high half other than 0, is looked up in the table, sorted by base, in
-     eight halving steps, and read when it lies inside the one commit found.
-     Any other stops the wave and is reported, as before. The launch block
-     of a wide entry holds after the groups in x and y the count, 0 with
-     none, then each commit's base and dwords; an entry of three regions
-     and every graphics entry keep their text, their block and their pinned
-     digests. The wide entry's text grew, so its one pinned digest moved,
-     and each wide entry is compiled again once. A dispatch of three regions
-     or fewer takes the wide entry too when its table holds a commit
+     reads them through a table of 256 raw views after its eight regions, for
+     reading alone: a load no region gives, dword-aligned and with a high half
+     other than 0, is looked up in the table, sorted by base, in eight halving
+     steps, and read when it lies inside the one commit found. Any other stops
+     the wave and is reported, as before. The host looks for the descriptor of
+     an image the program names as the waves do: in the regions, then in the
+     table's commits, and a 32-bit address in the regions alone. The launch
+     block of a wide entry holds after the groups in x and y the count, 0 with
+     none, then each commit's base and dwords; an entry of three regions and
+     every graphics entry keep their text, their block and their pinned
+     digests. The wide entry's text grew, so its one pinned digest moved, and
+     each wide entry is compiled again once. A dispatch of three regions or
+     fewer takes the wide entry too when its table holds a commit
      (`entry_regions`), as the default entry has none.
 
-     The table is made at the dispatch, once, after its last region is
-     given: from the commits held now, each opened as a draw's regions are.
-     One the title freed is forgotten, and one it mapped again is read as it
-     is now; nothing frees or maps one before the GPU has read it, as for a
-     region. A commit that a region holds is not in the table. One that
-     shares a page of the pool with a region is not either, as the waves may
-     write that region: it takes a region as before this step, and where
-     none is free, or only the heap records' walk gave that region, it is
-     left out, which is said once a commit. So no buffer is bound for
-     writing and for reading over the same bytes in one dispatch. One of
-     2^27 dwords or more, past what one view holds, takes a region too.
-     A later dispatch of the list that writes a commit the table read
-     splits the list first, as it does after a draw's reads.
+     The table is made at the dispatch, once, after its last region is given:
+     from the commits held now, each opened as a draw's regions are. One the
+     title freed is forgotten, and one it mapped again is read as it is now;
+     nothing frees or maps one before the GPU has read it, as for a region. A
+     commit that a region holds is not in the table. One that shares a page of
+     the pool with a region is not either, as the waves may write that region:
+     it takes a region as before this step, looked for before the heap records'
+     walk and once more after it, for the regions the walk gave. Where none is
+     free, or only a region given in that last look lies over its page, it is
+     left out, which is said once a commit. So no buffer is bound for writing
+     and for reading over the same bytes in one dispatch. One of 2^27 dwords or
+     more, past what one view holds, takes a region too. A view of a pool page
+     is read where the page lies in the twin of its chunk, when the pool is
+     kept in card memory (step 67.11). A later dispatch of the list that writes
+     a commit the table read splits the list first, as it does after a draw's
+     reads.
 
      The views lie in the image heap, from the same count as the tables of
      images. With no room there the dispatch is refused
      (`ArgumentsRefusal::ImageHeap`), logged and counted as one whose images
-     find none; no view is written over before the GPU has run the execute.
-     The part of a table without a commit holds no view, which takes
-     resource binding tier 2 or more.
+     find none; no view is written over before the GPU has run the execute. The
+     part of a table without a commit holds no view, which takes resource
+     binding tier 2 or more.
+
+     A miss inside a commit of the table would be a fault of ours. It is
+     told as `inside learned commit 0x..+0x.. given` and teaches nothing.
+     The headers the waves search are made from the list that the report is
+     judged against.
 
      Only DXC takes such an array of buffers, and every entry goes to it by
      default. The table and its lookup stand under
      `#if __SHADER_TARGET_MAJOR >= 6`, so FXC still compiles the same text
-     without them: such an entry reads only the commits given as regions.
+     without them. The host keeps with a wide entry which of them compiled it
+     (`Pipeline::reads_learned`): for an FXC one it makes no table, keeps four
+     commits a program and gives each as a region, as before this step.
 
      An indirect mesh read says whether its counts were read after GPU
      work, and those have 32 log lines of their own: run 334 spent all 32
      in one frame on counts the CPU wrote.
 
-     **What stays refused:** a store or an atomic into a learned commit; an
-     address with a high half of 0, which names no one commit; one in no
-     held commit; a load not dword-aligned; and the loads of default
-     entries and of mesh, vertex and pixel waves, which learn nothing. The
-     first dispatch that meets a new commit still stops, and each stopped
-     dispatch teaches one. No new switch:
-     `ANACONDA_LEARNED_REGIONS_NOT_GIVEN` gives no table either. No new
-     hatch: each report that teaches counts `RegionLearnedFromStop`.
+     **What is newly refused:** a store or an atomic into a learned commit
+     that the table holds. Before, up to four learned commits were regions,
+     which a wave may write; now only those that take a region are. A wide
+     program that stores to a commit only its data names, learned from a
+     load there, could run before and now stops at every dispatch: a store not
+     given is not reported, so it teaches nothing. The culls store only to
+     buffers that their table slots name.
+
+     **What stays refused:** an address with a high half of 0, which names no
+     one commit; one in no held commit; a load not dword-aligned; and the loads
+     of default entries and of mesh, vertex and pixel waves, which learn
+     nothing. The first dispatch that meets a new commit still stops, and each
+     stopped dispatch teaches one. No new switch:
+     `ANACONDA_LEARNED_REGIONS_NOT_GIVEN` gives no table either. No new hatch:
+     each report that teaches counts `RegionLearnedFromStop`.
 
      **Cost.** On two synthetic wide entries the design compiled with DXC
      the table took the code from 157,912 to 177,568 bytes and the compile
@@ -10925,33 +10947,38 @@ compute, and drawn from what the waves exported.
      and a hundred commits may take several times that. If so, keep a
      program's views for the execute.
 
-     **Proof:** unit tested without the game: the 257th commit, the order,
-     the commits freed, too large, held by a region or over its pool page,
-     the walk's regions, the choice of entry, the block, the guard, and the
-     lines. On a software adapter in a container, with DXC: a dispatch
-     whose loads walk twelve commits stops at each in turn and then runs
-     whole with the right sum; a commit's first and last dword are read, and
-     a load past its end or with a high half of 0 stops; a dispatch that
-     writes a commit the table read splits the list once, and the next reads
-     the new bytes; a commit freed stops the wave, and one mapped again
-     gives its new bytes; a view over a region's pool page takes a region;
-     and a full image heap refuses the table. That adapter reads an address
-     all lanes share also in a branch no lane took, so an entry DXC made
-     faults there at a region not given, before this step too: one line of
-     the wide entry's text was changed for these runs. Each rule was seen
-     failing when taken out, but that a commit mapped again is opened anew,
-     which that adapter cannot show: two heaps over one address read the
-     same bytes. An image whose descriptor lies in a learned commit has no
-     test on an adapter. Not yet run on WARP. Not run in the game or on a
-     real card.
+     **Proof:** unit tested without the game: the 257th commit, the fifth where
+     the entry has no table, the order, the commits freed, too large, held by a
+     region or over its pool page, the walk's regions, a miss inside a commit
+     of the table, the choice of entry, the block, the guard, and the lines. On
+     a software adapter in a container, with DXC: a dispatch whose loads walk
+     twelve commits stops at each in turn and then runs whole with the right
+     sum; a commit's first and last dword are read, and a load past its end or
+     with a high half of 0 stops; a dispatch that writes a commit the table
+     read splits the list once, and the next reads the new bytes; a commit
+     freed stops the wave, and one mapped again gives its new bytes; a view
+     over a region's pool page takes a region, also where the walk gave that
+     region; a view is read at its page of its chunk's twin, and after a write
+     through another view of the page in the same list gives the bytes written;
+     and a full image heap refuses the table. With FXC, a dispatch is given the
+     commit it missed as a region. That adapter reads an address all lanes
+     share also in a branch no lane took, so an entry DXC made faults there at
+     a region not given, before this step too: one line of the wide entry's
+     text was changed for these runs. Each of these was seen failing with its
+     rule taken out, but that a commit mapped again is opened anew, which that
+     adapter cannot show: two heaps over one address read the same bytes. No
+     test has an image whose descriptor lies in a learned commit, a learned
+     commit that does not open, or the log lines of indirect mesh reads after
+     GPU work. Not yet run on WARP. Not run in the game or on a real card.
 
-     **To read from the next run:** `replaced` near 0 and `learned` level
-     after the first seconds (if `replaced` grows, 256 is too few); then no
-     new `a wave was not given` line for 653, 654, 655 and 657, and `no stop
-     reached` for each; `MeshIndirectStale` growing by almost nothing once
-     656, 658 and 659 are made, with no stopped wave among its first
-     stalers; indirect mesh reads `after GPU work` with counts that are not
-     0; the twins of pool pages and their bytes, 200 to 320 MiB more at a
-     guess, not the title heaps; `list splits`, 4 in run 334; the tables'
+     **To read from the next run:** `replaced` near 0 and `learned` level after
+     the first seconds (if `replaced` grows, 256 is too few); then no new `a
+     wave was not given` line for 653, 654, 655 and 657, and `no stop reached`
+     for each; `MeshIndirectStale` growing by almost nothing once 656, 658 and
+     659 are made, with no stopped wave among its first stalers; indirect mesh
+     reads `after GPU work` with counts that are not 0; any wide program whose
+     stop lines now name a store to memory it was not given; no `inside learned
+     commit` line; the twins of pool pages and their bytes, 200 to 320 MiB more
+     at a guess, not the title heaps; `list splits`, 4 in run 334; the tables'
      time beside the walks'; and, for the compute dispatches, the reason in
      program 1275's entry line past its `v_permlanex16_b32`.

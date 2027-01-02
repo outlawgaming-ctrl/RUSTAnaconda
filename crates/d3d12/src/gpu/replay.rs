@@ -317,9 +317,10 @@ pub trait Resolve: Send + Sync {
         let _ = (description, tier);
     }
 
-    /// The shader-visible heap that the tables of [`Arguments::images`] and
-    /// [`ComputeArguments::images`] lie in, set on each list when it
-    /// begins: a resolver that gives a table gives its heap.
+    /// The shader-visible heap that the tables of [`Arguments::images`],
+    /// [`ComputeArguments::images`] and [`ComputeArguments::learned`] lie
+    /// in, set on each list when it begins: a resolver that gives a table
+    /// gives its heap.
     fn image_heap(&self) -> Option<ID3D12DescriptorHeap> {
         None
     }
@@ -583,6 +584,10 @@ pub struct Pipeline {
     /// buffers (§12.4 step 36), bound with it; `None` for every other
     /// pipeline.
     pub tables: Option<ShapeTableBuffer>,
+    /// Whether its entry reads a program's learned commits through a table
+    /// ([`ComputeArguments::learned`]): a compute program's wide one
+    /// that DXC compiled, as FXC's text has none (§12.4 step 123).
+    pub reads_learned: bool,
 }
 
 /// A mesh pipeline's compute pipeline of its waves
@@ -1084,8 +1089,8 @@ impl Replayer {
     }
 
     /// Host lists split so far in the run, so a dispatch could write a
-    /// region its list's draws read, or a dispatch or draw had room in a
-    /// list.
+    /// region its list's draws, or a dispatch's table of learned commits,
+    /// read, or a dispatch or draw had room in a list.
     pub fn list_splits(&self) -> u64 {
         self.list_splits
     }
@@ -1759,9 +1764,9 @@ struct Recorder<'a> {
     /// 0 to 1 until a draw sets others.
     depth_bounds: [f32; 2],
     /// The title-memory addresses the open list's draws read through
-    /// (their memory regions and index buffers): each moves the buffer it
-    /// lies in out of the common state
-    /// ([`Recorder::split_before_writing`]).
+    /// (their memory regions and index buffers), and its dispatches by
+    /// their tables of learned commits: each moves the buffer it lies in
+    /// out of the common state ([`Recorder::split_before_writing`]).
     read: Vec<u64>,
     /// The pipelines the list names: a list holds no reference to them, so
     /// they are kept until the GPU has run it.
@@ -1866,10 +1871,11 @@ impl Recorder<'_> {
         self.list.clone().ok_or(Unresolved::Host)
     }
 
-    /// Closes and submits the open list when one of its draws read
-    /// `region`, so a dispatch writing it is recorded in a new list.
+    /// Closes and submits the open list when one of its draws, or one of
+    /// its dispatches by its table of learned commits, read `region`, so a
+    /// dispatch writing it is recorded in a new list.
     ///
-    /// Why: a draw's read promotes the buffer from the common state to
+    /// Why: such a read promotes the buffer from the common state to
     /// whichever read states its stages' accesses need, which the recorder
     /// does not know, while the dispatch's transition must name the state
     /// the buffer is in. Every buffer decays to the common state once the

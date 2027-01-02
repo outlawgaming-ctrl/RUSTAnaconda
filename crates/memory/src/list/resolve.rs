@@ -5564,7 +5564,7 @@ mod tests {
         let open = |at| held(at).map(|c| c.span()).ok_or("not held");
         let given = table_given(REGIONS[0]);
         let most = given.len() + RUN.len();
-        let taught = learned_regions(given, &learned, most, held, open, span);
+        let taught = learned_regions(given, &learned, true, most, held, open, span);
         let (walk, _) = walked(taught.given, &[heap_buffer(RUN[0].0, 0x4000)], most);
         assert_eq!(opened_for_records(&walk), RUN);
         assert_eq!(walk.ends, [WalkEnd::Whole]);

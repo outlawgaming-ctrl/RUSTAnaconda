@@ -706,16 +706,21 @@ impl HeldTwins {
 /// buffer it starts, its title address and its bytes.
 pub(crate) struct Opened {
     pub(crate) buffer: ID3D12Resource,
-    /// The buffer byte that holds the title's byte at `base`: 0 for every
-    /// buffer made today (a heap over the region, or its twin), kept so a
-    /// buffer that holds more than one region can answer for each (design
-    /// §2.1, docs/shader-draw-form.md §12.4 step 67.10).
+    /// The buffer byte that holds the title's byte at `base`: 0 in a heap
+    /// over the region or its twin; in the twin of a pool chunk, which
+    /// holds more than one region, where the region's first page lies
+    /// (design §2.1, docs/shader-draw-form.md §12.4 step 67.11).
     pub(crate) at: u64,
     pub(crate) base: u64,
     pub(crate) len: u64,
 }
 
 impl Opened {
+    /// The region's title address and bytes.
+    pub(crate) fn span(&self) -> (u64, u64) {
+        (self.base, self.len)
+    }
+
     /// The buffer byte that holds the title's byte at `address`, which
     /// lies in the region or at its end.
     pub(crate) fn offset(&self, address: u64) -> u64 {

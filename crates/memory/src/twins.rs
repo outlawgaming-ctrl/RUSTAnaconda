@@ -1,8 +1,10 @@
-//! Card-memory twins of title memory that only draws read, as pure logic
+//! Card-memory twins of title memory that the GPU only reads, as pure logic
 //! (docs/design.md §2.2, §2.5; docs/shader-draw-form.md §12.4 step 67.5).
 //!
 //! A held region the GPU only reads may get a twin: a buffer in card
-//! memory that draws bind in place of the buffer over the title's pages.
+//! memory that its readers bind in place of the buffer over the title's
+//! pages: draws, and dispatches whose tables of learned commits hold it
+//! (§12.4 step 123).
 //! The title's pages stay the truth. Before each execute, the pages the
 //! CPU wrote since the last copy (the OS's write watch lists them) are
 //! copied into the twin on the GPU.
@@ -41,9 +43,10 @@ pub const TWIN_RESERVE_BYTES: u64 = 1 << 30;
 /// How a region is used by GPU work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Use {
-    /// A draw reads it (memory, second region or index buffer).
+    /// A draw reads it (memory, second region or index buffer), or a
+    /// dispatch by its table of learned commits.
     Read,
-    /// A dispatch is given it, or a value write names it.
+    /// A dispatch is given it as a region, or a value write names it.
     Write,
 }
 
@@ -98,15 +101,15 @@ impl Kept {
 /// A region's twin, `T` its buffer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Twin<T> {
-    /// No draw has read it since it was opened.
+    /// Nothing has read it ([`Use::Read`]) since it was opened.
     #[default]
     None,
-    /// A draw read it: the next execute makes its twin.
+    /// It was read: the next execute makes its twin.
     Wanted,
-    /// Draws bind this twin.
+    /// Its readers bind this twin.
     Made(T),
-    /// The GPU writes it and no draw has read it: not counted until one
-    /// does, as only a region draws read is a twin's to keep.
+    /// The GPU writes it and nothing has read it: not counted until
+    /// something does, as only a region that is read is a twin's to keep.
     Written,
     /// It keeps the in-place path while it is held.
     Never(Kept),
@@ -168,7 +171,7 @@ impl<T: Clone> Twin<T> {
 
     /// Keeps the region in RAM for `why`, retiring its twin. A region kept
     /// already keeps its first reason, and is not said again. A GPU write
-    /// of a region no draw read is only remembered ([`Twin::Written`]).
+    /// of a region nothing read is only remembered ([`Twin::Written`]).
     pub fn keep(&mut self, why: Kept) -> Bound<T> {
         match (why, &*self) {
             (_, Twin::Never(_)) => return Bound::nothing(),

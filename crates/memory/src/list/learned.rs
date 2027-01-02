@@ -5,10 +5,10 @@
 //! [`LEARNED_COMMITS_MOST`] of them a program ([`LearnedCommits`]). The
 //! program's later dispatches read them through a table of views after
 //! their regions ([`learned_table`]), so they take no region of the eight.
-//! One the table cannot hold is given a region, as before step 123
-//! ([`learned_regions`]), after the named buffers' and before a heap
-//! record's walk: a learned commit is one a wave is known to have needed,
-//! the walk a guess. Pure logic, tested headless.
+//! One the table cannot hold, and each of an entry with no table, is given
+//! a region, as before step 123 ([`learned_regions`]), after the named
+//! buffers' and before a heap record's walk: a learned commit is one a wave
+//! is known to have needed, the walk a guess. Pure logic, tested headless.
 
 use super::resolve::{give_commit, region_holds, CommitGiven, GivenRegion, OpenedFor};
 use crate::StageTime;
@@ -22,6 +22,10 @@ use std::time::Duration;
 // shortcut: 1.6 times the 164 heaps run 330 had open at its end, not a
 // measured need; raise it when `replaced` grows in a run.
 pub const LEARNED_COMMITS_MOST: usize = 256;
+
+/// The most kept a program whose wide entry has no table, as FXC compiled
+/// it: each takes a region of the eight, so a few, as before step 123.
+const LEARNED_REGIONS_MOST: usize = 4;
 
 /// The bytes from which a commit takes a region and no view: a view of a
 /// buffer holds at most 2^27 dwords (D3D12's
@@ -61,6 +65,26 @@ impl HeldCommit {
     }
 }
 
+/// What a dispatch on a wide entry was given, base and bytes each, which
+/// the address its waves report is judged against.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Given {
+    /// Its regions.
+    pub regions: Vec<(u64, u64)>,
+    /// The learned commits of its table; `None` on an entry with no table.
+    pub table: Option<Vec<(u64, u64)>>,
+}
+
+impl Given {
+    /// The most commits kept for its program.
+    pub fn most_kept(&self) -> usize {
+        match self.table {
+            Some(_) => LEARNED_COMMITS_MOST,
+            None => LEARNED_REGIONS_MOST,
+        }
+    }
+}
+
 /// What a reported address taught its program ([`LearnedCommits::missed`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Miss {
@@ -79,6 +103,8 @@ pub enum Miss {
     Unaligned,
     /// Inside this region the dispatch was given: not a missing region.
     InGiven(usize),
+    /// Inside this learned commit its table held: not a missing one.
+    InTable((u64, u64)),
 }
 
 impl Miss {
@@ -102,17 +128,17 @@ impl LearnedCommits {
         LearnedCommits::default()
     }
 
-    /// What `address`, reported by a stopped dispatch of `program` given
-    /// the regions `given` (base and bytes each), teaches it: not
-    /// dword-aligned, a high half of 0, inside a given region, or in no
-    /// held commit (`commit_of`, asked at most once) teaches nothing; else
-    /// the held commit there is kept for the program, the oldest replaced
-    /// past [`LEARNED_COMMITS_MOST`].
+    /// What `address`, reported by a stopped dispatch of `program` that
+    /// was `given` this, teaches it: not dword-aligned, a high half of 0,
+    /// inside a region or a learned commit given, or in no held commit
+    /// (`commit_of`, asked at most once) teaches nothing; else the held
+    /// commit there is kept for the program, the oldest replaced past
+    /// [`Given::most_kept`].
     pub fn missed(
         &mut self,
         program: usize,
         address: u64,
-        given: &[(u64, u64)],
+        given: &Given,
         commit_of: impl FnOnce(u64) -> Option<(u64, u64)>,
     ) -> Miss {
         if address % DWORD_ALIGN != 0 {
@@ -121,11 +147,12 @@ impl LearnedCommits {
         if address >> u32::BITS == 0 {
             return Miss::LowHalf;
         }
-        if let Some(region) = given
-            .iter()
-            .position(|&(base, len)| address >= base && address - base < len)
-        {
+        let holds = |&span: &(u64, u64)| region_holds(span, address, 1);
+        if let Some(region) = given.regions.iter().position(holds) {
             return Miss::InGiven(region);
+        }
+        if let Some(&commit) = given.table.iter().flatten().find(|span| holds(span)) {
+            return Miss::InTable(commit);
         }
         let Some(commit) = commit_of(address) else {
             return Miss::Unheld;
@@ -134,7 +161,7 @@ impl LearnedCommits {
         if kept.contains(&commit.0) {
             return Miss::Known(commit);
         }
-        let full = kept.len() >= LEARNED_COMMITS_MOST;
+        let full = kept.len() >= given.most_kept();
         if full {
             kept.remove(0);
         }
@@ -192,18 +219,21 @@ pub struct LearnedGiven<R> {
     pub wants_more: bool,
 }
 
-/// The regions a dispatch is given for those of its program's learned
-/// `commits` ([`held_commits`]) its table cannot hold, after `given`, its
-/// tables', view heap's and named buffers', at most `most` in all: one too
-/// large for a view, and one that shares a pool page with a region of
-/// `given`, which the waves may write while the table is bound for reading
-/// alone. Each that no given region holds gets the region `open` gives
-/// there ([`OpenedFor::Learned`]). Never refused: one past `most` sets
+/// The regions a dispatch is given for its program's learned `commits`
+/// ([`held_commits`]), after `given`, its tables', view heap's and named
+/// buffers', at most `most` in all: for every one where its entry has no
+/// `table`, else for those the table cannot hold: one too large for a view,
+/// and one that shares a pool page with a region of `given`, which the
+/// waves may write while the table is bound for reading alone. Each that no
+/// given region holds gets the region `open` gives there
+/// ([`OpenedFor::Learned`]). Never refused: one past `most` sets
 /// `wants_more`, one not opened is left out. `held` gives the commit at an
-/// address; at most one `open` a commit.
+/// address; at most one `open` a commit. Asked again after the heap
+/// records' walk, for those that share a page with a region the walk gave.
 pub fn learned_regions<R, E>(
     mut given: Vec<GivenRegion<R>>,
     commits: &[HeldCommit],
+    table: bool,
     most: usize,
     held: impl Fn(u64) -> Option<HeldCommit>,
     mut open: impl FnMut(u64) -> Result<R, E>,
@@ -215,7 +245,7 @@ pub fn learned_regions<R, E>(
         .filter_map(|g| held(span(&g.region).0))
         .collect();
     let to_region = |commit: &&HeldCommit| {
-        !commit.fits_view() || named.iter().any(|region| region.shares_pages(commit))
+        !table || !commit.fits_view() || named.iter().any(|region| region.shares_pages(commit))
     };
     for commit in commits.iter().filter(to_region) {
         let (held, opened_for) = (|at| held(at).is_some(), OpenedFor::Learned);
@@ -262,11 +292,12 @@ pub fn learned_table(commits: Vec<HeldCommit>, given: &[HeldCommit]) -> LearnedT
 }
 
 /// The once-a-program-and-outcome line on a reported `address` and what
-/// it taught ([`Miss`]); `kept` is the program's commits after it.
-pub fn miss_line(address: u64, miss: Miss, kept: usize) -> String {
+/// it taught ([`Miss`]); `kept` is the program's commits after it, of at
+/// most `most`.
+pub fn miss_line(address: u64, miss: Miss, kept: usize, most: usize) -> String {
     let what = match miss {
         Miss::Learned((base, len)) => {
-            format!("in held commit {base:#x}+{len:#x}, learned ({kept} of {LEARNED_COMMITS_MOST})")
+            format!("in held commit {base:#x}+{len:#x}, learned ({kept} of {most})")
         }
         Miss::Known((base, len)) => format!("in held commit {base:#x}+{len:#x}, known"),
         Miss::Replaced((base, len)) => {
@@ -276,6 +307,7 @@ pub fn miss_line(address: u64, miss: Miss, kept: usize) -> String {
         Miss::LowHalf => "high half 0".to_string(),
         Miss::Unaligned => "not dword-aligned".to_string(),
         Miss::InGiven(region) => format!("inside region {region} given"),
+        Miss::InTable((base, len)) => format!("inside learned commit {base:#x}+{len:#x} given"),
     };
     format!("a wave was not given {address:#x}: {what}")
 }
@@ -298,7 +330,7 @@ pub struct LearnedCounts {
     /// Reports that taught a program a commit in place of its oldest.
     pub replaced: u64,
     /// Reports that taught nothing: in no held commit, a high half of 0,
-    /// not dword-aligned, or inside a region given.
+    /// not dword-aligned, or inside a region or learned commit given.
     pub not_learnable: u64,
     /// Made dispatches on a default entry that reached a stop for a load
     /// not given: what widening a program to learn would serve.
@@ -312,9 +344,11 @@ impl LearnedCounts {
             Miss::Learned(_) => self.learned += 1,
             Miss::Replaced(_) => self.replaced += 1,
             Miss::Known(_) => {}
-            Miss::Unheld | Miss::LowHalf | Miss::Unaligned | Miss::InGiven(_) => {
-                self.not_learnable += 1
-            }
+            Miss::Unheld
+            | Miss::LowHalf
+            | Miss::Unaligned
+            | Miss::InGiven(_)
+            | Miss::InTable(_) => self.not_learnable += 1,
         }
     }
 
@@ -372,17 +406,25 @@ mod tests {
         (at >= COMMIT.0 && at < COMMIT.0 + COMMIT.1).then_some(COMMIT)
     }
 
+    /// A dispatch given `regions` and, in its table, `table`.
+    fn given(regions: &[(u64, u64)], table: &[(u64, u64)]) -> Given {
+        Given {
+            regions: regions.to_vec(),
+            table: Some(table.to_vec()),
+        }
+    }
+
     #[test]
     fn an_address_in_a_held_commit_teaches_it_once() {
         let mut learned = LearnedCommits::new();
         let at = COMMIT.0 + 0x40;
         assert_eq!(
-            learned.missed(7, at, &[GIVEN], commit_at),
+            learned.missed(7, at, &given(&[GIVEN], &[]), commit_at),
             Miss::Learned(COMMIT)
         );
         assert_eq!(learned.of(7), [COMMIT.0]);
         assert_eq!(
-            learned.missed(7, at + 4, &[GIVEN], commit_at),
+            learned.missed(7, at + 4, &given(&[GIVEN], &[]), commit_at),
             Miss::Known(COMMIT)
         );
         assert_eq!(learned.of(7), [COMMIT.0]);
@@ -394,22 +436,29 @@ mod tests {
     fn an_address_that_names_no_one_commit_teaches_nothing_and_asks_no_lookup() {
         let mut learned = LearnedCommits::new();
         let never = |_| -> Option<(u64, u64)> { panic!("no lookup") };
-        assert_eq!(learned.missed(1, COMMIT.0 + 2, &[], never), Miss::Unaligned);
-        assert_eq!(learned.missed(1, 0x40, &[], never), Miss::LowHalf);
-        assert_eq!(
-            learned.missed(1, GIVEN.0 + GIVEN.1 - 4, &[COMMIT, GIVEN], never),
-            Miss::InGiven(1)
-        );
-        assert_eq!(
-            learned.missed(1, GIVEN.0 + GIVEN.1, &[GIVEN], |_| None),
-            Miss::Unheld,
-            "one past a given region is not inside it"
-        );
+        let none = Given::default();
+        let unaligned = learned.missed(1, COMMIT.0 + 2, &none, never);
+        assert_eq!(unaligned, Miss::Unaligned);
+        assert_eq!(learned.missed(1, 0x40, &none, never), Miss::LowHalf);
+        let last = GIVEN.0 + GIVEN.1 - 4;
+        let in_region = learned.missed(1, last, &given(&[COMMIT, GIVEN], &[]), never);
+        assert_eq!(in_region, Miss::InGiven(1));
+        // In a commit its table held: our fault, not one to learn.
+        let in_table = learned.missed(1, last, &given(&[COMMIT], &[GIVEN]), never);
+        assert_eq!(in_table, Miss::InTable(GIVEN));
+        for past in [given(&[GIVEN], &[]), given(&[], &[GIVEN])] {
+            assert_eq!(
+                learned.missed(1, last + 4, &past, |_| None),
+                Miss::Unheld,
+                "one past what was given is not inside it"
+            );
+        }
         assert!(learned.of(1).is_empty());
         for miss in [
             Miss::Unaligned,
             Miss::LowHalf,
             Miss::InGiven(0),
+            Miss::InTable(GIVEN),
             Miss::Unheld,
         ] {
             assert!(!miss.taught(), "{miss:?}");
@@ -418,22 +467,25 @@ mod tests {
 
     #[test]
     fn past_the_most_the_oldest_commit_is_replaced() {
-        assert_eq!(LEARNED_COMMITS_MOST, 256, "more than four");
-        let mut learned = LearnedCommits::new();
         let commit = |n: u64| (COMMIT.0 + n * COMMIT.1, COMMIT.1);
-        for n in 0..LEARNED_COMMITS_MOST as u64 {
-            let miss = learned.missed(3, commit(n).0, &[], |_| Some(commit(n)));
-            assert_eq!(miss, Miss::Learned(commit(n)));
+        // Four where each takes a region, as before step 123.
+        for (given, most) in [(given(&[], &[]), 256), (Given::default(), 4)] {
+            assert_eq!(given.most_kept(), most);
+            let mut learned = LearnedCommits::new();
+            for n in 0..most as u64 {
+                let miss = learned.missed(3, commit(n).0, &given, |_| Some(commit(n)));
+                assert_eq!(miss, Miss::Learned(commit(n)));
+            }
+            let last = most as u64;
+            let miss = learned.missed(3, commit(last).0, &given, |_| Some(commit(last)));
+            assert_eq!(miss, Miss::Replaced(commit(last)));
+            let kept: Vec<u64> = (1..=last).map(|n| commit(n).0).collect();
+            assert_eq!(learned.of(3), kept, "the oldest out, the newest last");
+            learned.forget(3, commit(2).0);
+            learned.forget(9, commit(2).0);
+            assert_eq!(learned.of(3).len(), most - 1);
+            assert!(!learned.of(3).contains(&commit(2).0));
         }
-        let last = LEARNED_COMMITS_MOST as u64;
-        let miss = learned.missed(3, commit(last).0, &[], |_| Some(commit(last)));
-        assert_eq!(miss, Miss::Replaced(commit(last)));
-        let kept: Vec<u64> = (1..=last).map(|n| commit(n).0).collect();
-        assert_eq!(learned.of(3), kept, "the oldest out, the newest last");
-        learned.forget(3, commit(2).0);
-        learned.forget(9, commit(2).0);
-        assert_eq!(learned.of(3).len(), LEARNED_COMMITS_MOST - 1);
-        assert!(!learned.of(3).contains(&commit(2).0));
     }
 
     /// A region's span: the test's regions are their spans.
@@ -494,7 +546,7 @@ mod tests {
         ];
         let learned = &held[..4];
         let open = |at| among(&held)(at).map(|c| c.span()).ok_or(());
-        let got = learned_regions(table(), learned, 8, among(&held), open, span);
+        let got = learned_regions(table(), learned, true, 8, among(&held), open, span);
         let spans: Vec<_> = got.given.iter().map(|g| (g.region, g.opened_for)).collect();
         assert_eq!(
             spans,
@@ -512,17 +564,22 @@ mod tests {
         assert!(made.aliased.is_empty());
         // Two regions at most: the second large one does not fit, and no
         // view can hold it.
-        let got = learned_regions(table(), learned, most, among(&held), open, span);
+        let got = learned_regions(table(), learned, true, most, among(&held), open, span);
         assert_eq!((got.given.len(), got.regions, got.wants_more), (2, 1, true));
         let made = learned_table(learned.to_vec(), &given[..2]);
         assert_eq!(made.commits, held[..2]);
         // One not opened is left out, never refused.
         let shut = |_| Err::<(u64, u64), _>(());
-        let got = learned_regions(table(), learned, 8, among(&held), shut, span);
+        let got = learned_regions(table(), learned, true, 8, among(&held), shut, span);
         assert_eq!(
             (got.given.len(), got.regions, got.wants_more),
             (1, 0, false)
         );
+        // An entry with no table is given each as a region.
+        let got = learned_regions(table(), learned, false, 8, among(&held), open, span);
+        let spans = got.given.iter().map(|g| g.region);
+        assert!(spans.skip(1).eq(learned.iter().map(HeldCommit::span)));
+        assert_eq!((got.regions, got.wants_more), (4, false));
     }
 
     #[test]
@@ -550,7 +607,7 @@ mod tests {
         }];
         let open = |at| among(&held)(at).map(|c| c.span()).ok_or(());
         let learned = &held[1..];
-        let got = learned_regions(given.clone(), learned, 8, among(&held), open, span);
+        let got = learned_regions(given.clone(), learned, true, 8, among(&held), open, span);
         let last = got.given.last().unwrap();
         assert_eq!(
             (got.regions, last.region, last.opened_for),
@@ -558,7 +615,7 @@ mod tests {
         );
         // No region free for it: not in the table either, as the dispatch
         // may write its page by the region's name.
-        let got = learned_regions(given, learned, 1, among(&held), open, span);
+        let got = learned_regions(given, learned, true, 1, among(&held), open, span);
         assert!(got.regions == 0 && got.wants_more);
         let made = learned_table(learned.to_vec(), &[named]);
         assert_eq!((made.commits, made.aliased), (vec![apart], vec![alias]));
@@ -568,16 +625,20 @@ mod tests {
     fn the_lines_say_what_each_report_taught() {
         let at = COMMIT.0 + 0x40;
         assert_eq!(
-            miss_line(at, Miss::Learned(COMMIT), 2),
+            miss_line(at, Miss::Learned(COMMIT), 2, LEARNED_COMMITS_MOST),
             "a wave was not given 0x200000040: in held commit 0x200000000+0x100000, learned (2 of 256)"
         );
         assert_eq!(
-            miss_line(at, Miss::Replaced(COMMIT), 4),
+            miss_line(at, Miss::Replaced(COMMIT), 4, 4),
             "a wave was not given 0x200000040: in held commit 0x200000000+0x100000, replaced the oldest"
         );
         assert_eq!(
-            miss_line(at, Miss::InGiven(3), 0),
+            miss_line(at, Miss::InGiven(3), 0, 4),
             "a wave was not given 0x200000040: inside region 3 given"
+        );
+        assert_eq!(
+            miss_line(at, Miss::InTable(COMMIT), 1, LEARNED_COMMITS_MOST),
+            "a wave was not given 0x200000040: inside learned commit 0x200000000+0x100000 given"
         );
         let mut counts = LearnedCounts {
             given: 5,
@@ -589,7 +650,7 @@ mod tests {
             Miss::Known(COMMIT),
             Miss::Replaced(COMMIT),
             Miss::Unheld,
-            Miss::LowHalf,
+            Miss::InTable(COMMIT),
         ] {
             counts.add(miss);
         }

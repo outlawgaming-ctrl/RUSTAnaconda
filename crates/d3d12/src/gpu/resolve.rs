@@ -164,7 +164,7 @@ use anaconda_memory::list::evidence::{
     HEAP_RECORD_DWORDS,
 };
 use anaconda_memory::list::learned::{
-    held_commits, learned_regions, learned_table, miss_line, HeldCommit, LearnedCommits,
+    held_commits, learned_regions, learned_table, miss_line, Given, HeldCommit, LearnedCommits,
     LearnedCounts, LEARNED_COMMITS_MOST,
 };
 use anaconda_memory::list::replay::{
@@ -1139,7 +1139,7 @@ impl DrawResolver {
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_SRV {
                         FirstElement: commit.at / DWORD_BYTES,
-                        NumElements: commit_region(commit).dwords,
+                        NumElements: commit_region(commit.span()).dwords,
                         StructureByteStride: 0,
                         Flags: D3D12_BUFFER_SRV_FLAG_RAW,
                     },
@@ -1553,7 +1553,8 @@ impl DrawResolver {
     /// is over 4 GiB.
     fn read_region(&self, address: u64) -> Result<ReadRegion, RegionRefusal> {
         let opened = self.read_opened(address)?;
-        Ok((opened.gpu_address(opened.base), commit_region(&opened)))
+        let at = opened.gpu_address(opened.base);
+        Ok((at, commit_region(opened.span())))
     }
 
     /// As [`DrawResolver::read_region`], with its buffer.
@@ -1737,10 +1738,10 @@ fn written_span(region: &WritableRegion) -> (u64, u64) {
     (region.base, region.len)
 }
 
-/// The header of `opened`, which is not over 4 GiB
+/// The header of the commit at `base`, `len` bytes and not over 4 GiB
 /// ([`DrawResolver::read_opened`]).
-fn commit_region(opened: &Opened) -> Region {
-    let (base, dwords) = (opened.base, region_dwords(opened.len).unwrap_or(0));
+fn commit_region((base, len): (u64, u64)) -> Region {
+    let dwords = region_dwords(len).unwrap_or(0);
     Region { base, dwords }
 }
 
@@ -2144,17 +2145,15 @@ struct StopReport {
     program: usize,
     /// The slots that count a load not given.
     not_given: Arc<[usize]>,
-    /// Whether its entry is wide, so the piece holds [`MISS_DWORDS`] after
-    /// its slots: the flag, then the address's low and high halves.
-    wide: bool,
-    /// The regions it was given, then its learned commits, base and bytes,
-    /// when wide; else none.
-    given: Vec<(u64, u64)>,
+    /// What it was given, when its entry is wide, so that the piece holds
+    /// [`MISS_DWORDS`] after its slots: the flag, then the address's low
+    /// and high halves; else `None`.
+    given: Option<Given>,
 }
 
-/// A reported address: its program, the address, and the regions and
-/// learned commits its dispatch was given, base and bytes.
-type Reported = (usize, u64, Vec<(u64, u64)>);
+/// A reported address: its program, the address, and what its dispatch was
+/// given.
+type Reported = (usize, u64, Given);
 
 /// The address a report's [`MISS_DWORDS`] hold, if a wave wrote one.
 fn reported_address(miss: &[u32]) -> Option<u64> {
@@ -2772,6 +2771,11 @@ impl Resolve for DrawResolver {
             let held = self.held.lock().unwrap();
             held_commits(&learned, |at| held.commit_of(at))
         };
+        // A program learns only once its wide entry is made, so here the
+        // entry that will read them is known.
+        let reads_learned =
+            |wide: &Option<Pipeline>| wide.as_ref().is_some_and(|w| w.reads_learned);
+        let in_table = reads_learned(&wide);
         // The heap records at the root constants' indexes, read once a
         // dispatch, before any attempt (docs/shader-draw-form.md §12.4
         // step 52).
@@ -2853,27 +2857,36 @@ impl Resolve for DrawResolver {
             // commits each heap record's buffer runs through, never
             // refused; each lookup takes the held lock alone, as each open
             // does (docs/shader-draw-form.md §12.4 steps 56, 123 and 52).
-            // Both are timed as the walk.
+            // All are timed as the walk.
             let walking = Instant::now();
-            let mut taught = learned_regions(
-                given,
-                &learned,
-                most,
-                |at| self.held.lock().unwrap().commit_of(at),
-                |at| self.heap_record_region(at),
-                written_span,
-            );
-            let given = std::mem::take(&mut taught.given);
-            let given = heap_record_regions(
-                given,
+            let learned_given = |given| {
+                learned_regions(
+                    given,
+                    &learned,
+                    in_table,
+                    most,
+                    |at| self.held.lock().unwrap().commit_of(at),
+                    |at| self.heap_record_region(at),
+                    written_span,
+                )
+            };
+            let mut taught = learned_given(given);
+            let mut walk = heap_record_regions(
+                std::mem::take(&mut taught.given),
                 &heap_buffers,
                 most,
                 |at| self.held.lock().unwrap().region_of(at).is_some(),
                 |at| self.heap_record_region(at),
                 written_span,
             );
+            // Once more, for those that share a pool page with a region the
+            // walk gave, which the table cannot hold either.
+            let after_walk = learned_given(std::mem::take(&mut walk.given));
+            walk.given = after_walk.given;
+            taught.regions += after_walk.regions;
+            taught.wants_more |= after_walk.wants_more;
             heap_walked.set(heap_walked.get() + walking.elapsed());
-            Ok((buffers, address, given, passed_over, taught))
+            Ok((buffers, address, walk, passed_over, taught))
         };
         // The slots read as no buffer lift a slot read that holds no buffer
         // view, or a region opened for a buffer view in one; not a table
@@ -2969,12 +2982,12 @@ impl Resolve for DrawResolver {
         let (base, len) = (given[0].region.base, given[0].region.len);
         // Once, after the last region is given: a commit in both would be
         // bound for writing and for reading in one dispatch.
+        let in_table = reads_learned(&wide);
         let tabling = Instant::now();
-        let table = match wide {
-            Some(_) if !learned.is_empty() => {
-                self.learned_opened(Subject::Program(program), learned, &given)
-            }
-            _ => Vec::new(),
+        let table = if in_table && !learned.is_empty() {
+            self.learned_opened(Subject::Program(program), learned, &given)
+        } else {
+            Vec::new()
         };
         let mut tabled = tabling.elapsed();
         // A dispatch that fits in three regions and reads no learned commit
@@ -3001,9 +3014,17 @@ impl Resolve for DrawResolver {
             .collect();
         let groups = groups_in_all(dispatch.groups).ok_or(Unresolved::ComputeGroups)?;
         let what = Subject::Program(program);
+        // The headers the waves search are made from what a stop's report
+        // is judged against, so neither holds a commit the other does not.
+        let told = Given {
+            regions: given.iter().map(|g| written_span(&g.region)).collect(),
+            table: in_table.then(|| table.iter().map(Opened::span).collect()),
+        };
+        let read: Vec<_> = (told.table.iter().flatten())
+            .map(|&span| commit_region(span))
+            .collect();
         // The waves load a T#'s address through the table too, where no
         // region gives it; only a region answers a 32-bit address.
-        let read: Vec<_> = table.iter().map(commit_region).collect();
         let images = self.images(
             what,
             &facts.images,
@@ -3156,15 +3177,7 @@ impl Resolve for DrawResolver {
             report: Some(StopReport {
                 program,
                 not_given: facts.not_given_stops.clone(),
-                wide,
-                given: match wide {
-                    true => given
-                        .iter()
-                        .map(|g| (g.region.base, g.region.len))
-                        .chain(table.iter().map(|commit| (commit.base, commit.len)))
-                        .collect(),
-                    false => Vec::new(),
-                },
+                given: wide.then_some(told),
             }),
             targets: None,
             first_made: false,
@@ -3397,14 +3410,14 @@ impl Resolve for DrawResolver {
             let report = draw.report.as_ref().filter(|report| {
                 (report.not_given.iter()).any(|&slot| counts.get(slot).is_some_and(|&c| c != 0))
             });
-            match report {
-                Some(report) if report.wide => {
+            match report.map(|report| (report.program, &report.given)) {
+                Some((program, Some(given))) => {
                     let at = draw.at + slots as u64 * DWORD_BYTES;
                     if let Some(address) = reported_address(&inner.stops.read(at, MISS_DWORDS)) {
-                        misses.push((report.program, address, report.given.clone()));
+                        misses.push((program, address, given.clone()));
                     }
                 }
-                Some(_) => inner.learned_counts.default_stopped += 1,
+                Some((_, None)) => inner.learned_counts.default_stopped += 1,
                 None => {}
             }
             let lines = draw.reached(&counts);
@@ -3477,7 +3490,7 @@ impl Resolve for DrawResolver {
 
 impl DrawResolver {
     /// Learns the held commit at each address `misses` reported, by its
-    /// program and the regions its dispatch was given
+    /// program and what its dispatch was given
     /// (docs/shader-draw-form.md §12.4 step 56): one held lookup each,
     /// with `inner` let go; a line once a program and outcome. Takes the
     /// held lock, then `inner`, never both.
@@ -3506,7 +3519,7 @@ impl DrawResolver {
                 eprintln!(
                     "[graphics] resolve: {}: {}",
                     Subject::Program(program),
-                    miss_line(address, miss, kept)
+                    miss_line(address, miss, kept, given.most_kept())
                 );
             }
         }

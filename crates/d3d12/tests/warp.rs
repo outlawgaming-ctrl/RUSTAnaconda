@@ -648,6 +648,7 @@ impl Resolve for Fixed {
                 waited: true,
                 waves: None,
                 tables: None,
+                reads_learned: false,
             })
             .ok_or(Unresolved::Pipeline)
     }

@@ -815,11 +815,11 @@ pub struct Executed {
     /// (`Hatch::RegionLearnedFromStop`, docs/shader-draw-form.md §12.4
     /// step 56), reported with the next execute as `stops_reached` is.
     pub regions_learned_from_stop: u64,
-    /// Title regions that draws read kept in system RAM since the last
-    /// execute, with `ANACONDA_VRAM_TWINS` on, for the card's budget or a
-    /// refused buffer (`Hatch::TwinSpilled`, docs/shader-draw-form.md
-    /// §12.4 step 67.5). Kept after a host failure: decided at a use, not
-    /// by the work.
+    /// Title regions that draws, or dispatches' tables of learned commits,
+    /// read, kept in system RAM since the last execute, with
+    /// `ANACONDA_VRAM_TWINS` on, for the card's budget or a refused buffer
+    /// (`Hatch::TwinSpilled`, docs/shader-draw-form.md §12.4 step 67.5).
+    /// Kept after a host failure: decided at a use, not by the work.
     pub twins_spilled: u64,
     /// As [`Self::twins_spilled`], for regions the OS does not
     /// write-watch (`Hatch::TwinNotWatched`).

@@ -1348,13 +1348,17 @@ enum Computed {
 /// A compute entry's pipeline state, or why it has none.
 type ComputeState = Result<ID3D12PipelineState, String>;
 
+/// A wide entry's pipeline state with whether DXC compiled it, so that it
+/// reads learned commits ([`Pipeline::reads_learned`]), or why it has none.
+type WideState = Result<(ID3D12PipelineState, bool), String>;
+
 /// A compute program's wide entry ([`DrawPipelines::widen`]).
 enum Wide {
     /// Being lowered, compiled and made on a worker, with its job's mark
     /// and when it was asked for.
-    Compiling(Receiver<ComputeState>, Urgent, Instant),
-    /// Its pipeline state, or none (logged once).
-    Made(Option<ID3D12PipelineState>),
+    Compiling(Receiver<WideState>, Urgent, Instant),
+    /// What it was made into, or none (logged once).
+    Made(Option<(ID3D12PipelineState, bool)>),
 }
 
 impl DrawPipelines {
@@ -1810,6 +1814,7 @@ impl DrawPipelines {
             waited: n >= made_before || let_go,
             waves,
             tables: None,
+            reads_learned: false,
         })
     }
 
@@ -1933,10 +1938,9 @@ impl DrawPipelines {
                 let lowered_at = took.clone();
                 let state = move |code: Code, hlsl: &str, worker: &Worker| {
                     let compiled = Instant::now();
-                    let (large, tables) = (goes_to_dxc(hlsl, PROFILE), tables_note(hlsl, counts));
                     let bytes = code.as_ref().map_or(0, Vec::len);
-                    let state =
-                        compute_state(&device, &root, program, code, large, &tables, Some(worker));
+                    let text = (hlsl, counts);
+                    let state = wide_state(&device, &root, program, code, text, Some(worker));
                     let (taken, lowered) =
                         lowered_at.get().copied().unwrap_or((compiled, compiled));
                     eprintln!(
@@ -1944,7 +1948,11 @@ impl DrawPipelines {
                         wide_entry_line(
                             state.is_ok(),
                             [asked, taken, lowered, compiled, Instant::now()],
-                            if large { "DXC" } else { "FXC" },
+                            if goes_to_dxc(hlsl, PROFILE) {
+                                "DXC"
+                            } else {
+                                "FXC"
+                            },
                             bytes
                         )
                     );
@@ -1968,11 +1976,9 @@ impl DrawPipelines {
                 Wide::Compiling(done, urgent, asked)
             } else {
                 let state = lowered(None).and_then(|hlsl| {
-                    let large = goes_to_dxc(&hlsl, PROFILE);
                     let code = self.code(Source::Here(&hlsl), PROFILE, true, &mut Vec::new());
                     let code = code.expect("waited for").map(|code| code.to_vec());
-                    let tables = tables_note(&hlsl, counts);
-                    compute_state(&self.device, &root, program, code, large, &tables, None)
+                    wide_state(&self.device, &root, program, code, (&hlsl, counts), None)
                 });
                 self.wide_made(program, state, asked)
             };
@@ -2009,9 +2015,12 @@ impl DrawPipelines {
             self.wide.insert(program, made);
         }
         match self.wide.get(&program)? {
-            Wide::Made(Some(state)) => {
+            Wide::Made(Some((state, reads_learned))) => {
                 let root = facts.root(self.compute_roots_wide.as_ref().ok()?);
-                Some(compute_pipeline_of(state, root, false, facts))
+                Some(Pipeline {
+                    reads_learned: *reads_learned,
+                    ..compute_pipeline_of(state, root, false, facts)
+                })
             }
             _ => None,
         }
@@ -2020,7 +2029,7 @@ impl DrawPipelines {
     /// What compute program `program`'s wide entry comes to from its
     /// pipeline `state`, a refusal logged; one made counted with its wait
     /// since it was `asked` for.
-    fn wide_made(&mut self, program: usize, state: ComputeState, asked: Instant) -> Wide {
+    fn wide_made(&mut self, program: usize, state: WideState, asked: Instant) -> Wide {
         if state.is_ok() {
             self.wide_made.add(asked.elapsed());
         }
@@ -2624,6 +2633,21 @@ fn compute_state(
     Ok(state)
 }
 
+/// Compute program `program`'s wide entry of this text and its tables'
+/// counts ([`ComputeFacts::table_counts`]), made into a pipeline state from
+/// its `code` as [`compute_state`] makes one.
+fn wide_state(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    program: usize,
+    code: Code,
+    (hlsl, counts): (&str, [usize; 2]),
+    worker: Option<&Worker>,
+) -> WideState {
+    let (large, tables) = (goes_to_dxc(hlsl, PROFILE), tables_note(hlsl, counts));
+    compute_state(device, root, program, code, large, &tables, worker).map(|state| (state, large))
+}
+
 /// What a wide compute entry's job came to, for its worker's line
 /// (docs/shader-draw-form.md §12.4 step 56): made or not, then the time
 /// between each two of when it was asked for, taken by the worker,
@@ -2669,6 +2693,7 @@ fn compute_pipeline_of(
         waited,
         waves: None,
         tables: facts.tables.clone(),
+        reads_learned: false,
     }
 }
 
