@@ -200,9 +200,11 @@ pub enum Hatch {
     PixelStoreDepthAssumed,
     /// A result of an occlusion query written for the title as not known
     /// (docs/shader-draw-form.md §12.4 step 126), one for each: a draw of
-    /// the query was not made, the title did not end it, its list was never
-    /// executed or the host could not count. Not known reads as seen, so
-    /// nothing is hidden by it. Removed when every draw is made.
+    /// the query was not made or may have read an old count, the title did
+    /// not end it, its list was never executed or the host could not count.
+    /// The title skips its visibility callbacks for such a result (read in
+    /// run 76); that this leaves the object shown is inferred. Removed when
+    /// every draw is made.
     QueryResultUnknown,
     /// An unimplemented console function that returned a value under
     /// `ANACONDA_STUBS=log` (its declared failure, else 0) so the run could

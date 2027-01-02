@@ -80,7 +80,8 @@ pub enum Writer {
     Cpu,
     /// Only buffer barrier records that gave it unordered access.
     Barrier,
-    /// A list copy from a GPU-written buffer, with or without a barrier.
+    /// A list copy from a GPU-written buffer or a query resolve (list slot
+    /// 30), with or without a barrier.
     Copy,
     /// Only buffer barrier records, but no writable view read from a
     /// dispatch's root table overlaps the argument's bytes
@@ -121,8 +122,8 @@ pub enum Freshness {
     /// A dispatch replay refused while its buffer was open: what it would
     /// have written never landed.
     Stale,
-    /// Its writes are not ordered with replay: a copy marked it, or no
-    /// buffer barrier replay followed opened it.
+    /// Its writes are not ordered with replay: a copy or a query resolve
+    /// marked it, or no buffer barrier replay followed opened it.
     Unordered,
 }
 

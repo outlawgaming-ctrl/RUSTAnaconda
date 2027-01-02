@@ -265,8 +265,9 @@ pub enum Unresolved {
     /// (compute replay plan C7).
     ComputeIndirect,
     /// An indirect dispatch whose argument buffer the title's GPU may
-    /// write, by work replay does not order with it: a list copy marked
-    /// it, or no buffer barrier record replay followed opened it
+    /// write, by work replay does not order with it: a list copy or a
+    /// query resolve marked it, or no buffer barrier record replay followed
+    /// opened it
     /// ([`super::indirect::Freshness::Unordered`]).
     ComputeIndirectGpuWritten,
     /// An indirect dispatch whose argument buffer was open for unordered
@@ -355,8 +356,9 @@ pub enum Unresolved {
     MeshIndirect,
     /// An indirect mesh dispatch whose argument buffer the title's GPU may
     /// write, by work replay does not order with it: a list copy from a
-    /// GPU-written buffer landed in it (on the CPU, before replay), or no
-    /// buffer barrier record replay followed opened it
+    /// GPU-written buffer landed in it (on the CPU, before replay), a query
+    /// resolve names it (written on the CPU, after replay), or no buffer
+    /// barrier record replay followed opened it
     /// ([`super::indirect::Freshness::Unordered`]).
     MeshIndirectGpuWritten,
     /// An indirect mesh dispatch whose argument buffer was open for
@@ -967,6 +969,20 @@ impl Executed {
         } else {
             &mut self.mesh_direct_refused
         }
+    }
+
+    /// Draws so far that may leave out some of the title's: each refused,
+    /// each indirect count of 0 assumed to be the CPU's, which draws
+    /// nothing and is not refused, and each indirect argument read past
+    /// work that may have written it. Compute's reads are in it too: they
+    /// only leave more query results not known (docs/shader-draw-form.md
+    /// §12.4 step 126).
+    fn draws_in_doubt(&self) -> u64 {
+        self.draws_refused.total()
+            + self.mesh_indirect_empty_assumed
+            + self.partial_writer_reads
+            + self.unseen_past_unknown_reads
+            + self.seen_past_unknown_reads
     }
 
     /// These counts after the host failed to submit its work or to see it
@@ -1883,8 +1899,9 @@ pub trait Host {
     /// Counts in `query`, which is not open, the samples the draws from
     /// here on pass.
     fn begin_query(&mut self, _query: Query) {}
-    /// Ends `query`, `whole` when every draw since its begin was made;
-    /// otherwise its result is not known. One not open has none.
+    /// Ends `query`, `whole` when every draw since its begin was made and
+    /// none may have read an old count; otherwise its result is not known.
+    /// One not open has none.
     fn end_query(&mut self, _query: Query, _whole: bool) {}
     /// Keeps which host queries hold the results `resolve` names, as they
     /// are at this command, to be read once the work has run
@@ -2040,7 +2057,7 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
         let mut since_mesh = 0;
         // The work of the call that marked the list has been counted.
         let mut unrecorded = false;
-        // The open queries, with the draws refused when each began.
+        // The open queries, with the draws in doubt when each began.
         let mut queries: BTreeMap<Query, u64> = BTreeMap::new();
         for (index, &command) in recording.commands().iter().enumerate() {
             let mark = recording.marked_before(index);
@@ -2250,16 +2267,16 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                 }
                 Command::SampleMask(mask) if mask != SAMPLE_MASK_ALL => keep_sample_mask(mask),
                 Command::BeginQuery(query) => {
-                    let refused = executed.draws_refused.total();
-                    if queries.insert(query, refused).is_some() {
+                    let in_doubt = executed.draws_in_doubt();
+                    if queries.insert(query, in_doubt).is_some() {
                         host.end_query(query, false);
                     }
                     host.begin_query(query);
                 }
                 // The call a mark stands for may have been a draw.
                 Command::EndQuery(query) => {
-                    let refused = Some(executed.draws_refused.total());
-                    let whole = queries.remove(&query) == refused && !marked;
+                    let in_doubt = Some(executed.draws_in_doubt());
+                    let whole = queries.remove(&query) == in_doubt && !marked;
                     host.end_query(query, whole);
                 }
                 Command::ResolveQueries(resolve) => {
@@ -3685,6 +3702,43 @@ mod tests {
             [(p, true), (q, false)],
             "{both:?}"
         );
+    }
+
+    #[test]
+    fn a_query_over_a_count_that_may_be_old_is_not_whole() {
+        let [q, _] = QUERIES;
+        // Whether a query over one mesh dispatch that reads `counts`, in a
+        // buffer `writer` marked, is ended whole after the list `before`.
+        let whole = |before: &Recording, writer, counts| {
+            let mut asked = mesh_bound();
+            asked.push(Command::BeginQuery(q));
+            push_indirect(&mut asked, Some(writer));
+            asked.push(Command::EndQuery(q));
+            let mut host = Fake {
+                dispatch_map: Some(stage_map(&[])),
+                ..holding(counts)
+            };
+            let executed = replay(&[before, &asked], &mut host);
+            assert_eq!(executed.draws_refused.total(), 0);
+            host.queries[1].1.unwrap()
+        };
+        let (none, some) = ([0, 1, 1], [6, 1, 1]);
+        // The 0 a made dispatch wrote is the title's.
+        let written = written_then_read();
+        assert!(whole(&written, Writer::Barrier, none));
+        // One in a buffer no barrier marked is only assumed the CPU's.
+        assert!(!whole(&written, Writer::Cpu, none));
+        assert!(whole(&written, Writer::Cpu, some), "its groups are drawn");
+        // Work whose writes are not known ran while the buffer was open.
+        let past = marked_while_open(MESH_BUFFER);
+        assert!(!whole(&past, Writer::Barrier, none));
+        assert!(!whole(&past, Writer::Unseen, some), "its view not seen");
+        // A refused dispatch wrote part of the buffer.
+        let partial = writer(ComputeForm::GroupShared, ProgramWrites::Partly);
+        let (mut partly, dispatch) = mesh_written_through(partial);
+        let read = super::super::table::TableRead::naming(0, 0xabc0, Some(vec![MESH_BUFFER]));
+        partly.set_dispatch_tables(vec![(dispatch, vec![read])]);
+        assert!(!whole(&partly, Writer::Barrier, none));
     }
 
     #[test]

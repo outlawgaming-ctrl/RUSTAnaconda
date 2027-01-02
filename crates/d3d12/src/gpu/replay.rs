@@ -1350,7 +1350,6 @@ impl Replayer {
                 // The GPU may still write them, as `read_back` leaks its buffer.
                 std::mem::forget(probes);
                 self.failed = Some((e, kept));
-                self.queries = Queries::default();
                 executed.host_failed()
             }
         }

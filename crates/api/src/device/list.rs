@@ -346,7 +346,8 @@ type Words = [usize; trace::ARGS];
 /// replay refuses the work after it. A `command` that makes nothing leaves
 /// the state bound before it, except slot 20's and slot 25's, which push
 /// an unset themselves; slot 25's recorded unset leaves the list unmarked
-/// ([`records_its_unset`]).
+/// ([`records_its_unset`]), as do the query slots, 28 to 30
+/// ([`super::QUERY_SLOTS`]).
 fn record(
     on: bool,
     this: *const List,

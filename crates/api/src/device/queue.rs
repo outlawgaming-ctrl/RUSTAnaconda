@@ -440,6 +440,10 @@ fn submitted(this: *const Object, words: Words, last_token: u64) -> Option<Vec<&
 /// memory, the earlier executes' signals included, as they did when an
 /// execute blocked to its end (docs/shader-draw-form.md §12.4 step 23).
 fn hand_over(gpu: &dyn GpuMemory, lists: &[&List], hatches: &HatchTally) -> Executed {
+    // The title has more than one queue, and the GPU gives the query
+    // results of its last execute: a second one must not come between.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     list::count_stops(hatches, gpu.finish_work());
     let mut locked: Vec<_> = lists.iter().map(|list| list.recording()).collect();
     // shortcut: each copy lands before any of the lists' draws runs, not
@@ -497,10 +501,15 @@ fn hand_over(gpu: &dyn GpuMemory, lists: &[&List], hatches: &HatchTally) -> Exec
     }
     let mut reads = gpu.query_results().into_iter();
     let resolves = recordings.iter().flat_map(|r| r.resolves());
-    // A buffer the title released since may be the host's memory again.
+    // A buffer the title released since may be the host's memory again, and
+    // its object another resource's.
+    let held = |r: &Resolve| {
+        host_resource(r.buffer)
+            .is_some_and(|to| to.address <= r.at && r.at + r.bytes() <= to.address + to.width())
+    };
     let results: Vec<(Resolve, Option<ReadSamples>)> = resolves
         .map(|resolve| (resolve, reads.next()))
-        .filter(|(resolve, _)| host_resource(resolve.buffer).is_some())
+        .filter(|(resolve, _)| held(resolve))
         .collect();
     let mut spans = writes.spans();
     spans.extend(results.iter().map(|(r, _)| (r.at, r.bytes())));
@@ -575,7 +584,7 @@ static RESOLVES_WRITTEN: AtomicU64 = AtomicU64::new(0);
 
 /// Writes what `resolve` names, as `read` reads it: nothing known without
 /// one. Now and then over the run ([`passed_log_mark`]) the samples are
-/// logged, as they decide what the title hides.
+/// logged, as what the title shows may rest on them.
 fn write_results(resolve: &Resolve, read: Option<ReadSamples>) {
     let samples = read.map_or(Vec::new(), |read| read());
     let written = title_write(resolve.at, &resolve.results(&samples));
@@ -788,7 +797,8 @@ mod tests {
     use anaconda_memory::list::indirect::{Argument, Writer};
     use anaconda_memory::list::replay::refuse_all;
     use anaconda_memory::list::{Command, ComputeForm, ComputePipeline, MESH_ARGUMENT_BYTES};
-    use std::sync::Mutex;
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
 
     const LAST_TOKEN: u64 = 5;
     const DRAW: Command = Command::Draw {
@@ -1009,10 +1019,16 @@ mod tests {
 
     /// A buffer resource object over the `MESH_ARGUMENT_BYTES` at `at`.
     fn argument_buffer(at: u64) -> u64 {
+        buffer_over(at, MESH_ARGUMENT_BYTES, true)
+    }
+
+    /// A buffer resource object over the `bytes` at `at`, which are title
+    /// memory when `title`.
+    fn buffer_over(at: u64, bytes: u64, title: bool) -> u64 {
         let mut desc = vec![0u8; super::super::RESOURCE_DESC_BYTES];
         desc[..4].copy_from_slice(&1u32.to_le_bytes());
-        desc[0x10..0x18].copy_from_slice(&MESH_ARGUMENT_BYTES.to_le_bytes());
-        super::super::view::tests::resource_over(desc, at, true) as u64
+        desc[0x10..0x18].copy_from_slice(&bytes.to_le_bytes());
+        super::super::view::tests::resource_over(desc, at, title) as u64
     }
 
     #[test]
@@ -1380,28 +1396,27 @@ mod tests {
 
     /// The resolve of the first `count` queries of a heap to the start of
     /// the buffer object `buffer` over `at`.
-    fn resolved(count: u32, buffer: usize, at: u64) -> Command {
+    fn resolved(count: u32, buffer: u64, at: u64) -> Command {
         Command::ResolveQueries(Resolve {
             first: anaconda_memory::list::query::Query {
                 heap: 0x5000,
                 index: 0,
             },
             count,
-            buffer: buffer as u64,
+            buffer,
             at,
         })
     }
 
     #[test]
     fn query_results_land_after_the_work_and_before_the_signal_that_follows() {
-        use super::super::view::tests::resource;
         let mut slots = [0u64; 4];
         let at = slots.as_mut_ptr() as u64;
         let read = |n: u64| {
             // SAFETY: the slots outlive the test; only an execute writes them.
             unsafe { std::ptr::read_volatile((at as *const u64).add(n as usize)) }
         };
-        let buffer = resource(vec![0; super::super::RESOURCE_DESC_BYTES]);
+        let buffer = buffer_over(at, 32, false);
         // The signal over the last result shows which of them came last.
         let signal = Command::Signal {
             address: at + 16,
@@ -1432,25 +1447,81 @@ mod tests {
 
     #[test]
     fn nothing_is_written_to_a_buffer_the_title_released() {
-        use super::super::{committed, resource_release, RESOURCE_DESC_BYTES};
-        let mut desc = [0u8; RESOURCE_DESC_BYTES];
-        // One-dimensional, one mip of one layer, 64 bytes of no format.
-        for (at, value) in [(0, 1), (0x10, 64), (0x18, 1), (0x1c, 0x1_0001)] {
-            desc[at..at + 4].copy_from_slice(&(value as u32).to_le_bytes());
-        }
-        let mut buffer = std::ptr::null();
-        assert_eq!(committed(0, &desc, 0, &[0; 16], &mut buffer), S_OK);
-        let mut slot = 0u64;
-        let at = &mut slot as *mut u64 as u64;
-        let recorded = list(&[resolved(1, buffer as usize, at)]);
+        let mut slots = [0u64; 4];
+        let at = slots.as_mut_ptr() as u64;
+        let released = buffer_over(at, 8, false);
+        let live = buffer_over(at + 16, 8, false);
+        // Recorded for a buffer whose object is now the live one's.
+        let taken = [at + 8, at + 24].map(|at| resolved(1, live, at));
+        let recorded = list(&[
+            resolved(1, released, at),
+            taken[0],
+            taken[1],
+            resolved(1, live, at + 16),
+        ]);
         let gpu = Counts::default();
-        let hatches = HatchTally::new();
-        assert_eq!(resource_release(buffer.cast()), 0);
-        hand_over(&gpu, &[recorded], &hatches);
+        *gpu.samples.lock().unwrap() = [5, 6, 7, 8].map(|n| vec![Some(n)]).into();
+        assert_eq!(super::super::resource_release(released as *const _), 0);
+        hand_over(&gpu, &[recorded], &HatchTally::new());
         gpu.finish_work();
-        // SAFETY: the slot outlives the test.
-        assert_eq!(unsafe { std::ptr::read_volatile(at as *const u64) }, 0);
-        assert!(gpu.spans.lock().unwrap().is_empty());
+        // SAFETY: the slots outlive the test.
+        let wrote = unsafe { std::ptr::read_volatile(at as *const [u64; 4]) };
+        assert_eq!(wrote, [0, 0, 8, 0], "the live one's, its own result");
+        assert_eq!(*gpu.spans.lock().unwrap(), [(at + 16, 8)]);
+    }
+
+    /// A GPU that gives the results of its last execute, as the replayer
+    /// does: the address its first resolve names. An execute returns once
+    /// another has taken its place, or none has for a moment.
+    #[derive(Debug, Default)]
+    struct LastExecute {
+        last: Mutex<Option<u64>>,
+        executed: Condvar,
+    }
+
+    impl GpuMemory for LastExecute {
+        fn commit(&self, _address: u64, _len: u64) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn execute(&self, lists: &[&Recording]) -> Executed {
+            let own = lists[0].resolves().next().map(|r| r.at);
+            let mut last = self.last.lock().unwrap();
+            *last = own;
+            self.executed.notify_all();
+            let moment = Duration::from_millis(200);
+            let waited = self
+                .executed
+                .wait_timeout_while(last, moment, |last| *last == own);
+            drop(waited.unwrap());
+            Executed::default()
+        }
+
+        fn query_results(&self) -> Vec<ReadSamples> {
+            let last = self.last.lock().unwrap().take();
+            let read = |at| Box::new(move || vec![Some(at)]) as ReadSamples;
+            last.into_iter().map(read).collect()
+        }
+    }
+
+    #[test]
+    fn executes_of_two_threads_each_write_their_own_results() {
+        let mut slots = [0u64; 2];
+        let at = slots.as_mut_ptr() as u64;
+        let buffer = buffer_over(at, 16, false);
+        let gpu = LastExecute::default();
+        std::thread::scope(|threads| {
+            for at in [at, at + 8] {
+                let gpu = &gpu;
+                threads.spawn(move || {
+                    let recorded = list(&[resolved(1, buffer, at)]);
+                    hand_over(gpu, &[recorded], &HatchTally::new());
+                });
+            }
+        });
+        // SAFETY: the slots outlive the test.
+        let wrote = unsafe { std::ptr::read_volatile(at as *const [u64; 2]) };
+        assert_eq!(wrote, [at, at + 8]);
     }
 
     #[test]

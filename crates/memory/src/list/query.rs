@@ -21,9 +21,10 @@ pub const TYPE_OCCLUSION: u32 = 0;
 /// The bytes of one resolved count, a u64.
 pub const RESULT_BYTES: u64 = 8;
 
-/// What is written for a result the host does not know. Not 0, which
-/// hides what the title asked about: it is the value the title keeps
-/// itself for a query with no result yet (run 76's reading of its code).
+/// What is written for a result the host does not know: the value the
+/// title keeps itself for a query with no result, for which its visibility
+/// callbacks are skipped (run 76's reading of its code). Not 0, a count of
+/// no sample, which is taken to hide what the title asked about.
 pub const UNKNOWN_SAMPLES: u64 = u32::MAX as u64;
 
 /// One query of a title's heap.
@@ -270,7 +271,9 @@ mod tests {
         };
         assert_eq!(resolve([2459, 1], &whole, 8), Some(one));
         assert_eq!(resolve([2459, 2], &whole, 0), None, "past the heap");
-        assert_eq!(resolve([2, u32::MAX], &whole, 0), None, "wraps");
+        // In a buffer wide enough for that many results.
+        let wide = desc(1, 1 << 40);
+        assert_eq!(resolve([2, u32::MAX], &wide, 0), None, "wraps");
         assert_eq!(resolve([0, 2460], &whole, 8), None, "past the buffer");
         assert_eq!(resolve([0, 1], &whole, 4), None, "not aligned");
         assert_eq!(resolve([0, 1], &desc(3, 64), 0), None, "a texture");

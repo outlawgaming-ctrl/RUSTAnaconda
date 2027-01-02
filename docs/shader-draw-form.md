@@ -11376,14 +11376,17 @@ compute, and drawn from what the waves exported.
      it was refused. Run 334 made such calls from frame 4224 on, on a list of
      the scene. They do not show in its count of marked draws (slot 61 marked
      220,403 of 244,028), as an earlier call had marked that list; with slot 61
-     served (step 81), slot 28 would have been the first mark there.
+     served (step 81), slot 28 is likely the next first mark there (inferred:
+     why 28 and 29 never were one is not known).
 
      Run 334 shows four occlusion heaps of 2,460 queries, each made with a
      buffer of 19,680 bytes, 8 a result. The queries overlap, and the title
-     resolves them from query 0 on in another list; its CPU reads a buffer
-     three frames later and hides an object whose count is 0 (read from its
-     code in run 76). As the buffers never changed from the 0 they were made
-     with, every object it asked about read as hidden.
+     resolves them from query 0 on in another list. Read from its code in run
+     76: its CPU copies a buffer three frames later and checks only that the
+     query was issued; a query with no result keeps 0xffffffff, and its
+     visibility callbacks are skipped for it. Inferred, not read: a count of 0
+     hides the object, and so, as the buffers never changed from the 0 they
+     were made with, every object it asked about was hidden.
 
      The rule: a query counts for real, on the host's own query heap. A D3D12
      query must end in the list it began in, and replay cuts its lists (steps
@@ -11397,13 +11400,29 @@ compute, and drawn from what the waves exported.
      order with replay, as a list copy's is (step 6), so no indirect argument
      is read from it.
 
-     A count the host does not know is written as 0xffffffff, which the title
-     itself keeps for a query with no result yet, and counted by
-     `Hatch::QueryResultUnknown`, one a result: a draw of the query was
-     refused; the list was marked before the query's end; the query was not
+     The title has more than one queue, and the replayer gives the results of
+     its last execute, so a second execute waits until the first has taken
+     them. A resolve whose buffer the title has released since, or whose object
+     is now another buffer's, writes nothing.
+
+     A count the host does not know is written as 0xffffffff, the title's own
+     value for no result, and counted by `Hatch::QueryResultUnknown`, one a
+     result: a draw of the query was refused; an indirect count in it may be
+     old (below); the list was marked before the query's end; the query was not
      ended, or begun twice; its list was never executed; or the host had no
-     query left or failed. That the title shows such an object is read from the
-     same code, not seen in a run.
+     query left, which is logged once, or refused the execute. A GPU that fails
+     after it took the execute leaves the counts not known too, which the log
+     says and no hatch counts: nothing is replayed after it. That the callbacks'
+     skip leaves the object shown is inferred, not seen in a run.
+
+     An indirect mesh dispatch whose count reads 0 draws nothing and is not
+     refused, but that 0 may be an old one: run 334 read 983,632 mesh counts
+     as 0 and made 20,561 draws. A query is not known when one of its
+     dispatches read a 0 assumed to be the CPU's, or a count past work that may
+     have written it (`Hatch::MeshIndirectAssumed`, `ComputePartialWriter`,
+     `IndirectUnseenPastUnknown`, `IndirectSeenPastUnknown`; run 334 counted
+     1,127,176 of the last, both kinds of dispatch). Whether the queries' draws
+     are such dispatches is not known; if they are, few counts will be known.
 
      None of the three slots marks its list any more, served or not, as the
      draws are right without the query. Refused by name, so logged and
@@ -11416,20 +11435,21 @@ compute, and drawn from what the waves exported.
      counts as it is (`Hatch::PlaceholderTexture`, which every made draw counts
      today); and a draw whose shader stops counts only
      what it drew (`Hatch::ShaderStopped`), so a query over a vertex program
-     that stops can still read 0 and hide its object.
+     that stops can still read 0.
 
      **Proof:** unit tested without the game: which heaps, queries and ranges
      are taken; the sum over cut lists; overlapping queries; each way a count
      is not known, and its value; the order of the results, the writes and the
-     signals; the bytes named to a free; a buffer released before the execute;
-     the buffer's mark; that a refused call marks nothing; and what a reset
-     counts. On a software adapter in a container: two overlapping queries
-     over 20 and 16 samples whose draws go to two host lists, a query over a
-     refused draw, one whose draws pass no sample, one never begun, one begun
-     again in the next execute, a count asked for before the GPU ran, and more
-     counts than the host has queries. Each was seen failing with its rule
-     taken out. No test has a query over a mesh draw. Not yet run on WARP. Not
-     run in the game.
+     signals; the bytes named to a free; a buffer released before the execute,
+     or whose object is another's, and that the next resolve keeps its own
+     results; two threads' executes; the buffer's mark; that a refused call
+     marks nothing; and what a reset counts. On a software adapter in a
+     container: two overlapping queries over 20 and 16 samples whose draws go
+     to two host lists, a query over a refused draw, one whose draws pass no
+     sample, one never begun, one begun again in the next execute, a count
+     asked for before the GPU ran, more counts than the host has queries, and a
+     query over a mesh draw. Each was seen failing with its rule taken out. Not
+     yet run on WARP. Not run in the game.
 
      **To read from the next run:** no `Marked by list slot` entry for 28, 29
      or 30, and which slot marks these lists next; the `query resolve` lines,

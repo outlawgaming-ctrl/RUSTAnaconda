@@ -4,7 +4,7 @@
 
 use super::blit::{buffer_desc, committed};
 use anaconda_memory::list::query::{HEAP_TYPE_OCCLUSION, RESULT_BYTES, TYPE_OCCLUSION};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, Once, PoisonError};
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12Device, ID3D12GraphicsCommandList, ID3D12QueryHeap, ID3D12Resource,
     D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_OCCLUSION,
@@ -73,10 +73,17 @@ impl Counts {
         }))
     }
 
-    /// Begins a free query in the open `list`; `None` when none is free.
+    /// Begins a free query in the open `list`; `None`, logged once, when
+    /// none is free.
     pub(super) fn begin(self: &Arc<Self>, list: &ID3D12GraphicsCommandList) -> Option<Arc<Part>> {
         let free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
-        let index = { free }.pop()?;
+        let Some(index) = { free }.pop() else {
+            static SAID: Once = Once::new();
+            SAID.call_once(|| {
+                eprintln!("[graphics] replay: no host query left of {QUERIES}: counts not known");
+            });
+            return None;
+        };
         // SAFETY: the list is open, and the replayer keeps the heap until
         // the GPU is done with it.
         unsafe { list.BeginQuery(&self.heap, D3D12_QUERY_TYPE_OCCLUSION, index) };
