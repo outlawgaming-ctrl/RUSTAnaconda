@@ -242,7 +242,7 @@ fn the_fetch_reads_each_used_component_by_its_format() {
     // A sum past the top of the address space is not given.
     assert!(lowered
         .hlsl()
-        .contains("return address.y < base.y ? uint2(0u, 0u) : mem_dword(address);"));
+        .contains("return mem_dword_in(address, address.y >= base.y);"));
 }
 
 #[test]

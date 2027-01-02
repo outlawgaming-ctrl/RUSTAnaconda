@@ -56,7 +56,8 @@ bool select_fits(uint select, uint facts)
         || (select >= SELECT_X && select - SELECT_X < typed_channels(facts));
 }
 
-// `yes` where `which`, else `no`: HLSL 2021 has no choice by a vector.
+// `yes` where `which`, else `no`, in every version of HLSL: 2021 has no
+// choice by a vector.
 uint4 either(bool4 which, uint4 yes, uint4 no)
 {
     return uint4(which.x ? yes.x : no.x, which.y ? yes.y : no.y, which.z ? yes.z : no.z, which.w ? yes.w : no.w);
@@ -97,9 +98,6 @@ uint4 field_channels(uint4 raw, uint4 bits, uint number)
     made = either(magnitude == 0u, 0u, made) | ((is_float ? raw << 16u : whole) & FLOAT_SIGN);
     return number == TYPED_UINT || number == TYPED_SINT || bits.x == 32u ? whole : made;
 }
-
-// How typed_at finds an element past a raw descriptor's bound.
-static const uint RANGE_NOT_GIVEN = 3u;
 
 // The typed element of `bytes` bytes at byte `offset` (a pair), of record
 // `index` when `indexed`, through the descriptor at SGPR `first`: its

@@ -1,6 +1,5 @@
 // What an entry that learns from its stops keeps and reads, before its
-// mem_dword: a wide compute entry's (regions_wide.hlsl) and a draw's
-// (regions_learned.hlsl).
+// mem_dword (regions_learned.hlsl).
 
 // The first address in its bounds that mem_dword gave nothing for in the
 // step the wave runs, and whether there is one: run() clears it at each. The
