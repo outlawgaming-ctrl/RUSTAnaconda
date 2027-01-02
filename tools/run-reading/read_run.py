@@ -1,10 +1,12 @@
 """Answers every "To read from the next run" of docs/shader-draw-form.md from
-one host log, as numbers.
+one run's log, as numbers.
 
     python -I tools/run-reading/read_run.py <log> [--before <older log>]
 
-Reads the log once, a line at a time, and prints one line for each row of
-ROWS, in step order; with --before the older log's answer stands beside it.
+The log is the host's captured stderr, as UTF-8; `anaconda-host.log` has only
+the host's stamped lines and is refused. Reads the log once, a line at a time,
+and prints one line for each row of ROWS, in step order; with --before the
+older log's answer stands beside it.
 It prints our own words, numbers, opcodes and host reasons: never a line of
 the log, a path or a quoted name. A new step's question is a new row with a
 sample of the host's line in test_read_run.py, which fails for a step that
@@ -44,6 +46,8 @@ FIXED = re.compile(r"\{=([^}]*)\}")
 SURVEY_SWITCH = "ANACONDA_SHADER_SURVEY"
 NO_SURVEY = f"not in this log: needs {SURVEY_SWITCH}=1"
 SURVEY_OK = "ok in "
+# How the host ends a list it cut (`listed` in crates/shader/src/survey.rs).
+SURVEY_CUT = re.compile(r"and \d+ more")
 NO_END = "not in this log: the run has no end lines"
 NO_LINE = "no such line"
 
@@ -222,9 +226,11 @@ def tally(hits, names, facts):
     if absent:
         parts.append("no " + ", ".join(absent))
     others = [(count, name) for name, count in end.items() if name not in names]
-    others = [f"{name} {count}" for count, name in sorted(others, reverse=True)[:MOST_OTHERS]]
-    if others:
-        parts.append("most others " + ", ".join(others))
+    most = [f"{name} {count}" for count, name in sorted(others, reverse=True)[:MOST_OTHERS]]
+    if len(others) > MOST_OTHERS:
+        most.append(f"{len(others) - MOST_OTHERS} more kinds")
+    if most:
+        parts.append("most others " + ", ".join(most))
     return "; ".join(parts) or "0"
 
 
@@ -331,11 +337,13 @@ def survey(hits, names, facts):
         return NO_SURVEY
     each = "|".join(re.escape(name).replace(r"\*", r"\w*") for name in names)
     asked = re.compile(rf"(?<!\w)(?:{each})(?:{'|'.join(ENCODED)})(?!\w)")
-    found = Counter()
+    found, shortened = Counter(), 0
     for listed in surveyed(hits):
         found.update(sorted({name for entry in listed for name in asked.findall(entry)}))
+        shortened += any(SURVEY_CUT.fullmatch(entry) for entry in listed)
     said = [f"{name} {n}" for name, n in found.most_common()]
-    return "LEFT in shaders: " + ", ".join(said) if said else f"{SURVEY_OK}{len(hits)} shaders"
+    said = "LEFT in shaders: " + ", ".join(said) if said else f"{SURVEY_OK}{len(hits)} shaders"
+    return f"{said}; the host cut the lists of {shortened}" if shortened else said
 
 
 def survey_next(hits, names, facts):
@@ -632,7 +640,8 @@ ROWS = [
     ("127", "pool chunks kept GPU-written (run 334: 65)", last,
      "no section {_}, GPU-written {n}", ("",)),
     ("127", "waves stopped", hatch, "{=ShaderStopped} {n}", ()),
-    ("128", "texture copies refused", tally, REASONS % "texture copies", ()),
+    ("128", "texture copies refused", tally, REASONS % "texture copies",
+     ("Marked", "CopyForm", "CopySource", "CopySourceAtAddress", "Barrier")),
     ("128", "texture copies, by what became of them", forms, "a texture copy {why}: ", ()),
     ("129", "draws refused before the host", by, "a draw refused before the host: {word}", ()),
     ("129", "list slots before those draws", forms,
@@ -766,6 +775,11 @@ def main():
     args = parser.parse_args()
     paths = [path for path in (args.log, args.before) if path]
     logs = [open(path, encoding="utf-8", errors="replace") for path in paths]
+    for name, log in zip(("the log", "the older log"), logs):
+        # Most rows would read a file without these lines as a clean run.
+        if not any("[graphics] " in line for line in log):
+            parser.error(f"{name} has no [graphics] line: give the run's captured stderr, as UTF-8")
+        log.seek(0)
     for line in report(logs):
         print(line)
     return 0

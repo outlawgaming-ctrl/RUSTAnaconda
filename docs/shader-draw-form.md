@@ -2575,10 +2575,10 @@ compute, and drawn from what the waves exported.
 ### 12.4 Build steps
 
 What a step says is to be read from the next run,
-`tools/run-reading/read_run.py` reads from the run's log. A step that asks
-for more adds its rows to that script's table, and a sample of each line they
-read to its test, which fails for a step with no row, for a row with no
-sample, and for a log line worded anew.
+`tools/run-reading/read_run.py` reads from the run's log, the host's captured
+stderr. A step that asks for more adds its rows to that script's table, and a
+sample of each line they read to its test, which fails for a step with no row,
+for a row with no sample, and for a log line worded anew.
 
 1. **Record mesh work (built).** A stream with the primitive record is a
    mesh pipeline: it gets no draw entries (its code is not lowered as a

@@ -236,6 +236,21 @@ class WaysOfReading(unittest.TestCase):
                          "1: 1 x v_movrels_b32_e32: opcode")
 
 
+    def test_a_tally_says_how_many_reasons_it_leaves_out(self):
+        said = answer("texture copies refused", refused("texture copies", "A 9, B 4, C 3, D 2"))
+        self.assertTrue(said.endswith("; most others A 9, B 4, 2 more kinds"), said)
+
+    def test_a_survey_line_the_host_cut_is_said(self):
+        line = "x survey: 9 dwords, 9 instructions reached | {}"
+        first = "; ".join(f"dword {n}: ds_invented v{n}: opcode" for n in range(8))
+        stops = "; ".join(f"ds_invented{n} x1" for n in range(48))
+        image = line.format(f"first stops: {first}; and 1 more | stops: image_sample_c x1")
+        kinds = line.format(f"stops: {stops}; and 5 more")
+        for what, log in (("1D, 3D and 2D array images", image), ("v_movrel*", kinds)):
+            self.assertEqual(answer(what, log, line.format("stops: ds_invented x1")),
+                             read_run.SURVEY_OK + "2 shaders; the host cut the lists of 1")
+
+
 class Report(unittest.TestCase):
     LOG = (
         "[ab 1.000] [measure] memory: frame 10, host 1.0 MiB resident, Rust heap 2.0 MiB",
@@ -295,13 +310,31 @@ class Report(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             logs = [Path(folder) / name for name in ("new.log", "old.log")]
             logs[0].write_bytes("\r\n".join(self.LOG).encode() + b"\r\nx \xff\xfe")
-            logs[1].write_bytes(b"")
+            logs[1].write_bytes(MESH.encode())
             argv = ["read_run.py", str(logs[0]), "--before", str(logs[1])]
             out = io.StringIO()
             with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(out):
                 self.assertEqual(read_run.main(), 0)
-        self.assertIn("the log: 9 lines, 9 s, 20 frames, with its end lines | before: 0 lines",
+        self.assertIn("the log: 9 lines, 9 s, 20 frames, with its end lines | before: 1 lines",
                       out.getvalue())
+
+    def test_main_refuses_a_file_that_is_not_the_runs_stderr(self):
+        stamped = "\n".join(line for line in self.LOG if line.startswith("[ab "))
+        lost = "[graphics] replay: GPU device removed at a wait\n"
+        with tempfile.TemporaryDirectory() as folder:
+            right, wrong = (str(Path(folder) / name) for name in ("run.stderr.txt", "wrong.log"))
+            Path(right).write_text("\n".join(self.LOG))
+            for held in (stamped.encode(), lost.encode("utf-16"), b""):
+                Path(wrong).write_bytes(held)
+                for name, paths in (("the log", [wrong]),
+                                    ("the older log", [right, "--before", wrong])):
+                    out, err = io.StringIO(), io.StringIO()
+                    with (mock.patch.object(sys, "argv", ["read_run.py", *paths]),
+                          contextlib.redirect_stdout(out), contextlib.redirect_stderr(err),
+                          self.assertRaises(SystemExit)):
+                        read_run.main()
+                    self.assertEqual(out.getvalue(), "")
+                    self.assertIn(name + " has no [graphics] line", err.getvalue())
 
 
 # Lines as the host logs them, for every template of the table, and what the
@@ -429,7 +462,9 @@ SAMPLES = [
     (totals("barrier records", "Range"),
      {"barrier records refused (run 334: 99678, 526620, 530905, 153568)":
       "Range 7 (0 in the scene); no Barrier, Resource, Layout"}),
-    (totals("texture copies", "Barrier"), {"texture copies refused": "most others Barrier 7"}),
+    (totals("texture copies", "Barrier"),
+     {"texture copies refused":
+      "Barrier 7 (0 in the scene); no Marked, CopyForm, CopySource, CopySourceAtAddress"}),
     (("description {}: first made draw: targets [{}], depth {}, {work}, viewport {:?}, scissor "
       "{:?}", 4, "", "none",
       ("{:?}, vertices {}, instances {}, indexed {}", "List", 3, 1, "no"), "None", "None"),
