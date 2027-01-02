@@ -198,11 +198,11 @@ pub const COMPUTE_SHARE_LEAST_BYTES: usize = 1 << 17;
 /// Whether it takes more in a graphics pipeline is not known.
 pub const STATIC_ARRAY_BYTES: usize = 62 << 10;
 /// What a typed load of the descriptor's format counts for towards
-/// [`COMPUTE_SHARE_LEAST_BYTES`], and a typed store of the instruction's;
-/// a store of the descriptor's counts twice (`case_bytes`). Each is some
-/// 2 KB of text, but the first two are 20 to 30 KB of compiled code, as
-/// much as 6 to 10 KB of other cases, and the last 60 to 75 KB, as much as
-/// 19 to 24 KB: each rounded up to a power of two (§12.4 steps 73 and 119).
+/// [`COMPUTE_SHARE_LEAST_BYTES`], and every typed store (`case_bytes`). Each
+/// is some 2 KB of text and 8 to 15 KB of compiled code, as much as 3 to 5 KB
+/// of other cases. It counts for more, so that eight share, as they have since
+/// each was 20 KB or more (§12.4 steps 73 and 119): eight that share take FXC
+/// a tenth of the time or less, and DXC about a seventh.
 pub const TYPED_CASE_BYTES: usize = 1 << 14;
 /// The SRV register (`t5`) of `shape_rows` in a compute entry whose shape
 /// tables are read from buffers; t0 to t4 are the other entries'.
@@ -591,12 +591,12 @@ fn indexed_refusal(refusal: anaconda_wave::Refusal) -> usize {
 
 /// What a case of this `text` counts for towards the bound its entry
 /// shares functions from: its length, but for the typed accesses that
-/// compile to far more than theirs ([`TYPED_CASE_BYTES`]).
+/// compile to more than theirs ([`TYPED_CASE_BYTES`]).
 fn case_bytes(text: &str) -> usize {
     let typed = ["TYPED_FACTS[", "typed_store("];
-    match typed.iter().filter(|part| text.contains(**part)).count() {
-        0 => text.len(),
-        parts => parts * TYPED_CASE_BYTES,
+    match typed.iter().any(|part| text.contains(part)) {
+        true => TYPED_CASE_BYTES,
+        false => text.len(),
     }
 }
 
@@ -721,7 +721,6 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         let _ = writeln!(text, "static const uint {name} = {value}u;");
     }
     text += &float_constants();
-    text += &emit::typed_constants(emitter.tables.contains(emit::PACKED));
     let wide = emitter.regions > COMPUTE_REGIONS_FIRST;
     if wide && emitter.writable {
         for (name, value) in [
@@ -2030,7 +2029,7 @@ pub(crate) mod tests {
         const UNORM_8_8_8_8: u32 = 56;
         /// `BUF_FMT_10_11_11_FLOAT`.
         const FLOAT_10_11_11: u32 = 36;
-        let constants = emit::typed_constants(true);
+        let constants = emit::typed_constants();
         let (_, table) = constants.split_once("TYPED_FACTS[128] = { ").unwrap();
         let (table, _) = table.split_once(" }").unwrap();
         for (format, facts) in (0..).zip(table.split(", ")) {
@@ -2038,11 +2037,11 @@ pub(crate) mod tests {
             assert_eq!(facts, format!("{want}u"), "format {format}");
         }
         // A dword (log2 2) of three channels, the fifth number, then the 11,
-        // 11 and 10 bits of x, y and z from bit 8 up, 5 each.
+        // 11 and 10 bits of x, y and z from bit 8 up, 6 each.
         let packed = emit::typed_facts(Typed::of(FLOAT_10_11_11).unwrap());
-        assert_eq!(packed, 2 | 3 << 2 | 5 << 5 | 11 << 8 | 11 << 13 | 10 << 18);
+        assert_eq!(packed, 2 | 3 << 2 | 5 << 5 | 11 << 8 | 11 << 14 | 10 << 20);
         let mubuf = lower(&[LOAD_FORMAT[0], LOAD_FORMAT[1], ENDPGM], STEP_LIMIT);
-        assert!(mubuf.head.contains(&constants));
+        assert_eq!(mubuf.program.matches(&constants).count(), 1);
         assert!(mubuf
             .program
             .contains("uint facts = TYPED_FACTS[(word3 >> FORMAT_SHIFT) & FORMAT_BITS];"));
@@ -2050,6 +2049,9 @@ pub(crate) mod tests {
         let mtbuf = lower(&[TLOAD_UNORM[0], TLOAD_UNORM[1], ENDPGM], STEP_LIMIT);
         let facts = emit::typed_facts(Typed::of(UNORM_8_8_8_8).unwrap());
         assert!(mtbuf.program.contains(&format!("uint facts = {facts}u;")));
+        // A program of no typed access holds none of its helpers.
+        let none = lower(&[ENDPGM], STEP_LIMIT).hlsl();
+        assert!(!none.contains("TYPED_FACTS") && !none.contains("typed_lane("));
     }
 
     #[test]
@@ -2337,10 +2339,11 @@ pub(crate) mod tests {
         // tests put back as they were, then by the launch block's offsets
         // after its images (step 87), by the half rounding's dword (step
         // 85), which moves every state offset after it, by the three
-        // constants of the sine and the cosine in the head (step 92), and by
-        // the output modifier's there (step 97); the
+        // constants of the sine and the cosine in the head (step 92), by
+        // the output modifier's there (step 97), and by the typed loads'
+        // constants and facts table gone from it (step 119); the
         // rest of the programs' own text is as it was.
-        assert_eq!(digest(&all), 14_165_226_762_048_619_386, "{all}");
+        assert_eq!(digest(&all), 15_723_591_636_186_637_698, "{all}");
     }
 
     /// An index in M0 names a VGPR by its place in the state, so a program
