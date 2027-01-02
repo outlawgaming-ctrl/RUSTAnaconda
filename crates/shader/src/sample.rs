@@ -286,10 +286,12 @@ fn entry_path(cases: &BTreeMap<usize, Reached>, at: usize) -> Option<Vec<usize>>
 /// counts too, which errs on the safe side).
 fn writes_vgpr(inst: &Instruction, reg: u8) -> bool {
     let any = base_name(inst.info.name) == INDEXED_DESTINATION;
-    any || inst.operands.iter().any(|op| {
-        matches!(op.field, Field::Vdst | Field::Vdata)
-            && matches!(op.value, Value::Vgpr { first, count }
-                if (u16::from(first)..u16::from(first) + u16::from(count)).contains(&u16::from(reg)))
+    let written = destinations(inst)
+        .into_iter()
+        .chain(inst.operand(Field::Vdata));
+    any || written.into_iter().any(|op| {
+        matches!(op.value, Value::Vgpr { first, count }
+            if (u16::from(first)..u16::from(first) + u16::from(count)).contains(&u16::from(reg)))
     })
 }
 

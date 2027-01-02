@@ -158,6 +158,13 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   title's programs write (run 82: 24 programs write it and 24 hold the
   interpolations), and that on gfx10 an instruction with a
   16-bit result leaves the other half of its register as it was.
+- Use, for the doubles of `crates/wave/src/double.rs` (§12.4 step 121),
+  `VOP3Instructions.td` at the tag `llvmorg-18.1.8` and `SIModeRegister.cpp`
+  on the main branch (sha256
+  `4163fd9b59d1a6b0171f1ac045d1a8e3bda05ca07ec68c511173c32e573917c3`), read
+  on 2027-01-02: that `v_add_f64` rounds by the half- and double-float round
+  mode, and that the same one is set for `v_cvt_f32_f64`, of which Mesa
+  (below) says otherwise.
 - Use, for `v_fma_legacy_f32` (§12.4 step 95): that a zero times anything,
   a NaN or an infinity included, gives +0, which is then added to the third
   source, so a -0 there gives +0 (`AMDGPUInstCombineIntrinsic.cpp`, as
@@ -333,6 +340,13 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   that gfx10 packs two results to a register (`src/amd/common/ac_gpu_info.c`)
   and keeps the half a load does not write (`src/amd/compiler/aco_ir.cpp`). No
   Mesa code or file is copied into this repository.
+- Use: for the doubles (docs/shader-draw-form.md §12.4 step 121),
+  `src/amd/compiler/aco_insert_fp_mode.cpp` on `main` (last changed by commit
+  `e030ac5d537344dfa66917cf1509de4ac70afb18`; sha256
+  `0476e9cf35c0357b38d8eaef0ef75ffc433bcd672a8757cf098d8379a2ff36b2`), read on
+  2027-01-02: that a result of 64 bits is rounded by the half- and
+  double-float round mode, and one of 32 bits, so that of `v_cvt_f32_f64`, by
+  the single-float one. No Mesa code or file is copied into this repository.
 - Use: for the output modifier (`float::Output` of `crates/wave`;
   docs/shader-draw-form.md §12.4 step 97): that the clamp is done after it
   (`src/amd/compiler/tests/test_optimizer.cpp`, same tag). No Mesa code or
@@ -657,6 +671,11 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   the cosine take turns), and the VOP3P fields (op_sel and neg_lo are the low
   result's, op_sel_hi and neg_hi the high one's). The packed entries give no
   precision: they are taken to round as the others.
+- Use, for the doubles (`crates/wave/src/double.rs`), the exchange and the
+  packed shifts (docs/shader-draw-form.md §12.4 step 121): the opcode entries
+  of `V_ADD_F64`, `V_CVT_F32_F64` (each half a unit in the last place),
+  `V_SWAP_B32`, `V_PK_LSHLREV_B16` and `V_PK_LSHRREV_B16`, and table 24 (the
+  round mode doubles share with half floats).
 - Use, for the output modifier (`float::Output` of `crates/wave`;
   docs/shader-draw-form.md §12.4 step 97): section 6.2 (the three factors; a
   result of -0 is made +0; ignored where the mode keeps denormals in results,

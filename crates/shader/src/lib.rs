@@ -22,8 +22,8 @@
 //! interpreter's own result is not established (a result that rounds or is
 //! a stand-in: `anaconda_wave::float::Basis`; one with an output
 //! modifier: `anaconda_wave::float::Output`; a conversion, a pack,
-//! arithmetic or a compare of half floats; a typed load of 16 bits a
-//! result), the shader gives the same
+//! arithmetic or a compare of half floats; arithmetic of doubles; a typed
+//! load of 16 bits a result), the shader gives the same
 //! result and says so ([`Lowered::approximations`]); reading its outcome
 //! counts `Hatch::ShaderApproximate`.
 //!
@@ -1355,8 +1355,8 @@ impl Lowered {
     /// logarithm, sine or cosine, which runs as a stand-in for the console's,
     /// a float made a byte of a dword, whose rounding and range are assumed
     /// (`anaconda_wave::float::Basis`), one with an output modifier
-    /// (`anaconda_wave::float::Output`), a conversion, a pack, arithmetic or
-    /// a compare of half floats
+    /// (`anaconda_wave::float::Output`), arithmetic of doubles, a conversion,
+    /// a pack, arithmetic or a compare of half floats
     /// (`anaconda_wave::vector::rests_on_half_mode`), a typed load of 16
     /// bits a result (`anaconda_wave::memory::Typed::narrowed`), an image
     /// access, a read of the program's own address, which is made up
@@ -1754,6 +1754,34 @@ pub(crate) mod tests {
         // The start, and after each run of the unit.
         assert_eq!(two.hlsl().matches("float_words = 1u;").count(), 2);
         assert_eq!(two.approximations(), ["v_add_f16_e32", "v_pk_add_f16"]);
+    }
+
+    #[test]
+    fn the_arithmetic_of_doubles_is_on_bits_once_a_program_and_counted_approximate() {
+        /// `v_add_f64 v[4:5], v[0:1], v[2:3]`, and `v_add_f64 v[4:5], v[0:1],
+        /// -|v[0:1]|`.
+        const ADD: [u32; 2] = [0xd564_0004, 0x0002_0500];
+        const ADD_MODIFIED: [u32; 2] = [0xd564_0204, 0x4002_0100];
+        /// `v_cvt_f32_f64_e32 v4, v[0:1]`.
+        const TO_SINGLE: u32 = 0x7e08_1f00;
+        let [a, b] = [ADD, ADD_MODIFIED];
+        let lowered = lower(&[a[0], a[1], b[0], b[1], TO_SINGLE, ENDPGM], STEP_LIMIT);
+        let hlsl = lowered.hlsl();
+        assert_eq!(hlsl.matches("uint2 v_add_f64(uint2 a, ").count(), 1);
+        assert!(hlsl.contains(", true, true), ld(HALF_TOWARD_ZERO) != 0u, why);"));
+        assert_eq!(
+            lowered.approximations(),
+            ["v_add_f64", "v_add_f64", "v_cvt_f32_f64_e32"]
+        );
+        // No host double anywhere in the shader's code.
+        for line in hlsl.lines() {
+            let code = line.split("//").next().unwrap_or_default();
+            for host in ["double ", "double2", "double(", "asdouble"] {
+                assert!(!code.contains(host), "{line}");
+            }
+        }
+        let none = lower(&[ENDPGM], STEP_LIMIT).hlsl();
+        assert!(!none.contains("double_"));
     }
 
     #[test]

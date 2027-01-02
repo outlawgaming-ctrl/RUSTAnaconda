@@ -44,6 +44,7 @@ use crate::{Cost, COMPUTE_REGIONS_FIRST, FLOAT_SOURCES};
 use anaconda_rdna::table::{Field, LiteralClass};
 use anaconda_rdna::{decode_wave, Encoding, Instruction, Modifiers, Operand, Value, Wave};
 use anaconda_wave::access::{vgpr, vgpr_pair, LanePair, LaneSource, Register, Source, DWORD_BITS};
+use anaconda_wave::double;
 use anaconda_wave::export::{Plan, REPEATED};
 use anaconda_wave::fetch::{self, unorm8_table, Format, FETCH_RANGE, UNORM8_VALUES};
 use anaconda_wave::float::{self, Basis};
@@ -90,7 +91,7 @@ use anaconda_wave::store::{
 };
 use anaconda_wave::vector::{
     dpp16_ctrl, lanewise, rests_on_half_mode, split, Lanewise, INDEXED_DESTINATION, INDEXED_SOURCE,
-    MASK_BIT_OF_DISABLED_LANE, MASK_SOURCE, PAST_THE_VGPRS, WIDE_SHIFTS,
+    MASK_BIT_OF_DISABLED_LANE, MASK_SOURCE, PAST_THE_VGPRS, SWAP, WIDE_SHIFTS,
 };
 use anaconda_wave::{
     base_name, branch_target, Error, Refusal, Wave64, HALF_LANES, QUAD_LANES, VGPRS,
@@ -111,7 +112,7 @@ const HELD_EXEC: &str = "lane_exec()";
 const FIRST_LANE_HELPER: &str = "nonzero(pair(EXEC)) && first_lane(pair(EXEC)) >= HELD";
 /// A 64-bit zero, the value of a source an opcode does not have.
 const ZERO: &str = "uint2(0u, 0u)";
-/// Whether the wave rounds half floats toward zero.
+/// Whether the wave rounds half floats and doubles toward zero.
 const TOWARD_ZERO: &str = "ld(HALF_TOWARD_ZERO) != 0u";
 /// What a lane pattern holds where a lane has no source.
 pub(crate) const NO_LANE: u32 = u32::MAX;
@@ -192,6 +193,8 @@ const TYPED_LOAD_REFUSALS: usize = 5;
 const TYPED_STORE: &str = include_str!("store.hlsl");
 /// The helpers of the typed `d16` forms, added to a program's tables once.
 const D16: &str = include_str!("d16.hlsl");
+/// The arithmetic of doubles, added to a program's tables once.
+const DOUBLE: &str = include_str!("double.hlsl");
 /// The locals a lane's `typed_store` fills and `typed_write` writes.
 const STORE_FOUND: &str = "uint2 places[4];\nuint values[4];\nuint masks[4];";
 /// A typed format's number formats, numbered from 1 in this order in its
@@ -790,10 +793,9 @@ impl<'a> Emitter<'a> {
             Encoding::Sop1 if name == READ_PLACE => self.read_place(inst, next),
             Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => scalar(inst, name),
             _ if interpolates(inst, name) => self.interpolated(inst, name),
-            Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 => {
+            Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 | Encoding::Vop3p => {
                 self.vector(at, inst, name)
             }
-            Encoding::Vop3p => self.mix(at, inst, name),
             Encoding::Ds => self.data_share(at, inst, name),
             Encoding::Exp => self.exported(inst),
             Encoding::Smem => self.scalar_load(inst, name),
@@ -2057,7 +2059,7 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
         Some(self.layout.vgpr(vgpr(op).ok()?))
     }
 
-    /// A VOP1, VOP2, VOPC or VOP3 instruction.
+    /// A VOP1, VOP2, VOPC, VOP3 or VOP3P instruction.
     fn vector(&mut self, at: usize, inst: &Instruction, name: &str) -> Option<Body> {
         match name {
             "v_nop" => Some(Body::default()),
@@ -2068,6 +2070,9 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
             INDEXED_DESTINATION => self.move_indexed(inst, false),
             "v_permlane16_b32" => self.permute_rows(inst, false),
             "v_permlanex16_b32" => self.permute_rows(inst, true),
+            SWAP => self.swap(inst),
+            _ if mix::result(name).is_some() => self.mix(at, inst, name),
+            _ if double::op(name).is_some() => self.double(inst, name),
             _ if WIDE_SHIFTS.iter().any(|(n, _)| *n == name) => self.shift_wide(inst, name),
             _ => {
                 let (op, writes_exec) = lanewise(name)?;
@@ -2080,6 +2085,52 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
                 }
             }
         }
+    }
+
+    /// An exchange of two VGPRs in each active lane.
+    fn swap(&mut self, inst: &Instruction) -> Option<Body> {
+        self.cost.lane_loops += 1;
+        let (dst, [src]) = one_destination(inst).ok()?;
+        let (dst, src) = (self.vgpr(dst)?, self.vgpr(src)?);
+        Some(Body {
+            compute: format!("uint2 exec = {};\n", self.exec()),
+            commit: each_active_lane(&format!(
+                "uint held = ld({dst}u + lane);\nst({dst}u + lane, ld({src}u + lane));\nst({src}u + lane, held);\n"
+            )),
+            refusals: Vec::new(),
+        })
+    }
+
+    /// Arithmetic of doubles (`anaconda_wave::double`, double.hlsl): every
+    /// active lane computes before any writes the dwords of its result.
+    // shortcut: one call an instruction, and a compiler inlines each: 43 sums,
+    // what a shader of the title holds on average, took DXC 0.75 s and 85 KB.
+    // Give them a unit as single floats have when a pipeline of them is slow.
+    fn double(&mut self, inst: &Instruction, name: &str) -> Option<Body> {
+        self.cost.lane_loops += 1;
+        self.approximate.push(inst.info.name);
+        self.add_once(DOUBLE);
+        let mut compute = format!("uint2 exec = {};\n", self.exec());
+        let mut given = String::new();
+        for (source, every) in split(inst).1.iter().zip(["every_a", "every_b"]) {
+            let pair = self.lane_pair(inst, source, every, &mut compute)?;
+            let (abs, neg) = (source.input.abs, source.input.neg);
+            given += &match abs || neg {
+                true => format!("double_modified({pair}, {abs}, {neg}), "),
+                false => format!("{pair}, "),
+            };
+        }
+        let written = double::written(inst).ok()?;
+        let dwords = ["result.x", "result.y"].map(String::from);
+        let loaded = self.loaded(dwords.into_iter().take(written.len()));
+        compute += &each_unrefused_lane(&format!(
+            "uint why;\nuint2 result = {name}({given}{TOWARD_ZERO}, why);\nrefused = why;\n{loaded}"
+        ));
+        Some(Body {
+            compute,
+            commit: self.loaded_written(*written.first()?, written.len() as u8),
+            refusals: double::REFUSALS.to_vec(),
+        })
     }
 
     /// A move in each active lane, M0 added to the VGPR number of its
@@ -2230,11 +2281,15 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
         // opcodes and compares and the conversions of an integer to a float,
         // of a float to an integer and between float sizes only: the
         // interpreter refuses it elsewhere. A half float result has them without SDWA, and so do
-        // the sources of `v_pack_b32_f16`, by op_sel, and a 16-bit shift.
+        // the sources of `v_pack_b32_f16`, by op_sel, and a 16-bit shift, a
+        // packed one those of two words each.
         let sub_dword = SubDword::of(inst, op).ok()?;
         let selects = sub_dword.map_or(String::new(), |sub| {
             let [(a, a_sext), (b, b_sext)] = sub.sources;
-            sdwa_read("a", a, a_sext) + &sdwa_read("b", b, b_sext)
+            match sub.high {
+                Some(high) => words_read("a", [a, high[0]]) + &words_read("b", [b, high[1]]),
+                None => sdwa_read("a", a, a_sext) + &sdwa_read("b", b, b_sext),
+            }
         });
         let placed = |value: String| match (sub_dword, vector_dst) {
             (Some(sub), Some(first)) => sdwa_place(&value, sub, &format!("ld({first}u + lane)")),
@@ -3228,6 +3283,13 @@ fn sdwa_read(name: &str, field: sdwa::Field, sext: bool) -> String {
         let bits = field.mask() >> field.shift;
         format!("{name} = ({name} >> {}u) & {bits:#x}u;\n", field.shift)
     }
+}
+
+/// The line that puts two words of source `name`'s dword in place of it, the
+/// first low.
+fn words_read(name: &str, words: [sdwa::Field; 2]) -> String {
+    let [low, high] = words.map(|word| half_of(name, (word.shift / u16::BITS) as u8));
+    format!("{name} = {low} | {high} << {}u;\n", u16::BITS)
 }
 
 /// `value` written to SDWA destination field of `sub`, `old` the

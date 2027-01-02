@@ -65,7 +65,7 @@ use anaconda_wave::scalar::{
     COUNTER_WAITS, EXTRACT_FIELD, EXTRACT_SIGNED_FIELD, MODE_REGISTER, MOVE_CONSTANT,
     MULTIPLY_CONSTANT, PURE, SET_BIT, SET_BIT_64,
 };
-use anaconda_wave::vector::{lanewise, rests_on_half_mode, split, Lanewise};
+use anaconda_wave::vector::{lanewise, rests_on_half_mode, split, Lanewise, SWAP};
 use anaconda_wave::{base_name, Refusal, SGPRS};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -698,12 +698,13 @@ pub(crate) fn writes_scc(name: &str) -> bool {
 }
 
 /// The operands `inst` writes: a scalar load's data, none for a SOPK
-/// compare or counter wait, or the destinations before an instruction's
-/// sources. A source taken for one is only made `Unknown`.
+/// compare or counter wait, both of an exchange, or the destinations before an
+/// instruction's sources. A source taken for one is only made `Unknown`.
 pub(crate) fn destinations(inst: &Instruction) -> Vec<&Operand> {
     match inst.encoding {
         Encoding::Smem => inst.operand(Field::Sdata).into_iter().collect(),
         Encoding::Sopk if reads_sdst_only(base_name(inst.info.name)) => Vec::new(),
+        _ if base_name(inst.info.name) == SWAP => inst.operands.iter().collect(),
         _ => split(inst).0.iter().collect(),
     }
 }
@@ -781,7 +782,7 @@ pub(crate) fn reads<'a>(
     name: &'a str,
 ) -> impl Iterator<Item = (&'a Operand, Use)> {
     let written = destinations(inst);
-    let reads_destination = READS_DESTINATION.contains(&name);
+    let reads_destination = name == SWAP || READS_DESTINATION.contains(&name);
     inst.operands
         .iter()
         .filter(move |op| reads_destination || !written.iter().any(|dst| std::ptr::eq(*dst, *op)))
@@ -1349,8 +1350,8 @@ fn is_return(tuple: &[Origin]) -> bool {
 /// one that rounds, or a stand-in's (`float::Basis`), an interpolation
 /// among them (`input::INTERPOLATED_AS`), the mixed-precision fused
 /// multiply-adds (`anaconda_wave::mix`), which round their result, one with
-/// an output modifier (`float::Output`), and half-float arithmetic, a
-/// conversion or a pack (`vector::rests_on_half_mode`).
+/// an output modifier (`float::Output`), and arithmetic of half floats or of
+/// doubles, a conversion or a pack (`vector::rests_on_half_mode`).
 fn rounds(inst: &Instruction, name: &str) -> bool {
     let mixes = anaconda_wave::mix::result(name).is_some();
     let vector = matches!(

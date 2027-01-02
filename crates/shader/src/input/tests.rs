@@ -866,6 +866,8 @@ const READ_EXEC: u32 = 0xbe88_047e;
 const NOP: u32 = 0xbf80_0000;
 /// `v_fmac_f32_e32 v7, v4, v5`: it adds v7 to the product.
 const FMAC_V7: u32 = 0x560e_0b04;
+/// `v_swap_b32 v4, v7` and `v_swap_b32 v7, v4`: each reads both.
+const SWAPS: [u32; 2] = [0x7e08_cb07, 0x7e0e_cb04];
 /// `v_mov_b32_dpp v20, v4 row_shr:1 row_mask:0xf bank_mask:0xf`: lane 0
 /// of each row keeps v20.
 const DPP_SHIFT: [u32; 2] = [0x7e28_02fa, 0xff01_1104];
@@ -927,6 +929,8 @@ fn each_scanned_word_is_the_instruction_meant() {
         (REFUSED, "v_frexp_mant_f16_e32 v0, v1"),
         (READ_EXEC, "s_mov_b64 s[8:9], exec"),
         (FMAC_V7, "v_fmac_f32_e32 v7, v4, v5"),
+        (SWAPS[0], "v_swap_b32 v4, v7"),
+        (SWAPS[1], "v_swap_b32 v7, v4"),
         (VCCZ_SKIP, "s_cbranch_vccz 1"),
         (INTERP, "v_interp_p1_f32_e32 v20, v4, attr0.x"),
         (READ_S0, "s_mov_b32 s8, s0"),
@@ -1086,8 +1090,10 @@ fn scan_parts(parts: &[&[u32]]) -> Result<(), InputRefusal> {
 }
 
 #[test]
-fn v_fmac_reads_its_destination() {
-    assert_eq!(scan(&[CALL, FMAC_V7, ENDPGM]), fetch_reads(&["v7"]));
+fn v_fmac_and_an_exchange_read_their_destination() {
+    for reads_v7 in [FMAC_V7, SWAPS[0], SWAPS[1]] {
+        assert_eq!(scan(&[CALL, reads_v7, ENDPGM]), fetch_reads(&["v7"]));
+    }
 }
 
 #[test]

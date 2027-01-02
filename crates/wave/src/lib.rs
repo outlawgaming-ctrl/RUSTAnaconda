@@ -31,7 +31,9 @@
 //! within 0.51 units in the last place; [`float::Basis`]); and those with an
 //! output modifier, which assume the mode lets it apply ([`float::Output`]).
 //! So is a typed buffer load or an image read of 16 bits a result, whose
-//! rounding or clamp is assumed ([`memory::Typed::narrowed`], [`image`]).
+//! rounding or clamp is assumed ([`memory::Typed::narrowed`], [`image`]), and
+//! arithmetic of half floats or doubles, as the mode at launch is
+//! ([`vector::rests_on_half_mode`]).
 //!
 //! It runs the instructions around the wave operations: the scalar ALU and
 //! compares on 32- and 64-bit values, program control, jumps and calls
@@ -39,11 +41,12 @@
 //! the host-written vertex fetch in place of
 //! a vertex program's call at dword 0 ([`fetch`]), a write of the
 //! float mode that keeps single floats rounding to nearest even and not
-//! their denormals in results, and with it the rounding of half floats to
-//! nearest even or toward zero
+//! their denormals in results, and with it the rounding of half floats and
+//! doubles to nearest even or toward zero
 //! ([`scalar::set_mode`]), and the 32-bit
 //! integer vector ALU (the high dword of a product and a shift and add of
-//! three sources among it), the shifts of low words and of 64-bit values,
+//! three sources among it), the shifts of low words, of both words and of
+//! 64-bit values, the exchange of two registers,
 //! the pack of two single floats into half floats
 //! or of two half floats, the converts of one to and from a half float, a
 //! pixel shader's read and interpolation of an attribute, of single or of
@@ -60,9 +63,10 @@
 //! values whose result does not depend on the console's float mode (but for
 //! the output modifier, [`float::Output`]): a NaN, a denormal and a few more
 //! cases are refused by value. Of half floats, one or two in a dword, it runs
-//! the arithmetic and the compares a shader of the title holds ([`half`]).
-//! The other float opcodes (`v_fmac_legacy_f32`, the other half-float ones
-//! and those of double floats), the other 16- and 64-bit vector
+//! the arithmetic and the compares a shader of the title holds ([`half`]), and
+//! of doubles the sum and the conversion to a single float ([`double`]).
+//! The other float opcodes (`v_fmac_legacy_f32`, the other half-float and
+//! double ones), the other 16- and 64-bit vector
 //! operations, memory other than a scalar buffer load, the lane loads
 //! `buffer_load_dword` to `x4` and the typed `buffer_load_format_*` and
 //! `tbuffer_load_format_*`, and the global loads `global_load_dword` to `x4`
@@ -92,6 +96,7 @@
 
 pub mod access;
 pub mod compute;
+pub mod double;
 mod error;
 pub mod export;
 pub mod fetch;
@@ -163,9 +168,10 @@ pub struct Wave64 {
     pub m0: u32,
     /// The scalar condition code.
     pub scc: bool,
-    /// Whether the float mode rounds half floats toward zero (MODE bits
-    /// 3:2 both set) and not to nearest even, which a launch is taken to
-    /// set: the one field of MODE that is kept ([`scalar::set_mode`]).
+    /// Whether the float mode rounds half floats and doubles toward zero
+    /// (MODE bits 3:2 both set) and not to nearest even, which a launch is
+    /// taken to set: the one field of MODE that is kept
+    /// ([`scalar::set_mode`]).
     pub half_toward_zero: bool,
     /// The primitive mask a pixel shader's wave is launched with (see
     /// [`input`]).
@@ -535,8 +541,8 @@ impl Wave64 {
     /// it, which leaves only the refusals that depend on the wave's values
     /// ([`lanes::DPP8_INACTIVE_SOURCE`], [`lanes::permute_refusal`]'s,
     /// [`vector::MASK_BIT_OF_DISABLED_LANE`], [`vector::PAST_THE_VGPRS`],
-    /// those of float arithmetic ([`float::REFUSALS`]),
-    /// [`input::NOT_THE_PRIM_MASK`], [`export::REPEATED`],
+    /// those of float arithmetic ([`float::REFUSALS`]) and of doubles
+    /// ([`double::REFUSALS`]), [`input::NOT_THE_PRIM_MASK`], [`export::REPEATED`],
     /// [`mesh::SECOND_ALLOC`],
     /// [`memory::DESCRIPTOR`], [`memory::LOAD_POINTER`], [`memory::NOT_GIVEN`],
     /// a write's [`store::ATOMIC_RETURN`], [`store::SHARED_BARRIER`],
@@ -550,7 +556,7 @@ impl Wave64 {
     /// other. A call's [`jump::LINK_DESTINATION`] and
     /// [`jump::CALL_LITERAL`] are among those it gives.
     ///
-    /// The first five, float arithmetic's and the prim mask's need an
+    /// The first five, float arithmetic's, doubles' and the prim mask's need an
     /// active lane, [`export::REPEATED`] an earlier export,
     /// [`mesh::SECOND_ALLOC`] an earlier request and
     /// [`scalar::FIELD_WIDTH`] a width no register of a new wave holds (a
@@ -652,10 +658,9 @@ impl Wave64 {
             _ if input::interpolates(inst, name) => {
                 self.interpolate(inst, name).map(|()| Flow::Next)
             }
-            Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 => {
+            Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 | Encoding::Vop3p => {
                 self.vector(inst, name).map(|()| Flow::Next)
             }
-            Encoding::Vop3p => self.mix(inst, name).map(|()| Flow::Next),
             Encoding::Ds => self.data_share(inst, name).map(|()| Flow::Next),
             Encoding::Exp => self.export(inst).map(|()| Flow::Next),
             Encoding::Smem => self.scalar_memory(inst, name).map(|()| Flow::Next),

@@ -826,6 +826,17 @@ uint v_lshlrev_b16(uint a, uint b) { return b << (a & WORD_SHIFT); }
 uint v_lshrrev_b16(uint a, uint b) { return b >> (a & WORD_SHIFT); }
 uint v_ashrrev_i16(uint a, uint b) { return uint(int(b << 16u) >> (16u + (a & WORD_SHIFT))); }
 
+// The same of each word, by a count in the other source's. A left shift of the
+// high word alone leaves its low bits clear.
+uint v_pk_lshlrev_b16(uint a, uint b)
+{
+    return (v_lshlrev_b16(a, b) & 0xffffu) | v_lshlrev_b16(a >> 16u, b & 0xffff0000u);
+}
+uint v_pk_lshrrev_b16(uint a, uint b)
+{
+    return v_lshrrev_b16(a, b & 0xffffu) | (v_lshrrev_b16(a >> 16u, b) & 0xffff0000u);
+}
+
 // The shifts of two dwords, by a count of bits 5:0.
 uint2 v_lshlrev_b64(uint a, uint2 b) { return shift_left_64(b, a); }
 uint2 v_lshrrev_b64(uint a, uint2 b) { return shift_right_64(b, a); }

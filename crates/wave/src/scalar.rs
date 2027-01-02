@@ -187,7 +187,7 @@ pub fn mode_write(bits: Hwreg, literal: u32) -> Result<(u8, u8), Refusal> {
 }
 
 /// What an `s_setreg_imm32_b32` the interpreter runs leaves for what runs
-/// after it: whether half floats then round toward zero
+/// after it: whether half floats and doubles then round toward zero
 /// ([`Wave64::half_toward_zero`]), or `None` when it does not write their
 /// round mode.
 ///

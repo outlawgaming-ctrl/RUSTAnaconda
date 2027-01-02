@@ -483,11 +483,12 @@ plan's D5) runs when it writes only MODE bits 7:0, leaves single floats
 rounding to nearest even and does not keep their denormals in results, which
 the float work assumes. Of those bits the
 shader keeps one field, the round mode of half and double floats (bits
-3:2; step 85), as a dword that says whether half floats round toward zero:
+3:2; step 85), as a dword that says whether these round toward zero:
 the title's only writes set that field alone, to nearest even or toward
 zero (run 82's survey). `v_cvt_f16_f32`, `v_interp_p2_f16`, the
-`v_fma_mixlo_f16` and `v_fma_mixhi_f16` of step 95 and the half-float
-arithmetic of step 113 round by it, and a launch is taken to give nearest even (§11.9). The rest of the
+`v_fma_mixlo_f16` and `v_fma_mixhi_f16` of step 95, the half-float
+arithmetic of step 113 and the doubles of step 121 round by it, and a launch
+is taken to give nearest even (§11.9). The rest of the
 denormal fields it does not read: denormals in and out of float arithmetic
 stop by value, and a half denormal is kept, counted as approximate. Every
 other write stops every wave that reaches it, with the instruction
@@ -505,7 +506,8 @@ A shader that holds a float result that is not established says so
 (`Lowered::approximations`), and each read of a wave's or a draw's outcome
 counts it once as `Hatch::ShaderApproximate`, whether or not a lane ran
 the instruction. There are six kinds: a result that rounds (sums,
-products, the fused multiply-add, the fraction, an integer made a float),
+products, the fused multiply-add, the fraction, an integer made a float, a
+sum of doubles, a double made a single float),
 on the assumption that the console rounds to nearest even; a conversion to
 or from a half float, a pack of two, and arithmetic or a compare of them
 (step 113), on the assumption that the console keeps half denormals and, in
@@ -10832,8 +10834,8 @@ compute, and drawn from what the waves exported.
      float compare and on the moves of step 116; any other count of
      `v_alignbyte_b32`, as the guide takes five bits of it and the two dwords
      hold eight bytes; `ds_read_i16`, `ds_read_u16_d16` and the accesses of a
-     byte; `v_swap_b32`, `v_pk_lshlrev_b16` and `v_pk_lshrrev_b16` (one shader
-     each), `global_load_ushort` (2) and the doubles (5).
+     byte; and the opcodes of step 121 (6 shaders) and `global_load_ushort`
+     (2).
 
      **Proof:** unit tests without the game: each opcode's words against an
      assembler's, each form of DPP over the lanes with its rows, its bound
@@ -10882,3 +10884,46 @@ compute, and drawn from what the waves exported.
      **To read from the next run:** no `image_gather4_lz_o`, and no image read
      with `d16`, may be left in the `survey:` lines; and what those programs
      stop at next.
+
+121. Built, the last arithmetic run 82's survey holds, all in compute shaders:
+     the sum of doubles `v_add_f64` (216 times) and the conversion to a single
+     float `v_cvt_f32_f64` (36), both in the same 5 shaders; the exchange of
+     two registers `v_swap_b32` (2 in 1); and the packed 16-bit shifts
+     `v_pk_lshlrev_b16` and `v_pk_lshrrev_b16` (1 each, in 1).
+
+     The doubles are worked out on their bits (`double.hlsl`), as single
+     floats are, so the host need not have them; a program that holds none has
+     none of that text. A sum rounds once, as the mode says of half floats and
+     doubles. By which field of the mode the conversion rounds is not
+     established, as the two open drivers differ. They agree but where doubles
+     round toward zero, so there an inexact one stops by name; the title sets
+     that mode only in programs that interpolate half floats, which are no
+     compute shaders. A NaN, a denormal and a result at or below the smallest
+     normal stop by value, as with single floats. No switch and no new hatch:
+     a shader with doubles is counted by `Hatch::ShaderApproximate`, as its
+     mode at launch is assumed.
+
+     An exchange writes its source too, which a sample's coordinates and the
+     vertex fetch's registers are checked for.
+
+     Left out, and refused by name as before: every other operation of
+     doubles, an output modifier or a clamp of these, a packed shift with a
+     clamp or of an inline float, the other packed integer opcodes, and
+     `global_load_ushort`.
+
+     **Proof:** unit tests without the game: each instruction's words against
+     an assembler's; the interpreter's sum of 50,000 pairs of doubles against
+     whole-number arithmetic, each way of rounding; the edges by hand, ties, a
+     carry between the dwords, cancelled terms and both ends of the range
+     among them; and the refusals. The lowered program agrees with the
+     interpreter on those edges and refusals, and on sums of the values the
+     test waves hold. On a software adapter in a container, every program of
+     the corpus that holds one leaves the interpreter's bits, in whole waves
+     of both sizes and in lanes alone. Each rule was seen failing when taken
+     out, on both sides. Not yet run on WARP. Not run in the game or on a real
+     card.
+
+     **To read from the next run:** none of these opcodes may be left in the
+     `survey:` lines; what those programs stop at next; and the count of the
+     stop `a double rounded to a single float while doubles round toward
+     zero`, which should stay 0.

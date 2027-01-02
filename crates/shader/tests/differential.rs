@@ -17,6 +17,7 @@ use anaconda_shader::{
 };
 use anaconda_wave::access::EXEC_UPPER;
 use anaconda_wave::compute::GROUP_THREADS;
+use anaconda_wave::double;
 use anaconda_wave::fetch::FETCH_RANGE;
 use anaconda_wave::float;
 use anaconda_wave::half;
@@ -60,8 +61,10 @@ fn the_corpus_is_the_interpreters_tests_and_every_program_lowers() {
         let hlsl = lowered.hlsl();
         let (before, instructions) = hlsl.split_once(INSTRUCTIONS).unwrap_or_default();
         named += instructions;
-        if helpers.is_empty() {
-            helpers = before.to_string();
+        // The functions of doubles are in a program that holds one alone.
+        let doubles = |text: &str| text.contains("double_admit(");
+        if helpers.is_empty() || (doubles(before) && !doubles(&helpers)) {
+            helpers += before;
         }
     }
     // Every opcode of the interpreter's tables is run by some program, as
@@ -102,7 +105,8 @@ fn the_corpus_is_the_interpreters_tests_and_every_program_lowers() {
         assert!(named.contains(&format!(" {called}(")), "{name}: no program");
     }
     // Half floats run as these where no single-float opcode gives them.
-    for (name, _) in half::OPS {
+    let doubles = double::OPS.iter().map(|(name, _)| name);
+    for name in half::OPS.iter().map(|(name, _)| name).chain(doubles) {
         assert!(named.contains(&format!(" {name}(")), "{name}: no program");
         assert!(defines(name), "{name}: no helper defines it");
     }
