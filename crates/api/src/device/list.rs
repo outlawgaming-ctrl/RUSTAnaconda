@@ -324,10 +324,12 @@ pub(super) fn count(hatches: &HatchTally, hatch: Hatch, n: u64) {
 /// Counts what the stops of settled lists say (`GpuMemory::finish_work`):
 /// each reason reached as `Hatch::ShaderStopped`, each stage at the step
 /// limit as `Hatch::GpuStepLimitHit` (docs/shader-draw-form.md §12.4 step
-/// 61).
+/// 61), each query result they leave not known as
+/// `Hatch::QueryResultUnknown` (step 136).
 pub(super) fn count_stops(hatches: &HatchTally, stops: StopsRead) {
     count(hatches, Hatch::ShaderStopped, stops.reached);
     count(hatches, Hatch::GpuStepLimitHit, stops.step_limits_hit);
+    count(hatches, Hatch::QueryResultUnknown, stops.query_results);
 }
 
 /// Whether the run's GPU wants the lists recorded.

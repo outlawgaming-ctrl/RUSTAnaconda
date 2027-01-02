@@ -186,14 +186,19 @@ impl Stored {
     }
 
     /// Writes the target's commit as it is before a draw, the colour in it,
-    /// and the tables, the vertices' naming the buffer at `buffer`.
+    /// and the tables, the vertices' naming the buffer at `buffer`, or for 0
+    /// one of no bytes.
     fn fill(&self, buffer: u64) {
         self.target.fill(UNTOUCHED);
         let colour = IMAGE_COLOUR.map(f32::to_bits);
         let at = self.target.address() + COLOUR_AT as u64;
         // SAFETY: inside a live allocation the replayer has finished with.
         unsafe { std::ptr::copy_nonoverlapping(colour.as_ptr(), at as *mut u32, 4) };
-        write_table(self.tables.address(), &[raw_record(buffer, 48)]);
+        let record = match buffer {
+            0 => [0; DESCRIPTOR_BYTES],
+            _ => raw_record(buffer, 48),
+        };
+        write_table(self.tables.address(), &[record]);
         write_table(self.colours(), &[raw_record(at, 16)]);
     }
 
@@ -214,6 +219,11 @@ impl Stored {
 
     /// A draw of `description`'s three vertices, those at `vertices`.
     fn draw(&self, description: usize, vertices: u64) -> Recording {
+        self.list(description, vertices, &[DRAW])
+    }
+
+    /// `commands` after the state [`Self::draw`] sets.
+    fn list(&self, description: usize, vertices: u64, commands: &[Command]) -> Recording {
         let mut list = list(description, 0, vertices, 0, true);
         for (index, handle) in [
             (1, self.tables.address()),
@@ -221,15 +231,17 @@ impl Stored {
         ] {
             list.push(Command::GraphicsRootTable { index, handle });
         }
-        list.push(Command::Draw {
-            vertices: 3,
-            instances: 1,
-            start_vertex: 0,
-            start_instance: 0,
-        });
+        commands.iter().for_each(|&command| list.push(command));
         list
     }
 }
+
+const DRAW: Command = Command::Draw {
+    vertices: 3,
+    instances: 1,
+    start_vertex: 0,
+    start_instance: 0,
+};
 
 /// The draws made, those of them counted as stores assumed, the stops their
 /// shaders reached and the slots passed over.
@@ -415,9 +427,6 @@ fn a_draw_not_given_its_vertices_buffer_is_made_and_stores_nothing() {
         ("zeros", 0, true, false),
     ] {
         stored.fill(buffer);
-        if buffer == 0 {
-            write_table(stored.tables.address(), &[[0; DESCRIPTOR_BYTES]]);
-        }
         stored.served.store(served, Ordering::Relaxed);
         let executed = title.execute(&storing);
         let (made, assumed, reached, _) = counted(&executed);
@@ -428,4 +437,133 @@ fn a_draw_not_given_its_vertices_buffer_is_made_and_stores_nothing() {
         let drawn = pixels.iter().any(|pixel| *pixel != clear);
         assert_eq!(drawn, !stops, "{name}");
     }
+}
+
+/// What this proves (docs/shader-draw-form.md §12.4 step 136): the samples a
+/// query counts are not known, and counted so once, when the vertices of its
+/// draw stop, and when its pixels do. Over the same draw with the buffers
+/// held, or the vertices' of no bytes, it counts the pixels drawn. One with a
+/// stopped draw and a refused one is counted not known once too.
+#[test]
+fn a_query_over_a_draw_that_stops_is_not_known() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    let stored = Stored::new(&gpu);
+    let title = stored.title();
+    let held = stored.target.address();
+    let asking = [
+        Command::BeginQuery(query(0)),
+        DRAW,
+        Command::EndQuery(query(0)),
+        resolve_queries(1),
+    ];
+    for (name, description, buffer, colours, stops) in [
+        (
+            "held",
+            STORES_IN_COLOUR,
+            held,
+            held + COLOUR_AT as u64,
+            false,
+        ),
+        ("zeros", STORES, 0, held, false),
+        ("vertices", STORES, UNHELD_AT, held, true),
+        ("pixels", STORES_IN_COLOUR, held, UNHELD_AT, true),
+    ] {
+        stored.fill(buffer);
+        write_table(stored.colours(), &[raw_record(colours, 16)]);
+        let executed = title.execute(&stored.list(description, title.address, &asking));
+        assert_eq!(executed.draws_made, 1, "{name}: {executed:?}");
+        assert_eq!(executed.stops_reached > 0, stops, "{name}: {executed:?}");
+        assert_eq!(executed.query_results_unknown, u64::from(stops), "{name}");
+        let drawn = pixels_drawn(&gpu, title);
+        assert_eq!(drawn > 0, !stops, "{name}");
+        let count = if stops {
+            Err(Unknown::Stopped)
+        } else {
+            Ok(drawn)
+        };
+        assert_eq!(title.counts(), [[count]], "{name}");
+    }
+
+    stored.fill(UNHELD_AT);
+    // No draw from an instance past the first is served.
+    let refused = Command::Draw {
+        vertices: 3,
+        instances: 1,
+        start_vertex: 0,
+        start_instance: 1,
+    };
+    let [begin, draw, end, resolve] = asking;
+    let asking = [begin, draw, refused, end, resolve];
+    let executed = title.execute(&stored.list(STORES, title.address, &asking));
+    assert!(executed.stops_reached > 0, "{executed:?}");
+    assert_eq!(executed.draws_refused.of(Unresolved::State), 1);
+    assert_eq!(executed.query_results_unknown, 1);
+    assert_eq!(title.counts(), [[Err(Unknown::NotCounted)]]);
+}
+
+/// What this proves (docs/shader-draw-form.md §12.4 step 136): a query whose
+/// draws go to two host lists is not known for a stop in the first, and one
+/// beside it, whose draws stop nowhere, counts them. So they are when their
+/// results are read before their execute is settled; when they are read after
+/// the next one has settled it and made draws of its own; and when a later
+/// execute is the first to resolve them. Each result not known is counted
+/// once, when the execute that resolves it is settled.
+#[test]
+fn a_stop_in_one_host_list_of_a_query_is_known_before_and_after_its_settle() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    let stored = Stored::new(&gpu);
+    let title = stored.title();
+    stored.fill(UNHELD_AT);
+    // Another table of the vertices', whose buffer has no bytes: none stops.
+    let whole = stored.colours() + TABLE_READ_BYTES;
+    write_table(whole, &[[0; DESCRIPTOR_BYTES]]);
+    let bind = |handle| Command::GraphicsRootTable { index: 1, handle };
+    let [both, second] = [0, 1].map(query);
+    let mut commands = vec![Command::BeginQuery(both), DRAW];
+    commands.extend([bind(whole), Command::BeginQuery(second)]);
+    // More draws than one host list holds.
+    commands.extend([DRAW; HANG_PIECES_LOGGED]);
+    commands.extend([Command::EndQuery(second), Command::EndQuery(both)]);
+    let asking = stored.list(STORES, title.address, &commands);
+    let stops_last = [bind(whole), DRAW, bind(stored.tables.address()), DRAW];
+    let other = stored.list(STORES, title.address, &stops_last);
+    let mut resolving = Recording::new();
+    resolving.push(resolve_queries(2));
+
+    let (heaps, queue) = (title.heaps(), gpu.queue());
+    let sent = queue.timeline().sent();
+    let executed = heaps.execute(&[&asking, &resolving]);
+    assert!(queue.timeline().sent() > sent + 1, "the list was not split");
+    assert_eq!(executed.draws_made, HANG_PIECES_LOGGED as u64 + 1);
+    assert_eq!(executed.query_results_unknown, 0, "not known to have run");
+    queue.wait_idle().unwrap();
+    let early = title.counts();
+    assert_eq!(heaps.settle().query_results, 1);
+    let drawn = pixels_drawn(&gpu, title);
+    assert!(drawn > 0);
+    let counts = [Err(Unknown::Stopped), Ok(drawn * HANG_PIECES_LOGGED as u64)];
+    assert_eq!(early, [counts], "before the settle");
+
+    heaps.execute(&[&asking, &resolving]);
+    let late = heaps.query_results();
+    let executed = heaps.execute(&[&other]);
+    assert_eq!(executed.query_results_unknown, 1, "the settled one's");
+    queue.wait_idle().unwrap();
+    let late: Vec<_> = late.into_iter().map(|read| read()).collect();
+    assert_eq!(late, [counts], "after the settle");
+
+    heaps.execute(&[&asking]);
+    let executed = heaps.execute(&[&other, &resolving]);
+    assert_eq!(executed.query_results_unknown, 0, "nothing was resolved");
+    queue.wait_idle().unwrap();
+    assert_eq!(title.counts(), [counts], "resolved by a later execute");
+    assert_eq!(heaps.settle().query_results, 1);
 }

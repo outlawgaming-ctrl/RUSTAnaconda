@@ -897,10 +897,12 @@ pub struct Executed {
     pub mesh_indirect_refused: Tally,
     /// The results of the queries the title resolved (slot 30).
     pub query_results: u64,
-    /// The results of [`Self::query_results`] the host does not know and
-    /// writes as [`super::query::UNKNOWN_SAMPLES`]
-    /// (`Hatch::QueryResultUnknown`, docs/shader-draw-form.md §12.4 step
-    /// 126).
+    /// The query results the host does not know and writes as
+    /// [`super::query::UNKNOWN_SAMPLES`] (`Hatch::QueryResultUnknown`,
+    /// docs/shader-draw-form.md §12.4 step 126): those of
+    /// [`Self::query_results`] not known before the GPU runs, and those a
+    /// draw's stop leaves not known (step 136), reported with the next
+    /// execute as `stops_reached` is.
     pub query_results_unknown: u64,
 }
 
@@ -1926,7 +1928,7 @@ pub trait Host {
     /// Keeps which host queries hold the results `resolve` names, as they
     /// are at this command, to be read once the work has run
     /// ([`GpuMemory::query_results`](crate::GpuMemory::query_results)), and
-    /// says how many are not known. By default none is.
+    /// says how many are not known already. By default none is known.
     fn resolve_queries(&mut self, resolve: &Resolve) -> u64 {
         resolve.count.into()
     }

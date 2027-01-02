@@ -2368,8 +2368,9 @@ pub fn step_limits_hit(counts: &[u32], stop_slots: [usize; 3]) -> u64 {
 }
 
 /// What the `stops` buffers of the pieces of settled lists say, for the
-/// next execute to count: the stop reasons reached (`Hatch::ShaderStopped`)
-/// and the stages that hit the step limit (`Hatch::GpuStepLimitHit`).
+/// next execute to count: the stop reasons reached (`Hatch::ShaderStopped`),
+/// the stages that hit the step limit (`Hatch::GpuStepLimitHit`) and the
+/// query results they leave not known (`Hatch::QueryResultUnknown`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StopsRead {
     /// Stop reasons reached, one for each reason of each piece
@@ -2377,6 +2378,10 @@ pub struct StopsRead {
     pub reached: u64,
     /// Stages that stopped lanes at the step limit ([`step_limits_hit`]).
     pub step_limits_hit: u64,
+    /// Results of the title's occlusion queries not known because a draw
+    /// that the query counts reached a stop (docs/shader-draw-form.md §12.4
+    /// step 136).
+    pub query_results: u64,
 }
 
 impl StopsRead {
@@ -2386,6 +2391,7 @@ impl StopsRead {
         StopsRead {
             reached: stops_reached(counts),
             step_limits_hit: step_limits_hit(counts, stop_slots),
+            query_results: 0,
         }
     }
 }
@@ -2463,6 +2469,7 @@ impl std::ops::AddAssign for StopsRead {
     fn add_assign(&mut self, other: StopsRead) {
         self.reached += other.reached;
         self.step_limits_hit += other.step_limits_hit;
+        self.query_results += other.query_results;
     }
 }
 
@@ -3479,13 +3486,19 @@ mod tests {
             read,
             StopsRead {
                 reached: 3,
-                step_limits_hit: 2
+                step_limits_hit: 2,
+                query_results: 0,
             }
         );
+        let read = StopsRead {
+            query_results: 5,
+            ..read
+        };
         let mut total = StopsRead::default();
         total += read;
         total += read;
         assert_eq!((total.reached, total.step_limits_hit), (6, 4));
+        assert_eq!(total.query_results, 10);
     }
 
     #[test]

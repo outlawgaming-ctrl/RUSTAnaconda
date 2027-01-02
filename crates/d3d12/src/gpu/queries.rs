@@ -1,10 +1,14 @@
 //! The host queries that count the title's occlusion queries
 //! (docs/shader-draw-form.md §12.4 step 126): one query heap, and the
-//! read-back buffer each of its queries is resolved into where it ends.
+//! read-back buffer each of its queries is resolved into where it ends; and
+//! whether a draw each counted reached a shader stop (step 136).
 
 use super::blit::{buffer_desc, committed};
-use anaconda_memory::list::query::{HEAP_TYPE_OCCLUSION, RESULT_BYTES, TYPE_OCCLUSION};
-use std::sync::{Arc, Mutex, Once, PoisonError};
+use super::replay::Resolve;
+use anaconda_memory::list::query::{
+    self, Count, Unknown, HEAP_TYPE_OCCLUSION, RESULT_BYTES, TYPE_OCCLUSION,
+};
+use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12Device, ID3D12GraphicsCommandList, ID3D12QueryHeap, ID3D12Resource,
     D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_OCCLUSION,
@@ -36,6 +40,10 @@ pub(super) struct Counts {
 pub(super) struct Part {
     counts: Arc<Counts>,
     index: u32,
+    /// The `stops` buffers of the draws it counts, by GPU address.
+    stops: Mutex<Vec<u64>>,
+    /// Whether one of those draws stopped, once asked ([`Part::stopped`]).
+    stopped: OnceLock<bool>,
 }
 
 impl Drop for Part {
@@ -90,19 +98,26 @@ impl Counts {
         Some(Arc::new(Part {
             counts: self.clone(),
             index,
+            stops: Mutex::new(Vec::new()),
+            stopped: OnceLock::new(),
         }))
     }
 
     /// The samples each of `queries` counted, the sum of its parts, once
-    /// the GPU has run the lists they ended in.
-    pub(super) fn read(&self, queries: &[Option<Vec<Arc<Part>>>]) -> Vec<Option<u64>> {
+    /// the GPU has run the lists they ended in; `resolve` knows which of
+    /// their draws stopped.
+    pub(super) fn read(
+        &self,
+        queries: &[Option<Vec<Arc<Part>>>],
+        resolve: &dyn Resolve,
+    ) -> Vec<Count> {
         let mut mapped = std::ptr::null_mut();
         // SAFETY: the buffer is live; no range says all of it may be read.
         if let Err(e) = unsafe { self.results.Map(0, None, Some(&mut mapped)) } {
             eprintln!("[graphics] replay: query results not read: {e}");
-            return vec![None; queries.len()];
+            return vec![Err(Unknown::NotCounted); queries.len()];
         }
-        let count = |part: &Arc<Part>| {
+        let samples = |part: &Arc<Part>| {
             // SAFETY: the buffer holds a u64 for each query of the heap,
             // mapped until the unmap below, and the GPU writes this one no
             // more while its part is held.
@@ -113,15 +128,36 @@ impl Counts {
                     .read_volatile()
             }
         };
-        let sum = |parts: &Vec<Arc<Part>>| parts.iter().map(count).sum();
-        let samples = queries.iter().map(|q| q.as_ref().map(sum)).collect();
+        let counts = queries
+            .iter()
+            .map(|parts| query::count(parts.as_deref(), |part| part.stopped(resolve), samples))
+            .collect();
         // SAFETY: mapped above; the empty range says nothing was written.
         unsafe { self.results.Unmap(0, Some(&D3D12_RANGE::default())) };
-        samples
+        counts
     }
 }
 
 impl Part {
+    /// Counts a draw whose `stops` buffers start at `stops`.
+    pub(super) fn counts_draw(&self, stops: u64) {
+        // A push leaves the list whole, whatever a panic left.
+        let draws = self.stops.lock();
+        draws.unwrap_or_else(PoisonError::into_inner).push(stops);
+    }
+
+    /// Whether a draw it counts stopped, once the GPU has run them. Read
+    /// from `resolve` once: the settle of its execute asks before
+    /// [`Resolve::ran`] frees the `stops` buffers, and waits while another
+    /// thread reads them here, so no one reads a buffer given to a later
+    /// draw (docs/shader-draw-form.md §12.4 step 136).
+    pub(super) fn stopped(&self, resolve: &dyn Resolve) -> bool {
+        *self.stopped.get_or_init(|| {
+            let draws = self.stops.lock().unwrap_or_else(PoisonError::into_inner);
+            draws.iter().any(|&stops| resolve.stopped(stops))
+        })
+    }
+
     /// Ends it in the open `list` it began in, and has its result written
     /// there.
     pub(super) fn end(&self, list: &ID3D12GraphicsCommandList) {
