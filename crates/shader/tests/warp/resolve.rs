@@ -62,7 +62,9 @@ use anaconda_memory::list::target::fixture::{
     bound_render_target, render_target_entry, texture_desc, with, with_flags, SIDE,
 };
 use anaconda_memory::list::target::ALLOW_UNORDERED_ACCESS;
-use anaconda_memory::list::view::fixture::{unordered_desc, R32_TYPELESS, UNORDERED_RAW};
+use anaconda_memory::list::view::fixture::{
+    shader_resource_desc, unordered_desc, R32_TYPELESS, UNORDERED_RAW,
+};
 use anaconda_memory::list::view::{BufferView, DESCRIPTOR_BYTES};
 use anaconda_memory::list::{
     self as recorded, Command, IndexBuffer, IndexFormat, Recording, Topology, VertexBuffer,
@@ -73,7 +75,7 @@ use anaconda_memory::{
     WaitCaller,
 };
 use anaconda_pipeline::launch::{
-    Launch as SgprLaunch, LaunchRefusal, Source, SourceKind, StageMap,
+    Launch as SgprLaunch, LaunchRefusal, SlotMask, Source, SourceKind, StageMap,
 };
 use anaconda_pipeline::root_signature::Descriptor;
 use anaconda_pipeline::{OPAQUE, TOPOLOGY_TRIANGLE};
@@ -3810,6 +3812,143 @@ fn a_dispatch_whose_buffer_shares_the_tables_region_is_made() {
     assert_eq!(executed.dispatches_made, 1, "{executed:?}");
     assert_eq!(gpu.queue().timeline().sent(), sent + 1);
     assert_stored(&dwords_at(target, STORE_BYTES));
+}
+
+/// A program of one table, its low half in s4, whose thread `n`, in v0,
+/// loads element `n` of slot 1's typed buffer and the second dword of
+/// element `n` of slot 2's structured one and stores both at element `n`
+/// of slot 0's; encodings by llvm-mc.
+#[rustfmt::skip]
+const VIEW_LOADS: &[u32] = &[
+    0xbe85_0380, // s_mov_b32 s5, 0
+    0xf408_0202, 0xfa00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+    0xf408_0302, 0xfa00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+    0xf408_0402, 0xfa00_0040, // s_load_dwordx4 s[16:19], s[4:5], 0x40
+    0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+    0xe000_2000, 0x8003_0100, // buffer_load_format_x v1, v0, s[12:15], 0 idxen
+    0xe030_2004, 0x8004_0200, // buffer_load_dword v2, v0, s[16:19], 0 idxen offset:4
+    0xbf8c_3f70, // s_waitcnt vmcnt(0)
+    0xe074_2000, 0x8002_0100, // buffer_store_dwordx2 v[1:2], v0, s[8:11], 0 idxen
+    0xbf81_0000, // s_endpgm
+];
+
+/// What this proves (§12.4 step 118): the views device method 18 makes of a
+/// buffer, in slots of a table the title copied its descriptors into, give
+/// a dispatch their regions, and its waves read each element in the view's
+/// format from the view's first one on, and 0 past its last. A program
+/// that stores through such a view is refused, and the buffer keeps its
+/// bytes.
+#[test]
+fn a_dispatch_reads_a_typed_and_a_structured_shader_view() {
+    const R8_UINT: u32 = 62;
+    const TYPED_FIRST: usize = 5;
+    const TYPED: usize = 48;
+    const STRUCTURED_AT: usize = 0x1000;
+    const STRUCTURED_FIRST: usize = 3;
+    const STRUCTURED_STRIDE: usize = 12;
+    const STORED_STRIDE: u32 = 8;
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Made first, so freed after the heaps.
+    let target = Allocation::of(STORE_PATTERN);
+    let source = Allocation::of(0);
+    let bytes: Vec<u8> = (0..ALLOCATION_BYTES)
+        .map(|n| (n * 7 + n / 256) as u8)
+        .collect();
+    // SAFETY: the allocation is that long, and no list uses it yet.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), source.0.cast(), bytes.len()) };
+    let launch = StageMap {
+        user_sgprs: TABLE_STORES_USER_SGPRS,
+        sources: vec![Source {
+            first: TABLE_STORES_TABLE_SGPR,
+            kind: SourceKind::Table { parameter: 0 },
+        }],
+    };
+    let counts = lowered_program(VIEW_LOADS, launch, vec![(0, 0), (0, 1), (0, 2)]);
+    let title = Title::of(&gpu, counts, BTreeSet::new(), |dwords| {
+        dwords.fill(UNTOUCHED);
+    });
+    target.commit(title.heaps());
+    source.commit(title.heaps());
+
+    let all = ALLOCATION_BYTES as u64;
+    let stored = unordered_desc(0, 0, GROUP_LANES, STORED_STRIDE, 0);
+    let typed = shader_resource_desc(R8_UINT, TYPED_FIRST as u64, TYPED as u32, 0, 0);
+    let structured = shader_resource_desc(
+        0,
+        STRUCTURED_FIRST as u64,
+        GROUP_LANES,
+        STRUCTURED_STRIDE as u32,
+        0,
+    );
+    let structured_at = source.address() + STRUCTURED_AT as u64;
+    let views = [
+        BufferView::unordered(target.address(), all, &stored),
+        BufferView::shader_resource(source.address(), all, &typed),
+        BufferView::shader_resource(structured_at, all - STRUCTURED_AT as u64, &structured),
+    ]
+    .map(|view| view.expect("a view taken").descriptor());
+    let table = title.host as u64 + STORE_TABLE_AT as u64;
+    write_table(table, &views);
+    // The program said to store through one slot of the table alone.
+    let execute = |stored: u16| {
+        let mut r = Recording::new();
+        r.push(Command::ComputePipeline(recorded::ComputePipeline {
+            program: 0,
+            form: recorded::ComputeForm::Waves,
+            writes: recorded::ProgramWrites::Named,
+            view_heap: false,
+        }));
+        r.push(Command::ComputeRootSignature(1));
+        r.push(Command::ComputeRootTable {
+            index: 0,
+            handle: table,
+        });
+        r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+        let bytes = dwords_at(table, TABLE_READ_BYTES as usize);
+        let bytes: Vec<u8> = bytes.iter().flat_map(|d| d.to_le_bytes()).collect();
+        let read = TableRead::of(0, table, Some(&bytes), &WriteTargets::new(), false);
+        let index = r.commands().len() - 1;
+        r.set_dispatch_tables(vec![(index, vec![read])]);
+        let mut slots = recorded::ProgramSlots::default();
+        slots.write_slots[0] = SlotMask::bit(stored).unwrap();
+        r.set_program_slots(0, slots);
+        title.execute(&r)
+    };
+    let refused = execute(1);
+    assert_eq!(refused.dispatches_made, 0, "{refused:?}");
+    assert_eq!(
+        refused
+            .dispatches_refused
+            .of(Unresolved::ComputeStoreReadOnly),
+        1,
+        "{refused:?}"
+    );
+    let executed = execute(0);
+    assert_eq!(
+        executed,
+        Executed {
+            dispatches_made: 1,
+            ..Executed::default()
+        }
+    );
+    let written = dwords_at(target.address(), ALLOCATION_BYTES);
+    let (lanes, rest) = written.split_at(GROUP_LANES as usize * 2);
+    for (n, lane) in lanes.chunks_exact(2).enumerate() {
+        let typed = match n < TYPED {
+            true => bytes[TYPED_FIRST + n].into(),
+            false => 0,
+        };
+        let at = STRUCTURED_AT + (STRUCTURED_FIRST + n) * STRUCTURED_STRIDE + 4;
+        let structured = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        assert_eq!(lane, [typed, structured], "lane {n}");
+    }
+    assert!(rest.iter().all(|&d| d == STORE_PATTERN));
+    let after = dwords_at(source.address(), ALLOCATION_BYTES);
+    assert!(after.iter().flat_map(|d| d.to_le_bytes()).eq(bytes));
 }
 
 /// Where [`HEAP_LOADS`]' source dword lies in the title's allocation,

@@ -140,7 +140,7 @@ use super::indirect::{
     Argument, Freshness, StaledBy, Staler, ViewWrite, Writer, Writes, Written, WrittenCounts,
 };
 use super::resolve::COMPUTE_GROUPS_MAX;
-use super::table::TableRead;
+use super::table::{TableRead, VIEW_HEAP_INDEX};
 use super::target::{bound_targets, Target, TargetKind};
 use super::{
     draw_refusal, indexed_draw_refusal, u32_at, Bound, Command, ComputeForm, IndexBuffer, MeshGap,
@@ -151,7 +151,7 @@ use super::{
 };
 use anaconda_pipeline::launch::WRITE_SLOT_TABLES;
 use anaconda_pipeline::{TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -281,6 +281,11 @@ pub enum Unresolved {
     /// runs for one ([`groups_in_all`], docs/shader-draw-form.md §12.4 step
     /// 82).
     ComputeGroups,
+    /// A dispatch whose program has a store through a slot that holds a view
+    /// the host made read only ([`read_only_store`], logged once a program
+    /// with the slot). By the program's code: Direct3D takes any descriptor
+    /// in a slot whose store no wave reaches.
+    ComputeStoreReadOnly,
     /// A dispatch whose program's launch rows name a table slot that holds
     /// no view the host made when the queue read it at the execute: a view
     /// of a form not served, a free-list link, or a table not read
@@ -426,6 +431,7 @@ impl Unresolved {
         Unresolved::ComputeIndirectStale,
         Unresolved::ComputeIndirectRange,
         Unresolved::ComputeGroups,
+        Unresolved::ComputeStoreReadOnly,
         Unresolved::ComputeDescriptor,
         Unresolved::Layout,
         Unresolved::Resource,
@@ -1465,7 +1471,21 @@ impl fmt::Display for Dispatch<'_> {
             tables_said(&self.bound.compute_tables),
             constants_said(self.constants()),
             tables_read_said(self.recording, self.index)
-        )
+        )?;
+        let store = (self.why == Unresolved::ComputeStoreReadOnly)
+            .then(|| read_only_store((self.recording, self.index), self.bound));
+        match store.flatten() {
+            Some((VIEW_HEAP_INDEX, slot)) => {
+                write!(f, ", a store through the view heap's read-only slot {slot}")
+            }
+            Some((table, slot)) => {
+                write!(
+                    f,
+                    ", a store through root table {table}'s read-only slot {slot}"
+                )
+            }
+            None => Ok(()),
+        }
     }
 }
 
@@ -1474,26 +1494,38 @@ impl fmt::Display for Dispatch<'_> {
 pub const DISPATCHES_LOGGED_EACH: u32 = 8;
 
 /// How many dispatches of each compute program a host logged, so that it
-/// logs each program's first [`DISPATCHES_LOGGED_EACH`] and no more.
+/// logs each program's first [`DISPATCHES_LOGGED_EACH`] and no more, but for
+/// its first refused as [`Unresolved::ComputeStoreReadOnly`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct FirstDispatches(BTreeMap<Option<usize>, u32>);
+pub struct FirstDispatches {
+    logged: BTreeMap<Option<usize>, u32>,
+    /// The programs whose first dispatch refused so was logged.
+    read_only_stores: BTreeSet<Option<usize>>,
+}
 
 impl FirstDispatches {
     /// None logged yet.
     pub const fn new() -> FirstDispatches {
-        FirstDispatches(BTreeMap::new())
+        FirstDispatches {
+            logged: BTreeMap::new(),
+            read_only_stores: BTreeSet::new(),
+        }
     }
 
-    /// Whether `dispatch` is one of its program's first; counted when it
-    /// is.
+    /// Whether `dispatch` is one of its program's first, or its first
+    /// refused for a read-only store; counted when it is.
     pub fn take(&mut self, dispatch: &Dispatch) -> bool {
-        self.take_program(dispatch.program())
+        let program = dispatch.program();
+        // A table's views change, so this reason can come after the first.
+        let first_store = dispatch.why == Unresolved::ComputeStoreReadOnly
+            && self.read_only_stores.insert(program);
+        self.take_program(program) || first_store
     }
 
     /// Whether a dispatch of `program` is one of its first; counted when
     /// it is.
     pub fn take_program(&mut self, program: Option<usize>) -> bool {
-        let logged = self.0.entry(program).or_default();
+        let logged = self.logged.entry(program).or_default();
         let first = *logged < DISPATCHES_LOGGED_EACH;
         *logged += u32::from(first);
         first
@@ -1501,7 +1533,7 @@ impl FirstDispatches {
 
     /// Whether `program` has had its first dispatches.
     pub fn full(&self, program: Option<usize>) -> bool {
-        self.0
+        self.logged
             .get(&program)
             .is_some_and(|&logged| logged >= DISPATCHES_LOGGED_EACH)
     }
@@ -2305,9 +2337,10 @@ pub fn groups_in_all([x, y, z]: [u32; 3]) -> Option<u32> {
 /// holds in `recording` (compute replay plan C3), or the first reason it
 /// cannot be decoded: too many groups in all ([`Unresolved::ComputeGroups`]),
 /// then a root constants span the recording does not hold whole
-/// ([`Unresolved::Payload`]). The groups are handed on as given: slot 14
-/// recorded only counts D3D12 takes, and an indirect count past them is
-/// refused when read.
+/// ([`Unresolved::Payload`]), then a store through a read-only view
+/// ([`Unresolved::ComputeStoreReadOnly`]). The groups are handed on as given:
+/// slot 14 recorded only counts D3D12 takes, and an indirect count past them
+/// is refused when read.
 fn decode_dispatch<'a>(
     (recording, index): (&'a Recording, usize),
     bound: &Bound,
@@ -2316,6 +2349,9 @@ fn decode_dispatch<'a>(
 ) -> Result<ComputeDispatch<'a>, Unresolved> {
     groups_in_all(groups).ok_or(Unresolved::ComputeGroups)?;
     let constants = root_constants(recording, &bound.compute_constants)?;
+    if read_only_store((recording, index), bound).is_some() {
+        return Err(Unresolved::ComputeStoreReadOnly);
+    }
     Ok(ComputeDispatch {
         program,
         root_signature: bound.compute_root_signature,
@@ -2324,6 +2360,22 @@ fn decode_dispatch<'a>(
         groups,
         tables_read: recording.dispatch_tables(index).unwrap_or_default(),
         view_heap: bound.view_heap,
+    })
+}
+
+/// The first slot, after its table's [`TableRead::index`], that holds a view
+/// the host made read only ([`TableRead::read_only_in`]) and that the program
+/// `bound` holds is known to store through, of the tables read for the
+/// dispatch at command `index` of `recording`. Direct3D has no such store,
+/// and no program run 334 logged has one. One whose stores its tables do not
+/// name gives none: it is taken to write every open buffer.
+fn read_only_store((recording, index): (&Recording, usize), bound: &Bound) -> Option<(u32, u16)> {
+    let named = |writes| matches!(writes, ProgramWrites::Named | ProgramWrites::Partly);
+    let compute = bound.compute.filter(|compute| named(compute.writes))?;
+    let slots = recording.program_slots(compute.program)?;
+    recording.dispatch_tables(index)?.iter().find_map(|table| {
+        let stored = compute.write_slots_of(Some(slots), table.index);
+        Some((table.index, table.read_only_in(stored)?))
     })
 }
 
@@ -2359,6 +2411,8 @@ fn refuse_dispatch(
 /// under the state `bound` holds, may have written
 /// (docs/shader-draw-form.md §12.4 step 18): unknown after a mark, when a
 /// slot it names holds no host record ([`Unresolved::ComputeDescriptor`]),
+/// when it stores through a view its tables do not name as written
+/// ([`Unresolved::ComputeStoreReadOnly`]),
 /// under no program or one whose writes are not named by its tables
 /// ([`ProgramWrites::Unknown`]), under one whose launch names the view
 /// heap when none is bound, or when a table bound for it (the view heap's
@@ -2382,7 +2436,10 @@ fn refused_writes(
             ProgramWrites::Partly | ProgramWrites::PartlyUnknown
         )
     });
-    let unknown = matches!(why, Unresolved::Marked | Unresolved::ComputeDescriptor);
+    let unknown = matches!(
+        why,
+        Unresolved::Marked | Unresolved::ComputeDescriptor | Unresolved::ComputeStoreReadOnly
+    );
     match writes_named((recording, index), bound, unknown) {
         Writes::Unknown(_) if accepted && why == Unresolved::ComputeGroupShared => Writes::Skipped,
         writes => writes,
@@ -3080,7 +3137,7 @@ mod tests {
     use super::super::barrier::tests::record;
     use super::super::fixtures::{compute, indexed, le};
     use super::super::resolve::dispatch_sgprs;
-    use super::super::table::{named_view, VIEW_HEAP_INDEX};
+    use super::super::table::named_view;
     use super::super::target::fixture::{
         depth_desc, entry, render_target_desc, texture_desc, COLOR_FORMAT, DEPTH_FORMAT,
     };
@@ -5112,6 +5169,7 @@ mod tests {
             Unresolved::ComputeIndirectStale,
             Unresolved::ComputeIndirectRange,
             Unresolved::ComputeGroups,
+            Unresolved::ComputeStoreReadOnly,
             Unresolved::ComputeDescriptor,
         ];
         let places: Vec<_> = order.into_iter().map(at).collect();
@@ -5188,6 +5246,13 @@ mod tests {
         assert!(!first.take(&dispatch(&bound)), "past the cap");
         assert!(!first.take(&dispatch(&bound)), "and stays past it");
         assert!(first.take(&dispatch(&none)), "another program has its own");
+        // Its first refused for a read-only store, however late.
+        let store = Dispatch {
+            why: Unresolved::ComputeStoreReadOnly,
+            ..dispatch(&bound)
+        };
+        assert!(first.take(&store) && !first.take(&store));
+        assert!(!first.take(&dispatch(&bound)), "no more of the others");
     }
 
     #[test]
@@ -7099,6 +7164,81 @@ mod tests {
         assert_eq!(executed.dispatches_refused.of(stale), 1);
         let both = [COMPUTE_BUFFER, OTHER_BUFFER].map(|b| (b, Some(1), STOPPED_UNKNOWN));
         assert_eq!(host.staled, both);
+    }
+
+    #[test]
+    fn a_dispatch_that_stores_through_a_read_only_view_is_refused() {
+        use super::super::table::{TableRead, WriteTargets, DESCRIPTORS_READ};
+        use super::super::view::{fixture::shader_resource_desc, BufferView, DESCRIPTOR_BYTES};
+        const STORE_SLOT: u16 = 4;
+        let why = Unresolved::ComputeStoreReadOnly;
+        let desc = shader_resource_desc(62, 0, 0x10, 0, 0);
+        let view = BufferView::shader_resource(OTHER_BUFFER, 0x10, &desc).unwrap();
+        // Table `index` with `view` in `slot`, zeros elsewhere.
+        let read_of = |index, view: BufferView, slot: u16| {
+            let mut bytes = [0; DESCRIPTORS_READ * DESCRIPTOR_BYTES];
+            let at = usize::from(slot) * DESCRIPTOR_BYTES;
+            bytes[at..at + DESCRIPTOR_BYTES].copy_from_slice(&view.descriptor());
+            TableRead::of(index, 0xabc0, Some(&bytes), &WriteTargets::new(), false)
+        };
+        let read = |slot| read_of(0, view, slot);
+        let slots = write_slots([(0, 1 << STORE_SLOT)]);
+        let writer = |writes| writer(ComputeForm::Waves, writes);
+        let refused_over = |writes, read| {
+            let r = written_through_slots(writer(writes), slots, vec![read], 1);
+            let executed = replay(&[&r], &mut making([3, 1, 1]));
+            executed.dispatches_refused.of(why)
+        };
+        let refused = |writes, slot| refused_over(writes, read(slot));
+        for named in [ProgramWrites::Named, ProgramWrites::Partly] {
+            assert_eq!(refused(named, STORE_SLOT), 1, "{named:?}");
+            assert_eq!(refused(named, STORE_SLOT + 1), 0, "{named:?}: read there");
+            let writable = BufferView {
+                writable: true,
+                ..view
+            };
+            let over = refused_over(named, read_of(0, writable, STORE_SLOT));
+            assert_eq!(over, 0, "{named:?}: a view it may write");
+        }
+        // Its stores are not known to go through the slot.
+        assert_eq!(refused(ProgramWrites::Unknown, STORE_SLOT), 0);
+        // A program the recording keeps no slots of names every slot, which
+        // says nothing of its stores.
+        let mut r = Recording::new();
+        r.push(writer(ProgramWrites::Named));
+        r.push(Command::ComputeRootTable {
+            index: 0,
+            handle: 0xabc0,
+        });
+        r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+        r.set_dispatch_tables(vec![(2, vec![read(STORE_SLOT)])]);
+        let executed = replay(&[&r], &mut making([3, 1, 1]));
+        assert_eq!(executed.dispatches_made, 1);
+        // Each table, and the view heap's records, by its own store slots.
+        for (index, kept, named) in [
+            (1, 1, "root table 1's"),
+            (VIEW_HEAP_INDEX, WRITE_SLOTS_HEAP, "the view heap's"),
+        ] {
+            let slots = write_slots([(kept, 1 << STORE_SLOT)]);
+            let shown = |held| {
+                // The view in the store slot of the table `held`, and past it
+                // in the other.
+                let slot_in = |table| STORE_SLOT + u16::from(table != held);
+                let reads = [0, index].map(|table| read_of(table, view, slot_in(table)));
+                let writer = writer(ProgramWrites::Named);
+                let r = written_through_slots(writer, slots, reads.to_vec(), 2);
+                let mut host = making([3, 1, 1]);
+                replay(&[&r], &mut host);
+                (host.every_open, host.dispatches)
+            };
+            let (every_open, dispatches) = shown(index);
+            // What the store would have written is not known.
+            assert_eq!(every_open, [(Some(1), why)]);
+            let end = format!(", a store through {named} read-only slot {STORE_SLOT}");
+            assert!(dispatches[0].ends_with(&end), "{dispatches:?}");
+            let (every_open, dispatches) = shown(0);
+            assert!(every_open.is_empty() && dispatches.is_empty());
+        }
     }
 
     /// Write slots of `masks` (a table's index and its mask), none

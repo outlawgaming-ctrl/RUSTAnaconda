@@ -447,30 +447,20 @@ fn not_served(
             list::mark(this as *const list::List, n);
         }
     }
-    // Counted first: the index buffer's cap counts its non-null views.
-    let evidence = trace::evidence_logged(kind, n, seen.before, &args);
-    // Last, so a call logged for another reason takes no late turn.
-    if seen.logged()
-        || trace::view_creation_logged(kind, n, seen.before)
-        || evidence
-        || trace::late_unserved_logged(kind, n)
-    {
+    // Asked again only here: a refused call, never a served one.
+    let refused = (kind == DEVICE_KIND)
+        .then(|| {
+            let replays = with_run(view::replays) == Some(true);
+            let refuse_unchecked = view::early_views_refused();
+            view::RefusedView::of(n, replays, refuse_unchecked, this as *const Object, args)
+        })
+        .flatten();
+    if trace::unserved_logged(kind, n, &args, &seen, refused) {
         let frame = seen.frame;
         let words = trace::words(&args);
         let line = trace::call_line(frame, KINDS[kind], n, this, &trace::thread(), &words);
         eprintln!("[graphics] {line} not served, callers {}", callers());
         if kind == DEVICE_KIND {
-            // Asked again only here: a logged call, never a served one.
-            let refused = (n == CREATE_VIEW_AT_ADDRESS).then(|| {
-                let replays = with_run(view::replays) == Some(true);
-                let refuse_unchecked = view::early_views_refused();
-                view::view_at_address_refusal(
-                    replays,
-                    refuse_unchecked,
-                    this as *const Object,
-                    args,
-                )
-            });
             let line = view::unserved_view_line(
                 n,
                 &args,

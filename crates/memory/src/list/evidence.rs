@@ -118,8 +118,9 @@ impl fmt::Display for BufferSummary {
 }
 
 /// The bytes of one record of `view` as its summary reads it: its stride
-/// when it is structured in whole dwords and holds an argument's three
-/// counts, else [`ARGUMENT_RECORD_BYTES`].
+/// (a structured view's, or a typed read-only one's element) when that is
+/// whole dwords and holds an argument's three counts, else
+/// [`ARGUMENT_RECORD_BYTES`].
 pub fn record_bytes(view: &BufferView) -> usize {
     let stride = view.stride as usize;
     if stride >= MESH_ARGUMENT_BYTES as usize && stride % WORD_BYTES == 0 {
