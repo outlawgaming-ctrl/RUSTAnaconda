@@ -380,7 +380,7 @@ impl MeshDraw {
         let pixel = ps
             .pixel(&linkage, &targets, &PixelLaunch::default())
             .unwrap();
-        let root = draw_root_signature(device, false).unwrap();
+        let root = draw_root_signature(device, false, false).unwrap();
         let vs = compile(&vertex, VERTEX_PROFILE).unwrap();
         let ps_code = compile(&pixel, PIXEL_PROFILE).unwrap();
         let formats = Targets {

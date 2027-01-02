@@ -1,13 +1,16 @@
 use super::*;
 use crate::container::PIXEL_LAUNCH;
-use crate::{lower_compute, lower_lane_with, lower_quad, LaneLaunch, Launch, Lowered, Slot, Stop};
+use crate::{
+    lower, lower_compute, lower_lane, lower_lane_with, lower_quad, LaneLaunch, Launch, Lowered,
+    Slot, Stop,
+};
 use anaconda_wave::float;
 use anaconda_wave::image::{
     ImageSite, Load, LoadBase, Shape, Texels, Word, TEXTURE_FORM, TEXTURE_SGPRS,
 };
 use anaconda_wave::input::Param;
-use anaconda_wave::launch::LOD_FROM_QUAD;
-use anaconda_wave::store::{ATOMIC_RETURN, READ_ONLY};
+use anaconda_wave::launch::{HELPER_STORE, LOD_FROM_QUAD};
+use anaconda_wave::store::{ATOMIC_RETURN, PIXEL_RETURN, READ_ONLY};
 use anaconda_wave::Error;
 use std::sync::Arc;
 
@@ -957,10 +960,7 @@ fn an_image_past_the_most_bound_is_refused_by_name() {
     for (access, most) in [(LOAD, IMAGES_READ), (STORE, IMAGES_STORED)] {
         let of = |count: usize| {
             let images: Vec<_> = (1..=count as u32).map(|n| (0x20 * n, access)).collect();
-            let lowered = lower_compute(
-                &[&[HIGH_ZERO][..], &in_turn(&images), &[ENDPGM]].concat(),
-                STEPS,
-            );
+            let lowered = lower_compute(&naming(&images), STEPS);
             let refused = refusals(&lowered).contains(&TOO_MANY_IMAGES);
             // Direct3D has no register left for the later ones read again as
             // whole numbers.
@@ -977,13 +977,83 @@ fn an_image_past_the_most_bound_is_refused_by_name() {
 
 #[test]
 fn a_store_in_a_wave_without_writable_memory_is_refused_by_name() {
-    for access in [STORE, UMAX] {
-        let mut program = title_shaped(&[]);
-        let at = program.len() - 1 - EXPORT.len() - SAMPLE.len();
-        program[at..at + 2].copy_from_slice(&access);
-        let lowered = pixel(&program);
-        assert!(refusals(&lowered).contains(&READ_ONLY));
+    for access in [STORE, UMAX, UMAX_GLC] {
+        let program = naming(&[(0x60, LOAD), (0x40, access)]);
+        // A vertex's lane, and a mesh wave.
+        for lowered in [lower_lane(&program, STEPS), lower(&program, STEPS)] {
+            assert!(refusals(&lowered).contains(&READ_ONLY));
+            assert_eq!(lowered.images(), [read(false, 0x60)]);
+        }
+    }
+}
+
+/// A program of `accesses` of the T#s at their offsets, in turn.
+fn naming(accesses: &[(u32, [u32; 2])]) -> Vec<u32> {
+    [&[HIGH_ZERO][..], &in_turn(accesses), &[ENDPGM]].concat()
+}
+
+/// The two forms a pixel's program runs in: a lane, and a quad.
+fn forms(program: &[u32]) -> [Lowered; 2] {
+    [pixel(program), lower_quad(program, STEPS, PIXEL_LAUNCH)]
+}
+
+/// What this proves (§12.4 step 124): a pixel stores to images and counts in
+/// them as a compute wave does, in both its forms, and an atomic that returns
+/// stops by name there and asks for no image.
+#[test]
+fn a_pixels_stores_and_atomics_name_their_images() {
+    for lowered in forms(&naming(&[(0x40, STORE), (0x60, UMAX), (0x80, LOAD)])) {
+        let images = [read(false, 0x80), stored(0x40), counted(0x60)];
+        assert_eq!(lowered.images(), images);
+        let refused = refusals(&lowered);
+        for never in [READ_ONLY, PIXEL_RETURN, ATOMIC_RETURN] {
+            assert!(!refused.contains(&never), "{refused:?}");
+        }
+    }
+    for lowered in forms(&naming(&[(0x40, UMAX_GLC)])) {
+        assert!(refusals(&lowered).contains(&PIXEL_RETURN));
         assert!(lowered.images().is_empty());
+    }
+}
+
+#[test]
+fn a_pixel_that_reads_and_stores_to_one_image_keeps_its_reads() {
+    for lowered in forms(&naming(&[(0x40, LOAD), (0x40, STORE), (0x60, STORE)])) {
+        assert_eq!(lowered.images(), [read(false, 0x40), stored(0x60)]);
+        let refused = refusals(&lowered);
+        let times = refused.iter().filter(|r| **r == READ_AND_STORED).count();
+        assert_eq!(times, 1, "{refused:?}");
+    }
+}
+
+/// The run of a quad's wave for one of its pixels writes that pixel's lane
+/// alone, and only such a wave's text says so.
+#[test]
+fn a_quads_wave_writes_for_the_pixel_that_runs_it() {
+    const OWN: &str = "exec.x &= own_lanes;";
+    const SET: &str = "own_lanes = 1u << own_lane;";
+    const COVERED: &str = "covered = ld(EXEC);";
+    let linkage = crate::Linkage {
+        parameters: vec![0],
+        handed_on: None,
+    };
+    let launch = crate::PixelLaunch {
+        barycentrics: Some(0),
+    };
+    for (accesses, by_quad) in [
+        (&[(0x40, STORE), (0x60, UMAX)][..], 2),
+        (&[(0x40, LOAD)], 0),
+    ] {
+        let [lane, quad] = forms(&naming(accesses));
+        for (lowered, writes) in [(lane, 0), (quad, by_quad)] {
+            let entry = lowered.pixel(&linkage, &[], &launch).unwrap();
+            let some = usize::from(writes != 0);
+            for (text, times) in [(OWN, writes), (SET, some), (COVERED, some)] {
+                assert_eq!(entry.matches(text).count(), times, "{text}\n{entry}");
+            }
+            let stops = refusals(&lowered).contains(&HELPER_STORE);
+            assert_eq!(stops, accesses[0].1 == STORE);
+        }
     }
 }
 

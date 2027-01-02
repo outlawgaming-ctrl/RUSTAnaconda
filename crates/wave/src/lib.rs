@@ -76,7 +76,7 @@
 //! `image_sample_c_lz`, `image_gather4_lz`, `image_gather4_lz_o`,
 //! `image_load` and `image_load_mip` of an image the wave is given, its `image_store` and the
 //! nine `image_atomic_*` of whole numbers ([`store::Atomic`]) in a wave given
-//! writable memory, an `image_get_resinfo` of a T#, and an `image_gather4_l`
+//! writable memory and, but those that return, in a pixel's, an `image_get_resinfo` of a T#, and an `image_gather4_l`
 //! or `_l_o` in a wave given its assumed result ([`image`]), and SDWA but on
 //! the opcodes [`sdwa`] names are refused for now. A compute group's waves share an LDS and wait for each other at
 //! `s_barrier` ([`group`]); its dword and 16-bit reads and writes and its
@@ -190,7 +190,7 @@ pub struct Wave64 {
     program_data: memory::Memory,
     /// Whether the wave may write its memory: a compute wave's may, and
     /// runs stores and atomics ([`store`]); every other wave's memory is
-    /// read-only.
+    /// read-only, but a pixel's writes its images ([`image`]).
     pub writable: bool,
     /// Instructions whose result the lane order decided: two active
     /// lanes wrote one dword ([`store`]) or one texel ([`image`]). An
@@ -211,6 +211,10 @@ pub struct Wave64 {
     /// Whether the wave is a pixel's: the lanes of its launched lanes' quads
     /// that are not launched are helper lanes (see [`launch`]).
     pub pixel_quads: bool,
+    /// EXEC as the wave began its run: of a pixel's, the pixels covered. An
+    /// image write runs while no other lane is active
+    /// ([`launch::HELPER_STORE`]).
+    covered: u64,
     /// The image levels the wave's image accesses read and write, each
     /// found by its T# (see [`image`]).
     pub images: Vec<image::Image>,
@@ -372,6 +376,7 @@ impl Wave64 {
             past_bound_zeroed: 0,
             launched: LANES,
             pixel_quads: false,
+            covered: 0,
             images: Vec::new(),
             gather_assumed: None,
             alloc: None,
@@ -438,6 +443,7 @@ impl Wave64 {
     /// instruction: no other wave of its group is left to wait for.
     pub fn run_code(&mut self, code: &jump::Code, step_limit: u64) -> Result<u64, Error> {
         let mut run = Resume::new(code);
+        self.covered = self.exec;
         loop {
             if let Some(steps) = self.run_to_barrier(code, &mut run, step_limit)? {
                 return Ok(steps);
@@ -584,6 +590,17 @@ impl Wave64 {
     /// group.
     pub fn group_refusal(inst: &Instruction) -> Option<Refusal> {
         Wave64::refusal_in(inst, true, true)
+    }
+
+    /// As [`refusal`](Wave64::refusal), in a pixel's wave
+    /// ([`Wave64::pixel_quads`]): an image store or atomic is run, not
+    /// refused [`store::READ_ONLY`], but for an atomic that returns
+    /// ([`store::PIXEL_RETURN`]).
+    pub fn pixel_refusal(inst: &Instruction) -> Option<Refusal> {
+        match image::ImageAccess::of(inst, base_name(inst.info.name)) {
+            Ok(access) if access.op.writes() => access.returns.then_some(store::PIXEL_RETURN),
+            _ => Wave64::refusal(inst),
+        }
     }
 
     /// The refusal `inst` gets in a new wave whose memory is `writable`

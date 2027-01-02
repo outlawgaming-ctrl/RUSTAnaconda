@@ -23,7 +23,7 @@ use super::view::{BufferView, DESCRIPTOR_BYTES, RESOURCE_DESC_BYTES};
 use super::{RootView, VertexBuffer, ViewHeap};
 use crate::DrawPipeline;
 use anaconda_pipeline::launch::{Launch, LaunchRefusal, Source, SourceKind, StageMap};
-use anaconda_pipeline::{overwrites_all, Blend};
+use anaconda_pipeline::{may_reject, overwrites_all, Blend};
 use anaconda_texture::{Description, DESCRIPTION_BYTES};
 use anaconda_wave::export::half_to_single;
 use anaconda_wave::fetch::{Buffer, BufferRefusal, FLOAT_BYTES, HALF_BYTES};
@@ -70,9 +70,12 @@ pub struct DrawFacts {
     /// is marked for waves of 32 lanes (`Hatch::InterpolationAssumed`).
     pub interpolates: bool,
     /// The images the vertex entry reads, or a mesh pipeline's waves, then
-    /// the pixel entry (`crate::DrawPipeline::images`); shared, as every
+    /// those the pixel entry reads or stores to (`crate::DrawPipeline::images`); shared, as every
     /// draw of the description reads it.
     pub images: Arc<[Vec<ImageUse>; 2]>,
+    /// Whether the pixel entry stores to an image under a depth or stencil
+    /// test that may reject its pixel (`Hatch::PixelStoreDepthAssumed`).
+    pub store_depth_assumed: bool,
     /// The blend state the host pipeline was made with, for the draw
     /// probe's line ([`probe_line`]).
     pub blend: Blend,
@@ -125,6 +128,7 @@ impl DrawFacts {
     pub fn of(pipeline: &DrawPipeline<'_>) -> DrawFacts {
         let [first, pixel] = pipeline.table_slots;
         let own = pixel.iter().filter(|slot| !first.contains(slot)).copied();
+        let stores = pipeline.images[1].iter().any(|image| image.stored);
         DrawFacts {
             targets: pipeline.targets.to_vec(),
             depth: pipeline.depth,
@@ -136,6 +140,7 @@ impl DrawFacts {
             fetch: pipeline.fetch.cloned(),
             interpolates: pipeline.interpolates,
             images: Arc::new(pipeline.images.map(<[ImageUse]>::to_vec)),
+            store_depth_assumed: stores && may_reject(&pipeline.state.depth_stencil),
             blend: pipeline.state.blend,
             wave_dwords: pipeline.mesh.map(|mesh| mesh.wave_dwords),
             wide_slots: pipeline
@@ -2996,6 +3001,7 @@ mod tests {
             fetch: None,
             interpolates: false,
             images: Default::default(),
+            store_depth_assumed: false,
             blend: OPAQUE.blend,
             wave_dwords: None,
             wide_slots: None,
@@ -3297,6 +3303,7 @@ mod tests {
                 fetch: Some(fetch.clone()),
                 interpolates: true,
                 images: Arc::new([Vec::new(), vec![image.clone()]]),
+                store_depth_assumed: false,
                 blend: OPAQUE.blend,
                 wave_dwords: Some(7),
                 wide_slots: Some(Arc::new([vec![(1, 2)], Vec::new()])),
@@ -3330,6 +3337,25 @@ mod tests {
             ..pipeline
         };
         assert!(!DrawFacts::of(&partial).overwrites_all);
+        // Only a store of the pixel entry, under a test that may reject it.
+        let mut tested = OPAQUE;
+        tested.depth_stencil.depth = true;
+        let writes = ImageUse {
+            stored: true,
+            ..image.clone()
+        };
+        let writes = std::slice::from_ref(&writes);
+        let assumed = |state, images| {
+            let pipeline = DrawPipeline {
+                state,
+                images,
+                ..pipeline
+            };
+            DrawFacts::of(&pipeline).store_depth_assumed
+        };
+        assert!(assumed(&tested, [&[], writes]));
+        assert!(!assumed(&OPAQUE, [&[], writes]));
+        assert!(!assumed(&tested, [writes, pipeline.images[1]]));
     }
 
     /// A root view source of `parameter` from `s[first]`.

@@ -710,6 +710,11 @@ pub struct Executed {
     /// its levels (`Hatch::SampleFootprintAssumed`, docs/shader-draw-form.md
     /// §11.10).
     pub draws_footprint_assumed: u64,
+    /// Made draws whose pixel entry stores to an image under a depth or
+    /// stencil test that may reject its pixel
+    /// (`Hatch::PixelStoreDepthAssumed`, docs/shader-draw-form.md §12.4
+    /// step 124).
+    pub draws_store_depth_assumed: u64,
     /// Made mesh draws, whose waves are launched by assumed launch facts
     /// (`Hatch::MeshLaunchAssumed`, docs/shader-draw-form.md §12.4 step 4).
     pub draws_mesh_launch_assumed: u64,
@@ -930,6 +935,7 @@ impl Executed {
                 self.draws_placeholder += u64::from(made.placeholder);
                 self.draws_loaded += u64::from(made.loaded);
                 self.draws_footprint_assumed += u64::from(made.footprint_assumed);
+                self.draws_store_depth_assumed += u64::from(made.store_depth_assumed);
                 self.draws_mesh_launch_assumed += u64::from(made.mesh_launch_assumed);
                 self.draws_mesh_indirect_assumed += u64::from(made.mesh_indirect_assumed);
             }
@@ -993,6 +999,7 @@ impl Executed {
         self.draws_placeholder = 0;
         self.draws_loaded = 0;
         self.draws_footprint_assumed = 0;
+        self.draws_store_depth_assumed = 0;
         self.draws_mesh_launch_assumed = 0;
         self.draws_mesh_indirect_assumed = 0;
         self.dispatches_indirect_assumed = 0;
@@ -1329,6 +1336,9 @@ pub struct Made {
     /// Whether it reads an image it was given by a sample that picks its
     /// levels (`Hatch::SampleFootprintAssumed`).
     pub footprint_assumed: bool,
+    /// Whether its pixel entry stores to an image under a depth or stencil
+    /// test that may reject its pixel (`Hatch::PixelStoreDepthAssumed`).
+    pub store_depth_assumed: bool,
     /// Whether it is a mesh draw, whose waves are launched by assumed
     /// launch facts (`Hatch::MeshLaunchAssumed`).
     pub mesh_launch_assumed: bool,
@@ -8161,6 +8171,7 @@ mod tests {
                     placeholder: false,
                     loaded: true,
                     footprint_assumed: false,
+                    store_depth_assumed: true,
                     mesh_launch_assumed: false,
                     mesh_indirect_assumed: false,
                 }),
@@ -8173,6 +8184,7 @@ mod tests {
                     placeholder: true,
                     loaded: false,
                     footprint_assumed: true,
+                    store_depth_assumed: false,
                     mesh_launch_assumed: false,
                     mesh_indirect_assumed: false,
                 }),
@@ -8191,6 +8203,7 @@ mod tests {
             (executed.draws_loaded, executed.draws_footprint_assumed),
             (1, 1)
         );
+        assert_eq!(executed.draws_store_depth_assumed, 1);
         assert_eq!(executed.draws_fetch_assumed, 1);
         assert_eq!(executed.draws_interpolation_assumed, 1);
         assert_eq!(executed.draws_refused.of(Unresolved::Topology), 1);
@@ -8264,6 +8277,7 @@ mod tests {
             draws_placeholder: 2,
             draws_loaded: 2,
             draws_footprint_assumed: 2,
+            draws_store_depth_assumed: 2,
             stops_reached: 4,
             step_limits_hit: 2,
             slots_in_no_commit: 2,
@@ -8289,6 +8303,7 @@ mod tests {
                 failed.draws_placeholder,
                 failed.draws_loaded,
                 failed.draws_footprint_assumed,
+                failed.draws_store_depth_assumed,
                 failed.stops_reached,
                 failed.step_limits_hit,
                 failed.slots_in_no_commit,
@@ -8297,7 +8312,7 @@ mod tests {
                 failed.heap_records_not_given,
                 failed.regions_learned_from_stop
             ],
-            [0; 14],
+            [0; 15],
             "nothing counted for work not shown to have run"
         );
         assert_eq!(failed.draws_refused.of(Unresolved::Host), 3);

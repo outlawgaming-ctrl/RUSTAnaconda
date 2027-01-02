@@ -9,7 +9,7 @@ use anaconda_wave::store::ATOMIC_RETURN;
 /// The accesses, each of the coordinates in v0, v1 and v2 that its shape has,
 /// but where its name says otherwise, a level in v3, its data from v4 on. Of
 /// 16-bit coordinates the first two are in v0 and the third in v3's low half.
-pub(super) const ACCESSED: [(Shape, Access); 27] = [
+pub(super) const ACCESSED: [(Shape, Access); 28] = [
     (
         Shape::Plane,
         Access {
@@ -164,6 +164,13 @@ pub(super) const ACCESSED: [(Shape, Access); 27] = [
             words: &[0xf064_3112, 0x4002_0400, 0x0000_0003],
         },
     ),
+    (
+        Shape::Volume,
+        Access {
+            name: "image_atomic_add v4, v[0:2] dmask:0x1 3D unorm",
+            words: &[0xf044_1110, 0x0002_0400],
+        },
+    ),
     // One image a store and an atomic name.
     (
         Shape::Plane,
@@ -247,7 +254,7 @@ fn whole_image(shape: Shape, format: u32, levels: u32) -> Image {
 /// The runs [`check_integers`] makes: each access of [`ACCESSED`] on an image
 /// of each format, with lanes that meet at a texel, lanes past each edge, no
 /// image, and no lane; a load of three levels too.
-fn runs() -> Vec<(Vec<u32>, String, Wave64)> {
+pub(super) fn runs() -> Vec<(Vec<u32>, String, Wave64)> {
     let mut runs = Vec::new();
     for (shape, access) in &ACCESSED {
         let levels = match access.name.contains("load") {
@@ -295,7 +302,7 @@ fn runs() -> Vec<(Vec<u32>, String, Wave64)> {
 
 /// The name of a world with lanes past each edge, where an atomic that
 /// returns stops.
-const EDGES: &str = "edges";
+pub(super) const EDGES: &str = "edges";
 /// The name of a world with no lane active.
 const NO_LANE: &str = "no lane";
 

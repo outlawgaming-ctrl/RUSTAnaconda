@@ -313,6 +313,16 @@ fn tests(d: &DepthStencil) -> bool {
     d.depth || d.stencil || d.depth_bounds_test
 }
 
+/// Whether a test of `d` may reject a pixel: whether it runs before or after
+/// the pixel's shader then decides what a store of that shader leaves
+/// (docs/shader-draw-form.md §12.4 step 124).
+pub fn may_reject(d: &DepthStencil) -> bool {
+    let faces = [d.front.function, d.back.function];
+    d.depth && d.depth_function != COMPARISON_ALWAYS
+        || d.stencil && faces != [COMPARISON_ALWAYS; 2]
+        || d.depth_bounds_test
+}
+
 /// `depth_stencil` testing a depth target of the DXGI `format`, a depth
 /// format or none. With none it tests nothing ([`depth_unnamed`]).
 fn with_depth_format(depth_stencil: &DepthStencil, format: u32) -> Result<DepthStencil, String> {
@@ -1147,6 +1157,30 @@ mod tests {
             !overwrites_all(&masked, 1, NO_DEPTH_FORMAT),
             "a sample mask"
         );
+    }
+
+    #[test]
+    fn a_test_may_reject_when_it_is_on_and_not_always() {
+        let of = |change: fn(&mut DepthStencil)| {
+            let mut d = OPAQUE.depth_stencil;
+            change(&mut d);
+            may_reject(&d)
+        };
+        // OPAQUE's depth function is LESS, with the test off.
+        assert!(!of(|_| ()));
+        assert!(of(|d| d.depth = true));
+        assert!(!of(|d| {
+            (d.depth, d.depth_function) = (true, COMPARISON_ALWAYS);
+        }));
+        assert!(!of(|d| d.stencil = true), "ALWAYS on both faces");
+        assert!(!of(|d| d.back.function = COMPARISON_LESS), "off");
+        assert!(of(|d| {
+            (d.stencil, d.front.function) = (true, COMPARISON_LESS);
+        }));
+        assert!(of(|d| {
+            (d.stencil, d.back.function) = (true, COMPARISON_LESS);
+        }));
+        assert!(of(|d| d.depth_bounds_test = true));
     }
 
     #[test]

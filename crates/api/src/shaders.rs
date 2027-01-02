@@ -49,7 +49,7 @@ use anaconda_pipeline::launch::{
 use anaconda_pipeline::{
     carried, depth_unnamed, dual_source, host_topology, input_layout_bytes, parse,
     rectangle_cull_ignored, Blend, Blob, Carried, InputElement, Rasterizer, Stage, Subobject,
-    APPEND_ALIGNED, INPUT_ELEMENT_BYTES, MAX_RENDER_TARGETS, MOST_SEMANTIC_BYTES,
+    APPEND_ALIGNED, INPUT_ELEMENT_BYTES, MAX_RENDER_TARGETS, MOST_SEMANTIC_BYTES, OPAQUE,
     TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE,
 };
 use anaconda_shader::container::{
@@ -1387,6 +1387,9 @@ fn make_described(
     ) {
         return Err(format!("state not carried: {why}"));
     }
+    if stores_twice(entries, &state, &carried.rasterizer) {
+        return Err(format!("state not carried: {STORES_TWICE}"));
+    }
     let carried = unwritten_masked(carried, &unwritten);
     let geometry = geometry(entries, &state).map_err(|e| format!("geometry not made: {e}"))?;
     let geometry = geometry.map(|g| Arc::new(ShaderText::new(g)));
@@ -1489,6 +1492,23 @@ fn colour_missing(blend: &Blend, targets: usize, unwritten: &[u8]) -> Option<&'s
     // The entry gives zeros there, so no sample would be covered.
     let no_first = targets == 0 || unwritten.contains(&0);
     (blend.alpha_to_coverage && no_first).then_some("alpha to coverage with no first colour")
+}
+
+/// Why a pipeline of which [`stores_twice`] is true is not made.
+const STORES_TWICE: &str = "a pixel on a rectangle's diagonal would write its images twice";
+
+/// Whether a pixel of `entries` that writes an image may run twice for one
+/// rectangle, of which the host draws two triangles: on their shared edge,
+/// where both cover some of its samples, or any of it for a conservative
+/// rasterizer, or both draw the edge itself, in wireframe. With none of these
+/// just one of them covers its centre.
+fn stores_twice(entries: &Entries, state: &State, rasterizer: &Rasterizer) -> bool {
+    let pixel = entries.1.as_ref();
+    state.topology == TOPOLOGY_RECTANGLE
+        && (rasterizer.conservative != 0
+            || rasterizer.fill_mode != OPAQUE.rasterizer.fill_mode
+            || state.samples > 1)
+        && pixel.is_some_and(|pixel| pixel.images.iter().any(|image| image.stored))
 }
 
 /// `carried` with no write to the render targets the pixel entry leaves
@@ -3171,15 +3191,76 @@ pub(crate) mod tests {
     /// [`described_stream`] of the depth format `depth` under a rectangle
     /// list, asking for cull mode `cull`.
     fn rectangle_stream(cull: u32, depth: u32) -> Vec<u8> {
-        // The state records with the rectangle list's topology record in
-        // place of the triangle's, their last.
+        let mut stream = described_stream(depth);
+        stream.extend(rectangle_records(cull));
+        stream
+    }
+
+    /// The state records of cull mode `cull` with the rectangle list's
+    /// topology record in place of the triangle's, their last.
+    fn rectangle_records(cull: u32) -> Vec<u8> {
         let triangle = record(PRIMITIVE_TOPOLOGY, &[TOPOLOGY_TRIANGLE]);
         let mut state = state_records(cull);
         state.truncate(state.len() - triangle.len());
         state.extend(record(PRIMITIVE_TOPOLOGY, &[TOPOLOGY_RECTANGLE]));
-        let mut stream = described_stream(depth);
-        stream.extend(state);
-        stream
+        state
+    }
+
+    /// What this proves: a rectangle list whose pixels write an image is
+    /// refused where the host's two triangles may run one pixel twice, and
+    /// only there.
+    #[test]
+    fn a_rectangle_that_would_write_an_image_twice_is_refused() {
+        // D3D12's conservative rasterization on and fill modes, and the sample
+        // description record's tag.
+        const ON: u32 = 1;
+        const WIREFRAME: u32 = 2;
+        const SOLID: u32 = 3;
+        const SAMPLE_DESC: u32 = 17;
+        let pixel = |stored| DrawEntry {
+            images: vec![image(0x40, stored)],
+            ..handing_on("pixel", None)
+        };
+        let of = |pixel: Option<DrawEntry>| {
+            entries(Held::new(handing_on("entry", None)), pixel.map(Held::new))
+        };
+        let (writes, reads) = (of(Some(pixel(true))), of(Some(pixel(false))));
+        for (entries, topology, conservative, fill_mode, samples, want) in [
+            (&writes, TOPOLOGY_RECTANGLE, ON, SOLID, 1, true),
+            (&writes, TOPOLOGY_RECTANGLE, 0, WIREFRAME, 1, true),
+            (&writes, TOPOLOGY_RECTANGLE, 0, SOLID, 4, true),
+            (&writes, TOPOLOGY_RECTANGLE, 0, SOLID, 1, false),
+            (&writes, TOPOLOGY_TRIANGLE, ON, WIREFRAME, 4, false),
+            (&reads, TOPOLOGY_RECTANGLE, ON, WIREFRAME, 4, false),
+            (&of(None), TOPOLOGY_RECTANGLE, ON, WIREFRAME, 4, false),
+        ] {
+            let state = State {
+                targets: Vec::new(),
+                depth: 0,
+                topology,
+                samples,
+                carried: Err("not asked".to_string()),
+            };
+            let rasterizer = Rasterizer {
+                conservative,
+                fill_mode,
+                ..OPAQUE.rasterizer
+            };
+            let got = stores_twice(entries, &state, &rasterizer);
+            assert_eq!(got, want, "{topology}, {rasterizer:?}, {samples} samples");
+        }
+        // And so its description is not handed over.
+        static CODE: [u8; 8] = *b"twostore";
+        let made = of(Some(pixel(true)));
+        seed(&CODE, false, Ok(None), None, made);
+        for (samples, want) in [(1, Ok(3)), (4, Err(STORES_TWICE))] {
+            let mut stream = graphics_stream(&CODE, FLOAT4, 0);
+            stream.extend(rectangle_records(CULL_NONE));
+            stream.extend(record(SAMPLE_DESC, &[samples, 0]));
+            let number = bound(stream).expect("described").description;
+            let want = want.map_err(|why| format!("state not carried: {why}"));
+            assert_eq!(Described.make(number, &mut |_| Ok(3)), want);
+        }
     }
 
     #[test]

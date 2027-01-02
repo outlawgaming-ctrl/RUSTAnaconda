@@ -63,9 +63,10 @@ pub const PIXEL_STOPS_ROOT: u32 = 3;
 /// The geometry entry's `stops` (design/rect-list.md §5,
 /// docs/shader-draw-form.md §11.5).
 pub const GEOMETRY_STOPS_ROOT: u32 = 4;
-/// The images the pixel entry reads, a table of [`IMAGES_READ`] SRVs from
-/// [`IMAGE_REGISTER`] in a shader-visible heap; bound only for a draw
-/// whose pixel entry reads one.
+/// The images the pixel entry names, a table laid out as
+/// [`COMPUTE_IMAGE_ROOT`]'s: the [`IMAGES_READ`] it may read, then, of a
+/// signature that stores, the [`IMAGES_STORED`]; bound only for a draw whose
+/// pixel entry names one.
 pub const IMAGE_ROOT: u32 = 5;
 /// `memory1` ([`MEMORY1_REGISTER`]), the draw's second region of title
 /// memory: a descriptor table's, read where the first region gives
@@ -289,8 +290,9 @@ fn shader_model_6(device: &ID3D12Device) -> bool {
 /// for every stage; and each stage's `stops`, a UAV in the root seen by
 /// that stage alone, the geometry entry's bound only for a pipeline with a
 /// geometry entry: a rectangle list, or a triangle list whose pixel
-/// interpolates; the pixel entry's images, a table of SRVs
-/// ([`IMAGE_ROOT`]); `memory1` ([`MEMORY1_ROOT`]), a second region's
+/// interpolates; the pixel entry's images, a table ([`IMAGE_ROOT`]) of SRVs
+/// and, only when that entry `stores` to one, of UAVs after them, as
+/// [`compute_root_signature`] has them; `memory1` ([`MEMORY1_ROOT`]), a second region's
 /// dwords raw, as `memory`; a mesh draw's `waves` ([`WAVES_ROOT`]),
 /// for the vertex stage; and the vertex entry's images
 /// ([`VERTEX_IMAGE_ROOT`]): 16 of the 64 dwords a root signature holds.
@@ -298,7 +300,11 @@ fn shader_model_6(device: &ID3D12Device) -> bool {
 /// (`anaconda_memory::DrawPipeline::wide`, docs/shader-draw-form.md §12.4
 /// step 93), then has each later region's buffer, `memory2` to `memory7`
 /// (t71 to t76, [`DRAW_MEMORY_ROOTS`]), for every stage: 28 dwords.
-pub fn root_signature(device: &ID3D12Device, wide: bool) -> Result<ID3D12RootSignature, String> {
+pub fn root_signature(
+    device: &ID3D12Device,
+    wide: bool,
+    stores: bool,
+) -> Result<ID3D12RootSignature, String> {
     let parameter = |kind, register, visibility| D3D12_ROOT_PARAMETER {
         ParameterType: kind,
         Anonymous: D3D12_ROOT_PARAMETER_0 {
@@ -310,7 +316,7 @@ pub fn root_signature(device: &ID3D12Device, wide: bool) -> Result<ID3D12RootSig
         ShaderVisibility: visibility,
     };
     let (srv, uav) = (D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV);
-    let images = &image_ranges();
+    let images = &[image_ranges(), writable_image_ranges()];
     // In the order of MEMORY_ROOT, LAUNCH_ROOT, VERTEX_STOPS_ROOT,
     // PIXEL_STOPS_ROOT, GEOMETRY_STOPS_ROOT, IMAGE_ROOT, MEMORY1_ROOT,
     // WAVES_ROOT and VERTEX_IMAGE_ROOT.
@@ -320,10 +326,13 @@ pub fn root_signature(device: &ID3D12Device, wide: bool) -> Result<ID3D12RootSig
         parameter(uav, VERTEX_STOPS.into(), D3D12_SHADER_VISIBILITY_VERTEX),
         parameter(uav, PIXEL_STOPS.into(), D3D12_SHADER_VISIBILITY_PIXEL),
         parameter(uav, GEOMETRY_STOPS.into(), D3D12_SHADER_VISIBILITY_GEOMETRY),
-        image_table(images, D3D12_SHADER_VISIBILITY_PIXEL),
+        image_table(
+            images[..1 + usize::from(stores)].as_flattened(),
+            D3D12_SHADER_VISIBILITY_PIXEL,
+        ),
         parameter(srv, MEMORY1_REGISTER.into(), D3D12_SHADER_VISIBILITY_ALL),
         parameter(srv, WAVES_REGISTER.into(), D3D12_SHADER_VISIBILITY_VERTEX),
-        image_table(images, D3D12_SHADER_VISIBILITY_VERTEX),
+        image_table(&images[0], D3D12_SHADER_VISIBILITY_VERTEX),
     ];
     if wide {
         for (n, &register) in READ_MEMORY_REGISTERS.iter().enumerate().skip(2) {
@@ -507,8 +516,8 @@ fn image_ranges() -> [D3D12_DESCRIPTOR_RANGE; 2] {
     })
 }
 
-/// The UAVs from [`WRITABLE_IMAGE_REGISTER`] on of the images a compute
-/// entry stores to, and the same descriptors again from
+/// The UAVs from [`WRITABLE_IMAGE_REGISTER`] on of the images a compute or
+/// pixel entry stores to, and the same descriptors again from
 /// [`WRITABLE_INTEGER_IMAGE_REGISTER`] on: those after [`image_ranges`]' in
 /// the table.
 fn writable_image_ranges() -> [D3D12_DESCRIPTOR_RANGE; 2] {
@@ -962,9 +971,10 @@ const COMPILING: &str = "\0compiling aside";
 /// What a draw pipeline is made from: the vertex, geometry and pixel
 /// entries' HLSL (no pixel entry for a pipeline with no pixel shader), the
 /// target formats, the depth format, topology and samples, the title's
-/// state, a mesh pipeline's compute entry's HLSL, and whether its root
-/// signature is the wide one (`anaconda_memory::DrawPipeline::wide`, which
-/// the texts decide). Each text by its id:
+/// state, a mesh pipeline's compute entry's HLSL, and of its root signature,
+/// whether it is the wide one (`anaconda_memory::DrawPipeline::wide`) and
+/// whether its pixel entry stores to an image, which the texts decide. Each
+/// text by its id:
 /// the key holds no text (docs/shader-draw-form.md §12.4 step 66).
 type PipelineKey = (
     TextId,
@@ -974,7 +984,7 @@ type PipelineKey = (
     [u32; 3],
     Carried,
     Option<TextId>,
-    bool,
+    [bool; 2],
 );
 
 /// The texts of a [`PipelineKey`], held beside it while its entries
@@ -1027,28 +1037,29 @@ type Made = (ID3D12PipelineState, Option<ID3D12PipelineState>);
 /// that was made before, and the driver's time; or the driver's refusal.
 type StateMade = Result<(Made, Duration), String>;
 
-/// The compute root signatures of one number of regions: of an entry that
-/// stores to no image, then of one that does ([`compute_root_signature`]).
-type ComputeRoots = [ID3D12RootSignature; 2];
+/// The root signatures of one number of regions: of an entry that stores to
+/// no image, then of one that does ([`compute_root_signature`],
+/// [`root_signature`]).
+type Roots = [ID3D12RootSignature; 2];
 
 /// The draw pipelines a run has made, each made once: the entries compiled
-/// once each, over one of two root signatures.
+/// once each, over one of four root signatures.
 pub struct DrawPipelines {
     device: ID3D12Device,
-    /// The root signature of a pipeline whose entries read two regions, or
+    /// The root signatures of a pipeline whose entries read two regions, or
     /// why the device makes no draw pipelines.
-    root: Result<ID3D12RootSignature, String>,
-    /// That of a pipeline given a list of regions ([`root_signature`]).
-    wide_root: Result<ID3D12RootSignature, String>,
+    roots: Result<Roots, String>,
+    /// Those of a pipeline given a list of regions ([`root_signature`]).
+    wide_roots: Result<Roots, String>,
     /// The compute root signature of mesh pipelines' waves, or why the
     /// device makes no mesh pipelines.
     mesh_root: Result<ID3D12RootSignature, String>,
     /// The compute root signatures of compute entries of three regions, or
     /// why the device makes none.
-    compute_roots: Result<ComputeRoots, String>,
+    compute_roots: Result<Roots, String>,
     /// The compute root signatures of wide compute entries
     /// ([`COMPUTE_REGIONS`] regions), or why the device has none.
-    compute_roots_wide: Result<ComputeRoots, String>,
+    compute_roots_wide: Result<Roots, String>,
     /// Each entry compiled, or the compiler's refusal, so a refused entry
     /// many pipelines share is compiled once; or being compiled aside.
     /// With each, whether DXC compiles it.
@@ -1295,7 +1306,7 @@ const SHAPE_ROW_DWORDS: usize = 2;
 
 impl ComputeFacts {
     /// Its entry's one of `roots`.
-    fn root(&self, roots: &ComputeRoots) -> ID3D12RootSignature {
+    fn root(&self, roots: &Roots) -> ID3D12RootSignature {
         let stores = self.images.iter().any(|image| image.stored);
         roots[usize::from(stores)].clone()
     }
@@ -1364,25 +1375,29 @@ enum Wide {
 impl DrawPipelines {
     /// None yet, on `device`.
     pub fn new(device: ID3D12Device) -> DrawPipelines {
-        let root = highest_level(&device).and_then(|level| {
+        let roots_of = |wide| -> Result<Roots, String> {
+            let root = |stores| root_signature(&device, wide, stores);
+            Ok([root(false)?, root(true)?])
+        };
+        let roots = highest_level(&device).and_then(|level| {
             if level.0 < LEAST_LEVEL.0 {
                 return Err(format!(
                     "the device's highest feature level is {:#x}; the draw entries need {:#x}",
                     level.0, LEAST_LEVEL.0
                 ));
             }
-            root_signature(&device, false)
+            roots_of(false)
         });
-        let wide_root = match &root {
-            Ok(_) => root_signature(&device, true),
+        let wide_roots = match &roots {
+            Ok(_) => roots_of(true),
             Err(e) => Err(e.clone()),
         };
-        let mesh_root = match &root {
+        let mesh_root = match &roots {
             Ok(_) => mesh_root_signature(&device),
             Err(e) => Err(e.clone()),
         };
-        let compute_roots_of = |regions| -> Result<ComputeRoots, String> {
-            root.as_ref().map_err(Clone::clone)?;
+        let compute_roots_of = |regions| -> Result<Roots, String> {
+            roots.as_ref().map_err(Clone::clone)?;
             let root = |stores| compute_root_signature(&device, regions, stores);
             Ok([root(false)?, root(true)?])
         };
@@ -1401,8 +1416,8 @@ impl DrawPipelines {
         }
         DrawPipelines {
             device,
-            root,
-            wide_root,
+            roots,
+            wide_roots,
             mesh_root,
             compute_roots,
             compute_roots_wide,
@@ -2136,9 +2151,10 @@ impl DrawPipelines {
     /// The root signature of the pipeline `key` makes, and whether it is
     /// the wide one; or why the device has none.
     fn root_of(&self, key: &PipelineKey) -> Result<(ID3D12RootSignature, bool), String> {
-        let (.., wide) = key;
-        let root = if *wide { &self.wide_root } else { &self.root };
-        root.clone().map(|root| (root, *wide))
+        let &(.., [wide, stores]) = key;
+        let roots = if wide { &self.wide_roots } else { &self.roots };
+        let roots = roots.as_ref().map_err(Clone::clone)?;
+        Ok((roots[usize::from(stores)].clone(), wide))
     }
 
     /// [`finish`](DrawPipelines::finish) before its texts are released. Once
@@ -2165,7 +2181,7 @@ impl DrawPipelines {
             let place = " on a compile worker";
             return self.state_made(key, texts, description, Duration::ZERO, made, place);
         }
-        let (vertex, geometry, pixel, _, _, _, waves, wide) = key;
+        let (vertex, geometry, pixel, _, _, _, waves, [wide, _]) = key;
         let [vertex_text, geometry_text, pixel_text, waves_text] = texts;
         fn source(text: &Option<Arc<ShaderText>>) -> Source<'_> {
             Source::Shared(text.as_ref().expect("a text for each id of the key"))
@@ -2541,7 +2557,7 @@ const WORKER_STOPPED: &str = "the compile worker stopped";
 /// is held between two jobs (docs/shader-draw-form.md §12.4 step 76); on
 /// the calling thread with no worker.
 fn compute_made(
-    (device, roots): (&ID3D12Device, &ComputeRoots),
+    (device, roots): (&ID3D12Device, &Roots),
     states: &OncePerText<ComputeState>,
     program: usize,
     lowering: ComputeLowering,
@@ -2746,7 +2762,7 @@ fn key(p: &DrawPipeline<'_>) -> (PipelineKey, Texts) {
         [p.depth, p.topology, p.samples],
         *p.state,
         waves.map(|w| w.id()),
-        p.wide(),
+        [p.wide(), p.images[1].iter().any(|image| image.stored)],
     );
     let texts = [Some(p.vertex), p.geometry, p.pixel, waves].map(|t| t.map(Arc::clone));
     (key, texts)
@@ -3144,7 +3160,7 @@ mod tests {
                 sizes,
                 OPAQUE,
                 None,
-                false,
+                [false; 2],
             )
         };
         let [triangles, points, mut lines] = [

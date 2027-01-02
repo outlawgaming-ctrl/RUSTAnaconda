@@ -34,9 +34,8 @@
 //! shader, so that is too.
 //!
 //! A write runs only in a wave given writable memory (`Wave64::writable`,
-//! a compute wave's); any other wave refuses it ([`READ_ONLY`]), so a
-//! draw's or a mesh wave's program, and the shaders lowered from it, stay
-//! as they were. A wave that may write refuses `s_barrier`
+//! a compute wave's); any other wave refuses it ([`READ_ONLY`]), but for a
+//! pixel's image writes ([`crate::image`]). A wave that may write refuses `s_barrier`
 //! ([`SHARED_BARRIER`]): it runs as nothing only while no wave of a group
 //! can see what another wrote (`scalar::Control::of`).
 //!
@@ -77,9 +76,14 @@ use anaconda_rdna::{Instruction, Modifiers};
 use std::collections::BTreeSet;
 
 /// What the interpreter gives a store or atomic in a wave whose memory is
-/// read-only: every wave but a compute wave's.
+/// read-only: every wave but a compute wave's. A pixel's image writes run.
 pub const READ_ONLY: Refusal =
     Refusal::Unestablished("a store or atomic in a wave whose memory is read-only");
+
+/// What it gives an image atomic that returns in a pixel's wave: the pixels
+/// of a draw reach a texel in an order the host does not keep.
+pub const PIXEL_RETURN: Refusal =
+    Refusal::Unestablished("the value an image atomic returns to a pixel");
 
 /// What it gives an atomic with `glc` whose dword is out of range: the
 /// guide drops the write but does not say what it returns.

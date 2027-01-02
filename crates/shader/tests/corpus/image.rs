@@ -25,6 +25,7 @@ use anaconda_wave::{Error, Refusal, Wave64, LANES, QUAD_LANES};
 pub mod address;
 pub mod integer;
 pub mod null;
+pub mod pixel;
 
 /// The image's size in texels: no side is the other's, nor a power of two
 /// both ways.
@@ -1006,6 +1007,10 @@ fn shaped_runs() -> Vec<(Vec<u32>, String, Wave64)> {
                         "edges",
                         shaped_world(&image, s, edges(sides)),
                     );
+                    if stores {
+                        let row = |lane| [lane as u32 % image.width, 0, 0, 0];
+                        run(sampler, levels, ROW, shaped_world(&image, s, row));
+                    }
                     continue;
                 }
                 let between = shaped_world(&image, s, filtered(*shape));
@@ -1039,6 +1044,10 @@ fn shaped_runs() -> Vec<(Vec<u32>, String, Wave64)> {
     }
     runs
 }
+
+/// The name of a store's world in which each quad's lanes are at texels of
+/// their own, inside the image.
+const ROW: &str = "a row";
 
 /// What the names of the worlds of a sample with a NaN in a coordinate have,
 /// before its VGPR.
@@ -1234,38 +1243,11 @@ fn check_runs(runs: Vec<(Vec<u32>, String, Wave64)>, wave: Wave, run: &mut Run) 
         ..LaneLaunch::default()
     };
     for (program, name, world) in waves {
-        let mut compare = |lowered: &Lowered, waves: &[Wave64]| {
-            let images = named(lowered, &world);
-            let mut left = Vec::new();
-            let mut given =
-                |lowered: &Lowered, before: &[u32], memory: &[u32], launch: &[u32], waves| {
-                    let (states, texels) = run(lowered, before, memory, launch, waves, &images);
-                    left = texels;
-                    states
-                };
-            check(
-                lowered,
-                &program,
-                waves,
-                &memory_image(&world.memory),
-                Region::of(&world.memory),
-                None,
-                &mut given,
-            );
-            left
-        };
+        let mut compare =
+            |lowered: &Lowered, waves: &[Wave64]| compared(lowered, &program, waves, run);
         let whole = lower_compute_sized(&program, wave, COMPUTE_REGIONS_FIRST, STEP_LIMIT);
         let left = compare(&whole, std::slice::from_ref(&world));
-        let mut expected = world.clone();
-        let _ = interpreted(&mut expected, &program, None);
-        let stored = whole.images().iter().zip(named(&whole, &world));
-        let stored = stored.filter_map(|(image, given)| given.filter(|_| image.stored));
-        let want: Vec<&[[u32; CHANNELS]]> = stored
-            .map(|given| {
-                let image = expected.images.iter().find(|image| image.t == given.t);
-                &image.expect("as given").texels[..]
-            })
-            .collect();
+        let want = texels_left(&whole, &program, &world);
         assert_eq!(left, want, "{name}: the images");
 
         let mut lanes = ALONE.map(|lane| world.alone(lane));
@@ -1280,6 +1262,43 @@ fn check_runs(runs: Vec<(Vec<u32>, String, Wave64)>, wave: Wave, run: &mut Run) 
             compare(&quad_form, &quad::of(&world));
         }
     }
+}
+
+/// Checks `program`, `lowered` for them, through `run` on `waves`, which are
+/// of one world, and gives the texels it left in each image stored to.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn compared(
+    lowered: &Lowered,
+    program: &[u32],
+    waves: &[Wave64],
+    run: &mut Run,
+) -> Vec<Vec<[u32; CHANNELS]>> {
+    let images = named(lowered, &waves[0]);
+    let mut left = Vec::new();
+    let mut given = |lowered: &Lowered, before: &[u32], memory: &[u32], launch: &[u32], waves| {
+        let (states, texels) = run(lowered, before, memory, launch, waves, &images);
+        left = texels;
+        states
+    };
+    let memory = &waves[0].memory;
+    let (dwords, region) = (memory_image(memory), Region::of(memory));
+    check(lowered, program, waves, &dwords, region, None, &mut given);
+    left
+}
+
+/// The texels `program` leaves on the interpreter's `wave` in each image
+/// `lowered` stores to, as [`compared`] gives them.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn texels_left(lowered: &Lowered, program: &[u32], wave: &Wave64) -> Vec<Vec<[u32; CHANNELS]>> {
+    let mut expected = wave.clone();
+    let _ = interpreted(&mut expected, program, None);
+    let stored = lowered.images().iter().zip(named(lowered, wave));
+    let stored = stored.filter_map(|(image, given)| given.filter(|_| image.stored));
+    let left = stored.map(|given| {
+        let image = expected.images.iter().find(|image| image.t == given.t);
+        image.expect("as given").texels.to_vec()
+    });
+    left.collect()
 }
 
 /// The side of [`square`]'s image, a texel for each lane of four waves.

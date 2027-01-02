@@ -167,16 +167,30 @@ pub fn launched(
     covered: u64,
     image: &Image,
 ) -> Wave64 {
+    let given = (PARAMETERS, std::slice::from_ref(image));
+    launched_with(size, memory, prim_mask, barycentrics, covered, given)
+}
+
+/// As [`launched`], attribute 0 set up from the vertices' `parameters` and
+/// `images` given, whose first T# is at the start of `memory`.
+pub fn launched_with(
+    size: Wave,
+    memory: &Memory,
+    prim_mask: u32,
+    barycentrics: &[[u32; 2]],
+    covered: u64,
+    (parameters, images): ([[u32; CHANNELS]; 3], &[Image]),
+) -> Wave64 {
     let mut wave = Wave64::launched_pixel(barycentrics.len());
     (wave.wave, wave.exec) = (size, covered);
     (wave.m0, wave.prim_mask) = (prim_mask, prim_mask);
     wave.memory = memory.clone();
     wave.sgprs[0] = (memory.base as u32).wrapping_sub(T_OFFSET);
-    wave.images = vec![image.clone()];
+    wave.images = images.to_vec();
     for (lane, [i, j]) in barycentrics.iter().enumerate() {
         wave.set_vgpr(0, lane, *i);
         wave.set_vgpr(1, lane, *j);
-        set_up(&mut wave, (0, lane), PARAMETERS, setup);
+        set_up(&mut wave, (0, lane), parameters, setup);
     }
     wave
 }

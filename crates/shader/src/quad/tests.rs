@@ -11,6 +11,8 @@ const RIGHT_BY_DPP: [u32; 2] = [0x7e02_02fa, 0xff00_f502];
 const SUBTRACT_BY_DPP: [u32; 2] = [0x0806_04fa, 0xff00_f502];
 /// `buffer_store_dwordx4 v[4:7], v1, s[0:3], 0 offen`.
 const STORE: [u32; 2] = [0xe078_1000, 0x8000_0401];
+/// `image_store v[4:7], v[2:3], s[4:11] dmask:0xf unorm`.
+const STORE_IMAGE: [u32; 2] = [0xf020_1f08, 0x0001_0402];
 /// `s_mov_b64 s[4:5], exec`.
 const SAVE: u32 = 0xbe84_047e;
 /// `s_mov_b64 exec, s[4:5]`.
@@ -43,6 +45,10 @@ fn a_pixels_lane_needs_its_quad_for_a_mask_while_a_helper_may_be_active() {
     assert!(!needs(&[COMPARE]) && !needs(&[COMPARE, WQM]));
     // A store stops every wave, whatever it holds.
     assert!(!needs(&[WQM, STORE[0], STORE[1]]) && !needs(&[WQM]));
+    // One to an image stops a lane with a helper active, and not its quad
+    // with every pixel covered.
+    let image = |before: &[u32]| needs(&[before, &STORE_IMAGE].concat());
+    assert!(image(&[WQM]) && !image(&[]) && !image(&[SAVE, WQM, RESTORE]));
     // Put back before the compare from a copy made before the helpers.
     let put_back = |by: &[u32]| !needs(&[&[SAVE, WQM], by, &[COMPARE]].concat());
     assert!(put_back(&[RESTORE]) && !put_back(&[]));

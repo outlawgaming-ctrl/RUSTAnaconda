@@ -23,7 +23,8 @@
 //! A wave launched with whole quads ([`Wave64::quad`], §11.7) holds its
 //! helper lanes as lanes of its own, so none of that is unknown in it, and
 //! a move between lanes that keeps each quad to itself
-//! ([`stays_in_quad`]) runs.
+//! ([`stays_in_quad`]) runs. An image write still stops while a helper is
+//! active ([`HELPER_STORE`]).
 
 use crate::access::{Register, Source};
 use crate::lanes::{dpp16_source, swizzle_source, DPP8_LANES};
@@ -64,7 +65,10 @@ pub const HELPER_FIRST: Refusal = Refusal::Unestablished(
 );
 
 /// What it gives a lane memory write or atomic while a helper lane is
-/// active: the helper's side effect would be missing.
+/// active: the helper's side effect would be missing. In a wave launched
+/// with whole quads it is an image write's alone, while a lane is active
+/// that was not at the launch: the wave holds that lane, but the draw has no
+/// pixel for it, and no host writes for one.
 pub const HELPER_STORE: Refusal =
     Refusal::Unestablished("a memory write by lanes while a lane the wave does not hold is active");
 
@@ -452,11 +456,13 @@ impl Wave64 {
 /// The first active lane of `wave` whose exports differ between the wave
 /// run whole and its `group` lanes run as a wave of their own, the lane
 /// [`alone`](Wave64::alone) for 1 and its [`quad`](Wave64::quad) for 4, each
-/// for at most `step_limit` instructions; `None` when every lane hands on
-/// the same either way, which is what a draw relies on. A lane whose group
-/// stops alone differs. The exports are compared as recorded, so a program
-/// whose lanes take another path alone to hand on the same (a killed
-/// pixel's early end) differs too.
+/// for at most `step_limit` instructions; the first active lane of all where
+/// only the images the groups leave, run one after the other, differ; `None`
+/// when every lane hands on the same either way, which is what a draw relies
+/// on. A lane whose group stops, alone or after the groups before it, differs. The exports are compared as
+/// recorded, so a program whose lanes take another path alone to hand on the
+/// same (a killed pixel's early end) differs too, and so may one whose lanes
+/// reach one texel by several instructions, for the order alone.
 ///
 /// Gives the error when the whole wave stops: then there is nothing to
 /// compare.
@@ -484,7 +490,22 @@ pub fn packing_difference(
                 || (0..apart.values.len()).any(|i| apart.values[i][at] != together.values[i][*lane])
         })
     };
-    Ok((0..LANES)
-        .filter(|lane| wave.exec >> lane & 1 == 1)
-        .find(differs))
+    let mut lanes = (0..LANES).filter(|lane| wave.exec >> lane & 1 == 1);
+    if let Some(lane) = lanes.clone().find(differs) {
+        return Ok(Some(lane));
+    }
+    let mut images = wave.images.clone();
+    for first in (0..LANES).step_by(group) {
+        let mut part = wave.part(first, group);
+        if part.exec != 0 {
+            part.images = images;
+            let active = first + part.exec.trailing_zeros() as usize;
+            // One that ran above may stop on what the ones before it wrote.
+            if part.run(program, step_limit).is_err() {
+                return Ok(Some(active));
+            }
+            images = part.images;
+        }
+    }
+    Ok(lanes.next().filter(|_| images != whole.images))
 }

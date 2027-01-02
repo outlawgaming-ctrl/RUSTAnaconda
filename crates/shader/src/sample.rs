@@ -67,7 +67,8 @@ use std::fmt::Write;
 pub(crate) const DESCRIPTOR_NOT_TRACED: Refusal =
     Refusal::Unestablished("an image access whose T# is not the dwords of one scalar load");
 /// What it stops each access with of an image a program both reads and
-/// writes, which the host would have to bind twice.
+/// writes, which the host would have to bind twice: of a pixel program the
+/// writes alone.
 pub(crate) const READ_AND_STORED: Refusal =
     Refusal::Unestablished("an image one program both reads and stores to");
 /// What it stops the accesses with of each image past the
@@ -100,12 +101,14 @@ pub(crate) struct ImageFacts {
 
 /// What the lowering knows of the image accesses of `cases`, a first
 /// lowering's; the barycentrics are launched in VGPR `barycentrics` and the
-/// next, if at all. A store counts only in `writable` waves: the others
-/// refuse it whatever it names.
+/// next, if at all. An access every wave is refused, as a store where no
+/// image is written, does not count. Of an image a program both reads and
+/// writes none does, but in `pixels`' waves the reads do, which their
+/// programs ran before their writes did.
 pub(crate) fn facts(
     cases: &BTreeMap<usize, Reached>,
     barycentrics: Option<u8>,
-    writable: bool,
+    pixels: bool,
 ) -> ImageFacts {
     let sources = ImageSources::of(cases);
     let mut named = Vec::new();
@@ -116,8 +119,7 @@ pub(crate) fn facts(
         let Ok(access) = ImageAccess::of(inst, base_name(inst.info.name)) else {
             continue;
         };
-        let stored = access.op.writes();
-        if writable || !stored {
+        if !reached.case.always {
             let site = sources.site(at, access.texture);
             named.push((
                 at,
@@ -125,7 +127,7 @@ pub(crate) fn facts(
                 site.map_err(Leaf::refusal).map(|site| ImageUse {
                     site,
                     shape: access.shape,
-                    stored,
+                    stored: access.op.writes(),
                     texels: Texels::Either,
                     sampled: false,
                     levels: false,
@@ -134,25 +136,25 @@ pub(crate) fn facts(
         }
     }
     // Its accesses are refused, so the host is not asked for it either.
-    let used_both_ways = |image: &ImageUse| {
+    let refused_both_ways = |image: &ImageUse| {
         let other = ImageUse {
             stored: !image.stored,
             ..image.clone()
         };
-        named.iter().any(|(.., image)| image.as_ref() == Ok(&other))
+        (image.stored || !pixels) && named.iter().any(|(.., image)| image.as_ref() == Ok(&other))
     };
     let mut uses: Vec<ImageUse> = Vec::new();
     for (stored, most) in [(false, IMAGES_READ), (true, IMAGES_STORED)] {
         let first = uses.len();
         for image in named.iter().filter_map(|(.., image)| image.as_ref().ok()) {
-            let new = image.stored == stored && !uses.contains(image) && !used_both_ways(image);
+            let new = image.stored == stored && !uses.contains(image) && !refused_both_ways(image);
             if new && uses.len() - first < most {
                 uses.push(image.clone());
             }
         }
     }
     let traced = |at, access: &ImageAccess, image: &ImageUse| {
-        if used_both_ways(image) {
+        if refused_both_ways(image) {
             return Err(READ_AND_STORED);
         }
         let image = uses.iter().position(|used| used == image);
@@ -334,7 +336,7 @@ fn narrows_exec(inst: &Instruction) -> bool {
 /// ([`READ_MEMORY_REGISTERS`](crate::READ_MEMORY_REGISTERS)), so the host
 /// binds them as one range of a descriptor table.
 pub const IMAGE_REGISTER: u8 = crate::SHAPE_ARGS_REGISTER + 1;
-/// The UAV register of the first image a compute program stores to
+/// The UAV register of the first image a compute or pixel program stores to
 /// (`stored0`), each other at the next: after the last of
 /// [`WRITABLE_MEMORY_REGISTERS`].
 pub const WRITABLE_IMAGE_REGISTER: u8 = 1 + WRITABLE_MEMORY_REGISTERS[COMPUTE_REGIONS - 1];
@@ -346,7 +348,7 @@ pub const INTEGER_IMAGE_REGISTER: u8 = 1 + READ_MEMORY_REGISTERS[COMPUTE_REGIONS
 // shortcut: an image past them may be one of floats alone, and no scene's
 // program reads as many.
 pub const INTEGER_IMAGES_READ: usize = 128 - INTEGER_IMAGE_REGISTER as usize;
-/// The UAV register an image a compute program stores to is at again, as
+/// The UAV register an image a compute or pixel program stores to is at again, as
 /// [`INTEGER_IMAGE_REGISTER`] is for one it reads.
 pub const WRITABLE_INTEGER_IMAGE_REGISTER: u8 = WRITABLE_IMAGE_REGISTER + IMAGES_STORED as u8;
 /// The images a program is bound to read at most. The most a scene's
@@ -360,7 +362,7 @@ pub const IMAGES_STORED: usize = 16;
 pub(crate) fn image_name(uses: &[ImageUse], n: usize) -> String {
     match uses[n].stored {
         false => format!("image{n}"),
-        true => format!("stored{}", n - reads(uses)),
+        true => format!("stored{}", n - images_read(uses)),
     }
 }
 
@@ -371,7 +373,7 @@ pub(crate) fn integers_name(name: &str) -> String {
 }
 
 /// How many of `uses` are read: the first of them.
-fn reads(uses: &[ImageUse]) -> usize {
+pub fn images_read(uses: &[ImageUse]) -> usize {
     uses.iter().filter(|image| !image.stored).count()
 }
 
@@ -408,7 +410,7 @@ pub(crate) fn image_text(facts: &ImageFacts) -> String {
             true => (
                 "RWTexture",
                 [WRITABLE_IMAGE_REGISTER, WRITABLE_INTEGER_IMAGE_REGISTER].map(|r| ('u', r)),
-                n - reads(uses),
+                n - images_read(uses),
             ),
         };
         let mut declare = |texel: &str, name: &str, (class, first): (char, u8)| {
@@ -500,7 +502,7 @@ pub(crate) fn image_text(facts: &ImageFacts) -> String {
     if uses.iter().any(|image| image.texels != Texels::Floats) {
         text += &integers_text();
     }
-    if reads(uses) < uses.len() {
+    if images_read(uses) < uses.len() {
         text += &stored_text();
     }
     text

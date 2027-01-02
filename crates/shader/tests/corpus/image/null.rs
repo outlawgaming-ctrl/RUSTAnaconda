@@ -13,7 +13,7 @@ const UNMARKED: &str = "an image at address 0";
 /// The runs [`check_nulls`] makes: every access of the other lists through the
 /// null view of its shape, at texels and between them, and the size of a null
 /// view and of an image at address 0.
-fn runs() -> Vec<(Vec<u32>, String, Wave64)> {
+pub(super) fn runs() -> Vec<(Vec<u32>, String, Wave64)> {
     let plane = ACCESSES.iter().map(|access| (Shape::Plane, access));
     let shaped = [&SHAPED[..], &ADDRESSED, &ACCESSED, &COMPARES];
     let shaped = shaped.into_iter().flatten();

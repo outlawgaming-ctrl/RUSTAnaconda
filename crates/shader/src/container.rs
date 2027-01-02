@@ -1017,7 +1017,7 @@ pub struct DrawEntry {
     /// when its inputs are refused ([`Evidence::vertex_inputs`]) and for a
     /// pixel entry.
     pub fetch: Option<Result<Fetch, InputRefusal>>,
-    /// The images the entry reads ([`Lowered::images`]); a mesh shader's
+    /// The images the entry names ([`Lowered::images`]); a mesh shader's
     /// compute entry reads them, not its assembly entry.
     pub images: Vec<ImageUse>,
     /// The bound render targets a pixel entry does not draw to

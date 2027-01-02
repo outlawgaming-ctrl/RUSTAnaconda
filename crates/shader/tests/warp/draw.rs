@@ -9,6 +9,8 @@
 //! drawn through the geometry entry too (design/rect-list.md §7), counting
 //! how often each pixel is covered by blending.
 
+mod store;
+
 use super::image::table;
 use super::{colour_targets, compile, turn, uploaded};
 use crate::corpus::image::{
@@ -1679,7 +1681,7 @@ struct SampledScene<const N: usize> {
     draw: Draw,
 }
 
-/// The scene of `triangles`, in clip space, drawn by `ps`, which reads one
+/// The scene of `triangles`, in clip space, drawn by `ps`, which names an
 /// image, and by a vertex entry that is wide when `ps` is.
 fn sampled_scene<const N: usize>(
     gpu: &GpuContext,
@@ -1707,14 +1709,14 @@ fn sampled_scene<const N: usize>(
         ..LaneLaunch::default()
     };
     let vs = lower_lane_with(&shape, STEP_LIMIT, lane);
-    assert_eq!(ps.images().len(), 1, "{:?}", ps.stops());
+    assert!(!ps.images().is_empty(), "{:?}", ps.stops());
     let launch = PixelLaunch {
         barycentrics: PIXEL_LAUNCH.barycentrics,
     };
     let bound = uploaded(gpu.device(), &memory_image(&memory));
     let format = (launch, ColourFormat::Abgr32);
     let mut draw = Draw::with(gpu, &vs, ps, &memory, bound, format);
-    draw.root = root_signature(gpu.device(), lane.wide).unwrap();
+    draw.root = root_signature(gpu.device(), lane.wide, stores(ps)).unwrap();
     SampledScene {
         vs,
         memory,
@@ -2035,6 +2037,11 @@ fn block(vs: &Lowered, (wave, regions): (&Wave64, &[Memory]), low: usize) -> Vec
     }
 }
 
+/// Whether `ps` stores to an image, which its root signature then has.
+fn stores(ps: &Lowered) -> bool {
+    ps.images().iter().any(|image| image.stored)
+}
+
 /// The places of `heap`'s render target views, from the first on.
 fn views(
     device: &ID3D12Device,
@@ -2075,9 +2082,9 @@ struct Draw {
     rtv_heap: ID3D12DescriptorHeap,
     /// The depth target, and its view.
     depth: (ID3D12Resource, ID3D12DescriptorHeap),
-    /// The sampled image's table, its heap's start, and its texture, for
-    /// a pixel that samples.
-    image: Option<(ID3D12DescriptorHeap, ID3D12Resource)>,
+    /// The table of the pixel's images, its heap's start, and their textures,
+    /// for a pixel that names any.
+    image: Option<(ID3D12DescriptorHeap, Vec<ID3D12Resource>)>,
 }
 
 impl Draw {
@@ -2164,7 +2171,7 @@ impl Draw {
         Draw {
             vertex_slots: vs.draw_stop_slots(),
             pixel_slots: ps.draw_stop_slots(),
-            root: root_signature(device, false).unwrap(),
+            root: root_signature(device, false, stores(ps)).unwrap(),
             vs: compile(&vertex, VERTEX_PROFILE).unwrap(),
             gs: compile(&rectangle(&handed_on, setup.as_ref()), GEOMETRY_PROFILE).unwrap(),
             triangle_gs: triangles.map(|hlsl| compile(&hlsl, GEOMETRY_PROFILE).unwrap()),
@@ -2188,7 +2195,7 @@ impl Draw {
         launched: (&Wave64, &[Memory]),
         low: usize,
     ) -> Draw {
-        self.root = root_signature(gpu.device(), true).unwrap();
+        self.root = root_signature(gpu.device(), true, false).unwrap();
         self.memory = uploaded_each(gpu, launched.1);
         self.launch = uploaded(gpu.device(), &block(vs, launched, low));
         self
@@ -2199,19 +2206,32 @@ impl Draw {
     /// `words`, and `texture` bound as the sampled image (`IMAGE_ROOT`), as
     /// the resolver binds one.
     fn sampling(
-        mut self,
+        self,
         gpu: &GpuContext,
         vs: &Lowered,
         launched: (&Wave64, &[Memory]),
         words: [u32; 8],
         texture: ID3D12Resource,
     ) -> Draw {
-        let device = gpu.device();
-        let mut launch = block(vs, launched, launched.1.len());
-        give_images(&mut launch, 1, &[], &[Some(words)]);
-        self.launch = uploaded(device, &launch);
         let heap = table(gpu, &[Some(&texture)], &[]);
-        self.image = Some((heap, texture));
+        self.given(gpu, vs, launched, &[words], (heap, vec![texture]))
+    }
+
+    /// As [`sampling`](Draw::sampling), the pixel's images given as `words`
+    /// and bound by the table in the heap `images` holds with its textures.
+    fn given(
+        mut self,
+        gpu: &GpuContext,
+        vs: &Lowered,
+        launched: (&Wave64, &[Memory]),
+        words: &[[u32; 8]],
+        images: (ID3D12DescriptorHeap, Vec<ID3D12Resource>),
+    ) -> Draw {
+        let mut launch = block(vs, launched, launched.1.len());
+        let words: Vec<_> = words.iter().copied().map(Some).collect();
+        give_images(&mut launch, 1, &[], &words);
+        self.launch = uploaded(gpu.device(), &launch);
+        self.image = Some(images);
         self
     }
 

@@ -9833,9 +9833,9 @@ const EXPORT_PARAM0_V1: Line = ("exp param0 v1, v1, v1, v1", &[0xf800020f, 0x010
 const ADD_V1_V0_10: Line = ("v_add_nc_u32_e32 v1, 10, v0", &[0x4a02008a]);
 const MOV_S1_EXEC_LO: Line = ("s_mov_b32 s1, exec_lo", &[0xbe81037e]);
 const MOV_EXEC_2: Line = ("s_mov_b64 exec, 2", &[0xbefe0482]);
-const WQM_EXEC_EXEC: Line = ("s_wqm_b64 exec, exec", &[0xbefe0a7e]);
-const MOV_S4_EXEC: Line = ("s_mov_b64 s[4:5], exec", &[0xbe84047e]);
-const BCNT1_S4: Line = ("s_bcnt1_i32_b64 s0, s[4:5]", &[0xbe801004]);
+pub(crate) const WQM_EXEC_EXEC: Line = ("s_wqm_b64 exec, exec", &[0xbefe0a7e]);
+pub(crate) const MOV_S4_EXEC: Line = ("s_mov_b64 s[4:5], exec", &[0xbe84047e]);
+pub(crate) const BCNT1_S4: Line = ("s_bcnt1_i32_b64 s0, s[4:5]", &[0xbe801004]);
 const LSHL_ADD_VCC_LO: Line = (
     "v_lshl_add_u32 v1, v0, v2, vcc_lo",
     &[0xd7460001, 0x01aa0500],
@@ -10086,7 +10086,7 @@ const STORE_X4: Line = (
     &[0xe0781000, 0x80000401],
 );
 const MOV_M0_S2: Line = ("s_mov_b32 m0, s2", &[0xbefc0302]);
-const AND_EXEC_S4: Line = ("s_and_b64 exec, exec, s[4:5]", &[0x87fe047e]);
+pub(crate) const AND_EXEC_S4: Line = ("s_and_b64 exec, exec, s[4:5]", &[0x87fe047e]);
 const AND_EXEC_S6: Line = ("s_and_b64 exec, exec, s[6:7]", &[0x87fe067e]);
 const MOV_EXEC_S4: Line = ("s_mov_b64 exec, s[4:5]", &[0xbefe0404]);
 /// Lane 0 of a pixel's wave launched with it alone, and its helpers.
@@ -10759,7 +10759,7 @@ fn every_half_float_is_its_single_float_exactly() {
 
 // --- Lane buffer writes (compute replay plan C1) ------------------------------
 
-const STORE_DWORD: Line = (
+pub(crate) const STORE_DWORD: Line = (
     "buffer_store_dword v4, v1, s[0:3], 0 offen",
     &[0xe0701000, 0x80000401],
 );

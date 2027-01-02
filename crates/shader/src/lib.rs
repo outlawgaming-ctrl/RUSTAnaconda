@@ -98,8 +98,8 @@ pub use mesh::{
 pub use provenance::{Most, Provenance};
 pub use rect::{fourth, Corner, GeometryStop, Rect};
 pub use sample::{
-    IMAGES_READ, IMAGES_STORED, IMAGE_REGISTER, INTEGER_IMAGES_READ, INTEGER_IMAGE_REGISTER,
-    WRITABLE_IMAGE_REGISTER, WRITABLE_INTEGER_IMAGE_REGISTER,
+    images_read, IMAGES_READ, IMAGES_STORED, IMAGE_REGISTER, INTEGER_IMAGES_READ,
+    INTEGER_IMAGE_REGISTER, WRITABLE_IMAGE_REGISTER, WRITABLE_INTEGER_IMAGE_REGISTER,
 };
 pub use state::{
     compute_pass_launches, draw_launch, give_images, memory_image, wide_draw_launch, Layout,
@@ -546,7 +546,7 @@ pub(crate) fn reached(mut emitter: Emitter) -> (Emitter, BTreeMap<usize, emit::R
         again.images = Some(sample::facts(
             &cases,
             emitter.barycentrics,
-            emitter.writable,
+            emitter.pixel_quads,
         ));
     }
     let cases = emit::reach(&mut again);
@@ -572,6 +572,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         })
         .sum();
     let needs_quad = quad::needs_quad(&emitter, cases);
+    let holds_quads = emitter.holds_quads();
     let layout = emitter.layout;
     let launched = layout.lanes();
     // A compute program's default and wide entries have the same cases, so
@@ -707,8 +708,12 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         program = own_data + &program.replacen(MEMORY_DWORD, GIVEN_DWORD, 1);
     }
     let images = emitter.images.unwrap_or_default();
+    let quad_stores = holds_quads && images.uses.iter().any(|image| image.stored);
     if !images.uses.is_empty() {
         program += &sample::image_text(&images);
+    }
+    if quad_stores {
+        program += QUAD_STORES;
     }
     program += &emitter.tables;
     let (float_state, float_unit) = float_unit(&emitter.float_ops, emitter.float_words);
@@ -724,6 +729,9 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     } else {
         RUN_FROM_START
     };
+    if quad_stores {
+        program += "covered = ld(EXEC);\n";
+    }
     program += RUN_START;
     program += &shaped.dispatch;
     program += "}\n";
@@ -1126,6 +1134,16 @@ const RUN_FROM_STATE: &str = "uint pc = ld(AT);
 uint steps = ld(STEPS);
 ";
 
+/// What a pixel's wave of its quad that writes an image holds beside its
+/// state: the host runs it once for each pixel it covers, and each writes
+/// its own.
+const QUAD_STORES: &str = "
+// The lanes active at the launch: the pixels the host covers.
+static uint covered = 0u;
+// The lanes whose image writes this run makes: a pixel's entry has one.
+static uint own_lanes = 15u;
+";
+
 /// The run after the last case and the float step: how it ended, for
 /// [`Lowered::outcome`].
 const RUN_END: &str = "pc = next.x;
@@ -1274,7 +1292,8 @@ impl Lowered {
     /// view. The launch block must then say, in this order, which T# each is
     /// given for ([`give_images`]), or every lane that reaches an access of
     /// one not given stops (`anaconda_wave::image::NOT_GIVEN`). Only a program
-    /// lowered with writable memory ([`lower_compute`]) stores.
+    /// lowered with writable memory ([`lower_compute`]), or for a pixel
+    /// ([`LaneLaunch::pixel_quads`]), stores.
     pub fn images(&self) -> &[ImageUse] {
         &self.images
     }

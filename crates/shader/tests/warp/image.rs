@@ -8,6 +8,7 @@ use super::{image_root_signature, run, run_writing, turn, Compiled};
 use crate::corpus::image::address::{check_addresses, check_halves};
 use crate::corpus::image::integer::check_integers;
 use crate::corpus::image::null::check_nulls;
+use crate::corpus::image::pixel::check_pixel_writes;
 use crate::corpus::image::{
     check_compares, check_images, check_shapes, every_step, every_store, Access, Run, ACCESSES,
 };
@@ -16,7 +17,9 @@ use anaconda_d3d12::gpu::blit::{blob_bytes, shader_visible_heap, texture_desc};
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
 use anaconda_rdna::Wave;
-use anaconda_shader::{give_images, lower_compute, Region, IMAGES_READ, IMAGES_STORED, PROFILE};
+use anaconda_shader::{
+    give_images, images_read, lower_compute, Region, IMAGES_READ, IMAGES_STORED, PROFILE,
+};
 use anaconda_wave::fetch::{unorm8, UNORM8_MAX};
 use anaconda_wave::image::{null_shape, Image, Shape, Texture, CHANNELS, STORED_FORMATS};
 use anaconda_wave::{Wave64, LANES};
@@ -375,6 +378,16 @@ fn every_access_through_a_null_view_leaves_each_wave_of_32_lanes_as_the_interpre
     every_image_access_leaves_waves_of(Wave::Wave32, check_nulls);
 }
 
+#[test]
+fn every_image_write_of_a_pixel_leaves_its_wave_and_the_image_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave64, check_pixel_writes);
+}
+
+#[test]
+fn every_image_write_of_a_pixel_of_waves_of_32_lanes_leaves_them_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave32, check_pixel_writes);
+}
+
 /// Every image access `check` runs leaves each wave of size `wave`, and the
 /// image, as the interpreter does.
 fn every_image_access_leaves_waves_of(wave: Wave, check: impl FnOnce(Wave, &mut Run)) {
@@ -414,39 +427,29 @@ fn every_image_access_leaves_waves_of(wave: Wave, check: impl FnOnce(Wave, &mut 
             }
         });
         let views: Vec<Viewed> = views.collect();
-        let (read, stored) = views.split_at(uses.iter().filter(|named| !named.stored).count());
+        let (read, stored) = views.split_at(images_read(uses));
         let heap = table_of_views(&gpu, read, stored);
-        if lowered.layout.lanes() < wave.lanes() {
-            let root = &roots[0];
-            let states = run(
+        let (root, memory) = (&roots[usize::from(!stored.is_empty())], &[memory]);
+        let states = if lowered.layout.lanes() < wave.lanes() {
+            let heap = Some(&heap);
+            run(&gpu, root, &code, before, memory, launch, waves, heap)
+        } else {
+            let [states, _, _]: [Vec<u32>; 3] = run_writing(
                 &gpu,
-                root,
-                &code,
+                (root, lowered.memory_regions()),
+                blob_bytes(&code),
                 before,
-                &[memory],
+                memory,
+                lowered.shape_image(),
                 launch,
                 waves,
+                1,
                 Some(&heap),
-            );
-            return (states, Vec::new());
-        }
-        let [states, _, _]: [Vec<u32>; 3] = run_writing(
-            &gpu,
-            (
-                &roots[usize::from(!stored.is_empty())],
-                lowered.memory_regions(),
-            ),
-            blob_bytes(&code),
-            before,
-            &[memory],
-            lowered.shape_image(),
-            launch,
-            waves,
-            1,
-            Some(&heap),
-        )
-        .try_into()
-        .unwrap();
+            )
+            .try_into()
+            .unwrap();
+            states
+        };
         let images = images.iter().skip(read.len());
         let left = stored.iter().zip(images).filter_map(|(viewed, image)| {
             let Some(texture) = &viewed.texture else {

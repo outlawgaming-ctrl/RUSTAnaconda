@@ -203,7 +203,8 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
 /// step 64), which is also a draw not made, and each made draw or dispatch
 /// that reads a texture loaded from title memory (`TextureLoadAssumed`), and
 /// each that reads an image by a sample that picks its levels
-/// (`SampleFootprintAssumed`).
+/// (`SampleFootprintAssumed`), and each made draw whose pixels store to an
+/// image under a test that may reject them (`PixelStoreDepthAssumed`).
 fn count_hatches(hatches: &HatchTally, executed: &Executed) {
     list::count_dropped(hatches, not_made(executed));
     list::count_unapplied(hatches, executed.barriers_refused.total());
@@ -241,6 +242,11 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
         hatches,
         Hatch::SampleFootprintAssumed,
         executed.draws_footprint_assumed + executed.dispatches_footprint_assumed,
+    );
+    list::count(
+        hatches,
+        Hatch::PixelStoreDepthAssumed,
+        executed.draws_store_depth_assumed,
     );
     list::count(
         hatches,
@@ -1464,6 +1470,7 @@ mod tests {
             dispatches_loaded: 3,
             draws_footprint_assumed: 2,
             dispatches_footprint_assumed: 3,
+            draws_store_depth_assumed: 7,
             slots_in_no_commit: 5,
             heap_records_partly: 3,
             regions_learned_from_stop: 2,
@@ -1490,6 +1497,7 @@ mod tests {
         assert_eq!(hatches.get(Hatch::PlaceholderTexture), 3 + 2);
         assert_eq!(hatches.get(Hatch::TextureLoadAssumed), 4 + 3);
         assert_eq!(hatches.get(Hatch::SampleFootprintAssumed), 2 + 3);
+        assert_eq!(hatches.get(Hatch::PixelStoreDepthAssumed), 7);
         assert_eq!(hatches.get(Hatch::MeshLaunchAssumed), 1);
         assert_eq!(hatches.get(Hatch::MeshIndirectAssumed), 1 + 2);
         assert_eq!(hatches.get(Hatch::ComputeLaunchAssumed), 3);

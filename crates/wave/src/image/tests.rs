@@ -1605,4 +1605,5 @@ mod footprint;
 mod integer;
 mod narrow;
 mod null;
+mod pixel;
 mod shape;

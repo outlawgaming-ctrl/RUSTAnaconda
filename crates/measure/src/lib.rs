@@ -189,6 +189,15 @@ pub enum Hatch {
     /// of them reads, whether or not its S# and T# leave anything to choose.
     /// Removed when the console's rules are established.
     SampleFootprintAssumed,
+    /// A draw whose pixel program stores to an image, or counts in one,
+    /// under a depth, stencil or depth bounds test that may reject its
+    /// pixel (docs/shader-draw-form.md §12.4 step 124): the host tests after
+    /// the program, so a rejected pixel's store is kept, and which of the
+    /// two comes first on the console is a field of the program's record
+    /// whose reading no run has checked. Counted once for each such made
+    /// draw, whether or not a pixel was rejected. Removed when the field is
+    /// read and the host's entry follows it.
+    PixelStoreDepthAssumed,
     /// An unimplemented console function that returned a value under
     /// `ANACONDA_STUBS=log` (its declared failure, else 0) so the run could
     /// go on. Deleted in step 11, when the stub report is empty.
@@ -816,7 +825,7 @@ impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 101] = [
+    pub const ALL: [Hatch; 102] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -830,6 +839,7 @@ impl Hatch {
         Hatch::PlaceholderTexture,
         Hatch::TextureLoadAssumed,
         Hatch::SampleFootprintAssumed,
+        Hatch::PixelStoreDepthAssumed,
         Hatch::StubReturned,
         Hatch::FrameDropped,
         Hatch::PresentFallback,

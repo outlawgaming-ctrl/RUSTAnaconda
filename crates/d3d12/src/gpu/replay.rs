@@ -725,7 +725,7 @@ impl HeapRecordCounts {
 
 /// The GPU addresses of the buffers behind the parameters of
 /// [`draw::root_signature`](super::draw::root_signature).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Arguments {
     /// The regions of title memory the draw reads, the dwords of each raw,
     /// read at [`DRAW_MEMORY_ROOTS`], and by a mesh draw's waves at
@@ -769,16 +769,22 @@ pub struct Arguments {
     /// Whether the draw reads an image it was given by a sample that picks
     /// its levels (`Hatch::SampleFootprintAssumed`).
     pub footprint_assumed: bool,
+    /// Whether the pixel entry stores to an image in a draw whose depth or
+    /// stencil test may reject a pixel (`Hatch::PixelStoreDepthAssumed`).
+    pub store_depth_assumed: bool,
     /// Whether the first render target is cleared to
     /// [`PLACEHOLDER_FILL`] before the draw: only for a placeholder draw,
     /// behind `ANACONDA_PLACEHOLDER_FILL`.
     pub fill: bool,
     /// The tables of the images the vertex entry, or a mesh draw's waves,
-    /// and the pixel entry read, in [`Resolve::image_heap`] by their GPU
+    /// and the pixel entry name, in [`Resolve::image_heap`] by their GPU
     /// handles: bound at [`VERTEX_IMAGE_ROOT`], or the waves' at
     /// [`COMPUTE_IMAGE_ROOT`], and at [`IMAGE_ROOT`]. `None` for an entry
-    /// that reads none.
+    /// that names none.
     pub images: [Option<u64>; 2],
+    /// The textures of the images the pixel entry stores to, each in the
+    /// unordered access state: each gets a barrier after the draw.
+    pub stored: Vec<ID3D12Resource>,
     /// The named table slots of a draw given a list of regions whose buffer
     /// it does not hold to its end (`Hatch::SlotInNoCommitPassedOver`).
     pub slots_passed_over: u64,
@@ -2139,6 +2145,18 @@ fn unordered(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
     }
 }
 
+/// Records into `list` that what runs after a draw sees what its pixels
+/// stored to the `stored` textures.
+fn stores_seen(list: &ID3D12GraphicsCommandList, stored: &[ID3D12Resource]) {
+    if stored.is_empty() {
+        return;
+    }
+    let barriers: Vec<_> = stored.iter().map(unordered).collect();
+    // SAFETY: the list is open, and the resolver holds the textures until
+    // the execute is settled.
+    unsafe { list.ResourceBarrier(&barriers) };
+}
+
 /// The DXGI format of an index format.
 fn index_format(format: IndexFormat) -> DXGI_FORMAT {
     match format {
@@ -2445,6 +2463,7 @@ impl Recorder<'_> {
                 None => list.DrawInstanced(draw.vertices, draw.instances, 0, 0),
             }
         }
+        stores_seen(&list, &arguments.stored);
         self.probe(&list, draw);
         self.passes_held += DRAW_PASSES;
         self.slots_passed_over += arguments.slots_passed_over;
@@ -2458,6 +2477,7 @@ impl Recorder<'_> {
             placeholder: arguments.placeholder,
             loaded: arguments.loaded,
             footprint_assumed: arguments.footprint_assumed,
+            store_depth_assumed: arguments.store_depth_assumed,
             mesh_launch_assumed: false,
             mesh_indirect_assumed: false,
         })
@@ -2516,7 +2536,7 @@ impl Recorder<'_> {
                 // The vertex stage is the assembly entry, which reads no
                 // image: the waves' table is bound above.
                 images: [None, arguments.draw.images[1]],
-                ..arguments.draw
+                ..arguments.draw.clone()
             };
             let set = Set {
                 pipeline: &pipeline,
@@ -2538,6 +2558,7 @@ impl Recorder<'_> {
                 )]);
             }
         }
+        stores_seen(&list, &arguments.draw.stored);
         self.probe(&list, mesh);
         self.passes_held += passes;
         self.slots_passed_over += arguments.draw.slots_passed_over;
@@ -2551,6 +2572,7 @@ impl Recorder<'_> {
             placeholder: arguments.draw.placeholder,
             loaded: arguments.draw.loaded,
             footprint_assumed: arguments.draw.footprint_assumed,
+            store_depth_assumed: arguments.draw.store_depth_assumed,
             mesh_launch_assumed: true,
             mesh_indirect_assumed: false,
         })

@@ -116,8 +116,9 @@
 //! console does what D3D asks is assumed, not checked on hardware. A store
 //! writes a whole texel: the channels its dmask names from its data VGPRs
 //! in turn and 0 to the others (the guide's table 41), each made what the
-//! format holds of it ([`Kept::stored`]). Like a buffer store it runs only in
-//! a wave given writable memory ([`store::READ_ONLY`]), its lanes write in
+//! format holds of it ([`Kept::stored`]). Like a buffer store it runs in
+//! a wave given writable memory ([`store::READ_ONLY`]), and in a pixel's for
+//! the pixels the draw covers ([`launch::HELPER_STORE`]); its lanes write in
 //! ascending order, and an instruction whose lanes meet at a texel is
 //! counted in [`Wave64::lane_order_chosen`]. Only the image the wave was
 //! given for the T# changes, not the memory it may lie in.
@@ -132,7 +133,9 @@
 //! ([`store::Atomic`]), lane by lane in ascending order; with `glc` its data
 //! VGPR gets the number as it was. Past the image's edge it writes nothing
 //! (the spec's §22.17.19 on), and one that returns is refused there
-//! ([`store::ATOMIC_RETURN`]): D3D leaves what it gives undefined.
+//! ([`store::ATOMIC_RETURN`]): D3D leaves what it gives undefined. In a
+//! pixel's wave one that returns is refused wherever it lands
+//! ([`store::PIXEL_RETURN`]).
 //!
 //! `image_load_mip` loads from the level its last address VGPR gives (the
 //! guide's table 42), counted from the T#'s base level as Mesa has it do
@@ -2080,9 +2083,12 @@ impl ImageGather {
 impl Wave64 {
     /// A MIMG instruction: an assumed gather ([`Wave64::image_gather`]), the
     /// size of an image ([`Wave64::image_size`]), else an access. A store or an
-    /// atomic in a wave whose memory is read-only is [`store::READ_ONLY`]. With no lane
-    /// active nothing is read, the descriptors included. Otherwise the S# is checked, if the access has
-    /// one, then that the wave holds the image for the T#, then the T#, then
+    /// atomic in a wave whose memory is read-only is [`store::READ_ONLY`], but
+    /// in a pixel's, where an atomic that returns is [`store::PIXEL_RETURN`].
+    /// With no lane active nothing is read, the descriptors included. A
+    /// pixel's store or atomic with a lane active that the draw does not cover
+    /// is then [`launch::HELPER_STORE`]: no pixel is there to write for it.
+    /// Otherwise the S# is checked, if the access has one, then that the wave holds the image for the T#, then the T#, then
     /// the S#'s level of detail if the T# has several levels; every active
     /// lane's result is found before any is written, so a refused access
     /// writes nothing.
@@ -2094,11 +2100,18 @@ impl Wave64 {
             return self.image_size(&size);
         }
         let access = ImageAccess::of(inst, name)?;
-        if access.op.writes() && !self.writable {
+        let by_pixels = access.op.writes() && self.pixel_quads;
+        if by_pixels && access.returns {
+            return Err(store::PIXEL_RETURN);
+        }
+        if access.op.writes() && !self.writable && !by_pixels {
             return Err(store::READ_ONLY);
         }
         if self.exec == 0 {
             return Ok(());
+        }
+        if by_pixels && self.exec & !self.covered != 0 {
+            return Err(launch::HELPER_STORE);
         }
         let sampling = match access.sampler {
             None => None,

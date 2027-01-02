@@ -201,9 +201,9 @@ use anaconda_memory::sections::{run_sections, Access};
 use anaconda_memory::{if_free, Descriptions, StageTime};
 use anaconda_pipeline::launch::{Launch, SourceKind};
 use anaconda_shader::{
-    compute_pass_launches, draw_launch, give_images, wide_draw_launch, ImageSite, ImageUse, Region,
-    COMPUTE_LEARNED, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, IMAGES_READ, IMAGES_STORED,
-    MISS_DWORDS,
+    compute_pass_launches, draw_launch, give_images, images_read, wide_draw_launch, ImageSite,
+    ImageUse, Region, COMPUTE_LEARNED, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, IMAGES_READ,
+    IMAGES_STORED, MISS_DWORDS,
 };
 use anaconda_texture::Description;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -335,6 +335,17 @@ fn any_loaded<'a>(images: impl IntoIterator<Item = &'a GivenImage>) -> bool {
 /// (`Hatch::SampleFootprintAssumed`).
 fn any_sampled<'a>(images: impl IntoIterator<Item = &'a GivenImage>) -> bool {
     images.into_iter().any(|image| image.sampled)
+}
+
+/// Those of `images`, one for each of `uses`, whose texels the program
+/// reads: an atomic reads the texel it writes.
+fn texels_read<'a>(
+    uses: &'a [ImageUse],
+    images: &'a [Option<GivenImage>],
+) -> impl Iterator<Item = &'a GivenImage> {
+    let named = uses.iter().zip(images);
+    let read = named.filter(|(used, _)| !used.stored || used.texels == Texels::Counted);
+    read.filter_map(|(_, given)| given.as_ref())
 }
 
 /// The T# words of `images`, as [`give_images`] takes them.
@@ -528,7 +539,7 @@ struct Inner {
     /// one address in turn.
     by_address: HashMap<u64, TextureKey>,
     /// The mip levels and slices of the textures a made draw drew to or a
-    /// made dispatch stored to.
+    /// made draw or dispatch stored to.
     written: HashSet<Subresource>,
     /// The views of the image heap given out since the last
     /// [`Resolve::ran`], from its first.
@@ -2028,6 +2039,28 @@ impl Inner {
         self.written.extend(drawn);
     }
 
+    /// Notes what a made draw or dispatch stored to `images`, those of its
+    /// stores it was given, and gives their textures. As [`Inner::drew`],
+    /// without `all` the images it names its lanes may stop before they
+    /// store, so none of it counts as written.
+    fn stored<'a>(
+        &mut self,
+        images: impl IntoIterator<Item = &'a GivenImage>,
+        all: bool,
+    ) -> Vec<ID3D12Resource> {
+        let mut textures = Vec::new();
+        for image in images {
+            if all {
+                self.written.extend(image.levels(1));
+            }
+            if let Some(key) = image.key {
+                self.by_address.insert(image_base(image.words), key);
+            }
+            textures.extend(image.texture.clone());
+        }
+        textures
+    }
+
     /// Drops every texture and view made for the title's
     /// `resource`, which it released for good. Every texture of a resource
     /// has its state noted first, so a resource with none has nothing to
@@ -2444,7 +2477,7 @@ fn table_views<'a>(
     uses: &'a [ImageUse],
     images: &'a [Option<GivenImage>],
 ) -> impl Iterator<Item = (usize, bool, Option<&'a ID3D12Resource>, HostView)> + 'a {
-    let reads = uses.iter().filter(|image| !image.stored).count();
+    let reads = images_read(uses);
     let stores = uses.len() - reads;
     let past = if stores == 0 { 0 } else { IMAGES_STORED };
     let given = uses.iter().zip(images).enumerate();
@@ -3207,27 +3240,12 @@ impl Resolve for DrawResolver {
             first_made: false,
         });
         let stops = inner.stops.address + stops_at;
-        let reads = facts.images.iter().filter(|image| !image.stored).count();
-        // An atomic reads the texel it writes.
-        let named = facts.images.iter().zip(&images);
-        let texels_read =
-            named.filter(|(named, _)| !named.stored || named.texels == Texels::Counted);
-        let placeholder = inner.any_unwritten(texels_read.filter_map(|(_, given)| given.as_ref()));
-        let (read, images) = images.split_at(reads);
+        let placeholder = inner.any_unwritten(texels_read(&facts.images, &images));
+        let all = images.iter().all(Option::is_some);
+        let (read, stored) = images.split_at(images_read(&facts.images));
         let loaded = any_loaded(read.iter().flatten());
         let footprint_assumed = any_sampled(read.iter().flatten());
-        let mut stored = Vec::new();
-        // As `Inner::drew`: with one not given, the lanes may stop first.
-        let all = read.iter().chain(images).all(Option::is_some);
-        for image in images.iter().flatten() {
-            if all {
-                inner.written.extend(image.levels(1));
-            }
-            if let Some(key) = image.key {
-                inner.by_address.insert(image_base(image.words), key);
-            }
-            stored.extend(image.texture.clone());
-        }
+        let stored = inner.stored(stored.iter().flatten(), all);
         // Once a program, at its first made dispatch that found a heap
         // record's buffer: the regions opened for each.
         let say_heap =
@@ -3861,12 +3879,15 @@ impl DrawResolver {
         });
         // A mip level nothing made has written holds none of the title's
         // texels.
-        let unwritten = inner.any_unwritten(images.iter().flatten().flatten());
+        let named = facts.images.iter().zip(&images);
+        let unwritten = named.flat_map(|(uses, images)| texels_read(uses, images));
+        let unwritten = inner.any_unwritten(unwritten);
+        // The pixel entry alone stores to images.
+        let (pixel_read, stored) = images[1].split_at(images_read(&facts.images[1]));
         if inner.probes_left != 0 {
             // shortcut: of several images the pixel entry reads, the first
             // given one of a resource is probed.
-            let mut given = images[1].iter().flatten();
-            let image = given.find_map(|image| {
+            let image = pixel_read.iter().flatten().find_map(|image| {
                 let key = image.key?;
                 let loaded = image.views.is_some();
                 let (mip, slice) = (image.view.mip, image.view.first_slice);
@@ -3887,9 +3908,11 @@ impl DrawResolver {
         if first.is_some() {
             inner.shown = first;
         }
-        if images.iter().flatten().all(Option::is_some) {
+        let all = images.iter().flatten().all(Option::is_some);
+        if all {
             inner.drew(&draw.targets);
         }
+        let stored = inner.stored(stored.iter().flatten(), all);
         let placeholder = placeholder(&facts, draw);
         // The target replay fills is this draw's first, not the one shown.
         let fill = inner.fill && placeholder && first.is_some_and(|key| inner.filled.insert(key));
@@ -3923,7 +3946,9 @@ impl DrawResolver {
             loaded: any_loaded(images.iter().flatten().flatten()),
             footprint_assumed: any_sampled(images.iter().flatten().flatten()),
             fill,
+            store_depth_assumed: facts.store_depth_assumed,
             images: tables,
+            stored,
             slots_passed_over: given.map_or(0, |given| {
                 given.walked.ended(|end| end != WalkEnd::Whole) as u64
             }),

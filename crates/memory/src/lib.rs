@@ -921,7 +921,7 @@ pub struct DrawPipeline<'a> {
     /// and §12.4 step 88).
     pub interpolates: bool,
     /// The images the vertex entry reads (a mesh pipeline's waves do), then
-    /// the pixel entry (docs/shader-draw-form.md §11.10): the draw's
+    /// those the pixel entry reads or stores to (docs/shader-draw-form.md §11.10): the draw's
     /// resolver reads each one's T# where it says and binds the image it
     /// names.
     pub images: [&'a [ImageUse]; 2],

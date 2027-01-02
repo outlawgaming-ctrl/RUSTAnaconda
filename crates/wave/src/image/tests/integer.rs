@@ -66,7 +66,7 @@ const CMPSWAP_GLC: Line = (
     "image_atomic_cmpswap v[4:5], v[0:1], s[8:15] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm glc",
     &[0xf0403308, 0x00020400],
 );
-const UMAX_GLC: Line = (
+pub(super) const UMAX_GLC: Line = (
     "image_atomic_umax v4, v[0:1], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm glc",
     &[0xf05c3108, 0x00020400],
 );
@@ -78,7 +78,7 @@ const CMPSWAP: Line = (
     "image_atomic_cmpswap v[4:5], v[0:1], s[8:15] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm",
     &[0xf0401308, 0x00020400],
 );
-const UMAX: Line = (
+pub(super) const UMAX: Line = (
     "image_atomic_umax v4, v[0:1], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
     &[0xf05c1108, 0x00020400],
 );
@@ -115,7 +115,7 @@ fn of_numbers(wave: Wave64, t: Texture) -> Wave64 {
 }
 
 /// [`placed`] on an image of 32_UINT, v4 the lane's `value`, v5 `compare`.
-fn counting(at: impl Fn(usize) -> (u32, u32), value: impl Fn(usize) -> u32) -> Wave64 {
+pub(super) fn counting(at: impl Fn(usize) -> (u32, u32), value: impl Fn(usize) -> u32) -> Wave64 {
     let mut wave = of_numbers(placed(at), integer_t(FORMAT_32_UINT));
     for lane in 0..LANES {
         wave.set_vgpr(4, lane, value(lane));

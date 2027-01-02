@@ -149,6 +149,8 @@ fn an_atomic_a_compare_and_another_shape_are_refused_through_a_null_view() {
         &[0xf0bc0108, 0x00820400],
     );
     let mut wave = over_null(Shape::Plane, |_| 0);
+    // A compute wave's: a pixel's gets no atomic's value.
+    wave.pixel_quads = false;
     for line in [ADD, ADD_GLC] {
         refused(wave.clone(), line, TEXTURE_FORM, line.0);
     }

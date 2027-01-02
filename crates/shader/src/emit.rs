@@ -21,9 +21,11 @@
 //! only (`lane_exec()`), and what a helper lane would hand on stops by
 //! name after those two (docs/shader-draw-form.md §11.2). A pixel's wave of
 //! its whole quad (§11.7) holds the helpers as lanes of its own: nothing
-//! stops for them, a move inside the quad runs
+//! but an image write stops for them, a move inside the quad runs
 //! (`anaconda_wave::launch::stays_in_quad`), and an image sample's footprint
-//! is the difference of the quad's own coordinates.
+//! is the difference of the quad's own coordinates. Each of the quad's
+//! pixels runs the whole wave, so each writes its own lane's texels alone
+//! (`QUAD_STORES`).
 //!
 //! A vertex program lowered with a fetch ([`Emitter::fetching`], design
 //! vertex-fetch.md F5, vertex fetch 6b) has its `s_swappc_b64` at dword 0
@@ -67,8 +69,8 @@ use anaconda_wave::lanes::{
     DPP8_INACTIVE_SOURCE, PERMLANE_BOUND_CTRL, PERMLANE_FI, ROW_LANES,
 };
 use anaconda_wave::launch::{
-    refusal_unlaunched, refusal_with_helpers, runs_lanes, HELPER_FIRST, LANE_NOT_LAUNCHED,
-    LOD_FROM_QUAD,
+    refusal_unlaunched, refusal_with_helpers, runs_lanes, HELPER_FIRST, HELPER_STORE,
+    LANE_NOT_LAUNCHED, LOD_FROM_QUAD,
 };
 use anaconda_wave::lds::{self, Access, Word, BOTH_WORDS, PLACE_REFUSALS, WORD_BYTES};
 use anaconda_wave::memory::{
@@ -658,7 +660,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// Whether the waves are a pixel's that hold every lane of their quads.
-    fn holds_quads(&self) -> bool {
+    pub(crate) fn holds_quads(&self) -> bool {
         self.pixel_quads && self.layout.lanes() % QUAD_LANES == 0
     }
 
@@ -763,6 +765,8 @@ impl<'a> Emitter<'a> {
             Wave64::group_refusal(inst)
         } else if self.writable {
             Wave64::writable_refusal(inst)
+        } else if self.pixel_quads {
+            Wave64::pixel_refusal(inst)
         } else {
             Wave64::refusal(inst)
         };
@@ -1590,7 +1594,9 @@ impl<'a> Emitter<'a> {
     /// (`crate::sample::image_text`). A store writes each active lane's texel
     /// once nothing refused ([`Emitter::texels_stored`]), and an atomic runs on
     /// it ([`Emitter::texel_atomic`]), one that returns refused with an active
-    /// lane past an edge ([`ATOMIC_RETURN`]). The host's view gives the
+    /// lane past an edge ([`ATOMIC_RETURN`]). In a pixel's wave of its quad
+    /// either stops first while a lane is active that the host does not cover
+    /// ([`HELPER_STORE`]), and is then the pixel's own lane's. The host's view gives the
     /// channels the T# selects, which the host's check makes sure of.
     fn image_access(&mut self, at: usize, inst: &Instruction, name: &str) -> Option<Body> {
         let access = ImageAccess::of(inst, name).ok()?;
@@ -1618,6 +1624,11 @@ impl<'a> Emitter<'a> {
         self.approximate.push(inst.info.name);
         let mut refusals = Vec::new();
         let mut before = String::new();
+        let by_quad = access.op.writes() && self.holds_quads();
+        if by_quad {
+            refusals.push(HELPER_STORE);
+            before = "if ((exec.x & ~covered) != 0u)\n{\nrefused = 1u;\n}\n".to_string();
+        }
         if let Some(sampler) = access.sampler {
             refusals.push(SAMPLER_FORM);
             before = match access.op {
@@ -1858,6 +1869,9 @@ impl<'a> Emitter<'a> {
                 commit = self.texel_atomic(&access, atomic, &integers_name(&image), &place);
             }
             _ => {}
+        }
+        if by_quad {
+            commit.insert_str(0, "exec.x &= own_lanes;\n");
         }
         Some(Body {
             compute: format!("uint2 exec = {exec};\nif (nonzero(exec))\n{{\n{before}}}\n"),

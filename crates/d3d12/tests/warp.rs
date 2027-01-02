@@ -306,7 +306,7 @@ fn a_pipeline_testing_depth_bounds_is_made_where_the_test_is_supported() {
     let pixel = "float4 main() : SV_Target { return 1; }";
     let [vs, ps] = [(vertex, VERTEX_PROFILE), (pixel, PIXEL_PROFILE)]
         .map(|(hlsl, profile)| draw::compile(hlsl, "main", profile).unwrap());
-    let root = draw::root_signature(device, false).unwrap();
+    let root = draw::root_signature(device, false, false).unwrap();
     let mut state = OPAQUE;
     state.depth_stencil.depth_bounds_test = true;
     let made = draw::pipeline(
@@ -487,7 +487,7 @@ void main(triangle Corner corners[{CORNERS}], inout TriangleStream<Corner> outpu
 }}
 "
         );
-        let root = draw::root_signature(device, false).unwrap();
+        let root = draw::root_signature(device, false, false).unwrap();
         let [vs, gs, ps] = [
             (&vertex, VERTEX_PROFILE),
             (&geometry, GEOMETRY_PROFILE),
@@ -556,8 +556,10 @@ void main(triangle Corner corners[{CORNERS}], inout TriangleStream<Corner> outpu
                 placeholder: false,
                 loaded: false,
                 footprint_assumed: false,
+                store_depth_assumed: false,
                 fill: false,
                 images: [None; 2],
+                stored: Vec::new(),
                 slots_passed_over: 0,
             },
             index: Some(address(&self.indices)),
@@ -662,7 +664,7 @@ impl Resolve for Fixed {
     }
 
     fn arguments(&self, _draw: &Draw) -> Result<Arguments, Unresolved> {
-        Ok(self.arguments)
+        Ok(self.arguments.clone())
     }
 
     fn resource(&self, barrier: &Barrier) -> Option<Held> {

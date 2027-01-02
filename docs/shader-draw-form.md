@@ -536,7 +536,10 @@ either off.
   with the interpreter on `alone(lane)`: registers, exports and how the
   run ended.
 - **Packing check** (headless, `launch::packing_difference`): each active
-  lane's exports alone equal the same lane's in its whole wave. A world
+  lane's exports alone equal the same lane's in its whole wave, and so do
+  the images all lanes leave (step 124), run alone one after the other. A
+  program whose lanes reach one texel by several instructions may so be
+  reported for the order alone. A world
   whose whole wave stops is not compared, and the test counts the worlds
   it did compare. Run on the hand-written vertex and pixel shapes now; on
   the title's own shaders by the local game test once their launch block
@@ -1979,7 +1982,7 @@ These go in the interpreter (`crates/wave/src/launch.rs`, `Wave64::execute`) and
 3. **New refusals.** They are checked in `launch_refusal`, only while `exec & helpers != 0`. Each names what the console would have that we do not:
    - `HELPER_MASK`: *a lane mask written by lanes while a lane the wave does not hold is active.* This covers VOPC and VOP3 compares, `v_cmpx_*`, carry-outs (`v_add_co_*` and the like), and any VOP3 whose SDST is a mask. The helper's bit would be the console's compare result. Writing 0 there, as an inactive lane gets, would make VCC and EXEC drift from the console. That drift is the flaw of the skip-and-count variant, so it is refused here.
    - `HELPER_FIRST`: `v_readfirstlane_b32` whose lowest active lane is a helper. Today's emitted form clamps with `min(first_lane(pair(EXEC)), HELD - 1u)` and would silently read lane 0.
-   - `HELPER_STORE`: a lane memory write or atomic (MUBUF/MTBUF/global stores and atomics, and DS writes), because a helper's side effect would be missing.
+   - `HELPER_STORE`: a lane memory write or atomic (MUBUF/MTBUF/MIMG/global stores and atomics, and DS writes), because a helper's side effect would be missing.
 4. **Unchanged** in the one-lane form. Rule 2 (DPP, permlane, `ds_*` crossings) stays `CROSSES_UNLAUNCHED`. Rule 3 stays `MASK_AS_NUMBER`. Rule 4 stays the packing check.
 5. **Exports.** An export under helpers records `lanes = held_exec()`. On the console, helper pixels' colour writes are dropped too, and the one-lane entry reads only bit 0 (`active()`); a quad's reads its own lane's bit.
 
@@ -2157,6 +2160,7 @@ Built in §12.4 step 91, for a program that needs real neighbour values: an `ima
 - **Which programs.** `container::pixel_entry` lowers for one lane first. If that lowering can stop for want of a neighbour (`Lowered::needs_quad`), the program is lowered again with four (`lower_quad`). Every other program keeps the form and the cost of one lane. An instruction that only a helper lane stops counts where one may be active: after an `s_wqm`, and before the program puts EXEC back from a copy it made earlier (`quad::launched_masks` follows such copies through every path). So the common shape, `s_wqm`, interpolate and sample, EXEC put back, then an alpha test, keeps one lane. A program whose state would be past 2,048 dwords (half the temporary registers Direct3D gives a stage) keeps one lane too, and stops where it needs the others. Each form is given two memory regions or eight, by the entry's rows (§12.4 step 93).
 - **The neighbours.** Each of a quad's four host invocations builds the same four-lane wave, runs it, and hands on its own lane's exports. What differs between the four is I, J and whether the pixel is covered. Each is moved as two 16-bit halves through `ddx_fine` and `ddy_fine`, which is exact, as integers below 2^16 subtract exactly in single floats. (Adding a float's derivative to it would not be.) It is done before anything else, in uniform flow, as FXC asks.
 - **A check that it is exact.** Direct3D does not say how quads lie on the target, nor how finely a card subtracts. So a 32-bit mark made from the pixel's place goes the same way, and each invocation compares the four it gets with the four it works out. One that differs stops the pixel, counted as `launch::QUAD_NOT_READ`.
+- **Image writes** (§12.4 step 124). Each of the quad's pixels runs the whole wave, so each makes the writes of its own lane alone (`own_lanes`), and no texel is counted in four times. The host drops what a pixel it does not cover would write. So a write stops as `HELPER_STORE` while a lane is active that was not at launch, as in the one-lane form.
 - **EXEC at launch** is the lanes whose `SV_Coverage` is not 0. It is 0 on a pixel that runs only for its neighbours (the D3D11.3 functional specification, §16.3.2).
 
 Assumed, and counted with the barycentrics (`Hatch::InterpolationAssumed`):
@@ -2263,18 +2267,18 @@ level and the taps its footprint asks for.
   The S# may come from anywhere: the entry tests and decodes it as it runs.
   A program with no image lowers to the same text as before.
 - **The images.** Accesses of one site by instructions of one shape name one
-  image (`Lowered::images`). Those read are `Texture2D<float4>`, or the type
-  of their shape, from t7 on (`IMAGE_REGISTER`), at most 64 (`IMAGES_READ`);
-  those a compute program stores to `RWTexture2D<float4>`, or that type, from
-  u10 on (`WRITABLE_IMAGE_REGISTER`), at most 16 (`IMAGES_STORED`). An image
-  past those, and one a program both reads and stores to, stops its accesses
-  by name (`TOO_MANY_IMAGES`, `READ_AND_STORED`). A texel is read with `Load`
-  only, never `Sample`: a sample reads four and blends them by the
-  interpreter's weights, in its order of single-float operations (`precise`,
-  denormals flushed as D3D does; the interpreter flushes them too,
-  `image::ftz`). A wrapped coordinate is snapped to 256ths in integers; one
-  whose fixed point reaches 2^31 stops the lane (`float::NAN`,
-  `image::SNAP_LIMIT`).
+  image (`Lowered::images`). Those read are `Texture2D<float4>`, or the type of
+  their shape, from t7 on (`IMAGE_REGISTER`), at most 64 (`IMAGES_READ`); those
+  a compute or a pixel program stores to `RWTexture2D<float4>`, or that type,
+  from u10 on (`WRITABLE_IMAGE_REGISTER`), at most 16 (`IMAGES_STORED`). An
+  image past those, and one a program both reads and stores to, stops its
+  accesses by name (`TOO_MANY_IMAGES`, `READ_AND_STORED`); of the second, a
+  pixel program's stores alone. A texel is read with `Load` only, never
+  `Sample`: a sample reads four and blends them by the interpreter's weights, in
+  its order of single-float operations (`precise`, denormals flushed as D3D
+  does; the interpreter flushes them too, `image::ftz`). A wrapped coordinate is
+  snapped to 256ths in integers; one whose fixed point reaches 2^31 stops the
+  lane (`float::NAN`, `image::SNAP_LIMIT`).
 - **The launch block.** After all else it holds two lists (`give_images`),
   the vertex or compute entry's and the pixel entry's, with the place of
   each at `LAUNCH_IMAGES`: for each image its T# words and level size, all
@@ -2396,6 +2400,17 @@ level and the taps its footprint asks for.
   a T# of numbers, and an atomic through one of any format but 32_UINT, stop
   by name where they run (`TEXTURE_FORM`), so they take nothing from the
   other accesses of the image.
+- **A pixel's writes** (§12.4 step 124). A pixel program runs the same stores
+  and atomics, each pixel its own. A pixel writes what it does before it is
+  discarded too, and nothing once its wave has stopped. In which order a
+  draw's pixels reach one texel neither Direct3D nor the console says, so an
+  atomic that returns what was there stops by name (`store::PIXEL_RETURN`).
+  The host runs the depth and stencil tests after a program that writes;
+  which comes first on the console is a field of the program's record that is
+  not read. So a made draw whose pixels store under a test that may reject
+  them (`anaconda_pipeline::may_reject`) counts
+  `Hatch::PixelStoreDepthAssumed`. A vertex or mesh program writes no image
+  (`store::READ_ONLY`).
 - **The host** (§12.4 steps 83, 87 and 108). For each image of an entry the
   resolver works out the address the wave loads the eight dwords at, step by
   step by the interpreter's own rules (`resolve::image_address`), reads them
@@ -2412,11 +2427,12 @@ level and the taps its footprint asks for.
   65,536, used anew each execute, and are bound as one table: at root
   parameter 8 for a vertex entry (`VERTEX_IMAGE_ROOT`), 5 for a pixel entry
   (`IMAGE_ROOT`), and 3 for a compute entry and a mesh pass's waves
-  (`COMPUTE_IMAGE_ROOT`). A program that stores takes a second root signature,
-  whose table has the 16 stored images too, null views where it has fewer.
-  The T# the host wrote for a view of no resource (§12.4 step 122) is given
-  as such a null view too. That is no failure and no placeholder: 0 is what
-  the title asked to read there.
+  (`COMPUTE_IMAGE_ROOT`). A compute or pixel entry that stores takes a second
+  root signature, whose table has the 16 stored images too, null views where
+  it has fewer. What runs after a draw that stored waits for its writes, as
+  after a dispatch. The T# the host wrote for a view of no resource (§12.4
+  step 122) is given as such a null view too. That is no failure and no
+  placeholder: 0 is what the title asked to read there.
 - **Textures the title streams** (§12.4 step 89). Where the newest view is
   of an address and no resource object (method 70), the levels the T# names
   are loaded from the title's memory there into a host texture of their own
@@ -2426,9 +2442,9 @@ level and the taps its footprint asks for.
 - **Textures nothing wrote.** Only a store makes the texture of a resource
   that was never a target; a read of one gets a null view, whose every channel
   is 0, also one the T# fixes at 1. A draw or dispatch that reads a mip level,
-  or a slice of one, no made draw drew to and no made dispatch stored to, or
-  none since the title put the texture or a part of it in unordered access,
-  counts `Hatch::PlaceholderTexture`; an `image_sample`, `_b` or `_l` and an
+  or a slice of one, that no made draw drew to and no made draw or dispatch
+  stored to, or none since the title put the texture or a part of it in
+  unordered access, counts `Hatch::PlaceholderTexture`; an `image_sample`, `_b` or `_l` and an
   `image_load_mip` may read any level its T# names, every other access the
   first, and an atomic reads the texel it writes. One with an image not
   given counts as writing none, as its lanes may stop first.
@@ -10734,14 +10750,14 @@ compute, and drawn from what the waves exported.
      the one its format asks for. No switch and no new hatch: a program with
      any image access counts `Hatch::ShaderApproximate` as before.
 
-     Left out, and refused by name: a pixel program's stores and atomics, as
-     all its writes; signed minimum and maximum, counts up and down, and the
-     float ones, which the survey does not hold; an atomic that returns what
-     was there from past the image's edge, which Direct3D leaves undefined; an
-     atomic through a T# of 8 or 16 bits, or of several levels; an image one
-     program both loads from and counts in; a stencil plane; and numbers in
-     an image past a program's 51st, as no register is left for the second
-     declaration.
+     Left out, and refused by name: a pixel program's stores and atomics, as all
+     its writes (run since step 124); signed minimum and maximum, counts up and
+     down, and the float ones, which the survey does not hold; an atomic that
+     returns what was there from past the image's edge, which Direct3D leaves
+     undefined; an atomic through a T# of 8 or 16 bits, or of several levels; an
+     image one program both loads from and counts in; a stencil plane; and
+     numbers in an image past a program's 51st, as no register is left for the
+     second declaration.
 
      **Proof:** unit tests without the game: each instruction's words against
      an assembler's; each atomic on numbers of both signs, with lanes that
@@ -11291,3 +11307,62 @@ compute, and drawn from what the waves exported.
      at a guess, not the title heaps; `list splits`, 4 in run 334; the tables'
      time beside the walks'; and, for the compute dispatches, the reason in
      program 1275's entry line past its `v_permlanex16_b32`.
+
+124. Built, the image writes of pixel shaders, which step 114 left out. Run
+     82's survey has `image_store` 42 times in 17 of its 1,669 pixel shaders,
+     `image_atomic_umax` 14 times in 5, `_umin` 4 in 4, `_add` 4 in 4, on a 3D
+     image, and `_or` once; none of the atomics returns what was there.
+
+     They run by the rules of §11.10, each pixel for itself: in the form of one
+     lane, and in a quad's wave, where each of the quad's pixels makes its own
+     lane's writes alone (§11.7). The pixel entry has the registers and the
+     table of stored images a compute entry has, over two more root signatures;
+     the draw's textures are found, opened and counted as written by the code
+     that did it for a dispatch. The text of a program that writes no image is
+     the same as before. No switch.
+
+     One assumption, counted by `Hatch::PixelStoreDepthAssumed`: where a depth,
+     stencil or depth bounds test may reject a pixel, its writes are kept, as
+     the host tests after the program. The console may test before it: the
+     dword at +0x18c of the pixel's record looks like the register that says so
+     (0x10, early, in each of the few records read), but that is not
+     established, and the host follows nothing there.
+
+     Left out, and refused by name: a pixel program's buffer writes, in at most
+     6 of those shaders; an image atomic that returns; an image one program
+     both reads and writes, of which a pixel's reads run, as before; a write
+     while a helper lane is active; every write of a vertex or mesh program; a
+     rectangle list whose pixels write an image, in wireframe, with
+     conservative rasterization or with several samples a pixel, as the host
+     draws it as two triangles and would run a pixel on their shared edge
+     twice; and a draw with no colour and no depth target, which is not made at
+     all whatever its pixels write. The survey (§10) runs each program as a
+     whole wave with read-only memory, so it still lists these writes among a
+     pixel's stops.
+
+     **Proof:** unit tests without the game: both refusals and what each program
+     of them leaves; the images a pixel's program names; which tests may reject
+     a pixel; which rectangle lists are refused; the count; and that the packing
+     check (§6) sees a write that differs alone. On a software adapter in a
+     container, each store and atomic of steps 84, 102 and 114 and a 3D
+     `image_atomic_add`, each atomic that returns also as one that does not, and
+     each store through a null view (step 122), run as a pixel's lane and as a
+     quad's wave with all, some and none of its pixels covered, in both wave
+     sizes, leaves the interpreter's bits and its images; drawn pixels leave
+     theirs, each once, a discarded one and one that stops later too, whole
+     quads and ones the triangle's edge cuts; and through the resolver a narrow
+     draw and a mesh draw store and count, one given a list of regions stores,
+     and a later dispatch reads it. Each rule was seen failing when taken out,
+     but three: the wait after a draw, which no software adapter needs; that a
+     draw's store is no read of its image, as every draw counts a placeholder
+     today (a dispatch's was seen); and that the draw probe passes over the
+     images a pixel stores to, as no test probes. One test needs WARP: that the
+     adapter in the container covers a pixel Direct3D says it does not (step 91)
+     lets a write with a helper active run there. Not yet run on WARP. Not run
+     in the game or on a real card.
+
+     **To read from the next run:** the count of `PixelStoreDepthAssumed`; the
+     12 values the dword at +0x18c takes, each against whether its program
+     discards, gives its depth or writes an image, which would settle it; the
+     count of the stop `a memory write by lanes while a lane the wave does not
+     hold is active`; and how many draws are refused for having no target.
