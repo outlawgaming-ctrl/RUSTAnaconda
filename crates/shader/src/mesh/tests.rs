@@ -183,7 +183,7 @@ fn a_storing_vertexs_dwords_are_found_by_region_and_written_through_one_buffer()
     for line in [
         constant("LAUNCH_LOW_REGIONS", launch_region(COMPUTE_REGIONS)),
         constant("LAUNCH_WRITTEN_REGION", launch_region(COMPUTE_REGIONS) + 1),
-        "RWByteAddressBuffer stores_to : register(u1);".to_string(),
+        "RWByteAddressBuffer stores_to : register(u8);".to_string(),
         "stores_to.Store(place.x * DWORD_BYTES, value);".to_string(),
     ] {
         assert_eq!(entry.matches(&line).count(), 1, "{line}");

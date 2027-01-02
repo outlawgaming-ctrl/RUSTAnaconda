@@ -20,8 +20,6 @@ const RECORDS_LOW: u32 = 0x40;
 const RECORDS_HIGH: u32 = 2;
 /// Where in [`storing`] the store is.
 const STORE_AT: usize = 14;
-/// What the buffer read in place of the written one holds.
-const STALE: u32 = 0xdead_beef;
 
 /// A vertex program that stores its index v0 in record `v0 / 16` of the
 /// buffer at [`RECORDS_LOW`] and the high half `high`, loads it back, and

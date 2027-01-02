@@ -1896,11 +1896,12 @@ fn a_draw_entry_learns_when_its_rows_name_the_view_heap() {
 #[test]
 fn a_wide_draw_entry_that_does_not_learn_is_what_it_was_before_any_did() {
     // Pinned on the text before step 134, again when step 119's typed helpers
-    // left the prelude, the texts diffed to differ in that alone, and by 137.
+    // left the prelude, the texts diffed to differ in that alone, by 137, and
+    // by 138, which moved the register of what the vertex's stores write.
     let texts = wide_entries([3, 16, 1, 0, 0x109]).map(|(_, text)| text);
     assert_eq!(
         crate::tests::digest(&texts.concat()),
-        12_517_947_581_435_173_083,
+        10_884_823_959_297_433_878,
         "{texts:?}"
     );
 }
@@ -2382,6 +2383,73 @@ fn a_vertex_entry_stores_only_where_the_host_can_follow_its_descriptor() {
     let image = vertex_of(&[0xf020_1f08, 0x0002_0004], &[table]);
     assert!(!writes(&image) && refused(&image), "{:?}", image.stops);
     assert_eq!((image.written, &image.table_slots[..]), (None, &[][..]));
+}
+
+/// The pixel entry of `program`, which has no target, whose record's table
+/// holds `rows`.
+fn pixel_of(program: &[u32], rows: &[[u32; TABLE_ROW_DWORDS]]) -> DrawEntry {
+    let code = code(&[program, &[ENDPGM]].concat());
+    let (mut record, tail) = record_with_rows(PIXEL_RECORD_BYTES, &code, rows);
+    put(&mut record, EXPORT_PATCH_DWORDS_AT, PATCH_DWORDS as u32);
+    let container = container_of(&fssm_with(&[PIXEL_STAGE], &record, &code, &tail));
+    pixel_entry(&container, &[], 0, None, StepLimits::BUILT_IN).unwrap()
+}
+
+/// What this proves (§12.4 step 138): a pixel's entry, a lane or its quad's,
+/// is made to store as a vertex's is, and an atomic there is a write like a
+/// store, but for one that returns, which stops by name whatever else the
+/// program writes.
+#[test]
+fn a_pixel_entry_stores_only_where_the_host_can_follow_its_descriptor() {
+    // s_load_dwordx4 s[0:3], s[8:9], 0x20, and the next slot's V#.
+    let [loaded, next] = [0x20, 0x40].map(|at| [0xf408_0004, 0xfa00_0000 | at]);
+    // buffer_atomic_add v4, s[0:3], 0 offen; and the same with glc.
+    let [add, returning] = [0xe0c8_1000, 0xe0c8_5000].map(|word| [word, 0x8000_0401]);
+    let table = [3, 8, 1, 0, 8];
+    let none: &[u32] = &[];
+    for (quad, held) in [(none, 1), (&crate::tests::RIGHT_OF_ROW, 4)] {
+        let made = |parts: &[&[u32]]| {
+            let entry = pixel_of(&[quad, &parts.concat()].concat(), &[table]);
+            let lanes = format!("static const uint HELD = {held}u;");
+            assert!(entry.hlsl.contains(&lanes), "{lanes}");
+            let writes = entry.hlsl.contains("RWByteAddressBuffer stores_to");
+            assert_eq!(entry.hlsl.contains("(t76)"), writes, "every region");
+            assert_eq!(entry.table_slots.is_empty(), !writes);
+            let stops = entry.stops.iter().map(Stop::to_string);
+            let stops: String = stops.collect::<Vec<_>>().join("; ");
+            (entry.written.map(|written| written.is_ok()), writes, stops)
+        };
+        let followed = |parts: &[&[u32]]| {
+            let (written, writes, stops) = made(parts);
+            assert_eq!((written, writes), (Some(true), true), "{stops}");
+            assert!(!stops.contains(&READ_ONLY.to_string()), "{stops}");
+            stops
+        };
+        let returns = anaconda_wave::store::PIXEL_RETURN.to_string();
+        for parts in [
+            &[&loaded[..], &STORE_S0][..],
+            &[&loaded, &add],
+            &[&loaded, &STORE_S0, &add],
+        ] {
+            assert!(!followed(parts).contains(&returns));
+        }
+        assert!(followed(&[&loaded, &STORE_S0, &returning]).contains(&returns));
+        // Two places, an atomic's one of them, and a base of a lane's own
+        // (v_readfirstlane_b32 s0, v0).
+        for parts in [
+            &[&loaded[..], &STORE_S0, &next, &add][..],
+            &[&loaded, &[0x7e00_0500], &STORE_S0],
+        ] {
+            let (written, writes, stops) = made(parts);
+            assert_eq!((written, writes), (Some(false), false));
+            assert!(stops.contains(&READ_ONLY.to_string()), "{stops}");
+        }
+        // No write that runs, and no write.
+        let (written, writes, stops) = made(&[&loaded, &returning]);
+        assert_eq!((written, writes), (None, false));
+        assert!(stops.contains(&READ_ONLY.to_string()), "{stops}");
+        assert_eq!(made(&[&loaded]).0, None);
+    }
 }
 
 /// `s_load_dwordx4 s[8:11], s[4:5], s9`: a V# off the table at s4 at an

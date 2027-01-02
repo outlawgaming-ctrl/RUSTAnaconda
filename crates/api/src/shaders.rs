@@ -1334,7 +1334,7 @@ fn draw_pipeline<'a>(
             &vertex.table_slots,
             pixel.as_ref().map_or(&[], |p| &p.table_slots),
         ],
-        written: vertex.written.as_ref().and_then(|site| site.as_ref().ok()),
+        written: [Some(vertex), pixel.as_ref()].map(|entry| entry?.written.as_ref()?.as_ref().ok()),
         mesh: vertex
             .mesh
             .as_ref()
@@ -1502,9 +1502,9 @@ fn colour_missing(blend: &Blend, targets: usize, unwritten: &[u8]) -> Option<&'s
 }
 
 /// Why a pipeline of which [`stores_twice`] is true is not made.
-const STORES_TWICE: &str = "a pixel on a rectangle's diagonal would write its images twice";
+const STORES_TWICE: &str = "a pixel on a rectangle's diagonal would store twice";
 
-/// Whether a pixel of `entries` that writes an image may run twice for one
+/// Whether a pixel of `entries` that stores may run twice for one
 /// rectangle, of which the host draws two triangles: on their shared edge,
 /// where both cover some of its samples, or any of it for a conservative
 /// rasterizer, or both draw the edge itself, in wireframe. With none of these
@@ -1515,7 +1515,9 @@ fn stores_twice(entries: &Entries, state: &State, rasterizer: &Rasterizer) -> bo
         && (rasterizer.conservative != 0
             || rasterizer.fill_mode != OPAQUE.rasterizer.fill_mode
             || state.samples > 1)
-        && pixel.is_some_and(|pixel| pixel.images.iter().any(|image| image.stored))
+        && pixel.is_some_and(|pixel| {
+            pixel.images.iter().any(|image| image.stored) || matches!(pixel.written, Some(Ok(_)))
+        })
 }
 
 /// `carried` with no write to the render targets the pixel entry leaves
@@ -3196,25 +3198,26 @@ pub(crate) mod tests {
         let sampling = entries(Held::new(reading), Some(Held::new(sampling)));
         let pipeline = draw_pipeline(&sampling, None, &triangles, &carried, None, &no_names);
         assert_eq!(pipeline.images, [&[read], &[sampled]]);
-        // And where its vertices' V# has its base from, when it has a place.
-        let launch = anaconda_shader::LaneLaunch {
-            stores: true,
-            wide: true,
-            ..Default::default()
-        };
-        // buffer_store_dword v0, v0, s[0:3], 0 idxen
-        let stores = [0xe070_2000, 0x8000_0000, 0xbf81_0000];
-        let stores = anaconda_shader::lower_lane_with(&stores, 1, launch);
-        let site = stores.written().expect("a store");
-        assert!(site.is_ok());
-        for written in [None, Some(site), Some(&Err("no place".to_string()))] {
-            let written = written.cloned();
-            let mut storing = entry(None);
-            storing.written = written.clone();
-            let storing = entries(Held::new(storing), Some(Held::new(entry(None))));
+        // And where the V# each stage stores by has its base from, when it has
+        // a place.
+        let (site, lost) = (Ok(buffer_site()), Err("no place".to_string()));
+        for (vertex, pixel) in [
+            (None, None),
+            (Some(&site), None),
+            (None, Some(&site)),
+            (Some(&lost), Some(&lost)),
+        ] {
+            let storing = [vertex, pixel].map(|written| {
+                let mut storing = entry(None);
+                storing.written = written.cloned();
+                Held::new(storing)
+            });
+            let [first, second] = storing;
+            let storing = entries(first, Some(second));
             let pipeline = draw_pipeline(&storing, None, &triangles, &carried, None, &no_names);
-            assert_eq!(pipeline.written.cloned(), written.and_then(Result::ok));
-            assert_eq!(pipeline.wide(), pipeline.written.is_some());
+            let places = [vertex, pixel].map(|written| written?.as_ref().ok());
+            assert_eq!(pipeline.written, places);
+            assert_eq!(pipeline.wide(), places != [None; 2]);
         }
     }
 
@@ -3247,11 +3250,11 @@ pub(crate) mod tests {
         state
     }
 
-    /// What this proves: a rectangle list whose pixels write an image is
-    /// refused where the host's two triangles may run one pixel twice, and
-    /// only there.
+    /// What this proves: a rectangle list whose pixels write an image or a
+    /// buffer is refused where the host's two triangles may run one pixel
+    /// twice, and only there.
     #[test]
-    fn a_rectangle_that_would_write_an_image_twice_is_refused() {
+    fn a_rectangle_whose_pixels_would_store_twice_is_refused() {
         // D3D12's conservative rasterization on and fill modes, and the sample
         // description record's tag.
         const ON: u32 = 1;
@@ -3262,10 +3265,16 @@ pub(crate) mod tests {
             images: vec![image(0x40, stored)],
             ..handing_on("pixel", None)
         };
+        let to_buffer = |written| DrawEntry {
+            written: Some(written),
+            ..handing_on("pixel", None)
+        };
         let of = |pixel: Option<DrawEntry>| {
             entries(Held::new(handing_on("entry", None)), pixel.map(Held::new))
         };
         let (writes, reads) = (of(Some(pixel(true))), of(Some(pixel(false))));
+        let fills = of(Some(to_buffer(Ok(buffer_site()))));
+        let stops = of(Some(to_buffer(Err("not followed".to_string()))));
         for (entries, topology, conservative, fill_mode, samples, want) in [
             (&writes, TOPOLOGY_RECTANGLE, ON, SOLID, 1, true),
             (&writes, TOPOLOGY_RECTANGLE, 0, WIREFRAME, 1, true),
@@ -3273,6 +3282,9 @@ pub(crate) mod tests {
             (&writes, TOPOLOGY_RECTANGLE, 0, SOLID, 1, false),
             (&writes, TOPOLOGY_TRIANGLE, ON, WIREFRAME, 4, false),
             (&reads, TOPOLOGY_RECTANGLE, ON, WIREFRAME, 4, false),
+            (&fills, TOPOLOGY_RECTANGLE, 0, SOLID, 4, true),
+            (&fills, TOPOLOGY_RECTANGLE, 0, SOLID, 1, false),
+            (&stops, TOPOLOGY_RECTANGLE, ON, WIREFRAME, 4, false),
             (&of(None), TOPOLOGY_RECTANGLE, ON, WIREFRAME, 4, false),
         ] {
             let state = State {
@@ -3593,6 +3605,15 @@ pub(crate) mod tests {
             texels: anaconda_memory::list::shader_view::Texels::Either,
             sampled: false,
             levels: false,
+        }
+    }
+
+    /// A buffer whose V# holds a base of 0.
+    fn buffer_site() -> anaconda_shader::BufferSite {
+        let none = anaconda_shader::ImageSite::through(0, false, 0);
+        anaconda_shader::BufferSite {
+            steps: none.steps,
+            base: [none.load.register; 2],
         }
     }
 

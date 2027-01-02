@@ -539,7 +539,7 @@ either off.
   run ended.
 - **Packing check** (headless, `launch::packing_difference`): each active
   lane's exports alone equal the same lane's in its whole wave, and so do
-  the images and the memory all lanes leave (steps 124 and 130), run alone
+  the images and the memory all lanes leave (steps 124, 130 and 138), run alone
   one after the other. A program whose lanes reach one texel or dword by
   several instructions may so be reported for the order alone. A world
   whose whole wave stops is not compared, and the test counts the worlds
@@ -2172,10 +2172,10 @@ A pixel that reads I/J or a difference with no setup GS in its pipeline is `Draw
 Built in §12.4 step 91, for a program that needs real neighbour values: an `image_sample` or `image_sample_b` whose coordinates are computed, a derivative taken with `ds_swizzle_b32` or DPP, or a compare under `s_wqm`, which §11.2 stops at `HELPER_MASK`.
 
 - **The wave.** `Wave64::quad(q)` is lanes `4q` to `4q + 3` of a wave as a wave of their own, as `alone` is one of them. All four are launched, so none is a helper in §11.2's sense: each has its registers, and EXEC says which were covered. What `s_wqm` widens to is then known, and so is every lane mask. A move between lanes runs if it is the same permutation of each quad (`launch::stays_in_quad`). One that could tell where in its wave the quad lies still stops, as does a mask read as a number.
-- **Which programs.** `container::pixel_entry` lowers for one lane first. If that lowering can stop for want of a neighbour (`Lowered::needs_quad`), the program is lowered again with four (`lower_quad`). Every other program keeps the form and the cost of one lane. An instruction that only a helper lane stops counts where one may be active: after an `s_wqm`, and before the program puts EXEC back from a copy it made earlier (`quad::launched_masks` follows such copies through every path). So the common shape, `s_wqm`, interpolate and sample, EXEC put back, then an alpha test, keeps one lane. A program whose state would be past 2,048 dwords (half the temporary registers Direct3D gives a stage) keeps one lane too, and stops where it needs the others. Each form is given two memory regions or eight, by the entry's rows (§12.4 step 93).
+- **Which programs.** `container::pixel_entry` lowers for one lane first. If that lowering can stop for want of a neighbour (`Lowered::needs_quad`), the program is lowered again with four (`lower_quad`). Every other program keeps the form and the cost of one lane. An instruction that only a helper lane stops counts where one may be active: after an `s_wqm`, and before the program puts EXEC back from a copy it made earlier (`quad::launched_masks` follows such copies through every path). So the common shape, `s_wqm`, interpolate and sample, EXEC put back, then an alpha test, keeps one lane. A program whose state would be past 2,048 dwords (half the temporary registers Direct3D gives a stage) keeps one lane too, and stops where it needs the others. Each form is given two memory regions or eight, by the entry's rows (§12.4 step 93) and by whether it stores (step 138).
 - **The neighbours.** Each of a quad's four host invocations builds the same four-lane wave, runs it, and hands on its own lane's exports. What differs between the four is I, J and whether the pixel is covered. Each is moved as two 16-bit halves through `ddx_fine` and `ddy_fine`, which is exact, as integers below 2^16 subtract exactly in single floats. (Adding a float's derivative to it would not be.) It is done before anything else, in uniform flow, as FXC asks.
 - **A check that it is exact.** Direct3D does not say how quads lie on the target, nor how finely a card subtracts. So a 32-bit mark made from the pixel's place goes the same way, and each invocation compares the four it gets with the four it works out. One that differs stops the pixel, counted as `launch::QUAD_NOT_READ`.
-- **Image writes** (§12.4 step 124). Each of the quad's pixels runs the whole wave, so each makes the writes of its own lane alone (`own_lanes`), and no texel is counted in four times. The host drops what a pixel it does not cover would write. So a write stops as `HELPER_STORE` while a lane is active that was not at launch, as in the one-lane form.
+- **Writes** (§12.4 steps 124 and 138). Each of the quad's pixels runs the whole wave, so each makes the writes of its own lane alone (`own_lanes`), and no texel or dword is counted in four times. The host drops what a pixel it does not cover would write. So a write stops as `HELPER_STORE` while a lane is active that was not at launch, as in the one-lane form. What a pixel then loads of what its quad's other lanes stored to a buffer depends on which of the four ran first, which `Hatch::DrawStoreAssumed` counts with the draw.
 - **EXEC at launch** is the lanes whose `SV_Coverage` is not 0. It is 0 on a pixel that runs only for its neighbours (the D3D11.3 functional specification, §16.3.2).
 
 Assumed, and counted with the barycentrics (`Hatch::InterpolationAssumed`):
@@ -8266,7 +8266,7 @@ sample, and for a log line worded anew.
     indirect draw leaves just what a refused direct draw leaves. No target
     changes its state, no buffer becomes stale, and the draw is counted. The
     gap both share: replay follows the buffer writes of dispatches only, and
-    since step 130 those a made draw's vertices may make. 474
+    since steps 130 and 138 those a made draw may make. 474
     of the 56,025 draw entry lines of run 334 that are not a mesh pipeline's
     name a `buffer_store_dword` among what stops the vertex program, and
     there may be more, as a line names only the first stops. If a refused
@@ -9393,7 +9393,8 @@ sample, and for a log line worded anew.
     root parameter other than 0 or, since step 104, the view heap
     (`Evidence::lane_launch`), and two when they
     do not. A mesh stage reads eight always, as since step 86, and so does a
-    vertex entry that stores, since step 130. So whoever
+    vertex entry that stores, since step 130, and a pixel entry that stores,
+    since step 138. So whoever
     keeps an entry by its container and targets needs no more to tell the two
     forms apart. An entry of eight regions has step 86's read-only form
     (`regions_read.hlsl`, `regions.hlsl` since step 137; t0, t3 and t71 to
@@ -11006,7 +11007,7 @@ sample, and for a log line worded anew.
      table and the slot. Run 334 logged no program with one. A program whose
      stores are not known is not refused: it is taken to write every open
      buffer, as before. The waves of a draw stored nothing then; a vertex's may
-     since step 130, by the same rule.
+     since step 130 and a pixel's since step 138, by the same rule.
 
      **The log names each refused form once.** A method's first 256 calls are
      logged, and run 334 had used them up before its scene. A refused call of
@@ -11614,7 +11615,7 @@ sample, and for a log line worded anew.
      established, and the host follows nothing there.
 
      Left out, and refused by name: a pixel program's buffer writes, in at most
-     6 of those shaders; an image atomic that returns; an image one program
+     6 of those shaders (run since step 138); an image atomic that returns; an image one program
      both reads and writes, of which a pixel's reads run, as before; a write
      while a helper lane is active; every write of a vertex or mesh program; a
      rectangle list whose pixels write an image, in wireframe, with
@@ -12129,7 +12130,7 @@ sample, and for a log line worded anew.
      other entry is the same as before. That form reads eight regions whatever
      its rows name (step 93), and may write one of them, which its launch block
      names after all else but the images (`give_written`). It writes that one
-     through a buffer of its own (u1), and reads it through the same buffer, so
+     through a buffer of its own (u8; u1 before step 138), and reads it through the same buffer, so
      a vertex loads back what it stored (`regions_stored.hlsl`, a part of
      `region_load` since step 137). An address is
      answered by the same region as in a load; when that is not the region it
@@ -12159,7 +12160,7 @@ sample, and for a log line worded anew.
      account of who wrote an argument still knows dispatches alone, so it is
      the host that waits (`Recorder::read_argument`).
 
-     **One assumption**, counted by `Hatch::VertexStoreAssumed` for each made
+     **One assumption**, counted by `Hatch::DrawStoreAssumed` for each made
      draw given a region. A host runs a vertex as often as it likes and in any
      order, as the console may in its own way, so a store that is not of a
      value the vertex alone makes may leave something else. And which bytes the
@@ -12200,7 +12201,7 @@ sample, and for a log line worded anew.
      barriers around a storing draw, which no software adapter needs. The same
      tests pass on WARP in Windows CI. Not run in the game or on a real card.
 
-     **To read from the next run:** the count of `VertexStoreAssumed`; the
+     **To read from the next run:** the count of `DrawStoreAssumed`; the
      lines `what its vertices store to is not given`, by reason; the draw
      entries' `store not followed`; how many of the 449 descriptions still get
      no host pipeline; and whether `IndirectFlush` rises with no dispatch
@@ -12378,7 +12379,7 @@ sample, and for a log line worded anew.
      than 0, is looked up in the list as a wide compute entry does it, in ten
      halving steps, and read through a table of raw views. For a stage that
      learns the host looks there too for the T# of an image, and for the V#
-     its vertices store through.
+     it stores through.
 
      Any other load stops the wave, and its entry reports the address after
      its stop slots, as a wide compute entry does; the compute entry of a mesh
@@ -12416,9 +12417,9 @@ sample, and for a log line worded anew.
      every stage: 33 dwords for a wide draw, 26 for a mesh draw's waves.
 
      What the table holds is read alone. A draw writes title memory only
-     through the region its vertices store to (step 130). It is ordered with
+     through the region it stores to (steps 130 and 138). It is ordered with
      the draws around it, and a load of the same draw beside that store is
-     what `VertexStoreAssumed` counts. A later dispatch that writes a commit
+     what `DrawStoreAssumed` counts. A later dispatch that writes a commit
      the draws read splits the list first, as for a draw's regions. The title
      maps one page of its pool at many addresses, each a resource of its own
      here, so a dispatch's barriers now come between two aliasing barriers of
@@ -12438,8 +12439,8 @@ sample, and for a log line worded anew.
      committed pages there since.
 
      **What stays refused:** an address with a high half of 0; one in no held
-     commit; a load not dword-aligned; a store or an atomic of a vertex
-     program into a learned commit, other than the one region of step 130; and
+     commit; a load not dword-aligned; a draw's store into a learned commit
+     that is not its one region of steps 130 and 138; and
      the loads of an entry without a heap row, of a narrow entry, and of one
      FXC compiled, which has no table. The first draw that meets a new commit
      still stops. A wave names one address a stop, so a mesh that walks
@@ -12672,6 +12673,64 @@ sample, and for a log line worded anew.
      **To read from the next run:** the compile times in the log beside run
      339's, above all of the programs over 10 s; the time the driver takes for
      their pipelines; the frame time of the scene, for the indexed temporaries.
+
+138. Built, the buffer writes of pixel shaders, which step 124 left out: in at
+     most 6 of the 1,669 pixel shaders of run 82's survey. Nothing counted yet
+     how many draws of the scene run them.
+
+     **The entry.** A pixel entry that a buffer write stops is lowered again to
+     store, as a vertex entry is (step 130), as one lane or as its quad
+     (`container::pixel_entry`). It may write one region, through the same
+     buffer and by the same words of the launch block. That buffer is now at
+     u8, one root parameter for both stages, as u1 is the setup geometry
+     entry's stops. A pixel's other rules are those of its image writes (step
+     124). Every buffer write a compute program runs, typed stores and atomics
+     too, runs here, but an atomic that returns what was there
+     (`store::PIXEL_RETURN`). In a quad's wave each
+     pixel makes the writes of its own lane alone, and a write stops by name
+     while a lane is active that the host does not cover (`HELPER_STORE`). The
+     text of every other entry is the same as before, but for that register in
+     a storing vertex's and a comment in that of a quad that writes images.
+
+     **The draw.** Its region is found, opened and waited for as a storing
+     vertex's, with the same lines and the same count, now
+     `Hatch::DrawStoreAssumed`: in which order the pixels of a draw reach a
+     dword is not known either, nor what its other stages see there; typed
+     stores of narrow channels that meet may leave a mix of the two; and a
+     pixel of a quad's wave that loads what it stored may miss what the other
+     three stored. A mesh
+     draw's pixels may store too, each pass waited for, and an indirect argument
+     such a draw wrote is read after it ran. A test that may reject a pixel
+     counts `Hatch::PixelStoreDepthAssumed`, and a rectangle list that may run a
+     pixel twice is refused, both as for images.
+
+     Left out: a second region for a draw whose vertices and pixels store to
+     two commits. It is given its vertices', and its pixels stop at their store,
+     by name; no program pair of the scene is known to do so. And still, as in
+     step 124, a draw with no colour and no depth target, which is not made.
+
+     **Proof:** unit tests without the game: which of a pixel's writes run, and
+     that one with a helper active writes nothing; which programs are lowered
+     again, in both forms; the text that keeps a quad's writes to its own lane;
+     the two counts; the rectangle lists refused. On a software adapter in a
+     container, one of the tests' programs for each list of buffer stores,
+     typed stores and atomics, run as a pixel's lane and as a quad's wave with
+     all, some and none of its pixels covered, in both wave sizes, leaves the
+     interpreter's registers and memory; drawn pixels leave its dwords, each once, a discarded
+     one and one that stops later too; and through the resolver the pixels of a
+     draw and of a mesh draw store to the buffer their table names, a later
+     dispatch adds to it, an indirect one runs the groups they stored, vertices
+     and pixels store to one buffer, a buffer that is not given stops the
+     pixels alone, and a V# in a commit draws learned is found for pixels as
+     for vertices. Each rule was seen failing when taken out, but the barriers
+     around a storing mesh pass, which no software adapter needs. As in step
+     124, one test needs WARP, where a helper active is one Direct3D does not
+     cover. Not run on WARP, in the game or on a real card.
+
+     **To read from the next run:** the count of `DrawStoreAssumed`, now of
+     both stages; the lines `what its pixels store to is not given`, by reason;
+     the entries' `store not followed`; and the draw entries whose pixel
+     `stores`, which would say that the scene has any.
 
 139. Built, the textures the title lays in its memory itself. Step 89 took the
      view the title makes of a texture at an address, with no resource object

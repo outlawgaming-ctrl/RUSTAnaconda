@@ -951,12 +951,13 @@ pub struct DrawPipeline<'a> {
     /// what a draw's entries are given regions for (docs/shader-draw-form.md
     /// §12.4 steps 86 and 93, `list::resolve::table_buffers`).
     pub table_slots: [&'a [(u8, u16)]; 2],
-    /// Where the V# of the buffer the vertex entry stores to has its base
-    /// from (`anaconda_shader::container::DrawEntry::written`,
-    /// docs/shader-draw-form.md §12.4 step 130), `None` for one that stores
-    /// nothing: that entry is wide, and is told which of its regions holds
-    /// the buffer.
-    pub written: Option<&'a BufferSite>,
+    /// For the vertex entry and for the pixel entry, where the V# of the
+    /// buffer it stores to has its base from
+    /// (`anaconda_shader::container::DrawEntry::written`,
+    /// docs/shader-draw-form.md §12.4 steps 130 and 138), `None` for one
+    /// that stores to none: such an entry is wide, and a draw is told which
+    /// one of its regions may be written.
+    pub written: [Option<&'a BufferSite>; 2],
     /// For a mesh pipeline (docs/shader-draw-form.md §12.3), the compute
     /// pass that runs its waves before `vertex`, its assembly entry, draws
     /// them; `None` for every other.
@@ -971,7 +972,8 @@ impl DrawPipeline<'_> {
     pub fn wide(&self) -> bool {
         let named = self.table_slots.iter().any(|slots| !slots.is_empty());
         let learns = self.learns.iter().any(Option::is_some);
-        self.mesh.is_some() || named || learns || self.written.is_some()
+        let stores = self.written.iter().any(Option::is_some);
+        self.mesh.is_some() || named || learns || stores
     }
 }
 

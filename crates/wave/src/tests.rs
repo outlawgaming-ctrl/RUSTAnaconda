@@ -41,6 +41,7 @@ use anaconda_rdna::{decode_wave, Encoding, ErrorKind, Instruction, Modifiers, Wa
 use std::cmp::Ordering::{self, Equal, Greater, Less};
 
 mod narrow;
+mod pixel_store;
 
 /// One instruction: its text and its words.
 pub(crate) type Line = (&'static str, &'static [u32]);
@@ -11735,7 +11736,12 @@ fn a_vertexs_wave_stores_dwords_as_a_writable_one_does_and_writes_no_other_way()
         }
         let mut alone = as_vertex(&wave).alone(5);
         run(&mut alone, &[line, ENDPGM]).unwrap();
-        assert_eq!(Wave64::vertex_refusal(&decoded(line)), None, "{}", line.0);
+        assert_eq!(
+            Wave64::storing_refusal(&decoded(line), false),
+            None,
+            "{}",
+            line.0
+        );
     }
     for line in [ATOMIC_ADD, ATOMIC_ADD_IDX_NO_RETURN, STORE_FORMAT_X] {
         let mut vertex = as_vertex(&indexed_store_wave(RECORD, 1, |_| 0));
@@ -11746,13 +11752,19 @@ fn a_vertexs_wave_stores_dwords_as_a_writable_one_does_and_writes_no_other_way()
             assert_eq!(why, VERTEX_WRITE, "{}", line.0);
         }
         assert_eq!(vertex.memory.dwords, memory_with([]), "{}", line.0);
-        assert_eq!(Wave64::vertex_refusal(&decoded(line)), Some(VERTEX_WRITE));
+        assert_eq!(
+            Wave64::storing_refusal(&decoded(line), false),
+            Some(VERTEX_WRITE)
+        );
         assert_eq!(Wave64::refusal(&decoded(line)), Some(READ_ONLY));
     }
     // What is no write is refused as in every other wave.
     for line in [BARRIER, MOV_V1_7, SWIZZLE_NO_FORM] {
         let inst = decoded(line);
-        assert_eq!(Wave64::vertex_refusal(&inst), Wave64::refusal(&inst));
+        assert_eq!(
+            Wave64::storing_refusal(&inst, false),
+            Wave64::refusal(&inst)
+        );
     }
 }
 

@@ -835,7 +835,7 @@ pub struct Arguments {
     /// Whether the draw reads an image it was given by a sample that picks
     /// its levels (`Hatch::SampleFootprintAssumed`).
     pub footprint_assumed: bool,
-    /// Whether the pixel entry stores to an image in a draw whose depth or
+    /// Whether the pixel entry stores in a draw whose depth or
     /// stencil test may reject a pixel (`Hatch::PixelStoreDepthAssumed`).
     pub store_depth_assumed: bool,
     /// Whether the first render target is cleared to
@@ -851,9 +851,9 @@ pub struct Arguments {
     /// The textures of the images the pixel entry stores to, each in the
     /// unordered access state: each gets a barrier after the draw.
     pub stored: Vec<ID3D12Resource>,
-    /// The region of title memory the vertex entry stores to, one of
-    /// `memory`'s, written at [`WRITTEN_ROOT`] (docs/shader-draw-form.md
-    /// §12.4 step 130); `None` for an entry that stores nothing, or a draw
+    /// The region of title memory the vertex or pixel entry stores to, one
+    /// of `memory`'s, written at [`WRITTEN_ROOT`] (docs/shader-draw-form.md
+    /// §12.4 steps 130 and 138); `None` for a draw with no such entry, or one
     /// that could not be given it, whose launch block then names none.
     pub written: Option<WrittenRegion>,
     /// The commits draws' stops named, which its entries that learn read;
@@ -882,7 +882,7 @@ pub struct DrawsLearned {
     pub read: Arc<[u64]>,
 }
 
-/// A region of title memory a draw's vertices store to
+/// A region of title memory a draw stores to
 /// ([`Arguments::written`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WrittenRegion {
@@ -2062,8 +2062,8 @@ struct Recorder<'a> {
     /// order: a fresh indirect argument is read only after a flush, which
     /// reads whether each stopped.
     unwaited: Vec<u64>,
-    /// The regions of title memory the vertices of a draw made since the
-    /// last flush may have stored to, each once.
+    /// The regions of title memory a draw made since the last flush may have
+    /// stored to, each once.
     stored_to: Vec<WrittenRegion>,
     /// Made pieces a wait in this execute showed to have run
     /// ([`Resolve::pending_count`] after it).
@@ -2439,8 +2439,8 @@ fn open_to_stores(list: &ID3D12GraphicsCommandList, written: &WrittenRegion) {
     unsafe { list.ResourceBarrier(&barriers) };
 }
 
-/// Records into `list` that what runs after a draw sees what its vertices
-/// stored to `written`, through whichever resource.
+/// Records into `list` that what runs after a draw sees what it stored to
+/// `written`, through whichever resource.
 fn close_to_stores(list: &ID3D12GraphicsCommandList, written: &WrittenRegion) {
     let (from, to) = (
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -2818,13 +2818,10 @@ impl Recorder<'_> {
             }
         }
         stores_seen(&list, &arguments.stored);
-        let vertex_store_assumed = arguments.written.is_some();
-        if let Some(written) = arguments.written {
-            close_to_stores(&list, &written);
-            if !self.stored_to.contains(&written) {
-                self.stored_to.push(written);
-            }
+        if let Some(written) = &arguments.written {
+            close_to_stores(&list, written);
         }
+        let store_assumed = self.stored(arguments.written);
         self.probe(&list, draw);
         self.passes_held += DRAW_PASSES;
         self.slots_passed_over += arguments.slots_passed_over;
@@ -2839,10 +2836,19 @@ impl Recorder<'_> {
             loaded: arguments.loaded,
             footprint_assumed: arguments.footprint_assumed,
             store_depth_assumed: arguments.store_depth_assumed,
-            vertex_store_assumed,
+            store_assumed,
             mesh_launch_assumed: false,
             mesh_indirect_assumed: false,
         })
+    }
+
+    /// Notes the region a draw just recorded may have stored to, and gives
+    /// whether it had one.
+    fn stored(&mut self, written: Option<WrittenRegion>) -> bool {
+        let stores = written.is_some();
+        let new = written.filter(|region| !self.stored_to.contains(region));
+        self.stored_to.extend(new);
+        stores
     }
 
     /// [`Host::mesh`], without the log: each pass dispatches the waves'
@@ -2922,6 +2928,10 @@ impl Recorder<'_> {
                 waves: at,
             };
             self.set_draw_state(&list, mesh, &set);
+            // Each pass, as the next one's waves may read what it stored.
+            if let Some(written) = &pass_arguments.written {
+                open_to_stores(&list, written);
+            }
             // SAFETY: the list is open and its state is set; the waves
             // buffer goes back to unordered access for the next pass.
             unsafe {
@@ -2932,6 +2942,9 @@ impl Recorder<'_> {
                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 )]);
+            }
+            if let Some(written) = &pass_arguments.written {
+                close_to_stores(&list, written);
             }
         }
         stores_seen(&list, &arguments.draw.stored);
@@ -2949,8 +2962,8 @@ impl Recorder<'_> {
             loaded: arguments.draw.loaded,
             footprint_assumed: arguments.draw.footprint_assumed,
             store_depth_assumed: arguments.draw.store_depth_assumed,
-            // No vertex entry of a mesh pipeline stores to title memory.
-            vertex_store_assumed: false,
+            // Its pixels': no vertex entry of a mesh pipeline stores.
+            store_assumed: self.stored(arguments.draw.written),
             mesh_launch_assumed: true,
             mesh_indirect_assumed: false,
         })

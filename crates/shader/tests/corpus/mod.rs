@@ -8,14 +8,15 @@
 pub mod compute;
 pub mod image;
 pub mod mesh;
+pub mod pixel_store;
 pub mod quad;
 
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_rdna::{decode_wave, Instruction, Wave};
 use anaconda_shader::{
-    give_images, lower, lower_compute_sized, lower_fetching, lower_lane, lower_lane_fetching,
-    lower_lane_with, lower_sized, memory_image, LaneLaunch, Lowered, Region, Stop,
-    COMPUTE_REGIONS_FIRST,
+    give_images, give_written, lower, lower_compute_sized, lower_fetching, lower_lane,
+    lower_lane_fetching, lower_lane_with, lower_sized, memory_image, LaneLaunch, Lowered, Region,
+    Stop, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST,
 };
 use anaconda_wave::fetch::{Buffer, Fetch, Fetching, Format, Input, FLOAT_BYTES};
 use anaconda_wave::input::Param;
@@ -3287,35 +3288,42 @@ pub trait RunWriting: FnMut(&Lowered, &[u32], &[u32], &[u32]) -> (Vec<u32>, Vec<
 impl<F: FnMut(&Lowered, &[u32], &[u32], &[u32]) -> (Vec<u32>, Vec<u32>)> RunWriting for F {}
 
 /// Runs each of `programs` lowered as a compute program of waves of size
-/// `wave` ([`lower_compute_sized`]) on each writable world, each world
-/// alone with its own copy of the memory, and compares the wave as
-/// [`check_all`] does and the memory dword for dword with the
-/// interpreter's.
+/// `wave` ([`lower_compute_sized`]) on each writable world, as
+/// [`check_written`] does.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn check_writing(programs: &[Vec<u32>], wave: Wave, mut run: impl RunWriting) {
-    let memory = memory();
-    let image = memory_image(&memory);
-    let region = Region::of(&memory);
     for program in programs {
-        let program = program.clone();
-        let lowered = lower_compute_sized(&program, wave, COMPUTE_REGIONS_FIRST, STEP_LIMIT);
-        for (index, world) in writable_worlds(wave).into_iter().enumerate() {
-            let mut written = Vec::new();
-            let mut alone =
-                |lowered: &Lowered, before: &[u32], image: &[u32], launch: &[u32], _| {
-                    let (states, memory) = run(lowered, before, image, launch);
-                    written = memory;
-                    states
-                };
-            let world = std::slice::from_ref(&world);
-            check(&lowered, &program, world, &image, region, None, &mut alone);
-            let mut expected = world[0].clone();
-            let _ = interpreted(&mut expected, &program, None);
-            assert_eq!(
-                written, expected.memory.dwords,
-                "{program:#x?}, world {index}: memory"
-            );
-        }
+        let lowered = lower_compute_sized(program, wave, COMPUTE_REGIONS_FIRST, STEP_LIMIT);
+        let name = format!("{program:#x?}");
+        check_written(&lowered, program, writable_worlds(wave), &name, &mut run);
+    }
+}
+
+/// Runs `lowered` on each of `worlds` alone with its own copy of the memory,
+/// and compares the wave as [`check_all`] does and the memory dword for dword
+/// with the interpreter's after `program`, called `name`.
+fn check_written(
+    lowered: &Lowered,
+    program: &[u32],
+    worlds: Vec<Wave64>,
+    name: &str,
+    run: &mut impl RunWriting,
+) {
+    let memory = memory();
+    let (image, region) = (memory_image(&memory), Region::of(&memory));
+    for (index, world) in worlds.into_iter().enumerate() {
+        let mut written = Vec::new();
+        let mut alone = |lowered: &Lowered, before: &[u32], image: &[u32], launch: &[u32], _| {
+            let (states, memory) = run(lowered, before, image, launch);
+            written = memory;
+            states
+        };
+        let given = std::slice::from_ref(&world);
+        check(lowered, program, given, &image, region, None, &mut alone);
+        let mut expected = world;
+        let _ = interpreted(&mut expected, program, None);
+        let want = expected.memory.dwords;
+        assert_eq!(written, want, "{name}, world {index}: memory");
     }
 }
 
@@ -3736,7 +3744,8 @@ pub fn check_fetching(mut run: impl Run) {
 
 /// Runs `program`, lowered as `lowered`, on `worlds` both ways and
 /// compares them; with `fetching`, its fetch from that buffer. The worlds
-/// are given the first's images.
+/// are given the first's images, and wide ones, which store, their memory to
+/// write.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn check(
     lowered: &Lowered,
@@ -3755,8 +3764,12 @@ fn check(
     // the buffer's and the images'.
     let buffer = fetching.map(|(_, buffer)| buffer);
     let regions = [region, Region::NONE];
-    let layout = &lowered.layout;
-    let mut launch = layout.launch(&Wave64::new(), regions, buffer.as_ref());
+    let (layout, head) = (&lowered.layout, Wave64::new());
+    let mut launch = layout.launch(&head, regions, buffer.as_ref());
+    if lowered.memory_regions() == COMPUTE_REGIONS {
+        launch = layout.wide_launch(&head, &[region], 1, None, 0);
+        give_written(&mut launch, Some(0));
+    }
     let images = image::named(lowered, &worlds[0]);
     let images: Vec<_> = images.iter().map(|image| image.map(|i| i.t)).collect();
     give_images(&mut launch, 1, &images, &[]);

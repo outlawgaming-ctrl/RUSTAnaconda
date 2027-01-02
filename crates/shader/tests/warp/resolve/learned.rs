@@ -12,14 +12,15 @@ const LEARNING_LANE: LaneLaunch = LaneLaunch {
     ..WIDE_LANE
 };
 /// The descriptions past [`MESH`]: a draw with no mesh, a mesh draw of
-/// [`MESH`]'s programs, and two draws with no mesh whose vertices store, the
-/// second's without learning.
+/// [`MESH`]'s programs, two draws with no mesh whose vertices store, the
+/// second's without learning, and one whose pixels store and alone learn.
 const PLAIN: usize = MESH + 1;
 const MESH_AGAIN: usize = MESH + 2;
 const STORES: usize = MESH + 3;
 const STORES_ALONE: usize = MESH + 4;
+const PIXELS_STORE: usize = MESH + 5;
 /// Where in the buffer of [`VERTEX_READS`] the V# lies that [`STORES`]' store
-/// through.
+/// through, and in that of [`PIXEL_READS`] the V# of [`PIXELS_STORE`]'s.
 const STORED_V_AT: u64 = 0x900;
 /// Which of [`Unnamed::buffers`] each stage reads.
 const MESH_READS: usize = 0;
@@ -67,6 +68,27 @@ fn stores_off_the_heap() -> Vec<u32> {
 /// [`PIXEL_READS`].
 fn colour_off_the_heap() -> Vec<u32> {
     [&heap_load(PIXEL_READS as u32)[..], &COLOUR_PIXEL[2..]].concat()
+}
+
+/// [`colour_off_the_heap`] that first adds 1 to the first dword of the buffer
+/// whose V# is at [`STORED_V_AT`] in the colour's.
+#[rustfmt::skip]
+fn counts_off_the_heap() -> Vec<u32> {
+    let count = [
+        WAIT_SCALAR,
+        0xf408_0100, 0xfa00_0000 + STORED_V_AT as u32, // s_load_dwordx4 s[4:7], s[0:1], STORED_V_AT
+        WAIT_SCALAR,
+        0x7e00_0281, // v_mov_b32_e32 v0, 1
+        0xe0c8_0000, 0x8001_0000, // buffer_atomic_add v0, off, s[4:7], 0
+    ];
+    [
+        // s_mov_b32 s13, 0: as in `stores_off_the_heap`.
+        &[0xbe8d_0380][..],
+        &heap_load(PIXEL_READS as u32),
+        &count,
+        &COLOUR_PIXEL[2..],
+    ]
+    .concat()
 }
 
 /// A title whose mesh, vertex and pixel programs each read a buffer through a
@@ -117,19 +139,31 @@ impl Unnamed {
                 ..WIDE_LANE
             };
             let stores = lower_lane_with(&stores_off_the_heap(), STEP_LIMIT, lane);
-            let written = stores.written().expect("a store").clone();
             DrawPipeline {
                 launch: Ok(launch),
-                written: Some(Box::leak(Box::new(written.expect("its base")))),
                 ..pipeline_with(&stores, &pixel)
             }
         });
+        // s_mov_b64 s[8:9], s[0:1]: the root view, where it takes its address.
+        let given = [&[0xbe88_0400], VERTEX_FROM_SGPRS].concat();
+        let given = lower_lane_with(&given, STEP_LIMIT, WIDE_LANE);
+        let counting = LaneLaunch {
+            wide: true,
+            stores: true,
+            learns: true,
+            ..PIXEL_LAUNCH
+        };
+        let counting = lower_lane_with(&counts_off_the_heap(), STEP_LIMIT, counting);
+        let counting = DrawPipeline {
+            launch: Ok(launch),
+            ..pipeline_with(&given, &counting)
+        };
         let described = Listed {
-            pipelines: vec![meshes, plain, meshes, stores, alone],
+            pipelines: vec![meshes, plain, meshes, stores, alone, counting],
             asked: AtomicUsize::new(0),
         };
         let described = DrawsAndCounts(described, counts());
-        let listed = [MESH, PLAIN, MESH_AGAIN, STORES, STORES_ALONE].into();
+        let listed = (MESH..=PIXELS_STORE).collect();
         let fill = |dwords: &mut [u32]| dwords.fill(UNTOUCHED);
         let title = Title::of_heaps(memory, gpu, described, listed, fill);
         let apart: Vec<_> = places_apart(&title)
@@ -167,7 +201,7 @@ impl Unnamed {
     fn list(&self, description: usize) -> Recording {
         let host = self.title.host as u64;
         let mut list = match description {
-            PLAIN | STORES | STORES_ALONE => {
+            PLAIN | STORES | STORES_ALONE | PIXELS_STORE => {
                 list_into(FLOAT4, RESOURCE, description, (0, host), None, 0, true)
             }
             _ => {
@@ -194,7 +228,7 @@ impl Unnamed {
             }),
         });
         list.push(match description {
-            PLAIN | STORES | STORES_ALONE => Command::Draw {
+            PLAIN | STORES | STORES_ALONE | PIXELS_STORE => Command::Draw {
                 vertices: 3,
                 instances: 1,
                 start_vertex: 0,
@@ -493,9 +527,36 @@ fn a_draws_vertices_store_through_a_v_sharp_in_a_learned_commit() {
     assert!(stored() == after);
     for (description, stored_to) in [(STORES, 1), (STORES_ALONE, 0)] {
         let executed = draws.title.execute(&draws.list(description));
-        assert_eq!(executed.draws_vertex_store_assumed, stored_to);
+        assert_eq!(executed.draws_store_assumed, stored_to);
         assert_eq!(executed.stops_reached == 0, description == STORES);
     }
+}
+
+/// What this proves: the V# a draw's pixels store through is found in a commit
+/// its pixels learned, where its vertices do not learn. Before it is learned
+/// they stop and store nothing.
+#[test]
+fn a_draws_pixels_store_through_a_v_sharp_in_a_learned_commit() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    require_dxc!(dxc::loaded());
+    let gpu = Arc::new(gpu);
+    let memory = TitleHeaps::new(gpu.device().clone());
+    let draws = Unnamed::of(&gpu, memory, &colour_off_the_heap());
+    write_dwords(draws.title.host as u64, &scene().dwords);
+    let target = draws.buffers[MESH_READS].address();
+    write_dwords(target, &[0]);
+    let v_sharp = draws.buffers[PIXEL_READS].address() + STORED_V_AT;
+    write_table(v_sharp, &[raw_record(target, 16)]);
+    let counted = || dwords_at(target, DWORD)[0];
+    assert_eq!(draws.draw(PIXELS_STORE), (true, 0));
+    assert_eq!(counted(), 0);
+    assert_eq!(draws.draw(PIXELS_STORE), (false, 1));
+    let drawn = pixels_drawn(&gpu, &draws.title);
+    assert!(drawn > 0);
+    assert_eq!(u64::from(counted()), drawn);
 }
 
 /// Loads two dwords in every lane through a V# at the address

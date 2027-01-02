@@ -36,6 +36,7 @@ HOLES = {
     "{shape}": r"(1D|3D|array slices|cube)",
     # Up to the end of the vertex's part of a `draw entries:` line, or of the line.
     "{half}": r"(.*?)(?=(?:, waves of \d+ lanes)?\), pixel |$)",
+    "{entry}": r"(.*?)(?=(?:, waves of \d+ lanes)?\)(?:[,;] |$))",
 }
 HOLE = re.compile(r"\{[\w|]+\}")
 FIXED = re.compile(r"\{=([^}]*)\}")
@@ -639,10 +640,10 @@ ROWS = [
     ("129", "dispatches refused, first of each", by, "replay: a dispatch refused as {word}", ()),
     ("129", "by eye: the words in [ ] at v_permlanex16_b32 and images on entry lines", by_eye,
      "", ()),
-    ("130", "vertex stores assumed", hatch, "{=VertexStoreAssumed} {n}", ()),
-    ("130", "what vertices store to is not given", by,
-     "what its vertices store to is not given: {why}", ()),
-    ("130", "vertex stores not followed", by, "; store not followed: {half}", ()),
+    ("130 138", "draws' stores assumed", hatch, "{=DrawStoreAssumed} {n}", ()),
+    ("130 138", "what vertices or pixels store to is not given", by,
+     "what its {_} store to is not given: {why}", ()),
+    ("130 138", "draws' stores not followed", by, "; store not followed: {entry}", ()),
     ("130", "indirect flushes", hatch, "{=IndirectFlush} {n}", ()),
     ("131", "stops at a cube map's coordinates", stops, STOP,
      ("a sample of a cube map at coordinates on none of its faces",)),
@@ -659,6 +660,7 @@ ROWS = [
     ("137", "cs_6_0 compiles", sums, "{=cs_6_0} compiled by DXC in {n} ms", ("ms",)),
     ("137", "cs_6_0 compiles of 10 s or more", sums, "{=cs_6_0} compiled by DXC in {long} ms",
      ("ms",)),
+    ("138", "lines of entries whose pixels store", lines, ", pixel made ({_}; stores", ()),
     ("139 140", "views by method 70 not served (run 339: 30)", forms,
      "view creation by method {=70} not served: {_}refused: {why}", ()),
 ]

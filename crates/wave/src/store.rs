@@ -38,12 +38,14 @@
 //!
 //! A write runs only in a wave given writable memory (`Wave64::writable`,
 //! a compute wave's); any other wave refuses it ([`READ_ONLY`]), but for a
-//! pixel's image writes ([`crate::image`]) and a vertex's stores
-//! of whole dwords (`Wave64::stores`), whose other writes are refused
-//! ([`VERTEX_WRITE`]). A wave given writable memory refuses `s_barrier`
+//! pixel's image writes ([`crate::image`]) and the buffer writes of a wave
+//! that may store (`Wave64::stores`): of a vertex's the stores of whole
+//! dwords, its others refused ([`VERTEX_WRITE`]), and of a pixel's all but
+//! an atomic that returns ([`PIXEL_RETURN`]), for the pixels the draw covers
+//! ([`HELPER_STORE`]). A wave given writable memory refuses `s_barrier`
 //! ([`SHARED_BARRIER`]): it runs as nothing only while no wave of a group
-//! can see what another wrote, or, for a vertex that stores, where what one
-//! sees of another's is assumed and counted (`scalar::Control::of`).
+//! can see what another wrote, or, for a draw's wave that stores, where what
+//! one sees of another's is assumed and counted (`scalar::Control::of`).
 //!
 //! Each lane's dwords are placed exactly as a load's are, by the same
 //! operands ([`LanePlace`]), descriptor shapes ([`lane_buffer`]: a raw
@@ -72,6 +74,7 @@
 //! Every lane's places are checked before any dword is written, so a
 //! refused write writes nothing.
 
+use crate::launch::HELPER_STORE;
 use crate::memory::{
     descriptor, lane_buffer, registers, selects, soffset_place, typed_descriptor, typed_named,
     widened, ChannelPlace, LanePlace, Typed, TypedFrom, D16_VALUES, DWORD_BYTES, FORMAT_BITS,
@@ -82,8 +85,8 @@ use anaconda_rdna::{Instruction, Modifiers};
 use std::collections::BTreeSet;
 
 /// What the interpreter gives a store or atomic in a wave whose memory is
-/// read-only: every wave but a compute wave's, and a vertex's that stores
-/// ([`VERTEX_WRITE`]). A pixel's image writes run.
+/// read-only: every wave but a compute wave's, and a vertex's or a pixel's
+/// that stores (`Wave64::stores`). A pixel's image writes run.
 pub const READ_ONLY: Refusal =
     Refusal::Unestablished("a store or atomic in a wave whose memory is read-only");
 
@@ -94,10 +97,9 @@ pub const VERTEX_WRITE: Refusal = Refusal::Unestablished(
     "an atomic or a typed store in a vertex program, which a host may run more often",
 );
 
-/// What it gives an image atomic that returns in a pixel's wave: the pixels
-/// of a draw reach a texel in an order the host does not keep.
-pub const PIXEL_RETURN: Refusal =
-    Refusal::Unestablished("the value an image atomic returns to a pixel");
+/// What it gives an atomic that returns in a pixel's wave: the pixels of a
+/// draw reach a texel or a dword in an order the host does not keep.
+pub const PIXEL_RETURN: Refusal = Refusal::Unestablished("the value an atomic returns to a pixel");
 
 /// What it gives an atomic with `glc` whose dword is out of range: the
 /// guide drops the write but does not say what it returns.
@@ -242,13 +244,6 @@ pub enum WriteOp {
     Typed(TypedFrom),
 }
 
-impl WriteOp {
-    /// Why a vertex's wave that stores does not run it.
-    pub(crate) fn vertex_refusal(self) -> Option<Refusal> {
-        (self != WriteOp::Store).then_some(VERTEX_WRITE)
-    }
-}
-
 /// A `buffer_store_dword` to `x4`, a typed store or a buffer atomic, with
 /// `offen`, `idxen`, both, or neither (the plain form).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -304,6 +299,14 @@ impl LaneWrite {
         })
     }
 
+    /// Why a vertex's or a pixel's wave that stores does not run it.
+    pub(crate) fn drawn_refusal(&self, pixel: bool) -> Option<Refusal> {
+        match pixel {
+            true => self.returns.then_some(PIXEL_RETURN),
+            false => (self.op != WriteOp::Store).then_some(VERTEX_WRITE),
+        }
+    }
+
     /// Dwords of memory each lane writes: a store's data, one for an
     /// atomic. A typed store writes its format's element, at most a dword
     /// for each value it is given; this gives that many.
@@ -320,22 +323,27 @@ impl LaneWrite {
 type Target = (usize, u8, Option<u64>);
 
 impl Wave64 {
-    /// A store or atomic: [`READ_ONLY`] unless the wave is writable, or for
-    /// a vertex's that stores [`VERTEX_WRITE`] but for a store of dwords,
-    /// whatever EXEC holds; with no lane active nothing more is read.
+    /// A store or atomic: [`READ_ONLY`] unless the wave is writable or one
+    /// that stores, whose own refusals are [`LaneWrite::drawn_refusal`]'s,
+    /// whatever EXEC holds; with no lane active nothing more is read. A
+    /// pixel's with a lane active that the draw does not cover is then
+    /// [`HELPER_STORE`]: no pixel is there to write for it.
     /// Every active lane's dwords are placed before any is written, then
     /// the lanes write in ascending order, then an atomic's returns are
     /// written.
     pub(crate) fn lane_write(&mut self, write: &LaneWrite) -> Result<(), Refusal> {
         if !self.writable {
             let refusal = match self.stores {
-                true => write.op.vertex_refusal(),
+                true => write.drawn_refusal(self.pixel_quads),
                 false => Some(READ_ONLY),
             };
             refusal.map_or(Ok(()), Err)?;
         }
         if self.exec == 0 {
             return Ok(());
+        }
+        if self.pixel_quads && self.exec & !self.covered != 0 {
+            return Err(HELPER_STORE);
         }
         if let WriteOp::Typed(from) = write.op {
             return self.typed_write(write, from);

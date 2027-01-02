@@ -13,7 +13,7 @@ mod store;
 mod vertex_store;
 
 use super::image::table;
-use super::{colour_targets, compile, turn, uploaded};
+use super::{colour_targets, compile, turn, uploaded, STALE};
 use crate::corpus::image::{
     sampled_image, sampled_t, sampled_texels, IMAGE_SIZE, LAST_LEVEL, TITLE_SAMPLER, T_OFFSET,
 };
@@ -423,7 +423,7 @@ fn shape_pipeline<'a>(
         interpolates: false,
         images: [&[], &[]],
         table_slots: [&[], &[]],
-        written: None,
+        written: [None; 2],
         mesh: None,
     }
 }

@@ -23,7 +23,7 @@
 //! A wave launched with whole quads ([`Wave64::quad`], §11.7) holds its
 //! helper lanes as lanes of its own, so none of that is unknown in it, and
 //! a move between lanes that keeps each quad to itself
-//! ([`stays_in_quad`]) runs. An image write still stops while a helper is
+//! ([`stays_in_quad`]) runs. A memory write still stops while a helper is
 //! active ([`HELPER_STORE`]).
 
 use crate::access::{Register, Source};
@@ -66,9 +66,9 @@ pub const HELPER_FIRST: Refusal = Refusal::Unestablished(
 
 /// What it gives a lane memory write or atomic while a helper lane is
 /// active: the helper's side effect would be missing. In a wave launched
-/// with whole quads it is an image write's alone, while a lane is active
-/// that was not at the launch: the wave holds that lane, but the draw has no
-/// pixel for it, and no host writes for one.
+/// with whole quads it is given while a lane is active that was not at the
+/// launch: the wave holds that lane, but the draw has no pixel for it, and no
+/// host writes for one.
 pub const HELPER_STORE: Refusal =
     Refusal::Unestablished("a memory write by lanes while a lane the wave does not hold is active");
 

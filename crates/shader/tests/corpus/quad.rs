@@ -58,6 +58,9 @@ pub fn programs(wave: Wave) -> Vec<Vec<u32>> {
 /// their lanes are active, in others some or none. Those past a wave of 32
 /// lanes are taken from its start again.
 pub const QUADS: [usize; 3] = [1, 10, 15];
+/// EXEC as each of [`of`]'s quads is launched where a program writes: all its
+/// pixels covered, those of its left half, and none.
+pub const COVERED: [u64; QUADS.len()] = [0b1111, 0b0101, 0];
 
 /// Each of [`QUADS`] of `world` as a pixel's wave of its own.
 pub fn of(world: &Wave64) -> [Wave64; QUADS.len()] {

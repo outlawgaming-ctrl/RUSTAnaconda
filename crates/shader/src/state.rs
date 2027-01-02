@@ -237,12 +237,12 @@ pub(crate) const LAUNCH_GROUP_SGPR: usize = LAUNCH_FIRST_GROUP + 1;
 /// groups in x and in y, after its entry's last region, and a wide one's
 /// then with its learned commits ([`LAUNCH_LEARNED`]); a wide draw's with
 /// how many of its regions answer a 32-bit address (§12.4 step 86), and,
-/// for a vertex entry that stores, which of them it may write
+/// for a draw with an entry that stores, which of them it may write
 /// ([`give_written`]).
 pub(crate) const LAUNCH_REGION2: usize = LAUNCH_GROUP_SGPR + 1;
 /// Where the rest of the tail starts: a compute entry's holds its
 /// dispatch's groups, then a wide one's its learned commits, and a wide
-/// draw's its low regions' count and the region its vertices may write,
+/// draw's its low regions' count and the region it may write,
 /// after its last region's header. The lists of images come after all else
 /// ([`give_images`]).
 pub(crate) const LAUNCH_END: usize = LAUNCH_REGION2 + REGION_DWORDS;
@@ -254,8 +254,8 @@ pub(crate) const LAUNCH_END: usize = LAUNCH_REGION2 + REGION_DWORDS;
 /// those every mesh shader's waves are given
 /// ([`lower_mesh`](crate::lower_mesh)) and a vertex or pixel entry whose
 /// launch names the table of a root parameter other than 0 or the view
-/// heap, or a vertex entry that stores ([`LaneLaunch::wide`](crate::LaneLaunch::wide)). A draw's other entries
-/// read the first two.
+/// heap, or which stores ([`LaneLaunch::wide`](crate::LaneLaunch::wide)). A
+/// draw's other entries read the first two.
 pub const COMPUTE_REGIONS: usize = 8;
 /// The memory regions a compute program's entry is given until a
 /// dispatch of it wants more ([`Layout::compute_launch`]): `memory`,
@@ -385,7 +385,7 @@ pub fn give_images(
     }
 }
 
-/// Ends `block`, [`wide_draw_launch`]'s for a vertex entry that stores
+/// Ends `block`, [`wide_draw_launch`]'s for a draw with an entry that stores
 /// ([`LaneLaunch::stores`](crate::LaneLaunch::stores)), with the place among
 /// its regions of the one the entry may write, or that there is none. Before
 /// [`give_images`], whose lists follow it.

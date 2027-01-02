@@ -4,17 +4,12 @@
 
 use super::integer::{self, EDGES};
 use super::*;
-use crate::corpus::{program_of, QUADS_LAUNCH};
+use crate::corpus::quad::COVERED;
+use crate::corpus::{program_of, QUADS_LAUNCH, WQM};
 use anaconda_wave::image::FORMAT_32_UINT;
 use anaconda_wave::launch::HELPER_STORE;
 use anaconda_wave::store::PIXEL_RETURN;
 use std::collections::BTreeMap;
-
-/// `s_wqm_b64 exec, exec`: a helper active beside each covered pixel.
-const WITH_HELPERS: u32 = 0xbefe_0a7e;
-/// EXEC as each of [`quad::of`]'s quads is launched: all its pixels covered,
-/// those of its left half, and none.
-const COVERED: [u64; quad::QUADS.len()] = [0b1111, 0b0101, 0];
 
 /// A program, its name, and a pixel's wave it runs in.
 type Written = (Vec<u32>, String, Wave64);
@@ -30,8 +25,9 @@ fn returning_nothing(program: &[u32]) -> Vec<u32> {
 
 /// Each store and atomic on an image of 32-bit whole numbers, one that returns
 /// also as one that does not, and each store to one of floats or through a null
-/// view, inside the image and past its edges, alone and under [`WITH_HELPERS`], in waves of size
-/// `size`: of each quad [`COVERED`] says, and of one lane.
+/// view, inside the image and past its edges, alone and under [`WQM`], which
+/// makes each covered pixel's helpers active, in waves of size `size`: of each
+/// quad [`COVERED`] says, and of one lane.
 fn runs(size: Wave) -> Vec<Written> {
     let mut whole = integer::runs();
     whole.retain(|(_, name, _)| {
@@ -63,8 +59,7 @@ fn runs(size: Wave) -> Vec<Written> {
         (alone.pixel_quads, alone.writable, alone.exec) = (true, false, 1);
         let waves: Vec<Wave64> = quads.chain([alone]).collect();
         for helpers in [false, true] {
-            let before = [WITH_HELPERS];
-            let program = [&before[..helpers.into()], &program].concat();
+            let program = [&[WQM][..helpers.into()], &program].concat();
             runs.extend(waves.iter().map(|wave| {
                 let (lanes, exec) = (wave.launched, wave.exec);
                 let name = format!("{name}, {lanes} lanes, {exec:#b}, helpers {helpers}");

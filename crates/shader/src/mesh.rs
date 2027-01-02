@@ -4,8 +4,9 @@
 //! ([`assembly`]) draws what each group's two waves left in the `waves`
 //! buffer, by the rules of `anaconda_wave::mesh::assemble`.
 
+use crate::compute::memory_store;
 use crate::draw::{exports, stage_fields, FIRST_REASON_SLOT, STEP_LIMIT_SLOT};
-use crate::emit::{region_buffer, Emitter};
+use crate::emit::{region_buffer, written_regions, Emitter};
 use crate::state::{
     launch_region, ExportFlags, ExportSlot, Slot, Status, ALLOC, ALLOC_SENT, LAUNCH_FIRST_GROUP,
     SLOTS, STATUS,
@@ -13,7 +14,6 @@ use crate::state::{
 use crate::{
     draw_stop_names, indented, lowered, DrawError, Lowered, Stop, COMPUTE_REGIONS, COMPUTE_STOPS,
     IMAGES_READ, IMAGE_REGISTER, MEMORY1_REGISTER, PARAMETERS_OUT, VERTEX_STOPS,
-    WRITABLE_MEMORY_REGISTER,
 };
 use anaconda_rdna::{EXP_PARAM_FIRST, EXP_POS_FIRST, EXP_PRIM};
 use anaconda_wave::access::DWORD_BITS;
@@ -51,10 +51,11 @@ pub const READ_MEMORY_REGISTERS: [u8; COMPUTE_REGIONS] = {
     ]
 };
 
-/// The UAV register of the region a wide vertex entry may write
-/// ([`LaneLaunch::stores`](crate::LaneLaunch::stores)): after its
-/// [`VERTEX_STOPS`], as a compute entry's first region.
-pub const WRITTEN_REGISTER: u8 = WRITABLE_MEMORY_REGISTER;
+/// The UAV register of the region a wide vertex or pixel entry may write
+/// ([`LaneLaunch::stores`](crate::LaneLaunch::stores)): after the last
+/// stage's `stops`, as one root parameter gives it to both stages and the
+/// geometry entry's `stops` are at a register of their own too.
+pub const WRITTEN_REGISTER: u8 = crate::PIXEL_STOPS + 1;
 
 /// Host vertices of a primitive: its corners.
 const CORNERS: usize = 3;
@@ -184,12 +185,13 @@ return {buffer}[index];
     text
 }
 
-/// The declaration of the region a storing vertex entry may write
+/// The declaration of the region a storing vertex or pixel entry may write
 /// ([`LaneLaunch::stores`](crate::LaneLaunch::stores)), after
 /// [`read_memory`] of the `regions` it reads: the buffer `stores_to` over that
 /// region's memory, where the launch block says which region it is
-/// ([`give_written`](crate::give_written)), and `memory_store`, which writes
-/// a dword of it.
+/// ([`give_written`](crate::give_written)), and [`memory_store`], which writes
+/// a dword of it. What else a pixel's writes need is in the tables
+/// (`Emitter::typed_store`, `Emitter::atomic_function`).
 pub(crate) fn stored_memory(regions: usize) -> String {
     format!(
         "
@@ -200,17 +202,9 @@ static const uint LAUNCH_WRITTEN_REGION = {}u;
 // region's own buffer: a wave reads what it stored.
 RWByteAddressBuffer stores_to : register(u{WRITTEN_REGISTER});
 
-// Writes `value` to the dword at `place` (mem_place's form); nothing where
-// it names no region.
-void memory_store(uint2 place, uint value)
-{{
-if (place.y == PLACE_FIRST)
-{{
-stores_to.Store(place.x * DWORD_BYTES, value);
-}}
-}}
-",
-        launch_region(regions) + 1
+{}",
+        launch_region(regions) + 1,
+        memory_store(&written_regions(regions, true))
     )
 }
 
