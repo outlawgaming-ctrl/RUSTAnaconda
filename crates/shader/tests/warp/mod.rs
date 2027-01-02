@@ -82,7 +82,7 @@ fn turn() -> MutexGuard<'static, ()> {
 /// cargo-nextest on Windows) runs them on WARP side by side; in one process
 /// the parts take turns. So many that, with no shader compiled before,
 /// each ends well inside CI's limit per test.
-const PARTS: usize = 8;
+const PARTS: usize = 16;
 
 #[test]
 fn every_program_of_part_0_leaves_each_wave_as_the_interpreter_does() {
@@ -122,6 +122,46 @@ fn every_program_of_part_6_leaves_each_wave_as_the_interpreter_does() {
 #[test]
 fn every_program_of_part_7_leaves_each_wave_as_the_interpreter_does() {
     every_program_of_part_leaves_each_wave_as_the_interpreter_does(7);
+}
+
+#[test]
+fn every_program_of_part_8_leaves_each_wave_as_the_interpreter_does() {
+    every_program_of_part_leaves_each_wave_as_the_interpreter_does(8);
+}
+
+#[test]
+fn every_program_of_part_9_leaves_each_wave_as_the_interpreter_does() {
+    every_program_of_part_leaves_each_wave_as_the_interpreter_does(9);
+}
+
+#[test]
+fn every_program_of_part_10_leaves_each_wave_as_the_interpreter_does() {
+    every_program_of_part_leaves_each_wave_as_the_interpreter_does(10);
+}
+
+#[test]
+fn every_program_of_part_11_leaves_each_wave_as_the_interpreter_does() {
+    every_program_of_part_leaves_each_wave_as_the_interpreter_does(11);
+}
+
+#[test]
+fn every_program_of_part_12_leaves_each_wave_as_the_interpreter_does() {
+    every_program_of_part_leaves_each_wave_as_the_interpreter_does(12);
+}
+
+#[test]
+fn every_program_of_part_13_leaves_each_wave_as_the_interpreter_does() {
+    every_program_of_part_leaves_each_wave_as_the_interpreter_does(13);
+}
+
+#[test]
+fn every_program_of_part_14_leaves_each_wave_as_the_interpreter_does() {
+    every_program_of_part_leaves_each_wave_as_the_interpreter_does(14);
+}
+
+#[test]
+fn every_program_of_part_15_leaves_each_wave_as_the_interpreter_does() {
+    every_program_of_part_leaves_each_wave_as_the_interpreter_does(15);
 }
 
 /// Every [`PARTS`]th program of the corpus from the `part`th compiles in
