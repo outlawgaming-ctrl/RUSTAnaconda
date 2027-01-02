@@ -11,8 +11,9 @@
 //! The decode proves only what was recorded. A list call that was not
 //! recorded (an unserved slot, or a served slot whose check failed, which
 //! leaves the state before it bound) marks the recording
-//! ([`Recording::mark`]), and every draw, clear and dispatch after the
-//! mark is refused first, as [`Unresolved::Marked`] (§9.9 step 11): it
+//! ([`Recording::mark`]), and every draw, clear, dispatch and texture copy
+//! after the mark is refused first, as [`Unresolved::Marked`] (§9.9 step
+//! 11): it
 //! may hold stale state or hit a target in an unknown resource state. The
 //! mark lasts to the list's reset, since the dropped call may have set
 //! state any later draw depends on.
@@ -135,7 +136,8 @@
 //! step 128) is handed to the host in command order as a [`TextureCopy`].
 //! It is refused by name after a mark, as the lost call may have written
 //! what it copies, of a form that is not served ([`Unresolved::CopyForm`]),
-//! and with a subresource it copies from or onto out of step; then the host's reasons. A refused
+//! and with a subresource it copies from or onto out of step; then the
+//! host's reasons. A refused
 //! one leaves the work after it alone, for it sets no state: the host is
 //! shown it ([`Host::refused_copy`]), so that what reads its destination
 //! can be counted.
@@ -509,6 +511,10 @@ pub static MARKED_REFUSED: [AtomicU64; MARKED_SLOTS] = [const { AtomicU64::new(0
 pub static MARKED_DISPATCHES: [AtomicU64; MARKED_SLOTS] =
     [const { AtomicU64::new(0) }; MARKED_SLOTS];
 
+/// Texture copies refused as [`Unresolved::Marked`] in this process, by list
+/// slot, as [`MARKED_REFUSED`] counts draws (§12.4 step 128).
+pub static MARKED_COPIES: [AtomicU64; MARKED_SLOTS] = [const { AtomicU64::new(0) }; MARKED_SLOTS];
+
 /// Mesh dispatches refused as [`Unresolved::Marked`] in this process, by
 /// list slot, as [`MARKED_REFUSED`] counts every draw: direct ones first,
 /// then indirect ones (docs/shader-draw-form.md §12.4 step 58).
@@ -687,7 +693,8 @@ pub fn indirect_empty_said(empty: u64, mesh: u64) -> String {
     )
 }
 
-/// What one execute did with its lists' draws, clears and dispatches.
+/// What one execute did with its lists' draws, clears, dispatches, barriers
+/// and texture copies.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Executed {
     /// Draws the host made.
@@ -1034,8 +1041,9 @@ impl Executed {
 
     /// These counts after the host failed to submit its work or to see it
     /// finish: what it recorded is not shown to have been made (the GPU
-    /// may have run some of it), so every made draw, clear and dispatch is
-    /// counted refused for [`Unresolved::Host`], and none waited, approximated,
+    /// may have run some of it), so every made draw, clear, dispatch, barrier
+    /// and texture copy is counted refused for [`Unresolved::Host`], and none
+    /// waited, approximated,
     /// drew a placeholder or a loaded texture, sampled by an assumed
     /// footprint, launched a mesh wave, read an indirect count, assumed a
     /// depth pyramid or reached a stop. No query result of it is known.
@@ -1763,9 +1771,9 @@ pub const DRAW_TARGETS_LOGGED_EACH: usize = 4;
 /// draw, so two reasons each with every set of targets fit.
 pub const DRAWS_LOGGED: usize = 4096;
 
-/// [`DrawRefused::targets`] by resource, as the handle of a target with no
-/// view is another in each frame.
-type TargetSet = (Vec<Option<u64>>, Option<Option<u64>>);
+/// [`DrawRefused::targets`] by resource, mip and first slice, as the handle
+/// of a target with no view is another in each frame.
+type TargetSet = (Vec<Option<[u64; 3]>>, Option<Option<[u64; 3]>>);
 
 /// The refused draws a host logged, so that it logs the first of each
 /// description, reason and set of targets, for the first
@@ -1787,11 +1795,11 @@ impl FirstDraws {
             return false;
         }
         let (render, depth) = draw.targets();
-        let resource = |target: Option<Target>| target.map(|t| t.view.resource);
-        let set = (
-            render.into_iter().map(resource).collect(),
-            depth.map(resource),
-        );
+        let part = |target: Option<Target>| {
+            let view = target?.view;
+            Some([view.resource, view.mip.into(), view.first_slice.into()])
+        };
+        let set = (render.into_iter().map(part).collect(), depth.map(part));
         let first = !sets.contains(&set);
         if first {
             sets.push(set);
@@ -2471,6 +2479,9 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                     apply_barriers(recording, span, host, stale, &mut executed)
                 }
                 Command::CopyTexture { copied, textures } => {
+                    if marked {
+                        count_marked(&MARKED_COPIES, marks());
+                    }
                     let bytes = recording.bytes(textures);
                     let copy = bytes.and_then(|bytes| TextureCopy::of(bytes, copied));
                     let made = copy.ok_or(Unresolved::Payload).and_then(|copy| {
@@ -3495,7 +3506,7 @@ mod tests {
     use super::super::target::fixture::{
         depth_desc, entry, render_target_desc, texture_desc, COLOR_FORMAT, DEPTH_FORMAT,
     };
-    use super::super::target::{TargetView, DSV_TEXTURE2D, ENTRY_BYTES};
+    use super::super::target::{TargetView, DSV_TEXTURE2D, DSV_TEXTURE2DARRAY, ENTRY_BYTES};
     use super::super::{
         MeshGap, Pipeline, RenderTargets, DISPATCH_GROUPS_MAX, VERTEX_BUFFER_VIEW_BYTES,
     };
@@ -6374,15 +6385,18 @@ mod tests {
         r.push(DRAW);
         r.push(Command::DispatchMesh { x: 2, y: 1, z: 1 });
         r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+        push_copy(&mut r, &texture_copy());
         let counted = || {
-            [&MARKED_REFUSED, &MARKED_MESH[0], &MARKED_DISPATCHES].map(|counts| {
-                [first, second, after].map(|s: usize| counts[s].load(Ordering::Relaxed))
-            })
+            let all = [&MARKED_REFUSED, &MARKED_MESH[0], &MARKED_DISPATCHES];
+            let at = [first, second, after];
+            (all.into_iter().chain([&MARKED_COPIES]))
+                .map(|counts| at.map(|s: usize| counts[s].load(Ordering::Relaxed)))
+                .collect::<Vec<_>>()
         };
-        assert_eq!(counted(), [[0; 3]; 3]);
+        assert_eq!(counted(), [[0; 3]; 4]);
         let executed = replay(&[&r], &mut Fake::default());
         assert_eq!(executed.draws_refused.of(Unresolved::Marked), 3);
-        assert_eq!(counted(), [[3, 2, 0], [1, 1, 0], [1, 1, 0]]);
+        assert_eq!(counted(), [[3, 2, 0], [1, 1, 0], [1, 1, 0], [1, 1, 0]]);
         // An indirect dispatch is counted as a direct one, and a mark after
         // the work is not counted.
         r.push(Command::DispatchIndirect {
@@ -6391,7 +6405,7 @@ mod tests {
         });
         r.mark(after);
         replay(&[&r], &mut Fake::default());
-        assert_eq!(counted(), [[6, 4, 0], [2, 2, 0], [3, 3, 0]]);
+        assert_eq!(counted(), [[6, 4, 0], [2, 2, 0], [3, 3, 0], [2, 2, 0]]);
     }
 
     #[test]
@@ -6400,7 +6414,8 @@ mod tests {
             replay(&[r], &mut host);
             host.refused_draws
         };
-        let colour = format!("targets [0x7000 format {COLOR_FORMAT} 64x64], depth none");
+        let colour =
+            format!("targets [0x7000 format {COLOR_FORMAT} 64x64 mip 0 slices 0+1], depth none");
         let said = |rest: &str| format!("description 3: a draw refused before the host: {rest}");
         const DRAWN: &str =
             "Draw { vertices: 3, instances: 1, start_vertex: 0, start_instance: 0 }";
@@ -6533,23 +6548,35 @@ mod tests {
     #[test]
     fn a_refused_draw_is_logged_once_for_each_reason_and_few_sets_of_targets() {
         let mut first = FirstDraws::default();
-        // `colour` is the first target's resource, none when it has no view,
-        // and `depth` whether the depth target bound has one.
-        let mut take = |description, why, colour: Option<u64>, depth: Option<bool>| {
+        // `colour` is the first target's resource and mip, none when it has
+        // no view, and `depth` the slice of the depth target bound, none when
+        // that has no view.
+        type Part = Option<(u64, u32)>;
+        let mut take = |description, why, colour: Part, depth: Option<Option<u32>>| {
             let mut r = Recording::new();
             r.push(pipeline(description));
-            let views = colour.map(|resource| {
+            let views = colour.map(|(resource, mip)| {
                 let view = TargetView {
                     resource,
+                    mip,
                     ..color_view()
                 };
-                r.copy(&entry(&view, &color_desc())).unwrap()
+                let desc = texture_desc(COLOR_FORMAT, 1, 2);
+                r.copy(&entry(&view, &desc)).unwrap()
             });
-            let viewed = depth_only(&mut r);
+            let depth_view = depth.flatten().map(|first_slice| {
+                let view = TargetView {
+                    dimension: DSV_TEXTURE2DARRAY,
+                    first_slice,
+                    ..depth_view()
+                };
+                let desc = texture_desc(DEPTH_FORMAT, 2, 1);
+                r.copy(&entry(&view, &desc)).unwrap()
+            });
             let bound = RenderTargets {
                 views,
-                depth: viewed.depth.filter(|_| depth.is_some()),
-                depth_view: viewed.depth_view.filter(|_| depth == Some(true)),
+                depth: depth.map(|_| DEPTH),
+                depth_view,
                 ..targets(&mut r, &[TARGET])
             };
             r.push(Command::RenderTargets(bound));
@@ -6562,18 +6589,33 @@ mod tests {
             })
         };
         let marked = Unresolved::Marked;
-        assert!(take(3, marked, Some(0x1000), None));
-        assert!(!take(3, marked, Some(0x1000), None), "the same again");
-        assert!(take(3, Unresolved::Barrier, Some(0x1000), None), "reason");
-        assert!(take(4, marked, Some(0x1000), None), "description");
-        assert!(take(3, marked, Some(0x1000), Some(true)), "a depth target");
-        assert!(take(3, marked, Some(0x1000), Some(false)), "with no view");
+        assert!(take(3, marked, Some((0x1000, 0)), None));
+        assert!(!take(3, marked, Some((0x1000, 0)), None), "the same again");
+        assert!(
+            take(3, Unresolved::Barrier, Some((0x1000, 0)), None),
+            "reason"
+        );
+        assert!(take(4, marked, Some((0x1000, 0)), None), "description");
+        assert!(
+            take(3, marked, Some((0x1000, 0)), Some(Some(0))),
+            "a depth target"
+        );
+        assert!(
+            take(3, marked, Some((0x1000, 0)), Some(None)),
+            "with no view"
+        );
         assert!(take(3, marked, None, None), "a target with no view");
         assert!(!take(3, marked, None, None), "past the sets");
-        assert!(!take(3, marked, Some(0x2000), None), "past the sets");
-        assert!(take(4, marked, Some(0x2000), None), "another's are its own");
+        assert!(!take(3, marked, Some((0x2000, 0)), None), "past the sets");
+        assert!(
+            take(4, marked, Some((0x2000, 0)), None),
+            "another's are its own"
+        );
         assert!(take(4, marked, None, None));
         assert!(!take(4, marked, None, None), "the same again");
+        assert!(take(5, marked, Some((0x1000, 0)), Some(Some(0))));
+        assert!(take(5, marked, Some((0x1000, 1)), Some(Some(0))), "a mip");
+        assert!(take(5, marked, Some((0x1000, 1)), Some(Some(1))), "a slice");
     }
 
     #[test]
@@ -9439,17 +9481,20 @@ mod tests {
         let second = drawn(|_| Vec::new());
         let applied = barrier(&mut first, &[[6, 2], [2, 6]]);
         first.push(applied);
+        push_copy(&mut first, &texture_copy());
         let executed = refuse_all(&[&first, &second]);
         assert_eq!(executed.draws_refused.of(Unresolved::Host), 2);
         assert_eq!(executed.clears_refused.of(Unresolved::Host), 1);
         assert_eq!(executed.barriers_refused.of(Unresolved::Host), 2);
+        assert_eq!(executed.copies_refused.of(Unresolved::Host), 1);
         assert_eq!(
             (
                 executed.draws_made,
                 executed.draws_waited,
-                executed.clears_made
+                executed.clears_made,
+                executed.copies_made
             ),
-            (0, 0, 0)
+            (0, 0, 0, 0)
         );
         assert_eq!(refuse_all(&[]), Executed::default());
     }

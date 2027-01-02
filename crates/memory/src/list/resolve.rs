@@ -2136,12 +2136,13 @@ pub fn made_line(draw: &Bindings, work: &str) -> String {
     )
 }
 
-/// `target` as a draw's lines say it: its resource, format and size.
+/// `target` as a draw's lines say it: its resource, format and size, and the
+/// mip and slices its view is of.
 pub(super) fn target_said(target: &Target) -> String {
-    let d = resource_description(&target.resource);
+    let (d, view) = (resource_description(&target.resource), &target.view);
     format!(
-        "{:#x} format {} {}x{}",
-        target.view.resource, target.view.format, d.width, d.height
+        "{:#x} format {} {}x{} mip {} slices {}+{}",
+        view.resource, view.format, d.width, d.height, view.mip, view.first_slice, view.slices
     )
 }
 
@@ -2729,7 +2730,7 @@ mod tests {
         assert_eq!(
             made_line(&d, &draw_work(&d)),
             format!(
-                "description 3: first made draw: targets [0x5000 format {COLOR_FORMAT} 64x64], depth none, TriangleList, vertices 3, instances 0, indexed no, viewport Some([0.0, 0.0, 1.0, 1.0, 0.0, 1.0]), scissor None"
+                "description 3: first made draw: targets [0x5000 format {COLOR_FORMAT} 64x64 mip 0 slices 0+1], depth none, TriangleList, vertices 3, instances 0, indexed no, viewport Some([0.0, 0.0, 1.0, 1.0, 0.0, 1.0]), scissor None"
             )
         );
         let mesh = MeshDraw {
@@ -2739,7 +2740,7 @@ mod tests {
         assert_eq!(
             made_line(&mesh, &mesh_work(&mesh)),
             format!(
-                "description 3: first made draw: targets [0x5000 format {COLOR_FORMAT} 64x64], depth none, mesh groups 130 in 3 passes, viewport Some([0.0, 0.0, 1.0, 1.0, 0.0, 1.0]), scissor None"
+                "description 3: first made draw: targets [0x5000 format {COLOR_FORMAT} 64x64 mip 0 slices 0+1], depth none, mesh groups 130 in 3 passes, viewport Some([0.0, 0.0, 1.0, 1.0, 0.0, 1.0]), scissor None"
             )
         );
     }

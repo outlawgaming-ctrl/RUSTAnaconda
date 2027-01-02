@@ -1028,7 +1028,7 @@ and no list field set, so no command copies fields.
   refused work twice; no logged run does that. Work in a list that is
   neither executed nor reset before the run ends is not counted. Methods
   with no real effect yet stay unserved (queries other than an occlusion
-  heap's, §12.4 step 126, and copies between textures).
+  heap's, §12.4 step 126).
 - `Command::Barrier` holds slot 146's one texture group's records, 64
   bytes each, copied at the call. It binds nothing and is not work. The
   group and record shape is named once, in
@@ -1147,62 +1147,59 @@ method is proven.
   view carries, with a descriptor for each view. The texture is the host's
   own (a render target is GPU-owned, §2.3), its earlier contents not
   carried (`Hatch::PlaceholderTexture`), and is made in the state its first
-  use needs: render target, depth write or unordered access. A barrier on a
-  resource with no texture yet is only noted (`Held::NotYet`), and the moves
-  to the states noted are owed (`Resolve::owed`) and recorded in the next
-  list. A barrier into the unordered access state is
-  refused (`Unresolved::Resource`) where the host texture does not allow it
-  (§12.4 step 83: a depth texture, or one whose title description does not).
-  One shortcut, refusing rather than guessing: so is a barrier on a title
-  resource with host textures of two descriptions or kinds, whose states
-  are not told apart. Each texture made is logged with its title address
-  and size. The shader inputs (`Resolve::arguments`): the launch SGPRs from
-  root arguments the description's user-SGPR tables name
-  (`anaconda_pipeline::launch`, `list::resolve::launch_sgprs`): root views
-  and root constants so far, with the primitive mask's SGPR assumed
+  use needs: render target, depth write, unordered access or copy
+  destination. A barrier on a resource with no texture yet is only noted
+  (`Held::NotYet`), and the moves to the states noted are owed
+  (`Resolve::owed`) and recorded in the next list. A barrier into the
+  unordered access state is refused (`Unresolved::Resource`) where the host
+  texture does not allow it (§12.4 step 83: a depth texture, or one whose
+  title description does not). One shortcut, refusing rather than guessing: so
+  is a barrier on a title resource with host textures of two descriptions or
+  kinds, whose states are not told apart. Each texture made is logged with its
+  title address and size. The shader inputs (`Resolve::arguments`): the launch
+  SGPRs from root arguments the description's user-SGPR tables name
+  (`anaconda_pipeline::launch`, `list::resolve::launch_sgprs`): root views and
+  root constants so far, with the primitive mask's SGPR assumed
   (`Hatch::ShaderApproximate`); `Unresolved::RootConstants` when it names
-  constants the draw lacks or more than were set; `Unresolved::RootTable`
-  when it names a root table the draw has none bound at (a bound table's
-  SGPR holds the low half of its handle: shaders read it as the low half
-  of a base whose high half is 0, run 108, and a wave reads a 32-bit
-  address in its memory's 4 GiB window, `wave::memory::Memory::dword`,
-  while the descriptors the title writes hold full bases, run 123; a
-  region across two windows is refused as `Unresolved::Memory`,
-  `list::resolve::low_window`);
-  `Unresolved::LaunchSgprs` when a table is refused or a view it names is
-  not bound. A row of kind 5 takes the low half of the bound view heap's
-  start since §12.4 step 104, and with none bound the draw is refused as
-  `Unresolved::ViewHeapUnbound`. The row kind not known (6) is 0, assumed
-  and logged once per description: what it holds is static 104's first open
-  item, and refusing it and kind 5, while neither was known, refused 88 %
-  of shaders. The memory buffer is the title
-  region the first root view lies in (`Unresolved::Memory` when it lies in
-  none), or, with no root view, the region of the vertex buffer the draw
-  fetches from (vertex fetch 7b, `list::resolve::memory_address`); a
-  buffer not all inside the region a root view chose drops the draw as
-  `Unresolved::FetchRegion` (`list::resolve::region_refusal`: the buffer
-  must lie in the first region). A draw is given a second region at
-  `memory1` (t3): the title region of the bound descriptor table of the
-  least root parameter its launch map names
-  (`list::resolve::table_address`), when that is not
-  the first region; a table's SGPR holds only its handle's low half, and
-  the descriptors read through it point back at the first region, so the
-  wave needs both. When that region is not open or is over 4 GiB, it is
-  logged once a description and the draw has no second region (a read
-  there stops its lane). A table whose handle's low half widens into
-  the first region drops the draw as `Unresolved::Memory`
-  (`list::resolve::table_shadowed`, logged once a description), since a
-  wave reads the first region first and would take its dword instead of
-  the table's. With no second region `memory1` is bound to the
-  first's buffer under 0 dwords. A mesh draw, and a draw of a stage whose
-  launch names the table of a root parameter other than 0 or the view heap,
-  is given a list of up to eight (§12.4 steps 86, 93 and 104). With neither,
-  the launch block itself is bound as memory under a region of 0 dwords, so
-  every read stops its lane, and the launch block and stop buffers
-  from two mapped rings; the stops are read after the list's fence
-  (`Resolve::ran`, `Hatch::ShaderStopped`). D3D12 checks nothing a resolver promises
-  (formats, the root signature's layout, resource states, lifetimes); the
-  gate (the mark below) is built.
+  constants the draw lacks or more than were set; `Unresolved::RootTable` when
+  it names a root table the draw has none bound at (a bound table's SGPR holds
+  the low half of its handle: shaders read it as the low half of a base whose
+  high half is 0, run 108, and a wave reads a 32-bit address in its memory's 4
+  GiB window, `wave::memory::Memory::dword`, while the descriptors the title
+  writes hold full bases, run 123; a region across two windows is refused as
+  `Unresolved::Memory`, `list::resolve::low_window`);
+  `Unresolved::LaunchSgprs` when a table is refused or a view it names is not
+  bound. A row of kind 5 takes the low half of the bound view heap's start
+  since §12.4 step 104, and with none bound the draw is refused as
+  `Unresolved::ViewHeapUnbound`. The row kind not known (6) is 0, assumed and
+  logged once per description: what it holds is static 104's first open item,
+  and refusing it and kind 5, while neither was known, refused 88 % of
+  shaders. The memory buffer is the title region the first root view lies in
+  (`Unresolved::Memory` when it lies in none), or, with no root view, the
+  region of the vertex buffer the draw fetches from (vertex fetch 7b,
+  `list::resolve::memory_address`); a buffer not all inside the region a root
+  view chose drops the draw as `Unresolved::FetchRegion`
+  (`list::resolve::region_refusal`: the buffer must lie in the first region).
+  A draw is given a second region at `memory1` (t3): the title region of the
+  bound descriptor table of the least root parameter its launch map names
+  (`list::resolve::table_address`), when that is not the first region; a
+  table's SGPR holds only its handle's low half, and the descriptors read
+  through it point back at the first region, so the wave needs both. When that
+  region is not open or is over 4 GiB, it is logged once a description and the
+  draw has no second region (a read there stops its lane). A table whose
+  handle's low half widens into the first region drops the draw as
+  `Unresolved::Memory` (`list::resolve::table_shadowed`, logged once a
+  description), since a wave reads the first region first and would take its
+  dword instead of the table's. With no second region `memory1` is bound to
+  the first's buffer under 0 dwords. A mesh draw, and a draw of a stage whose
+  launch names the table of a root parameter other than 0 or the view heap, is
+  given a list of up to eight (§12.4 steps 86, 93 and 104). With neither, the
+  launch block itself is bound as memory under a region of 0 dwords, so every
+  read stops its lane, and the launch block and stop buffers from two mapped
+  rings; the stops are read after the list's fence (`Resolve::ran`,
+  `Hatch::ShaderStopped`). D3D12 checks nothing a resolver promises (formats,
+  the root signature's layout, resource states, lifetimes); the gate (the mark
+  below) is built.
 - One execute makes one host list, or several where a wait or the bound on
   one cuts it (§12.4 steps 82 and 111). Every made draw sets all the state it
   uses (root signature, pipeline, the four root arguments, targets,
@@ -1223,15 +1220,14 @@ method is proven.
   those too
   (§12.4 step 23). Before that step execute blocked to its end.
 - A list call that was not recorded marks the recording, and every draw,
-  clear and dispatch after the mark is refused, first among the decode's
-  reasons, as `Unresolved::Marked`: the unserved calls include the stencil
-  reference, root arguments and barrier forms that are not served, and a
-  served call whose check
-  fails leaves the state before it bound. A draw would use stale state, and
-  a clear would hit a target whose resource state is unknown. The mark
-  lasts to the list's reset, since the dropped call may set state any later
-  draw depends on; each slot's first mark is kept, and the draw dump names
-  the first of all. This is built (§9.9 step 11).
+  clear, dispatch and texture copy after the mark is refused, first among the
+  decode's reasons, as `Unresolved::Marked`: the unserved calls include the
+  stencil reference, root arguments and barrier forms that are not served, and
+  a served call whose check fails leaves the state before it bound. A draw
+  would use stale state, and a clear would hit a target whose resource state
+  is unknown. The mark lasts to the list's reset, since the dropped call may
+  set state any later draw depends on; each slot's first mark is kept, and the
+  draw dump names the first of all. This is built (§9.9 step 11).
 - Queue waits become real in the same change that first runs work. A queue
   wait on a fence whose completed value is below the waited value is kept on
   the queue. That queue's execute blocks on a condition variable until the
@@ -1699,8 +1695,8 @@ Runs happen on real hardware, and their logs stay out of git.
     The gate is built: every list call that goes unserved, a failed
     check in a served slot included, marks the list's recording
     (`Recording::mark`, set in the api's one unserved path), and the
-    decode refuses every draw, clear and dispatch after the mark, first
-    among its reasons, as `Unresolved::Marked`. The mark lasts to the
+    decode refuses every draw, clear and dispatch after the mark (and, since
+    step 128, every texture copy), first among its reasons, as `Unresolved::Marked`. The mark lasts to the
     list's reset, because a dropped call may set state any later draw
     depends on; each slot's first mark is kept, and the draw dump names the
     first. A refused slot 44 call thus no longer leaves an earlier root view
@@ -5808,7 +5804,8 @@ compute, and drawn from what the waves exported.
     (`said::no_region_line`). The "table shadowed" line is keyed
     `Said::TableShadowed`, not a string built at every refusal.
     (b) `MARKED_MESH` counts marked direct and indirect mesh dispatches
-    by the mark's slot; the two mesh totals lines print their split.
+    by the mark's slot (since step 129 at each slot that marked before one);
+    the two mesh totals lines print their split.
     (c) An out-of-step resource keeps its first refused record's reason
     and after layout, and the "out of step" line names them
     (`Stale::left_lines`). No switch, no hatch: nothing new is skipped.
@@ -8499,14 +8496,15 @@ compute, and drawn from what the waves exported.
     sRGB format), it is made without, as before, and the log says so. The
     title's dispatches that would write it are not made yet (until step 87),
     so from any record into unordered access on, applied or refused, whole
-    or part, a sample of it counts `Hatch::PlaceholderTexture` until a draw
-    writes it again. A depth texture never allows it in D3D12, so 315 of the
+    or part, a sample of it counts `Hatch::PlaceholderTexture` until a draw,
+    or a copy since step 128, writes it again. A depth texture never allows it in D3D12, so 315 of the
     run's resources, which have both flags, stay refused there by name.
     Layout 0x13, the direct queue's generic read, is every read state of a
     texture, the depth read only for a depth texture. A record to undefined
     asks the host nothing: the title keeps no contents, and its next record
-    is from undefined. If that one is refused, the resource counts as left in
-    the layout it had before undefined, where the host still has it.
+    is from undefined. If that one is refused, the subresources it names count
+    as left in the layout they had before undefined, where the host still has
+    them.
 
     **Depth views** (method 21) take the read-only flags, 1 to 3, the
     stencil's only in a format with one, and keep them in the descriptor's
@@ -11634,10 +11632,12 @@ compute, and drawn from what the waves exported.
      **Limits.** The layout the title makes a resource in is not known where
      the host makes its texture, so a subresource that no record named starts
      in the state of the texture's first use. A shader that reads it in another
-     state is refused. A draw to it is right unless a store had the texture
-     made first: then it starts in unordered access, and nothing checks a
-     target's state. None of run 334's textures is known to be used so; three
-     could be by their flags. A record into unordered access still marks the
+     state is refused, and so is a copy from or onto it. A draw to it is right
+     unless a store, or a copy since step 128, had the texture made first: then
+     it starts in unordered access or as a copy's destination, and nothing
+     checks a target's state. None of run 334's textures is known to be used
+     so; three could be by their flags, and no copy it logged is known to go
+     onto a target. A record into unordered access still marks the
      whole texture as not written, so reads of a chain made level by level may
      be counted as a placeholder's too often. A group of 1,024 records (run
      183) is still 1,024 calls to the host. The planes of video formats are not
@@ -11924,7 +11924,8 @@ compute, and drawn from what the waves exported.
      adapter in a container: a whole copy of two levels, a copy of one level
      into a smaller texture and the texels of both read back; one of a level
      and one of a slice onto another of its texture, while the rest is in
-     other states, and their texels; the states; the levels written and not;
+     other states, and their texels; the states, and that what the destination
+     is owed is recorded before the copy; the levels written and not;
      unordered access for a destination made by a copy, where the title allows
      it; and the texture an address means. Each of these was seen failing with
      its rule taken out. Not tested: the log's totals by reason. Not yet run
@@ -11963,16 +11964,18 @@ compute, and drawn from what the waves exported.
      stale count, for its state or for a target out of step was only counted.
      Replay now shows each to the host (`Host::refused_draw`), which logs it
      once for each description, reason and set of targets (`FirstDraws`), a
-     target by its resource. The line has the targets' formats and sizes, with
-     `no view` for one bound without a view, the call, and after a mark every
-     list slot that marked before it. `State` stands for eight gaps, so the
+     target by its resource, mip and first slice. The line has the targets'
+     formats and sizes and the mips and slices drawn to (`slices 2+1` is one
+     from slice 2 on), with `no view` for one bound without a view, the call,
+     and after a mark every list slot that marked before it. `State` stands for eight gaps, so the
      line names the one found, such as a sample mask with its value. Each of
      the 105 shadow pipelines may draw into 208 maps, so only the first four
      sets of a description and reason are logged, and 4,096 lines a run.
 
      **Marks.** A recording kept its first mark only, so the totals named one
      slot for a list with several. It now keeps the first mark of each slot,
-     and a refused draw or dispatch counts at every slot that marked before it.
+     and a refused draw, dispatch or texture copy counts at every slot that
+     marked before it.
      The counts of `Marked by list slot` may so add up to more than the
      refusals: a slot's count is the work that waits for it, perhaps among
      others.

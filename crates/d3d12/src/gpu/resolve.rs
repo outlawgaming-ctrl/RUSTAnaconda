@@ -631,9 +631,9 @@ struct Kept {
     /// neither says, before a texture is made.
     // shortcut: the layout the title makes a resource in is not known here,
     // so one no barrier named starts in the state its texture's first use
-    // needs. A read of it in another is refused, but a draw to one of a
-    // texture first made for a store is not; carry the layout beside a
-    // record's counts once a run shows such a draw.
+    // needs. A read of it in another is refused, as is a copy, but a draw to
+    // one of a texture first made for a store or a copy is not; carry the
+    // layout beside a record's counts once a run shows such a draw.
     states: Vec<Option<u32>>,
     /// The textures made for the resource, or tried.
     made: Vec<TextureKey>,
@@ -4493,9 +4493,9 @@ pub(super) mod tests {
     use crate::{Adapter, AdapterKind};
     use anaconda_harness::require_gpu;
     use anaconda_memory::list::barrier::{
-        HostBarrier, TextureBarrier, LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_RENDER_TARGET,
-        LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS,
-        STATE_ALL_SHADER_RESOURCE, STATE_TEXTURE_READ,
+        HostBarrier, TextureBarrier, ALL_SUBRESOURCES, LAYOUT_COPY_DEST, LAYOUT_COPY_SOURCE,
+        LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED,
+        LAYOUT_UNORDERED_ACCESS, STATE_ALL_SHADER_RESOURCE, STATE_TEXTURE_READ,
     };
     use anaconda_memory::list::copy::Copied;
     use anaconda_memory::list::shader_view::fixture::{
@@ -5859,9 +5859,6 @@ pub(super) mod tests {
     /// to D3D12.
     #[test]
     fn a_replayed_copy_puts_the_sources_texels_in_the_destination() {
-        use anaconda_memory::list::barrier::{
-            ALL_SUBRESOURCES, LAYOUT_COPY_DEST, LAYOUT_COPY_SOURCE,
-        };
         use anaconda_memory::list::{Command, Recording};
         let gpu = Arc::new(require_gpu!(warp()));
         let resolver = Arc::new(resolver(&gpu));
@@ -6365,15 +6362,31 @@ pub(super) mod tests {
         push_record(&mut r, &planes, of_depth, [read, depth]);
         push_clear(&mut r, &both, CLEAR_DEPTH | CLEAR_STENCIL);
 
+        // A copy makes its texture with a move owed to the other mip, recorded
+        // before it: nothing comes after it that would record one.
+        let (source, onto) = (textured(5, RGBA8, [1, 2], 0), textured(6, RGBA8, [1, 2], 0));
+        let first = [0, 0, 0, 0, 0, 0];
+        let view = fixture::render_target_desc(RGBA8, 0);
+        let drawn = bound(&source, TargetKind::RenderTarget, &view);
+        push_clear(&mut r, &drawn, 0);
+        push_record(&mut r, &source, first, [target, LAYOUT_COPY_SOURCE]);
+        push_record(&mut r, &onto, all, [target, read]);
+        push_record(&mut r, &onto, first, [read, LAYOUT_COPY_DEST]);
+        let textures = TextureCopy::recorded(&onto, &source).unwrap();
+        let textures = r.copy(&textures).unwrap();
+        let copied = Copied::One { dst: 0, src: 0 };
+        r.push(Command::CopyTexture { copied, textures });
+
         let messages = gpu.device().cast::<ID3D12InfoQueue>().ok();
         // SAFETY: the queue is live.
         let first = (messages.as_ref()).map(|queue| unsafe { queue.GetNumStoredMessages() });
         let executed = replayer.execute(&[&r]);
         assert_eq!(
             (executed.barriers_made, executed.clears_made),
-            (12, 8),
+            (15, 9),
             "{executed:?}"
         );
+        assert_eq!(executed.copies_made, 1, "{executed:?}");
         assert!(resolver.owed().is_empty());
 
         // A texture made for work that was then refused, read back with what

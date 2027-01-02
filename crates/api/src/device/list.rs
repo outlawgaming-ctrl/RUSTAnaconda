@@ -19,7 +19,8 @@
 //! goes to `unserved` as before: counted, `E_NOTIMPL`. Every call marks the
 //! trace either way, so its counts stay whole. An unserved call, a served
 //! slot's failed check included, also marks the list's recording, and
-//! replay refuses every draw, clear and dispatch after it (§9.9 step 11);
+//! replay refuses every draw, clear, dispatch and texture copy after it (§9.9
+//! step 11);
 //! an unserved query call marks nothing, as the draws are right without it.
 //!
 //! Slot 12's and slot 13's draws and slot 14's dispatches are recorded as

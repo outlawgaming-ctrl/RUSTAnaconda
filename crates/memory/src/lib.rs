@@ -227,7 +227,7 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
     }
 
     /// Replays the title's recorded `lists`, in order, and says what
-    /// became of each draw, clear and dispatch
+    /// became of each draw, clear, dispatch, barrier and texture copy
     /// (docs/shader-draw-form.md §9.6). A GPU that replays nothing refuses
     /// them all. The GPU may still run them when it returns: what must
     /// wait for that goes to [`after_work`](GpuMemory::after_work).

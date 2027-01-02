@@ -98,8 +98,8 @@ use anaconda_memory::list::replay::{
     ArgumentRead, Barrier, Bindings, Clear, ComputeDispatch, DepthStencilClear, Dispatch, Draw,
     DrawRefused, Executed, FirstDispatches, FirstDraws, FirstMeshIndirects, Frame, Host,
     IndirectKind, Made, MadeDispatch, MeshDraw, MeshIndirectRefused, MeshRead, Stale, Tally,
-    Unresolved, COMPUTE_STALE_BY, MARKED_DISPATCHES, MARKED_MESH, MARKED_REFUSED, MARKED_SLOTS,
-    MESH_STALE_BY, STATE_REFUSED, VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
+    Unresolved, COMPUTE_STALE_BY, MARKED_COPIES, MARKED_DISPATCHES, MARKED_MESH, MARKED_REFUSED,
+    MARKED_SLOTS, MESH_STALE_BY, STATE_REFUSED, VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
 };
 use anaconda_memory::list::resolve::{
     differing_texels, draw_passes, list_takes_passes, probe_points, texels_line, StopsRead,
@@ -256,7 +256,8 @@ const REPLAY_SLOTS: usize = 1;
 ///   barrier left, from when a view first names it, once what is
 ///   [`Resolve::owed`] is recorded; each view's subresources are, at a draw
 ///   or clear made before any barrier on them was applied, in the render
-///   target or depth write state; and each index buffer's is in a state the
+///   target or depth write state, unless a store or a copy had the texture
+///   made first (step 125's limit); and each index buffer's is in a state the
 ///   input assembler reads. The replayer refuses every draw and clear whose
 ///   target has a subresource out of step ([`Stale`]), which no resolver can
 ///   see;
@@ -269,7 +270,7 @@ const REPLAY_SLOTS: usize = 1;
 ///   the replayer drop.
 ///
 /// A list call that was not recorded marks the recording, and the decode
-/// refuses every draw, clear and dispatch after the mark
+/// refuses every draw, clear, dispatch and texture copy after the mark
 /// ([`Unresolved::Marked`], §9.9 step 11): the stencil reference, the root
 /// arguments are not served, and a served call whose
 /// check fails leaves the state before it bound, so a made draw would use
@@ -1395,7 +1396,7 @@ impl Replayer {
             "texture copies",
             &mut self.copies_refused,
             &executed.copies_refused,
-            None,
+            Some(&MARKED_COPIES),
             "",
         );
         log_totals(
