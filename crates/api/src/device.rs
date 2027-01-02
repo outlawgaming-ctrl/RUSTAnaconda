@@ -356,6 +356,11 @@ const WRITE_VALUE: usize = 71;
 /// title's timestamp query path, which makes no query heap (run 177's call
 /// site, title+0x2482ae0). The queue writes it at the execute.
 const WRITE_TIMESTAMP: usize = 72;
+/// `CopyTextureRegion(*const dst location, u32 x, y, z, *const src
+/// location, *const box)`, PC slot 16 (run 334, title+0x4f49be).
+const COPY_TEXTURE_REGION: usize = 85;
+/// `CopyResource(dst, src)`, PC slot 17 (run 334, title+0x4f4b52).
+const COPY_RESOURCE: usize = 86;
 /// A wait on a 64-bit value in memory, `(u64 address, u32 compare, u64
 /// value, stack 1)`, compare 7 (greater or equal) at its one call site
 /// (run 177, title+0x2484ad0): the title's CPU writes the value it waits
@@ -721,6 +726,16 @@ impl Resource {
             kept: AtomicBool::new(false),
             mapped: AtomicBool::new(false),
             memory,
+        }
+    }
+
+    /// Its title address, or 0 when it is not over title memory: only one
+    /// that is has an address a T# names.
+    fn title_address(&self) -> u64 {
+        if self.title {
+            self.address
+        } else {
+            0
         }
     }
 
@@ -2616,6 +2631,8 @@ const fn list_vtable() -> Vtable {
     v.0[WRITE_TIMESTAMP] = list::write_timestamp as *const ();
     v.0[WAIT_MEMORY] = list::wait_memory as *const ();
     v.0[COPY_BUFFER_REGION] = list::copy_buffer_region as *const ();
+    v.0[COPY_TEXTURE_REGION] = list::copy_texture_region as *const ();
+    v.0[COPY_RESOURCE] = list::copy_resource as *const ();
     v.0[BARRIER] = list::barrier as *const ();
     v.0[RESOURCE_BARRIER] = list::resource_barrier as *const ();
     v.0[BEGIN_QUERY] = list::begin_query as *const ();

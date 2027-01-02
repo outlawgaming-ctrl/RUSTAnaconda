@@ -44,6 +44,13 @@
 //! legacy barrier on the host resource the resolver names: a transition
 //! between the states its layouts map to, or an unordered access barrier.
 //!
+//! A copy between two textures of the title (list slots 85 and 86,
+//! docs/shader-draw-form.md §12.4 step 128) is made in command order
+//! between the textures the resolver names, in the states the title's
+//! barriers left them in. What became of each two textures is logged once
+//! with what both are ([`FirstCopies`]); `Hatch::CopySkipped` counts the
+//! refused ones.
+//!
 //! An indirect argument (compute replay plan C6) is read on the CPU, in
 //! place in title memory, when replay reaches its dispatch. One a made
 //! dispatch may have written is read once the host's work so far has run:
@@ -56,7 +63,9 @@
 //! reason an argument is refused for is logged once a run, with its
 //! address, and so is the first count of 0 of each kind of dispatch.
 
-use super::blit::{aliasing, buffer_desc, committed, transition, transition_of};
+use super::blit::{
+    aliasing, buffer_desc, committed, subresource_location, transition, transition_of,
+};
 use super::commands::Commands;
 use super::context::GpuContext;
 use super::draw::{
@@ -74,10 +83,11 @@ use crate::fence_event::FENCE_REMOVED;
 use crate::urgent::UrgentMarks;
 use crate::watch;
 use anaconda_memory::list::barrier::{
-    self as barrier, HostBarrier, ACCESS_AT, FLAGS_AT, GROUP_BYTES, GROUP_COUNT_AT,
+    self as barrier, HostBarrier, Parts, ACCESS_AT, FLAGS_AT, GROUP_BYTES, GROUP_COUNT_AT,
     GROUP_RECORDS_AT, LAYOUT_AT, RESOURCE_AT, SUBRESOURCES_AT, SYNC_AT, TEXTURE_BARRIER_BYTES,
     TEXTURE_GROUP,
 };
+use anaconda_memory::list::copy::{Copied, FirstCopies, TextureCopy};
 use anaconda_memory::list::indirect::{
     FirstStalings, FirstUnknownWriters, StaledBy, Staler, WrittenCounts,
 };
@@ -135,9 +145,9 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
     D3D12_RESOURCE_UAV_BARRIER, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT, D3D12_TEXTURE_BARRIER,
     D3D12_TEXTURE_BARRIER_FLAG_DISCARD, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
-    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-    D3D12_VIEWPORT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE,
-    D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MIN,
+    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_VIEWPORT,
+    D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE, D3D12_VIEWPORT_BOUNDS_MAX,
+    D3D12_VIEWPORT_BOUNDS_MIN,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8G8B8A8_TYPELESS,
@@ -424,16 +434,18 @@ pub trait Resolve: Send + Sync {
 
     /// Sees that the title put the texture of its resource object
     /// `resource`, or a part of it, in unordered access, before
-    /// [`Resolve::resource`] and when that is not asked.
+    /// [`Resolve::resource`] and when that is not asked; or that a copy onto
+    /// it was refused. What it holds may not be what the title has there.
     fn opened_unordered(&self, resource: u64) {
         let _ = resource;
     }
 
-    /// The legacy state each subresource `barrier` names of its host texture
-    /// is in, in the order of their numbers, where the resolver knows it:
-    /// what the barrier moves it from.
-    fn states(&self, barrier: &Barrier) -> Vec<Option<u32>> {
-        barrier.parts.numbers().map(|_| None).collect()
+    /// The legacy state each of `parts` of the host texture of the title
+    /// resource object `resource` is in, or is to be made in, in the order
+    /// of their numbers, where the resolver knows it: what a barrier moves
+    /// it from.
+    fn states(&self, _resource: u64, parts: Parts) -> Vec<Option<u32>> {
+        parts.numbers().map(|_| None).collect()
     }
 
     /// The moves textures made since the last call still need, as all of a
@@ -441,6 +453,15 @@ pub trait Resolve: Send + Sync {
     /// next piece (docs/shader-draw-form.md §12.4 step 125). By default none.
     fn owed(&self) -> Vec<Owed> {
         Vec::new()
+    }
+
+    /// The host textures of `copy`'s destination and source, in the states
+    /// a copy is made in, as replay records it next: what is known of the
+    /// texels copied goes with them. A resolver that makes none has none of
+    /// the source.
+    fn copied(&self, copy: &TextureCopy) -> Result<[ID3D12Resource; 2], Unresolved> {
+        let _ = copy;
+        Err(Unresolved::CopySource)
     }
 
     /// What `ANACONDA_DRAW_PROBE` says of `draw`, just made: its line and
@@ -534,12 +555,16 @@ impl<R: Resolve + ?Sized> Resolve for Arc<R> {
         (**self).opened_unordered(resource)
     }
 
-    fn states(&self, barrier: &Barrier) -> Vec<Option<u32>> {
-        (**self).states(barrier)
+    fn states(&self, resource: u64, parts: Parts) -> Vec<Option<u32>> {
+        (**self).states(resource, parts)
     }
 
     fn owed(&self) -> Vec<Owed> {
         (**self).owed()
+    }
+
+    fn copied(&self, copy: &TextureCopy) -> Result<[ID3D12Resource; 2], Unresolved> {
+        (**self).copied(copy)
     }
 
     fn probe(&self, draw: &Bindings) -> Option<Probe> {
@@ -1030,6 +1055,10 @@ pub struct Replayer {
     refused: Tally,
     /// Barrier records refused so far in the run, by reason.
     barriers_refused: Tally,
+    /// Texture copies refused so far in the run, by reason.
+    copies_refused: Tally,
+    /// The texture copies logged so far in the run.
+    copies_logged: FirstCopies,
     /// Dispatches refused so far in the run, by reason.
     dispatches_refused: Tally,
     /// Indirect mesh dispatches refused for their count so far in the run,
@@ -1144,6 +1173,8 @@ impl Replayer {
             logged: HashSet::new(),
             refused: Tally::default(),
             barriers_refused: Tally::default(),
+            copies_refused: Tally::default(),
+            copies_logged: FirstCopies::default(),
             dispatches_refused: Tally::default(),
             mesh_indirect_pipelines: Tally::default(),
             mesh_direct_refused: Tally::default(),
@@ -1248,11 +1279,11 @@ impl Replayer {
     /// steps 82 and 111), once the last execute's lists have run
     /// ([`Replayer::settle`]), and returns once they are submitted: the GPU
     /// may still be running the last, until the next settle. Nothing is
-    /// submitted when nothing was made: no draw, clear or barrier. The stop
+    /// submitted when nothing was made: no draw, clear, barrier or copy. The stop
     /// reasons reported are those of the lists settled since the last
     /// execute returned (this one's, when it submitted nothing at its end).
-    /// After a host failure, logged once, every draw, clear and barrier
-    /// that reaches the host is refused for [`Unresolved::Host`].
+    /// After a host failure, logged once, every draw, clear, barrier and
+    /// copy that reaches the host is refused for [`Unresolved::Host`].
     pub fn execute(&mut self, lists: &[&Recording]) -> Executed {
         // The resolver's rings, the staleness and the stops the replay
         // reads are then as they were when an execute blocked to its end.
@@ -1272,6 +1303,7 @@ impl Replayer {
             kept: Vec::new(),
             failed: None,
             probes: Vec::new(),
+            copies_logged: &mut self.copies_logged,
             dispatches_logged: &mut self.dispatches_logged,
             mesh_indirects_logged: &mut self.mesh_indirects_logged,
             mesh_reads_logged: &mut self.mesh_reads_logged,
@@ -1338,6 +1370,13 @@ impl Replayer {
             "barrier records",
             &mut self.barriers_refused,
             &executed.barriers_refused,
+            None,
+            "",
+        );
+        log_totals(
+            "texture copies",
+            &mut self.copies_refused,
+            &executed.copies_refused,
             None,
             "",
         );
@@ -1508,13 +1547,15 @@ impl Replayer {
     }
 
     /// Logs, once each in the run, every reason `executed` refused a draw,
-    /// clear or barrier record for, and every resource a refused barrier
-    /// left out of step, with the layout its host texture was left in.
+    /// clear, barrier record or texture copy for, and every resource a
+    /// refused barrier left out of step, with the layout its host texture
+    /// was left in.
     fn log_new(&mut self, executed: &Executed) {
         let refused = [
             ("draw", &executed.draws_refused),
             ("clear", &executed.clears_refused),
             ("barrier record", &executed.barriers_refused),
+            ("texture copy", &executed.copies_refused),
         ];
         let reasons = refused.into_iter().flat_map(|(what, tally)| {
             tally
@@ -1807,15 +1848,8 @@ pub(super) unsafe fn record_copies(
     buffer: &ID3D12Resource,
     regions: &[(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, Option<D3D12_BOX>)],
 ) {
-    let from = D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: borrowed, as `transition` borrows it: not released
-        // when the location drops (it holds a ManuallyDrop).
-        pResource: unsafe { std::mem::transmute_copy(texture) },
-        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            SubresourceIndex: subresource,
-        },
-    };
+    // SAFETY: the texture outlives the location.
+    let from = unsafe { subresource_location(texture, subresource) };
     let source = D3D12_RESOURCE_STATE_COPY_SOURCE;
     // SAFETY: as the caller promises.
     unsafe {
@@ -1824,7 +1858,7 @@ pub(super) unsafe fn record_copies(
         }
         for (footprint, region) in regions {
             let to = D3D12_TEXTURE_COPY_LOCATION {
-                // SAFETY: as `from`.
+                // SAFETY: borrowed, as `from` borrows the texture.
                 pResource: std::mem::transmute_copy(buffer),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
@@ -1919,7 +1953,7 @@ struct Recorder<'a> {
     event: &'a mut Event,
     gpu: &'a GpuContext,
     resolve: &'a dyn Resolve,
-    /// The host list, begun at the first draw, clear or barrier that
+    /// The host list, begun at the first draw, clear, barrier or copy that
     /// resolves; a list of barriers alone is submitted too.
     list: Option<ID3D12GraphicsCommandList>,
     /// The depth bounds last set on the list, least first: a new list's
@@ -1941,6 +1975,8 @@ struct Recorder<'a> {
     /// The textures probed after their draws ([`Resolve::probe`]), read
     /// once the list has run.
     probes: Vec<Probed>,
+    /// The texture copies logged, across the replayer's executes.
+    copies_logged: &'a mut FirstCopies,
     /// How many refused dispatches of each compute program were logged,
     /// across the replayer's executes.
     dispatches_logged: &'a mut FirstDispatches,
@@ -2435,6 +2471,34 @@ impl Host for Recorder<'_> {
 
     fn opened_unordered(&mut self, resource: u64) {
         self.resolve.opened_unordered(resource);
+    }
+
+    fn copy_texture(&mut self, copy: &TextureCopy) -> Result<(), Unresolved> {
+        let [dst, src] = self.resolve.copied(copy)?;
+        let list = self.list()?;
+        // SAFETY: the list is open; both are the resolver's, live until the
+        // execute is settled, two textures of one size in the states a copy
+        // takes (see `Resolve::copied`).
+        unsafe {
+            match copy.copied {
+                Copied::Whole => list.CopyResource(&dst, &src),
+                Copied::One { dst: to, src: from } => {
+                    let to = subresource_location(&dst, to);
+                    let from = subresource_location(&src, from);
+                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None)
+                }
+                Copied::Part => return Err(Unresolved::CopyForm),
+            }
+        }
+        self.log_copy(copy, Ok(()));
+        Ok(())
+    }
+
+    /// What the title means to read there is not there, as after a write
+    /// of its dispatches.
+    fn refused_copy(&mut self, copy: &TextureCopy, why: Unresolved) {
+        self.resolve.opened_unordered(copy.dst.resource);
+        self.log_copy(copy, Err(why));
     }
 
     fn begin_query(&mut self, query: Query) {
@@ -3133,6 +3197,14 @@ impl Recorder<'_> {
         Ok(())
     }
 
+    /// Logs what became of `copy`, when [`FirstCopies`] says to.
+    fn log_copy(&mut self, copy: &TextureCopy, made: Result<(), Unresolved>) {
+        let states = |resource, parts| self.resolve.states(resource, parts);
+        if let Some(line) = self.copies_logged.line(copy, made, states) {
+            eprintln!("[graphics] replay: {line}");
+        }
+    }
+
     /// [`Host::barrier`].
     fn barrier_on_host(&mut self, barrier: &Barrier) -> Result<(), Unresolved> {
         // Asked before `resource`, which notes the state the barrier leaves.
@@ -3140,13 +3212,13 @@ impl Recorder<'_> {
         // resolver's `texture_for` notes them with the texture, under one
         // lock), so a `Discard` cannot be refused after `resource` noted the
         // new one.
-        let held_in = self.resolve.states(barrier);
+        let states = || self.resolve.states(barrier.resource, barrier.parts);
+        let held_in = states();
         let resource = match self.resolve.resource(barrier).ok_or(Unresolved::Resource)? {
             Held::Made(resource) => resource,
             Held::NotYet => return Ok(()),
         };
-        let noted = self.resolve.states(barrier);
-        let moves: Option<Vec<_>> = (held_in.into_iter().zip(noted))
+        let moves: Option<Vec<_>> = (held_in.into_iter().zip(states()))
             .map(|(held_in, noted)| moved(barrier.kind, held_in, noted))
             .collect();
         let moves = moves.ok_or(Unresolved::Resource)?;
@@ -3165,7 +3237,8 @@ mod tests {
 
     use super::{
         barrier, log_pieces_at_end, log_slow_wait, moved, note_failure, note_refused, reads_in,
-        Barrier, HostBarrier, Owed, Resolve, Unresolved, Viewed, BEFORE_WAIT,
+        Copied, HostBarrier, ID3D12Resource, Owed, Resolve, TextureCopy, Unresolved, Viewed,
+        BEFORE_WAIT,
     };
     use crate::compile_queue::Tier;
     use crate::urgent::UrgentMarks;
@@ -3188,17 +3261,23 @@ mod tests {
         opened: AtomicUsize,
         viewed: AtomicUsize,
         owed: AtomicUsize,
+        copied: AtomicUsize,
     }
 
     impl Resolve for Marks {
-        fn states(&self, barrier: &Barrier) -> Vec<Option<u32>> {
-            let state = Some(barrier.resource as u32);
-            barrier.parts.numbers().map(|_| state).collect()
+        fn states(&self, resource: u64, parts: Parts) -> Vec<Option<u32>> {
+            parts.numbers().map(|_| Some(resource as u32)).collect()
         }
 
         fn owed(&self) -> Vec<Owed> {
             self.owed.fetch_add(1, Ordering::Relaxed);
             Vec::new()
+        }
+
+        fn copied(&self, copy: &TextureCopy) -> Result<[ID3D12Resource; 2], Unresolved> {
+            self.copied
+                .store(copy.dst.resource as usize, Ordering::Relaxed);
+            Err(Unresolved::Resource)
         }
 
         fn urgent_compute(&self, program: usize, tier: Tier) {
@@ -3240,9 +3319,9 @@ mod tests {
 
     /// The product hands the replayer its resolver as an `Arc` behind a
     /// box (§12.4 step 39): an urgent mark, a resource put in unordered
-    /// access, one viewed, and what is asked of the states and of the moves
-    /// owed (step 125) must reach the resolver, not the trait's default that
-    /// does nothing.
+    /// access, one viewed, a texture copy, and what is asked of the states
+    /// and of the moves owed (step 125) must reach the resolver, not the
+    /// trait's default that does nothing.
     #[test]
     fn a_shared_resolver_is_handed_its_urgent_marks() {
         let marks = Arc::new(Marks::default());
@@ -3258,22 +3337,25 @@ mod tests {
         );
         resolve.opened_unordered(9);
         assert_eq!(marks.opened.load(Ordering::Relaxed), 9);
-        resolve.texture_viewed(&Viewed {
-            resource: 11,
+        let viewed = |resource| Viewed {
+            resource,
             address: 0,
             desc: [0; RESOURCE_DESC_BYTES],
-        });
+        };
+        resolve.texture_viewed(&viewed(11));
         assert_eq!(marks.viewed.load(Ordering::Relaxed), 11);
         let desc = texture_desc(COLOR_FORMAT, 1, 1).try_into().unwrap();
-        let counts = PartCounts::of(&resource_description(&desc));
-        let asked = Barrier {
-            resource: 13,
-            parts: Parts::all(counts.unwrap()),
-            kind: HostBarrier::Unordered,
-        };
-        assert_eq!(resolve.states(&asked), [Some(13)]);
+        let counts = PartCounts::of(&resource_description(&desc)).unwrap();
+        assert_eq!(resolve.states(13, Parts::all(counts)), [Some(13)]);
         assert!(resolve.owed().is_empty());
         assert_eq!(marks.owed.load(Ordering::Relaxed), 1);
+        let copy = TextureCopy {
+            dst: viewed(12),
+            src: viewed(13),
+            copied: Copied::Whole,
+        };
+        assert_eq!(resolve.copied(&copy).err(), Some(Unresolved::Resource));
+        assert_eq!(marks.copied.load(Ordering::Relaxed), 12);
     }
 
     /// A draw's or mesh dispatch's refusal while its pipeline compiles

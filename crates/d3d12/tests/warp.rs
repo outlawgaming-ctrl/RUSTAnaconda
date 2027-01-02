@@ -24,7 +24,7 @@ use anaconda_d3d12::gpu::replay::{Arguments, Held, Pipeline, Resolve, Unproven};
 use anaconda_d3d12::gpu::title_memory::TitleHeaps;
 use anaconda_d3d12::{watch, Adapter, AdapterKind, GpuContext, Offscreen};
 use anaconda_harness::require_gpu;
-use anaconda_memory::list::barrier::{HostBarrier, PartCounts, Parts};
+use anaconda_memory::list::barrier::{PartCounts, Parts};
 use anaconda_memory::list::query::{Query, ReadSamples, Resolve as QueryResolve};
 use anaconda_memory::list::replay::{Barrier, Draw, Executed, Unresolved};
 use anaconda_memory::list::resolve::{resource_description, HANG_PIECES_LOGGED};
@@ -1624,12 +1624,8 @@ fn a_target_goes_into_unordered_access_and_back_where_its_description_allows_it(
         let of = executed.barriers_refused.of(Unresolved::Resource);
         assert_eq!(of, refused, "{flags:#x}: {executed:?}");
         assert_eq!(executed.barriers_refused.total(), refused, "{executed:?}");
-        let asked = Barrier {
-            resource: TITLE_RESOURCE,
-            parts: Parts::all(part_counts()),
-            kind: HostBarrier::Unordered,
-        };
-        let held = heaps.resolver().unwrap().states(&asked)[0].unwrap();
+        let parts = Parts::all(part_counts());
+        let held = heaps.resolver().unwrap().states(TITLE_RESOURCE, parts)[0].unwrap();
         assert_eq!(held, STATE_TEXTURE_READ & !STATE_DEPTH_READ, "{flags:#x}");
         assert_eq!(
             held & (STATE_COPY_SOURCE | STATE_UNORDERED_ACCESS),

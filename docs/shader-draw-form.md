@@ -821,6 +821,8 @@ run 63, run 68, run 69, run 78, run 83, run 88 or run 92:
 | list 70 | depth bounds, `(f32 min, f32 max)` in xmm1 and xmm2, which no logged word carries; call site read in run 92: the title's pre-draw flush, which sends it once after each list is taken and again when its value changes, and reads no result; served with no command for any bounds, because a pipeline that enables the depth bounds test is not carried (`anaconda_pipeline::carried`), so no draw made reads them (first-draw PR N) |
 | list 71 | a value write, `(u64 address, u32 value, u32 0, stack dword 0)`; call site read in run 88: one vtable call site, the value zero-extended from a 32-bit register, the third register zeroed whole, only the low dword of the stack word written, and the result not read; 10 logged calls from four frames agree; served for that form only, the address not null, 4-aligned and in committed memory writable as it stands (not code, read-only data or a guard page; checked again at the write, which never lifts a protection); recorded as `Command::WriteValue`, which binds nothing and is not work; the queue's execute writes the 32-bit value on the CPU after the GPU takes the lists, in list order and call order, so a signal queued after the execute sees it (a shortcut: the write lands at submission, not when the host GPU reaches it, as `queue_signal` completes its fence at once); every write counts `Hatch::GraphicsNotServed` once: one made, since its effect is a reading no run has shown and it lands early; one that cannot be made; and one in a list reset before any execute took it; PC candidate `WriteBufferImmediate` (PC slot 66) by meaning, not by slot; that the CPU reads these values is not proven |
 | list 75 | a console-only bit of the bound pipeline, `(u32 bit)`; call site read in run 92: the title's pre-draw flush, which sends it once after each list is taken and again when its value changes, and reads no result; served with no command for 0 only, every logged value; 1 stays unserved and marks the list (first-draw PR N) |
+| list 85 | `CopyTextureRegion(*const dst location, u32 x, y, z, *const src location, *const box)` (PC slot 16); run 334 logged 8 calls from one call site, whose code is not read: each location is the PC's (the resource, type 0, a subresource index), x, y and z are 0 and the box is null, subresources 0 to 7 of one texture onto the same of another; recorded when both are live and the destination is a texture, which marks nothing; replay makes that form and refuses a part by name; into a buffer it stays unserved and marks the list (§12.4 step 128) |
+| list 86 | `CopyResource(dst, src)` (PC slot 17); run 334 logged 8 calls from one call site, whose code is not read: both words are live resources and the rest leftovers; served as slot 85 is, for all of a texture onto one of its size, levels, slices and samples in a format of its family (§12.4 step 128) |
 | list 126 | three console-only state bytes, `(u32 byte, *const {u32, u32})`; call site read in run 92: the title's pre-draw flush, which sends it once after each list is taken and again when its value changes, and reads no result; served with no command when all three are 0, every logged value and the value the title's list reset stores; any other value, or a struct the host cannot read, stays unserved and marks the list (first-draw PR N) |
 | list 142 | a console-only 64-bit mask, `(u64 mask)`, perhaps a sample or coverage mask; call site read in run 92: the title's pre-draw flush, which sends it once after each list is taken and again when its value changes, and reads no result; served with no command for all ones only, every logged value, which masks nothing as a host pipeline's own sample mask does; any other mask stayed unserved and marked the list (first-draw PR N). Since §12.4 step 57 every value is recorded as `Command::SampleMask`, a state that does no work and marks nothing; replay refuses a draw or mesh dispatch while the mask is not all ones (`Refusal::SampleMask`, `Unresolved::State`, kind "sample mask"), not a clear or a dispatch, and a list starts all ones. The draws' line by state kind names the first four distinct masks that are not all ones the replayed lists set, kept once per replayed mask command |
 | list 146 | `Barrier(u32 group count, *const D3D12_BARRIER_GROUP)`, console only (the PC list ends at slot 85); call site read in run 68 and run 78 (registers): `(u32 group count, *const group)`, no other argument; run 86 logged 22 calls from four frames, each with one group, 21 of type 1 (texture) with one or two 64-byte records and one of type 2 (buffer); **record shape at the call site: read in run 88**: two twin flush functions call it, each passing the group count and the group array and nothing else; neither tests the result, and the caller skips a count of 0; the count is 1 in all 22 logged calls; 21 groups are of type 1 (texture) with 1 or 2 records at a stride of 0x40, one is of type 2 (buffer) with 8 records at a stride of 0x28, and none is of type 0 (global: the title writes no such group); every texture record has flags 0 and the all-subresources range; layout 0x1f appears only on the frame target, with sync NONE and access NO_ACCESS on its side, and reads as a present-like layout (an inference); of the 9 resources, 6 are marked as host-made and 3 are unproven; the flush clears the count but not the array, so the host reads only the counted groups; it is served only behind `ANACONDA_DRAW_REPLAY` and not yet merged; served form: 1 group of type 1, 1 to 16 records of 64 bytes (the PC `D3D12_TEXTURE_BARRIER`, its offsets asserted against the SDK at build time), copied at the call, each with flags 0, the full subresource range and a resource object the host made; recorded as `Command::Barrier`, which binds nothing and is not work; replay applies each record in command order, after a mark too, as a legacy barrier on the host resource the resolver names (`Resolve::resource`): a transition for layouts 2, 3, 4 and 6 (render target, unordered access, depth write, shader resource), and 3 to 3 as an unordered access barrier; sync and access are not translated, as a legacy barrier is a full sync; every other layout (`Unresolved::Layout`, layout 0x1f among them), a resource the host names none for (`Unresolved::Resource`), a host failure, or a reset before any execute took the record counts `Hatch::BarrierNotApplied` once per record; a refused record leaves its resource out of step across lists and executes (`Stale`) until a later record has the host move it from the state it holds it in, and every draw and clear with a target on an out-of-step resource is refused (`Unresolved::Barrier`), counted `Hatch::DrawDropped` for draws; an unserved 146 call also records `Command::LostBarrier`, which puts every resource out of step for the run; a record on part of its resource's subresources (27 of the 35 records run 96 logged in frame 900, most of them one subresource) is recorded as read (first-draw PR R) and, since §12.4 step 125, applied to the mips, slices and planes it names, as the host keeps a state for each and the host writes the texture's counts of them into the copied record's padding; only the subresources a refused record names are left out of step, and only a range past the texture's end or of nothing is refused as `Unresolved::Range`, which names none and so leaves the whole texture out of step; a buffer group (type 2) whose 1 to 16 records of 0x28 bytes (the PC `D3D12_BUFFER_BARRIER`) each name a host resource object is recorded as `Command::BufferBarrier` and applied as nothing, as the host keeps no state for title buffers, counted `Hatch::BufferBarrierSkipped` once per record (run 143: one unserved buffer group at frame 300 put every resource out of step and refused 11,235 draws); a record from layout undefined (0xffffffff; run 153 logged it with the discard flag, 1, the only other flag taken) moves the host texture from the state the resolver holds it in (`HostBarrier::Discard`) and brings an out-of-step resource back in step; layouts 5, 7 and 8 map to depth read, copy source and copy dest; since §12.4 step 83 layout 0x13 (the direct queue's generic read) maps to every read state the texture can be in, and a record to undefined asks the host nothing; a texture group holds up to 32 records (run 153 logged 31); a call holds 1 to 4 groups (run 157 logged a buffer group then a texture group in one call), each texture group recorded as its own `Command::Barrier`; global groups and every other form stay unserved and mark the list; layout 0x1f stays refused and counted until a later PR |
@@ -877,6 +879,7 @@ still not served until its call site is read (§9.2 item 1). From slot 32 to
 | list 50 | PC 46 `OMSetRenderTargets` | **settled by run 62**: `(u32 count, *const CPU handle, BOOL single range, *const CPU handle or null)` | Served; call site read in run 63. The descriptors behind the handles are device 20 and 21 views (run 86: the handles a draw dump binds are ones those methods filled, and the barrier before the draw names their resources); their bytes are copied at the call. |
 | list 52 | PC 48 `ClearRenderTargetView` | **settled by run 62**: `(CPU handle by value, *const [f32; 4], u32 rects, *const RECT)`; **proven by run 68 call site** (no rectangles passed) | Served, whole-target form only; the descriptor's bytes are copied at the call, as slot 50's are. A call with rectangles. |
 | list 70, 72, 74, 75 | a meta command name (70), `BuildRaytracingAccelerationStructure` (72), `CopyRaytracingAccelerationStructure` (74), `SetPipelineState1` (75); run 177's call sites read 72 as a timestamp written to memory and 74 as a wait on a 64-bit value (served) | do not fit as logged; candidates like the rest. The title uses ray tracing: `bvh.rs` serves the prebuild sizes of its structure builder. | Call site and four calls. For 72 and 74: the bytes behind the pointers read as build inputs or as structure addresses. For 75: the object kind of the pointer. Call order in a frame. |
+| list 85, 86 | PC 16 and 17 `CopyTextureRegion`, `CopyResource` (the PC list ends at slot 85, whose method takes no such words) | the words of every call run 334 logged fit, and so do their locations' bytes; runs 327, 329 and 330 logged the same calls | Served (§12.4 step 128). The sizes and formats of the destinations, which the log does not hold. A call with a box or an offset. |
 | list 126, 131, 132, 142, 146 | none (the PC list ends at slot 85 in `windows` 0.61.3) | console only; 146 is served for the texture form (§9.2); run 88 read 146's call sites and records (§9.2); the buffer group is served as nothing (`Hatch::BufferBarrierSkipped`) and layout 0x1f stays refused and counted until a later PR; 131 and 132 are called at load only; 126 is called once a frame with a struct argument | Call site, bytes behind pointers, call order. For 146: what layout 0x1f and the buffer group mean, and whether the 3 unproven resources are host-made. |
 | queue 31 | none | console only; a few calls, all before the counted frames, on another queue and thread (run 60); the page mappings (§12.4 steps 60 and 60b): `(u32 batch count, *const batch, u64 registered range address, u32 its page count, u32 fifth)`, the u32 arguments low dwords of their words, the fifth 0 in every logged call and constant 0 at the one call site; a batch is 24 bytes, `u64` title GPU address (64 KiB aligned), `u32` record count and a padding dword, `u64` pointer to that many 12-byte records `[kind, first pool page, page count]`: kind 1 maps pool pages at the batch's cursor, kind 2 unmaps (its pool word 0); the cursor starts at the batch's address and moves on each record's count; **proven by the run's lines and the call site** (step 60b); the title does not read the answer | Served (step 60b), batch by batch, only in a GPU-visible range and off the pool. Kind 1 with a count above 1 is inferred (the title writes none). What the fifth argument means. |
 | queue 32 | none | console only; once a frame in run 58; the frame end (`trace::PRESENT_LIKE`), not a partner of queue 31 | Bytes behind both pointers. |
@@ -2457,12 +2460,14 @@ level and the taps its footprint asks for.
   (`gpu::loaded`), once for each view the title makes. A draw or dispatch
   that reads one counts `Hatch::TextureLoadAssumed`. It is no placeholder,
   though a made draw still counts one for its targets.
-- **Textures nothing wrote.** Only a store makes the texture of a resource
-  that was never a target; a read of one gets a null view, whose every channel
-  is 0, also one the T# fixes at 1. A draw or dispatch that reads a mip level,
-  or a slice of one, that no made draw drew to and no made draw or dispatch
-  stored to, or none since the title put the texture or a part of it in
-  unordered access, counts `Hatch::PlaceholderTexture`; an `image_sample`, `_b` or `_l` and an
+- **Textures nothing wrote.** Only a store, or a copy onto it (§12.4 step
+  128), makes the texture of a resource that was never a target; a read of one
+  gets a null view, whose every channel is 0, also one the T# fixes at 1. A
+  draw or dispatch that reads a mip level, or a slice of one, that no made draw
+  drew to and no made draw or dispatch stored to, and that was copied from no
+  such one, or none since the title put the texture or a part of it in
+  unordered access or a copy onto it was refused, counts
+  `Hatch::PlaceholderTexture`; an `image_sample`, `_b` or `_l` and an
   `image_load_mip` may read any level its T# names, every other access the
   first, and an atomic reads the texel it writes. One with an image not
   given counts as writing none, as its lanes may stop first.
@@ -8235,9 +8240,9 @@ compute, and drawn from what the waves exported.
     marked its list. At the end of that run slot 61 was the mark of 220,403
     refused draws, 124,910 direct and 5,796 indirect mesh dispatches among
     them, and of 8,703 refused dispatches. Those are upper bounds on the
-    work this gives back: a list keeps its first mark only (slots 75, 85 and
-    86 mark too, and slot 30 did until step 126), and the work may be refused
-    for its own reason next.
+    work this gives back: a list keeps its first mark only (slots 75, 85, 86
+    and 30 marked too then), and the work may be refused for its own reason
+    next.
     The rule: one command, no count buffer, an argument buffer this module
     made, and a signature whose only argument is type 0 or 1 is recorded as
     `Command::DrawIndirect`, with the buffer, the offset and which of the
@@ -11173,17 +11178,18 @@ compute, and drawn from what the waves exported.
      interpreter: 20 that load and 19 that store. Under Wine, over vkd3d-proton
      on a software Vulkan adapter, its 1,024 programs (before the join with
      steps 120 to 133), compiled by FXC, leave each wave as the interpreter
-     does, and the 82 that write the memory too; so do the 39 compiled by DXC. Two of the 39 were changed after that, for
-     the review's first two rules, and run again, with the parts of the corpus
-     that hold them; eight loads that share a function were run there by FXC.
-     As the corpus grew and FXC takes longer over it, its tests went from 8
-     parts to 12 (16 since the join with the steps after this one), and those
-     of the programs that write from 24 to 40 (60 since that join, as one of
-     the 40 took 252 s of CI's 300 with no shader compiled before). The tests
-     pass on WARP in Windows CI. Part 7 of the 16 first ran into CI's 300 s there, with no
-     shader compiled before: the new programs had moved two of step 121's into
-     it that summed fourteen pairs of doubles each, and FXC's time grows with
-     the square of the sums in a program. They are now programs of two pairs.
+     does, and the 82 that write the memory too; so do the 39 compiled by DXC.
+     Two of the 39 were changed after that, for the review's first two rules,
+     and run again, with the parts of the corpus that hold them; eight loads
+     that share a function were run there by FXC. As the corpus grew and FXC
+     takes longer over it, its tests went from 8 parts to 12 (16 since the
+     join with the steps after this one), and those of the programs that write
+     from 24 to 40 (60 since that join, as one of the 40 took 252 s of CI's
+     300 with no shader compiled before). The tests pass on WARP in Windows
+     CI. Part 7 of the 16 first ran into CI's 300 s there, with no shader
+     compiled before: the new programs had moved two of step 121's into it
+     that summed fourteen pairs of doubles each, and FXC's time grows with the
+     square of the sums in a program. They are now programs of two pairs.
      Nothing here was run on a real card. Not run in the game.
 
      **To read from the next run:** no stop should say `a typed buffer format
@@ -11847,6 +11853,92 @@ compute, and drawn from what the waves exported.
      123 and 125 may raise too; the pool chunks kept as `GPU-written`, 65 in
      run 334, and `ShaderStopped`, which the storing draws of step 130 may
      raise too.
+
+128. Built, the title's copies between textures: list slots 86,
+     `CopyResource`, and 85, `CopyTextureRegion`, the PC's slots 17 and 16.
+     Neither was served, so each call marked its list. At the end of run 334
+     slot 86 was the mark of 9,354 refused draws and 1,145 dispatches, and
+     slot 85 of 99 and 1,115. What they copied was lost too, and no count
+     said so.
+
+     Run 334 logged 8 calls of each, and runs 327, 329 and 330 the same ones.
+     Slot 86 copies a whole resource: three render targets of 2560x1440, one
+     level, formats 0x1d, 0x1c and 0x1c, each onto a texture last seen in the
+     shader read layout, and, three times to and fro, two textures of which
+     one is 256x256 in format 0x2a. Slot 85 copies subresources 0 to 7 of one
+     texture onto the same of another, each whole. The log does not say what
+     the destinations are, nor the textures of two more slot 86 calls, nor
+     which barriers stand around any of them.
+
+     The rule: a copy into a texture is made in command order between the
+     host's own textures, `CopyResource` for all of it and
+     `CopyTextureRegion` for one subresource. The list keeps what both
+     resources are, as it does for a target. Nothing is moved for the copy:
+     each subresource it copies from must be in the copy source state (layout
+     7, or the read layout 0x13, which has it) and each it copies onto in the
+     copy destination state (layout 8), where the title's own barriers put
+     them (step 125 keeps a state for each). Where the others are does not
+     matter, so a copy of one level is made while another is a target, and
+     one from a slice of a texture onto another slice of the same.
+
+     The destination's texture is made when it has none. The source's is not:
+     nothing the host made wrote it, so there is nothing to copy. What is
+     known of the texels goes with them: each level of the destination is then
+     written if the source's was, and otherwise a placeholder's, also where a
+     draw had written it before. A T# at the destination's address means the
+     destination from then on.
+
+     Refused by name, and logged with the size and format of both: a box, an
+     offset or rows in a buffer; two resources that differ in dimension, in
+     samples or in the size of what is copied; formats of two families; a
+     depth texture with another, or one subresource of one; a texture, or a
+     subresource of one, onto itself; a subresource out of range or of a
+     second plane (all `Unresolved::CopyForm`); a source with no host texture
+     (`CopySource`); a subresource copied from or onto that is out of step or
+     in another state (`Barrier`); and a copy after a mark (`Marked`), as the
+     lost call may have written its source.
+
+     A refused copy does not mark its list. It sets no state, so the work
+     after it is right but for what reads the destination, and that is taken
+     as not written, so a draw or dispatch that samples it counts
+     `Hatch::PlaceholderTexture`. As every made draw counts that one today,
+     the copy itself counts `Hatch::CopySkipped`, in a list that is reset
+     unexecuted too. A copy into a buffer, or to or from what is no live
+     resource, still marks: nothing else would say that its bytes are
+     missing. No switch.
+
+     Slot 85's source in run 334 has a barrier that names a part of it. Step
+     125 applies it, so those copies should be made. What stays: a clear does
+     not count as a write, so a copy of a texture only cleared is taken as a
+     placeholder's.
+
+     **Proof:** unit tested without the game: which calls are recorded and
+     which mark; the offset, box and location forms; each refusal above and
+     the order of those replay gives; the levels a copy names, of arrays and
+     3D textures too, and the subresources, of both planes of a depth texture;
+     that only those it copies must be in step; which copies get a line in the
+     log and what it says; and the counts, a reset's among them. On a software
+     adapter in a container: a whole copy of two levels, a copy of one level
+     into a smaller texture and the texels of both read back; one of a level
+     and one of a slice onto another of its texture, while the rest is in
+     other states, and their texels; the states; the levels written and not;
+     unordered access for a destination made by a copy, where the title allows
+     it; and the texture an address means. Each of these was seen failing with
+     its rule taken out. Not tested: the log's totals by reason. Not yet run
+     on WARP. Not run in the game.
+
+     **To read from the next run:** the `Marked by list slot` entries for 85
+     and 86: one that remains is a copy into a buffer, or to or from what is
+     no live resource, as the log does not say what two of slot 86's calls
+     copy. The `a texture copy made` and `a texture copy refused as` lines
+     give two textures once for each thing that became of a copy between them,
+     not once a level, up to 64 lines for each slot, with what both are, and
+     so settle whether the destinations are of the source's size. One refused
+     as `Barrier` gives the states of what is copied on each side, where a copy
+     needs ones with 0x800 in them for its source and 0x400 for its
+     destination: so it says in which layout the title copies, if not in 7 and
+     8. A texture out of step has a line of its own. And `texture copies
+     refused so far`, by reason.
 
 130. Built, the buffer stores of vertex programs. Run 334 made no host
      pipeline for 449 descriptions whose pixel reads an attribute the vertex

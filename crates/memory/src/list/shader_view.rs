@@ -191,6 +191,13 @@ pub(super) fn image_format(view: u32) -> Option<u32> {
     Some(format.image)
 }
 
+/// The family of DXGI `format`, whose formats D3D12 copies between texel by
+/// texel: its typeless one, or itself for a format that is not served.
+pub(super) fn family(format: u32) -> u32 {
+    let served = FORMATS.iter().find(|served| served.view == format);
+    served.map_or(format, |served| served.typeless)
+}
+
 /// Field offsets in the shader resource view description. The fields from
 /// 0x18 on are those of a 2D texture view, which does not use the union's
 /// last two dwords; the other dimensions' follow.
@@ -471,7 +478,7 @@ impl TextureView {
 
 /// The texture a [`TextureView`] is of, as the title's device call tells
 /// the GPU side: what a T# naming its address may mean.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Viewed {
     /// The resource object, by its address; 0 for none, a texture viewed at
     /// an address ([`Viewed::at_address`]).

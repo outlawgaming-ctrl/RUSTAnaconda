@@ -131,6 +131,15 @@
 //! barrier call that was not recorded ([`Command::LostBarrier`]) puts
 //! every resource out of step for good.
 //!
+//! A copy into a texture (slots 85 and 86, docs/shader-draw-form.md §12.4
+//! step 128) is handed to the host in command order as a [`TextureCopy`].
+//! It is refused by name after a mark, as the lost call may have written
+//! what it copies, of a form that is not served ([`Unresolved::CopyForm`]),
+//! and with a subresource it copies from or onto out of step; then the host's reasons. A refused
+//! one leaves the work after it alone, for it sets no state: the host is
+//! shown it ([`Host::refused_copy`]), so that what reads its destination
+//! can be counted.
+//!
 //! The vertex buffer views bound pass to the host in
 //! [`Draw::vertex_buffers`] (design vertex-fetch.md F7), for an indexed draw
 //! too, as the title gave them: the resolver checks them against the
@@ -142,6 +151,7 @@ use super::barrier::{
     host_barrier, layout_state, BufferEntry, HostBarrier, PartCounts, Parts, TextureBarrier,
     BUFFER_ENTRY_BYTES, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, TEXTURE_BARRIERS_MAX,
 };
+use super::copy::TextureCopy;
 use super::indirect::{
     Argument, Freshness, StaledBy, Staler, ViewWrite, Writer, Writes, Written, WrittenCounts,
 };
@@ -169,10 +179,9 @@ pub const VIEWPORT_BOUNDS_MIN: i32 = -32768;
 /// The highest viewport edge D3D12 takes (`D3D12_VIEWPORT_BOUNDS_MAX`).
 pub const VIEWPORT_BOUNDS_MAX: i32 = 32767;
 
-/// Why a recorded draw, clear, dispatch or barrier was not made. One
-/// reason each:
-/// the first the decode finds, in this order, then the first the host
-/// gives.
+/// Why a recorded draw, clear, dispatch, barrier or texture copy was not
+/// made. One reason each: the first the decode finds, in this order, then
+/// the first the host gives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Unresolved {
     /// A list call before it was not recorded (the draw dump names its
@@ -302,7 +311,8 @@ pub enum Unresolved {
     /// A barrier record whose layouts have no host state
     /// ([`host_barrier`]).
     Layout,
-    /// A barrier record whose resource the host names no resource for.
+    /// A barrier record whose resource the host names no resource for, or a
+    /// texture copy one of whose textures it did not make.
     Resource,
     /// A barrier record whose subresource range is not inside its texture,
     /// or is of no slice or plane ([`Parts::of_range`]): what it meant to
@@ -310,7 +320,9 @@ pub enum Unresolved {
     Range,
     /// A draw or clear while a subresource of its target is out of step
     /// ([`Stale`]): it may be in an unknown state. Or a barrier record on
-    /// out-of-step subresources whose layout after has no host state.
+    /// out-of-step subresources whose layout after has no host state. Or a
+    /// texture copy with a subresource it copies from or onto out of step,
+    /// or in a state D3D12 copies none from or to.
     Barrier,
     /// The pipeline's render target formats, their count or its sample
     /// count differ from the bound views' or their resources', or its
@@ -398,6 +410,13 @@ pub enum Unresolved {
     /// loss followed ([`super::resolve::mesh_fault_guard`]), refused while
     /// the guard is on (docs/shader-draw-form.md §12.4 step 64).
     MeshFaultGuard,
+    /// A texture copy (slot 85 or 86) of a form replay does not make
+    /// ([`super::copy::CopyRefusal`], docs/shader-draw-form.md §12.4 step
+    /// 128).
+    CopyForm,
+    /// A texture copy from a resource the host has no texture of: nothing
+    /// it made wrote it, so there are no texels to copy (§12.4 step 128).
+    CopySource,
     /// This GPU replays nothing, or a host graphics call failed (logged).
     Host,
 }
@@ -463,6 +482,8 @@ impl Unresolved {
         Unresolved::MeshNotBound,
         Unresolved::MeshGroups,
         Unresolved::MeshFaultGuard,
+        Unresolved::CopyForm,
+        Unresolved::CopySource,
         Unresolved::Host,
     ];
 }
@@ -690,6 +711,11 @@ pub struct Executed {
     /// before (`Hatch::BarrierFromHostState`, docs/shader-draw-form.md
     /// §12.4 step 57).
     pub barriers_from_host_state: u64,
+    /// Texture copies (slots 85 and 86) the host made.
+    pub copies_made: u64,
+    /// Texture copies not made, by reason (`Hatch::CopySkipped`,
+    /// docs/shader-draw-form.md §12.4 step 128).
+    pub copies_refused: Tally,
     /// Made draws whose launch SGPRs are filled in part by assumption: the
     /// primitive mask's SGPR (`Hatch::ShaderApproximate`, §9.9 step 8).
     pub draws_approximate: u64,
@@ -1016,6 +1042,8 @@ impl Executed {
             .add_count(Unresolved::Host, self.clears_made);
         self.barriers_refused
             .add_count(Unresolved::Host, self.barriers_made);
+        self.copies_refused
+            .add_count(Unresolved::Host, self.copies_made);
         self.dispatches_refused
             .add_count(Unresolved::Host, self.dispatches_made);
         // Every made mesh draw launched assumed waves; the indirect ones
@@ -1032,6 +1060,7 @@ impl Executed {
         self.draws_waited = 0;
         self.clears_made = 0;
         self.barriers_made = 0;
+        self.copies_made = 0;
         self.barriers_from_host_state = 0;
         self.draws_approximate = 0;
         self.draws_fetch_assumed = 0;
@@ -1885,7 +1914,8 @@ impl FirstMeshIndirects {
     }
 }
 
-/// What makes decoded draws, clears and barriers on a GPU, or says why not.
+/// What makes decoded draws, clears, barriers and texture copies on a GPU, or
+/// says why not.
 pub trait Host {
     /// Makes `draw`.
     fn draw(&mut self, draw: &Draw) -> Result<Made, Unresolved>;
@@ -1901,6 +1931,13 @@ pub trait Host {
     fn opened_unordered(&mut self, _resource: u64) {}
     /// Makes `clear`.
     fn clear_depth_stencil(&mut self, clear: &DepthStencilClear) -> Result<(), Unresolved>;
+    /// Makes `copy`, which has no [`TextureCopy::refusal`].
+    fn copy_texture(&mut self, _copy: &TextureCopy) -> Result<(), Unresolved> {
+        Err(Unresolved::Host)
+    }
+    /// Sees `copy`, which replay or the host refused as `why`: its
+    /// destination does not hold what the title copied there.
+    fn refused_copy(&mut self, _copy: &TextureCopy, _why: Unresolved) {}
     /// Makes `dispatch`. No host makes one yet (compute replay plan C4):
     /// by default it is refused as [`Unresolved::Compute`].
     fn dispatch(&mut self, _dispatch: &ComputeDispatch<'_>) -> Result<MadeDispatch, Unresolved> {
@@ -2075,8 +2112,9 @@ impl Host for Refuses {
     }
 }
 
-/// What a GPU that replays nothing makes of `lists`: every draw, clear and
-/// barrier that decodes whole is refused for [`Unresolved::Host`].
+/// What a GPU that replays nothing makes of `lists`: every draw, clear,
+/// barrier and texture copy that decodes whole is refused for
+/// [`Unresolved::Host`].
 pub fn refuse_all(lists: &[&Recording]) -> Executed {
     replay(lists, &mut Refuses, &mut Stale::default())
 }
@@ -2117,9 +2155,9 @@ impl Frame {
 }
 
 /// Replays `lists` in order on `host` and counts what became of each draw,
-/// clear and barrier. Each list starts with nothing bound: a D3D12 list
-/// inherits no state from another. `stale` carries which resources are out
-/// of step from the executes before, and is updated for the next.
+/// clear, barrier and texture copy. Each list starts with nothing bound: a
+/// D3D12 list inherits no state from another. `stale` carries which resources
+/// are out of step from the executes before, and is updated for the next.
 pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> Executed {
     let mut executed = Executed::default();
     for recording in lists {
@@ -2320,6 +2358,18 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                 }
                 Command::Barrier(span) => {
                     apply_barriers(recording, span, host, stale, &mut executed)
+                }
+                Command::CopyTexture { copied, textures } => {
+                    let bytes = recording.bytes(textures);
+                    let copy = bytes.and_then(|bytes| TextureCopy::of(bytes, copied));
+                    let made = copy.ok_or(Unresolved::Payload).and_then(|copy| {
+                        let made = copy_made(&copy, marked, stale, host);
+                        made.inspect_err(|&why| host.refused_copy(&copy, why))
+                    });
+                    match made {
+                        Ok(()) => executed.copies_made += 1,
+                        Err(why) => executed.copies_refused.add(why),
+                    }
                 }
                 Command::BufferBarrier { records, entries } => {
                     match buffer_entries(recording, records, entries) {
@@ -2808,8 +2858,9 @@ fn buffer_entries(recording: &Recording, records: u32, span: Span) -> Option<Vec
         .collect()
 }
 
-/// A target's resource object and subresources ([`Target::parts`]).
-type TargetParts = (u64, Option<Parts>);
+/// A target's resource object and subresources ([`Target::parts`]), or a
+/// texture copy's source's or destination's.
+pub(super) type TargetParts = (u64, Option<Parts>);
 
 /// Those of `target`, in the planes `cleared` names when it is cleared.
 fn target_parts(target: &Target, cleared: Option<u8>) -> TargetParts {
@@ -2831,6 +2882,23 @@ fn in_step<T>(
 /// `draw`, unless a render or depth target of it is out of step.
 fn draw_in_step(stale: &Stale, draw: Draw) -> Result<Draw, Unresolved> {
     in_step(stale, draw.target_parts(), draw)
+}
+
+/// Has `host` make `copy`, a command that is `marked` or not.
+fn copy_made(
+    copy: &TextureCopy,
+    marked: bool,
+    stale: &Stale,
+    host: &mut dyn Host,
+) -> Result<(), Unresolved> {
+    if marked {
+        return Err(Unresolved::Marked);
+    }
+    if copy.refusal().is_some() {
+        return Err(Unresolved::CopyForm);
+    }
+    in_step(stale, copy.parts(), ())?;
+    host.copy_texture(copy)
 }
 
 /// Hands each barrier record in `span` to `host`, in order, counts what
@@ -3299,8 +3367,10 @@ mod tests {
     }
 
     use super::super::barrier::{tests::record, ALL_SUBRESOURCES};
+    use super::super::copy::Copied;
     use super::super::fixtures::{compute, indexed, le};
     use super::super::resolve::dispatch_sgprs;
+    use super::super::shader_view::Viewed;
     use super::super::table::named_view;
     use super::super::target::fixture::{
         depth_desc, entry, render_target_desc, texture_desc, COLOR_FORMAT, DEPTH_FORMAT,
@@ -3500,7 +3570,8 @@ mod tests {
         /// Each refused indirect mesh dispatch it was shown: its reason and
         /// what came before it.
         mesh_indirects: Vec<(Unresolved, Vec<Before>)>,
-        /// Every call, in order: "draw", "mesh", "clear" or "barrier".
+        /// Every call, in order: "draw", "mesh", "clear", "barrier" or
+        /// "copy".
         calls: Vec<&'static str>,
         draw_answers: Vec<Result<Made, Unresolved>>,
         clear_answers: Vec<Result<(), Unresolved>>,
@@ -3560,6 +3631,12 @@ mod tests {
         queries: Vec<(Query, Option<bool>)>,
         /// How many results of each resolve it knows.
         known_results: u64,
+        /// Each texture copy it was asked for.
+        copies: Vec<TextureCopy>,
+        /// What it refuses each texture copy for, if anything.
+        copy_refused: Option<Unresolved>,
+        /// Each refused texture copy it was shown.
+        refused_copies: Vec<(TextureCopy, Unresolved)>,
     }
 
     impl Host for Fake {
@@ -3573,6 +3650,16 @@ mod tests {
 
         fn resolve_queries(&mut self, resolve: &Resolve) -> u64 {
             u64::from(resolve.count) - self.known_results
+        }
+
+        fn copy_texture(&mut self, copy: &TextureCopy) -> Result<(), Unresolved> {
+            self.calls.push("copy");
+            self.copies.push(*copy);
+            self.copy_refused.map_or(Ok(()), Err)
+        }
+
+        fn refused_copy(&mut self, copy: &TextureCopy, why: Unresolved) {
+            self.refused_copies.push((*copy, why));
         }
 
         fn draw(&mut self, draw: &Draw) -> Result<Made, Unresolved> {
@@ -4766,6 +4853,142 @@ mod tests {
         assert_eq!(host.barriers, [transition(0x4, 0xc0)]);
         assert_eq!(executed.barriers_made, 1);
         assert_eq!(executed.draws_refused.of(Unresolved::Marked), 1);
+    }
+
+    /// A copy of all of [`RESOURCE`] onto [`DEPTH_RESOURCE`], which are
+    /// textures of one form here.
+    fn texture_copy() -> TextureCopy {
+        let of = |resource| Viewed {
+            resource,
+            address: resource << 8,
+            desc: texture_desc(COLOR_FORMAT, 1, 1).try_into().unwrap(),
+        };
+        TextureCopy {
+            dst: of(DEPTH_RESOURCE),
+            src: of(RESOURCE),
+            copied: Copied::Whole,
+        }
+    }
+
+    fn push_copy(r: &mut Recording, copy: &TextureCopy) {
+        let textures = TextureCopy::recorded(&copy.dst, &copy.src).unwrap();
+        let textures = r.copy(&textures).unwrap();
+        r.push(Command::CopyTexture {
+            copied: copy.copied,
+            textures,
+        });
+    }
+
+    #[test]
+    fn a_texture_copy_is_handed_to_the_host_in_command_order() {
+        let copy = texture_copy();
+        let mut r = bound();
+        r.push(DRAW);
+        push_copy(&mut r, &copy);
+        r.push(DRAW);
+        let mut host = Fake::default();
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(host.calls, ["draw", "copy", "draw"]);
+        assert_eq!(host.copies, [copy]);
+        assert_eq!((executed.copies_made, executed.draws_made), (1, 2));
+        assert_eq!(executed.copies_refused.total(), 0);
+        assert!(host.refused_copies.is_empty());
+        assert_eq!(r.texture_copies(), 1);
+        // A host that failed to submit made none of them.
+        let failed = executed.host_failed();
+        assert_eq!(failed.copies_made, 0);
+        assert_eq!(failed.copies_refused.of(Unresolved::Host), 1);
+    }
+
+    #[test]
+    fn a_refused_texture_copy_is_shown_and_leaves_the_work_after_it_alone() {
+        // Why the copy of a list is refused, which is marked before it or
+        // not, with the resource `left` out of step and the host refusing
+        // for `host`; and whether the host was asked.
+        let refused = |copy: TextureCopy, mark, left: Option<u64>, host| {
+            let mut r = bound();
+            if mark {
+                r.mark(UNSERVED);
+            }
+            push_copy(&mut r, &copy);
+            r.push(DRAW);
+            let mut stale = Stale::default();
+            if let Some(left) = left {
+                let mut r = Recording::new();
+                let other = r.copy(&record(left, [6, 0x1f])).unwrap();
+                r.push(Command::Barrier(other));
+                super::replay(&[&r], &mut Fake::default(), &mut stale);
+            }
+            let mut host = Fake {
+                copy_refused: host,
+                ..Fake::default()
+            };
+            let executed = super::replay(&[&r], &mut host, &mut stale);
+            let [(shown, why)] = host.refused_copies[..] else {
+                panic!("{:?}", host.refused_copies);
+            };
+            assert_eq!(shown, copy);
+            assert_eq!(
+                (executed.copies_made, executed.copies_refused.total()),
+                (0, 1)
+            );
+            assert_eq!(executed.copies_refused.of(why), 1);
+            let later = !mark && left != Some(RESOURCE);
+            assert_eq!(executed.draws_made, u64::from(later));
+            (why, host.copies.len())
+        };
+        let copy = texture_copy();
+        let part = TextureCopy {
+            copied: Copied::Part,
+            ..copy
+        };
+        let (src, dst) = (Some(copy.src.resource), Some(copy.dst.resource));
+        let host = Some(Unresolved::CopySource);
+        assert_eq!(
+            refused(copy, false, None, host),
+            (Unresolved::CopySource, 1)
+        );
+        assert_eq!(refused(copy, false, src, host), (Unresolved::Barrier, 0));
+        assert_eq!(refused(copy, false, dst, host), (Unresolved::Barrier, 0));
+        assert_eq!(refused(part, false, src, host), (Unresolved::CopyForm, 0));
+        assert_eq!(refused(part, true, src, host), (Unresolved::Marked, 0));
+    }
+
+    #[test]
+    fn a_texture_copy_asks_that_the_subresources_it_copies_alone_are_in_step() {
+        let desc = texture_desc(COLOR_FORMAT, 1, 2).try_into().unwrap();
+        let copy = texture_copy();
+        let [first, second] = [copy.dst, copy.src].map(|of| Viewed { desc, ..of });
+        let copy = |[dst, src]: [Viewed; 2], copied| TextureCopy { dst, src, copied };
+        let ways = [[first, second], [second, first]];
+        let one = |mip| Copied::One { dst: mip, src: mip };
+        let mut r = Recording::new();
+        // The second mip of RESOURCE, out of step.
+        let left = r.copy(&mip(1, [6, 0x1f])).unwrap();
+        r.push(Command::Barrier(left));
+        for way in ways {
+            for copied in [one(0), one(1), Copied::Whole] {
+                push_copy(&mut r, &copy(way, copied));
+            }
+        }
+        let mut host = Fake::default();
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(host.copies, ways.map(|way| copy(way, one(0))));
+        assert_eq!(executed.copies_refused.of(Unresolved::Barrier), 4);
+    }
+
+    #[test]
+    fn a_texture_copy_whose_resources_are_not_whole_is_refused_as_its_payload() {
+        let mut r = Recording::new();
+        let textures = r.copy(&[0; 8]).unwrap();
+        r.push(Command::CopyTexture {
+            copied: Copied::Whole,
+            textures,
+        });
+        let mut host = Fake::default();
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(executed.copies_refused.of(Unresolved::Payload), 1);
+        assert!(host.copies.is_empty() && host.refused_copies.is_empty());
     }
 
     #[test]

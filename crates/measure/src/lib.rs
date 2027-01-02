@@ -172,7 +172,10 @@ pub enum Hatch {
     ShaderStopped,
     /// A copy skipped because a target used a stand-in format, or a
     /// captured frame whose shown target could not be read back (not one
-    /// 8-bit RGBA sample, or a host failure; first-draw PR L).
+    /// 8-bit RGBA sample, or a host failure; first-draw PR L), or a copy
+    /// into a texture of the title (list slots 85 and 86) not made: what its
+    /// destination holds is then counted as `PlaceholderTexture` by each
+    /// read (docs/shader-draw-form.md §12.4 step 128).
     CopySkipped,
     /// A CPU read of GPU-written memory that was not read back.
     ReadbackDropped,
