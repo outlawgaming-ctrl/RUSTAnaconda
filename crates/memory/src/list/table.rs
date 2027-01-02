@@ -307,17 +307,26 @@ impl WriteTargets {
     /// name the buffer the title's GPU writes through it. A texture's view
     /// is noted as not served too, though its T# is written: the T# does
     /// not say that it is written (docs/shader-draw-form.md §12.4 step 83).
-    /// "Not served" below holds both.
+    /// "Not served" below holds both. A served one takes away the note of
+    /// either kind, as [`Self::read_view_created`]'s does: only the last view
+    /// created there is in the descriptor (step 122).
     // Every unserved descriptor copy notes its destinations here too, so
     // a copy of an unserved descriptor is unserved where it lands
     // (§12.4 step 40). shortcut: a copy into no heap the device made
     // notes only its first destination; upgrade when copies are served.
     pub fn view_created(&mut self, descriptor: u64, served: bool) {
         if served {
-            self.unserved_views.remove(&descriptor);
+            self.served(descriptor);
         } else {
             self.unserved_views.insert(descriptor);
         }
+    }
+
+    /// Takes away what was noted of the view that `descriptor` held before
+    /// the one now made there.
+    fn served(&mut self, descriptor: u64) {
+        self.unserved_views.remove(&descriptor);
+        self.unserved_reads.remove(&descriptor);
     }
 
     /// Notes a buffer or shader-resource view creation into the
@@ -330,7 +339,7 @@ impl WriteTargets {
     // copies are noted through view_created.
     pub fn read_view_created(&mut self, descriptor: u64, served: bool) {
         if served {
-            self.unserved_reads.remove(&descriptor);
+            self.served(descriptor);
         } else {
             self.unserved_reads.insert(descriptor);
         }
@@ -1025,6 +1034,8 @@ mod tests {
     use super::*;
     use crate::list::fixtures::compute;
     use crate::list::replay::DISPATCHES_LOGGED_EACH;
+    use crate::list::shader_view::Shape;
+    use crate::list::view::NullView;
     use anaconda_pipeline::launch::{NO_SLOTS_NAMED, ROOT_PARAMETERS, WRITE_SLOT_TABLES};
     use anaconda_wave::memory::RAW_BOUNDED;
 
@@ -1447,6 +1458,21 @@ mod tests {
             assert_eq!(slot.unknown_slots, past_read, "{words:x?}");
             assert_eq!(slot.writes_through(SLOT_4), Some(Vec::new()), "{words:x?}");
         }
+        // So do the views of no resource the host makes, which no record
+        // stands for: a buffer's, and a texture's, whose T# is no buffer's
+        // descriptor (§12.4 step 122).
+        for (null, no_bytes) in [
+            (NullView::Buffer, true),
+            (NullView::Image(Shape::Plane), false),
+        ] {
+            let slot = read(&with_slot(&bytes, 4, &null.descriptor()), &targets);
+            let held = &slot.descriptors.as_ref().unwrap()[4];
+            assert_eq!(held.names_no_bytes(), no_bytes, "{null:?}");
+            assert_eq!(held.recorded(), None, "{null:?}");
+            assert_eq!(slot.unknown_slots, past_read, "{null:?}");
+            assert_eq!(slot.writes_through(SLOT_4), Some(Vec::new()), "{null:?}");
+            assert_eq!(slot.read_only_in(SLOT_4), None, "{null:?}");
+        }
         let one_record = read(&no_records([0x124, 0, 1, 0], 0), &targets);
         assert!(!one_record.descriptors.as_ref().unwrap()[4].names_no_bytes());
         assert_eq!(one_record.writes_through(SLOT_4), None);
@@ -1722,6 +1748,35 @@ mod tests {
             false,
         );
         assert_eq!(part.descriptors.as_ref().map(Vec::len), Some(1));
+    }
+
+    /// What this proves: a view made over a slot takes away the note of the
+    /// one the slot held before, of either kind, so a view of no resource over
+    /// a texture's unordered one is no slot unserved and hides no write, and
+    /// the texture's over it is one again.
+    #[test]
+    fn a_served_view_takes_away_the_note_of_the_one_before_it() {
+        type Created = fn(&mut WriteTargets, u64, bool);
+        let (unordered, read): (Created, Created) =
+            (WriteTargets::view_created, WriteTargets::read_view_created);
+        let null = table_bytes(&[NullView::Image(Shape::Plane).descriptor().to_vec()]);
+        for before in [unordered, read] {
+            for after in [unordered, read] {
+                let mut targets = WriteTargets::default();
+                before(&mut targets, 0xabc0, false);
+                let noted = |targets: &WriteTargets| {
+                    let table = TableRead::of(0, 0xabc0, Some(&null), targets, false);
+                    (table.slot_unserved(0), table.writes_through(SlotMask(1)))
+                };
+                assert!(noted(&targets).0);
+                after(&mut targets, 0xabc0, true);
+                assert_eq!(noted(&targets), (false, Some(Vec::new())));
+                // And a slot beside it keeps its own.
+                before(&mut targets, 0xabc0, false);
+                after(&mut targets, 0xabc0 + DESCRIPTOR_BYTES as u64, true);
+                assert!(noted(&targets).0);
+            }
+        }
     }
 
     #[test]

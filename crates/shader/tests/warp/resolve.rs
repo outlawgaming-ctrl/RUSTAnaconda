@@ -65,7 +65,7 @@ use anaconda_memory::list::target::ALLOW_UNORDERED_ACCESS;
 use anaconda_memory::list::view::fixture::{
     shader_resource_desc, unordered_desc, R32_TYPELESS, UNORDERED_RAW,
 };
-use anaconda_memory::list::view::{BufferView, DESCRIPTOR_BYTES};
+use anaconda_memory::list::view::{BufferView, NullView, DESCRIPTOR_BYTES};
 use anaconda_memory::list::{
     self as recorded, Command, IndexBuffer, IndexFormat, Recording, Topology, VertexBuffer,
     ViewHeap, DISPATCH_GROUPS_MAX,
@@ -2400,7 +2400,9 @@ fn counted(executed: Executed) -> (u64, u64, u64) {
 /// image and to two layers of an array, a thread to each texel, and the next
 /// one reads every thread's own back. One that reads another level, or a
 /// layer further on, reads what is there, the 0 this test wrote, and is
-/// counted as a placeholder's. On WARP.
+/// counted as a placeholder's. With the title's view of no resource there
+/// (step 122) a store lands nowhere, the image keeping its texels, and a load
+/// reads 0, and no placeholder's. On WARP.
 #[test]
 fn a_dispatch_stores_to_an_image_of_each_shape_and_the_next_reads_it() {
     let _turn = turn();
@@ -2496,6 +2498,18 @@ fn a_dispatch_stores_to_an_image_of_each_shape_and_the_next_reads_it() {
         assert_eq!(sum(), all, "{shape:?}");
         assert_eq!(counted(title.execute(&apart)), (1, 1, 0), "{shape:?}");
         assert_eq!(sum(), all + left, "{shape:?}");
+
+        // In the places of the T# stored to and of the last one read.
+        for place in [0, 2] {
+            let (null, at) = (shape.null(), IMAGES_IN_TABLE + place * T_BYTES);
+            let at = (table + at as u64) as *mut u32;
+            // SAFETY: the place lies in the table, which no list now uses.
+            unsafe { std::ptr::copy_nonoverlapping(null.as_ptr(), at, null.len()) };
+        }
+        let storing = dispatch_list(0, Some(table), [1, 1, 1]);
+        let executed = title.execute_all(&[&storing, &reading, &apart]);
+        assert_eq!(counted(executed), (3, 0, 0), "{shape:?}");
+        assert_eq!(sum(), 2 * all + left, "{shape:?}");
     }
 }
 
@@ -3837,7 +3851,8 @@ const VIEW_LOADS: &[u32] = &[
 /// a dispatch their regions, and its waves read each element in the view's
 /// format from the view's first one on, and 0 past its last. A program
 /// that stores through such a view is refused, and the buffer keeps its
-/// bytes.
+/// bytes. In the place of each view one of no resource (step 122) reads 0
+/// and keeps no store, with no region for it and no stop.
 #[test]
 fn a_dispatch_reads_a_typed_and_a_structured_shader_view() {
     const R8_UINT: u32 = 62;
@@ -3947,6 +3962,18 @@ fn a_dispatch_reads_a_typed_and_a_structured_shader_view() {
         assert_eq!(lane, [typed, structured], "lane {n}");
     }
     assert!(rest.iter().all(|&d| d == STORE_PATTERN));
+    let null = NullView::Buffer.descriptor();
+    for (views, left) in [
+        ([views[0], null, null], vec![0; lanes.len()]),
+        ([null, views[1], views[2]], vec![STORE_PATTERN; lanes.len()]),
+    ] {
+        target.fill(STORE_PATTERN);
+        write_table(table, &views);
+        assert_eq!(execute(0), executed);
+        let written = dwords_at(target.address(), ALLOCATION_BYTES);
+        assert_eq!(written[..lanes.len()], left);
+        assert!(written[lanes.len()..].iter().all(|&d| d == STORE_PATTERN));
+    }
     let after = dwords_at(source.address(), ALLOCATION_BYTES);
     assert!(after.iter().flat_map(|d| d.to_le_bytes()).eq(bytes));
 }

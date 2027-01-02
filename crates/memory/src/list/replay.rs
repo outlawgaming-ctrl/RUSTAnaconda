@@ -7241,6 +7241,44 @@ mod tests {
         }
     }
 
+    /// What this proves: a store slot holding a view of no resource names no
+    /// write, so the dispatch is made and not refused as a store through a
+    /// read-only view, and one that is refused or stops leaves no buffer
+    /// stale; the same bytes left by a creation the host did not serve leave
+    /// every open one stale.
+    #[test]
+    fn a_dispatch_that_stores_through_a_null_view_writes_nothing() {
+        use super::super::shader_view::Shape;
+        use super::super::table::{TableRead, WriteTargets, DESCRIPTORS_READ};
+        use super::super::view::{NullView, DESCRIPTOR_BYTES};
+        const STORE_SLOT: u16 = 4;
+        let at = usize::from(STORE_SLOT) * DESCRIPTOR_BYTES;
+        let slots = write_slots([(0, 1 << STORE_SLOT)]);
+        let mut unserved = WriteTargets::new();
+        unserved.view_created(0xabc0 + at as u64, false);
+        for null in [NullView::Buffer, NullView::Image(Shape::Plane)] {
+            let replayed = |targets, form, stops| {
+                let mut bytes = [0; DESCRIPTORS_READ * DESCRIPTOR_BYTES];
+                bytes[at..at + DESCRIPTOR_BYTES].copy_from_slice(&null.descriptor());
+                let read = TableRead::of(0, 0xabc0, Some(&bytes), targets, false);
+                let r = written_through_slots(named_writer(form), slots, vec![read], 1);
+                let mut host = Fake {
+                    stop_answers: vec![stops],
+                    ..making([3, 1, 1])
+                };
+                let made = replay(&[&r], &mut host).dispatches_made;
+                (made, host.staled.len() + host.every_open.len())
+            };
+            let served = &WriteTargets::new();
+            // The storing dispatch, and the indirect one after it.
+            assert_eq!(replayed(served, ComputeForm::Waves, false), (2, 0));
+            assert_eq!(replayed(served, ComputeForm::Waves, true), (2, 0));
+            assert_eq!(replayed(served, ComputeForm::Undescribed, false), (1, 0));
+            let (_, staled) = replayed(&unserved, ComputeForm::Waves, true);
+            assert_eq!(staled, 2, "{null:?}: both open buffers");
+        }
+    }
+
     /// Write slots of `masks` (a table's index and its mask), none
     /// elsewhere.
     fn write_slots(masks: impl IntoIterator<Item = (usize, u64)>) -> WriteSlots {

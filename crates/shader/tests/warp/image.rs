@@ -7,6 +7,7 @@ use super::draw::{texture_of, texture_of_levels, Readback};
 use super::{image_root_signature, run, run_writing, turn, Compiled};
 use crate::corpus::image::address::check_addresses;
 use crate::corpus::image::integer::check_integers;
+use crate::corpus::image::null::check_nulls;
 use crate::corpus::image::{
     check_compares, check_images, check_shapes, every_step, every_store, Access, Run, ACCESSES,
 };
@@ -17,7 +18,7 @@ use anaconda_harness::require_gpu;
 use anaconda_rdna::Wave;
 use anaconda_shader::{give_images, lower_compute, Region, IMAGES_READ, IMAGES_STORED, PROFILE};
 use anaconda_wave::fetch::{unorm8, UNORM8_MAX};
-use anaconda_wave::image::{Image, Shape, Texture, CHANNELS, STORED_FORMATS};
+use anaconda_wave::image::{null_shape, Image, Shape, Texture, CHANNELS, STORED_FORMATS};
 use anaconda_wave::{Wave64, LANES};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -354,6 +355,16 @@ fn every_access_of_whole_numbers_leaves_each_wave_of_32_lanes_as_the_interpreter
     every_image_access_leaves_waves_of(Wave::Wave32, check_integers);
 }
 
+#[test]
+fn every_access_through_a_null_view_leaves_each_wave_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave64, check_nulls);
+}
+
+#[test]
+fn every_access_through_a_null_view_leaves_each_wave_of_32_lanes_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave32, check_nulls);
+}
+
 /// Every image access `check` runs leaves each wave of size `wave`, and the
 /// image, as the interpreter does.
 fn every_image_access_leaves_waves_of(wave: Wave, check: impl FnOnce(Wave, &mut Run)) {
@@ -375,7 +386,9 @@ fn every_image_access_leaves_waves_of(wave: Wave, check: impl FnOnce(Wave, &mut 
         // the test below's).
         let uses = lowered.images();
         let textures = uses.iter().zip(images).map(|(named, image)| {
-            image.map(|image| match Texture::of(image.t).last_level {
+            // A null view is bound as the host's own.
+            let image = image.filter(|image| null_shape(image.t).is_none())?;
+            Some(match Texture::of(image.t).last_level {
                 0 => bound(&gpu, image, named.stored, named.stored),
                 _ => of_levels(&gpu, image),
             })
@@ -424,9 +437,13 @@ fn every_image_access_leaves_waves_of(wave: Wave, check: impl FnOnce(Wave, &mut 
         )
         .try_into()
         .unwrap();
-        let images = images.iter().skip(read.len()).flatten();
-        let textures = stored.iter().filter_map(|viewed| viewed.texture.as_ref());
-        let left = textures.zip(images).map(|(texture, image)| {
+        let images = images.iter().skip(read.len());
+        let left = stored.iter().zip(images).filter_map(|(viewed, image)| {
+            let Some(texture) = &viewed.texture else {
+                // Nothing was there to store to.
+                return image.map(|image| image.texels.to_vec());
+            };
+            let image = image.expect("a texture of it");
             let left = Readback::of_state(&gpu, texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             let texels = left.into_iter();
             let t = Texture::of(image.t);
@@ -437,7 +454,7 @@ fn every_image_access_leaves_waves_of(wave: Wave, check: impl FnOnce(Wave, &mut 
             let mut before: Vec<_> = texels.collect();
             let named = before.split_off(before.len() - image.texels.len());
             assert_eq!(before, layers_before(&t, 0));
-            named
+            Some(named)
         });
         (states, left.collect())
     });

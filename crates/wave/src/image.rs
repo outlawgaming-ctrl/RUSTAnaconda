@@ -145,6 +145,15 @@
 //!
 //! `image_get_resinfo` reads no image, only the T# ([`ImageSize`]).
 //!
+//! A view of no resource, a null descriptor of Direct3D's, is a T# the host
+//! makes ([`Shape::null`]) over one texel of zeros, so a load, a sample and a
+//! gather of each texel it may name are the 0 the D3D11.3 spec asks for in
+//! every channel (§22.4.6, §22.4.15 to §22.4.18 and §7.18.17). A store
+//! through it writes nothing, as Microsoft's `CreateUnorderedAccessView` page
+//! has it, and its size is 0, its levels too (§22.4.14). An atomic through it
+//! is refused, its format not being 32_UINT: the spec has no rule for one. So
+//! is a compare, for its format too, which no program is seen to do.
+//!
 //! Assumed gathers: `image_gather4_l` and `image_gather4_l_o` of a 2D image,
 //! channel x only (dmask 0x1), run in a wave given an assumed result
 //! ([`Wave64::gather_assumed`]): each of the four texels gathered is that
@@ -356,6 +365,29 @@ impl Shape {
         Shape::ALL[self as usize].2
     }
 
+    /// The T# the host makes for a view of no resource of this shape: one
+    /// texel at address 0, its channels as they are, and [`NULL_MARK`], so
+    /// that no T# of a title's is it, one at address 0 included.
+    pub fn null(self) -> [u32; 8] {
+        let mut words = Texture {
+            base: 0,
+            format: FORMAT_8_8_8_8_UNORM,
+            width: 1,
+            height: 1,
+            depth: 1,
+            base_layer: 0,
+            dst_sel: [SEL_X, SEL_X + 1, SEL_X + 2, SEL_W],
+            base_level: 0,
+            last_level: 0,
+            sw_mode: 0,
+            kind: self.kind(),
+        }
+        .words();
+        let [.., mark] = &mut words;
+        *mark = NULL_MARK;
+        words
+    }
+
     /// How many coordinates an access names a texel by.
     pub fn coordinates(self) -> usize {
         match self {
@@ -372,6 +404,17 @@ impl Shape {
             _ => self.coordinates(),
         }
     }
+}
+
+/// The last dword of each [`Shape::null`]: the address of compression data,
+/// which a T# that says it has none gives no meaning to.
+const NULL_MARK: u32 = u32::from_le_bytes(*b"ANUL");
+
+/// The shape of the view of no resource that T# `words` are of
+/// ([`Shape::null`]), told by all of them; `None` for every other T#.
+pub fn null_shape(words: [u32; 8]) -> Option<Shape> {
+    let shape = Texture::of(words).shape();
+    shape.filter(|shape| shape.null() == words)
 }
 
 /// SGPRs a T# takes.
@@ -2110,28 +2153,33 @@ impl Wave64 {
     /// a T# of another type than a 2D image's, or whose last level comes
     /// before its base level, [`TEXTURE_FORM`]. Each active lane gets its
     /// level's sides, or 0 for both past the last level, and the number of
-    /// levels either way (the D3D11.3 spec's §22.4.14; the fields of the T# as
-    /// Mesa reads them, CREDITS.md).
+    /// levels either way, of which a null view ([`null_shape`]) has none (the
+    /// D3D11.3 spec's §22.4.14; the fields of the T# as Mesa reads them,
+    /// CREDITS.md).
     fn image_size(&mut self, size: &ImageSize) -> Result<(), Refusal> {
         if self.exec == 0 {
             return Ok(());
         }
-        let texture = Texture::of(std::array::from_fn(|i| self.sgprs[size.texture + i]));
+        let t = std::array::from_fn(|i| self.sgprs[size.texture + i]);
+        let texture = Texture::of(t);
         if texture.shape() != Some(Shape::Plane) || texture.last_level < texture.base_level {
             return Err(TEXTURE_FORM);
         }
-        let last = texture.last_level - texture.base_level;
+        let levels = match null_shape(t) {
+            Some(_) => 0,
+            None => texture.last_level + 1 - texture.base_level,
+        };
         let exec = self.exec;
         for lane in (0..LANES).filter(|lane| exec >> lane & 1 == 1) {
             let level = self.vgpr(size.level, lane);
-            let [width, height] = match level <= last {
+            let [width, height] = match level < levels {
                 true => [texture.width, texture.height]
                     .map(|sides| side(sides, texture.base_level + level)),
                 false => [0; 2],
             };
             let asked = (0..CHANNELS).filter(|c| size.dmask >> c & 1 == 1);
             for (i, c) in (0..).zip(asked) {
-                self.set_vgpr(size.vdata + i, lane, [width, height, 0, last + 1][c]);
+                self.set_vgpr(size.vdata + i, lane, [width, height, 0, levels][c]);
             }
         }
         Ok(())
@@ -2141,7 +2189,8 @@ impl Wave64 {
     /// texels in `format`: every active lane's texel, its channels from the
     /// data VGPRs and 0 where the dmask names none, each as the format holds
     /// it ([`Kept::stored`]), 0 in a channel it lacks; then those inside the
-    /// image are written, lane 0's first.
+    /// image are written, lane 0's first, and none of a null view's
+    /// ([`null_shape`]).
     fn image_store(
         &mut self,
         access: &ImageAccess,
@@ -2149,6 +2198,9 @@ impl Wave64 {
         format: u32,
     ) -> Result<(), Refusal> {
         let held = stored_channels(format)?;
+        if null_shape(self.images[given].t).is_some() {
+            return Ok(());
+        }
         let size = self.images[given].size(0);
         let mut writes: Vec<(Place, [u32; CHANNELS])> = Vec::new();
         for lane in (0..LANES).filter(|lane| self.exec >> lane & 1 == 1) {

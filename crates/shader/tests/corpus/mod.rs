@@ -256,6 +256,35 @@ pub const NO_RECORDS: &[u32] = &[
     ENDPGM,
 ];
 
+/// Stores, an atomic and loads of each kind through the buffer descriptor of
+/// a view of no resource (docs/shader-draw-form.md §12.4 step 122;
+/// `list::view`'s `NullView::Buffer`): no write lands, every channel reads 0,
+/// and so do the scalar load's dwords (see [`FLOWS`]).
+pub const NULL_BUFFER: &[u32] = &[
+    0xbe80_0380, // s_mov_b32 s0, 0
+    0xbe81_03ff, // s_mov_b32 s1, 0x40000
+    0x0004_0000,
+    0xbe82_0380, // s_mov_b32 s2, 0
+    0xbe83_03ff, // s_mov_b32 s3, 0x11014004
+    0x1101_4004,
+    0x3602_00bf, // v_and_b32 v1, 63, v0
+    0xe010_2000, // buffer_store_format_x v4, v1, s[0:3], 0 idxen
+    0x8000_0401,
+    0xe070_1000, // buffer_store_dword v4, v1, s[0:3], 0 offen
+    0x8000_0401,
+    0xe0c8_2000, // buffer_atomic_add v6, v1, s[0:3], 0 idxen
+    0x8000_0601,
+    0xe00c_2000, // buffer_load_format_xyzw v[4:7], v1, s[0:3], 0 idxen
+    0x8000_0401,
+    0xe038_1000, // buffer_load_dwordx4 v[8:11], v1, s[0:3], 0 offen
+    0x8000_0801,
+    0xe8a1_2000, // tbuffer_load_format_xy v[12:13], v1, s[0:3], 0 format:[BUF_FMT_32_UINT] idxen
+    0x8000_0c01,
+    0xf428_0200, // s_buffer_load_dwordx4 s[8:11], s[0:3], 0x0
+    0xfa00_0000,
+    ENDPGM,
+];
+
 /// A bounded descriptor of 12 bytes whose base is 0x200 bytes below the
 /// worlds' memory, then s_buffer_load_dwordx4 s[8:11], s[0:3], 0x8: the
 /// first dword is in bound and outside the memory, a later one is past the
@@ -904,6 +933,7 @@ pub const FLOWS: &[&[u32]] = &[
         0x8000_0a01,
         ENDPGM,
     ],
+    NULL_BUFFER,
     NO_RECORDS,
     // The same through OOB_SELECT 1 (s3 = 0x11014fac) and 64 records, so
     // only the index is checked and the last records' dwords lie past the

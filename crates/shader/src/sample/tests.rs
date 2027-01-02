@@ -602,14 +602,22 @@ fn each_access_declares_its_image_read_or_stored_to_and_is_counted() {
 
 /// What this proves: the size of an image is its T#'s alone, so no image is
 /// bound; and it is counted approximate, as what the console gives for a level
-/// past the last is assumed.
+/// past the last is assumed. A null view, told by every dword of its T#, has
+/// no level (docs/shader-draw-form.md §12.4 step 122).
 #[test]
 fn the_size_of_an_image_binds_none() {
     let lowered = accessing(&GET_SIZE);
     assert!(lowered.images().is_empty());
     assert_eq!(lowered.approximations(), ["image_get_resinfo"]);
     assert!(refusals(&lowered).contains(&TEXTURE_FORM));
-    assert!(!lowered.hlsl().contains("image0"));
+    let own = lowered.hlsl();
+    assert!(!own.contains("image0"));
+    let null = (4..).zip(Shape::Plane.null());
+    let null: Vec<String> = null
+        .map(|(sgpr, word)| format!("ld({sgpr}u) == {word}u"))
+        .collect();
+    assert!(own.contains(&format!("bool null_view = {};", null.join(" && "))));
+    assert!(own.contains("uint count = null_view ? 0u : "));
 }
 
 /// What this proves: a sample of an image of one or three coordinates takes

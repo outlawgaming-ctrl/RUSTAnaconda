@@ -420,6 +420,11 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   past what a format holds is stored as the largest it does (§3.2.3.13), and
   the atomics (§22.17.19 to §22.17.28): the format they ask for, that they
   write nothing past an edge, and that what one returns there is undefined.
+  For a view of no resource (step 122), read again on 2027-01-02: a load and
+  a sample where nothing is bound give 0 in every channel (§7.18.17, §22.4.6,
+  §22.4.15 to §22.4.20) and a size query 0 for the sides and the levels
+  (§22.4.14). That a store through one is discarded is Microsoft's reference
+  page of `ID3D12Device::CreateUnorderedAccessView`.
 - Use, for a pixel program run with its whole quad (`crates/shader/src`,
   docs/shader-draw-form.md §11.7): the input coverage is 0 on a pixel that
   runs only for its neighbours (§16.3.2), and the fine derivatives are the

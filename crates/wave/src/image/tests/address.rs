@@ -99,7 +99,7 @@ const SAMPLE_3D: Line = (
     "image_sample v4, v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_3D",
     &[0xf0800110, 0x00820400],
 );
-const SIZE: Line = (
+pub(super) const SIZE: Line = (
     "image_get_resinfo v[4:6], v0, s[8:15] dmask:0xb dim:SQ_RSRC_IMG_2D unorm",
     &[0xf0381b08, 0x00020400],
 );
@@ -122,7 +122,7 @@ const ONE_HALF: u32 = 0x3c00;
 const TWO_HALF: u32 = 0x4000;
 
 /// As a whole pixel's wave.
-fn quads(mut wave: Wave64) -> Wave64 {
+pub(super) fn quads(mut wave: Wave64) -> Wave64 {
     (wave.exec, wave.launched, wave.pixel_quads) = (u64::MAX, LANES, true);
     wave
 }

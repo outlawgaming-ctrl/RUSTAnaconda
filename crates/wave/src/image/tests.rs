@@ -1580,4 +1580,5 @@ mod address;
 mod compare;
 mod footprint;
 mod integer;
+mod null;
 mod shape;

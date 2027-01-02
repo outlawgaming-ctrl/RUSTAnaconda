@@ -181,7 +181,7 @@ use anaconda_memory::list::resolve::{
     MESH_GROUPS_PER_PASS,
 };
 use anaconda_memory::list::shader_view::{
-    image_base, sampled, stored, HostView, Shape, Texels, Viewed, R8G8B8A8_UNORM,
+    image_base, null_shape, sampled, stored, HostView, Shape, Texels, Viewed, R8G8B8A8_UNORM,
 };
 use anaconda_memory::list::table::{tables_said, DESCRIPTOR_DWORDS};
 use anaconda_memory::list::target::{
@@ -264,7 +264,10 @@ fn subresource((key, mip, slice): Subresource) -> u32 {
 struct GivenImage {
     /// The T#.
     words: [u32; T_DWORDS],
-    key: TextureKey,
+    /// What its texture is made from; `None` of a view of no resource
+    /// ([`null_shape`]), which reads 0 because the title made it so: no
+    /// placeholder, no level of any texture.
+    key: Option<TextureKey>,
     /// The mip levels and slices of it the program is given.
     view: HostView,
     /// Whether a sample of the program reads it that picks its levels.
@@ -272,9 +275,9 @@ struct GivenImage {
     /// Whether an access of the program may read any of those levels; the
     /// others use the first.
     any_level: bool,
-    /// Its texture, or `None` for a resource nothing on the host wrote: a
-    /// null view stands in, whose every channel reads 0, also one the T#
-    /// fixes at 1.
+    /// Its texture, or `None` for a view of no resource, and for a resource
+    /// nothing on the host wrote: a null view stands in, whose every channel
+    /// reads 0, also one the T# fixes at 1.
     texture: Option<ID3D12Resource>,
     /// For a view the title made at an address, the views it has made there:
     /// its texture is loaded from title memory ([`LoadedTextures`]), and
@@ -283,15 +286,18 @@ struct GivenImage {
 }
 
 impl GivenImage {
-    /// Its first `levels` mip levels, each of every slice.
+    /// Its first `levels` mip levels, each of every slice; none of a view of
+    /// no resource.
     fn levels(&self, levels: u32) -> impl Iterator<Item = Subresource> + '_ {
         let (mip, first) = (self.view.mip, self.view.first_slice);
         let slices = match self.view.shape {
             Shape::Layers => self.view.slices,
             _ => 1,
         };
-        (mip..mip + levels)
-            .flat_map(move |mip| (first..first + slices).map(move |slice| (self.key, mip, slice)))
+        self.key.into_iter().flat_map(move |key| {
+            (mip..mip + levels)
+                .flat_map(move |mip| (first..first + slices).map(move |slice| (key, mip, slice)))
+        })
     }
 
     /// Each of its mip levels the program may read.
@@ -935,7 +941,9 @@ impl DrawResolver {
     /// the T#'s address comes first; where there is none or the T# is not one
     /// of it, what the newest texture view the title made there is of. A store
     /// makes its texture. One of a view at an address is not loaded yet
-    /// ([`DrawResolver::with_levels_loaded`]).
+    /// ([`DrawResolver::with_levels_loaded`]). A view of no resource is given
+    /// whatever lies at address 0, and no sample of it assumes a footprint, as
+    /// each texel it may read is 0.
     // shortcut: a view counts from the call that made it, not from its
     // place in the title's lists, so an older resource's T# still to be
     // replayed finds the newer one; note views in list order once a run
@@ -949,6 +957,26 @@ impl DrawResolver {
     ) -> Result<GivenImage, String> {
         let named = image_base(words);
         let refused = |why: &dyn Display| format!("the T# at {at:#x} for {named:#x}: {why}");
+        // The program declares a texture of its own shape, and a view of
+        // another is none of it.
+        let of_shape = |of: Shape| match of == shape {
+            true => Ok(()),
+            false => Err(refused(&format_args!(
+                "the T# is of shape {of:?}, and the shader's image of shape {shape:?}"
+            ))),
+        };
+        if let Some(of) = null_shape(words) {
+            of_shape(of)?;
+            return Ok(GivenImage {
+                words,
+                key: None,
+                view: null_view(shape),
+                sampled: false,
+                any_level,
+                texture: None,
+                views: None,
+            });
+        }
         let stores = used == STATE_UNORDERED_ACCESS;
         let view = if stores { stored } else { sampled };
         let view_of = |key: TextureKey| view(words, named, &key.1, texels).map(|view| (key, view));
@@ -960,14 +988,7 @@ impl DrawResolver {
             (Some(Err(why)), None) => return Err(refused(&why)),
             (None, None) => return Err(refused(&"the title made no view there")),
         };
-        // The program declares a texture of its own shape, and a view of
-        // another is none of it.
-        if view.shape != shape {
-            return Err(refused(&format_args!(
-                "the T# is of shape {:?}, and the shader's image of shape {shape:?}",
-                view.shape
-            )));
-        }
+        of_shape(view.shape)?;
         if newest.is_some_and(|viewed| viewed.at_address() && viewed_key(&viewed) == key) {
             if stores {
                 return Err(refused(
@@ -984,7 +1005,7 @@ impl DrawResolver {
             let views = self.viewed.lock().unwrap().at_address.get(&named).copied();
             return Ok(GivenImage {
                 words,
-                key,
+                key: Some(key),
                 view,
                 sampled: by_sample,
                 any_level,
@@ -1012,7 +1033,7 @@ impl DrawResolver {
         };
         Ok(GivenImage {
             words,
-            key,
+            key: Some(key),
             view,
             sampled: by_sample,
             any_level,
@@ -1024,10 +1045,10 @@ impl DrawResolver {
     /// `image`, of the T# read at `at`, with its texture loaded from title
     /// memory where the title views it at an address, or why it cannot be.
     fn with_levels_loaded(&self, at: u64, image: GivenImage) -> Result<GivenImage, String> {
-        let Some(views) = image.views else {
+        let (Some(views), Some((_, desc, _))) = (image.views, image.key) else {
             return Ok(image);
         };
-        let (address, (_, desc, _)) = (image_base(image.words), image.key);
+        let address = image_base(image.words);
         let levels = (desc, image.view.mip, image.view.levels);
         let texture = self.loaded.lock().unwrap().levels(address, levels, views);
         let texture =
@@ -1864,7 +1885,8 @@ impl Inner {
     }
 
     /// Whether the program may read a mip level or slice of one of `images`
-    /// that nothing made has written, nor was loaded from title memory.
+    /// that nothing made has written, nor was loaded from title memory. A view
+    /// of no resource has none.
     fn any_unwritten<'a>(&self, images: impl IntoIterator<Item = &'a GivenImage>) -> bool {
         let mut made = images.into_iter().filter(|image| image.views.is_none());
         made.any(|image| image.levels_read().any(|l| !self.written.contains(&l)))
@@ -2252,26 +2274,29 @@ fn view(
 }
 
 /// The texture of a view of an image, and what the view is of, as
-/// `list::shader_view`'s `sampled` gives it; of no texture, one level and
-/// slice of the program's `shape` in a format every device views, where the
-/// image is null or not given.
+/// `list::shader_view`'s `sampled` gives it; of no texture, the
+/// [`null_view`] of the program's `shape`, where the image is null or not
+/// given.
 fn host_view(image: Option<&GivenImage>, shape: Shape) -> (Option<&ID3D12Resource>, HostView) {
     match image.and_then(|image| Some((image.texture.as_ref()?, image))) {
         Some((texture, image)) => {
             let mip = image.views.map_or(image.view.mip, |_| 0);
             (Some(texture), HostView { mip, ..image.view })
         }
-        None => {
-            let null = HostView {
-                format: R8G8B8A8_UNORM,
-                mip: 0,
-                levels: 1,
-                shape,
-                first_slice: 0,
-                slices: 1,
-            };
-            (None, null)
-        }
+        None => (None, null_view(shape)),
+    }
+}
+
+/// What a null view of `shape` is of: one level and slice in a format every
+/// device views.
+fn null_view(shape: Shape) -> HostView {
+    HostView {
+        format: R8G8B8A8_UNORM,
+        mip: 0,
+        levels: 1,
+        shape,
+        first_slice: 0,
+        slices: 1,
     }
 }
 
@@ -3020,7 +3045,9 @@ impl Resolve for DrawResolver {
             if all {
                 inner.written.extend(image.levels(1));
             }
-            inner.by_address.insert(image_base(image.words), image.key);
+            if let Some(key) = image.key {
+                inner.by_address.insert(image_base(image.words), key);
+            }
             stored.extend(image.texture.clone());
         }
         // Once a program, at its first made dispatch that found a heap
@@ -3657,19 +3684,20 @@ impl DrawResolver {
         let unwritten = inner.any_unwritten(images.iter().flatten().flatten());
         if inner.probes_left != 0 {
             // shortcut: of several images the pixel entry reads, the first
-            // given one is probed.
-            let image = images[1].iter().flatten().next();
-            let image = image.map(|image| {
+            // given one of a resource is probed.
+            let mut given = images[1].iter().flatten();
+            let image = given.find_map(|image| {
+                let key = image.key?;
                 let loaded = image.views.is_some();
                 let (mip, slice) = (image.view.mip, image.view.first_slice);
                 let probed = ProbedImage {
                     base: image_base(image.words),
-                    resource: image.key.0,
+                    resource: key.0,
                     mip,
                     slice,
-                    written: loaded || inner.written.contains(&(image.key, mip, slice)),
+                    written: loaded || inner.written.contains(&(key, mip, slice)),
                 };
-                (image.key, probed)
+                Some((key, probed))
             });
             inner.last_image = image;
         }
@@ -3880,7 +3908,7 @@ pub(super) mod tests {
         assert!(made(barrier(&resolver, 1, STATE_TEXTURE_READ)));
         resolver.inner.lock().unwrap().drew(&[target]);
         let named = [0, 1].map(|mip| level(mip).unwrap());
-        let named = named.map(|image| (image.key, image.view.mip));
+        let named = named.map(|image| (image.key.unwrap(), image.view.mip));
         assert_eq!(named, [0, 1].map(|mip| (viewed_key(&viewed), mip)));
         assert_eq!([0, 1].map(written), [false, true]);
         resolver.opened_unordered(2);
@@ -4251,7 +4279,8 @@ pub(super) mod tests {
     /// given gets a null view of the shape the program declares it as, in
     /// the place the program reads it or stores to it by, and a table that
     /// has a writable view has all of them; and a program that uses null
-    /// views of every shape reads zeros.
+    /// views of every shape reads zeros. So does one given the views of no
+    /// resource the title made (§12.4, 122).
     #[test]
     fn an_image_not_given_gets_a_null_view_of_the_shape_declared() {
         let uses: Vec<_> = [false, true]
@@ -4308,8 +4337,80 @@ pub(super) mod tests {
         }
         body += "seen.Store(0, 1); seen.Store4(4, asuint(sum));";
         let hlsl = [declared.as_str(), &body];
-        let seen: [u32; 5] = ran(&gpu, &resolver, (&uses, &images), &[], hlsl);
-        assert_eq!(seen, [1, 0, 0, 0, 0]);
+        let null = |used: &ImageUse| {
+            let state = match used.stored {
+                true => STATE_UNORDERED_ACCESS,
+                false => STATE_PIXEL_SHADER_RESOURCE,
+            };
+            let used = (state, used.shape, used.texels);
+            sampled_as(&resolver, used.1.null(), used).unwrap()
+        };
+        let made_null: Vec<_> = uses.iter().map(|used| Some(null(used))).collect();
+        assert!(table_views(&uses, &made_null).eq(table_views(&uses, &images)));
+        for images in [images, made_null] {
+            let seen: [u32; 5] = ran(&gpu, &resolver, (&uses, &images), &[], hlsl);
+            assert_eq!(seen, [1, 0, 0, 0, 0]);
+        }
+    }
+
+    /// What `resolver` gives a program for the T# `words`, used in the state
+    /// `used` by a sample that picks among every level, as an image of `shape`
+    /// and of `texels`.
+    fn sampled_as(
+        resolver: &DrawResolver,
+        words: [u32; T_DWORDS],
+        (used, shape, texels): (u32, Shape, Texels),
+    ) -> Result<GivenImage, String> {
+        let used = (used, [true; 2], shape, texels);
+        let mut inner = resolver.inner.lock().unwrap();
+        resolver.image_named(&mut inner, 0, words, used)
+    }
+
+    /// What this proves (docs/shader-draw-form.md §12.4, 122): a view of no
+    /// resource is given to a program that declares an image of its shape, in
+    /// each state and of each kind of texels, and to no other; it has no
+    /// texture, and nothing says of it that it is a placeholder, loaded, or
+    /// sampled by an assumed footprint. A T# of zeros, and a null one without
+    /// its mark, are T#s of no view, as before.
+    #[test]
+    fn a_view_of_no_resource_is_given_as_an_image_of_its_shape_and_no_placeholder() {
+        let gpu = Arc::new(require_gpu!(warp()));
+        let resolver = resolver(&gpu);
+        for of in SHAPES {
+            for (used, shape) in [STATE_UNORDERED_ACCESS, STATE_PIXEL_SHADER_RESOURCE]
+                .into_iter()
+                .flat_map(|used| SHAPES.map(|shape| (used, shape)))
+            {
+                for texels in [Texels::Floats, Texels::Either, Texels::Counted] {
+                    let image = sampled_as(&resolver, of.null(), (used, shape, texels));
+                    if shape != of {
+                        let want = format!(
+                            "the T# is of shape {of:?}, and the shader's image of shape {shape:?}"
+                        );
+                        let refused = image.unwrap_err();
+                        assert!(refused.ends_with(&want), "{refused}");
+                        continue;
+                    }
+                    let image = resolver.with_levels_loaded(0, image.unwrap()).unwrap();
+                    assert_eq!(image.words, of.null());
+                    assert!(image.texture.is_none());
+                    assert!(!resolver.inner.lock().unwrap().any_unwritten([&image]));
+                    assert!(!any_loaded([&image]) && !any_sampled([&image]));
+                    assert_eq!(image.levels(1).count(), 0);
+                    assert_eq!(host_view(Some(&image), shape), (None, null_view(of)));
+                }
+            }
+        }
+        let mut unmarked = Shape::Plane.null();
+        unmarked[7] = 0;
+        for words in [[0; T_DWORDS], unmarked] {
+            let used = (STATE_PIXEL_SHADER_RESOURCE, Shape::Plane, Texels::Floats);
+            let refused = sampled_as(&resolver, words, used).unwrap_err();
+            assert!(
+                refused.ends_with("the title made no view there"),
+                "{refused}"
+            );
+        }
     }
 
     /// What this proves: D3D12 numbers a texture's levels slice by slice.
@@ -4356,7 +4457,7 @@ pub(super) mod tests {
             let resource = target.view.resource;
             assert!(made(barrier(&resolver, resource, STATE_TEXTURE_READ)));
             let given = given(&resolver, &viewed, (RGBA8, 0), STATE_PIXEL_SHADER_RESOURCE);
-            assert_eq!(given.unwrap().key.0, resource);
+            assert_eq!(given.unwrap().key.unwrap().0, resource);
         }
     }
 
@@ -4447,7 +4548,7 @@ pub(super) mod tests {
         assert!(resolver.render_target(&target).is_some());
         assert!(made(barrier(&resolver, 1, STATE_TEXTURE_READ)));
         let drawn = read(0).unwrap();
-        assert_eq!((drawn.key.0, any_loaded([&drawn])), (1, false));
+        assert_eq!((drawn.key.unwrap().0, any_loaded([&drawn])), (1, false));
     }
 
     /// `DXGI_FORMAT_R8G8B8A8_UNORM` and its sRGB form.
@@ -4496,7 +4597,8 @@ pub(super) mod tests {
         format: u32,
         used: u32,
     ) -> Result<(u64, Option<ID3D12Resource>), String> {
-        given(resolver, viewed, (format, 0), used).map(|image| (image.key.0, image.texture))
+        given(resolver, viewed, (format, 0), used)
+            .map(|image| (image.key.unwrap().0, image.texture))
     }
 
     /// What this proves: a table past the image heap's end is refused, one
