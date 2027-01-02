@@ -70,8 +70,9 @@
 //! operations, memory other than a scalar buffer load, the lane loads
 //! `buffer_load_dword` to `x4` and the typed `buffer_load_format_*` and
 //! `tbuffer_load_format_*`, and the global loads `global_load_dword` to `x4`
-//! ([`memory`]), the stores `buffer_store_dword` to `x4` and the 32-bit
-//! buffer atomics in a wave given writable memory ([`store`]), the
+//! ([`memory`]), the stores `buffer_store_dword` to `x4` in a wave given
+//! writable memory or a vertex's that stores ([`Wave64::stores`]) and the
+//! 32-bit buffer atomics in the first ([`store`]), the
 //! `image_sample`, `image_sample_b`, `image_sample_l`, `image_sample_lz`,
 //! `image_sample_c_lz`, `image_gather4_lz`, `image_gather4_lz_o`,
 //! `image_load` and `image_load_mip` of an image the wave is given, its `image_store` and the
@@ -190,8 +191,13 @@ pub struct Wave64 {
     program_data: memory::Memory,
     /// Whether the wave may write its memory: a compute wave's may, and
     /// runs stores and atomics ([`store`]); every other wave's memory is
-    /// read-only, but a pixel's writes its images ([`image`]).
+    /// read-only, but a pixel's writes its images ([`image`]) and a vertex's
+    /// may store ([`Wave64::stores`]).
     pub writable: bool,
+    /// Whether the wave runs the buffer stores of whole dwords, and no other
+    /// write, of a program whose memory is otherwise read-only ([`store`]): a
+    /// vertex's may.
+    pub stores: bool,
     /// Instructions whose result the lane order decided: two active
     /// lanes wrote one dword ([`store`]) or one texel ([`image`]). An
     /// approximation, counted.
@@ -372,6 +378,7 @@ impl Wave64 {
             memory: memory::Memory::default(),
             program_data: memory::Memory::default(),
             writable: false,
+            stores: false,
             lane_order_chosen: 0,
             past_bound_zeroed: 0,
             launched: LANES,
@@ -600,6 +607,17 @@ impl Wave64 {
         match image::ImageAccess::of(inst, base_name(inst.info.name)) {
             Ok(access) if access.op.writes() => access.returns.then_some(store::PIXEL_RETURN),
             _ => Wave64::refusal(inst),
+        }
+    }
+
+    /// As [`refusal`](Wave64::refusal), in a vertex's wave that stores
+    /// ([`Wave64::stores`]): a store of dwords is run, not refused
+    /// [`store::READ_ONLY`], and a buffer atomic or typed store is refused
+    /// [`store::VERTEX_WRITE`].
+    pub fn vertex_refusal(inst: &Instruction) -> Option<Refusal> {
+        match store::LaneWrite::of(inst, base_name(inst.info.name)) {
+            Ok(write) => write.op.vertex_refusal(),
+            Err(_) => Wave64::refusal(inst),
         }
     }
 

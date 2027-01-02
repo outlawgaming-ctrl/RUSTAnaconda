@@ -34,7 +34,7 @@ use anaconda_shader::{
     PROFILE, READ_MEMORY_REGISTERS, SHAPE_ARGS_REGISTER, SHAPE_ROWS_REGISTER, VERTEX_PROFILE,
     VERTEX_STOPS, WAVES_REGISTER, WRITABLE_IMAGE_REGISTER, WRITABLE_INTEGER_IMAGE_REGISTER,
     WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER,
-    WRITABLE_MEMORY_REGISTERS,
+    WRITABLE_MEMORY_REGISTERS, WRITTEN_REGISTER,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{c_void, CString};
@@ -93,6 +93,12 @@ pub const DRAW_MEMORY_ROOTS: [u32; COMPUTE_REGIONS] = [
     VERTEX_IMAGE_ROOT + 5,
     VERTEX_IMAGE_ROOT + 6,
 ];
+
+/// The region of title memory a draw's vertices may write
+/// ([`WRITTEN_REGISTER`]), after those of [`DRAW_MEMORY_ROOTS`] in a wide
+/// [`root_signature`]. The vertex entry's `stops` stand in for a draw that
+/// is given none, as a root UAV cannot be null: no store reaches them.
+pub const WRITTEN_ROOT: u32 = DRAW_MEMORY_ROOTS[COMPUTE_REGIONS - 1] + 1;
 
 /// The root parameters of [`compute_root_signature`], by index: the
 /// wave form's bindings (`anaconda_shader::Lowered::hlsl`).
@@ -299,7 +305,9 @@ fn shader_model_6(device: &ID3D12Device) -> bool {
 /// A `wide` one, of a pipeline given a list of regions
 /// (`anaconda_memory::DrawPipeline::wide`, docs/shader-draw-form.md §12.4
 /// step 93), then has each later region's buffer, `memory2` to `memory7`
-/// (t71 to t76, [`DRAW_MEMORY_ROOTS`]), for every stage: 28 dwords.
+/// (t71 to t76, [`DRAW_MEMORY_ROOTS`]), for every stage, and for the vertex
+/// stage the one of them it may write, a UAV (u1, [`WRITTEN_ROOT`]): 30
+/// dwords.
 pub fn root_signature(
     device: &ID3D12Device,
     wide: bool,
@@ -339,6 +347,9 @@ pub fn root_signature(
             assert_eq!(parameters.len(), DRAW_MEMORY_ROOTS[n] as usize);
             parameters.push(descriptor_parameter(srv, register));
         }
+        assert_eq!(parameters.len(), WRITTEN_ROOT as usize);
+        let (written, vertex) = (WRITTEN_REGISTER.into(), D3D12_SHADER_VISIBILITY_VERTEX);
+        parameters.push(parameter(uav, written, vertex));
     }
     root_signature_of(device, &parameters, "draw root signature")
 }

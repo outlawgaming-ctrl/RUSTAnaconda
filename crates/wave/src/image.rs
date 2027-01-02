@@ -1781,6 +1781,18 @@ impl ImageSite {
     }
 }
 
+/// Where the V# of a buffer a program writes holds its base from, when that
+/// is the same for a whole draw: an [`ImageSite`]'s steps, and its first two
+/// dwords by them, whose other bits are not the base's
+/// (`anaconda_wave::memory::BASE_HIGH`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BufferSite {
+    /// The steps that make the two dwords, in the order they run.
+    pub steps: Arc<[Step]>,
+    /// The two dwords.
+    pub base: [Word; 2],
+}
+
 /// One image a program's accesses name: where its T# is loaded from, and
 /// how it is bound.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

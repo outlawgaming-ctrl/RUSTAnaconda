@@ -1,0 +1,431 @@
+//! Draws whose vertices store to title memory, made by the resolver
+//! (docs/shader-draw-form.md §12.4 step 130): what they store is in the
+//! title's bytes for the draws, dispatches and argument reads after them,
+//! and a buffer the draw cannot be given stops only the vertices that store
+//! to it.
+
+use super::*;
+use anaconda_wave::image::BufferSite;
+use std::sync::atomic::AtomicBool;
+
+/// A vertex program that reads its vertex as [`VERTEX_FROM_SGPRS`] does,
+/// stores its x, y and depth at 16 times its number in the buffer whose
+/// descriptor is in slot 0 of table 1, and exports it. The table's low half
+/// is in s14. Synthetic encodings.
+#[rustfmt::skip]
+const STORES_VERTEX: &[u32] = &[
+    0xbe80_0308, // s_mov_b32 s0, s8
+    0x8801_ff09, 0x0001_0000, // s_or_b32 s1, s9, 0x10000
+    0xbe82_03c1, // s_mov_b32 s2, -1
+    0xbe83_03ff, 0x1101_4fac, // s_mov_b32 s3, 0x11014fac
+    0xbe8f_0380, // s_mov_b32 s15, 0
+    0xf408_0107, 0xfa00_0000, // s_load_dwordx4 s[4:7], s[14:15], 0x0
+    0x3402_0084, // v_lshlrev_b32_e32 v1, 4, v0
+    0x3410_0084, // v_lshlrev_b32_e32 v8, 4, v0
+    0xe038_1000, 0x8000_0401, // buffer_load_dwordx4 v[4:7], v1, s[0:3], 0 offen
+    0xe03c_1000, 0x8000_0101, // buffer_load_dwordx3 v[1:3], v1, s[0:3], 0 offen
+    0x7e00_02f2, // v_mov_b32_e32 v0, 1.0
+    0xbf8c_0000, // s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+    0xe07c_1000, 0x8001_0108, // buffer_store_dwordx3 v[1:3], v8, s[4:7], 0 offen
+    0xf800_08cf, 0x0003_0201, // exp pos0 v1, v2, v3, v0 done
+    0xf800_020f, 0x0706_0504, // exp param0 v4, v5, v6, v7
+    0xbf81_0000, // s_endpgm
+];
+/// Where [`STORES_VERTEX`] has loaded the V# it stores through, and
+/// `s_buffer_load_dwordx4 s[4:7], s[4:7], 0x0`, which takes that one for a
+/// buffer that holds the V#.
+const LOADED_AT: usize = 9;
+const THROUGH_BUFFER: [u32; 2] = [0xf428_0102, 0xfa00_0000];
+const TABLE_SGPR: u8 = 14;
+const STORED_STRIDE: u32 = 16;
+
+/// The descriptions: [`STORES_VERTEX`] with [`COLOUR_PIXEL`], the rows of
+/// both naming their tables' slots; it with the pixel shape, its rows naming
+/// none; the draw that fetches its vertices; and the first, its V# loaded
+/// through the buffer its slot names.
+const STORES_IN_COLOUR: usize = 0;
+const STORES: usize = 1;
+const FETCHES_STORED: usize = 2;
+const STORES_THROUGH: usize = 3;
+
+/// Where in the allocation the vertices store to the colour of the pixels
+/// that read it lies, and a count.
+const COLOUR_AT: usize = 0x800;
+/// Where beside it the V# lies that [`STORES_THROUGH`] loads.
+const CONSTANTS_AT: usize = 0x900;
+/// The argument three vertices store in their buffer, as the second vertex's
+/// x, y and depth: [`STORED_GROUPS`] groups.
+const STORED_GROUPS: u32 = 4;
+const ARGUMENTS_AT: usize = SCENE_AT - VERTEX_BYTES as usize * 3;
+
+/// The draw descriptions, [`counts`]' program, and whether the host served
+/// the title's last views.
+struct Served(DrawsAndCounts<Counts>, Arc<AtomicBool>);
+
+impl Descriptions for Served {
+    fn make(
+        &self,
+        description: usize,
+        make: &mut dyn FnMut(&DrawPipeline<'_>) -> Result<usize, String>,
+    ) -> Result<usize, String> {
+        self.0.make(description, make)
+    }
+
+    fn compute(&self, program: usize) -> Result<ComputeLowering, String> {
+        self.0.compute(program)
+    }
+
+    fn unserved(&self, _descriptor: u64) -> bool {
+        !self.1.load(Ordering::Relaxed)
+    }
+}
+
+fn descriptions(served: &Arc<AtomicBool>) -> Served {
+    let stores = LaneLaunch {
+        stores: true,
+        ..WIDE_LANE
+    };
+    let (head, tail) = STORES_VERTEX.split_at(LOADED_AT);
+    let through = [head, &THROUGH_BUFFER, tail].concat();
+    let [(vs, written), (through, written_through)] = [STORES_VERTEX, &through].map(|program| {
+        let vs = lower_lane_with(program, STEP_LIMIT, stores);
+        let written = vs.written().expect("a store").clone().expect("its base");
+        let written: &'static BufferSite = Box::leak(Box::new(written));
+        (vs, written)
+    });
+    let table = |first, parameter| Source {
+        first,
+        kind: SourceKind::Table { parameter },
+    };
+    let launched = |sources: &[Source]| {
+        let view = Source {
+            first: PAIR_FIRST,
+            kind: SourceKind::View { parameter: 0 },
+        };
+        let launch = SgprLaunch {
+            sources: [&[view, table(TABLE_SGPR, 1)], sources].concat(),
+            prim_mask_sgpr: Some(USER_SGPRS as u8),
+        };
+        Ok(&*Box::leak(Box::new(launch)))
+    };
+    let colours = table(COLOUR_TABLE_SGPR, COLOUR_TABLE);
+    let wide = |pixel| lower_lane_with(pixel, STEP_LIMIT, WIDE_LANE);
+    let in_colour = |vs, written| DrawPipeline {
+        launch: launched(&[colours]),
+        table_slots: [&[(1, 0)], &[(COLOUR_TABLE, 0)]],
+        written: Some(written),
+        ..pipeline_with(vs, &wide(COLOUR_PIXEL))
+    };
+    let alone = DrawPipeline {
+        launch: launched(&[]),
+        written: Some(written),
+        ..pipeline_with(&vs, &wide(PIXEL_SHAPE))
+    };
+    let fetches = described().pipelines[FETCHES];
+    let draws = Listed {
+        pipelines: vec![
+            in_colour(&vs, written),
+            alone,
+            fetches,
+            in_colour(&through, written_through),
+        ],
+        asked: AtomicUsize::new(0),
+    };
+    Served(DrawsAndCounts(draws, counts()), served.clone())
+}
+
+/// A title of [`descriptions`], with the scene and its argument as vertices,
+/// a 0 count, and two commits above 4 GiB: the tables' and the one the
+/// vertices store to.
+struct Stored {
+    title: Option<Title>,
+    tables: Allocation,
+    target: Allocation,
+    served: Arc<AtomicBool>,
+}
+
+impl Drop for Stored {
+    fn drop(&mut self) {
+        // The allocations are freed after the heaps.
+        drop(self.title.take());
+    }
+}
+
+impl Stored {
+    fn new(gpu: &Arc<GpuContext>) -> Stored {
+        let served = Arc::new(AtomicBool::new(true));
+        let listed = [STORES_IN_COLOUR, STORES, FETCHES_STORED, STORES_THROUGH];
+        let title = Title::of(gpu, descriptions(&served), listed.into(), |dwords| {
+            dwords[SCENE_AT / 4..].copy_from_slice(&scene().dwords);
+            let second = (ARGUMENTS_AT + VERTEX_BYTES as usize) / 4;
+            dwords[second..][..3].copy_from_slice(&[STORED_GROUPS, 1, 1]);
+            dwords[COUNT_AT / 4] = 0;
+        });
+        let mut apart = places_apart(&title).filter_map(|at| Allocation::at(at, UNTOUCHED));
+        let (tables, target) = (apart.next().unwrap(), apart.next().unwrap());
+        drop(apart);
+        tables.commit(title.heaps());
+        target.commit(title.heaps());
+        let stored = Stored {
+            title: Some(title),
+            tables,
+            target,
+            served,
+        };
+        stored.fill(stored.target.address());
+        stored
+    }
+
+    fn title(&self) -> &Title {
+        self.title.as_ref().unwrap()
+    }
+
+    /// The table of the colour's descriptor, after the vertices' table.
+    fn colours(&self) -> u64 {
+        self.tables.address() + TABLE_READ_BYTES
+    }
+
+    /// Writes the target's commit as it is before a draw, the colour in it,
+    /// and the tables, the vertices' naming the buffer at `buffer`.
+    fn fill(&self, buffer: u64) {
+        self.target.fill(UNTOUCHED);
+        let colour = IMAGE_COLOUR.map(f32::to_bits);
+        let at = self.target.address() + COLOUR_AT as u64;
+        // SAFETY: inside a live allocation the replayer has finished with.
+        unsafe { std::ptr::copy_nonoverlapping(colour.as_ptr(), at as *mut u32, 4) };
+        write_table(self.tables.address(), &[raw_record(buffer, 48)]);
+        write_table(self.colours(), &[raw_record(at, 16)]);
+    }
+
+    /// The target's dwords after [`Self::fill`] and a draw of the vertices
+    /// of `vertices`, four dwords each, of which each stores three.
+    fn after(&self, vertices: &[u32]) -> Vec<u32> {
+        let mut dwords = vec![UNTOUCHED; ALLOCATION_BYTES / 4];
+        dwords[COLOUR_AT / 4..][..4].copy_from_slice(&IMAGE_COLOUR.map(f32::to_bits));
+        for (to, from) in dwords.chunks_exact_mut(4).zip(vertices.chunks_exact(4)) {
+            to[..3].copy_from_slice(&from[..3]);
+        }
+        dwords
+    }
+
+    fn dwords(&self) -> Vec<u32> {
+        dwords_at(self.target.address(), ALLOCATION_BYTES)
+    }
+
+    /// A draw of `description`'s three vertices, those at `vertices`.
+    fn draw(&self, description: usize, vertices: u64) -> Recording {
+        let mut list = list(description, 0, vertices, 0, true);
+        for (index, handle) in [
+            (1, self.tables.address()),
+            (COLOUR_TABLE.into(), self.colours()),
+        ] {
+            list.push(Command::GraphicsRootTable { index, handle });
+        }
+        list.push(Command::Draw {
+            vertices: 3,
+            instances: 1,
+            start_vertex: 0,
+            start_instance: 0,
+        });
+        list
+    }
+}
+
+/// The draws made, those of them counted as stores assumed, the stops their
+/// shaders reached and the slots passed over.
+fn counted(executed: &Executed) -> (u64, u64, u64, u64) {
+    (
+        executed.draws_made,
+        executed.draws_vertex_store_assumed,
+        executed.stops_reached,
+        executed.slots_in_no_commit,
+    )
+}
+
+/// What this proves: each vertex's dwords land in the title's bytes and no
+/// other changes, the pixels of the same draw reading their colour from the
+/// commit stored to. A draw after it in the same host list fetches the
+/// vertices it stored, a dispatch after both adds to the first's x, and each
+/// storing draw is counted assumed, with no stop.
+#[test]
+fn a_draws_vertices_store_to_the_buffer_their_table_names_for_later_work_to_read() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    let stored = Stored::new(&gpu);
+    let title = stored.title();
+    let clear = [CLEAR.to_bits(); CHANNELS];
+    let corner: Vec<[f32; 4]> = (0..3).map(|n| fetched_vertex(n).0).collect();
+    let drawn_in = |colour| {
+        let pixels = target_pixels(&gpu, title);
+        assert!(triangle_drawn(&pixels, SIDE, &corner, colour, clear) > 0);
+    };
+
+    let storing = stored.draw(STORES_IN_COLOUR, title.address);
+    assert_eq!(counted(&title.execute(&storing)), (1, 1, 0, 0));
+    let mut after = stored.after(&scene().dwords[..12]);
+    assert!(stored.dwords() == after);
+    drawn_in(IMAGE_COLOUR.map(f32::to_bits));
+
+    stored.fill(stored.target.address());
+    let fetched = VertexBuffer {
+        address: stored.target.address(),
+        size: 3 * STORED_STRIDE,
+        stride: STORED_STRIDE,
+    };
+    let root = (0, title.address);
+    let fetching = list_into(
+        FLOAT4,
+        RESOURCE,
+        FETCHES_STORED,
+        root,
+        Some(fetched),
+        3,
+        true,
+    );
+    let count = count_list(Some(stored.target.address()), [1, 1, 1]);
+    let sent = gpu.queue().timeline().sent();
+    let executed = title.execute_all(&[&storing, &fetching, &count]);
+    assert_eq!(counted(&executed), (2, 1, 0, 0), "{executed:?}");
+    assert_eq!(executed.dispatches_made, 1);
+    assert_eq!(
+        gpu.queue().timeline().sent(),
+        sent + 2,
+        "the draws' list, then the dispatch's"
+    );
+    drawn_in(pixel(&scene(), fetched_vertex(0).1));
+    after[0] += GROUP_LANES;
+    assert!(stored.dwords() == after);
+
+    // After the dispatch in one list, whose sum they store over, then again
+    // from the vertices stored, each over the ones it read.
+    after[0] -= GROUP_LANES;
+    stored.fill(stored.target.address());
+    let again = stored.draw(STORES, stored.target.address());
+    let executed = title.execute_all(&[&count, &storing, &again]);
+    assert_eq!(counted(&executed), (2, 2, 0, 0), "{executed:?}");
+    assert_eq!(executed.dispatches_made, 1);
+    assert!(stored.dwords() == after);
+}
+
+/// What this proves: the V# the vertices store through is found in a buffer
+/// that only a slot of their table names, in a commit that no table and no
+/// root view lies in, as the waves load it from there.
+#[test]
+fn a_draws_vertices_store_through_a_v_sharp_that_a_slots_buffer_holds() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    let stored = Stored::new(&gpu);
+    let title = stored.title();
+    let target = stored.target.address();
+    let constants = target + CONSTANTS_AT as u64;
+    write_table(stored.tables.address(), &[raw_record(constants, 16)]);
+    write_table(constants, &[raw_record(target, 48)]);
+    let mut after = stored.after(&scene().dwords[..12]);
+    let held = dwords_at(constants, DESCRIPTOR_BYTES);
+    after[CONSTANTS_AT / 4..][..held.len()].copy_from_slice(&held);
+    let executed = title.execute(&stored.draw(STORES_THROUGH, title.address));
+    assert_eq!(counted(&executed), (1, 1, 0, 0), "{executed:?}");
+    assert!(stored.dwords() == after);
+}
+
+/// What this proves: an indirect dispatch whose counts a draw's vertices
+/// stored earlier in the same execute runs the groups they stored, read once
+/// the draw has run though replay takes the argument for the CPU's, and so
+/// does the next, with no wait of its own. One whose counts lie in another
+/// commit is read without a wait.
+#[test]
+fn an_indirect_dispatch_runs_the_groups_a_draws_vertices_stored() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    let stored = Stored::new(&gpu);
+    let title = stored.title();
+    let arguments = title.host as u64 + ARGUMENTS_AT as u64;
+    let storing = stored.draw(STORES, arguments);
+    let indirect = |at| {
+        let bound = count_list(Some(title.host as u64 + COUNT_AT as u64), [1; 3]);
+        let (_, bind) = bound.commands().split_last().unwrap();
+        let mut reader = Recording::new();
+        bind.iter().for_each(|&command| reader.push(command));
+        let index = reader.commands().len();
+        reader.push(Command::DispatchIndirect {
+            arguments: 0,
+            offset: 0,
+        });
+        let argument = Argument {
+            at,
+            buffer: at,
+            writer: Writer::Cpu,
+        };
+        reader.set_arguments(vec![(index, argument)]);
+        reader
+    };
+    let second = stored.target.address() + u64::from(STORED_STRIDE);
+    for (at, flushes) in [(second, 1), (arguments + u64::from(VERTEX_BYTES), 0)] {
+        stored.fill(stored.target.address());
+        // SAFETY: in live allocations the replayer has finished with.
+        let count = unsafe {
+            (at as *mut [u32; 3]).write([if flushes == 0 { STORED_GROUPS } else { 0 }, 1, 1]);
+            let count = title.host.cast::<u32>().add(COUNT_AT / 4);
+            count.write(0);
+            count
+        };
+        let indirect = indirect(at);
+        let executed = title.execute_all(&[&storing, &indirect, &indirect]);
+        assert_eq!(counted(&executed), (1, 1, 0, 0), "{executed:?}");
+        assert_eq!(executed.dispatches_made, 2, "{executed:?}");
+        assert_eq!(executed.indirect_flushes, flushes);
+        // SAFETY: as above.
+        assert_eq!(unsafe { count.read() }, 2 * STORED_GROUPS * GROUP_LANES);
+        // SAFETY: as above.
+        let vertices = unsafe { std::slice::from_raw_parts(arguments as *const u32, 12) };
+        assert!(stored.dwords() == stored.after(vertices));
+    }
+}
+
+/// What this proves: a draw whose vertices' buffer lies in no held commit,
+/// or whose descriptor's last view the host did not serve, is made and not
+/// counted assumed, its vertices stop at their store and nothing is stored.
+/// One whose descriptor is zeros, a buffer of no bytes, stores nothing and
+/// draws.
+#[test]
+fn a_draw_not_given_its_vertices_buffer_is_made_and_stores_nothing() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    let stored = Stored::new(&gpu);
+    let title = stored.title();
+    let storing = stored.draw(STORES, title.address);
+    let clear = [CLEAR.to_bits(); CHANNELS];
+    let untouched = stored.after(&[]);
+    let target = stored.target.address();
+    for (name, buffer, served, stops) in [
+        ("unheld", UNHELD_AT, true, true),
+        ("unserved", target, false, true),
+        ("zeros", 0, true, false),
+    ] {
+        stored.fill(buffer);
+        if buffer == 0 {
+            write_table(stored.tables.address(), &[[0; DESCRIPTOR_BYTES]]);
+        }
+        stored.served.store(served, Ordering::Relaxed);
+        let executed = title.execute(&storing);
+        let (made, assumed, reached, _) = counted(&executed);
+        assert_eq!((made, assumed), (1, 0), "{name}: {executed:?}");
+        assert_eq!(reached > 0, stops, "{name}: {executed:?}");
+        assert!(stored.dwords() == untouched, "{name}");
+        let pixels = target_pixels(&gpu, title);
+        let drawn = pixels.iter().any(|pixel| *pixel != clear);
+        assert_eq!(drawn, !stops, "{name}");
+    }
+}

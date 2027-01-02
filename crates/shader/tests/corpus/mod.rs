@@ -2596,6 +2596,7 @@ pub const QUADS_LAUNCH: LaneLaunch = LaneLaunch {
     pixel_quads: true,
     barycentrics: None,
     wide: false,
+    stores: false,
     vgprs: VGPRS,
 };
 

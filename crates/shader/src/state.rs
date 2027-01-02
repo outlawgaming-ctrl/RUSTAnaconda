@@ -235,12 +235,14 @@ pub(crate) const LAUNCH_GROUP_SGPR: usize = LAUNCH_FIRST_GROUP + 1;
 /// ([`launch_region`]). A compute pass's block ends with its dispatch's
 /// groups in x and in y, after its entry's last region, and a wide one's
 /// then with its learned commits ([`LAUNCH_LEARNED`]); a wide draw's with
-/// how many of its regions answer a 32-bit address (§12.4 step 86).
+/// how many of its regions answer a 32-bit address (§12.4 step 86), and,
+/// for a vertex entry that stores, which of them it may write
+/// ([`give_written`]).
 pub(crate) const LAUNCH_REGION2: usize = LAUNCH_GROUP_SGPR + 1;
 /// Where the rest of the tail starts: a compute entry's holds its
 /// dispatch's groups, then a wide one's its learned commits, and a wide
-/// draw's its low regions' count, after
-/// its last region's header. The lists of images come after all else
+/// draw's its low regions' count and the region its vertices may write,
+/// after its last region's header. The lists of images come after all else
 /// ([`give_images`]).
 pub(crate) const LAUNCH_END: usize = LAUNCH_REGION2 + REGION_DWORDS;
 
@@ -250,8 +252,8 @@ pub(crate) const LAUNCH_END: usize = LAUNCH_REGION2 + REGION_DWORDS;
 /// program whose dispatch wants more than [`COMPUTE_REGIONS_FIRST`]; and
 /// those every mesh shader's waves are given
 /// ([`lower_mesh`](crate::lower_mesh)) and a vertex or pixel entry whose
-/// launch names the table of a root parameter other than 0 or the view heap
-/// ([`LaneLaunch::wide`](crate::LaneLaunch::wide)). A draw's other entries
+/// launch names the table of a root parameter other than 0 or the view
+/// heap, or a vertex entry that stores ([`LaneLaunch::wide`](crate::LaneLaunch::wide)). A draw's other entries
 /// read the first two.
 pub const COMPUTE_REGIONS: usize = 8;
 /// The memory regions a compute program's entry is given until a
@@ -374,6 +376,17 @@ pub fn give_images(
             blocks.extend([width, height]);
         }
     }
+}
+
+/// Ends `block`, [`wide_draw_launch`]'s for a vertex entry that stores
+/// ([`LaneLaunch::stores`](crate::LaneLaunch::stores)), with the place among
+/// its regions of the one the entry may write, or that there is none. Before
+/// [`give_images`], whose lists follow it.
+///
+/// Panics when the block is not that one.
+pub fn give_written(block: &mut Vec<u32>, region: Option<usize>) {
+    assert_eq!(block.len(), launch_region(COMPUTE_REGIONS) + 1);
+    block.push(region.map_or(0, |n| n as u32 + 1));
 }
 
 /// The launch block of one pass of a replayed mesh draw
@@ -1339,6 +1352,28 @@ mod tests {
         give_images(&mut given, 1, &[None], &[None]);
         let at = [LAUNCH_IMAGES, LAUNCH_IMAGES + 1].map(|at| given[at] as usize);
         assert_eq!(at, [wide.len(), wide.len() + IMAGE_DWORDS]);
+    }
+
+    #[test]
+    fn a_storing_draws_block_ends_with_the_region_it_writes_before_its_images() {
+        let wide = wide_draw_launch(&[], None, &[Region::NONE; 3], 2, None, 0);
+        for (region, held) in [(None, 0), (Some(0), 1), (Some(7), 8)] {
+            let mut given = wide.clone();
+            give_written(&mut given, region);
+            assert_eq!(given[..wide.len()], wide);
+            assert_eq!(given[wide.len()..], [held]);
+            give_images(&mut given, 1, &[None], &[]);
+            assert_eq!(given[wide.len()], held);
+            assert_eq!(given[LAUNCH_IMAGES] as usize, wide.len() + 1);
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn the_region_written_is_given_before_the_images() {
+        let mut block = wide_draw_launch(&[], None, &[Region::NONE; 3], 2, None, 0);
+        give_images(&mut block, 1, &[None], &[]);
+        give_written(&mut block, None);
     }
 
     #[test]

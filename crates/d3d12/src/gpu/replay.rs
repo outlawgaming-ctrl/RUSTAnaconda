@@ -41,20 +41,21 @@
 //! dispatch may have written is read once the host's work so far has run:
 //! the open list is submitted and the execute blocks on its fence's event
 //! (`Recorder::flush`, never a spin), only when a dispatch was made since
-//! the last wait. Each such wait counts `Hatch::IndirectFlush`, and
+//! the last wait, or one a draw made since then may have stored to
+//! ([`Arguments::written`]). Each such wait counts `Hatch::IndirectFlush`, and
 //! reads the stops of the dispatches it waited for, as the execute's end
 //! does: a buffer a stopped dispatch wrote is not read fresh. Each
 //! reason an argument is refused for is logged once a run, with its
 //! address, and so is the first count of 0 of each kind of dispatch.
 
-use super::blit::{buffer_desc, committed, transition};
+use super::blit::{aliasing, buffer_desc, committed, transition};
 use super::commands::Commands;
 use super::context::GpuContext;
 use super::draw::{
     ShapeTableBuffer, COMPUTE_IMAGE_ROOT, COMPUTE_LAUNCH_ROOT, COMPUTE_LEARNED_ROOT,
     COMPUTE_STOPS_ROOT, COMPUTE_WAVES_ROOT, COMPUTE_WRITABLE_MEMORY_ROOTS, DRAW_MEMORY_ROOTS,
     GEOMETRY_STOPS_ROOT, IMAGE_ROOT, LAUNCH_ROOT, MESH_MEMORY_ROOTS, PIXEL_STOPS_ROOT,
-    VERTEX_IMAGE_ROOT, VERTEX_STOPS_ROOT, WAVES_ROOT,
+    VERTEX_IMAGE_ROOT, VERTEX_STOPS_ROOT, WAVES_ROOT, WRITTEN_ROOT,
 };
 use super::event::Event;
 use super::title_memory;
@@ -786,9 +787,38 @@ pub struct Arguments {
     /// The textures of the images the pixel entry stores to, each in the
     /// unordered access state: each gets a barrier after the draw.
     pub stored: Vec<ID3D12Resource>,
+    /// The region of title memory the vertex entry stores to, one of
+    /// `memory`'s, written at [`WRITTEN_ROOT`] (docs/shader-draw-form.md
+    /// §12.4 step 130); `None` for an entry that stores nothing, or a draw
+    /// that could not be given it, whose launch block then names none.
+    pub written: Option<WrittenRegion>,
     /// The named table slots of a draw given a list of regions whose buffer
     /// it does not hold to its end (`Hatch::SlotInNoCommitPassedOver`).
     pub slots_passed_over: u64,
+}
+
+/// A region of title memory a draw's vertices store to
+/// ([`Arguments::written`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrittenRegion {
+    /// A buffer over all of it, in the common state before the draw and
+    /// after it, and not the one any other use of the region reads or writes
+    /// (`TitleMemory::writer`).
+    pub buffer: ID3D12Resource,
+    /// Its title address and bytes.
+    pub base: u64,
+    pub len: u64,
+}
+
+impl WrittenRegion {
+    /// Whether the region holds any of the `bytes` at title address `at`.
+    // shortcut: by title address alone, so counts stored through one view of
+    // a pool page and read through another are not waited for, as with a
+    // dispatch's; compare the commits' pool pages (`HeldCommit::pages`) once
+    // a run shows such an argument.
+    fn meets(&self, at: u64, bytes: u64) -> bool {
+        at < self.base.saturating_add(self.len) && self.base < at.saturating_add(bytes)
+    }
 }
 
 /// Lines [`log_some`] prints in a run, at most.
@@ -1189,6 +1219,7 @@ impl Replayer {
             gpu_waits: &mut self.gpu_waits,
             submitted: None,
             unwaited: Vec::new(),
+            stored_to: Vec::new(),
             ran: 0,
             splits: 0,
             passes_held: 0,
@@ -1828,6 +1859,9 @@ struct Recorder<'a> {
     /// order: a fresh indirect argument is read only after a flush, which
     /// reads whether each stopped.
     unwaited: Vec<u64>,
+    /// The regions of title memory the vertices of a draw made since the
+    /// last flush may have stored to, each once.
+    stored_to: Vec<WrittenRegion>,
     /// Made pieces a wait in this execute showed to have run
     /// ([`Resolve::pending_count`] after it).
     ran: usize,
@@ -1956,6 +1990,7 @@ impl Recorder<'_> {
             self.count_inside(started, BEFORE_WAIT);
             self.ran = self.resolve.pending_count();
         }
+        self.stored_to.clear();
         Ok(())
     }
 
@@ -2158,6 +2193,38 @@ fn stores_seen(list: &ID3D12GraphicsCommandList, stored: &[ID3D12Resource]) {
     unsafe { list.ResourceBarrier(&barriers) };
 }
 
+/// Records into `list` what opens `written` to the draw recorded next: it
+/// waits for all that used the memory before, through whichever resource.
+// shortcut: every draw that stores waits for the one before it, as their
+// stores may meet; let runs of them that store to one place go together
+// when a run shows the waits cost.
+fn open_to_stores(list: &ID3D12GraphicsCommandList, written: &WrittenRegion) {
+    let (from, to) = (
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    );
+    let barriers = [aliasing(None, None), transition(&written.buffer, from, to)];
+    // SAFETY: the list is open, and the title's heaps hold the buffer until
+    // the execute is settled.
+    unsafe { list.ResourceBarrier(&barriers) };
+}
+
+/// Records into `list` that what runs after a draw sees what its vertices
+/// stored to `written`, through whichever resource.
+fn close_to_stores(list: &ID3D12GraphicsCommandList, written: &WrittenRegion) {
+    let (from, to) = (
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    let barriers = [
+        unordered(&written.buffer),
+        transition(&written.buffer, from, to),
+        aliasing(None, None),
+    ];
+    // SAFETY: as in `open_to_stores`.
+    unsafe { list.ResourceBarrier(&barriers) };
+}
+
 /// The DXGI format of an index format.
 fn index_format(format: IndexFormat) -> DXGI_FORMAT {
     match format {
@@ -2251,9 +2318,12 @@ impl Host for Recorder<'_> {
     }
 
     /// Reads the counts in place, after a flush when `after_work` and a
-    /// dispatch was made since the last wait (compute replay plan C6).
+    /// dispatch was made since the last wait (compute replay plan C6), or
+    /// when a draw made since then may have stored to them: replay follows
+    /// the writes of dispatches alone, so `after_work` says nothing of it.
     fn read_argument(&mut self, at: u64, after_work: bool) -> Result<ArgumentRead, Unresolved> {
-        let waited = after_work && !self.unwaited.is_empty();
+        let stored = |region: &WrittenRegion| region.meets(at, MESH_ARGUMENT_BYTES);
+        let waited = (after_work && !self.unwaited.is_empty()) || self.stored_to.iter().any(stored);
         let mut stopped = Vec::new();
         if waited {
             self.flush()?;
@@ -2451,6 +2521,9 @@ impl Recorder<'_> {
             waves: arguments.memory[0],
         };
         self.set_draw_state(&list, draw, &set);
+        if let Some(written) = &arguments.written {
+            open_to_stores(&list, written);
+        }
         // SAFETY: the list is open and its state is set; the decode capped
         // every count and checked that an index buffer holds the indices.
         unsafe {
@@ -2465,6 +2538,13 @@ impl Recorder<'_> {
             }
         }
         stores_seen(&list, &arguments.stored);
+        let vertex_store_assumed = arguments.written.is_some();
+        if let Some(written) = arguments.written {
+            close_to_stores(&list, &written);
+            if !self.stored_to.contains(&written) {
+                self.stored_to.push(written);
+            }
+        }
         self.probe(&list, draw);
         self.passes_held += DRAW_PASSES;
         self.slots_passed_over += arguments.slots_passed_over;
@@ -2479,6 +2559,7 @@ impl Recorder<'_> {
             loaded: arguments.loaded,
             footprint_assumed: arguments.footprint_assumed,
             store_depth_assumed: arguments.store_depth_assumed,
+            vertex_store_assumed,
             mesh_launch_assumed: false,
             mesh_indirect_assumed: false,
         })
@@ -2574,6 +2655,8 @@ impl Recorder<'_> {
             loaded: arguments.draw.loaded,
             footprint_assumed: arguments.draw.footprint_assumed,
             store_depth_assumed: arguments.draw.store_depth_assumed,
+            // No vertex entry of a mesh pipeline stores to title memory.
+            vertex_store_assumed: false,
             mesh_launch_assumed: true,
             mesh_indirect_assumed: false,
         })
@@ -2794,6 +2877,13 @@ impl Recorder<'_> {
             list.SetPipelineState(&pipeline.state);
             for (root, &at) in DRAW_MEMORY_ROOTS.into_iter().zip(memory) {
                 list.SetGraphicsRootShaderResourceView(root, at);
+            }
+            if pipeline.wide {
+                let written = arguments.written.as_ref();
+                let at = written.map_or(arguments.vertex_stops, |region| {
+                    region.buffer.GetGPUVirtualAddress()
+                });
+                list.SetGraphicsRootUnorderedAccessView(WRITTEN_ROOT, at);
             }
             list.SetGraphicsRootShaderResourceView(LAUNCH_ROOT, arguments.launch);
             list.SetGraphicsRootShaderResourceView(WAVES_ROOT, set.waves);

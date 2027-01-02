@@ -357,7 +357,7 @@ fn copied_back(
     // leaked when it may still run.
     let ran = run_once(gpu, |list| unsafe {
         if aliased {
-            list.ResourceBarrier(&[aliasing(None, from)]);
+            list.ResourceBarrier(&[aliasing(None, Some(from))]);
         }
         list.CopyBufferRegion(&readback, 0, from, offset, bytes as u64);
     });
@@ -388,7 +388,7 @@ fn gpu_write(
     // SAFETY: both buffers live until the GPU has run the list, or are
     // leaked when it may still run.
     let ran = run_once(gpu, |list| unsafe {
-        list.ResourceBarrier(&[aliasing(None, to)]);
+        list.ResourceBarrier(&[aliasing(None, Some(to))]);
         list.CopyBufferRegion(to, offset, &source, 0, bytes.len() as u64);
     });
     if ran.is_err() {
@@ -757,9 +757,9 @@ fn aliased_in_one_list(
         // SAFETY: every buffer lives until the GPU has run the list, or is
         // leaked when it may still run.
         let ran = run_once(gpu, |list| unsafe {
-            list.ResourceBarrier(&[aliasing(None, to)]);
+            list.ResourceBarrier(&[aliasing(None, Some(to))]);
             list.CopyBufferRegion(to, to_offset, &source, 0, TILE_BYTES);
-            list.ResourceBarrier(&[aliasing(Some(to), from)]);
+            list.ResourceBarrier(&[aliasing(Some(to), Some(from))]);
             list.CopyBufferRegion(&readback, 0, from, from_offset, TILE_BYTES);
         });
         if let Err(why) = ran {

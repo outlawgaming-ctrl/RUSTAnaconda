@@ -904,7 +904,7 @@ pub fn write_target_counts() -> Option<TargetCounts> {
 }
 
 /// [`WRITE_TARGETS`], locked.
-fn write_targets() -> std::sync::MutexGuard<'static, WriteTargets> {
+pub(crate) fn write_targets() -> std::sync::MutexGuard<'static, WriteTargets> {
     WRITE_TARGETS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

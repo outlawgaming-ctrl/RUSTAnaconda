@@ -537,9 +537,9 @@ either off.
   run ended.
 - **Packing check** (headless, `launch::packing_difference`): each active
   lane's exports alone equal the same lane's in its whole wave, and so do
-  the images all lanes leave (step 124), run alone one after the other. A
-  program whose lanes reach one texel by several instructions may so be
-  reported for the order alone. A world
+  the images and the memory all lanes leave (steps 124 and 130), run alone
+  one after the other. A program whose lanes reach one texel or dword by
+  several instructions may so be reported for the order alone. A world
   whose whole wave stops is not compared, and the test counts the worlds
   it did compare. Run on the hand-written vertex and pixel shapes now; on
   the title's own shaders by the local game test once their launch block
@@ -8220,7 +8220,8 @@ compute, and drawn from what the waves exported.
     so the state after the call is the state before it, and a refused
     indirect draw leaves just what a refused direct draw leaves. No target
     changes its state, no buffer becomes stale, and the draw is counted. The
-    gap both share: replay follows the buffer writes of dispatches only. 474
+    gap both share: replay follows the buffer writes of dispatches only, and
+    since step 130 those a made draw's vertices may make. 474
     of the 56,025 draw entry lines of run 334 that are not a mesh pipeline's
     name a `buffer_store_dword` among what stops the vertex program, and
     there may be more, as a line names only the first stops. If a refused
@@ -9336,7 +9337,8 @@ compute, and drawn from what the waves exported.
     eight regions when its own launch rows name the descriptor table of a
     root parameter other than 0 or, since step 104, the view heap
     (`Evidence::lane_launch`), and two when they
-    do not. A mesh stage reads eight always, as since step 86. So whoever
+    do not. A mesh stage reads eight always, as since step 86, and so does a
+    vertex entry that stores, since step 130. So whoever
     keeps an entry by its container and targets needs no more to tell the two
     forms apart. An entry of eight regions has step 86's read-only form
     (`regions_read.hlsl`, t0, t3 and t71 to t76); nothing in the HLSL files
@@ -10944,7 +10946,8 @@ compute, and drawn from what the waves exported.
      of its dispatches were logged before, and its line ends with the table and
      the slot. Run 334 logged no program with one. A program whose stores are
      not known is not refused: it is taken to write every open buffer, as
-     before. The waves of a draw store nothing.
+     before. The waves of a draw stored nothing then; a vertex's may since
+     step 130, by the same rule.
 
      **The log names each refused form once.** A method's first 256 calls are
      logged, and run 334 had used them up before its scene. A refused call of
@@ -11385,3 +11388,89 @@ compute, and drawn from what the waves exported.
      discards, gives its depth or writes an image, which would settle it; the
      count of the stop `a memory write by lanes while a lane the wave does not
      hold is active`; and how many draws are refused for having no target.
+
+130. Built, the buffer stores of vertex programs. Run 334 made no host
+     pipeline for 449 descriptions whose pixel reads an attribute the vertex
+     entry does not link: that entry stops before its exports. They come from
+     224 vertex programs, each with one `buffer_store_dword`, and for 343 of
+     the 449 that store is the one thing that stops it.
+
+     **The entry.** A vertex entry is lowered as before. Only when a store
+     stops it there is it lowered again to store
+     (`container::vertex_entry`, `LaneLaunch::stores`), so the text of every
+     other entry is the same as before. That form reads eight regions whatever
+     its rows name (step 93), and may write one of them, which its launch block
+     names after all else but the images (`give_written`). It writes that one
+     through a buffer of its own (u1), and reads it through the same buffer, so
+     a vertex loads back what it stored (`regions_stored.hlsl`). An address is
+     answered by the same region as in a load; when that is not the region it
+     may write, the store stops by name. Only stores of whole dwords run
+     (`store::VERTEX_WRITE`).
+
+     **Which region.** The base of the store's V# is followed back to the
+     launch as a T#'s address is (step 110, `ImageSources::buffer`). The host
+     works it out for each draw (`resolve::written_base`), also through a buffer
+     the draw's rows name, opens the commit that holds it to write, and gives
+     the draw that region before those of the buffers its rows name, as the
+     regions may run out. It is opened as a
+     second buffer over the same heap (`TitleMemory::writer`), because the draw
+     may read the region too, in its other stages or as its index buffer, and
+     one Direct3D resource cannot be in both states. Each storing draw waits
+     for what used the memory before it, and what comes after waits for the
+     draw, so the list is not split for it. A V# the host made read only, one
+     whose last view the host did not serve, and one in no held commit give no
+     region; so does one that a select or a sum made, when any descriptor it
+     may come from is such a one. The draw is then made all the same, says so
+     once a description, and only the vertices that reach the store stop.
+
+     **An indirect argument** in a region such a draw was given is read only
+     after the draw has run, as one that a dispatch wrote is. Replay's own
+     account of who wrote an argument still knows dispatches alone, so it is
+     the host that waits (`Recorder::read_argument`).
+
+     **One assumption**, counted by `Hatch::VertexStoreAssumed` for each made
+     draw given a region. A host runs a vertex as often as it likes and in any
+     order, as the console may in its own way, so a store that is not of a
+     value the vertex alone makes may leave something else. And which bytes the
+     draw's other stages and its index buffer see where a vertex stores,
+     Direct3D does not say: the first draw that stores in a commit may read
+     there what its card copy held before.
+
+     Left out, and refused by name: a vertex's atomics and typed stores; its
+     image writes; the stores of mesh programs; stores through V#s from more
+     than one place, which make the entry stop as before; what such a buffer
+     holds past the end of its commit; and a 32-bit address that the regions
+     given before the buffers do not answer. As every draw given a list of
+     regions (steps 86 and 93), one whose tables, or a buffer its rows name
+     below 4 GiB, cannot be given is refused whole, for its memory, also when
+     none of its vertices reaches the store. Not followed: what a refused draw
+     or a stopped vertex would have stored; the tables and T#s the host reads
+     as it replays, which are read before a storing draw of the same execute
+     has run; and an argument stored through one view of a pool page and read
+     through another, as with a dispatch's. The survey (§10) still lists the store among what stops a
+     vertex program, and the draw's entry line says `stores`, or why the store
+     was not followed.
+
+     **Proof:** unit tests without the game: which writes run in a vertex's
+     wave and which stop by name; which programs are lowered again, and what
+     the entry of each of the others says; a V#'s base followed to a table, to
+     a buffer, through a select and a sum, and back to each descriptor it may
+     come from; the regions a storing draw is given and their order; an
+     argument read after a wait that replay did not ask for; the count; and
+     that the packing check (§6) sees a dword that differs alone. On a software
+     adapter in a container, drawn vertices leave the interpreter's dwords in
+     the region they are given to write, whichever it is, and no other changes;
+     and through the resolver a draw's vertices store to the buffer their table
+     names, and through a V# that only such a buffer holds; a later draw
+     fetches them as its vertices, later dispatches add to them and run the
+     groups they say, and a second storing draw reads them; and a buffer in no
+     held commit, or whose view was not served, stops the vertices alone. Each
+     rule was seen failing when taken out, but the two barriers around a
+     storing draw, which no software adapter needs. Not yet run on WARP, in the
+     game or on a real card.
+
+     **To read from the next run:** the count of `VertexStoreAssumed`; the
+     lines `what its vertices store to is not given`, by reason; the draw
+     entries' `store not followed`; how many of the 449 descriptions still get
+     no host pipeline; and whether `IndirectFlush` rises with no dispatch
+     before the wait.

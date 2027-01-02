@@ -176,6 +176,54 @@ fn only_the_low_regions_of_a_mesh_lowering_answer_a_32_bit_address() {
 }
 
 #[test]
+fn a_storing_vertexs_dwords_are_found_by_region_and_written_through_one_buffer() {
+    let launch = crate::LaneLaunch {
+        wide: true,
+        stores: true,
+        ..crate::LaneLaunch::default()
+    };
+    let lowered = crate::lower_lane_with(&[ENDPGM], STEP_LIMIT, launch);
+    let given = crate::Launch {
+        vertex_index: Some(0),
+    };
+    let entry = lowered.vertex(&given).unwrap();
+    // Where `give_written` puts it, past the count of low regions.
+    for line in [
+        constant("LAUNCH_LOW_REGIONS", launch_region(COMPUTE_REGIONS)),
+        constant("LAUNCH_WRITTEN_REGION", launch_region(COMPUTE_REGIONS) + 1),
+        "RWByteAddressBuffer stores_to : register(u1);".to_string(),
+        "stores_to.Store(place.x * DWORD_BYTES, value);".to_string(),
+    ] {
+        assert_eq!(entry.matches(&line).count(), 1, "{line}");
+    }
+    let steps = entry.lines().map(str::trim);
+    let steps = steps.skip_while(|line| *line != "uint2 at;").skip(1);
+    let expected = (0..COMPUTE_REGIONS).rev().flat_map(|n| {
+        let (header, buffer) = (region_header(n), region_buffer(n));
+        [
+            format!("at = region_index({header}, address);"),
+            format!("at = {n}u < answering ? at : uint2(0u, 0u);"),
+            format!(
+                "found = at.y != 0u ? uint3({buffer}_load(at.x), at.x, {}u) : found;",
+                n + 1
+            ),
+        ]
+    });
+    let expected: Vec<_> = expected.chain(["return found;".to_string()]).collect();
+    assert_eq!(steps.take(expected.len()).collect::<Vec<_>>(), expected);
+    // A wide lane that only reads is as it was.
+    let reading = crate::LaneLaunch {
+        stores: false,
+        ..launch
+    };
+    let reading = crate::lower_lane_with(&[ENDPGM], STEP_LIMIT, reading);
+    let reading = reading.vertex(&given).unwrap();
+    for gone in ["LAUNCH_WRITTEN_REGION", "RWByteAddressBuffer", "mem_found"] {
+        assert!(!reading.contains(gone), "{gone}");
+    }
+}
+
+#[test]
 fn the_assembly_entry_reads_the_waves_by_the_crates_constants() {
     let lowered = exporting();
     let hlsl = assembly(&lowered).unwrap();

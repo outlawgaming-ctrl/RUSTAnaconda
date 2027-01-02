@@ -83,6 +83,11 @@ const BUFFER_VECTOR: &[u32] = &[0xe030_1000, 0x8002_0100];
 /// `image_sample v[0:3], v[4:5], s[8:15], s[16:19] dmask:0xf` of a 2D
 /// image.
 const SAMPLE: &[u32] = &[0xf080_0f08, 0x0082_0004];
+/// `buffer_store_dword v4, v1, s[8:11], 0 offen`.
+const STORE: &[u32] = &[0xe070_1000, 0x8002_0401];
+/// `s_mov_b64 s[8:9], s[12:13]`, and `s_mov_b32 s8, 0`.
+const V_SHARP_MOVED: &[u32] = &[0xbe88_040c];
+const ZERO_S8: &[u32] = &[0xbe88_0380];
 /// `s_swappc_b64 s[30:31], s[2:3]`.
 const CALL_LOADED: &[u32] = &[0xbe9e_2102];
 /// `s_swappc_b64 s[30:31], s[8:9]`.
@@ -162,6 +167,9 @@ fn each_word_is_the_instruction_meant() {
             SAMPLE,
             "image_sample v[0:3], v[4:5], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D",
         ),
+        (STORE, "buffer_store_dword v4, v1, s[8:11], 0 offen"),
+        (V_SHARP_MOVED, "s_mov_b64 s[8:9], s[12:13]"),
+        (ZERO_S8, "s_mov_b32 s8, 0"),
         (CALL_LOADED, "s_swappc_b64 s[30:31], s[2:3]"),
         (CALL_LAUNCHED, "s_swappc_b64 s[30:31], s[8:9]"),
         (CALL_PLACE_1, "s_call_b64 s[30:31], 1"),
@@ -299,6 +307,63 @@ fn a_t_sharp_not_followed_says_what_it_rests_on() {
         let lane = image_site(&[FIRST_LANE_S9, both, LOAD_16]);
         assert_eq!(lane, Err(Leaf::Vector));
         assert_eq!(image_site(&[both, LOAD_16]), Err(Leaf::Vcc));
+    }
+}
+
+/// Where the buffer store that ends the program of `parts` has the base of its
+/// V#, in s[8:11], from.
+fn buffer_site(parts: &[&[u32]]) -> Result<BufferSite, Leaf> {
+    let program = [parts, &[STORE, ENDPGM]].concat().concat();
+    let cases = reach(&mut Emitter::surveying(&program, Wave::Wave64));
+    let access = program.len() - ENDPGM.len() - STORE.len();
+    ImageSources::of(&cases).buffer(access, 8)
+}
+
+/// What this proves (§12.4 step 130): the base of a V# is followed whether it
+/// is loaded, launched or made by the steps the host runs, each dword on its
+/// own, and what it rests on otherwise is said.
+#[test]
+fn the_base_of_a_v_sharp_is_followed_dword_by_dword() {
+    let launched = |low, high| [Word::Launch(low), Word::Launch(high)];
+    let root = buffer_site(&[]).unwrap();
+    assert_eq!((&root.steps[..], root.base), (&[][..], launched(8, 9)));
+    // The V# at dword 0 of the table at s2, and one four dwords on.
+    let loaded = |count, first| {
+        let load = Load {
+            base: LoadBase::Pointer([Word::Launch(2), Word::Launch(3)]),
+            offset: 0,
+            register: Word::Constant(0),
+            count,
+        };
+        let base = [Word::Of(0, first), Word::Of(0, first + 1)];
+        (vec![Step::Load(load)], base)
+    };
+    let site = |parts: &[&[u32]]| {
+        let site = buffer_site(parts).unwrap();
+        (site.steps.to_vec(), site.base)
+    };
+    assert_eq!(site(&[LOAD_16]), loaded(16, 0));
+    assert_eq!(site(&[LOAD_16, V_SHARP_MOVED]), loaded(16, 4));
+    // The low half of one thing and the high half of another.
+    let (steps, [_, high]) = loaded(16, 0);
+    assert_eq!(
+        site(&[LOAD_16, ZERO_S8]),
+        (steps, [Word::Constant(0), high])
+    );
+    for (name, parts, leaf) in [
+        (
+            "loaded at a lane's",
+            &[FIRST_LANE, LOAD_16][..],
+            Leaf::Vector,
+        ),
+        ("VCC", &[VCC_TO_S2, LOAD_16], Leaf::Vcc),
+        ("EXEC", &[EXEC_TO_S2, LOAD_16], Leaf::ExecOrM0),
+        ("one path's", &[SKIP_ONE, ADD, LOAD_16], Leaf::Paths),
+        ("a call before", &[CALL_LAUNCHED], Leaf::Call),
+        ("its own place", &[GET_PC, LOAD_16], Leaf::Scalar),
+        ("one dword on one path", &[SKIP_ONE, ZERO_S8], Leaf::Paths),
+    ] {
+        assert_eq!(buffer_site(parts), Err(leaf), "{name}");
     }
 }
 

@@ -30,7 +30,9 @@ use crate::scalar::{
     extracted, extracted_signed, COMPARE_CONSTANT, COUNTER_WAITS, FIELD_WIDTH, MODE_DENORMALS_KEPT,
     MODE_HALF_ROUND, MODE_ROUND, PURE, REGISTER_BITS, SIGNED_FIELD_END,
 };
-use crate::store::{ATOMIC_RETURN, READ_ONLY, SHARED_BARRIER, STORE_CHANNELS, STORE_SELECT};
+use crate::store::{
+    ATOMIC_RETURN, READ_ONLY, SHARED_BARRIER, STORE_CHANNELS, STORE_SELECT, VERTEX_WRITE,
+};
 use crate::vector::{plain, COMPARES, LANEWISE, PAST_THE_VGPRS};
 use crate::{
     base_name, double, float, Error, Refusal, Wave64, HALF_LANES, HALVES, LANES, QUAD_LANES, VGPRS,
@@ -11316,6 +11318,73 @@ fn a_writable_waves_lane_alone_writes_as_it_did() {
     let mut alone = read_only.alone(5);
     assert_eq!(refusal(run(&mut alone, &[STORE_DWORD, ENDPGM])), READ_ONLY);
 }
+
+/// What this proves: a vertex's wave that stores writes what a writable one
+/// does, plain and indexed, its lanes alone too; that it writes nothing by an
+/// atomic or a typed store; that `s_barrier` runs in it as in a read-only
+/// wave; and that the refusals known before a run are those of the run.
+#[test]
+fn a_vertexs_wave_stores_dwords_as_a_writable_one_does_and_writes_no_other_way() {
+    let raw = || store_data_wave(|lane| 16 * lane as u32);
+    let as_vertex = |wave: &Wave64| Wave64 {
+        writable: false,
+        stores: true,
+        ..wave.clone()
+    };
+    for (wave, line) in [
+        (raw(), STORE_X4),
+        (raw(), STORE_PLAIN_X4_16),
+        (indexed_store_wave(RECORD, 1, |_| 0), STORE_IDX_X4),
+    ] {
+        for lanes in [wave.clone(), wave.alone(5)] {
+            let (mut vertex, mut writable) = (as_vertex(&lanes), lanes);
+            run(&mut vertex, &[BARRIER, line, ENDPGM]).unwrap();
+            run(&mut writable, &[line, ENDPGM]).unwrap();
+            assert_ne!(vertex.memory.dwords, memory_with([]), "{}", line.0);
+            assert!(vertex.memory == writable.memory, "{}", line.0);
+        }
+        let mut alone = as_vertex(&wave).alone(5);
+        run(&mut alone, &[line, ENDPGM]).unwrap();
+        assert_eq!(Wave64::vertex_refusal(&decoded(line)), None, "{}", line.0);
+    }
+    for line in [ATOMIC_ADD, ATOMIC_ADD_IDX_NO_RETURN, STORE_FORMAT_X] {
+        let mut vertex = as_vertex(&indexed_store_wave(RECORD, 1, |_| 0));
+        // Refused with no lane active too, as a read-only wave's write is.
+        for exec in [vertex.exec, 0] {
+            vertex.exec = exec;
+            let why = refusal(run(&mut vertex, &[line, ENDPGM]));
+            assert_eq!(why, VERTEX_WRITE, "{}", line.0);
+        }
+        assert_eq!(vertex.memory.dwords, memory_with([]), "{}", line.0);
+        assert_eq!(Wave64::vertex_refusal(&decoded(line)), Some(VERTEX_WRITE));
+        assert_eq!(Wave64::refusal(&decoded(line)), Some(READ_ONLY));
+    }
+    // What is no write is refused as in every other wave.
+    for line in [BARRIER, MOV_V1_7, SWIZZLE_NO_FORM] {
+        let inst = decoded(line);
+        assert_eq!(Wave64::vertex_refusal(&inst), Wave64::refusal(&inst));
+    }
+}
+
+/// What this proves: a program whose every export is the same alone, but that
+/// leaves other memory when its lanes run one after the other, differs; and
+/// that one whose lanes each store to their own dword does not.
+#[test]
+fn a_program_whose_lanes_read_what_the_others_store_differs_alone() {
+    let mut wave = store_data_wave(|lane| 16 * lane as u32);
+    (wave.writable, wave.stores) = (false, true);
+    let differs = |lines: &[Line]| packing_difference(&program(lines), &wave, STEP_LIMIT, 1);
+    assert_eq!(differs(&[STORE_X4, ENDPGM]), Ok(None));
+    // Every lane adds one to dword 0: one more in all when they run at once.
+    let count = [LOAD_PLAIN, ADD_V4_1, STORE_PLAIN, ENDPGM];
+    assert_eq!(differs(&count), Ok(Some(SOME[0])));
+}
+
+const ADD_V4_1: Line = ("v_add_nc_u32_e32 v4, 1, v4", &[0x4a080881]);
+const STORE_PLAIN: Line = (
+    "buffer_store_dword v4, off, s[0:3], 0",
+    &[0xe0700000, 0x80000400],
+);
 
 #[test]
 fn an_out_of_range_atomic_writes_nothing_and_its_return_is_refused() {

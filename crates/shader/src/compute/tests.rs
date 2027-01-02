@@ -47,13 +47,14 @@ fn refusals(lowered: &Lowered) -> Vec<Refusal> {
 }
 
 #[test]
-fn a_write_is_lowered_in_a_compute_program_and_stops_in_every_other_form() {
+fn a_write_is_lowered_in_a_compute_program_and_stops_in_every_read_only_form() {
     for words in [STORE_X2, STORE_IDX_X4, ADD_GLC, SMIN_GLC, CMPSWAP_GLC] {
         let program = program(&words);
         let compute = lower_compute(&program, STEP_LIMIT);
         assert!(!refusals(&compute).contains(&READ_ONLY), "{words:#x?}");
         assert_eq!(compute.approximations().len(), 1, "the lane order");
-        // The wave and draw forms and a mesh wave stop by name, as the
+        // The wave form, a draw form not lowered to store and a mesh wave
+        // stop by name, as the
         // interpreter refuses a write in a wave whose memory is read-only.
         let wave = lower(&program, STEP_LIMIT);
         let lane = lower_lane(&program, STEP_LIMIT);

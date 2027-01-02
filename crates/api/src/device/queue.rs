@@ -45,8 +45,8 @@
 //! lists hold lie, and what marked their buffer as one the title's GPU may
 //! write, is found after those copies and kept with the recording; replay
 //! reads the counts in command order, after the host's work before them
-//! when a made dispatch may have written them (docs/shader-draw-form.md
-//! §12.4 step 6, compute replay plan C6). Each draw made from one counts
+//! when a made dispatch, or a made draw's vertices, may have written them
+//! (docs/shader-draw-form.md §12.4 steps 6 and 130, compute replay plan C6). Each draw made from one counts
 //! `Hatch::MeshIndirectAssumed`: the argument's layout is assumed, and
 //! nothing shows that the title's GPU does not write an unmarked buffer.
 //! Each wait the host took to read one counts `Hatch::IndirectFlush`.
@@ -204,7 +204,9 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
 /// that reads a texture loaded from title memory (`TextureLoadAssumed`), and
 /// each that reads an image by a sample that picks its levels
 /// (`SampleFootprintAssumed`), and each made draw whose pixels store to an
-/// image under a test that may reject them (`PixelStoreDepthAssumed`).
+/// image under a test that may reject them (`PixelStoreDepthAssumed`), and
+/// each whose vertices were given a region of title memory to store to
+/// (`VertexStoreAssumed`).
 fn count_hatches(hatches: &HatchTally, executed: &Executed) {
     list::count_dropped(hatches, not_made(executed));
     list::count_unapplied(hatches, executed.barriers_refused.total());
@@ -247,6 +249,11 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
         hatches,
         Hatch::PixelStoreDepthAssumed,
         executed.draws_store_depth_assumed,
+    );
+    list::count(
+        hatches,
+        Hatch::VertexStoreAssumed,
+        executed.draws_vertex_store_assumed,
     );
     list::count(
         hatches,
@@ -1471,6 +1478,7 @@ mod tests {
             draws_footprint_assumed: 2,
             dispatches_footprint_assumed: 3,
             draws_store_depth_assumed: 7,
+            draws_vertex_store_assumed: 8,
             slots_in_no_commit: 5,
             heap_records_partly: 3,
             regions_learned_from_stop: 2,
@@ -1498,6 +1506,7 @@ mod tests {
         assert_eq!(hatches.get(Hatch::TextureLoadAssumed), 4 + 3);
         assert_eq!(hatches.get(Hatch::SampleFootprintAssumed), 2 + 3);
         assert_eq!(hatches.get(Hatch::PixelStoreDepthAssumed), 7);
+        assert_eq!(hatches.get(Hatch::VertexStoreAssumed), 8);
         assert_eq!(hatches.get(Hatch::MeshLaunchAssumed), 1);
         assert_eq!(hatches.get(Hatch::MeshIndirectAssumed), 1 + 2);
         assert_eq!(hatches.get(Hatch::ComputeLaunchAssumed), 3);

@@ -902,6 +902,8 @@ const ZERO_S0_PAIR_MISALIGNED: u32 = 0xbe81_0480;
 const ZERO_EXEC_LO: u32 = 0xbefe_0380;
 /// `buffer_load_dword v1, v4, s[8:11], 0 offen`: v1 is written.
 const LOAD_V1: [u32; 2] = [0xe030_1000, 0x8002_0104];
+/// `buffer_store_dword v7, v4, s[8:11], 0 offen`.
+const STORE_V7: [u32; 2] = [0xe070_1000, 0x8002_0704];
 /// `s_cbranch_scc1 65532`, from dword 4 back to dword 1.
 const BACK_TO_1: u32 = 0xbf85_fffc;
 /// `v_frexp_mant_f16_e32 v0, s4`, which the interpreter refuses.
@@ -959,6 +961,7 @@ fn each_scanned_word_is_the_instruction_meant() {
         (PERMUTE_FI, "v_permlane16_b32 v20, v4, s8, s9 op_sel:[1,0]"),
         (WRITE_LANE_V1, "v_writelane_b32 v1, s8, 0"),
         (LOAD_V1, "buffer_load_dword v1, v4, s[8:11], 0 offen"),
+        (STORE_V7, "buffer_store_dword v7, v4, s[8:11], 0 offen"),
         (INTERP_HALF, "v_interp_p1ll_f16 v20, v4, attr0.x"),
     ] {
         let (inst, dwords) = decode_wave(&words, 0, Wave::Wave64).unwrap();
@@ -1147,6 +1150,15 @@ fn a_buffer_load_writes_its_data_and_does_not_read_it() {
     assert!(!reads_of(&inst, name).contains(&Reg::Vgpr(1)));
     let after = Written::default().after(&inst, name);
     assert!(after.regs.contains(&Reg::Vgpr(1)));
+}
+
+#[test]
+fn a_buffer_store_reads_its_data_and_its_address_and_writes_neither() {
+    let (inst, name) = decoded(&STORE_V7);
+    for register in [7, 4] {
+        assert!(reads_of(&inst, name).contains(&Reg::Vgpr(register)));
+    }
+    assert!(Written::default().after(&inst, name).regs.is_empty());
 }
 
 #[test]

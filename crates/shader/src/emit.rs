@@ -510,6 +510,10 @@ pub(crate) struct Emitter<'a> {
     /// Whether the waves are given writable memory (`Wave64::writable`, a
     /// compute program's): stores and atomics are lowered, not stopped.
     pub(crate) writable: bool,
+    /// Whether the waves are a vertex's that may write one of the regions
+    /// they read (`Wave64::stores`, `crate::LaneLaunch::stores`): buffer
+    /// stores are lowered, and no atomic.
+    pub(crate) stores: bool,
     /// The memory regions writable waves are given
     /// (`crate::COMPUTE_REGIONS_FIRST`, or `crate::COMPUTE_REGIONS` for a
     /// wide entry, §12.4 step 46); the stores and atomics reach each. Of
@@ -572,6 +576,7 @@ impl<'a> Emitter<'a> {
             reads_place: false,
             barycentrics: None,
             writable: false,
+            stores: false,
             regions: COMPUTE_REGIONS_FIRST,
             gather_assumed: None,
             gathers: false,
@@ -611,6 +616,7 @@ impl<'a> Emitter<'a> {
             pixel_quads: self.pixel_quads,
             barycentrics: self.barycentrics,
             writable: self.writable,
+            stores: self.stores,
             regions: self.regions,
             gather_assumed: self.gather_assumed,
             share_always: self.share_always,
@@ -631,7 +637,8 @@ impl<'a> Emitter<'a> {
 
     /// This emitter, when `wide` for waves given
     /// [`COMPUTE_REGIONS`](crate::COMPUTE_REGIONS) memory regions to read
-    /// and none to write: a mesh shader's (docs/shader-draw-form.md §12.4
+    /// and none to write, but for the one a vertex's may (`stores`): a mesh
+    /// shader's (docs/shader-draw-form.md §12.4
     /// step 86), and a vertex's or pixel's whose launch names a table after
     /// the first (step 93) or the view heap (step 104). Its cases share
     /// functions however small the program: a case that loads tests eight
@@ -767,6 +774,8 @@ impl<'a> Emitter<'a> {
             Wave64::writable_refusal(inst)
         } else if self.pixel_quads {
             Wave64::pixel_refusal(inst)
+        } else if self.stores {
+            Wave64::vertex_refusal(inst)
         } else {
             Wave64::refusal(inst)
         };
@@ -805,7 +814,7 @@ impl<'a> Emitter<'a> {
             Encoding::Smem => self.scalar_load(inst, name),
             Encoding::Mubuf | Encoding::Mtbuf => match LaneWrite::of(inst, name) {
                 // A write the refusal above let through: the wave's memory
-                // is writable.
+                // is writable, or one region of a vertex's.
                 Ok(write) => Some(self.lane_write(inst, &write)),
                 Err(_) => self.lane_load(inst, name),
             },
@@ -1175,8 +1184,8 @@ impl<'a> Emitter<'a> {
         written.collect()
     }
 
-    /// A store or atomic in a wave given writable memory
-    /// (`anaconda_wave::store`): with a lane active, the descriptor's
+    /// A store or atomic in a wave given writable memory, or a store of
+    /// whole dwords in a vertex's that stores (`anaconda_wave::store`): with a lane active, the descriptor's
     /// refusals, then each active lane's dwords, lowest lane first, placed
     /// as a load places them; the first that no region gives
     /// ([`NOT_GIVEN`]), that straddles ([`STRADDLES`]), or that is out of

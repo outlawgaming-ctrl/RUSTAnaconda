@@ -10,6 +10,8 @@ use anaconda_pipeline::launch::{
     WRITE_SLOTS_HEAP,
 };
 use anaconda_rdna::decode;
+use anaconda_wave::image::{Load, LoadBase, Step, Word};
+use std::sync::Arc;
 
 /// A record long enough for its decoded fields and its tables' counts.
 const FILLED_RECORD_BYTES: usize = 0x60;
@@ -2146,6 +2148,104 @@ fn slot_2_read() -> ImageUse {
         levels: true,
     }
 }
+/// The vertex entry of `program`, whose record's table holds `rows`.
+fn vertex_of(program: &[u32], rows: &[[u32; TABLE_ROW_DWORDS]]) -> DrawEntry {
+    let code = code(&[program, &[ENDPGM]].concat());
+    let (record, tail) = record_with_rows(PIXEL_RECORD_BYTES, &code, rows);
+    let container = container_of(&fssm_with(&[VERTEX_SLOT], &record, &code, &tail));
+    let (entry, _) = vertex_entry(&container, None, StepLimits::BUILT_IN);
+    entry.unwrap()
+}
+
+/// What this proves (§12.4 step 130): the entry of a vertex program that
+/// stores through a V# its launch leads to is given every region and one it
+/// may write, whatever its rows name, and names where the V#'s base is from;
+/// one whose V# the host cannot follow, or that stores through two, stops at
+/// its stores as before and says why in the draw's line.
+#[test]
+fn a_vertex_entry_stores_only_where_the_host_can_follow_its_descriptor() {
+    // s_load_dwordx4 s[0:3], s[8:9], 0x20: the table's second slot.
+    let loaded = [&[0xf408_0004, 0xfa00_0020][..], &STORE_S0].concat();
+    let table = [3, 8, 1, 0, 8];
+    let site = BufferSite {
+        steps: Arc::new([Step::Load(Load {
+            base: LoadBase::Pointer([Word::Launch(8), Word::Launch(9)]),
+            offset: 0x20,
+            register: Word::Constant(0),
+            count: 4,
+        })]),
+        base: [Word::Of(0, 0), Word::Of(0, 1)],
+    };
+    let writes = |entry: &DrawEntry| {
+        let regions = entry.hlsl.contains("(t76)");
+        let written = entry.hlsl.contains("RWByteAddressBuffer stores_to");
+        assert_eq!(regions, written, "every region, and one of them written");
+        written
+    };
+    let read_only = READ_ONLY.to_string();
+    let refused = |entry: &DrawEntry| {
+        let mut stops = entry.stops.iter();
+        stops.any(|stop| stop.to_string().contains(&read_only))
+    };
+    for (rows, slots) in [(&[table][..], &[(0, 1)][..]), (&[], &[])] {
+        let entry = vertex_of(&loaded, rows);
+        assert_eq!(entry.written, Some(Ok(site.clone())));
+        assert_eq!(entry.table_slots, slots);
+        assert!(writes(&entry) && !refused(&entry), "{:?}", entry.stops);
+        let line = draw_line(Ok(&entry), Err(&String::new()));
+        assert!(line.contains("; stores)"), "{line}");
+    }
+    // v_readfirstlane_b32 s0, v0 after the load: a lane's own base. Then a
+    // store through the V# in s[0:3], and one through the next slot's.
+    let of_a_lane = [&loaded[..2], &[0x7e00_0500], &STORE_S0].concat();
+    let next = [&[0xf408_0004, 0xfa00_0040][..], &STORE_S0].concat();
+    for (program, why) in [
+        (of_a_lane, "its V# rests on a vector instruction's result"),
+        (
+            [&loaded[..], &next].concat(),
+            "stores through V#s from two places",
+        ),
+    ] {
+        let entry = vertex_of(&program, &[table]);
+        assert_eq!(entry.written, Some(Err(why.to_string())));
+        assert!(!writes(&entry) && refused(&entry), "{:?}", entry.stops);
+        assert_eq!(entry.table_slots, [], "narrow, as with no store");
+        let line = draw_line(Ok(&entry), Err(&String::new()));
+        assert!(
+            line.contains(&format!("; store not followed: {why})")),
+            "{line}"
+        );
+    }
+    // A store through the same V# twice is one place.
+    let twice = [&loaded[..], &STORE_S0].concat();
+    assert_eq!(vertex_of(&twice, &[table]).written, Some(Ok(site.clone())));
+    // An atomic's place does not count: every lane stops at it.
+    // buffer_atomic_add v0, v0, s[0:3], 0 idxen, through the next slot's V#.
+    let atomic = [0xf408_0004, 0xfa00_0040, 0xe0c8_2000, 0x8000_0000];
+    let atomic = vertex_of(&[&loaded[..], &atomic].concat(), &[table]);
+    assert_eq!(atomic.written, Some(Ok(site.clone())));
+    // A program with an image access is lowered twice, and stores both times.
+    let samples = [&loaded[..], &TABLE_T_SHARP_SLOT_2, &SAMPLE_S8].concat();
+    let samples = vertex_of(&samples, &[table]);
+    assert_eq!(samples.written, Some(Ok(site)));
+    assert!(
+        writes(&samples) && !refused(&samples),
+        "{:?}",
+        samples.stops
+    );
+    // Rows that name a slot past the most leave its regions unknown, so the
+    // launch is refused, on root parameter 0 too.
+    let reserved = vertex_of(&loaded, &[[3, 8 << 16, 1, 0, 8]]);
+    let launched = reserved.user_sgprs;
+    assert!(matches!(launched, Err(LaunchRefusal::Reserved { .. })));
+    assert_eq!(reserved.table_slots, []);
+    // An image's store alone is no buffer's: the entry is as it was.
+    // image_store v[0:3], v[4:5], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D.
+    let image = vertex_of(&[0xf020_1f08, 0x0002_0004], &[table]);
+    assert!(!writes(&image) && refused(&image), "{:?}", image.stops);
+    assert_eq!((image.written, &image.table_slots[..]), (None, &[][..]));
+}
+
 /// `s_load_dwordx4 s[8:11], s[4:5], s9`: a V# off the table at s4 at an
 /// offset register.
 const TABLE_V_SHARP_AT_S9: [u32; 2] = [0xf408_0202, 0x1200_0000];

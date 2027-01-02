@@ -56,6 +56,7 @@ use anaconda_wave::input::interpolates;
 use anaconda_wave::jump::{CALL_REGISTER, JUMP_REGISTER};
 use anaconda_wave::lanes::{PERMLANE_BOUND_CTRL, PERMLANE_FI};
 use anaconda_wave::scalar::{Condition, Control, EXEC_OPS};
+use anaconda_wave::store::LaneWrite;
 use anaconda_wave::vector::lanewise;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -884,13 +885,14 @@ fn regs(value: &Value) -> Vec<Reg> {
     }
 }
 
-/// Whether `inst` is a MUBUF, MTBUF or MIMG instruction, whose data VGPRs
-/// a load writes rather than reads.
+/// Whether `inst` is a MUBUF, MTBUF or MIMG instruction but a buffer write
+/// [`LaneWrite`] names: one that writes its data VGPRs and reads none of
+/// them, as a load does. An image write, and an atomic that returns, are
+/// told wrong: a vertex's wave always stops at them, and the scan there.
 fn loads_lanes(inst: &Instruction) -> bool {
-    matches!(
-        inst.encoding,
-        Encoding::Mubuf | Encoding::Mtbuf | Encoding::Mimg
-    )
+    let buffer = matches!(inst.encoding, Encoding::Mubuf | Encoding::Mtbuf);
+    let writes = buffer && LaneWrite::of(inst, base_name(inst.info.name)).is_ok();
+    (buffer || inst.encoding == Encoding::Mimg) && !writes
 }
 
 /// What `inst`, named `name`, reads: its source operands, as the survey's

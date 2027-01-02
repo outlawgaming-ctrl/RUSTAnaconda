@@ -57,7 +57,7 @@ use std::ffi::c_void;
 use std::fmt;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::{
@@ -77,6 +77,9 @@ pub struct TitleMemory {
     /// Keeps the heap open while the buffer lives.
     heap: ID3D12Heap,
     buffer: ID3D12Resource,
+    /// A second buffer over the same bytes ([`TitleMemory::writer`]), made
+    /// at its first use.
+    writer: OnceLock<ID3D12Resource>,
     size: u64,
     /// Why the buffer was placed without unordered access, so no dispatch
     /// writes it; `None` when it allows it. Shared, so a dispatch refused
@@ -209,6 +212,7 @@ impl TitleMemory {
         Ok(TitleMemory {
             heap,
             buffer,
+            writer: OnceLock::new(),
             size,
             writes_refused: writes_refused.map(Arc::from),
             _opened: Some(HeapCounted::new(size)),
@@ -325,6 +329,7 @@ impl TitleMemory {
         Ok(TitleMemory {
             heap,
             buffer,
+            writer: OnceLock::new(),
             size: len,
             writes_refused,
             _opened: None,
@@ -359,6 +364,23 @@ impl TitleMemory {
     /// aligned.
     pub fn buffer(&self) -> &ID3D12Resource {
         &self.buffer
+    }
+
+    /// A second buffer over all of [`Self::buffer`]'s bytes, in the common
+    /// state between draws: what a draw's vertices store through
+    /// (docs/shader-draw-form.md §12.4 step 130) while the draw reads the
+    /// region through the first, as one resource cannot be in the unordered
+    /// access state and a read state. Refused when it cannot be placed.
+    pub fn writer(&self, device: &ID3D12Device) -> Result<ID3D12Resource, String> {
+        if let Some(made) = self.writer.get() {
+            return Ok(made.clone());
+        }
+        // SAFETY: a live buffer.
+        let flags = unsafe { self.buffer.GetDesc() }.Flags;
+        let common = D3D12_RESOURCE_STATE_COMMON;
+        let over = "a region a draw's vertices store to";
+        let made = place_buffer(device, &self.heap, self.size, flags, common, over)?;
+        Ok(self.writer.get_or_init(|| made).clone())
     }
 
     /// The heap opened over the region, which reserved buffers' tiles can
@@ -1220,6 +1242,18 @@ impl Held {
     /// no dispatch may write it; `None` when it allows it or is not open.
     pub(crate) fn writes_refused(&self, base: u64) -> Option<&Arc<str>> {
         self.regions.get(&base)?.writes_refused()
+    }
+
+    /// The buffer a draw's vertices store to the open region at `base`
+    /// through ([`TitleMemory::writer`]), or why there is none.
+    pub(crate) fn writer(
+        &self,
+        device: &ID3D12Device,
+        base: u64,
+    ) -> Result<ID3D12Resource, String> {
+        let open = self.regions.get(&base).and_then(|r| r.opened.get());
+        let memory = open.ok_or_else(|| format!("the region at {base:#x} is not open"))?;
+        memory.writer(device)
     }
 
     /// What a free of the `len` bytes at `address` waits for, under the
