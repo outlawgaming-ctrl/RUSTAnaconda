@@ -416,9 +416,14 @@ pub enum Unresolved {
     /// ([`super::copy::CopyRefusal`], docs/shader-draw-form.md §12.4 step
     /// 128).
     CopyForm,
-    /// A texture copy from a resource the host has no texture of: nothing
-    /// it made wrote it, so there are no texels to copy (§12.4 step 128).
+    /// A texture copy from a resource the host has no texture of: nothing it
+    /// made wrote it, so the host holds none of its texels; the title's
+    /// memory may (§12.4 step 128).
     CopySource,
+    /// As [`Unresolved::CopySource`], of a source whose address the title
+    /// viewed with no resource object (device method 70): its texels are
+    /// likely the bytes there, which no copy is made from.
+    CopySourceAtAddress,
     /// This GPU replays nothing, or a host graphics call failed (logged).
     Host,
 }
@@ -486,6 +491,7 @@ impl Unresolved {
         Unresolved::MeshFaultGuard,
         Unresolved::CopyForm,
         Unresolved::CopySource,
+        Unresolved::CopySourceAtAddress,
         Unresolved::Host,
     ];
 }

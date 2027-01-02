@@ -467,9 +467,10 @@ pub struct DrawResolver {
     image_step: usize,
     inner: Mutex<Inner>,
     /// What the title made texture views over
-    /// ([`Resolve::texture_viewed`]): what a T# names when it is of no
-    /// target. A lock of its own, held only to note or look up one,
-    /// as the title's threads note while an execute holds `inner`.
+    /// ([`Resolve::texture_viewed`]) and what stands at each address: what a
+    /// T# names. A lock of its own, held only to note or look up one, as the
+    /// title's threads note while an execute holds `inner`, which is never
+    /// taken with this held.
     viewed: Mutex<ViewedTextures>,
     /// The textures loaded from title memory (§12.4 step 89). A lock of its
     /// own, as a load takes a while: never taken with `inner` held, whose
@@ -597,11 +598,6 @@ struct Inner {
     learned_unreported: u64,
     /// The textures filled in this execute.
     filled: HashSet<TextureKey>,
-    /// The texture over title memory last bound as a target, cleared, put in
-    /// unordered access, stored to or copied onto at each address
-    /// (`Target::address`): what a T# names there, as the title may lay
-    /// several resources over one address in turn.
-    by_address: HashMap<u64, TextureKey>,
     /// The mip levels and slices of the textures a made draw drew to or a
     /// made draw or dispatch stored to, and those such a one was copied
     /// onto.
@@ -842,7 +838,6 @@ impl DrawResolver {
                 draws_spans: None,
                 learned_unreported: 0,
                 filled: HashSet::new(),
-                by_address: HashMap::new(),
                 written: HashSet::new(),
                 image_views: 0,
                 draws_views: 0,
@@ -965,9 +960,7 @@ impl DrawResolver {
     fn view(&self, target: &Target) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         let mut inner = self.inner.lock().unwrap();
         let key = texture_key(target);
-        if target.address != 0 {
-            inner.by_address.insert(target.address, key);
-        }
+        self.viewed.lock().unwrap().stands(target.address, key);
         if let Some(view) = inner.views.get(&(key, target.view)) {
             return view.as_ref().map(|(_, handle)| *handle);
         }
@@ -1105,10 +1098,12 @@ impl DrawResolver {
     /// The texture last bound, cleared, stored to, copied onto or put in
     /// unordered access at the T#'s address comes first; where there is none
     /// or the T# is not one of it, what the newest texture view the title
-    /// made there is of. A store makes its texture. One of a view at an
-    /// address is not loaded yet ([`DrawResolver::with_levels_loaded`]). A
-    /// view of no resource is given whatever lies at address 0, and no sample
-    /// of it assumes a footprint, as each texel it may read is 0.
+    /// made there is of. That view comes first for a read once the title
+    /// viewed the address itself since; a store names a resource, never such
+    /// a view. A store makes its texture. One of a view at an address is not
+    /// loaded yet ([`DrawResolver::with_levels_loaded`]). A view of no
+    /// resource is given whatever lies at address 0, and no sample of it
+    /// assumes a footprint, as each texel it may read is 0.
     // shortcut: a view counts from the call that made it, not from its
     // place in the title's lists, so an older resource's T# still to be
     // replayed finds the newer one; note views in list order once a run
@@ -1144,14 +1139,27 @@ impl DrawResolver {
         }
         let stores = used == STATE_UNORDERED_ACCESS;
         let view = if stores { stored } else { sampled };
-        let view_of = |key: TextureKey| view(words, named, &key.1, texels).map(|view| (key, view));
-        let target = inner.by_address.get(&named).map(|&key| view_of(key));
-        let newest = self.viewed.lock().unwrap().newest.get(&named).copied();
-        let (key, view) = match (target, newest) {
-            (Some(Ok(target)), _) => target,
-            (_, Some(viewed)) => view_of(viewed_key(&viewed)).map_err(|why| refused(&why))?,
-            (Some(Err(why)), None) => return Err(refused(&why)),
-            (None, None) => return Err(refused(&"the title made no view there")),
+        let view_of = |key: Option<TextureKey>| {
+            key.map(|key| view(words, named, &key.1, texels).map(|view| (key, view)))
+        };
+        let (standing, newest) = {
+            let viewed = self.viewed.lock().unwrap();
+            let standing = viewed.by_address.get(&named).copied();
+            (standing, viewed.newest.get(&named).copied())
+        };
+        let mut keys = [
+            standing.map(|(key, _)| key),
+            newest.as_ref().map(viewed_key),
+        ];
+        if !stores && standing.is_some_and(|(_, viewed_since)| viewed_since) {
+            keys.reverse();
+        }
+        let (key, view) = match view_of(keys[0]) {
+            Some(Ok(first)) => first,
+            refusal => match view_of(keys[1]).or(refusal) {
+                Some(found) => found.map_err(|why| refused(&why))?,
+                None => return Err(refused(&"the title made no view there")),
+            },
         };
         of_shape(view.shape)?;
         let image = GivenImage {
@@ -2366,11 +2374,12 @@ impl Inner {
     }
 
     /// Notes what a made draw or dispatch stored to `images`, those of its
-    /// stores it was given, and gives their textures. As [`Inner::drew`],
-    /// without `all` the images it names its lanes may stop before they
-    /// store, so none of it counts as written.
+    /// stores it was given, here and in `viewed`, and gives their textures.
+    /// As [`Inner::drew`], without `all` the images it names its lanes may
+    /// stop before they store, so none of it counts as written.
     fn stored<'a>(
         &mut self,
+        viewed: &mut ViewedTextures,
         images: impl IntoIterator<Item = &'a GivenImage>,
         all: bool,
     ) -> Vec<ID3D12Resource> {
@@ -2380,7 +2389,7 @@ impl Inner {
                 self.written.extend(image.levels(1));
             }
             if let Some(key) = image.key {
-                self.by_address.insert(image_base(image.words), key);
+                viewed.stands(image_base(image.words), key);
             }
             textures.extend(image.texture.clone());
         }
@@ -2401,7 +2410,6 @@ impl Inner {
         self.views.retain(|(key, _), _| !of(key));
         self.filled.retain(|key| !of(key));
         self.written.retain(|(key, ..)| !of(key));
-        self.by_address.retain(|_, key| !of(key));
         if self.shown.is_some_and(|key| of(&key)) {
             self.shown = None;
         }
@@ -2646,7 +2654,7 @@ fn texture_key(target: &Target) -> TextureKey {
 
 /// The resources the title made texture views over and has not released,
 /// and the addresses it made views at with no resource object, kept for the
-/// run.
+/// run; and what a T# names at each address.
 #[derive(Debug, Default)]
 struct ViewedTextures {
     /// Each, by its title object.
@@ -2657,6 +2665,22 @@ struct ViewedTextures {
     /// address. It makes one again once it read other bytes there, so a
     /// texture loaded before the last of them is out of date.
     at_address: HashMap<u64, u64>,
+    /// The texture over title memory last bound as a target, cleared, put in
+    /// unordered access, stored to or copied onto, by a refused copy too, at
+    /// each address (`Target::address`): what a T# names there, as the title
+    /// may lay several resources over one address in turn. And whether the
+    /// title viewed the address itself since, so that its bytes stand there.
+    by_address: HashMap<u64, (TextureKey, bool)>,
+}
+
+impl ViewedTextures {
+    /// Notes that the texture of `key` is what stands at `address` from here
+    /// on. One over no title memory is at none (0), so no T# means it.
+    fn stands(&mut self, address: u64, key: TextureKey) {
+        if address != 0 {
+            self.by_address.insert(address, (key, false));
+        }
+    }
 }
 
 /// The key of the host texture of the resource the title made a texture
@@ -3006,6 +3030,9 @@ impl Resolve for DrawResolver {
         let mut noted = self.viewed.lock().unwrap();
         if viewed.at_address() {
             *noted.at_address.entry(viewed.address).or_default() += 1;
+            if let Some((_, viewed_since)) = noted.by_address.get_mut(&viewed.address) {
+                *viewed_since = true;
+            }
             noted.newest.insert(viewed.address, *viewed);
         } else if noted.newest.get(&viewed.address) != Some(viewed) {
             noted.newest.insert(viewed.address, *viewed);
@@ -3016,20 +3043,17 @@ impl Resolve for DrawResolver {
     fn released(&self, resource: u64, address: u64) {
         let mut viewed = self.viewed.lock().unwrap();
         viewed.resources.remove(&resource);
-        // A newer resource's view at the address stays.
+        // What is noted there of a newer resource stays.
         let newest = viewed.newest.get(&address);
         if newest.is_some_and(|v| v.resource == resource) {
             viewed.newest.remove(&address);
         }
-        drop(viewed);
-        let mut inner = self.inner.lock().unwrap();
-        inner.released(resource);
-        // One put in unordered access by a barrier that was refused has no
-        // state noted, so the release above passes it over.
-        let named = inner.by_address.get(&address);
-        if named.is_some_and(|key| key.0 == resource) {
-            inner.by_address.remove(&address);
+        let standing = viewed.by_address.get(&address);
+        if standing.is_some_and(|(key, _)| key.0 == resource) {
+            viewed.by_address.remove(&address);
         }
+        drop(viewed);
+        self.inner.lock().unwrap().released(resource);
     }
 
     fn read_title(&self, address: u64, bytes: u64) {
@@ -3072,27 +3096,27 @@ impl Resolve for DrawResolver {
     /// The title's dispatches may write the texture now and not all of
     /// theirs are made, so what a draw left in it is not what a read after
     /// them wants: that read counts as a placeholder's until a made draw,
-    /// dispatch or copy writes it again. So it is after a refused copy onto
-    /// the texture, which is lost.
+    /// dispatch or copy writes it again.
     // shortcut: a record of one mip level unmarks them all, which counts a
     // read of another too many and none too few, as does a barrier after a
     // store that no store follows; take the record's range, and the refused
     // dispatches' images, when the count is to be exact.
     fn opened_unordered(&self, resource: u64) {
-        let viewed = self
-            .viewed
-            .lock()
-            .unwrap()
-            .resources
-            .get(&resource)
-            .copied();
         let mut inner = self.inner.lock().unwrap();
         inner.written.retain(|(key, ..)| key.0 != resource);
         // Of the textures at its address, which have equal T#s, the one the
         // title means from here on.
-        if let Some(viewed) = viewed {
-            inner.by_address.insert(viewed.address, viewed_key(&viewed));
+        let mut viewed = self.viewed.lock().unwrap();
+        if let Some(of) = viewed.resources.get(&resource).copied() {
+            viewed.stands(of.address, viewed_key(&of));
         }
+    }
+
+    fn refused_copy(&self, dst: &Viewed) {
+        self.opened_unordered(dst.resource);
+        // Also of a resource the title made no view of.
+        let key = viewed_key(dst);
+        self.viewed.lock().unwrap().stands(dst.address, key);
     }
 
     fn resource(&self, barrier: &Barrier) -> Option<replay::Held> {
@@ -3130,14 +3154,20 @@ impl Resolve for DrawResolver {
         Some(replay::Held::Made(texture))
     }
 
-    /// The source's texture is one that was made, as nothing else holds the
-    /// texels a copy is for; the destination's may be made here. Each level
+    /// The source's texture is one that was made, as the host loads no copy's
+    /// source from title memory; the destination's may be made here. Each level
     /// written is then as written as the one it was copied from, and the
     /// destination is what the title means at its address.
     fn copied(&self, copy: &TextureCopy) -> Result<[ID3D12Resource; 2], Unresolved> {
         let (dst, src) = (viewed_key(&copy.dst), viewed_key(&copy.src));
         let mut inner = self.inner.lock().unwrap();
-        let from = inner.textures.get(&src).ok_or(Unresolved::CopySource)?;
+        let from = inner.textures.get(&src).ok_or_else(|| {
+            let viewed = self.viewed.lock().unwrap();
+            match viewed.at_address.contains_key(&copy.src.address) {
+                true => Unresolved::CopySourceAtAddress,
+                false => Unresolved::CopySource,
+            }
+        })?;
         let from = from.clone().ok_or(Unresolved::Resource)?;
         let parts = copy.parts().map(|(_, parts)| parts);
         let [Some(onto), Some(of)] = parts else {
@@ -3161,9 +3191,7 @@ impl Resolve for DrawResolver {
                 inner.written.remove(&to);
             }
         }
-        if copy.dst.address != 0 {
-            inner.by_address.insert(copy.dst.address, dst);
-        }
+        self.viewed.lock().unwrap().stands(copy.dst.address, dst);
         Ok([to, from])
     }
 
@@ -3697,7 +3725,11 @@ impl Resolve for DrawResolver {
         let (read, stored) = images.split_at(images_read(&facts.images));
         let loaded = any_loaded(read.iter().flatten());
         let footprint_assumed = any_sampled(read.iter().flatten());
-        let stored = inner.stored(stored.iter().flatten(), all);
+        let stored = inner.stored(
+            &mut self.viewed.lock().unwrap(),
+            stored.iter().flatten(),
+            all,
+        );
         // Once a program, at its first made dispatch that found a heap
         // record's buffer: the regions opened for each.
         let say_heap =
@@ -4396,7 +4428,11 @@ impl DrawResolver {
         if all {
             inner.drew(&draw.targets);
         }
-        let stored = inner.stored(stored.iter().flatten(), all);
+        let stored = inner.stored(
+            &mut self.viewed.lock().unwrap(),
+            stored.iter().flatten(),
+            all,
+        );
         let placeholder = placeholder(&facts, draw);
         // The target replay fills is this draw's first, not the one shown.
         let fill = inner.fill && placeholder && first.is_some_and(|key| inner.filled.insert(key));
@@ -5361,6 +5397,109 @@ pub(super) mod tests {
         }
     }
 
+    /// What this proves (docs/shader-draw-form.md §12.4, 128 and 139): the
+    /// T# of a texture of one slice or of an array names what came last at
+    /// its address. That is the title's bytes, loaded, after each view of the
+    /// address itself; and the destination after a replayed copy that was
+    /// refused, whose reads count as a placeholder's though no view names it,
+    /// or after a made one. A store there still names the resource the view
+    /// came after, as do the reads after it, and so does a read by a T# of a
+    /// target of another format.
+    #[test]
+    fn a_t_sharp_names_what_came_last_at_its_address() {
+        const R16G16_FLOAT: u32 = 34;
+        let gpu = Arc::new(require_gpu!(warp()));
+        for shape in [Shape::Plane, Shape::Layers] {
+            let resolver = Arc::new(resolver(&gpu));
+            let replayer = replay::Replayer::new(gpu.clone(), Box::new(resolver.clone()), false);
+            let mut replayer = replayer.unwrap();
+            let memory = HostPages::new(1).unwrap();
+            let address = memory.at() as u64;
+            // The T# is of the first level of the first slices.
+            let (slices, of_slices) = match shape {
+                Shape::Plane => (1, 1),
+                _ => (2, 3),
+            };
+            let over = |resource| Viewed {
+                address,
+                ..textured(resource, RGBA8, [of_slices, 2], UNORDERED)
+            };
+            let desc = over(0).desc;
+            let view = shaped_view_desc(RGBA8, shape, [0, 1], [0, slices]);
+            let there = TextureView::at_address(&desc, &at_address(view, address)).unwrap();
+            // The resource the T# names, and whether it is loaded and counts
+            // as a placeholder's.
+            let read = || {
+                let given = given_as(&resolver, &there, (STATE_PIXEL_SHADER_RESOURCE, shape))?;
+                let given = resolver.with_levels_loaded(0, given)?;
+                let unwritten = resolver.inner.lock().unwrap().any_unwritten([&given]);
+                let resource = given.key.unwrap().0;
+                Ok::<_, String>((resource, any_loaded([&given]), unwritten))
+            };
+            let see_memory = || {
+                resolver.texture_viewed(&over(0));
+                assert_eq!(read(), Ok((0, true, false)));
+            };
+            let moved = |state| {
+                let parts = Parts::all(counts_of(&over(2)));
+                resolver.resource(&move_to(2, parts, state));
+            };
+            see_memory();
+
+            let mut r = Recording::new();
+            let textures = TextureCopy::recorded(&over(2), &copied_of(1, RGBA8)).unwrap();
+            let textures = r.copy(&textures).unwrap();
+            let copied = Copied::One { dst: 0, src: 0 };
+            r.push(Command::CopyTexture { copied, textures });
+            let refused = replayer.execute(&[&r]).copies_refused;
+            assert_eq!(refused.of(Unresolved::CopySource), 1);
+            assert_eq!(read(), Ok((2, false, true)));
+            see_memory();
+
+            let view = fixture::render_target_desc(RGBA8, 0);
+            let source = target(1, TargetKind::RenderTarget, RGBA8, &view);
+            assert!(resolver.render_target(&source).is_some());
+            resolver.inner.lock().unwrap().drew(&[source]);
+            assert!(made(barrier(&resolver, 1, STATE_COPY_SOURCE)));
+            moved(STATE_COPY_DEST);
+            for slice in 0..slices {
+                let copy = TextureCopy {
+                    dst: over(2),
+                    src: copied_of(1, RGBA8),
+                    copied: Copied::One {
+                        dst: slice * 2,
+                        src: 0,
+                    },
+                };
+                assert!(resolver.copied(&copy).is_ok());
+            }
+            moved(STATE_TEXTURE_READ);
+            assert_eq!(read(), Ok((2, false, false)));
+            see_memory();
+            moved(STATE_UNORDERED_ACCESS);
+            let to = given_as(&resolver, &there, (STATE_UNORDERED_ACCESS, shape)).unwrap();
+            assert_eq!(to.key.unwrap().0, 2);
+            let mut inner = resolver.inner.lock().unwrap();
+            inner.stored(&mut resolver.viewed.lock().unwrap(), [&to], true);
+            drop(inner);
+            moved(STATE_TEXTURE_READ);
+            assert_eq!(read(), Ok((2, false, false)));
+
+            let other = Viewed {
+                address,
+                ..viewed(4, R16G16_FLOAT, 0)
+            };
+            let view = fixture::render_target_desc(R16G16_FLOAT, 0);
+            let bound = bound(&other, TargetKind::RenderTarget, &view);
+            assert!(resolver.render_target(&bound).is_some());
+            assert!(made(barrier(&resolver, 4, STATE_TEXTURE_READ)));
+            see_memory();
+            let used = STATE_PIXEL_SHADER_RESOURCE;
+            let of_other = named(&resolver, &other, R16G16_FLOAT, used);
+            assert_eq!(of_other.map(|(resource, _)| resource), Ok(4));
+        }
+    }
+
     /// `DXGI_FORMAT_R32_TYPELESS`.
     const R32_TYPELESS: u32 = 39;
     /// `DXGI_FORMAT_R8G8B8A8_UNORM` and its sRGB form.
@@ -5809,6 +5948,13 @@ pub(super) mod tests {
         };
         let refused = |copy: TextureCopy| resolver.copied(&copy).err();
         assert_eq!(refused(copy(2, 1)), Some(Unresolved::CopySource));
+        // Its memory is viewed by its address alone.
+        resolver.texture_viewed(&Viewed {
+            resource: 0,
+            ..copied_of(1, RGBA8)
+        });
+        let at_address = Some(Unresolved::CopySourceAtAddress);
+        assert_eq!(refused(copy(2, 1)), at_address);
         assert!(resolver.render_target(&drawn(1)).is_some());
         resolver.inner.lock().unwrap().drew(&[drawn(1)]);
         // A render target is no source.
@@ -5823,7 +5969,7 @@ pub(super) mod tests {
         // Another resource at the destination's address, bound there last.
         let other = viewed_key(&copied_of(3, RGBA8));
         let at = address_of(2);
-        resolver.inner.lock().unwrap().by_address.insert(at, other);
+        resolver.viewed.lock().unwrap().stands(at, other);
 
         let [to, from] = resolver.copied(&copy(2, 1)).unwrap();
         assert!(allows_unordered_access(&to), "as the title's does");
@@ -5836,8 +5982,8 @@ pub(super) mod tests {
             inner.written.contains(&(of_two, mip, 0))
         };
         assert_eq!([0, 1].map(written), [false, true]);
-        let named = resolver.inner.lock().unwrap().by_address[&at];
-        assert_eq!(named, of_two);
+        let (standing, _) = resolver.viewed.lock().unwrap().by_address[&at];
+        assert_eq!(standing, of_two);
 
         // One level alone, from a source read in any way, that nothing made
         // wrote: it takes the place of what was drawn.
@@ -5879,8 +6025,10 @@ pub(super) mod tests {
         let mut committed = copy(5, 1);
         committed.dst.address = 0;
         assert!(resolver.copied(&committed).is_ok());
+        let viewed = resolver.viewed.lock().unwrap();
+        assert!(!viewed.by_address.contains_key(&0));
+        drop(viewed);
         let mut inner = resolver.inner.lock().unwrap();
-        assert!(!inner.by_address.contains_key(&0));
         // A source whose texture could not be made.
         inner
             .textures
