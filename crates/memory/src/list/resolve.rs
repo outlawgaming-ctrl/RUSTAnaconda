@@ -3241,6 +3241,7 @@ mod tests {
             site: through_s4(false, 0x20),
             shape: super::super::shader_view::Shape::Plane,
             stored: false,
+            texels: super::super::shader_view::Texels::Either,
             sampled: false,
             levels: false,
         };

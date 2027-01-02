@@ -1,11 +1,11 @@
 //! Image accesses: `image_sample`, `image_sample_b`, `image_sample_l`,
 //! `image_sample_lz`, `image_sample_c_lz`, `image_gather4_lz`, `image_load`,
-//! `image_load_mip` and `image_store` (the image sample plan's PR 2 and its
-//! second amendment; docs/shader-draw-form.md §12.4 steps 84, 98, 102, 107
-//! and 110), their address VGPRs in a run or each named (NSA). The image is a
-//! 2D one. Every access but a gather runs for a 2D array too, and every one of
-//! those but the compare for a 1D and a 3D image ([`Shape`]). The size query,
-//! `image_get_resinfo`, is of a 2D one alone.
+//! `image_load_mip`, `image_store` and nine `image_atomic_*` (the image sample
+//! plan's PR 2 and its second amendment; docs/shader-draw-form.md §12.4 steps
+//! 84, 98, 102, 107, 110 and 114), their address VGPRs in a run or each named
+//! (NSA). The image is a 2D one. Every access but a gather runs for a 2D array
+//! too, and every one of those but the compare for a 1D and a 3D image
+//! ([`Shape`]). The size query, `image_get_resinfo`, is of a 2D one alone.
 //!
 //! An image sample names an eight-dword image descriptor (T#) and a
 //! four-dword sampler (S#) in SGPRs. Their fields, by the register layout
@@ -119,6 +119,18 @@
 //! counted in [`Wave64::lane_order_chosen`]. Only the image the wave was
 //! given for the T# changes, not the memory it may lie in.
 //!
+//! A texel of an integer format ([`INTEGER_FORMATS`]) is loaded and stored
+//! as the whole number it is, `SQ_SEL_1` giving 1 of it, and is not sampled,
+//! which D3D has no rule for. A number past what the format holds is stored
+//! as the largest it does (the spec's §3.2.3.13).
+//!
+//! An `image_atomic_*` works on the one number of a 32_UINT texel, the
+//! format D3D asks for, as the buffer atomic of its name does on a dword
+//! ([`store::Atomic`]), lane by lane in ascending order; with `glc` its data
+//! VGPR gets the number as it was. Past the image's edge it writes nothing
+//! (the spec's §22.17.19 on), and one that returns is refused there
+//! ([`store::ATOMIC_RETURN`]): D3D leaves what it gives undefined.
+//!
 //! `image_load_mip` loads from the level its last address VGPR gives (the
 //! guide's table 42), counted from the T#'s base level as Mesa has it do
 //! (CREDITS.md), and 0 from one past the last as from past an edge.
@@ -144,6 +156,7 @@ use crate::access::first_sgpr;
 use crate::export::half_to_single;
 use crate::fetch::UNORM8_MAX;
 use crate::input::{Param, Tag};
+use crate::store::Atomic;
 use crate::{float, launch, store, Refusal, Wave64, LANES, QUAD_LANES};
 use anaconda_rdna::layout::Bits;
 use anaconda_rdna::{Instruction, Modifiers, Operand, Value};
@@ -159,13 +172,14 @@ use std::sync::Arc;
 /// unnormalized coordinates with a sampler or normalized ones without, a
 /// 128-bit resource, a cache modifier, or operands of another shape.
 pub const FORM: Refusal = Refusal::Unestablished(
-    "an image instruction other than a sample (biased, at a given level or at level zero too), a level-zero compare or gather, a load (of a given level too), a store or a size query, or a shape, channels or a flag that one is not run with",
+    "an image instruction other than a sample (biased, at a given level or at level zero too), a level-zero compare or gather, a load (of a given level too), a store, an atomic or a size query, or a shape, channels or a flag that one is not run with",
 );
 /// What it gives an access through a T# that is not an image of the shape the
 /// instruction names and of a known format, whose channel selects name a
-/// reserved select, or whose last level or layer comes before its first; and a
-/// compare through one of another format than [`COMPARED_FORMATS`], or whose
-/// first select is not x.
+/// reserved select, or whose last level or layer comes before its first; a
+/// sample through one of an integer format; a compare through one of another
+/// format than [`COMPARED_FORMATS`], or whose first select is not x; and an
+/// atomic through one of another than [`FORMAT_32_UINT`].
 pub const TEXTURE_FORM: Refusal = Refusal::Unestablished(
     "an image descriptor other than an image of the instruction's shape and a known format with named channel selects and its levels and layers in order",
 );
@@ -183,12 +197,13 @@ pub const TEXTURE_FORM: Refusal = Refusal::Unestablished(
 pub const SAMPLER_FORM: Refusal = Refusal::Unestablished(
     "a sampler other than point or bilinear filtering with wrap or clamp-to-last-texel addressing, or one whose choice among several levels is not run",
 );
-/// What it gives an `image_store` through a T# of more than one level.
+/// What it gives an `image_store` or an atomic through a T# of more than one
+/// level.
 // shortcut: one level, as every image the host binds to store to has; store
 // to the base level of several (`image_store`'s entry in the ISA guide) when
 // a program is seen to.
 pub const LEVELS: Refusal =
-    Refusal::Unestablished("an image store to an image of more than one level");
+    Refusal::Unestablished("an image store or atomic to an image of more than one level");
 /// What it gives an access with a lane active when the wave holds no
 /// image for the T# words named, or one whose sides are not those of the
 /// T#'s level.
@@ -235,12 +250,19 @@ pub enum ImageOp {
     LoadLevel,
     /// `image_store`: writes that texel.
     Store,
+    /// An `image_atomic_*`: runs the atomic on that texel.
+    Atomic(Atomic),
 }
 
 impl ImageOp {
     /// Whether it reads through an S#, at normalized coordinates.
     pub fn samples(self) -> bool {
-        !matches!(self, ImageOp::Load | ImageOp::LoadLevel | ImageOp::Store)
+        !self.writes() && !matches!(self, ImageOp::Load | ImageOp::LoadLevel)
+    }
+
+    /// Whether it writes its image.
+    pub fn writes(self) -> bool {
+        matches!(self, ImageOp::Store | ImageOp::Atomic(_))
     }
 
     /// Whether its lanes' footprint chooses its level of detail and taps.
@@ -262,7 +284,9 @@ impl ImageOp {
 }
 
 /// The accesses run.
-const OPS: [(&str, ImageOp); 9] = [
+// shortcut: no signed minimum or maximum, which D3D runs on an image declared
+// of signed numbers, and no count up or down; add them when a shader has one.
+const OPS: [(&str, ImageOp); 18] = [
     ("image_sample", ImageOp::Sample),
     ("image_sample_b", ImageOp::SampleBias),
     ("image_sample_l", ImageOp::SampleLevel),
@@ -272,6 +296,15 @@ const OPS: [(&str, ImageOp); 9] = [
     ("image_load", ImageOp::Load),
     ("image_load_mip", ImageOp::LoadLevel),
     ("image_store", ImageOp::Store),
+    ("image_atomic_swap", ImageOp::Atomic(Atomic::Swap)),
+    ("image_atomic_cmpswap", ImageOp::Atomic(Atomic::CmpSwap)),
+    ("image_atomic_add", ImageOp::Atomic(Atomic::Add)),
+    ("image_atomic_sub", ImageOp::Atomic(Atomic::Sub)),
+    ("image_atomic_umin", ImageOp::Atomic(Atomic::Umin)),
+    ("image_atomic_umax", ImageOp::Atomic(Atomic::Umax)),
+    ("image_atomic_and", ImageOp::Atomic(Atomic::And)),
+    ("image_atomic_or", ImageOp::Atomic(Atomic::Or)),
+    ("image_atomic_xor", ImageOp::Atomic(Atomic::Xor)),
 ];
 /// The gathers run, each with its address VGPRs: u, v and the level;
 /// the packed offset, then those.
@@ -367,7 +400,7 @@ const BASE_ADDRESS: Field = (0, Bits::at(0, 32));
 const BASE_ADDRESS_HI: Field = (1, Bits::at(0, 8));
 /// The bits `BASE_ADDRESS` drops from the address.
 const BASE_ADDRESS_SHIFT: u32 = 8;
-/// `FORMAT`; the lowering of a store reads it too.
+/// `FORMAT`; the lowering of a load and a store reads it too.
 pub const FORMAT: Field = (1, Bits::at(20, 9));
 /// The low bits of the width less one; the lowering of an image's size reads
 /// these, [`WIDTH_HI`], [`HEIGHT`] and [`TYPE`] too.
@@ -464,8 +497,7 @@ pub const SEL_1: u32 = 1;
 pub const SEL_X: u32 = 4;
 /// `SQ_SEL_W`.
 const SEL_W: u32 = 7;
-/// What `SQ_SEL_1` gives: 1.0. Every known format is a float or
-/// normalized one.
+/// What `SQ_SEL_1` gives of a float or normalized format: 1.0.
 const ONE: u32 = 0x3f80_0000;
 /// `GFX10_FORMAT_8_8_8_8_UNORM`.
 pub const FORMAT_8_8_8_8_UNORM: u32 = 56;
@@ -479,8 +511,6 @@ pub const COMPARED_FORMATS: [u32; 2] = [FORMAT_16_UNORM, 22];
 /// docs/shader-draw-form.md §12.4 step 83), by Mesa's `GFX10_FORMAT_*`
 /// values. No store runs to the sRGB and block ones
 /// ([`STORED_FORMATS`]).
-// shortcut: no integer format, as the host binds a texture of floats and
-// an integer one cannot be read through it; add them with a way to read one.
 pub const KNOWN_FORMATS: [u32; 23] = [
     1, // 8_UNORM
     FORMAT_16_UNORM,
@@ -506,6 +536,11 @@ pub const KNOWN_FORMATS: [u32; 23] = [
     181, // BC7_UNORM
     182, // BC7_SRGB
 ];
+/// `GFX10_FORMAT_32_UINT`, the one format an atomic is run through.
+pub const FORMAT_32_UINT: u32 = 20;
+/// The integer formats a load and a store are run through, those of the
+/// views served: 8_UINT, 16_UINT and 32_UINT, each of one channel.
+pub const INTEGER_FORMATS: [u32; 3] = [5, 11, FORMAT_32_UINT];
 /// `SQ_TEX_WRAP`.
 pub const TEX_WRAP: u32 = 0;
 /// `SQ_TEX_CLAMP_LAST_TEXEL`.
@@ -542,7 +577,8 @@ const FILTER_MODE_BLEND: u32 = 0;
 
 /// The image an access reads: the levels the host binds for the T# `t`, the
 /// base level `width` by `height` texels and `depth` slices, each slice in
-/// rows from the top, each texel's channels as single-float bits.
+/// rows from the top, each texel's channels as single-float bits, or of one of
+/// [`INTEGER_FORMATS`] as numbers.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Image {
     /// The T# words it is bound for.
@@ -757,17 +793,20 @@ impl Texture {
     }
 
     /// Why `op` of an image of shape `shape` through this T# is not run:
-    /// [`TEXTURE_FORM`], for a T# of another shape too; for a store also
+    /// [`TEXTURE_FORM`], for a T# of another shape too, and for a sample one
+    /// of an integer format; for a store or an atomic also
     /// [`LEVELS`] for more than one level, [`TEXTURE_FORM`] for a format of
-    /// none of [`STORED_FORMATS`], and [`store::STORE_SELECT`] unless the
+    /// none of [`STORED_FORMATS`], or for an atomic another than
+    /// [`FORMAT_32_UINT`], and [`store::STORE_SELECT`] unless the
     /// select of each channel the format holds is that channel; for a compare
     /// [`TEXTURE_FORM`] for a format of none of [`COMPARED_FORMATS`] or
     /// another first select than x.
     pub fn check_op(&self, op: ImageOp, shape: Shape) -> Result<(), Refusal> {
         let named = |sel: &u32| matches!(*sel, SEL_0 | SEL_1 | SEL_X..=SEL_W);
+        let read = KNOWN_FORMATS.contains(&self.format) || self.integers() && !op.samples();
         if self.shape() != Some(shape)
             || shape == Shape::Layers && self.base_layer >= self.depth
-            || !KNOWN_FORMATS.contains(&self.format)
+            || !read
             || !self.dst_sel.iter().all(named)
             || self.last_level < self.base_level
         {
@@ -777,9 +816,12 @@ impl Texture {
         if op == ImageOp::CompareZero && !compares {
             return Err(TEXTURE_FORM);
         }
-        if op == ImageOp::Store {
+        if op.writes() {
             if self.several_levels() {
                 return Err(LEVELS);
+            }
+            if op != ImageOp::Store && self.format != FORMAT_32_UINT {
+                return Err(TEXTURE_FORM);
             }
             let held = stored_channels(self.format)?.len();
             let in_turn = (SEL_X..).zip(self.dst_sel).take(held);
@@ -790,10 +832,16 @@ impl Texture {
         Ok(())
     }
 
+    /// Whether its texels are whole numbers, and not floats.
+    pub fn integers(&self) -> bool {
+        INTEGER_FORMATS.contains(&self.format)
+    }
+
     /// Channel `channel` of the result for `texel`, by its select.
     fn select(&self, texel: &[u32; CHANNELS], channel: usize) -> u32 {
         match self.dst_sel[channel] {
             SEL_0 => 0,
+            SEL_1 if self.integers() => 1,
             SEL_1 => ONE,
             sel => texel[(sel - SEL_X) as usize],
         }
@@ -1259,6 +1307,8 @@ pub enum Kept {
     },
     /// The single float.
     Single,
+    /// The whole number, this at most.
+    Whole(u32),
 }
 
 const UNORM8: Kept = Kept::Step(UNORM8_MAX);
@@ -1279,8 +1329,8 @@ const SMALL10: Kept = Kept::Small {
 
 /// The formats an image store is run to, each with its channels: those of
 /// [`KNOWN_FORMATS`] Direct3D has an unordered-access view in, which leaves
-/// out the sRGB one and the blocks.
-pub const STORED_FORMATS: [(u32, &[Kept]); 12] = [
+/// out the sRGB one and the blocks, then [`INTEGER_FORMATS`].
+pub const STORED_FORMATS: [(u32, &[Kept]); 15] = [
     (1, &[UNORM8]),
     (FORMAT_16_UNORM, &[UNORM16]),
     (13, &[HALF]),
@@ -1293,6 +1343,9 @@ pub const STORED_FORMATS: [(u32, &[Kept]); 12] = [
     (64, &[Kept::Single; 2]),
     (71, &[HALF; 4]),
     (77, &[Kept::Single; 4]),
+    (5, &[Kept::Whole(u8::MAX as u32)]),
+    (11, &[Kept::Whole(u16::MAX as u32)]),
+    (FORMAT_32_UINT, &[Kept::Whole(u32::MAX)]),
 ];
 
 /// The channels of image format `format` a store writes, or
@@ -1313,7 +1366,8 @@ const STORED_NAN: u32 = 0x7fc0_0000;
 const INFINITE: u32 = 0x7f80_0000;
 
 impl Kept {
-    /// The single float (bits) a load gives back once `value` is stored.
+    /// The single float (bits), or whole number, a load gives back once
+    /// `value` is stored.
     ///
     /// The conversions are the D3D11.3 spec's, in single floats, unfused.
     /// A step (§3.2.3.6): a NaN is 0, the value is clamped to 0..=1, scaled
@@ -1321,8 +1375,9 @@ impl Kept {
     /// hardware be 0.6 of a step off. A small float (§3.2.2): rounded
     /// towards zero, so a number past the largest is the largest, an
     /// infinity and a NaN kept, and with no sign every number below zero 0
-    /// (§3.1.6). What the console does is not established: the lowering
-    /// counts a store as approximate.
+    /// (§3.1.6). A whole number past the largest is the largest (§3.2.3.13).
+    /// What the console does is not established: the lowering counts a store as
+    /// approximate.
     pub fn stored(self, value: u32) -> u32 {
         let magnitude = value & !float::SIGN;
         match self {
@@ -1353,6 +1408,7 @@ impl Kept {
                 value & float::SIGN | kept
             }
             Kept::Single => value,
+            Kept::Whole(most) => value.min(most),
         }
     }
 }
@@ -1632,8 +1688,10 @@ pub struct ImageUse {
     pub site: ImageSite,
     /// The shape its accesses name; the host gives it no image of another.
     pub shape: Shape,
-    /// Whether the program stores to it, never reads it.
+    /// Whether the program writes it, by a store or an atomic, never reads it.
     pub stored: bool,
+    /// What its texels may be to those accesses.
+    pub texels: Texels,
     /// Whether a sample reads it that picks among all its levels
     /// ([`ImageOp::samples_levels`]).
     pub sampled: bool,
@@ -1641,6 +1699,18 @@ pub struct ImageUse {
     /// ([`ImageOp::takes_levels`]), that sample or a load; the others read the
     /// base level alone.
     pub levels: bool,
+}
+
+/// What the texels of an image may be to a program, which the host gives it no
+/// others of. An access of it that does not run on them stops its wave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Texels {
+    /// Floats: samples alone name it.
+    Floats,
+    /// Floats or whole numbers: a load or a store names it.
+    Either,
+    /// As `Either`, and an atomic reads the texels it writes.
+    Counted,
 }
 
 /// An image access the interpreter runs: what it does, and where it reads
@@ -1651,17 +1721,20 @@ pub struct ImageAccess {
     pub op: ImageOp,
     /// The shape of image it names.
     pub shape: Shape,
-    /// The first data VGPR: written, or read by a store.
+    /// The first data VGPR: written, or read by a store or an atomic.
     pub vdata: u8,
+    /// Whether an atomic writes its data VGPR the texel as it was (`glc`).
+    pub returns: bool,
     /// The channels read or written, in order, from `vdata` on: bit `c` for
-    /// channel `c`. A gather's one bit names the channel gathered.
+    /// channel `c`. A gather's one bit names the channel gathered, and an
+    /// atomic's bits count its data VGPRs.
     pub dmask: u8,
     /// The VGPRs holding its coordinates, a sample's or the texel's numbers:
     /// along x, y and z, or the layer as the last; `None` for one its shape
     /// has not.
     pub address: [Option<u8>; MOST_COORDINATES],
     /// Whether those are of 16 bits, two to a VGPR, the first in its low half
-    /// (`a16`): numbers of a load or a store, half floats of a sample.
+    /// (`a16`): half floats of a sample, numbers of the others.
     pub halves: bool,
     /// The VGPR holding the level of detail of an `image_sample_l`, the level
     /// of an `image_load_mip`, the bias of an `image_sample_b`, or the
@@ -1676,8 +1749,9 @@ pub struct ImageAccess {
 impl ImageAccess {
     /// The access of MIMG instruction `inst`, named `name`, or [`FORM`]
     /// when it is not one of an image of a [`Shape`] it runs for with a dmask
-    /// it takes, with no flag set but, for a load or store, `unorm` (the ISA
-    /// guide's table 41 has it set for them).
+    /// it takes, with no flag set but, for a load, a store or an atomic,
+    /// `unorm` (the ISA guide's table 41 has it set for them) and, for an
+    /// atomic, `glc`.
     ///
     /// An empty dmask and a status dword each decode to operands of another
     /// shape than one data VGPR per channel and an address VGPR per
@@ -1686,7 +1760,7 @@ impl ImageAccess {
     /// channel does not, so it is refused by its flag.
     pub fn of(inst: &Instruction, name: &str) -> Result<ImageAccess, Refusal> {
         let (_, op) = *OPS.iter().find(|(run, _)| *run == name).ok_or(FORM)?;
-        let m = plain(inst, !op.samples())?;
+        let m = plain(inst, !op.samples(), matches!(op, ImageOp::Atomic(_)))?;
         let shape = Shape::of_dim(m.dim).ok_or(FORM)?;
         // shortcut: a compare in those shapes and a gather of a 2D image
         // alone; model the others when a program is seen to stop at one.
@@ -1711,6 +1785,10 @@ impl ImageAccess {
             ImageOp::GatherZero => return Err(FORM),
             // It gives one value.
             ImageOp::CompareZero if m.dmask != COMPARE_DMASK => return Err(FORM),
+            // The guide's §8.2.5: a bit for each of them, and no other mask.
+            ImageOp::Atomic(atomic) if m.dmask != (1 << atomic.data_dwords()) - 1 => {
+                return Err(FORM)
+            }
             _ => channels,
         };
         // The bias or reference comes before the coordinates, a level after
@@ -1736,6 +1814,7 @@ impl ImageAccess {
             op,
             shape,
             vdata: vgprs(data, data_vgprs)?,
+            returns: m.glc,
             dmask: m.dmask,
             address,
             halves: m.a16,
@@ -1764,12 +1843,13 @@ impl ImageAccess {
 
 /// The modifiers of MIMG instruction `inst`, or [`FORM`] unless it has
 /// unnormalized coordinates as `unorm` says and no other flag set: 16-bit
-/// data, an LOD warning, a 128-bit resource or a cache modifier.
-fn plain(inst: &Instruction, unorm: bool) -> Result<anaconda_rdna::Image, Refusal> {
+/// data, an LOD warning, a 128-bit resource or a cache modifier, but `glc`
+/// where it `returns`.
+fn plain(inst: &Instruction, unorm: bool, returns: bool) -> Result<anaconda_rdna::Image, Refusal> {
     let Modifiers::Image(m) = inst.modifiers else {
         return Err(FORM);
     };
-    let flags = [m.d16, m.lwe, m.r128, m.glc, m.slc, m.dlc];
+    let flags = [m.d16, m.lwe, m.r128, m.glc && !returns, m.slc, m.dlc];
     if m.unorm != unorm || flags.contains(&true) {
         return Err(FORM);
     }
@@ -1837,7 +1917,7 @@ impl ImageSize {
     // shortcut: a 2D image alone, whose depth D3D has be 0 but the console may
     // not; run the others when a program is seen to stop at one.
     pub fn of(inst: &Instruction, name: &str) -> Result<ImageSize, Refusal> {
-        let m = plain(inst, true)?;
+        let m = plain(inst, true, false)?;
         let plane = Shape::of_dim(m.dim) == Some(Shape::Plane);
         if name != "image_get_resinfo" || m.a16 || m.dmask & 0b0100 != 0 || !plane {
             return Err(FORM);
@@ -1876,7 +1956,7 @@ impl ImageGather {
     /// addresses, 16-bit addresses and a status dword decode to operands
     /// of another shape, so the operand checks refuse them.
     pub fn of(inst: &Instruction, name: &str) -> Result<ImageGather, Refusal> {
-        let m = plain(inst, false)?;
+        let m = plain(inst, false, false)?;
         let Some(&(_, addresses)) = GATHERS.iter().find(|(gather, _)| *gather == name) else {
             return Err(FORM);
         };
@@ -1897,8 +1977,8 @@ impl ImageGather {
 
 impl Wave64 {
     /// A MIMG instruction: an assumed gather ([`Wave64::image_gather`]), the
-    /// size of an image ([`Wave64::image_size`]), else an access. A store in a
-    /// wave whose memory is read-only is [`store::READ_ONLY`]. With no lane
+    /// size of an image ([`Wave64::image_size`]), else an access. A store or an
+    /// atomic in a wave whose memory is read-only is [`store::READ_ONLY`]. With no lane
     /// active nothing is read, the descriptors included. Otherwise the S# is checked, if the access has
     /// one, then that the wave holds the image for the T#, then the T#, then
     /// the S#'s level of detail if the T# has several levels; every active
@@ -1912,7 +1992,7 @@ impl Wave64 {
             return self.image_size(&size);
         }
         let access = ImageAccess::of(inst, name)?;
-        if access.op == ImageOp::Store && !self.writable {
+        if access.op.writes() && !self.writable {
             return Err(store::READ_ONLY);
         }
         if self.exec == 0 {
@@ -1942,8 +2022,10 @@ impl Wave64 {
         if size != texture.level_size() || !(base_alone || held == image.texels_of(last + 1)) {
             return Err(NOT_GIVEN);
         }
-        if access.op == ImageOp::Store {
-            return self.image_store(&access, given, texture.format);
+        match access.op {
+            ImageOp::Store => return self.image_store(&access, given, texture.format),
+            ImageOp::Atomic(atomic) => return self.image_atomic(&access, given, atomic),
+            _ => {}
         }
         let mut written = Vec::new();
         for lane in (0..LANES).filter(|lane| self.exec >> lane & 1 == 1) {
@@ -2088,6 +2170,45 @@ impl Wave64 {
         let texels = std::sync::Arc::make_mut(&mut self.images[given].texels);
         for (place, texel) in writes {
             texels[at(place, size)] = texel;
+        }
+        Ok(())
+    }
+
+    /// An image atomic, `atomic` by `access`, on the wave's image number
+    /// `given`: [`store::ATOMIC_RETURN`] for one that returns with an active
+    /// lane past an edge; else those inside the image run it, lane 0 first,
+    /// then get what each found if it returns.
+    fn image_atomic(
+        &mut self,
+        access: &ImageAccess,
+        given: usize,
+        atomic: Atomic,
+    ) -> Result<(), Refusal> {
+        let size = self.images[given].size(0);
+        let mut lanes = Vec::new();
+        for lane in (0..LANES).filter(|lane| self.exec >> lane & 1 == 1) {
+            let place = self.place(access, lane);
+            if inside(place, size) {
+                let compare = atomic.compare_dword();
+                let compare = compare.map_or(0, |i| self.vgpr(access.vdata + i, lane));
+                lanes.push((lane, place, [self.vgpr(access.vdata, lane), compare]));
+            } else if access.returns {
+                return Err(store::ATOMIC_RETURN);
+            }
+        }
+        let places: BTreeSet<Place> = lanes.iter().map(|(_, place, _)| *place).collect();
+        let met = places.len() < lanes.len() && atomic.ordered(access.returns);
+        self.lane_order_chosen += u64::from(met);
+        let texels = std::sync::Arc::make_mut(&mut self.images[given].texels);
+        let found = lanes.into_iter().map(|(lane, place, data)| {
+            let [texel, ..] = &mut texels[at(place, size)];
+            let old = *texel;
+            *texel = atomic.apply(old, data);
+            (lane, old)
+        });
+        let found: Vec<(usize, u32)> = found.collect();
+        for (lane, old) in found.into_iter().filter(|_| access.returns) {
+            self.set_vgpr(access.vdata, lane, old);
         }
         Ok(())
     }

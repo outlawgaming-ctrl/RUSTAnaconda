@@ -2367,6 +2367,20 @@ level and the taps its footprint asks for.
   what the T#'s format holds of it (its nearest step, by `image_stored`, or
   a small float, which the host rounds towards zero)
   and 0 where the dmask names none; past an edge it writes nothing.
+- **Whole numbers and atomics** (§12.4 step 114). The HLSL type of an image
+  says whether its texels are floats or numbers, and the T#'s format says it
+  only as the program runs. So an image a load or a store names
+  (`Texels::Either`) is declared twice: as above, and of numbers, `uint4`
+  from t77 on (`INTEGER_IMAGE_REGISTER`, the first 51) or `uint` from u26 on
+  (`WRITABLE_INTEGER_IMAGE_REGISTER`). Both are one view in the table, named
+  by two ranges of the root signature, and the T#'s `FORMAT` picks which is
+  used (`INTEGER_FORMATS`). One that samples alone name is of floats alone
+  (`Texels::Floats`). An atomic is the `Interlocked` function of its name on
+  the second, lane by lane, lowest first, and past an edge does nothing; one
+  that returns stops there by name (`store::ATOMIC_RETURN`). A sample through
+  a T# of numbers, and an atomic through one of any format but 32_UINT, stop
+  by name where they run (`TEXTURE_FORM`), so they take nothing from the
+  other accesses of the image.
 - **The host** (§12.4 steps 83, 87 and 108). For each image of an entry the
   resolver works out the address the wave loads the eight dwords at, step by
   step by the interpreter's own rules (`resolve::image_address`), reads them
@@ -2398,7 +2412,7 @@ level and the taps its footprint asks for.
   none since the title put the texture or a part of it in unordered access,
   counts `Hatch::PlaceholderTexture`; an `image_sample`, `_b` or `_l` and an
   `image_load_mip` may read any level its T# names, every other access the
-  first. One with an image not
+  first, and an atomic reads the texel it writes. One with an image not
   given counts as writing none, as its lanes may stop first.
   What a program reads there is not promised: Direct3D says a new texture is
   "almost always" zeroed, and WARP has given one the texels of a smaller
@@ -2410,12 +2424,12 @@ level and the taps its footprint asks for.
   `image_load_mip` those its footprint or its program asks for.
   One a program stores to is not given (`SampleMismatch::Levels`). An
   `image_sample` or `_b` of a program that is no pixel program still stops
-  where it needs a footprint. The formats are those of §12.4 steps 83 and 89.
-  A program that reads, through a second T#, a texture while it is open for
-  unordered access is not given it. A resource whose flags allow both a depth
-  target and unordered access is a depth texture on the host, so a store to
-  it is not given. A view counts from the title's call, not from its place in
-  the lists. What is stored to a texture or drawn to it stays in the host's
+  where it needs a footprint. The formats are those of §12.4 steps 83, 89 and
+  114. A program that reads, through a second T#, a texture while it is open
+  for unordered access is not given it. A resource whose flags allow both a
+  depth target and unordered access is a depth texture on the host, so a store
+  to it is not given. A view counts from the title's call, not from its place
+  in the lists. What is stored to a texture or drawn to it stays in the host's
   texture: a buffer the title lays over the same memory reads what was there
   before. A texture the title streams into a resource of its own and views
   through that (methods 18 and 19) is not loaded: it reads as 0, counted as a
@@ -10666,6 +10680,45 @@ compute, and drawn from what the waves exported.
      be, and what their programs stop at next. A stop that names a NaN at
      one of them says a program works with half NaNs, whose bits are not
      established.
+
+114. Built, the atomics of an image, and images of whole numbers (§11.10).
+     Run 82's survey has `image_atomic_umax` 28 times in 11 shaders, `_or` 14
+     in 10, `_umin` 12 in 6, `_add` 6 in 6 and `_cmpswap` once, on a 3D image.
+     Of these, in compute shaders: 6, 9, 2, 2 and 1. The views the title makes
+     name the formats 32_UINT, 16_UINT and 8_UINT, which no access could read.
+
+     A texel of those three is loaded and stored as the number it is. An
+     atomic runs on the 32_UINT one alone, as Direct3D has it: swap, compare
+     and swap, add, subtract, the unsigned minimum and maximum, and, or and
+     exclusive or, each as the buffer atomic of its name (step 32) does on a
+     dword. The HLSL has to say whether an image holds floats or numbers,
+     which only the T# does as the program runs. So an image a program loads
+     from or stores to is declared twice, over the same views, and used by
+     the one its format asks for. No switch and no new hatch: a program with
+     any image access counts `Hatch::ShaderApproximate` as before.
+
+     Left out, and refused by name: a pixel program's stores and atomics, as
+     all its writes; signed minimum and maximum, counts up and down, and the
+     float ones, which the survey does not hold; an atomic that returns what
+     was there from past the image's edge, which Direct3D leaves undefined; an
+     atomic through a T# of 8 or 16 bits, or of several levels; an image one
+     program both loads from and counts in; a stencil plane; and numbers in
+     an image past a program's 51st, as no register is left for the second
+     declaration.
+
+     **Proof:** unit tests without the game: each instruction's words against
+     an assembler's; each atomic on numbers of both signs, with lanes that
+     meet at a texel and lanes past each edge; what each format holds of a
+     number; the declarations; and each refusal. On a software adapter in a
+     container, waves of 64 and of 32 lanes leave the interpreter's bits and
+     its images for 26 accesses, each format on both sides of what it holds;
+     and a dispatch counts in an image whose numbers the next one loads.
+     @GPU114@
+
+     **To read from the next run:** no `image_atomic_*` may be left among the
+     `first stops:` of the `survey:` lines (§10) of the compute programs; what
+     those programs stop at next; and the count of the stop `the value an
+     out-of-range atomic returns`, which should stay 0.
 
 115. Built, the compares of 64-bit integers, which step 101 left out, and
      those of 16-bit ones. In run 82's survey 15 shaders, 13 of them compute,

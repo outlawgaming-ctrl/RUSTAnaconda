@@ -416,7 +416,10 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   (step 107): `sample_c` and `sample_c_lz` (§22.4.19, §22.4.20), the compare
   of each texel before the filter, and the reference held to the format. For
   a level past the last (step 110): a load of it reads 0 (§22.4.6) and its
-  sides are 0 (§22.4.14).
+  sides are 0 (§22.4.14). For whole numbers and atomics (step 114): a number
+  past what a format holds is stored as the largest it does (§3.2.3.13), and
+  the atomics (§22.17.19 to §22.17.28): the format they ask for, that they
+  write nothing past an edge, and that what one returns there is undefined.
 - Use, for a pixel program run with its whole quad (`crates/shader/src`,
   docs/shader-draw-form.md §11.7): the input coverage is 0 on a pixel that
   runs only for its neighbours (§16.3.2), and the fine derivatives are the
@@ -628,7 +631,9 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   `IMAGE_SAMPLE_C_LZ` (step 107): section 8.2.5 (where the address VGPRs hold
   the reference) and the S#'s compare function. For step 110: how 16-bit
   coordinates are packed (table 41), where the level of `IMAGE_LOAD_MIP` is
-  (table 42), and its entry and that of `IMAGE_GET_RESINFO`.
+  (table 42), and its entry and that of `IMAGE_GET_RESINFO`. For the image
+  atomics (step 114): the dmask each takes, where its data is read and given
+  back (section 8.2.5), and the opcode entries.
 - Use, for waves of 32 lanes (`Wave64::wave`; docs/shader-draw-form.md
   §12.4 step 88): sections 2.1, 3.3, 3.9 and 6.2.3 (a program is compiled
   for one wave size; in a wave of 32 lanes the upper halves of EXEC and VCC

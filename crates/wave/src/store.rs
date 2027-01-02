@@ -123,8 +123,8 @@ const TYPED_STORES: [(&str, u8); 8] = [
     ("tbuffer_store_format_xyzw", 4),
 ];
 
-/// A 32-bit atomic, of a buffer or the LDS ([`lds`](crate::lds)): what it
-/// writes from the dword it reads.
+/// A 32-bit atomic, of a buffer, the LDS ([`lds`](crate::lds)) or an image
+/// ([`image`](crate::image)): what it writes from the dword it reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Atomic {
     /// The data.
@@ -183,6 +183,12 @@ impl Atomic {
     /// [`CMPSWAP_COMPARE`] for `cmpswap`, `None` for the others.
     pub fn compare_dword(self) -> Option<u8> {
         (self == Atomic::CmpSwap).then_some(CMPSWAP_COMPARE)
+    }
+
+    /// Whether the order its lanes run in shows where two meet at a dword:
+    /// when it `returns`, or does not commute.
+    pub fn ordered(self, returns: bool) -> bool {
+        returns || matches!(self, Atomic::Swap | Atomic::CmpSwap)
     }
 
     /// The dword written in place of `old` from a lane's `data` (its

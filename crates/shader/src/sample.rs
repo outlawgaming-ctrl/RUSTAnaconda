@@ -16,7 +16,12 @@
 //! filters with the texture's `Load`, in host single floats in the
 //! interpreter's order of operations ([`image_text`]). A load, a store and
 //! the level-zero sample and gather do the same without either; a store
-//! writes the image as an `RWTexture2D`, or the type of its shape. A depth
+//! writes the image as an `RWTexture2D`, or the type of its shape, and an
+//! atomic one declared of whole numbers. Direct3D has a program declare
+//! whether a texture is of floats or of whole numbers, and which one a T#
+//! names is known only as it runs, so an image loads or stores alone name is
+//! declared as both, over the one view the host binds: the program asks the
+//! T#'s format which to go through ([`INTEGER_IMAGE_REGISTER`]). A depth
 //! compare filters its texels' compares in their place ([`compare_text`]).
 //! The image bound is a view of every level the T# names, its base level
 //! the view's first: a load of no level and the level-zero sample and gather
@@ -32,20 +37,21 @@
 
 use crate::compute::WRITABLE_MEMORY_REGISTERS;
 use crate::emit::Reached;
+use crate::mesh::READ_MEMORY_REGISTERS;
 use crate::provenance::{destinations, ImageSources, Leaf};
 use crate::state::{COMPUTE_REGIONS, IMAGE_DWORDS, LAUNCH_IMAGES, T_DWORDS};
 use anaconda_rdna::table::Field;
 use anaconda_rdna::{Instruction, Value, Wave};
 use anaconda_wave::access::{Register, Source};
 use anaconda_wave::image::{
-    ImageAccess, ImageOp, ImageUse, Kept, Shape, ANISO_OVERRIDE, BASE_ARRAY, BASE_LEVEL, CLAMP,
-    COMPARED_FORMATS, DEPTH, DEPTH_COMPARE_EQUAL, DEPTH_COMPARE_FUNC, DEPTH_COMPARE_GREATER,
-    DEPTH_COMPARE_LESS, DST_SEL, FORMAT, FORMAT_16_UNORM, LAST_LEVEL, LOD_BIAS, LOD_BIAS_SEC,
-    LOD_BITS, LOG_BITS, MAX_ANISO_RATIO, MAX_LOD, MIN_LOD, MIP_FILTER, MIP_FILTER_LINEAR,
-    MIP_FILTER_POINT, MOST_ANISO_RATIO, RATIO_ALLOWANCE, RECIPROCALS, SAMPLER_NOT_RUN, SEL_X,
-    SNAP_LIMIT, STORED_FORMATS, SUBTEXEL_BITS, TEX_CLAMP_LAST_TEXEL, TEX_WRAP,
-    XY_FILTER_ANISO_BILINEAR, XY_FILTER_BILINEAR, XY_FILTER_POINT, XY_MAG_FILTER, XY_MIN_FILTER,
-    Z_FILTER, Z_FILTER_LINEAR, Z_FILTER_POINT,
+    ImageAccess, ImageOp, ImageUse, Kept, Shape, Texels, ANISO_OVERRIDE, BASE_ARRAY, BASE_LEVEL,
+    CLAMP, COMPARED_FORMATS, DEPTH, DEPTH_COMPARE_EQUAL, DEPTH_COMPARE_FUNC, DEPTH_COMPARE_GREATER,
+    DEPTH_COMPARE_LESS, DST_SEL, FORMAT, FORMAT_16_UNORM, INTEGER_FORMATS, LAST_LEVEL, LOD_BIAS,
+    LOD_BIAS_SEC, LOD_BITS, LOG_BITS, MAX_ANISO_RATIO, MAX_LOD, MIN_LOD, MIP_FILTER,
+    MIP_FILTER_LINEAR, MIP_FILTER_POINT, MOST_ANISO_RATIO, RATIO_ALLOWANCE, RECIPROCALS,
+    SAMPLER_NOT_RUN, SEL_X, SNAP_LIMIT, STORED_FORMATS, SUBTEXEL_BITS, TEX_CLAMP_LAST_TEXEL,
+    TEX_WRAP, XY_FILTER_ANISO_BILINEAR, XY_FILTER_BILINEAR, XY_FILTER_POINT, XY_MAG_FILTER,
+    XY_MIN_FILTER, Z_FILTER, Z_FILTER_LINEAR, Z_FILTER_POINT,
 };
 use anaconda_wave::input::{Interpolated, Read};
 use anaconda_wave::scalar::exec_op;
@@ -61,7 +67,7 @@ use std::fmt::Write;
 pub(crate) const DESCRIPTOR_NOT_TRACED: Refusal =
     Refusal::Unestablished("an image access whose T# is not the dwords of one scalar load");
 /// What it stops each access with of an image a program both reads and
-/// stores to, which the host would have to bind twice.
+/// writes, which the host would have to bind twice.
 pub(crate) const READ_AND_STORED: Refusal =
     Refusal::Unestablished("an image one program both reads and stores to");
 /// What it stops the accesses with of each image past the
@@ -83,7 +89,7 @@ pub(crate) struct Traced {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ImageFacts {
     /// The images it names, each once: those it reads, in the order of
-    /// their first accesses, then those it stores to
+    /// their first accesses, then those it writes
     /// ([`Lowered::images`](crate::Lowered::images)).
     pub(crate) uses: Vec<ImageUse>,
     /// The shapes of image it makes a depth compare in.
@@ -110,7 +116,7 @@ pub(crate) fn facts(
         let Ok(access) = ImageAccess::of(inst, base_name(inst.info.name)) else {
             continue;
         };
-        let stored = access.op == ImageOp::Store;
+        let stored = access.op.writes();
         if writable || !stored {
             let site = sources.site(at, access.texture);
             named.push((
@@ -120,6 +126,7 @@ pub(crate) fn facts(
                     site,
                     shape: access.shape,
                     stored,
+                    texels: Texels::Either,
                     sampled: false,
                     levels: false,
                 }),
@@ -163,16 +170,24 @@ pub(crate) fn facts(
             (*at, image.and_then(|image| traced(*at, access, image)))
         })
         .collect();
-    for image in &mut uses {
+    for (n, image) in uses.iter_mut().enumerate() {
         let of_it = named
             .iter()
             .filter(|(.., named)| named.as_ref() == Ok(image));
         let (mut sampled, mut levels) = (false, false);
+        let mut texels = Texels::Floats;
         for (_, access, _) in of_it {
             sampled |= access.op.samples_levels();
             levels |= access.op.takes_levels();
+            texels = match access.op {
+                ImageOp::Atomic(_) => Texels::Counted,
+                // A read past the registers of whole numbers is of floats alone.
+                op if op.samples() || !image.stored && n >= INTEGER_IMAGES_READ => texels,
+                _ if texels == Texels::Floats => Texels::Either,
+                _ => texels,
+            };
         }
-        (image.sampled, image.levels) = (sampled, levels);
+        (image.sampled, image.levels, image.texels) = (sampled, levels, texels);
     }
     let compares = named.iter().map(|(_, access, _)| access);
     let compares = compares.filter(|access| access.op == ImageOp::CompareZero);
@@ -321,6 +336,17 @@ pub const IMAGE_REGISTER: u8 = crate::SHAPE_ARGS_REGISTER + 1;
 /// (`stored0`), each other at the next: after the last of
 /// [`WRITABLE_MEMORY_REGISTERS`].
 pub const WRITABLE_IMAGE_REGISTER: u8 = 1 + WRITABLE_MEMORY_REGISTERS[COMPUTE_REGIONS - 1];
+/// The SRV register an image a program reads is at again, as one of whole
+/// numbers: image `n`'s is `n` past it, after every other an entry declares.
+/// The host gives both registers the same view.
+pub const INTEGER_IMAGE_REGISTER: u8 = 1 + READ_MEMORY_REGISTERS[COMPUTE_REGIONS - 1];
+/// The images at such a register: as many as Direct3D's 128 leave room for.
+// shortcut: an image past them may be one of floats alone, and no scene's
+// program reads as many.
+pub const INTEGER_IMAGES_READ: usize = 128 - INTEGER_IMAGE_REGISTER as usize;
+/// The UAV register an image a compute program stores to is at again, as
+/// [`INTEGER_IMAGE_REGISTER`] is for one it reads.
+pub const WRITABLE_INTEGER_IMAGE_REGISTER: u8 = WRITABLE_IMAGE_REGISTER + IMAGES_STORED as u8;
 /// The images a program is bound to read at most. The most a scene's
 /// program reads is 41.
 pub const IMAGES_READ: usize = 64;
@@ -334,6 +360,12 @@ pub(crate) fn image_name(uses: &[ImageUse], n: usize) -> String {
         false => format!("image{n}"),
         true => format!("stored{}", n - reads(uses)),
     }
+}
+
+/// The name image `name` has as one of whole numbers, where it is declared
+/// as both.
+pub(crate) fn integers_name(name: &str) -> String {
+    format!("{name}_integers")
 }
 
 /// How many of `uses` are read: the first of them.
@@ -357,25 +389,40 @@ fn fields_text(fields: &[(&str, anaconda_wave::image::Field)]) -> String {
 
 /// The declarations and helpers a program of these `facts` adds after the
 /// prelude: each image, what the launch block says of it, the filters and what
-/// a footprint chooses, for a depth compare its own ([`compare_text`]), and
-/// for a store what the format holds ([`stored_text`]).
+/// a footprint chooses, for a depth compare its own ([`compare_text`]), for
+/// one that may be of whole numbers whether it is ([`integers_text`]), and for
+/// a store what the format holds ([`stored_text`]).
 pub(crate) fn image_text(facts: &ImageFacts) -> String {
     let uses = &facts.uses;
     let mut text = String::new();
     for (n, image) in uses.iter().enumerate() {
         let (name, dimension) = (image_name(uses, n), dimension(image.shape));
-        let _ = match image.stored {
-            false => writeln!(
-                text,
-                "Texture{dimension}<float4> {name} : register(t{});",
-                usize::from(IMAGE_REGISTER) + n
+        let (texture, [register, integers], n) = match image.stored {
+            false => (
+                "Texture",
+                [IMAGE_REGISTER, INTEGER_IMAGE_REGISTER].map(|r| ('t', r)),
+                n,
             ),
-            true => writeln!(
-                text,
-                "RWTexture{dimension}<float4> {name} : register(u{});",
-                usize::from(WRITABLE_IMAGE_REGISTER) + n - reads(uses)
+            true => (
+                "RWTexture",
+                [WRITABLE_IMAGE_REGISTER, WRITABLE_INTEGER_IMAGE_REGISTER].map(|r| ('u', r)),
+                n - reads(uses),
             ),
         };
+        let mut declare = |texel: &str, name: &str, (class, first): (char, u8)| {
+            let at = usize::from(first) + n;
+            let _ = writeln!(
+                text,
+                "{texture}{dimension}<{texel}> {name} : register({class}{at});"
+            );
+        };
+        declare("float4", &name, register);
+        if image.texels != Texels::Floats {
+            // One channel where it is written, as an atomic runs on no other
+            // and `INTEGER_FORMATS` hold no more.
+            let texel = if image.stored { "uint" } else { "uint4" };
+            declare(texel, &integers_name(&name), integers);
+        }
     }
     let field = |(_, bits): anaconda_wave::image::Field| bits;
     for (name, value) in [
@@ -412,6 +459,7 @@ pub(crate) fn image_text(facts: &ImageFacts) -> String {
         let _ = writeln!(text, "static const uint {name} = {value}u;");
     }
     text += &fields_text(&[
+        ("IMAGE_FORMAT", FORMAT),
         ("BASE_LEVEL", BASE_LEVEL),
         ("LAST_LEVEL", LAST_LEVEL),
         ("DEPTH", DEPTH),
@@ -447,10 +495,30 @@ pub(crate) fn image_text(facts: &ImageFacts) -> String {
     if !facts.compared.is_empty() {
         text += &compare_text(&facts.compared);
     }
+    if uses.iter().any(|image| image.texels != Texels::Floats) {
+        text += &integers_text();
+    }
     if reads(uses) < uses.len() {
         text += &stored_text();
     }
     text
+}
+
+/// The helper `image_integers`: whether the T# at a state dword names an image
+/// of whole numbers.
+fn integers_text() -> String {
+    let whole = INTEGER_FORMATS.map(|format| format!("format == {format}u"));
+    format!(
+        "
+// Whether the T# at state dword `at` names an image of whole numbers.
+bool image_integers(uint at)
+{{
+    uint format = image_field(at, IMAGE_FORMAT);
+    return {};
+}}
+",
+        whole.join(" || ")
+    )
 }
 
 /// What HLSL calls a texture of `shape`, after `Texture` or `RWTexture`.
@@ -581,7 +649,6 @@ bool image_filtered({texture} image, {size} coord, {size} dims, uint s, bool ble
 /// take a compare of a NaN either way and a driver may keep a denormal.
 fn compare_text(shapes: &BTreeSet<Shape>) -> String {
     let mut text = fields_text(&[
-        ("IMAGE_FORMAT", FORMAT),
         ("IMAGE_SEL_X", DST_SEL[0]),
         ("DEPTH_COMPARE_FUNC", DEPTH_COMPARE_FUNC),
     ]);
@@ -634,12 +701,19 @@ uint4 image_passed(uint4 texel, uint3 compare)
 /// the format a T#'s dword `word` names. A normalized channel is made the
 /// step it is nearest here, in [`Kept::stored`]'s order of single-float
 /// operations, as Direct3D lets a host's own conversion be 0.6 of a step
-/// off; a host must round to a small float as that rule does.
+/// off; a host must round to a small float as that rule does. And
+/// `image_integers_stored`, the same for an image of whole numbers.
 fn stored_text() -> String {
     let steps = STORED_FORMATS
         .iter()
         .filter_map(|(format, channels)| match channels[0] {
             Kept::Step(steps) => Some(format!("format == {format}u ? {steps:?}f : ")),
+            _ => None,
+        });
+    let most = STORED_FORMATS
+        .iter()
+        .filter_map(|(format, channels)| match channels[0] {
+            Kept::Whole(most) => Some(format!("format == {format}u ? {most}u : ")),
             _ => None,
         });
     format!(
@@ -653,10 +727,20 @@ float4 image_stored(uint word, uint4 value)
     precise float4 nearest = floor(saturate(asfloat(value)) * steps + 0.5f) / max(steps, 1.0f);
     return steps != 0.0f ? nearest : asfloat(value);
 }}
+
+// The same of an image of whole numbers, through the T# at state dword `at`:
+// not past the most its format holds.
+uint image_integers_stored(uint at, uint value)
+{{
+    uint format = image_field(at, IMAGE_FORMAT);
+    uint most = {}0u;
+    return min(value, most);
+}}
 ",
         FORMAT.1.shift,
         FORMAT.1.mask() >> FORMAT.1.shift,
         steps.collect::<String>(),
+        most.collect::<String>(),
     )
 }
 

@@ -97,7 +97,10 @@ pub use mesh::{
 };
 pub use provenance::{Most, Provenance};
 pub use rect::{fourth, Corner, GeometryStop, Rect};
-pub use sample::{IMAGES_READ, IMAGES_STORED, IMAGE_REGISTER, WRITABLE_IMAGE_REGISTER};
+pub use sample::{
+    IMAGES_READ, IMAGES_STORED, IMAGE_REGISTER, INTEGER_IMAGES_READ, INTEGER_IMAGE_REGISTER,
+    WRITABLE_IMAGE_REGISTER, WRITABLE_INTEGER_IMAGE_REGISTER,
+};
 pub use state::{
     compute_pass_launches, draw_launch, give_images, memory_image, wide_draw_launch, Layout,
     Region, Slot, Stop, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, DRAW_PRIM_MASK, MEMORY1_REGISTER,
@@ -1255,10 +1258,13 @@ impl Lowered {
     /// reads, the `Texture2D<float4>` at [`IMAGE_REGISTER`] and each after
     /// it, then those it stores to, the `RWTexture2D<float4>` at
     /// [`WRITABLE_IMAGE_REGISTER`] and each after it. One of another
-    /// [`ImageUse::shape`] is the type of that shape. The launch block must
-    /// then say, in this order, which T# each is given for
-    /// ([`give_images`]), or every lane that reaches an access of one not
-    /// given stops (`anaconda_wave::image::NOT_GIVEN`). Only a program
+    /// [`ImageUse::shape`] is the type of that shape, and [`ImageUse::texels`]
+    /// says what its texels may be: one of either kind is declared again, of
+    /// whole numbers, as many registers after [`INTEGER_IMAGE_REGISTER`] or
+    /// [`WRITABLE_INTEGER_IMAGE_REGISTER`], where the host gives the same
+    /// view. The launch block must then say, in this order, which T# each is
+    /// given for ([`give_images`]), or every lane that reaches an access of
+    /// one not given stops (`anaconda_wave::image::NOT_GIVEN`). Only a program
     /// lowered with writable memory ([`lower_compute`]) stores.
     pub fn images(&self) -> &[ImageUse] {
         &self.images

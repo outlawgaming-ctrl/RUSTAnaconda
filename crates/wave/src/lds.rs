@@ -263,9 +263,7 @@ impl Access {
         match self.op {
             Op::Read => false,
             Op::Write => true,
-            Op::Atomic(atomic) => {
-                self.returned.is_some() || matches!(atomic, Atomic::Swap | Atomic::CmpSwap)
-            }
+            Op::Atomic(atomic) => atomic.ordered(self.returned.is_some()),
         }
     }
 

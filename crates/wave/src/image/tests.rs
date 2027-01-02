@@ -602,7 +602,7 @@ fn a_nan_coordinate_of_an_active_lane_is_refused() {
 
 #[test]
 fn image_forms_not_run_are_refused_whatever_the_wave_holds() {
-    let forms: [Line; 43] = [
+    let forms: [Line; 52] = [
         // Two addresses, as a 2D sample has.
         (
             "image_sample v4, v[0:1], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_1D_ARRAY",
@@ -737,9 +737,47 @@ fn image_forms_not_run_are_refused_whatever_the_wave_holds() {
             "image_store_mip v[4:7], v[0:2], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm",
             &[0xf0241f08, 0x00020400],
         ),
+        // An atomic: a signed one, one that wraps, one of floats, data of
+        // another size than its own, normalized coordinates, a flag.
         (
-            "image_atomic_add v4, v[0:1], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
-            &[0xf0441108, 0x00020400],
+            "image_atomic_smax v4, v[0:1], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
+            &[0xf0581108, 0x00020400],
+        ),
+        (
+            "image_atomic_smin v4, v[0:1], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
+            &[0xf0501108, 0x00020400],
+        ),
+        (
+            "image_atomic_inc v4, v[0:1], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
+            &[0xf06c1108, 0x00020400],
+        ),
+        (
+            "image_atomic_dec v4, v[0:1], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
+            &[0xf0701108, 0x00020400],
+        ),
+        (
+            "image_atomic_fmin v4, v[0:1], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
+            &[0xf0781108, 0x00020400],
+        ),
+        (
+            "image_atomic_umax v[4:5], v[0:1], s[8:15] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm",
+            &[0xf05c1308, 0x00020400],
+        ),
+        (
+            "image_atomic_cmpswap v[4:7], v[0:1], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm",
+            &[0xf0401f08, 0x00020400],
+        ),
+        (
+            "image_atomic_umax v4, v[0:1], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D",
+            &[0xf05c0108, 0x00020400],
+        ),
+        (
+            "image_atomic_umax v4, v[0:1], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm slc",
+            &[0xf25c1108, 0x00020400],
+        ),
+        (
+            "image_atomic_umax v4, v[0:1], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm dlc",
+            &[0xf05c1188, 0x00020400],
         ),
         // 16-bit coordinates with a level, a bias or a reference beside them.
         (
@@ -1541,4 +1579,5 @@ mod access;
 mod address;
 mod compare;
 mod footprint;
+mod integer;
 mod shape;

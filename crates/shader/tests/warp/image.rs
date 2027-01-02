@@ -6,6 +6,7 @@
 use super::draw::{texture_of, texture_of_levels, Readback};
 use super::{image_root_signature, run, run_writing, turn, Compiled};
 use crate::corpus::image::address::check_addresses;
+use crate::corpus::image::integer::check_integers;
 use crate::corpus::image::{
     check_compares, check_images, check_shapes, every_step, every_store, Access, Run, ACCESSES,
 };
@@ -25,6 +26,14 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 /// an image's T# names. No image here has one of four such channels.
 const BEFORE: u8 = 0x55;
 
+/// A texel of `t`'s image that is of none it names.
+fn before(t: &Texture) -> [u32; CHANNELS] {
+    match t.integers() {
+        true => [BEFORE.into(), 0, 0, 0],
+        false => [unorm8(BEFORE); CHANNELS],
+    }
+}
+
 /// The texels of the layers of `t`'s level `level` before its first.
 fn layers_before(t: &Texture, level: u32) -> Vec<[u32; CHANNELS]> {
     let [width, height, _] = Texture {
@@ -32,7 +41,22 @@ fn layers_before(t: &Texture, level: u32) -> Vec<[u32; CHANNELS]> {
         ..*t
     }
     .level_size();
-    vec![[unorm8(BEFORE); CHANNELS]; (t.base_layer * width * height) as usize]
+    vec![before(t); (t.base_layer * width * height) as usize]
+}
+
+/// A format that holds the bits of `t`'s `texels` as the interpreter has
+/// them, and those bits: four floats, or the one whole number of 32 bits.
+fn held(t: &Texture, texels: &[[u32; CHANNELS]]) -> (DXGI_FORMAT, Vec<u32>) {
+    match t.integers() {
+        true => (
+            DXGI_FORMAT_R32_UINT,
+            texels.iter().map(|texel| texel[0]).collect(),
+        ),
+        false => (
+            DXGI_FORMAT_R32G32B32A32_FLOAT,
+            texels.as_flattened().to_vec(),
+        ),
+    }
 }
 
 /// The texture `t`'s image is in, but for its levels.
@@ -49,7 +73,8 @@ fn desc_of(t: &Texture, format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS) -> D3D
 }
 
 /// A texture of `image`'s texels: in the title's format, as the run binds
-/// one, if `titles`, or else in floats, whose bits are the interpreter's;
+/// one, if `titles` and they are floats, or else in the interpreter's bits
+/// ([`held`]);
 /// for the program to store to if `written`, or else to read.
 pub(super) fn bound(
     gpu: &GpuContext,
@@ -71,9 +96,9 @@ pub(super) fn bound(
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
         )
     };
-    if !titles {
-        let desc = desc_of(&t, DXGI_FORMAT_R32G32B32A32_FLOAT, flags);
-        return texture_of_levels(gpu, &[texels.as_flattened()], desc, state);
+    if !titles || t.integers() {
+        let (format, texels) = held(&t, &texels);
+        return texture_of_levels(gpu, &[&texels], desc_of(&t, format, flags), state);
     }
     let step = |channel: u32| (f32::from_bits(channel) * UNORM8_MAX).round() as u8;
     let packed: Vec<u32> = texels
@@ -84,12 +109,12 @@ pub(super) fn bound(
     texture_of_levels(gpu, &[&packed], desc, state)
 }
 
-/// A texture in floats of each level `image`'s T# names, `image`'s texels,
+/// A texture ([`held`]) of each level `image`'s T# names, `image`'s texels,
 /// and those before them, which hold a texel `image` does not ([`BEFORE`]),
 /// for a program to read.
 fn of_levels(gpu: &GpuContext, image: &Image) -> ID3D12Resource {
     let t = Texture::of(image.t);
-    let format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    let (format, _) = held(&t, &[]);
     let mut named = &image.texels[..];
     let levels: Vec<Vec<_>> = (0..=t.last_level)
         .map(|level| {
@@ -100,16 +125,16 @@ fn of_levels(gpu: &GpuContext, image: &Image) -> ID3D12Resource {
             let size = of.level_size().iter().product::<u32>() as usize;
             let mut whole = layers_before(&t, level);
             if level < t.base_level {
-                whole.resize(whole.len() + size, [unorm8(BEFORE); CHANNELS]);
-                return whole;
+                whole.resize(whole.len() + size, before(&t));
+                return held(&t, &whole).1;
             }
             let (texels, after) = named.split_at(size);
             named = after;
             whole.extend_from_slice(texels);
-            whole
+            held(&t, &whole).1
         })
         .collect();
-    let levels: Vec<_> = levels.iter().map(|level| level.as_flattened()).collect();
+    let levels: Vec<_> = levels.iter().map(Vec::as_slice).collect();
     let desc = desc_of(&t, format, D3D12_RESOURCE_FLAG_NONE);
     let state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     texture_of_levels(gpu, &levels, desc, state)
@@ -319,6 +344,16 @@ fn every_depth_compare_leaves_each_wave_of_32_lanes_as_the_interpreter_does() {
     every_image_access_leaves_waves_of(Wave::Wave32, check_compares);
 }
 
+#[test]
+fn every_access_of_whole_numbers_leaves_each_wave_and_the_image_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave64, check_integers);
+}
+
+#[test]
+fn every_access_of_whole_numbers_leaves_each_wave_of_32_lanes_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave32, check_integers);
+}
+
 /// Every image access `check` runs leaves each wave of size `wave`, and the
 /// image, as the interpreter does.
 fn every_image_access_leaves_waves_of(wave: Wave, check: impl FnOnce(Wave, &mut Run)) {
@@ -394,10 +429,14 @@ fn every_image_access_leaves_waves_of(wave: Wave, check: impl FnOnce(Wave, &mut 
         let left = textures.zip(images).map(|(texture, image)| {
             let left = Readback::of_state(&gpu, texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             let texels = left.into_iter();
-            let texels = texels.map(|[packed]: [u32; 1]| packed.to_le_bytes().map(unorm8));
+            let t = Texture::of(image.t);
+            let texels = texels.map(|[packed]: [u32; 1]| match t.integers() {
+                true => [packed, 0, 0, 0],
+                false => packed.to_le_bytes().map(unorm8),
+            });
             let mut before: Vec<_> = texels.collect();
             let named = before.split_off(before.len() - image.texels.len());
-            assert_eq!(before, layers_before(&Texture::of(image.t), 0));
+            assert_eq!(before, layers_before(&t, 0));
             named
         });
         (states, left.collect())
@@ -491,6 +530,9 @@ const STORED_AS: [DXGI_FORMAT; STORED_FORMATS.len()] = [
     DXGI_FORMAT_R32G32_FLOAT,
     DXGI_FORMAT_R16G16B16A16_FLOAT,
     DXGI_FORMAT_R32G32B32A32_FLOAT,
+    DXGI_FORMAT_R8_UINT,
+    DXGI_FORMAT_R16_UINT,
+    DXGI_FORMAT_R32_UINT,
 ];
 
 #[test]

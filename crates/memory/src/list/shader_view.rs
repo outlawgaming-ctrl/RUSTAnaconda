@@ -31,8 +31,10 @@ use super::view::{
 };
 use super::{u32_at, u64_at};
 use anaconda_texture::{Description, DESCRIPTION_BYTES};
-pub use anaconda_wave::image::Shape;
-use anaconda_wave::image::{ImageOp, Texture, CHANNELS, KNOWN_FORMATS, SEL_0, SEL_1, SEL_X};
+use anaconda_wave::image::{
+    ImageOp, Texture, CHANNELS, INTEGER_FORMATS, KNOWN_FORMATS, SEL_0, SEL_1, SEL_X,
+};
+pub use anaconda_wave::image::{Shape, Texels};
 use std::ops::Range;
 
 /// The bytes of the view description the title passes: a
@@ -529,8 +531,8 @@ fn image(
 /// address ([`sampled`], [`stored`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SampleMismatch {
-    /// No served view format reads the resource's format as the T#'s, or a
-    /// sample is not run through it ([`KNOWN_FORMATS`]).
+    /// No served view format reads the resource's format as the T#'s, or the
+    /// program's accesses are not run through it ([`Texels`]).
     Format,
     /// The T# names several mip levels, and a store writes one
     /// ([`stored`]).
@@ -583,14 +585,32 @@ pub struct HostView {
 /// The host shader resource view of the resource described by `d`, over
 /// title memory at `address`, that reads what the T# `words` a sample loads
 /// names, every mip level and slice of it, or why the words are not a T# the
-/// host wrote for it. Checked at each draw: the title may have copied a stale
+/// host wrote for it. Its texels are of `texels`, as a host's program declares
+/// what an image holds. Checked at each draw: the title may have copied a stale
 /// or foreign descriptor into its table.
-pub fn sampled(words: [u32; 8], address: u64, d: &Description) -> Result<HostView, SampleMismatch> {
+// shortcut: no stencil ([`X32_TYPELESS_G8X24_UINT`]), whole numbers of a
+// depth texture's second plane; view that plane once a program loads one.
+pub fn sampled(
+    words: [u32; 8],
+    address: u64,
+    d: &Description,
+    texels: Texels,
+) -> Result<HostView, SampleMismatch> {
     let t = Texture::of(words);
+    let held = |f: &&Format| {
+        let floats = KNOWN_FORMATS.contains(&f.image);
+        match texels {
+            Texels::Floats => floats,
+            Texels::Either | Texels::Counted => {
+                let whole = INTEGER_FORMATS.contains(&f.image);
+                floats || whole && f.view != X32_TYPELESS_G8X24_UINT
+            }
+        }
+    };
     let served = FORMATS
         .iter()
         .find(|f| f.image == t.format && f.views(d.format))
-        .filter(|f| KNOWN_FORMATS.contains(&f.image))
+        .filter(held)
         .ok_or(SampleMismatch::Format)?;
     let shape = t.shape().ok_or(SampleMismatch::Texture)?;
     let (levels, layers) = (t.base_level..t.last_level + 1, t.base_layer..t.depth);
@@ -607,12 +627,17 @@ pub fn sampled(words: [u32; 8], address: u64, d: &Description) -> Result<HostVie
     }
 }
 
-/// As [`sampled`], the host unordered access view of a T# a store writes
-/// through: one a wave's `image_store` runs
+/// As [`sampled`], the host unordered access view of a T# a store or an atomic
+/// writes through: one a wave's `image_store` runs
 /// (`anaconda_wave::image::Texture::check_op`), so its format is one a host
 /// stores to, and it names one level.
-pub fn stored(words: [u32; 8], address: u64, d: &Description) -> Result<HostView, SampleMismatch> {
-    let view = sampled(words, address, d)?;
+pub fn stored(
+    words: [u32; 8],
+    address: u64,
+    d: &Description,
+    texels: Texels,
+) -> Result<HostView, SampleMismatch> {
+    let view = sampled(words, address, d, texels)?;
     let t = Texture::of(words);
     if t.several_levels() {
         return Err(SampleMismatch::Levels);
@@ -759,6 +784,16 @@ mod tests {
     const ADDRESS: u64 = 0xd_5f06_0000;
     /// `DXGI_FORMAT_R8G8B8A8_TYPELESS`.
     const R8G8B8A8_TYPELESS: u32 = 0x1b;
+
+    /// [`super::sampled`] of an image a sample reads.
+    fn sampled(words: [u32; 8], address: u64, d: &Description) -> Result<HostView, SampleMismatch> {
+        super::sampled(words, address, d, Texels::Floats)
+    }
+
+    /// [`super::stored`] of an image stores alone name.
+    fn stored(words: [u32; 8], address: u64, d: &Description) -> Result<HostView, SampleMismatch> {
+        super::stored(words, address, d, Texels::Either)
+    }
 
     fn description(desc: &[u8]) -> Description {
         Description::from_bytes(desc[..DESCRIPTION_BYTES].try_into().unwrap())
@@ -929,9 +964,13 @@ mod tests {
         ];
         // An integer texture is not one of floats, so no sample reads it.
         let integers = [5, 11, 20];
+        // The view of a stencil, integers on a plane of their own.
+        let stencil = 22;
         // What a store runs through: no sRGB, no stencil, no blocks, and the
         // selects in turn, which A8 and B8G8R8A8 are not.
-        let stores = [2, 10, 16, 21, 26, 28, 34, 35, 41, 49, 54, 56, 61];
+        let stores = [
+            2, 10, 16, 21, 26, 28, 34, 35, 41, 42, 49, 54, 56, 57, 61, 62,
+        ];
         for (view, typeless, image, selects) in forms {
             for resource in [view, typeless] {
                 let (t, read) = written(view, resource).expect("a served format");
@@ -946,11 +985,19 @@ mod tests {
                 assert_eq!(read, want, "{view} over {resource}");
                 assert_eq!(t.check().is_ok(), want.is_ok(), "the wave agrees on {view}");
                 let d = description(&texture_desc(resource, 1, 1));
+                // A load reads floats and whole numbers.
+                let want = (view != stencil).then_some(host);
+                let want = want.ok_or(SampleMismatch::Format);
+                let loaded = super::sampled(t.words(), ADDRESS, &d, Texels::Either);
+                assert_eq!(loaded, want, "{view} loaded");
                 let want = match want {
                     Ok(_) if !stores.contains(&view) => Err(SampleMismatch::Stored),
                     other => other,
                 };
-                assert_eq!(stored(t.words(), ADDRESS, &d), want, "{view} stored");
+                for texels in [Texels::Either, Texels::Counted] {
+                    let stored = super::stored(t.words(), ADDRESS, &d, texels);
+                    assert_eq!(stored, want, "{view} stored");
+                }
             }
             assert!(written(typeless, typeless).is_none() || typeless == view);
         }

@@ -3468,6 +3468,7 @@ pub(crate) mod tests {
             site: anaconda_shader::ImageSite::through(0, false, offset),
             shape: anaconda_memory::list::shader_view::Shape::Plane,
             stored,
+            texels: anaconda_memory::list::shader_view::Texels::Either,
             sampled: false,
             levels: false,
         }

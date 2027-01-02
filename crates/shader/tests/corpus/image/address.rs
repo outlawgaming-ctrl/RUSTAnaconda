@@ -178,7 +178,7 @@ fn half(value: f32) -> u32 {
 
 /// `world` over `image` through the S# `s`, with the coordinates and then the
 /// level or bias `at(l)` where `access` reads lane `l`'s.
-fn addressed(
+pub(super) fn addressed(
     access: &Access,
     image: &Image,
     s: [u32; 4],
@@ -217,7 +217,7 @@ fn along_z_alone(lane: usize) -> [u32; 4] {
 /// A texel of `t` and its level: each level, the two past the last one and
 /// the largest; and along each axis of it a texel inside, the last one, one
 /// past the edge, and the largest. Of no given level, the base level's.
-fn of_levels(t: Texture, given: bool) -> impl Fn(usize) -> [u32; 4] {
+pub(super) fn of_levels(t: Texture, given: bool) -> impl Fn(usize) -> [u32; 4] {
     move |lane| {
         let level = [0, 1, 2, 3, u32::MAX][lane % 5];
         let held = given && level <= t.last_level - t.base_level;
@@ -232,7 +232,7 @@ fn of_levels(t: Texture, given: bool) -> impl Fn(usize) -> [u32; 4] {
 }
 
 /// The names of the worlds that stop.
-const NO_IMAGE: &str = "no image";
+pub(super) const NO_IMAGE: &str = "no image";
 const NAN_AT: &str = "a NaN in coordinate";
 const OTHER_TYPE: &str = "a T# of another type";
 const NO_LEVEL: &str = "a T# of no level";

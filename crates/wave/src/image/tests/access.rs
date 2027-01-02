@@ -4,7 +4,7 @@
 use super::*;
 use std::collections::BTreeSet;
 
-const LOAD: Line = (
+pub(super) const LOAD: Line = (
     "image_load v[4:7], v[0:1], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm",
     &[0xf0001f08, 0x00020400],
 );
@@ -12,7 +12,7 @@ const LOAD_XZ_NSA: Line = (
     "image_load v[4:5], [v0, v2], s[8:15] dmask:0x5 dim:SQ_RSRC_IMG_2D unorm",
     &[0xf000150a, 0x00020400, 0x00000002],
 );
-const STORE: Line = (
+pub(super) const STORE: Line = (
     "image_store v[4:7], v[0:1], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm",
     &[0xf0201f08, 0x00020400],
 );
@@ -56,7 +56,7 @@ const BILINEAR: [u32; 4] = [
 /// A wave as [`wave`]'s with a bilinear S#, given writable memory, lane `l`
 /// at the integer coordinates `at(l)`, and v1's in v2 too, where the NSA
 /// lines look.
-fn placed(at: impl Fn(usize) -> (u32, u32)) -> Wave64 {
+pub(super) fn placed(at: impl Fn(usize) -> (u32, u32)) -> Wave64 {
     let mut wave = wave(plain_t(), BILINEAR, |_| (0.0, 0.0));
     wave.writable = true;
     for lane in 0..LANES {
@@ -79,12 +79,12 @@ fn between(at: impl Fn(usize) -> (f32, f32)) -> Wave64 {
     })
 }
 
-fn active() -> impl Iterator<Item = usize> {
+pub(super) fn active() -> impl Iterator<Item = usize> {
     (0..LANES).filter(|lane| SOME_LANES >> lane & 1 == 1)
 }
 
 /// The data VGPRs `line` leaves in lane `lane`, `count` of them.
-fn data(wave: &Wave64, lane: usize, count: u8) -> Vec<u32> {
+pub(super) fn data(wave: &Wave64, lane: usize, count: u8) -> Vec<u32> {
     (4..4 + count).map(|reg| wave.vgpr(reg, lane)).collect()
 }
 
@@ -222,7 +222,7 @@ fn a_stored_small_float_is_rounded_towards_zero() {
 }
 
 /// The image of `wave` after a run.
-fn texels(wave: &Wave64) -> &[[u32; CHANNELS]] {
+pub(super) fn texels(wave: &Wave64) -> &[[u32; CHANNELS]] {
     &wave.images[0].texels
 }
 
@@ -382,12 +382,17 @@ fn a_store_keeps_the_channels_its_format_holds() {
         assert_eq!(named.check_op(ImageOp::Store, Shape::Plane), Err(why));
         assert!(wave.images == before);
     }
-    for (format, _) in STORED_FORMATS {
-        assert!(KNOWN_FORMATS.contains(&format), "{format}");
+    let (floats, integers) = STORED_FORMATS.split_at(STORED_FORMATS.len() - INTEGER_FORMATS.len());
+    for (format, _) in floats {
+        assert!(KNOWN_FORMATS.contains(format), "{format}");
     }
+    assert!(integers
+        .iter()
+        .map(|(format, _)| *format)
+        .eq(INTEGER_FORMATS));
     // The known formats no store runs to: 8_8_8_8_SRGB and the blocks.
     let read_only = [130, 169, 170, 173, 174, 175, 176, 177, 178, 181, 182];
-    assert_eq!(KNOWN_FORMATS.len(), STORED_FORMATS.len() + read_only.len());
+    assert_eq!(KNOWN_FORMATS.len(), floats.len() + read_only.len());
     for format in read_only {
         let t = Texture { format, ..t };
         for op in [ImageOp::Sample, ImageOp::SampleZero, ImageOp::Load] {

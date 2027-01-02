@@ -2141,6 +2141,7 @@ fn slot_2_read() -> ImageUse {
         shape: anaconda_wave::image::Shape::Plane,
         site: anaconda_wave::image::ImageSite::through(4, true, 0x40),
         stored: false,
+        texels: anaconda_wave::image::Texels::Floats,
         sampled: true,
         levels: true,
     }

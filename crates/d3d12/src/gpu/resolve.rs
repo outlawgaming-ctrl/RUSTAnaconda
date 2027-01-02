@@ -181,7 +181,7 @@ use anaconda_memory::list::resolve::{
     MESH_GROUPS_PER_PASS,
 };
 use anaconda_memory::list::shader_view::{
-    image_base, sampled, stored, HostView, Shape, Viewed, R8G8B8A8_UNORM,
+    image_base, sampled, stored, HostView, Shape, Texels, Viewed, R8G8B8A8_UNORM,
 };
 use anaconda_memory::list::table::{tables_said, DESCRIPTOR_DWORDS};
 use anaconda_memory::list::target::{
@@ -889,7 +889,8 @@ impl DrawResolver {
             } else {
                 read
             };
-            let used = (used, [image.sampled, image.levels], image.shape);
+            let levels = [image.sampled, image.levels];
+            let used = (used, levels, image.shape, image.texels);
             let named = self.image_named(&mut self.inner.lock().unwrap(), at, words, used);
             self.with_levels_loaded(at, named?)
         };
@@ -927,13 +928,13 @@ impl DrawResolver {
         Ok((at, words))
     }
 
-    /// The image the T# `words`, read at `at`, names, or why a shader that
-    /// uses it in the legacy state `used`, as an image of `shape`, cannot;
-    /// `by_sample` and `any_level` are its `sampled` and `any_level`. The
-    /// texture last bound, cleared, stored to or put in unordered access at the
-    /// T#'s address comes first; where there is none or the T# is not one of it,
-    /// what the newest texture view the title made there is of. A store makes its
-    /// texture. One of a view at an address is not loaded yet
+    /// The image the T# `words`, read at `at`, names, or why a shader that uses
+    /// it in the legacy state `used`, as an image of `shape` and of `texels`,
+    /// cannot; `by_sample` and `any_level` are its `sampled` and `any_level`.
+    /// The texture last bound, cleared, stored to or put in unordered access at
+    /// the T#'s address comes first; where there is none or the T# is not one
+    /// of it, what the newest texture view the title made there is of. A store
+    /// makes its texture. One of a view at an address is not loaded yet
     /// ([`DrawResolver::with_levels_loaded`]).
     // shortcut: a view counts from the call that made it, not from its
     // place in the title's lists, so an older resource's T# still to be
@@ -944,13 +945,13 @@ impl DrawResolver {
         inner: &mut Inner,
         at: u64,
         words: [u32; T_DWORDS],
-        (used, [by_sample, any_level], shape): (u32, [bool; 2], Shape),
+        (used, [by_sample, any_level], shape, texels): (u32, [bool; 2], Shape, Texels),
     ) -> Result<GivenImage, String> {
         let named = image_base(words);
         let refused = |why: &dyn Display| format!("the T# at {at:#x} for {named:#x}: {why}");
         let stores = used == STATE_UNORDERED_ACCESS;
         let view = if stores { stored } else { sampled };
-        let view_of = |key: TextureKey| view(words, named, &key.1).map(|view| (key, view));
+        let view_of = |key: TextureKey| view(words, named, &key.1, texels).map(|view| (key, view));
         let target = inner.by_address.get(&named).map(|&key| view_of(key));
         let newest = self.viewed.lock().unwrap().newest.get(&named).copied();
         let (key, view) = match (target, newest) {
@@ -3004,8 +3005,12 @@ impl Resolve for DrawResolver {
         });
         let stops = inner.stops.address + stops_at;
         let reads = facts.images.iter().filter(|image| !image.stored).count();
+        // An atomic reads the texel it writes.
+        let named = facts.images.iter().zip(&images);
+        let texels_read =
+            named.filter(|(named, _)| !named.stored || named.texels == Texels::Counted);
+        let placeholder = inner.any_unwritten(texels_read.filter_map(|(_, given)| given.as_ref()));
         let (read, images) = images.split_at(reads);
-        let placeholder = inner.any_unwritten(read.iter().flatten());
         let loaded = any_loaded(read.iter().flatten());
         let footprint_assumed = any_sampled(read.iter().flatten());
         let mut stored = Vec::new();
@@ -3770,7 +3775,10 @@ pub(super) mod tests {
     };
     use anaconda_memory::list::shader_view::TextureView;
     use anaconda_memory::list::target::{fixture, READ_ONLY_DEPTH};
-    use anaconda_shader::{IMAGE_REGISTER, PROFILE, WRITABLE_IMAGE_REGISTER};
+    use anaconda_shader::{
+        IMAGE_REGISTER, INTEGER_IMAGE_REGISTER, PROFILE, WRITABLE_IMAGE_REGISTER,
+        WRITABLE_INTEGER_IMAGE_REGISTER,
+    };
 
     pub(in crate::gpu) struct NoDescriptions;
 
@@ -3831,7 +3839,7 @@ pub(super) mod tests {
         let (resource, desc) = (viewed.resource, &viewed.desc);
         let view = TextureView::unordered(resource, viewed.address, &view, desc).unwrap();
         let mut inner = resolver.inner.lock().unwrap();
-        let used = (used, [false; 2], Shape::Plane);
+        let used = (used, [false; 2], Shape::Plane, Texels::Either);
         resolver.image_named(&mut inner, 0, view.texture.words(), used)
     }
 
@@ -3887,6 +3895,7 @@ pub(super) mod tests {
             site: ImageSite::through(0, true, 0),
             shape,
             stored,
+            texels: Texels::Either,
             sampled: any_level,
             levels: any_level,
         }
@@ -3977,7 +3986,8 @@ pub(super) mod tests {
             let view = fixture::with(texture_view_desc(RGBA8), MOST_DETAILED_MIP, first);
             let view = fixture::with(view, MIP_LEVELS, count);
             let view = TextureView::checked(1, address, &view, &desc).unwrap();
-            let used = (STATE_PIXEL_SHADER_RESOURCE, of_levels, Shape::Plane);
+            let texels = Texels::Floats;
+            let used = (STATE_PIXEL_SHADER_RESOURCE, of_levels, Shape::Plane, texels);
             let words = view.texture.words();
             let named = resolver.image_named(&mut resolver.inner.lock().unwrap(), 0, words, used);
             resolver.with_levels_loaded(0, named.unwrap()).unwrap()
@@ -4042,9 +4052,18 @@ pub(super) mod tests {
         view: &TextureView,
         (used, shape): (u32, Shape),
     ) -> Result<GivenImage, String> {
+        given_of(resolver, view, (used, shape, Texels::Either))
+    }
+
+    /// As [`given_as`], of an image of `texels`.
+    fn given_of(
+        resolver: &DrawResolver,
+        view: &TextureView,
+        (used, shape, texels): (u32, Shape, Texels),
+    ) -> Result<GivenImage, String> {
         let words = view.texture.words();
         let mut inner = resolver.inner.lock().unwrap();
-        resolver.image_named(&mut inner, 0, words, (used, [false; 2], shape))
+        resolver.image_named(&mut inner, 0, words, (used, [false; 2], shape, texels))
     }
 
     /// What this proves (docs/shader-draw-form.md §12.4, 102): a program
@@ -4146,6 +4165,55 @@ pub(super) mod tests {
             let want = [across, down, slices, 2, 7.5f32.to_bits()];
             assert_eq!(seen, want, "{shape:?}");
         }
+    }
+
+    /// What this proves (docs/shader-draw-form.md §12.4, 114): a program that
+    /// stores to, counts in and loads from an image of whole numbers finds the
+    /// view of it at the registers it declares for those; and an image declared
+    /// one of floats alone is not given such a one.
+    #[test]
+    fn an_image_of_whole_numbers_is_written_and_read_through_the_same_views() {
+        const R32_UINT: u32 = 42;
+        let gpu = Arc::new(require_gpu!(warp()));
+        let resolver = resolver(&gpu);
+        let viewed = shaped(1, Shape::Plane, R32_UINT);
+        resolver.texture_viewed(&viewed);
+        let view = unordered_texture_desc(R32_UINT, 1);
+        let view = TextureView::unordered(1, viewed.address, &view, &viewed.desc).unwrap();
+        for state in [STATE_UNORDERED_ACCESS, STATE_PIXEL_SHADER_RESOURCE] {
+            let refused = given_of(&resolver, &view, (state, Shape::Plane, Texels::Floats));
+            let refused = refused.unwrap_err();
+            let why = "no served view format matches the T# and the resource";
+            assert!(refused.ends_with(why), "{refused}");
+        }
+        assert!(resolver.host_target(1).is_none());
+
+        let used = (STATE_UNORDERED_ACCESS, Shape::Plane, Texels::Counted);
+        let image = given_of(&resolver, &view, used).unwrap();
+        let texture = image.texture.clone().unwrap();
+        let declared =
+            format!("RWTexture2D<uint> numbers : register(u{WRITABLE_INTEGER_IMAGE_REGISTER});");
+        let body = "numbers[uint2(31, 30)] = 0x80000005; uint old; \
+                    InterlockedAdd(numbers[uint2(31, 30)], 2, old); seen.Store(0, old);";
+        let uses = [image_use(Shape::Plane, true, false)];
+        let hlsl = [declared.as_str(), body];
+        let old: [u32; 1] = ran(&gpu, &resolver, (&uses, &[Some(image)]), &[], hlsl);
+        assert_eq!(old, [0x8000_0005]);
+
+        assert!(made(barrier(&resolver, 1, STATE_TEXTURE_READ)));
+        let as_read = (STATE_PIXEL_SHADER_RESOURCE, Shape::Plane);
+        let image = given_as(&resolver, &view, as_read).unwrap();
+        let to_read = transition(
+            &texture,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
+        let declared = format!("Texture2D<uint4> numbers : register(t{INTEGER_IMAGE_REGISTER});");
+        let body = "seen.Store4(0, numbers[uint2(31, 30)]);";
+        let uses = [image_use(Shape::Plane, false, false)];
+        let hlsl = [declared.as_str(), body];
+        let seen: [u32; 4] = ran(&gpu, &resolver, (&uses, &[Some(image)]), &[to_read], hlsl);
+        assert_eq!(seen, [0x8000_0007, 0, 0, 1]);
     }
 
     /// What this proves (docs/shader-draw-form.md §12.4, 102): a T# is given
@@ -4323,7 +4391,7 @@ pub(super) mod tests {
                 .unwrap()
                 .texture
                 .words();
-            let used = (used, [false; 2], Shape::Plane);
+            let used = (used, [false; 2], Shape::Plane, Texels::Either);
             let named = resolver.image_named(&mut resolver.inner.lock().unwrap(), 0, words, used);
             resolver.with_levels_loaded(0, named?)
         };

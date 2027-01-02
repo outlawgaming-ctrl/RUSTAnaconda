@@ -29,9 +29,10 @@ use anaconda_shader::container::compute_entry_wide;
 use anaconda_shader::{
     declared_parameters, fxc_takes, shape_table_entries, tables_in_buffers, GroupForm, ImageUse,
     COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, COMPUTE_STOPS, ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS,
-    IMAGES_READ, IMAGES_STORED, IMAGE_REGISTER, MEMORY1_REGISTER, PIXEL_PROFILE, PIXEL_STOPS,
-    PROFILE, READ_MEMORY_REGISTERS, SHAPE_ARGS_REGISTER, SHAPE_ROWS_REGISTER, VERTEX_PROFILE,
-    VERTEX_STOPS, WAVES_REGISTER, WRITABLE_IMAGE_REGISTER, WRITABLE_MEMORY1_REGISTER,
+    IMAGES_READ, IMAGES_STORED, IMAGE_REGISTER, INTEGER_IMAGES_READ, INTEGER_IMAGE_REGISTER,
+    MEMORY1_REGISTER, PIXEL_PROFILE, PIXEL_STOPS, PROFILE, READ_MEMORY_REGISTERS,
+    SHAPE_ARGS_REGISTER, SHAPE_ROWS_REGISTER, VERTEX_PROFILE, VERTEX_STOPS, WAVES_REGISTER,
+    WRITABLE_IMAGE_REGISTER, WRITABLE_INTEGER_IMAGE_REGISTER, WRITABLE_MEMORY1_REGISTER,
     WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER, WRITABLE_MEMORY_REGISTERS,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -300,7 +301,7 @@ pub fn root_signature(device: &ID3D12Device, wide: bool) -> Result<ID3D12RootSig
         ShaderVisibility: visibility,
     };
     let (srv, uav) = (D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV);
-    let images = &[image_range()];
+    let images = &image_ranges();
     // In the order of MEMORY_ROOT, LAUNCH_ROOT, VERTEX_STOPS_ROOT,
     // PIXEL_STOPS_ROOT, GEOMETRY_STOPS_ROOT, IMAGE_ROOT, MEMORY1_ROOT,
     // WAVES_ROOT and VERTEX_IMAGE_ROOT.
@@ -357,13 +358,13 @@ pub fn compute_root_signature(
     );
     let parameter = descriptor_parameter;
     let (srv, uav) = (D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV);
-    let ranges = [image_range(), writable_image_range()];
+    let ranges = [image_ranges(), writable_image_ranges()];
     // Then in the order of COMPUTE_WRITABLE_MEMORY_ROOT,
     // COMPUTE_WRITABLE_MEMORY1_ROOT, COMPUTE_STOPS_ROOT,
     // COMPUTE_WRITABLE_MEMORY2_ROOT, COMPUTE_SHAPE_ROWS_ROOT and
     // COMPUTE_SHAPE_ARGS_ROOT, then the later regions' a wide entry is
     // given (COMPUTE_WRITABLE_MEMORY_ROOTS).
-    let mut parameters = wave_parameters(&ranges[..1 + usize::from(stores)]);
+    let mut parameters = wave_parameters(ranges[..1 + usize::from(stores)].as_flattened());
     parameters.extend([
         parameter(uav, WRITABLE_MEMORY_REGISTER),
         parameter(uav, WRITABLE_MEMORY1_REGISTER),
@@ -388,7 +389,7 @@ pub fn compute_root_signature(
 /// [`MESH_MEMORY_ROOTS`]), all read only: 21 of the 64 dwords a root
 /// signature holds (docs/shader-draw-form.md §12.4 step 86).
 pub fn mesh_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
-    let images = [image_range()];
+    let images = image_ranges();
     let mut parameters = wave_parameters(&images);
     for (n, &register) in READ_MEMORY_REGISTERS.iter().enumerate().skip(2) {
         assert_eq!(parameters.len(), MESH_MEMORY_ROOTS[n] as usize);
@@ -467,27 +468,37 @@ pub fn compute_pipeline(
         .map_err(|e| refused(device, "compute pipeline", &e))
 }
 
-/// The SRVs from [`IMAGE_REGISTER`] on of the images an entry reads.
-fn image_range() -> D3D12_DESCRIPTOR_RANGE {
-    D3D12_DESCRIPTOR_RANGE {
+/// The SRVs from [`IMAGE_REGISTER`] on of the images an entry reads, and the
+/// first of the same descriptors again from [`INTEGER_IMAGE_REGISTER`] on,
+/// where it reads one as an image of whole numbers.
+fn image_ranges() -> [D3D12_DESCRIPTOR_RANGE; 2] {
+    [
+        (IMAGE_REGISTER, IMAGES_READ),
+        (INTEGER_IMAGE_REGISTER, INTEGER_IMAGES_READ),
+    ]
+    .map(|(register, images)| D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        NumDescriptors: IMAGES_READ as u32,
-        BaseShaderRegister: IMAGE_REGISTER.into(),
+        NumDescriptors: images as u32,
+        BaseShaderRegister: register.into(),
         RegisterSpace: 0,
         OffsetInDescriptorsFromTableStart: 0,
-    }
+    })
 }
 
 /// The UAVs from [`WRITABLE_IMAGE_REGISTER`] on of the images a compute
-/// entry stores to: the descriptors after [`image_range`]'s in the table.
-fn writable_image_range() -> D3D12_DESCRIPTOR_RANGE {
-    D3D12_DESCRIPTOR_RANGE {
-        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
-        NumDescriptors: IMAGES_STORED as u32,
-        BaseShaderRegister: WRITABLE_IMAGE_REGISTER.into(),
-        RegisterSpace: 0,
-        OffsetInDescriptorsFromTableStart: IMAGES_READ as u32,
-    }
+/// entry stores to, and the same descriptors again from
+/// [`WRITABLE_INTEGER_IMAGE_REGISTER`] on: those after [`image_ranges`]' in
+/// the table.
+fn writable_image_ranges() -> [D3D12_DESCRIPTOR_RANGE; 2] {
+    [WRITABLE_IMAGE_REGISTER, WRITABLE_INTEGER_IMAGE_REGISTER].map(|register| {
+        D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+            NumDescriptors: IMAGES_STORED as u32,
+            BaseShaderRegister: register.into(),
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: IMAGES_READ as u32,
+        }
+    })
 }
 
 /// A table parameter of `ranges`, which must outlive the parameter's use,

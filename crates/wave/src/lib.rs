@@ -70,11 +70,11 @@
 //! buffer atomics in a wave given writable memory ([`store`]), the
 //! `image_sample`, `image_sample_b`, `image_sample_l`, `image_sample_lz`,
 //! `image_sample_c_lz`, `image_gather4_lz`, `image_load` and
-//! `image_load_mip` of an image the wave is given, its `image_store` in a
-//! wave given writable memory, an `image_get_resinfo` of a T#, and an
-//! `image_gather4_l` or `_l_o` in a wave given its assumed result
-//! ([`image`]), and SDWA but on the opcodes [`sdwa`] names are refused for
-//! now. A compute group's waves share an LDS and wait for each other at
+//! `image_load_mip` of an image the wave is given, its `image_store` and the
+//! nine `image_atomic_*` of whole numbers ([`store::Atomic`]) in a wave given
+//! writable memory, an `image_get_resinfo` of a T#, and an `image_gather4_l`
+//! or `_l_o` in a wave given its assumed result ([`image`]), and SDWA but on
+//! the opcodes [`sdwa`] names are refused for now. A compute group's waves share an LDS and wait for each other at
 //! `s_barrier` ([`group`]); its dword and 16-bit reads and writes and its
 //! dword atomics run there ([`lds`]).
 //!
@@ -601,9 +601,7 @@ impl Wave64 {
             Encoding::Mimg => {
                 let name = base_name(inst.info.name);
                 match image::ImageAccess::of(inst, name) {
-                    Ok(access) if access.op == image::ImageOp::Store && !writable => {
-                        Some(store::READ_ONLY)
-                    }
+                    Ok(access) if access.op.writes() && !writable => Some(store::READ_ONLY),
                     Ok(_) => None,
                     Err(_) if image::ImageSize::of(inst, name).is_ok() => None,
                     Err(_) => image::ImageGather::of(inst, name).err(),

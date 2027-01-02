@@ -14,15 +14,16 @@ use anaconda_wave::fetch::unorm8;
 use anaconda_wave::float::NAN;
 use anaconda_wave::image::{
     Image, ImageSite, Shape, Texture, CHANNELS, COMPARED_FORMATS, DEPTH_COMPARE_EQUAL,
-    DEPTH_COMPARE_LESS, FORM, FORMAT_16_UNORM, FORMAT_8_8_8_8_UNORM, IMG_2D, MIP_FILTER_LINEAR,
-    MIP_FILTER_POINT, NOT_GIVEN, SAMPLER_FORM, SEL_0, SEL_1, SEL_X, TEXTURE_SGPRS,
-    TEX_CLAMP_LAST_TEXEL, TEX_WRAP, XY_FILTER_ANISO_BILINEAR, XY_FILTER_BILINEAR, XY_FILTER_POINT,
-    Z_FILTER_LINEAR, Z_FILTER_POINT,
+    DEPTH_COMPARE_LESS, FORM, FORMAT_16_UNORM, FORMAT_8_8_8_8_UNORM, IMG_2D, INTEGER_FORMATS,
+    MIP_FILTER_LINEAR, MIP_FILTER_POINT, NOT_GIVEN, SAMPLER_FORM, SEL_0, SEL_1, SEL_X,
+    TEXTURE_SGPRS, TEX_CLAMP_LAST_TEXEL, TEX_WRAP, XY_FILTER_ANISO_BILINEAR, XY_FILTER_BILINEAR,
+    XY_FILTER_POINT, Z_FILTER_LINEAR, Z_FILTER_POINT,
 };
 use anaconda_wave::launch::LOD_FROM_QUAD;
 use anaconda_wave::{Error, Refusal, Wave64, LANES, QUAD_LANES};
 
 pub mod address;
+pub mod integer;
 
 /// The image's size in texels: no side is the other's, nor a power of two
 /// both ways.
@@ -1332,6 +1333,8 @@ pub fn every_store(format: u32, channels: usize) -> (Image, Vec<Wave64>) {
     };
     let (image, mut waves) = square(t, vec![[0; CHANNELS]; (SIDE * SIDE) as usize]);
     let given = |n: u32| match n {
+        // Whole numbers of each length up to 32 bits.
+        _ if INTEGER_FORMATS.contains(&format) => n.wrapping_mul(0x0101_0101) >> (n % 4 * 8),
         0..16 => DATA[n as usize].to_bits(),
         // Each power of two from 2^-27 to 2^20, and a little above it.
         16..112 => ((100 + (n - 16) / 2) << 23) | ((n & 1) * 0x2_9a51),

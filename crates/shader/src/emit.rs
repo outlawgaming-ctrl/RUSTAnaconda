@@ -34,7 +34,7 @@
 //! [`NO_CALLEE`].
 
 use crate::container::VERTEX_INDEX;
-use crate::sample::{image_name, ImageFacts, DESCRIPTOR_NOT_TRACED};
+use crate::sample::{image_name, integers_name, ImageFacts, DESCRIPTOR_NOT_TRACED};
 use crate::state::{
     done_bit, ExportFlags, ExportSlot, Layout, Slot, Status, Stop, ALLOC, ALLOC_SENT, EXEC,
     EXPORTS_DONE, LAUNCH_BUFFER, LAUNCH_BUFFER_STRIDE, LAUNCH_BUFFER_VERTICES, M0, PRIM_MASK, SCC,
@@ -48,10 +48,11 @@ use anaconda_wave::export::{Plan, REPEATED};
 use anaconda_wave::fetch::{self, unorm8_table, Format, FETCH_RANGE, UNORM8_VALUES};
 use anaconda_wave::float::{self, Basis};
 use anaconda_wave::image::{
-    ImageAccess, ImageGather, ImageOp, ImageSize, Shape, BASE_LEVEL, CHANNELS, DEPTH_COMPARE_FUNC,
-    DEPTH_COMPARE_NEVER, DERIVATIVES, FORMAT as IMAGE_FORMAT, GATHER_NOT_GIVEN, GATHER_TEXELS,
-    HEIGHT, IMG_2D, LAST_LEVEL, LEVEL_MOVED, MOST_BIAS, MOST_COORDINATES, MOST_LEVEL,
-    NOT_GIVEN as IMAGE_NOT_GIVEN, SAMPLER_FORM, TEXTURE_FORM, TYPE, WIDTH_HI, WIDTH_LO,
+    ImageAccess, ImageGather, ImageOp, ImageSize, Shape, Texels, BASE_LEVEL, CHANNELS,
+    DEPTH_COMPARE_FUNC, DEPTH_COMPARE_NEVER, DERIVATIVES, FORMAT as IMAGE_FORMAT, FORMAT_32_UINT,
+    GATHER_NOT_GIVEN, GATHER_TEXELS, HEIGHT, IMG_2D, LAST_LEVEL, LEVEL_MOVED, MOST_BIAS,
+    MOST_COORDINATES, MOST_LEVEL, NOT_GIVEN as IMAGE_NOT_GIVEN, SAMPLER_FORM, TEXTURE_FORM, TYPE,
+    WIDTH_HI, WIDTH_LO,
 };
 use anaconda_wave::input::{
     interpolates, interpolation_op, Interpolated, Param, Read, NOT_THE_PRIM_MASK,
@@ -1391,20 +1392,7 @@ impl<'a> Emitter<'a> {
     /// `RWByteAddressBuffer`'s atomics, whose signed minimum and maximum
     /// are the forms given an `int` (lib.rs, WRITTEN_MEMORY).
     fn atomic_function(&mut self, atomic: Atomic) -> String {
-        let (method, value, signed) = match atomic {
-            Atomic::Swap => ("InterlockedExchange", "value", false),
-            Atomic::CmpSwap => ("InterlockedCompareExchange", "compare, value", false),
-            Atomic::Add => ("InterlockedAdd", "value", false),
-            // Adding the negation is a wrapping subtraction.
-            Atomic::Sub => ("InterlockedAdd", "0u - value", false),
-            Atomic::Smin => ("InterlockedMin", "int(value)", true),
-            Atomic::Umin => ("InterlockedMin", "value", false),
-            Atomic::Smax => ("InterlockedMax", "int(value)", true),
-            Atomic::Umax => ("InterlockedMax", "value", false),
-            Atomic::And => ("InterlockedAnd", "value", false),
-            Atomic::Or => ("InterlockedOr", "value", false),
-            Atomic::Xor => ("InterlockedXor", "value", false),
-        };
+        let (method, value, signed) = interlocked(atomic);
         let name = format!("memory_{}", format!("{atomic:?}").to_lowercase());
         let declaration = format!("uint {name}(uint2 place, uint value, uint compare)");
         if self.tables.contains(&declaration) {
@@ -1577,22 +1565,23 @@ impl<'a> Emitter<'a> {
     /// words the SGPRs hold; the T# loaded against the words the launch block
     /// names the access's image for
     /// ([`NOT_GIVEN`](anaconda_wave::image::NOT_GIVEN)), which the host
-    /// checked holds the T#'s levels, of its size and format; for a depth
-    /// compare a T# it does not run through (`TEXTURE_FORM`); for a T# of
-    /// several levels, an S# the access does not run through
-    /// (`SAMPLER_FORM`). Then, lane by lane, an `image_sample`'s levels and
-    /// taps where it has several to choose from, by its footprint
-    /// ([`Emitter::gradients`]; `launch::LOD_FROM_QUAD` with none or one not
-    /// finite) and the bias an `image_sample_b` gives, or the levels at the
-    /// level of detail an `image_sample_l` gives, and the filtered or
-    /// gathered texels, a NaN coordinate, bias or level, or a coordinate too
-    /// large to snap, refused (`float::NAN`), or the
-    /// texel its integer coordinates name, of the level an `image_load_mip`
-    /// gives, 0 past the image's edge or last level
-    /// (`crate::sample::image_text`). A store writes each active
-    /// lane's texel once nothing refused ([`Emitter::texels_stored`]). The
-    /// host's view gives the channels the T# selects, which the host's check
-    /// makes sure of.
+    /// checked holds the T#'s levels, of its size and format; a T# of a format
+    /// a depth compare, an atomic, or a sample of an image that may be of whole
+    /// numbers does not run through (`TEXTURE_FORM`); for a T# of several
+    /// levels, an S# the access does not run through (`SAMPLER_FORM`). Then,
+    /// lane by lane, an `image_sample`'s levels and taps where it has several
+    /// to choose from, by its footprint ([`Emitter::gradients`];
+    /// `launch::LOD_FROM_QUAD` with none or one not finite) and the bias an
+    /// `image_sample_b` gives, or the levels at the level of detail an
+    /// `image_sample_l` gives, and the filtered or gathered texels, a NaN
+    /// coordinate, bias or level, or a coordinate too large to snap, refused
+    /// (`float::NAN`), or the texel its integer coordinates name, of the level
+    /// an `image_load_mip` gives, 0 past the image's edge or last level
+    /// (`crate::sample::image_text`). A store writes each active lane's texel
+    /// once nothing refused ([`Emitter::texels_stored`]), and an atomic runs on
+    /// it ([`Emitter::texel_atomic`]), one that returns refused with an active
+    /// lane past an edge ([`ATOMIC_RETURN`]). The host's view gives the
+    /// channels the T# selects, which the host's check makes sure of.
     fn image_access(&mut self, at: usize, inst: &Instruction, name: &str) -> Option<Body> {
         let access = ImageAccess::of(inst, name).ok()?;
         let Some(images) = &self.images else {
@@ -1614,6 +1603,7 @@ impl<'a> Emitter<'a> {
             }
         };
         let image = image_name(&images.uses, traced.image);
+        let texels = images.uses[traced.image].texels;
         self.cost.lane_loops += 1;
         self.approximate.push(inst.info.name);
         let mut refusals = Vec::new();
@@ -1661,12 +1651,21 @@ impl<'a> Emitter<'a> {
             access.texture,
             refusals.len()
         );
-        // The host checked the T#, its type and so these fields too.
+        // The host checked the T#, its type and so these fields too; but not
+        // that its format is one of this access.
         let t = access.texture;
-        if access.op == ImageOp::CompareZero {
+        let other_format = match access.op {
+            ImageOp::CompareZero => Some(format!("!image_compares({t}u)")),
+            ImageOp::Atomic(_) => Some(format!(
+                "image_field({t}u, IMAGE_FORMAT) != {FORMAT_32_UINT}u"
+            )),
+            op if op.samples() && texels != Texels::Floats => Some(format!("image_integers({t}u)")),
+            _ => None,
+        };
+        if let Some(other_format) = other_format {
             refusals.push(TEXTURE_FORM);
             before += &format!(
-                "if (refused == 0u && !image_compares({t}u))\n{{\nrefused = {}u;\n}}\n",
+                "if (refused == 0u && {other_format})\n{{\nrefused = {}u;\n}}\n",
                 refusals.len()
             );
         }
@@ -1681,7 +1680,7 @@ impl<'a> Emitter<'a> {
         };
         // The sides its filter takes, and all three for its footprint.
         let (sides, all_sides) = match depth {
-            Some(depth) if access.sampler.is_some() => {
+            Some(depth) if access.sampler.is_some() || access.returns => {
                 before += &format!("uint3 sides = uint3(dims, {depth});\n");
                 ("sides", "sides")
             }
@@ -1721,7 +1720,16 @@ impl<'a> Emitter<'a> {
             );
         }
         let lanes = match access.op {
-            ImageOp::Store => String::new(),
+            ImageOp::Atomic(_) if access.returns => {
+                refusals.push(ATOMIC_RETURN);
+                let edges = match access.shape {
+                    Shape::Line => "dims.x",
+                    _ => sides,
+                };
+                let refusal = refusals.len();
+                format!("if (any({place} >= {edges}))\n{{\nrefused = {refusal}u;\n}}\n")
+            }
+            ImageOp::Store | ImageOp::Atomic(_) => String::new(),
             ImageOp::Load | ImageOp::LoadLevel => {
                 // The host reads 0 past an edge (the D3D11.3 functional
                 // specification's `ld`, CREDITS.md).
@@ -1738,11 +1746,15 @@ impl<'a> Emitter<'a> {
                     ),
                     None => (String::new(), place.as_str(), "0"),
                 };
-                let texel = format!(
-                    "{named}uint4 bits = asuint({image}.Load(int{}({at}, {level})));\n",
-                    count + 1
-                );
-                texel + &self.texel_loaded(access.channels())
+                let at = format!("int{}({at}, {level})", count + 1);
+                let texel = match texels {
+                    Texels::Either | Texels::Counted => format!(
+                        "uint4 bits;\n[branch] if (image_integers({t}u))\n{{\nbits = {}.Load({at});\n}}\nelse\n{{\nbits = asuint({image}.Load({at}));\n}}\n",
+                        integers_name(&image)
+                    ),
+                    Texels::Floats => format!("uint4 bits = asuint({image}.Load({at}));\n"),
+                };
+                named + &texel + &self.texel_loaded(access.channels())
             }
             _ => {
                 refusals.push(float::NAN);
@@ -1808,11 +1820,11 @@ impl<'a> Emitter<'a> {
                 }
             }
         };
-        if access.op != ImageOp::Store {
+        if !lanes.is_empty() {
             before += &each_unrefused_lane(&lanes);
         }
         let results = match access.op {
-            ImageOp::Store => 0,
+            op if op.writes() => 0,
             ImageOp::GatherZero => usize::from(GATHER_TEXELS),
             _ => access.channels().count(),
         };
@@ -1825,8 +1837,14 @@ impl<'a> Emitter<'a> {
                 )
             })
             .collect();
-        if access.op == ImageOp::Store {
-            commit = self.texels_stored(&access, &image, &place);
+        match access.op {
+            ImageOp::Store => {
+                commit = self.texels_stored(&access, &image, &place);
+            }
+            ImageOp::Atomic(atomic) => {
+                commit = self.texel_atomic(&access, atomic, &integers_name(&image), &place);
+            }
+            _ => {}
         }
         Some(Body {
             compute: format!("uint2 exec = {exec};\nif (nonzero(exec))\n{{\n{before}}}\n"),
@@ -3272,6 +3290,25 @@ fn each_unrefused_lane(lane: &str) -> String {
     format!("{{\n[loop] for (uint lane = 0u; lane < HELD; lane++)\n{{\nif (refused == 0u && lane_bit(exec, lane))\n{{\n{lane}}}\n}}\n}}\n")
 }
 
+/// The interlocked call that runs `atomic`, what it is given from a lane's
+/// `value` and `compare`, and whether its number as it was is an `int`.
+fn interlocked(atomic: Atomic) -> (&'static str, &'static str, bool) {
+    match atomic {
+        Atomic::Swap => ("InterlockedExchange", "value", false),
+        Atomic::CmpSwap => ("InterlockedCompareExchange", "compare, value", false),
+        Atomic::Add => ("InterlockedAdd", "value", false),
+        // Adding the negation is a wrapping subtraction.
+        Atomic::Sub => ("InterlockedAdd", "0u - value", false),
+        Atomic::Smin => ("InterlockedMin", "int(value)", true),
+        Atomic::Umin => ("InterlockedMin", "value", false),
+        Atomic::Smax => ("InterlockedMax", "int(value)", true),
+        Atomic::Umax => ("InterlockedMax", "value", false),
+        Atomic::And => ("InterlockedAnd", "value", false),
+        Atomic::Or => ("InterlockedOr", "value", false),
+        Atomic::Xor => ("InterlockedXor", "value", false),
+    }
+}
+
 /// The names of a texel's channels.
 const CHANNEL_NAMES: [&str; CHANNELS] = ["x", "y", "z", "w"];
 
@@ -3318,19 +3355,46 @@ impl Emitter<'_> {
     /// The writes of image store `access` to `image`, each active lane's
     /// texel at its `place`, lowest lane first; the host drops one past an
     /// edge. Each channel is made what the T#'s format holds of it here
-    /// (`image_stored`), which the host's own conversion then leaves as it
-    /// is.
+    /// (`image_stored`, `image_integers_stored`), which the host's own
+    /// conversion then leaves as it is.
     fn texels_stored(&mut self, access: &ImageAccess, image: &str, place: &str) -> String {
         let mut data = ["0u"; CHANNELS].map(str::to_string);
         for (i, channel) in access.channels().enumerate() {
             let reg = self.layout.vgpr(access.vdata + i as u8);
             data[channel] = format!("ld({reg}u + lane)");
         }
-        let word = access.texture + IMAGE_FORMAT.0;
+        let t = access.texture;
+        let word = t + IMAGE_FORMAT.0;
         each_active_lane(&format!(
-            "{image}[{place}] = image_stored(ld({word}u), uint4({}));\n",
-            data.join(", ")
+            "uint4 data = uint4({});\n[branch] if (image_integers({t}u))\n{{\n{}[{place}] = image_integers_stored({t}u, data.x);\n}}\nelse\n{{\n{image}[{place}] = image_stored(ld({word}u), data);\n}}\n",
+            data.join(", "),
+            integers_name(image)
         ))
+    }
+
+    /// Image atomic `atomic` by `access` on `image`: each active lane's on the
+    /// texel at its `place`, lowest lane first, the host dropping one past an
+    /// edge; then each lane gets the texel as it found it, if it returns.
+    fn texel_atomic(
+        &mut self,
+        access: &ImageAccess,
+        atomic: Atomic,
+        image: &str,
+        place: &str,
+    ) -> String {
+        let [value, compare] = [Some(0), atomic.compare_dword()].map(|dword| match dword {
+            Some(i) => format!("ld({}u + lane)", self.layout.vgpr(access.vdata + i)),
+            None => "0u".to_string(),
+        });
+        // No image atomic run is a signed one (`anaconda_wave::image`).
+        let (method, given, _) = interlocked(atomic);
+        let mut commit = each_active_lane(&format!(
+            "uint value = {value};\nuint compare = {compare};\nuint old = 0u;\n{method}({image}[{place}], {given}, old);\nlane_result[lane] = old;\n"
+        ));
+        if access.returns {
+            commit += &format!("write_lanes({}u, exec);\n", self.layout.vgpr(access.vdata));
+        }
+        commit
     }
 }
 

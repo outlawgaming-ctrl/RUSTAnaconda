@@ -2,10 +2,12 @@ use super::*;
 use crate::container::PIXEL_LAUNCH;
 use crate::{lower_compute, lower_lane_with, lower_quad, LaneLaunch, Launch, Lowered, Slot, Stop};
 use anaconda_wave::float;
-use anaconda_wave::image::{ImageSite, Load, LoadBase, Shape, Word, TEXTURE_FORM, TEXTURE_SGPRS};
+use anaconda_wave::image::{
+    ImageSite, Load, LoadBase, Shape, Texels, Word, TEXTURE_FORM, TEXTURE_SGPRS,
+};
 use anaconda_wave::input::Param;
 use anaconda_wave::launch::LOD_FROM_QUAD;
-use anaconda_wave::store::READ_ONLY;
+use anaconda_wave::store::{ATOMIC_RETURN, READ_ONLY};
 use anaconda_wave::Error;
 use std::sync::Arc;
 
@@ -121,21 +123,32 @@ fn refusals(lowered: &Lowered) -> Vec<Refusal> {
         .collect()
 }
 
-/// An image read through the T# at byte `offset` off launch SGPR 0, its
+/// An image loaded from through the T# at byte `offset` off launch SGPR 0, its
 /// high half the next when `paired`.
 fn read(paired: bool, offset: u32) -> ImageUse {
     ImageUse {
         site: ImageSite::through(0, paired, offset),
         shape: Shape::Plane,
         stored: false,
+        texels: Texels::Either,
         sampled: false,
         levels: false,
+    }
+}
+
+/// [`read`]'s image through a high half of 0, read by a sample that picks no
+/// level.
+fn filtered(offset: u32) -> ImageUse {
+    ImageUse {
+        texels: Texels::Floats,
+        ..read(false, offset)
     }
 }
 
 /// [`read`]'s image, read by an `image_sample`.
 fn sampled(paired: bool, offset: u32) -> ImageUse {
     ImageUse {
+        texels: Texels::Floats,
         sampled: true,
         levels: true,
         ..read(paired, offset)
@@ -147,6 +160,14 @@ fn stored(offset: u32) -> ImageUse {
     ImageUse {
         stored: true,
         ..read(false, offset)
+    }
+}
+
+/// [`stored`]'s image, named by an atomic.
+fn counted(offset: u32) -> ImageUse {
+    ImageUse {
+        texels: Texels::Counted,
+        ..stored(offset)
     }
 }
 
@@ -376,7 +397,7 @@ fn a_lane_needs_its_quad_for_a_sample_of_computed_coordinates_only() {
     // A sample at level zero or at a given level looks at no footprint:
     // `image_sample_lz` and `image_sample_l` of the same data and place.
     for (word, image) in [
-        (0xf09c_0308, read(false, 0x20)),
+        (0xf09c_0308, filtered(0x20)),
         (0xf090_0308, sampled(false, 0x20)),
     ] {
         let one = pixel(&title_shaped_by(&[U_COMPUTED], &[word, SAMPLE[1]]));
@@ -496,6 +517,9 @@ fn each_entry_declares_its_images_and_finds_its_own_list() {
 const LOAD: [u32; 2] = [0xf000_1f08, 0x0001_0402];
 /// `image_store v[4:7], v[2:3], s[4:11] dmask:0xf unorm`.
 const STORE: [u32; 2] = [0xf020_1f08, 0x0001_0402];
+/// `image_atomic_umax v4, v[2:3], s[4:11] dmask:0x1 unorm`, and with `glc`.
+const UMAX: [u32; 2] = [0xf05c_1108, 0x0001_0402];
+const UMAX_GLC: [u32; 2] = [0xf05c_3108, 0x0001_0402];
 /// `image_sample_lz v[4:7], v[2:3], s[4:11], s[16:19] dmask:0xf`.
 const SAMPLE_LZ: [u32; 2] = [0xf09c_0f08, 0x0081_0402];
 /// `image_sample_l v[4:7], v[2:4], s[4:11], s[16:19] dmask:0xf`.
@@ -524,8 +548,15 @@ fn accessing(accesses: &[u32]) -> Lowered {
 
 #[test]
 fn each_access_declares_its_image_read_or_stored_to_and_is_counted() {
-    let as_read = "Texture2D<float4> image0 : register(t7);";
-    let as_stored = "RWTexture2D<float4> stored0 : register(u10);";
+    let as_sampled = &["Texture2D<float4> image0 : register(t7);"][..];
+    let as_read = &[
+        as_sampled[0],
+        "Texture2D<uint4> image0_integers : register(t77);",
+    ][..];
+    let as_stored = &[
+        "RWTexture2D<float4> stored0 : register(u10);",
+        "RWTexture2D<uint> stored0_integers : register(u26);",
+    ][..];
     // Of any level, and of no footprint to assume.
     let of_a_level = ImageUse {
         levels: true,
@@ -534,10 +565,11 @@ fn each_access_declares_its_image_read_or_stored_to_and_is_counted() {
     for (access, name, image, named) in [
         (LOAD, "image_load", as_read, read(false, 0x20)),
         (STORE, "image_store", as_stored, stored(0x20)),
-        (SAMPLE_LZ, "image_sample_lz", as_read, read(false, 0x20)),
-        (SAMPLE_L, "image_sample_l", as_read, sampled(false, 0x20)),
-        (GATHER_LZ, "image_gather4_lz", as_read, read(false, 0x20)),
-        (COMPARE_LZ, "image_sample_c_lz", as_read, read(false, 0x20)),
+        (UMAX, "image_atomic_umax", as_stored, counted(0x20)),
+        (SAMPLE_LZ, "image_sample_lz", as_sampled, filtered(0x20)),
+        (SAMPLE_L, "image_sample_l", as_sampled, sampled(false, 0x20)),
+        (GATHER_LZ, "image_gather4_lz", as_sampled, filtered(0x20)),
+        (COMPARE_LZ, "image_sample_c_lz", as_sampled, filtered(0x20)),
         (LOAD_MIP, "image_load_mip", as_read, of_a_level),
     ] {
         let lowered = accessing(&access);
@@ -545,10 +577,19 @@ fn each_access_declares_its_image_read_or_stored_to_and_is_counted() {
         let own = lowered.hlsl();
         let declared: Vec<&str> = own
             .lines()
-            .filter(|l| l.contains(" : register(t7)") || l.contains(" : register(u10)"))
+            .filter(|l| l.contains("image0") || l.contains("stored0"))
+            .filter(|l| l.contains(" : register("))
             .collect();
-        assert_eq!(declared, [image], "{name}");
+        assert_eq!(declared, image, "{name}");
         assert_eq!(lowered.approximations(), [name]);
+        // A load picks the declaration by its T#'s format: a software adapter
+        // reads the same bits through either, so no graphics test shows it.
+        let mut lines = own.lines().map(str::trim);
+        let asks = lines.any(|line| line == "[branch] if (image_integers(4u))");
+        let of_numbers = lines
+            .nth(1)
+            .is_some_and(|line| line.starts_with("bits = image0_integers.Load("));
+        assert_eq!(asks && of_numbers, image == as_read, "{name}");
         assert!(!own.contains("Sample") && !own.contains("Gather"), "{own}");
         // No footprint is looked at, whatever the S#.
         assert!(!analytic(&lowered) && !refusals(&lowered).contains(&LOD_FROM_QUAD));
@@ -624,7 +665,7 @@ fn an_access_declares_a_texture_of_its_shape() {
         let lowered = accessing(&of(SAMPLE_LZ, dim));
         let image = ImageUse {
             shape,
-            ..read(false, 0x20)
+            ..filtered(0x20)
         };
         assert_eq!(lowered.images(), [image]);
         let own = lowered.hlsl();
@@ -744,7 +785,8 @@ fn in_turn(accesses: &[(u32, [u32; 2])]) -> Vec<u32> {
 }
 
 /// What this proves: an image is `sampled` when any access of it picks among
-/// its levels, in either order.
+/// its levels, and one of floats alone when samples alone name it, in either
+/// order; and a sample asks for floats where the image may be of numbers.
 #[test]
 fn an_image_is_sampled_whatever_else_reads_it_too() {
     let lowered = accessing(&in_turn(&[
@@ -755,14 +797,62 @@ fn an_image_is_sampled_whatever_else_reads_it_too() {
         (0x60, SAMPLE),
         (0x80, SAMPLE_LZ),
         (0x80, LOAD),
+        (0xa0, LOAD),
+        (0xa0, SAMPLE_LZ),
+        (0xc0, LOAD),
     ]));
     let images = [
         sampled(false, 0x20),
-        sampled(false, 0x40),
+        ImageUse {
+            texels: Texels::Either,
+            ..sampled(false, 0x40)
+        },
         sampled(false, 0x60),
         read(false, 0x80),
+        read(false, 0xa0),
+        read(false, 0xc0),
     ];
     assert_eq!(lowered.images(), images);
+    let refused = refusals(&lowered);
+    let asked = refused.iter().filter(|r| **r == TEXTURE_FORM).count();
+    assert_eq!(asked, 3, "{refused:?}");
+}
+
+/// What this proves: an image an atomic names is read by it, in either order
+/// with a store of it, and no other is; each runs on the image of numbers, of
+/// the one format it asks for; and an atomic with `glc` alone asks whether each
+/// lane is inside its image.
+#[test]
+fn an_image_an_atomic_names_is_stored_to_as_any_other() {
+    let lowered = accessing(&in_turn(&[
+        (0x20, STORE),
+        (0x20, UMAX),
+        (0x40, UMAX),
+        (0x40, STORE),
+        (0x60, STORE),
+    ]));
+    assert_eq!(
+        lowered.images(),
+        [counted(0x20), counted(0x40), stored(0x60)]
+    );
+    let own = lowered.hlsl();
+    for (named, times) in [
+        ("InterlockedMax(stored0_integers[", 1),
+        ("InterlockedMax(stored1_integers[", 1),
+        ("InterlockedMax(", 2),
+        ("stored0_integers[", 2),
+        ("stored1_integers[", 2),
+        ("stored2_integers[", 1),
+    ] {
+        assert_eq!(own.matches(named).count(), times, "{named}\n{own}");
+    }
+    let refused = refusals(&lowered);
+    let asked = refused.iter().filter(|r| **r == TEXTURE_FORM).count();
+    assert_eq!(asked, 2, "{refused:?}");
+    assert!(!refused.contains(&ATOMIC_RETURN));
+    let lowered = accessing(&UMAX_GLC);
+    assert_eq!(lowered.images(), [counted(0x20)]);
+    assert!(refusals(&lowered).contains(&ATOMIC_RETURN));
 }
 
 #[test]
@@ -788,6 +878,7 @@ fn each_image_is_bound_once_those_read_before_those_stored_to() {
         ("image_blended(image0, ", 1),
         ("image0.Load(", 1),
         ("image1.Load(", 1),
+        ("image1_integers.Load(", 1),
         ("stored0[", 2),
         ("stored1[", 1),
         ("image_given(0u, 4u, dims)", 2),
@@ -803,7 +894,11 @@ fn each_image_is_bound_once_those_read_before_those_stored_to() {
 
 #[test]
 fn an_image_both_read_and_stored_to_is_refused_by_name() {
-    for both in [[(0x40, LOAD), (0x40, STORE)], [(0x40, STORE), (0x40, LOAD)]] {
+    for both in [
+        [(0x40, LOAD), (0x40, STORE)],
+        [(0x40, STORE), (0x40, LOAD)],
+        [(0x40, UMAX), (0x40, LOAD)],
+    ] {
         let lowered = accessing(&in_turn(&both));
         let refused = refusals(&lowered);
         let times = refused.iter().filter(|r| **r == READ_AND_STORED).count();
@@ -824,6 +919,12 @@ fn an_image_past_the_most_bound_is_refused_by_name() {
                 STEPS,
             );
             let refused = refusals(&lowered).contains(&TOO_MANY_IMAGES);
+            // Direct3D has no register left for the later ones read again as
+            // whole numbers.
+            for (n, image) in lowered.images().iter().enumerate() {
+                let either = image.stored || n < INTEGER_IMAGES_READ;
+                assert_eq!(image.texels == Texels::Either, either, "{n}");
+            }
             (lowered.images().len(), refused)
         };
         assert_eq!(of(most), (most, false));
@@ -833,12 +934,14 @@ fn an_image_past_the_most_bound_is_refused_by_name() {
 
 #[test]
 fn a_store_in_a_wave_without_writable_memory_is_refused_by_name() {
-    let mut program = title_shaped(&[]);
-    let at = program.len() - 1 - EXPORT.len() - SAMPLE.len();
-    program[at..at + 2].copy_from_slice(&STORE);
-    let lowered = pixel(&program);
-    assert!(refusals(&lowered).contains(&READ_ONLY));
-    assert!(lowered.images().is_empty());
+    for access in [STORE, UMAX] {
+        let mut program = title_shaped(&[]);
+        let at = program.len() - 1 - EXPORT.len() - SAMPLE.len();
+        program[at..at + 2].copy_from_slice(&access);
+        let lowered = pixel(&program);
+        assert!(refusals(&lowered).contains(&READ_ONLY));
+        assert!(lowered.images().is_empty());
+    }
 }
 
 #[test]
