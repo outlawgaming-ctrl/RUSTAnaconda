@@ -10993,8 +10993,8 @@ compute, and drawn from what the waves exported.
      vkd3d-proton on a software Vulkan adapter, a dispatch reads an 8-bit typed
      and a structured view through a table and stores both, element by element,
      with 0 past the typed view's end, and the same program said to store
-     through the typed view's slot is refused; the resolver's other 55 tests
-     and the 35 of the device's views pass there too. The new one passes on
+     through the typed view's slot is refused; the resolver's other tests
+     and those of the device's views pass there too. The new one passes on
      WARP in CI as well. No test reads a refused call's line as it
      is printed: what decides that it is, and its text, are tested. Not run in
      the game or on a real card.
@@ -11177,9 +11177,9 @@ compute, and drawn from what the waves exported.
      buffer; a dispatch stores through a null T# and the image that was in the
      slot keeps its texels, and a load through one reads 0, with no stop and no
      placeholder; a dispatch reads 0 from null buffers and keeps no store. The
-     resolver gives a null T# as above and refuses one of another shape. The 14
-     tests of images, the 56 of whole dispatches and draws through the resolver
-     and the resolver's own 21 pass there. The new ones pass on WARP in CI as
+     resolver gives a null T# as above and refuses one of another shape. The
+     tests of images, those of whole dispatches and draws through the resolver
+     and the resolver's own pass there. The new ones pass on WARP in CI as
      well. Not run in the game or on a real card.
 
      **To read from the next run:** at frame 0 nine lines of a view made that
