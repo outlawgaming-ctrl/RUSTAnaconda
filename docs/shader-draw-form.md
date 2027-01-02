@@ -11478,8 +11478,8 @@ compute, and drawn from what the waves exported.
      to two host lists, a query over a refused draw, one whose draws pass no
      sample, one never begun, one begun again in the next execute, a count
      asked for before the GPU ran, more counts than the host has queries, and a
-     query over a mesh draw. Each was seen failing with its rule taken out. Not
-     yet run on WARP. Not run in the game.
+     query over a mesh draw. Each was seen failing with its rule taken out. They
+     pass on WARP in Windows CI too. Not run in the game or on a real card.
 
      **To read from the next run:** no `Marked by list slot` entry for 28, 29
      or 30, and which slot marks these lists next; the `query resolve` lines,
@@ -11555,9 +11555,9 @@ compute, and drawn from what the waves exported.
      own, a dispatch after it in one list adds to what it stored, and the draw
      after both draws as before. Each rule was taken out in turn and a test
      seen failing. That adapter cannot show a missing barrier, and no test
-     writes such a buffer with twins on or in the title's page pool. Not yet
-     run on WARP. Not run in the game or on a real card, so its cost is not
-     measured.
+     writes such a buffer with twins on or in the title's page pool. The same
+     tests pass on WARP in Windows CI. Not run in the game or on a real card,
+     so its cost is not measured.
 
      **To read from the next run:** `first made dispatch` for the 14 programs,
      with the three commits among its regions, or a `PastMost` line that names
