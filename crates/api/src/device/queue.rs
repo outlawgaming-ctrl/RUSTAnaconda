@@ -10,7 +10,9 @@
 //!
 //! Each draw and dispatch the replayer does not make counts
 //! `Hatch::DrawDropped` here, at execute time, and each barrier record
-//! (list slot 146) it does not apply counts `Hatch::BarrierNotApplied`. Which hatch counts a
+//! (list slot 146) it does not apply counts `Hatch::BarrierNotApplied`, as
+//! each texture copy (slots 85 and 86) it does not make counts
+//! `Hatch::CopySkipped` (§12.4 step 128). Which hatch counts a
 //! refused clear is the owner's decision (§9.9 step 11), so none does.
 //! Each made draw counts `Hatch::ShaderApproximate` when its launch SGPRs
 //! come from an assumed map, `Hatch::VertexFetchAssumed` when its vertex
@@ -214,7 +216,8 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
 /// each that reads an image by a sample that picks its levels
 /// (`SampleFootprintAssumed`), and each made draw whose pixels store to an
 /// image under a test that may reject them (`PixelStoreDepthAssumed`), and
-/// each query result not known (`QueryResultUnknown`).
+/// each query result not known (`QueryResultUnknown`), and each texture copy
+/// not made (`CopySkipped`).
 fn count_hatches(hatches: &HatchTally, executed: &Executed) {
     list::count_dropped(hatches, not_made(executed));
     list::count_unapplied(hatches, executed.barriers_refused.total());
@@ -263,6 +266,7 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
         Hatch::QueryResultUnknown,
         executed.query_results_unknown,
     );
+    list::count(hatches, Hatch::CopySkipped, executed.copies_refused.total());
     list::count(
         hatches,
         Hatch::MeshLaunchAssumed,
@@ -1790,6 +1794,21 @@ mod tests {
         count_hatches(&hatches, &executed);
         assert_eq!(hatches.get(Hatch::MeshDrawFaultGuarded), 2);
         assert_eq!(hatches.get(Hatch::DrawDropped), 3);
+    }
+
+    #[test]
+    fn each_texture_copy_not_made_counts_its_hatch_alone() {
+        let mut executed = Executed {
+            copies_made: 4,
+            ..Executed::default()
+        };
+        executed.copies_refused.add(Unresolved::CopyForm);
+        executed.copies_refused.add(Unresolved::Barrier);
+        let hatches = HatchTally::default();
+        count_hatches(&hatches, &executed);
+        assert_eq!(hatches.get(Hatch::CopySkipped), 2);
+        assert_eq!(hatches.get(Hatch::DrawDropped), 0);
+        assert_eq!(hatches.get(Hatch::BarrierNotApplied), 0);
     }
 
     #[test]

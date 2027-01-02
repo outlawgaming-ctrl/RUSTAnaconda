@@ -728,6 +728,16 @@ pub enum Command {
     /// binds nothing and is not draw work: the queue makes it on the CPU
     /// at the execute ([`Recording::copies`]), replay skips it.
     CopyBuffer(copy::BufferCopy),
+    /// Slot 86, `CopyResource(dst, src)`, and slot 85,
+    /// `CopyTextureRegion(dst location, u32 x, y, z, src location, box)`,
+    /// into a texture (docs/shader-draw-form.md §12.4 step 128). `textures`
+    /// holds the two resources as [`copy::TextureCopy::recorded`] keeps
+    /// them. It binds nothing and is not draw work: replay hands it to the
+    /// host in command order.
+    CopyTexture {
+        copied: copy::Copied,
+        textures: Span,
+    },
     /// Slot 72, `(u64 address, 0, 0, stack 1)`: a timestamp written to the
     /// 8 bytes at `address` (run 177's call site: the title's timestamp
     /// query path, which has no query heap). It binds nothing and is not
@@ -948,6 +958,13 @@ impl Recording {
             Command::CopyBuffer(copy) => Some(copy),
             _ => None,
         })
+    }
+
+    /// How many texture copies (slots 85 and 86) were recorded, whether or
+    /// not they come after the mark.
+    pub fn texture_copies(&self) -> usize {
+        let copies = |c: &&Command| matches!(c, Command::CopyTexture { .. });
+        self.commands.iter().filter(copies).count()
     }
 
     /// The query resolves (slot 30), in call order, whether or not they
@@ -1247,6 +1264,7 @@ impl Bound {
             | Command::Barrier(_)
             | Command::BufferBarrier { .. }
             | Command::CopyBuffer(_)
+            | Command::CopyTexture { .. }
             | Command::Timestamp { .. }
             | Command::Signal { .. }
             | Command::BeginQuery(_)
