@@ -657,16 +657,21 @@ fn an_sgpr_offset_is_added_and_its_range_agreement_checked_last() {
 }
 
 #[test]
-fn eight_typed_accesses_share_their_functions() {
+fn a_few_typed_accesses_share_their_functions() {
     let shares = |words: &[u32], count: usize| {
         let lowered = lower_compute(&program(&words.repeat(count)), STEP_LIMIT);
         let own = own_text(&lowered);
         assert!(own.len() < crate::COMPUTE_SHARE_LEAST_BYTES, "small text");
         own.contains("shape_args[")
     };
-    for words in [STORE_FORMAT_IDX, TSTORE_8_8_UNORM, LOAD_FORMAT] {
-        assert!(shares(&words, 8), "{words:x?}");
-        assert!(!shares(&words, 7), "{words:x?}");
+    // A store of the descriptor's format counts twice (§12.4 step 119).
+    for (words, least) in [
+        (STORE_FORMAT_IDX, 4),
+        (TSTORE_8_8_UNORM, 8),
+        (LOAD_FORMAT, 8),
+    ] {
+        assert!(shares(&words, least), "{words:x?}");
+        assert!(!shares(&words, least - 1), "{words:x?}");
     }
     // A load of the instruction's format counts as its text.
     assert!(!shares(&TLOAD_8_8_UNORM, 8));

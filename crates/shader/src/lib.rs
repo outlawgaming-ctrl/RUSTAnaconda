@@ -198,11 +198,13 @@ pub const COMPUTE_SHARE_LEAST_BYTES: usize = 1 << 17;
 /// Whether it takes more in a graphics pipeline is not known.
 pub const STATIC_ARRAY_BYTES: usize = 62 << 10;
 /// What a typed load of the descriptor's format counts for towards
-/// [`COMPUTE_SHARE_LEAST_BYTES`], and every typed store (`case_bytes`). Each
-/// is some 2 KB of text and 8 to 15 KB of compiled code, as much as 3 to 5 KB
-/// of other cases. It counts for more, so that eight share, as they have since
-/// each was 20 KB or more (§12.4 steps 73 and 119): eight that share take FXC
-/// a tenth of the time or less, and DXC about a seventh.
+/// [`COMPUTE_SHARE_LEAST_BYTES`] and [`SHARE_LEAST_BYTES`], and a typed store
+/// of the instruction's; a store of the descriptor's counts twice
+/// (`case_bytes`). Each is some 2 KB of text and 8 to 15 KB of compiled code,
+/// as much as 3 to 5 KB of other cases. They count for more, so that eight of
+/// the first two share, and four of the last, as when each compiled to far
+/// more (§12.4 steps 73 and 119): four such stores that share take FXC a
+/// seventh of the time, and DXC a third of the time and of the bytes.
 pub const TYPED_CASE_BYTES: usize = 1 << 14;
 /// The SRV register (`t5`) of `shape_rows` in a compute entry whose shape
 /// tables are read from buffers; t0 to t4 are the other entries'.
@@ -594,9 +596,9 @@ fn indexed_refusal(refusal: anaconda_wave::Refusal) -> usize {
 /// compile to more than theirs ([`TYPED_CASE_BYTES`]).
 fn case_bytes(text: &str) -> usize {
     let typed = ["TYPED_FACTS[", "typed_store("];
-    match typed.iter().any(|part| text.contains(part)) {
-        true => TYPED_CASE_BYTES,
-        false => text.len(),
+    match typed.iter().filter(|part| text.contains(**part)).count() {
+        0 => text.len(),
+        parts => parts * TYPED_CASE_BYTES,
     }
 }
 
