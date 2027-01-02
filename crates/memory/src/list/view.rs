@@ -35,8 +35,13 @@
 //! unordered-access view (`CreateUnorderedAccessView`, compute replay plan
 //! D) keeps the same record under a second tag, so a dispatch can tell a
 //! view it may write from one it may only read ([`BufferView::unordered`]).
+//!
+//! A view of no resource is Direct3D's null descriptor and no record: a
+//! descriptor of no records, or of a texture's shape a T# over one texel of
+//! zeros (`docs/shader-draw-form.md` §12.4 step 122, [`NullView`]).
 
 use super::{shader_view, u32_at, u64_at, WORD_BYTES};
+use anaconda_wave::image::{null_shape, Shape};
 use anaconda_wave::memory::{
     Typed, BASE_HIGH, FORMAT_SHIFT, RAW_BOUNDED, RAW_DWORDS, SELECT_BITS, SELECT_ONE, SELECT_X,
     SELECT_ZERO, STRIDE_BITS, STRIDE_SHIFT, TYPED_FIELDS,
@@ -489,6 +494,72 @@ impl BufferView {
     }
 }
 
+/// The dwords of a descriptor as they lie in it.
+pub fn descriptor_bytes(words: [u32; DESCRIPTOR_BYTES / WORD_BYTES]) -> [u8; DESCRIPTOR_BYTES] {
+    let mut bytes = [0; DESCRIPTOR_BYTES];
+    for (to, word) in bytes.chunks_exact_mut(WORD_BYTES).zip(words) {
+        to.copy_from_slice(&word.to_le_bytes());
+    }
+    bytes
+}
+
+/// A view of no resource: Direct3D's null descriptor, which a shader reads 0
+/// from in every channel and stores nothing through
+/// (docs/shader-draw-form.md §12.4 step 122). Only what it is a view of
+/// tells one from another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NullView {
+    Buffer,
+    Image(Shape),
+}
+
+/// The buffer descriptor of [`NullView::Buffer`]: no records, so every index
+/// and offset is out of range and reads 0, whatever the access. Its one
+/// channel is the first and the others are 0, so a typed load gives no
+/// channel the 1 that Direct3D has an element without an alpha give. No tag
+/// follows it: a record names bytes, which it has none of.
+const NULL_BUFFER: [u32; DESCRIPTOR_BYTES / WORD_BYTES] = {
+    let first = (1 << SELECT_BITS) - 1;
+    let others = ((1 << (CHANNEL_SELECTS * SELECT_BITS)) - 1) & !first;
+    [0, 0, 0, RAW_DWORDS & !others, 0, 0, 0, 0]
+};
+
+impl NullView {
+    /// The eight dwords the host writes into the title's descriptor: a
+    /// buffer's, or a shape's T# ([`Shape::null`]).
+    pub fn words(self) -> [u32; DESCRIPTOR_BYTES / WORD_BYTES] {
+        match self {
+            NullView::Buffer => NULL_BUFFER,
+            NullView::Image(shape) => shape.null(),
+        }
+    }
+
+    /// The null view `words` are, by all of them, or `None`.
+    pub fn of(words: [u32; DESCRIPTOR_BYTES / WORD_BYTES]) -> Option<NullView> {
+        match words {
+            NULL_BUFFER => Some(NullView::Buffer),
+            _ => null_shape(words).map(NullView::Image),
+        }
+    }
+
+    /// [`NullView::words`] as they lie in the descriptor.
+    pub fn descriptor(self) -> [u8; DESCRIPTOR_BYTES] {
+        descriptor_bytes(self.words())
+    }
+}
+
+impl std::fmt::Display for NullView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            NullView::Buffer => "null view of a buffer",
+            NullView::Image(Shape::Line) => "null view of a 1D texture",
+            NullView::Image(Shape::Plane) => "null view of a 2D texture",
+            NullView::Image(Shape::Volume) => "null view of a 3D texture",
+            NullView::Image(Shape::Layers) => "null view of a 2D texture array",
+        })
+    }
+}
+
 /// The elements of a buffer resource a view of it names, as both
 /// descriptions give them.
 struct Elements {
@@ -582,6 +653,19 @@ impl Form {
             dimension => shader_view::form_taken(dimension, self.format),
         };
         taken && self.component_mapping == DEFAULT_COMPONENT_MAPPING
+    }
+
+    /// The view of no resource a description of this form makes, or `None`
+    /// for one of a dimension no T# is made of (a cube's, a 1D array's, a
+    /// multisampled one's), or that does not map the channels as they are,
+    /// which may have it give 1. Its format, and a buffer's stride and
+    /// flags, show in no access.
+    pub fn null(&self) -> Option<NullView> {
+        let view = match self.dimension {
+            DIMENSION_BUFFER => NullView::Buffer,
+            dimension => NullView::Image(shader_view::shape_of(dimension)?),
+        };
+        (self.component_mapping == DEFAULT_COMPONENT_MAPPING).then_some(view)
     }
 
     /// The fields both descriptions have, a buffer's stride at `stride`.
@@ -1296,6 +1380,78 @@ mod tests {
         );
         assert_eq!(Form::unordered(&[0; 0x27]), None);
         assert_eq!(Form::shader_resource(&[0; 0x27]), None);
+    }
+
+    /// What this proves: a description of no resource makes a null view of its
+    /// dimension, whatever its format, but none of a dimension no T# is made
+    /// of, or with its channels mapped otherwise; and its dwords are the ones
+    /// written out here, which no host record has and each tells apart.
+    #[test]
+    fn a_null_view_is_of_a_forms_dimension_and_no_record() {
+        // `RAW_DWORDS` with its last three selects 0.
+        let buffer = [0, 0, 0, 0x1101_4004, 0, 0, 0, 0];
+        assert_eq!(NullView::Buffer.words(), buffer);
+        let of = |dimension, format| {
+            let desc = with(vec![0; 0x28], in_unordered::DIMENSION, dimension);
+            let desc = with(desc, in_unordered::FORMAT, format);
+            let unordered = Form::unordered(&desc).unwrap().null();
+            let desc = with(desc, in_view::COMPONENT_MAPPING, DEFAULT_COMPONENT_MAPPING);
+            let read = Form::shader_resource(&desc).unwrap().null();
+            assert_eq!(read, unordered);
+            let desc = with(desc, in_view::COMPONENT_MAPPING, 0x1689);
+            assert_eq!(Form::shader_resource(&desc).unwrap().null(), None);
+            read
+        };
+        // R32_UINT, as run 334's ten; a format no view of a resource has.
+        for format in [R32_UINT, 24] {
+            for (dimension, null) in [
+                (1, NullView::Buffer),
+                (2, NullView::Image(Shape::Line)),
+                (4, NullView::Image(Shape::Plane)),
+                (5, NullView::Image(Shape::Layers)),
+                (8, NullView::Image(Shape::Volume)),
+            ] {
+                assert_eq!(of(dimension, format), Some(null));
+                assert_eq!(NullView::of(null.words()), Some(null));
+                let bytes = null.descriptor();
+                assert_eq!(BufferView::from_descriptor(&bytes), None);
+                assert_eq!(u32_at(&bytes, 12), null.words()[3]);
+            }
+            // None, a 1D array, a multisampled texture, its array, a cube
+            // and a cube array.
+            for dimension in [0, 3, 6, 7, 9, 10] {
+                assert_eq!(of(dimension, format), None, "{dimension}");
+            }
+        }
+        assert_eq!(NullView::of([0; 8]), None);
+        let made = BufferView::bounded(ADDRESS, 8).unwrap().descriptor();
+        let made = std::array::from_fn(|i| u32_at(&made, i * WORD_BYTES));
+        assert_eq!(NullView::of(made), None);
+    }
+
+    /// What this proves: each way a wave reaches through a null buffer's
+    /// descriptor is out of range at its first byte, and gives 0 there and in
+    /// every channel of a typed load.
+    #[test]
+    fn a_wave_reaches_nothing_through_a_null_buffer() {
+        use anaconda_wave::memory::{descriptor, lane_buffer, scalar_descriptor, typed_descriptor};
+        let record = words(&NullView::Buffer.descriptor());
+        let scalar = scalar_descriptor(record).unwrap();
+        assert_eq!(scalar.scalar_dword_at(0), Ok(None));
+        for raw in [descriptor, typed_descriptor] {
+            for indexed in [false, true] {
+                let buffer = lane_buffer(record, indexed, raw).unwrap();
+                for (index, offset) in [(0, 0), (1, 0), (0, 4), (u32::MAX, 0)] {
+                    assert_eq!(buffer.dword(index, offset), Ok(None));
+                    assert_eq!(buffer.element(index, offset, 4), Ok(None));
+                }
+                assert!((0..4).all(|i| buffer.out_of_range_dword(i) == Ok(0)));
+            }
+        }
+        let typed = Typed::of(record[3] >> FORMAT_SHIFT & FORMAT_BITS).unwrap();
+        assert_eq!(typed.check_selects(record[3], 4), Ok(()));
+        let mut selects = anaconda_wave::memory::selects(record[3], 4);
+        assert!(selects.all(|select| typed.selected(select, &[0; 4]) == 0));
     }
 
     #[test]

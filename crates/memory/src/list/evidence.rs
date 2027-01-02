@@ -7,7 +7,7 @@
 //! (step 104). Evidence only, but for [`heap_records`]: a dispatch is also
 //! given regions by the records it picks (step 52).
 
-use super::view::{record, BufferView, DESCRIPTOR_BYTES, RECORD_TAG, WRITABLE_TAG};
+use super::view::{record, BufferView, NullView, DESCRIPTOR_BYTES, RECORD_TAG, WRITABLE_TAG};
 use super::{MESH_ARGUMENT_BYTES, WORD_BYTES};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -171,9 +171,10 @@ pub fn heap_records(constants: &BTreeMap<u32, Vec<u32>>, records: u64) -> (Vec<H
 }
 
 /// What one view heap record at `index` holds, as its line says it: its
-/// raw dwords and which of three it is: `host record`, the host's view
+/// raw dwords and which of four it is: `host record`, the host's view
 /// record exactly ([`BufferView::from_descriptor`]); `tag, not exact`,
-/// a record tag in its place with a field the host would not write; or
+/// a record tag in its place with a field the host would not write;
+/// `null view`, the host's view of no resource ([`NullView::of`]); or
 /// `no tag`, such as a free-list link.
 pub fn heap_record_said(index: &HeapIndex, dwords: &[u32; HEAP_RECORD_DWORDS]) -> String {
     let bytes: Vec<u8> = dwords.iter().flat_map(|d| d.to_le_bytes()).collect();
@@ -182,6 +183,8 @@ pub fn heap_record_said(index: &HeapIndex, dwords: &[u32; HEAP_RECORD_DWORDS]) -
         "host record"
     } else if tag == RECORD_TAG || tag == WRITABLE_TAG {
         "tag, not exact"
+    } else if NullView::of(*dwords).is_some() {
+        "null view"
     } else {
         "no tag"
     };
@@ -198,6 +201,7 @@ pub fn heap_record_said(index: &HeapIndex, dwords: &[u32; HEAP_RECORD_DWORDS]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::list::shader_view::Shape;
 
     const RECORD_DWORDS: usize = ARGUMENT_RECORD_BYTES / WORD_BYTES;
 
@@ -334,5 +338,12 @@ mod tests {
         // The tag kept, the reserved dword set: not a record the host writes.
         odd[6] = 1;
         assert!(heap_record_said(&index, &odd).ends_with("] tag, not exact"));
+        // A view of no resource, and one of its dwords changed.
+        for null in [NullView::Buffer, NullView::Image(Shape::Volume)] {
+            let mut words = null.words();
+            assert!(heap_record_said(&index, &words).ends_with("] null view"));
+            words[2] ^= 1;
+            assert!(heap_record_said(&index, &words).ends_with("] no tag"));
+        }
     }
 }

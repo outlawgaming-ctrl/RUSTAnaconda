@@ -24,6 +24,7 @@ use anaconda_wave::{Error, Refusal, Wave64, LANES, QUAD_LANES};
 
 pub mod address;
 pub mod integer;
+pub mod null;
 
 /// The image's size in texels: no side is the other's, nor a power of two
 /// both ways.

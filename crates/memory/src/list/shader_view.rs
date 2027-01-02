@@ -31,10 +31,10 @@ use super::view::{
 };
 use super::{u32_at, u64_at};
 use anaconda_texture::{Description, DESCRIPTION_BYTES};
+pub use anaconda_wave::image::{null_shape, Shape, Texels};
 use anaconda_wave::image::{
     ImageOp, Texture, CHANNELS, INTEGER_FORMATS, KNOWN_FORMATS, SEL_0, SEL_1, SEL_X,
 };
-pub use anaconda_wave::image::{Shape, Texels};
 use std::ops::Range;
 
 /// The bytes of the view description the title passes: a
@@ -54,7 +54,7 @@ const DIMENSIONS: [(u32, Shape, u32); 4] = [
 ];
 
 /// The shape of the image a view of dimension `dimension` is of.
-fn shape_of(dimension: u32) -> Option<Shape> {
+pub(super) fn shape_of(dimension: u32) -> Option<Shape> {
     let taken = DIMENSIONS.iter().find(|(view, ..)| *view == dimension);
     taken.map(|(_, shape, _)| *shape)
 }
@@ -411,11 +411,7 @@ impl TextureView {
 
     /// The T# as the descriptor's bytes.
     pub fn descriptor(&self) -> [u8; DESCRIPTOR_BYTES] {
-        let mut bytes = [0; DESCRIPTOR_BYTES];
-        for (to, word) in bytes.chunks_exact_mut(4).zip(self.texture.words()) {
-            to.copy_from_slice(&word.to_le_bytes());
-        }
-        bytes
+        view::descriptor_bytes(self.texture.words())
     }
 
     /// The view as logged after `handle`: `handle -> resource, format, T#

@@ -10,7 +10,7 @@ use anaconda_wave::image::{SINGLE_FORMATS, TEXTURE_FORM};
 /// The accesses, each of the coordinates in v0, v1 and v2 that its shape has
 /// and the level, bias or offset in v3. Of 16-bit ones the first two are in v0
 /// and the third in v3's low half.
-const ADDRESSED: [(Shape, Access); 30] = [
+pub(super) const ADDRESSED: [(Shape, Access); 30] = [
     (
         Shape::Plane,
         Access {
@@ -224,7 +224,7 @@ const ADDRESSED: [(Shape, Access); 30] = [
 ];
 
 /// The size of the 2D image whose T# is in s[8:15], of the level in v3.
-const SIZES: [Access; 3] = [
+pub(super) const SIZES: [Access; 3] = [
     Access {
         name: "image_get_resinfo v[4:6], v3 dmask:0xb unorm",
         words: &[0xf038_1b08, 0x0002_0403],
@@ -241,7 +241,7 @@ const SIZES: [Access; 3] = [
 
 /// The S#s the samples run through, by name; the last, anisotropic, no image
 /// of one or three coordinates is sampled by the footprint of.
-const THROUGH: [(&str, [u32; 4]); 4] = [
+pub(super) const THROUGH: [(&str, [u32; 4]); 4] = [
     ("wrapped across", SAMPLERS[0].1),
     ("levels blended", blended(BILINEAR, 0)),
     ("point, its levels too", {
@@ -313,7 +313,7 @@ pub(super) fn addressed(
 
 /// Coordinates of a sample and its bias, the neighbours along x and along y
 /// far enough apart for more than one level.
-fn apart(lane: usize) -> [u32; 4] {
+pub(super) fn apart(lane: usize) -> [u32; 4] {
     let [u, v] = between(lane * 5 % LANES);
     let w = (lane * 29 % 24) as f32 * 0.25 - 1.0;
     let bias = (lane * 5 % 16) as f32 * 0.25 - 0.5;

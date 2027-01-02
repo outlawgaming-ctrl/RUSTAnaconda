@@ -3877,8 +3877,10 @@ mod tests {
         );
     }
 
+    use super::super::shader_view::Shape;
     use super::super::table::{WriteTargets, TABLE_READ_BYTES};
     use super::super::view::fixture::{shader_resource_desc, unordered_desc};
+    use super::super::view::NullView;
 
     /// Where the made-up table is, and the buffer its records name.
     const TABLE_AT: u64 = 0x2_0000_0100;
@@ -4148,6 +4150,16 @@ mod tests {
             let buffers = dispatch_buffers(&[(0, 0), (0, 1)], &[], &dispatch).unwrap();
             assert_eq!(buffers.len(), 1, "{words:x?}");
             assert_eq!((buffers[0].slot, buffers[0].view.address), (1, BUFFER_AT));
+        }
+        // So is a slot of a view of no resource the host made, a buffer's or
+        // a texture's (step 122).
+        for null in [NullView::Buffer, NullView::Image(Shape::Volume)] {
+            let dispatch = read_dispatch(&[null.descriptor(), target]);
+            let buffers = dispatch_buffers(&[(0, 0), (0, 1)], &[], &dispatch).unwrap();
+            assert_eq!(buffers.len(), 1, "{null:?}");
+            assert_eq!((buffers[0].slot, buffers[0].view.address), (1, BUFFER_AT));
+            let unserved = unserved_dispatch(&[null.descriptor()], 0);
+            assert!(dispatch_buffers(&[(0, 0)], &[], &unserved).is_err());
         }
         // With a record it is a title-written buffer of that record
         // (step 41), which needs its region.

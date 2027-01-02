@@ -1920,7 +1920,8 @@ impl<'a> Emitter<'a> {
     /// nothing is read. Otherwise a T# of another type than a 2D image's, or
     /// whose levels are out of order, stops the wave (`TEXTURE_FORM`); else
     /// each active lane gets its level's sides, 0 past the last one, and the
-    /// number of levels. No image is bound or read.
+    /// number of levels; a null view's ([`Shape::null`]), told by every dword,
+    /// has none. No image is bound or read.
     fn image_size(&mut self, size: &ImageSize) -> Body {
         let exec = self.exec();
         let field = |(word, bits): anaconda_wave::image::Field| {
@@ -1935,6 +1936,11 @@ impl<'a> Emitter<'a> {
         let shift = WIDTH_LO.1.width;
         let width = format!("{} | {} << {shift}u", field(WIDTH_LO), field(WIDTH_HI));
         let level = self.layout.vgpr(size.level);
+        let null = (size.texture..).zip(Shape::Plane.null());
+        let null: Vec<String> = null
+            .map(|(sgpr, word)| format!("ld({sgpr}u) == {word}u"))
+            .collect();
+        let null = null.join(" && ");
         let channels = (0..CHANNELS).filter(|c| size.dmask >> c & 1 == 1);
         let lane = format!(
             "uint level = ld({level}u + lane);
@@ -1951,7 +1957,8 @@ uint4 bits = uint4(held ? max(sides, 1u) : uint2(0u, 0u), 0u, count);
 if (nonzero(exec))
 {{
 uint first = {first};
-uint count = {last} + 1u - first;
+bool null_view = {null};
+uint count = null_view ? 0u : {last} + 1u - first;
 if ({kind} != {IMG_2D}u || {last} < first)
 {{
 refused = 1u;
