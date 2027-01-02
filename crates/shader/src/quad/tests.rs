@@ -61,6 +61,54 @@ fn a_pixels_lane_needs_its_quad_for_a_mask_while_a_helper_may_be_active() {
     assert!(needs(&[NOP, COMPARE, WQM, THREE_BACK]));
 }
 
+/// What this proves (§12.4 step 138): each way a pixel writes a buffer, in a
+/// quad that stores, checks before it writes that no helper is active, and
+/// writes for the pixel that runs the quad alone, to the one buffer; a lane
+/// has no other to write for, and needs its quad while a helper may be active.
+#[test]
+fn a_quads_buffer_writes_are_for_the_pixel_that_runs_it() {
+    // buffer_store_format_xyzw v[4:7], v1, s[0:3], 0 offen; and
+    // buffer_atomic_add v4, v1, s[0:3], 0 offen.
+    const TYPED: [u32; 2] = [0xe01c_1000, 0x8000_0401];
+    const ADD: [u32; 2] = [0xe0c8_1000, 0x8000_0401];
+    let storing = LaneLaunch {
+        wide: true,
+        stores: true,
+        ..PIXEL_LAUNCH
+    };
+    let linkage = crate::Linkage {
+        parameters: vec![0],
+        handed_on: None,
+    };
+    let launch = crate::PixelLaunch {
+        barycentrics: Some(0),
+    };
+    for (write, writes) in [
+        (STORE, "stores_to.Store("),
+        (TYPED, "stores_to.InterlockedOr("),
+        (ADD, "stores_to.InterlockedAdd("),
+    ] {
+        let program = [&write[..], &[ENDPGM]].concat();
+        let quad = lower_quad(&program, STEP_LIMIT, storing);
+        let lane = lower_lane_with(&program, STEP_LIMIT, storing);
+        assert!(!lane.needs_quad());
+        let helped = [&[WQM], &program[..]].concat();
+        assert!(lower_lane_with(&helped, STEP_LIMIT, storing).needs_quad());
+        for (lowered, times) in [(quad, 1), (lane, 0)] {
+            let entry = lowered.pixel(&linkage, &[], &launch).unwrap();
+            assert!(entry.contains(writes), "{writes}\n{entry}");
+            for text in [
+                "if ((exec.x & ~covered) != 0u)",
+                "exec.x &= own_lanes;",
+                "own_lanes = 1u << own_lane;",
+                "covered = ld(EXEC);",
+            ] {
+                assert_eq!(entry.matches(text).count(), times, "{text}\n{entry}");
+            }
+        }
+    }
+}
+
 /// A wave of 32 lanes keeps EXEC in one dword, and its instructions are the
 /// 32-bit ones.
 #[test]

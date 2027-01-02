@@ -441,17 +441,17 @@ pub struct LaneLaunch {
     /// read at [`READ_MEMORY_REGISTERS`], as a mesh shader's waves
     /// ([`lower_mesh`]), and not the first two alone: a lane, or a quad,
     /// whose launch names the table of a root parameter other than 0 or the
-    /// view heap, or a vertex that stores (docs/shader-draw-form.md §12.4
-    /// steps 93, 104 and 130).
+    /// view heap, or a vertex or pixel that stores (docs/shader-draw-form.md
+    /// §12.4 steps 93, 104, 130 and 138).
     pub wide: bool,
     /// Whether a wide wave reads, where none of those regions gives a dword,
     /// the commits that draws' stops named, and reports the address of its own
     /// stop ([`Lowered::learns`]): one whose launch names the view heap.
     pub learns: bool,
-    /// Whether a wide wave, a vertex's, may write one of those regions
-    /// (`Wave64::stores`), at [`WRITTEN_REGISTER`] too: the one its launch
-    /// block names after all else of the wave's ([`give_written`], §12.4
-    /// step 130).
+    /// Whether a wide wave, a vertex's or a pixel's, may write one of those
+    /// regions (`Wave64::stores`), at [`WRITTEN_REGISTER`] too: the one its
+    /// launch block names after all else of the wave's ([`give_written`],
+    /// §12.4 steps 130 and 138).
     pub stores: bool,
     /// The VGPRs the program is given (`Wave64::vgpr_count`).
     pub vgprs: usize,
@@ -769,7 +769,8 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         program = own_data + &program.replacen(MEMORY_DWORD, GIVEN_DWORD, 1);
     }
     let images = emitter.images.unwrap_or_default();
-    let quad_stores = holds_quads && images.uses.iter().any(|image| image.stored);
+    let stores = emitter.stores || images.uses.iter().any(|image| image.stored);
+    let quad_stores = holds_quads && stores;
     if !images.uses.is_empty() {
         program += &sample::image_text(&images);
     }
@@ -875,8 +876,8 @@ static const uint program_data[{count}] = {{ {} }};
     )
 }
 
-/// The one buffer the stores of whole dwords of `cases`, a storing
-/// vertex's, write to, by where its V# is from: `None` when no lane reaches
+/// The one buffer the writes that run of `cases`, a storing vertex's or
+/// pixel's, write to, by where its V# is from: `None` when no lane reaches
 /// one, or why the host cannot say which region of memory they all write.
 fn written_buffer(cases: &BTreeMap<usize, emit::Reached>) -> Option<Result<BufferSite, String>> {
     let ran = cases.iter().filter(|(_, reached)| !reached.case.always);
@@ -935,7 +936,7 @@ return memory1[index];
 /// region `n` of the `regions` it declares: its dword at an index, from the
 /// buffer of that region, and the place a write to it is given
 /// (`emit::region_place`), which only a compute program's regions have
-/// (`writable`), and of a vertex's that `stores` the one region it writes, read
+/// (`writable`), and of a draw's that `stores` the one region it writes, read
 /// back through the buffer that writes it ([`mesh::stored_memory`]).
 /// A root view has no bounds and a compiler may run every side of a branch,
 /// so each region but `n` is read at index 0.
@@ -1224,13 +1225,13 @@ const RUN_FROM_STATE: &str = "uint pc = ld(AT);
 uint steps = ld(STEPS);
 ";
 
-/// What a pixel's wave of its quad that writes an image holds beside its
+/// What a pixel's wave of its quad that writes memory holds beside its
 /// state: the host runs it once for each pixel it covers, and each writes
 /// its own.
 const QUAD_STORES: &str = "
 // The lanes active at the launch: the pixels the host covers.
 static uint covered = 0u;
-// The lanes whose image writes this run makes: a pixel's entry has one.
+// The lanes whose writes this run makes: a pixel's entry has one.
 static uint own_lanes = 15u;
 ";
 
@@ -1367,8 +1368,8 @@ impl Lowered {
     /// The memory regions' declarations and readers, before the program: for
     /// waves given writable memory [`compute::written_memory`] of them, else
     /// read-only, [`READ_MEMORY`] or for a mesh shader's waves and a wide
-    /// lane or quad [`mesh::read_memory`], and the one a vertex may write
-    /// ([`mesh::stored_memory`]).
+    /// lane or quad [`mesh::read_memory`], and the one a vertex or pixel may
+    /// write ([`mesh::stored_memory`]).
     fn memory_state(&self) -> String {
         match (self.writable, self.regions) {
             (true, regions) => compute::written_memory(regions),
@@ -1381,9 +1382,8 @@ impl Lowered {
     }
 
     /// The buffer a program lowered to store ([`LaneLaunch::stores`]) writes,
-    /// by where its V# is from, or why the host cannot follow its stores' V#s
-    /// to one place; `None` for one with no store of whole dwords, the one
-    /// write it runs.
+    /// by where its V# is from, or why the host cannot follow its writes' V#s
+    /// to one place; `None` for one with no buffer write that its stage runs.
     pub fn written(&self) -> Option<&Result<BufferSite, String>> {
         self.written.as_ref()
     }

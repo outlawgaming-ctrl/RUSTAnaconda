@@ -741,10 +741,10 @@ impl Control {
     /// every LDS read and write is refused, and so is every memory store
     /// and atomic but in a wave given writable memory, which refuses the
     /// barrier instead ([`store::SHARED_BARRIER`]). So no wave can see
-    /// what another did before or after the barrier. A vertex's wave that
-    /// stores runs it as nothing too: what one vertex sees of another's
-    /// stores is assumed, and counted (`Hatch::VertexStoreAssumed`). A wave of a compute
-    /// group, which shares its LDS and writes, waits at a real one
+    /// what another did before or after the barrier. A draw's wave that
+    /// stores runs it as nothing too: what one vertex or pixel sees of
+    /// another's stores is assumed, and counted (`Hatch::DrawStoreAssumed`).
+    /// A wave of a compute group, which shares its LDS and writes, waits at a real one
     /// (`Wave64::program_control`, [`crate::group`]).
     pub fn of(inst: &Instruction, name: &str) -> Result<Control, Refusal> {
         let when = match name {

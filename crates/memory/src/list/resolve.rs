@@ -78,8 +78,8 @@ pub struct DrawFacts {
     /// those the pixel entry reads or stores to (`crate::DrawPipeline::images`); shared, as every
     /// draw of the description reads it.
     pub images: Arc<[Vec<ImageUse>; 2]>,
-    /// Whether the pixel entry stores to an image under a depth or stencil
-    /// test that may reject its pixel (`Hatch::PixelStoreDepthAssumed`).
+    /// Whether the pixel entry stores under a depth or stencil test that may
+    /// reject its pixel (`Hatch::PixelStoreDepthAssumed`).
     pub store_depth_assumed: bool,
     /// The blend state the host pipeline was made with, for the draw
     /// probe's line ([`probe_line`]).
@@ -92,9 +92,9 @@ pub struct DrawFacts {
     /// which reads two regions. Shared, as every draw of the description
     /// reads it.
     pub wide_slots: Option<Arc<StageSlots>>,
-    /// Where the V# of the buffer the vertex entry stores to has its base
-    /// from (`crate::DrawPipeline::written`).
-    pub written: Option<BufferSite>,
+    /// Where the V# of the buffer the vertex entry, then the pixel entry,
+    /// stores to has its base from (`crate::DrawPipeline::written`).
+    pub written: [Option<BufferSite>; 2],
 }
 
 /// The table slots the wide entries of a draw name, root parameter and
@@ -136,7 +136,8 @@ impl DrawFacts {
     pub fn of(pipeline: &DrawPipeline<'_>) -> DrawFacts {
         let [first, pixel] = pipeline.table_slots;
         let own = pixel.iter().filter(|slot| !first.contains(slot)).copied();
-        let stores = pipeline.images[1].iter().any(|image| image.stored);
+        let images = pipeline.images[1].iter().any(|image| image.stored);
+        let stores = images || pipeline.written[1].is_some();
         DrawFacts {
             targets: pipeline.targets.to_vec(),
             depth: pipeline.depth,
@@ -155,7 +156,7 @@ impl DrawFacts {
             wide_slots: pipeline
                 .wide()
                 .then(|| Arc::new([first.to_vec(), own.collect()])),
-            written: pipeline.written.cloned(),
+            written: pipeline.written.map(Option::<&_>::cloned),
         }
     }
 }
@@ -494,7 +495,7 @@ pub enum OpenedFor {
     LaterTable(u8),
     /// The bound view heap ([`table_regions`]).
     ViewHeap,
-    /// The buffer a draw's vertices store to ([`written_base`]).
+    /// The buffer a draw's vertices or pixels store to ([`written_base`]).
     Written,
     /// This named buffer.
     Buffer(SlotBuffer),
@@ -517,7 +518,7 @@ impl std::fmt::Display for OpenedFor {
             OpenedFor::Table => write!(f, "from the first table"),
             OpenedFor::LaterTable(parameter) => write!(f, "for root table {parameter}"),
             OpenedFor::ViewHeap => write!(f, "from the view heap"),
-            OpenedFor::Written => write!(f, "for what its vertices store"),
+            OpenedFor::Written => write!(f, "for what it stores"),
             OpenedFor::Buffer(from) => {
                 let (parameter, slot) = (from.parameter, from.slot);
                 write!(f, "from root table {parameter} slot {slot}")
@@ -1137,7 +1138,7 @@ pub fn heap_record_regions<R: Clone, E>(
 /// based below 4 GiB in no held commit, as leftover bytes in a slot may
 /// read, is refused only when one of them would answer it with bytes at
 /// addresses not its own ([`RegionsRefusal::BufferShadowed`]). Then the
-/// region at `written`, where the buffer its vertices store to starts
+/// region at `written`, where the buffer the draw stores to starts
 /// ([`written_base`]): that one is known to be reached, and the regions may
 /// run out, as they may have before it. Then every buffer's span
 /// is walked as a heap record's is ([`heap_record_regions`]): real ones
@@ -1911,7 +1912,7 @@ pub fn image_address(
     }
 }
 
-/// The title address of the buffer a draw's vertices store to, whose V# has
+/// The title address of the buffer a draw stores to, whose V# has
 /// its base from `site` (docs/shader-draw-form.md §12.4 step 130), and where
 /// every loaded dword lies that its low half rests on: among them each
 /// descriptor it may come from, both of a select's, and each of a buffer one
@@ -3259,7 +3260,7 @@ mod tests {
             blend: OPAQUE.blend,
             wave_dwords: None,
             wide_slots: None,
-            written: None,
+            written: [None, None],
         }
     }
 
@@ -3547,7 +3548,7 @@ mod tests {
             interpolates: true,
             images: [&[], std::slice::from_ref(&image)],
             table_slots: [&[(1, 2)], &[]],
-            written: None,
+            written: [None; 2],
             mesh: Some(crate::MeshPipeline {
                 waves: &vertex,
                 wave_dwords: 7,
@@ -3571,7 +3572,7 @@ mod tests {
                 blend: OPAQUE.blend,
                 wave_dwords: Some(7),
                 wide_slots: Some(Arc::new([vec![(1, 2)], Vec::new()])),
-                written: None,
+                written: [None, None],
             }
         );
         // A plain draw is given a list when a stage names slots, which are
@@ -3600,8 +3601,8 @@ mod tests {
         assert_eq!(of([&[], &[]], None), None, "a narrow draw");
         // A mesh draw's waves read a list whatever they name.
         assert_eq!(of([&[], &[]], pipeline.mesh), Some(vec![Vec::new(); 2]));
-        // So does an entry that learns from its stops, and that of a draw whose
-        // vertices store.
+        // So does an entry that learns from its stops, and each of a draw whose
+        // vertices or pixels store.
         let learning = DrawFacts::of(&DrawPipeline {
             table_slots: [&[], &[]],
             learns: [None, Some(&[2])],
@@ -3612,13 +3613,15 @@ mod tests {
             steps: Arc::new([]),
             base: [Word::Launch(8), Word::Launch(9)],
         };
-        let storing = DrawFacts::of(&DrawPipeline {
-            table_slots: [&[], &[]],
-            written: Some(&written),
-            ..plain
-        });
-        assert_eq!(storing.wide_slots, Some(Arc::default()));
-        assert_eq!(storing.written, Some(written));
+        for stores in [[Some(&written), None], [None, Some(&written)]] {
+            let storing = DrawFacts::of(&DrawPipeline {
+                table_slots: [&[], &[]],
+                written: stores,
+                ..plain
+            });
+            assert_eq!(storing.wide_slots, Some(Arc::default()));
+            assert_eq!(storing.written, stores.map(Option::<&_>::cloned));
+        }
         let mut state = OPAQUE;
         state.blend.targets[1].write_mask = 0;
         let partial = DrawPipeline {
@@ -3634,17 +3637,20 @@ mod tests {
             ..image.clone()
         };
         let writes = std::slice::from_ref(&writes);
-        let assumed = |state, images| {
+        let assumed = |state, images, written| {
             let pipeline = DrawPipeline {
                 state,
                 images,
+                written,
                 ..pipeline
             };
             DrawFacts::of(&pipeline).store_depth_assumed
         };
-        assert!(assumed(&tested, [&[], writes]));
-        assert!(!assumed(&OPAQUE, [&[], writes]));
-        assert!(!assumed(&tested, [writes, pipeline.images[1]]));
+        let (reads, buffer) = (pipeline.images[1], Some(&written));
+        assert!(assumed(&tested, [&[], writes], [None; 2]));
+        assert!(assumed(&tested, [&[], reads], [None, buffer]));
+        assert!(!assumed(&OPAQUE, [&[], writes], [None, buffer]));
+        assert!(!assumed(&tested, [writes, reads], [buffer, None]));
     }
 
     /// A root view source of `parameter` from `s[first]`.

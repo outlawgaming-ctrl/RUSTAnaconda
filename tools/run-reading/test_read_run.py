@@ -93,7 +93,7 @@ class WaysOfReading(unittest.TestCase):
     def test_reasons_are_ranked_without_their_numbers(self):
         line = "x: what its vertices store to is not given: {}"
         self.assertEqual(
-            answer("what vertices store to is not given", line.format("none at 0x5"),
+            answer("what vertices or pixels store to is not given", line.format("none at 0x5"),
                    line.format("full"), line.format("none at 0x6")),
             "3: 2 x none at #; 1 x full")
 
@@ -120,6 +120,15 @@ class WaysOfReading(unittest.TestCase):
         self.assertEqual(answer(what, *log), "3: 1 x vertex v_a: omod; 1 x pixel v_a: omod; "
                          "1 x compute v_a: omod")
         self.assertEqual(answer("entries that hold either", *log), "0 ok")
+
+    def test_a_store_not_followed_is_the_same_of_either_stage(self):
+        line = "draw entries: vertex made (no stop reached{}), pixel made (no stop reached{}){}"
+        lost = "; store not followed: its V# rests on VCC"
+        log = (line.format(lost, "", "; description 1; x"),
+               line.format("", lost, ", interpolation assumed; description 2; targets [28], x"),
+               line.format("", lost + ", waves of 32 lanes", "; description 3; x"))
+        self.assertEqual(answer("draws' stores not followed", *log),
+                         "3: 3 x its V# rests on VCC")
 
     def test_the_most_samples_of_query_lines_are_not_added_up(self):
         line = "x: 9 counted, 4 of them 0, the most samples {}, 0 not known for a shader stop"
@@ -498,7 +507,7 @@ SAMPLES = [
        listed((("{} ({refusal})", "s_cselect_b64", ("operand not modelled",)), "s_x (0x1)"),
               (("{} ({refusal})", "image_load", AT_VCC), "image_load v1 (0x1 0x2)"),
               (("(undecoded word: {kind})", ("offset is past the end of the program",)), "")),
-       "", "", "")),
+       "", "; stores", "")),
      {"entries that hold either": "1 LEFT: 1 x pixel s_cselect_b64: operand not modelled",
       "entries that hold an undecoded word":
       "1: 1 x pixel undecoded word: offset is past the end of the program",
@@ -506,7 +515,8 @@ SAMPLES = [
       "entries that hold such an access": "1: 1 x pixel image_load rests on VCC",
       "lines of entries with waves of 32 lanes": "1 (0 in the scene)",
       "vertex fetches refused": "1: 1 x Format",
-      "vertex stores not followed": "1: 1 x its V# rests on VCC"}),
+      "draws' stores not followed": "1: 1 x its V# rests on VCC",
+      "lines of entries whose pixels store": "1 (0 in the scene)"}),
     (("[shader] compute program {program}: {line}", 7,
       ("compute entry made ({}{})", listed(("s_cselect_b64", "")),
        (", gathers assumed far depth",))),
@@ -646,9 +656,9 @@ SAMPLES = [
       "list slots before those draws": "1: 1 x [75, 61]"}),
     (("[graphics] replay: a dispatch refused as {:?}: {dispatch}", "Memory", ""),
      {"dispatches refused, first of each": "1: 1 x Memory"}),
-    (("[graphics] resolve: description {description}: what its vertices store to is not given: "
-      "{why}", 4, "an invented reason"),
-     {"what vertices store to is not given": "1: 1 x an invented reason"}),
+    (("[graphics] resolve: description {description}: what its {lanes} store to is not given: "
+      "{why}", 4, "pixels", "an invented reason"),
+     {"what vertices or pixels store to is not given": "1: 1 x an invented reason"}),
     (("learned commits of draws so far: learned {}, replaced {}, not learnable {}; tables {} of {} "
       "views, {} commits left out, made in {} us, longest {} us", 1, 2, 3, 4, 5, 6, 7, 8),
      {"learned commits of draws": "learned 1, replaced 2, not learnable 3, tables 4, views 5, left "

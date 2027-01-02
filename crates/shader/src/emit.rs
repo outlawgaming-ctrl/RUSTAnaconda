@@ -21,11 +21,11 @@
 //! only (`lane_exec()`), and what a helper lane would hand on stops by
 //! name after those two (docs/shader-draw-form.md §11.2). A pixel's wave of
 //! its whole quad (§11.7) holds the helpers as lanes of its own: nothing
-//! but an image write stops for them, a move inside the quad runs
+//! but an image or a buffer write stops for them, a move inside the quad runs
 //! (`anaconda_wave::launch::stays_in_quad`), and an image sample's footprint
 //! is the difference of the quad's own coordinates. Each of the quad's
-//! pixels runs the whole wave, so each writes its own lane's texels alone
-//! (`QUAD_STORES`).
+//! pixels runs the whole wave, so each writes its own lane's texels and
+//! dwords alone (`QUAD_STORES`).
 //!
 //! A vertex program lowered with a fetch ([`Emitter::fetching`], design
 //! vertex-fetch.md F5, vertex fetch 6b) has its `s_swappc_b64` at dword 0
@@ -35,6 +35,7 @@
 //! wave goes on to dword 1. Every other call still stops with
 //! [`NO_CALLEE`].
 
+use crate::compute::{memory_merge, region_branches};
 use crate::container::VERTEX_INDEX;
 use crate::sample::{image_name, integers_name, narrowed_text, ImageFacts, DESCRIPTOR_NOT_TRACED};
 use crate::state::{
@@ -162,11 +163,17 @@ pub(crate) fn later_places(regions: usize) -> impl Iterator<Item = (String, usiz
         .map(|n| (region_place(n), PLACES.len() + n - REGION_PLACES.len()))
 }
 
-/// Each of the first `regions` memory regions a write may name, by its
-/// place and its buffer, in the order `mem_place` (regions.hlsl) gives
-/// them: a compute program's (`compute::written_memory`).
-pub(crate) fn written_regions(regions: usize) -> impl Iterator<Item = (String, String)> {
-    (0..regions).map(|n| (region_place(n), region_buffer(n)))
+/// Each memory region a write may name, by its place and its buffer, in the
+/// order `mem_place` (regions.hlsl) gives them: the first `regions` of a
+/// compute program's (`compute::written_memory`), and of a draw's entry that
+/// `stores` the one it may write (`mesh::stored_memory`).
+pub(crate) fn written_regions(regions: usize, stores: bool) -> Vec<(String, String)> {
+    match stores {
+        true => vec![(region_place(0), "stores_to".to_string())],
+        false => (0..regions)
+            .map(|n| (region_place(n), region_buffer(n)))
+            .collect(),
+    }
 }
 
 /// The refusals an indexed lane load's descriptor brings, numbered from 1
@@ -194,7 +201,8 @@ const TYPED_LOAD_REFUSALS: usize = 5;
 /// The helpers of every typed load and store, added to a program's tables
 /// once, after the constants they read ([`typed_constants`]).
 const TYPED: &str = include_str!("typed.hlsl");
-/// A typed store's helpers, added to a program's tables once.
+/// A typed store's helpers, added once to the tables of a compute program with
+/// writable memory or of a pixel that stores.
 const TYPED_STORE: &str = include_str!("store.hlsl");
 /// The helpers of the typed `d16` forms, added to a program's tables once.
 const D16: &str = include_str!("d16.hlsl");
@@ -530,9 +538,10 @@ pub(crate) struct Emitter<'a> {
     /// Whether the waves are given writable memory (`Wave64::writable`, a
     /// compute program's): stores and atomics are lowered, not stopped.
     pub(crate) writable: bool,
-    /// Whether the waves are a vertex's that may write one of the regions
-    /// they read (`Wave64::stores`, `crate::LaneLaunch::stores`): buffer
-    /// stores are lowered, and no atomic.
+    /// Whether the waves are a vertex's or a pixel's that may write one of the
+    /// regions they read (`Wave64::stores`, `crate::LaneLaunch::stores`): of a
+    /// vertex's the stores of whole dwords are lowered, of a pixel's each
+    /// write but an atomic that returns.
     pub(crate) stores: bool,
     /// Whether the waves, if given more regions than
     /// [`COMPUTE_REGIONS_FIRST`], read commits that earlier stops named after
@@ -665,7 +674,7 @@ impl<'a> Emitter<'a> {
 
     /// This emitter, when `wide` for waves given
     /// [`COMPUTE_REGIONS`](crate::COMPUTE_REGIONS) memory regions to read
-    /// and none to write, but for the one a vertex's may (`stores`): a mesh
+    /// and none to write, but for the one a vertex's or pixel's may (`stores`): a mesh
     /// shader's (docs/shader-draw-form.md §12.4
     /// step 86), and a vertex's or pixel's whose launch names a table after
     /// the first (step 93) or the view heap (step 104). Its cases share
@@ -801,10 +810,10 @@ impl<'a> Emitter<'a> {
             Wave64::group_refusal(inst)
         } else if self.writable {
             Wave64::writable_refusal(inst)
+        } else if self.stores {
+            Wave64::storing_refusal(inst, self.pixel_quads)
         } else if self.pixel_quads {
             Wave64::pixel_refusal(inst)
-        } else if self.stores {
-            Wave64::vertex_refusal(inst)
         } else {
             Wave64::refusal(inst)
         };
@@ -843,7 +852,7 @@ impl<'a> Emitter<'a> {
             Encoding::Smem => self.scalar_load(inst, name),
             Encoding::Mubuf | Encoding::Mtbuf => match LaneWrite::of(inst, name) {
                 // A write the refusal above let through: the wave's memory
-                // is writable, or one region of a vertex's.
+                // is writable, or one region of a vertex's or a pixel's.
                 Ok(write) => Some(self.lane_write(inst, &write)),
                 Err(_) => self.lane_load(inst, name),
             },
@@ -1211,8 +1220,26 @@ impl<'a> Emitter<'a> {
         written.collect()
     }
 
-    /// A store or atomic in a wave given writable memory, or a store of
-    /// whole dwords in a vertex's that stores (`anaconda_wave::store`): with a lane active, the descriptor's
+    /// A store or atomic in a wave given writable memory, or in a vertex's or
+    /// a pixel's that stores (`anaconda_wave::store`). In a pixel's wave of its
+    /// quad it stops first while a lane is active that the host does not
+    /// cover ([`HELPER_STORE`]), and is then the pixel's own lane's, as an
+    /// image write is ([`Emitter::image_access`]).
+    fn lane_write(&mut self, inst: &Instruction, write: &LaneWrite) -> Body {
+        self.cost.lane_loops += 1;
+        self.approximate.push(inst.info.name);
+        let mut body = match write.op {
+            WriteOp::Typed(from) => self.typed_store(write, from),
+            WriteOp::Store | WriteOp::Atomic(_) => self.dword_write(write),
+        };
+        if self.holds_quads() {
+            body.compute += &helper_stop(&mut body.refusals);
+            body.commit.insert_str(0, OWN_LANES_ALONE);
+        }
+        body
+    }
+
+    /// A store of whole dwords or an atomic: with a lane active, the descriptor's
     /// refusals, then each active lane's dwords, lowest lane first, placed
     /// as a load places them; the first that no region gives
     /// ([`NOT_GIVEN`]), that straddles ([`STRADDLES`]), or that is out of
@@ -1224,12 +1251,7 @@ impl<'a> Emitter<'a> {
     // shortcut: counted for every write, not only where two lanes meet at
     // a dword as the interpreter counts it; count in the state when a
     // compute program's ShaderApproximate count needs to tell them apart.
-    fn lane_write(&mut self, inst: &Instruction, write: &LaneWrite) -> Body {
-        self.cost.lane_loops += 1;
-        self.approximate.push(inst.info.name);
-        if let WriteOp::Typed(from) = write.op {
-            return self.typed_store(write, from);
-        }
+    fn dword_write(&mut self, write: &LaneWrite) -> Body {
         let place = write.place;
         let first = place.descriptor;
         let offset = match place.offset_vgpr {
@@ -1287,7 +1309,7 @@ impl<'a> Emitter<'a> {
         );
         let data = self.layout.vgpr(place.data);
         let lane = match write.op {
-            // A typed store is lowered above, by `typed_store`.
+            // A typed store is lowered by `typed_store`.
             WriteOp::Store | WriteOp::Typed(_) => {
                 // The data VGPRs' slots, chosen by `i` from constants: a
                 // register's slots are not in order.
@@ -1332,16 +1354,20 @@ impl<'a> Emitter<'a> {
     /// (store.hlsl's `typed_store`, added to the tables once), before any
     /// is written; then the lanes write in ascending order. One loop goes
     /// over the lanes twice, as a compiler writes the function out at each
-    /// call. So it writes in `compute`: a wave that stores typed elements is
-    /// a compute program's, launched whole, so no refusal comes after the
-    /// body's own.
+    /// call. So it writes in `compute`: a compute program's wave is launched
+    /// whole, so no refusal comes after the body's own. A pixel's that stores
+    /// (`Emitter::stores`) is not, and writes in `commit`.
     fn typed_store(&mut self, write: &LaneWrite, from: TypedFrom) -> Body {
         self.add_once(&(typed_constants() + TYPED));
+        if self.stores {
+            self.add_once(&memory_merge(&written_regions(self.regions, true)));
+        }
         self.add_once(TYPED_STORE);
         if write.d16 {
             self.add_once(D16);
         }
-        assert_eq!(self.layout.lanes(), self.wave.lanes(), "launched whole");
+        let whole = self.layout.lanes() == self.wave.lanes();
+        assert!(whole || self.stores, "launched whole");
         let place = write.place;
         let first = place.descriptor;
         let TypedPlace {
@@ -1390,20 +1416,31 @@ impl<'a> Emitter<'a> {
         let soffset = place
             .soffset
             .map_or("0u".to_string(), |sgpr| format!("ld({sgpr}u)"));
-        let lane = format!(
-            "uint got = typed_store({first}u, facts, {indexed}, {index}, add_pair(uint2({offset}, 0u), {}u), {soffset}, uint4({data}), turn == 1u);\nrefused = got != 0u ? {select_refused}u + got : 0u;\n",
-            place.offset
-        );
+        let each_lane = |writing: &str| {
+            each_unrefused_lane(&format!(
+                "uint got = typed_store({first}u, facts, {indexed}, {index}, add_pair(uint2({offset}, 0u), {}u), {soffset}, uint4({data}), {writing});\nrefused = got != 0u ? {select_refused}u + got : 0u;\n",
+                place.offset
+            ))
+        };
+        let (check, commit) = match self.stores {
+            true => (each_lane("false"), each_lane("true")),
+            false => (
+                format!(
+                    "[loop] for (uint turn = 0u; turn < 2u; turn++)\n{}",
+                    each_lane("turn == 1u")
+                ),
+                String::new(),
+            ),
+        };
         let exec = self.exec();
         let compute = format!(
-            "uint2 exec = {exec};\nuint word3 = ld({}u);\nuint facts = {facts};\nuint count = typed_channels(facts);\nbool in_order = {in_order};\nuint descriptor = {descriptor};\nrefused = !nonzero(exec) ? 0u : descriptor != 0u ? descriptor : facts == 0u ? {format_refused}u : count > {}u ? {channels_refused}u : in_order ? 0u : {select_refused}u;\n[loop] for (uint turn = 0u; turn < 2u; turn++)\n{}",
+            "uint2 exec = {exec};\nuint word3 = ld({}u);\nuint facts = {facts};\nuint count = typed_channels(facts);\nbool in_order = {in_order};\nuint descriptor = {descriptor};\nrefused = !nonzero(exec) ? 0u : descriptor != 0u ? descriptor : facts == 0u ? {format_refused}u : count > {}u ? {channels_refused}u : in_order ? 0u : {select_refused}u;\n{check}",
             first + 3,
             write.values,
-            each_unrefused_lane(&lane)
         );
         Body {
             compute,
-            commit: String::new(),
+            commit,
             refusals,
         }
     }
@@ -1434,12 +1471,10 @@ impl<'a> Emitter<'a> {
         };
         let out = if signed { "signed_old" } else { "old" };
         let mut text = format!("\n{declaration}\n{{\n{old}");
-        for (n, (region, buffer)) in written_regions(self.regions).enumerate() {
-            let other = if n == 0 { "" } else { "else " };
-            text += &format!(
-                "{other}if (place.y == {region})\n{{\n{buffer}.{method}(place.x * DWORD_BYTES, {value}, {out});\n}}\n"
-            );
-        }
+        let written = written_regions(self.regions, self.stores);
+        text += &region_branches(&written, false, |buffer| {
+            format!("{buffer}.{method}(place.x * DWORD_BYTES, {value}, {out});\n")
+        });
         text += &format!("return {given};\n}}\n");
         self.tables += &text;
         name
@@ -1654,8 +1689,7 @@ impl<'a> Emitter<'a> {
         let mut before = String::new();
         let by_quad = access.op.writes() && self.holds_quads();
         if by_quad {
-            refusals.push(HELPER_STORE);
-            before = "if ((exec.x & ~covered) != 0u)\n{\nrefused = 1u;\n}\n".to_string();
+            before = helper_stop(&mut refusals);
         }
         if let Some(sampler) = access.sampler {
             refusals.push(SAMPLER_FORM);
@@ -1915,7 +1949,7 @@ impl<'a> Emitter<'a> {
             _ => {}
         }
         if by_quad {
-            commit.insert_str(0, "exec.x &= own_lanes;\n");
+            commit.insert_str(0, OWN_LANES_ALONE);
         }
         Some(Body {
             compute: format!("uint2 exec = {exec};\nif (nonzero(exec))\n{{\n{before}}}\n"),
@@ -3326,6 +3360,18 @@ refused = {not_launched};
     };
     (tables, compute, commit)
 }
+
+/// The test that stops a write of a pixel's wave of its quad, by the last of
+/// `refusals`, added here: a lane is active that the host does not cover.
+fn helper_stop(refusals: &mut Vec<Refusal>) -> String {
+    refusals.push(HELPER_STORE);
+    let number = refusals.len();
+    format!("if ((exec.x & ~covered) != 0u)\n{{\nrefused = {number}u;\n}}\n")
+}
+
+/// What leaves such a write to the pixel's own lane: each of the quad's
+/// pixels runs the whole wave.
+const OWN_LANES_ALONE: &str = "exec.x &= own_lanes;\n";
 
 /// What the compare `name` asks: its condition and type.
 fn compared(name: &str) -> Option<&str> {

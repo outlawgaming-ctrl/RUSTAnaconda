@@ -1,10 +1,11 @@
 //! Pixels that store to images and count in them (docs/shader-draw-form.md
-//! §12.4 step 124), drawn twice over by a triangle whose inside is known:
-//! the images, the target and the stops are as the interpreter's waves of the
-//! covered pixels leave them.
+//! §12.4 step 124), and do so in a buffer too (step 138), drawn twice over by
+//! a triangle whose inside is known: the images, the buffer, the target and
+//! the stops are as the interpreter's waves of the covered pixels leave them.
 
 use super::super::image::bound;
 use super::*;
+use anaconda_shader::give_written;
 use anaconda_wave::image::{Texture, FORMAT_32_UINT, SEL_0, SEL_1, SEL_X};
 use anaconda_wave::launch::HELPER_STORE;
 
@@ -48,6 +49,35 @@ const WRITES: &[u32] = &[
     0xf020_1108, 0x0001_0402, // image_store v4, v[2:3], s[4:11] dmask:0x1 unorm
     0xf044_1108, 0x0003_0702, // image_atomic_add v7, v[2:3], s[12:19] dmask:0x1 unorm
 ];
+/// A buffer of 4-byte records over the memory's piece [`BUFFER_PIECE`]: v4
+/// stored in the pixel's own record, its place a byte each in another of its
+/// own, 1 added to one dword of them all, v4 kept in its row's if less, and
+/// v4 loaded back from the first.
+#[rustfmt::skip]
+const BUFFER: &[u32] = &[
+    0xbe98_03ff, 0x0000_0800, // s_mov_b32 s24, 0x800
+    0xbe99_03ff, 0x0004_0002, // s_mov_b32 s25, 0x40002
+    0xbe9a_03ff, PIECE as u32, // s_mov_b32 s26, 192
+    0xbe9b_03ff, 0x1103_cfac, // s_mov_b32 s27, 0x1103cfac
+    0xd746_0009, 0x0409_0703, // v_lshl_add_u32 v9, v3, 3, v2
+    0x7e0e_0281, // v_mov_b32_e32 v7, 1
+    0xe070_2000, 0x8006_0409, // buffer_store_dword v4, v9, s[24:27], 0 idxen
+    0x7e14_0302, // v_mov_b32_e32 v10, v2
+    0x7e16_0303, // v_mov_b32_e32 v11, v3
+    0x7e18_0281, // v_mov_b32_e32 v12, 1
+    0x7e1a_0309, // v_mov_b32_e32 v13, v9
+    0xe01c_2100, 0x8006_0a09, // buffer_store_format_xyzw v[10:13], v9, s[24:27], 0 idxen offset:256
+    0xe0c8_0200, 0x8006_0700, // buffer_atomic_add v7, off, s[24:27], 0 offset:512
+    0xe0d8_2208, 0x8006_0403, // buffer_atomic_umin v4, v3, s[24:27], 0 idxen offset:520
+    0xe030_2000, 0x8006_0409, // buffer_load_dword v4, v9, s[24:27], 0 idxen
+    0xbf8c_3f70, // s_waitcnt vmcnt(0)
+];
+/// The dwords of each piece of the memory where [`BUFFER`] runs, and the piece
+/// its records are, from [`MEMORY_BASE`] on.
+const PIECE: usize = 192;
+const BUFFER_PIECE: usize = 3;
+/// The dword of that piece every pixel adds 1 to.
+const COUNTED: usize = 128;
 /// v4 as a float the pixel's colour.
 #[rustfmt::skip]
 const COLOUR: &[u32] = &[
@@ -71,8 +101,9 @@ enum End {
     HelperActive,
 }
 
-/// The program that ends as `end`; `by_quad`, it reads the pixel across.
-fn program(by_quad: bool, end: End) -> Vec<u32> {
+/// The program that ends as `end`; `by_quad`, it reads the pixel across, and
+/// where it `stores` it writes its [`BUFFER`] first.
+fn program(by_quad: bool, end: End, stores: bool) -> Vec<u32> {
     let (before, across) = match by_quad {
         true => (WITH_HELPERS, [PLACE, ACROSS].concat()),
         false => (&[][..], PLACE.to_vec()),
@@ -86,7 +117,10 @@ fn program(by_quad: bool, end: End) -> Vec<u32> {
         End::Stopped => (&[][..], STOPPED),
         End::Drawn | End::HelperActive => (&[][..], &[][..]),
     };
-    let parts = [before, &across, covered, WRITES, killed, COLOUR, stopped];
+    let buffer = if stores { BUFFER } else { &[] };
+    let parts = [
+        before, &across, covered, buffer, WRITES, killed, COLOUR, stopped,
+    ];
     [&parts.concat()[..], &[ENDPGM]].concat()
 }
 
@@ -120,10 +154,12 @@ fn images() -> [Image; IMAGES] {
     })
 }
 
-/// What a draw leaves: the images' texels, the target's pixels, and the
-/// stops with the pixels each stopped.
+/// What a draw leaves: the images' texels, the dwords of the memory's piece
+/// that holds the buffer, the target's pixels, and the stops with the pixels
+/// each stopped.
 type Leaves = (
     Vec<Vec<[u32; CHANNELS]>>,
+    Vec<u32>,
     Vec<[u32; CHANNELS]>,
     Vec<(DrawStop, u32)>,
 );
@@ -133,15 +169,16 @@ fn parameters(side: f32) -> [[u32; CHANNELS]; 3] {
     [[0.0; 2], [0.0, side], [side, 0.0]].map(|[x, y]| [x.to_bits(), y.to_bits(), 0, 0])
 }
 
-/// What the interpreter's waves of `size` leave of `program` run twice for
+/// What the interpreter's waves of `form` leave of `program` run twice for
 /// each pixel of [`corner`]`(side)`, in a wave of its quad or of its own.
 /// `tested` pixels are rejected by the title's tests after they ran.
 fn interpreted(
-    (program, size): (&[u32], Wave),
+    (program, form): (&[u32], Form),
     memory: &Memory,
     (by_quad, side, tested): (bool, f32, bool),
 ) -> Leaves {
-    let mut images = images();
+    let size = form.size;
+    let (mut images, mut memory) = (images(), memory.clone());
     let mut colours = vec![[CLEAR.to_bits(); CHANNELS]; (SIZE * SIZE) as usize];
     let mut stops: Vec<(DrawStop, u32)> = Vec::new();
     let (step, lanes): (u32, &[(u32, u32)]) = match by_quad {
@@ -165,9 +202,11 @@ fn interpreted(
             .map(|[x, y]| [*y, *x].map(|at| (centre(at) / side).to_bits()));
         let barycentrics: Vec<_> = barycentrics.collect();
         let given = (parameters(side), &images[..]);
-        let mut wave = quad::launched_with(size, memory, PRIM_MASK, &barycentrics, exec, given);
+        let mut wave = quad::launched_with(size, &memory, PRIM_MASK, &barycentrics, exec, given);
+        wave.stores = form.stores;
         let ran = wave.run(&program_of(program, size), u64::from(STEP_LIMIT));
         images.clone_from_slice(&wave.images);
+        memory.clone_from(&wave.memory);
         if let Err(why) = ran {
             let why = DrawStop::Program(Stop::Program(why));
             match stops.iter_mut().find(|(of, _)| *of == why) {
@@ -188,17 +227,33 @@ fn interpreted(
         }
     }
     let texels = images.iter().map(|image| image.texels.to_vec()).collect();
-    (texels, colours, stops)
+    (texels, buffer_piece(&memory), colours, stops)
 }
 
-/// What this proves, of waves of `size` and entries `wide` or not ([`given`]),
-/// over [`corner`]`(side)`: each covered pixel writes its texels once a
+/// The dwords of `memory` its buffer lies in, and none where it has none.
+fn buffer_piece(memory: &Memory) -> Vec<u32> {
+    let mut pieces = memory.dwords.chunks_exact(PIECE);
+    pieces.nth(BUFFER_PIECE).map_or(Vec::new(), <[u32]>::to_vec)
+}
+
+/// What the tests draw through: waves of a size, and entries wide or not
+/// ([`given`]), which, wide, may store to memory.
+#[derive(Clone, Copy)]
+struct Form {
+    size: Wave,
+    wide: bool,
+    stores: bool,
+}
+
+/// What this proves, of entries of `form` over [`corner`]`(side)`: each covered
+/// pixel writes its texels, and its dwords where it stores, once a
 /// triangle, whether it runs alone or each of its quad's pixels runs the
 /// quad's wave; it does so though the depth test rejects it after
 /// (`Hatch::PixelStoreDepthAssumed`), and though it is then discarded or
 /// stops; and a quad with a helper active at the write writes nothing and
 /// stops by name.
-fn writes_as_interpreted((size, wide): (Wave, bool), side: f32, ends: &[End]) {
+fn writes_as_interpreted(form: Form, side: f32, ends: &[End]) {
+    let Form { size, wide, stores } = form;
     let _turn = turn();
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
@@ -206,6 +261,7 @@ fn writes_as_interpreted((size, wide): (Wave, bool), side: f32, ends: &[End]) {
     let launch = LaneLaunch {
         wave: size,
         wide,
+        stores,
         ..PIXEL_LAUNCH
     };
     let mut rejecting = OPAQUE;
@@ -217,7 +273,7 @@ fn writes_as_interpreted((size, wide): (Wave, bool), side: f32, ends: &[End]) {
         // A pixel alone has no helper active here.
         .filter(|case| *case != (false, End::HelperActive));
     for (by_quad, end) in cases {
-        let words = program(by_quad, end);
+        let words = program(by_quad, end, stores);
         let narrow = program_of(&words, size);
         let alone = lower_lane_with(&narrow, STEP_LIMIT, launch);
         assert_eq!(alone.needs_quad(), by_quad, "{end:?}");
@@ -238,6 +294,12 @@ fn writes_as_interpreted((size, wide): (Wave, bool), side: f32, ends: &[End]) {
         for (at, image) in T_AT.into_iter().zip(images()) {
             memory.dwords[at..at + 8].copy_from_slice(&image.t);
         }
+        if stores {
+            let filled =
+                (memory.dwords.len()..PIECE * COMPUTE_REGIONS).map(|n| 0x5eed_0000 + n as u32);
+            memory.dwords.extend(filled);
+        }
+        let before = buffer_piece(&memory);
         let (head, regions) = (sampling_head(&memory), given(&memory, wide));
         let twice = [indices, indices].concat();
         let mut draw = draw;
@@ -248,6 +310,17 @@ fn writes_as_interpreted((size, wide): (Wave, bool), side: f32, ends: &[End]) {
             let held = textures.to_vec();
             draw = draw.given(&gpu, &vs, (&head, &regions), &words_of, (heap, held));
             draw.memory = uploaded_each(&gpu, &regions);
+            if stores {
+                // The pieces are given last first.
+                let region = COMPUTE_REGIONS - 1 - BUFFER_PIECE;
+                assert_eq!(regions[region].dwords, before);
+                let mut block = block(&vs, (&head, &regions), regions.len());
+                give_written(&mut block, Some(region));
+                give_images(&mut block, 1, &[], &words_of.map(Some));
+                draw.launch = uploaded(gpu.device(), &block);
+                draw.memory[region] = uploaded(gpu.device(), &[STALE; PIECE]);
+                draw.written = Some(Counter::filled(gpu.device(), &before));
+            }
             let drawn = draw.triangles(&gpu, &twice, state);
             let tally = HatchTally::new();
             assert_eq!(vs.draw_outcome(&drawn.vertex_stops, &tally), []);
@@ -258,24 +331,26 @@ fn writes_as_interpreted((size, wide): (Wave, bool), side: f32, ends: &[End]) {
                 texels.map(|[n]: [u32; 1]| [n, 0, 0, 0]).collect()
             });
             let stops = ps.draw_outcome(&drawn.pixel_stops, &tally);
-            let left: Leaves = (texels.collect(), drawn.pixels, stops);
+            let dwords = draw.written.as_ref().map_or(Vec::new(), Counter::read);
+            let left: Leaves = (texels.collect(), dwords, drawn.pixels, stops);
             let how = (by_quad, side, tested);
-            let want = interpreted((&words, size), &memory, how);
+            let want = interpreted((&words, form), &memory, how);
             let name = format!("{end:?}, by quad {by_quad}, rejected {tested}");
-            assert_eq!(left.2, want.2, "{name}: the stops");
+            assert_eq!(left.3, want.3, "{name}: the stops");
             for (n, (left, want)) in left.0.iter().zip(&want.0).enumerate() {
                 assert_eq!(left, want, "{name}: image {n}");
             }
-            assert_eq!(left.1, want.1, "{name}: the target");
-            check_case(&want, (by_quad, end, tested), side);
+            assert_eq!(left.1, want.1, "{name}: the buffer");
+            assert_eq!(left.2, want.2, "{name}: the target");
+            check_case(&before, &want, (by_quad, end, tested), side);
         }
     }
 }
 
 /// That the interpreter's own `leaves` are what the case is of, so that the
-/// comparison shows it.
-fn check_case(leaves: &Leaves, (by_quad, end, tested): (bool, End, bool), side: f32) {
-    let (texels, colours, stops) = leaves;
+/// comparison shows it, the buffer's piece having held `held`.
+fn check_case(held: &[u32], leaves: &Leaves, (by_quad, end, tested): (bool, End, bool), side: f32) {
+    let (texels, dwords, colours, stops) = leaves;
     let before = images();
     let changed = |n: usize| {
         let texels = texels[n].iter().zip(before[n].texels.iter());
@@ -300,7 +375,19 @@ fn check_case(leaves: &Leaves, (by_quad, end, tested): (bool, End, bool), side: 
         }
         _ => (covered, 0),
     };
-    assert_eq!([changed(0), changed(1), stopped], [writes, writes, stop]);
+    let left = [changed(0), changed(1), stopped];
+    assert_eq!(left, [writes, writes, stop], "{end:?}: {stops:?}");
+    if !held.is_empty() {
+        let changed = |at: std::ops::Range<usize>| {
+            let dwords = at.filter(|&n| dwords[n] != held[n]);
+            dwords.count() as u32
+        };
+        // A record of each way a pixel stores, and once a triangle the count.
+        let pixels = (SIZE * SIZE) as usize;
+        assert_eq!([changed(0..pixels), changed(pixels..COUNTED)], [writes; 2]);
+        assert_eq!(dwords[COUNTED], held[COUNTED] + 2 * writes);
+        assert!(changed(COUNTED + 1..PIECE) > 0);
+    }
     let draws = matches!(end, End::Drawn | End::HelperActive) && !tested;
     assert_eq!(drawn, if draws { writes } else { 0 });
 }
@@ -314,10 +401,21 @@ const PART: f32 = SIZE as f32 + 0.25;
 
 /// The programs that write for each covered pixel.
 const WRITING: [End; 3] = [End::Drawn, End::Discarded, End::Stopped];
-/// What the tests draw through: waves of each size, and narrow entries or wide
-/// ones.
-const NARROW: (Wave, bool) = (Wave::Wave64, false);
-const WIDE: (Wave, bool) = (Wave::Wave32, true);
+const NARROW: Form = Form {
+    size: Wave::Wave64,
+    wide: false,
+    stores: false,
+};
+const WIDE: Form = Form {
+    size: Wave::Wave32,
+    wide: true,
+    stores: false,
+};
+const STORING: Form = Form {
+    size: Wave::Wave64,
+    stores: true,
+    ..WIDE
+};
 
 #[test]
 fn pixels_write_images_as_the_interpreter_does() {
@@ -340,7 +438,18 @@ fn wide_pixels_of_quads_covered_in_part_write_images_as_the_interpreter_does() {
 }
 
 #[test]
+fn drawn_pixels_write_a_buffer_as_the_interpreter_does() {
+    writes_as_interpreted(STORING, PART, &[End::Drawn]);
+}
+
+#[test]
+fn discarded_and_stopped_pixels_write_a_buffer_as_the_interpreter_does() {
+    writes_as_interpreted(STORING, PART, &[End::Discarded, End::Stopped]);
+}
+
+#[test]
 fn a_quad_that_writes_with_a_helper_active_writes_nothing_and_is_counted() {
-    writes_as_interpreted(NARROW, PART, &[End::HelperActive]);
-    writes_as_interpreted(WIDE, PART, &[End::HelperActive]);
+    for form in [NARROW, WIDE, STORING] {
+        writes_as_interpreted(form, PART, &[End::HelperActive]);
+    }
 }

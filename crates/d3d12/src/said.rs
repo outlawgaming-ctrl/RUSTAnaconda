@@ -343,9 +343,9 @@ pub enum Said {
     /// A draw or dispatch whose arguments were refused, and which check
     /// refused them (docs/shader-draw-form.md §12.4 step 38).
     Arguments(Subject, ArgumentsRefusal),
-    /// A description whose vertices store to a region of title memory the
-    /// draw could not be given to write (docs/shader-draw-form.md §12.4 step
-    /// 130): its first such draw only.
+    /// A description whose vertices or pixels store to a region of title
+    /// memory the draw could not be given to write (docs/shader-draw-form.md
+    /// §12.4 steps 130 and 138): its first such draw only.
     WrittenNotGiven(usize),
     /// An image a draw's or dispatch's program names and was not given
     /// (docs/shader-draw-form.md §12.4 step 87), once for each such image.

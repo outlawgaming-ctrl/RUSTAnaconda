@@ -203,25 +203,29 @@ pub enum Hatch {
     /// of them reads, whether or not its S# and T# leave anything to choose.
     /// Removed when the console's rules are established.
     SampleFootprintAssumed,
-    /// A draw whose pixel program stores to an image, or counts in one,
-    /// under a depth, stencil or depth bounds test that may reject its
-    /// pixel (docs/shader-draw-form.md §12.4 step 124): the host tests after
+    /// A draw whose pixel program stores to an image or a buffer, or counts
+    /// in one, under a depth, stencil or depth bounds test that may reject its
+    /// pixel (docs/shader-draw-form.md §12.4 steps 124 and 138): the host tests after
     /// the program, so a rejected pixel's store is kept, and which of the
     /// two comes first on the console is a field of the program's record
     /// whose reading no run has checked. Counted once for each such made
     /// draw, whether or not a pixel was rejected. Removed when the field is
     /// read and the host's entry follows it.
     PixelStoreDepthAssumed,
-    /// A draw whose vertex program was given a region of title memory to
-    /// store to (docs/shader-draw-form.md §12.4 step 130). How often the
-    /// host runs a vertex, and in what order, is its own choice, as it is
-    /// the console's, so a store of more than a value the vertex alone
-    /// makes may differ; and the host reads the same bytes through another
-    /// buffer in the draw's other stages and in its index buffer, where
-    /// D3D12 says nothing of which of the two a read sees. Counted once for
-    /// each such made draw, whether or not a vertex stored. Removed when
-    /// the title's programs are shown to store nothing either can change.
-    VertexStoreAssumed,
+    /// A draw whose vertex or pixel program was given a region of title
+    /// memory to store to (docs/shader-draw-form.md §12.4 steps 130 and
+    /// 138). How often the host runs a vertex, and in what order it runs
+    /// vertices or pixels, is its own choice, as it is the console's, so
+    /// stores that meet may leave something else, and a typed store of
+    /// channels narrower than a dword that meets another a mix of both. A
+    /// pixel run with its quad stores its own dwords alone, so what it then
+    /// loads may lack what the quad's others stored. And the host reads the
+    /// same bytes through another buffer in the draw's other stages and in
+    /// its index buffer, where D3D12 says nothing of which of the two a read
+    /// sees. Counted once for each such made draw, whether or not a lane
+    /// stored. Removed when the title's programs are shown to store and load
+    /// nothing these can change.
+    DrawStoreAssumed,
     /// A result of an occlusion query written for the title as not known
     /// (docs/shader-draw-form.md §12.4 steps 126 and 136), one for each: a
     /// draw of the query was not made, reached a shader stop or may have read
@@ -427,7 +431,7 @@ pub enum Hatch {
     ComputeLaunchAssumed,
     /// The host replayer submitted the work it had recorded so far in an
     /// execute and waited for it to run, so an indirect argument a made
-    /// dispatch, or a made draw's vertices, may have written could be read
+    /// dispatch, or a made draw's stores, may have written could be read
     /// on the CPU (compute replay plan C6). A real wait, not a skipped one:
     /// it is counted because it splits the execute's host work and costs frame
     /// time. Counted once per wait. Removed by a host `ExecuteIndirect`
@@ -682,7 +686,7 @@ pub enum Hatch {
     /// views.
     TwinNotWatched,
     /// A title region that is read as for `TwinSpilled` and that a dispatch,
-    /// or a draw whose vertices store, is given as a region to write, or a
+    /// or a draw that stores, is given as a region to write, or a
     /// value write names, so it keeps the in-place
     /// path with `ANACONDA_VRAM_TWINS` on: a twin the GPU writes needs the
     /// tracked readback of design §2.3 (§12.4 step 67.5). A twin made
@@ -875,7 +879,7 @@ impl Hatch {
         Hatch::TextureLoadAssumed,
         Hatch::SampleFootprintAssumed,
         Hatch::PixelStoreDepthAssumed,
-        Hatch::VertexStoreAssumed,
+        Hatch::DrawStoreAssumed,
         Hatch::QueryResultUnknown,
         Hatch::StubReturned,
         Hatch::FrameDropped,

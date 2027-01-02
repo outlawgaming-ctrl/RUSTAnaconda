@@ -5,7 +5,6 @@
 //! to it.
 
 use super::*;
-use anaconda_wave::image::BufferSite;
 use std::sync::atomic::AtomicBool;
 
 /// A vertex program that reads its vertex as [`VERTEX_FROM_SGPRS`] does,
@@ -36,7 +35,11 @@ pub(super) const STORES_VERTEX: &[u32] = &[
 /// buffer that holds the V#.
 const LOADED_AT: usize = 9;
 const THROUGH_BUFFER: [u32; 2] = [0xf428_0102, 0xfa00_0000];
-const TABLE_SGPR: u8 = 14;
+/// Table 1's low half, as those programs take it.
+pub(super) const TABLE: Source = Source {
+    first: 14,
+    kind: SourceKind::Table { parameter: 1 },
+};
 pub(super) const STORED_STRIDE: u32 = 16;
 
 /// The descriptions: [`STORES_VERTEX`] with [`COLOUR_PIXEL`], the rows of
@@ -55,12 +58,12 @@ const COLOUR_AT: usize = 0x800;
 const CONSTANTS_AT: usize = 0x900;
 /// The argument three vertices store in their buffer, as the second vertex's
 /// x, y and depth: [`STORED_GROUPS`] groups.
-const STORED_GROUPS: u32 = 4;
+pub(super) const STORED_GROUPS: u32 = 4;
 const ARGUMENTS_AT: usize = SCENE_AT - VERTEX_BYTES as usize * 3;
 
 /// The draw descriptions, [`counts`]' program, and whether the host served
 /// the title's last views.
-struct Served(DrawsAndCounts<Counts>, Arc<AtomicBool>);
+pub(super) struct Served(DrawsAndCounts<Counts>, Arc<AtomicBool>);
 
 impl Descriptions for Served {
     fn make(
@@ -80,67 +83,57 @@ impl Descriptions for Served {
     }
 }
 
-fn descriptions(served: &Arc<AtomicBool>) -> Served {
+/// The launch of a draw whose rows name root view 0, table 1 and `sources`.
+pub(super) fn launched(sources: &[Source]) -> Result<&'static SgprLaunch, LaunchRefusal> {
+    let view = Source {
+        first: PAIR_FIRST,
+        kind: SourceKind::View { parameter: 0 },
+    };
+    let launch = SgprLaunch {
+        sources: [&[view, TABLE], sources].concat(),
+        prim_mask_sgpr: Some(USER_SGPRS as u8),
+    };
+    Ok(Box::leak(Box::new(launch)))
+}
+
+fn descriptions() -> Listed<'static> {
     let stores = LaneLaunch {
         stores: true,
         ..WIDE_LANE
     };
     let (head, tail) = STORES_VERTEX.split_at(LOADED_AT);
     let through = [head, &THROUGH_BUFFER, tail].concat();
-    let [(vs, written), (through, written_through)] = [STORES_VERTEX, &through].map(|program| {
-        let vs = lower_lane_with(program, STEP_LIMIT, stores);
-        let written = vs.written().expect("a store").clone().expect("its base");
-        let written: &'static BufferSite = Box::leak(Box::new(written));
-        (vs, written)
-    });
-    let table = |first, parameter| Source {
-        first,
-        kind: SourceKind::Table { parameter },
+    let [vs, through] =
+        [STORES_VERTEX, &through].map(|program| lower_lane_with(program, STEP_LIMIT, stores));
+    let colours = Source {
+        first: COLOUR_TABLE_SGPR,
+        kind: SourceKind::Table {
+            parameter: COLOUR_TABLE,
+        },
     };
-    let launched = |sources: &[Source]| {
-        let view = Source {
-            first: PAIR_FIRST,
-            kind: SourceKind::View { parameter: 0 },
-        };
-        let launch = SgprLaunch {
-            sources: [&[view, table(TABLE_SGPR, 1)], sources].concat(),
-            prim_mask_sgpr: Some(USER_SGPRS as u8),
-        };
-        Ok(&*Box::leak(Box::new(launch)))
-    };
-    let colours = table(COLOUR_TABLE_SGPR, COLOUR_TABLE);
     let wide = |pixel| lower_lane_with(pixel, STEP_LIMIT, WIDE_LANE);
-    let in_colour = |vs, written| DrawPipeline {
+    let in_colour = |vs| DrawPipeline {
         launch: launched(&[colours]),
         table_slots: [&[(1, 0)], &[(COLOUR_TABLE, 0)]],
-        written: Some(written),
         ..pipeline_with(vs, &wide(COLOUR_PIXEL))
     };
     let alone = DrawPipeline {
         launch: launched(&[]),
-        written: Some(written),
         ..pipeline_with(&vs, &wide(PIXEL_SHAPE))
     };
     let fetches = described().pipelines[FETCHES];
-    let draws = Listed {
-        pipelines: vec![
-            in_colour(&vs, written),
-            alone,
-            fetches,
-            in_colour(&through, written_through),
-        ],
+    Listed {
+        pipelines: vec![in_colour(&vs), alone, fetches, in_colour(&through)],
         asked: AtomicUsize::new(0),
-    };
-    Served(DrawsAndCounts(draws, counts()), served.clone())
+    }
 }
 
-/// A title of [`descriptions`], with the scene and its argument as vertices,
-/// a 0 count, and two commits above 4 GiB: the tables' and the one the
-/// vertices store to.
-struct Stored {
+/// A title with the scene and its argument as vertices, a 0 count, and two
+/// commits above 4 GiB: the tables' and the one its draws store to.
+pub(super) struct Stored {
     title: Option<Title>,
-    tables: Allocation,
-    target: Allocation,
+    pub(super) tables: Allocation,
+    pub(super) target: Allocation,
     served: Arc<AtomicBool>,
 }
 
@@ -153,9 +146,15 @@ impl Drop for Stored {
 
 impl Stored {
     fn new(gpu: &Arc<GpuContext>) -> Stored {
+        Stored::of(gpu, descriptions())
+    }
+
+    /// One whose descriptions are `draws`.
+    pub(super) fn of(gpu: &Arc<GpuContext>, draws: Listed<'static>) -> Stored {
         let served = Arc::new(AtomicBool::new(true));
-        let listed = [STORES_IN_COLOUR, STORES, FETCHES_STORED, STORES_THROUGH];
-        let title = Title::of(gpu, descriptions(&served), listed.into(), |dwords| {
+        let listed = (0..draws.pipelines.len()).collect();
+        let draws = Served(DrawsAndCounts(draws, counts()), served.clone());
+        let title = Title::of(gpu, draws, listed, |dwords| {
             dwords[SCENE_AT / 4..].copy_from_slice(&scene().dwords);
             let second = (ARGUMENTS_AT + VERTEX_BYTES as usize) / 4;
             dwords[second..][..3].copy_from_slice(&[STORED_GROUPS, 1, 1]);
@@ -176,7 +175,7 @@ impl Stored {
         stored
     }
 
-    fn title(&self) -> &Title {
+    pub(super) fn title(&self) -> &Title {
         self.title.as_ref().unwrap()
     }
 
@@ -186,9 +185,9 @@ impl Stored {
     }
 
     /// Writes the target's commit as it is before a draw, the colour in it,
-    /// and the tables, the vertices' naming the buffer at `buffer`, or for 0
-    /// one of no bytes.
-    fn fill(&self, buffer: u64) {
+    /// and the tables, the first two slots of table 1 each naming the buffer
+    /// at `buffer`, or for 0 one of no bytes.
+    pub(super) fn fill(&self, buffer: u64) {
         self.target.fill(UNTOUCHED);
         let colour = IMAGE_COLOUR.map(f32::to_bits);
         let at = self.target.address() + COLOUR_AT as u64;
@@ -198,13 +197,13 @@ impl Stored {
             0 => [0; DESCRIPTOR_BYTES],
             _ => raw_record(buffer, 48),
         };
-        write_table(self.tables.address(), &[record]);
+        write_table(self.tables.address(), &[record; 2]);
         write_table(self.colours(), &[raw_record(at, 16)]);
     }
 
     /// The target's dwords after [`Self::fill`] and a draw of the vertices
     /// of `vertices`, four dwords each, of which each stores three.
-    fn after(&self, vertices: &[u32]) -> Vec<u32> {
+    pub(super) fn after(&self, vertices: &[u32]) -> Vec<u32> {
         let mut dwords = vec![UNTOUCHED; ALLOCATION_BYTES / 4];
         dwords[COLOUR_AT / 4..][..4].copy_from_slice(&IMAGE_COLOUR.map(f32::to_bits));
         for (to, from) in dwords.chunks_exact_mut(4).zip(vertices.chunks_exact(4)) {
@@ -213,12 +212,12 @@ impl Stored {
         dwords
     }
 
-    fn dwords(&self) -> Vec<u32> {
+    pub(super) fn dwords(&self) -> Vec<u32> {
         dwords_at(self.target.address(), ALLOCATION_BYTES)
     }
 
     /// A draw of `description`'s three vertices, those at `vertices`.
-    fn draw(&self, description: usize, vertices: u64) -> Recording {
+    pub(super) fn draw(&self, description: usize, vertices: u64) -> Recording {
         self.list(description, vertices, &[DRAW])
     }
 
@@ -238,7 +237,7 @@ impl Stored {
     /// Adds to `list` an indirect dispatch of [`counts`]' program, which adds
     /// to the title's count, of the groups at `at`, an argument replay takes
     /// for the CPU's.
-    fn dispatch_indirect(&self, list: &mut Recording, at: u64) {
+    pub(super) fn dispatch_indirect(&self, list: &mut Recording, at: u64) {
         let count = self.title().host as u64 + COUNT_AT as u64;
         let bound = count_list(Some(count), [1; 3]);
         let (_, bind) = bound.commands().split_last().unwrap();
@@ -266,10 +265,10 @@ const DRAW: Command = Command::Draw {
 
 /// The draws made, those of them counted as stores assumed, the stops their
 /// shaders reached and the slots passed over.
-fn counted(executed: &Executed) -> (u64, u64, u64, u64) {
+pub(super) fn counted(executed: &Executed) -> (u64, u64, u64, u64) {
     (
         executed.draws_made,
-        executed.draws_vertex_store_assumed,
+        executed.draws_store_assumed,
         executed.stops_reached,
         executed.slots_in_no_commit,
     )
@@ -419,9 +418,14 @@ fn a_draw_not_given_its_vertices_buffer_is_made_and_stores_nothing() {
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
     let gpu = Arc::new(gpu);
-    let stored = Stored::new(&gpu);
+    assert_stores_only_when_given(&gpu, &Stored::new(&gpu), STORES);
+}
+
+/// That each draw of `description`, which stores to what table 1 names, is
+/// made, and where the buffer is not given stops and stores nothing.
+pub(super) fn assert_stores_only_when_given(gpu: &GpuContext, stored: &Stored, description: usize) {
     let title = stored.title();
-    let storing = stored.draw(STORES, title.address);
+    let storing = stored.draw(description, title.address);
     let clear = [CLEAR.to_bits(); CHANNELS];
     let untouched = stored.after(&[]);
     let target = stored.target.address();
@@ -437,7 +441,7 @@ fn a_draw_not_given_its_vertices_buffer_is_made_and_stores_nothing() {
         assert_eq!((made, assumed), (1, 0), "{name}: {executed:?}");
         assert_eq!(reached > 0, stops, "{name}: {executed:?}");
         assert!(stored.dwords() == untouched, "{name}");
-        let pixels = target_pixels(&gpu, title);
+        let pixels = target_pixels(gpu, title);
         let drawn = pixels.iter().any(|pixel| *pixel != clear);
         assert_eq!(drawn, !stops, "{name}");
     }

@@ -46,7 +46,7 @@ pub enum Use {
     /// A draw reads it (memory, second region or index buffer), or a
     /// dispatch by its table of learned commits.
     Read,
-    /// A dispatch, or a draw whose vertices store, is given it as a region
+    /// A dispatch, or a draw that stores, is given it as a region
     /// to write, or a value write names it.
     Write,
 }

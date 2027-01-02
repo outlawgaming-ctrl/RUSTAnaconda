@@ -19,6 +19,7 @@
 //! region.
 
 mod learned;
+mod pixel_store;
 mod vertex_store;
 
 use super::draw::{
@@ -101,6 +102,7 @@ use anaconda_shader::{
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::export::ColourFormat;
 use anaconda_wave::fetch::{Fetch, Format, Input, FLOAT_BYTES};
+use anaconda_wave::image::BufferSite;
 use anaconda_wave::memory::{Memory, RAW_BOUNDED, RAW_DWORDS};
 use anaconda_wave::mesh::MAX_VERTICES;
 use anaconda_wave::VGPRS;
@@ -295,7 +297,7 @@ fn pipeline_launched(vs: &Lowered, ps: &Lowered, pixel: &PixelLaunch) -> DrawPip
         interpolates: setup.is_some(),
         images: [images_of(vs), images_of(ps)],
         table_slots: [&[], &[]],
-        written: None,
+        written: [vs, ps].map(written_of),
         mesh: None,
     }
 }
@@ -305,6 +307,12 @@ fn pipeline_launched(vs: &Lowered, ps: &Lowered, pixel: &PixelLaunch) -> DrawPip
 fn learns(lowered: &Lowered) -> Option<&'static [usize]> {
     let slots = || &*not_given_stop_slots(lowered.stops()).leak();
     lowered.learns().then(slots)
+}
+
+/// Where the buffer `lowered` stores to is named, where it stores.
+fn written_of(lowered: &Lowered) -> Option<&'static BufferSite> {
+    let site = lowered.written()?.clone().expect("its base");
+    Some(Box::leak(Box::new(site)))
 }
 
 /// What links a pixel program's attribute 0 to what `vs` hands on.
@@ -398,7 +406,7 @@ fn mesh_pipeline_lowered(
         interpolates: false,
         images: [images_of(lowered), images_of(ps)],
         table_slots,
-        written: None,
+        written: [lowered, ps].map(written_of),
         mesh: Some(MeshPipeline {
             waves: super::shared(lowered.mesh_waves().unwrap()),
             wave_dwords: lowered.layout.wave_dwords(),

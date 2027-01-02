@@ -325,7 +325,8 @@ fn a_store_is_refused_in_a_read_only_wave_and_through_other_selects() {
     // A vertex's wave that stores to buffers writes no image either.
     read_only.stores = true;
     assert_eq!(refusal(run(&mut read_only, STORE)), store::READ_ONLY);
-    for refusal in [Wave64::refusal, Wave64::vertex_refusal] {
+    let storing = |inst: &_| Wave64::storing_refusal(inst, false);
+    for refusal in [Wave64::refusal, storing] {
         assert_eq!(refusal(&decoded(STORE)), Some(store::READ_ONLY));
     }
     assert_eq!(Wave64::writable_refusal(&decoded(STORE)), None);
