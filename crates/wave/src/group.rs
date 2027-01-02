@@ -227,6 +227,27 @@ mod tests {
         }
     }
 
+    /// What this proves (§12.4 step 133): the most waves a group has all
+    /// wait for each other, and each reads what another wrote.
+    #[test]
+    fn a_group_of_1024_threads_shares_its_lds_across_a_barrier() {
+        for (size, waves) in [(Wave::Wave64, 16), (Wave::Wave32, 32)] {
+            let form = GroupForm {
+                wave: size,
+                ..1024.into()
+            };
+            let mut group = Group::launch(&Wave64::new(), GROUP_SGPR, [7, 0, 0], form, 1024);
+            let ended = group.run(&exchange(true), STEP_LIMIT);
+            assert_eq!(ended, vec![Ok(6); waves]);
+            for (w, wave) in group.waves.iter().enumerate() {
+                for lane in 0..size.lanes() {
+                    let thread = size.lanes() * w + lane;
+                    assert_eq!(wave.vgpr(3, lane), (thread ^ 64) as u32, "thread {thread}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn every_thread_ors_a_flag_and_after_the_barrier_reads_the_union() {
         // 72 threads: a partial last wave of 8, which alone sets bit 4.

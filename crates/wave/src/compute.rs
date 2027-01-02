@@ -281,7 +281,15 @@ mod tests {
     #[test]
     fn a_groups_waves_of_32_lanes_hold_32_threads_each() {
         const NARROW: usize = 32;
-        for (threads, waves) in [(1, 1), (31, 1), (32, 1), (33, 2), (72, 3), (256, 8)] {
+        for (threads, waves) in [
+            (1, 1),
+            (31, 1),
+            (32, 1),
+            (33, 2),
+            (72, 3),
+            (256, 8),
+            (1024, 32),
+        ] {
             let form = GroupForm {
                 wave: Wave::Wave32,
                 ..threads.into()

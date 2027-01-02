@@ -334,9 +334,9 @@ pub enum ComputeForm {
     /// not read, or its threads a group or launch SGPR rows were not read as
     /// the plan reads them.
     Undescribed,
-    /// Its groups are more than one wave, or it reaches a barrier or LDS:
-    /// a group's waves share memory, which needs the group form (plan step
-    /// C8).
+    /// Its groups have more threads than a compute entry runs together
+    /// (docs/shader-draw-form.md §12.4 steps 35 and 133), which no D3D
+    /// compute shader's have.
     GroupShared,
 }
 

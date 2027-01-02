@@ -26,7 +26,7 @@
 //! [`Executed::dispatches_indirect_assumed`]. It is refused by name under
 //! no compute program
 //! ([`Unresolved::ComputeNotBound`]), one that has no entry
-//! ([`Unresolved::ComputeUndescribed`]) or whose group's waves share memory
+//! ([`Unresolved::ComputeUndescribed`]) or whose groups are too large
 //! ([`Unresolved::ComputeGroupShared`]; one of a program the owner named
 //! a partial writer whose writes are not known stales nothing, counted in
 //! [`Executed::group_shared_skipped`], docs/shader-draw-form.md §12.4 step
@@ -255,9 +255,8 @@ pub enum Unresolved {
     /// A dispatch of a compute program that has no compute entry
     /// ([`super::ComputeForm::Undescribed`], why logged once a program).
     ComputeUndescribed,
-    /// A dispatch of a compute program whose group's waves share memory
-    /// ([`super::ComputeForm::GroupShared`]): the group form is plan step
-    /// C8.
+    /// A dispatch of a compute program whose groups have more threads than
+    /// a compute entry runs together ([`super::ComputeForm::GroupShared`]).
     ComputeGroupShared,
     /// An indirect dispatch (slot 61 with a dispatch argument) whose group
     /// counts were not read: the queue found the argument's bytes outside
@@ -2357,8 +2356,8 @@ fn dispatch(
 /// The number of the compute program `bound` holds (compute replay plan
 /// C3), or why a dispatch under it cannot be decoded: none bound
 /// ([`Unresolved::ComputeNotBound`]), one that has no entry
-/// ([`Unresolved::ComputeUndescribed`]), one whose group's waves share
-/// memory ([`Unresolved::ComputeGroupShared`]).
+/// ([`Unresolved::ComputeUndescribed`]), one whose groups are too large
+/// ([`Unresolved::ComputeGroupShared`]).
 fn compute_program(bound: &Bound) -> Result<usize, Unresolved> {
     let compute = bound.compute.ok_or(Unresolved::ComputeNotBound)?;
     match compute.form {

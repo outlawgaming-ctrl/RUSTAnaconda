@@ -24,7 +24,8 @@
 //! dimensions, launch and run each thread as the interpreter does
 //! (§12.4 step 82).
 //! Passes of groups of one to eight waves of 32 lanes, by FXC and by DXC,
-//! leave what the interpreter does (§12.4 step 88).
+//! leave what the interpreter does (§12.4 step 88), and so do groups of 1,024
+//! threads in waves of each size (step 133).
 
 use super::{compile, run_writing, turn, wide_root_signature};
 use crate::corpus::compute::{
@@ -606,9 +607,9 @@ fn a_group_pass_compiled_by_dxc_leaves_what_the_group_interpreter_does() {
     });
 }
 
-/// Checks WARP passes of groups in waves of 32 lanes ([`narrow_passes`])
-/// against the interpreter's (§12.4 step 88), each entry compiled by
-/// `compile`.
+/// Checks WARP passes of groups in waves of 32 lanes, and of the most threads
+/// ([`narrow_passes`]), against the interpreter's (§12.4 steps 88 and 133),
+/// each entry compiled by `compile`.
 fn narrow_passes_as_interpreted(gpu: &GpuContext, compile: impl Fn(&str) -> Vec<u8>) {
     for (program, form, groups) in narrow_passes() {
         let lowered = lower_compute_sized(program, form.wave, COMPUTE_REGIONS_FIRST, STEP_LIMIT);

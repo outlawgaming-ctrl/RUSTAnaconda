@@ -4143,8 +4143,8 @@ compute, and drawn from what the waves exported.
     guest group with one thread a host group, so no host sync intrinsic
     is used. One fixed schedule on both sides: the lowered form matches
     the interpreter bit for bit even for a program that races between
-    barriers. A group of up to four waves (`COMPUTE_GROUP_WAVES`) is
-    made; a larger one is still refused `GroupShared` (a `shortcut:`).
+    barriers. A group of up to four waves (`COMPUTE_GROUP_WAVES`; sixteen
+    since step 133) is made; a larger one is refused `GroupShared`.
     **Launch:** wave `w` of a group gets EXEC from the threads left for
     it and `v0 = 64 * w + lane` (`compute::launch_wave`), under the
     assumed launch `ComputeLaunchAssumed` already counts; its state is
@@ -4176,7 +4176,7 @@ compute, and drawn from what the waves exported.
     through `compute_waves`. The corpus runs it, and a wave it leaves at a
     barrier reads as the interpreter's refusal of a barrier in a wave
     alone that may write (`Lowered::outcome`). `ANACONDA_PARTIAL_WRITERS` and
-    `GroupSharedPassSkipped` stay for groups past four waves, deleted in
+    `GroupSharedPassSkipped` stay for groups past those waves, deleted in
     the step after a run shows the hatch at 0.
 
     Proof: compiled and unit tested (each of the seven forms with its
@@ -8355,11 +8355,11 @@ compute, and drawn from what the waves exported.
     is not the record's, one that asks for scratch memory's offset or the
     group's size in an SGPR, one of the undefined count of thread numbers
     (all `ComputeUndescribed`; none of the 2,682 has one); until step 88, a
-    group of more than one dimension whose record is marked as of waves of 32
-    lanes (`ComputeUndescribed`, 225 programs, 108 of them among the scene's
-    348); a group of more than 256 threads (`ComputeGroupShared`, 54
-    programs, as before); a dispatch of more than 131,072 groups in all
-    (`ComputeGroups`). No switch and no new hatch.
+    group of more than one dimension whose record is marked as of waves of
+    32 lanes (`ComputeUndescribed`, 225 programs, 108 of them among the
+    scene's 348); a group of more than 256 threads (`ComputeGroupShared`, 54
+    programs, as before, until step 133); a dispatch of more than 131,072
+    groups in all (`ComputeGroups`). No switch and no new hatch.
 
     **The mark of 32 lanes** is the low half of the dword at +0x14: 0x20 in
     1,531 of the 2,682 records and 0 in the rest. Each of the 551 programs
@@ -8927,8 +8927,8 @@ compute, and drawn from what the waves exported.
     or primitive entry runs waves of 64 lanes alone, so none is made of a
     record marked with anything but 0, or the 4 that a vertex record which
     calls a fetch holds there: 337 of run 334's 7,848 such records hold that
-    4 and the rest 0, so none is refused. Still refused are the 6 marked
-    programs of more than 256 threads a group.
+    4 and the rest 0, so none is refused. Still refused, until step 133, are
+    the 6 marked programs of more than 256 threads a group.
 
     **The mark is a correlation.** No document names the field. Each of the
     551 compute programs of run 334 seen to stop at a 32-bit EXEC operation
@@ -11574,3 +11574,38 @@ compute, and drawn from what the waves exported.
      `modifier not applied: op_sel`, `abs` or `neg`. If so, dump it
      (`ANACONDA_DUMP_COMPUTE`) and read bits 8 to 14 of each dword 0xd777....
      and 0xd778...., and bits 29 to 31 of the dword after it.
+
+133. Built, compute groups of up to 1,024 threads, the most Direct3D lets a
+     group have, where 256 was the most. 54 of run 334's 2,682 compute programs
+     have more than 256, 6 of them marked as of waves of 32 lanes, and 11 of
+     them are among the 971 its scene asked for: 94, 155, 158, 211, 811, 2339
+     and 2678 (1024, 1, 1), 234 (32, 32, 1), 812 (256, 2, 1), 1228 (8, 8, 8) and
+     2382.
+
+     The form is the one of step 35: one host thread runs each wave of the
+     group in turn from barrier to barrier. `COMPUTE_GROUP_WAVES` is 16 waves of
+     64 lanes, or 32 of 32, in place of 4, and nothing else changed: the text
+     of every program of up to 256 threads is the same. No switch and no new
+     hatch.
+
+     **Limits.** A group of 1,024 threads is one thread to the card, so it runs
+     in series what the console runs in parallel. How long that takes is not
+     measured on a card; a pass of many such groups may take longer than the
+     driver waits. The state of a dispatch's waves is kept in one buffer, whose
+     size grows with the waves of a group: one of the most groups a pass runs
+     takes about 14 MB for a program of 24 VGPRs and about 130 MB for one of
+     256. `ANACONDA_PARTIAL_WRITERS` and `GroupSharedPassSkipped` stay for
+     groups of more threads, which Direct3D has none of: both go once a run
+     shows the count at 0.
+
+     **Proof:** unit tests without the game: groups of each shape above in waves
+     of both sizes, and the first count past 1,024 refused; 16 waves that share
+     what each stored across a barrier, in the interpreter; and that pass in
+     waves of both sizes, its text against the interpreter's. On a software
+     adapter in a container, compiled by FXC and by DXC, it leaves the
+     interpreter's bits. Each rule was seen failing when taken out. Not run on
+     WARP, in the game or on a real card.
+
+     **To read from the next run:** that `GroupSharedPassSkipped` and the
+     refusals `ComputeGroupShared` are 0; what the 11 programs stop at; and
+     their time on the card.

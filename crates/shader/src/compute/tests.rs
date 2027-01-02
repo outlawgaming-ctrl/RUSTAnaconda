@@ -588,6 +588,7 @@ fn an_entry_of_waves_of_32_lanes_holds_and_launches_32_lanes_a_wave() {
         (33, 2, 1),
         (72, 3, 0xff),
         (256, 8, u32::MAX),
+        (1024, 32, u32::MAX),
     ] {
         let hlsl = entry(threads);
         let has = |name: &str, value: u32| {
@@ -599,8 +600,8 @@ fn an_entry_of_waves_of_32_lanes_holds_and_launches_32_lanes_a_wave() {
         assert!(hlsl.contains("st(EXEC + 1u, LAUNCH_EXEC_HIGH);"), "{hlsl}");
     }
     assert_eq!(
-        lowered.compute_waves(form(257)),
-        Err(DrawError::GroupThreads(257))
+        lowered.compute_waves(form(1025)),
+        Err(DrawError::GroupThreads(1025))
     );
     assert_eq!(lowered.compute_waves(32), Err(DrawError::WaveSize(32)));
     let wide = lower_compute(&program, STEP_LIMIT);

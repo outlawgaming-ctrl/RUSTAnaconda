@@ -25,7 +25,7 @@
 //! `Hatch::MeshLaunchAssumed`.
 //!
 //! A dispatch (compute replay plan C4) runs in passes of at most
-//! `COMPUTE_GROUPS_PER_PASS` groups of one to eight waves: the program's
+//! `COMPUTE_GROUPS_PER_PASS` groups of one to 32 waves: the program's
 //! compute pipeline writes the title region its root table lies in, in
 //! place, through a UAV, between a transition from the common state to
 //! unordered access and back, and runs its waves in the resolver's
