@@ -130,7 +130,8 @@
 //!   first region at addresses not its own), the regions of the other
 //!   tables its launch names (step 80, refused alike; both are
 //!   [`table_regions`]),
-//!   then those of the named buffers these do not hold,
+//!   then those of the named buffers these do not hold, one for each
+//!   commit such a buffer runs through (step 127),
 //!   up to `COMPUTE_REGIONS_FIRST` in all, the regions of the program's
 //!   entry ([`dispatch_regions`]; a named buffer in no held commit, based
 //!   at or above 4 GiB, is passed over with none, [`without_unheld`],
@@ -1912,13 +1913,14 @@ fn regions_refusal<R>(
                 regions: regions.iter().map(span).collect(),
             }
         }
-        RegionsRefusal::Straddles { buffer, region } => {
+        RegionsRefusal::Straddles { buffer, at, why } => {
             let (buffer, parameter, slot) = named(buffer);
             RegionRefusal::Straddles {
                 buffer,
                 parameter,
                 slot,
-                region: span(&region),
+                at,
+                why: Box::new(why),
             }
         }
         RegionsRefusal::Shadowed { heap, region } => RegionRefusal::Shadowed {
@@ -2979,8 +2981,9 @@ impl Resolve for DrawResolver {
                 let wider = wants_wider(&refusal, most, COMPUTE_REGIONS);
                 Refused::Table(regions_refusal(refusal, written_span), wider)
             })?;
-            // Each named buffer no region given holds is given the region
-            // at its address, up to the regions the launch block holds.
+            // Each named buffer is given the regions of the commits it runs
+            // through that none given holds, up to those the launch block
+            // holds.
             let given = dispatch_regions(
                 given,
                 &buffers,

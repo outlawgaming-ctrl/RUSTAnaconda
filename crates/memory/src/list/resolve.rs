@@ -36,6 +36,7 @@ use anaconda_wave::scalar::{extracted, EXTRACT_FIELD, FIELD_WIDTH, PURE};
 use anaconda_wave::Refusal;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// DXGI_FORMAT_UNKNOWN: no depth target.
@@ -594,7 +595,8 @@ pub struct GivenRegion<R> {
 /// wide draw no regions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RegionsRefusal<R, E> {
-    /// A buffer's region could not be opened, for the opener's reason.
+    /// No region could be opened at a buffer's first byte, for the opener's
+    /// reason.
     Open(E),
     /// No region could be opened at the view heap's start, for the opener's
     /// reason.
@@ -604,20 +606,23 @@ pub enum RegionsRefusal<R, E> {
         /// The opener's reason.
         why: E,
     },
-    /// The buffer lies in none of the `regions` given, which are already
-    /// the most a dispatch is given.
+    /// The buffer does not lie whole in the `regions` given, which are
+    /// already the most a dispatch is given.
     PastMost {
         /// The buffer.
         buffer: SlotBuffer,
         /// The regions given, in order.
         regions: Vec<R>,
     },
-    /// The region opened at the buffer's address does not hold all of it.
+    /// The buffer runs on past the regions that hold its first bytes, and
+    /// none could be opened where they end.
     Straddles {
         /// The buffer.
         buffer: SlotBuffer,
-        /// The region opened at its address.
-        region: R,
+        /// Its first byte in no region.
+        at: u64,
+        /// The opener's reason.
+        why: E,
     },
     /// A buffer whose base has a high half of 0, read by its low half,
     /// would be served bytes of `region`, a region given before the one
@@ -653,8 +658,8 @@ pub enum RegionsRefusal<R, E> {
         /// The opener's reason.
         why: E,
     },
-    /// The table lies in none of the `regions` given, which are already
-    /// the most a dispatch is given.
+    /// The table does not lie whole in the `regions` given, which are
+    /// already the most a dispatch is given.
     TablePastMost {
         /// The table.
         table: NamedTable,
@@ -764,6 +769,59 @@ pub fn named_tables(
     named.collect()
 }
 
+/// Why [`give_span`] did not give a whole span.
+enum SpanRefusal<R, E> {
+    /// It does not lie whole in these regions, already the most.
+    PastMost(Vec<R>),
+    /// No region could be opened at this byte of it, for the opener's
+    /// reason.
+    NotOpened(u64, E),
+    /// This region, given before the one that holds some of it, would serve
+    /// that part at another address.
+    Shadowed(R),
+}
+
+/// Gives a dispatch or a wide draw that has `given`, at most `most` in all,
+/// every one of `bytes`: one a given region holds moves on to that region's
+/// end, and at any other the region `open` gives there is added, opened for
+/// `opened_for`. Waves that take their address by its `low` half widen it
+/// against each region in order, so a region before the one that holds them
+/// must not answer it.
+fn give_span<R: Clone, E>(
+    given: &mut Vec<GivenRegion<R>>,
+    bytes: Range<u64>,
+    low: bool,
+    most: usize,
+    open: &mut impl FnMut(u64) -> Result<R, E>,
+    span: &impl Fn(&R) -> (u64, u64),
+    opened_for: OpenedFor,
+) -> Result<(), SpanRefusal<R, E>> {
+    let mut at = bytes.start;
+    while at < bytes.end {
+        let holds = |g: &GivenRegion<R>| region_holds(span(&g.region), at, 1);
+        let Some(held) = given.iter().position(holds) else {
+            if given.len() >= most {
+                let regions = given.iter().map(|g| g.region.clone());
+                return Err(SpanRefusal::PastMost(regions.collect()));
+            }
+            let region = open(at).map_err(|why| SpanRefusal::NotOpened(at, why))?;
+            given.push(GivenRegion { region, opened_for });
+            continue;
+        };
+        let (base, len) = span(&given[held].region);
+        let held_end = bytes.end.min(base + len);
+        let misreads = |g: &&GivenRegion<R>| {
+            let (base, len) = span(&g.region);
+            low && low_span_misreads(at, held_end - at, base, len)
+        };
+        if let Some(earlier) = given[..held].iter().find(misreads) {
+            return Err(SpanRefusal::Shadowed(earlier.region.clone()));
+        }
+        at = held_end;
+    }
+    Ok(())
+}
+
 /// The regions waves are given for the `tables` their launch names
 /// ([`named_tables`]), at most `most` in all: `given`, the first table's,
 /// which a draw has after its root view's; the view `heap`'s, when the
@@ -792,26 +850,19 @@ pub fn table_regions<R: Clone, E>(
     mut open: impl FnMut(u64) -> Result<R, E>,
     span: impl Fn(&R) -> (u64, u64),
 ) -> Result<Vec<GivenRegion<R>>, RegionsRefusal<R, E>> {
-    let holder = |given: &[GivenRegion<R>], at: u64| {
-        let held = |g: &GivenRegion<R>| region_holds(span(&g.region), at, 1);
-        given.iter().position(held)
-    };
-    let misreads = |region: &R, at: u64, end: u64| {
-        let (base, len) = span(region);
-        low_span_misreads(at, end.saturating_sub(at), base, len)
-    };
     let misreads_heap = |given: &[GivenRegion<R>], region: &R, heap: ViewHeap| {
         let mut at = heap.start;
         let end = at.saturating_add(heap.bytes);
         while at < end {
-            if let Some(held) = holder(given, at) {
-                let (base, len) = span(&given[held].region);
+            let mut spans = given.iter().map(|g| span(&g.region));
+            if let Some((base, len)) = spans.find(|&held| region_holds(held, at, 1)) {
                 at = base + len;
                 continue;
             }
             let bases = given.iter().map(|g| span(&g.region).0);
             let next = bases.filter(|&base| base > at).fold(end, u64::min);
-            if misreads(region, at, next) {
+            let (base, len) = span(region);
+            if low_span_misreads(at, next - at, base, len) {
                 return true;
             }
             at = next;
@@ -829,40 +880,23 @@ pub fn table_regions<R: Clone, E>(
         if low_sum_carries(table.address, table.bytes) {
             return Err(RegionsRefusal::TableCarries { table });
         }
-        let mut at = table.address;
-        let end = at.saturating_add(table.bytes);
-        while at < end {
-            let Some(held) = holder(&given, at) else {
-                if given.len() >= most {
-                    return Err(RegionsRefusal::TablePastMost {
-                        table,
-                        regions: given.into_iter().map(|g| g.region).collect(),
-                    });
-                }
-                let region =
-                    open(at).map_err(|why| RegionsRefusal::TableNotOpened { table, why })?;
-                if let Some(heap) = heap.filter(|&heap| misreads_heap(&given, &region, heap)) {
-                    return Err(RegionsRefusal::Shadowed { heap, region });
-                }
-                given.push(GivenRegion {
-                    region,
-                    opened_for: OpenedFor::LaterTable(table.parameter),
-                });
-                continue;
-            };
-            let (base, len) = span(&given[held].region);
-            let held_end = end.min(base + len);
-            let earlier = given[..held]
-                .iter()
-                .find(|g| misreads(&g.region, at, held_end));
-            if let Some(earlier) = earlier {
-                return Err(RegionsRefusal::TableShadowed {
-                    table,
-                    region: earlier.region.clone(),
-                });
+        let bytes = table.address..table.address.saturating_add(table.bytes);
+        let opened_for = OpenedFor::LaterTable(table.parameter);
+        let before = given.len();
+        let walked = give_span(&mut given, bytes, true, most, &mut open, &span, opened_for);
+        // First, as the heap would be misread however the walk ended.
+        if let Some(heap) = heap {
+            let serves = |&n: &usize| misreads_heap(&given[..n], &given[n].region, heap);
+            if let Some(n) = (before..given.len()).find(serves) {
+                let region = given.swap_remove(n).region;
+                return Err(RegionsRefusal::Shadowed { heap, region });
             }
-            at = held_end;
         }
+        walked.map_err(|refusal| match refusal {
+            SpanRefusal::PastMost(regions) => RegionsRefusal::TablePastMost { table, regions },
+            SpanRefusal::NotOpened(_, why) => RegionsRefusal::TableNotOpened { table, why },
+            SpanRefusal::Shadowed(region) => RegionsRefusal::TableShadowed { table, region },
+        })?;
     }
     Ok(given)
 }
@@ -912,14 +946,16 @@ pub fn entry_regions(
 /// The memory regions a dispatch's waves are given (compute replay plan
 /// D), at most `most`: `given`, the regions of the tables the launch names
 /// and the view heap's when it has one ([`table_regions`]), then,
-/// for each of `buffers` in order that no region given so far holds,
-/// the region `open` gives at its address; `span` gives a region's first
-/// byte and bytes. A buffer is then read and written in the first region
-/// that holds it, as the lowering's `mem_place` (anaconda-shader's
-/// prelude) finds it. Refused when a region cannot be opened, when one
-/// more would be past `most`, when the region opened at a buffer does
-/// not hold it whole, or when a buffer based below 4 GiB, read by its
-/// low half, lands in a region given before the one that holds it.
+/// for each of `buffers` in order, the region `open` gives at each byte
+/// of it that no region given so far holds: a real one runs on through
+/// adjacent commits, and no region spans two (docs/shader-draw-form.md
+/// §12.4 step 127). `span` gives a region's first byte and bytes. Each
+/// dword of a buffer is then read and written in the first region that
+/// holds it, as the lowering's `mem_place` (anaconda-shader's prelude)
+/// finds it. Refused when a region cannot be opened at a byte of it, when
+/// one more would be past `most`, or when a buffer based below 4 GiB, read
+/// by its low half, would be served bytes at addresses not its own by a
+/// region given before the one that holds them.
 pub fn dispatch_regions<R: Clone, E>(
     mut given: Vec<GivenRegion<R>>,
     buffers: &[SlotBuffer],
@@ -927,44 +963,19 @@ pub fn dispatch_regions<R: Clone, E>(
     mut open: impl FnMut(u64) -> Result<R, E>,
     span: impl Fn(&R) -> (u64, u64),
 ) -> Result<Vec<GivenRegion<R>>, RegionsRefusal<R, E>> {
-    let holds =
-        |region: &R, view: &BufferView| region_holds(span(region), view.address, view.bytes());
-    for buffer in buffers {
-        let held = given.iter().position(|g| holds(&g.region, &buffer.view));
+    for &buffer in buffers {
+        let start = buffer.view.address;
+        let bytes = start..start.saturating_add(buffer.view.bytes());
         // A V# base's high half is the wave's: only one of 0 is widened.
-        if buffer.view.address >> u32::BITS == 0 {
-            let before = &given[..held.unwrap_or(given.len())];
-            let lands = |g: &&GivenRegion<R>| {
-                let (base, len) = span(&g.region);
-                low_span_lands(buffer.view.address, buffer.view.bytes(), base, len)
-            };
-            if let Some(earlier) = before.iter().find(lands) {
-                return Err(RegionsRefusal::BufferShadowed {
-                    buffer: *buffer,
-                    region: earlier.region.clone(),
-                });
-            }
-        }
-        if held.is_some() {
-            continue;
-        }
-        if given.len() >= most {
-            return Err(RegionsRefusal::PastMost {
-                buffer: *buffer,
-                regions: given.into_iter().map(|g| g.region).collect(),
-            });
-        }
-        let region = open(buffer.view.address).map_err(RegionsRefusal::Open)?;
-        if !holds(&region, &buffer.view) {
-            return Err(RegionsRefusal::Straddles {
-                buffer: *buffer,
-                region,
-            });
-        }
-        given.push(GivenRegion {
-            region,
-            opened_for: OpenedFor::Buffer(*buffer),
-        });
+        let low = start >> u32::BITS == 0;
+        let opened_for = OpenedFor::Buffer(buffer);
+        let walked = give_span(&mut given, bytes, low, most, &mut open, &span, opened_for);
+        walked.map_err(|refusal| match refusal {
+            SpanRefusal::PastMost(regions) => RegionsRefusal::PastMost { buffer, regions },
+            SpanRefusal::NotOpened(at, why) if at == start => RegionsRefusal::Open(why),
+            SpanRefusal::NotOpened(at, why) => RegionsRefusal::Straddles { buffer, at, why },
+            SpanRefusal::Shadowed(region) => RegionsRefusal::BufferShadowed { buffer, region },
+        })?;
     }
     Ok(given)
 }
@@ -1119,7 +1130,7 @@ pub fn heap_record_regions<R: Clone, E>(
 /// run out;
 /// and how many of them answer a 32-bit address. First the buffers based
 /// below 4 GiB in a held commit, which the waves read by a low half: each
-/// whole in one region, or refused, as a dispatch's ([`dispatch_regions`]).
+/// whole in the regions, or refused, as a dispatch's ([`dispatch_regions`]).
 /// The regions so far are those that answer a 32-bit address. A buffer
 /// based below 4 GiB in no held commit, as leftover bytes in a slot may
 /// read, is refused only when one of them would answer it with bytes at
@@ -4715,7 +4726,11 @@ mod tests {
         );
         for other in [
             RegionsRefusal::Open(()),
-            RegionsRefusal::Straddles { buffer, region: 1 },
+            RegionsRefusal::Straddles {
+                buffer,
+                at: 0x80,
+                why: (),
+            },
             RegionsRefusal::BufferShadowed { buffer, region: 0 },
             RegionsRefusal::TableShadowed {
                 table: table_at(1, 0x40),
@@ -4920,15 +4935,112 @@ mod tests {
                 "no region holds 0x900000000".to_string()
             ))
         );
-        // The buffer starts in the second region and runs past its end.
+        // The buffer starts in the second region and runs on into a gap:
+        // refused, naming the first byte in none.
         let straddling = slot_buffer(2, REGIONS[1].0 + REGIONS[1].1 - 0x20);
         assert_eq!(
             regions(&[straddling]),
             Err(RegionsRefusal::Straddles {
                 buffer: straddling,
-                region: REGIONS[1],
+                at: 0x2_0000_1000,
+                why: "no region holds 0x200001000".to_string(),
             })
         );
+    }
+
+    #[test]
+    fn a_dispatchs_buffer_through_adjacent_commits_is_given_each() {
+        // What each region given is, and how many were opened.
+        let given = |given, buffers: &[SlotBuffer], most| {
+            let mut opened = 0;
+            let open = |at| {
+                opened += 1;
+                open_in(&RUN, at)
+            };
+            let given = dispatch_regions(given, buffers, most, open, span)?;
+            let said: Vec<_> = given.iter().map(|g| (g.region, g.opened_for)).collect();
+            Ok::<_, RegionsRefusal<(u64, u64), String>>((said, opened))
+        };
+        let table = (REGIONS[0], OpenedFor::Table);
+        // From inside the first commit to inside the third, for its slot.
+        let buffer = title_buffer(0, 86, RUN[0].0 + 0x800, 0x3000);
+        let [first, second, third] = RUN.map(|region| (region, OpenedFor::Buffer(buffer)));
+        assert_eq!(
+            given(table_given(REGIONS[0]), &[buffer], COMPUTE_MOST),
+            Ok((vec![table, first, second, third], 3))
+        );
+        // One that ends where the first does takes no second.
+        let whole = title_buffer(0, 86, RUN[0].0 + 0x800, 0x800);
+        let (said, _) = given(table_given(REGIONS[0]), &[whole], COMPUTE_MOST).unwrap();
+        assert_eq!(said.len(), 2);
+        // A commit given before, as a table's or another buffer's, is not
+        // opened again, wherever in the run it is.
+        for (n, &region) in RUN.iter().enumerate() {
+            let (said, opened) = given(table_given(region), &[buffer], COMPUTE_MOST).unwrap();
+            let rest = (0..).zip([first, second, third]).filter(|&(m, _)| m != n);
+            let want: Vec<_> = std::iter::once((region, OpenedFor::Table))
+                .chain(rest.map(|(_, given)| given))
+                .collect();
+            assert_eq!((said, opened), (want, 2), "commit {n} given before");
+        }
+        // A later commit past the most asks for a wider entry, naming the
+        // buffer and every region given.
+        let past = given(table_given(REGIONS[0]), &[buffer], MOST).unwrap_err();
+        assert!(wants_wider(&past, MOST, COMPUTE_MOST));
+        assert_eq!(
+            past,
+            RegionsRefusal::PastMost {
+                buffer,
+                regions: vec![REGIONS[0], RUN[0], RUN[1]],
+            }
+        );
+    }
+
+    #[test]
+    fn a_dispatchs_buffer_below_4_gib_through_adjacent_commits_is_read_at_its_own_addresses() {
+        let low = [(0x4000_0000, 0x1_0000), (0x4001_0000, 0x1_0000)];
+        let buffer = title_buffer(0, 1, low[0].0 + 0x8000, 0x1_0000);
+        let given = |first: &[(u64, u64)]| {
+            let first = first.iter().flat_map(|&region| table_given(region));
+            let given = dispatch_regions(
+                first.collect(),
+                &[buffer],
+                COMPUTE_MOST,
+                |at| open_in(&low, at),
+                span,
+            );
+            given.map(|given| given.iter().map(|g| g.region).collect::<Vec<_>>())
+        };
+        let clear = (0x1_1000_0000, 0x1000);
+        assert_eq!(given(&[clear]), Ok(vec![clear, low[0], low[1]]));
+        // Its second commit given first answers its low halves with its own
+        // bytes: no misread.
+        assert_eq!(given(&[low[1]]), Ok(vec![low[1], low[0]]));
+        // A region that answers only its second commit's low halves, with
+        // other bytes, and one after both of its commits, which never does.
+        let other = (0x1_4001_0000, 0x1000);
+        let region = other;
+        assert_eq!(
+            given(&[other]),
+            Err(RegionsRefusal::BufferShadowed { buffer, region })
+        );
+        assert_eq!(
+            given(&[low[0], low[1], other]),
+            Ok(vec![low[0], low[1], other])
+        );
+        // Between its commits: refused for the second's.
+        assert!(given(&[low[0], other]).is_err());
+        // One that answers only the bytes of the second past the buffer's
+        // end.
+        let past = (0x1_4001_8000, 0x1000);
+        assert_eq!(given(&[past]), Ok(vec![past, low[0], low[1]]));
+    }
+
+    #[test]
+    fn a_dispatchs_buffer_of_no_bytes_is_given_no_region() {
+        let mut empty = slot_buffer(1, 0x9_0000_0000);
+        empty.view.elements = 0;
+        assert_eq!(regions(&[empty]), Ok(table_given(REGIONS[0])));
     }
 
     type HeapResult = Result<Option<(u64, u64)>, RegionsRefusal<(u64, u64), String>>;
@@ -5508,10 +5620,29 @@ mod tests {
                 region: above
             })
         );
+        // So of a table that runs on into the next, be that past the most, which
+        // a wider entry would not lift, or given.
+        let through = |commits: [(u64, u64); 2], most| {
+            let table = table_at(1, commits[1].0 - DESCRIPTOR_BYTES as u64);
+            let open = |at| open_in(&commits, at);
+            let given = table_regions(first.clone(), &[table], Some(heap), most, open, span);
+            given.map(|g| g.len())
+        };
+        let next = (above.0 + above.1, 0x10_0000);
+        let region = above;
+        for most in [MOST, COMPUTE_MOST] {
+            let refused = Err(RegionsRefusal::Shadowed { heap, region });
+            assert_eq!(through([above, next], most), refused);
+        }
         // The commit that holds that half truly, and one 4 GiB above the
         // heap's own region, which serves those bytes first, are given.
         let own = (heap.start + 0x10_0000, 0x10_0000);
         assert_eq!(given(heap, own).map(|g| g.len()), Ok(MOST));
+        // So is the second of a table's two that would serve that half, which
+        // the first holds truly.
+        let long = (own.0, LOW_HALF_SPAN - 0x20_0000);
+        let after = (long.0 + long.1, 0x30_0000);
+        assert_eq!(through([long, after], COMPUTE_MOST), Ok(4));
         let short = ViewHeap {
             bytes: 0x10_0000,
             ..heap
@@ -6495,11 +6626,18 @@ mod tests {
         assert!(
             matches!(refused, Err(RegionsRefusal::BufferShadowed { buffer, .. }) if buffer == low)
         );
-        // So does one that runs on past the region at its base.
+        // So does one that runs on into a gap, and not one whose next
+        // commit is held: each answers a 32-bit address, before the rest.
         let straddling = title_buffer(0, 1, commits[0].0, 0x20_0000);
         let given = first_two((0x1_1000_0000, 0x1000), (0x1_2000_0000, 0x1000));
         let refused = wide_given(given, &[straddling], &commits);
         assert!(matches!(refused, Err(RegionsRefusal::Straddles { .. })));
+        let next = (commits[0].0 + commits[0].1, 0x10_0000);
+        let given = first_two((0x1_1000_0000, 0x1000), (0x1_2000_0000, 0x1000));
+        let commits = [commits[0], next, commits[1]];
+        let (answering, walk) = wide_given(given, &[whole, straddling], &commits).unwrap();
+        let regions: Vec<_> = walk.given[2..].iter().map(|g| g.region).collect();
+        assert_eq!((answering, &regions[..]), (4, &commits[..]));
     }
 
     #[test]

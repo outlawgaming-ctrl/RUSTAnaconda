@@ -58,7 +58,7 @@ pub enum RegionRefusal {
     Unordered(Span, Arc<str>),
     /// The region is over 4 GiB.
     Over4GiB(Span),
-    /// A named buffer lies in none of the regions given, which are
+    /// A named buffer does not lie whole in the regions given, which are
     /// already the most the entry holds: for a program three
     /// (`anaconda_shader::COMPUTE_REGIONS_FIRST`) until its wide entry is
     /// made, then `anaconda_shader::COMPUTE_REGIONS`, as for a wide draw.
@@ -70,14 +70,17 @@ pub enum RegionRefusal {
         /// The regions given, the table's first.
         regions: Vec<Span>,
     },
-    /// The region opened at a named buffer does not hold all of it.
+    /// A named buffer runs on past the regions given for it, and none could
+    /// be opened where they end (§12.4 step 127).
     Straddles {
         /// The buffer, its root table and slot.
         buffer: Span,
         parameter: u8,
         slot: u16,
-        /// The region opened at its address.
-        region: Span,
+        /// Its first byte in no region.
+        at: u64,
+        /// Why no region was opened there.
+        why: Box<RegionRefusal>,
     },
     /// A named buffer based below 4 GiB, read by its low half, lands in
     /// a region given before the one that holds it (§12.4 step 43).
@@ -125,7 +128,8 @@ pub enum RegionRefusal {
 pub enum TableRefusal {
     /// None could be opened at it, and why.
     NotOpened(Box<RegionRefusal>),
-    /// It lies in none of these regions, already the most the entry holds.
+    /// It does not lie whole in these regions, already the most the entry
+    /// holds.
     PastMost(Vec<Span>),
     /// Read by its low half, it lands in this region, given before the one
     /// that holds it.
@@ -156,16 +160,17 @@ impl fmt::Display for RegionRefusal {
                     f,
                     "the buffer {buffer} of root table {parameter} slot {slot} "
                 )?;
-                in_none(f, regions)
+                not_whole(f, regions)
             }
             RegionRefusal::Straddles {
                 buffer,
                 parameter,
                 slot,
-                region,
+                at,
+                why,
             } => write!(
                 f,
-                "the buffer {buffer} of root table {parameter} slot {slot} runs past the region {region} opened at it"
+                "the buffer {buffer} of root table {parameter} slot {slot} runs on past the regions given for it at {at:#x}: {why}"
             ),
             RegionRefusal::BufferShadowed {
                 buffer,
@@ -192,7 +197,7 @@ impl fmt::Display for RegionRefusal {
                     TableRefusal::NotOpened(why) => write!(f, ": {why}"),
                     TableRefusal::PastMost(regions) => {
                         f.write_str(" ")?;
-                        in_none(f, regions)
+                        not_whole(f, regions)
                     }
                     TableRefusal::Shadowed(region) => write!(
                         f,
@@ -210,10 +215,10 @@ const CARRIES: &str = "starts at or above 4 GiB and its low half plus its bytes 
 
 /// The end of a line on what is past the most `regions` a dispatch's waves
 /// or a wide draw's entries are given, naming them.
-fn in_none(f: &mut fmt::Formatter<'_>, regions: &[Span]) -> fmt::Result {
+fn not_whole(f: &mut fmt::Formatter<'_>, regions: &[Span]) -> fmt::Result {
     write!(
         f,
-        "is in none of the {} regions its waves are given:",
+        "is not whole in the {} regions its waves are given:",
         regions.len()
     )?;
     regions.iter().try_for_each(|region| write!(f, " {region}"))
@@ -281,8 +286,8 @@ pub enum Said {
     /// A dispatch or wide draw refused for its memory, and why.
     Memory(Subject, RegionRefusal),
     /// A dispatch or wide draw refused for the table of this root
-    /// parameter, by kind and by how many regions it lies in none of: its
-    /// program's or description's first such table only, as a title's ring
+    /// parameter, by kind and by how many regions it does not lie whole in:
+    /// its program's or description's first such table only, as a title's ring
     /// gives nearly every one another ([`SaidOnce::memory_refused`]).
     Table(Subject, u8, std::mem::Discriminant<TableRefusal>, usize),
     /// A dispatch or wide draw refused for the view heap, which a region
@@ -290,8 +295,8 @@ pub enum Said {
     /// such region only, as a title's root views lie in a great many.
     HeapShadowed(Subject),
     /// A dispatch or wide draw refused for the buffer named at this table
-    /// and slot, by kind and by how many regions it lies in none of: its
-    /// program's or description's first such buffer only, as
+    /// and slot, by kind and by how many regions it does not lie whole in:
+    /// its program's or description's first such buffer only, as
     /// [`Said::Table`].
     Buffer(
         Subject,
@@ -541,14 +546,14 @@ mod tests {
         assert_eq!(
             refuse(of(3), 1, 0x5000, past(3)).as_deref(),
             Some(
-                "compute program 3: memory: root table 1 at 0x5000+0x20 is in none of the 3 \
+                "compute program 3: memory: root table 1 at 0x5000+0x20 is not whole in the 3 \
                  regions its waves are given: 0x0+0x1 0x0+0x1 0x0+0x1"
             )
         );
         assert_eq!(refuse(of(3), 1, 0x6000, past(3)), None, "another handle");
         // A mesh draw's description of the same number is another subject.
         let line = refuse(Subject::Description(3), 1, 0x5000, past(3)).unwrap();
-        let start = "description 3: memory: root table 1 at 0x5000+0x20 is in none";
+        let start = "description 3: memory: root table 1 at 0x5000+0x20 is not whole";
         assert!(line.starts_with(start), "{line}");
         for (program, parameter, why) in [
             (of(3), 1, TableRefusal::Carries),
@@ -579,7 +584,8 @@ mod tests {
             buffer,
             parameter,
             slot,
-            region,
+            at: 0x7000,
+            why: Box::new(RegionRefusal::NotHeld(0x7000)),
         };
         let shadowed = |buffer| RegionRefusal::BufferShadowed {
             buffer,
@@ -692,7 +698,7 @@ mod tests {
                         span(0x7000, 0x100),
                     ],
                 },
-                "the buffer 0x9000+0x10 of root table 2 slot 4 is in none of the 3 regions its \
+                "the buffer 0x9000+0x10 of root table 2 slot 4 is not whole in the 3 regions its \
                  waves are given: 0x1000+0x100 0x5000+0x100 0x7000+0x100",
             ),
             (
@@ -700,10 +706,11 @@ mod tests {
                     buffer: span(0x50f0, 0x20),
                     parameter: 2,
                     slot: 1,
-                    region: span(0x5000, 0x100),
+                    at: 0x5100,
+                    why: Box::new(RegionRefusal::NotHeld(0x5100)),
                 },
-                "the buffer 0x50f0+0x20 of root table 2 slot 1 runs past the region \
-                 0x5000+0x100 opened at it",
+                "the buffer 0x50f0+0x20 of root table 2 slot 1 runs on past the regions \
+                 given for it at 0x5100: no region holds 0x5100",
             ),
             (
                 RegionRefusal::BufferShadowed {
@@ -746,7 +753,7 @@ mod tests {
                     span(0x1000, 0x100),
                     span(0x7000, 0x100),
                 ])),
-                "root table 1 at 0x5000+0x40 is in none of the 2 regions its waves are given: \
+                "root table 1 at 0x5000+0x40 is not whole in the 2 regions its waves are given: \
                  0x1000+0x100 0x7000+0x100",
             ),
             (
