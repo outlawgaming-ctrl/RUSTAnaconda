@@ -2245,9 +2245,11 @@ level and the taps its footprint asks for.
 - **Two passes.** The first lowering notes that the program holds image
   accesses. A second runs with what `sample::facts` finds over the first's
   cases, through the provenance pass (§10.1): each T# must be one scalar
-  load's run of eight dwords through launch SGPR `n` with `n + 1` or a high
-  half of 0, at a constant offset and with no offset register (the site,
-  `ImageSite`), else the access stops by name (`DESCRIPTOR_NOT_TRACED`).
+  load's run of eight dwords, at an address the host can work out before the
+  draw from the launch SGPRs, constants and title memory, by at most 32
+  scalar loads and operations (the site, `ImageSite`, §12.4 step 108). Else
+  the access stops by what the address rests on (`provenance::Leaf`), or, for
+  a T# that is no such run, as `DESCRIPTOR_NOT_TRACED`.
   The S# may come from anywhere: the entry tests and decodes it as it runs.
   A program with no image lowers to the same text as before.
 - **The images.** Accesses of one site by instructions of one shape name one
@@ -2358,9 +2360,10 @@ level and the taps its footprint asks for.
   what the T#'s format holds of it (its nearest step, by `image_stored`, or
   a small float, which the host rounds towards zero)
   and 0 where the dmask names none; past an edge it writes nothing.
-- **The host** (§12.4 steps 83 and 87). For each image of an entry the
-  resolver reads the eight dwords where the wave loads them
-  (`resolve::image_address`) and finds the texture at the T#'s base: the one
+- **The host** (§12.4 steps 83, 87 and 108). For each image of an entry the
+  resolver works out the address the wave loads the eight dwords at, step by
+  step by the interpreter's own rules (`resolve::image_address`), reads them
+  there and finds the texture at the T#'s base: the one
   last bound as a target, cleared, put in unordered access or stored to there,
   if the T# is one of it, else that of the newest texture view the title made
   there (device methods 18, 19 and 70, `Resolve::texture_viewed`). The T# must
@@ -2812,7 +2815,8 @@ compute, and drawn from what the waves exported.
    description, graphics root signature, tables and constants, and the
    tables read at the execute. Each logged unserved view creation
    (device methods 17 to 21, 24 and 70; 17 and 70 newly logged, 256
-   calls each) adds `view creation by method M not served: ...`: its
+   calls each, and since step 108 method 61, a sampler's) adds `view
+   creation by method M not served: ...`: its
    resource objects' title addresses and bytes and its descriptor
    handles' heap and index. The compute root view setters (list slots
    41, 43, 45) were already logged and counted by C0. No refusal or count
@@ -8454,8 +8458,8 @@ compute, and drawn from what the waves exported.
     **Left out:** 3D and array images (but see step 102), multisampled ones,
     several levels (but see step 89), `image_load_mip` and 16-bit addresses
     (built in step 110), the `_l` and `_b` forms (built for samples in step
-    98), the `_c` and `_o` forms, 16-bit data, and point filters in the
-    lowering (built in step 87).
+    98), the `_c` forms (but see step 107), the `_o` ones, 16-bit data, and
+    point filters in the lowering (built in step 87).
 
     Proof: unit tested in the interpreter (each access inside and past each
     edge, selects, dmask, NSA addresses, data ending at v255, the steps a
@@ -9829,354 +9833,356 @@ compute, and drawn from what the waves exported.
      refused are made; and the line of each view made, which names its shape.
 
 103. Built, the LDS atomics, the 16-bit forms of the typed buffer loads and
-    stores, and the global loads. The shaders surveyed (run 82) hold them in
-    these numbers: `ds_add_u32` in 71 and with its return in 50, `ds_max_u32`
-    40, `ds_min_u32` 36, `ds_wrxchg_rtn_b32` 27, `ds_cmpst_rtn_b32`,
-    `ds_max_i32` and `ds_and_b32` 2 each; `buffer_store_format_d16_xyzw` 65,
-    `buffer_load_format_d16_x` 38 and `_xyzw` 37; `global_load_dword` 55, `x2`
-    45, `x3` 31 and `x4` 20. Each stopped its program at the first one met.
+     stores, and the global loads. The shaders surveyed (run 82) hold them in
+     these numbers: `ds_add_u32` in 71 and with its return in 50, `ds_max_u32`
+     40, `ds_min_u32` 36, `ds_wrxchg_rtn_b32` 27, `ds_cmpst_rtn_b32`,
+     `ds_max_i32` and `ds_and_b32` 2 each; `buffer_store_format_d16_xyzw` 65,
+     `buffer_load_format_d16_x` 38 and `_xyzw` 37; `global_load_dword` 55, `x2`
+     45, `x3` 31 and `x4` 20. Each stopped its program at the first one met.
 
-    The LDS atomics are the 32-bit integer operations of the buffer atomics
-    (`store::Atomic`, one function for both), with and without a return. The
-    compare value of `ds_cmpst*` is its first data register, the reverse of
-    the buffer one. Lanes that meet at a dword take it in ascending order,
-    which is this project's choice: the vendor's guides give no order, and
-    the later ones say there is none to count on. So a program whose result
-    hangs on it, by a return or a compare, counts `Hatch::ShaderApproximate`;
-    a plain sum or maximum does not. In the lowered text each is plain code
-    on the group's array, as one host thread runs the whole group. The
-    result is always kept, even where no register takes it: FXC had not
-    finished after six minutes on a program that called one such function
-    both ways, and takes seconds once both keep it.
+     The LDS atomics are the 32-bit integer operations of the buffer atomics
+     (`store::Atomic`, one function for both), with and without a return. The
+     compare value of `ds_cmpst*` is its first data register, the reverse of
+     the buffer one. Lanes that meet at a dword take it in ascending order,
+     which is this project's choice: the vendor's guides give no order, and
+     the later ones say there is none to count on. So a program whose result
+     hangs on it, by a return or a compare, counts `Hatch::ShaderApproximate`;
+     a plain sum or maximum does not. In the lowered text each is plain code
+     on the group's array, as one host thread runs the whole group. The
+     result is always kept, even where no register takes it: FXC had not
+     finished after six minutes on a program that called one such function
+     both ways, and takes seconds once both keep it.
 
-    A 16-bit typed load packs two results a register, the first low, and
-    keeps the last high half of an odd number. Each result is the 32-bit
-    form's made 16 bits: a 32-bit float rounded toward zero, a normalized
-    value to the nearest, an integer clamped. The vendor's later guides say
-    the first two of a buffer, and a public driver's authors say all three;
-    this generation's guide says none, so a program that holds such a load
-    counts `Hatch::ShaderApproximate`. A store widens each half, a NaN with
-    its payload as step 85 takes the converts to, and then stores by the
-    32-bit form's rules, so a value its format does not hold exactly is still
-    refused (`STORE_VALUE`). A format of 16- or 32-bit integers or floats
-    holds nearly all; a normalized one holds few halves, an 8-bit one 0, 1
-    and -1 alone.
+     A 16-bit typed load packs two results a register, the first low, and
+     keeps the last high half of an odd number. Each result is the 32-bit
+     form's made 16 bits: a 32-bit float rounded toward zero, a normalized
+     value to the nearest, an integer clamped. The vendor's later guides say
+     the first two of a buffer, and a public driver's authors say all three;
+     this generation's guide says none, so a program that holds such a load
+     counts `Hatch::ShaderApproximate`. A store widens each half, a NaN with
+     its payload as step 85 takes the converts to, and then stores by the
+     32-bit form's rules, so a value its format does not hold exactly is still
+     refused (`STORE_VALUE`). A format of 16- or 32-bit integers or floats
+     holds nearly all; a normalized one holds few halves, an 8-bit one 0, 1
+     and -1 alone.
 
-    A global load reads at a 64-bit address, an SGPR pair plus the lane's
-    register zero-extended or the lane's own pair, plus a signed offset. An
-    address in none of the regions the program is given, or not a multiple of
-    4, stops by name (`NOT_GIVEN`) before anything is written. A high half of
-    0 is read as every other load reads it, as the 32-bit form of an address
-    in the region (`memory::widened`), so a null pointer can read a region's
-    bytes where the console would fault. The load names no buffer, so the
-    host opens nothing for it: a table slot whose pointer only such loads use
-    counts as one that holds no buffer (`container::non_buffer_slots`).
+     A global load reads at a 64-bit address, an SGPR pair plus the lane's
+     register zero-extended or the lane's own pair, plus a signed offset. An
+     address in none of the regions the program is given, or not a multiple of
+     4, stops by name (`NOT_GIVEN`) before anything is written. A high half of
+     0 is read as every other load reads it, as the 32-bit form of an address
+     in the region (`memory::widened`), so a null pointer can read a region's
+     bytes where the console would fault. The load names no buffer, so the
+     host opens nothing for it: a table slot whose pointer only such loads use
+     counts as one that holds no buffer (`container::non_buffer_slots`).
 
-    Left out, and refused by name as before: LDS accesses of 8, 16 and 64
-    bits (`ds_read_u16` 14 shaders, `ds_write_b16` 9) and the other LDS
-    atomics; global stores, atomics and loads of 8 or 16 bits
-    (`global_load_ushort` 2), every flat access, and `glc`, `slc` and `dlc`
-    on a global load. No switch and no new hatch.
+     Left out, and refused by name as before: LDS accesses of 8, 16 and 64
+     bits (`ds_read_u16` 14 shaders, `ds_write_b16` 9) and the other LDS
+     atomics; global stores, atomics and loads of 8 or 16 bits
+     (`global_load_ushort` 2), every flat access, and `glc`, `slc` and `dlc`
+     on a global load. No switch and no new hatch.
 
-    **Proof:** unit tests without the game: each atomic with and without its
-    return, over its own address register, where lanes meet and where the
-    order shows; each 16-bit form, and each numeric kind, with every 8- and
-    16-bit normalized value against the exact quotient; global addresses
-    across a 4 GiB line both ways; and what each refuses, writing nothing.
-    Seen failing with each of 34 rules broken, one at a time: 25 of the
-    interpreter's and 9 of the shader text's. On a software adapter in a
-    container every program of the corpus, with these in it, and a group of
-    each atomic leave the interpreter's bits, compiled by FXC. That run found
-    what reading had not: FXC takes a hexadecimal literal as unsigned, so a
-    signed clamp between two of them gave its upper limit. The same tests
-    pass on WARP in Windows CI with these programs, the group of atomics by
-    FXC and by DXC. Not run in the game or on a real card.
+     **Proof:** unit tests without the game: each atomic with and without its
+     return, over its own address register, where lanes meet and where the
+     order shows; each 16-bit form, and each numeric kind, with every 8- and
+     16-bit normalized value against the exact quotient; global addresses
+     across a 4 GiB line both ways; and what each refuses, writing nothing.
+     Seen failing with each of 34 rules broken, one at a time: 25 of the
+     interpreter's and 9 of the shader text's. On a software adapter in a
+     container every program of the corpus, with these in it, and a group of
+     each atomic leave the interpreter's bits, compiled by FXC. That run found
+     what reading had not: FXC takes a hexadecimal literal as unsigned, so a
+     signed clamp between two of them gave its upper limit. The same tests
+     pass on WARP in Windows CI with these programs, the group of atomics by
+     FXC and by DXC. Not run in the game or on a real card.
 
-    **To read from the next run:** no stop line should say `opcode not run by
-    the reference interpreter` at one of these. `a load from memory the wave
-    was not given, or not dword-aligned` at a `global_load_*` means its
-    memory is in no region the host gives; a compute program of more than
-    three regions also logs `a wave was not given 0x...`, which names the
-    memory to add and adds it for later dispatches (step 56). `a typed store
-    of a value its format does not hold exactly` at a `_d16_` store is to be
-    expected where the format is normalized: how the console rounds it is the
-    next thing to settle.
+     **To read from the next run:** no stop line should say `opcode not run by
+     the reference interpreter` at one of these. `a load from memory the wave
+     was not given, or not dword-aligned` at a `global_load_*` means its
+     memory is in no region the host gives; a compute program of more than
+     three regions also logs `a wave was not given 0x...`, which names the
+     memory to add and adds it for later dispatches (step 56). `a typed store
+     of a value its format does not hold exactly` at a `_d16_` store is to be
+     expected where the format is normalized: how the console rounds it is the
+     next thing to settle.
 104. Built, a graphics stage's launch row of kind 5 is the bound view heap's
-    base, and a draw that has one is given the heap's own commit as a region.
-    Step 21 did this for compute programs; a graphics stage's SGPR was left 0.
-    In run 334 the row is in 7,282 of 8,522 pixel, 6,545 of 6,685 mesh and 642
-    of 1,163 vertex shaders. Of the 365 descriptions the scene's draws asked
-    for and were refused, 271 mesh ones and 44 plain ones have it. A load
-    through such an SGPR has an address near 0, so it stopped, or was served
-    bytes of whatever region covers that low half.
+     base, and a draw that has one is given the heap's own commit as a region.
+     Step 21 did this for compute programs; a graphics stage's SGPR was left 0.
+     In run 334 the row is in 7,282 of 8,522 pixel, 6,545 of 6,685 mesh and 642
+     of 1,163 vertex shaders. Of the 365 descriptions the scene's draws asked
+     for and were refused, 271 mesh ones and 44 plain ones have it. A load
+     through such an SGPR has an address near 0, so it stopped, or was served
+     bytes of whatever region covers that low half.
 
-    **That it is the heap's base** is inferred, not read from a source, and no
-    log holds the text of a graphics load through the register. All 2,614
-    programs of run 334 that load more descriptors of eight dwords than they
-    declare textures have the row, and of the 2,934 programs without it none
-    does. In every stage the row comes after those of the root arguments, as
-    in a compute program, whose code shows it. Kind 6 comes right after it
-    where a program has both, and by the programs that sample with no sampler
-    declared it is the sampler heap's base. That SGPR is still 0: the title
-    writes its samplers through calls not served here, so a right base would
-    lead to no sampler.
+     **That it is the heap's base** is inferred, not read from a source, and no
+     log holds the text of a graphics load through the register. All 2,614
+     programs of run 334 that load more descriptors of eight dwords than they
+     declare textures have the row, and of the 2,934 programs without it none
+     does. In every stage the row comes after those of the root arguments, as
+     in a compute program, whose code shows it. Kind 6 comes right after it
+     where a program has both, and by the programs that sample with no sampler
+     declared it is the sampler heap's base. That SGPR is still 0: the title
+     writes its samplers through calls not served here, so a right base would
+     lead to no sampler.
 
-    **The value.** A draw carries the heap bound by slot 32
-    (`Bindings::view_heap`), and `launch_sgprs` gives the SGPR the low half of
-    its start, as a dispatch's. With no heap bound the draw is refused as
-    `ViewHeapUnbound`.
+     **The value.** A draw carries the heap bound by slot 32
+     (`Bindings::view_heap`), and `launch_sgprs` gives the SGPR the low half of
+     its start, as a dispatch's. With no heap bound the draw is refused as
+     `ViewHeapUnbound`.
 
-    **The region.** The list a wide draw is given (steps 86 and 93) holds the
-    heap's commit after the root view's and the first table's and before the
-    later tables' and every buffer's (`given_regions`). It must be among those
-    that answer a 32-bit address, and before a large commit of buffers, which
-    could serve the heap's low half. No region is opened when one of the first
-    two holds the heap's start. `heap_region` now checks the heap against both
-    of them and not against one, each for bytes it would serve in the heap's
-    place, before it asks which holds the start: the root view's could
-    misread a heap that the table's holds. `table_regions` calls it, for a
-    draw and a dispatch alike, and then checks each later table's region
-    against the same heap.
+     **The region.** The list a wide draw is given (steps 86 and 93) holds the
+     heap's commit after the root view's and the first table's and before the
+     later tables' and every buffer's (`given_regions`). It must be among those
+     that answer a 32-bit address, and before a large commit of buffers, which
+     could serve the heap's low half. No region is opened when one of the first
+     two holds the heap's start. `heap_region` now checks the heap against both
+     of them and not against one, each for bytes it would serve in the heap's
+     place, before it asks which holds the start: the root view's could
+     misread a heap that the table's holds. `table_regions` calls it, for a
+     draw and a dispatch alike, and then checks each later table's region
+     against the same heap.
 
-    **Entries.** A vertex or pixel stage reads eight regions when its rows
-    name a later table, as before, or the view heap. That changes the text of
-    4 vertex and 4 pixel programs of run 334, which name table 0 and the heap,
-    in 306 of its 81,506 descriptions. Without it such an entry could be given
-    no region for the heap, and its first region might serve the heap's low
-    half with wrong bytes. Every other text is as it was, byte for byte.
+     **Entries.** A vertex or pixel stage reads eight regions when its rows
+     name a later table, as before, or the view heap. That changes the text of
+     4 vertex and 4 pixel programs of run 334, which name table 0 and the heap,
+     in 306 of its 81,506 descriptions. Without it such an entry could be given
+     no region for the heap, and its first region might serve the heap's low
+     half with wrong bytes. Every other text is as it was, byte for byte.
 
-    **What is refused and was drawn before**, as `Memory` and logged once a
-    description: a heap in no held commit, or in one that cannot be opened;
-    one whose low half crosses 4 GiB; and one that the root view's region, the
-    first table's or a later table's would serve at another address. So too a
-    later table, or a named buffer based below 4 GiB, that the heap's region
-    would serve. A heap that a region would serve is said with the first such
-    region only (`Said::HeapShadowed`): a title's root views lie in a great
-    many. The rows say that a stage may use the heap and not that it
-    does, so a draw that never reads it can be refused as well. A vertex or
-    pixel stage that names the heap and no table slot is refused
-    (`HeapWithoutTable`): an entry is known to be wide by its slots. No such
-    stage is in run 334. Nothing is skipped or approximated that was not
-    before: no switch and no new hatch.
+     **What is refused and was drawn before**, as `Memory` and logged once a
+     description: a heap in no held commit, or in one that cannot be opened;
+     one whose low half crosses 4 GiB; and one that the root view's region, the
+     first table's or a later table's would serve at another address. So too a
+     later table, or a named buffer based below 4 GiB, that the heap's region
+     would serve. A heap that a region would serve is said with the first such
+     region only (`Said::HeapShadowed`): a title's root views lie in a great
+     many. The rows say that a stage may use the heap and not that it
+     does, so a draw that never reads it can be refused as well. A vertex or
+     pixel stage that names the heap and no table slot is refused
+     (`HeapWithoutTable`): an entry is known to be wide by its slots. No such
+     stage is in run 334. Nothing is skipped or approximated that was not
+     before: no switch and no new hatch.
 
-    **Limits.**
+     **Limits.**
 
-    - A texture's descriptor loaded off the heap at a constant offset is found
-      as one in a table is. At an offset in a register it still stops by name:
-      the host must know the texture before the draw. Of the scene's 271 mesh
-      descriptions with the row, between 35 and 143 have a stage that needs
-      such a descriptor or a sampler off a heap; of the 44 plain ones, two at
-      most.
-    - A buffer that a heap record names is read when a region given for
-      something else holds it. No region is opened for it, and a wave that
-      reads it elsewhere stops, counted. Step 52 opens one for a dispatch, by
-      a walk too slow for each draw.
-    - A heap record whose view was made by a call the host does not serve
-      still holds a free-list link. Read as a buffer's descriptor it bounds no
-      bytes, so each load through it gives 0, and the wave runs on with no
-      stop. Only a dispatch has a count for that, of its scalar loads
-      (`ScalarLoadPastBoundZero`, step 32); a draw has the blanket
-      `ShaderApproximate` alone. Before, such a load stopped, or read near
-      address 0. Item 50 tells what the same zeros did to a cull program:
-      every lane exited and mesh draws stayed 0. So where a draw that names
-      the heap has no stop and shows no triangles, look at the records on its
-      `first made: view heap` line.
-    - The heap's region is one of the eight, so the last buffer of a draw that
-      filled them is now past the most: passed over, counted
-      `SlotInNoCommitPassedOver`, and a wave that reads it stops.
-    - A heap runs on past its own commit: in run 334 through table 0's and a
-      ring's, which most of these draws have as tables. A byte of it in no
-      region given stops, unless a buffer's region based below 4 GiB answers
-      its low half, as for a dispatch (step 80).
-    - Programs run further than before, so what step 93 says of long lists of
-      pixels holds the more.
+     - A texture's descriptor loaded off the heap at a constant offset is found
+       as one in a table is. At an offset in a register it stopped by name
+       until step 108: the host must know the texture before the draw. Of the
+       scene's 271 mesh descriptions with the row, between 35 and 143 have a
+       stage that needs such a descriptor or a sampler off a heap; of the 44
+       plain ones, two at most.
+     - A buffer that a heap record names is read when a region given for
+       something else holds it. No region is opened for it, and a wave that
+       reads it elsewhere stops, counted. Step 52 opens one for a dispatch, by
+       a walk too slow for each draw.
+     - A heap record whose view was made by a call the host does not serve
+       still holds a free-list link. Read as a buffer's descriptor it bounds no
+       bytes, so each load through it gives 0, and the wave runs on with no
+       stop. Only a dispatch has a count for that, of its scalar loads
+       (`ScalarLoadPastBoundZero`, step 32); a draw has the blanket
+       `ShaderApproximate` alone. Before, such a load stopped, or read near
+       address 0. Item 50 tells what the same zeros did to a cull program:
+       every lane exited and mesh draws stayed 0. So where a draw that names
+       the heap has no stop and shows no triangles, look at the records on its
+       `first made: view heap` line.
+     - The heap's region is one of the eight, so the last buffer of a draw that
+       filled them is now past the most: passed over, counted
+       `SlotInNoCommitPassedOver`, and a wave that reads it stops.
+     - A heap runs on past its own commit: in run 334 through table 0's and a
+       ring's, which most of these draws have as tables. A byte of it in no
+       region given stops, unless a buffer's region based below 4 GiB answers
+       its low half, as for a dispatch (step 80).
+     - Programs run further than before, so what step 93 says of long lists of
+       pixels holds the more.
 
-    **The line that shows it.** At a description's first made draw that names
-    the heap, the heap records at its root constants are logged, as step 49
-    does for a dumped compute program: `first made: view heap ... records by
-    root constant: [...]`. It knows buffer records the host wrote: a
-    texture's descriptor says `no tag` too, as a free-list link does, so read
-    the eight raw dwords. The `waves given` line names the heap's region when
-    one was opened for it. When the root view's or the first table's commit
-    holds the heap's start, it does not speak of the heap: compare the heap's
-    span on the other line with regions 0 and 1.
+     **The line that shows it.** At a description's first made draw that names
+     the heap, the heap records at its root constants are logged, as step 49
+     does for a dumped compute program: `first made: view heap ... records by
+     root constant: [...]`. It knows buffer records the host wrote: a
+     texture's descriptor says `no tag` too, as a free-list link does, so read
+     the eight raw dwords. The `waves given` line names the heap's region when
+     one was opened for it. When the root view's or the first table's commit
+     holds the heap's start, it does not speak of the heap: compare the heap's
+     span on the other line with regions 0 and 1.
 
-    **Proof.** Unit tested, and each seen failing with its rule out: kind 5 is
-    the heap and kind 6 is not; the SGPR holds the low half and not the high
-    one; a draw, an indexed draw and a mesh draw each carry the heap bound
-    before them, and none once it is unbound; a heap that is not named gives
-    no region; each check of `heap_region`, that either region's alias is
-    refused, that either may hold the start, and their order; the heap's
-    region counted among those that answer a 32-bit address and among the
-    eight; a later table it would serve, and one that would serve its bytes,
-    refused; an image's descriptor found in it; the wide entry;
-    `HeapWithoutTable`; and a heap that one region after another would serve
-    said once a description. 21,152 texts of 1,177 test programs, made by this
-    tree and by the one before it, are the same. So are 406 of 442 entries made
-    from containers with 13 sets of rows; the other 36 are the vertex and
-    pixel entries whose rows name table 0 and the heap.
+     **Proof.** Unit tested, and each seen failing with its rule out: kind 5 is
+     the heap and kind 6 is not; the SGPR holds the low half and not the high
+     one; a draw, an indexed draw and a mesh draw each carry the heap bound
+     before them, and none once it is unbound; a heap that is not named gives
+     no region; each check of `heap_region`, that either region's alias is
+     refused, that either may hold the start, and their order; the heap's
+     region counted among those that answer a 32-bit address and among the
+     eight; a later table it would serve, and one that would serve its bytes,
+     refused; an image's descriptor found in it; the wide entry;
+     `HeapWithoutTable`; and a heap that one region after another would serve
+     said once a description. 21,152 texts of 1,177 test programs, made by this
+     tree and by the one before it, are the same. So are 406 of 442 entries made
+     from containers with 13 sets of rows; the other 36 are the vertex and
+     pixel entries whose rows name table 0 and the heap.
 
-    One test is written for WARP: a mesh stage, a vertex stage and the pixel
-    of each load a buffer's descriptor off the heap at a root constant, with
-    the heap's commit 4 GiB below the buffers', then are refused with no heap
-    bound and with the heap in no held commit. It passed under Wine, over
-    vkd3d-proton on a software Vulkan adapter with the entries compiled by
-    FXC, not on WARP, which Windows CI does. There it was seen failing with
-    the heap's region left out and with it given after the buffers'. The unit
-    tests of a draw's regions go through `table_regions`, as the resolver
-    does. Not run in the game, and no title entry was compiled.
+     One test is written for WARP: a mesh stage, a vertex stage and the pixel
+     of each load a buffer's descriptor off the heap at a root constant, with
+     the heap's commit 4 GiB below the buffers', then are refused with no heap
+     bound and with the heap in no held commit. It passed under Wine, over
+     vkd3d-proton on a software Vulkan adapter with the entries compiled by
+     FXC, not on WARP, which Windows CI does. There it was seen failing with
+     the heap's region left out and with it given after the buffers'. The unit
+     tests of a draw's regions go through `table_regions`, as the resolver
+     does. Not run in the game, and no title entry was compiled.
 
-    **To read from the next run:** the records on the `first made: view heap`
-    lines: descriptors or free-list links at the indexes say the base is
-    right, other bytes that it is wrong, and links alone that the index is no
-    root constant; any draw refused as `ViewHeapUnbound`, and `memory:` lines
-    that name the view heap; the `waves given` lines with the heap's region,
-    and how many buffers are past the eight; the names the draws stop at now;
-    the `draw regions` times; and the `list splits`, as the heap's commit is
-    now read by draws and bound writable to compute programs.
+     **To read from the next run:** the records on the `first made: view heap`
+     lines: descriptors or free-list links at the indexes say the base is
+     right, other bytes that it is wrong, and links alone that the index is no
+     root constant; any draw refused as `ViewHeapUnbound`, and `memory:` lines
+     that name the view heap; the `waves given` lines with the heap's region,
+     and how many buffers are past the eight; the names the draws stop at now;
+     the `draw regions` times; and the `list splits`, as the heap's commit is
+     now read by draws and bound writable to compute programs.
 105. Built, a graphics pipeline state that may take the driver long is made on
-    a compile worker. Steps 30 and 55 moved the compute states there; the
-    graphics state was still made by the draw that found its entries
-    compiled, on the replay thread and under the draws lock. The runs so far
-    do not show what that costs: run 334 made 13 states in 10 ms, the longest
-    1 ms, as the driver had each in its cache. New code costs the driver
-    seconds. The compute states of runs 330 and 334 that took over 20 ms took
-    7 to 13 ms a KiB below 200 KiB of code and 16 to 17 above 300, the
-    longest 6.7 s; what a graphics state costs is not measured. Of the 365
-    descriptions whose draws run 334's scene asked for and was refused, 283
-    have a pixel entry and draw over step 93's list of eight regions, with
-    about 220 different pixel texts. By the sizes of step 93's table they are
-    some 60 MB of code, and by those rates 9 to 17 minutes of the driver's
-    time. They are not asked for one by one: 152 descriptions were first
-    refused `PipelineCompiling` in the one frame 4224. The title's own
-    watchdog ends a run after about 30 s with no frame.
+     a compile worker. Steps 30 and 55 moved the compute states there; the
+     graphics state was still made by the draw that found its entries
+     compiled, on the replay thread and under the draws lock. The runs so far
+     do not show what that costs: run 334 made 13 states in 10 ms, the longest
+     1 ms, as the driver had each in its cache. New code costs the driver
+     seconds. The compute states of runs 330 and 334 that took over 20 ms took
+     7 to 13 ms a KiB below 200 KiB of code and 16 to 17 above 300, the
+     longest 6.7 s; what a graphics state costs is not measured. Of the 365
+     descriptions whose draws run 334's scene asked for and was refused, 283
+     have a pixel entry and draw over step 93's list of eight regions, with
+     about 220 different pixel texts. By the sizes of step 93's table they are
+     some 60 MB of code, and by those rates 9 to 17 minutes of the driver's
+     time. They are not asked for one by one: 152 descriptions were first
+     refused `PipelineCompiling` in the one frame 4224. The title's own
+     watchdog ends a run after about 30 s with no frame.
 
-    **The rule** (`compile_queue::state_at_once`). A state is made where it
-    was, by the draw that finds the entries compiled, unless one of these
-    holds; then a job of the compile workers makes it, and its draws are
-    refused `PipelineCompiling` until it has, as they are while the entries
-    compile.
+     **The rule** (`compile_queue::state_at_once`). A state is made where it
+     was, by the draw that finds the entries compiled, unless one of these
+     holds; then a job of the compile workers makes it, and its draws are
+     refused `PipelineCompiling` until it has, as they are while the entries
+     compile.
 
-    - It has a pixel entry and the root signature of eight regions: every
-      mesh pipeline but the depth-only ones, and the plain ones step 93
-      widened. Many of these may take under a second each, so the third test
-      would never see them, and all of them take minutes.
-    - Its entries' code is over 256 KiB, a third more than the largest made in
-      run 334. It would take many seconds alone. At the rates above, 256 KiB is
-      about 4.5 s.
-    - A create on the calling thread was slow before in the run, over 1 s by
-      step 53's counter. The driver's cache is then cold, and the next ones
-      are due in the same few frames.
+     - It has a pixel entry and the root signature of eight regions: every
+       mesh pipeline with a pixel entry, also one that only exports to `null`
+       (step 106), and the plain ones steps 93 and 104 widened. Many of these
+       may take under a second each, so the third test would never see them,
+       and all of them take minutes.
+     - Its entries' code is over 256 KiB, a third more than the largest made in
+       run 334, 196,648 bytes. Of those, 64,560 were a setup geometry entry from
+       before step 100 made such entries smaller. A state over the bound would
+       take many seconds alone: at the rates above, 256 KiB is about 4.5 s.
+     - A create on the calling thread was slow before in the run, over 1 s by
+       step 53's counter. The driver's cache is then cold, and the next ones
+       are due in the same few frames.
 
-    So the loading screens' and menus' plain states, which are in the
-    driver's cache, stay with the draw: of the 13 of run 334 one, a mesh
-    pipeline's, would go to a worker. No draw of theirs is lost, and a menu
-    description whose entries another one had compiled is still made by its
-    first draw.
+     So the loading screens' and menus' plain states, which are in the
+     driver's cache, stay with the draw: of the 13 of run 334 one, a mesh
+     pipeline's, would go to a worker. No draw of theirs is lost, and a menu
+     description whose entries another one had compiled is still made by its
+     first draw.
 
-    **The job.** It is queued once the entries and the waves' state are done,
-    and raised to `Tier::DrawRefused` (step 70) there and then, a mesh
-    pipeline's too: a description is raised once, mostly before this job
-    exists, and with no tier it would wait behind every compute entry. It is
-    not before `Wide`: a refused draw costs that draw, a dispatch also what it
-    would have written (step 56). States are kept by the pipeline's key
-    (`DrawPipelines::states`), so the descriptions of one key wait on one job.
-    Whichever asks first after it is over takes its answer, and the others
-    then find the pipeline. The driver's refusal is kept too, so the others
-    are refused by it with no second create. The step uses what waves and
-    compute programs use (`Compile`, `queue_job`, `JobOver`): no new tier, no
-    new thread. `finish_wanted` (step 59) needs two executes for such a
-    pipeline, one that queues the state and one that takes it.
+     **The job.** It is queued once the entries and the waves' state are done,
+     and raised to `Tier::DrawRefused` (step 70) there and then, a mesh
+     pipeline's too: a description is raised once, mostly before this job
+     exists, and with no tier it would wait behind every compute entry. It is
+     not before `Wide`: a refused draw costs that draw, a dispatch also what it
+     would have written (step 56). States are kept by the pipeline's key
+     (`DrawPipelines::states`), so the descriptions of one key wait on one job.
+     Whichever asks first after it is over takes its answer, and the others
+     then find the pipeline. The driver's refusal is kept too, so the others
+     are refused by it with no second create. The step uses what waves and
+     compute programs use (`Compile`, `queue_job`, `JobOver`): no new tier, no
+     new thread. `finish_wanted` (step 59) needs two executes for such a
+     pipeline, one that queues the state and one that takes it.
 
-    With `wait` (pipelines made at creation, or without `compile_aside`)
-    nothing changes. No switch: the old path is the fault. No hatch: a draw
-    is refused by name and counted, nothing is approximated.
+     With `wait` (pipelines made at creation, or without `compile_aside`)
+     nothing changes. No switch: the old path is the fault. No hatch: a draw
+     is refused by name and counted, nothing is approximated.
 
-    **What is refused and was drawn before.** Draws of a pipeline whose state
-    is on a worker, for at least one frame, also when the driver has it in its
-    cache. After a slow create that is every new pipeline for the rest of the
-    run.
+     **What is refused and was drawn before.** Draws of a pipeline whose state
+     is on a worker, for at least one frame, also when the driver has it in its
+     cache. After a slow create that is every new pipeline for the rest of the
+     run.
 
-    **Limits.**
+     **Limits.**
 
-    - No frame of a run with a cold cache is the scene's picture: its parts
-      come over minutes, as their states finish. A create the run's end cuts
-      off is begun again in the next run.
-    - Until the first slow create the calling thread still makes the small
-      plain and the depth-only states when the cache is cold, each under 1 s.
-      It also makes again a state let go past `ANACONDA_PIPELINES_KEPT`
-      (step 67.13), whatever its size.
-    - In its tier a state waits behind the plain draws' entries queued before
-      it, and while states are queued no compute entry but the wide ones is
-      taken, so what those programs write stays stale for longer. A run whose
-      compiled code is kept and whose driver cache is cold queues hundreds of
-      states together.
-    - A queued job holds the code of its entries, also past the bound of step
-      67.13 on compiled code, until it has run, and its description's texts
-      are kept until the state is taken. A pipeline nothing asks for
-      again keeps its texts, which can still be dropped for their own bound,
-      and its made state for the run. That state is not counted in `host
-      pipelines` or `draw driver`, and is not under the cap of step 67.13.
-    - The workers make more large states, and step 73 saw the process hold
-      0.66 MiB a KB of code while the driver works. Whether these fit under
-      the memory cap was not seen.
-    - Whether the driver holds a lock that the replay thread's submits wait
-      on while a worker creates is not known.
+     - No frame of a run with a cold cache is the scene's picture: its parts
+       come over minutes, as their states finish. A create the run's end cuts
+       off is begun again in the next run.
+     - Until the first slow create the calling thread still makes the small
+       states of two regions and those with no pixel entry when the cache is
+       cold, each under 1 s. It also makes again a state let go past
+       `ANACONDA_PIPELINES_KEPT` (step 67.13), whatever its size.
+     - In its tier a state waits behind the plain draws' entries queued before
+       it, and while states are queued no compute entry but the wide ones is
+       taken, so what those programs write stays stale for longer. A run whose
+       compiled code is kept and whose driver cache is cold queues hundreds of
+       states together.
+     - A queued job holds the code of its entries, also past the bound of step
+       67.13 on compiled code, until it has run, and its description's texts
+       are kept until the state is taken. A pipeline nothing asks for
+       again keeps its texts, which can still be dropped for their own bound,
+       and its made state for the run. That state is not counted in `host
+       pipelines` or `draw driver`, and is not under the cap of step 67.13.
+     - The workers make more large states, and step 73 saw the process hold
+       0.66 MiB a KB of code while the driver works. Whether these fit under
+       the memory cap was not seen.
+     - Whether the driver holds a lock that the replay thread's submits wait
+       on while a worker creates is not known.
 
-    **Log lines.** `[graphics] description D: making its graphics state from B
-    bytes, W ms after it was asked for`, on the thread that makes it, in place
-    of `host pipeline N: making it from entries DXC compiled`; W is the time
-    in the queue. `host pipeline N: ..., made in T ms on a compile worker, for
-    description D`; without those words the draw made it. In the measure line
-    `draw driver` is all graphics states, `calling-thread creates` those made
-    there, `driver` the workers' of both kinds, and the queue's `draw` and
-    `urgent` counts include the states queued.
+     **Log lines.** `[graphics] description D: making its graphics state from B
+     bytes, W ms after it was asked for`, on the thread that makes it, in place
+     of `host pipeline N: making it from entries DXC compiled`; W is the time
+     in the queue. `host pipeline N: ..., made in T ms on a compile worker, for
+     description D`; without those words the draw made it. In the measure line
+     `draw driver` is all graphics states, `calling-thread creates` those made
+     there, `driver` the workers' of both kinds, and the queue's `draw` and
+     `urgent` counts include the states queued.
 
-    **Proof.** Unit tested headless: the largest state made so far and one at
-    the bound are made at once, one byte more, a small one with a wide pixel
-    and a small one after a slow create are not; seen failing with each of
-    the three tests taken out, and with `<` for `<=`. Compiled for Linux and
-    for a Windows target.
+     **Proof.** Unit tested headless: the largest state made so far and one at
+     the bound are made at once, one byte more, a small one with a wide pixel
+     and a small one after a slow create are not; seen failing with each of
+     the three tests taken out, and with `<` for `<=`. Compiled for Linux and
+     for a Windows target.
 
-    The tests written for WARP were run under Wine, over vkd3d-proton on a
-    software Vulkan adapter with the entries compiled by FXC; not on WARP,
-    which Windows CI does, and not on a graphics card. Passed there, each
-    with what was seen to fail it:
+     The tests written for WARP were run under Wine, over vkd3d-proton on a
+     software Vulkan adapter with the entries compiled by FXC; not on WARP,
+     which Windows CI does, and not on a graphics card. Passed there, each
+     with what was seen to fail it:
 
-    - A mesh description refused `PipelineCompiling` while its waves' job
-      runs and then its state's, and made with neither create on the calling
-      thread: no state made aside; the pixel's form not looked at.
-    - Two mesh descriptions of one key given one state, made once; and the
-      same pipeline without its pixel made by its first draw: the state asked
-      for not looked up by its key, or the depth-only one taken for a wide
-      one.
-    - A mesh state of nine targets refused on the worker: the refusal
-      dropped; and another description of its key refused by it at its first
-      draw: the refusal not kept.
-    - A plain pipeline, and another of the same entries made by its first
-      draw: every state made aside; every pixel taken for a wide one.
-    - In the D3D12 crate, a small plain state left to a worker after a slow
-      create and raised to `Tier::DrawRefused`, one waited for made in line
-      all the same, one over 256 KiB by the sum of its entries, and the
-      driver's time of a create in line counted, without the time a refusal
-      takes to read its texts: the slow create not passed on; the raise, or
-      the look at `wait`, taken out; the vertex code counted alone; no time
-      given to `calling-thread creates`, or to `draw driver`; the reading of
-      the texts timed too.
+     - A mesh description refused `PipelineCompiling` while its waves' job
+       runs and then its state's, and made with neither create on the calling
+       thread: no state made aside; the pixel's form not looked at.
+     - Two mesh descriptions of one key given one state, made once; and the
+       same pipeline without its pixel made by its first draw: the state asked
+       for not looked up by its key, or the depth-only one taken for a wide
+       one.
+     - A mesh state of nine targets refused on the worker: the refusal
+       dropped; and another description of its key refused by it at its first
+       draw: the refusal not kept.
+     - A plain pipeline, and another of the same entries made by its first
+       draw: every state made aside; every pixel taken for a wide one.
+     - In the D3D12 crate, a small plain state left to a worker after a slow
+       create and raised to `Tier::DrawRefused`, one waited for made in line
+       all the same, one over 256 KiB only by the sum of its three entries,
+       and the driver's time of a create in line counted, without the time a
+       refusal takes to read its texts: the slow create not passed on; the
+       raise, or the look at `wait`, taken out; the code of any one entry left
+       out of the sum; no time given to `calling-thread creates`, or to
+       `draw driver`; the reading of the texts timed too.
 
-    The other tests of the draws and the resolver pass there as well, but for
-    the four of a pixel that needs its quad, which that adapter does not run
-    as WARP does (step 91).
+     The other tests of the draws and the resolver pass there as well, but for
+     the four of a pixel that needs its quad, which that adapter does not run
+     as WARP does (step 91).
 
-    Not tested: what a graphics state costs a real driver, and, here, any of
-    this with entries DXC compiled. Not run in the game.
+     Not tested: what a graphics state costs a real driver, and, here, any of
+     this with entries DXC compiled. Not run in the game.
 
-    To read from the next run: `calling-thread creates` with 0 or 1 slow, and
-    no watchdog exception; `made in T ms on a compile worker` against the
-    bytes of its `making its graphics state` line, the first times of a
-    graphics state not from the cache; the longest W; the `draw driver`
-    total; the `PipelineCompiling` refusals, and whether they stop growing;
-    and the memory the process holds against its cap.
+     To read from the next run: `calling-thread creates` with 0 or 1 slow, and
+     no watchdog exception; `made in T ms on a compile worker` against the
+     bytes of its `making its graphics state` line, the first times of a
+     graphics state not from the cache; the longest W; the `draw driver`
+     total; the `PipelineCompiling` refusals, and whether they stop growing;
+     and the memory the process holds against its cap.
 
 106. Built, an export to `null` (§3): 203 of the 1,669 pixel shaders in run
      82's survey end with `exp null off, off, off, off done vm`. It sends no
@@ -10258,6 +10264,158 @@ compute, and drawn from what the waves exported.
      format) and how many the S#'s form (a border), and how many of its images
      are not given, as a shadow map may be a depth target the host does not
      bind yet.
+
+108. Built, a T# at an address the program works out is found by the host
+     before the draw (§11.10). Until this step only one loaded at a constant
+     offset from an address in launch SGPRs was. Any other access stopped as
+     "not one scalar load through a launch address", with no word of why.
+
+     In run 334 all 278 mesh descriptions that the scene's draws asked for
+     and were refused load a buffer's dword and have root constants. Between
+     21 and 85 of them have a mesh stage that loads a T# it declares no
+     texture for, which is one off the view heap (step 104), and so do 14 to
+     65 of their 224 pixel stages, and none to two of the 81 pixel stages of
+     plain draws. The low ends count programs with a listed image
+     instruction, the high ends any load of eight dwords past the declared
+     textures. No log holds the instructions between. That the heap's index
+     is a dword of the draw's own block, found by a root constant, is
+     inferred: no root constant logged is an index itself. Between 24 and 89
+     of the 278 have no other stop at a T# or an S#.
+
+     **The rule.** The provenance pass already knew which values are the same
+     for a whole draw (`Uniform`). `ImageSources::site` now walks such a
+     value back to the launch SGPRs and constants and gives the host a list
+     of steps (`anaconda_wave::image::ImageSite`): whole scalar loads, and
+     scalar operations the interpreter runs as a function of their sources,
+     `s_mulk_i32` and `s_bfe_u32` among them. Each instruction is one step
+     however often its value is used, and the list, the T#'s own load
+     counted, is at most 32 long. A tree of values could be read 2^30 times,
+     on the replay thread.
+
+     `image_address` runs the list once, in order, before each draw or
+     dispatch. It uses the interpreter's own functions and the wave's regions
+     in the wave's order, so each load is one read, a dword past a buffer's
+     bound is 0, and an address the wave would stop at is none. It does not
+     read an SGPR that the launch does not fill as 0, as it did: the image is
+     then not given, with the SGPR's name. The same for a load whose dwords
+     lie in two regions that are not one run of title memory.
+
+     **What keeps it exact.** The shader's texts do not change but for those
+     whose stop goes: the wave still loads the T# itself and compares its
+     eight dwords with the ones the host bound a texture for, and the lanes
+     stop if they differ (`image::NOT_GIVEN`). So an index that changes after
+     the host read it stops lanes and never shows a wrong texture. No hatch
+     and no switch.
+
+     **What still stops, now by what the T# rests on** (`provenance::Leaf`).
+     The stop's text and `stops_by_name`, so the `draw entries:` lines, say
+     which. Of several the one furthest down this list is said:
+
+     - eight dwords that are not one load's run;
+     - more than 32 steps;
+     - a scalar instruction not followed: among them `s_bitset*`, `s_cmov*`,
+       `s_cmpk_*`, `s_addk_i32` and `s_bfe_i32`, which the pass knows and the
+       host does not run yet;
+     - M0 or EXEC; VCC; neither is followed by the pass;
+     - what a call with no callee linked left;
+     - a value that differs by the path taken or in a loop;
+     - a vector instruction's result, such as `v_readfirstlane_b32`. If that
+       is lane data, no work before the draw can find it. But a value of the
+       whole draw that only passed through a VGPR (`v_mov_b32` and then
+       `v_readfirstlane_b32`, or a spill by `v_writelane_b32` and
+       `v_readlane_b32`) is named so too, and the host could follow it.
+
+     The passes that name the table slots a program writes, or reads as
+     buffers (`writes_within_tables`, `table_slots_read_as_buffers`), still
+     take a descriptor loaded at an offset in a register for one of no known
+     slot. If they followed it as a T# is, a store through any slot could be
+     booked to the first, and the memory it wrote would not be marked.
+
+     **Limits.**
+
+     - Whether the scene's chains are of this kind is not known. Run 86's
+       survey of the start-up shaders has 1,310 of 1,459 image accesses of
+       mesh programs at such an address, and 14,511 of 35,826 of pixel
+       programs, the T#s in tables among them.
+     - Mesh stages that stopped now draw, and their pixels run whole
+       programs, so what step 93 says of long lists of pixels holds the more.
+       A list the GPU works on for too long can lose the device.
+     - The streamed textures such a program names are loaded at the first draw
+       that reads them, on the replay thread (step 89).
+     - Three or four reads of title memory a T# where there was one, some of
+       them uncached. Two T#s of a draw that share a load read it twice.
+     - An image more in a program can push a later one past the 64 that are
+       bound (`TOO_MANY_IMAGES`).
+     - An image more is also a view more in the heap of 65,536 that the draws
+       of one execute share. Once it is full, whole draws are refused, as
+       `arguments refused: the image heap has no room for its views`, where
+       only some lanes stopped before. Run 334 had about 2,380 refused draws
+       a frame: were they all in one execute, 28 images for each, its stages
+       together, would be too many.
+     - A program's S# may still come from the sampler heap, whose SGPR is 0
+       (step 104), and stops there.
+
+     **Every sampler in the log.** Device method 61 makes a sampler's
+     descriptor from a description, and method 24 copies it into the heap the
+     shaders read. Run 334 has 54 samplers, and its log 13 of their
+     descriptions, as it keeps a method's first calls and three frames. Method
+     61 is now logged as the view creations are, each call with its heap
+     index and the first 24 dwords of its description, as `view creation by
+     method 61 not served: ...`. It is no more served than it was.
+
+     **Proof.** Unit tested headless, and each seen failing with its rule
+     out. Through the lowering, the host and the interpreter on one memory,
+     14 programs: an index in a block; one past the block's bound; both sides
+     of a select; a field times a stride; a field of 32 bits or more, where
+     the wave stops; two negative factors; a sum with its carry; operations on
+     two dwords; a pointer in memory; a high half of 0; an offset register off
+     a dword; part of a wider load; and a pointer off a dword, where the wave
+     stops. In the walk: 32 steps followed and 33 not, in a chain and side by
+     side, each instruction one step, each reason above by its name, the later
+     of two in either order, and one T# one image however its address is made.
+     In the host: the order of the regions and which answer a 32-bit address,
+     a T# past its buffer's bound or its region's end, an SGPR not launched,
+     dwords in two regions, 31 loads each read once, and an index that changes
+     between two draws. A store and a buffer read at an offset register are
+     still of no known slot.
+
+     23,326 texts of the test programs in every form of entry, and 468 of
+     entries made from containers, made by this tree and by the one before it,
+     are the same, byte for byte. Of the 5,634 programs the crate's tests
+     lowered before, two differ, whose T# is now followed: one with the high
+     half in another launch SGPR than the next, one at an offset register.
+
+     Written for WARP, which Windows CI runs, and run here under Wine, over
+     vkd3d-proton on a software Vulkan adapter with the entries compiled by
+     FXC. The 14 programs leave waves of 64 and of 32 lanes as the
+     interpreter does, and stop where another image than the T#'s is given. A
+     mesh stage and its pixel stage read three textures off the heap, in a
+     commit of its own, at indexes in a block, each draw at the indexes of
+     its time; when a dispatch of the same execute writes the mesh's index or
+     the pixel's after the host read it, the lanes stop and no colour is
+     drawn. That was seen failing with the shader's compare out, where the
+     mesh drew on with no stop. Not run on WARP, on a graphics card or in the
+     game, and no title entry was compiled.
+
+     **To read from the next run**, in this order:
+
+     - a lost device, and the lists before it;
+     - `textures loaded so far`, its time and `let go for room`;
+     - the reasons above by stage, on the `draw entries:` and stop lines. Many
+       of VCC say that the pass should follow it. Many of a vector
+       instruction's result may say that the shader must index the textures
+       itself, but values that only passed through a VGPR are counted there
+       too. Before that is built, see which instructions they are: no line
+       says, the entries' texts do (`ANACONDA_HLSL_DUMP`);
+     - why images are `not given`, on the `resolve:` lines, which hold each
+       T#'s steps: null views (heap indexes 0 to 9) are likely. Each image
+       of a description is logged once, with its first reason, though its
+       index may change at each draw: a later reason is not seen, and the
+       lines are no count of draws;
+     - the 54 descriptions of method 61;
+     - `T#s N totalling T ms, longest L ms` in the `[measure] replay:` line:
+       the time to find and read the T#s alone, without the textures' loading
+       (`T#s busy` while the resolver is at work).
 
 110. Built, the image accesses of run 82's survey whose address was the stop
      (§11.10). `a16`, coordinates of 16 bits: a load from a 2D image in 206

@@ -44,8 +44,10 @@ pub(super) const DRAW_LIKE: usize = 12;
 /// render target and depth views, and the simple copy; and, since compute
 /// replay plan E, the PC's constant buffer view and the console's buffer
 /// view at an address (slot 70), whose unserved calls may fill the
-/// descriptors compute tables hold.
-pub(super) const VIEW_CREATIONS: [usize; 7] = [17, 18, 19, 20, 21, 24, 70];
+/// descriptors compute tables hold. With them slot 61, which fills each
+/// descriptor of the title's sampler heap that slot 24 copies on
+/// (docs/shader-draw-form.md §12.4 step 108).
+pub(super) const VIEW_CREATIONS: [usize; 8] = [17, 18, 19, 20, 21, 24, 61, 70];
 
 /// Calls of each view creation logged from the start of a run: the title
 /// makes its targets' views at start-up, before any frame logged in order,
@@ -740,6 +742,8 @@ mod tests {
                 "a device method only"
             );
         }
+        // Each of the 54 samplers the title made in run 334.
+        assert!(view_creation_logged(DEVICE_KIND, 61, 53));
         assert!(!view_creation_logged(DEVICE_KIND, 22, 0));
     }
 

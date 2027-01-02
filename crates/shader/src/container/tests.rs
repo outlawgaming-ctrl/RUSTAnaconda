@@ -2132,17 +2132,15 @@ const TABLE_T_SHARP_SLOT_2: [u32; 2] = [0xf40c_0202, 0xfa00_0040];
 /// `image_sample v[0:3], v[4:5], s[8:15], s[16:19]`: reads the T# at s8.
 const SAMPLE_S8: [u32; 2] = [0xf080_0f08, 0x0082_0004];
 /// The image a program reads through it.
-const SLOT_2_READ: ImageUse = ImageUse {
-    shape: anaconda_wave::image::Shape::Plane,
-    site: anaconda_wave::image::ImageSite {
-        sgpr: 4,
-        paired: true,
-        offset: 0x40,
-    },
-    stored: false,
-    sampled: true,
-    levels: true,
-};
+fn slot_2_read() -> ImageUse {
+    ImageUse {
+        shape: anaconda_wave::image::Shape::Plane,
+        site: anaconda_wave::image::ImageSite::through(4, true, 0x40),
+        stored: false,
+        sampled: true,
+        levels: true,
+    }
+}
 /// `s_load_dwordx4 s[8:11], s[4:5], s9`: a V# off the table at s4 at an
 /// offset register.
 const TABLE_V_SHARP_AT_S9: [u32; 2] = [0xf408_0202, 0x1200_0000];
@@ -2151,16 +2149,16 @@ const TABLE_V_SHARP_AT_S9: [u32; 2] = [0xf408_0202, 0x1200_0000];
 fn each_entry_hands_on_the_images_it_reads() {
     let program = [&TABLE_T_SHARP_SLOT_2[..], &SAMPLE_S8, &[ENDPGM]].concat();
     let (vertex, _) = vertex_entry(&container(&program), None, StepLimits::BUILT_IN);
-    assert_eq!(vertex.unwrap().images, [SLOT_2_READ]);
+    assert_eq!(vertex.unwrap().images, [slot_2_read()]);
     let code = code(&program);
     let (record, tail) = filled_record(FILLED_RECORD_BYTES, &code);
     let primitive = container_of(&fssm_with(&[PRIMITIVE_STAGE], &record, &code, &tail));
     let (mesh, _) = mesh_entry(&primitive, StepLimits::BUILT_IN);
-    assert_eq!(mesh.unwrap().images, [SLOT_2_READ]);
+    assert_eq!(mesh.unwrap().images, [slot_2_read()]);
     let rows = [[3, 0, 1, 0, 4], [0, 0, 1, 0, 0x105]];
     let compute = compute_container_with_rows(&program, 6, &rows);
     let compute = compute_entry(&compute, StepLimits::BUILT_IN);
-    assert_eq!(compute.unwrap().images, [SLOT_2_READ]);
+    assert_eq!(compute.unwrap().images, [slot_2_read()]);
 }
 
 #[test]

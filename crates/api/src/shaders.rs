@@ -3161,8 +3161,8 @@ pub(crate) mod tests {
         // It carries where each entry loads its images' T#s.
         let [read, sampled] = [0x40, 0x20].map(|offset| image(offset, false));
         let [mut reading, mut sampling] = [entry(None), entry(None)];
-        reading.images = vec![read];
-        sampling.images = vec![sampled];
+        reading.images = vec![read.clone()];
+        sampling.images = vec![sampled.clone()];
         let sampling = entries(Held::new(reading), Some(Held::new(sampling)));
         let pipeline = draw_pipeline(&sampling, None, &triangles, &carried, None, &no_names);
         assert_eq!(pipeline.images, [&[read], &[sampled]]);
@@ -3464,13 +3464,8 @@ pub(crate) mod tests {
 
     /// An image of the T# at byte `offset` from launch SGPR 0's address.
     fn image(offset: u32, stored: bool) -> anaconda_shader::ImageUse {
-        let site = anaconda_shader::ImageSite {
-            sgpr: 0,
-            paired: false,
-            offset,
-        };
         anaconda_shader::ImageUse {
-            site,
+            site: anaconda_shader::ImageSite::through(0, false, offset),
             shape: anaconda_memory::list::shader_view::Shape::Plane,
             stored,
             sampled: false,

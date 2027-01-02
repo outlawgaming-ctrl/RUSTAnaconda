@@ -371,6 +371,10 @@ pub struct HostCounters {
     /// §12.4 steps 93 and 104); `None` when the host could not read it
     /// without waiting.
     pub draw_regions: Option<StageTime>,
+    /// The times the T# of an image a draw or dispatch names was found in
+    /// title memory and read, or refused, its texture not counted
+    /// (docs/shader-draw-form.md §12.4 step 108); `None` as the one before.
+    pub t_sharps: Option<StageTime>,
     /// The title's frees of GPU-visible memory and what they waited for
     /// (docs/shader-draw-form.md §12.4 step 62).
     pub releases: ReleaseCounts,
@@ -835,6 +839,10 @@ impl fmt::Display for HostCounters {
             Some(time) => write!(f, "draw regions {time}, ")?,
             None => write!(f, "draw regions busy, ")?,
         }
+        match self.t_sharps {
+            Some(time) => write!(f, "T#s {time}, ")?,
+            None => write!(f, "T#s busy, ")?,
+        }
         write!(f, "{}, ", self.releases)?;
         match self.written {
             Some(written) => write!(f, "{written}, ")?,
@@ -1250,6 +1258,7 @@ mod tests {
                 longest: std::time::Duration::from_millis(5),
                 ..stage(6, 12)
             }),
+            t_sharps: Some(stage(7, 3)),
             releases: ReleaseCounts {
                 untracked: 5,
                 closed: 3,
@@ -1322,7 +1331,7 @@ mod tests {
              execute 0 totalling 0 ms, longest 0 ms, commit 0 \
              totalling 0 ms, longest 0 ms, release 1 totalling 20 ms, longest 20 ms, read-back 0 \
              totalling 0 ms, longest 0 ms, drop 0 totalling 0 ms, longest 0 ms), draw regions 6 \
-             totalling 12 ms, longest 5 ms, releases \
+             totalling 12 ms, longest 5 ms, T#s 7 totalling 3 ms, longest 3 ms, releases \
              untracked 5 closed 3 open 1, release write waits 2 totalling 30 ms, longest 30 ms, \
              release lock waits 4 totalling 6 ms, longest 6 ms, buffers open 3 \
              (most 9), refusals of unknown writes 20 of named \
@@ -1343,6 +1352,7 @@ mod tests {
         counters.written = None;
         counters.gpu_waits = None;
         counters.draw_regions = None;
+        counters.t_sharps = None;
         counters.key_bytes = None;
         counters.releases = ReleaseCounts::default();
         counters.compile = CompileCounts {
@@ -1352,7 +1362,7 @@ mod tests {
         };
         assert_eq!(
             counters.to_string(),
-            "list splits busy, GPU waits busy, draw regions busy, releases untracked 0 closed 0 open 0, release \
+            "list splits busy, GPU waits busy, draw regions busy, T#s busy, releases untracked 0 closed 0 open 0, release \
              write waits 0 totalling 0 ms, longest 0 ms, release lock waits 0 totalling 0 ms, \
              longest 0 ms, buffers busy, compile queue 12 deep (compute 0 \
              DXC 0 FXC, draw 0 DXC 12 FXC, urgent 0, wanted 0), longest compile wait 0 ms, lowering 0 totalling 0 ms, longest 0 ms, FXC 0 totalling 0 ms, \

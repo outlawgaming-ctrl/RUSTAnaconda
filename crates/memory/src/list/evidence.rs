@@ -2,8 +2,10 @@
 //! logic for its log lines (docs/shader-draw-form.md §12.4 step 49):
 //! each buffer it names summarized whole once it has run
 //! ([`BufferSummary`]), and the view heap's records its root constants
-//! may index, each with whether the host wrote it ([`heap_records`]).
-//! Evidence only: nothing here decides what replay makes.
+//! may index, each with whether the host wrote it ([`heap_records`],
+//! [`heap_record_said`]), which a description's first made draw logs too
+//! (step 104). Evidence only, but for [`heap_records`]: a dispatch is also
+//! given regions by the records it picks (step 52).
 
 use super::view::{record, BufferView, DESCRIPTOR_BYTES, RECORD_TAG, WRITABLE_TAG};
 use super::{MESH_ARGUMENT_BYTES, WORD_BYTES};

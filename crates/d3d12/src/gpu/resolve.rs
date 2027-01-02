@@ -75,7 +75,8 @@
 //! - For each image a draw's or dispatch's program names
 //!   (`DrawFacts::images`, `ComputeFacts::images`,
 //!   docs/shader-draw-form.md §11.10) the T# is read where its wave loads
-//!   it ([`image_address`]). It names the target or written texture at its
+//!   it, at an address the host works out as the wave does
+//!   ([`image_address`]). It names the target or written texture at its
 //!   base address (`Target::address`) when it is the T# the host wrote for
 //!   that one ([`sampled`]), or else the resource of the newest texture view
 //!   the title made there ([`Resolve::texture_viewed`]), whose texture a
@@ -193,7 +194,7 @@ use anaconda_memory::sections::{run_sections, Access};
 use anaconda_memory::{if_free, Descriptions, StageTime};
 use anaconda_pipeline::launch::{Launch, SourceKind};
 use anaconda_shader::{
-    compute_pass_launches, draw_launch, give_images, wide_draw_launch, ImageUse, Region,
+    compute_pass_launches, draw_launch, give_images, wide_draw_launch, ImageSite, ImageUse, Region,
     COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, IMAGES_READ, IMAGES_STORED, MISS_DWORDS,
 };
 use anaconda_texture::Description;
@@ -410,6 +411,10 @@ struct Inner {
     /// The times of [`DrawResolver::given_regions`], for the run's measure
     /// line.
     draw_regions: StageTime,
+    /// The times a draw's or dispatch's T# was found and read
+    /// ([`DrawResolver::t_sharp`]), or refused, its texture not counted
+    /// (docs/shader-draw-form.md §12.4 step 108).
+    t_sharps: StageTime,
     /// Each view of a texture, or `None` when it could not be made.
     views: HashMap<(TextureKey, TargetView), Option<View>>,
     launch: Ring,
@@ -658,6 +663,7 @@ impl DrawResolver {
                 states: HashMap::new(),
                 shown: None,
                 draw_regions: StageTime::default(),
+                t_sharps: StageTime::default(),
                 views: HashMap::new(),
                 launch,
                 compute_launch,
@@ -781,6 +787,12 @@ impl DrawResolver {
         if_free(&self.inner, |inner| inner.draw_regions)
     }
 
+    /// The times a T# was found and read, or refused, without waiting, as
+    /// [`DrawResolver::draw_regions`].
+    pub fn t_sharps(&self) -> Option<StageTime> {
+        if_free(&self.inner, |inner| inner.t_sharps)
+    }
+
     /// The descriptor of `target`'s view, made with its texture at first
     /// use.
     fn view(&self, target: &Target) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
@@ -866,15 +878,12 @@ impl DrawResolver {
         (regions, low): (&[Region], usize),
         read: u32,
     ) -> Vec<Option<GivenImage>> {
-        let spans = regions
-            .iter()
-            .map(|region| (region.base, u64::from(region.dwords) * DWORD_BYTES));
         let given = |image: &ImageUse| {
-            let at = image_address(sgprs, image.site, spans.clone(), low)
-                .ok_or_else(|| format!("{:?} is in no memory region it has", image.site))?;
-            let (_, words) = self
-                .title_dwords::<T_DWORDS>(at)
-                .map_err(|why| format!("the T# at {at:#x}: {why}"))?;
+            let started = Instant::now();
+            let t_sharp = self.t_sharp(&image.site, sgprs, regions, low);
+            let took = started.elapsed();
+            self.inner.lock().unwrap().t_sharps.add(took);
+            let (at, words) = t_sharp?;
             let used = if image.stored {
                 STATE_UNORDERED_ACCESS
             } else {
@@ -885,7 +894,7 @@ impl DrawResolver {
             self.with_levels_loaded(at, named?)
         };
         let said = |image: &ImageUse, why: String| {
-            let key = Said::ImageNotGiven(what, *image);
+            let key = Said::ImageNotGiven(what, image.clone());
             if self.inner.lock().unwrap().said.first_time(key) {
                 eprintln!("[graphics] resolve: {what}: {image:?} not given: {why}");
             }
@@ -893,6 +902,29 @@ impl DrawResolver {
         uses.iter()
             .map(|image| given(image).map_err(|why| said(image, why)).ok())
             .collect()
+    }
+
+    /// The title address of the T# at `site` and its words, read there, for a
+    /// wave launched with `sgprs` and given `regions`, as
+    /// [`DrawResolver::images`] says, or why there are none.
+    // shortcut: a load two T#s of a draw share is read for each; keep a
+    // draw's dwords once the `T#s` time on the measure line asks for it.
+    fn t_sharp(
+        &self,
+        site: &ImageSite,
+        sgprs: &[(u8, u32)],
+        regions: &[Region],
+        low: usize,
+    ) -> Result<(u64, [u32; T_DWORDS]), String> {
+        let spans = regions
+            .iter()
+            .map(|region| (region.base, u64::from(region.dwords) * DWORD_BYTES));
+        let read = |at, count| self.title_words(at, count).map(|(_, dwords)| dwords);
+        let at = image_address(sgprs, site, spans, low, read)?;
+        let (_, words) = self
+            .title_dwords(at)
+            .map_err(|why| format!("the T# at {at:#x}: {why}"))?;
+        Ok((at, words))
     }
 
     /// The image the T# `words`, read at `at`, names, or why a shader that
@@ -3852,11 +3884,7 @@ pub(super) mod tests {
     /// An image a program declares as one of `shape`.
     fn image_use(shape: Shape, stored: bool, any_level: bool) -> ImageUse {
         ImageUse {
-            site: anaconda_shader::ImageSite {
-                sgpr: 0,
-                paired: true,
-                offset: 0,
-            },
+            site: ImageSite::through(0, true, 0),
             shape,
             stored,
             sampled: any_level,
