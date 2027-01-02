@@ -221,12 +221,13 @@ pub enum Hatch {
     /// the title's programs are shown to store nothing either can change.
     VertexStoreAssumed,
     /// A result of an occlusion query written for the title as not known
-    /// (docs/shader-draw-form.md §12.4 step 126), one for each: a draw of
-    /// the query was not made or may have read an old count, the title did
-    /// not end it, its list was never executed or the host could not count.
+    /// (docs/shader-draw-form.md §12.4 steps 126 and 136), one for each: a
+    /// draw of the query was not made, reached a shader stop or may have read
+    /// an old count, the title did not end it, its list was never executed or
+    /// the host could not count.
     /// The title skips its visibility callbacks for such a result (read in
     /// run 76); that this leaves the object shown is inferred. Removed when
-    /// every draw is made.
+    /// every draw is made and none stops.
     QueryResultUnknown,
     /// An unimplemented console function that returned a value under
     /// `ANACONDA_STUBS=log` (its declared failure, else 0) so the run could

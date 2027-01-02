@@ -262,8 +262,8 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
     /// call is made: title memory, the title's fences included, is then as
     /// the work so far left it. Never a spin. Returns what the stops of
     /// the lists it settled say that no execute has reported yet, for the
-    /// caller to count as `Hatch::ShaderStopped` and
-    /// `Hatch::GpuStepLimitHit`.
+    /// caller to count as `Hatch::ShaderStopped`, `Hatch::GpuStepLimitHit`
+    /// and `Hatch::QueryResultUnknown`.
     fn finish_work(&self) -> list::resolve::StopsRead {
         list::resolve::StopsRead::default()
     }

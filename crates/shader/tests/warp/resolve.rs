@@ -51,7 +51,7 @@ use anaconda_memory::list::barrier::{
     LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS, TEXTURE_BARRIER_BYTES,
 };
 use anaconda_memory::list::indirect::{Argument, Writer};
-use anaconda_memory::list::query::{Query, Resolve as QueryResolve};
+use anaconda_memory::list::query::{Count, Query, Resolve as QueryResolve, Unknown};
 use anaconda_memory::list::replay::{Executed, Unresolved};
 use anaconda_memory::list::resolve::{
     resource_description, FetchFacts, FetchInput, COMPUTE_GROUPS_PER_PASS, COMPUTE_PASSES_MAX,
@@ -102,6 +102,7 @@ use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::export::ColourFormat;
 use anaconda_wave::fetch::{Fetch, Format, Input, FLOAT_BYTES};
 use anaconda_wave::memory::{Memory, RAW_BOUNDED, RAW_DWORDS};
+use anaconda_wave::mesh::MAX_VERTICES;
 use anaconda_wave::VGPRS;
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
@@ -699,17 +700,49 @@ impl Title {
     }
 
     /// What replaying `lists` made of them, once the GPU has run them
-    /// (`TitleHeaps::settle`), with the stop reasons they reached and the
-    /// stages at the step limit.
+    /// (`TitleHeaps::settle`), with the stop reasons they reached, the
+    /// stages at the step limit and the query results not known for a stop.
     fn execute_all(&self, lists: &[&Recording]) -> Executed {
         let executed = self.heaps().execute(lists);
         let settled = self.heaps().settle();
         Executed {
             stops_reached: executed.stops_reached + settled.reached,
             step_limits_hit: executed.step_limits_hit + settled.step_limits_hit,
+            query_results_unknown: executed.query_results_unknown + settled.query_results,
             ..executed
         }
     }
+
+    /// What the queries of each resolve of the last execute counted, read
+    /// now.
+    fn counts(&self) -> Vec<Vec<Count>> {
+        let reads = self.heaps().query_results();
+        reads.into_iter().map(|read| read()).collect()
+    }
+}
+
+/// The occlusion query `index` of the title's one query heap.
+fn query(index: u32) -> Query {
+    Query {
+        heap: 0x5000,
+        index,
+    }
+}
+
+/// The resolve of the first `count` queries.
+fn resolve_queries(count: u32) -> Command {
+    Command::ResolveQueries(QueryResolve {
+        first: query(0),
+        count,
+        buffer: 0x6000,
+        at: 0x8000,
+    })
+}
+
+/// The pixels of `title`'s target that are not its clear's.
+fn pixels_drawn(gpu: &GpuContext, title: &Title) -> u64 {
+    let drawn = |pixel: &&[u32; CHANNELS]| **pixel != [CLEAR.to_bits(); CHANNELS];
+    target_pixels(gpu, title).iter().filter(drawn).count() as u64
 }
 
 impl Drop for Title {
@@ -1088,9 +1121,10 @@ fn a_mesh_dispatch_through_the_resolver_draws_its_groups_triangles() {
     assert_eq!(Readback::of(&gpu, &target), pixels);
 }
 
-/// What this proves (docs/shader-draw-form.md §12.4 step 126): a query of
-/// the title counts the samples a mesh dispatch draws, one for each pixel
-/// of its triangles, which do not overlap.
+/// What this proves (docs/shader-draw-form.md §12.4 steps 126 and 136): a
+/// query of the title counts the samples a mesh dispatch draws, one for each
+/// pixel of its triangles, which do not overlap. With a group that stops for
+/// what it asks for, the other drawn as before, it is not known.
 #[test]
 fn a_query_counts_the_samples_a_mesh_dispatch_draws() {
     let _turn = turn();
@@ -1098,43 +1132,38 @@ fn a_query_counts_the_samples_a_mesh_dispatch_draws() {
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
     let gpu = Arc::new(gpu);
-    let scene = mesh::memory(None);
-    let title = Title::of(&gpu, mesh_described(), [MESH].into(), |dwords| {
-        dwords[..scene.dwords.len()].copy_from_slice(&scene.dwords);
-    });
-    let query = Query {
-        heap: 0x5000,
-        index: 0,
-    };
-    let mut list = mesh_list_ending(title.host as u64, Command::BeginQuery(query));
-    for command in [
-        Command::DispatchMesh {
-            x: FIRST_GROUP + GROUPS,
-            y: 1,
-            z: 1,
-        },
-        Command::EndQuery(query),
-        Command::ResolveQueries(QueryResolve {
-            first: query,
-            count: 1,
-            buffer: 0x6000,
-            at: 0x8000,
-        }),
-    ] {
-        list.push(command);
+    let refused = mesh::request((MAX_VERTICES + 1, 1));
+    for (first_request, stops) in [(None, false), (Some(refused), true)] {
+        let scene = mesh::memory(first_request);
+        let title = Title::of(&gpu, mesh_described(), [MESH].into(), |dwords| {
+            dwords[..scene.dwords.len()].copy_from_slice(&scene.dwords);
+        });
+        let mut list = mesh_list_ending(title.host as u64, Command::BeginQuery(query(0)));
+        for command in [
+            Command::DispatchMesh {
+                x: FIRST_GROUP + GROUPS,
+                y: 1,
+                z: 1,
+            },
+            Command::EndQuery(query(0)),
+            resolve_queries(1),
+        ] {
+            list.push(command);
+        }
+        let executed = title.execute(&list);
+        assert_eq!(
+            (executed.draws_made, executed.query_results_unknown),
+            (1, u64::from(stops))
+        );
+        let counts = title.counts();
+        if stops {
+            assert!(pixels_drawn(&gpu, &title) > 0, "the other group");
+            assert_eq!(counts, [[Err(Unknown::Stopped)]]);
+        } else {
+            assert_scene_drawn(&gpu, &title);
+            assert_eq!(counts, [[Ok(pixels_drawn(&gpu, &title))]]);
+        }
     }
-    let executed = title.execute(&list);
-    assert_eq!(
-        (executed.draws_made, executed.query_results_unknown),
-        (1, 0)
-    );
-    let results = title.heaps().query_results();
-    let drawn = assert_scene_drawn(&gpu, &title)
-        .iter()
-        .filter(|&&pixel| pixel != [CLEAR.to_bits(); CHANNELS])
-        .count() as u64;
-    let counted: Vec<_> = results.into_iter().map(|read| read()).collect();
-    assert_eq!(counted, [[Some(drawn)]]);
 }
 
 /// The target of `title` after a draw of the mesh scene, checked to hold

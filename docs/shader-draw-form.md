@@ -11718,13 +11718,14 @@ compute, and drawn from what the waves exported.
 
      A count the host does not know is written as 0xffffffff, the title's own
      value for no result, and counted by `Hatch::QueryResultUnknown`, one a
-     result: a draw of the query was refused; an indirect count in it may be
-     old (below); the list was marked before the query's end; the query was not
-     ended, or begun twice; its list was never executed; or the host had no
-     query left, which is logged once, or refused the execute. A GPU that fails
-     after it took the execute leaves the counts not known too, which the log
-     says and no hatch counts: nothing is replayed after it. That the callbacks'
-     skip leaves the object shown is inferred, not seen in a run.
+     result: a draw of the query was refused, or reached a shader stop (step
+     136); an indirect count in it may be old (below); the list was marked
+     before the query's end; the query was not ended, or begun twice; its list
+     was never executed; or the host had no query left, which is logged once,
+     or refused the execute. A GPU that fails after it took the execute leaves
+     the counts not known too, which the log says and no hatch counts: nothing
+     is replayed after it. That the callbacks' skip leaves the object shown is
+     inferred, not seen in a run.
 
      An indirect mesh dispatch whose count reads 0 draws nothing and is not
      refused, but that 0 may be an old one: run 334 read 983,632 mesh counts
@@ -11744,13 +11745,12 @@ compute, and drawn from what the waves exported.
 
      What a count is not: a draw made over contents the host does not carry
      counts as it is (`Hatch::PlaceholderTexture`, which every made draw counts
-     today); and a draw whose shader stops counts only
-     what it drew (`Hatch::ShaderStopped`), so a query over a vertex program
-     that stops can still read 0. Nor is an indirect count doubted that a
-     refused draw, or a vertex that stopped, was to store: nothing marks what
-     such a store would have written (step 130, "Not followed"), so an old
-     count is read as good, and a query over the mesh dispatch of an old 0 that
-     a barrier ordered is a known 0.
+     today). A draw whose shader stops leaves its query not known since step
+     136. But an indirect count is not doubted that a refused draw, or a vertex
+     that stopped, was to store: nothing marks what such a store would have
+     written (step 130, "Not followed"), so an old count is read as good, and a
+     query over the mesh dispatch of an old 0 that a barrier ordered is a known
+     0.
 
      **Proof:** unit tested without the game: which heaps, queries and ranges
      are taken; the sum over cut lists; overlapping queries; each way a count
@@ -11768,12 +11768,12 @@ compute, and drawn from what the waves exported.
 
      **To read from the next run:** no `Marked by list slot` entry for 28, 29
      or 30, and which slot marks these lists next; the `query resolve` lines,
-     which say how many results were counted, how many of those are 0 and the
-     most samples; and `QueryResultUnknown`, which falls as more of the
-     queries' draws are made. If nearly every counted result is 0 while the
-     scene's draws are made, the queries' own draws are wrong: look first at
-     their shaders' stops, and at the lines `what its vertices store to is not
-     given` (step 130).
+     which say how many results were counted, how many of those are 0, the
+     most samples, and how many were not known for a shader stop (step 136);
+     and `QueryResultUnknown`, which falls as more of the queries' draws are
+     made and fewer of them stop. If nearly every counted result is 0 while
+     the scene's draws are made, the queries' own draws are wrong, and not for
+     a stop.
 
 127. Built, a dispatch is given a region for each held commit that a buffer its
      table slots name runs through, as a draw is since steps 86 and 93.
@@ -12438,3 +12438,72 @@ compute, and drawn from what the waves exported.
 
      **To read from the next run:** no line `rows name ..., past the 512 slots
      read of a table`, and what stops programs 1040, 1042 and 1043 next.
+
+136. Built, a count of the title's occlusion queries (step 126) is not known
+     when a draw of the query reached a shader stop. Until now it was the
+     samples that were drawn. A draw whose vertices stop draws nothing, or too
+     little, so its query read a known 0, and the title hides an object whose
+     count is 0 and leaves one with no result shown (both inferred in step
+     126): our fault hid the object. Step 130 made one case of it that was not
+     there before: a vertex program that stores, given no region to store to,
+     was refused, so its query was not known; now the draw is made, every
+     vertex that reaches the store stops, and its query read a known 0. No run
+     has counted a query yet, as run 334 served none; it counted 33,536 stop
+     reasons reached (`Hatch::ShaderStopped`), by draws and dispatches
+     together.
+
+     **The rule.** A result is not known, and written as 0xffffffff, when any
+     draw or mesh dispatch its query counts reached a stop, in any stage: a
+     vertex or a mesh group that stops leaves triangles out, and a pixel that
+     stops writes nothing and is not counted. It is not known either when the
+     resolver cannot say whether a draw stopped. A query whose draws reached no
+     stop keeps its exact count, also over a store through a V# of zeros, a
+     buffer of no bytes, for which no region is given and no vertex stops.
+
+     **How it is known.** The counters of a draw's stops are read on the CPU
+     after the GPU has run it, in two places that race: the thread that writes
+     the results, and the settle of the execute, which then frees the counters'
+     space for the next draws. So each host query keeps where the counters of
+     its draws are (`queries::Part`), and whether one of them stopped is read
+     once, by whichever asks first, and kept. The settle asks for every host
+     query its execute began before it frees the space, also as a later execute
+     may resolve the query, and waits if the other thread is reading just then.
+     To read a stop the other thread takes the resolver's lock, never the
+     replayer's, which the settle holds. A wait inside an execute frees
+     nothing. A draw outside every query does nothing more than before.
+
+     **The count.** A result not known for a stop is counted by
+     `Hatch::QueryResultUnknown` once, when its execute is settled, and
+     reported by the next execute, as the stops are
+     (`StopsRead::query_results`); one known to have no count when it is
+     recorded is counted there as before, and not again. The `query resolve`
+     line says how many of its results were not known for a stop. No switch,
+     and no new hatch.
+
+     **What stays:** an indirect count that a refused draw, or a vertex that
+     stopped, was to store is not doubted for a query over its mesh dispatch,
+     as step 126 says. And a draw that stops in a pixel or a triangle the query
+     would not have counted leaves it not known too.
+
+     **Proof:** unit tests without the game: a sum with a stop in any of its
+     parts; which parts each draw is told to, over cut lists and where queries
+     overlap; the sum of what settles say and its hatch; and the line. On a
+     software adapter in a container, with FXC: a draw whose vertices stop for
+     a buffer in no held commit, and one whose pixels do, each with its count
+     not known and counted once, where the same draw with its buffers held, or
+     with a V# of zeros, reads the pixels it drew; one with a refused draw
+     beside the stopped one, counted once too; a query over two host lists with
+     the stop in the first, beside one that overlaps it over draws that stop
+     nowhere, which keeps its exact count, both read before the settle of their
+     execute, after the next execute has settled it, and resolved by a later
+     one; a mesh dispatch of which one group stops and the other draws; and a
+     settle that comes while another thread reads a stop, which waits for it.
+     Each rule was taken out in turn and a test seen failing. Written for WARP,
+     where they have not run yet. Not run in the game or on a real card.
+
+     **To read from the next run:** how many results the `query resolve` lines
+     say were not known for a shader stop, beside those counted and those 0. If
+     they are most of them, few objects are hidden for a count of ours, and the
+     stops to fix first are those of the queries' draws: the lines `stopped at`
+     of their descriptions, and `what its vertices store to is not given` (step
+     130).

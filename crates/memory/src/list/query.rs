@@ -7,7 +7,8 @@
 //! draws between the two may go to several host lists, and a D3D12 query
 //! must end in the list it began in, so the host counts a query in parts,
 //! one for each host list its draws went to ([`Queries`]), and their sum
-//! is the title's result.
+//! is the title's result, unless a draw of it reached a shader stop and so
+//! drew less than the title's (step 136, [`count`]).
 
 use super::copy::Buffer;
 use std::collections::BTreeMap;
@@ -53,12 +54,12 @@ impl Resolve {
         u64::from(self.count) * RESULT_BYTES
     }
 
-    /// What it writes when its queries counted `samples`, in order: a
-    /// `None`, or one not there, is not known ([`UNKNOWN_SAMPLES`]).
-    pub fn results(&self, samples: &[Option<u64>]) -> Vec<u8> {
+    /// What it writes when its queries counted `counts`, in order: one not
+    /// known, or not there, is [`UNKNOWN_SAMPLES`].
+    pub fn results(&self, counts: &[Count]) -> Vec<u8> {
         (0..self.count as usize)
             .flat_map(|n| {
-                let counted = samples.get(n).copied().flatten();
+                let counted = counts.get(n).and_then(|count| count.ok());
                 counted.unwrap_or(UNKNOWN_SAMPLES).to_le_bytes()
             })
             .collect()
@@ -116,9 +117,37 @@ impl Heap {
     }
 }
 
+/// Why the samples a query counted are not known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unknown {
+    /// Not each of its draws was counted, or the counts were not read.
+    NotCounted,
+    /// A draw it counted reached a shader stop, so it may have drawn less
+    /// than the title's (docs/shader-draw-form.md §12.4 step 136).
+    Stopped,
+}
+
+/// The samples a query counted, or why they are not known.
+pub type Count = Result<u64, Unknown>;
+
+/// What a query of `parts` counted, `None` when they are not all its draws:
+/// the sum of the `samples` of each, unless a draw that one of them counts
+/// `stopped`.
+pub fn count<P>(
+    parts: Option<&[P]>,
+    stopped: impl Fn(&P) -> bool,
+    samples: impl Fn(&P) -> u64,
+) -> Count {
+    let parts = parts.ok_or(Unknown::NotCounted)?;
+    if parts.iter().any(stopped) {
+        return Err(Unknown::Stopped);
+    }
+    Ok(parts.iter().map(samples).sum())
+}
+
 /// Reads what the queries of one resolve counted, in order: called once
-/// the GPU has run the work they counted. `None` is not known.
-pub type ReadSamples = Box<dyn FnOnce() -> Vec<Option<u64>> + Send>;
+/// the GPU has run the work they counted.
+pub type ReadSamples = Box<dyn FnOnce() -> Vec<Count> + Send>;
 
 /// The title's queries as a host counts them, across its lists and
 /// executes. `P` is a part: one host query, begun and ended in one host
@@ -165,15 +194,18 @@ impl<P: Clone> Queries<P> {
     }
 
     /// A draw is about to be made in the open host list: each open query
-    /// with no part running there is given one by `start`, which begins it.
-    pub fn drawing(&mut self, mut start: impl FnMut() -> Option<P>) {
-        for open in self.open.iter_mut().filter(|o| !o.running && !o.lost) {
-            match start() {
-                Some(part) => {
-                    open.parts.push(part);
-                    open.running = true;
-                }
-                None => open.lost = true,
+    /// with no part running there is given one by `start`, which begins it,
+    /// and `counts` is told each part that counts the draw.
+    pub fn drawing(&mut self, mut start: impl FnMut() -> Option<P>, mut counts: impl FnMut(&P)) {
+        for open in self.open.iter_mut().filter(|o| !o.lost) {
+            if !open.running {
+                let part = start();
+                open.running = part.is_some();
+                open.lost = part.is_none();
+                open.parts.extend(part);
+            }
+            if open.running {
+                open.parts.last().into_iter().for_each(&mut counts);
             }
         }
     }
@@ -283,28 +315,44 @@ mod tests {
     fn a_result_not_known_is_written_as_the_titles_own_not_known() {
         let resolve = resolve([0, 3], &desc(1, 64), 0).unwrap();
         // Counted, not known, and not read at all.
-        let bytes = resolve.results(&[Some(0x1_0000_0002), None]);
+        let bytes = resolve.results(&[Ok(0x1_0000_0002), Err(Unknown::Stopped)]);
         let want = [0x1_0000_0002, 0xffff_ffff, 0xffff_ffff].map(u64::to_le_bytes);
         assert_eq!(bytes, want.as_flattened());
         assert_eq!(bytes.len() as u64, resolve.bytes());
     }
 
-    /// The host's parts, numbered in the order they begin, and which of
-    /// them were ended.
+    #[test]
+    fn a_count_is_not_known_when_a_draw_of_any_part_stopped() {
+        // Each part is the samples it counted and whether a draw of it stopped.
+        let count = |parts: Option<&[(u64, bool)]>| count(parts, |p| p.1, |p| p.0);
+        assert_eq!(count(Some(&[(5, false), (6, false)])), Ok(11));
+        let stopped = Err(Unknown::Stopped);
+        assert_eq!(count(Some(&[(5, true), (6, false)])), stopped);
+        assert_eq!(count(Some(&[(5, false), (0, true)])), stopped);
+        assert_eq!(count(Some(&[])), Ok(0), "no draw at all");
+        assert_eq!(count(None), Err(Unknown::NotCounted));
+    }
+
+    /// The host's parts, numbered in the order they begin, which of them
+    /// were ended, and the parts each draw was counted in.
     #[derive(Default)]
     struct Parts {
         queries: Queries<u32>,
         begun: u32,
         ended: Vec<u32>,
+        draws: Vec<Vec<u32>>,
     }
 
     impl Parts {
         fn draw(&mut self) {
             let begun = &mut self.begun;
-            self.queries.drawing(|| {
+            let mut counted = Vec::new();
+            let start = || {
                 *begun += 1;
                 Some(*begun)
-            });
+            };
+            self.queries.drawing(start, |&part| counted.push(part));
+            self.draws.push(counted);
         }
 
         fn close(&mut self) {
@@ -342,6 +390,8 @@ mod tests {
         host.close();
         assert_eq!((host.begun, host.ended.len()), (2, 2), "after its end");
         assert_eq!(host.of(0, 1), [Some(vec![1, 2])]);
+        // A list's first draw and its later ones, and none after the end.
+        assert_eq!(host.draws, [vec![1], vec![1], vec![2], vec![]]);
     }
 
     #[test]
@@ -356,23 +406,28 @@ mod tests {
         host.end(0, true);
         assert_eq!(host.ended, [2, 1]);
         assert_eq!(host.of(0, 2), [Some(vec![1]), Some(vec![2])]);
+        assert_eq!(host.draws, [vec![1], vec![1, 2], vec![1]]);
     }
 
     #[test]
     fn a_count_that_is_not_all_the_querys_draws_is_not_known() {
         let mut host = Parts::default();
-        // Not whole, never begun, never ended, and a draw with no part.
+        // Not whole, never begun, never ended, and a draw with no part after
+        // one in another list.
         host.queries.begin(query(0));
         host.draw();
         host.end(0, false);
         host.end(1, true);
         host.queries.begin(query(2));
         host.queries.begin(query(3));
-        host.queries.drawing(|| None);
+        host.draw();
+        host.close();
+        host.queries
+            .drawing(|| None, |_| panic!("no part counts it"));
         host.draw();
         host.end(3, true);
         assert_eq!(host.of(0, 4), [None, None, None, None]);
-        assert_eq!(host.ended, [1]);
+        assert_eq!(host.ended, [1, 2, 3]);
         // No draw at all is known: nothing passed.
         host.queries.begin(query(1));
         host.end(1, true);

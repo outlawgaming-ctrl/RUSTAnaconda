@@ -38,7 +38,8 @@
 //! and ended with the title's query or the list, whichever is first. A
 //! resolve records nothing: it keeps which host queries hold its results,
 //! and the title's queue writes their sums once the GPU has run
-//! ([`Replayer::query_results`]).
+//! ([`Replayer::query_results`]). One with a draw that reached a shader stop
+//! has no sum: the draw may have drawn less than the title's (step 136).
 //!
 //! A recorded barrier (list slot 146) is applied in command order as a
 //! legacy barrier on the host resource the resolver names: a transition
@@ -91,7 +92,7 @@ use anaconda_memory::list::copy::{Copied, FirstCopies, TextureCopy};
 use anaconda_memory::list::indirect::{
     FirstStalings, FirstUnknownWriters, StaledBy, Staler, WrittenCounts,
 };
-use anaconda_memory::list::query::{Queries, Query, ReadSamples, Resolve as QueryResolve};
+use anaconda_memory::list::query::{Queries, Query, ReadSamples, Resolve as QueryResolve, Unknown};
 use anaconda_memory::list::replay::{
     indirect_empty_said, mesh_stale_said, passed_log_mark, refuse_all, replay, sample_masks_said,
     ArgumentRead, Barrier, Bindings, Clear, ComputeDispatch, DepthStencilClear, Dispatch, Draw,
@@ -414,11 +415,14 @@ pub trait Resolve: Send + Sync {
         0
     }
 
-    /// Whether a wave of the made dispatch whose `stops` buffer is at
+    /// Whether a wave of the made dispatch, or of any stage of the made
+    /// draw ([`Arguments::vertex_stops`]), whose `stops` buffers start at
     /// that GPU address stopped, once the list that ran it has run and
-    /// before [`Resolve::ran`] frees it (compute replay plan §3.3). A
-    /// resolver that does not know says so: by default every dispatch
-    /// stopped, so nothing it wrote is read as fresh.
+    /// before [`Resolve::ran`] frees them (compute replay plan §3.3). Of a
+    /// draw it may be asked from another thread
+    /// ([`Replayer::query_results`]). A resolver that does not know says so:
+    /// by default everything stopped, so nothing a dispatch wrote is read as
+    /// fresh and no count of a draw's samples is taken as the title's.
     fn stopped(&self, stops: u64) -> bool {
         let _ = stops;
         true
@@ -802,6 +806,7 @@ pub struct Arguments {
     /// holds and how many dwords.
     pub launch: u64,
     /// The vertex entry's stop counters, written at [`VERTEX_STOPS_ROOT`].
+    /// The draw is asked for by them ([`Resolve::stopped`]).
     pub vertex_stops: u64,
     /// The pixel entry's stop counters, written at [`PIXEL_STOPS_ROOT`].
     pub pixel_stops: u64,
@@ -1034,7 +1039,8 @@ impl Resolve for Unproven {}
 pub struct Replayer {
     commands: Commands,
     event: Event,
-    resolve: Box<dyn Resolve>,
+    /// Shared with what reads the last execute's query results.
+    resolve: Arc<dyn Resolve>,
     /// What a refused barrier left out of step, across executes.
     stale: Stale,
     /// Why the host can replay no more, once a D3D12 call failed: a list
@@ -1132,7 +1138,7 @@ pub struct Replayer {
 
 /// The host queries behind each query of one resolve, `None` for a query
 /// whose count is not known.
-type Resolved = Vec<Option<Vec<Arc<Part>>>>;
+type Resolved = Arc<Vec<Option<Vec<Arc<Part>>>>>;
 
 /// An execute's host list the GPU may still be running, and what waits
 /// for it to have run ([`Replayer::settle`]).
@@ -1146,6 +1152,10 @@ struct Pending {
     probes: Vec<Probed>,
     /// The `stops` buffer of each dispatch made since its last wait.
     unwaited: Vec<u64>,
+    /// The host queries it began.
+    parts: Vec<Arc<Part>>,
+    /// The host queries each of its resolves reads.
+    resolves: Vec<Resolved>,
     /// What the execute made, for the slow wait's line.
     executed: Executed,
     /// Lists the execute split.
@@ -1167,7 +1177,7 @@ impl Replayer {
         Ok(Replayer {
             commands: Commands::new(gpu.device(), REPLAY_SLOTS)?,
             event: Event::new()?,
-            resolve,
+            resolve: resolve.into(),
             stale: Stale::with_unknown_stales(unknown_stales),
             failed: None,
             counts: Counts::new(gpu.device())?,
@@ -1333,6 +1343,7 @@ impl Replayer {
             heap_records: HeapRecordCounts::default(),
             counts: &self.counts,
             queries: &mut self.queries,
+            parts: Vec::new(),
             resolves: Vec::new(),
         };
         let executed = replay(lists, &mut recorder, &mut self.stale);
@@ -1348,6 +1359,7 @@ impl Replayer {
             splits,
             slots_passed_over,
             heap_records,
+            parts,
             resolves,
             ..
         } = recorder;
@@ -1417,7 +1429,7 @@ impl Replayer {
         };
         match result {
             Ok(value) => {
-                self.resolves = resolves;
+                self.resolves.clone_from(&resolves);
                 // Summed as `Executed` counts them: not on a host failure.
                 let before = self.heap_records.total();
                 self.heap_records.add(heap_records);
@@ -1436,6 +1448,8 @@ impl Replayer {
                     kept,
                     probes,
                     unwaited,
+                    parts,
+                    resolves,
                     executed,
                     splits,
                     ran,
@@ -1448,6 +1462,7 @@ impl Replayer {
                 Executed {
                     stops_reached: stops.reached,
                     step_limits_hit: stops.step_limits_hit,
+                    query_results_unknown: executed.query_results_unknown + stops.query_results,
                     regions_learned_from_stop: std::mem::take(&mut self.learned_unreported),
                     slots_in_no_commit: slots_passed_over,
                     heap_records_partly: heap_records.partly,
@@ -1479,9 +1494,11 @@ impl Replayer {
     /// Waits for the last execute's host list to run, if the GPU may
     /// still be running it, then does what waits for that: logs its probed
     /// texels, reads which of its dispatches stopped (a buffer a stopped
-    /// dispatch wrote is stale for the next execute's reads), lets the
+    /// dispatch wrote is stale for the next execute's reads) and which of
+    /// its host queries counted a draw that did, lets the
     /// resolver free its rings ([`Resolve::ran`]), keeping the stop reasons
-    /// for the next execute to report, and drops its pipelines. Every
+    /// and how many query results they leave not known for the next execute
+    /// to report, and drops its pipelines. Every
     /// user of the replayer's state calls it first: the next execute, the
     /// frame's read-back, a heap's close ([`super::title_memory`]) and the
     /// drop. A failed wait ends the replay as a failed submit does. The
@@ -1492,6 +1509,8 @@ impl Replayer {
             kept,
             probes,
             unwaited,
+            parts,
+            resolves,
             executed,
             splits,
             ran,
@@ -1521,23 +1540,34 @@ impl Replayer {
         for (buffer, (program, by)) in self.stale.stops_read(&stopped) {
             log_staling(&mut self.stalings_logged, buffer, program, by);
         }
+        let stopped = |part: &Arc<Part>| part.stopped(&*self.resolve);
+        // Every part: a later execute may resolve its query.
+        for part in &parts {
+            stopped(part);
+        }
+        let results = resolves.iter().flat_map(|resolved| resolved.iter());
+        let unknown = results.filter(|parts| parts.iter().flatten().any(stopped));
+        self.stops_unreported.query_results += unknown.count() as u64;
         self.stops_unreported += self.resolve.ran();
         self.learned_unreported += self.resolve.learned_from_stop();
     }
 
     /// What reads the results of each resolve of the last execute, in
     /// order, once the work submitted so far has run: none is known if the
-    /// GPU did not get there. Each is given once.
+    /// GPU did not get there. Each is given once. They take the resolver's
+    /// locks, never this replayer's, which a settle holds while it waits for
+    /// one of them to read a draw's stops.
     pub fn query_results(&mut self) -> Vec<ReadSamples> {
         let submitted = self.gpu.queue().timeline().sent();
         let read = |resolved: Resolved| -> ReadSamples {
             let (gpu, counts) = (self.gpu.clone(), self.counts.clone());
+            let resolve = self.resolve.clone();
             Box::new(move || {
                 let reached = gpu.queue().timeline().completed();
                 if reached < submitted || reached == FENCE_REMOVED {
-                    return vec![None; resolved.len()];
+                    return vec![Err(Unknown::NotCounted); resolved.len()];
                 }
-                counts.read(&resolved)
+                counts.read(&resolved, &*resolve)
             })
         };
         std::mem::take(&mut self.resolves)
@@ -2054,6 +2084,8 @@ struct Recorder<'a> {
     /// across the replayer's executes.
     counts: &'a Arc<Counts>,
     queries: &'a mut Queries<Arc<Part>>,
+    /// The host queries this execute began.
+    parts: Vec<Arc<Part>>,
     /// The host queries each resolve of this execute reads.
     resolves: Vec<Resolved>,
 }
@@ -2225,10 +2257,16 @@ impl Recorder<'_> {
         }
     }
 
-    /// Counts the draw about to be recorded into the open `list` in every
-    /// query the title has open.
-    fn count_samples(&mut self, list: &ID3D12GraphicsCommandList) {
-        self.queries.drawing(|| self.counts.begin(list));
+    /// Counts the draw about to be recorded into the open `list`, whose
+    /// `stops` buffers start at `stops`, in every query the title has open.
+    fn count_samples(&mut self, list: &ID3D12GraphicsCommandList, stops: u64) {
+        let (counts, parts) = (self.counts, &mut self.parts);
+        let begin = || {
+            let part = counts.begin(list)?;
+            parts.push(part.clone());
+            Some(part)
+        };
+        self.queries.drawing(begin, |part| part.counts_draw(stops));
     }
 
     /// Logs `draw`'s probe line, if the resolver probes it, and records
@@ -2525,7 +2563,7 @@ impl Host for Recorder<'_> {
     fn resolve_queries(&mut self, resolve: &QueryResolve) -> u64 {
         let resolved = self.queries.parts(resolve);
         let unknown = resolved.iter().filter(|q| q.is_none()).count() as u64;
-        self.resolves.push(resolved);
+        self.resolves.push(Arc::new(resolved));
         unknown
     }
 
@@ -2764,7 +2802,7 @@ impl Recorder<'_> {
         if let Some(written) = &arguments.written {
             open_to_stores(&list, written);
         }
-        self.count_samples(&list);
+        self.count_samples(&list, arguments.vertex_stops);
         // SAFETY: the list is open and its state is set; the decode capped
         // every count and checked that an index buffer holds the indices.
         unsafe {
@@ -2823,7 +2861,7 @@ impl Recorder<'_> {
         let passes = draw_passes(arguments.passes.len());
         self.split_before_passes(passes)?;
         let list = self.list()?;
-        self.count_samples(&list);
+        self.count_samples(&list, arguments.draw.vertex_stops);
         let waves = &arguments.waves;
         // SAFETY: a live buffer, held by the resolver until the list ran.
         let at = unsafe { waves.GetGPUVirtualAddress() };
@@ -3326,6 +3364,11 @@ mod tests {
         let write = HostBarrier::Unordered;
         assert_eq!(moved(write, None, None), Some([uav, uav]));
         assert_eq!(moved(write, Some(before), Some(uav)), Some([before, uav]));
+    }
+
+    #[test]
+    fn what_a_resolver_does_not_know_to_have_run_whole_is_taken_as_stopped() {
+        assert!(Arc::new(Marks::default()).stopped(0));
     }
 
     /// The product hands the replayer its resolver as an `Arc` behind a

@@ -40,8 +40,9 @@
 //!
 //! The results of each query resolve (list slot 30) are written with them,
 //! from the host queries that counted the title's (docs/shader-draw-form.md
-//! §12.4 step 126); one the host does not know is written as the title's
-//! own "not known" and counts `Hatch::QueryResultUnknown`.
+//! §12.4 step 126); one the host does not know, as when a draw of its query
+//! reached a shader stop (step 136), is written as the title's own "not
+//! known" and counts `Hatch::QueryResultUnknown`.
 //!
 //! Each buffer copy (list slot 15) the lists hold is made on the CPU
 //! before the replay, in list order and call order, counted
@@ -85,7 +86,7 @@ use super::{
 };
 use crate::shaders::{title_bytes, title_write, TitlePages};
 use anaconda_measure::{Hatch, HatchTally};
-use anaconda_memory::list::query::{ReadSamples, Resolve};
+use anaconda_memory::list::query::{Count, ReadSamples, Resolve, Unknown};
 use anaconda_memory::list::replay::{
     passed_log_mark, Executed, FirstDispatches, FirstMeshIndirects, Unresolved,
 };
@@ -597,23 +598,31 @@ static RESOLVES_WRITTEN: AtomicU64 = AtomicU64::new(0);
 /// one. Now and then over the run ([`passed_log_mark`]) the samples are
 /// logged, as what the title shows may rest on them.
 fn write_results(resolve: &Resolve, read: Option<ReadSamples>) {
-    let samples = read.map_or(Vec::new(), |read| read());
-    let written = title_write(resolve.at, &resolve.results(&samples));
+    let counts = read.map_or(Vec::new(), |read| read());
+    let written = title_write(resolve.at, &resolve.results(&counts));
     let before = RESOLVES_WRITTEN.fetch_add(1, Ordering::Relaxed);
     if passed_log_mark(before, before + 1) {
-        let of = |want: fn(&&Option<u64>) -> bool| samples.iter().filter(want).count();
         eprintln!(
-            "[graphics] frame {}: query resolve {}: {} results at {:#x}, {} counted, {} of them \
-             0, the most samples {}, written {written}",
+            "[graphics] frame {}: query resolve {}: {} results at {:#x}, {}, written {written}",
             trace::frame(),
             before + 1,
             resolve.count,
             resolve.at,
-            of(|s| s.is_some()),
-            of(|s| **s == Some(0)),
-            samples.iter().flatten().max().unwrap_or(&0),
+            counted(&counts),
         );
     }
+}
+
+/// What the line of a resolve says of its `counts`.
+fn counted(counts: &[Count]) -> String {
+    let of = |want: fn(&&Count) -> bool| counts.iter().filter(want).count();
+    format!(
+        "{} counted, {} of them 0, the most samples {}, {} not known for a shader stop",
+        of(|c| c.is_ok()),
+        of(|c| **c == Ok(0)),
+        counts.iter().flatten().max().unwrap_or(&0),
+        of(|c| **c == Err(Unknown::Stopped)),
+    )
 }
 
 /// Finds where each indirect dispatch `recording` holds takes its group
@@ -1389,7 +1398,7 @@ mod tests {
     #[derive(Default)]
     struct Counts {
         running: Running,
-        samples: Mutex<Vec<Vec<Option<u64>>>>,
+        samples: Mutex<Vec<Vec<Count>>>,
         spans: Mutex<Vec<(u64, u64)>>,
     }
 
@@ -1453,7 +1462,7 @@ mod tests {
             list(&[resolved(1, buffer, at + 24)]),
         ];
         let gpu = Counts::default();
-        *gpu.samples.lock().unwrap() = vec![vec![Some(5), None, Some(6)]];
+        *gpu.samples.lock().unwrap() = vec![vec![Ok(5), Err(Unknown::Stopped), Ok(6)]];
         let hatches = HatchTally::new();
         hand_over(&gpu, &lists, &hatches);
         assert_eq!([read(0), read(1)], [0, 0], "the work may still run");
@@ -1472,6 +1481,16 @@ mod tests {
     }
 
     #[test]
+    fn a_resolves_line_says_how_many_results_a_shader_stop_left_not_known() {
+        let stopped = Err(Unknown::Stopped);
+        let counts = [Ok(0), stopped, Ok(7), Err(Unknown::NotCounted), stopped];
+        assert_eq!(
+            counted(&counts),
+            "2 counted, 1 of them 0, the most samples 7, 2 not known for a shader stop"
+        );
+    }
+
+    #[test]
     fn nothing_is_written_to_a_buffer_the_title_released() {
         let mut slots = [0u64; 4];
         let at = slots.as_mut_ptr() as u64;
@@ -1486,7 +1505,7 @@ mod tests {
             resolved(1, live, at + 16),
         ]);
         let gpu = Counts::default();
-        *gpu.samples.lock().unwrap() = [5, 6, 7, 8].map(|n| vec![Some(n)]).into();
+        *gpu.samples.lock().unwrap() = [5, 6, 7, 8].map(|n| vec![Ok(n)]).into();
         assert_eq!(super::super::resource_release(released as *const _), 0);
         hand_over(&gpu, &[recorded], &HatchTally::new());
         gpu.finish_work();
@@ -1525,7 +1544,7 @@ mod tests {
 
         fn query_results(&self) -> Vec<ReadSamples> {
             let last = self.last.lock().unwrap().take();
-            let read = |at| Box::new(move || vec![Some(at)]) as ReadSamples;
+            let read = |at| Box::new(move || vec![Ok(at)]) as ReadSamples;
             last.into_iter().map(read).collect()
         }
     }
@@ -1843,10 +1862,12 @@ mod tests {
         let stops = StopsRead {
             reached: 4,
             step_limits_hit: 2,
+            query_results: 3,
         };
         list::count_stops(&hatches, stops);
         assert_eq!(hatches.get(Hatch::ShaderStopped), 4);
         assert_eq!(hatches.get(Hatch::GpuStepLimitHit), 2);
+        assert_eq!(hatches.get(Hatch::QueryResultUnknown), 3);
         // The host reads the step limit where the shader counts it, in
         // every stage that runs a program.
         let limit = "the step limit";
