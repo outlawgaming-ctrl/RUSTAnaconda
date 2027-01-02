@@ -172,9 +172,10 @@ impl<'a> Code<'a> {
     /// high bits of a link token, there are more runs than a token can
     /// name, a run is longer than its offsets, or a fetch is given to a
     /// main run that does not start with [`CALL_REGISTER`], names a
-    /// component its format lacks or a VGPR past the last, or has an
-    /// input at an offset that is not a multiple of [`FETCH_ALIGNMENT`]
-    /// or that ends past the buffer's stride.
+    /// component its format lacks or a VGPR past the last, has an
+    /// input at an offset that is not a multiple of [`FETCH_ALIGNMENT`],
+    /// is not given as many buffers as it names, or has an input that ends
+    /// past its buffer's stride.
     pub fn new(
         main: &'a [u32],
         callees: Vec<Callee<'a>>,
@@ -216,9 +217,13 @@ impl<'a> Code<'a> {
             {
                 return Err(Error::Code("a fetch input at an unaligned offset"));
             }
+            let buffers = fetching.buffers;
+            if buffers.len() != fetching.fetch.buffers() {
+                return Err(Error::Code("a fetch given another number of buffers"));
+            }
             if !inputs
                 .iter()
-                .all(|input| input.within(fetching.buffer.stride()))
+                .all(|input| input.within(buffers[usize::from(input.buffer)].stride()))
             {
                 return Err(Error::Code("a fetch input that ends past the stride"));
             }

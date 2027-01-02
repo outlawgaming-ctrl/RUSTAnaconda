@@ -140,7 +140,9 @@ fn vertices_store_in_the_region_they_are_given_to_write_and_in_no_other() {
         let vs = lower_lane_with(&storing(high), STEP_LIMIT, launch);
         let head = launched(&memory);
         let mut block = block(&vs, (&head, &regions), low);
-        give_written(&mut block, written);
+        if let Some(written) = written {
+            give_written(&mut block, written);
+        }
         let mut draw = Draw::new(&gpu, &vs, &ps, &memory, bound.clone());
         draw = draw.over(&gpu, &vs, (&head, &regions), low);
         draw.launch = uploaded(gpu.device(), &block);

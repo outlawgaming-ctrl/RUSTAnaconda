@@ -31,7 +31,7 @@
 //! vertex-fetch.md F5, vertex fetch 6b) has its `s_swappc_b64` at dword 0
 //! lowered as the interpreter runs it with a `Fetch`: a generated
 //! `fetch()` reads each lane's inputs from the launch block's vertex
-//! buffer and writes them, then the call's link goes to its pair, and the
+//! buffers and writes them, then the call's link goes to its pair, and the
 //! wave goes on to dword 1. Every other call still stops with
 //! [`NO_CALLEE`].
 
@@ -39,9 +39,8 @@ use crate::compute::{memory_merge, region_branches};
 use crate::container::VERTEX_INDEX;
 use crate::sample::{image_name, integers_name, narrowed_text, ImageFacts, DESCRIPTOR_NOT_TRACED};
 use crate::state::{
-    done_bit, ExportFlags, ExportSlot, Layout, Slot, Status, Stop, ALLOC, ALLOC_SENT, EXEC,
-    EXPORTS_DONE, LAUNCH_BUFFER, LAUNCH_BUFFER_STRIDE, LAUNCH_BUFFER_VERTICES, M0, PRIM_MASK, SCC,
-    VCC,
+    done_bit, launch_buffer, ExportFlags, ExportSlot, Layout, Slot, Status, Stop, ALLOC,
+    ALLOC_SENT, BUFFER_STRIDE, BUFFER_VERTICES, EXEC, EXPORTS_DONE, M0, PRIM_MASK, SCC, VCC,
 };
 use crate::{Cost, COMPUTE_REGIONS_FIRST, FLOAT_SOURCES};
 use anaconda_rdna::table::{Field, LiteralClass};
@@ -664,20 +663,22 @@ impl<'a> Emitter<'a> {
     }
 
     /// As [`Emitter::new`], for a vertex program whose call at dword 0 is
-    /// `fetch` ([`Emitter::fetched`]).
+    /// `fetch` ([`Emitter::fetched`]): [`wide`](Emitter::wide) when that reads
+    /// several buffers, as each may need a region of its own.
     pub(crate) fn fetching(program: &'a [u32], launched: usize, fetch: &'a fetch::Fetch) -> Self {
         Emitter {
             fetching: Some(fetch),
-            ..Emitter::new(program, launched)
+            ..Emitter::new(program, launched).wide(fetch.buffers() > 1)
         }
     }
 
     /// This emitter, when `wide` for waves given
     /// [`COMPUTE_REGIONS`](crate::COMPUTE_REGIONS) memory regions to read
-    /// and none to write, but for the one a vertex's or pixel's may (`stores`): a mesh
-    /// shader's (docs/shader-draw-form.md §12.4
-    /// step 86), and a vertex's or pixel's whose launch names a table after
-    /// the first (step 93) or the view heap (step 104). Its cases share
+    /// and none to write, but for the one a vertex's or pixel's may (`stores`):
+    /// a mesh shader's (docs/shader-draw-form.md §12.4 step 86), a vertex's or
+    /// pixel's whose launch names a table after the first (step 93) or the view
+    /// heap (step 104), and a vertex's that fetches from several buffers (step
+    /// 141). Its cases share
     /// functions however small the program, since eight regions' tests written
     /// out at each load came to twice the code of two. They are one loop now
     /// (step 137); whether such an entry still needs it is not measured.
@@ -948,7 +949,7 @@ impl<'a> Emitter<'a> {
 
     /// The vertex fetch (design vertex-fetch.md F5) in place of the call
     /// `inst` at dword 0, as `anaconda_wave::fetch` runs it: each active
-    /// lane's inputs are read from the launch block's vertex buffer
+    /// lane's inputs are read from the launch block's vertex buffers
     /// ([`fetch_function`]), then written, then the call's link
     /// (`jump::link`) goes to its destination pair, as a linked call's
     /// would, and the wave goes on to `next`. Not a stop that holds for
@@ -3203,7 +3204,7 @@ fn refused(program: &[u32], at: usize, inst: &Instruction, refusal: Refusal) -> 
 /// `LANE_NOT_LAUNCHED` after these, which the check tests before any lane.
 const FETCH_REFUSALS: [Refusal; 2] = [FETCH_RANGE, NOT_GIVEN];
 
-/// The HLSL of the fetch, as (tables, compute, commit): the buffer
+/// The HLSL of the fetch, as (tables, compute, commit): each buffer
 /// header's constants, the `UNORM8` table when a normalised byte is read
 /// and `fetch_dword` over `mem_dword` (prelude.hlsl), emitted only with
 /// a fetch, so a program lowered without one is not changed; then the
@@ -3217,7 +3218,9 @@ const FETCH_REFUSALS: [Refusal; 2] = [FETCH_RANGE, NOT_GIVEN];
 /// through `UNORM8`, the bit patterns of [`unorm8_table`], so no float
 /// arithmetic runs in HLSL, an unsigned byte masked out as it is, and a
 /// half float through `widened_half`. The VGPRs it names are placed in
-/// `layout`.
+/// `layout`. Each buffer has its own constants and loops, a later one's named
+/// by its number and the first's plainly, so that the text of a fetch from one
+/// buffer is the same as before there could be more.
 fn fetch_function(
     layout: &mut Layout,
     fetch: &fetch::Fetch,
@@ -3225,12 +3228,97 @@ fn fetch_function(
     exec: &str,
 ) -> (String, String, String) {
     let index = layout.vgpr(VERTEX_INDEX);
+    let parts: Vec<_> = (0..fetch.buffers())
+        .map(|n| fetch_part(layout, fetch, n))
+        .collect();
+    let joined = |text: fn(&FetchPart) -> &str| parts.iter().map(text).collect::<String>();
+    let table = if parts.iter().any(|part| part.unorm) {
+        let bits: Vec<String> = unorm8_table().iter().map(|b| format!("{b:#x}u")).collect();
+        format!(
+            "static const uint UNORM8[{UNORM8_VALUES}] = {{ {} }};\n",
+            bits.join(", ")
+        )
+    } else {
+        String::new()
+    };
+    let not_launched = if partial {
+        let number = FETCH_REFUSALS.len() + 1;
+        format!("outside_launched() ? {number}u : 0u")
+    } else {
+        "0u".to_string()
+    };
+    let tables = format!(
+        "{}{table}{}
+// The dword `bytes` past `base`, as mem_dword gives it: not given where
+// the sum wraps past the top of the address space, as the interpreter's
+// checked sums are not.
+uint2 fetch_dword(uint2 base, uint bytes)
+{{
+uint2 address = add_pair(base, bytes);
+return mem_dword_in(address, address.y >= base.y);
+}}
+",
+        joined(|part| &part.places),
+        joined(|part| &part.constants),
+    );
+    // Inline in the case, each lane loop in its own block, as every other
+    // lane instruction is. The check reads every dword; the commit, run
+    // only when nothing refused, reads each component's dword again.
+    let past: Vec<String> = (0..parts.len())
+        .map(|n| format!("n >= vertices{}", buffer_suffix(n)))
+        .collect();
+    let check = format!(
+        "if (refused == 0u)\n{{\nuint n = ld({index}u + lane);\nif ({})\n{{\nrefused = 1u;\n}}\nelse\n{{\n// Below vertices, size / stride: a vertex's bytes count in 32 bits.\n{}}}\n}}\n",
+        past.join(" || "),
+        joined(|part| &part.check)
+    );
+    let compute = format!(
+        "uint2 exec = {exec};\n{}refused = {not_launched};\n{}",
+        joined(|part| &part.header),
+        each_active_lane(&check)
+    );
+    // Each buffer's base and stride are compute's: the commit is a block in
+    // the same case.
+    let writes = parts.iter().filter_map(|part| part.commit.as_ref());
+    let commit = writes.map(|lane| each_active_lane(lane)).collect();
+    (tables, compute, commit)
+}
+
+/// What the names of buffer `n`'s HLSL end with.
+fn buffer_suffix(n: usize) -> String {
+    if n == 0 {
+        String::new()
+    } else {
+        n.to_string()
+    }
+}
+
+/// The HLSL of one buffer of a fetch ([`fetch_function`]).
+struct FetchPart {
+    /// Where its header lies in the launch block.
+    places: String,
+    /// Its inputs' constants.
+    constants: String,
+    /// The locals its header gives.
+    header: String,
+    /// A lane's reads of every dword its inputs need.
+    check: String,
+    /// A lane's writes, `None` when no component is used.
+    commit: Option<String>,
+    /// Whether one is a normalised byte.
+    unorm: bool,
+}
+
+/// The part of `fetch` that reads its buffer `buffer`.
+fn fetch_part(layout: &mut Layout, fetch: &fetch::Fetch, buffer: usize) -> FetchPart {
+    let of = buffer_suffix(buffer);
     // Every dword a vertex is read for, by its offset, for the check; and
     // every component written, as (dword offset, VGPR, shift, kind) with
     // kind 0 a float, 1 a normalised byte, 2 an unsigned byte, 3 a half
     // float.
     let (mut offsets, mut writes) = (Vec::new(), Vec::new());
-    for input in &fetch.inputs {
+    let inputs = fetch.inputs.iter();
+    for input in inputs.filter(|input| usize::from(input.buffer) == buffer) {
         for c in input.used_components() {
             let to = layout.vgpr(input.first_vgpr + c);
             let (at, shift, kind) = match input.format {
@@ -3248,16 +3336,6 @@ fn fetch_function(
             writes.push((at, to, shift, kind));
         }
     }
-    let unorm = writes.iter().any(|w| w.3 == 1);
-    let table = if unorm {
-        let bits: Vec<String> = unorm8_table().iter().map(|b| format!("{b:#x}u")).collect();
-        format!(
-            "static const uint UNORM8[{UNORM8_VALUES}] = {{ {} }};\n",
-            bits.join(", ")
-        )
-    } else {
-        String::new()
-    };
     let list = |values: Vec<u32>| {
         let listed: Vec<String> = values.iter().map(|v| format!("{v}u")).collect();
         listed.join(", ")
@@ -3266,7 +3344,7 @@ fn fetch_function(
     let mut constants = String::new();
     if dwords != 0 {
         constants += &format!(
-            "static const uint FETCH_OFFSETS[{dwords}] = {{ {} }};\n",
+            "static const uint FETCH_OFFSETS{of}[{dwords}] = {{ {} }};\n",
             list(offsets)
         );
     }
@@ -3282,7 +3360,7 @@ fn fetch_function(
                 .map(|w| [w.0, w.1 as u32, w.2, w.3][field])
                 .collect();
             constants += &format!(
-                "static const uint {name}[{components}] = {{ {} }};\n",
+                "static const uint {name}{of}[{components}] = {{ {} }};\n",
                 list(values)
             );
         }
@@ -3295,70 +3373,48 @@ fn fetch_function(
         String::new()
     } else {
         format!(
-            "[loop] for (uint d = 0u; d < {dwords}u; d++)\n{{\nif (fetch_dword(vertex_base, at_vertex + FETCH_OFFSETS[d]).y == 0u)\n{{\nrefused = 2u;\n}}\n}}\n"
+            "[loop] for (uint d{of} = 0u; d{of} < {dwords}u; d{of}++)\n{{\nif (fetch_dword(vertex_base{of}, at_vertex{of} + FETCH_OFFSETS{of}[d{of}]).y == 0u)\n{{\nrefused = 2u;\n}}\n}}\n"
         )
     };
-    let not_launched = if partial {
-        let number = FETCH_REFUSALS.len() + 1;
-        format!("outside_launched() ? {number}u : 0u")
-    } else {
-        "0u".to_string()
-    };
-    let tables = format!(
-        "static const uint LAUNCH_BUFFER = {LAUNCH_BUFFER}u;
-static const uint LAUNCH_BUFFER_STRIDE = {LAUNCH_BUFFER_STRIDE}u;
-static const uint LAUNCH_BUFFER_VERTICES = {LAUNCH_BUFFER_VERTICES}u;
-{table}{constants}
-// The dword `bytes` past `base`, as mem_dword gives it: not given where
-// the sum wraps past the top of the address space, as the interpreter's
-// checked sums are not.
-uint2 fetch_dword(uint2 base, uint bytes)
-{{
-uint2 address = add_pair(base, bytes);
-return mem_dword_in(address, address.y >= base.y);
-}}
-"
-    );
-    // Inline in the case, each lane loop in its own block, as every other
-    // lane instruction is. The check reads every dword; the commit, run
-    // only when nothing refused, reads each component's dword again.
-    let check = format!(
-        "if (refused == 0u)\n{{\nuint n = ld({index}u + lane);\nif (n >= vertices)\n{{\nrefused = 1u;\n}}\nelse\n{{\n// Below vertices, size / stride: a vertex's bytes count in 32 bits.\nuint at_vertex = n * stride;\n{read}}}\n}}\n"
-    );
-    let compute = format!(
-        "uint2 exec = {exec};
-uint2 vertex_base = uint2(launch[LAUNCH_BUFFER], launch[LAUNCH_BUFFER + 1u]);
-uint stride = launch[LAUNCH_BUFFER_STRIDE];
-uint vertices = launch[LAUNCH_BUFFER_VERTICES];
-refused = {not_launched};
-{}",
-        each_active_lane(&check)
-    );
+    let at = launch_buffer(buffer);
+    let (stride, vertices) = (at + BUFFER_STRIDE, at + BUFFER_VERTICES);
     // A kind past 0 is named only when an input is of it, the last unasked.
     let mut value = "word".to_string();
-    let mut asked = "FETCH_KIND[k] == 0u ? word : ".to_string();
+    let mut asked = format!("FETCH_KIND{of}[k] == 0u ? word : ");
     for (kind, read) in [
-        (1, "UNORM8[byte]"),
-        (2, "byte"),
-        (3, "widened_half(word >> FETCH_SHIFT[k])"),
+        (1, "UNORM8[byte]".to_string()),
+        (2, "byte".to_string()),
+        (3, format!("widened_half(word >> FETCH_SHIFT{of}[k])")),
     ] {
         if writes.iter().any(|w| w.3 == kind) {
             value = format!("{asked}{read}");
-            asked += &format!("FETCH_KIND[k] == {kind}u ? {read} : ");
+            asked += &format!("FETCH_KIND{of}[k] == {kind}u ? {read} : ");
         }
     }
-    let commit = if components == 0 {
-        String::new()
-    } else {
-        let byte = u8::MAX;
-        let lane = format!(
-            "uint at_vertex = ld({index}u + lane) * stride;\n[loop] for (uint k = 0u; k < {components}u; k++)\n{{\nuint word = fetch_dword(vertex_base, at_vertex + FETCH_AT[k]).x;\nuint byte = (word >> FETCH_SHIFT[k]) & {byte}u;\nst(FETCH_TO[k] + lane, {value});\n}}\n"
-        );
-        // vertex_base and stride are compute's: the commit is a block in
-        // the same case.
-        each_active_lane(&lane)
-    };
-    (tables, compute, commit)
+    let byte = u8::MAX;
+    let index = layout.vgpr(VERTEX_INDEX);
+    FetchPart {
+        places: format!(
+            "static const uint LAUNCH_BUFFER{of} = {at}u;
+static const uint LAUNCH_BUFFER{of}_STRIDE = {stride}u;
+static const uint LAUNCH_BUFFER{of}_VERTICES = {vertices}u;
+"
+        ),
+        constants,
+        header: format!(
+            "uint2 vertex_base{of} = uint2(launch[LAUNCH_BUFFER{of}], launch[LAUNCH_BUFFER{of} + 1u]);
+uint stride{of} = launch[LAUNCH_BUFFER{of}_STRIDE];
+uint vertices{of} = launch[LAUNCH_BUFFER{of}_VERTICES];
+"
+        ),
+        check: format!("uint at_vertex{of} = n * stride{of};\n{read}"),
+        commit: (components != 0).then(|| {
+            format!(
+                "uint at_vertex = ld({index}u + lane) * stride{of};\n[loop] for (uint k = 0u; k < {components}u; k++)\n{{\nuint word = fetch_dword(vertex_base{of}, at_vertex + FETCH_AT{of}[k]).x;\nuint byte = (word >> FETCH_SHIFT{of}[k]) & {byte}u;\nst(FETCH_TO{of}[k] + lane, {value});\n}}\n"
+            )
+        }),
+        unorm: writes.iter().any(|w| w.3 == 1),
+    }
 }
 
 /// The test that stops a write of a pixel's wave of its quad, by the last of

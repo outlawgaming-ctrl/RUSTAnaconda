@@ -44,12 +44,15 @@ pub(super) const STORED_STRIDE: u32 = 16;
 
 /// The descriptions: [`STORES_VERTEX`] with [`COLOUR_PIXEL`], the rows of
 /// both naming their tables' slots; it with the pixel shape, its rows naming
-/// none; the draw that fetches its vertices; and the first, its V# loaded
-/// through the buffer its slot names.
+/// none; the draw that fetches its vertices; the first, its V# loaded
+/// through the buffer its slot names; and the second with that vertex
+/// program, given two vertex buffers, which it does not read, where its rows
+/// name no slot.
 const STORES_IN_COLOUR: usize = 0;
 const STORES: usize = 1;
 const FETCHES_STORED: usize = 2;
 const STORES_THROUGH: usize = 3;
+const STORES_BESIDE_VERTICES: usize = 4;
 
 /// Where in the allocation the vertices store to the colour of the pixels
 /// that read it lies, and a count.
@@ -117,13 +120,27 @@ fn descriptions() -> Listed<'static> {
         table_slots: [&[(1, 0)], &[(COLOUR_TABLE, 0)]],
         ..pipeline_with(vs, &wide(COLOUR_PIXEL))
     };
-    let alone = DrawPipeline {
+    let alone = |vs| DrawPipeline {
         launch: launched(&[]),
-        ..pipeline_with(&vs, &wide(PIXEL_SHAPE))
+        ..pipeline_with(vs, &wide(PIXEL_SHAPE))
     };
     let fetches = described().pipelines[FETCHES];
+    let second = FetchFacts {
+        slot: 1,
+        ..position_facts()
+    };
+    let beside_vertices = DrawPipeline {
+        fetch: Box::leak(Box::new([position_facts(), second])),
+        ..alone(&through)
+    };
     Listed {
-        pipelines: vec![in_colour(&vs), alone, fetches, in_colour(&through)],
+        pipelines: vec![
+            in_colour(&vs),
+            alone(&vs),
+            fetches,
+            in_colour(&through),
+            beside_vertices,
+        ],
         asked: AtomicUsize::new(0),
     }
 }
@@ -343,8 +360,9 @@ fn a_draws_vertices_store_to_the_buffer_their_table_names_for_later_work_to_read
 }
 
 /// What this proves: the V# the vertices store through is found in a buffer
-/// that only a slot of their table names, in a commit that no table and no
-/// root view lies in, as the waves load it from there.
+/// that only a slot of their table names, or that lies in the commit of the
+/// draw's second vertex buffer alone (§12.4 step 141), in a commit that no
+/// table and no root view lies in, as the waves load it from there.
 #[test]
 fn a_draws_vertices_store_through_a_v_sharp_that_a_slots_buffer_holds() {
     let _turn = turn();
@@ -356,14 +374,27 @@ fn a_draws_vertices_store_through_a_v_sharp_that_a_slots_buffer_holds() {
     let title = stored.title();
     let target = stored.target.address();
     let constants = target + CONSTANTS_AT as u64;
-    write_table(stored.tables.address(), &[raw_record(constants, 16)]);
-    write_table(constants, &[raw_record(target, 48)]);
-    let mut after = stored.after(&scene().dwords[..12]);
-    let held = dwords_at(constants, DESCRIPTOR_BYTES);
-    after[CONSTANTS_AT / 4..][..held.len()].copy_from_slice(&held);
-    let executed = title.execute(&stored.draw(STORES_THROUGH, title.address));
-    assert_eq!(counted(&executed), (1, 1, 0, 0), "{executed:?}");
-    assert!(stored.dwords() == after);
+    let beside = VertexBuffer {
+        address: constants,
+        ..title.fetched()
+    };
+    for description in [STORES_THROUGH, STORES_BESIDE_VERTICES] {
+        stored.fill(target);
+        write_table(stored.tables.address(), &[raw_record(constants, 16)]);
+        write_table(constants, &[raw_record(target, 48)]);
+        let mut after = stored.after(&scene().dwords[..12]);
+        let held = dwords_at(constants, DESCRIPTOR_BYTES);
+        after[CONSTANTS_AT / 4..][..held.len()].copy_from_slice(&held);
+        let mut list = stored.list(description, title.address, &[]);
+        for (slot, buffer) in [(0, title.fetched()), (1, beside)] {
+            let bound = bound_vertices(&mut list, slot, buffer);
+            list.push(bound);
+        }
+        list.push(DRAW);
+        let executed = title.execute(&list);
+        assert_eq!(counted(&executed), (1, 1, 0, 0), "{executed:?}");
+        assert!(stored.dwords() == after, "{description}");
+    }
 }
 
 /// What this proves: an indirect dispatch whose counts a draw's vertices

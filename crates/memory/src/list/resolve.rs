@@ -6,13 +6,14 @@
 //! say were reached.
 //!
 //! For a description whose vertex entry fetches (design vertex-fetch.md
-//! F7): the bound vertex buffer its plan reads, written into the launch
-//! block's buffer header ([`fetch_buffer`], which also drops a draw whose
+//! F7): the bound vertex buffers its plan reads, written into the launch
+//! block's buffer headers ([`fetch_buffers`], which also drops a draw whose
 //! pipeline's fetch plan is not its entries', F3), the title address
 //! whose region the draw reads as memory ([`memory_address`]), whether
-//! the buffer lies in that region ([`region_refusal`]), and, for the log,
-//! vertex 0 decoded by the plan ([`vertex_line`]) and what a made draw
-//! assumes ([`fetch_assumed_line`], F8).
+//! a lone buffer lies in that region ([`region_refusal`]; several are given
+//! regions of their own, [`named_buffer_regions`]), and, for the log,
+//! vertex 0 of each decoded by the plan ([`vertex_line`]) and what a made
+//! draw assumes ([`fetch_assumed_line`], F8).
 
 use super::evidence::{heap_records, HeapIndex};
 use super::replay::{Bindings, ComputeDispatch, Draw, MeshDraw, Unresolved};
@@ -68,9 +69,10 @@ pub struct DrawFacts {
     /// Which of those count a load not given, for an entry that learns
     /// (`crate::DrawPipeline::learns`).
     pub learns: [Option<Arc<[usize]>>; 2],
-    /// What the vertex entry's fetch plan reads, `None` when it fetches
-    /// nothing.
-    pub fetch: Option<FetchFacts>,
+    /// What the vertex entry's fetch plan reads of each vertex buffer slot
+    /// (`crate::DrawPipeline::fetch`); shared, as every draw of the
+    /// description reads it.
+    pub fetch: Arc<[FetchFacts]>,
     /// Whether the pixel entry interpolates, runs its pixel's whole quad or
     /// is marked for waves of 32 lanes (`Hatch::InterpolationAssumed`).
     pub interpolates: bool,
@@ -102,16 +104,16 @@ pub struct DrawFacts {
 /// pixel stage alone names (docs/shader-draw-form.md §12.4 step 93).
 pub type StageSlots = [Vec<(u8, u16)>; 2];
 
-/// What a vertex entry's fetch plan reads of each vertex
-/// (`anaconda_shader::input::Fetch`, design vertex-fetch.md F4, F7).
+/// What a vertex entry's fetch plan reads of each vertex in one vertex
+/// buffer (`anaconda_shader::input::Fetch`, design vertex-fetch.md F4, F7).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FetchFacts {
-    /// The one vertex buffer slot the inputs read.
+    /// The vertex buffer slot.
     pub slot: u32,
-    /// The bytes of a vertex the inputs read: the largest offset plus its
+    /// The bytes of a vertex its inputs read: the largest offset plus its
     /// format's bytes.
     pub reads: u32,
-    /// Each input, in the plan's order.
+    /// Each input on it, in the plan's order.
     pub inputs: Vec<FetchInput>,
 }
 
@@ -147,7 +149,7 @@ impl DrawFacts {
             stop_slots: pipeline.stop_slots,
             stop_names: Arc::new(pipeline.stop_names.map(<[String]>::to_vec)),
             learns: pipeline.learns.map(|slots| slots.map(Arc::from)),
-            fetch: pipeline.fetch.cloned(),
+            fetch: pipeline.fetch.into(),
             interpolates: pipeline.interpolates,
             images: Arc::new(pipeline.images.map(<[ImageUse]>::to_vec)),
             store_depth_assumed: stores && may_reject(&pipeline.state.depth_stencil),
@@ -165,25 +167,22 @@ impl DrawFacts {
 /// block's header gives the fetch.
 pub type Fetched = (VertexBuffer, Buffer);
 
-/// The vertex buffer `draw`, made with a pipeline of `facts`, binds at the
-/// slot its description's fetch plan reads (design vertex-fetch.md F7),
-/// or `None` when the plan fetches nothing. Refused as
+/// The vertex buffer `draw`, made with a pipeline of `facts`, binds at each
+/// slot its description's fetch plan reads (design vertex-fetch.md F7), in
+/// the plan's order; none when the plan fetches nothing. Refused as
 /// [`Unresolved::LayoutChanged`] when its pipeline's plan is not its
 /// entries' ([`Draw::plan_changed`], F3), whether or not they fetch; as
-/// [`Unresolved::VertexBuffer`] when that slot is not bound, or the view
-/// is one the fetch cannot read ([`Buffer::checked`]: a stride of 0, an
+/// [`Unresolved::VertexBuffer`] when one of those slots is not bound, or its
+/// view is one the fetch cannot read ([`Buffer::checked`]: a stride of 0, an
 /// address or stride not a multiple of 4, or the inputs reading past the
 /// stride).
-pub fn fetch_buffer(facts: &DrawFacts, draw: &Draw) -> Result<Option<Fetched>, Unresolved> {
+pub fn fetch_buffers(facts: &DrawFacts, draw: &Draw) -> Result<Vec<Fetched>, Unresolved> {
     if draw.plan_changed.is_some() {
         return Err(Unresolved::LayoutChanged);
     }
-    let Some(fetch) = &facts.fetch else {
-        return Ok(None);
-    };
-    fetch_view(fetch, draw)
-        .map(Some)
-        .map_err(|_| Unresolved::VertexBuffer)
+    let fetched = facts.fetch.iter().map(|fetch| fetch_view(fetch, draw));
+    let fetched: Result<_, _> = fetched.collect();
+    fetched.map_err(|_| Unresolved::VertexBuffer)
 }
 
 /// The view `draw` binds at the slot `fetch` reads and its buffer, or why
@@ -198,8 +197,8 @@ pub fn fetch_view(fetch: &FetchFacts, draw: &Draw) -> Result<Fetched, Option<Buf
 
 /// The title address whose region a draw reads as memory (design
 /// vertex-fetch.md F7): its first root view's, as [`launch_sgprs`] gives
-/// it in `view`, or with no root view the `fetched` vertex buffer's, so
-/// the region opened there holds the buffer's allocation.
+/// it in `view`, or with no root view that of the first `fetched` vertex
+/// buffer, so the region opened there holds the buffer's allocation.
 pub fn memory_address(view: Option<u64>, fetched: Option<&VertexBuffer>) -> Option<u64> {
     view.or(fetched.map(|buffer| buffer.address))
 }
@@ -482,9 +481,9 @@ pub fn with_non_buffer_slots<'a, T, E>(
 /// opened for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenedFor {
-    /// A draw's root view, or with none the vertex buffer it fetches from
-    /// ([`memory_address`]): its first region, always, of no bytes when it
-    /// has neither.
+    /// A draw's root view, or with none the first vertex buffer it fetches
+    /// from ([`memory_address`]): its first region, always, of no bytes when
+    /// it has neither.
     RootView,
     /// The first table the launch names: a dispatch's first region, always,
     /// and a draw's second ([`table_address`]), of no bytes when it has none
@@ -495,6 +494,9 @@ pub enum OpenedFor {
     LaterTable(u8),
     /// The bound view heap ([`table_regions`]).
     ViewHeap,
+    /// The vertex buffer bound at this slot, one of several the draw fetches
+    /// from ([`named_buffer_regions`]).
+    VertexBuffer(u32),
     /// The buffer a draw's vertices or pixels store to ([`written_base`]).
     Written,
     /// This named buffer.
@@ -518,6 +520,7 @@ impl std::fmt::Display for OpenedFor {
             OpenedFor::Table => write!(f, "from the first table"),
             OpenedFor::LaterTable(parameter) => write!(f, "for root table {parameter}"),
             OpenedFor::ViewHeap => write!(f, "from the view heap"),
+            OpenedFor::VertexBuffer(slot) => write!(f, "for the vertex buffer at slot {slot}"),
             OpenedFor::Written => write!(f, "for what it stores"),
             OpenedFor::Buffer(from) => {
                 let (parameter, slot) = (from.parameter, from.slot);
@@ -639,6 +642,15 @@ pub enum RegionsRefusal<R, E> {
         buffer: SlotBuffer,
         /// The earlier region.
         region: R,
+    },
+    /// One of several vertex buffers a draw fetches from is not given whole.
+    VertexBuffer {
+        /// The slot it is bound at.
+        slot: u32,
+        /// The buffer.
+        buffer: VertexBuffer,
+        /// Why not.
+        why: SpanRefusal<R, E>,
     },
     /// The view heap, read by its low half as its launch row holds it,
     /// would be served bytes of `region` at an address that is not theirs:
@@ -776,7 +788,8 @@ pub fn named_tables(
 }
 
 /// Why [`give_span`] did not give a whole span.
-enum SpanRefusal<R, E> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpanRefusal<R, E> {
     /// It does not lie whole in these regions, already the most.
     PastMost(Vec<R>),
     /// No region could be opened at this byte of it, for the opener's
@@ -1137,7 +1150,11 @@ pub fn heap_record_regions<R: Clone, E>(
 /// The regions so far are those that answer a 32-bit address. A buffer
 /// based below 4 GiB in no held commit, as leftover bytes in a slot may
 /// read, is refused only when one of them would answer it with bytes at
-/// addresses not its own ([`RegionsRefusal::BufferShadowed`]). Then the
+/// addresses not its own ([`RegionsRefusal::BufferShadowed`]). Then those of
+/// `fetched`, the vertex buffers by slot of a draw that fetches from several
+/// (step 141), each whole or refused ([`RegionsRefusal::VertexBuffer`]), as
+/// every vertex reads them; one based below 4 GiB after the named ones
+/// there. Then the
 /// region at `written`, where the buffer the draw stores to starts
 /// ([`written_base`]): that one is known to be reached, and the regions may
 /// run out, as they may have before it. Then every buffer's span
@@ -1147,18 +1164,29 @@ pub fn heap_record_regions<R: Clone, E>(
 /// that reads it, counted. The ends are of `buffers`, in order.
 pub fn named_buffer_regions<R: Clone, E>(
     given: Vec<GivenRegion<R>>,
-    (written, buffers): (Option<u64>, &[SlotBuffer]),
+    (fetched, written, buffers): (&[(u32, VertexBuffer)], Option<u64>, &[SlotBuffer]),
     most: usize,
     held: impl Fn(u64) -> bool,
     mut open: impl FnMut(u64) -> Result<R, E>,
     span: impl Fn(&R) -> (u64, u64),
 ) -> Result<(usize, WalkedRegions<R>), RegionsRefusal<R, E>> {
+    let below = |address: u64| address >> u32::BITS == 0;
     let (low, unheld): (Vec<_>, Vec<_>) = buffers
         .iter()
-        .filter(|b| b.view.address >> u32::BITS == 0)
+        .filter(|b| below(b.view.address))
         .copied()
         .partition(|b| held(b.view.address));
-    let given = dispatch_regions(given, &low, most, &mut open, &span)?;
+    let mut given = dispatch_regions(given, &low, most, &mut open, &span)?;
+    let mut give_fetched = |given: &mut _, low| {
+        let of_half = fetched.iter().filter(|(_, b)| below(b.address) == low);
+        of_half.copied().try_for_each(|(slot, buffer)| {
+            let bytes = buffer.address..buffer.address.saturating_add(buffer.size.into());
+            let opened_for = OpenedFor::VertexBuffer(slot);
+            give_span(given, bytes, low, most, &mut open, &span, opened_for)
+                .map_err(|why| RegionsRefusal::VertexBuffer { slot, buffer, why })
+        })
+    };
+    give_fetched(&mut given, true)?;
     let answering = given.len();
     for buffer in unheld {
         let misreads = |g: &&GivenRegion<R>| {
@@ -1169,6 +1197,7 @@ pub fn named_buffer_regions<R: Clone, E>(
             return Err(RegionsRefusal::BufferShadowed { buffer, region });
         }
     }
+    give_fetched(&mut given, false)?;
     // One byte, as only its base is known: the commit that holds it.
     // shortcut: a buffer that runs on into the next commit is not written
     // there, and a lane that stores there stops; walk its bytes once a run
@@ -3253,7 +3282,7 @@ mod tests {
             stop_slots: [2, 2, 0],
             stop_names: Default::default(),
             learns: [None, None],
-            fetch: None,
+            fetch: Arc::default(),
             interpolates: false,
             images: Default::default(),
             store_depth_assumed: false,
@@ -3544,7 +3573,7 @@ mod tests {
             stop_slots: [3, 4, 0],
             stop_names: [&names, &[]],
             learns: [Some(&[2]), None],
-            fetch: Some(&fetch),
+            fetch: std::slice::from_ref(&fetch),
             interpolates: true,
             images: [&[], std::slice::from_ref(&image)],
             table_slots: [&[(1, 2)], &[]],
@@ -3565,7 +3594,7 @@ mod tests {
                 stop_slots: [3, 4, 0],
                 stop_names: Arc::new([names.clone(), Vec::new()]),
                 learns: [Some(Arc::from([2])), None],
-                fetch: Some(fetch.clone()),
+                fetch: [fetch.clone()].into(),
                 interpolates: true,
                 images: Arc::new([Vec::new(), vec![image.clone()]]),
                 store_depth_assumed: false,
@@ -3622,6 +3651,13 @@ mod tests {
             assert_eq!(storing.wide_slots, Some(Arc::default()));
             assert_eq!(storing.written, stores.map(Option::<&_>::cloned));
         }
+        // And one whose vertices are fetched from several buffers.
+        let fetching = DrawFacts::of(&DrawPipeline {
+            table_slots: [&[], &[]],
+            fetch: &[fetch.clone(), fetch.clone()],
+            ..plain
+        });
+        assert_eq!(fetching.wide_slots, Some(Arc::default()));
         let mut state = OPAQUE;
         state.blend.targets[1].write_mask = 0;
         let partial = DrawPipeline {
@@ -3950,17 +3986,17 @@ mod tests {
         let mut d = draw(Vec::new(), None);
         let mut f = facts(Vec::new(), NO_DEPTH);
         // No plan, no buffer, whatever is bound.
-        assert_eq!(fetch_buffer(&f, &d), Ok(None));
-        f.fetch = Some(three_inputs());
+        assert_eq!(fetch_buffers(&f, &d), Ok(Vec::new()));
+        f.fetch = [three_inputs()].into();
         // The slot is not bound; another slot is not it.
-        assert_eq!(fetch_buffer(&f, &d), Err(Unresolved::VertexBuffer));
+        assert_eq!(fetch_buffers(&f, &d), Err(Unresolved::VertexBuffer));
         d.vertex_buffers.insert(1, BUFFER);
-        assert_eq!(fetch_buffer(&f, &d), Err(Unresolved::VertexBuffer));
+        assert_eq!(fetch_buffers(&f, &d), Err(Unresolved::VertexBuffer));
         let plan = three_inputs();
         assert_eq!(fetch_view(&plan, &d), Err(None), "not bound");
         d.vertex_buffers.insert(0, BUFFER);
         let buffer = Buffer::checked(BUFFER.address, BUFFER.size, BUFFER.stride, 24).unwrap();
-        assert_eq!(fetch_buffer(&f, &d), Ok(Some((BUFFER, buffer))));
+        assert_eq!(fetch_buffers(&f, &d), Ok(vec![(BUFFER, buffer)]));
         assert_eq!(buffer.vertices(), 170, "4080 bytes of 24");
         // A draw from vertex 2 fetches from two strides on.
         let from_two = Draw {
@@ -3968,8 +4004,8 @@ mod tests {
             ..d.clone()
         };
         assert_eq!(
-            fetch_buffer(&f, &from_two),
-            Ok(Some((BUFFER, buffer.from_vertex(2))))
+            fetch_buffers(&f, &from_two),
+            Ok(vec![(BUFFER, buffer.from_vertex(2))])
         );
         // Each view the fetch cannot read.
         for (what, refusal, view) in [
@@ -4008,12 +4044,42 @@ mod tests {
         ] {
             d.vertex_buffers.insert(0, view);
             assert_eq!(
-                fetch_buffer(&f, &d),
+                fetch_buffers(&f, &d),
                 Err(Unresolved::VertexBuffer),
                 "{what}"
             );
             assert_eq!(fetch_view(&plan, &d), Err(Some(refusal)), "{what}");
         }
+    }
+
+    #[test]
+    fn a_plan_of_two_slots_takes_each_ones_buffer_in_its_order() {
+        let mut d = draw(Vec::new(), None);
+        d.first_vertex = 3;
+        let second = VertexBuffer {
+            address: BUFFER.address + 0x1_0000,
+            size: 64,
+            stride: 8,
+        };
+        d.vertex_buffers.extend([(2, second), (0, BUFFER)]);
+        let mut f = facts(Vec::new(), NO_DEPTH);
+        let on = |slot, reads| FetchFacts {
+            slot,
+            reads,
+            inputs: Vec::new(),
+        };
+        f.fetch = [on(2, 8), on(0, 24)].into();
+        let read = |view: VertexBuffer, reads| {
+            let buffer = Buffer::checked(view.address, view.size, view.stride, reads);
+            (view, buffer.unwrap().from_vertex(3))
+        };
+        let both = vec![read(second, 8), read(BUFFER, 24)];
+        assert_eq!(fetch_buffers(&f, &d), Ok(both));
+        // Either one it cannot read drops the draw.
+        f.fetch = [on(2, 12), on(0, 24)].into();
+        assert_eq!(fetch_buffers(&f, &d), Err(Unresolved::VertexBuffer));
+        f.fetch = [on(2, 8), on(1, 24)].into();
+        assert_eq!(fetch_buffers(&f, &d), Err(Unresolved::VertexBuffer));
     }
 
     #[test]
@@ -4028,21 +4094,24 @@ mod tests {
         };
         let mut f = facts(Vec::new(), NO_DEPTH);
         // Entries that fetch nothing: the first plan's draws are made.
-        assert_eq!(fetch_buffer(&f, &first), Ok(None));
-        assert_eq!(fetch_buffer(&f, &second), Err(Unresolved::LayoutChanged));
+        assert_eq!(fetch_buffers(&f, &first), Ok(Vec::new()));
+        assert_eq!(fetch_buffers(&f, &second), Err(Unresolved::LayoutChanged));
         // Entries that fetch: the first plan's draw takes its buffer, and
         // the second plan's is still named for its plan, bound or not.
-        f.fetch = Some(three_inputs());
+        f.fetch = [three_inputs()].into();
         let mut bound = first.clone();
         bound.vertex_buffers.insert(0, BUFFER);
-        assert!(matches!(fetch_buffer(&f, &bound), Ok(Some((BUFFER, _)))));
-        assert_eq!(fetch_buffer(&f, &second), Err(Unresolved::LayoutChanged));
+        assert!(matches!(
+            fetch_buffers(&f, &bound).as_deref(),
+            Ok([(BUFFER, _)])
+        ));
+        assert_eq!(fetch_buffers(&f, &second), Err(Unresolved::LayoutChanged));
         let second_bound = Draw {
             plan_changed: second.plan_changed,
             ..bound
         };
         assert_eq!(
-            fetch_buffer(&f, &second_bound),
+            fetch_buffers(&f, &second_bound),
             Err(Unresolved::LayoutChanged)
         );
     }
@@ -6341,13 +6410,14 @@ mod tests {
     type WideResult =
         Result<(usize, WalkedRegions<(u64, u64)>), RegionsRefusal<(u64, u64), String>>;
 
-    /// [`named_buffer_regions`] over `commits`, at most [`COMPUTE_MOST`].
+    /// [`wide_fetched`] for a draw that fetches from no more than one buffer
+    /// and stores nothing.
     fn wide_given(
         given: Vec<GivenRegion<(u64, u64)>>,
         buffers: &[SlotBuffer],
         commits: &[(u64, u64)],
     ) -> WideResult {
-        wide_stored(given, None, buffers, commits)
+        wide_fetched(given, (&[], None, buffers), commits)
     }
 
     /// [`wide_given`] for a draw whose vertices store from `written` on.
@@ -6357,9 +6427,19 @@ mod tests {
         buffers: &[SlotBuffer],
         commits: &[(u64, u64)],
     ) -> WideResult {
+        wide_fetched(given, (&[], written, buffers), commits)
+    }
+
+    /// [`named_buffer_regions`] over `commits` for `of`, as it takes them, at
+    /// most [`COMPUTE_MOST`].
+    fn wide_fetched(
+        given: Vec<GivenRegion<(u64, u64)>>,
+        of: (&[(u32, VertexBuffer)], Option<u64>, &[SlotBuffer]),
+        commits: &[(u64, u64)],
+    ) -> WideResult {
         named_buffer_regions(
             given,
-            (written, buffers),
+            of,
             COMPUTE_MOST,
             |at| open_in(commits, at).is_ok(),
             |at| open_in(commits, at),
@@ -6620,10 +6700,106 @@ mod tests {
                 "from the heap record 7 (root constant 1[0])",
             ),
             (OpenedFor::Learned, "learned from a stop"),
+            (
+                OpenedFor::VertexBuffer(1),
+                "for the vertex buffer at slot 1",
+            ),
         ];
         for (opened_for, line) in said {
             assert_eq!(opened_for.to_string(), line);
         }
+    }
+
+    /// A vertex buffer of `size` bytes at `address`.
+    fn vertices_at(address: u64, size: u32) -> VertexBuffer {
+        VertexBuffer {
+            address,
+            size,
+            stride: 16,
+        }
+    }
+
+    #[test]
+    fn several_vertex_buffers_are_given_whole_after_low_buffers_and_before_all_others() {
+        let low = (0x4000_0000, 0x1_0000);
+        let commits = [RUN[0], RUN[1], low, REGIONS[2], REGIONS[3]];
+        let stored = REGIONS[2].0 + 0x10;
+        let named = title_buffer(0, 0, REGIONS[3].0, 0x10);
+        let below = title_buffer(0, 1, low.0, 0x10);
+        // The first lies in the root view's region, the second runs through
+        // two commits.
+        let fetched = [
+            (0, vertices_at(REGIONS[0].0 + 0x100, 0x100)),
+            (2, vertices_at(RUN[0].0 + 0x800, 0x1000)),
+        ];
+        let given = first_two(REGIONS[0], REGIONS[1]);
+        let of = (&fetched[..], Some(stored), &[named, below][..]);
+        let (answering, walk) = wide_fetched(given, of, &commits).unwrap();
+        let regions: Vec<_> = walk.given[2..]
+            .iter()
+            .map(|g| (g.region, g.opened_for))
+            .collect();
+        assert_eq!(
+            regions,
+            [
+                (low, OpenedFor::Buffer(below)),
+                (RUN[0], OpenedFor::VertexBuffer(2)),
+                (RUN[1], OpenedFor::VertexBuffer(2)),
+                (REGIONS[2], OpenedFor::Written),
+                (REGIONS[3], OpenedFor::Buffer(named)),
+            ]
+        );
+        assert_eq!(answering, 3, "no vertex buffer's");
+        assert_eq!(walk.ends, [WalkEnd::Whole; 2]);
+    }
+
+    #[test]
+    fn several_vertex_buffers_not_given_whole_refuse_the_draw() {
+        let given = || first_two(REGIONS[0], REGIONS[1]);
+        let refused = |given, buffer, commits: &[(u64, u64)]| {
+            let refused = wide_fetched(given, (&[(1, buffer)], None, &[]), commits);
+            match refused.expect_err("not given whole") {
+                RegionsRefusal::VertexBuffer {
+                    slot: 1,
+                    buffer: said,
+                    why,
+                } if said == buffer => why,
+                other => panic!("{other:?}"),
+            }
+        };
+        // Past its last commit's end, and from its first byte on.
+        let over = vertices_at(RUN[2].0 + 0x800, 0x1000);
+        let end = RUN[2].0 + RUN[2].1;
+        let not_held = |at: u64| SpanRefusal::NotOpened(at, format!("{at:#x} not held"));
+        assert_eq!(refused(given(), over, &RUN), not_held(end));
+        let elsewhere = vertices_at(0x7_0000_0000, 0x10);
+        assert_eq!(
+            refused(given(), elsewhere, &RUN),
+            not_held(elsewhere.address)
+        );
+        // With the entry's regions full before its end.
+        let mut full = given();
+        full.resize(COMPUTE_MOST - 1, full[1].clone());
+        let through = vertices_at(RUN[0].0, 0x2000);
+        let most = refused(full, through, &RUN);
+        assert!(matches!(most, SpanRefusal::PastMost(regions) if regions.len() == COMPUTE_MOST));
+        // One below 4 GiB, which the table's region would answer.
+        let low = (0x4000_0000, 0x1_0000);
+        let answers = first_two(REGIONS[0], (0x1_4000_0000, 0x1000));
+        assert_eq!(
+            refused(answers, vertices_at(low.0, 0x10), &[low]),
+            SpanRefusal::Shadowed((0x1_4000_0000, 0x1000))
+        );
+        // And where none does, its region answers; one above 4 GiB does not,
+        // whose low half a slot's buffer in no commit has.
+        let shares = [(1, vertices_at(0x13_4000_0000, 0x10))];
+        let commits = [(0x13_4000_0000, 0x1000)];
+        let slot = [title_buffer(0, 0, low.0, 0x10)];
+        let (answering, walk) = wide_fetched(given(), (&shares, None, &slot), &commits).unwrap();
+        assert_eq!((answering, walk.given.len()), (2, 3));
+        let fetched = [(1, vertices_at(low.0, 0x10))];
+        let (answering, walk) = wide_fetched(given(), (&fetched, None, &[]), &[low]).unwrap();
+        assert_eq!((answering, walk.given.len()), (3, 3));
     }
 
     #[test]

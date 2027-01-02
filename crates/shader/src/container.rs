@@ -454,9 +454,9 @@ impl Evidence {
         self.launch_sgprs().is_ok_and(named)
     }
 
-    /// [`Evidence::lane_launch`] of a vertex's lane, or a pixel's, that
-    /// stores, whose entry is wide whatever its rows name.
-    fn storing_launch(&self) -> (Result<StageMap, LaunchRefusal>, Vec<(u8, u16)>) {
+    /// [`Evidence::lane_launch`] of a vertex's lane, or a pixel's, whose
+    /// entry is wide whatever its rows name.
+    fn wide_lane_launch(&self) -> (Result<StageMap, LaunchRefusal>, Vec<(u8, u16)>) {
         match self.table_slots() {
             Ok(slots) => (self.launch_sgprs(), slots),
             Err(why) => (Err(why), Vec::new()),
@@ -1020,8 +1020,9 @@ pub struct DrawEntry {
     /// entry is always wide; a vertex or pixel entry is
     /// ([`LaneLaunch::wide`](crate::LaneLaunch::wide)) when its rows name
     /// the table of a root parameter other than 0 or the view heap (step
-    /// 104), and holds none here when they do not; or when it stores
-    /// ([`DrawEntry::written`]), whatever they name.
+    /// 104), and holds none here when they do not; or whatever they name, when
+    /// it stores ([`DrawEntry::written`]) or fetches from several vertex
+    /// buffers ([`Fetch::slots`]).
     pub table_slots: Vec<(u8, u16)>,
     /// What a pixel entry takes from a setup geometry entry
     /// ([`Lowered::setup`]): `None` when it reads no I, J, P10 or P20, so
@@ -1043,8 +1044,8 @@ pub struct DrawEntry {
     pub images: Vec<ImageUse>,
     /// The buffer a vertex or pixel entry stores to ([`Lowered::written`],
     /// docs/shader-draw-form.md §12.4 steps 130 and 138): the entry is then
-    /// wide, and its launch block ends with the region that holds the buffer
-    /// ([`crate::give_written`]). Or why an entry whose program has a buffer
+    /// wide, and its launch block names the region that holds the buffer after
+    /// its regions ([`crate::give_written`]). Or why an entry whose program has a buffer
     /// write its stage runs stops there; `None` for one with none, whose
     /// others are named by the entry's stops alone.
     pub written: Option<Result<BufferSite, String>>,
@@ -1191,6 +1192,10 @@ pub fn vertex_entry(
             let lower =
                 |launch| vertex_lowering(&shader.program, &inputs, layout, limits.vertex, launch);
             let (lowered, fetch) = lower(launch);
+            let lane = match &fetch {
+                Some(Ok(fetch)) if fetch.slots.len() > 1 => evidence.wide_lane_launch(),
+                _ => lane,
+            };
             if !stops_to_write(&lowered) {
                 return Ok(((lane, fetch, None), lowered));
             }
@@ -1202,7 +1207,10 @@ pub fn vertex_entry(
                 (written, _) => written,
             };
             Ok(match written {
-                Some(Ok(_)) => ((evidence.storing_launch(), storing_fetch, written), storing),
+                Some(Ok(_)) => (
+                    (evidence.wide_lane_launch(), storing_fetch, written),
+                    storing,
+                ),
                 _ => ((lane, fetch, written), lowered),
             })
         });
@@ -1314,7 +1322,7 @@ pub fn pixel_entry(
             let stored = stops_to_write(&lowered).then(|| lower(storing(launch)));
             let written = stored.as_ref().and_then(|stored| stored.written().cloned());
             let (launched, lowered) = match (stored, &written) {
-                (Some(stored), Some(Ok(_))) => (shader.evidence.storing_launch(), stored),
+                (Some(stored), Some(Ok(_))) => (shader.evidence.wide_lane_launch(), stored),
                 _ => (launched, lowered),
             };
             Ok(((launched, written), lowered, unwritten, launch.wave))

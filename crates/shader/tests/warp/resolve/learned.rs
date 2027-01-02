@@ -273,13 +273,6 @@ impl Unnamed {
     }
 }
 
-/// Writes `dwords` at `address`, in a test's allocation the replayer has
-/// finished with.
-fn write_dwords(address: u64, dwords: &[u32]) {
-    // SAFETY: the allocation holds them there.
-    unsafe { std::ptr::copy_nonoverlapping(dwords.as_ptr(), address as *mut u32, dwords.len()) };
-}
-
 /// What this proves: a mesh, a vertex and a pixel stage that each load from a
 /// commit nothing of the draw names stop there, and each stop teaches every
 /// draw that commit. A mesh draw is whole at its third execute, its mesh

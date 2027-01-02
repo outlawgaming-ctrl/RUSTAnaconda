@@ -144,7 +144,7 @@ fn every_fetch_lowers_in_place_of_the_call_and_the_corpus_reaches_each_outcome()
             }
         }
     }
-    // The WARP check compares waves that fetch, that go past the buffer
+    // The WARP check compares waves that fetch, that go past a buffer
     // and that read memory not given.
     let outcomes = corpus::fetch_outcomes();
     for outcome in [Ok(()), Err(FETCH_RANGE), Err(NOT_GIVEN)] {

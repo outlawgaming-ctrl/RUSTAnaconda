@@ -28,10 +28,12 @@
 //! element with that name (without case, as D3D12 compares) and index says
 //! where its bytes are. The plan is refused by name where the fetch could
 //! not read it: a format outside F5's (run 116 added `R8G8B8A8_UINT`, run
-//! 334 the three of step 96), an offset that is not a multiple of [`OFFSET_ALIGNMENT`] (F5: the fetch reads aligned dwords
-//! only), a second slot (F7). [`Fetch::executable`] is the plan as the
-//! interpreter and the lowering run it; the draw entries lower a plan
-//! when given a layout (vertex fetch 6b), and nothing is keyed on it.
+//! 334 the three of step 96), or an offset that is not a multiple of
+//! [`OFFSET_ALIGNMENT`] (F5: the fetch reads aligned dwords only). The
+//! elements may lie on any slots (docs/shader-draw-form.md §12.4 step 141).
+//! [`Fetch::executable`] is the plan as the interpreter and the lowering run
+//! it; the draw entries lower a plan when given a layout (vertex fetch 6b),
+//! and nothing is keyed on it.
 //!
 //! `behind_call` is the static scan behind the call (F5, vertex fetch
 //! 3): over what lowering reaches from the call's return point, it refuses
@@ -323,16 +325,6 @@ pub enum InputRefusal {
         /// The offset.
         offset: u32,
     },
-    /// An element is on another slot than the first input's: the fetch
-    /// reads one buffer (F7).
-    Slots {
-        /// The semantic, name and index.
-        semantic: String,
-        /// Its slot.
-        slot: u32,
-        /// The first input's slot.
-        first: u32,
-    },
     /// An instruction behind the call reads the link pair (s4 or s5), is
     /// an `s_setpc_b64`, or is the call at dword 0 reached again
     /// ([`behind_call`]): the first, by dword.
@@ -387,7 +379,6 @@ impl InputRefusal {
             InputRefusal::Class { .. } => "Class",
             InputRefusal::AppendAligned { .. } => "AppendAligned",
             InputRefusal::Unaligned { .. } => "Unaligned",
-            InputRefusal::Slots { .. } => "Slots",
             InputRefusal::LinkRead { .. } => "LinkRead",
             InputRefusal::LinkUnchecked { .. } => "LinkUnchecked",
             InputRefusal::FetchReads { .. } => "FetchReads",
@@ -486,11 +477,6 @@ impl fmt::Display for InputRefusal {
             InputRefusal::Unaligned { semantic, offset } => {
                 write!(f, "{name}: {semantic} is at offset {offset}")
             }
-            InputRefusal::Slots {
-                semantic,
-                slot,
-                first,
-            } => write!(f, "{name}: {semantic} is on slot {slot}, not {first}"),
             InputRefusal::LinkRead { at, mnemonic } => write!(
                 f,
                 "{name}: dword {at} ({mnemonic}) reads the link pair or jumps to a register"
@@ -688,15 +674,23 @@ pub struct Input {
     pub offset: u32,
 }
 
-/// The plan of a vertex shader's fetch (F4): its inputs in record order,
-/// all on one slot.
+/// A vertex buffer slot a fetch reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FetchedSlot {
+    /// The slot.
+    pub slot: u32,
+    /// The bytes of a vertex there the inputs read: the largest offset plus
+    /// its format's bytes, which the bound stride must hold (F7).
+    pub reads: u32,
+}
+
+/// The plan of a vertex shader's fetch (F4): its inputs in record order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fetch {
     /// The inputs, one for each record entry, in its order.
     pub inputs: Vec<Input>,
-    /// The bytes of a vertex the inputs read: the largest offset plus its
-    /// format's bytes, which the bound stride must hold (F7).
-    pub reads: u32,
+    /// The slots they are on, each once, in the order they first name them.
+    pub slots: Vec<FetchedSlot>,
 }
 
 /// How the fetch reads DXGI `format`, if it reads it.
@@ -720,14 +714,18 @@ pub fn format_shape(format: u32) -> Option<(u32, u32)> {
 
 impl Fetch {
     /// The plan as the interpreter and the lowering run it (F5): each
-    /// input's VGPRs, used components, format and offset, and the system
-    /// values of `record`, the record it was planned from.
+    /// input's VGPRs, used components, format, offset and buffer, the place
+    /// of its slot in [`Fetch::slots`], and the system values of `record`, the
+    /// record it was planned from.
     pub fn executable(&self, record: &InputRecord) -> anaconda_wave::fetch::Fetch {
+        let buffer = |slot| self.slots.iter().position(|fetched| fetched.slot == slot);
         let inputs = self.inputs.iter().map(|input| anaconda_wave::fetch::Input {
             first_vgpr: input.first_vgpr,
             used: input.used,
             format: fetch_format(input.format).expect("a planned format is read"),
             offset: input.offset,
+            // No more than the inputs, which are [`MAX_INPUTS`] at most.
+            buffer: buffer(input.slot).expect("a planned slot is listed") as u8,
         });
         anaconda_wave::fetch::Fetch {
             inputs: inputs.collect(),
@@ -743,8 +741,8 @@ impl Fetch {
 /// compared without case, and index (F4). Elements no entry names are not
 /// looked at. Checked in this order for each entry: `Unfed`, `Twice`,
 /// `Class` (so an entry fed only by a per-instance desc is `Class`, not
-/// `Unfed` or `Format`), `Format`, `Component`, `AppendAligned`,
-/// `Unaligned`, then `Slots` against the first entry's slot.
+/// `Unfed` or `Format`), `Format`, `Component`, `AppendAligned`, then
+/// `Unaligned`.
 pub fn plan(
     record: &InputRecord,
     signature: &[SignatureElement],
@@ -752,7 +750,7 @@ pub fn plan(
 ) -> Result<Fetch, InputRefusal> {
     let elements = elements.ok_or(InputRefusal::Layout)?;
     let mut inputs: Vec<Input> = Vec::with_capacity(record.entries.len());
-    let mut reads = 0;
+    let mut slots: Vec<FetchedSlot> = Vec::new();
     for entry in &record.entries {
         let signed = signature
             .iter()
@@ -794,14 +792,13 @@ pub fn plan(
                 _ => return Err(InputRefusal::Unaligned { semantic, offset }),
             },
         };
-        if let Some(first) = inputs.first().filter(|first| first.slot != element.slot) {
-            return Err(InputRefusal::Slots {
-                semantic,
+        match slots.iter_mut().find(|slot| slot.slot == element.slot) {
+            Some(slot) => slot.reads = slot.reads.max(end),
+            None => slots.push(FetchedSlot {
                 slot: element.slot,
-                first: first.slot,
-            });
+                reads: end,
+            }),
         }
-        reads = reads.max(end);
         inputs.push(Input {
             semantic,
             first_vgpr: entry.first_vgpr,
@@ -811,7 +808,7 @@ pub fn plan(
             offset: element.offset,
         });
     }
-    Ok(Fetch { inputs, reads })
+    Ok(Fetch { inputs, slots })
 }
 
 /// The link pair: the call at dword 0 writes its return address there,

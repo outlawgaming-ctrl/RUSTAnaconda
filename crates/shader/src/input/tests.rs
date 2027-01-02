@@ -550,11 +550,6 @@ fn every_refusal_says_its_name() {
             semantic: String::new(),
             offset: 0,
         },
-        InputRefusal::Slots {
-            semantic: String::new(),
-            slot: 0,
-            first: 0,
-        },
         InputRefusal::NoCall,
     ];
     for refusal in refusals {
@@ -624,7 +619,7 @@ fn each_format_is_planned_and_the_reads_are_the_largest_end() {
                 input("COLOR0", 8, XYZW, R8G8B8A8_UNORM, 12),
                 input("TEXCOORD0", 12, XY, R32G32_FLOAT, 16),
             ],
-            reads: 24,
+            slots: vec![FetchedSlot { slot: 0, reads: 24 }],
         })
     );
 }
@@ -727,7 +722,7 @@ fn one_and_four_floats_and_four_half_floats_are_read() {
     }
     let layout = changed(2, |e| e.format = R16G16B16A16_FLOAT);
     let planned = plan_of(&layout).unwrap();
-    assert_eq!(planned.reads, 24, "eight bytes from 16");
+    assert_eq!(planned.slots[0].reads, 24, "eight bytes from 16");
     let run = planned.executable(&three_record());
     assert_eq!(run.inputs[2].format, Format::Float16x4);
 }
@@ -763,7 +758,7 @@ fn an_element_not_read_once_a_vertex_is_refused() {
 #[test]
 fn an_entry_fed_only_by_a_per_instance_desc_is_class() {
     // The title's slot-31 per-instance desc, in a format the fetch does not
-    // read: Class, not Unfed, Format or Slots.
+    // read: Class, not Unfed or Format.
     let layout = changed(1, |e| {
         e.slot = INSTANCE_SLOT;
         e.class = PER_INSTANCE;
@@ -805,29 +800,32 @@ fn an_offset_the_fetch_cannot_read_is_unaligned() {
     let last = APPEND_ALIGNED - (OFFSET_ALIGNMENT - 1);
     let layout = changed(2, |e| e.offset = last);
     assert_eq!(plan_of(&layout), unaligned(last));
-    // Before the slot is checked, as every other Unaligned is.
-    let layout = changed(2, |e| {
-        e.offset = last;
-        e.slot = 1;
-    });
-    assert_eq!(plan_of(&layout), unaligned(last));
 }
 
+/// What this proves (§12.4 step 141): each slot is listed once, as the inputs
+/// first name them, with what its own inputs read, and an input runs on the
+/// buffer of its slot.
 #[test]
-fn an_element_on_a_second_slot_is_refused() {
-    let layout = changed(2, |e| e.slot = 1);
-    assert_eq!(
-        plan_of(&layout),
-        Err(InputRefusal::Slots {
-            semantic: "TEXCOORD0".to_string(),
-            slot: 1,
-            first: 0,
-        })
-    );
+fn elements_on_several_slots_are_read_each_from_its_own_buffer() {
+    // The position on slot 5 after the coordinate, the colour on slot 2.
+    let mut layout = changed(1, |e| {
+        e.slot = 2;
+        e.offset = 32;
+    });
+    (layout[0].slot, layout[0].offset) = (5, 8);
+    (layout[2].slot, layout[2].offset) = (5, 0);
+    let planned = plan_of(&layout).unwrap();
+    let fetched = |slot, reads| FetchedSlot { slot, reads };
+    assert_eq!(planned.slots, [fetched(5, 20), fetched(2, 36)]);
+    let run = planned.executable(&three_record());
+    let buffers: Vec<_> = run.inputs.iter().map(|i| (i.buffer, i.offset)).collect();
+    assert_eq!(buffers, [(0, 8), (1, 32), (0, 0)]);
     // One slot that is not 0 is one buffer.
     let mut layout = three_layout();
     layout.iter_mut().for_each(|e| e.slot = 1);
-    assert_eq!(plan_of(&layout).unwrap().inputs[0].slot, 1);
+    let planned = plan_of(&layout).unwrap();
+    assert_eq!(planned.slots, [fetched(1, 24)]);
+    assert_eq!(planned.executable(&three_record()).buffers(), 1);
 }
 
 /// `s_swappc_b64 s[4:5], s[4:5]`: the call at dword 0 the scan is behind.

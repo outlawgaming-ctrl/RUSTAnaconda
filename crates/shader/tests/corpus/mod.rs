@@ -3349,16 +3349,21 @@ const VERTICES: u32 = 8;
 /// Vertices of the second buffer inside the memory: those past are not
 /// given.
 const GIVEN_VERTICES: u64 = 2;
+/// The stride of a second buffer: of it, the colour alone, at [`COLOUR1`].
+const STRIDE1: u32 = 12;
+const COLOUR1: u32 = 8;
 
 /// The fetches: every component used, and some unused; the bytes normalised
 /// and the last input floats in the first, the bytes unsigned and the last
-/// input half floats in the second.
+/// input half floats in the second; and the first with its colour in a second
+/// buffer.
 pub fn fetches() -> Vec<Fetch> {
     let input = |first_vgpr, used, format, offset| Input {
         first_vgpr,
         used,
         format,
         offset,
+        buffer: 0,
     };
     let fetch = |position, colour, coordinate, coordinates| Fetch {
         inputs: vec![
@@ -3369,16 +3374,39 @@ pub fn fetches() -> Vec<Fetch> {
         vertex_id: true,
         instance_id: false,
     };
-    // Two fetches only: each is compiled and run on WARP for every
-    // program, buffer and form, which is most of the Windows CI time.
+    // Few fetches: each is compiled and run on WARP for every program,
+    // buffer and form, which is most of the Windows CI time.
+    let floats = Format::Float32 { components: 2 };
+    let of_one = fetch(0b111, Format::Unorm8x4, 0b11, floats);
+    let mut of_two = of_one.clone();
+    (of_two.inputs[1].offset, of_two.inputs[1].buffer) = (COLOUR1, 1);
     vec![
-        fetch(
-            0b111,
-            Format::Unorm8x4,
-            0b11,
-            Format::Float32 { components: 2 },
-        ),
+        of_one,
         fetch(0b101, Format::Uint8x4, 0b1101, Format::Float16x4),
+        of_two,
+    ]
+}
+
+/// What each run of `fetch` reads: one of [`buffers`], and for a fetch of two
+/// the first beside another that has as many vertices, one that has fewer and
+/// one that is not all given, and a shorter one beside the whole second.
+fn fetched(fetch: &Fetch) -> Vec<Vec<Buffer>> {
+    let [across, past] = buffers();
+    if fetch.buffers() == 1 {
+        return vec![vec![across], vec![past]];
+    }
+    let of =
+        |at: u64, vertices, stride| Buffer::checked(at, vertices * stride, stride, stride).unwrap();
+    let memory = memory();
+    let end = memory.base + memory.dwords.len() as u64 * DWORD_BYTES;
+    let given = |vertices| of(memory.base, vertices, STRIDE1);
+    let part = of(end - GIVEN_VERTICES * u64::from(STRIDE1), VERTICES, STRIDE1);
+    let short = of(across.address(), VERTICES - 1, STRIDE);
+    vec![
+        vec![across, given(VERTICES)],
+        vec![across, given(VERTICES - 1)],
+        vec![across, part],
+        vec![short, given(VERTICES)],
     ]
 }
 
@@ -3412,20 +3440,20 @@ fn fetch_worlds() -> Vec<Wave64> {
 }
 
 /// The interpreter's run of `program` on `wave`, with `fetching` when the
-/// wave is given a fetch: the buffer and each lane's v0 as its vertex
+/// wave is given a fetch: the buffers and each lane's v0 as its vertex
 /// index.
 pub fn interpreted(
     wave: &mut Wave64,
     program: &[u32],
-    fetching: Option<(&Fetch, Buffer)>,
+    fetching: Option<(&Fetch, &[Buffer])>,
 ) -> Result<u64, Error> {
-    let Some((fetch, buffer)) = fetching else {
+    let Some((fetch, buffers)) = fetching else {
         return wave.run(program, u64::from(STEP_LIMIT));
     };
     let vertex_indices = std::array::from_fn(|lane| wave.vgpr(VERTEX_INDEX, lane));
     let fetching = Fetching {
         fetch,
-        buffer,
+        buffers,
         vertex_indices,
     };
     let code = Code::new(program, Vec::new(), Some(fetching)).unwrap();
@@ -3433,16 +3461,16 @@ pub fn interpreted(
 }
 
 /// How the interpreter ends each fetching program with each fetch and
-/// buffer on each fetching world, whole: at the end, or the refusal it
+/// its buffers on each fetching world, whole: at the end, or the refusal it
 /// stops for. What the check compares the shader with.
 pub fn fetch_outcomes() -> Vec<Result<(), Refusal>> {
     let mut outcomes = Vec::new();
     for program in FETCH_PROGRAMS {
         for fetch in &fetches() {
-            for buffer in buffers() {
+            for buffers in fetched(fetch) {
                 for mut wave in fetch_worlds() {
                     outcomes.push(
-                        match interpreted(&mut wave, program, Some((fetch, buffer))) {
+                        match interpreted(&mut wave, program, Some((fetch, &buffers))) {
                             Ok(_) => Ok(()),
                             Err(Error::Refused { refusal, .. }) => Err(refusal),
                             Err(other) => panic!("{other}"),
@@ -3702,7 +3730,7 @@ pub fn check_narrow(programs: &[Vec<u32>], mut run: impl Run) {
     }
 }
 
-/// Runs every fetching program with every fetch and buffer on every
+/// Runs every fetching program with every fetch and its buffers on every
 /// fetching world, on the interpreter and as a lowered shader, and
 /// compares them as [`check_all`] does: the lowered fetch must be
 /// bit-equal to the interpreter's (vertex fetch 6b).
@@ -3727,8 +3755,8 @@ pub fn check_fetching(mut run: impl Run) {
     let region = Region::of(&memory);
     for program in FETCH_PROGRAMS {
         for fetch in &fetches() {
-            for buffer in buffers() {
-                let fetching = Some((fetch, buffer));
+            for buffers in fetched(fetch) {
+                let fetching = Some((fetch, &buffers[..]));
                 let wave_form = lower_fetching(program, STEP_LIMIT, fetch);
                 check(
                     &wave_form, program, &whole, &image, region, fetching, &mut run,
@@ -3743,9 +3771,9 @@ pub fn check_fetching(mut run: impl Run) {
 }
 
 /// Runs `program`, lowered as `lowered`, on `worlds` both ways and
-/// compares them; with `fetching`, its fetch from that buffer. The worlds
-/// are given the first's images, and wide ones, which store, their memory to
-/// write.
+/// compares them; with `fetching`, its fetch from those buffers. The worlds
+/// are given the first's images, and wide ones, which store or fetch from
+/// several, their memory to write.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn check(
     lowered: &Lowered,
@@ -3753,7 +3781,7 @@ fn check(
     worlds: &[Wave64],
     image: &[u32],
     region: Region,
-    fetching: Option<(&Fetch, Buffer)>,
+    fetching: Option<(&Fetch, &[Buffer])>,
     run: &mut impl Run,
 ) {
     let before: Vec<u32> = worlds
@@ -3761,14 +3789,14 @@ fn check(
         .flat_map(|world| lowered.layout.store(world))
         .collect();
     // The compute entry reads only the block's tail: the region's header,
-    // the buffer's and the images'.
-    let buffer = fetching.map(|(_, buffer)| buffer);
+    // the buffers' and the images'.
+    let buffers = fetching.map_or(&[][..], |(_, buffers)| buffers);
     let regions = [region, Region::NONE];
     let (layout, head) = (&lowered.layout, Wave64::new());
-    let mut launch = layout.launch(&head, regions, buffer.as_ref());
+    let mut launch = layout.launch(&head, regions, buffers.first());
     if lowered.memory_regions() == COMPUTE_REGIONS {
-        launch = layout.wide_launch(&head, &[region], 1, None, 0);
-        give_written(&mut launch, Some(0));
+        launch = layout.wide_launch(&head, &[region], 1, buffers, 0);
+        give_written(&mut launch, 0);
     }
     let images = image::named(lowered, &worlds[0]);
     let images: Vec<_> = images.iter().map(|image| image.map(|i| i.t)).collect();

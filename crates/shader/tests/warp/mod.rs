@@ -19,7 +19,7 @@ mod resolve;
 
 use crate::corpus;
 use anaconda_d3d12::gpu::blit::{self, blob_bytes, buffer_desc, committed, transition};
-use anaconda_d3d12::gpu::draw::ShapeTableBuffer;
+use anaconda_d3d12::gpu::draw::{mesh_root_signature, ShapeTableBuffer};
 use anaconda_d3d12::gpu::event::Event;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
@@ -257,7 +257,8 @@ fn every_fetch_leaves_each_wave_as_the_interpreter_does() {
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
-    let root = root_signature(&gpu);
+    // Of several buffers it reads every region a mesh stage does.
+    let root = mesh_root_signature(gpu.device()).unwrap();
     // The draw form's vertex entry of each fetching program compiles too.
     for program in corpus::FETCH_PROGRAMS {
         for fetch in &corpus::fetches() {
@@ -271,7 +272,8 @@ fn every_fetch_leaves_each_wave_as_the_interpreter_does() {
     let mut compiled = Compiled::default();
     corpus::check_fetching(|lowered, before, image, launch, waves| {
         let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
-        run(&gpu, &root, &code, before, &[image], launch, waves, None)
+        let images = vec![image; lowered.memory_regions()];
+        run(&gpu, &root, &code, before, &images, launch, waves, None)
     });
 }
 

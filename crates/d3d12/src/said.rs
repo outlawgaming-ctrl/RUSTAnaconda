@@ -121,9 +121,19 @@ pub enum RegionRefusal {
         /// Why not.
         why: TableRefusal,
     },
+    /// One of several vertex buffers a draw fetches from is not given whole
+    /// (§12.4 step 141).
+    VertexBuffer {
+        /// The buffer, and the slot it is bound at.
+        buffer: Span,
+        slot: u32,
+        /// Why not.
+        why: TableRefusal,
+    },
 }
 
-/// Why a named table is given no region ([`RegionRefusal::Table`]).
+/// Why a named table ([`RegionRefusal::Table`]) or a vertex buffer
+/// ([`RegionRefusal::VertexBuffer`]) is given no region.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TableRefusal {
     /// None could be opened at it, and why.
@@ -191,21 +201,38 @@ impl fmt::Display for RegionRefusal {
                 table,
                 parameter,
                 why,
-            } => {
-                write!(f, "root table {parameter} at {table}")?;
-                match why {
-                    TableRefusal::NotOpened(why) => write!(f, ": {why}"),
-                    TableRefusal::PastMost(regions) => {
-                        f.write_str(" ")?;
-                        not_whole(f, regions)
-                    }
-                    TableRefusal::Shadowed(region) => write!(
-                        f,
-                        ", read by its low half, lands in the earlier region {region}"
-                    ),
-                    TableRefusal::Carries => write!(f, " {CARRIES}"),
-                }
+            } => write!(f, "root table {parameter} at {table}{why}"),
+            RegionRefusal::VertexBuffer { buffer, slot, why } => {
+                write!(f, "the vertex buffer {buffer} at slot {slot}{why}")
             }
+        }
+    }
+}
+
+impl TableRefusal {
+    /// How many regions it does not lie whole in, when that is why.
+    fn regions(&self) -> usize {
+        match self {
+            TableRefusal::PastMost(regions) => regions.len(),
+            _ => 0,
+        }
+    }
+}
+
+impl fmt::Display for TableRefusal {
+    /// As it goes on from what is refused.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TableRefusal::NotOpened(why) => write!(f, ": {why}"),
+            TableRefusal::PastMost(regions) => {
+                f.write_str(" ")?;
+                not_whole(f, regions)
+            }
+            TableRefusal::Shadowed(region) => write!(
+                f,
+                ", read by its low half, lands in the earlier region {region}"
+            ),
+            TableRefusal::Carries => write!(f, " {CARRIES}"),
         }
     }
 }
@@ -290,6 +317,9 @@ pub enum Said {
     /// its program's or description's first such table only, as a title's ring
     /// gives nearly every one another ([`SaidOnce::memory_refused`]).
     Table(Subject, u8, std::mem::Discriminant<TableRefusal>, usize),
+    /// A wide draw refused for the vertex buffer bound at this slot, as
+    /// [`Said::Table`]: a title's ring gives nearly every draw another.
+    VertexBuffer(Subject, u32, std::mem::Discriminant<TableRefusal>, usize),
     /// A dispatch or wide draw refused for the view heap, which a region
     /// would serve at another address: its program's or description's first
     /// such region only, as a title's root views lie in a great many.
@@ -379,6 +409,9 @@ impl fmt::Display for Said {
             Said::Table(subject, parameter, why, regions) => {
                 write!(f, "table {subject} {parameter} {why:?} {regions}")
             }
+            Said::VertexBuffer(subject, slot, why, regions) => {
+                write!(f, "vertex buffer {subject} {slot} {why:?} {regions}")
+            }
             Said::HeapShadowed(subject) => write!(f, "heap shadowed {subject}"),
             Said::Buffer(subject, parameter, slot, why, regions) => {
                 write!(f, "buffer {subject} {parameter} {slot} {why:?} {regions}")
@@ -466,17 +499,20 @@ impl SaidOnce {
 
     /// The line on a dispatch or wide draw of `subject` refused for its
     /// memory for `why`, the first time it is refused for that reason; a
-    /// table's, a named buffer's, or a region the view heap would be read
-    /// in, is the same reason at another address ([`Said::Table`],
-    /// [`Said::Buffer`], [`Said::HeapShadowed`]).
+    /// table's, a vertex buffer's, a named buffer's, or a region the view
+    /// heap would be read in, is the same reason at another address
+    /// ([`Said::Table`], [`Said::VertexBuffer`], [`Said::Buffer`],
+    /// [`Said::HeapShadowed`]).
     pub fn memory_refused(&mut self, subject: Subject, why: RegionRefusal) -> Option<String> {
         let key = match &why {
-            RegionRefusal::Table { parameter, why, .. } => {
-                let regions = match why {
-                    TableRefusal::PastMost(regions) => regions.len(),
-                    _ => 0,
-                };
-                Said::Table(subject, *parameter, std::mem::discriminant(why), regions)
+            RegionRefusal::Table { parameter, why, .. } => Said::Table(
+                subject,
+                *parameter,
+                std::mem::discriminant(why),
+                why.regions(),
+            ),
+            RegionRefusal::VertexBuffer { slot, why, .. } => {
+                Said::VertexBuffer(subject, *slot, std::mem::discriminant(why), why.regions())
             }
             RegionRefusal::PastMost {
                 parameter, slot, ..
@@ -579,6 +615,16 @@ mod tests {
         ] {
             assert!(refuse(program, parameter, 0x5000, why).is_some());
         }
+        // A vertex buffer, by its slot.
+        let mut vertices = |base, slot, why| {
+            let buffer = Span { base, bytes: 0x20 };
+            said.memory_refused(of(3), RegionRefusal::VertexBuffer { buffer, slot, why })
+        };
+        assert!(vertices(0x5000, 1, past(8)).is_some());
+        assert_eq!(vertices(0x6000, 1, past(8)), None, "another address");
+        assert!(vertices(0x5000, 2, past(8)).is_some(), "another slot");
+        let why = TableRefusal::NotOpened(Box::new(RegionRefusal::NotHeld(0x5000)));
+        assert!(vertices(0x5000, 1, why).is_some(), "another reason");
         // A buffer past the most regions, by its slot.
         let mut past = |base, slot, regions| {
             let why = RegionRefusal::PastMost {
@@ -780,6 +826,15 @@ mod tests {
                 table(TableRefusal::Carries),
                 "root table 1 at 0x5000+0x40 starts at or above 4 GiB and its low half plus \
                  its bytes cross 4 GiB",
+            ),
+            (
+                RegionRefusal::VertexBuffer {
+                    buffer: span(0x9000, 0x40),
+                    slot: 1,
+                    why: TableRefusal::PastMost(vec![span(0x1000, 0x100)]),
+                },
+                "the vertex buffer 0x9000+0x40 at slot 1 is not whole in the 1 regions its \
+                 waves are given: 0x1000+0x100",
             ),
         ];
         for (refusal, line) in said {

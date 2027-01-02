@@ -929,10 +929,12 @@ pub struct DrawPipeline<'a> {
     /// the `anaconda_shader::MISS_DWORDS` of that load's address after its
     /// slots. `None` for an entry that does not.
     pub learns: [Option<&'a [usize]>; 2],
-    /// What the vertex entry's fetch plan reads of a vertex
-    /// (`anaconda_shader::input::plan`, design vertex-fetch.md F4), `None`
-    /// for an entry that fetches nothing or whose plan is refused.
-    pub fetch: Option<&'a FetchFacts>,
+    /// What the vertex entry's fetch plan reads of a vertex in each vertex
+    /// buffer slot (`anaconda_shader::input::plan`, design vertex-fetch.md
+    /// F4), none for an entry that fetches nothing or whose plan is refused.
+    /// An entry that fetches from several is wide (docs/shader-draw-form.md
+    /// §12.4 step 141).
+    pub fetch: &'a [FetchFacts],
     /// Whether the pixel entry interpolates, given its differences and
     /// barycentrics by the geometry entry, runs its pixel's whole quad, or
     /// is run as waves of 32 lanes by its record's mark
@@ -973,7 +975,7 @@ impl DrawPipeline<'_> {
         let named = self.table_slots.iter().any(|slots| !slots.is_empty());
         let learns = self.learns.iter().any(Option::is_some);
         let stores = self.written.iter().any(Option::is_some);
-        self.mesh.is_some() || named || learns || stores
+        self.mesh.is_some() || named || learns || stores || self.fetch.len() > 1
     }
 }
 

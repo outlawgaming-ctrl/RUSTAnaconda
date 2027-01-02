@@ -1,5 +1,6 @@
 use super::*;
 use crate::draw::{declared_parameters, Linkage, PixelLaunch};
+use crate::state::launch_region;
 use crate::{lower, lower_lane};
 use anaconda_rdna::EXP_MRT_LAST;
 
@@ -162,9 +163,8 @@ fn only_the_low_regions_of_a_mesh_lowering_answer_a_32_bit_address() {
     assert!(two.contains(&constant("LAUNCH_LOW_REGIONS", 0)));
     reads_each_region(&two, 2);
     let regions = [crate::Region::NONE; 2];
-    let block = crate::wide_draw_launch(&[], None, &regions, 2, None, 0);
-    assert_eq!(block.len(), launch_region(COMPUTE_REGIONS) + 1);
-    assert_eq!(block.last(), Some(&2));
+    let block = crate::wide_draw_launch(&[], None, &regions, 2, &[], 0);
+    assert_eq!(block[launch_region(COMPUTE_REGIONS)], 2);
 }
 
 #[test]
@@ -179,7 +179,7 @@ fn a_storing_vertexs_dwords_are_found_by_region_and_written_through_one_buffer()
         vertex_index: Some(0),
     };
     let entry = lowered.vertex(&given).unwrap();
-    // Where `give_written` puts it, past the count of low regions.
+    // Where `give_written` says it, past the count of low regions.
     for line in [
         constant("LAUNCH_LOW_REGIONS", launch_region(COMPUTE_REGIONS)),
         constant("LAUNCH_WRITTEN_REGION", launch_region(COMPUTE_REGIONS) + 1),

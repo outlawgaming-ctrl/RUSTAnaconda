@@ -115,11 +115,17 @@ pub(super) fn container_with_psv0(shader: &[u8], psv0: &[u8]) -> Vec<u8> {
 }
 
 /// The container of a vertex `program` whose record holds the VGPR count and
-/// the inputs that `record` does, and whose `ISG1` part's data is `isg1`.
+/// the inputs that `record` does, whose user-SGPR table holds `rows`, and
+/// whose `ISG1` part's data is `isg1`.
 #[cfg(test)]
-pub(crate) fn fetching_vertex(program: &[u32], record: &[u8], isg1: &[u8]) -> Vec<u8> {
+pub(crate) fn fetching_vertex(
+    program: &[u32],
+    record: &[u8],
+    rows: &[[u32; TABLE_ROW_DWORDS]],
+    isg1: &[u8],
+) -> Vec<u8> {
     let code = code(program);
-    let (mut filled, tail) = filled_record(record.len(), &code);
+    let (mut filled, tail) = record_with_rows(record.len(), &code, rows);
     let vgprs = VGPRS_AT as usize..VGPRS_AT as usize + DWORD;
     for held in [vgprs, input::INPUT_RECORD_AT..record.len()] {
         filled[held.clone()].copy_from_slice(&record[held]);
@@ -185,6 +191,24 @@ pub(super) fn filled_record(len: usize, code: &[u8]) -> (Vec<u8>, Vec<u8>) {
     put(&mut record, SECOND_TABLE.count_at, 1);
     let tail = bytes(&[ROW, SECOND_ROW].concat());
     (record, tail)
+}
+
+/// As [`filled_record`], its user-SGPR table holding `rows`.
+#[cfg(test)]
+pub(super) fn record_with_rows(
+    len: usize,
+    code: &[u8],
+    rows: &[[u32; TABLE_ROW_DWORDS]],
+) -> (Vec<u8>, Vec<u8>) {
+    let (mut record, _) = filled_record(len, code);
+    let row_bytes = (TABLE_ROW_DWORDS * DWORD) as u64;
+    put(&mut record, USER_SGPR_TABLE.count_at, rows.len() as u32);
+    let second_at = after_code(len, code) + rows.len() as u64 * row_bytes;
+    put_qword(&mut record, SECOND_TABLE.offset_at, second_at);
+    (
+        record,
+        bytes(&[rows.concat(), SECOND_ROW.to_vec()].concat()),
+    )
 }
 
 /// A `PSV0` part's data whose runtime info is `size` bytes, holding

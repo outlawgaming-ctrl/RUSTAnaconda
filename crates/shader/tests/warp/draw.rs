@@ -419,7 +419,7 @@ fn shape_pipeline<'a>(
         stop_slots: [0; 3],
         stop_names: [&[], &[]],
         learns: [None; 2],
-        fetch: None,
+        fetch: &[],
         interpolates: false,
         images: [&[], &[]],
         table_slots: [&[], &[]],
@@ -2036,7 +2036,7 @@ fn block(vs: &Lowered, (wave, regions): (&Wave64, &[Memory]), low: usize) -> Vec
     let headers: Vec<_> = regions.iter().map(Region::of).collect();
     match headers[..] {
         [region] => vs.layout.launch(wave, [region, Region::NONE], None),
-        _ => vs.layout.wide_launch(wave, &headers, low, None, 0),
+        _ => vs.layout.wide_launch(wave, &headers, low, &[], 0),
     }
 }
 
