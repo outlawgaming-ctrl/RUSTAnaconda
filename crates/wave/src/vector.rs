@@ -11,7 +11,7 @@ use crate::export::half_to_single;
 use crate::float::{self, Third};
 use crate::lanes::one_destination;
 use crate::sdwa::SubDword;
-use crate::{base_name, half, lane_set, Half, Refusal, Wave64, HALF_LANES, HALVES};
+use crate::{base_name, double, half, lane_set, mix, Half, Refusal, Wave64, HALF_LANES, HALVES};
 use anaconda_rdna::table::{Field, Mods};
 use anaconda_rdna::{Dpp16, DppCtrl, InputMods, Instruction, Modifiers, Operand, Special, Value};
 
@@ -33,6 +33,9 @@ pub const PAST_THE_VGPRS: Refusal =
 pub const INDEXED_SOURCE: &str = "v_movrels_b32";
 /// See [`INDEXED_SOURCE`].
 pub const INDEXED_DESTINATION: &str = "v_movreld_b32";
+
+/// The exchange of two VGPRs, its source written as well.
+pub const SWAP: &str = "v_swap_b32";
 
 /// The shift of two dwords by a count of bytes, and what it is refused for:
 /// its count, but a constant of the four bytes of a dword, which the guide
@@ -242,6 +245,13 @@ pub(crate) fn field_mask(a: u32, b: u32) -> u32 {
 /// The bits of a 16-bit shift's count that it reads: 3:0.
 const WORD_SHIFT_BITS: u32 = u16::BITS - 1;
 
+/// The low word of `f` of two low words, beside it that of their high ones.
+fn each_word(a: u32, b: u32, f: fn(u32, u32) -> u32) -> u32 {
+    let word = |bits: u32, at: u32| bits >> at & u32::from(u16::MAX);
+    let [low, high] = [0, u16::BITS].map(|at| word(f(word(a, at), word(b, at)), 0));
+    low | high << u16::BITS
+}
+
 /// A `v_perm_b32` selector byte that gives a zero byte.
 const PERM_ZERO: u32 = 0x0c;
 /// The first of the `v_perm_b32` selectors that give 0xff; every selector
@@ -359,10 +369,12 @@ pub(crate) fn widened(bits: u32) -> u32 {
 }
 
 /// Whether the result of the vector opcode named `name` rests on fields of
-/// the float mode that are not carried, or on what the hardware makes of a
-/// half NaN ([`half_rounded`]): a shader that holds one is counted approximate.
+/// the float mode that are not carried, those of half floats and doubles, or on
+/// what the hardware makes of a half NaN ([`half_rounded`]): a shader that
+/// holds one is counted approximate.
 pub fn rests_on_half_mode(name: &str) -> bool {
     [PACK_HALVES, PACK_WORDS].contains(&name)
+        || double::op(name).is_some()
         || matches!(
             lanewise(name),
             Some((
@@ -500,6 +512,15 @@ pub const LANEWISE: &[(&str, Lanewise)] = &[
         Lanewise::Words(|a, b| (b as i16 >> (a & WORD_SHIFT_BITS)) as u32),
     ),
     ("v_add_nc_u16", Lanewise::Words(u32::wrapping_add)),
+    // The shifts of each word, by a count in the other source's.
+    (
+        "v_pk_lshlrev_b16",
+        Lanewise::Value(|a, b| each_word(a, b, |a, b| b << (a & WORD_SHIFT_BITS))),
+    ),
+    (
+        "v_pk_lshrrev_b16",
+        Lanewise::Value(|a, b| each_word(a, b, |a, b| b >> (a & WORD_SHIFT_BITS))),
+    ),
     ("v_bfe_u32", Lanewise::Three(field_unsigned)),
     ("v_bfe_i32", Lanewise::Three(field_signed)),
     ("v_perm_b32", Lanewise::Three(permute_bytes)),
@@ -704,7 +725,7 @@ struct HalfResult {
 }
 
 impl Wave64 {
-    /// A VOP1, VOP2, VOPC or VOP3 instruction.
+    /// A VOP1, VOP2, VOPC, VOP3 or VOP3P instruction.
     pub(crate) fn vector(&mut self, inst: &Instruction, name: &str) -> Result<(), Refusal> {
         match name {
             "v_nop" => Ok(()),
@@ -715,6 +736,9 @@ impl Wave64 {
             INDEXED_DESTINATION => self.move_indexed(inst, false),
             "v_permlane16_b32" => self.permute_rows(inst, false),
             "v_permlanex16_b32" => self.permute_rows(inst, true),
+            SWAP => self.swap(inst),
+            _ if mix::result(name).is_some() => self.mix(inst, name),
+            _ if double::op(name).is_some() => self.double(inst, name),
             _ => match WIDE_SHIFTS.iter().find(|(n, _)| *n == name) {
                 Some((_, shift)) => self.shift_wide(inst, *shift),
                 None => {
@@ -747,6 +771,56 @@ impl Wave64 {
                 let result = shift(self.pair_value(value, half, lane), count);
                 self.set_vgpr_in(half, dst[0], lane, result as u32);
                 self.set_vgpr_in(half, dst[1], lane, (result >> DWORD_BITS) as u32);
+            }
+        }
+        Ok(())
+    }
+
+    /// An exchange of two VGPRs in each active lane.
+    fn swap(&mut self, inst: &Instruction) -> Result<(), Refusal> {
+        plain(inst, 0)?;
+        let (dst, [src]) = one_destination(inst)?;
+        let regs = [vgpr(dst)?, vgpr(src)?];
+        for half in Half::BOTH {
+            let exec = half.bits(self.exec);
+            for lane in (0..HALF_LANES).filter(|l| lane_set(exec, *l)) {
+                let [to, from] = regs.map(|reg| self.vgpr_in(half, reg, lane));
+                self.set_vgpr_in(half, regs[0], lane, from);
+                self.set_vgpr_in(half, regs[1], lane, to);
+            }
+        }
+        Ok(())
+    }
+
+    /// Arithmetic of doubles ([`double`]): every active lane computes before
+    /// any writes.
+    fn double(&mut self, inst: &Instruction, name: &str) -> Result<(), Refusal> {
+        let op = double::op(name).ok_or(Refusal::Opcode)?;
+        modifiers(inst, 0, Some(false))?;
+        let (_, sources) = split(inst);
+        let sources = sources
+            .iter()
+            .map(|source| Ok((LanePair::of(inst, source)?, source.input)))
+            .collect::<Result<Vec<_>, Refusal>>()?;
+        let dst = double::written(inst)?;
+        let mut results = Vec::new();
+        for half in Half::BOTH {
+            let exec = half.bits(self.exec);
+            for lane in (0..HALF_LANES).filter(|l| lane_set(exec, *l)) {
+                let values = [0, 1].map(|place| match sources.get(place) {
+                    Some((pair, input)) => {
+                        let bits = self.pair_value(*pair, half, lane);
+                        f64::from_bits(float::modified_double(bits, *input))
+                    }
+                    None => 0.0,
+                });
+                results.push((half, lane, op(values, self.half_toward_zero)?));
+            }
+        }
+        for (half, lane, result) in results {
+            for (place, reg) in dst.iter().enumerate() {
+                let dword = result >> (place as u32 * DWORD_BITS);
+                self.set_vgpr_in(half, *reg, lane, dword as u32);
             }
         }
         Ok(())

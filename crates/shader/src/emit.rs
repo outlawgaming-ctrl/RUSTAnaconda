@@ -34,7 +34,7 @@
 //! [`NO_CALLEE`].
 
 use crate::container::VERTEX_INDEX;
-use crate::sample::{image_name, integers_name, ImageFacts, DESCRIPTOR_NOT_TRACED};
+use crate::sample::{image_name, integers_name, narrowed_text, ImageFacts, DESCRIPTOR_NOT_TRACED};
 use crate::state::{
     done_bit, ExportFlags, ExportSlot, Layout, Slot, Status, Stop, ALLOC, ALLOC_SENT, EXEC,
     EXPORTS_DONE, LAUNCH_BUFFER, LAUNCH_BUFFER_STRIDE, LAUNCH_BUFFER_VERTICES, M0, PRIM_MASK, SCC,
@@ -44,6 +44,7 @@ use crate::{Cost, COMPUTE_REGIONS_FIRST, FLOAT_SOURCES};
 use anaconda_rdna::table::{Field, LiteralClass};
 use anaconda_rdna::{decode_wave, Encoding, Instruction, Modifiers, Operand, Value, Wave};
 use anaconda_wave::access::{vgpr, vgpr_pair, LanePair, LaneSource, Register, Source, DWORD_BITS};
+use anaconda_wave::double;
 use anaconda_wave::export::{Plan, REPEATED};
 use anaconda_wave::fetch::{self, unorm8_table, Format, FETCH_RANGE, UNORM8_VALUES};
 use anaconda_wave::float::{self, Basis};
@@ -51,8 +52,8 @@ use anaconda_wave::image::{
     ImageAccess, ImageGather, ImageOp, ImageSize, Shape, Texels, BASE_LEVEL, CHANNELS,
     DEPTH_COMPARE_FUNC, DEPTH_COMPARE_NEVER, DERIVATIVES, FORMAT as IMAGE_FORMAT, FORMAT_32_UINT,
     GATHER_NOT_GIVEN, GATHER_TEXELS, HEIGHT, IMG_2D, LAST_LEVEL, LEVEL_MOVED, MOST_BIAS,
-    MOST_COORDINATES, MOST_LEVEL, NOT_GIVEN as IMAGE_NOT_GIVEN, SAMPLER_FORM, TEXTURE_FORM, TYPE,
-    WIDTH_HI, WIDTH_LO,
+    MOST_COORDINATES, MOST_LEVEL, NOT_GIVEN as IMAGE_NOT_GIVEN, OFFSET, SAMPLER_FORM, TEXTURE_FORM,
+    TYPE, WIDTH_HI, WIDTH_LO,
 };
 use anaconda_wave::input::{
     interpolates, interpolation_op, Interpolated, Param, Read, NOT_THE_PRIM_MASK,
@@ -71,10 +72,10 @@ use anaconda_wave::launch::{
 };
 use anaconda_wave::lds::{self, Access, Word, BOTH_WORDS, PLACE_REFUSALS, WORD_BYTES};
 use anaconda_wave::memory::{
-    GlobalLoad, LaneLoad, Number, ScalarBase, ScalarLoad, Typed, TypedFrom, ADD_TID, D16_VALUES,
-    DESCRIPTOR, DWORD_BYTES, ELEMENT_STRADDLES, FORMAT, HALF_NAN, LOAD_POINTER, NOT_GIVEN,
-    OOB_MODE, SCALAR_PAST_BOUND, SCALAR_UNALIGNED, SELECT, SELECTS_ONE, SELECT_BITS, SELECT_X,
-    SOFFSET_RANGE, STORE_VALUE, STRADDLES, SWIZZLED, TYPED_FORMATS, UNALIGNED,
+    registers, GlobalLoad, LaneLoad, Number, ScalarBase, ScalarLoad, Typed, TypedFrom, ADD_TID,
+    D16_VALUES, DESCRIPTOR, DWORD_BYTES, ELEMENT_STRADDLES, FORMAT, HALF_NAN, LOAD_POINTER,
+    NOT_GIVEN, OOB_MODE, SCALAR_PAST_BOUND, SCALAR_UNALIGNED, SELECT, SELECTS_ONE, SELECT_BITS,
+    SELECT_X, SOFFSET_RANGE, STORE_VALUE, STRADDLES, SWIZZLED, TYPED_FORMATS, UNALIGNED,
 };
 use anaconda_wave::mesh::SECOND_ALLOC;
 use anaconda_wave::mix::{self, Part};
@@ -90,7 +91,7 @@ use anaconda_wave::store::{
 };
 use anaconda_wave::vector::{
     dpp16_ctrl, lanewise, rests_on_half_mode, split, Lanewise, INDEXED_DESTINATION, INDEXED_SOURCE,
-    MASK_BIT_OF_DISABLED_LANE, MASK_SOURCE, PAST_THE_VGPRS, WIDE_SHIFTS,
+    MASK_BIT_OF_DISABLED_LANE, MASK_SOURCE, PAST_THE_VGPRS, SWAP, WIDE_SHIFTS,
 };
 use anaconda_wave::{
     base_name, branch_target, Error, Refusal, Wave64, HALF_LANES, QUAD_LANES, VGPRS,
@@ -111,7 +112,7 @@ const HELD_EXEC: &str = "lane_exec()";
 const FIRST_LANE_HELPER: &str = "nonzero(pair(EXEC)) && first_lane(pair(EXEC)) >= HELD";
 /// A 64-bit zero, the value of a source an opcode does not have.
 const ZERO: &str = "uint2(0u, 0u)";
-/// Whether the wave rounds half floats toward zero.
+/// Whether the wave rounds half floats and doubles toward zero.
 const TOWARD_ZERO: &str = "ld(HALF_TOWARD_ZERO) != 0u";
 /// What a lane pattern holds where a lane has no source.
 pub(crate) const NO_LANE: u32 = u32::MAX;
@@ -192,6 +193,8 @@ const TYPED_LOAD_REFUSALS: usize = 5;
 const TYPED_STORE: &str = include_str!("store.hlsl");
 /// The helpers of the typed `d16` forms, added to a program's tables once.
 const D16: &str = include_str!("d16.hlsl");
+/// The arithmetic of doubles, added to a program's tables once.
+const DOUBLE: &str = include_str!("double.hlsl");
 /// The locals a lane's `typed_store` fills and `typed_write` writes.
 const STORE_FOUND: &str = "uint2 places[4];\nuint values[4];\nuint masks[4];";
 /// A typed format's number formats, numbered from 1 in this order in its
@@ -790,10 +793,9 @@ impl<'a> Emitter<'a> {
             Encoding::Sop1 if name == READ_PLACE => self.read_place(inst, next),
             Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => scalar(inst, name),
             _ if interpolates(inst, name) => self.interpolated(inst, name),
-            Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 => {
+            Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 | Encoding::Vop3p => {
                 self.vector(at, inst, name)
             }
-            Encoding::Vop3p => self.mix(at, inst, name),
             Encoding::Ds => self.data_share(at, inst, name),
             Encoding::Exp => self.exported(inst),
             Encoding::Smem => self.scalar_load(inst, name),
@@ -1538,24 +1540,32 @@ impl<'a> Emitter<'a> {
     /// The results `typed_lane` left in `typed_dwords`, made 16 bits and
     /// packed for the VGPRs of the `d16` load `load`.
     fn narrowed(&mut self, load: &LaneLoad) -> String {
-        let half = |j| format!("typed_narrowed(typed_dwords[{j}], facts)");
-        let packed = |i| {
-            let (low, high) = (D16_VALUES * i, D16_VALUES * i + 1);
-            let high = match high < load.dwords {
-                true => format!("{} << {}u", half(high), u16::BITS),
-                // A high half no result replaces is kept.
-                false => format!(
-                    "ld({}u + lane) & {:#x}u",
-                    self.layout.vgpr(load.dst + i),
-                    !u32::from(u16::MAX)
-                ),
-            };
-            format!(
-                "lane_loaded[{i}u * HELD + lane] = {} | ({high});\n",
-                half(low)
-            )
-        };
-        (0..load.registers()).map(packed).collect()
+        let halves = (0..load.dwords)
+            .map(|j| format!("typed_narrowed(typed_dwords[{j}], facts)"))
+            .collect::<Vec<_>>();
+        let packed = self.packed(load.dst, &halves).into_iter().enumerate();
+        packed
+            .map(|(i, held)| format!("lane_loaded[{i}u * HELD + lane] = {held};\n"))
+            .collect()
+    }
+
+    /// What the VGPRs from `dst` on hold of `halves`, results of 16 bits, two
+    /// to each. A high half no result replaces is kept.
+    fn packed(&mut self, dst: u8, halves: &[String]) -> Vec<String> {
+        let pairs = (dst..=u8::MAX).zip(halves.chunks(usize::from(D16_VALUES)));
+        pairs
+            .map(|(reg, pair)| {
+                let high = match pair {
+                    [_, high] => format!("{high} << {}u", u16::BITS),
+                    _ => format!(
+                        "ld({}u + lane) & {:#x}u",
+                        self.layout.vgpr(reg),
+                        !u32::from(u16::MAX)
+                    ),
+                };
+                format!("{} | ({high})", pair[0])
+            })
+            .collect()
     }
 
     /// A MIMG instruction (`anaconda_wave::image`), by what the first
@@ -1754,16 +1764,12 @@ impl<'a> Emitter<'a> {
                     ),
                     Texels::Floats => format!("uint4 bits = asuint({image}.Load({at}));\n"),
                 };
-                named + &texel + &self.texel_loaded(access.channels())
+                named + &texel + &self.texel_loaded(&access)
             }
             _ => {
                 refusals.push(float::NAN);
                 let nan = refusals.len();
-                // A gather's VGPRs hold its four texels, as `bits` does.
-                let loaded = match access.op {
-                    ImageOp::GatherZero => self.texel_loaded(0..usize::from(GATHER_TEXELS)),
-                    _ => self.texel_loaded(access.channels()),
-                };
+                let loaded = self.texel_loaded(&access);
                 let filtered =
                     format!("image_filtered({image}, {place}, {sides}, s, blends, reads, bits)");
                 if let (Some(gradients), Some(sampler)) = (gradients, access.sampler) {
@@ -1787,8 +1793,8 @@ impl<'a> Emitter<'a> {
                     format!(
                         "int lod;\nbool level_given = image_given_level(ld({level}u + lane), {MOST_LEVEL:?}f, lod) || last == 0u;\nImageReads reads = IMAGE_ONE;\nif (last != 0u)\n{{\nimage_levels({sampler}u, lod, last, reads);\n}}\nuint4 bits;\nif (!({filtered} && level_given))\n{{\nrefused = {nan}u;\n}}\nelse\n{{\n{loaded}}}\n"
                     )
-                } else if let (ImageOp::CompareZero, Some(reference), Some(sampler)) =
-                    (access.op, given, access.sampler)
+                } else if let (ImageOp::CompareZero | ImageOp::GatherZero, Some(sampler)) =
+                    (access.op, access.sampler)
                 {
                     let (named, plane, slice, inside) = match access.shape {
                         Shape::Layers => (
@@ -1799,23 +1805,31 @@ impl<'a> Emitter<'a> {
                         ),
                         _ => (String::new(), place.as_str(), "", ""),
                     };
+                    let over = match access.offset {
+                        Some(reg) => self.offsets(reg),
+                        None => NO_OFFSET.to_string(),
+                    };
+                    let bits = match given {
+                        Some(reference) => format!(
+                            "uint3 compare = uint3(image_field({sampler}u, DEPTH_COMPARE_FUNC), image_field({t}u, IMAGE_FORMAT), ld({reference}u + lane));\nuint4 bits = image_compared({image}, 0u, {slice}corners, w, blends, compare);\n"
+                        ),
+                        None => {
+                            let channel = access.channels().next().unwrap_or_default();
+                            format!(
+                                "uint4 bits = image_gathered({image}, {slice}corners, {channel}u);\n"
+                            )
+                        }
+                    };
                     format!(
-                        "{named}uint4 corners;\nfloat2 w;\nif (!(image_corners({plane}, dims, s, blends, corners, w){inside}))\n{{\nrefused = {nan}u;\n}}\nelse\n{{\nuint3 compare = uint3(image_field({sampler}u, DEPTH_COMPARE_FUNC), image_field({t}u, IMAGE_FORMAT), ld({reference}u + lane));\nuint4 bits = image_compared({image}, 0u, {slice}corners, w, blends, compare);\n{loaded}}}\n"
+                        "{named}uint4 corners;\nfloat2 w;\nif (!(image_corners({plane}, dims, s, blends, {over}, corners, w){inside}))\n{{\nrefused = {nan}u;\n}}\nelse\n{{\n{bits}{loaded}}}\n"
                     )
                 } else if access.shape != Shape::Plane {
                     format!(
                         "ImageReads reads = IMAGE_ONE;\nuint4 bits;\nif (!{filtered})\n{{\nrefused = {nan}u;\n}}\nelse\n{{\n{loaded}}}\n"
                     )
                 } else {
-                    let bits = match access.op {
-                        ImageOp::GatherZero => {
-                            let channel = access.channels().next().unwrap_or_default();
-                            format!("image_gathered({image}, corners, {channel}u)")
-                        }
-                        _ => format!("image_blended({image}, 0u, corners, w, blends)"),
-                    };
                     format!(
-                        "uint4 corners;\nfloat2 w;\nif (!image_corners({place}, dims, s, blends, corners, w))\n{{\nrefused = {nan}u;\n}}\nelse\n{{\nuint4 bits = {bits};\n{loaded}}}\n"
+                        "uint4 corners;\nfloat2 w;\nif (!image_corners({place}, dims, s, blends, {NO_OFFSET}, corners, w))\n{{\nrefused = {nan}u;\n}}\nelse\n{{\nuint4 bits = image_blended({image}, 0u, corners, w, blends);\n{loaded}}}\n"
                     )
                 }
             }
@@ -1823,12 +1837,11 @@ impl<'a> Emitter<'a> {
         if !lanes.is_empty() {
             before += &each_unrefused_lane(&lanes);
         }
-        let results = match access.op {
-            op if op.writes() => 0,
-            ImageOp::GatherZero => usize::from(GATHER_TEXELS),
-            _ => access.channels().count(),
+        let written = match access.op.writes() {
+            true => 0,
+            false => registers(results(&access).len() as u8, access.narrow).into(),
         };
-        let mut commit: String = (0..results)
+        let mut commit: String = (0..written)
             .map(|i| {
                 format!(
                     "write_loaded({}u, {}u, exec);\n",
@@ -1929,7 +1942,7 @@ bool held = level < count;
 uint2 sides = (uint2({width}, {height}) + 1u) >> (first + (held ? level : 0u));
 uint4 bits = uint4(held ? max(sides, 1u) : uint2(0u, 0u), 0u, count);
 {}",
-            self.texel_loaded(channels)
+            self.loaded(channels.map(channel))
         );
         self.cost.lane_loops += 1;
         Body {
@@ -2046,7 +2059,7 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
         Some(self.layout.vgpr(vgpr(op).ok()?))
     }
 
-    /// A VOP1, VOP2, VOPC or VOP3 instruction.
+    /// A VOP1, VOP2, VOPC, VOP3 or VOP3P instruction.
     fn vector(&mut self, at: usize, inst: &Instruction, name: &str) -> Option<Body> {
         match name {
             "v_nop" => Some(Body::default()),
@@ -2057,6 +2070,9 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
             INDEXED_DESTINATION => self.move_indexed(inst, false),
             "v_permlane16_b32" => self.permute_rows(inst, false),
             "v_permlanex16_b32" => self.permute_rows(inst, true),
+            SWAP => self.swap(inst),
+            _ if mix::result(name).is_some() => self.mix(at, inst, name),
+            _ if double::op(name).is_some() => self.double(inst, name),
             _ if WIDE_SHIFTS.iter().any(|(n, _)| *n == name) => self.shift_wide(inst, name),
             _ => {
                 let (op, writes_exec) = lanewise(name)?;
@@ -2069,6 +2085,52 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
                 }
             }
         }
+    }
+
+    /// An exchange of two VGPRs in each active lane.
+    fn swap(&mut self, inst: &Instruction) -> Option<Body> {
+        self.cost.lane_loops += 1;
+        let (dst, [src]) = one_destination(inst).ok()?;
+        let (dst, src) = (self.vgpr(dst)?, self.vgpr(src)?);
+        Some(Body {
+            compute: format!("uint2 exec = {};\n", self.exec()),
+            commit: each_active_lane(&format!(
+                "uint held = ld({dst}u + lane);\nst({dst}u + lane, ld({src}u + lane));\nst({src}u + lane, held);\n"
+            )),
+            refusals: Vec::new(),
+        })
+    }
+
+    /// Arithmetic of doubles (`anaconda_wave::double`, double.hlsl): every
+    /// active lane computes before any writes the dwords of its result.
+    // shortcut: one call an instruction, and a compiler inlines each: 43 sums,
+    // what a shader of the title holds on average, took DXC 0.75 s and 85 KB.
+    // Give them a unit as single floats have when a pipeline of them is slow.
+    fn double(&mut self, inst: &Instruction, name: &str) -> Option<Body> {
+        self.cost.lane_loops += 1;
+        self.approximate.push(inst.info.name);
+        self.add_once(DOUBLE);
+        let mut compute = format!("uint2 exec = {};\n", self.exec());
+        let mut given = String::new();
+        for (source, every) in split(inst).1.iter().zip(["every_a", "every_b"]) {
+            let pair = self.lane_pair(inst, source, every, &mut compute)?;
+            let (abs, neg) = (source.input.abs, source.input.neg);
+            given += &match abs || neg {
+                true => format!("double_modified({pair}, {abs}, {neg}), "),
+                false => format!("{pair}, "),
+            };
+        }
+        let written = double::written(inst).ok()?;
+        let dwords = ["result.x", "result.y"].map(String::from);
+        let loaded = self.loaded(dwords.into_iter().take(written.len()));
+        compute += &each_unrefused_lane(&format!(
+            "uint why;\nuint2 result = {name}({given}{TOWARD_ZERO}, why);\nrefused = why;\n{loaded}"
+        ));
+        Some(Body {
+            compute,
+            commit: self.loaded_written(*written.first()?, written.len() as u8),
+            refusals: double::REFUSALS.to_vec(),
+        })
     }
 
     /// A move in each active lane, M0 added to the VGPR number of its
@@ -2219,11 +2281,15 @@ precise float3 along_y = p10 * d.z + p20 * d.w;
         // opcodes and compares and the conversions of an integer to a float,
         // of a float to an integer and between float sizes only: the
         // interpreter refuses it elsewhere. A half float result has them without SDWA, and so do
-        // the sources of `v_pack_b32_f16`, by op_sel, and a 16-bit shift.
+        // the sources of `v_pack_b32_f16`, by op_sel, and a 16-bit shift, a
+        // packed one those of two words each.
         let sub_dword = SubDword::of(inst, op).ok()?;
         let selects = sub_dword.map_or(String::new(), |sub| {
             let [(a, a_sext), (b, b_sext)] = sub.sources;
-            sdwa_read("a", a, a_sext) + &sdwa_read("b", b, b_sext)
+            match sub.high {
+                Some(high) => words_read("a", [a, high[0]]) + &words_read("b", [b, high[1]]),
+                None => sdwa_read("a", a, a_sext) + &sdwa_read("b", b, b_sext),
+            }
         });
         let placed = |value: String| match (sub_dword, vector_dst) {
             (Some(sub), Some(first)) => sdwa_place(&value, sub, &format!("ld({first}u + lane)")),
@@ -3219,6 +3285,13 @@ fn sdwa_read(name: &str, field: sdwa::Field, sext: bool) -> String {
     }
 }
 
+/// The line that puts two words of source `name`'s dword in place of it, the
+/// first low.
+fn words_read(name: &str, words: [sdwa::Field; 2]) -> String {
+    let [low, high] = words.map(|word| half_of(name, (word.shift / u16::BITS) as u8));
+    format!("{name} = {low} | {high} << {}u;\n", u16::BITS)
+}
+
 /// `value` written to SDWA destination field of `sub`, `old` the
 /// destination's dword before (`sdwa::SubDword::place`), by constant
 /// shifts.
@@ -3309,8 +3382,22 @@ fn interlocked(atomic: Atomic) -> (&'static str, &'static str, bool) {
     }
 }
 
-/// The names of a texel's channels.
-const CHANNEL_NAMES: [&str; CHANNELS] = ["x", "y", "z", "w"];
+/// Dword `at` of the four an image's helper gives.
+fn channel(at: usize) -> String {
+    format!("bits.{}", ["x", "y", "z", "w"][at])
+}
+
+/// A sample's offsets, in texels: none.
+const NO_OFFSET: &str = "int2(0, 0)";
+
+/// Which of the four dwords its helper gives each result of image access
+/// `access` is, in order: a gather's are its texels.
+fn results(access: &ImageAccess) -> Vec<usize> {
+    match access.op {
+        ImageOp::GatherZero => (0..usize::from(GATHER_TEXELS)).collect(),
+        _ => access.channels().collect(),
+    }
+}
 
 impl Emitter<'_> {
     /// The bits of coordinate `i` of `access` in the lane named `lane`, as
@@ -3339,17 +3426,40 @@ impl Emitter<'_> {
         }
     }
 
-    /// The `channels` of `bits`, into `lane_loaded`: the i-th written at
-    /// `i * HELD`.
-    fn texel_loaded(&self, channels: impl Iterator<Item = usize>) -> String {
+    /// Puts `held` into `lane_loaded`, the i-th at `i * HELD`.
+    fn loaded(&self, held: impl IntoIterator<Item = String>) -> String {
         let lanes = self.layout.lanes();
-        channels
-            .enumerate()
-            .map(|(i, c)| {
-                let (at, name) = (i * lanes, CHANNEL_NAMES[c]);
-                format!("lane_loaded[{at}u + lane] = bits.{name};\n")
-            })
+        let held = held.into_iter().enumerate();
+        held.map(|(i, held)| format!("lane_loaded[{}u + lane] = {held};\n", i * lanes))
             .collect()
+    }
+
+    /// The results of `access` that `bits` holds, into `lane_loaded`, one to a
+    /// VGPR or, where it is narrow, packed.
+    fn texel_loaded(&mut self, access: &ImageAccess) -> String {
+        let results = results(access);
+        if !access.narrow {
+            return self.loaded(results.into_iter().map(channel));
+        }
+        self.add_once(&narrowed_text());
+        let halves = results
+            .into_iter()
+            .map(|c| format!("image_narrowed({}u, {})", access.texture, channel(c)))
+            .collect::<Vec<_>>();
+        let held = self.packed(access.vdata, &halves);
+        self.loaded(held)
+    }
+
+    /// The texels across and down VGPR `reg` moves a lane's texels by
+    /// (`anaconda_wave::image::offsets`).
+    fn offsets(&mut self, reg: u8) -> String {
+        let (bits, next) = OFFSET;
+        let above = u32::BITS - bits.width;
+        let held = format!("ld({}u + lane)", self.layout.vgpr(reg));
+        format!(
+            "int2(int({held} << {above}u) >> {above}u, int({held} << {}u) >> {above}u)",
+            above - next
+        )
     }
 
     /// The writes of image store `access` to `image`, each active lane's

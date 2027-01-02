@@ -158,6 +158,13 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   title's programs write (run 82: 24 programs write it and 24 hold the
   interpolations), and that on gfx10 an instruction with a
   16-bit result leaves the other half of its register as it was.
+- Use, for the doubles of `crates/wave/src/double.rs` (§12.4 step 121),
+  `VOP3Instructions.td` at the tag `llvmorg-18.1.8` and `SIModeRegister.cpp`
+  on the main branch (sha256
+  `4163fd9b59d1a6b0171f1ac045d1a8e3bda05ca07ec68c511173c32e573917c3`), read
+  on 2027-01-02: that `v_add_f64` rounds by the half- and double-float round
+  mode, and that the same one is set for `v_cvt_f32_f64`, of which Mesa
+  (below) says otherwise.
 - Use, for `v_fma_legacy_f32` (§12.4 step 95): that a zero times anything,
   a NaN or an infinity included, gives +0, which is then added to the third
   source, so a -0 there gives +0 (`AMDGPUInstCombineIntrinsic.cpp`, as
@@ -324,15 +331,22 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   reading either by its select (`src/amd/compiler/aco_ir.cpp`,
   `aco_optimizer.cpp` and `tests/test_optimizer.cpp`). No Mesa code or file
   is copied into this repository.
-- Use: for the 16-bit typed loads (docs/shader-draw-form.md §12.4 step 103),
-  read on 2027-01-01: the messages of the commits `9f155c21`, `3a35522c`
-  (a 32-bit float rounds toward zero, a normalized value to the nearest half
-  float) and `77252687` (a 32-bit integer clamps), written of texture reads,
-  which `src/compiler/nir/nir_lower_mediump.c` on `main` counts on for
-  buffers too; that gfx10 packs two results to a register
-  (`src/amd/common/ac_gpu_info.c`) and keeps the half a load does not write
-  (`src/amd/compiler/aco_ir.cpp`). No Mesa code or file is copied into this
-  repository.
+- Use: for the 16-bit typed loads (docs/shader-draw-form.md §12.4 step 103)
+  and the 16-bit results of an image read (step 120), read on 2027-01-01: the
+  messages of the commits `9f155c21`, `3a35522c` (a 32-bit float rounds toward
+  zero, a normalized value to the nearest half float) and `77252687` (a 32-bit
+  integer clamps), written of texture reads, which
+  `src/compiler/nir/nir_lower_mediump.c` on `main` counts on for buffers too;
+  that gfx10 packs two results to a register (`src/amd/common/ac_gpu_info.c`)
+  and keeps the half a load does not write (`src/amd/compiler/aco_ir.cpp`). No
+  Mesa code or file is copied into this repository.
+- Use: for the doubles (docs/shader-draw-form.md §12.4 step 121),
+  `src/amd/compiler/aco_insert_fp_mode.cpp` on `main` (last changed by commit
+  `e030ac5d537344dfa66917cf1509de4ac70afb18`; sha256
+  `0476e9cf35c0357b38d8eaef0ef75ffc433bcd672a8757cf098d8379a2ff36b2`), read on
+  2027-01-02: that a result of 64 bits is rounded by the half- and
+  double-float round mode, and one of 32 bits, so that of `v_cvt_f32_f64`, by
+  the single-float one. No Mesa code or file is copied into this repository.
 - Use: for the output modifier (`float::Output` of `crates/wave`;
   docs/shader-draw-form.md §12.4 step 97): that the clamp is done after it
   (`src/amd/compiler/tests/test_optimizer.cpp`, same tag). No Mesa code or
@@ -420,6 +434,8 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   past what a format holds is stored as the largest it does (§3.2.3.13), and
   the atomics (§22.17.19 to §22.17.28): the format they ask for, that they
   write nothing past an edge, and that what one returns there is undefined.
+  For a gather with offsets (step 120): the range of those of `gather4_po`
+  (§22.4.4), and that an offset comes before the address modes (§22.4.15).
 - Use, for a pixel program run with its whole quad (`crates/shader/src`,
   docs/shader-draw-form.md §11.7): the input coverage is 0 on a pixel that
   runs only for its neighbours (§16.3.2), and the fine derivatives are the
@@ -633,7 +649,9 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   coordinates are packed (table 41), where the level of `IMAGE_LOAD_MIP` is
   (table 42), and its entry and that of `IMAGE_GET_RESINFO`. For the image
   atomics (step 114): the dmask each takes, where its data is read and given
-  back (section 8.2.5), and the opcode entries.
+  back (section 8.2.5), and the opcode entries. For step 120: which address
+  VGPR holds the offsets and their bits (section 8.2.5), and how 16-bit
+  results are packed (table 41).
 - Use, for waves of 32 lanes (`Wave64::wave`; docs/shader-draw-form.md
   §12.4 step 88): sections 2.1, 3.3, 3.9 and 6.2.3 (a program is compiled
   for one wave size; in a wave of 32 lanes the upper halves of EXEC and VCC
@@ -653,6 +671,11 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   the cosine take turns), and the VOP3P fields (op_sel and neg_lo are the low
   result's, op_sel_hi and neg_hi the high one's). The packed entries give no
   precision: they are taken to round as the others.
+- Use, for the doubles (`crates/wave/src/double.rs`), the exchange and the
+  packed shifts (docs/shader-draw-form.md §12.4 step 121): the opcode entries
+  of `V_ADD_F64`, `V_CVT_F32_F64` (each half a unit in the last place),
+  `V_SWAP_B32`, `V_PK_LSHLREV_B16` and `V_PK_LSHRREV_B16`, and table 24 (the
+  round mode doubles share with half floats).
 - Use, for the output modifier (`float::Output` of `crates/wave`;
   docs/shader-draw-form.md §12.4 step 97): section 6.2 (the three factors; a
   result of -0 is made +0; ignored where the mode keeps denormals in results,

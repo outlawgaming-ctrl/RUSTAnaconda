@@ -723,6 +723,8 @@ const PACKED_HALF_SUM: [u32; 2] = [0xcc0f_4001, 0x1802_0500];
 const FMA_MIX_LOW: [u32; 2] = [0xcc21_0001, 0x0412_0500];
 const FMA_MIX_HIGH: [u32; 2] = [0xcc22_0001, 0x0412_0500];
 const PACK_WORDS: [u32; 2] = [0xd711_0001, 0x0002_0500];
+/// `v_add_f64 v[4:5], v[0:1], v[2:3]`.
+const DOUBLE_SUM: [u32; 2] = [0xd564_0004, 0x0002_0500];
 /// `v_max_f32_e64 v1, v0, v2`, and with `mul:4`.
 const LARGER: [u32; 2] = [0xd510_0001, 0x0002_0500];
 const LARGER_TIMES_4: [u32; 2] = [0xd510_0001, 0x1002_0500];
@@ -752,7 +754,8 @@ fn the_mode_is_followed_through_its_accepted_writes() {
     assert_eq!(traced(&[VECTOR_COPY, ENDPGM]).modes, Tally::new());
     assert_eq!(traced(&[&LARGER, ENDPGM]).modes, Tally::new());
     // The mixed-precision fused multiply-adds round their results, as the
-    // half-float interpolation, conversion and arithmetic do theirs; the pack
+    // half-float interpolation, conversion and arithmetic and those of doubles
+    // do theirs; the pack
     // rests on what the mode makes of a half denormal, and the output modifier
     // on whether it keeps single ones.
     for rounding in [
@@ -763,6 +766,7 @@ fn the_mode_is_followed_through_its_accepted_writes() {
         &TO_HALF,
         &HALF_SUM,
         &PACKED_HALF_SUM,
+        &DOUBLE_SUM,
         &PACK_WORDS,
         &LARGER_TIMES_4,
     ] {

@@ -1,11 +1,12 @@
 //! Image accesses: `image_sample`, `image_sample_b`, `image_sample_l`,
-//! `image_sample_lz`, `image_sample_c_lz`, `image_gather4_lz`, `image_load`,
-//! `image_load_mip`, `image_store` and nine `image_atomic_*` (the image sample
-//! plan's PR 2 and its second amendment; docs/shader-draw-form.md §12.4 steps
-//! 84, 98, 102, 107, 110 and 114), their address VGPRs in a run or each named
-//! (NSA). The image is a 2D one. Every access but a gather runs for a 2D array
-//! too, and every one of those but the compare for a 1D and a 3D image
-//! ([`Shape`]). The size query, `image_get_resinfo`, is of a 2D one alone.
+//! `image_sample_lz`, `image_sample_c_lz`, `image_gather4_lz`,
+//! `image_gather4_lz_o`, `image_load`, `image_load_mip`, `image_store` and nine
+//! `image_atomic_*` (the image sample plan's PR 2 and its second amendment;
+//! docs/shader-draw-form.md §12.4 steps 84, 98, 102, 107, 110, 114 and 120),
+//! their address VGPRs in a run or each named (NSA). The image is a 2D one or a
+//! 2D array; every access but the compare and the gathers runs for a 1D and a
+//! 3D image too ([`Shape`]). The size query, `image_get_resinfo`, is of a 2D
+//! one alone.
 //!
 //! An image sample names an eight-dword image descriptor (T#) and a
 //! four-dword sampler (S#) in SGPRs. Their fields, by the register layout
@@ -104,7 +105,9 @@
 //! T#'s selects, of the four texels [`bilinear_taps`] names, unblended: to
 //! its data VGPRs the lower left, lower right, upper right, then upper left
 //! one (the spec's §22.4.2; v grows downwards). The S#'s filter is not
-//! looked at.
+//! looked at. `image_gather4_lz_o` takes the texels so many over that its first
+//! address VGPR names ([`offsets`]), each then wrapped or held to the edge: D3D
+//! adds an offset before its address modes (the spec's §22.4.15).
 //!
 //! `image_load` and `image_store` take their coordinates as unsigned texel
 //! numbers, and no S#. Past the image's edge, or its last layer, a load reads
@@ -143,6 +146,16 @@
 //! w, by the same isotropic rule (the D3D11.3 spec's §7.18.11); through an
 //! anisotropic S# neither is run.
 //!
+//! A read may give results of 16 bits, two to a VGPR, the first in its low half
+//! (`D16`, the guide's table 41). Each is what the one of 32 bits gives, a
+//! texel of single floats rounded toward zero, another format's to the nearest
+//! half float, and a whole number held to 16 bits, as Mesa has a texture read
+//! do (CREDITS.md). The guide says none of the three, and the count of the
+//! access as approximate covers them. The typed buffer loads (the `memory`
+//! module) differ for two values of a 16-bit normalized channel, 65455 and
+//! 65519: there the half float of 32 bits' result is one above that of the
+//! texel.
+//!
 //! `image_get_resinfo` reads no image, only the T# ([`ImageSize`]).
 //!
 //! Assumed gathers: `image_gather4_l` and `image_gather4_l_o` of a 2D image,
@@ -156,7 +169,9 @@ use crate::access::first_sgpr;
 use crate::export::half_to_single;
 use crate::fetch::UNORM8_MAX;
 use crate::input::{Param, Tag};
+use crate::memory::{registers, D16_VALUES};
 use crate::store::Atomic;
+use crate::vector::half_rounded;
 use crate::{float, launch, store, Refusal, Wave64, LANES, QUAD_LANES};
 use anaconda_rdna::layout::Bits;
 use anaconda_rdna::{Instruction, Modifiers, Operand, Value};
@@ -168,9 +183,9 @@ use std::sync::Arc;
 /// opcode than [`ImageOp`]'s, [`ImageSize`]'s and the two assumed gathers', a
 /// shape [`ImageAccess::of`] or [`ImageSize::of`] does not run it for, an
 /// empty dmask, a gather's dmask of several channels, 16-bit addresses with a
-/// level, a bias or a reference beside them, 16-bit data, a status dword,
-/// unnormalized coordinates with a sampler or normalized ones without, a
-/// 128-bit resource, a cache modifier, or operands of another shape.
+/// level, a bias or a reference beside them, 16-bit data to write, a status
+/// dword, unnormalized coordinates with a sampler or normalized ones without,
+/// a 128-bit resource, a cache modifier, or operands of another shape.
 pub const FORM: Refusal = Refusal::Unestablished(
     "an image instruction other than a sample (biased, at a given level or at level zero too), a level-zero compare or gather, a load (of a given level too), a store, an atomic or a size query, or a shape, channels or a flag that one is not run with",
 );
@@ -241,8 +256,8 @@ pub enum ImageOp {
     SampleZero,
     /// `image_sample_c_lz`: the same, of each texel's depth compare.
     CompareZero,
-    /// `image_gather4_lz`: one channel of the four texels round the
-    /// coordinates.
+    /// `image_gather4_lz`, `image_gather4_lz_o`: one channel of the four
+    /// texels round the coordinates.
     GatherZero,
     /// `image_load`: the texel the integer coordinates name.
     Load,
@@ -286,13 +301,14 @@ impl ImageOp {
 /// The accesses run.
 // shortcut: no signed minimum or maximum, which D3D runs on an image declared
 // of signed numbers, and no count up or down; add them when a shader has one.
-const OPS: [(&str, ImageOp); 18] = [
+const OPS: [(&str, ImageOp); 19] = [
     ("image_sample", ImageOp::Sample),
     ("image_sample_b", ImageOp::SampleBias),
     ("image_sample_l", ImageOp::SampleLevel),
     ("image_sample_lz", ImageOp::SampleZero),
     ("image_sample_c_lz", ImageOp::CompareZero),
     ("image_gather4_lz", ImageOp::GatherZero),
+    (GATHER_OFFSET, ImageOp::GatherZero),
     ("image_load", ImageOp::Load),
     ("image_load_mip", ImageOp::LoadLevel),
     ("image_store", ImageOp::Store),
@@ -306,6 +322,8 @@ const OPS: [(&str, ImageOp); 18] = [
     ("image_atomic_or", ImageOp::Atomic(Atomic::Or)),
     ("image_atomic_xor", ImageOp::Atomic(Atomic::Xor)),
 ];
+/// The one access run whose texels an offset moves.
+const GATHER_OFFSET: &str = "image_gather4_lz_o";
 /// The gathers run, each with its address VGPRs: u, v and the level;
 /// the packed offset, then those.
 const GATHERS: [(&str, u8); 2] = [("image_gather4_l", 3), ("image_gather4_l_o", 4)];
@@ -541,6 +559,8 @@ pub const FORMAT_32_UINT: u32 = 20;
 /// The integer formats a load and a store are run through, those of the
 /// views served: 8_UINT, 16_UINT and 32_UINT, each of one channel.
 pub const INTEGER_FORMATS: [u32; 3] = [5, 11, FORMAT_32_UINT];
+/// The formats of single floats among [`KNOWN_FORMATS`].
+pub const SINGLE_FORMATS: [u32; 3] = [22, 64, 77];
 /// `SQ_TEX_WRAP`.
 pub const TEX_WRAP: u32 = 0;
 /// `SQ_TEX_CLAMP_LAST_TEXEL`.
@@ -692,20 +712,25 @@ impl Image {
         }
     }
 
-    /// The four texels a gather of a 2D image at coordinates `u` and `v`
-    /// (single-float bits) gives by addressing `clamp`, in its result's
-    /// order: lower left, lower right, upper right, upper left.
+    /// The four texels a gather at coordinates `place` (single-float bits)
+    /// gives by addressing `clamp`, `over` texels across and down from them, in
+    /// its result's order: lower left, lower right, upper right, upper left.
     fn gathered(
         &self,
-        [u, v, _]: Place,
+        [u, v, w]: Place,
         clamp: [u32; MOST_COORDINATES],
+        over: [i32; PLANE_AXES],
     ) -> Result<[[u32; CHANNELS]; GATHER_TEXELS as usize], Refusal> {
-        let ([left, right], _) = bilinear_taps(u, self.width, clamp[0])?;
-        let ([upper, lower], _) = bilinear_taps(v, self.height, clamp[1])?;
+        let ([left, right], _) = bilinear_taps(u, self.width, clamp[0], over[0])?;
+        let ([upper, lower], _) = bilinear_taps(v, self.height, clamp[1], over[1])?;
+        let slice = match self.shape() {
+            Shape::Layers => layer(w, self.depth)?,
+            _ => 0,
+        };
         let base = self.level(0);
         Ok(
             [[left, lower], [right, lower], [right, upper], [left, upper]]
-                .map(|[x, y]| base.texel([x, y, 0])),
+                .map(|[x, y]| base.texel([x, y, slice])),
         )
     }
 }
@@ -830,6 +855,15 @@ impl Texture {
             }
         }
         Ok(())
+    }
+
+    /// The 16 bits a read of them makes of `value`, one of 32 bits (see the
+    /// [module text](self)).
+    fn narrowed(&self, value: u32) -> u32 {
+        match self.integers() {
+            true => value.min(u16::MAX.into()),
+            false => half_rounded(value, SINGLE_FORMATS.contains(&self.format)),
+        }
     }
 
     /// Whether its texels are whole numbers, and not floats.
@@ -1272,8 +1306,8 @@ impl Filter {
                 Ok(level.texel([x, y, z]))
             }
             Filter::Bilinear => {
-                let (x, wx) = bilinear_taps(u, width, clamp[0])?;
-                let (y, wy) = bilinear_taps(v, height, clamp[1])?;
+                let (x, wx) = bilinear_taps(u, width, clamp[0], 0)?;
+                let (y, wy) = bilinear_taps(v, height, clamp[1], 0)?;
                 let texels = y.map(|y| x.map(|x| level.texel([x, y, z])));
                 Ok(match shape {
                     Shape::Line => blend(texels[0][0], texels[0][1], wx),
@@ -1284,7 +1318,7 @@ impl Filter {
         match (shape, self) {
             (Shape::Volume, Filter::Point) => slice(point(w, depth, clamp[2])?),
             (Shape::Volume, Filter::Bilinear) => {
-                let ([near, far], wz) = bilinear_taps(w, depth, clamp[2])?;
+                let ([near, far], wz) = bilinear_taps(w, depth, clamp[2], 0)?;
                 Ok(blend(slice(near)?, slice(far)?, wz))
             }
             (Shape::Layers, _) => slice(layer(w, depth)?),
@@ -1492,16 +1526,23 @@ const SUBTEXEL_STEPS: f32 = (1 << SUBTEXEL_BITS) as f32;
 /// the weight `(q - first * 256) / 256`, each step exact. The weight is
 /// snapped to 1/256 because the spec's fixed point is what hardware
 /// filters with; whether the console keeps more fraction bits is not
-/// established. Each index is then wrapped modulo `size` or clamped to
-/// `0..size`. With clamping, `s` is first clamped to `-1..=size`: beyond
-/// that both texels are the same edge texel whatever the weight, and an
-/// infinite coordinate stays finite.
-pub fn bilinear_taps(coord: u32, size: u32, clamp: u32) -> Result<([u32; 2], f32), Refusal> {
+/// established. Each index is then moved by `over`, a number [`offsets`]
+/// gives, and wrapped modulo `size` or clamped to `0..size`. With clamping, `s`
+/// is first clamped to `-1 - over..=size - over`: beyond that both texels are
+/// the same edge texel whatever the weight, and an infinite coordinate stays
+/// finite.
+pub fn bilinear_taps(
+    coord: u32,
+    size: u32,
+    clamp: u32,
+    over: i32,
+) -> Result<([u32; 2], f32), Refusal> {
+    let over = over as f32;
     let size_f = size as f32;
     let mut scaled = ftz(f32::from_bits(coord)) * size_f - 0.5;
     if clamp != TEX_WRAP {
         // A NaN stays NaN through the clamp.
-        scaled = scaled.clamp(-1.0, size_f);
+        scaled = scaled.clamp(-1.0 - over, size_f - over);
     }
     let fixed = (scaled * SUBTEXEL_STEPS).round_ties_even();
     // Checked after the multiply: a huge wrapped coordinate overflows it.
@@ -1514,12 +1555,24 @@ pub fn bilinear_taps(coord: u32, size: u32, clamp: u32) -> Result<([u32; 2], f32
     let weight = (fixed - first * SUBTEXEL_STEPS) / SUBTEXEL_STEPS;
     let taps = match clamp {
         TEX_WRAP => {
-            let x = first.rem_euclid(size_f) as u32;
+            // Of two whole numbers a single float holds.
+            let x = (first.rem_euclid(size_f) + over).rem_euclid(size_f) as u32;
             [x, (x + 1) % size]
         }
-        _ => [first, first + 1.0].map(|t| t.clamp(0.0, size_f - 1.0) as u32),
+        _ => [first, first + 1.0].map(|t| (t + over).clamp(0.0, size_f - 1.0) as u32),
     };
     Ok((taps, weight))
+}
+
+/// The bits of an offset along one axis, signed, and from one axis to the
+/// next.
+pub const OFFSET: (Bits, u32) = (Bits::at(0, 6), 8);
+
+/// The texels across and down an address VGPR's offsets `held` name (the
+/// guide's §8.2.5).
+fn offsets(held: u32) -> [i32; PLANE_AXES] {
+    let (bits, next) = OFFSET;
+    std::array::from_fn(|axis| signed(bits.get(held >> (axis as u32 * next)), bits))
 }
 
 /// The blend of texels `a` and `b` (channels as single-float bits) by weight
@@ -1736,6 +1789,10 @@ pub struct ImageAccess {
     /// Whether those are of 16 bits, two to a VGPR, the first in its low half
     /// (`a16`): half floats of a sample, numbers of the others.
     pub halves: bool,
+    /// The VGPR holding the offsets its texels are moved by ([`offsets`]).
+    pub offset: Option<u8>,
+    /// Whether the results are of 16 bits, two to a VGPR as well (`d16`).
+    pub narrow: bool,
     /// The VGPR holding the level of detail of an `image_sample_l`, the level
     /// of an `image_load_mip`, the bias of an `image_sample_b`, or the
     /// reference of an `image_sample_c_lz`.
@@ -1750,26 +1807,21 @@ impl ImageAccess {
     /// The access of MIMG instruction `inst`, named `name`, or [`FORM`]
     /// when it is not one of an image of a [`Shape`] it runs for with a dmask
     /// it takes, with no flag set but, for a load, a store or an atomic,
-    /// `unorm` (the ISA guide's table 41 has it set for them) and, for an
-    /// atomic, `glc`.
+    /// `unorm` (the ISA guide's table 41 has it set for them), for a read,
+    /// `d16` and, for an atomic, `glc`.
     ///
-    /// An empty dmask and a status dword each decode to operands of another
-    /// shape than one data VGPR per channel and an address VGPR per
-    /// coordinate, or per two of 16 bits (one more with a level, a bias or a
-    /// reference), so the operand checks refuse them; 16-bit data with one
-    /// channel does not, so it is refused by its flag.
+    /// An empty dmask decodes to operands of another shape than one data VGPR
+    /// per channel, or per two of 16 bits, and an address VGPR per coordinate,
+    /// or per two of 16 bits (one more with an offset, a level, a bias or a
+    /// reference), so the operand checks refuse it.
     pub fn of(inst: &Instruction, name: &str) -> Result<ImageAccess, Refusal> {
         let (_, op) = *OPS.iter().find(|(run, _)| *run == name).ok_or(FORM)?;
         let m = plain(inst, !op.samples(), matches!(op, ImageOp::Atomic(_)))?;
         let shape = Shape::of_dim(m.dim).ok_or(FORM)?;
-        // shortcut: a compare in those shapes and a gather of a 2D image
-        // alone; model the others when a program is seen to stop at one.
-        let run = match op {
-            ImageOp::GatherZero => shape == Shape::Plane,
-            ImageOp::CompareZero => matches!(shape, Shape::Plane | Shape::Layers),
-            _ => true,
-        };
-        if !run {
+        // shortcut: a compare and a gather in those shapes alone, and no 16-bit
+        // data to write; model the others when a program is seen to stop at one.
+        let of_planes = matches!(op, ImageOp::GatherZero | ImageOp::CompareZero);
+        if of_planes && !matches!(shape, Shape::Plane | Shape::Layers) || m.d16 && op.writes() {
             return Err(FORM);
         }
         let (data, address, texture, sampler) = match inst.operands.as_slice() {
@@ -1791,8 +1843,9 @@ impl ImageAccess {
             }
             _ => channels,
         };
-        // The bias or reference comes before the coordinates, a level after
-        // them.
+        // The offsets come first, then the bias or reference, the coordinates
+        // and a level.
+        let moved = name == GATHER_OFFSET;
         let coordinates = shape.coordinates();
         let first = matches!(op, ImageOp::SampleBias | ImageOp::CompareZero);
         let after = matches!(op, ImageOp::SampleLevel | ImageOp::LoadLevel);
@@ -1803,7 +1856,9 @@ impl ImageAccess {
         }
         let a_reg = if m.a16 { HALVES } else { 1 };
         let held = coordinates.div_ceil(a_reg);
-        let mut regs = addresses(address, held + usize::from(first || after))?;
+        let beside = usize::from(moved) + usize::from(first || after);
+        let mut regs = addresses(address, held + beside)?;
+        let offset = moved.then(|| regs.remove(0));
         let given = match op {
             _ if first => Some(regs.remove(0)),
             _ if after => regs.pop(),
@@ -1813,11 +1868,13 @@ impl ImageAccess {
         Ok(ImageAccess {
             op,
             shape,
-            vdata: vgprs(data, data_vgprs)?,
+            vdata: vgprs(data, registers(data_vgprs, m.d16))?,
             returns: m.glc,
             dmask: m.dmask,
             address,
             halves: m.a16,
+            offset,
+            narrow: m.d16,
             given,
             texture: sgprs(texture, TEXTURE_SGPRS)?,
             sampler,
@@ -1833,8 +1890,8 @@ impl ImageAccess {
         (!self.halves).then(|| regs.take(self.shape.axes()).collect())
     }
 
-    /// The channels its dmask names, in order: the i-th is the i-th data
-    /// VGPR's, but for a gather, whose four VGPRs hold the one.
+    /// The channels its dmask names, in order: the i-th is the i-th result,
+    /// but for a gather, whose four results are of the one.
     pub fn channels(&self) -> impl Iterator<Item = usize> {
         let dmask = self.dmask;
         (0..CHANNELS).filter(move |c| dmask >> c & 1 == 1)
@@ -1842,14 +1899,14 @@ impl ImageAccess {
 }
 
 /// The modifiers of MIMG instruction `inst`, or [`FORM`] unless it has
-/// unnormalized coordinates as `unorm` says and no other flag set: 16-bit
-/// data, an LOD warning, a 128-bit resource or a cache modifier, but `glc`
-/// where it `returns`.
+/// unnormalized coordinates as `unorm` says and no other flag set: a status
+/// dword, an LOD warning, a 128-bit resource or a cache modifier, but `glc`
+/// where it `returns`. 16-bit coordinates and data are left to the caller.
 fn plain(inst: &Instruction, unorm: bool, returns: bool) -> Result<anaconda_rdna::Image, Refusal> {
     let Modifiers::Image(m) = inst.modifiers else {
         return Err(FORM);
     };
-    let flags = [m.d16, m.lwe, m.r128, m.glc && !returns, m.slc, m.dlc];
+    let flags = [m.tfe, m.lwe, m.r128, m.glc && !returns, m.slc, m.dlc];
     if m.unorm != unorm || flags.contains(&true) {
         return Err(FORM);
     }
@@ -1953,8 +2010,8 @@ impl ImageGather {
     /// The gather of MIMG instruction `inst`, named `name`, or [`FORM`]
     /// when it is not one of the two run, of a 2D image, with dmask 0x1,
     /// no flag set, four data VGPRs and its address VGPRs in a run. NSA
-    /// addresses, 16-bit addresses and a status dword decode to operands
-    /// of another shape, so the operand checks refuse them.
+    /// addresses, and addresses or data of 16 bits, decode to operands of
+    /// another shape, so the operand checks refuse them.
     pub fn of(inst: &Instruction, name: &str) -> Result<ImageGather, Refusal> {
         let m = plain(inst, false, false)?;
         let Some(&(_, addresses)) = GATHERS.iter().find(|(gather, _)| *gather == name) else {
@@ -2032,7 +2089,8 @@ impl Wave64 {
             let place = self.place(&access, lane);
             let results: Vec<u32> = match sampling {
                 Some((sampler, _)) if access.op == ImageOp::GatherZero => {
-                    let texels = image.gathered(place, sampler.clamp)?;
+                    let over = access.offset.map(|reg| offsets(self.vgpr(reg, lane)));
+                    let texels = image.gathered(place, sampler.clamp, over.unwrap_or_default())?;
                     let channel = access.channels().next().expect("one channel gathered");
                     let gathered = texels.iter().map(|texel| texture.select(texel, channel));
                     gathered.collect()
@@ -2081,8 +2139,19 @@ impl Wave64 {
                     channels.map(|c| texture.select(&texel, c)).collect()
                 }
             };
-            let results = results.into_iter().enumerate();
-            written.extend(results.map(|(i, r)| (access.vdata + i as u8, lane, r)));
+            let regs = access.vdata..=u8::MAX;
+            if access.narrow {
+                let half = |value: u32| texture.narrowed(value);
+                for (reg, pair) in regs.zip(results.chunks(usize::from(D16_VALUES))) {
+                    let high = match pair {
+                        [_, high] => half(*high) << u16::BITS,
+                        _ => self.vgpr(reg, lane) & !u32::from(u16::MAX),
+                    };
+                    written.push((reg, lane, half(pair[0]) | high));
+                }
+            } else {
+                written.extend(regs.zip(results).map(|(reg, r)| (reg, lane, r)));
+            }
         }
         for (reg, lane, value) in written {
             self.set_vgpr(reg, lane, value);

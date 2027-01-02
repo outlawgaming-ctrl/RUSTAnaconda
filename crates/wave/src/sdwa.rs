@@ -33,7 +33,8 @@
 //! placement rests on the same definitions.
 //!
 //! The sources of `v_pack_b32_f16` are words too, named by op_sel and not
-//! by SDWA; and a 16-bit shift's sources and destination are low words.
+//! by SDWA; and a 16-bit shift's sources and destination are low words. The
+//! packed shifts read a word for each of their two, by op_sel and op_sel_hi.
 
 use crate::access::{has_high_word, DWORD_BITS};
 use crate::vector::{split, Lanewise, PACK_WORDS};
@@ -147,6 +148,9 @@ pub enum Unused {
 pub struct SubDword {
     /// Each source's field, and whether it is sign-extended.
     pub sources: [(Field, bool); 2],
+    /// The words of the sources a packed opcode reads for its high result,
+    /// the fields above being those for its low one.
+    pub high: Option<[Field; 2]>,
     /// The destination's field.
     pub destination: Field,
     /// What the destination's other bits become.
@@ -160,6 +164,7 @@ impl SubDword {
     pub const fn half_result(word: Field) -> SubDword {
         SubDword {
             sources: [(Field::DWORD, false); 2],
+            high: None,
             destination: word,
             unused: Unused::Preserve,
         }
@@ -182,6 +187,48 @@ impl SubDword {
         }
         Ok(SubDword {
             sources: words,
+            high: None,
+            destination: Field::DWORD,
+            unused: Unused::Pad,
+        })
+    }
+
+    /// The words packed integer opcode `inst` reads of each source, for its
+    /// low result by op_sel and for its high one by op_sel_hi. It writes its
+    /// destination whole.
+    fn pairs(inst: &Instruction) -> Result<SubDword, Refusal> {
+        let Modifiers::Vop3p {
+            clamp,
+            op_sel,
+            op_sel_hi,
+            neg_lo,
+            neg_hi,
+        } = inst.modifiers
+        else {
+            return Err(Refusal::Opcode);
+        };
+        SubDword::no_inline_float(inst)?;
+        let (_, sources) = split(inst);
+        for (set, name) in [
+            (clamp, "clamp"),
+            (neg_lo | neg_hi != 0, "neg"),
+            // A bit of a source the opcode has not got.
+            (op_sel >> sources.len() != 0, "op_sel"),
+        ] {
+            if set {
+                return Err(Refusal::Modifier(name));
+            }
+        }
+        let mut words = [[Field::LOW_WORD; 2]; 2];
+        for (selects, words) in [op_sel, op_sel_hi].into_iter().zip(&mut words) {
+            for (place, (source, word)) in sources.iter().zip(words).enumerate() {
+                *word = half::read_word(source, Field::word(selects >> place & 1 == 1))?;
+            }
+        }
+        let [low, high] = words;
+        Ok(SubDword {
+            sources: low.map(|word| (word, false)),
+            high: Some(high),
             destination: Field::DWORD,
             unused: Unused::Pad,
         })
@@ -220,6 +267,9 @@ impl SubDword {
         }
         if matches!(op, Lanewise::Words(_)) {
             return SubDword::words(inst).map(Some);
+        }
+        if matches!(inst.modifiers, Modifiers::Vop3p { .. }) {
+            return SubDword::pairs(inst).map(Some);
         }
         let compares_words = matches!(op, Lanewise::Compare(_))
             && (name.ends_with("_i16") || name.ends_with("_u16"));
@@ -291,6 +341,7 @@ impl SubDword {
         };
         Ok(SubDword {
             sources: [(Field::DWORD, false); 2],
+            high: None,
             destination,
             unused,
         })
@@ -299,7 +350,8 @@ impl SubDword {
     /// Source `place`'s value as the opcode reads it.
     pub fn source(&self, place: usize, value: u32) -> u32 {
         let (field, sext) = self.sources[place];
-        field.read(value, sext)
+        let high = self.high.map_or(0, |high| high[place].read(value, false));
+        field.read(value, sext) | high << u16::BITS
     }
 
     /// The destination's new value: `result` written to its field, `old`
@@ -362,6 +414,7 @@ mod tests {
             let destination = Field::of(code).unwrap();
             let fields = |unused| SubDword {
                 sources: [(destination, false); 2],
+                high: None,
                 destination,
                 unused,
             };

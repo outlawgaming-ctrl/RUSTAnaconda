@@ -774,6 +774,12 @@ pub fn modified_half(bits: u32, input: InputMods) -> u32 {
     modified_at(1 << (u16::BITS - 1), bits, input)
 }
 
+/// [`modified`], of a double.
+pub fn modified_double(bits: u64, input: InputMods) -> u64 {
+    let high = modified((bits >> u32::BITS) as u32, input);
+    u64::from(high) << u32::BITS | bits & u64::from(u32::MAX)
+}
+
 fn modified_at(sign: u32, bits: u32, input: InputMods) -> u32 {
     let bits = if input.abs { bits & !sign } else { bits };
     if input.neg {

@@ -602,16 +602,11 @@ fn a_nan_coordinate_of_an_active_lane_is_refused() {
 
 #[test]
 fn image_forms_not_run_are_refused_whatever_the_wave_holds() {
-    let forms: [Line; 52] = [
+    let forms: [Line; 50] = [
         // Two addresses, as a 2D sample has.
         (
             "image_sample v4, v[0:1], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_1D_ARRAY",
             &[0xf0800120, 0x00820400],
-        ),
-        // One data VGPR, as dmask 0x1 asks without d16.
-        (
-            "image_sample v4, v[0:1], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D d16",
-            &[0xf0800108, 0x80820400],
         ),
         (
             "image_sample_lz v4, v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_CUBE",
@@ -676,10 +671,6 @@ fn image_forms_not_run_are_refused_whatever_the_wave_holds() {
             &[0xf0820f08, 0x00820400],
         ),
         (
-            "image_sample v[4:5], v[0:1], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D d16",
-            &[0xf0800f08, 0x80820400],
-        ),
-        (
             "image_sample_d v[4:7], v[0:5], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D",
             &[0xf0880f08, 0x00820400],
         ),
@@ -695,8 +686,7 @@ fn image_forms_not_run_are_refused_whatever_the_wave_holds() {
             &[0xf0800008, 0x00820400],
         ),
         // A load or store: normalized coordinates, a flag, another
-        // dimension, 16-bit data, a status dword, another
-        // opcode.
+        // dimension, 16-bit data to write, a status dword, another opcode.
         (
             "image_load v[4:7], v[0:1], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D",
             &[0xf0000f08, 0x00020400],
@@ -712,10 +702,6 @@ fn image_forms_not_run_are_refused_whatever_the_wave_holds() {
         (
             "image_load v[4:7], v[0:2], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_CUBE unorm",
             &[0xf0001f18, 0x00020400],
-        ),
-        (
-            "image_load v4, v[0:1], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm d16",
-            &[0xf0001108, 0x80020400],
         ),
         (
             "image_load v[4:8], v[0:1], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm tfe",
@@ -826,6 +812,12 @@ fn image_forms_not_run_are_refused_whatever_the_wave_holds() {
         (
             "image_get_resinfo v[4:6], v0, s[8:15] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm tfe",
             &[0xf0391308, 0x00020400],
+        ),
+        // A status dword past the last VGPR, which llvm-mc has no text for:
+        // these words decode to the operands of a load without one.
+        (
+            "image_load v255, v0, s[8:15] dmask:0x3 dim:SQ_RSRC_IMG_1D unorm tfe d16",
+            &[0xf0011300, 0x8002ff00],
         ),
     ];
     for line in &forms {
@@ -1104,7 +1096,7 @@ fn floats_are_flushed_as_d3d_does() {
 
 /// The taps and weight along the 4-texel width for `u`.
 fn taps(clamp: u32, u: f32) -> Result<([u32; 2], f32), Refusal> {
-    bilinear_taps(u.to_bits(), WIDTH, clamp)
+    bilinear_taps(u.to_bits(), WIDTH, clamp, 0)
 }
 
 #[test]
@@ -1166,6 +1158,33 @@ fn bilinear_weights_snap_to_a_256th_of_a_texel() {
     assert_eq!(at(3.0 / 1024.0), ([1, 2], 1.0 / 256.0));
     // Just below the next texel rounds up into it.
     assert_eq!(at(1.0 - 1.0 / 1024.0), ([2, 3], 0.0));
+}
+
+#[test]
+fn an_offset_moves_the_taps_before_an_edge_holds_or_wraps_them() {
+    let size = i64::from(WIDTH);
+    for over in -32..32 {
+        for at in -400..400 {
+            let u = at as f32 / 32.0;
+            // In 256ths of a texel, by no clamp: u is a 32nd of an image.
+            let fixed = i64::from(at) * 32 - 128;
+            let first = fixed.div_euclid(256) + i64::from(over);
+            for (clamp, place) in [
+                (TEX_WRAP, [0, 1].map(|i| (first + i).rem_euclid(size))),
+                (
+                    TEX_CLAMP_LAST_TEXEL,
+                    [0, 1].map(|i| (first + i).clamp(0, size - 1)),
+                ),
+            ] {
+                let (taps, _) = bilinear_taps(u.to_bits(), WIDTH, clamp, over).unwrap();
+                assert_eq!(taps.map(i64::from), place, "{u} over {over}, {clamp}");
+            }
+        }
+        for (u, edge) in [(f32::NEG_INFINITY, 0), (f32::INFINITY, WIDTH - 1)] {
+            let taps = bilinear_taps(u.to_bits(), WIDTH, TEX_CLAMP_LAST_TEXEL, over);
+            assert_eq!(taps.unwrap().0, [edge; 2], "{u} over {over}");
+        }
+    }
 }
 
 #[test]
@@ -1469,7 +1488,7 @@ fn gather_data_registers_may_end_at_v255() {
 
 #[test]
 fn gather_forms_not_run_are_refused_whatever_the_wave_holds() {
-    let forms: [Line; 18] = [
+    let forms: [Line; 19] = [
         (
             "image_gather4_l v[4:7], v[0:2], s[8:15], s[16:19] dmask:0x2 dim:SQ_RSRC_IMG_2D",
             &[0xf1100208, 0x00820400],
@@ -1493,8 +1512,12 @@ fn gather_forms_not_run_are_refused_whatever_the_wave_holds() {
             &[0xf11c0308, 0x00820400],
         ),
         (
-            "image_gather4_lz v[4:7], v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D_ARRAY",
-            &[0xf11c0128, 0x00820400],
+            "image_gather4_lz v[4:7], v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_3D",
+            &[0xf11c0110, 0x00820400],
+        ),
+        (
+            "image_gather4_lz_o v[4:7], v[0:3], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_3D",
+            &[0xf15c0110, 0x00820400],
         ),
         // Four addresses, as a gather at an offset has.
         (
@@ -1580,4 +1603,5 @@ mod address;
 mod compare;
 mod footprint;
 mod integer;
+mod narrow;
 mod shape;

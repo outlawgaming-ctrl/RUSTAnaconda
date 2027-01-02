@@ -483,11 +483,12 @@ plan's D5) runs when it writes only MODE bits 7:0, leaves single floats
 rounding to nearest even and does not keep their denormals in results, which
 the float work assumes. Of those bits the
 shader keeps one field, the round mode of half and double floats (bits
-3:2; step 85), as a dword that says whether half floats round toward zero:
+3:2; step 85), as a dword that says whether these round toward zero:
 the title's only writes set that field alone, to nearest even or toward
 zero (run 82's survey). `v_cvt_f16_f32`, `v_interp_p2_f16`, the
-`v_fma_mixlo_f16` and `v_fma_mixhi_f16` of step 95 and the half-float
-arithmetic of step 113 round by it, and a launch is taken to give nearest even (§11.9). The rest of the
+`v_fma_mixlo_f16` and `v_fma_mixhi_f16` of step 95, the half-float
+arithmetic of step 113 and the doubles of step 121 round by it, and a launch
+is taken to give nearest even (§11.9). The rest of the
 denormal fields it does not read: denormals in and out of float arithmetic
 stop by value, and a half denormal is kept, counted as approximate. Every
 other write stops every wave that reaches it, with the instruction
@@ -505,7 +506,8 @@ A shader that holds a float result that is not established says so
 (`Lowered::approximations`), and each read of a wave's or a draw's outcome
 counts it once as `Hatch::ShaderApproximate`, whether or not a lane ran
 the instruction. There are six kinds: a result that rounds (sums,
-products, the fused multiply-add, the fraction, an integer made a float),
+products, the fused multiply-add, the fraction, an integer made a float, a
+sum of doubles, a double made a single float),
 on the assumption that the console rounds to nearest even; a conversion to
 or from a half float, a pack of two, and arithmetic or a compare of them
 (step 113), on the assumption that the console keeps half denormals and, in
@@ -2333,10 +2335,10 @@ level and the taps its footprint asks for.
   blended with another. Its footprint is of the first two. The size of each
   level is halved along z too in a 3D image, and an array's layers count from
   the T#'s first. The filter helpers are written once for each shape a
-  program reads. A gather is run for a 2D image. A footprint is of the one
-  coordinate of a 1D image and of the three of a 3D one (step 110), where an
-  S# with anisotropic taps stops the lanes: Direct3D reads such an image by
-  the isotropic rule, which the console is not known to do.
+  program reads. A gather is run for a 2D image or an array. A footprint is of
+  the one coordinate of a 1D image and of the three of a 3D one (step 110),
+  where an S# with anisotropic taps stops the lanes: Direct3D reads such an
+  image by the isotropic rule, which the console is not known to do.
 - **A depth compare** (§12.4 step 107). `image_sample_c_lz` takes the taps of
   `image_sample_lz`, and of each texel 1.0 or 0.0 in place of its channels:
   whether the compare its S# names holds of the reference, its first address
@@ -2357,6 +2359,17 @@ level and the taps its footprint asks for.
   `ImageUse::sampled`). `image_get_resinfo` reads its T#'s words alone: the
   sides of the level asked for, 0 past the last one, and the number of
   levels. No image is bound for it.
+- **Offsets and results of 16 bits** (§12.4 step 120). The first address of
+  `image_gather4_lz_o` moves its texels up to 32 across and down, each then
+  wrapped or held to the edge (`image::offsets`). With `d16` a read gives two
+  results to a VGPR, the first in its low half, and keeps the high half an odd
+  last one leaves. Each is the one of 32 bits made 16 as the T#'s format says
+  (`image::Texture::narrowed`): of single floats towards zero, of another
+  format to the nearest half float, a whole number held to 16 bits. That is
+  the typed buffer loads' rule (step 103) but for two values of a 16-bit
+  normalized channel, 65455 and 65519, which give one half float more here.
+  How the console rounds is assumed, which the count of every image access as
+  approximate (`Hatch::ShaderApproximate`) covers.
 - **The other accesses** (§12.4 step 84). `image_sample_lz`,
   `image_gather4_lz`, `image_load` and `image_store` go through the same
   passes, lists and refusals, and look at no footprint. The sample blends
@@ -10713,17 +10726,17 @@ compute, and drawn from what the waves exported.
      an image past a program's 51st, as no register is left for the second
      declaration.
 
-     **Proof:** unit tests without the game: each instruction's words
-     against an assembler's; each atomic on numbers of both signs, with
-     lanes that meet at a texel and lanes past each edge; what each format
-     holds of a number; the declarations; and each refusal. On a software
-     adapter in a container, waves of 64 and of 32 lanes leave the
-     interpreter's bits and its images for 26 accesses, each format on both
-     sides of what it holds; and a dispatch counts in an image whose numbers
-     the next one loads. Each rule was seen failing when taken out, on both
-     sides, but which of its image's two declarations a load reads, in a
-     unit test alone: that adapter gives the same bits through either. Not
-     yet run on WARP. Not run in the game or on a real card.
+     **Proof:** unit tests without the game: each instruction's words against
+     an assembler's; each atomic on numbers of both signs, with lanes that
+     meet at a texel and lanes past each edge; what each format holds of a
+     number; the declarations; and each refusal. On a software adapter in a
+     container, waves of 64 and of 32 lanes leave the interpreter's bits and
+     its images for 26 accesses, each format on both sides of what it holds;
+     and a dispatch counts in an image whose numbers the next one loads. Each
+     rule was seen failing when taken out, on both sides, but which of its
+     image's two declarations a load reads, in a unit test alone: that adapter
+     gives the same bits through either. The same tests pass on WARP in
+     Windows CI. Not run in the game or on a real card.
 
      **To read from the next run:** no `image_atomic_*` may be left among the
      `first stops:` of the `survey:` lines (§10) of the compute programs; what
@@ -10750,15 +10763,15 @@ compute, and drawn from what the waves exported.
      inline integer, and the high words op_sel names, as for step 101's 16-bit
      shifts.
 
-     **Proof:** unit tests without the game: each condition's words against
-     an assembler's, on sources that are equal, that differ in one dword,
-     and whose order is another signed than unsigned; a lane that is not
-     active gives a 0; each mask written; a scalar source; and every
-     refusal. The lowered program agrees with the interpreter on all of
-     them. On a software adapter in a container, waves of 64 and of 32 lanes
-     leave the interpreter's bits. Each rule was seen failing when taken
-     out, on both sides. Not yet run on WARP. Not run in the game or on a
-     real card.
+     **Proof:** unit tests without the game: each condition's words against an
+     assembler's, on sources that are equal, that differ in one dword, and
+     whose order is another signed than unsigned; a lane that is not active
+     gives a 0; each mask written; a scalar source; and every refusal. The
+     lowered program agrees with the interpreter on all of them. On a software
+     adapter in a container, waves of 64 and of 32 lanes leave the
+     interpreter's bits. Each rule was seen failing when taken out, on both
+     sides. The same tests pass on WARP in Windows CI. Not run in the game or
+     on a real card.
 
      **To read from the next run:** no `v_cmp_*_u64` may be left in the
      `survey:` lines, and what those programs stop at next.
@@ -10786,14 +10799,14 @@ compute, and drawn from what the waves exported.
 
      **Proof:** unit tests without the game: each move's words against an
      assembler's, with a VGPR, an SGPR and a constant as the source; every
-     other register and every lane that is not active is left alone; the
-     last register given is reached and the next refused, and with no lane
-     active nothing is; a moved register ends what a sample knew of its
-     coordinates; the places of the state; and the refusals. The lowered
-     program agrees with the interpreter on all of them. On a software
-     adapter in a container, waves of 64 and of 32 lanes leave the
-     interpreter's bits. Each rule was seen failing when taken out, on both
-     sides. Not yet run on WARP. Not run in the game or on a real card.
+     other register and every lane that is not active is left alone; the last
+     register given is reached and the next refused, and with no lane active
+     nothing is; a moved register ends what a sample knew of its coordinates;
+     the places of the state; and the refusals. The lowered program agrees
+     with the interpreter on all of them. On a software adapter in a
+     container, waves of 64 and of 32 lanes leave the interpreter's bits. Each
+     rule was seen failing when taken out, on both sides. The same tests pass
+     on WARP in Windows CI. Not run in the game or on a real card.
 
      **To read from the next run:** no `v_movrel*` may be left in the
      `survey:` lines; what those programs stop at next; and the count of the
@@ -10826,18 +10839,18 @@ compute, and drawn from what the waves exported.
      float compare and on the moves of step 116; any other count of
      `v_alignbyte_b32`, as the guide takes five bits of it and the two dwords
      hold eight bytes; `ds_read_i16`, `ds_read_u16_d16` and the accesses of a
-     byte; `v_swap_b32`, `v_pk_lshlrev_b16` and `v_pk_lshrrev_b16` (one shader
-     each), `global_load_ushort` (2) and the doubles (5).
+     byte; and the opcodes of step 121 (6 shaders) and `global_load_ushort`
+     (2).
 
      **Proof:** unit tests without the game: each opcode's words against an
-     assembler's, each form of DPP over the lanes with its rows, its bound
-     and its lanes that are kept, each word of a dword read and written from
-     each word of a register, the words nobody wrote, and the refusals. The
-     lowered program agrees with the interpreter on all of them. On a
-     software adapter in a container, waves of 64 and of 32 lanes leave the
-     interpreter's bits, and the waves of a group its shared memory. Each
-     rule was seen failing when taken out, on both sides. Not yet run on
-     WARP. Not run in the game or on a real card.
+     assembler's, each form of DPP over the lanes with its rows, its bound and
+     its lanes that are kept, each word of a dword read and written from each
+     word of a register, the words nobody wrote, and the refusals. The lowered
+     program agrees with the interpreter on all of them. On a software adapter
+     in a container, waves of 64 and of 32 lanes leave the interpreter's bits,
+     and the waves of a group its shared memory. Each rule was seen failing
+     when taken out, on both sides. The same tests pass on WARP in Windows CI.
+     Not run in the game or on a real card.
 
      **To read from the next run:** none of these opcodes may be left in the
      `survey:` lines but in the forms left out; what those programs stop at
@@ -10932,7 +10945,7 @@ compute, and drawn from what the waves exported.
      vkd3d-proton on a software Vulkan adapter, a dispatch reads an 8-bit typed
      and a structured view through a table and stores both, element by element,
      with 0 past the typed view's end, and the same program said to store
-     through the typed view's slot is refused; the resolver's other 54 tests
+     through the typed view's slot is refused; the resolver's other 55 tests
      and the 35 of the device's views pass there too. The new one is written
      for WARP and not yet run on it. No test reads a refused call's line as it
      is printed: what decides that it is, and its text, are tested. Not run in
@@ -10946,3 +10959,79 @@ compute, and drawn from what the waves exported.
      itself holds the format; and the wide entries asked for and the refusals
      `PastMost` and `Straddles`, which may rise, as a buffer passed over before
      now needs a region.
+
+120. Built, the image reads that steps 84 to 114 left out and run 82's survey
+     holds, all in compute shaders: `image_gather4_lz_o` (55 times in 6
+     shaders), a gather of an image array (7 in at most 5), and the reads of
+     16-bit results, `d16` (`image_sample_lz` 28 times, `image_load` 18 and
+     `image_sample_l` 9, in at most 10, 6 and 3 shaders). The rules are in
+     §11.10.
+
+     `d16` now runs on every sample, gather, compare and load, and the gathers
+     on 2D images and arrays. No switch, no new hatch and no new way to bind an
+     image. The text of a program without these changes only where it has an
+     image: the filter helpers take an offset, a gather is written as a depth
+     compare is, and its helper comes with each 2D and array shape the program
+     reads.
+
+     Left out, and refused by name as before: a store of 16-bit data, the
+     other gathers, and a gather of a cube. `image_gather4_l` and its form with
+     an offset still give the assumed far depth of step 24.
+
+     **Proof:** unit tests without the game: each access's words against an
+     assembler's; the texels of every offset in both address modes, for
+     coordinates far outside the image too, against whole-number arithmetic;
+     offsets that differ from lane to lane, beside 16-bit coordinates and in
+     an array; the layer of a gather; two results to a register and the half
+     that is kept; each format's rounding, a tie too; and the refusals. On a
+     software adapter in a container, waves of 64 and of 32 lanes leave the
+     interpreter's bits for each of these reads, and a read of 16 bits for an
+     image of single floats too. Each rule was seen failing when taken out, on
+     both sides. Not yet run on WARP. Not run in the game or on a real card.
+
+     **To read from the next run:** no `image_gather4_lz_o`, and no image read
+     with `d16`, may be left in the `survey:` lines; and what those programs
+     stop at next.
+
+121. Built, the last arithmetic run 82's survey holds, all in compute shaders:
+     the sum of doubles `v_add_f64` (216 times) and the conversion to a single
+     float `v_cvt_f32_f64` (36), both in the same 5 shaders; the exchange of
+     two registers `v_swap_b32` (2 in 1); and the packed 16-bit shifts
+     `v_pk_lshlrev_b16` and `v_pk_lshrrev_b16` (1 each, in 1).
+
+     The doubles are worked out on their bits (`double.hlsl`), as single
+     floats are, so the host need not have them; a program that holds none has
+     none of that text. A sum rounds once, as the mode says of half floats and
+     doubles. By which field of the mode the conversion rounds is not
+     established, as the two open drivers differ. They agree but where doubles
+     round toward zero, so there an inexact one stops by name; the title sets
+     that mode only in programs that interpolate half floats, which are no
+     compute shaders. A NaN, a denormal and a result at or below the smallest
+     normal stop by value, as with single floats. No switch and no new hatch:
+     a shader with doubles is counted by `Hatch::ShaderApproximate`, as its
+     mode at launch is assumed.
+
+     An exchange writes its source too, which a sample's coordinates and the
+     vertex fetch's registers are checked for.
+
+     Left out, and refused by name as before: every other operation of
+     doubles, an output modifier or a clamp of these, a packed shift with a
+     clamp or of an inline float, the other packed integer opcodes, and
+     `global_load_ushort`.
+
+     **Proof:** unit tests without the game: each instruction's words against
+     an assembler's; the interpreter's sum of 50,000 pairs of doubles against
+     whole-number arithmetic, each way of rounding; the edges by hand, ties, a
+     carry between the dwords, cancelled terms and both ends of the range
+     among them; and the refusals. The lowered program agrees with the
+     interpreter on those edges and refusals, and on sums of the values the
+     test waves hold. On a software adapter in a container, every program of
+     the corpus that holds one leaves the interpreter's bits, in whole waves
+     of both sizes and in lanes alone. Each rule was seen failing when taken
+     out, on both sides. Not yet run on WARP. Not run in the game or on a real
+     card.
+
+     **To read from the next run:** none of these opcodes may be left in the
+     `survey:` lines; what those programs stop at next; and the count of the
+     stop `a double rounded to a single float while doubles round toward
+     zero`, which should stay 0.

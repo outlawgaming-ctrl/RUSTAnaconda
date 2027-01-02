@@ -90,7 +90,141 @@ const HALF_ROUNDS: [u32; 21] = [
     ENDPGM,
 ];
 
-/// `program` with its half-float results rounded toward zero.
+/// Sums of doubles of the wave's own values, their exponents first put within
+/// 64 of each other: of any bits, of a term of few bits, whose ties a carry
+/// makes, and of one of half the last place of the other, each way; then
+/// conversions of what a single float holds, of ties and of a sum.
+const DOUBLE_SUMS: [u32; 37] = [
+    0x3602_02ff, // v_and_b32_e32 v1, 0x83ffffff, v1
+    0x83ff_ffff,
+    0x3802_02ff, // v_or_b32_e32 v1, 0x3c000000, v1
+    0x3c00_0000,
+    0x3606_06ff, // v_and_b32_e32 v3, 0x83ffffff, v3
+    0x83ff_ffff,
+    0x3806_06ff, // v_or_b32_e32 v3, 0x3c000000, v3
+    0x3c00_0000,
+    0xd564_0004, // v_add_f64 v[4:5], v[0:1], v[2:3]
+    0x0002_0500,
+    0xd564_0006, // v_add_f64 v[6:7], v[0:1], -v[2:3]
+    0x4002_0500,
+    0x3606_06ff, // v_and_b32_e32 v3, 0xfffc0000, v3
+    0xfffc_0000,
+    0x7e04_0280, // v_mov_b32_e32 v2, 0
+    0xd564_0008, // v_add_f64 v[8:9], v[0:1], v[2:3]
+    0x0002_0500,
+    0x3606_02ff, // v_and_b32_e32 v3, 0xfff00000, v1
+    0xfff0_0000,
+    0x4a06_06ff, // v_add_nc_u32_e32 v3, 0xfcb00000, v3
+    0xfcb0_0000,
+    0xd564_000a, // v_add_f64 v[10:11], v[0:1], v[2:3]
+    0x0002_0500,
+    0xd564_000c, // v_add_f64 v[12:13], v[0:1], -v[2:3]
+    0x4002_0500,
+    0xd564_010e, // v_add_f64 v[14:15], |v[2:3]|, v[0:1]
+    0x0002_0102,
+    0x3600_00ff, // v_and_b32_e32 v0, 0xe0000000, v0
+    0xe000_0000,
+    0x7e20_1f00, // v_cvt_f32_f64_e32 v16, v[0:1]
+    0x3800_00ff, // v_or_b32_e32 v0, 0x10000000, v0
+    0x1000_0000,
+    0x7e22_1f00, // v_cvt_f32_f64_e32 v17, v[0:1]
+    0x7e24_1f06, // v_cvt_f32_f64_e32 v18, v[6:7]
+    0x7e26_cb12, // v_swap_b32 v19, v18
+    0x7e26_cb13, // v_swap_b32 v19, v19
+    ENDPGM,
+];
+
+/// 1, infinity, the largest and the smallest normal double, 2 to the -1000
+/// and a sign, as bits.
+const ONE: u64 = 1023 << 52;
+const INFINITE: u64 = 2047 << 52;
+const LARGEST: u64 = INFINITE - 1;
+const SMALLEST: u64 = 1 << 52;
+const TINY: u64 = 23 << 52;
+const MINUS: u64 = 1 << 63;
+
+/// Pairs of doubles at the edges of a sum, which no world's values reach.
+const EDGE_PAIRS: [[u64; 2]; 14] = [
+    [ONE + 1, ONE | MINUS],
+    [ONE, ONE | MINUS],
+    [ONE, TINY | MINUS],
+    [TINY, ONE | MINUS],
+    [ONE, TINY],
+    [MINUS, MINUS],
+    [MINUS, 0],
+    [MINUS, ONE + 1],
+    [LARGEST, LARGEST],
+    // 2 to the 970 is half the largest's last place.
+    [LARGEST | MINUS, (1993 << 52) | MINUS],
+    [LARGEST, 1992 << 52],
+    [ONE, INFINITE | MINUS],
+    [INFINITE, INFINITE],
+    [(2 << 52) + 1, SMALLEST | MINUS],
+];
+
+/// The sum of each of `pairs`, in v[4:5] and on.
+const fn sums<const PAIRS: usize, const WORDS: usize>(pairs: &[[u64; 2]; PAIRS]) -> [u32; WORDS] {
+    let mut words = [ENDPGM; WORDS];
+    let mut pair = 0;
+    while pair < PAIRS {
+        let [a, b] = pairs[pair];
+        let dwords = [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32];
+        let mut reg = 0;
+        while reg < dwords.len() {
+            // v_mov_b32_e32 v0, 0x0 and on.
+            words[10 * pair + 2 * reg] = 0x7e00_02ff | (reg as u32) << 17;
+            words[10 * pair + 2 * reg + 1] = dwords[reg];
+            reg += 1;
+        }
+        // v_add_f64 v[4:5], v[0:1], v[2:3] and on.
+        words[10 * pair + 8] = 0xd564_0004 + 2 * pair as u32;
+        words[10 * pair + 9] = 0x0002_0500;
+        pair += 1;
+    }
+    words
+}
+
+/// Doubles at the edges of a single float that it holds: a zero, an infinity,
+/// the largest, and the smallest past the smallest normal.
+const EDGE_SINGLES: [u64; 4] = [
+    MINUS,
+    INFINITE | MINUS,
+    0x47ef_ffff_e000_0000,
+    0x3810_0000_2000_0000,
+];
+
+/// Such that it does not hold: 1/3, just past half a last place and just past
+/// a number, half the last place past the largest, 2 to the 128, the largest
+/// double, and what rounds up to the smallest that runs.
+const EDGE_ROUNDED: [u64; 7] = [
+    0x3fd5_5555_5555_5555,
+    0x3ff0_0000_1000_0001,
+    ONE + 1,
+    0x47ef_ffff_f000_0000,
+    0x47f0_0000_0000_0000,
+    LARGEST | MINUS,
+    0x3810_0000_1fff_ffff,
+];
+
+/// The single float of each of `doubles`, in v4 and on.
+const fn singles<const DOUBLES: usize, const WORDS: usize>(
+    doubles: &[u64; DOUBLES],
+) -> [u32; WORDS] {
+    let mut words = [ENDPGM; WORDS];
+    let mut at = 0;
+    while at < DOUBLES {
+        words[5 * at] = 0x7e00_02ff; // v_mov_b32_e32 v0, 0x0
+        words[5 * at + 1] = doubles[at] as u32;
+        words[5 * at + 2] = 0x7e02_02ff; // v_mov_b32_e32 v1, 0x0
+        words[5 * at + 3] = (doubles[at] >> 32) as u32;
+        // v_cvt_f32_f64_e32 v4, v[0:1] and on.
+        words[5 * at + 4] = 0x7e08_1f00 + ((at as u32) << 17);
+        at += 1;
+    }
+    words
+}
+
+/// `program` with its half-float and double results rounded toward zero.
 const fn toward_zero<const N: usize, const WITH_MODE: usize>(
     program: &[u32; N],
 ) -> [u32; WITH_MODE] {
@@ -1526,6 +1660,35 @@ pub const FLOWS: &[&[u32]] = &[
     &toward_zero::<23, 25>(&HALF_SUMS),
     &HALF_ROUNDS,
     &toward_zero::<21, 23>(&HALF_ROUNDS),
+    &DOUBLE_SUMS,
+    &toward_zero::<37, 39>(&DOUBLE_SUMS),
+    &sums::<14, 141>(&EDGE_PAIRS),
+    &toward_zero::<141, 143>(&sums::<14, 141>(&EDGE_PAIRS)),
+    &singles::<4, 21>(&EDGE_SINGLES),
+    &toward_zero::<21, 23>(&singles::<4, 21>(&EDGE_SINGLES)),
+    &singles::<7, 36>(&EDGE_ROUNDED),
+    &toward_zero::<6, 8>(&singles::<1, 6>(&[0x47f0_0000_0000_0000])),
+    &toward_zero::<6, 8>(&singles::<1, 6>(&[ONE + 1])),
+    &toward_zero::<6, 8>(&singles::<1, 6>(&[0x380f_ffff_ffff_ffff])),
+    // Sums that are refused: of a NaN on each side, the least of them, two
+    // infinities apart, a denormal and a NaN, a denormal, and two that leave
+    // the smallest normal and half of it.
+    &sums::<1, 11>(&[[INFINITE | 1 << 51, ONE]]),
+    &sums::<1, 11>(&[[ONE, INFINITE | 1 << 51 | MINUS]]),
+    &sums::<1, 11>(&[[INFINITE + 1, ONE]]),
+    &sums::<1, 11>(&[[INFINITE, INFINITE | MINUS]]),
+    &sums::<1, 11>(&[[SMALLEST - 1, INFINITE | 1 << 51]]),
+    &sums::<1, 11>(&[[SMALLEST - 1, ONE]]),
+    &sums::<1, 11>(&[[ONE, 1]]),
+    &sums::<1, 11>(&[[2 << 52, SMALLEST | MINUS]]),
+    &sums::<1, 11>(&[[SMALLEST | 1 << 51, SMALLEST | MINUS]]),
+    // Conversions that are: of a NaN, of a denormal, and to the smallest
+    // normal, from it and from just below it, and to less.
+    &singles::<1, 6>(&[INFINITE | 1 << 51]),
+    &singles::<1, 6>(&[SMALLEST - 1]),
+    &singles::<1, 6>(&[0x3810_0000_0000_0000]),
+    &singles::<1, 6>(&[0x380f_ffff_ffff_ffff]),
+    &singles::<1, 6>(&[SMALLEST | MINUS]),
     INDEXED,
     &[
         0xbefc_03ff, // s_mov_b32 m0, 0xfd

@@ -39,8 +39,8 @@ pub(crate) const EXPORTS_DONE: usize = PRIM_MASK + 1;
 pub(crate) const ALLOC_SENT: usize = EXPORTS_DONE + 1;
 /// M0 at the allocation request (`Wave64::alloc`); 0 with none.
 pub(crate) const ALLOC: usize = ALLOC_SENT + 1;
-/// Whether half floats round toward zero (`Wave64::half_toward_zero`): 0
-/// or 1.
+/// Whether half floats and doubles round toward zero
+/// (`Wave64::half_toward_zero`): 0 or 1.
 pub(crate) const HALF_TOWARD_ZERO: usize = ALLOC + 1;
 /// The first slot's first dword. Every offset after the scalar head,
 /// the launch block's tail too, follows from it.

@@ -1,15 +1,16 @@
 //! The image accesses of other addresses (docs/shader-draw-form.md §12.4
-//! step 110): of 16-bit coordinates, of a given level, of a footprint along
-//! one or three coordinates, and of an image's size. They run as
-//! [`super::SHAPED`]'s do.
+//! steps 110 and 120): of 16-bit coordinates, of a given level, of a footprint
+//! along one or three coordinates, of texels moved by an offset, and of an
+//! image's size; and those of 16-bit results. They run as [`super::SHAPED`]'s
+//! do.
 
 use super::*;
-use anaconda_wave::image::TEXTURE_FORM;
+use anaconda_wave::image::{SINGLE_FORMATS, TEXTURE_FORM};
 
 /// The accesses, each of the coordinates in v0, v1 and v2 that its shape has
-/// and the level or bias in v3. Of 16-bit ones the first two are in v0 and
-/// the third in v3's low half.
-const ADDRESSED: [(Shape, Access); 16] = [
+/// and the level, bias or offset in v3. Of 16-bit ones the first two are in v0
+/// and the third in v3's low half.
+const ADDRESSED: [(Shape, Access); 30] = [
     (
         Shape::Plane,
         Access {
@@ -122,6 +123,104 @@ const ADDRESSED: [(Shape, Access); 16] = [
             words: &[0xf094_0612, 0x0082_0403, 0x0002_0100],
         },
     ),
+    (
+        Shape::Plane,
+        Access {
+            name: "image_gather4_lz_o v[4:7], [v3, v0, v1] dmask:0x1",
+            words: &[0xf15c_010a, 0x0082_0403, 0x0000_0100],
+        },
+    ),
+    (
+        Shape::Plane,
+        Access {
+            name: "image_gather4_lz_o v[4:7], [v3, v0] dmask:0x4 a16",
+            words: &[0xf15c_040a, 0x4082_0403, 0x0000_0000],
+        },
+    ),
+    (
+        Shape::Layers,
+        Access {
+            name: "image_gather4_lz_o v[4:7], [v3, v0, v1, v2] dmask:0x2 2D_ARRAY",
+            words: &[0xf15c_022a, 0x0082_0403, 0x0002_0100],
+        },
+    ),
+    (
+        Shape::Layers,
+        Access {
+            name: "image_gather4_lz v[4:7], v[0:2] dmask:0x2 2D_ARRAY",
+            words: &[0xf11c_0228, 0x0082_0400],
+        },
+    ),
+    (
+        Shape::Plane,
+        Access {
+            name: "image_gather4_lz v[4:5], v[0:1] dmask:0x1 d16",
+            words: &[0xf11c_0108, 0x8082_0400],
+        },
+    ),
+    (
+        Shape::Plane,
+        Access {
+            name: "image_load v[4:5], v[0:1] dmask:0xf unorm d16",
+            words: &[0xf000_1f08, 0x8002_0400],
+        },
+    ),
+    (
+        Shape::Plane,
+        Access {
+            name: "image_load v[4:5], v[0:1] dmask:0xd unorm d16",
+            words: &[0xf000_1d08, 0x8002_0400],
+        },
+    ),
+    (
+        Shape::Plane,
+        Access {
+            name: "image_sample_lz v4, v[0:1] dmask:0x1 d16",
+            words: &[0xf09c_0108, 0x8082_0400],
+        },
+    ),
+    (
+        Shape::Plane,
+        Access {
+            name: "image_sample_l v[4:5], [v0, v1, v3] dmask:0xf d16",
+            words: &[0xf090_0f0a, 0x8082_0400, 0x0000_0301],
+        },
+    ),
+    (
+        Shape::Plane,
+        Access {
+            name: "image_sample v[4:5], v[0:1] dmask:0xf d16",
+            words: &[0xf080_0f08, 0x8082_0400],
+        },
+    ),
+    (
+        Shape::Plane,
+        Access {
+            name: "image_sample_b v[4:5], [v3, v0, v1] dmask:0xf d16",
+            words: &[0xf094_0f0a, 0x8082_0403, 0x0000_0100],
+        },
+    ),
+    (
+        Shape::Plane,
+        Access {
+            name: "image_load_mip v[4:5], [v0, v1, v3] dmask:0xf unorm d16",
+            words: &[0xf004_1f0a, 0x8002_0400, 0x0000_0301],
+        },
+    ),
+    (
+        Shape::Layers,
+        Access {
+            name: "image_load v[4:5], v[0:2] dmask:0xf 2D_ARRAY unorm d16",
+            words: &[0xf000_1f28, 0x8002_0400],
+        },
+    ),
+    (
+        Shape::Volume,
+        Access {
+            name: "image_sample_lz v[4:5], v[0:2] dmask:0xf 3D d16",
+            words: &[0xf09c_0f10, 0x8082_0400],
+        },
+    ),
 ];
 
 /// The size of the 2D image whose T# is in s[8:15], of the level in v3.
@@ -176,16 +275,29 @@ fn half(value: f32) -> u32 {
     bits >> 16 & 0x8000 | magnitude
 }
 
+/// Offsets across and down: the ends of their range, those about 0, and some
+/// past an image's side. The bits beside them in each byte, and the third
+/// byte's, are of no use.
+fn over(lane: usize) -> u32 {
+    let over = |at: usize| [-32i32, -7, -2, -1, 0, 1, 3, 31][at % 8] as u32 & 0x3f;
+    over(lane) | over(lane / 8 + 3 * lane) << 8 | ((lane as u32 & 3) * 0x8040) | 0xa5 << 16
+}
+
 /// `world` over `image` through the S# `s`, with the coordinates and then the
-/// level or bias `at(l)` where `access` reads lane `l`'s.
+/// level or bias `at(l)` where `access` reads lane `l`'s, or [`over`]'s offsets
+/// in its place.
 pub(super) fn addressed(
     access: &Access,
     image: &Image,
     s: [u32; 4],
     at: impl Fn(usize) -> [u32; 4],
 ) -> Wave64 {
+    let moved = access.name.starts_with("image_gather4_lz_o ");
     shaped_world(image, s, |lane| {
-        let place = at(lane);
+        let mut place = at(lane);
+        if moved {
+            place[3] = over(lane);
+        }
         if !access.name.ends_with("a16") {
             return place;
         }
@@ -194,7 +306,8 @@ pub(super) fn addressed(
             false => bits & 0xffff,
         });
         // A NaN above the third one, as beside it is nothing it reads.
-        [x | y << 16, !0, !0, z | 0x7fff << 16]
+        let third = if moved { place[3] } else { z | 0x7fff << 16 };
+        [x | y << 16, !0, !0, third]
     })
 }
 
@@ -256,7 +369,19 @@ fn runs() -> Vec<(Vec<u32>, String, Wave64)> {
         if !access.samples() {
             let given = access.name.contains("image_load_mip ");
             let at = of_levels(Texture::of(image.t), given);
-            run("edges".into(), addressed(access, &image, THROUGH[0].1, at));
+            run("edges".into(), addressed(access, &image, THROUGH[0].1, &at));
+            if levels == 1 && access.name.ends_with(" d16") {
+                // No texel but a 0 or a 1 is a half float: read as steps of
+                // eight bits they are rounded, as single floats cut.
+                let t = Texture {
+                    format: SINGLE_FORMATS[2],
+                    ..Texture::of(image.t)
+                };
+                let t = t.words();
+                let single = Image { t, ..image };
+                let world = addressed(access, &single, THROUGH[0].1, &at);
+                run("single floats".into(), world);
+            }
             continue;
         }
         let nan_in = |axis: usize| {
@@ -321,17 +446,34 @@ fn runs() -> Vec<(Vec<u32>, String, Wave64)> {
     runs
 }
 
-/// As [`check_images`], of the other addresses ([`runs`]).
+/// Whether the access of [`ADDRESSED`] that begins with `name` gives 16-bit
+/// results.
+fn halves(name: &str) -> bool {
+    name.contains(" d16,")
+}
+
+/// As [`check_images`], of the other addresses ([`runs`]), but for those of
+/// 16-bit results.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn check_addresses(wave: Wave, run: &mut Run) {
-    check_runs(runs(), wave, run);
+    let whole = runs().into_iter().filter(|(_, name, _)| !halves(name));
+    check_runs(whole.collect(), wave, run);
+}
+
+/// As [`check_addresses`], of 16-bit results. A test of its own: in one, WARP
+/// would come near CI's limit per test.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn check_halves(wave: Wave, run: &mut Run) {
+    let halved = runs().into_iter().filter(|(_, name, _)| halves(name));
+    check_runs(halved.collect(), wave, run);
 }
 
 #[test]
 fn an_access_of_another_address_runs_or_stops_by_name() {
     // What the WARP check compares, in waves of both sizes.
-    let mut ran = 0;
+    let (mut ran, mut halved) = (0, 0);
     for (program, name, world) in runs() {
+        halved += u32::from(halves(&name));
         let footprint = derives(&name);
         let anisotropic = footprint && name.contains(ANISOTROPIC);
         for size in [Wave::Wave64, Wave::Wave32] {
@@ -355,6 +497,7 @@ fn an_access_of_another_address_runs_or_stops_by_name() {
         }
     }
     assert!(ran > 80, "{ran}");
+    assert!(halved > 80, "{halved}");
 }
 
 #[test]
