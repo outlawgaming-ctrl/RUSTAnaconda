@@ -24,9 +24,10 @@ use anaconda_d3d12::gpu::replay::{Arguments, Held, Pipeline, Resolve, Unproven};
 use anaconda_d3d12::gpu::title_memory::TitleHeaps;
 use anaconda_d3d12::{watch, Adapter, AdapterKind, GpuContext, Offscreen};
 use anaconda_harness::require_gpu;
+use anaconda_memory::list::barrier::{HostBarrier, PartCounts, Parts};
 use anaconda_memory::list::query::{Query, ReadSamples, Resolve as QueryResolve};
 use anaconda_memory::list::replay::{Barrier, Draw, Executed, Unresolved};
-use anaconda_memory::list::resolve::HANG_PIECES_LOGGED;
+use anaconda_memory::list::resolve::{resource_description, HANG_PIECES_LOGGED};
 use anaconda_memory::list::target::fixture as target_fixture;
 use anaconda_memory::list::target::{Target, TargetKind, TargetView};
 use anaconda_memory::list::{
@@ -1300,6 +1301,12 @@ fn an_indexed_draw_uses_the_resolved_index_buffer_or_is_refused_without_one() {
     drop(unnamed);
 }
 
+/// The counts of [`TITLE_RESOURCE`]'s texture: a 2D one of one mip level.
+fn part_counts() -> PartCounts {
+    let desc = target_fixture::texture_desc(RGBA8, 1, 1);
+    PartCounts::of(&resource_description(&desc.try_into().unwrap())).unwrap()
+}
+
 /// One texture barrier record on [`TITLE_RESOURCE`] from layout `before`
 /// to `after`, flags 0, every subresource, in the PC layout.
 fn barrier_record(before: u32, after: u32) -> Vec<u8> {
@@ -1309,6 +1316,7 @@ fn barrier_record(before: u32, after: u32) -> Vec<u8> {
         access: [0, 0],
         layout: [before, after],
         range: anaconda_memory::list::barrier::ALL_SUBRESOURCES,
+        counts: Some(part_counts()),
     };
     barrier.to_record().to_vec()
 }
@@ -1381,11 +1389,10 @@ fn recorded_barriers_are_applied_in_order_around_a_clear() {
 }
 
 /// What this proves: a run's resolver names no resource, so the first
-/// barrier is refused for it and leaves the resource out of step; the
-/// second, which brings the title's layout back to where the host's was
-/// left, is refused for that and puts it back in step; the clear after
-/// them then reaches the resolver, which names no target; and nothing is
-/// submitted.
+/// barrier is refused for it and leaves the resource out of step; so is the
+/// second, though it brings the title's layout back to where it was; the
+/// clear after them, of another resource, reaches the resolver, which names
+/// no target; and nothing is submitted.
 #[test]
 fn a_run_resolver_applies_no_barrier() {
     let (_turn, gpu) = require_gpu!(warp());
@@ -1397,8 +1404,7 @@ fn a_run_resolver_applies_no_barrier() {
         .unwrap();
     let executed = heaps.execute(&[&list]);
     assert_eq!(executed.barriers_made, 0);
-    assert_eq!(executed.barriers_refused.of(Unresolved::Resource), 1);
-    assert_eq!(executed.barriers_refused.of(Unresolved::Barrier), 1);
+    assert_eq!(executed.barriers_refused.of(Unresolved::Resource), 2);
     assert_eq!(executed.barriers_refused.total(), 2, "{executed:?}");
     assert_eq!(executed.clears_refused.of(Unresolved::Targets), 1);
     assert_eq!(executed.clears_refused.total(), 1, "{executed:?}");
@@ -1617,7 +1623,12 @@ fn a_target_goes_into_unordered_access_and_back_where_its_description_allows_it(
         let of = executed.barriers_refused.of(Unresolved::Resource);
         assert_eq!(of, refused, "{flags:#x}: {executed:?}");
         assert_eq!(executed.barriers_refused.total(), refused, "{executed:?}");
-        let held = heaps.resolver().unwrap().state(TITLE_RESOURCE).unwrap();
+        let asked = Barrier {
+            resource: TITLE_RESOURCE,
+            parts: Parts::all(part_counts()),
+            kind: HostBarrier::Unordered,
+        };
+        let held = heaps.resolver().unwrap().states(&asked)[0].unwrap();
         assert_eq!(held, STATE_TEXTURE_READ & !STATE_DEPTH_READ, "{flags:#x}");
         assert_eq!(
             held & (STATE_COPY_SOURCE | STATE_UNORDERED_ACCESS),

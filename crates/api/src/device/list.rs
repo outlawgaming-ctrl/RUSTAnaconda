@@ -60,7 +60,7 @@ use super::{
 use crate::shaders::{title_bytes, title_writable};
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::list::barrier::{
-    buffer_gpu_written, buffer_resource, unordered_on_all, BarrierGroup, BufferEntry,
+    buffer_gpu_written, buffer_resource, unordered_on_all, BarrierGroup, BufferEntry, PartCounts,
     TextureBarrier, BUFFER_BARRIERS_MAX, BUFFER_BARRIER_BYTES, BUFFER_ENTRY_BYTES, BUFFER_GROUP,
     GROUPS_MAX, GROUP_BYTES, RESOURCE_BARRIER_BYTES, TEXTURE_BARRIERS_MAX, TEXTURE_BARRIER_BYTES,
     TEXTURE_GROUP,
@@ -69,7 +69,7 @@ use anaconda_memory::list::copy::{Buffer, BufferCopy};
 use anaconda_memory::list::dump::Dumps;
 use anaconda_memory::list::indirect::Argument;
 use anaconda_memory::list::query;
-use anaconda_memory::list::resolve::StopsRead;
+use anaconda_memory::list::resolve::{resource_description, StopsRead};
 use anaconda_memory::list::target::{TargetView, ENTRY_BYTES};
 use anaconda_memory::list::view::DESCRIPTOR_BYTES;
 use anaconda_memory::list::{
@@ -1771,11 +1771,8 @@ pub(super) const VALUE_BYTES: u64 = 4;
 
 handler!(
     /// Slot 146, `Barrier(u32 group count, *const D3D12_BARRIER_GROUP)`
-    /// (§9.2): the one form run 86 logged, one texture group of 1 to
-    /// [`TEXTURE_BARRIERS_MAX`] records, each with flags 0, every
-    /// subresource and a resource this module made. Run 88 read the record
-    /// shape at both call sites: one group per call, texture records 0x40
-    /// apart with flags 0 and every subresource, the result never tested.
+    /// (§9.2). Run 88 read the record shape at both call sites: one group
+    /// per call, texture records 0x40 apart, the result never tested.
     /// Run 157 logged calls of two groups. A call of 1 to [`GROUPS_MAX`]
     /// groups is served: a buffer group as one `Command::BufferBarrier`,
     /// applied as nothing (`buffer_barriers`), a texture group as one
@@ -1839,7 +1836,9 @@ fn barriers(on: bool, this: *const List, words: Words) -> u32 {
 
 /// The records of a texture `group`, copied now (the title reuses its
 /// records buffer for every call), when each is in the taken form on a
-/// resource object this module made.
+/// resource object this module made. Each copy holds its texture's counts,
+/// of which replay knows only the address (docs/shader-draw-form.md §12.4
+/// step 125).
 fn texture_barriers(group: BarrierGroup) -> Option<Vec<u8>> {
     let bytes = counted(
         group.count,
@@ -1847,11 +1846,14 @@ fn texture_barriers(group: BarrierGroup) -> Option<Vec<u8>> {
         TEXTURE_BARRIER_BYTES,
         group.records,
     )?;
+    let mut copied = Vec::with_capacity(bytes.len());
     for record in bytes.chunks_exact(TEXTURE_BARRIER_BYTES) {
         let barrier = TextureBarrier::of_record(record)?;
-        host_object(barrier.resource, RESOURCE_KIND).then_some(())?;
+        let resource = host_resource(barrier.resource)?;
+        let counts = Some(PartCounts::of(&resource_description(&resource.desc))?);
+        copied.extend(TextureBarrier { counts, ..barrier }.to_record());
     }
-    Some(bytes)
+    Some(copied)
 }
 
 /// The [`BufferEntry`] bytes of a buffer `group`'s records, when each
@@ -4014,7 +4016,8 @@ mod tests {
     }
 
     /// One texture barrier record in the PC layout on `resource`, flags 0,
-    /// every subresource, from layout 6 to 2.
+    /// every subresource, from layout 6 to 2, with the counts of a
+    /// [`barrier_resource`] as the api copies it.
     fn barrier_record(resource: u64) -> Vec<u8> {
         let barrier = TextureBarrier {
             resource,
@@ -4022,6 +4025,7 @@ mod tests {
             access: [0x80, 0x8],
             layout: [6, 2],
             range: anaconda_memory::list::barrier::ALL_SUBRESOURCES,
+            counts: PartCounts::of(&resource_description(&[0; _])),
         };
         barrier.to_record().to_vec()
     }
@@ -4400,8 +4404,7 @@ mod tests {
             .collect();
         let capped = group(TEXTURE_GROUP, TEXTURE_BARRIERS_MAX, most.as_ptr() as usize);
         assert_eq!(barriers(true, l, w(&[1, capped.as_ptr() as usize])), S_OK);
-        // A record on one subresource (run 96) is recorded as read; replay
-        // does not apply it.
+        // A record on one subresource (run 96) is recorded as read.
         let mut part = barrier_record(barrier_resource());
         part[anaconda_memory::list::barrier::SUBRESOURCES_AT] = 0;
         let one = group(TEXTURE_GROUP, 1, part.as_ptr() as usize);
@@ -4411,6 +4414,30 @@ mod tests {
         };
         assert_eq!(bytes(l, span), part);
         assert_eq!(marked(l), (0, None));
+    }
+
+    #[test]
+    fn a_texture_barrier_is_recorded_with_the_counts_of_its_texture() {
+        let texture = resource(texture_desc(COLOR_FORMAT, 6, 3)) as u64;
+        let record = TextureBarrier::of_record(&barrier_record(texture)).unwrap();
+        let counted = TextureBarrier {
+            counts: PartCounts::of(&resource_description(
+                &texture_desc(COLOR_FORMAT, 6, 3).try_into().unwrap(),
+            )),
+            ..record
+        };
+        // The title's padding, whatever it holds.
+        for padding in [0, 0xcc] {
+            let mut title = record.to_record();
+            title[TEXTURE_BARRIER_BYTES - 4..].fill(padding);
+            let l = list();
+            let one = group(TEXTURE_GROUP, 1, title.as_ptr() as usize);
+            assert_eq!(barriers(true, l, w(&[1, one.as_ptr() as usize])), S_OK);
+            let [Command::Barrier(span)] = commands(l)[..] else {
+                panic!("{:?}", commands(l));
+            };
+            assert_eq!(bytes(l, span), counted.to_record(), "{padding:#x}");
+        }
     }
 
     #[test]

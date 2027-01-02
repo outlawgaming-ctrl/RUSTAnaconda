@@ -13,12 +13,9 @@ use crate::{
     TILES_64K_MODE,
 };
 use std::fmt;
-use std::ops::RangeInclusive;
 
 /// `D3D12_RESOURCE_DIMENSION_TEXTURE2D`.
 const TEXTURE_2D: u32 = 3;
-/// The `DXGI_FORMAT`s of depth with stencil: R32G8X24's and R24G8's.
-const WITH_STENCIL: [RangeInclusive<u32>; 2] = [19..=22, 44..=47];
 /// The console pads a row of [`ROWS_MODE`] to a multiple of this many bytes.
 const ROW_ALIGNMENT: u32 = 256;
 
@@ -191,10 +188,7 @@ impl Order {
             return Err(OrderRefusal::Samples(desc.samples));
         }
         let texel = format::texel(desc.format).ok_or(OrderRefusal::Format(desc.format))?;
-        if WITH_STENCIL
-            .iter()
-            .any(|family| family.contains(&desc.format))
-        {
+        if desc.plane_count() != 1 {
             return Err(OrderRefusal::Planes(desc.format));
         }
         let levels = desc.mip_count();

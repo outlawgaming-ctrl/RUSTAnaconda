@@ -24,13 +24,16 @@
 //! but not the array, so only the counted groups are read.
 //!
 //! Run 96 logged texture records on part of a resource's subresources,
-//! most on one. They are taken and kept as read; replay applies only a
-//! record on every subresource, as the host keeps one state a resource.
+//! most on one. A record's range is kept as read, and the api writes the
+//! texture's counts of mips, slices and planes beside it
+//! ([`PartCounts`]), so replay knows which subresources it names
+//! ([`Parts::of_range`], §12.4 step 125).
 //!
 //! List slot 26's older barrier record is named here too, in the one form
 //! the call sites read pass ([`unordered_on_all`], §12.4 step 71).
 
 use super::{u32_at, u64_at};
+use anaconda_texture::Description;
 
 /// The bytes of one `D3D12_BARRIER_GROUP`: a u32 type, a u32 barrier count,
 /// then the pointer to its records.
@@ -195,12 +198,20 @@ pub const SUBRESOURCES_AT: usize = 0x20;
 /// Where a record holds its flags.
 pub const FLAGS_AT: usize = 0x38;
 
+/// Where a copied record holds its texture's [`PartCounts`]: the record's
+/// padding, which Direct3D reads nothing of.
+const COUNTS_AT: usize = 0x3c;
+
 /// The bytes of one u32 field.
 const FIELD_BYTES: usize = 4;
 
-/// The subresource range that names every subresource: index
-/// `0xffffffff`, then zeros. Every logged record passes it.
-pub const ALL_SUBRESOURCES: [u32; 6] = [u32::MAX, 0, 0, 0, 0, 0];
+/// `D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES`: the index that names every
+/// subresource.
+pub const EVERY_SUBRESOURCE: u32 = u32::MAX;
+
+/// A subresource range that names every subresource, as the title's fixed
+/// record has it.
+pub const ALL_SUBRESOURCES: [u32; 6] = [EVERY_SUBRESOURCE, 0, 0, 0, 0, 0];
 
 /// `D3D12_TEXTURE_BARRIER_FLAG_DISCARD`: the resource's contents need
 /// not be kept. Run 153 logged it on records from
@@ -275,6 +286,148 @@ impl BarrierGroup {
     }
 }
 
+/// How many mips, slices and planes a texture has: none of them 0, and each
+/// small enough for the record's padding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartCounts {
+    mips: u8,
+    planes: u8,
+    slices: u16,
+}
+
+impl PartCounts {
+    /// Those of the texture `desc` describes, or `None` for more mips than
+    /// any texture of Direct3D's has.
+    pub fn of(desc: &Description) -> Option<PartCounts> {
+        PartCounts::new([desc.mip_count(), desc.slice_count(), desc.plane_count()])
+    }
+
+    /// The `mips`, `slices` and `planes`, unless one of them is 0 or too
+    /// many.
+    pub(super) fn new([mips, slices, planes]: [u32; 3]) -> Option<PartCounts> {
+        (![mips, slices, planes].contains(&0)).then_some(())?;
+        Some(PartCounts {
+            mips: mips.try_into().ok()?,
+            planes: planes.try_into().ok()?,
+            slices: slices.try_into().ok()?,
+        })
+    }
+
+    /// The mips, slices and planes.
+    fn counts(&self) -> [u32; 3] {
+        [self.mips.into(), self.slices.into(), self.planes.into()]
+    }
+
+    /// Direct3D's number of the subresource of `mip` and `slice` in `plane`.
+    pub fn number(&self, [mip, slice, plane]: [u32; 3]) -> u32 {
+        let [mips, slices, _] = self.counts();
+        mip + slice * mips + plane * mips * slices
+    }
+}
+
+impl std::fmt::Display for PartCounts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let [mips, slices, planes] = self.counts();
+        write!(f, "{mips} mips, {slices} slices, {planes} planes")
+    }
+}
+
+/// Some subresources of a texture, one at least: those of a run of its
+/// mips, in a run of its slices, in a run of its planes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Parts {
+    counts: PartCounts,
+    /// The first mip, slice and plane.
+    first: [u32; 3],
+    /// How many of each.
+    count: [u32; 3],
+}
+
+impl Parts {
+    /// Every subresource of a texture of `counts`.
+    pub fn all(counts: PartCounts) -> Parts {
+        Parts {
+            counts,
+            first: [0; 3],
+            count: counts.counts(),
+        }
+    }
+
+    /// The `count` mips, slices and planes from `first` on of a texture of
+    /// `counts`, or `None` when that is none, or past its end.
+    pub fn of(counts: PartCounts, first: [u32; 3], count: [u32; 3]) -> Option<Parts> {
+        let ends = first.into_iter().zip(count).zip(counts.counts());
+        let inside = ends.into_iter().all(|((first, count), most)| {
+            count != 0 && first.checked_add(count).is_some_and(|end| end <= most)
+        });
+        inside.then_some(Parts {
+            counts,
+            first,
+            count,
+        })
+    }
+
+    /// What a record's `range`, a `D3D12_BARRIER_SUBRESOURCE_RANGE`, names of
+    /// a texture of `counts`. Of no mips its first word is a subresource's
+    /// number, or [`EVERY_SUBRESOURCE`], and the other four words mean
+    /// nothing. `None` for a range with no slice or plane, or one past the
+    /// texture's end.
+    pub fn of_range(counts: PartCounts, range: [u32; 6]) -> Option<Parts> {
+        match range {
+            [EVERY_SUBRESOURCE, 0, ..] => Some(Parts::all(counts)),
+            [number, 0, ..] => {
+                let [mips, slices, _] = counts.counts();
+                let (mip, slice) = (number % mips, number / mips % slices);
+                Parts::of(counts, [mip, slice, number / (mips * slices)], [1; 3])
+            }
+            [mip, mips, slice, slices, plane, planes] => {
+                Parts::of(counts, [mip, slice, plane], [mips, slices, planes])
+            }
+        }
+    }
+
+    /// The texture's counts.
+    pub fn counts(&self) -> PartCounts {
+        self.counts
+    }
+
+    /// Whether they are every subresource of the texture.
+    pub fn whole(&self) -> bool {
+        self.count == self.counts.counts()
+    }
+
+    /// Their numbers, lowest first.
+    pub fn numbers(self) -> impl Iterator<Item = u32> {
+        let run = move |n: usize| self.first[n]..self.first[n] + self.count[n];
+        let at = move |mip, slice, plane| self.counts.number([mip, slice, plane]);
+        run(2).flat_map(move |plane| {
+            run(1).flat_map(move |slice| run(0).map(move |mip| at(mip, slice, plane)))
+        })
+    }
+}
+
+/// The host's barriers that move each of `parts` from the first state of
+/// its one of `moves` to the second, as they number them: the subresource a
+/// transition is of, or [`EVERY_SUBRESOURCE`], and its two states. One that
+/// does not move needs none, but one that stays in unordered access, where
+/// the stores before must be seen after: that barrier, of two equal states,
+/// names the resource and no subresource. A transition of all of them is
+/// Direct3D's only while they are all in its one state.
+pub fn transitions(parts: Parts, moves: &[[u32; 2]]) -> Vec<(u32, [u32; 2])> {
+    const STORED: [u32; 2] = [STATE_UNORDERED_ACCESS; 2];
+    let agree = parts.whole() && moves.windows(2).all(|pair| pair[0] == pair[1]);
+    let numbered = (agree.then_some(EVERY_SUBRESOURCE).into_iter())
+        .chain(parts.numbers().filter(|_| !agree))
+        .zip(moves.iter().copied());
+    let mut barriers: Vec<_> = numbered
+        .filter(|(_, [before, after])| before != after)
+        .collect();
+    if moves.contains(&STORED) {
+        barriers.push((EVERY_SUBRESOURCE, STORED));
+    }
+    barriers
+}
+
 /// One texture barrier record, with the fields replay uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextureBarrier {
@@ -286,25 +439,19 @@ pub struct TextureBarrier {
     pub access: [u32; 2],
     /// The layout before and after.
     pub layout: [u32; 2],
-    /// The subresource range, six u32 as the record holds them:
-    /// [`ALL_SUBRESOURCES`], or a part of the resource (run 96 logged
-    /// records that name one subresource).
+    /// The subresource range, six u32 as the record holds them: what it
+    /// names [`Parts::of_range`] says.
     pub range: [u32; 6],
-}
-
-impl TextureBarrier {
-    /// Whether the record names every subresource.
-    pub fn whole(&self) -> bool {
-        self.range == ALL_SUBRESOURCES
-    }
+    /// The texture's counts, which the api writes into a record it copies:
+    /// the title's own padding holds none.
+    pub counts: Option<PartCounts>,
 }
 
 impl TextureBarrier {
     /// The record the [`TEXTURE_BARRIER_BYTES`] of `bytes` hold, when its
-    /// flags are 0 and its resource is not null: the form run 86 logged,
-    /// with every subresource, and run 96's, with part of them. The range
-    /// is kept as read; replay applies only a whole one
-    /// ([`TextureBarrier::whole`]).
+    /// flags are 0 or [`FLAG_DISCARD`] and its resource is not null. The
+    /// range is kept as read, and what the padding holds as counts: the
+    /// title's own record has none, or any, that mean nothing.
     pub fn of_record(bytes: &[u8]) -> Option<TextureBarrier> {
         if bytes.len() != TEXTURE_BARRIER_BYTES || u32_at(bytes, FLAGS_AT) & !FLAG_DISCARD != 0 {
             return None;
@@ -316,17 +463,20 @@ impl TextureBarrier {
             return None;
         }
         let pair = |at: usize| [u32_at(bytes, at), u32_at(bytes, at + FIELD_BYTES)];
+        let [mips, planes, slices @ ..] = u32_at(bytes, COUNTS_AT).to_le_bytes();
+        let slices = u16::from_le_bytes(slices);
         Some(TextureBarrier {
             resource,
             sync: pair(SYNC_AT),
             access: pair(ACCESS_AT),
             layout: pair(LAYOUT_AT),
             range,
+            counts: PartCounts::new([mips.into(), slices.into(), planes.into()]),
         })
     }
 
-    /// This record's bytes in the PC layout, with flags 0: what
-    /// [`TextureBarrier::of_record`] reads back.
+    /// This record's bytes in the PC layout, with flags 0 and its counts in
+    /// the padding: what [`TextureBarrier::of_record`] reads back.
     pub fn to_record(&self) -> [u8; TEXTURE_BARRIER_BYTES] {
         let mut r = [0; TEXTURE_BARRIER_BYTES];
         let mut put = |at: usize, words: &[u32]| {
@@ -340,6 +490,15 @@ impl TextureBarrier {
         put(LAYOUT_AT, &self.layout);
         put(SUBRESOURCES_AT, &self.range);
         r[RESOURCE_AT..RESOURCE_AT + 8].copy_from_slice(&self.resource.to_le_bytes());
+        if let Some(PartCounts {
+            mips,
+            planes,
+            slices,
+        }) = self.counts
+        {
+            let [low, high] = slices.to_le_bytes();
+            r[COUNTS_AT..].copy_from_slice(&[mips, planes, low, high]);
+        }
         r
     }
 }
@@ -354,15 +513,16 @@ pub enum HostBarrier {
     Transition { before: u32, after: u32 },
     /// An unordered access barrier: unordered access before and after.
     Unordered,
-    /// From whatever state the host holds the resource in to `after`: a
-    /// record from [`LAYOUT_UNDEFINED`], or a whole record on a resource
-    /// the host holds out of step with the title's barriers
-    /// (docs/shader-draw-form.md §12.4 step 57).
+    /// From whatever state the host holds each subresource in to `after`: a
+    /// record from [`LAYOUT_UNDEFINED`], or one on subresources the host
+    /// holds out of step with the title's barriers
+    /// (docs/shader-draw-form.md §12.4 steps 57 and 125).
     Discard { after: u32 },
 }
 
 impl HostBarrier {
-    /// The `D3D12_RESOURCE_STATES` value the barrier leaves its resource in.
+    /// The `D3D12_RESOURCE_STATES` value the barrier leaves its subresources
+    /// in.
     pub fn after(self) -> u32 {
         match self {
             HostBarrier::Transition { after, .. } | HostBarrier::Discard { after } => after,
@@ -430,6 +590,7 @@ pub(super) mod tests {
             access: [0x80, 0x8],
             layout,
             range: ALL_SUBRESOURCES,
+            counts: PartCounts::new([1; 3]),
         }
         .to_record()
         .to_vec()
@@ -529,6 +690,7 @@ pub(super) mod tests {
                 access: [0x80, 0x8],
                 layout: [6, 2],
                 range: ALL_SUBRESOURCES,
+                counts: PartCounts::new([1; 3]),
             })
         );
         // Part of the resource: one subresource, by index or by range.
@@ -539,9 +701,180 @@ pub(super) mod tests {
             };
             let back = TextureBarrier::of_record(&part.to_record()).unwrap();
             assert_eq!(back, part);
-            assert!(!back.whole());
         }
-        assert!(TextureBarrier::of_record(&bytes).unwrap().whole());
+    }
+
+    #[test]
+    fn a_record_is_taken_with_no_counts_and_gives_back_those_written_to_it() {
+        let mut bytes = record(0x5000, [6, 2]);
+        bytes[COUNTS_AT..].fill(0);
+        let title = TextureBarrier::of_record(&bytes).unwrap();
+        assert_eq!(title.counts, None, "the title's padding");
+        let most = [u32::from(u8::MAX), u32::from(u16::MAX), 2];
+        for counts in [[12, 6, 2], [1; 3], most] {
+            let counts = PartCounts::new(counts);
+            assert!(counts.is_some());
+            let written = TextureBarrier { counts, ..title };
+            assert_eq!(
+                TextureBarrier::of_record(&written.to_record()),
+                Some(written)
+            );
+        }
+        for none in [
+            [0, 1, 1],
+            [1, 0, 1],
+            [1, 1, 0],
+            [0x100, 1, 1],
+            [1, 0x1_0000, 1],
+        ] {
+            assert_eq!(PartCounts::new(none), None, "{none:?}");
+        }
+    }
+
+    #[test]
+    fn a_texture_s_counts_are_its_descriptions() {
+        let desc = |dimension: u8, mips: u8, format: u8| {
+            let mut bytes = [0; anaconda_texture::DESCRIPTION_BYTES];
+            bytes[0] = dimension;
+            // 16 texels across, 6 slices or as deep.
+            bytes[16] = 16;
+            bytes[28] = 6;
+            bytes[30] = mips;
+            bytes[32] = format;
+            PartCounts::of(&Description::from_bytes(&bytes)).unwrap()
+        };
+        assert_eq!(desc(3, 2, 28).counts(), [2, 6, 1]);
+        assert_eq!(desc(3, 0, 28).counts(), [5, 6, 1], "the full chain");
+        assert_eq!(desc(3, 1, 0x13).counts(), [1, 6, 2], "depth and stencil");
+        assert_eq!(desc(4, 2, 28).counts(), [2, 1, 1], "a 3D texture");
+        assert_eq!(desc(3, 2, 0x13).to_string(), "2 mips, 6 slices, 2 planes");
+    }
+
+    /// The numbers of the subresources `range` names of a texture of
+    /// `counts` mips, slices and planes.
+    fn named(counts: [u32; 3], range: [u32; 6]) -> Option<Vec<u32>> {
+        let parts = Parts::of_range(PartCounts::new(counts).unwrap(), range)?;
+        Some(parts.numbers().collect())
+    }
+
+    #[test]
+    fn a_mip_count_of_zero_makes_the_first_word_a_subresource_s_number() {
+        let counts = [3, 4, 2];
+        for (number, [mip, slice, plane]) in [
+            (0, [0, 0, 0]),
+            (2, [2, 0, 0]),
+            (3, [0, 1, 0]),
+            (11, [2, 3, 0]),
+            (12, [0, 0, 1]),
+            (23, [2, 3, 1]),
+        ] {
+            let by_place = [mip, 1, slice, 1, plane, 1];
+            assert_eq!(named(counts, by_place), Some(vec![number]));
+            // The other four words mean nothing then.
+            for rest in [[0; 4], [9, 0, 9, 9], [0, 1, 0, 1]] {
+                let [a, b, c, d] = rest;
+                let by_number = [number, 0, a, b, c, d];
+                assert_eq!(named(counts, by_number), Some(vec![number]), "{rest:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_all_index_names_every_part_whatever_follows_it() {
+        for rest in [[0; 4], [0, 1, 0, 1], [7, 0, 7, 0]] {
+            let [a, b, c, d] = rest;
+            let range = [EVERY_SUBRESOURCE, 0, a, b, c, d];
+            assert_eq!(named([2, 3, 2], range), Some((0..12).collect()), "{rest:?}");
+        }
+    }
+
+    #[test]
+    fn a_range_names_the_box_of_its_mips_slices_and_planes() {
+        for (counts, range, numbers) in [
+            ([12, 1, 1], [3, 2, 0, 1, 0, 1], vec![3, 4]),
+            ([1, 6, 1], [0, 1, 2, 3, 0, 1], vec![2, 3, 4]),
+            // mip + slice x 9, as Direct3D's text has it.
+            ([9, 64, 1], [7, 2, 62, 2, 0, 1], vec![565, 566, 574, 575]),
+            ([1, 1, 2], [0, 1, 0, 1, 1, 1], vec![1]),
+            // mip + slice x 2 + plane x 2 x 3.
+            ([2, 3, 2], [1, 1, 1, 2, 0, 2], vec![3, 5, 9, 11]),
+        ] {
+            assert_eq!(named(counts, range), Some(numbers), "{range:?}");
+        }
+    }
+
+    #[test]
+    fn a_range_past_the_texture_or_of_no_part_is_none() {
+        let counts = [3, 4, 2];
+        assert!(named(counts, [0, 3, 0, 4, 0, 2]).is_some());
+        for range in [
+            [1, 3, 0, 4, 0, 2],
+            [0, 3, 1, 4, 0, 2],
+            [0, 3, 0, 4, 1, 2],
+            [0, 3, 0, 0, 0, 2],
+            [0, 3, 0, 4, 0, 0],
+            // Sums past a u32.
+            [2, u32::MAX, 0, 4, 0, 2],
+            [0, 3, u32::MAX, 2, 0, 2],
+            // One subresource past the last.
+            [24, 0, 0, 0, 0, 0],
+            [u32::MAX - 1, 0, 0, 0, 0, 0],
+        ] {
+            assert_eq!(named(counts, range), None, "{range:?}");
+        }
+    }
+
+    #[test]
+    fn a_range_that_covers_every_part_is_whole() {
+        let whole = |counts, range| {
+            let parts = Parts::of_range(PartCounts::new(counts).unwrap(), range);
+            parts.unwrap().whole()
+        };
+        assert!(whole([3, 4, 2], [0, 3, 0, 4, 0, 2]));
+        for part in [
+            [0, 2, 0, 4, 0, 2],
+            [0, 3, 1, 3, 0, 2],
+            [0, 3, 0, 4, 0, 1],
+            [5, 0, 0, 0, 0, 0],
+        ] {
+            assert!(!whole([3, 4, 2], part), "{part:?}");
+        }
+        assert!(whole([1; 3], [0, 0, 0, 0, 0, 0]), "its one");
+    }
+
+    #[test]
+    fn parts_that_agree_move_by_one_barrier_and_others_by_one_each() {
+        let counts = PartCounts::new([3, 1, 1]).unwrap();
+        let all = Parts::all(counts);
+        let pair = Parts::of(counts, [1, 0, 0], [2, 1, 1]).unwrap();
+        let (to_read, to_draw) = ([0x8, 0xc0], [0x8, 0x4]);
+        let (still, stored) = ([0xc0; 2], [STATE_UNORDERED_ACCESS; 2]);
+        let of_all = |states| vec![(EVERY_SUBRESOURCE, states)];
+        for (parts, moves, barriers) in [
+            (all, vec![to_read; 3], of_all(to_read)),
+            (pair, vec![to_read; 2], vec![(1, to_read), (2, to_read)]),
+            (
+                all,
+                vec![to_read, to_read, to_draw],
+                vec![(0, to_read), (1, to_read), (2, to_draw)],
+            ),
+            (
+                all,
+                vec![to_read, still, to_read],
+                vec![(0, to_read), (2, to_read)],
+            ),
+            (all, vec![still; 3], vec![]),
+            // What stays in unordered access is waited for, once, beside
+            // what moves there.
+            (all, vec![stored; 3], of_all(stored)),
+            (
+                all,
+                vec![stored, [0xc0, 0x8], stored],
+                vec![(1, [0xc0, 0x8]), (EVERY_SUBRESOURCE, stored)],
+            ),
+        ] {
+            assert_eq!(transitions(parts, &moves), barriers, "{moves:x?}");
+        }
     }
 
     #[test]
