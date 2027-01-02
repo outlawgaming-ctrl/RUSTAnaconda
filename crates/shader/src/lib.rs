@@ -203,8 +203,8 @@ pub const STATIC_ARRAY_BYTES: usize = 62 << 10;
 /// (`case_bytes`). Each is some 2 KB of text and 8 to 15 KB of compiled code,
 /// as much as 3 to 5 KB of other cases. They count for more, so that eight of
 /// the first two share, and four of the last, as when each compiled to far
-/// more (§12.4 steps 73 and 119): four such stores that share take FXC a
-/// seventh of the time, and DXC a third of the time and of the bytes.
+/// more (§12.4 steps 73 and 119): four such stores that share take FXC an
+/// eighth of the time, and DXC a third of the time and of the bytes.
 pub const TYPED_CASE_BYTES: usize = 1 << 14;
 /// The SRV register (`t5`) of `shape_rows` in a compute entry whose shape
 /// tables are read from buffers; t0 to t4 are the other entries'.
