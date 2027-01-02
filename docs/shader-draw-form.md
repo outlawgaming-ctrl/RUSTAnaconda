@@ -8469,12 +8469,12 @@ compute, and drawn from what the waves exported.
 
     No switch: each form was refused before. No new hatch.
 
-    **Not built, and still refused by name:** 3D, 1D and array views (but see
-    step 102), multisampled and cube texture views; null ones, and a buffer's
-    view through method 18 (125 of its 251 calls), which are served since
-    steps 122 and 118;
-    block-compressed formats, as no streamed texel reaches a host texture yet
-    (ten since step 89); a state per mip level (a barrier on a part of a
+    **Not built, and still refused by name:** 3D, 1D and array views (but
+    see step 102), multisampled and cube texture views (a cube's is made
+    since step 131); null ones, and a buffer's view through method 18 (125
+    of its 251 calls), which are served since steps 122 and 118;
+    block-compressed formats, as no streamed texel reaches a host texture
+    yet (ten since step 89); a state per mip level (a barrier on a part of a
     resource, `Unresolved::Range`); layout 0x1f. A sampled depth texture
     always counts as a placeholder, as what a draw writes to depth is not
     kept.
@@ -9886,11 +9886,11 @@ compute, and drawn from what the waves exported.
      for true and dropped the stop at a NaN in a 1D image's coordinate.
 
      Left out, and refused by name as before: an `image_sample` or
-     `image_sample_b` of a 1D image (21 shaders) or a 3D one (14; both built in
-     step 110), a gather of an array (5), and a cube, a 1D array and a
-     multisampled image. A texture the title streams (step 89) is loaded for a
-     2D image alone. A store to a 3D image must be to all the slices of its
-     level, as Direct3D's views may name fewer and the T# cannot.
+     `image_sample_b` of a 1D image (21 shaders) or a 3D one (14; both built
+     in step 110), a gather of an array (5), and a cube (step 131), a 1D array
+     and a multisampled image. A texture the title streams (step 89) is loaded
+     for a 2D image alone. A store to a 3D image must be to all the slices of
+     its level, as Direct3D's views may name fewer and the T# cannot.
 
      **Proof:** unit tests without the game: each shape's coordinates in a run
      of VGPRs and each named, its edges, its levels and its filter; the layer
@@ -10326,8 +10326,9 @@ compute, and drawn from what the waves exported.
 
      Left out, and refused by name as before: a compare at a given level, with
      a bias, a footprint, an offset or a clamp, and a gather of one; a compare
-     of a 1D or cube image; an S# that clamps to a border, which a shadow
-     lookup may ask for; and an image of another format than the two.
+     of a 1D or cube image (a cube's by an instruction that names an array runs
+     since step 131); an S# that clamps to a border, which a shadow lookup may
+     ask for; and an image of another format than the two.
 
      **Proof:** unit tests without the game: where the reference and the
      coordinates come from, in a run of VGPRs and each named; each compare
@@ -10491,9 +10492,10 @@ compute, and drawn from what the waves exported.
        says, the entries' texts do (`ANACONDA_HLSL_DUMP`);
      - why images are `not given`, on the `resolve:` lines, which hold each
        T#'s steps: null views (heap indexes 0 to 9) are likely (given since
-       step 122, but for a cube's at index 2). Each image of a description is
-       logged once, with its first reason, though its index may change at each
-       draw: a later reason is not seen, and the lines are no count of draws;
+       step 122, a cube's at index 2 since step 131). Each image of a
+       description is logged once, with its first reason, though its index may
+       change at each draw: a later reason is not seen, and the lines are no
+       count of draws;
      - the 54 descriptions of method 61;
      - `T#s N totalling T ms, longest L ms` in the `[measure] replay:` line:
        the time to find and read the T#s alone, without the textures' loading
@@ -10962,10 +10964,10 @@ compute, and drawn from what the waves exported.
      No switch and no new hatch: each view was refused before and none is
      approximated. No shader's text changes.
 
-     **Still refused, by name:** a view of no resource (until step 122); a cube
-     and a multisampled view; another mapping; a typed buffer of a packed or
-     scaled format (step 119), an sRGB or a B8G8R8A8 one; a resource in host
-     memory.
+     **Still refused, by name:** a view of no resource (until step 122); a
+     cube (until step 131) and a multisampled view; another mapping; a typed
+     buffer of a packed or scaled format (step 119), an sRGB or a B8G8R8A8
+     one; a resource in host memory.
 
      **Proof:** unit tests without the game: each of the 18 logged forms makes
      its record; each other form is refused, also a first element whose bytes
@@ -11013,8 +11015,8 @@ compute, and drawn from what the waves exported.
      reads.
 
      Left out, and refused by name as before: a store of 16-bit data, the
-     other gathers, and a gather of a cube. `image_gather4_l` and its form with
-     an offset still give the assumed far depth of step 24.
+     other gathers, and a gather of a cube (step 131). `image_gather4_l` and
+     its form with an offset still give the assumed far depth of step 24.
 
      **Proof:** unit tests without the game: each access's words against an
      assembler's; the texels of every offset in both address modes, for
@@ -11025,7 +11027,8 @@ compute, and drawn from what the waves exported.
      software adapter in a container, waves of 64 and of 32 lanes leave the
      interpreter's bits for each of these reads, and a read of 16 bits for an
      image of single floats too. Each rule was seen failing when taken out, on
-     both sides. Not yet run on WARP. Not run in the game or on a real card.
+     both sides. The same tests pass on WARP in Windows CI. Not run in the game
+     or on a real card.
 
      **To read from the next run:** no `image_gather4_lz_o`, and no image read
      with `d16`, may be left in the `survey:` lines; and what those programs
@@ -11066,8 +11069,8 @@ compute, and drawn from what the waves exported.
      test waves hold. On a software adapter in a container, every program of
      the corpus that holds one leaves the interpreter's bits, in whole waves
      of both sizes and in lanes alone. Each rule was seen failing when taken
-     out, on both sides. Not yet run on WARP. Not run in the game or on a real
-     card.
+     out, on both sides. The same tests pass on WARP in Windows CI. Not run in
+     the game or on a real card.
 
      **To read from the next run:** none of these opcodes may be left in the
      `survey:` lines; what those programs stop at next; and the count of the
@@ -11143,11 +11146,11 @@ compute, and drawn from what the waves exported.
      and no other. No pinned digest did.
 
      **Still refused, by name:** a cube's null view (heap index 2), as no T#
-     of a cube is made; a 1D array's and a multisampled one's; another
-     mapping; eight zero dwords as a T#; an atomic and a depth compare through
-     a null T#; through a null buffer, an atomic that
-     returns a value (`ATOMIC_RETURN`) and a typed store of two channels or
-     more whose format is the instruction's (`STORE_SELECT`).
+     of a cube is made (until step 131); a 1D array's and a multisampled
+     one's; another mapping; eight zero dwords as a T#; an atomic and a depth
+     compare through a null T#; through a null buffer, an atomic that returns
+     a value (`ATOMIC_RETURN`) and a typed store of two channels or more whose
+     format is the instruction's (`STORE_SELECT`).
 
      **Proof:** unit tests without the game: each descriptor against dwords
      written out a second time, and each of its 256 bits changed in turn is no
@@ -11173,12 +11176,13 @@ compute, and drawn from what the waves exported.
 
      **To read from the next run:** at frame 0 nine lines of a view made that
      hold `null view of` a shape or a buffer, and one refused call of method
-     18, with "no resource" and dimension 9; after them four lines of real
-     views by each of methods 18 and 19; no `resolve:` line of an image not
-     given whose T# came from heap index 0 to 9, but from 2; what program 2185
-     stops at next, if at anything; a stop of "an image descriptor other than
-     an image of the instruction's shape" in a program with an image's atomic
-     or a depth compare, which may be of a null view.
+     18, with "no resource" and dimension 9 (ten and none since step 131);
+     after them four lines of real views by each of methods 18 and 19; no
+     `resolve:` line of an image not given whose T# came from heap index 0 to
+     9 (from 2 neither, since step 131); what program 2185 stops at next, if
+     at anything; a stop of "an image descriptor other than an image of the
+     instruction's shape" in a program with an image's atomic or a depth
+     compare, which may be of a null view.
 
 123. Built, a table of learned commits for wide compute entries. The cull
      programs (653, 654, 655, 657 and 659 of run 334) load through buffer
@@ -11429,9 +11433,9 @@ compute, and drawn from what the waves exported.
      or a stopped vertex would have stored; the tables and T#s the host reads
      as it replays, which are read before a storing draw of the same execute
      has run; and an argument stored through one view of a pool page and read
-     through another, as with a dispatch's. The survey (§10) still lists the store among what stops a
-     vertex program, and the draw's entry line says `stores`, or why the store
-     was not followed.
+     through another, as with a dispatch's. The survey (§10) still lists the
+     store among what stops a vertex program, and the draw's entry line says
+     `stores`, or why the store was not followed.
 
      **Proof:** unit tests without the game: which writes run in a vertex's
      wave and which stop by name; which programs are lowered again, and what
@@ -11439,20 +11443,99 @@ compute, and drawn from what the waves exported.
      a buffer, through a select and a sum, and back to each descriptor it may
      come from; the regions a storing draw is given and their order; an
      argument read after a wait that replay did not ask for; the count; and
-     that the packing check (§6) sees a dword that differs alone. On a software
-     adapter in a container, drawn vertices leave the interpreter's dwords in
-     the region they are given to write, whichever it is, and no other changes;
-     and through the resolver a draw's vertices store to the buffer their table
-     names, and through a V# that only such a buffer holds; a later draw
-     fetches them as its vertices, later dispatches add to them and run the
-     groups they say, and a second storing draw reads them; and a buffer in no
-     held commit, or whose view was not served, stops the vertices alone. Each
-     rule was seen failing when taken out, but the two barriers around a
-     storing draw, which no software adapter needs. Not yet run on WARP, in the
-     game or on a real card.
+     that the packing check (§6) sees a dword that differs alone. On a
+     software adapter in a container, drawn vertices leave the interpreter's
+     dwords in the region they are given to write, whichever it is, and no
+     other changes; and through the resolver a draw's vertices store to the
+     buffer their table names, and through a V# that only such a buffer holds;
+     a later draw fetches them as its vertices, later dispatches add to them
+     and run the groups they say, and a second storing draw reads them; and a
+     buffer in no held commit, or whose view was not served, stops the
+     vertices alone. Each rule was seen failing when taken out, but the two
+     barriers around a storing draw, which no software adapter needs. The same
+     tests pass on WARP in Windows CI. Not run in the game or on a real card.
 
      **To read from the next run:** the count of `VertexStoreAssumed`; the
      lines `what its vertices store to is not given`, by reason; the draw
      entries' `store not followed`; how many of the 449 descriptions still get
      no host pipeline; and whether `IndirectFlush` rises with no dispatch
      before the wait.
+
+131. Built, cube maps: their views, which were refused, so that their
+     descriptors kept the link of the title's free list, and the reads of them
+     by the image instructions that name an array. 254 of the scene's compute
+     programs declare a cube, nearly all of them the many-variant lighting
+     programs of its passes 7 and 10. No image instruction of a cube's own
+     dimension is in the 4,865 shaders of run 82's survey.
+
+     **The views.** The one of no resource (heap index 2 in run 334) is the
+     null one of a 2D array: its texels are all 0, so no access tells the two
+     apart. That of a cube's texture, or of an array of cubes, gets the T# it
+     has on the console: the one of the array of its faces, six a cube, but for
+     its type (11). Whole cubes of square faces alone are taken. To the host it
+     is the view of that array (`shader_view::sampled`), and no store is given
+     one.
+
+     **The reads.** A load names a face's layer as it does an array's. A
+     sample, a compare and a gather name it by 8 times the cube and the face,
+     and a place on the face by an x and a y from 1 to 2, as AMD's guide and its
+     article on cubes give it, and two open drivers write it. Both sides work
+     out the place in the array of the faces from that
+     (`anaconda_wave::image::on_face`, and `image_on_face` in the lowered
+     text), which is then read as any array is.
+
+     **A guess that checks itself.** The documents say all that of an
+     instruction of a cube's dimension. What one of an array's dimension does
+     with a cube's T# is in none of them, and the title's programs hold that
+     one. It is taken that the T# decides. If that were wrong, x and y would run
+     from 0 to 1, so a place that is on no face stops its wave by name
+     (`CUBE_COORDINATE`) and the run says so.
+
+     **One approximation.** Past a face's edge a blend or a gather takes the
+     texel at the edge. That is what the S#'s bit `DISABLE_CUBE_WRAP` asks for;
+     without it the console goes on with the next face's texels, so a seam may
+     show where two faces meet. It is counted by `Hatch::ShaderApproximate`, as
+     every image access is. The sampler's own clamps are not looked at past the
+     check of what runs. No switch and no new hatch. The text of every program
+     that reads an array changed, so its host shader is compiled once more.
+
+     **A count that was missing.** In a run only draws counted
+     `Hatch::ShaderApproximate`, each of them for its launch SGPRs. Now each
+     made dispatch of a program that holds an instruction whose result is not
+     established counts it too (`MadeDispatch::approximate`). Every store and
+     every image access is one, so nearly each dispatch does, and the count
+     rises by about as many.
+
+     **Still refused, by name:** an instruction of a cube's dimension; a sample
+     of a cube that takes its level from its quad (`image_sample`,
+     `image_sample_b`), as two lanes may be on two faces; a store through a
+     cube's T#; a 1D array's and a multisampled view; a cube viewed at an
+     address (method 70).
+
+     **Proof:** unit tests without the game: the T#'s dwords against the
+     array's, of one cube, of two, and of one that starts at a later face; each
+     form that is not whole cubes of square faces is refused, a count of cubes
+     that wraps in 32 bits among them; the null views, through the vtable too,
+     and none of an unordered view, which cannot be of a cube;
+     `image_sample_lz`, `image_sample_l`, `image_sample_c_lz` and
+     `image_gather4_lz` of two cubes against the same of the array of their
+     faces; and each edge of the faces, the last place on it and the first past
+     it. The corpus has every read of an array it knows through two cubes' T#,
+     those of 16-bit coordinates, of a given level and moved by an offset among
+     them, which the lowered form and the interpreter agree on, and on a
+     software adapter in a container the text leaves the interpreter's bits in
+     waves of both sizes; there the resolver gives the T# the view of the array
+     of its faces, and only to a program that reads an array. The count is unit
+     tested from the program to the hatch. Each rule was seen failing when
+     taken out, but the lowered text's own look for a NaN in the third
+     coordinate: on that adapter the compare with 0 fails for one as well. Not
+     run on WARP, in the game or on a real card.
+
+     **To read from the next run:** stops at "a sample of a cube map at
+     coordinates on none of its faces". One means that the guess above is wrong
+     for that program, or that a lane's coordinate was a NaN or its cube past
+     the last. Dump it (`ANACONDA_DUMP_COMPUTE`) and read the constant added to
+     `v_cubesc_f32`'s result over `v_cubema_f32`'s: 1.5 means the guess holds.
+     Stops at "an image descriptor other than an image of the
+     instruction's shape" in a program that declares a cube; and a seam where a
+     lit surface goes from one face to the next.

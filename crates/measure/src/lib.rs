@@ -71,33 +71,34 @@ pub enum Hatch {
     PipelineMissing,
     /// A shader run in an approximate form (for example wave64 not exact).
     ///
-    /// A lowered shader counts it for float results that are not
-    /// established (`anaconda_shader::Lowered::approximations`): once
-    /// each time the outcome of a wave or of a draw is read, when the
-    /// program holds such an instruction, whether or not that wave ran
-    /// it. There are six kinds. A result that rounds assumes the console
-    /// rounds to nearest even; that count goes when the program resource
-    /// register, which holds the float mode, reaches the launch. A
-    /// half float converted, packed, summed, compared and the like assumes
-    /// that the console keeps half denormals, and a converted one that it
-    /// keeps a NaN's payload; that count goes when that
-    /// register does and a captured run shows the console's half NaNs. A
-    /// result with an output modifier assumes that single denormals are
-    /// flushed and the IEEE bit is clear, without which the console ignores
-    /// the modifier; that count goes with that register too. A
-    /// reciprocal, root, power of two or base-two logarithm runs as a
-    /// stand-in for the console's, which is within about one unit in the
-    /// last place (correctly rounded, but for `v_rsq_f32`, the reciprocal
-    /// of the rounded root, and `v_exp_f32` and `v_log_f32`, within 0.51
-    /// units), and so does each sine and cosine (within 0.51 units too; no
-    /// reference says how near the console's are); that
-    /// count goes when a captured run establishes the console's results. A
-    /// float made a byte of a dword (`v_cvt_pk_u8_f32`) is taken to round
+    /// A lowered shader counts it for float results that are not established
+    /// (`anaconda_shader::Lowered::approximations`): once each time the
+    /// outcome of a wave or of a draw is read, when the program holds such an
+    /// instruction, whether or not that wave ran it. In a run each made
+    /// dispatch of such a program counts it, and each made draw, whose launch
+    /// SGPRs are assumed too. There are six kinds. A result that rounds
+    /// assumes the console rounds to nearest even; that count goes when the
+    /// program resource register, which holds the float mode, reaches the
+    /// launch. A half float converted, packed, summed, compared and the like
+    /// assumes that the console keeps half denormals, and a converted one
+    /// that it keeps a NaN's payload; that count goes when that register does
+    /// and a captured run shows the console's half NaNs. A result with an
+    /// output modifier assumes that single denormals are flushed and the IEEE
+    /// bit is clear, without which the console ignores the modifier; that
+    /// count goes with that register too. A reciprocal, root, power of two or
+    /// base-two logarithm runs as a stand-in for the console's, which is
+    /// within about one unit in the last place (correctly rounded, but for
+    /// `v_rsq_f32`, the reciprocal of the rounded root, and `v_exp_f32` and
+    /// `v_log_f32`, within 0.51 units), and so does each sine and cosine
+    /// (within 0.51 units too; no reference says how near the console's are);
+    /// that count goes when a captured run establishes the console's results.
+    /// A float made a byte of a dword (`v_cvt_pk_u8_f32`) is taken to round
     /// toward zero and to be held to 0 to 255; that count goes when a
     /// captured run shows the console's bytes. A typed buffer load of 16 bits
     /// a result (`d16`) assumes how the console makes a wider one 16 bits: a
     /// float cut toward zero, a normalized value rounded to nearest, an
-    /// integer clamped; that count goes when a captured run shows its results.
+    /// integer clamped; that count goes when a captured run shows its
+    /// results.
     ///
     /// Every write whose result can hang on the lanes' order counts it too:
     /// a store or atomic to memory, an LDS write, and an LDS atomic that
@@ -109,7 +110,10 @@ pub enum Hatch {
     /// too, whatever the S#'s `PERF_Z` asks for), and its footprint
     /// gate, a gather's order of texels, a store's rounding, and what a
     /// load or store past an edge does are D3D's rules, not established on
-    /// the console; that goes when a captured run matches them.
+    /// the console; that goes when a captured run matches them. So is the
+    /// texel a sample of a cube map takes past a face's edge, which is that
+    /// face's and not the next one's (§12.4 step 131); that goes once the
+    /// filter crosses the edge.
     ///
     /// A program that reads its own address (`s_getpc_b64`) counts it too, as
     /// the address is a made one; that goes when the console's is known, or
@@ -405,10 +409,10 @@ pub enum Hatch {
     /// The host replayer submitted the work it had recorded so far in an
     /// execute and waited for it to run, so an indirect argument a made
     /// dispatch, or a made draw's vertices, may have written could be read
-    /// on the CPU (compute replay plan C6). A real wait, not a skipped one: it is counted because it
-    /// splits the execute's host work and costs frame time. Counted once
-    /// per wait. Removed by a host `ExecuteIndirect` (compute replay plan
-    /// C10), built only if the count costs frames.
+    /// on the CPU (compute replay plan C6). A real wait, not a skipped one:
+    /// it is counted because it splits the execute's host work and costs frame
+    /// time. Counted once per wait. Removed by a host `ExecuteIndirect`
+    /// (compute replay plan C10), built only if the count costs frames.
     IndirectFlush,
     /// A made indirect compute dispatch (compute replay plan C7), whose
     /// group counts were read from title memory in command order as three

@@ -742,6 +742,10 @@ pub struct Executed {
     /// `Hatch::ScalarLoadPastBoundZero`, docs/shader-draw-form.md §12.4
     /// step 32).
     pub dispatches_past_bound_zero: u64,
+    /// Made dispatches of a program that holds an instruction whose result is
+    /// not established (`MadeDispatch::approximate`,
+    /// `Hatch::ShaderApproximate`, docs/shader-draw-form.md §12.4 step 131).
+    pub dispatches_approximate: u64,
     /// Made dispatches of a program whose entry runs LDS instructions on
     /// an LDS of the assumed size (`MadeDispatch::lds_assumed`,
     /// `Hatch::LdsSizeAssumed`, docs/shader-draw-form.md §12.4 step 35).
@@ -1013,6 +1017,7 @@ impl Executed {
         self.dispatches_indirect_assumed = 0;
         self.dispatches_depth_assumed = 0;
         self.dispatches_past_bound_zero = 0;
+        self.dispatches_approximate = 0;
         self.dispatches_lds_assumed = 0;
         self.dispatches_placeholder = 0;
         self.dispatches_loaded = 0;
@@ -1370,6 +1375,9 @@ pub struct MadeDispatch {
     /// dword wholly past the bound (`Hatch::ScalarLoadPastBoundZero`, step
     /// 32).
     pub past_bound_zero: bool,
+    /// Whether it holds an instruction whose result is not established
+    /// (`Hatch::ShaderApproximate`, step 131).
+    pub approximate: bool,
     /// Whether it runs LDS instructions on an LDS of the assumed size
     /// (`Hatch::LdsSizeAssumed`, step 35).
     pub lds_assumed: bool,
@@ -2329,6 +2337,7 @@ fn dispatch(
             executed.dispatches_indirect_assumed += u64::from(indirect);
             executed.dispatches_depth_assumed += u64::from(made.depth_assumed);
             executed.dispatches_past_bound_zero += u64::from(made.past_bound_zero);
+            executed.dispatches_approximate += u64::from(made.approximate);
             executed.dispatches_lds_assumed += u64::from(made.lds_assumed);
             executed.dispatches_placeholder += u64::from(made.placeholder);
             executed.dispatches_loaded += u64::from(made.loaded);
@@ -6762,9 +6771,10 @@ mod tests {
                 executed.dispatches_placeholder,
                 executed.dispatches_loaded,
                 executed.dispatches_footprint_assumed,
+                executed.dispatches_approximate,
             ]
         };
-        for n in 0..6 {
+        for n in 0..7 {
             let made_dispatch = MadeDispatch {
                 depth_assumed: n == 0,
                 past_bound_zero: n == 1,
@@ -6772,6 +6782,7 @@ mod tests {
                 placeholder: n == 3,
                 loaded: n == 4,
                 footprint_assumed: n == 5,
+                approximate: n == 6,
             };
             let mut host = Fake {
                 made_dispatch,
@@ -6779,10 +6790,10 @@ mod tests {
             };
             let executed = replay(&[&r, &r], &mut host);
             assert_eq!(executed.dispatches_made, 2);
-            let mut once_each = [0; 6];
+            let mut once_each = [0; 7];
             once_each[n] = 2;
             assert_eq!(counted(executed), once_each, "{made_dispatch:?}");
-            assert_eq!(counted(executed.host_failed()), [0; 6]);
+            assert_eq!(counted(executed.host_failed()), [0; 7]);
             // A host that makes none refuses it: nothing ran.
             let mut host = Fake {
                 made_dispatch,
@@ -6790,7 +6801,7 @@ mod tests {
             };
             let refused = replay(&[&r], &mut host);
             assert_eq!(refused.dispatches_refused.of(Unresolved::Compute), 1);
-            assert_eq!(counted(refused), [0; 6]);
+            assert_eq!(counted(refused), [0; 7]);
         }
     }
 

@@ -13,14 +13,16 @@ use anaconda_shader::{
 use anaconda_wave::fetch::unorm8;
 use anaconda_wave::float::NAN;
 use anaconda_wave::image::{
-    Image, ImageSite, Shape, Texture, CHANNELS, COMPARED_FORMATS, DEPTH_COMPARE_EQUAL,
-    DEPTH_COMPARE_LESS, FORM, FORMAT_16_UNORM, FORMAT_8_8_8_8_UNORM, IMG_2D, INTEGER_FORMATS,
-    MIP_FILTER_LINEAR, MIP_FILTER_POINT, NOT_GIVEN, SAMPLER_FORM, SEL_0, SEL_1, SEL_X,
-    TEXTURE_SGPRS, TEX_CLAMP_LAST_TEXEL, TEX_WRAP, XY_FILTER_ANISO_BILINEAR, XY_FILTER_BILINEAR,
-    XY_FILTER_POINT, Z_FILTER_LINEAR, Z_FILTER_POINT,
+    Image, ImageSite, Shape, Texture, CHANNELS, COMPARED_FORMATS, CUBE_COORDINATE,
+    DEPTH_COMPARE_EQUAL, DEPTH_COMPARE_LESS, FORM, FORMAT_16_UNORM, FORMAT_8_8_8_8_UNORM, IMG_2D,
+    IMG_CUBE, INTEGER_FORMATS, MIP_FILTER_LINEAR, MIP_FILTER_POINT, NOT_GIVEN, SAMPLER_FORM, SEL_0,
+    SEL_1, SEL_X, TEXTURE_FORM, TEXTURE_SGPRS, TEX_CLAMP_LAST_TEXEL, TEX_WRAP,
+    XY_FILTER_ANISO_BILINEAR, XY_FILTER_BILINEAR, XY_FILTER_POINT, Z_FILTER_LINEAR, Z_FILTER_POINT,
 };
 use anaconda_wave::launch::LOD_FROM_QUAD;
 use anaconda_wave::{Error, Refusal, Wave64, LANES, QUAD_LANES};
+
+use address::{addressed, ADDRESSED};
 
 pub mod address;
 pub mod integer;
@@ -926,6 +928,11 @@ fn shaped_image(shape: Shape, levels: u32) -> Image {
         kind: shape.kind(),
         ..Texture::of(t_sharp())
     };
+    filled(t)
+}
+
+/// The image T# `t` names, of other numbers in each texel's channels.
+fn filled(t: Texture) -> Image {
     let sides = |base_level| Texture { base_level, ..t }.level_size();
     let count = (t.base_level..=t.last_level).map(|level| sides(level).iter().product::<u32>());
     let [width, height, depth] = t.level_size();
@@ -1045,6 +1052,98 @@ fn shaped_runs() -> Vec<(Vec<u32>, String, Wave64)> {
     runs
 }
 
+/// What the names of the worlds of [`cube_runs`] have, and of those in which a
+/// lane samples off the cubes' faces.
+const CUBES: &str = "two cubes";
+const OFF_FACES: &str = "off their faces";
+
+/// The runs [`check_cubes`] makes: each read of an array through the T# of two
+/// cubes, of one level and of three, by lanes all over their faces, and with
+/// one lane past each edge of them.
+fn cube_runs() -> Vec<(Vec<u32>, String, Wave64)> {
+    let accesses = SHAPED.iter().chain(&ADDRESSED).chain(&COMPARES);
+    let of_layers = accesses.filter(|(shape, _)| *shape == Shape::Layers);
+    let mut runs = Vec::new();
+    for (_, access) in of_layers.filter(|(_, access)| !access.name.contains("store")) {
+        let compares = access.name.contains("_c_");
+        let mut run = |levels: u32, name: &str, world| {
+            let name = format!("{}, {CUBES}, {levels} levels, {name}", access.name);
+            runs.push((access.program(), name, world));
+        };
+        for levels in [1, 3] {
+            let t = Texture {
+                depth: 2 + 12,
+                kind: IMG_CUBE,
+                ..Texture::of(shaped_image(Shape::Layers, levels).t)
+            };
+            let image = filled(Texture {
+                format: if compares {
+                    COMPARED_FORMATS[1]
+                } else {
+                    t.format
+                },
+                ..t
+            });
+            if !access.samples() {
+                // The last is a level, of a load that reads one.
+                let at = |lane| [lane % 5, lane / 5 % 3, lane % 13, lane % 4].map(|n| n as u32);
+                run(levels, "loaded", addressed(access, &image, [0; 4], at));
+                continue;
+            }
+            // Both ends of a face among them, and a third a little off a whole
+            // number; then a level or a reference.
+            let on_faces = |lane: usize| {
+                let across = |step: usize| 1.0 + (lane * step % 65) as f32 / 64.0;
+                let face = (lane / 6 % 2 * 8 + lane % 6) as f32 + (lane % 3) as f32 * 0.25 - 0.25;
+                [across(37), across(23), face, (lane * 5 % 8) as f32 * 0.25]
+            };
+            for (sampler, [clamps, limits, filters, last]) in &SHAPED_SAMPLERS[..3] {
+                let less = DEPTH_COMPARE_LESS << 12;
+                let clamps = clamps | if compares { less } else { 0 };
+                let s = [clamps, *limits, *filters, *last];
+                let world = |place: &dyn Fn(usize) -> [f32; 4]| {
+                    addressed(access, &image, s, |lane| place(lane).map(f32::to_bits))
+                };
+                run(levels, sampler, world(&on_faces));
+                if levels > 1 || access.derives() || *sampler != SHAPED_SAMPLERS[0].0 {
+                    continue;
+                }
+                // The nearest to each end, of a single float or of a half one.
+                let [before, past] = match access.name.ends_with(" a16") {
+                    true => [0x3f7f_e000, 0x4000_2000],
+                    false => [0x3f7f_ffff, 0x4000_0001],
+                };
+                for (axis, off) in [
+                    (0, f32::from_bits(before)),
+                    (1, f32::from_bits(past)),
+                    (0, -1.5),
+                    (1, f32::NAN),
+                    (2, 6.0),
+                    (2, 15.0),
+                    (2, 16.0),
+                    (2, -0.75),
+                    (2, f32::INFINITY),
+                    (2, f32::NAN),
+                ] {
+                    let one_off = |lane| {
+                        let mut place = on_faces(lane);
+                        if lane == LANES - 1 {
+                            place[axis] = off;
+                        }
+                        place
+                    };
+                    run(
+                        levels,
+                        &format!("{sampler}, {OFF_FACES}: {off} in coordinate {axis}"),
+                        world(&one_off),
+                    );
+                }
+            }
+        }
+    }
+    runs
+}
+
 /// The name of a store's world in which each quad's lanes are at texels of
 /// their own, inside the image.
 const ROW: &str = "a row";
@@ -1057,6 +1156,12 @@ const NAN_IN: &str = "a NaN in v";
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn check_shapes(wave: Wave, run: &mut Run) {
     check_runs(shaped_runs(), wave, run);
+}
+
+/// As [`check_images`], of the reads of cubes ([`cube_runs`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn check_cubes(wave: Wave, run: &mut Run) {
+    check_runs(cube_runs(), wave, run);
 }
 
 /// The depth compares, as [`SHAPED`]: each with its reference in v3.
@@ -1549,4 +1654,26 @@ fn an_access_of_another_shape_runs_or_stops_by_name() {
         }
     }
     assert!(ran > 100, "{ran}");
+}
+
+#[test]
+fn a_read_of_cubes_runs_or_stops_by_name() {
+    // What the WARP check compares, in waves of both sizes.
+    let mut ran = 0;
+    for (program, name, world) in cube_runs() {
+        for size in [Wave::Wave64, Wave::Wave32] {
+            let ends = outcomes(std::slice::from_ref(&program), &waves_of(&world, size));
+            let ended: Result<(), Refusal> = ends.into_iter().collect();
+            let want = if derives(&name) {
+                Err(TEXTURE_FORM)
+            } else if name.contains(OFF_FACES) {
+                Err(CUBE_COORDINATE)
+            } else {
+                ran += 1;
+                Ok(())
+            };
+            assert_eq!(ended, want, "{name}, {size:?}");
+        }
+    }
+    assert!(ran >= 52, "{ran}");
 }

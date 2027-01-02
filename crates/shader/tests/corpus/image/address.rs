@@ -264,13 +264,15 @@ const fn blended(filters: [u32; 2], more: u32) -> [u32; 4] {
     [clamps | more, limits | 0xfff << 12, filters, last]
 }
 
-/// The half float nearest `value`, which has no more than an exponent of
-/// one, or a NaN.
+/// The half float nearest `value`, which is no more than the largest one, or
+/// the infinity or a NaN.
 fn half(value: f32) -> u32 {
     let bits = value.to_bits();
     let magnitude = match value.is_nan() {
         true => 0x7e00,
-        false => (((bits & 0x7fff_ffff) + 0x1000) >> 13).saturating_sub(112 << 10),
+        false => (((bits & 0x7fff_ffff) + 0x1000) >> 13)
+            .saturating_sub(112 << 10)
+            .min(0x7c00),
     };
     bits >> 16 & 0x8000 | magnitude
 }

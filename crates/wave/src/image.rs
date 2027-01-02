@@ -67,6 +67,16 @@
 //! its sub-texel grid and rounds its weights is not established, so a
 //! shader holding a sample is counted as approximate by the lowering.
 //!
+//! A cube map's T# ([`IMG_CUBE`]) is read as the 2D array of its faces, by an
+//! instruction that names an array: a load by the layer `6 * cube + face`, a
+//! sample by `8 * cube + face` and an x and a y from 1.0 to 2.0 across the face
+//! ([`on_face`]; the RDNA 2 ISA guide's tables 42 and 43 and AMD's article on
+//! cubes, CREDITS.md). That a cube's T# is read so by an instruction of that
+//! shape is in no document, so a sample at anything else is refused
+//! ([`CUBE_COORDINATE`]). Past a face's edge the texel at the edge is taken,
+//! as the S#'s `DISABLE_CUBE_WRAP` asks for; without it the console blends with
+//! the next face, which the count of the access as approximate covers.
+//!
 //! `image_load`, `image_sample_lz` and `image_gather4_lz` read the T#'s
 //! base level, however many follow it: the RDNA 2 ISA guide has a load
 //! read the largest level of the view, which its T# table names the base
@@ -233,6 +243,10 @@ pub const SAMPLER_FORM: Refusal = Refusal::Unestablished(
 // a program is seen to.
 pub const LEVELS: Refusal =
     Refusal::Unestablished("an image store or atomic to an image of more than one level");
+/// What it gives a sample, a compare or a gather through a cube map's T# at
+/// coordinates that are on no face of it ([`on_face`]).
+pub const CUBE_COORDINATE: Refusal =
+    Refusal::Unestablished("a sample of a cube map at coordinates on none of its faces");
 /// What it gives an access with a lane active when the wave holds no
 /// image for the T# words named, or one whose sides are not those of the
 /// T#'s level.
@@ -555,6 +569,13 @@ pub const LEVEL_MOVED: [(usize, u32); 2] = [
 
 /// `SQ_RSRC_IMG_2D`.
 pub const IMG_2D: u32 = 9;
+/// `SQ_RSRC_IMG_CUBE`, the type of a cube map's T#: its layers are its faces.
+pub const IMG_CUBE: u32 = 11;
+/// The faces of a cube.
+pub const CUBE_FACES: u32 = 6;
+/// What a sample names the faces of one cube by: its place among them times
+/// this, and the face.
+pub const CUBE_STEP: u32 = 8;
 /// `SQ_SEL_0`.
 pub const SEL_0: u32 = 0;
 /// `SQ_SEL_1`.
@@ -832,9 +853,13 @@ impl Texture {
         }
     }
 
-    /// Its shape; `None` for a type that is not run.
+    /// Its shape, a cube map's the array of its faces; `None` for a type that
+    /// is not run.
     pub fn shape(&self) -> Option<Shape> {
-        Shape::of_kind(self.kind)
+        match self.kind {
+            IMG_CUBE => Some(Shape::Layers),
+            kind => Shape::of_kind(kind),
+        }
     }
 
     /// The width, height and depth of the base level, each halved per level
@@ -867,7 +892,8 @@ impl Texture {
 
     /// Why `op` of an image of shape `shape` through this T# is not run:
     /// [`TEXTURE_FORM`], for a T# of another shape too, and for a sample one
-    /// of an integer format; for a store or an atomic also
+    /// of an integer format; for a store, an atomic or a sample by a footprint
+    /// also for a cube map's; for a store or an atomic also
     /// [`LEVELS`] for more than one level, [`TEXTURE_FORM`] for a format of
     /// none of [`STORED_FORMATS`], or for an atomic another than
     /// [`FORMAT_32_UINT`], and [`store::STORE_SELECT`] unless the
@@ -882,6 +908,10 @@ impl Texture {
             || !read
             || !self.dst_sel.iter().all(named)
             || self.last_level < self.base_level
+            // shortcut: no footprint, which a quad over two faces has none of,
+            // and no write, which D3D has no view of a cube for; run either
+            // when a program is seen to stop here.
+            || self.kind == IMG_CUBE && (op.derives() || op.writes())
         {
             return Err(TEXTURE_FORM);
         }
@@ -1553,6 +1583,25 @@ pub fn layer(coord: u32, layers: u32) -> Result<u32, Refusal> {
     Ok(named.clamp(0.0, (layers - 1) as f32) as u32)
 }
 
+/// Where in the array of its `faces` a sample of a cube map at `place` reads:
+/// x and y from 0.0 to 1.0 across the face, and its layer; or
+/// [`CUBE_COORDINATE`]. The third is rounded as [`layer`] rounds one.
+pub fn on_face(place: Place, faces: u32) -> Result<Place, Refusal> {
+    let [x, y, named] = place.map(f32::from_bits);
+    let named = named.round_ties_even();
+    let most = (faces / CUBE_FACES * CUBE_STEP) as f32;
+    // A NaN is in no range.
+    if !([x, y].iter().all(|at| (1.0..=2.0).contains(at)) && (0.0..most).contains(&named)) {
+        return Err(CUBE_COORDINATE);
+    }
+    let (cube, face) = (named as u32 / CUBE_STEP, named as u32 % CUBE_STEP);
+    if face >= CUBE_FACES {
+        return Err(CUBE_COORDINATE);
+    }
+    let layer = cube * CUBE_FACES + face;
+    Ok([x - 1.0, y - 1.0, layer as f32].map(f32::to_bits))
+}
+
 /// The bits of fraction a bilinear weight is snapped to: those the D3D11.3
 /// functional spec asks of texel addressing (§7.18.16.1,
 /// `D3D11_SUBTEXEL_FRACTIONAL_BIT_COUNT`).
@@ -2125,7 +2174,7 @@ impl Wave64 {
         if by_pixels && self.exec & !self.covered != 0 {
             return Err(launch::HELPER_STORE);
         }
-        let sampling = match access.sampler {
+        let mut sampling = match access.sampler {
             None => None,
             Some(at) => {
                 let sampler = Sampler::of(std::array::from_fn(|i| self.sgprs[at + i]));
@@ -2143,6 +2192,10 @@ impl Wave64 {
             return Err(SAMPLER_FORM);
         }
         let size = image.size(0);
+        let of_faces = texture.kind == IMG_CUBE && access.op.samples();
+        if let (true, Some((sampler, _))) = (of_faces, &mut sampling) {
+            sampler.clamp = [TEX_CLAMP_LAST_TEXEL; MOST_COORDINATES];
+        }
         let last = texture.last_level - texture.base_level;
         let held = image.texels.len() as u64;
         let base_alone = !access.op.takes_levels() && held == image.texels_of(1);
@@ -2156,7 +2209,10 @@ impl Wave64 {
         }
         let mut written = Vec::new();
         for lane in (0..LANES).filter(|lane| self.exec >> lane & 1 == 1) {
-            let place = self.place(&access, lane);
+            let mut place = self.place(&access, lane);
+            if of_faces {
+                place = on_face(place, size[2])?;
+            }
             let results: Vec<u32> = match sampling {
                 Some((sampler, _)) if access.op == ImageOp::GatherZero => {
                     let over = access.offset.map(|reg| offsets(self.vgpr(reg, lane)));

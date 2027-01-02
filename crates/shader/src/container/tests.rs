@@ -1581,7 +1581,11 @@ fn a_compute_program_of_one_wave_a_group_gets_its_entry() {
     assert_eq!(made.stop_names, crate::draw_stop_names(lowered.stops()));
     assert_eq!(made.wave_dwords, lowered.layout.wave_dwords());
     assert_eq!(made.waves_a_group, 1);
-    assert!(!made.lds_assumed);
+    assert!(!made.lds_assumed && !made.approximate);
+    // An instruction whose result is not established (step 131):
+    // `s_getpc_b64 s[0:1]`.
+    let own_address = compute_container(&[0xbe80_1f00, ENDPGM], &one_wave);
+    assert!(entry_as_refused(&own_address).unwrap().approximate);
     assert!(made.shape_image.is_empty(), "small tables stay in the text");
     assert_eq!(made.shape_rows, 0);
     // The filled record's ten user SGPRs and its one row, a root view.

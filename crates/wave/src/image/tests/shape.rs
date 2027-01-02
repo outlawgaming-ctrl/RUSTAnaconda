@@ -1,4 +1,4 @@
-//! Images of other shapes than 2D: 1D, 3D and 2D arrays.
+//! Images of other shapes than 2D: 1D, 3D, 2D arrays and the faces of cubes.
 
 use super::*;
 
@@ -474,11 +474,144 @@ fn an_image_is_read_only_as_the_shape_its_descriptor_has() {
             assert_eq!(got.err(), want, "{held:?} as {named:?}");
         }
     }
-    // A cube map's.
-    let mut image = image_of(Shape::Layers);
-    image.t[3] = image.t[3] & !(0xf << 28) | 11 << 28;
-    let wave = given(wave_of(Shape::Layers, CLAMPED, |_| [0; 3]), image);
-    refused(wave, ZERO_ARRAY, TEXTURE_FORM, "a cube map");
+    // A cube map's is an array's alone.
+    for (_, line) in shapes.into_iter().filter(|(of, _)| *of != Shape::Layers) {
+        refused(
+            of_cubes(CLAMPED, |_| [1.5, 1.5, 0.0]),
+            line,
+            TEXTURE_FORM,
+            line.0,
+        );
+    }
+}
+
+/// Two cubes of [`image_of`]'s faces, the layers 2 to 13 of an array.
+pub(super) fn cubes() -> Image {
+    let array = image_of(Shape::Layers);
+    let t = Texture {
+        depth: 2 + 12,
+        kind: 11,
+        ..Texture::of(array.t)
+    };
+    let texels = [4, 2].into_iter().zip(0..).flat_map(|(side, level)| {
+        let places =
+            (0..side * side * 12).map(move |n| [n % side, n / side % side, n / side / side]);
+        places.map(move |place| [value(level, place).to_bits(); CHANNELS])
+    });
+    Image {
+        t: t.words(),
+        depth: 12,
+        texels: texels.collect(),
+        ..array
+    }
+}
+
+/// A wave of [`cubes`] and `s`, lane `l`'s VGPRs from v0 on holding
+/// `address(l)`.
+fn of_cubes<const N: usize>(s: [u32; 4], address: impl Fn(usize) -> [f32; N]) -> Wave64 {
+    let address = |lane| address(lane).map(f32::to_bits);
+    given(wave_of(Shape::Layers, s, address), cubes())
+}
+
+#[test]
+fn a_cube_maps_sample_is_that_of_the_array_of_its_faces_held_to_each() {
+    let gather: Line = (
+        "image_gather4_lz v[4:7], v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D_ARRAY",
+        &[0xf11c0128, 0x00820400],
+    );
+    // Each face of each cube at its first and last place and some between.
+    let on_face = |lane: usize| {
+        let (cube, face) = (lane / 6 % 2, lane % 6);
+        let across = [0, 1, 7, 32, 40, 63, 64].map(|at| at as f32 / 64.0);
+        let [x, y] = [across[lane % 7], across[lane / 7 % 7]];
+        ([x, y], cube, face)
+    };
+    // A wrapped S# wraps no sample round a face, and one of point filters.
+    let mut wrapped = CLAMPED;
+    wrapped[0] = 0;
+    let mut points = wrapped;
+    points[2] = 1 << 26;
+    for s in [CLAMPED, wrapped, points] {
+        for (line, of, level) in [(ZERO_ARRAY, 1, 0), (LEVELS[2].1, 1, 1), (gather, 4, 0)] {
+            let mut cube = of_cubes(s, |lane| {
+                let ([x, y], cube, face) = on_face(lane);
+                // The third is rounded, and the level is of `LEVELS` alone.
+                let aside = [0.0, 0.25, -0.25][lane % 3];
+                [x + 1.0, y + 1.0, (8 * cube + face) as f32 + aside, 1.0]
+            });
+            let clamped = [CLAMPED[0], s[1], s[2], s[3]];
+            let mut array = of_cubes(clamped, |lane| {
+                let ([x, y], cube, face) = on_face(lane);
+                [x, y, (6 * cube + face) as f32, 1.0]
+            });
+            let t = Texture {
+                kind: 13,
+                ..Texture::of(cubes().t)
+            };
+            array.images[0].t = t.words();
+            array.sgprs[T_SGPR..T_SGPR + 8].copy_from_slice(&t.words());
+            for wave in [&mut cube, &mut array] {
+                wave.exec = u64::MAX;
+                run(wave, line).unwrap();
+            }
+            let of = (4..4 + of).flat_map(|reg| (0..LANES).map(move |lane| (reg, lane)));
+            for (reg, lane) in of {
+                let [got, want] = [&cube, &array].map(|wave| f32::from_bits(wave.vgpr(reg, lane)));
+                assert_eq!(got, want, "{}, v{reg}, lane {lane}, {s:x?}", line.0);
+                let (_, cube, face) = on_face(lane);
+                let layer = (want - value(level, [0; 3])) as usize / 100;
+                assert_eq!(layer, 6 * cube + face, "{}, lane {lane}", line.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cube_maps_sample_off_its_faces_stops_by_name_and_a_load_names_a_face_by_six_a_cube() {
+    let past = f32::from_bits(0x4000_0001);
+    let before = f32::from_bits(0x3f7f_ffff);
+    let middle = 1.625;
+    for (place, face) in [
+        ([1.0, 1.0, 0.0], Some([0.0, 0.0, 0.0])),
+        ([2.0, 2.0, 13.0], Some([3.0, 3.0, 11.0])),
+        ([middle, middle, -0.5], Some([2.0, 2.0, 0.0])),
+        ([middle, middle, 5.5], None),
+        ([middle, middle, 6.0], None),
+        ([middle, middle, 7.5], Some([2.0, 2.0, 6.0])),
+        ([middle, middle, 15.0], None),
+        // One cube past the last, and one before the first.
+        ([middle, middle, 16.0], None),
+        ([middle, middle, -0.75], None),
+        ([middle, middle, f32::INFINITY], None),
+        ([middle, middle, f32::NAN], None),
+        ([before, middle, 0.0], None),
+        ([middle, before, 0.0], None),
+        ([past, middle, 0.0], None),
+        ([middle, past, 0.0], None),
+        ([f32::NAN, middle, 0.0], None),
+        ([middle, f32::NAN, 0.0], None),
+        ([-middle, middle, 0.0], None),
+    ] {
+        let mut wave = of_cubes(CLAMPED, |_| place);
+        let Some([x, y, layer]) = face else {
+            refused(wave, ZERO_ARRAY, CUBE_COORDINATE, &format!("{place:?}"));
+            continue;
+        };
+        run(&mut wave, ZERO_ARRAY).unwrap();
+        assert_eq!(left(&wave, 0), 100.0 * layer + 10.0 * y + x, "{place:?}");
+    }
+    let (_, load) = LOADS[3];
+    for (layer, want) in [(0, 21.0), (5, 521.0), (6, 621.0), (11, 1121.0), (12, 0.0)] {
+        let mut wave = of_cubes(CLAMPED, |_| [1, 2, layer].map(f32::from_bits));
+        run(&mut wave, load).unwrap();
+        assert_eq!(left(&wave, 0), want, "layer {layer}");
+    }
+    // Neither a footprint nor a store.
+    let (_, store) = STORES[2];
+    for line in [SAMPLE_ARRAY, SAMPLE_B_ARRAY, store] {
+        let wave = of_cubes(CLAMPED, |_| [1.5, 1.5, 0.0, 0.0]);
+        refused(wave, line, TEXTURE_FORM, line.0);
+    }
 }
 
 #[test]
