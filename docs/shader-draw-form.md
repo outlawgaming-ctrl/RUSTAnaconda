@@ -2438,11 +2438,11 @@ level and the taps its footprint asks for.
   slice it names in the state the entry uses it in. A failure is
   logged once an image (`Said::ImageNotGiven`), and its view is a null one of
   that shape. An entry's views lie together in one shader-visible heap of
-  65,536 (shared with the tables of learned commits since step 123), used
-  anew each execute, and are bound as one table: at root
-  parameter 8 for a vertex entry (`VERTEX_IMAGE_ROOT`), 5 for a pixel entry
-  (`IMAGE_ROOT`), and 3 for a compute entry and a mesh pass's waves
-  (`COMPUTE_IMAGE_ROOT`). A compute or pixel entry that stores takes a second
+  65,536 (shared with dispatches' tables of learned commits since step 123;
+  those of draws lie past them, step 134), used anew each execute, and are
+  bound as one table: at root parameter 8 for a vertex entry
+  (`VERTEX_IMAGE_ROOT`), 5 for a pixel entry (`IMAGE_ROOT`), and 3 for a
+  compute entry and a mesh pass's waves (`COMPUTE_IMAGE_ROOT`). A compute or pixel entry that stores takes a second
   root signature, whose table has the 16 stored images too, null views where
   it has fewer. What runs after a draw that stored waits for its writes, as
   after a dispatch. The T# the host wrote for a view of no resource (§12.4
@@ -4586,9 +4586,10 @@ compute, and drawn from what the waves exported.
     slot plus one, from the rows `compute_writes` already parses, for
     every root parameter a table can be bound at, not only the seven
     whose write slots are kept), at
-    least eight and at most `SLOTS_READ_MOST`, 256 (8 KiB a table); a
-    program naming a slot past that is logged once and the slot stays
-    unread. The view heap's first records, graphics tables and a program
+    least eight and at most `SLOTS_READ_MOST`, 256 (8 KiB a table; 512
+    since step 135); a program naming a slot past that is logged once and
+    the slot stays unread. The view heap's first records, graphics tables
+    and a program
     with no entry keep eight. The read takes the longest readable prefix
     of whole descriptors (`TitlePages::read_prefix`), so a table near the
     end of its commit is read up to the end instead of being lost whole;
@@ -4630,7 +4631,7 @@ compute, and drawn from what the waves exported.
     and the heap's commit with whether it is all committed and whether,
     open, it takes unordered access. Nothing is opened for these lines.
     No switch and no hatch. Not measured: the queue now reads and copies
-    up to 256 descriptors a table at each execute; the
+    up to 256 descriptors a table (512 since step 135) at each execute; the
     `anaconda-measure` numbers before and after are owed from the next
     run. Expected: programs that were made and stopped
     may now be refused `Memory` `PastMost`, as more named buffers want
@@ -5644,20 +5645,20 @@ compute, and drawn from what the waves exported.
     jobs run in another order. Cost: no compile added; every other job
     waits longer by the wide jobs' total time.
     (b) The wide `mem_dword` keeps the last address that no region and no
-    learned commit (step 123) gave in a static (the last: a load wholly past
-    its bound still asks for its
-    dword). A stopped wave of a wide entry calls `report_miss()`: in
-    the one-wave form after `count_stop()`; in the grouped form, whose
-    waves share one thread and so the static, `missed_set` is cleared
-    before each wave's `run()` and the report made right after the run
-    that stopped, so a later wave's miss cannot overwrite it. The first
-    with a miss takes a flag
-    after the stop slots (`InterlockedCompareExchange`) and writes the
-    address's halves after it (`MISS_DWORDS`, 3). Every other entry's
-    text is unchanged, its pinned digests too; the wide entry's driver
-    cache goes cold once. The host takes a report only when a stop slot
-    of a load not given counted (`not_given_stop_slots`), looks up the
-    held commit there with its lock let go, and keeps up to 256
+    learned commit (step 123) gave in a static (the last: a load wholly
+    past its bound still asks for its dword; since step 134 the first of a
+    step that is in its bound). A stopped wave of a wide entry calls
+    `report_miss()`: in the one-wave form after `count_stop()`; in the
+    grouped form, whose waves share one thread and so the static,
+    `missed_set` is cleared before each wave's `run()` (since step 134
+    inside it, at each step) and the report made right after the run that
+    stopped, so a later wave's miss cannot overwrite it. The first with a
+    miss takes a flag after the stop slots (`InterlockedCompareExchange`)
+    and writes the address's halves after it (`MISS_DWORDS`, 3). Every
+    other entry's text is unchanged, its pinned digests too; the wide
+    entry's driver cache goes cold once. The host takes a report only when
+    a stop slot of a load not given counted (`not_given_stop_slots`), looks
+    up the held commit there with its lock let go, and keeps up to 256
     commits a program, four before step 123 and still where FXC compiled
     its entry (`LearnedCommits`, oldest out). Not learned: not
     dword-aligned, a high half of 0, inside a region or learned commit
@@ -5716,7 +5717,8 @@ compute, and drawn from what the waves exported.
     the next is given the commit and stores; with the switch it stops
     both times) is compiled for Windows but not run here; no WARP test
     covers the grouped form's report (its text is unit tested: cleared
-    before each run, reported before the next). No unaligned-load
+    before each run, since step 134 at each step of it, and reported before
+    the next). No unaligned-load
     test: a misaligned scalar load stops as `SCALAR_UNALIGNED`, whose
     report the host does not take. The HLSL was compiled by no FXC or
     DXC here.
@@ -6669,7 +6671,8 @@ compute, and drawn from what the waves exported.
     `[graphics] queue tile mappings:` line, and `PageMappingNotTiled`
     equal to the calls served.
     (67.5, first slice) Card-memory twins of title memory that only draws
-    read (and, since step 123, dispatches' tables of learned commits),
+    read (and, since step 123, dispatches' tables of learned commits, since
+    134 draws' too),
     behind `ANACONDA_VRAM_TWINS` (`Kind::Compare`, off; default on
     and deleted at 67.7, in design step 9; design §2.2, §2.5). A held
     region that is a plain commit, write-watched, read by a draw (memory,
@@ -8352,13 +8355,14 @@ compute, and drawn from what the waves exported.
       590 draws and dispatches together, and run 334's scene frames refuse
       some 780 an execute which the steps after 79 begin to make, so it is
       8 MiB too (proposed): past it a draw is refused as a dispatch is.
-    - A dispatch's blocks are one piece of the ring, 560 bytes a pass or 624
-      on a wide entry (`compute_pass_launches`; with step 87, and 40 more an
-      image once for all its passes; since step 123 a wide one takes 12 more
-      a pass for each commit of its table), so one refused for room in
-      it takes none and a smaller one after it may still fit. 33 dispatches
-      of 450 passes fit in an execute, 29 on a wide entry without a learned
-      commit, and 5 with 256 of them.
+    - A dispatch's blocks are one piece of the ring, 560 bytes a pass or 640
+      on a wide entry (624 until step 134; `compute_pass_launches`; with
+      step 87, and 40 more an image once for all its passes; since step 123
+      a wide one takes 12 more a pass for each commit of its table after
+      the first), so one refused for room in it takes none and a smaller
+      one after it may still fit. 33 dispatches of 450 passes fit in an
+      execute, 29 on a wide entry without a learned commit, and 5 with 256
+      of them.
     - One dispatch runs at most 1,024 passes, 131,072 groups
       (`COMPUTE_GROUPS_MAX`, proposed), and a host list holds at most as
       many: a dispatch that would pass it starts a new list
@@ -8653,7 +8657,8 @@ compute, and drawn from what the waves exported.
     buffers more, so an entry of three, as a compute program starts with,
     would be compiled, found short and compiled again. The waves
     have a lowering (`lower_mesh`), a prelude text (`regions_read.hlsl`) and a
-    root signature (`mesh_root_signature`, 21 of 64 dwords) of their own.
+    root signature (`mesh_root_signature`, 21 of 64 dwords, 26 since step
+    134) of their own.
     The texts of plain draws, of the assembly and pixel entries and of every
     compute entry are the old ones, byte for byte (step 93 gives some vertex
     and pixel entries this form). The waves' images (step
@@ -8730,20 +8735,20 @@ compute, and drawn from what the waves exported.
 
     **Limits.** Until step 93 the pixel entry of a mesh pipeline read the
     root view's region and the first table's only, and a read elsewhere
-    stopped its lane, counted. A slot whose view
-    creation the host did not serve is not known to the resolver, so a wave is
-    given the buffer the slot's bytes name. Mesh waves report no address at a
-    stop, so they learn no commit as compute programs do (step 56). A heap
-    record is given no region of its own. A load through a launch SGPR left at
-    0 can still be answered by the commit of a later table, or of a buffer
-    below 4 GiB, when that commit's low half covers the offset: wrong bytes
-    with no stop, where before only the first two regions could give them. Only
-    `Hatch::MeshLaunchAssumed` covers it; the table commits of the logs read do
-    not reach a low half of 0. An entry whose shared functions' tables are past
-    the 62 KiB, two of 209 by step 77's estimate, keeps a function per
-    instruction and so takes about twice the code it had. Seven of those 11
-    descriptions stop earlier, at a load form with no model, and will still
-    stop there.
+    stopped its lane, counted. A slot whose view creation the host did not
+    serve is not known to the resolver, so a wave is given the buffer the
+    slot's bytes name. Until step 134 mesh waves reported no address at a
+    stop, so they learned no commit as compute programs do (step 56). A heap
+    record is given no region of its own. A load through a launch SGPR left
+    at 0 can still be answered by the commit of a later table, or of a
+    buffer below 4 GiB, when that commit's low half covers the offset: wrong
+    bytes with no stop, where before only the first two regions could give
+    them. Only `Hatch::MeshLaunchAssumed` covers it; the table commits of
+    the logs read do not reach a low half of 0. An entry whose shared
+    functions' tables are past the 62 KiB, two of 209 by step 77's estimate,
+    keeps a function per instruction and so takes about twice the code it
+    had. Seven of those 11 descriptions stop earlier, at a load form with no
+    model, and will still stop there.
 
     **Cost.** Every waves text and its launch block changed, so each misses
     the DXC folder and the driver's cache once. A region is a whole commit, so
@@ -9393,8 +9398,8 @@ compute, and drawn from what the waves exported.
     an SGPR each is given, read and counted once.
 
     **A second root signature** (`root_signature`): the old parameters and
-    six more root views, 28 of 64 dwords, for a pipeline with an entry of
-    eight regions. Every other pipeline keeps the old signature, and its
+    six more root views, 28 of 64 dwords (33 since step 134), for a pipeline
+    with an entry of eight regions. Every other pipeline keeps the old signature, and its
     draws the old launch block, text and path through the resolver but for
     one test.
 
@@ -10085,8 +10090,8 @@ compute, and drawn from what the waves exported.
        plain ones, two at most.
      - A buffer that a heap record names is read when a region given for
        something else holds it. No region is opened for it, and a wave that
-       reads it elsewhere stops, counted. Step 52 opens one for a dispatch, by
-       a walk too slow for each draw.
+       reads it elsewhere stops, counted, until step 134 at every draw.
+       Step 52 opens one for a dispatch, by a walk too slow for each draw.
      - A heap record whose view was made by a call the host does not serve
        still holds a free-list link. Read as a buffer's descriptor it bounds no
        bytes, so each load through it gives 0, and the wave runs on with no
@@ -11448,10 +11453,10 @@ compute, and drawn from what the waves exported.
      buffers that their table slots name.
 
      **What stays refused:** an address with a high half of 0, which names no
-     one commit; one in no held commit; a load not dword-aligned; and the loads
-     of default entries and of mesh, vertex and pixel waves, which learn
-     nothing. The first dispatch that meets a new commit still stops, and each
-     stopped dispatch teaches one. No new switch:
+     one commit; one in no held commit; a load not dword-aligned; and the
+     loads of default entries and, until step 134, of mesh, vertex and pixel
+     waves, which learn nothing. The first dispatch that meets a new commit
+     still stops, and each stopped dispatch teaches one. No new switch:
      `ANACONDA_LEARNED_REGIONS_NOT_GIVEN` gives no table either. No new hatch:
      each report that teaches counts `RegionLearnedFromStop`.
 
@@ -11465,8 +11470,8 @@ compute, and drawn from what the waves exported.
      Not measured in the game: the walk took 73 us a dispatch in run 334,
      and a hundred commits may take several times that. If so, keep a
      program's views for the execute. Each commit also adds 12 bytes to every
-     pass's launch block, which is 624 bytes with none and 3,696 with 256, in
-     the 8 MiB ring of step 82.
+     pass's launch block, which is 640 bytes with at most one (624 with none
+     until step 134) and 3,696 with 256, in the 8 MiB ring of step 82.
 
      **Proof:** unit tested without the game: the 257th commit, the fifth where
      the entry has no table, the order, the commits freed, too large, held by a
@@ -11974,23 +11979,24 @@ compute, and drawn from what the waves exported.
      address (method 70).
 
      **Proof:** unit tests without the game: the T#'s dwords against the
-     array's, of one cube, of two, and of one that starts at a later face; each
-     form that is not whole cubes of square faces is refused, a count of cubes
-     that wraps in 32 bits among them; the null views, through the vtable too,
-     and none of an unordered view, which cannot be of a cube;
+     array's, of one cube, of two, and of one that starts at a later face;
+     each form that is not whole cubes of square faces is refused, a count of
+     cubes that wraps in 32 bits among them; the null views, through the
+     vtable too, and none of an unordered view, which cannot be of a cube;
      `image_sample_lz`, `image_sample_l`, `image_sample_c_lz` and
      `image_gather4_lz` of two cubes against the same of the array of their
-     faces; and each edge of the faces, the last place on it and the first past
-     it. The corpus has every read of an array it knows through two cubes' T#,
-     those of 16-bit coordinates, of a given level and moved by an offset among
-     them, which the lowered form and the interpreter agree on, and on a
-     software adapter in a container the text leaves the interpreter's bits in
-     waves of both sizes; there the resolver gives the T# the view of the array
-     of its faces, and only to a program that reads an array. The count is unit
-     tested from the program to the hatch. Each rule was seen failing when
-     taken out, but the lowered text's own look for a NaN in the third
-     coordinate: on that adapter the compare with 0 fails for one as well. Not
-     run on WARP, in the game or on a real card.
+     faces; and each edge of the faces, the last place on it and the first
+     past it. The corpus has every read of an array it knows through two
+     cubes' T#, those of 16-bit coordinates, of a given level and moved by an
+     offset among them, which the lowered form and the interpreter agree on,
+     and on a software adapter in a container the text leaves the
+     interpreter's bits in waves of both sizes; there the resolver gives the
+     T# the view of the array of its faces, and only to a program that reads
+     an array. The count is unit tested from the program to the hatch. Each
+     rule was seen failing when taken out, but the lowered text's own look for
+     a NaN in the third coordinate: on that adapter the compare with 0 fails
+     for one as well. The same tests pass on WARP in Windows CI. Not run in
+     the game or on a real card.
 
      **To read from the next run:** stops at "a sample of a cube map at
      coordinates on none of its faces". One means that the guess above is wrong
@@ -12023,13 +12029,13 @@ compute, and drawn from what the waves exported.
      names the field and not its bits.
 
      **Proof:** unit tests without the game: both opcodes with the bit leave
-     what they leave without it, with the bound control and without, in waves of
-     both sizes; each other use of the two bits is refused; the text and the
-     count. The corpus has a program of
-     each pair of bits, which the lowered form and the interpreter agree on, and
-     on a software adapter in a container its text leaves the interpreter's
-     bits. Each rule was seen failing when taken out. Not run on WARP, in the
-     game or on a real card.
+     what they leave without it, with the bound control and without, in waves
+     of both sizes; each other use of the two bits is refused; the text and
+     the count. The corpus has a program of each pair of bits, which the
+     lowered form and the interpreter agree on, and on a software adapter in a
+     container its text leaves the interpreter's bits. Each rule was seen
+     failing when taken out. The same tests pass on WARP in Windows CI. Not
+     run in the game or on a real card.
 
      **To read from the next run:** whether one of the 7 still stops with
      `modifier not applied: op_sel`, `abs` or `neg`. If so, dump it
@@ -12059,14 +12065,171 @@ compute, and drawn from what the waves exported.
      groups of more threads, which Direct3D has none of: both go once a run
      shows the count at 0.
 
-     **Proof:** unit tests without the game: groups of each shape above in waves
-     of both sizes, and the first count past 1,024 refused; 16 waves that share
-     what each stored across a barrier, in the interpreter; and that pass in
-     waves of both sizes, its text against the interpreter's. On a software
-     adapter in a container, compiled by FXC and by DXC, it leaves the
-     interpreter's bits. Each rule was seen failing when taken out. Not run on
-     WARP, in the game or on a real card.
+     **Proof:** unit tests without the game: groups of each shape above in
+     waves of both sizes, and the first count past 1,024 refused; 16 waves
+     that share what each stored across a barrier, in the interpreter; and
+     that pass in waves of both sizes, its text against the interpreter's.
+     On a software adapter in a container, compiled by FXC, it leaves the
+     interpreter's bits. Each rule was seen failing when taken out. The
+     same tests pass on WARP in Windows CI. Not run in the game or on a
+     real card.
 
      **To read from the next run:** that `GroupSharedPassSkipped` and the
      refusals `ComputeGroupShared` are 0; what the 11 programs stop at; and
      their time on the card.
+
+134. Built, a table of learned commits for draws, as step 123 built one for
+     wide compute entries. The 278 mesh descriptions whose draws run 334's
+     scene had refused all load through buffer descriptors, and nearly all
+     have a launch row for the view heap. They read a descriptor from the heap
+     at an index out of their data, so no table and no root constant names the
+     buffer. The steps since let those draws be made, but a wave that reaches
+     such a buffer is given no region and stops, at every draw: nothing read
+     its address, so no later draw was better off.
+
+     **The rule.** An entry of a draw learns (`Lowered::learns`,
+     `DrawEntry::learns`) when its launch names the view heap and it reads
+     eight regions: the waves of a mesh draw, and the wide entry of vertices
+     or pixels. The held commits that stops of such entries named are kept
+     once for all draws (`Learner::Draws`), up to 1,024
+     (`DRAWS_LEARNED_MOST`), the oldest replaced past them. One list and not
+     one a description: hundreds of descriptions are taken to draw out of the
+     same buffers of meshes, and each would stop once for what another had
+     learned. A load no region gives, dword-aligned and with a high half other
+     than 0, is looked up in the list as a wide compute entry does it, in ten
+     halving steps, and read through a table of raw views. For a stage that
+     learns the host looks there too for the T# of an image, and for the V#
+     its vertices store through.
+
+     Any other load stops the wave, and its entry reports the address after
+     its stop slots, as a wide compute entry does; the compute entry of a mesh
+     draw's waves binds the `stops` of the draw's assembly entry for it. Each
+     stage has its own report, the first stopped wave's, so a draw teaches two
+     commits at most. So a draw reports only an address that could name a
+     commit, dword-aligned and with a high half other than 0, and one it was
+     given the table for: an entry FXC compiled reports none. A wide compute
+     entry still reports every address, for its lines in the log (step 56).
+
+     What a report may say was made strict, for wide compute entries too: only
+     where memory not given stopped the wave, and only the first address in
+     its buffer's bounds that the stopping step was not given. Before, the
+     address of a later dword or lane took its place, or one past the bound,
+     which reads 0. A commit could then stay unlearned for ever, as at a
+     buffer that ends with its commit. This is in the functions all loads call
+     and in the report, not in each instruction's text: a program's wide and
+     default compute entries must have the same, as its size chooses the form
+     of the tables both read (step 73). The text of the wide compute entry
+     moved, and its pinned digest with it. Steps 123 and 134 have both not run
+     in the game, so that costs no compile more. An entry of a draw without a
+     heap row keeps its text and its digest.
+
+     **One table an execute.** The first draw that learns makes the table,
+     from the commits held then, and every later one of the execute reads the
+     same one (`DrawResolver::draws_table`), in whatever regions it is given.
+     The list of bases and lengths is a buffer of its own, not part of each
+     draw's launch block, where it would be 12 KB a draw. It is made again
+     after a twin in card memory was let go of (step 67): GPU work recorded
+     since then writes the title's memory under it, and a view made before
+     would read the old copy. A commit past 256 MiB is read through several
+     views of that size, as a draw has no region to give such a one: a view
+     holds 512 MiB at most, and half of it lets a test have two in half the
+     memory. The draws' root signatures declare the table and the list for
+     every stage: 33 dwords for a wide draw, 26 for a mesh draw's waves.
+
+     What the table holds is read alone. A draw writes title memory only
+     through the region its vertices store to (step 130). It is ordered with
+     the draws around it, and a load of the same draw beside that store is
+     what `VertexStoreAssumed` counts. A later dispatch that writes a commit
+     the draws read splits the list first, as for a draw's regions. The title
+     maps one page of its pool at many addresses, each a resource of its own
+     here, so a dispatch's barriers now come between two aliasing barriers of
+     every resource: what was read through one address is done before it is
+     written through another, and the next read sees it.
+
+     The tables have views of their own in the image heap, past those of the
+     images and of the dispatches, so they refuse no draw its images: 4,096
+     (`DRAWS_TABLE_VIEWS`, proposed), for one table of 1,024 an execute and
+     those made again. Past them, or where a commit does not open, the commits
+     left over, taken in the order of their bases, are left out and counted in
+     the line below. No draw is refused for it, as most draws reach none of
+     them. A draw whose list finds no room in the launch ring is refused as
+     one whose block does not (`ArgumentsRefusal::LaunchRing`). A commit whose
+     open failed is skipped for its next 1,024 tries (step 52), which is as
+     many executes here, so it is now tried at once when the title has
+     committed pages there since.
+
+     **What stays refused:** an address with a high half of 0; one in no held
+     commit; a load not dword-aligned; a store or an atomic of a vertex
+     program into a learned commit, other than the one region of step 130; and
+     the loads of an entry without a heap row, of a narrow entry, and of one
+     FXC compiled, which has no table. The first draw that meets a new commit
+     still stops. A wave names one address a stop, so a mesh that walks
+     several unknown buffers needs as many executes. No new switch:
+     `ANACONDA_LEARNED_REGIONS_NOT_GIVEN` gives draws no table either. No new
+     hatch: each report that teaches counts `RegionLearnedFromStop`.
+
+     **Cost.** On a synthetic program of 28 shapes of loads, compiled by DXC
+     as the host does it, the entry of a mesh draw's waves went from 626,040
+     to 710,532 bytes of code and from 4.3 to 5.4 s, and the pixel entry from
+     619,816 to 706,472 bytes and from 4.6 to 5.3 s (the best of five each, on
+     a slow cloud machine). Each draw entry with a heap row is compiled again
+     once. A dispatch records two aliasing barriers more, whether or not a
+     draw learned. On the replay thread the table is made once an execute, and
+     once more after each twin let go of: each commit is opened and its view
+     made. That time has a line of its own, `learned commits of draws so far:
+     learned L, replaced R, not learnable U; tables N of V views, C commits
+     left out, made in T us, longest M us`. Not measured in the game.
+
+     **Proof:** unit tested without the game: the 1,025th commit, and that
+     programs and draws learn apart; the views of large commits, and the ones
+     left out; the list; where each stage's slots and report lie in a draw's
+     piece, and that only a stage that a load not given stopped reports; which
+     entries learn, what a report may say, and that every other text is what
+     it was; that a program's two compute entries have the same text for each
+     instruction; and a failed open tried again after a commit of its pages.
+     On a software adapter in a container, with DXC: a mesh, a vertex and a
+     pixel stage that each read a buffer nothing names stop, and the next
+     draw, of another description too, reads it whole; a dispatch that writes
+     what draws learned splits the list once, and the next draw reads the new
+     bytes; draws read the new bytes after a twin was let go of, in the same
+     execute; a commit is read over the border of two views; a draw is given
+     the texture whose T# is in a learned commit, and its vertices store
+     through a V# in one, where they learn and not where they do not; a wave
+     reports the first address in its bound that it was not given, a commit's
+     last dword, where the next dword and every other lane miss too, and where
+     lanes past the bound come first; and one table serves the draws of an
+     execute, takes no view of the images, holds nothing once its own are
+     used, and forgets a commit the title freed. Each rule was seen failing
+     when taken out, but the two barriers round a dispatch, which that adapter
+     does not need. In those runs, and in no other, each region is read before
+     the test of it, as that adapter reads an address all lanes share also in
+     a branch that no lane took. Not run on WARP, in the game or on a real
+     card.
+
+     **To read from the next run:** the line above, where `replaced` and the
+     commits left out should stay 0 and `learned` go level after the first
+     seconds (if not, 1,024 is too few); the time of its tables beside the
+     run's executes; the lines `a wave was not given` of descriptions, which
+     should end once the scene's buffers are learned, by what each taught; the
+     waves stopped for memory not given among the scene's mesh draws; and
+     `list splits`.
+
+135. Built, compute tables read to slot 511. Step 41 reads each compute table
+     as far as its program's launch rows name, to 256 slots at most. In run
+     334, 11 scene programs have rows up to slot 260, and three of them, 1040,
+     1042 and 1043, read a buffer there: 1040 and 1042 were refused
+     `ComputeDescriptor` at slot 256 of their first table. The most is now 512
+     (`SLOTS_READ_MOST`, 16 KiB a table, proposed). Only a program that names
+     a slot past 255 has more read: the others' tables are read no further
+     than before. A store through a slot past 63 stays not known, as the masks
+     of step 41 have a bit for the first 64 alone.
+
+     No switch and no hatch. Cost: up to 160 bytes more a table for each of
+     those programs, read once an execute. Not measured.
+
+     **Proof:** unit tested without the game: a program that names 261 slots
+     has all of them read, and one that names 513 is read to the most and said
+     in the log. Not run in the game.
+
+     **To read from the next run:** no line `rows name ..., past the 512 slots
+     read of a table`, and what stops programs 1040, 1042 and 1043 next.

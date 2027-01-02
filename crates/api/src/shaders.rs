@@ -1326,6 +1326,7 @@ fn draw_pipeline<'a>(
             geometry_slots,
         ],
         stop_names: [&stop_names[0], &stop_names[1]],
+        learns: [Some(vertex), pixel.as_ref()].map(|entry| entry?.learns.as_deref()),
         fetch,
         interpolates: pixel.as_ref().is_some_and(|p| p.launch_assumed()),
         images: [&vertex.images, pixel.as_ref().map_or(&[], |p| &p.images)],
@@ -2887,10 +2888,12 @@ pub(crate) mod tests {
         let mesh = DrawEntry {
             stops: vec![anaconda_shader::Stop::NotRun],
             table_slots: vec![(3, 1)],
+            learns: Some(vec![6, 7]),
             ..handing_on("assembly", Some("waves"))
         };
         let pixel = Held::new(DrawEntry {
             table_slots: vec![(4, 2)],
+            learns: Some(vec![8]),
             ..text_entry("pixel", None)
         });
         let made = entries(Held::new(mesh), Some(pixel));
@@ -2913,11 +2916,12 @@ pub(crate) mod tests {
         let start = "mesh pipeline: draw entries: vertex made";
         assert!(line.starts_with(start), "{line}");
         // Its description hands the GPU side the compute pass with the
-        // assembly and pixel entries, and the slots each stage's entry is
-        // given regions of.
+        // assembly and pixel entries, the slots each stage's entry is given
+        // regions of, and the stops that teach it a commit.
         let mut made = None;
         let n = Described.make(bound.description, &mut |p| {
             assert_eq!(p.table_slots, [&[(3, 1)][..], &[(4, 2)][..]]);
+            assert_eq!(p.learns, [Some(&[6, 7][..]), Some(&[8][..])]);
             let mesh = p.mesh.map(|m| (text_of(m.waves), m.wave_dwords));
             // Its stop slots are named as a mesh entry's.
             let stops = [anaconda_shader::Stop::NotRun];
@@ -3605,6 +3609,7 @@ pub(crate) mod tests {
             fetch: None,
             images: Vec::new(),
             written: None,
+            learns: None,
             unwritten: Vec::new(),
             mesh: waves.map(|waves| anaconda_shader::container::MeshEntry {
                 waves_hlsl: waves.to_string(),
@@ -3710,10 +3715,10 @@ pub(crate) mod tests {
         named[2] = SLOTS_READ_MOST as u16;
         assert_eq!(slots_past_read(&named), None, "the last slot read");
         named[2] = SLOTS_READ_MOST as u16 + 1;
-        named[5] = 300;
+        named[5] = 600;
         assert_eq!(
             slots_past_read(&named).unwrap(),
-            "rows name table 2 slot 256, table 5 slot 299, past the 256 slots read of a table: those stay unread"
+            "rows name table 2 slot 512, table 5 slot 599, past the 512 slots read of a table: those stay unread"
         );
     }
 

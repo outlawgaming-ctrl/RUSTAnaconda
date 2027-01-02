@@ -93,8 +93,8 @@ pub use draw::{
     VERTEX_PROFILE, VERTEX_STOPS,
 };
 pub use mesh::{
-    assembly, lower_mesh, mesh_stop_names, GROUP_VERTICES, READ_MEMORY_REGISTERS, WAVES_REGISTER,
-    WRITTEN_REGISTER,
+    assembly, lower_mesh, lower_mesh_given, mesh_stop_names, GROUP_VERTICES, READ_MEMORY_REGISTERS,
+    WAVES_REGISTER, WRITTEN_REGISTER,
 };
 pub use provenance::{Most, Provenance};
 pub use rect::{fourth, Corner, GeometryStop, Rect};
@@ -103,9 +103,9 @@ pub use sample::{
     INTEGER_IMAGE_REGISTER, WRITABLE_IMAGE_REGISTER, WRITABLE_INTEGER_IMAGE_REGISTER,
 };
 pub use state::{
-    compute_pass_launches, draw_launch, give_images, give_written, memory_image, wide_draw_launch,
-    Layout, Region, Slot, Stop, COMPUTE_LEARNED, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST,
-    DRAW_PRIM_MASK, MEMORY1_REGISTER,
+    compute_pass_launches, draw_launch, give_images, give_written, learned_list, memory_image,
+    wide_draw_launch, Layout, Region, Slot, Stop, COMPUTE_LEARNED, COMPUTE_REGIONS,
+    COMPUTE_REGIONS_FIRST, DRAWS_LEARNED, DRAW_PRIM_MASK, MEMORY1_REGISTER,
 };
 pub use survey::{survey, survey_inputs, Count, Survey, Tally};
 
@@ -293,13 +293,23 @@ const PRELUDE: &str = concat!(
     include_str!("prelude_rest.hlsl")
 );
 /// [`PRELUDE`] for a wide compute entry ([`lower_compute_wide`]): its
-/// memory reads loop over every region, then search the table of its
-/// program's learned commits (`regions_wide.hlsl`). The prelude
-/// is in three files so that [`PRELUDE`] stays the text every other entry
-/// had before the wide count, byte for byte (§12.4 step 46).
+/// memory reads loop over every region (`regions_wide.hlsl`), then search
+/// the table of its program's learned commits (`learned.hlsl`). The prelude
+/// is in files of its parts so that [`PRELUDE`] stays the text every other
+/// entry had before the wide count, byte for byte (§12.4 step 46).
 const PRELUDE_WIDE: &str = concat!(
     include_str!("float.hlsl"),
     include_str!("prelude.hlsl"),
+    "#if __SHADER_TARGET_MAJOR >= 6
+// Dword `at` of the list of learned commits, in the launch block.
+uint learned_word(uint at)
+{
+    return launch[LAUNCH_LEARNED + at];
+}
+#endif
+
+",
+    include_str!("learned.hlsl"),
     include_str!("regions_wide.hlsl"),
     include_str!("prelude_rest.hlsl")
 );
@@ -324,6 +334,53 @@ const PRELUDE_STORED: &str = concat!(
     include_str!("regions_stored.hlsl"),
     include_str!("prelude_rest.hlsl")
 );
+/// The text [`PRELUDE_READ`] and [`PRELUDE_STORED`] end with, before which
+/// that of an entry that learns ([`LaneLaunch::learns`]) has its own
+/// `mem_dword`.
+const PRELUDE_REST: &str = include_str!("prelude_rest.hlsl");
+/// What an entry that learns has for it: the table of learned commits and a
+/// `mem_dword` that reads it where no region gives the dword (§12.4 step
+/// 134).
+const LEARNED_DWORD: &str = concat!(
+    "#if __SHADER_TARGET_MAJOR >= 6
+// Dword `at` of the list of learned commits, which every draw reads: in a
+// buffer of its own, and not in each one's launch block.
+StructuredBuffer<uint> learned_list : register(t0, space2);
+uint learned_word(uint at)
+{
+    return learned_list[at];
+}
+#endif
+
+",
+    include_str!("learned.hlsl"),
+    include_str!("regions_learned.hlsl")
+);
+/// How an entry that learns asks for a dword that may lie past its buffer's
+/// bound, where the load reads 0, or stops whatever is learned: reported, its
+/// address would hide one that a commit can be learned for.
+const MEMORY_DWORD_IN: &str =
+    "// mem_dword's, which notes no miss of an address not `within` its bounds.
+uint2 mem_dword_in(uint2 address, bool within)
+{
+    uint before = missed_set;
+    uint2 dword = mem_dword(address);
+    missed_set = within ? missed_set : before;
+    return dword;
+}
+
+";
+/// The calls in [`PRELUDE_REST`] of a dword that may lie past its bound, and
+/// what an entry that learns has for each.
+const DWORDS_IN_BOUNDS: [(&str, &str); 2] = [
+    (
+        "mem_dword(byte_address(buffer.xy, at))",
+        "mem_dword_in(byte_address(buffer.xy, at), buffer_holds(buffer, at, DWORD_BYTES))",
+    ),
+    ("mem_dword(at.xy)", "mem_dword_in(at.xy, at.z == RANGE_IN)"),
+];
+/// The name the regions' own `mem_dword` takes there.
+const REGION_DWORD: &str = "uint2 region_dword(uint2 address)";
 /// What [`PRELUDE_READ`] and [`PRELUDE_STORED`] hold in place of the steps
 /// that try each region.
 const TRY_REGIONS: &str = "TRY_REGIONS;";
@@ -371,6 +428,8 @@ pub struct Lowered {
     written: Option<Result<BufferSite, String>>,
     /// The memory regions the waves are given ([`Lowered::memory_regions`]).
     regions: usize,
+    /// Whether they read learned commits after those ([`Lowered::learns`]).
+    learns: bool,
     /// Whether an image gather was lowered with an assumed result.
     depth_assumed: bool,
     /// Whether a scalar load through a descriptor was lowered, which
@@ -447,6 +506,10 @@ pub struct LaneLaunch {
     /// view heap, or a vertex that stores (docs/shader-draw-form.md §12.4
     /// steps 93, 104 and 130).
     pub wide: bool,
+    /// Whether a wide wave reads, where none of those regions gives a dword,
+    /// the commits that draws' stops named, and reports the address of its own
+    /// stop ([`Lowered::learns`]): one whose launch names the view heap.
+    pub learns: bool,
     /// Whether a wide wave, a vertex's, may write one of those regions
     /// (`Wave64::stores`), at [`WRITTEN_REGISTER`] too: the one its launch
     /// block names after all else of the wave's ([`give_written`], §12.4
@@ -465,6 +528,7 @@ impl Default for LaneLaunch {
             pixel_quads: false,
             barycentrics: None,
             wide: false,
+            learns: false,
             stores: false,
             vgprs: VGPRS,
         }
@@ -503,6 +567,7 @@ fn lower_launched(program: &[u32], lanes: usize, step_limit: u32, launch: LaneLa
     emitter.pixel_quads = launch.pixel_quads;
     emitter.barycentrics = launch.barycentrics;
     emitter.stores = launch.stores;
+    emitter.learns = launch.learns;
     emitter.vgprs = launch.vgprs;
     lowered(emitter, step_limit)
 }
@@ -537,6 +602,7 @@ pub(crate) fn lower_lane_behind_call(
 ) -> Result<Lowered, InputRefusal> {
     let mut emitter = Emitter::fetching(program, 1, fetch).wide(launch.wide);
     emitter.stores = launch.stores;
+    emitter.learns = launch.learns;
     emitter.vgprs = launch.vgprs;
     let (emitter, cases) = reached(emitter);
     let scan = input::behind_call(&cases, record).ok_or(InputRefusal::NoCall)?;
@@ -606,6 +672,8 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     let needs_quad = quad::needs_quad(&emitter, cases);
     let written = emitter.stores.then(|| written_buffer(cases)).flatten();
     let holds_quads = emitter.holds_quads();
+    let wide = emitter.regions > COMPUTE_REGIONS_FIRST;
+    let learns = wide && emitter.learns;
     let layout = emitter.layout;
     let launched = layout.lanes();
     // A compute program's default and wide entries have the same cases, so
@@ -722,13 +790,19 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     }
     text += &float_constants();
     text += &emit::typed_constants(emitter.tables.contains(emit::PACKED));
-    let wide = emitter.regions > COMPUTE_REGIONS_FIRST;
-    if wide && emitter.writable {
-        for (name, value) in [
-            ("LAUNCH_LEARNED", LAUNCH_LEARNED),
-            ("LEARNED_MOST", COMPUTE_LEARNED),
+    if learns {
+        let most = match emitter.writable {
+            true => COMPUTE_LEARNED,
+            false => DRAWS_LEARNED,
+        };
+        let places = [
+            ("LEARNED_MOST", most),
             ("REGION_DWORDS", REGION_DWORDS),
-        ] {
+            ("LAUNCH_LEARNED", LAUNCH_LEARNED),
+        ];
+        // A draw's launch block holds no list of them.
+        let places = &places[..if emitter.writable { 3 } else { 2 }];
+        for (name, value) in places {
             let _ = writeln!(text, "static const uint {name} = {value}u;");
         }
     }
@@ -739,6 +813,16 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         (true, false) => PRELUDE_READ.replace(TRY_REGIONS, &tried()),
         (false, _) => PRELUDE.to_string(),
     };
+    if learns {
+        let rest = program.split_off(program.len() - PRELUDE_REST.len());
+        if !emitter.writable {
+            program = program.replacen(MEMORY_DWORD, REGION_DWORD, 1) + LEARNED_DWORD;
+        }
+        program += MEMORY_DWORD_IN;
+        program += &DWORDS_IN_BOUNDS
+            .iter()
+            .fold(rest, |rest, (any, within)| rest.replacen(any, within, 1));
+    }
     if !own_data.is_empty() {
         program = own_data + &program.replacen(MEMORY_DWORD, GIVEN_DWORD, 1);
     }
@@ -767,7 +851,12 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     if quad_stores {
         program += "covered = ld(EXEC);\n";
     }
-    program += RUN_START;
+    if learns {
+        // A miss is of the step that stops the wave, never of one before it.
+        program += &RUN_START.replacen("{\n", "{\nmissed_set = 0u;\n", 1);
+    } else {
+        program += RUN_START;
+    }
     program += &shaped.dispatch;
     program += "}\n";
     if !emitter.float_ops.is_empty() {
@@ -793,6 +882,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         stores: emitter.stores,
         written,
         regions,
+        learns,
         depth_assumed: emitter.gathers,
         past_bound_zero: emitter.past_bound_zero,
         lds: emitter.lds,
@@ -1421,6 +1511,18 @@ impl Lowered {
         self.regions
     }
 
+    /// Whether the waves read the commits that earlier stops named where no
+    /// region gives a dword, and their entry reports an address a stopped
+    /// wave was not given, in the [`MISS_DWORDS`] after the slots of its
+    /// `stops` buffer: a wide compute entry's, through a table of
+    /// [`COMPUTE_LEARNED`] views in register space 1 (docs/shader-draw-form.md
+    /// §12.4 step 123), and a draw's that was lowered to
+    /// ([`LaneLaunch::learns`], step 134), through one of [`DRAWS_LEARNED`]
+    /// whose list is at `t0` of space 2.
+    pub fn learns(&self) -> bool {
+        self.learns
+    }
+
     /// Whether this is a pixel's wave of one lane that can stop only for
     /// want of its quad's other lanes, which [`lower_quad`] gives it
     /// (docs/shader-draw-form.md §11.7): the program reaches
@@ -1633,8 +1735,13 @@ pub(crate) mod tests {
             lower_lane(&OWN, STEP_LIMIT),
             lower_compute_wide(&OWN, STEP_LIMIT),
             lower_mesh(&OWN, STEP_LIMIT),
+            // What one that learns reads past its data is a region's dword or a
+            // learned commit's.
+            lower_mesh_given(&OWN, VGPRS, true, STEP_LIMIT),
         ] {
             let program = &lowered.program;
+            let of_a_region = usize::from(lowered.learns() && !lowered.writable);
+            assert_eq!(defined(program, "region_dword"), of_a_region);
             assert_eq!(lowered.approximations(), ["s_getpc_b64"]);
             assert!(program.contains("program_data[2] = { 0x11111111u, 0x22222222u };"));
             // Dword 2 of the program is at 0x18 + 8.

@@ -1,24 +1,26 @@
-//! The held commits a compute program's stops named
-//! (docs/shader-draw-form.md §12.4 steps 56 and 123). A wide compute entry
-//! reports the last address its stopped waves' loads were not given; the
-//! host maps it to the held commit there and keeps up to
-//! [`LEARNED_COMMITS_MOST`] of them a program ([`LearnedCommits`]). The
-//! program's later dispatches read them through a table of views after
-//! their regions ([`learned_table`]), so they take no region of the eight.
-//! One the table cannot hold, and each of an entry with no table, is given
-//! a region, as before step 123 ([`learned_regions`]), after the named
-//! buffers' and before a heap record's walk: a learned commit is one a wave
-//! is known to have needed, the walk a guess. Pure logic, tested headless.
+//! The held commits that stops named (docs/shader-draw-form.md §12.4 steps
+//! 56, 123 and 134). An entry that learns, a wide compute program's or a
+//! draw's, reports the first address a stopped wave's load was not given;
+//! the host maps it to the held commit there and keeps a bounded number of
+//! them for each [`Learner`] ([`LearnedCommits`]). Its later dispatches or
+//! draws read them through a table of views after their regions
+//! ([`learned_table`], [`draws_views`]), so they take no region of the eight.
+//! In a compute program one the table cannot hold, and each of an entry with
+//! no table, is given a region, as before step 123 ([`learned_regions`]),
+//! after the named buffers' and before a heap record's walk: a learned commit
+//! is one a wave is known to have needed, the walk a guess. Pure logic, tested
+//! headless.
 
 use super::resolve::{give_commit, region_holds, CommitGiven, GivenRegion, OpenedFor};
 use crate::StageTime;
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Duration;
 
-/// The most held commits kept a program, and the views of a wide entry's
-/// table of them.
+/// The most held commits kept for a compute program, and the views of its wide
+/// entry's table of them.
 // shortcut: 1.6 times the 164 heaps run 330 had open at its end, not a
 // measured need; raise it when `replaced` grows in a run.
 pub const LEARNED_COMMITS_MOST: usize = 256;
@@ -27,10 +29,21 @@ pub const LEARNED_COMMITS_MOST: usize = 256;
 /// it: each takes a region of the eight, so a few, as before step 123.
 const LEARNED_REGIONS_MOST: usize = 4;
 
-/// The bytes from which a commit takes a region and no view: a view of a
-/// buffer holds at most 2^27 dwords (D3D12's
+/// The most kept for draws, and the views of the table they share.
+// shortcut: several times the heaps a run had open, as the title's main
+// buffer alone takes nine views; raise it when `replaced` or the commits left
+// out grow in a run.
+pub const DRAWS_LEARNED_MOST: usize = 1024;
+
+/// The bytes from which a commit takes a region of a dispatch and no view: a
+/// view of a buffer holds at most 2^27 dwords (D3D12's
 /// `REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP`).
 const VIEW_BYTES_LIMIT: u64 = 4 << 27;
+
+/// The most bytes of one view of the table draws share ([`draws_views`]):
+/// half of what one holds, so that a test has a commit of two views in half
+/// the memory.
+const DRAWS_VIEW_BYTES: u64 = VIEW_BYTES_LIMIT / 2;
 
 /// The bytes whose address bits a dword-aligned address has clear.
 const DWORD_ALIGN: u64 = 4;
@@ -65,34 +78,47 @@ impl HeldCommit {
     }
 }
 
-/// What a dispatch on a wide entry was given, base and bytes each, which
-/// the address its waves report is judged against.
+/// What a dispatch on a wide entry, or a draw on one that learns, was
+/// given, base and bytes each, which the address its waves report is judged
+/// against.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Given {
     /// Its regions.
     pub regions: Vec<(u64, u64)>,
-    /// The learned commits of its table; `None` on an entry with no table.
-    pub table: Option<Vec<(u64, u64)>>,
+    /// The learned commits of its table, which an execute's draws share;
+    /// `None` on an entry with no table.
+    pub table: Option<Arc<[(u64, u64)]>>,
 }
 
 impl Given {
-    /// The most commits kept for its program.
-    pub fn most_kept(&self) -> usize {
-        match self.table {
-            Some(_) => LEARNED_COMMITS_MOST,
-            None => LEARNED_REGIONS_MOST,
+    /// The most commits kept for `learner`, which was given this.
+    pub fn most_kept(&self, learner: Learner) -> usize {
+        match (learner, &self.table) {
+            (Learner::Draws, _) => DRAWS_LEARNED_MOST,
+            (Learner::Program(_), Some(_)) => LEARNED_COMMITS_MOST,
+            (Learner::Program(_), None) => LEARNED_REGIONS_MOST,
         }
     }
 }
 
-/// What a reported address taught its program ([`LearnedCommits::missed`]).
+/// Whose stops name the commits kept together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Learner {
+    /// The compute program with this number: each learns its own.
+    Program(usize),
+    /// Every draw: some hundred descriptions read the same meshes' memory,
+    /// so each would stop once for what another had learned (step 134).
+    Draws,
+}
+
+/// What a reported address taught its learner ([`LearnedCommits::missed`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Miss {
-    /// In this held commit (base and bytes), now kept for the program.
+    /// In this held commit (base and bytes), now kept for the learner.
     Learned((u64, u64)),
     /// In this held commit, already kept.
     Known((u64, u64)),
-    /// In this held commit, kept in place of the program's oldest.
+    /// In this held commit, kept in place of the learner's oldest.
     Replaced((u64, u64)),
     /// In no held commit: nothing the host can give.
     Unheld,
@@ -101,25 +127,25 @@ pub enum Miss {
     LowHalf,
     /// Not dword-aligned: the load's other stop.
     Unaligned,
-    /// Inside this region the dispatch was given: not a missing region.
+    /// Inside this region its dispatch or draw was given: not a missing one.
     InGiven(usize),
     /// Inside this learned commit its table held: not a missing one.
     InTable((u64, u64)),
 }
 
 impl Miss {
-    /// Whether it changed the program's commits: learned or replaced
+    /// Whether it changed the learner's commits: learned or replaced
     /// (`Hatch::RegionLearnedFromStop`).
     pub fn taught(self) -> bool {
         matches!(self, Miss::Learned(_) | Miss::Replaced(_))
     }
 }
 
-/// Up to [`LEARNED_COMMITS_MOST`] held commit bases a program, oldest
+/// Up to [`Given::most_kept`] held commit bases for each learner, oldest
 /// first, each one its stops named.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LearnedCommits {
-    by_program: HashMap<usize, Vec<u64>>,
+    kept: HashMap<Learner, Vec<u64>>,
 }
 
 impl LearnedCommits {
@@ -128,15 +154,15 @@ impl LearnedCommits {
         LearnedCommits::default()
     }
 
-    /// What `address`, reported by a stopped dispatch of `program` that
-    /// was `given` this, teaches it: not dword-aligned, a high half of 0,
+    /// What `address`, reported by a stopped dispatch or draw of `learner`
+    /// that was `given` this, teaches it: not dword-aligned, a high half of 0,
     /// inside a region or a learned commit given, or in no held commit
     /// (`commit_of`, asked at most once) teaches nothing; else the held
-    /// commit there is kept for the program, the oldest replaced past
+    /// commit there is kept for the learner, the oldest replaced past
     /// [`Given::most_kept`].
     pub fn missed(
         &mut self,
-        program: usize,
+        learner: Learner,
         address: u64,
         given: &Given,
         commit_of: impl FnOnce(u64) -> Option<(u64, u64)>,
@@ -151,17 +177,22 @@ impl LearnedCommits {
         if let Some(region) = given.regions.iter().position(holds) {
             return Miss::InGiven(region);
         }
-        if let Some(&commit) = given.table.iter().flatten().find(|span| holds(span)) {
+        if let Some(&commit) = given
+            .table
+            .iter()
+            .flat_map(|table| &table[..])
+            .find(|span| holds(span))
+        {
             return Miss::InTable(commit);
         }
         let Some(commit) = commit_of(address) else {
             return Miss::Unheld;
         };
-        let kept = self.by_program.entry(program).or_default();
+        let kept = self.kept.entry(learner).or_default();
         if kept.contains(&commit.0) {
             return Miss::Known(commit);
         }
-        let full = kept.len() >= given.most_kept();
+        let full = kept.len() >= given.most_kept(learner);
         if full {
             kept.remove(0);
         }
@@ -173,21 +204,21 @@ impl LearnedCommits {
         }
     }
 
-    /// The commit bases kept for `program`, oldest first.
-    pub fn of(&self, program: usize) -> &[u64] {
-        self.by_program.get(&program).map_or(&[], Vec::as_slice)
+    /// The commit bases kept for `learner`, oldest first.
+    pub fn of(&self, learner: Learner) -> &[u64] {
+        self.kept.get(&learner).map_or(&[], Vec::as_slice)
     }
 
-    /// Drops `base` from `program`'s commits: a later dispatch found it in
-    /// no held commit (the title freed it).
-    pub fn forget(&mut self, program: usize, base: u64) {
-        if let Some(kept) = self.by_program.get_mut(&program) {
+    /// Drops `base` from `learner`'s commits: a later dispatch or draw found
+    /// it in no held commit (the title freed it).
+    pub fn forget(&mut self, learner: Learner, base: u64) {
+        if let Some(kept) = self.kept.get_mut(&learner) {
             kept.retain(|&b| b != base);
         }
     }
 }
 
-/// The commits `held` gives now at a program's `learned` bases
+/// The commits `held` gives now at a learner's `learned` bases
 /// ([`LearnedCommits::of`]), each once and sorted by base, as a wave
 /// searches its table of them; and the bases in no held commit now: to
 /// forget.
@@ -291,8 +322,37 @@ pub fn learned_table(commits: Vec<HeldCommit>, given: &[HeldCommit]) -> LearnedT
     LearnedTable { commits, aliased }
 }
 
-/// The once-a-program-and-outcome line on a reported `address` and what
-/// it taught ([`Miss`]); `kept` is the program's commits after it, of at
+/// The views draws read learned commits through ([`draws_views`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DrawsViews {
+    /// Each view's commit, by its place among the commits, and the base and
+    /// bytes the view holds; by base.
+    pub views: Vec<(usize, (u64, u64))>,
+    /// The commits with no view, as `most` were taken.
+    pub left_out: usize,
+}
+
+/// The views, at most `most`, through which the draws of an execute read the
+/// learned `commits` (base and bytes, by base): of one past
+/// [`DRAWS_VIEW_BYTES`] several, one after another. Draws share the table, so
+/// unlike a dispatch's ([`learned_table`]) it also holds what one of them is
+/// given as a region, and a draw has no region for a commit past a view.
+pub fn draws_views(commits: &[(u64, u64)], most: usize) -> DrawsViews {
+    let mut made = DrawsViews::default();
+    for (n, &(base, len)) in commits.iter().enumerate() {
+        if made.views.len() as u64 + len.div_ceil(DRAWS_VIEW_BYTES) > most as u64 {
+            made.left_out += 1;
+            continue;
+        }
+        let starts = (0..len).step_by(DRAWS_VIEW_BYTES as usize);
+        let view = |at| (n, (base + at, DRAWS_VIEW_BYTES.min(len - at)));
+        made.views.extend(starts.map(view));
+    }
+    made
+}
+
+/// The line, once for each subject and outcome, on a reported `address` and
+/// what it taught ([`Miss`]); `kept` is the learner's commits after it, of at
 /// most `most`.
 pub fn miss_line(address: u64, miss: Miss, kept: usize, most: usize) -> String {
     let what = match miss {
@@ -312,22 +372,25 @@ pub fn miss_line(address: u64, miss: Miss, kept: usize, most: usize) -> String {
     format!("a wave was not given {address:#x}: {what}")
 }
 
-/// A run's learned commits so far (docs/shader-draw-form.md §12.4 steps
-/// 56 and 123), for its totals line.
+/// A run's learned commits so far, its dispatches' or its draws'
+/// (docs/shader-draw-form.md §12.4 steps 56, 123 and 134), for the totals
+/// line of each.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LearnedCounts {
-    /// Regions made dispatches were given for learned commits.
+    /// Regions made dispatches were given for learned commits; no draw is
+    /// given one.
     pub given: u64,
-    /// The tables of learned commits made dispatches were given, and the
-    /// CPU time each took to make.
+    /// The tables of learned commits made dispatches or draws were given,
+    /// and the CPU time each took to make.
     pub tables: StageTime,
     /// The views in those tables.
     pub views: u64,
-    /// The time the same dispatches' walks took, beside the tables'.
+    /// The time the same dispatches' walks took, beside the tables'; none
+    /// of a draw's, whose table many draws read.
     pub walks: Duration,
-    /// Reports that taught a program a commit, the list not full.
+    /// Reports that taught a commit, the list not full.
     pub learned: u64,
-    /// Reports that taught a program a commit in place of its oldest.
+    /// Reports that taught a commit in place of the oldest.
     pub replaced: u64,
     /// Reports that taught nothing: in no held commit, a high half of 0,
     /// not dword-aligned, or inside a region or learned commit given.
@@ -335,6 +398,9 @@ pub struct LearnedCounts {
     /// Made dispatches on a default entry that reached a stop for a load
     /// not given: what widening a program to learn would serve.
     pub default_stopped: u64,
+    /// The commits kept for draws that a table of theirs left out: not
+    /// opened, or past its views.
+    pub left_out: u64,
 }
 
 impl LearnedCounts {
@@ -352,8 +418,8 @@ impl LearnedCounts {
         }
     }
 
-    /// Counts one made dispatch's table of `views`, made in `took` by a
-    /// dispatch whose walk took `walked`.
+    /// Counts a table of `views`, made in `took` by a dispatch whose walk
+    /// took `walked`.
     pub fn table(&mut self, views: usize, took: Duration, walked: Duration) {
         self.tables.add(took);
         self.views += views as u64;
@@ -368,6 +434,24 @@ impl LearnedCounts {
             + self.replaced
             + self.not_learnable
             + self.default_stopped
+            + self.left_out
+    }
+
+    /// The totals line of draws' commits, which have no region and share
+    /// their tables.
+    pub fn draws_line(&self) -> String {
+        format!(
+            "learned commits of draws so far: learned {}, replaced {}, not learnable {}; \
+             tables {} of {} views, {} commits left out, made in {} us, longest {} us",
+            self.learned,
+            self.replaced,
+            self.not_learnable,
+            self.tables.count,
+            self.views,
+            self.left_out,
+            self.tables.total.as_micros(),
+            self.tables.longest.as_micros(),
+        )
     }
 }
 
@@ -410,7 +494,7 @@ mod tests {
     fn given(regions: &[(u64, u64)], table: &[(u64, u64)]) -> Given {
         Given {
             regions: regions.to_vec(),
-            table: Some(table.to_vec()),
+            table: Some(Arc::from(table)),
         }
     }
 
@@ -419,16 +503,23 @@ mod tests {
         let mut learned = LearnedCommits::new();
         let at = COMMIT.0 + 0x40;
         assert_eq!(
-            learned.missed(7, at, &given(&[GIVEN], &[]), commit_at),
+            learned.missed(Learner::Program(7), at, &given(&[GIVEN], &[]), commit_at),
             Miss::Learned(COMMIT)
         );
-        assert_eq!(learned.of(7), [COMMIT.0]);
+        assert_eq!(learned.of(Learner::Program(7)), [COMMIT.0]);
         assert_eq!(
-            learned.missed(7, at + 4, &given(&[GIVEN], &[]), commit_at),
+            learned.missed(
+                Learner::Program(7),
+                at + 4,
+                &given(&[GIVEN], &[]),
+                commit_at
+            ),
             Miss::Known(COMMIT)
         );
-        assert_eq!(learned.of(7), [COMMIT.0]);
-        assert!(learned.of(8).is_empty(), "kept a program");
+        assert_eq!(learned.of(Learner::Program(7)), [COMMIT.0]);
+        for other in [Learner::Program(8), Learner::Draws] {
+            assert!(learned.of(other).is_empty(), "kept for its learner alone");
+        }
         assert!(Miss::Learned(COMMIT).taught() && !Miss::Known(COMMIT).taught());
     }
 
@@ -437,23 +528,36 @@ mod tests {
         let mut learned = LearnedCommits::new();
         let never = |_| -> Option<(u64, u64)> { panic!("no lookup") };
         let none = Given::default();
-        let unaligned = learned.missed(1, COMMIT.0 + 2, &none, never);
+        let unaligned = learned.missed(Learner::Program(1), COMMIT.0 + 2, &none, never);
         assert_eq!(unaligned, Miss::Unaligned);
-        assert_eq!(learned.missed(1, 0x40, &none, never), Miss::LowHalf);
+        assert_eq!(
+            learned.missed(Learner::Program(1), 0x40, &none, never),
+            Miss::LowHalf
+        );
         let last = GIVEN.0 + GIVEN.1 - 4;
-        let in_region = learned.missed(1, last, &given(&[COMMIT, GIVEN], &[]), never);
+        let in_region = learned.missed(
+            Learner::Program(1),
+            last,
+            &given(&[COMMIT, GIVEN], &[]),
+            never,
+        );
         assert_eq!(in_region, Miss::InGiven(1));
         // In a commit its table held: our fault, not one to learn.
-        let in_table = learned.missed(1, last, &given(&[COMMIT], &[GIVEN]), never);
+        let in_table = learned.missed(
+            Learner::Program(1),
+            last,
+            &given(&[COMMIT], &[GIVEN]),
+            never,
+        );
         assert_eq!(in_table, Miss::InTable(GIVEN));
         for past in [given(&[GIVEN], &[]), given(&[], &[GIVEN])] {
             assert_eq!(
-                learned.missed(1, last + 4, &past, |_| None),
+                learned.missed(Learner::Program(1), last + 4, &past, |_| None),
                 Miss::Unheld,
                 "one past what was given is not inside it"
             );
         }
-        assert!(learned.of(1).is_empty());
+        assert!(learned.of(Learner::Program(1)).is_empty());
         for miss in [
             Miss::Unaligned,
             Miss::LowHalf,
@@ -469,22 +573,30 @@ mod tests {
     fn past_the_most_the_oldest_commit_is_replaced() {
         let commit = |n: u64| (COMMIT.0 + n * COMMIT.1, COMMIT.1);
         // Four where each takes a region, as before step 123.
-        for (given, most) in [(given(&[], &[]), 256), (Given::default(), 4)] {
-            assert_eq!(given.most_kept(), most);
+        let program = Learner::Program(3);
+        // And as many for draws whether or not their table holds one yet.
+        let cases = [
+            (program, given(&[], &[]), 256),
+            (program, Given::default(), 4),
+            (Learner::Draws, given(&[], &[]), 1024),
+            (Learner::Draws, Given::default(), 1024),
+        ];
+        for (learner, given, most) in cases {
+            assert_eq!(given.most_kept(learner), most);
             let mut learned = LearnedCommits::new();
             for n in 0..most as u64 {
-                let miss = learned.missed(3, commit(n).0, &given, |_| Some(commit(n)));
+                let miss = learned.missed(learner, commit(n).0, &given, |_| Some(commit(n)));
                 assert_eq!(miss, Miss::Learned(commit(n)));
             }
             let last = most as u64;
-            let miss = learned.missed(3, commit(last).0, &given, |_| Some(commit(last)));
+            let miss = learned.missed(learner, commit(last).0, &given, |_| Some(commit(last)));
             assert_eq!(miss, Miss::Replaced(commit(last)));
             let kept: Vec<u64> = (1..=last).map(|n| commit(n).0).collect();
-            assert_eq!(learned.of(3), kept, "the oldest out, the newest last");
-            learned.forget(3, commit(2).0);
-            learned.forget(9, commit(2).0);
-            assert_eq!(learned.of(3).len(), most - 1);
-            assert!(!learned.of(3).contains(&commit(2).0));
+            assert_eq!(learned.of(learner), kept, "the oldest out, the newest last");
+            learned.forget(learner, commit(2).0);
+            learned.forget(Learner::Program(9), commit(2).0);
+            assert_eq!(learned.of(learner).len(), most - 1);
+            assert!(!learned.of(learner).contains(&commit(2).0));
         }
     }
 
@@ -622,6 +734,30 @@ mod tests {
     }
 
     #[test]
+    fn draws_read_a_commit_past_one_view_through_several() {
+        let large = (0x6_0000_0000, 2 * DRAWS_VIEW_BYTES + 0x1_0000);
+        let commits = [COMMIT, GIVEN, large];
+        let views = [
+            (0, COMMIT),
+            (1, GIVEN),
+            (2, (large.0, DRAWS_VIEW_BYTES)),
+            (2, (large.0 + DRAWS_VIEW_BYTES, DRAWS_VIEW_BYTES)),
+            (2, (large.0 + 2 * DRAWS_VIEW_BYTES, 0x1_0000)),
+        ];
+        let made = draws_views(&commits, 5);
+        assert_eq!((&made.views[..], made.left_out), (&views[..], 0));
+        // One that does not fit whole takes no view, and a smaller one after
+        // it still does.
+        let made = draws_views(&[COMMIT, large, (0x7_0000_0000, 4)], 3);
+        let last = (2, (0x7_0000_0000, 4));
+        assert_eq!((made.views, made.left_out), (vec![views[0], last], 1));
+        // One of a view's very bytes takes one.
+        let whole = (large.0, DRAWS_VIEW_BYTES);
+        assert_eq!(draws_views(&[whole], 1).views, [(0, whole)]);
+        assert_eq!(draws_views(&[], 0), DrawsViews::default());
+    }
+
+    #[test]
     fn the_lines_say_what_each_report_taught() {
         let at = COMMIT.0 + 0x40;
         assert_eq!(
@@ -663,6 +799,13 @@ mod tests {
             "learned regions so far: given 5, learned 1, replaced 1, not learnable 2; \
              default-entry dispatches stopped for memory not given 2; \
              tables 2 of 103 views, made in 200 us, longest 160 us, beside walks of 100 us"
+        );
+        counts.left_out = 4;
+        assert_eq!(counts.total(), 13 + 4, "nor a draw refused for them");
+        assert_eq!(
+            counts.draws_line(),
+            "learned commits of draws so far: learned 1, replaced 1, not learnable 2; \
+             tables 2 of 103 views, 4 commits left out, made in 200 us, longest 160 us"
         );
     }
 }

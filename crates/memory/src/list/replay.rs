@@ -838,10 +838,11 @@ pub struct Executed {
     /// buffer: no host record there, not read, past the records read, or
     /// a base in no held commit (§12.4 step 52).
     pub heap_records_not_given: u64,
-    /// Made dispatches on a wide compute entry whose stop reported an
-    /// address whose held commit was learned for their program
-    /// (`Hatch::RegionLearnedFromStop`, docs/shader-draw-form.md §12.4
-    /// step 56), reported with the next execute as `stops_reached` is.
+    /// Made dispatches on a wide compute entry, and stages of made draws,
+    /// whose stop reported an address whose held commit was learned for
+    /// their program or for every draw (`Hatch::RegionLearnedFromStop`,
+    /// docs/shader-draw-form.md §12.4 steps 56 and 134), reported with the
+    /// next execute as `stops_reached` is.
     pub regions_learned_from_stop: u64,
     /// Title regions that draws, or dispatches' tables of learned commits,
     /// read, kept in system RAM since the last execute, with

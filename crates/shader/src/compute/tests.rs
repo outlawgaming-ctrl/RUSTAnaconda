@@ -181,7 +181,8 @@ fn a_wide_entry_declares_and_reaches_the_eighth_region_and_the_default_none_past
         !hlsl.contains("third_index"),
         "the default's reads are not kept"
     );
-    assert!(wide.program.starts_with(crate::PRELUDE_WIDE));
+    let prelude = crate::PRELUDE_WIDE.strip_suffix(crate::PRELUDE_REST);
+    assert!(wide.program.starts_with(prelude.unwrap()));
     let entry = wide.compute_waves(GROUP_THREADS).unwrap();
     assert!(entry.contains("RWByteAddressBuffer memory7 : register(u9);"));
     assert_eq!(wide.memory_regions(), COMPUTE_REGIONS);
@@ -224,11 +225,18 @@ fn the_wide_and_default_entries_agree_on_what_a_dispatch_shares() {
         let (tables, _) = tables.split_once("\nuint2 shape_").unwrap();
         tables.to_string()
     };
+    // The form is chosen by the bytes of the cases, so they are the same.
+    let cases = |lowered: &Lowered| {
+        let (_, cases) = lowered.program.split_once("\nuint2 shape_").unwrap();
+        let (cases, _) = cases.split_once(crate::RUN_HEAD).unwrap();
+        cases.to_string()
+    };
     for (n, words) in programs.iter().enumerate() {
         let default = lower_compute(words, STEP_LIMIT);
         let wide = lower_compute_wide(words, STEP_LIMIT);
         let tables = shape_tables(&default);
         assert_eq!(tables, shape_tables(&wide), "{words:#x?}");
+        assert_eq!(cases(&wide), cases(&default), "{words:#x?}");
         assert_eq!(tables.contains("shape_args["), n == programs.len() - 1);
         assert_eq!(wide.stops(), default.stops(), "{words:#x?}");
         assert_eq!(wide.layout.wave_dwords(), default.layout.wave_dwords());
@@ -990,13 +998,15 @@ fn a_wide_entry_is_what_it_was_before_wide_mesh_waves() {
     // [`PINNED_ENTRIES`], the texts diffed to differ in those lines alone;
     // and by step 123: its three constants, the table of learned commits
     // with its search and call, and the comments beside them. With those
-    // taken out again the text had the digest before.
+    // taken out again the text had the digest before. Step 134 moved that
+    // table's lines again, which draws share, and has the address reported
+    // forgotten at each step and at any other stop; no run was between.
     let words = program(&[&STORE_X2[..], &ADD_GLC, &SCALAR_X2].concat());
     let wide = lower_compute_wide(&words, STEP_LIMIT);
     let entry = wide.compute_waves(GROUP_THREADS).unwrap();
     assert_eq!(
         crate::tests::digest(&entry),
-        10_075_556_249_140_756_031,
+        14_087_624_019_674_563_976,
         "{entry}"
     );
 }
@@ -1010,7 +1020,7 @@ fn a_wide_entry_is_what_it_was_before_wide_mesh_waves() {
 const PINNED_DRAW_ENTRIES: u64 = 16_150_145_201_500_477_747;
 
 #[test]
-fn a_wide_entry_reports_its_last_missed_address_after_the_stop_slots_and_no_other_entry_does() {
+fn a_wide_entry_reports_the_address_it_missed_after_the_stop_slots_and_a_default_one_none() {
     // Step 56: one program alone and one whose group runs together (a
     // barrier), each in its wide and default entry.
     let alone = [&STORE_X2[..], &ADD_GLC].concat();
@@ -1025,7 +1035,6 @@ fn a_wide_entry_reports_its_last_missed_address_after_the_stop_slots_and_no_othe
         for line in [
             flag.as_str(),
             "static uint2 missed = uint2(0u, 0u);",
-            "missed = address;",
             "void report_miss()",
             "InterlockedCompareExchange(stops[STOP_MISS_FLAG], 0u, 1u, was);",
             "stops[STOP_MISS_FLAG + 2u] = missed.y;",
@@ -1036,29 +1045,15 @@ fn a_wide_entry_reports_its_last_missed_address_after_the_stop_slots_and_no_othe
         assert_eq!(entry.matches("report_miss()").count(), 2);
         let called = entry.rfind("report_miss();").unwrap();
         if grouped {
-            // The group's waves share the static: cleared before each run,
-            // reported right after the run that stopped, before a later
-            // wave's run can overwrite it.
-            assert_eq!(
-                entry.matches("missed_set = 0u;").count(),
-                2,
-                "declared, cleared"
-            );
-            let cleared = entry.rfind("missed_set = 0u;").unwrap();
-            let run = "run();";
-            let ran = cleared + entry[cleared..].find(run).unwrap();
+            // The group's waves share the static: reported right after the
+            // run that stopped, before a later wave's run clears it.
+            let ran = entry.rfind("run();").unwrap();
             assert!(ran < called, "{entry}");
-            assert!(!entry[ran + 1..called].contains(run), "{entry}");
-            assert!(entry.contains("if (after != ENDED && after != AT_BARRIER)"));
         } else {
             // After the wave's stop is counted.
             assert!(entry.rfind("count_stop();").unwrap() < called, "{entry}");
-            assert_eq!(
-                entry.matches("missed_set = 0u;").count(),
-                1,
-                "declared only"
-            );
         }
+        reports_what_stopped_it(&entry, wide.stops());
         assert_eq!(wide.miss_dwords(), MISS_DWORDS);
         let default = lower_compute(&words, STEP_LIMIT);
         let entry = default.compute_waves(GROUP_THREADS).unwrap();
@@ -1068,6 +1063,68 @@ fn a_wide_entry_reports_its_last_missed_address_after_the_stop_slots_and_no_othe
         assert_eq!(default.miss_dwords(), 0);
     }
     assert_eq!(MISS_DWORDS, 3, "a flag, then the address's two halves");
+}
+
+/// That `fxc`, what FXC reads of an entry that learns, holds neither the table
+/// nor its list: of them only the function that asks, which finds nothing
+/// there, and its one call.
+pub(crate) fn holds_no_table(fxc: &str) {
+    let code = fxc.lines().filter(|line| !line.starts_with("//"));
+    let named: Vec<_> = code.filter(|line| line.contains("learned")).collect();
+    assert_eq!(named.len(), 2, "{named:?}");
+    assert!(named.iter().all(|line| line.contains("learned_or_missed(")));
+}
+
+/// The lines of `text` that only shader model 6 reads, and the others, a line
+/// each with no space before it.
+pub(crate) fn guarded(text: &str) -> (String, String) {
+    let (mut guarded, mut fxc) = (String::new(), String::new());
+    let mut inside = false;
+    for line in text.lines() {
+        match line.trim() {
+            "#if __SHADER_TARGET_MAJOR >= 6" => inside = true,
+            "#endif" => inside = false,
+            line => {
+                let to = if inside { &mut guarded } else { &mut fxc };
+                to.extend([line, "\n"]);
+            }
+        }
+    }
+    assert!(!inside);
+    (guarded, fxc)
+}
+
+/// Step 134: that `entry`, one that learns whose stop table is `stops`,
+/// reports the address that stopped its wave: each step clears the one
+/// before's, only the first in it is kept, one past a buffer's bound is not,
+/// and a stop for anything but [`NOT_GIVEN`] reports none.
+pub(crate) fn reports_what_stopped_it(entry: &str, stops: &[Stop]) {
+    let lines: Vec<_> = entry.lines().map(str::trim).collect();
+    let at = |line: &str| lines.iter().position(|&l| l == line).unwrap();
+    let run = at("[fastopt] while (stop == RUNNING)");
+    assert_eq!(lines[run + 1..run + 3], ["{", "missed_set = 0u;"]);
+    let missed = at("missed = address;");
+    assert_eq!(
+        lines[missed - 2],
+        "if (dword.y == 0u && missed_set == 0u)",
+        "and no other line sets it"
+    );
+    assert_eq!(entry.matches("missed = address;").count(), 1);
+    for within in [
+        "mem_dword_in(byte_address(buffer.xy, at), buffer_holds(buffer, at, DWORD_BYTES));",
+        "mem_dword_in(at.xy, at.z == RANGE_IN);",
+        "missed_set = within ? missed_set : before;",
+    ] {
+        assert_eq!(entry.matches(within).count(), 1, "{within}");
+    }
+    let report = &lines[at("void report_miss()")..];
+    let report = &report[..report.iter().position(|&l| l == "}").unwrap()];
+    let cases = report.iter().filter_map(|line| line.strip_prefix("case "));
+    let statuses: Vec<usize> = cases
+        .map(|status| status.trim_end_matches("u:").parse().unwrap())
+        .collect();
+    let slots: Vec<_> = statuses.iter().map(|n| FIRST_REASON_SLOT + n - 1).collect();
+    assert_eq!(slots, crate::not_given_stop_slots(stops));
 }
 
 #[test]
@@ -1085,33 +1142,21 @@ fn a_wide_entrys_learned_commits_and_their_call_stand_where_fxc_does_not_read_th
     assert!(text.contains(&format!(
         "static const uint LEARNED_MOST = {COMPUTE_LEARNED}u;"
     )));
-    let (mut guarded, mut fxc) = (String::new(), String::new());
-    let mut inside = false;
-    for line in text.lines() {
-        match line.trim() {
-            "#if __SHADER_TARGET_MAJOR >= 6" => inside = true,
-            "#endif" => inside = false,
-            line => {
-                let to = if inside { &mut guarded } else { &mut fxc };
-                to.extend([line, "\n"]);
-            }
-        }
-    }
-    assert!(!inside);
+    let (guarded, fxc) = guarded(&text);
     for line in [
         "ByteAddressBuffer learned[LEARNED_MOST] : register(t0, space1);",
         "uint2 learned_dword(uint2 address)",
         "[loop] for (uint by = LEARNED_MOST / 2u; by > 0u; by >>= 1u)",
-        // A header past the count is read from the block's start.
-        "uint header = at < count ? LAUNCH_LEARNED + 1u + at * REGION_DWORDS : 0u;",
-        "uint found = count != 0u ? LAUNCH_LEARNED + 1u + last * REGION_DWORDS : 0u;",
-        "learned[NonUniformResourceIndex(last)].Load(at.x * DWORD_BYTES);",
-        "uint2 dword = learned_dword(address);",
+        // A header past the count is read from the list's start.
+        "return launch[LAUNCH_LEARNED + at];",
+        "uint header = at < count ? 1u + at * REGION_DWORDS : 0u;",
+        "uint found = count != 0u ? 1u + last * REGION_DWORDS : 0u;",
+        "learned[NonUniformResourceIndex(last)].Load(index * DWORD_BYTES);",
+        "dword = learned_dword(address);",
     ] {
         assert!(guarded.contains(line), "{line}");
     }
-    let code = fxc.lines().filter(|line| !line.starts_with("//"));
-    assert_eq!(code.filter(|line| line.contains("learned")).count(), 0);
+    holds_no_table(&fxc);
     let default = entry(lower_compute(&words, STEP_LIMIT));
     assert!(!default.contains("learned") && !default.contains("#if"));
     assert!(!default.contains("LEARNED"));

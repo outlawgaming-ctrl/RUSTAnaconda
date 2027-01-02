@@ -12,7 +12,7 @@ use crate::state::{
 };
 use crate::{
     draw_stop_names, indented, lowered, region_header, DrawError, Lowered, Stop, COMPUTE_REGIONS,
-    IMAGES_READ, IMAGE_REGISTER, MEMORY1_REGISTER, PARAMETERS_OUT, VERTEX_STOPS,
+    COMPUTE_STOPS, IMAGES_READ, IMAGE_REGISTER, MEMORY1_REGISTER, PARAMETERS_OUT, VERTEX_STOPS,
     WRITABLE_MEMORY_REGISTER,
 };
 use anaconda_rdna::{EXP_PARAM_FIRST, EXP_POS_FIRST, EXP_PRIM};
@@ -145,14 +145,16 @@ pub fn mesh_stop_names(stops: &[Stop]) -> Vec<String> {
 /// [`COMPUTE_SHARE_LEAST_BYTES`](crate::COMPUTE_SHARE_LEAST_BYTES) passes
 /// the size a driver slows from.
 pub fn lower_mesh(program: &[u32], step_limit: u32) -> Lowered {
-    lower_mesh_given(program, VGPRS, step_limit)
+    lower_mesh_given(program, VGPRS, false, step_limit)
 }
 
 /// As [`lower_mesh`], for a program given `vgprs` VGPRs
-/// (`Wave64::vgpr_count`).
-pub(crate) fn lower_mesh_given(program: &[u32], vgprs: usize, step_limit: u32) -> Lowered {
+/// (`Wave64::vgpr_count`), which reads the commits draws' stops named where
+/// it `learns` ([`LaneLaunch::learns`](crate::LaneLaunch::learns)).
+pub fn lower_mesh_given(program: &[u32], vgprs: usize, learns: bool, step_limit: u32) -> Lowered {
     let mut emitter = Emitter::new(program, LANES).wide(true);
     emitter.vgprs = vgprs;
+    emitter.learns = learns;
     lowered(emitter, step_limit)
 }
 
@@ -257,6 +259,13 @@ impl Lowered {
     /// its place in the group in `s3`, each lane's thread number in `v5`)
     /// and runs it; the state, exports and allocation request included,
     /// stays in `waves` for [`assembly`].
+    ///
+    /// For a program that learns ([`Lowered::learns`]) it also binds
+    /// [`assembly`]'s `stops` buffer, at UAV register
+    /// [`COMPUTE_STOPS`](crate::COMPUTE_STOPS): a wave that stops reports the
+    /// address it was not given in the
+    /// [`miss_dwords`](Lowered::miss_dwords) after its slots, where the
+    /// assembly entry counts the stop.
     pub fn mesh_waves(&self) -> Result<String, DrawError> {
         whole_waves(self)?;
         let wave_field = ((1u32 << WAVE_BITS) - 1) << WAVE_SHIFT;
@@ -274,9 +283,16 @@ impl Lowered {
         ] {
             let _ = writeln!(text, "static const uint {name} = {value}u;");
         }
+        if self.learns() {
+            let _ = writeln!(
+                text,
+                "RWStructuredBuffer<uint> stops : register(u{COMPUTE_STOPS});"
+            );
+        }
         text += crate::COMPUTE_STATE;
         text += &self.memory_state();
         text += &self.program;
+        text += &self.report_miss(stop_slots(self.stops().len()));
         text += "
 [numthreads(1, 1, 1)]
 void main(uint3 wave : SV_DispatchThreadID)
@@ -310,7 +326,10 @@ st({first}u + lane, thread + lane);
 "
             );
         }
-        text += "run();\n}\n";
+        text += match self.learns() {
+            false => "run();\n}\n",
+            true => "run();\nreport_miss();\n}\n",
+        };
         Ok(indented(&text))
     }
 }

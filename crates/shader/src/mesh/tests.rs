@@ -107,7 +107,7 @@ fn a_mesh_lowerings_waves_read_eight_regions_and_agree_with_lower_on_the_rest() 
     assert_eq!(eight.layout, two.layout);
     assert_eq!(eight.cost, two.cost);
     assert_eq!(assembly(&eight), assembly(&two));
-    assert_eq!(eight.miss_dwords(), 0, "only a compute entry reports one");
+    assert_eq!(eight.miss_dwords(), 0, "it does not learn");
     let waves = eight.mesh_waves().unwrap();
     for (n, register) in [0, 3, 71, 72, 73, 74, 75, 76].into_iter().enumerate() {
         let buffer = region_buffer(n);

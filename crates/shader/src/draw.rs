@@ -365,9 +365,9 @@ pub fn draw_stop_names(stops: &[Stop]) -> Vec<String> {
 /// count a load from memory the wave was not given, or a non-scalar load
 /// not dword-aligned (`anaconda_wave::memory::NOT_GIVEN`; a scalar load
 /// not aligned stops as `SCALAR_UNALIGNED`), in a program whose stop table is
-/// `stops`, a callee's code run's included: the stops a wide compute
-/// entry's reported address may explain (docs/shader-draw-form.md §12.4
-/// step 56).
+/// `stops`, a callee's code run's included: the stops that the address an
+/// entry that learns reported may explain (docs/shader-draw-form.md §12.4
+/// steps 56 and 134).
 pub fn not_given_stop_slots(stops: &[Stop]) -> Vec<usize> {
     fn not_given(error: &Error) -> bool {
         match error {
@@ -395,8 +395,9 @@ pub enum DrawStop {
 }
 
 impl Lowered {
-    /// Dwords of a draw entry's `stops` buffer: one per [`DrawStop`] the
-    /// program can give.
+    /// The stop slots of a draw entry's `stops` buffer, a dword each: one
+    /// per [`DrawStop`] the program can give. The buffer of an entry that
+    /// learns has [`miss_dwords`](Lowered::miss_dwords) after them.
     pub fn draw_stop_slots(&self) -> usize {
         stop_slots(self.stops().len())
     }
@@ -462,6 +463,7 @@ fn draw_state(lowered: &Lowered, stops: u8) -> String {
     text += &lowered.memory_state();
     text += &lowered.program;
     text += COUNT_STOP;
+    text += &lowered.report_miss(lowered.draw_stop_slots());
     text += RUN_UNLESS_LIMITED;
     text += DRAW_LAUNCH;
     text += match lowered.layout.lanes() {
@@ -521,8 +523,8 @@ InterlockedAdd(stops[slot], 1u);
 /// (`u32::MAX`) the slot never counts, so every lane runs. Both draw
 /// entries call it in place of `run()`. A compute wave runs to its own
 /// limit only: a launch test there would leave a later group unrun where
-/// the group interpreter runs it. A mesh shader's waves pass has no
-/// `stops` buffer and runs every wave. The slot is read once an
+/// the group interpreter runs it. A mesh shader's waves pass counts no
+/// stop and runs every wave. The slot is read once an
 /// invocation.
 pub(crate) const RUN_UNLESS_LIMITED: &str = "
 // Runs the wave, or leaves it stopped at the step limit unrun once a lane
@@ -1189,7 +1191,7 @@ impl Lowered {
     /// launched with and whose tail says where `memory` is, and
     /// the counts of its lanes' stops, `RWStructuredBuffer<uint> stops`
     /// at UAV register [`VERTEX_STOPS`], of [`draw_stop_slots`](Lowered::draw_stop_slots)
-    /// zeroed dwords (a vertex stage writing it needs a device of feature
+    /// and [`miss_dwords`](Lowered::miss_dwords) zeroed dwords (a vertex stage writing it needs a device of feature
     /// level 11_1 or above). It
     /// hands on `pos0` as `SV_Position` and each parameter `n` the program
     /// exports as `nointerpolation uint4` `PARAMn`, its channels not
@@ -1269,7 +1271,7 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
             None => text += "ok = false;\nuint4 position = uint4(0u, 0u, 0u, 0u);\n",
         }
         // A NaN position drops the vertex's primitives.
-        text += "if (!ok)\n{\ncount_stop();\n}\n";
+        text += self.count_stopped();
         text += "result.position = asfloat(ok ? position : uint4(0x7fc00000u, 0x7fc00000u, 0x7fc00000u, 0x7fc00000u));\nreturn result;\n}\n";
         Ok(indented(&(self.head.clone() + &text)))
     }
@@ -1570,9 +1572,18 @@ result.target{target} = {cast}(colour({first}u, {format}u, ok));
                 format = t.format.field(),
             );
         }
-        text +=
-            "if (!ok)\n{\ncount_stop();\n}\nif (not_valid || !ok)\n{\ndiscard;\n}\nreturn result;\n}\n";
+        text += self.count_stopped();
+        text += "if (not_valid || !ok)\n{\ndiscard;\n}\nreturn result;\n}\n";
         Ok(indented(&(self.head.clone() + &text)))
+    }
+
+    /// What a draw's entry does for a lane that is not `ok`: counts it and,
+    /// where the entry learns, reports what its stopped wave was not given.
+    fn count_stopped(&self) -> &'static str {
+        match self.learns() {
+            false => "if (!ok)\n{\ncount_stop();\n}\n",
+            true => "if (!ok)\n{\ncount_stop();\nreport_miss();\n}\n",
+        }
     }
 
     fn one_lane(&self) -> Result<(), DrawError> {

@@ -61,9 +61,10 @@ use super::commands::Commands;
 use super::context::GpuContext;
 use super::draw::{
     ShapeTableBuffer, COMPUTE_IMAGE_ROOT, COMPUTE_LAUNCH_ROOT, COMPUTE_LEARNED_ROOT,
-    COMPUTE_STOPS_ROOT, COMPUTE_WAVES_ROOT, COMPUTE_WRITABLE_MEMORY_ROOTS, DRAW_MEMORY_ROOTS,
-    GEOMETRY_STOPS_ROOT, IMAGE_ROOT, LAUNCH_ROOT, MESH_MEMORY_ROOTS, PIXEL_STOPS_ROOT,
-    VERTEX_IMAGE_ROOT, VERTEX_STOPS_ROOT, WAVES_ROOT, WRITTEN_ROOT,
+    COMPUTE_STOPS_ROOT, COMPUTE_WAVES_ROOT, COMPUTE_WRITABLE_MEMORY_ROOTS, DRAW_LEARNED_ROOTS,
+    DRAW_MEMORY_ROOTS, GEOMETRY_STOPS_ROOT, IMAGE_ROOT, LAUNCH_ROOT, MESH_LEARNED_ROOTS,
+    MESH_MEMORY_ROOTS, MESH_STOPS_ROOT, PIXEL_STOPS_ROOT, VERTEX_IMAGE_ROOT, VERTEX_STOPS_ROOT,
+    WAVES_ROOT, WRITTEN_ROOT,
 };
 use super::event::Event;
 use super::queries::{Counts, Part};
@@ -353,9 +354,9 @@ pub trait Resolve: Send + Sync {
         StopsRead::default()
     }
 
-    /// Made dispatches whose stop taught their program a held commit
-    /// since the last call (`Hatch::RegionLearnedFromStop`,
-    /// docs/shader-draw-form.md §12.4 step 56), counted by
+    /// Made dispatches, and stages of made draws, whose stop taught a held
+    /// commit since the last call (`Hatch::RegionLearnedFromStop`,
+    /// docs/shader-draw-form.md §12.4 steps 56 and 134), counted by
     /// [`Resolve::ran`]. By default none.
     fn learned_from_stop(&self) -> u64 {
         0
@@ -824,9 +825,30 @@ pub struct Arguments {
     /// §12.4 step 130); `None` for an entry that stores nothing, or a draw
     /// that could not be given it, whose launch block then names none.
     pub written: Option<WrittenRegion>,
+    /// The commits draws' stops named, which its entries that learn read;
+    /// `None` for a draw with no such entry.
+    pub learned: Option<DrawsLearned>,
     /// The named table slots of a draw given a list of regions whose buffer
     /// it does not hold to its end (`Hatch::SlotInNoCommitPassedOver`).
     pub slots_passed_over: u64,
+}
+
+/// What a draw binds of the commits draws' stops named
+/// ([`Arguments::learned`], docs/shader-draw-form.md §12.4 step 134): many
+/// draws of an execute share one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrawsLearned {
+    /// The table of their views in [`Resolve::image_heap`], by its GPU handle,
+    /// bound at the first of [`DRAW_LEARNED_ROOTS`], and for a mesh draw's
+    /// waves of [`MESH_LEARNED_ROOTS`].
+    pub table: u64,
+    /// The GPU address of the list the waves search
+    /// (`anaconda_shader::learned_list`), bound at the second: no other
+    /// table's is at it.
+    pub list: u64,
+    /// The GPU address of each of those commits, in the common state until a
+    /// draw reads it.
+    pub read: Arc<[u64]>,
 }
 
 /// A region of title memory a draw's vertices store to
@@ -1246,6 +1268,7 @@ impl Replayer {
             list: None,
             depth_bounds: NO_DEPTH_BOUNDS,
             read: Vec::new(),
+            learned_read: None,
             kept: Vec::new(),
             failed: None,
             probes: Vec::new(),
@@ -1907,6 +1930,9 @@ struct Recorder<'a> {
     /// their tables of learned commits: each moves the buffer it lies in
     /// out of the common state ([`Recorder::split_before_writing`]).
     read: Vec<u64>,
+    /// The list ([`DrawsLearned::list`]) of the last table of learned commits
+    /// a draw of the open list read, so those are in `read` once a list.
+    learned_read: Option<u64>,
     /// The pipelines the list names: a list holds no reference to them, so
     /// they are kept until the GPU has run it.
     kept: Vec<Pipeline>,
@@ -2142,6 +2168,7 @@ impl Recorder<'_> {
         self.list = None;
         self.passes_held = 0;
         self.read.clear();
+        self.learned_read = None;
         self.depth_bounds = NO_DEPTH_BOUNDS;
         match submitted {
             Ok(submitted) => {
@@ -2744,6 +2771,19 @@ impl Recorder<'_> {
                     let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr };
                     list.SetComputeRootDescriptorTable(COMPUTE_IMAGE_ROOT, table);
                 }
+                if let Some(learned) = &arguments.draw.learned {
+                    let [table, searched] = MESH_LEARNED_ROOTS;
+                    let ptr = learned.table;
+                    let handle = D3D12_GPU_DESCRIPTOR_HANDLE { ptr };
+                    list.SetComputeRootDescriptorTable(table, handle);
+                    list.SetComputeRootShaderResourceView(searched, learned.list);
+                    // The assembly entry's, which counts in its slots: the
+                    // waves write only the three dwords after them, the
+                    // address by the one that took the flag, so neither needs
+                    // a barrier.
+                    let stops = arguments.draw.vertex_stops;
+                    list.SetComputeRootUnorderedAccessView(MESH_STOPS_ROOT, stops);
+                }
                 list.Dispatch(pass.groups * GROUP_WAVES as u32, 1, 1);
                 list.ResourceBarrier(&[transition(
                     waves,
@@ -2858,15 +2898,17 @@ impl Recorder<'_> {
         let written: Vec<&ID3D12Resource> = std::iter::once(&region)
             .chain(more.iter().map(|(r, _)| r))
             .collect();
-        let to_unordered: Vec<_> = written
-            .iter()
-            .map(|r| {
+        // The title maps one page at many addresses, each a resource of its
+        // own here: what was read and is read next through another than the one
+        // written is ordered with the writes too.
+        let to_unordered: Vec<_> = std::iter::once(aliasing(None, None))
+            .chain(written.iter().map(|r| {
                 transition(
                     r,
                     D3D12_RESOURCE_STATE_COMMON,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 )
-            })
+            }))
             .collect();
         let back: Vec<_> = written
             .iter()
@@ -2881,6 +2923,7 @@ impl Recorder<'_> {
                 ]
             })
             .chain(stored.iter().map(unordered))
+            .chain([aliasing(None, None)])
             .collect();
         // SAFETY: a live buffer, held by the resolver until the list ran.
         let at = unsafe { waves.GetGPUVirtualAddress() };
@@ -3006,6 +3049,11 @@ impl Recorder<'_> {
         let memory = &arguments.memory[..regions];
         // Before a dispatch writes one of them the list is split.
         self.read.extend(memory);
+        if let Some(learned) = &arguments.learned {
+            if self.learned_read.replace(learned.list) != Some(learned.list) {
+                self.read.extend(&learned.read[..]);
+            }
+        }
         // SAFETY: the list is open. The pipeline and root signature are
         // kept until the GPU has run the list; the views and addresses are
         // the resolver's, live until the execute is settled (see `Resolve`).
@@ -3030,6 +3078,13 @@ impl Recorder<'_> {
             list.SetGraphicsRootUnorderedAccessView(VERTEX_STOPS_ROOT, arguments.vertex_stops);
             list.SetGraphicsRootUnorderedAccessView(PIXEL_STOPS_ROOT, arguments.pixel_stops);
             list.SetGraphicsRootUnorderedAccessView(GEOMETRY_STOPS_ROOT, arguments.geometry_stops);
+            if let Some(learned) = &arguments.learned {
+                let [table, searched] = DRAW_LEARNED_ROOTS;
+                let ptr = learned.table;
+                let handle = D3D12_GPU_DESCRIPTOR_HANDLE { ptr };
+                list.SetGraphicsRootDescriptorTable(table, handle);
+                list.SetGraphicsRootShaderResourceView(searched, learned.list);
+            }
             for (root, table) in [VERTEX_IMAGE_ROOT, IMAGE_ROOT]
                 .into_iter()
                 .zip(arguments.images)

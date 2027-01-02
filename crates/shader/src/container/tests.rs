@@ -1771,6 +1771,102 @@ fn a_draw_entry_is_wide_when_its_rows_name_a_later_table() {
     }
 }
 
+/// The wide draw entries of a program that loads, its rows naming also `row`:
+/// a vertex's, one that stores too, a pixel's and a mesh shader's, each with
+/// the text its waves run.
+fn wide_entries(row: [u32; TABLE_ROW_DWORDS]) -> [(DrawEntry, String); 4] {
+    // s_load_dwordx4 s[0:3], s[8:9], 0x20; buffer_load_dword v8, v1, s[0:3],
+    // 0 offen; and a store through the same V#.
+    let loads = [0xf408_0004, 0xfa00_0020, 0xe030_1000, 0x8000_0801];
+    let stores = [&loads[..], &STORE_S0].concat();
+    let rows = [[3, 0, 1, 0, 8], row];
+    let made = |stage, program: &[u32]| {
+        let code = code(&[program, &[ENDPGM]].concat());
+        let (mut record, tail) = record_with_rows(PIXEL_RECORD_BYTES, &code, &rows);
+        put(&mut record, EXPORT_PATCH_DWORDS_AT, PATCH_DWORDS as u32);
+        let container = container_of(&fssm_with(&[stage], &record, &code, &tail));
+        let entry = match stage {
+            PIXEL_STAGE => pixel_entry(&container, &[], 0, None, StepLimits::BUILT_IN),
+            PRIMITIVE_STAGE => mesh_entry(&container, StepLimits::BUILT_IN).0,
+            _ => vertex_entry(&container, None, StepLimits::BUILT_IN).0,
+        };
+        let entry = entry.unwrap();
+        let waves = entry.mesh.as_ref().map(|mesh| mesh.waves_hlsl.clone());
+        let text = waves.unwrap_or_else(|| entry.hlsl.clone());
+        (entry, text)
+    };
+    [
+        made(VERTEX_SLOT, &loads),
+        made(VERTEX_SLOT, &stores),
+        made(PIXEL_STAGE, &loads),
+        made(PRIMITIVE_STAGE, &loads),
+    ]
+}
+
+/// What this proves (§12.4 step 134): a wide draw entry whose rows name the
+/// view heap, and no other, learns: each of its loads that no region serves is
+/// searched for in the table of learned commits, which FXC does not read; and
+/// it reports what its stopped wave was not given, once, after all its stop
+/// slots, its stop counted first and its pixel not yet discarded.
+#[test]
+fn a_draw_entry_learns_when_its_rows_name_the_view_heap() {
+    use crate::compute::tests::{guarded, holds_no_table, reports_what_stopped_it};
+    for (entry, text) in wide_entries([5, 0, 1, 0, 9]) {
+        let slots = crate::not_given_stop_slots(&entry.stops);
+        assert!(!slots.is_empty());
+        assert_eq!(entry.learns, Some(slots));
+        let flag = entry.stop_slots();
+        assert!(text.contains(&format!("static const uint STOP_MISS_FLAG = {flag}u;")));
+        let (guarded, fxc) = guarded(&text);
+        for line in [
+            "StructuredBuffer<uint> learned_list : register(t0, space2);",
+            "return learned_list[at];",
+            "static const uint LEARNED_MOST = 1024u;",
+            "ByteAddressBuffer learned[LEARNED_MOST] : register(t0, space1);",
+            "dword = learned_dword(address);",
+        ] {
+            let of = if line.contains("LEARNED_MOST =") {
+                &fxc
+            } else {
+                &guarded
+            };
+            assert_eq!(of.matches(line).count(), 1, "{line}");
+        }
+        holds_no_table(&fxc);
+        reports_what_stopped_it(&text, &entry.stops);
+        // Said of an address alone that could name a commit, and by no entry
+        // FXC compiled, which has no table.
+        let teaches = "missed_set != 0u && missed.y != 0u && (missed.x & 3u) == 0u)";
+        assert_eq!(guarded.matches(teaches).count(), 1);
+        assert!(!fxc.contains("STOP_MISS_FLAG]"));
+        // Declared once and called once.
+        assert_eq!(text.matches("report_miss()").count(), 2);
+        let called = text.rfind("report_miss();").unwrap();
+        let counted = text.rfind("count_stop();");
+        assert_eq!(counted.is_none(), entry.mesh.is_some(), "the assembly's");
+        assert!(counted.map_or(true, |at| at < called));
+        assert!(text.rfind("discard;").map_or(true, |at| called < at));
+        assert!(text.rfind("run").unwrap() < called);
+    }
+    for (entry, text) in wide_entries([3, 16, 1, 0, 0x109]) {
+        assert_eq!(entry.learns, None);
+        for learning in ["missed", "learned", "LEARNED", "STOP_MISS_FLAG", "space"] {
+            assert!(!text.contains(learning), "{learning}");
+        }
+    }
+}
+
+#[test]
+fn a_wide_draw_entry_that_does_not_learn_is_what_it_was_before_any_did() {
+    // Pinned on the text before step 134.
+    let texts = wide_entries([3, 16, 1, 0, 0x109]).map(|(_, text)| text);
+    assert_eq!(
+        crate::tests::digest(&texts.concat()),
+        7_543_136_744_315_222_675,
+        "{texts:?}"
+    );
+}
+
 #[test]
 fn a_compute_program_whose_rows_start_at_s4_gets_its_entry() {
     // A table at s4 (slots 0 and 1) and one root constant at s5; 6 user

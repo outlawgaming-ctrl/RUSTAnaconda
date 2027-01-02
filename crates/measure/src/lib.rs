@@ -568,14 +568,15 @@ pub enum Hatch {
     /// pages of one section are one allocation (step 48, option 1) or a
     /// run shows no stop through such a buffer.
     HeapRecordPartlyGiven,
-    /// A made dispatch on a wide compute entry that stopped at a load
-    /// whose buffer only its waves knew, and reported its address: the
-    /// held commit there is given to the program's later dispatches, up to
-    /// 256 commits a program, four where FXC compiled the entry, the oldest
-    /// replaced (docs/shader-draw-form.md §12.4 steps 56 and 123). This
-    /// dispatch's waves stopped, counted `ShaderStopped`. Counted once per
-    /// such dispatch whose address was learned or replaced one. Removed when
-    /// a run shows none.
+    /// A made dispatch on a wide compute entry, or a stage of a made draw
+    /// whose launch names the view heap, that stopped at a load whose buffer
+    /// only its waves knew, and reported its address: the held commit there
+    /// is given to the program's later dispatches, up to 256 commits a
+    /// program, four where FXC compiled the entry, or to every later draw, up
+    /// to 1,024 in all, the oldest replaced (docs/shader-draw-form.md §12.4
+    /// steps 56, 123 and 134). This one's waves stopped, counted
+    /// `ShaderStopped`. Counted once per such dispatch or stage whose address
+    /// was learned or replaced one. Removed when a run shows none.
     RegionLearnedFromStop,
     /// A list barrier record (list slot 146) that names a subresource the
     /// host holds out of step with the title's barriers, applied from the

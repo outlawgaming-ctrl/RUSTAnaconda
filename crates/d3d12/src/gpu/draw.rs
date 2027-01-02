@@ -28,7 +28,7 @@ use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
 use anaconda_shader::container::compute_entry_wide;
 use anaconda_shader::{
     declared_parameters, fxc_takes, shape_table_entries, tables_in_buffers, GroupForm, ImageUse,
-    COMPUTE_LEARNED, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, COMPUTE_STOPS, ENTRY,
+    COMPUTE_LEARNED, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, COMPUTE_STOPS, DRAWS_LEARNED, ENTRY,
     GEOMETRY_PROFILE, GEOMETRY_STOPS, IMAGES_READ, IMAGES_STORED, IMAGE_REGISTER,
     INTEGER_IMAGES_READ, INTEGER_IMAGE_REGISTER, MEMORY1_REGISTER, PIXEL_PROFILE, PIXEL_STOPS,
     PROFILE, READ_MEMORY_REGISTERS, SHAPE_ARGS_REGISTER, SHAPE_ROWS_REGISTER, VERTEX_PROFILE,
@@ -99,6 +99,12 @@ pub const DRAW_MEMORY_ROOTS: [u32; COMPUTE_REGIONS] = [
 /// [`root_signature`]. The vertex entry's `stops` stand in for a draw that
 /// is given none, as a root UAV cannot be null: no store reaches them.
 pub const WRITTEN_ROOT: u32 = DRAW_MEMORY_ROOTS[COMPUTE_REGIONS - 1] + 1;
+/// The commits draws' stops named, as a wide [`root_signature`]'s entries
+/// that learn read them (docs/shader-draw-form.md §12.4 step 134): the table
+/// of their views, then the list the waves search for the one to read
+/// (`anaconda_shader::learned_list`). Bound only for a draw one of whose
+/// entries learns.
+pub const DRAW_LEARNED_ROOTS: [u32; 2] = [WRITTEN_ROOT + 1, WRITTEN_ROOT + 2];
 
 /// The root parameters of [`compute_root_signature`], by index: the
 /// wave form's bindings (`anaconda_shader::Lowered::hlsl`).
@@ -158,9 +164,11 @@ pub const COMPUTE_WRITABLE_MEMORY_ROOTS: [u32; COMPUTE_REGIONS] = {
 /// (docs/shader-draw-form.md §12.4 step 123), after its last region. Its
 /// root signature declares it whatever the entry was compiled by.
 pub const COMPUTE_LEARNED_ROOT: u32 = COMPUTE_WRITABLE_MEMORY_ROOTS[COMPUTE_REGIONS - 1] + 1;
-/// The register space of that table's views, from register 0 on: the
-/// entry's other bindings are in space 0.
+/// The register space of that table's views, and of a draw's, from register 0
+/// on: the entry's other bindings are in space 0.
 const LEARNED_SPACE: u32 = 1;
+/// The register space of the list a draw's waves search, at register 0.
+const LEARNED_LIST_SPACE: u32 = 2;
 
 // Each region's root as `compute_root_signature` lists its parameters:
 // the first three among the others, then 11 on, appended.
@@ -187,6 +195,15 @@ pub const MESH_MEMORY_ROOTS: [u32; COMPUTE_REGIONS] = [
     COMPUTE_MEMORY1_ROOT + 5,
     COMPUTE_MEMORY1_ROOT + 6,
 ];
+/// What [`mesh_root_signature`]'s entry binds only where it learns: the draw's
+/// learned commits, as [`DRAW_LEARNED_ROOTS`].
+pub const MESH_LEARNED_ROOTS: [u32; 2] = {
+    let last = MESH_MEMORY_ROOTS[COMPUTE_REGIONS - 1];
+    [last + 1, last + 2]
+};
+/// And the `stops` of the draw's assembly entry ([`COMPUTE_STOPS`]), where a
+/// wave that stops reports the address it was not given.
+pub const MESH_STOPS_ROOT: u32 = MESH_LEARNED_ROOTS[1] + 1;
 
 /// The lowest feature level the entries run at: a vertex entry writes its
 /// `stops` buffer, and UAVs outside the pixel and compute stages need
@@ -306,7 +323,8 @@ fn shader_model_6(device: &ID3D12Device) -> bool {
 /// (`anaconda_memory::DrawPipeline::wide`, docs/shader-draw-form.md §12.4
 /// step 93), then has each later region's buffer, `memory2` to `memory7`
 /// (t71 to t76, [`DRAW_MEMORY_ROOTS`]), for every stage, and for the vertex
-/// stage the one of them it may write, a UAV (u1, [`WRITTEN_ROOT`]): 30
+/// stage the one of them it may write, a UAV (u1, [`WRITTEN_ROOT`]), and the
+/// commits draws' stops named, for every stage ([`DRAW_LEARNED_ROOTS`]): 33
 /// dwords.
 pub fn root_signature(
     device: &ID3D12Device,
@@ -325,6 +343,7 @@ pub fn root_signature(
     };
     let (srv, uav) = (D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV);
     let images = &[image_ranges(), writable_image_ranges()];
+    let learned = [learned_views(DRAWS_LEARNED)];
     // In the order of MEMORY_ROOT, LAUNCH_ROOT, VERTEX_STOPS_ROOT,
     // PIXEL_STOPS_ROOT, GEOMETRY_STOPS_ROOT, IMAGE_ROOT, MEMORY1_ROOT,
     // WAVES_ROOT and VERTEX_IMAGE_ROOT.
@@ -350,6 +369,8 @@ pub fn root_signature(
         assert_eq!(parameters.len(), WRITTEN_ROOT as usize);
         let (written, vertex) = (WRITTEN_REGISTER.into(), D3D12_SHADER_VISIBILITY_VERTEX);
         parameters.push(parameter(uav, written, vertex));
+        assert_eq!(parameters.len(), DRAW_LEARNED_ROOTS[0] as usize);
+        parameters.extend(learned_parameters(&learned));
     }
     root_signature_of(device, &parameters, "draw root signature")
 }
@@ -409,13 +430,7 @@ pub fn compute_root_signature(
         assert_eq!(parameters.len(), COMPUTE_WRITABLE_MEMORY_ROOTS[n] as usize);
         parameters.push(parameter(uav, register));
     }
-    let learned = [D3D12_DESCRIPTOR_RANGE {
-        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        NumDescriptors: COMPUTE_LEARNED as u32,
-        BaseShaderRegister: 0,
-        RegisterSpace: LEARNED_SPACE,
-        OffsetInDescriptorsFromTableStart: 0,
-    }];
+    let learned = [learned_views(COMPUTE_LEARNED)];
     if regions == COMPUTE_REGIONS {
         assert_eq!(parameters.len(), COMPUTE_LEARNED_ROOT as usize);
         parameters.push(image_table(&learned, D3D12_SHADER_VISIBILITY_ALL));
@@ -428,10 +443,13 @@ pub fn compute_root_signature(
 /// `anaconda_shader::lower_mesh`): the first five parameters of
 /// [`compute_root_signature`], then the buffer of each region after the
 /// second, `memory2` to `memory7` (t71 to t76, after the images',
-/// [`MESH_MEMORY_ROOTS`]), all read only: 21 of the 64 dwords a root
-/// signature holds (docs/shader-draw-form.md §12.4 step 86).
+/// [`MESH_MEMORY_ROOTS`]), all read only (docs/shader-draw-form.md §12.4
+/// step 86), and what an entry that learns reads and writes besides
+/// ([`MESH_LEARNED_ROOTS`], [`MESH_STOPS_ROOT`], step 134): 26 of the 64 dwords
+/// a root signature holds.
 pub fn mesh_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
     let images = image_ranges();
+    let learned = [learned_views(DRAWS_LEARNED)];
     let mut parameters = wave_parameters(&images);
     for (n, &register) in READ_MEMORY_REGISTERS.iter().enumerate().skip(2) {
         assert_eq!(parameters.len(), MESH_MEMORY_ROOTS[n] as usize);
@@ -440,7 +458,42 @@ pub fn mesh_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature,
             register,
         ));
     }
+    assert_eq!(parameters.len(), MESH_LEARNED_ROOTS[0] as usize);
+    parameters.extend(learned_parameters(&learned));
+    assert_eq!(parameters.len(), MESH_STOPS_ROOT as usize);
+    parameters.push(descriptor_parameter(
+        D3D12_ROOT_PARAMETER_TYPE_UAV,
+        COMPUTE_STOPS,
+    ));
     root_signature_of(device, &parameters, "mesh waves root signature")
+}
+
+/// The views, `most` of them, of a table of learned commits.
+fn learned_views(most: usize) -> D3D12_DESCRIPTOR_RANGE {
+    D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: most as u32,
+        BaseShaderRegister: 0,
+        RegisterSpace: LEARNED_SPACE,
+        OffsetInDescriptorsFromTableStart: 0,
+    }
+}
+
+/// The parameters of the commits draws' stops named, in the order of
+/// [`DRAW_LEARNED_ROOTS`], seen by every stage; `views` are the table's and
+/// must outlive their use.
+fn learned_parameters(views: &[D3D12_DESCRIPTOR_RANGE]) -> [D3D12_ROOT_PARAMETER; 2] {
+    let list = D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+        Anonymous: D3D12_ROOT_PARAMETER_0 {
+            Descriptor: D3D12_ROOT_DESCRIPTOR {
+                ShaderRegister: 0,
+                RegisterSpace: LEARNED_LIST_SPACE,
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    [image_table(views, D3D12_SHADER_VISIBILITY_ALL), list]
 }
 
 /// The parameters every root signature of the wave form starts with, in

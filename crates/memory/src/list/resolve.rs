@@ -59,11 +59,15 @@ pub struct DrawFacts {
     /// How the launch SGPRs are filled, or why not; shared, as every draw
     /// of the description reads it.
     pub launch: Result<Arc<Launch>, LaunchRefusal>,
-    /// Dwords of the vertex, pixel and geometry `stops` buffers.
+    /// The stop slots of the vertex, pixel and geometry `stops` buffers
+    /// (`crate::DrawPipeline::stop_slots`).
     pub stop_slots: [usize; 3],
     /// What each slot of the vertex and pixel `stops` buffers counts;
     /// shared, as every draw of the description reads it.
     pub stop_names: Arc<[Vec<String>; 2]>,
+    /// Which of those count a load not given, for an entry that learns
+    /// (`crate::DrawPipeline::learns`).
+    pub learns: [Option<Arc<[usize]>>; 2],
     /// What the vertex entry's fetch plan reads, `None` when it fetches
     /// nothing.
     pub fetch: Option<FetchFacts>,
@@ -141,6 +145,7 @@ impl DrawFacts {
             launch: pipeline.launch.map(|l| Arc::new(l.clone())),
             stop_slots: pipeline.stop_slots,
             stop_names: Arc::new(pipeline.stop_names.map(<[String]>::to_vec)),
+            learns: pipeline.learns.map(|slots| slots.map(Arc::from)),
             fetch: pipeline.fetch.cloned(),
             interpolates: pipeline.interpolates,
             images: Arc::new(pipeline.images.map(<[ImageUse]>::to_vec)),
@@ -3236,6 +3241,7 @@ mod tests {
             launch: Err(LaunchRefusal::NotRead),
             stop_slots: [2, 2, 0],
             stop_names: Default::default(),
+            learns: [None, None],
             fetch: None,
             interpolates: false,
             images: Default::default(),
@@ -3520,6 +3526,7 @@ mod tests {
             launch: Ok(&launch),
             stop_slots: [3, 4, 0],
             stop_names: [&names, &[]],
+            learns: [Some(&[2]), None],
             fetch: Some(&fetch),
             interpolates: true,
             images: [&[], std::slice::from_ref(&image)],
@@ -3540,6 +3547,7 @@ mod tests {
                 launch: Ok(Arc::new(launch.clone())),
                 stop_slots: [3, 4, 0],
                 stop_names: Arc::new([names.clone(), Vec::new()]),
+                learns: [Some(Arc::from([2])), None],
                 fetch: Some(fetch.clone()),
                 interpolates: true,
                 images: Arc::new([Vec::new(), vec![image.clone()]]),
@@ -3552,11 +3560,16 @@ mod tests {
         );
         // A plain draw is given a list when a stage names slots, which are
         // taken once: the first stage's, then those the pixel's alone names.
+        let plain = DrawPipeline {
+            mesh: None,
+            learns: [None, None],
+            ..pipeline
+        };
         let of = |table_slots, mesh| {
             let facts = DrawFacts::of(&DrawPipeline {
                 table_slots,
                 mesh,
-                ..pipeline
+                ..plain
             });
             facts.wide_slots.map(|slots| slots.to_vec())
         };
@@ -3571,7 +3584,14 @@ mod tests {
         assert_eq!(of([&[], &[]], None), None, "a narrow draw");
         // A mesh draw's waves read a list whatever they name.
         assert_eq!(of([&[], &[]], pipeline.mesh), Some(vec![Vec::new(); 2]));
-        // So do those of a draw whose vertices store.
+        // So does an entry that learns from its stops, and that of a draw whose
+        // vertices store.
+        let learning = DrawFacts::of(&DrawPipeline {
+            table_slots: [&[], &[]],
+            learns: [None, Some(&[2])],
+            ..plain
+        });
+        assert_eq!(learning.wide_slots, Some(Arc::default()));
         let written = BufferSite {
             steps: Arc::new([]),
             base: [Word::Launch(8), Word::Launch(9)],
@@ -3579,8 +3599,7 @@ mod tests {
         let storing = DrawFacts::of(&DrawPipeline {
             table_slots: [&[], &[]],
             written: Some(&written),
-            mesh: None,
-            ..pipeline
+            ..plain
         });
         assert_eq!(storing.wide_slots, Some(Arc::default()));
         assert_eq!(storing.written, Some(written));

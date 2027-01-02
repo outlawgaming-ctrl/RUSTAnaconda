@@ -563,6 +563,7 @@ void main(triangle Corner corners[{CORNERS}], inout TriangleStream<Corner> outpu
                 images: [None; 2],
                 stored: Vec::new(),
                 written: None,
+                learned: None,
                 slots_passed_over: 0,
             },
             index: Some(address(&self.indices)),
