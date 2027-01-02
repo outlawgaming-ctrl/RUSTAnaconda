@@ -32,6 +32,7 @@ use anaconda_memory::homes::{
     aligned, freed, home_in, padded, rounded, HomeCounts, HomeFree, HomeKept,
 };
 use anaconda_memory::list::indirect::WrittenCounts;
+use anaconda_memory::list::learned::HeldCommit;
 use anaconda_memory::list::replay::{refuse_all, Executed, Frame};
 use anaconda_memory::list::resolve::StopsRead;
 use anaconda_memory::list::shader_view::Viewed;
@@ -54,6 +55,7 @@ use anaconda_watch::{overlapped_done, WriteWatch};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::c_void;
 use std::fmt;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -978,6 +980,18 @@ impl Held {
         Some((region.base, region.len))
     }
 
+    /// The committed region that holds `address`, with the pool pages under
+    /// it.
+    pub(crate) fn commit_of(&self, address: u64) -> Option<HeldCommit> {
+        let at = self.map.find(address)?;
+        let region = &self.regions[&at.resource.0];
+        Some(HeldCommit {
+            base: region.base,
+            len: region.len,
+            pages: region.pages.clone(),
+        })
+    }
+
     /// The title's address and bytes of the upload home that holds
     /// `address`, if one does: not its region's, which starts at the
     /// heap's mapped byte 0, before the home where the map is not aligned.
@@ -1366,6 +1380,9 @@ struct Region {
     /// Where it lies in the pool, when it is a view of physical pages
     /// keyed by chunk (step 67.10).
     pool: Option<Keyed>,
+    /// The numbers of the pool pages it is a view of, keyed or not; empty
+    /// for an allocation of its own (step 123).
+    pages: Range<u64>,
 }
 
 impl Region {
@@ -1813,6 +1830,7 @@ impl TitleHeaps {
                 opened: OpenSlot::Open(memory),
                 twin: Twin::None,
                 pool: None,
+                pages: 0..0,
             };
             held.regions.insert(base, region);
             homes.counts.made(card, started.elapsed());
@@ -2220,8 +2238,13 @@ impl TitleHeaps {
         let len = allocation_len(base)?;
         let mut held = self.held.lock().unwrap();
         // A view is an allocation of its own, so its region's base.
-        let keyed = view.filter(|v| v.at == base).map(|v| held.pool_key(v));
+        let view = view.filter(|v| v.at == base);
+        let keyed = view.map(|v| held.pool_key(v));
+        let pages = view.map_or(0..0, |v| v.page..v.page + v.len.div_ceil(POOL_PAGE_BYTES));
         if let Some(region) = held.regions.get_mut(&base) {
+            if view.is_some() {
+                region.pages = pages;
+            }
             // An allocation keeps its size; another size means a free was
             // missed, and the old heap would name pages that are gone.
             if region.len != len {
@@ -2251,6 +2274,7 @@ impl TitleHeaps {
             opened: OpenSlot::Closed,
             twin: Twin::None,
             pool: keyed.flatten(),
+            pages,
         };
         if self.opening == Opening::AtCommit {
             // Not mapped yet, so no other caller sees it opening.
@@ -2999,6 +3023,7 @@ mod tests {
             opened: OpenSlot::Closed,
             twin: Default::default(),
             pool: None,
+            pages: 0..0,
         };
         held.regions.insert(0x1000, region);
         assert_eq!(held.open_unordered(0x1000), None, "held, closed");

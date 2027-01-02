@@ -175,7 +175,7 @@ impl Status {
 /// base address as a pair, then its dwords' count.
 pub(crate) const LAUNCH_REGION: usize = SLOTS;
 /// Dwords of the region header.
-const REGION_DWORDS: usize = 3;
+pub(crate) const REGION_DWORDS: usize = 3;
 /// Then the header of the vertex buffer a draw fetches from,
 /// [`BUFFER_DWORDS`] long: its address as a pair, its stride in bytes
 /// ([`LAUNCH_BUFFER_STRIDE`]), then its vertices' count
@@ -233,11 +233,13 @@ pub(crate) const LAUNCH_GROUP_SGPR: usize = LAUNCH_FIRST_GROUP + 1;
 /// wide compute entry or a wide draw ([`COMPUTE_REGIONS`]) goes on with
 /// the header of each region after the third, in order
 /// ([`launch_region`]). A compute pass's block ends with its dispatch's
-/// groups in x and in y, after its entry's last region; a wide draw's with
+/// groups in x and in y, after its entry's last region, and a wide one's
+/// then with its learned commits ([`LAUNCH_LEARNED`]); a wide draw's with
 /// how many of its regions answer a 32-bit address (§12.4 step 86).
 pub(crate) const LAUNCH_REGION2: usize = LAUNCH_GROUP_SGPR + 1;
-/// Where the rest of the tail starts: a compute entry's ends with its
-/// dispatch's groups and a wide draw's with its low regions' count, after
+/// Where the rest of the tail starts: a compute entry's holds its
+/// dispatch's groups, then a wide one's its learned commits, and a wide
+/// draw's its low regions' count, after
 /// its last region's header. The lists of images come after all else
 /// ([`give_images`]).
 pub(crate) const LAUNCH_END: usize = LAUNCH_REGION2 + REGION_DWORDS;
@@ -256,6 +258,15 @@ pub const COMPUTE_REGIONS: usize = 8;
 /// dispatch of it wants more ([`Layout::compute_launch`]): `memory`,
 /// `memory1` and `memory2`.
 pub const COMPUTE_REGIONS_FIRST: usize = 3;
+
+/// The held commits of its program a wide compute entry reads at most
+/// through its table after its regions: those its earlier stops named
+/// (docs/shader-draw-form.md §12.4 step 123).
+pub const COMPUTE_LEARNED: usize = 256;
+/// Where a wide compute entry's launch block holds how many of them it is
+/// given, after its dispatch's groups in x and in y; then each one's
+/// header, as a region's.
+pub(crate) const LAUNCH_LEARNED: usize = launch_region(COMPUTE_REGIONS) + 2;
 
 /// Where region `n`'s header ([`REGION_DWORDS`] long) starts in the
 /// launch block: [`LAUNCH_REGION`], [`LAUNCH_REGION1`], then the third and
@@ -395,8 +406,8 @@ const LAUNCH_ALIGN_DWORDS: usize = 4;
 /// dispatch there is no room for takes none (docs/shader-draw-form.md §12.4
 /// step 82). Each has each `(sgpr, value)` of `sgprs`, every other register
 /// 0, the `regions` (as many as its entry's), the SGPR `group_sgpr` its
-/// groups' numbers start at and the dispatch's `groups`, as
-/// [`Layout::compute_launch`] makes it.
+/// groups' numbers start at, the dispatch's `groups` and a wide entry's
+/// `learned` commits, as [`Layout::compute_launch`] makes it.
 ///
 /// Panics when an SGPR is past the file, or as that does.
 pub fn compute_pass_launches(
@@ -405,12 +416,14 @@ pub fn compute_pass_launches(
     first_groups: impl Iterator<Item = u32>,
     group_sgpr: u8,
     groups: [u32; 3],
+    learned: &[Region],
 ) -> (Vec<u32>, usize) {
     let mut wave = Wave64::new();
     for &(sgpr, value) in sgprs {
         wave.sgprs[usize::from(sgpr)] = value;
     }
-    let mut block = Layout::default().compute_launch(&wave, regions, 0, group_sgpr, groups);
+    let layout = Layout::default();
+    let mut block = layout.compute_launch(&wave, regions, 0, group_sgpr, groups, learned);
     block.resize(block.len().next_multiple_of(LAUNCH_ALIGN_DWORDS), 0);
     let mut blocks = Vec::new();
     for first_group in first_groups {
@@ -730,14 +743,17 @@ impl Layout {
     /// [`LAUNCH_FIRST_GROUP`], `group_sgpr` at [`LAUNCH_GROUP_SGPR`] and
     /// the third region's header and each after it from
     /// [`LAUNCH_REGION2`] ([`launch_region`]), then the groups in x and in
-    /// y, which give a group's numbers from its place. `regions` are as
+    /// y, which give a group's numbers from its place, then for a wide
+    /// entry the `learned` commits: how many, and each one's header
+    /// ([`LAUNCH_LEARNED`]), sorted by base. `regions` are as
     /// many as the entry's ([`COMPUTE_REGIONS_FIRST`], or
     /// [`COMPUTE_REGIONS`] for a wide one), [`Region::NONE`] for each not
     /// given. Its head is what every wave of the pass is launched with
     /// before its numbers are set (`anaconda_wave::compute::launch_wave`).
     ///
-    /// Panics when `group_sgpr` is not an SGPR, as that launch does, or
-    /// `regions` are neither count.
+    /// Panics when `group_sgpr` is not an SGPR, as that launch does,
+    /// `regions` are neither count, or there are more `learned` than the
+    /// entry reads: none for a default one, [`COMPUTE_LEARNED`] for a wide.
     pub fn compute_launch(
         &self,
         wave: &Wave64,
@@ -745,6 +761,7 @@ impl Layout {
         first_group: u32,
         group_sgpr: u8,
         groups: [u32; 3],
+        learned: &[Region],
     ) -> Vec<u32> {
         assert!(
             usize::from(group_sgpr) < SGPRS,
@@ -755,6 +772,13 @@ impl Layout {
             "{} regions: an entry has {COMPUTE_REGIONS_FIRST} or {COMPUTE_REGIONS}",
             regions.len()
         );
+        let wide = regions.len() == COMPUTE_REGIONS;
+        let most = if wide { COMPUTE_LEARNED } else { 0 };
+        assert!(
+            learned.len() <= most,
+            "{} learned commits: the entry reads {most}",
+            learned.len()
+        );
         let mut block = self.launch(wave, [regions[0], regions[1]], None);
         block[LAUNCH_FIRST_GROUP] = first_group;
         block[LAUNCH_GROUP_SGPR] = group_sgpr.into();
@@ -764,6 +788,10 @@ impl Layout {
         }
         debug_assert_eq!(block.len(), launch_region(regions.len()));
         block.extend(&groups[..2]);
+        if wide {
+            block.push(learned.len() as u32);
+            block.extend(learned.iter().flat_map(|commit| commit.header()));
+        }
         block
     }
 
@@ -1108,7 +1136,8 @@ mod tests {
             base: 0x3_4040_0000,
             dwords: 0x20,
         };
-        let compute = layout.compute_launch(&wave, &[region, second, third], 9, 12, [5, 6, 7]);
+        let groups = [5, 6, 7];
+        let compute = layout.compute_launch(&wave, &[region, second, third], 9, 12, groups, &[]);
         assert_eq!(compute.len(), LAUNCH_END + 2);
         assert_eq!(compute[..LAUNCH_FIRST_GROUP], block[..LAUNCH_FIRST_GROUP]);
         assert_eq!(
@@ -1117,7 +1146,8 @@ mod tests {
         );
         // A wide entry's block goes on with each later region's header in
         // order, here a fourth given, the fifth to seventh not, and an
-        // eighth, and ends with the groups too.
+        // eighth, then the groups too, and ends with its learned commits:
+        // here none.
         let third = Region {
             base: 0x3_4040_0000,
             dwords: 0x20,
@@ -1133,9 +1163,9 @@ mod tests {
         let mut regions = [Region::NONE; COMPUTE_REGIONS];
         regions[..4].copy_from_slice(&[region, second, third, fourth]);
         regions[7] = eighth;
-        let compute = layout.compute_launch(&wave, &regions, 9, 12, [5, 6, 7]);
-        assert_eq!(compute.len(), LAUNCH_END + 5 * REGION_DWORDS + 2);
-        assert_eq!(compute.len(), launch_region(COMPUTE_REGIONS) + 2);
+        let compute = layout.compute_launch(&wave, &regions, 9, 12, groups, &[]);
+        assert_eq!(compute.len(), LAUNCH_END + 5 * REGION_DWORDS + 2 + 1);
+        assert_eq!(compute.len(), launch_region(COMPUTE_REGIONS) + 2 + 1);
         assert_eq!(compute[..LAUNCH_FIRST_GROUP], block[..LAUNCH_FIRST_GROUP]);
         assert_eq!(
             compute[LAUNCH_FIRST_GROUP..],
@@ -1161,7 +1191,8 @@ mod tests {
                 8,
                 0x70,
                 5,
-                6
+                6,
+                0
             ]
         );
         for (n, region) in regions.iter().enumerate() {
@@ -1334,7 +1365,7 @@ mod tests {
         for regions in [COMPUTE_REGIONS_FIRST, COMPUTE_REGIONS] {
             let regions = vec![Region::NONE; regions];
             let (plain, apart) =
-                compute_pass_launches(&[], &regions, [0, 64].into_iter(), 9, [99, 1, 1]);
+                compute_pass_launches(&[], &regions, [0, 64].into_iter(), 9, [99, 1, 1], &[]);
             let given = |first: &[_], pixel: &[_]| {
                 let mut blocks = plain.clone();
                 give_images(&mut blocks, 2, first, pixel);
@@ -1371,7 +1402,7 @@ mod tests {
         let groups = [100, 2, 1];
         let firsts = [0, 128, 5];
         let (blocks, apart) =
-            compute_pass_launches(&sgprs, &regions, firsts.into_iter(), 9, groups);
+            compute_pass_launches(&sgprs, &regions, firsts.into_iter(), 9, groups, &[]);
         assert_eq!(blocks.len(), 3 * apart);
         assert_eq!(apart % LAUNCH_ALIGN_DWORDS, 0, "each bound on its own");
         let mut head = Wave64::new();
@@ -1379,18 +1410,62 @@ mod tests {
         head.sgprs[2] = 7;
         for (block, first) in blocks.chunks(apart).zip(firsts) {
             // No primitive mask or M0: a compute wave is given none.
-            let alone = Layout::default().compute_launch(&head, &regions, first, 9, groups);
+            let alone = Layout::default().compute_launch(&head, &regions, first, 9, groups, &[]);
             assert_eq!(block[..alone.len()], alone);
             assert!(block[alone.len()..].iter().all(|&dword| dword == 0));
         }
-        let (none, _) = compute_pass_launches(&sgprs, &regions, [].into_iter(), 9, groups);
+        let (none, _) = compute_pass_launches(&sgprs, &regions, [].into_iter(), 9, groups, &[]);
         assert!(none.is_empty(), "a dispatch of no groups has no pass");
+    }
+
+    #[test]
+    fn each_wide_pass_block_ends_with_its_learned_commits_and_a_default_one_has_none() {
+        let commit = |n: u64| Region {
+            base: 0xb_0000_0000 + n * 0x2_0000,
+            dwords: 0x8000,
+        };
+        let learned: Vec<_> = (0..COMPUTE_LEARNED as u64).map(commit).collect();
+        let blocks = |regions: usize, learned: &[Region]| {
+            let (regions, firsts) = (vec![Region::NONE; regions], [0, 128]);
+            compute_pass_launches(&[], &regions, firsts.into_iter(), 9, [5, 6, 7], learned)
+        };
+        let (bare, _) = blocks(COMPUTE_REGIONS, &[]);
+        for given in [0, 1, COMPUTE_LEARNED] {
+            let (blocks, apart) = blocks(COMPUTE_REGIONS, &learned[..given]);
+            for (block, first) in blocks.chunks(apart).zip([0, 128]) {
+                assert_eq!(block[LAUNCH_FIRST_GROUP], first);
+                // All before the count is as with none: what every entry
+                // reads stays where it was.
+                let after = LAUNCH_FIRST_GROUP + 1..LAUNCH_LEARNED;
+                assert_eq!(block[after.clone()], bare[after]);
+                assert_eq!(block[LAUNCH_LEARNED - 2..LAUNCH_LEARNED], [5, 6]);
+                assert_eq!(block[LAUNCH_LEARNED], given as u32);
+                let headers = block[LAUNCH_LEARNED + 1..].chunks(REGION_DWORDS);
+                for (n, header) in headers.take(given).enumerate() {
+                    assert_eq!(header, [n as u32 * 0x2_0000, 0xb, 0x8000]);
+                }
+            }
+        }
+        let (default, apart) = blocks(COMPUTE_REGIONS_FIRST, &[]);
+        assert_eq!(default.len(), 2 * apart);
+        assert_eq!(
+            apart,
+            (launch_region(COMPUTE_REGIONS_FIRST) + 2).next_multiple_of(LAUNCH_ALIGN_DWORDS),
+            "no count"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "1 learned commits: the entry reads 0")]
+    fn a_default_compute_block_takes_no_learned_commit() {
+        let regions = [Region::NONE; COMPUTE_REGIONS_FIRST];
+        compute_pass_launches(&[], &regions, [0].into_iter(), 9, [1; 3], &[Region::NONE]);
     }
 
     #[test]
     #[should_panic(expected = "4 regions: an entry has 3 or 8")]
     fn a_compute_block_holds_an_entrys_count_of_regions() {
-        compute_pass_launches(&[], &[Region::NONE; 4], [0].into_iter(), 9, [1; 3]);
+        compute_pass_launches(&[], &[Region::NONE; 4], [0].into_iter(), 9, [1; 3], &[]);
     }
 
     #[test]

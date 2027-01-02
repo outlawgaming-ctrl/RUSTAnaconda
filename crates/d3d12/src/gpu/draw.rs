@@ -28,12 +28,13 @@ use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
 use anaconda_shader::container::compute_entry_wide;
 use anaconda_shader::{
     declared_parameters, fxc_takes, shape_table_entries, tables_in_buffers, GroupForm, ImageUse,
-    COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, COMPUTE_STOPS, ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS,
-    IMAGES_READ, IMAGES_STORED, IMAGE_REGISTER, INTEGER_IMAGES_READ, INTEGER_IMAGE_REGISTER,
-    MEMORY1_REGISTER, PIXEL_PROFILE, PIXEL_STOPS, PROFILE, READ_MEMORY_REGISTERS,
-    SHAPE_ARGS_REGISTER, SHAPE_ROWS_REGISTER, VERTEX_PROFILE, VERTEX_STOPS, WAVES_REGISTER,
-    WRITABLE_IMAGE_REGISTER, WRITABLE_INTEGER_IMAGE_REGISTER, WRITABLE_MEMORY1_REGISTER,
-    WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER, WRITABLE_MEMORY_REGISTERS,
+    COMPUTE_LEARNED, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, COMPUTE_STOPS, ENTRY,
+    GEOMETRY_PROFILE, GEOMETRY_STOPS, IMAGES_READ, IMAGES_STORED, IMAGE_REGISTER,
+    INTEGER_IMAGES_READ, INTEGER_IMAGE_REGISTER, MEMORY1_REGISTER, PIXEL_PROFILE, PIXEL_STOPS,
+    PROFILE, READ_MEMORY_REGISTERS, SHAPE_ARGS_REGISTER, SHAPE_ROWS_REGISTER, VERTEX_PROFILE,
+    VERTEX_STOPS, WAVES_REGISTER, WRITABLE_IMAGE_REGISTER, WRITABLE_INTEGER_IMAGE_REGISTER,
+    WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER,
+    WRITABLE_MEMORY_REGISTERS,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{c_void, CString};
@@ -145,6 +146,14 @@ pub const COMPUTE_WRITABLE_MEMORY_ROOTS: [u32; COMPUTE_REGIONS] = {
     }
     roots
 };
+
+/// The table of a wide compute entry's learned commits
+/// (docs/shader-draw-form.md §12.4 step 123), after its last region. Its
+/// root signature declares it whatever the entry was compiled by.
+pub const COMPUTE_LEARNED_ROOT: u32 = COMPUTE_WRITABLE_MEMORY_ROOTS[COMPUTE_REGIONS - 1] + 1;
+/// The register space of that table's views, from register 0 on: the
+/// entry's other bindings are in space 0.
+const LEARNED_SPACE: u32 = 1;
 
 // Each region's root as `compute_root_signature` lists its parameters:
 // the first three among the others, then 11 on, appended.
@@ -338,7 +347,9 @@ pub fn root_signature(device: &ID3D12Device, wide: bool) -> Result<ID3D12RootSig
 /// given more than three of its `regions` (a wide one,
 /// `anaconda_shader::lower_compute_wide`), then each later region's
 /// writable buffer, `memory3` to `memory7` (u5 to u9,
-/// [`COMPUTE_WRITABLE_MEMORY_ROOTS`]): 31 dwords with eight.
+/// [`COMPUTE_WRITABLE_MEMORY_ROOTS`]), and with all eight the table of its
+/// learned commits ([`COMPUTE_LEARNED_ROOT`]), of which only those a
+/// dispatch is given are views: 32 dwords.
 ///
 /// The table holds the images an entry reads, and after them, only when
 /// it `stores`, those it stores to: binding tier 2 wants every
@@ -377,6 +388,17 @@ pub fn compute_root_signature(
     for (n, &register) in later.skip(COMPUTE_REGIONS_FIRST) {
         assert_eq!(parameters.len(), COMPUTE_WRITABLE_MEMORY_ROOTS[n] as usize);
         parameters.push(parameter(uav, register));
+    }
+    let learned = [D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: COMPUTE_LEARNED as u32,
+        BaseShaderRegister: 0,
+        RegisterSpace: LEARNED_SPACE,
+        OffsetInDescriptorsFromTableStart: 0,
+    }];
+    if regions == COMPUTE_REGIONS {
+        assert_eq!(parameters.len(), COMPUTE_LEARNED_ROOT as usize);
+        parameters.push(image_table(&learned, D3D12_SHADER_VISIBILITY_ALL));
     }
     root_signature_of(device, &parameters, "compute root signature")
 }

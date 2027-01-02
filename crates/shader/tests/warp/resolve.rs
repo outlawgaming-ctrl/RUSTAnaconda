@@ -68,6 +68,7 @@ use anaconda_memory::list::{
     self as recorded, Command, IndexBuffer, IndexFormat, Recording, Topology, VertexBuffer,
     ViewHeap, DISPATCH_GROUPS_MAX,
 };
+use anaconda_memory::pool::PoolView;
 use anaconda_memory::{
     ComputeLowering, ComputeProgram, Descriptions, DrawPipeline, GpuMemory, MeshPipeline,
     WaitCaller,
@@ -5383,16 +5384,18 @@ fn a_dispatch_whose_tables_pass_three_regions_runs_on_the_wide_entry() {
 /// What this proves (§12.4 step 56), compiled in line: a dispatch on the
 /// wide entry whose wave loads through a record only the wave reads (its
 /// index is data) stops at that load and reports the address; the held
-/// commit there is learned, and the next dispatch is given it and stores
-/// the loaded dword with no stop, the dispatch counted learned once. With
-/// `give_no_learned_regions` (`ANACONDA_LEARNED_REGIONS_NOT_GIVEN`) a
-/// fresh title's dispatches stop every time and nothing is counted.
+/// commit there is learned, and the next dispatch is given it in its table
+/// (step 123) and stores the loaded dword with no stop, the dispatch
+/// counted learned once. With `give_no_learned_regions`
+/// (`ANACONDA_LEARNED_REGIONS_NOT_GIVEN`) a fresh title's dispatches stop
+/// every time and nothing is counted.
 #[test]
 fn a_stopped_wide_dispatch_teaches_its_program_the_commit_it_missed() {
     let _turn = turn();
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
+    require_dxc!(dxc::loaded());
     let gpu = Arc::new(gpu);
     for not_given in [false, true] {
         // Made first, so freed after the heaps.
@@ -5417,7 +5420,9 @@ fn a_stopped_wide_dispatch_teaches_its_program_the_commit_it_missed() {
             assert!(second.stops_reached >= 1, "{second:?}");
             assert_eq!(second.regions_learned_from_stop, 0, "{second:?}");
             assert_ne!(dwords_at(target.address(), STORE_BYTES)[0], HEAP_SOURCE);
+            assert_eq!(learned_given(&title), (0, 0, 0));
         } else {
+            assert_eq!(learned_given(&title), (0, 1, 1), "in its table");
             assert_eq!(
                 second,
                 Executed {
@@ -5430,6 +5435,346 @@ fn a_stopped_wide_dispatch_teaches_its_program_the_commit_it_missed() {
             assert_eq!(dwords_at(target.address(), STORE_BYTES)[0], HEAP_SOURCE);
         }
     }
+}
+
+/// The commits `title`'s dispatches were given for earlier stops: as
+/// regions, in how many tables, and by how many views of them.
+fn learned_given(title: &Title) -> (u64, u64, u64) {
+    let resolver = title.heaps().resolver().unwrap();
+    let counts = resolver.learned_counts().expect("the resolver is idle");
+    (counts.given, counts.tables.count, counts.views)
+}
+
+/// A program that adds up a chain of links (§12.4 step 123), each in
+/// memory that only the one before names: its table's low half in s4, as
+/// [`HEAP_LOADS`]'. It loads slot 0's buffer descriptor and the address of
+/// the first link ([`DATA_INDEX_AT`] past the table), then link by link
+/// four dwords ([`write_link`]), the next one's address and a value it
+/// adds, until that address is 0; every thread stores the sum at the start
+/// of slot 0's buffer.
+const CHAIN: &[u32] = &[
+    0xbe85_0380, // s_mov_b32 s5, 0
+    0xf408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+    0xfa00_0000,
+    0xf404_0302, // s_load_dwordx2 s[12:13], s[4:5], 0x80
+    0xfa00_0080,
+    0xbe94_0380, // s_mov_b32 s20, 0
+    WAIT_SCALAR,
+    0xf408_0406, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+    0xfa00_0000,
+    WAIT_SCALAR,
+    0x8014_1314, // s_add_u32 s20, s20, s19
+    0xbe8c_0410, // s_mov_b64 s[12:13], s[16:17]
+    0x880e_1110, // s_or_b32 s14, s16, s17
+    0xbf85_fff9, // s_cbranch_scc1 -7: the next link's load
+    0x7e02_0214, // v_mov_b32 v1, s20
+    0xe070_0000, // buffer_store_dword v1, off, s[8:11], 0
+    0x8002_0100,
+    0xbf81_0000, // s_endpgm
+];
+/// The bytes of a link.
+const LINK_BYTES: u64 = 16;
+/// Bytes from one of a [`chain_title`]'s tables to the next, past what a
+/// dispatch's table read covers.
+const CHAIN_TABLES: u64 = 0x400;
+
+/// Writes at `at`, in an allocation of the test's, the link of [`CHAIN`]
+/// that holds `value` and names the one at `next`, 0 for none.
+fn write_link(at: u64, next: u64, value: u32) {
+    let link = [next as u32, (next >> u32::BITS) as u32, 0, value];
+    // SAFETY: the test's, which the replayer has finished with.
+    unsafe { std::ptr::copy_nonoverlapping(link.as_ptr(), at as *mut u32, link.len()) };
+}
+
+/// The title of [`CHAIN`], its heap and the four regions its dispatches
+/// are given by name as a [`learned_title`]'s, and the heap's span.
+fn chain_title(
+    gpu: &Arc<GpuContext>,
+    heaps: &[Allocation],
+    walked: &[Allocation],
+) -> (Title, ViewHeap) {
+    let Counts(heap_loads) = heap_loads();
+    let chain = lowered_program(CHAIN, heap_loads.launch, vec![(0, 0)]);
+    let title = Title::of(gpu, chain, BTreeSet::new(), |dwords| dwords.fill(UNTOUCHED));
+    let heap = clear_of_title(&title, heaps);
+    let span = ViewHeap {
+        start: heap.address(),
+        bytes: ALLOCATION_BYTES as u64,
+    };
+    four_region_heap_record(&title, span, heap, walked);
+    (title, span)
+}
+
+/// A list of one dispatch of `title`'s [`CHAIN`] from the link at `first`,
+/// by the title's table `n`, which stores the sum at `to`.
+fn chain_list(title: &Title, span: ViewHeap, n: u64, first: u64, to: u64) -> Recording {
+    let table = title.host as u64 + STORE_TABLE_AT as u64 + n * CHAIN_TABLES;
+    write_table(table, &[store_record(to)]);
+    // SAFETY: past the table's one record, in the title's allocation.
+    unsafe { ((table + DATA_INDEX_AT) as *mut u64).write_unaligned(first) };
+    heap_load_list(table, span)
+}
+
+/// Made dispatches, each whole.
+fn made_whole(dispatches: u64) -> Executed {
+    Executed {
+        dispatches_made: dispatches,
+        heap_record_regions: dispatches,
+        ..Executed::default()
+    }
+}
+
+/// What this proves (§12.4 step 123), compiled in line by DXC, whose
+/// entries alone have the table: a dispatch whose loads walk twelve held
+/// commits, in no order of their addresses and each named only by the one
+/// before, stops at the first it is not given and learns one a dispatch;
+/// once it has learned them all it runs whole and stores the right sum,
+/// each read through its table. Before, four were kept, each new one in
+/// place of the oldest, and it never ended.
+#[test]
+fn a_dispatch_learns_a_chain_of_twelve_commits_one_a_stop_then_runs_whole() {
+    const LINKS: usize = 12;
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    require_dxc!(dxc::loaded());
+    let gpu = Arc::new(gpu);
+    // Made first, so freed after the heaps.
+    let target = Allocation::of(STORE_PATTERN);
+    let heaps = [Allocation::of(0), Allocation::of(0)];
+    let walked = [Allocation::of(OTHER_SOURCE), Allocation::of(OTHER_SOURCE)];
+    let commits: [Allocation; LINKS] = std::array::from_fn(|_| allocation_above_4_gib(UNTOUCHED));
+    let (title, span) = chain_title(&gpu, &heaps, &walked);
+    target.commit(title.heaps());
+    // Link n, at another place in each commit: every fifth commit in turn.
+    let link = |n: usize| commits[n * 5 % LINKS].address() + n as u64 * 0x104;
+    let value = |n: usize| 0x100_0001 * (n as u32 + 1);
+    for (n, commit) in commits.iter().enumerate() {
+        commit.commit(title.heaps());
+        let next = if n + 1 < LINKS { link(n + 1) } else { 0 };
+        write_link(link(n), next, value(n));
+    }
+    let list = || chain_list(&title, span, 0, link(0), target.address());
+    for n in 0..LINKS {
+        let stopped = title.execute(&list());
+        assert_eq!(stopped.dispatches_made, 1, "{stopped:?}");
+        assert!(stopped.stops_reached >= 1, "link {n}: {stopped:?}");
+        // The one before's, counted by the execute after it.
+        let taught = u64::from(n > 0);
+        assert_eq!(stopped.regions_learned_from_stop, taught, "{stopped:?}");
+    }
+    let whole = title.execute(&list());
+    assert_eq!(
+        whole,
+        Executed {
+            regions_learned_from_stop: 1,
+            ..made_whole(1)
+        }
+    );
+    let sum = (0..LINKS).map(value).fold(0, u32::wrapping_add);
+    assert_eq!(dwords_at(target.address(), STORE_BYTES)[0], sum);
+    // None as a region; a table of one commit, then of each more.
+    let tables = LINKS as u64;
+    assert_eq!(
+        learned_given(&title),
+        (0, tables, tables * (tables + 1) / 2)
+    );
+}
+
+/// What this proves (§12.4 step 123): a learned commit gives its first and
+/// its last dword; a load that runs one dword past it, and one at its
+/// address with a high half of 0, which names no one commit, stop.
+#[test]
+fn a_learned_commit_gives_its_first_and_last_dword_and_nothing_past_it() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    require_dxc!(dxc::loaded());
+    let gpu = Arc::new(gpu);
+    // Made first, so freed after the heaps.
+    let target = Allocation::of(STORE_PATTERN);
+    let heaps = [Allocation::of(0), Allocation::of(0)];
+    let walked = [Allocation::of(OTHER_SOURCE), Allocation::of(OTHER_SOURCE)];
+    let commit = allocation_above_4_gib(0);
+    let (title, span) = chain_title(&gpu, &heaps, &walked);
+    for allocation in [&target, &commit] {
+        allocation.commit(title.heaps());
+    }
+    let (first, end) = (commit.address(), commit.address() + ALLOCATION_BYTES as u64);
+    // The first link's first dword is the commit's; the last one's value is
+    // the commit's last.
+    let last = end - LINK_BYTES;
+    write_link(first, last, 0x1000);
+    write_link(last, 0, 0x234);
+    let execute = |at: u64| {
+        target.fill(STORE_PATTERN);
+        let executed = title.execute(&chain_list(&title, span, 0, at, target.address()));
+        (executed, dwords_at(target.address(), STORE_BYTES)[0])
+    };
+    let (learning, _) = execute(first);
+    assert!(learning.stops_reached >= 1, "{learning:?}");
+    let (whole, sum) = execute(first);
+    assert_eq!((whole.stops_reached, sum), (0, 0x1234), "{whole:?}");
+    for outside in [last + 4, first & u64::from(u32::MAX)] {
+        let (stopped, sum) = execute(outside);
+        assert!(stopped.stops_reached >= 1, "{outside:#x}: {stopped:?}");
+        assert_ne!(sum, 0x1234);
+    }
+    let (whole, sum) = execute(first);
+    assert_eq!((whole.stops_reached, sum), (0, 0x1234), "{whole:?}");
+}
+
+/// What this proves (§12.4 step 123): in one host list a dispatch reads a
+/// commit through its table, the next writes it as its slot 0's buffer, a
+/// region, and the third reads it through the table again. The list is
+/// split once, before the write, as the first read left the commit's
+/// buffer in a read state; and the third dispatch reads the bytes the
+/// second wrote.
+#[test]
+fn a_dispatch_that_writes_a_commit_read_by_a_table_splits_the_list_once() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    require_dxc!(dxc::loaded());
+    let gpu = Arc::new(gpu);
+    // Made first, so freed after the heaps.
+    let targets = [Allocation::of(STORE_PATTERN), Allocation::of(STORE_PATTERN)];
+    let heaps = [Allocation::of(0), Allocation::of(0)];
+    let walked = [Allocation::of(OTHER_SOURCE), Allocation::of(OTHER_SOURCE)];
+    let commits = [(); 2].map(|_| allocation_above_4_gib(0));
+    let (title, span) = chain_title(&gpu, &heaps, &walked);
+    for allocation in targets.iter().chain(&commits) {
+        allocation.commit(title.heaps());
+    }
+    let [read, other] = commits.each_ref().map(Allocation::address);
+    write_link(read, 0, 0x11);
+    write_link(other, 0, 0x22);
+    // The value of the link at `read`, its fourth dword.
+    let written = read + LINK_BYTES - 4;
+    let [before, after] = targets.each_ref().map(Allocation::address);
+    let lists = [
+        chain_list(&title, span, 0, read, before),
+        chain_list(&title, span, 1, other, written),
+        chain_list(&title, span, 2, read, after),
+    ];
+    // Each commit is learned at a stop of its own.
+    for list in [&lists[0], &chain_list(&title, span, 3, other, after)] {
+        let learning = title.execute(list);
+        assert!(learning.stops_reached >= 1, "{learning:?}");
+    }
+    let splits = || title.heaps().counters().unwrap().list_splits.unwrap();
+    let split = splits();
+    let executed = title.execute_all(&lists.each_ref());
+    assert_eq!(
+        executed,
+        Executed {
+            regions_learned_from_stop: 1,
+            ..made_whole(3)
+        }
+    );
+    assert_eq!(splits() - split, 1, "before the write alone");
+    let sum = |at| dwords_at(at, STORE_BYTES)[0];
+    assert_eq!((sum(before), sum(after)), (0x11, 0x22));
+}
+
+/// What this proves (§12.4 step 123): a learned commit the title freed is
+/// not given, and its bytes are read no more; one it mapped again at the
+/// same address is read as it is now.
+#[test]
+fn a_learned_commit_freed_and_mapped_again_reads_its_new_bytes() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    require_dxc!(dxc::loaded());
+    let gpu = Arc::new(gpu);
+    // Made first, so freed after the heaps.
+    let target = Allocation::of(STORE_PATTERN);
+    let heaps = [Allocation::of(0), Allocation::of(0)];
+    let walked = [Allocation::of(OTHER_SOURCE), Allocation::of(OTHER_SOURCE)];
+    let old = allocation_above_4_gib(0);
+    let (title, span) = chain_title(&gpu, &heaps, &walked);
+    for allocation in [&target, &old] {
+        allocation.commit(title.heaps());
+    }
+    let at = old.address();
+    write_link(at, 0, 0x11);
+    let execute = || {
+        target.fill(STORE_PATTERN);
+        let executed = title.execute(&chain_list(&title, span, 0, at, target.address()));
+        let stopped = executed.stops_reached >= 1;
+        (stopped, dwords_at(target.address(), STORE_BYTES)[0])
+    };
+    assert!(execute().0, "not learned yet");
+    assert_eq!(execute(), (false, 0x11));
+    let mut freed = Some(old);
+    assert!(title.heaps().release(at, 0, &mut || {
+        drop(freed.take());
+        true
+    }));
+    // Mapped again between two executes: the base was not forgotten, and
+    // the commit there now is another.
+    let new = Allocation::at(at, 0).expect("the room just freed");
+    write_link(at, 0, 0x22);
+    new.commit(title.heaps());
+    assert_eq!(execute(), (false, 0x22));
+    let mut freed = Some(new);
+    assert!(title.heaps().release(at, 0, &mut || {
+        drop(freed.take());
+        true
+    }));
+    // Freed: in no table, so the waves stop.
+    let (stopped, sum) = execute();
+    assert!(stopped && ![0x11, 0x22].contains(&sum), "{sum:#x}");
+}
+
+/// What this proves (§12.4 step 123): a learned view of a pool page that
+/// lies under a region of the dispatch too is given as a region, as before
+/// the table, and never in it: a buffer bound for writing and one bound
+/// for reading alone would lie over the same bytes. A view of another page
+/// is read through the table.
+#[test]
+fn a_learned_view_of_a_page_a_region_lies_over_is_a_region_too() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    require_dxc!(dxc::loaded());
+    let gpu = Arc::new(gpu);
+    // Made first, so freed after the heaps.
+    let target = Allocation::of(STORE_PATTERN);
+    let heaps = [Allocation::of(0), Allocation::of(0)];
+    let walked = [Allocation::of(OTHER_SOURCE), Allocation::of(OTHER_SOURCE)];
+    let views = [(); 2].map(|_| allocation_above_4_gib(0));
+    let (title, span) = chain_title(&gpu, &heaps, &walked);
+    // One page each, told as the run tells the title's views; the first
+    // two are of one page.
+    for (view, page) in [&target, &views[0], &views[1]].into_iter().zip([7, 7, 8]) {
+        let told = PoolView {
+            at: view.address(),
+            len: ALLOCATION_BYTES as u64,
+            page,
+            writable: true,
+            gpu_visible: true,
+        };
+        title.heaps().pool_view(told).unwrap();
+    }
+    let [alias, apart] = views.each_ref().map(Allocation::address);
+    write_link(alias, apart, 0x1000);
+    write_link(apart, 0, 0x234);
+    let list = || chain_list(&title, span, 0, alias, target.address());
+    for given in [(0, 0, 0), (1, 0, 0)] {
+        let learning = title.execute(&list());
+        assert!(learning.stops_reached >= 1, "{learning:?}");
+        assert_eq!(learned_given(&title), given);
+    }
+    let whole = title.execute(&list());
+    assert_eq!(whole.stops_reached, 0, "{whole:?}");
+    assert_eq!(dwords_at(target.address(), STORE_BYTES)[0], 0x1234);
+    assert_eq!(learned_given(&title), (2, 1, 1));
 }
 
 /// A made-up base above 4 GiB that no test commits, below every place one

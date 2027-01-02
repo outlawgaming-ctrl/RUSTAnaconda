@@ -302,7 +302,7 @@ pub const REGISTRY: &[Switch] = &[
         name: "ANACONDA_LEARNED_REGIONS_NOT_GIVEN",
         kind: Kind::Compare { delete_in_step: 5 },
         default: Default::Flag(false),
-        doc: "1 gives a compute dispatch no region learned from an earlier stop, as before docs/shader-draw-form.md §12.4 step 56, to compare against; the wide entry still reports the address its loads were not given and the lines still say it. 0 gives up to four such held commits a program, counted Hatch::RegionLearnedFromStop.",
+        doc: "1 gives a compute dispatch no commit learned from an earlier stop, as before docs/shader-draw-form.md §12.4 step 56, to compare against; the wide entry still reports the address its loads were not given and the lines still say it. 0 gives up to 256 such held commits a program (step 123), counted Hatch::RegionLearnedFromStop.",
     },
     Switch {
         name: "ANACONDA_QUEUE_PAGE_MAPPINGS_REFUSED",

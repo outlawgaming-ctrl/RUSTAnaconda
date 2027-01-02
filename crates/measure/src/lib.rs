@@ -535,8 +535,8 @@ pub enum Hatch {
     /// A made dispatch on a wide compute entry that stopped at a load
     /// whose buffer only its waves knew, and reported its address: the
     /// held commit there is given to the program's later dispatches, up to
-    /// four commits a program, the oldest replaced
-    /// (docs/shader-draw-form.md §12.4 step 56). This dispatch's waves
+    /// 256 commits a program, the oldest replaced
+    /// (docs/shader-draw-form.md §12.4 steps 56 and 123). This dispatch's waves
     /// stopped, counted `ShaderStopped`. Counted once per such dispatch
     /// whose address was learned or replaced one. Removed when a run shows
     /// none.

@@ -86,7 +86,7 @@ fn group_pass(
     let launch =
         lowered
             .layout
-            .compute_launch(&head(), &regions[..given], 0, GROUP_SGPR, dispatched);
+            .compute_launch(&head(), &regions[..given], 0, GROUP_SGPR, dispatched, &[]);
     let groups = dispatched.iter().product::<u32>() as usize;
     let before = vec![0; groups * waves * lowered.layout.wave_dwords()];
     let image = memory_image(&memory);
@@ -332,10 +332,14 @@ fn regions_as_interpreted(program: &[u32], lowering: fn(&[u32], u32) -> Lowered,
     let wave = region_wave();
     let before = lowered.layout.store(&wave);
     // The state entry reads only the block's tail: its regions' headers.
-    let launch =
-        lowered
-            .layout
-            .compute_launch(&Wave64::new(), &REGIONS[..regions], 0, GROUP_SGPR, [1; 3]);
+    let launch = lowered.layout.compute_launch(
+        &Wave64::new(),
+        &REGIONS[..regions],
+        0,
+        GROUP_SGPR,
+        [1; 3],
+        &[],
+    );
     let mut images = region_images();
     images[0].extend(PAST_FIRST);
     let bound: Vec<&[u32]> = images[..regions].iter().map(Vec::as_slice).collect();
