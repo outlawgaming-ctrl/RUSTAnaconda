@@ -235,6 +235,14 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
         list::replay::refuse_all(lists)
     }
 
+    /// For each resolve of the last [`execute`](GpuMemory::execute)'s
+    /// lists, in order, what reads the results once the GPU has run them
+    /// (docs/shader-draw-form.md §12.4 step 126); each is given once. One
+    /// past the end is of queries nobody counted.
+    fn query_results(&self) -> Vec<list::query::ReadSamples> {
+        Vec::new()
+    }
+
     /// Makes `action` once this GPU has run every list executed so far,
     /// after every action given before it (docs/shader-draw-form.md §12.4
     /// step 23): the title's value writes, timestamps and fence signals,

@@ -803,6 +803,8 @@ run 63, run 68, run 69, run 78, run 83, run 88 or run 92:
 | list 24 | `OMSetStencilRef(u32 reference)`, read so; call site read in run 92: the title's pre-draw flush, which sends it once after each list is taken and again when its value changes, and reads no result; served with no command for 0 only, every logged value and the reference a host list starts with; any other value stays unserved and marks the list (first-draw PR N) |
 | list 25 | `SetPipelineState(pipeline object)`; a bind that cannot be served (no description number, or no pipeline object) stays unserved and records the unbind, and since §12.4 step 57 it does not mark the list: a bind does no work and writes no buffer, and the recorded unbind already refuses every later draw for no pipeline and every later dispatch as undescribed. With recording off nothing is recorded and the call marks as before |
 | list 26 | `ResourceBarrier(u32 count, *const D3D12_RESOURCE_BARRIER)`, the same slot as on the PC; 14 call sites, in six functions, read in the title's executable (§12.4 step 71): every one a scan found that passes a constant count and a record on the stack, which a call built another way would escape; each passes a count of 1 and one record it builds on the stack, unordered access, no flag, a null resource, rest zero, and none tests the result; the 24 calls runs 327, 329 and 330 logged agree, from six of those sites, all in one frame of each run, so item 2's "more than one frame" holds only across the three runs; served with no command for that one record, counted `Hatch::BufferBarrierSkipped` a call, as every dispatch the host makes ends in a barrier on each title region it wrote; any other count or record stays unserved and marks the list |
+| list 28, 29 | `BeginQuery(query heap, type, u32 index)` and `EndQuery`, the same arguments (PC slots 52 and 53); run 334 logged 8 calls of each, all on an occlusion heap; served for a sample count of a query in its heap; neither marks its list when it is not served (§12.4 step 126) |
+| list 30 | `ResolveQueryData(query heap, type, u32 start, u32 count, buffer, u64 offset)` (PC slot 54); run 334 logged 8 calls, each from query 0 to offset 0, the count a stack dword whose word's high half is old stack; served into a committed buffer, whose results the queue writes once the GPU has run; it does not mark its list when it is not served (§12.4 step 126) |
 | list 32 | `SetDescriptorHeaps(u32 count, *const *heap)` (PC slot 28); call site read in run 68 |
 | list 33 | `SetComputeRootSignature(root signature object)` (PC slot 29); call site read in run 68 |
 | list 34 | `SetGraphicsRootSignature(root signature object)` (PC slot 30); call site read in run 68 |
@@ -861,6 +863,7 @@ still not served until its call site is read (§9.2 item 1). From slot 32 to
 | list 23 | `OMSetBlendFactor` | **settled by run 62**: `(*const [f32; 4])` | Served; call site read in run 63. |
 | list 24 | `OMSetStencilRef` | weak (the logged value fits any method); run 62 still saw only one value; run 68 read the call site: one u32 from title state, not proven, its layout is not known; run 92 read it as the pre-draw flush's stencil state, 0 in every logged call | Served for 0 (first-draw PR N). A nonzero call, or the console packet it stands in for. |
 | list 25 | `SetPipelineState` | **settled by run 62**: `(pipeline object)` | Served; call site read in run 63. Whether run 42's inline pipeline bytes repeat this bind. Run 88 read the call site that binds a compute pipeline (2 logged calls of that form among the method's 15): the pipeline object now records that the description form (compute only) made it, so that bind is served as a graphics unbind and no longer marks the list (`ComputePipeline` with its program's number since §12.4 step 7, `NoPipeline` when its code was not read); a later draw is refused for no pipeline, and the dispatch after it stays refused as compute. A stream pipeline with no description number stays unserved; since §12.4 step 57 its recorded unbind leaves the list unmarked. |
+| list 28, 29, 30 | PC 52 to 54 `BeginQuery`, `EndQuery`, `ResolveQueryData` | the words of every call run 334 logged fit, on heaps made as occlusion heaps; the code around the calls was read in run 76 | Served (§12.4 step 126). A call with another query type. |
 | list 32 | PC 28 `SetDescriptorHeaps` | **settled by run 62**: `(u32 count, *const *heap)`; **proven by run 68 call site** | Served. |
 | list 33 | PC 29 `SetComputeRootSignature` | **settled by run 62**: `(root signature object)`; **proven by run 68 call site** | Served. No dispatch is served, so nothing reads it yet. |
 | list 34 | PC 30 `SetGraphicsRootSignature` | **settled by run 62**: `(root signature object)`; **proven by run 68 call site** | Served. |
@@ -7762,8 +7765,8 @@ compute, and drawn from what the waves exported.
     Windows SDK's, compiled for a Windows target. Not run on WARP or in the
     game.
     What a run must show: `Marked by list slot` without slot 26, and which
-    slot marks next (the console's list slots 28, 29 and 30 are unserved
-    too, and not the PC's slots 28 to 30; §9.3 does not name them yet);
+    slot marks next (the console's list slots 28, 29 and 30 were unserved
+    too, and are not the PC's slots 28 to 30: step 126 serves them);
     dispatches refused `Marked` lower, with the reasons they move to; no
     device removed.
 72. Built: a shader is lowered for its log line only in a run that surveys its
@@ -11388,6 +11391,95 @@ compute, and drawn from what the waves exported.
      discards, gives its depth or writes an image, which would settle it; the
      count of the stop `a memory write by lanes while a lane the wave does not
      hold is active`; and how many draws are refused for having no target.
+
+126. Built, the title's occlusion queries: list slots 28, `BeginQuery`, 29,
+     `EndQuery`, and 30, `ResolveQueryData`, the PC's slots 52 to 54. None was
+     served, so each call marked its list and every later draw and dispatch on
+     it was refused. Run 334 made such calls from frame 4224 on, on a list of
+     the scene. They do not show in its count of marked draws (slot 61 marked
+     220,403 of 244,028), as an earlier call had marked that list; with slot 61
+     served (step 81), slot 28 is likely the next first mark there (inferred:
+     why 28 and 29 never were one is not known).
+
+     Run 334 shows four occlusion heaps of 2,460 queries, each made with a
+     buffer of 19,680 bytes, 8 a result. The queries overlap, and the title
+     resolves them from query 0 on in another list. Read from its code in run
+     76: its CPU copies a buffer three frames later and checks only that the
+     query was issued; a query with no result keeps 0xffffffff, and its
+     visibility callbacks are skipped for it. Inferred, not read: a count of 0
+     hides the object, and so, as the buffers never changed from the 0 they
+     were made with, every object it asked about was hidden.
+
+     The rule: a query counts for real, on the host's own query heap. A D3D12
+     query must end in the list it began in, and replay cuts its lists (steps
+     82 and 111), so a query of the title is counted in parts: one host query
+     for each host list its draws went to, begun before the first of them there
+     and ended with the title's query or with the list. Their sum is the count
+     one query over the same draws gives. The resolve itself records nothing:
+     its buffer lies in host memory that no GPU heap covers, so the CPU writes
+     the sums there once the GPU has run the execute, with the title's value
+     writes and before its signals. The buffer is marked as one written out of
+     order with replay, as a list copy's is (step 6), so no indirect argument
+     is read from it.
+
+     The title has more than one queue, and the replayer gives the results of
+     its last execute, so a second execute waits until the first has taken
+     them. A resolve whose buffer the title has released since, or whose object
+     is now another buffer's, writes nothing.
+
+     A count the host does not know is written as 0xffffffff, the title's own
+     value for no result, and counted by `Hatch::QueryResultUnknown`, one a
+     result: a draw of the query was refused; an indirect count in it may be
+     old (below); the list was marked before the query's end; the query was not
+     ended, or begun twice; its list was never executed; or the host had no
+     query left, which is logged once, or refused the execute. A GPU that fails
+     after it took the execute leaves the counts not known too, which the log
+     says and no hatch counts: nothing is replayed after it. That the callbacks'
+     skip leaves the object shown is inferred, not seen in a run.
+
+     An indirect mesh dispatch whose count reads 0 draws nothing and is not
+     refused, but that 0 may be an old one: run 334 read 983,632 mesh counts
+     as 0 and made 20,561 draws. A query is not known when one of its
+     dispatches read a 0 assumed to be the CPU's, or a count past work that may
+     have written it (`Hatch::MeshIndirectAssumed`, `ComputePartialWriter`,
+     `IndirectUnseenPastUnknown`, `IndirectSeenPastUnknown`; run 334 counted
+     1,127,176 of the last, both kinds of dispatch). Whether the queries' draws
+     are such dispatches is not known; if they are, few counts will be known.
+
+     None of the three slots marks its list any more, served or not, as the
+     draws are right without the query. Refused by name, so logged and
+     counted: another type of query or heap (the title makes a pipeline
+     statistics heap of 4 that no logged call uses), a query or a range outside
+     its heap, and a resolve to title memory, past its buffer or to an offset
+     that is no multiple of 8. No switch.
+
+     What a count is not: a draw made over contents the host does not carry
+     counts as it is (`Hatch::PlaceholderTexture`, which every made draw counts
+     today); and a draw whose shader stops counts only
+     what it drew (`Hatch::ShaderStopped`), so a query over a vertex program
+     that stops can still read 0.
+
+     **Proof:** unit tested without the game: which heaps, queries and ranges
+     are taken; the sum over cut lists; overlapping queries; each way a count
+     is not known, and its value; the order of the results, the writes and the
+     signals; the bytes named to a free; a buffer released before the execute,
+     or whose object is another's, and that the next resolve keeps its own
+     results; two threads' executes; the buffer's mark; that a refused call
+     marks nothing; and what a reset counts. On a software adapter in a
+     container: two overlapping queries over 20 and 16 samples whose draws go
+     to two host lists, a query over a refused draw, one whose draws pass no
+     sample, one never begun, one begun again in the next execute, a count
+     asked for before the GPU ran, more counts than the host has queries, and a
+     query over a mesh draw. Each was seen failing with its rule taken out. Not
+     yet run on WARP. Not run in the game.
+
+     **To read from the next run:** no `Marked by list slot` entry for 28, 29
+     or 30, and which slot marks these lists next; the `query resolve` lines,
+     which say how many results were counted, how many of those are 0 and the
+     most samples; and `QueryResultUnknown`, which falls as more of the
+     queries' draws are made. If nearly every counted result is 0 while the
+     scene's draws are made, the queries' own draws are wrong: look at their
+     shaders' stops first.
 
 130. Built, the buffer stores of vertex programs. Run 334 made no host
      pipeline for 449 descriptions whose pixel reads an attribute the vertex

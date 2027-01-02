@@ -32,6 +32,14 @@
 //! `waves` buffer, with a UAV barrier after each pass. Each made one
 //! counts `Hatch::ComputeLaunchAssumed`.
 //!
+//! An occlusion query of the title (list slots 28 to 30,
+//! docs/shader-draw-form.md §12.4 step 126) is counted by a host query in
+//! each host list its draws go to, begun before the first of them there
+//! and ended with the title's query or the list, whichever is first. A
+//! resolve records nothing: it keeps which host queries hold its results,
+//! and the title's queue writes their sums once the GPU has run
+//! ([`Replayer::query_results`]).
+//!
 //! A recorded barrier (list slot 146) is applied in command order as a
 //! legacy barrier on the host resource the resolver names: a transition
 //! between the states its layouts map to, or an unordered access barrier.
@@ -58,8 +66,10 @@ use super::draw::{
     VERTEX_IMAGE_ROOT, VERTEX_STOPS_ROOT, WAVES_ROOT, WRITTEN_ROOT,
 };
 use super::event::Event;
+use super::queries::{Counts, Part};
 use super::title_memory;
 use crate::compile_queue::Tier;
+use crate::fence_event::FENCE_REMOVED;
 use crate::urgent::UrgentMarks;
 use crate::watch;
 use anaconda_memory::list::barrier::{
@@ -70,6 +80,7 @@ use anaconda_memory::list::barrier::{
 use anaconda_memory::list::indirect::{
     FirstStalings, FirstUnknownWriters, StaledBy, Staler, WrittenCounts,
 };
+use anaconda_memory::list::query::{Queries, Query, ReadSamples, Resolve as QueryResolve};
 use anaconda_memory::list::replay::{
     indirect_empty_said, mesh_stale_said, passed_log_mark, refuse_all, replay, sample_masks_said,
     ArgumentRead, Barrier, Bindings, Clear, ComputeDispatch, DepthStencilClear, Dispatch, Draw,
@@ -963,6 +974,12 @@ pub struct Replayer {
     /// taken that list before the failure, so they are kept until the
     /// drop, which waits for the queue to go idle first.
     failed: Option<(String, Vec<Pipeline>)>,
+    /// The host queries, and which of them count each query of the title.
+    counts: Arc<Counts>,
+    queries: Queries<Arc<Part>>,
+    /// The host queries each resolve of the last execute reads, until
+    /// [`Replayer::query_results`] takes them.
+    resolves: Vec<Resolved>,
     gpu: Arc<GpuContext>,
     /// The lines [`Replayer::log_new`] printed, each printed once.
     logged: HashSet<String>,
@@ -1037,6 +1054,10 @@ pub struct Replayer {
     learned_unreported: u64,
 }
 
+/// The host queries behind each query of one resolve, `None` for a query
+/// whose count is not known.
+type Resolved = Vec<Option<Vec<Arc<Part>>>>;
+
 /// An execute's host list the GPU may still be running, and what waits
 /// for it to have run ([`Replayer::settle`]).
 struct Pending {
@@ -1073,6 +1094,9 @@ impl Replayer {
             resolve,
             stale: Stale::with_unknown_stales(unknown_stales),
             failed: None,
+            counts: Counts::new(gpu.device())?,
+            queries: Queries::default(),
+            resolves: Vec::new(),
             gpu,
             logged: HashSet::new(),
             refused: Tally::default(),
@@ -1225,6 +1249,9 @@ impl Replayer {
             passes_held: 0,
             slots_passed_over: 0,
             heap_records: HeapRecordCounts::default(),
+            counts: &self.counts,
+            queries: &mut self.queries,
+            resolves: Vec::new(),
         };
         let executed = replay(lists, &mut recorder, &mut self.stale);
         // `kept` lives past the wait: in `pending` until the settle, or in
@@ -1239,6 +1266,7 @@ impl Replayer {
             splits,
             slots_passed_over,
             heap_records,
+            resolves,
             ..
         } = recorder;
         // A failure the recorder saw is logged with its pieces already.
@@ -1300,6 +1328,7 @@ impl Replayer {
         };
         match result {
             Ok(value) => {
+                self.resolves = resolves;
                 // Summed as `Executed` counts them: not on a host failure.
                 let before = self.heap_records.total();
                 self.heap_records.add(heap_records);
@@ -1405,6 +1434,27 @@ impl Replayer {
         }
         self.stops_unreported += self.resolve.ran();
         self.learned_unreported += self.resolve.learned_from_stop();
+    }
+
+    /// What reads the results of each resolve of the last execute, in
+    /// order, once the work submitted so far has run: none is known if the
+    /// GPU did not get there. Each is given once.
+    pub fn query_results(&mut self) -> Vec<ReadSamples> {
+        let submitted = self.gpu.queue().timeline().sent();
+        let read = |resolved: Resolved| -> ReadSamples {
+            let (gpu, counts) = (self.gpu.clone(), self.counts.clone());
+            Box::new(move || {
+                let reached = gpu.queue().timeline().completed();
+                if reached < submitted || reached == FENCE_REMOVED {
+                    return vec![None; resolved.len()];
+                }
+                counts.read(&resolved)
+            })
+        };
+        std::mem::take(&mut self.resolves)
+            .into_iter()
+            .map(read)
+            .collect()
     }
 
     /// What the stops of the lists settled since the last execute
@@ -1610,7 +1660,7 @@ impl Drop for Replayer {
             // Not shown idle (a dead submit thread, a removed device):
             // the pipelines are leaked rather than released in flight.
             eprintln!("[graphics] replay: on release: {e}");
-            std::mem::forget(kept);
+            std::mem::forget((kept, self.counts.clone()));
         }
     }
 }
@@ -1878,6 +1928,12 @@ struct Recorder<'a> {
     /// What this execute's made dispatches' heap records were given
     /// (docs/shader-draw-form.md §12.4 step 52).
     heap_records: HeapRecordCounts,
+    /// The host queries, and which of them count each query of the title,
+    /// across the replayer's executes.
+    counts: &'a Arc<Counts>,
+    queries: &'a mut Queries<Arc<Part>>,
+    /// The host queries each resolve of this execute reads.
+    resolves: Vec<Resolved>,
 }
 
 /// What [`Recorder::set_draw_state`] sets of one draw or mesh pass.
@@ -2016,6 +2072,9 @@ impl Recorder<'_> {
     /// Closes and submits the open list, so the next work begins a new
     /// one, and notes its fence value.
     fn submit_open(&mut self) -> Result<(), Unresolved> {
+        if let Some(list) = &self.list {
+            self.queries.closing(|part| part.end(list));
+        }
         let submitted = self
             .commands
             .close()
@@ -2038,6 +2097,12 @@ impl Recorder<'_> {
             }
             Err(e) => Err(self.fail(e)),
         }
+    }
+
+    /// Counts the draw about to be recorded into the open `list` in every
+    /// query the title has open.
+    fn count_samples(&mut self, list: &ID3D12GraphicsCommandList) {
+        self.queries.drawing(|| self.counts.begin(list));
     }
 
     /// Logs `draw`'s probe line, if the resolver probes it, and records
@@ -2291,6 +2356,25 @@ impl Host for Recorder<'_> {
         self.resolve.opened_unordered(resource);
     }
 
+    fn begin_query(&mut self, query: Query) {
+        self.queries.begin(query);
+    }
+
+    fn end_query(&mut self, query: Query, whole: bool) {
+        // A part runs only in the open list.
+        let list = &self.list;
+        self.queries.end(query, whole, |part| {
+            list.iter().for_each(|list| part.end(list))
+        });
+    }
+
+    fn resolve_queries(&mut self, resolve: &QueryResolve) -> u64 {
+        let resolved = self.queries.parts(resolve);
+        let unknown = resolved.iter().filter(|q| q.is_none()).count() as u64;
+        self.resolves.push(resolved);
+        unknown
+    }
+
     fn clear_depth_stencil(&mut self, clear: &DepthStencilClear) -> Result<(), Unresolved> {
         let view = self
             .resolve
@@ -2524,6 +2608,7 @@ impl Recorder<'_> {
         if let Some(written) = &arguments.written {
             open_to_stores(&list, written);
         }
+        self.count_samples(&list);
         // SAFETY: the list is open and its state is set; the decode capped
         // every count and checked that an index buffer holds the indices.
         unsafe {
@@ -2582,6 +2667,7 @@ impl Recorder<'_> {
         let passes = draw_passes(arguments.passes.len());
         self.split_before_passes(passes)?;
         let list = self.list()?;
+        self.count_samples(&list);
         let waves = &arguments.waves;
         // SAFETY: a live buffer, held by the resolver until the list ran.
         let at = unsafe { waves.GetGPUVirtualAddress() };

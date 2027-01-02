@@ -208,6 +208,14 @@ pub enum Hatch {
     /// each such made draw, whether or not a vertex stored. Removed when
     /// the title's programs are shown to store nothing either can change.
     VertexStoreAssumed,
+    /// A result of an occlusion query written for the title as not known
+    /// (docs/shader-draw-form.md §12.4 step 126), one for each: a draw of
+    /// the query was not made or may have read an old count, the title did
+    /// not end it, its list was never executed or the host could not count.
+    /// The title skips its visibility callbacks for such a result (read in
+    /// run 76); that this leaves the object shown is inferred. Removed when
+    /// every draw is made.
+    QueryResultUnknown,
     /// An unimplemented console function that returned a value under
     /// `ANACONDA_STUBS=log` (its declared failure, else 0) so the run could
     /// go on. Deleted in step 11, when the stub report is empty.
@@ -836,7 +844,7 @@ impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 103] = [
+    pub const ALL: [Hatch; 104] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -852,6 +860,7 @@ impl Hatch {
         Hatch::SampleFootprintAssumed,
         Hatch::PixelStoreDepthAssumed,
         Hatch::VertexStoreAssumed,
+        Hatch::QueryResultUnknown,
         Hatch::StubReturned,
         Hatch::FrameDropped,
         Hatch::PresentFallback,

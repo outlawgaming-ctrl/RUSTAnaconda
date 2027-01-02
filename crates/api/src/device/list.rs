@@ -8,7 +8,8 @@
 //! logged its records; its buffer group and layout 0x1f stay refused and
 //! counted until a later PR), and slot 61's one-command indirect dispatch
 //! or draw, whose shapes runs 182 and 334 logged, and slot 26's barrier on
-//! every resource, whose call sites were read for §12.4 step 71. Each handler checks every
+//! every resource, whose call sites were read for §12.4 step 71, and slots
+//! 28, 29 and 30's queries, whose calls run 334 logged (§12.4 step 126). Each handler checks every
 //! argument and records one [`Command`], or nothing where no replay would
 //! read one; payloads passed by pointer are copied through [`title_bytes`]
 //! at call time. A failed check,
@@ -17,7 +18,8 @@
 //! goes to `unserved` as before: counted, `E_NOTIMPL`. Every call marks the
 //! trace either way, so its counts stay whole. An unserved call, a served
 //! slot's failed check included, also marks the list's recording, and
-//! replay refuses every draw, clear and dispatch after it (§9.9 step 11).
+//! replay refuses every draw, clear and dispatch after it (§9.9 step 11);
+//! an unserved query call marks nothing, as the draws are right without it.
 //!
 //! Slot 12's and slot 13's draws and slot 14's dispatches are recorded as
 //! work. The
@@ -30,7 +32,8 @@
 //! `Hatch::GraphicsNotServed` at the reset. Slot 146's barrier records are
 //! replayed in order; each one the host does not apply counts
 //! `Hatch::BarrierNotApplied` at the execute, and each in a recording reset
-//! before any execute took it, at the reset.
+//! before any execute took it, at the reset. So does each result of a
+//! resolve no execute took, as `Hatch::QueryResultUnknown`.
 //! The first draws of each pipeline description are dumped with the state
 //! bound before them (§9.9 step 6, [`recorded::dump`]).
 
@@ -48,6 +51,7 @@ use super::{
     SET_PIPELINE_STATE, S_OK, WAIT_MEMORY, WRITE_TIMESTAMP, WRITE_VALUE,
 };
 use super::{CommandSignature, COMMAND_SIGNATURE_KIND, DISPATCH_MESH, EXECUTE_INDIRECT};
+use super::{QueryHeap, BEGIN_QUERY, END_QUERY, QUERY_HEAP_KIND, RESOLVE_QUERY_DATA};
 use super::{WrittenBy, BARRIER, RESOURCE_BARRIER};
 use super::{
     CLEAR_BRACKET, OM_SET_STENCIL_REF, SET_DEPTH_BOUNDS, SET_PIPELINE_BIT, SET_SAMPLE_MASK,
@@ -64,6 +68,7 @@ use anaconda_memory::list::barrier::{
 use anaconda_memory::list::copy::{Buffer, BufferCopy};
 use anaconda_memory::list::dump::Dumps;
 use anaconda_memory::list::indirect::Argument;
+use anaconda_memory::list::query;
 use anaconda_memory::list::resolve::StopsRead;
 use anaconda_memory::list::target::{TargetView, ENTRY_BYTES};
 use anaconda_memory::list::view::DESCRIPTOR_BYTES;
@@ -108,6 +113,9 @@ pub(super) struct Recorded {
     /// The buffer copies (slot 15) the recording held when an execute last
     /// took it, since the last reset: the execute made them.
     executed_copies: u64,
+    /// The query results (slot 30) the recording held when an execute last
+    /// took it, since the last reset: the execute wrote them.
+    executed_results: u64,
     /// The value of the last slot 20 call when lists are recorded, while
     /// it is one slot 20 does not serve: the draws after it are logged
     /// (§9.2 evidence).
@@ -121,6 +129,12 @@ impl Recorded {
         self.executed_writes = self.recording.writes().count() as u64;
         self.executed_barriers = self.recording.barriers();
         self.executed_copies = self.recording.copies().count() as u64;
+        self.executed_results = self.results();
+    }
+
+    /// How many query results its resolves name.
+    fn results(&self) -> u64 {
+        self.recording.resolves().map(|r| u64::from(r.count)).sum()
     }
 }
 
@@ -181,12 +195,14 @@ impl List {
                 .barriers()
                 .saturating_sub(recorded.executed_barriers),
             copies: copies.saturating_sub(recorded.executed_copies),
+            results: recorded.results().saturating_sub(recorded.executed_results),
         };
         recorded.clear();
         recorded.executed = 0;
         recorded.executed_writes = 0;
         recorded.executed_barriers = 0;
         recorded.executed_copies = 0;
+        recorded.executed_results = 0;
         recorded.unserved_topology = None;
         dropped
     }
@@ -203,6 +219,8 @@ struct Dropped {
     barriers: u64,
     /// Buffer copies (slot 15).
     copies: u64,
+    /// Query results (slot 30).
+    results: u64,
 }
 
 /// Empties the recording of the list `this`, for its reset. Work no
@@ -218,7 +236,7 @@ pub(super) fn clear(this: *const List) {
 }
 
 /// Resets the list `this` and counts in `hatches` the work, the value
-/// writes and the barrier records no execute took.
+/// writes, the barrier records and the query results no execute took.
 pub(super) fn cleared(hatches: &HatchTally, this: *const List) {
     // SAFETY: a list this module made, alive for the process.
     let dropped = unsafe { &*this }.reset_dropped();
@@ -226,6 +244,7 @@ pub(super) fn cleared(hatches: &HatchTally, this: *const List) {
     count(hatches, Hatch::GraphicsNotServed, dropped.writes);
     count_unapplied(hatches, dropped.barriers);
     count(hatches, Hatch::BufferCopyOnCpu, dropped.copies);
+    count(hatches, Hatch::QueryResultUnknown, dropped.results);
 }
 
 /// Marks the recording of the list `this`: method `slot` was called and
@@ -327,7 +346,8 @@ type Words = [usize; trace::ARGS];
 /// replay refuses the work after it. A `command` that makes nothing leaves
 /// the state bound before it, except slot 20's and slot 25's, which push
 /// an unset themselves; slot 25's recorded unset leaves the list unmarked
-/// ([`records_its_unset`]).
+/// ([`records_its_unset`]), as do the query slots, 28 to 30
+/// ([`super::QUERY_SLOTS`]).
 fn record(
     on: bool,
     this: *const List,
@@ -1428,6 +1448,79 @@ fn buffer_copied(on: bool, this: *const List, words: Words) -> u32 {
             dst.mark_gpu_written(WrittenBy::Copy);
         }
         Some(Command::CopyBuffer(copy))
+    })
+}
+
+/// The query heap `words` name first, for a query of the type they name
+/// second, when this module made it and the host counts that type.
+fn query_heap(words: Words) -> Option<query::Heap> {
+    let id = words[0] as u64;
+    host_object(id, QUERY_HEAP_KIND).then_some(())?;
+    // SAFETY: its vtable is the query heap's, so it is one made here,
+    // alive for the process.
+    let heap = unsafe { &*(id as *const QueryHeap) };
+    query::Heap::of(id, heap.desc?, words[1] as u32)
+}
+
+handler!(
+    /// Slot 28 (PC slot 52), `BeginQuery(query heap, type, u32 index)`. Run
+    /// 334 logged 8 calls from frame 4224, each of an occlusion heap of
+    /// 2,460 queries. Served for a sample count of a query in its heap;
+    /// replay counts the draws after it (docs/shader-draw-form.md §12.4
+    /// step 126).
+    begin_query,
+    query_begun
+);
+
+fn query_begun(on: bool, this: *const List, words: Words) -> u32 {
+    record(on, this, BEGIN_QUERY, words, |_| {
+        let query = query_heap(words)?.query(words[2] as u32)?;
+        Some(Command::BeginQuery(query))
+    })
+}
+
+handler!(
+    /// Slot 29 (PC slot 53), `EndQuery(query heap, type, u32 index)`, as
+    /// slot 28.
+    end_query,
+    query_ended
+);
+
+fn query_ended(on: bool, this: *const List, words: Words) -> u32 {
+    record(on, this, END_QUERY, words, |_| {
+        let query = query_heap(words)?.query(words[2] as u32)?;
+        Some(Command::EndQuery(query))
+    })
+}
+
+handler!(
+    /// Slot 30 (PC slot 54), `ResolveQueryData(query heap, type, u32 start,
+    /// u32 count, buffer, u64 offset)`. Run 334 logged 8 calls, each from
+    /// query 0 to offset 0 of a buffer the title's CPU reads. Served into a
+    /// committed buffer only: the host GPU cannot reach its memory, so
+    /// nothing replayed reads it before the queue writes the results.
+    /// Served or not, its buffer is marked as one the CPU writes out of
+    /// order, so no indirect argument is read from it.
+    resolve_query_data,
+    queries_resolved
+);
+
+fn queries_resolved(on: bool, this: *const List, words: Words) -> u32 {
+    let to = host_resource(words[4] as u64);
+    if let Some(to) = &to {
+        to.mark_gpu_written(WrittenBy::Copy);
+    }
+    record(on, this, RESOLVE_QUERY_DATA, words, |_| {
+        let to = to.filter(|to| !to.title)?;
+        let buffer = Buffer {
+            address: to.address,
+            desc: &to.desc,
+        };
+        // The count is a stack dword: its word's high half is old stack.
+        let range = [words[2] as u32, words[3] as u32];
+        let to = (words[4] as u64, buffer);
+        let resolve = query_heap(words)?.resolve(range, to, words[5] as u64)?;
+        Some(Command::ResolveQueries(resolve))
     })
 }
 
@@ -3550,6 +3643,9 @@ mod tests {
             SET_STATE_BYTES,
             SET_SAMPLE_MASK,
             CLEAR_BRACKET,
+            BEGIN_QUERY,
+            END_QUERY,
+            RESOLVE_QUERY_DATA,
         ] {
             let before = calls(n);
             // SAFETY: every served slot takes `this` and eight words; the
@@ -3618,6 +3714,9 @@ mod tests {
         assert_eq!(slot(SET_SAMPLE_MASK), set_sample_mask as *const ());
         assert_eq!(slot(CLEAR_BRACKET), clear_bracket as *const ());
         assert_eq!(slot(DISPATCH_MESH), dispatch_mesh as *const ());
+        assert_eq!(slot(BEGIN_QUERY), begin_query as *const ());
+        assert_eq!(slot(END_QUERY), end_query as *const ());
+        assert_eq!(slot(RESOLVE_QUERY_DATA), resolve_query_data as *const ());
     }
 
     /// The draws `l`'s recording refuses for its mark, and its marking slot.
@@ -3800,6 +3899,115 @@ mod tests {
         assert!(commands(l).is_empty());
         assert_eq!(calls(LIST_RESET_X), resets + 1);
     }
+    /// A query heap as the creator makes it, alive for the process.
+    fn query_heap_of(desc: Option<[u32; 3]>) -> usize {
+        heap_of_kind(QUERY_HEAP_KIND, desc)
+    }
+
+    /// One whose vtable says it is an object of `kind`.
+    fn heap_of_kind(kind: usize, desc: Option<[u32; 3]>) -> usize {
+        let object = Object::new(&VTABLES[kind]);
+        address(Box::leak(Box::new(QueryHeap { object, desc })))
+    }
+
+    /// A buffer of `bytes` in host memory, as a committed one is, alive
+    /// for the process, and its address.
+    fn committed_buffer(bytes: usize) -> (usize, u64) {
+        let at = vec![0u8; bytes].leak().as_ptr() as u64;
+        (resource_over(buffer_desc(bytes as u64), at, false), at)
+    }
+
+    /// Run 334's query heaps: 2,460 occlusion queries.
+    const QUERY_HEAP_DESC: [u32; 3] = [0, 2460, 1];
+
+    #[test]
+    fn a_query_over_draws_is_recorded_and_its_results_are_resolved() {
+        let heap = query_heap_of(Some(QUERY_HEAP_DESC));
+        let (to, at) = committed_buffer(2460 * 8);
+        let l = list();
+        // The last words are leftovers, and the count's high half is stale.
+        assert_eq!(query_begun(true, l, w(&[heap, 0, 7, 0x1234])), S_OK);
+        assert_eq!(query_ended(true, l, w(&[heap, 0, 7, 0x660])), S_OK);
+        let words = w(&[heap, 0, 7, 0xd_0000_0012, to, 0x10]);
+        assert_eq!(queries_resolved(true, l, words), S_OK);
+        let query = query::Query {
+            heap: heap as u64,
+            index: 7,
+        };
+        let resolve = query::Resolve {
+            first: query,
+            count: 0x12,
+            buffer: to as u64,
+            at: at + 0x10,
+        };
+        assert_eq!(
+            commands(l),
+            [
+                Command::BeginQuery(query),
+                Command::EndQuery(query),
+                Command::ResolveQueries(resolve),
+            ]
+        );
+        assert_eq!(marked(l), (0, None));
+        // The CPU writes the results, out of order with replay.
+        let writer = host_resource(to as u64).unwrap().writer();
+        assert_eq!(writer, Writer::Copy);
+    }
+
+    #[test]
+    fn a_query_call_that_is_not_served_marks_nothing() {
+        let heap = query_heap_of(Some(QUERY_HEAP_DESC));
+        let statistics = query_heap_of(Some([2, 4, 1]));
+        let unread = query_heap_of(None);
+        let other = heap_of_kind(HEAP_KIND, Some(QUERY_HEAP_DESC));
+        let (to, to_at) = committed_buffer(64);
+        let title = resource_over(buffer_desc(64), to_at, true);
+        type Serve = fn(bool, *const List, Words) -> u32;
+        let refused: [(Serve, &[usize], &str); 10] = [
+            (query_begun, &[heap, 1, 0], "another type"),
+            (query_begun, &[heap, 0, 2460], "past the heap"),
+            (query_begun, &[statistics, 0, 0], "another heap"),
+            (query_begun, &[unread, 0, 0], "a heap not described"),
+            (query_begun, &[other, 0, 0], "no query heap"),
+            (query_ended, &[heap, 0, 2460], "an end past the heap"),
+            (queries_resolved, &[heap, 0, 0, 9, to, 0], "past the buffer"),
+            (queries_resolved, &[heap, 0, 0, 1, title, 0], "title memory"),
+            (queries_resolved, &[heap, 0, 0, 1, 0x1234, 0], "no buffer"),
+            (query_ended, &[0, 0, 0], "nothing"),
+        ];
+        for (serve, words, why) in refused {
+            let l = list();
+            assert_eq!(serve(true, l, w(words)), E_NOTIMPL, "{why}");
+            assert!(commands(l).is_empty(), "{why}");
+            assert_eq!(draw(true, l, w(&[3, 1, 0, 0])), S_OK);
+            assert_eq!(marked(l), (0, None), "{why}");
+        }
+        // What the title's GPU would have written there is not known.
+        let writer = host_resource(title as u64).unwrap().writer();
+        assert_eq!(writer, Writer::Copy);
+    }
+
+    #[test]
+    fn a_reset_counts_the_query_results_no_execute_took() {
+        let heap = query_heap_of(Some(QUERY_HEAP_DESC));
+        let (to, _) = committed_buffer(64);
+        let l = list();
+        let resolve = |count| queries_resolved(true, l, w(&[heap, 0, 0, count, to, 0]));
+        let hatches = HatchTally::new();
+        assert_eq!(resolve(4), S_OK);
+        // SAFETY: a list made by `list`.
+        unsafe { &*l }.recording().mark_executed();
+        assert_eq!(resolve(2), S_OK);
+        assert_eq!(resolve(1), S_OK);
+        cleared(&hatches, l);
+        assert_eq!(hatches.get(Hatch::QueryResultUnknown), 3);
+        cleared(&hatches, l);
+        assert_eq!(hatches.get(Hatch::QueryResultUnknown), 3, "nothing twice");
+        assert_eq!(resolve(1), S_OK);
+        cleared(&hatches, l);
+        assert_eq!(hatches.get(Hatch::QueryResultUnknown), 4);
+    }
+
     /// A resource as the creator makes it, alive for the process.
     fn barrier_resource() -> u64 {
         resource(vec![0; super::super::RESOURCE_DESC_BYTES]) as u64

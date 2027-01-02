@@ -49,6 +49,7 @@ use anaconda_memory::list::barrier::{
     LAYOUT_UNORDERED_ACCESS,
 };
 use anaconda_memory::list::indirect::{Argument, Writer};
+use anaconda_memory::list::query::{Query, Resolve as QueryResolve};
 use anaconda_memory::list::replay::{Executed, Unresolved};
 use anaconda_memory::list::resolve::{
     FetchFacts, FetchInput, COMPUTE_GROUPS_PER_PASS, COMPUTE_PASSES_MAX, DRAW_PASSES,
@@ -1039,6 +1040,55 @@ fn a_mesh_dispatch_through_the_resolver_draws_its_groups_triangles() {
     assert_eq!(executed.draws_mesh_indirect_assumed, 1);
     assert_eq!(executed.indirect_flushes, 0, "the CPU's: no wait");
     assert_eq!(Readback::of(&gpu, &target), pixels);
+}
+
+/// What this proves (docs/shader-draw-form.md §12.4 step 126): a query of
+/// the title counts the samples a mesh dispatch draws, one for each pixel
+/// of its triangles, which do not overlap.
+#[test]
+fn a_query_counts_the_samples_a_mesh_dispatch_draws() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    let scene = mesh::memory(None);
+    let title = Title::of(&gpu, mesh_described(), [MESH].into(), |dwords| {
+        dwords[..scene.dwords.len()].copy_from_slice(&scene.dwords);
+    });
+    let query = Query {
+        heap: 0x5000,
+        index: 0,
+    };
+    let mut list = mesh_list_ending(title.host as u64, Command::BeginQuery(query));
+    for command in [
+        Command::DispatchMesh {
+            x: FIRST_GROUP + GROUPS,
+            y: 1,
+            z: 1,
+        },
+        Command::EndQuery(query),
+        Command::ResolveQueries(QueryResolve {
+            first: query,
+            count: 1,
+            buffer: 0x6000,
+            at: 0x8000,
+        }),
+    ] {
+        list.push(command);
+    }
+    let executed = title.execute(&list);
+    assert_eq!(
+        (executed.draws_made, executed.query_results_unknown),
+        (1, 0)
+    );
+    let results = title.heaps().query_results();
+    let drawn = assert_scene_drawn(&gpu, &title)
+        .iter()
+        .filter(|&&pixel| pixel != [CLEAR.to_bits(); CHANNELS])
+        .count() as u64;
+    let counted: Vec<_> = results.into_iter().map(|read| read()).collect();
+    assert_eq!(counted, [[Some(drawn)]]);
 }
 
 /// The target of `title` after a draw of the mesh scene, checked to hold
