@@ -704,8 +704,9 @@ pub struct HeapRecordCounts {
     /// or none of it for a low-half base an earlier region would misread
     /// (`Hatch::HeapRecordPartlyGiven`).
     pub partly: u64,
-    /// Records not taken as a buffer: no host record there, not read,
-    /// past the records read, or a base in no held commit.
+    /// Records not taken as a buffer: no host record there (a null view, which
+    /// needs no region, too), not read, past the records read, or a base in
+    /// no held commit.
     pub not_given: u64,
 }
 

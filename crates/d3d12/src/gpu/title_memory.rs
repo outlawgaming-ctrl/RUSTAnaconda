@@ -648,7 +648,8 @@ enum PoolRoute {
 /// walks no region map.
 pub(crate) struct HeldTwins {
     counts: Arc<TwinCounts>,
-    /// Bases of regions a draw read since the last execute; a base may
+    /// Bases of regions read for reading alone, by a draw or a dispatch's
+    /// table of learned commits, since the last execute; a base may
     /// come twice (wanted, closed, read again).
     wanted: Vec<u64>,
     /// Bases of regions with a twin made.
@@ -1506,7 +1507,8 @@ impl TitleHeaps {
     }
 
     /// These heaps, keeping a card-memory twin of each write-watched region
-    /// that only draws read when `on` (`ANACONDA_VRAM_TWINS`, with the
+    /// that only draws and dispatches' tables of learned commits read when
+    /// `on` (`ANACONDA_VRAM_TWINS`, with the
     /// device's [`twins::probe`] passed; docs/shader-draw-form.md §12.4
     /// step 67.5). Twins are made and copied only with a replayer.
     pub fn with_vram_twins(mut self, on: bool) -> TitleHeaps {

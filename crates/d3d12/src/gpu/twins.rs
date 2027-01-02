@@ -1,5 +1,6 @@
-//! Card-memory twins of title memory that only draws read (docs/design.md
-//! §2.2, §2.5; docs/shader-draw-form.md §12.4 step 67.5): the OS's write
+//! Card-memory twins of title memory that only draws and dispatches' tables
+//! of learned commits read (docs/design.md §2.2, §2.5;
+//! docs/shader-draw-form.md §12.4 steps 67.5 and 123): the OS's write
 //! watch over a title region, the copy job that brings the pages the CPU
 //! wrote into each twin before an execute's lists, and the start-up probe
 //! that decides whether the device takes write-watched memory at all.
@@ -59,7 +60,7 @@ pub(crate) fn make_twin(device: &ID3D12Device, len: u64) -> Result<ID3D12Resourc
     )
 }
 
-/// A twin made for a region: the buffer draws bind, and the write watch
+/// A twin made for a region: the buffer its readers bind, and the write watch
 /// over the region's title pages that says what to copy into it.
 #[derive(Clone, Debug)]
 pub(crate) struct MadeTwin {

@@ -10,7 +10,7 @@ use anaconda_wave::image::{SINGLE_FORMATS, TEXTURE_FORM};
 /// The accesses, each of the coordinates in v0, v1 and v2 that its shape has
 /// and the level, bias or offset in v3. Of 16-bit ones the first two are in v0
 /// and the third in v3's low half.
-pub(super) const ADDRESSED: [(Shape, Access); 30] = [
+pub(super) const ADDRESSED: [(Shape, Access); 33] = [
     (
         Shape::Plane,
         Access {
@@ -156,6 +156,27 @@ pub(super) const ADDRESSED: [(Shape, Access); 30] = [
         Access {
             name: "image_gather4_lz v[4:5], v[0:1] dmask:0x1 d16",
             words: &[0xf11c_0108, 0x8082_0400],
+        },
+    ),
+    (
+        Shape::Layers,
+        Access {
+            name: "image_gather4_lz v[4:5], v[0:2] dmask:0x2 2D_ARRAY d16",
+            words: &[0xf11c_0228, 0x8082_0400],
+        },
+    ),
+    (
+        Shape::Plane,
+        Access {
+            name: "image_gather4_lz_o v[4:5], [v3, v0, v1] dmask:0x1 d16",
+            words: &[0xf15c_010a, 0x8082_0403, 0x0000_0100],
+        },
+    ),
+    (
+        Shape::Layers,
+        Access {
+            name: "image_gather4_lz_o v[4:5], [v3, v0, v1, v2] dmask:0x2 2D_ARRAY d16",
+            words: &[0xf15c_022a, 0x8082_0403, 0x0002_0100],
         },
     ),
     (

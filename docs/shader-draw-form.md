@@ -2424,7 +2424,8 @@ level and the taps its footprint asks for.
   the entry uses it in, one state for all its levels and slices. A failure is
   logged once an image (`Said::ImageNotGiven`), and its view is a null one of
   that shape. An entry's views lie together in one shader-visible heap of
-  65,536, used anew each execute, and are bound as one table: at root
+  65,536 (shared with the tables of learned commits since step 123), used
+  anew each execute, and are bound as one table: at root
   parameter 8 for a vertex entry (`VERTEX_IMAGE_ROOT`), 5 for a pixel entry
   (`IMAGE_ROOT`), and 3 for a compute entry and a mesh pass's waves
   (`COMPUTE_IMAGE_ROOT`). A compute or pixel entry that stores takes a second
@@ -5142,8 +5143,9 @@ compute, and drawn from what the waves exported.
     description's first made draw too), where S is `host record` (the host's
     view record
     exactly, `BufferView::from_descriptor`), `tag, not exact` (a record
-    tag in its place but a field the host would not write) or `no tag`
-    (such as a free-list link), and K counts the indexes that fit past
+    tag in its place but a field the host would not write), `null view`
+    (since step 122) or `no tag` (such as a free-list link), and K counts the
+    indexes that fit past
     the 16. Whether an unserved list call last
     named the record is not said: the resolver keeps no such record.
     The `host pipeline N: compiled ... made in T ms` line ends `, for
@@ -5250,8 +5252,9 @@ compute, and drawn from what the waves exported.
     taken (null resources, texture descriptions), not timing: not this
     step. A record reached only through a computed heap index has no
     named slot to give its buffer a region; if its commit is not among
-    the dispatch's regions the wave stops, counted, and its stop names
-    say so. A view over bytes under 4 GiB that are unreadable and in no
+    the dispatch's regions or in its table of learned commits (step 123)
+    the wave stops, counted, and its stop names say so. A view over bytes
+    under 4 GiB that are unreadable and in no
     held commit now leaves a record where before it left none; the
     replay keeps a buffer whose base has a high half of 0 when it drops
     unheld ones (`without_unheld`) and refuses the dispatch when no
@@ -5622,8 +5625,9 @@ compute, and drawn from what the waves exported.
     step 5) leaves the job in its program's tier. No hatch: the same
     jobs run in another order. Cost: no compile added; every other job
     waits longer by the wide jobs' total time.
-    (b) The wide `mem_dword` keeps the last address no region gave in a
-    static (the last: a load wholly past its bound still asks for its
+    (b) The wide `mem_dword` keeps the last address that no region and no
+    learned commit (step 123) gave in a static (the last: a load wholly past
+    its bound still asks for its
     dword). A stopped wave of a wide entry calls `report_miss()`: in
     the one-wave form after `count_stop()`; in the grouped form, whose
     waves share one thread and so the static, `missed_set` is cleared
@@ -6651,8 +6655,9 @@ compute, and drawn from what the waves exported.
     and deleted at 67.7, in design step 9; design §2.2, §2.5). A held
     region that is a plain commit, write-watched, read by a draw (memory,
     second region or index buffer) and never given to a dispatch or named
-    by a value write gets a default-heap buffer of its length. Draws bind
-    it in place of the buffer over the title's pages: `opened_at` answers
+    by a value write gets a default-heap buffer of its length. Draws, and
+    those dispatches' tables, bind it in place of the buffer over the title's
+    pages: `opened_at` answers
     it, so the resolver's four callers change by one argument, read or
     write. The title's pages stay the truth and stay opened in place, as
     the source of the copies.
@@ -8325,9 +8330,11 @@ compute, and drawn from what the waves exported.
       8 MiB too (proposed): past it a draw is refused as a dispatch is.
     - A dispatch's blocks are one piece of the ring, 560 bytes a pass or 624
       on a wide entry (`compute_pass_launches`; with step 87, and 40 more an
-      image once for all its passes), so one refused for room in
+      image once for all its passes; since step 123 a wide one takes 12 more
+      a pass for each commit of its table), so one refused for room in
       it takes none and a smaller one after it may still fit. 33 dispatches
-      of 450 passes fit in an execute, 29 on a wide entry.
+      of 450 passes fit in an execute, 29 on a wide entry without a learned
+      commit, and 5 with 256 of them.
     - One dispatch runs at most 1,024 passes, 131,072 groups
       (`COMPUTE_GROUPS_MAX`, proposed), and a host list holds at most as
       many: a dispatch that would pass it starts a new list
@@ -8532,8 +8539,8 @@ compute, and drawn from what the waves exported.
     **Left out:** 3D and array images (but see step 102), multisampled ones,
     several levels (but see step 89), `image_load_mip` and 16-bit addresses
     (built in step 110), the `_l` and `_b` forms (built for samples in step
-    98), the `_c` forms (but see step 107), the `_o` ones, 16-bit data, and
-    point filters in the lowering (built in step 87).
+    98), the `_c` forms (but see step 107), the `_o` ones and 16-bit data
+    (but see step 120), and point filters in the lowering (built in step 87).
 
     Proof: unit tested in the interpreter (each access inside and past each
     edge, selects, dmask, NSA addresses, data ending at v255, the steps a
@@ -9884,8 +9891,9 @@ compute, and drawn from what the waves exported.
 
      Left out, and refused by name as before: an `image_sample` or
      `image_sample_b` of a 1D image (21 shaders) or a 3D one (14; both built in
-     step 110), a gather of an array (5), and a cube, a 1D array and a
-     multisampled image. A texture the title streams (step 89) is loaded for a
+     step 110), a gather of an array (5, built in step 120), and a cube, a 1D
+     array and a multisampled image. A texture the title streams (step 89) is
+     loaded for a
      2D image alone. A store to a 3D image must be to all the slices of its
      level, as Direct3D's views may name fewer and the T# cannot.
 
@@ -10075,8 +10083,9 @@ compute, and drawn from what the waves exported.
      the heap, the heap records at its root constants are logged, as step 49
      does for a dumped compute program: `first made: view heap ... records by
      root constant: [...]`. It knows buffer records the host wrote: a
-     texture's descriptor says `no tag` too, as a free-list link does, so read
-     the eight raw dwords. The `waves given` line names the heap's region when
+     texture's descriptor says `no tag` too, as a free-list link does (a null
+     one `null view`, since step 122), so read the eight raw dwords. The
+     `waves given` line names the heap's region when
      one was opened for it. When the root view's or the first table's commit
      holds the heap's start, it does not speak of the heap: compare the heap's
      span on the other line with regions 0 and 1.
@@ -10521,10 +10530,12 @@ compute, and drawn from what the waves exported.
      does. No switch and no new hatch.
 
      Left out, and refused by name as before: 16-bit data (`d16`, about 15
-     shaders), 16-bit coordinates beside a level, a bias or a reference, the
-     image atomics (about 30), a gather at a given level or with an offset
-     (about 10), a gather of an array (5), the size of an image that is not 2D
-     or with its depth asked for, and the ray tracing node tests (20).
+     shaders; loads and samples built in step 120), 16-bit coordinates beside
+     a level, a bias or a reference, the image atomics (about 30; built in
+     step 114), a gather at a given level or with an offset (about 10; the
+     level-zero one with an offset built in step 120), a gather of an array
+     (5; built in step 120), the size of an image that is not 2D or with its
+     depth asked for, and the ray tracing node tests (20).
 
      **Proof:** unit tests without the game: both halves of each VGPR, an
      odd count of them and the negative ones; each level, the one past the
@@ -10943,8 +10954,10 @@ compute, and drawn from what the waves exported.
      the form, as in "refused: form not taken, a view of dimension 1, format
      24, typed".
 
-     Only the check "form not taken" says that no view of the form is made.
-     The others of methods 18 and 19 are "lists not replayed", "not the
+     Only the check "form not taken" says that no view of the form is made;
+     since step 122 "no resource" says so too, of a null view of a dimension
+     or a mapping that is not made. The others of methods 18 and 19 are "lists
+     not replayed", "not the
      device", "a counter resource", "no resource", "not a resource over title
      memory", "view description not readable", "form taken, but not its other
      fields or its resource" and "descriptor not writable". The last but one is
@@ -10980,8 +10993,8 @@ compute, and drawn from what the waves exported.
      and a structured view through a table and stores both, element by element,
      with 0 past the typed view's end, and the same program said to store
      through the typed view's slot is refused; the resolver's other 55 tests
-     and the 35 of the device's views pass there too. The new one is written
-     for WARP and not yet run on it. No test reads a refused call's line as it
+     and the 35 of the device's views pass there too. The new one passes on
+     WARP in CI as well. No test reads a refused call's line as it
      is printed: what decides that it is, and its text, are tested. Not run in
      the game or on a real card.
 
@@ -11021,7 +11034,8 @@ compute, and drawn from what the waves exported.
      software adapter in a container, waves of 64 and of 32 lanes leave the
      interpreter's bits for each of these reads, and a read of 16 bits for an
      image of single floats too. Each rule was seen failing when taken out, on
-     both sides. Not yet run on WARP. Not run in the game or on a real card.
+     both sides. The same runs pass on WARP in CI. Not run in the game or on a
+     real card.
 
      **To read from the next run:** no `image_gather4_lz_o`, and no image read
      with `d16`, may be left in the `survey:` lines; and what those programs
@@ -11062,8 +11076,8 @@ compute, and drawn from what the waves exported.
      test waves hold. On a software adapter in a container, every program of
      the corpus that holds one leaves the interpreter's bits, in whole waves
      of both sizes and in lanes alone. Each rule was seen failing when taken
-     out, on both sides. Not yet run on WARP. Not run in the game or on a real
-     card.
+     out, on both sides. The same runs pass on WARP in CI. Not run in the game
+     or on a real card.
 
      **To read from the next run:** none of these opcodes may be left in the
      `survey:` lines; what those programs stop at next; and the count of the
@@ -11164,8 +11178,8 @@ compute, and drawn from what the waves exported.
      placeholder; a dispatch reads 0 from null buffers and keeps no store. The
      resolver gives a null T# as above and refuses one of another shape. The 14
      tests of images, the 56 of whole dispatches and draws through the resolver
-     and the resolver's own 21 pass there. The new ones are written for WARP
-     and not yet run on it. Not run in the game or on a real card.
+     and the resolver's own 21 pass there. The new ones pass on WARP in CI as
+     well. Not run in the game or on a real card.
 
      **To read from the next run:** at frame 0 nine lines of a view made that
      hold `null view of` a shape or a buffer, and one refused call of method
@@ -11270,7 +11284,9 @@ compute, and drawn from what the waves exported.
      longest L us, beside walks of W us`; nothing waits on the GPU for it.
      Not measured in the game: the walk took 73 us a dispatch in run 334,
      and a hundred commits may take several times that. If so, keep a
-     program's views for the execute.
+     program's views for the execute. Each commit also adds 12 bytes to every
+     pass's launch block, which is 624 bytes with none and 3,696 with 256, in
+     the 8 MiB ring of step 82.
 
      **Proof:** unit tested without the game: the 257th commit, the fifth where
      the entry has no table, the order, the commits freed, too large, held by a
@@ -11294,7 +11310,8 @@ compute, and drawn from what the waves exported.
      adapter cannot show: two heaps over one address read the same bytes. No
      test has an image whose descriptor lies in a learned commit, a learned
      commit that does not open, or the log lines of indirect mesh reads after
-     GPU work. Not yet run on WARP. Not run in the game or on a real card.
+     GPU work. On WARP in CI the six tests of the table with DXC pass, with the
+     entry's text as it is. Not run in the game or on a real card.
 
      **To read from the next run:** `replaced` near 0 and `learned` level after
      the first seconds (if `replaced` grows, 256 is too few); then no new `a
@@ -11305,7 +11322,8 @@ compute, and drawn from what the waves exported.
      stop lines now name a store to memory it was not given; no `inside learned
      commit` line; the twins of pool pages and their bytes, 200 to 320 MiB more
      at a guess, not the title heaps; `list splits`, 4 in run 334; the tables'
-     time beside the walks'; and, for the compute dispatches, the reason in
+     time beside the walks'; any compute dispatch refused as `the launch ring
+     has no room`; and, for the compute dispatches, the reason in
      program 1275's entry line past its `v_permlanex16_b32`.
 
 124. Built, the image writes of pixel shaders, which step 114 left out. Run

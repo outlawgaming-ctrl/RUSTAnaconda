@@ -79,6 +79,7 @@ fn an_access_through_a_null_view_gives_0_or_stops_by_name() {
         };
         for size in [Wave::Wave64, Wave::Wave32] {
             for mut wave in waves_of(&world, size) {
+                let held = [0, 1, 2].map(|lane| wave.vgpr(4, lane));
                 let stopped = match interpreted(&mut wave, &program, None) {
                     Err(Error::Refused { refusal, .. }) => Some(refusal),
                     ended => ended.map(|_| None).unwrap(),
@@ -92,10 +93,9 @@ fn an_access_through_a_null_view_gives_0_or_stops_by_name() {
                     // v8 is a second access's. One 16-bit result leaves its
                     // register's high half (step 120).
                     let one = name.contains("dmask:0x1 d16") && !name.contains("gather");
-                    let given = if one { 0xffff } else { u32::MAX };
-                    let read = |lane| [4, 8].map(|reg| wave.vgpr(reg, lane) & given);
-                    let read = [0, 1, 2].map(read);
-                    assert_eq!(read, [[0; 2]; 3], "{name}, {size:?}");
+                    let kept = held.map(|held| if one { held & !0xffff } else { 0 });
+                    let read = [0, 1, 2].map(|lane| [4, 8].map(|reg| wave.vgpr(reg, lane)));
+                    assert_eq!(read, kept.map(|half| [half, 0]), "{name}, {size:?}");
                 }
             }
         }
