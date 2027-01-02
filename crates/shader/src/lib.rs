@@ -1499,7 +1499,8 @@ pub(crate) mod tests {
         const OWN: [u32; 4] = [0xbe80_1f00, ENDPGM, 0x1111_1111, 0x2222_2222];
         let defined = |program: &str, name: &str| {
             let of = format!("uint2 {name}(uint2 address)\n{{");
-            program.matches(&of).count()
+            // The prelude's files have the line ends git checked them out with.
+            program.replace('\r', "").matches(&of).count()
         };
         for lowered in [
             lower(&OWN, STEP_LIMIT),
