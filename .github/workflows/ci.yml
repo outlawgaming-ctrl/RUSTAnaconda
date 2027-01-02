@@ -23,6 +23,9 @@ jobs:
       - run: python3 -I tools/pr-check/test_pr_check.py
       # Unit tests of the Agility SDK fetch script, synthetic package, no network.
       - run: python3 -I tools/agility-sdk/test_fetch.py
+      # Unit tests of the script that reads a run's log, and of its table
+      # against the host's log texts and the steps' questions.
+      - run: python3 -I tools/run-reading/test_read_run.py
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --no-fail-fast
