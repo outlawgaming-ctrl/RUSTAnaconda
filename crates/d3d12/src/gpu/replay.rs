@@ -1492,17 +1492,17 @@ impl Replayer {
     }
 
     /// Waits for the last execute's host list to run, if the GPU may
-    /// still be running it, then does what waits for that: logs its probed
-    /// texels, reads which of its dispatches stopped (a buffer a stopped
-    /// dispatch wrote is stale for the next execute's reads) and which of
-    /// its host queries counted a draw that did, lets the
-    /// resolver free its rings ([`Resolve::ran`]), keeping the stop reasons
-    /// and how many query results they leave not known for the next execute
-    /// to report, and drops its pipelines. Every
-    /// user of the replayer's state calls it first: the next execute, the
-    /// frame's read-back, a heap's close ([`super::title_memory`]) and the
-    /// drop. A failed wait ends the replay as a failed submit does. The
-    /// wait is counted as `caller`'s.
+    /// still be running it, then does what waits for that. It logs its
+    /// probed texels, and reads which of its dispatches stopped (a buffer a
+    /// stopped dispatch wrote is stale for the next execute's reads) and
+    /// which of its host queries counted a draw that did. Then it lets the
+    /// resolver free its rings ([`Resolve::ran`]) and drops its pipelines.
+    /// The stop reasons, and how many query results they leave not known,
+    /// are kept for the next execute to report. Every user of the replayer's
+    /// state calls it first: the next execute, the frame's read-back, a
+    /// heap's close ([`super::title_memory`]) and the drop. A failed wait
+    /// ends the replay as a failed submit does. The wait is counted as
+    /// `caller`'s.
     pub fn settle(&mut self, caller: WaitCaller) {
         let Some(Pending {
             value,

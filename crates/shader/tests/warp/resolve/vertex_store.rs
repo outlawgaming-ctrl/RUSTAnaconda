@@ -234,6 +234,27 @@ impl Stored {
         commands.iter().for_each(|&command| list.push(command));
         list
     }
+
+    /// Adds to `list` an indirect dispatch of [`counts`]' program, which adds
+    /// to the title's count, of the groups at `at`, an argument replay takes
+    /// for the CPU's.
+    fn dispatch_indirect(&self, list: &mut Recording, at: u64) {
+        let count = self.title().host as u64 + COUNT_AT as u64;
+        let bound = count_list(Some(count), [1; 3]);
+        let (_, bind) = bound.commands().split_last().unwrap();
+        bind.iter().for_each(|&command| list.push(command));
+        let index = list.commands().len();
+        list.push(Command::DispatchIndirect {
+            arguments: 0,
+            offset: 0,
+        });
+        let argument = Argument {
+            at,
+            buffer: at,
+            writer: Writer::Cpu,
+        };
+        list.set_arguments(vec![(index, argument)]);
+    }
 }
 
 const DRAW: Command = Command::Draw {
@@ -362,24 +383,6 @@ fn an_indirect_dispatch_runs_the_groups_a_draws_vertices_stored() {
     let title = stored.title();
     let arguments = title.host as u64 + ARGUMENTS_AT as u64;
     let storing = stored.draw(STORES, arguments);
-    let indirect = |at| {
-        let bound = count_list(Some(title.host as u64 + COUNT_AT as u64), [1; 3]);
-        let (_, bind) = bound.commands().split_last().unwrap();
-        let mut reader = Recording::new();
-        bind.iter().for_each(|&command| reader.push(command));
-        let index = reader.commands().len();
-        reader.push(Command::DispatchIndirect {
-            arguments: 0,
-            offset: 0,
-        });
-        let argument = Argument {
-            at,
-            buffer: at,
-            writer: Writer::Cpu,
-        };
-        reader.set_arguments(vec![(index, argument)]);
-        reader
-    };
     let second = stored.target.address() + u64::from(STORED_STRIDE);
     for (at, flushes) in [(second, 1), (arguments + u64::from(VERTEX_BYTES), 0)] {
         stored.fill(stored.target.address());
@@ -390,7 +393,8 @@ fn an_indirect_dispatch_runs_the_groups_a_draws_vertices_stored() {
             count.write(0);
             count
         };
-        let indirect = indirect(at);
+        let mut indirect = Recording::new();
+        stored.dispatch_indirect(&mut indirect, at);
         let executed = title.execute_all(&[&storing, &indirect, &indirect]);
         assert_eq!(counted(&executed), (1, 1, 0, 0), "{executed:?}");
         assert_eq!(executed.dispatches_made, 2, "{executed:?}");
@@ -511,7 +515,8 @@ fn a_query_over_a_draw_that_stops_is_not_known() {
 /// results are read before their execute is settled; when they are read after
 /// the next one has settled it and made draws of its own; and when a later
 /// execute is the first to resolve them. Each result not known is counted
-/// once, when the execute that resolves it is settled.
+/// once, when the execute that resolves it is settled: one that only
+/// resolves is settled in itself, and reports its own.
 #[test]
 fn a_stop_in_one_host_list_of_a_query_is_known_before_and_after_its_settle() {
     let _turn = turn();
@@ -566,4 +571,65 @@ fn a_stop_in_one_host_list_of_a_query_is_known_before_and_after_its_settle() {
     queue.wait_idle().unwrap();
     assert_eq!(title.counts(), [counts], "resolved by a later execute");
     assert_eq!(heaps.settle().query_results, 1);
+
+    let executed = heaps.execute(&[&resolving]);
+    assert_eq!(executed.query_results_unknown, 1, "settled in itself");
+    assert_eq!(title.counts(), [counts], "resolved alone");
+    assert_eq!(heaps.settle().query_results, 0, "reported already");
+}
+
+/// What this proves (docs/shader-draw-form.md §12.4 step 136): a wait for
+/// the GPU inside an execute, here for an indirect count in the commit a draw
+/// stored to, loses no stop of the draws before it. A query over a stopped
+/// draw before the wait and a whole one after it is not known, and one beside
+/// it, whose draws on both sides stop nowhere, counts them.
+#[test]
+fn a_stop_before_a_wait_inside_an_execute_leaves_its_query_not_known() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    let stored = Stored::new(&gpu);
+    let title = stored.title();
+    stored.fill(UNHELD_AT);
+    let target = stored.target.address();
+    // Another table of the vertices', whose buffer is held: none stops.
+    let held = stored.colours() + TABLE_READ_BYTES;
+    write_table(held, &[raw_record(target, 48)]);
+    let groups = target + CONSTANTS_AT as u64;
+    // SAFETY: in a live allocation no list has named yet.
+    unsafe { (groups as *mut [u32; 3]).write([1; 3]) };
+    let [both, second] = [0, 1].map(query);
+    let before = [
+        Command::BeginQuery(both),
+        DRAW,
+        Command::GraphicsRootTable {
+            index: 1,
+            handle: held,
+        },
+        Command::BeginQuery(second),
+        DRAW,
+    ];
+    let mut asking = stored.list(STORES, title.address, &before);
+    let bound = |command: &&Command| matches!(command, Command::Pipeline(_));
+    let pipeline = *asking.commands().iter().find(bound).unwrap();
+    stored.dispatch_indirect(&mut asking, groups);
+    for command in [
+        pipeline,
+        DRAW,
+        Command::EndQuery(second),
+        Command::EndQuery(both),
+        resolve_queries(2),
+    ] {
+        asking.push(command);
+    }
+    let executed = title.execute(&asking);
+    assert_eq!(executed.draws_made, 3, "{executed:?}");
+    assert_eq!(executed.indirect_flushes, 1, "{executed:?}");
+    assert!(executed.stops_reached > 0, "{executed:?}");
+    assert_eq!(executed.query_results_unknown, 1);
+    let drawn = pixels_drawn(&gpu, title);
+    assert!(drawn > 0);
+    assert_eq!(title.counts(), [[Err(Unknown::Stopped), Ok(2 * drawn)]]);
 }

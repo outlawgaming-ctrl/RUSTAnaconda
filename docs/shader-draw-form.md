@@ -12474,11 +12474,11 @@ compute, and drawn from what the waves exported.
 
      **The count.** A result not known for a stop is counted by
      `Hatch::QueryResultUnknown` once, when its execute is settled, and
-     reported by the next execute, as the stops are
-     (`StopsRead::query_results`); one known to have no count when it is
-     recorded is counted there as before, and not again. The `query resolve`
-     line says how many of its results were not known for a stop. No switch,
-     and no new hatch.
+     reported by the next execute, or by its own when that leaves the GPU
+     nothing to run, as the stops are (`StopsRead::query_results`); one known
+     to have no count when it is recorded is counted there as before, and not
+     again. The `query resolve` line says how many of its results were not
+     known for a stop. No switch, and no new hatch.
 
      **What stays:** an indirect count that a refused draw, or a vertex that
      stopped, was to store is not doubted for a query over its mesh dispatch,
@@ -12496,8 +12496,10 @@ compute, and drawn from what the waves exported.
      the stop in the first, beside one that overlaps it over draws that stop
      nowhere, which keeps its exact count, both read before the settle of their
      execute, after the next execute has settled it, and resolved by a later
-     one; a mesh dispatch of which one group stops and the other draws; and a
-     settle that comes while another thread reads a stop, which waits for it.
+     one, also by one that does nothing else; two such queries with a wait
+     inside their execute after the stop; a mesh dispatch of which one group
+     stops and the other draws; and a settle that comes while another thread
+     reads a stop, which waits for it.
      Each rule was taken out in turn and a test seen failing. Written for WARP,
      where they have not run yet. Not run in the game or on a real card.
 
