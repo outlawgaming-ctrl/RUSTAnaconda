@@ -5914,8 +5914,16 @@ pub(super) mod tests {
         resolver.texture_viewed(&second);
         resolver.opened_unordered(1);
         resolver.released(1, address_of(1));
-        let (resource, _) = named(&resolver, &second, RGBA8, write).unwrap();
-        assert_eq!(resource, 2);
+        let names_second = || {
+            let named = named(&resolver, &second, RGBA8, write);
+            assert_eq!(named.map(|(resource, _)| resource), Ok(2));
+        };
+        names_second();
+        // Also where that is the one used last, though not viewed last.
+        resolver.opened_unordered(2);
+        resolver.texture_viewed(&first);
+        resolver.released(1, address_of(1));
+        names_second();
     }
 
     /// Resource `n` as a copy names it: as [`target`] has it.
