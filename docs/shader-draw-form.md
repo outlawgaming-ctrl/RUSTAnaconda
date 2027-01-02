@@ -1205,8 +1205,9 @@ method is proven.
   spin, no timeout) and then do what waited for the list: probes, stops,
   the resolver's rings, the kept pipelines. The lists' value writes,
   timestamps, query results and signals, and every queue signal the title
-  makes, are made by one thread once the GPU has run all the work before them, in the order
-  they came; an execute and the frame-token wait first wait for those too
+  makes, are made by one thread once the GPU has run all the work before them,
+  in the order they came; an execute and the frame-token wait first wait for
+  those too
   (§12.4 step 23). Before that step execute blocked to its end.
 - A list call that was not recorded marks the recording, and every draw,
   clear and dispatch after the mark is refused, first among the decode's
@@ -3466,8 +3467,9 @@ compute, and drawn from what the waves exported.
      `GPU waits` count is now taken at the settle: the time the title
      still waits for the GPU, not the list's whole run.
    - The title's value writes, timestamps, query results (step 126) and
-     signals of an execute, and every queue `Signal`, go to one thread (`AfterWork`,
-     `GpuMemory::after_work`), which waits on the timeline with its own
+     signals of an execute, and every queue `Signal`, go to one thread
+     (`AfterWork`, `GpuMemory::after_work`), which waits on the timeline with
+     its own
      event and makes them in the order they came, each only once the GPU
      reached the value last sent when it came (`Completions`). The plan
      moved only the lists' writes; the queue `Signal` completed its fence
