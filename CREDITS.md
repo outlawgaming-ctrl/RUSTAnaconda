@@ -299,6 +299,27 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   of the `GFX10_FORMAT_*` it names (`gfx10-rsrc.json`), and which of them
   D3D's packed 11-11-10 float is (`src/amd/common/gfx10_format_table.py`). No
   Mesa code or file is copied into this repository.
+- Use: for the packed and scaled typed buffer formats of
+  `crates/wave/src/memory.rs` (docs/shader-draw-form.md §12.4 step 119), read
+  at the tag `mesa-24.0.0` on 2027-01-02 through the mirror
+  https://github.com/chaotic-cx/mesa-mirror: the numbers of the
+  `GFX10_FORMAT_*` from 0 to 77 (`gfx10-rsrc.json`, SHA-256
+  `ab6deb6cea2daf6ef546b8ae5eff105d5939c9d8cd76a710f9f8064e6a2cf820`); that a
+  packed format's name lists its channels from the highest bits down
+  (`src/amd/common/gfx10_format_table.py`, SHA-256
+  `e44f49e5b5c94c305c3c4f80bf1b3f3ea84092572c80f21896dec258b1e34733`), with
+  the layouts of the formats it maps (`src/util/format/u_format.csv`, VMware,
+  Inc., MIT, SHA-256
+  `58d1a7a884bd41f2160105fb725e614bc0d8f2caee4646e795bd01d4fb3d1bd3`); and
+  that R10G10B10A2 is `2_10_10_10` with its channels in order, whose alpha
+  this generation reads signed without help (`src/amd/common/ac_shader_util.c`,
+  SHA-256 `0f0843ccd47797bca88eecb739c985e1612057f7c7c22b829e70135590d40416`);
+  and that the same table gives the scaled formats of 8 and 16 bits with fewer
+  than four channels a channel select of 1 for alpha, which RADV writes into
+  the descriptor beside the scaled format on gfx10
+  (`src/amd/vulkan/radv_cmd_buffer.c`, SHA-256
+  `f99d595dd913b24c4248f6c93d7f78ae6c519f3bc56825407ea15965e5d44be1`).
+  Numbers and facts only: no Mesa code or file is copied into this repository.
 - Use: for the size of an image and a load of a given level in
   `crates/wave/src/image.rs` (docs/shader-draw-form.md §12.4 step 110), read
   at the tag `mesa-24.0.0` on 2027-01-01: that an image's size is its T#'s
@@ -426,6 +447,23 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   (docs/shader-draw-form.md §12.4 step 131). Only behaviour was read; no text
   or code is copied into this repository.
 
+## AMD open source Vulkan driver, LLPC and PAL (reference only)
+
+- Files, on `dev` when read on 2027-01-02. Licence: MIT (Advanced Micro
+  Devices, Inc.).
+  - LLPC, `lgc/lowering/VertexFetch.cpp` of
+    https://github.com/GPUOpen-Drivers/llpc (SHA-256
+    `b577c47abce04fdf3e5353936c8834debb4222cbc5dc2d75f6f413fd6e23b2b8`).
+  - PAL, `src/core/hw/gfxip/gfx9/chip/gfx9_plus_merged_enum.h` of
+    https://github.com/GPUOpen-Drivers/pal (SHA-256
+    `f0bc4888b3cc78809b5098a6c24729436cfb3ca58ed4ea95f6f13b7f4153d5a5`).
+- Use: for the packed typed buffer formats of `crates/wave/src/memory.rs`
+  (docs/shader-draw-form.md §12.4 step 119): from LLPC, the bits of each
+  channel of `11_11_10`, `10_10_10_2` and `2_10_10_10` from bit 0 up (its list
+  for `10_11_11` comes to 31 bits and is not followed); from PAL, the numbers
+  of the 77 `BUF_FMT_*` of this generation. Numbers and facts only: no code or
+  file is copied into this repository.
+
 ## Direct3D 11.3 functional specification (reference only)
 
 - Document: `d3d/archive/D3D11_3_FunctionalSpec.htm` as
@@ -485,7 +523,10 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   which, so a half-float NaN is refused (`memory::HALF_NAN`). That the
   console's buffer unit meets these rules is assumed, not checked on
   hardware. That a 32-bit channel is passed on unchanged is recalled, not
-  read in any source.
+  read in any source. For the packed formats (step 119), the same copy read
+  again on 2027-01-02: the floats of 11 and 10 bits, which have no sign, 5
+  bits of exponent and 6 and 5 of fraction, and denormals, infinities and NaNs
+  as a half float has (§3.1.6), and the bits of R10G10B10A2's channels.
 
 ## Khronos ARB_texture_compression_bptc specification (reference only)
 
@@ -593,9 +634,8 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   `FORMAT` field (7 bits at 19, read as the unified format; its legacy
   split is not used). The numbering of the unified formats
   (`memory::TYPED_FORMATS`) is the `BUF_FMT_*` names llvm-mc 18 prints for
-  gfx1030 (the LLVM entry above), not read from AMD; the RDNA 2 guide
-  below, whose buffer format table would confirm it, could not be fetched
-  again on 2026-12-07. Not read in any source, and so refused rather than
+  gfx1030 (the LLVM entry above); the RDNA 2 guide below gives the same
+  numbers (step 119). Not read in any source, and so refused rather than
   guessed: what a channel select of a missing channel gives
   (`memory::SELECT`), how an element not aligned to its channel size reads
   (`memory::UNALIGNED`), and how an element that straddles the stride or
@@ -660,6 +700,12 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   dword, and an out-of-range dword's read is not performed). The guide
   does not say what the register then holds; the zero is taken from the
   RDNA3 and RDNA4 guides below.
+- Use, for the typed buffer formats (`memory::TYPED_FORMATS`;
+  docs/shader-draw-form.md §12.4 step 119), the same copy read again on
+  2027-01-02: section 8.2.8's table of the data formats. Each number it gives
+  is the one llvm-mc prints. It leaves out 14 that llvm-mc and Mesa name (30
+  to 35, 37 to 42, 46 and 47), which are refused (`memory::FORMAT`). It does
+  not say where in the dword a packed format's channels lie.
 - Use, for the image accesses of `crates/wave` (`image.rs`;
   docs/shader-draw-form.md §12.4 step 84), the same copy fetched again on
   2027-01-01: section 8.2 (UNRM is set for loads and stores; the dmask of
@@ -798,6 +844,10 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   instruction where two active lanes write one dword is counted in
   `Wave64::lane_order_chosen`, and the shaders lowered from such programs
   are to count it as `Hatch::ShaderApproximate`.
+- Use, for the typed buffer formats (`memory::TYPED_FORMATS`;
+  docs/shader-draw-form.md §12.4 step 119), the same copy read again on
+  2027-01-02: its table of the data formats gives the numbers llvm-mc prints
+  for all 77, the 14 that the RDNA 2 guide leaves out among them.
 - Use, for the half floats of `crates/wave` (`input.rs`, `vector.rs`;
   docs/shader-draw-form.md §12.4 step 85): section 10.4.2.1 and the opcode
   entries of `V_INTERP_P1LL_F16` and `V_INTERP_P2_F16` (which operands are

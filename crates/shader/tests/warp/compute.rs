@@ -397,16 +397,28 @@ fn a_wave_reads_the_last_region_and_writes_it_and_the_first_in_place() {
 /// offset.
 #[test]
 fn typed_stores_that_share_a_function_write_as_the_interpreter() {
+    // buffer_store_format_x v<4 + n % 4>, v1, s[0:3], 0 offen offset:<4n>.
+    shares_and_runs_as_interpreted(|n| [0xe010_1000 | (4 * n), 0x8000_0001 | ((4 + n % 4) << 8)]);
+}
+
+/// What this proves (§12.4 step 119): the same of typed loads.
+#[test]
+fn typed_loads_that_share_a_function_read_as_the_interpreter() {
+    // buffer_load_format_x v<4 + n>, v1, s[0:3], 0 offen offset:<4n>.
+    shares_and_runs_as_interpreted(|n| [0xe000_1000 | (4 * n), 0x8000_0001 | ((4 + n) << 8)]);
+}
+
+/// Checks that eight of `access`, which names a typed access in the
+/// descriptor's format, one unsigned dword, share a function and run on
+/// WARP as the interpreter runs them.
+fn shares_and_runs_as_interpreted(access: fn(u32) -> [u32; 2]) {
     let (descriptor, _) = LAST_REGION_COPY.split_at(6);
-    // buffer_store_format_x v<4 + n % 4>, v1, s[0:3], 0 offen offset:<4n>,
-    // in the descriptor's format, one unsigned dword.
-    let store = |n: u32| [0xe010_1000 | (4 * n), 0x8000_0001 | ((4 + n % 4) << 8)];
-    let stores: Vec<u32> = (0..8).flat_map(store).collect();
-    let program = [descriptor, &stores, &[0xbf81_0000]].concat();
+    let accesses: Vec<u32> = (0..8).flat_map(access).collect();
+    let program = [descriptor, &accesses, &[0xbf81_0000]].concat();
     let lowered = lower_compute(&program, MANY_STEP_LIMIT);
     assert!(lowered.hlsl().contains("shape_args["), "shared functions");
     let (_, ended, _) = regions_interpreted_within(&program, MANY_STEP_LIMIT);
-    assert!(ended.is_ok(), "every store runs: {ended:?}");
+    assert!(ended.is_ok(), "every access runs: {ended:?}");
     regions_as_interpreted(&program, lower_compute, MANY_STEP_LIMIT);
 }
 

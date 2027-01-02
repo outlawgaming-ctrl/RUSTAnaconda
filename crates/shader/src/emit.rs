@@ -197,59 +197,116 @@ const TYPED_STORE: &str = include_str!("store.hlsl");
 const D16: &str = include_str!("d16.hlsl");
 /// The arithmetic of doubles, added to a program's tables once.
 const DOUBLE: &str = include_str!("double.hlsl");
+/// The helpers of the typed loads and stores that may meet a packed or a
+/// scaled format ([`may_meet_packed`]), added to a program's tables once.
+pub(crate) const PACKED: &str = include_str!("packed.hlsl");
+/// What a typed store needs past [`PACKED`], added once.
+const PACKED_STORE: &str = include_str!("packed_store.hlsl");
 /// The locals a lane's `typed_store` fills and `typed_write` writes.
 const STORE_FOUND: &str = "uint2 places[4];\nuint values[4];\nuint masks[4];";
 /// A typed format's number formats, numbered from 1 in this order in its
 /// facts ([`typed_facts`]).
-const TYPED_NUMBERS: [(Number, &str); 5] = [
+const TYPED_NUMBERS: [(Number, &str); 7] = [
     (Number::Unorm, "TYPED_UNORM"),
     (Number::Snorm, "TYPED_SNORM"),
     (Number::Uint, "TYPED_UINT"),
     (Number::Sint, "TYPED_SINT"),
     (Number::Float, "TYPED_FLOAT"),
+    (Number::Uscaled, "TYPED_USCALED"),
+    (Number::Sscaled, "TYPED_SSCALED"),
 ];
+/// How many of [`TYPED_NUMBERS`] the prelude reads itself.
+const TYPED_PLAIN_NUMBERS: u32 = 5;
 /// A typed format's facts' fields: the log2 of its channel bytes in the
-/// low bits, then its channels, then its number.
+/// low bits (of a packed one's 4), then its channels, then its number; then,
+/// of a packed or a scaled format alone, the bits of each channel.
 const TYPED_SIZE_LOG: u32 = 3;
 const TYPED_CHANNELS_SHIFT: u32 = 2;
 const TYPED_NUMBER_SHIFT: u32 = 5;
+const TYPED_BITS_SHIFT: u32 = 8;
+const TYPED_BITS_WIDTH: u32 = 5;
 /// Entries of the facts table: every value of the 7-bit format field.
 const TYPED_FACTS_ENTRIES: u32 = 1 << 7;
 
-/// The facts prelude.hlsl reads of typed format `typed`: never 0.
+/// Whether the prelude alone does not read typed format `typed`: it is
+/// packed or scaled, so [`PACKED`] makes its channels.
+fn needs_packed(typed: Typed) -> bool {
+    u32::from(typed.bits[0]) != u32::from(typed.bytes) * u8::BITS
+        || matches!(typed.number, Number::Uscaled | Number::Sscaled)
+}
+
+/// Whether a typed load or store whose format comes `from` there may meet a
+/// format that needs [`PACKED`]: a descriptor's is not known here.
+fn may_meet_packed(from: TypedFrom) -> bool {
+    match from {
+        TypedFrom::Descriptor => true,
+        TypedFrom::Instruction(typed) => needs_packed(typed),
+    }
+}
+
+/// The facts prelude.hlsl reads of typed format `typed`, and packed.hlsl of
+/// one that needs it: never 0.
 pub(crate) fn typed_facts(typed: Typed) -> u32 {
     let number = (1..)
         .zip(TYPED_NUMBERS)
         .find(|(_, (n, _))| *n == typed.number)
         .map_or(0, |(i, _)| i);
+    let bits = match needs_packed(typed) {
+        true => typed.bits,
+        false => [0; 4],
+    };
+    let bits = bits
+        .iter()
+        .rev()
+        .fold(0, |all, bits| all << TYPED_BITS_WIDTH | u32::from(*bits));
     u32::from(typed.bytes).trailing_zeros()
         | u32::from(typed.channels) << TYPED_CHANNELS_SHIFT
         | number << TYPED_NUMBER_SHIFT
+        | bits << TYPED_BITS_SHIFT
 }
 
 /// The constants prelude.hlsl's typed loads read: the facts' fields, the
 /// number formats, the lane codes, and `TYPED_FACTS`, each format
-/// number's facts (0 for one not read).
-pub(crate) fn typed_constants() -> String {
+/// number's facts (0 for one not read). With `packed`, a program's that
+/// holds [`PACKED`], also what that reads and the facts of the formats that
+/// need it: no other program reads those, and its text is as it was.
+pub(crate) fn typed_constants(packed: bool) -> String {
     let mut text = String::new();
     let fields = [
         ("TYPED_SIZE_LOG", TYPED_SIZE_LOG),
         ("TYPED_CHANNELS_SHIFT", TYPED_CHANNELS_SHIFT),
         ("TYPED_NUMBER_SHIFT", TYPED_NUMBER_SHIFT),
     ];
+    let read = |typed: &Typed| packed || !needs_packed(*typed);
+    let facts = |format| {
+        let typed = TYPED_FORMATS.iter().find(|(n, _)| *n == format);
+        typed
+            .filter(|(_, typed)| read(typed))
+            .map_or(0, |(_, typed)| typed_facts(*typed))
+    };
+    let of_packed = [
+        ("TYPED_BITS_SHIFT", TYPED_BITS_SHIFT),
+        ("TYPED_BITS_WIDTH", TYPED_BITS_WIDTH),
+        // What a packed element is moved as: its dword. One number names the
+        // format for images and for buffers.
+        ("TYPED_DWORD", facts(FORMAT_32_UINT)),
+    ];
     let numbered = (1..).zip(TYPED_NUMBERS.map(|(_, name)| name));
+    let (plain, scaled): (Vec<_>, Vec<_>) = numbered.partition(|(n, _)| *n <= TYPED_PLAIN_NUMBERS);
     let codes = (1..).zip(TYPED_LANE_REFUSALS.map(|(_, name)| name));
+    let of_packed = scaled
+        .into_iter()
+        .map(|(n, name)| (name, n))
+        .chain(of_packed);
     for (name, value) in fields
         .into_iter()
-        .chain(numbered.chain(codes).map(|(n, name)| (name, n)))
+        .chain(plain.into_iter().chain(codes).map(|(n, name)| (name, n)))
+        .chain(of_packed.filter(|_| packed))
     {
         text += &format!("static const uint {name} = {value}u;\n");
     }
     let facts: Vec<String> = (0..TYPED_FACTS_ENTRIES)
-        .map(|format| {
-            let typed = TYPED_FORMATS.iter().find(|(n, _)| *n == format);
-            format!("{}u", typed.map_or(0, |(_, typed)| typed_facts(*typed)))
-        })
+        .map(|format| format!("{}u", facts(format)))
         .collect();
     text += &format!(
         "static const uint TYPED_FACTS[{TYPED_FACTS_ENTRIES}] = {{ {} }};\n",
@@ -1316,6 +1373,13 @@ impl<'a> Emitter<'a> {
         if write.d16 {
             self.add_once(D16);
         }
+        let typed_store = if may_meet_packed(from) {
+            self.add_once(PACKED);
+            self.add_once(PACKED_STORE);
+            "packed_typed_store"
+        } else {
+            "typed_store"
+        };
         let place = write.place;
         let first = place.descriptor;
         let TypedPlace {
@@ -1366,7 +1430,7 @@ impl<'a> Emitter<'a> {
             .map_or("0u".to_string(), |sgpr| format!("ld({sgpr}u)"));
         let call = || {
             format!(
-                "typed_store({first}u, facts, {indexed}, {index}, add_pair(uint2({offset}, 0u), {}u), {soffset}, uint4({data}), places, values, masks)",
+                "{typed_store}({first}u, facts, {indexed}, {index}, add_pair(uint2({offset}, 0u), {}u), {soffset}, uint4({data}), places, values, masks)",
                 place.offset
             )
         };
@@ -1502,15 +1566,24 @@ impl<'a> Emitter<'a> {
             self.approximate.push(inst.info.name);
             self.add_once(D16);
         }
+        let packed = may_meet_packed(from);
+        if packed {
+            self.add_once(PACKED);
+        }
         let first = load.descriptor;
         let TypedPlace {
             index,
             indexed,
             descriptor,
             mut refusals,
-            facts,
+            mut facts,
             offset,
         } = self.typed_place(first, load.index_vgpr, load.offset_vgpr, from);
+        // An instruction's own format was checked with it (`LaneLoad::of`).
+        if load.d16 && from == TypedFrom::Descriptor {
+            facts = format!("d16_loaded({facts})");
+        }
+        let typed_lane = if packed { "packed_lane" } else { "typed_lane" };
         refusals.extend([FORMAT, SELECT]);
         let (format_refused, select_refused) = (refusals.len() - 1, refusals.len());
         let lane_refusals = TYPED_LANE_REFUSALS.map(|(refusal, _)| refusal);
@@ -1526,7 +1599,7 @@ impl<'a> Emitter<'a> {
             .collect::<Vec<_>>()
             .join(", ");
         let mut lane = format!(
-            "uint4 typed_dwords;\nuint got = typed_lane({first}u, facts, {indexed}, {index}, add_pair(uint2({offset}, 0u), {}u), selects, selects_one, typed_dwords);\nif (got != 0u && refused == 0u)\n{{\nrefused = {select_refused}u + got;\n}}\n",
+            "uint4 typed_dwords;\nuint got = {typed_lane}({first}u, facts, {indexed}, {index}, add_pair(uint2({offset}, 0u), {}u), selects, selects_one, typed_dwords);\nif (got != 0u && refused == 0u)\n{{\nrefused = {select_refused}u + got;\n}}\n",
             load.offset
         );
         if load.d16 {

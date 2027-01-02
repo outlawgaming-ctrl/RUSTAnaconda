@@ -197,11 +197,13 @@ pub const COMPUTE_SHARE_LEAST_BYTES: usize = 1 << 17;
 /// (§12.4 step 36), and the prelude's take less than the 2 KiB left.
 /// Whether it takes more in a graphics pipeline is not known.
 pub const STATIC_ARRAY_BYTES: usize = 62 << 10;
-/// What a typed store's case counts for towards
-/// [`COMPUTE_SHARE_LEAST_BYTES`]: about 3 KB of text that calls
-/// `typed_store` twice, but 41 KB of compiled code, as much as some 13 KB
-/// of other cases, rounded up to a power of two (§12.4 step 73).
-pub const TYPED_STORE_CASE_BYTES: usize = 1 << 14;
+/// What a typed load of the descriptor's format counts for towards
+/// [`COMPUTE_SHARE_LEAST_BYTES`], and a typed store of the instruction's;
+/// a store of the descriptor's counts twice (`case_bytes`). Each is some
+/// 2 KB of text, but the first two are 20 to 30 KB of compiled code, as
+/// much as 6 to 10 KB of other cases, and the last 60 to 75 KB, as much as
+/// 19 to 24 KB: each rounded up to a power of two (§12.4 steps 73 and 119).
+pub const TYPED_CASE_BYTES: usize = 1 << 14;
 /// The SRV register (`t5`) of `shape_rows` in a compute entry whose shape
 /// tables are read from buffers; t0 to t4 are the other entries'.
 pub const SHAPE_ROWS_REGISTER: u8 = 5;
@@ -587,15 +589,20 @@ fn indexed_refusal(refusal: anaconda_wave::Refusal) -> usize {
         .expect("an indexed refusal")
 }
 
+/// What a case of this `text` counts for towards the bound its entry
+/// shares functions from: its length, but for the typed accesses that
+/// compile to far more than theirs ([`TYPED_CASE_BYTES`]).
+fn case_bytes(text: &str) -> usize {
+    let typed = ["TYPED_FACTS[", "typed_store("];
+    match typed.iter().filter(|part| text.contains(**part)).count() {
+        0 => text.len(),
+        parts => parts * TYPED_CASE_BYTES,
+    }
+}
+
 /// The shader of `emitter`'s `cases`.
 fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limit: u32) -> Lowered {
-    let case_bytes: usize = cases
-        .values()
-        .map(|r| match r.case.text.contains("typed_store(") {
-            true => TYPED_STORE_CASE_BYTES,
-            false => r.case.text.len(),
-        })
-        .sum();
+    let case_bytes: usize = cases.values().map(|r| case_bytes(&r.case.text)).sum();
     let needs_quad = quad::needs_quad(&emitter, cases);
     let written = emitter.stores.then(|| written_buffer(cases)).flatten();
     let holds_quads = emitter.holds_quads();
@@ -714,7 +721,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         let _ = writeln!(text, "static const uint {name} = {value}u;");
     }
     text += &float_constants();
-    text += &emit::typed_constants();
+    text += &emit::typed_constants(emitter.tables.contains(emit::PACKED));
     let wide = emitter.regions > COMPUTE_REGIONS_FIRST;
     if wide && emitter.writable {
         for (name, value) in [
@@ -2021,13 +2028,19 @@ pub(crate) mod tests {
         const TLOAD_UNORM: [u32; 2] = [0xe9c3_1000, 0x8000_0401];
         /// `BUF_FMT_8_8_8_8_UNORM`.
         const UNORM_8_8_8_8: u32 = 56;
-        let constants = emit::typed_constants();
+        /// `BUF_FMT_10_11_11_FLOAT`.
+        const FLOAT_10_11_11: u32 = 36;
+        let constants = emit::typed_constants(true);
         let (_, table) = constants.split_once("TYPED_FACTS[128] = { ").unwrap();
         let (table, _) = table.split_once(" }").unwrap();
         for (format, facts) in (0..).zip(table.split(", ")) {
             let want = Typed::of(format).map_or(0, emit::typed_facts);
             assert_eq!(facts, format!("{want}u"), "format {format}");
         }
+        // A dword (log2 2) of three channels, the fifth number, then the 11,
+        // 11 and 10 bits of x, y and z from bit 8 up, 5 each.
+        let packed = emit::typed_facts(Typed::of(FLOAT_10_11_11).unwrap());
+        assert_eq!(packed, 2 | 3 << 2 | 5 << 5 | 11 << 8 | 11 << 13 | 10 << 18);
         let mubuf = lower(&[LOAD_FORMAT[0], LOAD_FORMAT[1], ENDPGM], STEP_LIMIT);
         assert!(mubuf.head.contains(&constants));
         assert!(mubuf
