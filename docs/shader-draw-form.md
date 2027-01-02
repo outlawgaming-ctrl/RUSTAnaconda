@@ -1802,10 +1802,14 @@ The line, with each part after the first left out when it holds nothing:
 - **setreg:** each `s_setreg_imm32_b32` as `(id, offset, size, literal)`:
   the hardware register's number, the first bit and the number of bits
   written, and the literal in hex.
-- **image:** each image instruction as its mnemonic, `dim:<n>` (the
-  instruction's dimension field) and the flags set of `unorm`, `glc`,
+- **image:** each image instruction, run or not, as its mnemonic, `dim:<n>`
+  (the instruction's dimension field) and the flags set of `unorm`, `glc`,
   `slc`, `dlc`, `r128`, `tfe`, `lwe`, `a16`, `d16` and `nsa` (extra
-  address dwords).
+  address dwords). Of one that stops every wave, `first stops:` gives the
+  shape and the flags too, `stops:` the mnemonic alone. One whose T# the
+  host cannot find (§12.4 step 108) is in neither, as the survey does not
+  look for T#s: the `stops at:` of the shader's own line and of its entries
+  name it.
 - **exp:** each export as its target's kind (`mrt`, `pos`, `param`, or
   `target <n>` for one not modelled), `en:<mask>` of its sources, the
   flags set of `compr`, `done` and `vm`, then `: lowered` or why it stops
@@ -9645,8 +9649,8 @@ compute, and drawn from what the waves exported.
     a draw. The same tests pass on WARP in Windows CI. Not run in the game or
     on a real card.
 
-    **To read from the next run:** neither opcode may be left in the
-    `survey:` lines, but in the forms above; and
+    **To read from the next run:** neither opcode may be left among the
+    `first stops:` of the `survey:` lines (§10), but in the forms above; and
     `Hatch::SampleFootprintAssumed`, which may rise by more than these
     programs, as it counts dispatches and the other stages of a draw now.
 
@@ -9822,11 +9826,13 @@ compute, and drawn from what the waves exported.
      Windows CI, once the two that read what nothing stored to write a 0 there
      first (§11.10). Not run in the game or on a real card.
 
-     **To read from the next run:** no access but those left out may be in the
-     `survey:` lines with `dim:0`, `dim:2` or `dim:5`; the `not given` lines
-     that name a shape, and those of memory the title views as another than a
-     2D image; `Hatch::PlaceholderTexture`, which may rise as draws that were
-     refused are made; and the line of each view made, which names its shape.
+     **To read from the next run:** no access but those left out may be among
+     the `first stops:` of the `survey:` lines (§10) with
+     `dim:SQ_RSRC_IMG_1D`, `dim:SQ_RSRC_IMG_3D` or `dim:SQ_RSRC_IMG_2D_ARRAY`;
+     the `not given` lines that name a shape, and those of memory the title
+     views as another than a 2D image; `Hatch::PlaceholderTexture`, which may
+     rise as draws that were refused are made; and the line of each view made,
+     which names its shape.
 
 103. Built, the LDS atomics, the 16-bit forms of the typed buffer loads and
      stores, and the global loads. The shaders surveyed (run 82) hold them in
@@ -10255,11 +10261,11 @@ compute, and drawn from what the waves exported.
      was seen failing when taken out, on both sides. The same tests pass on
      WARP in Windows CI. Not run in the game or on a real card.
 
-     **To read from the next run:** the opcode may not be left in the
-     `survey:` lines. How many of its stops are then `TEXTURE_FORM` (another
-     format) and how many the S#'s form (a border), and how many of its images
-     are not given, as a shadow map may be a depth target the host does not
-     bind yet.
+     **To read from the next run:** the opcode may not be left among the
+     `first stops:` of the `survey:` lines (§10), but in the forms above. How
+     many of its stops are then `TEXTURE_FORM` (another format) and how many
+     the S#'s form (a border), and how many of its images are not given, as a
+     shadow map may be a depth target the host does not bind yet.
 
 108. Built, a T# at an address the program works out is found by the host
      before the draw (§11.10). Until this step only one loaded at a constant
@@ -10342,12 +10348,16 @@ compute, and drawn from what the waves exported.
        them uncached. Two T#s of a draw that share a load read it twice.
      - An image more in a program can push a later one past the 64 that are
        bound (`TOO_MANY_IMAGES`).
-     - An image more is also a view more in the heap of 65,536 that the draws
-       of one execute share. Once it is full, whole draws are refused, as
-       `arguments refused: the image heap has no room for its views`, where
-       only some lanes stopped before. Run 334 had about 2,380 refused draws
-       a frame: were they all in one execute, 28 images for each, its stages
-       together, would be too many.
+     - An image more is also 40 bytes more in the draw's launch block and a
+       view more in the image heap. The draws of one execute share a launch
+       ring of 4 MiB and a heap of 65,536 views. Once either is full, whole
+       draws are refused, as `arguments refused: the launch ring has no room
+       for its blocks` or `arguments refused: the image heap has no room for
+       its views`, where only some lanes stopped before. Run 334 had about
+       2,380 refused draws a frame: were they all in one execute, with a wide
+       entry and one block each, 24 images for each, its stages together,
+       would be too many for the ring, and 28 for the heap. A mesh draw takes
+       a block for each of its passes, so its ring fills sooner.
      - A program's S# may still come from the sampler heap, whose SGPR is 0
        (step 104), and stops there.
 
@@ -10455,6 +10465,7 @@ compute, and drawn from what the waves exported.
      real card.
 
      **To read from the next run:** no `a16`, `image_load_mip` or
-     `image_get_resinfo` may be left in the `survey:` lines but in the forms
-     above; the programs that held them, and what they stop at next; and
-     `Hatch::PlaceholderTexture`, which may rise as levels are now asked for.
+     `image_get_resinfo` may be left among the `first stops:` of the `survey:`
+     lines (§10), but in the forms above; the programs that held them, and
+     what they stop at next; and `Hatch::PlaceholderTexture`, which may rise
+     as levels are now asked for.
