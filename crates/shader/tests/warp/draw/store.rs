@@ -7,7 +7,6 @@ use super::super::image::bound;
 use super::*;
 use anaconda_wave::image::{Texture, FORMAT_32_UINT, SEL_0, SEL_1, SEL_X};
 use anaconda_wave::launch::HELPER_STORE;
-use std::collections::BTreeSet;
 
 /// The images' number, and the dword of the memory each one's T# is at: as
 /// the programs load them, clear of the one triangle's vertices.
@@ -288,10 +287,9 @@ fn check_case(leaves: &Leaves, (by_quad, end, tested): (bool, End, bool), side: 
     let none = [CLEAR.to_bits(); CHANNELS];
     let drawn = colours.iter().filter(|colour| **colour != none).count() as u32;
     let stopped: u32 = stops.iter().map(|(_, pixels)| pixels).sum();
-    let whole = covered == SIZE * SIZE;
     let (writes, stop) = match end {
         End::Stopped => (covered, 2 * covered),
-        End::HelperActive if !whole => {
+        End::HelperActive => {
             assert!(by_quad && changed(0) > 0 && stopped > 0);
             let DrawStop::Program(Stop::Program(Error::Refused { refusal, .. })) = &stops[0].0
             else {
@@ -307,7 +305,8 @@ fn check_case(leaves: &Leaves, (by_quad, end, tested): (bool, End, bool), side: 
     assert_eq!(drawn, if draws { writes } else { 0 });
 }
 
-/// Every pixel of the target, so every quad whole.
+/// Every pixel of the target, so every quad whole, but on a host that cuts the
+/// triangle at the viewport: WARP covers the quads on the cut in part, twice.
 const WHOLE: f32 = 2.0 * SIZE as f32;
 /// Half of it: each quad on the diagonal holds three covered pixels, and no
 /// centre is on the edge.
@@ -341,78 +340,7 @@ fn wide_pixels_of_quads_covered_in_part_write_images_as_the_interpreter_does() {
 }
 
 #[test]
-fn a_quad_with_every_pixel_covered_writes_images_with_its_helpers_active() {
-    writes_as_interpreted(NARROW, WHOLE, &[End::HelperActive]);
-}
-
-#[test]
 fn a_quad_that_writes_with_a_helper_active_writes_nothing_and_is_counted() {
     writes_as_interpreted(NARROW, PART, &[End::HelperActive]);
     writes_as_interpreted(WIDE, PART, &[End::HelperActive]);
-}
-
-/// A probe, to go once it has answered: which pixels of its quad each pixel
-/// hears are covered, in a triangle that reaches past the viewport. A host
-/// that clips it there draws two triangles that share a diagonal, and only
-/// the quads on that diagonal are then covered in part.
-#[test]
-fn a_triangle_past_the_viewport_covers_the_quads_on_the_cut_in_part() {
-    let _turn = turn();
-    let gpu =
-        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
-            .and_then(|adapter| GpuContext::new(&adapter)));
-    let launch = LaneLaunch {
-        wave: Wave::Wave64,
-        wide: false,
-        ..PIXEL_LAUNCH
-    };
-    let words = program_of(&program(true, End::HelperActive), Wave::Wave64);
-    let ps = lower_quad(&words, STEP_LIMIT, launch);
-    let mut shown = String::new();
-    let mut partial = Vec::new();
-    for side in [WHOLE, 3.0 * SIZE as f32, PART] {
-        let SampledScene {
-            vs,
-            mut memory,
-            indices: [indices],
-            mut draw,
-        } = sampled_scene(&gpu, &ps, [corner(side)]);
-        put_parameters(&mut memory, &indices, parameters(side));
-        let after = "uint4 covers = quad_dwords(covered);\n";
-        let (head, _) = draw.pixel.split_once(after).expect("the quad's coverage");
-        let shows = "Pixel shown;
-shown.target0 = float4(dot(uint4(covers != 0u), uint4(1u, 2u, 4u, 8u)), covered, read ? 1u : 0u, own_lane);
-return shown;
-}
-";
-        draw.ps = compile(&format!("{head}{after}{shows}"), PIXEL_PROFILE).unwrap();
-        let textures = images().map(|image| bound(&gpu, &image, false, true));
-        let heap = table(&gpu, &[], &textures.each_ref().map(Some));
-        let regions = given(&memory, false);
-        let (wave, words_of) = (sampling_head(&memory), images().map(|image| image.t));
-        draw = draw.given(
-            &gpu,
-            &vs,
-            (&wave, &regions),
-            &words_of,
-            (heap, textures.to_vec()),
-        );
-        draw.memory = uploaded_each(&gpu, &regions);
-        let drawn = draw.triangles(&gpu, &indices, &OPAQUE);
-        shown += &format!("side {side}: covered of the quad, own coverage, read, lane\n");
-        let mut quads = BTreeSet::new();
-        for (y, row) in drawn.pixels.chunks(SIZE as usize).enumerate() {
-            for (x, pixel) in row.iter().enumerate() {
-                let [covers, own, read, lane] = pixel.map(f32::from_bits);
-                shown += &format!(" {covers:>2}/{own}/{read}/{lane}");
-                if covers != 15.0 {
-                    quads.insert((x / 2, y / 2));
-                }
-            }
-            shown += "\n";
-        }
-        partial.push(quads);
-    }
-    let diagonal: BTreeSet<_> = (0..SIZE as usize / 2).map(|n| (n, n)).collect();
-    assert_eq!(partial[0], diagonal, "\n{shown}");
 }

@@ -2168,8 +2168,9 @@ Assumed, and counted with the barycentrics (`Hatch::InterpolationAssumed`):
 - The console's helper pixels hold the I and J the host gives its own, and 0 in a register they never wrote.
 - The console starts the lanes the host calls covered. A pixel that failed an early depth test may count as covered here and not there.
 - A rectangle list's quad on the diagonal is launched as the host draws it: once for each of its two triangles, each with the other's pixels not covered, where the console draws the rectangle as one and starts all four.
+- A host may cut a triangle that reaches past the viewport there, and draw what is left as two. The quads on the cut are then launched twice in the same way. WARP does so (§12.4 step 124): of one triangle over a whole 8x8 target, the four quads on the diagonal were covered in part. Nothing says a real card does.
 
-Only a program that reads a neighbour's value made outside `s_wqm` could tell the last two; a derivative makes both of its values inside it. An exact launch there needs the rectangle's bounds in the pixel entry.
+Only a program that reads a neighbour's value made outside `s_wqm` could tell the last three, and a write under `s_wqm`, which then stops as `HELPER_STORE`; a derivative makes both of its values inside it. An exact launch on a rectangle's diagonal needs the rectangle's bounds in the pixel entry.
 
 A stop in one lane stops the whole quad's wave, also one in a pixel that is not covered: each of its pixels is then not drawn, and counted by name.
 
@@ -11358,8 +11359,8 @@ compute, and drawn from what the waves exported.
      today (a dispatch's was seen); and that the draw probe passes over the
      images a pixel stores to, as no test probes. One test needs WARP: that the
      adapter in the container covers a pixel Direct3D says it does not (step 91)
-     lets a write with a helper active run there. Not yet run on WARP. Not run
-     in the game or on a real card.
+     lets a write with a helper active run there. Run on WARP in CI, where all
+     pass. Not run in the game or on a real card.
 
      **To read from the next run:** the count of `PixelStoreDepthAssumed`; the
      12 values the dword at +0x18c takes, each against whether its program
