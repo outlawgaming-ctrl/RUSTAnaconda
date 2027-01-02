@@ -3990,11 +3990,12 @@ fn write_table(table: u64, descriptors: &[[u8; DESCRIPTOR_BYTES]]) {
 /// constant 1 the stride, and dispatches [`STORE_GROUPS`]; with the table
 /// read as the queue reads it at the execute.
 fn store_list(table: u64) -> Recording {
-    store_list_of(&[(0, table)])
+    store_list_of(&[(0, table)], STORE_GROUPS)
 }
 
-/// As [`store_list`], with each of `tables` bound at its root parameter.
-fn store_list_of(tables: &[(u32, u64)]) -> Recording {
+/// As [`store_list`], of `groups`, with each of `tables` bound at its root
+/// parameter.
+fn store_list_of(tables: &[(u32, u64)], groups: u32) -> Recording {
     let mut r = Recording::new();
     r.push(Command::ComputePipeline(recorded::ComputePipeline {
         program: 0,
@@ -4009,7 +4010,7 @@ fn store_list_of(tables: &[(u32, u64)]) -> Recording {
     let values = r.copy(&STORE_STRIDE.to_le_bytes()).unwrap();
     r.push(Command::ComputeRootConstants { index: 1, values });
     r.push(Command::Dispatch {
-        x: STORE_GROUPS,
+        x: groups,
         y: 1,
         z: 1,
     });
@@ -4080,11 +4081,11 @@ const STORED_BEFORE: u64 = STORE_BYTES as u64 / 2 + 8;
 
 /// What this proves (§12.4 step 127): a dispatch whose slot names a buffer
 /// that runs through adjacent commits is given each as a region of its own,
-/// and writes each: every thread's record lands, one of them over the
+/// and writes each: every thread's record lands, one of them over each
 /// boundary, and no other byte of the commits changes. Over two commits the
 /// default entry's three regions hold them with the table's; over three the
-/// program is widened. One that runs on into no held commit is refused
-/// `Memory` and writes nothing.
+/// program is widened, and stores in the last too. One that runs on into no
+/// held commit is refused `Memory` and writes nothing.
 #[test]
 fn a_dispatch_writes_its_buffer_through_adjacent_commits() {
     let _turn = turn();
@@ -4106,10 +4107,14 @@ fn a_dispatch_writes_its_buffer_through_adjacent_commits() {
     let before = ALLOCATION_BYTES - STORED_BEFORE as usize;
     let target = run[0].address() + before as u64;
     let after = STORED_BEFORE + ALLOCATION_BYTES as u64;
-    for (bytes, wide) in [(after, 0), (after + 4, 1)] {
+    // To the second commit's end exactly; then into the third, with three
+    // times the groups, so that it is stored in as well.
+    let rounds = [(1, after, 0), (3, 3 * STORE_BYTES as u64, 1)];
+    for (times, bytes, wide) in rounds {
         run.iter().for_each(|a| a.fill(STORE_PATTERN));
         write_table(table, &[store_record_of(target, bytes)]);
-        let executed = title.execute(&store_list(table));
+        let list = store_list_of(&[(0, table)], times as u32 * STORE_GROUPS);
+        let executed = title.execute(&list);
         let made = Executed {
             dispatches_made: 1,
             ..Executed::default()
@@ -4117,7 +4122,7 @@ fn a_dispatch_writes_its_buffer_through_adjacent_commits() {
         assert_eq!(executed, made, "{bytes:#x} bytes");
         assert_eq!(widened(&title), wide, "{bytes:#x} bytes");
         let dwords = dwords_at(run[0].address(), all);
-        let (stored, rest) = dwords[before / 4..].split_at(STORE_BYTES / 4);
+        let (stored, rest) = dwords[before / 4..].split_at(times * STORE_BYTES / 4);
         assert_stored(stored);
         let mut around = dwords[..before / 4].iter().chain(rest);
         assert!(around.all(|&d| d == STORE_PATTERN), "{bytes:#x} bytes");
@@ -5009,7 +5014,7 @@ fn a_dispatch_reads_its_second_table_from_a_region_before_its_buffers() {
         dwords_at(title.host as u64, HOST_BYTES),
         dwords_at(tables.address(), ALLOCATION_BYTES),
     );
-    let list = store_list_of(&[(0, first), (u32::from(READ_TABLE), second)]);
+    let list = store_list_of(&[(0, first), (u32::from(READ_TABLE), second)], STORE_GROUPS);
     assert_eq!(
         title.execute(&list),
         Executed {
@@ -5916,7 +5921,7 @@ fn a_dispatch_whose_tables_pass_three_regions_runs_on_the_wide_entry() {
     write_table(read, &[store_record(target.address())]);
     assert_eq!(widened(&title), 0);
     assert_eq!(
-        title.execute(&store_list_of(&tables)),
+        title.execute(&store_list_of(&tables, STORE_GROUPS)),
         Executed {
             dispatches_made: 1,
             ..Executed::default()

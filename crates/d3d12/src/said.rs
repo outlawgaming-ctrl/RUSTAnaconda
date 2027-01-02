@@ -286,8 +286,8 @@ pub enum Said {
     /// A dispatch or wide draw refused for its memory, and why.
     Memory(Subject, RegionRefusal),
     /// A dispatch or wide draw refused for the table of this root
-    /// parameter, by kind and by how many regions it lies in none of: its
-    /// program's or description's first such table only, as a title's ring
+    /// parameter, by kind and by how many regions it does not lie whole in:
+    /// its program's or description's first such table only, as a title's ring
     /// gives nearly every one another ([`SaidOnce::memory_refused`]).
     Table(Subject, u8, std::mem::Discriminant<TableRefusal>, usize),
     /// A dispatch or wide draw refused for the view heap, which a region
@@ -295,8 +295,8 @@ pub enum Said {
     /// such region only, as a title's root views lie in a great many.
     HeapShadowed(Subject),
     /// A dispatch or wide draw refused for the buffer named at this table
-    /// and slot, by kind and by how many regions it lies in none of: its
-    /// program's or description's first such buffer only, as
+    /// and slot, by kind and by how many regions it does not lie whole in:
+    /// its program's or description's first such buffer only, as
     /// [`Said::Table`].
     Buffer(
         Subject,

@@ -11381,15 +11381,15 @@ compute, and drawn from what the waves exported.
      0x2f00000 and 0x6400000 bytes), and may write it.
 
      **The rule.** `dispatch_regions` walks the buffer's bytes as
-     `table_regions` walks a table's: a byte that a given region holds moves on
-     to that region's end, and at any other the commit there is opened and
-     given, in order. So a commit given before, for a table or another buffer,
-     is not opened twice, wherever in the buffer it lies. A held commit is one
-     heap and one host buffer, so two of them cannot be one region; the wave
-     picks the region dword by dword, and no dword lies in two, as commits
-     start at multiples of 64 KiB. A program that needs more than three regions
-     asks for its wide entry as before (step 46). A buffer of no bytes takes no
-     region.
+     `table_regions` walks a table's, in one function (`give_span`): a byte
+     that a given region holds moves on to that region's end, and at any other
+     the commit there is opened and given, in order. So a commit given before,
+     for a table or another buffer, is not opened twice, wherever in the buffer
+     it lies. A held commit is one heap and one host buffer, so two of them
+     cannot be one region; the wave picks the region dword by dword, and no
+     dword lies in two, as commits start at multiples of 64 KiB. A program that
+     needs more than three regions asks for its wide entry as before (step 46).
+     A buffer of no bytes takes no region.
 
      A buffer based below 4 GiB is walked too, and each piece of it is checked
      against the regions given before the one that holds it: one of those that
@@ -11414,10 +11414,12 @@ compute, and drawn from what the waves exported.
      regions, as some may hold a part of it). The other six programs of run 334
      start in commits of 64 KiB and need more than eight. A dispatch refused so
      has by then opened up to eight commits to write, where it opened one
-     before. One of the six had no wide entry in that run and will now have one
-     compiled, and be refused on it. As before, two views of one pool page are
-     two host buffers, and a barrier names the one written. No switch, and no
-     new hatch, as nothing is skipped or approximated.
+     before, and each of them that is a view of pool pages keeps its chunk of
+     2 MiB in system RAM for the run. One of the six had no wide entry in that
+     run and will now have one compiled, and be refused on it. As before, two
+     views of one pool page are two host buffers, and a barrier names the one
+     written. No switch, and no new hatch, as nothing is skipped or
+     approximated.
 
      **Proof:** unit tested without the game: a buffer from inside the first of
      three commits to inside the third given each, in order; each of the three
@@ -11425,17 +11427,20 @@ compute, and drawn from what the waves exported.
      for the wide entry; one that runs into a gap, refused by its byte; a
      buffer below 4 GiB over two commits, given both, and refused only when a
      region before one of them would answer that one's part of it, for a
-     dispatch and for a draw; a buffer of no bytes; and the line. On a software
-     adapter in a container, with FXC: a dispatch stores through a buffer over
-     two commits, one record lying over the boundary, and over three, on the
-     wide entry, with no stop and no other byte changed, and is refused when
-     the buffer runs on past the last; a mesh draw that read the second commit
-     through another buffer puts such a dispatch in a list of its own, a
-     dispatch after it in one list adds to what it stored, and the draw after
-     both draws as before. Each rule was taken out in turn and a test seen
-     failing. That adapter cannot show a missing barrier, and no test writes
-     such a buffer with twins on or in the title's page pool. Not yet run on
-     WARP. Not run in the game or on a real card, so its cost is not measured.
+     dispatch and for a draw; a buffer of no bytes; the line; and a table whose
+     region would serve the heap's bytes, refused for that though it runs on
+     past the most. On a software adapter in a container, with FXC: a dispatch
+     stores through a buffer over two commits, one record lying over the
+     boundary, and over three, on the wide entry, in all of them and with a
+     record over each boundary, with no stop and no other byte changed, and is
+     refused when the buffer runs on past the last; a mesh draw that read the
+     second commit through another buffer puts such a dispatch in a list of its
+     own, a dispatch after it in one list adds to what it stored, and the draw
+     after both draws as before. Each rule was taken out in turn and a test
+     seen failing. That adapter cannot show a missing barrier, and no test
+     writes such a buffer with twins on or in the title's page pool. Not yet
+     run on WARP. Not run in the game or on a real card, so its cost is not
+     measured.
 
      **To read from the next run:** `first made dispatch` for the 14 programs,
      with the three commits among its regions, or a `PastMost` line that names
@@ -11443,6 +11448,5 @@ compute, and drawn from what the waves exported.
      read from a program with the same kind of table, not seen; any `runs on
      past the regions given for it` line, with its reason; `Memory` refusals of
      dispatches, which should fall by about 497 a frame; the count of list
-     splits, 4 in run 334, and the bytes of the twins, as the commit in the
-     middle is now written by the GPU and stays in system RAM; and
-     `ShaderStopped`.
+     splits, 4 in run 334; the pool chunks kept as `GPU-written`, 65 in run
+     334; and `ShaderStopped`.
