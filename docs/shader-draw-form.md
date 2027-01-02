@@ -11190,18 +11190,19 @@ compute, and drawn from what the waves exported.
      that hold them; eight loads that share a function were run there by FXC.
 
      That was with two conversions. With one, every value of a channel of 16
-     bits or fewer, and some 4,000 of one of 32, was loaded there in each of the
-     63 formats, and what each gives was stored, with the floats next to it, its
-     negative and others: 5,774,480 loads and 24,540,968 stores of a channel, by
-     FXC and by DXC, each as the interpreter has it. The corpus's 111 programs
-     with a typed access that are given no memory to write, and its 49 that are,
-     leave each wave and the memory as the interpreter does, by FXC and by DXC
-     told to read HLSL 2021 and then 2018. Six of them are new: no program had
-     shown the refusals of a channel not given before one that is, of an element
-     past its stride or a raw bound, of a NaN before a channel not given and of
-     an SGPR offset that leaves the range, nor an offset of 4 GiB. One more
-     stopped at its third store of six, whose SGPR offset was a constant, and
-     now goes through them all.
+     bits or fewer, and some 4,000 of one of 32, was loaded there in each of
+     the 63 formats, and what each gives was stored, with the floats next to
+     it, its negative and others: 5,774,480 loads and 24,540,968 stores of a
+     channel, by FXC and by DXC, each as the interpreter has it. The corpus's
+     111 programs with a typed access that are given no memory to write, and
+     its 49 that are, leave each wave and the memory as the interpreter does,
+     by FXC and by DXC told to read HLSL 2021 and then 2018. Six of them are
+     new: no program had shown the refusals of a channel not given before one
+     that is, of an element past its stride or a raw bound, of a NaN before a
+     channel not given and of an SGPR offset that leaves the range, nor an
+     offset of 4 GiB. One more stopped at its third store of six, whose SGPR
+     offset was a constant, and now goes through them all. The whole corpus
+     passes there by FXC as well, and its slowest test took 122 s.
 
      As the corpus grew and FXC took longer over it, its tests went from 8
      parts to 12 (16 since the join with the steps after this one), and those
