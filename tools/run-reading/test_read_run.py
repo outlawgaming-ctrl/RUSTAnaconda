@@ -368,6 +368,10 @@ def unserved_view(method, refused):
             ["resource 0x50, ", ("refused: {refused}", (refused,))])
 
 
+def not_known(why, value):
+    return ("the T# at {at:#x} for {address:#x}: {why}", "0x5", "0x6", (why, value))
+
+
 def compiled_by_dxc(profile, took=5):
     return ("[graphics] {target} compiled by DXC in {} ms ({} chars, {} bytes)", (profile,), took,
             10, 20)
@@ -528,7 +532,7 @@ SAMPLES = [
       "staging ring; {} replaced after a newer view, {} let go for room; {} MiB held",
       1, 2, 3, 4, 5, 6, 7, 8),
      {"textures loaded so far":
-      "levels 1, of 2, MiB 3, ms 4, ring waits 5, replaced 6, let go 7, MiB held 8"}),
+      "textures 1, levels 2, MiB 3, ms 4, ring waits 5, replaced 6, let go 7, MiB held 8"}),
     ((["[shader] ", ("survey: {place}, {found}", ("hardware stage {}, {} dwords", 1, 9),
        [("{} instructions reached", 9),
         ("{before}{name}{item}", " | ", ("first stops: ",),
@@ -658,12 +662,19 @@ SAMPLES = [
      {"tables whose rows name slots past the read ones": "1 LEFT"}),
     (compiled_by_dxc("cs_6_0", 9999),
      {"cs_6_0 compiles": "1 lines: ms 9999, most 9999",
-      "cs_6_0 compiles of 10 s or more": read_run.NO_LINE}),
+      "compiles by DXC of 10 s or more": read_run.NO_LINE}),
     (compiled_by_dxc("cs_6_0", 10000),
      {"cs_6_0 compiles": "1 lines: ms 10000, most 10000",
-      "cs_6_0 compiles of 10 s or more": "1 lines: ms 10000, most 10000"}),
+      "compiles by DXC of 10 s or more": "1 lines: ms 10000, most 10000"}),
+    (compiled_by_dxc("ps_6_0", 37000),
+     {"ps_6_0 compiles": "1 lines: ms 37000, most 37000",
+      "compiles by DXC of 10 s or more": "1 lines: ms 37000, most 37000"}),
     (unserved_view(70, "form not taken"),
      {"views by method 70 not served (run 339: 30)": "1: 1 x form not taken"}),
+    (not_known("texture layout {field:#x}'s element order is not known", "0x105"),
+     {"layouts and element sizes not known": "1: 1 x texture layout 0x105's element order"}),
+    (not_known("the tiled order of {bytes}-byte elements is not known", 12),
+     {"layouts and element sizes not known": "1: 1 x the tiled order of 12-byte elements"}),
     *[(("{h:?} {}\\n", re.findall(r"\w+", template)[0], 3),
        {what: "3 LEFT" if how is read_run.hatch_gone else "3"})
       for _, what, how, template, _ in read_run.ROWS

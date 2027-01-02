@@ -470,7 +470,7 @@ ROWS = [
     ("89 90 93 108 139", "textures loaded so far", last,
      "textures loaded so far: {n} of {n} levels, {n} MiB in {n} ms; {n} waits for the staging "
      "ring; {n} replaced after a newer view, {n} let go for room; {n} MiB held",
-     ("levels", "of", "MiB", "ms", "ring waits", "replaced", "let go", "MiB held")),
+     ("textures", "levels", "MiB", "ms", "ring waits", "replaced", "let go", "MiB held")),
     ("89 139", "textures loaded on an assumption", hatch, "{=TextureLoadAssumed} {n}", ()),
     ("89 90 131", "by eye: scrambled blocks in a texture, shimmer, blur on slanted ground, and a "
      "seam between the faces of a cube", by_eye, "", ()),
@@ -484,7 +484,7 @@ ROWS = [
      survey_next, SURVEY, ()),
     ("93", "pixel stops", stops, STOP, ("pixel ",)),
     ("93 104", "time to find the regions of draws", last, "draw regions {time}", ("",)),
-    ("93", "ps_6_0 compiles", sums, "{=ps_6_0} compiled by DXC in {n} ms", ("ms",)),
+    ("93 137", "ps_6_0 compiles", sums, "{=ps_6_0} compiled by DXC in {n} ms", ("ms",)),
     ("93 105 137", "graphics pipelines: compile and driver", sums,
      "host pipeline {_}: compiled in {n} ms ({_} chars), made in {n} ms",
      ("compile ms", "driver ms")),
@@ -657,10 +657,11 @@ ROWS = [
     ("135", "tables whose rows name slots past the read ones", gone,
      "rows name {_}, past the {n} slots read of a table", ()),
     ("137", "cs_6_0 compiles", sums, "{=cs_6_0} compiled by DXC in {n} ms", ("ms",)),
-    ("137", "cs_6_0 compiles of 10 s or more", sums, "{=cs_6_0} compiled by DXC in {long} ms",
-     ("ms",)),
+    ("137", "compiles by DXC of 10 s or more", sums, " compiled by DXC in {long} ms", ("ms",)),
     ("139", "views by method 70 not served (run 339: 30)", forms,
      "view creation by method {=70} not served: {_}refused: {why}", ()),
+    ("139 140", "layouts and element sizes not known", forms,
+     "the T# at {_} for {_}: {why} is not known", ()),
 ]
 
 
