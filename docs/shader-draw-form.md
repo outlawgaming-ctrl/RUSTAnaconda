@@ -12892,12 +12892,13 @@ for a row with no sample, and for a log line worded anew.
      later view.
 
 140. Built, the textures in 64 KiB tiles (layout 0x10a) whose elements have 4
-     bytes: R8G8B8A8, R10G10B10A2, R11G11B10, R16G16, R32 and the others of
-     that size. Step 89 refused each by name, as the vendor's library gives two
-     orders for them, one for each variant of the chip, which swap two bits of
-     an element's offset in its tile (bits 6 and 7). Each lane that read such a
-     texture stopped. For elements of 1, 2, 8 and 16 bytes the library's two
-     tables are the same, and no size's depends on the number of pipes.
+     bytes: R8G8B8A8, R11G11B10, R16G16, R32 and the others of that size that
+     are viewed at an address (step 139). Step 89 refused each by name, as the
+     vendor's library gives two orders for them, one for each variant of the
+     chip, which swap two bits of an element's offset in its tile (bits 6 and
+     7). Each lane that read such a texture stopped. For elements of 1, 2, 8 and
+     16 bytes the library's two tables are the same, and no size's depends on
+     the number of pipes.
 
      **Which variant the console is.** The title's shaders say it: in run 82's
      survey 573 of them use `v_fma_legacy_f32`. LLVM's assembler takes that
@@ -12912,7 +12913,8 @@ for a row with no sample, and for a log line worded anew.
      square of 8 by 8 texels: two of its four squares of 4 by 4 change places.
 
      **Left out:** elements of 12 bytes, which the library's tables do not
-     have; layouts 0x102 and 0x105.
+     have; layouts 0x102 and 0x105; and R10G10B10A2, whose order is the same,
+     but of which no view at an address is served.
 
      **Proof:** unit tested without the game: offsets worked out by hand, one
      of them where the two orders part; that a tile's elements fill it; each
