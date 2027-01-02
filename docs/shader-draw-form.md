@@ -10721,17 +10721,17 @@ compute, and drawn from what the waves exported.
      an image past a program's 51st, as no register is left for the second
      declaration.
 
-     **Proof:** unit tests without the game: each instruction's words
-     against an assembler's; each atomic on numbers of both signs, with
-     lanes that meet at a texel and lanes past each edge; what each format
-     holds of a number; the declarations; and each refusal. On a software
-     adapter in a container, waves of 64 and of 32 lanes leave the
-     interpreter's bits and its images for 26 accesses, each format on both
-     sides of what it holds; and a dispatch counts in an image whose numbers
-     the next one loads. Each rule was seen failing when taken out, on both
-     sides, but which of its image's two declarations a load reads, in a
-     unit test alone: that adapter gives the same bits through either. Not
-     yet run on WARP. Not run in the game or on a real card.
+     **Proof:** unit tests without the game: each instruction's words against
+     an assembler's; each atomic on numbers of both signs, with lanes that
+     meet at a texel and lanes past each edge; what each format holds of a
+     number; the declarations; and each refusal. On a software adapter in a
+     container, waves of 64 and of 32 lanes leave the interpreter's bits and
+     its images for 26 accesses, each format on both sides of what it holds;
+     and a dispatch counts in an image whose numbers the next one loads. Each
+     rule was seen failing when taken out, on both sides, but which of its
+     image's two declarations a load reads, in a unit test alone: that adapter
+     gives the same bits through either. The same tests pass on WARP in
+     Windows CI. Not run in the game or on a real card.
 
      **To read from the next run:** no `image_atomic_*` may be left among the
      `first stops:` of the `survey:` lines (§10) of the compute programs; what
@@ -10758,15 +10758,15 @@ compute, and drawn from what the waves exported.
      inline integer, and the high words op_sel names, as for step 101's 16-bit
      shifts.
 
-     **Proof:** unit tests without the game: each condition's words against
-     an assembler's, on sources that are equal, that differ in one dword,
-     and whose order is another signed than unsigned; a lane that is not
-     active gives a 0; each mask written; a scalar source; and every
-     refusal. The lowered program agrees with the interpreter on all of
-     them. On a software adapter in a container, waves of 64 and of 32 lanes
-     leave the interpreter's bits. Each rule was seen failing when taken
-     out, on both sides. Not yet run on WARP. Not run in the game or on a
-     real card.
+     **Proof:** unit tests without the game: each condition's words against an
+     assembler's, on sources that are equal, that differ in one dword, and
+     whose order is another signed than unsigned; a lane that is not active
+     gives a 0; each mask written; a scalar source; and every refusal. The
+     lowered program agrees with the interpreter on all of them. On a software
+     adapter in a container, waves of 64 and of 32 lanes leave the
+     interpreter's bits. Each rule was seen failing when taken out, on both
+     sides. The same tests pass on WARP in Windows CI. Not run in the game or
+     on a real card.
 
      **To read from the next run:** no `v_cmp_*_u64` may be left in the
      `survey:` lines, and what those programs stop at next.
@@ -10794,14 +10794,14 @@ compute, and drawn from what the waves exported.
 
      **Proof:** unit tests without the game: each move's words against an
      assembler's, with a VGPR, an SGPR and a constant as the source; every
-     other register and every lane that is not active is left alone; the
-     last register given is reached and the next refused, and with no lane
-     active nothing is; a moved register ends what a sample knew of its
-     coordinates; the places of the state; and the refusals. The lowered
-     program agrees with the interpreter on all of them. On a software
-     adapter in a container, waves of 64 and of 32 lanes leave the
-     interpreter's bits. Each rule was seen failing when taken out, on both
-     sides. Not yet run on WARP. Not run in the game or on a real card.
+     other register and every lane that is not active is left alone; the last
+     register given is reached and the next refused, and with no lane active
+     nothing is; a moved register ends what a sample knew of its coordinates;
+     the places of the state; and the refusals. The lowered program agrees
+     with the interpreter on all of them. On a software adapter in a
+     container, waves of 64 and of 32 lanes leave the interpreter's bits. Each
+     rule was seen failing when taken out, on both sides. The same tests pass
+     on WARP in Windows CI. Not run in the game or on a real card.
 
      **To read from the next run:** no `v_movrel*` may be left in the
      `survey:` lines; what those programs stop at next; and the count of the
@@ -10838,14 +10838,14 @@ compute, and drawn from what the waves exported.
      (2).
 
      **Proof:** unit tests without the game: each opcode's words against an
-     assembler's, each form of DPP over the lanes with its rows, its bound
-     and its lanes that are kept, each word of a dword read and written from
-     each word of a register, the words nobody wrote, and the refusals. The
-     lowered program agrees with the interpreter on all of them. On a
-     software adapter in a container, waves of 64 and of 32 lanes leave the
-     interpreter's bits, and the waves of a group its shared memory. Each
-     rule was seen failing when taken out, on both sides. Not yet run on
-     WARP. Not run in the game or on a real card.
+     assembler's, each form of DPP over the lanes with its rows, its bound and
+     its lanes that are kept, each word of a dword read and written from each
+     word of a register, the words nobody wrote, and the refusals. The lowered
+     program agrees with the interpreter on all of them. On a software adapter
+     in a container, waves of 64 and of 32 lanes leave the interpreter's bits,
+     and the waves of a group its shared memory. Each rule was seen failing
+     when taken out, on both sides. The same tests pass on WARP in Windows CI.
+     Not run in the game or on a real card.
 
      **To read from the next run:** none of these opcodes may be left in the
      `survey:` lines but in the forms left out; what those programs stop at
