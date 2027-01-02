@@ -4100,7 +4100,7 @@ pub(super) mod tests {
     use anaconda_memory::list::barrier::{HostBarrier, STATE_TEXTURE_READ};
     use anaconda_memory::list::shader_view::fixture::{
         shaped_desc, shaped_unordered_desc, shaped_view_desc, texture_view_desc,
-        texture_view_desc_at, unordered_texture_desc, MIP_LEVELS, MOST_DETAILED_MIP,
+        texture_view_desc_at, unordered_texture_desc, DIMENSION, MIP_LEVELS, MOST_DETAILED_MIP,
     };
     use anaconda_memory::list::shader_view::TextureView;
     use anaconda_memory::list::target::{fixture, READ_ONLY_DEPTH};
@@ -4573,6 +4573,32 @@ pub(super) mod tests {
                 }
                 assert!(resolver.host_target(n).is_none(), "{want}");
             }
+        }
+    }
+
+    /// What this proves (docs/shader-draw-form.md §12.4 step 131): the T# of
+    /// a cube's view gives a program the view of the array of its faces, where
+    /// it declares an array it reads, and nowhere else.
+    #[test]
+    fn a_cube_s_t_sharp_gives_the_array_of_its_faces() {
+        let gpu = Arc::new(require_gpu!(warp()));
+        let resolver = resolver(&gpu);
+        let viewed = shaped(1, Shape::Layers, RGBA8);
+        resolver.texture_viewed(&viewed);
+        // A cube's view has its clamp where an array's has its first slice, and
+        // names no slices.
+        let [cube, array] = [(9, [0, 0]), (5, [0, 6])].map(|(dimension, slices)| {
+            let view = shaped_view_desc(RGBA8, Shape::Layers, [0, 3], slices);
+            let view = fixture::with(view, DIMENSION, dimension);
+            TextureView::checked(1, viewed.address, &view, &viewed.desc).unwrap()
+        });
+        for shape in SHAPES {
+            let read = |view| given_as(&resolver, view, (STATE_PIXEL_SHADER_RESOURCE, shape));
+            let (of_cube, of_array) = (read(&cube), read(&array));
+            assert_eq!(of_cube.is_ok(), shape == Shape::Layers);
+            assert_eq!(of_cube.map(|of| of.view), of_array.map(|of| of.view));
+            let stored = given_as(&resolver, &cube, (STATE_UNORDERED_ACCESS, shape));
+            assert!(stored.is_err(), "{shape:?}");
         }
     }
 

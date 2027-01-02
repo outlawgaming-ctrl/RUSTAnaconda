@@ -61,7 +61,9 @@
 //! the forms `BufferView::shader_resource` takes (§12.4 step 118), and the
 //! GPU is told of none. A view of no resource, which the title fills its
 //! heap's first ten descriptors with (run 334), is a null descriptor of what
-//! its description names (`NullView`, §12.4 step 122): a cube's is refused.
+//! its description names (`NullView`, §12.4 step 122). A cube's view gets
+//! the T# of a cube, whose faces the GPU gives a shader as an array (§12.4
+//! step 131).
 //!
 //! Slot 19 takes the PC's `(resource, counter, description, handle)` (251
 //! logged calls of run 225 name a resource and a heap index in that
@@ -1610,7 +1612,7 @@ pub(super) mod tests {
         // R10G10B10A2_UNORM, not in the table.
         let unknown = resource_at(texture_desc(0x18, 1, 1), TARGET_AT);
         let other_dimension = with(view.clone(), DIMENSION, 1);
-        let cube = with(view.clone(), DIMENSION, 9);
+        let lines = with(view.clone(), DIMENSION, 3);
         let all_levels = with(view.clone(), MIP_LEVELS, u32::MAX);
         let unknown_view = texture_view_desc(0x18);
         // R8G8B8A8_TYPELESS: a resource format in the table, never a view
@@ -1623,8 +1625,8 @@ pub(super) mod tests {
             (&off, device(), [r, v, d]),
             (&no_gpu, device(), [r, v, d]),
             (&on, &queue, [r, v, d]),
-            // No resource, and no T# of a cube or of no description.
-            (&on, device(), [0, at(&cube), d]),
+            // No resource, and no T# of a 1D array or of no description.
+            (&on, device(), [0, at(&lines), d]),
             (&on, device(), [0, 0, d]),
             (&on, device(), [address(&word), v, d]),
             (&on, device(), [r + 1, v, d]),
@@ -1778,7 +1780,7 @@ pub(super) mod tests {
         let image_of_none = with(records.clone(), DIMENSION, 3);
         let image = texture_view_desc(R8G8B8A8_UNORM);
         let all_levels = with(image.clone(), MIP_LEVELS, u32::MAX);
-        let cube = with(image, DIMENSION, 9);
+        let lines = with(image, DIMENSION, 3);
         // A raw view at an address that does not fill its buffer.
         let (six, five) = (resource_desc(24), view_desc(5, 0, BUFFER_AT));
         let typed = "a view of dimension 1, format 62, typed";
@@ -1787,9 +1789,9 @@ pub(super) mod tests {
         let cases = [
             (
                 READ,
-                [0, at(&cube), d, 0],
+                [0, at(&lines), d, 0],
                 "no resource",
-                "a view of dimension 9, format 28",
+                "a view of dimension 3, format 28",
             ),
             // Of no resource, whatever its format, but into no descriptor.
             (
@@ -1825,9 +1827,9 @@ pub(super) mod tests {
             ),
             (
                 READ,
-                [texture, at(&cube), d, 0],
+                [texture, at(&lines), d, 0],
                 "form not taken",
-                "a view of dimension 9, format 28",
+                "a view of dimension 3, format 28",
             ),
             (
                 WRITTEN,
@@ -2031,10 +2033,10 @@ pub(super) mod tests {
     fn the_first_served_calls_and_the_ordered_ones_name_their_callers() {
         let served = Served::default();
         let named = |slot, first, ordered| names_callers(&served, slot, first, ordered);
-        // Run 334's ten views of no resource, by slots 18 and 19, but the
-        // refused cube's, take none of the slots' own lines.
+        // Run 334's ten views of no resource, by slots 18 and 19, take none
+        // of the slots' own lines.
         let nulls = [
-            (CREATE_SHADER_RESOURCE_VIEW, 4),
+            (CREATE_SHADER_RESOURCE_VIEW, 5),
             (CREATE_UNORDERED_ACCESS_VIEW, 5),
         ];
         for (slot, made) in nulls {
@@ -2045,7 +2047,7 @@ pub(super) mod tests {
             assert!(!named(slot, 1, false), "{slot}");
             assert!(named(slot, 1, true), "{slot}");
         }
-        let left = NULLS_LOGGED - 9;
+        let left = NULLS_LOGGED - 10;
         let nulls = (0..=left).filter(|_| named(CREATE_SHADER_RESOURCE_VIEW, 0, false));
         assert_eq!(nulls.count() as u32, left);
     }
@@ -2198,17 +2200,24 @@ pub(super) mod tests {
             let table = TableRead::of(0, d as u64, Some(bytes), &targets, false);
             (table.writes_through(SLOT_0), table.slot_unserved(0))
         };
-        // Each dimension run 334's ten first views name, but a cube's.
+        // Each dimension run 334's ten first views name.
         for (dimension, null) in [
             (1, NullView::Buffer),
             (2, NullView::Image(Shape::Line)),
             (4, NullView::Image(Shape::Plane)),
             (5, NullView::Image(Shape::Layers)),
             (8, NullView::Image(Shape::Volume)),
+            (9, NullView::Image(Shape::Layers)),
         ] {
             let read = with(shader_resource_desc(42, 0, 0, 0, 0), DIMENSION, dimension);
             let written = with(unordered_desc(42, 0, 0, 0, 0), DIMENSION, dimension);
             for unordered in [false, true] {
+                // No unordered view is of a cube.
+                if unordered && dimension == 9 {
+                    let words = [0, 0, at(&written), d];
+                    assert_eq!(call_unordered(&run, device(), words), E_NOTIMPL);
+                    continue;
+                }
                 // A texture's view that a dispatch writes, before and after.
                 let words = [texture, 0, at(&stored), d];
                 assert_eq!(call_unordered(&run, device(), words), S_OK);

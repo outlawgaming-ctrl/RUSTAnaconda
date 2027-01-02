@@ -1581,7 +1581,11 @@ fn a_compute_program_of_one_wave_a_group_gets_its_entry() {
     assert_eq!(made.stop_names, crate::draw_stop_names(lowered.stops()));
     assert_eq!(made.wave_dwords, lowered.layout.wave_dwords());
     assert_eq!(made.waves_a_group, 1);
-    assert!(!made.lds_assumed);
+    assert!(!made.lds_assumed && !made.approximate);
+    // An instruction whose result is not established (step 131):
+    // `s_getpc_b64 s[0:1]`.
+    let own_address = compute_container(&[0xbe80_1f00, ENDPGM], &one_wave);
+    assert!(entry_as_refused(&own_address).unwrap().approximate);
     assert!(made.shape_image.is_empty(), "small tables stay in the text");
     assert_eq!(made.shape_rows, 0);
     // The filled record's ten user SGPRs and its one row, a root view.
@@ -1598,7 +1602,7 @@ fn a_group_shared_program_of_one_or_more_waves_gets_its_group_entry() {
     // A barrier, then an LDS read (§12.4 step 35).
     let program = [BARRIER, LDS_READ[0], LDS_READ[1], ENDPGM];
     let lowered = crate::lower_compute(&program, COMPUTE_STEP_LIMIT);
-    for (threads, waves) in [(64, 1), (128, 2), (200, 4), (256, 4)] {
+    for (threads, waves) in [(64, 1), (128, 2), (200, 4), (256, 4), (1024, 16)] {
         let psv0 = psv0(PSV0_INFO_SIZE, [threads, 1, 1]);
         let made =
             compute_entry(&compute_container(&program, &psv0), StepLimits::BUILT_IN).unwrap();
@@ -1622,14 +1626,14 @@ fn a_group_shared_program_of_one_or_more_waves_gets_its_group_entry() {
     // A wide entry for more threads than an entry runs together is
     // refused as compute_waves refuses it.
     let wide = crate::lower_compute_wide(&program, COMPUTE_STEP_LIMIT);
-    let refused = wide.compute_waves(257).unwrap_err();
+    let refused = wide.compute_waves(1025).unwrap_err();
     assert_eq!(
-        compute_entry_wide(&program, 257.into(), COMPUTE_STEP_LIMIT),
+        compute_entry_wide(&program, 1025.into(), COMPUTE_STEP_LIMIT),
         Err(format!("not made: {refused}"))
     );
     assert_eq!(
         refused.to_string(),
-        "a compute group of 257 threads, not 1 to 256"
+        "a compute group of 1025 threads, not 1 to 1024"
     );
     // A barrier alone shares the group but assumes no LDS size.
     let one_wave = psv0(PSV0_INFO_SIZE, [64, 1, 1]);
@@ -1640,11 +1644,11 @@ fn a_group_shared_program_of_one_or_more_waves_gets_its_group_entry() {
     .unwrap();
     assert!(!made.lds_assumed && made.hlsl.contains("AT_BARRIER"));
     // Groups of more threads than an entry runs together are refused.
-    let past = psv0(PSV0_INFO_SIZE, [257, 1, 1]);
+    let past = psv0(PSV0_INFO_SIZE, [1025, 1, 1]);
     assert_eq!(
         compute_entry(&compute_container(&program, &past), StepLimits::BUILT_IN),
         Err(ComputeNotMade::GroupShared(
-            "[257, 1, 1] threads a group, more than 256".to_string()
+            "[1025, 1, 1] threads a group, more than 1024".to_string()
         ))
     );
 }
@@ -2407,15 +2411,15 @@ fn a_compute_program_is_refused_by_the_first_reason_in_order() {
     // More waves a group than an entry runs together, before its launch.
     // The last overflows a u64 product of the three counts.
     for threads in [
-        [257, 1, 1],
-        [512, 1, 1],
-        [32, 16, 1],
-        [8, 8, 8],
+        [1025, 1, 1],
+        [1024, 2, 1],
+        [32, 33, 1],
+        [16, 16, 8],
         [1 << 31, 1 << 31, 4],
     ] {
         assert_eq!(
             entry(&[], &psv0(PSV0_INFO_SIZE, threads)),
-            shared(&format!("{threads:?} threads a group, more than 256"))
+            shared(&format!("{threads:?} threads a group, more than 1024"))
         );
     }
     // A launch word that is not followed: of another user SGPR count than
@@ -2483,6 +2487,10 @@ fn a_group_of_any_dimensions_gets_the_launch_its_record_asks_for() {
         ([1, 1, 64], 0b101, 3, 1),
         ([16, 16, 1], 0b011, 2, 4),
         ([8, 8, 2], 0b111, 3, 2),
+        ([256, 2, 1], 0b011, 2, 8),
+        ([8, 8, 8], 0b111, 3, 8),
+        ([32, 32, 1], 0b011, 2, 16),
+        ([1024, 1, 1], 0b001, 1, 16),
     ] {
         let container = compute_container_launched(
             &[ENDPGM],
@@ -2525,6 +2533,10 @@ fn a_marked_compute_program_is_read_and_made_as_waves_of_32_lanes() {
         ([8, 8, 1], 2),
         ([8, 1, 8], 2),
         ([16, 16, 1], 8),
+        ([256, 2, 1], 16),
+        ([8, 8, 8], 16),
+        ([32, 32, 1], 32),
+        ([1024, 1, 1], 32),
     ] {
         let whole = compute_container(&program, &psv0(PSV0_INFO_SIZE, threads));
         let made = entry_as_refused(&marked(&whole, WAVE_32_MARK)).unwrap();

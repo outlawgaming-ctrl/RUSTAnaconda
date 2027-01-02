@@ -26,7 +26,7 @@
 //! [`Executed::dispatches_indirect_assumed`]. It is refused by name under
 //! no compute program
 //! ([`Unresolved::ComputeNotBound`]), one that has no entry
-//! ([`Unresolved::ComputeUndescribed`]) or whose group's waves share memory
+//! ([`Unresolved::ComputeUndescribed`]) or whose groups are too large
 //! ([`Unresolved::ComputeGroupShared`]; one of a program the owner named
 //! a partial writer whose writes are not known stales nothing, counted in
 //! [`Executed::group_shared_skipped`], docs/shader-draw-form.md §12.4 step
@@ -256,9 +256,8 @@ pub enum Unresolved {
     /// A dispatch of a compute program that has no compute entry
     /// ([`super::ComputeForm::Undescribed`], why logged once a program).
     ComputeUndescribed,
-    /// A dispatch of a compute program whose group's waves share memory
-    /// ([`super::ComputeForm::GroupShared`]): the group form is plan step
-    /// C8.
+    /// A dispatch of a compute program whose groups have more threads than
+    /// a compute entry runs together ([`super::ComputeForm::GroupShared`]).
     ComputeGroupShared,
     /// An indirect dispatch (slot 61 with a dispatch argument) whose group
     /// counts were not read: the queue found the argument's bytes outside
@@ -745,6 +744,10 @@ pub struct Executed {
     /// `Hatch::ScalarLoadPastBoundZero`, docs/shader-draw-form.md §12.4
     /// step 32).
     pub dispatches_past_bound_zero: u64,
+    /// Made dispatches of a program that holds an instruction whose result is
+    /// not established (`MadeDispatch::approximate`,
+    /// `Hatch::ShaderApproximate`, docs/shader-draw-form.md §12.4 step 131).
+    pub dispatches_approximate: u64,
     /// Made dispatches of a program whose entry runs LDS instructions on
     /// an LDS of the assumed size (`MadeDispatch::lds_assumed`,
     /// `Hatch::LdsSizeAssumed`, docs/shader-draw-form.md §12.4 step 35).
@@ -1038,6 +1041,7 @@ impl Executed {
         self.dispatches_indirect_assumed = 0;
         self.dispatches_depth_assumed = 0;
         self.dispatches_past_bound_zero = 0;
+        self.dispatches_approximate = 0;
         self.dispatches_lds_assumed = 0;
         self.dispatches_placeholder = 0;
         self.dispatches_loaded = 0;
@@ -1395,6 +1399,9 @@ pub struct MadeDispatch {
     /// dword wholly past the bound (`Hatch::ScalarLoadPastBoundZero`, step
     /// 32).
     pub past_bound_zero: bool,
+    /// Whether it holds an instruction whose result is not established
+    /// (`Hatch::ShaderApproximate`, step 131).
+    pub approximate: bool,
     /// Whether it runs LDS instructions on an LDS of the assumed size
     /// (`Hatch::LdsSizeAssumed`, step 35).
     pub lds_assumed: bool,
@@ -2392,6 +2399,7 @@ fn dispatch(
             executed.dispatches_indirect_assumed += u64::from(indirect);
             executed.dispatches_depth_assumed += u64::from(made.depth_assumed);
             executed.dispatches_past_bound_zero += u64::from(made.past_bound_zero);
+            executed.dispatches_approximate += u64::from(made.approximate);
             executed.dispatches_lds_assumed += u64::from(made.lds_assumed);
             executed.dispatches_placeholder += u64::from(made.placeholder);
             executed.dispatches_loaded += u64::from(made.loaded);
@@ -2411,8 +2419,8 @@ fn dispatch(
 /// The number of the compute program `bound` holds (compute replay plan
 /// C3), or why a dispatch under it cannot be decoded: none bound
 /// ([`Unresolved::ComputeNotBound`]), one that has no entry
-/// ([`Unresolved::ComputeUndescribed`]), one whose group's waves share
-/// memory ([`Unresolved::ComputeGroupShared`]).
+/// ([`Unresolved::ComputeUndescribed`]), one whose groups are too large
+/// ([`Unresolved::ComputeGroupShared`]).
 fn compute_program(bound: &Bound) -> Result<usize, Unresolved> {
     let compute = bound.compute.ok_or(Unresolved::ComputeNotBound)?;
     match compute.form {
@@ -6993,9 +7001,10 @@ mod tests {
                 executed.dispatches_placeholder,
                 executed.dispatches_loaded,
                 executed.dispatches_footprint_assumed,
+                executed.dispatches_approximate,
             ]
         };
-        for n in 0..6 {
+        for n in 0..7 {
             let made_dispatch = MadeDispatch {
                 depth_assumed: n == 0,
                 past_bound_zero: n == 1,
@@ -7003,6 +7012,7 @@ mod tests {
                 placeholder: n == 3,
                 loaded: n == 4,
                 footprint_assumed: n == 5,
+                approximate: n == 6,
             };
             let mut host = Fake {
                 made_dispatch,
@@ -7010,10 +7020,10 @@ mod tests {
             };
             let executed = replay(&[&r, &r], &mut host);
             assert_eq!(executed.dispatches_made, 2);
-            let mut once_each = [0; 6];
+            let mut once_each = [0; 7];
             once_each[n] = 2;
             assert_eq!(counted(executed), once_each, "{made_dispatch:?}");
-            assert_eq!(counted(executed.host_failed()), [0; 6]);
+            assert_eq!(counted(executed.host_failed()), [0; 7]);
             // A host that makes none refuses it: nothing ran.
             let mut host = Fake {
                 made_dispatch,
@@ -7021,7 +7031,7 @@ mod tests {
             };
             let refused = replay(&[&r], &mut host);
             assert_eq!(refused.dispatches_refused.of(Unresolved::Compute), 1);
-            assert_eq!(counted(refused), [0; 6]);
+            assert_eq!(counted(refused), [0; 7]);
         }
     }
 

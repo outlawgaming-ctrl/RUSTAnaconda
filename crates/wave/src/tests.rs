@@ -3284,6 +3284,12 @@ const PERMLANE_FI: Line = (
     "v_permlane16_b32 v1, v0, s0, s1 op_sel:[1,0]",
     &[0xd7770801, 0x00040100],
 );
+/// As [`PERMLANE_FI`] with op_sel bit 3, which llvm-mc does not print for
+/// it, as an older compiler wrote it (§12.4 step 132).
+const PERMLANE_BIT_3: Line = (
+    "v_permlane16_b32 v1, v0, s0, s1 op_sel:[1,0]",
+    &[0xd7774801, 0x00040100],
+);
 const PERMLANEX: Line = (
     "v_permlanex16_b32 v1, v0, s0, s1",
     &[0xd7780001, 0x00040100],
@@ -3314,6 +3320,7 @@ fn permlane16_inactive_sources_follow_its_op_sel_bits() {
         (PERMLANE, [UNTOUCHED, UNTOUCHED]),
         (PERMLANE_BOUND, [0, 0]),
         (PERMLANE_FI, [SOURCE + 15, SOURCE + 47]),
+        (PERMLANE_BIT_3, [SOURCE + 15, SOURCE + 47]),
     ];
     for (line, [lane_0, lane_32]) in cases {
         let mut wave = source_wave();
@@ -3326,6 +3333,32 @@ fn permlane16_inactive_sources_follow_its_op_sel_bits() {
             15 | 47 => UNTOUCHED,
             _ => SOURCE + (l - l % 16 + 15 - l % 16) as u32,
         });
+    }
+}
+
+/// What this proves (§12.4 step 132): op_sel bit 3 beside bit 0 does nothing,
+/// in either opcode, with the bound control or without, in waves of both
+/// sizes.
+#[test]
+fn a_row_permute_leaves_the_same_with_op_sel_bit_3_as_without() {
+    let bit_3 = 1 << 14;
+    for word in [0xd777_0801, 0xd777_1801, 0xd778_0801, 0xd778_1801] {
+        for size in [Wave::Wave64, Wave::Wave32] {
+            let left = |word: u32| {
+                let mut wave = source_wave();
+                (wave.wave, wave.launched) = (size, size.lanes());
+                // Lane 15 is off: lanes 0 and 16 read it, in a row permute
+                // and across the half.
+                wave.exec = ALL_LANES >> (LANES - size.lanes()) & !(1 << 15);
+                wave.sgprs[..2].copy_from_slice(&REVERSE_SELECTS);
+                let program = [word, 0x0004_0100, ENDPGM.1[0]];
+                wave.run(&program, STEP_LIMIT).unwrap();
+                (0..size.lanes()).map(|lane| wave.vgpr(1, lane)).collect()
+            };
+            let [with, without]: [Vec<u32>; 2] = [word | bit_3, word].map(left);
+            assert_eq!(with, without, "{word:#x}, {size:?}");
+            assert!(with.contains(&(SOURCE + 15)), "the lane that is off");
+        }
     }
 }
 
@@ -7534,7 +7567,7 @@ fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
     let misaligned = Refusal::Unestablished("a misaligned SGPR tuple");
     let dpp16_source_mods = Refusal::Modifier("DPP16 source neg or abs");
     let byte_count = crate::vector::BYTE_COUNT;
-    let cases: [(Line, Refusal); 67] = [
+    let cases: [(Line, Refusal); 70] = [
         (("v_frexp_mant_f16_e32 v0, v1", &[0x7e00b301]), Refusal::Opcode),
         // A count of bytes past a dword's, and ones only a wave knows.
         (
@@ -7822,6 +7855,28 @@ fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
         // op_sel bit 2, which llvm-mc does not print for v_permlane16_b32.
         (
             ("v_permlane16_b32 v1, v0, s0, s1", &[0xd7772001, 0x00040100]),
+            Refusal::Modifier("op_sel"),
+        ),
+        // The same beside bit 0, and bit 3 alone and beside bit 1.
+        (
+            (
+                "v_permlanex16_b32 v1, v0, s0, s1 op_sel:[1,0]",
+                &[0xd7782801, 0x00040100],
+            ),
+            Refusal::Modifier("op_sel"),
+        ),
+        (
+            (
+                "v_permlanex16_b32 v1, v0, s0, s1",
+                &[0xd7784001, 0x00040100],
+            ),
+            Refusal::Modifier("op_sel"),
+        ),
+        (
+            (
+                "v_permlanex16_b32 v1, v0, s0, s1 op_sel:[0,1]",
+                &[0xd7785001, 0x00040100],
+            ),
             Refusal::Modifier("op_sel"),
         ),
         // llvm-mc refuses the words below for bits the opcode has no

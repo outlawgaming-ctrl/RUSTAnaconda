@@ -52,10 +52,10 @@ use anaconda_wave::fetch::{self, unorm8_table, Format, FETCH_RANGE, UNORM8_VALUE
 use anaconda_wave::float::{self, Basis};
 use anaconda_wave::image::{
     ImageAccess, ImageGather, ImageOp, ImageSize, Shape, Texels, BASE_LEVEL, CHANNELS,
-    DEPTH_COMPARE_FUNC, DEPTH_COMPARE_NEVER, DERIVATIVES, FORMAT as IMAGE_FORMAT, FORMAT_32_UINT,
-    GATHER_NOT_GIVEN, GATHER_TEXELS, HEIGHT, IMG_2D, LAST_LEVEL, LEVEL_MOVED, MOST_BIAS,
-    MOST_COORDINATES, MOST_LEVEL, NOT_GIVEN as IMAGE_NOT_GIVEN, OFFSET, SAMPLER_FORM, TEXTURE_FORM,
-    TYPE, WIDTH_HI, WIDTH_LO,
+    CUBE_COORDINATE, DEPTH_COMPARE_FUNC, DEPTH_COMPARE_NEVER, DERIVATIVES, FORMAT as IMAGE_FORMAT,
+    FORMAT_32_UINT, GATHER_NOT_GIVEN, GATHER_TEXELS, HEIGHT, IMG_2D, LAST_LEVEL, LEVEL_MOVED,
+    MOST_BIAS, MOST_COORDINATES, MOST_LEVEL, NOT_GIVEN as IMAGE_NOT_GIVEN, OFFSET, SAMPLER_FORM,
+    TEXTURE_FORM, TYPE, WIDTH_HI, WIDTH_LO,
 };
 use anaconda_wave::input::{
     interpolates, interpolation_op, Interpolated, Param, Read, NOT_THE_PRIM_MASK,
@@ -66,7 +66,7 @@ use anaconda_wave::jump::{
 };
 use anaconda_wave::lanes::{
     dpp16_source, one_destination, permute_refusal, swizzle_pattern, swizzle_source,
-    DPP8_INACTIVE_SOURCE, PERMLANE_BOUND_CTRL, PERMLANE_FI, ROW_LANES,
+    DPP8_INACTIVE_SOURCE, PERMLANE_BOUND_CTRL, PERMLANE_FI, PERMLANE_WITH_FI, ROW_LANES,
 };
 use anaconda_wave::launch::{
     refusal_unlaunched, refusal_with_helpers, runs_lanes, HELPER_FIRST, HELPER_STORE,
@@ -1692,7 +1692,11 @@ impl<'a> Emitter<'a> {
             op if op.samples() && texels != Texels::Floats => Some(format!("image_integers({t}u)")),
             _ => None,
         };
-        if let Some(other_format) = other_format {
+        // Nor that it is no cube map's, whose faces no footprint is taken on.
+        let sampled_layers = access.op.samples() && access.shape == Shape::Layers;
+        let of_cube = sampled_layers && access.op.derives();
+        let of_cube = of_cube.then(|| format!("image_cube({t}u)"));
+        for other_format in other_format.into_iter().chain(of_cube) {
             refusals.push(TEXTURE_FORM);
             before += &format!(
                 "if (refused == 0u && {other_format})\n{{\nrefused = {}u;\n}}\n",
@@ -1738,7 +1742,12 @@ impl<'a> Emitter<'a> {
                 "if (refused == 0u && last != 0u && ({not_run}))\n{{\nrefused = 1u;\n}}\n"
             );
         }
-        let place = self.coordinates(&access);
+        let mut place = self.coordinates(&access);
+        // A cube map's are found on its faces first, and stay on them.
+        let on_face = (sampled_layers && !access.op.derives()).then(|| {
+            before += &format!("bool cube = image_cube({t}u);\ns = cube ? IMAGE_HELD : s;\n");
+            std::mem::replace(&mut place, "on_face".to_string())
+        });
         let given = access.given.map(|reg| self.layout.vgpr(reg));
         let gradients = match access.op.derives() {
             true => self.gradients(&access, traced.coordinates.as_deref()),
@@ -1749,7 +1758,7 @@ impl<'a> Emitter<'a> {
                 "if (refused == 0u && image_chooses({sampler}u, last))\n{{\nrefused = {footprint}u;\n}}\n"
             );
         }
-        let lanes = match access.op {
+        let mut lanes = match access.op {
             ImageOp::Atomic(_) if access.returns => {
                 refusals.push(ATOMIC_RETURN);
                 let edges = match access.shape {
@@ -1854,6 +1863,13 @@ impl<'a> Emitter<'a> {
                 }
             }
         };
+        if let Some(named) = on_face {
+            refusals.push(CUBE_COORDINATE);
+            lanes = format!(
+                "uint3 on_face = {named};\nif (!image_on_face(cube, sides.z, on_face))\n{{\nrefused = {}u;\n}}\nelse\n{{\n{lanes}}}\n",
+                refusals.len()
+            );
+        }
         if !lanes.is_empty() {
             before += &each_unrefused_lane(&lanes);
         }
@@ -2756,13 +2772,17 @@ have = {bound_ctrl};
     /// lane reads the lane its select names, in its own row or the half's
     /// other row. op_sel bit 0 (`fi`) reads inactive lanes; otherwise an
     /// inactive source reads 0 with op_sel bit 1 (`bound_ctrl`) and leaves
-    /// the destination as it was without.
+    /// the destination as it was without. That bit 3 does nothing is assumed
+    /// ([`PERMLANE_WITH_FI`]), so counted approximate.
     fn permute_rows(&mut self, inst: &Instruction, across: bool) -> Option<Body> {
         self.cost.lane_loops += 1;
         self.cost.cross_lane += 1;
         let Modifiers::Vop3 { op_sel, .. } = inst.modifiers else {
             return None;
         };
+        if op_sel & PERMLANE_WITH_FI != 0 {
+            self.approximate.push(inst.info.name);
+        }
         let (dst, [src, low, high]) = one_destination(inst).ok()?;
         let (dst, src) = (self.vgpr(dst)?, self.vgpr(src)?);
         let (low, high) = (read(inst, low)?, read(inst, high)?);

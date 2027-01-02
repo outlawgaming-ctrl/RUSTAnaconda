@@ -419,8 +419,9 @@ pub fn narrow(threads: usize) -> GroupForm {
 
 /// Passes of groups in waves of 32 lanes: a partial wave, one and two, a
 /// partial third and eight, and two pairs of waves that exchange through
-/// their group's LDS.
-pub fn narrow_passes() -> [(&'static [u32], GroupForm, [u32; 3]); 6] {
+/// their group's LDS; and groups of the most threads, 1,024, that exchange so
+/// in waves of each size (step 133).
+pub fn narrow_passes() -> [(&'static [u32], GroupForm, [u32; 3]); 8] {
     [
         (NARROW_MASKS, narrow(17), [GROUPS, 1, 1]),
         (NARROW_MASKS, narrow(32), [GROUPS, 1, 1]),
@@ -428,6 +429,8 @@ pub fn narrow_passes() -> [(&'static [u32], GroupForm, [u32; 3]); 6] {
         (NARROW_MASKS, narrow(72), [1; 3]),
         (NARROW_MASKS, narrow(256), [1; 3]),
         (GROUP_EXCHANGE, narrow(128), [GROUPS, 1, 1]),
+        (GROUP_EXCHANGE, narrow(1024), [1; 3]),
+        (GROUP_EXCHANGE, 1024.into(), [1; 3]),
     ]
 }
 

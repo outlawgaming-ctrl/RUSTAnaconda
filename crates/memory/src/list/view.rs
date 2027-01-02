@@ -613,6 +613,9 @@ pub struct Form {
     /// whose dwords there are other fields or the call site's stack.
     stride: u32,
     flags: u32,
+    /// Whether the description is a shader resource view's, which alone may
+    /// be of a cube.
+    resource: bool,
 }
 
 impl Form {
@@ -623,6 +626,7 @@ impl Form {
         let component_mapping = u32_at(description, in_view::COMPONENT_MAPPING);
         Some(Form {
             component_mapping,
+            resource: true,
             ..form
         })
     }
@@ -650,22 +654,30 @@ impl Form {
                 // Any address but 0, in a buffer that holds any element.
                 one.view(1, u64::MAX, false).is_some()
             }
-            dimension => shader_view::form_taken(dimension, self.format),
+            _ => self.shape().is_some() && shader_view::image_format(self.format).is_some(),
         };
         taken && self.component_mapping == DEFAULT_COMPONENT_MAPPING
     }
 
     /// The view of no resource a description of this form makes, or `None`
-    /// for one of a dimension no T# is made of (a cube's, a 1D array's, a
-    /// multisampled one's), or that does not map the channels as they are,
-    /// which may have it give 1. Its format, and a buffer's stride and
-    /// flags, show in no access.
+    /// for one of a dimension no T# is made of (a 1D array's, a multisampled
+    /// one's), or that does not map the channels as they are, which may have
+    /// it give 1. Its format, and a buffer's stride and flags, show in no
+    /// access; nor does it that a cube's is given as the array of its faces.
     pub fn null(&self) -> Option<NullView> {
         let view = match self.dimension {
             DIMENSION_BUFFER => NullView::Buffer,
-            dimension => NullView::Image(shader_view::shape_of(dimension)?),
+            _ => NullView::Image(self.shape()?),
         };
         (self.component_mapping == DEFAULT_COMPONENT_MAPPING).then_some(view)
+    }
+
+    /// The shape of the image a texture view of this form is of.
+    fn shape(&self) -> Option<Shape> {
+        match self.resource {
+            true => shader_view::shape_viewed(self.dimension),
+            false => shader_view::shape_of(self.dimension),
+        }
     }
 
     /// The fields both descriptions have, a buffer's stride at `stride`.
@@ -691,6 +703,7 @@ impl Form {
             component_mapping: DEFAULT_COMPONENT_MAPPING,
             stride: of_buffer(stride),
             flags: of_buffer(in_view::FLAGS),
+            resource: false,
         })
     }
 }
@@ -1397,7 +1410,9 @@ mod tests {
             let unordered = Form::unordered(&desc).unwrap().null();
             let desc = with(desc, in_view::COMPONENT_MAPPING, DEFAULT_COMPONENT_MAPPING);
             let read = Form::shader_resource(&desc).unwrap().null();
-            assert_eq!(read, unordered);
+            // No unordered view is of a cube or of a cube array.
+            let cube = matches!(dimension, 9 | 10);
+            assert_eq!(unordered, read.filter(|_| !cube), "{dimension}");
             let desc = with(desc, in_view::COMPONENT_MAPPING, 0x1689);
             assert_eq!(Form::shader_resource(&desc).unwrap().null(), None);
             read
@@ -1410,6 +1425,9 @@ mod tests {
                 (4, NullView::Image(Shape::Plane)),
                 (5, NullView::Image(Shape::Layers)),
                 (8, NullView::Image(Shape::Volume)),
+                // A cube and a cube array.
+                (9, NullView::Image(Shape::Layers)),
+                (10, NullView::Image(Shape::Layers)),
             ] {
                 assert_eq!(of(dimension, format), Some(null));
                 assert_eq!(NullView::of(null.words()), Some(null));
@@ -1417,9 +1435,9 @@ mod tests {
                 assert_eq!(BufferView::from_descriptor(&bytes), None);
                 assert_eq!(u32_at(&bytes, 12), null.words()[3]);
             }
-            // None, a 1D array, a multisampled texture, its array, a cube
-            // and a cube array.
-            for dimension in [0, 3, 6, 7, 9, 10] {
+            // None, a 1D array, a multisampled texture, its array, and none
+            // Direct3D has.
+            for dimension in [0, 3, 6, 7, 12] {
                 assert_eq!(of(dimension, format), None, "{dimension}");
             }
         }
@@ -1469,15 +1487,24 @@ mod tests {
         assert!(!buffer(60, 0, 0) && !buffer(R32_TYPELESS, 0, 0));
         assert!(!buffer(FORMAT_UNKNOWN, 16, 2));
         assert!(!buffer(FORMAT_UNKNOWN, STRIDE_BITS + 1, 0));
-        // A texture's: each dimension and format that is served, and a cube,
-        // a multisampled one, R10G10B10A2_UNORM and a typeless format.
+        // A texture's: each dimension and format that is served, and a
+        // multisampled one, a 1D array, R10G10B10A2_UNORM and a typeless
+        // format.
         let texture = |dimension, format| {
             let desc = with(vec![0; 0x28], in_unordered::DIMENSION, dimension);
             let desc = with(desc, in_unordered::FORMAT, format);
             Form::unordered(&desc).unwrap().taken()
         };
         assert!([2, 4, 5, 8].iter().all(|&dimension| texture(dimension, 98)));
-        assert!(!texture(9, 98) && !texture(6, 98) && !texture(4, 24) && !texture(4, 97));
+        // A cube and a cube array, which a shader resource view alone is of.
+        for dimension in [9, 10] {
+            let desc = with(vec![0; 0x28], in_view::DIMENSION, dimension);
+            let desc = with(desc, in_view::FORMAT, 98);
+            let desc = with(desc, in_view::COMPONENT_MAPPING, DEFAULT_COMPONENT_MAPPING);
+            assert!(Form::shader_resource(&desc).unwrap().taken());
+            assert!(!texture(dimension, 98), "{dimension}");
+        }
+        assert!(!texture(3, 98) && !texture(6, 98) && !texture(4, 24) && !texture(4, 97));
         // Green first, of a buffer and of a texture.
         for dimension in [DIMENSION_BUFFER, 4] {
             let desc = with(vec![0; 0x28], in_view::DIMENSION, dimension);

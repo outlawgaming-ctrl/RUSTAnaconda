@@ -32,10 +32,12 @@ use std::fmt::Write;
 
 /// The most waves of 64 lanes a group of a compute entry, which is twice
 /// as many waves of 32: groups of more threads are refused by name
-/// (`ComputeNotMade::GroupShared`).
-// shortcut: 256 threads, as one host thread runs the waves in turn; raise
-// it when a refused program shows a larger group.
-pub const COMPUTE_GROUP_WAVES: usize = 4;
+/// (`ComputeNotMade::GroupShared`). They are 1,024 threads, the most a D3D
+/// compute shader may have in a group.
+// shortcut: one host thread runs them all in turn, so a long program in such
+// groups may take the card longer than its driver waits; give each wave of a
+// group that shares nothing a thread of its own once a run shows one.
+pub const COMPUTE_GROUP_WAVES: usize = 16;
 
 /// The bytes of a compute group's LDS: the most a D3D compute shader may
 /// declare `groupshared`. No container field giving the program's own size

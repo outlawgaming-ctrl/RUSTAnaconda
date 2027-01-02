@@ -45,13 +45,14 @@ use anaconda_rdna::{Instruction, Value, Wave};
 use anaconda_wave::access::{Register, Source};
 use anaconda_wave::image::{
     ImageAccess, ImageOp, ImageUse, Kept, Shape, Texels, ANISO_OVERRIDE, BASE_ARRAY, BASE_LEVEL,
-    CLAMP, COMPARED_FORMATS, DEPTH, DEPTH_COMPARE_EQUAL, DEPTH_COMPARE_FUNC, DEPTH_COMPARE_GREATER,
-    DEPTH_COMPARE_LESS, DST_SEL, FORMAT, FORMAT_16_UNORM, INTEGER_FORMATS, LAST_LEVEL, LOD_BIAS,
-    LOD_BIAS_SEC, LOD_BITS, LOG_BITS, MAX_ANISO_RATIO, MAX_LOD, MIN_LOD, MIP_FILTER,
-    MIP_FILTER_LINEAR, MIP_FILTER_POINT, MOST_ANISO_RATIO, RATIO_ALLOWANCE, RECIPROCALS,
-    SAMPLER_NOT_RUN, SEL_X, SINGLE_FORMATS, SNAP_LIMIT, STORED_FORMATS, SUBTEXEL_BITS,
-    TEX_CLAMP_LAST_TEXEL, TEX_WRAP, XY_FILTER_ANISO_BILINEAR, XY_FILTER_BILINEAR, XY_FILTER_POINT,
-    XY_MAG_FILTER, XY_MIN_FILTER, Z_FILTER, Z_FILTER_LINEAR, Z_FILTER_POINT,
+    CLAMP, COMPARED_FORMATS, CUBE_FACES, CUBE_STEP, DEPTH, DEPTH_COMPARE_EQUAL, DEPTH_COMPARE_FUNC,
+    DEPTH_COMPARE_GREATER, DEPTH_COMPARE_LESS, DST_SEL, FORMAT, FORMAT_16_UNORM, IMG_CUBE,
+    INTEGER_FORMATS, LAST_LEVEL, LOD_BIAS, LOD_BIAS_SEC, LOD_BITS, LOG_BITS, MAX_ANISO_RATIO,
+    MAX_LOD, MIN_LOD, MIP_FILTER, MIP_FILTER_LINEAR, MIP_FILTER_POINT, MOST_ANISO_RATIO,
+    RATIO_ALLOWANCE, RECIPROCALS, SAMPLER_NOT_RUN, SEL_X, SINGLE_FORMATS, SNAP_LIMIT,
+    STORED_FORMATS, SUBTEXEL_BITS, TEX_CLAMP_LAST_TEXEL, TEX_WRAP, TYPE, XY_FILTER_ANISO_BILINEAR,
+    XY_FILTER_BILINEAR, XY_FILTER_POINT, XY_MAG_FILTER, XY_MIN_FILTER, Z_FILTER, Z_FILTER_LINEAR,
+    Z_FILTER_POINT,
 };
 use anaconda_wave::input::{Interpolated, Read};
 use anaconda_wave::scalar::exec_op;
@@ -695,7 +696,44 @@ bool image_filtered({texture} image, {size} coord, {size} dims, uint s, bool ble
 }}
 "
     );
-    blended(shape, false) + &helpers + &gathered(shape)
+    let faces = match shape {
+        Shape::Layers => faces_text(),
+        _ => String::new(),
+    };
+    blended(shape, false) + &helpers + &gathered(shape) + &faces
+}
+
+/// The helpers of a read of an array that may be a cube map's faces.
+fn faces_text() -> String {
+    format!(
+        "{}
+// Whether the T# at state dword `at` is a cube map's.
+bool image_cube(uint at)
+{{
+    return image_field(at, IMAGE_TYPE) == {IMG_CUBE}u;
+}}
+
+// The first dword of an S# that holds x and y to the image's edges.
+static const uint IMAGE_HELD = TEX_CLAMP_LAST_TEXEL << CLAMP_X_SHIFT | TEX_CLAMP_LAST_TEXEL << CLAMP_Y_SHIFT;
+
+// Makes `at`, the coordinates of a sample, those in the array of its `faces` if
+// it is of a cube map (anaconda_wave::image::on_face). False for some on no
+// face, found by their bits, as a compiler may drop a NaN.
+bool image_on_face(bool cube, uint faces, inout uint3 at)
+{{
+    float named = round(asfloat(at.z));
+    bool on = !is_nan(at.z) && named >= 0.0f && named < float(faces / {CUBE_FACES}u * {CUBE_STEP}u);
+    uint n = on ? uint(named) : 0u;
+    on = on && n % {CUBE_STEP}u < {CUBE_FACES}u && all(at.xy - FLOAT_ONE <= {}u);
+    precise float2 across = asfloat(at.xy) - 1.0f;
+    uint3 layered = uint3(asuint(across), asuint(float(n / {CUBE_STEP}u * {CUBE_FACES}u + n % {CUBE_STEP}u)));
+    at = cube ? layered : at;
+    return !cube || on;
+}}
+",
+        fields_text(&[("IMAGE_TYPE", TYPE)]),
+        2f32.to_bits() - 1f32.to_bits(),
+    )
 }
 
 /// The helpers of an `image_sample_c_lz` of an image of one of `shapes`:

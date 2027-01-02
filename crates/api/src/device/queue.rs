@@ -181,8 +181,9 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
 /// Counts in `hatches` what `executed` skipped or approximated: each draw
 /// and dispatch not made (`DrawDropped`), each barrier record not applied
 /// (`BarrierNotApplied`), each made draw whose launch
-/// SGPRs come from an assumed map (`ShaderApproximate`), whose vertex
-/// entry fetches (`VertexFetchAssumed`), whose pixel entry interpolates,
+/// SGPRs come from an assumed map and each made dispatch of a program that
+/// holds an instruction whose result is not established
+/// (`ShaderApproximate`), each made draw whose vertex entry fetches (`VertexFetchAssumed`), whose pixel entry interpolates,
 /// runs its pixel's whole quad or is marked for waves of 32 lanes
 /// (`InterpolationAssumed`), whose pipeline asks to cull a rectangle list
 /// (`RectangleCullAssumed`), or whose targets' earlier contents are not
@@ -223,7 +224,7 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
     list::count(
         hatches,
         Hatch::ShaderApproximate,
-        executed.draws_approximate,
+        executed.draws_approximate + executed.dispatches_approximate,
     );
     list::count(
         hatches,
@@ -1711,6 +1712,7 @@ mod tests {
             seen_past_unknown_reads: 5,
             group_shared_skipped: 7,
             dispatches_past_bound_zero: 1,
+            dispatches_approximate: 5,
             dispatches_lds_assumed: 4,
             dispatches_placeholder: 2,
             draws_loaded: 4,
@@ -1738,7 +1740,7 @@ mod tests {
         executed.draws_refused.add(Unresolved::Memory);
         let hatches = HatchTally::default();
         count_hatches(&hatches, &executed);
-        assert_eq!(hatches.get(Hatch::ShaderApproximate), 4);
+        assert_eq!(hatches.get(Hatch::ShaderApproximate), 4 + 5);
         assert_eq!(hatches.get(Hatch::VertexFetchAssumed), 2);
         assert_eq!(hatches.get(Hatch::InterpolationAssumed), 1);
         assert_eq!(hatches.get(Hatch::RectangleCullAssumed), 2);

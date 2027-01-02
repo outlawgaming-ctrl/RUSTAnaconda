@@ -106,6 +106,52 @@ fn sampled(mut wave: Wave64, line: Line) -> Result<f32, Refusal> {
     }
 }
 
+/// What this proves (docs/shader-draw-form.md §12.4 step 131): a compare of
+/// cubes is that of the array of their faces, whose places it names its own
+/// way, and stops off them.
+#[test]
+fn a_cube_maps_compare_is_that_of_the_array_of_its_faces() {
+    let image = super::shape::cubes();
+    let t = Texture {
+        format: SINGLE,
+        ..Texture::of(image.t)
+    };
+    let left = |t: Texture, place: fn(usize) -> [f32; 3]| {
+        let image = Image {
+            t: t.words(),
+            ..image.clone()
+        };
+        let s = comparing(LESS, true);
+        let mut wave = given(wave(plain_t(), s, |_| (0.0, 0.0)), image);
+        wave.exec = u64::MAX;
+        for lane in 0..LANES {
+            // Among the faces' own depths, 100 apart.
+            let reference = (lane * 37 % 1200) as f32 - 0.5;
+            let [x, y, third] = place(lane);
+            for (reg, value) in (0..).zip([reference, x, y, third]) {
+                wave.set_vgpr(reg, lane, value.to_bits());
+            }
+        }
+        run(&mut wave, COMPARE_ARRAY)?;
+        let left: Vec<u32> = (0..LANES).map(|lane| wave.vgpr(4, lane)).collect();
+        Ok(left)
+    };
+    let of_cubes = left(t, |lane| {
+        let [x, y] = [lane % 9, lane * 5 % 9].map(|at| 1.0 + at as f32 / 8.0);
+        [x, y, (lane / 6 % 2 * 8 + lane % 6) as f32]
+    });
+    let of_faces = left(Texture { kind: 13, ..t }, |lane| {
+        let [x, y] = [lane % 9, lane * 5 % 9].map(|at| at as f32 / 8.0);
+        [x, y, (lane % 12) as f32]
+    });
+    let (of_cubes, of_faces) = (of_cubes.unwrap(), of_faces.unwrap());
+    assert_eq!(of_cubes, of_faces);
+    let [fails, passes] = [0.0f32, 1.0].map(f32::to_bits);
+    assert!(of_cubes.contains(&fails) && of_cubes.contains(&passes));
+    let off = left(t, |_| [1.5, 1.5, 6.0]);
+    assert_eq!(refusal(off.map(|_| 0)), crate::image::CUBE_COORDINATE);
+}
+
 #[test]
 fn a_compare_is_of_the_reference_with_the_texel_by_each_function() {
     let single = |func, reference: f32, texel: f32| {

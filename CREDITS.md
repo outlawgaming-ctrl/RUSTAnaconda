@@ -165,6 +165,11 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   on 2027-01-02: that `v_add_f64` rounds by the half- and double-float round
   mode, and that the same one is set for `v_cvt_f32_f64`, of which Mesa
   (below) says otherwise.
+- Use, for op_sel bit 3 of `v_permlane16_b32` and `v_permlanex16_b32`
+  (`crates/wave/src/lanes.rs`; §12.4 step 132): `VOP3Instructions.td` and
+  `SIInstrInfo.td` of the release branches 9 to 20 and the change that mended
+  them (https://reviews.llvm.org/D144519, commit `80a8e6805ab8`), read on
+  2027-01-02: that LLVM 9 to 16 set the bit with every bit 0, by mistake.
 - Use, for `v_fma_legacy_f32` (§12.4 step 95): that a zero times anything,
   a NaN or an infinity included, gives +0, which is then added to the third
   source, so a -0 there gives +0 (`AMDGPUInstCombineIntrinsic.cpp`, as
@@ -396,6 +401,30 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   `crates/pipeline/src/carried.rs` (docs/shader-draw-form.md §12.4 step
   68). Only behaviour was read; no text or code is copied into this
   repository beyond the words that step quotes.
+
+## AMD cube map sources (reference only)
+
+- Files and document, read on 2027-01-02:
+  - "Fetching from cubes and octahedrons", T. Lottes, AMD, 2016,
+    https://gpuopen.com/learn/fetching-from-cubes-and-octahedrons/ (SHA-256
+    `e0c486ca7539c1103d3de828aa54cfe54599b53c12b2c7eebb6ccb866b07553b`). A
+    public article, not a licensed source.
+  - Mesa's `src/amd/common/nir/ac_nir_lower_tex_coords.c` on `main` of
+    https://gitlab.freedesktop.org/mesa/mesa (SHA-256
+    `64ad430f148fea29868044baafec93323933a5f619a0ce491535c5f552d79036`).
+    Licence: MIT (the notice in the file).
+  - AMD's LLPC, `lgc/builder/ImageBuilder.cpp` on `dev` of
+    https://github.com/GPUOpen-Drivers/llpc (SHA-256
+    `115837c89e7dd54202d754865029a525af7cf6187efc1479d6647ac4003e2854`), and
+    PAL, `src/core/hw/gfxip/gfx9/gfx9Device.cpp` on `dev` of
+    https://github.com/GPUOpen-Drivers/pal (SHA-256
+    `577e618c48b3266183247d1f07c534033bdccf36dd23d65a1004364c229409f2`).
+    Licence: MIT (Advanced Micro Devices, Inc.).
+- Use: that a face runs from 1.0 to 2.0 in x and y and is named by 8 times the
+  cube and the face, and that a cube's T# counts its depth and first layer in
+  faces, for `on_face` in `crates/wave/src/image.rs`
+  (docs/shader-draw-form.md §12.4 step 131). Only behaviour was read; no text
+  or code is copied into this repository.
 
 ## Direct3D 11.3 functional specification (reference only)
 
@@ -656,7 +685,10 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   atomics (step 114): the dmask each takes, where its data is read and given
   back (section 8.2.5), and the opcode entries. For step 120: which address
   VGPR holds the offsets and their bits (section 8.2.5), and how 16-bit
-  results are packed (table 41).
+  results are packed (table 41). For cube maps (step 131): what names a face
+  and a place on it, with an S# and without (tables 42 and 43), the T#'s type,
+  depth and first layer (table 45), and the S#'s bit that keeps a filter on one
+  face (table 46).
 - Use, for waves of 32 lanes (`Wave64::wave`; docs/shader-draw-form.md
   §12.4 step 88): sections 2.1, 3.3, 3.9 and 6.2.3 (a program is compiled
   for one wave size; in a wave of 32 lanes the upper halves of EXEC and VCC

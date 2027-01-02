@@ -14,13 +14,14 @@
 //! [`Texture::of`] and matches to the host's texture by its base address.
 //!
 //! Of a resource with one sample a texel, the views taken are of a 1D, a 2D
-//! and a 3D texture and of a 2D texture array ([`DIMENSIONS`]): any run of
-//! its mip levels, and of an array any run of its slices, with the identity
-//! component mapping, in a format of [`FORMATS`] (§12.4 steps 83 and 102;
-//! before them, a 2D view of the whole one-level RGBA8 resource run 132
-//! showed). Every other form is refused: a cube, a 1D array, a multisampled
-//! texture, part of a 3D texture's depth, and at an address all but a 2D
-//! texture of one slice, as no other is loaded from title memory.
+//! and a 3D texture, of a 2D texture array and of cubes, which are six slices
+//! of one each ([`DIMENSIONS`], [`CUBE`]): any run of its mip levels, and of an
+//! array any run of its slices, with the identity component mapping, in a
+//! format of [`FORMATS`] (§12.4 steps 83, 102 and 131; before them, a 2D view
+//! of the whole one-level RGBA8 resource run 132 showed). Every other form is
+//! refused: a 1D array, a multisampled texture, part of a 3D texture's depth,
+//! and at an address all but a 2D texture of one slice, as no other is loaded
+//! from title memory.
 
 use super::target::{
     allows, TargetKind, ALLOW_DEPTH_STENCIL, ALLOW_UNORDERED_ACCESS, RESOURCE_TEXTURE1D,
@@ -33,7 +34,8 @@ use super::{u32_at, u64_at};
 use anaconda_texture::{Description, DESCRIPTION_BYTES};
 pub use anaconda_wave::image::{null_shape, Shape, Texels};
 use anaconda_wave::image::{
-    ImageOp, Texture, CHANNELS, INTEGER_FORMATS, KNOWN_FORMATS, SEL_0, SEL_1, SEL_X,
+    ImageOp, Texture, CHANNELS, CUBE_FACES, IMG_CUBE, INTEGER_FORMATS, KNOWN_FORMATS, SEL_0, SEL_1,
+    SEL_X,
 };
 use std::ops::Range;
 
@@ -57,6 +59,20 @@ const DIMENSIONS: [(u32, Shape, u32); 4] = [
 pub(super) fn shape_of(dimension: u32) -> Option<Shape> {
     let taken = DIMENSIONS.iter().find(|(view, ..)| *view == dimension);
     taken.map(|(_, shape, _)| *shape)
+}
+
+/// `TEXTURECUBE` and `TEXTURECUBEARRAY`, dimensions a shader resource view
+/// alone may have.
+const CUBE: u32 = 9;
+const CUBE_ARRAY: u32 = 10;
+
+/// [`shape_of`] of a shader resource view's dimension: a cube's is the array
+/// of its faces.
+pub(super) fn shape_viewed(dimension: u32) -> Option<Shape> {
+    match dimension {
+        CUBE | CUBE_ARRAY => Some(Shape::Layers),
+        _ => shape_of(dimension),
+    }
 }
 
 /// `ADDR_SW_LINEAR`, the T#'s `SW_MODE`. The host never lays a texture's
@@ -169,11 +185,6 @@ impl Format {
     }
 }
 
-/// Whether a view of `dimension` in DXGI `format` is taken of some texture.
-pub(super) fn form_taken(dimension: u32, format: u32) -> bool {
-    shape_of(dimension).is_some() && image_format(format).is_some()
-}
-
 /// The T# format of a view in DXGI format `view`, if one is served.
 pub(super) fn image_format(view: u32) -> Option<u32> {
     let format = FORMATS.iter().find(|format| format.view == view)?;
@@ -193,12 +204,14 @@ mod in_srv {
     /// `ResourceMinLODClamp`, an f32.
     pub const MIN_LOD_CLAMP: usize = 0x1c;
 
-    /// The clamp of a 1D or 3D texture view, which has no plane.
+    /// The clamp of a 1D, 3D or cube texture view, which has no plane.
     pub const NO_PLANE_MIN_LOD_CLAMP: usize = 0x18;
 
-    /// Those of a 2D texture array view, which uses the whole union.
+    /// Those of a 2D texture array view, which uses the whole union. A view
+    /// of an array of cubes counts cubes, not slices, and has no plane.
     pub const ARRAY_FIRST_SLICE: usize = 0x18;
     pub const ARRAY_SLICES: usize = 0x1c;
+    pub const CUBES_MIN_LOD_CLAMP: usize = 0x20;
     pub const ARRAY_PLANE: usize = 0x20;
     pub const ARRAY_MIN_LOD_CLAMP: usize = 0x24;
 }
@@ -321,12 +334,20 @@ impl TextureView {
     /// The view the fields of [`in_srv`] in `view` name.
     fn read(resource: u64, address: u64, view: &[u8], resource_desc: &[u8]) -> Option<TextureView> {
         let field = |at| u32_at(view, at);
-        let shape = shape_of(field(in_srv::DIMENSION))?;
-        let (layers, plane, min_lod_clamp) = match shape {
-            Shape::Line | Shape::Volume => (ONE_LAYER, 0, in_srv::NO_PLANE_MIN_LOD_CLAMP),
-            Shape::Plane => (ONE_LAYER, field(in_srv::PLANE), in_srv::MIN_LOD_CLAMP),
-            Shape::Layers => (
-                [in_srv::ARRAY_FIRST_SLICE, in_srv::ARRAY_SLICES].map(field),
+        let dimension = field(in_srv::DIMENSION);
+        let shape = shape_viewed(dimension)?;
+        let slices = [in_srv::ARRAY_FIRST_SLICE, in_srv::ARRAY_SLICES].map(field);
+        let (layers, plane, min_lod_clamp) = match (dimension, shape) {
+            (CUBE, _) => ([0, CUBE_FACES], 0, in_srv::NO_PLANE_MIN_LOD_CLAMP),
+            (CUBE_ARRAY, _) => {
+                let [first, cubes] = slices;
+                let faces = cubes.checked_mul(CUBE_FACES)?;
+                ([first, faces], 0, in_srv::CUBES_MIN_LOD_CLAMP)
+            }
+            (_, Shape::Line | Shape::Volume) => (ONE_LAYER, 0, in_srv::NO_PLANE_MIN_LOD_CLAMP),
+            (_, Shape::Plane) => (ONE_LAYER, field(in_srv::PLANE), in_srv::MIN_LOD_CLAMP),
+            (_, Shape::Layers) => (
+                slices,
                 field(in_srv::ARRAY_PLANE),
                 in_srv::ARRAY_MIN_LOD_CLAMP,
             ),
@@ -344,7 +365,11 @@ impl TextureView {
             levels: [in_srv::MOST_DETAILED_MIP, in_srv::MIP_LEVELS].map(field),
             layers,
         };
-        Self::made((resource, address), resource_desc, named)
+        let mut made = Self::made((resource, address), resource_desc, named)?;
+        if matches!(dimension, CUBE | CUBE_ARRAY) {
+            made.texture = cubes(made.texture)?;
+        }
+        Some(made)
     }
 
     /// The unordered-access view `view` ([`UNORDERED_DESC_BYTES`] long)
@@ -425,6 +450,9 @@ impl TextureView {
             resource => format!("{resource:#x}"),
         };
         let shape = match t.shape() {
+            _ if t.kind == IMG_CUBE => {
+                format!(", cube, faces {} to {}", t.base_layer, t.depth - 1)
+            }
             Some(Shape::Line) => ", 1D".into(),
             Some(Shape::Volume) => format!(", 3D of {} slices", t.depth),
             Some(Shape::Layers) => format!(", array slices {} to {}", t.base_layer, t.depth - 1),
@@ -534,6 +562,14 @@ fn image(
     (Texture::of(texture.words()) == texture).then_some(texture)
 }
 
+/// The T# of the cubes whose faces are the slices of the array `of`, which is
+/// that one but for its type: whole cubes, of square faces.
+fn cubes(of: Texture) -> Option<Texture> {
+    let whole = (of.depth - of.base_layer) % CUBE_FACES == 0 && of.width == of.height;
+    let kind = IMG_CUBE;
+    whole.then_some(Texture { kind, ..of })
+}
+
 /// Why a T# a shader loads is not a view of the texture found at its base
 /// address ([`sampled`], [`stored`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -580,7 +616,8 @@ pub struct HostView {
     pub mip: u32,
     /// The mip levels from it on: all the T# names, one for a store.
     pub levels: u32,
-    /// The image's shape, which the view's dimension must be.
+    /// The image's shape, which the view's dimension must be: a cube's is
+    /// viewed as the array of its faces.
     pub shape: Shape,
     /// The first slice of an array; 0 of the others.
     pub first_slice: u32,
@@ -621,7 +658,12 @@ pub fn sampled(
         .ok_or(SampleMismatch::Format)?;
     let shape = t.shape().ok_or(SampleMismatch::Texture)?;
     let (levels, layers) = (t.base_level..t.last_level + 1, t.base_layer..t.depth);
-    match image(address, d, served, shape, levels, layers) {
+    let want = image(address, d, served, shape, levels, layers);
+    let want = match t.kind {
+        IMG_CUBE => want.and_then(cubes),
+        _ => want,
+    };
+    match want {
         Some(want) if want.words() == words => Ok(HostView {
             format: served.view,
             mip: t.base_level,
@@ -880,10 +922,15 @@ mod tests {
         let (view, desc) = plain();
         assert!(checked(&view, &desc).is_some());
         let refused_views = [
-            // A buffer, a cube, a multisampled texture, and a 3D view of this
-            // 2D one.
+            // A buffer, a cube and an array of one of this one slice, a
+            // multisampled texture, and a 3D view of this 2D one.
             with(view.clone(), DIMENSION, 1),
             with(view.clone(), DIMENSION, 9),
+            with(
+                shaped_view_desc(R8G8B8A8_UNORM, Shape::Layers, [0, 1], [0, 1]),
+                DIMENSION,
+                10,
+            ),
             with(view.clone(), DIMENSION, 6),
             with(view.clone(), DIMENSION, 8),
             with(view.clone(), COMPONENT_MAPPING, 0x1689),
@@ -1176,6 +1223,109 @@ mod tests {
             assert_eq!(sampled(words, ADDRESS, &description(&desc)), Ok(read));
             let line = made.line(0x1000);
             assert!(line.ends_with(&format!(" {said}")), "{line}");
+        }
+    }
+
+    /// What this proves (docs/shader-draw-form.md §12.4 step 131): a cube's
+    /// view writes the T# of the array of its faces but for the type, whole
+    /// cubes of square faces alone, and a shader that loads it is given that
+    /// array to read and none to store to.
+    #[test]
+    fn a_cubes_view_is_that_of_the_array_of_its_faces_but_for_its_type() {
+        let of = |dimension, levels, faces, desc: &[u8]| {
+            let view = shaped_view_desc(R8G8B8A8_UNORM, Shape::Layers, levels, faces);
+            checked(&with(view, DIMENSION, dimension), desc)
+        };
+        let twelve = texture_desc(R8G8B8A8_UNORM, 12, 3);
+        // The view's dimension and its dwords at 0x18; its first face and how
+        // many; and how its line ends.
+        for (dimension, named, faces, said) in [
+            // A cube's view has its clamp there, and nothing after it.
+            (
+                CUBE,
+                [0, 0xcccc_cccc],
+                [0, 6],
+                "levels 1 to 2, cube, faces 0 to 5",
+            ),
+            (
+                CUBE_ARRAY,
+                [0, 2],
+                [0, 12],
+                "levels 1 to 2, cube, faces 0 to 11",
+            ),
+            (
+                CUBE_ARRAY,
+                [3, 1],
+                [3, 6],
+                "levels 1 to 2, cube, faces 3 to 8",
+            ),
+        ] {
+            let made = of(dimension, [1, 2], named, &twelve).expect("whole cubes");
+            let array = of(5, [1, 2], faces, &twelve).unwrap();
+            let (words, mut want) = (made.texture.words(), array.texture.words());
+            want[3] = want[3] & !(0xf << 28) | 11 << 28;
+            assert_eq!(words, want, "{said}");
+            assert_eq!(words[4], (faces[0] + faces[1] - 1) | faces[0] << 16);
+            let of = description(&twelve);
+            let [read, as_array] =
+                [words, array.texture.words()].map(|words| sampled(words, ADDRESS, &of));
+            assert_eq!(read, as_array);
+            assert!(read.is_ok());
+            // Of a face fewer, as no view of cubes is.
+            let fewer = Texture {
+                depth: made.texture.depth - 1,
+                ..made.texture
+            };
+            let fewer = sampled(fewer.words(), ADDRESS, &of);
+            assert_eq!(fewer, Err(SampleMismatch::Texture));
+            let one_level = Texture {
+                last_level: 1,
+                ..made.texture
+            };
+            let stored = stored(one_level.words(), ADDRESS, &of);
+            assert_eq!(stored, Err(SampleMismatch::Stored));
+            let line = made.line(0x1000);
+            assert!(line.ends_with(said), "{line}");
+        }
+        let deep = shaped_desc(R8G8B8A8_UNORM, Shape::Volume, 12, 3);
+        let oblong = with(twelve.clone(), in_resource::HEIGHT_DEPTH_MIPS, SIDE / 2);
+        for (case, dimension, named, desc) in [
+            (
+                "five slices",
+                CUBE,
+                [0, 0],
+                &texture_desc(R8G8B8A8_UNORM, 5, 3),
+            ),
+            ("a 3D texture", CUBE, [0, 0], &deep),
+            ("faces not square", CUBE, [0, 0], &oblong),
+            ("the clamp of a cube", CUBE, [0x3f80_0000, 0], &twelve),
+            ("no cube", CUBE_ARRAY, [0, 0], &twelve),
+            ("a cube past", CUBE_ARRAY, [7, 1], &twelve),
+            // Six times as many are 6 in 32 bits.
+            (
+                "cubes past the numbers",
+                CUBE_ARRAY,
+                [0, 0x8000_0001],
+                &twelve,
+            ),
+        ] {
+            assert_eq!(of(dimension, [1, 2], named, desc), None, "{case}");
+        }
+        let cubes = shaped_view_desc(R8G8B8A8_UNORM, Shape::Layers, [0, 1], [0, 1]);
+        let clamped = with(with(cubes, DIMENSION, CUBE_ARRAY), 0x20, 0x3f80_0000);
+        assert_eq!(
+            checked(&clamped, &twelve),
+            None,
+            "the clamp of an array of cubes"
+        );
+        // No unordered view is of a cube.
+        let stored = shaped_unordered_desc(R8G8B8A8_UNORM, Shape::Layers, 0, [0, 6]);
+        for dimension in [CUBE, CUBE_ARRAY] {
+            let stored = with(stored.clone(), DIMENSION, dimension);
+            assert_eq!(
+                TextureView::unordered(RESOURCE, ADDRESS, &stored, &twelve),
+                None
+            );
         }
     }
 
@@ -1518,9 +1668,9 @@ mod tests {
             assert_eq!(of, [wrong; 2], "{t:?}");
         }
         assert!(read(plane(0, 1), &of_array).is_ok());
-        // A type the host writes none of: a cube.
-        let cube = Texture { kind: 11, ..array };
-        assert_eq!(read(cube, &of_array), wrong);
+        // A type the host writes none of: a 1D array.
+        let lines = Texture { kind: 12, ..array };
+        assert_eq!(read(lines, &of_array), wrong);
     }
 
     #[test]

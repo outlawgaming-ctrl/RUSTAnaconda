@@ -581,8 +581,9 @@ fn a_pass_of_waves_of_32_lanes_keeps_what_lies_beside_its_masks() {
         for group in 0..groups[0] as usize {
             for thread in 0..form.threads_in_all() {
                 if program == GROUP_EXCHANGE {
-                    // Waves 2 and 3 store last, their partners' numbers.
-                    want[A_GROUP * group + thread % A_GROUP] = (thread % A_GROUP) as u32;
+                    // The waves store in turn, their partners' numbers, so
+                    // the last 64 threads' stay.
+                    want[A_GROUP * group + thread % A_GROUP] = (thread ^ A_GROUP) as u32;
                 } else {
                     want[A_GROUP * group + thread] = narrow_mask_value(thread as u32);
                 }

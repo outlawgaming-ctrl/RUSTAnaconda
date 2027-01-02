@@ -10,7 +10,8 @@ use crate::corpus::image::integer::check_integers;
 use crate::corpus::image::null::check_nulls;
 use crate::corpus::image::pixel::check_pixel_writes;
 use crate::corpus::image::{
-    check_compares, check_images, check_shapes, every_step, every_store, Access, Run, ACCESSES,
+    check_compares, check_cubes, check_images, check_shapes, every_step, every_store, Access, Run,
+    ACCESSES,
 };
 use crate::corpus::{interpreted, STEP_LIMIT};
 use anaconda_d3d12::gpu::blit::{blob_bytes, shader_visible_heap, texture_desc};
@@ -326,6 +327,16 @@ fn every_access_of_another_shape_leaves_each_wave_and_the_image_as_the_interpret
 #[test]
 fn every_access_of_another_shape_leaves_each_wave_of_32_lanes_as_the_interpreter_does() {
     every_image_access_leaves_waves_of(Wave::Wave32, check_shapes);
+}
+
+#[test]
+fn every_read_of_a_cube_leaves_each_wave_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave64, check_cubes);
+}
+
+#[test]
+fn every_read_of_a_cube_leaves_each_wave_of_32_lanes_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave32, check_cubes);
 }
 
 #[test]

@@ -1451,6 +1451,10 @@ pub struct ComputeEntry {
     /// dwords wholly past the bound read 0 ([`Lowered::past_bound_zero`]):
     /// each made dispatch of it counts `Hatch::ScalarLoadPastBoundZero`.
     pub past_bound_zero: bool,
+    /// Whether the program holds an instruction whose result is not
+    /// established ([`Lowered::approximations`]): each made dispatch of it
+    /// counts `Hatch::ShaderApproximate`.
+    pub approximate: bool,
     /// Whether the program's LDS is of the assumed size
     /// ([`Lowered::lds_assumed`]): each made dispatch of it counts
     /// `Hatch::LdsSizeAssumed`.
@@ -1538,6 +1542,7 @@ pub fn compute_entry(container: &[u8], limits: StepLimits) -> Result<ComputeEntr
         images: lowered.images().to_vec(),
         depth_assumed: lowered.depth_assumed(),
         past_bound_zero: lowered.past_bound_zero(),
+        approximate: !lowered.approximations().is_empty(),
         lds_assumed: lowered.lds_assumed(),
         shape_image: lowered.shape_image().0.to_vec(),
         shape_rows: lowered.shape_image().1,

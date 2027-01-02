@@ -1470,6 +1470,7 @@ fn host_program(entry: ComputeEntry, dumped: bool) -> ComputeProgram {
         assumes: MadeDispatch {
             depth_assumed: entry.depth_assumed,
             past_bound_zero: entry.past_bound_zero,
+            approximate: entry.approximate,
             lds_assumed: entry.lds_assumed,
             placeholder: false,
             loaded: false,
@@ -3794,12 +3795,13 @@ pub(crate) mod tests {
         };
         // No assumption, then each alone.
         for flags in [
-            [false; 3],
-            [true, false, false],
-            [false, true, false],
-            [false, false, true],
+            [false; 4],
+            [true, false, false, false],
+            [false, true, false, false],
+            [false, false, true, false],
+            [false, false, false, true],
         ] {
-            let [depth_assumed, past_bound_zero, lds_assumed] = flags;
+            let [depth_assumed, past_bound_zero, lds_assumed, approximate] = flags;
             let entry = ComputeEntry {
                 hlsl: "entry".to_string(),
                 stops: Vec::new(),
@@ -3813,6 +3815,7 @@ pub(crate) mod tests {
                 depth_assumed,
                 past_bound_zero,
                 lds_assumed,
+                approximate,
                 shape_image: vec![3, 0, 0, 0, 7],
                 shape_rows: 2,
                 group: 128.into(),
@@ -3837,6 +3840,7 @@ pub(crate) mod tests {
                     depth_assumed,
                     past_bound_zero,
                     lds_assumed,
+                    approximate,
                     placeholder: false,
                     loaded: false,
                     footprint_assumed: false,
