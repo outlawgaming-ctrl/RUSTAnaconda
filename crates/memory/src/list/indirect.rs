@@ -815,8 +815,11 @@ impl FirstStalings {
 
 /// How many distinct writers whose writes are not known a run logs as
 /// staling every open buffer: each (program, reason) pair is one. A bound
-/// so that new programs late in a run cannot flood the log.
-pub const UNKNOWN_WRITERS_LOGGED: usize = 256;
+/// so that new programs late in a run cannot flood the log, and past what
+/// a scene has: run 334 used 256 up early in its scene, with half of
+/// the programs it refused still to come (docs/shader-draw-form.md §12.4
+/// step 129).
+pub const UNKNOWN_WRITERS_LOGGED: usize = 1024;
 
 /// The writers of unknown writes logged as staling every open buffer, so
 /// that a host logs each of its first [`UNKNOWN_WRITERS_LOGGED`] once

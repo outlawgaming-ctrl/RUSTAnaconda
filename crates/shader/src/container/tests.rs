@@ -490,6 +490,39 @@ fn a_report_names_the_stage_the_size_and_what_stops_the_program() {
 }
 
 #[test]
+fn a_stop_for_how_an_instruction_is_written_names_its_first_ones_words() {
+    /// `s_cbranch_scc1` past the next three dwords.
+    const OVER_3: u32 = 0xbf85_0003;
+    let program = [
+        OVER_3,
+        // `v_permlanex16_b32 v1, v0, s0, s1` and then of v2, with op_sel's
+        // bit 2, for which llvm-mc prints nothing.
+        0xd778_2001,
+        0x0004_0100,
+        ENDPGM,
+        OVER_3,
+        0xd778_2002,
+        0x0004_0100,
+        ENDPGM,
+        OVER_3,
+        // An image sample of texels, not of the unit square.
+        0xf080_1308,
+        0x0081_0b02,
+        ENDPGM,
+        REFUSED,
+    ];
+    let (line, _) = report(&container(&program), true);
+    let stops = line.split_once("stops at: ").unwrap().1;
+    assert_eq!(
+        stops,
+        "image_sample x1 [image_sample v[11:12], v[2:3], s[4:11], s[16:19] dmask:0x3 \
+         dim:SQ_RSRC_IMG_2D unorm (0xf0801308 0x00810b02)] v_frexp_mant_f16_e32 x1 \
+         v_permlanex16_b32 (modifier not applied: op_sel) x2 \
+         [v_permlanex16_b32 v1, v0, s0, s1 (0xd7782001 0x00040100)]"
+    );
+}
+
+#[test]
 fn a_pipelines_draw_entries_are_made_or_say_why_not() {
     let shader = container(&[NOP, ENDPGM]);
     let pixel = patched_pixel(1);

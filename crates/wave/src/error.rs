@@ -1,7 +1,8 @@
 //! Why a run stops before `s_endpgm`. The interpreter is exact or it says
 //! why not: nothing is skipped or approximated.
 
-use anaconda_rdna::DecodeError;
+use crate::image;
+use anaconda_rdna::{DecodeError, Instruction};
 use std::fmt;
 
 /// Why the interpreter gives no result for an instruction.
@@ -19,6 +20,14 @@ pub enum Refusal {
     /// A case whose result on the hardware is not established, described.
     /// No result is given rather than a guess.
     Unestablished(&'static str),
+}
+
+impl Refusal {
+    /// Whether it is for how the instruction is written, whatever the wave
+    /// holds, and not for its opcode alone.
+    pub fn of_the_form(&self) -> bool {
+        matches!(self, Refusal::Modifier(_) | Refusal::Operand) || *self == image::FORM
+    }
 }
 
 impl fmt::Display for Refusal {
@@ -42,7 +51,8 @@ pub enum Error {
     Refused {
         /// Dword offset of the instruction.
         offset: usize,
-        /// The instruction as llvm-mc prints it.
+        /// The instruction as llvm-mc prints it, then its words in hex when
+        /// it is refused for how it is written ([`Error::refused`]).
         instruction: String,
         /// Why.
         refusal: Refusal,
@@ -72,6 +82,27 @@ pub enum Error {
         /// The stop.
         error: Box<Error>,
     },
+}
+
+impl Error {
+    /// The stop at `inst`, at dword `offset` of `program`, refused for
+    /// `refusal`. One refused for how it is written has its words too: its
+    /// text leaves out a bit its opcode has no name for, as op_sel's two
+    /// high ones of a `v_permlanex16_b32` (docs/shader-draw-form.md §12.4
+    /// step 129).
+    pub fn refused(program: &[u32], offset: usize, inst: &Instruction, refusal: Refusal) -> Error {
+        let mut instruction = inst.to_string();
+        if refusal.of_the_form() {
+            let words = &program[offset..offset + inst.dwords];
+            let words: Vec<_> = words.iter().map(|w| format!("{w:#010x}")).collect();
+            instruction += &format!(" ({})", words.join(" "));
+        }
+        Error::Refused {
+            offset,
+            instruction,
+            refusal,
+        }
+    }
 }
 
 impl fmt::Display for Error {

@@ -869,11 +869,10 @@ pub struct WantedTables {
 /// - each dispatch, direct or indirect, that `first` takes for the log;
 /// - each indirect mesh dispatch that replay may show to the host as
 ///   refused for its count ([`may_be_shown`], not after a mark) and that
-///   `first_meshes` takes, while it is not full at the start: the replayer
-///   takes a slot under the same caps for the same ones, whatever replay
-///   makes of them, and logs those it refuses
-///   ([`crate::list::replay::Host::unshown_mesh_indirect`], compute replay
-///   plan E). Read after the queue has kept where the counts lie;
+///   `first_meshes` takes, while it is not full at the start: the first of
+///   each description. The replayer logs the first refused one of each, so
+///   a line has no tables when it is a later one (compute replay plan E).
+///   Read after the queue has kept where the counts lie;
 /// - each dispatch under a compute program that has an entry
 ///   ([`ComputeForm::Waves`]) that replay may make ([`may_be_made`]): the
 ///   host finds the buffers its program's slots name in its tables
@@ -903,10 +902,10 @@ pub fn wanted_tables(
                 let indirect = Some((arguments, offset));
                 wanted.dispatch(at, (&bound, slots), indirect, first)
             }
-            Command::DispatchMeshIndirect { buffer, .. } if meshes_open => {
-                let shown = recording.marked_before(index).is_none()
-                    && may_be_shown(recording.argument(index));
-                if shown && first_meshes.take_buffer(buffer) {
+            Command::DispatchMeshIndirect { .. } if meshes_open => {
+                let shown = !marked && may_be_shown(recording.argument(index));
+                let mesh = bound.pipeline.filter(|p| p.mesh);
+                if shown && first_meshes.take(mesh.map(|p| p.description)) {
                     wanted.meshes.push((index, bound.graphics_tables.clone()));
                 }
             }
@@ -1028,11 +1027,12 @@ impl WantedTables {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::list::fixtures::compute;
+    use crate::list::fixtures::{compute, mesh_pipeline};
     use crate::list::replay::DISPATCHES_LOGGED_EACH;
     use crate::list::shader_view::Shape;
     use crate::list::view::NullView;
     use anaconda_pipeline::launch::{NO_SLOTS_NAMED, ROOT_PARAMETERS, WRITE_SLOT_TABLES};
+    use anaconda_pipeline::TOPOLOGY_TRIANGLE;
     use anaconda_wave::memory::RAW_BOUNDED;
 
     /// A raw bounded V# of `bytes` at `base`, padded to a descriptor.
@@ -1965,45 +1965,48 @@ mod tests {
     #[test]
     fn logged_mesh_indirects_are_the_ones_replay_shows_under_its_caps() {
         use crate::list::indirect::{Argument, Writer};
-        use crate::list::replay::MESH_INDIRECTS_LOGGED_EACH_BUFFER;
-        let mesh = |buffer| Command::DispatchMeshIndirect {
+        let mesh = Command::DispatchMeshIndirect {
             arguments: 0x10,
             offset: 0,
-            buffer,
+            buffer: 0x1000,
         };
         let table = |handle| Command::GraphicsRootTable { index: 2, handle };
         let mut r = Recording::new();
         r.push(table(0xa0));
-        r.push(mesh(0x1000)); // 1: not found: shown
-        r.push(mesh(0x1000)); // 2: GPU-written: may be shown
+        r.push(mesh); // 1: not found: shown
+        r.push(mesh); // 2: the same pipeline
+        r.push(mesh_pipeline(7, TOPOLOGY_TRIANGLE));
         r.push(table(0xb0));
-        r.push(mesh(0x1000)); // 4: the CPU's: read, not shown
-        r.push(mesh(0x2000)); // 5: copied into: may be shown
+        r.push(mesh); // 5: the CPU's: read, not shown
+        r.push(mesh); // 6: copied into: may be shown
+        r.push(mesh_pipeline(8, TOPOLOGY_TRIANGLE));
+        r.push(mesh); // 8: GPU-written: may be shown
+        r.push(mesh_pipeline(9, TOPOLOGY_TRIANGLE));
         r.mark(0x29);
-        r.push(mesh(0x3000)); // 6: after the mark: refused as marked
+        r.push(mesh); // 10: after the mark: refused as marked
         let found = |writer| Argument {
             at: 0x1000,
             buffer: 0x1000,
             writer,
         };
         r.set_arguments(vec![
-            (2, found(Writer::Barrier)),
-            (4, found(Writer::Cpu)),
-            (5, found(Writer::Copy)),
+            (5, found(Writer::Cpu)),
+            (6, found(Writer::Copy)),
+            (8, found(Writer::Barrier)),
         ]);
         let mut first = FirstMeshIndirects::new();
         let at = |handle| BTreeMap::from([(2, handle)]);
         assert_eq!(
             logged_meshes(&r, &mut first),
-            [(1, at(0xa0)), (2, at(0xa0)), (5, at(0xb0))]
+            [(1, at(0xa0)), (6, at(0xb0)), (8, at(0xb0))]
         );
-        // The buffer's cap, then the run's: nothing more is folded.
-        let more = MESH_INDIRECTS_LOGGED_EACH_BUFFER as usize - 2;
-        assert_eq!(logged_meshes(&r, &mut first).len(), more + 1);
-        let mut buffer = 1 << 32;
-        while !first.full() {
-            first.take_buffer(buffer);
-            buffer += 1 << 32;
+        assert!(logged_meshes(&r, &mut first).is_empty(), "once each");
+        // Past the run's cap, nothing of a new description.
+        let mut first = FirstMeshIndirects::new();
+        for description in 100.. {
+            if !first.take(Some(description)) {
+                break;
+            }
         }
         assert!(logged_meshes(&r, &mut first).is_empty());
     }

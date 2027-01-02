@@ -1212,8 +1212,8 @@ method is proven.
   fails leaves the state before it bound. A draw would use stale state, and
   a clear would hit a target whose resource state is unknown. The mark
   lasts to the list's reset, since the dropped call may set state any later
-  draw depends on; the first marking slot is kept, and the draw dump names
-  it. This is built (§9.9 step 11).
+  draw depends on; each slot's first mark is kept, and the draw dump names
+  the first of all. This is built (§9.9 step 11).
 - Queue waits become real in the same change that first runs work. A queue
   wait on a fence whose completed value is below the waited value is kept on
   the queue. That queue's execute blocks on a condition variable until the
@@ -1683,8 +1683,8 @@ Runs happen on real hardware, and their logs stay out of git.
     decode refuses every draw, clear and dispatch after the mark, first
     among its reasons, as `Unresolved::Marked`. The mark lasts to the
     list's reset, because a dropped call may set state any later draw
-    depends on; the first marking slot is kept, and the draw dump names
-    it. A refused slot 44 call thus no longer leaves an earlier root view
+    depends on; each slot's first mark is kept, and the draw dump names the
+    first. A refused slot 44 call thus no longer leaves an earlier root view
     usable. Compiled and unit tested, each guard removed in turn to see its
     test fail. Not run in the game. The pipelines by description number
     are built (first-draw PR I): `DrawPipelines::described` makes a
@@ -2718,8 +2718,9 @@ compute, and drawn from what the waves exported.
    pipeline as before, and any graphics bind unbinds it. `Bound` also
    folds the compute root constants (slot 39) and the bound program.
    Replay shows each dispatch it refuses as `Compute` to the host
-   (`Host::refused_dispatch`), which logs each program's first eight
-   (`DISPATCHES_LOGGED_EACH`): program, root signature, direct groups or
+   (`Host::refused_dispatch`), which logs each program's first eight of
+   each reason (`DISPATCHES_LOGGED_EACH`, of any until step 129): program,
+   root signature, direct groups or
    indirect buffer and offset, tables and constants. The replayer's
    running totals gain a dispatches line, with `Marked` split by the list
    slot of the mark (`MARKED_DISPATCHES`), as draws have. The queue logs
@@ -2755,8 +2756,9 @@ compute, and drawn from what the waves exported.
      (`Host::refused_mesh_indirect`, a no-op by default) with what its
      list holds since its start or last mesh dispatch: each compute
      dispatch (program, groups, tables) and each buffer barrier
-     (`MeshIndirectRefused::before`). The replayer logs the first 32 a
-     run, 4 an arguments buffer (`FirstMeshIndirects`), each with the last
+     (`MeshIndirectRefused::before`). The replayer logs the first of each
+     description, 256 a run (`FirstMeshIndirects`; until step 129, 32 a run
+     and 4 an arguments buffer), each with the last
      32 entries: `[graphics] replay: indirect mesh argument at A refused
      as ...; since ..., N dispatches and M buffer barriers: [...]`.
    - For the dispatches the replayer logs, the queue reads the first four
@@ -10933,11 +10935,11 @@ compute, and drawn from what the waves exported.
      would have written is then not known, as for a `ComputeDescriptor`
      refusal. The refusal is by the program's code, not by a store that ran:
      Direct3D takes any descriptor in a slot whose store no wave reaches, so a
-     refusal can be wrong. So each program's first one is logged, however many
-     of its dispatches were logged before, and its line ends with the table and
-     the slot. Run 334 logged no program with one. A program whose stores are
-     not known is not refused: it is taken to write every open buffer, as
-     before. The waves of a draw store nothing.
+     refusal can be wrong. So each program's first ones are logged, however
+     many were logged for other reasons (step 129), and each line ends with the
+     table and the slot. Run 334 logged no program with one. A program whose
+     stores are not known is not refused: it is taken to write every open
+     buffer, as before. The waves of a draw store nothing.
 
      **The log names each refused form once.** A method's first 256 calls are
      logged, and run 334 had used them up before its scene. A refused call of
@@ -11450,3 +11452,86 @@ compute, and drawn from what the waves exported.
      dispatches, which should fall by about 497 a frame; the count of list
      splits, 4 in run 334; the pool chunks kept as `GPU-written`, 65 in run
      334; and `ShaderStopped`.
+
+129. Built, what the log says of refused work in a first scene run. Several
+     bounded lines of run 334 were used up before its scene or early in it, so
+     that a run would not say what to build next. Only the log changes: what is
+     made and what is refused, and every hatch count, are as before.
+
+     **Dispatches.** Each program's first eight refused dispatches were logged,
+     whatever the reason. 944 of 982 programs used all eight up, 209 of them
+     only on a pipeline still compiling, and the 23 programs with a `Memory`
+     refusal have no line of such a dispatch. The eight are now of each program
+     and reason, so step 118's rule of its own for `ComputeStoreReadOnly` is
+     gone. The queue still reads tables for the lines by program alone, as it
+     cannot know the reason yet. The tables of a dispatch that may be made are
+     read for every one (step 18).
+
+     **Draws refused before the host is asked.** Run 334 refused 2,097,154
+     draws. The host names the ones it refuses. One refused after a mark, for a
+     stale count, for its state or for a target out of step was only counted.
+     Replay now shows each to the host (`Host::refused_draw`), which logs it
+     once for each description, reason and set of targets (`FirstDraws`), a
+     target by its resource. The line has the targets' formats and sizes, the
+     call, and after a mark every list slot that marked before it. Each of the
+     105 shadow pipelines may draw into 208 maps, so only the first four sets
+     of a description and reason are logged.
+
+     **Marks.** A recording kept its first mark only, so the totals named one
+     slot for a list with several. It now keeps the first mark of each slot,
+     and a refused draw or dispatch counts at every slot that marked before it.
+     The counts of `Marked by list slot` may so add up to more than the
+     refusals: a slot's count is the work that waits for it, perhaps among
+     others.
+
+     **Indirect mesh draws and unknown writers.** The 32 lines of the first
+     went to four draws of each arguments buffer, 20 of them to draws that were
+     read and made, and 12 lines named five descriptions. Now the first refused
+     one of each description is logged, 256 a run. Its line has no tables when
+     an earlier draw of the description was the one whose tables were read. An
+     unknown writer was already logged once for each program and reason, but
+     the 256 lines were used up about 4,000 lines into the scene, with 467
+     programs still to come. The bound is now 1,024.
+
+     **Stops.** A stop for a modifier, an operand or the form of an image
+     instruction now has the instruction's words after its text, in the line of
+     a wave that stopped and in the line of an entry, which shows the first
+     such instruction of each name. The text has no name for some bits: a
+     `v_permlanex16_b32` refused for one of op_sel's two high bits reads as one
+     that is served.
+
+     **Left out.** What a refused or partial barrier names is for the step that
+     keeps a barrier's state by subresource (step 125). No lines were added for
+     a list's marks: each list slot already has eight of its own, and the 64
+     that run 334 used up early are of buffers marked GPU-written, not of
+     lists. No switch and no new hatch.
+
+     Run 334 would have had about 1,500 to 3,500 more lines, of 394,762, by a
+     count of its programs, descriptions and reasons, and about 6,300 if each
+     bound that the count can only guess at were met.
+
+     **Proof:** unit tested without the game: a program's first eight of one
+     reason, then of the next; a recording with three marks at two slots;
+     draws, a mesh draw and a direct and an indirect dispatch counted at each
+     slot before them and not at one after; the line of a draw refused at each
+     place replay refuses one, and no line of one that is made or that the
+     host refuses; one line for each description, reason, set of colour
+     targets and depth target, and none past four sets; the first refused mesh
+     draw of each description after one that was made, and the bound of a run;
+     the tables the queue reads for them; the words of a modifier's and an
+     operand's stop in the interpreter; and the line of an entry with two
+     permlanes, an image sample of another form and an opcode that is not
+     served, which has no words. Each rule was taken out in turn and a test
+     seen failing. The change of the 256 to 1,024 has no test. The graphics
+     tests of the resolver ran on a software adapter in a container, with FXC,
+     and the new line of a refused mesh draw was read in the output of one; no
+     test checks what the host prints. To look a refused draw up took 0.1 to
+     0.3 microseconds there, and run 334 refused about 2,500 such draws a
+     frame late in the run. Not run on WARP. Not run in the game.
+
+     **To read from the next run:** `a draw refused before the host`, by
+     reason: which passes wait for a mark, a barrier or a count, and which
+     list slots stand before the scene's draws; `a dispatch refused as Memory`
+     and the other reasons that come after `PipelineCompiling`; the words of
+     each `v_permlanex16_b32` and image instruction in a `stops at:` line; and
+     the number of lines in all.
