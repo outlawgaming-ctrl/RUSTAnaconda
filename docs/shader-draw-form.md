@@ -9410,8 +9410,8 @@ compute, and drawn from what the waves exported.
     the same.
 
     The tests written for WARP were run under Wine, over vkd3d-proton on a
-    software Vulkan adapter with the entries compiled by FXC; not on WARP,
-    which Windows CI does, and not on a graphics card. Passed there: points, a
+    software Vulkan adapter with the entries compiled by FXC, and pass on WARP
+    in Windows CI; not on a graphics card. Passed under Wine: points, a
     triangle and the sampling pixel in waves of 64 and 32 lanes, with their
     memory cut into eight regions, the first dwords in the last, as the
     interpreter's (seen failing with the last region not bound); a pixel's
@@ -10023,10 +10023,10 @@ compute, and drawn from what the waves exported.
      One test is written for WARP: a mesh stage, a vertex stage and the pixel
      of each load a buffer's descriptor off the heap at a root constant, with
      the heap's commit 4 GiB below the buffers', then are refused with no heap
-     bound and with the heap in no held commit. It passed under Wine, over
-     vkd3d-proton on a software Vulkan adapter with the entries compiled by
-     FXC, not on WARP, which Windows CI does. There it was seen failing with
-     the heap's region left out and with it given after the buffers'. The unit
+     bound and with the heap in no held commit. It passes on WARP in Windows
+     CI. Under Wine, over vkd3d-proton on a software Vulkan adapter with the
+     entries compiled by FXC, it passes too, and was seen failing with the
+     heap's region left out and with it given after the buffers'. The unit
      tests of a draw's regions go through `table_regions`, as the resolver
      does. Not run in the game, and no title entry was compiled.
 
@@ -10145,9 +10145,9 @@ compute, and drawn from what the waves exported.
      for a Windows target.
 
      The tests written for WARP were run under Wine, over vkd3d-proton on a
-     software Vulkan adapter with the entries compiled by FXC; not on WARP,
-     which Windows CI does, and not on a graphics card. Passed there, each
-     with what was seen to fail it:
+     software Vulkan adapter with the entries compiled by FXC, and pass on WARP
+     in Windows CI; not on a graphics card. Passed under Wine, each with what
+     was seen to fail it there:
 
      - A mesh description refused `PipelineCompiling` while its waves' job
        runs and then its state's, and made with neither create on the calling
