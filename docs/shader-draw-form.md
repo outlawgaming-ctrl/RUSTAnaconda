@@ -11271,8 +11271,8 @@ sample, and for a log line worded anew.
      refused for the range. One more stopped at its third store of six, whose
      SGPR offset was a constant, and now goes through them all. The whole
      corpus passes there by FXC as well; the parts of it that take longest took
-     115 s at the most with no shader compiled before. This text has not run on
-     WARP.
+     115 s at the most with no shader compiled before. All of it passes on WARP
+     in Windows CI too, where no part that writes is among the slowest tests.
 
      As the corpus grew and FXC takes longer over it, its tests went from 8
      parts to 12 (16 since the join with the steps after this one), and those
@@ -11759,8 +11759,8 @@ sample, and for a log line worded anew.
      subresource it copies, is left to one test with Direct3D's debug layer,
      `records_on_parts_give_no_message_of_the_debug_layer`. It needs the
      Graphics Tools of a Windows machine, is ignored by default and was not
-     run: run it there before this step is called proven. Not yet run on WARP.
-     Not run in the game or on a real card.
+     run: run it there before this step is called proven. The other tests pass
+     on WARP in Windows CI. Not run in the game or on a real card.
 
      **To read from the next run:** `Range` among the refused records, which
      should be 0. If it is not, the out-of-step lines now end with the range's
@@ -12036,7 +12036,8 @@ sample, and for a log line worded anew.
      after a refused copy too, of one slice and of an array; and the two
      reasons for a source with no host texture.
      Each of these was seen failing with its rule taken out. Not tested: the
-     log's totals by reason. Not yet run on WARP. Not run in the game.
+     log's totals by reason. The same tests pass on WARP in Windows CI. Not run
+     in the game or on a real card.
 
      **To read from the next run:** the `Marked by list slot` entries for 85
      and 86: one that remains is a copy into a buffer, or to or from what is
@@ -12145,8 +12146,8 @@ sample, and for a log line worded anew.
      refused draw up took 0.1 to 0.3 microseconds there with one target, and
      0.6 with six colour targets and a depth target, on a busy machine. Run 334
      refused about 2,500 such draws a frame late in the run, so this costs a
-     frame up to 1.4 ms until a run's 4,096 lines are used up. Not run on WARP.
-     Not run in the game.
+     frame up to 1.4 ms until a run's 4,096 lines are used up. The same tests
+     pass on WARP in Windows CI. Not run in the game.
 
      **To read from the next run:** `a draw refused before the host`, by
      reason: which passes wait for a mark, a barrier or a count, and which
@@ -12614,8 +12615,8 @@ sample, and for a log line worded anew.
      inside their execute after the stop; a mesh dispatch of which one group
      stops and the other draws; and a settle that comes while another thread
      reads a stop, which waits for it.
-     Each rule was taken out in turn and a test seen failing. Written for WARP,
-     where they have not run yet. Not run in the game or on a real card.
+     Each rule was taken out in turn and a test seen failing. The same tests
+     pass on WARP in Windows CI. Not run in the game or on a real card.
 
      **To read from the next run:** how many results the `query resolve` lines
      say were not known for a shader stop, beside those counted and those 0. If
@@ -12706,8 +12707,8 @@ sample, and for a log line worded anew.
      the tests, as none asked that), and the permute of bytes written out.
      Not seen failing: the divisor of 0, whose result no compiler promises;
      and the reported address of a vertex buffer that runs past the top of
-     the address space, which no draw is given. Not run on WARP, in the game
-     or on a real card.
+     the address space, which no draw is given. The same tests pass on WARP in
+     Windows CI. Not run in the game or on a real card.
 
      **To read from the next run:** the compile times in the log beside run
      339's, above all of the programs over 10 s; the time the driver takes for
@@ -12764,7 +12765,8 @@ sample, and for a log line worded anew.
      for vertices. Each rule was seen failing when taken out, but the barriers
      around a storing mesh pass, which no software adapter needs. As in step
      124, one test needs WARP, where a helper active is one Direct3D does not
-     cover. Not run on WARP, in the game or on a real card.
+     cover. It and the others pass there in Windows CI. Not run in the game or
+     on a real card.
 
      **To read from the next run:** the count of `DrawStoreAssumed`, now of
      both stages; the lines `what its pixels store to is not given`, by reason;
@@ -12872,8 +12874,8 @@ sample, and for a log line worded anew.
      texture of 12 from the first and from the sixth, its two cubes and its
      first slice alone, a cube of R8G8B8A8_UINT, three of the 7 levels of a
      texture of 128 by 72 floats in layout 0x100, and a later level of two
-     slices of R9G9B9E5_SHAREDEXP. Not run on WARP, in the game or on a real
-     card.
+     slices of R9G9B9E5_SHAREDEXP. The same tests pass on WARP in Windows CI.
+     Not run in the game or on a real card.
 
      **To read from the next run:** the refused views of method 70, which
      should be none of these; the `not given` lines of a texture at an
@@ -12917,8 +12919,9 @@ sample, and for a log line worded anew.
      level of a chain of 256 by 256 texels, with whole tiles and a tail; and
      that no level of a tail lies on another. On a software adapter in a
      container: each level of a chain of 256 by 128 texels loaded, from the
-     first and from the second on. Not run on WARP, in the game or on a real
-     card. What to read from the next run is step 139's.
+     first and from the second on. The same tests pass on WARP in Windows CI.
+     Not run in the game or on a real card. What to read from the next run is
+     step 139's.
 
 141. Built, vertex programs whose inputs lie in several vertex buffers. The
      fetch the host writes read one (§4), and a layout that puts an input on a
@@ -12963,8 +12966,8 @@ sample, and for a log line worded anew.
      triangle, from its second vertex on, with a root view and without one, and
      is refused when the second buffer is in no commit, runs past its own or is
      not bound; and one that stores through a V# in its second vertex buffer's
-     commit stores. Each rule was seen failing when taken out. Not run on WARP,
-     in the game or on a real card.
+     commit stores. Each rule was seen failing when taken out. The same tests
+     pass on WARP in Windows CI. Not run in the game or on a real card.
 
      **To read from the next run:** `fetch refused`, which those four lines
      should no longer say, and any `memory:` refusal of a vertex buffer.
