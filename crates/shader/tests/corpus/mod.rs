@@ -1421,15 +1421,19 @@ pub const FLOWS: &[&[u32]] = &[
         ENDPGM,
     ],
     // Packed integers, as floats and as they are: the descriptor's
-    // 2_10_10_10_SSCALED, which selects w, 1 (1.0), y and 0.
+    // 2_10_10_10_USCALED, or, where s4 is odd, _SSCALED, which select w, 1
+    // (1.0 of both), y and 0.
     &[
         0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
         0xffff_ff00,
         0xbe81_03ff, // s_mov_b32 s1, 0x10001
         0x0001_0001,
         0xbe82_03c1, // s_mov_b32 s2, -1
-        0xbe83_03ff, // s_mov_b32 s3, 0x1103514f
-        0x1103_514f,
+        0xbe83_03ff, // s_mov_b32 s3, 0x1103414f
+        0x1103_414f,
+        0x8704_8104, // s_and_b32 s4, s4, 1
+        0x8f04_8c04, // s_lshl_b32 s4, s4, 12
+        0x8803_0403, // s_or_b32 s3, s3, s4
         0x3602_00ff, // v_and_b32 v1, 0x3fc, v0
         0x0000_03fc,
         0xe00c_1000, // buffer_load_format_xyzw v[4:7], v1, s[0:3], 0 offen
@@ -2108,8 +2112,8 @@ pub const FLOWS: &[&[u32]] = &[
     ],
     // 16_16_16_16_SSCALED at the last dword given, so that its last two
     // channels are at none: of 0.0, 1.0 and v6 and v7 that is the refusal
-    // (NOT_GIVEN), but a value the first two do not hold comes before it
-    // (STORE_VALUE).
+    // (NOT_GIVEN), but a value the first two do not hold, -0.0 or, where s4 is
+    // odd, 0.5, comes before it (STORE_VALUE).
     &[
         0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
         0xffff_ff00,
@@ -2136,8 +2140,11 @@ pub const FLOWS: &[&[u32]] = &[
         0x1101_4fac,
         0x7e02_02ff, // v_mov_b32 v1, 0x3fc
         0x0000_03fc,
+        0x8704_8104, // s_and_b32 s4, s4, 1
+        0x8505_fff0, // s_cselect_b32 s5, 0.5, 0x80000000
+        0x8000_0000,
         0x7e08_0280, // v_mov_b32 v4, 0
-        0x7e0a_02f0, // v_mov_b32 v5, 0.5
+        0x7e0a_0205, // v_mov_b32 v5, s5
         0xea27_1000, // tbuffer_store_format_xyzw v[4:7], v1, s[0:3], 0 format:[BUF_FMT_16_16_16_16_SSCALED] offen
         0x8000_0401,
         ENDPGM,

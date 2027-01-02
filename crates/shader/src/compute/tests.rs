@@ -652,16 +652,25 @@ fn an_sgpr_offset_is_added_and_its_range_agreement_checked_last() {
 }
 
 #[test]
-fn a_few_typed_stores_share_their_functions_by_what_they_compile_to() {
-    let least = crate::COMPUTE_SHARE_LEAST_BYTES / crate::TYPED_STORE_CASE_BYTES;
-    let shares = |stores: usize| {
-        let lowered = lower_compute(&program(&STORE_FORMAT_IDX.repeat(stores)), STEP_LIMIT);
+fn a_few_typed_accesses_share_their_functions_by_what_they_compile_to() {
+    let shares = |words: &[u32], count: usize| {
+        let lowered = lower_compute(&program(&words.repeat(count)), STEP_LIMIT);
         let own = own_text(&lowered);
         assert!(own.len() < crate::COMPUTE_SHARE_LEAST_BYTES, "small text");
         own.contains("shape_args[")
     };
-    assert!(shares(least));
-    assert!(!shares(least - 1));
+    // A store of the descriptor's format compiles to more than twice one of
+    // the instruction's (§12.4 step 119).
+    for (words, least) in [
+        (STORE_FORMAT_IDX, 4),
+        (TSTORE_8_8_UNORM, 8),
+        (LOAD_FORMAT, 8),
+    ] {
+        assert!(shares(&words, least), "{words:x?}");
+        assert!(!shares(&words, least - 1), "{words:x?}");
+    }
+    // A load of the instruction's format counts as its text.
+    assert!(!shares(&TLOAD_8_8_UNORM, 8) && !shares(&TLOAD_PACKED, 8));
 }
 
 #[test]

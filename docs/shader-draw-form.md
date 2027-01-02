@@ -7762,6 +7762,9 @@ compute, and drawn from what the waves exported.
     KB of other cases that compile to as much, rounded up): eight of
     them share, and 35 come to 46,880 bytes. Typed loads are not
     weighed: the programs that hold most of them came to 384 KB or less.
+    Since step 119 the constant is `TYPED_CASE_BYTES`, a store in the
+    descriptor's format counts twice, so that four share, and a load in the
+    descriptor's format counts once.
 
     No switch and no hatch: each case runs the same statements with the
     same values.
@@ -10565,9 +10568,11 @@ compute, and drawn from what the waves exported.
      as a half float's does (`HALF_NAN`). A packed element is aligned to 4
      bytes (`UNALIGNED`) and checked against its range whole, as a 32-bit
      channel is. A channel select of 1 gives 1.0 wherever the channels are
-     read as floats: for the scaled formats that is taken from the others and
-     was read nowhere. The 16-bit (`d16`) loads narrow the new values by step
-     103's rules.
+     read as floats, the scaled formats too: Mesa's Vulkan driver gives the
+     scaled formats of 8 and 16 bits that select for the alpha they lack, on
+     this generation too, and Vulkan asks for 1.0 there (that last is recalled,
+     not read). The 16-bit (`d16`) loads narrow the new values by step 103's
+     rules.
 
      A typed store takes the same formats by the rule it had, which chooses no
      rounding: a value is stored as the bits that read back as it, and one that
@@ -10575,15 +10580,18 @@ compute, and drawn from what the waves exported.
      a store to an 11-bit float or a 10-bit quotient.
 
      **Where the numbers and the order come from.** The numbers are those
-     llvm-mc names for this generation. Mesa's register database and the
-     vendor's RDNA 1.0 guide give the same for all 77, and the vendor's RDNA 2
-     guide for the 63 it lists, which are the 63 that run. The guides do not
-     say where in the dword a channel lies. By Mesa a name lists its channels
-     from the highest bits down, so x of `2_10_10_10` is bits 0 to 9 and w bits
-     30 and 31. That is Direct3D's R10G10B10A2, and `10_11_11` is its
-     R11G11B10. `10_10_10_2` is in Mesa's table as a format of another driver;
-     `11_11_10` is neither there nor in Direct3D, so its order rests on the
-     names' rule alone.
+     llvm-mc names for this generation. Mesa's register database, the
+     vendor's RDNA 1.0 guide and the header of its open driver (PAL) give the
+     same for all 77, and the vendor's RDNA 2 guide for the 63 it lists, which
+     are the 63 that run. The guides do not say where in the dword a channel
+     lies. By Mesa a name lists its channels from the highest bits down, so x
+     of `2_10_10_10` is bits 0 to 9 and w bits 30 and 31. That is Direct3D's
+     R10G10B10A2, and `10_11_11` is its R11G11B10. `10_10_10_2` is in Mesa's
+     table as a format of another driver, and `11_11_10` is not there. The
+     vendor's shader compiler (LLPC) takes both apart by that rule where it
+     loads them as bytes: from bit 0 up, 2, 10, 10 and 10 bits, and 10, 11 and
+     11. Its list for `10_11_11` is 11, 10 and 10, a bit short of the dword,
+     which is read as a slip there.
 
      **What stays refused**, by name (`FORMAT`): the 14 formats the RDNA 2
      guide leaves out (`10_11_11` and `11_11_10` other than `FLOAT`, and
@@ -10611,6 +10619,34 @@ compute, and drawn from what the waves exported.
      `buffer_store_format_xyzw` from 71,412 to 82,340, and a store took it
      about half as long again.
 
+     The run compiles with DXC (step 42), which writes the helpers out at each
+     call, and there more is added. Bytes of a pass that holds nothing but
+     accesses in the descriptor's format, before this step and with it, each
+     with a function of its own:
+
+     | accesses | before | now |
+     |---|---|---|
+     | 1 `buffer_store_format_x` | 48,612 | 59,220 |
+     | 7 | 324,572 | 401,984 |
+     | 1 `buffer_store_format_xyzw` | 48,864 | 67,088 |
+     | 7 | 326,536 | 462,236 |
+     | 7 `buffer_store_format_d16_xyzw` | 368,068 | 503,776 |
+     | 1 `buffer_load_format_xyzw` | 23,924 | 30,332 |
+     | 16 | 334,632 | 445,120 |
+
+     DXC took about twice as long or more over 7 of the stores and over the 16
+     loads; the machine was shared, so that is rough. So seven stores came past
+     the 450 KB from which a driver's time rises faster than the size (step
+     73), and the title's programs that hold most loads, 384 KB at the most
+     then, would have grown by about a third. By step 73's rule, a case counts
+     as the text of other cases that compiles to as much: a store in the
+     descriptor's format now as 32 KiB, twice what it did, and a load in it as
+     16 KiB and not its 2 KB of text. Four such stores or eight such loads
+     share a function, and come to 68,096 and 31,120 bytes. An access whose
+     instruction names the format counts as before. What the shared form costs
+     the graphics card is not known, as step 73 says. No text of the corpus
+     changed by this.
+
      **Proof:** unit tests without the game check each of the 24 formats, its
      channels' order and widths against the name the disassembler prints for
      its number, and the values against ones worked out apart in exact
@@ -10622,19 +10658,27 @@ compute, and drawn from what the waves exported.
      width; 11 bits read as 10 and 10 as 11; the signs; subnormals, infinity
      and NaN; the select of 1; the alignment; the `d16` refusal; the store's
      exactness), 10 in which text an access gets, and 43 in the shader's
-     helpers, run on the graphics adapter below.
+     helpers, run on the graphics adapter below. A review then found three
+     rules that no test saw, and each was seen failing since: the select of 1
+     for `USCALED` by itself, in the interpreter and in the shader; the
+     shader's refusal to store -0.0 as 0; and the order of the channels' bits
+     in a format's facts. So were the three of what a typed access counts as:
+     the load, the store, and the store counted twice.
 
      39 programs went into the corpus that compares the shaders with the
      interpreter: 20 that load and 19 that store. Under Wine, over vkd3d-proton
      on a software Vulkan adapter, its 1,024 programs, compiled by FXC, leave
      each wave as the interpreter does, and the 82 that write the memory too;
-     so do the 39 compiled by DXC. As the corpus grew and FXC takes longer over
-     it, its tests are 12 parts now and not 8, and those of the programs that
-     write 40 and not 24. By the compile times measured here, on a machine
-     shared with other work, the longest of them takes no longer than the
-     longest did before; whether each stays inside CI's 300 s is not seen.
-     Those tests are written for WARP and not yet run on it, and nothing here
-     was run on a real card. Not run in the game.
+     so do the 39 compiled by DXC. Two of the 39 were changed after that, for
+     the review's first two rules, and run again, with the parts of the corpus
+     that hold them; eight loads that share a function were run there by FXC.
+     As the corpus grew and FXC takes longer over it, its tests are 12 parts
+     now and not 8, and those of the programs that write 40 and not 24. By the
+     compile times measured here, on a machine shared with other work, the
+     longest of them takes no longer than the longest did before; whether each
+     stays inside CI's 300 s is not seen. Those tests are written for WARP and
+     not yet run on it, and nothing here was run on a real card. Not run in the
+     game.
 
      **To read from the next run:** no stop should say `a typed buffer format
      other than`. `a typed buffer format the vendor's RDNA 2 table does not
@@ -10642,4 +10686,6 @@ compute, and drawn from what the waves exported.
      out, and that its number is the next thing to log; `a 16-, 11- or 10-bit
      float NaN widened by a typed load` and `a typed store of a value its
      format does not hold exactly` mean that the title needs a rule that was
-     read nowhere.
+     read nowhere. Read how long the compute pipelines take to make, and the
+     largest of them, against the run before: this step makes each typed access
+     in the descriptor's format larger, and more programs share functions.

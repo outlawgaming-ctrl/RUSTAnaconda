@@ -7209,6 +7209,7 @@ const FORMAT_10_11_11_FLOAT: u32 = 36;
 const FORMAT_11_11_10_FLOAT: u32 = 43;
 const FORMAT_2_10_10_10_UNORM: u32 = 50;
 const FORMAT_2_10_10_10_SSCALED: u32 = 53;
+const FORMAT_8_8_8_8_USCALED: u32 = 58;
 const FORMAT_8_8_8_8_SSCALED: u32 = 59;
 const FORMAT_16_UINT: u32 = 11;
 const FORMAT_32_UINT: u32 = 20;
@@ -7934,12 +7935,14 @@ fn a_typed_loads_channel_selects_give_0_1_or_a_channel() {
     run(&mut wave, &[LOAD_FORMAT_XYZW, ENDPGM]).unwrap();
     assert_eq!(typed_read(&wave, 4), [0x80ff_7f01, 0, FLOAT_ONE, FLOAT_ONE]);
 
-    // And a scaled one's, packed or not: w of 2_10_10_10_SSCALED is -2, of
-    // 8_8_8_8_SSCALED -128.
+    // And a scaled one's, packed or not, signed or not: w of
+    // 2_10_10_10_SSCALED is -2, of 8_8_8_8_SSCALED -128 and of
+    // 8_8_8_8_USCALED 128.
     let selects = [SELECT_X + 3, SELECT_ZERO, SELECT_ONE, SELECT_ONE];
     for (format, w) in [
         (FORMAT_2_10_10_10_SSCALED, -2.0f32),
         (FORMAT_8_8_8_8_SSCALED, -128.0),
+        (FORMAT_8_8_8_8_USCALED, 128.0),
     ] {
         let mut wave = typed_wave(format, selects, 0);
         run(&mut wave, &[LOAD_FORMAT_XYZW, ENDPGM]).unwrap();

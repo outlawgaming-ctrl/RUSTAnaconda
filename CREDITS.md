@@ -301,7 +301,12 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   `58d1a7a884bd41f2160105fb725e614bc0d8f2caee4646e795bd01d4fb3d1bd3`); and
   that R10G10B10A2 is `2_10_10_10` with its channels in order, whose alpha
   this generation reads signed without help (`src/amd/common/ac_shader_util.c`,
-  SHA-256 `0f0843ccd47797bca88eecb739c985e1612057f7c7c22b829e70135590d40416`).
+  SHA-256 `0f0843ccd47797bca88eecb739c985e1612057f7c7c22b829e70135590d40416`);
+  and that the same table gives the scaled formats of 8 and 16 bits with fewer
+  than four channels a channel select of 1 for alpha, which RADV writes into
+  the descriptor beside the scaled format on gfx10
+  (`src/amd/vulkan/radv_cmd_buffer.c`, SHA-256
+  `f99d595dd913b24c4248f6c93d7f78ae6c519f3bc56825407ea15965e5d44be1`).
   Numbers and facts only: no Mesa code or file is copied into this repository.
 - Use: for the size of an image and a load of a given level in
   `crates/wave/src/image.rs` (docs/shader-draw-form.md §12.4 step 110), read
@@ -398,6 +403,23 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   `crates/pipeline/src/carried.rs` (docs/shader-draw-form.md §12.4 step
   68). Only behaviour was read; no text or code is copied into this
   repository beyond the words that step quotes.
+
+## AMD open source Vulkan driver, LLPC and PAL (reference only)
+
+- Files, on `dev` when read on 2027-01-02. Licence: MIT (Advanced Micro
+  Devices, Inc.).
+  - LLPC, `lgc/lowering/VertexFetch.cpp` of
+    https://github.com/GPUOpen-Drivers/llpc (SHA-256
+    `b577c47abce04fdf3e5353936c8834debb4222cbc5dc2d75f6f413fd6e23b2b8`).
+  - PAL, `src/core/hw/gfxip/gfx9/chip/gfx9_plus_merged_enum.h` of
+    https://github.com/GPUOpen-Drivers/pal (SHA-256
+    `f0bc4888b3cc78809b5098a6c24729436cfb3ca58ed4ea95f6f13b7f4153d5a5`).
+- Use: for the packed typed buffer formats of `crates/wave/src/memory.rs`
+  (docs/shader-draw-form.md §12.4 step 119): from LLPC, the bits of each
+  channel of `11_11_10`, `10_10_10_2` and `2_10_10_10` from bit 0 up (its list
+  for `10_11_11` comes to 31 bits and is not followed); from PAL, the numbers
+  of the 77 `BUF_FMT_*` of this generation. Numbers and facts only: no code or
+  file is copied into this repository.
 
 ## Direct3D 11.3 functional specification (reference only)
 
