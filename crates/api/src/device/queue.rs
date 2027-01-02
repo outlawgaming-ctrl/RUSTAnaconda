@@ -575,10 +575,11 @@ fn seen_written(recording: &mut Recording, targets: &WriteTargets) {
 /// How many dispatches of each compute program had their tables read for
 /// the lines of the ones the replayer refuses ([`FirstDispatches`]). The
 /// queue cannot tell the reasons, so a line of a later reason has no tables
-/// unless the dispatch may be made, whose are always read.
+/// when its dispatch came after a mark. The tables of every other are read,
+/// but the line may say that their buffers were not checked.
 static TABLES_READ: Mutex<FirstDispatches> = Mutex::new(FirstDispatches::new());
 
-/// The descriptions one of whose indirect mesh dispatches had its graphics
+/// How many indirect mesh dispatches of each description had their graphics
 /// tables read, for the line of the first the replayer refuses
 /// ([`FirstMeshIndirects`]).
 static MESH_TABLES_READ: Mutex<FirstMeshIndirects> = Mutex::new(FirstMeshIndirects::new());
@@ -588,14 +589,14 @@ static ROOT_SIGNATURES_SAID: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 
 /// Reads, from title memory now, the first descriptors of each compute
 /// root table of the dispatches `recording` holds that are logged, and of
-/// each graphics root table of the refused indirect mesh dispatches that
-/// are logged, and keeps them for this execute's replay to log
-/// (docs/shader-draw-form.md §12.4 step 7, compute replay plan E). For
-/// each logged dispatch it also logs its compute root signature's
-/// parameters, once a root signature, and an indirect one's argument with
-/// its program. Evidence only: the bytes are read unordered with the
-/// title's GPU work. Read after the mesh counts, which decide which mesh
-/// dispatches are logged.
+/// each graphics root table of the first indirect mesh dispatches of each
+/// description that may be refused, and keeps them for this execute's
+/// replay to log (docs/shader-draw-form.md §12.4 step 7, compute replay
+/// plan E). For each logged dispatch it also logs its compute root
+/// signature's parameters, once a root signature, and an indirect one's
+/// argument with its program. Evidence only: the bytes are read unordered
+/// with the title's GPU work. Read after the mesh counts, which decide
+/// which mesh dispatches may be refused.
 ///
 /// The tables of every dispatch, direct or indirect, of a program that has
 /// an entry are read too, once each with the logged ones: the host

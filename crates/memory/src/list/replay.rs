@@ -151,7 +151,7 @@ use super::{
 };
 use anaconda_pipeline::launch::WRITE_SLOT_TABLES;
 use anaconda_pipeline::{TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -1563,15 +1563,32 @@ impl DrawRefused<'_> {
         self.bound.pipeline.map(|p| p.description)
     }
 
-    /// The render targets bound, `None` for one with no view, then the
-    /// depth target, `None` for none or one with no view.
-    fn targets(&self) -> (Vec<Option<Target>>, Option<Target>) {
+    /// The render targets bound, then the depth target when one is, each
+    /// `None` when it has no view.
+    fn targets(&self) -> (Vec<Option<Target>>, Option<Option<Target>>) {
         let bound = &self.bound.render_targets;
         let render = render_targets(self.recording, bound).unwrap_or_default();
         (
             render.into_iter().map(|(_, target)| target).collect(),
-            depth_target(self.recording, bound),
+            bound.depth.map(|_| depth_target(self.recording, bound)),
         )
+    }
+
+    /// Which gap of the bound state `draw` was refused for, as its decode
+    /// found it, when it was refused for its state.
+    fn gap(&self, draw: Command) -> Option<Refusal> {
+        if self.why != Unresolved::State {
+            return None;
+        }
+        match draw {
+            Command::DrawIndexed {
+                base_vertex,
+                start_instance,
+                ..
+            } => indexed_draw_refusal(self.bound, base_vertex, start_instance),
+            Command::Draw { start_instance, .. } => draw_refusal(self.bound, start_instance),
+            _ => draw_refusal(self.bound, 0),
+        }
     }
 }
 
@@ -1581,20 +1598,24 @@ impl fmt::Display for DrawRefused<'_> {
             Some(description) => write!(f, "description {description}")?,
             None => write!(f, "no description")?,
         }
-        let said = |target: &Option<Target>, none: &str| {
+        let said = |target: &Option<Target>| {
             let said = target.as_ref().map(super::resolve::target_said);
-            said.unwrap_or_else(|| none.to_string())
+            said.unwrap_or_else(|| "no view".to_string())
         };
+        let draw = self.recording.commands()[self.index];
+        write!(f, ": a draw refused before the host: {:?}", self.why)?;
+        if let Some(gap) = self.gap(draw) {
+            write!(f, " ({gap})")?;
+        }
         let (render, depth) = self.targets();
-        let render: Vec<_> = render.iter().map(|t| said(t, "no view")).collect();
+        let render: Vec<_> = render.iter().map(said).collect();
         write!(
             f,
-            ": a draw refused before the host: {:?}, targets [{}], depth {}, ",
-            self.why,
+            ", targets [{}], depth {}, ",
             render.join(", "),
-            said(&depth, "none"),
+            depth.as_ref().map_or("none".to_string(), said),
         )?;
-        match self.recording.commands()[self.index] {
+        match draw {
             Command::DispatchMeshIndirect { buffer, offset, .. } => {
                 write!(f, "mesh groups at {:#x}", buffer.wrapping_add(offset))?
             }
@@ -1613,27 +1634,43 @@ impl fmt::Display for DrawRefused<'_> {
 /// each shadow pipeline into every local shadow map, 208 in run 334.
 pub const DRAW_TARGETS_LOGGED_EACH: usize = 4;
 
+/// Refused draws a host logs in a run: run 334 had 475 descriptions that
+/// draw, so two reasons each with every set of targets fit.
+pub const DRAWS_LOGGED: usize = 4096;
+
+/// [`DrawRefused::targets`] by resource, as the handle of a target with no
+/// view is another in each frame.
+type TargetSet = (Vec<Option<u64>>, Option<Option<u64>>);
+
 /// The refused draws a host logged, so that it logs the first of each
 /// description, reason and set of targets, for the first
-/// [`DRAW_TARGETS_LOGGED_EACH`] sets.
+/// [`DRAW_TARGETS_LOGGED_EACH`] sets, up to [`DRAWS_LOGGED`] in all.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct FirstDraws(BTreeMap<(Option<usize>, Unresolved), Vec<Vec<u64>>>);
+pub struct FirstDraws {
+    logged: usize,
+    sets: BTreeMap<(Option<usize>, Unresolved), Vec<TargetSet>>,
+}
 
 impl FirstDraws {
     /// Whether `draw` is to be logged; kept when it is.
     pub fn take(&mut self, draw: &DrawRefused) -> bool {
-        let logged = self.0.entry((draw.description(), draw.why)).or_default();
-        if logged.len() >= DRAW_TARGETS_LOGGED_EACH {
+        if self.logged >= DRAWS_LOGGED {
             return false;
         }
-        // By resource: a target with no view counts as none, as the handle
-        // it is known by is another in each frame.
+        let sets = self.sets.entry((draw.description(), draw.why)).or_default();
+        if sets.len() >= DRAW_TARGETS_LOGGED_EACH {
+            return false;
+        }
         let (render, depth) = draw.targets();
-        let resource = |target: Option<Target>| target.map_or(0, |t| t.view.resource);
-        let targets = render.into_iter().chain([depth]).map(resource).collect();
-        let first = !logged.contains(&targets);
+        let resource = |target: Option<Target>| target.map(|t| t.view.resource);
+        let set = (
+            render.into_iter().map(resource).collect(),
+            depth.map(resource),
+        );
+        let first = !sets.contains(&set);
         if first {
-            logged.push(targets);
+            sets.push(set);
+            self.logged += 1;
         }
         first
     }
@@ -1836,29 +1873,30 @@ impl fmt::Display for MeshIndirectRefused<'_> {
 /// description: most of a scene's, at about 2 KB a line.
 pub const MESH_INDIRECTS_LOGGED: usize = 256;
 
-/// The descriptions whose first refused indirect mesh dispatch a host
-/// logged, `None` for a mesh pipeline with none, or whose first one's
-/// tables the queue read: up to [`MESH_INDIRECTS_LOGGED`]. Run 334 logged
-/// the first 4 of each arguments buffer, 12 lines of 5 descriptions in all
-/// (docs/shader-draw-form.md §12.4 step 129).
+/// How many indirect mesh dispatches of each description, `None` for a
+/// mesh pipeline with none, were taken: the refused one a host logs, or
+/// those whose tables the queue read. Up to [`MESH_INDIRECTS_LOGGED`]
+/// descriptions. Run 334 logged the first 4 of each arguments buffer, 12
+/// lines of 5 descriptions in all (docs/shader-draw-form.md §12.4 step 129).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct FirstMeshIndirects(BTreeSet<Option<usize>>);
+pub struct FirstMeshIndirects(BTreeMap<Option<usize>, usize>);
 
 impl FirstMeshIndirects {
     /// None logged yet.
     pub const fn new() -> FirstMeshIndirects {
-        FirstMeshIndirects(BTreeSet::new())
+        FirstMeshIndirects(BTreeMap::new())
     }
 
-    /// Whether the run's cap is reached: no more is taken.
-    pub fn full(&self) -> bool {
-        self.0.len() >= MESH_INDIRECTS_LOGGED
-    }
-
-    /// Whether an indirect mesh dispatch of `description` is its first;
-    /// kept when it is.
-    pub fn take(&mut self, description: Option<usize>) -> bool {
-        !self.full() && self.0.insert(description)
+    /// Whether an indirect mesh dispatch of `description` is one of its
+    /// first `each`; counted when it is.
+    pub fn take(&mut self, description: Option<usize>, each: usize) -> bool {
+        if self.0.len() >= MESH_INDIRECTS_LOGGED && !self.0.contains_key(&description) {
+            return false;
+        }
+        let taken = self.0.entry(description).or_default();
+        let first = *taken < each;
+        *taken += usize::from(first);
+        first
     }
 }
 
@@ -3608,7 +3646,7 @@ mod tests {
 
         fn refused_mesh_indirect(&mut self, mesh: &MeshIndirectRefused) {
             self.mesh_indirects.push((mesh.why, mesh.before()));
-            if self.mesh_slots.take(mesh.description) {
+            if self.mesh_slots.take(mesh.description, 1) {
                 self.mesh_logged.push(mesh.at);
             }
         }
@@ -5501,8 +5539,9 @@ mod tests {
             ..Fake::default()
         };
         assert!(shown(&whole, refuses).is_empty());
-        // After marks, each named.
+        // After marks, each named, and not for the gap it has as well.
         let mut marked = bound();
+        marked.push(Command::SampleMask(0xffff));
         marked.mark(UNSERVED);
         marked.mark(UNSERVED + 1);
         marked.push(DRAW);
@@ -5538,13 +5577,50 @@ mod tests {
             shown(&r, Fake::default()),
             [
                 said(&format!("Barrier, {colour}, {DRAWN}")),
-                said(&format!("State, {colour}, {indexed:?}")),
                 said(&format!(
-                    "TargetView, targets [no view], depth none, {DRAWN}"
+                    "State (start instance 1, not 0), {colour}, {indexed:?}"
                 )),
                 said(&format!(
-                    "DrawIndirect, targets [no view], depth none, {:?}",
+                    "TargetView, targets [no view], depth no view, {DRAWN}"
+                )),
+                said(&format!(
+                    "DrawIndirect, targets [no view], depth no view, {:?}",
                     draw_indirect(false)
+                )),
+            ]
+        );
+        // For its state, each with the gap its own decode found.
+        let based = Command::DrawIndexed {
+            indices: 6,
+            instances: 1,
+            start_index: 0,
+            base_vertex: -3,
+            start_instance: 0,
+        };
+        let instanced = Command::Draw {
+            vertices: 3,
+            instances: 1,
+            start_vertex: 0,
+            start_instance: 2,
+        };
+        let mut r = bound();
+        r.push(based);
+        r.push(instanced);
+        r.push(mesh_pipeline(DESCRIPTION, TOPOLOGY_TRIANGLE));
+        r.push(Command::SampleMask(0xffff));
+        r.push(Command::DispatchMesh { x: 2, y: 1, z: 1 });
+        assert_eq!(
+            shown(&r, Fake::default()),
+            [
+                said(&format!(
+                    "State (base vertex -3, below 0), {colour}, {based:?}"
+                )),
+                said(&format!(
+                    "State (start instance 2, not 0), {colour}, {instanced:?}"
+                )),
+                said(&format!(
+                    "State (sample mask 0xffff, not all ones), {colour}, \
+                     DispatchMesh {{ x: 2, y: 1, z: 1 }}"
                 )),
             ]
         );
@@ -5575,8 +5651,8 @@ mod tests {
         assert_eq!(
             shown(&r, Fake::default()),
             [format!(
-                "no description: a draw refused before the host: State, targets [], \
-                 depth none, {DRAWN}"
+                "no description: a draw refused before the host: State (no pipeline \
+                 is bound), targets [], depth none, {DRAWN}"
             )]
         );
     }
@@ -5584,8 +5660,9 @@ mod tests {
     #[test]
     fn a_refused_draw_is_logged_once_for_each_reason_and_few_sets_of_targets() {
         let mut first = FirstDraws::default();
-        // `colour` is the first target's resource, none when it has no view.
-        let mut take = |description, why, colour: Option<u64>, depth: bool| {
+        // `colour` is the first target's resource, none when it has no view,
+        // and `depth` whether the depth target bound has one.
+        let mut take = |description, why, colour: Option<u64>, depth: Option<bool>| {
             let mut r = Recording::new();
             r.push(pipeline(description));
             let views = colour.map(|resource| {
@@ -5595,15 +5672,11 @@ mod tests {
                 };
                 r.copy(&entry(&view, &color_desc())).unwrap()
             });
-            let depth = if depth {
-                depth_only(&mut r)
-            } else {
-                RenderTargets::default()
-            };
+            let viewed = depth_only(&mut r);
             let bound = RenderTargets {
                 views,
-                depth: depth.depth,
-                depth_view: depth.depth_view,
+                depth: viewed.depth.filter(|_| depth.is_some()),
+                depth_view: viewed.depth_view.filter(|_| depth == Some(true)),
                 ..targets(&mut r, &[TARGET])
             };
             r.push(Command::RenderTargets(bound));
@@ -5616,19 +5689,33 @@ mod tests {
             })
         };
         let marked = Unresolved::Marked;
-        assert!(take(3, marked, Some(0x1000), false));
-        assert!(!take(3, marked, Some(0x1000), false), "the same again");
-        assert!(take(3, Unresolved::Barrier, Some(0x1000), false), "reason");
-        assert!(take(4, marked, Some(0x1000), false), "description");
-        assert!(take(3, marked, Some(0x1000), true), "another depth target");
-        assert!(take(3, marked, None, false), "a target with no view");
-        assert!(!take(3, marked, None, false));
-        assert!(take(3, marked, Some(0x2000), false), "the fourth set");
-        assert!(!take(3, marked, Some(0x3000), false), "past the sets");
-        assert!(
-            take(4, marked, Some(0x3000), false),
-            "another's are its own"
-        );
+        assert!(take(3, marked, Some(0x1000), None));
+        assert!(!take(3, marked, Some(0x1000), None), "the same again");
+        assert!(take(3, Unresolved::Barrier, Some(0x1000), None), "reason");
+        assert!(take(4, marked, Some(0x1000), None), "description");
+        assert!(take(3, marked, Some(0x1000), Some(true)), "a depth target");
+        assert!(take(3, marked, Some(0x1000), Some(false)), "with no view");
+        assert!(take(3, marked, None, None), "a target with no view");
+        assert!(!take(3, marked, None, None), "past the sets");
+        assert!(!take(3, marked, Some(0x2000), None), "past the sets");
+        assert!(take(4, marked, Some(0x2000), None), "another's are its own");
+        assert!(take(4, marked, None, None));
+        assert!(!take(4, marked, None, None), "the same again");
+    }
+
+    #[test]
+    fn a_run_logs_refused_draws_up_to_its_cap() {
+        let r = Recording::new();
+        let mut first = FirstDraws::default();
+        let taken = (0..=DRAWS_LOGGED).filter(|&description| {
+            first.take(&DrawRefused {
+                bound: &Bound::fold(&[pipeline(description)]),
+                why: Unresolved::Marked,
+                recording: &r,
+                index: 0,
+            })
+        });
+        assert_eq!(taken.count(), DRAWS_LOGGED);
     }
 
     /// What a replay left: its counts but for the draws' refusals, the
@@ -6393,9 +6480,10 @@ mod tests {
         assert_eq!(executed.draws_made, 1);
         assert_eq!(executed.draws_refused.of(Unresolved::MeshIndirect), 3);
         let other = made + 4;
-        assert_eq!(read, [made, other], "it cannot tell which are refused");
         let logged = [made + 1, other];
         assert_eq!(host.mesh_logged, logged, "the made one takes no slot");
+        // The queue cannot tell which are refused: it reads the next ones too.
+        assert_eq!(read, [made, made + 1, made + 2, other]);
     }
 
     #[test]
@@ -6726,14 +6814,13 @@ mod tests {
     #[test]
     fn each_description_logs_one_mesh_indirect_under_the_runs_cap() {
         let mut first = FirstMeshIndirects::default();
-        assert!(first.take(None), "a pipeline with no description");
+        assert!(first.take(None, 1), "a pipeline with no description");
         for description in 1..MESH_INDIRECTS_LOGGED {
-            assert!(!first.full());
-            assert!(first.take(Some(description)));
-            assert!(!first.take(Some(description)), "once each");
+            assert!(first.take(Some(description), 1));
+            assert!(!first.take(Some(description), 1), "once each");
         }
-        assert!(first.full());
-        assert!(!first.take(Some(MESH_INDIRECTS_LOGGED)), "past the cap");
+        assert!(!first.take(Some(MESH_INDIRECTS_LOGGED), 1), "past the cap");
+        assert!(first.take(Some(1), 2), "the cap is of descriptions");
     }
 
     #[test]

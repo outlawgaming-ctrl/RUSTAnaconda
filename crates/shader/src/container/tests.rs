@@ -494,6 +494,10 @@ fn a_stop_for_how_an_instruction_is_written_names_its_first_ones_words() {
     /// `s_cbranch_scc1` past the next three dwords.
     const OVER_3: u32 = 0xbf85_0003;
     let program = [
+        // `s_load_dwordx4 s[4:7], s[0:1], null`, which is served: only what
+        // the wave holds stops it.
+        0xf408_0100,
+        0xfa00_0000,
         OVER_3,
         // `v_permlanex16_b32 v1, v0, s0, s1` and then of v2, with op_sel's
         // bit 2, for which llvm-mc prints nothing.
@@ -516,8 +520,8 @@ fn a_stop_for_how_an_instruction_is_written_names_its_first_ones_words() {
     assert_eq!(
         stops,
         "image_sample x1 [image_sample v[11:12], v[2:3], s[4:11], s[16:19] dmask:0x3 \
-         dim:SQ_RSRC_IMG_2D unorm (0xf0801308 0x00810b02)] v_frexp_mant_f16_e32 x1 \
-         v_permlanex16_b32 (modifier not applied: op_sel) x2 \
+         dim:SQ_RSRC_IMG_2D unorm (0xf0801308 0x00810b02)] s_load_dwordx4 x4 \
+         v_frexp_mant_f16_e32 x1 v_permlanex16_b32 (modifier not applied: op_sel) x2 \
          [v_permlanex16_b32 v1, v0, s0, s1 (0xd7782001 0x00040100)]"
     );
 }

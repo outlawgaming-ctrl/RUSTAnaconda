@@ -863,15 +863,20 @@ pub struct WantedTables {
     pub descriptors: BTreeMap<u64, usize>,
 }
 
+/// Indirect mesh dispatches of each description whose tables the queue
+/// reads for the line of the first that replay refuses: the ones before it
+/// may be read fresh and made.
+const MESH_TABLES_READ_EACH: usize = 4;
+
 /// Each command of `recording` whose root tables the queue reads, in one
 /// fold of its binds:
 ///
 /// - each dispatch, direct or indirect, that `first` takes for the log;
 /// - each indirect mesh dispatch that replay may show to the host as
 ///   refused for its count ([`may_be_shown`], not after a mark) and that
-///   `first_meshes` takes, while it is not full at the start: the first of
-///   each description. The replayer logs the first refused one of each, so
-///   a line has no tables when it is a later one (compute replay plan E).
+///   `first_meshes` takes: the first [`MESH_TABLES_READ_EACH`] of each
+///   description. The replayer logs the first refused one of each, so a
+///   line has no tables when it is a later one (compute replay plan E).
 ///   Read after the queue has kept where the counts lie;
 /// - each dispatch under a compute program that has an entry
 ///   ([`ComputeForm::Waves`]) that replay may make ([`may_be_made`]): the
@@ -886,7 +891,6 @@ pub fn wanted_tables(
     first: &mut FirstDispatches,
     first_meshes: &mut FirstMeshIndirects,
 ) -> WantedTables {
-    let meshes_open = !first_meshes.full();
     let mut bound = Bound::default();
     let mut wanted = WantedTables::default();
     for (index, &command) in recording.commands().iter().enumerate() {
@@ -902,10 +906,10 @@ pub fn wanted_tables(
                 let indirect = Some((arguments, offset));
                 wanted.dispatch(at, (&bound, slots), indirect, first)
             }
-            Command::DispatchMeshIndirect { .. } if meshes_open => {
+            Command::DispatchMeshIndirect { .. } => {
                 let shown = !marked && may_be_shown(recording.argument(index));
-                let mesh = bound.pipeline.filter(|p| p.mesh);
-                if shown && first_meshes.take(mesh.map(|p| p.description)) {
+                let description = bound.pipeline.map(|p| p.description);
+                if shown && first_meshes.take(description, MESH_TABLES_READ_EACH) {
                     wanted.meshes.push((index, bound.graphics_tables.clone()));
                 }
             }
@@ -1965,6 +1969,7 @@ mod tests {
     #[test]
     fn logged_mesh_indirects_are_the_ones_replay_shows_under_its_caps() {
         use crate::list::indirect::{Argument, Writer};
+        use crate::list::replay::MESH_INDIRECTS_LOGGED;
         let mesh = Command::DispatchMeshIndirect {
             arguments: 0x10,
             offset: 0,
@@ -1998,15 +2003,15 @@ mod tests {
         let at = |handle| BTreeMap::from([(2, handle)]);
         assert_eq!(
             logged_meshes(&r, &mut first),
-            [(1, at(0xa0)), (6, at(0xb0)), (8, at(0xb0))]
+            [(1, at(0xa0)), (2, at(0xa0)), (6, at(0xb0)), (8, at(0xb0))]
         );
-        assert!(logged_meshes(&r, &mut first).is_empty(), "once each");
+        // Four of each description: two of none a list, one of 7 and of 8.
+        let more = [(); 4].map(|()| logged_meshes(&r, &mut first).len());
+        assert_eq!(more, [4, 2, 2, 0]);
         // Past the run's cap, nothing of a new description.
         let mut first = FirstMeshIndirects::new();
-        for description in 100.. {
-            if !first.take(Some(description)) {
-                break;
-            }
+        for description in 0..MESH_INDIRECTS_LOGGED {
+            assert!(first.take(Some(100 + description), 1));
         }
         assert!(logged_meshes(&r, &mut first).is_empty());
     }

@@ -7721,8 +7721,9 @@ compute, and drawn from what the waves exported.
     refused every draw, clear and dispatch after it until the list's
     reset. The dispatch totals line gave slot 26 as the mark of 10,047
     refused dispatches in run 327 and of 310,130 in run 330. Both are
-    upper bounds on the dispatches this gives back: a list keeps its first
-    mark only, and a dispatch may be refused for its own reason next.
+    upper bounds on the dispatches this gives back: a list kept its first
+    mark only until step 129, and a dispatch may be refused for its own
+    reason next.
     The one form every call site read passes is served: one unordered access
     barrier on a null resource, which orders the unordered access of every
     resource (`barrier::unordered_on_all`). It records no command, as
@@ -8206,8 +8207,9 @@ compute, and drawn from what the waves exported.
     marked its list. At the end of that run slot 61 was the mark of 220,403
     refused draws, 124,910 direct and 5,796 indirect mesh dispatches among
     them, and of 8,703 refused dispatches. Those are upper bounds on the
-    work this gives back: a list keeps its first mark only (slots 75, 85, 86
-    and 30 mark too), and the work may be refused for its own reason next.
+    work this gives back: a list kept its first mark only until step 129
+    (slots 75, 85, 86 and 30 mark too), and the work may be refused for its
+    own reason next.
     The rule: one command, no count buffer, an argument buffer this module
     made, and a signature whose only argument is type 0 or 1 is recorded as
     `Command::DrawIndirect`, with the buffer, the offset and which of the
@@ -11464,18 +11466,21 @@ compute, and drawn from what the waves exported.
      refusal have no line of such a dispatch. The eight are now of each program
      and reason, so step 118's rule of its own for `ComputeStoreReadOnly` is
      gone. The queue still reads tables for the lines by program alone, as it
-     cannot know the reason yet. The tables of a dispatch that may be made are
-     read for every one (step 18).
+     cannot know the reason yet. The tables of every dispatch that is not after
+     a mark are read anyway (step 18), so the line of a later reason lacks them
+     only after a mark. It may say that its buffers were not checked.
 
      **Draws refused before the host is asked.** Run 334 refused 2,097,154
      draws. The host names the ones it refuses. One refused after a mark, for a
      stale count, for its state or for a target out of step was only counted.
      Replay now shows each to the host (`Host::refused_draw`), which logs it
      once for each description, reason and set of targets (`FirstDraws`), a
-     target by its resource. The line has the targets' formats and sizes, the
-     call, and after a mark every list slot that marked before it. Each of the
-     105 shadow pipelines may draw into 208 maps, so only the first four sets
-     of a description and reason are logged.
+     target by its resource. The line has the targets' formats and sizes, with
+     `no view` for one bound without a view, the call, and after a mark every
+     list slot that marked before it. `State` stands for eight gaps, so the
+     line names the one found, such as a sample mask with its value. Each of
+     the 105 shadow pipelines may draw into 208 maps, so only the first four
+     sets of a description and reason are logged, and 4,096 lines a run.
 
      **Marks.** A recording kept its first mark only, so the totals named one
      slot for a list with several. It now keeps the first mark of each slot,
@@ -11487,18 +11492,25 @@ compute, and drawn from what the waves exported.
      **Indirect mesh draws and unknown writers.** The 32 lines of the first
      went to four draws of each arguments buffer, 20 of them to draws that were
      read and made, and 12 lines named five descriptions. Now the first refused
-     one of each description is logged, 256 a run. Its line has no tables when
-     an earlier draw of the description was the one whose tables were read. An
-     unknown writer was already logged once for each program and reason, but
-     the 256 lines were used up about 4,000 lines into the scene, with 467
-     programs still to come. The bound is now 1,024.
+     one of each description is logged, 256 a run. The queue reads the tables
+     before it is known which draws are refused, so it reads those of the first
+     four of each description that may be. A line has no tables when four such
+     draws of its description came before it. How often is not known: of run
+     334's draws that were read, the log names the first 32, of three
+     descriptions, and none of those is among the five refused. An unknown
+     writer was already logged once for each program and reason, but the 256
+     lines were used up about 4,000 lines into the scene, with 467 programs
+     still to come. The bound is now 1,024.
 
      **Stops.** A stop for a modifier, an operand or the form of an image
      instruction now has the instruction's words after its text, in the line of
      a wave that stopped and in the line of an entry, which shows the first
      such instruction of each name. The text has no name for some bits: a
      `v_permlanex16_b32` refused for one of op_sel's two high bits reads as one
-     that is served.
+     that is served. A pointer load stops a wave whose pointer is not a
+     canonical address. That was named `operand not modelled`, as a form is, in
+     the line of every entry with a served load. It now has a reason of its
+     own (`LOAD_POINTER`), and such a load shows its name and count alone.
 
      **Left out.** What a refused or partial barrier names is for the step that
      keeps a barrier's state by subresource (step 125). No lines were added for
@@ -11507,27 +11519,35 @@ compute, and drawn from what the waves exported.
      lists. No switch and no new hatch.
 
      Run 334 would have had about 1,500 to 3,500 more lines, of 394,762, by a
-     count of its programs, descriptions and reasons, and about 6,300 if each
-     bound that the count can only guess at were met.
+     count of its programs, descriptions and reasons. That is a guess. The
+     bounds allow about 8,700: 4,096 of draws, 244 more of mesh draws, 768 more
+     of unknown writers, and about 3,600 of dispatches if each of the 372
+     programs that used their eight up on stale counts met one more reason. The
+     dispatches have no bound for a run, as before, only the eight.
 
      **Proof:** unit tested without the game: a program's first eight of one
      reason, then of the next; a recording with three marks at two slots;
      draws, a mesh draw and a direct and an indirect dispatch counted at each
      slot before them and not at one after; the line of a draw refused at each
-     place replay refuses one, and no line of one that is made or that the
-     host refuses; one line for each description, reason, set of colour
-     targets and depth target, and none past four sets; the first refused mesh
-     draw of each description after one that was made, and the bound of a run;
-     the tables the queue reads for them; the words of a modifier's and an
-     operand's stop in the interpreter; and the line of an entry with two
-     permlanes, an image sample of another form and an opcode that is not
-     served, which has no words. Each rule was taken out in turn and a test
-     seen failing. The change of the 256 to 1,024 has no test. The graphics
-     tests of the resolver ran on a software adapter in a container, with FXC,
-     and the new line of a refused mesh draw was read in the output of one; no
-     test checks what the host prints. To look a refused draw up took 0.1 to
-     0.3 microseconds there, and run 334 refused about 2,500 such draws a
-     frame late in the run. Not run on WARP. Not run in the game.
+     place replay refuses one, with a colour and a depth target without a view
+     and with the gap of each kind of draw refused for its state, and no line
+     of one that is made or that the host refuses; one line for each
+     description, reason, set of colour targets and depth target, none past
+     four sets and none past the bound of a run; the first refused mesh draw of
+     each description after one that was made, and the bound of a run; the
+     tables the queue reads for the first four; the words of a modifier's and
+     an operand's stop in the interpreter; and the line of an entry with two
+     permlanes, an image sample of another form, and a served pointer load and
+     an opcode that is not served, which have no words. Each rule was taken out
+     in turn and a test seen failing. The change of the 256 to 1,024 has no
+     test. The graphics tests of the resolver ran on a software adapter in a
+     container, with FXC and DXC, and the new line of a refused mesh draw was
+     read in the output of one; no test checks what the host prints. To look a
+     refused draw up took 0.1 to 0.3 microseconds there with one target, and
+     0.6 with six colour targets and a depth target, on a busy machine. Run 334
+     refused about 2,500 such draws a frame late in the run, so this costs a
+     frame up to 1.4 ms until a run's 4,096 lines are used up. Not run on WARP.
+     Not run in the game.
 
      **To read from the next run:** `a draw refused before the host`, by
      reason: which passes wait for a mark, a barrier or a count, and which

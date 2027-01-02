@@ -2341,7 +2341,7 @@ impl Host for Recorder<'_> {
     /// which pass may write its count (docs/shader-draw-form.md §12.4 steps
     /// 7 and 129).
     fn refused_mesh_indirect(&mut self, mesh: &MeshIndirectRefused) {
-        if self.mesh_indirects_logged.take(mesh.description) {
+        if self.mesh_indirects_logged.take(mesh.description, 1) {
             eprintln!("[graphics] replay: {mesh}");
         }
     }
