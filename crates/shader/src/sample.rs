@@ -49,9 +49,9 @@ use anaconda_wave::image::{
     DEPTH_COMPARE_LESS, DST_SEL, FORMAT, FORMAT_16_UNORM, INTEGER_FORMATS, LAST_LEVEL, LOD_BIAS,
     LOD_BIAS_SEC, LOD_BITS, LOG_BITS, MAX_ANISO_RATIO, MAX_LOD, MIN_LOD, MIP_FILTER,
     MIP_FILTER_LINEAR, MIP_FILTER_POINT, MOST_ANISO_RATIO, RATIO_ALLOWANCE, RECIPROCALS,
-    SAMPLER_NOT_RUN, SEL_X, SNAP_LIMIT, STORED_FORMATS, SUBTEXEL_BITS, TEX_CLAMP_LAST_TEXEL,
-    TEX_WRAP, XY_FILTER_ANISO_BILINEAR, XY_FILTER_BILINEAR, XY_FILTER_POINT, XY_MAG_FILTER,
-    XY_MIN_FILTER, Z_FILTER, Z_FILTER_LINEAR, Z_FILTER_POINT,
+    SAMPLER_NOT_RUN, SEL_X, SINGLE_FORMATS, SNAP_LIMIT, STORED_FORMATS, SUBTEXEL_BITS,
+    TEX_CLAMP_LAST_TEXEL, TEX_WRAP, XY_FILTER_ANISO_BILINEAR, XY_FILTER_BILINEAR, XY_FILTER_POINT,
+    XY_MAG_FILTER, XY_MIN_FILTER, Z_FILTER, Z_FILTER_LINEAR, Z_FILTER_POINT,
 };
 use anaconda_wave::input::{Interpolated, Read};
 use anaconda_wave::scalar::exec_op;
@@ -504,10 +504,15 @@ pub(crate) fn image_text(facts: &ImageFacts) -> String {
     text
 }
 
+/// Whether the HLSL local `format` is one of `formats`.
+fn of_formats(formats: &[u32]) -> String {
+    let each: Vec<_> = formats.iter().map(|f| format!("format == {f}u")).collect();
+    each.join(" || ")
+}
+
 /// The helper `image_integers`: whether the T# at a state dword names an image
 /// of whole numbers.
 fn integers_text() -> String {
-    let whole = INTEGER_FORMATS.map(|format| format!("format == {format}u"));
     format!(
         "
 // Whether the T# at state dword `at` names an image of whole numbers.
@@ -517,7 +522,28 @@ bool image_integers(uint at)
     return {};
 }}
 ",
-        whole.join(" || ")
+        of_formats(&INTEGER_FORMATS)
+    )
+}
+
+/// The helper `image_narrowed`, for a program that reads an image as 16 bits
+/// a result (`anaconda_wave::image::Texture::narrowed`).
+pub(crate) fn narrowed_text() -> String {
+    format!(
+        "
+// The 16 bits a read of the image whose T# is at state dword `at` makes of
+// `value`, a result of 32 bits.
+uint image_narrowed(uint at, uint value)
+{{
+    uint format = image_field(at, IMAGE_FORMAT);
+    bool whole = {};
+    bool single = {};
+    return whole ? min(value, {}u) : half_rounded(value, single);
+}}
+",
+        of_formats(&INTEGER_FORMATS),
+        of_formats(&SINGLE_FORMATS),
+        u16::MAX
     )
 }
 
@@ -582,7 +608,33 @@ uint4 {name}({texture} image, uint level, {slice}uint4 corners, float2 w, bool b
     )
 }
 
-/// The helpers that filter an image of `shape`, overloaded by its type: the
+/// The helper `image_gathered` for an image of `shape`, overloaded by its type;
+/// none for one no gather is run of.
+fn gathered(shape: Shape) -> String {
+    let (slice, at) = match shape {
+        Shape::Plane => ("", "int3(corners.xx, 0)"),
+        Shape::Layers => ("uint slice, ", "int4(corners.xx, slice, 0)"),
+        Shape::Line | Shape::Volume => return String::new(),
+    };
+    let texels = ["xw", "yw", "yz", "xz"]
+        .map(|corner| format!("        image.Load({})[c]", at.replace("xx", corner)));
+    format!(
+        "
+// Channel `c` of the texels at `corners` of the base level in a gather's
+// order: lower left, lower right, upper right, upper left.
+uint4 image_gathered(Texture{}<float4> image, {slice}uint4 corners, uint c)
+{{
+    float4 texels = float4(
+{});
+    return asuint(texels);
+}}
+",
+        dimension(shape),
+        texels.join(",\n")
+    )
+}
+
+/// The helpers that read an image of `shape`, overloaded by its type: the
 /// third coordinate of one that has it comes after the first two, and its
 /// depth after its sides.
 fn filters(shape: Shape) -> String {
@@ -602,7 +654,7 @@ fn filters(shape: Shape) -> String {
         Shape::Layers => "            uint4 next = image_blended(image, level, slice, corners, w, blends);\n",
         Shape::Volume => "            uint2 slices;
             float wz;
-            lost += image_taps(coord.z, max(dims.z >> level, 1u), (s >> CLAMP_Z_SHIFT) & CLAMP_BITS, blends, slices, wz) ? 0u : 1u;
+            lost += image_taps(coord.z, max(dims.z >> level, 1u), (s >> CLAMP_Z_SHIFT) & CLAMP_BITS, blends, 0, slices, wz) ? 0u : 1u;
             uint4 next = image_blended(image, level, slices.x, corners, w, blends);
             uint4 behind = image_blended(image, level, slices.y, corners, w, blends);
             next = blends ? image_mixed(next, behind, wz) : next;
@@ -630,7 +682,7 @@ bool image_filtered({texture} image, {size} coord, {size} dims, uint s, bool ble
             uint level = reads.levels[i];
             uint4 corners;
             float2 w;
-            lost += image_corners(asuint(moved), max(dims{plane} >> level, 1u), s, blends, corners, w) ? 0u : 1u;
+            lost += image_corners(asuint(moved), max(dims{plane} >> level, 1u), s, blends, int2(0, 0), corners, w) ? 0u : 1u;
 {next}            texel = i == 0u ? next : image_mixed(texel, next, reads.weight);
         }}
         mean = tap == 1u ? texel : image_mixed(mean, texel, asfloat(RECIPROCALS[tap]));
@@ -639,7 +691,7 @@ bool image_filtered({texture} image, {size} coord, {size} dims, uint s, bool ble
 }}
 "
     );
-    blended(shape, false) + &helpers
+    blended(shape, false) + &helpers + &gathered(shape)
 }
 
 /// The helpers of an `image_sample_c_lz` of an image of one of `shapes`:
@@ -827,11 +879,11 @@ uint image_index(int texel, uint size, uint how)
 
 // The two texels a sample at single-float bits `coord` reads along an axis
 // and the weight of the second, as anaconda_wave::image::bilinear_taps
-// gives them in its order of operations; or with no blend the one texel of
-// its point. False for a NaN coordinate or one too large to snap. A NaN is
-// found by its bits: clamps and compares may drop it. The snap to a step is
-// done in integers, which is exact below IMAGE_SNAP_LIMIT.
-bool image_taps(uint coord, uint size, uint how, bool blends, out uint2 taps, out float weight)
+// gives them in its order of operations, `over` texels on; or with no blend
+// the one texel of its point. False for a NaN coordinate or one too large to
+// snap. A NaN is found by its bits: clamps and compares may drop it. The snap
+// to a step is done in integers, which is exact below IMAGE_SNAP_LIMIT.
+bool image_taps(uint coord, uint size, uint how, bool blends, int over, out uint2 taps, out float weight)
 {
     // By its bits, as a shader model 6 driver may keep a denormal.
     if ((coord & 0x7f800000u) == 0u)
@@ -846,12 +898,12 @@ bool image_taps(uint coord, uint size, uint how, bool blends, out uint2 taps, ou
     bool nan = (asuint(scaled) & 0x7fffffffu) > 0x7f800000u;
     if (how != TEX_WRAP)
     {
-        scaled = clamp(scaled, -1.0f, float(size));
+        scaled = clamp(scaled, float(-1 - over), float(int(size) - over));
     }
     precise float fixed = blends ? round(scaled * float(SUBTEXEL_STEPS)) : floor(scaled);
     int q = int(fixed);
     int first = blends ? q >> SUBTEXEL_BITS : q;
-    taps = uint2(image_index(first, size, how), image_index(first + 1, size, how));
+    taps = uint2(image_index(first + over, size, how), image_index(first + over + 1, size, how));
     weight = blends ? float(uint(q) & (SUBTEXEL_STEPS - 1u)) / float(SUBTEXEL_STEPS) : 0.0f;
     return !nan && abs(fixed) < asfloat(IMAGE_SNAP_LIMIT);
 }
@@ -865,15 +917,15 @@ bool image_layer(uint coord, uint layers, out uint layer)
     return !is_nan(coord);
 }
 
-// The columns (xy) and rows (zw) of the texels round the single-float bits
-// `coord`, and the weights of the second of each, through an S# of first
-// dword `s`; false as image_taps is.
-bool image_corners(uint2 coord, uint2 dims, uint s, bool blends, out uint4 corners, out float2 w)
+// The columns (xy) and rows (zw) of the texels `over` from those round the
+// single-float bits `coord`, and the weights of the second of each, through an
+// S# of first dword `s`; false as image_taps is.
+bool image_corners(uint2 coord, uint2 dims, uint s, bool blends, int2 over, out uint4 corners, out float2 w)
 {
     uint2 columns;
     uint2 rows;
-    bool x = image_taps(coord.x, dims.x, (s >> CLAMP_X_SHIFT) & CLAMP_BITS, blends, columns, w.x);
-    bool y = image_taps(coord.y, dims.y, (s >> CLAMP_Y_SHIFT) & CLAMP_BITS, blends, rows, w.y);
+    bool x = image_taps(coord.x, dims.x, (s >> CLAMP_X_SHIFT) & CLAMP_BITS, blends, over.x, columns, w.x);
+    bool y = image_taps(coord.y, dims.y, (s >> CLAMP_Y_SHIFT) & CLAMP_BITS, blends, over.y, rows, w.y);
     corners = uint4(columns, rows);
     return x && y;
 }
@@ -884,18 +936,6 @@ uint4 image_mixed(uint4 a, uint4 b, float w)
 {
     precise float4 mixed = asfloat(a) + (asfloat(b) - asfloat(a)) * w;
     return asuint(mixed);
-}
-
-// Channel `c` of the texels at `corners` in a gather's order: lower left,
-// lower right, upper right, upper left.
-uint4 image_gathered(Texture2D<float4> image, uint4 corners, uint c)
-{
-    float4 texels = float4(
-        image.Load(int3(corners.xw, 0))[c],
-        image.Load(int3(corners.yw, 0))[c],
-        image.Load(int3(corners.yz, 0))[c],
-        image.Load(int3(corners.xz, 0))[c]);
-    return asuint(texels);
 }
 
 // The base-2 logarithm of `value`'s magnitude in steps of

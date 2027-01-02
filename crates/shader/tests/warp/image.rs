@@ -5,7 +5,7 @@
 
 use super::draw::{texture_of, texture_of_levels, Readback};
 use super::{image_root_signature, run, run_writing, turn, Compiled};
-use crate::corpus::image::address::check_addresses;
+use crate::corpus::image::address::{check_addresses, check_halves};
 use crate::corpus::image::integer::check_integers;
 use crate::corpus::image::{
     check_compares, check_images, check_shapes, every_step, every_store, Access, Run, ACCESSES,
@@ -332,6 +332,16 @@ fn every_access_of_another_address_leaves_each_wave_and_the_image_as_the_interpr
 #[test]
 fn every_access_of_another_address_leaves_each_wave_of_32_lanes_as_the_interpreter_does() {
     every_image_access_leaves_waves_of(Wave::Wave32, check_addresses);
+}
+
+#[test]
+fn every_access_of_16_bit_results_leaves_each_wave_and_the_image_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave64, check_halves);
+}
+
+#[test]
+fn every_access_of_16_bit_results_leaves_each_wave_of_32_lanes_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave32, check_halves);
 }
 
 #[test]

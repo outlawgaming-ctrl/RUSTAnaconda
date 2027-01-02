@@ -1,6 +1,7 @@
 //! The loads, stores and level-zero samples and gathers, and addresses
 //! each in a VGPR of its own.
 
+use super::shape::{value, wave_of, CLAMPED};
 use super::*;
 use std::collections::BTreeSet;
 
@@ -39,6 +40,22 @@ const GATHER_LZ: Line = (
 const GATHER_LZ_Z_NSA: Line = (
     "image_gather4_lz v[4:7], [v0, v2], s[8:15], s[16:19] dmask:0x4 dim:SQ_RSRC_IMG_2D",
     &[0xf11c040a, 0x00820400, 0x00000002],
+);
+const GATHER_O: Line = (
+    "image_gather4_lz_o v[4:7], v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D",
+    &[0xf15c0108, 0x00820400],
+);
+const GATHER_O_Z_A16: Line = (
+    "image_gather4_lz_o v[4:7], [v3, v0], s[8:15], s[16:19] dmask:0x4 dim:SQ_RSRC_IMG_2D a16",
+    &[0xf15c040a, 0x40820403, 0x00000000],
+);
+const GATHER_O_ARRAY: Line = (
+    "image_gather4_lz_o v[4:7], [v3, v0, v1, v2], s[8:15], s[16:19] dmask:0x2 dim:SQ_RSRC_IMG_2D_ARRAY",
+    &[0xf15c022a, 0x00820403, 0x00020100],
+);
+const GATHER_ARRAY: Line = (
+    "image_gather4_lz v[4:7], v[0:2], s[8:15], s[16:19] dmask:0x2 dim:SQ_RSRC_IMG_2D_ARRAY",
+    &[0xf11c0228, 0x00820400],
 );
 /// The accesses, each in one form.
 const ALL: [Line; 7] = [
@@ -495,6 +512,73 @@ fn a_gather_gives_one_channel_of_four_texels_from_the_lower_left_round() {
     assumed.gather_assumed = Some(FAR_DEPTH);
     run(&mut assumed, GATHER_LZ).unwrap();
     assert!(results(&assumed) == results(&wave));
+}
+
+#[test]
+fn a_gathers_offsets_move_its_texels_across_and_down() {
+    // The taps of (0, 0) moved: signed, each of six bits, those beside them
+    // and the third byte of no use.
+    let held = |x: i32, y: i32| (x as u32 & 0x3f) | (y as u32 & 0x3f) << 8 | 0xff00_c0c0;
+    for (x, y) in [
+        (0, 0),
+        (1, 0),
+        (2, -1),
+        (-1, 1),
+        (3, 0),
+        (31, 31),
+        (-32, -32),
+    ] {
+        let mut wave = between(|_| (0.0, 0.0));
+        for lane in 0..LANES {
+            let [u, v] = [0, 1].map(|reg| wave.vgpr(reg, lane));
+            for (reg, of) in (0..).zip([held(x, y) | 0x3f << 16, u, v]) {
+                wave.set_vgpr(reg, lane, of);
+            }
+        }
+        run(&mut wave, GATHER_O).unwrap();
+        let inside = |at: i32, size: u32| at.clamp(0, size as i32 - 1) as u32;
+        let want = [(0, 1), (1, 1), (1, 0), (0, 0)]
+            .map(|(i, j)| texel(inside(x + i, WIDTH), inside(y + j, HEIGHT), 0));
+        for lane in active() {
+            assert_eq!(data(&wave, lane, 4), want, "({x}, {y})");
+        }
+        assert_eq!(data(&wave, 1, 4), [UNTOUCHED; 4], "a lane not active");
+    }
+    // Beside 16-bit coordinates, both 0.5: between texels 1 and 2 across.
+    let mut halves = between(|_| (0.0, 0.0));
+    for lane in 0..LANES {
+        halves.set_vgpr(0, lane, 0x3800_3800);
+        halves.set_vgpr(3, lane, held(1, 0));
+    }
+    run(&mut halves, GATHER_O_Z_A16).unwrap();
+    let want = [(2, 1), (3, 1), (3, 0), (2, 0)].map(|(x, y)| texel(x, y, 2));
+    assert_eq!(data(&halves, 0, 4), want);
+}
+
+#[test]
+fn a_gather_of_an_array_is_of_the_layer_its_third_coordinate_names() {
+    let middle = 0.5f32.to_bits();
+    for (layer, named) in [(-1.0f32, 0), (0.0, 0), (1.2, 1), (2.5, 2), (9.0, 2)] {
+        let moved = 1 | 0x3f << 8;
+        let mut wave = wave_of(Shape::Layers, CLAMPED, |_| {
+            [middle, middle, layer.to_bits(), moved]
+        });
+        let mut over = wave.clone();
+        run(&mut wave, GATHER_ARRAY).unwrap();
+        run(&mut over, GATHER_O_ARRAY).unwrap();
+        let round = |x: u32, y: u32| {
+            [(x, y + 1), (x + 1, y + 1), (x + 1, y), (x, y)]
+                .map(|(x, y)| value(0, [x, y, named]).to_bits())
+        };
+        for lane in active() {
+            assert_eq!(data(&wave, lane, 4), round(1, 1), "layer {layer}");
+            assert_eq!(data(&over, lane, 4), round(2, 0), "layer {layer}, moved");
+        }
+    }
+    let nan = wave_of(Shape::Layers, CLAMPED, |_| {
+        [middle, middle, f32::NAN.to_bits()]
+    });
+    refused(nan, GATHER_ARRAY, float::NAN, "a NaN layer");
 }
 
 #[test]

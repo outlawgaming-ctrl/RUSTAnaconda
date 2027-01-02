@@ -2333,10 +2333,10 @@ level and the taps its footprint asks for.
   blended with another. Its footprint is of the first two. The size of each
   level is halved along z too in a 3D image, and an array's layers count from
   the T#'s first. The filter helpers are written once for each shape a
-  program reads. A gather is run for a 2D image. A footprint is of the one
-  coordinate of a 1D image and of the three of a 3D one (step 110), where an
-  S# with anisotropic taps stops the lanes: Direct3D reads such an image by
-  the isotropic rule, which the console is not known to do.
+  program reads. A gather is run for a 2D image or an array. A footprint is of
+  the one coordinate of a 1D image and of the three of a 3D one (step 110),
+  where an S# with anisotropic taps stops the lanes: Direct3D reads such an
+  image by the isotropic rule, which the console is not known to do.
 - **A depth compare** (§12.4 step 107). `image_sample_c_lz` takes the taps of
   `image_sample_lz`, and of each texel 1.0 or 0.0 in place of its channels:
   whether the compare its S# names holds of the reference, its first address
@@ -2357,6 +2357,17 @@ level and the taps its footprint asks for.
   `ImageUse::sampled`). `image_get_resinfo` reads its T#'s words alone: the
   sides of the level asked for, 0 past the last one, and the number of
   levels. No image is bound for it.
+- **Offsets and results of 16 bits** (§12.4 step 120). The first address of
+  `image_gather4_lz_o` moves its texels up to 32 across and down, each then
+  wrapped or held to the edge (`image::offsets`). With `d16` a read gives two
+  results to a VGPR, the first in its low half, and keeps the high half an odd
+  last one leaves. Each is the one of 32 bits made 16 as the T#'s format says
+  (`image::Texture::narrowed`): of single floats towards zero, of another
+  format to the nearest half float, a whole number held to 16 bits. That is
+  the typed buffer loads' rule (step 103) but for two values of a 16-bit
+  normalized channel, 65455 and 65519, which give one half float more here.
+  How the console rounds is assumed, which the count of every image access as
+  approximate (`Hatch::ShaderApproximate`) covers.
 - **The other accesses** (§12.4 step 84). `image_sample_lz`,
   `image_gather4_lz`, `image_load` and `image_store` go through the same
   passes, lists and refusals, and look at no footprint. The sample blends
@@ -10838,3 +10849,36 @@ compute, and drawn from what the waves exported.
      `survey:` lines but in the forms left out; what those programs stop at
      next; and the count of the stop `a read of an LDS dword no wave wrote`,
      which should stay 0.
+
+120. Built, the image reads that steps 84 to 114 left out and run 82's survey
+     holds, all in compute shaders: `image_gather4_lz_o` (55 times in 6
+     shaders), a gather of an image array (7 in at most 5), and the reads of
+     16-bit results, `d16` (`image_sample_lz` 28 times, `image_load` 18 and
+     `image_sample_l` 9, in at most 10, 6 and 3 shaders). The rules are in
+     §11.10.
+
+     `d16` now runs on every sample, gather, compare and load, and the gathers
+     on 2D images and arrays. No switch, no new hatch and no new way to bind an
+     image. The text of a program without these changes only where it has an
+     image: the filter helpers take an offset, a gather is written as a depth
+     compare is, and its helper comes with each 2D and array shape the program
+     reads.
+
+     Left out, and refused by name as before: a store of 16-bit data, the
+     other gathers, and a gather of a cube. `image_gather4_l` and its form with
+     an offset still give the assumed far depth of step 24.
+
+     **Proof:** unit tests without the game: each access's words against an
+     assembler's; the texels of every offset in both address modes, for
+     coordinates far outside the image too, against whole-number arithmetic;
+     offsets that differ from lane to lane, beside 16-bit coordinates and in
+     an array; the layer of a gather; two results to a register and the half
+     that is kept; each format's rounding, a tie too; and the refusals. On a
+     software adapter in a container, waves of 64 and of 32 lanes leave the
+     interpreter's bits for each of these reads, and a read of 16 bits for an
+     image of single floats too. Each rule was seen failing when taken out, on
+     both sides. Not yet run on WARP. Not run in the game or on a real card.
+
+     **To read from the next run:** no `image_gather4_lz_o`, and no image read
+     with `d16`, may be left in the `survey:` lines; and what those programs
+     stop at next.

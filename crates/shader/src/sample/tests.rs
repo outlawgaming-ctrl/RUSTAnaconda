@@ -526,6 +526,9 @@ const SAMPLE_LZ: [u32; 2] = [0xf09c_0f08, 0x0081_0402];
 const SAMPLE_L: [u32; 2] = [0xf090_0f08, 0x0081_0402];
 /// `image_gather4_lz v[4:7], v[2:3], s[4:11], s[16:19] dmask:0x1`.
 const GATHER_LZ: [u32; 2] = [0xf11c_0108, 0x0081_0402];
+/// `image_gather4_lz_o v[4:7], v[2:4], s[4:11], s[16:19] dmask:0x1`: the
+/// offsets are in v2.
+const GATHER_LZ_O: [u32; 2] = [0xf15c_0108, 0x0081_0402];
 /// `image_sample_c_lz v4, v[2:4], s[4:11], s[16:19] dmask:0x1`: the reference
 /// is in v2.
 const COMPARE_LZ: [u32; 2] = [0xf0bc_0108, 0x0081_0402];
@@ -598,6 +601,36 @@ fn each_access_declares_its_image_read_or_stored_to_and_is_counted() {
     for access in [&SAMPLE[..], &SAMPLE_B] {
         assert!(refusals(&accessing(access)).contains(&LOD_FROM_QUAD));
     }
+}
+
+/// What this proves (§12.4 step 120): a read of 16 bits a result takes its
+/// rounding from its T#, packs two to a VGPR and brings its helper once, and
+/// no other read does; and the offsets of a gather are the signed six bits of
+/// each of its first address's two low bytes, which go to its taps.
+#[test]
+fn a_read_of_16_bits_rounds_by_its_format_and_a_gather_moves_by_its_offsets() {
+    let helper = "uint image_narrowed(uint at, uint value)";
+    for (access, registers) in [(LOAD, 2), (SAMPLE_LZ, 2), (GATHER_LZ, 2), (COMPARE_LZ, 1)] {
+        let whole = accessing(&access);
+        assert!(!whole.hlsl().contains(helper));
+        let narrow = [access[0], access[1] | 1 << 31];
+        let text = accessing(&in_turn(&[(0x20, narrow), (0x40, narrow)])).program;
+        assert_eq!(text.matches(helper).count(), 1);
+        let written = |reg: u32| {
+            text.contains(&format!(
+                "lane_loaded[{}u + lane] = image_narrowed(4u, bits.",
+                reg * 64
+            ))
+        };
+        assert_eq!(
+            (0..4).filter(|reg| written(*reg)).count(),
+            registers,
+            "{text}"
+        );
+    }
+    // v2 holds the offsets, v3 and v4 the coordinates.
+    let text = accessing(&GATHER_LZ_O).program;
+    assert!(text.contains("<< 26u) >> 26u, int(") && text.contains("<< 18u) >> 26u)"));
 }
 
 /// What this proves: the size of an image is its T#'s alone, so no image is

@@ -9,7 +9,7 @@ use anaconda_wave::store::ATOMIC_RETURN;
 /// The accesses, each of the coordinates in v0, v1 and v2 that its shape has,
 /// but where its name says otherwise, a level in v3, its data from v4 on. Of
 /// 16-bit coordinates the first two are in v0 and the third in v3's low half.
-const ACCESSED: [(Shape, Access); 26] = [
+const ACCESSED: [(Shape, Access); 27] = [
     (
         Shape::Plane,
         Access {
@@ -36,6 +36,13 @@ const ACCESSED: [(Shape, Access); 26] = [
         Access {
             name: "image_load_mip v4, [v0, v1, v3] dmask:0x1 unorm",
             words: &[0xf004_110a, 0x0002_0400, 0x0000_0301],
+        },
+    ),
+    (
+        Shape::Plane,
+        Access {
+            name: "image_load v[4:5], v[0:1] dmask:0xf unorm d16",
+            words: &[0xf000_1f08, 0x8002_0400],
         },
     ),
     (

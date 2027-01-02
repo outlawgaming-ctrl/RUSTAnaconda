@@ -15,6 +15,10 @@ const COMPARE_ARRAY: Line = (
     "image_sample_c_lz v4, v[0:3], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D_ARRAY",
     &[0xf0bc0128, 0x00820400],
 );
+const COMPARE_D16: Line = (
+    "image_sample_c_lz v4, v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D d16",
+    &[0xf0bc0108, 0x80820400],
+);
 
 /// `SQ_TEX_DEPTH_COMPARE_*`, in order.
 const NEVER: u32 = 0;
@@ -308,4 +312,17 @@ fn each_compare_refusal_is_at_its_edge() {
     let mut nan = wave();
     nan.set_vgpr(0, 0, f32::NAN.to_bits());
     assert_eq!(sampled(nan, COMPARE), Ok(0.0));
+}
+
+#[test]
+fn a_blend_of_compares_of_16_bits_is_rounded_as_its_format_is() {
+    // The reference is less than three of the four texels, whose weight is
+    // 1 - (179 / 256)^2: 1046.7 of the 2048ths a half float holds there.
+    let [u, v] = middle(1, 0, 0.3);
+    for (format, want) in [(SINGLE, 0x3816), (UNORM_16, 0x3817)] {
+        let mut wave = shadow(format, false, comparing(LESS, true), |_| [1.5 / 64.0, u, v]);
+        run(&mut wave, COMPARE_D16).unwrap();
+        let kept = UNTOUCHED & 0xffff_0000;
+        assert_eq!(wave.vgpr(4, 0), want | kept, "{format}");
+    }
 }

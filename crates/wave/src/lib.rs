@@ -30,8 +30,8 @@
 //! `v_rsq_f32`, the reciprocal of the rounded root, and the last four,
 //! within 0.51 units in the last place; [`float::Basis`]); and those with an
 //! output modifier, which assume the mode lets it apply ([`float::Output`]).
-//! So is a typed buffer load of 16 bits a result, whose rounding or clamp
-//! is assumed ([`memory::Typed::narrowed`]).
+//! So is a typed buffer load or an image read of 16 bits a result, whose
+//! rounding or clamp is assumed ([`memory::Typed::narrowed`], [`image`]).
 //!
 //! It runs the instructions around the wave operations: the scalar ALU and
 //! compares on 32- and 64-bit values, program control, jumps and calls
@@ -69,8 +69,8 @@
 //! ([`memory`]), the stores `buffer_store_dword` to `x4` and the 32-bit
 //! buffer atomics in a wave given writable memory ([`store`]), the
 //! `image_sample`, `image_sample_b`, `image_sample_l`, `image_sample_lz`,
-//! `image_sample_c_lz`, `image_gather4_lz`, `image_load` and
-//! `image_load_mip` of an image the wave is given, its `image_store` and the
+//! `image_sample_c_lz`, `image_gather4_lz`, `image_gather4_lz_o`,
+//! `image_load` and `image_load_mip` of an image the wave is given, its `image_store` and the
 //! nine `image_atomic_*` of whole numbers ([`store::Atomic`]) in a wave given
 //! writable memory, an `image_get_resinfo` of a T#, and an `image_gather4_l`
 //! or `_l_o` in a wave given its assumed result ([`image`]), and SDWA but on

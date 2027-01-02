@@ -1050,7 +1050,7 @@ pub fn check_shapes(wave: Wave, run: &mut Run) {
 }
 
 /// The depth compares, as [`SHAPED`]: each with its reference in v3.
-pub const COMPARES: [(Shape, Access); 2] = [
+pub const COMPARES: [(Shape, Access); 3] = [
     (
         Shape::Plane,
         Access {
@@ -1063,6 +1063,13 @@ pub const COMPARES: [(Shape, Access); 2] = [
         Access {
             name: "image_sample_c_lz v4, [v3, v0, v1, v2] dmask:0x1 2D_ARRAY",
             words: &[0xf0bc_012a, 0x0082_0403, 0x0002_0100],
+        },
+    ),
+    (
+        Shape::Plane,
+        Access {
+            name: "image_sample_c_lz v4, [v3, v0, v1] dmask:0x1 d16",
+            words: &[0xf0bc_010a, 0x8082_0403, 0x0000_0100],
         },
     ),
 ];

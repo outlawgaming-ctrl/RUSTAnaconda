@@ -1098,7 +1098,7 @@ pub(crate) fn typed_named(table: &[(&str, u8)], name: &str) -> Option<(u8, bool)
 }
 
 /// The VGPRs `values` dwords take, or with `d16` as many of 16 bits.
-pub(crate) fn registers(values: u8, d16: bool) -> u8 {
+pub fn registers(values: u8, d16: bool) -> u8 {
     match d16 {
         true => values.div_ceil(D16_VALUES),
         false => values,
