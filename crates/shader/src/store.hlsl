@@ -1,8 +1,9 @@
 
 // A typed store's helpers (anaconda_wave::store, Wave64::typed_targets
 // and typed_write), added after the prelude to a program lowered with
-// writable memory the first time one of its instructions is a typed
-// store. They write through memory_merge (compute.rs, written_memory).
+// writable memory, or to a pixel's that stores, the first time one of its
+// instructions is a typed store. They write through memory_merge
+// (compute.rs).
 
 // The bits each channel, of `bits` bits, stores of `data` as `number`, with
 // `held` whether field_channels gives `data` back from them

@@ -1,10 +1,11 @@
 //! Host textures of the textures whose bytes the title puts at an address
 //! itself, read from its files or written by its own code
 //! (docs/shader-draw-form.md §12.4 steps 89 and 139). Only then does it make a
-//! view there, and nothing on the host writes them. So the run of mip levels
-//! and of slices a T# names is loaded when it is first named: each level's
-//! bytes read by the CPU and put in rows ([`Order`]) in one piece of a
-//! staging ring, and copied into a texture of those alone.
+//! view there. What the host draws, stores or copies into a texture there does
+//! not reach them (step 139); a buffer store does, and no load waits for it.
+//! So the run of mip levels and of slices a T# names is loaded when it is
+//! first named: each level's bytes read by the CPU and put in rows ([`Order`])
+//! in one piece of a staging ring, and copied into a texture of those alone.
 //!
 //! The copy is queue work of its own ([`Queue::in_order`]), sent before the
 //! first list that names the texture is, so it runs before that list and

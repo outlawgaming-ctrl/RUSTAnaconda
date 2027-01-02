@@ -7886,8 +7886,8 @@ sample, and for a log line worded anew.
     KB of other cases that compile to as much, rounded up): eight of
     them share, and 35 come to 46,880 bytes. Typed loads are not
     weighed: the programs that hold most of them came to 384 KB or less.
-    Since steps 119 and 137 the function is called once and a store or a load
-    adds 6 to 9 KB. The constant is `TYPED_CASE_BYTES`. A store in the
+    Since steps 119 and 137 a compute program calls the function once and a
+    store or a load adds 6 to 9 KB. The constant is `TYPED_CASE_BYTES`. A store in the
     descriptor's format counts twice, so that four share, and a load in the
     descriptor's format counts once. They count so for whole waves alone: in a
     vertex's or pixel's lane, which pays for sharing in indexed temporaries,
@@ -11150,8 +11150,9 @@ sample, and for a log line worded anew.
      four copies of its body. The values are made from the channels' bits, and
      the bits from the values, four at once and in one way for every format
      (`field_channels`, `fields_stored`). A store's lanes are checked and then
-     written by two turns of one loop, so its function is called once. A
-     format's facts hold the bits of each channel, and a number of at most 16
+     written by two turns of one loop, so its function is called once; a pixel's
+     (step 138) is checked in the case and written in its commit, by a call
+     each. A format's facts hold the bits of each channel, and a number of at most 16
      bits is made a float by one conversion, which is exact; the rest is
      arithmetic on integers, as before. A channel moves to and from its byte
      by constant shifts, as before, since WARP has read wrong bits by a
@@ -11839,8 +11840,8 @@ sample, and for a log line worded anew.
      counts as it is (`Hatch::PlaceholderTexture`, which every made draw counts
      today). A draw whose shader stops leaves its query not known since step
      136. But an indirect count is not doubted that a refused draw, or a vertex
-     that stopped, was to store: nothing marks what such a store would have
-     written (step 130, "Not followed"), so an old count is read as good, and a
+     or a pixel that stopped, was to store: nothing marks what such a store
+     would have written (step 130, "Not followed"), so an old count is read as good, and a
      query over the mesh dispatch of an old 0 that a barrier ordered is a known
      0.
 
@@ -12213,9 +12214,10 @@ sample, and for a log line worded anew.
      regions (steps 86 and 93), one whose tables, or a buffer its rows name
      below 4 GiB, cannot be given is refused whole, for its memory, also when
      none of its vertices reaches the store. Not followed: what a refused draw
-     or a stopped vertex would have stored; the tables and T#s the host reads
-     as it replays, which are read before a storing draw of the same execute
-     has run; and an argument stored through one view of a pool page and read
+     or a stopped vertex, or since step 138 a stopped pixel, would have stored;
+     the tables, the T#s and the bytes of a texture at an address (step 139)
+     that the host reads as it replays, which are read before a storing draw of
+     the same execute has run; and an argument stored through one view of a pool page and read
      through another, as with a dispatch's. The survey (§10) still lists the
      store among what stops a vertex program, and the draw's entry line says
      `stores`, or why the store was not followed.
@@ -12592,9 +12594,9 @@ sample, and for a log line worded anew.
      again. The `query resolve` line says how many of its results were not
      known for a stop. No switch, and no new hatch.
 
-     **What stays:** an indirect count that a refused draw, or a vertex that
-     stopped, was to store is not doubted for a query over its mesh dispatch,
-     as step 126 says. And a draw that stops in a pixel or a triangle the query
+     **What stays:** an indirect count that a refused draw, or a vertex or a
+     pixel that stopped, was to store is not doubted for a query over its mesh
+     dispatch, as step 126 says. And a draw that stops in a pixel or a triangle the query
      would not have counted leaves it not known too.
 
      **Proof:** unit tests without the game: a sum with a stop in any of its
@@ -12619,8 +12621,8 @@ sample, and for a log line worded anew.
      say were not known for a shader stop, beside those counted and those 0. If
      they are most of them, few objects are hidden for a count of ours, and the
      stops to fix first are those of the queries' draws: the lines `stopped at`
-     of their descriptions, and `what its vertices store to is not given` (step
-     130).
+     of their descriptions, and `what its vertices store to is not given` or
+     `what its pixels store to is not given` (steps 130 and 138).
 
 137. Built, entries that DXC compiles two to sixty times as fast. Some of
      the scene's programs are long, and each is compiled once, on this machine
