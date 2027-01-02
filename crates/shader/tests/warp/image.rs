@@ -22,13 +22,15 @@ use anaconda_shader::{
     give_images, images_read, lower_compute, Region, IMAGES_READ, IMAGES_STORED, PROFILE,
 };
 use anaconda_wave::fetch::{unorm8, UNORM8_MAX};
-use anaconda_wave::image::{null_shape, Image, Shape, Texture, CHANNELS, STORED_FORMATS};
+use anaconda_wave::image::{
+    null_shape, Image, Shape, Texture, CHANNELS, FORMAT_8_8_8_8_UINT, STORED_FORMATS,
+};
 use anaconda_wave::{Wave64, LANES};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 /// What each channel of a texel holds of a level or a layer before the first
-/// an image's T# names. No image here has one of four such channels.
+/// an image's T# names. No image here has one of such channels alone.
 const BEFORE: u8 = 0x55;
 
 /// A texel of `t`'s image that is of none it names.
@@ -50,17 +52,17 @@ fn layers_before(t: &Texture, level: u32) -> Vec<[u32; CHANNELS]> {
 }
 
 /// A format that holds the bits of `t`'s `texels` as the interpreter has
-/// them, and those bits: four floats, or the one whole number of 32 bits.
+/// them, and those bits: four floats, or the one whole number of 32 bits, or
+/// four.
 fn held(t: &Texture, texels: &[[u32; CHANNELS]]) -> (DXGI_FORMAT, Vec<u32>) {
+    let whole = texels.as_flattened();
     match t.integers() {
+        true if t.format == FORMAT_8_8_8_8_UINT => (DXGI_FORMAT_R32G32B32A32_UINT, whole.to_vec()),
         true => (
             DXGI_FORMAT_R32_UINT,
             texels.iter().map(|texel| texel[0]).collect(),
         ),
-        false => (
-            DXGI_FORMAT_R32G32B32A32_FLOAT,
-            texels.as_flattened().to_vec(),
-        ),
+        false => (DXGI_FORMAT_R32G32B32A32_FLOAT, whole.to_vec()),
     }
 }
 

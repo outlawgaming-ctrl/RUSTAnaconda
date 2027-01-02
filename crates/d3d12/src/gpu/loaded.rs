@@ -1,10 +1,10 @@
-//! Host textures of the title's streamed textures (docs/shader-draw-form.md
-//! §12.4 step 89). The title reads their bytes from its files into their own
-//! memory, in the console's order, and only then makes a view at their
-//! address; nothing on the host writes them. So the run of mip levels a T#
-//! names is loaded when it is first named: each level's bytes read by the
-//! CPU and put in rows ([`Order`]) in one piece of a staging ring, and
-//! copied into a texture of as many levels.
+//! Host textures of the textures whose bytes the title puts at an address
+//! itself, read from its files or written by its own code
+//! (docs/shader-draw-form.md §12.4 steps 89 and 139). Only then does it make a
+//! view there, and nothing on the host writes them. So the run of mip levels
+//! and of slices a T# names is loaded when it is first named: each level's
+//! bytes read by the CPU and put in rows ([`Order`]) in one piece of a
+//! staging ring, and copied into a texture of those alone.
 //!
 //! The copy is queue work of its own ([`Queue::in_order`]), sent before the
 //! first list that names the texture is, so it runs before that list and
@@ -15,9 +15,10 @@
 //! Nothing watches the title's bytes after a load. The title makes its view
 //! again after each streaming change, so a load is kept until then, and a
 //! loaded texture is never written again: a list may still read it. What is
-//! assumed, that the order is the one the vendor's library gives and that
-//! bytes do not change between two views, is counted for each draw and
-//! dispatch that reads one (`Hatch::TextureLoadAssumed`).
+//! assumed, that tiled bytes lie in the order the vendor's library gives and
+//! rows where the host's own answers put them, and that bytes do not change
+//! between two views, is counted for each draw and dispatch that reads one
+//! (`Hatch::TextureLoadAssumed`).
 //!
 //! The staging ring and the textures sit in no budget (`ANACONDA_VRAM_MIB`
 //! or the adapter's).
@@ -46,9 +47,10 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
-/// Bytes of the staging ring, and so the most one run of levels takes: the
-/// full chain of a 4096 by 4096 texture of 16-byte blocks is the largest
-/// expected, of 21.3 MiB. A larger run is refused by name.
+/// Bytes of the staging ring, and so the most one run of levels and slices
+/// takes: the full chain of one slice of 4096 by 4096 texels in 16-byte
+/// blocks is the largest expected, of 21.3 MiB. A larger run is refused by
+/// name, as that of a cube of 2048 by 2048 such texels is, of 32.02 MiB.
 // Proposed, not measured: read the waits in the totals line of the first
 // run that loads (rule 19).
 pub(super) const STAGING_BYTES: u64 = 32 << 20;
@@ -56,19 +58,20 @@ pub(super) const STAGING_BYTES: u64 = 32 << 20;
 // Proposed, not measured, as above.
 pub(super) const HELD_BYTES_MOST: u64 = 2 << 30;
 
-/// A run of mip levels of the texture described so: its first, and how
-/// many, at least one.
+/// Runs of mip levels and of slices of the texture described so, each level
+/// of each slice: of each run the first, and how many, at least one.
 // shortcut: a run inside one loaded is loaded again into a texture of its
 // own; give a view of the larger one once a run shows the title's T#s
 // overlap so.
-pub(super) type Levels = (Description, u32, u32);
+pub(super) type Levels = (Description, [u32; 2], [u32; 2]);
 
-/// A level of a [`Plan`]: its number, where its elements lie in title memory,
-/// and where its rows do in the staged piece.
-type PlannedLevel = (u32, Order, D3D12_PLACED_SUBRESOURCE_FOOTPRINT);
+/// A level of one slice in a [`Plan`]: its number and its slice's, where its
+/// elements lie in title memory, and where its rows do in the staged piece.
+type PlannedLevel = ([u32; 2], Order, D3D12_PLACED_SUBRESOURCE_FOOTPRINT);
 
 /// How a run of levels is loaded.
 struct Plan {
+    /// In D3D12's order: a slice's levels together, slice after slice.
     levels: Vec<PlannedLevel>,
     /// The bytes of the staged piece that holds all their rows.
     staged: u64,
@@ -78,10 +81,13 @@ struct Plan {
 }
 
 impl Plan {
-    /// That of `count` levels from `first` on, or why they cannot be loaded.
-    fn of((desc, first, count): Levels) -> Result<Plan, String> {
-        let orders = (first..first + count)
-            .map(|level| Order::of(&desc, level).map_err(|why| why.to_string()))
+    /// That of `count` levels from `first` on of each of `slices` slices from
+    /// `slice` on, or why they cannot be loaded.
+    fn of((desc, [first, count], [slice, slices]): Levels) -> Result<Plan, String> {
+        let numbers = (slice..slice + slices)
+            .flat_map(|slice| (first..first + count).map(move |level| [level, slice]));
+        let orders = (numbers.clone())
+            .map(|[level, slice]| Order::of(&desc, level, slice).map_err(|why| why.to_string()))
             .collect::<Result<Vec<_>, _>>()?;
         // The texels of an element's side.
         let element = match texel(desc.format) {
@@ -120,13 +126,13 @@ impl Plan {
             }
         };
         Ok(Plan {
-            levels: (first..)
-                .zip(orders)
+            levels: (numbers.zip(orders))
                 .zip(rows)
-                .map(|((level, order), rows)| (level, order, placed(level, rows)))
+                .map(|((number, order), rows)| (number, order, placed(number[0], rows)))
                 .collect(),
             staged,
             texture: D3D12_RESOURCE_DESC {
+                DepthOrArraySize: slices as u16,
                 MipLevels: count as u16,
                 ..texture_desc(width, height, format, D3D12_RESOURCE_FLAG_NONE)
             },
@@ -135,7 +141,7 @@ impl Plan {
     }
 }
 
-/// The host texture of a run of levels.
+/// The host texture of [`Levels`].
 struct Loaded {
     texture: ID3D12Resource,
     /// The device memory it takes.
@@ -159,7 +165,7 @@ struct At {
 #[derive(Default)]
 struct Totals {
     loads: u64,
-    /// The mip levels of all textures loaded.
+    /// The mip levels of all textures loaded, of each slice.
     levels: u64,
     /// The device memory of all textures loaded.
     bytes: u64,
@@ -233,7 +239,8 @@ impl LoadedTextures {
     ) -> Result<ID3D12Resource, String> {
         let at = self.at.entry(address).or_default();
         if at.views != views {
-            // No T# names their bytes any more, whatever levels it is of.
+            // Their bytes may have changed since, whatever this view is of. An
+            // older T# still in use loads its run again.
             let old: Vec<Loaded> = at.runs.drain(..).map(|(_, old)| old).collect();
             at.views = views;
             self.totals.replaced += old.len() as u64;
@@ -246,7 +253,7 @@ impl LoadedTextures {
         let loaded = self.load(address, levels)?;
         let texture = loaded.texture.clone();
         self.totals.loads += 1;
-        self.totals.levels += u64::from(levels.2);
+        self.totals.levels += levels.1[1] as u64 * levels.2[1] as u64;
         self.totals.bytes += loaded.bytes;
         self.totals.time += started.elapsed();
         self.held += loaded.bytes;
@@ -263,9 +270,11 @@ impl LoadedTextures {
     fn load(&mut self, address: u64, levels: Levels) -> Result<Loaded, String> {
         let plan = Plan::of(levels)?;
         let bytes_of = |order: &Order| (address + order.start(), order.bytes());
-        let unreadable = |&(level, ref order, _): &PlannedLevel| {
+        let unreadable = |&([level, slice], ref order, _): &PlannedLevel| {
             let (at, bytes) = bytes_of(order);
-            format!("not all {bytes:#x} bytes of its level {level} at {at:#x} are readable")
+            format!(
+                "not all {bytes:#x} bytes of its level {level} of slice {slice} at {at:#x} are readable"
+            )
         };
         // Asked before anything is made, as each draw tries again; the pages
         // may still go before they are read.
@@ -368,7 +377,7 @@ impl LoadedTextures {
         // and the ring live until it has run this (`let_go`, `drop`).
         unsafe {
             list.open()?;
-            for (level, &(.., rows)) in (0..).zip(levels) {
+            for (subresource, &(.., rows)) in (0..).zip(levels) {
                 let rows = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                     Offset: offset + rows.Offset,
                     ..rows
@@ -376,7 +385,7 @@ impl LoadedTextures {
                 copy_level(
                     list.recording(),
                     (&staging.resource, rows),
-                    (texture, level),
+                    (texture, subresource),
                 );
             }
             list.recording().ResourceBarrier(&[transition(
@@ -496,6 +505,9 @@ mod tests {
     /// A width whose rows are no multiple of a copy's row pitch.
     const WIDTH: u32 = 300;
 
+    /// The slices of [`Levels`] of a texture that is no array.
+    const ONE_SLICE: [u32; 2] = [0, 1];
+
     /// The console's mode of 64 KiB tiles, as a description names it.
     const TILED: u32 = 0x10a;
     const TILE_BYTES: u64 = 1 << 16;
@@ -608,21 +620,21 @@ mod tests {
         };
         fill(memory.bytes(), 1);
         let before = memory.bytes()[..bytes + bytes_1].to_vec();
-        let first = loads.levels(at, (desc, 0, 2), 1).unwrap();
+        let first = loads.levels(at, (desc, [0, 2], ONE_SLICE), 1).unwrap();
         fill(memory.bytes(), 2);
-        let again = loads.levels(at, (desc, 0, 2), 1).unwrap();
+        let again = loads.levels(at, (desc, [0, 2], ONE_SLICE), 1).unwrap();
         assert_eq!(again, first, "no view since");
         assert!(both(&first) == before);
 
-        let second = loads.levels(at, (desc, 1, 1), 2).unwrap();
+        let second = loads.levels(at, (desc, [1, 1], ONE_SLICE), 2).unwrap();
         assert!(texels(&gpu, &second, 0) == memory.bytes()[bytes..][..bytes_1]);
         assert_eq!((loads.at[&at].runs.len(), loads.retired.len()), (1, 1));
         let placed = u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
         assert_eq!(loads.held, placed, "what one small texture takes");
-        let third = loads.levels(at, (desc, 0, 2), 2).unwrap();
+        let third = loads.levels(at, (desc, [0, 2], ONE_SLICE), 2).unwrap();
         assert!(both(&third) == memory.bytes()[..bytes + bytes_1]);
         assert!(both(&first) == before, "never written again");
-        let alone = loads.levels(at, (desc, 0, 1), 2).unwrap();
+        let alone = loads.levels(at, (desc, [0, 1], ONE_SLICE), 2).unwrap();
         assert_ne!(alone, third, "of one level alone");
         assert_eq!((loads.at[&at].runs.len(), loads.retired.len()), (3, 1));
         assert_eq!((loads.totals.loads, loads.totals.levels), (4, 6));
@@ -630,44 +642,62 @@ mod tests {
         assert_eq!(loads.retired.len(), 0);
     }
 
-    /// What this proves (docs/shader-draw-form.md §12.4, 90): each level of a
-    /// loaded chain holds the title's texels of that level, from level 0 and
-    /// from a later one on, in rows and in the console's tiles, whose small
-    /// levels share the mip tail; of a block format also those smaller than a
-    /// block, which D3D12 asks of no level but the first to be of whole ones.
+    /// What this proves (docs/shader-draw-form.md §12.4, 90 and 139): each
+    /// level of a loaded chain holds the title's texels of that level, from
+    /// level 0 and from a later one on, in rows and in the console's tiles,
+    /// whose small levels share the mip tail; of a block format also those
+    /// smaller than a block, which D3D12 asks of no level but the first to be
+    /// of whole ones; and of an array each slice from the first loaded on
+    /// holds its own.
     #[test]
     fn each_level_of_a_loaded_chain_holds_its_own_texels() {
         let gpu = Arc::new(require_gpu!(warp()));
         let mut loads = loads(&gpu, 1 << 20, u64::MAX);
-        let mut memory = HostPages::new(2).unwrap();
+        let mut memory = HostPages::new(6).unwrap();
         fill(memory.bytes(), 1);
         let at = memory.at() as u64;
         let tiled = Description {
             layout: TILED,
             ..rows_of(BC7, 256, 128)
         };
-        for (desc, firsts) in [
-            (rows_of(RGBA8, WIDTH, 5), [0, 2]),
-            (rows_of(BC1, 24, 8), [0, 1]),
+        let array = |desc| Description {
+            depth_or_array: 3,
+            ..desc
+        };
+        let mut counted = 0;
+        for (desc, firsts, [slice, slices]) in [
+            (rows_of(RGBA8, WIDTH, 5), [0, 2], ONE_SLICE),
+            (rows_of(BC1, 24, 8), [0, 1], ONE_SLICE),
             // Level 0 has a tile of its own, the rest the tail.
-            (tiled, [0, 4]),
+            (tiled, [0, 4], ONE_SLICE),
+            (array(rows_of(RGBA8, WIDTH, 5)), [0, 2], [0, 3]),
+            (array(tiled), [0, 4], [1, 2]),
         ] {
             let (desc, levels) = full_chain(desc);
             for first in firsts {
                 let count = levels - first;
-                let texture = loads.levels(at, (desc, first, count), 1).unwrap();
+                let run = (desc, [first, count], [slice, slices]);
+                let texture = loads.levels(at, run, 1).unwrap();
+                counted += u64::from(count * slices);
+                assert_eq!(loads.totals.levels, counted, "each slice's");
                 // SAFETY: a live texture.
                 let made = unsafe { texture.GetDesc() };
-                let of_first = (desc.width >> first, count);
-                assert_eq!((made.Width, made.MipLevels.into()), of_first);
-                for level in first..levels {
-                    let order = Order::of(&desc, level).unwrap();
+                let of_first = (desc.width >> first, count, slices);
+                let levels_made = (made.MipLevels.into(), made.DepthOrArraySize.into());
+                assert_eq!((made.Width, levels_made.0, levels_made.1), of_first);
+                for (layer, level) in
+                    (0..slices).flat_map(|n| (first..levels).map(move |level| (n, level)))
+                {
+                    let order = Order::of(&desc, level, slice + layer).unwrap();
                     let row = order.row_bytes() as usize;
                     let mut want = vec![0; row * order.row_count() as usize];
                     let title = &memory.bytes()[order.start() as usize..];
                     order.to_rows(title, &mut want, row).unwrap();
-                    let got = texels(&gpu, &texture, level - first);
-                    assert!(got == want, "level {level} from {first} of {desc:?}");
+                    let got = texels(&gpu, &texture, level - first + layer * count);
+                    assert!(
+                        got == want,
+                        "level {level} from {first} of slice {layer} from {slice} of {desc:?}"
+                    );
                 }
             }
         }
@@ -682,11 +712,11 @@ mod tests {
         let gpu = require_gpu!(warp());
         let plan_of = |desc| {
             let (desc, levels) = full_chain(desc);
-            Plan::of((desc, 0, levels)).unwrap()
+            Plan::of((desc, [0, levels], ONE_SLICE)).unwrap()
         };
         for desc in [rows_of(RGBA8, WIDTH, 5), rows_of(BC7, 256, 128)] {
             let plan = plan_of(desc);
-            for (level, _, rows) in &plan.levels {
+            for ([level, _], _, rows) in &plan.levels {
                 let (placed, ..) = rows_of_level(&gpu, &plan.texture, *level);
                 assert_eq!(rows.Footprint, placed.Footprint, "level {level}");
                 assert_eq!(rows.Offset % PLACEMENT_ALIGN, 0, "level {level}");
@@ -730,7 +760,7 @@ mod tests {
         let at = memory.at() as u64;
         let level = |loads: &mut LoadedTextures, n: usize, views: u64| {
             let desc = rows_of(RGBA8, SIDE, SIDE);
-            loads.levels(at + (n * BYTES) as u64, (desc, 0, 1), views)
+            loads.levels(at + (n * BYTES) as u64, (desc, [0, 1], ONE_SLICE), views)
         };
         let gate = Gate::close(&gpu);
         let a = level(&mut loads, 0, 1).unwrap();
@@ -777,15 +807,15 @@ mod tests {
             unsafe { VirtualProtect(level_1 as *const _, 1, to, &mut old) }.unwrap();
             old
         };
-        let whole = (chain, 0, levels);
+        let whole = (chain, [0, levels], ONE_SLICE);
         let old = protect(PAGE_NOACCESS);
         let said = loads.levels(level_1 - ring, whole, 1).unwrap_err();
         protect(old);
-        assert!(said.contains("its level 1 at"), "{said}");
+        assert!(said.contains("its level 1 of slice 0 at"), "{said}");
         assert!(said.contains("readable"), "{said}");
         assert!(loads.staging.is_none(), "asked before anything is made");
         let blocks = full_chain(rows_of(BC1, SIDE, SIDE)).0;
-        let alone = |desc| (desc, 0, 1);
+        let alone = |desc| (desc, [0, 1], ONE_SLICE);
         let too_many = Description {
             mips: levels as u16 + 1,
             ..rows_of(RGBA8, SIDE / 2, SIDE / 2)
@@ -796,12 +826,16 @@ mod tests {
             (alone(rows_of(BC1, SIDE, SIDE - 2)), "whole blocks"),
             (alone(rows_of(BC1, SIDE - 2, SIDE)), "whole blocks"),
             (
-                (blocks, 6, 1),
+                (blocks, [6, 1], ONE_SLICE),
                 "its level 6 of 2x2 texels is not whole blocks",
             ),
-            ((chain, 7, 2), "level 8 of a texture of 8 levels"),
+            (
+                (chain, [7, 2], ONE_SLICE),
+                "level 8 of a texture of 8 levels",
+            ),
+            ((chain, [0, 1], [0, 2]), "slice 1 of a texture of 1 slices"),
             (alone(rows_of(0, SIDE, SIDE)), "format 0"),
-            ((too_many, 0, levels + 1), "too many levels"),
+            ((too_many, [0, levels + 1], ONE_SLICE), "too many levels"),
         ];
         for (run, why) in refused {
             for _ in 0..4 {
@@ -838,7 +872,7 @@ mod tests {
         let apart = 0x1000;
         let mut execute = |read: &[u64]| {
             for &n in read {
-                let run = (rows_of(RGBA8, SIDE, SIDE), 0, 1);
+                let run = (rows_of(RGBA8, SIDE, SIDE), [0, 1], ONE_SLICE);
                 loads.levels(at + n * apart, run, 1).unwrap();
             }
             loads.ran();

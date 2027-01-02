@@ -25,6 +25,8 @@ HOLES = {
     "{|}": "",
     "{n}": r"(\d+(?:\.\d+)?)",
     "{some}": r"([1-9]\d*)",
+    # Of milliseconds: ten seconds or more.
+    "{long}": r"(\d{5,})",
     "{time}": r"(\d+ totalling \d+ ms, longest \d+ ms)",
     "{size}": r"([\d.]+ [KM]iB)",
     "{hex}": r"((?:0x)?[0-9a-f]+)",
@@ -402,7 +404,7 @@ ROWS = [
      "compute program {n}: making the host pipeline from ", ()),
     ("77 86", "mesh waves' compute states made", sums,
      "mesh waves: compute state made in {n} ms from {n} bytes", ("ms", "bytes")),
-    ("77", "DXC on the compile workers", last, "DXC {time}, driver ", ("",)),
+    ("77 137", "DXC on the compile workers", last, "DXC {time}, driver ", ("",)),
     ("78", "Rust heap at frame 40 (runs 335, 336, 338: 1120 to 1188 MiB)", last,
      "[measure] memory: {|}frame {=40}{|}, host {_} resident, Rust heap {size}", ("",)),
     ("80", "dispatches first made with a region for a root table", ids,
@@ -439,7 +441,8 @@ ROWS = [
     ("83", "textures made for unordered access too", lines,
      "texture made for {_}{|}, for unordered access too", ()),
     ("83", "textures refused unordered access", by, ", not for unordered access: {why}", ()),
-    ("83 87 89 93 102 107 108 122", "images not given", by, "{=ImageUse} {_} not given: {why}", ()),
+    ("83 87 89 93 102 107 108 122 139", "images not given", by,
+     "{=ImageUse} {_} not given: {why}", ()),
     ("83 87 102 110", "placeholder textures bound", hatch, "{=PlaceholderTexture} {n}", ()),
     ("85", "stops at the half-float interpolation or the 64-bit select", no_stops, STOP,
      ("v_interp_p1ll_f16", "s_cselect_b64")),
@@ -464,11 +467,11 @@ ROWS = [
     ("88", "s_and_saveexec_b32", survey, SURVEY, ("s_and_saveexec_b32",)),
     ("88", "lines of entries with waves of 32 lanes", lines, ", waves of 32 lanes", ()),
     ("88 93", "GPU waits", last, "GPU waits {time}", ("",)),
-    ("89 90 93 108", "textures loaded so far", last,
+    ("89 90 93 108 139", "textures loaded so far", last,
      "textures loaded so far: {n} of {n} levels, {n} MiB in {n} ms; {n} waits for the staging "
      "ring; {n} replaced after a newer view, {n} let go for room; {n} MiB held",
      ("levels", "of", "MiB", "ms", "ring waits", "replaced", "let go", "MiB held")),
-    ("89", "textures loaded on an assumption", hatch, "{=TextureLoadAssumed} {n}", ()),
+    ("89 139", "textures loaded on an assumption", hatch, "{=TextureLoadAssumed} {n}", ()),
     ("89 90 131", "by eye: scrambled blocks in a texture, shimmer, blur on slanted ground, and a "
      "seam between the faces of a cube", by_eye, "", ()),
     ("90 98", "sample footprints assumed", hatch, "{=SampleFootprintAssumed} {n}", ()),
@@ -482,7 +485,7 @@ ROWS = [
     ("93", "pixel stops", stops, STOP, ("pixel ",)),
     ("93 104", "time to find the regions of draws", last, "draw regions {time}", ("",)),
     ("93", "ps_6_0 compiles", sums, "{=ps_6_0} compiled by DXC in {n} ms", ("ms",)),
-    ("93 105", "graphics pipelines: compile and driver", sums,
+    ("93 105 137", "graphics pipelines: compile and driver", sums,
      "host pipeline {_}: compiled in {n} ms ({_} chars), made in {n} ms",
      ("compile ms", "driver ms")),
     ("93 108 111", "a lost device", gone, "GPU device removed at ", ()),
@@ -538,7 +541,7 @@ ROWS = [
     ("105", "their bytes and the wait to ask for them", sums,
      "making its graphics state from {n} bytes, {n} ms after it was asked for",
      ("bytes", "ms")),
-    ("105", "driver time of graphics states", last, "draw driver {time}", ("",)),
+    ("105 137", "driver time of graphics states", last, "draw driver {time}", ("",)),
     ("105", "host memory resident", last, ", host {size} resident", ("",)),
     ("106", "exports to null", survey, SURVEY, ("target 9", "exp null")),
     ("107", "image_sample_c_lz", survey, SURVEY, ("image_sample_c_lz",)),
@@ -580,7 +583,7 @@ ROWS = [
      "view creation by method {=18} not served: {_}refused: {why}", ()),
     ("118", "buffers past the most regions, by that number", forms,
      ": memory: {|}the buffer {_} {|}is not whole in the {n} regions", ()),
-    ("119", "compute pipelines made", sums,
+    ("119 137", "compute pipelines made", sums,
      "compute program {_}: host pipeline made in {n} ms from {n} bytes", ("ms", "bytes")),
     ("120", "image_gather4_lz_o, d16", survey, SURVEY, ("image_gather4_lz_o", "d16")),
     ("121", "doubles, v_swap_b32, packed shifts", survey, SURVEY,
@@ -653,6 +656,11 @@ ROWS = [
      ("learned", "replaced", "not learnable", "tables", "views", "left out", "us", "longest")),
     ("135", "tables whose rows name slots past the read ones", gone,
      "rows name {_}, past the {n} slots read of a table", ()),
+    ("137", "cs_6_0 compiles", sums, "{=cs_6_0} compiled by DXC in {n} ms", ("ms",)),
+    ("137", "cs_6_0 compiles of 10 s or more", sums, "{=cs_6_0} compiled by DXC in {long} ms",
+     ("ms",)),
+    ("139", "views by method 70 not served (run 339: 30)", forms,
+     "view creation by method {=70} not served: {_}refused: {why}", ()),
 ]
 
 
@@ -717,7 +725,7 @@ def heads(facts):
 HEADS = (
     ("129", "the log"),
     ("", "scene from the first mesh dispatch (no log line says the app state)"),
-    ("90 91", "ms a frame"),
+    ("90 91 137", "ms a frame"),
 )
 
 

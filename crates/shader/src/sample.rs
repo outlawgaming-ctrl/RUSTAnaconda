@@ -423,8 +423,8 @@ pub(crate) fn image_text(facts: &ImageFacts) -> String {
         };
         declare("float4", &name, register);
         if image.texels != Texels::Floats {
-            // One channel where it is written, as an atomic runs on no other
-            // and `INTEGER_FORMATS` hold no more.
+            // One channel where it is written: an atomic runs on no other,
+            // and the integer formats of `STORED_FORMATS` hold no more.
             let texel = if image.stored { "uint" } else { "uint4" };
             declare(texel, &integers_name(&name), integers);
         }

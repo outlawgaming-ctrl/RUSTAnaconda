@@ -241,11 +241,11 @@ class Report(unittest.TestCase):
         said = list(read_run.report([self.LOG]))
         self.assertEqual(said[0], "  129 the log: 8 lines, 9 s, 20 frames, with its end lines")
         self.assertTrue(said[1].endswith(": line 2, 1 s, about frame 10"), said[1])
-        self.assertEqual(said[2], "90 91 ms a frame: 100 before the scene, 800 in it")
+        self.assertEqual(said[2], "90 91 137 ms a frame: 100 before the scene, 800 in it")
 
     def test_a_scene_with_no_later_frame_has_no_pace(self):
         said = list(read_run.report([(*self.LOG[:2], END)]))
-        self.assertEqual(said[2], "90 91 ms a frame: 100 before the scene, no frame said in it")
+        self.assertEqual(said[2], "90 91 137 ms a frame: 100 before the scene, no frame said in it")
 
     def test_no_path_and_no_quoted_name_is_printed(self):
         said = "\n".join(read_run.report([self.LOG]))
@@ -368,9 +368,9 @@ def unserved_view(method, refused):
             ["resource 0x50, ", ("refused: {refused}", (refused,))])
 
 
-def compiled_by_dxc(profile):
-    return ("[graphics] {target} compiled by DXC in {} ms ({} chars, {} bytes)", (profile,), 5, 10,
-            20)
+def compiled_by_dxc(profile, took=5):
+    return ("[graphics] {target} compiled by DXC in {} ms ({} chars, {} bytes)", (profile,), took,
+            10, 20)
 
 
 MEMORY = [
@@ -656,6 +656,14 @@ SAMPLES = [
     (("rows name {}, past the {SLOTS_READ_MOST} slots read of a table: those stay unread",
       ("table {parameter} slot {}", 2, 599), 512),
      {"tables whose rows name slots past the read ones": "1 LEFT"}),
+    (compiled_by_dxc("cs_6_0", 9999),
+     {"cs_6_0 compiles": "1 lines: ms 9999, most 9999",
+      "cs_6_0 compiles of 10 s or more": read_run.NO_LINE}),
+    (compiled_by_dxc("cs_6_0", 10000),
+     {"cs_6_0 compiles": "1 lines: ms 10000, most 10000",
+      "cs_6_0 compiles of 10 s or more": "1 lines: ms 10000, most 10000"}),
+    (unserved_view(70, "form not taken"),
+     {"views by method 70 not served (run 339: 30)": "1: 1 x form not taken"}),
     *[(("{h:?} {}\\n", re.findall(r"\w+", template)[0], 3),
        {what: "3 LEFT" if how is read_run.hatch_gone else "3"})
       for _, what, how, template, _ in read_run.ROWS

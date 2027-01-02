@@ -404,16 +404,16 @@ fn a_store_keeps_the_channels_its_format_holds() {
         assert_eq!(named.check_op(ImageOp::Store, Shape::Plane), Err(why));
         assert!(wave.images == before);
     }
-    let (floats, integers) = STORED_FORMATS.split_at(STORED_FORMATS.len() - INTEGER_FORMATS.len());
+    // All but the last, of four channels.
+    let one_channel = &INTEGER_FORMATS[..INTEGER_FORMATS.len() - 1];
+    let (floats, integers) = STORED_FORMATS.split_at(STORED_FORMATS.len() - one_channel.len());
     for (format, _) in floats {
         assert!(KNOWN_FORMATS.contains(format), "{format}");
     }
-    assert!(integers
-        .iter()
-        .map(|(format, _)| *format)
-        .eq(INTEGER_FORMATS));
-    // The known formats no store runs to: 8_8_8_8_SRGB and the blocks.
-    let read_only = [130, 169, 170, 173, 174, 175, 176, 177, 178, 181, 182];
+    assert!(integers.iter().map(|(format, _)| format).eq(one_channel));
+    // The known formats no store runs to: 8_8_8_8_SRGB, 5_9_9_9_FLOAT and the
+    // blocks.
+    let read_only = [130, 132, 169, 170, 173, 174, 175, 176, 177, 178, 181, 182];
     assert_eq!(KNOWN_FORMATS.len(), floats.len() + read_only.len());
     for format in read_only {
         let t = Texture { format, ..t };

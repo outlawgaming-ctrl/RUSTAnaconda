@@ -132,15 +132,16 @@ pub unsafe fn subresource_location(
     }
 }
 
-/// Records a copy of the rows at `placed` in `buffer` over mip level `level`
-/// of `texture`, which is in the copy destination state.
+/// Records a copy of the rows at `placed` in `buffer` over the subresource
+/// numbered `subresource` of `texture`, which is in the copy destination
+/// state.
 ///
 /// # Safety
 /// The list is open, and both resources live until the GPU has run it.
 pub unsafe fn copy_level(
     list: &ID3D12GraphicsCommandList,
     (buffer, placed): (&ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT),
-    (texture, level): (&ID3D12Resource, u32),
+    (texture, subresource): (&ID3D12Resource, u32),
 ) {
     let from = D3D12_TEXTURE_COPY_LOCATION {
         // A borrowed pointer: not released when the location drops.
@@ -150,7 +151,7 @@ pub unsafe fn copy_level(
             PlacedFootprint: placed,
         },
     };
-    let to = subresource_location(texture, level);
+    let to = subresource_location(texture, subresource);
     list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
 }
 
