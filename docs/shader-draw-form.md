@@ -4923,8 +4923,9 @@ compute, and drawn from what the waves exported.
     (`Straddles`; a run showed a buffer of many megabytes whose first
     byte lay in a 64 KiB commit), until step 127, which gives it a region
     for each commit, as far as eight hold it. A held region is one host
-    allocation, and a heap is opened over one whole allocation; a wave region is one
-    buffer at one root UAV, so two allocations cannot be one region.
+    allocation, and a heap is opened over one whole allocation; a wave
+    region is one buffer at one root UAV, so two allocations cannot be one
+    region.
     `XMemMapPhysicalPages` maps each run of consecutive page numbers as
     one view, so one allocation, however long; `XMemMapPhysicalPagesScatter`
     maps one 64 KiB page per view, so each page is its own allocation
@@ -8683,8 +8684,9 @@ compute, and drawn from what the waves exported.
     into none or into one that cannot be (until step 127, any that ran past
     its first commit), or that is past the eight, or one, held or not, that a
     region given for another address would serve. A mesh stage whose rows name
-    a slot past 64 Ki is refused as `LaunchSgprs`. None of the 11 mesh descriptions
-    first made in those four runs is one of these, by their log lines. Whether
+    a slot past 64 Ki is refused as `LaunchSgprs`. None of the 11 mesh
+    descriptions first made in those four runs is one of these, by their log
+    lines. Whether
     a table lands in an earlier region depends on where the title's commits
     lie in a run, so some runs may refuse draws others make; such a draw read
     wrong bytes before.
@@ -11385,8 +11387,9 @@ compute, and drawn from what the waves exported.
      is not opened twice, wherever in the buffer it lies. A held commit is one
      heap and one host buffer, so two of them cannot be one region; the wave
      picks the region dword by dword, and no dword lies in two, as commits
-     start at multiples of 64 KiB. A program that needs more than three regions asks for its
-     wide entry as before (step 46). A buffer of no bytes takes no region.
+     start at multiples of 64 KiB. A program that needs more than three regions
+     asks for its wide entry as before (step 46). A buffer of no bytes takes no
+     region.
 
      A buffer based below 4 GiB is walked too, and each piece of it is checked
      against the regions given before the one that holds it: one of those that
