@@ -1129,8 +1129,10 @@ method is proven.
   host pipeline for a description number, the host view
   behind a title handle, the four buffers of the draw root signature, and
   the host resource behind a title resource object a barrier names
-  (`Resolve::resource`). The resolver promises that resource is in the
-  state the barrier's before-layout maps to; D3D12 does not check it.
+  (`Resolve::resource`). Since step 125 (§12.4) a record moves each
+  subresource from the state the resolver says it is in, and from the one
+  the barrier's before-layout maps to only where the resolver knows none;
+  D3D12 does not check it.
   Every answer defaults to none, and a run uses `Unproven`, which answers
   none, unless `ANACONDA_DRAW_RESOLVE` lists description numbers. Then the
   run uses `DrawResolver` (first-draw PR K, `anaconda_d3d12::gpu::resolve`):
@@ -1141,10 +1143,11 @@ method is proven.
   title resource a target view names, from the resource description the
   view carries, with a descriptor for each view. The texture is the host's
   own (a render target is GPU-owned, §2.3), its earlier contents not
-  carried (`Hatch::PlaceholderTexture`), and is made in the state the
-  title's barriers left the resource in: a barrier on a resource with no
-  texture yet is only noted (`Held::NotYet`), or else in the render target
-  or depth write state. A barrier into the unordered access state is
+  carried (`Hatch::PlaceholderTexture`), and is made in the state its first
+  use needs: render target, depth write or unordered access. A barrier on a
+  resource with no texture yet is only noted (`Held::NotYet`), and the moves
+  to the states noted are owed (`Resolve::owed`) and recorded in the next
+  list. A barrier into the unordered access state is
   refused (`Unresolved::Resource`) where the host texture does not allow it
   (§12.4 step 83: a depth texture, or one whose title description does not).
   One shortcut, refusing rather than guessing: so is a barrier on a title
@@ -5759,7 +5762,8 @@ compute, and drawn from what the waves exported.
     unordered access. A partial record, or one to a layout with no
     host state, is refused `Barrier` unasked as before; a record back
     to the layout the host holds is still taken unasked (since step 125
-    both are handed to the host too). A refused
+    a partial record and one back to that layout are handed to the host
+    too). A refused
     record from undefined no longer replaces the layout first left.
     Read for it: a made host texture always has a noted state, so the
     `Discard` arm cannot fail after `resource` noted the new one.
@@ -8508,9 +8512,9 @@ compute, and drawn from what the waves exported.
     of its 251 calls), which are served since steps 122 and 118;
     block-compressed formats, as no streamed texel reaches a host texture
     yet (ten since step 89); a state per mip level (a barrier on a part of a
-    resource, `Unresolved::Range`); layout 0x1f. A sampled depth texture
-    always counts as a placeholder, as what a draw writes to depth is not
-    kept.
+    resource, `Unresolved::Range`), built in step 125; layout 0x1f. A
+    sampled depth texture always counts as a placeholder, as what a draw
+    writes to depth is not kept.
 
     Proof: unit tested: each format's number, selects and families against
     numbers written out a second time, the plane, the levels at each end,
@@ -11643,7 +11647,8 @@ compute, and drawn from what the waves exported.
      owed is recorded in the next list and before a read-back; a record for
      other counts is refused; a resource of two textures has no state and
      takes none; a slice that no record had named is moved from where its
-     texture started; and only the levels a T# names are asked. Each was seen
+     texture started; and only the levels and the slices a T# names are asked,
+     every face of a cube's. Each was seen
      failing with its rule taken out, the draws and dispatches with every
      partial record refused as before. No such adapter shows a wrong state: it
      draws the same pixels. That each host barrier names the right subresource
@@ -11658,7 +11663,9 @@ compute, and drawn from what the waves exported.
      should be 0. If it is not, the out-of-step lines now end with the range's
      six words and the texture's counts, and show a form not taken here. The
      records made should rise by 143 a frame at least and the draws refused for
-     `Barrier` fall. So should the records refused for it, 526,620 in run 334,
+     `Barrier` fall among the draws not refused `Marked`: steps 81 and 126 let
+     draws reach this check that a mark refused before, so the count by itself
+     may rise. The records refused for it, 526,620 in run 334, should fall
      and `BarrierFromHostState` rise, as one back to the layout before a
      refused one moves from the first count to the second. Then whether the 208
      depth arrays get host textures, and any line `its texture is in state`,
@@ -11835,9 +11842,10 @@ compute, and drawn from what the waves exported.
      past the regions given for it` line, with its reason; the `Memory`
      refusals of those programs, about 497 a frame in run 334 (the total may
      hide the fall: a program that steps 131 to 133 no longer refuse may be
-     refused `Memory` next); the count of list splits, 4 in run 334, which step
-     123 may raise too; the pool chunks kept as `GPU-written`, 65 in run 334,
-     and `ShaderStopped`, which the storing draws of step 130 may raise too.
+     refused `Memory` next); the count of list splits, 4 in run 334, which steps
+     123 and 125 may raise too; the pool chunks kept as `GPU-written`, 65 in
+     run 334, and `ShaderStopped`, which the storing draws of step 130 may
+     raise too.
 
 130. Built, the buffer stores of vertex programs. Run 334 made no host
      pipeline for 449 descriptions whose pixel reads an attribute the vertex

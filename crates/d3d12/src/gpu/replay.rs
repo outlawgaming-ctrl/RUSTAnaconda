@@ -589,11 +589,11 @@ struct ProbedImage {
 
 /// What the host holds for the resource a recorded barrier names.
 pub enum Held {
-    /// The host resource, in the state the barrier's before-layout maps to.
+    /// The host resource, each subresource in the state [`Resolve::states`]
+    /// says.
     Made(ID3D12Resource),
-    /// None yet: the resolver noted the state the barrier leaves and makes
-    /// the resource in it when a view first names it, so there is nothing
-    /// to apply.
+    /// None yet: the resolver noted the states the barrier leaves, and the
+    /// moves to them are [`Resolve::owed`] once a view has the resource made.
     NotYet,
 }
 

@@ -5864,6 +5864,60 @@ pub(super) mod tests {
         }
     }
 
+    /// What this proves (docs/shader-draw-form.md §12.4 step 125): a view is
+    /// given only when each slice it names is in the state the shader needs. A
+    /// cube's names every face, so one face of one level still drawn to has it
+    /// refused, and a view without that face is given.
+    #[test]
+    fn a_cube_is_given_only_when_each_face_is_read() {
+        let gpu = Arc::new(require_gpu!(warp()));
+        let resolver = resolver(&gpu);
+        const R32_FLOAT: u32 = 41;
+        let faces = textured(1, R32_TYPELESS, [6, 2], DEPTH);
+        let view = fixture::depth_desc(fixture::DEPTH_FORMAT, DSV_TEXTURE2DARRAY, 0, 0, 6);
+        assert!(resolver
+            .depth_target(&bound(&faces, TargetKind::Depth, &view))
+            .is_some());
+        let (all, face) = ([0xffff_ffff, 0, 0, 0, 0, 0], [1, 1, 4, 1, 0, 1]);
+        for (parts, after) in [(all, STATE_TEXTURE_READ), (face, STATE_DEPTH_WRITE)] {
+            assert!(made(resolver.resource(&part_to(&faces, parts, after))));
+        }
+        let read = |(dimension, levels, slices)| {
+            let view = shaped_view_desc(R32_FLOAT, Shape::Layers, levels, slices);
+            let view = fixture::with(view, DIMENSION, dimension);
+            let view = TextureView::checked(1, faces.address, &view, &faces.desc).unwrap();
+            let used = (STATE_PIXEL_SHADER_RESOURCE, Shape::Layers);
+            given_as(&resolver, &view, used).map(|image| image.texture.is_some())
+        };
+        // The dimensions of a cube's view and of an array's.
+        let (cube, array) = (9, 5);
+        let holds = [
+            (cube, [0, 2], [0, 0]),
+            (cube, [1, 1], [0, 0]),
+            (array, [1, 1], [3, 2]),
+        ];
+        for view in holds {
+            let refused = read(view).unwrap_err();
+            let why = "at mip level 1 of slice 4";
+            assert!(refused.contains(why), "{view:?}: {refused}");
+        }
+        for view in [
+            (cube, [0, 1], [0, 0]),
+            (array, [1, 1], [0, 4]),
+            (array, [0, 2], [5, 1]),
+        ] {
+            assert_eq!(read(view), Ok(true), "{view:?}");
+        }
+        assert!(made(resolver.resource(&part_to(
+            &faces,
+            face,
+            STATE_TEXTURE_READ
+        ))));
+        for view in holds {
+            assert_eq!(read(view), Ok(true), "{view:?}");
+        }
+    }
+
     /// What this proves (docs/shader-draw-form.md §12.4 step 125): a barrier
     /// recorded for a texture of other counts than the host's, one the title
     /// laid at the same address, is refused and moves nothing; and what one
