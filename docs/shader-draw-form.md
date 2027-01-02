@@ -11178,8 +11178,9 @@ compute, and drawn from what the waves exported.
      that hold them; eight loads that share a function were run there by FXC.
      As the corpus grew and FXC takes longer over it, its tests went from 8
      parts to 12 (16 since the join with the steps after this one), and those
-     of the programs that write from 24 to 40. The tests pass on WARP in
-     Windows CI. Part 7 of the 16 first ran into CI's 300 s there, with no
+     of the programs that write from 24 to 40 (60 since that join, as one of
+     the 40 took 252 s of CI's 300 with no shader compiled before). The tests
+     pass on WARP in Windows CI. Part 7 of the 16 first ran into CI's 300 s there, with no
      shader compiled before: the new programs had moved two of step 121's into
      it that summed fourteen pairs of doubles each, and FXC's time grows with
      the square of the sums in a program. They are now programs of two pairs.
