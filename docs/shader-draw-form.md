@@ -10606,7 +10606,8 @@ compute, and drawn from what the waves exported.
      interpreter's bits over programs that read their data by a scalar load,
      by one from an address in each lane and by one of a buffer, and that
      miss it on each side. Each rule was seen failing when taken out, on
-     both sides. Not yet run on WARP. Not run in the game or on a real card.
+     both sides. The same tests pass on WARP in Windows CI. Not run in the game
+     or on a real card.
 
      **To read from the next run:** no `s_getpc_b64` may be left in the
      `survey:` lines, and what its programs stop at next. An address in a
@@ -10673,7 +10674,8 @@ compute, and drawn from what the waves exported.
      On a software adapter in a container, every program of the corpus leaves
      the interpreter's bits in whole waves and in lanes alone, in waves of
      both rounding modes. Each rule was seen failing when taken out, on both
-     sides. Not yet run on WARP. Not run in the game or on a real card.
+     sides. The same tests pass on WARP in Windows CI. Not run in the game or on
+     a real card.
 
      **To read from the next run:** which of these are left in the `survey:`
      lines, where only `v_add_f16` with DPP and the SDWA forms left out may
