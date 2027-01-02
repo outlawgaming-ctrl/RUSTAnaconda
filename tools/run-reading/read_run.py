@@ -6,8 +6,9 @@ one host log, as numbers.
 Reads the log once, a line at a time, and prints one line for each row of
 ROWS, in step order; with --before the older log's answer stands beside it.
 It prints our own words, numbers, opcodes and host reasons: never a line of
-the log, a path or a quoted name. A new step's question is a new row, and
-test_read_run.py fails for a step that has none.
+the log, a path or a quoted name. A new step's question is a new row with a
+sample of the host's line in test_read_run.py, which fails for a step that
+has no row and for a row that has no sample.
 """
 
 import argparse
@@ -30,23 +31,24 @@ HOLES = {
     "{word}": r"(\w+)",
     "{list}": r"([^;]*)",
     "{why}": r"(.*?)",
+    "{shape}": r"(1D|3D|array slices|cube)",
+    # Up to the end of the vertex's part of a `draw entries:` line, or of the line.
+    "{half}": r"(.*?)(?=(?:, waves of \d+ lanes)?\), pixel |$)",
 }
 HOLE = re.compile(r"\{[\w|]+\}")
 FIXED = re.compile(r"\{=([^}]*)\}")
 
 SURVEY_SWITCH = "ANACONDA_SHADER_SURVEY"
 NO_SURVEY = f"not in this log: needs {SURVEY_SWITCH}=1"
+SURVEY_OK = "ok in "
 NO_END = "not in this log: the run has no end lines"
 NO_LINE = "no such line"
 
-# The widest answer, the widest entry of a ranked one, and the most entries
-# the answers name.
-WIDEST = 200
-WIDEST_LABEL = 72
-MOST_RANKED = 4
+# The widest entry of an answer that lists some, and the most it names: the
+# list is what most steps ask for, so few are left out.
+WIDEST_LABEL = 100
+MOST_RANKED = 20
 MOST_OTHERS = 2
-MOST_IDS = 8
-OPS_A_PROGRAM = 2
 
 # The first of these is where the scene starts: no menu of the runs read
 # dispatched a mesh.
@@ -63,6 +65,13 @@ STAMP = re.compile(r"\[\S+ +(\d+\.\d+)\] ")
 FRAME = "[measure] memory: {_}frame {n}"
 END = "[measure] replay: "
 
+# A name of an entry's `stops at:` list, `opcode`, `opcode (reason)` or
+# `(reason)`, before its count. No reason holds a `]`, which ends the
+# instruction that may stand behind a count.
+ENTRY_STOP = re.compile(r" (?:(\w+)(?: \(([^\]]*?)\))?|\(([^\]]*?)\)) x\d+")
+# Quoted names, a quote with no end taking the rest. A `'` in a word is none.
+QUOTED = re.compile(r'''"[^"]*(?:"|$)|`[^`]*(?:`|$)|(?<!\w)'.*?(?:'(?!\w)|$)''')
+
 # What a mnemonic ends with for its encoding.
 ENCODED = ("", "_e32", "_e64", "_sdwa", "_dpp")
 
@@ -78,10 +87,8 @@ TWO_WORDED = "stopped, writes unknown"
 def clean(text, numbers=True):
     """`text` without quoted names and addresses and up to its first path, a
     path's end being unknown; and with `numbers` false without any number, so
-    that lines that differ by those count as one. ASCII, as any console
-    takes."""
-    text = text.encode("ascii", "replace").decode()
-    text = re.sub(r'"[^"]*"', "(name)", text)
+    that lines that differ by those count as one."""
+    text = QUOTED.sub("(name)", text)
     text = re.sub(r"\S*[\\/].*", "(path)", text)
     if not numbers:
         text = re.sub(r"0x[0-9a-f]+|\b\d+(\.\d+)?\b", "#", text)
@@ -139,11 +146,16 @@ def hatch_gone(hits, names, facts):
 
 
 def sums(hits, names, facts):
-    """How many lines, with the sum and the most of each captured number."""
+    """How many lines, with the sum and the most of each captured number, or
+    the most alone of one named so."""
     if not hits:
         return NO_LINE
     columns = zip(*[[float(text) for text in hit[3]] for hit in hits])
-    said = [f"{name} {sum(c):.0f}, most {max(c):.0f}" for name, c in zip(names, columns)]
+    said = [
+        f"{name} {max(c):.0f}" if name.startswith("most ")
+        else f"{name} {sum(c):.0f}, most {max(c):.0f}"
+        for name, c in zip(names, columns)
+    ]
     return f"{len(hits)} lines: " + "; ".join(said)
 
 
@@ -160,8 +172,8 @@ def forms(hits, names, facts):
 def ids(hits, names, facts):
     """The different first numbers captured."""
     numbers = sorted({int(hit[3][0]) for hit in hits})
-    first = [str(number) for number in numbers[:MOST_IDS]]
-    if len(numbers) > MOST_IDS:
+    first = [str(number) for number in numbers[:MOST_RANKED]]
+    if len(numbers) > MOST_RANKED:
         first.append("...")
     return f"{len(numbers)}: {' '.join(first)}" if numbers else "0"
 
@@ -213,33 +225,70 @@ def tally(hits, names, facts):
     return "; ".join(parts) or "0"
 
 
+def named(labels, names):
+    """Those of `labels` that hold one of `names`, by how often they came:
+    without the name where there is but one, which the row has said."""
+    found = [label for label in labels if any(name in label for name in names)]
+    if len(names) == 1:
+        found = [label.replace(f": {names[0]}", "") for label in found]
+    return ranked(clean(label) for label in found)
+
+
+def left(said):
+    """What `named` said of stops that must be gone."""
+    return "0 ok" if said == "0" else said.replace(":", " LEFT:", 1)
+
+
 def stop_label(hit):
-    """A stop line's stage, opcode and reason, without its operands."""
+    """A stop line's stage, opcode and reason, without its operands; of a
+    stop that is at no instruction, all it says."""
     stage, what, _lanes = hit[3]
     instruction, _, why = what.partition(": ")
     why = why.replace(UNESTABLISHED, "")
-    return f"{stage} {instruction.split(' ')[0]}: {why}"
+    return f"{stage} {instruction.split(' ')[0]}: {why}" if why else f"{stage} {what}"
 
 
 def stops(hits, names, facts):
     """The stops a wave reached (one line for each program and place) whose
     stage, opcode or reason holds one of the names."""
-    found = [stop_label(hit) for hit in hits]
-    found = [label for label in found if any(name in label for name in names)]
-    if len(names) == 1:
-        # The row has said this reason.
-        found = [label.replace(f": {names[0]}", "") for label in found]
-    return ranked(clean(label) for label in found)
+    return named(map(stop_label, hits), names)
 
 
 def no_stops(hits, names, facts):
     """Stops that must be gone."""
-    said = stops(hits, names, facts)
-    return "0 ok" if said == "0" else said.replace(":", " LEFT:", 1)
+    return left(stops(hits, names, facts))
+
+
+def entries(hits, names, facts):
+    """The stops in the entries' own lists whose opcode or reason holds one
+    of the names, each once an entry, reached or not."""
+    labels = []
+    for _, _, _, (stage, listed) in hits:
+        if not any(name in listed for name in names):
+            continue
+        stage = stage.replace("entry", "compute")
+        for opcode, why, no_opcode in ENTRY_STOP.findall(listed):
+            why = why.replace(UNESTABLISHED, "")
+            labels.append(f"{stage} {opcode}: {why}" if why else f"{stage} {opcode or no_opcode}")
+    return named(labels, names)
+
+
+def no_entries(hits, names, facts):
+    """Stops of entries that must be gone."""
+    return left(entries(hits, names, facts))
+
+
+def pieces(hits, names, facts):
+    """What a failed list ran, by mark: those not shown to have run first."""
+    marked = {}
+    for _, _, _, (mark, what) in hits:
+        marked.setdefault(mark, []).append(clean(what))
+    return "; ".join(f"{mark}: {', '.join(marked[mark])}" for mark in sorted(marked)) or "0"
 
 
 def programs(hits, names, facts):
-    """Where each named compute program stopped, or that it did not."""
+    """Where each named compute program stopped, and whether it ran a
+    dispatch with no stop: it may after one, by which it learns a region."""
     stopped, whole, made = {}, set(), set()
     for _, _, _, (number, said) in hits:
         if NO_STOP in said:
@@ -253,7 +302,8 @@ def programs(hits, names, facts):
     state = {}
     for number in names:
         if number in stopped:
-            what = "stops at " + " ".join(list(stopped[number])[:OPS_A_PROGRAM])
+            what = "stops at " + " ".join(stopped[number])
+            what += ", no stop in a dispatch" if number in whole else ""
         elif number in whole:
             what = "no stop"
         else:
@@ -277,12 +327,12 @@ def survey(hits, names, facts):
     if not hits:
         return NO_SURVEY
     each = "|".join(re.escape(name).replace(r"\*", r"\w*") for name in names)
-    named = re.compile(rf"(?<!\w)(?:{each})(?:{'|'.join(ENCODED)})(?!\w)")
-    left = Counter()
-    for entries in surveyed(hits):
-        left.update(sorted({found for entry in entries for found in named.findall(entry)}))
-    said = [f"{name} {n}" for name, n in left.most_common(2 * MOST_RANKED)]
-    return "LEFT in shaders: " + ", ".join(said) if said else f"ok in {len(hits)} shaders"
+    asked = re.compile(rf"(?<!\w)(?:{each})(?:{'|'.join(ENCODED)})(?!\w)")
+    found = Counter()
+    for listed in surveyed(hits):
+        found.update(sorted({name for entry in listed for name in asked.findall(entry)}))
+    said = [f"{name} {n}" for name, n in found.most_common()]
+    return "LEFT in shaders: " + ", ".join(said) if said else f"{SURVEY_OK}{len(hits)} shaders"
 
 
 def survey_next(hits, names, facts):
@@ -290,8 +340,8 @@ def survey_next(hits, names, facts):
     if not hits:
         return NO_SURVEY
     labels = []
-    for entries in surveyed(hits):
-        first = [entry.split(": ") for entry in entries if entry.startswith("dword ")]
+    for listed in surveyed(hits):
+        first = [entry.split(": ") for entry in listed if entry.startswith("dword ")]
         labels += {f"{entry[1].split(' ')[0]}: {entry[-1]}" for entry in first}
     return ranked(clean(label) for label in labels)
 
@@ -306,6 +356,8 @@ REASONS = "replay: {=%s} refused so far {_}: {list}; State by kind"
 SLOTS = "replay: {=%s} refused so far {_}; Marked by list slot: {list}"
 STALERS = "replay: {=%s} refused so far {_}; %s by first staler: {list}"
 STOP = "{word} stopped at {_}dword {_}: {why} ({n} lanes, first draw)"
+# An entry line alone: a surveyed shader's report says `stops at:` too.
+ENTRY = "{word} made ({|}stops at:{half}"
 PROGRAM = "compute program {n}: {why}"
 SURVEY = "survey: {_}, {why}"
 
@@ -321,10 +373,12 @@ ROWS = [
      ("all", "compute DXC", "FXC", "draw DXC", "FXC")),
     ("70 76", "longest compile wait, ms (run 330: 180 s)", last,
      "longest compile wait {n} ms", ("",)),
-    ("70 88 104 105 124 125", "draws refused", tally, REASONS % "draws",
-     ("PipelineCompiling", "ViewHeapUnbound", "Targets", "Barrier", "Marked")),
-    ("70 88 105 118 127 133", "dispatches refused", tally, REASONS % "dispatches",
-     ("PipelineCompiling", "ComputeStoreReadOnly", "Memory", "ComputeGroupShared")),
+    ("70 81 88 104 105 123 124 125", "draws refused", tally, REASONS % "draws",
+     ("PipelineCompiling", "ViewHeapUnbound", "Targets", "Barrier", "Marked", "DrawIndirect",
+      "MeshIndirectStale")),
+    ("70 81 82 88 105 118 127 133", "dispatches refused", tally, REASONS % "dispatches",
+     ("PipelineCompiling", "ComputeStoreReadOnly", "Memory", "ComputeGroupShared",
+      "ComputeUndescribed", "ComputeGroups", "ComputeIndirectStale")),
     ("70 88 105", "mesh dispatches refused", tally, REASONS % "direct mesh dispatches",
      ("PipelineCompiling",)),
     ("70", "descriptions of plain draws first made", lines,
@@ -372,12 +426,8 @@ ROWS = [
      ("61", "28", "29", "30", "85", "86")),
     ("81", "not served calls of list method 61", lines,
      "{=command list} {_} method {=61} (vtable +", ()),
-    ("81 123", "draws refused as indirect", tally, REASONS % "draws",
-     ("DrawIndirect", "MeshIndirectStale")),
     ("81", "indirect reads past unknown work (run 334: 1127176)", hatch,
      "{=IndirectSeenPastUnknown} {n}", ()),
-    ("81 82 88", "dispatches refused", tally, REASONS % "dispatches",
-     ("ComputeUndescribed", "ComputeGroups", "ComputeIndirectStale")),
     ("81 130", "entries whose pixel reads an attribute not linked", lines,
      "attribute {n} is not linked", ()),
     ("82", "first made dispatches, and their passes", sums,
@@ -393,8 +443,7 @@ ROWS = [
     ("83 87 102 110", "placeholder textures bound", hatch, "{=PlaceholderTexture} {n}", ()),
     ("85", "stops at the half-float interpolation or the 64-bit select", no_stops, STOP,
      ("v_interp_p1ll_f16", "s_cselect_b64")),
-    ("85", "entries that hold a stop at s_cselect_b64", gone,
-     "stops at:{_} {=s_cselect_b64} x{n}", ()),
+    ("85", "entries that hold either", no_entries, ENTRY, ("v_interp_p1ll_f16", "s_cselect_b64")),
     ("86 93", "descriptions' `waves given` lines", lines,
      "description {n}{|}: {|}waves given {_}; the first ", ()),
     ("86 93 104", "of those, buffers past the eight regions", lines,
@@ -437,11 +486,15 @@ ROWS = [
      "host pipeline {_}: compiled in {n} ms ({_} chars), made in {n} ms",
      ("compile ms", "driver ms")),
     ("93 108 111", "a lost device", gone, "GPU device removed at ", ()),
-    ("93 108 111", "pieces of the list that failed", by, "replay: the list that failed {why}", ()),
+    ("93 108 111", "what the list that failed held", last,
+     "replay: the list that failed made {why}", ("",)),
+    ("93 108 111", "pieces of the list that failed", pieces,
+     "replay: {=the list that failed}: {|}piece {_} of {_}, {why}: {why}", ()),
     ("93 130", "descriptions with no host pipeline", by,
      "description {_}: no host pipeline: {why}", ()),
-    ("94", "undecoded words", forms, "(undecoded word: {why})", ()),
-    ("94 97 132", "modifiers not applied", forms, "{word} ({|}modifier not applied: {why}{|})", ()),
+    ("94", "entries that hold an undecoded word", entries, ENTRY, ("undecoded word",)),
+    ("94 97 132", "entries that hold a modifier not applied", entries, ENTRY,
+     ("modifier not applied",)),
     ("95", "the 21 small opcodes", survey, SURVEY,
      ("s_cmpk_*", "v_bfi_b32", "v_med3_u32", "v_med3_i32", "v_pack_b32_f16", "v_fmaak_f32",
       "v_fmamk_f32", "v_fma_legacy_f32", "v_fma_mixlo_f16", "v_fma_mixhi_f16")),
@@ -461,7 +514,7 @@ ROWS = [
       "v_cmpx_*_i32_sdwa")),
     ("102", "1D, 3D and 2D array images", survey, SURVEY, SHAPES),
     ("102", "views made that are not plain 2D", by,
-     "image at {_}, levels {_} to {n}{_}, {word}", ()),
+     "image at {_}, levels {_} to {_}{|}, {shape}", ()),
     ("103", "opcodes reached that nothing runs", by,
      "{word} stopped at {_}dword {_}: {word}{_}: {|}opcode not run by the reference interpreter",
      ()),
@@ -469,9 +522,11 @@ ROWS = [
      ("a typed store of a value its format does not hold exactly", "a typed buffer format",
       "a 16-, 11- or 10-bit float NaN widened by a typed load")),
     ("103 123 134", "what a wave was not given", by, "a wave was not given {_}: {why}", ()),
-    ("104", "view heap records by root constant", counted,
+    # A free-list link is the next slot's number, then zeros.
+    ("104", "view heap records by root constant (`no tag`: behind seven 0x0 a free-list link, else "
+     "a texture's descriptor or other bytes)", counted,
      "first made: view heap {_} records by root constant: [{why}], {n} more not read (evidence)",
-     ("host record", "tag, not exact", "null view", "no tag")),
+     ("host record", "tag, not exact", "null view", "no tag", "0x0 " * 6 + "0x0] no tag")),
     ("104", "view heaps refused", by, ": memory: {|}the view heap {why}", ()),
     ("104", "descriptions' waves given the view heap", lines,
      "description {n}{|}: {|}waves given {_}from the view heap", ()),
@@ -490,7 +545,7 @@ ROWS = [
     ("107", "where it stops", stops, STOP, ("image_sample_c_lz",)),
     ("108", "stops at a T# the host cannot find", by,
      "{word} stopped at {_}an image access whose T# {|}{why}{|} (", ()),
-    ("108", "entries that hold one", by, "({|}an image access whose T# {|}{why}{|})", ()),
+    ("108", "entries that hold such an access", entries, ENTRY, ("an image access whose T#",)),
     ("108", "view creations by method 61 not served (run 334: 54)", lines,
      "view creation by method {=61} not served", ()),
     ("108", "time to find and read T#s", last, "T#s {time}", ("",)),
@@ -501,7 +556,7 @@ ROWS = [
      "GPU submission to fence value {_} {|}took {n} ms{|}, the longest yet", ("",)),
     ("111", "GPU submissions unfinished", sums,
      "GPU submission to fence value {_} {|}unfinished after {n} ms", ("ms",)),
-    ("111", "lists split before a wait", lines, "before that wait", ()),
+    ("111", "pieces of lists that were waited for long", lines, "before that wait", ()),
     ("112", "s_getpc_b64", survey, SURVEY, ("s_getpc_b64",)),
     ("112", "waves that read a program's own address", lines,
      "a wave was not given {=0xc0de}", ()),
@@ -563,10 +618,10 @@ ROWS = [
     ("125", "depth textures made, by slices", forms,
      "texture made for {_}target resource {_}, {n} slices, {_} for {=Depth} views", ()),
     ("125", "textures in no state to be read: state, mip, slice, needed", forms,
-     "its texture is in state {hex} at mip level {n} of slice {n}, and the shader needs {hex}", ()),
+     "its texture is in state {why} at mip level {n} of slice {n}, and the shader needs {hex}", ()),
     ("126 136", "query results", sums,
      "{n} counted, {n} of them 0, the most samples {n}, {n} not known for a shader stop",
-     ("counted", "zero", "samples", "not known")),
+     ("counted", "zero", "most samples", "not known")),
     ("126", "query results not known", hatch, "{=QueryResultUnknown} {n}", ()),
     ("127", "buffers that run on past their regions", by,
      "runs on past the regions given for it at {_}: {why}", ()),
@@ -584,7 +639,7 @@ ROWS = [
     ("130", "vertex stores assumed", hatch, "{=VertexStoreAssumed} {n}", ()),
     ("130", "what vertices store to is not given", by,
      "what its vertices store to is not given: {why}", ()),
-    ("130", "vertex stores not followed", by, "; store not followed: {why}", ()),
+    ("130", "vertex stores not followed", by, "; store not followed: {half}", ()),
     ("130", "indirect flushes", hatch, "{=IndirectFlush} {n}", ()),
     ("131", "stops at a cube map's coordinates", stops, STOP,
      ("a sample of a cube map at coordinates on none of its faces",)),
@@ -677,16 +732,18 @@ def report(logs):
     the older one after it if there is one."""
     asked = [*HEADS, *(row[:2] for row in ROWS)]
     each = [answers(*read(log)) for log in logs]
-    unsurveyed = []
+    # The survey's rows with none left are one line.
+    surveys = {}
     for (steps, what), *said in zip(asked, *each):
-        if set(said) == {NO_SURVEY}:
-            unsurveyed += steps.split()
-            continue
-        said = [cut(text, WIDEST) for text in said]
-        yield f"{steps:>5} {what}" + (": " + " | before: ".join(said) if said[0] else "")
-    if unsurveyed:
-        steps = " ".join(sorted(set(unsurveyed), key=int))
-        yield f"{steps} opcodes that may not be left in the survey: {NO_SURVEY}"
+        # ASCII, as any console takes.
+        answer = " | before: ".join(said).encode("ascii", "replace").decode()
+        if all(text.startswith((NO_SURVEY, SURVEY_OK)) for text in said):
+            surveys.setdefault(answer, set()).update(steps.split())
+        else:
+            yield f"{steps:>5} {what}" + (f": {answer}" if said[0] else "")
+    for answer, steps in surveys.items():
+        steps = " ".join(sorted(steps, key=int))
+        yield f"{steps} opcodes that may not be left in the survey: {answer}"
 
 
 def main():
